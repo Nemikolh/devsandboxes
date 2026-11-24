@@ -9,7 +9,8 @@ Code: `src/devsbd/proto.rs` (`Frame`, `VERSION`, `caps`, `channel`,
 `handshake`), `src/devsbd/mux.rs` (`Mux`, `Conn`), `devsbd/src/bridge.rs`,
 `devsbd/src/daemon.rs` (`serve_bridge`, `Bridges::route`),
 `devsbd/src/listeners.rs` (`lookup`), `src/devsbd/rpc.rs`,
-`devsbd/src/rpc_server.rs`,
+`devsbd/src/rpc_server.rs`, `src/devsbd/endpoint.rs`,
+`devsbd/src/endpoint_server.rs`,
 `src/devsbd/{bootfile,notify,control,escape}.rs`, `devsbd/src/json.rs`.
 All shared files are included by the helper via `#[path]`; they are std-only
 because `devsbd` has no dependencies.
@@ -29,8 +30,8 @@ host owner ──exec -i -u root <c> /run/devsandbox/bin/devsbd bridge──▶ 
   restarted outside devsandbox), does `Hello` with the daemon, then with the
   host, then copies bytes verbatim both ways. The daemon parses the frames;
   the bridge never does after the handshake.
-- The bridge advertises to the host `(TCP_FORWARD | PORT_INFO | RPC) &
-  <daemon's caps>` (`OWN_CAPS`), so the host sees what the whole path can
+- The bridge advertises to the host `(TCP_FORWARD | PORT_INFO | RPC |
+  ENDPOINT) & <daemon's caps>` (`OWN_CAPS`), so the host sees what the whole path can
   serve.
 - The daemon routes each new stream to the **newest** attached bridge whose
   host serves that channel; older bridges stay as fallbacks.
@@ -46,7 +47,7 @@ error, not a huge allocation). Stream 0 carries control frames.
 | kind | frame | payload / use |
 |---|---|---|
 | 0 | `Hello` | `u32 version \| u8 hash_len \| hash \| u32 caps`; first frame each way; trailing bytes ignored |
-| 1 | `Open` | one channel byte; daemon opens a stream toward the host, or the host one toward the daemon (`RPC`) |
+| 1 | `Open` | one channel byte; daemon opens a stream toward the host, or the host one toward the daemon (`RPC`, `ENDPOINT`) |
 | 2 | `Data` | stream bytes |
 | 3 | `Close` | optional UTF-8 reason (e.g. `connection refused (127.0.0.1:3000)`); empty = no payload |
 | 4/5 | `Ping`/`Pong` | keepalive, payload echoed |
@@ -74,7 +75,9 @@ its first bytes are a `proto::ProxyHeader` line, `base-url <upstream>
 ports, `\n`-terminated, at most `MAX_PROXY_HEADER` bytes; anything else
 ends the stream), sent with the `Open` by `Mux::attach_with_header` and
 charged to the window; the client's bytes follow. `RPC` = 5: opened by the
-host, only toward a daemon advertising `caps::RPC`. `API` = 6: never on a
+host, only toward a daemon advertising `caps::RPC`; `ENDPOINT` = 12
+likewise, toward a daemon advertising `caps::ENDPOINT`
+([Endpoints](#endpoints)). `API` = 6: never on a
 container's link; between two hosts' `serve::fleet::link` ends
 ([fleet](../daemon/fleet.md)), opened by the end with the socket toward a
 peer advertising `caps::API`, each stream one connection to a host
@@ -100,7 +103,8 @@ table of channels it serves (`serve::fleet::link::Serves`).
 Whether a channel's streams are legacy or flow-controlled (see
 [Mux](#mux)) is a property of the channel, `proto::channel::flows`, so both
 ends agree without a flag on the wire: `HTTP_PROXY`, `RPC`, `API`,
-`TRANSFER`, `PTY`, `TUNNEL`, `AGENT` and `ROUTE` flow, the rest are legacy.
+`TRANSFER`, `PTY`, `TUNNEL`, `AGENT`, `ROUTE` and `ENDPOINT` flow, the rest
+are legacy.
 
 ### Caps
 
@@ -112,7 +116,8 @@ those channels), `API` (a fleet link's answerer serves `channel::API`;
 host-to-host only), `TRANSFER` (the peer receives `channel::TRANSFER`;
 both ends of a fleet link, host-to-host only), `PTY`, `TUNNEL`, `AGENT`,
 `ROUTE` (bits 8–11: the peer serves that channel; host-to-host only),
-`HTTP_PROXY` (bit 12: host serves `channel::HTTP_PROXY`). A link end
+`HTTP_PROXY` (bit 12: host serves `channel::HTTP_PROXY`), `ENDPOINT` (bit
+13: daemon accepts host `Open(ENDPOINT)`; sent by every daemon). A link end
 advertises the caps of the channels it serves
 (`serve::fleet::link::cap_of`). The host sends
 `Caps` after the handshake (`SSH_AGENT` only when it has a live agent;
@@ -176,11 +181,12 @@ the same code, so close semantics match: whoever sees its local end close
 first sends `Close`; receiving `Close` shuts the local socket without echoing.
 
 Stream ids: the daemon allocates `1..2^31` (high bit clear), the host
-allocates with the high bit set (`Connect`, `Open(RPC)`), monotonically,
+allocates with the high bit set (`Connect`, `Open(RPC)`,
+`Open(ENDPOINT)`), monotonically,
 never reusing a just-closed id at once. Each side refuses ids from the wrong
 space: the host every high-bit `Open`; the daemon a low-bit `Connect`, and a
 high-bit `Open` unless it registered `Mux::on_host_open` (it does, and that
-hook accepts `RPC` only). Caps: 64 live daemon-opened streams, 256 live
+hook accepts `RPC` and `ENDPOINT` only). Caps: 64 live daemon-opened streams, 256 live
 host-opened streams (`Connect` and `Open` together, `connect_allowed`) per
 bridge.
 
@@ -191,7 +197,7 @@ Two stream kinds share a connection:
   local socket, which is how request/response streams work: the daemon sends
   the request then `Eof`, the host replies and closes.
 - **Flow-controlled** (`Connect`: forwarded TCP; `Open` on a flowing
-  channel: `RPC`, `API`, `TRANSFER`, `PTY`, `TUNNEL`, `AGENT`). Both ends register the stream as flowing: the opener in
+  channel: `RPC`, `ENDPOINT`, `API`, `TRANSFER`, `PTY`, `TUNNEL`, `AGENT`). Both ends register the stream as flowing: the opener in
   `Mux::connect` / `Mux::open_host` (the host's `Open`, handing the caller
   one end of a socket pair), the acceptor when it admits the `Open`. Per-direction credit
   starting at `INITIAL_WINDOW` (256 KiB), `Window` granted once half is
@@ -249,6 +255,30 @@ Discovery: `rpc.methods` answers `{"methods": ["rpc.methods@1", …]}`, the
 methods this daemon offers with their versions. The `run.*` methods and
 their records: [in-container.md](in-container.md#runs-over-rpc); the
 `session.*` ones: [in-container.md](in-container.md#sessions-over-rpc).
+
+## Endpoints
+
+One connection to an in-container unix socket (an instance endpoint's) per
+`Open(ENDPOINT)` stream (the daemon's side:
+[in-container.md](in-container.md#devsbd-daemon); the host's:
+[bridges.md](bridges.md#host--container-requests)). The stream starts
+with two JSON lines, each `\n`-terminated and at most `MAX_LINE` (4 KiB),
+encoded with `rpc.rs`'s JSON subset (`src/devsbd/endpoint.rs`:
+`Request`, `encode_answer`, `parse_answer`):
+
+- the host's request `{"socket":"/abs/path"}`; the daemon refuses a path
+  that isn't absolute, has a `..` segment or a NUL (`check_socket`, the
+  same rule a feature's declaration passes);
+- the daemon's answer, `{"ok":true}` once it has connected the socket, or
+  `{"error":"<why>"}`.
+
+Both sides read their line a byte at a time, so nothing past it is
+consumed. After `ok` the stream is the socket's bytes both ways, each
+direction's EOF passed on as a half-close (the host's `Eof` becomes
+`shutdown(Write)` on the socket, the socket's EOF the daemon's `Eof`); a
+failed copy, such as a `Close`, shuts both sockets. After an error the
+daemon half-closes and drains the host's input until its `Eof`, like an
+`RPC` stream.
 
 ## Line codecs
 

@@ -11,8 +11,9 @@ Code: `devsbd/src/daemon.rs` (`run`, `take_over`, `Bridges::route`,
 `devsbd/src/identity.rs`, `devsbd/src/userns.rs`, `devsbd/src/browser.rs`,
 `devsbd/src/open.rs`, `devsbd/src/broker.rs`, `devsbd/src/proxy.rs`,
 `devsbd/src/credential.rs`, `devsbd/src/gitcheck.rs`,
-`devsbd/src/rpc_server.rs`, `devsbd/src/rpc_runs.rs`;
-`src/devsbd/brokerfile.rs`;
+`devsbd/src/rpc_server.rs`, `devsbd/src/rpc_runs.rs`,
+`devsbd/src/endpoint_server.rs`;
+`src/devsbd/brokerfile.rs`, `src/devsbd/endpoint.rs`;
 `src/commands/run/mod.rs` (`container_command`, `BOOT_HOOK_LABEL`).
 
 ## Files and sockets
@@ -61,8 +62,8 @@ streams and everything else as usual.
   refusing agent).
 - **`Connect`**: dials `host:port` inside the container for port forwards.
 - **RPC**: each host-opened `Open(RPC)` stream gets a thread of its own
-  (`rpc_server::accept`, the mux's `on_host_open` hook; every other
-  host-opened channel is refused): it reads the `call`, runs the method
+  (`rpc_server::accept`, behind the mux's `on_host_open` hook; host-opened
+  channels other than `RPC` and `ENDPOINT` are refused): it reads the `call`, runs the method
   from `rpc_server::METHODS` and writes the reply records
   ([protocol.md](protocol.md#rpc)). A handler (`rpc_server::Handler`)
   writes its intermediate records (`stdout`, `event`) through
@@ -76,6 +77,14 @@ streams and everything else as usual.
   starts it as the container command's user; one not offered answers
   `unknown-method`. The daemon always advertises `caps::RPC`
   (`DAEMON_CAPS`).
+- **Endpoints**: each host-opened `Open(ENDPOINT)` stream gets a thread of
+  its own (`endpoint_server::accept`): it reads the host's request line
+  (within 10 s), checks the socket path again (absolute, no `..`, no NUL),
+  `connect`s it as the daemon's user, answers `ok` or why not (`no such
+  socket (<path>)`, `connection refused (<path>)`, …), then splices the
+  stream and the socket until both directions end
+  ([protocol.md](protocol.md#endpoints)). The daemon always advertises
+  `caps::ENDPOINT`.
 - **Outbox flusher**: sends queued records oldest first, one `Open(NOTIFY)`
   each, deleting a file only after the host's `ok` and stopping at the first
   failure so order holds. Woken by a poke on `api.sock`, a bridge attaching

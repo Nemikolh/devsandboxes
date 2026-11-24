@@ -10,6 +10,10 @@
 //! `stdin-eof` records into the same stream. What a container's daemon offers
 //! (`rpc.methods`) is cached per bridge attach ([`HelperClient::offers`]).
 //!
+//! Endpoint streams ([`HelperClient::open_endpoint`]) take the same link but
+//! no lane: each is one connection to an in-container socket, held as long
+//! as its client, not a call.
+//!
 //! Also the internal `helper.call` API method ([`parse`], [`serve`]): a held
 //! request like a verb, the call's records relayed as `helper.record`
 //! notifications, its last one the answer; a hang-up cancels the call.
@@ -28,8 +32,9 @@ use serde_json::{Map, Value, json};
 use super::api::{self, ApiError};
 use super::verbs::{Failure, Outcome, Peer};
 use crate::devsbd::bridge::{BridgeBoard, Link};
+use crate::devsbd::endpoint;
 use crate::devsbd::mux::{Conn, Mux};
-use crate::devsbd::proto::caps;
+use crate::devsbd::proto::{caps, channel};
 use crate::devsbd::rpc::{self, Exit, Json, MAX_DEPTH, Obj, Record};
 
 /// Calls in flight per container; more wait in its queue, in arrival order.
@@ -48,6 +53,10 @@ const TICK: Duration = Duration::from_millis(50);
 /// How long a call that ended without a last record waits for the stream's
 /// close reason (the mux reports it right after the local end reads EOF).
 const REASON_WAIT: Duration = Duration::from_secs(1);
+
+/// How long an endpoint open waits for the helper's answer: it dials a
+/// local socket, so only a wedged helper or bridge takes this long.
+const ENDPOINT_ANSWER: Duration = Duration::from_secs(10);
 
 /// The running daemon's client, for the callers that run inside it without a
 /// handle of their own: the dispatcher's run ops (`commands::dispatch`, on
@@ -114,6 +123,30 @@ impl CallError {
             CallError::Abandoned | CallError::Io(_) => "failed",
         };
         Failure { code, message: self.to_string(), data: None }
+    }
+}
+
+/// Why an endpoint stream didn't open.
+#[derive(Debug)]
+pub enum EndpointError {
+    /// As [`CallError::NoBridge`].
+    NoBridge(String),
+    /// The container's helper doesn't serve `ENDPOINT` (an older one).
+    Unsupported(String),
+    /// The helper couldn't dial the socket; its reason.
+    Refused(String),
+    /// Opening the stream or its handshake failed.
+    Io(io::Error),
+}
+
+impl fmt::Display for EndpointError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            EndpointError::NoBridge(c) => fmt::Display::fmt(&CallError::NoBridge(c.clone()), f),
+            EndpointError::Unsupported(c) => write!(f, "the helper in {c} has no endpoints: restart the instance"),
+            EndpointError::Refused(why) => write!(f, "{why}"),
+            EndpointError::Io(e) => write!(f, "{e}"),
+        }
     }
 }
 
@@ -300,6 +333,48 @@ impl HelperClient {
         }
     }
 
+    /// Open a stream to `socket` in `container` (an endpoint's, from its
+    /// instance record): the helper dials it and, once it answers `ok`, the
+    /// returned end is the socket's bytes both ways; `shutdown(Write)` sends
+    /// `Eof`, dropping it closes the stream.
+    #[allow(dead_code)] // no caller outside tests yet
+    pub fn open_endpoint(&self, container: &str, socket: &str) -> Result<Conn, EndpointError> {
+        let link = self.inner.links.link(container).ok_or_else(|| EndpointError::NoBridge(container.to_string()))?;
+        if link.caps & caps::ENDPOINT == 0 {
+            return Err(EndpointError::Unsupported(container.to_string()));
+        }
+        let (tx, closed) = mpsc::channel();
+        let (stream, conn) = link
+            .mux
+            .open_host(channel::ENDPOINT, move |reason| {
+                let _ = tx.send(reason);
+            })
+            .map_err(EndpointError::Io)?;
+        let Conn::Unix(s) = &conn else { unreachable!("open_host hands out a socket pair") };
+        let answered = s
+            .set_read_timeout(Some(ENDPOINT_ANSWER))
+            .map_err(EndpointError::Io)
+            .and_then(|()| endpoint_handshake(&mut &conn, socket))
+            .and_then(|()| s.set_read_timeout(None).map_err(EndpointError::Io));
+        match answered {
+            Ok(()) => Ok(conn),
+            // The helper half-closed after its answer: dropping `conn` sends
+            // our `Eof` and the stream ends cleanly.
+            Err(e @ EndpointError::Refused(_)) => Err(e),
+            Err(EndpointError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                let why = match closed.recv_timeout(REASON_WAIT) {
+                    Ok(reason) if !reason.is_empty() => format!("endpoint stream ended: {reason}"),
+                    _ => "endpoint stream ended without an answer".to_string(),
+                };
+                Err(EndpointError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, why)))
+            }
+            Err(e) => {
+                link.mux.close_stream(stream, "bad endpoint answer");
+                Err(e)
+            }
+        }
+    }
+
     /// `container`'s link, if it has one that serves `RPC`.
     fn usable(&self, container: &str) -> Result<Link, CallError> {
         let link = self.inner.links.link(container).ok_or_else(|| CallError::NoBridge(container.to_string()))?;
@@ -340,6 +415,17 @@ impl HelperClient {
                 return Err(CallError::Abandoned);
             }
         }
+    }
+}
+
+/// Ask for `socket` on a fresh `ENDPOINT` stream and read the helper's
+/// answer, nothing past it.
+fn endpoint_handshake(conn: &mut (impl io::Read + io::Write), socket: &str) -> Result<(), EndpointError> {
+    conn.write_all(&endpoint::Request { socket: socket.to_string() }.encode()).map_err(EndpointError::Io)?;
+    let line = endpoint::read_line(conn).map_err(EndpointError::Io)?;
+    match endpoint::parse_answer(&line) {
+        Ok(answer) => answer.map_err(EndpointError::Refused),
+        Err(e) => Err(EndpointError::Io(io::Error::new(io::ErrorKind::InvalidData, e))),
     }
 }
 
@@ -676,7 +762,8 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     /// Links to fake containers, each a mux pair whose daemon side answers
-    /// `RPC` streams with `respond`.
+    /// `RPC` streams with `respond` and `ENDPOINT` ones with
+    /// [`fake_endpoint`].
     #[derive(Default, Clone)]
     pub(crate) struct Fake(Arc<Mutex<HashMap<String, Link>>>);
 
@@ -693,11 +780,14 @@ pub(crate) mod tests {
             let daemon = Mux::new(d_w);
             let host = Mux::new(h_w);
             daemon.on_host_open(Arc::new(move |_, ch| {
-                (ch == channel::RPC).then(|| {
-                    let (ours, theirs) = UnixStream::pair().unwrap();
-                    std::thread::spawn(move || respond(theirs));
-                    ours.into()
-                })
+                let serve: fn(UnixStream) = match ch {
+                    channel::RPC => respond,
+                    channel::ENDPOINT => fake_endpoint,
+                    _ => return None,
+                };
+                let (ours, theirs) = UnixStream::pair().unwrap();
+                std::thread::spawn(move || serve(theirs));
+                Some(ours.into())
             }));
             std::thread::spawn(move || daemon.serve(d_r, |_, _| None));
             let h = Arc::clone(&host);
@@ -761,6 +851,25 @@ pub(crate) mod tests {
         }
         let _ = s.shutdown(Shutdown::Write);
         let _ = std::io::copy(&mut r, &mut std::io::sink());
+    }
+
+    /// Like `endpoint_server`'s `serve`, over a pretend container where only
+    /// `/run/echo.sock` listens, an echo server.
+    fn fake_endpoint(s: UnixStream) {
+        let Ok(line) = endpoint::read_line(&mut &s) else { return };
+        let answer = match endpoint::Request::parse(&line) {
+            Ok(req) if req.socket == "/run/echo.sock" => Ok(()),
+            Ok(req) => Err(format!("no such socket ({})", req.socket)),
+            Err(e) => Err(e),
+        };
+        let _ = std::io::Write::write_all(&mut &s, &endpoint::encode_answer(&answer));
+        if answer.is_ok() {
+            let _ = std::io::copy(&mut &s, &mut &s);
+            let _ = s.shutdown(Shutdown::Write);
+        } else {
+            let _ = s.shutdown(Shutdown::Write);
+            let _ = std::io::copy(&mut &s, &mut std::io::sink());
+        }
     }
 
     static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -854,6 +963,45 @@ pub(crate) mod tests {
         assert_eq!(e.failure().code, "unsupported");
         assert_eq!(c.offers("old", "run.start", "cli").unwrap(), false, "falls back like an unoffered method");
         assert!(logged("helper old: echo from cli: the helper in old has no RPC"));
+    }
+
+    #[test]
+    fn an_endpoint_opens_to_the_socket_or_says_why_not() {
+        use std::io::{Read, Write};
+        let (c, fake) = client(4);
+        fake.add("old", caps::RPC, 1, respond);
+        fake.add("c1", caps::RPC | caps::ENDPOINT, 1, respond);
+        assert!(matches!(c.open_endpoint("none", "/run/echo.sock"), Err(EndpointError::NoBridge(_))));
+        assert!(matches!(c.open_endpoint("old", "/run/echo.sock"), Err(EndpointError::Unsupported(_))));
+
+        let mut conn = c.open_endpoint("c1", "/run/echo.sock").unwrap();
+        conn.write_all(b"ping").unwrap();
+        conn.shutdown(Shutdown::Write).unwrap();
+        let mut back = Vec::new();
+        conn.read_to_end(&mut back).unwrap();
+        assert_eq!(back, b"ping", "only the socket's bytes after the answer");
+
+        let Err(EndpointError::Refused(why)) = c.open_endpoint("c1", "/run/nope.sock") else { panic!("not refused") };
+        assert_eq!(why, "no such socket (/run/nope.sock)");
+    }
+
+    #[test]
+    fn the_endpoint_handshake_rejects_a_bad_or_missing_answer() {
+        let answer = |reply: &'static [u8]| {
+            let (mut host, helper) = UnixStream::pair().unwrap();
+            std::thread::spawn(move || {
+                let _ = endpoint::read_line(&mut &helper);
+                let _ = std::io::Write::write_all(&mut &helper, reply);
+            });
+            endpoint_handshake(&mut host, "/run/a.sock")
+        };
+        assert!(matches!(answer(b"{\"ok\":true}\n"), Ok(())));
+        let Err(EndpointError::Refused(why)) = answer(b"{\"error\":\"connection refused (/run/a.sock)\"}\n") else { panic!() };
+        assert_eq!(why, "connection refused (/run/a.sock)");
+        let Err(EndpointError::Io(e)) = answer(b"{\"ok\":false}\n") else { panic!() };
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let Err(EndpointError::Io(e)) = answer(b"") else { panic!() };
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

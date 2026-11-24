@@ -93,13 +93,18 @@ pub mod channel {
     /// opened toward a peer that advertised `caps::ROUTE`; never used with a
     /// container.
     pub const ROUTE: u8 = 11;
+    /// One connection to an instance endpoint's in-container unix socket,
+    /// opened by the host (high-bit id) toward a daemon that advertised
+    /// `caps::ENDPOINT`: the `endpoint.rs` handshake lines, then the
+    /// socket's bytes both ways.
+    pub const ENDPOINT: u8 = 12;
 
     /// Whether `Open` on `channel` makes a flow-controlled stream (window
     /// credit, `Eof` half-close, its own writer thread, like `Connect`) rather
     /// than a legacy one. A property of the channel, so both ends agree
     /// without a flag on the wire.
     pub const fn flows(channel: u8) -> bool {
-        matches!(channel, HTTP_PROXY | RPC | API | TRANSFER | PTY | TUNNEL | AGENT | ROUTE)
+        matches!(channel, HTTP_PROXY | RPC | API | TRANSFER | PTY | TUNNEL | AGENT | ROUTE | ENDPOINT)
     }
 }
 
@@ -158,6 +163,8 @@ pub mod caps {
     /// Host serves `channel::HTTP_PROXY` streams for this bridge (a daemon
     /// bridge with a broker).
     pub const HTTP_PROXY: u32 = 1 << 12;
+    /// Daemon accepts host-opened `channel::ENDPOINT` streams.
+    pub const ENDPOINT: u32 = 1 << 13;
 }
 
 /// Upper bound on an encoded [`ProxyHeader`], newline included.

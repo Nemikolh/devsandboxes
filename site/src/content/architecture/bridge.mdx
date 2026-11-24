@@ -18,7 +18,7 @@ export const attachSteps = [
   { kind: 'phase', label: 'attach' },
   { from: 'serve', to: 'bridge', label: 'exec -i -u root <c> devsbd bridge', sub: 'after reinstalling a stale helper', tone: 'runtime' },
   { from: 'bridge', to: 'daemon', label: 'connect devsbd.ctl', sub: 'retries 2 s; nothing listening → starts devsbd daemon once' },
-  { from: 'bridge', to: 'daemon', both: true, label: 'Hello ⇄ Hello', sub: 'version · build hash · daemon caps TCP_FORWARD · PORT_INFO · RPC' },
+  { from: 'bridge', to: 'daemon', both: true, label: 'Hello ⇄ Hello', sub: 'version · build hash · daemon caps TCP_FORWARD · PORT_INFO · RPC · ENDPOINT' },
   { from: 'bridge', to: 'serve', both: true, label: 'Hello ⇄ Hello', sub: 'caps = bridge ∧ daemon · host gives up after 10 s' },
   { from: 'serve', to: 'daemon', label: 'Caps', sub: 'SSH_AGENT · NOTIFY · CONTROL · HTTP_PROXY, through the bridge verbatim', tone: 'serve' },
   { kind: 'act', at: 'bridge', label: 'copies bytes both ways', sub: 'never parses another frame' },

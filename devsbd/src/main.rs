@@ -9,6 +9,7 @@ mod cgroup;
 mod credential;
 mod ctl;
 mod daemon;
+mod endpoint_server;
 mod gitcheck;
 mod identity;
 mod json;
@@ -35,6 +36,9 @@ mod brokerfile;
 #[path = "../../src/devsbd/control.rs"]
 #[allow(dead_code)] // host-only decoder (`decode_request`)
 mod control;
+#[path = "../../src/devsbd/endpoint.rs"]
+#[allow(dead_code)] // host-only half (`Request::encode`, `parse_answer`)
+mod endpoint;
 #[path = "../../src/devsbd/escape.rs"]
 mod escape;
 #[path = "../../src/devsbd/mux.rs"]

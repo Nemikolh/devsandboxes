@@ -2021,6 +2021,7 @@ mod tests {
     fn flowing_channels() {
         assert!(channel::flows(channel::RPC));
         assert!(channel::flows(channel::HTTP_PROXY));
+        assert!(channel::flows(channel::ENDPOINT));
         for ch in [channel::SSH_AGENT, channel::NOTIFY, channel::CONTROL] {
             assert!(!channel::flows(ch), "{ch} stays legacy");
         }

@@ -349,10 +349,11 @@ fn accept_bridges(ctl: UnixListener, bridges: Arc<Bridges>, hash: &str) {
 /// a version mismatch so the bridge can report it. A matching bridge then
 /// becomes the newest route until it disconnects.
 /// What the daemon serves, in its `Hello` to each bridge: `Connect` streams,
-/// `PortQuery` answers and host-opened `RPC` streams (always: which methods
-/// a daemon offers is `rpc.methods`' answer, see `rpc_server`). The bridge
-/// passes the host `own & these`.
-pub(crate) const DAEMON_CAPS: u32 = caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC;
+/// `PortQuery` answers, host-opened `RPC` streams (always: which methods
+/// a daemon offers is `rpc.methods`' answer, see `rpc_server`) and
+/// host-opened `ENDPOINT` streams (`endpoint_server`). The bridge passes the
+/// host `own & these`.
+pub(crate) const DAEMON_CAPS: u32 = caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC | caps::ENDPOINT;
 
 fn serve_bridge(mut conn: UnixStream, bridges: Arc<Bridges>, hash: &str) {
     // The bridge binary's own `Hello` caps: nonzero means its host will send
@@ -375,7 +376,10 @@ fn serve_bridge(mut conn: UnixStream, bridges: Arc<Bridges>, hash: &str) {
     let Ok(out) = conn.try_clone() else { return };
     let mux = Mux::new(out);
     mux.on_port_query(Arc::new(crate::listeners::lookup));
-    mux.on_host_open(Arc::new(|_, channel| crate::rpc_server::accept(channel)));
+    mux.on_host_open(Arc::new(|_, channel| match channel {
+        channel::ENDPOINT => crate::endpoint_server::accept(),
+        _ => crate::rpc_server::accept(channel),
+    }));
     Bridges::attach(&bridges, &mux, hello_caps);
     // Keepalive: a wedged bridge (stopped reading, so it also stops sending)
     // is caught by inbound silence; `on_dead` shuts the control connection,
@@ -387,7 +391,7 @@ fn serve_bridge(mut conn: UnixStream, bridges: Arc<Bridges>, hash: &str) {
             let _ = dead.shutdown(std::net::Shutdown::Both);
         });
     }
-    // The daemon accepts only host-opened `Open`s (`RPC`, above); it dials
+    // The daemon accepts only host-opened `Open`s (`RPC`, `ENDPOINT`, above); it dials
     // each `Connect` on its own thread so the frame reader never blocks on a
     // slow TCP handshake.
     mux.serve_with(conn, |_, _| None, |_, host, port, reply| {
@@ -738,8 +742,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn daemon_advertises_forwarding_port_info_and_rpc() {
-        assert_eq!(DAEMON_CAPS, caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC);
+    fn daemon_advertises_forwarding_port_info_rpc_and_endpoints() {
+        assert_eq!(DAEMON_CAPS, caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC | caps::ENDPOINT);
     }
 
     #[test]

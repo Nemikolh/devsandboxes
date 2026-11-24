@@ -25,6 +25,10 @@ pub mod control;
 // Desktop delivery of container notifications, fed by `bridge`'s notify sink.
 #[cfg(unix)]
 pub mod desktop;
+// Shared with the helper (its `endpoint_server`); the host's caller is
+// `serve::helper`. Each side uses its half of the handshake.
+#[allow(dead_code)]
+pub mod endpoint;
 mod escape;
 // Shared with the helper, which writes records; the host reads them
 // (`bridge`'s notify handler). Partly helper-only (`OUTBOX`, `encode`).

@@ -3327,8 +3327,8 @@ mod tests {
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
             assert_eq!(
                 bridge.peer_caps(),
-                Some(caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC),
-                "daemon advertises TCP_FORWARD, PORT_INFO and RPC"
+                Some(caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC | caps::ENDPOINT),
+                "daemon advertises TCP_FORWARD, PORT_INFO, RPC and ENDPOINT"
             );
 
             // Round-trip through the loopback echo server. Retry the connect a
@@ -3424,6 +3424,68 @@ mod tests {
                 assert!(Instant::now() < deadline, "the link outlived its bridge");
                 std::thread::sleep(Duration::from_millis(20));
             }
+            Ok(())
+        })
+    }
+
+    /// Docker-gated: an `ENDPOINT` stream over a managed bridge reaches a
+    /// unix socket in the container (a python echo server: busybox can't
+    /// listen on one), carries bytes both ways, passes our `Eof` on, and a
+    /// socket nobody listens on comes back refused.
+    #[test_utils::docker_test(helper)]
+    fn an_endpoint_stream_reaches_a_unix_socket_in_the_container_with_docker() -> Result<(), &'static str> {
+        use crate::serve::helper::{EndpointError, HelperClient};
+        use std::io::{Read, Write};
+
+        const ECHO: &str = "import socket\n\
+            s = socket.socket(socket.AF_UNIX)\n\
+            s.bind('/run/echo.sock')\n\
+            s.listen()\n\
+            while True:\n    \
+                c, _ = s.accept()\n    \
+                while (b := c.recv(4096)):\n        \
+                    c.sendall(b)\n    \
+                c.close()\n";
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let name = format!("devsandbox-endpoint-test-{stamp}");
+        let cleanup = || {
+            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
+        };
+        crate::test_support::with_cleanup(cleanup, || {
+            let run = ["run", "-d", "--name", &name, "python:3.13-alpine", "python3", "-c", ECHO];
+            assert!(ok(crate::test_support::runtime_cmd().args(run)));
+            let arch = install(&name, None).unwrap();
+            start_daemon(&name);
+            let board = BridgeBoard::default();
+            let none: Option<fn() -> Option<PathBuf>> = None;
+            let bridge = spawn_observed(&name, hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
+            assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
+            let client = HelperClient::new(board.clone(), |_| {});
+
+            // The server may not have bound its socket yet.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut conn = loop {
+                match client.open_endpoint(&name, "/run/echo.sock") {
+                    Ok(conn) => break conn,
+                    Err(EndpointError::Refused(_)) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
+                    Err(e) => panic!("open_endpoint: {e}"),
+                }
+            };
+            let Conn::Unix(s) = &conn else { unreachable!() };
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            conn.write_all(b"ping\n").unwrap();
+            let mut buf = [0u8; 5];
+            conn.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"ping\n");
+            conn.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut rest = Vec::new();
+            conn.read_to_end(&mut rest).unwrap();
+            assert!(rest.is_empty(), "the server closed on our Eof: {rest:?}");
+
+            let Err(EndpointError::Refused(why)) = client.open_endpoint(&name, "/run/nope.sock") else {
+                panic!("a missing socket was not refused")
+            };
+            assert_eq!(why, "no such socket (/run/nope.sock)");
             Ok(())
         })
     }
