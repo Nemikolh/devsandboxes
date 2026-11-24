@@ -54,7 +54,6 @@ pub fn describe(params: &Value) -> String {
     format!("{} of {}", field("name"), field("instance"))
 }
 
-/// The open's target in `state`, or its refusal.
 pub fn resolve(params: Value, state: &State) -> Result<Target, ApiError> {
     let p: Params = api::parse(params)?;
     if p.machine.is_some() {

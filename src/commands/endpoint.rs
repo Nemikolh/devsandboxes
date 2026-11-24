@@ -121,7 +121,6 @@ mod tests {
         assert_eq!(got, b"hi down");
     }
 
-    /// The endpoint ending first ends the pipe though input is still open.
     #[test]
     fn the_endpoints_eof_ends_it_with_input_open() {
         let (stream, far) = Stream::pair().unwrap();

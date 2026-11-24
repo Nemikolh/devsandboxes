@@ -126,7 +126,6 @@ impl CallError {
     }
 }
 
-/// Why an endpoint stream didn't open.
 #[derive(Debug)]
 pub enum EndpointError {
     /// As [`CallError::NoBridge`].
