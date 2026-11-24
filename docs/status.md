@@ -13,9 +13,10 @@ limitation means editing this file in the same commit.
 ## In progress
 
 - **instances** (agents): background agents in their instance, driven
-  from zidane's GUI through instance endpoints. Phase 1, local endpoints:
-  in progress; endpoints over the fleet and agent-to-agent reads after.
-  → [plan](plans/active/background-agents.md)
+  from zidane's GUI through instance endpoints. Built: local endpoints
+  (phase 1: feature-declared, `endpoint.open`, `devsandbox endpoint`,
+  wake on open). Next: endpoints over the fleet, then agent-to-agent
+  reads. → [plan](plans/active/background-agents.md)
 
 ## Planned
 
@@ -580,6 +581,16 @@ is frozen: no new work on it.
 - Unix-only: the daemon and everything that needs it (dashboard, `api`,
   `machine`, `port`, `-d`, `--machine`, the ssh-agent relay). Off unix,
   verbs run in the CLI process. → [platform support](architecture/daemon/platform-support.md)
+- An `endpoint.open` that wakes a stopped instance runs its `start` with
+  the daemon's env, not the client's (an endpoint client sends none), and
+  never signs a changed config on the authority; the client sees no
+  progress while it waits, and a running instance whose helper never
+  comes up answers `not-running` only after `endpoint_open::BRIDGE_WAIT`.
+  → [client-server](architecture/daemon/client-server.md); `OpenWake::ensure_started`
+- An endpoint stream ends when both directions do: a client that closes
+  while the endpoint server ignores EOF and stays silent leaves the
+  splice waiting until the server writes or closes.
+  → `endpoint_open::splice`
 - Every live forward is an idle holder, so a running instance with
   `forwardPorts` or a saved ad-hoc forward keeps the daemon up forever.
   → [role](architecture/daemon/role.md); `Shared::holders`

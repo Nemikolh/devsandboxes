@@ -1,6 +1,11 @@
 # Background agents
 
-Status: agreed; phase 1 (local endpoints) in progress. zidane first, any
+Status: agreed; phase 1 (local endpoints) shipped, phase 2 next. Phase 1
+lives in [client-server](../../architecture/daemon/client-server.md)
+(*Endpoint streams*), the API reference's *Endpoints*, the helper's
+[protocol](../../architecture/helper/protocol.md) (*Endpoints*) and
+[images-and-features](../../architecture/instances/images-and-features.md).
+zidane first, any
 agent with a headless server after. Running an agent in the sandbox needs
 [agent-credentials](../explore/agent-credentials.md) (an agent in the
 sandbox has no model key); endpoints need [helper-rpc](helper-rpc.md)'s
