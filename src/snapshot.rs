@@ -133,6 +133,9 @@ pub struct InstanceRow {
     /// (`state::Instance::build_notes`).
     #[serde(default)]
     pub build_notes: Vec<String>,
+    /// The names of its endpoints (`state::Instance::endpoints`), sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<String>,
     /// Still being materialized, or failed; absent once ready. Takes over
     /// the STATUS column from `status` while set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1078,6 +1081,7 @@ fn instance_row(
         }),
         github_repos: inst.github_repos.clone(),
         build_notes: inst.build_notes.clone(),
+        endpoints: inst.endpoints.iter().map(|e| e.name.clone()).collect(),
         phase,
         root: inst.config_dir.as_ref().map(|d| d.display().to_string()),
         mesh_root: None,
@@ -1193,6 +1197,23 @@ extends = "does-not-exist"
         let row = instance_row("a", &state.instances["a"], None, &ps, &stats, &resolved, 0);
         assert!(row.done);
         assert_eq!(serde_json::to_value(&row).unwrap()["done"], true);
+    }
+
+    /// Names only, and absent from the JSON when there are none.
+    #[test]
+    fn instance_row_carries_endpoint_names() {
+        let mut state: crate::state::State = toml::from_str(
+            "[instance.a]\nsandbox = \"web\"\ncontainer = \"c\"\nfolder = \"/f\"\nworkspace = \"/w\"\ncreated_unix = 0\n",
+        )
+        .unwrap();
+        let (ps, stats, resolved) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
+        let row = instance_row("a", &state.instances["a"], None, &ps, &stats, &resolved, 0);
+        assert!(row.endpoints.is_empty());
+        assert!(serde_json::to_value(&row).unwrap().get("endpoints").is_none());
+        let endpoint = |name: &str| crate::endpoints::Endpoint { name: name.into(), socket: format!("/run/{name}.sock") };
+        state.instances.get_mut("a").unwrap().endpoints = vec![endpoint("logs"), endpoint("zidane")];
+        let row = instance_row("a", &state.instances["a"], None, &ps, &stats, &resolved, 0);
+        assert_eq!(serde_json::to_value(&row).unwrap()["endpoints"], serde_json::json!(["logs", "zidane"]));
     }
 
     fn facts(services: &[&str], profiles: &[&str]) -> SandboxFacts {

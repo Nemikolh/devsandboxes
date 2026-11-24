@@ -325,7 +325,7 @@ mod tests {
             done: false,
             profile: None,
             profile_disallowed: false,
-            browser_sandbox: None, github_repos: Vec::new(), build_notes: Vec::new(),
+            browser_sandbox: None, github_repos: Vec::new(), build_notes: Vec::new(), endpoints: Vec::new(),
             phase: None,
             root: None,
             mesh_root: None,

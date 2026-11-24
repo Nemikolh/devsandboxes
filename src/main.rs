@@ -7,6 +7,7 @@ mod config_identity;
 mod credentials;
 mod daemon_config;
 mod devsbd;
+mod endpoints;
 mod exe;
 mod features;
 mod inbox;

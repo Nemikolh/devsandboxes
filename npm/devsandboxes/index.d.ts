@@ -60,6 +60,8 @@ export interface InstanceRow {
   github_repos: string[];
   /** What its last `run`, `rebuild` or `start` printed worth keeping (identity, browser sandbox, GitHub fence, `warning:`/`note:` lines), a failed one's included. */
   build_notes: string[];
+  /** The names of the endpoints its features declare, sorted; absent when none. */
+  endpoints?: string[];
   /** Still being created, or failed; absent once ready. Shown instead of `status` while set. */
   phase?: PhaseRow;
   /** The config root it was made from; `null` for instances older than that record. */

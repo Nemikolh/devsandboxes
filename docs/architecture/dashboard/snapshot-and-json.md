@@ -27,7 +27,9 @@ state and `Snapshot.error` says why.
   `instance_id`, `dispatcher`, `done`, `profile` (absent when none),
   `profile_disallowed`, `browser_sandbox` (`tool_env::label` of the
   recorded check, `null` when unknown), `github_repos`, `build_notes`
-  (`Instance::build_notes`), `phase` (`PhaseRow`, absent once ready),
+  (`Instance::build_notes`), `endpoints` (the names of
+  `Instance::endpoints`, sorted, absent when none), `phase` (`PhaseRow`,
+  absent once ready),
   `root`, `machine`.
 - `SandboxRow`: every configured sandbox, resolved or not (source `?`):
   source, folder, services, `extends`, config/build hashes, `issues`,

@@ -33,6 +33,8 @@ pub(super) struct FeatureContainerOpts {
     /// Every enabled feature's credential claims, by feature ref, in config
     /// order (`claims::wire` decides which apply).
     pub(super) claims: Vec<(String, crate::credentials::claim::Claim)>,
+    /// Every enabled feature's endpoints, unique by name across them.
+    pub(super) endpoints: Vec<crate::endpoints::Endpoint>,
 }
 
 /// Whether to pass `--privileged`, plus the warnings to print. Requested by the
@@ -81,6 +83,7 @@ pub(super) fn feature_container_opts(
         bind_dirs: Vec::new(),
         privileged_by: Vec::new(),
         claims: Vec::new(),
+        endpoints: Vec::new(),
     };
     let Some(features) = &props.features else {
         return Ok(opts);
@@ -90,6 +93,7 @@ pub(super) fn feature_container_opts(
         .filter_map(|arg| parse_shorthand(arg).ok().map(|(_, _, target, _)| target))
         .collect();
     taken.insert(workspace.to_string());
+    let mut endpoints: Vec<(String, Vec<crate::endpoints::Endpoint>)> = Vec::new();
     for (reference, options) in features {
         if feature_option_values(options)
             .with_context(|| format!("feature `{reference}`: invalid options"))?
@@ -104,6 +108,7 @@ pub(super) fn feature_container_opts(
             opts.privileged_by.push(reference.clone());
         }
         opts.claims.extend(feature.metadata.credentials.iter().map(|c| (reference.clone(), c.clone())));
+        endpoints.push((reference.clone(), feature.metadata.endpoints.clone()));
         for mount in &feature.metadata.mounts {
             let mut resolved = mount.resolve(ctx)?;
             // The feature schema's mounts can't say `readonly`; an update's
@@ -138,6 +143,7 @@ pub(super) fn feature_container_opts(
             }
         }
     }
+    opts.endpoints = crate::endpoints::collect(endpoints.iter().map(|(r, e)| (r.as_str(), e.as_slice())))?;
     Ok(opts)
 }
 

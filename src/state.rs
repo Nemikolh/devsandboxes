@@ -157,6 +157,10 @@ pub struct Instance {
     /// `rebuild`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claims: Vec<crate::credentials::instance::InstanceClaim>,
+    /// Its enabled features' endpoints (`crate::endpoints`), in name order,
+    /// taken at `run` and replaced by `rebuild`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<crate::endpoints::Endpoint>,
     /// With intercept claims: the shared proxy port, the container's own
     /// proxy env and its CA trust (`credentials::instance::Intercept`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -695,6 +699,7 @@ mod tests {
                     }],
                     git_hosts: Vec::new(),
                 }],
+                endpoints: vec![crate::endpoints::Endpoint { name: "zidane".into(), socket: "/run/zidane.sock".into() }],
                 intercept: Some(crate::credentials::instance::Intercept {
                     port: 29001,
                     hosts: vec!["api.github.com".into()],
@@ -744,6 +749,7 @@ mod tests {
         assert_eq!(back.instances["repo-abc1"].incarnation.as_deref(), Some("Zx9"));
         assert_eq!(back.instances["repo-abc1"].claims, state.instances["repo-abc1"].claims);
         assert_eq!(back.instances["repo-abc1"].intercept, state.instances["repo-abc1"].intercept);
+        assert_eq!(back.instances["repo-abc1"].endpoints, state.instances["repo-abc1"].endpoints);
         assert_eq!(back.instances["repo-abc1"].created_unix, state.instances["repo-abc1"].created_unix);
         assert_eq!(back.instances["repo-abc1"].github_repos, ["o/r"]);
         assert_eq!(back.instances["repo-abc1"].build_notes, ["warning: w"]);

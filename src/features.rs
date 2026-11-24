@@ -21,6 +21,7 @@ use serde::Deserialize;
 
 use crate::config::Mount;
 use crate::credentials::claim::{self, Claim};
+use crate::endpoints::{self, Endpoint};
 use crate::updates::{self, Update};
 
 /// The layer mediaType carrying a feature's tarball.
@@ -337,6 +338,10 @@ pub struct FeatureMetadata {
     /// `mounts`.
     #[serde(skip)]
     pub updates: Vec<Update>,
+    /// `customizations.devsandbox.endpoints`, validated at parse, in name
+    /// order.
+    #[serde(skip)]
+    pub endpoints: Vec<Endpoint>,
 }
 
 /// One entry in a feature's `options` map. Only `default` is acted on for now;
@@ -355,6 +360,7 @@ impl FeatureMetadata {
         let customizations = md.customizations.take();
         md.credentials = claim::from_customizations(&feature, customizations.as_ref())?;
         md.updates = updates::from_customizations(&feature, customizations.as_ref(), &md.mounts)?;
+        md.endpoints = endpoints::from_customizations(&feature, customizations.as_ref())?;
         Ok(md)
     }
 
@@ -1241,6 +1247,21 @@ mod tests {
         ]}}}"#;
         let e = format!("{:#}", FeatureMetadata::parse(bad).unwrap_err());
         assert!(e.contains("feature `gh`: update `gh`: `mount`"), "{e}");
+    }
+
+    #[test]
+    fn metadata_reads_endpoints() {
+        let json = r#"{"id": "zidane", "customizations": {"devsandbox": {"endpoints": {
+            "zidane": {"socket": "/run/zidane/agent.sock"}
+        }}}}"#;
+        let md = FeatureMetadata::parse(json).unwrap();
+        assert_eq!(md.endpoints.len(), 1);
+        assert_eq!((md.endpoints[0].name.as_str(), md.endpoints[0].socket.as_str()), ("zidane", "/run/zidane/agent.sock"));
+        assert!(FeatureMetadata::parse(r#"{"id": "node"}"#).unwrap().endpoints.is_empty());
+
+        let bad = r#"{"id": "zidane", "customizations": {"devsandbox": {"endpoints": {"z": {"socket": "z.sock"}}}}}"#;
+        let e = format!("{:#}", FeatureMetadata::parse(bad).unwrap_err());
+        assert!(e.contains("feature `zidane`: endpoint `z`: `socket`"), "{e}");
     }
 
     #[test]

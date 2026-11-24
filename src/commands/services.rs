@@ -1247,6 +1247,7 @@ ports = ["5432:5432"]
             incarnation: None,
             intercept: None,
             claims: Vec::new(),
+            endpoints: Vec::new(),
             progress: None,
             github_repos: Vec::new(),
             build_notes: Vec::new(),

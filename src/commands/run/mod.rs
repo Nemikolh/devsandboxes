@@ -293,6 +293,7 @@ pub fn run(
         incarnation: None,
         intercept: None,
         claims: Vec::new(),
+        endpoints: Vec::new(),
         github_repos: Vec::new(),
         build_notes: Vec::new(),
         git_env: Default::default(),
@@ -1045,6 +1046,7 @@ pub(crate) fn materialize(
         forwarded_ports,
         incarnation: Some(wired.incarnation),
         claims: wired.claims,
+        endpoints: feature.endpoints,
         intercept: wired.intercept,
         github_repos,
         // So far: `Tracker::finish`/`fail` record the rest.
@@ -1502,6 +1504,7 @@ mod tests {
             incarnation: None,
             intercept: None,
             claims: Vec::new(),
+            endpoints: Vec::new(),
             progress: None,
             github_repos: Vec::new(),
             build_notes: Vec::new(),
