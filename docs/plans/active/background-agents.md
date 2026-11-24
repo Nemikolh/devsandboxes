@@ -1,10 +1,10 @@
 # Background agents
 
-Status: explored, not agreed. zidane first, any agent with a headless
-server after. Needs [agent-credentials](agent-credentials.md) (an agent in
-the sandbox has no model key), [helper-rpc](../active/helper-rpc.md)
-(host → `devsbd` requests) and the fleet's routed streams
-([fleet](../active/fleet.md),
+Status: agreed; phase 1 (local endpoints) in progress. zidane first, any
+agent with a headless server after. Running an agent in the sandbox needs
+[agent-credentials](../explore/agent-credentials.md) (an agent in the
+sandbox has no model key); endpoints need [helper-rpc](helper-rpc.md)'s
+host-opened channels and the fleet's routed streams ([fleet](fleet.md),
 [ADR 0046](../../decisions/0046-routed-streams-are-end-to-end-sessions.md)).
 
 ## Goal
@@ -74,7 +74,7 @@ member identity and trust, the instance's profile, the sandbox's config.
 An endpoint stream is a routed stream, so ADR 0046's session already
 seals it between the client's daemon and the instance's host
 (`Shared::serve_routed`, `Shared::serve_route`; with
-[mtls-links](../active/mtls-links.md), the inner TLS session that plan
+[mtls-links](mtls-links.md), the inner TLS session that plan
 gives routed streams). The destination daemon then hands it to `devsbd`
 over the helper bridge, which is local to that host.
 
@@ -101,47 +101,89 @@ The daemon decides before it splices, from what it knows itself:
 
 ### An agent reading other sessions
 
-A request from instance A for instance B's sessions goes `devsbd` (A) →
-A's daemon, which knows the caller from the bridge, → B's host, which
-checks, then splices to B's zidane, which serves only its own sessions:
+A reads B's sessions through B's endpoint. A's `devsbd` asks A's host
+(a `CONTROL` request, the caller known from the bridge) to open B's
+endpoint; the host checks, then splices. The stream's header, written by
+devsandbox, names the caller `instance:<A>` instead of `user`, so B's
+zidane serves it read-only. devsandbox keeps no session index of its
+own: listing sessions is zidane's protocol.
+
 
 - **Never across profiles.** A and B in different profiles: refused,
   whatever any config says, like the broker's never-routes. An instance in
   no profile reads none and is read by none.
 - **Within one profile, only by opt-in.** A and B both in `work`: refused
-  unless A's sandbox config grants reads of B's sandbox (an
-  `access.sessions`-style entry naming sandboxes or `*`).
+  unless A's sandbox config names B's sandbox (or `*`) in a list of its
+  own, like `dispatcher.spawn`. Not under `access`, whose keys are
+  credential kinds (`claim::check_kind`); proposed
+  `read-agents = ["web", "*"]`, named in phase 3.
 - Read-only: the grant is to list and read transcripts, never to post into
   another session or drive its agent.
 
 ### Lifetime
 
-An instance with a running agent session holds off idle stops, and a
-client opening an endpoint on a stopped instance starts it (the daemon's
-`start`), so "background" survives both directions.
+devsandbox never stops an instance for being idle; an agent's instance
+runs until someone stops it (zidane's devsandboxes extension stops one
+after its own idle limit, which a background agent turns off). A client
+opening an endpoint on a stopped instance starts it (the daemon's
+`start`).
 
 ## Primitives devsandbox needs
 
-1. Model credentials through the broker ([agent-credentials](agent-credentials.md)
+1. Model credentials through the broker ([agent-credentials](../explore/agent-credentials.md)
    step 1): an agent in the sandbox has nothing else to log in with.
 2. Instance endpoints, declared by features, served by the daemon locally
    and over routed streams, authorized per stream.
 3. Caller identity for in-sandbox requests (the bridge's instance) as an
    authorization input, and the profile wall in the daemon.
-4. An agent-session index per instance (for the GUI to list, and for the
-   read grant to name), maybe on helper sessions' `session.ls`.
-5. Agent activity holding off idle stops; an endpoint open waking a stopped
-   instance.
+4. An endpoint open waking a stopped instance.
 
 zidane's side: a headless server that trusts its one local socket, and a
 GUI that lists instances' agents (`ps --json` or the daemon's API) and
 connects through the endpoint instead of through its own pairing.
 
+## Rollout
+
+### Phase 1: local endpoints
+
+1. **Endpoints in feature metadata.** `customizations.devsandbox.endpoints`
+   (`{ "<name>": { "socket": "/abs/path" } }`, names
+   `[a-z0-9][a-z0-9-]*`, unique across an instance's features), parsed in
+   `FeatureMetadata::parse` beside credentials and updates, recorded on
+   `state::Instance` at `run` and kept by `rebuild`; `InstanceRow::endpoints`
+   (names only) in the snapshot and the npm typings.
+2. **The helper's `ENDPOINT` channel.** A host-opened flowing channel and
+   cap bit (additive, ADR 0023); its header is the socket path from the
+   host's record; `devsbd` dials it and splices, or answers a refusal.
+3. **`endpoint.open { instance, name }`** on the daemon API: local
+   clients of the daemon's own user, the connection handed off to the
+   stream like `link.attach`; errors `no-endpoint`, `not-running`, no
+   bridge or cap. devsandbox writes the first line the endpoint reads,
+   `{"caller":"user"}`.
+4. **`devsandbox endpoint <instance> <name>`**: stdin/stdout piped to
+   the endpoint, a transport any client can spawn.
+5. **Wake on open**: a stopped instance is started first, unless the
+   caller asks not to.
+
+### Phase 2: endpoints over the fleet
+
+`ENDPOINT` as a routed stream's inner channel (`lent::Channel`,
+`route::channel_byte` / `channel_of`, `Header::check`, a
+`Shared::serve_channel` arm, link caps), gated like `PTY`
+(`fleet::pty::gate`); `devsandbox endpoint <machine>/<instance> <name>`.
+
+### Phase 3: agent to agent
+
+A new `CONTROL` op (`commands::dispatch`): the profile wall first (the
+two instances' profiles differ, or either has none: denied, before any
+config is read), then A's opt-in list, then B's endpoint opened with
+caller `instance:<A>`; B on another member after phase 2.
+
 ## Open questions
 
 - **The client end.** The user's daemon is enough for a GUI on a member;
   zidane's web and phone apps on a non-member need a client key and a way
-  to enroll it (join tokens, [explore](join-tokens.md)).
+  to enroll it (join tokens, [explore](../explore/join-tokens.md)).
 - **One endpoint channel or many.** zidane's protocol multiplexes its own
   streams; whether endpoints are one byte stream each or carry
   sub-streams is the endpoint's business, or the mux's.

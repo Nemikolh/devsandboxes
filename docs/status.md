@@ -12,7 +12,10 @@ limitation means editing this file in the same commit.
 
 ## In progress
 
-Nothing.
+- **instances** (agents): background agents in their instance, driven
+  from zidane's GUI through instance endpoints. Phase 1, local endpoints:
+  in progress; endpoints over the fleet and agent-to-agent reads after.
+  → [plan](plans/active/background-agents.md)
 
 ## Planned
 
@@ -179,9 +182,6 @@ is frozen: no new work on it.
   runtimes; the host reaches them through `host_git` and the helper).
 - **credentials** (agents): zidane's and other agents' credentials through
   the broker. → [explore](plans/explore/agent-credentials.md)
-- **instances** (agents): background agents run in their instance and
-  driven from zidane's GUI through instance endpoints over routed
-  streams. → [explore](plans/explore/background-agents.md)
 - **instances**: auto-mount a shared `.agents/skills` folder read-only into
   every instance. → [plan](plans/explore/agents-skills.md)
 - **daemon**: `rename`, `profile`, `done`/`undone`, a local `gc`, `service ls` as daemon verbs
