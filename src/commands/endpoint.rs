@@ -2,7 +2,10 @@
 //! piped to an instance's endpoint, through the daemon's `endpoint.open`
 //! (docs/reference/api.md, *Endpoints*), like `ssh -W`: a transport any
 //! client can spawn. Stdout carries the endpoint's bytes and nothing else;
-//! errors and warnings go to stderr.
+//! errors and warnings go to stderr. The daemon wakes a stopped instance
+//! first unless `--no-start`; its start's output stays in the daemon
+//! (`serve.log`, the build log), so nothing reaches stdout before the
+//! endpoint's bytes.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
@@ -16,7 +19,7 @@ use crate::serve::endpoint::Stream;
 use crate::serve::machines::{Where, parse_name};
 use crate::state::State;
 
-pub fn endpoint(instance: &str, name: &str) -> Result<()> {
+pub fn endpoint(instance: &str, name: &str, start: bool) -> Result<()> {
     if client::in_process() {
         bail!("`devsandbox endpoint` needs devsandbox serve, not --in-process");
     }
@@ -24,7 +27,7 @@ pub fn endpoint(instance: &str, name: &str) -> Result<()> {
     let key = resolve_instance(&State::load()?, &instance)?;
     let conn = client::connect(&crate::serve::endpoint::socket_dir()?, "cli")
         .context("`devsandbox endpoint` needs devsandbox serve")?;
-    let (stream, early) = open(conn, &key, name)?;
+    let (stream, early) = open(conn, &key, name, start)?;
     pipe(io::stdin(), io::stdout().lock(), stream, &early)
 }
 
@@ -37,11 +40,11 @@ fn local_name(arg: &str) -> Result<String> {
     }
 }
 
-/// `endpoint.open` for `instance` (its exact `state.toml` key) on `conn`:
-/// the endpoint's stream and the bytes of it read with the answer, or the
-/// daemon's refusal as the error.
-pub(crate) fn open(mut conn: Conn, instance: &str, name: &str) -> Result<(Stream, Vec<u8>)> {
-    let r = conn.call("endpoint.open", json!({ "instance": instance, "name": name }))?;
+/// `endpoint.open` for `instance` (its exact `state.toml` key) on `conn`,
+/// woken first when `start`: the endpoint's stream and the bytes of it read
+/// with the answer, or the daemon's refusal as the error.
+pub(crate) fn open(mut conn: Conn, instance: &str, name: &str, start: bool) -> Result<(Stream, Vec<u8>)> {
+    let r = conn.call("endpoint.open", json!({ "instance": instance, "name": name, "start": start }))?;
     if let Some(e) = r.error {
         bail!("{}", e.message);
     }

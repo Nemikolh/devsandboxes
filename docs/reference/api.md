@@ -121,7 +121,7 @@ absent otherwise (`confirm` included; `approve`: *Verbs*).
 | `conflict` | what the request was based on changed meanwhile: a config file edited since its findings were read (`config.migrate`) |
 | `unsupported` | valid, but this target can't do it: a YAML config isn't rewritten (`config.migrate`); the message says what to do instead |
 | `no-endpoint` | the instance declares no endpoint of that name; the message lists the ones it declares (*Endpoints*) |
-| `not-running` | the instance isn't running: no live bridge to its helper (*Endpoints*) |
+| `not-running` | the instance isn't running, or its helper didn't come up once woken: no live bridge to its helper (*Endpoints*) |
 | `bind-failed` | a forward's host port couldn't be bound (in use, privileged, an address not on this host) |
 | `failed` | a verb exited non-zero; `data`: `{"exit": n, "instance": name \| null}` (*Verbs*). Also a machine that couldn't be reached: ssh failed, the hello failed or the protocols differ, the link is `unreachable` (*Machines*) |
 | `confirm` | an `rm` sent with `ask: true` needs an answer; `message` is the question, nothing was removed (*Verbs*) |
@@ -916,9 +916,17 @@ stdout to the stream.
 
 ### `endpoint.open`
 
-Params: `{"instance": "<name or id>", "name": "<endpoint>"}`, no other
-field. `instance` is an exact name or instance id in `state.toml`, as for
-`instances.attach`. For this user's local clients only.
+Params: `{"instance": "<name or id>", "name": "<endpoint>", "start":
+true}`, no other field. `instance` is an exact name or instance id in
+`state.toml`, as for `instances.attach`. `start` (default `true`) wakes an
+instance with no live bridge: its container stopped, the daemon runs the
+`start` verb on it (from its recorded config root, with the daemon's env;
+an already running container is never started again), then waits up to
+60 s for its helper's bridge and opens the endpoint. The request is held
+meanwhile, with no notifications: the start's output stays in its build
+log and `serve.log`. A client hanging up during the wake drops the open;
+the start runs to its end. `start: false` answers `not-running` instead.
+For this user's local clients only.
 
 Result: `{"ok": true}`, and from then on the connection is no longer JSON
 lines: its bytes are the endpoint socket's, both ways. The first line the
@@ -942,10 +950,11 @@ subscribed connection), `unsupported` (a `machine`: endpoints on machines
 are not supported yet; or the instance's helper has no endpoints: restart
 the instance), `not-found` (no such instance), `no-endpoint` (the
 instance declares no endpoint `name`: the message lists the ones it
-declares), `not-running` (no live bridge to the instance: not running, no
-helper, or its handshake isn't done), `failed` (the helper couldn't reach
-the socket, nobody listening on it included, or the stream failed to
-open: the message says why), `internal` (`state.toml` doesn't read, or a
+declares), `not-running` (no live bridge to the instance: with `start:
+false`, not running, no helper, or its handshake isn't done; woken, its
+helper didn't come up within 60 s), `failed` (the wake's start failed, its
+message given; or the helper couldn't reach the socket, nobody listening
+on it included, or the stream failed to open: the message says why), `internal` (`state.toml` doesn't read, or a
 daemon without a host side).
 
 ## Forwards

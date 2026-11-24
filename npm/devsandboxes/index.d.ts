@@ -853,6 +853,8 @@ export interface EndpointOpenParams {
   instance: string;
   /** One of the instance's `endpoints` (its row's names). */
   name: string;
+  /** Start a stopped instance first and wait for its helper (default `true`); `false` answers `not-running`. */
+  start?: boolean;
 }
 
 /** A forward `forwards.add()` bound. */
@@ -2222,7 +2224,8 @@ export interface ApiMethods {
   /**
    * Local clients only. After the `ok` the connection is the endpoint socket's raw byte stream (its
    * first line `{"caller":"user"}`, written by devsandbox), so open it on a connection of its own.
-   * `no-endpoint` lists the declared names; `not-running` without a live bridge.
+   * `no-endpoint` lists the declared names. A stopped instance is started first (the request held, up to
+   * the start plus 60 s for its helper) unless `start: false`; `not-running` without a live bridge then.
    */
   'endpoint.open': { params: EndpointOpenParams; result: OkResult };
   /** Verbs hold the connection until they exit (or a `detach` answer); hanging up cancels. */

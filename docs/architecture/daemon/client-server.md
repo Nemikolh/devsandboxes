@@ -42,7 +42,7 @@ Two ways in:
 
 An instance's endpoints (a name and an in-container unix socket, declared
 by its features, recorded as `state::Instance::endpoints`) are reached
-through the daemon: `endpoint.open {instance, name}` turns the connection
+through the daemon: `endpoint.open {instance, name, start}` turns the connection
 it comes on into that socket's byte stream
 ([api.md](../../reference/api.md#endpoints)).
 
@@ -57,6 +57,24 @@ it comes on into that socket's byte stream
   ([helper/bridges.md](../helper/bridges.md#host--container-requests)),
   its failures mapped by `endpoint_open::refusal` (no bridge is
   `not-running`).
+- No bridge and `start` (the default): `endpoint_open::open_waking` wakes
+  the instance, through `daemon::OpenWake`. Under a per-instance lock
+  (`Shared::waking`, so two racing opens start it once) it asks the
+  runtime whether the container runs (`endpoint_open::needs_start`); a
+  running one is only waited for, never started again (that would rerun
+  `postStartCommand`). A stopped one gets the `start` verb exactly as a
+  client's (`verbs::parse` + `verbs::serve`: its subprocess, spool files
+  and `serve.log` lines), from the instance's `config_dir`, with the
+  daemon's env (`Shared::peer_env`: an endpoint client sends none).
+  `daemon::WakePeer` stands for the connection: it sends no `output` or
+  `progress` (nothing may precede the answer on what becomes a byte
+  stream), and a hang-up doesn't cancel the start, it only drops the
+  open. Then the host poll is asked to reconcile the container's bridge
+  (`Bridging::reconcile_now` / `wait_ready`, as `bridges.ensure`), retried
+  `endpoint_open::RETRY` apart until `endpoint_open::BRIDGE_WAIT`, and the
+  endpoint opened over it. The start failing is `failed`; no bridge by
+  the deadline is `not-running`; a bridge without `ENDPOINT` is
+  `unsupported`.
 - Before the answer goes out the daemon writes the caller line
   (`endpoints::Caller::line`, `{"caller":"user"}`) into the stream: the
   first line the endpoint's server reads is always devsandbox's, so it
@@ -69,7 +87,9 @@ it comes on into that socket's byte stream
   stream ends once both directions have. A daemon exit drops the
   bridges, which ends it too.
 - One `serve.log` line per open and per refusal: `<connection>:
-  endpoint.open <name> of <instance>, caller user`, or `refused …: <why>`.
+  endpoint.open <name> of <instance>, caller user`, or `refused …: <why>`;
+  a wake adds `…: starting <instance> for it` (and the verb's own lines),
+  or `…: the client left during the wake`.
 - The CLI client is `devsandbox endpoint <instance> <name>`
   (`commands::endpoint`): it resolves the name with
   `commands::resolve_instance` and sends the exact key, connects with the

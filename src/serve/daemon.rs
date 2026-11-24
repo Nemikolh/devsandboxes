@@ -51,6 +51,7 @@
 //! this connection. Such a verb has no spool here, so a drain cuts it like a
 //! hang-up (cancelled there unless `detach`).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -824,6 +825,9 @@ struct Shared {
     helper: OnceLock<helper::HelperClient>,
     /// How verbs run; unset only in tests that build a bare `Shared`.
     runner: OnceLock<verbs::Runner>,
+    /// Per instance key, held by an `endpoint.open` across its wake's
+    /// is-it-running check and start.
+    waking: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     /// The verbs not reaped yet, a predecessor's adopted ones included: the
     /// `verbs` holder count.
     verbs: Arc<verbs::InFlight>,
@@ -937,6 +941,7 @@ impl Shared {
             forwards: OnceLock::new(),
             helper: OnceLock::new(),
             runner: OnceLock::new(),
+            waking: Mutex::default(),
             verbs: Arc::default(),
             remote_verbs: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
@@ -2323,7 +2328,7 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
         // Before `machine` routing: its `machine` is where this host attaches.
         "instances.attach" => return Some(instances_attach(req.id, req.params, shared, conn)),
         // Takes `machine` itself (refused for now).
-        "endpoint.open" => return Some(endpoint_open(req.id, req.params, shared, conn)),
+        "endpoint.open" => return endpoint_open(req.id, req.params, shared, conn),
         // A peer's only: never routed by a `machine` (it refuses one).
         "open.deliver" => return Some(open_deliver(req.id, req.params, shared, conn)),
         _ => {}
@@ -2787,35 +2792,43 @@ fn link_attach(id: Option<u64>, params: &Value, shared: &Shared, conn: &mut Conn
     Response::ok(id, json!({ "ok": true, "trust": trust }))
 }
 
-/// `endpoint.open {instance, name}`: this user's local client asks for one
-/// of an instance's endpoints (docs/reference/api.md, `endpoint.open`).
-/// Once its `ok` is out the connection is that endpoint's stream
-/// (`ConnState::handoff`), whose first line, written here before any of
-/// the client's bytes, names the caller. As for `link.attach {channel}`,
-/// bytes buffered past the request or a subscribed connection refuse it.
-/// One `serve.log` line per open and per refusal.
-fn endpoint_open(id: Option<u64>, params: Value, shared: &Shared, conn: &mut ConnState) -> Response {
+/// `endpoint.open {instance, name, start}`: this user's local client asks
+/// for one of an instance's endpoints (docs/reference/api.md,
+/// `endpoint.open`), the request held while a stopped instance is woken
+/// ([`OpenWake`]). Once its `ok` is out the connection is that endpoint's
+/// stream (`ConnState::handoff`), whose first line, written here before
+/// any of the client's bytes, names the caller. As for `link.attach
+/// {channel}`, bytes buffered past the request or a subscribed connection
+/// refuse it. One `serve.log` line per open and per refusal. `None`: the
+/// client left during the wake; nothing is answered.
+fn endpoint_open(id: Option<u64>, params: Value, shared: &Shared, conn: &mut ConnState) -> Option<Response> {
     let caller = crate::endpoints::Caller::User;
     let what = endpoint_open::describe(&params);
-    match open_endpoint(params, shared, conn, caller) {
-        Ok(endpoint) => {
+    match open_endpoint(id, params, shared, conn, caller, &what) {
+        Ok(Some(endpoint)) => {
             log(&format!("{}: endpoint.open {what}, caller user", conn.label()));
             conn.handoff = Some(Takeover::Endpoint(endpoint));
-            Response::ok(id, json!({ "ok": true }))
+            Some(Response::ok(id, json!({ "ok": true })))
+        }
+        Ok(None) => {
+            log(&format!("{}: endpoint.open {what}: the client left during the wake", conn.label()));
+            None
         }
         Err(e) => {
             log(&format!("{}: refused endpoint.open {what}, caller user: {}", conn.label(), e.message));
-            Response::err(id, e.code, e.message)
+            Some(Response::err(id, e.code, e.message))
         }
     }
 }
 
 fn open_endpoint(
+    id: Option<u64>,
     params: Value,
     shared: &Shared,
     conn: &ConnState,
     caller: crate::endpoints::Caller,
-) -> Result<crate::devsbd::mux::Conn, api::ApiError> {
+    what: &str,
+) -> Result<Option<crate::devsbd::mux::Conn>, api::ApiError> {
     if !matches!(conn.table, Table::Full) || !conn.own_user {
         return Err(api::ApiError::denied("`endpoint.open` is for this user's own local clients"));
     }
@@ -2830,11 +2843,116 @@ fn open_endpoint(
     let Some(client) = shared.helper.get() else {
         return Err(api::ApiError::internal(anyhow::anyhow!("this daemon runs no bridges")));
     };
-    let mut endpoint = client.open_endpoint(&target.container, &target.endpoint.socket).map_err(|e| endpoint_open::refusal(&target, &e))?;
+    let mut wake = OpenWake { id, target: &target, client, shared, conn, what, left: Cell::new(false) };
+    let opened = endpoint_open::open_waking(&target, &mut wake, endpoint_open::BRIDGE_WAIT, endpoint_open::RETRY)?;
+    let Some(mut endpoint) = opened else { return Ok(None) };
     endpoint
         .write_all(caller.line().as_bytes())
         .map_err(|e| endpoint_open::refusal(&target, &helper::EndpointError::Io(e)))?;
-    Ok(endpoint)
+    Ok(Some(endpoint))
+}
+
+/// [`endpoint_open::Wake`] for real: the `start` verb's subprocess as any
+/// client's (`verbs::serve`, the daemon's env as a fleet peer's verbs
+/// get, since an endpoint client sends none), the host poll's bridges.
+struct OpenWake<'a> {
+    id: Option<u64>,
+    target: &'a endpoint_open::Target,
+    client: &'a helper::HelperClient,
+    shared: &'a Shared,
+    conn: &'a ConnState,
+    what: &'a str,
+    /// The client hung up during the start, which ran on regardless.
+    left: Cell<bool>,
+}
+
+impl endpoint_open::Wake for OpenWake<'_> {
+    type Opened = crate::devsbd::mux::Conn;
+
+    fn open(&mut self) -> Result<Self::Opened, helper::EndpointError> {
+        self.client.open_endpoint(&self.target.container, &self.target.endpoint.socket)
+    }
+
+    fn ensure_started(&mut self) -> Result<endpoint_open::Woke, String> {
+        use endpoint_open::Woke;
+        // Two opens racing on one stopped instance start it once: the
+        // second sees it running.
+        let gate = Arc::clone(self.shared.waking.lock().unwrap_or_else(|e| e.into_inner()).entry(self.target.instance.clone()).or_default());
+        let _held = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let running = crate::runtime::backend().is_running(&self.target.container).map_err(|e| format!("{e:#}"))?;
+        if !endpoint_open::needs_start(running) {
+            return Ok(Woke::Running);
+        }
+        let Some(root) = &self.target.root else {
+            return Err("no config root is recorded for it: start it with `devsandbox start`".into());
+        };
+        let Some(runner) = self.shared.runner.get() else { return Err("this daemon runs no verbs".into()) };
+        let params = json!({ "root": root, "env": self.shared.peer_env, "instance": self.target.instance });
+        // As `verb` does for a local `start`, so a refused signed copy gets
+        // repaired. No `sign_config`: its notes would go to this connection,
+        // which becomes the endpoint's stream.
+        check_mesh_copy(&params, self.shared, None)?;
+        let req = verbs::parse("start", params).map_err(|e| e.message)?;
+        let label = self.conn.label();
+        log(&format!("{label}: endpoint.open {}: starting `{}` for it", self.what, self.target.instance));
+        let peer = WakePeer { conn: ConnPeer { out: &self.conn.out, shared: self.shared }, left: &self.left };
+        match verbs::serve(&req, self.id, runner, &self.shared.verbs, &peer, &label, log) {
+            verbs::Outcome::Answer(Ok(_)) if self.left.get() => Ok(Woke::Gone),
+            verbs::Outcome::Answer(Ok(_)) => Ok(Woke::Started),
+            verbs::Outcome::Answer(Err(f)) => Err(f.message),
+            verbs::Outcome::Gone => Ok(Woke::Gone),
+        }
+    }
+
+    fn wait_bridge(&mut self, left: Duration) -> Result<(), String> {
+        use api::Bridging;
+        // No host poll (tests): the next open decides.
+        let Some(bridges) = self.shared.bridges.get() else { return Ok(()) };
+        let ticket = bridges.reconcile_now(self.target.container.clone());
+        // Capped so a hang-up is noticed between waits.
+        let r = bridges.wait_ready(&self.target.container, ticket, left.min(api::MAX_ENSURE_WAIT));
+        if r.ready { Ok(()) } else { Err(r.error.unwrap_or_else(|| "not ready".into())) }
+    }
+
+    fn gone(&mut self) -> bool {
+        self.left.get() || verbs::Peer::hung_up(&ConnPeer { out: &self.conn.out, shared: self.shared }, Duration::ZERO)
+    }
+}
+
+/// The client's connection as the woken `start` sees it: its output kept
+/// off the connection (bytes before the answer would corrupt the
+/// endpoint's stream for a client that only reads the answer), and a
+/// hang-up never cancelling it (the instance is woken anyway, only the
+/// open is dropped), noted in `left`. A drain still reads as a hang-up,
+/// so the verb is handed to its reaper and the connection freed.
+struct WakePeer<'a> {
+    conn: ConnPeer<'a>,
+    left: &'a Cell<bool>,
+}
+
+impl verbs::Peer for WakePeer<'_> {
+    fn notify(&self, _: &str, _: Value) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn hung_up(&self, tick: Duration) -> bool {
+        if self.left.get() {
+            // The peer's EOF would answer at once: a spin.
+            std::thread::sleep(tick);
+            return self.draining();
+        }
+        if verbs::Peer::hung_up(&self.conn, tick) {
+            if self.draining() {
+                return true;
+            }
+            self.left.set(true);
+        }
+        false
+    }
+
+    fn draining(&self) -> bool {
+        verbs::Peer::draining(&self.conn)
+    }
 }
 
 /// An `api.rs` method, answered by this host.
@@ -5029,7 +5147,7 @@ pub(crate) mod tests {
         assert_eq!(code_of(json!({"instance": "nope", "name": "echo"})), "not-found");
         assert_eq!(code_of(json!({"instance": "web", "name": "nope"})), "no-endpoint");
         assert_eq!(code_of(json!({"instance": "web", "name": "echo", "machine": "box"})), "unsupported");
-        assert_eq!(code_of(json!({"instance": "down", "name": "echo"})), "not-running");
+        assert_eq!(code_of(json!({"instance": "down", "name": "echo", "start": false})), "not-running");
         assert_eq!(code_of(json!({"instance": "old", "name": "echo"})), "unsupported");
         assert_eq!(code_of(json!({"instance": "web", "name": "gone"})), "failed");
         assert_eq!(ask(&mut c, "subscribe", json!({"topics": ["instances"]})).0["result"], json!({"ok": true}));

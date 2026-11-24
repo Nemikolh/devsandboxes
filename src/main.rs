@@ -394,9 +394,13 @@ enum Command {
     ///
     /// Raw bytes both ways, like `ssh -W`: a transport a client spawns.
     /// Stdout carries only the endpoint's bytes; errors go to stderr. Exits 0
-    /// when the endpoint ends its side or stdout closes. Needs devsandbox
-    /// serve (started if needed).
+    /// when the endpoint ends its side or stdout closes. A stopped instance
+    /// is started first, and the endpoint opened once its helper is up.
+    /// Needs devsandbox serve (started if needed).
     Endpoint {
+        /// Fail on a stopped instance instead of starting it
+        #[arg(long)]
+        no_start: bool,
         /// Instance name, sandbox config name, or repository folder name
         /// (`@/<name>`: this host's)
         instance: String,
@@ -1182,14 +1186,14 @@ fn main() -> Result<()> {
                 anyhow::bail!("`devsandbox fetch` needs devsandbox serve, which is unix-only for now")
             }
         }
-        Command::Endpoint { instance, name } => {
+        Command::Endpoint { no_start, instance, name } => {
             #[cfg(unix)]
             {
-                commands::endpoint::endpoint(&instance, &name)
+                commands::endpoint::endpoint(&instance, &name, !no_start)
             }
             #[cfg(not(unix))]
             {
-                let _ = (instance, name);
+                let _ = (no_start, instance, name);
                 anyhow::bail!("endpoints off unix: {NOT_SUPPORTED_YET}")
             }
         }

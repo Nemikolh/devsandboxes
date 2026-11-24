@@ -1,10 +1,13 @@
-//! `endpoint.open {instance, name}` (docs/reference/api.md, *Endpoints*;
-//! docs/architecture/daemon/client-server.md, *Endpoint streams*): the
-//! instance and endpoint a local client asks for, the API error of each
-//! refusal, and the splice its connection becomes once answered.
+//! `endpoint.open {instance, name, start}` (docs/reference/api.md,
+//! *Endpoints*; docs/architecture/daemon/client-server.md, *Endpoint
+//! streams*): the instance and endpoint a local client asks for, the API
+//! error of each refusal, the wake of a stopped instance ([`open_waking`]),
+//! and the splice its connection becomes once answered.
 
 use std::io;
 use std::net::Shutdown;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -22,6 +25,12 @@ struct Params {
     instance: String,
     name: String,
     machine: Option<String>,
+    #[serde(default = "yes")]
+    start: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// What an open reaches, from the instance's record.
@@ -31,6 +40,11 @@ pub struct Target {
     pub instance: String,
     pub container: String,
     pub endpoint: Endpoint,
+    /// The instance's config root (`-C` of the start that wakes it); `None`
+    /// for instances from before roots were recorded.
+    pub root: Option<PathBuf>,
+    /// Wake the instance when it has no live bridge (the `start` param).
+    pub start: bool,
 }
 
 /// `<name> of <instance>` from raw params, for `serve.log` lines that
@@ -63,7 +77,13 @@ pub fn resolve(params: Value, state: &State) -> Result<Target, ApiError> {
         };
         return Err(ApiError::no_endpoint(format!("`{key}` has no endpoint `{}`: {declared}", p.name.escape_debug())));
     };
-    Ok(Target { instance: key.clone(), container: instance.container.clone(), endpoint: endpoint.clone() })
+    Ok(Target {
+        instance: key.clone(),
+        container: instance.container.clone(),
+        endpoint: endpoint.clone(),
+        root: instance.config_dir.clone(),
+        start: p.start,
+    })
 }
 
 /// The API error a failed `HelperClient::open_endpoint` answers.
@@ -74,6 +94,85 @@ pub fn refusal(target: &Target, e: &EndpointError) -> ApiError {
         EndpointError::Refused(_) | EndpointError::Io(_) => {
             ApiError::failed(format!("endpoint `{}` of `{}`: {e}", target.endpoint.name, target.instance))
         }
+    }
+}
+
+/// How long a woken instance's bridge has to come up, from the end of its
+/// start (or from the open, for a container already running): the start
+/// installs the helper, but the daemon's bridge to it is spawned by a later
+/// reconcile, its handshake alone may take `devsbd::bridge`'s 10 s, and a
+/// failed one is retried.
+pub const BRIDGE_WAIT: Duration = Duration::from_secs(60);
+
+/// The pause between two bridge waits that ended without a usable bridge,
+/// so a bridge failing at once isn't retried in a hot loop.
+pub const RETRY: Duration = Duration::from_millis(500);
+
+/// What [`Wake::ensure_started`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Woke {
+    Started,
+    /// Its container already runs: never started twice (a second
+    /// `postStartCommand`), only waited for.
+    Running,
+    /// The client hung up, or the daemon drains: the open is dropped, the
+    /// start runs to its end on its own.
+    Gone,
+}
+
+/// The daemon's side of a wake, injected so [`open_waking`] is tested
+/// without a runtime or a bridge.
+pub trait Wake {
+    type Opened;
+    fn open(&mut self) -> Result<Self::Opened, EndpointError>;
+    /// Start the instance when [`needs_start`] says so; the error is the
+    /// start's message.
+    fn ensure_started(&mut self) -> Result<Woke, String>;
+    /// Up to `left` for the container's bridge to be ready; why not.
+    fn wait_bridge(&mut self, left: Duration) -> Result<(), String>;
+    /// The client hung up, or the daemon drains.
+    fn gone(&mut self) -> bool;
+}
+
+/// Whether a container that `Backend::is_running` reported as `running`
+/// needs a start: anything but running (no container lets `start` say why).
+pub fn needs_start(running: Option<bool>) -> bool {
+    running != Some(true)
+}
+
+/// The endpoint opened, waking the instance first when it has no live
+/// bridge and `target.start`, then waiting up to `bound` for its bridge,
+/// `retry` apart. `None`: the client left before it opened.
+pub fn open_waking<W: Wake>(target: &Target, wake: &mut W, bound: Duration, retry: Duration) -> Result<Option<W::Opened>, ApiError> {
+    match wake.open() {
+        Ok(opened) => return Ok(Some(opened)),
+        Err(EndpointError::NoBridge(_)) if target.start => {}
+        Err(e) => return Err(refusal(target, &e)),
+    }
+    match wake.ensure_started() {
+        Ok(Woke::Started | Woke::Running) => {}
+        Ok(Woke::Gone) => return Ok(None),
+        Err(why) => return Err(ApiError::failed(format!("cannot start `{}`: {why}", target.instance))),
+    }
+    let deadline = Instant::now() + bound;
+    loop {
+        let why = match wake.wait_bridge(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) => match wake.open() {
+                Ok(opened) => return Ok(Some(opened)),
+                Err(e @ EndpointError::NoBridge(_)) => e.to_string(),
+                Err(e) => return Err(refusal(target, &e)),
+            },
+            Err(why) => why,
+        };
+        if wake.gone() {
+            return Ok(None);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            let secs = bound.as_secs_f64();
+            return Err(ApiError::not_running(format!("`{}`'s helper didn't come up within {secs}s: {why}", target.instance)));
+        }
+        std::thread::sleep(retry.min(left));
     }
 }
 
@@ -118,7 +217,7 @@ mod tests {
     fn state() -> State {
         toml::from_str(
             "[instance.web]\nsandbox = \"web\"\ncontainer = \"devsandbox-web\"\nfolder = \"/w\"\nworkspace = \"/w\"\n\
-             created_unix = 1\ninstance_id = \"id-web\"\n\
+             created_unix = 1\ninstance_id = \"id-web\"\nconfig_dir = \"/cfg\"\n\
              [[instance.web.endpoints]]\nname = \"other\"\nsocket = \"/run/other.sock\"\n\
              [[instance.web.endpoints]]\nname = \"zidane\"\nsocket = \"/run/zidane.sock\"\n\
              [instance.bare]\nsandbox = \"web\"\ncontainer = \"devsandbox-bare\"\nfolder = \"/w\"\nworkspace = \"/w\"\n\
@@ -137,15 +236,19 @@ mod tests {
             instance: "web".into(),
             container: "devsandbox-web".into(),
             endpoint: Endpoint { name: "zidane".into(), socket: "/run/zidane.sock".into() },
+            root: Some("/cfg".into()),
+            start: true,
         };
         assert_eq!(resolve(json!({"instance": "web", "name": "zidane"}), &state()).unwrap(), want);
         assert_eq!(resolve(json!({"instance": "id-web", "name": "zidane"}), &state()).unwrap(), want);
+        let quiet = resolve(json!({"instance": "web", "name": "zidane", "start": false}), &state()).unwrap();
+        assert!(!quiet.start);
     }
 
     #[test]
     fn the_npm_typings_match_the_params() {
         use crate::serve::dts::{assert_matches, prop_type};
-        let params = json!({"instance": "web", "name": "zidane"});
+        let params = json!({"instance": "web", "name": "zidane", "start": false});
         assert_matches("EndpointOpenParams", &params);
         assert!(resolve(params, &state()).is_ok());
         let ty = prop_type("ApiMethods", "endpoint.open").expect("ApiMethods lacks `endpoint.open`");
@@ -180,6 +283,135 @@ mod tests {
         assert_eq!(of(EndpointError::Io(io::Error::other("x"))), "failed");
         let why = refusal(&target, &EndpointError::Refused("no such socket (/run/zidane.sock)".into())).message;
         assert_eq!(why, "endpoint `zidane` of `web`: no such socket (/run/zidane.sock)");
+    }
+
+    /// A scripted [`Wake`]: `opens` answered in turn (the last one
+    /// repeated), what each call saw recorded.
+    struct Script {
+        opens: Vec<Result<&'static str, &'static str>>,
+        started: Result<Woke, String>,
+        bridge: Result<(), String>,
+        gone: bool,
+        calls: Vec<&'static str>,
+    }
+
+    fn script(opens: Vec<Result<&'static str, &'static str>>) -> Script {
+        Script { opens, started: Ok(Woke::Started), bridge: Ok(()), gone: false, calls: Vec::new() }
+    }
+
+    impl Wake for Script {
+        type Opened = &'static str;
+        fn open(&mut self) -> Result<&'static str, EndpointError> {
+            self.calls.push("open");
+            let next = if self.opens.len() > 1 { self.opens.remove(0) } else { self.opens[0] };
+            next.map_err(|e| match e {
+                "no-bridge" => EndpointError::NoBridge("devsandbox-web".into()),
+                "unsupported" => EndpointError::Unsupported("devsandbox-web".into()),
+                why => EndpointError::Refused(why.into()),
+            })
+        }
+        fn ensure_started(&mut self) -> Result<Woke, String> {
+            self.calls.push("start");
+            std::mem::replace(&mut self.started, Ok(Woke::Started))
+        }
+        fn wait_bridge(&mut self, _: Duration) -> Result<(), String> {
+            self.calls.push("wait");
+            self.bridge.clone()
+        }
+        fn gone(&mut self) -> bool {
+            self.gone
+        }
+    }
+
+    fn target(start: bool) -> Target {
+        let mut t = resolve(json!({"instance": "web", "name": "zidane"}), &state()).unwrap();
+        t.start = start;
+        t
+    }
+
+    const SHORT: Duration = Duration::from_millis(50);
+
+    fn wake(start: bool, s: &mut Script) -> Result<Option<&'static str>, ApiError> {
+        open_waking(&target(start), s, SHORT, Duration::from_millis(5))
+    }
+
+    #[test]
+    fn only_a_stopped_container_is_started() {
+        assert!(needs_start(Some(false)));
+        assert!(needs_start(None), "no container: `start` says why");
+        assert!(!needs_start(Some(true)));
+    }
+
+    #[test]
+    fn a_live_bridge_opens_without_a_wake() {
+        let mut s = script(vec![Ok("conn")]);
+        assert_eq!(wake(true, &mut s).unwrap(), Some("conn"));
+        assert_eq!(s.calls, ["open"]);
+    }
+
+    #[test]
+    fn no_start_answers_not_running_untouched() {
+        let mut s = script(vec![Err("no-bridge")]);
+        assert_eq!(wake(false, &mut s).unwrap_err().code, "not-running");
+        assert_eq!(s.calls, ["open"]);
+    }
+
+    #[test]
+    fn other_refusals_never_wake() {
+        let mut s = script(vec![Err("unsupported")]);
+        assert_eq!(wake(true, &mut s).unwrap_err().code, "unsupported");
+        let mut s = script(vec![Err("no such socket")]);
+        assert_eq!(wake(true, &mut s).unwrap_err().code, "failed");
+        assert_eq!(s.calls, ["open"]);
+    }
+
+    #[test]
+    fn a_stopped_instance_is_started_then_opened_once_its_bridge_is_up() {
+        let mut s = script(vec![Err("no-bridge"), Err("no-bridge"), Ok("conn")]);
+        assert_eq!(wake(true, &mut s).unwrap(), Some("conn"));
+        assert_eq!(s.calls, ["open", "start", "wait", "open", "wait", "open"], "a ready bridge whose link raced is waited again");
+    }
+
+    #[test]
+    fn a_bridge_without_the_endpoint_cap_is_unsupported() {
+        let mut s = script(vec![Err("no-bridge"), Err("unsupported")]);
+        assert_eq!(wake(true, &mut s).unwrap_err().code, "unsupported");
+    }
+
+    #[test]
+    fn a_failed_start_is_failed_with_its_message() {
+        let mut s = script(vec![Err("no-bridge")]);
+        s.started = Err("`web` has no container".into());
+        let e = wake(true, &mut s).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("failed", "cannot start `web`: `web` has no container"));
+        assert_eq!(s.calls, ["open", "start"]);
+    }
+
+    #[test]
+    fn a_bridge_that_never_comes_is_not_running_past_the_bound() {
+        let mut s = script(vec![Err("no-bridge")]);
+        s.started = Ok(Woke::Running);
+        s.bridge = Err("the helper handshake didn't finish".into());
+        let at = Instant::now();
+        let e = wake(true, &mut s).unwrap_err();
+        assert!(at.elapsed() >= SHORT);
+        assert_eq!(e.code, "not-running");
+        assert!(e.message.contains("helper didn't come up within 0.05s: the helper handshake didn't finish"), "{}", e.message);
+        assert!(s.calls.iter().filter(|c| **c == "wait").count() > 1, "retried: {:?}", s.calls);
+        assert_eq!(s.calls.iter().filter(|c| **c == "open").count(), 1, "never opened past a failed wait");
+    }
+
+    #[test]
+    fn a_client_gone_drops_the_open() {
+        let mut s = script(vec![Err("no-bridge")]);
+        s.started = Ok(Woke::Gone);
+        assert_eq!(wake(true, &mut s).unwrap(), None);
+        assert_eq!(s.calls, ["open", "start"]);
+        let mut s = script(vec![Err("no-bridge")]);
+        s.bridge = Err("pending".into());
+        s.gone = true;
+        assert_eq!(wake(true, &mut s).unwrap(), None);
+        assert_eq!(s.calls, ["open", "start", "wait"]);
     }
 
     #[test]

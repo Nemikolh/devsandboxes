@@ -3568,6 +3568,120 @@ mod tests {
         })
     }
 
+    /// Docker-gated: `endpoint.open` on a stopped instance runs the start
+    /// verb (here a runner that only starts the container) and, once a
+    /// bridge to it is back (respawned by the test, as the host poll
+    /// would), reaches the python echo server; `start: false` doesn't wake.
+    #[test_utils::docker_test(helper)]
+    fn endpoint_open_wakes_a_stopped_instance_with_docker() -> Result<(), &'static str> {
+        use crate::serve::daemon::tests::{hello_at, opts, scratch, spawn_daemon, v};
+        use crate::serve::daemon::{Exit, Options};
+        use crate::serve::helper::HelperClient;
+        use crate::serve::verbs::Runner;
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        const ECHO: &str = "import socket\n\
+            s = socket.socket(socket.AF_UNIX)\n\
+            s.bind('/run/echo.sock')\n\
+            s.listen()\n\
+            while True:\n    \
+                c, _ = s.accept()\n    \
+                while (b := c.recv(4096)):\n        \
+                    c.sendall(b)\n    \
+                c.close()\n";
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let name = format!("devsandbox-endpoint-wake-test-{stamp}");
+        let dir = scratch("endpoint-wake-docker");
+        let state_dir = scratch("endpoint-wake-docker-state");
+        let cleanup = || {
+            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&state_dir);
+        };
+        crate::test_support::with_cleanup(cleanup, || {
+            // The socket file outlives a stop, and a stale one fails the bind.
+            let echo = format!("rm -f /run/echo.sock; exec python3 -c \"{ECHO}\"");
+            let run = ["run", "-d", "--name", &name, "python:3.13-alpine", "sh", "-c", &echo];
+            assert!(ok(crate::test_support::runtime_cmd().args(run)));
+            let arch = install(&name, None).unwrap();
+            assert!(ok(crate::test_support::runtime_cmd().args(["stop", "-t", "0", &name])));
+
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let state = state_dir.join("state.toml");
+            let record = format!(
+                "[instance.web]\nsandbox = \"web\"\ncontainer = \"{name}\"\nfolder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n\
+                 config_dir = \"{}\"\n\
+                 [[instance.web.endpoints]]\nname = \"echo\"\nsocket = \"/run/echo.sock\"\n",
+                state_dir.display()
+            );
+            std::fs::write(&state, record).unwrap();
+            let board = BridgeBoard::default();
+            let client = HelperClient::new(board.clone(), |_| {});
+            let start = format!("exec {} start {name} >/dev/null", crate::runtime::backend().bin());
+            let verbs = Runner {
+                program: vec!["sh".into(), "-c".into(), start.into(), "sh".into()],
+                spool: state_dir.join("spool"),
+                state: state.clone(),
+            };
+            let daemon = spawn_daemon(&dir, Options { helper: Some(client), state: Some(state), verbs: Some(verbs), ..opts(1, 200) });
+            let ask = |params: serde_json::Value| {
+                let (stream, _) = hello_at(&dir, &v(1));
+                stream.set_read_timeout(Some(Duration::from_secs(90))).unwrap();
+                let mut conn = BufReader::new(stream);
+                let open = serde_json::json!({"id": 1, "method": "endpoint.open", "params": params});
+                conn.get_ref().write_all(format!("{open}\n").as_bytes()).unwrap();
+                let mut line = String::new();
+                conn.read_line(&mut line).unwrap();
+                (serde_json::from_str::<serde_json::Value>(&line).unwrap(), conn)
+            };
+
+            let (quiet, _) = ask(serde_json::json!({"instance": "web", "name": "echo", "start": false}));
+            assert_eq!(quiet["error"]["code"], "not-running", "{quiet}");
+            assert_eq!(backend_running(&name), Some(false), "`start: false` started it");
+
+            // The host poll's part: a bridge once the container runs.
+            let bridged = {
+                let (name, board) = (name.clone(), board.clone());
+                std::thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while backend_running(&name) != Some(true) {
+                        assert!(Instant::now() < deadline, "never started");
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    start_daemon(&name);
+                    let none: Option<fn() -> Option<PathBuf>> = None;
+                    let bridge = spawn_observed(&name, hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
+                    assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
+                    bridge
+                })
+            };
+            // The server may not have bound its socket when the bridge is
+            // up: `failed` until it has, and no second start.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let (mut answer, mut conn) = ask(serde_json::json!({"instance": "web", "name": "echo"}));
+            assert_eq!(backend_running(&name), Some(true));
+            let _bridge = bridged.join().unwrap();
+            while answer["result"]["ok"] != true {
+                assert_eq!(answer["error"]["code"], "failed", "{answer}");
+                assert!(Instant::now() < deadline, "the echo server never listened: {answer}");
+                std::thread::sleep(Duration::from_millis(200));
+                (answer, conn) = ask(serde_json::json!({"instance": "web", "name": "echo"}));
+            }
+            conn.get_ref().write_all(b"ping\n").unwrap();
+            conn.get_ref().shutdown(std::net::Shutdown::Write).unwrap();
+            let mut echoed = String::new();
+            conn.read_to_string(&mut echoed).unwrap();
+            assert_eq!(echoed, "{\"caller\":\"user\"}\nping\n");
+            drop(conn);
+            assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
+            Ok(())
+        })
+    }
+
+    fn backend_running(container: &str) -> Option<bool> {
+        crate::runtime::backend().is_running(container).unwrap()
+    }
+
     /// Docker-gated: `devsandbox endpoint`'s client side (`commands::endpoint`:
     /// `open`, then `pipe` with socket pairs for stdin and stdout) against a
     /// serve daemon reaching the python echo server: stdin's bytes come back
@@ -3623,13 +3737,13 @@ mod tests {
             // Started above: connecting waits for it to listen.
             let conn = || connect_with(&dir, "cli", &v(1), START_TIMEOUT, &|_, _| Ok(())).unwrap();
 
-            let refused = open(conn(), "web", "nope").unwrap_err().to_string();
+            let refused = open(conn(), "web", "nope", true).unwrap_err().to_string();
             assert!(refused.contains("has no endpoint `nope`"), "{refused}");
 
             // The server may not have bound its socket yet: refused until it has.
             let deadline = Instant::now() + Duration::from_secs(20);
             let (stream, early) = loop {
-                match open(conn(), "web", "echo") {
+                match open(conn(), "web", "echo", true) {
                     Ok(opened) => break opened,
                     Err(e) => assert!(Instant::now() < deadline, "the echo server never listened: {e:#}"),
                 }
