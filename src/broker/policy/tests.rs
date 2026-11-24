@@ -966,6 +966,23 @@ fn every_graphql_mutation_field_needs_its_scope() {
 }
 
 #[test]
+fn merge_queue_mutations_take_pr_merge_on_their_pull_requests_repo() {
+    let state = fenced_state();
+    let enqueue = |id: &str| serde_json::json!({ "query": "mutation($id: ID!) { enqueuePullRequest(input: {pullRequestId: $id}) { mergeQueueEntry { id } } }", "variables": { "id": id } });
+    let dequeue = |id: &str| serde_json::json!({ "query": format!("mutation {{ dequeuePullRequest(input: {{id: \"{id}\"}}) {{ mergeQueueEntry {{ id }} }} }}") });
+    let src = gql_src(None);
+    for body in [enqueue("I_in"), dequeue("I_in")] {
+        let o = gql(&state, &src, body);
+        injected(&o);
+        assert_eq!(o.context.scope.as_deref(), Some("pr.merge"));
+    }
+    refused(&gql(&state, &src, enqueue("I_out")), "`enqueuePullRequest`'s `input.pullRequestId` names `x/y`, outside");
+    refused(&gql(&state, &src, dequeue("I_out")), "`dequeuePullRequest`'s `input.id` names `x/y`, outside");
+    let ask = gql_src(Some(Access { ask: vec!["pr.merge".into()], ..Access::default() }));
+    asked(&gql(&state, &ask, enqueue("I_in")), "pr.merge", Some("o/r"));
+}
+
+#[test]
 fn graphql_ids_without_a_lookup_match_pins_only() {
     let mut state = fenced_state();
     state.github_ids.insert("o/r".into(), crate::state::GithubPin { id: 42, node_id: "R_42".into(), pinned_at: 1 });

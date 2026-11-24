@@ -58,7 +58,7 @@ Scopes, each with the app permissions it needs:
 | `actions.read` | runs, jobs, logs, artifacts, workflows, caches, check runs, statuses |
 | `actions.write` | rerun, cancel, delete runs; dispatch, enable, disable workflows; delete caches |
 | `pr.write` | REST and GraphQL pull request writes, reviews and review requests |
-| `pr.merge` | `PUT …/merge`, `mergePullRequest`, auto-merge |
+| `pr.merge` | `PUT …/merge`, `mergePullRequest`, auto-merge, the merge queue (`enqueuePullRequest`, `dequeuePullRequest`) |
 | `issues.write` | issue, comment, label and assignee writes (shared with PRs: those are issues too) |
 | `discussions.write` | discussion mutations |
 | `git.push` | receive-pack, LFS locks, ref writes (REST `git/refs`, `createRef`/`updateRef`/`deleteRef`, `createCommitOnBranch`, `updatePullRequestBranch`, `createLinkedBranch`), `merge-upstream`, forks |

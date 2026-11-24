@@ -147,6 +147,10 @@
    "clientMutationId": "String",
    "refId": "ID!"
   },
+  "DequeuePullRequestInput": {
+   "clientMutationId": "String",
+   "id": "ID!"
+  },
   "DisablePullRequestAutoMergeInput": {
    "clientMutationId": "String",
    "includeStack": "Boolean",
@@ -173,6 +177,12 @@
    "expectedHeadOid": "GitObjectID",
    "includeStack": "Boolean",
    "mergeMethod": "PullRequestMergeMethod",
+   "pullRequestId": "ID!"
+  },
+  "EnqueuePullRequestInput": {
+   "clientMutationId": "String",
+   "expectedHeadOid": "GitObjectID",
+   "jump": "Boolean",
    "pullRequestId": "ID!"
   },
   "FileAddition": {
@@ -439,11 +449,17 @@
   "deleteRef": {
    "input": "DeleteRefInput!"
   },
+  "dequeuePullRequest": {
+   "input": "DequeuePullRequestInput!"
+  },
   "disablePullRequestAutoMerge": {
    "input": "DisablePullRequestAutoMergeInput!"
   },
   "enablePullRequestAutoMerge": {
    "input": "EnablePullRequestAutoMergeInput!"
+  },
+  "enqueuePullRequest": {
+   "input": "EnqueuePullRequestInput!"
   },
   "lockLockable": {
    "input": "LockLockableInput!"
