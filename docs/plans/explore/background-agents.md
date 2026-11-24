@@ -108,7 +108,9 @@ checks, then splices to B's zidane, which serves only its own sessions:
 - **Never across profiles.** A and B in different profiles: refused,
   whatever any config says, like the broker's never-routes. An instance in
   no profile reads none and is read by none.
-- **Within one profile**: see the open question below.
+- **Within one profile, only by opt-in.** A and B both in `work`: refused
+  unless A's sandbox config grants reads of B's sandbox (an
+  `access.sessions`-style entry naming sandboxes or `*`).
 - Read-only: the grant is to list and read transcripts, never to post into
   another session or drive its agent.
 
@@ -137,10 +139,6 @@ connects through the endpoint instead of through its own pairing.
 
 ## Open questions
 
-- **Reads within one profile.** Two instances both in `work`: may A read
-  B's sessions by default, or only when A's sandbox config grants it (an
-  `access.sessions`-style entry naming sandboxes or `*`)? Default-deny with
-  an opt-in is the safer starting point.
 - **The client end.** The user's daemon is enough for a GUI on a member;
   zidane's web and phone apps on a non-member need a client key and a way
   to enroll it (join tokens, [explore](join-tokens.md)).
