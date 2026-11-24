@@ -17,8 +17,8 @@ the sandbox has no model key), [helper-rpc](../active/helper-rpc.md)
 - What reaches an agent is authorized by devsandbox (member identity,
   trust, profiles, the sandbox's config), never by the agent or by
   zidane's own pairing.
-- Between the GUI and the agent, every host on the path sees ciphertext:
-  relays, the control plane, the user's own daemon and the worker's.
+- Between the GUI's host and the agent's, every machine in between sees
+  ciphertext: relays and the control plane.
 - An agent can read another agent's sessions only when devsandbox allows
   it, and never across profiles.
 
@@ -69,34 +69,23 @@ Unlike a port forward (TCP to loopback, anyone who can connect is in), an
 endpoint stream is authorized per stream by the daemon: the caller's
 member identity and trust, the instance's profile, the sandbox's config.
 
-### End to end into `devsbd`
+### End to end between the two hosts
 
-ADR 0046's sessions end at the two daemons (`Shared::serve_routed`,
-`Shared::serve_route`): the destination daemon and the helper bridge see
-the plaintext. An endpoint stream moves the far end into the container:
+An endpoint stream is a routed stream, so ADR 0046's session already
+seals it between the client's daemon and the instance's host
+(`Shared::serve_routed`, `Shared::serve_route`; with
+[mtls-links](../active/mtls-links.md), the inner TLS session that plan
+gives routed streams). The destination daemon then hands it to `devsbd`
+over the helper bridge, which is local to that host.
 
-- **`devsbd` gets an instance key.** Generated in the container at helper
-  install, kept in the per-instance state the helper owns; the host learns
-  only its public half. The instance's host signs `(instance id, member,
-  instance public key)` with its member key, and that attestation travels
-  with the instance in the snapshot, so a client can check it against the
-  membership log as it checks any member.
-- **The same handshake, a different end.** The client's side runs
-  `route::origin_side` as today; the destination daemon splices the stream
-  onto the helper bridge unread and `devsbd` runs `route::dest_side` with
-  the instance key, under a domain of its own (not `devsandbox/route/v2`),
-  so a member's proof and an instance's never stand in for each other.
-  (With [mtls-links](../active/mtls-links.md) this becomes the inner TLS
-  session that plan gives routed streams, ended in `devsbd`.)
-- **The client end** is the user's own daemon (where the GUI connects
-  locally) or, later, the GUI itself holding a client key of its own.
+No relay and no control plane can read, change, inject into or replay
+the stream. The instance's host sees it in the clear, and that costs
+nothing: it runs the container, so it controls the runtime and can read
+the agent's memory and files anyway. Whom you let run an agent is
+answered by `worker` trust and `[allow]`, not by encryption.
 
-What it buys: no relay, no control plane and no daemon on the path can
-read, change, inject into or replay the stream, the worker's daemon
-included. What it can't buy: the member that runs the container controls
-its runtime, so a malicious worker can still read the container's memory
-and files. End to end protects the path, not the box the agent runs on;
-`worker` trust and `[allow]` remain the answer to whom you let run it.
+The client end is the user's own daemon (the GUI connects to it locally)
+or, later, the GUI itself with a client key of its own.
 
 ### Who may open an endpoint
 
@@ -135,13 +124,11 @@ client opening an endpoint on a stopped instance starts it (the daemon's
    step 1): an agent in the sandbox has nothing else to log in with.
 2. Instance endpoints, declared by features, served by the daemon locally
    and over routed streams, authorized per stream.
-3. An instance key in `devsbd` with its host's attestation, and the routed
-   session's far end in `devsbd`.
-4. Caller identity for in-sandbox requests (the bridge's instance) as an
+3. Caller identity for in-sandbox requests (the bridge's instance) as an
    authorization input, and the profile wall in the daemon.
-5. An agent-session index per instance (for the GUI to list, and for the
+4. An agent-session index per instance (for the GUI to list, and for the
    read grant to name), maybe on helper sessions' `session.ls`.
-6. Agent activity holding off idle stops; an endpoint open waking a stopped
+5. Agent activity holding off idle stops; an endpoint open waking a stopped
    instance.
 
 zidane's side: a headless server that trusts its one local socket, and a
@@ -160,5 +147,3 @@ connects through the endpoint instead of through its own pairing.
 - **One endpoint channel or many.** zidane's protocol multiplexes its own
   streams; whether endpoints are one byte stream each or carry
   sub-streams is the endpoint's business, or the mux's.
-- **Instance key rotation** at rebuild (a new container, the same
-  instance) and its revocation at `rm`.

@@ -180,8 +180,8 @@ is frozen: no new work on it.
 - **credentials** (agents): zidane's and other agents' credentials through
   the broker. → [explore](plans/explore/agent-credentials.md)
 - **instances** (agents): background agents run in their instance and
-  driven from zidane's GUI through instance endpoints, end to end into
-  the helper. → [explore](plans/explore/background-agents.md)
+  driven from zidane's GUI through instance endpoints over routed
+  streams. → [explore](plans/explore/background-agents.md)
 - **instances**: auto-mount a shared `.agents/skills` folder read-only into
   every instance. → [plan](plans/explore/agents-skills.md)
 - **daemon**: `rename`, `profile`, `done`/`undone`, a local `gc`, `service ls` as daemon verbs
