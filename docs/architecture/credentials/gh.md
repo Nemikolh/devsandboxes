@@ -54,11 +54,11 @@ Scopes, each with the app permissions it needs:
 | `api.read` | every GraphQL query, `GET /`, `/rate_limit`, `/meta` |
 | `user.read` | `GET /user` |
 | `search.read` | repo-less reads: `/search/*`, `/notifications`, received events, `GET /gists/{id}`, licenses, gitignore templates |
-| `repo.read` | git fetch and LFS downloads, `/repositories/{id}`, REST reads under `/repos/{repo}/…` (contents, refs, tags, trees, issues, pulls, comments, releases and assets, labels, milestones, collaborators, rulesets, attestations) |
+| `repo.read` | git fetch and LFS downloads, `/repositories/{id}`, REST reads under `/repos/{repo}/…` (contents, refs, tags, trees, issues, pulls, stacks, comments, releases and assets, labels, milestones, collaborators, rulesets, attestations) |
 | `actions.read` | runs, jobs, logs, artifacts, workflows, caches, check runs, statuses |
 | `actions.write` | rerun, cancel, delete runs; dispatch, enable, disable workflows; delete caches |
-| `pr.write` | REST and GraphQL pull request writes, reviews and review requests |
-| `pr.merge` | `PUT …/merge`, `mergePullRequest`, auto-merge, the merge queue (`enqueuePullRequest`, `dequeuePullRequest`) |
+| `pr.write` | REST and GraphQL pull request writes, reviews and review requests, stack writes (create, add, unstack) |
+| `pr.merge` | `PUT …/merge`, `…/merge-async` (stack merges), `mergePullRequest`, auto-merge, the merge queue (`enqueuePullRequest`, `dequeuePullRequest`) |
 | `issues.write` | issue, comment, label and assignee writes (shared with PRs: those are issues too) |
 | `discussions.write` | discussion mutations |
 | `git.push` | receive-pack, LFS locks, ref writes (REST `git/refs`, `createRef`/`updateRef`/`deleteRef`, `createCommitOnBranch`, `updatePullRequestBranch`, `createLinkedBranch`), `merge-upstream`, forks |

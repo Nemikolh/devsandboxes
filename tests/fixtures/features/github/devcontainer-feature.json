@@ -1,6 +1,6 @@
 {
   "id": "gh",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "name": "gh, brokered and repo-fenced (test fixture)",
   "description": "Test fixture mirroring github.com/devsandboxes/features' src/gh: the same metadata and claim (docs/plans/active/github-and-sentry-access.md, gh), keep them in step. Its install.sh installs nothing.",
   "options": {
@@ -211,6 +211,8 @@
                 "GET /repos/{repo}/pulls/{number}/reviews",
                 "GET /repos/{repo}/pulls/{number}/requested_reviewers",
                 "GET /repos/{repo}/pulls/comments",
+                "GET /repos/{repo}/stacks",
+                "GET /repos/{repo}/stacks/{stack_number}",
                 "GET /repos/{repo}/releases",
                 "GET /repos/{repo}/releases/latest",
                 "GET /repos/{repo}/releases/tags/{tag}",
@@ -287,6 +289,9 @@
                 "DELETE /repos/{repo}/pulls/{number}/requested_reviewers",
                 "POST /repos/{repo}/pulls/{number}/reviews",
                 "POST /repos/{repo}/pulls/{number}/comments",
+                "POST /repos/{repo}/stacks",
+                "POST /repos/{repo}/stacks/{stack_number}/add",
+                "POST /repos/{repo}/stacks/{stack_number}/unstack",
                 "graphql mutation createPullRequest",
                 "graphql mutation updatePullRequest",
                 "graphql mutation closePullRequest",
@@ -305,6 +310,8 @@
             "pr.merge": {
               "routes": [
                 "PUT /repos/{repo}/pulls/{number}/merge",
+                "PUT /repos/{repo}/pulls/{number}/merge-async",
+                "GET /repos/{repo}/pulls/{number}/merge-async/{uuid}",
                 "graphql mutation mergePullRequest",
                 "graphql mutation enablePullRequestAutoMerge",
                 "graphql mutation disablePullRequestAutoMerge",

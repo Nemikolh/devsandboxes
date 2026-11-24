@@ -983,6 +983,26 @@ fn merge_queue_mutations_take_pr_merge_on_their_pull_requests_repo() {
 }
 
 #[test]
+fn stacks_and_async_merges_are_placed_on_their_repo() {
+    let token = format!("Authorization: token {GH}\r\n");
+    let src = fenced_src(None);
+    for (method, path, scope) in [
+        ("GET", "/repos/o/r/stacks?pull_request=3", "repo.read"),
+        ("GET", "/repos/o/r/stacks/7", "repo.read"),
+        ("POST", "/repos/o/r/stacks", "pr.write"),
+        ("POST", "/repos/o/r/stacks/7/add", "pr.write"),
+        ("POST", "/repos/o/r/stacks/7/unstack", "pr.write"),
+        ("PUT", "/repos/o/r/pulls/3/merge-async", "pr.merge"),
+        ("GET", "/repos/o/r/pulls/3/merge-async/0b7c", "pr.merge"),
+    ] {
+        let o = fenced(&src, method, "api.github.com", path, &token);
+        injected(&o);
+        assert_eq!(o.context.scope.as_deref(), Some(scope), "{method} {path}");
+    }
+    refused(&fenced(&src, "POST", "api.github.com", "/repos/x/y/stacks/7/unstack", &token), "no credential writes");
+}
+
+#[test]
 fn graphql_ids_without_a_lookup_match_pins_only() {
     let mut state = fenced_state();
     state.github_ids.insert("o/r".into(), crate::state::GithubPin { id: 42, node_id: "R_42".into(), pinned_at: 1 });
