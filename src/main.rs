@@ -389,6 +389,20 @@ enum Command {
         /// Ports to forward, each `<port>` or `<host>:<port>` (at least one)
         ports: Vec<String>,
     },
+    /// Pipe stdin/stdout to an instance's endpoint, an in-container unix
+    /// socket one of its features declares (docs/reference/api.md, *Endpoints*)
+    ///
+    /// Raw bytes both ways, like `ssh -W`: a transport a client spawns.
+    /// Stdout carries only the endpoint's bytes; errors go to stderr. Exits 0
+    /// when the endpoint ends its side or stdout closes. Needs devsandbox
+    /// serve (started if needed).
+    Endpoint {
+        /// Instance name, sandbox config name, or repository folder name
+        /// (`@/<name>`: this host's)
+        instance: String,
+        /// The endpoint's name, as the instance's features declare it
+        name: String,
+    },
     /// Run the per-user host daemon in the foreground (docs/architecture/daemon/role.md)
     ///
     /// Plumbing: commands start it on demand, detached, and it exits after
@@ -1166,6 +1180,17 @@ fn main() -> Result<()> {
             {
                 let _ = name;
                 anyhow::bail!("`devsandbox fetch` needs devsandbox serve, which is unix-only for now")
+            }
+        }
+        Command::Endpoint { instance, name } => {
+            #[cfg(unix)]
+            {
+                commands::endpoint::endpoint(&instance, &name)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (instance, name);
+                anyhow::bail!("endpoints off unix: {NOT_SUPPORTED_YET}")
             }
         }
         Command::Update { name, args } => commands::update::update(&cli.dir, &name, &args),

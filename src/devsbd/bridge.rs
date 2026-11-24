@@ -3567,4 +3567,86 @@ mod tests {
             Ok(())
         })
     }
+
+    /// Docker-gated: `devsandbox endpoint`'s client side (`commands::endpoint`:
+    /// `open`, then `pipe` with socket pairs for stdin and stdout) against a
+    /// serve daemon reaching the python echo server: stdin's bytes come back
+    /// on stdout after the caller line, stdin's EOF ends the endpoint, and
+    /// its end ends the pipe; an undeclared endpoint is the daemon's error.
+    #[test_utils::docker_test(helper)]
+    fn the_endpoint_verb_pipes_stdio_to_the_containers_socket_with_docker() -> Result<(), &'static str> {
+        use crate::commands::endpoint::{open, pipe};
+        use crate::serve::client::{START_TIMEOUT, connect_with};
+        use crate::serve::daemon::tests::{opts, scratch, spawn_daemon, v};
+        use crate::serve::daemon::{Exit, Options};
+        use crate::serve::endpoint::Stream;
+        use crate::serve::helper::HelperClient;
+        use std::io::{Read, Write};
+
+        const ECHO: &str = "import socket\n\
+            s = socket.socket(socket.AF_UNIX)\n\
+            s.bind('/run/echo.sock')\n\
+            s.listen()\n\
+            while True:\n    \
+                c, _ = s.accept()\n    \
+                while (b := c.recv(4096)):\n        \
+                    c.sendall(b)\n    \
+                c.close()\n";
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let name = format!("devsandbox-endpoint-verb-test-{stamp}");
+        let dir = scratch("endpoint-verb-docker");
+        let state_dir = scratch("endpoint-verb-docker-state");
+        let cleanup = || {
+            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&state_dir);
+        };
+        crate::test_support::with_cleanup(cleanup, || {
+            let run = ["run", "-d", "--name", &name, "python:3.13-alpine", "python3", "-c", ECHO];
+            assert!(ok(crate::test_support::runtime_cmd().args(run)));
+            let arch = install(&name, None).unwrap();
+            start_daemon(&name);
+            let board = BridgeBoard::default();
+            let none: Option<fn() -> Option<PathBuf>> = None;
+            let bridge = spawn_observed(&name, hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
+            assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
+
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let state = state_dir.join("state.toml");
+            let record = format!(
+                "[instance.web]\nsandbox = \"web\"\ncontainer = \"{name}\"\nfolder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n\
+                 [[instance.web.endpoints]]\nname = \"echo\"\nsocket = \"/run/echo.sock\"\n"
+            );
+            std::fs::write(&state, record).unwrap();
+            let client = HelperClient::new(board.clone(), |_| {});
+            let daemon = spawn_daemon(&dir, Options { helper: Some(client), state: Some(state), ..opts(1, 200) });
+            // Started above: connecting waits for it to listen.
+            let conn = || connect_with(&dir, "cli", &v(1), START_TIMEOUT, &|_, _| Ok(())).unwrap();
+
+            let refused = open(conn(), "web", "nope").unwrap_err().to_string();
+            assert!(refused.contains("has no endpoint `nope`"), "{refused}");
+
+            // The server may not have bound its socket yet: refused until it has.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let (stream, early) = loop {
+                match open(conn(), "web", "echo") {
+                    Ok(opened) => break opened,
+                    Err(e) => assert!(Instant::now() < deadline, "the echo server never listened: {e:#}"),
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            };
+            let (stdin, stdin_far) = Stream::pair().unwrap();
+            let (stdout, stdout_far) = Stream::pair().unwrap();
+            stdout_far.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let piped = std::thread::spawn(move || pipe(stdin, stdout, stream, &early));
+            (&stdin_far).write_all(b"ping\n").unwrap();
+            stdin_far.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut echoed = String::new();
+            (&stdout_far).read_to_string(&mut echoed).unwrap();
+            assert_eq!(echoed, "{\"caller\":\"user\"}\nping\n");
+            piped.join().unwrap().unwrap();
+            assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
+            Ok(())
+        })
+    }
 }

@@ -70,6 +70,15 @@ it comes on into that socket's byte stream
   bridges, which ends it too.
 - One `serve.log` line per open and per refusal: `<connection>:
   endpoint.open <name> of <instance>, caller user`, or `refused …: <why>`.
+- The CLI client is `devsandbox endpoint <instance> <name>`
+  (`commands::endpoint`): it resolves the name with
+  `commands::resolve_instance` and sends the exact key, connects with the
+  lazy start (refused under `--in-process`), and once answered takes the
+  socket back from the API connection with `Conn::into_stream`, bytes read
+  past the answer line included. `commands::endpoint::pipe` then copies
+  stdin to the stream (stdin's EOF a half-close) and the stream to stdout,
+  flushed per read, until the stream ends; a closed stdout ends it quietly.
+  Stdout carries the endpoint's bytes only.
 
 ## `--in-process`
 

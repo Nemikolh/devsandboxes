@@ -4,6 +4,8 @@ pub mod autostart;
 pub mod dispatch;
 pub mod done;
 #[cfg(unix)]
+pub mod endpoint;
+#[cfg(unix)]
 pub mod fetch;
 #[cfg(unix)]
 pub mod fleet_link;

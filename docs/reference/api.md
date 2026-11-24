@@ -910,6 +910,9 @@ declare (`customizations.devsandbox.endpoints`), each by name;
 `instances.list` rows list the names (`endpoints`). The daemon reaches
 one over the instance's bridge
 ([client-server.md](../architecture/daemon/client-server.md#endpoint-streams)).
+A client that can only spawn a process uses `devsandbox endpoint
+<instance> <name>` instead: it makes the open and pipes its stdin and
+stdout to the stream.
 
 ### `endpoint.open`
 

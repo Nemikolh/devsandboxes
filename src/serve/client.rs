@@ -174,6 +174,15 @@ impl Conn {
         }
     }
 
+    /// The socket, and the bytes already read past the last line: for a
+    /// call whose answer turns the connection into a raw stream
+    /// (`endpoint.open`), whose first bytes may have come in with it.
+    pub fn into_stream(self) -> (Stream, Vec<u8>) {
+        let mut early = self.partial;
+        early.extend_from_slice(self.reader.buffer());
+        (self.writer, early)
+    }
+
     /// One line, `None` on a read timeout (a partial line is kept for the
     /// next call), [`Incoming::Closed`] at the end. A line with a `method` is
     /// a notification.

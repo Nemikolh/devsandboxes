@@ -91,6 +91,8 @@ pub(crate) fn machine_use(command: Option<&Command>) -> MachineUse {
         Command::TrustOrigin { .. } => MachineUse::Refused("trust-origin"),
         // Runs here, against this host's placements: `fetch <machine>/<instance>`.
         Command::Fetch { .. } => MachineUse::Refused("fetch"),
+        // Its `<machine>/<instance>` is refused by the verb itself.
+        Command::Endpoint { .. } => MachineUse::Refused("endpoint"),
         Command::Update { .. } => MachineUse::Refused("update"),
         Command::Port { .. } if port_nameless(command) => MachineUse::Port,
         Command::Port { .. } => MachineUse::Named,
