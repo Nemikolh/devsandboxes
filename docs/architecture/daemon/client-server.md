@@ -9,6 +9,9 @@ Code: `src/serve/client.rs` (`Conn`, `connect`, `connect_running`,
 `src/serve/verbs_client.rs`, `src/serve/relay.rs` (`stdio`, `GRACE`),
 `src/serve/dts.rs`, `src/main.rs` (`--in-process`, `--machine`, routing),
 `src/commands/inbox.rs` (`via_daemon`), `src/commands/machine.rs`,
+`src/serve/endpoint_open.rs` (`resolve`, `refusal`, `splice`),
+`src/serve/daemon.rs` (`endpoint_open`, `Handoff`, `Takeover`),
+`src/endpoints.rs` (`Caller`),
 `src/commands/exec.rs` (`AgentRelay`), `src/tui/daemon.rs`,
 `src/tui/poll.rs`, `npm/devsandboxes/index.js` + `index.d.ts`.
 
@@ -34,6 +37,39 @@ Two ways in:
   answers; restarts after a handoff.
 - `connect_running`: never starts one; `None` when nothing answers or the
   daemon is exiting.
+
+## Endpoint streams
+
+An instance's endpoints (a name and an in-container unix socket, declared
+by its features, recorded as `state::Instance::endpoints`) are reached
+through the daemon: `endpoint.open {instance, name}` turns the connection
+it comes on into that socket's byte stream
+([api.md](../../reference/api.md#endpoints)).
+
+- Only this user's local clients (`Table::Full` and the peer's uid the
+  daemon's); a link peer is `denied`. As for `link.attach {channel}`,
+  bytes already buffered past the request line, or a subscribed
+  connection, refuse it (`invalid`) rather than lose bytes or interleave
+  a notification.
+- `endpoint_open::resolve` finds the instance (exact name or instance id
+  in `state.toml`) and the endpoint by name; `HelperClient::open_endpoint`
+  opens one `ENDPOINT` stream over the instance's bridge
+  ([helper/bridges.md](../helper/bridges.md#host--container-requests)),
+  its failures mapped by `endpoint_open::refusal` (no bridge is
+  `not-running`).
+- Before the answer goes out the daemon writes the caller line
+  (`endpoints::Caller::line`, `{"caller":"user"}`) into the stream: the
+  first line the endpoint's server reads is always devsandbox's, so it
+  can trust it. Then `ok`, and the connection loop ends with a
+  `Takeover::Endpoint` handoff: out of the connections the drain cuts,
+  the stream goes to `endpoint_open::splice` on a thread counted as a
+  channel (a holder, like a link's `PTY` stream).
+- The splice copies both ways: each side's EOF reaches the other as a
+  half-close, a failed read or write (a side gone) shuts both, and the
+  stream ends once both directions have. A daemon exit drops the
+  bridges, which ends it too.
+- One `serve.log` line per open and per refusal: `<connection>:
+  endpoint.open <name> of <instance>, caller user`, or `refused …: <why>`.
 
 ## `--in-process`
 

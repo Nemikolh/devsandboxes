@@ -337,7 +337,6 @@ impl HelperClient {
     /// instance record): the helper dials it and, once it answers `ok`, the
     /// returned end is the socket's bytes both ways; `shutdown(Write)` sends
     /// `Eof`, dropping it closes the stream.
-    #[allow(dead_code)] // no caller outside tests yet
     pub fn open_endpoint(&self, container: &str, socket: &str) -> Result<Conn, EndpointError> {
         let link = self.inner.links.link(container).ok_or_else(|| EndpointError::NoBridge(container.to_string()))?;
         if link.caps & caps::ENDPOINT == 0 {

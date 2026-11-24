@@ -10,6 +10,7 @@ Code: `src/serve/proto.rs` (envelope, `PROTOCOL`, `MAX_LINE`),
 `shutdown`, `machine` routing), `src/serve/api.rs` (`call`: every other
 method), `src/inbox/wire.rs` (Inbox views, `ApiError`, `decide_*`),
 `src/serve/verbs.rs` (verbs), `src/serve/helper.rs` (`helper.call`),
+`src/serve/endpoint_open.rs` (`endpoint.open`),
 `src/serve/forwards.rs` (`forwards.*`),
 `src/broker/asks.rs` (`access.*`),
 `src/serve/machines/api.rs` (`machines.*`), `src/serve/machines/forward.rs`
@@ -33,6 +34,7 @@ checks the typings against the wire structs).
 | containers, config | `containers.logs\|inspect\|list\|stats`, `sandboxes.list\|get`, `services.get`, `config.findings\|migrate\|ack` | yes |
 | | `roots.list` | no |
 | bridges, forwards | `bridges.ensure`, `helper.call`, `forwards.list\|add\|rm` | no |
+| endpoints | `endpoint.open` (local only) | refused (not supported yet) |
 | access | `access.pending\|decide` (local only) | no |
 | verbs | `run`, `rebuild`, `start`, `stop`, `rm`, `services.rebuild`, `gc` | yes (own `API` stream) |
 | machines | `machines.probe\|add\|list\|get\|rm`, `member.get\|set`, `membership.get\|adopt\|sign\|propose\|pending\|approve\|deny\|rotate\|controlPlane`, `graph.get`, `capacity.get`, `code.haves`, `instances.fetch` and `open.deliver` (peers only), `mesh.folders`, `placements.fetch` (local only) | no (`placements.fetch` names the machine it fetches from) |
@@ -118,6 +120,8 @@ absent otherwise (`confirm` included; `approve`: *Verbs*).
 | `closed-form` | the form was already submitted, or withdrawn by its owner |
 | `conflict` | what the request was based on changed meanwhile: a config file edited since its findings were read (`config.migrate`) |
 | `unsupported` | valid, but this target can't do it: a YAML config isn't rewritten (`config.migrate`); the message says what to do instead |
+| `no-endpoint` | the instance declares no endpoint of that name; the message lists the ones it declares (*Endpoints*) |
+| `not-running` | the instance isn't running: no live bridge to its helper (*Endpoints*) |
 | `bind-failed` | a forward's host port couldn't be bound (in use, privileged, an address not on this host) |
 | `failed` | a verb exited non-zero; `data`: `{"exit": n, "instance": name \| null}` (*Verbs*). Also a machine that couldn't be reached: ssh failed, the hello failed or the protocols differ, the link is `unreachable` (*Machines*) |
 | `confirm` | an `rm` sent with `ask: true` needs an answer; `message` is the question, nothing was removed (*Verbs*) |
@@ -130,7 +134,7 @@ A remote caller's connection is served with this member's trust table
 ([fleet.md](../architecture/daemon/fleet.md#the-trust-table)), read from
 its `member.toml` per request: a link peer's channel streams (those the
 daemon answers in-process on the links it dials, and those after
-`link.attach`, below). `member.*`, `membership.*`, `graph.*`, `link.*`, `links.*`, `placements.*`, `access.*`, `credentials.*` and `instances.attach` are
+`link.attach`, below). `member.*`, `membership.*`, `graph.*`, `link.*`, `links.*`, `placements.*`, `access.*`, `credentials.*`, `instances.attach` and `endpoint.open` are
 `denied` under either trust, as are a `subscribe` to the `access` topic and a hello's handoff. Under `trust = "worker"` (the
 default) the caller may call `hello`, `subscribe` / `unsubscribe`
 (`instances` and `roots` only), `instances.watch` / `unwatch`, the quick calls (the
@@ -898,6 +902,48 @@ or no live bridge to it: not running, no helper, handshake not done),
 stream couldn't open, or ended without a last record: the message says
 why), `internal` (`state.toml` doesn't read, or a daemon without a host
 side).
+
+## Endpoints
+
+An instance's endpoints are the in-container unix sockets its features
+declare (`customizations.devsandbox.endpoints`), each by name;
+`instances.list` rows list the names (`endpoints`). The daemon reaches
+one over the instance's bridge
+([client-server.md](../architecture/daemon/client-server.md#endpoint-streams)).
+
+### `endpoint.open`
+
+Params: `{"instance": "<name or id>", "name": "<endpoint>"}`, no other
+field. `instance` is an exact name or instance id in `state.toml`, as for
+`instances.attach`. For this user's local clients only.
+
+Result: `{"ok": true}`, and from then on the connection is no longer JSON
+lines: its bytes are the endpoint socket's, both ways. The first line the
+endpoint reads is devsandbox's, never the client's:
+
+```
+{"caller":"user"}
+```
+
+so the endpoint's server can trust it; the client's bytes follow. Send
+nothing after the request line until its answer is read: bytes the daemon
+already holds past it refuse the open. Either side's EOF reaches the
+other as a half-close (`shutdown(SHUT_WR)`); a side that is gone (a read
+or write fails) ends both directions; the stream ends once both have. A
+failed open leaves the connection an API one. The open and each refusal
+are logged in `serve.log` (instance, endpoint, caller).
+
+Errors: `denied` (a link peer, or another user), `invalid` (bad or
+missing params; bytes past the request line already sent, or a
+subscribed connection), `unsupported` (a `machine`: endpoints on machines
+are not supported yet; or the instance's helper has no endpoints: restart
+the instance), `not-found` (no such instance), `no-endpoint` (the
+instance declares no endpoint `name`: the message lists the ones it
+declares), `not-running` (no live bridge to the instance: not running, no
+helper, or its handshake isn't done), `failed` (the helper couldn't reach
+the socket, nobody listening on it included, or the stream failed to
+open: the message says why), `internal` (`state.toml` doesn't read, or a
+daemon without a host side).
 
 ## Forwards
 

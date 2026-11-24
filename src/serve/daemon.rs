@@ -71,6 +71,7 @@ use super::forwards::{self, Registry};
 use super::host::{Host, Observers, Waker};
 use super::idle::{self, Decision, Holders};
 use super::machines::{self, forward as fwd, link, service, ssh::{self, Dial}};
+use super::endpoint_open;
 use super::opens;
 use super::proto::{self, HelloParams, HelloResult, Notification, Request, Response, Version};
 use super::helper;
@@ -1568,12 +1569,19 @@ impl Shared {
             let handoff = serve_conn(id, stream, &shared, out, table, attach_only);
             shared.conns.lock().unwrap().remove(&id);
             *shared.idle_since.lock().unwrap() = Instant::now();
-            // A `link.attach {channel}`: out of `conns` (the drain no longer
-            // cuts it), its notifier gone; the stream is the channel's now.
-            if let Some(Handoff { channel, peer, stream }) = handoff {
+            // Out of `conns` (the drain no longer cuts it), its notifier
+            // gone; the stream is the channel's or the endpoint's now.
+            if let Some(Handoff { to, stream }) = handoff {
                 let _ = stream.set_write_timeout(None);
-                if !shared.serve_channel(channel, &peer, stream) {
-                    log(&format!("connection {id}: refused a {} stream from {}", channel.as_str(), peer.name));
+                match to {
+                    Takeover::Channel(channel, peer) => {
+                        if !shared.serve_channel(channel, &peer, stream) {
+                            log(&format!("connection {id}: refused a {} stream from {}", channel.as_str(), peer.name));
+                        }
+                    }
+                    Takeover::Endpoint(endpoint) => {
+                        shared.spawn_channel("serve-endpoint", move || endpoint_open::splice(stream, endpoint));
+                    }
                 }
             }
         });
@@ -2123,13 +2131,20 @@ fn agent_for(member: Option<&Path>, peer: &str, key: Option<&fleet::identity::Pu
     fleet::grants::granted(&grants, &stored, peer, key).then(|| host_agent()).flatten()
 }
 
-/// A connection a `link.attach {channel}` turned into that channel's
-/// stream: what its thread hands [`Shared::serve_channel`] once the attach
-/// is answered.
+/// A connection that stops being JSON lines once its last answer is out:
+/// what its thread does with the stream then.
 struct Handoff {
-    channel: lent::Channel,
-    peer: Arc<lent::Peer>,
+    to: Takeover,
     stream: Stream,
+}
+
+enum Takeover {
+    /// A `link.attach {channel}`: one of a link peer's channel streams,
+    /// for [`Shared::serve_channel`].
+    Channel(lent::Channel, Arc<lent::Peer>),
+    /// An `endpoint.open`: spliced to this endpoint stream, its caller line
+    /// already written (`endpoint_open::splice`).
+    Endpoint(crate::devsbd::mux::Conn),
 }
 
 /// What a connection may call.
@@ -2156,11 +2171,12 @@ struct ConnState {
     out: Arc<Outbox>,
     notifier: Option<JoinHandle<()>>,
     /// The reader held bytes past the request line being handled: a
-    /// `link.attach {channel}` is then refused rather than lose them.
+    /// `link.attach {channel}` or an `endpoint.open` is then refused rather
+    /// than lose them.
     buffered: bool,
-    /// Set by a `link.attach {channel}` (not `api`): the loop ends once its
-    /// answer is out and the stream goes to that channel.
-    handoff: Option<(lent::Channel, Arc<lent::Peer>)>,
+    /// Set by a `link.attach {channel}` (not `api`) or an `endpoint.open`:
+    /// the loop ends once its answer is out and the stream is handed off.
+    handoff: Option<Takeover>,
     /// `links.inbound`'s announce: its neighbor is up while this
     /// connection is (a repeat replaces it).
     inbound: Option<machines::inbound::Guard>,
@@ -2189,8 +2205,8 @@ impl ConnState {
 }
 
 /// One connection: a request per line, a response per request, until EOF,
-/// or until a `link.attach {channel}` is answered: then the stream, with
-/// nothing read past the attach line, is returned for that channel.
+/// or until a `link.attach {channel}` or an `endpoint.open` is answered:
+/// then the stream, with nothing read past that line, is returned.
 fn serve_conn(
     id: u64,
     stream: Stream,
@@ -2258,8 +2274,8 @@ fn serve_conn(
     if let Some(t) = conn.notifier.take() {
         let _ = t.join();
     }
-    let (channel, peer) = conn.handoff.take()?;
-    Some(Handoff { channel, peer, stream: reader.into_inner() })
+    let to = conn.handoff.take()?;
+    Some(Handoff { to, stream: reader.into_inner() })
 }
 
 fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response> {
@@ -2306,6 +2322,8 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
         "links.inbound" => return Some(links_inbound(req.id, req.params, shared, conn)),
         // Before `machine` routing: its `machine` is where this host attaches.
         "instances.attach" => return Some(instances_attach(req.id, req.params, shared, conn)),
+        // Takes `machine` itself (refused for now).
+        "endpoint.open" => return Some(endpoint_open(req.id, req.params, shared, conn)),
         // A peer's only: never routed by a `machine` (it refuses one).
         "open.deliver" => return Some(open_deliver(req.id, req.params, shared, conn)),
         _ => {}
@@ -2760,13 +2778,63 @@ fn link_attach(id: Option<u64>, params: &Value, shared: &Shared, conn: &mut Conn
             });
             conn.table = Table::Peer(peer);
         }
-        channel => conn.handoff = Some((channel, peer)),
+        channel => conn.handoff = Some(Takeover::Channel(channel, peer)),
     }
     // `AGENT` streams are mostly probes, one every `agent::PROBE`.
     if channel != lent::Channel::Agent {
         log(&format!("{}: {} stream from {name}, trust {trust_name}", conn.label(), channel.as_str()));
     }
     Response::ok(id, json!({ "ok": true, "trust": trust }))
+}
+
+/// `endpoint.open {instance, name}`: this user's local client asks for one
+/// of an instance's endpoints (docs/reference/api.md, `endpoint.open`).
+/// Once its `ok` is out the connection is that endpoint's stream
+/// (`ConnState::handoff`), whose first line, written here before any of
+/// the client's bytes, names the caller. As for `link.attach {channel}`,
+/// bytes buffered past the request or a subscribed connection refuse it.
+/// One `serve.log` line per open and per refusal.
+fn endpoint_open(id: Option<u64>, params: Value, shared: &Shared, conn: &mut ConnState) -> Response {
+    let caller = crate::endpoints::Caller::User;
+    let what = endpoint_open::describe(&params);
+    match open_endpoint(params, shared, conn, caller) {
+        Ok(endpoint) => {
+            log(&format!("{}: endpoint.open {what}, caller user", conn.label()));
+            conn.handoff = Some(Takeover::Endpoint(endpoint));
+            Response::ok(id, json!({ "ok": true }))
+        }
+        Err(e) => {
+            log(&format!("{}: refused endpoint.open {what}, caller user: {}", conn.label(), e.message));
+            Response::err(id, e.code, e.message)
+        }
+    }
+}
+
+fn open_endpoint(
+    params: Value,
+    shared: &Shared,
+    conn: &ConnState,
+    caller: crate::endpoints::Caller,
+) -> Result<crate::devsbd::mux::Conn, api::ApiError> {
+    if !matches!(conn.table, Table::Full) || !conn.own_user {
+        return Err(api::ApiError::denied("`endpoint.open` is for this user's own local clients"));
+    }
+    if conn.buffered {
+        return Err(api::ApiError::invalid("nothing may follow `endpoint.open` before its answer"));
+    }
+    if conn.notifier.is_some() {
+        return Err(api::ApiError::invalid("a subscribed connection can't become an endpoint stream"));
+    }
+    let state = crate::state::State::load_at(&shared.state).map_err(api::ApiError::internal)?;
+    let target = endpoint_open::resolve(params, &state)?;
+    let Some(client) = shared.helper.get() else {
+        return Err(api::ApiError::internal(anyhow::anyhow!("this daemon runs no bridges")));
+    };
+    let mut endpoint = client.open_endpoint(&target.container, &target.endpoint.socket).map_err(|e| endpoint_open::refusal(&target, &e))?;
+    endpoint
+        .write_all(caller.line().as_bytes())
+        .map_err(|e| endpoint_open::refusal(&target, &helper::EndpointError::Io(e)))?;
+    Ok(endpoint)
 }
 
 /// An `api.rs` method, answered by this host.
@@ -3879,12 +3947,12 @@ pub(crate) mod tests {
         std::thread::spawn(move || run(&dir, &opts))
     }
 
-    fn v(build: u64) -> Version {
+    pub(crate) fn v(build: u64) -> Version {
         Version { semver: "0.6.0".into(), build }
     }
 
     /// Connect (retrying while the daemon binds) and say hello.
-    fn hello_at(dir: &Path, version: &Version) -> (Stream, Hello) {
+    pub(crate) fn hello_at(dir: &Path, version: &Version) -> (Stream, Hello) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Ok(stream) = endpoint::connect(dir) {
@@ -4924,6 +4992,72 @@ pub(crate) mod tests {
             assert!(Instant::now() < deadline, "not cancelled");
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// `endpoint.open`'s refusals keep the connection an API one; an open
+    /// answers `ok`, then the connection is the endpoint's stream (the fake
+    /// container's echo server), the caller line first, our EOF passed on.
+    #[test]
+    fn endpoint_open_refuses_or_hands_the_connection_to_the_endpoint() {
+        use crate::devsbd::proto::caps;
+        use crate::serve::helper::tests::{Fake, respond};
+        let dir = scratch("endpoint-open");
+        let state_dir = scratch("endpoint-open-state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let state = state_dir.join("state.toml");
+        let instance = |name: &str| {
+            format!(
+                "[instance.{name}]\nsandbox = \"web\"\ncontainer = \"devsandbox-eo-{name}\"\nfolder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n\
+                 [[instance.{name}.endpoints]]\nname = \"echo\"\nsocket = \"/run/echo.sock\"\n\
+                 [[instance.{name}.endpoints]]\nname = \"gone\"\nsocket = \"/run/gone.sock\"\n"
+            )
+        };
+        std::fs::write(&state, instance("web") + &instance("old") + &instance("down")).unwrap();
+        let fake = Fake::default();
+        fake.add("devsandbox-eo-web", caps::RPC | caps::ENDPOINT, 1, respond);
+        fake.add("devsandbox-eo-old", caps::RPC, 1, respond);
+        let client = helper::HelperClient::new(fake, crate::serve::helper::tests::log);
+        let daemon = spawn_daemon(&dir, Options { helper: Some(client), state: Some(state), ..opts(1, 200) });
+
+        let (stream, _) = hello_at(&dir, &v(1));
+        let mut c = BufReader::new(stream);
+        let code = |c: &mut BufReader<Stream>, params: Value| ask(c, "endpoint.open", params).0["error"]["code"].clone();
+        let mut code_of = |params: Value| code(&mut c, params);
+        assert_eq!(code_of(json!({"instance": "nope", "name": "echo"})), "not-found");
+        assert_eq!(code_of(json!({"instance": "web", "name": "nope"})), "no-endpoint");
+        assert_eq!(code_of(json!({"instance": "web", "name": "echo", "machine": "box"})), "unsupported");
+        assert_eq!(code_of(json!({"instance": "down", "name": "echo"})), "not-running");
+        assert_eq!(code_of(json!({"instance": "old", "name": "echo"})), "unsupported");
+        assert_eq!(code_of(json!({"instance": "web", "name": "gone"})), "failed");
+        assert_eq!(ask(&mut c, "subscribe", json!({"topics": ["instances"]})).0["result"], json!({"ok": true}));
+        assert_eq!(code(&mut c, json!({"instance": "web", "name": "echo"})), "invalid", "subscribed");
+        drop(c);
+
+        // Bytes past the request line: refused, not lost.
+        let (stream, _) = hello_at(&dir, &v(1));
+        let mut c = BufReader::new(stream);
+        let open = json!({"id": 1, "method": "endpoint.open", "params": {"instance": "web", "name": "echo"}});
+        // One write: the daemon reads both lines at once.
+        let lines = format!("{open}\n{}\n", json!({"id": 2, "method": "nope"}));
+        c.get_ref().write_all(lines.as_bytes()).unwrap();
+        let mut line = String::new();
+        c.read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["error"]["code"], "invalid", "{line}");
+        drop(c);
+
+        let (stream, _) = hello_at(&dir, &v(1));
+        let mut c = BufReader::new(stream);
+        assert_eq!(ask(&mut c, "endpoint.open", json!({"instance": "web", "name": "echo"})).0["result"], json!({"ok": true}));
+        writeln!(c.get_ref(), "{{\"caller\":\"instance:spoof\"}}").unwrap();
+        c.get_ref().shutdown(Shutdown::Write).unwrap();
+        let mut echoed = String::new();
+        c.read_to_string(&mut echoed).unwrap();
+        assert_eq!(echoed, "{\"caller\":\"user\"}\n{\"caller\":\"instance:spoof\"}\n", "ours first, theirs only after");
+        drop(c);
+
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&state_dir);

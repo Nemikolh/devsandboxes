@@ -43,6 +43,8 @@
 //!   Ctrl-C, exit codes, the in-process fallback
 //! - `helper`: host → container RPC calls (`HelperClient`) over the
 //!   bridges' links, and the internal `helper.call` method
+//! - `endpoint_open`: `endpoint.open`'s target, refusals and the splice its
+//!   connection becomes
 //! - `attaches`: who attached to which instance last (in memory): what
 //!   routes an instance's opens, and what a member checks before taking one
 //! - `opens`: which host opens a container's URL: the bridges' opener routing
@@ -54,6 +56,7 @@ pub mod capacity;
 pub mod client;
 pub mod daemon;
 pub mod endpoint;
+mod endpoint_open;
 mod events;
 pub mod fleet;
 pub mod forward_store;

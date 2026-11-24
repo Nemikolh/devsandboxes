@@ -71,6 +71,18 @@ impl ApiError {
         Self::new("unsupported", message)
     }
 
+    /// An instance declares no endpoint of that name.
+    #[cfg_attr(not(unix), allow(dead_code))] // only the daemon (unix) uses it
+    pub fn no_endpoint(message: impl Into<String>) -> Self {
+        Self::new("no-endpoint", message)
+    }
+
+    /// The instance isn't running: no live bridge to its helper.
+    #[cfg_attr(not(unix), allow(dead_code))] // only the daemon (unix) uses it
+    pub fn not_running(message: impl Into<String>) -> Self {
+        Self::new("not-running", message)
+    }
+
     #[cfg_attr(not(unix), allow(dead_code))] // only the daemon (unix) uses it
     pub fn internal(e: anyhow::Error) -> Self {
         Self::new("internal", format!("{e:#}"))

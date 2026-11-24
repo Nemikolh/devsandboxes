@@ -372,8 +372,8 @@ is the one way in:
 - `open_endpoint(container, socket)`: one `ENDPOINT` stream to an
   in-container unix socket ([protocol.md](protocol.md#endpoints)). No
   link → `NoBridge`; a daemon without `caps::ENDPOINT` → `Unsupported`.
-  Not queued behind `MAX_CALLS` and not logged: it is a connection, held
-  as long as its client. `Mux::open_host` on `ENDPOINT`, the request
+  Not queued behind `MAX_CALLS` and not logged here (`endpoint.open`
+  logs each open): it is a connection, held as long as its client. `Mux::open_host` on `ENDPOINT`, the request
   line, then the helper's answer (waited for up to 10 s): its refusal is
   `Refused(<why>)`, an `ok` hands back the stream's end, the socket's
   bytes both ways from there.

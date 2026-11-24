@@ -23,6 +23,26 @@ struct RawEndpoint {
     socket: String,
 }
 
+/// Who an endpoint stream is for. devsandbox writes its [`Caller::line`]
+/// before any of the client's bytes, so the endpoint's server can trust it.
+#[cfg_attr(not(unix), allow(dead_code))] // only the daemon (unix) opens endpoints
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    /// The user: a local client of their own daemon.
+    User,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl Caller {
+    /// The stream's first line, `{"caller":"user"}\n`.
+    pub fn line(self) -> String {
+        let caller = match self {
+            Caller::User => "user",
+        };
+        format!("{}\n", serde_json::json!({ "caller": caller }))
+    }
+}
+
 /// `[a-z0-9][a-z0-9-]*`, at most 63 bytes.
 pub fn check_name(name: &str) -> Result<()> {
     let lower_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
@@ -138,6 +158,11 @@ mod tests {
         assert!(err(json!({"a": {"socket": "/s", "port": 1}})).contains("unknown field `port`"));
         assert!(err(json!({"a": {}})).contains("missing field `socket`"));
         assert!(err(json!(["a"])).contains("must be an object"));
+    }
+
+    #[test]
+    fn the_user_callers_line_is_one_json_line() {
+        assert_eq!(Caller::User.line(), "{\"caller\":\"user\"}\n");
     }
 
     #[test]

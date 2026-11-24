@@ -847,6 +847,14 @@ export interface ForwardAddParams {
   machine?: string;
 }
 
+/** `endpoint.open` params. */
+export interface EndpointOpenParams {
+  /** Exact instance name or instance id, this host's. */
+  instance: string;
+  /** One of the instance's `endpoints` (its row's names). */
+  name: string;
+}
+
 /** A forward `forwards.add()` bound. */
 export interface ForwardAdded {
   id: number;
@@ -2211,6 +2219,12 @@ export interface ApiMethods {
   'access.pending': { params: {}; result: AccessPending };
   /** `not-found` for a request answered meanwhile or gone past its late window. Local clients only. */
   'access.decide': { params: { request: string; answer: AccessAnswer }; result: AccessDecided };
+  /**
+   * Local clients only. After the `ok` the connection is the endpoint socket's raw byte stream (its
+   * first line `{"caller":"user"}`, written by devsandbox), so open it on a connection of its own.
+   * `no-endpoint` lists the declared names; `not-running` without a live bridge.
+   */
+  'endpoint.open': { params: EndpointOpenParams; result: OkResult };
   /** Verbs hold the connection until they exit (or a `detach` answer); hanging up cancels. */
   run: { params: RunParams; result: VerbResult | VerbDetached };
   rebuild: { params: RebuildParams; result: VerbResult | VerbDetached };
