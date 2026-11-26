@@ -17,6 +17,9 @@ limitation means editing this file in the same commit.
   (phase 1: feature-declared, `endpoint.open`, `devsandbox endpoint`,
   wake on open). Next: endpoints over the fleet, then agent-to-agent
   reads. → [plan](plans/active/background-agents.md)
+- **credentials** (github): read fence hardening (no JSONP, searches
+  credentialed only inside the fence, pull request heads, received
+  events). → [plan](plans/active/github-read-fence-hardening.md)
 
 ## Planned
 
