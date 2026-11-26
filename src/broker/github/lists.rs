@@ -6,12 +6,13 @@
 //!
 //! An item whose repository field is missing or doesn't read is removed.
 //! `/search/issues` items name their repository only by `repository_url`,
-//! so the home looks up every one of them, entries included
-//! ([`super::Lookup::visibility`], [`fetch_visibility`]): one GraphQL call
-//! per answer, kept by a pinned id or `PUBLIC`, unresolved meaning removed.
-//! A name is never enough: another repository may hold an entry's old
-//! name. An entry whose pin didn't resolve has no id, so its private
-//! issues are removed (fail closed).
+//! and a received event's `public` is the repository's visibility when it
+//! happened, so the home looks up every repository of those two, entries
+//! included ([`super::Lookup::visibility`], [`fetch_visibility`]): one
+//! GraphQL call per answer, kept by a pinned id or `PUBLIC`, unresolved
+//! meaning removed. A name is never enough: another repository may hold an
+//! entry's old name. An entry whose pin didn't resolve has no id, so its
+//! private issues are removed (fail closed).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,7 +32,7 @@ pub enum List {
     SearchIssues,
     /// `[{"repository": repository}]`.
     Notifications,
-    /// `[{"repo": {"id", "name"}, "public"}]`.
+    /// `[{"repo": {"id", "name"}}]`.
     ReceivedEvents,
 }
 
@@ -66,7 +67,8 @@ pub const NO_REPO_DATA: &[(&[&str], &str)] = &[
 
 /// GitHub's own spelling of a repository's API URL in a search answer.
 const REPO_URL: &str = "https://api.github.com/repos/";
-/// Aliases per visibility call: a search page holds at most 100 items.
+/// Aliases per visibility call: a search or events page holds at most 100
+/// items.
 pub const MAX_BATCH: usize = 100;
 
 pub fn list_of(route: &Route) -> Option<List> {
@@ -90,13 +92,14 @@ pub struct Filtered {
 /// What an item names its repository by.
 enum Named {
     Repo { id: Option<u64>, name: String, public: bool },
-    /// A normalized `owner/name`, its visibility unknown.
-    Url(String),
+    /// A normalized `owner/name`, its visibility unknown; `id`, when the
+    /// item gives one, must be the lookup's.
+    Lookup { name: String, id: Option<u64> },
 }
 
 /// `body` cut to the fence: `ids` its pinned repository ids, `names` its
-/// entries. `visibility` is asked once, for the distinct `repository_url`
-/// names, and only when there are some. `Err` when the
+/// entries. `visibility` is asked once, for the distinct names items give
+/// without a visibility, and only when there are some. `Err` when the
 /// body isn't the list `list` answers.
 pub fn filter(
     list: List,
@@ -119,7 +122,7 @@ pub fn filter(
     let asked: BTreeSet<&String> = named
         .iter()
         .filter_map(|n| match n {
-            Some(Named::Url(name)) => Some(name),
+            Some(Named::Lookup { name, .. }) => Some(name),
             _ => None,
         })
         .collect();
@@ -133,7 +136,10 @@ pub fn filter(
         // old name isn't the pinned repository.
         Some(Named::Repo { id: Some(id), public, .. }) => *public || ids.contains(id),
         Some(Named::Repo { id: None, name, public }) => *public || names.contains(name),
-        Some(Named::Url(name)) => seen.get(name).is_some_and(|v| v.public || ids.contains(&v.id)),
+        // An id other than the lookup's: the name is now another repository's.
+        Some(Named::Lookup { name, id }) => seen
+            .get(name)
+            .is_some_and(|v| id.is_none_or(|id| id == v.id) && (v.public || ids.contains(&v.id))),
     });
     let before = items.len();
     items.retain(|_| keep.next().unwrap_or(false));
@@ -146,12 +152,11 @@ fn named(list: List, item: &Value) -> Option<Named> {
     match list {
         List::SearchRepositories => repository(item),
         List::SearchItems | List::Notifications => repository(item.get("repository")?),
-        List::SearchIssues => Some(Named::Url(url_name(item.get("repository_url")?.as_str()?)?)),
+        List::SearchIssues => Some(Named::Lookup { name: url_name(item.get("repository_url")?.as_str()?)?, id: None }),
         List::ReceivedEvents => {
             let repo = item.get("repo")?;
             let name = full_name(repo.get("name")?.as_str()?)?;
-            let public = item.get("public") == Some(&Value::Bool(true));
-            Some(Named::Repo { id: repo.get("id").and_then(Value::as_u64), name, public })
+            Some(Named::Lookup { name, id: repo.get("id").and_then(Value::as_u64) })
         }
     }
 }

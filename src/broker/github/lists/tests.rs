@@ -17,7 +17,7 @@ fn names() -> BTreeSet<String> {
 }
 
 fn none(_: &[String]) -> BTreeMap<String, Visible> {
-    panic!("only `/search/issues` looks anything up")
+    panic!("only `/search/issues` and received events look anything up")
 }
 
 fn cut(list: List, body: Value, visibility: &dyn Fn(&[String]) -> BTreeMap<String, Visible>) -> (Value, usize) {
@@ -75,20 +75,35 @@ fn code_commits_and_notifications_by_their_repository() {
 }
 
 #[test]
-fn received_events_by_repo_and_public() {
+fn received_events_by_lookup_never_their_public_flag() {
     let body = json!([
-        { "n": 1, "public": false, "repo": { "id": 42, "name": "a/b" } },
+        { "n": 1, "public": false, "repo": { "id": 42, "name": "renamed/now" } },
         { "n": 2, "public": false, "repo": { "name": "O/r" } },
-        { "n": 8, "public": false, "repo": { "id": 3, "name": "O/r" } },
-        { "n": 3, "public": true, "repo": { "id": 5, "name": "cli/cli" } },
-        { "n": 4, "public": false, "repo": { "id": 6, "name": "x/y" } },
-        { "n": 5, "repo": { "id": 7, "name": "x/z" } },
-        { "n": 6, "public": true },
-        { "n": 7, "public": true, "repo": { "id": 8, "name": "no-slash" } },
+        { "n": 3, "public": false, "repo": { "id": 5, "name": "cli/cli" } },
+        { "n": 4, "repo": { "name": "cli/cli" } },
+        // Public when it happened, private since.
+        { "n": 5, "public": true, "repo": { "id": 6, "name": "x/y" } },
+        // `o/r` now held by another repository than the event's.
+        { "n": 6, "public": false, "repo": { "id": 3, "name": "o/r" } },
+        { "n": 7, "public": true, "repo": { "id": 9, "name": "cli/cli" } },
+        { "n": 8, "public": true, "repo": { "id": 7, "name": "gone/away" } },
+        { "n": 9, "public": true },
+        { "n": 10, "public": true, "repo": { "id": 8, "name": "no-slash" } },
     ]);
-    let (v, removed) = cut(List::ReceivedEvents, body, &none);
+    let asked = RefCell::new(Vec::new());
+    let visibility = |repos: &[String]| {
+        asked.borrow_mut().push(repos.to_vec());
+        BTreeMap::from([
+            ("o/r".to_string(), Visible { id: 42, public: false }),
+            ("renamed/now".to_string(), Visible { id: 42, public: false }),
+            ("cli/cli".to_string(), Visible { id: 5, public: true }),
+            ("x/y".to_string(), Visible { id: 6, public: false }),
+        ])
+    };
+    let (v, removed) = cut(List::ReceivedEvents, body, &visibility);
     let ns: Vec<u64> = v.as_array().unwrap().iter().map(|i| i["n"].as_u64().unwrap()).collect();
-    assert_eq!((ns, removed), (vec![1, 2, 3], 5));
+    assert_eq!((ns, removed), (vec![1, 2, 3, 4], 6));
+    assert_eq!(*asked.borrow(), [vec!["cli/cli", "gone/away", "o/r", "renamed/now", "x/y"]], "once, distinct, entries too");
 }
 
 #[test]

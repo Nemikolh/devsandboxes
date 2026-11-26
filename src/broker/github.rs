@@ -108,7 +108,8 @@ pub trait Lookup {
         None
     }
     /// The id and visibility of `repos` (normalized `owner/name`), for a
-    /// `/search/issues` answer ([`lists`]) or a `repository_url` in any
+    /// `/search/issues` or received events answer ([`lists`]) or a
+    /// `repository_url` in any
     /// REST answer ([`scrub`]); a repo left out is unresolved.
     ///
     /// The one lookup of names outside the fence, which [`Fence`] never

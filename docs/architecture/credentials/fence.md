@@ -215,8 +215,8 @@ among its upstreams, the lookup with the call's credential
 - The read fence's ids (`Fence::pinned_ids`): every entry's pin,
   resolved as above; an entry that can't be pinned adds none, so its
   repository's private objects are pruned too.
-- The visibility of every repository a `/search/issues` answer, or a
-  `repository_url` in any REST answer, names,
+- The visibility of every repository a `/search/issues` or
+  `received_events` answer, or a `repository_url` in any REST answer, names,
   the fence's entries included, since a name alone may now be another
   repository (`Lookup::visibility`, `lists::fetch_visibility`): one GraphQL
   call per answer, `r0: repository(owner: "…", name: "…") { databaseId

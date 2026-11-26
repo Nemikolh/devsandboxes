@@ -1420,9 +1420,10 @@ fn a_fenced_graphql_answer_reaches_the_tool_pruned() {
     assert_eq!(seen.lock().unwrap().len(), n);
 }
 
-/// [`github_api`], the tool's `/search/issues` and `/notifications`
-/// answered with an item of the fence's `o/r`, of public `cli/cli` and of
-/// private `x/y`; the home's visibility lookup answered for the last two.
+/// [`github_api`], the tool's `/search/issues`, `/notifications` and
+/// `received_events` answered with an item of the fence's `o/r`, of public
+/// `cli/cli` and of private `x/y`; the home's visibility lookup answered
+/// for the three.
 fn github_lists(head: &str, body: &[u8]) -> Vec<u8> {
     let answer = |v: Value| {
         let s = v.to_string();
@@ -1449,6 +1450,12 @@ fn github_lists(head: &str, body: &[u8]) -> Vec<u8> {
             { "n": 2, "repository": repo(5, "cli/cli", false) },
             { "n": 3, "repository": repo(6, "x/y", true) },
         ])),
+        // `x/y` was public when its event happened.
+        "/users/alice/received_events" => answer(serde_json::json!([
+            { "n": 1, "public": false, "repo": { "id": 42, "name": "o/r" } },
+            { "n": 2, "public": true, "repo": { "id": 5, "name": "cli/cli" } },
+            { "n": 3, "public": true, "repo": { "id": 6, "name": "x/y" } },
+        ])),
         _ => echo(head, body),
     }
 }
@@ -1468,6 +1475,10 @@ fn a_repo_less_list_reaches_the_tool_cut_to_the_fence() {
     let a = c.call("GET", "/notifications", &auth, b"");
     assert_eq!((a.status, ns(&a.json())), (200, vec![1, 2]), "{a:?}");
     assert_eq!(a.header(FENCE_HEADER), Some("pruned"), "{a:?}");
+    // Its names are the search's, so the lookup is answered from the cache.
+    let a = c.call("GET", "/users/alice/received_events", &auth, b"");
+    assert_eq!((a.status, ns(&a.json())), (200, vec![1, 2]), "{a:?}");
+    assert_eq!(a.header(FENCE_HEADER), Some("pruned"), "{a:?}");
 
     let seen = seen.lock().unwrap();
     let lookups: Vec<String> = seen
@@ -1483,8 +1494,10 @@ fn a_repo_less_list_reaches_the_tool_cut_to_the_fence() {
         assert!(lookups[0].contains(alias), "the fence's own repo is asked too: {}", lookups[0]);
     }
     assert!(!lookups[0].contains("r3:"), "{}", lookups[0]);
-    let log = rig.log(2);
-    assert_eq!((&log[0]["reason"], &log[1]["reason"]), (&serde_json::json!("pruned 1 item outside the repo fence"), &serde_json::json!("pruned 1 item outside the repo fence")));
+    let log = rig.log(3);
+    for line in &log {
+        assert_eq!(line["reason"], "pruned 1 item outside the repo fence", "{log:?}");
+    }
 }
 
 #[test]

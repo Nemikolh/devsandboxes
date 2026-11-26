@@ -468,15 +468,16 @@ item names its repository:
   `/search/commits`: `items[].repository`; `/notifications`:
   `[].repository`. Public when it has `private: false` and, if it has a
   `visibility`, that's `public`;
-- `/users/{user}/received_events`: `[].repo` (`id`, `name`), public
-  when the event has `public: true`;
 - `/search/issues`: only `items[].repository_url`
-  (`https://api.github.com/repos/{owner}/{repo}`), a name, so every repo
-  it names is looked up, the fence's entries included
+  (`https://api.github.com/repos/{owner}/{repo}`), a name;
+  `/users/{user}/received_events`: `[].repo` (`id`, `name`), its event's
+  `public` ignored (the repository's visibility when the event happened).
+  Every repo these name is looked up, the fence's entries included
   (`github::Lookup::visibility`, [fence](fence.md#ids)): kept when the
   answer's `databaseId` is pinned or its `visibility` is `PUBLIC`,
-  removed when unresolved. An entry whose pin didn't resolve has no id,
-  so its private issues are removed.
+  removed when unresolved, or when the event's `repo.id` isn't the
+  answer's (the name is now another repository's). An entry whose pin
+  didn't resolve has no id, so its private items are removed.
 
 An item whose repository field is missing or doesn't read is removed.
 When anything was removed the answer carries `devsandbox-fence: pruned`
