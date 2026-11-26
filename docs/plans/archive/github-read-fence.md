@@ -1,3 +1,6 @@
+> Archived 2026-11-26. Historical, may be wrong; do not use as a reference.
+> Current: [architecture/credentials/broker.md](../../architecture/credentials/broker.md), [ADR 0063](../../decisions/0063-github-reads-are-fenced-on-the-response.md)
+
 # GitHub read fence
 
 The repo fence ([fence](../../architecture/credentials/fence.md)) keeps

@@ -17,9 +17,6 @@ limitation means editing this file in the same commit.
   (phase 1: feature-declared, `endpoint.open`, `devsandbox endpoint`,
   wake on open). Next: endpoints over the fleet, then agent-to-agent
   reads. → [plan](plans/active/background-agents.md)
-- **credentials** (github): GraphQL and repo-less REST reads fenced on
-  the response, so a broad credential stops reading private repos outside
-  an instance's fence. → [plan](plans/active/github-read-fence.md)
 
 ## Planned
 
@@ -150,6 +147,12 @@ is frozen: no new work on it.
   its id under any credential that can, a broad one's included: a gist is
   in no repository, so the repo fence doesn't reach it.
   → [broker](architecture/credentials/broker.md#rest-lists); `broker::github::lists::NO_REPO_DATA`
+- **credentials** (github): a fork-only commit read by SHA through an
+  in-fence parent (REST `commits/{sha}`, `git/blobs/{sha}`, `tarball/{sha}`,
+  `git fetch <sha>`) reaches a private fork outside the fence: a fork
+  network shares one object store, and no GitHub API says whether a SHA
+  is reachable from a repository's refs, so fencing it needs a ref walk
+  per SHA. → [ADR 0063](decisions/0063-github-reads-are-fenced-on-the-response.md); `broker::policy`
 - **runtimes**: GPU CI: a job on a self-hosted GPU runner running a
   sandbox and a service with `hostRequirements.gpu` on docker, rootless
   docker and podman, behind a test gate of its own (the `CI` rule would
@@ -423,6 +426,22 @@ is frozen: no new work on it.
   GitHub would say it doesn't exist; a pruned object is `null` even in a
   non-null field.
   → [broker](architecture/credentials/broker.md#graphql); `broker::github::prune`, `broker::github::lists`
+- The read fence nulls objects, not the names next to them: a pull
+  request's `headRefName`, `headRepositoryOwner` and REST `head.label` of
+  a pruned private fork, a cross-reference's `url`, a REST object linked
+  to another repository only by `url`/`html_url` or by a partial
+  repository (`{id, name}`) stay; `*HTML` fields and hovercard messages
+  can name a private subject; rulesets list conditions naming other
+  repositories.
+  → [broker](architecture/credentials/broker.md#graphql); `broker::github::prune`, `broker::github::scrub`
+- A public repository outside the fence keeps its non-public parts
+  (vulnerability alerts, collaborators, branch protection) in GraphQL and
+  REST answers: the fence places objects by visibility, not by
+  permission.
+  → [gh](architecture/credentials/gh.md#the-type-graph); `broker::github::schema::class_of`
+- The REST scrub reads only JSON-typed answers: one without a
+  `Content-Type`, or typed otherwise, passes as sent.
+  → [broker](architecture/credentials/broker.md#rest-answers); `broker::serve`
 - GitHub keeps a limited number of OAuth tokens per user, app and scope
   set and revokes the oldest, so `gh auth login` elsewhere and
   devsandbox's broad login can log each other out.

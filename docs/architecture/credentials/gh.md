@@ -43,15 +43,15 @@ the broker. A second `device` login is the broad opt-in: gh's own OAuth
 app (`clientId` `178c6fc778ccc68e1d6a`, `scope` `repo read:org`, no
 `workflow`), marked `broad`, so only `login --broad` uses it. Its `gho_`
 token reaches every repo the account can, has no expiry and no refresh
-token. The broker's fence still refuses writes outside an instance's
-repos, sends REST `/repos/…` reads outside it without the token, and
-prunes GraphQL answers to it ([broker](broker.md#graphql)) and REST's
-repo-less lists (`/search/*`, `/notifications`, received events) to
-the fence's and public repos' items ([broker](broker.md#rest-lists)),
-and nulls the objects of other private repos embedded in any REST
-answer (a timeline's cross-referencing issue, a private fork's
-`head.repo`; [broker](broker.md#rest-answers));
-counts (`totalCount`, search counts, cursors) still count what was
+token. The broker's fence still holds it to an instance's repos: writes
+outside them are refused, REST `/repos/…` reads outside them go without
+the token, GraphQL answers are pruned to them
+([broker](broker.md#graphql)), REST's repo-less lists (`/search/*`,
+`/notifications`, received events) keep only their and public repos'
+items ([broker](broker.md#rest-lists)), and any REST answer has the
+objects of other private repos nulled (a timeline's cross-referencing
+issue, a private fork's `head.repo`; [broker](broker.md#rest-answers)).
+Counts (`totalCount`, search counts, cursors) still count what was
 pruned, and a secret gist is still read by its id. `gh auth token | devsandbox
 login <credential> --broad --method paste --yes` stores gh's own token
 the same way.
