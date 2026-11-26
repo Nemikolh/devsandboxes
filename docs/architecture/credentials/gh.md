@@ -86,7 +86,12 @@ A compare across forks is refused: `compare/{basehead}` with a `:`
 (`main...alice:main`, raw or `%3A`) on either side, and a GraphQL
 `Ref.compare` whose `headRef` holds one, as GitHub reads `USER:branch`
 as another fork of the network and answers its commits through the
-in-fence repo.
+in-fence repo. For the same reason a pull request's head names another
+owner's fork only when that owner owns the repo or a fence entry:
+`POST /repos/{repo}/pulls`'s `head` (`alice:branch`) and
+`createPullRequest`'s `headRefName`, and REST's `head_repo` must be a
+fence entry. `updatePullRequest` and `PATCH …/pulls/{number}` take no
+head.
 
 Repo settings (`PATCH /repos/{repo}`, topics, archive, delete,
 autolinks) take the `administration` permission, which no scope maps

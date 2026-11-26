@@ -511,7 +511,13 @@ pub(crate) fn git_basic(p: &str) -> String {
 fn fenced(src: &Src, method: &str, host: &str, path: &str, extra: &str) -> Outcome {
     let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, &fenced_state(), src)
+    let body = pull_body(method, path);
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref() }, &fenced_state(), src)
+}
+
+/// The body the serve layer reads for a pull request's creation, `{}`.
+fn pull_body(method: &str, path: &str) -> Option<serde_json::Value> {
+    (method == "POST" && path.ends_with("/pulls")).then(|| serde_json::json!({}))
 }
 
 const UPLOAD_REFS: &str = "/o/r.git/info/refs?service=git-upload-pack";
@@ -700,6 +706,71 @@ fn a_compare_against_another_fork_is_refused() {
     }
 }
 
+/// `acme/lib` widens the fence, so `acme` owns an entry.
+fn acme() -> Option<Access> {
+    Some(Access { repos: vec!["acme/lib".into()], ..Access::default() })
+}
+
+#[test]
+fn a_pull_requests_head_names_the_repos_or_a_fence_owners_fork() {
+    let src = gql_src(acme());
+    let create = |body: serde_json::Value| rest(&src, "POST", "/repos/o/r/pulls", Some(body));
+    for head in ["b", "o:b", "O:b", "acme:b", "ACME:feature:x"] {
+        injected(&create(serde_json::json!({ "head": head, "base": "main" })));
+    }
+    for head in ["alice:b", ":b", "o/r:b"] {
+        let r = refused(&create(serde_json::json!({ "head": head, "base": "main" })), &format!("the pull request's `head` `{head}` names a branch of"));
+        assert_eq!(r.status, 403, "{head}");
+    }
+    injected(&create(serde_json::json!({ "head": "b", "head_repo": "Acme/Lib" })));
+    injected(&create(serde_json::json!({ "head": "b", "head_repo": "o/r" })));
+    let r = refused(&create(serde_json::json!({ "head": "b", "head_repo": "alice/r" })), "the pull request's `head_repo` names `alice/r`, outside the instance's repo fence");
+    assert_eq!(r.todo.as_deref(), Some("add `alice/r` to `access.github.repos` in the sandbox's config"));
+    for (bad, why) in [
+        (serde_json::json!([]), "a pull request's body that isn't a JSON object"),
+        (serde_json::json!({ "head": 7 }), "a pull request's `head` that isn't a string"),
+        (serde_json::json!({ "head": null }), "a pull request's `head` that isn't a string"),
+        (serde_json::json!({ "head_repo": ["o/r"] }), "a pull request's `head_repo` that isn't a string"),
+        (serde_json::json!({ "head_repo": "r" }), "the pull request's `head_repo` holds `r`, not an `owner/name`"),
+    ] {
+        assert_eq!(refused(&create(bad), why).status, 400, "{why}");
+    }
+    assert_eq!(refused(&rest(&src, "POST", "/repos/o/r/pulls", None), "its body unread").status, 500);
+    // Without the fence `acme` owns nothing.
+    refused(&rest(&gql_src(None), "POST", "/repos/o/r/pulls", Some(serde_json::json!({ "head": "acme:b" }))), "names a branch of `acme`'s fork");
+
+    // The base repo's owner is its current one too.
+    use github::tests::{Fake, repo};
+    let src = Resolving { src: fenced_src(None), fake: Fake::default().with(repo(42, "N/R"), &["o/r", "n/r"]) };
+    let o = rest(&src, "POST", "/repos/o/r/pulls", Some(serde_json::json!({ "head": "n:b" })));
+    assert_eq!(injected(&o).path.as_deref(), Some("/repos/N/R/pulls"));
+}
+
+#[test]
+fn a_graphql_pull_requests_head_names_the_repos_or_a_fence_owners_fork() {
+    let state = fenced_state();
+    let src = gql_src(acme());
+    let pr = |input: serde_json::Value| gql(&state, &src, serde_json::json!({ "query": CREATE_PR, "variables": { "input": input } }));
+    for head in ["b", "o:b", "acme:b"] {
+        injected(&pr(serde_json::json!({ "repositoryId": "R_42", "headRefName": head })));
+    }
+    let o = pr(serde_json::json!({ "repositoryId": "R_42", "headRefName": "alice:b" }));
+    assert_eq!(refused(&o, "`createPullRequest`'s `input.headRefName` `alice:b` names a branch of `alice`'s fork").status, 403);
+    let o = pr(serde_json::json!({ "repositoryId": "R_42", "headRepositoryId": "R_42", "headRefName": "alice:b" }));
+    refused(&o, "names a branch of `alice`'s fork");
+    assert_eq!(refused(&pr(serde_json::json!({ "repositoryId": "R_42", "headRefName": 7 })), "isn't a string").status, 400);
+
+    let literal = |head: &str| serde_json::json!({ "query": format!("mutation {{ createPullRequest(input: {{repositoryId: \"R_42\", headRefName: \"{head}\"}}) {{ x }} }}") });
+    injected(&gql(&state, &src, literal("o:b")));
+    refused(&gql(&state, &src, literal("alice:b")), "names a branch of `alice`'s fork");
+    let var = |head: &str| serde_json::json!({ "query": "mutation($h: String!) { createPullRequest(input: {repositoryId: \"R_42\", headRefName: $h}) { x } }", "variables": { "h": head } });
+    injected(&gql(&state, &src, var("acme:b")));
+    refused(&gql(&state, &src, var("alice:b")), "names a branch of `alice`'s fork");
+    // Under an alias too.
+    let aliased = serde_json::json!({ "query": "mutation { a: createPullRequest(input: {repositoryId: \"R_42\", headRefName: \"o:b\"}) { x } b: createPullRequest(input: {repositoryId: \"R_42\", headRefName: \"alice:b\"}) { x } }" });
+    refused(&gql(&state, &src, aliased), "names a branch of `alice`'s fork");
+}
+
 #[test]
 fn stripping_removes_only_the_slot() {
     let mut headers =
@@ -769,7 +840,8 @@ fn resolving(state: &State, src: &Resolving, method: &str, host: &str, path: &st
     let auth = if host == "github.com" { git_basic(GH) } else { format!("Authorization: token {GH}\r\n") };
     let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{auth}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, state, src)
+    let body = pull_body(method, path);
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref() }, state, src)
 }
 
 #[test]

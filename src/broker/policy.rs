@@ -31,7 +31,8 @@
 //!    instead ([`graphql_scopes`]): a query's `graphql query` route,
 //!    repo-less, or each top-level mutation field's `graphql mutation
 //!    <name>`, every `fence` input it holds placed inside the fence or the
-//!    call refused (a write); a fenced claim's call to any upstream but
+//!    call refused (a write), a `createPullRequest`'s `headRefName` naming
+//!    another owner's fork only as [`check_head`] allows; a fenced claim's call to any upstream but
 //!    `api.github.com` (when the claim has it), or with a query string,
 //!    is refused, else it
 //!    carries the fence's pinned ids for the read fence
@@ -45,7 +46,9 @@
 //!    with the phantom stripped ([`Action::Outside`]), or is refused naming
 //!    `access.<kind>.repos` for a write ([`route::is_write`]; an LFS batch
 //!    by its body's `operation`, [`Call::lfs`]); a `{repo}` naming an
-//!    entry's old name is sent to its current one; a route without either
+//!    entry's old name is sent to its current one; an in-fence pull
+//!    request's creation has its body's `head` and `head_repo` checked
+//!    ([`check_pull_body`]); a route without either
 //!    is repo-less: refused to any upstream but `api.github.com` when the
 //!    claim has it (route matching ignores the host), a list route's
 //!    answer there cut to the fence
@@ -87,8 +90,9 @@
 //! steps: the package cache serves it (`super::packages`).
 //!
 //! Not here yet: token and registration endpoints a claim marks (no claim
-//! field for them), REST body inputs in the fence, `presence` `ref` entries
-//! (git pushes).
+//! field for them), REST body inputs a claim's `fence` names (only a pull
+//! request creation's `head` and `head_repo` are placed, by this module),
+//! `presence` `ref` entries (git pushes).
 
 use anyhow::Result;
 
@@ -152,8 +156,8 @@ pub struct Call<'a> {
     /// A GraphQL request's operation, read from its body before policy
     /// ([`graphql::parse`]) when the claim has GraphQL routes.
     pub graphql: Option<&'a graphql::Operation>,
-    /// A presence route's JSON body, read before policy when
-    /// [`presence::reads_body`].
+    /// A presence route's or a pull request creation's JSON body, read
+    /// before policy when [`presence::reads_body`] or [`reads_pull_head`].
     pub body: Option<&'a serde_json::Value>,
 }
 
@@ -500,6 +504,9 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         if call.body.is_none() && presence::reads_body(&approved, &head.method, path) {
             return Err(internal("a presence call reached policy with its body unread"));
         }
+        if call.body.is_none() && reads_pull_head(&approved, &head.method, path) {
+            return Err(internal("a pull request's creation reached policy with its body unread"));
+        }
         let matched = route::scope_of(&approved, &head.method, path).map_err(|why| Refusal::new(400, "refused", why))?;
         cx.scope = Some(matched.scoped.name().to_string());
         let lfs_upload = approved.lfs.as_ref().filter(|_| call.lfs == Some(route::LfsOp::Upload));
@@ -576,6 +583,10 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                 }
                 Placed::Repo(named) => match fence.place_name(&named) {
                     Place::In { current } => {
+                        if let Some(body) = call.body.filter(|_| reads_pull_head(&approved, &head.method, path)) {
+                            let base = [Some(named.as_str()), current.as_deref()];
+                            check_pull_body(body, &base.into_iter().flatten().collect::<Vec<_>>(), &mut fence, kind)?;
+                        }
                         renamed = current.zip(route_path).and_then(|(c, rp)| route::with_repo(rp, path, &c));
                         repo = Some(named);
                     }
@@ -837,10 +848,25 @@ fn graphql_scopes(
         let mut repos: Vec<Option<String>> = Vec::new();
         let mut repo_less = false;
         if let Some(fence) = fence.as_deref_mut() {
+            let mut base = Vec::new();
             for input in claim.fence.get(&route).into_iter().flatten() {
                 let leaves = graphql::inputs(f, input).map_err(|why| Refusal::new(400, "refused", why))?;
                 for leaf in leaves {
-                    repos.push(Some(place_input(fence, &f.name, input, leaf, kind, cx)?));
+                    let repo = place_input(fence, &f.name, input, leaf, kind, cx)?;
+                    if input == PR_BASE {
+                        base.push(repo.clone());
+                    }
+                    repos.push(Some(repo));
+                }
+            }
+            if f.name == CREATE_PULL_REQUEST {
+                let at = format!("`{}`'s `{PR_HEAD}`", f.name);
+                for leaf in graphql::inputs(f, PR_HEAD).map_err(|why| Refusal::new(400, "refused", why))? {
+                    let graphql::Leaf::Str(head) = leaf else {
+                        return Err(Refusal::new(400, "refused", format!("{at} isn't a string")));
+                    };
+                    let base: Vec<&str> = base.iter().map(String::as_str).collect();
+                    check_head(&head, &base, fence.names(), &at)?;
                 }
             }
             repo_less = repos.is_empty();
@@ -983,6 +1009,63 @@ const BASEHEAD: &str = "{basehead}";
 /// patches.
 fn across_forks(route_path: &str, path: &str) -> bool {
     route::var_value(route_path, path, BASEHEAD).is_some_and(|b| b.contains(':') || b.to_ascii_lowercase().contains("%3a"))
+}
+
+const CREATE_PULL_REQUEST: &str = "createPullRequest";
+const PR_BASE: &str = "input.repositoryId";
+const PR_HEAD: &str = "input.headRefName";
+const CREATE_PULL: &str = "/repos/{repo}/pulls";
+
+/// Whether `serve` reads the body before policy for a pull request's head
+/// ([`check_pull_body`]): a fenced claim serving [`github::API`] creating
+/// one. A pull request's edit can't change its head.
+pub fn reads_pull_head(claim: &Pinned, method: &str, path: &str) -> bool {
+    let create = claim::Route::Http { method: claim::Method::Post, path: CREATE_PULL.into() };
+    claim.fenced() && serves_api(claim) && route::is(&create, method, path)
+}
+
+/// A pull request's `head` ([`check_head`]) and `head_repo`, which must be
+/// a fence entry, of a REST creation's body.
+fn check_pull_body(body: &serde_json::Value, base: &[&str], fence: &mut github::Fence<'_>, kind: &str) -> Result<(), Refusal> {
+    let serde_json::Value::Object(o) = body else {
+        return Err(Refusal::new(400, "refused", "a pull request's body that isn't a JSON object"));
+    };
+    let text = |k: &str| match o.get(k) {
+        None => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(Refusal::new(400, "refused", format!("a pull request's `{k}` that isn't a string"))),
+    };
+    if let Some(head) = text("head")? {
+        check_head(head, base, fence.names(), "the pull request's `head`")?;
+    }
+    if let Some(r) = text("head_repo")? {
+        let Some(repo) = r.split_once('/').and_then(|(o, n)| fence::normalize(o, n)) else {
+            return Err(Refusal::new(400, "refused", format!("the pull request's `head_repo` holds `{r}`, not an `owner/name`")));
+        };
+        if fence.place_name(&repo) == Place::Out {
+            return Err(Refusal::refused(format!(
+                "the pull request's `head_repo` names `{repo}`, outside the instance's repo fence: no credential opens a pull request from it"
+            ))
+            .todo(repos_todo(&repo, kind)));
+        }
+    }
+    Ok(())
+}
+
+/// GitHub reads a pull request's head `X:branch` as a branch of X's fork in
+/// the base repo's network (one per account), whose commits the pull
+/// request then shows in the fence: X must own `base` (`owner/name`) or a
+/// fence entry. `at` names the head, for the refusal.
+fn check_head(head: &str, base: &[&str], names: &std::collections::BTreeSet<String>, at: &str) -> Result<(), Refusal> {
+    let Some((owner, _)) = head.split_once(':') else { return Ok(()) };
+    let owns = |repo: &str| repo.split_once('/').is_some_and(|(o, _)| o.eq_ignore_ascii_case(owner));
+    if base.iter().copied().any(owns) || names.iter().any(|n| owns(n)) {
+        return Ok(());
+    }
+    Err(Refusal::refused(format!(
+        "{at} `{head}` names a branch of `{owner}`'s fork, which the repo fence can't place: a head names the repo's own \
+         branch, or a fork of the repo's owner or of a fence entry's owner"
+    )))
 }
 
 /// The instance's repo fence: its folders' recorded GitHub repos and the

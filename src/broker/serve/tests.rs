@@ -1812,6 +1812,31 @@ fn a_presence_body_is_read_before_policy_and_bounded() {
     assert_eq!(tool_calls(&seen).len(), 2, "no refused call went upstream");
 }
 
+#[test]
+fn a_pull_requests_body_is_read_before_policy_for_its_head() {
+    let (port, seen) = upstream_server(github_api);
+    let rig = Rig::fenced("pull-head", port);
+    let mut ca = MemberCa::load_or_create(&rig.dir.join("data")).unwrap();
+    ca.ensure_hosts(&BTreeSet::from(["api.github.com".to_string()])).unwrap();
+    let client = || rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+    let auth = format!("Authorization: token {GH}\r\n");
+
+    let foreign = br#"{"head":"alice:b","base":"main","title":"t"}"#;
+    let a = client().call("POST", "/repos/o/r/pulls", &auth, foreign);
+    assert_eq!(a.status, 403, "{a:?}");
+    assert!(a.json()["message"].as_str().unwrap().contains("`alice:b` names a branch of `alice`'s fork"), "{:?}", a.json());
+    let a = client().call("POST", "/repos/o/r/pulls", &auth, b"head=b");
+    assert_eq!(a.status, 400, "{a:?}");
+    assert!(tool_calls(&seen).is_empty(), "nothing refused went upstream");
+
+    let own = br#"{ "head": "o:b",  "base": "main", "title": "t" }"#;
+    let mut c = client();
+    assert_eq!(c.call("POST", "/repos/o/r/pulls", &auth, own).status, 200);
+    let tool = tool_calls(&seen);
+    assert_eq!(tool.iter().map(|(_, b)| b.as_slice()).collect::<Vec<_>>(), [&own[..]], "sent byte for byte");
+    assert!(tool[0].0.starts_with("POST /repos/o/r/pulls HTTP/1.1\r\n"), "{}", tool[0].0);
+}
+
 const STORAGE_AUTH: &str = "RemoteAuth STORAGE-secret-42";
 const SIG: &str = "X-Amz-Signature=SIG0123456789";
 const BATCH: &str = "/o/r.git/info/lfs/objects/batch";

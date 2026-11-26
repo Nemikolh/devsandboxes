@@ -78,9 +78,10 @@ LFS transfers, not calls: `Service::lfs_request` serves them
    whole (`batch_body`, at most `route::MAX_LFS_BATCH`, after the `100
    Continue` it asked for; [git](git.md#lfs)), and so is a GraphQL
    request's to a claim with GraphQL routes (`graphql_body`,
-   [GraphQL](#graphql)) and a presence route's that names its target in
-   its body (`presence_body`, [Presence](#presence)), then
-   `policy::decide`.
+   [GraphQL](#graphql)), a presence route's that names its target in
+   its body (`presence_body`, [Presence](#presence)) and a fenced
+   claim's pull request creation (`policy::reads_pull_head`, read the
+   same way: [The repo fence](#the-repo-fence)), then `policy::decide`.
 4. A refusal is answered; an uninjected, injected or outside call is
    forwarded (below); one `access.log` line either way.
 
@@ -232,6 +233,20 @@ A claim whose `fence` names any route is fenced (`Pinned::fenced`).
   `:`, raw or `%3A`, on either side: refused (`policy::across_forks`),
   reads too, as GitHub compares against the fork `USER:branch` names
   and the fence can't place it;
+- it took a repo in the fence and is `POST /repos/{repo}/pulls` on a
+  claim serving `api.github.com` (`policy::reads_pull_head`): its body,
+  read before policy as a presence route's is (`serve::presence_body`),
+  must be a JSON object, its `head` and `head_repo` strings when present
+  (else a `400`; `policy::check_pull_body`). A `head` `X:branch` names a
+  branch of X's fork in the repo's network (GitHub keeps one per
+  account), whose commits and diff the pull request then shows through
+  the in-fence repo, so X must own the repo (the name the call used, or
+  its current one) or a fence entry, case-insensitively
+  (`policy::check_head`), else `403`; a `head` without `:` is the repo's
+  own branch. A `head_repo` must be an `owner/name` (else a `400`) placed
+  in the fence as a `{repo}` is (`Fence::place_name`), else refused
+  naming `access.<kind>.repos`. A pull request's edit can't change its
+  head, so `PATCH …/pulls/{number}` is placed by `{repo}` alone;
 - it took a repo: checked against the instance's fence (`fence_for`:
   `fence_of`'s `Instance::github_repos`, the folders' recorded repos
   ([fence](fence.md)), and the config's `access.<kind>.repos`, each
@@ -336,8 +351,11 @@ the document as sent:
   refuses the call naming `access.<kind>.repos` (a mutation is a write,
   never stripped); one that doesn't resolve is `other`, refused. Each
   repo the inputs place is asked for separately (one `Need` per scope
-  and repo). A field whose inputs are all absent is repo-less (never
-  asked); a block
+  and repo). A `createPullRequest`'s `input.headRefName` holding `X:` is
+  refused unless X owns the repo `input.repositoryId` placed to or a
+  fence entry (`policy::check_head`, as REST's `head`: [The repo
+  fence](#the-repo-fence)); one that isn't a string is a `400`. A field
+  whose inputs are all absent is repo-less (never asked); a block
   string, an enum or an object where an input is read is a `400`.
 
 Every scope the fields need must pass step 11; the log line's `scope`

@@ -137,7 +137,10 @@ Outside it a read goes upstream with the phantom stripped, marked
 ([Ids](#ids)), so `/repositories/{id}` routes are placed too. A compare
 naming another fork of the network (`USER:branch`, REST's
 `compare/{basehead}` or GraphQL's `Ref.compare(headRef:)`) is refused,
-as its answer would carry the fork through an in-fence repo. A GraphQL
+as its answer would carry the fork through an in-fence repo; so is a
+pull request whose head names a fork of an owner that owns neither the
+repo nor a fence entry (REST's `head` or GraphQL's `headRefName`
+`X:branch`), or whose `head_repo` is outside the fence. A GraphQL
 call or a repo-less route goes to `api.github.com` only (to the claim's
 other hosts it's refused). There a GraphQL call goes with the credential
 and its answer is

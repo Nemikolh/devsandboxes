@@ -497,7 +497,10 @@ impl Service {
                     return Ok(!close);
                 }
             }
-        } else if own.as_ref().is_some_and(|c| presence::reads_body(c, &head.method, path)) {
+        } else if own
+            .as_ref()
+            .is_some_and(|c| presence::reads_body(c, &head.method, path) || policy::reads_pull_head(c, &head.method, path))
+        {
             match presence_body(&head, conn)? {
                 Ok(read) => json = Some(read),
                 Err((r, close)) => {
@@ -1465,20 +1468,24 @@ fn graphql_body(head: &RequestHead, conn: &mut Conn, mark: bool) -> io::Result<G
     }
 }
 
-/// A presence route's body as sent and its JSON, else the refusal and
-/// whether the connection closes after it.
+/// A body policy reads as sent and its JSON, else the refusal and whether
+/// the connection closes after it.
 type PresenceBody = Result<(Vec<u8>, serde_json::Value), (Refusal, bool)>;
 
-/// A presence route's body, read whole before policy (it names the target,
-/// or a release's `draft`), after the `100 Continue` it asked for: within
+/// A presence route's body (it names the target, or a release's `draft`)
+/// or a pull request creation's (its head, [`policy::reads_pull_head`]),
+/// read whole before policy, after the `100 Continue` it asked for: within
 /// [`presence::MAX_BODY`], unencoded, strict JSON. Past the bound it's
-/// refused, never passed unasked.
+/// refused, never passed unread.
 fn presence_body(head: &RequestHead, conn: &mut Conn) -> io::Result<PresenceBody> {
     let too_large = || {
-        Refusal::new(413, "refused", format!("a body over {} bytes to a route that's always asked", presence::MAX_BODY))
+        Refusal::new(413, "refused", format!("a body over {} bytes to a route whose body the broker reads", presence::MAX_BODY))
     };
     if head::header(&head.headers, "content-encoding").is_some() {
-        return Ok(Err((Refusal::new(400, "refused", "a body with a `Content-Encoding` to a route that's always asked"), true)));
+        return Ok(Err((
+            Refusal::new(400, "refused", "a body with a `Content-Encoding` to a route whose body the broker reads"),
+            true,
+        )));
     }
     if matches!(head.framing, Framing::Length(n) if n > presence::MAX_BODY) {
         return Ok(Err((too_large(), true)));

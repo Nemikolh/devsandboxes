@@ -442,6 +442,10 @@ is frozen: no new work on it.
   `Team.repositories`) isn't a search and its `totalCount` still counts
   what was pruned.
   → [broker](architecture/credentials/broker.md#rest-lists); `broker::github::search`
+- A pull request's head `X:branch` passes when X owns a fence entry,
+  even one outside the base repo's network, so X's fork in this network
+  (outside the fence) can still become an in-fence pull request.
+  → [broker](architecture/credentials/broker.md#the-repo-fence); `broker::policy::check_head`
 - The read fence nulls objects, not the names next to them: a pull
   request's `headRefName`, `headRepositoryOwner` and REST `head.label` of
   a pruned private fork, a cross-reference's `url`, a REST object linked
