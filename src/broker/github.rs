@@ -108,12 +108,13 @@ pub trait Lookup {
         None
     }
     /// The id and visibility of `repos` (normalized `owner/name`), for a
-    /// `/search/issues` answer ([`lists`]); a repo left out is unresolved.
+    /// `/search/issues` answer ([`lists`]) or a `repository_url` in any
+    /// REST answer ([`scrub`]); a repo left out is unresolved.
     ///
     /// The one lookup of names outside the fence, which [`Fence`] never
     /// makes: the names come from GitHub's own answer, not the sandbox,
     /// and what's read (an id and a visibility) only decides whether the
-    /// item is removed, never reaching the tool.
+    /// item is removed or the object nulled, never reaching the tool.
     fn visibility(&self, _via: &Via<'_>, _repos: &[String]) -> BTreeMap<String, lists::Visible> {
         BTreeMap::new()
     }
@@ -577,6 +578,7 @@ impl Transport for Https<'_> {
 pub mod lists;
 pub mod prune;
 pub mod schema;
+pub mod scrub;
 
 #[cfg(test)]
 pub(crate) mod tests;

@@ -456,6 +456,41 @@ non-`2xx` passes as sent. The claim's other repo-less `GET`s hold no
 repository's data and pass whole (`github::lists::NO_REPO_DATA`, a test
 failing on one in neither table).
 
+### REST answers
+
+A route naming an in-fence `{repo}` still answers other repositories'
+objects: an issue timeline's `cross-referenced` events hold the
+referencing issue of any repository, a pull's `head.repo` and a run's
+`head_repository` a private fork, a `ForkEvent` its `forkee`, a
+repository its `parent`, `source` and `template_repository`. So every
+REST call of a fenced claim to `api.github.com` (GraphQL aside) carries
+the fence's pinned ids (`Injection::scrub`), and its answer, when its
+`Content-Type` is JSON (`application/json` or `application/*+json`, any
+case, parameters ignored), is read the same way, masked, cut when it's a
+list ([REST lists](#rest-lists)), then scrubbed (`github::scrub::scrub`):
+
+- a repository object (any object with a string `full_name`, a boolean
+  `private` and an integer `id`) is kept when its `id` is pinned or it's
+  public (`private: false` and, if it has one, `visibility: public`),
+  else it's `null`;
+- any other object whose `repository` is a repository object that's
+  `null`ed, or whose `repository_url` names a repository that isn't
+  pinned or `PUBLIC` through the visibility lookup
+  (`github::Lookup::visibility`, every distinct name of the answer in one
+  lookup), is `null`; a `repository_url` that isn't
+  `https://api.github.com/repos/{owner}/{repo}`, or doesn't resolve, too;
+- a kept object's values are walked; the whole answer may become `null`.
+
+An answer with nothing `null`ed goes as GitHub sent it, byte for byte.
+Otherwise it carries `devsandbox-fence: pruned` (once, a list cut
+included) and the log line's reason counts both (`pruned 2 items and 1
+object outside the repo fence`). A JSON-typed answer past
+`MAX_REWRITE`, or a `2xx` one that doesn't parse, is the broker's `502`
+(verdict `refused`); a non-`2xx` that doesn't parse passes as sent. An
+answer of any other type (raw contents, diffs, patches, archives, logs)
+is the route's own repository's content and passes untouched, a file
+that looks like JSON included.
+
 ### Presence
 
 A claim's `presence` route entries (`claim::Presence::Route`) mark calls
@@ -578,7 +613,9 @@ array, or is past `MAX_REWRITE`, is answered with the broker's `502`
 the account is in. Any other
 status passes unfiltered. A GraphQL answer under the read fence is read
 the same way and pruned after masking ([GraphQL](#graphql)), and so is a
-repo-less list's `2xx`, cut after masking ([REST lists](#rest-lists)).
+repo-less list's `2xx`, cut after masking ([REST lists](#rest-lists)),
+and any fenced REST answer typed JSON, scrubbed after that ([REST
+answers](#rest-answers)).
 
 An upstream `401` to an injected call never reaches the tool, which would
 start its own login. A renewable token not renewed for this call is

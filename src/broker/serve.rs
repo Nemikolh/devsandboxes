@@ -36,7 +36,11 @@
 //! isn't JSON passes as sent). A repo-less list's 2xx under it
 //! ([`Injection::repo_list`]) is cut to the fence's and public repos'
 //! items ([`github::lists::filter`], a `/search/issues` page's other repos
-//! looked up through [`github::Live`]), refused the same two ways.
+//! looked up through [`github::Live`]), refused the same two ways. Then
+//! any REST answer under it ([`Injection::scrub`]) typed JSON is scrubbed
+//! of other repositories' objects ([`github::scrub`], through the same
+//! lookup), refused the same two ways (a non-2xx that isn't JSON passes);
+//! an answer of any other type passes as sent.
 //!
 //! Nothing is cached but GitHub's answers about the repo fence's names
 //! ([`github::Cache`]) and orgs' ids ([`orgs::Cache`]): `state.toml` per request, `credentials.toml`, the
@@ -879,7 +883,7 @@ impl Service {
         let gh_live = github::Live { cache: &self.github, transport: &gh_https, state: &self.state, now: Instance::now() };
         let repo_list = inj.and_then(|i| i.repo_list.as_ref().map(|l| (i, l))).filter(|_| (200..300).contains(&resp.status));
         let visibility = |repos: &[String]| {
-            let Some((inj, _)) = repo_list else { return Default::default() };
+            let Some(inj) = inj else { return Default::default() };
             let via = github::Via { credential: &inj.credential, private: inj.private };
             github::Lookup::visibility(&gh_live, &via, repos)
         };
@@ -900,6 +904,26 @@ impl Service {
                 unreadable: refusal(format!("`{upstream_host}`'s list isn't the JSON it answers: it can't be cut to the repo fence")),
             }
         });
+        let scrub = inj.and_then(|i| i.scrub.as_ref().map(|ids| (i, ids))).map(|(inj, ids)| {
+            let refusal = |why: String| Refusal {
+                credential: Some(inj.credential.clone()),
+                scope: cx.scope.clone(),
+                ..Refusal::new(502, "refused", why)
+            };
+            Scrub {
+                ids,
+                visibility: &visibility,
+                strict: (200..300).contains(&resp.status),
+                shape: cx.shape.as_ref(),
+                too_large: refusal(format!(
+                    "`{upstream_host}`'s answer is over {} bytes: too large to check against the repo fence",
+                    rewrite::MAX_REWRITE
+                )),
+                unreadable: refusal(format!(
+                    "`{upstream_host}`'s answer says it's JSON but isn't: it can't be checked against the repo fence"
+                )),
+            }
+        });
         line.status = resp.status;
         let respond = Respond {
             http10: head.version == Version::Http10,
@@ -912,6 +936,7 @@ impl Service {
             orgs: org_filter,
             read_fence,
             repos: repo_filter,
+            scrub,
             max_rewrite: rewrite::MAX_REWRITE,
         };
         let result = respond.write(resp, w, line);
@@ -1137,6 +1162,7 @@ impl Service {
             orgs: None,
             read_fence: None,
             repos: None,
+            scrub: None,
             max_rewrite: 0,
         };
         let result = respond.write(resp, w, line);
@@ -1528,6 +1554,8 @@ pub(super) struct Respond<'a> {
     read_fence: Option<ReadFence<'a>>,
     /// A repo-less list's 2xx under the read fence: cut to the fence.
     repos: Option<RepoFilter<'a>>,
+    /// A REST answer under the read fence: scrubbed when it's JSON.
+    scrub: Option<Scrub<'a>>,
     max_rewrite: usize,
 }
 
@@ -1576,6 +1604,31 @@ struct RepoFilter<'a> {
     unreadable: Refusal,
 }
 
+/// The read fence's scrub of a REST answer ([`github::scrub`]), and the
+/// refusals answered instead of a JSON one too large to read or not JSON:
+/// passed whole, it could embed any repo the credential reaches. Only a
+/// JSON `Content-Type` is scrubbed ([`json_type`]): any other answer is
+/// the route's own repository's content (a raw file, a diff), never
+/// altered.
+struct Scrub<'a> {
+    ids: &'a BTreeSet<u64>,
+    visibility: &'a dyn Fn(&[String]) -> std::collections::BTreeMap<String, github::lists::Visible>,
+    /// A 2xx: refused unless it's JSON. Any other status that isn't passes
+    /// as sent.
+    strict: bool,
+    shape: Option<&'a Shape>,
+    too_large: Refusal,
+    unreadable: Refusal,
+}
+
+/// `application/json` or `application/*+json`, parameters ignored.
+fn json_type(headers: &[Header]) -> bool {
+    let Some(h) = headers.iter().find(|h| h.name.eq_ignore_ascii_case("content-type")) else { return false };
+    let value = String::from_utf8_lossy(&h.value).to_ascii_lowercase();
+    let media = value.split(';').next().unwrap_or_default().trim();
+    media == "application/json" || media.strip_prefix("application/").is_some_and(|s| s.ends_with("+json"))
+}
+
 fn refuse_answer(r: &Refusal, shape: Option<&Shape>, w: &mut dyn Write, line: &mut Line, keep: bool) -> io::Result<bool> {
     line.verdict = r.verdict.to_string();
     line.reason = Some(r.reason.clone());
@@ -1598,6 +1651,7 @@ impl Respond<'static> {
             orgs: None,
             read_fence: None,
             repos: None,
+            scrub: None,
             max_rewrite: rewrite::MAX_REWRITE,
         }
     }
@@ -1642,13 +1696,15 @@ impl Respond<'_> {
             s.mask(&mut reason);
         }
 
+        let scrub = self.scrub.as_ref().filter(|_| json_type(&resp.headers));
         let mut body = resp.body;
         let mut prefix = Vec::new();
         let rewrites = self.fields.is_some()
             || self.lfs.is_some()
             || self.orgs.is_some()
             || self.read_fence.is_some()
-            || self.repos.is_some();
+            || self.repos.is_some()
+            || scrub.is_some();
         if rewrites && resp.length != Length::Empty {
             (&mut body).take(self.max_rewrite as u64 + 1).read_to_end(&mut prefix)?;
             if let Some(o) = &self.orgs
@@ -1662,6 +1718,11 @@ impl Respond<'_> {
                 return refuse_answer(&f.too_large, f.shape, w, line, keep);
             }
             if let Some(f) = &self.repos
+                && prefix.len() > self.max_rewrite
+            {
+                return refuse_answer(&f.too_large, f.shape, w, line, keep);
+            }
+            if let Some(f) = scrub
                 && prefix.len() > self.max_rewrite
             {
                 return refuse_answer(&f.too_large, f.shape, w, line, keep);
@@ -1681,15 +1742,16 @@ impl Respond<'_> {
                         None => return o.refuse(&o.not_a_list, w, line, keep),
                     }
                 }
+                // What the read fence took out, each `<n> <what>`.
+                let mut pruned_by = Vec::new();
+                let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
                 let pruned = self.read_fence.as_ref().map(|f| (f, github::prune::prune(&out, f.ids, f.introspection)));
                 match pruned {
                     Some((f, Err(_))) if f.strict => return refuse_answer(&f.unreadable, f.shape, w, line, keep),
                     Some((_, Ok(p))) => {
                         out = p.body;
                         if p.pruned > 0 {
-                            headers.push(Header { name: FENCE_HEADER.into(), value: b"pruned".to_vec() });
-                            let objects = if p.pruned == 1 { "object" } else { "objects" };
-                            line.reason = Some(format!("pruned {} {objects} outside the repo fence", p.pruned));
+                            pruned_by.push(count(p.pruned, "object", "objects"));
                         }
                     }
                     _ => {}
@@ -1701,12 +1763,26 @@ impl Respond<'_> {
                         Ok(cut) => {
                             out = cut.body;
                             if cut.removed > 0 {
-                                headers.push(Header { name: FENCE_HEADER.into(), value: b"pruned".to_vec() });
-                                let items = if cut.removed == 1 { "item" } else { "items" };
-                                line.reason = Some(format!("pruned {} {items} outside the repo fence", cut.removed));
+                                pruned_by.push(count(cut.removed, "item", "items"));
                             }
                         }
                     }
+                }
+                if let Some(f) = scrub {
+                    match github::scrub::scrub(&out, f.ids, f.visibility) {
+                        Err(_) if f.strict => return refuse_answer(&f.unreadable, f.shape, w, line, keep),
+                        Err(_) => {}
+                        Ok(s) => {
+                            out = s.body;
+                            if s.nulled > 0 {
+                                pruned_by.push(count(s.nulled, "object", "objects"));
+                            }
+                        }
+                    }
+                }
+                if !pruned_by.is_empty() {
+                    headers.push(Header { name: FENCE_HEADER.into(), value: b"pruned".to_vec() });
+                    line.reason = Some(format!("pruned {} outside the repo fence", pruned_by.join(" and ")));
                 }
                 let out = match self.fields {
                     Some(fields) => rewrite::json_fields(&out, fields, self.listeners).unwrap_or(out),

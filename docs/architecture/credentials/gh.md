@@ -47,7 +47,10 @@ token. The broker's fence still refuses writes outside an instance's
 repos, sends REST `/repos/…` reads outside it without the token, and
 prunes GraphQL answers to it ([broker](broker.md#graphql)) and REST's
 repo-less lists (`/search/*`, `/notifications`, received events) to
-the fence's and public repos' items ([broker](broker.md#rest-lists));
+the fence's and public repos' items ([broker](broker.md#rest-lists)),
+and nulls the objects of other private repos embedded in any REST
+answer (a timeline's cross-referencing issue, a private fork's
+`head.repo`; [broker](broker.md#rest-answers));
 counts (`totalCount`, search counts, cursors) still count what was
 pruned, and a secret gist is still read by its id. `gh auth token | devsandbox
 login <credential> --broad --method paste --yes` stores gh's own token

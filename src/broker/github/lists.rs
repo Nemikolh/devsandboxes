@@ -139,10 +139,7 @@ fn named(list: List, item: &Value) -> Option<Named> {
     match list {
         List::SearchRepositories => repository(item),
         List::SearchItems | List::Notifications => repository(item.get("repository")?),
-        List::SearchIssues => {
-            let rest = item.get("repository_url")?.as_str()?.strip_prefix(REPO_URL)?;
-            Some(Named::Url(full_name(rest)?))
-        }
+        List::SearchIssues => Some(Named::Url(url_name(item.get("repository_url")?.as_str()?)?)),
         List::ReceivedEvents => {
             let repo = item.get("repo")?;
             let name = full_name(repo.get("name")?.as_str()?)?;
@@ -152,14 +149,22 @@ fn named(list: List, item: &Value) -> Option<Named> {
     }
 }
 
-/// A REST repository: public only when GitHub says both `private: false`
-/// and, if it says one, visibility `public` (an internal one is neither).
 fn repository(r: &Value) -> Option<Named> {
     let name = full_name(r.get("full_name")?.as_str()?)?;
-    let visibility = r.get("visibility");
-    let public = r.get("private") == Some(&Value::Bool(false))
-        && visibility.is_none_or(|v| v.as_str().is_some_and(|v| v.eq_ignore_ascii_case("public")));
-    Some(Named::Repo { id: r.get("id").and_then(Value::as_u64), name, public })
+    Some(Named::Repo { id: r.get("id").and_then(Value::as_u64), name, public: public(r) })
+}
+
+/// A REST repository: public only when GitHub says both `private: false`
+/// and, if it says one, visibility `public` (an internal one is neither).
+pub(super) fn public(r: &Value) -> bool {
+    r.get("private") == Some(&Value::Bool(false))
+        && r.get("visibility").is_none_or(|v| v.as_str().is_some_and(|v| v.eq_ignore_ascii_case("public")))
+}
+
+/// The normalized `owner/name` of a `repository_url`; `None` for any other
+/// URL.
+pub(super) fn url_name(url: &str) -> Option<String> {
+    full_name(url.strip_prefix(REPO_URL)?)
 }
 
 fn full_name(s: &str) -> Option<String> {

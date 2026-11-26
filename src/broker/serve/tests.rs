@@ -1485,6 +1485,63 @@ fn a_repo_less_list_reaches_the_tool_cut_to_the_fence() {
     assert_eq!((&log[0]["reason"], &log[1]["reason"]), (&serde_json::json!("pruned 1 item outside the repo fence"), &serde_json::json!("pruned 1 item outside the repo fence")));
 }
 
+/// [`github_lists`], the tool's REST answers typed by the route: a
+/// timeline cross-referenced from private `x/y` (JSON), a file that looks
+/// like a private repo (raw) and an answer of `n` bytes (JSON).
+fn github_answers(head: &str, body: &[u8]) -> Vec<u8> {
+    let typed = |ty: &str, s: String| format!("HTTP/1.1 200 OK\r\nContent-Type: {ty}\r\nContent-Length: {}\r\n\r\n{s}", s.len()).into_bytes();
+    let path = head.split(' ').nth(1).unwrap();
+    let issue = |r: &str| serde_json::json!({ "title": "t", "repository_url": format!("https://api.github.com/repos/{r}") });
+    let event = |r: &str| serde_json::json!({ "event": "cross-referenced", "source": { "type": "issue", "issue": issue(r) } });
+    let broker = head.contains("User-Agent: devsandbox-broker");
+    match path {
+        // The lookup asks for `o/r` and `x/y`, in that order.
+        "/graphql" if broker && String::from_utf8_lossy(body).contains("visibility") => typed(
+            "application/json",
+            serde_json::json!({ "data": {
+                "r0": { "databaseId": 42, "visibility": "PRIVATE" },
+                "r1": { "databaseId": 6, "visibility": "PRIVATE" },
+            } })
+            .to_string(),
+        ),
+        _ if broker => github_api(head, body),
+        "/repos/o/r/issues/1/timeline" => {
+            typed("application/json; charset=utf-8", serde_json::json!([event("x/y"), event("o/r")]).to_string())
+        }
+        "/repos/o/r/contents/secret.json" => typed("application/vnd.github.raw", RAW_FILE.into()),
+        p if p.starts_with("/repos/o/r/issues?n=") => typed("Application/Vnd.GitHub+JSON", "x".repeat(p[20..].parse().unwrap())),
+        _ => echo(head, body),
+    }
+}
+
+const RAW_FILE: &str = r#"{"id":6,"full_name":"x/y","private":true}"#;
+
+#[test]
+fn a_rest_answer_reaches_the_tool_scrubbed_of_other_repos() {
+    let (port, _) = upstream_server(github_answers);
+    let rig = Rig::fenced("rest-scrub", port);
+    covered(&rig);
+    let auth = format!("Authorization: token {GH}\r\n");
+    let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+    let a = c.call("GET", "/repos/o/r/issues/1/timeline", &auth, b"");
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(a.json()[0]["source"], serde_json::json!({ "type": "issue", "issue": null }), "{a:?}");
+    assert_eq!(a.json()[1]["source"]["issue"]["title"], "t", "{a:?}");
+    assert_eq!(a.header(FENCE_HEADER), Some("pruned"), "{a:?}");
+
+    let a = c.call("GET", "/repos/o/r/contents/secret.json", &auth, b"");
+    assert_eq!((a.status, String::from_utf8_lossy(&a.body).as_ref()), (200, RAW_FILE), "{a:?}");
+    assert_eq!(a.header(FENCE_HEADER), None, "{a:?}");
+
+    let a = c.call("GET", &format!("/repos/o/r/issues?n={}", rewrite::MAX_REWRITE + 1), &auth, b"");
+    assert_eq!(a.status, 502, "{a:?}");
+    assert!(a.json()["message"].as_str().unwrap().contains("too large to check against the repo fence"), "{a:?}");
+    let log = rig.log(3);
+    assert_eq!(log[0]["reason"], "pruned 1 object outside the repo fence");
+    assert_eq!(log[1]["reason"], Value::Null);
+    assert_eq!((log[2]["verdict"].as_str(), log[2]["status"].as_u64()), (Some("refused"), Some(502)));
+}
+
 #[test]
 fn a_graphql_answer_is_pruned_or_refused() {
     let ids = BTreeSet::from([1]);
@@ -1561,6 +1618,45 @@ fn a_repo_list_is_cut_or_refused() {
         assert!(text.starts_with("HTTP/1.1 502 ") && text.contains(why), "{text}");
         assert_eq!((line.verdict.as_str(), line.status), ("refused", 502));
     }
+}
+
+#[test]
+fn a_rest_answer_is_scrubbed_after_its_list_cut_or_refused() {
+    let list = policy::RepoList { list: github::lists::List::Notifications, ids: [1].into(), names: BTreeSet::new() };
+    let ids = BTreeSet::from([1]);
+    let visibility = |_: &[String]| std::collections::BTreeMap::new();
+    let write = |body: &'static [u8], ty: &str, strict: bool, listed: bool, line: &mut Line| {
+        let repos = listed.then(|| RepoFilter {
+            list: &list,
+            visibility: &visibility,
+            shape: None,
+            too_large: Refusal::new(502, "refused", "too large to cut"),
+            unreadable: Refusal::new(502, "refused", "can't be cut"),
+        });
+        let scrub = Scrub {
+            ids: &ids,
+            visibility: &visibility,
+            strict,
+            shape: None,
+            too_large: Refusal::new(502, "refused", "too large to check"),
+            unreadable: Refusal::new(502, "refused", "can't be checked"),
+        };
+        let respond = Respond { repos, scrub: Some(scrub), ..respond(&[], None, 1024, false) };
+        let mut out = Vec::new();
+        respond.write(response(Length::Exact(body.len() as u64), &[("Content-Type", ty)], body), &mut out, line).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let body: &'static [u8] = br#"[{"repository":{"id":2,"full_name":"x/y","private":true}},{"repository":{"id":1,"full_name":"o/r","private":true},"head":{"id":3,"full_name":"a/r","private":true}}]"#;
+    let mut line = Line::default();
+    let text = write(body, "application/json", true, true, &mut line);
+    assert!(text.ends_with(r#"[{"head":null,"repository":{"full_name":"o/r","id":1,"private":true}}]"#), "{text}");
+    assert_eq!(text.matches(&format!("\r\n{FENCE_HEADER}: pruned\r\n")).count(), 1, "{text}");
+    assert_eq!(line.reason.as_deref(), Some("pruned 1 item and 1 object outside the repo fence"));
+
+    let mut line = Line::default();
+    assert!(write(body, "text/plain", true, false, &mut line).ends_with(std::str::from_utf8(body).unwrap()));
+    assert!(write(b"<html>", "application/json", true, false, &mut line).starts_with("HTTP/1.1 502 "));
+    assert!(write(b"<html>", "application/problem+json", false, false, &mut Line::default()).ends_with("\r\n\r\n<html>"));
 }
 
 #[test]
@@ -1808,7 +1904,7 @@ fn response(length: Length, headers: &[(&str, &str)], body: &'static [u8]) -> Re
 }
 
 fn respond<'a>(listeners: &'a [(String, u16)], fields: Option<&'a [String]>, max: usize, http10: bool) -> Respond<'a> {
-    Respond { http10, keep: true, outside: false, secrets: None, listeners, fields, lfs: None, orgs: None, read_fence: None, repos: None, max_rewrite: max }
+    Respond { http10, keep: true, outside: false, secrets: None, listeners, fields, lfs: None, orgs: None, read_fence: None, repos: None, scrub: None, max_rewrite: max }
 }
 
 #[test]

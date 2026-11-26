@@ -1097,6 +1097,24 @@ fn a_repo_less_list_route_hands_serve_the_fence() {
     assert_eq!(injected(&o).repo_list, None, "no repo fence, nothing to cut to");
 }
 
+#[test]
+fn a_fenced_rest_call_to_the_api_hands_serve_the_scrub() {
+    let src = gql_src(None);
+    let state = fenced_state();
+    for path in ["/repos/o/r/issues/1/timeline", "/search/issues?q=x", "/user"] {
+        assert_eq!(injected(&resolving(&state, &src, "GET", "api.github.com", path)).scrub, Some([42].into()), "{path}");
+    }
+    let viewer = serde_json::json!({ "query": "query { viewer { login } }" });
+    let gql = gql_to(&state, &src, "api.github.com", "/graphql", viewer);
+    assert_eq!(injected(&gql).scrub, None, "GraphQL is pruned instead");
+    let mut open = crate::credentials::home::tests::github();
+    open.pinned.fence.clear();
+    let mut osrc = gql_src(None);
+    osrc.src.home.get_mut("github-work").unwrap().approved[0].claim = open.canonical();
+    let o = resolving(&state, &osrc, "GET", "api.github.com", "/repos/o/r/issues/1/timeline");
+    assert_eq!(injected(&o).scrub, None, "no repo fence, nothing to scrub against");
+}
+
 /// Every repo-less `GET` of the github fixture claim is either cut to the
 /// fence or listed as holding no repository's data, and both tables name
 /// only routes the claim has.

@@ -48,7 +48,8 @@
 //!    is repo-less: refused to any upstream but `api.github.com` when the
 //!    claim has it (route matching ignores the host), a list route's
 //!    answer there cut to the fence
-//!    ([`Injection::repo_list`]);
+//!    ([`Injection::repo_list`]); every REST answer there is scrubbed of
+//!    other repositories' objects ([`Injection::scrub`]);
 //! 10. the org fence, for a claim with `orgs` ([`check_org`]): a route
 //!     holding `orgs.var` names an org of the credential's `orgs`,
 //!     narrowed by `access.<kind>.orgs` when it names any, by slug in any
@@ -246,6 +247,10 @@ pub struct Injection {
     /// ([`github::lists::LISTS`]): its answer keeps only the items of the
     /// fence's or public repositories.
     pub repo_list: Option<RepoList>,
+    /// A fenced claim's REST call to [`github::API`]: the repository ids
+    /// the fence's entries are pinned to. Its JSON answer is scrubbed of
+    /// other repositories' objects against them ([`github::scrub`]).
+    pub scrub: Option<std::collections::BTreeSet<u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -453,6 +458,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     let mut org_list = None;
     let mut read_fence = None;
     let mut repo_list = None;
+    let mut scrub = None;
     let mut presence_needs = Vec::new();
     let needed = if approved.graphql() && route::graphql(&head.method, path) {
         let Some(op) = call.graphql else {
@@ -507,6 +513,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         let mut repo = None;
         if approved.fenced() {
             let mut fence = fence_for(inst, &access, state, sources, &approved, name);
+            let mut list = None;
             let outside = |repo: String, named: bool, cx: &mut Context| {
                 let write = match call.lfs {
                     Some(op) => op == route::LfsOp::Upload,
@@ -533,8 +540,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                         return Err(off_api(upstream, &format!("`{call_route}`"), kind));
                     }
                     repo_less = true;
-                    let list = matched.route.as_ref().and_then(github::lists::list_of).filter(|_| upstream == github::API);
-                    repo_list = list.map(|list| RepoList { list, ids: fence.pinned_ids(), names: fence.names().clone() });
+                    list = matched.route.as_ref().and_then(github::lists::list_of);
                 }
                 Placed::Repo(_) if route_path.is_some_and(|rp| across_forks(rp, path)) => {
                     return Err(Refusal::refused(format!(
@@ -557,6 +563,11 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                         };
                     }
                 },
+            }
+            if upstream == github::API {
+                let ids = fence.pinned_ids();
+                repo_list = list.map(|list| RepoList { list, ids: ids.clone(), names: fence.names().clone() });
+                scrub = Some(ids);
             }
         }
         if let (Some(org_fence), Some(rp)) = (&approved.orgs, route_path) {
@@ -682,6 +693,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         orgs: org_list,
         read_fence,
         repo_list,
+        scrub,
     })))
 }
 

@@ -146,7 +146,10 @@ no entry is pinned to, and every object it owns, is `null`, marked
 `devsandbox-fence: pruned` (the read fence: [broker](broker.md#graphql)).
 REST's repo-less lists (`/search/*`, `/notifications`, received events)
 are cut to the items of the fence's and public repositories, marked the
-same way ([broker](broker.md#rest-lists)). The rules:
+same way ([broker](broker.md#rest-lists)), and every JSON REST answer
+there has the objects of other private or internal repositories it
+embeds (a cross-referencing issue, a private fork) `null`ed, marked the
+same way ([broker](broker.md#rest-answers)). The rules:
 [broker](broker.md#the-repo-fence).
 
 ## Ids
@@ -204,14 +207,16 @@ among its upstreams, the lookup with the call's credential
 - The read fence's ids (`Fence::pinned_ids`): every entry's pin,
   resolved as above; an entry that can't be pinned adds none, so its
   repository's private objects are pruned too.
-- The visibility of every repository a `/search/issues` answer names,
+- The visibility of every repository a `/search/issues` answer, or a
+  `repository_url` in any REST answer, names,
   the fence's entries included, since a name alone may now be another
   repository (`Lookup::visibility`, `lists::fetch_visibility`): one GraphQL
   call per answer, `r0: repository(owner: "…", name: "…") { databaseId
   visibility }` aliased per distinct repository, at most
   `lists::MAX_BATCH` (100) per call. The one lookup of a name outside
   the fence: the names come from GitHub's answer, not the sandbox, and
-  what comes back only decides whether an item is removed, never
+  what comes back only decides whether an item is removed or an object
+  `null`ed, never
   reaching the tool. Only names `normalize` reads reach the document; a
   `null` repository is missing, no `data` failed.
 
