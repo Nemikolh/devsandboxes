@@ -1,8 +1,9 @@
 # Package cache: the daemon keeps what it downloads
 
 Status: explored, nothing decided. Follows
-[per-instance caches](../active/per-instance-caches.md), which gives each
-instance its own cache and makes every new instance download cold.
+[ADR 0061](../../decisions/0061-package-caches-are-per-instance-unless-shared-explicitly.md),
+which gives each instance its own cache and makes every new instance
+download cold.
 
 The goal is to get warm starts back without one sandbox writing anything
 another one trusts. A cache is only safe to share if the daemon itself
