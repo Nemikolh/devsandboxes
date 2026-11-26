@@ -218,8 +218,11 @@ pub fn broker_spec(claims: &[InstanceClaim], intercept: Option<&Intercept>) -> O
         .collect();
     let (proxy_listeners, proxy_env) = match intercept {
         Some(i) => {
-            let shared = brokerfile::ProxyListener { port: i.port, hosts: i.hosts.clone() };
-            let git = i.git.iter().map(|g| brokerfile::ProxyListener { port: g.port, hosts: g.hosts.clone() });
+            let shared = brokerfile::ProxyListener { port: i.port, hosts: i.hosts.clone(), fallback: i.caches.clone() };
+            let git = i
+                .git
+                .iter()
+                .map(|g| brokerfile::ProxyListener { port: g.port, hosts: g.hosts.clone(), fallback: Vec::new() });
             (std::iter::once(shared).chain(git).collect(), i.proxy_env.clone())
         }
         None => (Vec::new(), Vec::new()),
@@ -977,7 +980,22 @@ mod tests {
         };
         let spec = broker_spec(&[], Some(&i)).expect("a broker file without claims");
         let text = brokerfile::serialize(&spec);
-        assert_eq!(text, "proxy-listen 29000 index.crates.io registry.npmjs.org static.crates.io\n");
+        assert_eq!(
+            text,
+            "proxy-listen 29000 index.crates.io registry.npmjs.org static.crates.io\n\
+             proxy-fallback 29000 index.crates.io registry.npmjs.org static.crates.io\n"
+        );
+        assert_eq!(brokerfile::parse(&text), Ok(spec));
+
+        // A claim host on the same port keeps its 503: only the cache hosts fall back.
+        let mixed = Intercept {
+            hosts: vec!["api.github.com".into(), "registry.npmjs.org".into()],
+            caches: vec!["registry.npmjs.org".into()],
+            ..i
+        };
+        let spec = broker_spec(&[], Some(&mixed)).unwrap();
+        let text = brokerfile::serialize(&spec);
+        assert_eq!(text, "proxy-listen 29000 api.github.com registry.npmjs.org\nproxy-fallback 29000 registry.npmjs.org\n");
         assert_eq!(brokerfile::parse(&text), Ok(spec));
     }
 

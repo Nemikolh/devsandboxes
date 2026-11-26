@@ -2848,22 +2848,29 @@ mod tests {
                 let bridge = crate::devsbd::bridge::spawn_brokered(instance, info, service.clone()).unwrap();
                 assert_eq!(bridge.outcome(std::time::Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
 
-                // The helper answers 503 itself until it has seen the bridge's caps.
-                let script = "cd \"$(mktemp -d)\" && for i in $(seq 50); do \
-                     out=$(npm pack --fetch-retries=0 is-number@7.0.0 2>&1) && break; sleep 0.2; done; echo \"pack=$out\"";
+                // Until the helper has seen the bridge's caps, a pack goes
+                // direct and leaves no line, so retry until one lands. A fresh
+                // npm cache each time, or npm's own would answer the retry.
+                let script = "cd \"$(mktemp -d)\" && npm pack --fetch-retries=0 --cache \"$(mktemp -d)\" is-number@7.0.0 2>&1";
                 let argv =
                     crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), script.into()], false);
-                let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
-                assert!(out.lines().any(|l| l.ends_with("is-number-7.0.0.tgz")), "{out}");
-                // A line lands after its answer.
+                let mut out = String::new();
                 let mut verdicts = tarball_verdicts();
-                for _ in 0..50 {
+                for _ in 0..10 {
+                    out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap_or_else(|e| format!("{e:#}"));
+                    // A line lands after its answer.
+                    for _ in 0..30 {
+                        verdicts = tarball_verdicts();
+                        if verdicts.len() > n {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                     if verdicts.len() > n {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    verdicts = tarball_verdicts();
                 }
+                assert!(out.lines().any(|l| l.ends_with("is-number-7.0.0.tgz")), "{out}");
                 assert_eq!(verdicts, ["stored", "hit"][..=n], "{out}");
                 let store = crate::broker::packages::store::Store::open(&store, 1 << 30).unwrap();
                 assert!(store.lookup(URL).is_some(), "{URL} kept");

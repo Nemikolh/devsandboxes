@@ -103,7 +103,7 @@ streams and everything else as usual.
 
 The credential broker's container side. The host writes the broker file
 (`brokerfile::PATH`, `src/devsbd/brokerfile.rs`: `listen`, `proxy-listen`,
-`credential` and `file` lines, plus the container's own proxy env as
+`proxy-fallback`, `credential` and `file` lines, plus the container's own proxy env as
 `proxy` lines) with
 `devsbd::sync_broker`, atomically, from the instance's claims and
 intercept side, package cache hosts included
@@ -135,7 +135,8 @@ file: nothing to do. A file that doesn't parse is logged and ignored.
   is the LFS transfers' listener, served the same way with `lfs <port>`
   as its header: the broker maps each request's path to a transfer it
   handed out ([git](../credentials/git.md#lfs)).
-- **Proxy ports** ([below](#proxy-ports)): each `proxy-listen` line.
+- **Proxy ports** ([below](#proxy-ports)): each `proxy-listen` line, with
+  its `proxy-fallback` line if any.
 - `credential` lines aren't the daemon's: `devsbd credential` reads them
   ([below](#devsbd-credential-getstoreerase)).
 
@@ -146,7 +147,12 @@ The `HTTPS_PROXY` the container's tools use (intercept mode,
 `127.0.0.1:<port>` with its own set of bound hosts: the shared proxy port
 and git's own, whose set holds the hosts a claim's `git` field names and
 which only git's URL-scoped `http.proxy` points at
-([git](../credentials/git.md#gits-proxy-port)). Each connection gets a
+([git](../credentials/git.md#gits-proxy-port)). A `proxy-fallback <port>
+<host>…` line names, of that port's bound hosts, the ones dialed instead
+of refused when no bridge takes them (`ProxyPort::fallback`): the package
+cache's hosts ([package cache](../daemon/package-cache.md#wiring)), so a
+missing daemon leaves an install uncached rather than broken; a claim's
+host is never dialed past its broker. Each connection gets a
 thread that reads the request head (`proxy::read_head`: one byte at a
 time, so what follows stays in the socket; at most `MAX_HEAD`, 8 KiB,
 within `HEAD_TIMEOUT`, 10 s) and parses it strictly
@@ -156,7 +162,7 @@ dropped before matching; IPv6 literals keep their brackets.
 
 | request | answer |
 |---|---|
-| `CONNECT <bound host>:443` | after a bridge serving `HTTP_PROXY` is found (`HOLD`, as listeners): `200 Connection Established`, then `Open(HTTP_PROXY)` with `ProxyHeader::Intercept { host, port }` first and the client's bytes after it (`Mux::attach_with_header`); no bridge → `503` (`broker::refuse`) |
+| `CONNECT <bound host>:443` | after a bridge serving `HTTP_PROXY` is found (`HOLD`, as listeners): `200 Connection Established`, then `Open(HTTP_PROXY)` with `ProxyHeader::Intercept { host, port }` first and the client's bytes after it (`Mux::attach_with_header`); no bridge → `503` (`broker::refuse`), or for a fallback host the direct dial of the next row |
 | `CONNECT <other host or port>` | dialed from the container (its resolver, each address with a 10 s connect timeout), or through the container's proxy with `CONNECT` (and `Proxy-Authorization: Basic` from its userinfo); `200` and a byte relay; any failure, or the proxy answering non-2xx → `502` |
 | `<METHOD> http://host[:port]/…` | never to the broker (bound upstreams are https): dialed as above with the target rewritten to origin-form, or sent to the container's proxy as is; `Proxy-*` and `Keep-Alive` dropped, the container proxy's credentials added, and `Connection: close` unless the client asks to upgrade (the relay carries one destination, so a kept-alive client's next request must come on a new connection); dial failure → `502` |
 | anything else (origin-form, `https://` targets, malformed, oversize) | `400` and close |

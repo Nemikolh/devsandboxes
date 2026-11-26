@@ -314,7 +314,8 @@ A bridge whose `Services` carry a broker (`bridge::Broker`, handed to
 `caps::HTTP_PROXY` (`own_caps`) and takes the helper's
 [broker listener](in-container.md#broker-listeners) streams; without one
 it advertises nothing and refuses them, so the helper answers its clients
-`503` itself. `handle_proxy` reads the stream's `ProxyHeader` (10 s), then
+`503` itself (a package cache host's `CONNECT` is dialed directly instead,
+[proxy ports](in-container.md#proxy-ports)). `handle_proxy` reads the stream's `ProxyHeader` (10 s), then
 calls `Broker::serve` with the `Caller` (this bridge's instance key and
 `instance_id`: the bridge is the identity, nothing the container sends
 changes it), the header, and the stream for as long as the connection

@@ -84,7 +84,7 @@ pub fn start(path: &Path, route: Route, ids: Arc<AtomicU32>) {
                 continue;
             }
         };
-        let port = Arc::new(ProxyPort { hosts: l.hosts, upstreams: Arc::clone(&upstreams) });
+        let port = Arc::new(ProxyPort { hosts: l.hosts, fallback: l.fallback, upstreams: Arc::clone(&upstreams) });
         let (route, ids) = (Arc::clone(&route), Arc::clone(&ids));
         std::thread::spawn(move || proxy::serve(listener, &port, &route, &ids));
     }

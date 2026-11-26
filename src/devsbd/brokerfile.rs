@@ -14,6 +14,9 @@
 //! proxy-listen 41000 api.github.com github.com
 //!                                        a loopback proxy port: port, the hosts it
 //!                                        hands the broker (intercept)
+//! proxy-fallback 41000 registry.npmjs.org
+//!                                        of the proxy port's hosts, the ones it
+//!                                        tunnels directly while no route is up
 //! credential github.com dsbx_github_x    a git host and the phantom `devsbd credential`
 //!                                        answers for it
 //! file vscode /home/vscode/.config/gh/hosts.yml\0dsbx_github_x\0github.com:\n    oauth_token: dsbx_github_x\n
@@ -27,9 +30,11 @@
 //! (`escape.rs`). Phantoms aren't secrets (the broker swaps them only for
 //! this instance's own calls), so the file is world-readable: git's
 //! credential helper runs as whoever runs git. `proxy-listen` may name no
-//! host (a proxy that dials every target itself). Anything else (an
+//! host (a proxy that dials every target itself). `proxy-fallback` follows
+//! its `proxy-listen`, at most once per port. Anything else (an
 //! unknown key, a bad escape, a port twice across `listen` and
 //! `proxy-listen`, a host twice on one proxy port or across `credential`s,
+//! a fallback host its port doesn't bind,
 //! a file twice, a relative path or one with `.`/`..`, content without its
 //! phantom) is a parse error: host and helper ship together.
 
@@ -64,6 +69,10 @@ pub struct ProxyListener {
     pub port: u16,
     /// Bare lowercase hostnames whose `CONNECT host:443` goes to the broker.
     pub hosts: Vec<String>,
+    /// Of `hosts`, the ones dialed directly instead of refused while the
+    /// broker can't be reached (the package cache's: an install never
+    /// breaks for a missing daemon, it just goes uncached).
+    pub fallback: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +121,14 @@ pub fn serialize(spec: &BrokerSpec) -> String {
             escape(host, &mut out);
         }
         out.push('\n');
+        if !l.fallback.is_empty() {
+            out.push_str(&format!("proxy-fallback {}", l.port));
+            for host in &l.fallback {
+                out.push(' ');
+                escape(host, &mut out);
+            }
+            out.push('\n');
+        }
     }
     for c in &spec.credentials {
         out.push_str("credential ");
@@ -170,6 +187,19 @@ pub fn parse(text: &str) -> Result<BrokerSpec, String> {
                     return Err(at(format!("port {} listed twice", listener.port)));
                 }
                 spec.proxy_listeners.push(listener);
+            }
+            "proxy-fallback" => {
+                let (port, hosts) = parse_proxy_fallback(rest).map_err(at)?;
+                let Some(listener) = spec.proxy_listeners.iter_mut().find(|l| l.port == port) else {
+                    return Err(at(format!("proxy-fallback for port {port} before its proxy-listen")));
+                };
+                if !listener.fallback.is_empty() {
+                    return Err(at(format!("proxy-fallback for port {port} listed twice")));
+                }
+                if let Some(h) = hosts.iter().find(|h| !listener.hosts.contains(h)) {
+                    return Err(at(format!("proxy-fallback host `{h}` isn't bound on port {port}")));
+                }
+                listener.fallback = hosts;
             }
             "credential" => {
                 let credential = parse_credential(rest).map_err(at)?;
@@ -241,7 +271,15 @@ fn parse_proxy_listener(rest: &str) -> Result<ProxyListener, String> {
         }
         hosts.push(host.to_string());
     }
-    Ok(ProxyListener { port, hosts })
+    Ok(ProxyListener { port, hosts, fallback: Vec::new() })
+}
+
+fn parse_proxy_fallback(rest: &str) -> Result<(u16, Vec<String>), String> {
+    let listener = parse_proxy_listener(rest).map_err(|e| e.replace("proxy-listen", "proxy-fallback"))?;
+    if listener.hosts.is_empty() {
+        return Err(format!("proxy-fallback {} names no host", listener.port));
+    }
+    Ok((listener.port, listener.hosts))
 }
 
 fn parse_credential(rest: &str) -> Result<Credential, String> {
@@ -304,7 +342,8 @@ mod tests {
     const FIXTURE: &str = "listen 41001 base-url sentry.io\n\
 listen 41002 base-url us.sentry.io\n\
 listen 41005 lfs\n\
-proxy-listen 41000 api.github.com github.com\n\
+proxy-listen 41000 api.github.com github.com registry.npmjs.org\n\
+proxy-fallback 41000 registry.npmjs.org\n\
 proxy-listen 41003 github.com\n\
 proxy-listen 41004\n\
 credential github.com dsbx_github_x\n\
@@ -321,9 +360,13 @@ proxy NO_PROXY=\n";
                 Listener { port: 41005, mode: Mode::Lfs },
             ],
             proxy_listeners: vec![
-                ProxyListener { port: 41000, hosts: vec!["api.github.com".into(), "github.com".into()] },
-                ProxyListener { port: 41003, hosts: vec!["github.com".into()] },
-                ProxyListener { port: 41004, hosts: vec![] },
+                ProxyListener {
+                    port: 41000,
+                    hosts: vec!["api.github.com".into(), "github.com".into(), "registry.npmjs.org".into()],
+                    fallback: vec!["registry.npmjs.org".into()],
+                },
+                ProxyListener { port: 41003, hosts: vec!["github.com".into()], fallback: vec![] },
+                ProxyListener { port: 41004, hosts: vec![], fallback: vec![] },
             ],
             files: vec![
                 PhantomFile {
@@ -383,6 +426,12 @@ proxy NO_PROXY=\n";
             ("listen 41001 base-url a.io\nproxy-listen 41001\n", "line 2: port 41001 listed twice"),
             ("proxy-listen 41001\nlisten 41001 base-url a.io\n", "line 2: port 41001 listed twice"),
             ("proxy-listen 41001\nproxy-listen 41001 a.io\n", "line 2: port 41001 listed twice"),
+            ("proxy-fallback 41001 a.io\nproxy-listen 41001 a.io\n", "line 1: proxy-fallback for port 41001 before its proxy-listen"),
+            ("proxy-listen 41001 a.io\nproxy-fallback 41001 b.io\n", "line 2: proxy-fallback host `b.io` isn't bound on port 41001"),
+            ("proxy-listen 41001 a.io\nproxy-fallback 41001 a.io\nproxy-fallback 41001 a.io\n", "line 3: proxy-fallback for port 41001 listed twice"),
+            ("proxy-listen 41001 a.io\nproxy-fallback 41001\n", "proxy-fallback 41001 names no host"),
+            ("proxy-listen 41001 a.io\nproxy-fallback 41001 a.io a.io\n", "proxy-fallback host `a.io` listed twice"),
+            ("proxy-listen 41001 a.io\nproxy-fallback 0 a.io\n", "proxy-fallback port `0`"),
             ("file vscode\n", "without an owner"),
             ("file  /a\0p\0p\n", "file owner ``"),
             ("file u /a\0p\n", "a path, a phantom and the content"),

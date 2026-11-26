@@ -4,6 +4,8 @@
 //! stream to the broker (intercept); every other target is dialed from the
 //! container, directly or through the proxy it had (the broker file's
 //! `proxy` entries), so the route never widens what the container reaches.
+//! A bound host with no route gets a 503, except a fallback host (the
+//! package cache's), which is dialed like an unbound one.
 //!
 //! Only the request head is read, with [`HEAD_TIMEOUT`]; after it the
 //! connection is a byte relay with no idle timeout (git fetches and SSE
@@ -32,6 +34,8 @@ const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 pub struct ProxyPort {
     /// Whose `CONNECT host:443` goes to the broker.
     pub hosts: Vec<String>,
+    /// Of `hosts`, the ones dialed instead of refused when there's no route.
+    pub fallback: Vec<String>,
     pub upstreams: Arc<Upstreams>,
 }
 
@@ -60,7 +64,12 @@ fn handle(mut conn: TcpStream, port: &ProxyPort, route: &Route, ids: &AtomicU32)
     let _ = conn.set_read_timeout(None);
     match request {
         Request::Connect { host, port: 443 } if port.hosts.contains(&host) => {
-            let Some(mux) = route() else { return crate::broker::refuse(conn) };
+            let Some(mux) = route() else {
+                if port.fallback.contains(&host) {
+                    return tunnel(conn, &port.upstreams, &host, 443);
+                }
+                return crate::broker::refuse(conn);
+            };
             // Before `Open`, so it precedes anything the broker sends.
             if conn.write_all(ESTABLISHED).is_err() {
                 return;
@@ -69,14 +78,7 @@ fn handle(mut conn: TcpStream, port: &ProxyPort, route: &Route, ids: &AtomicU32)
             let stream = crate::daemon::next_stream_id(ids);
             let _ = mux.attach_with_header(stream, conn, channel::HTTP_PROXY, &header);
         }
-        Request::Connect { host, port: target } => match open_tunnel(&port.upstreams, &host, target) {
-            Ok(upstream) => {
-                if conn.write_all(ESTABLISHED).is_ok() {
-                    relay(conn, upstream);
-                }
-            }
-            Err(why) => respond(conn, "502 Bad Gateway", &format!("{why}\n")),
-        },
+        Request::Connect { host, port: target } => tunnel(conn, &port.upstreams, &host, target),
         Request::Forward(fwd) => match open_forward(&port.upstreams, &fwd) {
             Ok((mut upstream, head)) => {
                 if upstream.write_all(&head).is_ok() {
@@ -85,6 +87,17 @@ fn handle(mut conn: TcpStream, port: &ProxyPort, route: &Route, ids: &AtomicU32)
             }
             Err(why) => respond(conn, "502 Bad Gateway", &format!("{why}\n")),
         },
+    }
+}
+
+fn tunnel(mut conn: TcpStream, upstreams: &Upstreams, host: &str, port: u16) {
+    match open_tunnel(upstreams, host, port) {
+        Ok(upstream) => {
+            if conn.write_all(ESTABLISHED).is_ok() {
+                relay(conn, upstream);
+            }
+        }
+        Err(why) => respond(conn, "502 Bad Gateway", &format!("{why}\n")),
     }
 }
 
@@ -695,10 +708,16 @@ pub(crate) mod tests {
 
     /// A proxy port on an ephemeral port binding `hosts`.
     pub(crate) fn proxy_port(hosts: &[&str], env: &[(String, String)], route: Route) -> u16 {
+        proxy_port_with(hosts, &[], env, route)
+    }
+
+    /// [`proxy_port`], with `fallback` of `hosts` dialed when there's no route.
+    fn proxy_port_with(hosts: &[&str], fallback: &[&str], env: &[(String, String)], route: Route) -> u16 {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let cfg = Arc::new(ProxyPort {
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            fallback: fallback.iter().map(|h| h.to_string()).collect(),
             upstreams: Arc::new(Upstreams::from_env(env)),
         });
         let ids = Arc::new(AtomicU32::new(1));
@@ -863,5 +882,19 @@ pub(crate) mod tests {
         let mut answer = String::new();
         client.read_to_string(&mut answer).unwrap();
         assert!(answer.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{answer}");
+    }
+
+    #[test]
+    fn a_fallback_host_with_no_route_is_tunneled_and_a_claim_host_still_gets_a_503() {
+        // The container's proxy stands in for the registry: nothing here can listen on :443.
+        let (upstream, heads) = head_server(b"HTTP/1.1 200 OK\r\n\r\n");
+        let env = env(&[("HTTPS_PROXY", &format!("http://127.0.0.1:{upstream}"))]);
+        let port = proxy_port_with(&["github.com", "registry.npmjs.org"], &["registry.npmjs.org"], &env, no_route());
+        assert_eq!(exchange(port, "CONNECT Registry.npmjs.org:443 HTTP/1.1\r\n\r\n", b"tls"), "TLS");
+        let head = heads.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(head.starts_with("CONNECT registry.npmjs.org:443 HTTP/1.1\r\n"), "{head}");
+        let answer = exchange(port, "CONNECT github.com:443 HTTP/1.1\r\n\r\n", b"");
+        assert!(answer.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{answer}");
+        assert!(heads.try_recv().is_err(), "a claim host never goes direct");
     }
 }
