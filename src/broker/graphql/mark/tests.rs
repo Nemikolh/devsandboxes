@@ -6,7 +6,7 @@ use crate::broker::graphql::{parse, Operation};
 const R: &str = "dsbx__t: __typename dsbx__id: databaseId dsbx__vis: visibility";
 
 fn marked(q: &str) -> String {
-    let m = mark(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+    let m = mark(q).unwrap_or_else(|e| panic!("{q}: {e}")).query;
     assert_eq!(unmarked(&m), q, "only insertions");
     m
 }
@@ -41,7 +41,7 @@ fn unmarked(m: &str) -> String {
 fn refused(q: &str, want: &str) {
     match mark(q) {
         Err(e) => assert!(e.contains(want), "{want:?} not in {e:?}"),
-        Ok(m) => panic!("{want:?}: marked {m}"),
+        Ok(m) => panic!("{want:?}: marked {}", m.query),
     }
 }
 
@@ -149,6 +149,16 @@ fn introspection_is_left_unmarked() {
     assert_eq!(
         marked(r#"{__type(name:"Issue"){fields{name}} viewer{id}}"#),
         r#"{__type(name:"Issue"){fields{name}} viewer{id dsbx__t: __typename} dsbx__t: __typename}"#
+    );
+}
+
+#[test]
+fn introspection_response_names_are_reported_from_every_query_selection() {
+    let names = |q: &str| mark(q).unwrap_or_else(|e| panic!("{q}: {e}")).introspection.into_iter().collect::<Vec<_>>();
+    assert_eq!(names("{viewer{login}}"), Vec::<String>::new());
+    assert_eq!(
+        names(r#"{__schema{types{name}} t: __type(name:"Issue"){name} ... on Query{i: __schema{queryType{name}}} ...F} fragment F on Query{__type(name:"X"){name}}"#),
+        ["__schema", "__type", "i", "t"]
     );
 }
 

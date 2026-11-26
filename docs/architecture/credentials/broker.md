@@ -297,7 +297,9 @@ then reads it strictly, each failure a `400`:
   past 64 levels; strings without `\u{…}` escapes or a lone surrogate.
 
 The bytes as sent go upstream, `Content-Encoding` and all (and are what a
-401 replays). `policy::graphql_scopes` decides the operation:
+401 replays), but under the read fence (below), where the marked copy
+goes instead. `policy::graphql_scopes` decides the operation, always from
+the document as sent:
 
 - a **query** takes the `graphql query` route's scope, repo-less: it
   passes under the token's own reach and is never asked, so an `ask`
@@ -348,7 +350,47 @@ meet in one merged selection set are always the same field and type.
 (the message names what): a name or alias starting with `dsbx__`, a field
 `github::schema` doesn't have on its parent type, a type condition naming
 no object, interface or union there, a composite field without a
-selection set and a leaf with one.
+selection set and a leaf with one. It also reports the response names
+(alias, else name) of the `__schema` and `__type` fields selected on
+`Query` (`Marked::introspection`).
+
+The read fence applies to a `POST /graphql` to `api.github.com` under a
+fenced claim. `serve::graphql_body` marks the decoded body
+(`graphql::mark_body`: `query` replaced by the marked document,
+re-serialized) before policy, so a document the marker pass refuses is a
+`400` before any ask or hold. Policy puts the repository ids the fence's
+entries are pinned to on the injection (`Injection::read_fence`,
+`github::Fence::pinned_ids`: an entry whose pin doesn't resolve adds
+none). The marked body is what goes upstream, and what a 401 replays:
+held, so sent with its own `Content-Length` whatever the tool's framing,
+without the tool's `Content-Encoding` (`Target::decoded`). An injection
+carrying a read fence with no marked body is refused (`500`), never sent
+unmarked.
+
+Its answer, whatever the status, is read whole up to `MAX_REWRITE`, masked, then pruned
+(`github::prune::prune`): in `data`, each JSON object is decided by its
+`dsbx__t` against `github::schema::class_of`, a list's elements each on
+their own (a pruned one is `null` in place):
+
+- `Repository`: kept when `dsbx__id` is a pinned id or `dsbx__vis` is
+  `PUBLIC`, else `null`;
+- `Owned([f, …])`: kept when it holds at least one owner key
+  `dsbx__<Y>__<f>` (`Y` the type or an interface it implements) and each
+  one holds an object kept by the same rule, followed along the path's
+  hops; a `null`, missing or non-object owner prunes;
+- `Free`: kept;
+- `Denied`, a type `class_of` doesn't place, or an object without
+  `dsbx__t`: `null`, but an unmarked value of an introspection response
+  name on `Query`, kept as GitHub sent it.
+
+A kept object loses every `dsbx__…` key (owner objects with them) and
+its other values are walked; a pruned one isn't. `errors` and
+`extensions` stay as sent. When anything was pruned the answer carries
+`devsandbox-fence: pruned` and the log line's reason counts the pruned
+objects (`pruned N objects outside the repo fence`). A body past
+`MAX_REWRITE`, or a `2xx` one that isn't a JSON object, is the broker's
+`502` (verdict `refused`); a non-`2xx` that isn't a JSON object (an error
+page) passes as sent.
 
 ### Presence
 
@@ -470,7 +512,8 @@ element's fields hold all digits and no slug. A body that isn't a JSON
 array, or is past `MAX_REWRITE`, is answered with the broker's `502`
 (verdict `refused`) instead, since passed whole it could list every org
 the account is in. Any other
-status passes unfiltered.
+status passes unfiltered. A GraphQL answer under the read fence is read
+the same way and pruned after masking ([GraphQL](#graphql)).
 
 An upstream `401` to an injected call never reaches the tool, which would
 start its own login. A renewable token not renewed for this call is

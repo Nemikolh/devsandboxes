@@ -74,8 +74,11 @@ again.
 `--broad` makes a broad credential: one whose token may be of the
 claim's `tokens.broad` prefixes (the github claim's `gho_`, gh's own
 OAuth app's), which reach every repo the account can access. The broker
-still refuses writes outside an instance's repo fence, but GraphQL reads
-aren't fenced. Refused when the claim declares no `tokens.broad`.
+still refuses writes outside an instance's repo fence, and GraphQL
+answers come back with every private repo outside it `null`. REST
+search, notifications and received events still reach every repo the
+account can, and counts (`totalCount`, search counts) still count what
+the fence hides. Refused when the claim declares no `tokens.broad`.
 
 `--org <slug>` (repeatable) names an org a new credential reaches, for a
 claim with an org fence (its `orgs` field): stored as the entry's

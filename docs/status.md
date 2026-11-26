@@ -412,9 +412,17 @@ is frozen: no new work on it.
   against the claim's `tokens.accept` (only `login`'s).
   → [credentials CLI](reference/credentials-cli.md#credentialstoml);
   `credentials::tokens`
-- A broad credential's (`login --broad`) GraphQL reads reach every repo
-  the account can: GraphQL queries aren't fenced.
+- REST's repo-less reads (`/search/*`, `/notifications`, received
+  events) reach every repo a credential can, a broad one's
+  (`login --broad`) every repo of the account: only GraphQL answers are
+  pruned to the fence.
   → [gh](architecture/credentials/gh.md#the-claim); `credentials::tokens::check_accepted`
+- The read fence leaves metadata: `totalCount`, search counts,
+  contribution counts, `pageInfo` cursors and rate-limit costs count what
+  it pruned, and a private repo outside the fence shows as `null` where
+  GitHub would say it doesn't exist; a pruned object is `null` even in a
+  non-null field.
+  → [broker](architecture/credentials/broker.md#graphql); `broker::github::prune`
 - GitHub keeps a limited number of OAuth tokens per user, app and scope
   set and revokes the oldest, so `gh auth login` elsewhere and
   devsandbox's broad login can log each other out.

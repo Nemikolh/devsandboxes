@@ -37,12 +37,10 @@
 //! type of the graph, a composite field without a selection set, a leaf
 //! with one; and whatever [`super::parse`] refuses of the document.
 //! `Query.__schema` and `Query.__type` subtrees are GitHub's public schema:
-//! neither walked nor marked.
+//! neither walked nor marked; their response names are reported
+//! ([`Marked::introspection`]) so the prune keeps them unmarked.
 
-// Read only by its tests until the GraphQL read fence is wired.
-#![cfg_attr(not(test), allow(dead_code))]
-
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Map;
 
@@ -54,9 +52,18 @@ const PREFIX: &str = "dsbx__";
 const TYPENAME: &str = "dsbx__t: __typename";
 const REPOSITORY: &str = "dsbx__id: databaseId dsbx__vis: visibility";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marked {
+    /// The document with the markers inserted.
+    pub query: String,
+    /// The response names (alias, else name) of the `__schema` and `__type`
+    /// fields selected on `Query`, anywhere in the document.
+    pub introspection: BTreeSet<String>,
+}
+
 /// `query` with the markers inserted, or why it's refused.
-pub fn mark(query: &str) -> Result<String, String> {
-    let mut at = insertions(query)?;
+pub fn mark(query: &str) -> Result<Marked, String> {
+    let (mut at, introspection) = insertions(query)?;
     at.sort_by_key(|(o, _)| *o);
     let mut out = String::with_capacity(query.len() + at.iter().map(|(_, m)| m.len() + 1).sum::<usize>());
     let mut from = 0;
@@ -67,11 +74,14 @@ pub fn mark(query: &str) -> Result<String, String> {
         from = o;
     }
     out.push_str(&query[from..]);
-    Ok(out)
+    Ok(Marked { query: out, introspection })
 }
 
 /// Each selection set's closing offset with its marker text.
-fn insertions(query: &str) -> Parsed<Vec<(usize, String)>> {
+type Insertions = Vec<(usize, String)>;
+
+/// The document's [`Insertions`] and its introspection response names.
+fn insertions(query: &str) -> Parsed<(Insertions, BTreeSet<String>)> {
     let doc = document(query).map_err(|e| format!("a GraphQL document that doesn't parse: {e}"))?;
     operation(&doc, None, &Map::new())?;
     let op = &doc.ops[0];
@@ -91,7 +101,7 @@ fn insertions(query: &str) -> Parsed<Vec<(usize, String)>> {
     for f in doc.fragments.values() {
         m.set(known(&f.on)?, &f.selection, f.close, &mut at)?;
     }
-    Ok(at)
+    Ok((at, m.introspection))
 }
 
 fn names(sel: &[Selection]) -> Parsed<()> {
@@ -127,20 +137,23 @@ struct Markers {
     extra: BTreeMap<String, String>,
     /// The types whose markers are being written, to cut an owner cycle.
     stack: Vec<String>,
+    introspection: BTreeSet<String>,
 }
 
 impl Markers {
     fn set(&mut self, ty: &str, sel: &[Selection], close: usize, at: &mut Vec<(usize, String)>) -> Parsed<()> {
         for s in sel {
             match s {
-                Selection::Field { name, selection, close: inner, .. } => {
+                Selection::Field { alias, name, selection, close: inner, .. } => {
                     let Some(ft) = schema::field_type(ty, name) else {
                         return Err(format!("`{ty}.{name}` isn't in the broker's GitHub schema"));
                     };
                     match (schema::is_composite(ft), inner) {
                         (true, Some(c)) => self.set(ft, selection, *c, at)?,
                         (true, None) => return Err(format!("`{ty}.{name}` is a `{ft}`: it needs a selection set")),
-                        (false, Some(_)) if matches!((ty, name.as_str()), ("Query", "__schema" | "__type")) => {}
+                        (false, Some(_)) if matches!((ty, name.as_str()), ("Query", "__schema" | "__type")) => {
+                            self.introspection.insert(alias.as_ref().unwrap_or(name).clone());
+                        }
                         (false, Some(_)) => return Err(format!("`{ty}.{name}` is a leaf: it takes no selection set")),
                         (false, None) => {}
                     }

@@ -181,6 +181,13 @@ impl<'a> Fence<'a> {
         self.entry_with_id(id).is_some()
     }
 
+    /// The repository ids the entries are pinned to, resolving each pin the
+    /// first time; an entry that can't be pinned has none.
+    pub fn pinned_ids(&mut self) -> BTreeSet<u64> {
+        let entries: Vec<String> = self.names.iter().cloned().collect();
+        entries.iter().filter_map(|e| self.pin_of(e)).map(|p| p.id).collect()
+    }
+
     pub fn entry_with_id(&mut self, id: u64) -> Option<String> {
         let entries: Vec<String> = self.names.iter().cloned().collect();
         entries.into_iter().find(|e| self.pin_of(e).is_some_and(|p| p.id == id))
@@ -518,6 +525,7 @@ impl Transport for Https<'_> {
     }
 }
 
+pub mod prune;
 pub mod schema;
 
 #[cfg(test)]

@@ -114,6 +114,25 @@ pub fn parse(body: &[u8]) -> Result<Operation, Bad> {
     operation(&doc, req.operation_name.as_deref(), &req.variables).map_err(bad)
 }
 
+/// The decoded body with its `query` marked ([`mark::mark`]), for the read
+/// fence's copy that goes upstream, and the introspection response names;
+/// or why it's refused (`400`). `variables` and `operationName` are
+/// re-serialized as [`parse`] read them.
+pub fn mark_body(body: &[u8]) -> Result<(Vec<u8>, BTreeSet<String>), Bad> {
+    let bad = |why: String| Bad::new(400, why);
+    let Json::Object(mut obj) = strict_json(body).map_err(|e| bad(format!("a GraphQL body that isn't strict JSON: {e}")))?
+    else {
+        return Err(bad("a GraphQL body that isn't a JSON object".into()));
+    };
+    let Some(Json::String(query)) = obj.get("query") else {
+        return Err(bad("a GraphQL body without a `query` string".into()));
+    };
+    let marked = mark::mark(query).map_err(bad)?;
+    obj.insert("query".into(), Json::String(marked.query));
+    let out = serde_json::to_vec(&Json::Object(obj)).map_err(|e| bad(e.to_string()))?;
+    Ok((out, marked.introspection))
+}
+
 struct Request {
     query: String,
     variables: Map<String, Json>,

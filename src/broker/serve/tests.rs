@@ -1224,7 +1224,7 @@ fn github_api(head: &str, body: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn graphql_goes_upstream_byte_identical_once_decided() {
+fn graphql_goes_upstream_marked_once_decided() {
     let (port, seen) = upstream_server(github_api);
     let rig = Rig::fenced("graphql", port);
     let mut ca = MemberCa::load_or_create(&rig.dir.join("data")).unwrap();
@@ -1243,13 +1243,17 @@ fn graphql_goes_upstream_byte_identical_once_decided() {
     let gz = gz.finish().unwrap();
     assert_eq!(c.call("POST", "/graphql", &format!("{auth}Content-Encoding: gzip\r\n"), &gz).status, 200);
 
+    // Under the read fence each goes marked, decoded, its length recomputed.
     let tool = tool_calls(&seen);
     assert_eq!(tool.len(), 3, "{tool:?}");
-    for ((head, body), sent) in tool.iter().zip([&viewer[..], &pr[..], &gz[..]]) {
-        assert_eq!(body, sent, "{head}");
+    for ((head, body), sent) in tool.iter().zip([&viewer[..], &pr[..], viewer]) {
+        let (marked, _) = graphql::mark_body(sent).unwrap();
+        assert_eq!(String::from_utf8_lossy(body), String::from_utf8_lossy(&marked), "{head}");
+        assert!(String::from_utf8_lossy(body).contains("dsbx__t: __typename"));
         assert!(head.starts_with("POST /graphql HTTP/1.1\r\n") && head.contains(&format!("\r\nAuthorization: token {TOKEN}\r\n")), "{head}");
+        assert!(head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())), "{head}");
+        assert!(!head.to_ascii_lowercase().contains("content-encoding"), "{head}");
     }
-    assert!(tool[2].0.contains("\r\nContent-Encoding: gzip\r\n"), "{}", tool[2].0);
 
     // Outside the fence, a batch, a body that doesn't decode: refused before
     // the tool's call goes anywhere. A refusal with a body closes.
@@ -1299,6 +1303,109 @@ fn a_graphql_body_past_the_bound_is_refused() {
     assert_eq!(a.status, 413, "{a:?}");
     assert!(c.closed());
     assert!(seen.lock().unwrap().is_empty());
+}
+
+/// [`github_api`], the tool's GraphQL calls answered as GitHub answers the
+/// marked `{ a: repository(…) {name} b: … c: … }`: `a` the fence's `o/r`
+/// (42, private), `b` public, `c` private outside; a 500 with `X-Fail`,
+/// the same `data` in it.
+fn github_graphql(head: &str, body: &[u8]) -> Vec<u8> {
+    if head.contains("User-Agent: devsandbox-broker") || !head.starts_with("POST /graphql ") {
+        return github_api(head, body);
+    }
+    let repo = |id: u64, vis: &str| serde_json::json!({ "name": format!("r{id}"), "dsbx__t": "Repository", "dsbx__id": id, "dsbx__vis": vis });
+    let data = serde_json::json!({
+        "data": { "a": repo(42, "PRIVATE"), "b": repo(5, "PUBLIC"), "c": repo(6, "PRIVATE"), "dsbx__t": "Query" },
+    });
+    let status = if head.contains("X-Fail: 1") { "500 Oops" } else { "200 OK" };
+    let marked = String::from_utf8_lossy(body).contains("dsbx__t: __typename");
+    let data = if marked { data.to_string() } else { r#"{"unmarked":true}"#.to_string() };
+    format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{data}", data.len()).into_bytes()
+}
+
+#[test]
+fn a_fenced_graphql_answer_reaches_the_tool_pruned() {
+    let (port, seen) = upstream_server(github_graphql);
+    let rig = Rig::fenced("graphql-prune", port);
+    covered(&rig);
+    let auth = format!("Authorization: token {GH}\r\n");
+    let q = br#"{"query":"{ a: repository(owner: \"o\", name: \"r\") { name } b: repository(owner: \"cli\", name: \"cli\") { name } c: repository(owner: \"x\", name: \"y\") { name } }"}"#;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(q).unwrap();
+    let gz = gz.finish().unwrap();
+    let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+    for (extra, body) in [(String::new(), &q[..]), ("Content-Encoding: gzip\r\n".to_string(), &gz[..])] {
+        let a = c.call("POST", "/graphql", &format!("{auth}{extra}"), body);
+        assert_eq!(a.status, 200, "{a:?}");
+        assert_eq!(a.json(), serde_json::json!({ "data": { "a": { "name": "r42" }, "b": { "name": "r5" }, "c": null } }));
+        assert_eq!(a.header(FENCE_HEADER), Some("pruned"), "{a:?}");
+    }
+    let tool = tool_calls(&seen);
+    assert_eq!(tool.len(), 2, "{tool:?}");
+    for (head, body) in &tool {
+        assert!(String::from_utf8_lossy(body).contains("{ name  dsbx__t: __typename dsbx__id: databaseId dsbx__vis: visibility}"), "{}", String::from_utf8_lossy(body));
+        assert!(head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())) && !head.to_ascii_lowercase().contains("content-encoding"), "{head}");
+    }
+    let log = rig.log(2);
+    assert_eq!(log[1]["reason"], "pruned 1 object outside the repo fence", "{log:?}");
+
+    let a = c.call("POST", "/graphql", &format!("{auth}X-Fail: 1\r\n"), q);
+    assert_eq!(a.status, 500, "{a:?}");
+    assert_eq!(a.json()["data"]["c"], serde_json::Value::Null, "an error's `data` is pruned too: {a:?}");
+
+    // A field the marker pass doesn't know: refused before anything is dialed.
+    let n = seen.lock().unwrap().len();
+    let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+    let a = c.call("POST", "/graphql", &auth, br#"{"query":"{ viewer { nope } }"}"#);
+    assert_eq!(a.status, 400, "{a:?}");
+    assert!(a.json()["message"].as_str().unwrap().contains("`User.nope` isn't in the broker's GitHub schema"), "{a:?}");
+    assert_eq!(seen.lock().unwrap().len(), n);
+}
+
+#[test]
+fn a_graphql_answer_is_pruned_or_refused() {
+    let ids = BTreeSet::from([1]);
+    let introspection = BTreeSet::new();
+    let write_as = |body: &'static [u8], max: usize, strict: bool, line: &mut Line| {
+        let read_fence = ReadFence {
+            ids: &ids,
+            introspection: &introspection,
+            strict,
+            shape: None,
+            too_large: Refusal::new(502, "refused", "too large to check"),
+            unreadable: Refusal::new(502, "refused", "can't be checked"),
+        };
+        let respond = Respond { read_fence: Some(read_fence), ..respond(&[], None, max, false) };
+        let mut out = Vec::new();
+        let keep = respond.write(response(Length::Exact(body.len() as u64), &[(FENCE_HEADER, "x")], body), &mut out, line).unwrap();
+        (keep, String::from_utf8(out).unwrap())
+    };
+    let write = |body: &'static [u8], max: usize, line: &mut Line| write_as(body, max, true, line);
+    let kept: &'static [u8] = br#"{"data":{"dsbx__t":"Query","r":{"dsbx__t":"Repository","dsbx__id":1,"dsbx__vis":"PRIVATE","n":1}}}"#;
+    let mut line = Line::default();
+    let (keep, text) = write(kept, 1024, &mut line);
+    assert!(keep && text.ends_with("\r\n\r\n{\"data\":{\"r\":{\"n\":1}}}"), "{text}");
+    assert!(!text.contains(FENCE_HEADER), "nothing pruned, the upstream's own dropped: {text}");
+    assert_eq!(line.reason, None);
+
+    let pruned: &'static [u8] = br#"{"data":{"dsbx__t":"Query","r":{"dsbx__t":"Repository","dsbx__id":2,"dsbx__vis":"PRIVATE"}}}"#;
+    let (_, text) = write(pruned, 1024, &mut line);
+    assert!(text.contains(&format!("\r\n{FENCE_HEADER}: pruned\r\n")) && text.ends_with("{\"data\":{\"r\":null}}"), "{text}");
+    assert_eq!(line.reason.as_deref(), Some("pruned 1 object outside the repo fence"));
+
+    for (body, max, why) in [(&b"<html>"[..], 1024, "can't be checked"), (kept, 8, "too large to check")] {
+        let mut line = Line::default();
+        let (keep, text) = write(body, max, &mut line);
+        assert!(keep && text.starts_with("HTTP/1.1 502 ") && text.contains(why) && !text.contains("dsbx__"), "{text}");
+        assert_eq!((line.verdict.as_str(), line.status), ("refused", 502));
+    }
+
+    // Not a 2xx: an error page passes as sent, but not one too large to read.
+    let mut line = Line::default();
+    let (_, text) = write_as(b"<html>", 1024, false, &mut line);
+    assert!(text.ends_with("\r\n\r\n<html>"), "{text}");
+    let (_, text) = write_as(kept, 8, false, &mut line);
+    assert!(text.starts_with("HTTP/1.1 502 "), "{text}");
 }
 
 #[test]
@@ -1546,7 +1653,7 @@ fn response(length: Length, headers: &[(&str, &str)], body: &'static [u8]) -> Re
 }
 
 fn respond<'a>(listeners: &'a [(String, u16)], fields: Option<&'a [String]>, max: usize, http10: bool) -> Respond<'a> {
-    Respond { http10, keep: true, outside: false, secrets: None, listeners, fields, lfs: None, orgs: None, max_rewrite: max }
+    Respond { http10, keep: true, outside: false, secrets: None, listeners, fields, lfs: None, orgs: None, read_fence: None, max_rewrite: max }
 }
 
 #[test]

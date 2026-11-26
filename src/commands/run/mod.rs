@@ -3390,7 +3390,8 @@ mod tests {
     /// 0 (its `viewer` query, then `GET /`), `gh api` reads the fenced repo
     /// with the token and `other/lib` anonymously, and a `createPullRequest`
     /// naming the fenced repo's node id passes while one naming another
-    /// repo's is refused with the broker's reason. The mock sees the token
+    /// repo's is refused with the broker's reason; a GraphQL query for a
+    /// private repo outside the fence comes back `null`. The mock sees the token
     /// only on calls inside the fence, never the phantom.
     #[cfg(unix)]
     #[test_utils::docker_test(helper)]
@@ -3399,7 +3400,10 @@ mod tests {
     }
 
     /// The fake api.github.com: two repos by name, id and node id, the
-    /// GraphQL `viewer`, `node(id:)` and `createPullRequest`, the API root.
+    /// GraphQL `viewer`, `node(id:)` and `createPullRequest`, the API root,
+    /// and `other/secret` (private, id 3) over GraphQL. gh's GraphQL calls
+    /// come marked by the read fence, so they're answered with the markers
+    /// GitHub would send; the home's own `node(id:)` lookup isn't.
     #[cfg(unix)]
     fn fake_github_api(head: &str, body: &[u8]) -> Vec<u8> {
         let repo = |id: u64, node: &str, name: &str| {
@@ -3413,7 +3417,13 @@ mod tests {
             ("GET", "/") => serde_json::json!({ "current_user_url": "https://api.github.com/user" }),
             ("GET", "/repos/allowed-org/app" | "/repositories/1") => app,
             ("GET", "/repos/other/lib" | "/repositories/2") => lib,
-            ("POST", "/graphql") if gql.contains("viewer") => serde_json::json!({ "data": { "viewer": { "login": "octo" } } }),
+            ("POST", "/graphql") if gql.contains("viewer") => serde_json::json!({ "data": {
+                "viewer": { "login": "octo", "dsbx__t": "User" }, "dsbx__t": "Query"
+            } }),
+            ("POST", "/graphql") if gql.contains("secret") => serde_json::json!({ "data": {
+                "repository": { "name": "secret", "dsbx__t": "Repository", "dsbx__id": 3, "dsbx__vis": "PRIVATE" },
+                "dsbx__t": "Query"
+            } }),
             ("POST", "/graphql") if gql.contains("node(id:") => {
                 let (id, node, name) = match gql.contains("R_lib") {
                     true => (2, "R_lib", "other/lib"),
@@ -3423,9 +3433,19 @@ mod tests {
                     "__typename": "Repository", "databaseId": id, "id": node, "nameWithOwner": name
                 } } })
             }
-            ("POST", "/graphql") if gql.contains("createPullRequest") => serde_json::json!({ "data": { "createPullRequest": {
-                "pullRequest": { "url": "https://github.com/allowed-org/app/pull/1" }
-            } } }),
+            ("POST", "/graphql") if gql.contains("createPullRequest") => serde_json::json!({ "data": {
+                "createPullRequest": {
+                    "pullRequest": {
+                        "url": "https://github.com/allowed-org/app/pull/1",
+                        "dsbx__t": "PullRequest",
+                        "dsbx__PullRequest__repository": {
+                            "dsbx__t": "Repository", "dsbx__id": 1, "dsbx__vis": "PRIVATE"
+                        }
+                    },
+                    "dsbx__t": "CreatePullRequestPayload"
+                },
+                "dsbx__t": "Mutation"
+            } }),
             _ => {
                 let body = r#"{"message":"Not Found"}"#;
                 return format!("HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
@@ -3556,14 +3576,16 @@ mod tests {
                  gh api repos/allowed-org/app 2>&1; r=$?; echo; echo allowed=$r; \
                  gh api -i repos/other/lib 2>&1; r=$?; echo; echo outside=$r; \
                  {}; r=$?; echo; echo pr_in=$r; \
-                 {}; r=$?; echo; echo pr_out=$r",
+                 {}; r=$?; echo; echo pr_out=$r; \
+                 gh api -i graphql -f query='{{repository(owner:\"other\",name:\"secret\"){{name}}}}' 2>&1; r=$?; echo; \
+                 echo secret=$r",
                 pr("R_app"),
                 pr("R_lib")
             );
             let argv = crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), script], false);
             let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             let lines: Vec<&str> = out.lines().collect();
-            for want in ["status=0", "allowed=0", "outside=0", "pr_in=0"] {
+            for want in ["status=0", "allowed=0", "outside=0", "pr_in=0", "secret=0"] {
                 assert!(lines.contains(&want), "{want} missing:\n{out}");
             }
             assert!(!lines.contains(&"pr_out=0"), "{out}");
@@ -3572,6 +3594,9 @@ mod tests {
             assert!(out.to_ascii_lowercase().contains("devsandbox-fence: outside"), "{out}");
             assert!(out.contains("https://github.com/allowed-org/app/pull/1"), "{out}");
             assert!(out.contains("names `other/lib`, outside the instance's repo fence"), "{out}");
+            assert!(out.contains(r#"{"data":{"repository":null}}"#), "{out}");
+            assert!(out.to_ascii_lowercase().contains("devsandbox-fence: pruned"), "{out}");
+            assert!(!out.contains("\"secret\"") && !out.contains("dsbx__"), "{out}");
 
             let seen = seen.lock().unwrap().clone();
             let request = |want: &str| seen.iter().filter(|(head, _)| head.starts_with(want)).count();

@@ -14,10 +14,6 @@
 //! [`CONTAINED`], [`DENIED`]). The tests hold every reachable object type
 //! to exactly one class.
 
-// Read only by its tests and `graphql::mark` until the GraphQL read fence
-// is wired.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -43,6 +39,7 @@ struct Graph {
     objects: BTreeMap<String, BTreeMap<String, String>>,
     interfaces: BTreeMap<String, Interface>,
     unions: BTreeMap<String, Vec<String>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     lists: BTreeMap<String, BTreeSet<String>>,
     required: BTreeMap<String, BTreeSet<String>>,
 }
@@ -78,7 +75,10 @@ pub fn field_type(ty: &str, field: &str) -> Option<&'static str> {
     fields_of(ty)?.get(field).map(String::as_str)
 }
 
-/// `ty.field` returns a list (of a composite type).
+/// `ty.field` returns a list (of a composite type). Only the tests ask:
+/// they hold every `Owned` path to single objects, as the prune reads an
+/// owner.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_list(ty: &str, field: &str) -> bool {
     graph().lists.get(ty).is_some_and(|f| f.contains(field))
 }

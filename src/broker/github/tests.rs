@@ -92,6 +92,15 @@ fn an_entry_is_pinned_at_its_first_resolution() {
 }
 
 #[test]
+fn the_pinned_ids_resolve_each_entry_once() {
+    let fake = Fake::default().with(repo(42, "o/r"), &["o/r"]);
+    let mut fence = Fence::new(names(&["a/b", "o/r", "x/y"]), &pinned(&[("a/b", 7)]), Some((&fake, VIA)));
+    assert_eq!(fence.pinned_ids(), BTreeSet::from([7, 42]), "`x/y` doesn't resolve: no id");
+    assert_eq!(fence.pinned_ids(), BTreeSet::from([7, 42]));
+    assert_eq!(fake.calls(), ["name o/r", "name x/y", "name x/y"], "a pin is resolved once, a miss asked again");
+}
+
+#[test]
 fn a_renamed_repo_matches_by_both_names_and_goes_to_the_current_one() {
     // `o/r` was renamed to `N/R`: GitHub's 301 answers the old name with it.
     let fake = Fake::default().with(repo(42, "N/R"), &["o/r", "n/r"]);

@@ -43,8 +43,12 @@ the broker. A second `device` login is the broad opt-in: gh's own OAuth
 app (`clientId` `178c6fc778ccc68e1d6a`, `scope` `repo read:org`, no
 `workflow`), marked `broad`, so only `login --broad` uses it. Its `gho_`
 token reaches every repo the account can, has no expiry and no refresh
-token; the broker's fence still refuses writes outside an instance's
-repos, but GraphQL reads aren't fenced. `gh auth token | devsandbox
+token. The broker's fence still refuses writes outside an instance's
+repos, sends REST `/repos/…` reads outside it without the token, and
+prunes GraphQL answers to it ([broker](broker.md#graphql)); REST's
+repo-less reads (`/search/*`, `/notifications`, received events) reach
+every repo the token can, and counts (`totalCount`, search counts,
+cursors) still count what was pruned. `gh auth token | devsandbox
 login <credential> --broad --method paste --yes` stores gh's own token
 the same way.
 
@@ -226,9 +230,13 @@ origin `allowed-org/app` its fence: `gh auth status` exits 0, `gh api`
 reads `allowed-org/app` with the token and `other/lib` stripped
 (`devsandbox-fence: outside`), a `createPullRequest` naming the fenced
 repo's node id passes and one naming `other/lib`'s is refused with the
-broker's reason before reaching the mock. The mock sees the token only on
-calls inside the fence (gh's `token …`, the home's id lookups' `Bearer
-…`), never the phantom.
+broker's reason before reaching the mock. Every GraphQL call reaches the
+mock marked and is answered with the markers GitHub would send; a `gh
+api graphql` query for `other/secret` (private, its id pinned by no
+entry) prints `{"data":{"repository":null}}` with `devsandbox-fence:
+pruned`. The mock sees the token only on calls inside the fence or
+repo-less (gh's `token …`, the home's id lookups' `Bearer …`), never the
+phantom.
 
 ## The installer
 

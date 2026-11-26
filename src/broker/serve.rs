@@ -29,7 +29,11 @@
 //!
 //! An `orgs.lists` route's answer is cut to the org fence's orgs
 //! ([`rewrite::org_list`]), refused when it's past the rewrite bound or
-//! isn't a JSON array.
+//! isn't a JSON array. Under the read fence ([`Injection::read_fence`]) a
+//! GraphQL call goes upstream marked ([`graphql::mark_body`]: decoded, its
+//! length recomputed, replayed so after a renewal) and its answer is
+//! pruned ([`github::prune`]), refused the same two ways (a non-2xx that
+//! isn't JSON passes as sent).
 //!
 //! Nothing is cached but GitHub's answers about the repo fence's names
 //! ([`github::Cache`]) and orgs' ids ([`orgs::Cache`]): `state.toml` per request, `credentials.toml`, the
@@ -77,8 +81,8 @@ const HOP_BY_HOP: &[&str] =
 /// be replayed with a renewed token; a longer or chunked one streams.
 pub const MAX_REPLAY: u64 = 1024 * 1024;
 
-/// Marks a response to a call sent outside the repo fence; an upstream's
-/// own is dropped.
+/// Marks a response to a call sent outside the repo fence (`outside`), or
+/// one the read fence pruned (`pruned`); an upstream's own is dropped.
 const FENCE_HEADER: &str = "devsandbox-fence";
 
 /// What a `503` for an unreachable token endpoint asks the tool to wait.
@@ -459,12 +463,24 @@ impl Service {
             }
         }
         let mut gql = None;
+        let mut marked = None;
         let mut json = None;
         let own = instance_claim(&state, caller, header);
         let path = head.target.path();
         if route::graphql(&head.method, path) && own.as_ref().is_some_and(|c| c.graphql()) {
-            match graphql_body(&head, conn)? {
-                Ok(read) => gql = Some(read),
+            let to_api = match header {
+                ProxyHeader::BaseUrl { upstream, .. } => upstream == github::API,
+                ProxyHeader::Intercept { host, .. } => host == github::API,
+                ProxyHeader::Lfs { .. } => false,
+            };
+            // Marked before policy, so a document the marker pass refuses
+            // is refused before any ask.
+            let read_fenced = to_api && own.as_ref().is_some_and(|c| c.fenced());
+            match graphql_body(&head, conn, read_fenced)? {
+                Ok((body, op, m)) => {
+                    gql = Some((body, op));
+                    marked = m;
+                }
                 Err((r, close)) => {
                     self.refuse(conn.get_mut(), &r, shape.as_ref(), close, &mut line)?;
                     return Ok(!close);
@@ -568,12 +584,26 @@ impl Service {
             }
             Action::Ask(_) => unreachable!("a held call is decided again until it isn't an ask"),
             Action::Inject(inj) => {
+                let (pre, introspection) = match (&inj.read_fence, marked) {
+                    (None, _) => (pre, None),
+                    (Some(_), Some(m)) => (Some(m.body), Some(m.introspection)),
+                    (Some(_), None) => {
+                        let r = Refusal {
+                            credential: Some(inj.credential.clone()),
+                            scope: cx.scope.clone(),
+                            ..Refusal::new(500, "error", "a GraphQL call under the read fence reached the upstream unmarked")
+                        };
+                        self.refuse(conn.get_mut(), &r, cx.shape.as_ref(), close_after_refusal, &mut line)?;
+                        return Ok(!close_after_refusal);
+                    }
+                };
                 let now = Instance::now();
                 match self.renewer.token(&inj.credential, now, &self.refresher(now)) {
                     Ok(fresh) => {
                         line.verdict = "allow".into();
                         line.refreshed = fresh.refreshed;
-                        self.forward(&head, header, Via::Inject(&inj, fresh), &cx, pre, conn, &mut line)
+                        let via = Via::Inject(&inj, fresh, introspection.as_ref());
+                        self.forward(&head, header, via, &cx, pre, conn, &mut line)
                     }
                     Err(f) => {
                         let r = failure_refusal(f, &inj.credential, cx.scope.clone());
@@ -651,10 +681,10 @@ impl Service {
         conn: &mut Conn,
         line: &mut Line,
     ) -> io::Result<bool> {
-        let (inject, strip) = match via {
-            Via::Bare => (None, None),
-            Via::Inject(inj, fresh) => (Some((inj, fresh)), None),
-            Via::Stripped(slot, private) => (None, Some((slot, private))),
+        let (inject, strip, introspection) = match via {
+            Via::Bare => (None, None, None),
+            Via::Inject(inj, fresh, introspection) => (Some((inj, fresh)), None, introspection),
+            Via::Stripped(slot, private) => (None, Some((slot, private)), None),
         };
         let upstream_host = match header {
             ProxyHeader::BaseUrl { upstream, .. } => upstream.as_str(),
@@ -696,7 +726,7 @@ impl Service {
         let inj = inject.as_ref().map(|(i, _)| *i);
         let mut token = inject.as_ref().map(|(_, f)| f.token.clone());
         let private = self.private_hosts.contains(upstream_host);
-        let to = Target { upstream, authority, head, strip, private };
+        let to = Target { upstream, authority, head, strip, private, decoded: introspection.is_some() };
         let (sent, mut path) = to.send(inj.zip(token.as_ref().map(|t| t.expose())), held.as_deref(), &mut body);
         let keep = keep && (read_ahead || body.is_done());
         let w = conn.get_mut();
@@ -816,6 +846,27 @@ impl Service {
                 ..Refusal::new(502, "refused", format!("`{upstream_host}`'s list of orgs isn't a JSON array: nothing to filter"))
             },
         });
+        let read_fence = inj.and_then(|i| i.read_fence.as_ref().zip(introspection).map(|f| (i, f)));
+        let read_fence = read_fence.map(|(inj, (ids, introspection))| {
+            let refusal = |why: String| Refusal {
+                credential: Some(inj.credential.clone()),
+                scope: cx.scope.clone(),
+                ..Refusal::new(502, "refused", why)
+            };
+            ReadFence {
+                ids,
+                introspection,
+                strict: (200..300).contains(&resp.status),
+                shape: cx.shape.as_ref(),
+                too_large: refusal(format!(
+                    "`{upstream_host}`'s GraphQL answer is over {} bytes: too large to check against the repo fence",
+                    rewrite::MAX_REWRITE
+                )),
+                unreadable: refusal(format!(
+                    "`{upstream_host}`'s GraphQL answer isn't a JSON object: it can't be checked against the repo fence"
+                )),
+            }
+        });
         line.status = resp.status;
         let respond = Respond {
             http10: head.version == Version::Http10,
@@ -826,6 +877,7 @@ impl Service {
             fields: fields.as_deref(),
             lfs,
             orgs: org_filter,
+            read_fence,
             max_rewrite: rewrite::MAX_REWRITE,
         };
         let result = respond.write(resp, w, line);
@@ -1049,6 +1101,7 @@ impl Service {
             fields: None,
             lfs: None,
             orgs: None,
+            read_fence: None,
             max_rewrite: 0,
         };
         let result = respond.write(resp, w, line);
@@ -1086,7 +1139,10 @@ fn transfer_secrets(e: &lfs::Entry) -> Secrets {
 enum Via<'a> {
     /// As the tool sent it.
     Bare,
-    Inject(&'a Injection, Fresh),
+    /// With the credential; under the read fence, with the marked
+    /// document's introspection response names (the body sent is the
+    /// marked one).
+    Inject(&'a Injection, Fresh, Option<&'a BTreeSet<String>>),
     /// Without the phantom's slot (`true`: a private upstream).
     Stripped(&'a Slot, bool),
 }
@@ -1100,6 +1156,9 @@ struct Target<'a> {
     strip: Option<(&'a Slot, bool)>,
     /// A test's private host, whatever the claim says.
     private: bool,
+    /// The held body is the read fence's marked copy, decoded: sent without
+    /// the tool's `Content-Encoding`.
+    decoded: bool,
 }
 
 impl Target<'_> {
@@ -1113,6 +1172,9 @@ impl Target<'_> {
     ) -> (io::Result<Response>, String) {
         let head = self.head;
         let mut headers = upstream_headers(&head.headers);
+        if self.decoded {
+            headers.retain(|h| !h.name.eq_ignore_ascii_case("content-encoding"));
+        }
         let renamed = inject.and_then(|(inj, _)| inj.path.clone());
         let mut path = renamed.unwrap_or_else(|| head.target.path().to_string());
         if let Some((inj, token)) = inject {
@@ -1266,15 +1328,25 @@ fn batch_body(head: &RequestHead, conn: &mut Conn) -> io::Result<BatchBody> {
     }
 }
 
-/// A GraphQL request's body as sent and its operation, else the refusal and
-/// whether the connection closes after it.
-type GraphqlBody = Result<(Vec<u8>, graphql::Operation), (Refusal, bool)>;
+/// A GraphQL request's body as sent, its operation and, under the read
+/// fence, its marked copy; else the refusal and whether the connection
+/// closes after it.
+type GraphqlBody = Result<(Vec<u8>, graphql::Operation, Option<MarkedBody>), (Refusal, bool)>;
+
+/// The read fence's copy of a GraphQL body ([`graphql::mark_body`]):
+/// decoded, its document marked.
+struct MarkedBody {
+    body: Vec<u8>,
+    introspection: BTreeSet<String>,
+}
 
 /// A GraphQL request's body, read whole before policy (its operation is the
 /// call's route), after the `100 Continue` it asked for: within
 /// [`graphql::MAX_BODY`] as sent and decoded, then [`graphql::parse`]d.
-/// The bytes as sent go upstream.
-fn graphql_body(head: &RequestHead, conn: &mut Conn) -> io::Result<GraphqlBody> {
+/// The bytes as sent go upstream, but for an injected call under the read
+/// fence (`mark`): its marked copy, the operation still read from the
+/// document as sent (the markers would read as a mutation's fields).
+fn graphql_body(head: &RequestHead, conn: &mut Conn, mark: bool) -> io::Result<GraphqlBody> {
     let too_large = || Refusal::new(413, "refused", format!("a GraphQL body over {} bytes", graphql::MAX_BODY));
     if matches!(head.framing, Framing::Length(n) if n > graphql::MAX_BODY) {
         return Ok(Err((too_large(), true)));
@@ -1293,9 +1365,16 @@ fn graphql_body(head: &RequestHead, conn: &mut Conn) -> io::Result<GraphqlBody> 
         return Ok(Err((too_large(), true)));
     }
     let close = !head.keep_alive();
-    let read = graphql::decode(&body, head::header(&head.headers, "content-encoding")).and_then(|d| graphql::parse(&d));
+    let read = graphql::decode(&body, head::header(&head.headers, "content-encoding")).and_then(|d| {
+        let op = graphql::parse(&d)?;
+        let marked = match mark {
+            true => graphql::mark_body(&d).map(|(body, introspection)| Some(MarkedBody { body, introspection }))?,
+            false => None,
+        };
+        Ok((op, marked))
+    });
     match read {
-        Ok(op) => Ok(Ok((body, op))),
+        Ok((op, marked)) => Ok(Ok((body, op, marked))),
         Err(bad) => Ok(Err((Refusal::new(bad.status, "refused", bad.why), close))),
     }
 }
@@ -1405,6 +1484,8 @@ pub(super) struct Respond<'a> {
     lfs: Option<LfsRewrite<'a>>,
     /// An `orgs.lists` route's 2xx: cut to the fence's orgs.
     orgs: Option<OrgFilter<'a>>,
+    /// A GraphQL answer under the read fence: pruned.
+    read_fence: Option<ReadFence<'a>>,
     max_rewrite: usize,
 }
 
@@ -1422,12 +1503,31 @@ struct OrgFilter<'a> {
 
 impl OrgFilter<'_> {
     fn refuse(&self, r: &Refusal, w: &mut dyn Write, line: &mut Line, keep: bool) -> io::Result<bool> {
-        line.verdict = r.verdict.to_string();
-        line.reason = Some(r.reason.clone());
-        line.status = r.status;
-        w.write_all(&r.response(self.shape, !keep))?;
-        Ok(keep)
+        refuse_answer(r, self.shape, w, line, keep)
     }
+}
+
+/// The read fence's prune of a GraphQL answer ([`github::prune`]), and the
+/// refusals answered instead of one too large to read or not a JSON
+/// object: passed whole, it could hold any repo the credential reaches.
+struct ReadFence<'a> {
+    ids: &'a BTreeSet<u64>,
+    introspection: &'a BTreeSet<String>,
+    /// A 2xx: refused unless it's a JSON object. Any other status is pruned
+    /// too, as it may still carry `data`, but one that isn't JSON (an error
+    /// page) passes as sent.
+    strict: bool,
+    shape: Option<&'a Shape>,
+    too_large: Refusal,
+    unreadable: Refusal,
+}
+
+fn refuse_answer(r: &Refusal, shape: Option<&Shape>, w: &mut dyn Write, line: &mut Line, keep: bool) -> io::Result<bool> {
+    line.verdict = r.verdict.to_string();
+    line.reason = Some(r.reason.clone());
+    line.status = r.status;
+    w.write_all(&r.response(shape, !keep))?;
+    Ok(keep)
 }
 
 impl Respond<'static> {
@@ -1442,6 +1542,7 @@ impl Respond<'static> {
             fields: None,
             lfs: None,
             orgs: None,
+            read_fence: None,
             max_rewrite: rewrite::MAX_REWRITE,
         }
     }
@@ -1488,12 +1589,18 @@ impl Respond<'_> {
 
         let mut body = resp.body;
         let mut prefix = Vec::new();
-        if (self.fields.is_some() || self.lfs.is_some() || self.orgs.is_some()) && resp.length != Length::Empty {
+        let rewrites = self.fields.is_some() || self.lfs.is_some() || self.orgs.is_some() || self.read_fence.is_some();
+        if rewrites && resp.length != Length::Empty {
             (&mut body).take(self.max_rewrite as u64 + 1).read_to_end(&mut prefix)?;
             if let Some(o) = &self.orgs
                 && prefix.len() > self.max_rewrite
             {
                 return o.refuse(&o.too_large, w, line, keep);
+            }
+            if let Some(f) = &self.read_fence
+                && prefix.len() > self.max_rewrite
+            {
+                return refuse_answer(&f.too_large, f.shape, w, line, keep);
             }
             if prefix.len() <= self.max_rewrite {
                 // Before masking: the stored header is what goes upstream.
@@ -1509,6 +1616,19 @@ impl Respond<'_> {
                         Some(kept) => out = kept,
                         None => return o.refuse(&o.not_a_list, w, line, keep),
                     }
+                }
+                let pruned = self.read_fence.as_ref().map(|f| (f, github::prune::prune(&out, f.ids, f.introspection)));
+                match pruned {
+                    Some((f, Err(_))) if f.strict => return refuse_answer(&f.unreadable, f.shape, w, line, keep),
+                    Some((_, Ok(p))) => {
+                        out = p.body;
+                        if p.pruned > 0 {
+                            headers.push(Header { name: FENCE_HEADER.into(), value: b"pruned".to_vec() });
+                            let objects = if p.pruned == 1 { "object" } else { "objects" };
+                            line.reason = Some(format!("pruned {} {objects} outside the repo fence", p.pruned));
+                        }
+                    }
+                    _ => {}
                 }
                 let out = match self.fields {
                     Some(fields) => rewrite::json_fields(&out, fields, self.listeners).unwrap_or(out),

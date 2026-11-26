@@ -867,8 +867,13 @@ fn graphql_queries_are_repo_less_reads() {
     let state = fenced_state();
     let viewer = serde_json::json!({ "query": "query { viewer { login } }" });
     let o = gql(&state, &gql_src(None), viewer.clone());
-    injected(&o);
+    assert_eq!(injected(&o).read_fence, Some([42].into()), "the fence's pinned ids, for the prune");
     assert_eq!((o.context.scope.as_deref(), o.context.outside.as_deref()), (Some("api.read"), None));
+    let mut open = crate::credentials::home::tests::github();
+    open.pinned.fence.clear();
+    let mut osrc = gql_src(None);
+    osrc.src.home.get_mut("github-work").unwrap().approved[0].claim = open.canonical();
+    assert_eq!(injected(&gql(&state, &osrc, viewer.clone())).read_fence, None, "no repo fence, no read fence");
     let ask = gql_src(Some(Access { ask: vec!["api.read".into()], ..Access::default() }));
     refused(&gql(&state, &ask, viewer.clone()), "scope `api.read` is in `access.github.ask`, but `POST /graphql` names no repo, so it's never asked");
 
@@ -1008,7 +1013,7 @@ fn graphql_ids_without_a_lookup_match_pins_only() {
     let mut state = fenced_state();
     state.github_ids.insert("o/r".into(), crate::state::GithubPin { id: 42, node_id: "R_42".into(), pinned_at: 1 });
     let pr = |id: &str| serde_json::json!({ "query": format!("mutation {{ createPullRequest(input: {{repositoryId: \"{id}\"}}) {{ x }} }}") });
-    injected(&gql(&state, &fenced_src(None), pr("R_42")));
+    assert_eq!(injected(&gql(&state, &fenced_src(None), pr("R_42"))).read_fence, Some([42].into()));
     refused(&gql(&state, &fenced_src(None), pr("R_7")), "doesn't resolve to a repository");
 }
 

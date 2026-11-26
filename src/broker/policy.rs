@@ -31,7 +31,9 @@
 //!    instead ([`graphql_scopes`]): a query's `graphql query` route,
 //!    repo-less, or each top-level mutation field's `graphql mutation
 //!    <name>`, every `fence` input it holds placed inside the fence or the
-//!    call refused (a write);
+//!    call refused (a write); a fenced claim's call to `api.github.com`
+//!    carries the fence's pinned ids for the read fence
+//!    ([`Injection::read_fence`]);
 //! 9. the repo fence, for a fenced claim ([`Pinned::fenced`]): a route
 //!    whose `fence` names an input but `{repo}` and a `/repositories/{id}`
 //!    route's `{id}` (a body field) can't be placed yet and is refused; a
@@ -230,6 +232,11 @@ pub struct Injection {
     pub path: Option<String>,
     /// An `orgs.lists` route's: its answer keeps only the fence's orgs.
     pub orgs: Option<OrgList>,
+    /// A fenced claim's GraphQL call to [`github::API`]: the repository ids
+    /// the fence's entries are pinned to. The call goes upstream marked
+    /// and its answer is pruned against them ([`github::prune`]); never
+    /// sent unmarked.
+    pub read_fence: Option<std::collections::BTreeSet<u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -426,13 +433,16 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     let call_route = format!("{} {}", head.method, route::path_only(path));
     let mut renamed = None;
     let mut org_list = None;
+    let mut read_fence = None;
     let mut presence_needs = Vec::new();
     let needed = if approved.graphql() && route::graphql(&head.method, path) {
         let Some(op) = call.graphql else {
             return Err(internal("a GraphQL request reached policy with its document unread"));
         };
         let mut fence = approved.fenced().then(|| fence_for(inst, &access, state, sources, &approved, name));
-        graphql_scopes(&approved, op, fence.as_mut(), kind, cx, &mut presence_needs)?
+        let needed = graphql_scopes(&approved, op, fence.as_mut(), kind, cx, &mut presence_needs)?;
+        read_fence = fence.filter(|_| upstream == github::API).map(|mut f| f.pinned_ids());
+        needed
     } else {
         if call.body.is_none() && presence::reads_body(&approved, &head.method, path) {
             return Err(internal("a presence call reached policy with its body unread"));
@@ -629,6 +639,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         expires_at: entry.expires(),
         path: renamed,
         orgs: org_list,
+        read_fence,
     })))
 }
 
@@ -790,7 +801,7 @@ fn place_input(
             };
             match fence.place_name(&repo) {
                 Place::In { current: None } => Ok(repo),
-                // The body goes upstream as sent, so the old name can't be
+                // The inputs go upstream as sent, so the old name can't be
                 // swapped for the current one as a REST path is.
                 Place::In { current: Some(c) } => {
                     Err(Refusal::refused(format!("{at} names `{repo}`, which is `{c}` now: name it by its current name")))

@@ -134,8 +134,13 @@ Outside it a read goes upstream with the phantom stripped, marked
 `devsandbox-fence: outside`, an upstream `401` turned into a `403` naming
 `access.<kind>.repos`; a write, a git push included, is refused at
 `info/refs`. Entries stand for the repositories they were pinned to
-([Ids](#ids)), so `/repositories/{id}` routes are placed too. The rules:
-[broker](broker.md#the-repo-fence).
+([Ids](#ids)), so `/repositories/{id}` routes are placed too. A GraphQL
+call to `api.github.com` goes with the credential and its answer is
+pruned instead: every object of a private or internal repository whose id
+no entry is pinned to, and every object it owns, is `null`, marked
+`devsandbox-fence: pruned` (the read fence: [broker](broker.md#graphql)).
+REST's repo-less reads (`/search/*`, `/notifications`, received events)
+aren't filtered. The rules: [broker](broker.md#the-repo-fence).
 
 ## Ids
 
@@ -189,6 +194,9 @@ among its upstreams, the lookup with the call's credential
   GitHub's `node(id:)` (`fetch_node`: a repository, or the `repository`
   of a `RepositoryNode`, `Ref`, `Release`, `Milestone`, `Label` or
   `Commit`) and placed by that repository's id.
+- The read fence's ids (`Fence::pinned_ids`): every entry's pin,
+  resolved as above; an entry that can't be pinned adds none, so its
+  repository's private objects are pruned too.
 
 `Live` is the lookup `serve` runs: answers cached in the daemon's
 memory per (credential, name | id | node id), since what a credential
