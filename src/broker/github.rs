@@ -518,5 +518,7 @@ impl Transport for Https<'_> {
     }
 }
 
+pub mod schema;
+
 #[cfg(test)]
 pub(crate) mod tests;

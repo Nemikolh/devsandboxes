@@ -16,8 +16,9 @@ Code and data: the claim in `github.com/devsandboxes/features`'
 and claim, a no-op `install.sh`; keep them in step by hand),
 `tests/fixtures/gh/routes.json`, `tests/fixtures/gh/schema-extract.json`,
 `scripts/gh-schema-extract.py`, `src/broker/gh_claim.rs` (test-only),
-`src/commands/run/mod.rs` (`gh_e2e_child`, `fake_github_api`,
-`GH_VERSION`).
+`scripts/gh-type-graph.py`, `src/broker/github/type-graph.json`,
+`src/broker/github/schema.rs`, `src/commands/run/mod.rs`
+(`gh_e2e_child`, `fake_github_api`, `GH_VERSION`).
 
 ## The claim
 
@@ -126,7 +127,9 @@ take its source, re-run that extraction (a `grep`/script over
 `safeurl.JoinPath(` and `(input`), diff against the table, place each new
 call in the claim or under `outside` with a reason, bump `gh` here and
 `GH_VERSION` with the release's checksums (`gh_<version>_checksums.txt`)
-in `src/commands/run/mod.rs`.
+in `src/commands/run/mod.rs`, and regenerate the type graph from
+GitHub's current schema (*The type graph*), classifying any object type
+the tests report.
 
 ## The schema walk
 
@@ -149,6 +152,69 @@ an input typed `ID`, named `…RepositoryId`, `ownerId` or
 metadata aside), on an input object holding both `owner` and `name` (no
 `fence` input can place that pair), and on a `fence` input the schema
 doesn't have or that isn't an `ID` or `String`.
+
+## The type graph
+
+`src/broker/github/type-graph.json` is GitHub's public schema (the same
+SDL, CC BY 4.0) reduced by `scripts/gh-type-graph.py` to the output
+types: every object, interface and union reachable from `Query` and
+`Mutation` (through field types, implementors and union members, plus the
+interfaces and unions a reached object belongs to, as fragments may name
+them), each object's and interface's fields with their named return type
+(arguments, lists and non-null dropped), each abstract type's possible
+object types, the fields returning a list of composites (`lists`) and the
+fields taking a required argument (`required`). Regenerate it with:
+
+```sh
+curl -fsSLO https://docs.github.com/public/fpt/schema.docs.graphql
+scripts/gh-type-graph.py schema.docs.graphql > src/broker/github/type-graph.json
+```
+
+`src/broker/github/schema.rs` embeds it (`include_str!`, parsed once)
+and answers `field_type`, `possible`, `is_abstract`, `is_composite`,
+`is_list` and `takes_required_argument`. A field whose type isn't in the
+graph is a leaf. `__typename` is a leaf of every composite type;
+`Query.__schema` and `Query.__type` return `__Schema` and `__Type`, which
+aren't composite: an introspection subtree is GitHub's public schema,
+not repository data.
+
+`class_of` places each object type against the repo fence:
+
+- `Class::Repository`: `Repository` itself, kept when in the fence or
+  public.
+- `Class::Owned(path)`: owned by the object at the end of a chain of
+  fields, kept iff that owner is (owners recurse). Derived for every type
+  whose argument-less `repository` field is a `Repository`
+  (`repository(name:)` on `Query`, `User` and `Organization` is a lookup,
+  not ownership); by hand in `OWNED` otherwise (`ReleaseAsset` →
+  `release`, `ClosedEvent` → `closable`, `RepositoryInvitation` →
+  `repository`, a `RepositoryInfo`). Timeline events are owned by their
+  subject, since `node(id:)` fetches one alone.
+- `Class::Free`: holds nothing of a repository by itself; its child
+  objects are placed on their own. Derived for connections, edges,
+  mutation payloads and `PageInfo`; by hand in `FREE` (profiles,
+  GitHub-wide data such as licenses and the advisory database, the
+  roots) and in `CONTAINED`: types holding a repository's data that
+  name no owner (check annotations, blame ranges, signatures, ruleset
+  parameters), free because every path to them goes through an object
+  placed otherwise.
+- `Class::Denied`: always pruned. `DENIED` lists private content in no
+  repository (gists, draft issues, projects, saved replies, star lists,
+  org and enterprise administration, org audit-log entries without a
+  `repository`, identities, sponsorship finances) and repository data
+  with no field path to its repository (`DeployKey`, `Environment`,
+  `Workflow`, `UserContentEdit`, rulesets, events like
+  `CommentDeletedEvent`).
+
+The tests in `src/broker/github/schema/tests.rs` fail on a reachable
+object type classified zero or several times (derived and hand tables
+may not overlap), on a hand entry the graph doesn't have, on an `Owned`
+path that doesn't resolve field by field (a composite, not a list, no
+required argument) to an object classed `Repository` or `Owned`, or to
+an interface or union whose possible types all are (`Denied` ones
+aside), on a cycle among owners, on a `CONTAINED` type that is a `Node`
+or that `Query` or `Mutation` reach through `Free` types only, and on a
+field of `NODE_QUERY` (`src/broker/github.rs`) the graph doesn't hold.
 
 ## End to end
 
