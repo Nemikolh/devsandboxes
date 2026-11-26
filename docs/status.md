@@ -17,6 +17,10 @@ limitation means editing this file in the same commit.
   (phase 1: feature-declared, `endpoint.open`, `devsandbox endpoint`,
   wake on open). Next: endpoints over the fleet, then agent-to-agent
   reads. → [plan](plans/active/background-agents.md)
+- **instances** (caches): `caches` per instance by default, sharing an
+  explicit `scope = "global"` with a warning, so one sandbox can't plant
+  code in the others' package caches.
+  → [plan](plans/active/per-instance-caches.md)
 
 ## Planned
 
