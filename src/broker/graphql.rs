@@ -13,6 +13,11 @@
 //! whatever their type condition (an over-read only denies more); aliases
 //! only rename a response key, so a field is mapped by its name.
 //!
+//! The parse also keeps what [`mark`] needs to rewrite the document in
+//! place: each token's byte offset, each fragment's and inline fragment's
+//! type condition, each field's alias and each selection set's closing
+//! `}` offset.
+//!
 //! Hand-written rather than a parser crate: the executable subset is small,
 //! and a reader that refuses what it doesn't need to understand (`\u{…}`
 //! escapes, a block string where an input is read) is the point.
@@ -220,14 +225,17 @@ enum Tok {
     Block,
 }
 
-fn lex(src: &str) -> Result<Vec<Tok>, String> {
+/// The tokens of `src`, each with the byte offset it starts at.
+fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
     let b = src.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
+    let mut offs = Vec::new();
     let name_start = |c: u8| c == b'_' || c.is_ascii_alphabetic();
     let name_part = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
     while i < b.len() {
         let c = b[i];
+        let start = i;
         match c {
             b' ' | b'\t' | b'\n' | b'\r' | b',' => i += 1,
             0xEF if b[i..].starts_with(&[0xEF, 0xBB, 0xBF]) => i += 3,
@@ -318,8 +326,11 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             }
             _ => return Err(format!("an unexpected character at byte {i}")),
         }
+        if offs.len() < out.len() {
+            offs.push(start);
+        }
     }
-    Ok(out)
+    Ok((out, offs))
 }
 
 /// A string's value from just past its opening quote, and where it ends.
@@ -395,18 +406,29 @@ struct OpDef {
     name: Option<String>,
     vars: BTreeMap<String, Option<Value>>,
     selection: Vec<Selection>,
+    /// The byte offset of the selection set's closing `}`.
+    close: usize,
 }
 
 #[derive(Debug)]
 struct Fragment {
+    on: String,
     selection: Vec<Selection>,
+    close: usize,
 }
 
 #[derive(Debug)]
 enum Selection {
-    Field { name: String, args: Vec<(String, Value)>, selection: Vec<Selection> },
+    Field {
+        alias: Option<String>,
+        name: String,
+        args: Vec<(String, Value)>,
+        selection: Vec<Selection>,
+        /// `None` without a selection set.
+        close: Option<usize>,
+    },
     Spread(String),
-    Inline(Vec<Selection>),
+    Inline { on: Option<String>, selection: Vec<Selection>, close: usize },
 }
 
 #[derive(Debug, Default)]
@@ -417,6 +439,7 @@ struct Document {
 
 struct Parser {
     toks: Vec<Tok>,
+    offs: Vec<usize>,
     at: usize,
     depth: usize,
 }
@@ -468,8 +491,8 @@ impl Parser {
         let mut doc = Document::default();
         while self.peek().is_some() {
             if self.is(b'{') {
-                let selection = self.selection_set()?;
-                doc.ops.push(OpDef { kind: Kind::Query, name: None, vars: BTreeMap::new(), selection });
+                let (selection, close) = self.selection_set()?;
+                doc.ops.push(OpDef { kind: Kind::Query, name: None, vars: BTreeMap::new(), selection, close });
                 continue;
             }
             let word = self.name()?;
@@ -486,10 +509,10 @@ impl Parser {
                         return Err("a fragment without its type condition".into());
                     }
                     self.at += 1;
-                    self.name()?;
+                    let on = self.name()?;
                     self.directives()?;
-                    let selection = self.selection_set()?;
-                    if doc.fragments.insert(name.clone(), Fragment { selection }).is_some() {
+                    let (selection, close) = self.selection_set()?;
+                    if doc.fragments.insert(name.clone(), Fragment { on, selection, close }).is_some() {
                         return Err(format!("fragment `{name}` defined twice"));
                     }
                     continue;
@@ -505,8 +528,8 @@ impl Parser {
                 false => BTreeMap::new(),
             };
             self.directives()?;
-            let selection = self.selection_set()?;
-            doc.ops.push(OpDef { kind, name, vars, selection });
+            let (selection, close) = self.selection_set()?;
+            doc.ops.push(OpDef { kind, name, vars, selection, close });
         }
         if doc.ops.is_empty() {
             return Err("no operation".into());
@@ -585,16 +608,18 @@ impl Parser {
         }
     }
 
-    fn selection_set(&mut self) -> Parsed<Vec<Selection>> {
+    /// The selections and the byte offset of the closing `}`.
+    fn selection_set(&mut self) -> Parsed<(Vec<Selection>, usize)> {
         self.deeper()?;
         self.expect(b'{')?;
         let mut out = Vec::new();
         loop {
             out.push(self.selection()?);
             if self.is(b'}') {
+                let close = self.offs[self.at];
                 self.at += 1;
                 self.depth -= 1;
-                return Ok(out);
+                return Ok((out, close));
             }
         }
     }
@@ -602,32 +627,35 @@ impl Parser {
     fn selection(&mut self) -> Parsed<Selection> {
         if self.peek() == Some(&Tok::Spread) {
             self.at += 1;
+            let mut on = None;
             if self.is_name("on") {
                 self.at += 1;
-                self.name()?;
+                on = Some(self.name()?);
             } else if let Some(Tok::Name(_)) = self.peek() {
                 let name = self.name()?;
                 self.directives()?;
                 return Ok(Selection::Spread(name));
             }
             self.directives()?;
-            return Ok(Selection::Inline(self.selection_set()?));
+            let (selection, close) = self.selection_set()?;
+            return Ok(Selection::Inline { on, selection, close });
         }
         let mut name = self.name()?;
+        let mut alias = None;
         if self.is(b':') {
             self.at += 1;
-            name = self.name()?;
+            alias = Some(std::mem::replace(&mut name, self.name()?));
         }
         let args = match self.is(b'(') {
             true => self.arguments()?,
             false => Vec::new(),
         };
         self.directives()?;
-        let selection = match self.is(b'{') {
-            true => self.selection_set()?,
-            false => Vec::new(),
+        let (selection, close) = match self.is(b'{') {
+            true => self.selection_set().map(|(s, c)| (s, Some(c)))?,
+            false => (Vec::new(), None),
         };
-        Ok(Selection::Field { name, args, selection })
+        Ok(Selection::Field { alias, name, args, selection, close })
     }
 
     /// `konst`: a variable's default, where no variable may appear.
@@ -675,13 +703,14 @@ impl Parser {
 }
 
 fn document(src: &str) -> Parsed<Document> {
-    Parser { toks: lex(src)?, at: 0, depth: 0 }.document()
+    let (toks, offs) = lex(src)?;
+    Parser { toks, offs, at: 0, depth: 0 }.document()
 }
 
 fn spreads<'a>(sel: &'a [Selection], out: &mut Vec<&'a str>) {
     for s in sel {
         match s {
-            Selection::Field { selection, .. } | Selection::Inline(selection) => spreads(selection, out),
+            Selection::Field { selection, .. } | Selection::Inline { selection, .. } => spreads(selection, out),
             Selection::Spread(n) => out.push(n),
         }
     }
@@ -726,7 +755,7 @@ fn top_fields<'a>(doc: &'a Document, sel: &'a [Selection], out: &mut Vec<(&'a st
     for s in sel {
         match s {
             Selection::Field { name, args, .. } => out.push((name, args)),
-            Selection::Inline(inner) => top_fields(doc, inner, out),
+            Selection::Inline { selection, .. } => top_fields(doc, selection, out),
             Selection::Spread(n) => top_fields(doc, &doc.fragments[n.as_str()].selection, out),
         }
     }
@@ -849,6 +878,8 @@ pub fn json_inputs(body: &Json, path: &str) -> Result<Vec<Leaf>, String> {
     let field = Field { name: "the body".into(), args: o.iter().map(|(k, v)| (k.clone(), from_json(v))).collect() };
     inputs(&field, path)
 }
+
+pub mod mark;
 
 #[cfg(test)]
 mod tests;

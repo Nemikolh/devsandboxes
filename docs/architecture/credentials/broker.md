@@ -325,6 +325,31 @@ The bytes as sent go upstream, `Content-Encoding` and all (and are what a
 Every scope the fields need must pass step 11; the log line's `scope`
 lists them, comma-separated.
 
+`graphql::mark` rewrites a document for the GitHub read fence: from the
+same strict parse, it types each selection set (the operation's root
+`Query` or `Mutation`, each field's return type in
+`github::schema::field_type`, each fragment's or inline fragment's type
+condition) and inserts marker text before its closing `}`, every other
+byte as sent:
+
+- every selection set: `dsbx__t: __typename`;
+- a `Repository`: `dsbx__id: databaseId dsbx__vis: visibility`;
+- an object of class `Owned([f, …])` (`github::schema::class_of`):
+  `dsbx__<T>__<f>: <f> { … }` along the path, the last hop holding the
+  owner type's own markers;
+- an interface or union: `... on <X> { … }` for each possible type
+  needing more than `dsbx__t`, or one `... on <I> { dsbx__<I>__<f>: … }`
+  for those an interface `I` covers when all its possible types are
+  `Owned([f])` (`RepositoryNode`, `GitObject`).
+
+The alias names the type the marker is written for, so two markers that
+meet in one merged selection set are always the same field and type.
+`Query.__schema` and `Query.__type` subtrees aren't marked. It refuses
+(the message names what): a name or alias starting with `dsbx__`, a field
+`github::schema` doesn't have on its parent type, a type condition naming
+no object, interface or union there, a composite field without a
+selection set and a leaf with one.
+
 ### Presence
 
 A claim's `presence` route entries (`claim::Presence::Route`) mark calls

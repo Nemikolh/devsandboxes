@@ -118,9 +118,14 @@ document as sent:
 - abstract type: `... on <T> { <T's markers> }` for each possible type
   whose classification needs more than `__typename`.
 
-An alias is `dsbx__` + the field name, so two markers merged into one
-selection set are the same field with the same subselection, which
-GraphQL accepts. A document naming anything `dsbx__…` is refused. So
+An owner marker's alias is `dsbx__<T>__<f>`, `T` the type (object or
+interface) the marker is written for: GraphQL refuses two fields of one
+response name whose types differ, nullability included
+(`Issue.repository: Repository!` against a nullable `repository`
+elsewhere), so only the same type's same marker may merge, and it's
+identical. (Corrected during step 2: `dsbx__<f>` alone would collide.)
+`dsbx__t`, `dsbx__id` and `dsbx__vis` are the same field and type
+wherever they appear. A document naming anything `dsbx__…` is refused. So
 is a field the graph doesn't have on its parent type (decision 5). The
 rewritten document is what goes upstream: the body is sent decoded,
 without its `Content-Encoding`, its length recomputed.
@@ -133,9 +138,9 @@ object with `dsbx__t`:
 - `Denied`, or an unclassified type: `null`;
 - `Repository`: kept when `dsbx__id` is an entry's pinned id or
   `dsbx__vis` is `PUBLIC`, else `null`;
-- `Owned`: kept when the owner object at the marker path is kept (owner
-  first, so a nested owner is decided by the same rule); a missing or
-  `null` owner prunes;
+- `Owned`: kept when every owner object its markers hold is kept (owner
+  first, so a nested owner is decided by the same rule); no owner marker,
+  or a `null` owner, prunes;
 - `Free`: kept.
 
 Then every `dsbx__…` key goes, kept objects included. The fence's pinned

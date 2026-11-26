@@ -14,7 +14,8 @@
 //! [`CONTAINED`], [`DENIED`]). The tests hold every reachable object type
 //! to exactly one class.
 
-// Read only by its tests until the GraphQL read fence uses it.
+// Read only by its tests and `graphql::mark` until the GraphQL read fence
+// is wired.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -94,6 +95,11 @@ pub fn possible(ty: &str) -> &'static [String] {
         Some(i) => &i.possible,
         None => g.unions.get(ty).map_or(&[], Vec::as_slice),
     }
+}
+
+/// Every interface of the graph, sorted.
+pub fn interfaces() -> impl Iterator<Item = &'static str> {
+    graph().interfaces.keys().map(String::as_str)
 }
 
 pub fn is_object(ty: &str) -> bool {
