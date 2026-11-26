@@ -15,6 +15,12 @@
 //! reads the blob; when that fetch kept nothing it fetches for itself,
 //! without keeping.
 //!
+//! A tarball miss for an instance another fleet member placed here asks
+//! that member first ([`Peer`]), under the URL's lead: a blob it keeps is
+//! pulled into the store as an upstream one is, the request answered from
+//! it. A peer that lacks it, fails or takes longer than the cache's
+//! [`PEER_WAIT`] leaves the miss to upstream.
+//!
 //! Without a store (it can't be opened) [`pass_through`] answers every
 //! request as one that isn't kept.
 
@@ -27,7 +33,8 @@ mod tests;
 use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -38,6 +45,27 @@ use super::refusal::Refusal;
 use super::serve::{Respond, upstream_headers};
 use super::upstream::{self, Body, Length, Request, Response, Upstream};
 use store::{Entry, Hit, Store};
+
+/// How long a miss waits on its [`Peer`] before going upstream: a peer
+/// fill is a shortcut, never a stall.
+pub const PEER_WAIT: Duration = Duration::from_secs(3);
+
+/// A peer-filled entry's `Content-Type`: a pull carries none, and the
+/// registries answer tarballs with it.
+pub const PEER_CONTENT_TYPE: &str = "application/octet-stream";
+
+/// Where a miss is filled from before upstream: the fleet member that
+/// placed the caller's instance here.
+pub trait Peer: Send + Sync {
+    /// The blob kept there under URL key `key` ([`store::url_key`]), at
+    /// most `limit` bytes, pulled into `dest` with its sha256 checked; its
+    /// size.
+    fn pull(&self, key: &str, limit: u64, dest: &Path) -> anyhow::Result<u64>;
+}
+
+/// The [`Peer`] a caller's instance record is filled from; `None` for an
+/// instance no other member placed.
+pub type Peers = Arc<dyn Fn(&crate::state::Instance) -> Option<Arc<dyn Peer>> + Send + Sync>;
 
 /// The upstream call: the broker's [`Upstream`], or a test's registry.
 pub trait Fetch: Sync {
@@ -56,6 +84,9 @@ pub enum Served {
     Hit,
     /// Fetched and kept.
     Stored,
+    /// Pulled from the placing member ([`Peer`]) and kept, no upstream
+    /// call.
+    Peer,
     /// A tarball request fetched and not kept: not a whole `200`, larger
     /// than the cap, a failed fetch, or one that waited on a fetch that
     /// kept nothing.
@@ -70,6 +101,7 @@ impl Served {
         match self {
             Served::Hit => "hit",
             Served::Stored => "stored",
+            Served::Peer => "peer",
             Served::Missed => "missed",
             Served::Passed => "passed",
         }
@@ -93,30 +125,35 @@ pub struct Exchange {
 pub struct Cache {
     store: Store,
     flights: Flights,
+    /// [`PEER_WAIT`] outside tests.
+    peer_wait: Duration,
 }
 
 impl Cache {
     /// The store at `dir`, capped at `max` bytes ([`Store::open`]).
     pub fn open(dir: &Path, max: u64) -> io::Result<Cache> {
-        Ok(Cache { store: Store::open(dir, max)?, flights: Flights::default() })
+        Ok(Cache { store: Store::open(dir, max)?, flights: Flights::default(), peer_wait: PEER_WAIT })
     }
 
     /// Every request on `conn` for `host`, until either side closes or one
-    /// leaves the connection unusable; each one answered is `log`ged.
+    /// leaves the connection unusable; each one answered is `log`ged. A
+    /// tarball miss asks `peer` first.
     pub fn serve<S: Read + Write>(
         &self,
         fetch: &dyn Fetch,
+        peer: Option<&Arc<dyn Peer>>,
         host: &str,
         conn: &mut BufReader<S>,
         log: &mut dyn FnMut(&Exchange),
     ) {
-        serve_each(conn, log, |head, conn| self.request(fetch, host, head, conn));
+        serve_each(conn, log, |head, conn| self.request(fetch, peer, host, head, conn));
     }
 
     /// One request, its head read from `conn` (which sits at its body).
     pub fn request<S: Read + Write>(
         &self,
         fetch: &dyn Fetch,
+        peer: Option<&Arc<dyn Peer>>,
         host: &str,
         head: &RequestHead,
         conn: &mut BufReader<S>,
@@ -132,7 +169,7 @@ impl Cache {
             keep: false,
         };
         let answered = match keepable(host, head) {
-            true => self.tarball(fetch, &url, head, conn.get_mut(), &mut x),
+            true => self.tarball(fetch, peer, &url, head, conn.get_mut(), &mut x),
             false => pass(fetch, &url, head, conn, &mut x),
         };
         match answered {
@@ -145,7 +182,15 @@ impl Cache {
         x
     }
 
-    fn tarball(&self, fetch: &dyn Fetch, url: &str, head: &RequestHead, w: &mut dyn Write, x: &mut Exchange) -> io::Result<bool> {
+    fn tarball(
+        &self,
+        fetch: &dyn Fetch,
+        peer: Option<&Arc<dyn Peer>>,
+        url: &str,
+        head: &RequestHead,
+        w: &mut dyn Write,
+        x: &mut Exchange,
+    ) -> io::Result<bool> {
         let keep = head.keep_alive();
         if let Some(hit) = self.store.lookup(url) {
             return answer_hit(hit, head, keep, w, x);
@@ -164,7 +209,64 @@ impl Cache {
         if let Some(hit) = self.store.lookup(url) {
             return answer_hit(hit, head, keep, w, x);
         }
+        if let Some(peer) = peer
+            && self.peer_fill(peer, url).is_ok()
+            && let Some(hit) = self.store.lookup(url)
+        {
+            let answered = answer_hit(hit, head, keep, w, x);
+            x.served = Served::Peer;
+            return answered;
+        }
         self.fetch(fetch, url, head, keep, w, Some(&lead), x)
+    }
+
+    /// `url`'s blob pulled from `peer` and committed, within `peer_wait`;
+    /// why not. The pull runs on a thread of its own: one given up on
+    /// removes what it pulled, so a late blob never lands.
+    fn peer_fill(&self, peer: &Arc<dyn Peer>, url: &str) -> Result<(), String> {
+        let (tmp, file) = self.store.temp().map_err(|e| e.to_string())?;
+        drop(file);
+        let (tx, rx) = mpsc::channel();
+        let slot = Arc::new(Mutex::new(Some(tx)));
+        let (peer, key, dest, max, theirs) = (Arc::clone(peer), store::url_key(url), tmp.clone(), self.store.max(), Arc::clone(&slot));
+        let spawned = std::thread::Builder::new().name("packages-peer".into()).spawn(move || {
+            let got = peer.pull(&key, max, &dest).map_err(|e| format!("{e:#}"));
+            // Taken and sent under the lock, so a waiter that took the
+            // sender first knows nothing will be sent.
+            let mut slot = theirs.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.take() {
+                Some(tx) => {
+                    let _ = tx.send(got);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&dest);
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        let got = match rx.recv_timeout(self.peer_wait) {
+            Ok(got) => got,
+            Err(_) => match slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                Some(_) => return Err(format!("no blob from the peer within {}s", self.peer_wait.as_secs_f32())),
+                // The pull ended meanwhile: its answer is in.
+                None => rx.try_recv().unwrap_or_else(|_| Err("the peer's pull ended without an answer".into())),
+            },
+        };
+        let committed = got.and_then(|size| {
+            let (n, sha256) = hash_file(&tmp).map_err(|e| e.to_string())?;
+            if n != size {
+                return Err(format!("pulled {size} bytes, {n} landed"));
+            }
+            let entry = Entry { url: url.to_string(), sha256, size, content_type: Some(PEER_CONTENT_TYPE.into()) };
+            self.store.commit(&tmp, &entry).map_err(|e| e.to_string())
+        });
+        if committed.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        committed
     }
 
     /// A tarball fetched upstream and answered; kept when `lead` is this
@@ -224,6 +326,23 @@ impl Cache {
             }
         }
         answered
+    }
+}
+
+/// The size and hex sha256 of the file at `path`.
+fn hash_file(path: &Path) -> io::Result<(u64, String)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok((size, hex::encode(&hash.finalize()[..]))),
+            n => {
+                hash.update(&buf[..n]);
+                size += n as u64;
+            }
+        }
     }
 }
 

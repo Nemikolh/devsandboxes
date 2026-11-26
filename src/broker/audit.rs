@@ -29,7 +29,7 @@ pub struct Line {
     pub scope: Option<String>,
     /// `allow`, `uninjected`, `outside`, `refused`, `pending`, `denied`,
     /// `leak` or `error`; a package cache request's (kind `packages`) is
-    /// `hit`, `stored`, `missed` or `passed`.
+    /// `hit`, `stored`, `peer`, `missed` or `passed`.
     pub verdict: String,
     pub reason: Option<String>,
     pub status: u16,

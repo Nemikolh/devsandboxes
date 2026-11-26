@@ -66,6 +66,8 @@
 //!   the daemon's snapshots (soft caps, locality, pins).
 //! - `placed`: the daemon's `run` verb placed: candidates, the decision,
 //!   the request forwarded to the machine.
+//! - `packages`: a worker's package cache misses filled from the member
+//!   that placed the instance (`package-blob` pulls).
 
 pub mod agent;
 pub mod agent_routes;
@@ -81,6 +83,7 @@ pub mod member;
 pub mod membership;
 pub mod membership_api;
 pub mod mesh;
+pub mod packages;
 pub mod place;
 pub mod placed;
 pub mod placements;

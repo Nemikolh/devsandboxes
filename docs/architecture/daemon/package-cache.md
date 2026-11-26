@@ -7,11 +7,13 @@ by an immutable tarball URL. The clients' own checks still apply: npm and
 pnpm check `integrity` against the lockfile, cargo checks the index
 checksum. The daemon parses no registry metadata.
 
-Code: `src/broker/packages/mod.rs` (`Cache`, `Fetch`, `Exchange`,
-`Served`, `pass_through`, `keepable`, `fillable`, `Fill`, `Flights`),
+Code: `src/broker/packages/mod.rs` (`Cache`, `Fetch`, `Peer`, `Peers`,
+`PEER_WAIT`, `Exchange`, `Served`, `pass_through`, `keepable`,
+`fillable`, `Fill`, `Flights`),
 `src/broker/packages/tarball.rs` (`is_tarball`),
-`src/broker/packages/store.rs` (`Store`, `Entry`, `url_key`,
-`LOW_WATER`), `src/daemon_config.rs` (`PackagesConfig`,
+`src/broker/packages/store.rs` (`Store`, `Entry`, `url_key`, `find`,
+`LOW_WATER`), `src/serve/fleet/packages.rs` (`serves`, `placer`,
+`peers`, `Link`, `BLOB_KIND`), `src/daemon_config.rs` (`PackagesConfig`,
 `package_store_from`), `src/key_guard.rs` (`Guard::with_package_store`),
 `src/config.rs` (`cache_hosts`, `SandboxProperties::cache_hosts`),
 `src/credentials/instance.rs` (`plan`, `Intercept::caches`),
@@ -62,7 +64,8 @@ record lists (`policy::admit_connect`), terminates its TLS with the
 member CA's leaf, and hands the plaintext to `Cache::serve`
 ([broker](../credentials/broker.md#cache-hosts)). Each request leaves an
 `access.log` line of kind `packages` whose verdict is `Served::marker`:
-`hit`, `stored`, `missed` or `passed`. A store that can't be opened
+`hit`, `stored`, `peer` (pulled from the placing member,
+[Fleet](#fleet)), `missed` or `passed`. A store that can't be opened
 leaves the connection served uncached (`pass_through`), the reason on
 each line.
 
@@ -81,6 +84,43 @@ and goes into the container. The worker daemon's bridge to the instance
 carries its broker like any of its bridges, the caller its own state key,
 so the worker's store serves it
 ([fleet](fleet.md#the-placed-instance)).
+
+### Filled from the placing member
+
+A tarball miss for a placed instance asks the member that placed it
+before going upstream. The daemon gives its broker a `packages::Peers`
+(`fleet::packages::peers`, through `serve::host::Host::start` and
+`broker::serve::Service::with_peers`): from the caller's instance record it names that
+member (`fleet::packages::placer`: the one whose fleet root,
+`<data>/fleet/<member>`, holds the record's `config_dir`, else its
+`folder`) and pulls over its link or a route (`fleet::packages::Link`,
+`route::connect`, a `TRANSFER` pull of kind `package-blob`, each read
+and write bounded by `PULL_WAIT`). An instance of the worker's own asks
+no one.
+
+`Cache::peer_fill` runs under the URL's lead (`Flights`), so concurrent
+misses pull once and the others read the blob. The pull, named by the
+URL key (`store::url_key`) and at most the store's cap, lands in a temp
+file, its size and sha256 checked against the member's header by
+`transfer::pull`; the cache hashes it again for its name and commits it
+with `Store::commit` as an upstream blob, then answers the request from
+the store (`Served::Peer`). A pull carries no `Content-Type`, so the
+entry records `application/octet-stream` (`PEER_CONTENT_TYPE`), what the
+registries answer tarballs with.
+
+The member answering no blob, a link that's down, any failed check, or
+no answer within `PEER_WAIT` (3 s, counted from the pull's start) leaves
+the miss to upstream as if no peer were asked. The pull runs on a thread
+of its own; one given up on removes what it pulled when it ends, so a
+late blob never lands.
+
+The member serves those pulls from its own store (`fleet::packages::serves`,
+from `Shared::serve_channel` for every link peer's `TRANSFER` stream):
+only a 64-hex URL key whose entry's URL hashes to it and is a cache
+host's tarball (`tarball::is_tarball`), its blob a regular file of the
+entry's size (`store::find`, which reads the files without opening a
+`Store`, and touches the entry's last use). The client's own checks
+still apply to what it's answered.
 
 ## The serving core
 

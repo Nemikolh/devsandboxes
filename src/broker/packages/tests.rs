@@ -120,10 +120,48 @@ fn get(path: &str, extra: &str) -> String {
 }
 
 fn serve(cache: &Cache, fetch: &dyn Fetch, client: Client) -> (Vec<Exchange>, String) {
+    serve_with(cache, fetch, None, client)
+}
+
+fn serve_with(cache: &Cache, fetch: &dyn Fetch, peer: Option<&Arc<dyn Peer>>, client: Client) -> (Vec<Exchange>, String) {
     let mut conn = BufReader::new(client);
     let mut log = Vec::new();
-    cache.serve(fetch, NPM, &mut conn, &mut |x| log.push(x.clone()));
+    cache.serve(fetch, peer, NPM, &mut conn, &mut |x| log.push(x.clone()));
     (log, String::from_utf8_lossy(&conn.into_inner().output).into_owned())
+}
+
+/// A placing member that keeps `body` (none: it lacks every blob) under
+/// [`TARBALL`]'s key, answering after `delay`; it counts its pulls.
+struct FakePeer {
+    pulls: AtomicUsize,
+    body: Option<&'static [u8]>,
+    delay: Duration,
+}
+
+impl FakePeer {
+    fn new(body: Option<&'static [u8]>, delay: Duration) -> Arc<FakePeer> {
+        Arc::new(FakePeer { pulls: AtomicUsize::new(0), body, delay })
+    }
+
+    fn pulls(&self) -> usize {
+        self.pulls.load(Ordering::SeqCst)
+    }
+}
+
+impl Peer for FakePeer {
+    fn pull(&self, key: &str, limit: u64, dest: &Path) -> anyhow::Result<u64> {
+        self.pulls.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.delay);
+        assert_eq!(key, store::url_key(&format!("https://{NPM}{TARBALL}")));
+        let body = self.body.ok_or_else(|| anyhow::anyhow!("pull refused: no {key} to pull here"))?;
+        anyhow::ensure!(body.len() as u64 <= limit, "over the limit");
+        std::fs::write(dest, body)?;
+        Ok(body.len() as u64)
+    }
+}
+
+fn as_peer(p: &Arc<FakePeer>) -> Arc<dyn Peer> {
+    p.clone()
 }
 
 fn blobs(d: &Path) -> usize {
@@ -313,6 +351,84 @@ fn a_waiter_on_a_failed_fetch_fetches_for_itself() {
     });
     assert_eq!(reg.calls(), 1);
     assert_eq!(blobs(&d), 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_miss_is_filled_from_the_peer_without_upstream() {
+    let d = dir("peer-hit");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let reg = Registry::new(|_| ok(b"upstream"));
+    let peer = FakePeer::new(Some(b"from the member"), Duration::ZERO);
+    let (log, out) = serve_with(&cache, &reg, Some(&as_peer(&peer)), Client::new(&get(TARBALL, "")));
+    assert_eq!((log[0].status, log[0].served), (200, Served::Peer), "{log:?}");
+    assert_eq!(Served::Peer.marker(), "peer");
+    assert!(out.ends_with("\r\n\r\nfrom the member"), "{out}");
+    assert!(out.contains("Content-Type: application/octet-stream\r\n"), "{out}");
+    // Kept as an upstream blob is: the next one is a hit, asking no one.
+    let (log, out) = serve_with(&cache, &reg, Some(&as_peer(&peer)), Client::new(&get(TARBALL, "")));
+    assert_eq!(log[0].served, Served::Hit);
+    assert!(out.ends_with("from the member"), "{out}");
+    assert_eq!((reg.calls(), peer.pulls()), (0, 1));
+    let entry = cache.store.lookup(&format!("https://{NPM}{TARBALL}")).unwrap().entry;
+    assert_eq!(entry.sha256, hex::encode(&Sha256::digest(b"from the member")[..]));
+    assert_eq!(entry.content_type.as_deref(), Some(PEER_CONTENT_TYPE));
+    // Metadata never asks the peer.
+    serve_with(&cache, &reg, Some(&as_peer(&peer)), Client::new(&get("/left-pad", "")));
+    assert_eq!((reg.calls(), peer.pulls()), (1, 1));
+    assert_eq!(temps(&d), 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_peer_that_lacks_the_blob_leaves_the_miss_to_upstream() {
+    let d = dir("peer-lacks");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let reg = Registry::new(|_| ok(b"upstream"));
+    let peer = FakePeer::new(None, Duration::ZERO);
+    let (log, out) = serve_with(&cache, &reg, Some(&as_peer(&peer)), Client::new(&get(TARBALL, "")));
+    assert_eq!((log[0].served, log[0].reason.as_deref()), (Served::Stored, None), "{log:?}");
+    assert!(out.ends_with("upstream"), "{out}");
+    assert_eq!((reg.calls(), peer.pulls(), blobs(&d), temps(&d)), (1, 1, 1, 0));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_slow_peer_is_given_up_on_and_its_late_blob_never_lands() {
+    let d = dir("peer-slow");
+    let mut cache = Cache::open(&d, 1 << 20).unwrap();
+    cache.peer_wait = Duration::from_millis(50);
+    let reg = Registry::new(|_| ok(b"upstream"));
+    let peer = FakePeer::new(Some(b"too late"), Duration::from_millis(400));
+    let started = std::time::Instant::now();
+    let (log, out) = serve_with(&cache, &reg, Some(&as_peer(&peer)), Client::new(&get(TARBALL, "")));
+    assert!(started.elapsed() < Duration::from_millis(350), "{:?}", started.elapsed());
+    assert_eq!(log[0].served, Served::Stored, "{log:?}");
+    assert!(out.ends_with("upstream"), "{out}");
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!((peer.pulls(), blobs(&d), temps(&d)), (1, 1, 0));
+    let (_, out) = serve_with(&cache, &reg, Some(&as_peer(&peer)), Client::new(&get(TARBALL, "")));
+    assert!(out.ends_with("upstream"), "{out}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn concurrent_misses_pull_from_the_peer_once() {
+    let d = dir("peer-flight");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let reg = Registry::new(|_| ok(b"upstream"));
+    let peer = FakePeer::new(Some(b"pulled once"), Duration::from_millis(300));
+    let dyn_peer = as_peer(&peer);
+    std::thread::scope(|s| {
+        let first = s.spawn(|| serve_with(&cache, &reg, Some(&dyn_peer), Client::new(&get(TARBALL, ""))));
+        std::thread::sleep(Duration::from_millis(100));
+        let second = s.spawn(|| serve_with(&cache, &reg, Some(&dyn_peer), Client::new(&get(TARBALL, ""))));
+        let (a, out_a) = first.join().unwrap();
+        let (b, out_b) = second.join().unwrap();
+        assert_eq!((a[0].served, b[0].served), (Served::Peer, Served::Hit));
+        assert!(out_a.ends_with("pulled once") && out_b.ends_with("pulled once"));
+    });
+    assert_eq!((reg.calls(), peer.pulls()), (0, 1));
     let _ = std::fs::remove_dir_all(&d);
 }
 

@@ -183,6 +183,10 @@ pub struct Options {
     /// log ([`Shared::pin_build`]). Off in tests, whose binary is the test
     /// harness.
     pub pin_builds: bool,
+    /// The package store a peer's `package-blob` pulls are served from;
+    /// `None` is the default (`daemon_config::package_store`). Tests point
+    /// it at their own dir.
+    pub packages: Option<PathBuf>,
 }
 
 /// [`Options::host_agent`].
@@ -229,6 +233,7 @@ impl Options {
             pty_exec: None,
             open_here: None,
             pin_builds: true,
+            packages: None,
         }
     }
 }
@@ -381,6 +386,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     if let Some(exec) = opts.pty_exec {
         shared.pty_exec = exec;
     }
+    shared.packages = opts.packages.clone().or_else(|| crate::daemon_config::package_store().ok());
     shared.machines = Some(machines::api::Ctx {
         registry: registry_path,
         probe,
@@ -545,6 +551,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             }
         };
         let attaches = shared.attaches.clone();
+        let peers = shared.data_dir().map(|data| fleet::packages::peers(data.to_path_buf(), dir.to_path_buf()));
         let members = links.handle();
         let opener = opens::opener(opens::Sender {
             prepare: Arc::new(move |instance: &str, id: &str, url: &str| crate::open::prepare(instance, id, url, log)),
@@ -576,6 +583,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             }),
             observers,
             asks,
+            peers,
         )
     });
     if let Some(host) = &host {
@@ -874,6 +882,8 @@ struct Shared {
     host_agent: HostAgent,
     /// [`Options::pty_exec`], resolved.
     pty_exec: fleet::pty::ExecCommand,
+    /// [`Options::packages`], resolved; `None` when there's no cache dir.
+    packages: Option<PathBuf>,
     /// This host's capacity on demand; the host poll keeps its running
     /// count.
     host_capacity: Arc<super::capacity::HostCapacity>,
@@ -958,6 +968,7 @@ impl Shared {
             local_capacity: None,
             host_agent: Arc::new(crate::devsbd::bridge::host_agent),
             pty_exec: fleet::pty::runtime_exec,
+            packages: None,
             host_capacity: Arc::new(super::capacity::HostCapacity::new(
                 engine_info(),
                 gpu_support(),
@@ -1249,7 +1260,8 @@ impl Shared {
     /// - `transfer`: one transfer into the peer's fleet root
     ///   (`fleet::code::receivers`); refused without one. With a data dir
     ///   also the bundle pulls (`fleet::mesh::serves`) and a signed copy's
-    ///   folders from the authority (`fleet::code::folders::receivers`).
+    ///   folders from the authority (`fleet::code::folders::receivers`);
+    ///   with a package store, its blobs' pulls (`fleet::packages::serves`).
     /// - `agent`: `fleet::agent::answer` with this host's agent while
     ///   `member.toml` grants it to the key the peer proved
     ///   ([`agent_for`]), else with none (its `NOT_SERVING` byte, then the
@@ -1294,11 +1306,15 @@ impl Shared {
                 let in_use: fleet::code::InUse =
                     Arc::new(move |at| crate::state::State::load_at(&state).map(|s| fleet::code::mounted(&s, at)).unwrap_or(true));
                 let data = self.data_dir().map(Path::to_path_buf);
+                let packages = self.packages.clone();
                 self.spawn_channel("serve-transfer", move || {
                     let mut receivers = fleet::code::receivers(&root, fleet::transfer::Receivers::new(log), in_use);
                     if let Some(data) = &data {
                         receivers = fleet::mesh::serves(data, receivers);
                         receivers = fleet::code::folders::receivers(data, &root, &peer.name, peer.key, receivers);
+                    }
+                    if let Some(packages) = &packages {
+                        receivers = fleet::packages::serves(packages, receivers);
                     }
                     if let Err(e) = receivers.receive(stream) {
                         log(&format!("fleet: a transfer from {} failed: {e:#}", peer.name));
@@ -4044,6 +4060,8 @@ pub(crate) mod tests {
             open_here: Some(Arc::new(|_| {})),
             // Never this test binary pinned in a test fleet's log.
             pin_builds: false,
+            // Never the user's package store.
+            packages: Some(std::env::temp_dir().join(format!("dsv-packages-{}", std::process::id()))),
         }
     }
 

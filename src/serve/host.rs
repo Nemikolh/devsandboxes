@@ -169,13 +169,15 @@ impl Host {
     /// (`opens.done`); `on_running` gets each poll's running containers (the
     /// forward registry's sync; it must not block); `observers` the watched
     /// roots the poll collects snapshots for; `asks` the permission
-    /// requests the broker's held calls wait on.
+    /// requests the broker's held calls wait on; `peers` who fills a placed
+    /// instance's package misses (`broker::packages::Peers`).
     pub fn start(
         log: fn(&str),
         sink: SinkHooks,
         on_running: OnRunning,
         observers: Observers,
         asks: Arc<crate::broker::asks::Registry>,
+        peers: Option<crate::broker::packages::Peers>,
     ) -> Host {
         let stop: Shared = Arc::default();
         let board = BridgeBoard::default();
@@ -193,7 +195,7 @@ impl Host {
             let (stop, live, changes, board) = (Arc::clone(&stop), Arc::clone(&live), Arc::clone(&changes), board.clone());
             std::thread::Builder::new()
                 .name("serve-poll".into())
-                .spawn(move || poll(&stop, &live, &changes, log, sink, on_running, &observers, board, asks))
+                .spawn(move || poll(&stop, &live, &changes, log, sink, on_running, &observers, board, asks, peers))
         };
         match spawned {
             Ok(t) => threads.push(t),
@@ -307,9 +309,13 @@ fn poll(
     observers: &Observers,
     board: BridgeBoard,
     asks: Arc<crate::broker::asks::Registry>,
+    peers: Option<crate::broker::packages::Peers>,
 ) {
     let broker: Option<Arc<dyn bridge::Broker>> = match crate::broker::serve::Service::from_host(log, Arc::clone(&asks)) {
-        Ok(service) => Some(Arc::new(service)),
+        Ok(service) => Some(Arc::new(match peers {
+            Some(peers) => service.with_peers(peers),
+            None => service,
+        })),
         Err(e) => {
             log(&format!("broker: {e:#}: no credential is brokered"));
             None
@@ -678,7 +684,7 @@ mod tests {
         let sink = SinkHooks { on_shown: None, opener: Arc::new(|_, _, _| {}), on_open_done: None, log: logged };
         let thread = {
             let stop = Arc::clone(&stop);
-            std::thread::spawn(move || poll(&stop, &live, &changes, logged, sink, on_running, &observers, BridgeBoard::default(), Arc::new(crate::broker::asks::Registry::new(std::env::temp_dir()))))
+            std::thread::spawn(move || poll(&stop, &live, &changes, logged, sink, on_running, &observers, BridgeBoard::default(), Arc::new(crate::broker::asks::Registry::new(std::env::temp_dir())), None))
         };
         // Two passes: a refresh cuts the 2 s sleep short.
         let deadline = Instant::now() + Duration::from_secs(10);

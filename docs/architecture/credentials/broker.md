@@ -516,7 +516,10 @@ connection from `daemon_config::package_store` and `[packages] max-gib`
 time, and meanwhile `packages::pass_through` answers the connection
 uncached, each line's `reason` naming why. Each request leaves one
 `access.log` line of kind `packages`, its verdict how it was served
-(`Served::marker`: `hit`, `stored`, `missed`, `passed`).
+(`Served::marker`: `hit`, `stored`, `peer`, `missed`, `passed`). A
+placed instance's misses ask the member that placed it first
+(`Service::with_peers`, the daemon's `packages::Peers`;
+[package cache](../daemon/package-cache.md#fleet)).
 
 ## Renewal
 
@@ -704,7 +707,7 @@ take it past 10 MiB (`MAX_BYTES`). Fields: `time` (RFC 3339 UTC),
 `route` (the path before injection, query dropped), `scope`, `verdict`
 (`allow`, `uninjected`, `outside`, `refused`, `pending`, `denied`,
 `leak`, `error`; for kind `packages`, a [cache host](#cache-hosts)'s
-request, `hit`, `stored`, `missed`, `passed`), `reason`, `status`, `phantom` (`own`, `other-claim`,
+request, `hit`, `stored`, `peer`, `missed`, `passed`), `reason`, `status`, `phantom` (`own`, `other-claim`,
 `foreign`), `refreshed: true` when the call renewed the token, and for a
 held call `request` (its id) and `decided` (`once`, `instance`,
 `always`, `deny`, `timeout`). An intercepted connection closed before any

@@ -59,6 +59,28 @@ pub fn url_key(url: &str) -> String {
     hex::encode(&Sha256::digest(url.as_bytes())[..])
 }
 
+/// The blob the store at `dir` keeps under URL key `key`, for a fleet
+/// peer's pull: only an entry whose URL hashes to `key` and is a cache
+/// host's tarball ([`super::tarball::is_tarball`]), its blob whole; its last
+/// use touched. Files only, no [`Store::open`] (which clears `tmp/`): it
+/// runs beside the daemon's own [`Store`].
+pub fn find(dir: &Path, key: &str) -> Option<PathBuf> {
+    let path = dir.join("index").join(key);
+    let entry: Entry = toml::from_str(&fs::read_to_string(&path).ok()?).ok()?;
+    let (host, rest) = entry.url.strip_prefix("https://")?.split_once('/')?;
+    if url_key(&entry.url) != key || !super::tarball::is_tarball(host, &format!("/{rest}")) {
+        return None;
+    }
+    let blob = dir.join("blobs").join(&entry.sha256);
+    if blob.symlink_metadata().ok().filter(|m| m.is_file())?.len() != entry.size {
+        return None;
+    }
+    if let Ok(f) = File::options().write(true).open(&path) {
+        let _ = f.set_modified(SystemTime::now());
+    }
+    Some(blob)
+}
+
 impl Store {
     /// The store at `dir`, capped at `max` bytes; its dirs created, its
     /// stray temp files removed.
@@ -228,6 +250,27 @@ mod tests {
         // A blob cut short is a miss, never served.
         fs::write(d.join("blobs").join(&entry.sha256), b"tar").unwrap();
         assert!(store.lookup("https://h/a").is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn find_serves_only_a_cache_hosts_whole_tarball_by_its_key() {
+        let d = dir("find");
+        let store = Store::open(&d, 1 << 20).unwrap();
+        let url = "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz";
+        let entry = put(&store, url, b"tarball");
+        assert_eq!(find(&d, &url_key(url)), Some(d.join("blobs").join(&entry.sha256)));
+        assert_eq!(find(&d, &url_key("https://registry.npmjs.org/other")), None, "no entry");
+        // Not a cache host's tarball, though kept.
+        put(&store, "https://h/a", b"a");
+        assert_eq!(find(&d, &url_key("https://h/a")), None);
+        // An entry under another URL's key.
+        let stray = url_key("https://registry.npmjs.org/x/-/x-1.0.0.tgz");
+        fs::copy(d.join("index").join(url_key(url)), d.join("index").join(&stray)).unwrap();
+        assert_eq!(find(&d, &stray), None);
+        // A blob cut short.
+        fs::write(d.join("blobs").join(&entry.sha256), b"tar").unwrap();
+        assert_eq!(find(&d, &url_key(url)), None);
         let _ = fs::remove_dir_all(&d);
     }
 

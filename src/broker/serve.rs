@@ -24,7 +24,8 @@
 //! to the package cache ([`super::packages`]) instead: no policy, no
 //! phantom, its `access.log` lines of kind `packages` with the verdict
 //! `packages::Served::marker`. A store that can't open passes its requests
-//! through uncached, the reason on each line.
+//! through uncached, the reason on each line. A placed instance's misses
+//! ask its placing member first, through the daemon's `packages::Peers`.
 //!
 //! An `orgs.lists` route's answer is cut to the org fence's orgs
 //! ([`rewrite::org_list`]), refused when it's past the rewrite bound or
@@ -52,7 +53,7 @@ use super::policy::{self, Action, Call, Context, Injection, Sources};
 use super::redact::Secrets;
 use super::refusal::{Refusal, reason_phrase};
 use super::upstream::{self, Body, Length, Request, Response, Upstream, UpstreamError};
-use super::packages::{self, Cache, Exchange, Fetch};
+use super::packages::{self, Cache, Exchange, Fetch, Peers};
 use super::{github, graphql, guard, intercept, lfs, orgs, presence, rewrite, route};
 use crate::config::{Access, Config};
 use crate::credentials::answers;
@@ -111,6 +112,9 @@ pub struct Service {
     /// The package cache, opened at the first cache host's connection, so a
     /// host that serves none never makes a store; a failed open is retried.
     packages: Mutex<Option<Arc<Cache>>>,
+    /// Who fills a caller's misses before upstream: the fleet's, set by the
+    /// daemon; `None` asks no one.
+    peers: Option<Peers>,
     log: fn(&str),
     notices: Mutex<Notices>,
     /// Shows a notice: its subject (the popup's title after `devsandbox: `)
@@ -190,6 +194,7 @@ impl Service {
             lfs: Mutex::new(lfs::Store::new(lfs::MAX_PER_INSTANCE)),
             ca: Mutex::default(),
             packages: Mutex::default(),
+            peers: None,
             github: Mutex::default(),
             orgs: Mutex::default(),
             log: |_| {},
@@ -215,6 +220,13 @@ impl Service {
             why
         });
         Ok(Service { log, asks, ..Service::new(State::path()?, upstream)? })
+    }
+
+    /// A placed instance's package misses asked of the peer `peers` names
+    /// for its record first.
+    pub fn with_peers(mut self, peers: Peers) -> Service {
+        self.peers = Some(peers);
+        self
     }
 
     #[cfg(test)]
@@ -358,7 +370,13 @@ impl Service {
         let mut conn = BufReader::new(wire);
         let fetch = Dial { upstream: &self.upstream, authorities: &self.authorities, private_hosts: &self.private_hosts };
         match self.packages() {
-            Ok(cache) => cache.serve(&fetch, host, &mut conn, &mut |x| self.log_exchange(caller, x, None)),
+            Ok(cache) => {
+                let peer = self.peers.as_ref().and_then(|peers| {
+                    let state = State::load_at(&self.state).ok()?;
+                    peers(state.instances.get(&caller.instance).filter(|i| i.instance_id == caller.instance_id)?)
+                });
+                cache.serve(&fetch, peer.as_ref(), host, &mut conn, &mut |x| self.log_exchange(caller, x, None))
+            }
             Err(why) => {
                 let why = format!("uncached, no package store: {why}");
                 packages::pass_through(&fetch, host, &mut conn, &mut |x| self.log_exchange(caller, x, Some(&why)))

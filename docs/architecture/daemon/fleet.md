@@ -727,7 +727,11 @@ the peer's fleet root and, with a data dir, serves `mesh-bundle` pulls
 (`code::folders::receivers`, [Config versions](#approvals-and-pushes)),
 which the authority sends for its `run` aimed at that member's copy
 (`code::folders::bring`, `TRANSFER` streams over its link or a route,
-`code::LinkTransfer`). While an end waits for the fleet's pinned build, its link's own
+`code::LinkTransfer`), and, with a package store (`Options::packages`,
+else `daemon_config::package_store`), serves `package-blob` pulls
+(`packages::serves`: a blob of its package cache by URL key, which a
+worker pulls on a placed instance's miss,
+[package cache](package-cache.md#filled-from-the-placing-member)). While an end waits for the fleet's pinned build, its link's own
 `binary` receiver takes the one transfer instead (`update::BINARY_KIND`,
 at most `BINARY_LIMIT`, 256 MiB: the pinned dev build,
 `follow::Incoming::receiver`, [Versions](#versions)).
@@ -1453,6 +1457,10 @@ warning (`commands::run::claims::brokered_here`): nothing brokers them
 on a worker. Its `caches` registries are bound all the same (the cache
 holds no credential) and served from the worker's own package cache,
 under the worker's member CA ([package cache](package-cache.md#fleet)).
+A miss there asks the placing member first (`fleet::packages::placer`
+names it from the record's config root under its fleet root), with a
+`package-blob` pull over the worker's link or a route, and goes upstream
+when that fails or takes over `packages::PEER_WAIT`.
 
 ## Member side
 

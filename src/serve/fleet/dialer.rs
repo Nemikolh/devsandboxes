@@ -905,6 +905,33 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&l_verbs);
     }
 
+    /// A worker's package miss for an instance L placed: K (`box`) pulls
+    /// the blob L keeps under the URL's key over its link to `lap`
+    /// (`fleet::packages::Link`, the worker's `packages::Peer`); a blob L
+    /// lacks is refused.
+    #[test]
+    fn a_worker_pulls_a_package_blob_from_the_placing_member() {
+        use crate::broker::packages::{Peer, store::url_key};
+        let l_store = scratch("dial-packages-store");
+        let url = "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz";
+        crate::serve::fleet::packages::tests::keep(&l_store, url, b"the tarball");
+        let store = l_store.clone();
+        let pair = Pair::new("dial-packages", Vec::new(), move |l| l.packages = Some(store));
+        pair.wait_box("box connected", connected);
+        let lap = endpoint::fleet_socket(&pair.k_dir, "lap");
+        wait_for("lap's link socket on K", Duration::from_secs(10), || lap.exists());
+        let peer = crate::serve::fleet::packages::Link { dir: pair.k_dir.clone(), member: "lap".into() };
+        let dest = pair.base.join("pulled");
+        assert_eq!(peer.pull(&url_key(url), 1 << 20, &dest).unwrap(), 11);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"the tarball");
+        let missing = pair.base.join("missing");
+        let err = format!("{:#}", peer.pull(&url_key("https://registry.npmjs.org/x/-/x-1.0.0.tgz"), 1 << 20, &missing).unwrap_err());
+        assert!(err.contains("no package"), "{err}");
+        assert!(!missing.exists());
+        pair.finish();
+        let _ = std::fs::remove_dir_all(&l_store);
+    }
+
     /// `open.deliver` from K (`box`) to L, the member a user attached to
     /// K's `web-1` from: taken while L holds an outgoing attach to it (and
     /// after it ends, within the window), the job L's opener gets naming
