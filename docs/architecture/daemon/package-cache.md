@@ -35,7 +35,9 @@ whatever the entry's scope (`config::cache_hosts`):
 
 Private and scoped registries aren't bound: they keep going direct.
 
-`run`'s `claims::wire` binds them on unix only, with or without
+`run`'s `claims::wire` binds them on unix and only when the build embeds
+the helper (`devsbd::embedded`: without it nothing would listen on the
+proxy port), with or without
 credential claims, and whether or not `brokered_here` lets claims through
 (the cache holds no credential). They go on the instance's shared proxy
 port through the same intercept path claims use

@@ -168,8 +168,12 @@ pub(super) fn wire(
         false => brokered_here(dir, instance::select(found)?)?.unwrap_or_default(),
     };
     // Not behind `brokered_here`: the cache holds no credential. Off unix
-    // there's no daemon to serve it.
-    let cache_hosts = if cfg!(unix) { props.cache_hosts() } else { Vec::new() };
+    // there's no daemon to serve it, and without the helper nothing listens
+    // on the port `HTTPS_PROXY` would name, so every install would fail.
+    let cache_hosts = match cfg!(unix) && crate::devsbd::embedded() {
+        true => props.cache_hosts(),
+        false => Vec::new(),
+    };
     if kept.is_empty() && cache_hosts.is_empty() {
         return Ok(wired);
     }
