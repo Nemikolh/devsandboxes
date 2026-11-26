@@ -37,10 +37,11 @@ export const AGENT_PROMPTS = {
     ],
   },
   caches: {
-    summary: 'Package caches shared across every sandbox.',
-    goal: 'Share package caches across my devsandbox sandboxes so new instances stop re-downloading dependencies.',
+    summary: 'Package caches that survive rebuilds.',
+    goal: 'Keep package caches in my devsandbox sandboxes so rebuilds stop re-downloading dependencies.',
     steps: [
       'Find which package managers my sandboxes use and add them to `caches`, in a template every sandbox `extends` if there is one.',
+      'Keep each cache per instance (a bare name). Ask me before adding `scope = "global"`: a shared cache lets any sandbox using it put code in the others.',
     ],
     verify: [
       'Existing instances now drift: list them with `devsandbox ps -a` and ask me before running `devsandbox rebuild` on each.',

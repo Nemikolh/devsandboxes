@@ -1,6 +1,6 @@
 ---
-title: Shared package caches
-description: New sandboxes stop downloading the same packages again.
+title: Package caches
+description: Rebuilds stop downloading the same packages again.
 order: 3
 icon: hard-drive
 tags: [caches, performance]
@@ -12,7 +12,7 @@ import AgentPromptLink from '../../components/AgentPromptLink.astro';
 
 ## The problem
 
-Each new container starts with an empty package cache, so every instance downloads the same dependencies again. Each name in `caches` is one directory in the config dir's `shared-volumes/`, mounted into every sandbox that lists it.
+Each new container starts with an empty package cache, so every rebuild downloads the same dependencies again. Each name in `caches` gives every instance its own cache directory, kept across `rebuild` and deleted on `rm`.
 
 <AgentPromptLink />
 
@@ -21,7 +21,7 @@ Each new container starts with an empty package cache, so every instance downloa
 ```toml title="devsandboxes.toml"
 [template.base]
 image = "node:22"
-caches = ["npm"]            # one npm cache for every sandbox and instance
+caches = ["npm"]            # each instance keeps its own npm cache
 
 [sandbox.web]
 extends = "base"
@@ -32,14 +32,23 @@ postCreateCommand = "npm install"
 ## Try it
 
 ```bash
-devsandbox run web                     # npm install fills shared-volumes/npm
-devsandbox run web --name fix-login    # served from the cache
+devsandbox run web          # npm install fills web's cache
+devsandbox rebuild web      # served from the cache
+```
+
+## Sharing a cache
+
+`{ name = "npm", scope = "global" }` shares one cache with every sandbox of the config dir that lists it the same way, so a new instance starts warm. Any of those sandboxes can also put code in that cache that runs in all the others, which is why `run` warns about each shared cache every time. Share one only between sandboxes you trust equally.
+
+```toml
+caches = [{ name = "npm", scope = "global" }]
 ```
 
 ## How it works
 
 - Valid names are `pnpm`, `cargo`, `npm`, `yarn`, `go` and `pip`. Each sets the tool's env vars to its mount.
-- `rm` and `gc` leave caches alone. Delete a directory in `shared-volumes/` to start that cache over.
+- An instance's caches live in `shared-volumes/caches/<instance>/`. `rm` deletes them and `gc` removes any left behind by an instance that no longer exists.
+- A shared cache is a directory in `shared-volumes/`. `rm` and `gc` leave it alone: delete it to start that cache over.
 
 ## Agent instructions
 
