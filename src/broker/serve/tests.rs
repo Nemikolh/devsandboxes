@@ -1249,7 +1249,7 @@ fn graphql_goes_upstream_marked_once_decided() {
     let tool = tool_calls(&seen);
     assert_eq!(tool.len(), 3, "{tool:?}");
     for ((head, body), sent) in tool.iter().zip([&viewer[..], &pr[..], viewer]) {
-        let (marked, _) = graphql::mark_body(sent).unwrap();
+        let marked = graphql::mark_body(sent).unwrap().body;
         assert_eq!(String::from_utf8_lossy(body), String::from_utf8_lossy(&marked), "{head}");
         assert!(String::from_utf8_lossy(body).contains("dsbx__t: __typename"));
         assert!(head.starts_with("POST /graphql HTTP/1.1\r\n") && head.contains(&format!("\r\nAuthorization: token {TOKEN}\r\n")), "{head}");
@@ -1461,7 +1461,7 @@ fn a_repo_less_list_reaches_the_tool_cut_to_the_fence() {
     let auth = format!("Authorization: token {GH}\r\n");
     let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
     let ns = |v: &Value| v.as_array().unwrap().iter().map(|i| i["n"].as_u64().unwrap()).collect::<Vec<_>>();
-    let a = c.call("GET", "/search/issues?q=is:private", &auth, b"");
+    let a = c.call("GET", "/search/issues?q=repo:o/r+is:private", &auth, b"");
     assert_eq!(a.status, 200, "{a:?}");
     assert_eq!((ns(&a.json()["items"]), &a.json()["total_count"]), (vec![1, 2], &serde_json::json!(3)));
     assert_eq!(a.header(FENCE_HEADER), Some("pruned"), "{a:?}");
@@ -1485,6 +1485,72 @@ fn a_repo_less_list_reaches_the_tool_cut_to_the_fence() {
     assert!(!lookups[0].contains("r3:"), "{}", lookups[0]);
     let log = rig.log(2);
     assert_eq!((&log[0]["reason"], &log[1]["reason"]), (&serde_json::json!("pruned 1 item outside the repo fence"), &serde_json::json!("pruned 1 item outside the repo fence")));
+}
+
+#[test]
+fn a_search_not_scoped_to_the_fence_goes_without_the_credential() {
+    let (port, seen) = upstream_server(|head, body| match path(head) {
+        p if p.starts_with("/search/code?q=needs+auth") => UNAUTHORIZED.to_vec(),
+        p if p.starts_with("/search/") => {
+            let auth = head.lines().find_map(|l| l.strip_prefix("Authorization: ")).unwrap_or("-");
+            let body = r#"{"total_count":0,"incomplete_results":false,"items":[]}"#;
+            format!("HTTP/1.1 200 OK\r\nX-Echo: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                .into_bytes()
+        }
+        _ => github_api(head, body),
+    });
+    let rig = Rig::fenced("search-outside", port);
+    covered(&rig);
+    let auth = format!("Authorization: token {GH}\r\n");
+    let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+    let a = c.call("GET", "/search/code?q=repo:x/y+the", &auth, b"");
+    assert_eq!((a.status, a.header(FENCE_HEADER)), (200, Some("outside")), "{a:?}");
+    assert_eq!(a.header("X-Echo"), Some("-"), "{a:?}");
+    let a = c.call("GET", "/search/issues?q=repo:o/r+the", &auth, b"");
+    assert_eq!((a.status, a.header(FENCE_HEADER)), (200, None), "{a:?}");
+    let tool = tool_calls(&seen);
+    let [(out, _), (scoped, _)] = &tool[..] else { panic!("{tool:?}") };
+    assert!(!out.to_ascii_lowercase().contains("authorization"), "{out}");
+    assert!(scoped.starts_with("GET /search/issues?q=repo:o/r+the "), "{scoped}");
+    assert!(scoped.contains(&format!("\r\nAuthorization: token {TOKEN}\r\n")), "a scoped one goes with it: {scoped}");
+
+    let a = c.call("GET", "/search/code?q=needs+auth", &auth, b"");
+    assert_eq!(a.status, 403, "{a:?}");
+    let why = a.json()["message"].as_str().unwrap().to_string();
+    assert!(why.contains("a search not scoped to the instance's repo fence (`repo:` qualifiers naming only its repos) goes without a credential, and `api.github.com` answered 401 to it"), "{why}");
+    assert!(!why.contains("access.github.repos"), "{why}");
+    let a = c.call("GET", "/search/code?q=a&q=b", &auth, b"");
+    assert_eq!(a.status, 400, "{a:?}");
+    assert_eq!(tool_calls(&seen).len(), 3);
+    let log = rig.log(4);
+    let verdicts: Vec<_> = log.iter().map(|l| l["verdict"].as_str().unwrap()).collect();
+    assert_eq!(verdicts, ["outside", "allow", "refused", "refused"]);
+}
+
+#[test]
+fn a_graphql_search_not_scoped_to_the_fence_is_refused_with_nothing_sent() {
+    let (port, seen) = upstream_server(github_api);
+    let rig = Rig::fenced("search-graphql", port);
+    covered(&rig);
+    let auth = format!("Authorization: token {GH}\r\n");
+    let var = |q: &str| {
+        serde_json::json!({ "query": "query($q: String!) { search(query: $q, type: ISSUE) { issueCount } }", "variables": { "q": q } })
+            .to_string()
+    };
+    let literal = |q: &str| serde_json::json!({ "query": format!("{{ search(query: {q:?}, type: ISSUE) {{ issueCount }} }}") }).to_string();
+    for body in [literal("repo:o/r x"), var("repo:o/r x")] {
+        let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+        assert_eq!(c.call("POST", "/graphql", &auth, body.as_bytes()).status, 200);
+    }
+    assert_eq!(tool_calls(&seen).len(), 2);
+    for body in [literal("secret"), var("secret"), var("repo:o/r OR is:private")] {
+        let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+        let a = c.call("POST", "/graphql", &auth, body.as_bytes());
+        assert_eq!(a.status, 403, "{a:?}");
+        let why = a.json()["message"].as_str().unwrap().to_string();
+        assert!(why.contains("isn't scoped to the instance's repo fence: a search names only its repos, by `repo:` qualifiers"), "{why}");
+    }
+    assert_eq!(tool_calls(&seen).len(), 2, "nothing of a refused call is sent");
 }
 
 /// [`github_lists`], the tool's REST answers typed by the route: a

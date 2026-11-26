@@ -35,6 +35,13 @@ pub enum List {
     ReceivedEvents,
 }
 
+impl List {
+    /// A `/search/*` route's, its `q` checked by [`super::search::scoped`].
+    pub fn is_search(self) -> bool {
+        matches!(self, List::SearchRepositories | List::SearchItems | List::SearchIssues)
+    }
+}
+
 pub const LISTS: &[(&str, List)] = &[
     ("GET /search/repositories", List::SearchRepositories),
     ("GET /search/code", List::SearchItems),

@@ -422,13 +422,26 @@ is frozen: no new work on it.
   against the claim's `tokens.accept` (only `login`'s).
   → [credentials CLI](reference/credentials-cli.md#credentialstoml);
   `credentials::tokens`
-- The read fence leaves metadata: `totalCount`, search counts (a REST
-  search's `total_count` too, its page shorter than it says),
-  contribution counts, `pageInfo` cursors and rate-limit costs count what
-  it pruned, and a private repo outside the fence shows as `null` where
+- The read fence leaves metadata: `totalCount`, contribution counts,
+  `pageInfo` cursors and rate-limit costs count what it pruned (search
+  counts only ever count the fence's repos: an unscoped search goes
+  without the credential; a REST search's page is still shorter than its
+  `total_count` when an entry's pin didn't resolve), and a private repo
+  outside the fence shows as `null` where
   GitHub would say it doesn't exist; a pruned object is `null` even in a
   non-null field.
   → [broker](architecture/credentials/broker.md#graphql); `broker::github::prune`, `broker::github::lists`
+- A search not scoped to the fence (`repo:` qualifiers naming only its
+  repos, nothing widening them) goes anonymous under a fenced github
+  claim: public results only, GitHub's 10-a-minute anonymous search
+  limit, and code search refused (GitHub requires auth for it); a GraphQL
+  `search` must be scoped, else it's refused. The scope check refuses
+  anything GitHub might tokenize differently (other whitespace, `\`,
+  stray quotes, `Repo:`), so such a query goes anonymous too. A
+  `query:` filter on one object's connection (`ProjectV2.items`,
+  `Team.repositories`) isn't a search and its `totalCount` still counts
+  what was pruned.
+  → [broker](architecture/credentials/broker.md#rest-lists); `broker::github::search`
 - The read fence nulls objects, not the names next to them: a pull
   request's `headRefName`, `headRepositoryOwner` and REST `head.label` of
   a pruned private fork, a cross-reference's `url`, a REST object linked

@@ -579,6 +579,7 @@ pub mod lists;
 pub mod prune;
 pub mod schema;
 pub mod scrub;
+pub mod search;
 
 #[cfg(test)]
 pub(crate) mod tests;

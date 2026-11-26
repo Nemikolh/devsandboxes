@@ -146,7 +146,10 @@ no entry is pinned to, and every object it owns, is `null`, marked
 `devsandbox-fence: pruned` (the read fence: [broker](broker.md#graphql)).
 REST's repo-less lists (`/search/*`, `/notifications`, received events)
 are cut to the items of the fence's and public repositories, marked the
-same way ([broker](broker.md#rest-lists)), and every JSON REST answer
+same way ([broker](broker.md#rest-lists)). A search, whose counts and
+pages count removed items too, goes with the credential only when its
+`repo:` qualifiers name only the fence's entries and nothing widens them;
+another REST search goes stripped, a GraphQL `search` is refused. Every JSON REST answer
 there has the objects of other private or internal repositories it
 embeds (a cross-referencing issue, a private fork) `null`ed, marked the
 same way ([broker](broker.md#rest-answers)); a successful answer of

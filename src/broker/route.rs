@@ -202,6 +202,34 @@ pub fn query_names(target: &str, name: &str) -> bool {
         .any(|k| percent_decoded(k).eq_ignore_ascii_case(name.as_bytes()))
 }
 
+/// The value of the target's query parameter `name`, `+` read as a space
+/// and `%XX` decoded once; `Err` saying why when it's missing, given more
+/// than once (a `name[…]` form counted too, its name matched as
+/// [`query_names`] does) or isn't UTF-8. Splits on `&` only.
+pub fn query_value(target: &str, name: &str) -> Result<String, String> {
+    let query = target.split_once('?').map_or("", |(_, q)| q);
+    let mut found = Vec::new();
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = percent_decoded(&k.replace('+', " "));
+        if !k.get(..name.len()).is_some_and(|p| p.eq_ignore_ascii_case(name.as_bytes())) {
+            continue;
+        }
+        match k.get(name.len()) {
+            None => found.push((false, v)),
+            Some(b'[') => found.push((true, v)),
+            Some(_) => {}
+        }
+    }
+    match found[..] {
+        [] => Err(format!("no `{name}` query parameter")),
+        _ if found.iter().any(|(bracket, _)| *bracket) => Err(format!("a `{name}[…]` query parameter")),
+        [(_, v)] => String::from_utf8(percent_decoded(&v.replace('+', " ")))
+            .map_err(|_| format!("a `{name}` query parameter that isn't UTF-8")),
+        _ => Err(format!("more than one `{name}` query parameter")),
+    }
+}
+
 /// `%XX` decoded once; a `%` without two hex digits stays as is.
 fn percent_decoded(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
@@ -484,6 +512,28 @@ mod tests {
         assert!(!yes(push, "/o/r.git/info/refs?service=git-receive-pack&service=git-upload-pack"), "once");
         assert!(!yes(push, "/o/r.git/info/refs?service=git%2Dreceive-pack"), "raw");
         assert!(!yes(push, "/o/r.git/info/refs?Service=git-receive-pack"));
+    }
+
+    #[test]
+    fn a_query_value_decodes_once_and_is_given_once() {
+        let q = |t: &str| query_value(t, "q");
+        assert_eq!(q("/search/code?q=repo:o/r+the&per_page=1"), Ok("repo:o/r the".into()));
+        assert_eq!(q("/s?per_page=1&q=repo%3Ao%2Fr%20%2B%2541"), Ok("repo:o/r +%41".into()));
+        assert_eq!(q("/s?%71=a"), Ok("a".into()));
+        assert_eq!(q("/s?q"), Ok("".into()));
+        assert_eq!(q("/s?qq=a&xq=b&q=c"), Ok("c".into()));
+        for (t, why) in [
+            ("/s", "no `q` query parameter"),
+            ("/s?x=1", "no `q` query parameter"),
+            ("/s?q=a&q=b", "more than one `q` query parameter"),
+            ("/s?q=a&Q=b", "more than one `q` query parameter"),
+            ("/s?q=a&%71=b", "more than one `q` query parameter"),
+            ("/s?q[]=a", "a `q[…]` query parameter"),
+            ("/s?q=a&q%5B0%5D=b", "a `q[…]` query parameter"),
+            ("/s?q=%FF", "a `q` query parameter that isn't UTF-8"),
+        ] {
+            assert_eq!(q(t), Err(why.into()), "{t}");
+        }
     }
 
     #[test]

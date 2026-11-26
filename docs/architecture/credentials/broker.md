@@ -253,7 +253,8 @@ for a push, before git sends anything; a read is `Action::Outside`, sent
 upstream with the phantom's slot removed (`policy::strip`: the header, or
 the query parameter), its response marked `devsandbox-fence: outside`
 (an upstream's own such field dropped). An upstream `401` to it becomes
-the broker's `403` naming `access.<kind>.repos`, so git never falls back
+the broker's `403` naming `access.<kind>.repos` (a search's names none:
+[REST lists](#rest-lists)), so git never falls back
 to a credential prompt and gh never to its login.
 
 ### The org fence
@@ -369,9 +370,12 @@ selection set, a leaf with one, and a `Ref.compare` whose `headRef`
 (a literal, or a variable resolved from the request's `variables` or
 the operation's default) isn't a string or holds a `:`: `USER:branch`
 names another fork of the network, whose commits `Comparison` would
-place through the in-fence `baseTarget` (`Markers::same_fork`). It also reports the response names
-(alias, else name) of the `__schema` and `__type` fields selected on
-`Query` (`Marked::introspection`).
+place through the in-fence `baseTarget` (`Markers::same_fork`), and a
+`Query.search` whose `query` (resolved the same way) isn't a string. It
+also reports the response names (alias, else name) of the `__schema` and
+`__type` fields selected on `Query` (`Marked::introspection`), and every
+`Query.search` field's `query` (`Marked::searches`), wherever in the
+document it's selected.
 
 The read fence applies to a `POST /graphql` under a fenced claim, which
 only `api.github.com` serves: route matching ignores the host, so policy
@@ -385,7 +389,15 @@ re-serialized) before policy, so a document the marker pass refuses is a
 `400` before any ask or hold. Policy puts the repository ids the fence's
 entries are pinned to on the injection (`Injection::read_fence`,
 `github::Fence::pinned_ids`: an entry whose pin doesn't resolve adds
-none). The marked body is what goes upstream, and what a 401 replays:
+none), and the fence's entries (`Injection::fence_names`). A search
+counts every match in `issueCount`, `codeCount` and the others, the
+items the prune removes included, and can't go without the credential
+as a REST one does, so `serve` refuses (`403`) the call when a search's
+`query` isn't scoped to the fence (`github::search::scoped`, as
+[REST lists](#rest-lists) reads `q`), before the token is fetched or
+anything is sent. `Query.search` is the schema's only search: the other
+`query:` arguments filter a connection of one object. The marked body is
+what goes upstream, and what a 401 replays:
 held, so sent with its own `Content-Length` whatever the tool's framing,
 without the tool's `Content-Encoding` and with `Content-Type:
 application/json` in place of the tool's (`Target::marked`). An injection
@@ -457,6 +469,37 @@ array for the others), is the broker's `502` (verdict `refused`); a
 non-`2xx` passes as sent. The claim's other repo-less `GET`s hold no
 repository's data and pass whole (`github::lists::NO_REPO_DATA`, a test
 failing on one in neither table).
+
+A search's `total_count` and its `Link` header (`rel="last"`'s page,
+`rel="next"` at all) count every match, removed items included, so a
+search goes with the credential only when its `q` keeps it to the fence
+(`github::lists::List::is_search`; `github::search::scoped`). `q` is read
+once (`route::query_value`: `+` a space, `%XX` decoded once, the name in
+any case or percent-encoded); missing, given twice or as `q[…]`, or not
+UTF-8, the call is a `400`. Scoped means at least one `repo:` qualifier,
+every `repo:` an entry (`owner/name` as `fence::normalize` reads it,
+exactly: no `.git`), and nothing that widens it or that GitHub might
+read otherwise:
+
+- `OR`, `AND`, `NOT` as a token, any case (GitHub's issue search takes
+  boolean operators, so `repo:fence/x OR is:private` would escape);
+- a parenthesis outside quotes; a negated qualifier (`-key:`); `org:`,
+  `user:`, `owner:`, `enterprise:` in any case; `repo:` in another case
+  than lowercase;
+- anything the tokenizer (`github::search::tokens`: tokens split on
+  spaces, a double-quoted run one token) doesn't read the one way: a
+  backslash, any other whitespace or control character, an unterminated
+  quote, a quote anywhere but around a whole token or a qualifier's whole
+  value (`repo:"o/r"`), a qualifier key that isn't ASCII letters,
+  digits, `_` and `-`; a `;` anywhere in the target (GitHub might split
+  the query on it).
+
+Quoted text is text. A scoped search takes the path above (injected,
+cut, scrubbed). Any other is `Action::Outside` (`Context::search`): sent
+without the credential, so GitHub answers public results only, marked
+`devsandbox-fence: outside`, neither cut nor scrubbed; GitHub's `401` to
+it (code search needs a credential) is the broker's `403` saying the
+search isn't scoped, naming no repo to add.
 
 ### REST answers
 

@@ -215,6 +215,27 @@ fn a_compare_against_another_fork_is_refused() {
 }
 
 #[test]
+fn every_search_query_is_reported() {
+    let with = |q: &str, vars: serde_json::Value| mark(q, vars.as_object().unwrap()).map(|m| m.searches);
+    let s = |q: &str| format!(r#"search(query:{q},type:ISSUE){{issueCount}}"#);
+    assert_eq!(with(&format!("{{{}}}", s(r#""repo:o/r x""#)), json!({})), Ok(vec!["repo:o/r x".to_string()]));
+    assert_eq!(with("{viewer{login}}", json!({})), Ok(vec![]));
+    let q = format!(r#"query($q: String!, $d: String = "dflt"){{a: {} b: {} ...F ... on Query{{{}}}}} fragment F on Query{{{}}}"#, s("$q"), s("$d"), s(r#""inline""#), s(r#""frag""#));
+    let mut got = with(&q, json!({ "q": "var" })).unwrap();
+    got.sort();
+    assert_eq!(got, ["dflt", "frag", "inline", "var"]);
+    let refused = "a `Query.search` whose `query` isn't a string";
+    for (q, vars) in [
+        (format!("{{{}}}", s(r#""""block""""#)), json!({})),
+        (format!("query($q: String){{{}}}", s("$q")), json!({})),
+        (format!("query($q: String){{{}}}", s("$q")), json!({ "q": 1 })),
+        ("{search(type:ISSUE){issueCount}}".to_string(), json!({})),
+    ] {
+        assert_eq!(with(&q, vars), Err(refused.into()), "{q}");
+    }
+}
+
+#[test]
 fn every_type_is_marked_without_an_owner_cycle() {
     let doc = document("{viewer{id}}").unwrap();
     let vars = Map::new();

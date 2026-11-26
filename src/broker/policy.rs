@@ -35,7 +35,8 @@
 //!    `api.github.com` (when the claim has it), or with a query string,
 //!    is refused, else it
 //!    carries the fence's pinned ids for the read fence
-//!    ([`Injection::read_fence`]);
+//!    ([`Injection::read_fence`]) and its entries, which every `search`
+//!    must be scoped to ([`Injection::fence_names`]);
 //! 9. the repo fence, for a fenced claim ([`Pinned::fenced`]): a route
 //!    whose `fence` names an input but `{repo}` and a `/repositories/{id}`
 //!    route's `{id}` (a body field) can't be placed yet and is refused; a
@@ -48,7 +49,9 @@
 //!    is repo-less: refused to any upstream but `api.github.com` when the
 //!    claim has it (route matching ignores the host), a list route's
 //!    answer there cut to the fence
-//!    ([`Injection::repo_list`]); every REST answer there is scrubbed of
+//!    ([`Injection::repo_list`]), a search there whose `q` isn't scoped to
+//!    the fence ([`github::search::scoped`]) stripped, one without a
+//!    single `q` refused; every REST answer there is scrubbed of
 //!    other repositories' objects ([`Injection::scrub`]);
 //! 10. the org fence, for a claim with `orgs` ([`check_org`]): a route
 //!     holding `orgs.var` names an org of the credential's `orgs`,
@@ -191,6 +194,9 @@ pub struct Context {
     pub shape: Option<Shape>,
     /// The `owner/repo` of an [`Action::Outside`] call.
     pub outside: Option<String>,
+    /// An [`Action::Outside`] call's: a search not scoped to the repo fence
+    /// ([`github::search::scoped`]), `outside` naming no repo.
+    pub search: bool,
 }
 
 #[derive(Debug)]
@@ -243,6 +249,9 @@ pub struct Injection {
     /// and its answer is pruned against them ([`github::prune`]); never
     /// sent unmarked.
     pub read_fence: Option<std::collections::BTreeSet<u64>>,
+    /// With [`Injection::read_fence`]: the fence's entries, normalized, each
+    /// `search` field's `query` must be scoped to ([`github::search::scoped`]).
+    pub fence_names: Option<std::collections::BTreeSet<String>>,
     /// A fenced claim's repo-less list route to [`github::API`]
     /// ([`github::lists::LISTS`]): its answer keeps only the items of the
     /// fence's or public repositories.
@@ -457,6 +466,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     let mut renamed = None;
     let mut org_list = None;
     let mut read_fence = None;
+    let mut fence_names = None;
     let mut repo_list = None;
     let mut scrub = None;
     let mut presence_needs = Vec::new();
@@ -476,7 +486,10 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         }
         let mut fence = approved.fenced().then(|| fence_for(inst, &access, state, sources, &approved, name));
         let needed = graphql_scopes(&approved, op, fence.as_mut(), kind, cx, &mut presence_needs)?;
-        read_fence = fence.filter(|_| upstream == github::API).map(|mut f| f.pinned_ids());
+        if let Some(mut f) = fence.filter(|_| upstream == github::API) {
+            read_fence = Some(f.pinned_ids());
+            fence_names = Some(f.names().clone());
+        }
         needed
     } else {
         // JSONP answers `application/javascript`, which no scrub reads.
@@ -546,6 +559,15 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                     }
                     repo_less = true;
                     list = matched.route.as_ref().and_then(github::lists::list_of);
+                    if upstream == github::API && list.is_some_and(github::lists::List::is_search) {
+                        let q = route::query_value(path, "q")
+                            .map_err(|why| Refusal::new(400, "refused", format!("a search with {why}, under the repo fence")))?;
+                        // GitHub may split the query on a `;` too.
+                        if path.contains(';') || !github::search::scoped(&q, fence.names()) {
+                            cx.search = true;
+                            return Ok(Action::Outside { slot: slot.clone(), private: up.private });
+                        }
+                    }
                 }
                 Placed::Repo(_) if route_path.is_some_and(|rp| across_forks(rp, path)) => {
                     return Err(Refusal::refused(format!(
@@ -697,6 +719,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         path: renamed,
         orgs: org_list,
         read_fence,
+        fence_names,
         repo_list,
         scrub,
     })))

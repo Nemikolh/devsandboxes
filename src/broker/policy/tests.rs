@@ -1105,7 +1105,7 @@ fn jsonp_is_refused_under_the_read_fence() {
 fn a_repo_less_list_route_hands_serve_the_fence() {
     let src = gql_src(None);
     let state = fenced_state();
-    let o = resolving(&state, &src, "GET", "api.github.com", "/search/issues?q=is:private");
+    let o = resolving(&state, &src, "GET", "api.github.com", "/search/issues?q=repo:o/r+is:private");
     let want = RepoList { list: github::lists::List::SearchIssues, ids: [42].into(), names: ["o/r".to_string()].into() };
     assert_eq!(injected(&o).repo_list, Some(want));
     for path in ["/user", "/repos/o/r/issues", "/gists/1"] {
@@ -1123,7 +1123,7 @@ fn a_repo_less_list_route_hands_serve_the_fence() {
 fn a_fenced_rest_call_to_the_api_hands_serve_the_scrub() {
     let src = gql_src(None);
     let state = fenced_state();
-    for path in ["/repos/o/r/issues/1/timeline", "/search/issues?q=x", "/user"] {
+    for path in ["/repos/o/r/issues/1/timeline", "/search/issues?q=repo:o/r", "/user"] {
         assert_eq!(injected(&resolving(&state, &src, "GET", "api.github.com", path)).scrub, Some([42].into()), "{path}");
     }
     let viewer = serde_json::json!({ "query": "query { viewer { login } }" });
@@ -1135,6 +1135,56 @@ fn a_fenced_rest_call_to_the_api_hands_serve_the_scrub() {
     osrc.src.home.get_mut("github-work").unwrap().approved[0].claim = open.canonical();
     let o = resolving(&state, &osrc, "GET", "api.github.com", "/repos/o/r/issues/1/timeline");
     assert_eq!(injected(&o).scrub, None, "no repo fence, nothing to scrub against");
+}
+
+#[test]
+fn a_search_goes_with_the_credential_only_scoped_to_the_fence() {
+    let src = gql_src(None);
+    let state = fenced_state();
+    let get = |path: &str| resolving(&state, &src, "GET", "api.github.com", path);
+    for route in ["/search/repositories", "/search/issues", "/search/code", "/search/commits"] {
+        for q in ["repo:o/r+the", "repo%3Ao%2Fr%20the", "the+repo:O/R+is:private"] {
+            let o = get(&format!("{route}?q={q}&per_page=1"));
+            assert!(injected(&o).repo_list.is_some() && injected(&o).scrub.is_some(), "{route}?q={q}");
+        }
+        for q in ["the", "repo:x/y+the", "repo:o/r+OR+is:private", "repo:o/r%20org:x", "repo:o/r+-repo:x/y", "repo:o/r;q=the"] {
+            let o = get(&format!("{route}?q={q}"));
+            assert!(matches!(o.action, Action::Outside { private: false, .. }), "{route}?q={q}: {:?}", o.action);
+            assert_eq!((o.context.search, o.context.outside.as_deref()), (true, None));
+            assert_eq!(o.context.scope.as_deref(), Some("search.read"));
+        }
+        for (query, why) in [
+            ("q=repo:o/r&q=the", "a search with more than one `q` query parameter, under the repo fence"),
+            ("per_page=1", "a search with no `q` query parameter, under the repo fence"),
+            ("q[]=repo:o/r", "a search with a `q[…]` query parameter, under the repo fence"),
+        ] {
+            assert_eq!(refused(&get(&format!("{route}?{query}")), why).status, 400, "{route}?{query}");
+        }
+    }
+    // Not a search: its `q` isn't read.
+    injected(&get("/repos/o/r/issues?q=the"));
+    assert!(injected(&get("/repos/o/r/issues")).repo_list.is_none());
+
+    let mut open = crate::credentials::home::tests::github();
+    open.pinned.fence.clear();
+    let mut osrc = gql_src(None);
+    osrc.src.home.get_mut("github-work").unwrap().approved[0].claim = open.canonical();
+    for path in ["/search/code?q=the", "/search/issues?q=a&q=b", "/search/issues"] {
+        let o = resolving(&state, &osrc, "GET", "api.github.com", path);
+        assert!(injected(&o).repo_list.is_none() && !o.context.search, "no repo fence: {path}");
+    }
+}
+
+#[test]
+fn a_graphql_call_hands_serve_the_fences_names() {
+    let state = fenced_state();
+    let q = serde_json::json!({ "query": "query { search(query: \"x\", type: ISSUE) { issueCount } }" });
+    assert_eq!(injected(&gql(&state, &gql_src(None), q.clone())).fence_names, Some(["o/r".to_string()].into()));
+    let mut open = crate::credentials::home::tests::github();
+    open.pinned.fence.clear();
+    let mut osrc = gql_src(None);
+    osrc.src.home.get_mut("github-work").unwrap().approved[0].claim = open.canonical();
+    assert_eq!(injected(&gql(&state, &osrc, q)).fence_names, None);
 }
 
 /// Every repo-less `GET` of the github fixture claim is either cut to the

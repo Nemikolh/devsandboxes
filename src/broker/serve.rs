@@ -31,7 +31,9 @@
 //! ([`rewrite::org_list`]), refused when it's past the rewrite bound or
 //! isn't a JSON array. Under the read fence ([`Injection::read_fence`]) a
 //! GraphQL call goes upstream marked ([`graphql::mark_body`]: decoded, its
-//! length recomputed, as `application/json`, replayed so after a renewal) and its answer is
+//! length recomputed, as `application/json`, replayed so after a renewal),
+//! refused before anything is sent when a `search` field's `query` isn't
+//! scoped to the fence ([`Injection::fence_names`]), and its answer is
 //! pruned ([`github::prune`]), refused the same two ways (a non-2xx that
 //! isn't JSON passes as sent). A repo-less list's 2xx under it
 //! ([`Injection::repo_list`]) is cut to the fence's and public repos'
@@ -40,7 +42,8 @@
 //! any REST answer under it ([`Injection::scrub`]) typed JSON is scrubbed
 //! of other repositories' objects ([`github::scrub`], through the same
 //! lookup), refused the same two ways (a non-2xx that isn't JSON passes);
-//! an answer of any other type passes as sent.
+//! a 2xx of any other type passes only as a raw type ([`RAW_TYPES`]) or
+//! empty, else is refused.
 //!
 //! Nothing is cached but GitHub's answers about the repo fence's names
 //! ([`github::Cache`]) and orgs' ids ([`orgs::Cache`]): `state.toml` per request, `credentials.toml`, the
@@ -594,7 +597,22 @@ impl Service {
             Action::Inject(inj) => {
                 let (pre, introspection) = match (&inj.read_fence, marked) {
                     (None, _) => (pre, None),
-                    (Some(_), Some(m)) => (Some(m.body), Some(m.introspection)),
+                    (Some(_), Some(m)) => {
+                        let names = inj.fence_names.clone().unwrap_or_default();
+                        if let Some(q) = m.searches.iter().find(|q| !github::search::scoped(q, &names)) {
+                            let r = Refusal {
+                                credential: Some(inj.credential.clone()),
+                                scope: cx.scope.clone(),
+                                ..Refusal::refused(format!(
+                                    "a GraphQL `search` for `{q}` isn't scoped to the instance's repo fence: a search names \
+                                     only its repos, by `repo:` qualifiers, and nothing widening them"
+                                ))
+                            };
+                            self.refuse(conn.get_mut(), &r, cx.shape.as_ref(), close_after_refusal, &mut line)?;
+                            return Ok(!close_after_refusal);
+                        }
+                        (Some(m.body), Some(m.introspection))
+                    }
                     (Some(_), None) => {
                         let r = Refusal {
                             credential: Some(inj.credential.clone()),
@@ -746,15 +764,18 @@ impl Service {
         if strip.is_some() && resp.status == 401 {
             let repo = cx.outside.as_deref().unwrap_or_default();
             let kind = cx.kind.as_deref().unwrap_or_default();
-            let r = Refusal {
-                credential: cx.credential.clone(),
-                scope: cx.scope.clone(),
-                ..Refusal::refused(format!(
+            let why = match cx.search {
+                true => Refusal::refused(format!(
+                    "a search not scoped to the instance's repo fence (`repo:` qualifiers naming only its repos) goes \
+                     without a credential, and `{upstream_host}` answered 401 to it"
+                )),
+                false => Refusal::refused(format!(
                     "`{repo}` is outside the instance's repo fence, and `{upstream_host}` answered 401 to the call \
                      sent without a credential"
                 ))
-                .todo(policy::repos_todo(repo, kind))
+                .todo(policy::repos_todo(repo, kind)),
             };
+            let r = Refusal { credential: cx.credential.clone(), scope: cx.scope.clone(), ..why };
             self.refuse(w, &r, cx.shape.as_ref(), !keep, line)?;
             return Ok(keep);
         }
@@ -1403,14 +1424,7 @@ fn batch_body(head: &RequestHead, conn: &mut Conn) -> io::Result<BatchBody> {
 /// A GraphQL request's body as sent, its operation and, under the read
 /// fence, its marked copy; else the refusal and whether the connection
 /// closes after it.
-type GraphqlBody = Result<(Vec<u8>, graphql::Operation, Option<MarkedBody>), (Refusal, bool)>;
-
-/// The read fence's copy of a GraphQL body ([`graphql::mark_body`]):
-/// decoded, its document marked.
-struct MarkedBody {
-    body: Vec<u8>,
-    introspection: BTreeSet<String>,
-}
+type GraphqlBody = Result<(Vec<u8>, graphql::Operation, Option<graphql::MarkedBody>), (Refusal, bool)>;
 
 /// A GraphQL request's body, read whole before policy (its operation is the
 /// call's route), after the `100 Continue` it asked for: within
@@ -1440,7 +1454,7 @@ fn graphql_body(head: &RequestHead, conn: &mut Conn, mark: bool) -> io::Result<G
     let read = graphql::decode(&body, head::header(&head.headers, "content-encoding")).and_then(|d| {
         let op = graphql::parse(&d)?;
         let marked = match mark {
-            true => graphql::mark_body(&d).map(|(body, introspection)| Some(MarkedBody { body, introspection }))?,
+            true => Some(graphql::mark_body(&d)?),
             false => None,
         };
         Ok((op, marked))

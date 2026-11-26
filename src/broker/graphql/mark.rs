@@ -38,7 +38,11 @@
 //! with one; a `Ref.compare` whose `headRef`, literal or through
 //! `variables`, isn't a string or holds a `:` (`USER:branch` names another
 //! fork of the network, its commits placed through the in-fence
-//! `baseTarget`); and whatever [`super::parse`] refuses of the document.
+//! `baseTarget`); a `Query.search` whose `query`, literal or through
+//! `variables`, isn't a string; and whatever [`super::parse`] refuses of
+//! the document. Each `Query.search` query is reported
+//! ([`Marked::searches`]): one not scoped to the fence is refused once the
+//! fence is known.
 //! `Query.__schema` and `Query.__type` subtrees are GitHub's public schema:
 //! neither walked nor marked; their response names are reported
 //! ([`Marked::introspection`]) so the prune keeps them unmarked.
@@ -62,12 +66,14 @@ pub struct Marked {
     /// The response names (alias, else name) of the `__schema` and `__type`
     /// fields selected on `Query`, anywhere in the document.
     pub introspection: BTreeSet<String>,
+    /// Every `Query.search` field's `query` argument, resolved.
+    pub searches: Vec<String>,
 }
 
 /// `query` with the markers inserted, or why it's refused; `variables` are
 /// the request's.
 pub fn mark(query: &str, variables: &Map<String, Json>) -> Result<Marked, String> {
-    let (mut at, introspection) = insertions(query, variables)?;
+    let (mut at, introspection, searches) = insertions(query, variables)?;
     at.sort_by_key(|(o, _)| *o);
     let mut out = String::with_capacity(query.len() + at.iter().map(|(_, m)| m.len() + 1).sum::<usize>());
     let mut from = 0;
@@ -78,14 +84,15 @@ pub fn mark(query: &str, variables: &Map<String, Json>) -> Result<Marked, String
         from = o;
     }
     out.push_str(&query[from..]);
-    Ok(Marked { query: out, introspection })
+    Ok(Marked { query: out, introspection, searches })
 }
 
 /// Each selection set's closing offset with its marker text.
 type Insertions = Vec<(usize, String)>;
 
-/// The document's [`Insertions`] and its introspection response names.
-fn insertions(query: &str, vars: &Map<String, Json>) -> Parsed<(Insertions, BTreeSet<String>)> {
+/// The document's [`Insertions`], its introspection response names and
+/// its searches.
+fn insertions(query: &str, vars: &Map<String, Json>) -> Parsed<(Insertions, BTreeSet<String>, Vec<String>)> {
     let doc = document(query).map_err(|e| format!("a GraphQL document that doesn't parse: {e}"))?;
     operation(&doc, None, &Map::new())?;
     let op = &doc.ops[0];
@@ -105,7 +112,7 @@ fn insertions(query: &str, vars: &Map<String, Json>) -> Parsed<(Insertions, BTre
     for f in doc.fragments.values() {
         m.set(known(&f.on)?, &f.selection, f.close, &mut at)?;
     }
-    Ok((at, m.introspection))
+    Ok((at, m.introspection, m.searches))
 }
 
 fn names(sel: &[Selection]) -> Parsed<()> {
@@ -144,11 +151,12 @@ struct Markers<'a> {
     /// The types whose markers are being written, to cut an owner cycle.
     stack: Vec<String>,
     introspection: BTreeSet<String>,
+    searches: Vec<String>,
 }
 
 impl<'a> Markers<'a> {
     fn new(op: &'a OpDef, vars: &'a Map<String, Json>) -> Markers<'a> {
-        Markers { op, vars, extra: BTreeMap::new(), stack: Vec::new(), introspection: BTreeSet::new() }
+        Markers { op, vars, extra: BTreeMap::new(), stack: Vec::new(), introspection: BTreeSet::new(), searches: Vec::new() }
     }
 
     fn set(&mut self, ty: &str, sel: &[Selection], close: usize, at: &mut Vec<(usize, String)>) -> Parsed<()> {
@@ -160,6 +168,9 @@ impl<'a> Markers<'a> {
                     };
                     if (ty, name.as_str()) == ("Ref", "compare") {
                         self.same_fork(args)?;
+                    }
+                    if (ty, name.as_str()) == ("Query", "search") {
+                        self.search(args)?;
                     }
                     match (schema::is_composite(ft), inner) {
                         (true, Some(c)) => self.set(ft, selection, *c, at)?,
@@ -194,6 +205,16 @@ impl<'a> Markers<'a> {
                 "a `Ref.compare` with `headRef` `{s}`: a `USER:branch` names another fork of the network, which the repo fence can't place"
             )),
             _ => Err("a `Ref.compare` whose `headRef` isn't a string".into()),
+        }
+    }
+
+    fn search(&mut self, args: &[(String, Value)]) -> Parsed<()> {
+        match args.iter().find(|(n, _)| n == "query").map(|(_, v)| resolve(v, self.op, self.vars)).transpose()? {
+            Some(Value::Str(q)) => {
+                self.searches.push(q);
+                Ok(())
+            }
+            _ => Err("a `Query.search` whose `query` isn't a string".into()),
         }
     }
 
