@@ -105,7 +105,8 @@ The credential broker's container side. The host writes the broker file
 (`brokerfile::PATH`, `src/devsbd/brokerfile.rs`: `listen`, `proxy-listen`,
 `credential` and `file` lines, plus the container's own proxy env as
 `proxy` lines) with
-`devsbd::sync_broker`, atomically, from the instance's claims
+`devsbd::sync_broker`, atomically, from the instance's claims and
+intercept side, package cache hosts included
 (`credentials::instance::broker_spec`): at `run` between the install and
 the daemon's first start (`devsbd::prepare`), and before every daemon
 start `devsbd::ensure_recorded` makes (`start`, a bridge's heal, a

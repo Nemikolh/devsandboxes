@@ -215,11 +215,16 @@ impl Rig {
     /// (`None`: no SNI) offering `alpn`, trusting only the member CA: the
     /// client, or why its handshake failed.
     fn intercept_to(&self, host: &str, port: u16, sni: Option<&str>, alpn: &[&[u8]]) -> Result<Client, String> {
+        self.intercept_as(caller(), host, port, sni, alpn)
+    }
+
+    /// [`Rig::intercept_to`] as `caller`.
+    fn intercept_as(&self, caller: Caller, host: &str, port: u16, sni: Option<&str>, alpn: &[&[u8]]) -> Result<Client, String> {
         let (ours, theirs) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let header = ProxyHeader::Intercept { host: host.into(), port };
         let service = self.service.clone();
-        thread::spawn(move || service.serve(&caller(), header, theirs));
+        thread::spawn(move || service.serve(&caller, header, theirs));
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -935,6 +940,118 @@ fn an_uncovered_host_is_covered_on_demand() {
     assert_eq!(hosts, BTreeSet::from(["api.github.com".to_string(), "github.com".to_string()]));
     let mut c = rig.intercept_to("github.com", 443, Some("github.com"), &[b"http/1.1"]).unwrap();
     assert_eq!(c.call("GET", "/user", &format!("Authorization: token {GH}\r\n"), b"").status, 200);
+}
+
+const NPM: &str = "registry.npmjs.org";
+const TARBALL: &str = "/left-pad/-/left-pad-1.3.0.tgz";
+
+/// A registry answering the tarball and the packument, else [`echo`].
+fn registry(head: &str, body: &[u8]) -> Vec<u8> {
+    let answer = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+    if head.starts_with(&format!("GET {TARBALL} ")) {
+        answer("tarball-bytes")
+    } else if head.starts_with("GET /left-pad ") {
+        answer("{\"name\":\"left-pad\"}")
+    } else {
+        echo(head, body)
+    }
+}
+
+/// [`Rig::intercept`] whose `web-1` binds `registry.npmjs.org` and
+/// `api.github.com` (its claim's too) as cache hosts, plus claim-free
+/// `plain` binding `registry.npmjs.org`; the registry dialed at
+/// `localhost:<port>`, the store in `store`.
+fn cache_rig(tag: &str, port: u16, store: &std::path::Path) -> Rig {
+    let claim = private(github());
+    let mut state = intercept_state(claim.clone());
+    for c in state.instances.values_mut().flat_map(|i| &mut i.claims).filter(|c| c.kind == "github") {
+        c.listeners.clear();
+    }
+    let side = |hosts: &[&str]| crate::credentials::instance::Intercept {
+        port: 29003,
+        hosts: hosts.iter().map(|h| h.to_string()).collect(),
+        caches: hosts.iter().map(|h| h.to_string()).collect(),
+        git: None,
+        lfs: None,
+        proxy_env: Vec::new(),
+        bundle: "/b".into(),
+        installed: None,
+    };
+    state.instances.get_mut("web-1").unwrap().intercept = Some(side(&["api.github.com", NPM]));
+    let mut plain = crate::broker::policy::tests::instance("plain", Vec::new());
+    plain.intercept = Some(side(&[NPM]));
+    state.instances.insert("plain".into(), plain);
+    let registry = format!("localhost:{port}");
+    Rig::with_service(tag, port, state, intercept_home(&claim), "github-work", &claim, |s| {
+        s.with_private_host(NPM, &registry).with_packages(store, 1 << 20)
+    })
+}
+
+fn cover(rig: &Rig, hosts: &[&str]) {
+    let mut ca = MemberCa::load_or_create(&rig.dir.join("data")).unwrap();
+    ca.ensure_hosts(&hosts.iter().map(|h| h.to_string()).collect()).unwrap();
+}
+
+#[test]
+fn a_cache_host_no_claim_takes_is_served_by_the_package_cache() {
+    let (port, seen) = upstream_server(registry);
+    let store = std::env::temp_dir().join(format!("dsv-broker-serve-packages-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&store);
+    let rig = cache_rig("packages", port, &store);
+    cover(&rig, &["api.github.com", NPM]);
+    let plain = Caller { instance: "plain".into(), instance_id: "plain-id".into() };
+
+    // A claim-free instance: kept, then passed; another connection hits.
+    let mut c = rig.intercept_as(plain.clone(), NPM, 443, Some(NPM), &[b"http/1.1"]).unwrap();
+    let a = c.call("GET", TARBALL, "", b"");
+    assert_eq!((a.status, a.body.as_slice()), (200, &b"tarball-bytes"[..]), "{a:?}");
+    assert_eq!(c.call("GET", "/left-pad", "", b"").body, b"{\"name\":\"left-pad\"}");
+    // Each line lands after its answer: waited for, so they stay in order.
+    rig.log(2);
+    let mut c = rig.intercept_as(plain.clone(), NPM, 443, Some(NPM), &[b"http/1.1"]).unwrap();
+    assert_eq!(c.call("GET", TARBALL, "", b"").body, b"tarball-bytes");
+    rig.log(3);
+    // The store is the daemon's: another instance hits it too.
+    let mut c = rig.intercept_to(NPM, 443, Some(NPM), &[b"http/1.1"]).unwrap();
+    assert_eq!(c.call("GET", TARBALL, "", b"").body, b"tarball-bytes");
+    rig.log(4);
+    assert_eq!(seen.lock().unwrap().len(), 2, "the tarball fetched once");
+
+    // A host its claim takes stays the claim's, phantom swapped for the token.
+    let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+    c.host = "api.github.com".into();
+    let a = c.call("GET", "/user", &format!("Authorization: token {GH}\r\n"), b"");
+    assert_eq!(a.status, 200, "{a:?}");
+    assert!(seen.lock().unwrap()[2].0.contains(&format!("\r\nAuthorization: token {TOKEN}\r\n")));
+    rig.log(5);
+    // Not a cache host of `plain`, which claims nothing: closed before TLS.
+    assert!(rig.intercept_as(plain.clone(), "api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).is_err());
+    assert!(rig.intercept_as(plain, NPM, 8443, Some(NPM), &[b"http/1.1"]).is_err());
+
+    let log = rig.log(7);
+    let got: Vec<(String, &str, &str, &str)> = log
+        .iter()
+        .map(|l| {
+            let s = |k: &str| l[k].as_str().unwrap_or_default();
+            (l["instance"].as_str().unwrap().to_string(), s("kind"), s("verdict"), s("route"))
+        })
+        .collect();
+    let line = |i: &str, k, v, r| (i.to_string(), k, v, r);
+    assert_eq!(
+        got,
+        [
+            line("plain", "packages", "stored", TARBALL),
+            line("plain", "packages", "passed", "/left-pad"),
+            line("plain", "packages", "hit", TARBALL),
+            line("web-1", "packages", "hit", TARBALL),
+            line("web-1", "github", "allow", "/user"),
+            line("plain", "", "refused", ""),
+            line("plain", "", "refused", ""),
+        ]
+    );
+    assert_eq!(log[5]["reason"], "instance `plain` claims no credential");
+    assert!(log.iter().take(4).all(|l| l["status"] == 200), "{log:?}");
+    let _ = std::fs::remove_dir_all(&store);
 }
 
 /// A git client on `github.com` through the broker.

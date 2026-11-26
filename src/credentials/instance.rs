@@ -1,7 +1,8 @@
 //! What an instance carries for its credential claims (credential-broker,
 //! *Phantoms*, *In the container*): per claim its phantom, its loopback
 //! listeners (base-URL claims) and its phantom files, plus, with intercept
-//! claims, the shared proxy port and git's own ([`Intercept`]), made at `run`, kept by
+//! claims or package cache hosts, the shared proxy port and git's own
+//! ([`Intercept`]), made at `run`, kept by
 //! `rebuild`, saved on the `Instance` in `state.toml` and gone with it at
 //! `rm`. Pure: `run` (`commands::run::claims`) does the I/O.
 //!
@@ -70,7 +71,8 @@ pub struct Listener {
 
 /// An instance's intercept side: one proxy port handing `hosts` (every
 /// intercept claim's upstreams but the ones only git's own port takes,
-/// git-gateway) to the broker, git's own port, the proxy env the container
+/// git-gateway, and the package cache's hosts) to the broker, git's own
+/// port, the proxy env the container
 /// had (how devsbd dials every other target), the system bundle the CA
 /// variables name, and the member CA cert last installed there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +82,10 @@ pub struct Intercept {
     pub port: u16,
     /// Empty when every intercepted host is a git host.
     pub hosts: Vec<String>,
+    /// Of `hosts`, the ones the broker hands the package cache: the
+    /// `caches` entries' registry hosts no intercept claim takes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caches: Vec<String>,
     /// The claims' `git.hosts` on a port of their own, the only one where
     /// they're handed to the broker: only git's URL-scoped `http.proxy`
     /// points there (docs/architecture/credentials/git.md).
@@ -119,8 +125,10 @@ pub struct ProxyPort {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Planned {
     pub claims: Vec<InstanceClaim>,
-    /// The shared port: `None` without an intercept claim.
+    /// The shared port: `None` without an intercept claim or a cache host.
     pub proxy: Option<ProxyPort>,
+    /// Of the shared port's hosts, the package cache's ([`Intercept::caches`]).
+    pub caches: Vec<String>,
     /// git's own port: `None` without a claim naming `git.hosts`.
     pub git: Option<ProxyPort>,
     /// The LFS listener's port: `None` without a claim pinning `lfs`.
@@ -183,9 +191,9 @@ pub fn forward_refusal(claims: &[InstanceClaim], intercept: Option<&Intercept>, 
 }
 
 /// The helper's broker file for `claims` and the instance's intercept
-/// side; `None` without any claim.
+/// side; `None` without either.
 pub fn broker_spec(claims: &[InstanceClaim], intercept: Option<&Intercept>) -> Option<BrokerSpec> {
-    if claims.is_empty() {
+    if claims.is_empty() && intercept.is_none() {
         return None;
     }
     let lfs = intercept.and_then(|i| i.lfs).map(|port| brokerfile::Listener { port, mode: brokerfile::Mode::Lfs });
@@ -298,13 +306,16 @@ pub(crate) fn random_base62(len: usize) -> Result<String> {
 /// phantom, while it still has the claim's head, each upstream its port,
 /// the shared port `prior_port`, git's `prior_git_port` and the LFS
 /// listener `prior_lfs_port`; new ones take the lowest free ports of
-/// [`PORTS`]. `mint` makes a new phantom.
+/// [`PORTS`]. The package cache's `cache_hosts` are bound on the shared port
+/// too, which they open without any claim; a host an intercept claim takes
+/// (on either port) stays the claim's. `mint` makes a new phantom.
 pub fn plan(
     selected: &[(String, Claim)],
     prior: &[InstanceClaim],
     prior_port: Option<u16>,
     prior_git_port: Option<u16>,
     prior_lfs_port: Option<u16>,
+    cache_hosts: &[String],
     mut mint: impl FnMut(&Claim) -> Result<String>,
 ) -> Result<Planned> {
     let mut taken: BTreeSet<u16> = BTreeSet::new();
@@ -338,7 +349,7 @@ pub fn plan(
     let intercepting: Vec<&Claim> =
         selected.iter().map(|(_, c)| c).filter(|c| c.pinned.mode == Mode::Intercept).collect();
     let git_of = |c: &Claim| c.wiring.git.as_ref().map(|g| g.hosts.clone()).unwrap_or_default();
-    let hosts: BTreeSet<String> = intercepting
+    let mut hosts: BTreeSet<String> = intercepting
         .iter()
         .flat_map(|c| {
             let git = git_of(c);
@@ -346,7 +357,11 @@ pub fn plan(
         })
         .collect();
     let git_hosts: BTreeSet<String> = intercepting.iter().flat_map(|c| git_of(c)).collect();
-    let kept_port = prior_port.filter(|p| !intercepting.is_empty() && PORTS.contains(p) && taken.insert(*p));
+    let claimed = |h: &String| intercepting.iter().any(|c| c.pinned.upstreams.iter().any(|u| u.host == *h));
+    let caches: BTreeSet<String> = cache_hosts.iter().filter(|h| !claimed(h)).cloned().collect();
+    hosts.extend(caches.iter().cloned());
+    let shared = !intercepting.is_empty() || !caches.is_empty();
+    let kept_port = prior_port.filter(|p| shared && PORTS.contains(p) && taken.insert(*p));
     let kept_git = prior_git_port.filter(|p| !git_hosts.is_empty() && PORTS.contains(p) && taken.insert(*p));
     let lfs_wanted = intercepting.iter().any(|c| c.pinned.lfs.is_some());
     let kept_lfs = prior_lfs_port.filter(|p| lfs_wanted && PORTS.contains(p) && taken.insert(*p));
@@ -358,10 +373,10 @@ pub fn plan(
     for l in out.iter_mut().flat_map(|c| c.listeners.iter_mut()).filter(|l| l.port == 0) {
         l.port = free()?;
     }
-    let proxy = match (intercepting.is_empty(), kept_port) {
-        (true, _) => None,
-        (false, Some(port)) => Some(ProxyPort { port, hosts: hosts.into_iter().collect() }),
-        (false, None) => Some(ProxyPort { port: free()?, hosts: hosts.into_iter().collect() }),
+    let proxy = match (shared, kept_port) {
+        (false, _) => None,
+        (true, Some(port)) => Some(ProxyPort { port, hosts: hosts.into_iter().collect() }),
+        (true, None) => Some(ProxyPort { port: free()?, hosts: hosts.into_iter().collect() }),
     };
     let git = match (git_hosts.is_empty(), kept_git) {
         (true, _) => None,
@@ -373,7 +388,7 @@ pub fn plan(
         (true, Some(port)) => Some(port),
         (true, None) => Some(free()?),
     };
-    Ok(Planned { claims: out, proxy, git, lfs })
+    Ok(Planned { claims: out, proxy, caches: caches.into_iter().collect(), git, lfs })
 }
 
 /// The proxy variables `run` reads from the container's env.
@@ -575,7 +590,7 @@ mod tests {
     #[test]
     fn plan_allocates_ports_and_rebuild_keeps_phantoms_and_ports() {
         let selected = vec![("./s".to_string(), sentry_cli())];
-        let planned = plan(&selected, &[], None, None, None, counter()).unwrap();
+        let planned = plan(&selected, &[], None, None, None, &[], counter()).unwrap();
         assert_eq!(planned.proxy, None);
         let first = planned.claims;
         let c = &first[0];
@@ -585,14 +600,14 @@ mod tests {
         let got: Vec<(u16, &str)> = c.listeners.iter().map(|l| (l.port, l.upstream.as_str())).collect();
         assert_eq!(got, [(29000, "sentry.io"), (29001, "us.sentry.io"), (29002, "de.sentry.io")]);
 
-        let again = plan(&selected, &first, None, None, None, |_| panic!("kept")).unwrap().claims;
+        let again = plan(&selected, &first, None, None, None, &[], |_| panic!("kept")).unwrap().claims;
         assert_eq!(again, first);
 
         // A new version drops one upstream and adds one: the others keep
         // theirs, the new one takes the lowest free port.
         let mut prior = first.clone();
         prior[0].listeners.retain(|l| l.upstream != "us.sentry.io");
-        let next = plan(&selected, &prior, None, None, None, counter()).unwrap().claims;
+        let next = plan(&selected, &prior, None, None, None, &[], counter()).unwrap().claims;
         let got: Vec<(u16, &str)> = next[0].listeners.iter().map(|l| (l.port, l.upstream.as_str())).collect();
         assert_eq!(got, [(29000, "sentry.io"), (29001, "us.sentry.io"), (29002, "de.sentry.io")]);
         assert_eq!(next[0].phantom, "sntrys_1");
@@ -600,7 +615,7 @@ mod tests {
         // A phantom without the claim's head is minted again.
         let mut odd = first.clone();
         odd[0].phantom = "other_x".into();
-        assert_eq!(plan(&selected, &odd, None, None, None, counter()).unwrap().claims[0].phantom, "sntrys_1");
+        assert_eq!(plan(&selected, &odd, None, None, None, &[], counter()).unwrap().claims[0].phantom, "sntrys_1");
     }
 
     #[test]
@@ -612,7 +627,7 @@ mod tests {
         );
         let other = intercept_of("x", serde_json::json!(["api.x.io"]), None);
         let selected = vec![("./s".to_string(), sentry_cli()), ("./gh".to_string(), gh.clone()), ("./x".to_string(), other)];
-        let first = plan(&selected, &[], None, None, None, counter()).unwrap();
+        let first = plan(&selected, &[], None, None, None, &[], counter()).unwrap();
         assert!(first.claims[1].listeners.is_empty() && first.claims[2].listeners.is_empty());
         assert_eq!(git_hosts(&first.claims), ["github.com"]);
         assert!(first.claims[0].git_hosts.is_empty());
@@ -630,26 +645,26 @@ mod tests {
         // keep their numbers, the new listener takes the next free one.
         let mut prior = first.claims.clone();
         prior[0].listeners.retain(|l| l.upstream != "de.sentry.io");
-        let next = plan(&selected, &prior, Some(29002), Some(29004), None, counter()).unwrap();
+        let next = plan(&selected, &prior, Some(29002), Some(29004), None, &[], counter()).unwrap();
         assert_eq!(next.proxy.as_ref().map(|p| p.port), Some(29002));
         assert_eq!(next.git.as_ref().map(|p| p.port), Some(29004));
         let added = next.claims[0].listeners.iter().find(|l| l.upstream == "de.sentry.io").unwrap();
         assert_eq!(added.port, 29003);
-        let again = plan(&selected, &first.claims, Some(29003), Some(29004), None, counter()).unwrap();
+        let again = plan(&selected, &first.claims, Some(29003), Some(29004), None, &[], counter()).unwrap();
         assert_eq!((again.proxy, again.git), (first.proxy.clone(), first.git.clone()));
         // An instance from before git's port gets one, the lowest free.
-        let upgraded = plan(&selected, &first.claims, Some(29003), None, None, counter()).unwrap();
+        let upgraded = plan(&selected, &first.claims, Some(29003), None, None, &[], counter()).unwrap();
         assert_eq!(upgraded.git.map(|g| g.port), Some(29004));
         // A kept git port out of the range is replaced.
-        let moved = plan(&selected, &first.claims, Some(29003), Some(80), None, counter()).unwrap();
+        let moved = plan(&selected, &first.claims, Some(29003), Some(80), None, &[], counter()).unwrap();
         assert_eq!(moved.git.map(|g| g.port), Some(29004));
 
         let git_only = intercept_of("g", serde_json::json!(["github.com"]), Some(serde_json::json!({ "hosts": ["github.com"] })));
-        let planned = plan(&[("./g".into(), git_only)], &[], Some(29000), Some(29001), None, counter()).unwrap();
+        let planned = plan(&[("./g".into(), git_only)], &[], Some(29000), Some(29001), None, &[], counter()).unwrap();
         assert_eq!(planned.proxy, Some(ProxyPort { port: 29000, hosts: vec![] }));
         assert_eq!(planned.git, Some(ProxyPort { port: 29001, hosts: vec!["github.com".into()] }));
         // No git field: no git port, whatever was kept.
-        assert_eq!(plan(&selected[2..], &[], None, Some(29001), None, counter()).unwrap().git, None);
+        assert_eq!(plan(&selected[2..], &[], None, Some(29001), None, &[], counter()).unwrap().git, None);
     }
 
     #[test]
@@ -686,6 +701,7 @@ mod tests {
         let i = Intercept {
             port: 29004,
             hosts: vec!["api.github.com".into()],
+            caches: Vec::new(),
             git: None,
             lfs: None,
             proxy_env: vars(&[("https_proxy", "http://corp:3128"), ("NO_PROXY", "corp")]),
@@ -723,7 +739,7 @@ mod tests {
     #[test]
     fn env_and_files_render_and_mount_targets_skip() {
         let claim = sentry_cli();
-        let rec = plan(&[("./s".into(), claim.clone())], &[], None, None, None, counter()).unwrap().claims.remove(0);
+        let rec = plan(&[("./s".into(), claim.clone())], &[], None, None, None, &[], counter()).unwrap().claims.remove(0);
         assert_eq!(
             env(&claim, &rec),
             [
@@ -751,7 +767,7 @@ mod tests {
 
         // The sentry fixture's intercept claim.
         let claim = sentry();
-        let planned = plan(&[("./s".into(), claim.clone())], &[], None, None, None, counter()).unwrap();
+        let planned = plan(&[("./s".into(), claim.clone())], &[], None, None, None, &[], counter()).unwrap();
         let rec = &planned.claims[0];
         assert!(rec.listeners.is_empty());
         assert_eq!(env(&claim, rec), [("SENTRY_AUTH_TOKEN".to_string(), "dsbx_sentry_1".to_string())]);
@@ -766,7 +782,7 @@ mod tests {
     #[test]
     fn gh_hosts_yml_renders_unless_mounted() {
         let claim = crate::credentials::home::tests::github();
-        let rec = plan(&[("./gh".into(), claim.clone())], &[], None, None, None, counter()).unwrap().claims.remove(0);
+        let rec = plan(&[("./gh".into(), claim.clone())], &[], None, None, None, &[], counter()).unwrap().claims.remove(0);
         assert_eq!(env(&claim, &rec), [("GH_TOKEN".to_string(), "dsbx_github_1".to_string())]);
         let (files, warnings) = render_files(&claim, &rec, "/home/dev", "dev", &["/workspaces/x".into()]);
         assert!(warnings.is_empty());
@@ -793,7 +809,7 @@ mod tests {
     #[test]
     fn lookups_and_broker_spec() {
         let selected = vec![("./s".to_string(), sentry_cli()), ("./gh".to_string(), intercept("github"))];
-        let planned = plan(&selected, &[], None, None, None, counter()).unwrap();
+        let planned = plan(&selected, &[], None, None, None, &[], counter()).unwrap();
         let mut rec = planned.claims;
         let (files, _) = render_files(&sentry_cli(), &rec[0], "/home/dev", "dev", &[]);
         rec[0].files = files;
@@ -804,6 +820,7 @@ mod tests {
         let i = Intercept {
             port: shared.port,
             hosts: shared.hosts,
+            caches: Vec::new(),
             git: None,
             lfs: None,
             proxy_env: vars(&[("HTTPS_PROXY", "http://corp:3128")]),
@@ -839,11 +856,12 @@ mod tests {
             serde_json::json!(["api.github.com", "github.com"]),
             Some(serde_json::json!({ "hosts": ["github.com"] })),
         );
-        let planned = plan(&[("./gh".into(), gh)], &[], None, None, None, counter()).unwrap();
+        let planned = plan(&[("./gh".into(), gh)], &[], None, None, None, &[], counter()).unwrap();
         let (shared, git) = (planned.proxy.unwrap(), planned.git.unwrap());
         let i = Intercept {
             port: shared.port,
             hosts: shared.hosts,
+            caches: Vec::new(),
             git: Some(git),
             lfs: None,
             proxy_env: Vec::new(),
@@ -870,19 +888,20 @@ mod tests {
         );
         gh.pinned.lfs = Some(claim::Lfs { hosts: vec!["github.com".into()], upload: "git.push".into() });
         let selected = [("./gh".to_string(), gh.clone())];
-        let planned = plan(&selected, &[], None, None, None, counter()).unwrap();
+        let planned = plan(&selected, &[], None, None, None, &[], counter()).unwrap();
         let ports_of = |p: &Planned| (p.proxy.as_ref().map(|p| p.port), p.git.as_ref().map(|g| g.port), p.lfs);
         assert_eq!(ports_of(&planned), (Some(29000), Some(29001), Some(29002)));
-        let again = plan(&selected, &planned.claims, Some(29001), Some(29000), Some(29002), counter()).unwrap();
+        let again = plan(&selected, &planned.claims, Some(29001), Some(29000), Some(29002), &[], counter()).unwrap();
         assert_eq!(ports_of(&again), (Some(29001), Some(29000), Some(29002)));
-        assert_eq!(plan(&selected, &planned.claims, Some(29000), Some(29001), Some(80), counter()).unwrap().lfs, Some(29002));
+        assert_eq!(plan(&selected, &planned.claims, Some(29000), Some(29001), Some(80), &[], counter()).unwrap().lfs, Some(29002));
         gh.pinned.lfs = None;
-        assert_eq!(plan(&[("./gh".into(), gh)], &[], None, None, Some(29002), counter()).unwrap().lfs, None);
+        assert_eq!(plan(&[("./gh".into(), gh)], &[], None, None, Some(29002), &[], counter()).unwrap().lfs, None);
 
         let (shared, git) = (planned.proxy.unwrap(), planned.git.unwrap());
         let i = Intercept {
             port: shared.port,
             hosts: shared.hosts,
+            caches: Vec::new(),
             git: Some(git),
             lfs: planned.lfs,
             proxy_env: Vec::new(),
@@ -898,7 +917,7 @@ mod tests {
 
     #[test]
     fn records_round_trip_through_toml() {
-        let mut rec = plan(&[("./s".into(), sentry_cli())], &[], None, None, None, counter()).unwrap().claims;
+        let mut rec = plan(&[("./s".into(), sentry_cli())], &[], None, None, None, &[], counter()).unwrap().claims;
         rec[0].files = render_files(&sentry_cli(), &rec[0], "/home/dev", "dev", &[]).0;
         #[derive(Serialize, Deserialize, PartialEq, Debug)]
         struct Wrap {
@@ -907,7 +926,8 @@ mod tests {
         }
         let intercept = Intercept {
             port: 29003,
-            hosts: vec!["api.github.com".into()],
+            hosts: vec!["api.github.com".into(), "registry.npmjs.org".into()],
+            caches: vec!["registry.npmjs.org".into()],
             git: Some(ProxyPort { port: 29004, hosts: vec!["github.com".into()] }),
             lfs: None,
             proxy_env: vars(&[("HTTPS_PROXY", "http://corp:3128"), ("NO_PROXY", "")]),
@@ -917,5 +937,62 @@ mod tests {
         let w = Wrap { claims: rec, intercept: Some(intercept) };
         let text = toml::to_string(&w).unwrap();
         assert_eq!(toml::from_str::<Wrap>(&text).unwrap(), w);
+        let mut bare = w;
+        bare.intercept.as_mut().unwrap().caches.clear();
+        let text = toml::to_string(&bare).unwrap();
+        assert!(!text.contains("caches"), "{text}");
+        assert_eq!(toml::from_str::<Wrap>(&text).unwrap(), bare);
+    }
+
+    fn npm_and_cargo() -> Vec<String> {
+        ["index.crates.io", "registry.npmjs.org", "static.crates.io"].map(String::from).to_vec()
+    }
+
+    #[test]
+    fn cache_hosts_open_the_shared_port_without_claims_kept_across_rebuilds() {
+        let planned = plan(&[], &[], None, None, None, &npm_and_cargo(), counter()).unwrap();
+        assert!(planned.claims.is_empty() && planned.git.is_none() && planned.lfs.is_none());
+        assert_eq!(planned.proxy, Some(ProxyPort { port: 29000, hosts: npm_and_cargo() }));
+        assert_eq!(planned.caches, npm_and_cargo());
+        let again = plan(&[], &[], Some(29007), None, None, &npm_and_cargo(), counter()).unwrap();
+        assert_eq!(again.proxy.map(|p| p.port), Some(29007));
+        // No cache host and no claim: no port, whatever was kept.
+        let none = plan(&[], &[], Some(29007), None, None, &[], counter()).unwrap();
+        assert_eq!((none.proxy, none.caches), (None, Vec::new()));
+
+        // Next to a base-URL claim's listeners.
+        let selected = vec![("./s".to_string(), sentry_cli())];
+        let planned = plan(&selected, &[], None, None, None, &npm_and_cargo(), counter()).unwrap();
+        assert_eq!(planned.proxy.map(|p| (p.port, p.hosts)), Some((29003, npm_and_cargo())));
+
+        let i = Intercept {
+            port: 29000,
+            hosts: npm_and_cargo(),
+            caches: npm_and_cargo(),
+            git: None,
+            lfs: None,
+            proxy_env: Vec::new(),
+            bundle: "/b".into(),
+            installed: None,
+        };
+        let spec = broker_spec(&[], Some(&i)).expect("a broker file without claims");
+        let text = brokerfile::serialize(&spec);
+        assert_eq!(text, "proxy-listen 29000 index.crates.io registry.npmjs.org static.crates.io\n");
+        assert_eq!(brokerfile::parse(&text), Ok(spec));
+    }
+
+    #[test]
+    fn a_host_an_intercept_claim_takes_stays_the_claims() {
+        let npm = intercept_of(
+            "npm",
+            serde_json::json!(["registry.npmjs.org", "static.crates.io"]),
+            Some(serde_json::json!({ "hosts": ["static.crates.io"] })),
+        );
+        let selected = vec![("./npm".to_string(), npm)];
+        let planned = plan(&selected, &[], None, None, None, &npm_and_cargo(), counter()).unwrap();
+        // Bound once; the claim's git host stays on git's port alone.
+        assert_eq!(planned.proxy.unwrap().hosts, ["index.crates.io", "registry.npmjs.org"]);
+        assert_eq!(planned.git.unwrap().hosts, ["static.crates.io"]);
+        assert_eq!(planned.caches, ["index.crates.io"]);
     }
 }

@@ -14,9 +14,9 @@
 //! misses while another fetches the same URL waits for that fetch, then
 //! reads the blob; when that fetch kept nothing it fetches for itself,
 //! without keeping.
-
-// Nothing dispatches an intercepted connection here yet.
-#![cfg_attr(not(test), allow(dead_code))]
+//!
+//! Without a store (it can't be opened) [`pass_through`] answers every
+//! request as one that isn't kept.
 
 pub mod store;
 pub mod tarball;
@@ -60,8 +60,20 @@ pub enum Served {
     /// than the cap, a failed fetch, or one that waited on a fetch that
     /// kept nothing.
     Missed,
-    /// Not a tarball request.
+    /// Not a tarball request, or no store.
     Passed,
+}
+
+impl Served {
+    /// The `access.log` verdict.
+    pub fn marker(self) -> &'static str {
+        match self {
+            Served::Hit => "hit",
+            Served::Stored => "stored",
+            Served::Missed => "missed",
+            Served::Passed => "passed",
+        }
+    }
 }
 
 /// One request answered, for the caller's log.
@@ -98,33 +110,7 @@ impl Cache {
         conn: &mut BufReader<S>,
         log: &mut dyn FnMut(&Exchange),
     ) {
-        loop {
-            let head = match head::read_head(conn) {
-                Ok(Some(head)) => head,
-                Ok(None) => return,
-                Err(e) => {
-                    if let Some(why) = super::refusal(&e) {
-                        let r = Refusal::new(why.status(), "refused", why.to_string());
-                        let _ = conn.get_mut().write_all(&r.response(None, true));
-                        let _ = conn.get_mut().flush();
-                        log(&Exchange {
-                            method: String::new(),
-                            path: String::new(),
-                            status: r.status,
-                            served: Served::Passed,
-                            reason: Some(r.reason),
-                            keep: false,
-                        });
-                    }
-                    return;
-                }
-            };
-            let x = self.request(fetch, host, &head, conn);
-            log(&x);
-            if !x.keep || conn.get_mut().flush().is_err() {
-                return;
-            }
-        }
+        serve_each(conn, log, |head, conn| self.request(fetch, host, head, conn));
     }
 
     /// One request, its head read from `conn` (which sits at its body).
@@ -238,6 +224,58 @@ impl Cache {
             }
         }
         answered
+    }
+}
+
+/// [`Cache::serve`] without a store: every request passed through, none kept.
+pub fn pass_through<S: Read + Write>(fetch: &dyn Fetch, host: &str, conn: &mut BufReader<S>, log: &mut dyn FnMut(&Exchange)) {
+    serve_each(conn, log, |head, conn| {
+        let path = head.target.path().to_string();
+        let url = format!("https://{host}{path}");
+        let mut x = Exchange { method: head.method.clone(), path, status: 0, served: Served::Passed, reason: None, keep: false };
+        match pass(fetch, &url, head, conn, &mut x) {
+            Ok(keep) => x.keep = keep,
+            Err(e) => {
+                x.reason.get_or_insert_with(|| e.to_string());
+            }
+        }
+        x
+    });
+}
+
+/// Each request on `conn` answered by `one`, until either side closes or one
+/// leaves the connection unusable.
+fn serve_each<S: Read + Write>(
+    conn: &mut BufReader<S>,
+    log: &mut dyn FnMut(&Exchange),
+    mut one: impl FnMut(&RequestHead, &mut BufReader<S>) -> Exchange,
+) {
+    loop {
+        let head = match head::read_head(conn) {
+            Ok(Some(head)) => head,
+            Ok(None) => return,
+            Err(e) => {
+                if let Some(why) = super::refusal(&e) {
+                    let r = Refusal::new(why.status(), "refused", why.to_string());
+                    let _ = conn.get_mut().write_all(&r.response(None, true));
+                    let _ = conn.get_mut().flush();
+                    log(&Exchange {
+                        method: String::new(),
+                        path: String::new(),
+                        status: r.status,
+                        served: Served::Passed,
+                        reason: Some(r.reason),
+                        keep: false,
+                    });
+                }
+                return;
+            }
+        };
+        let x = one(&head, conn);
+        log(&x);
+        if !x.keep || conn.get_mut().flush().is_err() {
+            return;
+        }
     }
 }
 

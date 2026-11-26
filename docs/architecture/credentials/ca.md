@@ -98,8 +98,9 @@ Code: `src/credentials/trust.rs` (`BUNDLES`, `PROBE_SCRIPT`,
 `reinstall_running`, `refresh_trust`).
 
 An instance with a shared proxy port (an `intercept` claim;
-[images and features](../instances/images-and-features.md#credential-claims))
-trusts the CA through its system bundle, the file the CA variables on its
+[images and features](../instances/images-and-features.md#credential-claims);
+or a `caches` entry binding registry hosts,
+[package cache](../daemon/package-cache.md#wiring)) trusts the CA through its system bundle, the file the CA variables on its
 env name (`Intercept::bundle`, probed from the image at create). The
 install is `trust::INSTALL_SCRIPT` exec'd as root with `PATH` pinned, the
 bundle as `$1` and on stdin the CA's PEM followed by the Mozilla set

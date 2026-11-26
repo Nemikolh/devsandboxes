@@ -15,7 +15,8 @@ fence*, *sentry*, *Sentry's org fence*) and [git-gateway](../../plans/active/git
 [status](../../status.md#credentials).
 
 Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
-`src/broker/policy.rs` (`decide`, `admit_intercept`, `intercept_claim`,
+`src/broker/policy.rs` (`decide`, `admit_intercept`, `admit_connect`,
+`Intercepted`, `intercept_claim`,
 `Sources`, `Outcome`, `Action`, `Injection`, `Phantom`, `inject`,
 `strip`, `fence_of`, `fence_for`, `graphql_scopes`, `check_org`,
 `OrgList`, `secrets`), `src/broker/presence.rs` (`reads_body`, `http`,
@@ -469,10 +470,12 @@ refusal-shaped.
 one trailing dot dropped), then `Service::open_intercept`:
 
 1. **Admitted before any TLS**: `state.toml` is read and
-   `policy::admit_intercept` (steps 1 and 2) must find the claim. The
-   helper has already answered `200`, so a refusal can't be an HTTP
-   answer: the stream is closed, with an `access.log` line (`refused`,
-   `status` 0).
+   `policy::admit_connect` must find the claim (`policy::admit_intercept`,
+   steps 1 and 2) or, for port 443, a package cache host the caller's
+   record lists (`Intercept::caches`; [cache hosts](#cache-hosts)). A
+   claim wins a host both name. The helper has already answered `200`,
+   so a refusal can't be an HTTP answer: the stream is closed, with an
+   `access.log` line (`refused`, `status` 0).
 2. **The leaf**: `Service::leaf` loads the member CA
    ([ca](ca.md)) at the first intercepted connection
    (`MemberCa::load_or_create`, kept in the `Service` behind an
@@ -496,6 +499,24 @@ matched by host, injection, redaction, and the upstream call to
 `https://<host><path>` over the host's own TLS, as in base-URL mode.
 `Location` passes as is and `rewrite` isn't applied. The connection
 closes with a TLS `close_notify`.
+
+### Cache hosts
+
+A cache host is a registry host the instance's `caches` binds
+([package cache](../daemon/package-cache.md#wiring)) that no intercept
+claim takes; an instance with no claim at all has them too. Admitted
+that way, its connection goes through the same leaf and handshake, then
+`Service::serve_packages` hands the plaintext stream to
+`packages::Cache::serve` with the service's upstream client (`Dial`:
+the one claims use, through `Fetch`). Neither policy nor phantoms apply
+there: the cache injects nothing and keeps only what `keepable` allows.
+The `Cache` is one per `Service`, opened at the first cache host's
+connection from `daemon_config::package_store` and `[packages] max-gib`
+(`Service::packages`); a store that can't be opened is tried again next
+time, and meanwhile `packages::pass_through` answers the connection
+uncached, each line's `reason` naming why. Each request leaves one
+`access.log` line of kind `packages`, its verdict how it was served
+(`Served::marker`: `hit`, `stored`, `missed`, `passed`).
 
 ## Renewal
 
@@ -682,7 +703,8 @@ take it past 10 MiB (`MAX_BYTES`). Fields: `time` (RFC 3339 UTC),
 `instance`, `instance_id`, `incarnation`, `kind`, `credential`, `method`,
 `route` (the path before injection, query dropped), `scope`, `verdict`
 (`allow`, `uninjected`, `outside`, `refused`, `pending`, `denied`,
-`leak`, `error`), `reason`, `status`, `phantom` (`own`, `other-claim`,
+`leak`, `error`; for kind `packages`, a [cache host](#cache-hosts)'s
+request, `hit`, `stored`, `missed`, `passed`), `reason`, `status`, `phantom` (`own`, `other-claim`,
 `foreign`), `refreshed: true` when the call renewed the token, and for a
 held call `request` (its id) and `decided` (`once`, `instance`,
 `always`, `deny`, `timeout`). An intercepted connection closed before any

@@ -74,7 +74,7 @@ pub(crate) fn instance(key: &str, claims: Vec<InstanceClaim>) -> Instance {
 pub(crate) fn claims(selected: &[claim::Claim], phantoms: &[&str]) -> Vec<InstanceClaim> {
     let selected: Vec<(String, claim::Claim)> = selected.iter().map(|c| (format!("./{}", c.kind), c.clone())).collect();
     let mut next = phantoms.iter();
-    plan(&selected, &[], None, None, None, |_| Ok(next.next().unwrap().to_string())).unwrap().claims
+    plan(&selected, &[], None, None, None, &[], |_| Ok(next.next().unwrap().to_string())).unwrap().claims
 }
 
 /// `web-1` with sentry (+ anth) and `other` with sentry.
@@ -590,6 +590,7 @@ pub(crate) fn with_lfs(inst: &mut Instance) {
     inst.intercept = Some(crate::credentials::instance::Intercept {
         port: 29003,
         hosts: vec!["api.github.com".into()],
+        caches: Vec::new(),
         git: None,
         lfs: Some(LFS_PORT),
         proxy_env: Vec::new(),

@@ -2777,6 +2777,101 @@ mod tests {
         });
     }
 
+    /// The package cache end to end: a sandbox with `caches = ["npm"]` and
+    /// no claim, two instances of it each `npm pack`ing one tiny package
+    /// from the real registry through `HTTPS_PROXY`, trusting the broker's
+    /// leaf through `NODE_EXTRA_CA_CERTS`. The first instance's download
+    /// lands in the daemon's store, the second's is a hit. Needs the
+    /// network to `registry.npmjs.org`.
+    #[cfg(unix)]
+    #[test_utils::docker_test(helper)]
+    fn package_cache_end_to_end_with_docker() -> Result<(), String> {
+        use std::net::ToSocketAddrs;
+        let reachable = ("registry.npmjs.org", 443).to_socket_addrs().ok().and_then(|mut a| a.next()).is_some_and(|a| {
+            std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(5)).is_ok()
+        });
+        if !reachable {
+            return Err("no network to registry.npmjs.org".into());
+        }
+        isolated("package_cache_e2e_child")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_cache_e2e_child() {
+        use std::sync::Arc;
+
+        const URL: &str = "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz";
+        let Some(root) = isolated_root("package_cache_e2e_child") else { return };
+        let (repo, cfg) = (root.join("repo"), root.join("cfg"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let name = format!("pkgc-e2e-{}", std::process::id());
+        std::fs::write(
+            cfg.join(CONFIG_FILE),
+            format!("[sandbox.{name}]\nfolder = \"../repo\"\nimage = \"node:22-slim\"\ncaches = [\"npm\"]\n"),
+        )
+        .unwrap();
+        let store = root.join("packages");
+        let upstream = crate::broker::upstream::Upstream::from_host().unwrap();
+        let service = Arc::new(
+            crate::broker::serve::Service::new(State::path().unwrap(), Ok(upstream)).unwrap().with_packages(&store, 1 << 30),
+        );
+        let log_path = State::path().unwrap().parent().unwrap().join(crate::broker::audit::FILE);
+        let tarball_verdicts = || -> Vec<String> {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            log.lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .filter(|l| l["kind"] == "packages" && l["route"] == "/is-number/-/is-number-7.0.0.tgz")
+                .map(|l| l["verdict"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let project = services::project_id(&cfg).unwrap();
+        let instances = [format!("{name}-a"), format!("{name}-b")];
+        let cleanup = || {
+            for instance in &instances {
+                crate::commands::rm::remove_container(&format!("{NAME_PREFIX}{instance}"), &project, instance);
+            }
+        };
+        crate::test_support::with_cleanup(cleanup, || {
+            for (n, instance) in instances.iter().enumerate() {
+                run(&cfg, Some(name.clone()), Some(instance.clone()), None, None, RunExtras::default()).unwrap();
+                let state = State::load().unwrap();
+                let info = state.instances.get(instance).expect("instance recorded");
+                assert!(info.claims.is_empty(), "{:?}", info.claims);
+                let intercept = info.intercept.clone().expect("an intercept side");
+                assert_eq!(intercept.caches, ["registry.npmjs.org"]);
+                assert!(intercept.installed.is_some(), "the member CA installed");
+                let bridge = crate::devsbd::bridge::spawn_brokered(instance, info, service.clone()).unwrap();
+                assert_eq!(bridge.outcome(std::time::Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
+
+                // The helper answers 503 itself until it has seen the bridge's caps.
+                let script = "cd \"$(mktemp -d)\" && for i in $(seq 50); do \
+                     out=$(npm pack --fetch-retries=0 is-number@7.0.0 2>&1) && break; sleep 0.2; done; echo \"pack=$out\"";
+                let argv =
+                    crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), script.into()], false);
+                let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+                assert!(out.lines().any(|l| l.ends_with("is-number-7.0.0.tgz")), "{out}");
+                // A line lands after its answer.
+                let mut verdicts = tarball_verdicts();
+                for _ in 0..50 {
+                    if verdicts.len() > n {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    verdicts = tarball_verdicts();
+                }
+                assert_eq!(verdicts, ["stored", "hit"][..=n], "{out}");
+                let store = crate::broker::packages::store::Store::open(&store, 1 << 30).unwrap();
+                assert!(store.lookup(URL).is_some(), "{URL} kept");
+                drop(bridge);
+            }
+        });
+    }
+
     /// git wired for the github fixture's git-host claim, no network: git's
     /// own proxy port and CA for `https://github.com/`, the ssh form and the
     /// fenced owner's spelling rewritten, devsbd's credential helper handing

@@ -71,6 +71,10 @@
 //! A git smart-HTTP request ([`route::git_service`]) is refused in git's
 //! shape whatever the claim's: git prints a text body.
 //!
+//! A `CONNECT` to a package cache host the caller's record binds and no
+//! claim takes is admitted by [`admit_connect`] and never reaches these
+//! steps: the package cache serves it (`super::packages`).
+//!
 //! Not here yet: token and registration endpoints a claim marks (no claim
 //! field for them), REST body inputs in the fence, `presence` `ref` entries
 //! (git pushes).
@@ -259,14 +263,20 @@ fn internal(why: impl std::fmt::Display) -> Refusal {
     Refusal::new(500, "error", why.to_string())
 }
 
-/// Step 1: the caller's record, carrying claims.
-fn known<'a>(state: &'a State, caller: &Caller) -> Result<&'a Instance, Refusal> {
+/// The caller's record, by key and `instance_id`.
+fn record<'a>(state: &'a State, caller: &Caller) -> Result<&'a Instance, Refusal> {
     let Caller { instance: key, instance_id } = caller;
-    let inst = state
+    state
         .instances
         .get(key)
         .filter(|i| i.instance_id == *instance_id)
-        .ok_or_else(|| Refusal::refused(format!("instance `{key}` has no record on this host")))?;
+        .ok_or_else(|| Refusal::refused(format!("instance `{key}` has no record on this host")))
+}
+
+/// Step 1: the caller's record, carrying claims.
+fn known<'a>(state: &'a State, caller: &Caller) -> Result<&'a Instance, Refusal> {
+    let key = &caller.instance;
+    let inst = record(state, caller)?;
     if inst.claims.is_empty() {
         return Err(Refusal::refused(format!("instance `{key}` claims no credential")));
     }
@@ -292,6 +302,31 @@ pub fn admit_intercept<'a>(state: &'a State, caller: &Caller, host: &str, port: 
     intercept_claim(inst, host, port).ok_or_else(|| {
         Refusal::refused(format!("`{host}:{port}` is no intercepted upstream of instance `{}`", caller.instance))
     })
+}
+
+/// What an intercepted `host:port` is for its instance.
+#[derive(Debug)]
+pub enum Intercepted<'a> {
+    /// An intercept claim's upstream: the claim's policy applies.
+    Claim(&'a InstanceClaim),
+    /// A package cache host its record binds (`Intercept::caches`) that no
+    /// claim takes: served by the package cache, no policy, no phantom.
+    Cache,
+}
+
+/// [`admit_intercept`], else a cache host of the caller's record, port 443
+/// only: a claim wins a host both name.
+pub fn admit_connect<'a>(state: &'a State, caller: &Caller, host: &str, port: u16) -> Result<Intercepted<'a>, Refusal> {
+    let refused = match admit_intercept(state, caller, host, port) {
+        Ok(c) => return Ok(Intercepted::Claim(c)),
+        Err(r) => r,
+    };
+    let inst = record(state, caller)?;
+    let cached = inst.intercept.as_ref().is_some_and(|i| i.caches.iter().any(|h| h == host));
+    match port == 443 && cached {
+        true => Ok(Intercepted::Cache),
+        false => Err(refused),
+    }
 }
 
 fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context) -> Result<Action, Refusal> {

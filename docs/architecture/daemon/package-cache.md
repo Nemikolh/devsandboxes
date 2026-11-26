@@ -8,11 +8,60 @@ pnpm check `integrity` against the lockfile, cargo checks the index
 checksum. The daemon parses no registry metadata.
 
 Code: `src/broker/packages/mod.rs` (`Cache`, `Fetch`, `Exchange`,
-`Served`, `keepable`, `fillable`, `Fill`, `Flights`),
+`Served`, `pass_through`, `keepable`, `fillable`, `Fill`, `Flights`),
 `src/broker/packages/tarball.rs` (`is_tarball`),
 `src/broker/packages/store.rs` (`Store`, `Entry`, `url_key`,
 `LOW_WATER`), `src/daemon_config.rs` (`PackagesConfig`,
-`package_store_from`), `src/key_guard.rs` (`Guard::with_package_store`).
+`package_store_from`), `src/key_guard.rs` (`Guard::with_package_store`),
+`src/config.rs` (`cache_hosts`, `SandboxProperties::cache_hosts`),
+`src/credentials/instance.rs` (`plan`, `Intercept::caches`),
+`src/commands/run/claims.rs` (`wire`, `side_env`), `src/broker/policy.rs`
+(`admit_connect`), `src/broker/serve.rs` (`Service::serve_packages`,
+`Service::packages`, `Dial`).
+
+## Wiring
+
+An instance's `caches` entries bind their tool's public registry hosts,
+whatever the entry's scope (`config::cache_hosts`):
+
+| `caches` | Hosts |
+| --- | --- |
+| `npm`, `pnpm` | `registry.npmjs.org` |
+| `yarn` | `registry.npmjs.org`, `registry.yarnpkg.com` |
+| `cargo` | `index.crates.io`, `static.crates.io` |
+| `go`, `pip` | none |
+
+Private and scoped registries aren't bound: they keep going direct.
+
+`run`'s `claims::wire` binds them on unix only, with or without
+credential claims, and whether or not `brokered_here` lets claims through
+(the cache holds no credential). They go on the instance's shared proxy
+port through the same intercept path claims use
+([broker](../credentials/broker.md#intercept-mode)):
+`credentials::instance::plan` opens the port for them alone when no claim
+does (from `PORTS`, kept across `rebuild`) and merges them into its
+`hosts`, recording them as `Intercept::caches`. A host an intercept claim
+takes (on either port) stays the claim's: its policy and phantoms apply,
+nothing is cached. The helper's broker file lists the port and its hosts
+(`instance::broker_spec`, written for an intercept side even without
+claims), so the helper answers their `CONNECT`s and hands them to the
+daemon.
+
+The container gets `HTTPS_PROXY`, `NO_PROXY` and the CA variables as for
+an intercept claim (`instance::intercept_env`), plus `CARGO_HTTP_CAINFO`
+at the same system bundle when cargo's hosts are cache hosts
+(`claims::side_env`). The member CA covers the cache hosts and is
+installed at create and reinstalled at `start` like a claim's
+([ca](../credentials/ca.md#trust-in-containers)).
+
+The broker admits a `CONNECT` to port 443 of a cache host the caller's
+record lists (`policy::admit_connect`), terminates its TLS with the
+member CA's leaf, and hands the plaintext to `Cache::serve`
+([broker](../credentials/broker.md#cache-hosts)). Each request leaves an
+`access.log` line of kind `packages` whose verdict is `Served::marker`:
+`hit`, `stored`, `missed` or `passed`. A store that can't be opened
+leaves the connection served uncached (`pass_through`), the reason on
+each line.
 
 ## The serving core
 

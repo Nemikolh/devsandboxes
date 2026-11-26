@@ -3,8 +3,9 @@
 //! which of the features' claims apply here, the home's credential and
 //! approval each resolves to, and the phantoms, listeners, env and phantom
 //! files the instance gets (`credentials::instance`, pure); for intercept
-//! claims the shared proxy port, its env, and the member CA's trust in the
-//! container (`credentials::trust`); for git-host claims git's own port,
+//! claims and the package cache's hosts the shared proxy port, its env, and
+//! the member CA's trust in the container (`credentials::trust`); for
+//! git-host claims git's own port,
 //! its settings and the boot check (`credentials::git`).
 
 use std::path::Path;
@@ -137,8 +138,11 @@ pub(super) struct Proxying<'a> {
 /// claim version its credential hasn't approved (recorded pending first, for
 /// `devsandbox access approve`), unless `unapproved` asks and it's approved.
 /// A claim with no credential here is wired
-/// anyway, so a later `login` works without a rebuild. With intercept
-/// claims, the member CA covers their hosts before the container exists.
+/// anyway, so a later `login` works without a rebuild. The `caches`
+/// entries' registry hosts (`SandboxProperties::cache_hosts`) are bound for
+/// the package cache, claims or not, but for a host an intercept claim
+/// takes. With intercept claims or cache hosts, the member CA covers them
+/// before the container exists.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire(
     dir: &Path,
@@ -159,20 +163,32 @@ pub(super) fn wire(
     };
     let mut wired =
         Wired { incarnation, claims: Vec::new(), intercept: None, ca: None, env: Vec::new(), git: Vec::new() };
-    if found.is_empty() {
+    let kept = match found.is_empty() {
+        true => Vec::new(),
+        false => brokered_here(dir, instance::select(found)?)?.unwrap_or_default(),
+    };
+    // Not behind `brokered_here`: the cache holds no credential. Off unix
+    // there's no daemon to serve it.
+    let cache_hosts = if cfg!(unix) { props.cache_hosts() } else { Vec::new() };
+    if kept.is_empty() && cache_hosts.is_empty() {
         return Ok(wired);
     }
-    let kept = instance::select(found)?;
-    let Some(kept) = brokered_here(dir, kept)? else {
-        return Ok(wired);
-    };
-    check_credentials(props, profile, &kept, unapproved, prior.map(|_| instance))?;
+    if !kept.is_empty() {
+        check_credentials(props, profile, &kept, unapproved, prior.map(|_| instance))?;
+    }
     let prior_claims = prior.map(|i| i.claims.as_slice()).unwrap_or_default();
     let prior_port = prior.and_then(|i| i.intercept.as_ref()).map(|i| i.port);
     let prior_git_port = prior.and_then(|i| i.intercept.as_ref()).and_then(|i| i.git.as_ref()).map(|g| g.port);
     let prior_lfs_port = prior.and_then(|i| i.intercept.as_ref()).and_then(|i| i.lfs);
-    let planned =
-        instance::plan(&kept, prior_claims, prior_port, prior_git_port, prior_lfs_port, instance::mint_phantom)?;
+    let planned = instance::plan(
+        &kept,
+        prior_claims,
+        prior_port,
+        prior_git_port,
+        prior_lfs_port,
+        &cache_hosts,
+        instance::mint_phantom,
+    )?;
     let mut claims = planned.claims;
     for ((_, claim), record) in kept.iter().zip(claims.iter_mut()) {
         wired.env.extend(instance::env(claim, record));
@@ -195,15 +211,14 @@ pub(super) fn wire(
         let intercept = Intercept {
             port: shared.port,
             hosts: shared.hosts,
+            caches: planned.caches,
             git: planned.git,
             lfs: planned.lfs,
             proxy_env: proxying.proxy_env,
             bundle: probe_bundle(proxying.image),
             installed: None,
         };
-        wired.env.extend(instance::intercept_env(&intercept, &proxying.aliases));
-        let knobs = kept.iter().filter_map(|(_, c)| c.wiring.ca.as_ref());
-        wired.env.extend(knobs.map(|ca| (ca.env.clone(), intercept.bundle.clone())));
+        wired.env.extend(side_env(&intercept, &kept, &proxying.aliases));
         if let Some(git) = &intercept.git {
             wired.git = crate::credentials::git::entries(&git.hosts, &proxying.owners, git.port, &intercept.bundle);
             // cargo's libgit2 fetcher skips URL-scoped proxies: it'd take the
@@ -214,6 +229,18 @@ pub(super) fn wire(
         wired.intercept = Some(intercept);
     }
     Ok(wired)
+}
+
+/// The container env of `intercept`: `instance::intercept_env`, each kept
+/// claim's CA variable and, when cargo's registry goes to the package
+/// cache, `CARGO_HTTP_CAINFO`, all at the system bundle.
+fn side_env(intercept: &Intercept, kept: &[(String, Claim)], aliases: &[String]) -> Vec<(String, String)> {
+    let mut env = instance::intercept_env(intercept, aliases);
+    let knobs = kept.iter().filter_map(|(_, c)| c.wiring.ca.as_ref()).map(|ca| ca.env.clone());
+    let cargo = crate::config::cache_hosts("cargo").iter().any(|h| intercept.caches.iter().any(|c| c == h));
+    let cargo = cargo.then(|| "CARGO_HTTP_CAINFO".to_string());
+    env.extend(knobs.chain(cargo).map(|var| (var, intercept.bundle.clone())));
+    env
 }
 
 #[cfg(unix)]
@@ -236,7 +263,7 @@ fn probe_bundle(image: &str) -> String {
 
 #[cfg(not(unix))]
 fn probe_bundle(_: &str) -> String {
-    unreachable!("claims aren't wired off unix (`brokered_here`)")
+    unreachable!("neither claims (`brokered_here`) nor cache hosts are wired off unix")
 }
 
 /// The member CA cert covering `hosts`, reissued when they're new to it.
@@ -294,8 +321,8 @@ fn install_in(container: &str, bundle: &str, pem: &str) -> Result<(), String> {
     backend().run_with_stdin(&args, trust::install_input(pem).as_bytes()).map_err(|e| format!("{e:#}"))
 }
 
-/// The reissued `pem` into every other running instance with intercept
-/// claims that doesn't have it yet; a stopped one gets it at its next
+/// The reissued `pem` into every other running instance with an intercept
+/// side that doesn't have it yet; a stopped one gets it at its next
 /// `start` ([`refresh_trust`]).
 #[cfg(unix)]
 pub(super) fn reinstall_running(except: &str, pem: &str) {
@@ -549,6 +576,66 @@ mod tests {
             &["type=volume,source=v,target=/home/dev/.cache".into(), "type=bind,source=/a,target=/b".into()],
         );
         assert_eq!(got, ["/workspaces/repo", "/host/.git", "/home/dev/.cache", "/b"]);
+    }
+
+    /// The intercept side of a sandbox with `caches` and no claims, as
+    /// `wire` builds it.
+    fn cache_side(caches: &str) -> Intercept {
+        let config = crate::config::Config::parse(&format!("[sandbox.s]\nimage = \"x\"\ncaches = {caches}\n")).unwrap();
+        let props = config.resolve_sandbox("s").unwrap().properties;
+        let planned = instance::plan(&[], &[], None, None, None, &props.cache_hosts(), |_| unreachable!()).unwrap();
+        let shared = planned.proxy.expect("a shared port");
+        Intercept {
+            port: shared.port,
+            hosts: shared.hosts,
+            caches: planned.caches,
+            git: planned.git,
+            lfs: planned.lfs,
+            proxy_env: Vec::new(),
+            bundle: "/etc/ssl/certs/ca-certificates.crt".into(),
+            installed: None,
+        }
+    }
+
+    #[test]
+    fn caches_without_claims_route_their_registries_through_the_shared_port() {
+        let i = cache_side(r#"["cargo", "npm", "go"]"#);
+        assert_eq!(i.caches, ["index.crates.io", "registry.npmjs.org", "static.crates.io"]);
+        assert_eq!(i.bound_hosts(), i.caches);
+        let env = side_env(&i, &[], &["db".into()]);
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("HTTPS_PROXY"), Some("http://127.0.0.1:29000"));
+        assert_eq!(get("NO_PROXY"), Some("localhost,127.0.0.1,::1,db"));
+        assert_eq!(get("NODE_EXTRA_CA_CERTS"), Some("/etc/ssl/certs/ca-certificates.crt"));
+        assert_eq!(get("CARGO_HTTP_CAINFO"), Some("/etc/ssl/certs/ca-certificates.crt"));
+
+        let i = cache_side(r#"["yarn"]"#);
+        assert_eq!(i.caches, ["registry.npmjs.org", "registry.yarnpkg.com"]);
+        assert!(!side_env(&i, &[], &[]).iter().any(|(k, _)| k == "CARGO_HTTP_CAINFO"));
+    }
+
+    #[test]
+    fn a_claim_keeps_its_ca_variable_next_to_cache_hosts() {
+        let mut claim = crate::credentials::home::tests::sentry();
+        claim.wiring.ca = Some(crate::credentials::claim::Ca { env: "SENTRY_CA".into() });
+        let kept = vec![("./s".to_string(), claim)];
+        let cargo = vec!["index.crates.io".to_string(), "static.crates.io".to_string()];
+        let planned = instance::plan(&kept, &[], None, None, None, &cargo, |_| Ok("p".into())).unwrap();
+        let shared = planned.proxy.unwrap();
+        assert_eq!(shared.hosts, ["de.sentry.io", "index.crates.io", "sentry.io", "static.crates.io", "us.sentry.io"]);
+        let i = Intercept {
+            port: shared.port,
+            hosts: shared.hosts,
+            caches: planned.caches,
+            git: None,
+            lfs: None,
+            proxy_env: Vec::new(),
+            bundle: "/b".into(),
+            installed: None,
+        };
+        let env = side_env(&i, &kept, &[]);
+        assert!(env.contains(&("SENTRY_CA".into(), "/b".into())), "{env:?}");
+        assert!(env.contains(&("CARGO_HTTP_CAINFO".into(), "/b".into())), "{env:?}");
     }
 
     #[cfg(unix)]

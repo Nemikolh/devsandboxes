@@ -19,6 +19,13 @@
 //! too: each request's handle forwarded to its stored `href` with its
 //! stored header. Every request leaves one `access.log` line.
 //!
+//! An intercepted connection to a package cache host the instance binds and
+//! no claim takes (`policy::admit_connect`) is handed, over the same TLS,
+//! to the package cache ([`super::packages`]) instead: no policy, no
+//! phantom, its `access.log` lines of kind `packages` with the verdict
+//! `packages::Served::marker`. A store that can't open passes its requests
+//! through uncached, the reason on each line.
+//!
 //! An `orgs.lists` route's answer is cut to the org fence's orgs
 //! ([`rewrite::org_list`]), refused when it's past the rewrite bound or
 //! isn't a JSON array.
@@ -45,6 +52,7 @@ use super::policy::{self, Action, Call, Context, Injection, Sources};
 use super::redact::Secrets;
 use super::refusal::{Refusal, reason_phrase};
 use super::upstream::{self, Body, Length, Request, Response, Upstream, UpstreamError};
+use super::packages::{self, Cache, Exchange, Fetch};
 use super::{github, graphql, guard, intercept, lfs, orgs, presence, rewrite, route};
 use crate::config::{Access, Config};
 use crate::credentials::answers;
@@ -75,6 +83,9 @@ const FENCE_HEADER: &str = "devsandbox-fence";
 /// What a `503` for an unreachable token endpoint asks the tool to wait.
 const RETRY_AFTER: u16 = 30;
 
+/// The `access.log` kind of a package cache host's connection.
+const PACKAGES_KIND: &str = "packages";
+
 pub struct Service {
     state: PathBuf,
     data: PathBuf,
@@ -97,6 +108,9 @@ pub struct Service {
     /// Loaded at the first intercepted connection, so a host that
     /// intercepts nothing never makes a CA key; a failed load is retried.
     ca: Mutex<Option<Arc<RwLock<MemberCa>>>>,
+    /// The package cache, opened at the first cache host's connection, so a
+    /// host that serves none never makes a store; a failed open is retried.
+    packages: Mutex<Option<Arc<Cache>>>,
     log: fn(&str),
     notices: Mutex<Notices>,
     /// Shows a notice: its subject (the popup's title after `devsandbox: `)
@@ -175,6 +189,7 @@ impl Service {
             private_hosts: BTreeSet::new(),
             lfs: Mutex::new(lfs::Store::new(lfs::MAX_PER_INSTANCE)),
             ca: Mutex::default(),
+            packages: Mutex::default(),
             github: Mutex::default(),
             orgs: Mutex::default(),
             log: |_| {},
@@ -221,6 +236,13 @@ impl Service {
         self.with_authority(host, authority)
     }
 
+    /// The package cache's store at `dir`, capped at `max` bytes.
+    #[cfg(test)]
+    pub fn with_packages(self, dir: &Path, max: u64) -> Service {
+        *self.packages.lock().unwrap() = Some(Arc::new(Cache::open(dir, max).unwrap()));
+        self
+    }
+
     #[cfg(test)]
     pub fn with_notify(mut self, notify: impl Fn(&str, &str) + Send + Sync + 'static) -> Service {
         self.notify = Box::new(notify);
@@ -265,14 +287,34 @@ impl Service {
         ca.leaf(host)
     }
 
+    /// The package cache, opened from `daemon.config.toml`'s cap at the
+    /// daemon's store dir when it isn't yet; why it can't be.
+    fn packages(&self) -> std::result::Result<Arc<Cache>, String> {
+        let mut slot = self.packages.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = &*slot {
+            return Ok(cache.clone());
+        }
+        let open = || -> Result<Cache> {
+            let max = crate::daemon_config::load()?.packages.max_bytes();
+            let dir = crate::daemon_config::package_store()?;
+            Cache::open(&dir, max).with_context(|| format!("the package store {}", dir.display()))
+        };
+        let cache = Arc::new(open().map_err(|e| format!("{e:#}"))?);
+        Ok(slot.insert(cache).clone())
+    }
+
     /// An intercepted stream admitted (before any TLS: devsbd already
     /// answered the `CONNECT`, so a refusal can only close it) and its TLS
-    /// handshake done; `None` when it was closed, with an `access.log` line
-    /// unless the client merely went away.
-    fn open_intercept(&self, caller: &Caller, host: &str, port: u16, stream: UnixStream) -> Option<Wire> {
+    /// handshake done, with whether it's a package cache host's; `None`
+    /// when it was closed, with an `access.log` line unless the client
+    /// merely went away.
+    fn open_intercept(&self, caller: &Caller, host: &str, port: u16, stream: UnixStream) -> Option<(Wire, bool)> {
         let mut line = self.line(caller);
         let admitted = match State::load_at(&self.state) {
-            Ok(state) => policy::admit_intercept(&state, caller, host, port).map(|c| c.kind.clone()),
+            Ok(state) => policy::admit_connect(&state, caller, host, port).map(|i| match i {
+                policy::Intercepted::Claim(c) => (c.kind.clone(), false),
+                policy::Intercepted::Cache => (PACKAGES_KIND.to_string(), true),
+            }),
             Err(e) => Err(Refusal::new(503, "error", format!("{e:#}"))),
         };
         let closed = |line: &mut Line, verdict: &str, reason: String| {
@@ -281,8 +323,8 @@ impl Service {
             self.audit.write(line);
             let _ = stream.shutdown(std::net::Shutdown::Both);
         };
-        let kind = match admitted {
-            Ok(kind) => kind,
+        let (kind, cache) = match admitted {
+            Ok(admitted) => admitted,
             Err(r) => {
                 closed(&mut line, r.verdict, r.reason);
                 return None;
@@ -307,7 +349,36 @@ impl Service {
                 return None;
             }
         }
-        Some(Wire::Tls(Box::new(tls)))
+        Some((Wire::Tls(Box::new(tls)), cache))
+    }
+
+    /// An admitted cache host's connection, through the package cache (or
+    /// uncached without a store), until either side closes.
+    fn serve_packages(&self, caller: &Caller, host: &str, wire: Wire) {
+        let mut conn = BufReader::new(wire);
+        let fetch = Dial { upstream: &self.upstream, authorities: &self.authorities, private_hosts: &self.private_hosts };
+        match self.packages() {
+            Ok(cache) => cache.serve(&fetch, host, &mut conn, &mut |x| self.log_exchange(caller, x, None)),
+            Err(why) => {
+                let why = format!("uncached, no package store: {why}");
+                packages::pass_through(&fetch, host, &mut conn, &mut |x| self.log_exchange(caller, x, Some(&why)))
+            }
+        }
+        let _ = conn.get_mut().flush();
+        conn.get_mut().close();
+    }
+
+    fn log_exchange(&self, caller: &Caller, x: &Exchange, why: Option<&str>) {
+        let line = Line {
+            kind: Some(PACKAGES_KIND.into()),
+            method: x.method.clone(),
+            route: route::path_only(&x.path).to_string(),
+            verdict: x.served.marker().into(),
+            reason: x.reason.clone().or_else(|| why.map(str::to_string)),
+            status: x.status,
+            ..self.line(caller)
+        };
+        self.audit.write(&line);
     }
 
     fn line(&self, caller: &Caller) -> Line {
@@ -1073,7 +1144,10 @@ impl Broker for Service {
         let (header, wire) = match header {
             ProxyHeader::Intercept { host, port } => {
                 let host = intercept::fold(&host);
-                let Some(wire) = self.open_intercept(caller, &host, port, stream) else { return };
+                let Some((wire, cache)) = self.open_intercept(caller, &host, port, stream) else { return };
+                if cache {
+                    return self.serve_packages(caller, &host, wire);
+                }
                 (ProxyHeader::Intercept { host, port }, wire)
             }
             base => (base, Wire::Plain(stream)),
@@ -1089,6 +1163,36 @@ impl Broker for Service {
             }
         }
         conn.get_mut().close();
+    }
+}
+
+/// The package cache's upstream calls through the service's client, a
+/// test's registry dialed at its authority with its private address allowed.
+struct Dial<'a> {
+    upstream: &'a std::result::Result<Upstream, String>,
+    authorities: &'a HashMap<String, String>,
+    private_hosts: &'a BTreeSet<String>,
+}
+
+impl Fetch for Dial<'_> {
+    fn send(&self, req: Request<'_>) -> io::Result<Response> {
+        let upstream = self.upstream.as_ref().map_err(|why| io::Error::other(why.clone()))?;
+        let rest = req.url.strip_prefix("https://").unwrap_or(req.url);
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let url = match self.authorities.get(host) {
+            Some(authority) => format!("https://{authority}{path}"),
+            None => req.url.to_string(),
+        };
+        let private = req.private || self.private_hosts.contains(host);
+        // Rebuilt, not moved: `Body` is invariant over its reader, and the
+        // request it goes in lives only as long as `url`.
+        #[allow(clippy::needless_match)]
+        let body = match req.body {
+            Body::Empty => Body::Empty,
+            Body::Length(n, r) => Body::Length(n, r),
+            Body::Chunked(r) => Body::Chunked(r),
+        };
+        upstream.send(Request { method: req.method, url: &url, headers: req.headers, body, private })
     }
 }
 

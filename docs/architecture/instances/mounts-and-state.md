@@ -63,7 +63,10 @@ In `materialize` / `run_container`:
   config root that lists it globally; `run` warns of each one every time
   (`global_cache_warning`). No home directory is involved, so the same
   target serves any `remoteUser`/`containerUser`; the host-created source
-  is as writable in the container as the workspace.
+  is as writable in the container as the workspace. Whatever the scope,
+  an npm, pnpm, yarn or cargo cache also sends its public registry's
+  traffic through the daemon's package store, which only the daemon
+  writes ([package cache](../daemon/package-cache.md#wiring)).
 - **`persist-shell-history`**: `shared-volumes/history/<instance_id>/` at
   `/commandhistory`, `HISTFILE` set in env and pinned in `~/.zshrc` /
   `~/.bashrc` (VS Code's shell integration resets the env value). A

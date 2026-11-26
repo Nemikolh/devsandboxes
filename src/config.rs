@@ -658,6 +658,14 @@ impl SandboxProperties {
         out
     }
 
+    /// Every registry host [`cache_hosts`] binds for the `caches` entries,
+    /// whatever their scope: sorted, once each.
+    pub fn cache_hosts(&self) -> Vec<String> {
+        let hosts: std::collections::BTreeSet<&str> =
+            self.caches().into_iter().flat_map(|(name, _)| cache_hosts(name).iter().copied()).collect();
+        hosts.into_iter().map(str::to_string).collect()
+    }
+
     /// The effective `identity`: an explicit one wins, else
     /// `updateRemoteUserUID = false` means [`Identity::Image`], else
     /// [`Identity::Host`].
@@ -1040,6 +1048,18 @@ pub fn known_cache(name: &str) -> Option<(&'static str, &'static str, &'static [
         "pip" => ("pip", "/var/cache/devsandbox/pip", &["PIP_CACHE_DIR"]),
         _ => return None,
     })
+}
+
+/// The registry hosts a `caches` entry binds to the daemon's package cache
+/// (docs/architecture/daemon/package-cache.md, *Wiring*): only the public
+/// ones, a private registry keeps going direct.
+pub fn cache_hosts(name: &str) -> &'static [&'static str] {
+    match name {
+        "pnpm" | "npm" => &["registry.npmjs.org"],
+        "yarn" => &["registry.npmjs.org", "registry.yarnpkg.com"],
+        "cargo" => &["index.crates.io", "static.crates.io"],
+        _ => &[],
+    }
 }
 
 /// Replace the devcontainer `${…}` variables devsandbox supports; unknown
@@ -3226,6 +3246,26 @@ extends = "a"
         assert_eq!(target, "/var/cache/devsandbox/cargo");
         assert_eq!(env, &["CARGO_HOME"]);
         assert!(known_cache("nope").is_none());
+    }
+
+    #[test]
+    fn caches_bind_their_public_registry_hosts() {
+        assert_eq!(cache_hosts("npm"), ["registry.npmjs.org"]);
+        assert_eq!(cache_hosts("pnpm"), ["registry.npmjs.org"]);
+        assert_eq!(cache_hosts("yarn"), ["registry.npmjs.org", "registry.yarnpkg.com"]);
+        assert_eq!(cache_hosts("cargo"), ["index.crates.io", "static.crates.io"]);
+        for name in ["go", "pip", "nope"] {
+            assert!(cache_hosts(name).is_empty(), "{name}");
+        }
+        let props = |caches: &str| {
+            let config = Config::parse(&format!("[sandbox.s]\nimage = \"x\"\ncaches = {caches}\n")).unwrap();
+            config.resolve_sandbox("s").unwrap().properties
+        };
+        assert_eq!(
+            props(r#"["yarn", { name = "npm", scope = "global" }, "go", "cargo"]"#).cache_hosts(),
+            ["index.crates.io", "registry.npmjs.org", "registry.yarnpkg.com", "static.crates.io"]
+        );
+        assert!(props(r#"["pip"]"#).cache_hosts().is_empty());
     }
 
     #[test]
