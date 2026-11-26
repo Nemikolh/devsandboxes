@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::*;
 use crate::broker::graphql::mark::mark;
@@ -214,7 +214,7 @@ fn a_marked_query_answered_as_github_would_prunes_to_the_unmarked_answer() {
   search(query: $q, type: REPOSITORY, first: 3) { repositoryCount nodes { ... on Repository { nameWithOwner } } }
   __type(name: "Issue") { name }
 }"#;
-    let m = mark(q).unwrap();
+    let m = mark(q, &Map::new()).unwrap();
     assert_eq!(m.introspection, BTreeSet::from(["__type".to_string()]));
     // What GitHub answers for the marked document: each marker the
     // document selects, for the concrete types it returns.

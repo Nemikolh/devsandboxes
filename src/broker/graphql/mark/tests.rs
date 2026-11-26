@@ -6,7 +6,7 @@ use crate::broker::graphql::{parse, Operation};
 const R: &str = "dsbx__t: __typename dsbx__id: databaseId dsbx__vis: visibility";
 
 fn marked(q: &str) -> String {
-    let m = mark(q).unwrap_or_else(|e| panic!("{q}: {e}")).query;
+    let m = mark(q, &Map::new()).unwrap_or_else(|e| panic!("{q}: {e}")).query;
     assert_eq!(unmarked(&m), q, "only insertions");
     m
 }
@@ -39,7 +39,7 @@ fn unmarked(m: &str) -> String {
 }
 
 fn refused(q: &str, want: &str) {
-    match mark(q) {
+    match mark(q, &Map::new()) {
         Err(e) => assert!(e.contains(want), "{want:?} not in {e:?}"),
         Ok(m) => panic!("{want:?}: marked {}", m.query),
     }
@@ -154,7 +154,7 @@ fn introspection_is_left_unmarked() {
 
 #[test]
 fn introspection_response_names_are_reported_from_every_query_selection() {
-    let names = |q: &str| mark(q).unwrap_or_else(|e| panic!("{q}: {e}")).introspection.into_iter().collect::<Vec<_>>();
+    let names = |q: &str| mark(q, &Map::new()).unwrap_or_else(|e| panic!("{q}: {e}")).introspection.into_iter().collect::<Vec<_>>();
     assert_eq!(names("{viewer{login}}"), Vec::<String>::new());
     assert_eq!(
         names(r#"{__schema{types{name}} t: __type(name:"Issue"){name} ... on Query{i: __schema{queryType{name}}} ...F} fragment F on Query{__type(name:"X"){name}}"#),
@@ -184,8 +184,41 @@ fn what_the_marker_pass_refuses() {
 }
 
 #[test]
+fn a_compare_against_another_fork_is_refused() {
+    let with = |q: &str, vars: serde_json::Value| mark(q, vars.as_object().unwrap());
+    let cmp = |head: &str| format!(r#"{{repository(owner:"a",name:"b"){{ref(qualifiedName:"main"){{compare(headRef:{head}){{aheadBy}}}}}}}}"#);
+    let fork = "names another fork of the network";
+    assert!(with(&cmp(r#""main""#), json!({})).is_ok());
+    assert!(with(&cmp(r#""alice:main""#), json!({})).unwrap_err().contains(fork));
+    assert!(with(&cmp(r#""""alice:main""""#), json!({})).unwrap_err().contains("isn't a string"), "a block string");
+
+    // Through a variable, its value or the operation's default.
+    let var = |default: &str| {
+        format!(r#"query($h: String{default}){{repository(owner:"a",name:"b"){{ref(qualifiedName:"main"){{compare(headRef:$h){{aheadBy}}}}}}}}"#)
+    };
+    assert!(with(&var(""), json!({ "h": "main" })).is_ok());
+    assert!(with(&var(""), json!({ "h": "alice:main" })).unwrap_err().contains(fork));
+    assert!(with(&var(r#" = "alice:main""#), json!({})).unwrap_err().contains(fork));
+    assert!(with(&var(r#" = "alice:main""#), json!({ "h": "main" })).is_ok());
+    assert!(with(&var(r#" = "main""#), json!({})).is_ok());
+    assert!(with(&var(""), json!({})).unwrap_err().contains("isn't a string"), "no value, no default");
+    assert!(with(&var(""), json!({ "h": 1 })).unwrap_err().contains("isn't a string"));
+
+    // Under an alias, an inline fragment or a named one.
+    let q = r#"{repository(owner:"a",name:"b"){r: ref(qualifiedName:"main"){c: compare(headRef:"alice:main"){aheadBy}}}}"#;
+    assert!(with(q, json!({})).unwrap_err().contains(fork));
+    let q = r#"{node(id:"x"){... on Ref{compare(headRef:"alice:main"){aheadBy}}}}"#;
+    assert!(with(q, json!({})).unwrap_err().contains(fork));
+    let q = r#"query($h: String!){node(id:"x"){...F}} fragment F on Ref{compare(headRef:$h){aheadBy}}"#;
+    assert!(with(q, json!({ "h": "alice:repo:main" })).unwrap_err().contains(fork));
+    assert!(with(q, json!({ "h": "main" })).is_ok());
+}
+
+#[test]
 fn every_type_is_marked_without_an_owner_cycle() {
-    let mut m = Markers::default();
+    let doc = document("{viewer{id}}").unwrap();
+    let vars = Map::new();
+    let mut m = Markers::new(&doc.ops[0], &vars);
     let types: Vec<&str> = schema::interfaces().chain(schema::interfaces().flat_map(|i| schema::possible(i).iter().map(String::as_str))).collect();
     for ty in types {
         let e = m.extra(ty);

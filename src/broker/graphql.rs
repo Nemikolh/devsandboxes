@@ -127,7 +127,11 @@ pub fn mark_body(body: &[u8]) -> Result<(Vec<u8>, BTreeSet<String>), Bad> {
     let Some(Json::String(query)) = obj.get("query") else {
         return Err(bad("a GraphQL body without a `query` string".into()));
     };
-    let marked = mark::mark(query).map_err(bad)?;
+    let vars = match obj.get("variables") {
+        Some(Json::Object(v)) => v.clone(),
+        _ => Map::new(),
+    };
+    let marked = mark::mark(query, &vars).map_err(bad)?;
     obj.insert("query".into(), Json::String(marked.query));
     let out = serde_json::to_vec(&Json::Object(obj)).map_err(|e| bad(e.to_string()))?;
     Ok((out, marked.introspection))

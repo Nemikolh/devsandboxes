@@ -35,16 +35,19 @@
 //! Refused: a name or alias starting with `dsbx__`, a field the graph
 //! doesn't have on its parent type, a type condition naming no composite
 //! type of the graph, a composite field without a selection set, a leaf
-//! with one; and whatever [`super::parse`] refuses of the document.
+//! with one; a `Ref.compare` whose `headRef`, literal or through
+//! `variables`, isn't a string or holds a `:` (`USER:branch` names another
+//! fork of the network, its commits placed through the in-fence
+//! `baseTarget`); and whatever [`super::parse`] refuses of the document.
 //! `Query.__schema` and `Query.__type` subtrees are GitHub's public schema:
 //! neither walked nor marked; their response names are reported
 //! ([`Marked::introspection`]) so the prune keeps them unmarked.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Map;
+use serde_json::{Map, Value as Json};
 
-use super::{document, operation, Kind, Parsed, Selection};
+use super::{document, operation, resolve, Kind, OpDef, Parsed, Selection, Value};
 use crate::broker::github::schema::{self, Class};
 
 /// What every response name the broker adds starts with.
@@ -61,9 +64,10 @@ pub struct Marked {
     pub introspection: BTreeSet<String>,
 }
 
-/// `query` with the markers inserted, or why it's refused.
-pub fn mark(query: &str) -> Result<Marked, String> {
-    let (mut at, introspection) = insertions(query)?;
+/// `query` with the markers inserted, or why it's refused; `variables` are
+/// the request's.
+pub fn mark(query: &str, variables: &Map<String, Json>) -> Result<Marked, String> {
+    let (mut at, introspection) = insertions(query, variables)?;
     at.sort_by_key(|(o, _)| *o);
     let mut out = String::with_capacity(query.len() + at.iter().map(|(_, m)| m.len() + 1).sum::<usize>());
     let mut from = 0;
@@ -81,7 +85,7 @@ pub fn mark(query: &str) -> Result<Marked, String> {
 type Insertions = Vec<(usize, String)>;
 
 /// The document's [`Insertions`] and its introspection response names.
-fn insertions(query: &str) -> Parsed<(Insertions, BTreeSet<String>)> {
+fn insertions(query: &str, vars: &Map<String, Json>) -> Parsed<(Insertions, BTreeSet<String>)> {
     let doc = document(query).map_err(|e| format!("a GraphQL document that doesn't parse: {e}"))?;
     operation(&doc, None, &Map::new())?;
     let op = &doc.ops[0];
@@ -93,7 +97,7 @@ fn insertions(query: &str) -> Parsed<(Insertions, BTreeSet<String>)> {
         Kind::Mutation => "Mutation",
         _ => "Query",
     };
-    let mut m = Markers::default();
+    let mut m = Markers::new(op, vars);
     let mut at = Vec::new();
     m.set(root, &op.selection, op.close, &mut at)?;
     // A fragment's markers depend only on its type condition, wherever
@@ -131,8 +135,10 @@ fn known(ty: &str) -> Parsed<&str> {
     }
 }
 
-#[derive(Default)]
-struct Markers {
+struct Markers<'a> {
+    /// The operation and request variables a field's arguments resolve by.
+    op: &'a OpDef,
+    vars: &'a Map<String, Json>,
     /// Each type's markers but `dsbx__t`.
     extra: BTreeMap<String, String>,
     /// The types whose markers are being written, to cut an owner cycle.
@@ -140,14 +146,21 @@ struct Markers {
     introspection: BTreeSet<String>,
 }
 
-impl Markers {
+impl<'a> Markers<'a> {
+    fn new(op: &'a OpDef, vars: &'a Map<String, Json>) -> Markers<'a> {
+        Markers { op, vars, extra: BTreeMap::new(), stack: Vec::new(), introspection: BTreeSet::new() }
+    }
+
     fn set(&mut self, ty: &str, sel: &[Selection], close: usize, at: &mut Vec<(usize, String)>) -> Parsed<()> {
         for s in sel {
             match s {
-                Selection::Field { alias, name, selection, close: inner, .. } => {
+                Selection::Field { alias, name, args, selection, close: inner } => {
                     let Some(ft) = schema::field_type(ty, name) else {
                         return Err(format!("`{ty}.{name}` isn't in the broker's GitHub schema"));
                     };
+                    if (ty, name.as_str()) == ("Ref", "compare") {
+                        self.same_fork(args)?;
+                    }
                     match (schema::is_composite(ft), inner) {
                         (true, Some(c)) => self.set(ft, selection, *c, at)?,
                         (true, None) => return Err(format!("`{ty}.{name}` is a `{ft}`: it needs a selection set")),
@@ -170,6 +183,18 @@ impl Markers {
         }
         at.push((close, self.full(ty)));
         Ok(())
+    }
+
+    /// `Ref.compare`'s `headRef` names a ref of the compared repository.
+    fn same_fork(&self, args: &[(String, Value)]) -> Parsed<()> {
+        let head = args.iter().find(|(n, _)| n == "headRef").map(|(_, v)| resolve(v, self.op, self.vars)).transpose()?;
+        match head {
+            Some(Value::Str(s)) if !s.contains(':') => Ok(()),
+            Some(Value::Str(s)) => Err(format!(
+                "a `Ref.compare` with `headRef` `{s}`: a `USER:branch` names another fork of the network, which the repo fence can't place"
+            )),
+            _ => Err("a `Ref.compare` whose `headRef` isn't a string".into()),
+        }
     }
 
     fn full(&mut self, ty: &str) -> String {

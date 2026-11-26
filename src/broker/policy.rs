@@ -536,6 +536,11 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                     let list = matched.route.as_ref().and_then(github::lists::list_of).filter(|_| upstream == github::API);
                     repo_list = list.map(|list| RepoList { list, ids: fence.pinned_ids(), names: fence.names().clone() });
                 }
+                Placed::Repo(_) if route_path.is_some_and(|rp| across_forks(rp, path)) => {
+                    return Err(Refusal::refused(format!(
+                        "`{call_route}` compares against another fork of the repo's network (`USER:branch`), which the repo fence can't place"
+                    )));
+                }
                 Placed::Repo(named) => match fence.place_name(&named) {
                     Place::In { current } => {
                         renamed = current.zip(route_path).and_then(|(c, rp)| route::with_repo(rp, path, &c));
@@ -927,6 +932,17 @@ fn attribute(claim: &Pinned, matched: &route::Matched, path: &str) -> Placed {
         Some(repo) => Placed::Repo(repo.clone()),
         None => Placed::RepoLess,
     }
+}
+
+/// The route variable of a compare's `base...head` (or `base..head`).
+const BASEHEAD: &str = "{basehead}";
+
+/// GitHub reads a `:` on either side of a basehead (`USER:branch`,
+/// `USER:REPO:branch`) as a ref of another fork in the network: the call
+/// names the in-fence `{repo}` but answers with the fork's commits and
+/// patches.
+fn across_forks(route_path: &str, path: &str) -> bool {
+    route::var_value(route_path, path, BASEHEAD).is_some_and(|b| b.contains(':') || b.to_ascii_lowercase().contains("%3a"))
 }
 
 /// The instance's repo fence: its folders' recorded GitHub repos and the

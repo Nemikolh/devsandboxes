@@ -75,6 +75,11 @@ sends with `%2F` (`contents/.github%2Fworkflows%2Fci.yml`,
 `git/refs/heads%2Fuser%2Fx`) are listed at each depth gh needs: contents
 up to four segments, branch names with up to one `/`. A repo-less
 route's variable refuses an encoded `/` or `\` (`/users/me%2Fevents`).
+A compare across forks is refused: `compare/{basehead}` with a `:`
+(`main...alice:main`, raw or `%3A`) on either side, and a GraphQL
+`Ref.compare` whose `headRef` holds one, as GitHub reads `USER:branch`
+as another fork of the network and answers its commits through the
+in-fence repo.
 
 Repo settings (`PATCH /repos/{repo}`, topics, archive, delete,
 autolinks) take the `administration` permission, which no scope maps

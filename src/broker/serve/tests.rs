@@ -1342,6 +1342,25 @@ fn the_read_fence_sends_json_to_the_api_host_only() {
     assert_eq!(seen.lock().unwrap().len(), before);
 }
 
+#[test]
+fn a_compare_against_another_fork_is_refused_with_nothing_dialed() {
+    let (port, seen) = upstream_server(github_api);
+    let rig = Rig::fenced("compare-fork", port);
+    let mut ca = MemberCa::load_or_create(&rig.dir.join("data")).unwrap();
+    ca.ensure_hosts(&BTreeSet::from(["api.github.com".to_string()])).unwrap();
+    let auth = format!("Authorization: token {GH}\r\n");
+    let cmp = br#"{"query":"query($h: String!) { repository(owner: \"o\", name: \"r\") { ref(qualifiedName: \"main\") { compare(headRef: $h) { aheadBy } } } }","variables":{"h":"alice:main"}}"#;
+    for (method, path, body, status) in
+        [("GET", "/repos/o/r/compare/main...alice:main", &b""[..], 403), ("POST", "/graphql", &cmp[..], 400)]
+    {
+        let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+        let a = c.call(method, path, &auth, body);
+        assert_eq!(a.status, status, "{a:?}");
+        assert!(a.json()["message"].as_str().unwrap().contains("another fork of the"), "{:?}", a.json());
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 /// [`github_api`], the tool's GraphQL calls answered as GitHub answers the
 /// marked `{ a: repository(…) {name} b: … c: … }`: `a` the fence's `o/r`
 /// (42, private), `b` public, `c` private outside; a 500 with `X-Fail`,

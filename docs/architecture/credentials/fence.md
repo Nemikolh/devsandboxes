@@ -134,7 +134,10 @@ Outside it a read goes upstream with the phantom stripped, marked
 `devsandbox-fence: outside`, an upstream `401` turned into a `403` naming
 `access.<kind>.repos`; a write, a git push included, is refused at
 `info/refs`. Entries stand for the repositories they were pinned to
-([Ids](#ids)), so `/repositories/{id}` routes are placed too. A GraphQL
+([Ids](#ids)), so `/repositories/{id}` routes are placed too. A compare
+naming another fork of the network (`USER:branch`, REST's
+`compare/{basehead}` or GraphQL's `Ref.compare(headRef:)`) is refused,
+as its answer would carry the fork through an in-fence repo. A GraphQL
 call or a repo-less route goes to `api.github.com` only (to the claim's
 other hosts it's refused). There a GraphQL call goes with the credential
 and its answer is

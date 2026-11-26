@@ -179,7 +179,8 @@ pub const OWNED: &[(&str, &[&str])] = &[
     ("BypassForcePushAllowance", &["branchProtectionRule"]),
     ("BypassPullRequestAllowance", &["branchProtectionRule"]),
     ("ClosedEvent", &["closable"]),
-    // Both targets are in the compared repository.
+    // Both targets are in the compared repository, as the marker pass
+    // refuses a `headRef` naming another fork.
     ("Comparison", &["baseTarget"]),
     ("ConnectedEvent", &["subject"]),
     ("ConvertToDraftEvent", &["pullRequest"]),

@@ -226,6 +226,10 @@ A claim whose `fence` names any route is fenced (`Pinned::fenced`).
   yet and is refused;
 - a `/repositories/{id}` route whose `fence` names `{id}`: the id (ASCII
   digits, else a `400`) is checked against the fence's pins;
+- it took a repo and the route has a `{basehead}` (`compare`) holding a
+  `:`, raw or `%3A`, on either side: refused (`policy::across_forks`),
+  reads too, as GitHub compares against the fork `USER:branch` names
+  and the fence can't place it;
 - it took a repo: checked against the instance's fence (`fence_for`:
   `fence_of`'s `Instance::github_repos`, the folders' recorded repos
   ([fence](fence.md)), and the config's `access.<kind>.repos`, each
@@ -359,7 +363,11 @@ meet in one merged selection set are always the same field and type.
 (the message names what): a name or alias starting with `dsbx__`, a field
 `github::schema` doesn't have on its parent type, a type condition naming
 no object, interface or union there, a composite field without a
-selection set and a leaf with one. It also reports the response names
+selection set, a leaf with one, and a `Ref.compare` whose `headRef`
+(a literal, or a variable resolved from the request's `variables` or
+the operation's default) isn't a string or holds a `:`: `USER:branch`
+names another fork of the network, whose commits `Comparison` would
+place through the in-fence `baseTarget` (`Markers::same_fork`). It also reports the response names
 (alias, else name) of the `__schema` and `__type` fields selected on
 `Query` (`Marked::introspection`).
 

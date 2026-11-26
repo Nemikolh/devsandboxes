@@ -689,6 +689,18 @@ fn repo_less_and_unplaced_routes() {
 }
 
 #[test]
+fn a_compare_against_another_fork_is_refused() {
+    let token = format!("Authorization: token {GH}\r\n");
+    for basehead in ["main...alice:main", "main...alice:repo:main", "a..b%3Ac", "alice%3amain...main"] {
+        let o = fenced(&fenced_src(None), "GET", "api.github.com", &format!("/repos/o/r/compare/{basehead}"), &token);
+        refused(&o, "compares against another fork of the repo's network");
+    }
+    for basehead in ["v1.2.2...HEAD", "main...feature", "a..b"] {
+        injected(&fenced(&fenced_src(None), "GET", "api.github.com", &format!("/repos/o/r/compare/{basehead}"), &token));
+    }
+}
+
+#[test]
 fn stripping_removes_only_the_slot() {
     let mut headers =
         parse_head(format!("GET / HTTP/1.1\r\nAuthorization: token {GH}\r\nGit-Protocol: version=2\r\n\r\n").as_bytes())
