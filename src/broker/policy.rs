@@ -31,7 +31,9 @@
 //!    instead ([`graphql_scopes`]): a query's `graphql query` route,
 //!    repo-less, or each top-level mutation field's `graphql mutation
 //!    <name>`, every `fence` input it holds placed inside the fence or the
-//!    call refused (a write); a fenced claim's call to `api.github.com`
+//!    call refused (a write); a fenced claim's call to any upstream but
+//!    `api.github.com` (when the claim has it), or with a query string,
+//!    is refused, else it
 //!    carries the fence's pinned ids for the read fence
 //!    ([`Injection::read_fence`]);
 //! 9. the repo fence, for a fenced claim ([`Pinned::fenced`]): a route
@@ -43,8 +45,10 @@
 //!    `access.<kind>.repos` for a write ([`route::is_write`]; an LFS batch
 //!    by its body's `operation`, [`Call::lfs`]); a `{repo}` naming an
 //!    entry's old name is sent to its current one; a route without either
-//!    is repo-less, a list route's answer to `api.github.com` cut to the
-//!    fence ([`Injection::repo_list`]);
+//!    is repo-less: refused to any upstream but `api.github.com` when the
+//!    claim has it (route matching ignores the host), a list route's
+//!    answer there cut to the fence
+//!    ([`Injection::repo_list`]);
 //! 10. the org fence, for a claim with `orgs` ([`check_org`]): a route
 //!     holding `orgs.var` names an org of the credential's `orgs`,
 //!     narrowed by `access.<kind>.orgs` when it names any, by slug in any
@@ -454,6 +458,16 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         let Some(op) = call.graphql else {
             return Err(internal("a GraphQL request reached policy with its document unread"));
         };
+        if approved.fenced() {
+            if upstream != github::API && serves_api(&approved) {
+                return Err(off_api(upstream, "GraphQL", kind));
+            }
+            // GitHub may read a document from the URL too, which the
+            // marker pass never sees.
+            if path.contains('?') {
+                return Err(Refusal::new(400, "refused", "a GraphQL call with a query string, under the repo fence"));
+            }
+        }
         let mut fence = approved.fenced().then(|| fence_for(inst, &access, state, sources, &approved, name));
         let needed = graphql_scopes(&approved, op, fence.as_mut(), kind, cx, &mut presence_needs)?;
         read_fence = fence.filter(|_| upstream == github::API).map(|mut f| f.pinned_ids());
@@ -515,6 +529,9 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                     return Err(Refusal::new(400, "refused", format!("`{call_route}` names no repository id")));
                 }
                 Placed::RepoLess => {
+                    if upstream != github::API && serves_api(&approved) {
+                        return Err(off_api(upstream, &format!("`{call_route}`"), kind));
+                    }
                     repo_less = true;
                     let list = matched.route.as_ref().and_then(github::lists::list_of).filter(|_| upstream == github::API);
                     repo_list = list.map(|list| RepoList { list, ids: fence.pinned_ids(), names: fence.names().clone() });
@@ -706,6 +723,22 @@ fn check_org(
                 .todo(format!("add `{value}` to `orgs` of [{name}] in credentials.toml")))
         }
     }
+}
+
+/// A claim with [`github::API`] among its upstreams: the read fence is
+/// GitHub's, so only such a claim's other hosts are refused its routes.
+fn serves_api(claim: &Pinned) -> bool {
+    claim.upstreams.iter().any(|u| u.host == github::API)
+}
+
+/// A fenced claim's GraphQL or repo-less call to another upstream than
+/// [`github::API`]: only there is the answer pruned to the fence, and
+/// routes match whatever the host.
+fn off_api(upstream: &str, what: &str, kind: &str) -> Refusal {
+    Refusal::refused(format!(
+        "{what} to `{upstream}` isn't served under the `{kind}` claim's repo fence: only `{}` serves it",
+        github::API
+    ))
 }
 
 /// A GraphQL call's scopes: a query's `graphql query` scope (repo-less:

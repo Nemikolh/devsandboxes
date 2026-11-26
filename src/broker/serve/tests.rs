@@ -1305,6 +1305,43 @@ fn a_graphql_body_past_the_bound_is_refused() {
     assert!(seen.lock().unwrap().is_empty());
 }
 
+#[test]
+fn the_read_fence_sends_json_to_the_api_host_only() {
+    let (port, seen) = upstream_server(github_api);
+    let rig = Rig::fenced("graphql-host", port);
+    let mut ca = MemberCa::load_or_create(&rig.dir.join("data")).unwrap();
+    ca.ensure_hosts(&BTreeSet::from(["api.github.com".to_string(), "uploads.github.com".to_string()])).unwrap();
+    let auth = format!("Authorization: token {GH}\r\n");
+    let viewer = br#"{"query":"query { viewer { login } }"}"#;
+
+    let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+    let form = format!("{auth}Content-Type: application/x-www-form-urlencoded\r\n");
+    assert_eq!(c.call("POST", "/graphql", &form, viewer).status, 200);
+    let tool = tool_calls(&seen);
+    let [(head, _)] = &tool[..] else { panic!("{tool:?}") };
+    assert!(head.contains("\r\nContent-Type: application/json\r\n"), "{head}");
+    assert_eq!(head.to_ascii_lowercase().matches("content-type").count(), 1, "{head}");
+
+    // Refused before anything is dialed, the fence's lookups included.
+    let before = seen.lock().unwrap().len();
+    let a = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap().call(
+        "POST",
+        "/graphql?query=%7Bviewer%7Blogin%7D%7D",
+        &auth,
+        viewer,
+    );
+    assert_eq!(a.status, 400, "{a:?}");
+    assert!(a.json()["message"].as_str().unwrap().contains("a GraphQL call with a query string"), "{:?}", a.json());
+    for (method, path, body) in [("POST", "/graphql", &viewer[..]), ("GET", "/search/issues?q=is:private", b"")] {
+        let mut c = rig.intercept_to("uploads.github.com", 443, Some("uploads.github.com"), &[b"http/1.1"]).unwrap();
+        c.host = "uploads.github.com".into();
+        let a = c.call(method, path, &auth, body);
+        assert_eq!(a.status, 403, "{a:?}");
+        assert!(a.json()["message"].as_str().unwrap().contains("only `api.github.com` serves it"), "{:?}", a.json());
+    }
+    assert_eq!(seen.lock().unwrap().len(), before);
+}
+
 /// [`github_api`], the tool's GraphQL calls answered as GitHub answers the
 /// marked `{ a: repository(…) {name} b: … c: … }`: `a` the fence's `o/r`
 /// (42, private), `b` public, `c` private outside; a 500 with `X-Fail`,

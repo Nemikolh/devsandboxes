@@ -145,10 +145,14 @@ only for a call carrying the phantom). First refusal answers:
    is a `400`.
    `POST /graphql` to a claim with GraphQL routes is decided by its
    operation instead, its mutation inputs placed in the fence here too
-   ([GraphQL](#graphql)), each scope it needs then taking step 11.
+   ([GraphQL](#graphql)), each scope it needs then taking step 11; a
+   fenced claim's to any upstream but `api.github.com` (when the claim
+   has it), or with a query string, is refused first.
 9. **Repo fence**, for a fenced claim ([below](#the-repo-fence)): the
-   matched route is placed on a repo or a repository id, repo-less, or
-   refused; a repo outside the fence goes upstream stripped, or is
+   matched route is placed on a repo or a repository id, repo-less
+   (refused to any upstream but `api.github.com` when the claim has
+   it), or refused; a repo
+   outside the fence goes upstream stripped, or is
    refused for a write; a renamed repo's old name is sent to its current
    one.
 10. **Org fence**, for a claim with `orgs` ([below](#the-org-fence)): a
@@ -354,8 +358,13 @@ selection set and a leaf with one. It also reports the response names
 (alias, else name) of the `__schema` and `__type` fields selected on
 `Query` (`Marked::introspection`).
 
-The read fence applies to a `POST /graphql` to `api.github.com` under a
-fenced claim. `serve::graphql_body` marks the decoded body
+The read fence applies to a `POST /graphql` under a fenced claim, which
+only `api.github.com` serves: route matching ignores the host, so policy
+refuses one to any other of the claim's upstreams (`uploads.github.com`,
+`github.com`), naming the host, and one whose target has a query string
+(even a bare `?`) is a `400`, as GitHub might read a document from the
+URL. Both come before the fence's lookups, so nothing is dialed.
+`serve::graphql_body` marks the decoded body
 (`graphql::mark_body`: `query` replaced by the marked document,
 re-serialized) before policy, so a document the marker pass refuses is a
 `400` before any ask or hold. Policy puts the repository ids the fence's
@@ -363,7 +372,8 @@ entries are pinned to on the injection (`Injection::read_fence`,
 `github::Fence::pinned_ids`: an entry whose pin doesn't resolve adds
 none). The marked body is what goes upstream, and what a 401 replays:
 held, so sent with its own `Content-Length` whatever the tool's framing,
-without the tool's `Content-Encoding` (`Target::decoded`). An injection
+without the tool's `Content-Encoding` and with `Content-Type:
+application/json` in place of the tool's (`Target::marked`). An injection
 carrying a read fence with no marked body is refused (`500`), never sent
 unmarked.
 
@@ -394,7 +404,11 @@ page) passes as sent.
 
 ### REST lists
 
-A fenced claim's repo-less `GET` to `api.github.com` whose route is in
+A fenced claim's repo-less route (no `{repo}`, no repository id) is
+refused to any upstream but `api.github.com` when `api.github.com` is
+one of the claim's, naming the host: route
+matching ignores the host, and only there is the answer cut to the
+fence. A repo-less `GET` there whose route is in
 `github::lists::LISTS` lists objects of any repository, so policy hands
 `serve` the list's shape, the fence's pinned ids and its entries
 (`Injection::repo_list`). Its `2xx` answer is read the same way, masked,

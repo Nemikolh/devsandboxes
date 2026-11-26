@@ -255,6 +255,87 @@ from the code and a mock upstream, not the live account. It reports
 gaps; it doesn't fix them. The user picks what gets fixed before the plan
 closes.
 
+Found, and picked for fixing (A: the read fence; B: REST gaps from
+before it):
+
+- **A1**: GraphQL and the REST lists are only fenced on `api.github.com`,
+  but route matching ignores the host, so `POST /graphql` or
+  `GET /search/issues` to `uploads.github.com` or `github.com` goes out
+  credentialed, unmarked and unfiltered.
+- **A2**: under the read fence, the tool's URL query string
+  (`/graphql?query=…`) and `Content-Type` go upstream next to the marked
+  body, a second document GitHub might read.
+- **A3**: `/search/issues` keeps an item by an entry's name without a
+  lookup, so a repository that took an entry's old name passes.
+- **A4**: a `%2F` in a repo-less route's variable (`/users/me%2Fevents`)
+  goes out credentialed; if GitHub decodes it, it reaches routes outside
+  the claim.
+- **A6** / **B2**: compare across a fork network (GraphQL
+  `Ref.compare(headRef: "alice:main")`, REST
+  `compare/main...alice:main`) reads a private fork's commits and patches
+  through an in-fence repo.
+- **B1**: REST answers embed objects of other repositories: an issue
+  timeline's `cross-referenced` event holds the referencing issue (title,
+  body) of any repository.
+- **B3**: likewise a private fork's repository object in a pull request's
+  `head.repo`, a run's `head_repository`, a `ForkEvent`'s `forkee`.
+
+Parked or accepted (into `docs/status.md` at close): **A5** names next to
+a pruned owner (`headRefName`, `headRepositoryOwner`, a cross-reference's
+`url`); **A7** `*HTML` fields and hovercards; **B4** fork-only commits
+read by SHA through an in-fence parent (GitHub's shared fork-network
+object store; no API tells a fork's commit from the parent's); **B5**
+rulesets naming other repositories; a public repository outside the
+fence keeps its non-public parts (alerts, collaborators, protection).
+
+#### Step 5a: one host for the read fence (A1, A2)
+
+- `src/broker/policy.rs`: for a fenced claim, a GraphQL call or a
+  repo-less route (`Placed::RepoLess`) to any upstream but `github::API`
+  is refused, naming the host.
+- Under the read fence, `POST /graphql` with a query string is refused,
+  and the marked body goes with `Content-Type: application/json`
+  whatever the tool sent (`serve.rs`, `Target::send` /
+  `upstream_headers`).
+- Tests in `policy/tests.rs` and `serve/tests.rs`; docs `broker.md`.
+
+#### Step 5b: strict repo-less variables and issues by id (A3, A4)
+
+- `route.rs`: a route variable of a route without `{repo}` refuses an
+  encoded `/` or `\` (`%2F`, `%5C`, any case).
+- `github/lists.rs`: a `/search/issues` item's repository is always
+  looked up (entries included), kept only by a pinned id or `PUBLIC`.
+- Tests; docs `broker.md` (*REST lists*), `fence.md`.
+
+#### Step 5c: no compare across forks (A6, B2)
+
+- REST `compare/{basehead}` (and any claim route taking a `base...head`)
+  refuses a `:` in either side (`USER:branch` names another fork).
+- GraphQL: `graphql::mark_body` refuses `Ref.compare` whose `headRef`
+  (literal or variable) holds a `:`.
+- Tests; docs `gh.md`, `broker.md`.
+
+#### Step 5d: embedded repositories in REST answers (B1, B3)
+
+A fenced claim's injected REST answer from `api.github.com` that's JSON
+is scrubbed (`src/broker/github/scrub.rs`) the way GraphQL is pruned:
+
+- a repository object (an object with `full_name`, `private` and an
+  integer `id`) that's private and not pinned becomes `null`;
+- an object owned by one (its `repository` is such an object, or its
+  `repository_url` names a repository that doesn't resolve to a pinned id
+  or a public one through the visibility lookup) becomes `null`;
+- `null`ed objects are counted in `devsandbox-fence: pruned` and the log
+  line; a JSON answer past `MAX_REWRITE` is refused (502); non-JSON
+  answers (raw contents, logs, archives) pass, they're the route's own
+  repository.
+
+The lists' filter keeps its job (removing items); the scrub runs after it
+on every fenced JSON answer. Tests: timeline `source.issue`, pull
+`head.repo`, `actions/runs` `head_repository`, `ForkEvent.forkee`, a
+fork's `parent`/`source`, in-fence and public objects kept. Docs
+`broker.md`, `gh.md`, `fence.md`.
+
 ### Step 6: close
 
 What's true moves into the living docs (checked against the code), an

@@ -842,13 +842,17 @@ fn a_claim_without_api_github_com_matches_names_only() {
 /// `POST /graphql` to `api.github.com` with `body` read as the serve layer
 /// reads it.
 fn gql(state: &State, src: &dyn Sources, body: serde_json::Value) -> Outcome {
+    gql_to(state, src, "api.github.com", "/graphql", body)
+}
+
+/// [`gql`] to `host`'s `target`.
+fn gql_to(state: &State, src: &dyn Sources, host: &str, target: &str, body: serde_json::Value) -> Outcome {
     let op = graphql::parse(body.to_string().as_bytes()).unwrap();
     let head = parse_head(
-        format!("POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token {GH}\r\nContent-Length: 2\r\n\r\n")
-            .as_bytes(),
+        format!("POST {target} HTTP/1.1\r\nHost: {host}\r\nAuthorization: token {GH}\r\nContent-Length: 2\r\n\r\n").as_bytes(),
     )
     .unwrap();
-    let header = ProxyHeader::Intercept { host: "api.github.com".into(), port: 443 };
+    let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
     decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: Some(&op), body: None }, state, src)
 }
 
@@ -1015,6 +1019,46 @@ fn graphql_ids_without_a_lookup_match_pins_only() {
     let pr = |id: &str| serde_json::json!({ "query": format!("mutation {{ createPullRequest(input: {{repositoryId: \"{id}\"}}) {{ x }} }}") });
     assert_eq!(injected(&gql(&state, &fenced_src(None), pr("R_42"))).read_fence, Some([42].into()));
     refused(&gql(&state, &fenced_src(None), pr("R_7")), "doesn't resolve to a repository");
+}
+
+#[test]
+fn a_fenced_claims_graphql_and_repo_less_calls_go_to_the_api_host_only() {
+    let state = fenced_state();
+    let src = gql_src(None);
+    let viewer = serde_json::json!({ "query": "query { viewer { login } }" });
+    let mut open = crate::credentials::home::tests::github();
+    open.pinned.fence.clear();
+    let mut osrc = gql_src(None);
+    osrc.src.home.get_mut("github-work").unwrap().approved[0].claim = open.canonical();
+    for host in ["uploads.github.com", "github.com"] {
+        let o = gql_to(&state, &src, host, "/graphql", viewer.clone());
+        refused(&o, &format!("GraphQL to `{host}` isn't served under the `github` claim's repo fence: only `api.github.com` serves it"));
+        let o = resolving(&state, &src, "GET", host, "/search/issues?q=is:private");
+        let r = refused(&o, &format!("`GET /search/issues` to `{host}` isn't served under the `github` claim's repo fence"));
+        assert_eq!((r.status, o.context.scope.as_deref()), (403, Some("search.read")));
+        refused(&resolving(&state, &src, "GET", host, "/user"), "only `api.github.com` serves it");
+
+        // Without a repo fence there's nothing to cut to, whatever the host.
+        assert_eq!(injected(&gql_to(&state, &osrc, host, "/graphql", viewer.clone())).read_fence, None);
+        injected(&resolving(&state, &osrc, "GET", host, "/search/issues?q=x"));
+    }
+    // A `{repo}` route is placed by the fence on any of the claim's hosts.
+    injected(&resolving(&state, &src, "POST", "uploads.github.com", "/repos/o/r/releases/1/assets?name=a"));
+}
+
+#[test]
+fn a_graphql_query_string_is_refused_under_the_read_fence() {
+    let state = fenced_state();
+    let viewer = serde_json::json!({ "query": "query { viewer { login } }" });
+    for target in ["/graphql?query=%7Bviewer%7Blogin%7D%7D", "/graphql?"] {
+        let o = gql_to(&state, &gql_src(None), "api.github.com", target, viewer.clone());
+        assert_eq!(refused(&o, "a GraphQL call with a query string, under the repo fence").status, 400, "{target}");
+    }
+    let mut open = crate::credentials::home::tests::github();
+    open.pinned.fence.clear();
+    let mut osrc = gql_src(None);
+    osrc.src.home.get_mut("github-work").unwrap().approved[0].claim = open.canonical();
+    injected(&gql_to(&state, &osrc, "api.github.com", "/graphql?x", viewer));
 }
 
 #[test]

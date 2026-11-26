@@ -31,7 +31,7 @@
 //! ([`rewrite::org_list`]), refused when it's past the rewrite bound or
 //! isn't a JSON array. Under the read fence ([`Injection::read_fence`]) a
 //! GraphQL call goes upstream marked ([`graphql::mark_body`]: decoded, its
-//! length recomputed, replayed so after a renewal) and its answer is
+//! length recomputed, as `application/json`, replayed so after a renewal) and its answer is
 //! pruned ([`github::prune`]), refused the same two ways (a non-2xx that
 //! isn't JSON passes as sent). A repo-less list's 2xx under it
 //! ([`Injection::repo_list`]) is cut to the fence's and public repos'
@@ -477,7 +477,8 @@ impl Service {
                 ProxyHeader::Lfs { .. } => false,
             };
             // Marked before policy, so a document the marker pass refuses
-            // is refused before any ask.
+            // is refused before any ask. Off the API host, policy refuses a
+            // fenced claim's GraphQL call before anything is dialed.
             let read_fenced = to_api && own.as_ref().is_some_and(|c| c.fenced());
             match graphql_body(&head, conn, read_fenced)? {
                 Ok((body, op, m)) => {
@@ -729,7 +730,7 @@ impl Service {
         let inj = inject.as_ref().map(|(i, _)| *i);
         let mut token = inject.as_ref().map(|(_, f)| f.token.clone());
         let private = self.private_hosts.contains(upstream_host);
-        let to = Target { upstream, authority, head, strip, private, decoded: introspection.is_some() };
+        let to = Target { upstream, authority, head, strip, private, marked: introspection.is_some() };
         let (sent, mut path) = to.send(inj.zip(token.as_ref().map(|t| t.expose())), held.as_deref(), &mut body);
         let keep = keep && (read_ahead || body.is_done());
         let w = conn.get_mut();
@@ -1191,8 +1192,10 @@ struct Target<'a> {
     /// A test's private host, whatever the claim says.
     private: bool,
     /// The held body is the read fence's marked copy, decoded: sent without
-    /// the tool's `Content-Encoding`.
-    decoded: bool,
+    /// the tool's `Content-Encoding`, as `application/json` whatever the
+    /// tool's `Content-Type` (GitHub could read another body format
+    /// differently than the marker pass did).
+    marked: bool,
 }
 
 impl Target<'_> {
@@ -1206,8 +1209,11 @@ impl Target<'_> {
     ) -> (io::Result<Response>, String) {
         let head = self.head;
         let mut headers = upstream_headers(&head.headers);
-        if self.decoded {
-            headers.retain(|h| !h.name.eq_ignore_ascii_case("content-encoding"));
+        if self.marked {
+            headers.retain(|h| {
+                !h.name.eq_ignore_ascii_case("content-encoding") && !h.name.eq_ignore_ascii_case("content-type")
+            });
+            headers.push(Header { name: "Content-Type".into(), value: b"application/json".to_vec() });
         }
         let renamed = inject.and_then(|(inj, _)| inj.path.clone());
         let mut path = renamed.unwrap_or_else(|| head.target.path().to_string());

@@ -135,7 +135,9 @@ Outside it a read goes upstream with the phantom stripped, marked
 `access.<kind>.repos`; a write, a git push included, is refused at
 `info/refs`. Entries stand for the repositories they were pinned to
 ([Ids](#ids)), so `/repositories/{id}` routes are placed too. A GraphQL
-call to `api.github.com` goes with the credential and its answer is
+call or a repo-less route goes to `api.github.com` only (to the claim's
+other hosts it's refused). There a GraphQL call goes with the credential
+and its answer is
 pruned instead: every object of a private or internal repository whose id
 no entry is pinned to, and every object it owns, is `null`, marked
 `devsandbox-fence: pruned` (the read fence: [broker](broker.md#graphql)).
