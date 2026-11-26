@@ -149,10 +149,11 @@ pub struct SandboxProperties {
     // devsandbox extras
     pub folder: Option<String>,
     pub services: Option<Vec<String>>,
-    /// Package-manager caches to persist and share across the config root (e.g.
-    /// `["pnpm", "cargo"]`). Each expands into a shared bind mount plus the env
-    /// vars that point the tool at it. See [`known_cache`].
-    pub caches: Option<Vec<String>>,
+    /// Package-manager caches to persist (e.g. `["pnpm", { name = "cargo",
+    /// scope = "global" }]`), per instance unless `scope = "global"`. Each
+    /// expands into a bind mount plus the env vars that point the tool at it.
+    /// Read through [`Self::caches`]. See [`known_cache`].
+    pub caches: Option<Vec<CacheEntry>>,
     /// When true, provision a per-instance `.zsh_history` on the host and
     /// bind-mount it, so shell history survives rebuilds without being shared
     /// between concurrent instances.
@@ -646,6 +647,17 @@ impl<'de> Deserialize<'de> for Autostart {
 }
 
 impl SandboxProperties {
+    /// The `caches` entries, one per name: `extends` concatenates the arrays
+    /// base first, so the last entry for a name (the most derived) wins.
+    pub fn caches(&self) -> Vec<(&str, CacheScope)> {
+        let mut out: Vec<(&str, CacheScope)> = Vec::new();
+        for entry in self.caches.iter().flatten() {
+            out.retain(|(name, _)| *name != entry.name());
+            out.push((entry.name(), entry.scope()));
+        }
+        out
+    }
+
     /// The effective `identity`: an explicit one wins, else
     /// `updateRemoteUserUID = false` means [`Identity::Image`], else
     /// [`Identity::Host`].
@@ -1221,6 +1233,51 @@ impl ResolvedSandbox {
     }
 }
 
+/// A `caches` value: `"<name>"` (per instance) or `{ name = "…", scope = … }`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged, expecting = "a cache name or { name = \"…\", scope = \"instance\" | \"global\" }")]
+pub enum CacheEntry {
+    Name(String),
+    Table(CacheTable),
+}
+
+/// Table form of a [`CacheEntry`], separate for `deny_unknown_fields` (as
+/// [`FolderTable`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheTable {
+    pub name: String,
+    #[serde(default)]
+    pub scope: CacheScope,
+}
+
+/// Who shares a cache. `instance` (the default) gives each instance its own;
+/// `global` is one dir for every sandbox of the config root that lists it
+/// globally, any of which can plant code the others run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheScope {
+    #[default]
+    Instance,
+    Global,
+}
+
+impl CacheEntry {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Name(name) => name,
+            Self::Table(table) => &table.name,
+        }
+    }
+
+    pub fn scope(&self) -> CacheScope {
+        match self {
+            Self::Name(_) => CacheScope::Instance,
+            Self::Table(table) => table.scope,
+        }
+    }
+}
+
 /// How a service is shared. `isolated` (the default) gives every sandbox
 /// instance its own container; `global` is a single container shared across the
 /// whole config root.
@@ -1784,7 +1841,7 @@ sandbox:
         let sandbox = config.resolve_sandbox("repository-1").unwrap();
         assert_eq!(sandbox.folder(), Some("../repository-1"));
         assert_eq!(sandbox.source(), "image node-22");
-        assert_eq!(sandbox.properties.caches.as_deref(), Some(&["pnpm".to_string()][..]));
+        assert_eq!(sandbox.properties.caches(), [("pnpm", CacheScope::Instance)]);
     }
 
     #[test]
@@ -3169,6 +3226,35 @@ extends = "a"
         assert_eq!(target, "/var/cache/devsandbox/cargo");
         assert_eq!(env, &["CARGO_HOME"]);
         assert!(known_cache("nope").is_none());
+    }
+
+    #[test]
+    fn cache_entries_are_names_or_tables_and_the_last_per_name_wins() {
+        let config = Config::parse(
+            r#"
+[template.base]
+image = "alpine"
+caches = ["pnpm", { name = "cargo", scope = "global" }, "go"]
+[sandbox.s]
+extends = "base"
+caches = ["cargo", { name = "pnpm", scope = "global" }, { name = "npm" }]
+"#,
+        )
+        .unwrap();
+        let sandbox = config.resolve_sandbox("s").unwrap();
+        assert_eq!(
+            sandbox.properties.caches(),
+            [
+                ("go", CacheScope::Instance),
+                ("cargo", CacheScope::Instance),
+                ("pnpm", CacheScope::Global),
+                ("npm", CacheScope::Instance),
+            ]
+        );
+        for bad in [r#"caches = [{ name = "cargo", scope = "sandbox" }]"#, r#"caches = [{ name = "cargo", scop = "global" }]"#] {
+            let config = Config::parse(&format!("[sandbox.s]\nimage = \"alpine\"\n{bad}")).unwrap();
+            assert!(config.resolve_sandbox("s").is_err(), "{bad}");
+        }
     }
 
     #[test]

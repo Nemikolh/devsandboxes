@@ -6,7 +6,7 @@ guards every git call on a sandbox's repo. Read before adding a mount,
 touching host paths, or running git on the host.
 
 Code: `src/commands/run/mounts.rs` (`resolve_mounts`, `last_wins_by_target`,
-`sort_parents_first`, `resolve_folders`, `resolve_caches`,
+`sort_parents_first`, `resolve_folders`, `resolve_caches`, `global_cache_warning`,
 `provision_shell_history`, `resolve_shell_rc`, `shell_rc_wiring`,
 `write_workspace_file`, `feature_mount_decision`, `merge_volumes`),
 `src/commands/run/git.rs` (`host_git`, `host_git_bare`, `host_git_new`, `check_repo`),
@@ -14,7 +14,7 @@ Code: `src/commands/run/mounts.rs` (`resolve_mounts`, `last_wins_by_target`,
 `src/commands/vscode.rs` (`launch`), `src/commands/run/ssh_agent.rs`,
 `src/commands/run/binds.rs` (`Fence`, `check_argv`, `warnings`),
 `src/commands/run/mod.rs` (`materialize`, `run_container`), `src/config.rs`
-(`Mount`, `MountContext`, `known_cache`).
+(`Mount`, `MountContext`, `known_cache`, `SandboxProperties::caches`).
 
 ## Config is the mount boundary
 
@@ -50,12 +50,20 @@ In `materialize` / `run_container`:
   `Instance.bind_dirs` (accumulated across rebuilds) and `rm` deletes it,
   so a later instance reusing the id starts without the old one's files.
 - **`folders`**: each entry (or its detached worktree) at its container path.
-- **`caches`**: `<config dir>/shared-volumes/<dir>` bind-mounted at
+- **`caches`**: one entry per name, the last one winning
+  (`SandboxProperties::caches`), bind-mounted at
   `/var/cache/devsandbox/<dir>` plus the tool's env var(s) pointing there
   (`known_cache`: pnpm → `pnpm-store`, cargo, npm, yarn, go → `go-mod`,
-  pip), shared by every instance of the config root. No home directory is
-  involved, so the same target serves any `remoteUser`/`containerUser`; the
-  host-created source is as writable in the container as the workspace.
+  pip). A per-instance cache (a bare name, or `scope = "instance"`) is
+  `<config dir>/shared-volumes/caches/<instance_id>/<dir>`: keyed by the
+  id, it survives `rebuild` and rename, and `caches/<instance_id>` goes in
+  `Instance.bind_dirs`, so `rm` deletes it, other instances' fences refuse
+  it, and `gc` reaps an orphaned one. A global cache (`scope = "global"`)
+  is `<config dir>/shared-volumes/<dir>`, shared by every sandbox of the
+  config root that lists it globally; `run` warns of each one every time
+  (`global_cache_warning`). No home directory is involved, so the same
+  target serves any `remoteUser`/`containerUser`; the host-created source
+  is as writable in the container as the workspace.
 - **`persist-shell-history`**: `shared-volumes/history/<instance_id>/` at
   `/commandhistory`, `HISTFILE` set in env and pinned in `~/.zshrc` /
   `~/.bashrc` (VS Code's shell integration resets the env value). A
@@ -109,10 +117,12 @@ dockerfiles aren't binds: a config root may be one.
   absolute `$WAYLAND_DISPLAY`, the session bus's `unix:path=`). One line,
   every reason;
 - for an instance with credential claims (an enabled feature declares
-  one), each writable bind other instances run code from: a `caches` dir
-  of any config root, another instance's checkout or base (its `.git`, the
-  companion mount). Without claims nothing the broker keeps from an
-  instance is gained, so it stays quiet.
+  one), each writable bind other instances run code from: a global cache's
+  dir of any config root, another instance's checkout or base (its `.git`,
+  the companion mount). Without claims nothing the broker keeps from an
+  instance is gained, so it stays quiet. The global caches the sandbox
+  itself lists are skipped here: their own line from `run`
+  (`global_cache_warning`) says the code runs with the claims.
 
 Who owns what lands in these binds is the identity plan's
 ([identity](identity.md)): it relabels binds under SELinux, and
@@ -138,7 +148,8 @@ link; `gc` sweeps leftovers.
 | `<data-dir>/devsandbox/agent/` | ssh-agent links (mount fallback) |
 | `<cache>/devsandbox/features/` | feature cache and build contexts |
 | `<config dir>/.worktrees/<instance_id>/`, `<instance_id>.folders/` | worktrees |
-| `<config dir>/shared-volumes/` | caches, shell history, `${sharedVolumes}` |
+| `<config dir>/shared-volumes/` | global caches, shell history, `${sharedVolumes}` |
+| `<config dir>/shared-volumes/caches/<instance_id>/` | per-instance caches |
 | `<config dir>/shared-files/` | `worktree-link` stores |
 
 Runtime objects are namespaced by `project_id` (services, networks) or the

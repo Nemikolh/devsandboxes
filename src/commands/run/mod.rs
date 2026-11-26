@@ -51,7 +51,7 @@ pub(crate) use ssh_agent::{
 use image::{feature_container_opts, image_for, privileged_decision};
 use lifecycle::run_host_commands;
 use mounts::{
-    merge_volumes, provision_shell_history, resolve_caches, resolve_folders, resolve_mounts,
+    global_cache_warning, merge_volumes, provision_shell_history, resolve_caches, resolve_folders, resolve_mounts,
     resolve_shell_rc, shell_rc_wiring, sort_parents_first, write_workspace_file, ResolvedMounts,
 };
 pub(crate) use progress::{OnFailure, Tracker};
@@ -806,12 +806,13 @@ pub(crate) fn materialize(
             fm.target
         ));
     }
-    let (cache_mounts, cache_env) = resolve_caches(&config_dir, props, policy.as_ref())?;
-    mounts.extend(cache_mounts);
+    let caches = resolve_caches(&config_dir, instance_id, props, policy.as_ref())?;
+    mounts.extend(caches.mounts);
+    created_dirs.extend(caches.bind_dir);
     // Managed per-instance shell history: mount the host dir, point zsh at it
     // (env var for rc-less shells, rc export below for shells whose rc chain
     // clobbers the env, e.g. VS Code's injected shell integration).
-    let mut extra_env = cache_env;
+    let mut extra_env = caches.env;
     let shell_history = if props.persist_shell_history == Some(true) {
         let (path, mount, env) = provision_shell_history(dir, instance_id, policy.as_ref())?;
         mounts.push(mount);
@@ -851,7 +852,12 @@ pub(crate) fn materialize(
     let volumes: Vec<String> =
         std::iter::once(format!("{}:{workspace}", source.display())).chain(extra_mounts.iter().cloned()).collect();
     let all_binds = binds::binds_of(&volumes, &mounts);
-    for warning in binds::warnings(dir, state, instance, instance_id, &all_binds, privileged, !feature.claims.is_empty()) {
+    let has_claims = !feature.claims.is_empty();
+    for (name, source) in &caches.global {
+        notes::warn(global_cache_warning(instance, name, source, has_claims));
+    }
+    let warned: Vec<String> = caches.global.iter().map(|(_, source)| source.display().to_string()).collect();
+    for warning in binds::warnings(dir, state, instance, instance_id, &all_binds, &warned, privileged, has_claims) {
         notes::warn(warning);
     }
     let (restart, warnings) = crate::commands::autostart::restart_decision(

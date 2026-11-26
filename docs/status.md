@@ -304,8 +304,9 @@ is frozen: no new work on it.
 - Feature entrypoints race lifecycle commands (nothing waits for e.g.
   dockerd after `run_container`). → [images](architecture/instances/images-and-features.md); `materialize`
 - The `cargo` cache replaces the image's `CARGO_HOME`: its `config.toml`
-  is not read and `cargo install` binaries land off `PATH` (in the shared
-  cache's `bin/`). → [mounts](architecture/instances/mounts-and-state.md);
+  is not read and `cargo install` binaries land off `PATH` (in the
+  instance's cache `bin/`, the shared one for a global cache).
+  → [mounts](architecture/instances/mounts-and-state.md);
   `config::known_cache`
 - `worktree-include`/`worktree-link` apply to the primary repo only, not to
   `folders` worktrees; a `folders` entry that is a repo subdirectory is

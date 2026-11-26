@@ -343,7 +343,9 @@ approve`.
   optional `command`, the remote devsandbox path, set by hand). A machine's
   config roots are what its own daemon lists, not stored here.
 - Persistent per-config-root data (caches, shell history, `${sharedVolumes}`):
-  `<config dir>/shared-volumes/`.
+  `<config dir>/shared-volumes/`. Caches are per instance
+  (`shared-volumes/caches/<instance id>/`, deleted by `rm`) unless listed
+  with `scope = "global"`, which shares them across the config root.
 - Networks/containers are namespaced by a short hash of the config-root path, so
   two projects never collide.
 

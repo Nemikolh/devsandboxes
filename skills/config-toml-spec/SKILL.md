@@ -31,6 +31,7 @@ Beside the file devsandbox keeps `shared-volumes/` (`${sharedVolumes}`, persiste
 - Merge order: the listed templates left to right, then the table's own body.
 - Tables merge recursively (`containerEnv`, `build.args`, `features`, `customizations`…); scalars: the later value wins.
 - **Arrays concatenate**, base first (`mounts`, `caches`, `services`, `shell-rc`, `customizations.vscode.extensions`…), so a template's mounts and extensions reach every sandbox. An inherited entry can't be removed, and diamond inheritance duplicates entries.
+- `caches`: the last entry for a name wins, so a sandbox can change an inherited cache's `scope`.
 - `mounts`: the last entry for a target wins, so mounting the same target again overrides an inherited mount. A target nested inside an inherited one is not an override: both apply, parents first.
 - The merged result must be a valid sandbox. Templates are only validated through the sandboxes extending them.
 
@@ -50,7 +51,7 @@ Devcontainer keys are camelCase; devsandbox extras are kebab-case. **Unknown key
 ### Environment
 
 - **`services`** ([string]): names from `[services.*]` to start and attach.
-- **`caches`** ([string]): shared package caches, any of `pnpm`, `cargo`, `npm`, `yarn`, `go`, `pip` (other names error). Each mounts a dir of `shared-volumes/` at `/var/cache/devsandbox/<name>` and points the tool at it. `cargo` sets `CARGO_HOME`, so `cargo install` lands in the cache's `bin/`, not on `PATH`. See [Shared package caches](https://devsandboxes.com/examples/caches).
+- **`caches`** ([string | `{ name, scope }`]): persistent package caches, any of `pnpm`, `cargo`, `npm`, `yarn`, `go`, `pip` (other names and unknown table keys error). Each mounts a host dir at `/var/cache/devsandbox/<name>` and points the tool at it. `scope`: `"instance"` (the default, and a bare name) keeps the cache in `shared-volumes/caches/<instance id>/`: it survives `rebuild`, `rm` deletes it, `gc` reaps an orphaned one. `"global"` shares one `shared-volumes/` dir with every sandbox of the config root that lists it globally, any of which can plant code the others run, so `run` warns on each one. `cargo` sets `CARGO_HOME`, so `cargo install` lands in the cache's `bin/`, not on `PATH`. See [Shared package caches](https://devsandboxes.com/examples/caches).
 - **`persist-shell-history`** (bool): per-instance shell history in `shared-volumes/history/<id>/`, mounted at `/commandhistory` with `HISTFILE` set. Kept on `rm`.
 - **`shell-rc`** ([string]): host shell snippets sourced by `~/.zshrc` and `~/.bashrc`; must be existing files. Each one's parent dir is mounted read-only, so a snippet can't sit directly in the config dir: use a subdir.
 - **`identity`** (`"host"` | `"image"`): `"host"` (default) gives the account `remoteUser` names (else `containerUser`, else the image's `USER`) the host's uid/gid, keeping its name, home and shell; with no account to adopt the sandbox runs as root, with a warning. `"image"`: users as written, no remapping. Unset with `updateRemoteUserUID = false` means `"image"`. `run`, `start` and `rebuild` offer to fix entries assuming root (`/root` paths). See [Who you are inside](https://devsandboxes.com/docs/going-further#who-you-are-inside).

@@ -1190,11 +1190,11 @@ verb, so its answer's (and `failed`'s) `instance` is always `null`, no
 `progress` comes, and `ask` doesn't apply.
 
 `gc` runs `devsandbox gc [--force]` at the root: the root's unused
-services and networks, orphaned shell history and the host's dangling
-agent links. No instance verb either (`instance` always `null`). Nothing
-can answer its per-file shell-history prompt, so without `force` those
-files are kept. A remote caller needs the member's `full` trust
-(*Remote callers*).
+services and networks, orphaned shell history and per-instance caches,
+and the host's dangling agent links. No instance verb either (`instance`
+always `null`). Nothing can answer its per-entry shell-history and cache
+prompts, so without `force` those are kept. A remote caller needs the
+member's `full` trust (*Remote callers*).
 
 `root` is the absolute config root (`-C`); `env` an object of strings,
 required. `instance` is resolved as the CLI's `<name>` is, but an

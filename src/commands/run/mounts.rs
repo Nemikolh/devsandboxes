@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use crate::config::{
-    parse_shorthand, substitute, ContainerEnv, FolderWorktree, LifecycleCommand, MountContext, ResolvedMount,
+    parse_shorthand, substitute, CacheScope, ContainerEnv, FolderWorktree, LifecycleCommand, MountContext, ResolvedMount,
     ResolvedSandbox, SandboxProperties, SimpleCommand,
 };
 use crate::runtime::backend;
@@ -248,35 +248,72 @@ pub(super) fn write_workspace_file(
     }
 }
 
-/// Expand `caches` into (extra `--mount` args, extra `(key, value)` env vars).
-/// Each cache is a shared bind mount under `${configDir}/shared-volumes/<name>`
-/// (auto-created) plus the env vars that point the tool at its mount target.
-/// Under a worker `policy`, each source must resolve under the fleet root
-/// before it is created ([`guard_create`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ResolvedCaches {
+    /// `--mount` args.
+    pub mounts: Vec<String>,
+    /// `(key, value)` env vars pointing each tool at its mount target.
+    pub env: Vec<(String, String)>,
+    /// `shared-volumes/caches/<instance_id>`, when a per-instance cache was
+    /// mounted: recorded on `bind_dirs` so `rm` deletes it and other
+    /// instances' fences refuse it.
+    pub bind_dir: Option<PathBuf>,
+    /// The global caches, `(name, host source)`, which `run` warns of.
+    pub global: Vec<(String, PathBuf)>,
+}
+
+/// Expand `caches` (`config_dir` canonical): a per-instance cache binds
+/// `shared-volumes/caches/<instance_id>/<dir>`, a global one
+/// `shared-volumes/<dir>`, both auto-created, plus the env vars that point
+/// the tool at its mount target. Under a worker `policy`, each source must
+/// resolve under the fleet root before it is created ([`guard_create`]).
 pub(super) fn resolve_caches(
     config_dir: &Path,
+    instance_id: &str,
     props: &SandboxProperties,
     policy: Option<&Policy>,
-) -> Result<(Vec<String>, Vec<(String, String)>)> {
-    let mut mounts = Vec::new();
-    let mut env = Vec::new();
-    for name in props.caches.iter().flatten() {
+) -> Result<ResolvedCaches> {
+    let mut out = ResolvedCaches::default();
+    let shared_volumes = config_dir.join("shared-volumes");
+    let instance_dir = shared_volumes.join("caches").join(instance_id);
+    for (name, scope) in props.caches() {
         let (source_sub, target, vars) = crate::config::known_cache(name).with_context(|| {
             format!(
                 "unknown cache `{name}`; supported: {}",
                 crate::config::SUPPORTED_CACHES.join(", ")
             )
         })?;
-        let source = config_dir.join("shared-volumes").join(source_sub);
+        let source = match scope {
+            CacheScope::Instance => instance_dir.join(source_sub),
+            CacheScope::Global => shared_volumes.join(source_sub),
+        };
         guard_create(policy, &source)?;
         std::fs::create_dir_all(&source)
             .with_context(|| format!("cannot create {}", source.display()))?;
-        mounts.push(format!("type=bind,source={},target={target}", source.display()));
+        out.mounts.push(format!("type=bind,source={},target={target}", source.display()));
         for var in vars {
-            env.push((var.to_string(), target.to_string()));
+            out.env.push((var.to_string(), target.to_string()));
+        }
+        match scope {
+            CacheScope::Instance => out.bind_dir = Some(instance_dir.clone()),
+            CacheScope::Global => out.global.push((name.to_string(), source)),
         }
     }
-    Ok((mounts, env))
+    Ok(out)
+}
+
+/// `run`'s line for the global cache `name` at `source`, given every time
+/// it is mounted: a writable dir other sandboxes run code from.
+pub(super) fn global_cache_warning(instance: &str, name: &str, source: &Path, has_claims: bool) -> String {
+    let mut line = format!(
+        "cache `{name}` (`{}`) is global: it is shared with every sandbox of this config root that lists it \
+         with `scope = \"global\"`, any of which can plant code that runs here",
+        source.display()
+    );
+    if has_claims {
+        line.push_str(&format!("; instance `{instance}` has credential claims, so that code runs with them"));
+    }
+    line
 }
 
 /// Container mount point of the managed shell-history directory.
@@ -524,7 +561,7 @@ pub(super) fn ensure_bind_source(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{FolderEntry, FolderTable};
+    use crate::config::{CacheEntry, CacheTable, FolderEntry, FolderTable};
 
     fn ctx() -> MountContext<'static> {
         MountContext {
@@ -591,34 +628,53 @@ mod tests {
     #[test]
     fn caches_mount_outside_home_and_point_env_at_target() {
         let dir = std::env::temp_dir().join(format!("devsandbox-caches-{}", std::process::id()));
+        let global = |name: &str| {
+            CacheEntry::Table(CacheTable { name: name.into(), scope: CacheScope::Global })
+        };
         let props = SandboxProperties {
-            caches: Some(vec!["pnpm".into(), "cargo".into()]),
+            caches: Some(vec![CacheEntry::Name("pnpm".into()), global("cargo")]),
             remote_user: Some("node".into()),
             ..Default::default()
         };
-        let (mounts, env) = resolve_caches(&dir, &props, None).unwrap();
-        let src = |sub: &str| dir.join("shared-volumes").join(sub);
-        assert!(src("pnpm-store").is_dir() && src("cargo").is_dir());
+        let caches = resolve_caches(&dir, "id1", &props, None).unwrap();
+        let instance_dir = dir.join("shared-volumes/caches/id1");
+        let (pnpm, cargo) = (instance_dir.join("pnpm-store"), dir.join("shared-volumes/cargo"));
+        assert!(pnpm.is_dir() && cargo.is_dir());
         assert_eq!(
-            mounts,
+            caches.mounts,
             vec![
-                format!(
-                    "type=bind,source={},target=/var/cache/devsandbox/pnpm-store",
-                    src("pnpm-store").display()
-                ),
-                format!("type=bind,source={},target=/var/cache/devsandbox/cargo", src("cargo").display()),
+                format!("type=bind,source={},target=/var/cache/devsandbox/pnpm-store", pnpm.display()),
+                format!("type=bind,source={},target=/var/cache/devsandbox/cargo", cargo.display()),
             ]
         );
         let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
         assert_eq!(
-            env,
+            caches.env,
             vec![
                 pair("npm_config_store_dir", "/var/cache/devsandbox/pnpm-store"),
                 pair("pnpm_config_store_dir", "/var/cache/devsandbox/pnpm-store"),
                 pair("CARGO_HOME", "/var/cache/devsandbox/cargo"),
             ]
         );
+        assert_eq!(caches.bind_dir, Some(instance_dir));
+        assert_eq!(caches.global, [("cargo".to_string(), cargo.clone())]);
+        // Only global caches: nothing per instance to record.
+        let props = SandboxProperties { caches: Some(vec![global("cargo")]), ..Default::default() };
+        assert_eq!(resolve_caches(&dir, "id2", &props, None).unwrap().bind_dir, None);
+        assert!(!dir.join("shared-volumes/caches/id2").exists());
+        let props = SandboxProperties { caches: Some(vec![CacheEntry::Name("nope".into())]), ..Default::default() };
+        assert!(resolve_caches(&dir, "id3", &props, None).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn global_cache_warning_says_claims_only_with_them() {
+        let source = Path::new("/cfg/shared-volumes/cargo");
+        let line = global_cache_warning("web", "cargo", source, false);
+        assert!(line.starts_with("cache `cargo` (`/cfg/shared-volumes/cargo`) is global"), "{line}");
+        assert!(line.contains("can plant code that runs here") && !line.contains("claims"), "{line}");
+        let line = global_cache_warning("web", "cargo", source, true);
+        assert!(line.ends_with("instance `web` has credential claims, so that code runs with them"), "{line}");
     }
 
     /// Under a worker policy, nothing is created through a symlink planted in
@@ -648,10 +704,17 @@ mod tests {
         let err = provision_shell_history(&cfg, "abc", Some(&policy)).unwrap_err();
         assert!(err.to_string().contains("outside the fleet root"), "{err:#}");
         assert!(!outside.join("abc").exists());
-        // A cache's dir.
+        // A global cache's dir, and a per-instance one.
         symlink(&outside, sv.join("cargo")).unwrap();
-        let props = SandboxProperties { caches: Some(vec!["cargo".into()]), ..Default::default() };
-        assert!(resolve_caches(&cfg, &props, Some(&policy)).is_err());
+        let global = CacheEntry::Table(CacheTable { name: "cargo".into(), scope: CacheScope::Global });
+        let props = SandboxProperties { caches: Some(vec![global]), ..Default::default() };
+        assert!(resolve_caches(&cfg, "ok1", &props, Some(&policy)).is_err());
+        std::fs::create_dir_all(sv.join("caches")).unwrap();
+        symlink(&outside, sv.join("caches/ok1")).unwrap();
+        let props = SandboxProperties { caches: Some(vec![CacheEntry::Name("cargo".into())]), ..Default::default() };
+        assert!(resolve_caches(&cfg, "ok1", &props, Some(&policy)).is_err());
+        assert!(!outside.join("cargo").exists());
+        resolve_caches(&cfg, "ok2", &props, Some(&policy)).unwrap();
         // A feature's `${sharedVolumes}` source (what `feature_container_opts`
         // guards before `ensure_bind_source`).
         symlink(&outside, sv.join("feat")).unwrap();

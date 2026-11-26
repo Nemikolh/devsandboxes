@@ -3535,8 +3535,8 @@ and none of it applies under `trust = "full"` ([Trust](#trust)).
   (`materialize`, one warning from `worktree::worker_skip_warning`; the
   link store isn't made nor mounted): they move and link files through
   those paths, and a placed repo has no gitignored files to share. `gc`'s
-  shell history reaping (`services::gc_shell_history`) never follows a
-  symlink, policy or not.
+  shell history and cache reaping (`services::gc_shell_history`,
+  `services::gc_caches`) never follows a symlink, policy or not.
 - **Before anything is done**: `Policy::check_config`, from `run` (right
   after the sandbox resolves, before the runtime is called or the
   instance recorded) and again at the top of `materialize` (so `rebuild`

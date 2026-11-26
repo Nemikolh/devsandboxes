@@ -141,7 +141,7 @@ impl Fence {
         for root in &roots {
             for name in crate::config::SUPPORTED_CACHES {
                 if let Some((sub, ..)) = crate::config::known_cache(name) {
-                    let whose = format!("every sandbox of `{}` with the `{name}` cache", root.display());
+                    let whose = format!("every sandbox of `{}` with the global `{name}` cache", root.display());
                     fence.shared.push((Entry::new(&root.join("shared-volumes").join(sub), Fenced::ConfigRoot), whose));
                 }
             }
@@ -416,13 +416,16 @@ fn brokers_credentials() -> bool {
 
 /// `run`'s bind warnings for instance `instance` (id `instance_id`) of the
 /// config at `dir`, over its final `binds` and `privileged`: the host-class
-/// one, and with `has_claims` the shared writable binds.
+/// one, and with `has_claims` the shared writable binds, except the sources
+/// in `warned` (global caches, which `run` warns of on their own line).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn warnings(
     dir: &Path,
     state: &State,
     instance: &str,
     instance_id: &str,
     binds: &[Bind],
+    warned: &[String],
     privileged: bool,
     has_claims: bool,
 ) -> Vec<String> {
@@ -436,7 +439,8 @@ pub(super) fn warnings(
     let mut out: Vec<String> =
         host_class_warning(instance, &classes, !classes.is_empty() && brokers_credentials()).into_iter().collect();
     if has_claims {
-        out.extend(Fence::for_run(dir, state, instance_id).shared_writable(instance, binds));
+        let binds: Vec<Bind> = binds.iter().filter(|b| !warned.contains(&b.source)).cloned().collect();
+        out.extend(Fence::for_run(dir, state, instance_id).shared_writable(instance, &binds));
     }
     out
 }
@@ -677,6 +681,6 @@ mod tests {
         );
         assert_eq!(warnings.len(), 2, "{warnings:#?}");
         assert!(warnings[0].starts_with(&format!("writable bind `{}` is shared with instance `web-2`'s checkout", s(&companion))), "{}", warnings[0]);
-        assert!(warnings[1].contains("with the `cargo` cache") && warnings[1].contains("instance `web` has credential claims"), "{}", warnings[1]);
+        assert!(warnings[1].contains("with the global `cargo` cache") && warnings[1].contains("instance `web` has credential claims"), "{}", warnings[1]);
     }
 }

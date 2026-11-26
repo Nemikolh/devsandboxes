@@ -135,8 +135,10 @@ config and whose container is running, or that are mid-`run` (in flight).
   (`Backend::network_in_use`; docker would otherwise remove a network from
   under a stopped container). A failed `network rm` is a warning.
 - Also reaps orphaned shell-history dirs under
-  `shared-volumes/history/` (confirmed per entry unless `--force`) and
-  dangling `<data-dir>/devsandbox/agent/<id>.sock` links.
+  `shared-volumes/history/` and per-instance cache dirs under
+  `shared-volumes/caches/` (`gc_caches`; both confirmed per entry unless
+  `--force`, neither following a symlink) and dangling
+  `<data-dir>/devsandbox/agent/<id>.sock` links.
 
 "Live" means running: a stopped instance's isolated service containers are
 collected too; its next `start` recreates them from scratch via `ensure_services`.

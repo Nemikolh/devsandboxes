@@ -603,6 +603,7 @@ pub fn gc(dir: &Path, force: bool) -> Result<()> {
     }
 
     gc_shell_history(dir, &state, force)?;
+    gc_caches(dir, &state, force)?;
     gc_agent_links(&state)?;
     Ok(())
 }
@@ -952,6 +953,48 @@ fn gc_shell_history(dir: &Path, state: &State, force: bool) -> Result<()> {
         }
         .with_context(|| format!("cannot remove {}", path.display()))?;
         println!("removed history {}", path.display());
+    }
+    Ok(())
+}
+
+/// Delete `shared-volumes/caches/<instance_id>/` dirs whose id no instance in
+/// state holds: `rm` deletes an instance's caches (`bind_dirs`), this reaps
+/// what a crashed one left. Confirmed per entry unless `force`; symlinks are
+/// never followed, as in [`gc_shell_history`].
+fn gc_caches(dir: &Path, state: &State, force: bool) -> Result<()> {
+    let volumes = dir.join("shared-volumes");
+    let caches_dir = volumes.join("caches");
+    for d in [&volumes, &caches_dir] {
+        match std::fs::symlink_metadata(d) {
+            Ok(m) if m.is_dir() => {}
+            Ok(m) if m.file_type().is_symlink() => {
+                eprintln!("warning: not reaping caches: `{}` is a symlink", d.display());
+                return Ok(());
+            }
+            _ => return Ok(()), // never provisioned
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&caches_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            eprintln!("warning: skipping cache `{}`: a symlink", path.display());
+            continue;
+        }
+        if !kind.is_dir() || state.instances.values().any(|i| i.instance_id == name) {
+            continue;
+        }
+        if !force && !super::confirm(&format!("delete caches `{}`?", path.display()))? {
+            continue;
+        }
+        std::fs::remove_dir_all(&path).with_context(|| format!("cannot remove {}", path.display()))?;
+        println!("removed caches {}", path.display());
     }
     Ok(())
 }
@@ -1374,6 +1417,33 @@ image = "node"
         symlink(&outside, cfg.join("shared-volumes")).unwrap();
         gc_shell_history(&cfg, &State::default(), true).unwrap();
         assert!(outside.join("history/other").is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_caches_reaps_orphans_and_never_follows_symlinks() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("dsv-gc-caches-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (cfg, outside) = (base.join("cfg"), base.join("outside"));
+        std::fs::create_dir_all(outside.join("victim")).unwrap();
+        std::fs::create_dir_all(cfg.join("shared-volumes")).unwrap();
+        symlink(&outside, cfg.join("shared-volumes/caches")).unwrap();
+        gc_caches(&cfg, &State::default(), true).unwrap();
+        assert!(outside.join("victim").is_dir());
+        std::fs::remove_file(cfg.join("shared-volumes/caches")).unwrap();
+        let caches = cfg.join("shared-volumes/caches");
+        for d in ["orphan/cargo", "app-1/cargo"] {
+            std::fs::create_dir_all(caches.join(d)).unwrap();
+        }
+        symlink(outside.join("victim"), caches.join("linked")).unwrap();
+        let mut state = State::default();
+        state.instances.insert("app-renamed".into(), instance("app", "app-1"));
+        gc_caches(&cfg, &state, true).unwrap();
+        assert!(!caches.join("orphan").exists());
+        assert!(caches.join("app-1/cargo").is_dir(), "held by an instance");
+        assert!(caches.join("linked").symlink_metadata().is_ok());
+        assert!(outside.join("victim").is_dir());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -93,7 +93,9 @@ detects cycles (`cyclic \`extends\`: a -> b -> a`); unknown names error.
   `mounts`, `services`, `caches`, `shell-rc`, extensions without restating
   them; this is how services declared in a shared template (e.g.
   `template.base`) reach every sandbox that extends it. Nothing removes an
-  inherited entry; a diamond duplicates entries.
+  inherited entry; a diamond duplicates entries. `caches` then keeps the
+  last entry per name (`SandboxProperties::caches`), so a sandbox can
+  change an inherited cache's scope.
 - scalars (and type mismatches): `over` wins.
 
 Overriding an inherited mount happens later, at `run`: mounts collapse to the

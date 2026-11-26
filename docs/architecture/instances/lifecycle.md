@@ -23,7 +23,8 @@ Code: `src/commands/run/mod.rs` (`run`, `claim_name`, `prepare_worktree`,
   the key). If a rename left the id taken, the new one gets `<name>-<i>`
   (`unique_instance_id`). The container (`devsandbox-<instance_id>`),
   `${instance}`, the worktree dir, isolated services and networks, shell
-  history and the build log all key off the id, so a rename moves nothing.
+  history, per-instance caches and the build log all key off the id, so a
+  rename moves nothing.
 - `resolve_instance`: an exact instance name or id wins; otherwise every
   instance whose sandbox name or base-folder basename matches. Several
   matches prompt on a TTY and fail off one. `rename` takes the exact key only.
@@ -235,8 +236,9 @@ runs afresh for every exec, so upgrading it fixes existing containers.
    gone from the remote, else ask (off a TTY: keep; `--fail-on-ask` exits 3 for the
    daemon's confirm round).
 3. Remove the container, isolated services and instance network
-   (`remove_container`); per-instance volumes; the recorded `bind_dirs`
-   (`remove_bind_dirs`: only a path still resolving to itself, not a
+   (`remove_container`); per-instance volumes; the recorded `bind_dirs`,
+   per-instance caches included (`remove_bind_dirs`: only a path still
+   resolving to itself, not a
    symlink, strictly inside the instance's `config_dir` and not
    `shared-volumes/` itself; anything else is kept with a warning); the
    ssh-agent link; `folders` worktrees; the worktree; the branch if
