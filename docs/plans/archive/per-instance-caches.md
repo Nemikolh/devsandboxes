@@ -96,5 +96,5 @@ tarballs it fetches for sandboxes and serves them to the next instance
 - Real pnpm hardlinks (store on the same mount as `node_modules`): parked.
 - A daemon-owned package cache that follows sandboxes onto fleet
   machines: the next step, an idea in
-  [package-cache](../explore/package-cache.md).
+  [package-cache](../active/package-cache.md).
 - The `.git` companion as a cross-instance write path.

@@ -17,6 +17,10 @@ limitation means editing this file in the same commit.
   (phase 1: feature-declared, `endpoint.open`, `devsandbox endpoint`,
   wake on open). Next: endpoints over the fleet, then agent-to-agent
   reads. → [plan](plans/active/background-agents.md)
+- **instances** (caches): warm starts for per-instance caches. The daemon
+  keeps the npm and crates.io tarballs it downloads for sandboxes, serves
+  them to the next instance, and a worker fills its store from the member
+  that placed the instance. → [plan](plans/active/package-cache.md)
 
 ## Planned
 
@@ -131,12 +135,6 @@ is frozen: no new work on it.
 
 ## Parked
 
-- **instances** (caches): warm starts for per-instance caches. The daemon
-  keeps the registry tarballs it downloads for sandboxes, checks them
-  against their upstream hashes, serves them to the next instance, and
-  peers fill each other across the fleet. Until then every new instance
-  downloads its packages cold.
-  → [idea](plans/explore/package-cache.md); `commands::run::mounts::resolve_caches`
 - **instances** (caches): pnpm hardlinks. The store and `node_modules` sit
   on different mounts, so pnpm copies every package into `node_modules`.
   Linking needs both on one mount. → `config::known_cache`
