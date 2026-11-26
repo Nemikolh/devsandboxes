@@ -73,7 +73,8 @@ Scopes, each with the app permissions it needs:
 A route variable takes one path segment, so paths past the repo that gh
 sends with `%2F` (`contents/.github%2Fworkflows%2Fci.yml`,
 `git/refs/heads%2Fuser%2Fx`) are listed at each depth gh needs: contents
-up to four segments, branch names with up to one `/`.
+up to four segments, branch names with up to one `/`. A repo-less
+route's variable refuses an encoded `/` or `\` (`/users/me%2Fevents`).
 
 Repo settings (`PATCH /repos/{repo}`, topics, archive, delete,
 autolinks) take the `administration` permission, which no scope maps

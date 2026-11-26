@@ -6,9 +6,12 @@
 //!
 //! An item whose repository field is missing or doesn't read is removed.
 //! `/search/issues` items name their repository only by `repository_url`,
-//! so the home looks up the visibility of those outside the fence
+//! so the home looks up every one of them, entries included
 //! ([`super::Lookup::visibility`], [`fetch_visibility`]): one GraphQL call
-//! per answer, unresolved meaning removed.
+//! per answer, kept by a pinned id or `PUBLIC`, unresolved meaning removed.
+//! A name is never enough: another repository may hold an entry's old
+//! name. An entry whose pin didn't resolve has no id, so its private
+//! issues are removed (fail closed).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -86,7 +89,7 @@ enum Named {
 
 /// `body` cut to the fence: `ids` its pinned repository ids, `names` its
 /// entries. `visibility` is asked once, for the distinct `repository_url`
-/// names outside `names`, and only when there are some. `Err` when the
+/// names, and only when there are some. `Err` when the
 /// body isn't the list `list` answers.
 pub fn filter(
     list: List,
@@ -109,7 +112,7 @@ pub fn filter(
     let asked: BTreeSet<&String> = named
         .iter()
         .filter_map(|n| match n {
-            Some(Named::Url(name)) if !names.contains(name) => Some(name),
+            Some(Named::Url(name)) => Some(name),
             _ => None,
         })
         .collect();
@@ -123,7 +126,7 @@ pub fn filter(
         // old name isn't the pinned repository.
         Some(Named::Repo { id: Some(id), public, .. }) => *public || ids.contains(id),
         Some(Named::Repo { id: None, name, public }) => *public || names.contains(name),
-        Some(Named::Url(name)) => names.contains(name) || seen.get(name).is_some_and(|v| v.public || ids.contains(&v.id)),
+        Some(Named::Url(name)) => seen.get(name).is_some_and(|v| v.public || ids.contains(&v.id)),
     });
     let before = items.len();
     items.retain(|_| keep.next().unwrap_or(false));

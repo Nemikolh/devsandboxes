@@ -680,6 +680,12 @@ fn repo_less_and_unplaced_routes() {
     // A path past the repo that decodes badly.
     let o = fenced(&fenced_src(None), "GET", "api.github.com", "/repos/o/r/contents/a%2F..%2Fb", &token);
     assert_eq!(refused(&o, "dot-segment past the repo").status, 400);
+    // A repo-less route's variable that would decode to another route.
+    for path in ["/users/alice%2Fevents", "/users/alice%2freceived_events", "/gists/abc%2Fcomments", "/users/a%5Cb"] {
+        let o = fenced(&fenced_src(None), "GET", "api.github.com", path, &token);
+        assert_eq!(refused(&o, "an encoded `/` or `\\`").status, 400, "{path}");
+    }
+    injected(&fenced(&fenced_src(None), "GET", "api.github.com", "/users/alice", &token));
 }
 
 #[test]

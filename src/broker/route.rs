@@ -17,6 +17,10 @@
 //! dropped, no encoded character). Past it, `%2F` is decoded once and
 //! the decoded path matched (gh sends `git/ref/tags%2Fv1`); a double
 //! encoding (`%25XX`) or a dot-segment or `//` after decoding is refused.
+//! Anywhere else, a variable's segment holding an encoded `/` or `\`
+//! (`%2F`, `%5C`, any case) is refused: an upstream that decodes it before
+//! routing would reach a route the claim never listed
+//! (`/users/me%2Fevents`).
 
 use serde::Deserialize;
 
@@ -72,12 +76,15 @@ pub fn matches(route_path: &str, path: &str) -> Match {
     let query_ok = || want_query.is_none_or(|q| query_holds(q, path));
     let Some(at) = want.iter().position(|w| *w == REPO) else {
         return match segments_match(&want, &got) && query_ok() {
-            true => Match::Yes(None),
+            true => encoded_slash(&want, &got).map_or(Match::Yes(None), Match::Refused),
             false => Match::No,
         };
     };
     if got.len() < at + 2 || !segments_match(&want[..at], &got[..at]) {
         return Match::No;
+    }
+    if let Some(why) = encoded_slash(&want[..at], &got[..at]) {
+        return Match::Refused(why);
     }
     let Some(repo) = fence::normalize(got[at], got[at + 1]) else { return Match::No };
     let rest = match decoded_rest(&got[at + 2..]) {
@@ -131,6 +138,20 @@ fn segments_match(want: &[&str], got: &[&str]) -> bool {
             Some(_) => !g.is_empty(),
             None => w == g,
         })
+}
+
+/// Why a variable's segment in `got`, which [`segments_match`] `want`, is
+/// refused: an encoded `/` or `\`.
+fn encoded_slash(want: &[&str], got: &[&str]) -> Option<&'static str> {
+    let var = |w: &str| w.starts_with('{') && w.ends_with('}');
+    let slash = |g: &str| {
+        let g = g.to_ascii_lowercase();
+        g.contains("%2f") || g.contains("%5c")
+    };
+    want.iter()
+        .zip(got)
+        .any(|(w, g)| var(w) && slash(g))
+        .then_some("an encoded `/` or `\\` (`%2F`, `%5C`) in a route variable outside a repo's path")
 }
 
 /// The segments past the repo with `%2F` decoded once.
@@ -340,7 +361,24 @@ mod tests {
         assert!(!yes("/api/0/organizations/{org}/", "/api/0/organizations/a/b/"));
         assert!(!yes("/api/0/", "/API/0/"), "case-sensitive");
         assert!(!yes("/api/0/", "/%61pi/0/"), "raw, not decoded");
-        assert_eq!(matches("/api/{x}/", "/api/a%2Fb/"), Match::Yes(None), "no decoding without `{{repo}}`");
+        assert_eq!(matches("/api/{x}/", "/api/a%41b/"), Match::Yes(None), "no decoding without `{{repo}}`");
+    }
+
+    #[test]
+    fn an_encoded_slash_outside_a_repos_path_is_refused() {
+        for (route, path) in [
+            ("/users/{user}", "/users/alice%2Fevents"),
+            ("/users/{user}", "/users/alice%2freceived_events"),
+            ("/gists/{gist_id}", "/gists/abc%2Fcomments"),
+            ("/users/{user}", "/users/alice%5Cevents"),
+            ("/users/{user}", "/users/alice%5cevents?x=1"),
+            ("/orgs/{org}/{repo}/x", "/orgs/a%2Fb/o/r/x"),
+        ] {
+            assert!(matches!(matches(route, path), Match::Refused(_)), "{path}");
+        }
+        assert_eq!(matches("/users/{user}", "/users/alice"), Match::Yes(None));
+        assert_eq!(matches("/users/{user}", "/users/a%2Fb/c"), Match::No, "another shape isn't this route's");
+        assert_eq!(matches("/users/x", "/users/x?q=a%2Fb"), Match::Yes(None), "the query isn't a variable");
     }
 
     #[test]

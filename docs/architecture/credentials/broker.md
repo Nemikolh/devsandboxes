@@ -203,6 +203,11 @@ matches nothing; the match carries them lowercased with `.wiki.git` or
 decoded segments matched against the rest of the route (gh sends
 `git/ref/tags%2Fv1`); a double encoding (`%25` and two hex digits) or a
 dot-segment or `//` after decoding refuses the call (`Match::Refused`).
+Anywhere else (a route without `{repo}`, or a variable before it), a
+variable's segment holding an encoded `/` or `\` (`%2F`, `%5C`, any case)
+refuses the call too (`route::encoded_slash`): `GET /users/{user}` must
+not carry `/users/me%2Fevents` to an upstream that decodes it before
+routing.
 The request is forwarded exactly as sent, but for a renamed repo's old
 name ([The repo fence](#the-repo-fence)).
 
@@ -426,10 +431,12 @@ item names its repository:
 - `/users/{user}/received_events`: `[].repo` (`id`, `name`), public
   when the event has `public: true`;
 - `/search/issues`: only `items[].repository_url`
-  (`https://api.github.com/repos/{owner}/{repo}`), so the repos it names
-  outside the fence are looked up (`github::Lookup::visibility`,
-  [fence](fence.md#ids)): kept when the answer's `databaseId` is pinned
-  or its `visibility` is `PUBLIC`, removed when unresolved.
+  (`https://api.github.com/repos/{owner}/{repo}`), a name, so every repo
+  it names is looked up, the fence's entries included
+  (`github::Lookup::visibility`, [fence](fence.md#ids)): kept when the
+  answer's `databaseId` is pinned or its `visibility` is `PUBLIC`,
+  removed when unresolved. An entry whose pin didn't resolve has no id,
+  so its private issues are removed.
 
 An item whose repository field is missing or doesn't read is removed.
 When anything was removed the answer carries `devsandbox-fence: pruned`

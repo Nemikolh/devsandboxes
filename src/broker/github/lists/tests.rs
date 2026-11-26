@@ -92,7 +92,7 @@ fn received_events_by_repo_and_public() {
 }
 
 #[test]
-fn search_issues_look_up_the_other_repos_once() {
+fn search_issues_look_up_every_repo_once() {
     let url = |r: &str| format!("{REPO_URL}{r}");
     let body = json!({ "total_count": 7, "items": [
         { "n": 1, "repository_url": url("O/R") },
@@ -109,6 +109,7 @@ fn search_issues_look_up_the_other_repos_once() {
     let visibility = |repos: &[String]| {
         asked.borrow_mut().push(repos.to_vec());
         BTreeMap::from([
+            ("o/r".to_string(), Visible { id: 42, public: false }),
             ("renamed/now".to_string(), Visible { id: 42, public: false }),
             ("cli/cli".to_string(), Visible { id: 5, public: true }),
             ("x/y".to_string(), Visible { id: 6, public: false }),
@@ -117,11 +118,20 @@ fn search_issues_look_up_the_other_repos_once() {
     let (v, removed) = cut(List::SearchIssues, body, &visibility);
     let ns: Vec<u64> = v["items"].as_array().unwrap().iter().map(|i| i["n"].as_u64().unwrap()).collect();
     assert_eq!((ns, removed), (vec![1, 2, 3], 6), "unresolved and malformed removed");
-    assert_eq!(*asked.borrow(), [vec!["cli/cli", "gone/away", "renamed/now", "x/y"]], "once, distinct, never the fence's");
+    assert_eq!(*asked.borrow(), [vec!["cli/cli", "gone/away", "o/r", "renamed/now", "x/y"]], "once, distinct, entries too");
+
+    // Another repository holding the entry's old name isn't the pinned one.
+    let taken = |_: &[String]| BTreeMap::from([("o/r".to_string(), Visible { id: 1, public: false })]);
+    let (_, removed) = cut(List::SearchIssues, json!({ "items": [{ "repository_url": url("o/r") }] }), &taken);
+    assert_eq!(removed, 1);
+    // An entry left unresolved (no pin to match) is removed too.
+    let unresolved = |_: &[String]| BTreeMap::new();
+    let (_, removed) = cut(List::SearchIssues, json!({ "items": [{ "repository_url": url("o/r") }] }), &unresolved);
+    assert_eq!(removed, 1);
 
     asked.borrow_mut().clear();
-    let (_, removed) = cut(List::SearchIssues, json!({ "items": [{ "repository_url": url("o/r") }] }), &visibility);
-    assert_eq!((removed, asked.borrow().len()), (0, 0), "nothing outside the fence, nothing asked");
+    let (_, removed) = cut(List::SearchIssues, json!({ "items": [] }), &visibility);
+    assert_eq!((removed, asked.borrow().len()), (0, 0), "no items, nothing asked");
 }
 
 #[test]

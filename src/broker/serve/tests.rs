@@ -1414,7 +1414,8 @@ fn github_lists(head: &str, body: &[u8]) -> Vec<u8> {
     match path {
         "/graphql" if broker && String::from_utf8_lossy(body).contains("visibility") => answer(serde_json::json!({ "data": {
             "r0": { "databaseId": 5, "visibility": "PUBLIC" },
-            "r1": { "databaseId": 6, "visibility": "PRIVATE" },
+            "r1": { "databaseId": 42, "visibility": "PRIVATE" },
+            "r2": { "databaseId": 6, "visibility": "PRIVATE" },
         } })),
         _ if broker => github_api(head, body),
         p if p.starts_with("/search/issues?") => answer(serde_json::json!({ "total_count": 3, "items": [
@@ -1457,8 +1458,10 @@ fn a_repo_less_list_reaches_the_tool_cut_to_the_fence() {
         })
         .collect();
     assert_eq!(lookups.len(), 1, "one batched lookup: {lookups:?}");
-    assert!(lookups[0].contains(r#"r0:repository(owner:\"cli\",name:\"cli\")"#) && lookups[0].contains(r#"r1:repository(owner:\"x\",name:\"y\")"#), "{}", lookups[0]);
-    assert!(!lookups[0].contains("r2:"), "the fence's own repo isn't asked: {}", lookups[0]);
+    for alias in [r#"r0:repository(owner:\"cli\",name:\"cli\")"#, r#"r1:repository(owner:\"o\",name:\"r\")"#, r#"r2:repository(owner:\"x\",name:\"y\")"#] {
+        assert!(lookups[0].contains(alias), "the fence's own repo is asked too: {}", lookups[0]);
+    }
+    assert!(!lookups[0].contains("r3:"), "{}", lookups[0]);
     let log = rig.log(2);
     assert_eq!((&log[0]["reason"], &log[1]["reason"]), (&serde_json::json!("pruned 1 item outside the repo fence"), &serde_json::json!("pruned 1 item outside the repo fence")));
 }
