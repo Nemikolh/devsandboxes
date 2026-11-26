@@ -199,7 +199,8 @@ among the root's findings on every write. The ops (`findings`, `migrate`,
 `<data-dir>/devsandbox/daemon.config.toml` is per user, not per root: settings
 for `devsandbox serve` (`[serve] keep-alive`; being a
 [fleet control plane](daemon/fleet.md#control-plane-mode), which implies keep-alive, is
-`member.toml`'s `control_plane` instead). Unknown keys are ignored so a
+`member.toml`'s `control_plane` instead) and `[packages] max-gib`, the
+[package cache](daemon/package-cache.md)'s cap (20 by default). Unknown keys are ignored so a
 newer binary's file still loads. See [daemon](daemon/).
 
 Limitations: [status.md](../status.md#config)

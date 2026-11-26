@@ -26,6 +26,8 @@
 //!   mode's TLS, and the
 //!   [`Broker`](crate::devsbd::bridge::Broker) the daemon's bridges hand
 //!   connections to.
+//! - [`packages`] (unix): the package cache, registry tarballs answered
+//!   from and kept in a per-machine store.
 //!
 //! A refusal reaches the caller as an `io::Error` of kind `InvalidData`
 //! carrying an [`HttpError`] ([`refusal`]), so one `?` covers transport
@@ -54,6 +56,8 @@ pub mod intercept;
 pub mod lfs;
 #[cfg(unix)]
 pub mod orgs;
+#[cfg(unix)]
+pub mod packages;
 #[cfg(unix)]
 pub mod policy;
 pub mod presence;

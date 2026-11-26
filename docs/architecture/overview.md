@@ -81,6 +81,8 @@ other machines.
 - [host-poll.md](daemon/host-poll.md): the shared poll and snapshot pushes.
 - [forwards.md](daemon/forwards.md): port forwarding.
 - [machines.md](daemon/machines.md): remote hosts over ssh.
+- [package-cache.md](daemon/package-cache.md): registry tarballs kept in
+  a per-machine store.
 - [platform-support.md](daemon/platform-support.md): what runs off unix.
 - API reference: [reference/api.md](../reference/api.md).
 

@@ -1255,7 +1255,7 @@ fn failure_refusal(f: Failure, credential: &str, scope: Option<String>) -> Refus
 
 /// The request's fields minus what the upstream client writes itself and
 /// what the request's `Connection` names.
-fn upstream_headers(headers: &[Header]) -> Vec<Header> {
+pub(super) fn upstream_headers(headers: &[Header]) -> Vec<Header> {
     let named: Vec<String> = head::list_elements(headers, "connection")
         .map(|t| String::from_utf8_lossy(t).to_ascii_lowercase())
         .collect();
@@ -1270,7 +1270,7 @@ fn upstream_headers(headers: &[Header]) -> Vec<Header> {
 }
 
 /// How one upstream response goes back to the tool.
-struct Respond<'a> {
+pub(super) struct Respond<'a> {
     http10: bool,
     keep: bool,
     /// Sent stripped, outside the repo fence: marked `devsandbox-fence: outside`.
@@ -1308,8 +1308,25 @@ impl OrgFilter<'_> {
     }
 }
 
+impl Respond<'static> {
+    /// Passed on as it came, nothing masked or rewritten.
+    pub(super) fn plain(http10: bool, keep: bool) -> Respond<'static> {
+        Respond {
+            http10,
+            keep,
+            outside: false,
+            secrets: None,
+            listeners: &[],
+            fields: None,
+            lfs: None,
+            orgs: None,
+            max_rewrite: rewrite::MAX_REWRITE,
+        }
+    }
+}
+
 impl Respond<'_> {
-    fn write(&self, resp: Response, w: &mut dyn Write, line: &mut Line) -> io::Result<bool> {
+    pub(super) fn write(&self, resp: Response, w: &mut dyn Write, line: &mut Line) -> io::Result<bool> {
         let mut keep = self.keep;
         let named: Vec<String> = head::list_elements(&resp.headers, "connection")
             .map(|t| String::from_utf8_lossy(t).to_ascii_lowercase())

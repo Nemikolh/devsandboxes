@@ -1873,7 +1873,10 @@ signatures, signed statements and the rollback rule.
   resolved; a host path covers them when it is one of them or a dir
   above (`$HOME`, `~/.local/share`, the data dir, `/`), taken as written
   (made absolute, `..` dropped as the runtime cleans it, `~` as `$HOME`)
-  and resolved (symlinks). `key_guard::check_argv` runs on the final argv
+  and resolved (symlinks). The [package cache](package-cache.md)'s store
+  (`daemon_config::package_store`, `Guard::with_package_store`) is guarded
+  as a whole dir: a path covering it or inside it is refused.
+  `key_guard::check_argv` runs on the final argv
   of every container devsandbox creates (`run_container`,
   `services::ensure_service`) and of every build (`image::base_image_for`,
   the features image's `features_build`, `services::service_image`),

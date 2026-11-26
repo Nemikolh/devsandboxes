@@ -1,0 +1,103 @@
+# Package cache
+
+The daemon keeps the registry tarballs it downloads, so a new instance
+installs warm without any sandbox writing something another trusts. Only
+the daemon writes the store, only from its own TLS fetch upstream, keyed
+by an immutable tarball URL. The clients' own checks still apply: npm and
+pnpm check `integrity` against the lockfile, cargo checks the index
+checksum. The daemon parses no registry metadata.
+
+Code: `src/broker/packages/mod.rs` (`Cache`, `Fetch`, `Exchange`,
+`Served`, `keepable`, `fillable`, `Fill`, `Flights`),
+`src/broker/packages/tarball.rs` (`is_tarball`),
+`src/broker/packages/store.rs` (`Store`, `Entry`, `url_key`,
+`LOW_WATER`), `src/daemon_config.rs` (`PackagesConfig`,
+`package_store_from`), `src/key_guard.rs` (`Guard::with_package_store`).
+
+## The serving core
+
+`Cache::serve` answers the requests of one intercepted connection to a
+registry host, in plaintext inside the TLS the broker terminates, until
+either side closes (keep-alive as the broker's own loop,
+`RequestHead::keep_alive`). `Cache::request` answers one, given its head,
+and returns an `Exchange` (status, `Served`, reason) for the caller's log.
+Upstream calls go through `Fetch`, which the broker's `Upstream`
+implements; the answer goes back through `broker::serve::Respond::plain`,
+hop-by-hop fields dropped as for any brokered call.
+
+## What's kept
+
+`keepable` decides, from the request alone:
+
+- kept: a `GET` with no body, no `Authorization` and no `Cookie`, on a
+  path `tarball::is_tarball` names for the host:
+  - `registry.npmjs.org`, `registry.yarnpkg.com`: `/<name>/-/<file>.tgz`,
+    `<name>` a package, `@scope/pkg` or `@scope%2fpkg`;
+  - `static.crates.io`: `/crates/<name>/<version>/download` (what cargo
+    fetches: the index's `config.json` `dl` is
+    `https://static.crates.io/crates` with no markers, so cargo appends
+    `/{crate}/{version}/download`) and
+    `/crates/<name>/<name>-<version>.crate`;
+- passed through, streamed both ways, never kept: everything else, so
+  packuments, cargo's sparse index on `index.crates.io`, search, audit,
+  any other method, and authenticated (private) packages.
+
+A kept request's answer is stored only when it's a `200` whose end its
+framing proves (`fillable`): a `Content-Length` within the cap, or
+chunked, and not decoded on the way. A body delimited by the
+connection's end can't tell a drop from its end, so it's answered and not
+kept. The key is the URL as requested: `https://<host><path>`.
+
+## Store
+
+`<cache>/devsandbox/packages/` (`$XDG_CACHE_HOME`, else `~/.cache`;
+`daemon_config::package_store_from`), one per machine:
+
+- `blobs/<sha256>`: each tarball once, named by its sha256;
+- `index/<sha256 of the URL>` (`store::url_key`): an `Entry`, TOML with
+  `url`, `sha256`, `size` and the upstream's `content-type`;
+- `tmp/`: files being written, cleared at `Store::open`.
+
+On a miss the body streams to the client and through `Fill` into a temp
+file, hashed as it goes. Once the upstream body ends where its framing
+says (and matches its `Content-Length`), the file is synced and
+`Store::commit` renames it into `blobs/`, then writes the entry the same
+way. A blob or an entry appears only by rename, so a reader sees a whole
+file or none. A body cut short, a dropped connection or a non-`200`
+never lands: its temp file is removed. A client that goes away mid-body
+doesn't stop the fill: `Fill::drain` reads the rest into the file.
+
+`Store::lookup` checks the entry's URL and the blob's size, so a
+mis-sized or missing blob is a miss, never served. A hit answers `200`
+with the blob, its `Content-Length` and the stored `Content-Type`, with no
+upstream call.
+
+## One fetch per URL
+
+`Flights` holds the URLs being fetched to be kept. The first miss leads
+(`Lead`, which wakes the waiters when dropped, a panic included); a miss
+for the same URL meanwhile waits, then reads the blob. When the lead kept
+nothing (failed, not a `200`, too large), each waiter fetches for itself
+and keeps nothing (`Served::Missed`). The lead looks the URL up once more
+after joining, so a fetch that ended between its lookup and its join
+isn't repeated.
+
+## Eviction
+
+The cap is `[packages] max-gib` in `daemon.config.toml` (20 by default;
+`PackagesConfig::max_bytes`). A tarball larger than the cap is answered
+and not kept. `Store` counts the blobs' bytes at open and on every
+commit; when a commit puts the store over its cap, `Store::evict` scans
+it and removes the least recently used blobs, their entries first, until
+under `LOW_WATER` (90%) of the cap. A blob's last use is its newest
+entry's mtime, set at write and touched on every hit. Blobs no entry
+names (a crash between the two renames) go first, and unreadable entries
+are removed. Commits and evictions hold one lock, so an eviction never
+takes a blob whose entry is being written.
+
+## Guarded from containers
+
+A container that could write the store would poison every instance's
+installs, so `key_guard` refuses a bind or build path covering the store
+dir or inside it (`Guard::with_package_store`, on in `Guard::from_env`),
+like the member key and the credential broker's files.

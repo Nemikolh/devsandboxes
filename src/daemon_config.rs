@@ -17,6 +17,7 @@ use serde::Deserialize;
 #[serde(default, rename_all = "kebab-case")]
 pub struct DaemonConfig {
     pub serve: ServeConfig,
+    pub packages: PackagesConfig,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
@@ -24,6 +25,28 @@ pub struct DaemonConfig {
 pub struct ServeConfig {
     /// No idle exit, as `serve --keep-alive`.
     pub keep_alive: bool,
+}
+
+/// The package cache's store (`broker::packages`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct PackagesConfig {
+    /// The store's cap in GiB; past it the least recently used tarballs go.
+    pub max_gib: u64,
+}
+
+impl Default for PackagesConfig {
+    fn default() -> Self {
+        PackagesConfig { max_gib: 20 }
+    }
+}
+
+impl PackagesConfig {
+    // Nothing opens the store outside tests yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn max_bytes(&self) -> u64 {
+        self.max_gib.saturating_mul(1 << 30)
+    }
 }
 
 /// [`path_from`] over the process env.
@@ -103,6 +126,23 @@ pub fn credential_files(data: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// [`package_store_from`] over the process env.
+pub fn package_store() -> Result<PathBuf> {
+    package_store_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+}
+
+/// `<cache>/devsandbox/packages` (`$XDG_CACHE_HOME`, else `~/.cache`): the
+/// package cache's store, one per machine. Here, not in `broker`, because
+/// the run pipeline guards it on every platform (`key_guard`): a container
+/// that could write it would poison every other instance's installs.
+pub fn package_store_from(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Result<PathBuf> {
+    let base = xdg_cache_home
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| PathBuf::from(h).join(".cache")))
+        .context("cannot determine user cache dir ($XDG_CACHE_HOME or $HOME)")?;
+    Ok(base.join("devsandbox/packages"))
+}
+
 /// The global config; a missing file is the defaults.
 pub fn load() -> Result<DaemonConfig> {
     load_from(&path()?)
@@ -168,6 +208,8 @@ mod tests {
     fn defaults() {
         let c = DaemonConfig::default();
         assert!(!c.serve.keep_alive);
+        assert_eq!(c.packages.max_gib, 20);
+        assert_eq!(c.packages.max_bytes(), 20 << 30);
         assert_eq!(parse("").unwrap(), c, "an empty file is the defaults");
         assert_eq!(parse("[serve]\n").unwrap(), c, "an empty table too");
     }
@@ -176,6 +218,23 @@ mod tests {
     fn keep_alive_parses() {
         let c = parse("[serve]\nkeep-alive = true\n").unwrap();
         assert!(c.serve.keep_alive);
+    }
+
+    #[test]
+    fn packages_max_gib_parses() {
+        let c = parse("[packages]\nmax-gib = 5\n").unwrap();
+        assert_eq!(c.packages.max_bytes(), 5 << 30);
+        assert_eq!(parse("[packages]\n").unwrap().packages.max_gib, 20);
+        assert!(parse("[packages]\nmax-gib = -1\n").is_err());
+    }
+
+    #[test]
+    fn the_package_store_prefers_xdg_cache_home_then_home() {
+        let p = package_store_from(Some("/xdg".into()), Some("/home/u".into())).unwrap();
+        assert_eq!(p, PathBuf::from("/xdg/devsandbox/packages"));
+        let p = package_store_from(None, Some("/home/u".into())).unwrap();
+        assert_eq!(p, PathBuf::from("/home/u/.cache/devsandbox/packages"));
+        assert!(package_store_from(None, None).is_err());
     }
 
     #[test]

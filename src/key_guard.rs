@@ -3,13 +3,15 @@
 //! `member.key` (nor its pending `member.key.next` or its `member.key.lock`),
 //! nor the credential broker's files beside it
 //! (`daemon_config::credential_files`: `credentials.toml`, the file store,
-//! `access.json`, `member-ca.key`, `member-ca.toml`, and their locks).
-//! Unlike the worker policy (`worker_policy`), this holds on every host,
+//! `access.json`, `member-ca.key`, `member-ca.toml`, and their locks), nor
+//! the package cache's store (`daemon_config::package_store`), which every
+//! instance's installs trust. Unlike the worker policy (`worker_policy`), this holds on every host,
 //! for every config and trust level, and no allowance lifts it: a bind whose
 //! source is one of those files or a dir above them (`$HOME`, the data dir,
 //! `/`) is refused, and so is a build whose context, dockerfile,
 //! `--build-context`, `--secret` or `--ssh` path covers them (the runtime
-//! reads all of it).
+//! reads all of it). For the store, a path inside it is refused too: a
+//! writable bind of `blobs/` would be as good as the whole.
 //!
 //! Checked over the final runtime argv right before it runs ([`check_argv`]),
 //! like the worker policy's authority, and over a config's `mounts` before
@@ -32,7 +34,8 @@ pub struct Exposure {
     pub what: &'static str,
     /// The path as the argv names it.
     pub source: String,
-    /// The guarded file it covers.
+    /// The guarded file or dir it covers; for a path inside a guarded dir,
+    /// that path.
     pub key: PathBuf,
     /// What that file is, for the message.
     pub guards: &'static str,
@@ -56,6 +59,7 @@ impl std::error::Error for Exposure {}
 
 const MEMBER_KEY: &str = "this member's private key (fleet identity)";
 const CREDENTIALS: &str = "this host's credentials (credential broker)";
+const PACKAGES: &str = "the package cache's store";
 
 /// The files to keep out, each as written and as resolved (a symlinked
 /// data dir is caught either way) with what it is, and `$HOME` for a `~`
@@ -63,17 +67,24 @@ const CREDENTIALS: &str = "this host's credentials (credential broker)";
 #[derive(Debug, Clone, Default)]
 pub struct Guard {
     keys: Vec<(PathBuf, PathBuf, &'static str)>,
+    /// Dirs refused whole: covering them or inside them.
+    trees: Vec<(PathBuf, PathBuf, &'static str)>,
     home: Option<PathBuf>,
 }
 
 impl Guard {
-    /// The guard over the process env (`$XDG_DATA_HOME` / `$HOME`). With
-    /// neither set there's no data dir, so no key there to guard.
+    /// The guard over the process env (`$XDG_DATA_HOME` / `$XDG_CACHE_HOME`
+    /// / `$HOME`). With none set there's no data or cache dir, so nothing
+    /// there to guard.
     pub fn from_env() -> Guard {
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        match crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), home.clone().map(Into::into)) {
+        let guard = match crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), home.clone().map(Into::into)) {
             Ok(data) => Guard::for_data(&data, home),
-            Err(_) => Guard { keys: Vec::new(), home },
+            Err(_) => Guard { home, ..Guard::default() },
+        };
+        match crate::daemon_config::package_store() {
+            Ok(store) => guard.with_package_store(&store),
+            Err(_) => guard,
         }
     }
 
@@ -90,7 +101,15 @@ impl Guard {
                 (k, resolved, guards)
             })
             .collect();
-        Guard { keys, home }
+        Guard { keys, trees: Vec::new(), home }
+    }
+
+    /// Also guards the package store at `store`.
+    pub fn with_package_store(mut self, store: &Path) -> Guard {
+        let store = lexical(store);
+        let resolved = worker_policy::resolve(&store).unwrap_or_else(|| store.clone());
+        self.trees.push((store, resolved, PACKAGES));
+        self
     }
 
     /// A host path `source` the runtime gets as `what`: refused when it is a
@@ -101,6 +120,14 @@ impl Guard {
             for (key, resolved, guards) in &self.keys {
                 if key.starts_with(form) || resolved.starts_with(form) {
                     return Err(Exposure { what, source: source.to_string(), key: key.clone(), guards });
+                }
+            }
+            for (dir, resolved, guards) in &self.trees {
+                if dir.starts_with(form) || resolved.starts_with(form) {
+                    return Err(Exposure { what, source: source.to_string(), key: dir.clone(), guards });
+                }
+                if form.starts_with(dir) || form.starts_with(resolved) {
+                    return Err(Exposure { what, source: source.to_string(), key: form.clone(), guards });
                 }
             }
         }
@@ -386,6 +413,41 @@ mod tests {
         for ok in ["credentials.toml.bak", "access.log", "credentials"] {
             let path = data.join(ok).display().to_string();
             assert_eq!(g.check_argv(&run(&["-v", &format!("{path}:/c")])), Ok(()), "{ok}");
+        }
+    }
+
+    #[test]
+    fn the_package_store_is_refused_covered_or_inside() {
+        let (base, home, data) = fixture("packages");
+        let store = home.join(".cache/devsandbox/packages");
+        let g = Guard::for_data(&data, Some(home.clone())).with_package_store(&store);
+        let s = |p: &Path| p.display().to_string();
+        // Missing too: guarded before the daemon first writes it.
+        for source in [
+            s(&store),
+            s(&store.join("blobs")),
+            s(&store.join("blobs/abc")),
+            s(&home.join(".cache")),
+            "~/.cache/devsandbox".to_string(),
+        ] {
+            let err = g.check_argv(&run(&["-v", &format!("{source}:/p")])).unwrap_err();
+            assert!(err.to_string().contains("the package cache's store"), "{source}: {err}");
+            let err = g.check_argv(&argv(&["build", "-t", "t", &source])).unwrap_err();
+            assert_eq!(err.what, "build context", "{source}");
+        }
+        // A symlink into it is caught where it points.
+        std::fs::create_dir_all(store.join("blobs")).unwrap();
+        let g = Guard::for_data(&data, Some(home.clone())).with_package_store(&store);
+        let link = base.join("blobs-link");
+        std::os::unix::fs::symlink(store.join("blobs"), &link).unwrap();
+        assert!(g.check_argv(&run(&["-v", &format!("{}:/p", s(&link))])).is_err());
+        // Siblings stay usable: the features cache, other tools' caches.
+        for ok in [
+            home.join(".cache/devsandbox/features/ctx"),
+            home.join(".cache/devsandbox/packages-old"),
+            home.join(".cache/pnpm"),
+        ] {
+            assert_eq!(g.check_argv(&run(&["-v", &format!("{}:/c", s(&ok))])), Ok(()), "{}", ok.display());
         }
     }
 

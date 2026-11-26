@@ -1,0 +1,351 @@
+//! The core over an in-memory connection and a fake registry ([`Fetch`]).
+
+use std::io::Cursor;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use super::*;
+
+const NPM: &str = "registry.npmjs.org";
+const TARBALL: &str = "/left-pad/-/left-pad-1.3.0.tgz";
+
+fn dir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("dsv-package-cache-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+/// The client's side: what it sends, what it's answered. Writes past
+/// `fail_after` bytes fail, as a client gone mid-body.
+struct Client {
+    input: Cursor<Vec<u8>>,
+    output: Vec<u8>,
+    fail_after: Option<usize>,
+}
+
+impl Client {
+    fn new(requests: &str) -> Client {
+        Client { input: Cursor::new(requests.as_bytes().to_vec()), output: Vec::new(), fail_after: None }
+    }
+}
+
+impl Read for Client {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.input.read(buf)
+    }
+}
+
+impl Write for Client {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.fail_after.is_some_and(|n| self.output.len() + buf.len() > n) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.output.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Called with the method.
+type Answer = Box<dyn Fn(&str) -> io::Result<Response> + Sync>;
+
+/// Answers every call with `answer`, counting them and keeping each one's
+/// URL and fields; a request body is read whole first, as the real one
+/// sends it.
+struct Registry {
+    calls: AtomicUsize,
+    seen: Mutex<Vec<(String, Vec<Header>)>>,
+    answer: Answer,
+}
+
+impl Registry {
+    fn new(answer: impl Fn(&str) -> io::Result<Response> + Sync + 'static) -> Registry {
+        Registry { calls: AtomicUsize::new(0), seen: Mutex::default(), answer: Box::new(answer) }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Fetch for Registry {
+    fn send(&self, req: Request<'_>) -> io::Result<Response> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen.lock().unwrap().push((req.url.to_string(), req.headers.to_vec()));
+        match req.body {
+            Body::Empty => {}
+            Body::Length(_, r) | Body::Chunked(r) => {
+                io::copy(r, &mut io::sink())?;
+            }
+        }
+        (self.answer)(req.method)
+    }
+}
+
+fn ok(body: &'static [u8]) -> io::Result<Response> {
+    Ok(Response {
+        status: 200,
+        reason: "OK".into(),
+        headers: vec![
+            Header { name: "Content-Type".into(), value: b"application/octet-stream".to_vec() },
+            Header { name: "Content-Length".into(), value: body.len().to_string().into_bytes() },
+        ],
+        length: Length::Exact(body.len() as u64),
+        decoded: None,
+        body: Box::new(body),
+    })
+}
+
+/// Yields `body` then fails, as a connection dropped mid-body.
+struct Cut(&'static [u8]);
+
+impl Read for Cut {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.0.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let n = self.0.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        Ok(n)
+    }
+}
+
+fn get(path: &str, extra: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: {NPM}\r\n{extra}\r\n")
+}
+
+fn serve(cache: &Cache, fetch: &dyn Fetch, client: Client) -> (Vec<Exchange>, String) {
+    let mut conn = BufReader::new(client);
+    let mut log = Vec::new();
+    cache.serve(fetch, NPM, &mut conn, &mut |x| log.push(x.clone()));
+    (log, String::from_utf8_lossy(&conn.into_inner().output).into_owned())
+}
+
+fn blobs(d: &Path) -> usize {
+    std::fs::read_dir(d.join("blobs")).map_or(0, |r| r.count())
+}
+
+fn temps(d: &Path) -> usize {
+    std::fs::read_dir(d.join("tmp")).map_or(0, |r| r.count())
+}
+
+#[test]
+fn a_kept_tarball_is_served_again_without_upstream() {
+    let d = dir("hit");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let reg = Registry::new(|_| ok(b"the tarball"));
+    let (log, out) = serve(&cache, &reg, Client::new(&get(TARBALL, "User-Agent: npm\r\n")));
+    assert_eq!((log[0].status, log[0].served), (200, Served::Stored), "{log:?}");
+    assert!(out.ends_with("\r\n\r\nthe tarball"), "{out}");
+    assert_eq!(reg.seen.lock().unwrap()[0].0, format!("https://{NPM}{TARBALL}"));
+
+    // Both on one keep-alive connection, from the store.
+    let requests = get(TARBALL, "") + &get(TARBALL, "Connection: close\r\n");
+    let (log, out) = serve(&cache, &reg, Client::new(&requests));
+    assert_eq!(reg.calls(), 1);
+    assert_eq!(log.iter().map(|x| x.served).collect::<Vec<_>>(), [Served::Hit, Served::Hit]);
+    assert!(log[0].keep && !log[1].keep);
+    assert_eq!(out.matches("HTTP/1.1 200 OK\r\n").count(), 2, "{out}");
+    assert_eq!(out.matches("the tarball").count(), 2, "{out}");
+    assert!(out.contains("Content-Type: application/octet-stream\r\n"), "{out}");
+    assert!(out.contains("Content-Length: 11\r\n"), "{out}");
+    assert_eq!(blobs(&d), 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn private_requests_are_not_kept() {
+    let d = dir("auth");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let reg = Registry::new(|_| ok(b"private"));
+    for extra in ["Authorization: Bearer npm_x\r\n", "authorization: Basic eDp5\r\n", "Cookie: s=1\r\n"] {
+        let (log, out) = serve(&cache, &reg, Client::new(&get(TARBALL, extra)));
+        assert_eq!((log[0].status, log[0].served), (200, Served::Passed), "{extra}");
+        assert!(out.ends_with("private"), "{out}");
+    }
+    assert_eq!(reg.calls(), 3);
+    // The credential reaches the registry: passing through, not stripping.
+    let seen = reg.seen.lock().unwrap();
+    assert!(seen[0].1.iter().any(|h| h.name == "Authorization" && h.value == b"Bearer npm_x"));
+    assert_eq!(blobs(&d), 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn metadata_and_other_methods_are_not_kept() {
+    let d = dir("meta");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let reg = Registry::new(|method| {
+        assert!(method == "GET" || method == "POST");
+        ok(b"{}")
+    });
+    let post = format!("POST /-/npm/v1/security/advisories/bulk HTTP/1.1\r\nHost: {NPM}\r\nContent-Length: 2\r\n\r\n{{}}");
+    let requests = get("/left-pad", "") + &get("/@types%2fnode", "") + &post;
+    let (log, _) = serve(&cache, &reg, Client::new(&requests));
+    assert_eq!(log.iter().map(|x| (x.served, x.keep)).collect::<Vec<_>>(), [(Served::Passed, true); 3]);
+    let (log, _) = serve(&cache, &reg, Client::new(&requests));
+    assert_eq!(log.len(), 3);
+    assert_eq!(reg.calls(), 6);
+    assert_eq!(blobs(&d), 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_partial_upstream_body_never_lands() {
+    let d = dir("partial");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let cut = Registry::new(|_| {
+        let mut r = ok(b"")?;
+        r.headers[1].value = b"100".to_vec();
+        r.length = Length::Exact(100);
+        r.body = Box::new(Cut(b"only part"));
+        Ok(r)
+    });
+    let (log, out) = serve(&cache, &cut, Client::new(&get(TARBALL, "")));
+    assert_eq!((log[0].served, log[0].keep), (Served::Missed, false), "{log:?}");
+    assert!(out.ends_with("only part"), "{out}");
+    // A body that ends early without an error (no proof of its end) too.
+    let short = Registry::new(|_| {
+        let mut r = ok(b"short")?;
+        r.length = Length::Exact(100);
+        Ok(r)
+    });
+    serve(&cache, &short, Client::new(&get(TARBALL, "")));
+    // Not a 200, a body delimited by the connection's end, a decoded one.
+    let others = [
+        Registry::new(|_| ok(b"gone").map(|r| Response { status: 404, ..r })),
+        Registry::new(|_| ok(b"to the end").map(|r| Response { length: Length::Unframed, headers: Vec::new(), ..r })),
+        Registry::new(|_| {
+            ok(b"unzipped").map(|r| Response { length: Length::Unframed, decoded: Some(upstream::Encoding::Gzip), ..r })
+        }),
+    ];
+    for reg in &others {
+        let (log, _) = serve(&cache, reg, Client::new(&get(TARBALL, "")));
+        assert_eq!(log[0].served, Served::Missed, "{log:?}");
+    }
+    assert_eq!(blobs(&d), 0);
+    assert_eq!(temps(&d), 0);
+    assert!(cache.store.lookup(&format!("https://{NPM}{TARBALL}")).is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_chunked_body_is_kept() {
+    let d = dir("chunked");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let reg = Registry::new(|_| {
+        let headers = vec![Header { name: "Transfer-Encoding".into(), value: b"chunked".to_vec() }];
+        ok(b"in chunks").map(|r| Response { length: Length::Unframed, headers, ..r })
+    });
+    let (log, out) = serve(&cache, &reg, Client::new(&get(TARBALL, "")));
+    assert_eq!(log[0].served, Served::Stored);
+    assert!(out.contains("Transfer-Encoding: chunked\r\n") && out.ends_with("9\r\nin chunks\r\n0\r\n\r\n"), "{out}");
+    let (log, out) = serve(&cache, &reg, Client::new(&get(TARBALL, "")));
+    assert_eq!(log[0].served, Served::Hit);
+    assert!(out.contains("Content-Length: 9\r\n"), "{out}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_client_gone_mid_body_still_fills_the_store() {
+    let d = dir("gone");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let reg = Registry::new(|_| ok(b"a tarball the client didn't wait for"));
+    let mut client = Client::new(&get(TARBALL, ""));
+    client.fail_after = Some(10);
+    let (log, _) = serve(&cache, &reg, client);
+    assert_eq!((log[0].served, log[0].keep), (Served::Stored, false), "{log:?}");
+    let (log, out) = serve(&cache, &reg, Client::new(&get(TARBALL, "")));
+    assert_eq!(log[0].served, Served::Hit);
+    assert!(out.ends_with("a tarball the client didn't wait for"), "{out}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn concurrent_misses_fetch_once() {
+    let d = dir("flight");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let (started_tx, started) = mpsc::channel::<()>();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let started_tx = Mutex::new(started_tx);
+    let release_rx = Mutex::new(release_rx);
+    let reg = Registry::new(move |_| {
+        started_tx.lock().unwrap().send(()).unwrap();
+        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        ok(b"fetched once")
+    });
+    std::thread::scope(|s| {
+        let first = s.spawn(|| serve(&cache, &reg, Client::new(&get(TARBALL, ""))));
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let second = s.spawn(|| serve(&cache, &reg, Client::new(&get(TARBALL, ""))));
+        // Long enough for the second to reach the flight and wait on it.
+        std::thread::sleep(Duration::from_millis(200));
+        release.send(()).unwrap();
+        let (a, out_a) = first.join().unwrap();
+        let (b, out_b) = second.join().unwrap();
+        assert_eq!((a[0].served, b[0].served), (Served::Stored, Served::Hit));
+        assert!(out_a.ends_with("fetched once") && out_b.ends_with("fetched once"));
+    });
+    assert_eq!(reg.calls(), 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_waiter_on_a_failed_fetch_fetches_for_itself() {
+    let d = dir("failed-flight");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let url = format!("https://{NPM}{TARBALL}");
+    let Role::Lead(lead) = cache.flights.join(&url) else { panic!("the first joins as the lead") };
+    let reg = Registry::new(|_| ok(b"own copy"));
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| serve(&cache, &reg, Client::new(&get(TARBALL, ""))));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(reg.calls(), 0, "waiting on the lead");
+        drop(lead);
+        let (log, out) = waiter.join().unwrap();
+        assert_eq!(log[0].served, Served::Missed);
+        assert!(out.ends_with("own copy"));
+    });
+    assert_eq!(reg.calls(), 1);
+    assert_eq!(blobs(&d), 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn eviction_keeps_the_store_under_its_cap() {
+    let d = dir("cap");
+    let cache = Cache::open(&d, 25).unwrap();
+    let reg = Registry::new(|_| ok(b"ten bytes!"));
+    for v in 0..5 {
+        let path = format!("/left-pad/-/left-pad-1.0.{v}.tgz");
+        let (log, _) = serve(&cache, &reg, Client::new(&get(&path, "")));
+        assert_eq!(log[0].served, Served::Stored);
+        let total: u64 = std::fs::read_dir(d.join("blobs")).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
+        assert!(total <= 25, "{total}");
+    }
+    // Over the cap by itself: answered, never kept.
+    let big = Registry::new(|_| ok(&[7; 30]));
+    let (log, _) = serve(&cache, &big, Client::new(&get("/big/-/big-1.0.0.tgz", "")));
+    assert_eq!((log[0].status, log[0].served), (200, Served::Missed));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_upstream_failure_is_a_502_and_keeps_nothing() {
+    let d = dir("fail");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let reg = Registry::new(|_| Err(io::Error::from(upstream::UpstreamError::Unresolved)));
+    let (log, out) = serve(&cache, &reg, Client::new(&(get(TARBALL, "") + &get(TARBALL, ""))));
+    assert_eq!(log.iter().map(|x| (x.status, x.served)).collect::<Vec<_>>(), [(502, Served::Missed); 2]);
+    assert!(out.starts_with("HTTP/1.1 502 "), "{out}");
+    assert_eq!(blobs(&d), 0);
+    let (log, out) = serve(&cache, &reg, Client::new("GET / HTTP/1.1\nHost: x\r\n\r\n"));
+    assert_eq!((log[0].status, log[0].keep), (400, false));
+    assert!(out.starts_with("HTTP/1.1 400 "), "{out}");
+    let _ = std::fs::remove_dir_all(&d);
+}
