@@ -17,10 +17,6 @@ limitation means editing this file in the same commit.
   (phase 1: feature-declared, `endpoint.open`, `devsandbox endpoint`,
   wake on open). Next: endpoints over the fleet, then agent-to-agent
   reads. → [plan](plans/active/background-agents.md)
-- **instances** (caches): warm starts for per-instance caches. The daemon
-  keeps the npm and crates.io tarballs it downloads for sandboxes, serves
-  them to the next instance, and a worker fills its store from the member
-  that placed the instance. → [plan](plans/active/package-cache.md)
 
 ## Planned
 
@@ -306,6 +302,21 @@ is frozen: no new work on it.
   `features::install_order`
 - Feature entrypoints race lifecycle commands (nothing waits for e.g.
   dockerd after `run_container`). → [images](architecture/instances/images-and-features.md); `materialize`
+- The package cache serves npm (`npm`, `pnpm`, `yarn`) and crates.io only:
+  `go` and `pip` caches download direct, per instance, as do private
+  registries. → [package cache](architecture/daemon/package-cache.md);
+  `config::cache_hosts`
+- No package cache without the helper (`cargo install` builds) or off
+  unix, nor while no daemon is reachable: downloads go direct, uncached.
+  → [package cache](architecture/daemon/package-cache.md); `claims::wire`,
+  `devsbd::proxy::handle`
+- A package cache hit answers a whole `200`, ignoring `Range` and
+  conditional headers. A blob filled from a peer is served as
+  `application/octet-stream`.
+  → [package cache](architecture/daemon/package-cache.md); `broker::packages::PEER_CONTENT_TYPE`
+- A worker fills package cache misses only from the member that placed
+  the instance, not from other peers.
+  → [package cache](architecture/daemon/package-cache.md); `serve::fleet::packages::placer`
 - The `cargo` cache replaces the image's `CARGO_HOME`: its `config.toml`
   is not read and `cargo install` binaries land off `PATH` (in the
   instance's cache `bin/`, the shared one for a global cache).

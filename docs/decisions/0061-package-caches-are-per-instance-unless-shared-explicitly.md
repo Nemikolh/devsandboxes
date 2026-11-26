@@ -29,7 +29,7 @@ those instances already share the base repo's `.git` read-write.
 
 - A new instance downloads its dependencies cold. Getting warm starts back
   needs a cache that only the daemon writes, from bytes it downloaded
-  itself ([package cache](../plans/active/package-cache.md)), never one
+  itself ([0062](0062-only-the-daemon-writes-the-shared-package-store.md)), never one
   seeded from an instance's own cache.
 - `rm` deletes an instance's caches, and `gc` removes any left behind by an
   instance that no longer exists.

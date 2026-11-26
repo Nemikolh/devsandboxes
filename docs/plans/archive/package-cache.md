@@ -1,3 +1,7 @@
+> Archived 2026-11-26. Historical, may be wrong; do not use as a reference.
+> Current: [architecture/daemon/package-cache.md](../../architecture/daemon/package-cache.md),
+> decision [0062](../../decisions/0062-only-the-daemon-writes-the-shared-package-store.md)
+
 # Package cache: the daemon keeps what it downloads
 
 [ADR 0061](../../decisions/0061-package-caches-are-per-instance-unless-shared-explicitly.md)

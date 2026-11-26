@@ -48,6 +48,7 @@ caches = [{ name = "npm", scope = "global" }]
 
 - Valid names are `pnpm`, `cargo`, `npm`, `yarn`, `go` and `pip`. Each sets the tool's env vars to its mount.
 - An instance's caches live in `shared-volumes/caches/<instance>/`. `rm` deletes them and `gc` removes any left behind by an instance that no longer exists.
+- With `pnpm`, `npm`, `yarn` or `cargo`, package downloads also go through a store on your machine that only devsandbox writes, so a new instance installs packages another one already fetched without downloading them again. A sandbox placed on another machine fills that machine's store from yours.
 - A shared cache is a directory in `shared-volumes/`. `rm` and `gc` leave it alone: delete it to start that cache over.
 
 ## Agent instructions
