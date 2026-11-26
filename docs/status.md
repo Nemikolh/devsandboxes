@@ -17,6 +17,9 @@ limitation means editing this file in the same commit.
   (phase 1: feature-declared, `endpoint.open`, `devsandbox endpoint`,
   wake on open). Next: endpoints over the fleet, then agent-to-agent
   reads. → [plan](plans/active/background-agents.md)
+- **credentials** (github): GraphQL and repo-less REST reads fenced on
+  the response, so a broad credential stops reading private repos outside
+  an instance's fence. → [plan](plans/active/github-read-fence.md)
 
 ## Planned
 
