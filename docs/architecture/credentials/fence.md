@@ -149,7 +149,9 @@ are cut to the items of the fence's and public repositories, marked the
 same way ([broker](broker.md#rest-lists)), and every JSON REST answer
 there has the objects of other private or internal repositories it
 embeds (a cross-referencing issue, a private fork) `null`ed, marked the
-same way ([broker](broker.md#rest-answers)). The rules:
+same way ([broker](broker.md#rest-answers)); a successful answer of
+another type passes only as raw content (a file, a diff, an archive),
+and a JSONP call (`callback`) is refused. The rules:
 [broker](broker.md#the-repo-fence).
 
 ## Ids

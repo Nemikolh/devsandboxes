@@ -147,7 +147,9 @@ only for a call carrying the phantom). First refusal answers:
    operation instead, its mutation inputs placed in the fence here too
    ([GraphQL](#graphql)), each scope it needs then taking step 11; a
    fenced claim's to any upstream but `api.github.com` (when the claim
-   has it), or with a query string, is refused first.
+   has it), or with a query string, is refused first. Any other call of
+   a fenced claim serving `api.github.com` with a `callback` query
+   parameter (JSONP) is a `400` first ([REST answers](#rest-answers)).
 9. **Repo fence**, for a fenced claim ([below](#the-repo-fence)): the
    matched route is placed on a repo or a repository id, repo-less
    (refused to any upstream but `api.github.com` when the claim has
@@ -486,10 +488,22 @@ Otherwise it carries `devsandbox-fence: pruned` (once, a list cut
 included) and the log line's reason counts both (`pruned 2 items and 1
 object outside the repo fence`). A JSON-typed answer past
 `MAX_REWRITE`, or a `2xx` one that doesn't parse, is the broker's `502`
-(verdict `refused`); a non-`2xx` that doesn't parse passes as sent. An
-answer of any other type (raw contents, diffs, patches, archives, logs)
-is the route's own repository's content and passes untouched, a file
-that looks like JSON included.
+(verdict `refused`); a non-`2xx` that doesn't parse passes as sent.
+
+A `2xx` of any other type is refused the same way (`502`, naming the
+type) unless the type is raw content (`serve::RAW_TYPES`: GitHub's
+`raw`, `diff`, `patch`, `html` and `sha` media types, `v3.` or not,
+`text/plain`, `text/html`, `application/octet-stream`, the zip, gzip and
+tar types, `image/*`), which is the route's own repository's content and
+streams untouched, a file that looks like JSON included; an answer with
+no body (`Length::Empty`), or without a `Content-Type` and empty, passes
+too. Types compare as `serve::json_type` reads them. GitHub answers
+JSONP (`application/javascript`, the JSON wrapped in a call) to any
+`GET` with a `callback` parameter, so policy refuses that parameter
+(`route::query_names`: any case, its name percent-decoded, anywhere in
+the query) on every REST route of a fenced claim serving
+`api.github.com`, the stripped ones too (one rule, though no credential
+goes there).
 
 ### Presence
 

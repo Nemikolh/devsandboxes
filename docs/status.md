@@ -442,9 +442,10 @@ is frozen: no new work on it.
   REST answers: the fence places objects by visibility, not by
   permission.
   → [gh](architecture/credentials/gh.md#the-type-graph); `broker::github::schema::class_of`
-- The REST scrub reads only JSON-typed answers: one without a
-  `Content-Type`, or typed otherwise, passes as sent.
-  → [broker](architecture/credentials/broker.md#rest-answers); `broker::serve`
+- The REST scrub never reads raw content: a `2xx` typed as one of
+  GitHub's raw media types (a file, a diff, a patch, rendered HTML, an
+  archive, an image) passes as sent, whatever it holds.
+  → [broker](architecture/credentials/broker.md#rest-answers); `broker::serve::RAW_TYPES`
 - GitHub keeps a limited number of OAuth tokens per user, app and scope
   set and revokes the oldest, so `gh auth login` elsewhere and
   devsandbox's broad login can log each other out.

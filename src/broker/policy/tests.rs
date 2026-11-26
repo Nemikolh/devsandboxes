@@ -1080,6 +1080,28 @@ fn a_graphql_query_string_is_refused_under_the_read_fence() {
 }
 
 #[test]
+fn jsonp_is_refused_under_the_read_fence() {
+    let state = fenced_state();
+    let src = gql_src(None);
+    let why = "a JSONP call (a `callback` query parameter), under the repo fence";
+    for query in ["callback=x", "CallBack=x", "%63allback=x", "%63ALLBACK", "a=1&callback=x", "a=1;callback=x", "callback=", "callback"] {
+        // In the fence, outside it (stripped), repo-less, by id.
+        for route in ["/repos/o/r/issues/1/timeline", "/repos/x/y/issues", "/user/repos", "/repositories/42/issues"] {
+            let o = resolving(&state, &src, "GET", "api.github.com", &format!("{route}?{query}"));
+            assert_eq!(refused(&o, why).status, 400, "{route}?{query}");
+        }
+    }
+    for query in ["callbacks=x", "x=callback", "a=%63allback", "%2563allback=x"] {
+        injected(&resolving(&state, &src, "GET", "api.github.com", &format!("/repos/o/r/issues?{query}")));
+    }
+    let mut open = crate::credentials::home::tests::github();
+    open.pinned.fence.clear();
+    let mut osrc = gql_src(None);
+    osrc.src.home.get_mut("github-work").unwrap().approved[0].claim = open.canonical();
+    injected(&resolving(&state, &osrc, "GET", "api.github.com", "/repos/x/y/issues?callback=x"));
+}
+
+#[test]
 fn a_repo_less_list_route_hands_serve_the_fence() {
     let src = gql_src(None);
     let state = fenced_state();

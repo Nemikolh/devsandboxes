@@ -479,6 +479,11 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         read_fence = fence.filter(|_| upstream == github::API).map(|mut f| f.pinned_ids());
         needed
     } else {
+        // JSONP answers `application/javascript`, which no scrub reads.
+        // Refused stripped too, though no credential goes there: one rule.
+        if approved.fenced() && serves_api(&approved) && route::query_names(path, "callback") {
+            return Err(Refusal::new(400, "refused", "a JSONP call (a `callback` query parameter), under the repo fence"));
+        }
         if call.body.is_none() && presence::reads_body(&approved, &head.method, path) {
             return Err(internal("a presence call reached policy with its body unread"));
         }

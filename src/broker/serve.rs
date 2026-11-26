@@ -922,6 +922,12 @@ impl Service {
                 unreadable: refusal(format!(
                     "`{upstream_host}`'s answer says it's JSON but isn't: it can't be checked against the repo fence"
                 )),
+                not_json: refusal(match media_type(&resp.headers) {
+                    Some(media) => format!(
+                        "`{upstream_host}`'s answer is `{media}`, neither JSON nor raw content: it can't be checked against the repo fence"
+                    ),
+                    None => format!("`{upstream_host}`'s answer has a body and no type: it can't be checked against the repo fence"),
+                }),
             }
         });
         line.status = resp.status;
@@ -1605,28 +1611,64 @@ struct RepoFilter<'a> {
 }
 
 /// The read fence's scrub of a REST answer ([`github::scrub`]), and the
-/// refusals answered instead of a JSON one too large to read or not JSON:
-/// passed whole, it could embed any repo the credential reaches. Only a
-/// JSON `Content-Type` is scrubbed ([`json_type`]): any other answer is
-/// the route's own repository's content (a raw file, a diff), never
-/// altered.
+/// refusals answered instead of one too large to read, not the JSON it
+/// says, or of no type it may pass whole: passed whole, it could embed any
+/// repo the credential reaches. Only a JSON `Content-Type` is scrubbed
+/// ([`json_type`]); a [`RAW_TYPES`] one passes as sent.
 struct Scrub<'a> {
     ids: &'a BTreeSet<u64>,
     visibility: &'a dyn Fn(&[String]) -> std::collections::BTreeMap<String, github::lists::Visible>,
-    /// A 2xx: refused unless it's JSON. Any other status that isn't passes
-    /// as sent.
+    /// A 2xx: refused unless it's JSON or [`RAW_TYPES`]. Any other status
+    /// that isn't passes as sent.
     strict: bool,
     shape: Option<&'a Shape>,
     too_large: Refusal,
     unreadable: Refusal,
+    not_json: Refusal,
+}
+
+/// The types a 2xx answer passes the scrub unread in: the route's own
+/// in-fence repo's content (a raw file, a diff, a patch, rendered HTML, a
+/// sha, an archive, an image), never a wrapping of JSON data the way
+/// JSONP's `application/javascript` is. A `/*` entry is the whole family.
+const RAW_TYPES: &[&str] = &[
+    "application/vnd.github.raw",
+    "application/vnd.github.v3.raw",
+    "application/vnd.github.diff",
+    "application/vnd.github.v3.diff",
+    "application/vnd.github.patch",
+    "application/vnd.github.v3.patch",
+    "application/vnd.github.html",
+    "application/vnd.github.v3.html",
+    "application/vnd.github.sha",
+    "text/plain",
+    "text/html",
+    "application/octet-stream",
+    "application/zip",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-tar",
+    "image/*",
+];
+
+/// The first `Content-Type`'s media type, lowercased, parameters cut.
+fn media_type(headers: &[Header]) -> Option<String> {
+    let h = headers.iter().find(|h| h.name.eq_ignore_ascii_case("content-type"))?;
+    let value = String::from_utf8_lossy(&h.value).to_ascii_lowercase();
+    Some(value.split(';').next().unwrap_or_default().trim().to_string())
 }
 
 /// `application/json` or `application/*+json`, parameters ignored.
 fn json_type(headers: &[Header]) -> bool {
-    let Some(h) = headers.iter().find(|h| h.name.eq_ignore_ascii_case("content-type")) else { return false };
-    let value = String::from_utf8_lossy(&h.value).to_ascii_lowercase();
-    let media = value.split(';').next().unwrap_or_default().trim();
+    let Some(media) = media_type(headers) else { return false };
     media == "application/json" || media.strip_prefix("application/").is_some_and(|s| s.ends_with("+json"))
+}
+
+fn raw_type(media: &str) -> bool {
+    RAW_TYPES.iter().any(|t| match t.strip_suffix("/*") {
+        Some(family) => media.strip_prefix(family).is_some_and(|s| s.len() > 1 && s.starts_with('/')),
+        None => media == *t,
+    })
 }
 
 fn refuse_answer(r: &Refusal, shape: Option<&Shape>, w: &mut dyn Write, line: &mut Line, keep: bool) -> io::Result<bool> {
@@ -1696,9 +1738,23 @@ impl Respond<'_> {
             s.mask(&mut reason);
         }
 
-        let scrub = self.scrub.as_ref().filter(|_| json_type(&resp.headers));
         let mut body = resp.body;
         let mut prefix = Vec::new();
+        if let Some(f) = self.scrub.as_ref().filter(|f| f.strict && !json_type(&resp.headers)) {
+            let passes = match (media_type(&resp.headers), resp.length) {
+                (_, Length::Empty) => true,
+                (Some(media), _) => raw_type(&media),
+                (None, Length::Exact(n)) => n == 0,
+                (None, Length::Unframed) => {
+                    (&mut body).take(1).read_to_end(&mut prefix)?;
+                    prefix.is_empty()
+                }
+            };
+            if !passes {
+                return refuse_answer(&f.not_json, f.shape, w, line, keep);
+            }
+        }
+        let scrub = self.scrub.as_ref().filter(|_| json_type(&resp.headers));
         let rewrites = self.fields.is_some()
             || self.lfs.is_some()
             || self.orgs.is_some()

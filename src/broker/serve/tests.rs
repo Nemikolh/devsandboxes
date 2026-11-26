@@ -371,7 +371,8 @@ fn bearer(p: &str) -> String {
 fn echo(head: &str, _: &[u8]) -> Vec<u8> {
     let auth = head.lines().find_map(|l| l.strip_prefix("Authorization: ")).unwrap_or("").to_string();
     let body = format!("{{\"you sent\":\"{auth}\"}}");
-    format!("HTTP/1.1 200 OK\r\nX-Echo: {auth}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+    format!("HTTP/1.1 200 OK\r\nX-Echo: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        .into_bytes()
 }
 
 #[test]
@@ -1212,7 +1213,8 @@ fn a_renamed_repo_is_pinned_and_called_by_its_current_name() {
 /// GitHub for the fence's own lookups (`o/r` is id 42, node `R_7` is
 /// `x/y`); the tool's calls echoed.
 fn github_api(head: &str, body: &[u8]) -> Vec<u8> {
-    let answer = |s: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{s}", s.len()).into_bytes();
+    let answer =
+        |s: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{s}", s.len()).into_bytes();
     let broker = head.contains("User-Agent: devsandbox-broker");
     match head.split(' ').nth(1).unwrap() {
         "/repos/o/r" if broker => answer(r#"{"id":42,"node_id":"R_42","full_name":"o/r"}"#),
@@ -1424,7 +1426,7 @@ fn a_fenced_graphql_answer_reaches_the_tool_pruned() {
 fn github_lists(head: &str, body: &[u8]) -> Vec<u8> {
     let answer = |v: Value| {
         let s = v.to_string();
-        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{s}", s.len()).into_bytes()
+        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{s}", s.len()).into_bytes()
     };
     let broker = head.contains("User-Agent: devsandbox-broker");
     let path = head.split(' ').nth(1).unwrap();
@@ -1509,6 +1511,13 @@ fn github_answers(head: &str, body: &[u8]) -> Vec<u8> {
             typed("application/json; charset=utf-8", serde_json::json!([event("x/y"), event("o/r")]).to_string())
         }
         "/repos/o/r/contents/secret.json" => typed("application/vnd.github.raw", RAW_FILE.into()),
+        "/repos/o/r/contents/logo.png" => typed("image/png", RAW_FILE.into()),
+        "/repos/o/r/issues/2/timeline" => typed("application/javascript", format!("/**/x({RAW_FILE})")),
+        "/repos/o/r/issues/3" => format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{RAW_FILE}",
+            RAW_FILE.len()
+        )
+        .into_bytes(),
         p if p.starts_with("/repos/o/r/issues?n=") => typed("Application/Vnd.GitHub+JSON", "x".repeat(p[20..].parse().unwrap())),
         _ => echo(head, body),
     }
@@ -1536,10 +1545,22 @@ fn a_rest_answer_reaches_the_tool_scrubbed_of_other_repos() {
     let a = c.call("GET", &format!("/repos/o/r/issues?n={}", rewrite::MAX_REWRITE + 1), &auth, b"");
     assert_eq!(a.status, 502, "{a:?}");
     assert!(a.json()["message"].as_str().unwrap().contains("too large to check against the repo fence"), "{a:?}");
-    let log = rig.log(3);
+
+    let a = c.call("GET", "/repos/o/r/contents/logo.png", &auth, b"");
+    assert_eq!((a.status, String::from_utf8_lossy(&a.body).as_ref()), (200, RAW_FILE), "{a:?}");
+    let a = c.call("GET", "/repos/o/r/issues/3", &auth, b"");
+    assert_eq!((a.status, String::from_utf8_lossy(&a.body).as_ref()), (404, RAW_FILE), "an error page passes: {a:?}");
+    // As JSONP would come, were the `callback` parameter let through.
+    let a = c.call("GET", "/repos/o/r/issues/2/timeline", &auth, b"");
+    assert_eq!(a.status, 502, "{a:?}");
+    assert!(!String::from_utf8_lossy(&a.body).contains("x/y"), "{a:?}");
+    let message = a.json()["message"].as_str().unwrap().to_string();
+    assert!(message.contains("is `application/javascript`, neither JSON nor raw content"), "{message}");
+    let log = rig.log(6);
     assert_eq!(log[0]["reason"], "pruned 1 object outside the repo fence");
     assert_eq!(log[1]["reason"], Value::Null);
     assert_eq!((log[2]["verdict"].as_str(), log[2]["status"].as_u64()), (Some("refused"), Some(502)));
+    assert_eq!((log[5]["verdict"].as_str(), log[5]["status"].as_u64()), (Some("refused"), Some(502)));
 }
 
 #[test]
@@ -1640,10 +1661,13 @@ fn a_rest_answer_is_scrubbed_after_its_list_cut_or_refused() {
             shape: None,
             too_large: Refusal::new(502, "refused", "too large to check"),
             unreadable: Refusal::new(502, "refused", "can't be checked"),
+            not_json: Refusal::new(502, "refused", "not JSON"),
         };
         let respond = Respond { repos, scrub: Some(scrub), ..respond(&[], None, 1024, false) };
         let mut out = Vec::new();
-        respond.write(response(Length::Exact(body.len() as u64), &[("Content-Type", ty)], body), &mut out, line).unwrap();
+        let length = Length::Exact(body.len() as u64);
+        let headers: &[(&str, &str)] = if ty.is_empty() { &[] } else { &[("Content-Type", ty)] };
+        respond.write(response(length, headers, body), &mut out, line).unwrap();
         String::from_utf8(out).unwrap()
     };
     let body: &'static [u8] = br#"[{"repository":{"id":2,"full_name":"x/y","private":true}},{"repository":{"id":1,"full_name":"o/r","private":true},"head":{"id":3,"full_name":"a/r","private":true}}]"#;
@@ -1657,6 +1681,22 @@ fn a_rest_answer_is_scrubbed_after_its_list_cut_or_refused() {
     assert!(write(body, "text/plain", true, false, &mut line).ends_with(std::str::from_utf8(body).unwrap()));
     assert!(write(b"<html>", "application/json", true, false, &mut line).starts_with("HTTP/1.1 502 "));
     assert!(write(b"<html>", "application/problem+json", false, false, &mut Line::default()).ends_with("\r\n\r\n<html>"));
+
+    // Raw content passes unread; anything else a 2xx can't be read in is
+    // refused, nothing of it sent.
+    for ty in ["application/vnd.github.raw", "Text/Plain; charset=utf-8", "image/png", "application/x-tar"] {
+        let mut line = Line::default();
+        assert!(write(body, ty, true, false, &mut line).ends_with(std::str::from_utf8(body).unwrap()), "{ty}");
+        assert_eq!(line.reason, None, "{ty}");
+    }
+    for ty in ["application/javascript", "text/javascript", "image", "image/", ""] {
+        let mut line = Line::default();
+        let text = write(body, ty, true, false, &mut line);
+        assert!(text.starts_with("HTTP/1.1 502 ") && text.contains("not JSON") && !text.contains("x/y"), "{ty}: {text}");
+        assert_eq!((line.verdict.as_str(), line.status), ("refused", 502), "{ty}");
+    }
+    assert!(write(body, "application/javascript", false, false, &mut Line::default()).ends_with(std::str::from_utf8(body).unwrap()));
+    assert!(write(b"", "", true, false, &mut Line::default()).starts_with("HTTP/1.1 200 "));
 }
 
 #[test]

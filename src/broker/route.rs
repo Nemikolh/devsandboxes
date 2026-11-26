@@ -191,6 +191,38 @@ fn query_holds(constraint: &str, target: &str) -> bool {
     values.next() == Some(value) && values.next().is_none()
 }
 
+/// The target's query has a parameter `name` (ASCII case ignored) once its
+/// `%XX` escapes are decoded, whatever its value. `;` separates too: some
+/// servers still split on it.
+pub fn query_names(target: &str, name: &str) -> bool {
+    let Some((_, query)) = target.split_once('?') else { return false };
+    query
+        .split(['&', ';'])
+        .map(|pair| pair.split_once('=').map_or(pair, |(k, _)| k))
+        .any(|k| percent_decoded(k).eq_ignore_ascii_case(name.as_bytes()))
+}
+
+/// `%XX` decoded once; a `%` without two hex digits stays as is.
+fn percent_decoded(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h << 4) | l);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 pub fn match_route(route: &Route, m: &str, path: &str) -> Match {
     match route {
         Route::Http { method: rm, path: rp } if Method::parse(m) == Some(*rm) => matches(rp, path),
