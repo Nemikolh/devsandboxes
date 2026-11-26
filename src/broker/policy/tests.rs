@@ -1017,6 +1017,57 @@ fn graphql_ids_without_a_lookup_match_pins_only() {
     refused(&gql(&state, &fenced_src(None), pr("R_7")), "doesn't resolve to a repository");
 }
 
+#[test]
+fn a_repo_less_list_route_hands_serve_the_fence() {
+    let src = gql_src(None);
+    let state = fenced_state();
+    let o = resolving(&state, &src, "GET", "api.github.com", "/search/issues?q=is:private");
+    let want = RepoList { list: github::lists::List::SearchIssues, ids: [42].into(), names: ["o/r".to_string()].into() };
+    assert_eq!(injected(&o).repo_list, Some(want));
+    for path in ["/user", "/repos/o/r/issues", "/gists/1"] {
+        assert_eq!(injected(&resolving(&state, &src, "GET", "api.github.com", path)).repo_list, None, "{path}");
+    }
+    let mut open = crate::credentials::home::tests::github();
+    open.pinned.fence.clear();
+    let mut osrc = gql_src(None);
+    osrc.src.home.get_mut("github-work").unwrap().approved[0].claim = open.canonical();
+    let o = resolving(&state, &osrc, "GET", "api.github.com", "/notifications");
+    assert_eq!(injected(&o).repo_list, None, "no repo fence, nothing to cut to");
+}
+
+/// Every repo-less `GET` of the github fixture claim is either cut to the
+/// fence or listed as holding no repository's data, and both tables name
+/// only routes the claim has.
+#[test]
+fn every_repo_less_get_is_a_list_or_holds_no_repo_data() {
+    use github::lists::{LISTS, NO_REPO_DATA};
+    let c = crate::credentials::home::tests::github().pinned;
+    let known: Vec<&str> = LISTS.iter().map(|(r, _)| *r).chain(NO_REPO_DATA.iter().flat_map(|(rs, _)| rs.iter().copied())).collect();
+    let mut seen = Vec::new();
+    for r in c.scopes.values().flat_map(|s| &s.routes) {
+        let claim::Route::Http { method: claim::Method::Get, path: rp } = r else { continue };
+        let path: Vec<String> = rp
+            .split('/')
+            .map(|s| match s {
+                route::REPO => "o/r".to_string(),
+                s if s.starts_with('{') => "x".to_string(),
+                s => s.to_string(),
+            })
+            .collect();
+        let path = path.join("/");
+        let matched = route::scope_of(&c, "GET", &path).unwrap();
+        if !matches!(attribute(&c, &matched, &path), Placed::RepoLess) {
+            continue;
+        }
+        let name = r.to_string();
+        assert!(known.contains(&name.as_str()), "`{name}` is repo-less: put it in `lists::LISTS` or `lists::NO_REPO_DATA`");
+        seen.push(name);
+    }
+    for k in &known {
+        assert!(seen.iter().any(|s| s == k), "`{k}` is no repo-less `GET` of the claim");
+    }
+}
+
 /// [`sentry`] with an org fence on `{org}`, `GET /api/0/organizations/`
 /// filtered by `slug` and `id`.
 pub(crate) fn org_fenced() -> claim::Claim {

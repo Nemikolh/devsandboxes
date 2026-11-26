@@ -392,6 +392,41 @@ objects (`pruned N objects outside the repo fence`). A body past
 `502` (verdict `refused`); a non-`2xx` that isn't a JSON object (an error
 page) passes as sent.
 
+### REST lists
+
+A fenced claim's repo-less `GET` to `api.github.com` whose route is in
+`github::lists::LISTS` lists objects of any repository, so policy hands
+`serve` the list's shape, the fence's pinned ids and its entries
+(`Injection::repo_list`). Its `2xx` answer is read the same way, masked,
+then cut (`github::lists::filter`): an item is kept when the repository
+it names is public, has a pinned id (an item with an id is matched by it
+only, so a repository that took an entry's old name isn't in), or, named
+without an id, is an entry by name (`fence::normalize`d); it's removed
+otherwise, `total_count` left as sent. Where an
+item names its repository:
+
+- `/search/repositories`: `items[]` itself; `/search/code`,
+  `/search/commits`: `items[].repository`; `/notifications`:
+  `[].repository`. Public when it has `private: false` and, if it has a
+  `visibility`, that's `public`;
+- `/users/{user}/received_events`: `[].repo` (`id`, `name`), public
+  when the event has `public: true`;
+- `/search/issues`: only `items[].repository_url`
+  (`https://api.github.com/repos/{owner}/{repo}`), so the repos it names
+  outside the fence are looked up (`github::Lookup::visibility`,
+  [fence](fence.md#ids)): kept when the answer's `databaseId` is pinned
+  or its `visibility` is `PUBLIC`, removed when unresolved.
+
+An item whose repository field is missing or doesn't read is removed.
+When anything was removed the answer carries `devsandbox-fence: pruned`
+and the log line's reason counts the items (`pruned N items outside the
+repo fence`). A body past `MAX_REWRITE`, or one that isn't the JSON
+its route answers (an object with an `items` array for search, an
+array for the others), is the broker's `502` (verdict `refused`); a
+non-`2xx` passes as sent. The claim's other repo-less `GET`s hold no
+repository's data and pass whole (`github::lists::NO_REPO_DATA`, a test
+failing on one in neither table).
+
 ### Presence
 
 A claim's `presence` route entries (`claim::Presence::Route`) mark calls
@@ -513,7 +548,8 @@ array, or is past `MAX_REWRITE`, is answered with the broker's `502`
 (verdict `refused`) instead, since passed whole it could list every org
 the account is in. Any other
 status passes unfiltered. A GraphQL answer under the read fence is read
-the same way and pruned after masking ([GraphQL](#graphql)).
+the same way and pruned after masking ([GraphQL](#graphql)), and so is a
+repo-less list's `2xx`, cut after masking ([REST lists](#rest-lists)).
 
 An upstream `401` to an injected call never reaches the tool, which would
 start its own login. A renewable token not renewed for this call is

@@ -146,6 +146,10 @@ is frozen: no new work on it.
   PAT stays the way to keep gh's reach small. `as = "app"` and
   `github-app-manifest` logins parse and are refused.
   → [plan](plans/active/github-and-sentry-access.md); `credentials::tokens`
+- **credentials** (github): `GET /gists/{gist_id}` reads a secret gist by
+  its id under any credential that can, a broad one's included: a gist is
+  in no repository, so the repo fence doesn't reach it.
+  → [broker](architecture/credentials/broker.md#rest-lists); `broker::github::lists::NO_REPO_DATA`
 - **runtimes**: GPU CI: a job on a self-hosted GPU runner running a
   sandbox and a service with `hostRequirements.gpu` on docker, rootless
   docker and podman, behind a test gate of its own (the `CI` rule would
@@ -412,17 +416,13 @@ is frozen: no new work on it.
   against the claim's `tokens.accept` (only `login`'s).
   → [credentials CLI](reference/credentials-cli.md#credentialstoml);
   `credentials::tokens`
-- REST's repo-less reads (`/search/*`, `/notifications`, received
-  events) reach every repo a credential can, a broad one's
-  (`login --broad`) every repo of the account: only GraphQL answers are
-  pruned to the fence.
-  → [gh](architecture/credentials/gh.md#the-claim); `credentials::tokens::check_accepted`
-- The read fence leaves metadata: `totalCount`, search counts,
+- The read fence leaves metadata: `totalCount`, search counts (a REST
+  search's `total_count` too, its page shorter than it says),
   contribution counts, `pageInfo` cursors and rate-limit costs count what
   it pruned, and a private repo outside the fence shows as `null` where
   GitHub would say it doesn't exist; a pruned object is `null` even in a
   non-null field.
-  → [broker](architecture/credentials/broker.md#graphql); `broker::github::prune`
+  → [broker](architecture/credentials/broker.md#graphql); `broker::github::prune`, `broker::github::lists`
 - GitHub keeps a limited number of OAuth tokens per user, app and scope
   set and revokes the oldest, so `gh auth login` elsewhere and
   devsandbox's broad login can log each other out.

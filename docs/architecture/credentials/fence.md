@@ -139,8 +139,10 @@ call to `api.github.com` goes with the credential and its answer is
 pruned instead: every object of a private or internal repository whose id
 no entry is pinned to, and every object it owns, is `null`, marked
 `devsandbox-fence: pruned` (the read fence: [broker](broker.md#graphql)).
-REST's repo-less reads (`/search/*`, `/notifications`, received events)
-aren't filtered. The rules: [broker](broker.md#the-repo-fence).
+REST's repo-less lists (`/search/*`, `/notifications`, received events)
+are cut to the items of the fence's and public repositories, marked the
+same way ([broker](broker.md#rest-lists)). The rules:
+[broker](broker.md#the-repo-fence).
 
 ## Ids
 
@@ -197,9 +199,18 @@ among its upstreams, the lookup with the call's credential
 - The read fence's ids (`Fence::pinned_ids`): every entry's pin,
   resolved as above; an entry that can't be pinned adds none, so its
   repository's private objects are pruned too.
+- The visibility of a `/search/issues` answer's repositories outside the
+  fence (`Lookup::visibility`, `lists::fetch_visibility`): one GraphQL
+  call per answer, `r0: repository(owner: "…", name: "…") { databaseId
+  visibility }` aliased per distinct repository, at most
+  `lists::MAX_BATCH` (100) per call. The one lookup of a name outside
+  the fence: the names come from GitHub's answer, not the sandbox, and
+  what comes back only decides whether an item is removed, never
+  reaching the tool. Only names `normalize` reads reach the document; a
+  `null` repository is missing, no `data` failed.
 
 `Live` is the lookup `serve` runs: answers cached in the daemon's
-memory per (credential, name | id | node id), since what a credential
+memory per (credential, name | id | node id | visibility's repo), since what a credential
 sees is its own: a repository for `TTL` (1 h), a 404 for `MISSING_TTL`
 (5 min), any other answer or none for `FAILED_TTL` (1 min), at most
 `CACHE_CAP` entries. A node that isn't a repository is never cached (a

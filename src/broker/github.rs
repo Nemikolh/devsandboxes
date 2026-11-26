@@ -107,6 +107,16 @@ pub trait Lookup {
     fn ref_name(&self, _via: &Via<'_>, _node_id: &str) -> Option<String> {
         None
     }
+    /// The id and visibility of `repos` (normalized `owner/name`), for a
+    /// `/search/issues` answer ([`lists`]); a repo left out is unresolved.
+    ///
+    /// The one lookup of names outside the fence, which [`Fence`] never
+    /// makes: the names come from GitHub's own answer, not the sandbox,
+    /// and what's read (an id and a visibility) only decides whether the
+    /// item is removed, never reaching the tool.
+    fn visibility(&self, _via: &Via<'_>, _repos: &[String]) -> BTreeMap<String, lists::Visible> {
+        BTreeMap::new()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +137,10 @@ pub struct Fence<'a> {
 }
 
 impl<'a> Fence<'a> {
+    pub fn names(&self) -> &BTreeSet<String> {
+        &self.names
+    }
+
     pub fn new(
         names: BTreeSet<String>,
         pins: &BTreeMap<String, GithubPin>,
@@ -385,6 +399,18 @@ enum Key {
 #[derive(Default)]
 pub struct Cache {
     map: HashMap<(String, Key), (Option<RepoRef>, u64)>,
+    /// [`Lookup::visibility`]'s, per (credential, repo).
+    visibility: HashMap<(String, String), (Option<lists::Visible>, u64)>,
+}
+
+fn bounded_put<K: std::hash::Hash + Eq, V>(map: &mut HashMap<K, (V, u64)>, key: K, v: V, until: u64, now: u64) {
+    if map.len() >= CACHE_CAP {
+        map.retain(|_, (_, u)| now < *u);
+        if map.len() >= CACHE_CAP {
+            map.clear();
+        }
+    }
+    map.insert(key, (v, until));
 }
 
 impl Cache {
@@ -393,13 +419,7 @@ impl Cache {
     }
 
     fn put(&mut self, credential: &str, key: Key, r: Option<RepoRef>, until: u64, now: u64) {
-        if self.map.len() >= CACHE_CAP {
-            self.map.retain(|_, (_, u)| now < *u);
-            if self.map.len() >= CACHE_CAP {
-                self.map.clear();
-            }
-        }
-        self.map.insert((credential.to_string(), key), (r, until));
+        bounded_put(&mut self.map, (credential.to_string(), key), r, until, now);
     }
 
     /// A found repository under its id and node id too.
@@ -477,6 +497,35 @@ impl Lookup for Live<'_> {
         fetch_ref_name(self.transport, via, node_id)
     }
 
+    fn visibility(&self, via: &Via<'_>, repos: &[String]) -> BTreeMap<String, lists::Visible> {
+        let lock = || self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = BTreeMap::new();
+        let mut asked = Vec::new();
+        {
+            let cache = lock();
+            for r in repos {
+                match cache.visibility.get(&(via.credential.to_string(), r.clone())).filter(|(_, u)| self.now < *u) {
+                    Some((v, _)) => out.extend(v.map(|v| (r.clone(), v))),
+                    None => asked.push(r.clone()),
+                }
+            }
+        }
+        for batch in asked.chunks(lists::MAX_BATCH) {
+            let seen = lists::fetch_visibility(self.transport, via, batch);
+            let mut cache = lock();
+            for (r, s) in seen {
+                let (v, ttl) = match s {
+                    lists::Seen::Found(v) => (Some(v), TTL),
+                    lists::Seen::Missing => (None, MISSING_TTL),
+                    lists::Seen::Failed => (None, FAILED_TTL),
+                };
+                bounded_put(&mut cache.visibility, (via.credential.to_string(), r.clone()), v, self.now + ttl, self.now);
+                out.extend(v.map(|v| (r, v)));
+            }
+        }
+        out
+    }
+
     fn pin(&self, repo: &str, to: &RepoRef) {
         let pin = GithubPin { id: to.id, node_id: to.node_id.clone(), pinned_at: self.now };
         // Unwritten, the pin still holds for this call and is taken again
@@ -525,6 +574,7 @@ impl Transport for Https<'_> {
     }
 }
 
+pub mod lists;
 pub mod prune;
 pub mod schema;
 

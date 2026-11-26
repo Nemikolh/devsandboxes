@@ -45,10 +45,11 @@ app (`clientId` `178c6fc778ccc68e1d6a`, `scope` `repo read:org`, no
 token reaches every repo the account can, has no expiry and no refresh
 token. The broker's fence still refuses writes outside an instance's
 repos, sends REST `/repos/…` reads outside it without the token, and
-prunes GraphQL answers to it ([broker](broker.md#graphql)); REST's
-repo-less reads (`/search/*`, `/notifications`, received events) reach
-every repo the token can, and counts (`totalCount`, search counts,
-cursors) still count what was pruned. `gh auth token | devsandbox
+prunes GraphQL answers to it ([broker](broker.md#graphql)) and REST's
+repo-less lists (`/search/*`, `/notifications`, received events) to
+the fence's and public repos' items ([broker](broker.md#rest-lists));
+counts (`totalCount`, search counts, cursors) still count what was
+pruned, and a secret gist is still read by its id. `gh auth token | devsandbox
 login <credential> --broad --method paste --yes` stores gh's own token
 the same way.
 

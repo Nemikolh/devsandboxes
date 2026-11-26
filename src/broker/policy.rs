@@ -43,7 +43,8 @@
 //!    `access.<kind>.repos` for a write ([`route::is_write`]; an LFS batch
 //!    by its body's `operation`, [`Call::lfs`]); a `{repo}` naming an
 //!    entry's old name is sent to its current one; a route without either
-//!    is repo-less;
+//!    is repo-less, a list route's answer to `api.github.com` cut to the
+//!    fence ([`Injection::repo_list`]);
 //! 10. the org fence, for a claim with `orgs` ([`check_org`]): a route
 //!     holding `orgs.var` names an org of the credential's `orgs`,
 //!     narrowed by `access.<kind>.orgs` when it names any, by slug in any
@@ -237,6 +238,19 @@ pub struct Injection {
     /// and its answer is pruned against them ([`github::prune`]); never
     /// sent unmarked.
     pub read_fence: Option<std::collections::BTreeSet<u64>>,
+    /// A fenced claim's repo-less list route to [`github::API`]
+    /// ([`github::lists::LISTS`]): its answer keeps only the items of the
+    /// fence's or public repositories.
+    pub repo_list: Option<RepoList>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoList {
+    pub list: github::lists::List,
+    /// The repository ids the fence's entries are pinned to.
+    pub ids: std::collections::BTreeSet<u64>,
+    /// The fence's entries, normalized.
+    pub names: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,6 +448,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     let mut renamed = None;
     let mut org_list = None;
     let mut read_fence = None;
+    let mut repo_list = None;
     let mut presence_needs = Vec::new();
     let needed = if approved.graphql() && route::graphql(&head.method, path) {
         let Some(op) = call.graphql else {
@@ -499,7 +514,11 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                 Placed::BadId => {
                     return Err(Refusal::new(400, "refused", format!("`{call_route}` names no repository id")));
                 }
-                Placed::RepoLess => repo_less = true,
+                Placed::RepoLess => {
+                    repo_less = true;
+                    let list = matched.route.as_ref().and_then(github::lists::list_of).filter(|_| upstream == github::API);
+                    repo_list = list.map(|list| RepoList { list, ids: fence.pinned_ids(), names: fence.names().clone() });
+                }
                 Placed::Repo(named) => match fence.place_name(&named) {
                     Place::In { current } => {
                         renamed = current.zip(route_path).and_then(|(c, rp)| route::with_repo(rp, path, &c));
@@ -640,6 +659,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         path: renamed,
         orgs: org_list,
         read_fence,
+        repo_list,
     })))
 }
 

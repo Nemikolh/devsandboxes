@@ -1362,6 +1362,70 @@ fn a_fenced_graphql_answer_reaches_the_tool_pruned() {
     assert_eq!(seen.lock().unwrap().len(), n);
 }
 
+/// [`github_api`], the tool's `/search/issues` and `/notifications`
+/// answered with an item of the fence's `o/r`, of public `cli/cli` and of
+/// private `x/y`; the home's visibility lookup answered for the last two.
+fn github_lists(head: &str, body: &[u8]) -> Vec<u8> {
+    let answer = |v: Value| {
+        let s = v.to_string();
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{s}", s.len()).into_bytes()
+    };
+    let broker = head.contains("User-Agent: devsandbox-broker");
+    let path = head.split(' ').nth(1).unwrap();
+    let url = |r: &str| format!("https://api.github.com/repos/{r}");
+    let repo = |id: u64, r: &str, private: bool| serde_json::json!({ "id": id, "full_name": r, "private": private });
+    match path {
+        "/graphql" if broker && String::from_utf8_lossy(body).contains("visibility") => answer(serde_json::json!({ "data": {
+            "r0": { "databaseId": 5, "visibility": "PUBLIC" },
+            "r1": { "databaseId": 6, "visibility": "PRIVATE" },
+        } })),
+        _ if broker => github_api(head, body),
+        p if p.starts_with("/search/issues?") => answer(serde_json::json!({ "total_count": 3, "items": [
+            { "n": 1, "repository_url": url("o/r") },
+            { "n": 2, "repository_url": url("cli/cli") },
+            { "n": 3, "repository_url": url("x/y") },
+        ] })),
+        "/notifications" => answer(serde_json::json!([
+            { "n": 1, "repository": repo(42, "o/r", true) },
+            { "n": 2, "repository": repo(5, "cli/cli", false) },
+            { "n": 3, "repository": repo(6, "x/y", true) },
+        ])),
+        _ => echo(head, body),
+    }
+}
+
+#[test]
+fn a_repo_less_list_reaches_the_tool_cut_to_the_fence() {
+    let (port, seen) = upstream_server(github_lists);
+    let rig = Rig::fenced("rest-lists", port);
+    covered(&rig);
+    let auth = format!("Authorization: token {GH}\r\n");
+    let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+    let ns = |v: &Value| v.as_array().unwrap().iter().map(|i| i["n"].as_u64().unwrap()).collect::<Vec<_>>();
+    let a = c.call("GET", "/search/issues?q=is:private", &auth, b"");
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!((ns(&a.json()["items"]), &a.json()["total_count"]), (vec![1, 2], &serde_json::json!(3)));
+    assert_eq!(a.header(FENCE_HEADER), Some("pruned"), "{a:?}");
+    let a = c.call("GET", "/notifications", &auth, b"");
+    assert_eq!((a.status, ns(&a.json())), (200, vec![1, 2]), "{a:?}");
+    assert_eq!(a.header(FENCE_HEADER), Some("pruned"), "{a:?}");
+
+    let seen = seen.lock().unwrap();
+    let lookups: Vec<String> = seen
+        .iter()
+        .filter(|(h, b)| h.starts_with("POST /graphql ") && String::from_utf8_lossy(b).contains("visibility"))
+        .map(|(h, b)| {
+            assert!(h.contains(&format!("\r\nAuthorization: Bearer {TOKEN}\r\n")), "{h}");
+            String::from_utf8_lossy(b).into_owned()
+        })
+        .collect();
+    assert_eq!(lookups.len(), 1, "one batched lookup: {lookups:?}");
+    assert!(lookups[0].contains(r#"r0:repository(owner:\"cli\",name:\"cli\")"#) && lookups[0].contains(r#"r1:repository(owner:\"x\",name:\"y\")"#), "{}", lookups[0]);
+    assert!(!lookups[0].contains("r2:"), "the fence's own repo isn't asked: {}", lookups[0]);
+    let log = rig.log(2);
+    assert_eq!((&log[0]["reason"], &log[1]["reason"]), (&serde_json::json!("pruned 1 item outside the repo fence"), &serde_json::json!("pruned 1 item outside the repo fence")));
+}
+
 #[test]
 fn a_graphql_answer_is_pruned_or_refused() {
     let ids = BTreeSet::from([1]);
@@ -1406,6 +1470,38 @@ fn a_graphql_answer_is_pruned_or_refused() {
     assert!(text.ends_with("\r\n\r\n<html>"), "{text}");
     let (_, text) = write_as(kept, 8, false, &mut line);
     assert!(text.starts_with("HTTP/1.1 502 "), "{text}");
+}
+
+#[test]
+fn a_repo_list_is_cut_or_refused() {
+    let list = policy::RepoList { list: github::lists::List::Notifications, ids: [1].into(), names: BTreeSet::new() };
+    let visibility = |_: &[String]| std::collections::BTreeMap::new();
+    let write = |body: &'static [u8], max: usize, line: &mut Line| {
+        let repos = RepoFilter {
+            list: &list,
+            visibility: &visibility,
+            shape: None,
+            too_large: Refusal::new(502, "refused", "too large to cut"),
+            unreadable: Refusal::new(502, "refused", "can't be cut"),
+        };
+        let respond = Respond { repos: Some(repos), ..respond(&[], None, max, false) };
+        let mut out = Vec::new();
+        respond.write(response(Length::Exact(body.len() as u64), &[], body), &mut out, line).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let kept: &'static [u8] = br#"[{"repository":{"id":1,"full_name":"o/r","private":true}}]"#;
+    let mut line = Line::default();
+    let text = write(kept, 1024, &mut line);
+    let body: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body, serde_json::from_slice::<Value>(kept).unwrap());
+    assert!(!text.contains(FENCE_HEADER), "{text}");
+    assert_eq!(line.reason, None);
+    for (body, max, why) in [(&b"{}"[..], 1024, "can't be cut"), (kept, 8, "too large to cut")] {
+        let mut line = Line::default();
+        let text = write(body, max, &mut line);
+        assert!(text.starts_with("HTTP/1.1 502 ") && text.contains(why), "{text}");
+        assert_eq!((line.verdict.as_str(), line.status), ("refused", 502));
+    }
 }
 
 #[test]
@@ -1653,7 +1749,7 @@ fn response(length: Length, headers: &[(&str, &str)], body: &'static [u8]) -> Re
 }
 
 fn respond<'a>(listeners: &'a [(String, u16)], fields: Option<&'a [String]>, max: usize, http10: bool) -> Respond<'a> {
-    Respond { http10, keep: true, outside: false, secrets: None, listeners, fields, lfs: None, orgs: None, read_fence: None, max_rewrite: max }
+    Respond { http10, keep: true, outside: false, secrets: None, listeners, fields, lfs: None, orgs: None, read_fence: None, repos: None, max_rewrite: max }
 }
 
 #[test]

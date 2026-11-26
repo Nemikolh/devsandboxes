@@ -33,7 +33,10 @@
 //! GraphQL call goes upstream marked ([`graphql::mark_body`]: decoded, its
 //! length recomputed, replayed so after a renewal) and its answer is
 //! pruned ([`github::prune`]), refused the same two ways (a non-2xx that
-//! isn't JSON passes as sent).
+//! isn't JSON passes as sent). A repo-less list's 2xx under it
+//! ([`Injection::repo_list`]) is cut to the fence's and public repos'
+//! items ([`github::lists::filter`], a `/search/issues` page's other repos
+//! looked up through [`github::Live`]), refused the same two ways.
 //!
 //! Nothing is cached but GitHub's answers about the repo fence's names
 //! ([`github::Cache`]) and orgs' ids ([`orgs::Cache`]): `state.toml` per request, `credentials.toml`, the
@@ -867,6 +870,35 @@ impl Service {
                 )),
             }
         });
+        let gh_https = github::Https {
+            upstream,
+            authority: self.authorities.get(github::API).map_or(github::API, String::as_str),
+            token: &list_token,
+        };
+        let gh_live = github::Live { cache: &self.github, transport: &gh_https, state: &self.state, now: Instance::now() };
+        let repo_list = inj.and_then(|i| i.repo_list.as_ref().map(|l| (i, l))).filter(|_| (200..300).contains(&resp.status));
+        let visibility = |repos: &[String]| {
+            let Some((inj, _)) = repo_list else { return Default::default() };
+            let via = github::Via { credential: &inj.credential, private: inj.private };
+            github::Lookup::visibility(&gh_live, &via, repos)
+        };
+        let repo_filter = repo_list.map(|(inj, list)| {
+            let refusal = |why: String| Refusal {
+                credential: Some(inj.credential.clone()),
+                scope: cx.scope.clone(),
+                ..Refusal::new(502, "refused", why)
+            };
+            RepoFilter {
+                list,
+                visibility: &visibility,
+                shape: cx.shape.as_ref(),
+                too_large: refusal(format!(
+                    "`{upstream_host}`'s list is over {} bytes: too large to cut to the repo fence",
+                    rewrite::MAX_REWRITE
+                )),
+                unreadable: refusal(format!("`{upstream_host}`'s list isn't the JSON it answers: it can't be cut to the repo fence")),
+            }
+        });
         line.status = resp.status;
         let respond = Respond {
             http10: head.version == Version::Http10,
@@ -878,6 +910,7 @@ impl Service {
             lfs,
             orgs: org_filter,
             read_fence,
+            repos: repo_filter,
             max_rewrite: rewrite::MAX_REWRITE,
         };
         let result = respond.write(resp, w, line);
@@ -1102,6 +1135,7 @@ impl Service {
             lfs: None,
             orgs: None,
             read_fence: None,
+            repos: None,
             max_rewrite: 0,
         };
         let result = respond.write(resp, w, line);
@@ -1486,6 +1520,8 @@ pub(super) struct Respond<'a> {
     orgs: Option<OrgFilter<'a>>,
     /// A GraphQL answer under the read fence: pruned.
     read_fence: Option<ReadFence<'a>>,
+    /// A repo-less list's 2xx under the read fence: cut to the fence.
+    repos: Option<RepoFilter<'a>>,
     max_rewrite: usize,
 }
 
@@ -1522,6 +1558,18 @@ struct ReadFence<'a> {
     unreadable: Refusal,
 }
 
+/// The read fence's cut of a REST list ([`github::lists::filter`]), and the
+/// refusals answered instead of one too large to read or not the list its
+/// route answers: passed whole, it could hold any repo the credential
+/// reaches.
+struct RepoFilter<'a> {
+    list: &'a policy::RepoList,
+    visibility: &'a dyn Fn(&[String]) -> std::collections::BTreeMap<String, github::lists::Visible>,
+    shape: Option<&'a Shape>,
+    too_large: Refusal,
+    unreadable: Refusal,
+}
+
 fn refuse_answer(r: &Refusal, shape: Option<&Shape>, w: &mut dyn Write, line: &mut Line, keep: bool) -> io::Result<bool> {
     line.verdict = r.verdict.to_string();
     line.reason = Some(r.reason.clone());
@@ -1543,6 +1591,7 @@ impl Respond<'static> {
             lfs: None,
             orgs: None,
             read_fence: None,
+            repos: None,
             max_rewrite: rewrite::MAX_REWRITE,
         }
     }
@@ -1589,7 +1638,11 @@ impl Respond<'_> {
 
         let mut body = resp.body;
         let mut prefix = Vec::new();
-        let rewrites = self.fields.is_some() || self.lfs.is_some() || self.orgs.is_some() || self.read_fence.is_some();
+        let rewrites = self.fields.is_some()
+            || self.lfs.is_some()
+            || self.orgs.is_some()
+            || self.read_fence.is_some()
+            || self.repos.is_some();
         if rewrites && resp.length != Length::Empty {
             (&mut body).take(self.max_rewrite as u64 + 1).read_to_end(&mut prefix)?;
             if let Some(o) = &self.orgs
@@ -1598,6 +1651,11 @@ impl Respond<'_> {
                 return o.refuse(&o.too_large, w, line, keep);
             }
             if let Some(f) = &self.read_fence
+                && prefix.len() > self.max_rewrite
+            {
+                return refuse_answer(&f.too_large, f.shape, w, line, keep);
+            }
+            if let Some(f) = &self.repos
                 && prefix.len() > self.max_rewrite
             {
                 return refuse_answer(&f.too_large, f.shape, w, line, keep);
@@ -1629,6 +1687,20 @@ impl Respond<'_> {
                         }
                     }
                     _ => {}
+                }
+                if let Some(f) = &self.repos {
+                    let l = f.list;
+                    match github::lists::filter(l.list, &out, &l.ids, &l.names, f.visibility) {
+                        Err(_) => return refuse_answer(&f.unreadable, f.shape, w, line, keep),
+                        Ok(cut) => {
+                            out = cut.body;
+                            if cut.removed > 0 {
+                                headers.push(Header { name: FENCE_HEADER.into(), value: b"pruned".to_vec() });
+                                let items = if cut.removed == 1 { "item" } else { "items" };
+                                line.reason = Some(format!("pruned {} {items} outside the repo fence", cut.removed));
+                            }
+                        }
+                    }
                 }
                 let out = match self.fields {
                     Some(fields) => rewrite::json_fields(&out, fields, self.listeners).unwrap_or(out),

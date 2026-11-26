@@ -747,8 +747,8 @@ pub(crate) fn login_at(
     if args.broad && existing.is_none() {
         term.show(&format!(
             "warning: `{name}` is broad: its token reaches every repo your account can access. The broker refuses writes \
-             outside an instance's repo fence and hides private repos outside it from GraphQL reads; REST search, \
-             notifications and received events still reach every repo, and counts still include hidden ones.\n"
+             outside an instance's repo fence and hides private repos outside it from GraphQL and search reads; \
+             counts still include hidden ones, and secret gists are read by id.\n"
         ));
         approve_or_refuse(term, args.yes, Vec::new(), &format!("Make `{name}` a broad credential?"))?;
     }
