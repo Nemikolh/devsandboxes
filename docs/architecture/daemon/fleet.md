@@ -1441,6 +1441,19 @@ over its own paths (`daemon.rs` `placed_run`, `placed::by_control_plane`):
   placed it on <machine>, which this host has no path to: running
   here``.
 
+### The placed instance
+
+A placed run is the worker's `run` verb over the moved config root under
+its fleet root, so the instance is the worker's: its record in the
+worker's `state.toml` under its own name, its container under the
+worker's [worker policy](#worker-policy), its bridge the worker daemon's
+(`devsbd::bridge::Bridges`, one per helper-capable running instance,
+each with the daemon's broker). Its credential claims are skipped with a
+warning (`commands::run::claims::brokered_here`): nothing brokers them
+on a worker. Its `caches` registries are bound all the same (the cache
+holds no credential) and served from the worker's own package cache,
+under the worker's member CA ([package cache](package-cache.md#fleet)).
+
 ## Member side
 
 What a host is to the machines linked with it: its name, trust, roots,

@@ -2879,6 +2879,121 @@ mod tests {
         });
     }
 
+    /// A placed run's worker side: a config under a fleet root (the default
+    /// `worker` trust, nothing allowed) with an intercept claim and
+    /// `caches = ["npm"]`. The worker policy lets the cache's wiring through,
+    /// the claim is skipped (`brokered_here`) while the cache host is still
+    /// bound and recorded, this host's member CA is installed, and a
+    /// brokered bridge serves the registry from this host's store. The
+    /// registry is a local mock: no network past the image build.
+    #[cfg(unix)]
+    #[test_utils::docker_test(helper)]
+    fn placed_package_cache_on_the_worker_with_docker() -> Result<(), String> {
+        isolated("placed_package_cache_child")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn placed_package_cache_child() {
+        use std::sync::Arc;
+
+        const NPM: &str = "registry.npmjs.org";
+        const TARBALL: &str = "/tiny/-/tiny-1.0.0.tgz";
+        const BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+        let Some(root) = isolated_root("placed_package_cache_child") else { return };
+        let data = State::path().unwrap().parent().unwrap().to_path_buf();
+        let cfg = data.join("fleet/me@control_plane/cfg");
+        let repo = cfg.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let feature = cfg.join("features/mock");
+        std::fs::create_dir_all(&feature).unwrap();
+        std::fs::write(feature.join("install.sh"), "#!/bin/sh\nset -e\n").unwrap();
+        let metadata = serde_json::json!({
+            "id": "mock",
+            "version": "1.0.0",
+            "name": "intercepted mock (test)",
+            "customizations": { "devsandbox": { "credentials": { "mock": {
+                "upstreams": [{ "host": "localhost", "private": true }],
+                "mode": "intercept",
+                "inject": [{ "header": "Authorization", "format": "Bearer {token}" }],
+                "phantom": { "env": ["MOCK_TOKEN"] },
+                "login": [{ "method": "paste" }],
+                "scopes": { "x.read": { "routes": ["GET /x"] } },
+            } } } },
+        });
+        std::fs::write(feature.join("devcontainer-feature.json"), metadata.to_string()).unwrap();
+        let name = format!("placed-pkgc-{}", std::process::id());
+        std::fs::write(
+            cfg.join("Dockerfile"),
+            "FROM alpine:3.20\nRUN apk add --no-cache curl ca-certificates && adduser -D -u 1000 dev\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cfg.join(CONFIG_FILE),
+            format!(
+                "[sandbox.{name}]\nfolder = \"repo\"\nbuild.dockerfile = \"Dockerfile\"\nremoteUser = \"dev\"\n\
+                 caches = [\"npm\"]\nfeatures = {{ \"./features/mock\" = {{}} }}\n"
+            ),
+        )
+        .unwrap();
+        assert!(crate::worker_policy::Policy::for_dir(&cfg).unwrap().is_some(), "under the worker policy");
+
+        let (port, seen) = crate::broker::serve::tests::upstream_server(|head, _| {
+            let body = "tarball-bytes";
+            match head.starts_with(&format!("GET {TARBALL} ")) {
+                true => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()),
+                false => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            }
+            .into_bytes()
+        });
+        let store = root.join("packages");
+        let project = services::project_id(&cfg).unwrap();
+        let container = format!("{NAME_PREFIX}{name}");
+        let image = image::sandbox_image(&project, &name);
+        let features_image = image::features_image(&project, &name);
+        let cleanup = || {
+            crate::commands::rm::remove_container(&container, &project, &name);
+            let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+        };
+        crate::test_support::with_cleanup(cleanup, || {
+            run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
+            let state = State::load().unwrap();
+            let info = state.instances.get(&name).expect("instance recorded");
+            assert!(info.claims.is_empty(), "a placed instance's claim is skipped: {:?}", info.claims);
+            let intercept = info.intercept.clone().expect("an intercept side");
+            assert_eq!((intercept.caches.as_slice(), intercept.bundle.as_str()), (&[NPM.to_string()][..], BUNDLE));
+            let ca = crate::credentials::ca::MemberCa::load_or_create(&data).unwrap();
+            let pem = ca.cert_pem().expect("this host's CA covers the registry").to_string();
+            assert_eq!(intercept.installed, Some(crate::credentials::trust::fingerprint(&pem)));
+
+            let mut roots = rustls::RootCertStore::empty();
+            let fixture_ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/broker/ca.pem");
+            use rustls::pki_types::pem::PemObject;
+            roots.add(rustls::pki_types::CertificateDer::from_pem_file(fixture_ca).unwrap()).unwrap();
+            let upstream = crate::broker::upstream::Upstream::new(roots, None, Default::default()).unwrap();
+            let service = crate::broker::serve::Service::new(State::path().unwrap(), Ok(upstream))
+                .unwrap()
+                .with_private_host(NPM, &format!("localhost:{port}"))
+                .with_packages(&store, 1 << 20);
+            let bridge = crate::devsbd::bridge::spawn_brokered(&name, info, Arc::new(service)).unwrap();
+            assert_eq!(bridge.outcome(std::time::Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
+
+            // Until the helper has seen the bridge's caps it tunnels direct,
+            // where the real registry has no such tarball.
+            let script = format!(
+                "for i in $(seq 50); do out=$(curl -fsS https://{NPM}{TARBALL} 2>&1) && break; sleep 0.2; done; echo \"curl=$out\""
+            );
+            let argv = crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), script], false);
+            let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+            assert!(out.lines().any(|l| l == "curl=tarball-bytes"), "{out}");
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            let store = crate::broker::packages::store::Store::open(&store, 1 << 20).unwrap();
+            assert!(store.lookup(&format!("https://{NPM}{TARBALL}")).is_some(), "kept in this host's store");
+        });
+    }
+
     /// git wired for the github fixture's git-host claim, no network: git's
     /// own proxy port and CA for `https://github.com/`, the ssh form and the
     /// fenced owner's spelling rewritten, devsbd's credential helper handing

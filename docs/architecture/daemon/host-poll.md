@@ -26,8 +26,8 @@ A `serve-poll` thread. Each pass lists every devsandbox container once
 
 1. bumps `Host::changes` when the set moved (→ `instances.changed`);
 2. counts the `live_instances` holders (`expects_host`: a credential
-   claim, which the broker serves, else `holds_host`: `dispatcher` or
-   `inbox = true`);
+   claim or package cache hosts, which the broker serves, else
+   `holds_host`: `dispatcher` or `inbox = true`);
 3. hands the list to the forward registry (configured `forwardPorts`
    follow it, [forwards.md](forwards.md));
 4. hands it, with urgent containers, to the bridge worker

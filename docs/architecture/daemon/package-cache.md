@@ -66,6 +66,22 @@ member CA's leaf, and hands the plaintext to `Cache::serve`
 leaves the connection served uncached (`pass_through`), the reason on
 each line.
 
+A running instance with cache hosts is a holder (`serve::host`
+`expects_host`), so the daemon doesn't idle out from under its installs
+([host poll](host-poll.md)).
+
+## Fleet
+
+A placed instance uses its worker's cache. Its `run` is a verb on the
+worker, against a config under a fleet root, so `claims::wire` binds its
+cache hosts there: `brokered_here` skips only its claims, and the worker
+policy (`worker_policy::Policy::check_run`, `check_config`) passes the
+`caches` entries and their env. The worker's member CA covers the hosts
+and goes into the container. The worker daemon's bridge to the instance
+carries its broker like any of its bridges, the caller its own state key,
+so the worker's store serves it
+([fleet](fleet.md#the-placed-instance)).
+
 ## The serving core
 
 `Cache::serve` answers the requests of one intercepted connection to a

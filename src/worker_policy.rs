@@ -934,6 +934,17 @@ mod tests {
             vec!["--init".into(), "--restart".into(), "unless-stopped".into(), "-e".into(), "A=--privileged".into()],
             vec!["--user".into(), "root".into(), "-p".into(), "127.0.0.1::5432".into(), "--network-alias".into(), "db".into()],
             vec!["-p".into(), "127.0.0.1:5432:5432".into(), "--publish=[::1]:8080:80".into()],
+            // The package cache's wiring (`commands::run::claims::wire`).
+            argv(&[
+                "-e",
+                "HTTPS_PROXY=http://127.0.0.1:29003",
+                "-e",
+                "NO_PROXY=127.0.0.1,::1",
+                "-e",
+                "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt",
+                "-e",
+                "CARGO_HTTP_CAINFO=/etc/ssl/certs/ca-certificates.crt",
+            ]),
         ];
         let none = policy(&data, &root, Allow::default());
         for extra in &fine {
@@ -1126,6 +1137,7 @@ mod tests {
             "hostRequirements.gpu = \"optional\"",
             "services = [\"opt\"]",
             "caches = [\"cargo\"]",
+            "caches = [\"npm\", \"yarn\"]",
             "persist-shell-history = true",
             "worktree-link = [\".env\"]",
             "features = { \"./features/ok\" = {} }",

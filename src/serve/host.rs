@@ -447,11 +447,13 @@ fn running(rows: &[ContainerRow]) -> Vec<String> {
 }
 
 /// Whether instance `key` expects a live host while it runs: it carries a
-/// credential claim (the broker serves it), else [`holds_host`], with one
-/// state + config load for both of its rules.
+/// credential claim or package cache hosts (the broker serves both; without
+/// a host its installs go uncached), else [`holds_host`], with one state +
+/// config load for both of its rules.
 fn expects_host(state: &State, key: &str) -> bool {
-    state.instances.get(key).is_some_and(|i| !i.claims.is_empty())
-        || crate::commands::dispatch::current_sandbox(key).is_some_and(|(info, props)| holds_host(&info, &props))
+    state.instances.get(key).is_some_and(|i| {
+        !i.claims.is_empty() || i.intercept.as_ref().is_some_and(|x| !x.caches.is_empty())
+    }) || crate::commands::dispatch::current_sandbox(key).is_some_and(|(info, props)| holds_host(&info, &props))
 }
 
 /// The holder rule: the instance declares `dispatcher` (children never count
@@ -583,6 +585,17 @@ mod tests {
         ));
         assert!(expects_host(&s, "old"));
         assert_eq!(live_instances(&["devsandbox-old".to_string()], &s, |k| expects_host(&s, k)), 1);
+    }
+
+    #[test]
+    fn an_instance_with_package_cache_hosts_holds_the_host() {
+        let intercept = |caches: &str| {
+            state(&format!(
+                "{STATE}\n[instance.old.intercept]\nport = 29000\nhosts = [\"registry.npmjs.org\"]\ncaches = {caches}\nbundle = \"/b\"\n"
+            ))
+        };
+        assert!(expects_host(&intercept("[\"registry.npmjs.org\"]"), "old"));
+        assert!(!expects_host(&intercept("[]"), "old"));
     }
 
     #[test]
