@@ -51,11 +51,15 @@ the token, GraphQL answers are pruned to them
 items ([broker](broker.md#rest-lists)), and any REST answer has the
 objects of other private repos nulled (a timeline's cross-referencing
 issue, a private fork's `head.repo`; [broker](broker.md#rest-answers)).
-A search goes with the token only when its query's `repo:` qualifiers
+A search goes with the token as sent when its query's `repo:` qualifiers
 name only an instance's repos and nothing widens them (`gh search
-issues --repo o/r`); any other REST search goes without it (public
-results, GitHub's anonymous rate limit, no code search) and a GraphQL
-one is refused. Other counts (`totalCount`, cursors) still count what
+issues --repo o/r`); another REST issue, repository or commit search
+goes with it made public-only (` is:public` appended, so `gh search
+issues --owner cli` finds public results only), a code search when
+every other repo it names is public; what can't be made so (`OR`, a
+visibility qualifier, a code search without `--repo` or with
+`--owner`) goes without it (public results, GitHub's anonymous rate
+limit, no code search), and a GraphQL search is refused unless scoped. Other counts (`totalCount`, cursors) still count what
 was pruned, and a secret gist is still read by its id. `gh auth token | devsandbox
 login <credential> --broad --method paste --yes` stores gh's own token
 the same way.

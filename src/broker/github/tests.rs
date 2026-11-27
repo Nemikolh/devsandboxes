@@ -29,6 +29,8 @@ pub(crate) struct Fake {
     pub pulls: BTreeMap<String, Option<u64>>,
     /// A repository's id → its parent's id and whether it's public.
     pub parents: BTreeMap<u64, Option<(u64, bool)>>,
+    /// What [`Lookup::visibility`] resolves; any other name is unresolved.
+    pub visible: BTreeMap<String, lists::Visible>,
     pub calls: RefCell<Vec<String>>,
     pub pins: RefCell<Vec<(String, u64)>>,
 }
@@ -79,6 +81,10 @@ impl Lookup for Fake {
     fn parent(&self, _: &Via<'_>, repo_id: u64) -> Option<Option<(u64, bool)>> {
         self.calls.borrow_mut().push(format!("parent {repo_id}"));
         self.parents.get(&repo_id).copied()
+    }
+    fn visibility(&self, _: &Via<'_>, repos: &[String]) -> BTreeMap<String, lists::Visible> {
+        self.calls.borrow_mut().push(format!("visibility {}", repos.join(",")));
+        repos.iter().filter_map(|r| self.visible.get(r).map(|v| (r.clone(), *v))).collect()
     }
 }
 

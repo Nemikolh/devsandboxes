@@ -120,14 +120,14 @@ pub trait Lookup {
         None
     }
     /// The id and visibility of `repos` (normalized `owner/name`), for a
-    /// `/search/issues` or received events answer ([`lists`]) or a
-    /// `repository_url` in any
-    /// REST answer ([`scrub`]); a repo left out is unresolved.
+    /// `/search/issues` or received events answer ([`lists`]), a
+    /// `repository_url` in any REST answer ([`scrub`]) or a code search's
+    /// `repo:` qualifiers ([`search::Search::Code`]); a repo left out is
+    /// unresolved.
     ///
-    /// The one lookup of names outside the fence, which [`Fence`] never
-    /// makes: the names come from GitHub's own answer, not the sandbox,
-    /// and what's read (an id and a visibility) only decides whether the
-    /// item is removed or the object nulled, never reaching the tool.
+    /// The one lookup of names outside the fence: what's read (an id and a
+    /// visibility) only decides whether the item is removed, the object
+    /// nulled or the search credentialed, never reaching the tool.
     fn visibility(&self, _via: &Via<'_>, _repos: &[String]) -> BTreeMap<String, lists::Visible> {
         BTreeMap::new()
     }
@@ -261,6 +261,13 @@ impl<'a> Fence<'a> {
         let id = self.pin_of(&entry)?.id;
         let (lookup, via) = self.lookup?;
         lookup.parent(&via, id)
+    }
+
+    /// [`Lookup::visibility`] with the fence's credential; `None` without a
+    /// lookup.
+    pub fn visibility(&self, repos: &[String]) -> Option<BTreeMap<String, lists::Visible>> {
+        let (lookup, via) = self.lookup?;
+        Some(lookup.visibility(&via, repos))
     }
 
     /// What a repository id outside the fence is called, for a refusal.

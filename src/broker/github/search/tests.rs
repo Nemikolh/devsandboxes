@@ -73,6 +73,52 @@ fn a_search_is_scoped_only_to_the_fences_repos_with_nothing_widening_it() {
 }
 
 #[test]
+fn a_search_outside_the_fence_is_made_public_only_or_goes_anonymous() {
+    let public = |q: &str| Search::Public { q: format!("{q} is:public") };
+    let code = |repos: &[&str]| Search::Code { repos: repos.iter().map(|r| r.to_string()).collect() };
+    let cases = [
+        // (q, any other search, a code search)
+        ("repo:o/r the", Search::Scoped, Search::Scoped),
+        ("repo:o/r is:private", Search::Scoped, Search::Scoped),
+        ("the", public("the"), Search::Anonymous),
+        ("org:x the", public("org:x the"), Search::Anonymous),
+        ("user:x owner:y enterprise:z", public("user:x owner:y enterprise:z"), Search::Anonymous),
+        ("repo:o/r org:x", public("repo:o/r org:x"), Search::Anonymous),
+        ("repo:x/y the", public("repo:x/y the"), code(&["x/y"])),
+        ("repo:X/Y repo:o/r repo:x/y", public("repo:X/Y repo:o/r repo:x/y"), code(&["x/y"])),
+        ("repo:x/y repo:a/b", public("repo:x/y repo:a/b"), code(&["a/b", "x/y"])),
+        ("repo:x/y org:x", public("repo:x/y org:x"), Search::Anonymous),
+        ("repo:x/y user:x", public("repo:x/y user:x"), Search::Anonymous),
+        ("is:public the", public("is:public the"), Search::Anonymous),
+        ("is:pr is:open the", public("is:pr is:open the"), Search::Anonymous),
+        ("\"is:private\" the", public("\"is:private\" the"), Search::Anonymous),
+        ("is:private the", Search::Anonymous, Search::Anonymous),
+        ("is:PRIVATE", Search::Anonymous, Search::Anonymous),
+        ("IS:internal", Search::Anonymous, Search::Anonymous),
+        ("is:\"private\"", Search::Anonymous, Search::Anonymous),
+        ("visibility:public", Search::Anonymous, Search::Anonymous),
+        ("Visibility:private", Search::Anonymous, Search::Anonymous),
+        ("repo:x/y is:private", Search::Anonymous, code(&["x/y"])),
+        ("-is:public the", Search::Anonymous, Search::Anonymous),
+        ("the -label:x", Search::Anonymous, Search::Anonymous),
+        ("a OR b", Search::Anonymous, Search::Anonymous),
+        ("repo:x/y OR x", Search::Anonymous, Search::Anonymous),
+        ("a not b", Search::Anonymous, Search::Anonymous),
+        ("(a)", Search::Anonymous, Search::Anonymous),
+        ("a\\ b", Search::Anonymous, Search::Anonymous),
+        ("a\tb", Search::Anonymous, Search::Anonymous),
+        ("\"a", Search::Anonymous, Search::Anonymous),
+        ("Repo:x/y", Search::Anonymous, Search::Anonymous),
+        ("repo:x", Search::Anonymous, Search::Anonymous),
+        ("repo:x/y.git", Search::Anonymous, Search::Anonymous),
+    ];
+    for (q, other, code_search) in cases {
+        assert_eq!(decide(false, q, &names()), other, "{q:?}");
+        assert_eq!(decide(true, q, &names()), code_search, "code: {q:?}");
+    }
+}
+
+#[test]
 fn tokens_keep_quoted_runs_whole() {
     let t = tokens("repo:\"o/r\"  \"a b\" k:v x").unwrap();
     assert_eq!(

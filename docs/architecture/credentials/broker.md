@@ -510,8 +510,10 @@ failing on one in neither table).
 
 A search's `total_count` and its `Link` header (`rel="last"`'s page,
 `rel="next"` at all) count every match, removed items included, so a
-search goes with the credential only when its `q` keeps it to the fence
-(`github::lists::List::is_search`; `github::search::scoped`). `q` is read
+search goes with the credential only when every match is the fence's or
+public: its `q` keeps it to the fence, or is made to keep it to public
+repositories (`github::lists::List::is_search`; `github::search::decide`).
+`q` is read
 once (`route::query_value`: `+` a space, `%XX` decoded once, the name in
 any case or percent-encoded); missing, given twice or as `q[…]`, or not
 UTF-8, the call is a `400`. Scoped means at least one `repo:` qualifier,
@@ -532,12 +534,37 @@ read otherwise:
   digits, `_` and `-`; a `;` anywhere in the target (GitHub might split
   the query on it).
 
-Quoted text is text. A scoped search takes the path above (injected,
-cut, scrubbed). Any other is `Action::Outside` (`Context::search`): sent
+Quoted text is text. A scoped search (`Search::Scoped`) takes the path
+above (injected, cut, scrubbed) as sent, on every search route. Past
+that, a search the tokenizer doesn't read, or holding `OR`, `AND`,
+`NOT`, a parenthesis, a negated qualifier, a `repo:` key in another case
+or a `repo:` value that isn't exactly an `owner/name`, goes stripped
+(`Search::Anonymous`); else, by route:
+
+- `/search/issues`, `/search/repositories`, `/search/commits`: sent with
+  the credential and ` is:public` appended to `q` (`Search::Public`; of
+  conflicting visibility qualifiers GitHub reads the last), `org:` and
+  `user:` allowed. The target is rewritten (`route::with_query_value`):
+  the `q` pair's value replaced by the new `q` percent-encoded
+  (`policy::percent_encode`, a space `%20`), every other pair as sent;
+  it's the `Injection::path` the call is sent to, cut and scrubbed as
+  any. Its log line's reason says `search made public-only` (the
+  pruned count after it). A `q` naming a visibility (`is:private`,
+  `is:internal`, `visibility:`, any case; `-is:` is negated, so already
+  stripped) goes stripped.
+- `/search/code` (no `is:public` qualifier there): with at least one
+  `repo:` and no `org:`, `user:`, `owner:`, `enterprise:`, the `repo:`s
+  that aren't entries are looked up (`Search::Code`;
+  `github::Fence::visibility`, one batched `github::Lookup::visibility`):
+  sent with the credential as is when every one resolves `PUBLIC` or to
+  a pinned id (`policy::code_public`), stripped when one is private,
+  internal or unresolved. Any other code search goes stripped.
+
+A stripped search is `Action::Outside` (`Context::search`): sent
 without the credential, so GitHub answers public results only, marked
 `devsandbox-fence: outside`, neither cut nor scrubbed; GitHub's `401` to
 it (code search needs a credential) is the broker's `403` saying the
-search isn't scoped, naming no repo to add.
+search is neither scoped nor made public-only, naming no repo to add.
 
 ### REST answers
 

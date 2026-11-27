@@ -1322,20 +1322,24 @@ fn a_fenced_rest_call_to_the_api_hands_serve_the_scrub() {
 }
 
 #[test]
-fn a_search_goes_with_the_credential_only_scoped_to_the_fence() {
+fn a_search_goes_with_the_credential_scoped_to_the_fence_or_public_only() {
     let src = gql_src(None);
     let state = fenced_state();
     let get = |path: &str| resolving(&state, &src, "GET", "api.github.com", path);
+    let outside = |o: &Outcome, what: &str| {
+        assert!(matches!(o.action, Action::Outside { private: false, .. }), "{what}: {:?}", o.action);
+        assert_eq!((o.context.search, o.context.outside.as_deref()), (true, None), "{what}");
+        assert_eq!(o.context.scope.as_deref(), Some("search.read"), "{what}");
+    };
     for route in ["/search/repositories", "/search/issues", "/search/code", "/search/commits"] {
         for q in ["repo:o/r+the", "repo%3Ao%2Fr%20the", "the+repo:O/R+is:private"] {
             let o = get(&format!("{route}?q={q}&per_page=1"));
-            assert!(injected(&o).repo_list.is_some() && injected(&o).scrub.is_some(), "{route}?q={q}");
+            let inj = injected(&o);
+            assert!(inj.repo_list.is_some() && inj.scrub.is_some(), "{route}?q={q}");
+            assert_eq!((inj.path.as_deref(), o.context.public_only), (None, false), "scoped, as sent: {route}?q={q}");
         }
-        for q in ["the", "repo:x/y+the", "repo:o/r+OR+is:private", "repo:o/r%20org:x", "repo:o/r+-repo:x/y", "repo:o/r;q=the"] {
-            let o = get(&format!("{route}?q={q}"));
-            assert!(matches!(o.action, Action::Outside { private: false, .. }), "{route}?q={q}: {:?}", o.action);
-            assert_eq!((o.context.search, o.context.outside.as_deref()), (true, None));
-            assert_eq!(o.context.scope.as_deref(), Some("search.read"));
+        for q in ["repo:o/r+OR+is:private", "repo:o/r+-repo:x/y", "repo:o/r;q=the", "is:private+the", "the+-is:public"] {
+            outside(&get(&format!("{route}?q={q}")), &format!("{route}?q={q}"));
         }
         for (query, why) in [
             ("q=repo:o/r&q=the", "a search with more than one `q` query parameter, under the repo fence"),
@@ -1345,6 +1349,45 @@ fn a_search_goes_with_the_credential_only_scoped_to_the_fence() {
             assert_eq!(refused(&get(&format!("{route}?{query}")), why).status, 400, "{route}?{query}");
         }
     }
+    for route in ["/search/repositories", "/search/issues", "/search/commits"] {
+        for (query, sent) in [
+            ("q=the", "q=the%20is%3Apublic"),
+            ("per_page=1&q=org%3Ax+the&sort=updated", "per_page=1&q=org%3Ax%20the%20is%3Apublic&sort=updated"),
+            ("Q=repo:x/y+a%26b&page=2", "Q=repo%3Ax%2Fy%20a%26b%20is%3Apublic&page=2"),
+        ] {
+            let o = get(&format!("{route}?{query}"));
+            let inj = injected(&o);
+            assert_eq!(inj.path.as_deref(), Some(format!("{route}?{sent}").as_str()), "{route}?{query}");
+            assert!(o.context.public_only && !o.context.search, "{route}?{query}");
+            assert!(inj.repo_list.is_some() && inj.scrub.is_some(), "{route}?{query}");
+        }
+    }
+    for q in ["the", "org:x+the", "repo:o/r+org:x"] {
+        outside(&get(&format!("/search/code?q={q}")), q);
+    }
+
+    // A code search naming other repos: each must resolve public or pinned.
+    let code = |visible: &[(&str, u64, bool)], q: &str| {
+        let mut src = gql_src(None);
+        for (name, id, public) in visible {
+            src.fake.visible.insert(name.to_string(), github::lists::Visible { id: *id, public: *public });
+        }
+        let o = resolving(&state, &src, "GET", "api.github.com", &format!("/search/code?q={q}"));
+        let asked = src.fake.calls.borrow().iter().filter(|c| c.starts_with("visibility ")).cloned().collect::<Vec<_>>();
+        (o, asked)
+    };
+    let (o, asked) = code(&[("x/y", 7, true)], "repo:x/y+repo:o/r+the");
+    assert_eq!((injected(&o).path.as_deref(), o.context.public_only), (None, false));
+    assert_eq!(asked, ["visibility x/y"], "the fence's own entry isn't asked");
+    let (o, _) = code(&[("x/y", 7, true), ("a/b", 42, false)], "repo:x/y+repo:a/b");
+    injected(&o);
+    let (o, _) = code(&[("x/y", 7, true), ("a/b", 8, false)], "repo:x/y+repo:a/b");
+    outside(&o, "a private one");
+    let (o, _) = code(&[("x/y", 7, true)], "repo:x/y+repo:a/b");
+    outside(&o, "an unresolved one");
+    let (o, _) = code(&[], "repo:x/y");
+    outside(&o, "a failed lookup");
+
     // Not a search: its `q` isn't read.
     injected(&get("/repos/o/r/issues?q=the"));
     assert!(injected(&get("/repos/o/r/issues")).repo_list.is_none());

@@ -150,9 +150,12 @@ no entry is pinned to, and every object it owns, is `null`, marked
 REST's repo-less lists (`/search/*`, `/notifications`, received events)
 are cut to the items of the fence's and public repositories, marked the
 same way ([broker](broker.md#rest-lists)). A search, whose counts and
-pages count removed items too, goes with the credential only when its
+pages count removed items too, goes with the credential as sent when its
 `repo:` qualifiers name only the fence's entries and nothing widens them;
-another REST search goes stripped, a GraphQL `search` is refused. Every JSON REST answer
+another REST issue, repository or commit search goes with it made
+public-only (` is:public` appended), unless it names a visibility; a
+code search goes with it when every other `repo:` it names is public;
+any other REST search goes stripped, a GraphQL `search` is refused. Every JSON REST answer
 there has the objects of other private or internal repositories it
 embeds (a cross-referencing issue, a private fork) `null`ed, marked the
 same way ([broker](broker.md#rest-answers)); a successful answer of
@@ -228,13 +231,13 @@ among its upstreams, the lookup with the call's credential
 - The visibility of every repository a `/search/issues` or
   `received_events` answer, or a `repository_url` in any REST answer, names,
   the fence's entries included, since a name alone may now be another
-  repository (`Lookup::visibility`, `lists::fetch_visibility`): one GraphQL
-  call per answer, `r0: repository(owner: "…", name: "…") { databaseId
-  visibility }` aliased per distinct repository, at most
-  `lists::MAX_BATCH` (100) per call. The one lookup of a name outside
-  the fence: the names come from GitHub's answer, not the sandbox, and
-  what comes back only decides whether an item is removed or an object
-  `null`ed, never
+  repository, and of a code search's `repo:`s that aren't entries
+  (`Fence::visibility`; `Lookup::visibility`, `lists::fetch_visibility`):
+  one GraphQL call per answer or search, `r0: repository(owner: "…",
+  name: "…") { databaseId visibility }` aliased per distinct repository,
+  at most `lists::MAX_BATCH` (100) per call. The one lookup of a name
+  outside the fence: what comes back only decides whether an item is
+  removed, an object `null`ed or a code search credentialed, never
   reaching the tool. Only names `normalize` reads reach the document; a
   `null` repository is missing, no `data` failed.
 

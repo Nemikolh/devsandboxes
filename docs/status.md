@@ -424,20 +424,28 @@ is frozen: no new work on it.
   `credentials::tokens`
 - The read fence leaves metadata: `totalCount`, contribution counts,
   `pageInfo` cursors and rate-limit costs count what it pruned (search
-  counts only ever count the fence's repos: an unscoped search goes
-  without the credential; a REST search's page is still shorter than its
+  counts only ever count the fence's and public repos: any other search
+  goes without the credential; a REST search's page is still shorter than its
   `total_count` when an entry's pin didn't resolve), and a private repo
   outside the fence shows as `null` where
   GitHub would say it doesn't exist; a pruned object is `null` even in a
   non-null field.
   → [broker](architecture/credentials/broker.md#graphql); `broker::github::prune`, `broker::github::lists`
-- A search not scoped to the fence (`repo:` qualifiers naming only its
-  repos, nothing widening them) goes anonymous under a fenced github
-  claim: public results only, GitHub's 10-a-minute anonymous search
-  limit, and code search refused (GitHub requires auth for it); a GraphQL
-  `search` must be scoped, else it's refused. The scope check refuses
-  anything GitHub might tokenize differently (other whitespace, `\`,
-  stray quotes, `Repo:`), so such a query goes anonymous too. A
+- Under a fenced github claim a REST search scoped to the fence (`repo:`
+  qualifiers naming only its repos, nothing widening them) goes with the
+  credential; another issue, repository or commit search goes with it
+  public-only (` is:public` appended), and a code search only when its
+  other `repo:`s are public. The rest goes anonymous: a `q` naming a
+  visibility, holding `OR`/`AND`/`NOT`, parentheses or a negated
+  qualifier (`-label:x` too), anything GitHub might tokenize differently
+  (other whitespace, `\`, stray quotes, `Repo:`), and a code search
+  without `repo:` or with `org:`/`user:`: public results only, GitHub's
+  10-a-minute anonymous search limit, code search refused (GitHub
+  requires auth for it). A public-only search with a `repo:` naming
+  a private repo outside the fence likely still answers whether the
+  credential sees it (GitHub's `422` for a repo it can't; unverified).
+  A GraphQL `search` must be
+  scoped, else it's refused. A
   `query:` filter on one object's connection (`ProjectV2.items`,
   `Team.repositories`) isn't a search and its `totalCount` still counts
   what was pruned.

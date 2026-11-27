@@ -230,6 +230,24 @@ pub fn query_value(target: &str, name: &str) -> Result<String, String> {
     }
 }
 
+/// `target` with the value of its `name` parameter, the one
+/// [`query_value`] read, replaced by `encoded`; every other pair kept as
+/// sent.
+pub fn with_query_value(target: &str, name: &str, encoded: &str) -> String {
+    let Some((p, query)) = target.split_once('?') else { return target.to_string() };
+    let pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let k = pair.split_once('=').map_or(pair, |(k, _)| k);
+            match percent_decoded(&k.replace('+', " ")).eq_ignore_ascii_case(name.as_bytes()) {
+                true => format!("{k}={encoded}"),
+                false => pair.to_string(),
+            }
+        })
+        .collect();
+    format!("{p}?{}", pairs.join("&"))
+}
+
 /// `%XX` decoded once; a `%` without two hex digits stays as is.
 fn percent_decoded(s: &str) -> Vec<u8> {
     let b = s.as_bytes();

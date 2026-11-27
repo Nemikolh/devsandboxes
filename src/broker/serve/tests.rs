@@ -1565,8 +1565,15 @@ fn a_repo_less_list_reaches_the_tool_cut_to_the_fence() {
 }
 
 #[test]
-fn a_search_not_scoped_to_the_fence_goes_without_the_credential() {
+fn a_search_outside_the_fence_goes_public_only_or_without_the_credential() {
     let (port, seen) = upstream_server(|head, body| match path(head) {
+        "/graphql" if String::from_utf8_lossy(body).contains("visibility") => {
+            let vis = match String::from_utf8_lossy(body).contains(r#"name:\"pub\""#) {
+                true => r#"{"data":{"r0":{"databaseId":9,"visibility":"PUBLIC"}}}"#,
+                false => r#"{"data":{"r0":{"databaseId":8,"visibility":"PRIVATE"}}}"#,
+            };
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{vis}", vis.len()).into_bytes()
+        }
         p if p.starts_with("/search/code?q=needs+auth") => UNAUTHORIZED.to_vec(),
         p if p.starts_with("/search/") => {
             let auth = head.lines().find_map(|l| l.strip_prefix("Authorization: ")).unwrap_or("-");
@@ -1585,23 +1592,39 @@ fn a_search_not_scoped_to_the_fence_goes_without_the_credential() {
     assert_eq!(a.header("X-Echo"), Some("-"), "{a:?}");
     let a = c.call("GET", "/search/issues?q=repo:o/r+the", &auth, b"");
     assert_eq!((a.status, a.header(FENCE_HEADER)), (200, None), "{a:?}");
+    let a = c.call("GET", "/search/issues?per_page=5&q=org:x+the&sort=updated", &auth, b"");
+    assert_eq!((a.status, a.header(FENCE_HEADER)), (200, None), "{a:?}");
+    let a = c.call("GET", "/search/code?q=repo:x/pub+the", &auth, b"");
+    assert_eq!((a.status, a.header(FENCE_HEADER)), (200, None), "{a:?}");
+    let a = c.call("GET", "/search/issues?q=is:private+the", &auth, b"");
+    assert_eq!((a.status, a.header(FENCE_HEADER)), (200, Some("outside")), "{a:?}");
     let tool = tool_calls(&seen);
-    let [(out, _), (scoped, _)] = &tool[..] else { panic!("{tool:?}") };
-    assert!(!out.to_ascii_lowercase().contains("authorization"), "{out}");
+    let [(private_code, _), (scoped, _), (public, _), (public_code, _), (private_issues, _)] = &tool[..] else {
+        panic!("{tool:?}")
+    };
+    for out in [private_code, private_issues] {
+        assert!(!out.to_ascii_lowercase().contains("authorization"), "{out}");
+    }
     assert!(scoped.starts_with("GET /search/issues?q=repo:o/r+the "), "{scoped}");
-    assert!(scoped.contains(&format!("\r\nAuthorization: token {TOKEN}\r\n")), "a scoped one goes with it: {scoped}");
+    assert!(public.starts_with("GET /search/issues?per_page=5&q=org%3Ax%20the%20is%3Apublic&sort=updated "), "{public}");
+    assert!(public_code.starts_with("GET /search/code?q=repo:x/pub+the "), "{public_code}");
+    for with in [scoped, public, public_code] {
+        assert!(with.contains(&format!("\r\nAuthorization: token {TOKEN}\r\n")), "goes with it: {with}");
+    }
 
     let a = c.call("GET", "/search/code?q=needs+auth", &auth, b"");
     assert_eq!(a.status, 403, "{a:?}");
     let why = a.json()["message"].as_str().unwrap().to_string();
-    assert!(why.contains("a search not scoped to the instance's repo fence (`repo:` qualifiers naming only its repos) goes without a credential, and `api.github.com` answered 401 to it"), "{why}");
+    assert!(why.contains("a search neither scoped to the instance's repo fence (`repo:` qualifiers naming only its repos) nor made public-only goes without a credential, and `api.github.com` answered 401 to it"), "{why}");
     assert!(!why.contains("access.github.repos"), "{why}");
     let a = c.call("GET", "/search/code?q=a&q=b", &auth, b"");
     assert_eq!(a.status, 400, "{a:?}");
-    assert_eq!(tool_calls(&seen).len(), 3);
-    let log = rig.log(4);
+    assert_eq!(tool_calls(&seen).len(), 6);
+    let log = rig.log(7);
     let verdicts: Vec<_> = log.iter().map(|l| l["verdict"].as_str().unwrap()).collect();
-    assert_eq!(verdicts, ["outside", "allow", "refused", "refused"]);
+    assert_eq!(verdicts, ["outside", "allow", "allow", "allow", "outside", "refused", "refused"]);
+    assert_eq!(log[2]["reason"], PUBLIC_ONLY, "{log:?}");
+    assert!(log[3]["reason"].is_null(), "{log:?}");
 }
 
 #[test]

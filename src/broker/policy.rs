@@ -53,9 +53,11 @@
 //!    is repo-less: refused to any upstream but `api.github.com` when the
 //!    claim has it (route matching ignores the host), a list route's
 //!    answer there cut to the fence
-//!    ([`Injection::repo_list`]), a search there whose `q` isn't scoped to
-//!    the fence ([`github::search::scoped`]) stripped, one without a
-//!    single `q` refused; every REST answer there is scrubbed of
+//!    ([`Injection::repo_list`]), a search there as
+//!    [`github::search::decide`] takes it: scoped as sent, else sent with
+//!    its `q` made public-only ([`Injection::path`]), a code search only
+//!    when its other `repo:`s resolve public ([`code_public`]), the rest
+//!    stripped; one without a single `q` refused; every REST answer there is scrubbed of
 //!    other repositories' objects ([`Injection::scrub`]);
 //! 10. the org fence, for a claim with `orgs` ([`check_org`]): a route
 //!     holding `orgs.var` names an org of the credential's `orgs`,
@@ -199,9 +201,13 @@ pub struct Context {
     pub shape: Option<Shape>,
     /// The `owner/repo` of an [`Action::Outside`] call.
     pub outside: Option<String>,
-    /// An [`Action::Outside`] call's: a search not scoped to the repo fence
-    /// ([`github::search::scoped`]), `outside` naming no repo.
+    /// An [`Action::Outside`] call's: a search the repo fence can't take
+    /// with the credential ([`github::search::decide`]), `outside` naming
+    /// no repo.
     pub search: bool,
+    /// An [`Action::Inject`] search's: sent public-only
+    /// ([`github::search::Search::Public`]).
+    pub public_only: bool,
 }
 
 #[derive(Debug)]
@@ -245,7 +251,8 @@ pub struct Injection {
     pub expires_at: Option<u64>,
     /// The path to send instead of the tool's: the repo it named renamed to
     /// the current name of the repository that name was pinned to, so a
-    /// later owner of the old name never gets the credential.
+    /// later owner of the old name never gets the credential; a search's
+    /// `q` made public-only.
     pub path: Option<String>,
     /// An `orgs.lists` route's: its answer keeps only the fence's orgs.
     pub orgs: Option<OrgList>,
@@ -570,8 +577,23 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                     if upstream == github::API && list.is_some_and(github::lists::List::is_search) {
                         let q = route::query_value(path, "q")
                             .map_err(|why| Refusal::new(400, "refused", format!("a search with {why}, under the repo fence")))?;
+                        let code = route_path == Some("/search/code");
                         // GitHub may split the query on a `;` too.
-                        if path.contains(';') || !github::search::scoped(&q, fence.names()) {
+                        let search = match path.contains(';') {
+                            true => github::search::Search::Anonymous,
+                            false => github::search::decide(code, &q, fence.names()),
+                        };
+                        let credentialed = match search {
+                            github::search::Search::Scoped => true,
+                            github::search::Search::Public { q } => {
+                                cx.public_only = true;
+                                renamed = Some(route::with_query_value(path, "q", &percent_encode(&q)));
+                                true
+                            }
+                            github::search::Search::Code { repos } => code_public(&mut fence, &repos),
+                            github::search::Search::Anonymous => false,
+                        };
+                        if !credentialed {
                             cx.search = true;
                             return Ok(Action::Outside { slot: slot.clone(), private: up.private });
                         }
@@ -738,6 +760,14 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         repo_list,
         scrub,
     })))
+}
+
+/// Every one of `repos` resolves public or to a pinned id; a failed lookup
+/// is neither.
+fn code_public(fence: &mut github::Fence<'_>, repos: &[String]) -> bool {
+    let Some(seen) = fence.visibility(repos) else { return false };
+    let ids = fence.pinned_ids();
+    repos.iter().all(|r| seen.get(r).is_some_and(|v| v.public || ids.contains(&v.id)))
 }
 
 /// A presence target of a call, before the home resolves it.

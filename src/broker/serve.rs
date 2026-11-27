@@ -95,6 +95,9 @@ pub const MAX_REPLAY: u64 = 1024 * 1024;
 /// one the read fence pruned (`pruned`); an upstream's own is dropped.
 const FENCE_HEADER: &str = "devsandbox-fence";
 
+/// The `access.log` reason of a search sent public-only.
+const PUBLIC_ONLY: &str = "search made public-only (`is:public` appended)";
+
 /// What a `503` for an unreachable token endpoint asks the tool to wait.
 const RETRY_AFTER: u16 = 30;
 
@@ -631,6 +634,9 @@ impl Service {
                     Ok(fresh) => {
                         line.verdict = "allow".into();
                         line.refreshed = fresh.refreshed;
+                        if cx.public_only {
+                            line.reason = Some(PUBLIC_ONLY.into());
+                        }
                         let via = Via::Inject(&inj, fresh, introspection.as_ref());
                         self.forward(&head, header, via, &cx, pre, conn, &mut line)
                     }
@@ -769,8 +775,8 @@ impl Service {
             let kind = cx.kind.as_deref().unwrap_or_default();
             let why = match cx.search {
                 true => Refusal::refused(format!(
-                    "a search not scoped to the instance's repo fence (`repo:` qualifiers naming only its repos) goes \
-                     without a credential, and `{upstream_host}` answered 401 to it"
+                    "a search neither scoped to the instance's repo fence (`repo:` qualifiers naming only its repos) \
+                     nor made public-only goes without a credential, and `{upstream_host}` answered 401 to it"
                 )),
                 false => Refusal::refused(format!(
                     "`{repo}` is outside the instance's repo fence, and `{upstream_host}` answered 401 to the call \
@@ -1859,7 +1865,11 @@ impl Respond<'_> {
                 }
                 if !pruned_by.is_empty() {
                     headers.push(Header { name: FENCE_HEADER.into(), value: b"pruned".to_vec() });
-                    line.reason = Some(format!("pruned {} outside the repo fence", pruned_by.join(" and ")));
+                    let pruned = format!("pruned {} outside the repo fence", pruned_by.join(" and "));
+                    line.reason = Some(match line.reason.take() {
+                        Some(r) => format!("{r}; {pruned}"),
+                        None => pruned,
+                    });
                 }
                 let out = match self.fields {
                     Some(fields) => rewrite::json_fields(&out, fields, self.listeners).unwrap_or(out),
