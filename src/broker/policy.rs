@@ -40,16 +40,17 @@
 //!    ([`Injection::read_fence`]) and its entries, which every `search`
 //!    must be scoped to ([`Injection::fence_names`]);
 //! 9. the repo fence, for a fenced claim ([`Pinned::fenced`]): a route
-//!    whose `fence` names an input but `{repo}` and a `/repositories/{id}`
-//!    route's `{id}` (a body field) can't be placed yet and is refused; a
-//!    `{repo}` or repository id outside the instance's fence
+//!    whose `fence` names an input (a body field) but `{repo}`, a
+//!    `/repositories/{id}` route's `{id}` and a fork's `organization` can't
+//!    be placed yet and is refused; a `{repo}` or repository id outside the instance's fence
 //!    ([`fence_for`], resolved to ids by [`github::Fence`]) goes upstream
 //!    with the phantom stripped ([`Action::Outside`]), or is refused naming
 //!    `access.<kind>.repos` for a write ([`route::is_write`]; an LFS batch
 //!    by its body's `operation`, [`Call::lfs`]); a `{repo}` naming an
 //!    entry's old name is sent to its current one; an in-fence pull
 //!    request's creation has its body's `head` and `head_repo` checked
-//!    ([`check_pull_body`]); a route without either
+//!    ([`check_pull_body`]), and an in-fence fork's body's `organization`
+//!    must be absent or `null` ([`check_fork_body`]); a route without either
 //!    is repo-less: refused to any upstream but `api.github.com` when the
 //!    claim has it (route matching ignores the host), a list route's
 //!    answer there cut to the fence
@@ -94,7 +95,8 @@
 //!
 //! Not here yet: token and registration endpoints a claim marks (no claim
 //! field for them), REST body inputs a claim's `fence` names (only a pull
-//! request creation's `head` and `head_repo` are placed, by this module),
+//! request creation's `head` and `head_repo` and a fork's `organization`
+//! are placed, by this module),
 //! `presence` `ref` entries (git pushes).
 
 use anyhow::Result;
@@ -159,8 +161,9 @@ pub struct Call<'a> {
     /// A GraphQL request's operation, read from its body before policy
     /// ([`graphql::parse`]) when the claim has GraphQL routes.
     pub graphql: Option<&'a graphql::Operation>,
-    /// A presence route's or a pull request creation's JSON body, read
-    /// before policy when [`presence::reads_body`] or [`reads_pull_head`].
+    /// A presence route's, a pull request creation's or a fork's JSON body,
+    /// read before policy when [`presence::reads_body`] or
+    /// [`reads_placed_body`]; an empty fork body reads as `{}`.
     pub body: Option<&'a serde_json::Value>,
 }
 
@@ -512,8 +515,8 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         if call.body.is_none() && presence::reads_body(&approved, &head.method, path) {
             return Err(internal("a presence call reached policy with its body unread"));
         }
-        if call.body.is_none() && reads_pull_head(&approved, &head.method, path) {
-            return Err(internal("a pull request's creation reached policy with its body unread"));
+        if call.body.is_none() && reads_placed_body(&approved, &head.method, path) {
+            return Err(internal("a pull request's or fork's creation reached policy with its body unread"));
         }
         let matched = route::scope_of(&approved, &head.method, path).map_err(|why| Refusal::new(400, "refused", why))?;
         cx.scope = Some(matched.scoped.name().to_string());
@@ -559,7 +562,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                 cx.outside = Some(repo);
                 Ok(Action::Outside { slot: slot.clone(), private: up.private })
             };
-            match attribute(&approved, &matched, path) {
+            match attribute(&approved, &matched, path, creates_fork(&approved, &head.method, path)) {
                 Placed::Unplaced(inputs) => {
                     return Err(Refusal::refused(format!(
                         "`{call_route}` names its repo by {inputs}, which the broker can't resolve yet"
@@ -606,9 +609,12 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                 }
                 Placed::Repo(named) => match fence.place_name(&named) {
                     Place::In { current } => {
-                        if let Some(body) = call.body.filter(|_| reads_pull_head(&approved, &head.method, path)) {
+                        if let Some(body) = call.body.filter(|_| creates_pull(&approved, &head.method, path)) {
                             let base = [Some(named.as_str()), current.as_deref()];
                             check_pull_body(body, &base.into_iter().flatten().collect::<Vec<_>>(), &mut fence, kind)?;
+                        }
+                        if let Some(body) = call.body.filter(|_| creates_fork(&approved, &head.method, path)) {
+                            check_fork_body(body, &call_route)?;
                         }
                         if merges_upstream(&head.method, path) {
                             check_parent(&mut fence, &named, kind)?;
@@ -1031,7 +1037,9 @@ enum Placed {
 /// A route naming its repository by id.
 const REPOSITORY_ID: &str = "/repositories/{id}";
 
-fn attribute(claim: &Pinned, matched: &route::Matched, path: &str) -> Placed {
+/// `fork`: the call is [`creates_fork`], whose `organization` input
+/// [`check_fork_body`] places.
+fn attribute(claim: &Pinned, matched: &route::Matched, path: &str, fork: bool) -> Placed {
     let inputs: Vec<&String> = matched.route.as_ref().and_then(|r| claim.fence.get(r)).into_iter().flatten().collect();
     let by_id = match &matched.route {
         Some(claim::Route::Http { path: rp, .. }) => {
@@ -1042,7 +1050,7 @@ fn attribute(claim: &Pinned, matched: &route::Matched, path: &str) -> Placed {
     };
     let unplaced: Vec<String> = inputs
         .iter()
-        .filter(|i| **i != route::REPO && !(by_id && **i == "{id}"))
+        .filter(|i| **i != route::REPO && !(by_id && **i == "{id}") && !(fork && **i == FORK_ORG))
         .map(|i| format!("`{i}`"))
         .collect();
     if !unplaced.is_empty() {
@@ -1131,12 +1139,43 @@ fn check_pull_head(fence: &mut github::Fence<'_>, node_id: &str, field: &str, ki
     }
 }
 
-/// Whether `serve` reads the body before policy for a pull request's head
-/// ([`check_pull_body`]): a fenced claim serving [`github::API`] creating
-/// one. A pull request's edit can't change its head.
-pub fn reads_pull_head(claim: &Pinned, method: &str, path: &str) -> bool {
+/// Whether `serve` reads the body before policy to place it: a fenced
+/// claim serving [`github::API`] creating a pull request (its head,
+/// [`check_pull_body`]) or a fork (its organization, [`check_fork_body`]).
+pub fn reads_placed_body(claim: &Pinned, method: &str, path: &str) -> bool {
+    creates_pull(claim, method, path) || creates_fork(claim, method, path)
+}
+
+/// A pull request's edit can't change its head, so only its creation is read.
+fn creates_pull(claim: &Pinned, method: &str, path: &str) -> bool {
     let create = claim::Route::Http { method: claim::Method::Post, path: CREATE_PULL.into() };
     claim.fenced() && serves_api(claim) && route::is(&create, method, path)
+}
+
+const CREATE_FORK: &str = "/repos/{repo}/forks";
+const FORK_ORG: &str = "organization";
+
+pub fn creates_fork(claim: &Pinned, method: &str, path: &str) -> bool {
+    let fork = claim::Route::Http { method: claim::Method::Post, path: CREATE_FORK.into() };
+    claim.fenced() && serves_api(claim) && route::is(&fork, method, path)
+}
+
+/// A fork into an organization creates a repository there, a write outside
+/// the fence, so the body's `organization` must be absent or `null`. One
+/// into the caller's own account only copies the in-fence `{repo}`; writes
+/// to the copy are refused as outside the fence.
+fn check_fork_body(body: &serde_json::Value, call_route: &str) -> Result<(), Refusal> {
+    let serde_json::Value::Object(o) = body else {
+        return Err(Refusal::new(400, "refused", "a fork's body that isn't a JSON object"));
+    };
+    match o.get(FORK_ORG) {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::String(org)) => Err(Refusal::refused(format!(
+            "`{call_route}` forks into the organization `{org}`, which lands outside the instance's repo fence: only a fork \
+             into the credential's own account (no `{FORK_ORG}`) goes"
+        ))),
+        Some(_) => Err(Refusal::new(400, "refused", format!("a fork's `{FORK_ORG}` that isn't a string"))),
+    }
 }
 
 /// A pull request's `head` ([`check_head`]) and `head_repo`, which must be

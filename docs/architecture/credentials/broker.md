@@ -80,8 +80,9 @@ LFS transfers, not calls: `Service::lfs_request` serves them
    request's to a claim with GraphQL routes (`graphql_body`,
    [GraphQL](#graphql)), a presence route's that names its target in
    its body (`presence_body`, [Presence](#presence)) and a fenced
-   claim's pull request creation (`policy::reads_pull_head`, read the
-   same way: [The repo fence](#the-repo-fence)), then `policy::decide`.
+   claim's pull request or fork creation (`policy::reads_placed_body`,
+   read the same way: [The repo fence](#the-repo-fence)), then
+   `policy::decide`.
 4. A refusal is answered; an uninjected, injected or outside call is
    forwarded (below); one `access.log` line either way.
 
@@ -224,9 +225,9 @@ A claim whose `fence` names any route is fenced (`Pinned::fenced`).
 `route::scope_of` returns the matched route and what its `{repo}` took;
 `attribute` places it:
 
-- the route's `fence` entry names an input other than `{repo}` and a
-  `/repositories/{id}` route's `{id}` (a body field): it can't be placed
-  yet and is refused;
+- the route's `fence` entry names an input (a body field) other than
+  `{repo}`, a `/repositories/{id}` route's `{id}` and a fork's
+  `organization`: it can't be placed yet and is refused;
 - a `/repositories/{id}` route whose `fence` names `{id}`: the id (ASCII
   digits, else a `400`) is checked against the fence's pins;
 - it took a repo and the route has a `{basehead}` (`compare`) holding a
@@ -234,7 +235,7 @@ A claim whose `fence` names any route is fenced (`Pinned::fenced`).
   reads too, as GitHub compares against the fork `USER:branch` names
   and the fence can't place it;
 - it took a repo in the fence and is `POST /repos/{repo}/pulls` on a
-  claim serving `api.github.com` (`policy::reads_pull_head`): its body,
+  claim serving `api.github.com` (`policy::reads_placed_body`): its body,
   read before policy as a presence route's is (`serve::presence_body`),
   must be a JSON object, its `head` and `head_repo` strings when present
   (else a `400`; `policy::check_pull_body`). A `head` `X:branch` names a
@@ -247,6 +248,15 @@ A claim whose `fence` names any route is fenced (`Pinned::fenced`).
   in the fence as a `{repo}` is (`Fence::place_name`), else refused
   naming `access.<kind>.repos`. A pull request's edit can't change its
   head, so `PATCH …/pulls/{number}` is placed by `{repo}` alone;
+- it is `POST /repos/{repo}/forks` on a claim serving `api.github.com`
+  (`policy::creates_fork`): its body is read the same way (an empty one
+  reads as `{}`, forwarded empty), and the route placed by `{repo}`. In
+  the fence, the body must be a JSON object (else a `400`) whose
+  `organization` is absent or `null` (`policy::check_fork_body`): a fork
+  into an organization creates a repository there, so it's refused
+  (`403`; not a string: `400`), while one into the credential's own
+  account only copies `{repo}`, and later writes to the copy are refused
+  as outside the fence. Outside it, refused as any write;
 - it took a repo in the fence and is `POST /repos/{repo}/merge-upstream`
   (`policy::merges_upstream`): GitHub merges a branch of the fork's
   parent into the fork, whose routes then read the parent's content, so

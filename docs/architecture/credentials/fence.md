@@ -140,7 +140,10 @@ naming another fork of the network (`USER:branch`, REST's
 as its answer would carry the fork through an in-fence repo; so is a
 pull request whose head names a fork of an owner that owns neither the
 repo nor a fence entry (REST's `head` or GraphQL's `headRefName`
-`X:branch`), or whose `head_repo` is outside the fence. A GraphQL
+`X:branch`), or whose `head_repo` is outside the fence, and a fork of an
+in-fence repo into an organization (its body's `organization`), as it
+creates a repository there; a fork into the credential's own account
+goes, and writes to it are refused as outside the fence. A GraphQL
 call or a repo-less route goes to `api.github.com` only (to the claim's
 other hosts it's refused). There a GraphQL call goes with the credential
 and its answer is

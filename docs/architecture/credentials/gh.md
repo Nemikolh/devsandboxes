@@ -129,7 +129,10 @@ takes its `git.push` scope only.
 an object in one (`input.repositoryId`, `input.pullRequestId`,
 `input.labelIds[]`, `input.agentAssignment.targetRepositoryId`, …);
 `GET /repositories/{id}` its `{id}`; `POST /repos/{repo}/forks` its body's
-`organization` (refused until REST body inputs are placed). Inputs naming
+`organization`, which must be absent or `null` (gh sends `{}` for `gh repo
+fork`): a fork into the credential's own account goes as a `git.push`
+write on `{repo}`, one into an organization is refused
+(`policy::check_fork_body` in `src/broker/policy.rs`). Inputs naming
 an actor (`assigneeIds`, `userIds`, `teamIds`, `botIds`, `actorIds`) or
 an owner's issue metadata (`issueTypeId`, `statusId`, issue field ids)
 aren't fenced: no repository holds them (`NOT_IN_A_REPO` in

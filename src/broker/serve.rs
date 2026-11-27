@@ -502,9 +502,10 @@ impl Service {
             }
         } else if own
             .as_ref()
-            .is_some_and(|c| presence::reads_body(c, &head.method, path) || policy::reads_pull_head(c, &head.method, path))
+            .is_some_and(|c| presence::reads_body(c, &head.method, path) || policy::reads_placed_body(c, &head.method, path))
         {
-            match presence_body(&head, conn)? {
+            let empty_is_object = own.as_ref().is_some_and(|c| policy::creates_fork(c, &head.method, path));
+            match presence_body(&head, conn, empty_is_object)? {
                 Ok(read) => json = Some(read),
                 Err((r, close)) => {
                     self.refuse(conn.get_mut(), &r, shape.as_ref(), close, &mut line)?;
@@ -1479,11 +1480,13 @@ fn graphql_body(head: &RequestHead, conn: &mut Conn, mark: bool) -> io::Result<G
 type PresenceBody = Result<(Vec<u8>, serde_json::Value), (Refusal, bool)>;
 
 /// A presence route's body (it names the target, or a release's `draft`)
-/// or a pull request creation's (its head, [`policy::reads_pull_head`]),
-/// read whole before policy, after the `100 Continue` it asked for: within
-/// [`presence::MAX_BODY`], unencoded, strict JSON. Past the bound it's
-/// refused, never passed unread.
-fn presence_body(head: &RequestHead, conn: &mut Conn) -> io::Result<PresenceBody> {
+/// or one policy places (a pull request's head or a fork's organization,
+/// [`policy::reads_placed_body`]), read whole before policy, after the
+/// `100 Continue` it asked for: within [`presence::MAX_BODY`], unencoded,
+/// strict JSON. Past the bound it's refused, never passed unread.
+/// `empty_is_object`: an empty body reads as `{}` (GitHub takes a fork
+/// without one), still forwarded empty.
+fn presence_body(head: &RequestHead, conn: &mut Conn, empty_is_object: bool) -> io::Result<PresenceBody> {
     let too_large = || {
         Refusal::new(413, "refused", format!("a body over {} bytes to a route whose body the broker reads", presence::MAX_BODY))
     };
@@ -1508,6 +1511,9 @@ fn presence_body(head: &RequestHead, conn: &mut Conn) -> io::Result<PresenceBody
     }
     if body.len() as u64 > presence::MAX_BODY {
         return Ok(Err((too_large(), true)));
+    }
+    if empty_is_object && body.is_empty() {
+        return Ok(Ok((body, serde_json::Value::Object(Default::default()))));
     }
     match graphql::strict_json(&body) {
         Ok(v) => Ok(Ok((body, v))),

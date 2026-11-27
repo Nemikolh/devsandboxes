@@ -695,6 +695,32 @@ fn repo_less_and_unplaced_routes() {
 }
 
 #[test]
+fn a_fork_goes_only_into_the_credentials_own_account() {
+    let src = gql_src(None);
+    let fork = |path: &str, body: Option<serde_json::Value>| rest(&src, "POST", path, body);
+    for body in [
+        serde_json::json!({}),
+        serde_json::json!({ "organization": null }),
+        serde_json::json!({ "name": "x", "default_branch_only": true }),
+    ] {
+        let o = fork("/repos/o/r/forks", Some(body.clone()));
+        injected(&o);
+        assert_eq!((o.context.scope.as_deref(), o.context.outside.as_deref()), (Some("git.push"), None), "{body}");
+    }
+    let r = refused(&fork("/repos/o/r/forks", Some(serde_json::json!({ "organization": "acme" }))), "forks into the organization `acme`");
+    assert_eq!(r.status, 403);
+    for (bad, why) in [
+        (serde_json::json!([]), "a fork's body that isn't a JSON object"),
+        (serde_json::json!({ "organization": 7 }), "a fork's `organization` that isn't a string"),
+    ] {
+        assert_eq!(refused(&fork("/repos/o/r/forks", Some(bad)), why).status, 400, "{why}");
+    }
+    assert_eq!(refused(&fork("/repos/o/r/forks", None), "its body unread").status, 500);
+    let r = refused(&fork("/repos/x/y/forks", Some(serde_json::json!({}))), "`x/y` is outside the instance's repo fence: no credential writes to it");
+    assert_eq!(r.todo.as_deref(), Some("add `x/y` to `access.github.repos` in the sandbox's config"));
+}
+
+#[test]
 fn a_compare_against_another_fork_is_refused() {
     let token = format!("Authorization: token {GH}\r\n");
     for basehead in ["main...alice:main", "main...alice:repo:main", "a..b%3Ac", "alice%3amain...main"] {
@@ -1435,7 +1461,7 @@ fn every_repo_less_get_is_a_list_or_holds_no_repo_data() {
             .collect();
         let path = path.join("/");
         let matched = route::scope_of(&c, "GET", &path).unwrap();
-        if !matches!(attribute(&c, &matched, &path), Placed::RepoLess) {
+        if !matches!(attribute(&c, &matched, &path, false), Placed::RepoLess) {
             continue;
         }
         let name = r.to_string();
