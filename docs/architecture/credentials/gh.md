@@ -91,7 +91,10 @@ owner's fork only when that owner owns the repo or a fence entry:
 `POST /repos/{repo}/pulls`'s `head` (`alice:branch`) and
 `createPullRequest`'s `headRefName`, and REST's `head_repo` must be a
 fence entry. `updatePullRequest` and `PATCH …/pulls/{number}` take no
-head.
+head. `updatePullRequestBranch` pushes to the pull request's head, so
+its head repository must be a fence entry too, and a pull request whose
+head fork is deleted is refused; REST's `PUT …/pulls/{number}/update-branch`
+is in no scope.
 
 Repo settings (`PATCH /repos/{repo}`, topics, archive, delete,
 autolinks) take the `administration` permission, which no scope maps

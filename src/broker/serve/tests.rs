@@ -1289,6 +1289,41 @@ fn graphql_goes_upstream_marked_once_decided() {
     );
 }
 
+/// GitHub with pull request `PR_1` on `o/r` (id 42), its head on the fork
+/// `x/y` (id 7).
+fn fork_head(head: &str, body: &[u8]) -> Vec<u8> {
+    let answer =
+        |s: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{s}", s.len()).into_bytes();
+    let broker = head.contains("User-Agent: devsandbox-broker");
+    match head.split(' ').nth(1).unwrap() {
+        "/repos/o/r" if broker => answer(r#"{"id":42,"node_id":"R_42","full_name":"o/r"}"#),
+        "/repositories/7" if broker => answer(r#"{"id":7,"node_id":"R_7","full_name":"x/y"}"#),
+        "/graphql" if broker && String::from_utf8_lossy(body).contains("headRepository") => {
+            answer(r#"{"data":{"node":{"__typename":"PullRequest","headRepository":{"databaseId":7}}}}"#)
+        }
+        "/graphql" if broker => answer(
+            r#"{"data":{"node":{"__typename":"PullRequest","repository":{"databaseId":42,"id":"R_42","nameWithOwner":"o/r"}}}}"#,
+        ),
+        _ => echo(head, body),
+    }
+}
+
+#[test]
+fn a_branch_update_of_a_pull_request_whose_head_is_outside_is_refused() {
+    let (port, seen) = upstream_server(fork_head);
+    let rig = Rig::fenced("update-branch", port);
+    let mut ca = MemberCa::load_or_create(&rig.dir.join("data")).unwrap();
+    ca.ensure_hosts(&BTreeSet::from(["api.github.com".to_string()])).unwrap();
+    let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+    let auth = format!("Authorization: token {GH}\r\n");
+    let update = br#"{"query":"mutation { updatePullRequestBranch(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#;
+    let a = c.call("POST", "/graphql", &auth, update);
+    assert_eq!(a.status, 403, "{a:?}");
+    let message = a.json()["message"].as_str().unwrap().to_string();
+    assert!(message.contains("names a pull request whose head is `x/y`, outside the instance's repo fence"), "{message}");
+    assert!(tool_calls(&seen).is_empty(), "nothing dialed but the home's lookups");
+}
+
 #[test]
 fn a_graphql_body_past_the_bound_is_refused() {
     let (port, seen) = upstream_server(github_api);

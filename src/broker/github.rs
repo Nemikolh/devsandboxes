@@ -107,6 +107,12 @@ pub trait Lookup {
     fn ref_name(&self, _via: &Via<'_>, _node_id: &str) -> Option<String> {
         None
     }
+    /// `node(id:)` of a `PullRequest`: its head repository's database id,
+    /// `Some(None)` when it has none (a deleted fork); `None` when the node
+    /// isn't a pull request or there's no answer.
+    fn pull_head(&self, _via: &Via<'_>, _node_id: &str) -> Option<Option<u64>> {
+        None
+    }
     /// The id and visibility of `repos` (normalized `owner/name`), for a
     /// `/search/issues` or received events answer ([`lists`]) or a
     /// `repository_url` in any
@@ -226,6 +232,13 @@ impl<'a> Fence<'a> {
             true => Ok(r),
             false => Err(Some(r)),
         }
+    }
+
+    /// [`Lookup::pull_head`] with the fence's credential; `None` without a
+    /// lookup.
+    pub fn pull_head(&self, node_id: &str) -> Option<Option<u64>> {
+        let (lookup, via) = self.lookup?;
+        lookup.pull_head(&via, node_id)
     }
 
     /// What a repository id outside the fence is called, for a refusal.
@@ -389,6 +402,26 @@ pub fn parse_ref(body: &[u8]) -> Option<String> {
     (prefix.starts_with("refs/") && prefix.ends_with('/') && !name.is_empty()).then(|| format!("{prefix}{name}"))
 }
 
+const PULL_HEAD_QUERY: &str = "query($id:ID!){node(id:$id){__typename ...on PullRequest{headRepository{databaseId}}}}";
+
+pub fn fetch_pull_head(t: &dyn Transport, via: &Via<'_>, node_id: &str) -> Option<Option<u64>> {
+    let body = serde_json::json!({ "query": PULL_HEAD_QUERY, "variables": { "id": node_id } }).to_string();
+    let a = t.call(via, "POST", "/graphql", Some(body.as_bytes())).ok().filter(|a| a.status == 200)?;
+    parse_pull_head(&a.body)
+}
+
+pub fn parse_pull_head(body: &[u8]) -> Option<Option<u64>> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let node = &v["data"]["node"];
+    if node["__typename"] != "PullRequest" {
+        return None;
+    }
+    match node.get("headRepository")? {
+        serde_json::Value::Null => Some(None),
+        head => head["databaseId"].as_u64().map(Some),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     Name(String),
@@ -497,6 +530,12 @@ impl Lookup for Live<'_> {
 
     fn ref_name(&self, via: &Via<'_>, node_id: &str) -> Option<String> {
         fetch_ref_name(self.transport, via, node_id)
+    }
+
+    // Never cached: it guards a write, and a head repository can be
+    // deleted between two calls.
+    fn pull_head(&self, via: &Via<'_>, node_id: &str) -> Option<Option<u64>> {
+        fetch_pull_head(self.transport, via, node_id)
     }
 
     fn visibility(&self, via: &Via<'_>, repos: &[String]) -> BTreeMap<String, lists::Visible> {

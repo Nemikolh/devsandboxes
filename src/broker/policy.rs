@@ -869,6 +869,14 @@ fn graphql_scopes(
                     check_head(&head, &base, fence.names(), &at)?;
                 }
             }
+            if f.name == UPDATE_PULL_REQUEST_BRANCH {
+                for leaf in graphql::inputs(f, PR_ID).map_err(|why| Refusal::new(400, "refused", why))? {
+                    let graphql::Leaf::Str(id) = leaf else {
+                        return Err(Refusal::new(400, "refused", format!("`{}`'s `{PR_ID}` isn't a string", f.name)));
+                    };
+                    check_pull_head(fence, &id, &f.name, kind)?;
+                }
+            }
             repo_less = repos.is_empty();
         }
         if repos.is_empty() {
@@ -1015,6 +1023,29 @@ const CREATE_PULL_REQUEST: &str = "createPullRequest";
 const PR_BASE: &str = "input.repositoryId";
 const PR_HEAD: &str = "input.headRefName";
 const CREATE_PULL: &str = "/repos/{repo}/pulls";
+const UPDATE_PULL_REQUEST_BRANCH: &str = "updatePullRequestBranch";
+const PR_ID: &str = "input.pullRequestId";
+
+/// `updatePullRequestBranch` pushes to the pull request's head, which can
+/// be a fork outside the fence while its id places the base repository:
+/// the head repository must be pinned too. Fails closed: no head
+/// repository (a deleted fork) or no answer is refused.
+fn check_pull_head(fence: &mut github::Fence<'_>, node_id: &str, field: &str, kind: &str) -> Result<(), Refusal> {
+    let at = format!("`{field}`'s `{PR_ID}` names a pull request whose head");
+    let unplaced = |why: &str| {
+        Refusal::refused(format!("{at} {why}, so the broker can't place it in the instance's repo fence: no credential pushes to it"))
+    };
+    match fence.pull_head(node_id) {
+        Some(Some(id)) if fence.place_id(id) => Ok(()),
+        Some(Some(id)) => Err(match fence.name_of(id) {
+            Some(repo) => Refusal::refused(format!("{at} is `{repo}`, outside the instance's repo fence: no credential pushes to it"))
+                .todo(repos_todo(&repo, kind)),
+            None => Refusal::refused(format!("{at} is repository {id}, outside the instance's repo fence: no credential pushes to it")),
+        }),
+        Some(None) => Err(unplaced("has no repository (a deleted fork)")),
+        None => Err(unplaced("doesn't resolve")),
+    }
+}
 
 /// Whether `serve` reads the body before policy for a pull request's head
 /// ([`check_pull_body`]): a fenced claim serving [`github::API`] creating

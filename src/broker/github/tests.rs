@@ -25,6 +25,8 @@ pub(crate) struct Fake {
     pub releases: BTreeMap<String, String>,
     /// A ref's node id → its full name.
     pub refs: BTreeMap<String, String>,
+    /// A pull request's node id → its head repository's id.
+    pub pulls: BTreeMap<String, Option<u64>>,
     pub calls: RefCell<Vec<String>>,
     pub pins: RefCell<Vec<(String, u64)>>,
 }
@@ -67,6 +69,10 @@ impl Lookup for Fake {
     fn ref_name(&self, _: &Via<'_>, node_id: &str) -> Option<String> {
         self.calls.borrow_mut().push(format!("ref {node_id}"));
         self.refs.get(node_id).cloned()
+    }
+    fn pull_head(&self, _: &Via<'_>, node_id: &str) -> Option<Option<u64>> {
+        self.calls.borrow_mut().push(format!("pull {node_id}"));
+        self.pulls.get(node_id).copied()
     }
 }
 
@@ -191,6 +197,20 @@ fn rest_and_graphql_answers() {
     ] {
         assert_eq!(parse_ref(bad), None, "{}", String::from_utf8_lossy(bad));
     }
+
+    let pull = br#"{"data":{"node":{"__typename":"PullRequest","headRepository":{"databaseId":7}}}}"#;
+    assert_eq!(parse_pull_head(pull), Some(Some(7)));
+    let deleted = br#"{"data":{"node":{"__typename":"PullRequest","headRepository":null}}}"#;
+    assert_eq!(parse_pull_head(deleted), Some(None));
+    for bad in [
+        &br#"{"data":{"node":{"__typename":"Issue","headRepository":{"databaseId":7}}}}"#[..],
+        br#"{"data":{"node":{"__typename":"PullRequest"}}}"#,
+        br#"{"data":{"node":{"__typename":"PullRequest","headRepository":{"databaseId":"7"}}}}"#,
+        br#"{"data":{"node":null}}"#,
+        b"<html>",
+    ] {
+        assert_eq!(parse_pull_head(bad), None, "{}", String::from_utf8_lossy(bad));
+    }
 }
 
 #[test]
@@ -254,6 +274,7 @@ fn github(head: &str, body: &[u8]) -> Vec<u8> {
             assert!(q["query"].as_str().unwrap().contains("node(id:$id)"));
             match q["variables"]["id"].as_str().unwrap() {
                 "REF_1" => reply(200, "", r#"{"data":{"node":{"__typename":"Ref","name":"v1","prefix":"refs/tags/"}}}"#),
+                "PR_1" => reply(200, "", r#"{"data":{"node":{"__typename":"PullRequest","headRepository":{"databaseId":7}}}}"#),
                 "I_1" => reply(
                     200,
                     "",
@@ -374,7 +395,7 @@ fn only_repository_nodes_are_cached() {
 }
 
 #[test]
-fn releases_and_refs_resolve_with_the_credential_uncached() {
+fn releases_refs_and_pull_heads_resolve_with_the_credential_uncached() {
     let (port, seen) = upstream_server(github);
     let rig = Rig::new("presence", port);
     for _ in 0..2 {
@@ -384,6 +405,9 @@ fn releases_and_refs_resolve_with_the_credential_uncached() {
     assert_eq!(rig.at(1000, |l| l.release_tag(&LOCAL, "/repos/o/r/releases/7")), None, "a 404");
     assert_eq!(rig.at(1000, |l| l.ref_name(&LOCAL, "REF_1")).as_deref(), Some("refs/tags/v1"));
     assert_eq!(rig.at(1000, |l| l.ref_name(&LOCAL, "I_1")), None, "not a ref");
+    for _ in 0..2 {
+        assert_eq!(rig.at(1000, |l| l.pull_head(&LOCAL, "PR_1")), Some(Some(7)));
+    }
     assert_eq!(
         paths(&seen),
         [
@@ -391,6 +415,8 @@ fn releases_and_refs_resolve_with_the_credential_uncached() {
             "GET /repos/o/r/releases/5 HTTP/1.1",
             "GET /repos/o/r/releases/6 HTTP/1.1",
             "GET /repos/o/r/releases/7 HTTP/1.1",
+            "POST /graphql HTTP/1.1",
+            "POST /graphql HTTP/1.1",
             "POST /graphql HTTP/1.1",
             "POST /graphql HTTP/1.1",
         ]

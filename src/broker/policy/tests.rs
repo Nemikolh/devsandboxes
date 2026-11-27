@@ -1083,6 +1083,41 @@ fn merge_queue_mutations_take_pr_merge_on_their_pull_requests_repo() {
 }
 
 #[test]
+fn a_pull_request_branch_update_needs_its_head_in_the_fence() {
+    let state = fenced_state();
+    let update = |id: &str| serde_json::json!({ "query": "mutation($id: ID!) { updatePullRequestBranch(input: {pullRequestId: $id}) { pullRequest { id } } }", "variables": { "id": id } });
+    let mut src = gql_src(None);
+    for (pr, head) in [("PR_same", Some(42)), ("PR_fork", Some(7)), ("PR_unknown", Some(8)), ("PR_deleted", None)] {
+        src.fake.nodes.insert(pr.into(), github::tests::repo(42, "o/r"));
+        src.fake.pulls.insert(pr.into(), head);
+    }
+    src.fake.nodes.insert("PR_unresolved".into(), github::tests::repo(42, "o/r"));
+    let o = gql(&state, &src, update("PR_same"));
+    injected(&o);
+    assert_eq!(o.context.scope.as_deref(), Some("git.push"));
+    assert!(src.fake.calls.borrow().contains(&"pull PR_same".to_string()));
+
+    let at = "`updatePullRequestBranch`'s `input.pullRequestId` names a pull request whose head";
+    let r = refused(&gql(&state, &src, update("PR_fork")), &format!("{at} is `x/y`, outside the instance's repo fence"));
+    assert_eq!(r.todo.as_deref(), Some("add `x/y` to `access.github.repos` in the sandbox's config"));
+    refused(&gql(&state, &src, update("PR_unknown")), &format!("{at} is repository 8, outside"));
+    refused(&gql(&state, &src, update("PR_deleted")), &format!("{at} has no repository (a deleted fork)"));
+    refused(&gql(&state, &src, update("PR_unresolved")), &format!("{at} doesn't resolve"));
+    // The base is placed first: a pull request outside never asks its head.
+    refused(&gql(&state, &src, update("I_out")), "`input.pullRequestId` names `x/y`, outside");
+    assert!(!src.fake.calls.borrow().contains(&"pull I_out".to_string()));
+
+    // Only this mutation asks for a head.
+    let n = src.fake.calls.borrow().iter().filter(|c| c.starts_with("pull ")).count();
+    injected(&gql(&state, &src, serde_json::json!({ "query": "mutation { enqueuePullRequest(input: {pullRequestId: \"PR_fork\"}) { x } }" })));
+    assert_eq!(src.fake.calls.borrow().iter().filter(|c| c.starts_with("pull ")).count(), n);
+
+    // REST's `update-branch` is in no scope of the fenced claim.
+    let token = format!("Authorization: token {GH}\r\n");
+    refused(&fenced(&fenced_src(None), "PUT", "api.github.com", "/repos/o/r/pulls/3/update-branch", &token), "in no scope");
+}
+
+#[test]
 fn stacks_and_async_merges_are_placed_on_their_repo() {
     let token = format!("Authorization: token {GH}\r\n");
     let src = fenced_src(None);

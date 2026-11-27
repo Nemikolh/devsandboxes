@@ -21,7 +21,7 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 `strip`, `fence_of`, `fence_for`, `graphql_scopes`, `check_org`,
 `OrgList`, `secrets`), `src/broker/presence.rs` (`reads_body`, `http`,
 `mutation`, `Named`), `src/broker/github.rs`
-(`Fence`, `Live`, `Lookup::release_tag`, `Lookup::ref_name`), `src/broker/orgs.rs` (`place`, `allowed`, `Lookup`,
+(`Fence`, `Live`, `Lookup::release_tag`, `Lookup::ref_name`, `Lookup::pull_head`), `src/broker/orgs.rs` (`place`, `allowed`, `Lookup`,
 `Live`, `Cache`, `Https`), `src/broker/graphql.rs` (`decode`, `parse`,
 `Operation`, `inputs`), `src/broker/intercept.rs`
 (`server_config`, `fold`, `ALPN`), `src/credentials/ca.rs` (`MemberCa`),
@@ -354,7 +354,13 @@ the document as sent:
   and repo). A `createPullRequest`'s `input.headRefName` holding `X:` is
   refused unless X owns the repo `input.repositoryId` placed to or a
   fence entry (`policy::check_head`, as REST's `head`: [The repo
-  fence](#the-repo-fence)); one that isn't a string is a `400`. A field
+  fence](#the-repo-fence)); one that isn't a string is a `400`. An
+  `updatePullRequestBranch` pushes to the pull request's head, which can
+  be a fork outside the fence while `input.pullRequestId` places the
+  base: once placed, the home resolves the pull request's
+  `headRepository` (`Lookup::pull_head`), whose id must be pinned
+  (`policy::check_pull_head`); another repository, none (a deleted fork)
+  or no answer is refused. A field
   whose inputs are all absent is repo-less (never asked); a block
   string, an enum or an object where an input is read is a `400`.
 

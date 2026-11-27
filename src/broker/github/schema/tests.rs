@@ -215,4 +215,6 @@ fn the_graph_holds_the_node_query_fields() {
         checked += 1;
     }
     assert!(checked >= 6, "{query}");
+    assert_eq!(field_type("PullRequest", "headRepository"), Some("Repository"));
+    assert!(super::super::PULL_HEAD_QUERY.contains("...on PullRequest{headRepository{databaseId}}"));
 }
