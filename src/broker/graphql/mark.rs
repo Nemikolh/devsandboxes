@@ -230,7 +230,7 @@ impl<'a> Markers<'a> {
             return e.clone();
         }
         if self.stack.iter().any(|t| t == ty) {
-            // Step 1's tests rule a cycle out; left unmarked, its objects prune.
+            // The schema tests rule a cycle out; left unmarked, its objects prune.
             debug_assert!(false, "an owner cycle through `{ty}`");
             return String::new();
         }

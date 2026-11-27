@@ -42,7 +42,7 @@
 //! 9. the repo fence, for a fenced claim ([`Pinned::fenced`]): a route
 //!    whose `fence` names an input (a body field) but `{repo}`, a
 //!    `/repositories/{id}` route's `{id}` and a fork's `organization` can't
-//!    be placed yet and is refused; a `{repo}` or repository id outside the instance's fence
+//!    be placed and is refused; a `{repo}` or repository id outside the instance's fence
 //!    ([`fence_for`], resolved to ids by [`github::Fence`]) goes upstream
 //!    with the phantom stripped ([`Action::Outside`]), or is refused naming
 //!    `access.<kind>.repos` for a write ([`route::is_write`]; an LFS batch
