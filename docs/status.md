@@ -17,9 +17,6 @@ limitation means editing this file in the same commit.
   (phase 1: feature-declared, `endpoint.open`, `devsandbox endpoint`,
   wake on open). Next: endpoints over the fleet, then agent-to-agent
   reads. → [plan](plans/active/background-agents.md)
-- **credentials** (github): read fence hardening (no JSONP, searches
-  credentialed only inside the fence, pull request heads, received
-  events). → [plan](plans/active/github-read-fence-hardening.md)
 
 ## Planned
 
@@ -471,6 +468,22 @@ is frozen: no new work on it.
   GitHub's raw media types (a file, a diff, a patch, rendered HTML, an
   archive, an image) passes as sent, whatever it holds.
   → [broker](architecture/credentials/broker.md#rest-answers); `broker::serve::RAW_TYPES`
+- The read fence leaves signals that aren't content: account-wide
+  connection filters (`viewer.issues(labels:)`,
+  `pullRequests(headRefName:)`, `filterBy`, `Organization.auditLog(query:)`)
+  count pruned objects, a scrubbed answer keeps GitHub's `ETag` and
+  `Last-Modified` (a poller sees hidden content change), and a
+  `RepositoryTopic` fetched alone by node id is kept (topic names of
+  private repos, the repo unnamed).
+  → [broker](architecture/credentials/broker.md#graphql); `broker::github::schema`, `broker::serve`
+- A folder's remotes are recorded at its first `run`, so a folder another
+  sandbox can write (a shared mount) may be recorded from a `.git/config`
+  that sandbox changed, widening the fence (unverified).
+  → [fence](architecture/credentials/fence.md#recording); `commands::run::remotes`
+- The repo fence isn't an egress fence: a push to an in-fence repo runs
+  its CI workflows, with that repo's secrets and internet access, so code
+  the sandbox wrote can leave through them.
+  → [fence](architecture/credentials/fence.md#enforcement); `broker::policy`
 - GitHub keeps a limited number of OAuth tokens per user, app and scope
   set and revokes the oldest, so `gh auth login` elsewhere and
   devsandbox's broad login can log each other out.

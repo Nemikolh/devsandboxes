@@ -1,3 +1,6 @@
+> Archived 2026-11-26. Historical, may be wrong; do not use as a reference.
+> Current: [architecture/credentials/broker.md](../../architecture/credentials/broker.md), [ADR 0063](../../decisions/0063-github-reads-are-fenced-on-the-response.md), [ADR 0064](../../decisions/0064-github-search-goes-public-only-outside-the-fence.md)
+
 # GitHub read fence: hardening
 
 The read fence ([ADR 0063](../../decisions/0063-github-reads-are-fenced-on-the-response.md),
@@ -189,9 +192,10 @@ is:private` → 36, `is:private is:public` → 0).
 
 ## Step 10: issue types free
 
-- `schema.rs`: `IssueType` and `IssueType{Added,Changed,Removed}Event`
-  from `DENIED` to `FREE` (org-level type names; an event fetched alone
-  holds the type and actor only). Tests, `gh.md` *The type graph*.
+- `schema.rs`: `IssueType` from `DENIED` to `FREE` (org-level type
+  names). Done so; its `IssueType{Added,Changed,Removed}Event`s stay
+  `DENIED` (corrected while building: an event's `intent` holds an agent's
+  rationale about its issue, and it has no path to that issue).
 
 ## Step 11: forks into the user's own account
 
