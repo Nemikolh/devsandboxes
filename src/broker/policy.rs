@@ -587,6 +587,9 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                             let base = [Some(named.as_str()), current.as_deref()];
                             check_pull_body(body, &base.into_iter().flatten().collect::<Vec<_>>(), &mut fence, kind)?;
                         }
+                        if merges_upstream(&head.method, path) {
+                            check_parent(&mut fence, &named, kind)?;
+                        }
                         renamed = current.zip(route_path).and_then(|(c, rp)| route::with_repo(rp, path, &c));
                         repo = Some(named);
                     }
@@ -1017,6 +1020,33 @@ const BASEHEAD: &str = "{basehead}";
 /// patches.
 fn across_forks(route_path: &str, path: &str) -> bool {
     route::var_value(route_path, path, BASEHEAD).is_some_and(|b| b.contains(':') || b.to_ascii_lowercase().contains("%3a"))
+}
+
+const MERGE_UPSTREAM: &str = "/repos/{repo}/merge-upstream";
+
+/// `merge-upstream` merges a branch of the fork's parent into the in-fence
+/// fork, whose routes then read the parent's content.
+fn merges_upstream(method: &str, path: &str) -> bool {
+    let merge = claim::Route::Http { method: claim::Method::Post, path: MERGE_UPSTREAM.into() };
+    route::is(&merge, method, path)
+}
+
+/// `repo`'s fork parent must be pinned or public. Fails closed: no answer
+/// is refused; a repo that isn't a fork passes (GitHub refuses the merge).
+fn check_parent(fence: &mut github::Fence<'_>, repo: &str, kind: &str) -> Result<(), Refusal> {
+    let at = format!("`POST /repos/{repo}/merge-upstream` merges from the fork's parent");
+    match fence.parent(repo) {
+        Some(None) => Ok(()),
+        Some(Some((id, public))) if public || fence.place_id(id) => Ok(()),
+        Some(Some((id, _))) => Err(match fence.name_of(id) {
+            Some(parent) => Refusal::refused(format!("{at}, `{parent}`, which isn't public and is outside the instance's repo fence"))
+                .todo(repos_todo(&parent, kind)),
+            None => Refusal::refused(format!("{at}, repository {id}, which isn't public and is outside the instance's repo fence")),
+        }),
+        None => Err(Refusal::refused(format!(
+            "{at}, which doesn't resolve, so the broker can't place it in the instance's repo fence"
+        ))),
+    }
 }
 
 const CREATE_PULL_REQUEST: &str = "createPullRequest";

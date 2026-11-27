@@ -21,7 +21,7 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 `strip`, `fence_of`, `fence_for`, `graphql_scopes`, `check_org`,
 `OrgList`, `secrets`), `src/broker/presence.rs` (`reads_body`, `http`,
 `mutation`, `Named`), `src/broker/github.rs`
-(`Fence`, `Live`, `Lookup::release_tag`, `Lookup::ref_name`, `Lookup::pull_head`), `src/broker/orgs.rs` (`place`, `allowed`, `Lookup`,
+(`Fence`, `Live`, `Lookup::release_tag`, `Lookup::ref_name`, `Lookup::pull_head`, `Lookup::parent`), `src/broker/orgs.rs` (`place`, `allowed`, `Lookup`,
 `Live`, `Cache`, `Https`), `src/broker/graphql.rs` (`decode`, `parse`,
 `Operation`, `inputs`), `src/broker/intercept.rs`
 (`server_config`, `fold`, `ALPN`), `src/credentials/ca.rs` (`MemberCa`),
@@ -247,6 +247,14 @@ A claim whose `fence` names any route is fenced (`Pinned::fenced`).
   in the fence as a `{repo}` is (`Fence::place_name`), else refused
   naming `access.<kind>.repos`. A pull request's edit can't change its
   head, so `PATCH …/pulls/{number}` is placed by `{repo}` alone;
+- it took a repo in the fence and is `POST /repos/{repo}/merge-upstream`
+  (`policy::merges_upstream`): GitHub merges a branch of the fork's
+  parent into the fork, whose routes then read the parent's content, so
+  the home looks up the parent of the repository the entry is pinned to
+  (`Fence::parent`, [fence](fence.md#ids)), which must be pinned or
+  public, else refused naming `access.<kind>.repos`
+  (`policy::check_parent`); a repo that isn't a fork passes (GitHub
+  answers it), no answer is refused;
 - it took a repo: checked against the instance's fence (`fence_for`:
   `fence_of`'s `Instance::github_repos`, the folders' recorded repos
   ([fence](fence.md)), and the config's `access.<kind>.repos`, each

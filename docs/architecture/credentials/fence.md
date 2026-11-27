@@ -216,6 +216,12 @@ among its upstreams, the lookup with the call's credential
   `updatePullRequestBranch`): `node(id:)`'s `PullRequest.headRepository`
   `databaseId` (`fetch_pull_head`), placed as a repository id; `null`
   when the head fork is deleted.
+- A fork's parent (`Fence::parent`, for `merge-upstream`): `GET
+  /repositories/{id}` of the id the in-fence `{repo}`'s entry is pinned
+  to (`fetch_parent`, no redirect followed): `parent.id`, and whether
+  it's public as `lists::public` decides (`private: false` and, when
+  present, `visibility: public`); `fork: false` without a `parent` is no
+  fork, a fork without one or an answer for another id is no answer.
 - The read fence's ids (`Fence::pinned_ids`): every entry's pin,
   resolved as above; an entry that can't be pinned adds none, so its
   repository's private objects are pruned too.
@@ -239,7 +245,8 @@ sees is its own: a repository for `TTL` (1 h), a 404 for `MISSING_TTL`
 `CACHE_CAP` entries. A node that isn't a repository is never cached (a
 transferred issue keeps its id), nor is a node that resolves to nothing,
 nor a pull request's head repository (it guards a write, and the fork
-can be deleted).
+can be deleted), nor a fork's parent (it guards a write, and a parent
+made private since would still read as public).
 The calls go through the broker's upstream client (`Https`), redirects
 off, the token the credential's (`Renewer::token`, renewed when due).
 

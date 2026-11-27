@@ -1118,6 +1118,50 @@ fn a_pull_request_branch_update_needs_its_head_in_the_fence() {
 }
 
 #[test]
+fn merge_upstream_needs_the_forks_parent_in_the_fence_or_public() {
+    use github::tests::{Fake, repo};
+    let state = fenced_state();
+    let mut fake = Fake::default()
+        .with(repo(42, "o/r"), &["o/r"])
+        .with(repo(43, "o/s"), &["o/s"])
+        .with(repo(7, "x/y"), &["x/y"]);
+    let mut src = Resolving { src: fenced_src(Some(Access { repos: vec!["o/s".into()], ..Access::default() })), fake: Fake::default() };
+    let at = "`POST /repos/o/r/merge-upstream` merges from the fork's parent";
+    let merge = |src: &Resolving| resolving(&state, src, "POST", "api.github.com", "/repos/o/r/merge-upstream");
+
+    for (parent, why) in [(Some((43, false)), "a pinned parent"), (Some((7, true)), "a public one"), (None, "not a fork")] {
+        fake.parents.insert(42, parent);
+        src.fake = std::mem::take(&mut fake);
+        let o = merge(&src);
+        injected(&o);
+        assert_eq!(o.context.scope.as_deref(), Some("git.push"), "{why}");
+        assert!(src.fake.calls.borrow().contains(&"parent 42".to_string()), "{why}");
+        fake = std::mem::take(&mut src.fake);
+    }
+    fake.parents.insert(42, Some((7, false)));
+    src.fake = std::mem::take(&mut fake);
+    let r = refused(&merge(&src), &format!("{at}, `x/y`, which isn't public and is outside the instance's repo fence"));
+    assert_eq!(r.todo.as_deref(), Some("add `x/y` to `access.github.repos` in the sandbox's config"));
+    src.fake.parents.insert(42, Some((8, false)));
+    refused(&merge(&src), &format!("{at}, repository 8, which isn't public"));
+    src.fake.parents.remove(&42);
+    refused(&merge(&src), &format!("{at}, which doesn't resolve"));
+
+    // A renamed fork is looked up by its pin; another route never is.
+    let mut renamed = Resolving { src: fenced_src(None), fake: Fake::default().with(repo(42, "N/R"), &["o/r", "n/r"]) };
+    renamed.fake.parents.insert(42, None);
+    let o = resolving(&state, &renamed, "POST", "api.github.com", "/repos/n/r/merge-upstream");
+    injected(&o);
+    assert!(renamed.fake.calls.borrow().contains(&"parent 42".to_string()));
+    let n = renamed.fake.calls.borrow().len();
+    injected(&resolving(&state, &renamed, "POST", "api.github.com", "/repos/o/r/pulls"));
+    assert!(!renamed.fake.calls.borrow()[n..].iter().any(|c| c.starts_with("parent")));
+    // Outside the fence it's refused before any lookup.
+    refused(&resolving(&state, &renamed, "POST", "api.github.com", "/repos/x/y/merge-upstream"), "no credential writes");
+    assert!(!renamed.fake.calls.borrow().contains(&"parent 7".to_string()));
+}
+
+#[test]
 fn stacks_and_async_merges_are_placed_on_their_repo() {
     let token = format!("Authorization: token {GH}\r\n");
     let src = fenced_src(None);

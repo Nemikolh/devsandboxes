@@ -27,6 +27,8 @@ pub(crate) struct Fake {
     pub refs: BTreeMap<String, String>,
     /// A pull request's node id → its head repository's id.
     pub pulls: BTreeMap<String, Option<u64>>,
+    /// A repository's id → its parent's id and whether it's public.
+    pub parents: BTreeMap<u64, Option<(u64, bool)>>,
     pub calls: RefCell<Vec<String>>,
     pub pins: RefCell<Vec<(String, u64)>>,
 }
@@ -73,6 +75,10 @@ impl Lookup for Fake {
     fn pull_head(&self, _: &Via<'_>, node_id: &str) -> Option<Option<u64>> {
         self.calls.borrow_mut().push(format!("pull {node_id}"));
         self.pulls.get(node_id).copied()
+    }
+    fn parent(&self, _: &Via<'_>, repo_id: u64) -> Option<Option<(u64, bool)>> {
+        self.calls.borrow_mut().push(format!("parent {repo_id}"));
+        self.parents.get(&repo_id).copied()
     }
 }
 
@@ -211,6 +217,27 @@ fn rest_and_graphql_answers() {
     ] {
         assert_eq!(parse_pull_head(bad), None, "{}", String::from_utf8_lossy(bad));
     }
+
+    let fork = |parent: &str| format!(r#"{{"id":42,"node_id":"R_42","full_name":"o/r","fork":true,"parent":{parent}}}"#);
+    let p = |body: &str| parse_parent(body.as_bytes(), 42);
+    assert_eq!(p(&fork(r#"{"id":7,"private":false,"visibility":"public"}"#)), Some(Some((7, true))));
+    assert_eq!(p(&fork(r#"{"id":7,"private":false}"#)), Some(Some((7, true))));
+    for hidden in [r#"{"id":7,"private":true}"#, r#"{"id":7,"private":false,"visibility":"internal"}"#, r#"{"id":7}"#] {
+        assert_eq!(p(&fork(hidden)), Some(Some((7, false))), "{hidden}");
+    }
+    assert_eq!(p(r#"{"id":42,"fork":false}"#), Some(None));
+    assert_eq!(p(r#"{"id":42,"fork":false,"parent":null}"#), Some(None));
+    for bad in [
+        r#"{"id":42,"fork":true}"#.to_string(),
+        r#"{"id":42}"#.to_string(),
+        fork(r#"{"private":false}"#),
+        fork(r#"{"id":"7","private":false}"#),
+        fork("[]"),
+        r#"{"id":43,"fork":false}"#.to_string(),
+        "<html>".to_string(),
+    ] {
+        assert_eq!(p(&bad), None, "{bad}");
+    }
 }
 
 #[test]
@@ -263,6 +290,7 @@ fn github(head: &str, body: &[u8]) -> Vec<u8> {
     match path {
         "/repos/o/r" => reply(301, "Location: https://api.github.com/repositories/42\r\n", ""),
         "/repositories/42" => reply(200, "", REPO_42),
+        "/repositories/43" => reply(200, "", r#"{"id":43,"fork":true,"parent":{"id":7,"private":true}}"#),
         "/repos/off/host" => reply(301, "Location: https://evil.example/repositories/42\r\n", ""),
         "/repos/twice/r" => reply(301, "Location: https://api.github.com/repos/o/r\r\n", ""),
         "/repos/n/r" => reply(200, "", REPO_42),
@@ -395,7 +423,7 @@ fn only_repository_nodes_are_cached() {
 }
 
 #[test]
-fn releases_refs_and_pull_heads_resolve_with_the_credential_uncached() {
+fn releases_refs_pull_heads_and_parents_resolve_with_the_credential_uncached() {
     let (port, seen) = upstream_server(github);
     let rig = Rig::new("presence", port);
     for _ in 0..2 {
@@ -408,6 +436,10 @@ fn releases_refs_and_pull_heads_resolve_with_the_credential_uncached() {
     for _ in 0..2 {
         assert_eq!(rig.at(1000, |l| l.pull_head(&LOCAL, "PR_1")), Some(Some(7)));
     }
+    for _ in 0..2 {
+        assert_eq!(rig.at(1000, |l| l.parent(&LOCAL, 43)), Some(Some((7, false))));
+    }
+    assert_eq!(rig.at(1000, |l| l.parent(&LOCAL, 44)), None, "a 404");
     assert_eq!(
         paths(&seen),
         [
@@ -419,6 +451,9 @@ fn releases_refs_and_pull_heads_resolve_with_the_credential_uncached() {
             "POST /graphql HTTP/1.1",
             "POST /graphql HTTP/1.1",
             "POST /graphql HTTP/1.1",
+            "GET /repositories/43 HTTP/1.1",
+            "GET /repositories/43 HTTP/1.1",
+            "GET /repositories/44 HTTP/1.1",
         ]
     );
     for (head, _) in seen.lock().unwrap().iter() {

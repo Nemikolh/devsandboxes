@@ -94,7 +94,9 @@ fence entry. `updatePullRequest` and `PATCH …/pulls/{number}` take no
 head. `updatePullRequestBranch` pushes to the pull request's head, so
 its head repository must be a fence entry too, and a pull request whose
 head fork is deleted is refused; REST's `PUT …/pulls/{number}/update-branch`
-is in no scope.
+is in no scope. `POST /repos/{repo}/merge-upstream` merges the fork's
+parent's branch into the fork, so the parent must be a fence entry or
+public; a repo that isn't a fork goes to GitHub as is.
 
 Repo settings (`PATCH /repos/{repo}`, topics, archive, delete,
 autolinks) take the `administration` permission, which no scope maps

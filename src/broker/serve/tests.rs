@@ -1324,6 +1324,35 @@ fn a_branch_update_of_a_pull_request_whose_head_is_outside_is_refused() {
     assert!(tool_calls(&seen).is_empty(), "nothing dialed but the home's lookups");
 }
 
+/// GitHub with `o/r` (id 42) a fork of the private `x/y` (id 7).
+fn private_parent(head: &str, body: &[u8]) -> Vec<u8> {
+    let answer =
+        |s: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{s}", s.len()).into_bytes();
+    let broker = head.contains("User-Agent: devsandbox-broker");
+    match head.split(' ').nth(1).unwrap() {
+        "/repos/o/r" | "/repositories/42" if broker => answer(
+            r#"{"id":42,"node_id":"R_42","full_name":"o/r","fork":true,"parent":{"id":7,"private":true,"visibility":"private"}}"#,
+        ),
+        "/repositories/7" if broker => answer(r#"{"id":7,"node_id":"R_7","full_name":"x/y","private":true}"#),
+        _ => echo(head, body),
+    }
+}
+
+#[test]
+fn a_merge_upstream_from_a_private_parent_outside_is_refused() {
+    let (port, seen) = upstream_server(private_parent);
+    let rig = Rig::fenced("merge-upstream", port);
+    let mut ca = MemberCa::load_or_create(&rig.dir.join("data")).unwrap();
+    ca.ensure_hosts(&BTreeSet::from(["api.github.com".to_string()])).unwrap();
+    let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+    let auth = format!("Authorization: token {GH}\r\n");
+    let a = c.call("POST", "/repos/o/r/merge-upstream", &auth, br#"{"branch":"main"}"#);
+    assert_eq!(a.status, 403, "{a:?}");
+    let message = a.json()["message"].as_str().unwrap().to_string();
+    assert!(message.contains("merges from the fork's parent, `x/y`, which isn't public and is outside the instance's repo fence"), "{message}");
+    assert!(tool_calls(&seen).is_empty(), "nothing dialed but the home's lookups");
+}
+
 #[test]
 fn a_graphql_body_past_the_bound_is_refused() {
     let (port, seen) = upstream_server(github_api);

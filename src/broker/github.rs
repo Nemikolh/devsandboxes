@@ -113,6 +113,12 @@ pub trait Lookup {
     fn pull_head(&self, _via: &Via<'_>, _node_id: &str) -> Option<Option<u64>> {
         None
     }
+    /// `GET /repositories/{id}`: its fork parent's id and whether it's
+    /// public ([`lists::public`]), `Some(None)` when it isn't a fork; `None`
+    /// when there's no answer.
+    fn parent(&self, _via: &Via<'_>, _repo_id: u64) -> Option<Option<(u64, bool)>> {
+        None
+    }
     /// The id and visibility of `repos` (normalized `owner/name`), for a
     /// `/search/issues` or received events answer ([`lists`]) or a
     /// `repository_url` in any
@@ -239,6 +245,22 @@ impl<'a> Fence<'a> {
     pub fn pull_head(&self, node_id: &str) -> Option<Option<u64>> {
         let (lookup, via) = self.lookup?;
         lookup.pull_head(&via, node_id)
+    }
+
+    /// [`Lookup::parent`] of the repository `repo` (normalized, placed in
+    /// the fence) is pinned to; `None` when it has no pin or there's no
+    /// lookup.
+    pub fn parent(&mut self, repo: &str) -> Option<Option<(u64, bool)>> {
+        let entry = match self.names.contains(repo) {
+            true => repo.to_string(),
+            false => {
+                let entries: Vec<String> = self.names.iter().cloned().collect();
+                entries.into_iter().find(|e| self.current(e).is_some_and(|r| r.name() == repo))?
+            }
+        };
+        let id = self.pin_of(&entry)?.id;
+        let (lookup, via) = self.lookup?;
+        lookup.parent(&via, id)
     }
 
     /// What a repository id outside the fence is called, for a refusal.
@@ -422,6 +444,29 @@ pub fn parse_pull_head(body: &[u8]) -> Option<Option<u64>> {
     }
 }
 
+/// No redirect is followed: an id names one repository.
+pub fn fetch_parent(t: &dyn Transport, via: &Via<'_>, repo_id: u64) -> Option<Option<(u64, bool)>> {
+    let a = t.call(via, "GET", &format!("/repositories/{repo_id}"), None).ok().filter(|a| a.status == 200)?;
+    parse_parent(&a.body, repo_id)
+}
+
+/// A fork without a `parent` object, or an answer for another id, is no
+/// answer.
+pub fn parse_parent(body: &[u8], repo_id: u64) -> Option<Option<(u64, bool)>> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if v["id"].as_u64() != Some(repo_id) {
+        return None;
+    }
+    match v.get("parent") {
+        Some(p @ serde_json::Value::Object(_)) => Some(Some((p["id"].as_u64()?, lists::public(p)))),
+        None | Some(serde_json::Value::Null) => match v["fork"] {
+            serde_json::Value::Bool(false) => Some(None),
+            _ => None,
+        },
+        Some(_) => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     Name(String),
@@ -536,6 +581,12 @@ impl Lookup for Live<'_> {
     // deleted between two calls.
     fn pull_head(&self, via: &Via<'_>, node_id: &str) -> Option<Option<u64>> {
         fetch_pull_head(self.transport, via, node_id)
+    }
+
+    // Never cached: it guards a write, and a parent made private since
+    // would still read as public.
+    fn parent(&self, via: &Via<'_>, repo_id: u64) -> Option<Option<(u64, bool)>> {
+        fetch_parent(self.transport, via, repo_id)
     }
 
     fn visibility(&self, via: &Via<'_>, repos: &[String]) -> BTreeMap<String, lists::Visible> {
