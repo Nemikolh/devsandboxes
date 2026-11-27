@@ -276,6 +276,8 @@ pub const FREE: &[&str] = &[
     "GenericHovercardContext",
     "GitHubMetadata",
     "Hovercard",
+    // An organization's issue type names.
+    "IssueType",
     "JoinedGitHubContribution",
     "Language",
     "License",
@@ -458,8 +460,8 @@ pub const DENIED: &[&str] = &[
     "GistComment",
     "GistFile",
     "IpAllowListEntry",
-    // Organization issue fields and types; their values and events have no
-    // path to the issue.
+    // Organization issue fields; their values and events have no path to
+    // the issue.
     "IssueFieldAddedEvent",
     "IssueFieldChangedEvent",
     "IssueFieldDate",
@@ -474,7 +476,8 @@ pub const DENIED: &[&str] = &[
     "IssueFieldSingleSelectValue",
     "IssueFieldText",
     "IssueFieldTextValue",
-    "IssueType",
+    // No path to their issue, and their `intent` holds an agent's rationale
+    // about it.
     "IssueTypeAddedEvent",
     "IssueTypeChangedEvent",
     "IssueTypeRemovedEvent",
