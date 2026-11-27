@@ -522,8 +522,9 @@ is frozen: no new work on it.
   `/repositories/{id}` routes
   ([fence](architecture/credentials/fence.md#enforcement)) and on
   GraphQL mutations' `fence` inputs
-  ([broker](architecture/credentials/broker.md#graphql)); REST body-named
-  inputs are refused, so `gh repo fork` (its `organization`) is. A GraphQL input
+  ([broker](architecture/credentials/broker.md#graphql)); of REST body-named
+  inputs only a pull request's `head`/`head_repo` and a fork's
+  `organization` are read (a fork into an organization is refused). A GraphQL input
   naming a renamed repo by its old `owner/name` is refused, not
   redirected (the body goes as sent). A fence entry's pin ([ids](architecture/credentials/fence.md#ids))
   is never dropped, not even by `access forget`: a repo deleted and
@@ -541,7 +542,8 @@ is frozen: no new work on it.
   endpoints a claim could mark (no claim field). A credential marked
   broken notifies no approver (credential-broker step 4b). Policy reads no
   request body beyond an LFS batch's `operation`, a GraphQL request's
-  document and a presence route's target or `draft`, and token-shaped response headers aren't stripped: only the injected value is masked. One
+  document, a presence route's target or `draft`, and a pull request's
+  or fork's creation body, and token-shaped response headers aren't stripped: only the injected value is masked. One
   upstream connection per call, no pooling. `access.log` shows nowhere
   (no dashboard view, nor in `access ls`).
   → [broker](architecture/credentials/broker.md); `broker::policy::decide`,
