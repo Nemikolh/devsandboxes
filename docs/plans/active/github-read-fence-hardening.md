@@ -115,7 +115,94 @@ more ways past it:
 A third red-team pass over steps 1–4 and the whole fence, live read-only
 probes allowed as in the second. Report only; the user picks fixes.
 
-## Step 6: close
+Found (third pass) and judged against the user's risk model (most to
+least critical: tampering with a repo outside the fence, reading its file
+contents, exfiltrating through GitHub once egress is restricted;
+metadata is low risk):
 
-ADR for decision 1 (searches outside the fence go anonymous), living
-docs checked against the code, `docs/status.md`, this plan archived.
+- **E** (tampering): `updatePullRequestBranch` on an in-fence PR whose
+  head is a fork outside the fence pushes to that fork (placed only by
+  `input.pullRequestId`); with a base the sandbox pushed, arbitrary
+  content. Fix.
+- **A** (file contents): `POST /repos/{fork}/merge-upstream {"branch"}`
+  merges a private parent's branch outside the fence into an in-fence
+  fork. Fix.
+- **C** (low-grade tampering): `addSubIssue(subIssueUrl:)` isn't a fence
+  input. Fix, plus refusing a fenced mutation whose `fence` inputs are all
+  absent.
+- Documented, not fixed: **B** account-wide filter counts
+  (`viewer.issues(labels:)`), **D** `ETag`/`Last-Modified` of scrubbed
+  answers, **F** `RepositoryTopic` names by node id, **G** a folder's
+  remotes recorded from a `.git/config` another sandbox could write, and
+  CI on in-fence repos as the channel once egress is restricted.
+
+The judge also called some landed fixes overkill; the user picked
+relaxing all four (steps 10–11).
+
+Checked live (credentialed, scoped to `tahul/zidane`): `is:public`
+filters issue, repo and commit search counts (36 → 0, 1 → 0, 443 → 0),
+and of conflicting visibility qualifiers the last wins (`is:public
+is:private` → 36, `is:private is:public` → 0).
+
+## Step 6: pull request branch updates (E)
+
+- `policy.rs` `graphql_scopes`: `updatePullRequestBranch` is placed by
+  its pull request's head repository too: the home resolves
+  `input.pullRequestId` to `headRepository { databaseId }` (a
+  `github::Lookup` method next to `node`/`ref_name`, not cached: a PR's
+  head can change), which must be a pinned id, else refused naming it; a
+  PR with no head repository (deleted fork) → refused.
+- Tests, docs (`broker.md` *GraphQL*, `gh.md`, `fence.md`).
+
+## Step 7: merge-upstream (A)
+
+- `POST /repos/{repo}/merge-upstream`: the home looks up `{repo}`'s
+  `parent` (`GET /repos/{repo}` with the credential: `parent.id`), which
+  must be a pinned id or public, else refused; no parent → passes
+  (GitHub answers it).
+- Tests, docs.
+
+## Step 8: sub-issue URLs and unplaced mutations (C)
+
+- `addSubIssue` with `input.subIssueUrl` is refused under the fence
+  (`subIssueId` is placed); a fenced claim's mapped mutation whose
+  `fence` inputs are all absent is refused (`graphql_scopes`, the
+  `repos.push(None)` case), so a side-door input can't skip placement.
+- Tests, docs.
+
+## Step 9: searches outside the fence (relaxed decision 1)
+
+- `/search/code`: with the credential when every `repo:` names a fence
+  entry or a repository the visibility lookup reports `PUBLIC` (≥1
+  `repo:`, the plain-conjunction rules of `search::scoped`, no
+  `org:`/`user:`/`owner:`); else stripped, as now.
+- `/search/issues`, `/search/repositories`, `/search/commits`: scoped
+  ones as now; any other plain conjunction goes with the credential and
+  ` is:public` appended to `q` (the request target rewritten, as a
+  renamed repo's path is, `Injection::path`), unless `q` names a
+  visibility (`is:private`, `is:internal`, `is:public` negated,
+  `visibility:`, any case), which goes stripped. The list filter and
+  scrub apply to the rewritten one as to any. Anything `search::scoped`
+  refuses for its syntax (`OR`, parentheses, `\`, …) goes stripped.
+- GraphQL `search` stays refused unless scoped.
+- Tests, docs; `docs/status.md`'s anonymous-search line updated.
+
+## Step 10: issue types free
+
+- `schema.rs`: `IssueType` and `IssueType{Added,Changed,Removed}Event`
+  from `DENIED` to `FREE` (org-level type names; an event fetched alone
+  holds the type and actor only). Tests, `gh.md` *The type graph*.
+
+## Step 11: forks into the user's own account
+
+- `POST /repos/{repo}/forks` without `organization` in its body (absent
+  or `null`) passes as a `git.push`-scoped write on `{repo}`; with one,
+  refused as now. Its body is read before policy as a pull request's is.
+- Tests, docs (`gh.md` *The claim*, `fence.md`).
+
+## Step 12: close
+
+ADR for the search rule (scoped searches credentialed, public-only
+appended otherwise, anonymous for what can't be made public-only),
+living docs checked against the code, `docs/status.md` (B, D, F, G, the
+CI channel), this plan archived.
