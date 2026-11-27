@@ -1060,9 +1060,42 @@ fn every_graphql_mutation_field_needs_its_scope() {
     let next = gql(&state, &Granted(&ask, vec![key.clone()]), both.clone());
     let issues = asked(&next, "issues.write", Some("o/r")).key.clone();
     injected(&gql(&state, &Granted(&ask, vec![key, issues]), both));
+    // A fenced claim's mapped mutation holding none of its `fence` inputs.
+    let bare = serde_json::json!({ "query": "mutation { createPullRequest(input: {title: \"t\", repositoryId: null}) { x } }" });
+    refused(
+        &gql(&state, &gql_src(None), bare),
+        "`createPullRequest` names no repository the broker can place in the `github` claim's repo fence: none of `input.headRepositoryId`, `input.repositoryId` is set",
+    );
+    let one = serde_json::json!({ "query": "mutation { createPullRequest(input: {title: \"t\", repositoryId: \"R_42\", headRepositoryId: null}) { x } }" });
+    injected(&gql(&state, &gql_src(None), one));
+    let commit = serde_json::json!({ "query": "mutation { createCommitOnBranch(input: {branch: {branchName: \"main\"}, message: {headline: \"h\"}, expectedHeadOid: \"0\"}) { x } }" });
+    refused(&gql(&state, &gql_src(None), commit), "`createCommitOnBranch` names no repository");
+    // A mutation the claim has no `fence` for names no repo: never asked.
+    let mut no_fence = crate::credentials::home::tests::github();
+    no_fence.pinned.fence.remove(&claim::Route::GraphqlMutation("createPullRequest".into()));
+    let mut nf = gql_src(None);
+    nf.src.home.get_mut("github-work").unwrap().approved[0].claim = no_fence.canonical();
     let bare = serde_json::json!({ "query": "mutation { createPullRequest(input: {title: \"t\"}) { x } }" });
-    injected(&gql(&state, &gql_src(None), bare.clone()));
-    refused(&gql(&state, &ask, bare), "names no repo, so it's never asked");
+    injected(&gql(&state, &nf, bare.clone()));
+    let mut nf_ask = gql_src(Some(Access { ask: vec!["pr.write".into()], ..Access::default() }));
+    nf_ask.src.home.get_mut("github-work").unwrap().approved[0].claim = no_fence.canonical();
+    refused(&gql(&state, &nf_ask, bare), "names no repo, so it's never asked");
+}
+
+#[test]
+fn sub_issues_are_placed_by_id_and_refused_by_url() {
+    let state = fenced_state();
+    let src = gql_src(None);
+    let add = |input: &str| serde_json::json!({ "query": format!("mutation {{ addSubIssue(input: {{issueId: \"I_in\", {input}}}) {{ clientMutationId }} }}") });
+    let o = gql(&state, &src, add("subIssueId: \"I_in\""));
+    assert_eq!(o.context.scope.as_deref(), Some("issues.write"));
+    injected(&o);
+    refused(&gql(&state, &src, add("subIssueId: \"I_out\"")), "`addSubIssue`'s `input.subIssueId` names `x/y`, outside");
+    refused(
+        &gql(&state, &src, add("subIssueUrl: \"https://github.com/x/y/issues/1\", replaceParent: true")),
+        "`addSubIssue`'s `input.subIssueUrl` names its object by URL, which the broker can't place in the `github` claim's repo fence",
+    );
+    injected(&gql(&state, &src, add("subIssueId: \"I_in\", subIssueUrl: null")));
 }
 
 #[test]

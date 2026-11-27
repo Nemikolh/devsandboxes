@@ -368,8 +368,13 @@ the document as sent:
   base: once placed, the home resolves the pull request's
   `headRepository` (`Lookup::pull_head`), whose id must be pinned
   (`policy::check_pull_head`); another repository, none (a deleted fork)
-  or no answer is refused. A field
-  whose inputs are all absent is repo-less (never asked); a block
+  or no answer is refused. On a fenced claim a field whose claim lists
+  `fence` inputs but holds none of them (each absent or `null`) is
+  refused, naming no repository the broker can place: a side-door input
+  (a URL, an owner and name) can't skip placement; and one holding an
+  input that names its object by URL (`policy::BY_URL`:
+  `addSubIssue`'s `input.subIssueUrl`) is refused. A field without a
+  `fence` entry is repo-less (never asked); a block
   string, an enum or an object where an input is read is a `400`.
 
 Every scope the fields need must pass step 11; the log line's `scope`

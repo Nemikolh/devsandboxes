@@ -129,7 +129,12 @@ an object in one (`input.repositoryId`, `input.pullRequestId`,
 an actor (`assigneeIds`, `userIds`, `teamIds`, `botIds`, `actorIds`) or
 an owner's issue metadata (`issueTypeId`, `statusId`, issue field ids)
 aren't fenced: no repository holds them (`NOT_IN_A_REPO` in
-`src/broker/gh_claim.rs`).
+`src/broker/gh_claim.rs`). Every mapped mutation has a required `fence`
+input or, for `createCommitOnBranch`, a required `branch` that GitHub
+resolves only by `id` or `repositoryNameWithOwner`, both fenced: a call
+holding none of its `fence` inputs names no repository and is refused.
+An input naming its object by URL (`addSubIssue`'s `input.subIssueUrl`)
+isn't placed but refused (`BY_URL` in `src/broker/policy.rs`).
 
 ## The route table
 
@@ -178,8 +183,10 @@ mutation's inputs, nested input objects and lists included, and fails on
 an input typed `ID`, named `…RepositoryId`, `ownerId` or
 `…NameWithOwner`, that its `fence` doesn't name (actors and issue
 metadata aside), on an input object holding both `owner` and `name` (no
-`fence` input can place that pair), and on a `fence` input the schema
-doesn't have or that isn't an `ID` or `String`.
+`fence` input can place that pair), on an input named `…Url` typed
+`URI` or `String` that neither its `fence` nor `policy::BY_URL` holds,
+and on a `fence` or `BY_URL` input the schema doesn't have or a `fence`
+input that isn't an `ID` or `String`.
 
 ## The type graph
 

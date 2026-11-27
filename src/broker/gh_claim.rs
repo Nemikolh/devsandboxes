@@ -10,13 +10,15 @@
 //!   arguments and the input objects they reach, trimmed from GitHub's
 //!   public schema by `scripts/gh-schema-extract.py`. Every input that can
 //!   name a repo or an object in one must be in the mutation's `fence`
-//!   (github-and-sentry-access, *Routes the broker can attribute*), and
-//!   every `fence` input must exist.
+//!   (github-and-sentry-access, *Routes the broker can attribute*), one
+//!   naming it by URL there or in `policy::BY_URL`, and every `fence` or
+//!   `BY_URL` input must exist.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
+use super::policy;
 use super::route::{self, Scoped};
 use crate::credentials::claim::{Pinned, Route};
 
@@ -195,6 +197,13 @@ fn leaves(s: &Schema, path: &str, t: &str, seen: &mut Vec<String>, out: &mut Vec
     seen.pop();
 }
 
+/// An input naming an object by URL: `…Url`, typed `URI` or `String`
+/// (`addSubIssue`'s `subIssueUrl` is a `String`).
+fn names_by_url(path: &str, t: &str) -> bool {
+    let last = path.rsplit('.').next().unwrap_or(path).trim_end_matches("[]");
+    last.ends_with("Url") && matches!(named(t), "URI" | "String")
+}
+
 /// What the plan's schema walk flags: an `ID`, a `…RepositoryId`/`ownerId`
 /// or a `…NameWithOwner`.
 fn names_a_repo(path: &str, t: &str) -> bool {
@@ -248,6 +257,10 @@ fn every_mapped_mutation_fences_each_input_naming_a_repo() {
             if names_a_repo(path, t) && !fence.contains(path.as_str()) && !NOT_IN_A_REPO.contains(&last) {
                 problems.push(format!("{name}: `{path}` ({t}) isn't in its `fence`"));
             }
+            let refused = policy::BY_URL.contains(&(name.as_str(), path.as_str()));
+            if names_by_url(path, t) && !fence.contains(path.as_str()) && !refused {
+                problems.push(format!("{name}: `{path}` ({t}) names an object by URL, in neither its `fence` nor `BY_URL`"));
+            }
         }
         for f in &fence {
             match out.iter().find(|(p, _)| p == f) {
@@ -257,11 +270,27 @@ fn every_mapped_mutation_fences_each_input_naming_a_repo() {
             }
         }
     }
+    for (m, input) in policy::BY_URL {
+        let known = s.mutations.get(*m).is_some_and(|args| {
+            let (mut out, mut pairs) = (Vec::new(), Vec::new());
+            for (arg, t) in args {
+                leaves(&s, arg, t, &mut Vec::new(), &mut out, &mut pairs);
+            }
+            out.iter().any(|(p, _)| p == input)
+        });
+        if !known {
+            problems.push(format!("{m}: `BY_URL` input `{input}` isn't in the schema"));
+        }
+    }
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
 #[test]
 fn the_walk_flags_what_the_plan_names() {
+    assert!(names_by_url("input.subIssueUrl", "String"));
+    assert!(names_by_url("input.issueUrl", "URI!"));
+    assert!(!names_by_url("input.body", "String"));
+    assert!(!names_by_url("input.subIssueUrl", "Int"));
     assert!(names_a_repo("input.subjectId", "ID!"));
     assert!(names_a_repo("input.headRepositoryId", "String"));
     assert!(names_a_repo("input.ownerId", "String"));

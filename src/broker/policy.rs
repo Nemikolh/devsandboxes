@@ -31,7 +31,8 @@
 //!    instead ([`graphql_scopes`]): a query's `graphql query` route,
 //!    repo-less, or each top-level mutation field's `graphql mutation
 //!    <name>`, every `fence` input it holds placed inside the fence or the
-//!    call refused (a write), a `createPullRequest`'s `headRefName` naming
+//!    call refused (a write), one holding none of its `fence` inputs or an
+//!    input in [`BY_URL`] refused, a `createPullRequest`'s `headRefName` naming
 //!    another owner's fork only as [`check_head`] allows; a fenced claim's call to any upstream but
 //!    `api.github.com` (when the claim has it), or with a query string,
 //!    is refused, else it
@@ -803,7 +804,8 @@ fn off_api(upstream: &str, what: &str, kind: &str) -> Refusal {
 /// A GraphQL call's scopes: a query's `graphql query` scope (repo-less:
 /// never asked), else each top-level mutation field's, once per repo its
 /// `fence` inputs name, placed in the fence first (a fenced claim) or
-/// refused: a mutation is a write. A route in no scope is `other`,
+/// refused: a mutation is a write. Under a fenced claim, one holding none
+/// of its `fence` inputs, or one of [`BY_URL`], is refused. A route in no scope is `other`,
 /// refused for a fenced claim.
 fn graphql_scopes(
     claim: &Pinned,
@@ -851,8 +853,17 @@ fn graphql_scopes(
         let mut repos: Vec<Option<String>> = Vec::new();
         let mut repo_less = false;
         if let Some(fence) = fence.as_deref_mut() {
+            for (_, input) in BY_URL.iter().filter(|(m, _)| *m == f.name) {
+                if !graphql::inputs(f, input).map_err(|why| Refusal::new(400, "refused", why))?.is_empty() {
+                    return Err(Refusal::refused(format!(
+                        "`{}`'s `{input}` names its object by URL, which the broker can't place in the `{kind}` claim's repo fence",
+                        f.name
+                    )));
+                }
+            }
             let mut base = Vec::new();
-            for input in claim.fence.get(&route).into_iter().flatten() {
+            let inputs = claim.fence.get(&route).map_or(&[][..], Vec::as_slice);
+            for input in inputs {
                 let leaves = graphql::inputs(f, input).map_err(|why| Refusal::new(400, "refused", why))?;
                 for leaf in leaves {
                     let repo = place_input(fence, &f.name, input, leaf, kind, cx)?;
@@ -861,6 +872,15 @@ fn graphql_scopes(
                     }
                     repos.push(Some(repo));
                 }
+            }
+            // A side-door input (a URL, an owner and name) would otherwise
+            // skip placement.
+            if repos.is_empty() && !inputs.is_empty() {
+                let set = inputs.iter().map(|i| format!("`{i}`")).collect::<Vec<_>>().join(", ");
+                return Err(Refusal::refused(format!(
+                    "`{}` names no repository the broker can place in the `{kind}` claim's repo fence: none of {set} is set",
+                    f.name
+                )));
             }
             if f.name == CREATE_PULL_REQUEST {
                 let at = format!("`{}`'s `{PR_HEAD}`", f.name);
@@ -1055,6 +1075,10 @@ const PR_HEAD: &str = "input.headRefName";
 const CREATE_PULL: &str = "/repos/{repo}/pulls";
 const UPDATE_PULL_REQUEST_BRANCH: &str = "updatePullRequestBranch";
 const PR_ID: &str = "input.pullRequestId";
+
+/// Mutation inputs naming an object by URL, refused under a repo fence:
+/// no `fence` input places them, so the object could be outside it.
+pub(super) const BY_URL: &[(&str, &str)] = &[("addSubIssue", "input.subIssueUrl")];
 
 /// `updatePullRequestBranch` pushes to the pull request's head, which can
 /// be a fork outside the fence while its id places the base repository:
