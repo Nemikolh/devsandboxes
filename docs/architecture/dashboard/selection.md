@@ -17,6 +17,8 @@ region registrations).
 
 ## Why
 
+Why the dashboard selects and copies itself:
+[mouse selection and OSC 52](decisions.md#mouse-selection-and-osc-52).
 `enter` turns on `EnableMouseCapture`, so the outer terminal reports every
 press and drag to the dashboard and never starts its own selection
 (shift+drag bypasses capture in most emulators but spans whole screen rows,
