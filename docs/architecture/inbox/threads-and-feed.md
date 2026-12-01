@@ -19,7 +19,7 @@ Code: `src/inbox/thread.rs` (`ThreadPut`, `State`, `Action`, `HostVerb`,
 
 Owning threads needs `inbox = true` on the sandbox, checked against the
 config as it is now (`declares_inbox`, `is_inbox_owner`); a dispatcher's
-child may own threads too. Without it, thread records become an `error`
+child may own threads too ([why](decisions.md#thread-ownership)). Without it, thread records become an `error`
 record in the sender's own Inbox and the event ops answer `denied`. Plain
 `devsbd notify` needs nothing. The helper only syntax-checks JSON and
 extracts the key/id ([in-container](../helper/in-container.md#outbox-devsbd-notify-devsbd-thread-putsendwithdrawrm));

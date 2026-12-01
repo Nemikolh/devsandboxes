@@ -92,7 +92,7 @@ event). The API's bookkeeping methods (`inbox.thread.markRead`,
   enqueues no event; an event-enqueuing one is reported, never sent twice.
 
 All three produce identical events because every path ends in
-`Inbox::apply`.
+`Inbox::apply` ([why](decisions.md#generic-channel)).
 
 ## Time display
 

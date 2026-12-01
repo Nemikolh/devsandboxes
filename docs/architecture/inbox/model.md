@@ -110,7 +110,8 @@ and ack by id (`ack`: unknown or foreign ids are skipped). Owner side:
 `devsandbox rm` calls `ops::archive`: every thread of the instance's
 `instance_id` becomes `archived` (read-only, hidden outside the `all` view,
 refused by user ops), then `prune` runs. Instance ids are never reused, so
-archived threads are history until retention drops them.
+archived threads are history until retention drops them
+([why](decisions.md#thread-ownership)).
 
 ## Sanitize
 
@@ -122,7 +123,7 @@ storing, and again by the dashboard's renderer for older stored text.
 ## Store
 
 `inbox.json` beside `state.toml` (`store::path`), one per host, shared by
-every dashboard, the daemon and the CLI.
+every dashboard, the daemon and the CLI ([why](decisions.md#shared-locked-store)).
 
 - Writes: `update_at` takes an exclusive lock on the sibling `inbox.lock`,
   reads, applies, and writes only if the serialized content changed
@@ -148,7 +149,7 @@ Every read and mutation goes through `src/inbox/ops.rs` with an explicit
 store path (tests and the daemon pass their own): `load`, `stamp`,
 `apply`, `apply_if` (a check and its ops in one locked write), `sink`,
 `archive`, `events`, `ack`, `threads`, `thread_id`. Times are minted inside
-the lock, so stamps follow write order. One code path per verb is why
-every client produces identical events.
+the lock, so stamps follow write order. One code path per verb
+([why](decisions.md#generic-channel)).
 
 Limitations: [status.md](../../status.md#inbox)
