@@ -1,3 +1,7 @@
+> Archived 2026-12-01. Historical, may be wrong; do not use as a reference.
+> Current: [decisions live with their area](../../architecture/decisions.md#decisions-live-with-their-area),
+> [comments only at boundaries](../../architecture/decisions.md#comments-only-at-boundaries)
+
 # Decisions and comments
 
 Two cleanups, done in order:

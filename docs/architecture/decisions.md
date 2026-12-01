@@ -1,7 +1,7 @@
 # Cross-cutting decisions
 
 The rules that shape the whole tool — state, security, config merging,
-runtimes and machine-readable output — each with why and what was rejected.
+runtimes, machine-readable output, comments and these docs — each with why and what was rejected.
 
 ## Files are the truth
 
@@ -120,3 +120,39 @@ rewrite guarded by a file hash. The choice is asked before
   asked for this one). A rewrite changes `config_hash`, so affected
   instances show drift and are named with the `rebuild` that fixes them.
 - Code: `config_identity::identity_findings`, `config_identity::ops::migrate`
+
+## Comments only at boundaries
+
+Code comments are doc comments on boundary items (the daemon API's wire
+types and `npm/devsandboxes/index.d.ts`, the helper protocol files shared
+with `devsbd/`, the config schema, `test-utils`' macros), module headers
+trimmed to the module's contract and why, and functional ones (clap help
+text, tool directives). A why or a contract anywhere else is a test, a
+name, the module header, or an entry here.
+
+- Why: an internal comment goes stale silently, often restates the code,
+  and stands in for the test or the name that would hold the same fact
+  and fail when it breaks; a reader outside a module needs the boundary
+  docs, a reader inside has the code.
+- Rejected: comments that say why or state a contract, anywhere: they
+  piled up (about 32,000 lines) and drifted from the code; no comments at
+  all: the wire docs render as the API reference, clap's `///` is the
+  `--help` text, and a module still needs its contract stated once.
+- Code: `.agents/skills/simplify-comments/SKILL.md`, `AGENTS.md`
+
+## Decisions live with their area
+
+The rules that shape an area live in its `decisions.md`, each entry the
+rule as it holds today with why and what was rejected, edited in place: a
+changed rule is rewritten, one that stops holding is deleted. History is
+in git and `plans/archive/`.
+
+- Why: a reader needs the current rule in one place, next to the docs of
+  the code it shapes, and the rejected alternatives so they aren't
+  proposed again.
+- Rejected: append-only ADRs: partial supersedes chained a rule across
+  several records, none marked stale; one decisions file for the whole
+  project: it grows with all history instead of with its area; a
+  decisions section inside each area doc: it mixes why with how and
+  grows the largest docs further.
+- Code: `docs/README.md`, `tests/docs_links.rs`
