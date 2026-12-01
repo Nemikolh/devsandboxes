@@ -2259,7 +2259,7 @@ mod tests {
         let name = format!("icpt-e2e-{}", std::process::id());
         std::fs::write(
             cfg.join("Dockerfile"),
-            "FROM alpine:3.20\nRUN apk add --no-cache curl ca-certificates && adduser -D -u 1000 dev\n",
+            "FROM alpine:3.20\nRUN apk add --no-cache curl ca-certificates && adduser -D -u 1000 dev\nLABEL devsandbox.test=intercept-e2e\n",
         )
         .unwrap();
         std::fs::write(
@@ -2520,7 +2520,7 @@ mod tests {
         let name = format!("placed-pkgc-{}", std::process::id());
         std::fs::write(
             cfg.join("Dockerfile"),
-            "FROM alpine:3.20\nRUN apk add --no-cache curl ca-certificates && adduser -D -u 1000 dev\n",
+            "FROM alpine:3.20\nRUN apk add --no-cache curl ca-certificates && adduser -D -u 1000 dev\nLABEL devsandbox.test=placed-pkgc\n",
         )
         .unwrap();
         std::fs::write(
