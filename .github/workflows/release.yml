@@ -164,7 +164,8 @@ jobs:
       - run: scripts/changelog-section.sh ${{ needs.version.outputs.version }} > "$RUNNER_TEMP/notes.md"
       # Fleet members install these archives only if SHA256SUMS verifies
       # against the key embedded in the binary (release-signing.pub,
-      # `fleet::update::RELEASE_KEY`; ADR 0047). Raw pure-ed25519 over the
+      # `fleet::update::RELEASE_KEY`;
+      # docs/architecture/daemon/decisions.md#signed-release-checksums). Raw pure-ed25519 over the
       # file's bytes: what `update::verify_sums` checks.
       - name: Sign the checksums
         env:
