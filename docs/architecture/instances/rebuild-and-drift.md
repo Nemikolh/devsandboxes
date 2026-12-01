@@ -31,7 +31,7 @@ is the one rule every site shares:
   and they differ.
 
 A missing label (older container, image-based sandbox) or an empty expected
-build hash is never drift, so old containers don't flap.
+build hash is never drift ([why](decisions.md#drift-by-hash-labels)).
 `container_drifted` reads the labels through the runtime; the snapshot
 (`listed_drifted`) applies the same rule to labels already in the `ps`
 listing, so the dashboard and `service ls` pay no per-container inspect.

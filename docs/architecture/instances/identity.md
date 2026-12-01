@@ -1,12 +1,9 @@
 # Identity
 
-Who an instance runs as. The devcontainer user fields (`containerUser`,
-`remoteUser`, a uid baked into the image) say how to pick a user, and the
-same mechanism means opposite things on rootful docker, rootless docker,
-rootless podman and VM-backed runtimes. So `run` decides the user from the
-runtime's probed mode and the sandbox's `identity`, once per container, and
-records the outcome. Read before touching `--user`, exec users, `HOME` or
-bind labels.
+Who an instance runs as. `run` decides the user from the runtime's probed
+mode and the sandbox's `identity`, once per container, and records the
+outcome ([why](decisions.md#host-user-identity)). Read before touching
+`--user`, exec users, `HOME` or bind labels.
 
 Code: `src/runtime/identity.rs` (`Identity`, `Accounts`, `plan`, `Plan`,
 `Plan::summary`, `Plan::label`), `src/commands/run/identity.rs`
@@ -111,9 +108,8 @@ moby's own `clone` rule: `clone`/`unshare` with `CLONE_NEWUSER`, and
 (moby's rule allows everything then) and on s390. The kernel still wants
 `CAP_SYS_ADMIN` in the owning userns for a new pid namespace, so the second
 rule only takes effect inside a new userns. `clone3` stays ENOSYS (glibc
-falls back to `clone`). Docker's default AppArmor profile is kept: with
-AppArmor off, Ubuntu's `kernel.apparmor_restrict_unprivileged_userns`
-strips the new userns of its capabilities.
+falls back to `clone`). Docker's default AppArmor profile is kept
+([why](decisions.md#browser-sandbox)).
 
 `seccomp::ensure_file` writes the profile next to `state.toml` as
 `seccomp-<short_hash of the profile>.json` when missing (temp file +
@@ -127,10 +123,8 @@ said in the summary (`, user namespaces allowed (seccomp)`). A profile
 that can't be written is a warning, and the container gets docker's
 default.
 
-The cost: unprivileged user namespaces open kernel attack surface that
-docker's default closes, the same trade podman's default makes. `userns =
-false` keeps docker's default profile. The field changes create args, so
-it's hashed for drift.
+`userns = false` keeps docker's default profile. The field changes create
+args, so it's hashed for drift.
 
 ### The check and the env
 

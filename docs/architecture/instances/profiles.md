@@ -209,9 +209,8 @@ terminal
 Commands only ever come from the opening host's own `profiles.toml`, never
 from a config: only a profile's name comes from `state.toml`, and only that
 name crosses machines (`open.deliver`'s `profile`, checked as a profile name
-and mapped by the receiver alone), so no config nor any fleet member can
-make this host run a command
-([ADR 0048](../../decisions/0048-a-profile-is-the-users-choice-and-only-its-name-crosses-machines.md)).
+and mapped by the receiver alone)
+([why](decisions.md#profile-choice)).
 
 ## Drift
 

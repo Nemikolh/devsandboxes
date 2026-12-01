@@ -183,9 +183,8 @@ globally unique `instance_id` (containers); see [services](services.md).
 ## Host git
 
 Containers write the repo's `.git` (worktree instances bind-mount the base's
-whole `.git`), so a planted hook or config key would run as the host user on
-the next host git call, which dispatchers can trigger from inside. Every host
-git call on a sandbox's repo goes through `run::git::host_git`:
+whole `.git`), so every host git call on a sandbox's repo goes through
+`run::git::host_git` ([why](decisions.md#host-git)):
 
 - `-c core.hooksPath=/dev/null -c core.fsmonitor=false`, stdin closed,
   `GIT_TERMINAL_PROMPT=0`, `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE`
@@ -229,11 +228,9 @@ init`; refused once one is there).
 
 ### Trusted origin
 
-A container can also rewrite `remote.origin.url`, making the next host
-fetch (`run`'s start point, `rm`'s prune, which a dispatcher can trigger)
-use the user's credentials on another repo or a host path and write the
-result into `refs/remotes/origin/*`, which the sandbox reads. Every host
-fetch of origin is `fetch_trusted_origin` (`src/commands/run/origin.rs`):
+A container can also rewrite `remote.origin.url`, so every host fetch of
+origin (`run`'s start point, `rm`'s prune) is `fetch_trusted_origin`
+(`src/commands/run/origin.rs`, [why](decisions.md#host-git)):
 
 - `run::git::read_origin` reads the URL from the common dir's `config` as
   a file (the remote's first `url`, the one `git fetch origin` uses) and

@@ -29,7 +29,7 @@ roots never collide. Isolated names use the instance's persistent
 Labels: `devsandbox.service`, `devsandbox.project`, `devsandbox.scope`,
 `devsandbox.instance` (isolated only), `devsandbox.config_hash`,
 `devsandbox.build_hash`. Every lookup (stop, rm, gc, rebuild, ls) goes by
-labels, never by stored refcounts.
+labels, never by stored refcounts ([why](decisions.md#service-scope)).
 
 Services have no `extends`; a sandbox inherits `services` entries from
 templates because arrays concatenate under `extends` (see

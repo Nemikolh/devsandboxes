@@ -1,0 +1,248 @@
+# Instance decisions
+
+The rules that shape how instances are created, isolated, rebuilt and run,
+each with why and what was rejected.
+
+## Host git
+
+Host git on a sandbox's repo runs only through `host_git` and its siblings:
+hooks, fsmonitor and filter drivers off; a repo refused when its config
+holds a key that can run commands, an `ext::` URL, alternates, or git dirs
+git didn't make; origin fetched by value from a URL pinned on first use.
+Host copies never follow a symlinked dir, and per-instance dirs go with the
+instance. Mechanism: [mounts and state](mounts-and-state.md#host-git).
+
+- Why: a container writes the checkout and the base `.git`, so the next
+  host git call (a dispatcher can trigger one) would run its hooks or
+  config as the host user, or fetch elsewhere with the user's credentials.
+- Rejected: trusting `git config` (follows includes); sandboxing host git,
+  or turning global/system config off (loses the credential helpers and
+  `insteadOf` fetches need); refusing fetches while a sandbox runs (repeat
+  runs and `rm` need fresh refs).
+- Code: `commands::run::git::host_git`, `commands::run::git::check_repo`,
+  `commands::run::origin::fetch_trusted_origin`, `Instance::bind_dirs`
+
+## One working tree per instance
+
+A `run` on a folder another instance mounts directly, and every dispatcher
+child, gets a locked git worktree on a fresh branch started from the remote
+default branch; contested `folders` repo roots get detached ones.
+Mechanism: [worktrees](worktrees.md).
+
+- Why: containers on one checkout trample each other's files, index and
+  branch; a worktree is cheap, shares the object store, and `rm` drops it
+  without touching anyone else's work.
+- Rejected: one shared checkout (the trampling); a clone per instance
+  (slow, no shared objects); branching from the base's `HEAD` (another
+  agent may be mid-work there); unlocked worktrees (a container's
+  `git worktree prune` would drop the ones it can't see).
+- Code: `commands::run::base_in_use`, `commands::run::folders::needs_worktree`,
+  `commands::run::worktree::worktree_start_point`,
+  `commands::run::worktree::lock_worktree`
+
+## Run creates, start restarts
+
+`run` always creates a new instance and refuses an existing name; `start`
+restarts a stopped one (warning on drift), `rebuild` recreates it.
+
+- Why: names stay deterministic and a `run` never inherits a stopped,
+  possibly drifted container's state.
+- Rejected: `devcontainer up`'s reuse of a matching container (silently
+  reattaches to whatever exists). "Up if needed" is `start` or a
+  dispatcher's `ensure`.
+- Code: `commands::run::claim_name`, `commands::run::warn_on_drift`
+
+## Instance id
+
+Each instance gets an `instance_id` at creation that never changes and no
+other existing instance holds; containers, mounts, worktrees, services,
+caches and history key on it, and the name is a display handle. A removed
+instance's id is free again, so `rm` deletes what was made per instance.
+Mechanism: [lifecycle](lifecycle.md#names-and-ids).
+
+- Why: a rename moves nothing on disk or in the runtime.
+- Rejected: the name as identity (a rename would move or orphan the
+  container, mounts, worktree, history and Inbox threads); never reusing an
+  id at all (needs a record of every removed id; cleanup on `rm` is enough).
+- Code: `commands::run::unique_instance_id`, `commands::rename::rename_exact`,
+  `commands::resolve_instance`
+
+## Record first, roll back on cancel
+
+`run` records a provisional instance with a phase before any work. A
+failure keeps it `failed` for `rebuild` or `rm`; only a fresh `run` that
+was cancelled or stopped for an unapproved claim version rolls back, and a
+`rebuild` never does. Mechanism: [lifecycle](lifecycle.md#phases-and-failure).
+
+- Why: the instance can be watched and cancelled by name while it builds,
+  and a kept failure keeps its build log and container to debug. An
+  unapproved claim is an expected stop whose retry must find the name free.
+- Rejected: recording at the end (invisible, uncancellable while it
+  builds); cleaning up every failure (loses what you'd debug).
+- Code: `commands::run::progress::on_failure`, `commands::run::progress::rollback`
+
+## Drift by hash labels
+
+Containers carry `config_hash` (the merged sandbox table minus host-side
+keys applied without a recreate) and `build_hash` (dockerfile and local
+feature contents) labels. `commands::drift_decision` is the one rule for
+every site, and a missing label is never drift. Mechanism:
+[rebuild and drift](rebuild-and-drift.md).
+
+- Why: the label is the record, so no config history is kept, and old
+  containers don't flap.
+- Rejected: storing each container's config to diff (a second record to
+  keep in sync); hashing paths (misses a dockerfile edit); a missing label
+  as drift (every older container flaps). Build context and OCI features
+  aren't hashed: `rebuild --force`.
+- Code: `commands::drift_decision`, `config::sandbox_hash`,
+  `config::build_hash`, `config::sandbox_build_hash`
+
+## Service scope
+
+A service is `isolated` by default, one per instance on a per-instance
+network; `scope = "global"` shares one per config root. Who references a
+service is derived from `state.toml` and runtime labels each time, never
+stored. Mechanism: [services](services.md).
+
+- Why: isolation is the safe default and sharing an explicit choice; a
+  derived reference can't go stale.
+- Rejected: shared by default (agents corrupt each other's data); a stored
+  refcount (drifts the moment a command crashes). The cost is a runtime
+  listing per `gc`/`stop`/`rm`.
+- Code: `config::ServiceScope`, `commands::services::service_refs`,
+  `commands::services::gc`
+
+## Service rebuild in place
+
+`devsandbox service rebuild <name>` recreates a service and rewires running
+sandboxes without restarting them, on every runtime; `run` and `start` only
+warn about a drifted service. Mechanism:
+[rebuild and drift](rebuild-and-drift.md#service-rebuild).
+
+- Why: a service change shouldn't cost its sandboxes their processes and
+  unpersisted state; only open connections drop.
+- Rejected: recreating the sandboxes (that loss); `run`/`start` recreating
+  a drifted service (no command silently replaces a service).
+- Code: `commands::services::rebuild`, `runtime::Backend::wire_service_dns`
+
+## Native features
+
+Features are fetched with `curl` + `tar` (OCI refs or local folders),
+cached, and installed in a generated image laid out as the official CLI's;
+their entrypoints are chained at build time, ending with the image's own
+`ENTRYPOINT`. Mechanism: [images and features](images-and-features.md).
+
+- Why: one static binary, no Node or registry dependency, and feature
+  scripts still see what they expect.
+- Rejected: the `devcontainer` CLI or an OCI client crate (heavy
+  dependencies); run-time chaining as the CLI does (drops the image's
+  `ENTRYPOINT`). The cost: no `dependsOn`, cached tags never refresh.
+- Code: `features::download_and_extract`, `commands::run::image::entrypoint_wrapper`
+
+## Host user identity
+
+`identity = "host"` (the default) runs you inside with the host's uid/gid
+as the adopted account (`remoteUser`, else `containerUser`, else the
+image's `USER`), its name and home kept. A pure table turns the probed
+runtime mode into a plan, applied at create in the container layer by
+`devsbd identity apply`; `"image"` takes users literally. Mechanism:
+[identity](identity.md).
+
+- Why: the devcontainer user fields mean opposite things per runtime mode,
+  so bind-written files came out root- or subuid-owned depending on the
+  host; a create-time remap keeps one image good on every host.
+- Rejected: literal users by default (kept as `"image"`); a build-time
+  `usermod` layer (bakes the host uid in, breaks the cache); idmapped mounts
+  (best effort instead: the image's `/etc/passwd`, else 1000:1000); adding
+  `common-utils` implicitly (the config owns the image: root plus a warning).
+- Code: `runtime::identity::plan`, `commands::run::identity::plan_for`,
+  `commands::run::identity::probe`, `commands::run::facts::image_facts`
+
+## Browser sandbox
+
+The browser sandbox is kept where it can work: on docker, moby's default
+seccomp profile, pinned, plus rules allowing `CLONE_NEWUSER` and
+`CLONE_NEWPID` (`userns = false` opts out), AppArmor kept; the verdict is
+checked in the real container and the sandbox-off knobs set only when it
+fails; a root plan's browser runs at a non-root euid in a single-uid user
+namespace. Mechanism: [identity](identity.md#tool-environment).
+
+- Why: it keeps a renderer exploit away from the workspace and the agent
+  and docker sockets, which agents browsing untrusted pages need most.
+- Rejected: `--no-sandbox` everywhere (drops that barrier); AppArmor off
+  (Ubuntu then strips the new userns' capabilities); Playwright's looser
+  profile; checking in the canary (not the real profile and user); a
+  separate browser uid (unwritable profile dirs, foreign-owned files).
+- Code: `runtime::seccomp::profile`, `commands::run::tool_env::tool_env`,
+  `devsbd::BROWSER_WRAPPER`
+
+## Profile choice
+
+Only the user chooses an instance's profile (`run --profile`, else
+`last_profile`, else the first allowed; or a switch), never a control
+request. Only its name crosses machines, mapped by the opening host's own
+`profiles.toml`; a member takes an open only for an instance it attached to
+within `open::OPEN_ATTACH_WINDOW`, and a failed delivery is dropped.
+Mechanism: [profiles](profiles.md).
+
+- Why: a profile is a grant and a container's URL untrusted input; no
+  container or member may run a command on another host, change a profile,
+  or open pages on a desktop whose user never reached that instance.
+- Rejected: a container choosing its profile; a command or config sent with
+  the open (remote command execution); opens for any instance the sender
+  names; falling back to the instance's host (the user isn't there).
+- Code: `commands::run::profile::choose_profile`, `open::profile_to_send`,
+  `open::open_argv`, `serve::attaches::Attaches::attached_out`,
+  `serve::opens::route`
+
+## GPU requirements
+
+A GPU is asked for with the spec's `hostRequirements.gpu` only (on
+services too, as an extension), and the backend's GPU support supplies the
+flags. A required GPU that can't be had refuses the run before anything is
+built; `"optional"` warns and runs without. A worker lends one only under
+`[allow] gpus = true`. Mechanism: [lifecycle](lifecycle.md#gpus).
+
+- Why: devcontainer.json configs keep working, and a sandbox missing its
+  GPU fails later, further from the cause.
+- Rejected: a `gpus` key or device selection (off the spec); `runArgs`
+  pass-through (bypasses backend capabilities and lets arbitrary `--device`
+  past `check_run`); the devcontainers CLI's warn-and-run when required.
+- Code: `config::HostRequirements`, `commands::run::gpu::gpu_decision`,
+  `runtime::Backend::gpu_support`, `worker_policy::Policy::check_run`
+
+## Feature updates
+
+A feature's update runs in a throwaway container from the newest features
+image whose `devsandbox.updates` label lists it, under the sandbox's
+identity plan and argv guards, with only the update's dir writable (every
+sandbox mounts it read-only). The label written at build is the only
+source. Mechanism: [images and features](images-and-features.md#running-an-update).
+
+- Why: tools stay current without a rebuild, the update is trusted as much
+  as the feature's `install.sh`, and each image runs its own updater.
+- Rejected: sandboxes writing the shared binary (one changes what all run);
+  running updates on the host (gives feature code the host); the feature's
+  current metadata (an updater that moves breaks older images, and the
+  build hash can't tell).
+- Code: `commands::update::update`, `updates::to_label`, `updates::from_label`,
+  `serve::updates::pass`
+
+## Per-instance caches
+
+A `caches` entry is per instance by default
+(`shared-volumes/caches/<instance_id>/<dir>`, deleted by `rm`);
+`scope = "global"` is the only way to share one, and `run` warns about each
+global cache every time. Mechanism:
+[mounts and state](mounts-and-state.md#what-run-mounts).
+
+- Why: package managers trust their cache (cargo's `.crate`s, pnpm's mtime
+  check, a `CARGO_HOME` `rustc-wrapper`), so a shared one lets one sandbox
+  run code in all the others.
+- Rejected: shared by default; sharing cargo's data subdirs only (both
+  caches poisonable); a per-sandbox scope (its instances share `.git`
+  anyway); seeding from an instance's cache (warm starts come from the
+  daemon's [package store](../daemon/package-cache.md)).
+- Code: `commands::run::mounts::resolve_caches`,
+  `commands::run::mounts::global_cache_warning`

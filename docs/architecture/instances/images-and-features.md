@@ -164,9 +164,9 @@ Other metadata (`capAdd`, `init`, `dependsOn`, …) is not applied.
 
 `devsandbox update <name> [args…]` (`commands::update`,
 [reference](../../reference/update-cli.md)) runs a declared update now.
-The command is the feature's own code and runs where its `install.sh`
-ran, in a container from a features image built with it, never on the
-host: the newest image among the config's sandboxes whose
+The command runs in a container from a features image built with the
+feature, never on the host ([why](decisions.md#feature-updates)): the
+newest image among the config's sandboxes whose
 `devsandbox.updates` label lists the update (`features_image`,
 `Backend::image_labels`, `Backend::image_created`), with the `mount`,
 `source` and `command` that label gives, re-checked like a feature's
