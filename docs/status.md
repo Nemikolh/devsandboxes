@@ -18,6 +18,10 @@ limitation means editing this file in the same commit.
   wake on open). Next: endpoints over the fleet, then agent-to-agent
   reads. → [plan](plans/active/background-agents.md)
 
+- **docs**: decisions as one living `decisions.md` per architecture area
+  instead of append-only ADRs, then code comments cut down to boundaries.
+  → [plan](plans/active/decisions-and-comments.md)
+
 ## Planned
 
 Order: the orchestrator interface (to plan), helper-rpc

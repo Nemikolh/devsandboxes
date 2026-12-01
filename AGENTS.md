@@ -69,11 +69,13 @@ Per-module detail lives in `docs/architecture/<area>/` and in each module's
   limitations sections, code cited by path + symbol (never line numbers).
   A change to behavior updates the area's doc in the same commit, and
   `docs/status.md` (the only place for in progress / planned / parked /
-  known limitations) when it adds, fixes or parks something. Decisions
-  that still hold are ADRs in `decisions/` (a new one supersedes, old ones
-  aren't rewritten). Ideas not agreed yet live in
+  known limitations) when it adds, fixes or parks something. The rules
+  that shape an area, each with why and what was rejected, live in its
+  `architecture/<area>/decisions.md` (cross-cutting ones in
+  `architecture/decisions.md`), edited in place: a changed rule is
+  rewritten, one that stops holding is deleted. Ideas not agreed yet live in
   `plans/explore/<topic>.md` and move to `plans/active/<topic>.md` once
-  agreed (deleted if dropped); once shipped, an active plan's content moves into the living docs and the plan goes to
+  agreed (deleted if dropped); once shipped, an active plan's content moves into the living docs, its decisions into its area's `decisions.md`, and the plan goes to
   `plans/archive/` (banner on top), deleted once outdated. Skip
   `plans/archive/` unless asked about history. Names are topics, no
   `plan-` prefix or `-plan` suffix. `docs_links` (`tests/docs_links.rs`)

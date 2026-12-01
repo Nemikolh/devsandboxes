@@ -55,8 +55,10 @@ You orchestrate; subagents implement. You never let a subagent touch git.
    rollout step you were given):
    - what's now true lives in `docs/architecture/` / `docs/reference/`
      (verify it against the code, not the plan);
-   - decisions that will hold become ADRs in `docs/decisions/` (a new one
-     supersedes, old ones aren't rewritten);
+   - decisions that will hold go into the area's
+     `docs/architecture/<area>/decisions.md` (cross-cutting ones in
+     `docs/architecture/decisions.md`), edited in place: rewrite the rule
+     it changes, delete one it ends;
    - `docs/status.md`: drop the *In progress* line; add remaining work
      (*Planned* / *Parked*) and known limitations, one verified line each;
    - move the plan to `docs/plans/archive/` with the banner (see an

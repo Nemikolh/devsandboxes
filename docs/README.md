@@ -11,8 +11,9 @@ User-facing docs live in `site/` (and the config reference in
 2. The area doc for what you're touching (below). Each starts with when to
    read it and a `Code:` line.
 3. [status.md](status.md): what doesn't work yet, what's planned or parked.
-4. [decisions/](decisions/): before changing something that looks
-   deliberate.
+4. The area's `decisions.md` (`architecture/<area>/decisions.md`, or
+   `architecture/decisions.md` for cross-cutting rules): before changing
+   something that looks deliberate.
 
 ## Kinds of doc
 
@@ -20,10 +21,11 @@ User-facing docs live in `site/` (and the config reference in
 |---|---|---|
 | `architecture/` | how each area works | true now; changes in the same commit as the code |
 | `reference/` | exhaustive specs | true now; same commit as the code |
-| `decisions/` | decisions that still hold (ADRs) | append-only; a new ADR supersedes an old one |
+| `architecture/**/decisions.md` | the rules that shape an area, each with why and what was rejected | edited in place: a changed rule is rewritten, one that stops holding is deleted |
+| `decisions/` | old ADRs, being moved into the `decisions.md` files | not added to |
 | `status.md` | in progress, planned, parked, known limitations | the only place for state |
 | `plans/explore/` | ideas being explored, direction not agreed | one per topic; moves to `active/` once agreed, deleted if dropped |
-| `plans/active/` | work agreed, not done yet | one per topic; leaves once shipped |
+| `plans/active/` | work agreed, not done yet | one per topic; once shipped, its decisions go to the area's `decisions.md` and it moves to `archive/` |
 | `plans/archive/` | shipped plans kept for history | may be wrong; skip unless asked about history; deleted once outdated |
 
 ## Map

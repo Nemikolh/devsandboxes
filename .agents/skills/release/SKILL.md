@@ -13,7 +13,7 @@ The GitHub release body comes straight from `CHANGELOG.md`. `release.sh` renames
 
 - On `main`, working tree clean, up to date with `origin/main`.
 - `cargo test --workspace` passes.
-- The repo has the `RELEASE_SIGNING_KEY` secret: the ed25519 private key (PKCS#8 PEM) whose public half is `release-signing.pub`. The Release workflow signs `SHA256SUMS` with it and fails without it, or with a key that doesn't match; fleet members refuse a release without a valid `SHA256SUMS.sig` (ADR 0047).
+- The repo has the `RELEASE_SIGNING_KEY` secret: the ed25519 private key (PKCS#8 PEM) whose public half is `release-signing.pub`. The Release workflow signs `SHA256SUMS` with it and fails without it, or with a key that doesn't match; fleet members refuse a release without a valid `SHA256SUMS.sig` (`docs/architecture/daemon/decisions.md#signed-release-checksums`).
 - The user asked for a release. `release.sh` pushes a tag, which publishes to GitHub, crates.io and npm, and none of that can be undone.
 
 ## 2. Bring `## Unreleased` up to date
