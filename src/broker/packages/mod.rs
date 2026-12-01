@@ -46,28 +46,16 @@ use super::serve::{Respond, upstream_headers};
 use super::upstream::{self, Body, Length, Request, Response, Upstream};
 use store::{Entry, Hit, Store};
 
-/// How long a miss waits on its [`Peer`] before going upstream: a peer
-/// fill is a shortcut, never a stall.
 pub const PEER_WAIT: Duration = Duration::from_secs(3);
 
-/// A peer-filled entry's `Content-Type`: a pull carries none, and the
-/// registries answer tarballs with it.
 pub const PEER_CONTENT_TYPE: &str = "application/octet-stream";
 
-/// Where a miss is filled from before upstream: the fleet member that
-/// placed the caller's instance here.
 pub trait Peer: Send + Sync {
-    /// The blob kept there under URL key `key` ([`store::url_key`]), at
-    /// most `limit` bytes, pulled into `dest` with its sha256 checked; its
-    /// size.
     fn pull(&self, key: &str, limit: u64, dest: &Path) -> anyhow::Result<u64>;
 }
 
-/// The [`Peer`] a caller's instance record is filled from; `None` for an
-/// instance no other member placed.
 pub type Peers = Arc<dyn Fn(&crate::state::Instance) -> Option<Arc<dyn Peer>> + Send + Sync>;
 
-/// The upstream call: the broker's [`Upstream`], or a test's registry.
 pub trait Fetch: Sync {
     fn send(&self, req: Request<'_>) -> io::Result<Response>;
 }
@@ -80,23 +68,14 @@ impl Fetch for Upstream {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Served {
-    /// From the store, no upstream call.
     Hit,
-    /// Fetched and kept.
     Stored,
-    /// Pulled from the placing member ([`Peer`]) and kept, no upstream
-    /// call.
     Peer,
-    /// A tarball request fetched and not kept: not a whole `200`, larger
-    /// than the cap, a failed fetch, or one that waited on a fetch that
-    /// kept nothing.
     Missed,
-    /// Not a tarball request, or no store.
     Passed,
 }
 
 impl Served {
-    /// The `access.log` verdict.
     pub fn marker(self) -> &'static str {
         match self {
             Served::Hit => "hit",
@@ -108,36 +87,27 @@ impl Served {
     }
 }
 
-/// One request answered, for the caller's log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exchange {
     pub method: String,
     pub path: String,
-    /// What the client was answered; 0 when nothing was.
     pub status: u16,
     pub served: Served,
-    /// Why the exchange failed or was refused.
     pub reason: Option<String>,
-    /// The connection stays open for the next request.
     pub keep: bool,
 }
 
 pub struct Cache {
     store: Store,
     flights: Flights,
-    /// [`PEER_WAIT`] outside tests.
     peer_wait: Duration,
 }
 
 impl Cache {
-    /// The store at `dir`, capped at `max` bytes ([`Store::open`]).
     pub fn open(dir: &Path, max: u64) -> io::Result<Cache> {
         Ok(Cache { store: Store::open(dir, max)?, flights: Flights::default(), peer_wait: PEER_WAIT })
     }
 
-    /// Every request on `conn` for `host`, until either side closes or one
-    /// leaves the connection unusable; each one answered is `log`ged. A
-    /// tarball miss asks `peer` first.
     pub fn serve<S: Read + Write>(
         &self,
         fetch: &dyn Fetch,
@@ -149,7 +119,6 @@ impl Cache {
         serve_each(conn, log, |head, conn| self.request(fetch, peer, host, head, conn));
     }
 
-    /// One request, its head read from `conn` (which sits at its body).
     pub fn request<S: Read + Write>(
         &self,
         fetch: &dyn Fetch,
@@ -205,7 +174,6 @@ impl Cache {
                 return self.fetch(fetch, url, head, keep, w, None, x);
             }
         };
-        // A fetch that ended between the lookup and the join.
         if let Some(hit) = self.store.lookup(url) {
             return answer_hit(hit, head, keep, w, x);
         }
@@ -220,9 +188,6 @@ impl Cache {
         self.fetch(fetch, url, head, keep, w, Some(&lead), x)
     }
 
-    /// `url`'s blob pulled from `peer` and committed, within `peer_wait`;
-    /// why not. The pull runs on a thread of its own: one given up on
-    /// removes what it pulled, so a late blob never lands.
     fn peer_fill(&self, peer: &Arc<dyn Peer>, url: &str) -> Result<(), String> {
         let (tmp, file) = self.store.temp().map_err(|e| e.to_string())?;
         drop(file);
@@ -231,8 +196,6 @@ impl Cache {
         let (peer, key, dest, max, theirs) = (Arc::clone(peer), store::url_key(url), tmp.clone(), self.store.max(), Arc::clone(&slot));
         let spawned = std::thread::Builder::new().name("packages-peer".into()).spawn(move || {
             let got = peer.pull(&key, max, &dest).map_err(|e| format!("{e:#}"));
-            // Taken and sent under the lock, so a waiter that took the
-            // sender first knows nothing will be sent.
             let mut slot = theirs.lock().unwrap_or_else(|e| e.into_inner());
             match slot.take() {
                 Some(tx) => {
@@ -251,7 +214,6 @@ impl Cache {
             Ok(got) => got,
             Err(_) => match slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 Some(_) => return Err(format!("no blob from the peer within {}s", self.peer_wait.as_secs_f32())),
-                // The pull ended meanwhile: its answer is in.
                 None => rx.try_recv().unwrap_or_else(|_| Err("the peer's pull ended without an answer".into())),
             },
         };
@@ -269,9 +231,7 @@ impl Cache {
         committed
     }
 
-    /// A tarball fetched upstream and answered; kept when `lead` is this
-    /// URL's fetch and the answer is [`fillable`].
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "one upstream fetch: the fetcher, request, keep-alive, writer, flight lead and exchange log")]
     fn fetch(
         &self,
         fetch: &dyn Fetch,
@@ -311,8 +271,6 @@ impl Cache {
         resp.body = Box::new(Tee(fill.clone()));
         let answered = respond(resp, http10, keep, w);
         let mut fill = fill.lock().unwrap_or_else(|e| e.into_inner());
-        // A client gone mid-body still leaves the tarball whole for the
-        // requests waiting on this fetch, and the next ones.
         fill.drain();
         let stored = fill.finish(url, expected, content_type).map(|entry| self.store.commit(&tmp, &entry));
         match stored {
@@ -329,7 +287,6 @@ impl Cache {
     }
 }
 
-/// The size and hex sha256 of the file at `path`.
 fn hash_file(path: &Path) -> io::Result<(u64, String)> {
     let mut file = std::fs::File::open(path)?;
     let mut hash = Sha256::new();
@@ -346,7 +303,6 @@ fn hash_file(path: &Path) -> io::Result<(u64, String)> {
     }
 }
 
-/// [`Cache::serve`] without a store: every request passed through, none kept.
 pub fn pass_through<S: Read + Write>(fetch: &dyn Fetch, host: &str, conn: &mut BufReader<S>, log: &mut dyn FnMut(&Exchange)) {
     serve_each(conn, log, |head, conn| {
         let path = head.target.path().to_string();
@@ -362,8 +318,6 @@ pub fn pass_through<S: Read + Write>(fetch: &dyn Fetch, host: &str, conn: &mut B
     });
 }
 
-/// Each request on `conn` answered by `one`, until either side closes or one
-/// leaves the connection unusable.
 fn serve_each<S: Read + Write>(
     conn: &mut BufReader<S>,
     log: &mut dyn FnMut(&Exchange),
@@ -398,8 +352,6 @@ fn serve_each<S: Read + Write>(
     }
 }
 
-/// A request the store may answer and keep: an immutable tarball, and
-/// never a private one (credentials or a session on the request).
 pub fn keepable(host: &str, head: &RequestHead) -> bool {
     head.method == "GET"
         && head.framing == Framing::Empty
@@ -408,9 +360,6 @@ pub fn keepable(host: &str, head: &RequestHead) -> bool {
         && tarball::is_tarball(host, head.target.path())
 }
 
-/// A whole `200` whose end the framing proves (a `Content-Length` within
-/// `max`, or chunked) and as the upstream sent it: a body delimited by the
-/// connection's end can't tell a drop from its end.
 fn fillable(resp: &Response, max: u64) -> bool {
     resp.status == 200
         && resp.decoded.is_none()
@@ -421,8 +370,6 @@ fn fillable(resp: &Response, max: u64) -> bool {
         }
 }
 
-/// Anything not kept: the request and its body streamed upstream, the
-/// answer streamed back.
 fn pass<S: Read + Write>(fetch: &dyn Fetch, url: &str, head: &RequestHead, conn: &mut BufReader<S>, x: &mut Exchange) -> io::Result<bool> {
     if head.expect_continue {
         conn.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
@@ -470,7 +417,6 @@ fn respond(resp: Response, http10: bool, keep: bool, w: &mut dyn Write) -> io::R
     Respond::plain(http10, keep).write(resp, w, &mut Line::default())
 }
 
-/// A call that couldn't be made, answered as the broker answers one.
 fn failed(url: &str, e: &io::Error, keep: bool, w: &mut dyn Write, x: &mut Exchange) -> io::Result<bool> {
     let status = super::refusal(e)
         .map(|h| h.status())
@@ -486,16 +432,12 @@ fn failed(url: &str, e: &io::Error, keep: bool, w: &mut dyn Write, x: &mut Excha
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
     Open,
-    /// The upstream body ended where its framing says.
     Complete,
-    /// It failed: cut short, malformed, timed out.
     Broken,
 }
 
-/// An upstream body on its way to the client and into a temp file.
 struct Fill {
     body: Box<dyn Read + Send>,
-    /// `None` once the blob is given up (over the cap, a write failed).
     file: Option<BufWriter<std::fs::File>>,
     hash: Sha256,
     size: u64,
@@ -529,7 +471,6 @@ impl Fill {
         Ok(n)
     }
 
-    /// The rest of the body into the file, when it's still wanted.
     fn drain(&mut self) {
         let mut buf = vec![0u8; 16 * 1024];
         while self.end == End::Open && self.file.is_some() {
@@ -542,7 +483,6 @@ impl Fill {
         }
     }
 
-    /// The entry for the blob, once whole and synced to disk.
     fn finish(&mut self, url: &str, expected: Option<u64>, content_type: Option<String>) -> Option<Entry> {
         if self.end != End::Complete || expected.is_some_and(|n| n != self.size) {
             return None;
@@ -558,8 +498,6 @@ impl Fill {
     }
 }
 
-/// The response body [`Respond`] reads, through the [`Fill`] the fetch
-/// finishes after it.
 struct Tee(Arc<Mutex<Fill>>);
 
 impl Read for Tee {
@@ -568,7 +506,6 @@ impl Read for Tee {
     }
 }
 
-/// The URLs being fetched to be kept, each with the requests waiting on it.
 #[derive(Default)]
 struct Flights(Mutex<HashMap<String, Arc<Flight>>>);
 
@@ -583,8 +520,6 @@ enum Role<'a> {
     Wait(Arc<Flight>),
 }
 
-/// This request fetches the URL; dropped (even by a panic), the waiters
-/// wake.
 struct Lead<'a> {
     flights: &'a Flights,
     url: String,

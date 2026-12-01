@@ -77,7 +77,6 @@ fn a_search_outside_the_fence_is_made_public_only_or_goes_anonymous() {
     let public = |q: &str| Search::Public { q: format!("{q} is:public") };
     let code = |repos: &[&str]| Search::Code { repos: repos.iter().map(|r| r.to_string()).collect() };
     let cases = [
-        // (q, any other search, a code search)
         ("repo:o/r the", Search::Scoped, Search::Scoped),
         ("repo:o/r is:private", Search::Scoped, Search::Scoped),
         ("the", public("the"), Search::Anonymous),

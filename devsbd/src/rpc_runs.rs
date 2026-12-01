@@ -19,6 +19,23 @@
 //! stream until the run isn't running or `timeout` passes (`state` then
 //! `running`). Both poll the runs dir in here (`runs::POLL`) and stop early
 //! when the caller hangs up (`Out::gone`).
+//!
+//! `run.start` is `devsbd run start --cwd <cwd> -- <argv>` run as `user`
+//! (what `<runtime> exec -u <user> -w <cwd> -e …` gives the exec path): the
+//! run's dir (lchowned, never through a link) is handed to that user so the
+//! supervisor, started as them, can append to it and they can `rm` it, with
+//! `HOME` (and `USER`) from passwd like `devsbd boot`, over this daemon's env
+//! plus `env`; without `user`, as the daemon itself. `user` resolves against
+//! this container's passwd/group with the groups `docker exec -u` would give
+//! it, so a run needing e.g. the `docker` group's socket works on both paths.
+//! `switch_user` is the whole switch as one `pre_exec` hook (`setgroups`,
+//! `setgid`, `setuid`, in that order, each needing the privileges the next
+//! one drops, each checked): `CommandExt::uid`/`gid` make std call
+//! `setgroups(0)`, `CommandExt::groups` is unstable, and a hook runs after
+//! std's own id switch so it can't add the groups back. Between fork and exec
+//! only async-signal-safe calls run: `groups` is allocated before the fork and
+//! the hook only reads it. A supervisor this daemon spawned is waited for so
+//! it doesn't stay a zombie.
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -42,7 +59,6 @@ fn id(call: &Call) -> Result<&str, Record> {
     call.params.str("id").ok_or_else(|| bad(format!("{} needs `id`", call.method)))
 }
 
-/// An optional non-negative integer param.
 fn uint(call: &Call, key: &str) -> Result<Option<u64>, Record> {
     match call.params.get(key) {
         None | Some(Json::Null) => Ok(None),
@@ -51,7 +67,6 @@ fn uint(call: &Call, key: &str) -> Result<Option<u64>, Record> {
     }
 }
 
-/// An optional bool param (absent = false).
 fn flag(call: &Call, key: &str) -> Result<bool, Record> {
     match call.params.get(key) {
         None | Some(Json::Null) => Ok(false),
@@ -64,12 +79,6 @@ fn state_obj(state: State) -> Obj {
     Obj::new().with("state", state.label())
 }
 
-/// `run.start`: as `devsbd run start --cwd <cwd> -- <argv>` run as `user`
-/// (what `<runtime> exec -u <user> -w <cwd> -e …` gives the exec path): the
-/// run's dir handed to that user, then its supervisor started as them (their
-/// supplementary groups included, [`switch_user`]) with `HOME` (and `USER`)
-/// from passwd, like `devsbd boot`, over this daemon's env plus `env`.
-/// Without `user`, as the daemon itself.
 pub fn start(ctx: &Ctx, call: &Call, _: &mut Out) -> Record {
     let p = &call.params;
     let Some(argv) = p.strs("argv").filter(|a| !a.is_empty()) else {
@@ -113,8 +122,6 @@ pub fn start(ctx: &Ctx, call: &Call, _: &mut Out) -> Record {
     }
 }
 
-/// `user` (`name|uid[:group|gid]`) against this container's passwd/group,
-/// with the groups `docker exec -u` would give it ([`supplementary_groups`]).
 pub(crate) fn lookup(user: &str) -> Option<(Account, Vec<u32>)> {
     let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
     let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
@@ -123,15 +130,6 @@ pub(crate) fn lookup(user: &str) -> Option<(Account, Vec<u32>)> {
     Some((a, groups))
 }
 
-/// Make `cmd`'s child `uid`/`gid` with supplementary `groups`, as `docker
-/// exec -u` does (a run needing e.g. the `docker` group's socket works on
-/// both paths). Not `CommandExt::uid`/`gid`: std then calls `setgroups(0)`,
-/// clearing them, and `CommandExt::groups` is unstable; a `pre_exec` hook
-/// runs after std's own id switch, so it can't add them back after one
-/// either. So the whole switch is the hook: `setgroups`, `setgid`, `setuid`,
-/// in that order (each needs the privileges the next one drops), each
-/// checked. Between fork and exec only async-signal-safe calls: `groups` is
-/// allocated here, before the fork, and the hook only reads it.
 pub(crate) fn switch_user(cmd: &mut std::process::Command, uid: u32, gid: u32, groups: Vec<u32>) {
     #[cfg(target_os = "linux")]
     type Count = usize;
@@ -144,25 +142,17 @@ pub(crate) fn switch_user(cmd: &mut std::process::Command, uid: u32, gid: u32, g
     }
     let hook = move || {
         let check = |rc: i32| if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
-        // SAFETY: plain syscall wrappers; `groups` outlives the calls and
-        // isn't resized, so its pointer and length stay valid.
         unsafe {
             check(setgroups(groups.len() as Count, groups.as_ptr()))?;
             check(setgid(gid))?;
             check(setuid(uid))
         }
     };
-    // SAFETY: the hook only makes the syscalls above and builds an
-    // `io::Error` from errno, which doesn't allocate.
     unsafe {
         cmd.pre_exec(hook);
     }
 }
 
-/// Chown a fresh run dir and the files `create` wrote to `a`, so its
-/// supervisor (running as `a`) can append to it and `a` can `rm` it, as if
-/// `a` had run `devsbd run start` (a session's dir holds the same files).
-/// `lchown`: never through a link.
 pub(crate) fn hand_over(dir: &Path, a: &Account) -> std::io::Result<()> {
     use std::os::unix::fs::lchown;
     for path in [dir.to_path_buf(), dir.join("argv"), dir.join("meta")] {
@@ -171,15 +161,12 @@ pub(crate) fn hand_over(dir: &Path, a: &Account) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Wait for a supervisor this daemon spawned, so it doesn't stay a zombie
-/// (its cmdline empty: `runs::is_supervisor` already reads that as gone).
 pub(crate) fn reap(mut child: Child) {
     let _ = std::thread::Builder::new().name("run-reap".into()).stack_size(32 * 1024).spawn(move || {
         let _ = child.wait();
     });
 }
 
-/// `run.ls`: `run ls`' lines.
 pub fn ls(ctx: &Ctx, _: &Call, _: &mut Out) -> Record {
     match runs::ls(&ctx.runs) {
         Ok(text) => Record::Result(Obj::new().with("runs", text.lines().map(str::to_string).collect::<Vec<_>>())),
@@ -187,14 +174,12 @@ pub fn ls(ctx: &Ctx, _: &Call, _: &mut Out) -> Record {
     }
 }
 
-/// `run.logs`: see the module doc.
 pub fn logs(ctx: &Ctx, call: &Call, out: &mut Out) -> Record {
     let (id, mut offset, follow) = match (id(call), uint(call, "offset"), flag(call, "follow")) {
         (Ok(id), Ok(offset), Ok(follow)) => (id, offset.unwrap_or(0), follow),
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
     };
-    // Set once the run is seen ended: the next empty read is the end.
-    let mut ended = None;
+    let mut ended_awaiting_final_read = None;
     loop {
         let chunk = match runs::read_chunk(&ctx.runs, id, offset, MAX_CHUNK) {
             Ok(chunk) => chunk,
@@ -212,7 +197,7 @@ pub fn logs(ctx: &Ctx, call: &Call, out: &mut Out) -> Record {
         if !follow {
             return Record::Result(Obj::new().with("offset", offset as i64));
         }
-        if let Some(state) = ended {
+        if let Some(state) = ended_awaiting_final_read {
             return Record::Result(state_obj(state).with("offset", offset as i64));
         }
         let state = match runs::run_dir(&ctx.runs, id).and_then(|dir| runs::load_state(&dir, id)) {
@@ -220,8 +205,7 @@ pub fn logs(ctx: &Ctx, call: &Call, out: &mut Out) -> Record {
             Err(e) => return failed(e),
         };
         if state != State::Running {
-            // Read once more: it may have written more before it ended.
-            ended = Some(state);
+            ended_awaiting_final_read = Some(state);
             continue;
         }
         if out.gone() {
@@ -231,7 +215,6 @@ pub fn logs(ctx: &Ctx, call: &Call, out: &mut Out) -> Record {
     }
 }
 
-/// `run.wait`: see the module doc. `timeout` defaults as `run wait`'s.
 pub fn wait(ctx: &Ctx, call: &Call, out: &mut Out) -> Record {
     let (id, timeout) = match (id(call), uint(call, "timeout")) {
         (Ok(id), Ok(t)) => (id, Duration::from_secs(t.unwrap_or(runs::DEFAULT_WAIT))),
@@ -261,7 +244,6 @@ pub fn wait(ctx: &Ctx, call: &Call, out: &mut Out) -> Record {
     }
 }
 
-/// `run.rm`: as `run rm [--force]`.
 pub fn rm(ctx: &Ctx, call: &Call, _: &mut Out) -> Record {
     let (id, force) = match (id(call), flag(call, "force")) {
         (Ok(id), Ok(force)) => (id, force),
@@ -273,7 +255,6 @@ pub fn rm(ctx: &Ctx, call: &Call, _: &mut Out) -> Record {
     }
 }
 
-/// `run.prune`: as `run prune [--keep N]`.
 pub fn prune(ctx: &Ctx, call: &Call, _: &mut Out) -> Record {
     let keep = match uint(call, "keep") {
         Ok(keep) => usize::try_from(keep.unwrap_or(0)).unwrap_or(usize::MAX),
@@ -300,7 +281,6 @@ mod tests {
         root
     }
 
-    /// The test binary as the supervisor (`runs::tests::supervisor_process`).
     fn supervisor(root: &Path, id: &str) -> Command {
         crate::runs::tests::test_supervisor(&std::env::current_exe().unwrap(), root, id)
     }
@@ -317,7 +297,6 @@ mod tests {
         Call { method: method.into(), params, ..Call::default() }
     }
 
-    /// Every record a call answers, in-process.
     fn records(ctx: &Ctx, method: &str, params: Obj) -> Vec<Record> {
         let mut wire = Vec::new();
         let last = {
@@ -360,9 +339,6 @@ mod tests {
         result(&recs).str("id").expect("an id").to_string()
     }
 
-    /// start → wait (events, then the end) → logs (one chunk, offsets, and a
-    /// follow that ends with the run) → ls → rm / prune, over a real
-    /// supervisor process.
     #[test]
     fn runs_over_rpc_end_to_end() {
         let root = temp_root("e2e");
@@ -383,7 +359,6 @@ mod tests {
         let recs = records(&ctx, "run.logs", Obj::new().with("id", id.as_str()).with("offset", 99i64));
         assert_eq!(recs, [Record::Result(Obj::new().with("offset", 99i64))], "nothing past the end");
 
-        // `follow` on a live run: every chunk, then its end.
         let id2 = start(&ctx, &["sh", "-c", "echo a; sleep 0.5; echo b"], Vec::new());
         let recs = records(&ctx, "run.logs", Obj::new().with("id", id2.as_str()).with("follow", true));
         assert_eq!(stdout(&recs), b"a\nb\n");
@@ -401,8 +376,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// `run.wait` on a live run ends at its timeout, `running`; a run that
-    /// already ended answers at once, no event.
     #[test]
     fn wait_times_out_and_answers_ended_runs_at_once() {
         let root = temp_root("wait");
@@ -422,8 +395,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// The child gets exactly the uid, gid and supplementary groups asked
-    /// for. Needs root to switch; skipped otherwise.
     #[test]
     fn switch_user_sets_ids_and_supplementary_groups() {
         if !std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0).unwrap_or(false) {
@@ -474,8 +445,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Over a mux pair: `follow` is one held stream whose records arrive
-    /// while the run is still going, ending with the run.
     #[test]
     fn follow_streams_over_a_mux_pair() {
         let root = temp_root("mux");
@@ -487,7 +456,6 @@ mod tests {
         let recs = round_trip(&host, 1, &[follow]);
         assert_eq!(stdout(&recs), b"one\ntwo\n");
         assert_eq!(result(&recs).str("state"), Some("exited 0"));
-        // A non-root daemon serves the reads but not `run.start`.
         let start = Record::Call(call("run.start", Obj::new().with("argv", strings(&["true"]))));
         assert!(matches!(&round_trip(&host, 2, &[start])[..], [Record::Error { code: c, .. }] if c == code::UNKNOWN_METHOD));
         let _ = fs::remove_dir_all(&root);

@@ -2,20 +2,20 @@
 //! (docs/architecture/credentials/fence.md): which remote URLs a folder's
 //! record keeps, and the `owner/repo` each `github.com` one names. Pure but
 //! for [`ssh_hostname`], the one host call, which callers inject.
+//!
+//! A recorded host reaches `ssh -G`, which substitutes it (`%h`) into a
+//! user's `Match exec` commands, so only [`ssh_safe_host`] names are kept or
+//! resolved.
 
 use std::process::{Command, Stdio};
 
 use anyhow::{Result, bail};
 
-/// A remote URL that names a network host: `<scheme>://` for a scheme in
-/// [`SCHEMES`], or scp form `[user@]host:path`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Remote<'a> {
     pub scheme: Scheme,
-    /// Lowercase.
     pub host: String,
     pub port: Option<&'a str>,
-    /// After the host: `/o/r.git` (URL form), `o/r.git` (scp form).
     pub path: &'a str,
 }
 
@@ -24,7 +24,6 @@ pub(crate) enum Scheme {
     Https,
     Http,
     Git,
-    /// `ssh://`, `git+ssh://`, `ssh+git://` and scp form.
     Ssh,
 }
 
@@ -37,14 +36,8 @@ const SCHEMES: [(&str, Scheme); 6] = [
     ("ssh+git", Scheme::Ssh),
 ];
 
-/// The hosts GitHub serves git over ssh on (`ssh.github.com`: port 443).
 const GITHUB_SSH: [&str; 2] = ["github.com", "ssh.github.com"];
 
-/// `url` as a [`Remote`], or `None` for what a folder's record drops: a
-/// host path, `file://`, `ext::` and every other `<transport>::` remote
-/// helper, a scheme outside [`SCHEMES`], and any host that isn't
-/// [`plain_host`] (an IPv6 literal, a leading `-` ssh would read as an
-/// option).
 pub(crate) fn parse(url: &str) -> Option<Remote<'_>> {
     if url.contains("::") || url.chars().any(|c| c.is_control() || c == ' ') {
         return None;
@@ -58,39 +51,28 @@ pub(crate) fn parse(url: &str) -> Option<Remote<'_>> {
             Some(_) => return None,
             None => (hostport, None),
         };
-        return plain_host(host).then(|| Remote { scheme, host: host.to_ascii_lowercase(), port, path });
+        return ssh_safe_host(host).then(|| Remote { scheme, host: host.to_ascii_lowercase(), port, path });
     }
-    // git's rule: a `:` before any `/` makes it scp form, else a path.
     let colon = url.find(':')?;
     if url[..colon].contains('/') {
         return None;
     }
     let (userhost, path) = (&url[..colon], &url[colon + 1..]);
     let host = userhost.rsplit_once('@').map_or(userhost, |(_, h)| h);
-    plain_host(host).then(|| Remote { scheme: Scheme::Ssh, host: host.to_ascii_lowercase(), port: None, path })
+    ssh_safe_host(host).then(|| Remote { scheme: Scheme::Ssh, host: host.to_ascii_lowercase(), port: None, path })
 }
 
-/// A name `ssh -G` may be handed: letters, digits, `.`, `-`, `_`, starting
-/// with a letter or digit, at most 253 bytes. `.git/config` wrote it, and
-/// ssh substitutes it (`%h`) into a user's `Match exec` commands.
-pub(crate) fn plain_host(host: &str) -> bool {
+pub(crate) fn ssh_safe_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
         && host.starts_with(|c: char| c.is_ascii_alphanumeric())
         && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-/// The `owner/repo` (normalized: [`normalize`]) a recorded remote URL names
-/// on GitHub: `https://github.com/…`, `ssh://[user@]github.com/…` or scp
-/// `[user@]github.com:…`, an ssh host resolved through `resolve` (an alias
-/// such as `github-work`, `ssh -G`'s `hostname`) when it isn't GitHub's
-/// own. `None`: not a GitHub repo URL.
 pub(crate) fn github_repo(url: &str, resolve: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
     github_parts(url, resolve).map(|(_, repo)| repo)
 }
 
-/// [`github_repo`] with the owner as `url` spells it: git's `insteadOf`
-/// matches case-sensitively, so a rewrite naming the owner must too.
 pub(crate) fn github_parts<'a>(
     url: &'a str,
     resolve: &mut dyn FnMut(&str) -> Option<String>,
@@ -118,11 +100,6 @@ pub(crate) fn github_parts<'a>(
     Some((owner, normalize(owner, repo)?))
 }
 
-/// `owner/repo` lowercased, `.wiki.git` or `.git` dropped from `repo`;
-/// `None` for anything GitHub wouldn't name a repo by: an empty or `.`/`..`
-/// part, another segment, an encoded or other character outside GitHub's
-/// sets (owners `[A-Za-z0-9-]`, repos `[A-Za-z0-9._-]`). Strict, never
-/// decoded (github-and-sentry-access, *Matching*).
 pub(crate) fn normalize(owner: &str, repo: &str) -> Option<String> {
     let repo = repo.strip_suffix(".wiki.git").or_else(|| repo.strip_suffix(".git")).unwrap_or(repo);
     let owner_ok = !owner.is_empty() && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
@@ -131,8 +108,6 @@ pub(crate) fn normalize(owner: &str, repo: &str) -> Option<String> {
     (owner_ok && repo_ok).then(|| format!("{}/{}", owner.to_ascii_lowercase(), repo.to_ascii_lowercase()))
 }
 
-/// `access forget`'s `<repo>`: `owner/repo`, or a GitHub URL of it (no
-/// alias resolved).
 pub(crate) fn repo_arg(arg: &str) -> Result<String> {
     let direct = arg.split_once('/').and_then(|(o, r)| normalize(o, r));
     match direct.or_else(|| github_repo(arg, &mut |_| None)) {
@@ -141,7 +116,6 @@ pub(crate) fn repo_arg(arg: &str) -> Result<String> {
     }
 }
 
-/// The `hostname` line of `ssh -G` output (`hostname github.com`).
 pub(crate) fn ssh_g_hostname(out: &str) -> Option<String> {
     out.lines()
         .filter_map(|l| l.split_once(' '))
@@ -150,11 +124,8 @@ pub(crate) fn ssh_g_hostname(out: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// The host this user's ssh config resolves `alias` to (`ssh -G -- alias`,
-/// no connection made); `None` for an alias that isn't [`plain_host`], or
-/// no ssh.
 pub(crate) fn ssh_hostname(alias: &str) -> Option<String> {
-    if !plain_host(alias) {
+    if !ssh_safe_host(alias) {
         return None;
     }
     let out = Command::new("ssh")
@@ -199,7 +170,6 @@ mod tests {
             ("git@ssh.github.com:o/r", Some("o/r")),
             ("git@github-work:Work/Svc.git", Some("work/svc")),
             ("ssh://git@gh443/o/r", Some("o/r")),
-            // Not GitHub repos.
             ("https://gitlab.com/o/r", None),
             ("http://github.com/o/r", None),
             ("git://github.com/o/r", None),
@@ -218,7 +188,6 @@ mod tests {
             ("https://github.com/o/.git", None),
             ("https://github.com/o_x/r", None),
             ("git@evil.example:o/r", None),
-            // Dropped outright.
             ("ext::ssh -o ProxyCommand=x github.com %S o/r", None),
             ("file:///home/u/o/r", None),
             ("/home/u/github.com:o/r", None),
@@ -255,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_only_plain_host_aliases() {
+    fn resolves_only_ssh_safe_host_aliases() {
         let mut asked = Vec::new();
         let mut resolve = |a: &str| {
             asked.push(a.to_string());
@@ -266,9 +235,9 @@ mod tests {
         assert_eq!(github_repo("https://gh-alias/o/r", &mut resolve), None, "https never resolves aliases");
         assert_eq!(asked, ["work_gh"]);
         for bad in ["", "-oProxyCommand", ".x", "a b", "a;b", "a%h", &"a".repeat(254)] {
-            assert!(!plain_host(bad), "{bad}");
+            assert!(!ssh_safe_host(bad), "{bad}");
         }
-        assert!(plain_host("github-work.example_1"));
+        assert!(ssh_safe_host("github-work.example_1"));
         assert_eq!(ssh_hostname("$(x)"), None);
     }
 

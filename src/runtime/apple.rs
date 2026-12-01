@@ -3,6 +3,14 @@
 //! `ls` are JSON-only (no Go templates, no `--filter`), there is no `network
 //! connect`, no `--network-alias` and no `top`, and `logs` tails with `-n`.
 //! JSON keys are the Swift property names verbatim (no key strategy).
+//!
+//! There is no `top`, so a process list asks `ps` inside the container (pids
+//! then live in the container's namespace and can be signalled). Every
+//! network is attached at `run`. A service alias is wired by rewriting
+//! `/etc/hosts` in place (no rename, so it works when the file is a mount)
+//! from a shell script, which is why aliases and addresses must pass
+//! `shell_safe_hosts_token`. Every container is its own VM, so facts are read
+//! fresh and there is no engine host to report.
 
 use std::collections::BTreeMap;
 
@@ -16,7 +24,6 @@ use super::{
 
 pub struct AppleContainer;
 
-/// Element of `container inspect` / `container ls --format json`.
 #[derive(Debug, Deserialize)]
 struct ManagedContainer {
     id: String,
@@ -32,7 +39,6 @@ struct Configuration {
     image: Option<Image>,
     #[serde(default)]
     labels: BTreeMap<String, String>,
-    /// Shape not pinned; scanned for a `hostPort` key.
     #[serde(rename = "publishedPorts", default)]
     published_ports: Vec<serde_json::Value>,
 }
@@ -45,7 +51,6 @@ struct Image {
 
 #[derive(Debug, Default, Deserialize)]
 struct Status {
-    /// `running` | `stopped` | `stopping` | `unknown`.
     #[serde(default)]
     state: String,
     #[serde(default)]
@@ -54,7 +59,6 @@ struct Status {
 
 #[derive(Debug, Deserialize)]
 struct Attachment {
-    /// CIDR form, e.g. `192.168.64.3/24`.
     #[serde(rename = "ipv4Address", default)]
     ipv4_address: Option<String>,
 }
@@ -78,7 +82,6 @@ impl ManagedContainer {
         }
     }
 
-    /// First IPv4 address without its prefix length.
     fn ipv4(&self) -> Option<&str> {
         self.status
             .networks
@@ -88,10 +91,6 @@ impl ManagedContainer {
     }
 }
 
-/// Whether any container in a `ls --format json` array names `network` in its
-/// attachments: `status.networks` (a running one's) or
-/// `configuration.networks` (what a stopped one rejoins), as objects with a
-/// `network` key or bare names.
 fn attached_to(json: &str, network: &str) -> Result<bool> {
     let containers: Vec<serde_json::Value> = serde_json::from_str(json).context("unexpected `container` JSON")?;
     Ok(containers.iter().any(|c| {
@@ -108,8 +107,6 @@ fn parse_containers(json: &str) -> Result<Vec<ManagedContainer>> {
 }
 
 impl AppleContainer {
-    /// `inspect <name>`, `None` when the container does not exist (inspect
-    /// exits non-zero for unknown ids).
     fn inspect_one(&self, name: &str) -> Result<Option<ManagedContainer>> {
         let Ok(out) = self.output_quiet(&["inspect", name]) else {
             return Ok(None);
@@ -118,8 +115,6 @@ impl AppleContainer {
     }
 }
 
-/// Element of `container stats --format json`. Counters are raw; a single
-/// sample has no CPU percentage.
 #[derive(Debug, Deserialize)]
 struct Stats {
     id: String,
@@ -147,7 +142,6 @@ fn parse_stats(json: &str) -> Result<Vec<StatsRow>> {
         .collect())
 }
 
-/// Element of `container system version --format json`: `[cli, server?]`.
 #[derive(Debug, Deserialize)]
 struct VersionInfo {
     version: String,
@@ -156,22 +150,16 @@ struct VersionInfo {
 fn parse_version(json: &str) -> Result<String> {
     let versions: Vec<VersionInfo> =
         serde_json::from_str(json).context("unexpected `container system version` JSON")?;
-    // The API server entry (index 1) is present only when it answers; fall
-    // back to the CLI's own version.
     versions
         .last()
         .map(|v| v.version.clone())
         .context("empty version list")
 }
 
-/// Aliases and addresses are interpolated into a shell script; keep them to
-/// hostname/IP characters so quoting can't be broken.
-fn hosts_token_ok(s: &str) -> bool {
+fn shell_safe_hosts_token(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
 }
 
-/// `sh -c` script that replaces `alias`'s `/etc/hosts` line with `ip alias`.
-/// Rewrites in place (no rename) so it also works when `/etc/hosts` is a mount.
 fn hosts_script(entries: &[(String, String)]) -> String {
     let mut script = String::from("set -e; h=/etc/hosts; ");
     for (ip, alias) in entries {
@@ -243,8 +231,6 @@ impl Backend for AppleContainer {
     }
 
     fn proc_list(&self, container: &str) -> Result<ProcList> {
-        // No `top` subcommand; ask procps inside the container instead, so pids
-        // are container-namespace and signalable.
         let mut exec = vec!["exec", container];
         exec.extend_from_slice(&PROC_PS_ARGS);
         let text = self.output_quiet(&exec)?;
@@ -263,7 +249,6 @@ impl Backend for AppleContainer {
     }
 
     fn connect_networks(&self, _container: &str, _networks: &[String]) -> Result<()> {
-        // All networks were attached at `run`; there is no `network connect`.
         Ok(())
     }
 
@@ -283,7 +268,7 @@ impl Backend for AppleContainer {
             let ip = service.ipv4().with_context(|| {
                 format!("service container `{}` has no IPv4 address yet", endpoint.container)
             })?;
-            if !hosts_token_ok(&endpoint.alias) || !hosts_token_ok(ip) {
+            if !shell_safe_hosts_token(&endpoint.alias) || !shell_safe_hosts_token(ip) {
                 bail!("cannot map service `{}` to `{ip}` in /etc/hosts", endpoint.alias);
             }
             entries.push((ip.to_string(), endpoint.alias.clone()));
@@ -331,8 +316,6 @@ impl Backend for AppleContainer {
         parse_image_env(&out, oci_arch(std::env::consts::ARCH))
     }
 
-    /// Facts are read fresh each time: env is one inspect, and there's no
-    /// passwd to cache ([`Self::image_passwd`]).
     fn image_id(&self, _image: &str) -> Result<Option<String>> {
         Ok(None)
     }
@@ -345,7 +328,6 @@ impl Backend for AppleContainer {
         Ok(None)
     }
 
-    /// A VM per run is too slow for one file: the fallbacks stand in.
     fn image_passwd(&self, _image: &str) -> Result<Option<String>> {
         Ok(None)
     }
@@ -358,13 +340,10 @@ impl Backend for AppleContainer {
         }
     }
 
-    /// Every container is its own VM: nothing to ask.
     fn identity_fast_path(&self) -> Result<identity::FastPath> {
         Ok(identity::FastPath { mode: Ok(identity::Mode::VmBacked), selinux: false })
     }
 
-    /// Every container is its own VM, sized per container: no engine host
-    /// to report.
     fn engine_info(&self) -> Result<identity::EngineInfo> {
         Ok(identity::EngineInfo::default())
     }
@@ -378,9 +357,6 @@ impl Backend for AppleContainer {
     }
 }
 
-/// Element of `container image inspect`: one OCI image config per platform
-/// variant (`variants[].config` is `ContainerizationOCI.Image`, whose keys
-/// follow the OCI image spec).
 #[derive(Debug, Deserialize)]
 struct ImageInspect {
     #[serde(default)]
@@ -412,7 +388,6 @@ struct OciImageConfig {
     env: Option<Vec<String>>,
 }
 
-/// Rust's `std::env::consts::ARCH` in OCI platform terms.
 fn oci_arch(arch: &str) -> &str {
     match arch {
         "aarch64" => "arm64",
@@ -421,24 +396,18 @@ fn oci_arch(arch: &str) -> &str {
     }
 }
 
-/// The entrypoint of the `linux/<arch>` variant (what `run` would start),
-/// falling back to the first variant.
 fn parse_image_entrypoint(json: &str, arch: &str) -> Result<Vec<String>> {
     Ok(image_config(json, arch)?.and_then(|c| c.entrypoint).unwrap_or_default())
 }
 
-/// The `USER` of the variant [`parse_image_entrypoint`] picks; `None` when
-/// unset or empty.
 fn parse_image_user(json: &str, arch: &str) -> Result<Option<String>> {
     Ok(image_config(json, arch)?.and_then(|c| c.user).filter(|u| !u.is_empty()))
 }
 
-/// The `Env` of the variant [`parse_image_entrypoint`] picks.
 fn parse_image_env(json: &str, arch: &str) -> Result<Vec<(String, String)>> {
     Ok(super::split_env(image_config(json, arch)?.and_then(|c| c.env).unwrap_or_default()))
 }
 
-/// The `linux/<arch>` variant's config, else the first variant's.
 fn image_config(json: &str, arch: &str) -> Result<Option<OciImageConfig>> {
     let images: Vec<ImageInspect> =
         serde_json::from_str(json).context("unexpected `container image inspect` JSON")?;
@@ -579,7 +548,7 @@ mod tests {
         let script = hosts_script(&[("192.168.64.3".into(), "db".into())]);
         assert!(script.contains("grep -v '[[:space:]]db$'"));
         assert!(script.contains("192.168.64.3 db"));
-        assert!(hosts_token_ok("db-primary.local"));
-        assert!(!hosts_token_ok("db; rm -rf /"));
+        assert!(shell_safe_hosts_token("db-primary.local"));
+        assert!(!shell_safe_hosts_token("db; rm -rf /"));
     }
 }

@@ -30,10 +30,8 @@ fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/broker").join(name)
 }
 
-/// What the fake upstream received: the raw head and the body.
 pub(crate) type Seen = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
-/// Answers every connection with `answer(head, body)`, then closes it.
 pub(crate) fn upstream_server(answer: impl Fn(&str, &[u8]) -> Vec<u8> + Send + Sync + 'static) -> (u16, Seen) {
     let chain = CertificateDer::pem_file_iter(fixture("localhost.pem")).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
     let key = PrivateKeyDer::from_pem_file(fixture("localhost.key")).unwrap();
@@ -81,16 +79,11 @@ struct Rig {
 }
 
 impl Rig {
-    /// `state_with(sentry)` with every upstream private, the home granting
-    /// `sentry-work` (token [`TOKEN`]) and a config root, each upstream
-    /// dialed at `localhost:<upstream port>`.
     fn new(tag: &str, upstream_port: u16) -> Rig {
         let claim = private(sentry());
         Rig::with(tag, upstream_port, state_with(claim.clone()), home_with(&claim), "sentry-work", &claim)
     }
 
-    /// [`intercept_state`] with github's upstreams private, `github-work`
-    /// holding [`TOKEN`].
     fn intercept(tag: &str, upstream_port: u16) -> Rig {
         let claim = private(github());
         let mut state = intercept_state(claim.clone());
@@ -100,8 +93,6 @@ impl Rig {
         Rig::with(tag, upstream_port, state, intercept_home(&claim), "github-work", &claim)
     }
 
-    /// [`Rig::intercept`] with the repo-fenced github fixture, `web-1`'s
-    /// folders recording `o/r`.
     fn fenced(tag: &str, upstream_port: u16) -> Rig {
         let claim = private(crate::credentials::home::tests::github());
         let mut state = intercept_state(claim.clone());
@@ -109,8 +100,6 @@ impl Rig {
         Rig::with(tag, upstream_port, state, intercept_home(&claim), "github-work", &claim)
     }
 
-    /// [`Rig::fenced`] with an LFS listener on `web-1` and `other`, LFS
-    /// storage host `storage.test` dialed at `localhost:<storage_port>`.
     fn lfs(tag: &str, upstream_port: u16, storage_port: u16) -> Rig {
         let claim = private(crate::credentials::home::tests::github());
         let mut state = intercept_state(claim.clone());
@@ -165,8 +154,6 @@ impl Rig {
         self.state.instances["web-1"].claims[0].listeners.iter().find(|l| l.upstream == upstream).unwrap().port
     }
 
-    /// `sentry-work` as an OAuth login: [`OLD`] with refresh token
-    /// `refresh`, renewed at `https://127.0.0.1:<port>/token`.
     fn oauth(&self, refresh: &str, expires_at: u64, port: u16) {
         let rec = OAuthToken {
             access_token: Secret::new(OLD.into()),
@@ -193,7 +180,6 @@ impl Rig {
         std::fs::write(self.dir.join("cfg/devsandboxes.toml"), text).unwrap();
     }
 
-    /// A connection to `upstream`'s listener, as `caller` on its bridge.
     fn connect_as(&self, caller: Caller, upstream: &str) -> Client {
         let (ours, theirs) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -203,7 +189,6 @@ impl Rig {
         Client { host: format!("127.0.0.1:{}", self.port(upstream)), reader: BufReader::new(Box::new(ours)) }
     }
 
-    /// The member CA's cert as the only root, as a container would trust it.
     fn member_roots(&self) -> RootCertStore {
         let ca = MemberCa::load_or_create(&self.dir.join("data")).unwrap();
         let mut roots = RootCertStore::empty();
@@ -211,14 +196,10 @@ impl Rig {
         roots
     }
 
-    /// `CONNECT host:port` as devsbd hands it over, then TLS to `sni`
-    /// (`None`: no SNI) offering `alpn`, trusting only the member CA: the
-    /// client, or why its handshake failed.
     fn intercept_to(&self, host: &str, port: u16, sni: Option<&str>, alpn: &[&[u8]]) -> Result<Client, String> {
         self.intercept_as(caller(), host, port, sni, alpn)
     }
 
-    /// [`Rig::intercept_to`] as `caller`.
     fn intercept_as(&self, caller: Caller, host: &str, port: u16, sni: Option<&str>, alpn: &[&[u8]]) -> Result<Client, String> {
         let (ours, theirs) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -248,7 +229,6 @@ impl Rig {
         self.connect_as(caller(), upstream)
     }
 
-    /// A connection to the LFS listener, as `caller` on its bridge.
     fn lfs_listener(&self, caller: Caller) -> Client {
         let (ours, theirs) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -257,7 +237,6 @@ impl Rig {
         Client { host: format!("127.0.0.1:{LFS_PORT}"), reader: BufReader::new(Box::new(ours)) }
     }
 
-    /// `access.log` once it has `n` lines: a line lands after its answer.
     fn log(&self, n: usize) -> Vec<Value> {
         let mut text = String::new();
         for _ in 0..100 {
@@ -289,9 +268,7 @@ trait Duplex: Read + Write + Send {}
 impl<T: Read + Write + Send> Duplex for T {}
 
 struct Client {
-    /// What `Host` names.
     host: String,
-    /// Writes go through `get_mut`.
     reader: BufReader<Box<dyn Duplex>>,
 }
 
@@ -322,7 +299,6 @@ impl Client {
         w.flush().unwrap();
     }
 
-    /// `extra` header lines, CRLF-terminated; `Host` is [`Client::host`].
     fn send(&mut self, method: &str, path: &str, extra: &str, body: &[u8]) {
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\n{extra}", self.host);
         if !body.is_empty() {
@@ -357,7 +333,6 @@ impl Client {
         self.read()
     }
 
-    /// The broker closed its side.
     fn closed(&mut self) -> bool {
         matches!(self.reader.fill_buf(), Ok(b) if b.is_empty())
     }
@@ -367,7 +342,6 @@ fn bearer(p: &str) -> String {
     format!("Authorization: Bearer {p}\r\n")
 }
 
-/// Echoes the request's `Authorization` in a header and the body.
 fn echo(head: &str, _: &[u8]) -> Vec<u8> {
     let auth = head.lines().find_map(|l| l.strip_prefix("Authorization: ")).unwrap_or("").to_string();
     let body = format!("{{\"you sent\":\"{auth}\"}}");
@@ -393,7 +367,6 @@ fn injects_only_the_slot_redacts_echoes_and_keeps_alive() {
     for (head, _) in seen.iter() {
         assert!(head.contains(&format!("\r\nAuthorization: Bearer {TOKEN}\r\n")), "{head}");
         assert!(head.contains(&format!("\r\nHost: localhost:{port}\r\n")), "{head}");
-        // Outside the slot the phantom goes as is.
         assert!(head.contains(&format!("\r\nX-Note: {OWN}\r\n")), "{head}");
         assert_eq!(head.matches(OWN).count(), 1, "{head}");
     }
@@ -433,7 +406,6 @@ fn chunk_upload_url_is_rewritten_and_the_post_comes_back_through_the_broker() {
     assert_eq!(url, format!("http://127.0.0.1:{us}/api/0/organizations/acme/chunk-upload/"));
 
     let path = url.split_once(&format!(":{us}")).unwrap().1;
-    // The body only once the broker said 100.
     let body = b"chunk-bytes";
     let mut req = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{us}\r\n{}", bearer(OWN));
     req.push_str(&format!("Expect: 100-continue\r\nContent-Length: {}\r\n\r\n", body.len()));
@@ -476,11 +448,9 @@ fn refusals_take_the_claims_shape_and_never_reach_upstream() {
     assert_eq!(v["devsandbox"]["scope"], "issues.read");
     assert_eq!(v["devsandbox"]["credential"], "sentry-work");
     assert_eq!(v["devsandbox"]["request"], Value::Null);
-    // A refusal with no body keeps the connection.
     let a = c.call("GET", "/api/0/organizations/acme/../x/", "", b"");
     assert_eq!(a.status, 400);
     assert!(a.json()["detail"].as_str().unwrap().contains("dot-segment"));
-    // With an unread body it closes.
     let a = c.call("POST", "/api/0/projects/a/b/keys/", &bearer(OWN), b"{}");
     assert_eq!(a.status, 403);
     assert!(a.json()["detail"].as_str().unwrap().contains("`never` route"));
@@ -510,7 +480,6 @@ fn refusals_take_the_claims_shape_and_never_reach_upstream() {
     assert_eq!(rig.log(6)[3]["phantom"], "foreign");
 }
 
-/// [`Rig::new`] with the claim's `hold` at `secs` and `issues.read` asked.
 fn asking(tag: &str, port: u16, secs: u32) -> Rig {
     let mut claim = private(sentry());
     claim.pinned.hold = Some(secs);
@@ -519,7 +488,6 @@ fn asking(tag: &str, port: u16, secs: u32) -> Rig {
     rig
 }
 
-/// The first listed request, once there is one.
 fn first_pending(asks: &asks::Registry) -> asks::Request {
     for _ in 0..500 {
         if let Some(r) = asks.pending().into_iter().next() {
@@ -549,7 +517,6 @@ fn a_held_call_goes_upstream_once_approved_and_a_denied_one_is_refused() {
     assert_eq!(a.status, 200, "{a:?}");
     assert_eq!(seen.lock().unwrap().len(), 1);
     assert!(seen.lock().unwrap()[0].0.contains(&format!("\r\nAuthorization: Bearer {TOKEN}\r\n")));
-    // One answer, one call: the next is held again.
     let a = c.call("GET", "/api/0/issues/1/", &bearer(OWN), b"");
     let (once, denied) = approver.join().unwrap();
     assert_ne!(once, denied);
@@ -562,7 +529,6 @@ fn a_held_call_goes_upstream_once_approved_and_a_denied_one_is_refused() {
     assert_eq!((v["devsandbox"]["verdict"].as_str(), v["devsandbox"]["request"].as_str()), (Some("denied"), Some(denied.as_str())));
     assert_eq!(v["devsandbox"]["scope"], "issues.read");
     assert_eq!(seen.lock().unwrap().len(), 1, "a denied call isn't dialed");
-    // The deny is kept: the next call is refused at once, no request.
     let a = c.call("GET", "/api/0/issues/1/", &bearer(OWN), b"");
     assert_eq!(a.json()["devsandbox"]["request"].as_str(), Some(denied.as_str()));
     assert!(rig.service.asks().pending().is_empty());
@@ -574,7 +540,6 @@ fn a_held_call_goes_upstream_once_approved_and_a_denied_one_is_refused() {
     assert_eq!(log[0]["request"].as_str(), Some(once.as_str()));
     assert_eq!((log[1]["verdict"].as_str(), log[1]["decided"].as_str()), (Some("denied"), Some("deny")));
     assert_eq!(log[1]["request"].as_str(), Some(denied.as_str()));
-    // A call never held has neither.
     c.call("GET", "/api/0/", &bearer(OWN), b"");
     let log = rig.log(4);
     assert!(log[3].get("request").is_none() && log[3].get("decided").is_none(), "{}", log[3]);
@@ -641,8 +606,6 @@ fn an_unanswered_hold_is_pending_and_a_late_answer_grants_the_next_call() {
     assert_eq!(log[0]["request"].as_str(), Some(id.as_str()));
     assert!(seen.lock().unwrap().is_empty());
 
-    // Answered after the hold: the instance's next matching call goes
-    // through at once, on the same connection.
     rig.service.asks().answer(&id, asks::Answer::Once).unwrap();
     let started = std::time::Instant::now();
     let a = c.call("GET", "/api/0/issues/1/", &bearer(OWN), b"");
@@ -651,8 +614,6 @@ fn an_unanswered_hold_is_pending_and_a_late_answer_grants_the_next_call() {
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
-/// The call that opens a request raises one popup; a retry joining it
-/// raises none.
 #[test]
 fn a_new_request_pops_up_once_and_a_join_doesnt() {
     let (port, _) = upstream_server(echo);
@@ -709,6 +670,14 @@ fn config_edits_apply_to_the_next_call() {
 const UNAUTHORIZED: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 2\r\n\r\nno";
 
 #[test]
+fn a_host_that_intercepts_nothing_never_makes_a_ca_key() {
+    let (port, _) = upstream_server(echo);
+    let rig = Rig::new("no-ca", port);
+    assert_eq!(rig.connect("sentry.io").call("GET", "/api/0/issues/1/", &bearer(OWN), b"").status, 200);
+    assert!(!rig.dir.join("data").join(crate::daemon_config::MEMBER_CA_KEY).exists());
+}
+
+#[test]
 fn upstream_401_on_an_injected_call_is_a_login_refusal() {
     let (port, seen) = upstream_server(|_, _| UNAUTHORIZED.to_vec());
     let rig = Rig::new("401", port);
@@ -716,7 +685,6 @@ fn upstream_401_on_an_injected_call_is_a_login_refusal() {
     assert_eq!(a.status, 403);
     assert!(!a.head.to_ascii_lowercase().contains("www-authenticate"), "{}", a.head);
     assert_eq!(a.json()["devsandbox"]["do"], "devsandbox login sentry-work");
-    // The broker's own call to the claim's `check` route got a 401 too.
     let seen = seen.lock().unwrap();
     assert!(seen[1].0.starts_with("GET /api/0/ HTTP/1.1\r\n"), "{}", seen[1].0);
     assert!(seen[1].0.to_ascii_lowercase().contains(&format!("\r\nauthorization: bearer {}\r\n", TOKEN.to_ascii_lowercase())));
@@ -738,9 +706,6 @@ fn a_401_the_check_route_doesnt_repeat_marks_nothing() {
 
 const OLD: &str = "OLDtoken-9876543210";
 
-/// The provider and the API on one server: `/token` renews `ghr_old` to
-/// GitHub's `ghu_live` and refuses any other refresh token; the API answers
-/// 401 to anything but `Bearer ghu_live`, else how many body bytes it got.
 fn renewing(head: &str, body: &[u8]) -> Vec<u8> {
     if path(head) == "/token" {
         return match field(&form(body), "refresh_token") {
@@ -748,7 +713,6 @@ fn renewing(head: &str, body: &[u8]) -> Vec<u8> {
             _ => json(400, r#"{"error":"invalid_grant"}"#),
         };
     }
-    // The broker's own `check` call sends the claim's lowercase field name.
     if !head.to_ascii_lowercase().contains("\r\nauthorization: bearer ghu_live\r\n") {
         return UNAUTHORIZED.to_vec();
     }
@@ -780,7 +744,6 @@ fn a_401_renews_and_replays_a_held_body() {
     }
     assert_eq!(rig.stored(), "ghu_live");
 
-    // The renewed token serves the next call as is.
     assert_eq!(c.call("GET", "/api/0/", &bearer(OWN), b"").status, 200);
     assert_eq!(seen.lock().unwrap().len(), 4);
     let log = rig.log(2);
@@ -846,7 +809,6 @@ fn a_refused_renewal_is_a_login_refusal_and_an_unreachable_one_a_503() {
 fn uninjected_calls() {
     let (port, seen) = upstream_server(echo);
     let rig = Rig::new("uninjected", port);
-    // A private upstream without the phantom: a bare 401, never dialed.
     let a = rig.connect("sentry.io").call("GET", "/api/0/", "", b"");
     assert_eq!((a.status, a.body.len()), (401, 0));
     assert!(a.header("www-authenticate").is_none());
@@ -854,14 +816,11 @@ fn uninjected_calls() {
     assert_eq!(rig.log(1)[0]["verdict"], "uninjected");
 }
 
-/// [`echo`] with a `Location` to the real host.
 fn echo_located(head: &str, body: &[u8]) -> Vec<u8> {
     let reply = String::from_utf8(echo(head, body)).unwrap();
     reply.replacen("\r\n", "\r\nLocation: https://api.github.com/next\r\n", 1).into_bytes()
 }
 
-/// The member CA covering `api.github.com` before the broker starts, as
-/// `run` will have made it.
 fn covered(rig: &Rig) {
     let mut ca = MemberCa::load_or_create(&rig.dir.join("data")).unwrap();
     ca.ensure_hosts(&BTreeSet::from(["api.github.com".to_string()])).unwrap();
@@ -872,7 +831,6 @@ fn intercept_terminates_tls_injects_and_keeps_alive() {
     let (port, seen) = upstream_server(echo_located);
     let rig = Rig::intercept("intercept", port);
     covered(&rig);
-    // h2 is offered too: the broker settles on HTTP/1.1.
     let mut c = rig.intercept_to("API.GitHub.com.", 443, Some("api.github.com"), &[b"h2", b"http/1.1"]).unwrap();
     c.host = "api.github.com".into();
     for _ in 0..2 {
@@ -880,10 +838,8 @@ fn intercept_terminates_tls_injects_and_keeps_alive() {
         assert_eq!(a.status, 200, "{a:?}");
         let masked = format!("token {}", "*".repeat(TOKEN.len()));
         assert_eq!(a.header("x-echo"), Some(masked.as_str()), "{}", a.head);
-        // Passed as is: the tool already talks to the real host.
         assert_eq!(a.header("location"), Some("https://api.github.com/next"));
     }
-    // `Host` must be the `CONNECT` target: refused over the TLS.
     c.host = "evil.example".into();
     let a = c.call("GET", "/user", &format!("Authorization: token {GH}\r\n"), b"");
     assert_eq!(a.status, 403, "{a:?}");
@@ -906,22 +862,18 @@ fn intercept_refusals_close_the_stream() {
     let (port, seen) = upstream_server(echo);
     let rig = Rig::intercept("intercept-refuse", port);
     covered(&rig);
-    // Not intercepted: closed before any TLS.
     for (host, p) in [("sentry.io", 443), ("api.github.com", 8443)] {
         let err = rig.intercept_to(host, p, Some(host), &[b"http/1.1"]).err().expect("closed");
         assert!(!err.is_empty());
     }
-    // SNI absent or another host, ALPN h2 only: the handshake fails.
     assert!(rig.intercept_to("api.github.com", 443, None, &[]).is_err());
     assert!(rig.intercept_to("api.github.com", 443, Some("github.com"), &[]).is_err());
     let err = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"h2"]).err().expect("no h2");
     assert!(err.contains("NoApplicationProtocol"), "{err}");
-    // No ALPN at all is plain HTTP/1.1.
     let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[]).unwrap();
     assert_eq!(c.call("GET", "/user", &format!("Authorization: token {GH}\r\n"), b"").status, 200);
     assert_eq!(seen.lock().unwrap().len(), 1);
 
-    // A failed handshake's line lands after its alert went out: unordered.
     let log = rig.log(6);
     let lines: Vec<String> = log.iter().map(|l| format!("{} {}", l["verdict"], l["reason"])).collect();
     let count = |s: &str| lines.iter().filter(|l| l.contains(s)).count();
@@ -946,7 +898,6 @@ fn an_uncovered_host_is_covered_on_demand() {
 const NPM: &str = "registry.npmjs.org";
 const TARBALL: &str = "/left-pad/-/left-pad-1.3.0.tgz";
 
-/// A registry answering the tarball and the packument, else [`echo`].
 fn registry(head: &str, body: &[u8]) -> Vec<u8> {
     let answer = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
     if head.starts_with(&format!("GET {TARBALL} ")) {
@@ -958,10 +909,6 @@ fn registry(head: &str, body: &[u8]) -> Vec<u8> {
     }
 }
 
-/// [`Rig::intercept`] whose `web-1` binds `registry.npmjs.org` and
-/// `api.github.com` (its claim's too) as cache hosts, plus claim-free
-/// `plain` binding `registry.npmjs.org`; the registry dialed at
-/// `localhost:<port>`, the store in `store`.
 fn cache_rig(tag: &str, port: u16, store: &std::path::Path) -> Rig {
     let claim = private(github());
     let mut state = intercept_state(claim.clone());
@@ -1002,30 +949,25 @@ fn a_cache_host_no_claim_takes_is_served_by_the_package_cache() {
     cover(&rig, &["api.github.com", NPM]);
     let plain = Caller { instance: "plain".into(), instance_id: "plain-id".into() };
 
-    // A claim-free instance: kept, then passed; another connection hits.
     let mut c = rig.intercept_as(plain.clone(), NPM, 443, Some(NPM), &[b"http/1.1"]).unwrap();
     let a = c.call("GET", TARBALL, "", b"");
     assert_eq!((a.status, a.body.as_slice()), (200, &b"tarball-bytes"[..]), "{a:?}");
     assert_eq!(c.call("GET", "/left-pad", "", b"").body, b"{\"name\":\"left-pad\"}");
-    // Each line lands after its answer: waited for, so they stay in order.
     rig.log(2);
     let mut c = rig.intercept_as(plain.clone(), NPM, 443, Some(NPM), &[b"http/1.1"]).unwrap();
     assert_eq!(c.call("GET", TARBALL, "", b"").body, b"tarball-bytes");
     rig.log(3);
-    // The store is the daemon's: another instance hits it too.
     let mut c = rig.intercept_to(NPM, 443, Some(NPM), &[b"http/1.1"]).unwrap();
     assert_eq!(c.call("GET", TARBALL, "", b"").body, b"tarball-bytes");
     rig.log(4);
     assert_eq!(seen.lock().unwrap().len(), 2, "the tarball fetched once");
 
-    // A host its claim takes stays the claim's, phantom swapped for the token.
     let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
     c.host = "api.github.com".into();
     let a = c.call("GET", "/user", &format!("Authorization: token {GH}\r\n"), b"");
     assert_eq!(a.status, 200, "{a:?}");
     assert!(seen.lock().unwrap()[2].0.contains(&format!("\r\nAuthorization: token {TOKEN}\r\n")));
     rig.log(5);
-    // Not a cache host of `plain`, which claims nothing: closed before TLS.
     assert!(rig.intercept_as(plain.clone(), "api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).is_err());
     assert!(rig.intercept_as(plain, NPM, 8443, Some(NPM), &[b"http/1.1"]).is_err());
 
@@ -1055,7 +997,6 @@ fn a_cache_host_no_claim_takes_is_served_by_the_package_cache() {
     let _ = std::fs::remove_dir_all(&store);
 }
 
-/// A git client on `github.com` through the broker.
 fn git_client(rig: &Rig) -> Client {
     let mut ca = MemberCa::load_or_create(&rig.dir.join("data")).unwrap();
     ca.ensure_hosts(&BTreeSet::from(["github.com".to_string()])).unwrap();
@@ -1064,8 +1005,6 @@ fn git_client(rig: &Rig) -> Client {
     c
 }
 
-/// What reached the upstream from the tool: the fence's own lookups
-/// (`broker::github`) left out.
 fn tool_calls(seen: &Seen) -> Vec<(String, Vec<u8>)> {
     seen.lock().unwrap().iter().filter(|(h, _)| !h.contains("\r\nUser-Agent: devsandbox-broker\r\n")).cloned().collect()
 }
@@ -1179,7 +1118,6 @@ fn pushes_are_refused_at_info_refs_before_upstream() {
     assert_eq!(tool_calls(&seen).len(), 1, "only the fetch went upstream");
 }
 
-/// GitHub after `o/r` became `N/R` (id 42): a 301 for the old name.
 fn renamed(head: &str, body: &[u8]) -> Vec<u8> {
     let repo = r#"{"id":42,"node_id":"R_42","full_name":"N/R"}"#;
     match head.split(' ').nth(1).unwrap() {
@@ -1210,8 +1148,6 @@ fn a_renamed_repo_is_pinned_and_called_by_its_current_name() {
     assert_eq!((state.github_ids["o/r"].id, state.github_ids["o/r"].node_id.as_str()), (42, "R_42"));
 }
 
-/// GitHub for the fence's own lookups (`o/r` is id 42, node `R_7` is
-/// `x/y`); the tool's calls echoed.
 fn github_api(head: &str, body: &[u8]) -> Vec<u8> {
     let answer =
         |s: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{s}", s.len()).into_bytes();
@@ -1245,7 +1181,6 @@ fn graphql_goes_upstream_marked_once_decided() {
     let gz = gz.finish().unwrap();
     assert_eq!(c.call("POST", "/graphql", &format!("{auth}Content-Encoding: gzip\r\n"), &gz).status, 200);
 
-    // Under the read fence each goes marked, decoded, its length recomputed.
     let tool = tool_calls(&seen);
     assert_eq!(tool.len(), 3, "{tool:?}");
     for ((head, body), sent) in tool.iter().zip([&viewer[..], &pr[..], viewer]) {
@@ -1257,8 +1192,6 @@ fn graphql_goes_upstream_marked_once_decided() {
         assert!(!head.to_ascii_lowercase().contains("content-encoding"), "{head}");
     }
 
-    // Outside the fence, a batch, a body that doesn't decode: refused before
-    // the tool's call goes anywhere. A refusal with a body closes.
     let refused = |extra: &str, body: &[u8]| {
         let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
         c.call("POST", "/graphql", &format!("{auth}{extra}"), body)
@@ -1289,8 +1222,6 @@ fn graphql_goes_upstream_marked_once_decided() {
     );
 }
 
-/// GitHub with pull request `PR_1` on `o/r` (id 42), its head on the fork
-/// `x/y` (id 7).
 fn fork_head(head: &str, body: &[u8]) -> Vec<u8> {
     let answer =
         |s: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{s}", s.len()).into_bytes();
@@ -1324,7 +1255,6 @@ fn a_branch_update_of_a_pull_request_whose_head_is_outside_is_refused() {
     assert!(tool_calls(&seen).is_empty(), "nothing dialed but the home's lookups");
 }
 
-/// GitHub with `o/r` (id 42) a fork of the private `x/y` (id 7).
 fn private_parent(head: &str, body: &[u8]) -> Vec<u8> {
     let answer =
         |s: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{s}", s.len()).into_bytes();
@@ -1388,7 +1318,6 @@ fn the_read_fence_sends_json_to_the_api_host_only() {
     assert!(head.contains("\r\nContent-Type: application/json\r\n"), "{head}");
     assert_eq!(head.to_ascii_lowercase().matches("content-type").count(), 1, "{head}");
 
-    // Refused before anything is dialed, the fence's lookups included.
     let before = seen.lock().unwrap().len();
     let a = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap().call(
         "POST",
@@ -1427,10 +1356,6 @@ fn a_compare_against_another_fork_is_refused_with_nothing_dialed() {
     assert!(seen.lock().unwrap().is_empty());
 }
 
-/// [`github_api`], the tool's GraphQL calls answered as GitHub answers the
-/// marked `{ a: repository(…) {name} b: … c: … }`: `a` the fence's `o/r`
-/// (42, private), `b` public, `c` private outside; a 500 with `X-Fail`,
-/// the same `data` in it.
 fn github_graphql(head: &str, body: &[u8]) -> Vec<u8> {
     if head.contains("User-Agent: devsandbox-broker") || !head.starts_with("POST /graphql ") {
         return github_api(head, body);
@@ -1475,7 +1400,6 @@ fn a_fenced_graphql_answer_reaches_the_tool_pruned() {
     assert_eq!(a.status, 500, "{a:?}");
     assert_eq!(a.json()["data"]["c"], serde_json::Value::Null, "an error's `data` is pruned too: {a:?}");
 
-    // A field the marker pass doesn't know: refused before anything is dialed.
     let n = seen.lock().unwrap().len();
     let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
     let a = c.call("POST", "/graphql", &auth, br#"{"query":"{ viewer { nope } }"}"#);
@@ -1484,10 +1408,6 @@ fn a_fenced_graphql_answer_reaches_the_tool_pruned() {
     assert_eq!(seen.lock().unwrap().len(), n);
 }
 
-/// [`github_api`], the tool's `/search/issues`, `/notifications` and
-/// `received_events` answered with an item of the fence's `o/r`, of public
-/// `cli/cli` and of private `x/y`; the home's visibility lookup answered
-/// for the three.
 fn github_lists(head: &str, body: &[u8]) -> Vec<u8> {
     let answer = |v: Value| {
         let s = v.to_string();
@@ -1514,7 +1434,6 @@ fn github_lists(head: &str, body: &[u8]) -> Vec<u8> {
             { "n": 2, "repository": repo(5, "cli/cli", false) },
             { "n": 3, "repository": repo(6, "x/y", true) },
         ])),
-        // `x/y` was public when its event happened.
         "/users/alice/received_events" => answer(serde_json::json!([
             { "n": 1, "public": false, "repo": { "id": 42, "name": "o/r" } },
             { "n": 2, "public": true, "repo": { "id": 5, "name": "cli/cli" } },
@@ -1539,7 +1458,6 @@ fn a_repo_less_list_reaches_the_tool_cut_to_the_fence() {
     let a = c.call("GET", "/notifications", &auth, b"");
     assert_eq!((a.status, ns(&a.json())), (200, vec![1, 2]), "{a:?}");
     assert_eq!(a.header(FENCE_HEADER), Some("pruned"), "{a:?}");
-    // Its names are the search's, so the lookup is answered from the cache.
     let a = c.call("GET", "/users/alice/received_events", &auth, b"");
     assert_eq!((a.status, ns(&a.json())), (200, vec![1, 2]), "{a:?}");
     assert_eq!(a.header(FENCE_HEADER), Some("pruned"), "{a:?}");
@@ -1653,9 +1571,6 @@ fn a_graphql_search_not_scoped_to_the_fence_is_refused_with_nothing_sent() {
     assert_eq!(tool_calls(&seen).len(), 2, "nothing of a refused call is sent");
 }
 
-/// [`github_lists`], the tool's REST answers typed by the route: a
-/// timeline cross-referenced from private `x/y` (JSON), a file that looks
-/// like a private repo (raw) and an answer of `n` bytes (JSON).
 fn github_answers(head: &str, body: &[u8]) -> Vec<u8> {
     let typed = |ty: &str, s: String| format!("HTTP/1.1 200 OK\r\nContent-Type: {ty}\r\nContent-Length: {}\r\n\r\n{s}", s.len()).into_bytes();
     let path = head.split(' ').nth(1).unwrap();
@@ -1663,7 +1578,6 @@ fn github_answers(head: &str, body: &[u8]) -> Vec<u8> {
     let event = |r: &str| serde_json::json!({ "event": "cross-referenced", "source": { "type": "issue", "issue": issue(r) } });
     let broker = head.contains("User-Agent: devsandbox-broker");
     match path {
-        // The lookup asks for `o/r` and `x/y`, in that order.
         "/graphql" if broker && String::from_utf8_lossy(body).contains("visibility") => typed(
             "application/json",
             serde_json::json!({ "data": {
@@ -1716,7 +1630,6 @@ fn a_rest_answer_reaches_the_tool_scrubbed_of_other_repos() {
     assert_eq!((a.status, String::from_utf8_lossy(&a.body).as_ref()), (200, RAW_FILE), "{a:?}");
     let a = c.call("GET", "/repos/o/r/issues/3", &auth, b"");
     assert_eq!((a.status, String::from_utf8_lossy(&a.body).as_ref()), (404, RAW_FILE), "an error page passes: {a:?}");
-    // As JSONP would come, were the `callback` parameter let through.
     let a = c.call("GET", "/repos/o/r/issues/2/timeline", &auth, b"");
     assert_eq!(a.status, 502, "{a:?}");
     assert!(!String::from_utf8_lossy(&a.body).contains("x/y"), "{a:?}");
@@ -1767,7 +1680,6 @@ fn a_graphql_answer_is_pruned_or_refused() {
         assert_eq!((line.verdict.as_str(), line.status), ("refused", 502));
     }
 
-    // Not a 2xx: an error page passes as sent, but not one too large to read.
     let mut line = Line::default();
     let (_, text) = write_as(b"<html>", 1024, false, &mut line);
     assert!(text.ends_with("\r\n\r\n<html>"), "{text}");
@@ -1848,8 +1760,6 @@ fn a_rest_answer_is_scrubbed_after_its_list_cut_or_refused() {
     assert!(write(b"<html>", "application/json", true, false, &mut line).starts_with("HTTP/1.1 502 "));
     assert!(write(b"<html>", "application/problem+json", false, false, &mut Line::default()).ends_with("\r\n\r\n<html>"));
 
-    // Raw content passes unread; anything else a 2xx can't be read in is
-    // refused, nothing of it sent.
     for ty in ["application/vnd.github.raw", "Text/Plain; charset=utf-8", "image/png", "application/x-tar"] {
         let mut line = Line::default();
         assert!(write(body, ty, true, false, &mut line).ends_with(std::str::from_utf8(body).unwrap()), "{ty}");
@@ -1953,7 +1863,6 @@ fn a_forks_body_is_read_before_policy_for_its_organization() {
     assert_eq!(a.status, 400, "{a:?}");
     assert!(tool_calls(&seen).is_empty(), "nothing refused went upstream");
 
-    // gh's own body: `{}` and a newline.
     let own = b"{}\n";
     assert_eq!(client().call("POST", "/repos/o/r/forks", &auth, own).status, 200);
     assert_eq!(client().call("POST", "/repos/o/r/forks", &auth, b"").status, 200);
@@ -1968,9 +1877,6 @@ const BATCH: &str = "/o/r.git/info/lfs/objects/batch";
 const DOWNLOAD: &[u8] = br#"{"operation":"download","transfers":["basic"],"objects":[{"oid":"a","size":5}]}"#;
 const UPLOAD: &[u8] = br#"{"operation":"upload","transfers":["basic"],"objects":[{"oid":"a","size":5}]}"#;
 
-/// github.com's LFS batch API: one object whose actions live on
-/// `storage.test`, each with a storage credential in its header (the
-/// download's also echoes the batch's `Authorization`, as some hosts do).
 fn lfs_api(head: &str, body: &[u8]) -> Vec<u8> {
     let auth = head.lines().find_map(|l| l.strip_prefix("Authorization: ")).unwrap_or("").to_string();
     let actions = match route::lfs_operation(body).unwrap() {
@@ -1989,7 +1895,6 @@ fn lfs_api(head: &str, body: &[u8]) -> Vec<u8> {
         .into_bytes()
 }
 
-/// A storage host repeating what it got, credentials included.
 fn storage_echo(head: &str, body: &[u8]) -> Vec<u8> {
     let first = head.lines().next().unwrap_or("").to_string();
     let auth = head.lines().find_map(|l| l.strip_prefix("Authorization: ")).unwrap_or("").to_string();
@@ -2001,7 +1906,6 @@ fn lfs_headers() -> String {
     format!("{}Content-Type: application/vnd.git-lfs+json\r\n", git_basic(GH))
 }
 
-/// The action's href as a path on the LFS listener.
 fn handle_path(action: &Value) -> String {
     assert!(action.get("header").is_none(), "{action}");
     let href = action["href"].as_str().unwrap();
@@ -2033,8 +1937,6 @@ fn lfs_transfers_go_through_handles_with_the_stored_header() {
         assert_eq!(seen[0].1, DOWNLOAD, "the read-ahead body went upstream as sent");
     }
 
-    // The client's own credential stays behind; the stored header goes out,
-    // masked wherever the storage host repeats it.
     let mut t = rig.lfs_listener(caller());
     for _ in 0..2 {
         let got = t.call("GET", &download, &git_basic(GH), b"");
@@ -2070,7 +1972,6 @@ fn lfs_transfers_go_through_handles_with_the_stored_header() {
         assert!(seen.iter().any(|(h, _)| h.starts_with("POST /verify ")));
     }
 
-    // Unknown, another instance's, or on the wrong listener: refused, never dialed.
     let before = storage_seen.lock().unwrap().len();
     let a = rig.lfs_listener(caller()).call("GET", "/0123456789abcdefABCDEF0123456789", "", b"");
     assert_eq!(a.status, 404, "{a:?}");
@@ -2106,7 +2007,6 @@ fn lfs_batches_outside_the_fence_or_malformed() {
     let outside = "/x/y.git/info/lfs/objects/batch";
     let a = git_client(&rig).call("POST", outside, &lfs_headers(), DOWNLOAD);
     assert_eq!((a.status, a.header("devsandbox-fence")), (200, Some("outside")), "{a:?}");
-    // Sent with no credential: nothing to hide, passed as is.
     assert!(a.json()["objects"][0]["actions"]["download"]["href"].as_str().unwrap().starts_with("https://storage.test/"));
     assert!(!seen.lock().unwrap()[0].0.to_ascii_lowercase().contains("authorization"));
 
@@ -2191,7 +2091,6 @@ fn rewrite_past_its_bound_passes_through() {
     assert!(text.ends_with(&format!("Content-Length: {len}\r\n\r\n{}", String::from_utf8_lossy(body))), "{text}");
     assert!(line.reason.as_deref().unwrap().contains("not rewritten"));
 
-    // Unframed past the bound: chunked, the read prefix first.
     let mut out = Vec::new();
     respond(&listeners, Some(&fields), 8, false).write(response(Length::Unframed, &[], body), &mut out, &mut line).unwrap();
     let mut r = BufReader::new(&out[..]);
@@ -2252,7 +2151,6 @@ fn an_org_list_is_cut_to_the_fence_or_refused_past_the_bound() {
     assert_eq!((line.verdict.as_str(), line.status), ("refused", 502));
 }
 
-/// [`Rig::new`] with [`org_fenced`], `sentry-work` reaching `orgs`.
 fn org_rig(tag: &str, port: u16, orgs: &[&str]) -> Rig {
     let claim = private(crate::broker::policy::tests::org_fenced());
     let mut home = home_with(&claim);
@@ -2260,8 +2158,6 @@ fn org_rig(tag: &str, port: u16, orgs: &[&str]) -> Rig {
     Rig::with(tag, port, state_with(claim.clone()), home, "sentry-work", &claim)
 }
 
-/// A mock Sentry: `acme` is org 11; `/api/0/organizations/` lists acme and
-/// `other` (a 500 when asked with `X-Fail`); anything else an empty list.
 fn mock_sentry(head: &str, _: &[u8]) -> Vec<u8> {
     let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
     let line = head.lines().next().unwrap_or_default();

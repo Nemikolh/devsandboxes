@@ -39,16 +39,10 @@ use std::time::{Duration, Instant};
 
 use super::proto::{self, Frame, INITIAL_WINDOW};
 
-/// Read chunk for local stream -> `Data` frames; far below `MAX_PAYLOAD`.
 const CHUNK: usize = 16 * 1024;
 
-/// Stack for the per-stream threads (`pump`, `flow_pump`, `flow_writer`), one
-/// or two per live connection. Their buffers live on the heap, so the 2 MiB
-/// default only reserves address space; 128 KiB still leaves room for a host
-/// panic (message + backtrace) on one of them.
 const STREAM_STACK: usize = 128 * 1024;
 
-/// `std::thread::spawn` with [`STREAM_STACK`]; panics on failure like it.
 fn spawn_stream_thread(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new().stack_size(STREAM_STACK).spawn(f).expect("failed to spawn stream thread");
 }
@@ -59,32 +53,16 @@ fn spawn_stream_thread(f: impl FnOnce() + Send + 'static) {
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Pure liveness rule, split out so the timeout logic is testable with
-/// injected durations: dead once no inbound frame has arrived for `timeout`.
 fn is_dead(since_last_inbound: Duration, timeout: Duration) -> bool {
     since_last_inbound >= timeout
 }
 
-/// Cap on concurrently live streams per bridge. An `Open` past this is refused
-/// (`Close`); ssh-agent volumes never approach it, so it's purely a bound on a
-/// misbehaving or hostile peer.
 const MAX_STREAMS: usize = 64;
 
-/// Cap on live host-initiated (`Connect`) streams, enforced by the receiving
-/// side. Separate from `MAX_STREAMS` and higher: a browser behind one forward
-/// opens many connections at once.
 const MAX_HOST_STREAMS: usize = 256;
 
-/// Stream-id spaces: the daemon allocates ids with the high bit clear
-/// (1..2^31), the host with it set (`Mux::connect`, host-opened `Open`s). The
-/// host refuses a peer `Open` whose id has this bit set (it registers no
-/// `on_host_open`), the daemon a `Connect` whose id doesn't
-/// (docs/architecture/helper/protocol.md, _Frames_).
 const HOST_ID_BIT: u32 = 1 << 31;
 
-/// Port lookups the daemon runs at once per connection; a `PortQuery` past
-/// this goes unanswered (the host's wait times out). The host asks one at a
-/// time per forward, so this only bounds a misbehaving peer.
 const MAX_PORT_LOOKUPS: usize = 4;
 
 /// The daemon's answer to a `PortQuery`: the `(pid, comm)` listening on a TCP
@@ -96,20 +74,12 @@ pub type PortLookup = Arc<dyn Fn(u16) -> Vec<(u32, String)> + Send + Sync>;
 /// the frame reader: quick (hand the other end to a thread).
 pub type HostOpen = Arc<dyn Fn(u32, u8) -> Option<Conn> + Send + Sync>;
 
-/// Reason sent with the `Close` for a peer that overran its credit.
 const FLOW_VIOLATION: &str = "flow control violation";
 
-/// Pure grant rule: return credit once half the window has been consumed, so
-/// a bulk transfer costs one `Window` per half-window, not one per chunk, and
-/// the sender still has half a window in flight while the grant travels.
 fn should_grant(ungranted: u32) -> bool {
     ungranted >= INITIAL_WINDOW / 2
 }
 
-/// Pure admission check for an inbound `Data` of `len` bytes on a
-/// flow-controlled stream. `Err` is the `Close` reason: the peer sent more
-/// than we granted (the queue would no longer be bounded by the window), or
-/// sent data after its own `Eof`.
 fn check_data(len: usize, recv_credit: u32, eof_received: bool) -> Result<(), &'static str> {
     if eof_received {
         return Err("data after eof");
@@ -120,26 +90,14 @@ fn check_data(len: usize, recv_credit: u32, eof_received: bool) -> Result<(), &'
     Ok(())
 }
 
-/// Pure teardown rule for a half-closed stream: done once we've sent our
-/// `Eof`, received the peer's, and the writer has drained the queue into the
-/// local socket and shut its write side. Neither side sends `Close` then;
-/// both reach this state independently.
 fn teardown_ready(eof_sent: bool, eof_received: bool, drained: bool) -> bool {
     eof_sent && eof_received && drained
 }
 
-/// Pure id policy for an inbound `Connect` or host-opened `Open`: host id
-/// space (high bit set), not already live, and under the host-stream cap.
-/// Both kinds share `MAX_HOST_STREAMS`.
 fn connect_allowed(stream: u32, live: bool, live_host_streams: usize) -> bool {
     stream & HOST_ID_BIT != 0 && !live && live_host_streams < MAX_HOST_STREAMS
 }
 
-/// Next host-allocated id: `HOST_ID_BIT | n`, `n` counting up monotonically
-/// through 1..2^31 and wrapping back to 1, skipping live ids. Monotonic rather
-/// than lowest-free because right after a clean both-`Eof` teardown the peer
-/// may not have processed our last frame for that id yet; reusing it at once
-/// could graft stale frames onto a new stream.
 fn next_host_id(next: &mut u32, is_live: impl Fn(u32) -> bool) -> u32 {
     loop {
         let n = *next;
@@ -151,9 +109,6 @@ fn next_host_id(next: &mut u32, is_live: impl Fn(u32) -> bool) -> u32 {
     }
 }
 
-/// Validate a `Connect` target before it hits the wire: the frame encodes the
-/// host length as one byte, and the peer rejects an empty host or port 0 as
-/// malformed (which ends the whole connection, not just the stream).
 fn validate_connect_target(host: &str, port: u16) -> io::Result<()> {
     let bad = |msg: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, msg.to_string()));
     if host.is_empty() {
@@ -168,9 +123,6 @@ fn validate_connect_target(host: &str, port: u16) -> io::Result<()> {
     Ok(())
 }
 
-/// A stream's local socket. An enum rather than a trait object keeps the mux
-/// std-only and monomorphic; both variants share the same read/write/shutdown
-/// surface, so routing doesn't care which one it holds.
 #[derive(Debug)]
 pub enum Conn {
     Unix(UnixStream),
@@ -205,8 +157,6 @@ impl From<TcpStream> for Conn {
     }
 }
 
-/// `&Conn` like `&UnixStream`/`&TcpStream`: lets the `Data` arm write through
-/// a shared `Arc<Conn>` without a lock.
 impl Read for &Conn {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match *self {
@@ -254,11 +204,7 @@ impl Write for Conn {
 pub type OnClose = Box<dyn FnOnce(String) + Send>;
 
 enum Entry {
-    /// `Open` stream on a legacy channel (ssh-agent, notify, control): the
-    /// original unbuffered path.
     Legacy(Arc<Conn>),
-    /// `Connect` stream or `Open` on a flowing channel: credit, write queue,
-    /// half-close.
     Flow(Arc<Flow>),
 }
 
@@ -273,32 +219,20 @@ impl Entry {
     }
 }
 
-/// Shared state of one flow-controlled stream. One condvar serves both waiters
-/// (the pump waiting for credit, the writer waiting for queued data); every
-/// change is announced with `notify_all`, so neither can miss its wake-up.
 struct Flow {
     state: Mutex<FlowState>,
     cv: Condvar,
 }
 
 struct FlowState {
-    /// The local socket; `None` while the daemon's dial is still pending.
     conn: Option<Arc<Conn>>,
-    /// Bytes we may still send (granted by the peer's `Window`s).
     send_credit: u32,
-    /// Bytes the peer may still send us; mirrors the peer's own credit, so an
-    /// inbound `Data` beyond it is an overrun. Bounds `queue` by construction.
     recv_credit: u32,
-    /// Inbound `Data` waiting for the writer thread.
     queue: VecDeque<Vec<u8>>,
-    /// Bytes written to the local socket but not yet granted back.
     ungranted: u32,
     eof_sent: bool,
     eof_received: bool,
-    /// The writer drained the queue after the peer's `Eof` and shut the local
-    /// write side down.
     drained: bool,
-    /// Torn down: threads exit, late events are ignored.
     closed: bool,
     on_close: Option<OnClose>,
 }
@@ -322,9 +256,6 @@ impl Flow {
         })
     }
 
-    /// Mark closed (once), wake both threads, shut the local socket (which
-    /// unblocks a pending read or write) and report `reason`. Callers
-    /// unregister the stream first; nothing here touches the stream map.
     fn end(&self, reason: String) {
         let (conn, on_close) = {
             let mut st = self.state.lock().unwrap();
@@ -370,49 +301,24 @@ impl Drop for ConnectReply {
     }
 }
 
-/// Control frames queued by the frame reader for the control writer thread.
 struct Ctl {
     queue: VecDeque<Frame>,
-    /// A writer thread is running (spawned on demand, exits once the mux has
-    /// ended and the queue is empty).
     writer: bool,
 }
 
 pub struct Mux {
     out: Mutex<Box<dyn Write + Send>>,
-    /// Frames the reader must send without touching `out` (see `send_ctl`).
     ctl: Mutex<Ctl>,
     ctl_cv: Condvar,
-    // Entries hold `Arc`s so the frame reader can clone a handle and drop the
-    // guard before touching the stream, instead of holding the map lock.
     streams: Mutex<HashMap<u32, Entry>>,
-    /// Counter behind `next_host_id`; only read/written under `streams`.
     next_host: AtomicU32,
-    /// When `serve` last saw any inbound frame; the keepalive thread reads it
-    /// to decide liveness. Initialised at construction so a peer that never
-    /// sends a frame is still declared dead after `KEEPALIVE_TIMEOUT`.
     last_inbound: Mutex<Instant>,
-    /// Set when `serve` returns, so the keepalive thread stops instead of
-    /// leaking (and pinging a dead connection) once the bridge is gone.
     ended: AtomicBool,
-    /// The peer's capabilities, learned from its `Caps` frame (docs/
-    /// port-forwarding.md). `None` until one arrives: an older peer never sends
-    /// it, so the daemon treats `None` as agent-capable. The host reads it to
-    /// know the daemon's caps before opening a forward stream.
     peer_caps: Mutex<Option<u32>>,
-    /// Called once with the peer's caps when a `Caps` frame arrives, so the
-    /// daemon can wake agent clients held while no agent-capable bridge existed
-    /// (a bridge becomes capable only after it advertises `SSH_AGENT`).
     on_caps: Mutex<Option<Box<dyn FnMut(u32) + Send>>>,
-    /// Answers inbound `PortQuery`s (the daemon's); `None` leaves them
-    /// unanswered.
     port_lookup: Mutex<Option<PortLookup>>,
-    /// Accepts host-opened `Open`s (the daemon's); `None` refuses them all.
     host_open: Mutex<Option<HostOpen>>,
-    /// Lookups running now, capped at `MAX_PORT_LOOKUPS`.
     port_lookups: AtomicUsize,
-    /// Our outstanding `PortQuery`s by id, each waiting in `port_query` for
-    /// its `PortInfo`. Cleared when `serve` returns, which wakes the waiters.
     queries: Mutex<HashMap<u32, mpsc::SyncSender<Vec<(u32, String)>>>>,
     next_query: AtomicU32,
 }
@@ -440,7 +346,7 @@ impl Mux {
     /// Register how this side answers the peer's `PortQuery` (the daemon's
     /// `/proc` lookup). Each lookup runs on its own thread, so a slow one never
     /// holds the frame reader.
-    #[allow(dead_code)] // used by the daemon (devsbd crate) only
+    #[allow(dead_code, reason = "used by the daemon (devsbd crate) only")]
     pub fn on_port_query(&self, lookup: PortLookup) {
         *self.port_lookup.lock().unwrap() = Some(lookup);
     }
@@ -448,7 +354,7 @@ impl Mux {
     /// Register how this side answers `Open`s with host-allocated ids (the
     /// daemon's `RPC` server). Admitted under the same id policy as `Connect`
     /// (`connect_allowed`); without a handler every one is refused.
-    #[allow(dead_code)] // used by the daemon (devsbd crate) only
+    #[allow(dead_code, reason = "used by the daemon (devsbd crate) only")]
     pub fn on_host_open(&self, accept: HostOpen) {
         *self.host_open.lock().unwrap() = Some(accept);
     }
@@ -458,13 +364,11 @@ impl Mux {
     /// `send_ctl`, so a wedged pipe can't block the caller past `timeout`
     /// either. `TimedOut` when no answer came, `BrokenPipe` when the
     /// connection ended first.
-    #[allow(dead_code)] // host forwarder (docs/architecture/daemon/forwards.md)
+    #[allow(dead_code, reason = "used by the host forwarder")]
     pub fn port_query(self: &Arc<Self>, port: u16, timeout: Duration) -> io::Result<Vec<(u32, String)>> {
         let (tx, rx) = mpsc::sync_channel(1);
         let id = self.next_query.fetch_add(1, Ordering::Relaxed);
         self.queries.lock().unwrap().insert(id, tx);
-        // After the insert: `serve` sets `ended` before clearing `queries`, so
-        // either the clear drops our sender or we see `ended` here.
         let got = if self.ended.load(Ordering::Relaxed) {
             Err(mpsc::RecvTimeoutError::Disconnected)
         } else {
@@ -483,9 +387,6 @@ impl Mux {
         }
     }
 
-    /// An inbound `PortQuery`: run the registered lookup on its own thread
-    /// (it reads `/proc`) and send the `PortInfo` back, or drop the query when
-    /// there's no lookup or `MAX_PORT_LOOKUPS` already run.
     fn answer_port_query(self: &Arc<Self>, id: u32, port: u16) {
         let Some(lookup) = self.port_lookup.lock().unwrap().clone() else { return };
         let admitted = self
@@ -506,7 +407,7 @@ impl Mux {
     /// The peer's advertised capabilities, or `None` if it never sent `Caps`
     /// (an older peer). The host reads the daemon's caps here after the
     /// handshake to decide whether a forward is possible.
-    #[allow(dead_code)] // daemon routing (devsbd); the host reads `Bridge::peer_caps`
+    #[allow(dead_code, reason = "daemon routing (devsbd); the host reads Bridge::peer_caps")]
     pub fn peer_caps(&self) -> Option<u32> {
         *self.peer_caps.lock().unwrap()
     }
@@ -514,7 +415,7 @@ impl Mux {
     /// Register a callback run once with the peer's caps when its `Caps` frame
     /// arrives during `serve_with`. The daemon uses it to wake agent clients
     /// held while no agent-capable bridge existed.
-    #[allow(dead_code)] // used by the daemon (devsbd crate) only
+    #[allow(dead_code, reason = "used by the daemon (devsbd crate) only")]
     pub fn on_caps(&self, f: impl FnMut(u32) + Send + 'static) {
         *self.on_caps.lock().unwrap() = Some(Box::new(f));
     }
@@ -545,9 +446,6 @@ impl Mux {
                     }
                     return;
                 }
-                // `try_lock`: a writer stuck on a wedged peer holds `out`;
-                // queuing behind it would park this thread and the silence
-                // check above would never fire. Skip this tick's ping instead.
                 if let Ok(mut out) = mux.out.try_lock() {
                     let _ = proto::write_frame(&mut *out, &Frame::Ping(Vec::new()));
                 }
@@ -559,13 +457,6 @@ impl Mux {
         proto::write_frame(&mut *self.out.lock().unwrap(), frame)
     }
 
-    /// Send `frame` without blocking: queue it for the control writer thread.
-    /// The frame reader must never wait on `out`: a pump can hold it while
-    /// blocked on a full pipe that only the peer's reader drains, and if the
-    /// peer's reader is in the same spot, neither pipe drains again. Any frame
-    /// sent from the reader (or from code it calls) goes through here. Identical
-    /// queued `Pong`s are coalesced, so a peer flooding `Ping`s while not
-    /// reading can't grow the queue without bound.
     fn send_ctl(self: &Arc<Self>, frame: Frame) {
         let mut ctl = self.ctl.lock().unwrap();
         if matches!(frame, Frame::Pong(_)) && ctl.queue.contains(&frame) {
@@ -581,10 +472,6 @@ impl Mux {
         self.ctl_cv.notify_all();
     }
 
-    /// Drain the control queue into `out`. Exits once `serve` has ended and the
-    /// queue is empty (frames queued before the end still go out, best effort),
-    /// so it never outlives the connection except while stuck in a write, like
-    /// any other sender.
     fn ctl_writer(self: Arc<Self>) {
         loop {
             let frame = {
@@ -632,7 +519,7 @@ impl Mux {
     /// stream whose far end must learn what it carries before the local
     /// client's bytes (the helper's `HTTP_PROXY` connections). `header` is
     /// charged to the send window like any other `Data`.
-    #[allow(dead_code)] // helper side (`devsbd/src/broker.rs`)
+    #[allow(dead_code, reason = "helper side (devsbd/src/broker.rs)")]
     pub fn attach_with_header(
         self: &Arc<Self>,
         stream: u32,
@@ -646,10 +533,6 @@ impl Mux {
         self.attach_flow(stream, conn.into(), Some(channel), header)
     }
 
-    /// `attach` for a flowing channel: registered as a flow stream before
-    /// `Open` goes out (so the peer's answer always finds it), threads started
-    /// after (so no `Data` precedes the `Open`, nor the `header`), like
-    /// `connect`.
     fn attach_flow(self: &Arc<Self>, stream: u32, conn: Conn, open: Option<u8>, header: &[u8]) -> io::Result<()> {
         let reader = conn.try_clone()?;
         let flow = Flow::new(None, None);
@@ -659,7 +542,6 @@ impl Mux {
                 if header.is_empty() {
                     return Ok(());
                 }
-                // No pump yet, so nothing else spends this credit.
                 flow.state.lock().unwrap().send_credit -= header.len() as u32;
                 self.send(&Frame::Data { stream, bytes: header.to_vec() })
             });
@@ -672,8 +554,6 @@ impl Mux {
         Ok(())
     }
 
-    /// Register an accepted peer `Open`'s local end: flow-controlled on a
-    /// flowing channel, legacy otherwise. Sends nothing.
     fn accept_open(self: &Arc<Self>, stream: u32, channel: u8, conn: Conn) -> bool {
         if proto::channel::flows(channel) {
             self.attach_flow(stream, conn, None, &[]).is_ok()
@@ -694,13 +574,11 @@ impl Mux {
                 }
             }
         }
-        // Still registered = we ended first, so the peer needs to hear it.
         if self.drop_stream(stream) {
             let _ = self.send(&Frame::Close { stream, reason: String::new() });
         }
     }
 
-    /// Unregister and shut down `stream`; `false` when it was already gone.
     fn drop_stream(&self, stream: u32) -> bool {
         let entry = self.streams.lock().unwrap().remove(&stream);
         match entry {
@@ -716,7 +594,7 @@ impl Mux {
     /// daemon dials it inside the container) and relay `conn` over it. Returns
     /// the allocated host id. `on_close` runs once when the stream ends, with
     /// the reason (see [`OnClose`]); it isn't called when this returns `Err`.
-    #[allow(dead_code)] // host forwarder (docs/architecture/daemon/forwards.md)
+    #[allow(dead_code, reason = "used by the host forwarder")]
     pub fn connect(
         self: &Arc<Self>,
         conn: impl Into<Conn>,
@@ -736,9 +614,6 @@ impl Mux {
             live.insert(id, Entry::Flow(Arc::clone(&flow)));
             id
         };
-        // Registered before `Connect` goes out, so the peer's answer (Data,
-        // Window, Close) always finds the stream; threads start after it, so
-        // no `Data` can precede the `Connect`.
         if let Err(e) = self.send(&Frame::Connect { stream, host: host.to_string(), port }) {
             self.unregister(stream, &flow);
             return Err(e);
@@ -757,7 +632,7 @@ impl Mux {
     /// reason, ours from [`close_stream`](Self::close_stream), or `"bridge
     /// closed"`); it isn't called when this returns `Err`, which it does for a
     /// legacy channel or a connection already gone.
-    #[allow(dead_code)] // host side (`serve::helper`)
+    #[allow(dead_code, reason = "host side (serve::helper)")]
     pub fn open_host(
         self: &Arc<Self>,
         channel: u8,
@@ -782,8 +657,6 @@ impl Mux {
             live.insert(id, Entry::Flow(Arc::clone(&flow)));
             id
         };
-        // `serve` sets `ended` before `close_all`: past the insert, either we
-        // see it here or `close_all` drains (and reports) our entry.
         if self.ended.load(Ordering::Relaxed) && self.unregister(stream, &flow) {
             return Err(gone());
         }
@@ -801,7 +674,7 @@ impl Mux {
     /// with `reason`, and send the peer `Close { reason }`. How a host
     /// cancels an `RPC` call. `false` when the stream is already gone (or is
     /// legacy).
-    #[allow(dead_code)] // host side (`serve::helper`)
+    #[allow(dead_code, reason = "host side (serve::helper)")]
     pub fn close_stream(self: &Arc<Self>, stream: u32, reason: &str) -> bool {
         let Some(flow) = self.flow(stream) else { return false };
         let live = self.unregister(stream, &flow);
@@ -812,9 +685,6 @@ impl Mux {
         live
     }
 
-    /// Settle a pending inbound `Connect`. A stream that was closed (or whose
-    /// id was replaced) while the dial ran is no longer registered: the late
-    /// socket is dropped silently, the peer already knows the stream is gone.
     fn complete_connect(self: &Arc<Self>, stream: u32, flow: &Arc<Flow>, result: Result<Conn, String>) {
         match result.and_then(|conn| {
             let reader = conn.try_clone().map_err(|e| format!("clone socket: {e}"))?;
@@ -825,10 +695,6 @@ impl Mux {
         }
     }
 
-    /// Attach the local socket to a registered flow stream and start its
-    /// writer and pump. Checked under the flow lock against `closed`, so a
-    /// `Close` racing the attach either sees the socket (and shuts it) or makes
-    /// us drop it here — never a socket with no owner.
     fn start_flow(self: &Arc<Self>, stream: u32, flow: &Arc<Flow>, conn: Conn, reader: Conn) {
         let conn = Arc::new(conn);
         {
@@ -838,18 +704,12 @@ impl Mux {
             }
             st.conn = Some(Arc::clone(&conn));
         }
-        // Data queued before the attach needs no wake-up: the writer checks
-        // the queue before its first wait.
         let (mux, f) = (Arc::clone(self), Arc::clone(flow));
         spawn_stream_thread(move || mux.flow_writer(stream, f, conn));
         let (mux, f) = (Arc::clone(self), Arc::clone(flow));
         spawn_stream_thread(move || mux.flow_pump(stream, f, reader));
     }
 
-    /// Local socket -> `Data`, never more than the peer granted: reads at most
-    /// `min(CHUNK, credit)` and parks on the condvar at zero credit. Local EOF
-    /// sends `Eof` (after all our `Data`, same thread) and stops this
-    /// direction only; the other keeps flowing until the peer's `Eof`.
     fn flow_pump(self: Arc<Self>, stream: u32, flow: Arc<Flow>, mut conn: Conn) {
         let mut buf = vec![0u8; CHUNK];
         loop {
@@ -886,7 +746,6 @@ impl Mux {
                         if st.closed {
                             return;
                         }
-                        // Only this thread spends credit, and `n <= want <= credit`.
                         st.send_credit -= n as u32;
                     }
                     if self.send(&Frame::Data { stream, bytes: buf[..n].to_vec() }).is_err() {
@@ -902,10 +761,6 @@ impl Mux {
         }
     }
 
-    /// Queue -> local socket, off the frame-reader thread: a slow local reader
-    /// only backs up this stream's queue (bounded by the window). Credit goes
-    /// back once bytes are actually written, batched by `should_grant`. After
-    /// the peer's `Eof` and an empty queue, shuts the local write side down.
     fn flow_writer(self: Arc<Self>, stream: u32, flow: Arc<Flow>, conn: Arc<Conn>) {
         loop {
             let next = {
@@ -945,7 +800,6 @@ impl Mux {
                     return;
                 }
                 st.ungranted += bytes.len() as u32;
-                // After the peer's `Eof` it sends nothing more: no point granting.
                 (should_grant(st.ungranted) && !st.eof_received).then(|| {
                     let credit = std::mem::take(&mut st.ungranted);
                     st.recv_credit += credit;
@@ -958,8 +812,6 @@ impl Mux {
         }
     }
 
-    /// Remove `stream` from the map only if it still maps to `flow` (the id may
-    /// have been closed and reused meanwhile).
     fn unregister(&self, stream: u32, flow: &Arc<Flow>) -> bool {
         let mut live = self.streams.lock().unwrap();
         match live.get(&stream) {
@@ -971,11 +823,6 @@ impl Mux {
         }
     }
 
-    /// We end the stream: tear down and tell the peer why (`Close { reason }`).
-    /// A no-op when it's already gone (peer `Close`, teardown, mux end). The
-    /// `Close` goes through `send_ctl` because the reader calls this (credit
-    /// overrun, an inline `ConnectReply`); order still holds for pump/writer
-    /// callers, since every `Data` they sent was written before they got here.
     fn close_flow(self: &Arc<Self>, stream: u32, flow: &Arc<Flow>, reason: String) {
         if self.unregister(stream, flow) {
             flow.end(reason.clone());
@@ -983,8 +830,6 @@ impl Mux {
         }
     }
 
-    /// Clean end after both `Eof`s: each side reaches this on its own, so no
-    /// `Close` is sent.
     fn finish_flow(&self, stream: u32, flow: &Arc<Flow>) {
         if self.unregister(stream, flow) {
             flow.end(String::new());
@@ -1000,7 +845,7 @@ impl Mux {
 
     /// `serve_with` for a peer that never accepts `Connect` (the host side):
     /// each one is refused with `Close`.
-    #[allow(dead_code)] // devsbd only uses `serve_with`
+    #[allow(dead_code, reason = "devsbd only uses serve_with")]
     pub fn serve(self: &Arc<Self>, reader: impl Read, on_open: impl Fn(u32, u8) -> Option<Conn>) {
         self.serve_with(reader, on_open, |_, _, _, reply: ConnectReply| {
             reply.finish(Err("port forwarding not accepted by this peer".into()))
@@ -1032,12 +877,9 @@ impl Mux {
                     let conn = match self.streams.lock().unwrap().get(&stream) {
                         Some(Entry::Legacy(conn)) => Ok(Arc::clone(conn)),
                         Some(Entry::Flow(flow)) => Err(Arc::clone(flow)),
-                        // Raced a local close; its `Close` is already on the way.
                         None => continue,
                     };
                     match conn {
-                        // Legacy: write inline, after dropping the guard, so a
-                        // slow local socket can't stall other streams' routing.
                         Ok(conn) => {
                             if (&*conn).write_all(&bytes).is_err() && self.drop_stream(stream) {
                                 self.send_ctl(Frame::Close { stream, reason: String::new() });
@@ -1061,8 +903,6 @@ impl Mux {
                         None => continue,
                     };
                     match entry {
-                        // Legacy half-close: the request is complete, the
-                        // reply direction stays open (see the module doc).
                         Ok(conn) => {
                             let _ = conn.shutdown(Shutdown::Write);
                         }
@@ -1080,20 +920,6 @@ impl Mux {
                 }
                 Frame::Ping(payload) => self.send_ctl(Frame::Pong(payload)),
                 Frame::Open { stream, channel } => {
-                    // Host-side policy for peer-allocated stream ids. The
-                    // high bit is reserved for host-allocated ids, so a peer
-                    // `Open` must have it clear; refuse a duplicate id or one
-                    // past the stream cap (counting peer-allocated streams
-                    // only, so forwarded connections can't crowd out the
-                    // agent). Sending `Close` for a duplicate makes a
-                    // misbehaving peer drop its *existing* stream with that
-                    // id — acceptable, since only a broken or hostile peer
-                    // reuses a live id. The daemon side passes
-                    // `on_open = |_,_| None` and never reaches that path.
-                    //
-                    // A high-bit id is a host-opened stream: admitted only
-                    // with an `on_host_open` handler (the daemon's), under
-                    // `Connect`'s policy and cap.
                     let host_open = self.host_open.lock().unwrap().clone();
                     let attached = {
                         let live = self.streams.lock().unwrap();
@@ -1117,8 +943,6 @@ impl Mux {
                     }
                 }
                 Frame::Connect { stream, host, port } => {
-                    // Same duplicate caveat as `Open`: refusing a live id makes
-                    // the peer drop its own stream with it.
                     let flow = {
                         let mut live = self.streams.lock().unwrap();
                         let host_streams = live.keys().filter(|&&id| id & HOST_ID_BIT != 0).count();
@@ -1135,19 +959,13 @@ impl Mux {
                         None => self.send_ctl(Frame::Close { stream, reason: "stream refused".into() }),
                     }
                 }
-                // The peer's capabilities (docs/architecture/helper/protocol.md): record them
-                // and wake anything waiting on them (the daemon's held agent
-                // clients). Arrives once on stream 0 right after the handshake.
                 Frame::Caps(c) => {
                     *self.peer_caps.lock().unwrap() = Some(c);
                     if let Some(f) = self.on_caps.lock().unwrap().as_mut() {
                         f(c);
                     }
                 }
-                // `Quit` only means something as a control socket's first
-                // frame, which the daemon reads before handing over to `serve`.
                 Frame::PortQuery { id, port } => self.answer_port_query(id, port),
-                // A late answer (its query timed out) finds no waiter: dropped.
                 Frame::PortInfo { id, procs } => {
                     if let Some(tx) = self.queries.lock().unwrap().remove(&id) {
                         let _ = tx.try_send(procs);
@@ -1157,18 +975,12 @@ impl Mux {
             }
         }
         self.ended.store(true, Ordering::Relaxed);
-        // Wakes every `port_query` waiter (its sender is dropped).
         self.queries.lock().unwrap().clear();
-        // Taking the lock orders this after a writer's `ended` check, so its
-        // wait can't miss the wake-up.
         drop(self.ctl.lock().unwrap());
         self.ctl_cv.notify_all();
         self.close_all();
     }
 
-    /// Enqueue inbound `Data` for a flow stream's writer, or close the stream
-    /// if the peer overran its credit. Never blocks: the queue is bounded by
-    /// the credit we granted.
     fn queue_data(self: &Arc<Self>, stream: u32, flow: &Arc<Flow>, bytes: Vec<u8>) {
         let verdict = {
             let mut st = flow.state.lock().unwrap();
@@ -1205,7 +1017,6 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::time::Duration;
 
-    /// Fake agent: answers each line with `re:<line>`.
     fn echo_agent(conn: UnixStream) {
         std::thread::spawn(move || {
             let mut w = conn.try_clone().unwrap();
@@ -1218,8 +1029,6 @@ mod tests {
         });
     }
 
-    /// A daemon-side mux and a host-side mux joined by OS pipes, the host
-    /// connecting each `Open` to a fresh echo agent.
     fn pair() -> Arc<Mux> {
         let (d_r, h_w) = std::io::pipe().unwrap();
         let (h_r, d_w) = std::io::pipe().unwrap();
@@ -1262,9 +1071,6 @@ mod tests {
         roundtrip(&mut a, "three");
     }
 
-    /// Same relay as `streams_relay_independently`, but with TCP on both local
-    /// ends: the daemon attaches a loopback client, the host's `on_open` dials a
-    /// loopback echo server. Exercises every `Conn::Tcp` arm.
     #[test]
     fn tcp_conns_relay_through_the_mux() {
         use std::net::{TcpListener, TcpStream};
@@ -1310,7 +1116,6 @@ mod tests {
     #[test]
     fn refused_open_closes_the_client() {
         let daemon = pair();
-        // Host only serves SSH_AGENT: any other channel is refused.
         let mut c = client(&daemon, 1, channel::HTTP_PROXY);
         let mut buf = String::new();
         assert_eq!(c.read_line(&mut buf).unwrap(), 0, "EOF after refusal");
@@ -1331,9 +1136,6 @@ mod tests {
         panic!("stream still registered after client closed");
     }
 
-    /// Legacy half-close: a request sent as `Data` + `Eof` reaches the host's
-    /// local end as bytes then EOF, and the reply still flows back — the notify
-    /// exchange (the local-EOF path would send `Close` and lose the reply).
     #[test]
     fn eof_half_closes_a_legacy_stream_and_the_reply_flows_back() {
         let (d_r, h_w) = std::io::pipe().unwrap();
@@ -1369,14 +1171,12 @@ mod tests {
         let (_h_r, d_w) = std::io::pipe().unwrap();
         let daemon = Mux::new(d_w);
         let mut c = client(&daemon, 1, channel::SSH_AGENT);
-        drop(h_w); // host went away
+        drop(h_w);
         daemon.serve(d_r, |_, _| None);
         let mut buf = String::new();
         assert_eq!(c.read_line(&mut buf).unwrap(), 0);
     }
 
-    /// Reader-sent frames go out on the control writer thread; once `serve`
-    /// has returned, wait for it to flush them and exit before inspecting `out`.
     fn wait_ctl_drained(mux: &Mux) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -1390,8 +1190,6 @@ mod tests {
         }
     }
 
-    /// A `Write` that appends to a shared buffer, so a test can read back the
-    /// frames a `Mux` emitted on its `out` side.
     #[derive(Clone)]
     struct Sink(Arc<Mutex<Vec<u8>>>);
     impl Write for Sink {
@@ -1404,8 +1202,6 @@ mod tests {
         }
     }
 
-    /// Drive a host-side `Mux::serve` with `opens`, always granting a live
-    /// socket, and return the stream ids it refused with `Close`.
     fn refused_opens(opens: &[u32]) -> Vec<u32> {
         let mut wire = Vec::new();
         for &stream in opens {
@@ -1413,9 +1209,6 @@ mod tests {
         }
         let out = Arc::new(Mutex::new(Vec::new()));
         let mux = Mux::new(Sink(Arc::clone(&out)));
-        // Grant every Open a fresh socket; the policy inside `serve` decides.
-        // Retain each peer end so an accepted stream's pump never sees EOF and
-        // emits its own `Close` — only the policy's refusals reach `out`.
         let peers = Mutex::new(Vec::new());
         mux.serve(io::Cursor::new(wire), |_, _| {
             let (ours, theirs) = UnixStream::pair().unwrap();
@@ -1434,23 +1227,41 @@ mod tests {
     }
 
     #[test]
+    fn identical_queued_pongs_coalesce_so_a_ping_flood_cannot_grow_the_queue() {
+        let mux = Mux::new(std::io::sink());
+        mux.ctl.lock().unwrap().writer = true;
+        for _ in 0..5 {
+            mux.send_ctl(Frame::Pong(b"a".to_vec()));
+        }
+        mux.send_ctl(Frame::Pong(b"b".to_vec()));
+        mux.send_ctl(Frame::Close { stream: 1, reason: String::new() });
+        mux.send_ctl(Frame::Close { stream: 1, reason: String::new() });
+        let queued: Vec<Frame> = mux.ctl.lock().unwrap().queue.iter().cloned().collect();
+        assert_eq!(
+            queued,
+            [
+                Frame::Pong(b"a".to_vec()),
+                Frame::Pong(b"b".to_vec()),
+                Frame::Close { stream: 1, reason: String::new() },
+                Frame::Close { stream: 1, reason: String::new() },
+            ]
+        );
+    }
+
+    #[test]
     fn is_dead_fires_only_after_the_timeout() {
         let timeout = Duration::from_secs(45);
         assert!(!is_dead(Duration::from_secs(0), timeout));
         assert!(!is_dead(Duration::from_secs(44), timeout));
-        // The window is inclusive at the boundary.
         assert!(is_dead(Duration::from_secs(45), timeout));
         assert!(is_dead(Duration::from_secs(90), timeout));
     }
 
     #[test]
     fn keepalive_calls_on_dead_when_peer_stops_answering() {
-        // A live peer that reads our frames but never replies: inbound stays
-        // silent, so `on_dead` fires once the tiny timeout elapses.
         let (mux_r, peer_w) = std::io::pipe().unwrap();
         let (peer_r, mux_w) = std::io::pipe().unwrap();
         let mux = Mux::new(mux_w);
-        // Drain the peer's read end so our `Ping`s never block on a full pipe.
         std::thread::spawn(move || {
             let mut sink = peer_r;
             let mut buf = [0u8; 256];
@@ -1467,8 +1278,6 @@ mod tests {
         let m = Arc::clone(&mux);
         std::thread::spawn(move || m.serve(mux_r, |_, _| None));
         rx.recv_timeout(Duration::from_secs(2)).expect("on_dead fired");
-        // Keep the peer's write end alive until on_dead so `serve` doesn't end
-        // (and set `ended`) before liveness is judged.
         drop(peer_w);
     }
 
@@ -1482,7 +1291,6 @@ mod tests {
         mux.keepalive(Duration::from_millis(5), Duration::from_secs(30), move || {
             f.store(true, Ordering::Relaxed);
         });
-        // Peer vanishes: `serve` returns and flips `ended`.
         drop(peer_w);
         mux.serve(mux_r, |_, _| None);
         std::thread::sleep(Duration::from_millis(40));
@@ -1496,13 +1304,11 @@ mod tests {
 
     #[test]
     fn duplicate_open_id_is_refused() {
-        // First Open for id 1 is accepted (no Close), the second refused.
         assert_eq!(refused_opens(&[1, 1]), vec![1]);
     }
 
     #[test]
     fn opens_past_the_stream_cap_are_refused() {
-        // 1..=MAX_STREAMS accepted, then two more refused.
         let opens: Vec<u32> = (1..=(MAX_STREAMS as u32 + 2)).collect();
         let over = vec![MAX_STREAMS as u32 + 1, MAX_STREAMS as u32 + 2];
         assert_eq!(refused_opens(&opens), over);
@@ -1549,7 +1355,6 @@ mod tests {
         assert_eq!(next_host_id(&mut next, |_| false), HOST_ID_BIT | 1);
         assert_eq!(next_host_id(&mut next, |_| false), HOST_ID_BIT | 2);
         assert_eq!(next_host_id(&mut next, |id| id == HOST_ID_BIT | 3), HOST_ID_BIT | 4);
-        // A freed id is not handed out again right away.
         assert_eq!(next_host_id(&mut next, |_| false), HOST_ID_BIT | 5);
         let mut next = HOST_ID_BIT - 1;
         assert_eq!(next_host_id(&mut next, |_| false), u32::MAX);
@@ -1568,13 +1373,10 @@ mod tests {
         }
         assert!(out.lock().unwrap().is_empty());
         assert!(mux.streams.lock().unwrap().is_empty());
-        // 255 bytes is the most one length byte can carry.
         let (a, _b) = UnixStream::pair().unwrap();
         mux.connect(a, &"h".repeat(255), 80, |_| {}).unwrap();
     }
 
-    /// Host and daemon muxes over OS pipes; the daemon settles each `Connect`
-    /// with `dial`, inline (standing in for the daemon's dial thread).
     fn flow_pair_with(dial: impl Fn(&str, u16) -> Result<Conn, String> + Send + 'static) -> (Arc<Mux>, Arc<Mux>) {
         let (d_r, h_w) = std::io::pipe().unwrap();
         let (h_r, d_w) = std::io::pipe().unwrap();
@@ -1590,7 +1392,6 @@ mod tests {
     struct Flows {
         host: Arc<Mux>,
         daemon: Arc<Mux>,
-        /// The "container" end of each dialed stream, in `Connect` order.
         servers: mpsc::Receiver<UnixStream>,
     }
 
@@ -1604,8 +1405,6 @@ mod tests {
         Flows { host, daemon, servers }
     }
 
-    /// Forward one stream: (client end on the host, server end in the
-    /// container, host id, the host's `on_close` reasons).
     fn open(f: &Flows) -> (UnixStream, UnixStream, u32, mpsc::Receiver<String>) {
         let (client, theirs) = UnixStream::pair().unwrap();
         let (tx, closed) = mpsc::channel();
@@ -1635,7 +1434,6 @@ mod tests {
         f.host.streams.lock().unwrap().is_empty() && f.daemon.streams.lock().unwrap().is_empty()
     }
 
-    /// Deterministic, non-repeating-per-chunk byte pattern.
     fn pat(i: usize) -> u8 {
         (i ^ (i >> 8) ^ (i >> 17)).wrapping_mul(31) as u8
     }
@@ -1654,7 +1452,6 @@ mod tests {
         Ok(())
     }
 
-    /// Read to EOF, checking every byte against `pat`; returns the count.
     fn read_check(mut r: impl Read) -> usize {
         let mut buf = vec![0u8; 64 * 1024];
         let mut off = 0;
@@ -1689,18 +1486,10 @@ mod tests {
         assert_eq!(received_up.join().unwrap(), N);
         up.join().unwrap();
         down.join().unwrap();
-        // Both directions hit EOF: a clean teardown on both sides, no Close.
         assert_eq!(closed.recv_timeout(Duration::from_secs(10)).unwrap(), "");
         wait_until("both sides to unregister", || both_unregistered(&f));
     }
 
-    /// Regression: the frame reader used to write `Pong`/`Close` inline on
-    /// `out`. With bulk traffic both ways, each side's pump could hold `out`
-    /// while blocked on a full pipe that only the *other* side's reader drains,
-    /// and that reader was itself waiting on its own `out` to send a `Pong`: a
-    /// cycle. 1 ms pings on both sides make the collision near-certain; the
-    /// keepalive timeout sits past the test bound, so a hang shows up as a
-    /// timeout here rather than as `on_dead`.
     #[test]
     fn bidirectional_bulk_with_pings_does_not_deadlock() {
         const N: usize = 32 << 20;
@@ -1749,13 +1538,10 @@ mod tests {
         let mut req = Vec::new();
         server.read_to_end(&mut req).unwrap();
         assert_eq!(req, b"GET /");
-        // Bigger than the window + socket buffers, so it needs Window grants
-        // flowing while the client's write side is already shut.
         let response: Vec<u8> = (0..1 << 20).map(pat).collect();
         let expected = response.clone();
         std::thread::spawn(move || {
             server.write_all(&response).unwrap();
-            // Dropping closes our end: the daemon pump sees EOF.
         });
         let mut got = Vec::new();
         client.read_to_end(&mut got).unwrap();
@@ -1764,12 +1550,8 @@ mod tests {
         wait_until("both sides to unregister", || both_unregistered(&f));
     }
 
-    /// Stream A backed up (its server end never reads, and the host has spent
-    /// all its credit), plus an idle stream B. Returns A's server end (keep it
-    /// alive, unread) and B's two ends.
     fn stalled(f: &Flows) -> (UnixStream, UnixStream, UnixStream) {
         let (a_client, a_server, a_id, _) = open(f);
-        // Blocks once everything between it and the unread server is full.
         std::thread::spawn(move || {
             let _ = write_pattern(&a_client, 64 << 20);
         });
@@ -1809,9 +1591,6 @@ mod tests {
         let fired = Arc::new(AtomicBool::new(false));
         for mux in [&f.host, &f.daemon] {
             let fired = Arc::clone(&fired);
-            // A 1 s timeout watched for 3 s: pings blocked behind the stalled
-            // stream would stay silent the whole time, while a loaded CI
-            // runner's scheduling gaps (300 ms was too tight) fit inside it.
             mux.keepalive(Duration::from_millis(5), Duration::from_secs(1), move || {
                 fired.store(true, Ordering::Relaxed);
             });
@@ -1837,7 +1616,6 @@ mod tests {
         assert!(host.streams.lock().unwrap().is_empty());
     }
 
-    /// Plain `serve` (the host side) refuses every `Connect`, with a reason.
     #[test]
     fn plain_serve_refuses_connect() {
         let (d_r, h_w) = std::io::pipe().unwrap();
@@ -1855,8 +1633,6 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "port forwarding not accepted by this peer");
     }
 
-    /// A daemon-side `serve_with` fed frames through a pipe, so the test
-    /// controls timing; each `Connect`'s reply is handed to the test unsettled.
     fn pending_daemon() -> (Arc<Mux>, Arc<Mutex<Vec<u8>>>, std::io::PipeWriter, mpsc::Receiver<ConnectReply>) {
         let (r, w) = std::io::pipe().unwrap();
         let out = Arc::new(Mutex::new(Vec::new()));
@@ -1877,7 +1653,6 @@ mod tests {
         let reply = replies.recv_timeout(Duration::from_secs(10)).unwrap();
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         theirs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        // Give serve time to queue the Data and Eof before the dial "completes".
         std::thread::sleep(Duration::from_millis(50));
         reply.finish(Ok(ours.into()));
         let mut got = Vec::new();
@@ -1903,9 +1678,6 @@ mod tests {
         assert!(out.lock().unwrap().is_empty(), "no Close echoed, nothing sent");
     }
 
-    /// Feed `wire` to a daemon-side `serve_with` and return the frames it sent.
-    /// With `dial`, every `Connect` gets a live socket (peer ends retained, so
-    /// no pump sees EOF); without, replies stay pending until serve returns.
     fn daemon_frames(wire: Vec<u8>, dial: bool) -> Vec<Frame> {
         let out = Arc::new(Mutex::new(Vec::new()));
         let mux = Mux::new(Sink(Arc::clone(&out)));
@@ -1971,15 +1743,11 @@ mod tests {
     #[test]
     fn connect_id_policy() {
         let h = |n: u32| HOST_ID_BIT | n;
-        // Daemon id space refused; a duplicate of a live (pending) id refused.
         assert_eq!(refused_connects(&[5, h(1), h(1)]), [5, h(1)]);
-        // Up to MAX_HOST_STREAMS accepted (well past MAX_STREAMS), then refused.
         let ids: Vec<u32> = (1..=MAX_HOST_STREAMS as u32 + 2).map(h).collect();
         assert_eq!(refused_connects(&ids), [h(MAX_HOST_STREAMS as u32 + 1), h(MAX_HOST_STREAMS as u32 + 2)]);
     }
 
-    /// A daemon-side hook accepting host `Open`s on `RPC` only, handing out
-    /// one end of a socket pair; the other end goes to `peers`.
     fn rpc_only(peers: mpsc::Sender<UnixStream>) -> HostOpen {
         let peers = Mutex::new(peers);
         Arc::new(move |_, ch| {
@@ -1991,9 +1759,6 @@ mod tests {
         })
     }
 
-    /// Feed `wire` to a daemon-side `serve_with` whose `on_host_open` is
-    /// `rpc_only` (peer ends retained, so no stream ends on its own) and
-    /// return the frames it sent.
     fn host_open_frames(wire: Vec<u8>) -> Vec<Frame> {
         let out = Arc::new(Mutex::new(Vec::new()));
         let mux = Mux::new(Sink(Arc::clone(&out)));
@@ -2027,22 +1792,15 @@ mod tests {
         }
     }
 
-    /// The daemon-side counterpart of `open_with_high_bit_is_refused`: with
-    /// an `on_host_open` handler, a high-bit `Open` is admitted per channel
-    /// (the handler's call) and per id (`Connect`'s policy); the daemon's own
-    /// id space stays refused (`on_open` = none).
     #[test]
     fn host_open_id_and_channel_policy() {
         let h = |n: u32| HOST_ID_BIT | n;
         let opens = [(h(1), channel::RPC), (h(2), channel::SSH_AGENT), (h(1), channel::RPC), (3, channel::RPC)];
         assert_eq!(refused_host_opens(&opens), [h(2), h(1), 3]);
-        // Up to MAX_HOST_STREAMS accepted, then refused.
         let opens: Vec<(u32, u8)> = (1..=MAX_HOST_STREAMS as u32 + 2).map(|n| (h(n), channel::RPC)).collect();
         assert_eq!(refused_host_opens(&opens), [h(MAX_HOST_STREAMS as u32 + 1), h(MAX_HOST_STREAMS as u32 + 2)]);
     }
 
-    /// Without a handler (the host side, or a daemon that serves no RPC),
-    /// a high-bit `Open` on a flowing channel is refused like any other.
     #[test]
     fn host_open_without_a_handler_is_refused() {
         let mut wire = Vec::new();
@@ -2051,7 +1809,6 @@ mod tests {
         assert_eq!(closes(&frames), [(HOST_ID_BIT | 1, String::new())]);
     }
 
-    /// `Connect`s and host `Open`s share one `MAX_HOST_STREAMS` budget.
     #[test]
     fn host_opens_count_against_the_connect_cap() {
         let h = |n: u32| HOST_ID_BIT | n;
@@ -2064,7 +1821,6 @@ mod tests {
         assert_eq!(closes(&host_open_frames(wire)), [(over, "stream refused".to_string())]);
     }
 
-    /// `credit_overrun_closes_only_that_stream` for a flowing `Open`.
     #[test]
     fn credit_overrun_on_a_flowing_open_closes_only_that_stream() {
         let (a, b) = (HOST_ID_BIT | 1, HOST_ID_BIT | 2);
@@ -2087,10 +1843,6 @@ mod tests {
         mux.streams.lock().unwrap().get(&stream).map(|e| matches!(e, Entry::Flow(_)))
     }
 
-    /// `flow_pair_with` for `Open`: a host-opened `RPC` stream is a flow
-    /// stream on both ends and moves more than a window each way with a
-    /// clean both-`Eof` teardown; a daemon-opened `CONTROL` stream on the
-    /// same connection stays legacy on both ends.
     #[test]
     fn flowing_open_is_flow_controlled_on_both_ends_and_legacy_stays_legacy() {
         const N: usize = 1 << 20;
@@ -2118,7 +1870,6 @@ mod tests {
         host.attach(id, theirs, Some(channel::RPC)).unwrap();
         assert_eq!(is_flow(&host, id), Some(true), "opener's end");
         let server = servers.recv_timeout(Duration::from_secs(10)).unwrap();
-        // The hook hands `server` out before `accept_open` registers it.
         wait_until("the accepting end's flow", || is_flow(&daemon, id) == Some(true));
         for s in [&caller, &server] {
             s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
@@ -2150,8 +1901,6 @@ mod tests {
         assert_eq!(is_flow(&host, 1), Some(false), "legacy on the acceptor");
     }
 
-    /// A host and a daemon mux over pipes, the daemon serving host `Open`s on
-    /// `RPC` with `respond` (on a thread per stream, like `rpc_server`).
     fn rpc_pair(respond: fn(UnixStream)) -> (Arc<Mux>, Arc<Mux>) {
         let (d_r, h_w) = std::io::pipe().unwrap();
         let (h_r, d_w) = std::io::pipe().unwrap();
@@ -2171,10 +1920,6 @@ mod tests {
         (host, daemon)
     }
 
-    /// A test responder over the shared codec, shaped like `rpc_server`'s
-    /// `serve`: read the `call`, answer `result {method}` (or, for `hang`,
-    /// a `stdout` and nothing more until the stream goes), half-close,
-    /// drain the caller's input.
     fn responder(s: UnixStream) {
         use super::super::rpc::{self, Obj, Record};
         let mut r = &s;
@@ -2204,9 +1949,6 @@ mod tests {
         (id, conn, closed)
     }
 
-    /// `open_host`: a high-bit flow stream on both ends; a call and its
-    /// answer round-trip, and once both sides half-close it tears down
-    /// cleanly (`on_close` with no reason). Ids stay monotonic.
     #[test]
     fn open_host_round_trips_a_call_and_tears_down_on_both_eofs() {
         use super::super::rpc::{self, Obj, Record};
@@ -2226,9 +1968,6 @@ mod tests {
         assert!(next > id, "monotonic: {next:#x} after {id:#x}");
     }
 
-    /// `close_stream` cancels a call in flight: the caller's end reads EOF,
-    /// `on_close` gets the reason, the daemon's end is shut, both sides
-    /// unregister; other streams and a closed id are unaffected.
     #[test]
     fn close_stream_cancels_one_call() {
         use super::super::rpc::{self, Record};
@@ -2245,7 +1984,6 @@ mod tests {
         assert!(host.streams.lock().unwrap().contains_key(&other));
     }
 
-    /// `open_host` refuses a legacy channel and a connection that ended.
     #[test]
     fn open_host_refuses_legacy_channels_and_ended_connections() {
         let mux = Mux::new(io::sink());
@@ -2257,8 +1995,6 @@ mod tests {
         assert!(mux.streams.lock().unwrap().is_empty());
     }
 
-    /// A host and a daemon mux over pipes; the daemon answers `PortQuery`s
-    /// with `lookup` when given one. Returns the host side.
     fn port_pair(lookup: Option<PortLookup>) -> Arc<Mux> {
         let (d_r, h_w) = std::io::pipe().unwrap();
         let (h_r, d_w) = std::io::pipe().unwrap();
@@ -2289,8 +2025,6 @@ mod tests {
         assert!(host.queries.lock().unwrap().is_empty(), "answered queries are unregistered");
     }
 
-    /// A daemon without a lookup leaves the query unanswered: the host's wait
-    /// is bounded by its timeout, and the connection stays usable.
     #[test]
     fn unanswered_port_query_times_out() {
         let host = port_pair(None);
@@ -2301,8 +2035,6 @@ mod tests {
         assert!(host.queries.lock().unwrap().is_empty());
     }
 
-    /// The connection ending wakes a waiting query at once (`BrokenPipe`), and
-    /// a query after the end fails without waiting.
     #[test]
     fn port_query_fails_fast_when_the_connection_ends() {
         let (h_r, d_w) = std::io::pipe().unwrap();
@@ -2315,7 +2047,7 @@ mod tests {
             std::thread::spawn(move || host.port_query(80, Duration::from_secs(30)))
         };
         std::thread::sleep(Duration::from_millis(100));
-        drop(d_w); // peer gone: `serve` returns
+        drop(d_w);
         served.join().unwrap();
         let start = Instant::now();
         assert_eq!(waiter.join().unwrap().unwrap_err().kind(), io::ErrorKind::BrokenPipe);

@@ -10,28 +10,22 @@ use super::{Timeouts, UpstreamError, dial};
 use crate::broker::head::{self, MAX_HEADERS};
 use crate::broker::redact;
 
-/// curl's default when a proxy URL has no port.
 const DEFAULT_PORT: u16 = 1080;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proxy {
     host: String,
     port: u16,
-    /// A `Proxy-Authorization` value, from the URL's userinfo.
     auth: Option<Vec<u8>>,
-    /// `NO_PROXY` hosts, as `no_proxy_entry` leaves them.
     no_proxy: Vec<String>,
 }
 
 impl Proxy {
-    #[cfg_attr(test, allow(dead_code))] // Tests read `from_vars`.
+    #[cfg_attr(test, allow(dead_code, reason = "tests read `from_vars`"))]
     pub fn from_env() -> Result<Option<Proxy>, UpstreamError> {
         Proxy::from_vars(|k| std::env::var(k).ok())
     }
 
-    /// `https_proxy`, else `HTTPS_PROXY`, `all_proxy`, `ALL_PROXY` (the
-    /// upstream is always https, so `HTTP_PROXY` doesn't apply); `no_proxy`
-    /// or `NO_PROXY`. Empty values count as unset.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Option<Proxy>, UpstreamError> {
         let first = |names: &[&str]| names.iter().find_map(|n| var(n).filter(|v| !v.trim().is_empty()));
         let Some(url) = first(&["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]) else {
@@ -41,8 +35,6 @@ impl Proxy {
         Proxy::parse(url.trim(), &no_proxy).map(Some)
     }
 
-    /// `[http://][user[:password]@]host[:port][/]`: only plain-http proxies
-    /// (an `https://` or SOCKS proxy is refused rather than bypassed).
     pub fn parse(url: &str, no_proxy: &str) -> Result<Proxy, UpstreamError> {
         let bad = || UpstreamError::Invalid(format!("proxy URL {url:?} (only http:// proxies)"));
         let rest = match url.split_once("://") {
@@ -94,8 +86,6 @@ impl Proxy {
         })
     }
 
-    /// `NO_PROXY` as curl reads it, minus CIDR ranges: `*`, a host, or a
-    /// domain covering its subdomains, an optional `:port` ignored.
     pub fn bypass(&self, host: &str) -> bool {
         let host = host.to_ascii_lowercase();
         let host = host.trim_end_matches('.');
@@ -106,7 +96,6 @@ impl Proxy {
         })
     }
 
-    /// A tunnel through the proxy to `target`, ready for TLS.
     pub(super) fn tunnel(&self, target: SocketAddr, timeouts: &Timeouts) -> io::Result<TcpStream> {
         let addrs: Vec<SocketAddr> = (self.host.as_str(), self.port).to_socket_addrs()?.collect();
         let mut tcp = dial(&addrs, timeouts)?;
@@ -119,8 +108,6 @@ impl Proxy {
         req.extend_from_slice(b"\r\n");
         tcp.write_all(&req)?;
         tcp.flush()?;
-        // One byte at a time: nothing past the head may be buffered away
-        // from the TLS that follows.
         let raw = head::read_raw_head(&mut BufReader::with_capacity(1, &mut tcp))
             .map_err(|e| super::bad_response(e, "proxy"))?
             .ok_or_else(|| io::Error::from(UpstreamError::BadResponse("proxy closed before answering CONNECT".into())))?;
@@ -137,8 +124,6 @@ impl Proxy {
     }
 }
 
-/// Lowercased, leading `*.` / `.`, trailing `.` and any `:port` dropped,
-/// an IPv6 literal unbracketed.
 fn no_proxy_entry(entry: &str) -> Option<String> {
     let entry = entry.trim().to_ascii_lowercase();
     let host = match entry.strip_prefix('[') {

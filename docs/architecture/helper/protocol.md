@@ -183,7 +183,7 @@ first sends `Close`; receiving `Close` shuts the local socket without echoing.
 Stream ids: the daemon allocates `1..2^31` (high bit clear), the host
 allocates with the high bit set (`Connect`, `Open(RPC)`,
 `Open(ENDPOINT)`), monotonically,
-never reusing a just-closed id at once. Each side refuses ids from the wrong
+never reusing a just-closed id at once (the peer may not have processed the last frame for it yet). Each side refuses ids from the wrong
 space: the host every high-bit `Open`; the daemon a low-bit `Connect`, and a
 high-bit `Open` unless it registered `Mux::on_host_open` (it does, and that
 hook accepts `RPC` and `ENDPOINT` only). Caps: 64 live daemon-opened streams, 256 live

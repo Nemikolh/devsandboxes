@@ -1,11 +1,18 @@
 //! `devsandbox inbox …`: the Inbox from a shell (docs/reference/inbox-cli.md).
 //!
+//! A `<thread>` argument is `<owner>/<key>` or the store id `ls` shows (the only
+//! handle a notify thread has).
+//!
 //! Reads (`ls`, `show`) go straight to the store, so they work without the
 //! daemon and never start it. Mutations go to a daemon already running
 //! (no lazy start), so subscribers and the owner's follower wake at once;
 //! when none answers they apply the same `Op`s locally through the same
 //! checks (`inbox::wire::decide_*`), so the events and errors are the same
-//! either way. Output shapes are the API's views (`inbox::wire`).
+//! either way. Once the request went out, a lost connection is an error, never
+//! a local retry: the daemon may have applied it. An owner in a `<thread>`
+//! argument resolves through state to its `instance_id`; when that finds no
+//! thread (a removed owner's are archived) the API's lookup by id or
+//! last-known name decides. Output shapes are the API's views (`inbox::wire`).
 
 use std::io::Read;
 use std::path::Path;
@@ -19,8 +26,6 @@ use crate::inbox::{Inbox, Op, View, ops, store};
 use crate::render::table;
 use crate::state::State;
 
-/// A `<thread>` argument: `<owner>/<key>` (owner = instance name or id) or
-/// the store id `ls` shows (the only handle a notify thread has).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadArg {
     Id(u64),
@@ -41,10 +46,6 @@ impl ThreadArg {
     }
 }
 
-/// The store id of the thread `arg` names. An owner is resolved through
-/// `state` like every instance argument (to its `instance_id`); when that
-/// finds no thread (no such instance, or a removed one whose threads are
-/// archived), the API's own lookup by id or last-known name decides.
 fn locate(inbox: &Inbox, state: Option<&State>, arg: &ThreadArg) -> Result<u64, ApiError> {
     let (owner, key) = match arg {
         ThreadArg::Id(id) => return wire::resolve(inbox, &Addr::id(*id)).map(|t| t.id),
@@ -63,7 +64,6 @@ fn locate(inbox: &Inbox, state: Option<&State>, arg: &ThreadArg) -> Result<u64, 
     wire::resolve(inbox, &by(owner)).map(|t| t.id)
 }
 
-/// An API error as the CLI reports it, the same from either path.
 fn api_error(code: &str, message: &str) -> anyhow::Error {
     anyhow!("{message} ({code})")
 }
@@ -72,8 +72,6 @@ fn store_path() -> Result<std::path::PathBuf> {
     store::path().context("cannot locate the Inbox store")
 }
 
-/// The saved state for owner names; unreadable state only loses the
-/// name -> id step (the archived-name fallback still works).
 fn state() -> Option<State> {
     State::load().ok()
 }
@@ -107,11 +105,8 @@ fn now() -> u64 {
 }
 
 const LS_HEADERS: [&str; 6] = ["ID", "STATE", "OWNER", "KEY", "TITLE", "AGE"];
-/// Longest TITLE cell, in chars.
 const TITLE_WIDTH: usize = 50;
 
-/// What the dashboard's chip says: the state (`needs you`, `active`,
-/// `done`), a notify thread's level; `(archived)` once its owner is gone.
 fn chip(t: &ThreadSummary) -> String {
     let base = match t.state {
         Some("needs-you") => "needs you",
@@ -147,9 +142,6 @@ fn ls_table(rows: &[ThreadSummary], now: u64, utc_offset: i64) -> String {
     table(&LS_HEADERS, &cells)
 }
 
-/// The thread as `show` prints it: the header (title, state, address,
-/// child, link, actions, how to reply), then the feed newest first, like
-/// the dashboard's pane.
 fn render_detail(d: &ThreadDetail, now: u64, utc_offset: i64) -> String {
     let s = &d.summary;
     let mut out = String::new();
@@ -317,7 +309,6 @@ fn render_question(out: &mut String, q: &QuestionView, draft: &Value, answers: O
         }
     };
     let req = if required { " (required)" } else { "" };
-    // A follow-up says what it follows: `when` is the only time it's asked.
     let of = match (under, when) {
         (Some(p), Some(o)) => format!(" · only if {p} = {o}"),
         (Some(p), None) => format!(" · under {p}"),
@@ -339,7 +330,6 @@ fn render_question(out: &mut String, q: &QuestionView, draft: &Value, answers: O
     }
 }
 
-/// An answer as text: strings as is, arrays comma-joined, `-` for none.
 fn value_text(v: &Value) -> String {
     match v {
         Value::Null => "-".into(),
@@ -349,7 +339,6 @@ fn value_text(v: &Value) -> String {
     }
 }
 
-/// A user op on a thread: one API method, one `wire::decide_*`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mutation {
     Reply(String),
@@ -360,7 +349,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the unix daemon path sends mutations as calls"))]
     fn method(&self) -> &'static str {
         match self {
             Mutation::Reply(_) => "inbox.thread.reply",
@@ -371,7 +360,7 @@ impl Mutation {
         }
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the unix daemon path sends mutations as calls"))]
     fn params(&self, thread: u64) -> Value {
         let mut p = serde_json::json!({ "thread": thread });
         match self {
@@ -396,7 +385,6 @@ impl Mutation {
         }
     }
 
-    /// The one line on stderr after it landed.
     fn confirmation(&self, thread: u64) -> String {
         match self {
             Mutation::Reply(_) => format!("replied to thread {thread}"),
@@ -422,16 +410,10 @@ pub fn mutate(arg: &ThreadArg, m: Mutation) -> Result<()> {
     Ok(())
 }
 
-/// The local fallback: the same check and `Op`s the API handler applies,
-/// in one locked store write, recorded as the `cli` client's.
 fn apply_local(path: &Path, thread: u64, m: &Mutation) -> Result<Result<(), ApiError>> {
     ops::apply_if(path, "cli", |inbox| m.decide(inbox, &Addr::id(thread)))
 }
 
-/// `m` through a daemon that's already running; `None` when none answers
-/// (or it's handing off), so the caller applies it locally. Once the
-/// request went out, a lost connection is an error, never a local retry:
-/// the daemon may have applied it.
 #[cfg(unix)]
 fn via_daemon(thread: u64, m: &Mutation) -> Result<Option<Result<()>>> {
     use crate::serve::{client, endpoint, proto::Version};
@@ -446,7 +428,6 @@ fn via_daemon(thread: u64, m: &Mutation) -> Result<Option<Result<()>>> {
     }))
 }
 
-/// `reply`'s text: `-` reads all of stdin (one trailing newline dropped).
 pub fn reply_text(text: &str) -> Result<String> {
     if text != "-" {
         return Ok(text.to_string());
@@ -466,7 +447,6 @@ fn strip_newline(mut s: String) -> String {
     s
 }
 
-/// `submit`'s answers: the `--json` text, else all of stdin.
 pub fn submit_answers(json: Option<&str>) -> Result<serde_json::Map<String, Value>> {
     let text = match json {
         Some(j) => j.to_string(),
@@ -479,8 +459,6 @@ pub fn submit_answers(json: Option<&str>) -> Result<serde_json::Map<String, Valu
     parse_answers(&text)
 }
 
-/// A JSON object of answers by question id; blank input is no answers
-/// (the draft and the defaults fill in).
 fn parse_answers(text: &str) -> Result<serde_json::Map<String, Value>> {
     if text.trim().is_empty() {
         return Ok(Default::default());
@@ -550,12 +528,8 @@ mod tests {
         let inbox = ops::load(&path).unwrap();
         let id_of = |owner: &str, key: &str| ops::thread_id(&inbox, owner, key).unwrap();
         let key = |owner: &str, key: &str| ThreadArg::Key { owner: owner.into(), key: key.into() };
-        // The instance's name resolves through state to its id (here a
-        // renamed instance: name `renamed`, id `d-id`).
         let st = state(&[("renamed", "d-id")]);
         assert_eq!(locate(&inbox, Some(&st), &key("renamed", "pr-1")), Ok(id_of("d-id", "pr-1")));
-        // A removed owner isn't in state: its last-known name still finds
-        // the archived thread; so does the raw id, and no state at all.
         assert_eq!(locate(&inbox, Some(&st), &key("gone", "pr-2")), Ok(id_of("old-id", "pr-2")));
         assert_eq!(locate(&inbox, None, &key("d", "pr-1")), Ok(id_of("d-id", "pr-1")));
         assert_eq!(locate(&inbox, None, &key("old-id", "pr-2")), Ok(id_of("old-id", "pr-2")));
@@ -565,8 +539,6 @@ mod tests {
         assert_eq!(locate(&inbox, None, &ThreadArg::Id(999)).unwrap_err().code, "not-found");
     }
 
-    /// The CLI's local path and the API handler decide alike: the same
-    /// `Op`s, the same error codes and messages.
     #[cfg(unix)]
     #[test]
     fn local_and_api_decisions_agree() {
@@ -591,8 +563,6 @@ mod tests {
         ];
         for m in &cases {
             let cli = m.decide(&inbox, &Addr::id(id));
-            // What the API handler decides, read back as the ops it applied:
-            // run it on a copy of the store and compare the events + errors.
             let copy = store_path(&format!("agree-copy-{}", m.method()));
             std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
             std::fs::copy(&path, &copy).unwrap();
@@ -619,7 +589,6 @@ mod tests {
         assert!(matches!(Mutation::Reply("hi".into()).decide(&inbox, &Addr::id(id)).unwrap()[..], [Op::Reply { .. }]));
     }
 
-    /// An event without its store-assigned id and timestamps.
     fn strip_id(mut v: Value) -> Value {
         if let Some(o) = v.as_object_mut() {
             for k in ["id", "at", "seq"] {
@@ -648,7 +617,6 @@ mod tests {
         let events = ops::events(&path, "d-id").unwrap();
         assert_eq!(events[2].1.answers, Some(json!({"pick": "b", "tags": [], "note": "hi", "sure": null})));
 
-        // Missing required answers name them; the form is closed after one submit.
         let again = apply_local(&path, id, &Mutation::Submit { message: "run-1".into(), answers: Default::default() }).unwrap();
         assert_eq!(again.unwrap_err().code, "closed-form");
         assert_eq!(apply_local(&path, id, &Mutation::Reply(String::new())).unwrap().unwrap_err().code, "invalid");

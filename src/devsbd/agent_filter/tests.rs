@@ -17,12 +17,10 @@ fn strings(parts: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-/// A client key blob; its signatures are the agent's business, never ours.
 fn client_key(n: u8) -> Vec<u8> {
     strings(&[b"ssh-ed25519", &[n; 32]])
 }
 
-/// A server's ed25519 host key and its blob.
 fn host(n: u8) -> (ed25519_dalek::SigningKey, Vec<u8>) {
     let sk = ed25519_dalek::SigningKey::from_bytes(&[n; 32]);
     let blob = strings(&[b"ssh-ed25519", sk.verifying_key().as_bytes()]);
@@ -82,6 +80,8 @@ impl KnownHosts for Known {
     }
 }
 
+const GITLAB_HOST: u8 = 1;
+
 fn named(key: &[u8], destinations: Option<&[&str]>, signing_only: bool) -> SshKey {
     SshKey {
         key: KeyRef::Fingerprint(fingerprint_b64(key)),
@@ -90,9 +90,8 @@ fn named(key: &[u8], destinations: Option<&[&str]>, signing_only: bool) -> SshKe
     }
 }
 
-/// gitlab.example.com's host key is host(1)'s.
 fn filter(keys: Vec<SshKey>) -> Filter<Known> {
-    let known = HashMap::from([("gitlab.example.com".to_string(), vec![host(1).1])]);
+    let known = HashMap::from([("gitlab.example.com".to_string(), vec![host(GITLAB_HOST).1])]);
     Filter::new(keys, vec!["github.com".into()], Known(known))
 }
 
@@ -103,7 +102,6 @@ fn refusal(step: Step) -> String {
     }
 }
 
-/// A connection bound to `hostkey`'s server by a proper session-bind.
 fn bound(f: &mut Filter<Known>, host_n: u8, session_id: &[u8]) {
     let (sk, blob) = host(host_n);
     assert_eq!(f.request(&bind(&blob, session_id, &ed_sig(&sk, session_id), false)), Step::Forward);
@@ -116,9 +114,6 @@ fn unnamed_keys_are_hidden_and_never_sign() {
     let listed = f.identities(&answer(&[(&other, "work"), (&mine, "me@laptop")]));
     assert_eq!(listed, answer(&[(&mine, "me@laptop")]));
     assert_eq!(filter(Vec::new()).identities(&answer(&[(&mine, "x")])), answer(&[]));
-    // A failure passes as is; a malformed answer becomes one.
-    assert_eq!(f.identities(&[FAILURE]), [FAILURE]);
-    assert_eq!(f.identities(&[IDENTITIES_ANSWER, 0, 0, 0, 1]), [FAILURE]);
 
     let mut f = filter(Vec::new());
     assert_eq!(f.request(&[REQUEST_IDENTITIES]), Step::Identities);
@@ -128,12 +123,23 @@ fn unnamed_keys_are_hidden_and_never_sign() {
 }
 
 #[test]
+fn a_failure_answer_passes_as_is_and_a_malformed_listing_becomes_one() {
+    let f = filter(Vec::new());
+    assert_eq!(f.identities(&[FAILURE]), [FAILURE]);
+    assert_eq!(f.identities(&[IDENTITIES_ANSWER, 0, 0, 0, 1]), [FAILURE]);
+}
+
+#[test]
 fn a_key_without_destinations_signs_anything() {
     let mine = client_key(1);
     let mut f = filter(vec![named(&mine, None, false)]);
     assert_eq!(f.request(&sign(&mine, &userauth(b"sid", &mine))), Step::Forward);
     assert_eq!(f.request(&sign(&mine, &sshsig(b"file"))), Step::Forward);
-    // Named by its public key line's blob, the same.
+}
+
+#[test]
+fn a_key_named_by_its_public_key_blob_is_named_like_one_by_fingerprint() {
+    let mine = client_key(1);
     let mut f = filter(vec![SshKey { key: KeyRef::Blob(mine.clone()), destinations: None, signing_only: false }]);
     assert_eq!(f.request(&sign(&mine, b"anything")), Step::Forward);
 }
@@ -147,14 +153,13 @@ fn a_destination_key_signs_only_logins_bound_to_a_known_host_key() {
     let why = refusal(filter(keys()).request(&login));
     assert!(why.contains("session-bind@openssh.com") && why.contains("this one isn't"), "{why}");
 
-    // Bound to a host key known_hosts doesn't give gitlab (GitHub's, say).
     let mut f = filter(keys());
     bound(&mut f, 2, b"sid-1");
     let why = refusal(f.request(&login));
     assert!(why.contains("signs only for `gitlab.example.com`") && why.contains("another host's key"), "{why}");
 
     let mut f = filter(keys());
-    bound(&mut f, 1, b"sid-1");
+    bound(&mut f, GITLAB_HOST, b"sid-1");
     assert_eq!(f.request(&login), Step::Forward);
     let why = refusal(f.request(&sign(&mine, &userauth(b"sid-2", &mine))));
     assert!(why.contains("isn't the one the connection bound"), "{why}");
@@ -164,8 +169,7 @@ fn a_destination_key_signs_only_logins_bound_to_a_known_host_key() {
     assert!(why.contains("has `destinations`"), "{why}");
     let why = refusal(f.request(&sign(&mine, b"not a login")));
     assert!(why.contains("isn't one"), "{why}");
-    // A login-bound connection takes no second bind.
-    let (sk, blob) = host(1);
+    let (sk, blob) = host(GITLAB_HOST);
     let why = refusal(f.request(&bind(&blob, b"sid-3", &ed_sig(&sk, b"sid-3"), false)));
     assert!(why.contains("after one for a login"), "{why}");
 }
@@ -174,8 +178,7 @@ fn a_destination_key_signs_only_logins_bound_to_a_known_host_key() {
 fn a_forged_session_bind_is_refused_and_binds_nothing() {
     let mine = client_key(1);
     let mut f = filter(vec![named(&mine, Some(&["gitlab.example.com"]), false)]);
-    // gitlab's key, but signed by another: what a forger without it can do.
-    let (_, gitlab) = host(1);
+    let (_, gitlab) = host(GITLAB_HOST);
     let (forger, _) = host(3);
     let why = refusal(f.request(&bind(&gitlab, b"sid-1", &ed_sig(&forger, b"sid-1"), false)));
     assert!(why.contains("doesn't check"), "{why}");
@@ -187,12 +190,11 @@ fn a_forged_session_bind_is_refused_and_binds_nothing() {
 fn a_forwarding_bind_last_is_no_login() {
     let mine = client_key(1);
     let mut f = filter(vec![named(&mine, Some(&["gitlab.example.com"]), false)]);
-    let (sk, blob) = host(1);
+    let (sk, blob) = host(GITLAB_HOST);
     assert_eq!(f.request(&bind(&blob, b"hop", &ed_sig(&sk, b"hop"), true)), Step::Forward);
     let why = refusal(f.request(&sign(&mine, &userauth(b"hop", &mine))));
     assert!(why.contains("for forwarding"), "{why}");
-    // The next hop's bind is the login's.
-    bound(&mut f, 1, b"sid-2");
+    bound(&mut f, GITLAB_HOST, b"sid-2");
     assert_eq!(f.request(&sign(&mine, &userauth(b"sid-2", &mine))), Step::Forward);
 }
 
@@ -200,12 +202,12 @@ fn a_forwarding_bind_last_is_no_login() {
 fn a_destination_missing_from_known_hosts_is_named() {
     let mine = client_key(1);
     let mut f = filter(vec![named(&mine, Some(&["git.corp", "[git.lab]:2222"]), false)]);
-    bound(&mut f, 1, b"sid");
+    bound(&mut f, GITLAB_HOST, b"sid");
     let why = refusal(f.request(&sign(&mine, &userauth(b"sid", &mine))));
     assert!(why.contains("`git.corp`, `[git.lab]:2222` not in this host's known_hosts"), "{why}");
 
     let mut f = filter(vec![named(&mine, Some(&["broken"]), false)]);
-    bound(&mut f, 1, b"sid");
+    bound(&mut f, GITLAB_HOST, b"sid");
     let why = refusal(f.request(&sign(&mine, &userauth(b"sid", &mine))));
     assert!(why.contains("didn't run"), "{why}");
 }
@@ -217,18 +219,16 @@ fn a_signing_only_key_signs_git_signatures_only() {
     assert_eq!(f.request(&sign(&mine, &sshsig(b"git"))), Step::Forward);
     let why = refusal(f.request(&sign(&mine, &sshsig(b"file"))));
     assert!(why.contains("not `file`"), "{why}");
-    bound(&mut f, 1, b"sid");
+    bound(&mut f, GITLAB_HOST, b"sid");
     let why = refusal(f.request(&sign(&mine, &userauth(b"sid", &mine))));
     assert!(why.contains("never logins"), "{why}");
-    // A truncated SSHSIG blob is no signature.
     let mut cut = sshsig(b"git");
     cut.truncate(cut.len() - 3);
     assert!(matches!(f.request(&sign(&mine, &cut)), Step::Refuse(_)));
 
-    // Named twice, once per use: each use takes its entry.
     let mut f = filter(vec![named(&mine, Some(&["gitlab.example.com"]), false), named(&mine, None, true)]);
     assert_eq!(f.request(&sign(&mine, &sshsig(b"git"))), Step::Forward);
-    bound(&mut f, 1, b"sid");
+    bound(&mut f, GITLAB_HOST, b"sid");
     assert_eq!(f.request(&sign(&mine, &userauth(b"sid", &mine))), Step::Forward);
 }
 
@@ -265,14 +265,14 @@ fn ecdsa_and_rsa_host_keys_verify() {
     assert_eq!(verify(&hostkey, b"sid", &sig), Ok(()));
     assert!(verify(&hostkey, b"other", &sig).is_err());
 
-    let n = hex::decode(RSA_N).unwrap();
+    let n = hex::decode(THROWAWAY_RSA_N).unwrap();
     let mut n_mpint = vec![0];
     n_mpint.extend(&n);
     let hostkey = strings(&[b"ssh-rsa", &[1, 0, 1], &n_mpint]);
-    let sig = hex::decode(RSA_SIG).unwrap();
-    assert_eq!(verify(&hostkey, RSA_MSG, &strings(&[b"rsa-sha2-256", &sig])), Ok(()));
+    let sig = hex::decode(THROWAWAY_RSA_SIG).unwrap();
+    assert_eq!(verify(&hostkey, THROWAWAY_RSA_MSG, &strings(&[b"rsa-sha2-256", &sig])), Ok(()));
     assert!(verify(&hostkey, b"other", &strings(&[b"rsa-sha2-256", &sig])).is_err());
-    let why = verify(&hostkey, RSA_MSG, &strings(&[b"ssh-rsa", &sig])).unwrap_err();
+    let why = verify(&hostkey, THROWAWAY_RSA_MSG, &strings(&[b"ssh-rsa", &sig])).unwrap_err();
     assert!(why.contains("`ssh-rsa` signatures aren't checked"), "{why}");
 
     let p521_sig = strings(&[b"ecdsa-sha2-nistp521", b"rs"]);
@@ -280,15 +280,13 @@ fn ecdsa_and_rsa_host_keys_verify() {
     assert!(why.contains("`ecdsa-sha2-nistp521` host keys aren't checked"), "{why}");
 }
 
-/// `openssl dgst -sha256 -sign` of [`RSA_MSG`] by a throwaway 2048-bit key
-/// (e = 65537): ring verifies rsa but can't sign without a key file.
-const RSA_MSG: &[u8] = b"devsandbox-rsa-session-id";
-const RSA_N: &str = "9f1c8f8d75b53feb18f2b1b85b881636882c1c37ad204724ec51c773f2ed62a03350ea70552c55817de2b5ab35cb02c24d45bf1f5647c3f2724fa2f1376d03a91bd8cdf0840bd1fad23979e6952015efad5aef2e3629712b6edf6c7cec8c2f6609aee122ef2208c905bf5473f20d2f7ac6eff41db1e7331a548be64b19b51224e57c50a390f42419fea75966495a1d1921ad20c080eb6374fcfabca47d524f53b6101a27206be744d475f4885bc20629fc96cbcc5d1e22042751e27c5243fadf916006016823b855d6078195c5ab047cb572e986fc4926594866c275fd20a992f26aba669d2b27a29c73a5d75c026308c0ef0ff0c12d807e21f2fa164e3afdfb";
-const RSA_SIG: &str = "39b16efea054ff2a064a043031c4b620b06b6549ca55dd3999d089a6ac85dda4c62650b6a5cf5e57e98b61f7e61cf50b6dd7d20c2265b233102f6a39392270feda06905e469a2f474648eddc66ecb4f32862508f9bf8cec6d8e083ca58931cd094102dfb0e7a07c66bcbea0fa4169efb2380a61c8bffb623ade81e658cbe91e0810f303f4a38278e7dc7986040b03837d226601bf5c1c7e9d9bc64a149b3fd3bdb945ffd56621e3a99f31f5e1a718622403e1c456f538ede7b047450fe3cd6450fcc89f183bdcddc1d76ecfe1bf0ab74ebdfab8208f82e0e9b39f570795cb1d7faaa5339092da24c5ae7ac4c199b07f38f516851d1b548e7d2e5f4cdec2ea79e";
+const THROWAWAY_RSA_MSG: &[u8] = b"devsandbox-rsa-session-id";
+const THROWAWAY_RSA_N: &str = "9f1c8f8d75b53feb18f2b1b85b881636882c1c37ad204724ec51c773f2ed62a03350ea70552c55817de2b5ab35cb02c24d45bf1f5647c3f2724fa2f1376d03a91bd8cdf0840bd1fad23979e6952015efad5aef2e3629712b6edf6c7cec8c2f6609aee122ef2208c905bf5473f20d2f7ac6eff41db1e7331a548be64b19b51224e57c50a390f42419fea75966495a1d1921ad20c080eb6374fcfabca47d524f53b6101a27206be744d475f4885bc20629fc96cbcc5d1e22042751e27c5243fadf916006016823b855d6078195c5ab047cb572e986fc4926594866c275fd20a992f26aba669d2b27a29c73a5d75c026308c0ef0ff0c12d807e21f2fa164e3afdfb";
+const THROWAWAY_RSA_SIG: &str = "39b16efea054ff2a064a043031c4b620b06b6549ca55dd3999d089a6ac85dda4c62650b6a5cf5e57e98b61f7e61cf50b6dd7d20c2265b233102f6a39392270feda06905e469a2f474648eddc66ecb4f32862508f9bf8cec6d8e083ca58931cd094102dfb0e7a07c66bcbea0fa4169efb2380a61c8bffb623ade81e658cbe91e0810f303f4a38278e7dc7986040b03837d226601bf5c1c7e9d9bc64a149b3fd3bdb945ffd56621e3a99f31f5e1a718622403e1c456f538ede7b047450fe3cd6450fcc89f183bdcddc1d76ecfe1bf0ab74ebdfab8208f82e0e9b39f570795cb1d7faaa5339092da24c5ae7ac4c199b07f38f516851d1b548e7d2e5f4cdec2ea79e";
 
 #[test]
 fn known_hosts_output_drops_revoked_and_ca_lines() {
-    let (_, a) = host(1);
+    let (_, a) = host(GITLAB_HOST);
     let (_, b) = host(2);
     let (_, c) = host(3);
     let b64 = |k: &[u8]| String::from_utf8(crate::broker::redact::base64(k)).unwrap();
@@ -307,23 +305,28 @@ fn ssh_keygen_runs_per_existing_file() {
     let dir = std::env::temp_dir().join(format!("dsv-known-hosts-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let (_, a) = host(1);
+    let (_, a) = host(GITLAB_HOST);
     let line = format!("gitlab.example.com ssh-ed25519 {}", String::from_utf8(crate::broker::redact::base64(&a)).unwrap());
-    // Stands in for ssh-keygen: echoes its argv's host and file, then a hit.
-    let program = dir.join("fake-keygen");
-    std::fs::write(&program, format!("#!/bin/sh\necho \"# $2 in $4\"\necho '{line}'\n")).unwrap();
-    let mut perms = std::fs::metadata(&program).unwrap().permissions();
+    let fake_keygen = dir.join("fake-keygen");
+    std::fs::write(&fake_keygen, format!("#!/bin/sh\necho \"# $2 in $4\"\necho '{line}'\n")).unwrap();
+    let mut perms = std::fs::metadata(&fake_keygen).unwrap().permissions();
     std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&program, perms).unwrap();
+    std::fs::set_permissions(&fake_keygen, perms).unwrap();
     let file = dir.join("known_hosts");
     std::fs::write(&file, "").unwrap();
-    let keygen = SshKeygen { program: program.clone(), files: vec![file, dir.join("missing")] };
+    let keygen = SshKeygen { program: fake_keygen.clone(), files: vec![file, dir.join("missing")] };
     assert_eq!(keygen.keys("gitlab.example.com"), Ok(vec![a]));
-    let none = SshKeygen { program, files: vec![dir.join("missing")] };
+    let none = SshKeygen { program: fake_keygen, files: vec![dir.join("missing")] };
     assert_eq!(none.keys("gitlab.example.com"), Ok(Vec::new()));
     let gone = SshKeygen { program: dir.join("no-such-program"), files: vec![dir.join("known_hosts")] };
     assert!(gone.keys("x").unwrap_err().contains("didn't run"));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn ssh_keygen_exiting_one_for_not_found_is_no_keys_not_an_error() {
+    let keygen = SshKeygen { program: "false".into(), files: vec!["/dev/null".into()] };
+    assert_eq!(keygen.keys("gitlab.example.com"), Ok(Vec::new()));
 }
 
 #[test]
@@ -334,7 +337,6 @@ fn relay_filters_a_live_connection() {
     let (mut agent_end, mut agent) = UnixStream::pair().unwrap();
     let listing = answer(&[(&other, "work"), (&mine, "me")]);
     let fake_agent = std::thread::spawn(move || {
-        // Answers the listing, then a forwarded sign; never sees the refused one.
         let req = read_message(&mut agent).unwrap().unwrap();
         assert_eq!(req, [REQUEST_IDENTITIES]);
         write_message(&mut agent, &listing).unwrap();

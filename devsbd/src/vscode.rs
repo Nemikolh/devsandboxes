@@ -11,7 +11,17 @@
 //! Root in a container usually lacks `CAP_SYS_PTRACE`, so it can't read
 //! another user's `/proc/<pid>/fd`: the host's root exec finds extension
 //! hosts by their world-readable cmdline and, when it can't see the newest
-//! one's fds, re-runs this verb as that host's owner, who can.
+//! one's fds, re-runs this verb as that host's owner, who can. Listing the
+//! fds as root works but reading their links doesn't: that `EACCES` is what
+//! makes `choose` delegate, other errors (an fd closed mid-scan) skip the
+//! host. Not root, nothing is delegated: the next host it can see wins.
+//!
+//! The server CLI runs as the extension host's owner only (its cmdline, hence
+//! the CLI path, is that user's to write), from `/` (node dies on a cwd its
+//! user can't read, e.g. root's `/root`) with a clean env, so nothing from
+//! this exec leaks in. Exit code 3 (`EXIT_NO_WINDOW`) means no window is
+//! attached, so the host can say "dropped". `start_time` counts fields from
+//! the last `)`, as comm may hold spaces or `)`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -24,8 +34,7 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: devsbd vscode-goto <ABS_PATH>[:LINE[:COL]] [--wait SECS]";
 const MAX_WAIT: u64 = 60;
-/// Exit code when no window is attached, so the host can say "dropped".
-const NO_WINDOW: i32 = 3;
+const EXIT_NO_WINDOW: i32 = 3;
 const PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 pub fn run(args: &[String]) -> i32 {
@@ -47,7 +56,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         if Instant::now() >= deadline {
             eprintln!("devsbd: no VS Code window attached");
-            return NO_WINDOW;
+            return EXIT_NO_WINDOW;
         }
         std::thread::sleep(Duration::from_millis(500));
     };
@@ -64,7 +73,6 @@ pub fn run(args: &[String]) -> i32 {
     })
 }
 
-/// `(goto argument for `code -g`, wait seconds)`.
 fn parse_args(args: &[String]) -> Option<(String, u64)> {
     let (mut goto, mut wait) = (None, 0);
     let mut it = args.iter();
@@ -78,8 +86,6 @@ fn parse_args(args: &[String]) -> Option<(String, u64)> {
     Some((goto?, wait))
 }
 
-/// Validate `PATH[:LINE[:COL]]` and return it as `code -g` takes it. Paths may
-/// hold `:`, so LINE/COL are only taken from the right when numeric.
 fn parse_goto(arg: &str) -> Option<String> {
     let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let (path, nums) = match arg.rsplit_once(':') {
@@ -100,7 +106,6 @@ fn parse_goto(arg: &str) -> Option<String> {
     Some(out)
 }
 
-/// An extension host process, read from world-readable `/proc` files only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Host {
     pid: u32,
@@ -112,9 +117,7 @@ struct Host {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Found {
-    /// The window's extension host and its IPC socket path.
     Window(Host, String),
-    /// Root can't see the newest host's fds: rerun as its owner `(uid, gid)`.
     Delegate(u32, u32),
 }
 
@@ -124,8 +127,6 @@ fn find(root: bool) -> Option<Found> {
         return None;
     }
     choose(extension_hosts(), root, |pid| {
-        // Root may list the fds but not readlink them: that EACCES must reach
-        // `choose`, other errors (an fd closed mid-scan) are skipped.
         for fd in fs::read_dir(format!("/proc/{pid}/fd"))?.flatten() {
             let target = match fs::read_link(fd.path()) {
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
@@ -155,9 +156,6 @@ fn extension_hosts() -> Vec<Host> {
         .collect()
 }
 
-/// The newest host whose fds hold one of the IPC sockets (`socket_of`: pid →
-/// that socket). As root, a host whose fds are off limits is handed to its
-/// owner rather than skipped, so it still wins if it's the newest.
 fn choose(mut hosts: Vec<Host>, root: bool, socket_of: impl Fn(u32) -> io::Result<Option<String>>) -> Option<Found> {
     hosts.sort_by_key(|h| std::cmp::Reverse(h.start));
     for h in hosts {
@@ -172,8 +170,6 @@ fn choose(mut hosts: Vec<Host>, root: bool, socket_of: impl Fn(u32) -> io::Resul
     None
 }
 
-/// Rerun this verb as `uid` with what's left of the wait; it prints and exits
-/// as if run directly.
 fn delegate(uid: u32, gid: u32, goto: &str, wait: u64) -> io::Result<i32> {
     let exe = std::env::current_exe()?;
     let status = Command::new(&exe)
@@ -188,9 +184,6 @@ fn delegate(uid: u32, gid: u32, goto: &str, wait: u64) -> io::Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-/// Run the window's server CLI as the extension host's owner: its cmdline
-/// (hence the CLI path) is that user's to write, so it never runs as anyone
-/// else, and the env is clean so nothing from this exec leaks in.
 fn exec_cli(host: &Host, socket: &str, goto: &str, euid: u32) -> io::Result<i32> {
     let bin = server_bin_dir(&host.cmdline)
         .ok_or_else(|| io::Error::other(format!("pid {}: not a VS Code server node", host.pid)))?;
@@ -203,7 +196,6 @@ fn exec_cli(host: &Host, socket: &str, goto: &str, euid: u32) -> io::Result<i32>
         .env("PATH", PATH)
         .env("HOME", home)
         .env("VSCODE_IPC_HOOK_CLI", socket)
-        // node dies on a cwd its user can't read (e.g. root's /root).
         .current_dir("/")
         .args(["-g", goto]);
     if euid == 0 {
@@ -220,8 +212,6 @@ fn exec_cli(host: &Host, socket: &str, goto: &str, euid: u32) -> io::Result<i32>
     Ok(status.code().unwrap_or(1))
 }
 
-/// The single regular file in the server's `bin/remote-cli/` (`code`,
-/// `code-insiders`, `cursor`, … depending on the editor variant).
 fn remote_cli(dir: &Path) -> io::Result<PathBuf> {
     let mut files = fs::read_dir(dir)
         .map_err(|e| io::Error::other(format!("{}: {e}", dir.display())))?
@@ -234,9 +224,6 @@ fn remote_cli(dir: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// `/proc/net/unix` → listening (`__SO_ACCEPTCON`) sockets bound to
-/// `/tmp/vscode-ipc-*.sock`, by inode. Columns: `Num RefCount Protocol Flags
-/// Type St Inode [Path]`; unbound and abstract sockets have no `/` path.
 fn listening_ipc_sockets(text: &str) -> HashMap<u64, String> {
     const ACCEPTCON: u32 = 0x10000;
     text.lines()
@@ -253,7 +240,6 @@ fn listening_ipc_sockets(text: &str) -> HashMap<u64, String> {
         .collect()
 }
 
-/// `/proc/<pid>/fd/N`'s link target `socket:[INODE]` → INODE.
 fn socket_inode(target: &str) -> Option<u64> {
     target.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()
 }
@@ -266,8 +252,6 @@ fn is_extension_host(cmdline: &[u8]) -> bool {
     args(cmdline).any(|a| a == b"--type=extensionHost")
 }
 
-/// argv0 `<dir>/bin/<commit>/node` → `<dir>/bin/<commit>`, the shape of every
-/// server flavor (`.vscode-server`, `.vscode-server-insiders`, `.cursor-server`).
 fn server_bin_dir(cmdline: &[u8]) -> Option<PathBuf> {
     let argv0 = Path::new(std::str::from_utf8(args(cmdline).next()?).ok()?);
     let commit = argv0.parent()?;
@@ -278,13 +262,10 @@ fn server_bin_dir(cmdline: &[u8]) -> Option<PathBuf> {
     ok.then(|| commit.to_path_buf())
 }
 
-/// Start time (field 22, clock ticks since boot) from `/proc/<pid>/stat`;
-/// fields are counted from the last `)`, as comm may hold spaces or `)`.
 fn start_time(stat: &str) -> Option<u64> {
     stat[stat.rfind(')')? + 1..].split_whitespace().nth(19)?.parse().ok()
 }
 
-/// Real `(uid, gid)` from `/proc/<pid>/status`.
 fn owner_ids(status: &str) -> Option<(u32, u32)> {
     let id = |key: &str| {
         status.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse().ok())
@@ -309,14 +290,12 @@ Num       RefCount Protocol Flags    Type St Inode Path
 ";
 
     #[test]
-    fn listening_ipc_sockets_by_inode() {
+    fn listening_ipc_sockets_by_inode_skipping_unbound_accepted_foreign_abstract_and_spaced_entries() {
         let got = listening_ipc_sockets(NET_UNIX);
         let want = HashMap::from([
             (120532, "/tmp/vscode-ipc-6b85558d-5686-4e4d-a7e4-0d0868de176c.sock".to_string()),
             (28561, "/tmp/vscode-ipc-8685dc9f-0af6-466b-b007-9e2922941344.sock".to_string()),
         ]);
-        // Not: unbound, accepted (St 03, no ACCEPTCON), other names, abstract,
-        // a path with a space (column count off).
         assert_eq!(got, want);
         assert!(listening_ipc_sockets("").is_empty());
     }
@@ -340,7 +319,10 @@ Num       RefCount Protocol Flags    Type St Inode Path
         assert!(is_extension_host(EXT_HOST));
         assert!(!is_extension_host(AGENT_HOST));
         assert!(!is_extension_host(SERVER_MAIN));
-        // A shell whose script merely mentions it.
+    }
+
+    #[test]
+    fn a_shell_whose_script_merely_mentions_the_type_is_not_an_extension_host() {
         assert!(!is_extension_host(b"sh\0-c\0grep -- --type=extensionHost x\0"));
     }
 
@@ -377,8 +359,8 @@ Num       RefCount Protocol Flags    Type St Inode Path
     fn choose_takes_the_newest_host_holding_a_socket() {
         let h = |pid, start, uid| Host { pid, start, uid, gid: uid + 1, cmdline: EXT_HOST.to_vec() };
         let hosts = vec![h(1, 100, 0), h(2, 300, 0), h(3, 900, 0), h(5, 200, 0)];
-        // pid 3 is newest but holds no IPC socket (e.g. it just started).
-        let socket_of = |pid: u32| Ok((pid != 3).then(|| format!("/tmp/vscode-ipc-{pid}.sock")));
+        let newest_without_socket = 3;
+        let socket_of = |pid: u32| Ok((pid != newest_without_socket).then(|| format!("/tmp/vscode-ipc-{pid}.sock")));
         assert_eq!(
             choose(hosts.clone(), true, socket_of),
             Some(Found::Window(h(2, 300, 0), "/tmp/vscode-ipc-2.sock".into()))
@@ -395,13 +377,28 @@ Num       RefCount Protocol Flags    Type St Inode Path
             2 => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
             _ => Ok(Some("/tmp/vscode-ipc-root.sock".to_string())),
         };
-        assert_eq!(choose(hosts.clone(), true, socket_of), Some(Found::Delegate(1000, 1001)));
-        // Not root: no delegating, the next host it can see wins.
+        assert_eq!(choose(hosts, true, socket_of), Some(Found::Delegate(1000, 1001)));
+    }
+
+    #[test]
+    fn choose_does_not_delegate_when_not_root_and_the_next_visible_host_wins() {
+        let h = |pid, start, uid| Host { pid, start, uid, gid: uid + 1, cmdline: EXT_HOST.to_vec() };
+        let hosts = vec![h(1, 100, 0), h(2, 300, 1000)];
+        let socket_of = |pid: u32| match pid {
+            2 => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            _ => Ok(Some("/tmp/vscode-ipc-root.sock".to_string())),
+        };
         assert_eq!(
-            choose(hosts.clone(), false, socket_of),
+            choose(hosts, false, socket_of),
             Some(Found::Window(h(1, 100, 0), "/tmp/vscode-ipc-root.sock".into()))
         );
-        // A host that vanished mid-scan is just skipped.
+    }
+
+    #[test]
+    fn choose_skips_a_host_that_vanished_mid_scan() {
+        let h = |pid, start, uid| Host { pid, start, uid, gid: uid + 1, cmdline: EXT_HOST.to_vec() };
+        let hosts = vec![h(1, 100, 0), h(2, 300, 1000)];
+        let socket_of = |_: u32| Ok(Some("/tmp/vscode-ipc-root.sock".to_string()));
         let gone = |pid: u32| if pid == 2 { Err(io::Error::from(io::ErrorKind::NotFound)) } else { socket_of(pid) };
         assert!(matches!(choose(hosts, true, gone), Some(Found::Window(h, _)) if h.pid == 1));
     }

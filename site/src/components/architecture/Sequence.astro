@@ -9,7 +9,8 @@
  * Lanes have equal widths, so an arrow from lane a to lane b spans the
  * columns a..b and is inset by half a column on each end (`--span`).
  * Narrow screens scroll it sideways rather than restack: the order of the
- * columns is the point.
+ * columns is the point. A two-way arrow already has both heads, so it is
+ * never drawn `is-left`.
  */
 import '../../styles/architecture.css';
 
@@ -51,7 +52,6 @@ const rows = steps.map((s) => {
     kind: 'msg' as const,
     lo: Math.min(a, b),
     hi: Math.max(a, b),
-    // Two-way arrows have both heads already; `is-left` would stack them.
     left: b < a && !s.both,
     both: s.both ?? false,
     dashed: s.dashed ?? false,

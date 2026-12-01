@@ -19,8 +19,10 @@
 //! answering is an error answer, so the event loop never blocks and the
 //! next request tries again.
 //!
-//! A command channel plus a short-joining `Drop`; nothing is
-//! ever written to stderr, failures are [`FetchError`]s.
+//! A command channel plus a `Drop` that closes it (ending an idle thread at
+//! once) and waits at most `JOIN_TIMEOUT` before detaching one mid-call, so
+//! the terminal restore never hangs on the daemon. Nothing is ever written
+//! to stderr, failures are [`FetchError`]s.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -39,21 +41,15 @@ use crate::serve::client::{self, Conn};
 use crate::serve::endpoint;
 use crate::serve::proto::{Response, Version};
 
-/// How long [`Drop`] waits for the threads before detaching them (one may
-/// be mid-call): the terminal restore mustn't hang on the daemon.
 const JOIN_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// From the worker to the event loop: one per request, in order.
 #[derive(Debug)]
 pub enum PollUpdate {
-    /// `instances.procs`'s answer as the tree's states, by instance name.
     Procs(Result<BTreeMap<String, ProcState>, FetchError>),
 }
 
-/// How the thread gets its connection: [`connect`], or a test daemon's.
 type Connector = Arc<dyn Fn() -> Result<Conn> + Send + Sync>;
 
-/// Handle to the poll worker. Never blocks the UI thread.
 pub struct PollWorker {
     procs: Option<Sender<Vec<String>>>,
     updates: Receiver<PollUpdate>,
@@ -82,15 +78,12 @@ impl PollWorker {
         PollWorker { procs: Some(ptx), updates, handles }
     }
 
-    /// Ask for `names`' processes (instance keys, `remote::qualify`). Never
-    /// blocks; the answer is one [`PollUpdate::Procs`] for them all.
     pub fn request_procs(&self, names: Vec<String>) {
         if let Some(tx) = &self.procs {
             let _ = tx.send(names);
         }
     }
 
-    /// Next pending update, or `None`. Non-blocking.
     pub fn try_recv(&self) -> Option<PollUpdate> {
         self.updates.try_recv().ok()
     }
@@ -98,8 +91,6 @@ impl PollWorker {
 
 impl Drop for PollWorker {
     fn drop(&mut self) {
-        // Closing the channel ends an idle thread at once; one mid-call is
-        // left to die with the process, which closes its socket.
         self.procs.take();
         let deadline = Instant::now() + JOIN_TIMEOUT;
         while !self.handles.iter().all(JoinHandle::is_finished) && Instant::now() < deadline {
@@ -113,18 +104,14 @@ impl Drop for PollWorker {
     }
 }
 
-/// Connect without ever starting a daemon (see the module doc).
 fn connect() -> Result<Conn> {
     let dir = endpoint::socket_dir()?;
     client::connect_with(&dir, "tui", &Version::current(), client::START_TIMEOUT, &|_, _| Ok(()))
 }
 
-/// How one call ended: an answer, the daemon's error, or no daemon.
 enum Answer<T> {
     Ok(T),
-    /// The daemon answered with an error (or one this build can't read).
     Api(String),
-    /// No answer: the connection broke or never was.
     Lost(String),
 }
 
@@ -137,7 +124,6 @@ impl<T> Answer<T> {
         }
     }
 
-    /// Whether the connection is still good.
     fn is_ok_or_api(&self) -> bool {
         !matches!(self, Answer::Lost(_))
     }
@@ -151,9 +137,6 @@ impl<T> Answer<T> {
     }
 }
 
-/// The thread's loop: per request, (re)connect if needed, then `ask`, which
-/// says whether the connection survived. A failed connect answers
-/// `failed(why)`; the next request tries again.
 fn lane<R>(
     connector: &(dyn Fn() -> Result<Conn> + Send + Sync),
     rx: Receiver<R>,
@@ -183,8 +166,6 @@ fn lane<R>(
     }
 }
 
-/// One call; an I/O failure is [`Answer::Lost`], an error response
-/// [`Answer::Api`] with its message.
 fn call(conn: &mut Conn, method: &str, params: Value) -> Answer<Value> {
     match conn.call(method, params) {
         Ok(Response { error: Some(e), .. }) => Answer::Api(e.message),
@@ -193,7 +174,6 @@ fn call(conn: &mut Conn, method: &str, params: Value) -> Answer<Value> {
     }
 }
 
-/// The API call for `names`' processes on `machine` (`None`: here).
 fn procs_call(names: &[&str], machine: Option<&str>) -> (&'static str, Value) {
     let mut params = json!({ "instances": names });
     if let Some(m) = machine {
@@ -202,11 +182,6 @@ fn procs_call(names: &[&str], machine: Option<&str>) -> (&'static str, Value) {
     ("instances.procs", params)
 }
 
-/// `keys`' processes, one `ask` per machine in turn (docs/architecture/daemon/machines.md, *Forwarded requests*:
-/// a machine's link takes one request per machine), keyed back by key.
-/// Only this host's (or a single machine's) keys: that one answer as is.
-/// Several: a machine whose call the daemon refused gets that reason as
-/// each of its instances' row, and a lost connection is the whole answer.
 fn procs_by_machine(
     keys: &[String],
     mut ask: impl FnMut(Option<&str>, &[&str]) -> Answer<BTreeMap<String, ProcState>>,
@@ -233,7 +208,6 @@ fn procs_by_machine(
     Answer::Ok(out)
 }
 
-/// `instances.procs`'s result as the tree's states.
 fn procs_answer(result: Value) -> Answer<BTreeMap<String, ProcState>> {
     match serde_json::from_value::<ProcsAnswer>(result) {
         Ok(answer) => Answer::Ok(answer.into_iter().map(|(name, entry)| (name, procs::proc_state(entry))).collect()),
@@ -274,9 +248,18 @@ mod tests {
         assert_eq!(states["web"], ProcState::Message("None".into()));
         assert_eq!(states["box/web"], ProcState::Message("Some(\"box\")".into()));
         assert_eq!(states["down/x"], ProcState::Message("(processes unavailable: down: timed out)".into()));
-        // Alone, a refusal is the answer.
         let alone = procs_by_machine(&keys[..1], |_, _| Answer::Api("no".into()));
-        assert!(matches!(alone, Answer::Api(why) if why == "no"));
+        assert!(matches!(alone, Answer::Api(why) if why == "no"), "alone, a refusal is the answer");
+    }
+
+    #[test]
+    fn a_lost_connection_is_the_whole_procs_answer() {
+        let keys: Vec<String> = ["web", "box/web"].map(String::from).to_vec();
+        let answer = procs_by_machine(&keys, |machine, names| match machine {
+            Some(_) => Answer::Lost("gone".into()),
+            None => Answer::Ok(names.iter().map(|n| (n.to_string(), ProcState::Message(String::new()))).collect()),
+        });
+        assert!(matches!(answer, Answer::Lost(why) if why == "gone"));
     }
 
     #[test]
@@ -301,7 +284,6 @@ mod tests {
         }
     }
 
-    /// No daemon: a request answers why at once (no start, no hang).
     #[test]
     fn unreachable_daemon_answers_errors() {
         let worker = PollWorker::spawn_with(Arc::new(|| anyhow::bail!("nothing answers")));
@@ -310,11 +292,6 @@ mod tests {
         assert_eq!(e, FetchError { unreachable: true, reason: "nothing answers".into() });
     }
 
-    /// Against a real (test) daemon: the call goes out, the daemon's error
-    /// comes back as such, and the connection is kept for the next one.
-    /// `instances.procs` can't be refused without reading state, so the
-    /// lane runs a call that can: a missing dir, refused before any state
-    /// or runtime is touched.
     #[test]
     fn a_daemon_error_is_an_api_error_and_keeps_the_connection() {
         use crate::serve::daemon::tests::{opts, scratch, spawn_daemon};
@@ -328,14 +305,14 @@ mod tests {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             client::connect_with(&sock, "tui", &version, Duration::from_secs(5), &|_, _| Ok(()))
         };
-        let absent = std::env::temp_dir().join(format!("dsv-tui-poll-absent-{}", std::process::id()));
+        let absent_dir_refused_before_any_state_is_read = std::env::temp_dir().join(format!("dsv-tui-poll-absent-{}", std::process::id()));
         let (tx, rx) = mpsc::channel();
         let (utx, updates) = mpsc::channel();
         tx.send(()).unwrap();
         tx.send(()).unwrap();
         drop(tx);
         lane(&connector, rx, |conn, ()| {
-            let answer = call(conn, "instances.list", json!({ "dir": absent.to_string_lossy() }));
+            let answer = call(conn, "instances.list", json!({ "dir": absent_dir_refused_before_any_state_is_read.to_string_lossy() }));
             (answer.is_ok_or_api(), PollUpdate::Procs(answer.and_then(|_| Answer::Ok(BTreeMap::new())).into_result()))
         }, |e| PollUpdate::Procs(Err(e)), &utx);
         for _ in 0..2 {

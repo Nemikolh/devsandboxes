@@ -185,7 +185,14 @@ findings not acked, counted, pointing at the prompt `run`, `start` and
 once the check passes and left only when something fails; refused for
 YAML and for a file changed since its `file_hash`). The rewrite changes the sandboxes' `sandbox_hash`, so their
 instances drift; `config_identity::ops::drifted` names them from the hash
-before and after, without the runtime.
+before and after, without the runtime. A sandbox that doesn't merge on both
+sides isn't counted; a container with no hash label (created before labels
+existed) is, though `commands::drift_decision` would let it be.
+`config_identity::ops::migrate` refuses a root that is, or sits inside, a
+signed config's copy (`serve::fleet::mesh::copy_of` under the state file's
+directory): an edit there would refuse every build until the authority signs
+again, so the daemon's API and the CLI's no-daemon fallback alike answer
+`denied`.
 
 "Continue as is" is an ack: `State::identity_acks`, project id
 (`services::project_id`) to finding ids, kept out of the config so it

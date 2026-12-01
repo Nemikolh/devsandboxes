@@ -15,7 +15,6 @@ export type ArgValue = 'instance' | 'instanceOrService' | 'service' | 'sandbox' 
 
 export interface FlagSpec {
   name: string;
-  /** Set when the flag takes the next token as its value. */
   value?: ArgValue;
 }
 
@@ -25,11 +24,9 @@ export interface CommandSpec {
   usage: string;
   flags: readonly FlagSpec[];
   positionals: readonly ArgValue[];
-  /** After the positionals, the rest of the line is verbatim argv (`exec`). */
   trailing: boolean;
 }
 
-/** Every prompt command, in first-token completion order (`SPECS` in `src/tui/spec.rs`). */
 export const SPECS: readonly CommandSpec[] = [
   {
     name: 'run',
@@ -94,11 +91,9 @@ export interface ParsedArgs {
   trailing: string[];
 }
 
-/** Last value given for a value-taking flag (last one wins, like the real one). */
 const valueOf = (args: ParsedArgs, name: string): string | undefined =>
   args.values.findLast(([n]) => n === name)?.[1];
 
-/** `parse_args` in `src/tui/spec.rs`: the same walk and the same messages. */
 export function parseArgs(spec: CommandSpec, tokens: readonly string[]): ParsedArgs | { error: string } {
   const out: ParsedArgs = { flags: [], values: [], positionals: [], trailing: [] };
   for (let i = 0; i < tokens.length; i++) {
@@ -129,12 +124,12 @@ export function parseArgs(spec: CommandSpec, tokens: readonly string[]): ParsedA
   return out;
 }
 
-/** `validate_port_spec` in `src/commands/port.rs`: `[host, container]` or the error. */
+const RUST_U16_FROM_STR_DIGITS = /^\+?\d+$/;
+
 export function validatePortSpec(spec: string): { host: number | null; port: number } | { error: string } {
   const parse = (s: string, what: string): number | string => {
     if (s === '') return `port spec \`${spec}\`: ${what} is empty`;
-    // Rust's `u16::from_str`: digits only (a leading `+` too), in range.
-    const n = /^\+?\d+$/.test(s) ? Number(s) : NaN;
+    const n = RUST_U16_FROM_STR_DIGITS.test(s) ? Number(s) : NaN;
     if (!Number.isInteger(n) || n > 65535) return `port spec \`${spec}\`: ${what} \`${s}\` is not a port number`;
     if (n === 0) return `port spec \`${spec}\`: ${what} must not be 0`;
     return n;
@@ -153,7 +148,6 @@ export function validatePortSpec(spec: string): { host: number | null; port: num
   return { error: `port spec \`${spec}\`: expected \`<port>\` or \`<host>:<port>\`` };
 }
 
-/** A parsed prompt line (`PromptAction` in `src/tui/prompt.rs`). */
 export type Action =
   | { cmd: 'run'; sandbox: string; name?: string; branch?: string; base?: string }
   | { cmd: 'exec'; instance: string; argv: string[] }
@@ -162,7 +156,6 @@ export type Action =
   | { cmd: 'rebuild'; instance: string; force: boolean }
   | { cmd: 'port'; instance: string; service?: string; address?: string; spec: string; host: number | null; port: number };
 
-/** `parse_line` in `src/tui/prompt.rs`. */
 export function parseLine(line: string): Action | { error: string } {
   const tokens = line.split(/\s+/).filter(Boolean);
   const [cmd, ...rest] = tokens;
@@ -207,22 +200,15 @@ export function parseLine(line: string): Action | { error: string } {
   }
 }
 
-/** What completes where: the names the dashboard knows right now. */
 export interface Names {
-  /** Services tab: `rebuild` completes services instead of instances. */
   servicesTab: boolean;
   sandboxes: readonly string[];
   instances: readonly string[];
   services: readonly string[];
 }
 
-/** The branch `run` would use (`DEFAULT_WORKTREE_BRANCH`; the sandbox sets no `worktree-branch`). */
 export const DEFAULT_WORKTREE_BRANCH = 'sandbox/${instance}';
 
-/**
- * Positional tokens already on the line (`consumed_positionals`): not a known
- * flag, not a flag's value, not the token being completed at `skip`.
- */
 function consumedPositionals(spec: CommandSpec, tokens: readonly string[], skip: number): string[] {
   const out: string[] = [];
   for (let i = 1; i < tokens.length; i++) {
@@ -237,7 +223,6 @@ function consumedPositionals(spec: CommandSpec, tokens: readonly string[], skip:
   return out;
 }
 
-/** Raw candidates for the token at `idx` of `tokens` (`candidates_for`); `complete` filters them. */
 export function candidatesFor(idx: number, tokens: readonly string[], names: Names): string[] {
   if (idx === 0) return SPECS.map((s) => s.name);
   const spec = tokens[0] === undefined ? undefined : findSpec(tokens[0]);
@@ -269,11 +254,9 @@ export function candidatesFor(idx: number, tokens: readonly string[], names: Nam
   return unusedFlags();
 }
 
-/** An in-flight Tab cycle over one token (`Completion`). */
 export interface Completion {
   candidates: readonly string[];
   cycle: number;
-  /** Char span `[start, end)` of the token being completed. */
   start: number;
   end: number;
 }
@@ -281,23 +264,19 @@ export interface Completion {
 export interface Prompt {
   input: string;
   completion: Completion | null;
-  /** Inline parse error, shown red under the line. */
   error: string | null;
 }
 
 export const newPrompt = (input = ''): Prompt => ({ input, completion: null, error: null });
 
-/** Longest line the preview keeps (the real one has no cap; the widget is narrow). */
 export const PROMPT_MAX = 100;
 
-/** Any edit drops the cycle and a stale error (`Prompt::edited`). */
 export const typeChar = (p: Prompt, c: string): Prompt =>
   p.input.length >= PROMPT_MAX ? p : { input: p.input + c, completion: null, error: null };
 
 export const backspace = (p: Prompt): Prompt =>
   p.input ? { input: p.input.slice(0, -1), completion: null, error: null } : p;
 
-/** The token the end-of-line caret is in, or a new empty one after trailing space (`token_at_cursor`). */
 function tokenAtEnd(input: string): { idx: number; start: number; end: number } {
   const cursor = input.length;
   let idx = 0;
@@ -312,7 +291,6 @@ function tokenAtEnd(input: string): { idx: number; start: number; end: number } 
   return { idx, start: cursor, end: cursor };
 }
 
-/** Tab (`Prompt::complete`): apply the first sorted match, or cycle an existing completion. */
 export function complete(p: Prompt, candidates: (idx: number, tokens: readonly string[]) => string[]): Prompt {
   const c = p.completion;
   if (c) {

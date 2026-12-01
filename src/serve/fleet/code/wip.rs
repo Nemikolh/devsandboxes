@@ -1,11 +1,11 @@
-//! WIP snapshots (fleet plan decision 73; docs/architecture/daemon/fleet.md,
-//! *Moving code*): a checkout's working tree as one commit over `HEAD`,
-//! tracked changes, deletions and untracked non-ignored files included,
-//! made through a temp index so the user's index, branches, stash and
-//! working tree stay as they are; and the other way, [`apply_wip`], a
-//! snapshot's tree put back into a checkout as uncommitted changes. All
-//! through `host_git` (docs/architecture/instances/decisions.md#host-git),
-//! every child bounded as [`super::repo`]'s are.
+//! WIP snapshots (docs/architecture/daemon/fleet.md, *Moving code*): a
+//! checkout's working tree as one commit over `HEAD`, made through a temp
+//! index in the checkout's own git dir so the user's index, branches, stash
+//! and working tree stay as they are; and [`apply_wip`], a snapshot's tree
+//! put back as uncommitted changes. `apply_wip` overwrites the working
+//! tree, so it is only for a checkout the transfer just made. All through
+//! `host_git` (docs/architecture/instances/decisions.md#host-git), every
+//! child bounded as [`super::repo`]'s are.
 
 use std::path::Path;
 
@@ -17,28 +17,15 @@ use super::repo::{
 };
 use crate::commands::run::host_git;
 
-/// What [`snapshot`] made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
-    /// The commit the snapshot sits on: `HEAD`'s, or [`ROOT_REF`]'s in a
-    /// repo with no commit yet.
     pub base: String,
-    /// The checkout's branch (`None` detached), what `HEAD` names even
-    /// when it has no commit yet.
     pub branch: Option<String>,
-    /// The snapshot commit, its one parent `base`.
     pub wip: String,
 }
 
 pub const WIP_MESSAGE: &str = "devsandbox wip";
 
-/// Snapshot `checkout`'s working tree onto `wip_ref` (`refs/devsandbox/…`,
-/// [`check_wip_ref`]): a temp index in the checkout's own git dir (a linked
-/// worktree's for one) seeded from the base (`read-tree`), `add -A`
-/// (ignored files left out, by the usual ignore rules), `write-tree`,
-/// `commit-tree` with devsandbox's [`IDENTITY`], unsigned, then
-/// `update-ref`. The temp index is removed whatever happens. Only the
-/// object store and `wip_ref` (and, unborn, [`ROOT_REF`]) change.
 pub fn snapshot(checkout: &Path, wip_ref: &str) -> Result<Snapshot> {
     check_wip_ref(wip_ref)?;
     let base = match head_commit(checkout)? {
@@ -74,12 +61,6 @@ pub fn snapshot(checkout: &Path, wip_ref: &str) -> Result<Snapshot> {
     Ok(Snapshot { base, branch, wip })
 }
 
-/// Make `checkout`'s working tree `wip`'s tree (a commit id or full ref,
-/// [`check_rev`]) and leave its index at `HEAD`: what the snapshot had
-/// modified, deleted or added shows as uncommitted changes (added files
-/// as untracked). `read-tree -u --reset` then a mixed `reset`, filters off
-/// as on every host git. It overwrites the working tree: meant for a
-/// checkout the transfer just made (decision 73).
 pub fn apply_wip(checkout: &Path, wip: &str) -> Result<()> {
     check_rev(wip)?;
     run(host_git(checkout)?.args(["rev-parse", "-q", "--verify"]).arg(format!("{wip}^{{commit}}")), QUICK)
@@ -91,8 +72,6 @@ pub fn apply_wip(checkout: &Path, wip: &str) -> Result<()> {
     Ok(())
 }
 
-/// A ref a snapshot goes on: under `refs/devsandbox/`, the rest a name
-/// [`check_branch`] accepts, not [`ROOT_REF`].
 pub fn check_wip_ref(name: &str) -> Result<()> {
     match name.strip_prefix("refs/devsandbox/") {
         Some(rest) if name != ROOT_REF && check_branch(rest).is_ok() => Ok(()),
@@ -106,8 +85,6 @@ mod tests {
     use super::super::repo::{bundle_refs, identity};
     use super::*;
 
-    /// What a snapshot must leave alone: status, the index file's bytes,
-    /// HEAD, every branch tip and the stash.
     fn user_state(repo: &Path, index: &Path) -> (String, Vec<u8>, String, String, String) {
         (
             git(repo, &["status", "--porcelain=v1", "-uall"]),
@@ -118,10 +95,6 @@ mod tests {
         )
     }
 
-    /// A checkout at `<dir>/a` on `main` with `keep`, `edit`, `gone`,
-    /// `staged` and a `.gitignore` of `*.log` committed; then `edit`
-    /// modified, `gone` deleted, `staged` changed and staged, `new`
-    /// untracked and `x.log` ignored.
     fn dirty(dir: &Path) -> std::path::PathBuf {
         let a = dir.join("a");
         std::fs::create_dir_all(&a).unwrap();
@@ -189,9 +162,19 @@ mod tests {
         assert_eq!(snap.branch.as_deref(), Some("other"));
         assert_eq!(snap.base, git(&wt, &["rev-parse", "HEAD"]));
         assert_eq!(git(&a, &["show", &format!("{}:keep", snap.wip)]), "wt");
-        // The worktree's tree, not the main checkout's: `gone` is still there.
-        assert_eq!(git(&a, &["show", &format!("{}:gone", snap.wip)]), "g");
+        assert_eq!(git(&a, &["show", &format!("{}:gone", snap.wip)]), "g", "the worktree's tree, not the main checkout's");
         assert!(git(&a, &["ls-tree", "-r", "--name-only", &snap.wip]).lines().all(|f| f != "sub/new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_detached_checkout_snapshots_with_no_branch() {
+        let dir = scratch("wip-detached");
+        let a = dirty(&dir);
+        git(&a, &["checkout", "-q", "--detach"]);
+        let snap = snapshot(&a, "refs/devsandbox/wip/detached").unwrap();
+        assert_eq!(snap.branch, None);
+        assert_eq!(snap.base, git(&a, &["rev-parse", "HEAD"]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -211,11 +194,10 @@ mod tests {
         assert_eq!(git(&e1, &["ls-tree", "-r", "--name-only", &snap.wip]), "f");
         assert_eq!(git(&e1, &["ls-tree", &root]), "", "the root is the empty tree");
         assert_eq!(git(&e1, &["status", "--porcelain=v1", "-uall"]), "?? f", "still unborn, f untracked");
-        // Made once, reused; another empty repo gets its own.
-        assert_eq!(ensure_root(&e1).unwrap().as_deref(), Some(root.as_str()));
-        assert_eq!(snapshot(&e1, "refs/devsandbox/wip/main").unwrap().base, root);
+        assert_eq!(ensure_root(&e1).unwrap().as_deref(), Some(root.as_str()), "made once, reused");
+        assert_eq!(snapshot(&e1, "refs/devsandbox/wip/main").unwrap().base, root, "made once, reused");
         let root2 = ensure_root(&e2).unwrap().unwrap();
-        assert_ne!(root2, root);
+        assert_ne!(root2, root, "another empty repo gets its own root");
         assert_ne!(identity(Repo::Checkout(&e1), ROOT_REF).unwrap(), identity(Repo::Checkout(&e2), ROOT_REF).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -235,9 +217,8 @@ mod tests {
         git(&b, &["reset", "-q", "--hard"]);
         apply_wip(&b, "refs/devsandbox/wip/main").unwrap();
 
-        // A's `staged` was staged; B has it as a plain modification.
         assert_eq!(git(&b, &["diff", "--cached", "--name-only"]), "", "index at HEAD");
-        assert_eq!(git(&b, &["diff", "--name-status"]), "M\tedit\nD\tgone\nM\tstaged");
+        assert_eq!(git(&b, &["diff", "--name-status"]), "M\tedit\nD\tgone\nM\tstaged", "staged in the source, a plain modification here");
         assert_eq!(git(&b, &["ls-files", "--others", "--exclude-standard"]), "sub/new");
         for f in ["edit", "keep", "staged", "sub/new", ".gitignore"] {
             assert_eq!(std::fs::read(a.join(f)).unwrap(), std::fs::read(b.join(f)).unwrap(), "{f}");

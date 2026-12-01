@@ -4,7 +4,8 @@
  * (right), the arrow between two states labeled with what moves it on, and
  * `side` exits (a transition that leaves the main path) as chips under the
  * notes. Data-driven like `Sequence.astro`, and real text rather than a
- * picture: the list reads in order without the drawing.
+ * picture: the list reads in order without the drawing. In notes,
+ * `backticked` parts render as code.
  */
 import type { Tone } from './Sequence.astro';
 import '../../styles/architecture.css';
@@ -14,9 +15,7 @@ export interface State {
   sub?: string;
   tone: Tone;
   notes: string[];
-  /** Exits off the main path, e.g. `lock held, socket answers → exit 0`. */
   side?: string[];
-  /** The transition to the next state. */
   next?: string;
 }
 
@@ -26,7 +25,6 @@ interface Props {
 }
 
 const { title, states } = Astro.props;
-// Notes are plain strings; `backticked` parts render as code.
 const parts = (note: string) => note.split('`').map((text, i) => ({ text, code: i % 2 === 1 }));
 ---
 
@@ -36,7 +34,6 @@ const parts = (note: string) => note.split('`').map((text, i) => ({ text, code: 
       states.map((s) => (
         <li>
           <div class="arc-state">
-            {/* The tail runs the next arrow's line up to the card, however tall the notes beside it are. */}
             <div class="arc-state-left" data-tone={s.tone}>
               <div class="arc-state-card">
                 <strong>{s.name}</strong>

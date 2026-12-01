@@ -3,6 +3,14 @@
 //! the TUI's `devsbd run ls`, the dispatch `devsandbox` subprocess). Silent:
 //! nothing is inherited, so it's safe while the TUI owns the terminal, and
 //! every killed child is reaped.
+//!
+//! Stdout is kept up to a cap: one byte more kills the child and sets
+//! `truncated`, as does a pipe still held open past [`PIPE_GRACE`] by a
+//! grandchild (the output may be incomplete, so it is reported rather than
+//! cut silently). Stderr only feeds error messages: it is drained past
+//! [`STDERR_CAP`] so the child never blocks. A child spawned with
+//! `process_group(0)` is killed with its whole group, so its own children
+//! (git's `pack-objects`, say) die too; any other child only itself.
 
 use std::io::{self, Read};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -10,34 +18,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-/// Stderr kept from a [`run`] child; the rest is drained and dropped. It only
-/// feeds error messages.
 const STDERR_CAP: usize = 64 * 1024;
 
-/// Longest gap between liveness polls while waiting on a child.
 const MAX_POLL: Duration = Duration::from_millis(100);
 
-/// How long [`run`] waits for a reaped child's pipes to close; only a
-/// grandchild still holding them can take longer.
 const PIPE_GRACE: Duration = Duration::from_secs(1);
 
-/// What a [`run`] child left behind.
 #[derive(Debug)]
 pub struct Output {
     pub status: ExitStatus,
-    /// At most the cap passed to [`run`].
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    /// Stdout went past the cap: the child was killed and `stdout` is a
-    /// prefix, not the whole output.
     pub truncated: bool,
 }
 
 #[derive(Debug)]
 pub enum Error {
-    /// Couldn't spawn or wait on the child.
     Io(io::Error),
-    /// Still running at the timeout: killed and reaped.
     TimedOut(Duration),
 }
 
@@ -50,18 +47,11 @@ impl std::fmt::Display for Error {
     }
 }
 
-/// `d` for messages: whole minutes as `N min`, else seconds.
 pub fn human(d: Duration) -> String {
     let secs = d.as_secs();
     if secs >= 60 && secs % 60 == 0 { format!("{} min", secs / 60) } else { format!("{secs} s") }
 }
 
-/// Run `cmd` (stdin as the caller set it) with stdout and stderr piped:
-/// stdout is kept up to `cap` bytes — one more kills the child and sets
-/// `truncated` — and a child still running after `timeout` is killed and
-/// reaped ([`Error::TimedOut`]). A child spawned as its own process group
-/// (`process_group(0)`) is killed with its group, so its own children
-/// (git's `pack-objects`, say) go too.
 pub fn run(cmd: &mut Command, cap: usize, timeout: Duration) -> Result<Output, Error> {
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(Error::Io)?;
     let over = Arc::new(AtomicBool::new(false));
@@ -87,18 +77,10 @@ pub fn run(cmd: &mut Command, cap: usize, timeout: Duration) -> Result<Output, E
         Err(_) => (Vec::new(), false),
     };
     let stderr = stderr.recv_timeout(PIPE_GRACE).unwrap_or_default();
-    // A pipe still open past the grace (a grandchild kept it) means stdout
-    // may be incomplete: report it as truncated rather than cut silently.
     let truncated = over.load(Ordering::Acquire) || !done;
     Ok(Output { status, stdout, stderr, truncated })
 }
 
-/// Read `pipe` on its own thread: up to `cap` bytes are sent back once it
-/// closes or overflows. Past `cap` with `over` set (stdout): flag it and drop
-/// the pipe, so writers get EPIPE while the caller kills the child. Without
-/// `over` (stderr): drain the rest after sending, so the child never blocks.
-/// Sending before draining keeps a grandchild that inherited the pipe from
-/// withholding the prefix.
 fn read_capped<R: Read + Send + 'static>(pipe: Option<R>, cap: usize, over: Option<Arc<AtomicBool>>) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     let Some(mut pipe) = pipe else {
@@ -124,8 +106,6 @@ fn read_capped<R: Read + Send + 'static>(pipe: Option<R>, cap: usize, over: Opti
     rx
 }
 
-/// Wait for `child` until `deadline` or until `stop` says to give up:
-/// `Some(status)` once it exited (reaped), `None` when it's still running.
 pub fn wait_until(child: &mut Child, deadline: Instant, stop: impl Fn() -> bool) -> io::Result<Option<ExitStatus>> {
     let mut poll = Duration::from_millis(5);
     loop {
@@ -141,10 +121,6 @@ pub fn wait_until(child: &mut Child, deadline: Instant, stop: impl Fn() -> bool)
     }
 }
 
-/// Kill `child`'s whole process group (on unix it must have been spawned with
-/// `process_group(0)`, so its pgid is its pid) and reap it, so grandchildren
-/// (docker, git) die with it. Elsewhere only `child` itself is killed; so is
-/// a unix child that isn't a group leader (no group has its pid as id).
 pub fn kill_group(child: &mut Child) {
     #[cfg(unix)]
     {
@@ -153,9 +129,6 @@ pub fn kill_group(child: &mut Child) {
         }
         const SIGKILL: i32 = 9;
         if let Ok(pid) = i32::try_from(child.id()) {
-            // SAFETY: a plain syscall on integers; a negative pid addresses
-            // the process group. The child isn't reaped yet, so its pid (and
-            // thus the group id) can't have been reused.
             unsafe {
                 kill(-pid, SIGKILL);
             }
@@ -206,6 +179,13 @@ mod tests {
     }
 
     #[test]
+    fn a_grandchild_holding_the_pipe_marks_the_output_truncated() {
+        let out = run(&mut sh("sleep 2 & printf hi"), 16, Duration::from_secs(10)).unwrap();
+        assert!(out.status.success());
+        assert!(out.truncated, "stdout may be incomplete while a grandchild holds the pipe");
+    }
+
+    #[test]
     fn spawn_failure_is_io() {
         let err = run(&mut Command::new("/nonexistent/devsandbox-test"), 16, Duration::from_secs(1)).unwrap_err();
         assert!(matches!(err, Error::Io(_)));
@@ -222,8 +202,6 @@ mod tests {
     #[test]
     fn kill_group_takes_grandchildren() {
         use std::os::unix::process::CommandExt;
-        // The grandchild `sleep` holds the stdout pipe: it only closes once
-        // the whole group is dead.
         let mut child = sh("sleep 30 & wait").process_group(0).stdout(Stdio::piped()).spawn().unwrap();
         let mut pipe = child.stdout.take().unwrap();
         let deadline = Instant::now() + Duration::from_millis(200);

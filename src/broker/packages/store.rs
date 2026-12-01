@@ -8,7 +8,11 @@
 //! Last use is an entry's mtime, set at write and touched on every hit. A
 //! blob's last use is its newest entry's; eviction removes the least
 //! recently used blobs, entries first, until the store is under
-//! [`LOW_WATER`] of its cap.
+//! [`LOW_WATER`] of its cap, so the writes right after one don't each
+//! rescan the store. One lock spans a commit's renames and an eviction, so
+//! an eviction never takes a blob whose entry is about to be written. [`find`]
+//! reads files only, never [`Store::open`] (which clears `tmp/`): it runs
+//! beside the daemon's own [`Store`].
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -21,8 +25,6 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Eviction stops at this share of the cap, so the writes right after one
-/// don't each rescan the store.
 pub const LOW_WATER: f64 = 0.9;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,12 +33,9 @@ pub struct Entry {
     pub url: String,
     pub sha256: String,
     pub size: u64,
-    /// The upstream's, answered again on a hit.
     pub content_type: Option<String>,
 }
 
-/// A kept tarball, opened: the file stays readable if it's evicted
-/// meanwhile.
 pub struct Hit {
     pub entry: Entry,
     pub file: File,
@@ -45,25 +44,16 @@ pub struct Hit {
 pub struct Store {
     dir: PathBuf,
     max: u64,
-    /// Held across a commit's renames and an eviction, so an eviction never
-    /// takes a blob whose entry is about to be written.
     write: Mutex<Bytes>,
     temps: AtomicU64,
 }
 
-/// The blobs' total size, as this process last counted it.
 struct Bytes(u64);
 
-/// The hex sha256 of `url`: its entry's name.
 pub fn url_key(url: &str) -> String {
     hex::encode(&Sha256::digest(url.as_bytes())[..])
 }
 
-/// The blob the store at `dir` keeps under URL key `key`, for a fleet
-/// peer's pull: only an entry whose URL hashes to `key` and is a cache
-/// host's tarball ([`super::tarball::is_tarball`]), its blob whole; its last
-/// use touched. Files only, no [`Store::open`] (which clears `tmp/`): it
-/// runs beside the daemon's own [`Store`].
 pub fn find(dir: &Path, key: &str) -> Option<PathBuf> {
     let path = dir.join("index").join(key);
     let entry: Entry = toml::from_str(&fs::read_to_string(&path).ok()?).ok()?;
@@ -82,8 +72,6 @@ pub fn find(dir: &Path, key: &str) -> Option<PathBuf> {
 }
 
 impl Store {
-    /// The store at `dir`, capped at `max` bytes; its dirs created, its
-    /// stray temp files removed.
     pub fn open(dir: &Path, max: u64) -> io::Result<Store> {
         for sub in ["blobs", "index", "tmp"] {
             fs::create_dir_all(dir.join(sub))?;
@@ -110,8 +98,6 @@ impl Store {
         self.dir.join("blobs").join(sha256)
     }
 
-    /// `url`'s blob, opened, with its last use touched. A missing,
-    /// unreadable or mis-sized entry or blob is a miss.
     pub fn lookup(&self, url: &str) -> Option<Hit> {
         let path = self.entry_path(url);
         let entry: Entry = toml::from_str(&fs::read_to_string(&path).ok()?).ok()?;
@@ -128,7 +114,6 @@ impl Store {
         Some(Hit { entry, file })
     }
 
-    /// A new file in `tmp/`, for a blob being written.
     pub fn temp(&self) -> io::Result<(PathBuf, File)> {
         let n = self.temps.fetch_add(1, Ordering::Relaxed);
         let path = self.dir.join("tmp").join(format!("{}.{n}", std::process::id()));
@@ -136,8 +121,6 @@ impl Store {
         Ok((path, file))
     }
 
-    /// The whole, synced blob at `temp` stored as `entry`'s, then the store
-    /// evicted down when over its cap.
     pub fn commit(&self, temp: &Path, entry: &Entry) -> io::Result<()> {
         let mut total = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let blob = self.blob_path(&entry.sha256);
@@ -159,9 +142,6 @@ impl Store {
         Ok(())
     }
 
-    /// Removes blobs no entry names, then the least recently used, until
-    /// under [`LOW_WATER`] of the cap; the total left. Unreadable entries
-    /// go too: nothing can hit them.
     fn evict(&self) -> io::Result<u64> {
         let mut blobs: HashMap<String, (u64, Option<SystemTime>, Vec<PathBuf>)> = HashMap::new();
         for e in fs::read_dir(self.dir.join("blobs"))? {
@@ -184,7 +164,6 @@ impl Store {
         }
         let mut order: Vec<(String, u64, Option<SystemTime>, Vec<PathBuf>)> =
             blobs.into_iter().map(|(sha, (size, last, entries))| (sha, size, last, entries)).collect();
-        // Orphans (no entry, so no last use) sort first.
         order.sort_by_key(|(_, _, last, _)| *last);
         let mut total: u64 = order.iter().map(|(_, size, _, _)| size).sum();
         let low = (self.max as f64 * LOW_WATER) as u64;
@@ -241,13 +220,11 @@ mod tests {
         let hit = store.lookup("https://h/a").unwrap();
         assert_eq!(hit.entry, entry);
         assert_eq!(fs::read(d.join("blobs").join(&entry.sha256)).unwrap(), b"tarball");
-        // A crash mid-write: the temp is gone at the next open, nothing found.
         let (tmp, _) = store.temp().unwrap();
         drop(store);
         let store = Store::open(&d, 1 << 20).unwrap();
         assert!(!tmp.exists());
         assert!(store.lookup("https://h/a").is_some());
-        // A blob cut short is a miss, never served.
         fs::write(d.join("blobs").join(&entry.sha256), b"tar").unwrap();
         assert!(store.lookup("https://h/a").is_none());
         let _ = fs::remove_dir_all(&d);
@@ -261,16 +238,25 @@ mod tests {
         let entry = put(&store, url, b"tarball");
         assert_eq!(find(&d, &url_key(url)), Some(d.join("blobs").join(&entry.sha256)));
         assert_eq!(find(&d, &url_key("https://registry.npmjs.org/other")), None, "no entry");
-        // Not a cache host's tarball, though kept.
         put(&store, "https://h/a", b"a");
         assert_eq!(find(&d, &url_key("https://h/a")), None);
-        // An entry under another URL's key.
         let stray = url_key("https://registry.npmjs.org/x/-/x-1.0.0.tgz");
         fs::copy(d.join("index").join(url_key(url)), d.join("index").join(&stray)).unwrap();
         assert_eq!(find(&d, &stray), None);
-        // A blob cut short.
         fs::write(d.join("blobs").join(&entry.sha256), b"tar").unwrap();
         assert_eq!(find(&d, &url_key(url)), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn find_leaves_a_running_stores_temp_files_alone() {
+        let d = dir("find-tmp");
+        let store = Store::open(&d, 1 << 20).unwrap();
+        let url = "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz";
+        put(&store, url, b"tarball");
+        let (tmp, _writing) = store.temp().unwrap();
+        assert!(find(&d, &url_key(url)).is_some());
+        assert!(tmp.exists());
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -294,8 +280,6 @@ mod tests {
         age(&store, "https://h/old", 300);
         put(&store, "https://h/mid", &[2; 40]);
         age(&store, "https://h/mid", 200);
-        // The same bytes under a second URL: one blob, used as late as its
-        // newest entry.
         put(&store, "https://h/mid-again", &[2; 40]);
         age(&store, "https://h/mid-again", 10);
         assert!(store.lookup("https://h/old").is_some(), "80 bytes: under the cap");
@@ -317,7 +301,6 @@ mod tests {
         let store = Store::open(&d, 100).unwrap();
         put(&store, "https://h/a", &[1; 50]);
         drop(store);
-        // A crash between the blob's rename and its entry's.
         fs::write(d.join("blobs").join("0".repeat(64)), [9; 30]).unwrap();
         let store = Store::open(&d, 100).unwrap();
         put(&store, "https://h/b", &[2; 30]);

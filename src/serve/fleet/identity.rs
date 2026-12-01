@@ -1,19 +1,20 @@
-//! Member identity (docs/architecture/daemon/fleet.md, *Member identity*;
-//! fleet plan step 10a, decisions 44-52): this member's ed25519 key, the
-//! text forms of public keys and signatures, domain-separated signing, and
-//! signed [`Statement`]s with the rollback check ([`Seen`]).
+//! Member identity (docs/architecture/daemon/fleet.md, *Member identity*):
+//! this member's ed25519 key, the text forms of public keys and signatures,
+//! domain-separated signing, and signed [`Statement`]s with the rollback
+//! check ([`Seen`]).
 //!
 //! The private key sits behind [`KeyStore`]; [`FileKeyStore`] is
-//! `member.key` next to `member.toml` (`member::key_path`), mode 0600,
-//! created once under its own lock; a pending rotation's key waits in
-//! `member.key.next` until the membership log lists it. `member.get` answers its public half;
+//! `member.key` next to `member.toml` (`member::key_path`), mode 0600.
+//! Making it takes the sibling `member.key.lock`, not `member.lock`, since a
+//! `member.toml` write may load the key, and a 0600 temp file is renamed
+//! into place, so concurrent creators end with one key. A pending
+//! rotation's key waits in `member.key.next` until the membership log lists
+//! it; promoting it is a rename over `member.key` under that lock, so a
+//! crash leaves either key whole. `member.get` answers the public half;
 //! `membership.*` signs the membership log's entries and introductions with
 //! it (`super::membership_api`); a peer link proves it with [`Signer`] and
 //! [`PublicKey::verify`] (`super::proof`).
 
-// `Seen` has no caller yet (a link's proof is per-link nonces, not
-// versions); its tests are here.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -27,18 +28,12 @@ use ed25519_dalek::Signer as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
-/// The domain a [`Statement`]'s signature is made in.
 pub const STATEMENT_DOMAIN: &str = "devsandbox/statement/v1";
 
-/// A public key's text form's prefix: `ed25519:<64 lowercase hex>`.
 const KEY_PREFIX: &str = "ed25519:";
-/// `member.key`'s one line's prefix: `ed25519-seed:<64 lowercase hex>`.
 const SEED_PREFIX: &str = "ed25519-seed:";
 const FINGERPRINT_PREFIX: &str = "SHA256:";
 
-/// The bytes a signature in `domain` covers: `domain || 0x00 || message`.
-/// A domain is a constant with no NUL, so the split is unambiguous and a
-/// signature made for one use never verifies for another.
 fn domain_bytes(domain: &str, message: &[u8]) -> Vec<u8> {
     debug_assert!(!domain.as_bytes().contains(&0), "a domain has no NUL: {domain:?}");
     let mut out = Vec::with_capacity(domain.len() + 1 + message.len());
@@ -48,7 +43,6 @@ fn domain_bytes(domain: &str, message: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `text` as exactly `N` bytes of hex (either case).
 fn hex_array<const N: usize>(text: &str) -> Result<[u8; N]> {
     let mut out = [0u8; N];
     hex::decode_to_slice(text, &mut out).map_err(|e| anyhow!("expected {} hex digits: {e}", 2 * N))?;
@@ -71,11 +65,6 @@ impl PublicKey {
         &self.0
     }
 
-    /// What a user compares by eye: `SHA256:` and the first 16 bytes (128
-    /// bits) of the sha256 of the raw key, in lowercase hex, in eight groups
-    /// of four joined by `-` (`SHA256:3f2a-9b01-…`). Hex since no base64
-    /// dependency is direct; truncated since 128 bits is beyond any
-    /// second-preimage search and half the length is easier to read aloud.
     pub fn fingerprint(&self) -> String {
         let digest = Sha256::digest(self.0);
         let hex = hex::encode(&digest[..16]);
@@ -83,8 +72,6 @@ impl PublicKey {
         format!("{FINGERPRINT_PREFIX}{}", groups.join("-"))
     }
 
-    /// Whether `sig` is this key's over `message` in `domain`. Strict
-    /// verification (no small-order keys, canonical signatures).
     pub fn verify(&self, domain: &'static str, message: &[u8], sig: &Signature) -> Result<()> {
         let key = ed25519_dalek::VerifyingKey::from_bytes(&self.0).map_err(|_| anyhow!("not an ed25519 public key"))?;
         let sig = ed25519_dalek::Signature::from_bytes(&sig.0);
@@ -108,8 +95,6 @@ impl fmt::Debug for PublicKey {
 impl FromStr for PublicKey {
     type Err = anyhow::Error;
 
-    /// Only the lowercase form: a key has one spelling, so its text compares
-    /// as the key does.
     fn from_str(text: &str) -> Result<PublicKey> {
         let hex = text.strip_prefix(KEY_PREFIX).with_context(|| format!("`{text}`: expected `{KEY_PREFIX}<64 hex digits>`"))?;
         if hex.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -184,20 +169,15 @@ impl<'de> Deserialize<'de> for Signature {
     }
 }
 
-/// What signs: this member's key, wherever it's kept. Every signature is
-/// made in a `domain` (a constant per use, like [`STATEMENT_DOMAIN`]),
-/// checked by [`PublicKey::verify`] in the same one.
 pub trait Signer {
     fn public_key(&self) -> PublicKey;
     fn sign(&self, domain: &'static str, message: &[u8]) -> Signature;
 }
 
-/// A private key in memory. Its `Debug` shows the public key only.
 #[derive(Clone)]
 pub struct SigningKey(ed25519_dalek::SigningKey);
 
 impl SigningKey {
-    /// A new key from 32 bytes of the OS RNG.
     pub fn generate() -> Result<SigningKey> {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| anyhow!("cannot read the OS random source: {e}"))?;
@@ -208,13 +188,10 @@ impl SigningKey {
         SigningKey(ed25519_dalek::SigningKey::from_bytes(&seed))
     }
 
-    /// `member.key`'s line (no newline): `ed25519-seed:<64 lowercase hex>`.
     fn to_line(&self) -> String {
         format!("{SEED_PREFIX}{}", hex::encode(self.0.to_bytes()))
     }
 
-    /// [`SigningKey::to_line`]'s inverse; the file's text, one line with or
-    /// without its newline. The error never echoes the text (a secret).
     fn from_text(text: &str) -> Result<SigningKey> {
         let line = text.strip_suffix('\n').unwrap_or(text);
         let seed = line
@@ -242,40 +219,20 @@ impl fmt::Debug for SigningKey {
     }
 }
 
-/// Where this member's private key is kept (decision 52: a file now, OS
-/// keychains parked), and the next one while a rotation is pending (fleet
-/// plan step 10a.6: made by `machine key rotate`, the current one until the
-/// membership log lists it).
 pub trait KeyStore {
-    /// The key, created on first use.
     fn signing_key(&self) -> Result<SigningKey>;
 
     fn public_key(&self) -> Result<PublicKey> {
         Ok(self.signing_key()?.public_key())
     }
 
-    /// The pending next key; `None` when no rotation is pending.
     fn pending(&self) -> Result<Option<SigningKey>>;
 
-    /// The pending next key, made now when none is: a second rotation
-    /// while one is pending reuses it.
     fn next_key(&self) -> Result<SigningKey>;
 
-    /// The pending next key made the key, if it's `expected` (another one,
-    /// or none, changes nothing): whether it was. Idempotent.
     fn promote(&self, expected: &PublicKey) -> Result<bool>;
 }
 
-/// `member.key` (`member::key_path`): one line, `ed25519-seed:<64
-/// lowercase hex>` (the 32-byte seed), mode 0600. Created under the sibling
-/// `member.key.lock` (not `member.lock`: a `member.toml` write may load the
-/// key), a 0600 temp file renamed into place, so two creators end with one
-/// key. Loading refuses a file group or others can reach, and a malformed
-/// one: neither is replaced.
-///
-/// A rotation's next key is `member.key.next` ([`FileKeyStore::next_path`]),
-/// the same format, made under the same lock; promoting it is a rename over
-/// `member.key` under that lock, so a crash leaves either key whole.
 #[derive(Debug, Clone)]
 pub struct FileKeyStore {
     path: PathBuf,
@@ -286,6 +243,7 @@ impl FileKeyStore {
         FileKeyStore { path }
     }
 
+    #[cfg_attr(not(test), allow(dead_code, reason = "only tests read where a key store keeps its key"))]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -294,18 +252,14 @@ impl FileKeyStore {
         crate::daemon_config::member_key_sibling(&self.path, ".lock")
     }
 
-    /// `member.key.next`: the pending rotation's key.
     pub fn next_path(&self) -> PathBuf {
         crate::daemon_config::member_key_sibling(&self.path, ".next")
     }
 
-    /// The key in the file; `None` when there's no file.
     pub fn load(&self) -> Result<Option<SigningKey>> {
         load_at(&self.path)
     }
 
-    /// Under the lock, the key at `path`, made there first when there's
-    /// none.
     fn load_or_make(&self, path: &Path) -> Result<SigningKey> {
         if let Some(key) = load_at(path)? {
             return Ok(key);
@@ -313,7 +267,6 @@ impl FileKeyStore {
         let dir = path.parent().with_context(|| format!("{} has no parent", path.display()))?;
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         let _lock = crate::serve::locked_file::lock_at(&self.lock_path())?;
-        // Another creator may have won while this one waited.
         if let Some(key) = load_at(path)? {
             return Ok(key);
         }
@@ -323,7 +276,6 @@ impl FileKeyStore {
     }
 }
 
-/// The key in the file at `path`; `None` when there's no file.
 fn load_at(path: &Path) -> Result<Option<SigningKey>> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -386,7 +338,6 @@ pub struct Statement {
 }
 
 impl Statement {
-    /// `payload` as `kind` at `version`, signed by `key` for `signer`.
     pub fn sign(signer: &str, key: &impl Signer, kind: &str, payload: &[u8], version: u64) -> Statement {
         let mut s = Statement {
             signer: signer.to_string(),
@@ -400,10 +351,6 @@ impl Statement {
         s
     }
 
-    /// What the signature covers (in [`STATEMENT_DOMAIN`]): each field in
-    /// order, length-prefixed (u32 big-endian) so no two statements encode
-    /// alike: `signer`, `key` (32 raw bytes), `kind`, `payload_sha256`,
-    /// `version` (u64 big-endian).
     pub fn signed_bytes(&self) -> Vec<u8> {
         let version = self.version.to_be_bytes();
         let fields: [&[u8]; 5] = [self.signer.as_bytes(), self.key.as_bytes(), self.kind.as_bytes(), &self.payload_sha256, &version];
@@ -416,14 +363,12 @@ impl Statement {
         out
     }
 
-    /// The signature is `key`'s over this statement.
     pub fn verify(&self) -> Result<()> {
         self.key
             .verify(STATEMENT_DOMAIN, &self.signed_bytes(), &self.sig)
             .with_context(|| format!("statement `{}` v{} by `{}`", self.kind, self.version, self.signer))
     }
 
-    /// [`Statement::verify`], and `payload` is the one it hashes.
     pub fn verify_payload(&self, payload: &[u8]) -> Result<()> {
         self.verify()?;
         if <[u8; 32]>::from(Sha256::digest(payload)) != self.payload_sha256 {
@@ -433,8 +378,6 @@ impl Statement {
     }
 }
 
-/// `[u8; 32]` as 64 lowercase hex digits (`#[serde(with = "hex32")]`; the
-/// membership log's hashes use it too).
 pub(crate) mod hex32 {
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -451,30 +394,21 @@ pub(crate) mod hex32 {
     }
 }
 
-/// The rollback check's memory (pure): per signer key and kind, the
-/// highest version accepted and its payload hash. Keyed by the key, not the
-/// name: a name is only a claim.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Seen {
     latest: BTreeMap<(PublicKey, String), (u64, [u8; 32])>,
 }
 
-/// A statement [`Seen::accept`] took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accepted {
-    /// Newer than any seen: now the latest.
     Newer,
-    /// The latest already (same version, same payload): nothing changes.
     Again,
 }
 
-/// Why [`Seen::accept`] refused a statement. Nothing is recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     BadSignature(String),
-    /// Older than the latest seen.
     Rollback { kind: String, signer: String, version: u64, latest: u64 },
-    /// The latest version, but another payload: the signer said two things.
     Equivocation { kind: String, signer: String, version: u64 },
 }
 
@@ -495,10 +429,6 @@ impl fmt::Display for Refusal {
 impl std::error::Error for Refusal {}
 
 impl Seen {
-    /// `s` verified, then against the latest of its key and kind: a higher
-    /// version is recorded, the same one with the same payload is
-    /// [`Accepted::Again`], the same one with another payload or a lower
-    /// one is refused.
     pub fn accept(&mut self, s: &Statement) -> Result<Accepted, Refusal> {
         s.verify().map_err(|e| Refusal::BadSignature(format!("{e:#}")))?;
         let slot = (s.key, s.kind.clone());
@@ -520,7 +450,7 @@ impl Seen {
         }
     }
 
-    /// The latest version accepted from `key` for `kind`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "only tests read the highest version seen"))]
     pub fn latest(&self, key: &PublicKey, kind: &str) -> Option<u64> {
         self.latest.get(&(*key, kind.to_string())).map(|&(v, _)| v)
     }
@@ -585,13 +515,22 @@ mod tests {
         assert!(pk.verify("devsandbox/test/b", b"hello", &sig).is_err(), "another domain");
         assert!(pk.verify("devsandbox/test/a", b"hellO", &sig).is_err(), "another message");
         assert!(key(4).public_key().verify("devsandbox/test/a", b"hello", &sig).is_err(), "another key");
-        // The NUL keeps a domain from running into its message.
         let joined = k.sign("devsandbox/test", b"/ahello");
-        assert!(pk.verify("devsandbox/test/a", b"hello", &joined).is_err());
+        assert!(pk.verify("devsandbox/test/a", b"hello", &joined).is_err(), "the NUL keeps a domain from running into its message");
         let mut bytes = sig.to_bytes();
         bytes[0] ^= 1;
         assert!(pk.verify("devsandbox/test/a", b"hello", &Signature::from_bytes(bytes)).is_err(), "tampered");
         assert!(!format!("{k:?}").contains(&hex::encode([3u8; 32])), "Debug hides the seed");
+    }
+
+    #[test]
+    fn a_small_order_key_s_trivial_signature_is_refused() {
+        let mut identity_point = [0u8; 32];
+        identity_point[0] = 1;
+        let key = PublicKey::from_bytes(identity_point).unwrap();
+        let mut trivial = [0u8; 64];
+        trivial[0] = 1;
+        assert!(key.verify("devsandbox/test/a", b"hello", &Signature::from_bytes(trivial)).is_err());
     }
 
     #[test]
@@ -622,14 +561,12 @@ mod tests {
             change(&mut t);
             assert!(t.verify().is_err(), "{field}");
         }
-        // Length prefixes: moving bytes between fields changes the encoding.
         let a = Statement::sign("ab", &k, "c", b"", 1);
         let b = Statement { signer: "a".into(), kind: "bc".into(), ..a.clone() };
-        assert_ne!(a.signed_bytes(), b.signed_bytes());
+        assert_ne!(a.signed_bytes(), b.signed_bytes(), "length prefixes: moving bytes between fields changes the encoding");
         assert!(b.verify().is_err());
-        // Another key's statement in this key's name doesn't verify.
         let forged = Statement { key: k.public_key(), ..Statement::sign("lap", &key(6), "membership", b"payload", 7) };
-        assert!(forged.verify().is_err());
+        assert!(forged.verify().is_err(), "another key's statement in this key's name");
     }
 
     #[test]
@@ -644,13 +581,11 @@ mod tests {
         assert_eq!(seen.latest(&a.public_key(), "membership"), Some(2), "a refusal records nothing");
         assert_eq!(seen.accept(&s(&a, "membership", b"three", 5)), Ok(Accepted::Newer), "gaps are fine");
         assert_eq!(seen.latest(&a.public_key(), "membership"), Some(5));
-        // Per kind and per key: the same name with another key is another signer.
-        assert_eq!(seen.accept(&s(&a, "control_plane", b"x", 1)), Ok(Accepted::Newer));
-        assert_eq!(seen.accept(&s(&b, "membership", b"x", 1)), Ok(Accepted::Newer));
-        // A bad signature is refused before the versions.
+        assert_eq!(seen.accept(&s(&a, "control_plane", b"x", 1)), Ok(Accepted::Newer), "per kind");
+        assert_eq!(seen.accept(&s(&b, "membership", b"x", 1)), Ok(Accepted::Newer), "per key: the same name with another key is another signer");
         let mut bad = s(&a, "membership", b"four", 9);
         bad.version = 10;
-        assert!(matches!(seen.accept(&bad), Err(Refusal::BadSignature(_))));
+        assert!(matches!(seen.accept(&bad), Err(Refusal::BadSignature(_))), "a bad signature is refused before the versions");
         assert_eq!(seen.latest(&a.public_key(), "membership"), Some(5));
         let msg = seen.accept(&s(&a, "membership", b"old", 3)).unwrap_err().to_string();
         assert!(msg.contains("rollback") && msg.contains("v3") && msg.contains("v5"), "{msg}");
@@ -673,27 +608,23 @@ mod tests {
             std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
 
-        // Reachable by others: refused, naming the fix, and left as it is.
         std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
         let e = format!("{:#}", store.signing_key().unwrap_err());
-        assert!(e.contains("chmod 600") && e.contains(&store.path().display().to_string()) && e.contains("0644"), "{e}");
+        assert!(e.contains("chmod 600") && e.contains(&store.path().display().to_string()) && e.contains("0644"), "reachable by others: refused, naming the fix: {e}");
         assert_eq!(std::fs::read_to_string(store.path()).unwrap(), text);
         std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(store.load().is_err(), "group-readable");
 
-        // Malformed: refused, never replaced, the secret never echoed.
         for bad in ["", "ed25519-seed:abcd\n", &text.to_uppercase(), &format!("{text}{text}"), &text.replace("seed", "key")] {
             std::fs::write(store.path(), bad).unwrap();
             std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
             let e = format!("{:#}", store.signing_key().unwrap_err());
-            assert!(e.contains("invalid") && !e.contains(&text.trim()[13..]), "{e}");
+            assert!(e.contains("invalid") && !e.contains(&text.trim()[13..]), "malformed: refused, the secret never echoed: {e}");
             assert_eq!(std::fs::read_to_string(store.path()).unwrap(), bad);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `member.key.next`: made once and reused, 0600; promoted over
-    /// `member.key` only when it's the expected key, and only once.
     #[test]
     fn a_next_key_is_reused_then_promoted_once() {
         let dir = scratch("next");

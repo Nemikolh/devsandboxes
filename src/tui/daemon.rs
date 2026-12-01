@@ -2,71 +2,41 @@
 //! worker thread that owns the [`Conn`], so the UI thread never waits on the
 //! socket or on a lazy start (up to 5 s).
 //!
-//! It connects lazily, subscribes to `inbox`, `instances`, `forwards`,
-//! `opens` and `access`, and forwards what the daemon says as [`DaemonUpdate`]s the event
-//! loop drains (`opens.done`, what became of a URL a container opened, is a
-//! status line). Holding the connection makes the dashboard a holder, so the worker
+//! Holding the connection makes the dashboard a holder, so the worker
 //! reconnects after a `closing`, an EOF or an error, on the [`Backoff`]
-//! schedule; after a version handoff it first waits for the successor
-//! without starting one (see [`open`]).
+//! schedule. After a version handoff it first waits for the successor the
+//! newer client is starting rather than race it with a daemon of its own,
+//! which, older, would win the lock and stall that client (see [`connect`]).
+//! A refused subscribe or watch fails the connect: a dashboard without its
+//! pushes isn't one. A watch doesn't survive the connection, so every
+//! (re)connect watches the config root again, refetches the forwards and
+//! pending permission requests (a new daemon may hold others), and has the
+//! loop reload the Inbox (changes meanwhile only reached it by the store's
+//! stamp). A lost connection, or one that can't be made, is a
+//! [`DaemonUpdate::Down`]: the tree keeps its last snapshot, marked stale
+//! with why, until the next push, and the Ports and permission rows empty.
 //!
-//! The tree: the dashboard is an observer of the daemon's one poll. Every
-//! (re)connect watches the dashboard's config root (`instances.watch`, a
-//! watch doesn't survive the connection), and each `instances.snapshot`
-//! push (every collection, ~2 s, the daemon's Disk → Listing → Full walk
-//! first) is a [`DaemonUpdate::Snapshot`]. A lost connection, or one that
-//! can't be made, is a [`DaemonUpdate::Down`]: the tree keeps its last
-//! snapshot, marked stale with why, until the next push.
+//! Inbox writes go out as API methods ([`op_call`]) while
+//! [`DaemonWorker::connected`]. Without a daemon the loop applies them itself
+//! through `inbox::ops::apply`, and so does the worker for ops it gets after
+//! losing the connection: the API runs the same ops code, so the owner's
+//! events are the same either way. An op whose call broke the connection may
+//! or may not have landed: an idempotent one is applied locally, an
+//! event-enqueuing one is reported, never sent twice. Reads stay local (the
+//! store file is the truth): an `inbox.changed` only makes the loop reload.
 //!
-//! Inbox writes: the event loop hands the worker its `Op`s while
-//! [`DaemonWorker::connected`]; each goes out as its API method
-//! ([`op_call`]). Without a daemon the loop applies them itself through
-//! `inbox::ops::apply`, and so does the worker for ops it gets after losing
-//! the connection: the API runs the same ops code, so the owner's events are
-//! the same either way. Reads stay local (the store file is the truth): an
-//! `inbox.changed` only makes the loop reload at once.
+//! The quick one-shot calls (modal reads, signals, sessions, rename, profile,
+//! done, cancel, forwards, machines, identity, access) share this connection,
+//! each answered by one [`DaemonUpdate`] naming its target; disconnected, that
+//! answer says the dashboard needs devsandbox serve ([`needs_serve`]), with no
+//! local fallback for what the daemon owns. The verbs don't go through here:
+//! each holds its own connection until it's answered (`tui::spawn_verb`).
 //!
-//! Ports tab: the daemon owns every forward (`serve::forwards`), so they
-//! outlive the dashboard. The worker subscribes to `forwards` too and, on
-//! `forwards.changed` and after every (re)connect, fetches `forwards.list`
-//! for the dashboard's config root ([`DaemonUpdate::Ports`]); `forwards.status`
-//! lines are status lines. Adds and stops go out as `forwards.add` /
-//! `forwards.rm` ([`Cmd::ForwardAdd`], [`Cmd::ForwardRm`]). Disconnected, the
-//! tab has no rows and an add says the daemon is needed.
-//!
-//! Machines tab: `a` is `machines.set {name, agent}` ([`Cmd::MachineSet`]),
-//! answered by a status line; the row shows the new `agent` with the next
-//! snapshot push (the daemon's reload re-publishes). Disconnected, the
-//! line says it needs devsandbox serve.
-//!
-//! Builds: `d` on an in-flight row is `instances.cancel` ([`Cmd::Cancel`]),
-//! whoever started the build; the answer is a status line. The verbs
-//! themselves don't go through here: each holds its own connection until
-//! it's answered (`tui::spawn_verb`).
-//!
-//! One-shot reads and writes: the logs modal (`containers.logs`), the config
-//! view (`sandboxes.get`/`services.get`, `containers.inspect`), the build
-//! log (`instances.buildLog`), process signals (`instances.signal`),
-//! ending a session (`sessions.rm`), `:rename` (`instances.rename`) and
-//! done/undone (`instances.done`) are quick, so they share this connection
-//! ([`Cmd::Fetch`], [`Cmd::Signal`], [`Cmd::SessionRm`], [`Cmd::Rename`],
-//! [`Cmd::Done`]). Each is answered by one
-//! [`DaemonUpdate`] naming its target; disconnected, that answer says the
-//! dashboard needs devsandbox serve ([`needs_serve`]), as `cancel`'s does.
-//!
-//! Permission requests: the worker subscribes to `access` and, after every
-//! (re)connect and on each `access.changed`, fetches `access.pending`
-//! ([`DaemonUpdate::AccessPending`]; none while disconnected); an answer
-//! is `access.decide` ([`Cmd::AccessDecide`]), its outcome a status line.
-//!
-//! Identity (docs/architecture/dashboard/tabs-and-actions.md, *Identity
-//! modals*): the offer's `config.findings` and a modal's
-//! `config.migrate`/`config.ack` share it too ([`Cmd::Identity`]), run by
-//! the CLI prompt's own fns; the answer carries back the verb it held,
-//! which the event loop then sends.
-//!
-//! A command channel plus a short-joining `Drop`; nothing is ever written to
-//! stderr, failures are [`DaemonUpdate::Status`] lines.
+//! A command channel plus a `Drop` that closes it (ending the worker within
+//! `POLL`, the latency of a queued write) and waits at most `JOIN_TIMEOUT`
+//! before detaching one mid-connect, so the terminal restore never hangs on
+//! the daemon. Nothing is ever written to stderr; failures are
+//! [`DaemonUpdate::Status`] lines.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -95,104 +65,50 @@ use crate::serve::proto::{Response, Version};
 use crate::serve::snapshots::SnapshotMachine;
 use super::remote::{Route, split};
 
-/// How long one wait for a notification blocks while connected: the
-/// latency of an inbox write queued meanwhile, and of the worker noticing
-/// it was dropped.
 const POLL: Duration = Duration::from_millis(100);
-/// How long [`Drop`] waits for the worker before detaching it (it may be
-/// mid-connect): the terminal restore mustn't hang on the daemon.
 const JOIN_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// From the worker to the event loop.
 #[derive(Debug)]
 pub enum DaemonUpdate {
-    /// The store changed (`inbox.changed`, or ops the worker applied): reload.
     InboxChanged,
-    /// The running containers changed (`instances.changed`): the pushes that
-    /// follow show it; the processes want a refetch after the next one.
     InstancesChanged,
-    /// The watched root's latest snapshot (`instances.snapshot`), with every
-    /// registered machine's rows, and the machines' link states.
     Snapshot(InstancesList, Vec<SnapshotMachine>),
-    /// No connection (lost, or the connect failed): why. The snapshot is
-    /// stale until the next [`Snapshot`](Self::Snapshot).
     Down(String),
-    /// A container message's status line (`inbox.shown`).
     Shown(String),
-    /// The Ports tab's rows: this config root's forwards, or none while
-    /// disconnected.
     Ports(Vec<PortRow>),
-    /// A one-line status: the daemon is unavailable, a write failed.
     Status(String),
-    /// [`Fetch::Logs`]'s answer: the modal body.
     Logs { container: String, body: String },
-    /// [`Fetch::Config`]'s answer (`Err`: the message both bodies show).
     Config { kind: ConfigKind, name: String, text: Result<SandboxText, String> },
-    /// [`Fetch::Inspect`]'s answer: the inspect pane's body.
     Inspect { container: String, body: String },
-    /// [`Fetch::Sessions`]' answer: the instance's `session ls` lines
-    /// (`Err`: the status line).
     Sessions { instance: String, lines: Result<Vec<String>, String> },
-    /// [`Cmd::BuildLog`]'s answer, for `App::set_build_log`.
     BuildLog { instance: String, read: Result<Option<Tail>, String> },
-    /// A process signal's or a session end's status line; the process rows
-    /// are stale.
     Signalled(String),
-    /// A rename's status line; the renamed row arrives with a push.
     Renamed(String),
-    /// A profile switch's status line; the row's new profile arrives with a
-    /// push.
     ProfileSet(String),
-    /// A done-flag write's status line, `failed` or not, and the request's
-    /// `report` (`PendingDone`).
     Done { status: String, failed: bool, report: bool },
-    /// [`IdentityReq::Offer`]'s findings, per root (none: nothing to offer,
-    /// or nothing could be read), and whether `U` asked.
     IdentityOffer { groups: Vec<Group>, asked: bool },
-    /// [`IdentityReq::Answer`]'s outcome for `App::identity_answered`: what
-    /// it did (one line), `Err` for a file changed meanwhile; and the verb
-    /// it held.
     Identity { outcome: Result<String, String>, then: Option<PromptAction> },
-    /// The pending permission requests, oldest first; none while
-    /// disconnected.
     AccessPending(Vec<AccessRequest>),
 }
 
-/// From the event loop to the worker.
 #[derive(Debug, PartialEq)]
 enum Cmd {
-    /// Inbox writes, in order (see the module doc).
     Inbox(Vec<Op>),
-    /// `forwards.add` in the dashboard's config root.
     ForwardAdd(PortRequest),
-    /// `forwards.rm`.
     ForwardRm(u64),
-    /// `machines.set`: machine `name`'s `agent`.
     MachineSet { name: String, agent: bool },
-    /// `instances.cancel` for `instance` (a state key).
     Cancel(String),
-    /// A modal's read, and where its target is (a remote sandbox's root).
     Fetch(Fetch, Route),
-    /// `instances.buildLog` for an instance id.
     BuildLog(String),
-    /// `instances.signal`.
     Signal(PendingSignal),
-    /// `sessions.rm`, and where its instance is (a remote one's root).
     SessionRm(PendingSessionRm, Route),
-    /// `instances.rename`.
     Rename { instance: String, new_name: String },
-    /// `instances.setProfile`.
     SetProfile { instance: String, profile: String },
-    /// `instances.done`.
     Done(PendingDone),
-    /// `config.findings` for the offer, or an identity modal's answer.
     Identity(IdentityReq),
-    /// `access.decide`.
     AccessDecide { request: String, answer: asks::Answer },
 }
 
-/// Handle to the daemon worker. Never blocks the UI thread; dropping it
-/// closes the channel and joins briefly (see [`JOIN_TIMEOUT`]).
 pub struct DaemonWorker {
     tx: Option<Sender<Cmd>>,
     updates: Receiver<DaemonUpdate>,
@@ -201,8 +117,6 @@ pub struct DaemonWorker {
 }
 
 impl DaemonWorker {
-    /// Spawn the worker for the dashboard of config root `dir` (whose
-    /// forwards the Ports tab lists).
     pub fn spawn(dir: PathBuf) -> DaemonWorker {
         let (tx, rx) = mpsc::channel();
         let (utx, updates) = mpsc::channel();
@@ -215,91 +129,62 @@ impl DaemonWorker {
         DaemonWorker { tx: Some(tx), updates, connected, handle }
     }
 
-    /// Whether inbox writes should go through [`apply`](Self::apply). A
-    /// connection lost after this said yes is the worker's to handle.
     pub fn connected(&self) -> bool {
         self.handle.is_some() && self.connected.load(Ordering::Acquire)
     }
 
-    /// Send inbox ops to the daemon, in order. Never blocks.
     pub fn apply(&self, ops: Vec<Op>) {
         self.send(Cmd::Inbox(ops));
     }
 
-    /// Ask the daemon to start a forward. Never blocks; the outcome is a
-    /// status line.
     pub fn forward_add(&self, req: PortRequest) {
         self.send(Cmd::ForwardAdd(req));
     }
 
-    /// Ask the daemon to stop forward `id`. Never blocks.
     pub fn forward_rm(&self, id: u64) {
         self.send(Cmd::ForwardRm(id));
     }
 
-    /// Ask the daemon to set machine `name`'s `agent`. Never blocks; the
-    /// outcome is a status line.
     pub fn machine_set(&self, name: String, agent: bool) {
         self.send(Cmd::MachineSet { name, agent });
     }
 
-    /// Ask the daemon to cancel `instance`'s build. Never blocks; the
-    /// outcome is a status line.
     pub fn cancel(&self, instance: String) {
         self.send(Cmd::Cancel(instance));
     }
 
-    /// Ask for a modal's read (`route`: where a remote target is). Never
-    /// blocks; answered by its update.
     pub fn fetch(&self, fetch: Fetch, route: Route) {
         self.send(Cmd::Fetch(fetch, route));
     }
 
-    /// Ask for instance `id`'s build log. Never blocks; answered by
-    /// [`DaemonUpdate::BuildLog`].
     pub fn build_log(&self, id: String) {
         self.send(Cmd::BuildLog(id));
     }
 
-    /// Send a process signal. Never blocks; answered by
-    /// [`DaemonUpdate::Signalled`].
     pub fn signal(&self, sig: PendingSignal) {
         self.send(Cmd::Signal(sig));
     }
 
-    /// End a helper session. Never blocks; answered by
-    /// [`DaemonUpdate::Signalled`].
     pub fn session_rm(&self, rm: PendingSessionRm, route: Route) {
         self.send(Cmd::SessionRm(rm, route));
     }
 
-    /// Rename an instance. Never blocks; answered by
-    /// [`DaemonUpdate::Renamed`].
     pub fn rename(&self, instance: String, new_name: String) {
         self.send(Cmd::Rename { instance, new_name });
     }
 
-    /// Switch an instance's profile. Never blocks; answered by
-    /// [`DaemonUpdate::ProfileSet`].
     pub fn set_profile(&self, instance: String, profile: String) {
         self.send(Cmd::SetProfile { instance, profile });
     }
 
-    /// Set or clear a done flag. Never blocks; answered by
-    /// [`DaemonUpdate::Done`].
     pub fn set_done(&self, req: PendingDone) {
         self.send(Cmd::Done(req));
     }
 
-    /// Read the identity offer, or carry out a modal's answer. Never
-    /// blocks; answered by [`DaemonUpdate::IdentityOffer`] /
-    /// [`DaemonUpdate::Identity`].
     pub fn identity(&self, req: IdentityReq) {
         self.send(Cmd::Identity(req));
     }
 
-    /// Answer permission request `request`. Never blocks; the outcome is a
-    /// status line.
     pub fn access_decide(&self, request: String, answer: asks::Answer) {
         self.send(Cmd::AccessDecide { request, answer });
     }
@@ -310,7 +195,6 @@ impl DaemonWorker {
         }
     }
 
-    /// Next pending update, or `None`. Non-blocking.
     pub fn try_recv(&self) -> Option<DaemonUpdate> {
         self.updates.try_recv().ok()
     }
@@ -318,9 +202,6 @@ impl DaemonWorker {
 
 impl Drop for DaemonWorker {
     fn drop(&mut self) {
-        // Closing the channel ends the worker within `POLL` unless it's
-        // mid-connect; then it's left to die with the process, which closes
-        // the socket.
         self.tx.take();
         if let Some(handle) = self.handle.take() {
             let deadline = Instant::now() + JOIN_TIMEOUT;
@@ -334,9 +215,6 @@ impl Drop for DaemonWorker {
     }
 }
 
-/// Reconnect delays: right away after a connection is lost (the first
-/// retry), then 1 s, 2 s, 4 s … capped at [`Backoff::CAP`] while connects
-/// keep failing. A success resets it.
 #[derive(Debug, Default)]
 struct Backoff {
     failures: u32,
@@ -345,7 +223,6 @@ struct Backoff {
 impl Backoff {
     const CAP: Duration = Duration::from_secs(30);
 
-    /// The delay before the next attempt, counting one more failure.
     fn next(&mut self) -> Duration {
         let delay = match self.failures {
             0 => Duration::ZERO,
@@ -355,13 +232,18 @@ impl Backoff {
         delay
     }
 
+    fn next_after_failed_connect(&mut self) -> Duration {
+        if self.failures == 0 {
+            self.next();
+        }
+        self.next()
+    }
+
     fn reset(&mut self) {
         self.failures = 0;
     }
 }
 
-/// The API call for a dashboard [`Op`], by store id. `RemoveThread` is
-/// only ever a notification (the dashboard dismisses nothing else).
 fn op_call(op: &Op) -> (&'static str, Value) {
     match op {
         Op::MarkRead(id) => ("inbox.thread.markRead", json!({ "thread": id })),
@@ -383,14 +265,10 @@ fn op_call(op: &Op) -> (&'static str, Value) {
     }
 }
 
-/// The config root as the daemon keys it: canonical (what `run` records),
-/// else at least absolute (the API refuses relative dirs).
 pub(super) fn root_dir(dir: PathBuf) -> PathBuf {
     dir.canonicalize().or_else(|_| std::path::absolute(&dir)).unwrap_or(dir)
 }
 
-/// `call` sent to `machine` (docs/architecture/daemon/machines.md, *Forwarded requests*): its `machine` param,
-/// only for a remote target, so a local call is what it was.
 fn on_machine((method, mut params): (&'static str, Value), machine: Option<&str>) -> (&'static str, Value) {
     if let (Some(m), Some(obj)) = (machine, params.as_object_mut()) {
         obj.insert("machine".into(), m.into());
@@ -398,15 +276,11 @@ fn on_machine((method, mut params): (&'static str, Value), machine: Option<&str>
     (method, params)
 }
 
-/// The API call for [`Cmd::Cancel`], by instance key (`box/web-2` on a
-/// machine, `remote::qualify`).
 fn cancel_call(key: &str) -> (&'static str, Value) {
     let (machine, instance) = split(key);
     on_machine(("instances.cancel", json!({ "instance": instance })), machine)
 }
 
-/// The status line for an `instances.cancel` answer: the pid it SIGINTed,
-/// or why not (not building any more, no such instance).
 fn cancel_status(instance: &str, r: Response) -> String {
     match (r.result, r.error) {
         (_, Some(e)) => format!("cancel {instance}: {}", e.message),
@@ -417,14 +291,10 @@ fn cancel_status(instance: &str, r: Response) -> String {
     }
 }
 
-/// What a one-shot call came back with.
 #[derive(Debug, PartialEq)]
 enum Answer {
-    /// The result (`null` when the response had none).
     Ok(Value),
-    /// The daemon's error message.
     Refused(String),
-    /// The daemon couldn't be asked: the whole line ([`needs_serve`]).
     Unreachable(String),
 }
 
@@ -436,8 +306,6 @@ impl Answer {
         }
     }
 
-    /// The result as `T`, else the line to show (an answer that doesn't
-    /// parse is a newer or broken daemon: say so under `what`).
     fn parse<T: serde::de::DeserializeOwned>(self, what: &str) -> Result<T, String> {
         match self {
             Answer::Ok(v) => serde_json::from_value(v).map_err(|e| format!("{what}: unexpected answer: {e}")),
@@ -446,8 +314,6 @@ impl Answer {
     }
 }
 
-/// The line for a request the daemon couldn't be asked (`why`: the last
-/// connect error, when known), as `cancel`'s.
 fn needs_serve(what: &str, why: Option<&str>) -> String {
     match why {
         Some(why) => format!("{what}: needs devsandbox serve ({why})"),
@@ -455,9 +321,6 @@ fn needs_serve(what: &str, why: Option<&str>) -> String {
     }
 }
 
-/// The API call for a modal's read in config root `root`, and what its
-/// failures are called. Its target is a key (`remote::qualify`): a remote
-/// one goes to its machine, a remote config read in `route`'s root there.
 fn fetch_call(root: &Path, fetch: &Fetch, route: &Route) -> (&'static str, (&'static str, Value)) {
     match fetch {
         Fetch::Logs { container } => {
@@ -492,7 +355,6 @@ fn fetch_call(root: &Path, fetch: &Fetch, route: &Route) -> (&'static str, (&'st
     }
 }
 
-/// A modal read's answer as the update that fills it.
 fn fetch_update(fetch: Fetch, answer: Answer) -> DaemonUpdate {
     let body = |answer: Answer, f: fn(Value) -> String| match answer {
         Answer::Ok(v) => f(v),
@@ -522,19 +384,15 @@ fn fetch_update(fetch: Fetch, answer: Answer) -> DaemonUpdate {
     }
 }
 
-/// `containers.logs`' `{text}` as the modal body.
 fn logs_body(result: Value) -> String {
     let text = result.get("text").and_then(Value::as_str).unwrap_or_default();
     if text.trim().is_empty() { "(no log output)".to_string() } else { text.to_string() }
 }
 
-/// `containers.inspect`'s JSON, pretty-printed as `devsandbox inspect`
-/// prints it (`pretty_inspect`, minus the parse the daemon did).
 fn inspect_body(result: Value) -> String {
     serde_json::to_string_pretty(&result).unwrap_or_else(|e| format!("cannot format inspect JSON: {e}"))
 }
 
-/// The API call for [`Cmd::BuildLog`]: `ansi`, so the modal can colour it.
 fn build_log_call(key: &str) -> (&'static str, Value) {
     let (machine, instance) = split(key);
     let call = ("instances.buildLog", json!({ "instance": instance, "lines": super::app::BUILD_LOG_LINES, "ansi": true }));
@@ -547,7 +405,6 @@ fn signal_call(sig: &PendingSignal) -> (&'static str, Value) {
     on_machine(call, machine)
 }
 
-/// The status line for an `instances.signal` answer.
 fn signal_status(sig: &PendingSignal, answer: Answer) -> String {
     match answer {
         Answer::Ok(_) => format!("sent {} to pid {}", sig.signal.name(), sig.pid),
@@ -556,8 +413,6 @@ fn signal_status(sig: &PendingSignal, answer: Answer) -> String {
     }
 }
 
-/// The API call for [`Cmd::SessionRm`] in config root `root`, a remote
-/// instance's in `route`'s root there (as [`Fetch::Sessions`]).
 fn session_rm_call(root: &Path, rm: &PendingSessionRm, route: &Route) -> (&'static str, Value) {
     let (machine, instance) = split(&rm.instance);
     let root = match (machine, &route.root) {
@@ -567,7 +422,6 @@ fn session_rm_call(root: &Path, rm: &PendingSessionRm, route: &Route) -> (&'stat
     on_machine(("sessions.rm", json!({ "root": root, "instance": instance, "id": rm.id })), machine)
 }
 
-/// The status line for a `sessions.rm` answer.
 fn session_rm_status(rm: &PendingSessionRm, answer: Answer) -> String {
     match answer {
         Answer::Ok(_) => format!("ended session {} in {}", rm.id, rm.instance),
@@ -581,8 +435,6 @@ fn rename_call(key: &str, new_name: &str) -> (&'static str, Value) {
     on_machine(("instances.rename", json!({ "instance": instance, "newName": new_name })), machine)
 }
 
-/// The status line for an `instances.rename` answer: the name the daemon
-/// settled on (trimmed), or why not.
 fn rename_status(instance: &str, new_name: &str, answer: Answer) -> String {
     match answer {
         Answer::Ok(v) => {
@@ -599,8 +451,6 @@ fn set_profile_call(key: &str, profile: &str) -> (&'static str, Value) {
     on_machine(("instances.setProfile", json!({ "instance": instance, "profile": profile })), machine)
 }
 
-/// The status line for an `instances.setProfile` answer: the profile the
-/// daemon set, or why not.
 fn set_profile_status(instance: &str, profile: &str, answer: Answer) -> String {
     match answer {
         Answer::Ok(v) => format!("{instance}: profile {}", v.get("profile").and_then(Value::as_str).unwrap_or(profile)),
@@ -614,14 +464,9 @@ fn done_call(req: &PendingDone) -> (&'static str, Value) {
     on_machine(("instances.done", json!({ "instance": instance, "done": req.done })), machine)
 }
 
-/// The status line for an `instances.done` answer, worded as `devsandbox
-/// done|undone` words a change, and whether it failed. The answer doesn't
-/// say whether the flag was already so (the CLI's "is already done"): the
-/// dashboard only asks for a change.
 fn done_status(req: &PendingDone, answer: Answer) -> (String, bool) {
     let verb = if req.done { "done" } else { "undone" };
     match answer {
-        // A placed instance whose fetch-back failed: flagged, but said.
         Answer::Ok(v) if v.get("warning").is_some_and(Value::is_string) => {
             (format!("marked {} done; {}", req.instance, v["warning"].as_str().unwrap_or_default()), true)
         }
@@ -632,8 +477,6 @@ fn done_status(req: &PendingDone, answer: Answer) -> (String, bool) {
     }
 }
 
-/// The identity prompt's ask for the root at `route` (the default one: the
-/// dashboard's, `dir`); `None` for a machine whose root isn't known.
 fn identity_ask(dir: &Path, route: &Route, scope: Scope) -> Option<Ask> {
     let root = match (&route.machine, &route.root) {
         (None, _) => dir.to_path_buf(),
@@ -643,8 +486,6 @@ fn identity_ask(dir: &Path, route: &Route, scope: Scope) -> Option<Ask> {
     Some(Ask { root, machine: route.machine.clone(), scope })
 }
 
-/// An identity answer's report as one status line: what the prompt's fns
-/// said (a YAML config's hand edits too), `; `-joined; `Err` the conflict.
 fn identity_outcome(done: Result<()>, said: Vec<String>) -> Result<String, String> {
     done.map_err(|e| format!("{e:#}"))?;
     Ok(said.iter().flat_map(|s| s.lines()).map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; "))
@@ -654,8 +495,6 @@ fn access_decide_call(request: &str, answer: asks::Answer) -> (&'static str, Val
     ("access.decide", json!({ "request": request, "answer": answer.marker() }))
 }
 
-/// The status line for an `access.decide` answer: what it did, as `devsandbox
-/// access approve|deny` says it, or why not.
 fn access_decide_status(request: &str, answer: asks::Answer, reply: Answer) -> String {
     #[derive(serde::Deserialize)]
     struct Decided {
@@ -670,7 +509,6 @@ fn access_decide_status(request: &str, answer: asks::Answer, reply: Answer) -> S
     }
 }
 
-/// `access.pending`'s answer as the requests.
 fn access_requests(reply: Answer) -> Result<Vec<AccessRequest>, String> {
     #[derive(serde::Deserialize)]
     struct Pending {
@@ -682,15 +520,10 @@ fn access_requests(reply: Answer) -> Result<Vec<AccessRequest>, String> {
     }
 }
 
-/// The API call for `forwards.list` of config root `dir`, plus every
-/// forward into a machine (they bind here whatever root they reach).
 fn list_call(dir: &Path) -> (&'static str, Value) {
     ("forwards.list", json!({ "dir": dir.to_string_lossy(), "machines": true }))
 }
 
-/// The API call for [`Cmd::ForwardAdd`]. An empty instance (a typed
-/// `port --service …` without one) is a service-only forward. A machine's
-/// forward goes to `dir` = its config root on that machine.
 fn add_call(dir: &Path, req: &PortRequest) -> (&'static str, Value) {
     let dir = match (&req.machine, &req.root) {
         (Some(_), Some(root)) => root.clone(),
@@ -709,7 +542,6 @@ fn add_call(dir: &Path, req: &PortRequest) -> (&'static str, Value) {
     ("forwards.add", params)
 }
 
-/// The API call for [`Cmd::ForwardRm`].
 fn rm_call(id: u64) -> (&'static str, Value) {
     ("forwards.rm", json!({ "id": id }))
 }
@@ -718,12 +550,10 @@ fn machine_set_call(name: &str, agent: bool) -> (&'static str, Value) {
     ("machines.set", json!({ "name": name, "agent": agent }))
 }
 
-/// The status line for a `machines.set` that went through.
 fn machine_set_status(name: &str, agent: bool) -> String {
     format!("{name}: agent {}", if agent { "on" } else { "off" })
 }
 
-/// `forwards.list`'s rows as the Ports tab's.
 fn port_rows(result: Value) -> Result<Vec<PortRow>> {
     let rows: Vec<ForwardRow> = serde_json::from_value(result)?;
     Ok(rows
@@ -742,7 +572,6 @@ fn port_rows(result: Value) -> Result<Vec<PortRow>> {
         .collect())
 }
 
-/// The status line for a `forwards.add` answer.
 fn added_status(result: Value) -> String {
     match serde_json::from_value::<Added>(result) {
         Ok(a) => format!("forwarding {} -> {}", a.local, a.target),
@@ -750,7 +579,6 @@ fn added_status(result: Value) -> String {
     }
 }
 
-/// The status line for a `forwards.rm` answer.
 fn removed_status(result: &Value) -> String {
     let local = result.get("local").and_then(Value::as_str).unwrap_or("forward");
     match result.get("configured").and_then(Value::as_bool) {
@@ -759,21 +587,12 @@ fn removed_status(result: &Value) -> String {
     }
 }
 
-/// Whether an API error on `op` is worth a status line. A `not-found` on a
-/// mark-read or dismiss is a thread another dashboard (or `thread rm`)
-/// removed first: the local path ignores it too.
 fn reports(op: &Op, code: &str) -> bool {
     !(code == "not-found" && !op.enqueues_event())
 }
 
-/// How the worker gets a connection (`after_handoff` or not): [`connect`],
-/// or a test daemon's.
 type Connector = dyn Fn(bool) -> Result<Conn>;
 
-/// Connect (lazy start). After a handoff, wait for the successor the newer
-/// client is starting rather than race it with a daemon of our own (which,
-/// older, would win the lock and stall that client); start one only if none
-/// shows up.
 fn connect(after_handoff: bool) -> Result<Conn> {
     let dir = endpoint::socket_dir()?;
     let waited = after_handoff
@@ -785,14 +604,10 @@ fn connect(after_handoff: bool) -> Result<Conn> {
     }
 }
 
-/// The API call that watches config root `dir` (its snapshots pushed),
-/// with every registered machine's rows (docs/architecture/daemon/machines.md, *Federated snapshots*).
 fn watch_call(dir: &Path) -> (&'static str, Value) {
     ("instances.watch", json!({ "dir": dir.to_string_lossy(), "machines": true }))
 }
 
-/// Connect, subscribe, and watch config root `dir`: a refused subscribe or
-/// watch fails the connect, as a dashboard without its pushes isn't one.
 fn open(connect: &Connector, dir: &Path, after_handoff: bool) -> Result<Conn> {
     let mut conn = connect(after_handoff)?;
     let r = conn.call("subscribe", json!({ "topics": ["inbox", "instances", "forwards", "opens", "access"] }))?;
@@ -807,8 +622,6 @@ fn open(connect: &Connector, dir: &Path, after_handoff: bool) -> Result<Conn> {
     Ok(conn)
 }
 
-/// An `instances.snapshot`'s params as the tree's snapshot (`dir` aside)
-/// and its `machines` (none without any registered).
 fn snapshot_update(mut params: Value) -> DaemonUpdate {
     let machines = params.as_object_mut().and_then(|o| o.remove("machines")).unwrap_or(Value::Null);
     let machines = match machines {
@@ -821,9 +634,6 @@ fn snapshot_update(mut params: Value) -> DaemonUpdate {
     }
 }
 
-/// A notification that is just a status line (its `line`): `inbox.shown`
-/// as [`DaemonUpdate::Shown`], `forwards.status` and `opens.done` as
-/// [`DaemonUpdate::Status`]. `None`: no `line`, or another method.
 fn line_update(method: &str, params: &Value) -> Option<DaemonUpdate> {
     let line = params.get("line").and_then(Value::as_str)?.to_string();
     match method {
@@ -834,7 +644,6 @@ fn line_update(method: &str, params: &Value) -> Option<DaemonUpdate> {
 }
 
 struct Worker<'a> {
-    /// The dashboard's config root, as [`root_dir`] made it.
     dir: &'a Path,
     connector: &'a Connector,
     utx: Sender<DaemonUpdate>,
@@ -843,9 +652,7 @@ struct Worker<'a> {
     backoff: Backoff,
     next_attempt: Instant,
     after_handoff: bool,
-    /// Last connect error shown, so a daemon that stays down is one line.
     last_error: Option<String>,
-    /// Why the last connect failed, for a forward asked for meanwhile.
     down: Option<String>,
 }
 
@@ -905,9 +712,7 @@ impl Worker<'_> {
                 self.backoff.reset();
                 self.last_error = None;
                 self.down = None;
-                // Changes while disconnected only reached us by the stamp.
                 self.send(DaemonUpdate::InboxChanged);
-                // A new daemon may hold other forwards than the last one.
                 self.fetch_ports();
                 self.fetch_access();
             }
@@ -919,21 +724,14 @@ impl Worker<'_> {
                     self.send(DaemonUpdate::Status(msg.clone()));
                     self.last_error = Some(msg);
                 }
-                // Failure 0's zero delay is for a lost connection; a failed
-                // connect waits at least the next step.
-                if self.backoff.failures == 0 {
-                    self.backoff.next();
-                }
-                self.next_attempt = Instant::now() + self.backoff.next();
+                self.next_attempt = Instant::now() + self.backoff.next_after_failed_connect();
             }
         }
     }
 
-    /// The connection is gone: schedule the reconnect.
     fn lost(&mut self, after_handoff: bool) {
         self.conn = None;
         self.connected.store(false, Ordering::Release);
-        // No live rows without the daemon that holds them.
         self.send(DaemonUpdate::Ports(Vec::new()));
         self.send(DaemonUpdate::AccessPending(Vec::new()));
         self.send(DaemonUpdate::Down("connection lost".into()));
@@ -941,7 +739,6 @@ impl Worker<'_> {
         self.next_attempt = Instant::now() + self.backoff.next();
     }
 
-    /// Wait up to [`POLL`] for one notification and pass it on.
     fn listen(&mut self) {
         let Some(conn) = self.conn.as_mut() else { return };
         let note = match conn.next_notification(POLL) {
@@ -964,12 +761,10 @@ impl Worker<'_> {
                 let handoff = note.params.get("reason").and_then(Value::as_str) == Some("handoff");
                 self.lost(handoff);
             }
-            // Newer notifications this build doesn't know.
             _ => {}
         }
     }
 
-    /// `forwards.list` for this root, into the Ports tab.
     fn fetch_ports(&mut self) {
         let Some(conn) = self.conn.as_mut() else { return };
         let (method, params) = list_call(self.dir);
@@ -986,7 +781,6 @@ impl Worker<'_> {
         }
     }
 
-    /// `access.pending`, into the dashboard's requests.
     fn fetch_access(&mut self) {
         if self.conn.is_none() {
             return;
@@ -1003,8 +797,6 @@ impl Worker<'_> {
         self.send(DaemonUpdate::Status(access_decide_status(request, answer, reply)));
     }
 
-    /// `forwards.add`; the answer (or why there's none) is a status line. The
-    /// row arrives with the `forwards.changed` that follows.
     fn forward_add(&mut self, req: &PortRequest) {
         let Some(conn) = self.conn.as_mut() else {
             let why = self.down.as_deref().unwrap_or("not connected");
@@ -1023,8 +815,6 @@ impl Worker<'_> {
         }
     }
 
-    /// `forwards.rm`. Disconnected there are no rows to stop. A `not-found`
-    /// is a forward another client stopped first: quiet.
     fn forward_rm(&mut self, id: u64) {
         let Some(conn) = self.conn.as_mut() else { return };
         let (method, params) = rm_call(id);
@@ -1038,8 +828,6 @@ impl Worker<'_> {
         }
     }
 
-    /// `machines.set`; the answer (or why there's none) is a status line.
-    /// No local fallback: the daemon owns the registry.
     fn machine_set(&mut self, name: &str, agent: bool) {
         let Some(conn) = self.conn.as_mut() else {
             let line = needs_serve(&machine_set_status(name, agent), self.down.as_deref());
@@ -1055,8 +843,6 @@ impl Worker<'_> {
         }
     }
 
-    /// `instances.cancel`; the answer (or why there's none) is a status
-    /// line. No local fallback: the daemon runs the dashboard's builds.
     fn cancel(&mut self, instance: &str) {
         let Some(conn) = self.conn.as_mut() else {
             let line = match &self.down {
@@ -1075,8 +861,6 @@ impl Worker<'_> {
         }
     }
 
-    /// One call while connected; disconnected (or the call breaking the
-    /// connection) it's [`Answer::Unreachable`] with `what`'s line.
     fn one_shot(&mut self, what: &str, (method, params): (&str, Value)) -> Answer {
         let Some(conn) = self.conn.as_mut() else {
             return Answer::Unreachable(needs_serve(what, self.down.as_deref()));
@@ -1128,11 +912,6 @@ impl Worker<'_> {
         self.send(DaemonUpdate::Done { status, failed, report: req.report });
     }
 
-    /// The identity calls (`config.findings`, `.migrate`, `.ack`) on this
-    /// connection, through the CLI prompt's own fns (`verbs_client::
-    /// identity`): a machine's root goes there (`machine`, in `QUICK`).
-    /// Disconnected, each call fails with [`needs_serve`]'s line, which the
-    /// fns turn into a left-out root or a warning.
     fn identity(&mut self, req: IdentityReq) {
         let dir = self.dir.to_path_buf();
         let down = self.down.clone();
@@ -1168,10 +947,6 @@ impl Worker<'_> {
         self.send(update);
     }
 
-    /// One batch of ops, in order: through the daemon while connected, the
-    /// rest straight to the store. An op whose call broke the connection may
-    /// or may not have landed: an idempotent one is applied locally, an
-    /// event-enqueuing one is reported, never sent twice.
     fn apply(&mut self, ops: Vec<Op>) {
         let mut local = Vec::new();
         for op in ops {
@@ -1236,8 +1011,6 @@ mod tests {
         }
     }
 
-    /// Every method `op_call` names exists, and each one, run against a
-    /// store, does what `ops::apply` of the op does.
     #[test]
     fn mapped_calls_match_the_local_path() {
         use crate::devsbd::notify::{Level, Record};
@@ -1285,7 +1058,6 @@ mod tests {
             api::call(method, params, &Ctx { inbox: &via_api, client: "tui", bridges: None, forwards: None, access: None, host: None }).unwrap_or_else(|e| panic!("{op:?}: {e:?}"));
             inbox::ops::apply(&via_ops, std::slice::from_ref(op), "tui").unwrap();
         }
-        // Ids and times aside (minted at apply time): threads, then events.
         let strip = |path: &std::path::Path| -> String {
             let i = inbox::ops::load(path).unwrap();
             let events = inbox::ops::events(path, "d-id").unwrap();
@@ -1299,7 +1071,6 @@ mod tests {
 
     #[test]
     fn commands_map_to_their_api_methods() {
-        // The handle queues each request as its command, in order.
         let (tx, rx) = mpsc::channel();
         let (_utx, updates) = mpsc::channel();
         let worker = DaemonWorker { tx: Some(tx), updates, connected: Arc::default(), handle: None };
@@ -1348,19 +1119,17 @@ mod tests {
             )
         );
         assert_eq!(add_call(dir, &port_req("", Some("db"))).1["instance"], Value::Null);
-        // A machine's: its root there as `dir`, and the machine.
         assert_eq!(
             add_call(dir, &remote_req("web", Some("db"))),
             (
                 "forwards.add",
                 json!({"dir": "/r/one", "instance": "web", "service": "db", "address": null, "spec": "8080:3000", "machine": "box"})
-            )
+            ),
+            "a machine's: its root there as `dir`, and the machine"
         );
         assert!(root_dir(PathBuf::from("rel/dir")).is_absolute());
     }
 
-    /// The calls are what the API takes, and its answers become rows and
-    /// status lines.
     #[test]
     fn forward_calls_are_accepted_by_the_api_and_answers_render() {
         use crate::serve::api::{self, ApiError, Ctx, Forwarding};
@@ -1452,9 +1221,6 @@ mod tests {
         assert_eq!(removed_status(&json!({"ok": true, "local": "127.0.0.1:1", "configured": false})), "stopped 127.0.0.1:1");
     }
 
-    /// `d`'s cancel queues as its command, its call is what the API's
-    /// `instances.cancel` parses (not run: that would read the user's
-    /// state), and each answer kind reads as a status line.
     #[test]
     fn cancel_queues_maps_to_the_api_and_answers_render() {
         use crate::serve::api::{self, CancelParams};
@@ -1498,7 +1264,6 @@ mod tests {
         Response { id: Some(1), result, error }
     }
 
-    /// The one-shot requests queue as their commands, in order.
     #[test]
     fn one_shot_requests_queue_as_their_commands() {
         let (tx, rx) = mpsc::channel();
@@ -1522,9 +1287,6 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), Cmd::Done(done));
     }
 
-    /// The identity request queues as its command; a route becomes the
-    /// prompt's ask (the dashboard's root here, a machine's root there,
-    /// none for a machine without one); the answer's lines join into one.
     #[test]
     fn identity_requests_queue_ask_and_report() {
         let (tx, rx) = mpsc::channel();
@@ -1590,8 +1352,6 @@ mod tests {
         );
     }
 
-    /// A remote target's key (`box/…`) goes out as the bare name plus
-    /// `machine`; a remote config read in the row's root there.
     #[test]
     fn remote_targets_carry_their_machine() {
         let root = Path::new("/cfg");
@@ -1632,8 +1392,6 @@ mod tests {
         assert_eq!(done_call(&done).1, json!({"instance": "a", "done": true, "machine": "box"}));
     }
 
-    /// The calls the API can run here without docker or the user's state:
-    /// the config reads end to end, the rest as far as their param checks.
     #[test]
     fn one_shot_calls_are_accepted_by_the_api() {
         use crate::serve::api::{self, Ctx};
@@ -1673,10 +1431,9 @@ mod tests {
         let (_, call) = fetch_call(&dir, &unknown, &Route::default());
         let DaemonUpdate::Config { text: Err(msg), .. } = fetch_update(unknown, ask(call)) else { panic!() };
         assert!(msg.contains("no sandbox `nope`"), "{msg}");
-        // Parsed and checked before any state or runtime is touched.
-        let not_ours = Fetch::Logs { container: "web".into() };
-        let (_, call) = fetch_call(&dir, &not_ours, &Route::default());
-        let DaemonUpdate::Logs { body, .. } = fetch_update(not_ours, ask(call)) else { panic!() };
+        let refused_before_any_state_or_runtime_is_touched = Fetch::Logs { container: "web".into() };
+        let (_, call) = fetch_call(&dir, &refused_before_any_state_or_runtime_is_touched, &Route::default());
+        let DaemonUpdate::Logs { body, .. } = fetch_update(refused_before_any_state_or_runtime_is_touched, ask(call)) else { panic!() };
         assert!(body.contains("not a devsandbox container"), "{body}");
         let (_, call) = fetch_call(&dir, &Fetch::Inspect { container: "web".into() }, &Route::default());
         assert!(matches!(ask(call), Answer::Refused(m) if m.contains("not a devsandbox container")));
@@ -1688,7 +1445,6 @@ mod tests {
 
     #[test]
     fn one_shot_answers_render() {
-        // Responses: a result (none is `null`), or the daemon's message.
         assert_eq!(Answer::from_response(response(Some(json!({"ok": true})), None)), Answer::Ok(json!({"ok": true})));
         assert_eq!(Answer::from_response(response(None, None)), Answer::Ok(Value::Null));
         assert_eq!(Answer::from_response(response(None, Some(("not-found", "no instance `x`")))), Answer::Refused("no instance `x`".into()));
@@ -1696,22 +1452,20 @@ mod tests {
         assert_eq!(needs_serve("logs", None), "logs: needs devsandbox serve");
         let down = || Answer::Unreachable(needs_serve("x", Some("down")));
 
-        // Logs and inspect: the body, empty output said, errors as is.
         let logs = |a| match fetch_update(Fetch::Logs { container: "devsandbox-a".into() }, a) {
             DaemonUpdate::Logs { container, body } if container == "devsandbox-a" => body,
             other => panic!("{other:?}"),
         };
         assert_eq!(logs(Answer::Ok(json!({"text": "l1\nl2\n"}))), "l1\nl2\n");
-        assert_eq!(logs(Answer::Ok(json!({"text": " \n"}))), "(no log output)");
+        assert_eq!(logs(Answer::Ok(json!({"text": " \n"}))), "(no log output)", "empty output said");
         assert_eq!(logs(Answer::Refused("No such container".into())), "No such container");
         assert_eq!(logs(down()), "x: needs devsandbox serve (down)");
         let inspect = |a| match fetch_update(Fetch::Inspect { container: "devsandbox-a".into() }, a) {
             DaemonUpdate::Inspect { body, .. } => body,
             other => panic!("{other:?}"),
         };
-        // As `devsandbox inspect` prints it.
         let raw = r#"[{"Id":"abc","State":{"Running":true}}]"#;
-        assert_eq!(inspect(Answer::Ok(serde_json::from_str(raw).unwrap())), crate::commands::inspect::pretty_inspect(raw));
+        assert_eq!(inspect(Answer::Ok(serde_json::from_str(raw).unwrap())), crate::commands::inspect::pretty_inspect(raw), "as `devsandbox inspect` prints it");
         assert_eq!(inspect(down()), "x: needs devsandbox serve (down)");
         let config = |a| match fetch_update(Fetch::Config { kind: ConfigKind::Sandbox, name: "web".into() }, a) {
             DaemonUpdate::Config { text, .. } => text,
@@ -1719,7 +1473,6 @@ mod tests {
         };
         assert_eq!(config(down()), Err("x: needs devsandbox serve (down)".into()));
         assert!(config(Answer::Ok(json!({"surprise": 1}))).unwrap_err().starts_with("config: unexpected answer"));
-        // Sessions: the lines, else the status line.
         let sessions = |a| match fetch_update(Fetch::Sessions { instance: "box/web".into() }, a) {
             DaemonUpdate::Sessions { instance, lines } if instance == "box/web" => lines,
             other => panic!("{other:?}"),
@@ -1729,13 +1482,11 @@ mod tests {
         assert_eq!(sessions(down()), Err("x: needs devsandbox serve (down)".into()));
         assert!(sessions(Answer::Ok(json!({}))).unwrap_err().starts_with("attach: unexpected answer"));
 
-        // The build log: `null` is none yet.
         let read = |a: Answer| a.parse::<Option<Tail>>("build log");
-        assert_eq!(read(Answer::Ok(Value::Null)), Ok(None));
+        assert_eq!(read(Answer::Ok(Value::Null)), Ok(None), "`null` is no build log yet");
         assert_eq!(read(Answer::Ok(json!({"text": "x", "cut": true}))), Ok(Some(Tail { text: "x".into(), cut: true })));
         assert_eq!(read(Answer::Refused("no instance `id0`".into())), Err("no instance `id0`".into()));
 
-        // Status lines, as the in-process paths worded them.
         assert_eq!(signal_status(&sig("42"), Answer::Ok(json!({"ok": true}))), "sent SIGTERM to pid 42");
         assert_eq!(signal_status(&sig("42"), Answer::Refused("no instance `web-2`".into())), "SIGTERM: no instance `web-2`");
         assert_eq!(signal_status(&sig("42"), down()), "x: needs devsandbox serve (down)");
@@ -1787,9 +1538,6 @@ mod tests {
         assert!(reports(&Op::Reply { thread: 1, text: "x".into() }, "denied"));
     }
 
-    /// Against a test daemon (no host: a watch's one push is its Disk
-    /// snapshot): the worker watches its root and relays the push; a lost
-    /// daemon is a `Down`, and the next daemon is watched again.
     #[test]
     fn the_worker_watches_its_root_and_again_after_a_reconnect() {
         use crate::serve::daemon::tests::{opts, scratch, spawn_daemon};
@@ -1861,8 +1609,6 @@ mod tests {
         assert_eq!((machines[0].name.as_str(), machines[0].error.as_deref()), ("box", Some("refused")));
     }
 
-    /// The daemon's own `opens.done` params (`serve::opens::DoneParams`)
-    /// become the status line as sent.
     #[test]
     fn line_notifications_are_status_lines() {
         use crate::open::{OpenDone, Outcome};
@@ -1888,8 +1634,17 @@ mod tests {
         b.reset();
         assert_eq!(b.next(), Duration::ZERO);
         assert_eq!(b.next(), Duration::from_secs(1));
-        // Never overflows, however long the daemon stays down.
         let mut b = Backoff { failures: u32::MAX - 1 };
-        assert_eq!((b.next(), b.next()), (Backoff::CAP, Backoff::CAP));
+        assert_eq!((b.next(), b.next()), (Backoff::CAP, Backoff::CAP), "never overflows");
+    }
+
+    #[test]
+    fn a_failed_connect_never_retries_at_once_since_that_is_for_a_lost_connection() {
+        let mut b = Backoff::default();
+        assert_eq!(b.next_after_failed_connect(), Duration::from_secs(1));
+        assert_eq!(b.next_after_failed_connect(), Duration::from_secs(2));
+        let mut lost_then_failed = Backoff::default();
+        assert_eq!(lost_then_failed.next(), Duration::ZERO);
+        assert_eq!(lost_then_failed.next_after_failed_connect(), Duration::from_secs(1));
     }
 }

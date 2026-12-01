@@ -112,6 +112,34 @@ configured and Ports-tab forwards and saves their ports; the foreground
 - Code: `devsbd::forward::Forward`, `serve::forwards::Registry`,
   `serve::forward_store`
 
+## Forward engine supervises one bridge
+
+A `Forward` owns one bridge on a supervisor thread; a connection never
+`exec`s. While the bridge is `Connecting`, an accepted connection waits
+(bounded) for its handshake; in `Error` or the retry gap it is closed at once
+with a note. Mechanism: [forwards](forwards.md#the-engine-forward).
+
+- Why: re-exec'ing per connection would hammer a broken container. The retry
+  gap is short so a transient outage (daemon restart) heals fast, and long
+  after a version mismatch, which only a helper rewrite (instance restart)
+  fixes. The handshake is awaited in `HANDSHAKE_SLICE` slices and sleeps wake
+  on `stop`, so dropping a `Forward` never waits out `HANDSHAKE_WAIT` or a
+  gap; an opener that bails on `stop` records no note.
+- The listening-process probe runs on the supervisor thread at most every
+  `PROBE_REFRESH`: a helper query is a bridge round trip and the `lsof`
+  fallback an exec of ~100 ms, and 10 s still catches a dev server restarting
+  under a new pid. `LOOKUP_TIMEOUT` is short because the liveness poll waits
+  behind it; a timeout does not fall back to the probe, since a wedged
+  helper's container wouldn't serve an `exec` much better.
+- Accepted sockets are set blocking again: macOS (BSD) sockets inherit the
+  listener's `O_NONBLOCK`, Linux ones don't, and the relay reads blocking.
+  Every accept resets the idle clock, even for a connection the bridge then
+  drops, so a short one between two registry polls still counts. The bridge
+  sits in a `Mutex` because it is `Send` but not `Sync`.
+- Rejected: a per-connection `exec`; a keepalive of the engine's own (the
+  mux's and the supervisor's liveness poll suffice).
+- Code: `forward::Forward`, `forward::supervise`, `forward::accept_loop`
+
 ## Links over plain ssh
 
 A machine's link is the user's own `ssh` to `fleet-link --peer` through

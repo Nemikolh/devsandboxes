@@ -1,15 +1,13 @@
 //! Membership changes proposed to the authority (docs/architecture/daemon/fleet.md,
-//! *Approvals*; fleet plan step 10a.6, decision 49): a member's `machine rm`,
-//! its `machine key rotate`, its `machine control-plane`, or the introduction its
-//! `machine add` signed reaches the authority as
-//! `fleet.propose {op}` and waits in `proposals.json` (next to
+//! *Approvals*): a member's `machine rm`, `machine key rotate`, `machine
+//! control-plane`, or the introduction its `machine add` signed reaches the
+//! authority as `fleet.propose {op}` and waits in `proposals.json` (next to
 //! `membership.json`, [`path`]) until the user runs `devsandbox machine
 //! approve|deny <id>` there. The authority's key never signs on a remote
 //! request alone.
 //!
-//! [`check`] (what a [`Change`] would sign, against the log) and
-//! [`Proposals::queue`] (one pending entry per change) are pure; the file is
-//! written by the daemon only, through [`update`].
+//! [`check`] and [`Proposals::queue`] are pure; the file is written by the
+//! daemon only, through [`update`].
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -39,9 +37,6 @@ pub enum Change {
 }
 
 impl Change {
-    /// The same change as `other`: a revoke of the same name, an add of the
-    /// same name and key, a rotate of the same name to the same key, a control plane
-    /// of the same name.
     fn same(&self, other: &Change) -> bool {
         match (self, other) {
             (Change::Revoke { name: a }, Change::Revoke { name: b }) | (Change::ControlPlane { name: a }, Change::ControlPlane { name: b }) => a == b,
@@ -51,7 +46,6 @@ impl Change {
         }
     }
 
-    /// The member the change is about.
     pub fn subject(&self) -> &str {
         match self {
             Change::Add { introduction } => &introduction.name,
@@ -73,14 +67,6 @@ impl fmt::Display for Change {
     }
 }
 
-/// The entry `change`, proposed by member `from`, makes the authority sign,
-/// checked against `m` (pure): a revoke of a member's current key (not the
-/// authority's, not the control plane's), an add of an introduction that holds
-/// ([`check_introduction`]: its introducer a member of the log, its name
-/// and key new), or a rotate of `from`'s own key (a member rotates only its
-/// own): from its current key, countersigned by it, to a key the log
-/// doesn't know; a control plane of a member of the log that isn't the control plane already
-/// (an introduced member can't be the control plane). Why not, else.
 pub fn check(m: &Membership, from: &str, change: &Change) -> Result<Op, String> {
     match change {
         Change::Rotate { name, old, new, by_old } => {
@@ -131,7 +117,6 @@ pub struct Proposal {
     pub at: u64,
 }
 
-/// `proposals.json`: the pending proposals and the next id.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proposals {
@@ -142,8 +127,6 @@ pub struct Proposals {
 }
 
 impl Proposals {
-    /// `op` from `from` queued at `at`: its id, and whether it's new. A
-    /// pending proposal of the same change takes it (its id answered).
     pub fn queue(&mut self, from: &str, op: Change, at: u64) -> (u64, bool) {
         if let Some(p) = self.pending.iter().find(|p| p.op.same(&op)) {
             return (p.id, false);
@@ -159,20 +142,16 @@ impl Proposals {
         self.pending.iter().find(|p| p.id == id)
     }
 
-    /// Proposal `id` dropped; whether there was one.
     pub fn take(&mut self, id: u64) -> Option<Proposal> {
         let at = self.pending.iter().position(|p| p.id == id)?;
         Some(self.pending.remove(at))
     }
 }
 
-/// `proposals.json` next to the `member.toml` at `member_toml`, as
-/// `membership.json` is.
 pub fn path(member_toml: &Path) -> PathBuf {
     member_toml.with_file_name("proposals.json")
 }
 
-/// The file at `path`; missing is none pending.
 pub fn load(path: &Path) -> Result<Proposals> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).with_context(|| format!("invalid {}", path.display())),
@@ -181,8 +160,6 @@ pub fn load(path: &Path) -> Result<Proposals> {
     }
 }
 
-/// Read-modify-write of the file at `path` under its lock
-/// (`serve::locked_file`), saved only if `f` changed it.
 pub fn update<T>(path: &Path, f: impl FnOnce(&mut Proposals) -> T) -> Result<T> {
     let serialize = |p: &Proposals| Ok(serde_json::to_string_pretty(p).context("cannot serialize proposals.json")? + "\n");
     crate::serve::locked_file::update(path, load, serialize, f)
@@ -205,7 +182,6 @@ mod tests {
         key(n).public_key()
     }
 
-    /// `lap` (1) the authority, `box` (2) the control plane, `pi` (3).
     fn three() -> Membership {
         fleet("lap", &key(1), "box", &[("box", pk(2)), ("pi", pk(3))]).log.membership().unwrap().clone()
     }
@@ -223,15 +199,12 @@ mod tests {
         assert!(check(&m, "pi", &revoke("zed")).unwrap_err().contains("not a member"));
         let by_pi = Introduction::sign(&m.genesis, "new", pk(5), "pi", &key(3));
         assert_eq!(check(&m, "pi", &Change::Add { introduction: by_pi }), Ok(Op::Add { name: "new".into(), key: pk(5) }));
-        // An introducer that isn't a member (a capped one), a name taken.
         let by_new = Introduction::sign(&m.genesis, "other", pk(6), "new", &key(5));
         assert!(check(&m, "pi", &Change::Add { introduction: by_new }).unwrap_err().contains("not a member of the log"));
         let taken = Introduction::sign(&m.genesis, "pi", pk(6), "box", &key(2));
         assert!(check(&m, "box", &Change::Add { introduction: taken }).unwrap_err().contains("already a member"));
     }
 
-    /// `name`'s key from `old` (seed) to `new` (seed), countersigned by
-    /// `signer` (seed).
     fn rotate(m: &Membership, name: &str, old: u8, new: u8, signer: u8) -> Change {
         let by_old = countersign_rotate(&m.genesis, name, &pk(new), &key(signer));
         Change::Rotate { name: name.into(), old: pk(old), new: pk(new), by_old }
@@ -244,27 +217,21 @@ mod tests {
         let ok = rotate(&m, "pi", 3, 9, 3);
         let Change::Rotate { by_old, .. } = &ok else { unreachable!() };
         assert_eq!(check(&m, "pi", &ok), Ok(Op::Rotate { name: "pi".into(), old: pk(3), new: pk(9), by_old: *by_old }));
-        // The authority rotates its own the same way.
         assert!(check(&m, "lap", &rotate(&m, "lap", 1, 9, 1)).is_ok());
-        // Someone else's key: refused, even countersigned.
         let e = check(&m, "box", &ok).unwrap_err();
         assert!(e.contains("rotates only its own key") && e.contains("`box` proposed a rotate of `pi`'s"), "{e}");
-        // A bad countersignature: by another key, or over another new key.
         assert!(check(&m, "pi", &rotate(&m, "pi", 3, 9, 2)).unwrap_err().contains("isn't countersigned"));
         let Change::Rotate { by_old: for_eight, .. } = rotate(&m, "pi", 3, 8, 3) else { unreachable!() };
         let swapped = Change::Rotate { name: "pi".into(), old: pk(3), new: pk(9), by_old: for_eight };
         assert!(check(&m, "pi", &swapped).unwrap_err().contains("isn't countersigned"));
-        // Not its current key; a new key another member has.
         assert!(check(&m, "pi", &rotate(&m, "pi", 4, 9, 4)).unwrap_err().contains("`pi`'s key is"));
         assert!(check(&m, "pi", &rotate(&m, "pi", 3, 2, 3)).unwrap_err().contains("already `box`'s key"));
-        // Already signed (a retry after the approval): says so.
         let mut log = s.log.clone();
         let Ok(op) = check(&m, "pi", &ok) else { unreachable!() };
         log.append(op, "lap", &key(1)).unwrap();
         let after = log.membership().unwrap();
         assert!(check(after, "pi", &rotate(&m, "pi", 3, 9, 3)).unwrap_err().contains("already: the rotate is signed"));
         assert!(check(after, "pi", &rotate(after, "pi", 3, 8, 3)).is_err(), "the old key is rotated away");
-        // In the queue, a rotate to the same key collapses; another key doesn't.
         let mut q = Proposals::default();
         assert_eq!(q.queue("pi", ok.clone(), 1), (1, true));
         assert_eq!(q.queue("pi", rotate(&m, "pi", 3, 9, 3), 2), (1, false));
@@ -283,11 +250,9 @@ mod tests {
         s.introduce(Introduction::sign(&g, "new", pk(5), "pi", &key(3))).unwrap();
         let m = s.log.membership().unwrap();
         let control_plane = |name: &str| Change::ControlPlane { name: name.into() };
-        // Any member proposes it; the authority can be the control plane too.
         assert_eq!(check(m, "pi", &control_plane("pi")), Ok(Op::ControlPlane { name: "pi".into() }));
         assert_eq!(check(m, "box", &control_plane("lap")), Ok(Op::ControlPlane { name: "lap".into() }));
         assert_eq!(check(m, "pi", &control_plane("box")), Err("`box` is the control plane already".into()));
-        // Introduced (capped) or unknown: not in the log.
         for name in ["new", "zed"] {
             assert!(check(m, "pi", &control_plane(name)).unwrap_err().contains("is not a member of the fleet's membership log"), "{name}");
         }
@@ -310,7 +275,6 @@ mod tests {
         assert_eq!(q.queue("box", revoke("pi"), 11), (1, false), "the same change: its id");
         let intro = Introduction::sign(&m.genesis, "new", pk(5), "pi", &key(3));
         assert_eq!(q.queue("pi", Change::Add { introduction: intro.clone() }, 12), (2, true));
-        // The same name and key, introduced by another: the same add.
         let again = Introduction::sign(&m.genesis, "new", pk(5), "box", &key(2));
         assert_eq!(q.queue("box", Change::Add { introduction: again }, 13), (2, false));
         assert_eq!(q.pending.iter().map(|p| (p.id, p.from.as_str(), p.at)).collect::<Vec<_>>(), [(1, "pi", 10), (2, "pi", 12)]);

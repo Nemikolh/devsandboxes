@@ -25,89 +25,57 @@ use sha2::{Digest, Sha256};
 use super::claim::Claim;
 use super::review::View;
 
-/// Every credential by name.
 pub type Home = BTreeMap<String, Entry>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
-    /// The claim kind it serves (`sentry`): what a config's `access.<kind>`
-    /// and a feature's claim name.
     pub kind: String,
     #[serde(default)]
     pub source: Source,
-    /// The profiles whose instances may use it; unset: every profile, as a
-    /// sandbox's unset `profiles` allows every declared one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profiles: Option<Vec<String>>,
-    /// The scopes it grants at most; unset: every scope of the claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<Vec<String>>,
-    // Read from credential-broker step 4 (`approvers`), 5 (`members`) and 7
-    // (`delegate`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approvers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegate: Vec<String>,
-    /// The token kinds it offers (`credentials::tokens::pick`); unset:
-    /// `["user"]`.
     #[serde(default, rename = "as", skip_serializing_if = "Vec::is_empty")]
     pub as_: Vec<String>,
-    /// Its secret may be one of the claim's `tokens.broad`, reaching every
-    /// repo the account can (`login --broad`). Set when `login` creates
-    /// it; changed only by editing the file, as the rest of the grant.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub broad: bool,
-    /// The orgs a claim with an `orgs` field may reach, by slug: the
-    /// account may be in more than a sandbox should touch. Set by
-    /// `login --org` or by hand, as the rest of the grant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orgs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved: Vec<Version>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<Version>,
-    /// Set by the broker ([`mark_broken`]), cleared by a login or a
-    /// successful refresh. Refuses no call: it's for `access ls` (and, at
-    /// credential-broker step 4, the approvers' notice).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<Broken>,
-    /// RFC 3339, UTC: a pasted secret's expiry as the upstream reported it
-    /// to the broker (the claim's `tokens.expiry` header); cleared by a
-    /// login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
-    /// Asked scopes that go through without asking: *always* answers,
-    /// and hand-written ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
 }
 
-/// An asked scope allowed for every call it matches: its `scope`, and each
-/// field set equal to the call's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub scope: String,
-    /// `owner/name`, any case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
-    /// The instance's sandbox name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
-    /// The instance's profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    /// The request whose *always* answer wrote it, for `access revoke`;
-    /// hand-written rules have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 }
 
 impl Rule {
-    /// `repo`: the lowercase one a fenced claim's call names.
     pub fn matches(&self, scope: &str, repo: Option<&str>, sandbox: &str, profile: Option<&str>) -> bool {
         self.scope == scope
             && self.repo.as_deref().is_none_or(|r| repo.is_some_and(|c| r.eq_ignore_ascii_case(c)))
@@ -116,14 +84,10 @@ impl Rule {
     }
 }
 
-/// Why the broker stopped trusting the secret: a refused refresh, an
-/// unreadable store, or a 401 on the claim's `check` route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Broken {
-    /// RFC 3339, UTC: when it was first marked.
     pub at: String,
-    /// One line.
     pub reason: String,
 }
 
@@ -148,18 +112,14 @@ impl Entry {
         }
     }
 
-    /// The rule allowing `scope` for this call, if any.
     pub fn rule_for(&self, scope: &str, repo: Option<&str>, sandbox: &str, profile: Option<&str>) -> Option<&Rule> {
         self.rules.iter().find(|r| r.matches(scope, repo, sandbox, profile))
     }
 
-    /// [`Entry::expires_at`] in unix seconds; checked at load.
     pub fn expires(&self) -> Option<u64> {
         self.expires_at.as_deref().and_then(crate::broker::lfs::parse_rfc3339)
     }
 
-    /// The approved claim of `version`, canonical: what the broker enforces
-    /// for an instance that ran with it.
     pub fn approved_claim(&self, version: &str) -> Option<&str> {
         self.approved.iter().find(|v| v.version == version).map(|v| v.claim.as_str())
     }
@@ -168,7 +128,6 @@ impl Entry {
         self.approved.last()
     }
 
-    /// Drops it from `pending` too. Whether it was new.
     pub fn approve(&mut self, version: Version) -> bool {
         self.pending.retain(|p| p.version != version.version);
         if self.approved_claim(&version.version).is_some() {
@@ -209,11 +168,9 @@ impl Entry {
     }
 }
 
-/// Where the secret is. Only the file store so far.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Source {
-    /// `credentials::store`.
     #[default]
     File,
 }
@@ -241,7 +198,6 @@ impl From<Source> for String {
     }
 }
 
-/// A claim version: its hash and the canonical pinned claim it hashes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Version {
@@ -254,12 +210,10 @@ impl Version {
         Version { version: claim.version(), claim: claim.canonical() }
     }
 
-    /// From canonical JSON a host sent, re-hashed here.
     pub fn from_canonical(claim: &str) -> Version {
         Version { version: hash(claim), claim: claim.to_string() }
     }
 
-    /// Enough of the hash to tell versions apart on screen.
     pub fn short(&self) -> &str {
         &self.version[..self.version.len().min(12)]
     }
@@ -280,13 +234,10 @@ impl Version {
     }
 }
 
-/// [`Claim::version`]'s hash.
 fn hash(canonical: &str) -> String {
     hex::encode(&Sha256::digest(canonical.as_bytes())[..])
 }
 
-/// Records `claim` (canonical) as pending for the credential `name`, unless
-/// already approved or pending. Whether it was new.
 pub fn record_pending(home: &mut Home, name: &str, claim: &str) -> Result<bool> {
     let entry = home.get_mut(name).with_context(|| format!("no credential `{name}`"))?;
     let version = Version::from_canonical(claim);
@@ -298,11 +249,6 @@ pub fn record_pending(home: &mut Home, name: &str, claim: &str) -> Result<bool> 
     Ok(true)
 }
 
-/// The credential an instance in `profile` takes for claim kind `kind`: the
-/// one its config's `access.<kind>.credential` names (`named`), else the one
-/// of that kind granted to `profile` (an entry without `profiles` is granted
-/// to every profile, and to an instance without one). `Ok(None)`: none here.
-/// Resolved per use, never kept: profiles and configs change.
 pub fn resolve<'a>(
     home: &'a Home,
     kind: &str,
@@ -336,7 +282,6 @@ pub fn resolve<'a>(
     }
 }
 
-/// `<data>/credentials.toml`.
 pub fn path(data: &Path) -> PathBuf {
     data.join(crate::daemon_config::CREDENTIALS)
 }
@@ -353,7 +298,6 @@ pub fn serialize(home: &Home) -> Result<String> {
     toml::to_string_pretty(home).context("cannot serialize credentials")
 }
 
-/// A missing file is no credentials.
 pub fn load(path: &Path) -> Result<Home> {
     match std::fs::read_to_string(path) {
         Ok(text) => parse(&text).with_context(|| format!("invalid {}", path.display())),
@@ -362,8 +306,6 @@ pub fn load(path: &Path) -> Result<Home> {
     }
 }
 
-/// Read-modify-write under the lock, saved only when `f` changed it; `f`'s
-/// error leaves the file alone.
 pub fn update<T>(path: &Path, f: impl FnOnce(&mut Home) -> Result<T>) -> Result<T> {
     crate::serve::locked_file::update(path, load, serialize, |home| {
         let before = home.clone();
@@ -375,8 +317,6 @@ pub fn update<T>(path: &Path, f: impl FnOnce(&mut Home) -> Result<T>) -> Result<
     })?
 }
 
-/// Marks `name` broken unless it already is (the first reason stays until a
-/// login). No such credential: nothing.
 pub fn mark_broken(path: &Path, name: &str, broken: Broken) -> Result<()> {
     update(path, |h| {
         if let Some(e) = h.get_mut(name)
@@ -388,7 +328,6 @@ pub fn mark_broken(path: &Path, name: &str, broken: Broken) -> Result<()> {
     })
 }
 
-/// Records `name`'s expiry (unix seconds). No such credential: nothing.
 pub fn set_expires_at(path: &Path, name: &str, at: u64) -> Result<()> {
     update(path, |h| {
         if let Some(e) = h.get_mut(name) {
@@ -412,18 +351,14 @@ pub(crate) mod tests {
     use super::*;
     use crate::credentials::claim;
 
-    /// The intercept claim of `tests/fixtures/features/sentry`.
     pub(crate) fn sentry() -> Claim {
         fixture("sentry", "sentry")
     }
 
-    /// The base-url claim of `tests/fixtures/features/sentry-cli`: listeners
-    /// and rewrites, which no shipped claim uses.
     pub(crate) fn sentry_cli() -> Claim {
         fixture("sentry-cli", "sentry")
     }
 
-    /// The repo-fenced intercept claim of `tests/fixtures/features/github`.
     pub(crate) fn github() -> Claim {
         fixture("github", "github")
     }

@@ -10,7 +10,20 @@
 //! [`plan_for`] decides it (and whether docker gets devsandbox's seccomp
 //! profile, [`wants_seccomp`]), [`create_args`] turns it into `run` args, and
 //! [`apply_argv`] / [`apply`] run `devsbd identity apply` in the new
-//! container.
+//! container. `plan_for` never fails: a failed probe plans an unknown mode
+//! (taken literally, nothing relabeled) and `identity = "host"` falls back to
+//! `"image"` when nothing could remap (no helper in this build, or no host ids
+//! where the plan needs them, i.e. rootful).
+//!
+//! Apple `container` is VM-backed, so there is nothing to probe. The docker
+//! socket's group is added only on rootful plans: under a user namespace or a
+//! VM's share the host gid means nothing inside. SELinux relabeling is `z` on
+//! `-v` binds and `relabel=shared` on podman's `--mount` binds; docker's
+//! `--mount` has no relabel option, so its binds are named in a warning. The
+//! canary dir sits next to `state.toml`, under `$HOME`, which the VM file
+//! shares (colima, lima) cover by default and the system temp dir may not;
+//! any uid can write it, as the canary's writers are uid 0 and 1000, mapped
+//! who knows where.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,14 +37,6 @@ use crate::state::State;
 
 use super::IDENTITY_LABEL;
 
-/// The plan for a container from `image`, said once on stderr: its summary,
-/// then its warnings and any fallback. Never fails: whatever goes wrong
-/// (probe, no helper) falls back to `identity = "image"` ([`decide_plan`]).
-/// `accounts` come from the image's facts (`facts::accounts`: its `USER`
-/// and the adopted account's real ids).
-/// Also the seccomp profile's path when [`wants_seccomp`] (`plan.seccomp`
-/// says it's there); a profile that can't be written is a warning and no
-/// profile.
 pub(crate) fn plan_for(
     image: &str,
     accounts: Accounts,
@@ -57,20 +62,10 @@ pub(crate) fn plan_for(
     (plan, seccomp)
 }
 
-/// Whether to create with devsandbox's seccomp profile: on docker only
-/// (podman's default already allows user namespaces; Apple's `container`
-/// runs a VM), when the sandbox's `userns` is on and it isn't `--privileged`
-/// (which drops seccomp anyway).
 fn wants_seccomp(runtime: &str, userns: bool, privileged: bool) -> bool {
     runtime == "docker" && userns && !privileged
 }
 
-/// [`identity::plan`] with `run`'s fallbacks, plus the lines to print after
-/// the summary (`warning: …` / `note: …`). A failed probe plans an unknown
-/// mode (taken literally, nothing relabeled). `identity = "host"` falls back
-/// to `"image"` when nothing could remap: no helper in this build, or no
-/// host ids where the plan needs them (rootful). Other modes don't read the
-/// host ids, so a placeholder stands in for them there.
 fn decide_plan(
     identity: Identity,
     probe: Result<Probe>,
@@ -111,12 +106,6 @@ fn decide_plan(
     (plan, lines)
 }
 
-/// The plan's part of `run`'s args: the [`IDENTITY_LABEL`] label, `--user`,
-/// `--userns`, `--security-opt seccomp=` with `seccomp` (`plan_for`'s
-/// profile path, there when `plan.seccomp`), then `volumes` as `-v` and
-/// `mounts` as `--mount`, relabeled when SELinux asks for it (`plan.relabel`): `-v` binds get `z`; a `--mount`
-/// bind gets `relabel=shared` on podman, while docker's `--mount` has no
-/// relabel option, so its binds are named in the returned warning instead.
 pub(crate) fn create_args(
     plan: &Plan,
     podman: bool,
@@ -161,7 +150,6 @@ pub(crate) fn create_args(
     (args, warning)
 }
 
-/// A `-v src:dst[:opts]` with the shared SELinux label (`z`) added.
 fn relabel_volume(volume: &str) -> String {
     if volume.matches(':').count() >= 2 {
         format!("{volume},z")
@@ -170,13 +158,8 @@ fn relabel_volume(volume: &str) -> String {
     }
 }
 
-/// The docker socket paths a bind may hand the container.
 const DOCKER_SOCKETS: [&str; 2] = ["/var/run/docker.sock", "/run/docker.sock"];
 
-/// The host path of the docker socket among `mounts` (`--mount` values): a
-/// bind whose source is a usual socket path or `DOCKER_HOST`'s unix path
-/// (`docker_host`). Only on rootful plans: under a user namespace or a VM's
-/// share the host gid means nothing inside, so there's no group to add.
 fn docker_socket_source(mode: Mode, mounts: &[String], docker_host: Option<&str>) -> Option<String> {
     if mode != Mode::Rootful {
         return None;
@@ -189,9 +172,6 @@ fn docker_socket_source(mode: Mode, mounts: &[String], docker_host: Option<&str>
     })
 }
 
-/// The targets of the named volumes among `mounts` (`--mount` values),
-/// feature mounts included: `devsbd identity apply --volume` hands the empty
-/// root-owned ones to the account.
 pub(super) fn volume_targets(mounts: &[String]) -> Vec<String> {
     mounts
         .iter()
@@ -201,8 +181,6 @@ pub(super) fn volume_targets(mounts: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The docker socket's gid on the host, when `mounts` binds it
-/// ([`docker_socket_source`]); `None` too when it can't be read.
 pub(super) fn socket_gid(mode: Mode, mounts: &[String]) -> Option<u32> {
     let docker_host = std::env::var("DOCKER_HOST").ok();
     let source = docker_socket_source(mode, mounts, docker_host.as_deref())?;
@@ -218,11 +196,6 @@ pub(super) fn socket_gid(mode: Mode, mounts: &[String]) -> Option<u32> {
     }
 }
 
-/// The root exec of `devsbd identity apply` that fits the adopted account to
-/// `plan` in `container`; `None` when there's nothing to fit (`identity =
-/// "image"`, or no account to adopt). The mode flag: `--remap` to the host
-/// ids (rootful), `--expect` keep-id's ids (`Plan::keep_id`), `--root-home`
-/// (rootless docker), none (VM-backed: only the home, socket and volumes).
 pub(super) fn apply_argv(container: &str, plan: &Plan, socket_gid: Option<u32>, volumes: &[String]) -> Option<Vec<String>> {
     let account = plan.account.as_deref().filter(|_| plan.identity == Identity::Host)?;
     let mut args: Vec<String> =
@@ -243,8 +216,6 @@ pub(super) fn apply_argv(container: &str, plan: &Plan, socket_gid: Option<u32>, 
     Some(args)
 }
 
-/// Run [`apply_argv`]'s exec; the account's home on success, its warnings
-/// passed through to stderr.
 pub(super) fn apply(argv: &[String]) -> Result<String> {
     let out = Command::new(backend().bin())
         .args(argv)
@@ -262,11 +233,6 @@ pub(super) fn apply(argv: &[String]) -> Result<String> {
 
 const APPLY_PREFIX: &str = "devsbd: identity: ";
 
-/// `devsbd identity apply`'s outcome (contract in
-/// docs/architecture/helper/in-container.md): the home from its one stdout
-/// line `home=<path>`, and its stderr lines as `run` prints them
-/// (`devsbd: identity: warning: x` → `warning: identity: x`). A failure is
-/// an error carrying the helper's why.
 fn apply_outcome(success: bool, stdout: &str, stderr: &str) -> Result<(String, Vec<String>)> {
     let lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
     if !success {
@@ -286,14 +252,8 @@ fn apply_outcome(success: bool, stdout: &str, stderr: &str) -> Result<(String, V
     }
 }
 
-/// The probe for the current runtime context. `image` is the sandbox's
-/// (already built or pulled) image, which the canary runs from; `reprobe`
-/// skips the cache and runs the canary even when the metadata is clear. An
-/// image without `/bin/sh` fails the canary: the error is the caller's to
-/// handle.
 pub(crate) fn probe(image: &str, reprobe: bool) -> Result<Probe> {
     let b = backend();
-    // Apple `container`: every container is its own VM; nothing to run.
     if b.name() == "container" {
         return Ok(Probe { mode: Mode::VmBacked, selinux: false });
     }
@@ -327,10 +287,6 @@ pub(crate) fn probe(image: &str, reprobe: bool) -> Result<Probe> {
     Ok(probe)
 }
 
-/// The probe's decision, I/O injected: the cached probe unless `reprobe`,
-/// else the metadata, else (ambiguous metadata, or `reprobe`) the canary,
-/// told whether to relabel its bind. SELinux always comes from the metadata.
-/// The `bool` is whether the result is new (to be cached).
 fn decide(
     cached: Option<Probe>,
     reprobe: bool,
@@ -349,10 +305,6 @@ fn decide(
     Ok((Probe { mode, selinux: fast.selinux }, true))
 }
 
-/// Run `f` over a fresh, empty `dir` any uid can write (the canary's
-/// writers are uid 0 and 1000, mapped who knows where), removed after. It
-/// sits next to `state.toml`, under `$HOME`: the dir VM file shares (colima,
-/// lima) cover by default, which the system temp dir may not be.
 fn with_canary_dir<T>(dir: &Path, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
@@ -363,14 +315,12 @@ fn with_canary_dir<T>(dir: &Path, f: impl FnOnce(&Path) -> Result<T>) -> Result<
             .with_context(|| format!("cannot open up {}", dir.display()))?;
     }
     let out = f(dir);
-    // The dir is ours, so its foreign-owned files unlink fine.
     let _ = std::fs::remove_dir_all(dir);
     out
 }
 
 #[cfg(unix)]
 fn host_ids() -> Result<Ids> {
-    // SAFETY: getuid/getgid have no preconditions and can't fail.
     Ok(Ids { uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() } })
 }
 
@@ -379,8 +329,6 @@ fn host_ids() -> Result<Ids> {
     anyhow::bail!("the identity canary needs a unix host")
 }
 
-/// The docker CLI's `currentContext` (`$DOCKER_CONFIG/config.json`, else
-/// `~/.docker/config.json`), as the CLI itself resolves it.
 fn docker_current_context() -> Option<String> {
     let dir = std::env::var_os("DOCKER_CONFIG")
         .map(std::path::PathBuf::from)
@@ -463,7 +411,6 @@ mod tests {
         let (p, lines) = decide_plan(Identity::Host, probe_of(Mode::Rootful), true, vscode(), Ok(HOST));
         assert_eq!((p.identity, p.remap.map(|r| (r.uid, r.gid))), (Identity::Host, Some((501, 20))));
         assert!(lines.is_empty(), "{lines:?}");
-        // Non-rootful plans don't read the host ids.
         let (p, lines) = decide_plan(Identity::Host, probe_of(Mode::VmBacked), true, vscode(), Err(anyhow::anyhow!("x")));
         assert_eq!((p.identity, p.exec_user.as_deref()), (Identity::Host, Some("vscode")));
         assert!(lines.is_empty(), "{lines:?}");
@@ -471,16 +418,13 @@ mod tests {
 
     #[test]
     fn decide_plan_falls_back_to_image() {
-        // No helper: nothing can remap.
         let (p, lines) = decide_plan(Identity::Host, probe_of(Mode::Rootful), false, vscode(), Ok(HOST));
         assert_eq!((p.identity, p.mode, p.remap), (Identity::Image, Mode::Rootful, None));
         assert!(lines.len() == 1 && lines[0].starts_with("note: this build has no devsbd helper"), "{lines:?}");
-        // Probe failure: unknown mode, said why.
         let (p, lines) = decide_plan(Identity::Host, Err(anyhow::anyhow!("no sh")), true, vscode(), Ok(HOST));
         assert_eq!((p.identity, p.mode), (Identity::Image, Mode::Unknown));
         assert_eq!(p.exec_user.as_deref(), Some("vscode"));
         assert_eq!(lines, ["warning: identity probe failed: no sh; running as identity = \"image\""]);
-        // Rootful without host ids.
         let (p, lines) = decide_plan(Identity::Host, probe_of(Mode::Rootful), true, vscode(), Err(anyhow::anyhow!("x")));
         assert_eq!(p.identity, Identity::Image);
         assert!(lines[0].starts_with("warning: cannot read the host's ids"), "{lines:?}");
@@ -491,7 +435,6 @@ mod tests {
         let (p, lines) = decide_plan(Identity::Image, Err(anyhow::anyhow!("down")), false, vscode(), Ok(HOST));
         assert_eq!((p.identity, p.mode), (Identity::Image, Mode::Unknown));
         assert_eq!(lines, ["warning: identity probe failed: down; binds are not relabeled"]);
-        // The plan's own warnings come first, as `warning:` lines.
         let (_, lines) = decide_plan(Identity::Host, probe_of(Mode::Rootful), true, Accounts::default(), Ok(HOST));
         assert_eq!(lines, [format!("warning: {}", identity::NO_ACCOUNT_WARNING)]);
     }
@@ -513,7 +456,6 @@ mod tests {
         let p = host_plan(Mode::VmBacked, false);
         let (args, _) = create_args(&p, false, None, &[], &[]);
         assert_eq!(args, ["--label".to_string(), label(&p)]);
-        // Image identity: `containerUser` as is.
         let accounts = Accounts { container_user: Some("app"), ..Default::default() };
         let p = identity::plan(Probe { mode: Mode::Rootful, selinux: false }, Identity::Image, accounts, HOST);
         let (args, _) = create_args(&p, false, None, &[], &[]);
@@ -526,7 +468,6 @@ mod tests {
         let p = Plan { seccomp: true, ..host_plan(Mode::Rootful, false) };
         let (args, _) = create_args(&p, false, Some(profile), &["/s:/w".into()], &[]);
         assert_eq!(args[2..], ["--user", "root", "--security-opt", "seccomp=/data/devsandbox/seccomp-0123.json", "-v", "/s:/w"]);
-        // The flag follows the plan: no path, or a plan without it, adds nothing.
         let (args, _) = create_args(&p, false, None, &[], &[]);
         assert_eq!(args[2..], ["--user", "root"]);
         let (args, _) = create_args(&host_plan(Mode::Rootful, false), false, Some(profile), &[], &[]);
@@ -551,7 +492,6 @@ mod tests {
             "source=/d,target=/d,type=bind,readonly".to_string(),
         ];
         let tail = |args: Vec<String>| args[4..].to_vec();
-        // Podman: every bind relabeled, volumes left alone.
         let (args, warning) = create_args(&host_plan(Mode::Rootful, true), true, None, &volumes, &mounts);
         assert_eq!(
             tail(args),
@@ -563,14 +503,12 @@ mod tests {
             ]
         );
         assert_eq!(warning, None);
-        // Docker: `-v` relabeled, `--mount` binds named in one warning.
         let (args, warning) = create_args(&host_plan(Mode::Rootful, true), false, None, &volumes, &mounts);
         let args = tail(args);
         assert_eq!(args[1], "/src:/workspaces/x:z");
         assert_eq!(args[4..], mounts.iter().flat_map(|m| ["--mount".to_string(), m.clone()]).collect::<Vec<_>>()[..]);
         let warning = warning.unwrap();
         assert!(warning.contains("/var/cache/devsandbox/cargo, /d") && !warning.contains("/v,"), "{warning}");
-        // No SELinux: untouched.
         let (args, warning) = create_args(&host_plan(Mode::Rootful, false), true, None, &volumes, &mounts);
         assert_eq!(args[5], "/src:/workspaces/x");
         assert_eq!(args[9], mounts[0]);
@@ -584,7 +522,6 @@ mod tests {
         assert_eq!(argv(&host_plan(Mode::Rootful, false), None, &[])[8..], ["--remap", "501:20"]);
         assert_eq!(argv(&host_plan(Mode::Rootful, false), None, &[])[..8], base);
         assert_eq!(argv(&host_plan(Mode::RootlessPodman, false), None, &[])[8..], ["--expect", "1000:1000"]);
-        // The image's real ids, when its passwd had them.
         let real = Accounts { ids: Some(Ids { uid: 1001, gid: 1002 }), ..vscode() };
         let keep_id = identity::plan(Probe { mode: Mode::RootlessPodman, selinux: false }, Identity::Host, real, HOST);
         assert_eq!(argv(&keep_id, None, &[])[8..], ["--expect", "1001:1002"]);
@@ -595,7 +532,6 @@ mod tests {
             argv(&host_plan(Mode::Rootful, false), Some(998), &vols)[10..],
             ["--socket-gid", "998", "--volume", "/v", "--volume", "/w"]
         );
-        // Nothing to fit: image identity, or no account.
         let image = identity::plan(Probe { mode: Mode::Rootful, selinux: false }, Identity::Image, vscode(), HOST);
         assert_eq!(apply_argv("c", &image, None, &[]), None);
         let root = identity::plan(Probe { mode: Mode::Rootful, selinux: false }, Identity::Host, Accounts::default(), HOST);
@@ -619,7 +555,6 @@ mod tests {
             docker_socket_source(Mode::Rootful, &custom, Some("unix:///srv/d.sock")).as_deref(),
             Some("/srv/d.sock")
         );
-        // A volume named like the socket isn't it.
         let vol = ["type=volume,source=/run/docker.sock,target=/x".to_string()];
         assert_eq!(docker_socket_source(Mode::Rootful, &vol, None), None);
         assert_eq!(volume_targets(&mounts), ["/var/lib/docker", "/home/vscode/.cache"]);

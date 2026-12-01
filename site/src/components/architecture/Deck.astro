@@ -13,7 +13,6 @@ import './drill.css';
 
 interface Props {
   slides: Card[];
-  /** Accessible name of the deck. */
   label: string;
 }
 
@@ -90,7 +89,6 @@ const n = slides.length;
       if (hash && id) history.replaceState(null, '', `#${id}`);
     };
 
-    // A hash anywhere inside a slide (the card's id, or a deeper anchor) opens it.
     const fromHash = () => {
       const id = decodeURIComponent(location.hash.slice(1));
       const slide = id ? document.getElementById(id)?.closest<HTMLElement>('.arc-deck-slide') : null;
@@ -102,8 +100,6 @@ const n = slides.length;
     next.addEventListener('click', () => show(current + 1, true));
     for (const [i, d] of dots.entries()) d.addEventListener('click', () => show(i, true));
 
-    // Arrow keys only on the deck itself or its bar: inside a slide they
-    // still scroll code and move the caret.
     root.tabIndex = 0;
     root.addEventListener('keydown', (e) => {
       if (e.target !== root && !bar.contains(e.target as Node)) return;

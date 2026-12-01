@@ -2,6 +2,11 @@
 //! (a name and the in-container socket a client reaches through the
 //! daemon), recorded per instance at `run`
 //! (docs/architecture/instances/images-and-features.md).
+//!
+//! devsandbox writes [`Caller::line`] before any of the client's bytes, so
+//! the endpoint's server can trust who the stream is for. Names are
+//! `[a-z0-9][a-z0-9-]*`, at most 63 bytes; sockets are absolute without
+//! `..`. Two features declaring one name is an error naming both.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -9,11 +14,9 @@ use serde_json::Value;
 
 const MAX_NAME: usize = 63;
 
-/// One declared endpoint, validated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub name: String,
-    /// The in-container socket: absolute, without `..`.
     pub socket: String,
 }
 
@@ -23,18 +26,14 @@ struct RawEndpoint {
     socket: String,
 }
 
-/// Who an endpoint stream is for. devsandbox writes its [`Caller::line`]
-/// before any of the client's bytes, so the endpoint's server can trust it.
-#[cfg_attr(not(unix), allow(dead_code))] // only the daemon (unix) opens endpoints
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the daemon (unix) opens endpoints"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
-    /// The user: a local client of their own daemon.
     User,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the unix daemon writes the caller line"))]
 impl Caller {
-    /// The stream's first line, `{"caller":"user"}\n`.
     pub fn line(self) -> String {
         let caller = match self {
             Caller::User => "user",
@@ -43,7 +42,6 @@ impl Caller {
     }
 }
 
-/// `[a-z0-9][a-z0-9-]*`, at most 63 bytes.
 pub fn check_name(name: &str) -> Result<()> {
     let lower_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     let ok = name.len() <= MAX_NAME
@@ -65,8 +63,6 @@ fn check_socket(socket: &str) -> Result<()> {
     Ok(())
 }
 
-/// The feature's `customizations.devsandbox.endpoints`, in name order.
-/// `feature` names it in errors.
 pub fn from_customizations(feature: &str, customizations: Option<&Value>) -> Result<Vec<Endpoint>> {
     let endpoints = match customizations.and_then(|c| c.pointer("/devsandbox/endpoints")) {
         None | Some(Value::Null) => return Ok(Vec::new()),
@@ -92,9 +88,6 @@ fn parse(name: &str, value: &Value) -> Result<Endpoint> {
     Ok(Endpoint { name: name.to_string(), socket: raw.socket })
 }
 
-/// An instance's endpoints from its enabled features' (`(feature ref,
-/// endpoints)` in config order): one name declared by two features fails,
-/// naming both.
 pub fn collect<'a>(features: impl IntoIterator<Item = (&'a str, &'a [Endpoint])>) -> Result<Vec<Endpoint>> {
     let mut seen: Vec<(&str, &Endpoint)> = Vec::new();
     for (feature, endpoints) in features {

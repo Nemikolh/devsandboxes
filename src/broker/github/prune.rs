@@ -25,13 +25,9 @@ const TYPENAME: &str = "dsbx__t";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pruned {
     pub body: Vec<u8>,
-    /// The objects replaced by `null`, not counting what they held.
     pub pruned: usize,
 }
 
-/// `body` pruned against the fence's pinned repository ids;
-/// `introspection` the `Query` response names left unmarked. `Err` when it
-/// isn't a JSON object.
 pub fn prune(body: &[u8], fence_ids: &BTreeSet<u64>, introspection: &BTreeSet<String>) -> Result<Pruned, String> {
     let mut v: Value = serde_json::from_slice(body).map_err(|e| format!("a GraphQL response that isn't JSON: {e}"))?;
     let Value::Object(top) = &mut v else {
@@ -94,8 +90,6 @@ impl Prune<'_> {
         }
     }
 
-    /// `v`, a hop of `owned`'s owner key with `rest` of its path still to
-    /// follow: its last hop decided as any object is.
     fn owner_kept(&self, owned: &str, v: &Value, rest: &[&str]) -> bool {
         let Value::Object(o) = v else { return false };
         match rest.split_first() {
@@ -105,8 +99,6 @@ impl Prune<'_> {
     }
 }
 
-/// An object with `dsbx__t`, or a list holding one: never an introspection
-/// answer.
 fn marked(v: &Value) -> bool {
     match v {
         Value::Object(o) => o.contains_key(TYPENAME),
@@ -115,8 +107,6 @@ fn marked(v: &Value) -> bool {
     }
 }
 
-/// `ty` and the interfaces it implements: the types an owner key of an
-/// object of `ty` can be written for.
 fn owner_types(ty: &str) -> Vec<&str> {
     static IMPLEMENTS: OnceLock<BTreeMap<&'static str, Vec<&'static str>>> = OnceLock::new();
     let map = IMPLEMENTS.get_or_init(|| {

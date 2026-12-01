@@ -10,12 +10,6 @@ use crate::worker_policy::Refusal;
 
 const OPTIONAL_HINT: &str = "set `hostRequirements.gpu = \"optional\"` to run without one";
 
-/// The `run` flags for a sandbox's GPU `need` (or service `service`'s,
-/// named in the messages), plus the warnings to print; an error when a
-/// required GPU can't be had. `support` is the runtime's answer
-/// (`Backend::gpu_support`), asked only when a GPU is wanted and the
-/// worker policy (`allowed`: none applies, or it has `gpus = true`) lends
-/// one. Optional: no GPU is a warning, the container runs without.
 pub(crate) fn gpu_decision(
     need: Option<GpuNeed>,
     support: impl FnOnce() -> Result<GpuSupport>,

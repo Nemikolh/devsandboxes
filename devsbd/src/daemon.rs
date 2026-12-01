@@ -22,7 +22,56 @@
 //! One daemon per container, per build: the pidfile records the owner's build
 //! hash, and a daemon of a different build (the host rewrote the binary, e.g.
 //! `start` on a running container after a CLI upgrade) makes the running one
-//! exit and takes over.
+//! exit and takes over (`docs/architecture/helper/decisions.md`, *One helper
+//! daemon per container* and *Daemon routes by the host's caps*).
+//!
+//! The pidfile lock is held for the daemon's lifetime (the kernel drops it
+//! with the process, so a stale pidfile never blocks); a holder with no hash
+//! yet is mid-startup, and only a daemon proven to be another build is asked
+//! to `Quit`, never one of ours racing us. The agent socket path is the one
+//! the bind-mount design uses, so `SSH_AUTH_SOCK` is identical in both modes;
+//! it fails to bind when the host agent is mounted there, and the control
+//! socket still serves with no agent streams. The API socket (mode 0666, like
+//! the agent socket) takes a first byte selecting `API_POKE` ("the outbox has
+//! new records": wakes the flusher, no reply) or `API_CONTROL` (the encoded
+//! `control::Request`, then the client shuts its write side, and the daemon
+//! answers one `control::Response`). Each API client has a thread so a silent
+//! one can't stall the others, and a control request can take its time
+//! without holding up pokes or the flusher. A request held open by the host
+//! (`events-follow`, `access-wait`) is relayed as a stream with no reply
+//! timeout or size cap: the host's pings keep it alive and
+//! `control::FOLLOW_SILENCE` without a byte ends it. A request that doesn't
+//! decode takes the one-reply path and the host answers its `Usage`. A
+//! control request with no capable bridge is `NoHost` at once, with no hold
+//! (the script retries); a host that doesn't reply within the timeout, or a
+//! bridge that dies (the mux closes every stream, so the reply ends short),
+//! is `Failed`. `CONTROL_REPLY_TIMEOUT` is generous because an `ensure` may
+//! build an image and create a worktree before it answers.
+//!
+//! Stream ids the daemon allocates start at 1: 0 is reserved for control
+//! frames and the high bit for host-allocated ids, so they wrap within
+//! 1..2^31 (see the host's `Open` policy in `mux.rs`), shared by agent,
+//! broker and notify streams. The flusher sends queued records oldest first,
+//! each on its own `Open(NOTIFY)` stream to the newest notify-capable bridge
+//! (chosen per record, as the last one's may be gone), deleting a file only
+//! once its host replied `ok`. It stops at the first failure so order is kept
+//! for the next trigger or retry; a file with bad content is moved aside so it
+//! can't block the queue; a file gone since `pending` listed it is routine
+//! (`devsbd thread put` coalesces its key's files), as is one gone before its
+//! delete; one delivered but undeletable stops the flush rather than being
+//! resent forever. The request goes out with `Mux::send`, not through the
+//! socket pair that carries the reply: a legacy stream turns local EOF into
+//! `Close`, which would drop the reply, while a peer `Eof` half-closes it
+//! (`mux.rs` module doc). The outbox dir is normally made by the installer;
+//! the daemon runs as root and repairs a missing one, best-effort.
+//!
+//! A forwarded dial resolves the name and tries each address, then the other
+//! loopback family when all were loopback (dev servers told `localhost` often
+//! bind only `::1`, as Node 17+ resolves it IPv6-first, while forwards dial
+//! `127.0.0.1`, or the reverse; a service alias gets no fallback). Its error
+//! is a short reason naming the requested address, not the fallback. A
+//! forwarded dial that hangs shouldn't tie up its thread forever, hence
+//! `DIAL_TIMEOUT` per address.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
@@ -43,85 +92,31 @@ use crate::proto::{self, caps, channel, Frame};
 pub const DIR: &str = "/run/devsandbox";
 pub const CTL: &str = "/run/devsandbox/devsbd.ctl";
 const PIDFILE: &str = "/run/devsandbox/devsbd.pid";
-/// Same path the bind-mount design uses, so `SSH_AUTH_SOCK` is identical in
-/// both modes (docs/architecture/helper/ssh-agent.md).
 const AGENT_SOCK: &str = "/run/devsandbox/ssh-agent.sock";
-/// Client socket for in-container tools (mode 0666, like the agent socket).
-/// Each connection's first byte selects the request: [`API_POKE`] or
-/// [`API_CONTROL`].
 pub const API_SOCK: &str = "/run/devsandbox/api.sock";
-/// "The outbox has new records": wakes the flusher. No reply.
 pub const API_POKE: u8 = b'n';
-/// A control request: the encoded `control::Request` follows, then the client
-/// shuts its write side; the daemon answers one encoded `control::Response`
-/// and closes. For `events-follow`, the host's held-open response streams
-/// through until either end closes.
 pub const API_CONTROL: u8 = b'c';
 
-/// The daemon's answer when no bridge's host serves `CONTROL`.
 const NO_HOST: &str = "no host connected; run any devsandbox command (or devsandbox serve install)";
 
-/// Chunks an `events-follow` relay queues for a client that reads slowly.
-/// Past that the follower is dropped (the client exits 75 and reconnects,
-/// getting everything unacked again) rather than letting the host's bytes
-/// back up into the mux, whose frame reader writes legacy streams inline
-/// and would stall every stream on the bridge.
 const FOLLOW_QUEUE: usize = 64;
 
-/// How long an API client may take to send its first byte.
 const API_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// How long a control client may take to send the rest of its request.
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a control request may wait for the host's reply. Generous: an
-/// `ensure` may build an image and create a worktree before it answers.
 const CONTROL_REPLY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Periodic outbox retry, for records a failed flush left behind (a host that
-/// never replied, a bridge that died mid-flush).
 const FLUSH_RETRY: Duration = Duration::from_secs(30);
 
-/// How long the flusher waits for the host's `ok` on one record before
-/// giving up on this flush.
 const NOTIFY_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long an agent or broker client that arrives with no bridge attached
-/// waits for one. The host starts a CLI `exec`'s bridge concurrently with the
-/// command (no handshake wait), so a command using the agent at once can beat
-/// it.
 const HOLD: Duration = Duration::from_secs(1);
 
-/// How long a taking-over daemon waits for the outdated one to exit.
 const TAKEOVER: Duration = Duration::from_secs(3);
 
-/// How long the daemon waits for a `Connect` target's TCP handshake, per
-/// resolved address. A forwarded dial that hangs shouldn't tie up its thread
-/// (one per `Connect`) forever.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The caps a bridge's host serves, as far as we know from what it has told
-/// us so far; `None` while that's still unknown. `bridge_caps` is the caps in
-/// the *bridge binary's* `Hello` to us; `host_caps` is its host's `Caps`
-/// frame, `None` until one arrives.
-///
-/// The daemon registers a bridge right after the bridge↔daemon handshake, but
-/// the host's `Caps` only comes after the bridge↔host handshake (a `docker
-/// exec` round trip later). So "no `Caps` yet" is ambiguous, and the bridge's
-/// own `Hello` caps settle it:
-/// - `bridge_caps == 0`: a pre-forwarding bridge, whose host never sends `Caps`
-///   → `SSH_AGENT` only (the old behavior: agent-capable, nothing newer).
-/// - `bridge_caps != 0`, no `Caps` yet: a current host whose `Caps` is in
-///   flight → unknown, *not* capable of anything yet. Counting it as
-///   agent-capable would route agent clients to a just-spawned `devsandbox
-///   port` bridge that refuses them, breaking ssh in the container whenever a
-///   forward (re)connects.
-/// - `Caps` received → exactly those.
-///
-/// Accepted gap: an older CLI exec'ing a newer helper sends no `Caps` behind a
-/// capable bridge, so that bridge is never used for agent routing (the daemon
-/// falls back to others). Mixed CLI builds already evict each other on
-/// takeover (docs/architecture/helper/protocol.md), so it's rare.
 fn known_host_caps(bridge_caps: u32, host_caps: Option<u32>) -> Option<u32> {
     match host_caps {
         Some(c) => Some(c),
@@ -130,21 +125,14 @@ fn known_host_caps(bridge_caps: u32, host_caps: Option<u32>) -> Option<u32> {
     }
 }
 
-/// Whether a bridge's host is known to serve `cap` streams (`known_host_caps`).
 fn capable(cap: u32, bridge_caps: u32, host_caps: Option<u32>) -> bool {
     known_host_caps(bridge_caps, host_caps).is_some_and(|c| c & cap != 0)
 }
 
-/// Index of the newest bridge capable of `cap` in a per-bridge list of
-/// `(bridge_caps, host_caps)` (oldest first), or `None` when none qualify.
-/// Pure so the routing rule is testable without a daemon.
 fn route_index(cap: u32, bridges: &[(u32, Option<u32>)]) -> Option<usize> {
     bridges.iter().rposition(|&(b, h)| capable(cap, b, h))
 }
 
-/// A wake-up flag for the outbox flusher: `fire` any number of times, the
-/// next `wait` consumes them all. Firing while a flush runs makes the flusher
-/// go around once more, so no trigger is lost.
 #[derive(Default)]
 struct Trigger {
     fired: Mutex<bool>,
@@ -157,7 +145,6 @@ impl Trigger {
         self.cv.notify_all();
     }
 
-    /// Wait until fired or `timeout` passes; `true` when fired.
     fn wait(&self, timeout: Duration) -> bool {
         let fired = self.fired.lock().unwrap();
         let (mut fired, _) = self.cv.wait_timeout_while(fired, timeout, |f| !*f).unwrap();
@@ -165,35 +152,19 @@ impl Trigger {
     }
 }
 
-/// One attached bridge: its mux and the caps its binary sent in `Hello` (see
-/// `known_host_caps`).
 struct Attached {
     mux: Arc<Mux>,
     hello_caps: u32,
 }
 
-/// Connected bridges, oldest first. A stream on a channel is routed to the
-/// newest bridge whose host serves it; keeping the rest means a short-lived
-/// bridge (a `devsandbox port` forward's) ending falls back to a long-lived
-/// one (the serve daemon's) instead of leaving no route.
 #[derive(Default)]
 struct Bridges {
     list: Mutex<Vec<Attached>>,
-    /// Signalled when a bridge attaches or its host's `Caps` arrives, waking
-    /// held agent clients (a current bridge becomes agent-capable only once
-    /// `Caps` arrives, after it attaches). Notifiers take `list` first so a
-    /// wake-up can't slip between `route`'s predicate check and its wait.
     arrived: Condvar,
-    /// Fired on the same events as `arrived` (and by pokes on `API_SOCK`): a
-    /// bridge that can take notifications may have appeared.
     flush: Trigger,
 }
 
 impl Bridges {
-    /// The newest bridge capable of `cap`, waiting up to `hold` for one to
-    /// appear. Waits while no attached bridge is capable, not merely while the
-    /// list is empty, so a lone incapable (or pending) bridge doesn't cut the
-    /// hold short.
     fn route(&self, cap: u32, hold: Duration) -> Option<Arc<Mux>> {
         let list = self.list.lock().unwrap();
         let (list, _) = self
@@ -203,10 +174,6 @@ impl Bridges {
         route_index(cap, &caps_of(&list)).map(|i| Arc::clone(&list[i].mux))
     }
 
-    /// Register a bridge that just finished its handshake with us. Call before
-    /// `serve_with` starts reading, so the `on_caps` wake-up is in place before
-    /// any `Caps` can arrive: a current bridge becomes agent-capable only once
-    /// its host's `Caps` lands, and held clients must hear about it.
     fn attach(this: &Arc<Bridges>, mux: &Arc<Mux>, hello_caps: u32) {
         let b = Arc::clone(this);
         mux.on_caps(move |_| b.wake());
@@ -215,10 +182,6 @@ impl Bridges {
         this.flush.fire();
     }
 
-    /// Wake held agent clients and the flusher. Takes `list` (briefly) before
-    /// notifying: the state change (a push, or the mux's recorded `Caps`) is
-    /// already visible, so a `route` either sees it in its predicate or is
-    /// already waiting.
     fn wake(&self) {
         drop(self.list.lock().unwrap());
         self.arrived.notify_all();
@@ -226,7 +189,6 @@ impl Bridges {
     }
 }
 
-/// The per-bridge caps snapshot for the routing rule.
 fn caps_of(list: &[Attached]) -> Vec<(u32, Option<u32>)> {
     list.iter().map(|a| (a.hello_caps, a.mux.peer_caps())).collect()
 }
@@ -234,11 +196,9 @@ fn caps_of(list: &[Attached]) -> Vec<(u32, Option<u32>)> {
 pub fn run(hash: &str) -> io::Result<()> {
     fs::create_dir_all(DIR)?;
     let Some(_lock) = take_over(hash)? else {
-        return Ok(()); // a daemon of this build is alive
+        return Ok(());
     };
     let ctl = listen(CTL, 0o600)?;
-    // Fails when the host agent is bind-mounted at this path (mount mode);
-    // the control socket still serves, there are just no agent streams.
     let agent = match listen(AGENT_SOCK, 0o666) {
         Ok(l) => Some(l),
         Err(e) => {
@@ -254,15 +214,9 @@ pub fn run(hash: &str) -> io::Result<()> {
             None
         }
     };
-    // Normally made by the installer; the daemon runs as root, so it can
-    // repair a missing one. Best-effort: `notify` reports its own failure.
     let _ = outbox::ensure_dir(Path::new(notify::OUTBOX));
 
     let bridges = Arc::new(Bridges::default());
-    // Daemon-allocated ids start at 1; 0 is reserved for control frames and the
-    // high bit for host-allocated ids, so ids wrap within 1..2^31 (never 0,
-    // high bit never set — see the host's `Open` policy in mux.rs). Shared by
-    // agent streams and notify streams.
     let ids = Arc::new(AtomicU32::new(1));
     let b = Arc::clone(&bridges);
     let hash = hash.to_string();
@@ -285,16 +239,10 @@ pub fn run(hash: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Take the pidfile lock, held for the daemon's lifetime (the kernel drops it
-/// with the process, so a stale pidfile never blocks). `None` when a daemon
-/// of this build holds it. When the holder is another build, ask it to `Quit`
-/// over the control socket and wait for the lock.
 fn take_over(hash: &str) -> io::Result<Option<File>> {
     let mut f = OpenOptions::new().create(true).truncate(false).write(true).open(PIDFILE)?;
     if !try_lock(&f)? {
         let owner = fs::read_to_string(PIDFILE).unwrap_or_default();
-        // No hash yet: its owner is mid-startup. Only evict a daemon proven to
-        // be another build, never one of ours racing us.
         if owner.split_whitespace().nth(1).is_none_or(|h| h == hash) {
             return Ok(None);
         }
@@ -344,27 +292,12 @@ fn accept_bridges(ctl: UnixListener, bridges: Arc<Bridges>, hash: &str) {
     }
 }
 
-/// One control connection. Its first frame is `Quit` (a daemon of another
-/// build taking over: exit) or a bridge's `Hello`, answered with ours even on
-/// a version mismatch so the bridge can report it. A matching bridge then
-/// becomes the newest route until it disconnects.
-/// What the daemon serves, in its `Hello` to each bridge: `Connect` streams,
-/// `PortQuery` answers, host-opened `RPC` streams (always: which methods
-/// a daemon offers is `rpc.methods`' answer, see `rpc_server`) and
-/// host-opened `ENDPOINT` streams (`endpoint_server`). The bridge passes the
-/// host `own & these`.
 pub(crate) const DAEMON_CAPS: u32 = caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC | caps::ENDPOINT;
 
 fn serve_bridge(mut conn: UnixStream, bridges: Arc<Bridges>, hash: &str) {
-    // The bridge binary's own `Hello` caps: nonzero means its host will send
-    // `Caps`, so until then the bridge isn't capable of anything
-    // (`known_host_caps`).
     let hello_caps = match proto::read_frame(&mut conn) {
         Ok(Some(Frame::Quit)) => std::process::exit(0),
         Ok(Some(Frame::Hello { version, caps: bridge_caps, .. })) => {
-            // Advertise what we serve, so the bridge can pass the host
-            // `own & daemon` caps and the host only uses what this daemon
-            // can serve.
             let ours = Frame::Hello { version: proto::VERSION, hash: hash.to_string(), caps: DAEMON_CAPS };
             if proto::write_frame(&mut conn, &ours).is_err() || version != proto::VERSION {
                 return;
@@ -381,30 +314,17 @@ fn serve_bridge(mut conn: UnixStream, bridges: Arc<Bridges>, hash: &str) {
         _ => crate::rpc_server::accept(channel),
     }));
     Bridges::attach(&bridges, &mux, hello_caps);
-    // Keepalive: a wedged bridge (stopped reading, so it also stops sending)
-    // is caught by inbound silence; `on_dead` shuts the control connection,
-    // which unblocks the `serve` read below so it returns and the bridge
-    // leaves the routing list. Without this a wedged newest bridge would stall
-    // every agent request routed to it.
     if let Ok(dead) = conn.try_clone() {
         mux.keepalive(mux::KEEPALIVE_INTERVAL, mux::KEEPALIVE_TIMEOUT, move || {
             let _ = dead.shutdown(std::net::Shutdown::Both);
         });
     }
-    // The daemon accepts only host-opened `Open`s (`RPC`, `ENDPOINT`, above); it dials
-    // each `Connect` on its own thread so the frame reader never blocks on a
-    // slow TCP handshake.
     mux.serve_with(conn, |_, _| None, |_, host, port, reply| {
         std::thread::spawn(move || reply.finish(dial(&host, port)));
     });
     bridges.list.lock().unwrap().retain(|a| !Arc::ptr_eq(&a.mux, &mux));
 }
 
-/// Dial `host:port` inside the container for a forwarded stream: resolve, then
-/// `connect_timeout` each address in order, then any [`loopback_fallback`].
-/// `Ok` disables Nagle (the mux already chunks). `Err` is a short human reason
-/// the host surfaces (`connection refused (127.0.0.1:3000)`, `cannot resolve
-/// postgres`, `timed out`); it names the requested address, not the fallback.
 fn dial(host: &str, port: u16) -> Result<Conn, String> {
     let addrs = match (host, port).to_socket_addrs() {
         Ok(a) => a.collect::<Vec<_>>(),
@@ -428,11 +348,6 @@ fn dial(host: &str, port: u16) -> Result<Conn, String> {
     Err(last)
 }
 
-/// When `addrs` are all loopback, the other family's loopback on the same port.
-/// Dev servers told `localhost` often bind only `::1` (Node 17+ resolves it
-/// IPv6-first) while forwards dial `127.0.0.1`, or the reverse; "a port on
-/// this container's loopback" should reach either. Non-loopback targets (a
-/// service alias) get nothing: their address is the one that was asked for.
 fn loopback_fallback(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     if addrs.is_empty() || !addrs.iter().all(|a| a.ip().is_loopback()) {
         return Vec::new();
@@ -448,10 +363,6 @@ fn loopback_fallback(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     out
 }
 
-/// A one-line reason for a failed dial, naming the address so the host can tell
-/// which candidate failed. `TimedOut` (from `connect_timeout`) and the common
-/// `ConnectionRefused` get terse phrasings; anything else falls back to the OS
-/// message.
 fn dial_error(addr: &str, e: &io::Error) -> String {
     match e.kind() {
         io::ErrorKind::TimedOut => format!("timed out ({addr})"),
@@ -465,10 +376,7 @@ fn accept_agent_clients(agent: UnixListener, bridges: Arc<Bridges>, next: Arc<At
         let Ok(conn) = conn else { continue };
         let bridges = Arc::clone(&bridges);
         let next = Arc::clone(&next);
-        // A thread per client: `route` may hold it until a bridge attaches.
         std::thread::spawn(move || {
-            // No bridge even after HOLD: dropping `conn` closes it, and ssh
-            // sees a refusing agent.
             let Some(mux) = bridges.route(caps::SSH_AGENT, HOLD) else { return };
             let stream = next_stream_id(&next);
             let _ = mux.attach(stream, conn, Some(channel::SSH_AGENT));
@@ -476,10 +384,6 @@ fn accept_agent_clients(agent: UnixListener, bridges: Arc<Bridges>, next: Arc<At
     }
 }
 
-/// Serve `API_SOCK`: read each client's first byte and dispatch on it. A
-/// thread per client so a silent one can't stall the others (`API_READ_TIMEOUT`
-/// bounds it anyway), and so a control request can take its time without
-/// holding up pokes or the flusher.
 fn accept_api_clients(api: UnixListener, bridges: Arc<Bridges>, ids: Arc<AtomicU32>) {
     for conn in api.incoming() {
         let Ok(mut conn) = conn else { continue };
@@ -494,15 +398,12 @@ fn accept_api_clients(api: UnixListener, bridges: Arc<Bridges>, ids: Arc<AtomicU
             match verb[0] {
                 API_POKE => bridges.flush.fire(),
                 API_CONTROL => serve_control_client(conn, &bridges, &ids),
-                // Unknown verb: dropping `conn` closes it.
                 _ => {}
             }
         });
     }
 }
 
-/// One control client, after its verb byte: read the request to EOF, relay
-/// it (`control_exchange`), write the encoded response back.
 fn serve_control_client(mut conn: UnixStream, bridges: &Bridges, ids: &AtomicU32) {
     let _ = conn.set_read_timeout(Some(CONTROL_REQUEST_TIMEOUT));
     let mut request = Vec::new();
@@ -517,9 +418,6 @@ fn serve_control_client(mut conn: UnixStream, bridges: &Bridges, ids: &AtomicU32
     let _ = conn.write_all(&reply);
 }
 
-/// Whether an encoded request is held open by the host, writing pings:
-/// `events-follow` or `access-wait`. Anything that doesn't decode takes the
-/// one-reply path, and the host answers its `Usage`.
 fn is_held(request: &[u8]) -> bool {
     std::str::from_utf8(request)
         .ok()
@@ -527,12 +425,6 @@ fn is_held(request: &[u8]) -> bool {
         .is_some_and(|r| matches!(r.op, control::Op::Subscribe | control::Op::AccessWait))
 }
 
-/// Relay a held request ([`is_held`]) like [`control_exchange`], but stream the
-/// host's response to `conn` as it arrives, with no reply timeout or size
-/// cap: the host's ping lines keep it alive, and [`control::FOLLOW_SILENCE`]
-/// without a byte ends it. Without a route the answer is `NoHost`; any other
-/// end (the bridge died, the host closed, the client left) just closes both
-/// sides, and the client tells a finished stream from a cut one itself.
 fn control_follow(bridges: &Bridges, ids: &AtomicU32, request: &[u8], conn: UnixStream) {
     let Some(mux) = bridges.route(caps::CONTROL, Duration::ZERO) else {
         let _ = (&conn).write_all(&encoded(Status::NoHost, NO_HOST));
@@ -552,11 +444,6 @@ fn control_follow(bridges: &Bridges, ids: &AtomicU32, request: &[u8], conn: Unix
     relay(ours, conn);
 }
 
-/// Copy `from` (the mux stream) to `to` (the client) until either ends. The
-/// reading side never blocks on the client: chunks go through a queue of
-/// [`FOLLOW_QUEUE`] drained by a writer thread, and a full queue ends the
-/// relay. Whichever side ends first, both close: shutting `from` sends the
-/// host a `Close`, so its next write fails; dropping `to` is the client's EOF.
 fn relay(mut from: UnixStream, mut to: UnixStream) {
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(FOLLOW_QUEUE);
     let wake = from.try_clone().ok();
@@ -566,7 +453,6 @@ fn relay(mut from: UnixStream, mut to: UnixStream) {
                 break;
             }
         }
-        // The client left: unblock the reader so the stream closes now.
         if let Some(from) = wake {
             let _ = from.shutdown(std::net::Shutdown::Both);
         }
@@ -575,7 +461,6 @@ fn relay(mut from: UnixStream, mut to: UnixStream) {
     loop {
         match from.read(&mut buf) {
             Ok(0) => break,
-            // Full (a stalled client) or disconnected (the writer quit).
             Ok(n) => {
                 if tx.try_send(buf[..n].to_vec()).is_err() {
                     break;
@@ -594,13 +479,6 @@ fn encoded(status: Status, body: impl Into<String>) -> Vec<u8> {
     control::encode_response(&Response::new(status, body)).into_bytes()
 }
 
-/// Relay one encoded control request to the newest bridge whose host serves
-/// `CONTROL` and return the host's encoded response verbatim. The daemon
-/// answers itself when it can't: `NoHost` with no capable bridge (at once, no
-/// hold: the script retries), `Failed` when the host doesn't reply within
-/// `timeout` or its bridge dies (the mux closes every stream then, so the
-/// reply ends short). Same stream shape as `send_record`: `Open(CONTROL)`,
-/// the request as one `Data`, `Eof`, the reply read through a socket pair.
 fn control_exchange(bridges: &Bridges, ids: &AtomicU32, request: &[u8], timeout: Duration) -> Vec<u8> {
     let Some(mux) = bridges.route(caps::CONTROL, Duration::ZERO) else {
         return encoded(Status::NoHost, NO_HOST);
@@ -636,13 +514,10 @@ fn control_exchange(bridges: &Bridges, ids: &AtomicU32, request: &[u8], timeout:
             return encoded(Status::Failed, "host response too large");
         }
     }
-    // A reply cut short by a dying bridge doesn't decode; neither does none.
     let complete = std::str::from_utf8(&reply).is_ok_and(|t| control::decode_response(t).is_ok());
     if complete { reply } else { disconnected() }
 }
 
-/// The flusher thread: flush now (records queued while no daemon ran), then
-/// again on every trigger (`Bridges::flush`) or after `FLUSH_RETRY`.
 fn flush_loop(dir: &Path, bridges: &Bridges, ids: &AtomicU32) {
     loop {
         flush(dir, bridges, ids, NOTIFY_REPLY_TIMEOUT);
@@ -650,17 +525,10 @@ fn flush_loop(dir: &Path, bridges: &Bridges, ids: &AtomicU32) {
     }
 }
 
-/// Send queued records oldest first, each on its own `Open(NOTIFY)` stream to
-/// the newest bridge whose host serves notify, deleting a file only once its
-/// host replied `ok`. Stops at the first failure (no capable bridge, no
-/// reply, I/O error), leaving the rest for the next trigger or retry, so order
-/// is kept. A file with bad content is moved aside instead, so it can't block
-/// the queue forever. Returns how many records were delivered.
 fn flush(dir: &Path, bridges: &Bridges, ids: &AtomicU32, timeout: Duration) -> usize {
     let Ok(queue) = outbox::pending(dir) else { return 0 };
     let mut sent = 0;
     for path in queue {
-        // Routed per record: the bridge used for the last one may be gone.
         let Some(mux) = bridges.route(caps::NOTIFY, Duration::ZERO) else { break };
         let record = match outbox::load(&path) {
             Ok(Ok(record)) => record,
@@ -668,17 +536,12 @@ fn flush(dir: &Path, bridges: &Bridges, ids: &AtomicU32, timeout: Duration) -> u
                 let _ = outbox::move_aside(&path);
                 continue;
             }
-            // Gone since `pending` listed it: `devsbd thread put` coalesces its
-            // key's pending files (outbox::enqueue_thread) and queues a newer
-            // one, so this is routine, not a reason to stall the queue.
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => break,
         };
         if send_record(&mux, next_stream_id(ids), &record, timeout).is_err() {
             break;
         }
-        // Delivered but undeletable would resend it forever; stop instead.
-        // Already gone (coalesced mid-send) is fine: it won't be resent.
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -689,13 +552,6 @@ fn flush(dir: &Path, bridges: &Bridges, ids: &AtomicU32, timeout: Duration) -> u
     sent
 }
 
-/// One notify exchange on `stream`: `Open(NOTIFY)`, the record as one `Data`,
-/// `Eof`, then wait up to `timeout` for the host's `notify::REPLY_OK`. The
-/// reply comes back through a socket pair attached like an agent client's;
-/// the request goes out with `Mux::send` rather than through that pair, since
-/// a legacy stream turns local EOF into `Close` (which would drop the reply),
-/// while a peer `Eof` half-closes it (mux.rs module doc). Dropping our end on
-/// return closes the stream if the host hasn't already.
 fn send_record(mux: &Arc<Mux>, stream: u32, record: &[u8], timeout: Duration) -> io::Result<()> {
     let (mut ours, theirs) = UnixStream::pair()?;
     mux.attach(stream, theirs, Some(channel::NOTIFY))?;
@@ -724,8 +580,6 @@ fn send_record(mux: &Arc<Mux>, stream: u32, record: &[u8], timeout: Duration) ->
     }
 }
 
-/// Next daemon-allocated stream id in 1..2^31, wrapping back to 1. A CAS loop
-/// keeps two concurrent accepts from landing on the same id.
 pub(crate) fn next_stream_id(next: &AtomicU32) -> u32 {
     let mut cur = next.load(Ordering::Relaxed);
     loop {
@@ -751,8 +605,6 @@ mod tests {
         let next = AtomicU32::new(1);
         assert_eq!(next_stream_id(&next), 1);
         assert_eq!(next_stream_id(&next), 2);
-        // At the top of the space it wraps back to 1, never hitting 0 or the
-        // host's high-bit space.
         let top = AtomicU32::new((1 << 31) - 1);
         assert_eq!(next_stream_id(&top), (1 << 31) - 1);
         assert_eq!(next_stream_id(&top), 1);
@@ -760,16 +612,18 @@ mod tests {
     }
 
     #[test]
-    fn agent_capability_by_bridge_hello_and_host_caps() {
-        const TF: u32 = caps::TCP_FORWARD;
-        // Pre-forwarding bridge (Hello caps 0), no `Caps`: its host never sends
-        // one, so it's capable (the old behavior).
+    fn a_pre_forwarding_bridge_without_caps_is_agent_capable_as_its_host_never_sends_any() {
         assert!(capable(caps::SSH_AGENT, 0, None));
-        // Current bridge (Hello caps != 0), `Caps` still in flight: pending,
-        // not capable — the window where a new `devsandbox port` bridge would
-        // otherwise steal agent streams.
-        assert!(!capable(caps::SSH_AGENT, TF, None));
-        // `Caps` received: capable iff SSH_AGENT, whatever the Hello said.
+    }
+
+    #[test]
+    fn a_current_bridge_whose_caps_are_in_flight_is_not_capable_so_a_port_bridge_cannot_steal_agent_streams() {
+        assert!(!capable(caps::SSH_AGENT, caps::TCP_FORWARD, None));
+    }
+
+    #[test]
+    fn once_caps_arrive_a_bridge_is_agent_capable_iff_the_host_has_ssh_agent_whatever_its_hello_said() {
+        const TF: u32 = caps::TCP_FORWARD;
         for bridge in [0, TF] {
             assert!(capable(caps::SSH_AGENT, bridge, Some(caps::SSH_AGENT)));
             assert!(capable(caps::SSH_AGENT, bridge, Some(caps::SSH_AGENT | TF)));
@@ -778,8 +632,6 @@ mod tests {
         }
     }
 
-    /// A bridge attached with nonzero Hello caps, fed frames through a pipe by
-    /// the test (standing in for its host). Returns the mux and the writer.
     fn pending_bridge(bridges: &Arc<Bridges>) -> (Arc<Mux>, std::io::PipeWriter) {
         let (r, w) = std::io::pipe().unwrap();
         let mux = Mux::new(io::sink());
@@ -789,13 +641,8 @@ mod tests {
         (mux, w)
     }
 
-    /// The window the Hello caps close: a current bridge registered but whose
-    /// host's `Caps` hasn't arrived is not routed to; its `Caps` then wakes a
-    /// held client (no lost wake-up), or leaves it unrouted when it lacks
-    /// `SSH_AGENT`.
     #[test]
-    fn pending_bridge_is_skipped_until_its_caps_arrive() {
-        // Older pre-forwarding bridge + newer pending one: the older wins, at once.
+    fn an_older_capable_bridge_wins_at_once_over_a_newer_pending_one() {
         let bridges = Arc::new(Bridges::default());
         let old = Mux::new(io::sink());
         Bridges::attach(&bridges, &old, 0);
@@ -803,8 +650,10 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(Arc::ptr_eq(&bridges.route(caps::SSH_AGENT, HOLD).unwrap(), &old));
         assert!(t.elapsed() < HOLD / 2, "no hold when a capable bridge exists");
+    }
 
-        // Only a pending bridge: a held client is woken by its `Caps(SSH_AGENT)`.
+    #[test]
+    fn a_held_client_is_woken_by_the_only_pending_bridges_caps() {
         let bridges = Arc::new(Bridges::default());
         let (pending, mut w) = pending_bridge(&bridges);
         let b = Arc::clone(&bridges);
@@ -815,8 +664,10 @@ mod tests {
         let (routed, at) = held.join().unwrap();
         assert!(Arc::ptr_eq(&routed.expect("woken by Caps"), &pending));
         assert!(at.duration_since(sent) < HOLD / 2, "woken by Caps, not by the HOLD timeout");
+    }
 
-        // Only a pending bridge whose host has no agent: never routed.
+    #[test]
+    fn a_pending_bridge_whose_host_has_no_agent_is_never_routed() {
         let bridges = Arc::new(Bridges::default());
         let (_pending, mut w) = pending_bridge(&bridges);
         proto::write_frame(&mut w, &Frame::Caps(0)).unwrap();
@@ -829,27 +680,30 @@ mod tests {
         let v6: SocketAddr = "[::1]:3000".parse().unwrap();
         assert_eq!(loopback_fallback(&[v4]), vec![v6]);
         assert_eq!(loopback_fallback(&[v6]), vec![v4]);
-        // Both families already there (`localhost` via /etc/hosts): nothing.
+    }
+
+    #[test]
+    fn loopback_fallback_is_empty_when_both_families_are_already_there_as_with_localhost_in_etc_hosts() {
+        let v4: SocketAddr = "127.0.0.1:3000".parse().unwrap();
+        let v6: SocketAddr = "[::1]:3000".parse().unwrap();
         assert!(loopback_fallback(&[v6, v4]).is_empty());
-        // Any non-loopback address (a service alias): leave the dial alone.
+    }
+
+    #[test]
+    fn loopback_fallback_leaves_a_non_loopback_service_alias_alone() {
+        let v4: SocketAddr = "127.0.0.1:3000".parse().unwrap();
         let svc: SocketAddr = "172.18.0.3:5432".parse().unwrap();
         assert!(loopback_fallback(&[svc]).is_empty());
         assert!(loopback_fallback(&[svc, v4]).is_empty());
         assert!(loopback_fallback(&[]).is_empty());
     }
 
-    /// The case that motivated the fallback: a server bound only on `::1` is
-    /// reached by the forwarder's `127.0.0.1` dial.
     #[test]
     fn dial_v4_loopback_reaches_a_v6_only_listener() {
         let listener = std::net::TcpListener::bind("[::1]:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         assert!(dial("127.0.0.1", port).is_ok());
         drop(listener);
-        // Nothing listening on either family: the note names the requested
-        // address, not the fallback. A freed ephemeral port can be taken at
-        // once by another test binding in parallel, so a dial that connects
-        // means "port reused", not a failure: retry on a fresh one.
         for _ in 0..20 {
             let port = std::net::TcpListener::bind("[::1]:0").unwrap().local_addr().unwrap().port();
             if let Err(err) = dial("127.0.0.1", port) {
@@ -871,47 +725,50 @@ mod tests {
             dial_error(addr, &io::Error::from(io::ErrorKind::TimedOut)),
             "timed out (127.0.0.1:3000)"
         );
-        // Anything else keeps the OS message, still address-tagged.
         let other = dial_error(addr, &io::Error::new(io::ErrorKind::Other, "boom"));
-        assert_eq!(other, "boom (127.0.0.1:3000)");
+        assert_eq!(other, "boom (127.0.0.1:3000)", "anything else keeps the OS message, still address-tagged");
     }
 
     #[test]
     fn agent_route_picks_the_newest_capable_bridge() {
         const TF: u32 = caps::TCP_FORWARD;
         const AG: Option<u32> = Some(caps::SSH_AGENT);
-        // Empty list, or one made only of non-agent / pending bridges: no route.
-        assert_eq!(route_index(caps::SSH_AGENT, &[]), None);
-        assert_eq!(route_index(caps::SSH_AGENT, &[(TF, Some(TF)), (TF, Some(0)), (TF, None)]), None);
-        // Newest capable wins over an older capable one.
-        assert_eq!(route_index(caps::SSH_AGENT, &[(0, None), (0, None)]), Some(1));
-        assert_eq!(route_index(caps::SSH_AGENT, &[(TF, AG), (TF, AG)]), Some(1));
-        // A newer non-agent bridge is skipped for the older agent bridge — the
-        // fix for a `devsandbox port` stealing ssh routing.
-        assert_eq!(route_index(caps::SSH_AGENT, &[(0, None), (TF, Some(0))]), Some(0));
-        assert_eq!(route_index(caps::SSH_AGENT, &[(TF, AG), (TF, Some(0)), (TF, Some(TF))]), Some(0));
-        // A newer bridge whose `Caps` is still in flight is skipped too.
-        assert_eq!(route_index(caps::SSH_AGENT, &[(TF, AG), (TF, None)]), Some(0));
-        assert_eq!(route_index(caps::SSH_AGENT, &[(0, None), (TF, None)]), Some(0));
-        // The newest capable among a mix.
-        assert_eq!(route_index(caps::SSH_AGENT, &[(TF, AG), (TF, Some(0)), (0, None), (TF, None)]), Some(2));
+        assert_eq!(route_index(caps::SSH_AGENT, &[]), None, "an empty list has no route");
+        assert_eq!(
+            route_index(caps::SSH_AGENT, &[(TF, Some(TF)), (TF, Some(0)), (TF, None)]),
+            None,
+            "only non-agent or pending bridges: no route"
+        );
+        assert_eq!(route_index(caps::SSH_AGENT, &[(0, None), (0, None)]), Some(1), "newest capable wins");
+        assert_eq!(route_index(caps::SSH_AGENT, &[(TF, AG), (TF, AG)]), Some(1), "newest capable wins");
+        let port_bridge_must_not_steal_ssh_routing = "a newer non-agent bridge is skipped for the older agent one";
+        assert_eq!(route_index(caps::SSH_AGENT, &[(0, None), (TF, Some(0))]), Some(0), "{port_bridge_must_not_steal_ssh_routing}");
+        assert_eq!(
+            route_index(caps::SSH_AGENT, &[(TF, AG), (TF, Some(0)), (TF, Some(TF))]),
+            Some(0),
+            "{port_bridge_must_not_steal_ssh_routing}"
+        );
+        assert_eq!(route_index(caps::SSH_AGENT, &[(TF, AG), (TF, None)]), Some(0), "a newer bridge whose `Caps` is in flight is skipped");
+        assert_eq!(route_index(caps::SSH_AGENT, &[(0, None), (TF, None)]), Some(0), "a newer bridge whose `Caps` is in flight is skipped");
+        assert_eq!(
+            route_index(caps::SSH_AGENT, &[(TF, AG), (TF, Some(0)), (0, None), (TF, None)]),
+            Some(2),
+            "the newest capable among a mix"
+        );
     }
 
     #[test]
     fn notify_route_needs_the_hosts_notify_cap() {
         const TF: u32 = caps::TCP_FORWARD;
         const NO: u32 = caps::NOTIFY;
-        // A pre-forwarding host is agent-only: never a notify route.
-        assert!(!capable(NO, 0, None));
-        // Pending, or a current host without NOTIFY: not capable.
-        assert!(!capable(NO, TF, None));
-        assert!(!capable(NO, TF, Some(caps::SSH_AGENT)));
+        assert!(!capable(NO, 0, None), "a pre-forwarding host is agent-only");
+        assert!(!capable(NO, TF, None), "pending is not capable");
+        assert!(!capable(NO, TF, Some(caps::SSH_AGENT)), "a current host without NOTIFY is not capable");
         assert!(capable(NO, TF, Some(NO)));
         assert!(capable(NO, 0, Some(NO | caps::SSH_AGENT)));
-        // Agent and notify route independently: the newest of each.
         let list = [(TF, Some(NO)), (TF, Some(caps::SSH_AGENT)), (0, None)];
-        assert_eq!(route_index(NO, &list), Some(0));
-        assert_eq!(route_index(caps::SSH_AGENT, &list), Some(2));
+        assert_eq!(route_index(NO, &list), Some(0), "agent and notify route independently: the newest of each");
+        assert_eq!(route_index(caps::SSH_AGENT, &list), Some(2), "agent and notify route independently: the newest of each");
     }
 
     #[test]
@@ -924,11 +781,6 @@ mod tests {
         assert!(!t.wait(Duration::ZERO), "one wait consumes every firing");
     }
 
-    /// A bridge attached to `bridges` whose far end is a real host-side mux:
-    /// it sends `Caps(host_caps)`, and each `Open(NOTIFY)` gets a handler
-    /// that reads the record to EOF, reports it on the returned channel, then
-    /// replies `ok` (or, with `reply: false`, holds the stream open silently).
-    /// Other channels are refused.
     fn host_bridge(bridges: &Arc<Bridges>, host_caps: u32, reply: bool) -> std::sync::mpsc::Receiver<Vec<u8>> {
         let (d_r, h_w) = std::io::pipe().unwrap();
         let (h_r, d_w) = std::io::pipe().unwrap();
@@ -962,10 +814,6 @@ mod tests {
         rx
     }
 
-    /// A bridge attached to `bridges` whose host sends `Caps(host_caps)` and
-    /// answers each `Open(HTTP_PROXY)` like a broker would: reads the header
-    /// line, reports it on the returned channel, then echoes the client's
-    /// bytes back upper-cased until it half-closes.
     fn proxy_host_bridge(bridges: &Arc<Bridges>, host_caps: u32) -> std::sync::mpsc::Receiver<proto::ProxyHeader> {
         let (d_r, h_w) = std::io::pipe().unwrap();
         let (h_r, d_w) = std::io::pipe().unwrap();
@@ -995,8 +843,6 @@ mod tests {
         rx
     }
 
-    /// A broker listener on an ephemeral port, routed through `bridges` as
-    /// `run` routes it.
     fn broker_listener(bridges: &Arc<Bridges>, hold: Duration) -> u16 {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1011,11 +857,9 @@ mod tests {
     #[test]
     fn broker_connection_reaches_the_proxy_host_with_its_header() {
         let bridges = Arc::new(Bridges::default());
-        // An older bridge whose host has no broker, then one with: the
-        // newest capable takes the stream, past a newer incapable one.
-        let _plain = proxy_host_bridge(&bridges, caps::NOTIFY);
+        let _older_without_broker = proxy_host_bridge(&bridges, caps::NOTIFY);
         let headers = proxy_host_bridge(&bridges, caps::HTTP_PROXY);
-        let _newer_plain = proxy_host_bridge(&bridges, caps::NOTIFY);
+        let _newer_without_broker = proxy_host_bridge(&bridges, caps::NOTIFY);
         wait_routable(&bridges, caps::HTTP_PROXY);
         let port = broker_listener(&bridges, HOLD);
 
@@ -1080,8 +924,6 @@ mod tests {
         })
     }
 
-    /// Wait (bounded) for the host's `Caps` to land, so `flush`'s zero-hold
-    /// route sees the bridge.
     fn wait_routable(bridges: &Bridges, cap: u32) {
         assert!(bridges.route(cap, Duration::from_secs(5)).is_some(), "bridge never became capable");
     }
@@ -1104,8 +946,7 @@ mod tests {
         assert_eq!(notify::decode(std::str::from_utf8(&first).unwrap()), Ok(record(10, "first")));
         assert_eq!(notify::decode(std::str::from_utf8(&second).unwrap()), Ok(record(20, "second")));
         assert!(!a.exists() && !b.exists(), "delivered records are deleted");
-        // The unparseable one was moved aside, not sent, and didn't block the queue.
-        assert!(!bad.exists());
+        assert!(!bad.exists(), "the unparseable record was moved aside, not sent, and didn't block the queue");
         assert!(dir.join(format!("0000000015-000000000-1{}", outbox::BAD_SUFFIX)).is_file());
         assert!(outbox::pending(&dir).unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
@@ -1123,11 +964,9 @@ mod tests {
         let t = Instant::now();
         assert_eq!(flush(&dir, &bridges, &AtomicU32::new(1), Duration::from_millis(300)), 0);
         assert!(t.elapsed() < Duration::from_secs(3), "bounded by the reply timeout");
-        // The host got the first record, but without its `ok` nothing is
-        // deleted, and the flush stopped there (order is kept for the retry).
         assert!(got.recv_timeout(Duration::from_secs(5)).is_ok());
-        assert!(got.recv_timeout(Duration::from_millis(200)).is_err(), "no second record sent");
-        assert!(a.exists() && b.exists());
+        assert!(got.recv_timeout(Duration::from_millis(200)).is_err(), "no second record sent: order is kept for the retry");
+        assert!(a.exists() && b.exists(), "without the host's `ok` nothing is deleted");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1142,29 +981,19 @@ mod tests {
         assert_eq!(flush(&dir, &bridges, &AtomicU32::new(1), Duration::from_secs(5)), 0);
         assert!(got.recv_timeout(Duration::from_millis(200)).is_err(), "no stream opened");
         assert!(a.exists());
-        // No bridge at all: same.
-        assert_eq!(flush(&dir, &Bridges::default(), &AtomicU32::new(1), Duration::from_secs(5)), 0);
+        assert_eq!(flush(&dir, &Bridges::default(), &AtomicU32::new(1), Duration::from_secs(5)), 0, "no bridge at all: same");
         assert!(a.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// What a test control host does with a request it read to EOF.
     #[derive(Clone, Copy)]
     enum Host {
-        /// Write these bytes, then close.
         Reply(&'static [u8]),
-        /// Close without a reply.
         Hangup,
-        /// Hold the stream open silently.
         Silent,
-        /// Write these chunks 50 ms apart, then hold the stream open.
         Stream(&'static [&'static [u8]]),
     }
 
-    /// A bridge attached to `bridges` whose far end is a host-side mux sending
-    /// `Caps(host_caps)` and serving `Open(CONTROL)` per `host`; each request
-    /// is reported on the returned channel. Returns the host mux too, so a
-    /// test can end the bridge (`close_all` stands in for its death).
     fn control_host(bridges: &Arc<Bridges>, host_caps: u32, host: Host) -> (std::sync::mpsc::Receiver<Vec<u8>>, Arc<Mux>) {
         let (d_r, h_w) = std::io::pipe().unwrap();
         let (h_r, d_w) = std::io::pipe().unwrap();
@@ -1222,9 +1051,8 @@ mod tests {
         let resp = decoded(&control_exchange(&Bridges::default(), &ids, REQUEST, Duration::from_secs(5)));
         assert_eq!(resp.status, Status::NoHost);
         assert!(resp.body.contains("no host connected"), "{}", resp.body);
-        // A notify-only host (a sink-less or older one) doesn't count.
         let bridges = Arc::new(Bridges::default());
-        let (got, _host) = control_host(&bridges, caps::NOTIFY | caps::SSH_AGENT, Host::Reply(b"x"));
+        let (got, _notify_only_host) = control_host(&bridges, caps::NOTIFY | caps::SSH_AGENT, Host::Reply(b"x"));
         wait_routable(&bridges, caps::NOTIFY);
         let resp = decoded(&control_exchange(&bridges, &ids, REQUEST, Duration::from_secs(5)));
         assert_eq!(resp.status, Status::NoHost);
@@ -1259,7 +1087,6 @@ mod tests {
         check(Host::Silent, Duration::from_millis(300), "timed out");
         assert!(t.elapsed() < Duration::from_secs(3));
 
-        // The bridge dies mid-request: the daemon's mux ends every stream.
         let bridges = Arc::new(Bridges::default());
         let (got, _host) = control_host(&bridges, caps::CONTROL, Host::Silent);
         wait_routable(&bridges, caps::CONTROL);
@@ -1276,8 +1103,6 @@ mod tests {
 
     const FOLLOW: &[u8] = b"op events-follow\n";
 
-    /// `control_follow` on its own thread, as `serve_control_client` runs it;
-    /// the client end comes back.
     fn follow_client(bridges: &Arc<Bridges>) -> UnixStream {
         let (client, conn) = UnixStream::pair().unwrap();
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1302,8 +1127,6 @@ mod tests {
         assert!(!is_held(b"\xff"));
     }
 
-    /// A held-open response passes through as it arrives, not at EOF; the
-    /// bridge dying ends the client's stream at once.
     #[test]
     fn follow_streams_through_until_the_bridge_dies() {
         let bridges = Arc::new(Bridges::default());
@@ -1324,7 +1147,6 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(3));
     }
 
-    /// The client leaving closes the host's stream, so its next write fails.
     #[test]
     fn follow_client_leaving_closes_the_host_stream() {
         let bridges = Arc::new(Bridges::default());
@@ -1369,9 +1191,6 @@ mod tests {
         assert_eq!(decoded(&reply).status, Status::NoHost);
     }
 
-    /// End to end through the flusher thread: a record queued while no bridge
-    /// exists goes out as soon as a notify-capable bridge attaches and its
-    /// `Caps` arrives — well before the periodic retry.
     #[test]
     fn flusher_drains_on_bridge_attach() {
         let dir = outbox::test_dir("flush-attach");

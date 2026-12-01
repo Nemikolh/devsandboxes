@@ -3,15 +3,17 @@
 //! and a rootless one can't see the host's routes: docker happily hands out
 //! `192.168.0.0/20` on a `192.168.1.0/24` LAN, and the empty bridge's route
 //! then swallows the host's gateway and DNS for every container. So the
-//! host's view is read here, on the host, and compared after create.
+//! host's view is read here, on the host, and compared after create. A /24 of
+//! [`FALLBACK`] replaces a network whose subnet overlaps the host. An existing
+//! network's own bridge route (rootful runtimes add it to the host) is not a
+//! conflict, and systemd-resolved's upstream list counts as nameservers
+//! because docker copies it when `/etc/resolv.conf` holds only the stub.
 
 use std::fmt;
 
-/// A /24 of this range replaces a network whose subnet overlaps the host.
-pub const FALLBACK: Net = Net { addr: 0x0AC8_0000, prefix: 16 }; // 10.200.0.0/16
+pub const FALLBACK: Net = Net { addr: 0x0AC8_0000, prefix: 16 };
 const FALLBACK_PREFIX: u8 = 24;
 
-/// An IPv4 network, address masked to its prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Net {
     addr: u32,
@@ -27,7 +29,6 @@ impl Net {
         Net { addr: addr & mask(prefix), prefix }
     }
 
-    /// `a.b.c.d/n`, or a bare address as a /32. `None` for IPv6 and garbage.
     pub fn parse(s: &str) -> Option<Net> {
         let (ip, prefix) = match s.trim().split_once('/') {
             Some((ip, p)) => (ip, p.parse().ok().filter(|p| *p <= 32)?),
@@ -35,6 +36,10 @@ impl Net {
         };
         let ip: std::net::Ipv4Addr = ip.parse().ok()?;
         Some(Net::new(ip.into(), prefix))
+    }
+
+    fn is_loopback(self) -> bool {
+        self.addr >> 24 == 127
     }
 
     pub fn overlaps(self, other: Net) -> bool {
@@ -50,12 +55,10 @@ impl fmt::Display for Net {
     }
 }
 
-/// Something the host reaches that a network must not cover.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostNet {
     pub net: Net,
     kind: Kind,
-    /// Interface or file it came from, for the warning.
     via: String,
 }
 
@@ -77,10 +80,10 @@ impl fmt::Display for HostNet {
     }
 }
 
-/// `/proc/net/route` (Linux, main table): every up route but the default,
-/// and every gateway. Addresses are hex of the raw network-order bytes.
+const RTF_UP: u32 = 0x1;
+
 fn parse_proc_route(text: &str) -> Vec<HostNet> {
-    let hex = |s: &str| u32::from_str_radix(s, 16).ok().map(|v| u32::from_be_bytes(v.to_ne_bytes()));
+    let net_order_hex = |s: &str| u32::from_str_radix(s, 16).ok().map(|v| u32::from_be_bytes(v.to_ne_bytes()));
     let mut out = Vec::new();
     for line in text.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -88,12 +91,12 @@ fn parse_proc_route(text: &str) -> Vec<HostNet> {
             continue;
         };
         let (Some(dest), Some(gateway), Some(flags), Some(netmask)) =
-            (hex(dest), hex(gateway), u32::from_str_radix(flags, 16).ok(), hex(netmask))
+            (net_order_hex(dest), net_order_hex(gateway), u32::from_str_radix(flags, 16).ok(), net_order_hex(netmask))
         else {
             continue;
         };
-        if flags & 0x1 == 0 {
-            continue; // RTF_UP
+        if flags & RTF_UP == 0 {
+            continue;
         }
         let via = iface.to_string();
         let prefix = netmask.leading_ones() as u8;
@@ -107,21 +110,15 @@ fn parse_proc_route(text: &str) -> Vec<HostNet> {
     out
 }
 
-/// `nameserver` lines of a resolv.conf, IPv4, loopback ones (a local stub
-/// like systemd-resolved's `127.0.0.53`) left out: no bridge covers them.
 fn parse_resolv(text: &str, source: &str) -> Vec<HostNet> {
     text.lines()
         .filter_map(|l| l.trim().strip_prefix("nameserver"))
         .filter_map(|ip| Net::parse(ip.trim()))
-        .filter(|n| n.addr >> 24 != 127)
+        .filter(|n| !n.is_loopback())
         .map(|net| HostNet { net, kind: Kind::Nameserver, via: source.to_string() })
         .collect()
 }
 
-/// What this host reaches: its routes and gateways (Linux only) and its
-/// nameservers, systemd-resolved's upstream list included (docker copies
-/// that one when the stub is in `/etc/resolv.conf`). Unreadable files add
-/// nothing.
 pub fn host_nets() -> Vec<HostNet> {
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
     let mut out = parse_proc_route(&read("/proc/net/route"));
@@ -135,17 +132,12 @@ pub fn host_nets() -> Vec<HostNet> {
     out
 }
 
-/// The first host entry `subnet` covers or overlaps. `created`: `subnet` is
-/// an existing network's, whose own bridge route (rootful runtimes add it
-/// to the host) equals it exactly and isn't a conflict.
-pub fn conflict(subnet: Net, host: &[HostNet], created: bool) -> Option<&HostNet> {
+pub fn conflict(subnet: Net, host: &[HostNet], ignore_own_bridge_route: bool) -> Option<&HostNet> {
     host.iter()
-        .filter(|h| !(created && h.kind == Kind::Route && h.net == subnet))
+        .filter(|h| !(ignore_own_bridge_route && h.kind == Kind::Route && h.net == subnet))
         .find(|h| h.net.overlaps(subnet))
 }
 
-/// The /24s of [`FALLBACK`] clear of `taken` (the runtime's networks) and
-/// of the host, in order.
 pub fn free_subnets<'a>(taken: &'a [Net], host: &'a [HostNet]) -> impl Iterator<Item = Net> + 'a {
     let count = 1u32 << (FALLBACK_PREFIX - FALLBACK.prefix);
     (0..count)
@@ -180,8 +172,7 @@ mod tests {
         assert!(!net("172.18.0.0/16").overlaps(net("172.17.0.0/16")));
     }
 
-    /// The report's host, as the kernel prints it on little-endian.
-    const ROUTE: &str = "\
+    const LITTLE_ENDIAN_ROUTE: &str = "\
 Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
 eno2\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
 eno2\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
@@ -192,7 +183,8 @@ down0\t00000A0A\t00000000\t0000\t0\t0\t0\t0000FFFF\t0\t0\t0
     #[test]
     #[cfg(target_endian = "little")]
     fn proc_route_lists_routes_and_gateways() {
-        let got: Vec<String> = parse_proc_route(ROUTE).iter().map(ToString::to_string).collect();
+        let hosts = parse_proc_route(LITTLE_ENDIAN_ROUTE);
+        let got: Vec<String> = hosts.iter().map(ToString::to_string).collect();
         assert_eq!(
             got,
             [
@@ -214,15 +206,19 @@ down0\t00000A0A\t00000000\t0000\t0\t0\t0\t0000FFFF\t0\t0\t0
     #[test]
     #[cfg(target_endian = "little")]
     fn conflict_finds_the_lan_but_not_a_networks_own_route() {
-        let host = parse_proc_route(ROUTE);
+        let host = parse_proc_route(LITTLE_ENDIAN_ROUTE);
         let bad = net("192.168.0.0/20");
-        // Its own bridge route is skipped; the LAN's gateway is not.
         assert_eq!(conflict(bad, &host, true).unwrap().to_string(), "gateway 192.168.1.1 (eno2)");
         let own: Vec<HostNet> = host.iter().filter(|h| h.via == "br-2ade").cloned().collect();
         assert_eq!(conflict(bad, &own, true), None);
         assert_eq!(conflict(bad, &own, false).unwrap().to_string(), "route 192.168.0.0/20 (br-2ade)");
         assert_eq!(conflict(net("192.168.16.0/20"), &host, true), None);
         assert_eq!(conflict(net("172.20.0.0/16"), &host, true), None);
+    }
+
+    #[test]
+    fn fallback_is_10_200_0_0_16() {
+        assert_eq!(FALLBACK.to_string(), "10.200.0.0/16");
     }
 
     #[test]

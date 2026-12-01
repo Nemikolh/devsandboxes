@@ -3,6 +3,13 @@
 //! streams*): the instance and endpoint a local client asks for, the API
 //! error of each refusal, the wake of a stopped instance ([`open_waking`]),
 //! and the splice its connection becomes once answered.
+//!
+//! A woken instance's bridge gets [`BRIDGE_WAIT`] from the end of its start
+//! (or from the open, for a container already running): the start installs
+//! the helper, but the daemon's bridge to it is spawned by a later reconcile,
+//! its handshake alone may take `devsbd::bridge`'s 10 s, and a failed one is
+//! retried [`RETRY`] apart, never in a hot loop. A container already running
+//! is only waited for, never started twice (a second `postStartCommand`).
 
 use std::io;
 use std::net::Shutdown;
@@ -33,22 +40,15 @@ fn yes() -> bool {
     true
 }
 
-/// What an open reaches, from the instance's record.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Target {
-    /// Its `state.toml` key.
     pub instance: String,
     pub container: String,
     pub endpoint: Endpoint,
-    /// The instance's config root (`-C` of the start that wakes it); `None`
-    /// for instances from before roots were recorded.
     pub root: Option<PathBuf>,
-    /// Wake the instance when it has no live bridge (the `start` param).
     pub start: bool,
 }
 
-/// `<name> of <instance>` from raw params, for `serve.log` lines that
-/// must name a refused open whatever its params were.
 pub fn describe(params: &Value) -> String {
     let field = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or("?").escape_debug().to_string();
     format!("{} of {}", field("name"), field("instance"))
@@ -85,7 +85,6 @@ pub fn resolve(params: Value, state: &State) -> Result<Target, ApiError> {
     })
 }
 
-/// The API error a failed `HelperClient::open_endpoint` answers.
 pub fn refusal(target: &Target, e: &EndpointError) -> ApiError {
     match e {
         EndpointError::NoBridge(_) => ApiError::not_running(format!("`{}` isn't running: {e}", target.instance)),
@@ -96,52 +95,29 @@ pub fn refusal(target: &Target, e: &EndpointError) -> ApiError {
     }
 }
 
-/// How long a woken instance's bridge has to come up, from the end of its
-/// start (or from the open, for a container already running): the start
-/// installs the helper, but the daemon's bridge to it is spawned by a later
-/// reconcile, its handshake alone may take `devsbd::bridge`'s 10 s, and a
-/// failed one is retried.
 pub const BRIDGE_WAIT: Duration = Duration::from_secs(60);
 
-/// The pause between two bridge waits that ended without a usable bridge,
-/// so a bridge failing at once isn't retried in a hot loop.
 pub const RETRY: Duration = Duration::from_millis(500);
 
-/// What [`Wake::ensure_started`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Woke {
     Started,
-    /// Its container already runs: never started twice (a second
-    /// `postStartCommand`), only waited for.
     Running,
-    /// The client hung up, or the daemon drains: the open is dropped, the
-    /// start runs to its end on its own.
     Gone,
 }
 
-/// The daemon's side of a wake, injected so [`open_waking`] is tested
-/// without a runtime or a bridge.
 pub trait Wake {
     type Opened;
     fn open(&mut self) -> Result<Self::Opened, EndpointError>;
-    /// Start the instance when [`needs_start`] says so; the error is the
-    /// start's message.
     fn ensure_started(&mut self) -> Result<Woke, String>;
-    /// Up to `left` for the container's bridge to be ready; why not.
     fn wait_bridge(&mut self, left: Duration) -> Result<(), String>;
-    /// The client hung up, or the daemon drains.
     fn gone(&mut self) -> bool;
 }
 
-/// Whether a container that `Backend::is_running` reported as `running`
-/// needs a start: anything but running (no container lets `start` say why).
 pub fn needs_start(running: Option<bool>) -> bool {
     running != Some(true)
 }
 
-/// The endpoint opened, waking the instance first when it has no live
-/// bridge and `target.start`, then waiting up to `bound` for its bridge,
-/// `retry` apart. `None`: the client left before it opened.
 pub fn open_waking<W: Wake>(target: &Target, wake: &mut W, bound: Duration, retry: Duration) -> Result<Option<W::Opened>, ApiError> {
     match wake.open() {
         Ok(opened) => return Ok(Some(opened)),
@@ -175,10 +151,6 @@ pub fn open_waking<W: Wake>(target: &Target, wake: &mut W, bound: Duration, retr
     }
 }
 
-/// Copy `client` and `endpoint` both ways until both directions end; the
-/// calling thread is one of them, so it's counted while the stream lasts.
-/// Each side's EOF reaches the other as a half-close; a failed read or
-/// write (a side gone) shuts both sockets, which ends the other direction.
 pub fn splice(client: Stream, endpoint: Conn) {
     let (Ok(client2), Ok(endpoint2)) = (client.try_clone(), endpoint.try_clone()) else { return };
     let back = std::thread::Builder::new().name("serve-endpoint-down".into()).spawn(move || {
@@ -284,8 +256,6 @@ mod tests {
         assert_eq!(why, "endpoint `zidane` of `web`: no such socket (/run/zidane.sock)");
     }
 
-    /// A scripted [`Wake`]: `opens` answered in turn (the last one
-    /// repeated), what each call saw recorded.
     struct Script {
         opens: Vec<Result<&'static str, &'static str>>,
         started: Result<Woke, String>,
@@ -420,8 +390,6 @@ mod tests {
         assert_eq!(describe(&json!({"instance": "a\nb", "name": "z"})), "z of a\\nb");
     }
 
-    /// Bytes go both ways, each EOF arrives as a half-close, and the
-    /// splice returns once both directions are done.
     #[test]
     fn a_splice_passes_bytes_and_half_closes_both_ways() {
         let (client, client_far) = Stream::pair().unwrap();
@@ -440,14 +408,12 @@ mod tests {
         splice.join().unwrap();
     }
 
-    /// A side that's gone (a write fails) ends the other direction too.
     #[test]
-    fn a_gone_side_cuts_both() {
+    fn a_gone_side_ends_the_other_direction_too() {
         let (client, client_far) = Stream::pair().unwrap();
         let (endpoint, endpoint_far) = Stream::pair().unwrap();
         let splice = std::thread::spawn(move || splice(client_far, endpoint.into()));
         drop(endpoint_far);
-        // The first write may still be buffered; a later one fails.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while (&client).write_all(b"x").is_ok() {
             assert!(std::time::Instant::now() < deadline, "writes never failed");

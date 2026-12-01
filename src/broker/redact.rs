@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 pub const MASK: u8 = b'*';
 
-/// Cheap to clone, one per response stream.
 #[derive(Debug, Clone)]
 pub struct Secrets {
     values: Arc<[Vec<u8>]>,
@@ -21,7 +20,6 @@ pub struct Secrets {
 }
 
 impl Secrets {
-    /// Empty values are dropped (they would match everywhere).
     pub fn new(values: impl IntoIterator<Item = Vec<u8>>) -> Secrets {
         let mut values: Vec<Vec<u8>> = values.into_iter().filter(|v| !v.is_empty()).collect();
         values.sort();
@@ -33,7 +31,6 @@ impl Secrets {
         }
     }
 
-    /// In place; whether there was one.
     pub fn mask(&self, buf: &mut [u8]) -> bool {
         let mut marks = vec![false; buf.len()];
         self.mark(buf, &mut marks);
@@ -58,7 +55,6 @@ impl Secrets {
         }
     }
 
-    /// All a later chunk could complete into a match.
     fn pending(&self, buf: &[u8]) -> usize {
         let max = self.longest.saturating_sub(1).min(buf.len());
         (1..=max)
@@ -82,11 +78,8 @@ fn apply(buf: &mut [u8], marks: &[bool]) -> bool {
     any
 }
 
-/// [`Redactor::feed`] each chunk as it arrives and send what it returns;
-/// [`Redactor::finish`] at the end of the body.
 pub struct Redactor {
     secrets: Secrets,
-    /// With the marks already decided for them (a match that ended inside them).
     held: Vec<u8>,
     held_marks: Vec<bool>,
 }
@@ -111,7 +104,6 @@ impl Redactor {
     }
 }
 
-/// The form a basic-auth header carries the secret in.
 pub fn basic_auth(user: &[u8], secret: &[u8]) -> Vec<u8> {
     let mut plain = user.to_vec();
     plain.push(b':');
@@ -119,8 +111,6 @@ pub fn basic_auth(user: &[u8], secret: &[u8]) -> Vec<u8> {
     base64(&plain)
 }
 
-/// Standard alphabet, padded; `None` for anything else (whitespace
-/// included).
 pub fn base64_decode(text: &[u8]) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(4) {
         return None;
@@ -230,7 +220,6 @@ mod tests {
     fn holds_only_a_possible_prefix() {
         let s = secrets(&["sk-12345"]);
         let mut r = s.stream();
-        // An SSE event with nothing secret-like at its end goes out whole.
         assert_eq!(r.feed(b"data: {\"x\":1}\n\n"), b"data: {\"x\":1}\n\n");
         assert_eq!(r.feed(b"data: sk-1"), b"data: ");
         assert_eq!(r.feed(b"23"), b"");
@@ -258,10 +247,8 @@ mod tests {
 
     #[test]
     fn overlapping_occurrences_and_prefixes() {
-        // Self-overlapping value: both occurrences masked.
         let s = secrets(&["abab"]);
         assert_eq!(masked(&s, b"xababab"), b"x******");
-        // A false start that is itself a prefix: "aab" inside "aaab".
         let s = secrets(&["aab"]);
         let input = b"aaaab aab";
         let want = b"aa*** ***";
@@ -290,8 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_matches_one_shot() {
-        // A tiny alphabet makes overlaps and false starts frequent.
+    fn streaming_matches_one_shot_over_a_tiny_alphabet_with_frequent_overlaps() {
         let s = secrets(&["abca", "bcab", "aa", "cabcabc"]);
         let mut seed = 0x2545_f491_u32;
         let mut next = |m: u32| {

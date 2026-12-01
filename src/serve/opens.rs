@@ -1,29 +1,17 @@
 //! Which host opens a container's URL (docs/architecture/daemon/fleet.md,
-//! *Opening URLs*): the instance's host's opener, routing each admitted
-//! `open` record to where the user last attached from, and the receiving
-//! member's `open.deliver` check.
+//! *Opening URLs*): the instance's host routes each admitted `open` record
+//! to where the user last attached from; the receiving member checks
+//! `open.deliver`.
 //!
-//! - **Sending** ([`opener`], the bridges' `bridge::Opener`): on a thread of
-//!   its own, the record becomes an `open::OpenJob` (`open::prepare`: the
-//!   profile to send), then [`route`] over the instance's latest attach
-//!   (`serve::attaches`): this host ([`Route::Here`]) opens it with
-//!   `open::open_here`; a member ([`Route::Member`]) gets `open.deliver`
-//!   ([`DeliverParams`]). A failed delivery (the member's refusal included)
-//!   is a `serve.log` line and a failed `opens.done` here, never a local
-//!   open: the user is at that member, not here.
-//! - **Feedback** ([`DoneParams`]): every open ends in one `opens.done`,
-//!   from the host that knows: the bridges' sink for a refusal at intake,
-//!   [`send`] for a failed delivery, `open::open_here` on the opening host
-//!   for the rest. A receiver's refusal goes back to the sender as the
-//!   call's error, so it is the sender's failed delivery.
-//! - **Receiving** ([`receive`], the daemon's `open.deliver`, from a fleet
-//!   peer only): strict params (`instance` an instance name), `open::decide`'s
-//!   characters, scheme and limit again (per `(peer, instance)`; the TTL was
-//!   the sender's), and only for an instance this host
-//!   attached to itself on that peer within `open::OPEN_ATTACH_WINDOW`, so
-//!   no member can drive this desktop by naming an instance it was never
-//!   asked to open. Only the profile's *name* comes over: the command is
-//!   this host's `profiles.toml`'s.
+//! - A failed delivery (the member's refusal included) is a `serve.log` line
+//!   and a failed `opens.done`, never a local open: the user is at that
+//!   member, not here.
+//! - Every open ends in one `opens.done`, from the host that knows.
+//! - [`receive`] takes only a fleet peer's call, for an instance this host
+//!   attached to itself on that peer within `open::OPEN_ATTACH_WINDOW`, so no
+//!   member can drive this desktop by naming an instance it was never asked
+//!   to open. Only the profile's *name* comes over: the command is this
+//!   host's `profiles.toml`'s.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,17 +25,10 @@ use super::forwards;
 use crate::devsbd::bridge::Opener;
 use crate::open::{self, ForwardTarget, Forwarder, Loopback, OnDone, OpenDone, OpenJob, Outcome};
 
-/// Opens a job on this host (`open::open_here` on a thread of its own, in
-/// production); a seam so the daemon's tests record the job instead.
 pub type OpenHere = Arc<dyn Fn(OpenJob) + Send + Sync>;
 
-/// `method` with `params` on fleet member `name`: its result, or why not.
 pub type CallMember = Arc<dyn Fn(&str, &str, Value) -> Result<Value, String> + Send + Sync>;
 
-/// `open.deliver`'s params: the instance by its current name and config
-/// root on the sending host (the receiver's loopback forwards go into it),
-/// the URL as the container gave it, and the profile name the sender chose
-/// (`open::profile_to_send`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliverParams {
@@ -57,17 +38,12 @@ pub struct DeliverParams {
     pub profile: Option<String>,
 }
 
-/// Where an instance's open goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     Here,
     Member(String),
 }
 
-/// The last attach decides: none (none yet, or a member's that ended
-/// `open::OPEN_ATTACH_WINDOW` ago or more: `Attaches::latest` drops it, as
-/// that member would refuse the delivery), or this host's own, opens here;
-/// a member's goes to that member.
 pub fn route(latest: Option<Origin>) -> Route {
     match latest {
         None | Some(Origin::Here) => Route::Here,
@@ -75,17 +51,12 @@ pub fn route(latest: Option<Origin>) -> Route {
     }
 }
 
-/// What the sending side runs on.
 #[derive(Clone)]
 pub struct Sender {
-    /// `(instance, instance_id, url)` → the job (`open::prepare`).
     pub prepare: Arc<dyn Fn(&str, &str, &str) -> OpenJob + Send + Sync>,
-    /// The latest attach to an instance id that still counts
-    /// (`Attaches::latest` at the current time).
     pub latest: Arc<dyn Fn(&str) -> Option<Origin> + Send + Sync>,
     pub call_member: CallMember,
     pub open_here: OpenHere,
-    /// Told of a failed delivery (`opens.done`).
     pub done: OnDone,
     pub log: fn(&str),
 }
@@ -120,8 +91,6 @@ fn failed(instance: &str, url: &str, profile: Option<String>, why: String) -> Op
     OpenDone { instance: instance.to_string(), url: url.to_string(), profile, outcome: Outcome::Failed(why) }
 }
 
-/// The bridges' opener: [`send`] on a thread of its own per record, so the
-/// bridge's handler never waits on state, a link or a browser.
 pub fn opener(sender: Sender) -> Opener {
     Arc::new(move |instance: &str, instance_id: &str, url: &str| {
         let (log, done) = (sender.log, Arc::clone(&sender.done));
@@ -134,8 +103,6 @@ pub fn opener(sender: Sender) -> Opener {
     })
 }
 
-/// One admitted `open` record from `instance` (`instance_id`): prepared,
-/// routed, opened here or delivered (a failed delivery told to `done`).
 pub fn send(s: &Sender, instance: &str, instance_id: &str, url: &str) {
     let job = (s.prepare)(instance, instance_id, url);
     match route((s.latest)(instance_id)) {
@@ -146,7 +113,6 @@ pub fn send(s: &Sender, instance: &str, instance_id: &str, url: &str) {
                 (s.call_member)(&m, "open.deliver", params)
             });
             if let Err(why) = delivered {
-                // The member's error is its own text: one line here.
                 let why = open::printable(&why);
                 (s.log)(&format!("{instance}: cannot deliver {url} to {m}: {why}"));
                 (s.done)(failed(instance, url, job.profile, format!("cannot deliver to {m}: {why}")));
@@ -155,41 +121,23 @@ pub fn send(s: &Sender, instance: &str, instance_id: &str, url: &str) {
     }
 }
 
-/// `open.deliver`'s params for `job` (its target is the local instance:
-/// its state key and config root), or why it can't go.
 fn deliver_params(job: &OpenJob) -> Result<DeliverParams, String> {
     let target = job.target.as_ref().map_err(Clone::clone)?;
     Ok(DeliverParams { instance: target.instance.clone(), root: target.dir.clone(), url: job.url.clone(), profile: job.profile.clone() })
 }
 
-/// The longest `open.deliver` URL taken: an `open` record's own cap.
 const MAX_URL: usize = crate::devsbd::notify::MAX_RECORD;
 
-/// The longest instance name taken.
 const MAX_INSTANCE: usize = 256;
 
-/// The longest profile name taken.
 const MAX_PROFILE: usize = 64;
 
-/// Whether `name` can be an instance name in `open.deliver`: ASCII
-/// `[A-Za-z0-9][A-Za-z0-9_.-]*` (what `run` names instances; a rename that
-/// strays outside it can't open on another member). It ends up in this
-/// host's log and status lines.
 fn valid_instance(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && chars.all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
 }
 
-/// `open.deliver` `params` from fleet peer `peer`, checked in order: the
-/// params (strict: a `machine` or any other key is refused; `instance` an
-/// instance name, [`valid_instance`]; a URL with no control character or
-/// whitespace), `attached` (whether this host attached to `instance` on
-/// `peer` within the window), then `open::decide` at `now` (unix seconds)
-/// for its scheme and `limit` (spends this `(peer, instance)`'s token): the
-/// TTL was the sender's, so `now` is the record's time too. The job to open
-/// here: `instance` as `peer` named it and its root there as the forward
-/// target.
 pub fn receive(
     params: Value,
     peer: &str,
@@ -207,7 +155,6 @@ pub fn receive(
     if p.url.len() > MAX_URL {
         return Err(ApiError::invalid(format!("`url`: at most {MAX_URL} bytes")));
     }
-    // Before `attached`, whose refusal quotes the URL.
     if open::has_bad_chars(&p.url) {
         return Err(ApiError::invalid(open::Verdict::BadChars.log_line(&p.instance, &p.url).unwrap_or_default()));
     }
@@ -220,8 +167,6 @@ pub fn receive(
         }
         crate::config::check_profile_name(profile).map_err(|e| ApiError::invalid(format!("{e:#}")))?;
     }
-    // Before the policy: a request for an instance this host never asked
-    // about spends none of that instance's limit.
     if !attached(&p.instance) {
         return Err(ApiError::denied(format!(
             "`{peer}` asked to open {} for `{}`, which this host hasn't attached to in the last {} min",
@@ -239,10 +184,6 @@ pub fn receive(
     Ok(OpenJob { instance: p.instance, url: p.url, profile: p.profile, target: Ok(target) })
 }
 
-/// The opener's [`Forwarder`]: the registry's open forwards
-/// (`forwards::Handle::open_forward`), an instance on another member's
-/// `machine` handed through. A callback port the registry couldn't bind is
-/// `Err(None)`: its status line already said which port blocked it.
 pub fn forwarder(forwards: Option<forwards::Handle>) -> Forwarder {
     Arc::new(move |target: &ForwardTarget, lb: Loopback| {
         let Some(forwards) = &forwards else { return Err(Some("no forwards registry in this daemon".into())) };
@@ -256,12 +197,14 @@ pub fn forwarder(forwards: Option<forwards::Handle>) -> Forwarder {
         forwards
             .open_forward(req)
             .map(|o| o.host_port)
-            .map_err(|e| (!(lb.callback && e.code == "bind-failed")).then_some(e.message))
+            .map_err(|e| refusal_to_report(lb.callback, e))
     })
 }
 
-/// The production [`OpenHere`]: `open::open_here` through `forward`, on a
-/// thread of its own, its outcome told to `done`.
+fn refusal_to_report(callback: bool, e: ApiError) -> Option<String> {
+    (!(callback && e.code == "bind-failed")).then_some(e.message)
+}
+
 pub fn open_here(forward: Forwarder, log: fn(&str), done: OnDone) -> OpenHere {
     Arc::new(move |job: OpenJob| {
         let (forward, d) = (Arc::clone(&forward), Arc::clone(&done));
@@ -301,9 +244,6 @@ mod tests {
 
     type Dones = Arc<Mutex<Vec<OpenDone>>>;
 
-    /// A sender over fakes: `latest` is the instance's latest attach,
-    /// `answer` every member call's. Records the calls, the local opens and
-    /// the outcomes told; log lines go to `LINES`.
     fn sender(
         target: Result<ForwardTarget, String>,
         latest: Option<Origin>,
@@ -440,9 +380,13 @@ mod tests {
             (e.code, e.message.as_str()),
             ("denied", "`box` asked to open http://localhost:3000/ for `web-2`, which this host hasn't attached to in the last 10 min")
         );
-        // The limit isn't spent on a refused scheme, nor on an instance
-        // never attached to.
-        receive(with("url", json!("ssh://x")), "box", 1, |_| panic!("not asked"), |_| true).unwrap_err();
+    }
+
+    #[test]
+    fn a_refused_scheme_or_an_unattached_instance_spends_none_of_the_limit() {
+        let mut p = params();
+        p["url"] = json!("ssh://x");
+        receive(p, "box", 1, |_| panic!("not asked"), |_| true).unwrap_err();
         receive(params(), "box", 1, |_| panic!("not asked"), |_| false).unwrap_err();
     }
 
@@ -462,15 +406,27 @@ mod tests {
             let e = receive(with("instance", json!(name)), "box", 1_790_000_000, |_| true, |_| false).unwrap_err();
             assert_eq!(e.code, "denied", "{name}: a name, just not attached");
         }
-        // A URL with a control character: refused before `attached`, whose
-        // refusal would quote it, and escaped in the message.
-        let e = receive(with("url", json!("https://x/\r\nweb-1: opened")), "box", 1, |_| panic!("not asked"), |_| panic!("not asked"))
-            .unwrap_err();
+        assert_eq!(take(with("url", json!("https://x/a b"))).unwrap_err().code, "invalid");
+    }
+
+    #[test]
+    fn a_url_with_a_control_character_is_refused_before_attached_can_quote_it() {
+        let mut p = params();
+        p["url"] = json!("https://x/\r\nweb-1: opened");
+        let e = receive(p, "box", 1, |_| panic!("not asked"), |_| panic!("not asked")).unwrap_err();
         assert_eq!(
             (e.code, e.message.as_str()),
             ("invalid", "web-1: open refused, control characters or whitespace in the URL: https://x/\\r\\nweb-1: opened")
         );
-        assert_eq!(take(with("url", json!("https://x/a b"))).unwrap_err().code, "invalid");
+    }
+
+    #[test]
+    fn refusal_to_report_stays_silent_only_for_a_callback_bind_failure() {
+        let bind_failed = || ApiError { code: "bind-failed", message: "port 3001: address in use".into() };
+        assert_eq!(refusal_to_report(true, bind_failed()), None);
+        assert_eq!(refusal_to_report(false, bind_failed()).as_deref(), Some("port 3001: address in use"));
+        let other = ApiError { code: "invalid", message: "no".into() };
+        assert_eq!(refusal_to_report(true, other).as_deref(), Some("no"));
     }
 
     #[test]

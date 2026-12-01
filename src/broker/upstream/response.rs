@@ -1,6 +1,15 @@
 //! An upstream response: its head as strictly as a request's (one
 //! unambiguous body length or a refusal), its body de-framed, and a
-//! `Content-Encoding` sent despite `Accept-Encoding: identity` decoded.
+//! `Content-Encoding` sent despite `Accept-Encoding: identity` decoded:
+//! `gzip` and `deflate` (zlib-wrapped, as RFC 9110 defines it); `br` and
+//! `zstd` are refused, a dependency each for upstreams that ignore
+//! `identity`.
+//!
+//! [`Length`] tells the caller how to frame the body on its own connection:
+//! `Exact` leaves the headers as they are, `Unframed` (chunked upstream,
+//! delimited by the connection's end, or decoded) means dropping
+//! `Content-Length` and `Transfer-Encoding` and framing it with
+//! `broker::body::ChunkedWriter`.
 
 use std::io::{self, BufRead, Read};
 
@@ -10,29 +19,18 @@ use super::{UpstreamError, bad_response};
 use crate::broker::body::BodyReader;
 use crate::broker::head::{self, Framing, Header, MAX_HEADERS};
 
-/// Interim (1xx) responses skipped before a final one, at most.
 const MAX_INTERIM: usize = 16;
 
-/// How the body [`super::Response::body`] yields relates to the response
-/// headers, i.e. how the caller frames it on its own connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Length {
-    /// No body (`HEAD`, 204, 304).
     Empty,
-    /// Exactly the headers' `Content-Length`: they can go on as they are.
     Exact(u64),
-    /// Chunked upstream, delimited by the connection's end, or decoded: the
-    /// caller drops `Content-Length` / `Transfer-Encoding` and frames it
-    /// with `broker::body::ChunkedWriter`.
     Unframed,
 }
 
-/// A `Content-Encoding` decoded on the way. `br` and `zstd` are refused
-/// instead (a dependency each, for upstreams that ignore `identity`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
     Gzip,
-    /// zlib-wrapped, as RFC 9110 defines it (raw deflate fails to decode).
     Deflate,
 }
 
@@ -44,8 +42,6 @@ pub(super) struct Head {
     pub framing: Option<Framing>,
 }
 
-/// The final response head, after any interim ones. `framing` is `None`
-/// for a body delimited by the connection's end.
 pub(super) fn read_head<R: BufRead>(r: &mut R, head_request: bool) -> io::Result<Head> {
     for _ in 0..=MAX_INTERIM {
         let raw = head::read_raw_head(r)
@@ -126,8 +122,6 @@ fn framing(http11: bool, headers: &[Header]) -> Result<Option<Framing>, Upstream
     }
 }
 
-/// `identity` (or none) is `None`; one `gzip` / `x-gzip` / `deflate` is
-/// decoded; anything else, or a stack of codings, is refused.
 pub(super) fn content_encoding(headers: &[Header]) -> Result<Option<Encoding>, UpstreamError> {
     let codings: Vec<&[u8]> = head::list_elements(headers, "content-encoding")
         .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case(b"identity"))
@@ -143,7 +137,6 @@ pub(super) fn content_encoding(headers: &[Header]) -> Result<Option<Encoding>, U
     }
 }
 
-/// The body as the caller reads it: de-framed, then decoded.
 pub(super) fn body<R: BufRead + Send + 'static>(
     conn: R,
     framing: Option<Framing>,
@@ -317,6 +310,14 @@ mod tests {
         assert_eq!((read_all(&mut b), dec), (b"deflated".to_vec(), Some(Encoding::Deflate)));
 
         let (mut b, _, _) = body(&b"not gzip"[..], None, Some(Encoding::Gzip));
+        assert!(b.read_to_end(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn deflate_is_zlib_wrapped_so_a_raw_deflate_stream_fails() {
+        let mut raw = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        raw.write_all(b"deflated").unwrap();
+        let (mut b, _, _) = body(io::Cursor::new(raw.finish().unwrap()), None, Some(Encoding::Deflate));
         assert!(b.read_to_end(&mut Vec::new()).is_err());
     }
 }

@@ -58,7 +58,6 @@ function open(from: HTMLElement) {
   const current = findAgent(root.dataset.agent)?.id;
   for (const item of items()) item.setAttribute('aria-checked', String(item.dataset.agentPick === current));
   menu.hidden = false;
-  // Under the opener, kept inside the viewport horizontally.
   const r = from.getBoundingClientRect();
   const left = Math.min(r.left, window.innerWidth - menu.offsetWidth - 8);
   menu.style.left = `${Math.max(8, left) + window.scrollX}px`;

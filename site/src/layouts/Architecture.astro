@@ -5,6 +5,7 @@
  * (`nav.ts`), and a wider main column for the diagrams. No
  * `data-pagefind-body`, so search doesn't index them; the sitemap filters
  * them out (`astro.config.mjs`) and `noindex` keeps search engines off them.
+ * The wider grid mirrors `docs.css`'s sidebar widths at each breakpoint.
  */
 import { getCollection } from 'astro:content';
 import { ArrowLeft, ArrowRight, ArrowUpRight, ChevronRight } from '@lucide/astro';
@@ -16,7 +17,6 @@ interface Props {
   title: string;
   description: string;
   eyebrow: string;
-  /** Repo-relative source file, for the "Edit this page" link. */
   source: string;
 }
 
@@ -111,8 +111,6 @@ const next = links[i + 1];
 </Base>
 
 <style>
-  /* Wider than a docs page: no TOC column, and the diagrams want the room.
-     Mirrors docs.css's sidebar widths at each breakpoint. */
   .arc-shell {
     grid-template-columns: 260px minmax(0, 1fr);
   }

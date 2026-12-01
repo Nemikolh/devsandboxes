@@ -7,34 +7,15 @@ use std::time::{Duration, Instant};
 
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// What keeps the daemon alive, one field per row of the holder table (plus
-/// `autostart` and `updates`). A `--follow` stream is an in-flight control request, so it
-/// counts under `control`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Holders {
-    /// Connected clients: TUI, `api --stdio`, an `inbox` command, an `exec`
-    /// session using the ssh-agent relay.
     pub clients: usize,
-    /// Live port forwards, ad-hoc and configured (`forwards::Registry`).
     pub forwards: usize,
-    /// Running instances with a credential claim (the broker serves their
-    /// calls) or declaring `dispatcher` or `inbox = true`, as of the
-    /// daemon's last container poll.
     pub live_instances: usize,
-    /// In-flight control requests.
     pub control: usize,
-    /// 1 while the startup `autostart = true` pass runs (it may be creating
-    /// an instance; an idle exit would cut it off).
     pub autostart: usize,
-    /// 1 while a scheduled feature update pass runs (`serve::updates`): an
-    /// idle exit would kill its update.
     pub updates: usize,
-    /// Verb subprocesses (`run`, `rebuild`, …; `serve::verbs`) not reaped
-    /// yet, detached ones included: their client may be gone.
     pub verbs: usize,
-    /// Links this host dials (its registered machines): a member's daemon
-    /// stays up while it's in a fleet (fleet plan decision 7), or its
-    /// machines would lose it as an inbound neighbor.
     pub links: usize,
 }
 
@@ -47,16 +28,11 @@ impl Holders {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
-    /// Held (or keep-alive): no countdown running.
     Hold,
-    /// Idle, exiting in this long unless a holder shows up.
     Wait(Duration),
     Exit,
 }
 
-/// `idle_since` is the last moment a holder was seen (the daemon's start,
-/// or when the last holder left). `keep_alive` disables the exit; `timeout`
-/// is [`IDLE_TIMEOUT`] outside tests.
 pub fn decide(holders: &Holders, idle_since: Instant, now: Instant, keep_alive: bool, timeout: Duration) -> Decision {
     if keep_alive || holders.any() {
         return Decision::Hold;
@@ -116,7 +92,12 @@ mod tests {
         let start = Instant::now();
         let left = start + Duration::from_secs(590);
         assert_eq!(decide(&Holders::default(), left, left, false, T), Decision::Wait(T));
-        // A clock reading before idle_since (racing threads) is not negative idle.
+    }
+
+    #[test]
+    fn a_clock_reading_before_idle_since_is_not_negative_idle() {
+        let start = Instant::now();
+        let left = start + Duration::from_secs(590);
         assert_eq!(decide(&Holders::default(), left, start, false, T), Decision::Wait(T));
     }
 }

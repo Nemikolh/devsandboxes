@@ -4,15 +4,17 @@
 //! session ls`, pure so they unit-test without docker, plus the bounded
 //! probes themselves.
 //! The dashboard's forest and row formatting stay in `tui::procs`.
+//!
+//! A helper's output is container-controlled: parsing is lenient (a short line
+//! leaves fields empty rather than dropping a run it names), and the probes are
+//! bounded in size and time. They give `None` on any failure (no helper, one
+//! predating runs or sessions, a timeout) and on output past the cap, which is
+//! dropped whole rather than parsed cut off: the instance then shows none.
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// Parse `ps -eo pid,ppid,args` output into
-/// `(pid, ppid, args)` triples. The first line is a header and is skipped; each
-/// remaining line splits into pid, ppid, and the remainder as args. Lines with
-/// fewer than three whitespace-separated fields are skipped.
 pub fn parse_top(out: &str) -> Vec<(String, String, String)> {
     out.lines()
         .skip(1)
@@ -20,17 +22,12 @@ pub fn parse_top(out: &str) -> Vec<(String, String, String)> {
             let mut it = line.split_whitespace();
             let pid = it.next()?;
             let ppid = it.next()?;
-            // args = the remainder of the line after pid and ppid. Recover it
-            // from the original line so internal spacing in the command is kept.
             let args = remainder_after(line, pid, ppid)?;
             Some((pid.to_string(), ppid.to_string(), args.to_string()))
         })
         .collect()
 }
 
-/// The slice of `line` following the `pid` and `ppid` tokens, trimmed of the
-/// leading whitespace. `None` when the line doesn't actually contain both
-/// tokens in order (defensive; the caller already split them off).
 fn remainder_after<'a>(line: &'a str, pid: &str, ppid: &str) -> Option<&'a str> {
     let after_pid = line.trim_start().strip_prefix(pid)?;
     let after_ppid = after_pid.trim_start().strip_prefix(ppid)?;
@@ -55,19 +52,12 @@ pub struct Run {
     pub argv: String,
 }
 
-/// The runs in `devsbd run ls` output, oldest first; blank lines skipped.
-/// Lenient: a line short of fields leaves them empty rather than dropping
-/// the run (the helper's output is container-controlled, not trusted to be
-/// well-formed, but a run it names is still shown).
 pub fn parse_runs(ls: &str) -> Vec<Run> {
     ls.lines().filter(|l| !l.trim().is_empty()).map(parse_run).collect()
 }
 
-/// One `devsbd run ls` line. Split on single spaces, as the helper joins
-/// its fields, so `argv` keeps its own spacing.
 fn parse_run(line: &str) -> Run {
     let words: Vec<&str> = line.split(' ').collect();
-    // `exited N` / `killed N` are two words, `running` / `lost` one.
     let state_len = match words.get(1) {
         Some(&"exited" | &"killed") => 2,
         _ => 1,
@@ -103,14 +93,10 @@ impl Session {
     }
 }
 
-/// The sessions in `devsbd session ls` output, oldest first; blank lines
-/// skipped, short lines kept with empty fields, as [`parse_runs`].
 pub fn parse_sessions(ls: &str) -> Vec<Session> {
     ls.lines().filter(|l| !l.trim().is_empty()).map(parse_session).collect()
 }
 
-/// One `devsbd session ls` line: a run line with the attach word after
-/// the state.
 pub fn parse_session(line: &str) -> Session {
     let words: Vec<&str> = line.split(' ').collect();
     let state_len = match words.get(1) {
@@ -127,31 +113,18 @@ pub fn parse_session(line: &str) -> Session {
     }
 }
 
-/// Stdout kept from a child's `devsbd run ls` / `session ls` before it's
-/// given up on.
 const RUN_LS_CAP: usize = 64 * 1024;
 
-/// How long a child's `devsbd run ls` / `session ls` may take before it's
-/// killed.
 const RUN_LS_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// `devsbd run ls` in `container`, bounded in size and time (its output is
-/// container-controlled). `None` on any failure — no helper, one predating
-/// runs, a timeout, or output past [`RUN_LS_CAP`] (dropped whole rather than
-/// parsed cut off): the instance then just shows no runs.
 pub fn run_ls(container: &str) -> Option<String> {
     helper_ls(container, "run")
 }
 
-/// `devsbd session ls` in `container`, bounded and `None` on failure as
-/// [`run_ls`] is (a helper predating sessions included): the instance then
-/// shows no sessions.
 pub fn session_ls(container: &str) -> Option<String> {
     helper_ls(container, "session")
 }
 
-/// `devsbd <noun> ls` in `container`, bounded by [`RUN_LS_CAP`] and
-/// [`RUN_LS_TIMEOUT`].
 fn helper_ls(container: &str, noun: &str) -> Option<String> {
     let backend = super::backend();
     let mut cmd = std::process::Command::new(backend.bin());

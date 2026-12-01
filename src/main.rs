@@ -1,3 +1,16 @@
+//! The `devsandbox` CLI: clap definitions and the dispatch in `main`.
+//!
+//! Ordering in `main` is load-bearing. The build stamp is read first, before
+//! an upgrade can replace the binary file. The legacy-config rename runs here
+//! rather than in `Config::load`, which also runs on daemon threads where its
+//! notice would land unread in `serve.log`. A named verb is offered to a
+//! machine, then to the daemon (`serve::verbs_client`), and only runs here when
+//! neither takes it: as `--in-process`, or after a fallback, which never
+//! lazy-starts a daemon since nothing answered just now. `run` autostarts after
+//! itself, not before (`run web` for an autostart `web` must not create two
+//! instances) and before `ensure_running`, so the daemon's own pass finds this
+//! boot done. The dashboard and `serve` are unix-only.
+
 mod ask;
 mod broker;
 mod build_log;
@@ -25,14 +38,12 @@ mod updates;
 mod worker_policy;
 #[cfg(test)]
 mod test_support;
-// The dashboard is a client of devsandbox serve, which is unix-only.
 #[cfg(unix)]
 mod tui;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-/// The tail of a refusal for a feature not built yet: `<feature>: {NOT_SUPPORTED_YET}`.
 pub const NOT_SUPPORTED_YET: &str = "not supported yet! open an issue in https://github.com/Nemikolh/devsandboxes";
 
 use anyhow::Result;
@@ -590,16 +601,13 @@ enum AccessCommand {
     },
 }
 
-/// An instance `<name>`: one text for every command taking one.
 const NAME_HELP: &str = "Instance name, sandbox config name, or repository folder name; \
      `<machine>/<name>` for a machine's, `@/<name>` for this host's (a bare name is looked up on every machine)";
 
-/// `logs`/`inspect`'s `<name>`, which may also be a container.
 const CONTAINER_NAME_HELP: &str = "Instance name, sandbox config name, repository folder name, or devsandbox \
      container name (service containers included); `<machine>/<name>` for a machine's, `@/<name>` for this \
      host's (a bare container name is this host's)";
 
-/// `-d` on `run`, `rebuild`, `start`: one text, one behaviour.
 const DETACH_HELP: &str = "Return once the instance is registered (its name is printed); the build \
      goes on in devsandbox serve. `devsandbox logs --build <name> --follow` follows it";
 
@@ -887,7 +895,6 @@ enum RootsCommand {
     },
 }
 
-/// `<thread>`: `<owner>/<key>` (owner: instance name or id) or the id `inbox ls` shows.
 type ThreadArg = commands::inbox::ThreadArg;
 
 #[derive(Subcommand)]
@@ -969,8 +976,6 @@ enum ServiceCommand {
 }
 
 fn main() -> Result<()> {
-    // First thing: the stamp must be this binary's, read before an upgrade
-    // can replace the file.
     exe::own_build_stamp();
     let cli = Cli::parse();
     #[cfg(unix)]
@@ -978,9 +983,6 @@ fn main() -> Result<()> {
         serve::client::set_in_process();
     }
 
-    // Here rather than in `Config::load`: that also runs on daemon threads,
-    // where a notice would land in `serve.log` with no one to read it. A failure leaves the legacy file read
-    // in place, so it only warns.
     match config::migrate_legacy(&cli.dir) {
         Ok(Some(new)) => eprintln!("devsandbox: renamed config.toml to {}", new.display()),
         Ok(None) => {}
@@ -1001,18 +1003,6 @@ fn main() -> Result<()> {
         std::process::exit(2);
     };
 
-    // The five verbs and `service rebuild` (and `--machine m gc`) go to
-    // the daemon
-    // (docs/architecture/daemon/verbs.md, docs/reference/api.md *Verbs*); it runs
-    // them as `--in-process` subprocesses, which take the arms below. With
-    // no daemon to reach, `fallback` says why and they run here instead.
-    //
-    // Before that, machines (docs/architecture/daemon/machines.md): a name may be a machine's,
-    // and `--machine` runs a nameless command there. A command that ran on a
-    // machine over ssh ends here; the rest come back with their name as this
-    // host knows it. The registry is read from the file (no daemon round
-    // trip unless an inbound machine's link socket is there to ask about:
-    // `machine_names`), never under `--in-process`.
     #[cfg(unix)]
     let machines = if cli.in_process { Vec::new() } else { serve::machines::cli::machine_names() };
     #[cfg(unix)]
@@ -1034,10 +1024,7 @@ fn main() -> Result<()> {
         Some(verb) => match serve::verbs_client::run(&cli.dir, verb, &fed)? {
             serve::verbs_client::Done::Exit(code) => std::process::exit(code),
             serve::verbs_client::Done::InProcess(why) => {
-                // As the daemon's subprocesses do: a fallback never lazy
-                // starts a daemon (nothing answered just now).
                 serve::client::set_in_process();
-                // `@/x` is `x` here; a machine's name refused.
                 (serve::machines::cli::localize(command)?, Some(why))
             }
         },
@@ -1051,7 +1038,6 @@ fn main() -> Result<()> {
     match command {
         Command::Ls { json } => commands::ls::ls(&cli.dir, json),
         Command::Ps { all, json } => commands::ps::ps(&cli.dir, all, json),
-        // Placement is the daemon's: here, `--place` can only say it isn't.
         Command::Run { sandbox, name, branch, base, profile, env, dispatcher, json, reprobe, detach, place, fail_on_ask } => {
             if detach {
                 return Err(detach_refused());
@@ -1059,11 +1045,7 @@ fn main() -> Result<()> {
             if place {
                 eprintln!("note: --place needs devsandbox serve to ask the control plane: running here");
             }
-            // Taken before any work so every child process (and autostart
-            // below) writes to stderr; only the final document hits stdout.
             let json_out = json.then(json_stdout::JsonStdout::capture).transpose()?;
-            // A CLI process: the build log may tee fds 1/2 (on top of
-            // `--json`'s redirect). Autostart's runs below get their own.
             build_log::enable();
             let unapproved = match (fail_on_ask, !json && std::io::stdin().is_terminal()) {
                 (true, _) => commands::run::Unapproved::FailOnAsk,
@@ -1075,16 +1057,11 @@ fn main() -> Result<()> {
             if let (None, Ok(Some(key))) = (&json_out, &result) {
                 println!("{key}");
             }
-            // After, not before: `run web` for an autostart `web` must not
-            // create two instances. Whatever `run` returned is kept.
             commands::autostart::autostart(&cli.dir);
-            // After autostart, so the daemon's own pass finds this boot done.
             #[cfg(unix)]
             if matches!(result, Ok(Some(_))) && !in_process {
                 serve::client::ensure_running("cli");
             }
-            // Printed as `main`'s own `Err` would be, its message the
-            // daemon's `approve` answer.
             if let Err(e) = &result
                 && e.is::<commands::run::NeedsApproval>()
             {
@@ -1093,7 +1070,6 @@ fn main() -> Result<()> {
             }
             match (result?, json_out) {
                 (Some(key), Some(out)) => out.emit(&commands::run::run_record_json(&key)?),
-                // Only a written example config gets here: no instance to report.
                 (None, Some(_)) => anyhow::bail!("no instance created"),
                 (_, None) => Ok(()),
             }
@@ -1104,8 +1080,6 @@ fn main() -> Result<()> {
             }
             build_log::enable();
             let result = commands::rebuild::rebuild(&cli.dir, name, all, force, reprobe);
-            // Like `start`: the rebuilt container is up, and a dispatcher /
-            // inbox instance needs a host even with no dashboard open.
             commands::autostart::autostart(&cli.dir);
             #[cfg(unix)]
             if result.is_ok() && !in_process {
@@ -1119,8 +1093,6 @@ fn main() -> Result<()> {
         Command::Rm { name, delete_branch, keep_branch, force, fail_on_ask } => {
             let result = commands::rm::rm(&name, rm_branch_flag(delete_branch, keep_branch), force, fail_on_ask);
             match result {
-                // Printed as `main`'s own `Err` would be (`serve::verbs`
-                // parses that line), with its own exit code.
                 Err(e) if e.is::<commands::rm::NeedsAnswer>() => {
                     eprintln!("Error: {e:?}");
                     std::process::exit(commands::rm::NEEDS_ANSWER_EXIT);
@@ -1298,8 +1270,6 @@ fn main() -> Result<()> {
     }
 }
 
-/// Why an in-process verb can't take `-d`: nothing would carry the build on
-/// once this process returns. `fallback` is why the daemon wasn't reached.
 fn detach_needs_daemon(in_process_flag: bool, fallback: Option<&str>) -> anyhow::Error {
     match fallback {
         Some(why) => anyhow::anyhow!("`-d` needs devsandbox serve: {why}"),
@@ -1309,8 +1279,6 @@ fn detach_needs_daemon(in_process_flag: bool, fallback: Option<&str>) -> anyhow:
     }
 }
 
-/// `rm`'s branch flags as the answer `commands::rm::rm` takes: `None` (no
-/// flag) keeps the prompt. clap makes the two mutually exclusive.
 fn rm_branch_flag(delete_branch: bool, keep_branch: bool) -> Option<bool> {
     match (delete_branch, keep_branch) {
         (true, _) => Some(true),
@@ -1323,7 +1291,7 @@ fn rm_branch_flag(delete_branch: bool, keep_branch: bool) -> Option<bool> {
 mod tests {
     use clap::Parser;
 
-    use super::{rm_branch_flag, Cli, Command};
+    use super::{detach_needs_daemon, rm_branch_flag, Cli, Command};
 
     fn rm_flag(args: &[&str]) -> Result<Option<bool>, clap::Error> {
         let cli = Cli::try_parse_from(["devsandbox", "rm", "web"].iter().chain(args))?;
@@ -1342,6 +1310,17 @@ mod tests {
         assert_eq!(rm_flag(&["--keep-branch"]).unwrap(), Some(false));
         let err = rm_flag(&["--delete-branch", "--keep-branch"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn detach_without_the_daemon_says_why() {
+        let why = detach_needs_daemon(false, Some("no socket")).to_string();
+        assert_eq!(why, "`-d` needs devsandbox serve: no socket");
+        #[cfg(unix)]
+        {
+            assert_eq!(detach_needs_daemon(false, None).to_string(), "`-d` needs devsandbox serve");
+            assert_eq!(detach_needs_daemon(true, None).to_string(), "`-d` needs devsandbox serve, not --in-process");
+        }
     }
 
     #[cfg(unix)]
@@ -1442,7 +1421,6 @@ mod tests {
         assert!(parse(&["profile"]).is_err(), "an instance is required");
     }
 
-    /// `exec`'s (attach, sessions, session, name, command).
     type ExecArgs = (Option<Option<String>>, bool, Option<String>, String, Vec<String>);
 
     fn exec_args(args: &[&str]) -> Result<ExecArgs, clap::Error> {
@@ -1455,7 +1433,6 @@ mod tests {
         }
     }
 
-    /// `exec`'s `--end`.
     fn end_of(args: &[&str]) -> Result<Option<String>, clap::Error> {
         match Cli::try_parse_from(["devsandbox", "exec"].iter().chain(args))?.command {
             Some(Command::Exec { end, .. }) => Ok(end),
@@ -1477,7 +1454,6 @@ mod tests {
             (None, false, Some(s(id)), s("web"), vec![s("zidane")])
         );
         assert_eq!(exec_args(&["web", "--session", id]).unwrap().2, Some(s(id)));
-        // After the command starts, the flags are the command's.
         assert_eq!(exec_args(&["web", "--", "cmd", "--attach"]).unwrap(), (None, false, None, s("web"), vec![s("cmd"), s("--attach")]));
         assert_eq!(exec_args(&["web", "ls", "--sessions"]).unwrap().4, vec![s("ls"), s("--sessions")]);
         assert_eq!(end_of(&["web", "--end", id]).unwrap(), Some(s(id)));

@@ -1,56 +1,22 @@
-//! Membership changes over the links (docs/architecture/daemon/fleet.md,
-//! *Approvals* and *Pushes*; fleet plan step 10a.6, decisions 45 and 49):
+//! Membership changes over the links: the fleet's authority signs them
+//! and pushes its log to every connected machine after each one; any
+//! other member proposes them to the authority, whose key never signs on
+//! a remote request alone (docs/architecture/daemon/fleet.md,
+//! *Approvals and pushes*). A host a push misses catches up at its next
+//! link's proof.
 //!
-//! - **Signed on the authority.** `machine rm <m>` there ([`revoke`]), its
-//!   `machine key rotate` ([`rotate`]) or an approved proposal
-//!   ([`approve`]) appends the entry, signed with this host's key, and
-//!   stores it through the adopt path (`membership_api::adopt`, which
-//!   writes `control_plane` from the log and promotes a rotated key); a revoke then
-//!   runs the removal (`super::leave`).
-//! - **Pushed.** After every signed change the authority sends its log to
-//!   every connected machine ([`push`], `fleet.sync`). A host that takes
-//!   newer entries from a `fleet.sync` sends them on to its other connected
-//!   machines, off the request thread; one not reached catches up at its
-//!   next link's head comparison (`fleet::proof`).
-//! - **Proposed elsewhere.** On another member the change goes to the
-//!   authority as `fleet.propose` over any path ([`propose`]: a direct link
-//!   while up, else a route), queued there (`fleet::proposals`)
-//!   with a desktop notification until the user runs `devsandbox machine
-//!   approve|deny <id>` there (`membership.approve|deny`). The authority's
-//!   key never signs on a remote request alone.
-//! - **Key rotation.** `membership.rotate` makes the next key
-//!   (`member.key.next`, reused while one is pending) and countersigns it
-//!   with the key. On the authority the `rotate` is signed with the old
-//!   key, stored (promoting the next key) and pushed; elsewhere it's
-//!   proposed, and the member promotes the next key when a log listing it
-//!   reaches it (`fleet.sync`, a link's sync: `membership_api::settle`).
-//!   A host that promoted ends every link it's on (`Ctx::key_rotated`),
-//!   after its push (the authority) or its answer and onward push (a
-//!   member's `fleet.sync`), so each redials proving the new key.
-//! - **Control-plane move.** `membership.controlPlane {name}` ([`control_plane`]) signs a `control_plane` entry on
-//!   the authority, else proposes it there. A host follows a control-plane change
-//!   (`Ctx::control_plane_changed`: `control_plane` kept, every link ended so both ends redial
-//!   saying it) only once the change has left it (fleet plan decision 69):
-//!   the authority after its push, a member a `fleet.sync` moved after its
-//!   onward push and its answer (`After::ControlPlane`). Cycling first would cut
-//!   the links carrying it; a host it misses learns it at its next link's
-//!   proof (`fleet::proof::control_plane_moved`).
-//! - **Config versions.** A `run`/`rebuild`/`start` typed on the
-//!   authority ([`sign_config`], called by `serve::daemon`'s verb path)
-//!   first signs its config root's hash as the root's next `config`
-//!   version when it differs from the latest, and pushes it. Never
-//!   proposed: only the authority's own verbs sign. A host a push (or a
-//!   flood) leaves with a head not installed installs it from the sender
-//!   before it answers or sends the log on ([`sync`]), the answer saying
-//!   what didn't install, so a push that reached a machine left the config
-//!   there, and one that didn't names it. The machines a version's push
-//!   missed are kept in memory ([`CONFIG_MISSED`]): a verb on an unchanged
-//!   root pushes the log again to those only, the retry, and to none when
-//!   none is kept.
-//! - **The fleet's build.** The authority's daemon pins its own build as
-//!   the next `build` entry ([`sign_build`], over the pure [`plan_pin`]) at
-//!   its start and when its link to the control plane comes up, and pushes
-//!   it; a dev build only where the control plane can run it.
+//! A host follows what a change it stored does to its links (a moved
+//! control plane, its own key rotated: every link ends and redials) only
+//! once the change has left it: cycling first would cut the links
+//! carrying it.
+//!
+//! Config versions and build pins are signed by the authority's own verbs
+//! and daemon only, never proposed. A `fleet.sync` installs a moved config
+//! head before it answers or sends the log on, so a push that reached a
+//! machine left the config there, and one that didn't names it. The
+//! machines a version's push missed are kept in memory per data dir (so
+//! daemons sharing a process keep theirs apart) for a verb on the
+//! unchanged root to re-send to.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -74,12 +40,8 @@ use crate::serve::fleet::proposals::{self, Change, Proposal};
 
 type Answer = Result<Value, ApiError>;
 
-/// How long a push waits for each `fleet.sync` answer. A receiver whose
-/// log took a moved `config` head installs it before answering
-/// ([`sync`]): pulling a bundle of up to `code::ROOT_TAR_LIMIT` bytes from
-/// this host (each read bounded by `code::SEND_WRITE_WAIT`), unpacking and
-/// re-hashing it. Far over `Timing::call`, whose timeout would end the link
-/// mid-install; a 256 MiB bundle in 10 minutes needs about 0.45 MB/s.
+const ALL_MACHINES: &str = "*";
+
 pub const SYNC_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// What a change signed on the authority did: `machines.rm`'s answer
@@ -161,8 +123,6 @@ pub struct RotateProposed {
     pub proposed: Proposed,
 }
 
-/// Run `method` if it's one of the local
-/// `membership.pending|approve|deny|rotate|controlPlane|propose`; `None` otherwise.
 pub fn call(method: &str, params: Value, ctx: &Ctx) -> Option<Answer> {
     let answer = match method {
         "membership.rotate" => parse::<Empty>(params).and_then(|_| rotate(ctx)).and_then(to_value),
@@ -176,8 +136,6 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Option<Answer> {
     Some(answer)
 }
 
-/// `fleet.propose` / `fleet.sync` from link peer `from`, admitted
-/// (`fleet::lent::admit_fleet`).
 pub fn fleet_call(method: &str, params: Value, from: &str, ctx: &Ctx) -> Result<(Value, Option<After>), ApiError> {
     match method {
         "fleet.propose" => queue(params, from, ctx).map(|v| (v, None)),
@@ -221,9 +179,7 @@ pub struct Queued {
 pub struct Synced {
     pub changed: bool,
     pub head: crate::serve::fleet::membership::Head,
-    /// Each config head due here (`mesh::due`) that the sync's install
-    /// (`Ctx::log_from`) left uninstalled, and why: [`push`] counts the
-    /// answer a miss.
+    /// Each config head due here that the sync left uninstalled, and why.
     #[serde(default)]
     pub install_error: Option<String>,
 }
@@ -240,8 +196,6 @@ fn no_log() -> ApiError {
     ApiError::failed("this host is in no fleet's membership log")
 }
 
-/// This host's member name and stored log, when it's the log's authority
-/// (by its name and key); `denied` naming the authority otherwise.
 fn on_authority(ctx: &Ctx) -> Result<(String, Stored), ApiError> {
     let path = leave::member_toml(ctx)?;
     let (me, key) = membership_api::own(path, &ctx.hostname)?;
@@ -255,11 +209,6 @@ fn on_authority(ctx: &Ctx) -> Result<(String, Stored), ApiError> {
     }
 }
 
-/// `op` signed with this host's key (the authority's) and stored through
-/// the adopt path (`control_plane` written from the log). What the store did, for the
-/// caller to [`follow`] once it has pushed: the control plane written (`Taken::control_plane`),
-/// a `rotate` of this host's own key promoting its next key
-/// (`Taken::rotated`).
 fn sign(ctx: &Ctx, me: &str, mut stored: Stored, op: Op) -> Result<membership_api::Taken, ApiError> {
     let path = leave::member_toml(ctx)?;
     let (_, signer) = membership_api::own(path, &ctx.hostname)?;
@@ -267,10 +216,6 @@ fn sign(ctx: &Ctx, me: &str, mut stored: Stored, op: Op) -> Result<membership_ap
     membership_api::adopt(path, &ctx.hostname, &stored)
 }
 
-/// What a [`sign`] stored, followed by the links once its push is out
-/// (fleet plan decision 69): the control plane (a move ends every link, so both ends
-/// redial saying it), a promoted key (every link ends, redialing to prove
-/// it). Each entry does one or neither.
 fn follow(ctx: &Ctx, taken: &membership_api::Taken) {
     (ctx.control_plane_changed)(taken.control_plane.clone());
     if taken.rotated {
@@ -278,7 +223,6 @@ fn follow(ctx: &Ctx, taken: &membership_api::Taken) {
     }
 }
 
-/// [`sign`], then [`push`] over the links as they are, then [`follow`].
 fn sign_and_push(ctx: &Ctx, me: &str, stored: Stored, op: Op) -> Result<(Stored, Vec<String>, Vec<Missed>), ApiError> {
     let taken = sign(ctx, me, stored, op)?;
     let (pushed, unpushed) = ctx.links.as_ref().map(|l| push(l, &taken.stored, None)).unwrap_or_default();
@@ -286,19 +230,11 @@ fn sign_and_push(ctx: &Ctx, me: &str, stored: Stored, op: Op) -> Result<(Stored,
     Ok((taken.stored, pushed, unpushed))
 }
 
-/// One machine's outcome of a `fleet.sync` ([`sync_each`]).
 enum Reply {
-    /// It answered: it took the log. Its answer, or why it doesn't parse.
     Answered(Result<Synced, String>),
-    /// No answer: its link isn't up, or the call failed or timed out.
     Unreached(String),
 }
 
-/// `stored` sent to each machine `links` holds that `to` picks
-/// (`fleet.sync`, one at a time, each answer waited for up to
-/// [`SYNC_WAIT`]), with each one's [`Reply`]; an answered one's link
-/// lists its roots again (`Handle::relist`). `Err` when the log doesn't
-/// encode, nothing sent.
 fn sync_each(links: &Handle, stored: &Stored, to: impl Fn(&str) -> bool) -> Result<Vec<(String, Reply)>, String> {
     let params = serde_json::to_value(stored.to_wire()).map_err(|e| format!("cannot encode the log: {e}"))?;
     let mut replies = Vec::new();
@@ -318,15 +254,10 @@ fn sync_each(links: &Handle, stored: &Stored, to: impl Fn(&str) -> bool) -> Resu
     Ok(replies)
 }
 
-/// `stored` sent to every machine `links` holds but `except`
-/// ([`sync_each`]): those it reached, and those it didn't, with why. An
-/// answered machine is reached (a membership change, a flood: the change
-/// is there), whatever its answer says of configs; a config version's push
-/// is [`push_config`].
 pub fn push(links: &Handle, stored: &Stored, except: Option<&str>) -> (Vec<String>, Vec<Missed>) {
     let replies = match sync_each(links, stored, |n| except != Some(n)) {
         Ok(r) => r,
-        Err(error) => return (Vec::new(), vec![Missed { name: "*".into(), error }]),
+        Err(error) => return (Vec::new(), vec![Missed { name: ALL_MACHINES.into(), error }]),
     };
     let (mut pushed, mut missed) = (Vec::new(), Vec::new());
     for (name, reply) in replies {
@@ -338,18 +269,12 @@ pub fn push(links: &Handle, stored: &Stored, except: Option<&str>) -> (Vec<Strin
     (pushed, missed)
 }
 
-/// Why a config version's push left a machine without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissKind {
-    /// No answer (its link down, the call failed or timed out): the log,
-    /// and so the version, may not be there.
     NotReached,
-    /// It answered without the version installed (`Synced::install_error`),
-    /// or with an answer that doesn't parse.
     NotInstalled,
 }
 
-/// A machine a config version's push ([`push_config`]) missed, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigMiss {
     pub name: String,
@@ -357,14 +282,10 @@ pub struct ConfigMiss {
     pub kind: MissKind,
 }
 
-/// A config version's push ([`sign_config`]): `stored` sent to every
-/// machine `links` holds, or only to `only`'s ([`sync_each`]). The
-/// machines it missed: not reached, or answered without every config head
-/// of `stored` installed. A machine missing from the answer has it.
 fn push_config(links: &Handle, stored: &Stored, only: Option<&BTreeSet<String>>) -> Vec<ConfigMiss> {
     let replies = match sync_each(links, stored, |n| only.is_none_or(|o| o.contains(n))) {
         Ok(r) => r,
-        Err(error) => return vec![ConfigMiss { name: "*".into(), error, kind: MissKind::NotReached }],
+        Err(error) => return vec![ConfigMiss { name: ALL_MACHINES.into(), error, kind: MissKind::NotReached }],
     };
     let miss = |name, error, kind| Some(ConfigMiss { name, error, kind });
     replies
@@ -378,26 +299,14 @@ fn push_config(links: &Handle, stored: &Stored, only: Option<&BTreeSet<String>>)
         .collect()
 }
 
-/// Per `(member.toml, root name)` (one daemon's data dir, so daemons
-/// sharing a process, as tests do, keep theirs apart): the version a
-/// config root's last push was of, and the machines it missed
-/// ([`push_config`]); none kept when it missed none. What a verb on the
-/// unchanged root re-sends to ([`sign_config`]). In memory only: a
-/// restarted daemon forgets it, and a link-up follows the configs anyway
-/// (`Ctx::log_from`).
 static CONFIG_MISSED: Mutex<Missing> = Mutex::new(BTreeMap::new());
 
 type Missing = BTreeMap<(PathBuf, String), (u64, BTreeSet<String>)>;
 
-/// `key`'s machines kept in `map` as missing `version` (pure); none when
-/// what's kept is another version's.
 fn missing(map: &Missing, key: &(PathBuf, String), version: u64) -> BTreeSet<String> {
     map.get(key).filter(|(v, _)| *v == version).map(|(_, m)| m.clone()).unwrap_or_default()
 }
 
-/// `missed`, a push of `key`'s `version`, kept in `map` as what it misses
-/// (pure), unless a newer version's is kept (a sign that raced a re-send);
-/// nothing missed drops the key.
 fn keep_missing(map: &mut Missing, key: (PathBuf, String), version: u64, missed: &[ConfigMiss]) {
     if map.get(&key).is_some_and(|(v, _)| *v > version) {
         return;
@@ -414,9 +323,6 @@ fn config_missed() -> std::sync::MutexGuard<'static, Missing> {
     CONFIG_MISSED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// On the authority: `name`'s key revoked (signed, unless the log already
-/// revokes `name`: a retry), the log pushed, then the removal: here when
-/// this host is the control plane, else the control plane's `fleet.rm` (which the push let in).
 pub fn revoke(ctx: &Ctx, name: &str) -> Result<Signed, ApiError> {
     let (me, stored) = on_authority(ctx)?;
     let (pushed, unpushed) = if stored.log.revoked_name(name) {
@@ -457,9 +363,6 @@ pub fn revoke(ctx: &Ctx, name: &str) -> Result<Signed, ApiError> {
     Ok(Signed { name: name.into(), change: format!("revoke `{name}`"), pushed, unpushed, removed, error })
 }
 
-/// On the authority: `change` from member `from` (an introduction promoted
-/// to an `add`, a member's `rotate` of its own key, a `control_plane`) signed, the log
-/// pushed, then followed here.
 fn sign_change(ctx: &Ctx, from: &str, change: &Change) -> Result<Signed, ApiError> {
     let (me, stored) = on_authority(ctx)?;
     let m = stored.log.membership().expect("on_authority checked");
@@ -469,24 +372,11 @@ fn sign_change(ctx: &Ctx, from: &str, change: &Change) -> Result<Signed, ApiErro
     Ok(Signed { name: change.subject().to_string(), change: what, pushed, unpushed, removed: None, error: None })
 }
 
-/// What a verb or a `machine add` typed here did to a config root's
-/// version ([`sign_config`], [`sign_configs`]), for `serve.log` and the
-/// verb's own output or the add's `configs` ([`ConfigSigned::notes`]). `root` is the root's name in the log (its
-/// directory's name).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigSigned {
-    /// Signed and pushed; `unpushed` are the machines that don't have
-    /// `version`: the push didn't reach them, or their install failed
-    /// ([`push_config`]). A machine it reached installed it.
     Signed { root: String, version: u64, unpushed: Vec<ConfigMiss> },
-    /// The root unchanged (`version` its head), the log pushed again to
-    /// the machines the last push missed ([`CONFIG_MISSED`]): the retry.
-    /// `unpushed` as for `Signed`, those it missed again.
     Resent { root: String, version: u64, unpushed: Vec<ConfigMiss> },
     Failed { root: String, error: String },
-    /// This host is in a fleet but isn't its authority `authority`: what
-    /// it types signs nothing. Never for a root that is a signed config
-    /// already ([`sign_config`], [`authority_elsewhere`]).
     NotAuthority { root: String, authority: String },
 }
 
@@ -495,9 +385,6 @@ impl ConfigSigned {
         ConfigSigned::Failed { root: root.into(), error }
     }
 
-    /// Its `serve.log` lines (pure): a sign, and in one more line the
-    /// machines its push missed; a re-send's misses; a failure. A
-    /// non-authority logs nothing (said to the verb only).
     pub fn log_lines(&self) -> Vec<String> {
         let listed = |unpushed: &[ConfigMiss]| {
             let missed: Vec<String> = unpushed
@@ -525,7 +412,6 @@ impl ConfigSigned {
         }
     }
 
-    /// The `note:` lines a verb's output starts with (pure).
     pub fn notes(&self) -> Vec<String> {
         let missed = |root: &str, version: u64, m: &ConfigMiss| match m.kind {
             MissKind::NotReached => format!("note: `{}` not reached, config `{root}` v{version} not sent: {}", m.name, m.error),
@@ -537,7 +423,6 @@ impl ConfigSigned {
                 lines.extend(unpushed.iter().map(|m| missed(root, *version, m)));
                 lines
             }
-            // Every machine it went to has it now: nothing to say.
             ConfigSigned::Resent { unpushed, .. } if unpushed.is_empty() => Vec::new(),
             ConfigSigned::Resent { root, version, unpushed } => {
                 let mut lines = vec![format!("note: config `{root}` v{version} re-sent")];
@@ -552,13 +437,6 @@ impl ConfigSigned {
     }
 }
 
-/// The fleet's authority, when this host is in a fleet (a membership log)
-/// but isn't it, and `name` (a machine's root's name) is no config in that
-/// log: what it types signs no config ([`sign_config`]). A name the log
-/// has is a config the authority signs, which the machine runs from its
-/// copy: the setup order is right, nothing to say. The name alone decides,
-/// not where the machine's path is: this host can't know that machine's
-/// data dir, so a `mesh/tree/` check on its path would be a guess.
 pub fn authority_elsewhere(ctx: &Ctx, name: &str) -> Option<String> {
     let path = leave::member_toml(ctx).ok()?;
     let (me, key) = membership_api::own(path, &ctx.hostname).ok()?;
@@ -572,42 +450,16 @@ pub fn authority_elsewhere(ctx: &Ctx, name: &str) -> Option<String> {
     }
 }
 
-/// The local config root this host bound root name `name` to
-/// ([`mesh::bound_root`]): what a verb typed here for a machine signs
-/// ([`sign_config`]) when its remote root has that name. `None` when
-/// unbound, or this host is in no fleet.
 pub fn bound_root(ctx: &Ctx, name: &str) -> Option<PathBuf> {
     let data = leave::member_toml(ctx).ok()?.parent()?;
     mesh::bound_root(data, name).ok()?
 }
 
-/// [`bound_root`], only while this host is the fleet's authority: where
-/// its `run` aimed at a machine's copy of `name` brings the folders from
-/// (`code::folders::bring`).
 pub fn authority_root(ctx: &Ctx, name: &str) -> Option<PathBuf> {
     on_authority(ctx).ok()?;
     bound_root(ctx, name)
 }
 
-/// Before a `run`/`rebuild`/`start` typed here: config root `root`
-/// (absolute) bundled ([`mesh::collect`]) and, when the bundle's hash isn't
-/// the root's latest `config` entry's, the bundle stored
-/// ([`mesh::store`], next to `member.toml`) then signed as the next
-/// version (1 for the first) and pushed, the machines the push missed
-/// kept ([`CONFIG_MISSED`]). `None`, nothing bundled: this
-/// host is in no fleet, or `root` holds no config file (the verb says
-/// why). When the hash is the latest's, nothing is signed but the bundle
-/// is stored again, and the log pushed again to the machines the last
-/// push of the version missed, those it misses again kept (`Resent`;
-/// `None` with none kept or no links): a machine whose last install
-/// failed, or that the last push didn't reach, retries it now, and the
-/// verb waits on no other. `NotAuthority` when
-/// this host is in a fleet whose authority is another member, unless
-/// `root` is a signed config's copy here ([`mesh::copy_of`], the copy
-/// itself): that one is signed, by the authority. A config
-/// that doesn't load is `Failed`, nothing signed. So is a name bound to
-/// another root: the first canonical path a name is signed from keeps it
-/// ([`mesh::bind`], recorded before that first entry is signed).
 pub fn sign_config(ctx: &Ctx, root: &Path) -> Option<ConfigSigned> {
     let path = leave::member_toml(ctx).ok()?;
     let (me, key) = membership_api::own(path, &ctx.hostname).ok()?;
@@ -649,9 +501,6 @@ pub fn sign_config(ctx: &Ctx, root: &Path) -> Option<ConfigSigned> {
     let hash = bundle.hash();
     let current = stored.log.membership().expect("checked").config.get(name).copied();
     if let Some((version, _)) = current.filter(|(_, h)| *h == hash) {
-        // Nothing to sign, but the stored bundle peers pull is rewritten
-        // when it's missing or damaged (`mesh::store` keeps an intact
-        // one), else this host would serve a bad one until the next edit.
         if let Err(e) = mesh::store(data, &bundle) {
             return Some(ConfigSigned::failed(name, format!("{e:#}")));
         }
@@ -661,8 +510,7 @@ pub fn sign_config(ctx: &Ctx, root: &Path) -> Option<ConfigSigned> {
         if due.is_empty() {
             return None;
         }
-        // `*`: the last push didn't encode the log, so it reached no one.
-        let unpushed = push_config(links, &stored, (!due.contains("*")).then_some(&due));
+        let unpushed = push_config(links, &stored, (!due.contains(ALL_MACHINES)).then_some(&due));
         keep_missing(&mut config_missed(), key, version, &unpushed);
         return Some(ConfigSigned::Resent { root: name.into(), version, unpushed });
     }
@@ -675,7 +523,6 @@ pub fn sign_config(ctx: &Ctx, root: &Path) -> Option<ConfigSigned> {
         return Some(ConfigSigned::failed(name, format!("{e:#}")));
     }
     let version = current.map_or(1, |(v, _)| v + 1);
-    // `sign_and_push`, but a machine whose install failed is a miss.
     let taken = match sign(ctx, &me, stored, Op::Config { root: name.into(), version, hash }) {
         Ok(t) => t,
         Err(e) => return Some(ConfigSigned::failed(name, e.message)),
@@ -686,11 +533,6 @@ pub fn sign_config(ctx: &Ctx, root: &Path) -> Option<ConfigSigned> {
     Some(ConfigSigned::Signed { root: name.into(), version, unpushed })
 }
 
-/// [`sign_config`] of each of `roots`, in order, keeping what's worth
-/// saying: no `None` (no fleet, no config file) and no `NotAuthority` (a
-/// `machine add` on a member that isn't the authority signs nothing, and
-/// says nothing of it). `machine add` on the authority
-/// (docs/architecture/daemon/decisions.md#signed-configs).
 pub fn sign_configs(ctx: &Ctx, roots: &[PathBuf]) -> Vec<ConfigSigned> {
     roots
         .iter()
@@ -699,27 +541,14 @@ pub fn sign_configs(ctx: &Ctx, roots: &[PathBuf]) -> Vec<ConfigSigned> {
         .collect()
 }
 
-/// What the authority does about pinning its own build ([`plan_pin`], pure).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinPlan {
-    /// The latest pin is this build already.
     Nothing,
-    /// Pin this dev build (its copy kept first).
     Dev(Pin),
-    /// Pin release `semver`, once its `SHA256SUMS` is fetched and verified.
     Published { semver: String },
-    /// Not pinned, and why.
     Skip(String),
 }
 
-/// Whether the authority pins its build (pure): `own` its [`Build`] on
-/// `platform` (`update::platform_of`) with binary sha256 `sha256`, against
-/// the log's `latest` pin. A published build is pinned by release unless
-/// the latest pin is that release. A dev build is its bytes: pinned unless
-/// the latest pin is it, and only where the control plane can run it: this
-/// host is the control plane (`is_control_plane`), or the control plane's
-/// platform, as its link's `Hello` says (`control_plane_platform`; `None`:
-/// no link up to it, unknown), is `platform`.
 pub fn plan_pin(
     own: &Build,
     platform: &str,
@@ -751,32 +580,21 @@ pub fn plan_pin(
     PinPlan::Dev(pin)
 }
 
-/// This daemon's own build, as [`sign_build`] pins it.
 pub struct OwnBuild<'a> {
-    /// Its `fleet::update::HELLO`.
     pub hello: &'a str,
-    /// Its binary (`commands::fleet_link::own_binary`), what a dev pin keeps
-    /// a copy of, and that binary's sha256.
     pub binary: &'a Path,
     pub sha256: [u8; 32],
-    /// How a published build's `SHA256SUMS` is fetched (`update::Release`).
     pub release: &'a dyn update::Steps,
 }
 
-/// What [`sign_build`] did, for `serve.log` ([`BuildSigned::log_lines`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildSigned {
-    /// Signed as the `version`th pin and pushed; `unpushed` the machines the
-    /// push missed (they catch up at their next link).
     Signed { version: u64, pin: Pin, unpushed: Vec<Missed> },
-    /// Not pinned ([`PinPlan::Skip`]).
     Skipped(String),
-    /// The pin couldn't be made or signed; the next trigger tries again.
     Failed(String),
 }
 
 impl BuildSigned {
-    /// Its `serve.log` lines (pure).
     pub fn log_lines(&self) -> Vec<String> {
         match self {
             BuildSigned::Signed { version, pin, unpushed } => {
@@ -793,10 +611,6 @@ impl BuildSigned {
     }
 }
 
-/// The skip reason the daemon keeps after a [`sign_build`] that answered
-/// `outcome`, `last` the one kept before (pure; `member.get`'s
-/// `pin_skipped`): a skip's why; cleared by a signed pin or none due
-/// (`None`); a failure keeps the last (it says nothing of the guard).
 pub fn pin_skipped(last: Option<String>, outcome: Option<&BuildSigned>) -> Option<String> {
     match outcome {
         Some(BuildSigned::Skipped(why)) => Some(why.clone()),
@@ -805,16 +619,6 @@ pub fn pin_skipped(last: Option<String>, outcome: Option<&BuildSigned>) -> Optio
     }
 }
 
-/// On the fleet's authority: this daemon's build `own` pinned as the next
-/// `build` entry when [`plan_pin`] says so, then pushed like a membership
-/// change ([`push`]). `control_plane`: the control plane's member name
-/// and platform, from its link's `Hello`, when that link just came up
-/// (`None`: unknown; one naming another member than the log's control
-/// plane counts as unknown). A dev pin keeps a copy of the binary first
-/// (`update::keep_build`, under the data dir); a published pin fetches
-/// the release's `SHA256SUMS` and checks its signature
-/// (`update::release_sums_sha256`). `None`: this host is in no fleet,
-/// isn't its authority, or the latest pin is this build.
 pub fn sign_build(ctx: &Ctx, control_plane: Option<(&str, &str)>, own: &OwnBuild) -> Option<BuildSigned> {
     let path = leave::member_toml(ctx).ok()?;
     let (me, key) = membership_api::own(path, &ctx.hostname).ok()?;
@@ -851,22 +655,12 @@ pub fn sign_build(ctx: &Ctx, control_plane: Option<(&str, &str)>, own: &OwnBuild
     Some(BuildSigned::Signed { version, pin, unpushed })
 }
 
-/// The config roots a `machine add` here signs ([`roots_to_sign`] over
-/// `ctx`'s home, `member.toml`'s `roots` and its data dir). A
-/// `member.toml` that doesn't load picks no roots.
 pub fn add_roots(ctx: &Ctx) -> Vec<PathBuf> {
     let member = ctx.member.as_deref();
     let picked = member.and_then(|m| member::load(m).ok().flatten()).map(|m| m.roots).unwrap_or_default();
     roots_to_sign(ctx.home.as_deref(), &picked, member.and_then(Path::parent))
 }
 
-/// What a `machine add` on the authority signs (fleet driver decision 1):
-/// `~/.devsandboxes` under `home` when it's a directory, then `picked`
-/// (`member.toml`'s `roots`), canonicalized (one that doesn't resolve kept
-/// as given: [`sign_config`] says why), deduplicated in order, less a
-/// signed config's copy under data dir `data` ([`mesh::copy_of`]). Never
-/// `state.toml`'s other config dirs: the first sign binds a root's name
-/// for good ([`mesh::bind`]), so only roots the user put forward are.
 pub fn roots_to_sign(home: Option<&Path>, picked: &[PathBuf], data: Option<&Path>) -> Vec<PathBuf> {
     let home = home.map(|h| h.join(".devsandboxes")).filter(|d| d.is_dir());
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -882,9 +676,6 @@ pub fn roots_to_sign(home: Option<&Path>, picked: &[PathBuf], data: Option<&Path
     roots
 }
 
-/// Whether `me` (key `key`) can rotate its key in `stored`'s log (pure):
-/// only a member of the log, by that key. A host only introduced (capped)
-/// has no log key to rotate; one in no log has none either.
 pub fn can_rotate(stored: Option<&Stored>, me: &str, key: &PublicKey) -> Result<(), ApiError> {
     let Some(s) = stored.filter(|s| s.log.membership().is_some()) else { return Err(no_log()) };
     let m = s.log.membership().expect("filtered");
@@ -901,35 +692,24 @@ pub fn can_rotate(stored: Option<&Stored>, me: &str, key: &PublicKey) -> Result<
     Err(ApiError::denied(format!("`{me}` (this key) isn't a member of its fleet's membership log: it has no key there to rotate")))
 }
 
-/// What `membership.rotate` ([`plan_rotate`]) or `membership.controlPlane`
-/// ([`plan_control_plane`]) does (pure): the entry checked against the log, signed
-/// here on the authority, else proposed to it.
-pub enum RotatePlan {
+pub enum SignOrPropose {
     Sign(Op),
     Propose { authority: String, change: Change },
 }
 
-/// `membership.rotate`'s, once [`can_rotate`] holds: the `rotate` of `me`'s
-/// key (`key`) to `next`, countersigned by `key`.
-pub fn plan_rotate(stored: &Stored, me: &str, key: &SigningKey, next: &PublicKey) -> Result<RotatePlan, ApiError> {
+pub fn plan_rotate(stored: &Stored, me: &str, key: &SigningKey, next: &PublicKey) -> Result<SignOrPropose, ApiError> {
     can_rotate(Some(stored), me, &key.public_key())?;
     let m = stored.log.membership().expect("can_rotate checked");
     let by_old = countersign_rotate(&m.genesis, me, next, key);
     let change = Change::Rotate { name: me.to_string(), old: key.public_key(), new: *next, by_old };
     let op = proposals::check(m, me, &change).map_err(ApiError::invalid)?;
     Ok(match leave::authority_of(Some(stored), me, &key.public_key()) {
-        Authority::This => RotatePlan::Sign(op),
-        Authority::Other(a) => RotatePlan::Propose { authority: a.to_string(), change },
+        Authority::This => SignOrPropose::Sign(op),
+        Authority::Other(a) => SignOrPropose::Propose { authority: a.to_string(), change },
         Authority::None => return Err(no_log()),
     })
 }
 
-/// `membership.rotate`: this host's next key (`member.key.next`; a pending
-/// one is reused), its `rotate` signed here on the authority (with the old
-/// key; storing it promotes the next key, the push sends it on) or proposed
-/// to the authority over any path ([`propose`], collapsing with a
-/// pending one). Refused for a capped member or one in no log, before any
-/// key is made.
 pub fn rotate(ctx: &Ctx) -> Result<Rotation, ApiError> {
     let path = leave::member_toml(ctx)?;
     let (me, key) = membership_api::own(path, &ctx.hostname)?;
@@ -940,23 +720,19 @@ pub fn rotate(ctx: &Ctx) -> Result<Rotation, ApiError> {
     let next = store.next_key().map_err(ApiError::internal)?.public_key();
     let (key_text, fingerprint) = (next, next.fingerprint());
     match plan_rotate(&stored, &me, &key, &next)? {
-        RotatePlan::Sign(op) => {
+        SignOrPropose::Sign(op) => {
             let what = op.to_string();
             let taken = sign(ctx, &me, stored, op)?;
             let (_, now) = membership_api::own(path, &ctx.hostname)?;
             if now.public_key() != next {
                 return Err(ApiError::internal(anyhow::anyhow!("the rotate is stored, but {} isn't promoted", store.next_path().display())));
             }
-            // The push first, over the links as they are (each peer proved
-            // and holds the old key, which its log still lists), so every
-            // peer holds the `rotate` before the links end and redial
-            // proving the new key.
             let (pushed, unpushed) = ctx.links.as_ref().map(|l| push(l, &taken.stored, None)).unwrap_or_default();
             follow(ctx, &taken);
             let signed = Signed { name: me, change: what, pushed, unpushed, removed: None, error: None };
             Ok(Rotation::Rotated(Rotated { key: key_text, fingerprint, signed }))
         }
-        RotatePlan::Propose { authority, change } => {
+        SignOrPropose::Propose { authority, change } => {
             let id = propose(ctx, &authority, change)?;
             let proposed = Proposed { name: me, authority, id: Some(id), error: None };
             Ok(Rotation::Proposed(RotateProposed { key: key_text, fingerprint, proposed }))
@@ -964,11 +740,7 @@ pub fn rotate(ctx: &Ctx) -> Result<Rotation, ApiError> {
     }
 }
 
-/// `membership.controlPlane`'s plan (pure): a `control_plane` entry moving the role to `name`,
-/// asked by `me` (key `key`), a member of `stored`'s log by that key (an
-/// introduced host or one in no log has no say in it), checked against the
-/// log ([`proposals::check`]: `name` a member, not the control plane already).
-pub fn plan_control_plane(stored: Option<&Stored>, me: &str, key: &PublicKey, name: &str) -> Result<RotatePlan, ApiError> {
+pub fn plan_control_plane(stored: Option<&Stored>, me: &str, key: &PublicKey, name: &str) -> Result<SignOrPropose, ApiError> {
     let Some(s) = stored.filter(|s| s.log.membership().is_some()) else { return Err(no_log()) };
     let m = s.log.membership().expect("filtered");
     if m.key_of(me) != Some(*key) {
@@ -984,39 +756,29 @@ pub fn plan_control_plane(stored: Option<&Stored>, me: &str, key: &PublicKey, na
     let change = Change::ControlPlane { name: name.to_string() };
     let op = proposals::check(m, me, &change).map_err(ApiError::invalid)?;
     Ok(match leave::authority_of(Some(s), me, key) {
-        Authority::This => RotatePlan::Sign(op),
-        Authority::Other(a) => RotatePlan::Propose { authority: a.to_string(), change },
+        Authority::This => SignOrPropose::Sign(op),
+        Authority::Other(a) => SignOrPropose::Propose { authority: a.to_string(), change },
         Authority::None => return Err(no_log()),
     })
 }
 
-/// `membership.controlPlane {name}`: the fleet's control-plane role moved to member `name`. On
-/// the authority the `control_plane` entry is signed, stored, pushed over the links as
-/// they are, and only then followed here (every link cycled, so the push
-/// isn't cut); elsewhere it's proposed to the authority over any path
-/// ([`propose`], collapsing with a pending one of the same name).
 pub fn control_plane(ctx: &Ctx, name: &str) -> Result<ControlPlaneMove, ApiError> {
     let path = leave::member_toml(ctx)?;
     let (me, key) = membership_api::own(path, &ctx.hostname)?;
     let stored = membership_api::load(path)?;
     match plan_control_plane(stored.as_ref(), &me, &key.public_key(), name)? {
-        RotatePlan::Sign(op) => {
+        SignOrPropose::Sign(op) => {
             let what = op.to_string();
             let (_, pushed, unpushed) = sign_and_push(ctx, &me, stored.expect("plan_control_plane checked"), op)?;
             Ok(ControlPlaneMove::Signed(Signed { name: name.into(), change: what, pushed, unpushed, removed: None, error: None }))
         }
-        RotatePlan::Propose { authority, change } => {
+        SignOrPropose::Propose { authority, change } => {
             let id = propose(ctx, &authority, change)?;
             Ok(ControlPlaneMove::Proposed(Proposed { name: name.into(), authority, id: Some(id), error: None }))
         }
     }
 }
 
-/// What `membership.propose {name}` proposes (pure): the introduction of
-/// `name` that `me` (key `key`) signed and `stored` holds, as an `add`, and
-/// the log's authority to propose it to. `failed` in no log; `invalid` on
-/// the authority (it adds, it introduces no one) or with `name` in the log
-/// already; `not-found` with no such introduction held.
 pub fn plan_introduction(stored: Option<&Stored>, me: &str, key: &PublicKey, name: &str) -> Result<(String, Change), ApiError> {
     let Some(s) = stored.filter(|s| s.log.membership().is_some()) else { return Err(no_log()) };
     let m = s.log.membership().expect("filtered");
@@ -1038,10 +800,6 @@ pub fn plan_introduction(stored: Option<&Stored>, me: &str, key: &PublicKey, nam
     Ok((authority, Change::Add { introduction: i.clone() }))
 }
 
-/// `membership.propose {name}`: the introduction of `name` this host signed
-/// (`membership.sign` on a joining host's request, fleet-driver plan step
-/// 1) proposed to the authority over any path ([`propose`], collapsing
-/// with a pending one), as `machines.add` proposes one it signs itself.
 pub fn propose_introduction(ctx: &Ctx, name: &str) -> Result<Proposed, ApiError> {
     let path = leave::member_toml(ctx)?;
     let (me, key) = membership_api::own(path, &ctx.hostname)?;
@@ -1051,12 +809,6 @@ pub fn propose_introduction(ctx: &Ctx, name: &str) -> Result<Proposed, ApiError>
     Ok(Proposed { name: name.into(), authority, id: Some(id), error: None })
 }
 
-/// After `membership.sign` of `name` here: when this host's stored log
-/// holds the introduction of `name` it signed, the log sent to every
-/// machine this host holds ([`push`]), off the request thread and best
-/// effort, so the authority holds the introduction (its link graph takes
-/// the joiner's reports, routes reach it) before it approves the `add`.
-/// Logged.
 pub fn push_introduction(ctx: &Ctx, name: &str) {
     let Some(links) = ctx.links.clone() else { return };
     let Ok(path) = leave::member_toml(ctx) else { return };
@@ -1081,10 +833,6 @@ pub fn push_introduction(ctx: &Ctx, name: &str) {
     }
 }
 
-/// `change` proposed to the fleet's authority `authority` over any path
-/// (`leave::call`: its direct link while up, else a route over this
-/// host's link graph): its id there. `failed` naming it when no path
-/// reaches it, or it refuses.
 pub fn propose(ctx: &Ctx, authority: &str, change: Change) -> Result<u64, ApiError> {
     let v = leave::call(ctx, authority, "fleet.propose", json!({ "op": change }))
         .map_err(|why| ApiError::failed(format!("the fleet's authority `{authority}`: {why}")))?;
@@ -1092,9 +840,6 @@ pub fn propose(ctx: &Ctx, authority: &str, change: Change) -> Result<u64, ApiErr
     Ok(q.id)
 }
 
-/// `fleet.propose {op}` on the authority, from member `from`: checked
-/// against the log now, queued (a pending one of the same change answers
-/// its id), and the user told on the desktop when it's new.
 fn queue(params: Value, from: &str, ctx: &Ctx) -> Answer {
     let p: ProposeParams = parse(params)?;
     let (_, stored) = on_authority(ctx)?;
@@ -1109,30 +854,6 @@ fn queue(params: Value, from: &str, ctx: &Ctx) -> Answer {
     to_value(Queued { id, pending: true })
 }
 
-/// `fleet.sync {entries, introductions}` from `from`: merged as a link's
-/// handshake merges (self-verifying; another fleet's or a fork refused;
-/// a log revoking this host's own key taken, for the `fleet.leave` that
-/// follows it). Changed or not, when a `config` head of the log isn't
-/// installed here ([`configs_due`]), the signed configs are followed from
-/// `from` (`Ctx::log_from`: pulled and installed) before anything else, so
-/// the answer means this host has them and the hosts it sends the log on
-/// to can pull them from it; an install that fails is logged there and
-/// named in the answer (`Synced::install_error`), the sync answered all
-/// the same (the log is taken). A sync that changed nothing so retries a
-/// failed install. When it made this host's log newer: then `control_plane`
-/// followed, and the log sent on to every other machine this host holds,
-/// off the request thread. When it promoted this host's next key (a
-/// rotate of it is in) or moved this host's control plane, the log is sent on
-/// before answering, nothing installed (a config due answers an
-/// `install_error` saying it installs after the link cycles, so a config
-/// push counts this host missed), and every link ends once the answer is
-/// out
-/// (`After::Rotated`: redialing to prove the new key; `After::ControlPlane`: the
-/// control plane followed, redialing to say it); the redial's link-up follows the
-/// configs. Changed or not, `from`'s link here lists its roots again
-/// (`Handle::relist`): it sends the log on only once it installed what the
-/// log moved, so a copy it installed since this host's link came up is
-/// listed.
 fn sync(params: Value, from: &str, ctx: &Ctx) -> Result<(Value, Option<After>), ApiError> {
     let wire: Wire = parse(params)?;
     let theirs = Stored::from_wire(wire).map_err(|e| ApiError::invalid(format!("{e:#}")))?;
@@ -1144,9 +865,6 @@ fn sync(params: Value, from: &str, ctx: &Ctx) -> Result<(Value, Option<After>), 
     }
     let head = taken.stored.log.head();
     let mut after = None;
-    // Both end every link once the answer is out. A move that comes with
-    // a rotate needs one cycle only: `After::ControlPlane` keeps the new control plane, and
-    // the redial proves the key `member.key` holds by then.
     let follow = match (before.as_ref() != Some(&taken.control_plane), taken.rotated) {
         _ if !taken.changed => None,
         (true, _) => Some(After::ControlPlane(taken.control_plane.clone())),
@@ -1162,8 +880,6 @@ fn sync(params: Value, from: &str, ctx: &Ctx) -> Result<(Value, Option<After>), 
     if taken.changed {
         if let Some(links) = ctx.links.clone() {
             if follow.is_some() {
-                // The links end once the answer is out, so the log goes on
-                // over them now, before that.
                 flood(&links, &taken.stored, from);
             } else {
                 let (sender, stored) = (from.to_string(), taken.stored.clone());
@@ -1181,16 +897,10 @@ fn sync(params: Value, from: &str, ctx: &Ctx) -> Result<(Value, Option<After>), 
     Ok((to_value(Synced { changed: taken.changed, head, install_error })?, after))
 }
 
-/// `stored`'s `config` heads (`Membership::config`), none without a log.
 fn config_heads(stored: Option<&Stored>) -> BTreeMap<String, (u64, [u8; 32])> {
     stored.and_then(|s| s.log.membership()).map(|m| m.config.clone()).unwrap_or_default()
 }
 
-/// Whether one of `heads` (a log's `config` heads) is due under data dir
-/// `data` (`mesh::due`: not what `installed.toml` holds, not a name this
-/// host bound): what [`sync`] installs before answering. Two small reads,
-/// none with no heads; a read that fails counts as due, so the install
-/// that follows says why.
 fn configs_due(data: &Path, heads: &BTreeMap<String, (u64, [u8; 32])>) -> bool {
     if heads.is_empty() {
         return false;
@@ -1202,8 +912,6 @@ fn configs_due(data: &Path, heads: &BTreeMap<String, (u64, [u8; 32])>) -> bool {
     }
 }
 
-/// `stored`, newer than what `from` sent had here, sent on to every other
-/// machine `links` holds, logged.
 fn flood(links: &Handle, stored: &Stored, from: &str) {
     let (pushed, missed) = push(links, stored, Some(from));
     let missed: Vec<String> = missed.iter().map(|m| format!("{} ({})", m.name, m.error)).collect();
@@ -1215,7 +923,6 @@ fn flood(links: &Handle, stored: &Stored, from: &str) {
     ));
 }
 
-/// `membership.pending`: the proposals waiting here, oldest first.
 fn pending(ctx: &Ctx) -> Answer {
     let path = proposals::path(leave::member_toml(ctx)?);
     let q = proposals::load(&path).map_err(ApiError::internal)?;
@@ -1223,12 +930,6 @@ fn pending(ctx: &Ctx) -> Answer {
     to_value(list)
 }
 
-/// `membership.approve {id}`: the proposal signed here (this host the
-/// authority, the change checked against the log now, a rotate as its
-/// proposer's), pushed, and a revoke's removal run as `machine rm` typed
-/// here would; then dropped
-/// from the queue. A change that no longer applies stays queued, `invalid`
-/// saying why (`membership.deny` drops it).
 fn approve(id: u64, ctx: &Ctx) -> Answer {
     let path = proposals::path(leave::member_toml(ctx)?);
     let q = proposals::load(&path).map_err(ApiError::internal)?;
@@ -1245,7 +946,6 @@ fn approve(id: u64, ctx: &Ctx) -> Answer {
     to_value(Approved { id, signed })
 }
 
-/// `membership.deny {id}`: the proposal dropped, nothing signed.
 fn deny(id: u64, ctx: &Ctx) -> Answer {
     let path = proposals::path(leave::member_toml(ctx)?);
     match proposals::update(&path, |q| q.take(id)).map_err(ApiError::internal)? {
@@ -1267,7 +967,7 @@ mod tests {
     use crate::serve::fleet::mesh;
     use crate::serve::fleet::dialer::tests::{Pair, connect, connected, daemon_opts, lap_on_k, named, peer_transport, wait_for};
     use super::{
-        Change, ConfigMiss, ConfigSigned, MissKind, Missing, Op, RotatePlan, can_rotate, configs_due, countersign_rotate, keep_missing, missing,
+        Change, ConfigMiss, ConfigSigned, MissKind, Missing, Op, SignOrPropose, can_rotate, configs_due, countersign_rotate, keep_missing, missing,
         plan_control_plane, plan_introduction, plan_rotate,
     };
     use crate::serve::fleet::identity::{PublicKey, Signer, SigningKey};
@@ -1283,8 +983,6 @@ mod tests {
         SigningKey::from_seed([n; 32]).public_key()
     }
 
-    /// Each `(member.toml, name, control_plane field)` named and given a control plane so, and given
-    /// `stored` as its `membership.json`.
     fn write_fleet(stored: &Stored, members: &[(&Path, &str, &str)]) {
         for (toml, name, control_plane) in members {
             write_for_test(toml, &Member { name: name.to_string(), control_plane: control_plane.to_string(), ..Default::default() });
@@ -1292,18 +990,15 @@ mod tests {
         }
     }
 
-    /// A [`Pair`]: K (`box`, the control plane, with a registry entry `x` it never
-    /// reaches) and L (`lap`), in the fleet `log` makes from K's and L's
-    /// `member.toml`.
+    const UNREACHED_ON_K: &str = "x";
+
     fn pair(tag: &str, log: impl FnOnce(&Path, &Path) -> Stored + Send + 'static) -> Pair {
-        Pair::build(tag, vec![Entry::ssh("x", "me@x")], |_| {}, |_| {}, move |k, l| {
+        Pair::build(tag, vec![Entry::ssh(UNREACHED_ON_K, "me@x")], |_| {}, |_| {}, move |k, l| {
             let stored = log(k, l);
             write_fleet(&stored, &[(k, "box", "self"), (l, "lap", "box")]);
         })
     }
 
-    /// An `API` stream over this host's link to `name` (the far end sees
-    /// this host as its peer).
     fn api_to(dir: &Path, name: &str) -> crate::serve::client::Conn {
         let stream = link::connect(&endpoint::fleet_socket(dir, name), crate::devsbd::proto::channel::API).unwrap();
         handshake(name, Duplex::socket(stream), Duration::from_secs(10), Over::Link).unwrap().conn
@@ -1329,7 +1024,6 @@ mod tests {
         let (lx, mac) = ("linux/x86_64", "macos/aarch64");
         let dev = Build { semver: "0.9.0".into(), git: "1a2b".into(), published: false };
         let pin = |sha: u8| Pin::Dev { semver: "0.9.0".into(), git: "1a2b".into(), platform: lx.into(), sha256: [sha; 32] };
-        // A dev build: on the control plane, or with the control plane on its platform.
         assert_eq!(plan_pin(&dev, lx, &[1; 32], None, None, true), PinPlan::Dev(pin(1)), "this host is the control plane");
         assert_eq!(plan_pin(&dev, lx, &[1; 32], Some(&pin(2)), Some(lx), false), PinPlan::Dev(pin(1)), "other bytes, the same label");
         assert_eq!(plan_pin(&dev, lx, &[1; 32], Some(&pin(1)), Some(lx), false), PinPlan::Nothing);
@@ -1342,7 +1036,6 @@ mod tests {
             plan_pin(&dev, lx, &[1; 32], Some(&pin(2)), None, false),
             PinPlan::Skip("dev build 0.9.0 (dev, 1a2b) not pinned: the control plane's platform isn't known (no link to it is up)".into())
         );
-        // A published build: by release, on any platform.
         let published = Build { published: true, ..dev.clone() };
         let release = |semver: &str| Pin::Published { semver: semver.into(), sums_sha256: [7; 32] };
         let want = PinPlan::Published { semver: "0.9.0".into() };
@@ -1350,7 +1043,6 @@ mod tests {
         assert_eq!(plan_pin(&published, lx, &[1; 32], Some(&pin(1)), Some(mac), false), want);
         assert_eq!(plan_pin(&published, lx, &[1; 32], Some(&release("0.8.0")), None, false), want, "another release, a downgrade too");
         assert_eq!(plan_pin(&published, mac, &[3; 32], Some(&release("0.9.0")), None, false), PinPlan::Nothing);
-        // What `serve.log` says.
         let missed = vec![Missed { name: "pi".into(), error: "its link isn't up".into() }];
         let signed = BuildSigned::Signed { version: 4, pin: pin(1), unpushed: missed };
         assert_eq!(
@@ -1360,7 +1052,6 @@ mod tests {
         assert_eq!(BuildSigned::Signed { version: 1, pin: release("0.9.0"), unpushed: vec![] }.log_lines().len(), 1);
         assert_eq!(BuildSigned::Skipped("dev build x not pinned: y".into()).log_lines(), ["build: dev build x not pinned: y"]);
         assert_eq!(BuildSigned::Failed("offline".into()).log_lines(), ["build not pinned: offline"]);
-        // What `machine ls` keeps saying: the last skip, until a pin or none due.
         let (skip, failed) = (BuildSigned::Skipped("guard".into()), BuildSigned::Failed("offline".into()));
         assert_eq!(super::pin_skipped(None, Some(&skip)).as_deref(), Some("guard"));
         assert_eq!(super::pin_skipped(Some("guard".into()), Some(&failed)).as_deref(), Some("guard"), "a failure says nothing of the guard");
@@ -1368,12 +1059,6 @@ mod tests {
         assert_eq!(super::pin_skipped(Some("guard".into()), None), None, "nothing due");
     }
 
-    /// `lap` (L) the authority, `box` (K) the control plane; `zed` and `yan` members
-    /// never running. K's `machine rm zed` is proposed to L over K's link to
-    /// it, collapses while pending, is denied, proposed again and approved:
-    /// L signs the revoke, pushes it to K, and K's removal (asked with
-    /// `fleet.rm`) has L forget zed. L's own `machine rm yan` is signed at
-    /// once and removed by K the same way.
     #[test]
     fn a_members_rm_is_proposed_and_approved_on_the_authority() {
         let pair = pair("changes-approve", |k, l| test_support::fleet("lap", &key_of(l), "box", &[("box", key_of(k).public_key()), ("zed", pk(7)), ("yan", pk(8))]));
@@ -1389,8 +1074,7 @@ mod tests {
         assert_eq!(pending.as_array().unwrap().len(), 1, "{pending}");
         assert_eq!((&pending[0]["from"], &pending[0]["op"]), (&json!("box"), &json!({"kind": "revoke", "name": "zed"})));
         assert_eq!(call(&pair.k_dir, "membership.pending", json!({})).unwrap(), json!([]), "queued on the authority only");
-        // Never signed on the request alone.
-        assert!(!test_support::read(&l_toml).unwrap().log.revoked_name("zed"));
+        assert!(!test_support::read(&l_toml).unwrap().log.revoked_name("zed"), "never signed on the request alone");
 
         assert_eq!(call(&pair.l_dir, "membership.deny", json!({"id": 1})).unwrap(), json!({"ok": true}));
         assert_eq!(call(&pair.l_dir, "membership.pending", json!({})).unwrap(), json!([]));
@@ -1399,12 +1083,11 @@ mod tests {
 
         let r = call(&pair.k_dir, "machines.rm", json!({"name": "zed"})).unwrap();
         assert_eq!(r["id"], 2);
-        // Only the authority approves.
-        assert_eq!(call(&pair.k_dir, "membership.approve", json!({"id": 2})).unwrap_err().0, "not-found");
+        assert_eq!(call(&pair.k_dir, "membership.approve", json!({"id": 2})).unwrap_err().0, "not-found", "only the authority approves");
         let mut approved = call(&pair.l_dir, "membership.approve", json!({"id": 2})).unwrap();
         crate::serve::dts::assert_matches("MembershipApproved", &approved);
         let missed = approved["removed"]["missed"].take();
-        assert_eq!(missed.as_array().unwrap().iter().map(|m| m["name"].clone()).collect::<Vec<_>>(), [json!("x")]);
+        assert_eq!(missed.as_array().unwrap().iter().map(|m| m["name"].clone()).collect::<Vec<_>>(), [json!(UNREACHED_ON_K)]);
         assert_eq!(
             approved,
             json!({
@@ -1419,21 +1102,15 @@ mod tests {
         assert!(test_support::read(&k_toml).unwrap().log.revoked_name("zed"), "the push reached the control plane");
         assert_eq!(call(&pair.l_dir, "membership.pending", json!({})).unwrap(), json!([]));
 
-        // Typed on the authority: signed at once.
         let r = call(&pair.l_dir, "machines.rm", json!({"name": "yan"})).unwrap();
-        assert_eq!((&r["type"], &r["pushed"], &r["removed"]["forgot"]), (&json!("revoked"), &json!(["box"]), &json!(["lap"])));
+        assert_eq!((&r["type"], &r["pushed"], &r["removed"]["forgot"]), (&json!("revoked"), &json!(["box"]), &json!(["lap"])), "typed on the authority: signed at once");
         assert!(test_support::read(&k_toml).unwrap().log.revoked_name("yan"));
-        // Neither the control plane nor the authority goes this way.
         let e = call(&pair.k_dir, "machines.rm", json!({"name": "lap"})).unwrap_err();
         assert_eq!(e, ("denied".into(), "`lap` is the fleet's authority: it can't be removed".into()));
         assert_eq!(call(&pair.l_dir, "machines.rm", json!({"name": "box"})).unwrap_err().0, "denied");
         pair.finish();
     }
 
-    /// The fleet's authority (`auth`) runs nowhere here, no link nor path
-    /// to it: a member's `machine rm` fails naming it and why, and nothing
-    /// is queued anywhere. (A route to it: `fleet::dialer`'s
-    /// `a_proposal_reaches_the_authority_over_a_route`.)
     #[test]
     fn a_proposal_needs_a_path_to_the_authority() {
         let pair = pair("changes-unlinked", |k, l| {
@@ -1450,9 +1127,6 @@ mod tests {
         pair.finish();
     }
 
-    /// `box` (K) is only introduced (by `pi`, a member never running) into
-    /// `lap`'s fleet, `lap` (L) the authority and the control plane: the link comes up
-    /// with box capped, and its `fleet.propose` to L is refused.
     #[test]
     fn a_capped_peer_proposes_nothing() {
         let pair = Pair::build("changes-capped", Vec::new(), |_| {}, |_| {}, |k, l| {
@@ -1467,23 +1141,16 @@ mod tests {
         let mut lap = api_to(&pair.k_dir, "lap");
         let e = lap.call("fleet.propose", json!({"op": {"kind": "revoke", "name": "pi"}})).unwrap().error.unwrap();
         assert!(e.code == "denied" && e.message.contains("capped"), "{e:?}");
-        // So is K's `machine rm`, which proposes over that link.
         let (code, message) = call(&pair.k_dir, "machines.rm", json!({"name": "pi"})).unwrap_err();
         assert!(code == "failed" && message.contains("capped"), "{code}: {message}");
-        // It has no log key to rotate: refused before a next key is made.
         let (code, message) = call(&pair.k_dir, "membership.rotate", json!({})).unwrap_err();
         assert!(code == "denied" && message.contains("introduced by `pi`") && message.contains("no entry to rotate"), "{code}: {message}");
-        assert!(!pair.base.join("k-data/member.key.next").exists());
+        assert!(!pair.base.join("k-data/member.key.next").exists(), "refused before a next key is made");
         assert_eq!(call(&pair.l_dir, "membership.pending", json!({})).unwrap(), json!([]));
         drop(lap);
         pair.finish();
     }
 
-    /// `lap` (L), the authority, rotates its own key: signed with the old
-    /// key, the next key promoted, pushed to K (`box`, the control plane), which takes
-    /// the new authority key; then L ends its links, and the redial proves
-    /// the new key. L's next entry (a revoke of `yan`), signed with it, is
-    /// taken by K, its `fleet.rm` admitted there.
     #[test]
     fn the_authority_rotates_its_own_key() {
         let pair = pair("changes-rotate-auth", |k, l| test_support::fleet("lap", &key_of(l), "box", &[("box", key_of(k).public_key()), ("yan", pk(8))]));
@@ -1505,7 +1172,6 @@ mod tests {
         }
         assert_eq!(call(&pair.l_dir, "member.get", json!({})).unwrap()["next"], Value::Null);
 
-        // L ended its links after the push: the redial proves the new key.
         pair.wait_box("box redialed", |r| connected(r) && pair.dialed.count.load(std::sync::atomic::Ordering::SeqCst) > dials);
         wait_for("lap connected on K", Duration::from_secs(10), || lap_on_k(&pair).is_some_and(|r| connected(&r)));
         let r = call(&pair.l_dir, "machines.rm", json!({"name": "yan"})).unwrap();
@@ -1517,8 +1183,15 @@ mod tests {
         pair.finish();
     }
 
-    /// A head not installed is due; none, or only a name this host bound,
-    /// isn't. An `installed.toml` that doesn't read counts as due.
+    #[test]
+    fn a_push_waits_long_enough_for_its_sync_to_install_a_full_bundle() {
+        use crate::serve::fleet::code::{ROOT_TAR_LIMIT, SEND_WRITE_WAIT};
+        use crate::serve::machines::service::Timing;
+        assert!(super::SYNC_WAIT > Timing::default().call, "a link call's timeout would end the link mid-install");
+        assert!(super::SYNC_WAIT > SEND_WRITE_WAIT, "longer than one bounded read of the bundle");
+        assert!(ROOT_TAR_LIMIT as f64 / super::SYNC_WAIT.as_secs_f64() < 0.5e6, "a full bundle needs under 0.5 MB/s");
+    }
+
     #[test]
     fn a_config_head_is_due() {
         let data = scratch("changes-due");
@@ -1536,19 +1209,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// A verb `method` with `params` on the daemon at `dir`: whether it
-    /// was answered (signing runs before the verb, so it's done by then).
     fn verb_answered(dir: &Path, method: &str, params: Value) -> bool {
         verb_answer(dir, method, params).is_some()
     }
 
-    /// [`verb_answered`]'s answer: `None` unanswered, else its error's
-    /// `(code, message)` if any.
     fn verb_answer(dir: &Path, method: &str, params: Value) -> Option<Option<(String, String)>> {
         verb_notes(dir, method, params).0
     }
 
-    /// [`verb_answer`], with the `note:` lines its `stderr` output carried.
     fn verb_notes(dir: &Path, method: &str, params: Value) -> (Option<Option<(String, String)>>, Vec<String>) {
         let mut notes = Vec::new();
         let streamed = connect(dir)
@@ -1571,10 +1239,6 @@ mod tests {
         ConfigMiss { name: name.into(), error: error.into(), kind }
     }
 
-    /// A sign's notes: the version, then each machine not reached or that
-    /// doesn't have it, and why; a failure's error; a non-authority naming
-    /// the authority. Logged: the sign, the missed machines in one line, a
-    /// failure.
     #[test]
     fn config_signed_notes() {
         let signed = ConfigSigned::Signed { root: "cfg".into(), version: 3, unpushed: vec![] };
@@ -1621,9 +1285,6 @@ mod tests {
         assert_eq!(other.log_lines(), Vec::<String>::new());
     }
 
-    /// A push's misses are kept per key and version: another version's
-    /// aren't due, a push missing none drops them, an older version's
-    /// push (a re-send racing a sign) never overwrites a newer's.
     #[test]
     fn a_config_pushs_misses_are_kept_by_version() {
         let mut map = Missing::new();
@@ -1640,18 +1301,6 @@ mod tests {
         assert!(map.is_empty(), "none missed: dropped");
     }
 
-    /// `lap` (L), the authority: a `start` typed there signs its root's
-    /// `config` v1 first, its bundle stored, and pushes it to K (`box`); the
-    /// same structure (a comment, a note in the root) signs nothing; a
-    /// structural edit is v2, signed by a `rebuild` as by `start`. A config
-    /// that won't load signs nothing, the verb answered anyway. K's verbs
-    /// (not the authority), `stop`, a relative root and a root with no
-    /// config file sign nothing. The first sign binds `cfg` to the root's
-    /// path; another root named `cfg` is refused, nothing signed. A verb
-    /// for machine `box` signs the local root bound to its remote root's
-    /// name; a name with no binding, nothing. K says it isn't the
-    /// authority, except for a signed config: its copy of `cfg`, or a verb
-    /// for a machine whose root is named `cfg`.
     #[test]
     fn the_authoritys_verbs_sign_config_versions() {
         let pair = pair("changes-config", |k, l| test_support::fleet("lap", &key_of(l), "box", &[("box", key_of(k).public_key())]));
@@ -1754,15 +1403,6 @@ mod tests {
         pair.finish();
     }
 
-    /// `lap` (L), the authority, signs `cfg` v1 then v2 (a structural edit
-    /// and a referenced file): K (`box`) takes each with the `fleet.sync`
-    /// push, pulls its bundle from L over the link and installs it at
-    /// `mesh/tree/cfg/`, `installed.toml` saying so, before it answers: by
-    /// the time L's verb is answered, K's copy is the head. L, whose name it is,
-    /// gets no copy. The copy is one of K's roots (`roots.list`); a verb
-    /// that builds from it runs there while it is the head (here the test
-    /// runner then fails), and is refused once it was changed in place,
-    /// `stop` still running.
     #[test]
     fn a_member_installs_each_signed_version() {
         let pair = pair("changes-install", |k, l| test_support::fleet("lap", &key_of(l), "box", &[("box", key_of(k).public_key())]));
@@ -1807,8 +1447,8 @@ mod tests {
         let rows = call(&pair.k_dir, "roots.list", json!({})).unwrap();
         assert!(rows.as_array().unwrap().iter().any(|r| r["root"] == json!(copy)), "{rows}");
         let on_copy = json!({"root": tree, "env": {}, "instance": "nope"});
-        // A file the bundle doesn't list isn't the config.
-        std::fs::write(tree.join("notes.md"), "notes").unwrap();
+        let not_in_the_bundle = tree.join("notes.md");
+        std::fs::write(&not_in_the_bundle, "notes").unwrap();
         for method in ["start", "rebuild"] {
             let (code, message) = verb_answer(&pair.k_dir, method, on_copy.clone()).unwrap().expect("the test runner fails");
             assert!(code != "denied" && !message.contains("config root"), "{method}: admitted past the check: {code}: {message}");
@@ -1824,12 +1464,6 @@ mod tests {
         pair.finish();
     }
 
-    /// `lap` (L), the authority, runs `web` on `box`'s (K) copy of `cfg`:
-    /// `folder = "../web"` (a commit and work not committed) is landed at
-    /// K's `mesh/tree/web` first, on `main` with the WIP, marked; a run after
-    /// a new commit moves the ref (fast-forward of a clean checkout), never
-    /// recut. `../mine`, a checkout of K's user, is left alone. A `start`
-    /// brings nothing, nor does K's own run.
     #[test]
     fn the_authoritys_run_brings_a_copys_folders() {
         use crate::serve::fleet::code::folders::MARKER;
@@ -1874,8 +1508,6 @@ mod tests {
         assert_eq!((git(&mine, &["status", "--porcelain=v1"]), git(&mine, &["rev-parse", "HEAD"])), mine_before, "the user's: untouched");
         assert!(!tree.join("mine/.git").join(MARKER).exists());
 
-        // A new commit: the checkout, clean, is fast-forwarded (not recut:
-        // its own commit of K's, on another branch, stays).
         git(&at, &["checkout", "-q", "--", "README"]);
         git(&at, &["branch", "k-own"]);
         git(&web, &["checkout", "-q", "--", "README"]);
@@ -1890,7 +1522,6 @@ mod tests {
         assert_eq!(git(&at, &["branch", "--list", "k-own"]), "k-own", "never recut");
         assert_eq!(std::fs::read_to_string(at.join(".git").join(MARKER)).unwrap(), id);
 
-        // Not a run, or not from the authority: nothing sent.
         std::fs::write(web.join("M"), "m\n").unwrap();
         git(&web, &["add", "M"]);
         git(&web, &["commit", "-q", "-m", "m"]);
@@ -1902,9 +1533,6 @@ mod tests {
         pair.finish();
     }
 
-    /// `~/.devsandboxes` when it's a directory, then the picked roots:
-    /// canonical, once each, never a signed config's copy; a picked root
-    /// that doesn't resolve kept as given.
     #[test]
     fn add_signs_the_home_config_and_the_picked_roots() {
         let base = scratch("changes-add-roots");
@@ -1926,13 +1554,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// L (`lap`), its fleet's authority and control plane, adds K over the add-time
-    /// probe: its `~/.devsandboxes` is signed v1 during the add, and K
-    /// installs it at its first link-up, from the log that link carries.
     #[test]
     fn a_machine_the_authority_adds_installs_its_config() {
-        // `Pair::build`'s K: the machine the add-time probe reaches.
-        let k_dir = scratch("changes-add-install").join("k");
+        let probed_k_dir = scratch("changes-add-install").join("k");
         let pair = Pair::build(
             "changes-add-install",
             vec![],
@@ -1940,7 +1564,7 @@ mod tests {
             |o| {
                 crate::serve::machines::update(o.machines.as_ref().unwrap(), Vec::clear).unwrap();
                 o.probe = Some(std::sync::Arc::new(move |_: &Entry| {
-                    crate::serve::machines::ssh::test_support::relayed(endpoint::connect(&k_dir)?)
+                    crate::serve::machines::ssh::test_support::relayed(endpoint::connect(&probed_k_dir)?)
                 }));
             },
             |k, l| {
@@ -1968,9 +1592,6 @@ mod tests {
         pair.finish();
     }
 
-    /// A `fleet.sync` to K (`box`) moving `cfg`'s head, sent over L's link
-    /// (as L's push sends it, the bundle stored on L, L's own log left as
-    /// is): answered only once K pulled the bundle from L and installed it.
     #[test]
     fn a_sync_is_answered_once_its_config_is_installed() {
         let pair = pair("changes-sync-install", |k, l| test_support::fleet("lap", &key_of(l), "box", &[("box", key_of(k).public_key())]));
@@ -1992,16 +1613,11 @@ mod tests {
         pair.finish();
     }
 
-    /// K's copies can't be written: a file where `mesh/tree/` goes.
     fn block_copies(k_data: &Path) {
         std::fs::create_dir_all(k_data.join("mesh")).unwrap();
         std::fs::write(k_data.join("mesh/tree"), "in the way").unwrap();
     }
 
-    /// A `fleet.sync` to K (`box`) moving `cfg`'s head while K can't
-    /// install it: taken, answered with the install's error. The same log
-    /// again, nothing moved, once K can: the install retried, answered
-    /// with none.
     #[test]
     fn a_sync_retries_a_due_config() {
         let pair = pair("changes-sync-retry", |k, l| test_support::fleet("lap", &key_of(l), "box", &[("box", key_of(k).public_key())]));
@@ -2031,15 +1647,6 @@ mod tests {
         pair.finish();
     }
 
-    /// `lap` (L), the authority, signs `cfg` v1 while K (`box`) can't
-    /// install it: the verb's notes name box and why. Re-run on the
-    /// unchanged root: nothing signed, the log re-sent, box still named. A
-    /// membership change (a revoke of `yan`) meanwhile counts box reached:
-    /// it took the entry. Once box can install, the next verb's push gets
-    /// it installed, and says nothing. Box then out of the missed set, a
-    /// verb on the unchanged root sends nothing: K's `installed.toml`,
-    /// removed, isn't rewritten, as a `fleet.sync` would (its install
-    /// retried).
     #[test]
     fn the_authoritys_verbs_resend_a_config_a_machine_lacks() {
         let pair = pair("changes-config-resend", |k, l| test_support::fleet("lap", &key_of(l), "box", &[("box", key_of(k).public_key()), ("yan", pk(8))]));
@@ -2057,8 +1664,6 @@ mod tests {
         assert!(answered.is_some());
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert_eq!(notes[0], "note: signed config `cfg` v1");
-        // `from lap`, or `from its stored bundle` when a link-up's follow
-        // stored it first.
         assert!(notes[1].starts_with("note: `box` doesn't have config `cfg` v1: config `cfg` v1 not installed (from "), "{notes:?}");
         let (_, hash) = test_support::read(&l_toml).unwrap().log.membership().unwrap().config["cfg"];
         let signed = head();
@@ -2091,13 +1696,6 @@ mod tests {
         pair.finish();
     }
 
-    /// K (`box`, a member and the control plane) rotates its key: proposed to L
-    /// (`lap`, the authority), the same next key and id when run again,
-    /// shown by `member.get`; approved on L, pushed to K, which promotes it
-    /// and ends its links: the redial proves the new key, and K proposes
-    /// over it.
-    /// A proposal to rotate another member's key, or with a bad
-    /// countersignature, is refused.
     #[test]
     fn a_members_rotation_is_proposed_approved_and_promoted() {
         let pair = pair("changes-rotate-member", |k, l| test_support::fleet("lap", &key_of(l), "box", &[("box", key_of(k).public_key()), ("zed", pk(7))]));
@@ -2122,7 +1720,6 @@ mod tests {
         assert_eq!((&pending[0]["from"], &pending[0]["op"]["kind"], &pending[0]["op"]["new"]), (&json!("box"), &json!("rotate"), &json!(new)));
         crate::serve::dts::assert_matches("FleetChangeRotate", &pending[0]["op"]);
 
-        // Over K's link to L: another member's key, a bad countersignature.
         let g = test_support::read(&l_toml).unwrap().log.membership().unwrap().genesis;
         let mut lap = api_to(&pair.k_dir, "lap");
         let lap_key = key_of(&l_toml).public_key();
@@ -2139,8 +1736,7 @@ mod tests {
         let approved = call(&pair.l_dir, "membership.approve", json!({"id": 1})).unwrap();
         crate::serve::dts::assert_matches("MembershipApproved", &approved);
         assert_eq!((&approved["change"], &approved["name"], &approved["pushed"]), (&json!("rotate `box`'s key"), &json!("box"), &json!(["box"])));
-        // The push reached K: it took the log and promoted its next key.
-        assert_eq!(key_of(&k_toml).public_key(), new);
+        assert_eq!(key_of(&k_toml).public_key(), new, "the push reached K: it took the log and promoted its next key");
         assert!(!next_file.exists());
         for toml in [&l_toml, &k_toml] {
             let m = test_support::read(toml).unwrap().log.membership().unwrap().clone();
@@ -2149,11 +1745,8 @@ mod tests {
         let got = call(&pair.k_dir, "member.get", json!({})).unwrap();
         assert_eq!((&got["key"], &got["next"]), (&json!(new), &Value::Null));
 
-        // K ended its links once it answered the sync: the redial proves
-        // the new key, and K proposes over it.
         pair.wait_box("box redialed", |r| connected(r) && pair.dialed.count.load(std::sync::atomic::Ordering::SeqCst) > dials);
         wait_for("lap connected on K", Duration::from_secs(10), || lap_on_k(&pair).is_some_and(|r| connected(&r)));
-        // A later rotate is another one: a new next key, a new proposal.
         let later = call(&pair.k_dir, "membership.rotate", json!({})).unwrap();
         assert_eq!(later["id"], 2);
         assert_ne!(later["key"], json!(new));
@@ -2163,30 +1756,23 @@ mod tests {
         pair.finish();
     }
 
-    /// `lap` the authority, `box` a member, `new` introduced by box (capped).
     #[test]
     fn rotation_is_planned_by_the_log() {
         let (lap, bx) = (SigningKey::from_seed([1; 32]), SigningKey::from_seed([2; 32]));
         let mut s = test_support::fleet("lap", &lap, "box", &[("box", bx.public_key())]);
         let g = s.log.membership().unwrap().genesis;
         s.introduce(Introduction::sign(&g, "new", pk(5), "box", &bx)).unwrap();
-        let Ok(RotatePlan::Sign(op)) = plan_rotate(&s, "lap", &lap, &pk(9)) else { panic!("the authority signs") };
+        let Ok(SignOrPropose::Sign(op)) = plan_rotate(&s, "lap", &lap, &pk(9)) else { panic!("the authority signs") };
         assert!(matches!(&op, Op::Rotate { name, old, new, .. } if name == "lap" && *old == lap.public_key() && *new == pk(9)));
-        let Ok(RotatePlan::Propose { authority, change }) = plan_rotate(&s, "box", &bx, &pk(9)) else { panic!("a member proposes") };
+        let Ok(SignOrPropose::Propose { authority, change }) = plan_rotate(&s, "box", &bx, &pk(9)) else { panic!("a member proposes") };
         assert_eq!((authority.as_str(), change.subject()), ("lap", "box"));
-        // A capped member, one not in the log, one in no fleet.
         let e = can_rotate(Some(&s), "new", &pk(5)).unwrap_err();
         assert!(e.code == "denied" && e.message.contains("introduced by `box`"), "{}", e.message);
         assert_eq!(can_rotate(Some(&s), "box", &pk(6)).unwrap_err().code, "denied");
         assert_eq!(can_rotate(None, "box", &bx.public_key()).unwrap_err().code, "failed");
-        // A next key the log knows.
-        assert_eq!(plan_rotate(&s, "box", &bx, &lap.public_key()).err().unwrap().code, "invalid");
+        assert_eq!(plan_rotate(&s, "box", &bx, &lap.public_key()).err().unwrap().code, "invalid", "a next key the log knows");
     }
 
-    /// `lap` the authority, `box` and `pi` members, `new` introduced by box.
-    /// Box proposes its introduction of `new` to lap; pi (not its
-    /// introducer), lap (the authority) and a name with no introduction or
-    /// in the log already propose nothing; nor does a host in no fleet.
     #[test]
     fn an_introduction_is_planned_by_the_log() {
         let (lap, bx) = (SigningKey::from_seed([1; 32]), SigningKey::from_seed([2; 32]));
@@ -2205,23 +1791,19 @@ mod tests {
         assert_eq!(plan_introduction(None, "box", &bx.public_key(), "new").unwrap_err().code, "failed");
     }
 
-    /// `lap` the authority, `box` the control plane, `pi` a member, `new` introduced by
-    /// box (capped).
     #[test]
     fn a_control_plane_move_is_planned_by_the_log() {
         let (lap, bx) = (SigningKey::from_seed([1; 32]), SigningKey::from_seed([2; 32]));
         let mut s = test_support::fleet("lap", &lap, "box", &[("box", bx.public_key()), ("pi", pk(3))]);
         let g = s.log.membership().unwrap().genesis;
         s.introduce(Introduction::sign(&g, "new", pk(5), "box", &bx)).unwrap();
-        let Ok(RotatePlan::Sign(op)) = plan_control_plane(Some(&s), "lap", &lap.public_key(), "pi") else { panic!("the authority signs") };
+        let Ok(SignOrPropose::Sign(op)) = plan_control_plane(Some(&s), "lap", &lap.public_key(), "pi") else { panic!("the authority signs") };
         assert_eq!(op, Op::ControlPlane { name: "pi".into() });
-        let Ok(RotatePlan::Propose { authority, change }) = plan_control_plane(Some(&s), "box", &bx.public_key(), "lap") else { panic!("a member proposes") };
+        let Ok(SignOrPropose::Propose { authority, change }) = plan_control_plane(Some(&s), "box", &bx.public_key(), "lap") else { panic!("a member proposes") };
         assert_eq!((authority.as_str(), change), ("lap", Change::ControlPlane { name: "lap".into() }));
-        // The control plane already, an introduced name, an unknown one: `invalid`.
         for name in ["box", "new", "zed"] {
             assert_eq!(plan_control_plane(Some(&s), "lap", &lap.public_key(), name).err().unwrap().code, "invalid", "{name}");
         }
-        // Asked by a capped member, by a key the log doesn't list, in no fleet.
         let e = plan_control_plane(Some(&s), "new", &pk(5), "pi").err().unwrap();
         assert!(e.code == "denied" && e.message.contains("introduced by `box`"), "{}", e.message);
         assert_eq!(plan_control_plane(Some(&s), "box", &pk(6), "pi").err().unwrap().code, "denied");
@@ -2232,11 +1814,6 @@ mod tests {
         crate::serve::fleet::member::load(toml).unwrap().unwrap().control_plane
     }
 
-    /// `lap` (L) the authority, `box` (K) the control plane. `machine control-plane lap` on L is
-    /// signed at once, pushed to K, then followed: both rewrite `control_plane` and
-    /// the links redial. `machine control-plane box` on K is proposed to L, approved
-    /// there, and the role moves back the same way. Naming the control plane, or a
-    /// name not in the log, is `invalid`.
     #[test]
     fn the_control_plane_role_moves_and_back() {
         let pair = pair("changes-cp", |k, l| test_support::fleet("lap", &key_of(l), "box", &[("box", key_of(k).public_key())]));
@@ -2263,34 +1840,24 @@ mod tests {
         redialed(before);
         assert_eq!(call(&pair.l_dir, "membership.controlPlane", json!({"name": "lap"})).unwrap_err().0, "invalid", "the control plane already");
 
-        // Both ends cycle (K once its answer is out, `AFTER_ANSWER` later):
-        // the link L redialed first may end once more. A retry collapses
-        // with a pending proposal.
-        let mut r = Value::Null;
-        wait_for("K's proposal reaches L", Duration::from_secs(10), || match call(&pair.k_dir, "membership.controlPlane", json!({"name": "box"})) {
-            Ok(v) => {
-                r = v;
-                true
-            }
-            Err((code, message)) => {
-                assert_eq!(code, "failed", "{message}");
-                false
-            }
-        });
+        let propose_box_retried_across_the_last_link_cycle = |what: &str| {
+            let mut answer = Value::Null;
+            wait_for(what, Duration::from_secs(10), || match call(&pair.k_dir, "membership.controlPlane", json!({"name": "box"})) {
+                Ok(v) => {
+                    answer = v;
+                    true
+                }
+                Err((code, message)) => {
+                    assert_eq!(code, "failed", "{message}");
+                    false
+                }
+            });
+            answer
+        };
+        let r = propose_box_retried_across_the_last_link_cycle("K's proposal reaches L");
         crate::serve::dts::assert_variant("MembershipControlPlaneProposed", &r);
         assert_eq!(r, json!({"type": "proposed", "name": "box", "authority": "lap", "id": 1, "error": null}));
-        // The repeat may still land in that last cycle: retried the same way.
-        let mut again = Value::Null;
-        wait_for("K's repeat reaches L", Duration::from_secs(10), || match call(&pair.k_dir, "membership.controlPlane", json!({"name": "box"})) {
-            Ok(v) => {
-                again = v;
-                true
-            }
-            Err((code, message)) => {
-                assert_eq!(code, "failed", "{message}");
-                false
-            }
-        });
+        let again = propose_box_retried_across_the_last_link_cycle("K's repeat reaches L");
         assert_eq!(again["id"], 1, "pending: the same id");
         let pending = call(&pair.l_dir, "membership.pending", json!({})).unwrap();
         assert_eq!(pending.as_array().unwrap().len(), 1, "{pending}");
@@ -2308,11 +1875,6 @@ mod tests {
         pair.finish();
     }
 
-    /// Three daemons: K (`box`, the control plane), L (`lap`, the authority) and P
-    /// (`pi`), L and P each linked to K only. K's introduction of `new` is
-    /// proposed to L and approved there; L pushes the `add` to K, which
-    /// sends it on to P (not back to L). A config L signs is installed on K
-    /// once L's push is answered, and on P from K.
     #[test]
     fn a_sync_floods_to_a_third_host() {
         let base = scratch("changes-flood");
@@ -2344,7 +1906,6 @@ mod tests {
         };
         wait_for("lap and pi connected on K", Duration::from_secs(10), || on_k("lap") && on_k("pi"));
 
-        // K's introduction of `new`, proposed to L over K's link to it.
         let g = stored.log.membership().unwrap().genesis;
         let i = Introduction::sign(&g, "new", pk(8), "box", &key_of(&k_toml));
         let mut lap = api_to(&k_dir, "lap");
@@ -2359,9 +1920,6 @@ mod tests {
         });
         assert_eq!(test_support::read(&k_toml).unwrap().log.head(), test_support::read(&l_toml).unwrap().log.head());
 
-        // A config L signs: K installs it from L before answering, then
-        // sends the log on; P pulls the bundle from K (never linked to L),
-        // which has it by then.
         let root = base.join("cfg");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("devsandboxes.toml"), "[sandbox.a]\n").unwrap();
@@ -2382,12 +1940,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Three daemons: K (`box`, the control plane, a member), A (`lap`, the authority,
-    /// linked to K) and L (`pi`, in no fleet). L's `machine add box` has K
-    /// sign L's introduction over the add-time probe and propose it
-    /// (`membership.propose`): pending on A, which holds the introduction
-    /// from K's push; approved there, `pi` is a member of the log on all
-    /// three (L from K once its link is up).
     #[test]
     fn a_joining_hosts_introduction_is_proposed_by_its_signer() {
         let base = scratch("changes-join-propose");
@@ -2436,11 +1988,9 @@ mod tests {
         let pending = call(&a_dir, "membership.pending", json!({})).unwrap();
         assert_eq!(pending.as_array().unwrap().len(), 1, "{pending}");
         assert_eq!((&pending[0]["from"], &pending[0]["op"]["kind"]), (&json!("box"), &json!("add")));
-        // Asked again: the same pending proposal.
         let again = call(&k_dir, "membership.propose", json!({"name": "pi"})).unwrap();
         crate::serve::dts::assert_matches("FleetProposed", &again);
         assert_eq!(again, json!({"name": "pi", "authority": "lap", "id": 1, "error": null}));
-        // Never on the authority, never for a name not introduced here.
         assert_eq!(call(&a_dir, "membership.propose", json!({"name": "pi"})).unwrap_err().0, "invalid");
         assert_eq!(call(&k_dir, "membership.propose", json!({"name": "zed"})).unwrap_err().0, "not-found");
 
@@ -2464,12 +2014,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// K (`box`, the control plane), L (`lap`, the authority) and P (`pi`), L and P
-    /// each linked to K only. P is down while L signs `machine control-plane lap`
-    /// (pushed to K alone); P's daemon starts later, behind: its link's
-    /// proof carries the entry, P adopts it (`control_plane = "lap"`), the link ends
-    /// since P's `Hello` named `box`, and the redial, saying `lap`, comes up
-    /// (K, saying `lap` too, takes it: the same fleet).
     #[test]
     fn a_member_down_during_a_control_plane_move_follows_at_its_next_proof() {
         let base = scratch("changes-cp-late");

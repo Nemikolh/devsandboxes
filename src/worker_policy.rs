@@ -18,8 +18,17 @@
 //! `${localEnv:…}`, which `config::resolve_var` also never expands for a
 //! name [`local_env_allowed`] refuses).
 //!
+//! Binds through a config root's `shared-volumes/` or `shared-files/` need no
+//! allowance, only a resolved path under the fleet root; what a container can
+//! plant there is guarded host-side (`commands::run::mounts::guard_create`).
+//! `${localEnv:…}` names are exact because the control plane writes the config:
+//! any other would hand it this host's env. [`args`] is the one argv walk
+//! `key_guard` shares.
+//!
 //! Cross-platform (no `serve`): `member.toml` is read here for its `trust`
-//! and `[allow]` only (the rest is `serve::fleet::member`'s).
+//! and `[allow]` only (the rest is `serve::fleet::member`'s). An unknown
+//! `[allow]` key is ignored: an allowance a newer binary knows is one an older
+//! one doesn't grant.
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -30,63 +39,37 @@ use serde::{Deserialize, Serialize};
 use crate::config::{Config, GpuNeed, ResolvedSandbox, ResolvedService, ServiceScope};
 use crate::runtime::NAME_PREFIX;
 
-/// `member.toml`'s `trust`: what a remote caller of this member's daemon
-/// reaches (docs/architecture/daemon/fleet.md, *Trust*). Here, not in
-/// `serve::fleet::member`, because the policy reads it on every platform.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Trust {
-    /// The member's own roots and the fleet root, placed work under the
-    /// worker policy.
     #[default]
     Worker,
-    /// The whole API, as a local client has it: no worker policy.
     Full,
 }
 
-/// `member.toml`'s `[allow]`: what the worker policy permits beyond its
-/// defaults. Every allowance is off (empty) unless set. Unknown keys are
-/// ignored: an allowance a newer binary knows is one an older one doesn't
-/// grant.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Allow {
-    /// `--privileged`: the sandbox's `privileged` or a feature's.
     #[serde(skip_serializing_if = "is_false")]
     pub privileged: bool,
-    /// A bind of a container runtime's socket (or of a dir holding it).
     #[serde(skip_serializing_if = "is_false")]
     pub runtime_socket: bool,
-    /// `--network host` (`run` or `build`).
     #[serde(skip_serializing_if = "is_false")]
     pub host_network: bool,
-    /// `scope = "global"` services.
     #[serde(skip_serializing_if = "is_false")]
     pub global_services: bool,
-    /// `dispatcher`: control ops that create children on this host.
     #[serde(skip_serializing_if = "is_false")]
     pub dispatcher: bool,
-    /// `inbox = true`: Inbox threads on this host.
     #[serde(skip_serializing_if = "is_false")]
     pub inbox: bool,
-    /// `initializeCommand`, which runs on this host, outside any container.
     #[serde(skip_serializing_if = "is_false")]
     pub initialize_command: bool,
-    /// A published port (`-p`) on more than loopback.
     #[serde(skip_serializing_if = "is_false")]
     pub publish: bool,
-    /// `hostRequirements.gpu`: every NVIDIA GPU (`--gpus all`,
-    /// `--device nvidia.com/gpu=all`).
     #[serde(skip_serializing_if = "is_false")]
     pub gpus: bool,
-    /// Names of this host's env vars a config may read with
-    /// `${localEnv:NAME}` (exact names; the control plane writes the config, so any
-    /// other would hand it this host's env).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub local_env: Vec<String>,
-    /// Host paths outside the fleet root that binds, build contexts,
-    /// `folder`s and local features may use (absolute; a path covers what's
-    /// under it).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub binds: Vec<PathBuf>,
 }
@@ -96,7 +79,6 @@ fn is_false(b: &bool) -> bool {
 }
 
 impl Allow {
-    /// `binds` entries must be absolute.
     pub fn check(&self) -> Result<()> {
         if let Some(bad) = self.binds.iter().find(|b| !b.is_absolute()) {
             bail!("`allow.binds`: `{}` is not an absolute path", bad.display());
@@ -105,8 +87,6 @@ impl Allow {
     }
 }
 
-/// Why the policy refused: what was asked and the allowance that permits it
-/// (`None`: none does).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub what: String,
@@ -135,26 +115,16 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// The policy over one fleet root.
 #[derive(Debug, Clone)]
 pub struct Policy {
-    /// The canonical fleet root (`<data>/devsandbox/fleet/<peer>`), or the
-    /// fleet dir itself for a config placed directly in it.
     pub root: PathBuf,
-    /// The canonical `<data>/devsandbox`: where devsandbox's own seccomp
-    /// profiles live.
     pub data: PathBuf,
     pub allow: Allow,
-    /// The runtimes' socket paths a bind must not reach ([`runtime_sockets`]).
     pub sockets: Vec<PathBuf>,
 }
 
-/// Socket file names refused wherever they are.
 pub(crate) const SOCKET_NAMES: [&str; 3] = ["docker.sock", "podman.sock", "containerd.sock"];
 
-/// The runtime socket paths of this host: the usual ones, `DOCKER_HOST`'s
-/// and `CONTAINER_HOST`'s unix paths, and the per-user ones under
-/// `$XDG_RUNTIME_DIR` and `$HOME`.
 pub fn runtime_sockets(
     docker_host: Option<&str>,
     container_host: Option<&str>,
@@ -180,7 +150,6 @@ pub fn runtime_sockets(
     out
 }
 
-/// [`runtime_sockets`] over the process env.
 pub fn host_sockets() -> Vec<PathBuf> {
     let var = |k: &str| std::env::var(k).ok();
     let os = |k: &str| std::env::var_os(k).map(PathBuf::from);
@@ -192,18 +161,12 @@ pub fn host_sockets() -> Vec<PathBuf> {
     )
 }
 
-/// The fleet root `dir` is under, from the canonical `<data>/devsandbox`
-/// (`data`): `<data>/fleet/<first component of dir's path below it>`, or
-/// the fleet dir itself for `dir` = it. `None` when `dir` (canonical) isn't
-/// under it; symlinks count where they point.
-/// A `dir` that doesn't exist (nothing runs from it) is placed by its path
-/// as written, made absolute; one with a `..` there is an error.
 pub fn fleet_root_of(data: &Path, dir: &Path) -> Result<Option<PathBuf>> {
     let fleet = data.join("fleet");
     let (dir, fleet) = match dir.canonicalize() {
         Ok(dir) => match fleet.canonicalize() {
             Ok(fleet) => (dir, fleet),
-            Err(_) => return Ok(None), // no fleet dir: nothing can be in it.
+            Err(_) => return Ok(None),
         },
         Err(_) => {
             let abs = std::path::absolute(dir).with_context(|| format!("cannot resolve {}", dir.display()))?;
@@ -222,11 +185,6 @@ pub fn fleet_root_of(data: &Path, dir: &Path) -> Result<Option<PathBuf>> {
     }))
 }
 
-/// `trust` and `[allow]` of the `member.toml` at `path`; missing is the
-/// defaults (`worker`, nothing allowed). Only those are read (the rest is
-/// `serve::fleet::member`'s), so a file that's otherwise invalid still
-/// yields them; one whose `trust` or `[allow]` doesn't parse is an error,
-/// never the defaults' silent stand-in.
 pub fn load_member(path: &Path) -> Result<(Trust, Allow)> {
     #[derive(Deserialize)]
     struct File {
@@ -247,17 +205,11 @@ pub fn load_member(path: &Path) -> Result<(Trust, Allow)> {
 }
 
 impl Policy {
-    /// The policy for config dir `dir` over the process env (`$XDG_DATA_HOME`
-    /// / `$HOME`, the runtime env vars); `None` when `dir` is under no fleet
-    /// root.
     pub fn for_dir(dir: &Path) -> Result<Option<Policy>> {
         let data = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))?;
         Self::detect(&data, dir, host_sockets())
     }
 
-    /// [`Self::for_dir`] over a given `<data>/devsandbox` and socket list.
-    /// `None` too under `trust = "full"`: no worker policy then (fleet
-    /// plan decision 9).
     pub fn detect(data: &Path, dir: &Path, sockets: Vec<PathBuf>) -> Result<Option<Policy>> {
         let data = data.canonicalize().unwrap_or_else(|_| data.to_path_buf());
         let Some(root) = fleet_root_of(&data, dir)? else {
@@ -270,13 +222,6 @@ impl Policy {
         Ok(Some(Policy { root, data, allow, sockets }))
     }
 
-    /// What the resolved sandbox `sandbox` of `config` (at `dir`) declares
-    /// that never shows in a container's argv or is done on the host before
-    /// one: `initializeCommand`, `dispatcher`, `inbox`, `privileged`, a
-    /// required GPU, the sandbox's or a service's (an optional one runs
-    /// without), `global` services, local features outside the fleet root (or with a file
-    /// resolving outside it), and `${localEnv:NAME}` in the merged sandbox
-    /// or its services for a name `local-env` doesn't list.
     pub fn check_config(&self, dir: &Path, config: &Config, sandbox: &ResolvedSandbox) -> Result<(), Refusal> {
         match self.config_refusals(dir, config, sandbox).into_iter().next() {
             Some(r) => Err(r),
@@ -284,9 +229,6 @@ impl Policy {
         }
     }
 
-    /// Every refusal of [`Self::check_config`], in its order (one per
-    /// `${localEnv:…}` name, the first per local feature): what ties a
-    /// sandbox to its host (`fleet::code::ties`) lists them all.
     pub fn config_refusals(&self, dir: &Path, config: &Config, sandbox: &ResolvedSandbox) -> Vec<Refusal> {
         let mut out = Vec::new();
         let props = &sandbox.properties;
@@ -308,8 +250,6 @@ impl Policy {
                 out.push(Refusal::new(what, format!("{key} = true")));
             }
         }
-        // `${localEnv:…}` anywhere in the merged sandbox or its services,
-        // before anything is substituted.
         let mut texts = Vec::new();
         let merged = config.resolved_table(&sandbox.name).map(|(t, _)| t).unwrap_or_default();
         table_strings(&merged, &mut texts);
@@ -333,7 +273,6 @@ impl Policy {
             }
         }
         for name in props.services.iter().flatten() {
-            // An unknown service fails later with its own error.
             if let Ok(service) = config.resolve_service(name) {
                 out.extend(self.check_service(&service).err());
                 let gpu = service.spec.host_requirements.as_ref().and_then(|h| h.gpu_need());
@@ -354,13 +293,11 @@ impl Policy {
         out
     }
 
-    /// Whether `allow.local-env` lists `var`'s name (up to a `:`).
     pub fn allows_local_env(&self, var: &str) -> bool {
         let name = var.split(':').next().unwrap_or_default();
         self.allow.local_env.iter().any(|n| n == name)
     }
 
-    /// A service's `scope = "global"`.
     pub fn check_service(&self, service: &ResolvedService) -> Result<(), Refusal> {
         if service.spec.scope == ServiceScope::Global && !self.allow.global_services {
             return Err(Refusal::new(format!("global service `{}`", service.name), "global-services = true"));
@@ -368,9 +305,6 @@ impl Policy {
         Ok(())
     }
 
-    /// A host path the host reads or a container sees (`what` names it):
-    /// resolved (symlinks, `..`) under the fleet root or an `allow.binds`
-    /// entry.
     pub fn check_path(&self, path: &Path, what: &str) -> Result<(), Refusal> {
         let resolved = resolve(path).ok_or_else(|| Refusal::always(format!("{what} `{}` (cannot resolve)", path.display())))?;
         if resolved.starts_with(&self.root) || self.in_binds(&resolved) {
@@ -382,9 +316,6 @@ impl Policy {
         ))
     }
 
-    /// [`Self::check_path`] over `dir` and everything under it, each entry
-    /// resolved where it points (a symlink out of the tree is refused). Real
-    /// subdirs are walked; a missing `dir` is left to its user to report.
     fn check_tree(&self, dir: &Path, what: &str) -> Result<(), Refusal> {
         self.check_path(dir, what)?;
         let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
@@ -402,14 +333,6 @@ impl Policy {
         self.allow.binds.iter().filter_map(|b| resolve(b)).any(|b| resolved.starts_with(b))
     }
 
-    /// A bind's host source: a runtime socket (by name, as one of
-    /// [`Self::sockets`], or a dir holding one) needs `runtime-socket`;
-    /// anything else must pass [`Self::check_path`]. A source through a
-    /// config root's `shared-volumes/` or `shared-files/` needs no allowance:
-    /// what it resolves to must only be under the fleet root, like any
-    /// other. What a container can plant in those dirs is guarded host-side
-    /// (`commands::run::mounts::guard_create`, `worktree-link` skipped under
-    /// a policy).
     pub fn check_bind(&self, source: &str) -> Result<(), Refusal> {
         let path = Path::new(source);
         let what = "bind mount of";
@@ -428,10 +351,6 @@ impl Policy {
         self.check_path(path, what)
     }
 
-    /// A `--mount` value: `type` `bind` (the default here, stricter than
-    /// docker's), `volume` (named or anonymous) or `tmpfs`, with only the
-    /// keys devsandbox writes; a bind's source passes [`Self::check_bind`].
-    /// Driver options (`volume-opt`, which can bind host paths) are refused.
     pub fn check_mount(&self, value: &str) -> Result<(), Refusal> {
         let MountFields { kind, source, unknown } = mount_fields(value);
         if let Some(part) = unknown {
@@ -447,9 +366,6 @@ impl Policy {
         }
     }
 
-    /// A `-v` value, `src:dst[:opts]`: an absolute (or `.`-relative) `src`
-    /// is a bind ([`Self::check_bind`]), any other a named volume; options
-    /// only `ro`, `rw`, `z`, `Z`.
     pub fn check_volume(&self, value: &str) -> Result<(), Refusal> {
         if let Some(opts) = value.splitn(3, ':').nth(2) {
             if let Some(bad) = opts.split(',').find(|o| !matches!(*o, "ro" | "rw" | "z" | "Z")) {
@@ -462,15 +378,6 @@ impl Policy {
         }
     }
 
-    /// The final `run` argv of a container (sandbox or service), before it
-    /// reaches the runtime. Flags devsandbox writes, and only those, pass,
-    /// with their values checked: `--privileged`, binds (`-v`, `--mount`),
-    /// `--network` (devsandbox's networks; `host` needs `host-network`),
-    /// `--userns` (`keep-id…`), `--security-opt` (devsandbox's own seccomp
-    /// profile), `--gpus all` / `--device nvidia.com/gpu=all` (`gpus`).
-    /// Every other flag (`--cap-add`, any other `--device`, `--pid`,
-    /// `--ipc`, …) is refused. The first positional is the image; what
-    /// follows is its command.
     pub fn check_run(&self, argv: &[String]) -> Result<(), Refusal> {
         match argv.first().map(String::as_str) {
             Some("run") => {}
@@ -478,10 +385,9 @@ impl Policy {
         }
         for arg in args(argv, RUN_SWITCHES, "runtime") {
             let (flag, inline) = match arg? {
-                Arg::Positional(_) => return Ok(()), // the image
+                Arg::Positional(_) => return Ok(()),
                 Arg::Flag(flag, value) => (flag, value),
             };
-            // A flag outside `RUN_SWITCHES` always has its value here.
             let value = || Ok::<_, Refusal>(inline.unwrap_or_default().to_string());
             match flag {
                 "-d" | "--detach" | "--init" if inline.is_none() => {}
@@ -534,13 +440,6 @@ impl Policy {
         Err(Refusal::always("a `run` without an image"))
     }
 
-    /// The `build` argv of a sandbox's or service's `build` (the feature
-    /// image's own builds use a context devsandbox generates): the
-    /// dockerfile and the context pass [`Self::check_path`]; `--network host`
-    /// needs `host-network`; flags beyond `-t`, `-f`, `--build-arg`,
-    /// `--target`, `--cache-from`, `--platform`, `--progress`, `--pull`,
-    /// `--no-cache`, `-q` (what `build.options` might add: `--secret`,
-    /// `--ssh`, `--build-context`, `--allow`, …) are refused.
     pub fn check_build(&self, argv: &[String]) -> Result<(), Refusal> {
         match argv.first().map(String::as_str) {
             Some("build") => {}
@@ -557,7 +456,6 @@ impl Policy {
                 }
                 Arg::Flag(flag, value) => (flag, value),
             };
-            // A flag outside `BUILD_SWITCHES` always has its value here.
             let value = || Ok::<_, Refusal>(inline.unwrap_or_default().to_string());
             match flag {
                 "--pull" | "--no-cache" | "-q" | "--quiet" if inline.is_none() => {}
@@ -594,8 +492,6 @@ impl Policy {
         Err(Refusal::always(format!("`--network {network}`")))
     }
 
-    /// `seccomp=<path>` of a profile devsandbox writes: `seccomp-*.json`
-    /// directly in the data dir (`runtime::seccomp`).
     fn own_seccomp(&self, opt: &str) -> bool {
         let Some(path) = opt.strip_prefix("seccomp=").map(Path::new) else { return false };
         let named = path
@@ -606,7 +502,6 @@ impl Policy {
     }
 }
 
-/// `--flag=value` as `("--flag", Some("value"))`; anything else as is.
 pub(crate) fn split_flag(arg: &str) -> (&str, Option<&str>) {
     match arg.split_once('=') {
         Some((flag, value)) if arg.starts_with("--") => (flag, Some(value)),
@@ -614,26 +509,16 @@ pub(crate) fn split_flag(arg: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// The `run` flags devsandbox writes that take no value.
 pub(crate) const RUN_SWITCHES: &[&str] = &["-d", "--detach", "--init", "--privileged"];
 
-/// The `build` flags [`Policy::check_build`] allows that take no value.
 pub(crate) const BUILD_SWITCHES: &[&str] = &["--pull", "--no-cache", "-q", "--quiet"];
 
-/// One item of a runtime argv: a flag with its value, or a positional (`-`
-/// included: stdin).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Arg<'a> {
     Flag(&'a str, Option<&'a str>),
     Positional(&'a str),
 }
 
-/// The items of `argv` after its command (`argv[0]`): `--flag=value` is a
-/// flag with its value; any other flag takes the next arg as its value unless
-/// it's one of `switches` (which keep only an inline one). A flag missing its
-/// value is an error (`what` names the argv: `runtime`, `build`), after which
-/// nothing more is yielded. The one walk both [`Policy::check_run`] /
-/// [`Policy::check_build`] and `key_guard` read an argv with.
 pub(crate) fn args<'a>(
     argv: &'a [String],
     switches: &'a [&'a str],
@@ -663,9 +548,6 @@ pub(crate) fn args<'a>(
     })
 }
 
-/// A `--mount` value's fields: its `type` (`bind` when absent, stricter than
-/// docker's default), its `source`, and its first part outside the keys
-/// devsandbox writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MountFields<'a> {
     pub kind: &'a str,
@@ -690,19 +572,11 @@ pub(crate) fn mount_fields(value: &str) -> MountFields<'_> {
     MountFields { kind: kind.unwrap_or("bind"), source, unknown }
 }
 
-/// A `-v` value's (`src:dst[:opts]`) host source: an absolute (or `.`/`~`-
-/// relative) `src`, a bind; `None` for any other, a named volume.
 pub(crate) fn volume_source(value: &str) -> Option<&str> {
     let src = value.split(':').next().unwrap_or_default();
     (src.starts_with('/') || src.starts_with('.') || src.starts_with('~')).then_some(src)
 }
 
-/// `path` as the host resolves it: made absolute, its deepest existing
-/// ancestor canonicalized (symlinks and `..` resolved), the rest appended.
-/// `None` for a `..` in the part that doesn't exist yet, which can't be
-/// resolved without it, and for an entry that is there but won't
-/// canonicalize (a dangling or looping symlink): creating a file through a
-/// dangling symlink creates its target, wherever it points.
 pub(crate) fn resolve(path: &Path) -> Option<PathBuf> {
     let path = std::path::absolute(path).ok()?;
     let mut existing = path.as_path();
@@ -727,9 +601,6 @@ pub(crate) fn resolve(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Whether `${localEnv:<var>}` may expand for the config at `dir`: always
-/// outside a fleet root; under one only for a name (`var` up to a `:`) in
-/// `allow.local-env`. An error finding the policy is a no.
 pub fn local_env_allowed(dir: &Path, var: &str) -> bool {
     match Policy::for_dir(dir) {
         Ok(None) => true,
@@ -738,8 +609,6 @@ pub fn local_env_allowed(dir: &Path, var: &str) -> bool {
     }
 }
 
-/// The `${localEnv:…}` names `text` references (`NAME` of
-/// `${localEnv:NAME}` and `${localEnv:NAME:default}`).
 fn local_env_names(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -752,7 +621,6 @@ fn local_env_names(text: &str) -> Vec<&str> {
     out
 }
 
-/// Every string in `value`, keys included.
 fn strings<'a>(value: &'a toml::Value, out: &mut Vec<&'a str>) {
     match value {
         toml::Value::String(s) => out.push(s),
@@ -769,9 +637,6 @@ fn table_strings<'a>(table: &'a toml::Table, out: &mut Vec<&'a str>) {
     }
 }
 
-/// A service spec's `-p` with no host address bound to loopback:
-/// `5432` → `127.0.0.1::5432`, `8080:80` → `127.0.0.1:8080:80`; one with an
-/// address is kept (and [`Policy::check_run`] judges it).
 pub fn loopback_publish(spec: &str) -> String {
     if spec.starts_with('[') || spec.matches(':').count() >= 2 {
         return spec.to_string();
@@ -782,12 +647,10 @@ pub fn loopback_publish(spec: &str) -> String {
     }
 }
 
-/// Whether a `-p` value's host side is bound to a loopback address.
 fn loopback_bound(spec: &str) -> bool {
     spec.starts_with("127.0.0.1:") || spec.starts_with("[::1]:")
 }
 
-/// [`Policy::for_dir`] over `dir`, then `f` on the policy when there is one.
 pub fn enforce(dir: &Path, f: impl FnOnce(&Policy) -> Result<(), Refusal>) -> Result<()> {
     if let Some(policy) = Policy::for_dir(dir)? {
         f(&policy)?;
@@ -795,8 +658,6 @@ pub fn enforce(dir: &Path, f: impl FnOnce(&Policy) -> Result<(), Refusal>) -> Re
     Ok(())
 }
 
-/// [`enforce`] of [`Policy::check_run`] / [`Policy::check_build`] over an
-/// argv about to be run for the config at `dir`.
 pub fn enforce_argv(dir: &Path, argv: &[String]) -> Result<()> {
     enforce(dir, |p| match argv.first().map(String::as_str) {
         Some("build") => p.check_build(argv),
@@ -808,8 +669,6 @@ pub fn enforce_argv(dir: &Path, argv: &[String]) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// A temp `<data>/devsandbox` with `fleet/me@control_plane/cfg` and an `outside`
-    /// dir next to it. Returns (data, fleet root, outside).
     fn fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
         let base = std::env::temp_dir().join(format!("dsv-policy-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -844,27 +703,22 @@ mod tests {
         assert_eq!(fleet_root_of(&data, &data.join("fleet")).unwrap(), Some(data.join("fleet")));
         assert_eq!(fleet_root_of(&data, &outside).unwrap(), None);
         assert_eq!(fleet_root_of(&data, &data).unwrap(), None);
-        // A symlink into the fleet dir is under it; `..` out of it isn't.
         let link = outside.join("link");
         std::os::unix::fs::symlink(&cfg, &link).unwrap();
         assert_eq!(fleet_root_of(&data, &link).unwrap(), Some(root.clone()));
         assert_eq!(fleet_root_of(&data, &cfg.join("../../../..")).unwrap(), None);
-        // A dir that doesn't exist is placed as written.
         assert_eq!(fleet_root_of(&data, &root.join("gone/x")).unwrap(), Some(root.clone()));
         assert_eq!(fleet_root_of(&data, &outside.join("gone")).unwrap(), None);
         assert!(fleet_root_of(&data, &root.join("gone/../x")).is_err());
-        // No fleet dir: nothing is under it.
         let (data2, _, outside2) = fixture("detect-none");
         std::fs::remove_dir_all(data2.join("fleet")).unwrap();
         assert_eq!(fleet_root_of(&data2, &outside2).unwrap(), None);
-        // `detect` reads `[allow]` off member.toml next to it.
         std::fs::write(data.join("member.toml"), "name = \"lap\"\n[allow]\nprivileged = true\ngpus = true\n").unwrap();
         let p = Policy::detect(&data, &cfg, Vec::new()).unwrap().unwrap();
         assert!(p.allow.privileged && p.allow.gpus && !p.allow.host_network);
         assert!(Policy::detect(&data, &outside, Vec::new()).unwrap().is_none());
         std::fs::write(data.join("member.toml"), "trust = \"worker\"\n").unwrap();
         assert_eq!(Policy::detect(&data, &cfg, Vec::new()).unwrap().unwrap().allow, Allow::default());
-        // Under `full`, no policy at all.
         std::fs::write(data.join("member.toml"), "trust = \"full\"\n").unwrap();
         assert!(Policy::detect(&data, &cfg, Vec::new()).unwrap().is_none());
         std::fs::write(data.join("member.toml"), "trust = \"most\"\n").unwrap();
@@ -873,6 +727,32 @@ mod tests {
         assert!(Policy::detect(&data, &cfg, Vec::new()).is_err(), "a bad [allow] fails, not the defaults");
         std::fs::write(data.join("member.toml"), "[allow]\nbinds = [\"rel\"]\n").unwrap();
         assert!(Policy::detect(&data, &cfg, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn unknown_allow_keys_are_ignored_so_an_older_binary_grants_nothing_new() {
+        let (data, _, _) = fixture("unknown-allow");
+        let path = data.join("member.toml");
+        std::fs::write(&path, "[allow]\nprivileged = true\nteleport = true\n").unwrap();
+        let (trust, allow) = load_member(&path).unwrap();
+        assert_eq!(trust, Trust::Worker);
+        assert_eq!(allow, Allow { privileged: true, ..Default::default() });
+    }
+
+    #[test]
+    fn a_missing_member_toml_is_worker_with_nothing_allowed() {
+        let (data, _, _) = fixture("no-member");
+        assert_eq!(load_member(&data.join("member.toml")).unwrap(), (Trust::Worker, Allow::default()));
+    }
+
+    #[test]
+    fn a_flag_missing_its_value_is_refused_not_skipped() {
+        let (data, root, _) = fixture("no-value");
+        let none = policy(&data, &root, Allow::default());
+        let err = none.check_run(&argv(&["run", "--name"])).unwrap_err();
+        assert!(err.to_string().contains("runtime flag `--name` without a value"), "{err}");
+        let err = none.check_build(&argv(&["build", "-t"])).unwrap_err();
+        assert!(err.to_string().contains("build flag `-t` without a value"), "{err}");
     }
 
     #[test]
@@ -934,7 +814,6 @@ mod tests {
             vec!["--init".into(), "--restart".into(), "unless-stopped".into(), "-e".into(), "A=--privileged".into()],
             vec!["--user".into(), "root".into(), "-p".into(), "127.0.0.1::5432".into(), "--network-alias".into(), "db".into()],
             vec!["-p".into(), "127.0.0.1:5432:5432".into(), "--publish=[::1]:8080:80".into()],
-            // The package cache's wiring (`commands::run::claims::wire`).
             argv(&[
                 "-e",
                 "HTTPS_PROXY=http://127.0.0.1:29003",
@@ -951,7 +830,6 @@ mod tests {
             let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
             assert_eq!(none.check_run(&run_with(&extra)), Ok(()), "{extra:?}");
         }
-        // (args, the allowance that permits them; None: nothing does).
         let all_but = |f: &dyn Fn(&mut Allow)| {
             let mut a = Allow {
                 privileged: true,
@@ -1003,7 +881,6 @@ mod tests {
             (argv(&["--publish=0.0.0.0:8080:80"]), "publish = true", None),
             (argv(&["-p", "[::]:8080:80"]), "publish = true", None),
             (argv(&["-p", "192.168.1.2:8080:80"]), "publish = true", None),
-            // `..` and symlink escapes, nothing but `binds` permits them.
             (vec!["-v".into(), format!("{inside_s}/../../../../../../outside:/o")], "binds = [", None),
             (vec!["-v".into(), format!("{inside_s}/missing/../../x:/o")], "", None),
         ];
@@ -1012,38 +889,30 @@ mod tests {
             let err = none.check_run(&run_with(&extra)).unwrap_err();
             assert!(err.to_string().contains(allowance), "{extra:?}: {err}");
             if let Some((grant, revoke)) = toggles {
-                // Its own allowance alone permits it …
                 let mut only = Allow::default();
                 grant(&mut only);
                 assert_eq!(policy(&data, &root, only).check_run(&run_with(&extra)), Ok(()), "{extra:?}");
-                // … and every other one doesn't.
                 let rest = all_but(&|a| revoke(a));
                 assert!(policy(&data, &root, rest).check_run(&run_with(&extra)).is_err(), "{extra:?}");
             }
         }
-        // A symlink inside the root pointing out is outside.
         let link = inside.join("escape");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         let err = none.check_run(&run_with(&["-v", &format!("{}:/e", link.display())])).unwrap_err();
         assert!(err.to_string().contains("outside the fleet root"), "{err}");
-        // So is one in `shared-volumes/`: those binds pass only as paths.
         std::fs::create_dir_all(&sv).unwrap();
         let link = sv.join("escape");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         let err = none.check_run(&run_with(&["--mount", &format!("type=bind,source={},target=/e", link.display())])).unwrap_err();
         assert!(err.to_string().contains("outside the fleet root"), "{err}");
-        // A dangling one doesn't resolve (creating the source would create
-        // its target), nor does a path through it.
         let dangling = sv.join("dangling");
         std::os::unix::fs::symlink(outside.join("missing.json"), &dangling).unwrap();
         for p in [dangling.clone(), dangling.join("x")] {
             let err = none.check_run(&run_with(&["--mount", &format!("type=bind,source={},target=/e", p.display())])).unwrap_err();
             assert!(err.to_string().contains("cannot resolve"), "{err}");
         }
-        // A dir holding a runtime socket needs `runtime-socket` even when bound.
         let p = Policy { sockets: vec![sock.clone()], ..policy(&data, &root, Allow { binds: vec![outside.clone()], ..Default::default() }) };
         assert!(p.check_run(&run_with(&["-v", &format!("{outside_s}:/o")])).unwrap_err().to_string().contains("runtime-socket"));
-        // Flags devsandbox never writes: refused, no allowance.
         let all = policy(&data, &root, all_but(&|_| {}));
         for extra in [
             &["--cap-add", "SYS_ADMIN"][..],
@@ -1142,7 +1011,7 @@ mod tests {
             "worktree-link = [\".env\"]",
             "features = { \"./features/ok\" = {} }",
             "features = { \"ghcr.io/devcontainers/features/node:1\" = {} }",
-            "mounts = [\"source=/etc,target=/e\"]", // a bind: the mounts' own check
+            "mounts = [\"source=/etc,target=/e\"]",
         ] {
             assert_eq!(check(&none, fine), Ok(()), "{fine}");
         }
@@ -1171,7 +1040,6 @@ mod tests {
                 }
             }
         }
-        // `${localEnv:…}` anywhere (a template, a key, a service), by name.
         let gh = Allow { local_env: vec!["GH".into()], ..Default::default() };
         for extra in [
             "containerEnv = { T = \"${localEnv:GH}\" }",
@@ -1196,7 +1064,6 @@ mod tests {
             let other = Allow { local_env: vec!["GH2".into(), "G".into()], ..Default::default() };
             assert!(policy(&data, &root, other).check_config(&cfg, &config, &s).is_err(), "{extra}");
         }
-        // An unrelated sandbox's reference doesn't count.
         let config = Config::parse(
             "[sandbox.s]\nfolder = \"repo\"\nimage = \"alpine\"\n[sandbox.o]\nfolder = \"repo\"\nimage = \"a\"\ncontainerEnv = { T = \"${localEnv:GH}\" }\n",
         )
@@ -1204,11 +1071,9 @@ mod tests {
         assert_eq!(none.check_config(&cfg, &config, &config.resolve_sandbox("s").unwrap()), Ok(()));
         let p = policy(&data, &root, gh);
         assert!(p.allows_local_env("GH") && p.allows_local_env("GH:default") && !p.allows_local_env("GHX"));
-        // Outside a fleet root nothing changes.
         assert!(local_env_allowed(&outside, "ANY"));
         let err = check(&none, &format!("features = {{ \"{rel_out}\" = {{}} }}")).unwrap_err();
         assert!(err.to_string().contains("outside the fleet root"), "{err}");
-        // `check_path`: the folder rule.
         assert_eq!(none.check_path(&cfg.join("repo"), "folder"), Ok(()));
         assert!(none.check_path(&cfg.join(rel_out), "folder").is_err());
     }

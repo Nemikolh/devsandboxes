@@ -6,28 +6,29 @@
 //! stray `println!`) lands on stderr, and the one JSON document is written to
 //! a saved handle on the original stdout. A programmatic caller can then parse
 //! stdout whole and still show progress from stderr.
+//!
+//! `capture` must run before any child is spawned: children inherit whatever
+//! stdout is at spawn time. The original stdout is never restored: the verb
+//! emits and the process exits. On Windows std resolves `STD_OUTPUT_HANDLE`
+//! on every write and at every spawn, so swapping it covers `println!` and
+//! inherited child stdio alike.
 
 use std::fs::File;
 use std::io::Write;
 
 use anyhow::{Context, Result};
 
-/// The original stdout, held while fd 1 / `STD_OUTPUT_HANDLE` points at
-/// stderr. Not restored: the verb emits and the process exits.
 pub struct JsonStdout {
     out: File,
 }
 
 impl JsonStdout {
-    /// Save the current stdout and redirect it to stderr. Must run before any
-    /// child is spawned: children inherit whatever stdout is at spawn time.
     pub fn capture() -> Result<Self> {
         std::io::stdout().flush()?;
         let out = redirect().context("redirect stdout to stderr for --json")?;
         Ok(JsonStdout { out })
     }
 
-    /// Write `doc` (plus a newline) to the original stdout.
     pub fn emit(mut self, doc: &str) -> Result<()> {
         writeln!(self.out, "{doc}")?;
         self.out.flush()?;
@@ -42,16 +43,12 @@ fn redirect() -> std::io::Result<File> {
     unsafe extern "C" {
         fn dup2(old: i32, new: i32) -> i32;
     }
-    // SAFETY: a plain syscall on integers; fds 1 and 2 are the process's
-    // standard streams, and `saved` keeps the original stdout open.
     if unsafe { dup2(2, 1) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(File::from(saved))
 }
 
-/// Windows: std resolves `STD_OUTPUT_HANDLE` on every write and at every
-/// spawn, so swapping it covers `println!` and inherited child stdio alike.
 #[cfg(windows)]
 fn redirect() -> std::io::Result<File> {
     use std::os::windows::io::{AsHandle, AsRawHandle};
@@ -61,8 +58,6 @@ fn redirect() -> std::io::Result<File> {
     }
     const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
     let stderr = std::io::stderr().as_raw_handle();
-    // SAFETY: swaps the process's stdout handle slot for the (still open)
-    // stderr handle; `saved` is an owned duplicate of the original.
     if unsafe { SetStdHandle(STD_OUTPUT_HANDLE, stderr) } == 0 {
         return Err(std::io::Error::last_os_error());
     }

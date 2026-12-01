@@ -9,43 +9,42 @@
 //! there; Chrome nests its own namespaces for the renderers. At any other
 //! euid it's a plain exec. Fds are inherited as they are: Playwright drives
 //! Chrome over `--remote-debugging-pipe`, fds 3 and 4.
+//!
+//! The real browser is searched for best first: the invoked name, then the
+//! other `NAMES`, on `PATH` minus `OWN_DIR` (the wrapper's own links would
+//! loop, as would any link back to this binary); then the newest
+//! `chromium-*/chrome-linux*/chrome` of Playwright's downloads, then the
+//! newest `chrome/*/chrome-linux64/chrome` of Puppeteer's. Versions compare
+//! number by number (`chromium-1200` before `chromium-999`).
+//! `PLAYWRIGHT_BROWSERS_PATH` and `PUPPETEER_CACHE_DIR` replace the home
+//! defaults, `0` (inside `node_modules`, unreachable from here) meaning
+//! unset. `--no-sandbox` is added only when no namespace could be made at
+//! euid 0. `run` returns only on failure: 127 when none is found, 126 when
+//! the exec fails.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::userns;
 
-/// The names the wrapper answers to, in the order the real binary is looked
-/// for after the invoked one.
 pub const NAMES: [&str; 5] = ["chrome", "chromium", "chromium-browser", "google-chrome", "google-chrome-stable"];
 
-/// Where the wrapper's own links live; never searched (they'd loop).
 const OWN_DIR: &str = "/run/devsandbox/bin";
 
-/// The wrapper name `argv0`'s basename is, if any.
 pub fn invoked_as(argv0: &OsStr) -> Option<&'static str> {
     let base = Path::new(argv0).file_name()?;
     NAMES.into_iter().find(|n| OsStr::new(n) == base)
 }
 
-/// What the search reads from the environment.
 #[derive(Debug, Default)]
 struct Search<'a> {
     invoked: &'a str,
     path: Option<&'a str>,
     home: Option<&'a str>,
-    /// `PLAYWRIGHT_BROWSERS_PATH`: Playwright's download root when set
-    /// (`0` means inside `node_modules`, which can't be found from here).
     playwright: Option<&'a str>,
-    /// `PUPPETEER_CACHE_DIR`: Puppeteer's, likewise.
     puppeteer: Option<&'a str>,
 }
 
-/// Where the real browser may be, best first: the invoked name, then the
-/// other [`NAMES`], on `PATH` minus [`OWN_DIR`]; then the newest
-/// `chromium-*/chrome-linux*/chrome` of Playwright's downloads; then the
-/// newest `chrome/*/chrome-linux64/chrome` of Puppeteer's. `list` names a
-/// directory's entries (empty when it can't be read).
 fn candidates(s: &Search, list: &dyn Fn(&Path) -> Vec<String>) -> Vec<PathBuf> {
     let names = std::iter::once(s.invoked).chain(NAMES.into_iter().filter(|n| *n != s.invoked));
     let dirs: Vec<&str> = s
@@ -81,8 +80,6 @@ fn candidates(s: &Search, list: &dyn Fn(&Path) -> Vec<String>) -> Vec<PathBuf> {
     out
 }
 
-/// `entries` starting with `prefix`, highest version first (the numbers in
-/// the name compared in order: `chromium-1200` before `chromium-999`).
 fn newest_first(entries: Vec<String>, prefix: &str) -> Vec<String> {
     let mut picked: Vec<String> = entries.into_iter().filter(|e| e.starts_with(prefix)).collect();
     picked.sort_by_cached_key(|e| std::cmp::Reverse(version_key(e)));
@@ -93,8 +90,6 @@ fn version_key(name: &str) -> Vec<u64> {
     name.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect()
 }
 
-/// The browser's argv: its own path as `argv[0]`, the caller's args, and
-/// `--no-sandbox` when no namespace could be made at euid 0.
 fn exec_argv(real: &Path, args: Vec<OsString>, no_sandbox: bool) -> Vec<OsString> {
     let mut argv = vec![real.as_os_str().to_owned()];
     argv.extend(args);
@@ -104,8 +99,6 @@ fn exec_argv(real: &Path, args: Vec<OsString>, no_sandbox: bool) -> Vec<OsString
     argv
 }
 
-/// Find the real browser and exec it (see the module doc); returns only on
-/// failure: 127 when none is found, 126 when the exec fails.
 pub fn run(invoked: &str, args: Vec<OsString>) -> i32 {
     imp::run(invoked, args)
 }
@@ -135,7 +128,6 @@ mod imp {
             );
             return 127;
         };
-        // SAFETY: plain syscall wrapper.
         let no_sandbox = unsafe { sys::geteuid() } == 0
             && match userns::enter_userns(userns::WRAPPED_ID, userns::WRAPPED_ID) {
                 Ok(()) => false,
@@ -153,8 +145,6 @@ mod imp {
         126
     }
 
-    /// The first of [`candidates`] that is an executable file and not this
-    /// binary under another name (a link back to the wrapper would loop).
     fn find(invoked: &str) -> Option<PathBuf> {
         let var = |k: &str| std::env::var(k).ok();
         let (path, home, playwright, puppeteer) =
@@ -177,7 +167,6 @@ mod imp {
         })
     }
 
-    /// `execv`, fds untouched; returns only the error.
     fn exec(path: &Path, argv: Vec<OsString>) -> std::io::Error {
         let c = |s: &[u8]| CString::new(s).map_err(|_| std::io::Error::from_raw_os_error(22));
         let path = match c(path.as_os_str().as_bytes()) {
@@ -190,8 +179,6 @@ mod imp {
         };
         let mut ptrs: Vec<*const c_char> = argv.iter().map(|a| a.as_ptr()).collect();
         ptrs.push(std::ptr::null());
-        // SAFETY: `path` and every `argv` entry are NUL-terminated and
-        // outlive the call; `ptrs` is NULL-terminated.
         let _: c_int = unsafe { sys::execv(path.as_ptr(), ptrs.as_ptr()) };
         std::io::Error::last_os_error()
     }
@@ -241,7 +228,6 @@ mod tests {
             ["/usr/local/bin/chromium", "/usr/bin/chromium", "/usr/local/bin/chrome", "/usr/bin/chrome"]
         );
         assert_eq!(got.len(), NAMES.len() * 2);
-        // No PATH, no HOME: nothing to look at.
         assert!(candidates(&Search { invoked: "chrome", ..Default::default() }, &none).is_empty());
     }
 
@@ -267,8 +253,10 @@ mod tests {
                 "/root/.cache/puppeteer/chrome/linux-99.1.2.3/chrome-linux64/chrome",
             ]
         );
-        // The tools' own location variables replace the home defaults; `0`
-        // (inside node_modules) falls back.
+    }
+
+    #[test]
+    fn location_variables_replace_the_home_defaults_and_zero_falls_back() {
         let tree = BTreeMap::from([
             ("/ms-playwright", vec!["chromium-1"]),
             ("/ms-playwright/chromium-1", vec!["chrome-linux"]),

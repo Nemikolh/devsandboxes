@@ -80,7 +80,6 @@ fn every_owner_key_present_must_keep() {
             "both": issue(repo(1, "PRIVATE"), repo(1, "PRIVATE")),
             "one_out": issue(repo(1, "PRIVATE"), repo(3, "PRIVATE")),
             "interface_only": { "dsbx__t": "Issue", "id": "i", "dsbx__RepositoryNode__repository": repo(1, "PRIVATE") },
-            // An owner key for another field places nothing.
             "other_field": { "dsbx__t": "Issue", "id": "i", "dsbx__Issue__author": repo(1, "PRIVATE") },
         })),
         &[],
@@ -217,8 +216,6 @@ fn a_marked_query_answered_as_github_would_prunes_to_the_unmarked_answer() {
     let vars = json!({ "q": "repo:a/in" });
     let m = mark(q, vars.as_object().unwrap()).unwrap();
     assert_eq!(m.introspection, BTreeSet::from(["__type".to_string()]));
-    // What GitHub answers for the marked document: each marker the
-    // document selects, for the concrete types it returns.
     for want in [
         "dsbx__Issue__repository: repository { dsbx__t: __typename dsbx__id: databaseId dsbx__vis: visibility }",
         "... on ClosedEvent { dsbx__ClosedEvent__closable: closable { dsbx__t: __typename ... on RepositoryNode { dsbx__RepositoryNode__repository: repository",

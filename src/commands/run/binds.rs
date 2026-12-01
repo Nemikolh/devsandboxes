@@ -1,6 +1,4 @@
-//! What `run` refuses to bind, and the binds it warns of
-//! (docs/plans/active/credential-broker.md, *What a sandbox mounts*; *Goal*
-//! for sandboxes that are the host).
+//! What `run` refuses to bind, and the binds it warns of.
 //!
 //! Refused on every host, read-only too, with or without credential claims
 //! (an edit could hand a sibling, or the next `rebuild`, claims): a bind
@@ -16,6 +14,14 @@
 //! even when the instance gets a worktree, whose companion `.git` is the
 //! config's), on `mounts` before their sources are created, and over the
 //! final runtime argv ([`check_argv`]), the authority.
+//!
+//! Warnings: a writable bind other instances run code from (a shared cache,
+//! another instance's checkout or its base's `.git`) only for an instance
+//! with credential claims, since without them one sandbox writing what
+//! another runs gains nothing the broker keeps from it. A sandbox whose binds
+//! cover a runtime socket or the host's session sockets (or that is
+//! privileged) can act as its host: read its files, use any instance's
+//! bridge, drive the desktop and answer any instance's asks.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -28,26 +34,19 @@ use crate::worker_policy::{self, Arg};
 
 use super::mounts::ResolvedFolder;
 
-/// What a refused bind reaches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Fenced {
     ConfigRoot,
     SharedVolumes,
-    /// Another instance's worktree (its name).
     Worktree(String),
-    /// Another instance's per-instance bind dir or shell history.
     Volume(String),
-    /// Another instance's per-instance named volume.
     NamedVolume(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refused {
-    /// What the source is (`bind mount of`, `` `folder` ``, …).
     pub what: String,
-    /// The source as written.
     pub source: String,
-    /// The fenced path it reaches (the volume's name for a named volume).
     pub reaches: String,
     pub fenced: Fenced,
 }
@@ -88,7 +87,6 @@ impl fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// A fenced path, as written (lexically cleaned) and resolved.
 #[derive(Debug, Clone)]
 struct Entry {
     path: PathBuf,
@@ -103,8 +101,6 @@ impl Entry {
         Entry { path, resolved, fenced }
     }
 
-    /// Whether a source in the forms `forms` reaches it: covers it, or for
-    /// another instance's paths lies in it too.
     fn reached_by(&self, forms: &[PathBuf]) -> bool {
         let inside = matches!(self.fenced, Fenced::Worktree(_) | Fenced::Volume(_));
         forms.iter().any(|f| {
@@ -115,22 +111,15 @@ impl Entry {
     }
 }
 
-/// The fence of one instance's binds: every config root, their
-/// `shared-volumes/`, the other instances' worktrees and volumes; and what
-/// other instances share code through (for [`Fence::shared_writable`]).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Fence {
     entries: Vec<Entry>,
-    /// Other instances' per-instance named volumes, with their owner.
     volumes: Vec<(String, String)>,
-    /// Paths other instances run code from, with whose they are.
     shared: Vec<(Entry, String)>,
     home: Option<PathBuf>,
 }
 
 impl Fence {
-    /// Over config roots `roots` and the other instances `others` (name,
-    /// record); `home` expands a `~` source.
     pub(crate) fn new(roots: &[PathBuf], others: &[(&str, &Instance)], home: Option<PathBuf>) -> Fence {
         let mut roots: Vec<PathBuf> = roots.iter().map(|r| key_guard::lexical(r)).collect();
         roots.sort();
@@ -169,8 +158,6 @@ impl Fence {
         fence
     }
 
-    /// The fence of instance `instance_id` of the config at `dir`, from
-    /// `state` and the process env.
     pub(crate) fn for_run(dir: &Path, state: &State, instance_id: &str) -> Fence {
         let current = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         let roots: Vec<PathBuf> =
@@ -184,7 +171,6 @@ impl Fence {
         Fence::new(&roots, &others, std::env::var_os("HOME").map(PathBuf::from))
     }
 
-    /// A host path `source` the container gets as `what`.
     pub(crate) fn check_path(&self, source: &str, what: &str) -> Result<(), Refused> {
         let forms = key_guard::source_forms(source, self.home.as_deref());
         match self.entries.iter().find(|e| e.reached_by(&forms)) {
@@ -219,7 +205,6 @@ impl Fence {
         }
     }
 
-    /// A `-v` value, `src:dst[:opts]`.
     fn check_dash_v(&self, value: &str) -> Result<(), Refused> {
         match worker_policy::volume_source(value) {
             Some(source) => self.check_path(source, "bind mount of"),
@@ -230,8 +215,6 @@ impl Fence {
         }
     }
 
-    /// A `run` argv's binds and volumes (`-v`, `--volume`, `--mount`), up
-    /// to the image, walked as `key_guard` walks it.
     pub(crate) fn check_argv(&self, argv: &[String]) -> Result<(), Refused> {
         for arg in worker_policy::args(argv, worker_policy::RUN_SWITCHES, "runtime") {
             match arg {
@@ -244,7 +227,6 @@ impl Fence {
         Ok(())
     }
 
-    /// The config's `folder` (`folder`, canonical) and `folders` hosts.
     pub(super) fn check_folders(&self, folder: &Path, folders: &[ResolvedFolder]) -> Result<(), Refused> {
         self.check_path(&folder.to_string_lossy(), "`folder`")?;
         for f in folders {
@@ -253,11 +235,6 @@ impl Fence {
         Ok(())
     }
 
-    /// One warning per writable bind of `binds` that other instances run
-    /// code from (a shared cache, another instance's checkout or its base's
-    /// `.git`). Only for an instance with credential claims: without them,
-    /// one sandbox writing what another runs gains nothing the broker keeps
-    /// from it.
     pub(crate) fn shared_writable(&self, instance: &str, binds: &[Bind]) -> Vec<String> {
         let mut out = Vec::new();
         for bind in binds.iter().filter(|b| !b.readonly) {
@@ -275,28 +252,23 @@ impl Fence {
     }
 }
 
-/// Whether a source in the forms `forms` covers `e` or lies in it.
 fn overlaps(e: &Entry, forms: &[PathBuf]) -> bool {
     forms.iter().any(|f| {
         e.path.starts_with(f) || e.resolved.starts_with(f) || f.starts_with(&e.path) || f.starts_with(&e.resolved)
     })
 }
 
-/// [`Fence::check_argv`] over the current `state.toml`, before `argv` (the
-/// container of instance `instance_id` of the config at `dir`) runs.
 pub(crate) fn check_argv(dir: &Path, argv: &[String], instance_id: &str) -> Result<()> {
     Fence::for_run(dir, &State::load()?, instance_id).check_argv(argv)?;
     Ok(())
 }
 
-/// A host path the container gets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Bind {
     pub source: String,
     pub readonly: bool,
 }
 
-/// The binds among `-v` values `volumes` and `--mount` values `mounts`.
 pub(crate) fn binds_of(volumes: &[String], mounts: &[String]) -> Vec<Bind> {
     let dash_v = volumes.iter().filter_map(|v| {
         let source = worker_policy::volume_source(v)?;
@@ -314,9 +286,6 @@ pub(crate) fn binds_of(volumes: &[String], mounts: &[String]) -> Vec<Bind> {
     dash_v.chain(mount).collect()
 }
 
-/// Why a sandbox can act as its host (credential-broker, *Goal*): it can
-/// read the host's files and use any instance's bridge, or drive the
-/// desktop and answer any instance's asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HostClass {
     Privileged,
@@ -334,9 +303,6 @@ impl fmt::Display for HostClass {
     }
 }
 
-/// The host's display and session sockets: X11's dir, `$XDG_RUNTIME_DIR`
-/// (Wayland, the session bus and `serve`'s socket live there), and a
-/// Wayland display or D-Bus session bus named elsewhere.
 pub(crate) fn session_sockets(
     xdg_runtime_dir: Option<&Path>,
     wayland_display: Option<&str>,
@@ -353,10 +319,6 @@ pub(crate) fn session_sockets(
     out
 }
 
-/// What makes a sandbox with `binds` (and `privileged`) the host's equal:
-/// a bind covering a runtime socket of `runtime` (or named like one,
-/// `worker_policy::SOCKET_NAMES`), or covering or lying in a path of
-/// `session`.
 pub(crate) fn host_class(
     privileged: bool,
     binds: &[Bind],
@@ -384,8 +346,6 @@ pub(crate) fn host_class(
     out
 }
 
-/// The warning for a sandbox of class `classes` (none: no warning) on a
-/// host that brokers a credential (`brokers`).
 pub(crate) fn host_class_warning(instance: &str, classes: &[HostClass], brokers: bool) -> Option<String> {
     if !brokers || classes.is_empty() {
         return None;
@@ -398,8 +358,6 @@ pub(crate) fn host_class_warning(instance: &str, classes: &[HostClass], brokers:
     ))
 }
 
-/// Whether this host brokers any credential: `credentials.toml` has an
-/// entry (one that won't load counts).
 #[cfg(unix)]
 fn brokers_credentials() -> bool {
     let Ok(data) = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
@@ -414,11 +372,7 @@ fn brokers_credentials() -> bool {
     false
 }
 
-/// `run`'s bind warnings for instance `instance` (id `instance_id`) of the
-/// config at `dir`, over its final `binds` and `privileged`: the host-class
-/// one, and with `has_claims` the shared writable binds, except the sources
-/// in `warned` (global caches, which `run` warns of on their own line).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the bind warnings depend on the instance, its binds, the already-warned list and two sandbox flags")]
 pub(super) fn warnings(
     dir: &Path,
     state: &State,
@@ -450,8 +404,6 @@ mod tests {
     use super::*;
     use crate::state::FolderMount;
 
-    /// A temp base with a config root `cfg` (and its `shared-volumes/`),
-    /// a repo `repo` and `outside`; canonical.
     fn fixture(tag: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!("dsv-binds-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -490,10 +442,8 @@ mod tests {
                 assert_eq!(err.fenced, Fenced::ConfigRoot, "{mount}");
             }
         }
-        // Another root State knows.
         let err = fence.check_path(&s(&base.join("outside")), "bind mount of").unwrap_err();
         assert_eq!((err.fenced, err.reaches), (Fenced::ConfigRoot, s(&other)));
-        // A symlink to the root, or above it.
         let link = base.join("link");
         std::os::unix::fs::symlink(&cfg, &link).unwrap();
         let up = base.join("outside/up");
@@ -554,7 +504,6 @@ mod tests {
         ] {
             assert_eq!(fence.check_path(&source, "bind mount of").unwrap_err().fenced, fenced, "{source}");
         }
-        // This instance's own paths, and the other's base repo.
         for source in [s(&wt.join("web")), s(&cfg.join("shared-volumes/history/web")), s(&repo)] {
             assert_eq!(fence.check_path(&source, "bind mount of"), Ok(()), "{source}");
         }
@@ -595,12 +544,10 @@ mod tests {
         let err = fence.check_folders(&cfg, &[]).unwrap_err();
         assert_eq!((err.what.as_str(), err.fenced.clone()), ("`folder`", Fenced::ConfigRoot));
         assert!(err.to_string().contains("moves beside the repo"), "{err}");
-        // The repo holding the config as a subdir.
         let nested = base.join("repo/.devsandboxes");
         std::fs::create_dir_all(&nested).unwrap();
         let fence = Fence::new(&[nested], &[], None);
         assert!(fence.check_folders(&base.join("repo"), &[]).is_err());
-        // A `folders` entry, and a config beside the repo.
         let fence = Fence::new(std::slice::from_ref(&cfg), &[], None);
         let lib = ResolvedFolder { target: "/workspaces/.cfg".into(), host: cfg.clone(), mode: crate::config::FolderWorktree::Auto };
         let err = fence.check_folders(&base.join("repo"), &[lib]).unwrap_err();
@@ -636,14 +583,12 @@ mod tests {
         let class = |binds: &[Bind], privileged| host_class(privileged, binds, &runtime, &session, None);
         assert_eq!(class(&[], true), [HostClass::Privileged]);
         assert_eq!(class(&[bind("/repo"), bind(&s(&base.join("cfg")))], false), []);
-        // `$XDG_RUNTIME_DIR` itself holds a runtime socket too.
         for source in ["/var/run/docker.sock", "/var/run", "/srv/docker.socket", "/elsewhere/podman.sock", &s(&run.join("podman")), &s(&run)] {
             assert_eq!(class(&[bind(source)], false), [HostClass::RuntimeSocket(source.into())], "{source}");
         }
         for source in ["/tmp/.X11-unix", "/tmp/.X11-unix/X0", "/tmp/wl-0", "/srv/bus", &s(&run.join("wayland-0"))] {
             assert_eq!(class(&[bind(source)], false), [HostClass::Session(source.into())], "{source}");
         }
-        // A symlink to the X11 dir.
         let link = base.join("x11");
         std::os::unix::fs::symlink("/tmp/.X11-unix", &link).unwrap();
         assert_eq!(class(&[bind(&s(&link))], false), [HostClass::Session(s(&link))]);

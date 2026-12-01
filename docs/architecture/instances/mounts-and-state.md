@@ -39,7 +39,10 @@ In `materialize` / `run_container`:
   its host path.
 - **`mounts`**: devcontainer shorthand or object, `${…}` substituted
   ([config](../config.md#variables)), collapsed to the last entry per target
-  (`last_wins_by_target`, so a sandbox overrides an inherited mount). Missing
+  (`last_wins_by_target`: `extends` concatenates `mounts` base-first, so the
+  more downstream table replaces an inherited mount by re-mounting its target
+  instead of the runtime rejecting a duplicate mount point; it runs before any
+  source is created, so an overridden mount leaves no stub behind). Missing
   bind sources are created: a basename with a dot after any leading dots is a
   file, else a directory. A volume named with `${instance}` /
   `${devcontainerId}` is per-instance: recorded in `Instance.volumes`
@@ -61,7 +64,7 @@ In `materialize` / `run_container`:
   it, and `gc` reaps an orphaned one. A global cache (`scope = "global"`)
   is `<config dir>/shared-volumes/<dir>`, shared by every sandbox of the
   config root that lists it globally; `run` warns of each one every time
-  (`global_cache_warning`). No home directory is involved, so the same
+  (`global_cache_warning`: a writable dir other sandboxes run code from). No home directory is involved, so the same
   target serves any `remoteUser`/`containerUser`; the host-created source
   is as writable in the container as the workspace. Whatever the scope,
   an npm, pnpm, yarn or cargo cache also sends its public registry's
@@ -69,16 +72,29 @@ In `materialize` / `run_container`:
   writes ([package cache](../daemon/package-cache.md#wiring)).
 - **`persist-shell-history`**: `shared-volumes/history/<instance_id>/` at
   `/commandhistory`, `HISTFILE` set in env and pinned in `~/.zshrc` /
-  `~/.bashrc` (VS Code's shell integration resets the env value). A
-  directory, since Apple `container` can't bind files. Kept on `rm`; `gc`
-  reaps orphans.
+  `~/.bashrc` (VS Code's shell integration resets the env value before
+  `~/.zshrc` is sourced, so only a line in the rc file survives every
+  startup path). A directory, since Apple `container` can't bind files. An
+  existing history file is reused untouched, and keying by the id keeps it
+  across rename and `rm` + `run`. Kept on `rm`; `gc` reaps orphans.
 - **`shell-rc`**: each file's parent dir read-only at `/devsandbox/rc/<i>`,
-  sourced from the rc files by a guarded line added once.
+  sourced from the rc files, as `remoteUser` so `$HOME` is theirs, by a line
+  guarded with `[ -r … ]` (a shell still starts if the mount is gone) and
+  added once (a missing rc file is created). A missing host file is an
+  error: unlike `mounts`, creating an empty snippet would hide a typo.
 - **Feature mounts** last: a target already claimed wins
   ([images and features](images-and-features.md)).
 
-`sort_parents_first` orders all `--mount`s by target depth so nested mounts
-stay visible on every runtime, not just docker.
+`sort_parents_first` orders all `--mount`s by target depth (then path,
+stable) so nested mounts stay visible on every runtime: docker sorts this
+way itself (moby `container.SortMounts`), but that is undocumented and not
+something to rely on for Apple `container`.
+
+Under a worker policy, a host path devsandbox is about to create must
+resolve (symlinks, `..`) under the fleet root (`guard_create`): the bind
+check on the final argv comes after the create, and a container that can
+write `shared-volumes/` could plant a symlink there pointing at any host
+dir.
 
 ## What no bind may reach
 
@@ -163,8 +179,11 @@ globally unique `instance_id` (containers); see [services](services.md).
 - `write_workspace_file`: `/workspaces/<instance>.code-workspace` inside the
   container, written on `run`/`rebuild` (best effort). The window title is
   the file name, so the window is named after the instance. Roots: the
-  workspace (named by its basename, else the instance) then `folders`;
-  `terminal.integrated.cwd` pinned to the primary root.
+  workspace (named by its basename like the extra roots, else the instance
+  when the basename is empty or shared with one, where the name would be
+  ambiguous) then `folders`; `terminal.integrated.cwd` pinned to the
+  primary root, since a multi-root workspace otherwise picks the terminal
+  cwd from whichever root holds the active editor.
 - `write_vscode_name_config`: the Remote-Containers `nameConfigs/<container>.json`
   for each installed product (`Code`, `Cursor`, `VSCodium`) with
   `customizations.vscode.extensions` and `remoteUser` (the instance's
@@ -196,13 +215,18 @@ whole `.git`), so every host git call on a sandbox's repo goes through
   there (`run::git::user_filter_names`: `git config --global|--system
   --includes -z --name-only --get-regexp`, from `/`, once per process)
   `run::git::neutral_filter_args`: `smudge`/`clean` = `cat`, an empty
-  `process` (git then applies nothing and spawns nothing) and
+  `process` (git then applies nothing and spawns nothing; `smudge`/`clean`
+  = `cat` stay inert were it ever read as unset) and
   `required=false` (so that is a pass-through), passed as `--config-env`
   since a name may hold `=`. Files a host checkout writes are the blobs as
   stored: LFS files stay pointers.
 - `check_repo` first: the repo's local config files are parsed as files
   (never `git config`, which follows includes) and every key checked against
-  an allowlist of keys that can't run commands; `ext::` URLs (remote, push,
+  an allowlist of keys that can't run commands (it includes
+  `branch.*.vscode-merge-base` and `branch.*.github-pr-*`, which VS Code's
+  git and GitHub Pull Requests extensions write; git-lfs's
+  `customtransfer`, `extension` and `standalonetransferagent` keys run
+  commands, so they refuse); `ext::` URLs (remote, push,
   `insteadOf`, submodule) refuse too, as does any
   `objects/info/alternates`. A refusal names the file and key for the user
   to review; nothing is auto-fixed.
@@ -212,9 +236,11 @@ whole `.git`), so every host git call on a sandbox's repo goes through
   `<common>/worktrees/<name>`, whose `gitdir` back-pointer names this
   checkout's `.git` and whose `commondir` names `<common>`, paths compared
   canonical); a `commondir` in a main git dir; a symlink as a direct entry
-  of the git dir or common dir, anywhere under their `refs/` or `logs/`, or in
-  `objects/`, `objects/info/`, `objects/pack/`. The path *to* the repo may
-  go through symlinks.
+  of the git dir or common dir, anywhere under their `refs/` or `logs/`
+  (a symlinked reflog makes host git append to any host file), or in
+  `objects/`, `objects/info/`, `objects/pack/` (loose objects aren't
+  walked: too many, and a redirected one only fails to inflate). The path
+  *to* the repo may go through symlinks.
 
 `rm` runs `check_repo` before tearing anything down so it never stops
 half-way.

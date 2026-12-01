@@ -8,6 +8,18 @@
  * (the landing diagram, a docs tutorial). Every part a host may point at
  * carries `data-tui-region` (tabs, instances, detail, services, ports, inbox,
  * terminal, prompt, hints, help, logs, config, confirm, suspended, status).
+ * `id` prefixes element ids, unique per widget on a page.
+ *
+ * A Line's spans are joined with no whitespace between them: the rows are
+ * `white-space: pre`. Hints marked `wide` only fit a widget wider than the
+ * landing page's (the `?` overlay lists every key). The Ports tab keeps an
+ * empty Detail box, like the real one, so the terminal split stays aligned.
+ *
+ * Regions port these `src/tui/ui.rs` functions: tabs `draw_tabs`, instances
+ * `draw_tree`, detail `draw_detail`, services `draw_services_table`, ports
+ * `draw_ports_table`, terminal `draw_terminal_panel`, prompt `draw_prompt`,
+ * hints and status `draw_help`, help `draw_help_modal`, logs
+ * `draw_text_modal`, config `draw_config_modal`, confirm `draw_confirm_modal`.
  */
 import { SquareTerminal } from '@lucide/astro';
 import {
@@ -28,11 +40,8 @@ import { VERSION } from '../lib/nav';
 import '../styles/mini-tui.css';
 
 interface Props {
-  /** Prefix for element ids (`<id>-keys`), unique per widget on a page. */
   id?: string;
-  /** Play the autoplay story while on screen (read by `mountMiniTui`). */
   autoplay?: boolean;
-  /** Take keys and clicks; off, it's a picture a host drives. */
   interactive?: boolean;
   label?: string;
 }
@@ -43,19 +52,9 @@ const unread = STATIC.unread;
 const keysId = `${id}-keys`;
 const selected = STATIC.instances[STATIC.selected]?.name;
 const escape = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-/**
- * A Line (spans with colour classes) as one HTML string: the rows are
- * `white-space: pre`, so no formatting whitespace may sneak in between spans.
- */
 const spansHtml = (line: Line) =>
   line.map((s) => (s.cls ? `<span class="${s.cls}">${escape(s.text)}</span>` : escape(s.text))).join('');
-/** Keycap button, out of the tab order (the widget is one tab stop). */
 const cap = (key: string, text: string) => ({ key, text });
-/**
- * A dashboard hint (`draw_help`'s per-tab list, trimmed): keycaps, a label, the
- * tabs it shows on (all when unset), an optional live verb; `wide` ones only
- * fit a wider widget than the landing page's (the `?` overlay lists them all).
- */
 const dashHints: {
   caps: { key: string; text: string }[];
   text: string;
@@ -180,7 +179,6 @@ const dashHints: {
       </div>
 
       <div class="tui-panel" data-tui-panel="ports" hidden>
-        {/* `draw_ports_empty` / `draw_ports_table`: one box, the empty line or the table. */}
         <div class="tui-box tui-table tui-empty" data-tui-ports data-tui-region="ports">
           <span class="tui-box-title">Ports</span>
           <span class="tui-dim" data-tui-ports-empty
@@ -191,7 +189,6 @@ const dashHints: {
           </div>
           <div class="tui-rows" data-tui-port-rows></div>
         </div>
-        {/* Like the real Ports tab: an empty Detail keeps the terminal split aligned. */}
         <div class="tui-box tui-detail tui-detail--terms">
           <span class="tui-box-title">Detail</span>
         </div>
@@ -222,13 +219,11 @@ const dashHints: {
         </div>
       </div>
 
-      {/* The integrated terminal (`draw_terminal_panel` in `src/tui/ui.rs`): tab strip as the title. */}
       <div class="tui-box tui-term" data-tui-term data-tui-region="terminal" hidden>
         <span class="tui-box-title tui-term-tabs" data-tui-term-tabs></span>
         <div class="tui-term-screen" data-tui-term-screen></div>
       </div>
 
-      {/* `l`: the logs modal (`Modal::Logs`, drawn by `draw_text_modal`); `b`'s build log uses it too. */}
       <div class="tui-view" data-tui-view="logs" data-tui-region="logs" hidden>
         <div class="tui-box tui-pane" data-focused>
           <span class="tui-box-title" data-tui-logs-title></span>
@@ -236,7 +231,6 @@ const dashHints: {
         </div>
       </div>
 
-      {/* `enter`: the config explorer (`draw_config_modal`), config | inspect. */}
       <div class="tui-view tui-view--split" data-tui-view="config" data-tui-region="config" hidden>
         <div class="tui-box tui-pane" data-focused>
           <span class="tui-box-title" data-tui-config-title></span>
@@ -248,7 +242,6 @@ const dashHints: {
         </div>
       </div>
 
-      {/* The `?` overlay: the real HELP_BODY's keys that work here, plus where this preview differs. */}
       <div class="tui-modal" data-tui-help-overlay data-tui-region="help" hidden>
         <span class="tui-box-title">help — keys</span>
         <dl>
@@ -278,14 +271,12 @@ const dashHints: {
         <p class="tui-dim">esc or ? to close</p>
       </div>
 
-      {/* A yes/no question over the dashboard (`draw_confirm_modal`): rm's branch question, cancelling a build. */}
       <div class="tui-modal tui-confirm" data-tui-confirm data-tui-region="confirm" role="alertdialog" hidden>
         <div data-tui-confirm-question></div>
         <div class="tui-dim">{'[y] yes  [n] no'}</div>
       </div>
     </div>
 
-    {/* One hint bar per mode, like `draw_help` in `src/tui/ui.rs`; the prompt takes its place. */}
     <div class="tui-help" data-tui-help="dashboard" data-tui-region="hints">
       {
         dashHints.map((h) => (
@@ -348,7 +339,6 @@ const dashHints: {
       </span>
       <span class="tui-hint"><button type="button" tabindex="-1" class="tui-key" data-key="Escape">esc</button> close</span>
     </div>
-    {/* `ConfirmModal::keys_hint`: rm's question (n keeps the branch, esc aborts), then a build's cancel. */}
     <div class="tui-help" data-tui-help="confirm-rm" data-tui-region="hints" hidden>
       <span class="tui-hint"><button type="button" tabindex="-1" class="tui-key" data-key="y">y</button>/enter yes</span>
       <span class="tui-hint"><button type="button" tabindex="-1" class="tui-key" data-key="n">n</button> no</span>
@@ -370,13 +360,11 @@ const dashHints: {
         <button type="button" tabindex="-1" class="tui-key" data-key="Escape">esc</button> / ? close
       </span>
     </div>
-    {/* `draw_prompt`: `: <input>` with the caret, then candidates (active one accented) or a red error. */}
     <div class="tui-prompt" data-tui-help="prompt" data-tui-region="prompt" hidden>
       <div class="tui-prompt-line"><span class="tui-accent">: </span><span data-tui-prompt-input></span><span class="tui-cursor"></span></div>
       <div class="tui-prompt-hint" data-tui-prompt-hint></div>
     </div>
 
-    {/* `exec`, the one suspending command (`run_suspended` in `src/tui/mod.rs`): the dashboard is gone until a key. */}
     <div class="tui-suspended" data-tui-suspended data-tui-region="suspended" hidden>
       <div class="tui-dim">you@laptop:~/sandboxes$ devsandbox</div>
       <div data-tui-suspended-lines></div>

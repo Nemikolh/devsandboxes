@@ -1,9 +1,12 @@
 //! The daemon-owned files' one write discipline (`machines.toml`,
-//! `forwards.toml`, `member.toml`, `membership.json`): two daemons can briefly overlap during a
-//! handoff, so every write is a read-modify-write under an exclusive lock on
-//! the sibling `<stem>.lock` (separate from the file, which the write
-//! replaces), written to a temp file and renamed. `member.key` is created
-//! once with the same pieces ([`lock_at`], [`write_atomic_mode`]; see
+//! `forwards.toml`, `member.toml`, `membership.json`): two daemons can briefly
+//! overlap during a handoff, so every write is a read-modify-write under an
+//! exclusive `flock` on the sibling `<stem>.lock` (separate from the file,
+//! which the write replaces), written to a temp file and renamed. The pid in
+//! the temp name keeps a killed writer's stale temp from being reused by the
+//! other daemon. `write_atomic_mode` creates the temp fresh with its final
+//! mode, so the file never has wider permissions. `member.key` is created once
+//! with the same pieces ([`lock_at`], [`write_atomic_mode`]; see
 //! `fleet::identity::FileKeyStore`).
 
 use std::fs::File;
@@ -11,10 +14,6 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-/// Read-modify-write of `path` under its lock: `load` reads it (missing is
-/// the caller's empty value), `f` changes it, and `serialize` writes it back
-/// only when `f` changed it. A file that doesn't load fails the update rather
-/// than being overwritten.
 pub fn update<V: Clone + PartialEq, T>(
     path: &Path,
     load: impl FnOnce(&Path) -> Result<V>,
@@ -33,13 +32,10 @@ pub fn update<V: Clone + PartialEq, T>(
     Ok(out)
 }
 
-/// `<stem>.lock` next to `path`, locked exclusively until dropped.
 fn lock(path: &Path) -> Result<File> {
     lock_at(&path.with_extension("lock"))
 }
 
-/// The lock file `lock_path` (created if missing), locked exclusively until
-/// dropped. An `flock`: two opens in one process exclude each other too.
 pub fn lock_at(lock_path: &Path) -> Result<File> {
     let file = File::options()
         .create(true)
@@ -52,17 +48,12 @@ pub fn lock_at(lock_path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Temp file + rename; the pid in the temp name keeps a killed writer's stale
-/// temp from being reused by the other daemon.
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
     let tmp = tmp_path(path)?;
     std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))
 }
 
-/// [`write_atomic`] with the temp file created fresh with `mode`, so the
-/// file is never there with wider permissions (a stale temp is removed
-/// first: its mode could be anything). The caller holds the lock.
 pub fn write_atomic_mode(path: &Path, text: &str, mode: u32) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -126,6 +117,35 @@ mod tests {
         std::fs::write(&path, "!x").unwrap();
         assert!(update(&path, load, save, |v| v.clear()).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "!x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_opens_in_one_process_exclude_each_other() {
+        let dir = std::env::temp_dir().join(format!("dsv-locked-file-flock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.lock");
+        let held = lock_at(&path).unwrap();
+        let second = File::options().read(true).write(true).open(&path).unwrap();
+        assert!(matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(held);
+        assert!(second.try_lock().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_mode_never_widens_permissions_even_over_a_stale_temp() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dsv-locked-file-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("member.key");
+        let stale = tmp_path(&path).unwrap();
+        std::fs::write(&stale, "stale").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic_mode(&path, "secret", 0o600).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

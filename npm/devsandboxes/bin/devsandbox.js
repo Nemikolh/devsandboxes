@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+// Runs the native binary with our argv and stdio, and ends as it did: its exit
+// code, or its signal re-raised so our parent sees the same cause. It shares our
+// terminal, so it gets Ctrl-C itself; we stay alive until it exits and relay the
+// signals sent only to us.
 'use strict';
 
 const { spawn } = require('node:child_process');
@@ -14,8 +18,6 @@ try {
 
 const child = spawn(bin, process.argv.slice(2), { stdio: 'inherit' });
 
-// The child shares our terminal, so it already receives Ctrl-C itself; keep the
-// wrapper alive until it decides how to exit, and relay signals sent only to us.
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(sig, () => child.kill(sig));
 }
@@ -27,7 +29,6 @@ child.on('error', (e) => {
 
 child.on('exit', (code, signal) => {
   if (signal) {
-    // Re-raise so our parent sees the same termination cause.
     process.removeAllListeners(signal);
     process.kill(process.pid, signal);
   } else {

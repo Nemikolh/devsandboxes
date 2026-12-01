@@ -5,21 +5,19 @@
  * config is a `web` sandbox extending an `agent` template, with a global
  * `postgres` service, serialized the way the real explorer does it (`toml::to_string_pretty`: keys sorted,
  * `extends` kept in the original and dropped when resolved), with the config
- * hash `short_hash` gives the resolved table. Inspect JSON is key-sorted too,
+ * hash `short_hash` gives the resolved table. A service has no `extends`, so
+ * its original and resolved tables are the same. Inspect JSON is key-sorted too,
  * as `serde_json` prints it.
  */
 
 export const SANDBOX = 'web';
 export const SERVICE = 'postgres';
-/** The config root's project id, as in the service container's name. */
 export const PROJECT = '3f9c21ab';
 export const SERVICE_CONTAINER = `devsandbox-svc-${PROJECT}-${SERVICE}`;
-/** `short_hash` of the resolved `[sandbox.web]` (computed with the real serializer). */
 export const CONFIG_HASH = 'c61bbaac526146dd';
 
 export const SANDBOX_ORIGINAL = ['extends = "agent"', 'folder = "../web"', 'image = "node:22"', 'services = ["postgres"]'];
 
-/** `template.agent` merged under `sandbox.web` (arrays would concatenate; none overlap here). */
 export const SANDBOX_RESOLVED = [
   'caches = ["pnpm"]',
   'folder = "../web"',
@@ -28,16 +26,13 @@ export const SANDBOX_RESOLVED = [
   'services = ["postgres"]',
 ];
 
-/** Services don't `extends`: original and resolved are the same table. */
 export const SERVICE_TABLE = ['image = "postgres:16"', 'scope = "global"', '', '[env]', 'POSTGRES_PASSWORD = "dev"'];
 
-/** A pid for the dev server on :3000, per instance (what the Ports tab's PROCESS column shows). */
 export function devServerPid(name: string): number {
   const known: Record<string, number> = { web: 412, 'web-2': 398, 'web-3': 405 };
   return known[name] ?? 88;
 }
 
-/** What each instance's container logged: the dev server, reloading as its agent edits. */
 export function logLines(name: string): string[] {
   const start = [
     `> web@0.1.0 dev /workspaces/${name}`,
@@ -65,11 +60,6 @@ export function logLines(name: string): string[] {
   return [...start, ...(edits[name] ?? [])];
 }
 
-/**
- * An instance's build log (`b`): what its `run` printed, the worktree (for a
- * repeat instance), the image build, then `postCreateCommand`. While still
- * `building`, it stops in the image build.
- */
 export function buildLogLines(name: string, worktree: boolean, building: boolean): string[] {
   const prepare = worktree
     ? [`Preparing worktree (new branch 'sandbox/${name}')`, 'HEAD is now at 3f9c21a feat: users api']
@@ -92,7 +82,6 @@ export function buildLogLines(name: string, worktree: boolean, building: boolean
   ];
 }
 
-/** `docker inspect` of an instance container, pretty-printed and key-sorted. */
 export function instanceInspect(name: string, running: boolean): string[] {
   return [
     '[',

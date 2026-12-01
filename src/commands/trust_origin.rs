@@ -20,8 +20,6 @@ pub fn trust_origin(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Pin `folder`'s current origin URL in the state file `state`: `(the pin it
-/// replaced, the URL)`.
 fn trust_origin_at(state: &Path, folder: &Path) -> Result<(Option<String>, String)> {
     let origin = read_origin(folder)?;
     let Some(url) = origin.url else { bail!("{} has no `origin` remote", folder.display()) };

@@ -19,8 +19,6 @@ pub const TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 pub const CALLBACK: &str = "/callback";
 
-/// The authorize page's URL: `authorize_url` with the request's query
-/// appended (after its own query, if it has one).
 pub fn authorize_url(
     authorize_url: &str,
     client_id: &str,
@@ -46,16 +44,10 @@ pub fn authorize_url(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Callback {
     Code(String),
-    /// The provider's error, with our `state`: the user said no.
     Denied(String),
-    /// Not our callback (another path, another state, no code): answered
-    /// with this status and ignored.
     Refused(u16, &'static str),
 }
 
-/// One request to the listener, `state` the one sent. Only a `GET` of
-/// [`CALLBACK`] with exactly that `state` counts, a duplicated parameter
-/// being no answer.
 pub fn callback(method: &str, target: &str, state: &str) -> Callback {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path != CALLBACK {
@@ -75,7 +67,7 @@ pub fn callback(method: &str, target: &str, state: &str) -> Callback {
     let (Ok(got), Ok(code), Ok(error)) = (one("state"), one("code"), one("error")) else {
         return Callback::Refused(400, "a parameter given twice");
     };
-    if !got.is_some_and(|g| same(g, state)) {
+    if !got.is_some_and(|g| constant_time_eq(g, state)) {
         return Callback::Refused(400, "not this login's state");
     }
     if let Some(error) = error {
@@ -91,8 +83,7 @@ pub fn callback(method: &str, target: &str, state: &str) -> Callback {
     }
 }
 
-/// Constant-time in the length of `a`: the state is a secret of this login.
-fn same(a: &str, b: &str) -> bool {
+fn constant_time_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -133,7 +124,6 @@ pub fn login(
     }
 }
 
-/// Answers every request to the listener until the callback with `state`.
 fn wait(listener: &TcpListener, state: &str, timeout: Duration, clock: &mut dyn Clock) -> Result<String> {
     let deadline = clock.now() + timeout;
     loop {
@@ -151,13 +141,11 @@ fn wait(listener: &TcpListener, state: &str, timeout: Duration, clock: &mut dyn 
         match one(tcp, state) {
             Ok(Some(Ok(code))) => return Ok(code),
             Ok(Some(Err(why))) => bail!("the login was denied at the provider: {why}"),
-            // A stray or malformed request isn't the login's end.
             Ok(None) | Err(_) => {}
         }
     }
 }
 
-/// `Some`: the callback, a code or a denial.
 fn one(tcp: TcpStream, state: &str) -> std::io::Result<Option<Result<String, String>>> {
     tcp.set_nonblocking(false)?;
     tcp.set_read_timeout(Some(Duration::from_secs(10)))?;

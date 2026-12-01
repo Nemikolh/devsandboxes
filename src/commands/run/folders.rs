@@ -1,8 +1,17 @@
 //! Whether a `folders` entry gets its own detached worktree or the live host
 //! dir (docs/architecture/instances/worktrees.md). Each host folder has one
 //! owner of its direct checkout; everyone else gets a worktree so no two
-//! instances write to one working tree. Pure over config + state so it's
-//! testable without git.
+//! instances write to one working tree.
+//!
+//! A prior record with the same target and base is reused as is, so a
+//! rebuild keeps the working tree and the decision isn't re-made against a
+//! state that now holds this instance's own holds. A reused worktree gone from
+//! disk is recreated: the record is ours, and mounting a missing dir fails (or
+//! creates an empty one) less clearly than git does. A worktree path that
+//! already exists is a leftover of a failed run (`materialize` doesn't clean
+//! up) and is reused only while it is still a live worktree of its base. A
+//! prior direct record that isn't current is dropped: keeping it would keep
+//! the checkout reserved.
 
 use std::path::{Path, PathBuf};
 
@@ -14,15 +23,7 @@ use crate::state::{FolderMount, State};
 use super::mounts::ResolvedFolder;
 use super::worktree::{create_detached_worktree, unlock_worktree};
 
-/// The [`FolderMount`] for each current `folders` entry of `instance`, creating
-/// detached worktrees where [`needs_worktree`] says so. A `prior` record with
-/// the same target and base is reused as is, so a rebuild keeps the working
-/// tree (as it keeps the primary worktree) and the decision isn't re-made
-/// against a state that now contains this instance's own holds. A reused
-/// worktree that vanished from disk is recreated: the record is ours, and
-/// mounting a missing dir would fail (or, on some runtimes, create an empty
-/// one) less clearly than git does.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "mounting reads the config, the dirs, the state, the instance and its prior and resolved folders")]
 pub(super) fn mount_folders(
     config: &Config,
     dir: &Path,
@@ -42,7 +43,6 @@ pub(super) fn mount_folders(
             if let Some(wt) = fm.worktree.as_deref().filter(|wt| !wt.exists()) {
                 super::notes::noted!("warning: worktree `{}` is missing; recreating it", wt.display());
                 super::check_repo(host).with_context(context)?;
-                // Its record is locked: `add` won't take the path otherwise.
                 unlock_worktree(host, wt);
                 create_detached_worktree(host, wt).with_context(context)?;
             }
@@ -50,8 +50,6 @@ pub(super) fn mount_folders(
             continue;
         }
         let repo = is_repo_root(host);
-        // Only `auto` on a repo outside a dispatcher looks at who else holds
-        // it; skip the config/state scans otherwise.
         let contested = entry.mode == FolderWorktree::Auto && repo && !dispatched;
         let owned = contested && folder_owned(config, dir, state, host);
         let direct = contested && !owned && folder_directly_mounted(state, host, Some(instance));
@@ -61,8 +59,6 @@ pub(super) fn mount_folders(
             let wt = folder_worktree_path(config_dir, instance_id, host);
             super::check_repo(host).with_context(context)?;
             if wt.exists() {
-                // A leftover of a failed run (materialize doesn't clean up):
-                // reuse it only if it's still a live worktree of this base.
                 if !is_worktree_of(&wt, host) {
                     bail!(
                         "{}: `{}` already exists and is not a worktree of it; remove it and retry",
@@ -82,11 +78,6 @@ pub(super) fn mount_folders(
     Ok(out)
 }
 
-/// The prior record `target` -> `base` can be reused from, if any. Only one
-/// that fits `mode`: after switching an entry to `always`/`never`, the rebuild
-/// that drift points at must apply it. `auto` keeps whichever was mounted
-/// last (current records come first, see [`merge_folder_mounts`]); a worktree
-/// left unmounted by `never` stays recorded, so `always` picks it back up.
 fn reusable<'a>(
     prior: &'a [FolderMount],
     target: &str,
@@ -104,9 +95,6 @@ fn reusable<'a>(
     })
 }
 
-/// `<config_dir>/.worktrees/<instance_id>.folders/<basename>-<hash8>`: beside
-/// the primary worktree (which *is* `.worktrees/<instance_id>/`), the path
-/// hash keeping two same-named repos apart (as `link_store` does).
 fn folder_worktree_path(config_dir: &Path, instance_id: &str, base: &Path) -> PathBuf {
     let basename = base.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let hash = short_hash(&base.to_string_lossy());
@@ -116,8 +104,6 @@ fn folder_worktree_path(config_dir: &Path, instance_id: &str, base: &Path) -> Pa
         .join(format!("{basename}-{}", &hash[..8]))
 }
 
-/// Whether `wt` is a registered worktree of `base`: its `.git` file points
-/// into `<base>/.git/worktrees/`, and that admin dir still exists (not pruned).
 fn is_worktree_of(wt: &Path, base: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(wt.join(".git")) else {
         return false;
@@ -128,11 +114,6 @@ fn is_worktree_of(wt: &Path, base: &Path) -> bool {
     gitdir.starts_with(base.join(".git").join("worktrees")) && gitdir.is_dir()
 }
 
-/// The `folders` records to store: the current ones, plus prior records with
-/// a worktree that none of them carries on (entry removed, or its base
-/// changed), so `rm` still finds and cleans those worktrees. Prior direct
-/// records that aren't current are dropped: nothing mounts them anymore, and
-/// keeping them would keep the checkout reserved.
 pub(super) fn merge_folder_mounts(prior: &[FolderMount], current: Vec<FolderMount>) -> Vec<FolderMount> {
     let kept: Vec<FolderMount> = prior
         .iter()
@@ -144,10 +125,6 @@ pub(super) fn merge_folder_mounts(prior: &[FolderMount], current: Vec<FolderMoun
     out
 }
 
-/// The mount decision for one `folders` entry: `true` = detached worktree.
-/// `auto` checks, in order: a non-repo can't have one; a dispatcher child
-/// never touches a live checkout; an owned folder stays its owner's; one
-/// another instance mounts directly is taken. Otherwise this instance holds it.
 pub(super) fn needs_worktree(
     mode: FolderWorktree,
     is_repo_root: bool,
@@ -165,19 +142,10 @@ pub(super) fn needs_worktree(
     })
 }
 
-/// A repo root has a `.git` directory. A `.git` file (itself a worktree or a
-/// submodule) doesn't count: `git worktree add` from it would nest worktrees
-/// of some other repo.
 pub(super) fn is_repo_root(path: &Path) -> bool {
     path.join(".git").is_dir()
 }
 
-/// Whether `path` (canonical) is some sandbox's own project: a sandbox in
-/// `config` (rooted at `dir`) whose `folder` resolves to it, or any instance
-/// in the global state whose `base_folder` is it. The state check catches a
-/// second config root whose sandbox owns the same folder. Sandboxes that fail
-/// to resolve, or whose folder doesn't exist, can't own anything and are
-/// skipped rather than failing someone else's `run`.
 pub(super) fn folder_owned(config: &Config, dir: &Path, state: &State, path: &Path) -> bool {
     let by_config = config.sandboxes.keys().any(|name| {
         let Ok(sandbox) = config.resolve_sandbox(name) else {
@@ -194,9 +162,6 @@ pub(super) fn folder_owned(config: &Config, dir: &Path, state: &State, path: &Pa
         })
 }
 
-/// Whether an instance other than `except_instance` (a state key) mounts
-/// `path` directly: as its primary checkout (`folder`, which is the worktree
-/// for worktree instances), or as a `folders` entry without a worktree.
 pub(super) fn folder_directly_mounted(state: &State, path: &Path, except_instance: Option<&str>) -> bool {
     state
         .instances
@@ -233,11 +198,8 @@ mod tests {
 
     #[test]
     fn auto_follows_the_table() {
-        // Not a repo: direct, whatever else holds.
-        assert!(!needs_worktree(Auto, false, true, true, true).unwrap());
-        // Repo, nobody else on it: this instance holds it.
-        assert!(!needs_worktree(Auto, true, false, false, false).unwrap());
-        // Any one reason is enough.
+        assert!(!needs_worktree(Auto, false, true, true, true).unwrap(), "a non-repo is direct whatever else holds");
+        assert!(!needs_worktree(Auto, true, false, false, false).unwrap(), "nobody else on it: this instance holds it");
         assert!(needs_worktree(Auto, true, true, false, false).unwrap());
         assert!(needs_worktree(Auto, true, false, true, false).unwrap());
         assert!(needs_worktree(Auto, true, false, false, true).unwrap());
@@ -251,10 +213,9 @@ mod tests {
     }
 
     #[test]
-    fn repo_root_needs_a_git_dir() {
+    fn repo_root_needs_a_git_dir_not_a_git_file() {
         let root = temp_root("root");
         assert!(!is_repo_root(&root));
-        // A worktree's or submodule's `.git` file is not a root.
         std::fs::write(root.join(".git"), "gitdir: /elsewhere\n").unwrap();
         assert!(!is_repo_root(&root));
         std::fs::remove_file(root.join(".git")).unwrap();
@@ -288,11 +249,9 @@ extends = "nope"
         )
         .unwrap();
         let state = State::default();
-        // `cfg/../lib` canonicalizes to the entry's canonical path.
         assert!(folder_owned(&config, &cfg, &state, &root.join("lib")));
-        // A sandbox that fails to resolve owns nothing (and doesn't fail others).
-        assert!(!folder_owned(&config, &cfg, &state, &root.join("docs")));
-        assert!(!folder_owned(&config, &cfg, &state, &root.join("missing")));
+        assert!(!folder_owned(&config, &cfg, &state, &root.join("docs")), "a sandbox that fails to resolve owns nothing");
+        assert!(!folder_owned(&config, &cfg, &state, &root.join("missing")), "a missing folder is owned by nobody");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -305,13 +264,11 @@ extends = "nope"
         let path = root.join("lib");
         assert!(!folder_owned(&config, &root, &state, &path));
 
-        // A recorded non-canonical base still matches once canonicalized.
         let mut i = instance("lib");
         i.base_folder = root.join("lib/../lib");
         state.instances.insert("lib".into(), i);
         assert!(folder_owned(&config, &root, &state, &path));
 
-        // A base that no longer exists is compared raw.
         let mut i = instance("lib");
         i.base_folder = "/gone/lib".into();
         state.instances.insert("lib".into(), i);
@@ -325,7 +282,7 @@ extends = "nope"
     }
 
     #[test]
-    fn merge_keeps_orphaned_worktrees_only() {
+    fn merge_keeps_orphaned_worktrees_for_rm_and_drops_orphaned_direct_records() {
         let prior = vec![
             fm("/w/reused", "/r", Some("/wt/r")),
             fm("/w/gone-wt", "/g", Some("/wt/g")),
@@ -343,17 +300,14 @@ extends = "nope"
                 fm("/w/reused", "/r", Some("/wt/r")),
                 fm("/w/rebased", "/new", None),
                 fm("/w/new", "/n", Some("/wt/n")),
-                // Removed entry, and the one whose base changed: rm must still see them.
                 fm("/w/gone-wt", "/g", Some("/wt/g")),
                 fm("/w/rebased", "/old", Some("/wt/old")),
             ]
         );
     }
 
-    /// A mode switch must take effect on rebuild; `auto` keeps the last mount.
     #[test]
-    fn reuse_respects_the_mode() {
-        // After `never` left the worktree recorded but unmounted.
+    fn a_mode_switch_takes_effect_on_rebuild_and_auto_keeps_the_last_mount() {
         let prior = vec![fm("/w/a", "/a", None), fm("/w/a", "/a", Some("/wt/a"))];
         let base = Path::new("/a");
         let pick = |mode| reusable(&prior, "/w/a", base, mode).cloned();
@@ -377,8 +331,6 @@ extends = "nope"
             host: host.to_path_buf(),
             mode,
         };
-        // Owned by a state instance, so `auto` would want a worktree: the
-        // matching prior record wins and no git runs.
         let mut state = State::default();
         let mut owner = instance("owner");
         owner.base_folder = repo.clone();
@@ -407,7 +359,6 @@ extends = "nope"
                 FolderMount { target: "/w/plain".into(), base: plain.clone(), worktree: None },
             ]
         );
-        // `always` on a non-repo names the entry.
         let err = mount_folders(
             &Config::default(),
             &root,
@@ -447,9 +398,8 @@ extends = "nope"
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
         assert!(is_worktree_of(&wt, &base));
         assert!(!is_worktree_of(&wt, &root.join("elsewhere")));
-        // Pruned admin dir: stale, not reusable.
         std::fs::remove_dir_all(&admin).unwrap();
-        assert!(!is_worktree_of(&wt, &base));
+        assert!(!is_worktree_of(&wt, &base), "a pruned admin dir is stale");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -464,15 +414,12 @@ extends = "nope"
             worktree: Some("/cfg/.worktrees/other.folders/lib-12345678".into()),
         });
         state.instances.insert("other".into(), other);
-        // Through a worktree: not a direct mount.
-        assert!(!folder_directly_mounted(&state, lib, None));
+        assert!(!folder_directly_mounted(&state, lib, None), "through a worktree is not a direct mount");
 
         state.instances.get_mut("other").unwrap().folders[0].worktree = None;
         assert!(folder_directly_mounted(&state, lib, None));
-        // The instance being built doesn't count against itself.
-        assert!(!folder_directly_mounted(&state, lib, Some("other")));
+        assert!(!folder_directly_mounted(&state, lib, Some("other")), "the instance being built doesn't count against itself");
 
-        // A primary checkout counts too.
         let mut owner = instance("lib");
         owner.folder = lib.into();
         state.instances.insert("lib".into(), owner);

@@ -1,8 +1,9 @@
 //! Host → container requests (docs/architecture/helper/bridges.md, *Host →
 //! container requests*): every call into a container's `devsbd daemon` goes
 //! through a [`HelperClient`], one per serve daemon. It finds the container's
-//! live bridge link on the [`BridgeBoard`], checks the helper serves `RPC`,
-//! queues the call behind that container's [`MAX_CALLS`], opens one `RPC`
+//! live bridge link on the [`BridgeBoard`] (looked up again after the queue
+//! wait: the bridge may have gone or been replaced meanwhile), checks the
+//! helper serves `RPC`, queues the call behind that container's [`MAX_CALLS`], opens one `RPC`
 //! stream per call (`Mux::open_host`), stamps `meta.caller`, and logs one line
 //! per call. [`Call`] reads the reply records; cancelling is closing the
 //! stream. A call that carries input ([`HelperClient::call_with_input`], e.g.
@@ -10,13 +11,23 @@
 //! `stdin-eof` records into the same stream. What a container's daemon offers
 //! (`rpc.methods`) is cached per bridge attach ([`HelperClient::offers`]).
 //!
+//! [`MAX_CALLS`] is 16 because each call is a host-opened stream, and those
+//! share the bridge's `MAX_HOST_STREAMS` (256, `src/devsbd/mux.rs`) with the
+//! port forwards' `Connect`s, of which one browser tab can open dozens; it
+//! also bounds the in-container daemon's threads (one per stream). Held
+//! streams (a `run.wait`) count, so a caller that holds many queues the rest.
+//! Only a lane's queue head may start, and the next in line may fit too, so
+//! every lane change wakes all its waiters (`notify_all`): waking one could
+//! wake a caller that isn't next and leave the head to its `TICK` timeout.
+//!
 //! Endpoint streams ([`HelperClient::open_endpoint`]) take the same link but
 //! no lane: each is one connection to an in-container socket, held as long
 //! as its client, not a call.
 //!
 //! Also the internal `helper.call` API method ([`parse`], [`serve`]): a held
 //! request like a verb, the call's records relayed as `helper.record`
-//! notifications, its last one the answer; a hang-up cancels the call.
+//! notifications, its last one the answer; a hang-up cancels the call. The
+//! call, and its log line, are done before the answer goes.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -37,45 +48,26 @@ use crate::devsbd::mux::{Conn, Mux};
 use crate::devsbd::proto::{caps, channel};
 use crate::devsbd::rpc::{self, Exit, Json, MAX_DEPTH, Obj, Record};
 
-/// Calls in flight per container; more wait in its queue, in arrival order.
-/// Each one is a host-opened stream, and those share the bridge's
-/// `MAX_HOST_STREAMS` (256, `src/devsbd/mux.rs`) with the port forwards'
-/// `Connect`s, of which one browser tab can open dozens: 16 leaves the
-/// forwards well over 200. It also bounds the in-container daemon's threads
-/// (one per stream). Held streams (a `run.wait`) count, so a caller that
-/// holds many queues the rest.
 pub const MAX_CALLS: usize = 16;
 
-/// How often a queued caller re-checks whether it was abandoned, and the
-/// `helper.call` relay its connection for a hang-up.
 const TICK: Duration = Duration::from_millis(50);
 
-/// How long a call that ended without a last record waits for the stream's
-/// close reason (the mux reports it right after the local end reads EOF).
 const REASON_WAIT: Duration = Duration::from_secs(1);
 
-/// How long an endpoint open waits for the helper's answer: it dials a
-/// local socket, so only a wedged helper or bridge takes this long.
 const ENDPOINT_ANSWER: Duration = Duration::from_secs(10);
 
-/// The running daemon's client, for the callers that run inside it without a
-/// handle of their own: the dispatcher's run ops (`commands::dispatch`, on
-/// the bridges' control handler threads). Set at daemon start ([`install`]).
+const PARAMS_DEPTH_IN_CALL_RECORD: usize = 2;
+
 static SHARED: Mutex<Option<HelperClient>> = Mutex::new(None);
 
-/// Make `client` the one [`shared`] hands out (a later daemon in the same
-/// process, as in tests, replaces it).
 pub fn install(client: HelperClient) {
     *SHARED.lock().unwrap() = Some(client);
 }
 
-/// The running daemon's client; `None` outside a daemon.
 pub fn shared() -> Option<HelperClient> {
     SHARED.lock().unwrap().clone()
 }
 
-/// Where calls find a container's live bridge link: the daemon's
-/// [`BridgeBoard`], or a fake in tests.
 pub trait Links: Send + Sync {
     fn link(&self, container: &str) -> Option<Link>;
 }
@@ -86,18 +78,11 @@ impl Links for BridgeBoard {
     }
 }
 
-/// Why a call didn't start.
 #[derive(Debug)]
 pub enum CallError {
-    /// No live bridge to the container: not running, no helper, or its
-    /// handshake isn't done.
     NoBridge(String),
-    /// The container's helper doesn't serve `RPC` (an older one): the caller
-    /// falls back to `exec`.
     Unsupported(String),
-    /// The caller gave up while queued.
     Abandoned,
-    /// Opening the stream or sending the `call` failed.
     Io(io::Error),
 }
 
@@ -115,7 +100,6 @@ impl fmt::Display for CallError {
 }
 
 impl CallError {
-    /// The API error `helper.call` answers.
     fn failure(&self) -> Failure {
         let code = match self {
             CallError::NoBridge(_) => "not-found",
@@ -128,13 +112,9 @@ impl CallError {
 
 #[derive(Debug)]
 pub enum EndpointError {
-    /// As [`CallError::NoBridge`].
     NoBridge(String),
-    /// The container's helper doesn't serve `ENDPOINT` (an older one).
     Unsupported(String),
-    /// The helper couldn't dial the socket; its reason.
     Refused(String),
-    /// Opening the stream or its handshake failed.
     Io(io::Error),
 }
 
@@ -149,14 +129,12 @@ impl fmt::Display for EndpointError {
     }
 }
 
-/// One container's calls: how many run, and who waits (ids, in order).
 #[derive(Default)]
 struct Lane {
     active: usize,
     queue: VecDeque<u64>,
 }
 
-/// Pure queue rule: `me` starts once it's first in line and a slot is free.
 fn may_start(lane: &Lane, me: u64, limit: usize) -> bool {
     lane.queue.front() == Some(&me) && lane.active < limit
 }
@@ -167,20 +145,16 @@ struct Inner {
     lanes: Mutex<HashMap<String, Lane>>,
     cv: Condvar,
     next_waiter: AtomicU64,
-    /// Container → (the bridge attach it was asked on, `rpc.methods`' list).
     methods: Mutex<HashMap<String, (u64, Arc<Vec<String>>)>>,
     log: fn(&str),
 }
 
-/// The serve daemon's one way into containers' daemons. Cloneable.
 #[derive(Clone)]
 pub struct HelperClient {
     inner: Arc<Inner>,
 }
 
 impl HelperClient {
-    /// Calls over `links`, at most [`MAX_CALLS`] per container; `log`
-    /// writes one `serve.log` line.
     pub fn new(links: impl Links + 'static, log: fn(&str)) -> HelperClient {
         HelperClient::with_limit(links, MAX_CALLS, log)
     }
@@ -199,13 +173,6 @@ impl HelperClient {
         }
     }
 
-    /// Call `method` in `container`'s daemon with `params`; `meta` gets
-    /// `caller` (who asked: a dispatcher instance, an API client) stamped
-    /// over whatever it had. Waits its turn behind the container's
-    /// [`MAX_CALLS`], checking `abandoned` every [`TICK`] meanwhile. The call
-    /// sends no input: its stream is half-closed after the `call` record.
-    /// Read the reply with [`Call::next`]; dropping the [`Call`] before its
-    /// last record cancels it.
     pub fn call(
         &self,
         container: &str,
@@ -218,11 +185,6 @@ impl HelperClient {
         self.open(container, method, params, meta, caller, abandoned, false).map(|(call, _)| call)
     }
 
-    /// [`HelperClient::call`] for a method that takes input after the `call`
-    /// (`session.attach`): the stream stays open, [`Input`] writes into it
-    /// from any thread while [`Call::next`] reads the reply. Dropping the
-    /// `Input` ends the input (`Eof`), not the call. A fleet link's `PTY`
-    /// stream is one (`fleet::pty`).
     pub fn call_with_input(
         &self,
         container: &str,
@@ -236,9 +198,7 @@ impl HelperClient {
         Ok((call, input.expect("asked for input")))
     }
 
-    /// Queue, open the stream, send the `call`; then half-close it, or (with
-    /// `input`) hand back its write side.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "one helper call: target, method, params, meta, caller, cancel probe and stdin flag")]
     fn open(
         &self,
         container: &str,
@@ -256,7 +216,6 @@ impl HelperClient {
         };
         self.usable(container).map_err(logged)?;
         let slot = self.acquire(container, abandoned).map_err(logged)?;
-        // Again: the bridge may have gone, or been replaced, while we queued.
         let link = self.usable(container).map_err(logged)?;
         let (tx, closed) = mpsc::channel();
         let (stream, mut conn) = link
@@ -294,11 +253,6 @@ impl HelperClient {
         Ok((call, input))
     }
 
-    /// Whether `container`'s daemon offers `method`: a bare name matches any
-    /// version, `name@version` only that one (`rpc.methods`' entries). Asked
-    /// once per bridge attach (a call like any other, logged, by `caller`),
-    /// then cached. `Ok(false)` from a helper without `RPC`: the caller
-    /// falls back to `exec` as for a method it doesn't offer.
     pub fn offers(&self, container: &str, method: &str, caller: &str) -> Result<bool, CallError> {
         let link = match self.usable(container) {
             Ok(link) => link,
@@ -318,7 +272,6 @@ impl HelperClient {
         Ok(offered(&list, method))
     }
 
-    /// `rpc.methods`, asked now: the attach it went over and the list.
     fn methods_now(&self, container: &str, caller: &str) -> Result<(u64, Vec<String>), CallError> {
         let mut call = self.call(container, "rpc.methods", Obj::new(), Obj::new(), caller, &|| false)?;
         let attach = call.attach;
@@ -332,10 +285,6 @@ impl HelperClient {
         }
     }
 
-    /// Open a stream to `socket` in `container` (an endpoint's, from its
-    /// instance record): the helper dials it and, once it answers `ok`, the
-    /// returned end is the socket's bytes both ways; `shutdown(Write)` sends
-    /// `Eof`, dropping it closes the stream.
     pub fn open_endpoint(&self, container: &str, socket: &str) -> Result<Conn, EndpointError> {
         let link = self.inner.links.link(container).ok_or_else(|| EndpointError::NoBridge(container.to_string()))?;
         if link.caps & caps::ENDPOINT == 0 {
@@ -356,8 +305,6 @@ impl HelperClient {
             .and_then(|()| s.set_read_timeout(None).map_err(EndpointError::Io));
         match answered {
             Ok(()) => Ok(conn),
-            // The helper half-closed after its answer: dropping `conn` sends
-            // our `Eof` and the stream ends cleanly.
             Err(e @ EndpointError::Refused(_)) => Err(e),
             Err(EndpointError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 let why = match closed.recv_timeout(REASON_WAIT) {
@@ -373,7 +320,6 @@ impl HelperClient {
         }
     }
 
-    /// `container`'s link, if it has one that serves `RPC`.
     fn usable(&self, container: &str) -> Result<Link, CallError> {
         let link = self.inner.links.link(container).ok_or_else(|| CallError::NoBridge(container.to_string()))?;
         if link.caps & caps::RPC == 0 {
@@ -382,8 +328,6 @@ impl HelperClient {
         Ok(link)
     }
 
-    /// Queue on `container`'s lane until [`may_start`]; `Abandoned` (and out
-    /// of line) once `abandoned` says so.
     fn acquire(&self, container: &str, abandoned: &dyn Fn() -> bool) -> Result<Slot, CallError> {
         let me = self.inner.next_waiter.fetch_add(1, Ordering::Relaxed);
         let mut lanes = self.inner.lanes.lock().unwrap();
@@ -394,7 +338,6 @@ impl HelperClient {
                 lane.queue.pop_front();
                 lane.active += 1;
                 drop(lanes);
-                // The next in line may fit too.
                 self.inner.cv.notify_all();
                 return Ok(Slot { inner: Arc::clone(&self.inner), container: container.to_string() });
             }
@@ -416,8 +359,6 @@ impl HelperClient {
     }
 }
 
-/// Ask for `socket` on a fresh `ENDPOINT` stream and read the helper's
-/// answer, nothing past it.
 fn endpoint_handshake(conn: &mut (impl io::Read + io::Write), socket: &str) -> Result<(), EndpointError> {
     conn.write_all(&endpoint::Request { socket: socket.to_string() }.encode()).map_err(EndpointError::Io)?;
     let line = endpoint::read_line(conn).map_err(EndpointError::Io)?;
@@ -427,8 +368,6 @@ fn endpoint_handshake(conn: &mut (impl io::Read + io::Write), socket: &str) -> R
     }
 }
 
-/// `list` (`name@version` entries) offers `method` (a bare name, or one
-/// with its version).
 fn offered(list: &[String], method: &str) -> bool {
     if method.contains('@') {
         list.iter().any(|m| m == method)
@@ -437,7 +376,6 @@ fn offered(list: &[String], method: &str) -> bool {
     }
 }
 
-/// A running call's place in its container's lane; freed on drop.
 struct Slot {
     inner: Arc<Inner>,
     container: String,
@@ -457,8 +395,6 @@ impl Drop for Slot {
     }
 }
 
-/// Cancels a [`Call`] from another thread: closes its stream (`Close
-/// "cancelled"`), so the daemon drops it and the reader sees the end.
 #[derive(Clone)]
 pub struct Cancel {
     mux: Arc<Mux>,
@@ -473,15 +409,11 @@ impl Cancel {
     }
 }
 
-/// A call's input: records after the `call`, on its stream (`rpc.rs`). Each
-/// write fails once the stream is gone (the call ended or was cancelled).
-/// Dropped: `Eof`, the end of input; the call goes on.
 pub struct Input {
     conn: Conn,
 }
 
 impl Input {
-    /// Bytes for the callee's stdin, in records of at most `MAX_RECORD`.
     pub fn stdin(&mut self, bytes: &[u8]) -> io::Result<()> {
         for chunk in bytes.chunks(rpc::MAX_RECORD as usize) {
             rpc::write_record(&mut self.conn, &Record::Stdin(chunk.to_vec()))?;
@@ -489,12 +421,10 @@ impl Input {
         Ok(())
     }
 
-    /// The caller's terminal size (a session's pty follows it).
     pub fn resize(&mut self, cols: u16, rows: u16) -> io::Result<()> {
         rpc::write_record(&mut self.conn, &Record::Resize { cols, rows })
     }
 
-    /// No more stdin. The stream stays open: dropping the `Input` closes it.
     pub fn stdin_eof(&mut self) -> io::Result<()> {
         rpc::write_record(&mut self.conn, &Record::StdinEof)
     }
@@ -506,17 +436,12 @@ impl Drop for Input {
     }
 }
 
-/// One call in flight: its reply records, in order, the last one a
-/// `result`, `error` or `exit`. Logged once, when dropped.
 pub struct Call {
     conn: Conn,
     cancel: Cancel,
     closed: mpsc::Receiver<String>,
-    /// The bridge attach it went over (`offers`' cache key).
     attach: u64,
-    /// The log line's outcome, once known.
     outcome: Option<String>,
-    /// The last record was read (or the call failed): `next` reads no more.
     done: bool,
     started: Instant,
     container: String,
@@ -527,9 +452,6 @@ pub struct Call {
 }
 
 impl Call {
-    /// The next reply record; `Ok(None)` after the last one. A stream that
-    /// ends without one (cancelled, the bridge or daemon gone) is an error
-    /// saying why.
     pub fn next(&mut self) -> io::Result<Option<Record>> {
         if self.done {
             return Ok(None);
@@ -562,7 +484,6 @@ impl Call {
         Err(io::Error::new(io::ErrorKind::UnexpectedEof, why))
     }
 
-    /// A handle that cancels this call from another thread.
     pub fn canceller(&self) -> Cancel {
         self.cancel.clone()
     }
@@ -578,7 +499,6 @@ impl Drop for Call {
     }
 }
 
-/// The log line's outcome for a last record; `None` for any other.
 fn last_outcome(rec: &Record) -> Option<String> {
     match rec {
         Record::Result(_) => Some("ok".into()),
@@ -601,17 +521,13 @@ struct RawParams {
     params: Value,
 }
 
-/// `helper.call`'s params, checked.
 #[derive(Debug)]
 pub struct CallParams {
-    /// The instance name (a `state.toml` key).
     pub instance: String,
     pub method: String,
     pub params: Obj,
 }
 
-/// `{"instance", "method", "params"?}`: `params` an object in the RPC JSON
-/// subset (`rpc.rs`), absent or `null` = `{}`.
 pub fn parse(params: Value) -> Result<CallParams, ApiError> {
     let p: RawParams = api::parse(params)?;
     if p.instance.is_empty() || p.method.is_empty() {
@@ -621,14 +537,10 @@ pub fn parse(params: Value) -> Result<CallParams, ApiError> {
     Ok(CallParams { instance: p.instance, method: p.method, params })
 }
 
-/// A JSON value as a call's `params`: an object (or `null`, empty) the RPC
-/// JSON subset can carry, nested under the call's own object within
-/// `MAX_DEPTH`.
 pub fn to_obj(v: &Value) -> Result<Obj, String> {
     match v {
         Value::Null => Ok(Obj::new()),
-        // The call record is depth 1, its `params` 2.
-        Value::Object(_) => match to_json(v, 2)? {
+        Value::Object(_) => match to_json(v, PARAMS_DEPTH_IN_CALL_RECORD)? {
             Json::Obj(o) => Ok(o),
             _ => unreachable!("an object"),
         },
@@ -661,7 +573,6 @@ fn to_json(v: &Value, depth: usize) -> Result<Json, String> {
     })
 }
 
-/// An RPC JSON value as API JSON.
 pub fn from_json(v: &Json) -> Value {
     match v {
         Json::Null => Value::Null,
@@ -673,18 +584,12 @@ pub fn from_json(v: &Json) -> Value {
     }
 }
 
-/// What `helper.call` does with one reply record: a `helper.record`
-/// notification's params, or the answer (the last record).
 #[derive(Debug, PartialEq)]
 enum Relay {
     Note(Value),
     Answer(Value),
 }
 
-/// `stdout`/`stderr` → `{"request", "record", "data": <UTF-8, lossy>}`,
-/// `event` → `data` the event's object; `result` → `{"result": {…}}`,
-/// `error` → `{"error": {"code", "message"}}`, `exit` → `{"exit": n}` or
-/// `{"signal": n}`. Caller-side records coming back are a broken helper.
 fn relay(request: Option<u64>, rec: &Record) -> Result<Relay, String> {
     let note = |record: &str, data: Value| Relay::Note(json!({"request": request, "record": record, "data": data}));
     Ok(match rec {
@@ -699,9 +604,6 @@ fn relay(request: Option<u64>, rec: &Record) -> Result<Relay, String> {
     })
 }
 
-/// Run a `helper.call` to its answer: `p` in `container`, by `caller`,
-/// relaying records to `peer` (`request` is the id the notifications
-/// carry). A hang-up, queued or mid-call, cancels it: `Gone`.
 pub fn serve(client: &HelperClient, container: &str, p: CallParams, request: Option<u64>, caller: &str, peer: &dyn Peer) -> Outcome {
     let abandoned = || peer.hung_up(Duration::ZERO);
     let mut call = match client.call(container, &p.method, p.params, Obj::new(), caller, &abandoned) {
@@ -712,8 +614,6 @@ pub fn serve(client: &HelperClient, container: &str, p: CallParams, request: Opt
     let cancel = call.canceller();
     let failed = |message: String| Outcome::Answer(Err(Failure { code: "failed", message, data: None }));
     let (tx, rx) = mpsc::channel();
-    // The reader blocks on the stream; this thread watches the connection.
-    // Scoped: the call (and its log line) is done before the answer goes.
     std::thread::scope(|s| {
         s.spawn(move || {
             loop {
@@ -759,9 +659,6 @@ pub(crate) mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::AtomicUsize;
 
-    /// Links to fake containers, each a mux pair whose daemon side answers
-    /// `RPC` streams with `respond` and `ENDPOINT` ones with
-    /// [`fake_endpoint`].
     #[derive(Default, Clone)]
     pub(crate) struct Fake(Arc<Mutex<HashMap<String, Link>>>);
 
@@ -794,14 +691,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Calls the test responders answered, per method name.
     static ASKED: AtomicUsize = AtomicUsize::new(0);
 
-    /// Like `rpc_server`'s `serve`: `rpc.methods`, `echo` (params and meta
-    /// back), `chatty` (stdout, an event, exit 3), `hang` (a stdout, then
-    /// nothing until the stream goes), `cat` (input back: `stdin` as
-    /// `stdout`, a `resize` as an event, `exit 0` at `stdin-eof`, `exit 1`
-    /// at the stream's `Eof`), anything else `unknown-method`.
     pub(crate) fn respond(s: UnixStream) {
         let mut r = &s;
         let Ok(Some(Record::Call(call))) = rpc::read_record(&mut r) else { return };
@@ -836,8 +727,6 @@ pub(crate) mod tests {
                 }
             },
             "hang" => {
-                // A long-running method: the caller's `Eof` doesn't end it,
-                // only the stream going (its socket shut by a `Close`).
                 let _ = send(Record::Stdout(b"working".to_vec()));
                 let _ = std::io::copy(&mut r, &mut std::io::sink());
                 std::thread::sleep(Duration::from_secs(3));
@@ -851,8 +740,6 @@ pub(crate) mod tests {
         let _ = std::io::copy(&mut r, &mut std::io::sink());
     }
 
-    /// Like `endpoint_server`'s `serve`, over a pretend container where only
-    /// `/run/echo.sock` listens, an echo server.
     fn fake_endpoint(s: UnixStream) {
         let Ok(line) = endpoint::read_line(&mut &s) else { return };
         let answer = match endpoint::Request::parse(&line) {
@@ -915,8 +802,6 @@ pub(crate) mod tests {
         assert!(logged("helper c1: chatty from cli: exit 3 ("));
     }
 
-    /// Input travels on the call's own stream, from another thread, while
-    /// the reply is read; dropping the `Input` is the stream's `Eof`.
     #[test]
     fn a_call_with_input_sends_stdin_resize_and_eof() {
         let (c, fake) = client(4);
@@ -946,7 +831,6 @@ pub(crate) mod tests {
         let (mut call, input) = c.call_with_input("c5", "cat", no(), no(), "control_plane", &|| false).unwrap();
         drop(input);
         assert_eq!(call.next().unwrap(), Some(Record::Exit(Exit::Code(1))), "dropped: Eof");
-        // Plain calls still send none: `cat` sees the Eof at once.
         let mut call = c.call("c5", "cat", no(), no(), "control_plane", &|| false).unwrap();
         assert_eq!(call.next().unwrap(), Some(Record::Exit(Exit::Code(1))));
     }
@@ -1019,7 +903,6 @@ pub(crate) mod tests {
         assert_eq!(why, "cancelled");
         drop(call);
         assert!(logged("helper c2: hang from cli: cancelled ("));
-        // A dropped call cancels too, and its slot frees.
         let call = c.call("c2", "hang", no(), no(), "drop", &|| false).unwrap();
         drop(call);
         assert!(logged("helper c2: hang from drop: cancelled ("));
@@ -1032,7 +915,6 @@ pub(crate) mod tests {
         fake.add("c3", caps::RPC, 1, respond);
         let a = c.call("c3", "hang", no(), no(), "a", &|| false).unwrap();
         let b = c.call("c3", "hang", no(), no(), "b", &|| false).unwrap();
-        // Third: queued until one ends.
         let started = Arc::new(AtomicBool::new(false));
         let waiter = {
             let (c, started) = (c.clone(), Arc::clone(&started));
@@ -1044,7 +926,6 @@ pub(crate) mod tests {
         };
         std::thread::sleep(Duration::from_millis(200));
         assert!(!started.load(Ordering::SeqCst), "queued behind the limit");
-        // A fourth gives up while queued.
         let t = Instant::now();
         let gone = c.call("c3", "echo", no(), no(), "fourth", &|| t.elapsed() > Duration::from_millis(100));
         assert!(matches!(gone, Err(CallError::Abandoned)));
@@ -1076,7 +957,6 @@ pub(crate) mod tests {
         assert!(!c.offers("c4", "run.start@1", "cli").unwrap());
         assert!(!c.offers("c4", "run.wait", "cli").unwrap());
         assert_eq!(ASKED.load(Ordering::SeqCst) - before, 1, "asked once");
-        // A new bridge attach asks again.
         fake.add("c4", caps::RPC, 2, respond);
         assert!(c.offers("c4", "rpc.methods", "cli").unwrap());
         assert_eq!(ASKED.load(Ordering::SeqCst) - before, 2);
@@ -1103,7 +983,6 @@ pub(crate) mod tests {
         assert!(to_obj(&json!({"a": [1]})).unwrap_err().contains("strings only"));
         assert!(to_obj(&json!({"a": {"b": {}}})).is_ok(), "params at 2, then 3 and 4");
         assert!(to_obj(&json!({"a": {"b": {"c": {}}}})).unwrap_err().contains("nest"));
-        // What the wire round-trips: encodable and decodable by the helper's codec.
         let call = Record::Call(rpc::Call { method: "m".into(), params: to_obj(&json!({"a": {"b": {}}})).unwrap(), meta: Obj::new() });
         let bytes = call.encode();
         assert_eq!(rpc::read_record(&mut &bytes[..]).unwrap(), Some(call));
@@ -1118,7 +997,6 @@ pub(crate) mod tests {
         assert_eq!(parse(json!({"instance": "w", "method": "m", "params": [1]})).unwrap_err().code, "invalid");
     }
 
-    /// Internal, like `bridges.ensure`: not in the npm typings.
     #[test]
     fn helper_call_is_not_in_the_npm_typings() {
         use crate::serve::dts::prop_type;
@@ -1140,7 +1018,6 @@ pub(crate) mod tests {
         assert!(relay(None, &Record::StdinEof).is_err());
     }
 
-    /// A connection: records notifications, hangs up on cue.
     #[derive(Default)]
     struct Conn1 {
         notes: Mutex<Vec<(String, Value)>>,

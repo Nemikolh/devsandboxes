@@ -1,19 +1,17 @@
 //! Editor-side config for an instance: the VS Code attached-container name
 //! config (extensions, `remoteUser`, the broker ports' `portsAttributes`)
 //! that `run` and `vscode` both write.
+//!
+//! `remoteUser` is always written when set: without it VS Code attaches as
+//! the editor's default user and hits EACCES on root-owned files (e.g.
+//! rootless docker). Broker ports get `onAutoForward: ignore`, or VS Code
+//! would forward them to the host. Unresolvable extensions keep the file's
+//! existing list rather than wiping what `run` registered.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-/// Register `customizations.vscode.extensions` and `remoteUser` with the
-/// Remote-Containers extension by writing its per-container-name config file.
-/// Without `remoteUser`, VS Code attaches as the editor's default user and
-/// hits EACCES on root-owned files (e.g. rootless docker).
-/// `extensions: None` (sandbox config unresolvable) keeps the file's existing
-/// list rather than wiping what `run` registered. `broker_ports` (the
-/// credential broker's listeners) get `onAutoForward: ignore`: VS Code
-/// would otherwise forward them to the host.
 pub(crate) fn write_vscode_name_config(
     container: &str,
     extensions: Option<&[String]>,
@@ -21,7 +19,6 @@ pub(crate) fn write_vscode_name_config(
     broker_ports: &[u16],
 ) -> Result<()> {
     let base = editor_config_base()?;
-    // Every installed VS Code-family product keys nameConfigs by container name.
     for product in ["Code", "Cursor", "VSCodium"] {
         let product_dir = base.join(product);
         if !product_dir.is_dir() {
@@ -44,9 +41,6 @@ pub(crate) fn write_vscode_name_config(
     Ok(())
 }
 
-/// Per-OS base dir that holds each editor product's config directory:
-/// `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME`/`~/.config`
-/// elsewhere.
 fn editor_config_base() -> Result<PathBuf> {
     if cfg!(target_os = "macos") {
         return std::env::var_os("HOME")
@@ -59,11 +53,6 @@ fn editor_config_base() -> Result<PathBuf> {
         .context("cannot determine config dir ($XDG_CONFIG_HOME or $HOME)")
 }
 
-/// Existing name-config JSON (if any) with `extensions` and `remoteUser`
-/// replaced. `extensions: None` leaves that key untouched; `remoteUser: None`
-/// removes the key so the file tracks the config. Each of `ignored` gets
-/// `portsAttributes."<port>".onAutoForward = "ignore"`, other attributes
-/// kept.
 fn merged_name_config(
     existing: Option<&str>,
     extensions: Option<&[String]>,
@@ -136,7 +125,6 @@ mod tests {
 
     #[test]
     fn name_config_unknown_extensions_keeps_existing() {
-        // An unresolvable config must not wipe the list `run` registered.
         let existing = r#"{"extensions": ["keep.me"], "remoteUser": "root"}"#;
         let json = merged_name_config(Some(existing), None, Some("root"), &[]).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();

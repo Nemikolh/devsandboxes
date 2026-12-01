@@ -15,13 +15,6 @@ use crate::worker_policy::Policy;
 
 use super::binds::Fence;
 
-/// Resolve the sandbox's `mounts` into `docker run --mount` values, substituting
-/// `${…}` variables and creating any missing bind sources so a first run doesn't
-/// fail on a non-existent host path. Entries sharing a target collapse to the
-/// last one (see [`last_wins_by_target`]) before any source is created, so an
-/// overridden template mount leaves no stub behind. `container_env` is what
-/// `${containerEnv:…}` reads (the built image's, see `ContainerEnv`).
-/// `fence` refuses what no bind may reach (`binds`).
 pub(super) fn resolve_mounts(
     dir: &Path,
     folder: &Path,
@@ -34,7 +27,6 @@ pub(super) fn resolve_mounts(
     let Some(mounts) = &sandbox.properties.mounts else {
         return Ok(ResolvedMounts::default());
     };
-    // `${configDir}` anchors host-backed volumes; make it absolute.
     let config_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let shared_volumes = config_dir.join("shared-volumes");
     let ctx = MountContext {
@@ -51,8 +43,6 @@ pub(super) fn resolve_mounts(
         .collect::<Result<Vec<_>>>()
         .with_context(|| format!("sandbox `{}`: invalid mount", sandbox.name))?;
     let resolved = last_wins_by_target(resolved);
-    // Before any source is created on the host (the argv check comes too
-    // late for that).
     for m in &resolved {
         crate::key_guard::check_mount(&m.to_arg())?;
         fence.check_mount(&m.to_arg())?;
@@ -73,8 +63,6 @@ pub(super) fn resolve_mounts(
     Ok(out)
 }
 
-/// The sandbox's own `mounts` as `--mount` args, plus the per-instance volume
-/// names and created bind sources among them (for `rm`).
 #[derive(Default)]
 pub(super) struct ResolvedMounts {
     pub(super) args: Vec<String>,
@@ -82,11 +70,6 @@ pub(super) struct ResolvedMounts {
     pub(super) bind_dirs: Vec<PathBuf>,
 }
 
-/// Drop every mount whose target a later entry claims again, keeping the order
-/// of the survivors. `extends` concatenates `mounts` base-first, so "later" is
-/// the more downstream table: a sandbox (or a template further down the chain)
-/// replaces an inherited mount by re-mounting its target, instead of the
-/// runtime rejecting the pair as a duplicate mount point.
 fn last_wins_by_target(mounts: Vec<ResolvedMount>) -> Vec<ResolvedMount> {
     let mut seen = BTreeSet::new();
     let mut kept: Vec<ResolvedMount> = mounts
@@ -98,11 +81,6 @@ fn last_wins_by_target(mounts: Vec<ResolvedMount>) -> Vec<ResolvedMount> {
     kept
 }
 
-/// Order `--mount` args parent-first (by target depth, then path), so a mount
-/// nested inside another is applied after it and stays visible. docker sorts
-/// this way itself (moby `container.SortMounts`), but that is undocumented and
-/// not something to rely on for other runtimes (Apple `container`). Stable, so
-/// equal targets keep their order; unparsable args sort as depth 0.
 pub(super) fn sort_parents_first(mounts: &mut [String]) {
     let key = |arg: &String| {
         let target = parse_shorthand(arg).map(|(_, _, t, _)| t).unwrap_or_default();
@@ -112,20 +90,13 @@ pub(super) fn sort_parents_first(mounts: &mut [String]) {
     mounts.sort_by_cached_key(key);
 }
 
-/// One resolved `folders` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResolvedFolder {
-    /// Container path.
     pub target: String,
-    /// Canonical host folder.
     pub host: PathBuf,
     pub mode: FolderWorktree,
 }
 
-/// Resolve `folders` (container path -> host folder) into [`ResolvedFolder`]s.
-/// Host paths behave like `folder`: relative to the config dir, must exist.
-/// Container paths must be absolute and distinct from `workspaceFolder`, which
-/// is always the first root.
 pub(super) fn resolve_folders(
     dir: &Path,
     ctx: &MountContext,
@@ -157,17 +128,6 @@ pub(super) fn resolve_folders(
     Ok(out)
 }
 
-/// JSON body of the generated `.code-workspace`: the primary workspace folder
-/// first, then the extra `folders` roots. `recommendations`, when non-empty, is
-/// written as `extensions.recommendations` so VS Code offers to install them —
-/// the fallback for backends where auto-install via `nameConfigs` is unavailable
-/// (see [`write_workspace_file`]).
-///
-/// The primary folder gets an explicit name (see [`primary_folder_name`]) and
-/// `terminal.integrated.cwd` is pinned to it via `${workspaceFolder:<name>}`:
-/// in a multi-root workspace VS Code otherwise picks the terminal cwd from
-/// whichever root holds the active editor, which lands new terminals in the
-/// extra roots.
 fn workspace_file_json(
     instance: &str,
     workspace: &str,
@@ -195,10 +155,6 @@ fn workspace_file_json(
     serde_json::to_string_pretty(&root).expect("workspace json serializes")
 }
 
-/// Explorer name of the primary root: its path's basename, so it reads like
-/// the extra roots (VS Code shows those by basename) instead of the instance
-/// name. Falls back to the instance when the basename is empty or shared with
-/// an extra root, where `${workspaceFolder:<name>}` would be ambiguous.
 fn primary_folder_name<'a>(
     instance: &'a str,
     workspace: &'a str,
@@ -213,11 +169,6 @@ fn primary_folder_name<'a>(
     }
 }
 
-/// Write `/workspaces/<instance>.code-workspace` inside the container so VS
-/// Code opens the instance as a workspace named after it (the window title is
-/// the file name; there is no separate name property). Best-effort: a container
-/// without `sh` still runs, and `code` falls back to a folder open when no file
-/// was recorded. Returns the container path on success.
 pub(super) fn write_workspace_file(
     container: &str,
     instance: &str,
@@ -226,17 +177,12 @@ pub(super) fn write_workspace_file(
     extensions: &[String],
 ) -> Option<String> {
     let path = format!("/workspaces/{instance}.code-workspace");
-    // The Remote-Containers `nameConfigs` file (see `write_vscode_name_config`)
-    // installs extensions automatically only for Docker containers; on Apple
-    // `container` it is ignored, so fall back to workspace recommendations.
     let recommendations: &[String] = if backend().name() == "container" {
         extensions
     } else {
         &[]
     };
     let json = workspace_file_json(instance, workspace, extra_folders, recommendations);
-    // Runs as the container's default user, often root: shell and tools by
-    // fixed path, not the container's env (`runtime::fixed_path`).
     let script = crate::runtime::fixed_path(r#"mkdir -p "${2%/*}" && printf '%s\n' "$1" > "$2""#);
     let sh = crate::runtime::SH;
     match backend().run_checked(&["exec", container, sh, "-c", &script, "sh", &json, &path]) {
@@ -250,23 +196,12 @@ pub(super) fn write_workspace_file(
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct ResolvedCaches {
-    /// `--mount` args.
     pub mounts: Vec<String>,
-    /// `(key, value)` env vars pointing each tool at its mount target.
     pub env: Vec<(String, String)>,
-    /// `shared-volumes/caches/<instance_id>`, when a per-instance cache was
-    /// mounted: recorded on `bind_dirs` so `rm` deletes it and other
-    /// instances' fences refuse it.
     pub bind_dir: Option<PathBuf>,
-    /// The global caches, `(name, host source)`, which `run` warns of.
     pub global: Vec<(String, PathBuf)>,
 }
 
-/// Expand `caches` (`config_dir` canonical): a per-instance cache binds
-/// `shared-volumes/caches/<instance_id>/<dir>`, a global one
-/// `shared-volumes/<dir>`, both auto-created, plus the env vars that point
-/// the tool at its mount target. Under a worker `policy`, each source must
-/// resolve under the fleet root before it is created ([`guard_create`]).
 pub(super) fn resolve_caches(
     config_dir: &Path,
     instance_id: &str,
@@ -302,8 +237,6 @@ pub(super) fn resolve_caches(
     Ok(out)
 }
 
-/// `run`'s line for the global cache `name` at `source`, given every time
-/// it is mounted: a writable dir other sandboxes run code from.
 pub(super) fn global_cache_warning(instance: &str, name: &str, source: &Path, has_claims: bool) -> String {
     let mut line = format!(
         "cache `{name}` (`{}`) is global: it is shared with every sandbox of this config root that lists it \
@@ -316,18 +249,8 @@ pub(super) fn global_cache_warning(instance: &str, name: &str, source: &Path, ha
     line
 }
 
-/// Container mount point of the managed shell-history directory.
 const HISTORY_TARGET: &str = "/commandhistory";
 
-/// Provision this instance's managed shell history under
-/// `${configDir}/shared-volumes/history/<instance_id>/.zsh_history` and return
-/// (host file path, `--mount` arg, `HISTFILE` env pair). The *directory* is
-/// bind-mounted (Apple's `container` cannot bind a single file) and zsh is
-/// pointed at the file inside it via `HISTFILE`. An existing file is reused
-/// untouched, so history survives rm + run rebuilds; keying by the persistent
-/// id keeps it attached across renames too. Under a worker `policy`, the
-/// dir must resolve under the fleet root before it is created
-/// ([`guard_create`]).
 pub(super) fn provision_shell_history(
     dir: &Path,
     instance_id: &str,
@@ -352,11 +275,6 @@ pub(super) fn provision_shell_history(
 
 const SHELL_RC_TARGET: &str = "/devsandbox/rc";
 
-/// Resolve `shell-rc` entries into `(--mount arg, container file path)` pairs.
-/// Entry `i`'s *parent directory* is bind-mounted read-only at
-/// `/devsandbox/rc/<i>` (Apple's `container` cannot bind a single file) and the
-/// file is addressed by basename inside it. A missing host file is an error:
-/// unlike `mounts`, auto-creating an empty snippet would only hide a typo.
 pub(super) fn resolve_shell_rc(
     dir: &Path,
     ctx: &MountContext,
@@ -389,16 +307,6 @@ pub(super) fn resolve_shell_rc(
     Ok(out)
 }
 
-/// Shell snippet that makes the remote user's interactive rc files source each
-/// `shell-rc` path and, with `persist_history`, pin `HISTFILE` to the managed
-/// location. The rc-level export exists because the container-env `HISTFILE`
-/// alone is not enough: VS Code's injected shell integration resets `HISTFILE`
-/// to `$HOME/.zsh_history` before sourcing `~/.zshrc`, so only a line inside
-/// the rc file survives every shell startup path. Runs as `remoteUser`, so
-/// `$HOME` is theirs rather than a hard-coded `/root`. Idempotent: each line is
-/// appended only when the rc file doesn't mention it yet, and a missing rc file
-/// is created. The source line is guarded with `[ -r … ]` so a shell still
-/// starts if the mount is gone.
 pub(super) fn shell_rc_wiring(paths: &[&str], persist_history: bool) -> LifecycleCommand {
     let mut script = String::from("set -eu\nfor rc in \"$HOME/.zshrc\" \"$HOME/.bashrc\"; do\n");
     if persist_history {
@@ -416,14 +324,12 @@ pub(super) fn shell_rc_wiring(paths: &[&str], persist_history: bool) -> Lifecycl
     LifecycleCommand::Simple(SimpleCommand::Shell(script))
 }
 
-/// The first `${…}` expression left in an already-substituted value.
 fn unresolved_variable(value: &str) -> Option<&str> {
     let start = value.find("${")?;
     let end = value[start..].find('}').map_or(value.len(), |e| start + e + 1);
     Some(&value[start..end])
 }
 
-/// `previous` followed by the new entries not already in it.
 pub(super) fn merge_volumes<T: Clone + PartialEq>(previous: &[T], current: Vec<T>) -> Vec<T> {
     let mut out = previous.to_vec();
     for item in current {
@@ -434,20 +340,13 @@ pub(super) fn merge_volumes<T: Clone + PartialEq>(previous: &[T], current: Vec<T
     out
 }
 
-/// Outcome for one feature-declared mount.
 #[derive(Debug, PartialEq)]
 pub(super) enum MountDecision {
     Apply,
-    /// Target already claimed by the sandbox (config wins, silently).
     Overridden,
-    /// Not applicable here; skipped with a printed warning.
     Skip(String),
 }
 
-/// Pure applicability check for a feature mount: `taken` holds the targets
-/// already mounted, `file_binds` whether the backend can bind single files, and
-/// `source_probe` reports a bind source as `Some(is_file_like)` (`!is_dir`, so
-/// sockets count as files) or `None` when it does not exist on the host.
 pub(super) fn feature_mount_decision(
     mount: &ResolvedMount,
     taken: &BTreeSet<String>,
@@ -457,8 +356,6 @@ pub(super) fn feature_mount_decision(
     if taken.contains(&mount.target) {
         return MountDecision::Overridden;
     }
-    // `substitute` leaves unknown `${…}` verbatim; passing one on only earns an
-    // opaque runtime error (e.g. an invalid volume name).
     for value in mount.source.iter().chain([&mount.target]) {
         if let Some(var) = unresolved_variable(value) {
             return MountDecision::Skip(format!(
@@ -470,7 +367,6 @@ pub(super) fn feature_mount_decision(
     if mount.kind != "bind" {
         return MountDecision::Apply;
     }
-    // `Mount::resolve` already rejects sourceless bind mounts.
     let Some(source) = &mount.source else {
         return MountDecision::Skip(format!("bind mount to `{}` has no source", mount.target));
     };
@@ -485,11 +381,6 @@ pub(super) fn feature_mount_decision(
     }
 }
 
-/// Under a worker `policy`, a host path devsandbox is about to create must
-/// resolve (symlinks, `..`) under the fleet root ([`Policy::check_path`]):
-/// the bind check on the final argv comes after the create, and a container
-/// that can write `shared-volumes/` could plant a symlink there pointing at
-/// any host dir.
 pub(crate) fn guard_create(policy: Option<&Policy>, path: &Path) -> Result<()> {
     if let Some(policy) = policy {
         policy.check_path(path, "host path to create")?;
@@ -497,9 +388,6 @@ pub(crate) fn guard_create(policy: Option<&Policy>, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether a feature mount's missing bind source may be created: only inside
-/// `shared_volumes` (no `..` hop out of it), so a feature can't make devsandbox
-/// create arbitrary host paths.
 pub(crate) fn creatable_feature_source(kind: &str, source: &str, shared_volumes: &str) -> bool {
     let source = Path::new(source);
     kind == "bind"
@@ -508,8 +396,6 @@ pub(crate) fn creatable_feature_source(kind: &str, source: &str, shared_volumes:
         && source != Path::new(shared_volumes)
 }
 
-/// [`ensure_bind_source`], and the canonical path of what it created when
-/// that is the instance's own to delete at `rm` ([`records_bind_dir`]).
 pub(crate) fn provision_bind_source(source: &str, instance_source: bool) -> Result<Option<PathBuf>> {
     let created = ensure_bind_source(Path::new(source))?;
     if !records_bind_dir(source, instance_source, created) {
@@ -518,21 +404,12 @@ pub(crate) fn provision_bind_source(source: &str, instance_source: bool) -> Resu
     Ok(Path::new(source).canonicalize().ok())
 }
 
-/// Whether a bind source goes on `Instance::bind_dirs`: devsandbox created it
-/// just now, and its unsubstituted source names the instance. One that
-/// already existed may be anything (the user's own, or left by an `rm` from
-/// before these were recorded). A `..` hop can resolve to a path that
-/// existed: `a/../b` reads as missing while `a` is.
 pub(super) fn records_bind_dir(source: &str, instance_source: bool, created: bool) -> bool {
     created
         && instance_source
         && !Path::new(source).components().any(|c| c == std::path::Component::ParentDir)
 }
 
-/// Create a missing bind-mount source; `true` when it did. A final path
-/// component containing a dot (other than a leading one) is treated as a file
-/// (touched); anything else as a directory — so `credentials.json` becomes a
-/// file and `pnpm-store` a dir.
 pub(super) fn ensure_bind_source(path: &Path) -> Result<bool> {
     if path.exists() {
         return Ok(false);
@@ -658,7 +535,6 @@ mod tests {
         );
         assert_eq!(caches.bind_dir, Some(instance_dir));
         assert_eq!(caches.global, [("cargo".to_string(), cargo.clone())]);
-        // Only global caches: nothing per instance to record.
         let props = SandboxProperties { caches: Some(vec![global("cargo")]), ..Default::default() };
         assert_eq!(resolve_caches(&dir, "id2", &props, None).unwrap().bind_dir, None);
         assert!(!dir.join("shared-volumes/caches/id2").exists());
@@ -677,8 +553,6 @@ mod tests {
         assert!(line.ends_with("instance `web` has credential claims, so that code runs with them"), "{line}");
     }
 
-    /// Under a worker policy, nothing is created through a symlink planted in
-    /// `shared-volumes/` that leads out of the fleet root.
     #[test]
     fn creates_under_a_policy_stay_in_the_fleet_root() {
         use std::os::unix::fs::symlink;
@@ -694,17 +568,14 @@ mod tests {
         guard_create(Some(&policy), &sv.join("gh")).unwrap();
         provision_shell_history(&cfg, "ok1", Some(&policy)).unwrap();
         assert!(sv.join("history/ok1/.zsh_history").is_file());
-        // `history/<id>` a dangling link out: its file isn't created there.
         symlink(outside.join("planted"), sv.join("history/ok2")).unwrap();
         assert!(provision_shell_history(&cfg, "ok2", Some(&policy)).is_err());
         assert!(!outside.join("planted").exists());
-        // `history` itself a link out.
         std::fs::remove_dir_all(sv.join("history")).unwrap();
         symlink(&outside, sv.join("history")).unwrap();
         let err = provision_shell_history(&cfg, "abc", Some(&policy)).unwrap_err();
         assert!(err.to_string().contains("outside the fleet root"), "{err:#}");
         assert!(!outside.join("abc").exists());
-        // A global cache's dir, and a per-instance one.
         symlink(&outside, sv.join("cargo")).unwrap();
         let global = CacheEntry::Table(CacheTable { name: "cargo".into(), scope: CacheScope::Global });
         let props = SandboxProperties { caches: Some(vec![global]), ..Default::default() };
@@ -715,8 +586,6 @@ mod tests {
         assert!(resolve_caches(&cfg, "ok1", &props, Some(&policy)).is_err());
         assert!(!outside.join("cargo").exists());
         resolve_caches(&cfg, "ok2", &props, Some(&policy)).unwrap();
-        // A feature's `${sharedVolumes}` source (what `feature_container_opts`
-        // guards before `ensure_bind_source`).
         symlink(&outside, sv.join("feat")).unwrap();
         assert!(guard_create(Some(&policy), &sv.join("feat/state.json")).is_err());
         guard_create(None, &sv.join("feat/state.json")).unwrap();
@@ -791,7 +660,6 @@ mod tests {
 
     #[test]
     fn feature_mount_decision_skips_unresolved_variables() {
-        // An unsupported variable would otherwise reach the runtime verbatim.
         let m = feature_mount("volume", Some("dind-${someFutureVar}"), "/var/lib/docker");
         match feature_mount_decision(&m, &BTreeSet::new(), true, |_| None) {
             MountDecision::Skip(reason) => {
@@ -804,7 +672,6 @@ mod tests {
             feature_mount_decision(&m, &BTreeSet::new(), true, |_| None),
             MountDecision::Skip(_)
         ));
-        // Overridden by the sandbox wins before the check: silent, as before.
         let taken = BTreeSet::from(["/var/lib/docker".to_string()]);
         let m = feature_mount("volume", Some("dind-${someFutureVar}"), "/var/lib/docker");
         assert_eq!(
@@ -861,7 +728,6 @@ mod tests {
 
     #[test]
     fn last_wins_by_target_keeps_nested_targets() {
-        // Layering inside an inherited mount is not an override.
         let mounts = vec![
             feature_mount("bind", Some("/s/zidane"), "/root/.zidane"),
             feature_mount("bind", Some("/h/creds.json"), "/root/.zidane/credentials.json"),
@@ -890,7 +756,6 @@ mod tests {
 
     #[test]
     fn feature_mount_decision_file_bind_unsupported_warns() {
-        // Apple `container` cannot bind single files (sockets included).
         let m = feature_mount("bind", Some("/var/run/docker.sock"), "/var/run/docker-host.sock");
         match feature_mount_decision(&m, &BTreeSet::new(), false, |_| Some(true)) {
             MountDecision::Skip(reason) => assert!(reason.contains("cannot bind file"), "{reason}"),
@@ -903,12 +768,10 @@ mod tests {
         let sv = "/cfg/shared-volumes";
         assert!(creatable_feature_source("bind", "/cfg/shared-volumes/zidane/web", sv));
         assert!(creatable_feature_source("bind", "/cfg/shared-volumes/zidane-state", sv));
-        // The root itself, siblings sharing the prefix, `..` hops, elsewhere.
         assert!(!creatable_feature_source("bind", sv, sv));
         assert!(!creatable_feature_source("bind", "/cfg/shared-volumes-x/a", sv));
         assert!(!creatable_feature_source("bind", "/cfg/shared-volumes/../etc", sv));
         assert!(!creatable_feature_source("bind", "/var/run/docker.sock", sv));
-        // Volumes are named, not host paths.
         assert!(!creatable_feature_source("volume", "/cfg/shared-volumes/a", sv));
     }
 
@@ -920,8 +783,6 @@ mod tests {
         assert!(!records_bind_dir("/cfg/web/../dockerfiles", true, true));
     }
 
-    /// `run`'s record, then a rebuild's: only sources this pass created and
-    /// whose config names the instance, kept across the rebuild.
     #[test]
     fn resolve_mounts_records_created_per_instance_bind_sources() {
         let base = std::env::temp_dir().join(format!("devsandbox-binddirs-{}", std::process::id()));
@@ -963,7 +824,6 @@ mod tests {
             feature_mount_decision(&dir, &BTreeSet::new(), false, |_| Some(false)),
             MountDecision::Apply
         );
-        // Non-bind mounts have no host source to probe.
         let vol = feature_mount("volume", Some("dind-var-lib-docker"), "/var/lib/docker");
         assert_eq!(
             feature_mount_decision(&vol, &BTreeSet::new(), false, |_| None),

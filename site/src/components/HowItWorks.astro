@@ -6,6 +6,8 @@
  * stacked diagram for tablet/mobile. The markup is the no-JS state (`STATIC`
  * in `lib/mini-tui.ts`); `scripts/how-it-works.ts` mounts the dashboard and
  * mirrors its state (selection, tab, VS Code, agent statuses) on the diagram.
+ * Geometry is in units of the 640 × 560 viewBox; the HTML nodes use the same
+ * numbers through `--x/--y/--w/--h`, so connectors meet the node edges.
  */
 import {
   Bot,
@@ -25,18 +27,13 @@ type AgentStatus = 'editing' | 'testing' | 'idle' | 'waiting';
 
 interface Instance {
   name: string;
-  /** Where the instance's files live, relative to the config dir. */
   folder: string;
-  /** Git branch of a worktree instance; the first instance uses your checkout. */
   branch?: string;
   status: AgentStatus;
   statusLabel: string;
-  /** Diagram card x, in the 640 × 560 canvas units. */
   x: number;
 }
 
-// Repeat instances of one sandbox get `.worktrees/<instance>` on
-// `sandbox/<instance>` (the default branch pattern); the first uses `../web`.
 const instances: Instance[] = [
   { name: 'web', folder: '../web', status: 'editing', statusLabel: 'editing', x: 16 },
   {
@@ -57,12 +54,9 @@ const instances: Instance[] = [
   },
 ];
 
-/** Initially selected instance (the first row, like the real dashboard). */
 const selected = 'web';
 const service = 'postgres';
 
-// Canvas geometry (units of the 640 × 560 viewBox); the HTML nodes use the
-// same numbers through `--x/--y/--w/--h`, so connectors meet the node edges.
 const CARD_W = 184;
 const CARD_TOP = 228;
 const CARD_BOTTOM = 400;
@@ -84,7 +78,6 @@ const serviceLinks = instances.map((i) => {
     d: ex === cx ? `M${cx} ${CARD_BOTTOM} V452` : `M${cx} ${CARD_BOTTOM} C${cx} 436 ${ex} 420 ${ex} 452`,
   };
 });
-// VS Code sits top-right (bottom edge at y 176); its link lands right of centre.
 const vscodeLinks = instances.map((i) => {
   const tx = center(i) + 28;
   return {
@@ -131,7 +124,6 @@ const title = (i: Instance) => `${i.name} · ${i.branch ?? i.folder} — Dev Con
               <path class="hiw-link hiw-link--vscode" data-connector="vscode" data-sandbox={l.sandbox} d={l.d} pathLength="1" />
             ))
           }
-          {/* Ambient "traffic": one short dash travelling along each link. */}
           {
             dashboardLinks.map((l, i) => (
               <path class="hiw-pulse hiw-pulse--dashboard" style={`--p: ${i}`} d={l.d} pathLength="1" />
@@ -253,7 +245,6 @@ const title = (i: Instance) => `${i.name} · ${i.branch ?? i.folder} — Dev Con
     <MiniTui id="hiw-tui" autoplay />
   </div>
 
-  {/* Tablet / mobile: a stacked, CSS-only version of the same picture. */}
   <div class="hiw-flow" aria-hidden="true">
     <div class="flow-you"><UserRound /> you</div>
     <div class="flow-host">
@@ -324,7 +315,6 @@ const title = (i: Instance) => `${i.name} · ${i.branch ?? i.folder} — Dev Con
 </script>
 
 <style>
-  /* A card whose container the dashboard stopped (`s`, `:stop`): red like its STATUS cell. */
   [data-sb-state][data-exited] {
     color: #f08080;
   }

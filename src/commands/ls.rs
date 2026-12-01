@@ -1,3 +1,12 @@
+//! `devsandbox ls`: no docker. `--json` shares the snapshot's `SandboxRow`
+//! (structured services and extends, config hash, issues) so a UI gets the
+//! TUI's data: resolve failures become `?` rows, an empty config emits
+//! `data: []`, and a state that won't load (or a root without a project id)
+//! reads as no identity notes acked, not an error. [`render_json`],
+//! [`none_defined`], [`Line::of_row`] and [`table`] are shared with the
+//! re-run on a machine (`machines::cli::calls`). A sandbox's feature problems
+//! (a missing local feature folder) are warned here, not only at `run`.
+
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -12,12 +21,6 @@ const HEADERS: [&str; 5] = ["NAME", "SOURCE", "FOLDER", "SERVICES", "EXTENDS"];
 pub fn ls(dir: &Path, json: bool) -> Result<()> {
     let config = Config::load(dir)?;
 
-    // JSON path shares the snapshot's `SandboxRow` (structured services/extends,
-    // config_hash, issues) so a UI gets the same data the TUI does. No docker,
-    // like the table path; resolve failures become `?` rows rather than an error,
-    // and an empty config emits `data: []`, not the human "no sandboxes" prose.
-    // The identity notes' acks come from state; a state that won't load (or a
-    // root without a project id) reads as none acked, not an error.
     if json {
         let acked = crate::commands::services::project_id(dir)
             .ok()
@@ -36,8 +39,6 @@ pub fn ls(dir: &Path, json: bool) -> Result<()> {
 
     let mut lines = Vec::with_capacity(sandboxes.len());
     for sandbox in &sandboxes {
-        // Feature problems a build would hit (a missing local feature folder),
-        // surfaced here rather than only at `run`.
         for issue in crate::features::feature_issues(dir, sandbox.properties.features.as_ref()) {
             eprintln!("warning: sandbox `{}`: {issue}", sandbox.name);
         }
@@ -62,18 +63,14 @@ pub fn ls(dir: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `ls --json`'s document for `rows` (one `println` of it), shared with the
-/// re-run on a machine (`machines::cli::calls`).
 pub(crate) fn render_json(rows: &[crate::snapshot::SandboxRow]) -> Result<String> {
     serde_json::to_string_pretty(&Envelope::new(rows)).context("serialize sandboxes")
 }
 
-/// `ls`'s line for a config root without sandboxes.
 pub(crate) fn none_defined(dir: &Path) -> String {
     format!("no sandboxes defined in {}", dir.display())
 }
 
-/// One sandbox of the `ls` table, its cells before colouring (`None`: `-`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Line {
     pub name: String,
@@ -84,9 +81,6 @@ pub(crate) struct Line {
 }
 
 impl Line {
-    /// The line of a snapshot's sandbox row: what the re-run on a
-    /// machine has instead of the config (`source`, the `, `-joined
-    /// services and `extends`, as [`ls`] builds them).
     pub(crate) fn of_row(row: &crate::snapshot::SandboxRow) -> Line {
         let joined = |v: &[String]| (!v.is_empty()).then(|| v.join(", "));
         Line {
@@ -99,10 +93,7 @@ impl Line {
     }
 }
 
-/// The `ls` table, header first, each line ending in `\n`.
 pub(crate) fn table(lines: &[Line]) -> String {
-    // Plain cells (for width math) and colored cells (for display) are kept in
-    // lockstep so column widths derive from the visible text, not the escapes.
     let dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".to_string());
     let plain: Vec<[String; 5]> = lines
         .iter()
@@ -142,7 +133,6 @@ fn color_source(source: &str) -> String {
     }
 }
 
-/// `extends` as a `, `-joined string; `None` when absent or not a string/array.
 fn extends_names(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(s.clone()),
@@ -158,7 +148,6 @@ fn extends_names(value: &Value) -> Option<String> {
     }
 }
 
-/// Widest plain cell per column, header included.
 fn column_widths(headers: &[&str; 5], rows: &[[String; 5]]) -> [usize; 5] {
     let mut widths = headers.map(str::len);
     for row in rows {
@@ -169,9 +158,6 @@ fn column_widths(headers: &[&str; 5], rows: &[[String; 5]]) -> [usize; 5] {
     widths
 }
 
-/// Render one row: pad each colored cell to its column width using the plain
-/// cell's length, join with a two-space gutter, no trailing padding on the last
-/// column. Returns a line ending in `\n`.
 fn format_row(colored: &[String; 5], plain: &[String; 5], widths: &[usize; 5]) -> String {
     let mut out = String::new();
     for i in 0..5 {
@@ -203,9 +189,9 @@ mod tests {
             row(["a", "dockerfile very/long/path", "web", "db", "base"]),
         ];
         let widths = column_widths(&HEADERS, &rows);
-        assert_eq!(widths[0], "alpha".len()); // wider than "NAME"
+        assert_eq!(widths[0], "alpha".len());
         assert_eq!(widths[1], "dockerfile very/long/path".len());
-        assert_eq!(widths[2], "FOLDER".len()); // header wins over "web"/"-"
+        assert_eq!(widths[2], "FOLDER".len());
         assert_eq!(widths[3], "SERVICES".len());
         assert_eq!(widths[4], "EXTENDS".len());
     }
@@ -232,8 +218,6 @@ mod tests {
         ];
         let colored_line = format_row(&colored, &plain, &widths);
         let plain_line = format_row(&plain, &plain, &widths);
-        // Stripping escapes from the colored render yields the plain render:
-        // padding was computed from plain lengths, unaffected by escapes.
         let stripped = strip_ansi(&colored_line);
         assert_eq!(stripped, plain_line);
     }

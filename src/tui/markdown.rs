@@ -21,6 +21,14 @@
 //! line before it ([`RowMeta`]), so a mouse selection copies a wrapped
 //! paragraph back as one line (docs/architecture/dashboard/selection.md, *Regions*); the plain
 //! ones drop that.
+//!
+//! Code has an explicit foreground on a gray tint, so it reads on dark and
+//! light themes alike and still stands out on the selected card's tint.
+//! Tables follow GFM's column count, drop link URLs (a cell is a few
+//! columns), and are separated by whitespace only, so they read like the
+//! rest of the pane at the fewest columns. Too wide, the widest columns
+//! shrink first but none below `MIN_COLUMN` (a cut cell stops being
+//! readable there); failing that the table shows its source lines.
 
 use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
@@ -30,25 +38,17 @@ use super::select::{Join, RowMeta};
 use super::ui::ACCENT;
 use crate::inbox::sanitize;
 
-/// Inline code and code blocks: a gray tint with an explicit foreground, so
-/// it reads on dark and light themes alike (like the selected card's tint,
-/// `ui::CARD_TINT` = 236). Two steps lighter than that tint, so a code span
-/// still stands out on the selected card.
 pub const CODE: Style = Style::new().fg(Color::Indexed(252)).bg(Color::Indexed(238));
 
 const DIM: Style = Style::new().add_modifier(Modifier::DIM);
 const HEADING: Style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
 const LINK: Style = Style::new().add_modifier(Modifier::UNDERLINED);
 
-/// [`render_rows`]' lines alone. The pane needs the metadata too, so only
-/// the tests read these plain variants.
 #[cfg(test)]
 pub fn render(md: &str, width: u16) -> Vec<Line<'static>> {
     lines(render_rows(md, width))
 }
 
-/// `md` rendered as blocks for `width` columns, each row with its
-/// [`RowMeta`]. Empty input renders no lines.
 pub fn render_rows(md: &str, width: u16) -> Vec<(Line<'static>, RowMeta)> {
     Blocks::new(width as usize).run(&sanitize(md))
 }
@@ -58,8 +58,6 @@ pub fn raw(text: &str, width: u16) -> Vec<Line<'static>> {
     lines(raw_rows(text, width))
 }
 
-/// The source text, unrendered: each line word-wrapped, nothing styled (the
-/// pane's `m` raw view). A source line's wrapped rows join back into it.
 pub fn raw_rows(text: &str, width: u16) -> Vec<(Line<'static>, RowMeta)> {
     sanitize(text).lines().flat_map(|l| wrap_rows(&[Span::raw(l.to_string())], width as usize, &[], &[], false)).collect()
 }
@@ -69,14 +67,10 @@ fn lines(rows: Vec<(Line<'static>, RowMeta)>) -> Vec<Line<'static>> {
     rows.into_iter().map(|(l, _)| l).collect()
 }
 
-/// `md` as one line of styled spans, unwrapped: for a single-row context
-/// (a card) whose caller truncates.
 pub fn inline_spans(md: &str) -> Vec<Span<'static>> {
     let text = escape_block_start(&fold(md));
     let mut inl = Inlines::new(false);
     for event in Parser::new(&text) {
-        // One line can still open a block (an HTML one, say): its text is
-        // taken as inline text, the block structure ignored.
         if !inl.event(&event) {
             if let Event::Html(t) = &event {
                 inl.text(t.trim_end_matches('\n'));
@@ -86,17 +80,10 @@ pub fn inline_spans(md: &str) -> Vec<Span<'static>> {
     inl.spans
 }
 
-/// `text` [`sanitize`]d and on one line: each line trimmed, blank ones
-/// dropped, the rest joined by a space. The source an inline context shows
-/// raw, and what [`inline_spans`] parses.
 pub fn fold(text: &str) -> String {
     sanitize(text).lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-/// `line` with block syntax at its start escaped, so a title like `1. fix`
-/// or `- wip` stays literal instead of becoming a list with the marker gone.
-/// One line only (the caller folds newlines), so only its start matters, and
-/// only constructs that one line can open are checked.
 fn escape_block_start(line: &str) -> String {
     let b = line.as_bytes();
     let spaced = |i: usize| b.get(i).is_none_or(|c| *c == b' ');
@@ -130,15 +117,10 @@ fn escape_block_start(line: &str) -> String {
     line.to_string()
 }
 
-/// Inline state shared by both modes: the style stack, the spans so far,
-/// and open links.
 struct Inlines {
     spans: Vec<Span<'static>>,
     styles: Vec<Style>,
-    /// Per open link: its URL and where its text starts in `spans`.
     links: Vec<(String, usize)>,
-    /// Append ` (url)` after a link's text ([`render`]); a one-line context
-    /// has no room for it.
     urls: bool,
 }
 
@@ -156,7 +138,6 @@ impl Inlines {
         self.spans.push(Span::styled(t.to_string(), style));
     }
 
-    /// Handle an inline event; false when it isn't one.
     fn event(&mut self, event: &Event) -> bool {
         match event {
             Event::Text(t) | Event::InlineHtml(t) | Event::InlineMath(t) | Event::FootnoteReference(t) => self.text(t),
@@ -178,13 +159,11 @@ impl Inlines {
                 self.styles.pop();
                 if let Some((url, start)) = self.links.pop() {
                     let text: String = self.spans[start..].iter().map(|s| s.content.as_ref()).collect();
-                    // An autolink's text is its URL: once is enough.
                     if self.urls && !url.is_empty() && text != url {
                         self.spans.push(Span::styled(format!(" ({url})"), DIM));
                     }
                 }
             }
-            // An image is its alt text, which arrives as `Text` in between.
             Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => {}
             _ => return false,
         }
@@ -192,31 +171,20 @@ impl Inlines {
     }
 }
 
-/// A block container the current line sits in: each adds to the prefix.
 enum Container {
     Quote,
-    /// A list item: its marker (`• `, `3. `) leads its first row, spaces of
-    /// the same width every later one. `fresh` until that first row is out.
     Item { marker: String, fresh: bool },
 }
 
-/// [`render`]: walks the events, emitting each finished block's wrapped
-/// rows into `out`.
 struct Blocks {
     width: usize,
     out: Vec<(Line<'static>, RowMeta)>,
     inl: Inlines,
     containers: Vec<Container>,
-    /// Per open list: the next number (ordered) or `None` (bullets).
     lists: Vec<Option<u64>>,
-    /// The text of the code or HTML block being read.
     code: Option<String>,
     html: Option<String>,
-    /// The table being read: its cells are collected, then laid out at its
-    /// end ([`Blocks::table_block`]).
     table: Option<Table>,
-    /// A blank row is owed before the next block (blocks are separated, a
-    /// tight list's items are not).
     gap: bool,
 }
 
@@ -236,7 +204,6 @@ impl Blocks {
     }
 
     fn run(mut self, md: &str) -> Vec<(Line<'static>, RowMeta)> {
-        // Offsets: a table too wide to lay out falls back to its source.
         let parser = Parser::new_ext(md, Options::ENABLE_TABLES).into_offset_iter();
         for (event, range) in parser {
             if let Some(table) = &mut self.table {
@@ -248,8 +215,6 @@ impl Blocks {
                         self.inl.urls = true;
                         self.table_block(table);
                     }
-                    // Cell text: inline events only; row/cell starts carry
-                    // nothing.
                     event => {
                         self.inl.event(&event);
                     }
@@ -285,7 +250,6 @@ impl Blocks {
                 }
                 Event::Start(Tag::BlockQuote(_)) => {
                     self.flush();
-                    // Owed before the quote, so the blank row has no `│`.
                     self.pay_gap();
                     self.containers.push(Container::Quote);
                 }
@@ -316,7 +280,6 @@ impl Blocks {
                 }
                 Event::Start(Tag::Table(aligns)) => {
                     self.flush();
-                    // A cell is a few columns: a link's URL would blow it up.
                     self.inl.urls = false;
                     self.table = Some(Table { aligns, rows: Vec::new(), row: Vec::new(), source: md[range].to_string() });
                 }
@@ -344,7 +307,6 @@ impl Blocks {
                 }
                 Event::End(TagEnd::Item) => {
                     self.flush();
-                    // An empty item still shows its marker.
                     if matches!(self.containers.last(), Some(Container::Item { fresh: true, .. })) {
                         self.emit(&[], false, None);
                     }
@@ -357,7 +319,6 @@ impl Blocks {
                     self.emit(&[Span::styled("─".repeat(avail), DIM)], true, None);
                     self.gap = true;
                 }
-                // Not enabled (math, footnotes, …), or nothing to show.
                 _ => {}
             }
         }
@@ -365,7 +326,6 @@ impl Blocks {
         self.out
     }
 
-    /// Emit the inline text gathered so far as one wrapped logical line.
     fn flush(&mut self) {
         if !self.inl.spans.is_empty() {
             let spans = std::mem::take(&mut self.inl.spans);
@@ -378,14 +338,9 @@ impl Blocks {
         self.gap = true;
     }
 
-    /// A finished table: aligned columns when [`layout_columns`] finds room
-    /// under the current prefix, else its source lines, which wrap but stay
-    /// readable.
     fn table_block(&mut self, table: Table) {
         let Table { aligns, rows, source, .. } = table;
         let avail = self.width.saturating_sub(width_of(&self.prefix(false)));
-        // The header and its delimiter row fix the column count: a short row
-        // is padded with empty cells, extra cells are dropped (GFM).
         let n = aligns.len();
         let rows: Vec<Vec<Vec<Span<'static>>>> = rows
             .into_iter()
@@ -426,8 +381,6 @@ impl Blocks {
                     line.push(Span::raw(" ".repeat(right)));
                 }
             }
-            // Fits by construction: one row each (so never a continuation
-            // a copy would join), trailing padding trimmed.
             self.emit(&line, false, None);
             if i == 0 {
                 self.emit(&[Span::styled("─".repeat(total), DIM)], false, None);
@@ -436,8 +389,6 @@ impl Blocks {
         self.gap = true;
     }
 
-    /// Raw HTML and tables too wide to lay out: their source lines, wrapped
-    /// (and so joined back into them by a copy, like a paragraph).
     fn source_lines(&mut self, text: &str) {
         for l in text.trim_end_matches('\n').split('\n') {
             self.emit(&[Span::raw(l.trim_end().to_string())], false, None);
@@ -445,8 +396,6 @@ impl Blocks {
         self.gap = true;
     }
 
-    /// The prefix for a row: `│ ` per quote, an item's marker on its first
-    /// row (`first`), spaces of the marker's width after that.
     fn prefix(&self, first: bool) -> Vec<Span<'static>> {
         self.containers
             .iter()
@@ -458,7 +407,6 @@ impl Blocks {
             .collect()
     }
 
-    /// The owed blank row, if any: only the quote bars of the prefix.
     fn pay_gap(&mut self) {
         if self.gap && !self.out.is_empty() {
             let bars: String = self.prefix(false).iter().map(|s| s.content.as_ref()).collect();
@@ -469,9 +417,6 @@ impl Blocks {
         self.gap = false;
     }
 
-    /// Wrap `content` under the current prefixes into `out`; `fill` pads each
-    /// row to the width (a code block reads as one tinted box), recorded in
-    /// [`RowMeta::fill`] as not being text.
     fn emit(&mut self, content: &[Span<'static>], hard: bool, fill: Option<Style>) {
         self.pay_gap();
         let rows = wrap_rows(content, self.width, &self.prefix(true), &self.prefix(false), hard);
@@ -493,31 +438,17 @@ impl Blocks {
     }
 }
 
-/// A table being read: per column its alignment, the finished rows (the
-/// header first), each a list of cells, each cell its inline spans.
 struct Table {
     aligns: Vec<Alignment>,
     rows: Vec<Vec<Vec<Span<'static>>>>,
     row: Vec<Vec<Span<'static>>>,
-    /// Its markdown, for the fallback.
     source: String,
 }
 
-/// Between two columns: whitespace only, no borders, so a table reads like
-/// the rest of the pane and costs the fewest columns.
 const TABLE_GAP: &str = "  ";
 
-/// The narrowest a column is shrunk to (unless its content is narrower):
-/// below this a truncated cell stops being readable, and the source is the
-/// better view.
 const MIN_COLUMN: usize = 8;
 
-/// Column widths for a table whose columns want `natural` display widths,
-/// separated by [`TABLE_GAP`], in `available` columns. As is when that fits;
-/// otherwise the widest columns are shrunk first (a common cap, so short
-/// columns stay whole) but none below [`MIN_COLUMN`], their cells then
-/// truncated with `…`. `None` when even that doesn't fit: the caller shows
-/// the source.
 pub fn layout_columns(natural: &[usize], available: usize) -> Option<Vec<usize>> {
     let gaps = TABLE_GAP.len() * natural.len().saturating_sub(1);
     let room = available.checked_sub(gaps)?;
@@ -530,8 +461,6 @@ pub fn layout_columns(natural: &[usize], available: usize) -> Option<Vec<usize>>
     if sum(MIN_COLUMN) > room {
         return None;
     }
-    // The largest cap that fits (`sum` grows with the cap), then the columns
-    // it cut get the leftover, a column each, left to right.
     let (mut lo, mut hi) = (MIN_COLUMN, widest);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
@@ -552,8 +481,6 @@ pub fn layout_columns(natural: &[usize], available: usize) -> Option<Vec<usize>>
     Some(widths)
 }
 
-/// `cell` cut to `width` display columns, its last one a `…` (styled like
-/// the text it cut, so a code span keeps its tint) when it didn't fit.
 fn fit_cell(cell: &[Span<'static>], width: usize) -> Vec<Span<'static>> {
     if width_of(cell) <= width {
         return cell.to_vec();
@@ -590,8 +517,6 @@ fn push_char(spans: &mut Vec<Span<'static>>, c: char, style: Style) {
     }
 }
 
-/// Drop trailing spaces from a row's content (not its prefix: `content`
-/// holds only what came after it).
 fn trim_end(content: &mut Vec<Span<'static>>) {
     while let Some(last) = content.last_mut() {
         let trimmed = last.content.trim_end_matches(' ').len();
@@ -609,16 +534,6 @@ pub fn wrap(content: &[Span<'static>], width: usize, first: &[Span<'static>], co
     lines(wrap_rows(content, width, first, cont, hard))
 }
 
-/// Wrap one logical line of styled `content` into rows of at most `width`
-/// display columns, `first` leading the first row and `cont` every later
-/// one. Word wrap breaks at spaces (dropped at the break) and splits a word
-/// wider than the row; `hard` (code) breaks at the width, keeping every
-/// space. Always at least one row, so an empty line still takes its row.
-///
-/// Each row comes with its [`RowMeta`]: the first starts a line, a row
-/// after a word-wrap break continues it with the space the break dropped
-/// ([`Join::Space`]), one after a split word or a `hard` break with nothing
-/// ([`Join::Tight`]); a continuation's `prefix` is `cont`'s width.
 pub fn wrap_rows(
     content: &[Span<'static>],
     width: usize,
@@ -641,7 +556,7 @@ pub fn wrap_rows(
         if space && !hard {
             let w = run.len();
             if rows.empty() && wrapped {
-                continue; // a row never starts with the spaces it broke at
+                continue;
             }
             if rows.used + w <= width {
                 run.iter().for_each(|(c, s)| rows.push(*c, *s, 1));
@@ -652,8 +567,6 @@ pub fn wrap_rows(
             continue;
         }
         let w: usize = run.iter().map(|(c, _)| char_width(*c)).sum();
-        // Runs alternate, so the row ends in the spaces before this word:
-        // the break is at them.
         if !hard && !rows.empty() && rows.used + w > width {
             rows.newline(Join::Space);
             wrapped = true;
@@ -671,14 +584,11 @@ pub fn wrap_rows(
     rows.out
 }
 
-/// [`wrap`]'s output so far and the row being filled.
 struct Rows<'a> {
     out: Vec<(Line<'static>, RowMeta)>,
-    /// The row: its prefix spans, then content from index `at`.
     row: Vec<Span<'static>>,
     at: usize,
     used: usize,
-    /// The row's own metadata, given by the break that started it.
     meta: RowMeta,
     cont: &'a [Span<'static>],
     hard: bool,
@@ -698,7 +608,6 @@ impl Rows<'_> {
         self.used += width;
     }
 
-    /// End the row; `join` is how the next one continues it.
     fn newline(&mut self, join: Join) {
         let mut content = self.row.split_off(self.at);
         if !self.hard {
@@ -729,7 +638,6 @@ mod tests {
         texts(&render(md, width))
     }
 
-    /// The style of the first span containing `needle`.
     fn style_of(lines: &[Line], needle: &str) -> Style {
         lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains(needle)).unwrap().style
     }
@@ -744,8 +652,7 @@ mod tests {
     #[test]
     fn paragraphs_wrap_at_spaces_and_are_separated() {
         assert_eq!(full("one two three four\n\nnext", 9), ["one two", "three", "four", "", "next"]);
-        // Soft breaks join; a hard break (two spaces) doesn't.
-        assert_eq!(full("a\nb  \nc", 20), ["a b", "c"]);
+        assert_eq!(full("a\nb  \nc", 20), ["a b", "c"], "soft breaks join; a hard break (two spaces) doesn't");
     }
 
     #[test]
@@ -756,7 +663,6 @@ mod tests {
 
     #[test]
     fn wide_glyphs_count_two_columns() {
-        // 世界 is 4 columns: two fit in 5, the third goes to the next row.
         assert_eq!(full("世界世", 5), ["世界", "世"]);
         assert_eq!(full("a 世界", 5), ["a", "世界"]);
         for l in render("世界世界世界 世界", 5) {
@@ -787,13 +693,13 @@ mod tests {
         for l in &lines[..5] {
             assert!(l.spans.iter().all(|s| s.style == CODE), "{l:?}");
         }
-        // No highlighting, no markdown inside.
-        assert_eq!(full("    *x*", 10), ["*x*       "]);
+        assert_eq!(full("    *x*", 10), ["*x*       "], "no highlighting, no markdown inside");
     }
 
     #[test]
     fn bullet_lists_hang_their_wrapped_rows() {
         assert_eq!(full("- one two three\n- four", 9), ["• one two", "  three", "• four"]);
+        assert_eq!(full("- a\n-\n- b", 9), ["• a", "• ", "• b"], "an empty item still shows its marker");
     }
 
     #[test]
@@ -811,7 +717,6 @@ mod tests {
     #[test]
     fn an_item_with_paragraphs_keeps_them_under_its_marker() {
         assert_eq!(full("- first\n\n  second\n- next", 20), ["• first", "", "  second", "", "• next"]);
-        // A code block in an item sits in the hanging indent.
         let lines = full("- run:\n\n  ```\n  make\n  ```", 10);
         assert_eq!(lines, ["• run:", "", "  make    "]);
     }
@@ -821,8 +726,7 @@ mod tests {
         let lines = render("> one two three\n>\n> four", 9);
         assert_eq!(texts(&lines), ["│ one two", "│ three", "│", "│ four"]);
         assert_eq!(lines[1].spans[0].style, DIM);
-        // The gap before a quote has no bar.
-        assert_eq!(full("a\n\n> b", 9), ["a", "", "│ b"]);
+        assert_eq!(full("a\n\n> b", 9), ["a", "", "│ b"], "the gap before a quote has no bar");
         assert_eq!(full("> - a b c", 7), ["│ • a b", "│   c"]);
     }
 
@@ -851,15 +755,11 @@ mod tests {
 
     #[test]
     fn layout_columns_fits_shrinks_or_gives_up() {
-        // Fits: as is (3 + 2 + 5 + 2 + 4 = 16).
-        assert_eq!(layout_columns(&[3, 5, 4], 16), Some(vec![3, 5, 4]));
-        // The widest shrinks first; short columns stay whole.
-        assert_eq!(layout_columns(&[3, 30, 4], 30), Some(vec![3, 19, 4]));
-        // Two wide ones share a cap; the leftover goes left to right.
-        assert_eq!(layout_columns(&[20, 20, 3], 30), Some(vec![12, 11, 3]));
+        assert_eq!(layout_columns(&[3, 5, 4], 16), Some(vec![3, 5, 4]), "fits as is with its gaps");
+        assert_eq!(layout_columns(&[3, 30, 4], 30), Some(vec![3, 19, 4]), "the widest shrinks first");
+        assert_eq!(layout_columns(&[20, 20, 3], 30), Some(vec![12, 11, 3]), "a shared cap, the leftover left to right");
         assert_eq!(layout_columns(&[20, 20], 22), Some(vec![10, 10]));
-        // Never below the minimum (narrower content stays narrower).
-        assert_eq!(layout_columns(&[20, 20], 18), Some(vec![8, 8]));
+        assert_eq!(layout_columns(&[20, 20], 18), Some(vec![8, 8]), "never below the minimum");
         assert_eq!(layout_columns(&[20, 20], 17), None);
         assert_eq!(layout_columns(&[2, 2, 2], 3), None, "not even the gaps");
         assert_eq!(layout_columns(&[5], 5), Some(vec![5]));
@@ -881,11 +781,10 @@ mod tests {
     #[test]
     fn a_table_too_wide_shrinks_then_falls_back_to_its_source() {
         let md = "| key | description |\n|---|---|\n| a | a long description here |";
-        // 3 + 2 + 24 = 29 fits; at 20 the description is cut to 15.
         assert_eq!(full(md, 29)[2], "a    a long description here");
         assert_eq!(full(md, 20), ["key  description", "────────────────────", "a    a long descrip…"]);
-        // 3 + 2 + 8 needs 13.
-        assert_eq!(full(md, 12), ["| key |", "description", "|", "|---|---|", "| a | a long", "description", "here |"]);
+        let below_min_column = 12;
+        assert_eq!(full(md, below_min_column), ["| key |", "description", "|", "|---|---|", "| a | a long", "description", "here |"]);
     }
 
     #[test]
@@ -894,10 +793,9 @@ mod tests {
         assert_eq!(texts(&lines)[2], "make  docs now");
         assert_eq!(style_of(&lines, "make"), CODE);
         assert_eq!(style_of(&lines, "docs"), LINK);
-        // A truncated code cell keeps its tint up to the `…`.
         let lines = render("| a | b |\n|---|---|\n| x | `0123456789abcdef` |", 13);
         assert_eq!(texts(&lines)[2], "x  012345678…");
-        assert_eq!(style_of(&lines, "012345678…"), CODE);
+        assert_eq!(style_of(&lines, "012345678…"), CODE, "a cut code cell keeps its tint up to the `…`");
     }
 
     #[test]
@@ -927,12 +825,12 @@ mod tests {
         let line = Line::from(spans.clone());
         assert_eq!(text(&line), "fix parse for all inputs");
         assert_eq!(style_of(&[line], "parse"), CODE);
-        // Block syntax at the start stays literal.
         for title in ["1. fix", "- wip", "# 42", "> quoted", "* star", "---", "```x", "[a]: b"] {
-            assert_eq!(text(&Line::from(inline_spans(title))), title, "{title}");
+            assert_eq!(text(&Line::from(inline_spans(title))), title, "block syntax at the start stays literal: {title}");
         }
         assert_eq!(text(&Line::from(inline_spans("*wip* x"))), "wip x");
         assert_eq!(text(&Line::from(inline_spans("#7001 docs"))), "#7001 docs");
+        assert_eq!(text(&Line::from(inline_spans("<div>x</div>"))), "<div>x</div>", "an HTML block is inline text");
         assert_eq!(texts(&wrap(&inline_spans("a b\nc"), 3, &[], &[], false)), ["a b", "c"]);
     }
 
@@ -946,12 +844,10 @@ mod tests {
     #[test]
     fn control_characters_never_reach_a_span() {
         let lines = render("a\x1b[31mb\u{9b}c\t`d\x07`", 40);
-        // The tab goes to the next stop: column 8, once ESC and CSI are gone.
-        assert_eq!(texts(&lines), ["a[31mbc d"]);
+        assert_eq!(texts(&lines), ["a[31mbc d"], "the tab goes to column 8 once ESC and CSI are gone");
         assert_eq!(text(&Line::from(inline_spans("x\x1b]0;t\x07"))), "x]0;t");
     }
 
-    /// `(text, join, prefix, fill)` per row of [`render_rows`].
     fn metas(md: &str, width: u16) -> Vec<(String, Join, u16, u16)> {
         render_rows(md, width).iter().map(|(l, m)| (text(l), m.join, m.prefix, m.fill)).collect()
     }
@@ -960,20 +856,14 @@ mod tests {
     fn rows_say_how_they_continue_their_line() {
         use Join::*;
         let s = |t: &str, j, p, f| (t.to_string(), j, p, f);
-        // A word-wrap break joins with a space, a split word without; the
-        // hanging indent and quote bar are the continuation's prefix.
         assert_eq!(metas("- one two three", 9), [s("• one two", Newline, 2, 0), s("  three", Space, 2, 0)]);
         assert_eq!(metas("> abcdefghij", 6), [s("│ abcd", Newline, 2, 0), s("│ efgh", Tight, 2, 0), s("│ ij", Tight, 2, 0)]);
-        // Code rows break tight; the tint padding is fill, not text.
         assert_eq!(metas("```\nab cd ef\n```", 4), [s("ab c", Newline, 0, 0), s("d ef", Tight, 0, 0)]);
         assert_eq!(metas("```\nab\n```", 4), [s("ab  ", Newline, 0, 2)]);
-        // Gaps and laid-out table rows stand alone.
         let table = metas("a\n\n| k | v |\n|---|---|\n| 1 | 2 |", 20);
         assert!(table.iter().all(|r| r.1 == Newline), "{table:?}");
-        // A table too wide falls back to its source, whose lines rejoin.
         let fallback = metas("| key | description |\n|---|---|\n| a | a long description here |", 12);
         assert_eq!(fallback[1], s("description", Space, 0, 0));
-        // Raw and plain wraps carry the same metadata.
         let raw: Vec<Join> = raw_rows("aa bb cc\ndd", 5).iter().map(|(_, m)| m.join).collect();
         assert_eq!(raw, [Newline, Space, Newline]);
     }
@@ -984,8 +874,6 @@ mod tests {
         let cont = [Span::raw("  ")];
         let lines = wrap(&[Span::raw("aa bb cc")], 6, &first, &cont, false);
         assert_eq!(texts(&lines), ["> aa", "  bb", "  cc"]);
-        // Leading spaces of the first row are content (indentation); hard
-        // mode keeps every space.
         assert_eq!(texts(&wrap(&[Span::raw("  x")], 6, &[], &[], false)), ["  x"]);
         assert_eq!(texts(&wrap(&[Span::raw("ab  cd")], 3, &[], &[], true)), ["ab ", " cd"]);
         assert_eq!(texts(&wrap(&[], 6, &first, &cont, false)), ["> "]);

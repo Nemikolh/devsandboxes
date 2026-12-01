@@ -1,10 +1,15 @@
 //! A tree whose collapsed nodes show a short preview of their children,
 //! opened in place to read the rest.
+//!
+//! The cursor indexes the navigable nodes: roots and the children of open
+//! nodes, in display order; a collapsed node's preview lines aren't
+//! navigable. Opening or closing only changes nodes after the cursor's, so
+//! the index keeps pointing at the same node. A `brief` node is shown as its
+//! head alone where nothing can be expanded (`plain_lines`).
 
 use super::Key;
 use super::style::{Role, Style};
 
-/// Children a collapsed node previews before `… N more`.
 pub const PREVIEW: usize = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,8 +19,6 @@ pub struct Node {
     pub hint: Option<String>,
     pub children: Vec<Node>,
     pub open: bool,
-    /// Where nothing can be expanded, shown as its head alone: its hint
-    /// says enough, its children would drown the rest.
     pub brief: bool,
 }
 
@@ -54,10 +57,6 @@ impl Node {
     }
 }
 
-/// The cursor indexes the navigable nodes: roots and the children of open
-/// nodes, in display order. A collapsed node's preview lines aren't
-/// navigable. Opening or closing only changes nodes after the cursor's,
-/// so the index keeps pointing at the same node.
 #[derive(Clone, Debug)]
 pub struct Fold {
     roots: Vec<Node>,
@@ -135,8 +134,6 @@ impl Fold {
         }
     }
 
-    /// The widget's lines, each behind a two-column cursor gutter, and the
-    /// line the cursor is on (`0` when `cursor` is off).
     pub fn lines(&self, style: Style, cursor: bool) -> (Vec<String>, usize) {
         let mut out =
             Render { style, cursor: cursor.then_some(self.cursor), gutter: true, expand: false, seen: 0, at: 0, lines: Vec::new() };
@@ -144,16 +141,12 @@ impl Fold {
         (out.lines, out.at)
     }
 
-    /// Every node open but brief ones, no cursor or gutter: where nothing
-    /// can be expanded (the plain fallback, `--yes`), a fold would hide
-    /// lines.
     pub fn plain_lines(&self, style: Style) -> Vec<String> {
         let mut out = Render { style, cursor: None, gutter: false, expand: true, seen: 0, at: 0, lines: Vec::new() };
         out.walk(&self.roots, 0);
         out.lines
     }
 
-    /// One collapsed line per root: what scrollback keeps once answered.
     pub fn summary_lines(&self, style: Style) -> Vec<String> {
         self.roots.iter().map(|root| head(root, false, style)).collect()
     }
@@ -202,7 +195,6 @@ impl Render {
     }
 }
 
-/// `▸ label (hint)` for a parent (`▾` open), `label (hint)` for a leaf.
 fn head(node: &Node, open: bool, style: Style) -> String {
     let glyph = match (node.children.is_empty(), open) {
         (true, _) => "",
@@ -307,6 +299,15 @@ mod tests {
         fold.key(Key::Right);
         assert_eq!(fold.plain_lines(Style::plain())[..3], ["credential gh", "▾ scope repo (3 routes)", "  GET /a"]);
         assert_eq!(fold.summary_lines(Style::plain()), ["credential gh", "▸ scope repo (3 routes)", "▸ never"]);
+    }
+
+    #[test]
+    fn plain_lines_expand_everything_but_brief_nodes() {
+        let fold = Fold::new(vec![
+            Node::new("scope").children([Node::new("GET /a")]),
+            Node::new("never").hint("1 route").brief().children([Node::new("DELETE /repo")]),
+        ]);
+        assert_eq!(fold.plain_lines(Style::plain()), ["▾ scope", "  GET /a", "▸ never (1 route)"]);
     }
 
     #[test]

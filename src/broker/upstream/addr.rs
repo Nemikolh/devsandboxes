@@ -7,10 +7,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use super::UpstreamError;
 
-/// Whether `ip` is a public unicast address: none of loopback, private,
-/// link-local, CGNAT, documentation, benchmarking or reserved ranges, and
-/// for IPv6 none of ULA, site-local or an embedded IPv4 (mapped, NAT64,
-/// 6to4) that fails the IPv4 check.
 pub fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => public_v4(v4),
@@ -18,9 +14,6 @@ pub fn public(ip: IpAddr) -> bool {
     }
 }
 
-/// What may be dialed: public addresses, or with `private` (an upstream an
-/// approved claim marks private, e.g. a self-hosted Sentry on the LAN) any
-/// unicast address. Unspecified, multicast and broadcast never are.
 pub fn allowed(ip: IpAddr, private: bool) -> bool {
     if private {
         unicast(ip)
@@ -29,8 +22,6 @@ pub fn allowed(ip: IpAddr, private: bool) -> bool {
     }
 }
 
-/// `addrs` (a resolution, in its order) cut to what `allowed` lets through;
-/// none left is a refusal naming the first address dropped.
 pub fn checked(addrs: Vec<SocketAddr>, private: bool) -> Result<Vec<SocketAddr>, UpstreamError> {
     let first = addrs.first().copied().ok_or(UpstreamError::Unresolved)?;
     let ok: Vec<SocketAddr> = addrs.into_iter().filter(|a| allowed(a.ip(), private)).collect();
@@ -70,7 +61,6 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         ([198, 18, 0, 0], 15),
         ([198, 51, 100, 0], 24),
         ([203, 0, 113, 0], 24),
-        // Multicast, then reserved (broadcast included).
         ([224, 0, 0, 0], 4),
         ([240, 0, 0, 0], 4),
     ];
@@ -82,9 +72,6 @@ fn in_v6(ip: Ipv6Addr, net: [u16; 8], len: u32) -> bool {
     u128::from(ip) & mask == u128::from(Ipv6Addr::from(net)) & mask
 }
 
-/// The IPv4 address an IPv6 one carries where traffic to it ends up at that
-/// IPv4 address: mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`), 6to4
-/// (`2002::/16`).
 fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let o = ip.octets();
     if let Some(v4) = ip.to_ipv4_mapped() {
@@ -103,7 +90,6 @@ fn public_v6(ip: Ipv6Addr) -> bool {
         return public_v4(v4);
     }
     const REFUSED: &[([u16; 8], u32)] = &[
-        // Unspecified, loopback and the deprecated IPv4-compatible range.
         ([0, 0, 0, 0, 0, 0, 0, 0], 96),
         ([0x100, 0, 0, 0, 0, 0, 0, 0], 64),
         ([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0], 32),

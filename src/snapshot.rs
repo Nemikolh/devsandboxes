@@ -2,6 +2,13 @@
 //! [`Snapshot`] that the dashboard and any machine-readable consumer share
 //! verbatim. Plain blocking I/O (the daemon's poll, `ps`); parsing lives in
 //! free functions to stay unit-testable without docker.
+//!
+//! [`Depth`] orders how much of the runtime a collection asks: `Disk` (state
+//! and config only), `Listing` (the listing and version, tens of ms), `Full`
+//! (stats, which samples twice and dominates, ~1.5s on docker). The daemon
+//! walks all three for a newly watched root so the tree renders at once. One
+//! [`RuntimeView`] per poll tick serves every watched root, and the runtime's
+//! version is asked once per process, as a call per tick would be waste.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -19,26 +26,23 @@ use crate::config::{
 use crate::runtime::{backend, ContainerRow, NAME_PREFIX};
 use crate::state::{Instance, PhaseView, State};
 
-/// Container liveness, joined from `docker ps` against the state's instance list.
-/// Serializes as an internally-tagged object so JSON consumers switch on
-/// `state` and read the runtime text from `text` (absent for `missing`).
-/// Deserializes too: the dashboard reads it back from `instances.snapshot`.
+/// Container liveness. Internally tagged: JSON consumers switch on `state`
+/// and read the runtime's raw `Status` text from `text` (absent for `missing`
+/// and `unknown`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "text", rename_all = "lowercase")]
 pub enum ContainerStatus {
-    /// Container exists and is up. Carries docker's raw `Status` text (e.g.
-    /// "Up 3 minutes").
+    /// Up; carries the runtime's raw `Status` text (e.g. "Up 3 minutes").
     Running(String),
-    /// Container exists but is stopped. Carries the raw `Status` text.
+    /// Stopped; carries the raw `Status` text.
     Exited(String),
-    /// No container by that name in `docker ps --all`.
+    /// No container by that name in the runtime's listing.
     Missing,
-    /// The runtime wasn't asked yet ([`Depth::Disk`]); never in CLI output.
+    /// The runtime wasn't asked ([`Depth::Disk`]); never in CLI output.
     Unknown,
 }
 
 impl ContainerStatus {
-    /// Short label for the STATUS column.
     pub fn label(&self) -> &str {
         match self {
             ContainerStatus::Running(_) => "running",
@@ -49,12 +53,9 @@ impl ContainerStatus {
     }
 }
 
-/// Where an instance's materialization stands (docs/architecture/instances/lifecycle.md),
-/// `Instance::phase_view` as data. Internally tagged on `state`, with
-/// `step` in both variants so a consumer reads it the same way:
-/// `{"state":"in-flight","step":"building"}`,
-/// `{"state":"failed","step":"postCreateCommand","error":"…"}`. `step`
-/// is `preparing`, `building`, `creating` or a lifecycle step's name.
+/// Where an instance's materialization stands, `Instance::phase_view` as
+/// data. `step` is in both variants: `preparing`, `building`, `creating` or a
+/// lifecycle step's name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub enum PhaseRow {
@@ -65,7 +66,6 @@ pub enum PhaseRow {
 }
 
 impl PhaseRow {
-    /// Short label for a STATUS column: the step in flight, else `failed`.
     pub fn label(&self) -> &str {
         match self {
             PhaseRow::InFlight { step } => step,
@@ -101,65 +101,50 @@ pub struct InstanceRow {
     pub remote_env_len: usize,
     pub base_folder: String,
     pub drift: bool,
-    /// Persistent id (`state::Instance::instance_id`), what `dispatcher`
-    /// refers to.
+    /// Persistent id, what `dispatcher` refers to.
     pub instance_id: String,
-    /// `instance_id` of the dispatcher that created this instance
-    /// (docs/architecture/automations/dispatchers.md), `None` for user-created ones. May name an
-    /// instance that no longer exists (an orphaned child).
+    /// `instance_id` of the dispatcher that created this instance; may name
+    /// an instance that no longer exists (an orphaned child).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatcher: Option<String>,
-    /// Marked done (`state::Instance::done`): shown dimmed until removed.
+    /// Marked done: shown dimmed until removed.
     pub done: bool,
-    /// Its profile (`state::Instance::profile`,
-    /// docs/architecture/instances/profiles.md); `None` when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    /// `profile` is one its sandbox no longer allows (the config changed
-    /// since): flagged, never moved ([`profile_disallowed`]). `false` when
-    /// the sandbox doesn't resolve: unknown isn't disallowed.
+    /// `profile` is one its sandbox no longer allows: flagged, never moved.
+    /// `false` when the sandbox doesn't resolve: unknown isn't disallowed.
     #[serde(default)]
     pub profile_disallowed: bool,
-    /// Whether Chromium's sandbox works for its exec user
-    /// (`commands::run::tool_env::label` of `state::Instance::browser_sandbox`):
-    /// `on`, `on (through …)` or `off (<why>)`; `None` when unknown (no
-    /// helper, or not checked yet).
+    /// Whether Chromium's sandbox works for its exec user: `on`,
+    /// `on (through …)` or `off (<why>)`; `None` when unknown.
     #[serde(default)]
     pub browser_sandbox: Option<String>,
-    /// The GitHub fence's recorded repos (`state::Instance::github_repos`).
     #[serde(default)]
     pub github_repos: Vec<String>,
-    /// What its last `run`/`rebuild`/`start` printed worth keeping
-    /// (`state::Instance::build_notes`).
     #[serde(default)]
     pub build_notes: Vec<String>,
-    /// The names of its endpoints (`state::Instance::endpoints`), sorted.
+    /// Endpoint names, sorted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<String>,
     /// Still being materialized, or failed; absent once ready. Takes over
     /// the STATUS column from `status` while set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<PhaseRow>,
-    /// The config root it was made from (`state::Instance::config_dir`);
-    /// `None` for instances older than that record. A machine's rows are
-    /// de-duplicated by it (docs/architecture/daemon/machines.md, *Federated snapshots*).
+    /// The config root it was made from; `None` for instances older than
+    /// that record. A machine's rows are de-duplicated by it.
     #[serde(default)]
     pub root: Option<String>,
-    /// The name the membership log signs `root` under (the authority's
-    /// binding, or a member's exact copy: `serve::fleet::mesh::root_id`,
-    /// docs/architecture/daemon/decisions.md#signed-configs);
-    /// set by the row's own host (`serve::api::InstancesList::of`), `None`
-    /// for an unsigned root.
+    /// The name the membership log signs `root` under, set by the row's own
+    /// host; `None` for an unsigned root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_root: Option<String>,
-    /// The machine it's on: set only in a federated snapshot
-    /// (`instances.watch {machines: true}`), absent for this host's rows.
+    /// The machine it's on: set only in a federated snapshot, absent for this
+    /// host's rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
 }
 
 impl InstanceRow {
-    /// STATUS column text: the phase while set, else the container's.
     pub fn status_label(&self) -> &str {
         match &self.phase {
             Some(phase) => phase.label(),
@@ -168,48 +153,38 @@ impl InstanceRow {
     }
 }
 
-/// One sandbox row from `devsandboxes.toml`, everything the Instances tree needs to
-/// render a sandbox node. Every configured sandbox gets one, even with zero
-/// instances; a sandbox that fails to resolve still gets a row with source `?`.
+/// One sandbox row from `devsandboxes.toml`. Every configured sandbox gets
+/// one, even with zero instances; one that fails to resolve gets a row with
+/// source `?`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SandboxRow {
     pub name: String,
-    /// Like `ResolvedSandbox::source`: `image X` / `dockerfile Y`, or `?` when
-    /// the sandbox failed to resolve.
+    /// `image X` / `dockerfile Y`, or `?` when the sandbox failed to resolve.
     pub source: String,
     pub folder: Option<String>,
     pub services: Vec<String>,
-    /// `extends` template chain from the raw table (`-` list empty when none).
+    /// The `extends` template chain from the raw table.
     pub extends: Vec<String>,
     /// Short config hash of the resolved table, empty when unresolved.
     pub config_hash: String,
-    /// Short hash of the build dockerfile's contents, empty when the sandbox is
-    /// image-based, has no dockerfile, or failed to resolve. Drift-only; carried
-    /// here so the instance join computes it once per sandbox, not per instance.
+    /// Short hash of the build dockerfile's contents, empty when image-based,
+    /// without a dockerfile, or unresolved. Drift-only; carried here so the
+    /// instance join computes it once per sandbox, not per instance.
     pub build_hash: String,
-    /// Config-validation problems for this sandbox (folder / mount resolution),
-    /// shown in the Detail panel. Empty when the sandbox validates or failed to
-    /// resolve at all (the resolve error is reported separately).
+    /// Config-validation problems (folder / mount resolution).
     pub issues: Vec<String>,
-    /// The identity findings applying to this sandbox
-    /// (`config_identity::identity_findings`): what breaks under
-    /// `identity = "host"` because it uses `/root`. Shown in Detail; the
-    /// un-acked ones count in the dashboard's header.
+    /// The identity findings applying to this sandbox; an older snapshot
+    /// without the field reads as none.
     #[serde(default)]
     pub identity: Vec<IdentityNote>,
-    /// Whether the sandbox has a `dispatcher` table (the TUI's TYPE column).
+    /// Whether the sandbox has a `dispatcher` table.
     pub dispatcher: bool,
-    /// The resolved `worktree-branch`, for `run --branch` completion; `None`
-    /// when unset or the sandbox failed to resolve.
+    /// The resolved `worktree-branch`; `None` when unset or unresolved.
     pub worktree_branch: Option<String>,
-    /// The profiles its instances may be in (`Config::allowed_profiles`), in
-    /// preference order: what the instance join flags a profile against and
-    /// what the dashboard's profile switch offers. Empty when the config
-    /// declares no profiles or the sandbox failed to resolve.
+    /// The profiles its instances may be in, in preference order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<String>,
-    /// The config root it was read from (canonical when it resolves), so a
-    /// federated snapshot's rows say which of a machine's roots they're in.
+    /// The config root it was read from (canonical when it resolves).
     #[serde(default)]
     pub root: Option<String>,
     /// As [`InstanceRow::mesh_root`].
@@ -223,10 +198,9 @@ pub struct SandboxRow {
 /// One identity finding as a sandbox row carries it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityNote {
-    /// The finding's id (`config.findings`' `id`, what `config.ack` takes).
+    /// What `config.ack` takes.
     pub id: String,
-    /// One line for a person: the update (`config_identity::edit_line`), or
-    /// the path to fix by hand.
+    /// One line for a person: the update, or the path to fix by hand.
     pub text: String,
     /// In `state.toml`'s `identity_acks` for the row's root.
     pub acked: bool,
@@ -238,8 +212,7 @@ pub struct ServiceRow {
     pub name: String,
     /// `"global"` or `"isolated"`.
     pub scope: String,
-    /// Like `ResolvedSandbox::source`: `image X` / `dockerfile Y`, or `?` when
-    /// the service failed to resolve.
+    /// `image X` / `dockerfile Y`, or `?` when the service failed to resolve.
     pub source: String,
     pub ports: Vec<String>,
     /// Backing containers (one for global, one per referencing instance for
@@ -247,15 +220,12 @@ pub struct ServiceRow {
     pub containers: Vec<(String, ContainerStatus)>,
     /// Instance names whose resolved sandbox lists this service.
     pub used_by: Vec<String>,
-    /// Number of `env` entries in the service spec (`0` when unresolved).
+    /// Number of `env` entries (`0` when unresolved).
     pub env_len: usize,
     pub command: Option<String>,
     /// Short config hash, empty when unresolved.
     pub config_hash: String,
-    /// True when any backing container drifted from the current config or
-    /// dockerfile (OR over `containers`). Computed in the pure join from the
-    /// labels the `ps` listing already carries, so it costs zero extra docker
-    /// calls. `service ls --json` serializes it for free.
+    /// Any backing container drifted from the current config or dockerfile.
     pub drift: bool,
     /// As [`SandboxRow::root`].
     #[serde(default)]
@@ -268,56 +238,40 @@ pub struct ServiceRow {
     pub machine: Option<String>,
 }
 
-/// A point-in-time view of instances plus any collection error (docker/config
-/// unavailable). Rows are always present from state even when docker is down.
-/// Deserializes too (the dashboard and `ps` read `instances.snapshot`
-/// pushes): the skipped field then says when it arrived; the daemon already
-/// carried cpu/mem over, so the reader installs it as is.
+/// A point-in-time view of instances plus any collection error. Rows are
+/// always present from state even when the runtime is down.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub instances: Vec<InstanceRow>,
-    /// Sandboxes from `devsandboxes.toml`, in config order. Empty when config is
-    /// absent or unreadable. Roots of the Instances tree.
+    /// Sandboxes from `devsandboxes.toml`, in config order; empty when the
+    /// config is absent or unreadable.
     pub sandboxes: Vec<SandboxRow>,
     pub services: Vec<ServiceRow>,
-    /// Number of sandboxes defined in `devsandboxes.toml` (0 when config is absent or
-    /// unreadable). Feeds the header totals line.
     pub sandbox_count: usize,
-    /// Runtime name for the header (`docker`, `podman`, `container`).
+    /// `docker`, `podman` or `container`.
     pub runtime_name: String,
-    /// Runtime server version (e.g. `24.0.7`), or `None` when it is down or
-    /// the version probe failed. Feeds the header totals line.
+    /// `None` when the runtime is down or the version probe failed.
     pub runtime_version: Option<String>,
-    /// When collection finished. Drives the staleness indicator in the header.
-    /// Skipped in JSON: it is a monotonic `Instant` with no wall-clock meaning
-    /// off-process; a JSON consumer prints at collection time itself.
+    /// Skipped in JSON: a monotonic `Instant` has no wall-clock meaning
+    /// off-process, so a reader gets its arrival time instead.
     #[serde(skip, default = "Instant::now")]
     pub collected_at: Instant,
-    /// How far the runtime was asked for it: what a reader can wait on
-    /// (`ps` waits for `full`). The daemon's poll collects cpu/mem on a
-    /// slower cadence and carries the last values over in between, so its
-    /// listing-only pass on a root that has had stats says `full` too.
+    /// How far the runtime was asked: what a reader can wait on (`ps` waits
+    /// for `full`).
     #[serde(default)]
     pub depth: Depth,
     pub error: Option<String>,
-    /// This host has no container runtime (its binary isn't on `PATH`,
-    /// `runtime::installed`): a driver. Nothing was asked of a runtime and
-    /// `error` says nothing about it.
+    /// This host has no container runtime installed: nothing was asked of one
+    /// and `error` says nothing about it.
     #[serde(default)]
     pub no_runtime: bool,
 }
 
-/// Pre-extracted service definition fed into [`build_service_rows`]. Keeping the
-/// join pure (no docker, no `ResolvedService`) makes it unit-testable: `collect_from`
-/// fills these from `Config::resolve_service`, tests construct them directly.
 struct ServiceInput {
     name: String,
-    /// `Some` when the service resolved; `None` when it failed (row renders with
-    /// source `?`, scope defaulting to isolated).
     resolved: Option<ResolvedServiceInput>,
 }
 
-/// The resolved half of a [`ServiceInput`].
 struct ResolvedServiceInput {
     scope: ServiceScope,
     source: String,
@@ -325,15 +279,9 @@ struct ResolvedServiceInput {
     env_len: usize,
     command: Option<String>,
     config_hash: String,
-    /// Short hash of the service's dockerfile contents, empty when image-based or
-    /// no dockerfile. Drift-only; resolved once per service by `service_rows` (it
-    /// has the `dir`) so the pure join can apply the shared drift rule.
     build_hash: String,
 }
 
-/// The `extends` template chain from a raw sandbox table value, as a name list
-/// (same shape as `commands::ls::extends_names`, but returning a `Vec`). A bare
-/// string is a single-element chain; anything else yields an empty chain.
 fn extends_names(value: &toml::Value) -> Vec<String> {
     match value {
         toml::Value::String(s) => vec![s.clone()],
@@ -345,7 +293,6 @@ fn extends_names(value: &toml::Value) -> Vec<String> {
     }
 }
 
-/// Source description for a service, mirroring `ResolvedSandbox::source`.
 fn service_source(spec: &crate::config::Service) -> String {
     if let Some(image) = &spec.image {
         return format!("image {image}");
@@ -356,16 +303,6 @@ fn service_source(spec: &crate::config::Service) -> String {
     "?".into()
 }
 
-/// Resolve every configured service into [`ServiceInput`]s and join them against
-/// docker state, returning the rows plus one message per service that failed to
-/// resolve (`?` placeholder rows still render). The config resolution is the only
-/// impure-ish part (pure config work, no docker); the docker listing `ps` and the
-/// `instance_services` pairing are passed in so `collect_from` and `commands::services::ls`
-/// build the Services view identically and cannot drift. `dir` is the config
-/// root, used to hash each service's dockerfile for drift. `project` scopes
-/// container names; `instance_services` is `(display name, persistent id,
-/// services of the resolved sandbox)` per relevant instance — container names
-/// join on the id, `used_by` shows the name.
 pub fn service_rows(
     dir: &Path,
     project: &str,
@@ -404,16 +341,10 @@ pub fn service_rows(
     (rows, errors)
 }
 
-/// A row's `root`: `dir` canonical when it resolves, else as given.
 fn root_label(dir: &Path) -> String {
     dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).to_string_lossy().into_owned()
 }
 
-/// Join config services against docker state. Pure: all docker/config I/O is
-/// done by the caller and passed in. `project` scopes container names;
-/// `instance_services` is `(display name, persistent id, services)` per live
-/// instance — isolated container names derive from the id (they survive
-/// renames), while `used_by` reports the display name.
 fn build_service_rows(
     project: &str,
     services: &[ServiceInput],
@@ -468,11 +399,6 @@ fn build_service_rows(
                     .collect(),
             };
 
-            // Drift: OR the shared drift rule over every backing container found
-            // in the `ps` listing. The labels are already on the row (`gc` reads
-            // them the same way), so this join adds no docker calls. A missing
-            // container or missing label contributes nothing — the lenient rule
-            // shared with the instance drift path.
             let drift = containers.iter().any(|(name, _)| {
                 listed_drifted(name, &config_hash, &build_hash, ps)
             });
@@ -500,11 +426,6 @@ fn build_service_rows(
         .collect()
 }
 
-/// Whether one instance or service container drifted, applying the shared
-/// [`drift_decision`] rule against the labels the `ps` listing already carries.
-/// A container absent from `ps` (never created, or removed) is not drift — you
-/// can't be stale against a config you were never built from. Zero docker calls:
-/// the labels ride along on the listing rows.
 fn listed_drifted(
     container: &str,
     expected_config: &str,
@@ -522,8 +443,6 @@ fn listed_drifted(
     }
 }
 
-/// Classify a container by name against the runtime's listing. Treat
-/// `running` as up, every other state (created/exited/stopped/…) as stopped.
 fn classify(container: &str, ps: &[ContainerRow]) -> ContainerStatus {
     for row in ps {
         if row.name == container {
@@ -536,36 +455,13 @@ fn classify(container: &str, ps: &[ContainerRow]) -> ContainerStatus {
     ContainerStatus::Missing
 }
 
-/// Validate a resolved sandbox's host-facing paths, mirroring what
-/// `commands::run` does at run time but reporting instead of acting:
-///
-/// - **source**: must have an `image` or a `build.dockerfile` (i.e. the same
-///   condition that makes [`ResolvedSandbox::source`] return `?`).
-/// - **folder**: must be set and resolve relative to the config dir
-///   (`dir.join(folder).canonicalize()`).
-/// - **mounts**: each must resolve (`${…}` substitution + a source for binds);
-///   a bind source that does not exist on the host is flagged as a warning
-///   (`run` would create it — see `ensure_bind_source`), except under
-///   `${sharedVolumes}` or templated on the instance id: those are expected to
-///   be absent until an instance has run, and the instance path is only a guess
-///   here anyway.
-/// - **features**: refs must parse, and local-folder ones must exist relative
-///   to the config dir with a readable `devcontainer-feature.json`
-///   ([`crate::features::feature_issues`]).
-///
-/// Returns one message per problem, in check order; empty means it validates.
 fn validate_sandbox(dir: &Path, sb: &ResolvedSandbox) -> Vec<String> {
     let mut issues = Vec::new();
 
-    // Source: neither `image` nor a `build.dockerfile` — the same condition that
-    // renders `?` in the source column. Tie the red line to that marker so the
-    // user sees what is missing rather than just the `?`.
     if sb.source() == "?" {
         issues.push("no `image` or `build.dockerfile` set".to_string());
     }
 
-    // Folder: presence + resolution relative to the config dir. On success the
-    // canonical path + basename anchor the mount context below.
     let folder = match sb.folder() {
         None => {
             issues.push("folder: not set".to_string());
@@ -580,10 +476,6 @@ fn validate_sandbox(dir: &Path, sb: &ResolvedSandbox) -> Vec<String> {
         },
     };
 
-    // Mounts: only when the sandbox declares any. `${configDir}` /
-    // `${localWorkspaceFolder}` mirror the run-time context; a folder that did
-    // not resolve leaves the workspace vars empty, so those mounts still surface
-    // as unresolved rather than silently passing.
     if let Some(mounts) = &sb.properties.mounts {
         let config_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         let folder_str = folder.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -598,8 +490,6 @@ fn validate_sandbox(dir: &Path, sb: &ResolvedSandbox) -> Vec<String> {
             workspace_folder: &folder_str,
             workspace_folder_basename: &basename,
             shared_volumes: &shared_volumes.to_string_lossy(),
-            // The sandbox name doubles as the default first-instance name; a
-            // real instance name only exists at run time.
             instance: &sb.name,
             container_env: None,
         };
@@ -627,7 +517,6 @@ fn validate_sandbox(dir: &Path, sb: &ResolvedSandbox) -> Vec<String> {
     issues
 }
 
-/// Whether a mount's unsubstituted source references the instance id.
 fn mount_source_uses_instance(mount: &Mount) -> bool {
     let source = match mount {
         Mount::Shorthand(s) => parse_shorthand(s).ok().and_then(|parts| parts.1),
@@ -636,15 +525,6 @@ fn mount_source_uses_instance(mount: &Mount) -> bool {
     source.is_some_and(|s| INSTANCE_VARS.iter().any(|v| s.contains(v)))
 }
 
-/// Build one [`SandboxRow`] per configured sandbox, in config order. A sandbox
-/// that resolves gets its real source/folder/services/hash plus any
-/// [`validate_sandbox`] issues; one that fails to resolve gets a placeholder row
-/// (source `?`, empty everything) and its resolve error is returned alongside so
-/// the caller can surface it (`collect_from` folds these into `Snapshot.error`; `ls
-/// --json` ignores them, the `?` row is the signal). Every row gets its
-/// identity notes ([`identity_notes`]), `acked` being the root's acked
-/// finding ids (`State::identity_acks`, read by the caller). Pure config work — no
-/// docker — shared verbatim by [`collect_from`] and `commands::ls`.
 pub fn sandbox_rows(dir: &Path, config: &Config, acked: &BTreeSet<String>) -> (Vec<SandboxRow>, Vec<String>) {
     let mut rows = Vec::with_capacity(config.sandboxes.len());
     let mut errors = Vec::new();
@@ -707,9 +587,6 @@ pub fn sandbox_rows(dir: &Path, config: &Config, acked: &BTreeSet<String>) -> (V
     (rows, errors)
 }
 
-/// The notes of `findings` applying to sandbox `name`, in findings order.
-/// A finding fixed by hand (no automatic edit) reads `<table>: <key> =
-/// "<value>" is under /root (fix by hand)`.
 pub fn identity_notes(
     findings: &[crate::config_identity::Finding],
     name: &str,
@@ -720,69 +597,48 @@ pub fn identity_notes(
         .filter(|f| f.sandboxes.iter().any(|s| s == name))
         .map(|f| IdentityNote {
             id: f.id.clone(),
-            text: crate::config_identity::edit_line(f, false).unwrap_or_else(|| {
-                format!("{}: {} = \"{}\" is under /root (fix by hand)", f.origin.table(), f.key, f.value)
-            }),
+            text: crate::config_identity::edit_line(f, false)
+                .unwrap_or_else(|| crate::config_identity::by_hand_line(&f.origin.table(), &f.key, &f.value)),
             acked: acked.contains(&f.id),
         })
         .collect()
 }
 
-/// How much of the runtime a [`collect_with`] asks, cheapest first. The daemon
-/// walks all three for a newly watched root (a disk snapshot at once, then its
-/// poll's passes) so the tree renders at once and the runtime data fills in
-/// as it arrives.
+/// How much of the runtime a collection asks, cheapest first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Depth {
-    /// State + config only, no runtime calls: every container status is
-    /// [`ContainerStatus::Unknown`], no drift, cpu/mem or runtime version.
+    /// State + config only: every status is [`ContainerStatus::Unknown`], no
+    /// drift, cpu/mem or runtime version.
     #[default]
     Disk,
-    /// Plus the listing + version (tens of ms): statuses and drift, no cpu/mem.
+    /// Plus the listing and version: statuses and drift, no cpu/mem.
     Listing,
-    /// Plus `stats --no-stream`, which samples twice and dominates collection
-    /// time (~1.5s on docker).
+    /// Plus `stats --no-stream`, which dominates collection time.
     Full,
 }
 
-/// What one pass over the runtime saw: the half of a collection that doesn't
-/// depend on the config root, so the daemon's poll asks the runtime once per
-/// tick and joins every watched root against it ([`collect_from`]).
 #[derive(Clone, Debug)]
 pub struct RuntimeView {
-    /// [`Depth::Disk`]: nothing asked; `Listing`: `ps` (+ version); `Full`:
-    /// stats too.
     pub depth: Depth,
-    /// Every devsandbox container (`list(true, NAME_PREFIX)`); empty when
-    /// not listed or the listing failed.
     pub ps: Vec<ContainerRow>,
-    /// Container name → (cpu, mem); empty below [`Depth::Full`].
     pub stats: BTreeMap<String, (String, String)>,
     pub runtime_name: String,
     pub runtime_version: Option<String>,
-    /// The runtime's failures, as the snapshot's `error` reports them.
     pub errors: Vec<String>,
-    /// When the runtime was asked: the snapshots' `collected_at`.
     pub at: Instant,
-    /// No runtime installed ([`RuntimeView::driver`]).
     pub no_runtime: bool,
 }
 
 impl RuntimeView {
-    /// No runtime call ([`Depth::Disk`]).
     pub fn disk() -> Self {
         Self::from_parts(backend(), None, None)
     }
 
-    /// A host with no runtime installed (`runtime::installed`): a
-    /// [`Depth::Disk`] view that asked nothing and reports no error.
     pub fn driver() -> Self {
         Self { no_runtime: true, ..Self::disk() }
     }
 
-    /// Ask the runtime down to `depth`: one listing, one stats call; nothing
-    /// when none is installed ([`RuntimeView::driver`]).
     pub fn gather(depth: Depth) -> Self {
         if depth != Depth::Disk && !crate::runtime::installed::installed() {
             return Self::driver();
@@ -793,9 +649,6 @@ impl RuntimeView {
         Self::from_parts(rt, listing, stats)
     }
 
-    /// A view from answers already in hand (`None`: not asked). The depth
-    /// is what was asked; stats without a listing count as a listing's
-    /// absence (Disk). The version is asked here, once per process.
     pub fn from_parts(
         rt: &dyn crate::runtime::Backend,
         listing: Option<anyhow::Result<Vec<ContainerRow>>>,
@@ -812,9 +665,6 @@ impl RuntimeView {
                 Vec::new()
             }
         };
-        // Runtime version for the header; best-effort (None when down). Asked
-        // once per process: the daemon's poll would otherwise spend a docker
-        // call per tick on it.
         let runtime_version = if listed { runtime_version(rt) } else { None };
         let depth = if listed { Depth::Listing } else { Depth::Disk };
         let mut view = Self {
@@ -833,8 +683,6 @@ impl RuntimeView {
         view
     }
 
-    /// Stats on top of a listing ([`Depth::Full`]); ignored on a view that
-    /// didn't list (Disk).
     pub fn add_stats(&mut self, stats: anyhow::Result<Vec<crate::runtime::StatsRow>>) {
         if self.depth == Depth::Disk {
             return;
@@ -842,8 +690,6 @@ impl RuntimeView {
         self.depth = Depth::Full;
         match stats {
             Ok(rows) => self.stats = rows.into_iter().map(|s| (s.name, (s.cpu, s.mem))).collect(),
-            // Only report a stats error if the listing succeeded; otherwise that
-            // error already covers "runtime is down".
             Err(e) => {
                 if self.errors.is_empty() {
                     self.errors.push(format!("{} stats: {e:#}", self.runtime_name));
@@ -853,13 +699,6 @@ impl RuntimeView {
     }
 }
 
-/// A fresh [`Snapshot`] down to `depth` (see [`Depth`]):
-/// [`RuntimeView::gather`] + [`collect_from`]. Blocking. A state that won't
-/// load answers before the runtime is asked.
-///
-/// State is the source of truth for which rows exist; the runtime enriches them
-/// with liveness and resource usage. When it or config is unavailable the rows
-/// still render (status `Missing`, no cpu/mem) and `error` is set.
 pub fn collect_with(dir: &Path, depth: Depth) -> Snapshot {
     match State::load() {
         Ok(state) => join(dir, Ok(state), &RuntimeView::gather(depth)),
@@ -867,9 +706,6 @@ pub fn collect_with(dir: &Path, depth: Depth) -> Snapshot {
     }
 }
 
-/// Config root `dir`'s snapshot from a runtime pass already made: the state
-/// and config are read here, the runtime isn't asked. Every root the daemon
-/// polls for shares one `view`.
 pub fn collect_from(dir: &Path, view: &RuntimeView) -> Snapshot {
     join(dir, State::load(), view)
 }
@@ -900,8 +736,6 @@ fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapsho
     let (ps, stats) = (&view.ps, &view.stats);
     let listed = view.depth != Depth::Disk;
 
-    // Load config once; resolve every sandbox for the tree, services + drift
-    // hash. `resolved` maps sandbox name → its facts for the instance join.
     let config = Config::load(dir);
     let mut resolved: BTreeMap<String, SandboxFacts> = BTreeMap::new();
     let mut sandboxes: Vec<SandboxRow> = Vec::new();
@@ -913,22 +747,7 @@ fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapsho
                 .unwrap_or_default();
             let (rows, mut resolve_errors) = sandbox_rows(dir, cfg, &acked);
             errors.append(&mut resolve_errors);
-            // The instance join needs each sandbox's services + hash; take them
-            // from the rows so nothing is resolved twice. Placeholder rows (empty
-            // hash) are skipped: comparing a container's hash label against ""
-            // would flag phantom drift (and keeps an unresolved sandbox's profile
-            // unknown, never disallowed).
-            for row in rows.iter().filter(|r| !r.config_hash.is_empty()) {
-                resolved.insert(
-                    row.name.clone(),
-                    SandboxFacts {
-                        services: row.services.clone(),
-                        config_hash: row.config_hash.clone(),
-                        build_hash: row.build_hash.clone(),
-                        profiles: row.profiles.clone(),
-                    },
-                );
-            }
+            resolved = resolved_facts(&rows);
             sandboxes = rows;
         }
         Err(e) => errors.push(format!("config: {e:#}")),
@@ -941,10 +760,6 @@ fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapsho
         instances.push(instance_row(name, inst, phase, ps, stats, &resolved, now_unix));
     }
 
-    // Services view: (instance name, persistent id, service list of its
-    // resolved sandbox), then the config services resolved into pure inputs for
-    // the join. Built from state so the id — which container names derive from
-    // — rides along with the display name.
     let instance_services: Vec<(String, String, Vec<String>)> = state
         .instances
         .iter()
@@ -963,8 +778,6 @@ fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapsho
             errors.append(&mut svc_errors);
             rows
         }
-        // No config already reported above; a project_id failure (e.g. dir does
-        // not resolve) means no services either. Report it once.
         (Ok(_), Err(e)) => {
             errors.push(format!("project id: {e:#}"));
             Vec::new()
@@ -972,8 +785,6 @@ fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapsho
         _ => Vec::new(),
     };
 
-    // Not listed: the empty `ps` above classified everything `Missing`, which
-    // would be a lie.
     if !listed {
         let statuses = instances.iter_mut().map(|r| &mut r.status);
         let service_statuses = services
@@ -998,19 +809,28 @@ fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapsho
     }
 }
 
-/// What the instance join needs of one resolved sandbox.
+fn resolved_facts(rows: &[SandboxRow]) -> BTreeMap<String, SandboxFacts> {
+    rows.iter()
+        .filter(|r| !r.config_hash.is_empty())
+        .map(|row| {
+            let facts = SandboxFacts {
+                services: row.services.clone(),
+                config_hash: row.config_hash.clone(),
+                build_hash: row.build_hash.clone(),
+                profiles: row.profiles.clone(),
+            };
+            (row.name.clone(), facts)
+        })
+        .collect()
+}
+
 struct SandboxFacts {
     services: Vec<String>,
     config_hash: String,
     build_hash: String,
-    /// `Config::allowed_profiles`.
     profiles: Vec<String>,
 }
 
-/// Whether an instance's `profile` is one its sandbox no longer allows
-/// (config drift: flagged, never moved; docs/architecture/instances/profiles.md).
-/// `allowed` is the sandbox's `Config::allowed_profiles`, `None` when it
-/// couldn't be told (the sandbox doesn't resolve): unknown, never flagged.
 pub fn profile_disallowed(profile: Option<&str>, allowed: Option<&[String]>) -> bool {
     match (profile, allowed) {
         (Some(p), Some(allowed)) => !allowed.iter().any(|a| a == p),
@@ -1018,10 +838,6 @@ pub fn profile_disallowed(profile: Option<&str>, allowed: Option<&[String]>) -> 
     }
 }
 
-/// The profiles `inst`'s sandbox allows in its config root's config as it
-/// is now, for `ps` and `inspect`, which read no config otherwise; `configs`
-/// caches each root's load. `None` when that can't be told: no recorded
-/// root, an unreadable config, a sandbox that doesn't resolve.
 pub fn allowed_now(
     configs: &mut BTreeMap<std::path::PathBuf, Option<Config>>,
     inst: &crate::state::Instance,
@@ -1032,9 +848,6 @@ pub fn allowed_now(
     Some(config.allowed_profiles(&resolved))
 }
 
-/// Join one state entry with its phase (`Instance::phase_view`, passed in so
-/// the join stays free of pid/boot probes), the runtime listing, stats and its
-/// resolved sandbox (`resolved`: name → [`SandboxFacts`]).
 fn instance_row(
     name: &str,
     inst: &crate::state::Instance,
@@ -1089,9 +902,6 @@ fn instance_row(
     }
 }
 
-/// The runtime's server version, cached for the process once it answers (a
-/// failure is retried next collection, so a runtime that starts late still
-/// shows up).
 fn runtime_version(rt: &dyn crate::runtime::Backend) -> Option<String> {
     static CACHED: Mutex<Option<String>> = Mutex::new(None);
     let mut cached = CACHED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1106,6 +916,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unresolved_sandboxes_give_no_facts_so_an_empty_hash_never_flags_phantom_drift() {
+        let cfg = Config::parse("[sandbox.web]\nimage = \"node:22\"\n[sandbox.broken]\nextends = \"nope\"\n").unwrap();
+        let (rows, _) = sandbox_rows(std::env::temp_dir().as_path(), &cfg, &BTreeSet::new());
+        assert_eq!(resolved_facts(&rows).keys().collect::<Vec<_>>(), ["web"]);
+    }
+
+    #[test]
+    fn a_stats_error_never_adds_to_a_listing_error_and_a_disk_view_ignores_stats() {
+        let view = |depth: Depth, errors: Vec<String>| RuntimeView {
+            depth,
+            ps: Vec::new(),
+            stats: BTreeMap::new(),
+            runtime_name: "docker".into(),
+            runtime_version: None,
+            errors,
+            at: Instant::now(),
+            no_runtime: false,
+        };
+        let mut listing_failed = view(Depth::Listing, vec!["docker unavailable: no".into()]);
+        listing_failed.add_stats(Err(anyhow::anyhow!("stats down")));
+        assert_eq!(listing_failed.errors, ["docker unavailable: no"]);
+
+        let mut stats_only_failed = view(Depth::Listing, Vec::new());
+        stats_only_failed.add_stats(Err(anyhow::anyhow!("stats down")));
+        assert_eq!(stats_only_failed.errors, ["docker stats: stats down"]);
+
+        let mut disk = view(Depth::Disk, Vec::new());
+        disk.add_stats(Ok(Vec::new()));
+        assert_eq!(disk.depth, Depth::Disk);
+    }
+
+    #[test]
     fn sandbox_rows_empty_config_is_empty() {
         let cfg = Config::parse("").unwrap();
         let (rows, errors) = sandbox_rows(std::env::temp_dir().as_path(), &cfg, &BTreeSet::new());
@@ -1115,8 +957,6 @@ mod tests {
 
     #[test]
     fn sandbox_rows_resolved_and_placeholder() {
-        // One sandbox with an image (resolves) and one that references a missing
-        // template (fails to resolve ⇒ `?` placeholder row + one error).
         let cfg = Config::parse(
             r#"
 [sandbox.web]
@@ -1144,8 +984,6 @@ extends = "does-not-exist"
         assert!(errors[0].contains("sandbox `broken`"), "got: {errors:?}");
     }
 
-    /// Each row carries the identity findings reaching it, `acked` from the
-    /// set passed in; an older snapshot without the field reads as none.
     #[test]
     fn sandbox_rows_carry_identity_notes() {
         let cfg = Config::parse(
@@ -1199,7 +1037,6 @@ extends = "does-not-exist"
         assert_eq!(serde_json::to_value(&row).unwrap()["done"], true);
     }
 
-    /// Names only, and absent from the JSON when there are none.
     #[test]
     fn instance_row_carries_endpoint_names() {
         let mut state: crate::state::State = toml::from_str(
@@ -1225,9 +1062,6 @@ extends = "does-not-exist"
         }
     }
 
-    /// The profile rides along (absent from the JSON when none); one the
-    /// sandbox no longer allows is flagged, one whose sandbox didn't
-    /// resolve isn't.
     #[test]
     fn instance_row_carries_the_profile_and_flags_a_disallowed_one() {
         let mut state: crate::state::State = toml::from_str(
@@ -1253,8 +1087,6 @@ extends = "does-not-exist"
         assert!(!row(&state, &BTreeMap::new()).profile_disallowed, "unresolved: unknown");
     }
 
-    /// `allowed_now` reads the instance's own root, once per root; no root
-    /// or a sandbox that doesn't resolve can't be told.
     #[test]
     fn allowed_now_reads_the_instance_root() {
         let dir = std::env::temp_dir().join(format!("devsandbox-allowed-now-{}", std::process::id()));
@@ -1283,8 +1115,6 @@ extends = "does-not-exist"
         assert!(!profile_disallowed(None, Some(&[])));
     }
 
-    /// The phase rides along as given, takes over the STATUS label, and is
-    /// serialized only while set.
     #[test]
     fn instance_row_carries_the_phase() {
         let state: crate::state::State = toml::from_str(
@@ -1317,9 +1147,6 @@ extends = "does-not-exist"
         );
     }
 
-    /// What `instances.list` sends reads back as the same JSON, every
-    /// status and phase variant included (`missing`/`unknown` carry no
-    /// `text`); the skipped fields come back as now and no stats.
     #[test]
     fn snapshot_round_trips_through_json() {
         let state: crate::state::State = toml::from_str(
@@ -1414,8 +1241,6 @@ extends = "does-not-exist"
         }
     }
 
-    /// A `ps` row carrying the two drift labels, mirroring what the runtime
-    /// listing attaches at container-create time.
     fn ps_labeled(name: &str, config_hash: &str, build_hash: &str) -> ContainerRow {
         let mut row = ps_line(name, "Up 1s", "running");
         row.labels
@@ -1425,7 +1250,6 @@ extends = "does-not-exist"
         row
     }
 
-    /// Instance drift reads the matching `ps` row's labels, not its neighbours'.
     #[test]
     fn listed_drifted_matches_by_container_name() {
         let ps = vec![
@@ -1447,7 +1271,6 @@ extends = "does-not-exist"
             ("repo".to_string(), "repo".to_string(), vec!["db".to_string()]),
             ("other".to_string(), "other".to_string(), vec![]),
         ];
-        // Global container name is devsandbox-svc-<project>-<name>.
         let ps = vec![ps_line("devsandbox-svc-proj-db", "Up 2 minutes", "running")];
 
         let rows = build_service_rows("proj", &inputs, &instance_services, &ps);
@@ -1470,14 +1293,11 @@ extends = "does-not-exist"
             name: "cache".into(),
             resolved: Some(resolved(ServiceScope::Isolated, "image redis:7", &["6379"])),
         }];
-        // `renamed` was created as `repo-2` then renamed: containers keep the
-        // id-derived name while `used_by` shows the display name.
         let instance_services = vec![
             ("repo".to_string(), "repo".to_string(), vec!["cache".to_string()]),
             ("renamed".to_string(), "repo-2".to_string(), vec!["cache".to_string()]),
             ("nope".to_string(), "nope".to_string(), vec![]),
         ];
-        // repo's container is running, repo-2's is exited, none for `nope`.
         let ps = vec![
             ps_line("devsandbox-svc-proj-repo-cache", "Up 1s", "running"),
             ps_line(
@@ -1507,7 +1327,7 @@ extends = "does-not-exist"
         let rows = build_service_rows("proj", &inputs, &[], &[]);
         let row = &rows[0];
         assert_eq!(row.source, "?");
-        assert_eq!(row.scope, "isolated"); // default when unresolved
+        assert_eq!(row.scope, "isolated");
         assert!(row.containers.is_empty());
         assert!(row.config_hash.is_empty());
         assert_eq!(row.env_len, 0);
@@ -1525,10 +1345,6 @@ extends = "does-not-exist"
         assert!(rows[0].containers.is_empty());
     }
 
-    /// Drift builder: a global service whose container's `config_hash` label
-    /// differs from the resolved hash flags drift; matching labels do not; a
-    /// missing label (pre-upgrade container) stays lenient; and a differing
-    /// build hash flags even when the config hash matches.
     #[test]
     fn service_drift_follows_container_labels() {
         let mut input = resolved(ServiceScope::Global, "dockerfile Dockerfile", &["5432"]);
@@ -1548,16 +1364,12 @@ extends = "does-not-exist"
         let ps = vec![ps_labeled(name, "cfg", "old")];
         assert!(build_service_rows("proj", &inputs, &instance_services, &ps)[0].drift);
 
-        // No labels at all (pre-upgrade container) → lenient, no drift.
         let ps = vec![ps_line(name, "Up 1s", "running")];
         assert!(!build_service_rows("proj", &inputs, &instance_services, &ps)[0].drift);
 
-        // Container absent from ps → no drift (nothing to be stale against).
         assert!(!build_service_rows("proj", &inputs, &instance_services, &[])[0].drift);
     }
 
-    /// Isolated drift ORs over every backing container: one stale instance
-    /// container flags the whole row.
     #[test]
     fn isolated_service_drift_ors_over_containers() {
         let mut input = resolved(ServiceScope::Isolated, "dockerfile Dockerfile", &["6379"]);
@@ -1568,7 +1380,6 @@ extends = "does-not-exist"
             ("repo".to_string(), "repo".to_string(), vec!["cache".to_string()]),
             ("repo-2".to_string(), "repo-2".to_string(), vec!["cache".to_string()]),
         ];
-        // repo current, repo-2 stale on config.
         let ps = vec![
             ps_labeled("devsandbox-svc-proj-repo-cache", "cfg", ""),
             ps_labeled("devsandbox-svc-proj-repo-2-cache", "old", ""),
@@ -1585,7 +1396,6 @@ extends = "does-not-exist"
         std::fs::create_dir_all(root.join("repo")).unwrap();
         std::fs::create_dir_all(root.join("data")).unwrap();
 
-        // `mk` gives a valid source (image) so cases isolate folder/mount checks.
         let mk = |folder: Option<&str>, mounts: Option<Vec<Mount>>| ResolvedSandbox {
             name: "s".into(),
             properties: SandboxProperties {
@@ -1597,7 +1407,6 @@ extends = "does-not-exist"
             config_hash: "h".into(),
         };
 
-        // No image and no build ⇒ the source issue (matches the `?` column).
         let no_source = ResolvedSandbox {
             name: "s".into(),
             properties: SandboxProperties { folder: Some("repo".into()), ..Default::default() },
@@ -1622,7 +1431,6 @@ extends = "does-not-exist"
             vec!["folder: not set".to_string()],
         );
 
-        // Bogus folder + missing bind source ⇒ both messages, in check order.
         let bad = mk(
             Some("nope"),
             Some(vec![Mount::Shorthand("source=/no/such/path,target=/x".into())]),
@@ -1632,7 +1440,6 @@ extends = "does-not-exist"
         assert!(issues[0].contains("folder `nope` does not resolve"), "got: {issues:?}");
         assert!(issues[1].contains("not found on host"), "got: {issues:?}");
 
-        // Auto-created sources (shared volumes, per-instance paths) never warn.
         let auto = mk(
             Some("repo"),
             Some(vec![
@@ -1660,8 +1467,6 @@ extends = "does-not-exist"
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// One runtime pass joined per root: the view's depth decides statuses,
-    /// cpu/mem and the `stats` flag; its errors reach the snapshot.
     #[test]
     fn join_reads_the_runtime_only_through_the_view() {
         const STATE: &str = r#"
@@ -1713,10 +1518,6 @@ extends = "does-not-exist"
         assert_eq!((broken.instances.len(), broken.error.as_deref()), (0, Some("state: bad")));
     }
 
-    /// Sandbox rows carry their allowed profiles (none when unresolved, left
-    /// out of the JSON), and the instance join flags against them: an
-    /// unresolved sandbox's instance stays unflagged, one in a config that
-    /// declares no profiles any more is flagged.
     #[test]
     fn sandbox_rows_carry_the_allowed_profiles_the_join_flags_against() {
         const STATE: &str = r#"
@@ -1761,7 +1562,6 @@ extends = "does-not-exist"
         };
         assert_eq!(flags(&snap), vec![("a".into(), true), ("b".into(), false), ("c".into(), false)]);
 
-        // No `[profiles.*]` any more (web's `profiles` would name an undeclared one).
         std::fs::write(dir.join("devsandboxes.toml"), sandboxes.replace("profiles = [\"personal\"]\n", "")).unwrap();
         let snap = join(&dir, Ok(load()), &RuntimeView::disk());
         assert!(row(&snap, "any").profiles.is_empty());

@@ -28,6 +28,13 @@
 //! above; for the rest every host git gets `GIT_LFS_SKIP_SMUDGE=1` and, per
 //! driver name in those configs ([`filter_args`]), overrides that make it
 //! pass content through unchanged.
+//!
+//! A config the parser can't read refuses the repo (fail closed): whatever
+//! git might read differently is refused. [`read_remotes`] only reads data,
+//! for a checkout a sandbox may have written: no key is refused, the file is
+//! opened without following a symlink or blocking (a planted FIFO is
+//! refused), at most [`MAX_CONFIG`] bytes are read, and `include.path` /
+//! `includeIf` are never followed.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -36,18 +43,11 @@ use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 
-/// A `git` command for `repo`: its local config checked first (see the module
-/// docs), hooks and fsmonitor off, no stdin and no credential prompts.
 pub(crate) fn host_git(repo: &Path) -> Result<Command> {
     check_repo(repo)?;
     Ok(git_command(repo))
 }
 
-/// A `git` command for the bare repo `dir` (a repo devsandbox keeps for
-/// itself, as the fleet's repo cache): `dir` is the git dir, its `config`
-/// and alternates checked as [`check_repo`] checks a checkout's, symlinks and
-/// `commondir` refused as in a checkout's main git dir, hooks and fsmonitor
-/// off as [`host_git`]'s.
 pub(crate) fn host_git_bare(dir: &Path) -> Result<Command> {
     check_dirs(dir, dir, dir)?;
     let mut cmd = Command::new("git");
@@ -55,9 +55,6 @@ pub(crate) fn host_git_bare(dir: &Path) -> Result<Command> {
     Ok(safe_env(cmd))
 }
 
-/// A `git` command in `dir`, which holds no repo yet (for `git init`): with
-/// no `.git` there is no repo config to check. Refused when `dir` has a
-/// `.git` (use [`host_git`]) or isn't a dir.
 pub(crate) fn host_git_new(dir: &Path) -> Result<Command> {
     if !dir.is_dir() {
         bail!("refusing to run git in {}: not a directory", dir.display());
@@ -68,7 +65,6 @@ pub(crate) fn host_git_new(dir: &Path) -> Result<Command> {
     Ok(git_command(dir))
 }
 
-/// What every host git gets on its command line: hooks and fsmonitor off.
 const SAFE_ARGS: [&str; 4] = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
 
 fn git_command(repo: &Path) -> Command {
@@ -77,38 +73,25 @@ fn git_command(repo: &Path) -> Command {
     safe_env(cmd)
 }
 
-/// No stdin, no credential prompts, no LFS downloads, no env pointing git at
-/// another repo; the values [`neutral_filter_args`] reads.
 fn safe_env(mut cmd: Command) -> Command {
     cmd.stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .envs(FILTER_VALUES);
-    // These would make git use another repo than the one `check_repo` read.
     for var in ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"] {
         cmd.env_remove(var);
     }
     cmd
 }
 
-/// The [`neutral_filter_args`] of the user's global and system filter
-/// drivers, read once per process.
 fn filter_args() -> &'static [String] {
     static ARGS: OnceLock<Vec<String>> = OnceLock::new();
     ARGS.get_or_init(|| neutral_filter_args(&user_filter_names(&[])))
 }
 
-/// `--config-env` values: `-c` splits at the first `=`, and a filter name may
-/// hold one; `--config-env` splits at the last.
 const FILTER_VALUES: [(&str, &str); 3] =
     [("DEVSANDBOX_GIT_EMPTY", ""), ("DEVSANDBOX_GIT_CAT", "cat"), ("DEVSANDBOX_GIT_FALSE", "false")];
 
-/// Overrides that make each filter driver in `names` inert. An empty
-/// `process` is what disables it: git (convert.c `apply_filter`) skips
-/// `smudge`/`clean` whenever `process` is set, then applies nothing when it
-/// is empty, spawning no command; `required=false` makes that a pass-through
-/// instead of an error. `smudge`/`clean` = `cat` keep it inert were an empty
-/// `process` ever read as unset.
 fn neutral_filter_args(names: &BTreeSet<String>) -> Vec<String> {
     let [(empty, _), (cat, _), (no, _)] = FILTER_VALUES;
     names
@@ -120,10 +103,6 @@ fn neutral_filter_args(names: &BTreeSet<String>) -> Vec<String> {
         .collect()
 }
 
-/// The filter driver names the user's global and system config define
-/// (includes followed), with `env` added to git's: never a repo's config,
-/// which names none ([`refusal`]). A scope with no filters, or no file, has
-/// none.
 fn user_filter_names(env: &[(&str, &std::ffi::OsStr)]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for scope in ["--global", "--system"] {
@@ -139,8 +118,6 @@ fn user_filter_names(env: &[(&str, &std::ffi::OsStr)]) -> BTreeSet<String> {
     names
 }
 
-/// The `<name>` of each NUL-terminated `filter.<name>.<key>`; `<name>` may
-/// hold dots.
 fn parse_filter_names(out: &[u8]) -> BTreeSet<String> {
     out.split(|b| *b == 0)
         .filter_map(|key| String::from_utf8_lossy(key).strip_prefix("filter.")?.rsplit_once('.').map(|(name, _)| name.to_string()))
@@ -148,25 +125,16 @@ fn parse_filter_names(out: &[u8]) -> BTreeSet<String> {
         .collect()
 }
 
-/// Refuse `repo` when its local config (or an alternates file) could make
-/// host git run commands or read objects from elsewhere, or when its git
-/// dirs point host git at another repo or files (see the module docs).
 pub(crate) fn check_repo(repo: &Path) -> Result<()> {
     let (gitdir, common) = git_dirs(repo)?;
     check_dirs(repo, &gitdir, &common)
 }
 
-/// The repo at `repo`'s identity for origin trust and the origin URL its
-/// config holds now, after [`check_repo`]'s checks.
 pub(crate) struct Origin {
-    /// The canonical common dir: every checkout of one repo shares it.
     pub common: PathBuf,
-    /// `None`: no `remote.origin.url`.
     pub url: Option<String>,
 }
 
-/// Read `repo`'s [`Origin`] from the common dir's `config` as a file, never
-/// via `git config`.
 pub(crate) fn read_origin(repo: &Path) -> Result<Origin> {
     let (gitdir, common) = git_dirs(repo)?;
     check_dirs(repo, &gitdir, &common)?;
@@ -184,16 +152,8 @@ pub(crate) fn read_origin(repo: &Path) -> Result<Origin> {
     Ok(Origin { common, url })
 }
 
-/// The biggest repo config [`read_remotes`] reads.
 const MAX_CONFIG: u64 = 1 << 20;
 
-/// Every `[remote "<name>"]` in `repo`'s common dir `config`, its `url` and
-/// `pushurl` values kept where `keep` says, a remote left with none dropped.
-/// Data only, for a checkout a sandbox may have written: the git dirs
-/// resolved as [`check_repo`] resolves them, but no key refused, the file
-/// opened without following a symlink, at most [`MAX_CONFIG`] bytes, and
-/// `include.path`/`includeIf` never followed (git reads them; the record
-/// doesn't). `Ok(empty)` when there's no `config`.
 pub(crate) fn read_remotes(repo: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<crate::state::FolderRemote>> {
     let (_, common) = git_dirs(repo)?;
     let config = common.join("config");
@@ -207,9 +167,6 @@ pub(crate) fn read_remotes(repo: &Path, keep: impl Fn(&str) -> bool) -> Result<V
     Ok(remotes_of(&entries, keep))
 }
 
-/// `path`'s bytes if it is a regular file, not a symlink (`ELOOP`), at most
-/// [`MAX_CONFIG`] bytes. Non-blocking open: a FIFO planted there is
-/// refused, not waited on.
 fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind, Read};
     let mut options = std::fs::File::options();
@@ -236,8 +193,6 @@ fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// [`read_remotes`] over parsed entries: remotes in first-seen order, values
-/// in file order, empty values (git's list reset) skipped.
 fn remotes_of(entries: &[Entry], keep: impl Fn(&str) -> bool) -> Vec<crate::state::FolderRemote> {
     let mut out: Vec<crate::state::FolderRemote> = Vec::new();
     for e in entries.iter().filter(|e| e.section == "remote") {
@@ -260,9 +215,6 @@ fn remotes_of(entries: &[Entry], keep: impl Fn(&str) -> bool) -> Vec<crate::stat
     out
 }
 
-/// The URL `git fetch origin` would use: a remote's *first* `url` (more are
-/// push-only targets), unlike most keys, where the last wins. The legacy
-/// `[remote.Origin]` form names `origin` too: the parser lowercases it.
 fn origin_url(entries: &[Entry]) -> Option<String> {
     entries
         .iter()
@@ -270,8 +222,6 @@ fn origin_url(entries: &[Entry]) -> Option<String> {
         .and_then(|e| e.value.clone())
 }
 
-/// [`check_repo`] over a known git dir and common dir (`repo` names them in
-/// messages).
 fn check_dirs(repo: &Path, gitdir: &Path, common: &Path) -> Result<()> {
     let refuse = |what: String| -> anyhow::Error {
         anyhow::anyhow!("refusing to run git on {}: {what}", repo.display())
@@ -320,14 +270,6 @@ fn check_dirs(repo: &Path, gitdir: &Path, common: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `(gitdir, common dir)` of the checkout at `repo`, found the way git does
-/// for `git -C repo` without running it: `<repo>/.git` is the git dir (its
-/// own common dir), or a `gitdir: <path>` file pointing at a linked
-/// worktree's admin dir `<common>/worktrees/<name>`, accepted only when that
-/// dir's `gitdir` back-pointer names this `.git` and its `commondir` names
-/// `<common>`. Anything else (no `.git`, a `.git` symlink, a bare repo, a
-/// `gitdir:` file git didn't write for this checkout) is refused rather than
-/// guessed at. A linked worktree's dirs come back canonical.
 fn git_dirs(repo: &Path) -> Result<(PathBuf, PathBuf)> {
     let refuse = |what: String| anyhow::anyhow!("refusing to run git on {}: {what}", repo.display());
     let dotgit = repo.join(".git");
@@ -377,13 +319,7 @@ fn git_dirs(repo: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((gitdir, common))
 }
 
-/// The first symlink where git would follow it into another file: a direct
-/// entry of `gitdir` or `common`, anything under their `refs/`, or a direct
-/// entry of `objects/`, `objects/info/`, `objects/pack/`. Loose objects
-/// aren't walked: too many, and a redirected one only fails to inflate.
 fn symlink_refusal(gitdir: &Path, common: &Path) -> Result<Option<PathBuf>> {
-    // Breadth first: a dir is listed only after its parent's entry was seen
-    // not to be a symlink.
     let mut dirs = std::collections::VecDeque::from([(gitdir.to_path_buf(), false)]);
     if common != gitdir {
         dirs.push_back((common.to_path_buf(), false));
@@ -391,7 +327,6 @@ fn symlink_refusal(gitdir: &Path, common: &Path) -> Result<Option<PathBuf>> {
     for sub in ["objects", "objects/info", "objects/pack"] {
         dirs.push_back((common.join(sub), false));
     }
-    // A symlinked reflog makes host git append to any host file.
     for sub in ["refs", "logs"] {
         dirs.push_back((gitdir.join(sub), true));
         if common != gitdir {
@@ -418,10 +353,6 @@ fn symlink_refusal(gitdir: &Path, common: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Every config file git may read for any checkout of this repo: the shared
-/// `config`, the main worktree's `config.worktree`, each linked worktree's
-/// `config.worktree`, and the current git dir's own if it lives elsewhere.
-/// Missing ones are skipped by the reader.
 fn config_files(gitdir: &Path, common: &Path) -> Result<Vec<PathBuf>> {
     let mut files = std::collections::BTreeSet::new();
     files.insert(common.join("config"));
@@ -441,15 +372,11 @@ fn config_files(gitdir: &Path, common: &Path) -> Result<Vec<PathBuf>> {
     Ok(files.into_iter().collect())
 }
 
-/// One `key [= value]` line of a git config file. Section and key are
-/// lowercased (git compares them case-insensitively); the subsection keeps
-/// its case, except in the legacy `[section.sub]` form, which git lowercases.
 #[derive(Debug, PartialEq)]
 struct Entry {
     section: String,
     subsection: Option<String>,
     key: String,
-    /// `None` for a bare `key` (boolean true).
     value: Option<String>,
 }
 
@@ -462,9 +389,6 @@ impl Entry {
     }
 }
 
-/// Why `e` makes the repo unsafe for host git, or `None` when it is on the
-/// allowlist (docs/architecture/instances/decisions.md#host-git).
-/// Anything unknown is refused.
 fn refusal(e: &Entry) -> Option<String> {
     let key = e.key.as_str();
     let value = e.value.as_deref().unwrap_or("").trim_start();
@@ -489,8 +413,6 @@ fn refusal(e: &Entry) -> Option<String> {
             "url" | "pushurl" | "fetch" | "tagopt" | "prune" | "mirror" => true,
             _ => false,
         },
-        // `vscode-merge-base` is written by VS Code's git extension, the
-        // `github-pr-*` data keys by its GitHub Pull Requests extension.
         ("branch", Some(_)) => {
             matches!(
                 key,
@@ -503,8 +425,6 @@ fn refusal(e: &Entry) -> Option<String> {
         ("push", None) => matches!(key, "default" | "autosetupremote"),
         ("fetch", None) => key == "prune",
         ("gc", _) => !key.contains("hook"),
-        // git-lfs runs custom transfer agents and extensions from its config
-        // (`lfs.customtransfer.<name>.path`, `lfs.extension.<name>.clean`).
         ("lfs", sub) => {
             let sub = sub.unwrap_or("").to_ascii_lowercase();
             !(key == "standalonetransferagent"
@@ -524,8 +444,6 @@ fn refusal(e: &Entry) -> Option<String> {
     (!allowed).then(|| e.name())
 }
 
-/// Parse git config syntax into its entries. Errors (`line N: why`) are
-/// meant to fail closed: whatever git might read differently is refused.
 fn parse_config(text: &str) -> std::result::Result<Vec<Entry>, String> {
     let s: Vec<char> = text.strip_prefix('\u{feff}').unwrap_or(text).chars().collect();
     let mut p = Parser { s: &s, i: 0, line: 1 };
@@ -595,7 +513,6 @@ impl Parser<'_> {
         }
     }
 
-    /// After `[`: `name]`, `name "sub"]`, or legacy `name.sub]`.
     fn header(&mut self) -> std::result::Result<(String, Option<String>), String> {
         let mut name = String::new();
         while let Some(c) = self.peek().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')) {
@@ -655,9 +572,6 @@ impl Parser<'_> {
         key
     }
 
-    /// After `=`: leading and unquoted trailing blanks dropped, quotes
-    /// stripped, `\n \t \b \\ \"` unescaped, `\` + newline continues the
-    /// value, unquoted `#`/`;` start a comment.
     fn value(&mut self) -> std::result::Result<String, String> {
         self.skip_blanks();
         let (mut v, mut keep, mut quoted) = (String::new(), 0, false);
@@ -761,10 +675,9 @@ mod tests {
         assert_eq!(parse_config("[core]\n\tx = \"a\n").unwrap_err(), "line 2: unterminated quote");
     }
 
-    /// `(config, refused key or None)`.
     #[test]
     fn allowlist_accepts_and_refuses() {
-        let cases: &[(&str, Option<&str>)] = &[
+        let config_and_refused_key: &[(&str, Option<&str>)] = &[
             ("[core]\nrepositoryformatversion = 0\nfilemode\nbare = false\nlogallrefupdates = true", None),
             ("[Core]\nIgnoreCase = true\nsymlinks = false\nautocrlf = input\neol = lf", None),
             ("[extensions]\nworktreeConfig = true\nobjectFormat = sha256", None),
@@ -801,7 +714,7 @@ mod tests {
             ("[submodule \"s\"]\nurl = ext::sh", Some("submodule.s.url to an ext:: URL")),
             ("[http]\nproxy = x", Some("http.proxy")),
         ];
-        for (text, want) in cases {
+        for (text, want) in config_and_refused_key {
             let entries = parse_config(text).unwrap();
             assert_eq!(entries.iter().find_map(refusal).as_deref(), *want, "{text}");
         }
@@ -833,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn wrapper_disables_hooks_fsmonitor_filters_and_prompts() {
+    fn wrapper_disables_hooks_fsmonitor_filters_and_prompts_and_drops_env_pointing_at_another_repo() {
         let cmd = git_command(Path::new("/r"));
         assert_eq!(cmd.get_program(), "git");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
@@ -867,10 +780,6 @@ mod tests {
     const LFS_POINTER: &str = "version https://git-lfs.github.com/spec/v1\n\
         oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n";
 
-    /// A global config (`<root>/global`) whose filters `lfs`, `my.dot` (via
-    /// an include) and `x=y` each touch `<root>/marker` from `smudge`,
-    /// `clean` and `process`, and a repo at `<root>/base` whose committed
-    /// `.gitattributes` uses them, committed without them.
     #[cfg(unix)]
     fn repo_with_user_filters(root: &Path) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -909,7 +818,6 @@ mod tests {
             assert!(names.contains(name), "{name}: {names:?}");
         }
         let marker = root.join("marker");
-        // `host_git` with the overrides `filter_args` would hold under `global`.
         let git = |repo: &Path, args: &[&str]| {
             let ok = host_git(repo)
                 .unwrap()
@@ -939,7 +847,6 @@ mod tests {
         git(&wt, &["status", "--porcelain"]);
         assert!(!marker.exists(), "a filter ran");
 
-        // Without the overrides the same checkout runs them.
         std::fs::remove_file(wt.join("a.txt")).unwrap();
         let ran = Command::new("git").arg("-C").arg(&wt).args(["reset", "-q", "--hard"]).envs(env).status().unwrap();
         assert!(marker.exists(), "control: filter not run ({ran})");
@@ -965,8 +872,6 @@ mod tests {
         assert!(ok, "git {args:?}");
     }
 
-    /// A repo at `<root>/base` with one commit and git's own linked worktree
-    /// of it at `<root>/wt`.
     fn base_and_worktree(root: &Path) -> (PathBuf, PathBuf) {
         let (base, wt) = (root.join("base"), root.join("wt"));
         std::fs::create_dir_all(&base).unwrap();
@@ -991,7 +896,6 @@ mod tests {
         assert_eq!(git_dirs(&base).unwrap(), (base.join(".git"), base.join(".git")));
         assert_eq!(git_dirs(&wt).unwrap(), (common.join("worktrees/wt"), common.clone()));
         check_repo(&wt).unwrap();
-        // git's relative form (`worktree.useRelativePaths`) resolves the same.
         std::fs::write(wt.join(".git"), "gitdir: ../base/.git/worktrees/wt\n").unwrap();
         std::fs::write(common.join("worktrees/wt/gitdir"), "../../../../wt/.git\n").unwrap();
         assert_eq!(git_dirs(&wt).unwrap().0, common.join("worktrees/wt"));
@@ -1007,35 +911,29 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         git_in(&other, &["init", "-q"]);
 
-        // A planted `gitdir:` at another repo's git dir.
         let checkout = root.join("checkout");
         std::fs::create_dir_all(&checkout).unwrap();
         std::fs::write(checkout.join(".git"), format!("gitdir: {}\n", other.join(".git").display())).unwrap();
         let err = refusal_of(&checkout);
         assert!(err.contains("not a linked worktree's"), "{err}");
 
-        // A planted `gitdir:` at a real worktree's admin dir: its back-pointer
-        // names `wt`, not this checkout.
         let admin = base.join(".git/worktrees/wt");
         std::fs::write(checkout.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
         let err = refusal_of(&checkout);
         assert!(err.contains("back-pointer does not name this checkout"), "{err}");
 
-        // A forged admin dir under `other` whose back-pointer names another
-        // checkout, then one that names this checkout but has no `commondir`.
-        let fake = other.join(".git/worktrees/x");
-        std::fs::create_dir_all(&fake).unwrap();
-        std::fs::write(fake.join("commondir"), "../..\n").unwrap();
-        std::fs::write(fake.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
-        std::fs::write(checkout.join(".git"), format!("gitdir: {}\n", fake.display())).unwrap();
+        let forged_admin = other.join(".git/worktrees/x");
+        std::fs::create_dir_all(&forged_admin).unwrap();
+        std::fs::write(forged_admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(forged_admin.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
+        std::fs::write(checkout.join(".git"), format!("gitdir: {}\n", forged_admin.display())).unwrap();
         let err = refusal_of(&checkout);
         assert!(err.contains("back-pointer does not name this checkout"), "{err}");
-        std::fs::write(fake.join("gitdir"), format!("{}\n", checkout.join(".git").display())).unwrap();
-        std::fs::remove_file(fake.join("commondir")).unwrap();
+        std::fs::write(forged_admin.join("gitdir"), format!("{}\n", checkout.join(".git").display())).unwrap();
+        std::fs::remove_file(forged_admin.join("commondir")).unwrap();
         let err = refusal_of(&checkout);
         assert!(err.contains("`commondir` does not name"), "{err}");
 
-        // A worktree's `commondir` pointing at another repo.
         std::fs::write(admin.join("commondir"), format!("{}\n", other.join(".git").display())).unwrap();
         let err = refusal_of(&wt);
         assert!(err.contains("`commondir` does not name"), "{err}");
@@ -1058,8 +956,6 @@ mod tests {
         std::fs::create_dir_all(&elsewhere).unwrap();
         let git = base.join(".git");
 
-        // `(path in the base's .git, whether it's a dir)`: each swapped for a
-        // symlink must refuse, from the base and from the linked worktree.
         for (rel, is_dir) in [("refs/heads", true), ("objects", true), ("index", false), ("refs/heads/main", false), ("objects/pack", true), ("logs/HEAD", false)] {
             let p = git.join(rel);
             let saved = root.join("saved");
@@ -1075,13 +971,11 @@ mod tests {
             check_repo(&base).unwrap();
         }
 
-        // In the worktree's own admin dir.
         symlink(elsewhere.join("f"), git.join("worktrees/wt/index.lock")).unwrap();
         let err = refusal_of(&wt);
         assert!(err.contains("worktrees/wt/index.lock is a symlink"), "{err}");
         std::fs::remove_file(git.join("worktrees/wt/index.lock")).unwrap();
 
-        // `.git` itself, as a dir symlink or a symlinked `gitdir:` file.
         let checkout = root.join("checkout");
         std::fs::create_dir_all(&checkout).unwrap();
         symlink(&git, checkout.join(".git")).unwrap();
@@ -1092,7 +986,6 @@ mod tests {
         let err = refusal_of(&checkout);
         assert!(err.contains(".git is a symlink"), "{err}");
 
-        // A symlinked parent path to the repo is fine.
         let via = root.join("via");
         symlink(&root, &via).unwrap();
         check_repo(&via.join("base")).unwrap();
@@ -1147,10 +1040,8 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Read-only sanity check against this checkout's real config:
-    /// `cargo test -- --ignored real_repo_passes`.
     #[test]
-    #[ignore]
+    #[ignore = "reads this checkout's real config; run with --ignored"]
     fn real_repo_passes() {
         check_repo(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
     }
@@ -1218,7 +1109,6 @@ mod tests {
         std::fs::write(&config, format!("[core]\n#{}\n", "x".repeat(MAX_CONFIG as usize))).unwrap();
         assert!(read_remotes(&repo, all).is_err());
 
-        // A linked worktree reads the common dir's config.
         std::fs::write(&config, "[remote \"origin\"]\n\turl = https://github.com/o/r\n").unwrap();
         let (base, wt) = base_and_worktree(&root.join("wt"));
         git_in(&base, &["remote", "add", "origin", "git@github.com:b/r"]);

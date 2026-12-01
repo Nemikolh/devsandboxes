@@ -1,3 +1,47 @@
+//! Verb modules and what they share.
+//!
+//! Every `--json` document is an [`Envelope`] carrying [`SCHEMA`], bumped on
+//! any breaking payload change, so consumers gate on it before reading `data`.
+//!
+//! Phase gates (docs/architecture/instances/lifecycle.md): `not_ready` is for
+//! verbs needing a ready instance (`start`; `rebuild --all` and autostart skip
+//! with it): still materializing, or failed, an interrupted one included.
+//! `no_container_yet` is `exec`'s and the dashboard terminal's: a failed or
+//! running lifecycle step passes, shelling in being how a failed
+//! `postCreateCommand` is debugged or a slow one watched. `in_flight` is for
+//! what must not touch an instance a live process is materializing (`rm` even
+//! forced, `rename`, `rebuild`); failed and interrupted ones pass.
+//!
+//! `resolve_instance` takes an instance name, its persistent id (they diverge
+//! after a rename, and the id is what container and mount names show), a
+//! sandbox config name or a repository (folder basename). An exact instance
+//! name or id wins outright: with instances `web` and `web-2` of sandbox
+//! `web`, `web` means the instance, not an ambiguity that fails off a TTY and
+//! prompts on one (a programmatic caller's pty is a TTY). The exact tier can
+//! still hold two entries (a renamed instance's id equal to another's name);
+//! that stays ambiguous. Only without an exact match are the sandbox and
+//! folder matches collected. Zero matches, or an ambiguous one off a TTY,
+//! bail; a TTY prompts. `resolve_instance_noninteractive` is for callers
+//! where prompting is impossible or wrong though stdin is a TTY: the daemon's
+//! forward registry owns no console, so a prompt would block a `forwards.add`
+//! forever, and `devsandbox inbox` falls back to a thread's last-known name.
+//! The errors and `instance_matches` are shared with the daemon's
+//! `instances.resolve`, so a client prints and offers what the in-process CLI
+//! would. `resolve_container` falls back to an exact devsandbox container
+//! name, with or without the prefix, so service containers are reachable.
+//!
+//! There is one drift rule, `drift_decision`, for `rebuild`, `start`'s
+//! `warn_on_drift`, `services` and the snapshot's service join
+//! (`snapshot::build_service_rows`, over labels the `ps` listing already
+//! carries, saving a per-container `inspect`). A container has drifted when a
+//! recorded label is present and differs from what the current config
+//! produces; the build label counts only when the expected build hash is
+//! non-empty. A missing label (a pre-upgrade container, or an image-based
+//! sandbox's empty build hash) is never drift, which keeps old containers from
+//! flapping. `rebuild`'s "config label gone, rebuild anyway" recovery stays
+//! local to `needs_rebuild`. `confirm` answers `false` without asking when
+//! stdin isn't a terminal, so its callers never block.
+
 #[cfg(unix)]
 pub mod access;
 pub mod autostart;
@@ -43,12 +87,8 @@ use crate::ask::{self, Answer, Choice};
 use crate::runtime::{backend, NAME_PREFIX};
 use crate::state::{Instance, PhaseView, Progress, State};
 
-/// Current JSON schema version of every `--json` document. Bump on any
-/// breaking payload change.
 pub(crate) const SCHEMA: u32 = 1;
 
-/// Wraps every `--json` payload so consumers can gate on the schema version
-/// before reading `data`.
 #[derive(serde::Serialize)]
 pub(crate) struct Envelope<T: serde::Serialize> {
     schema: u32,
@@ -61,10 +101,6 @@ impl<T: serde::Serialize> Envelope<T> {
     }
 }
 
-/// Why `key` isn't a ready instance (docs/architecture/instances/lifecycle.md),
-/// for verbs that need one (`start`; `rebuild --all` and autostart skip with
-/// it): still being materialized, or failed (an interrupted one included).
-/// `None` = ready. `view` is [`Instance::phase_view`].
 pub(crate) fn not_ready(key: &str, view: Option<&PhaseView>) -> Option<String> {
     match view? {
         PhaseView::InFlight(label) => Some(format!("`{key}` is still {}", doing(label))),
@@ -75,10 +111,6 @@ pub(crate) fn not_ready(key: &str, view: Option<&PhaseView>) -> Option<String> {
     }
 }
 
-/// Why `exec` (and the dashboard's terminal) can't reach `key`'s container:
-/// it doesn't exist yet, or a failure came before it did. A failed or
-/// still-running lifecycle step passes: shelling in is how a failed
-/// `postCreateCommand` gets debugged, or a slow one watched. `None` = go.
 pub(crate) fn no_container_yet(key: &str, view: Option<&PhaseView>) -> Option<String> {
     let pre = |label: &str| matches!(label, "preparing" | "building" | "creating");
     match view? {
@@ -88,9 +120,6 @@ pub(crate) fn no_container_yet(key: &str, view: Option<&PhaseView>) -> Option<St
     }
 }
 
-/// Why `key` can't be touched at all right now: a live process is
-/// materializing it (`rm`, even forced, `rename`, `rebuild`). Failed and
-/// interrupted ones pass. `None` = not in flight.
 pub(crate) fn in_flight(key: &str, progress: Option<&Progress>, view: Option<&PhaseView>) -> Option<String> {
     match (progress, view) {
         (Some(p), Some(PhaseView::InFlight(label))) => Some(format!(
@@ -102,8 +131,6 @@ pub(crate) fn in_flight(key: &str, progress: Option<&Progress>, view: Option<&Ph
     }
 }
 
-/// A phase label as "what it's doing": the named phases read as verbs
-/// (`building`), a lifecycle step is a noun (`running postCreateCommand`).
 pub(crate) fn doing(label: &str) -> String {
     match label {
         "preparing" | "building" | "creating" => label.to_string(),
@@ -111,26 +138,10 @@ pub(crate) fn doing(label: &str) -> String {
     }
 }
 
-/// Resolve a user-supplied `name` to a single instance key. `name` may be an
-/// instance name, its persistent id (they diverge after a rename — the id is
-/// what container/mount names show), a sandbox config name, or a repository
-/// (folder basename). An exact instance name or id wins outright: with
-/// instances `web` and `web-2` of sandbox `web`, `web` must mean the instance,
-/// not an ambiguity that fails off a TTY and prompts on one (a programmatic
-/// caller's pty is a TTY). Only when nothing matches exactly is every instance
-/// the sandbox or folder name could refer to collected. Zero matches or (on a
-/// non-TTY) an ambiguous match bail; a TTY prompts interactively. Shared by
-/// every verb taking an instance `<name>` (`exec`, `rm`, `stop`, …).
 pub(crate) fn resolve_instance(state: &State, name: &str) -> Result<String> {
     resolve_instance_with(state, name, std::io::stdin().is_terminal())
 }
 
-/// Non-interactive [`resolve_instance`]: an ambiguous `name` bails instead of
-/// prompting. For callers where prompting is impossible or wrong even though
-/// stdin is a TTY — the daemon's forward registry (`serve::forwards`) owns no
-/// console, and a prompt there would block a `forwards.add` forever — and
-/// `devsandbox inbox`, whose owner falls back to a thread's last-known name
-/// rather than asking.
 pub(crate) fn resolve_instance_noninteractive(state: &State, name: &str) -> Result<String> {
     resolve_instance_with(state, name, false)
 }
@@ -150,26 +161,18 @@ fn resolve_instance_with(state: &State, name: &str, interactive: bool) -> Result
     }
 }
 
-/// The no-match error, shared with the daemon's `instances.resolve` so a
-/// client prints what the in-process CLI would.
 pub(crate) fn no_instance_matches(name: &str) -> String {
     format!("no sandbox instance matches `{name}` (see `devsandbox ps -a`)")
 }
 
-/// The off-a-TTY ambiguity error, shared with the verb client.
 pub(crate) fn ambiguous_instance(name: &str, matches: &[String]) -> String {
     format!("`{name}` is ambiguous: {}", matches.join(", "))
 }
 
-/// The TTY prompt among several matches, shared with the verb client.
 pub(crate) fn ambiguous_prompt(name: &str) -> String {
     format!("`{name}` matches multiple instances")
 }
 
-/// Every instance key `name` could mean, sorted, in [`resolve_instance`]'s
-/// tiers: the exact ones if any, else the sandbox / folder ones. Shared with
-/// the daemon's `instances.resolve`, so a client picking among them (on its
-/// own TTY) sees what the CLI would have offered.
 pub(crate) fn instance_matches(state: &State, name: &str) -> Vec<String> {
     let keys = |pred: &dyn Fn(&str, &Instance) -> bool| -> Vec<String> {
         let mut keys: Vec<String> = state
@@ -181,8 +184,6 @@ pub(crate) fn instance_matches(state: &State, name: &str) -> Vec<String> {
         keys.sort();
         keys
     };
-    // The exact tier can still hold two entries (a renamed instance's id equal
-    // to another's name); that stays ambiguous rather than guessing.
     let matches = keys(&|instance, info| instance == name || info.instance_id == name);
     if !matches.is_empty() {
         return matches;
@@ -190,10 +191,6 @@ pub(crate) fn instance_matches(state: &State, name: &str) -> Vec<String> {
     keys(&|_, info| info.sandbox == name || info.folder.file_name().is_some_and(|f| f == name))
 }
 
-/// Resolve `name` to a container: an instance (same rules as
-/// [`resolve_instance`]) or, when no instance matches, an exact devsandbox
-/// container name with or without the `devsandbox-` prefix — so service
-/// containers are reachable too. Shared by `logs` and `inspect`.
 pub(crate) fn resolve_container(state: &State, name: &str) -> Result<String> {
     let instance_err = match resolve_instance(state, name) {
         Ok(key) => {
@@ -212,20 +209,6 @@ pub(crate) fn resolve_container(state: &State, name: &str) -> Result<String> {
         .ok_or(instance_err)
 }
 
-/// The single drift rule shared by every comparison site (`rebuild`, `start`'s
-/// `warn_on_drift`, `services`, and the instance snapshot) so they can't
-/// diverge. A container has drifted when either recorded label is present
-/// *and* differs from what the current config produces:
-///
-/// - config: label `Some(h)` and `h != expected_config`.
-/// - build:  label `Some(h)` and `expected_build` non-empty and `h != expected_build`.
-///
-/// A missing label (pre-upgrade container, or an image-based sandbox that
-/// carries an empty build hash) or an empty expected build hash contributes no
-/// drift — the lenient rule that keeps old containers from flapping.
-///
-/// `rebuild`'s "config label gone → rebuild anyway" recovery is *not* folded in
-/// here; it stays local to `needs_rebuild`.
 pub(crate) fn container_drifted(
     container: &str,
     expected_config: &str,
@@ -242,12 +225,6 @@ pub(crate) fn container_drifted(
     ))
 }
 
-/// The pure drift decision behind [`container_drifted`], split out so it can be
-/// table-tested without a runtime. See [`container_drifted`] for the rule.
-///
-/// Shared with the snapshot's service join (`snapshot::build_service_rows`),
-/// which applies the same rule against the labels already carried by the `ps`
-/// listing rather than paying a per-container `inspect`.
 pub(crate) fn drift_decision(
     config_label: Option<&str>,
     expected_config: &str,
@@ -260,8 +237,6 @@ pub(crate) fn drift_decision(
     config_drift || build_drift
 }
 
-/// Yes / No on stderr, No preselected; a cancel is No. `false` without
-/// asking when stdin isn't a terminal: callers rely on that to never block.
 pub(crate) fn confirm(prompt: &str) -> Result<bool> {
     if !std::io::stdin().is_terminal() {
         return Ok(false);
@@ -269,7 +244,6 @@ pub(crate) fn confirm(prompt: &str) -> Result<bool> {
     Ok(choose(prompt, &[("Yes", 'y'), ("No", 'n')], 1)? == Some(0))
 }
 
-/// One of `options` on stderr, the first preselected; a cancel is an error.
 pub(crate) fn pick(prompt: &str, options: &[&str]) -> Result<usize> {
     let choices: Vec<Choice> = options.iter().map(|o| Choice::new(*o)).collect();
     match ask::select(prompt, &choices, 0)? {
@@ -278,8 +252,6 @@ pub(crate) fn pick(prompt: &str, options: &[&str]) -> Result<usize> {
     }
 }
 
-/// `question` with `(label, hotkey)` answers, `default` preselected;
-/// `None`: cancelled. Asks whatever stdin is: callers gate on a TTY.
 pub(crate) fn choose(question: &str, choices: &[(&str, char)], default: usize) -> Result<Option<usize>> {
     let choices: Vec<Choice> = choices.iter().map(|(label, key)| Choice::new(*label).hotkey(*key)).collect();
     Ok(match ask::select(question, &choices, default)? {
@@ -312,13 +284,12 @@ mod tests {
     }
 
     #[test]
-    fn exec_waits_only_for_the_container() {
+    fn exec_waits_only_for_the_container_a_lifecycle_step_leaves_it_there_to_debug() {
         assert_eq!(no_container_yet("web", None), None);
         let building = PhaseView::InFlight("building".into());
         assert_eq!(no_container_yet("web", Some(&building)).unwrap(), "`web` is still building: no container yet");
         let pre = PhaseView::Failed { at: "creating".into(), error: "boom".into() };
         assert!(no_container_yet("web", Some(&pre)).unwrap().starts_with("`web` failed at creating"));
-        // A lifecycle step, running or failed: the container is there to debug.
         let step = PhaseView::InFlight("postCreateCommand".into());
         assert_eq!(no_container_yet("web", Some(&step)), None);
         let failed = PhaseView::Failed { at: "postCreateCommand".into(), error: "exit 1".into() };
@@ -333,7 +304,6 @@ mod tests {
             in_flight("web", Some(&p), Some(&live)).unwrap(),
             "`web` is still building (pid 4242): wait for it, or Ctrl-C it"
         );
-        // Interrupted (dead pid) or failed: removable, renamable, rebuildable.
         let dead = PhaseView::Failed { at: "building".into(), error: "interrupted".into() };
         assert_eq!(in_flight("web", Some(&p), Some(&dead)), None);
         assert_eq!(in_flight("web", None, None), None);
@@ -341,23 +311,14 @@ mod tests {
 
     #[test]
     fn drift_rule_covers_label_presence_and_expected_emptiness() {
-        // (config_label, expected_config, build_label, expected_build) → drift.
-        // "cfg" matches expected config; "b" matches expected build.
         let cases: &[(Option<&str>, &str, Option<&str>, &str, bool)] = &[
-            // No labels at all → no drift regardless of expected.
             (None, "cfg", None, "b", false),
             (None, "cfg", None, "", false),
-            // Config label present and matching, build absent → no drift.
             (Some("cfg"), "cfg", None, "b", false),
-            // Config label present and differing → drift (even with empty build).
             (Some("old"), "cfg", None, "", true),
-            // Build label present, non-empty expected, differing → drift.
             (Some("cfg"), "cfg", Some("old"), "b", true),
-            // Build label present but expected build empty → build contributes nothing.
             (Some("cfg"), "cfg", Some("anything"), "", false),
-            // Build label present and matching → no drift.
             (Some("cfg"), "cfg", Some("b"), "b", false),
-            // Build label absent, non-empty expected → no drift (missing label lenient).
             (Some("cfg"), "cfg", None, "b", false),
         ];
         for &(cfg_label, exp_cfg, build_label, exp_build, want) in cases {
@@ -369,7 +330,6 @@ mod tests {
         }
     }
 
-    /// State with two instances of the same sandbox, in two folders.
     fn state() -> State {
         let mut state = State::default();
         let mk = |sandbox: &str, folder: &str| Instance {
@@ -480,8 +440,6 @@ mod tests {
 
     #[test]
     fn matches_persistent_id_after_rename() {
-        // Renamed instance: key `new-name`, id `web-aaaa` — the id (what the
-        // container name shows) still resolves to the entry.
         let mut s = State::default();
         let mut info = state().instances.remove("web-aaaa").unwrap();
         info.instance_id = "web-aaaa".into();
@@ -497,10 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_sandbox_name_errors_without_tty() {
-        // Two instances share sandbox `web`; non-interactive resolution must
-        // bail rather than prompt (interactivity is injected so the test does
-        // not depend on whether cargo test itself has a TTY).
+    fn ambiguous_sandbox_name_errors_without_tty_instead_of_prompting() {
         let s = state();
         let err = resolve_instance_with(&s, "web", false).unwrap_err().to_string();
         assert!(err.contains("is ambiguous"), "{err}");
@@ -508,8 +463,6 @@ mod tests {
         assert!(err.contains("web-bbbb"), "{err}");
     }
 
-    /// Instances `web` and `web-2` of sandbox `web`: `web` is the instance,
-    /// even interactively (no prompt), and the sandbox tier never runs.
     #[test]
     fn exact_name_beats_sandbox_name() {
         let mut s = state();
@@ -522,19 +475,15 @@ mod tests {
         assert_eq!(resolve_instance_with(&s, "web-2", false).unwrap(), "web-2");
     }
 
-    /// A persistent id beats a folder basename it happens to equal.
     #[test]
     fn exact_id_beats_folder_basename() {
         let mut s = state();
-        // `web-bbbb` lives in folder `other`; rename `web-aaaa` so its id is `other`.
         let mut a = s.instances.remove("web-aaaa").unwrap();
         a.instance_id = "other".into();
         s.instances.insert("renamed".into(), a);
         assert_eq!(resolve_instance_with(&s, "other", false).unwrap(), "renamed");
     }
 
-    /// An id equal to another instance's name is an exact-tier tie: ambiguous,
-    /// not silently one of them.
     #[test]
     fn exact_tier_tie_is_ambiguous() {
         let mut s = state();
@@ -545,7 +494,6 @@ mod tests {
         assert!(err.contains("is ambiguous: renamed, web-bbbb"), "{err}");
     }
 
-    /// The matches `instances.resolve` returns: one tier, sorted.
     #[test]
     fn instance_matches_lists_the_winning_tier_sorted() {
         let s = state();

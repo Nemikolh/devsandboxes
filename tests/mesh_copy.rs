@@ -2,7 +2,8 @@
 //! config's copy that isn't at its signed head, at each building command's
 //! entry (`fleet::mesh::check_root`), with no daemon and no container
 //! runtime: what the dispatcher's subprocesses and the CLI's in-process
-//! fallback run.
+//! fallback run. The copy is one no install wrote and no log signed; an edited
+//! one is `fleet::mesh`'s unit tests' (the same function decides).
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -13,8 +14,6 @@ fn building_verbs_refuse_an_unsigned_copy_in_process() {
     let base: PathBuf = std::env::temp_dir().join(format!("dsv-e2e-mesh-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let data = base.join("data");
-    // A copy no install wrote and no log signed (an edited one is
-    // `fleet::mesh`'s unit tests': the same function decides).
     let copy = data.join("devsandbox/mesh/tree/cfg");
     std::fs::create_dir_all(copy.join("sub")).unwrap();
     std::fs::write(copy.join("devsandboxes.toml"), "[sandbox.web]\nimage = \"alpine\"\nfolder = \".\"\n\n[services.db]\nimage = \"postgres\"\n").unwrap();

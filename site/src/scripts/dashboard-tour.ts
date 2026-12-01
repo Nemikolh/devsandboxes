@@ -8,20 +8,20 @@
  *   viewport (35% down on wide screens, just under the pinned widget on
  *   narrow ones); the topmost section on the band wins.
  * - Once the reader plays with the widget, the tour stops driving it and
- *   drops the highlight, until another section becomes active.
+ *   drops the highlight, until another section becomes active. Input is
+ *   flagged by capture listeners on the tour, which run before the widget's
+ *   own, so the flag is up while that input's state change commits.
  * - Wide screens (`WIDE`) get a playable widget; narrow ones a picture,
- *   zoomed to fit the column and capped to a share of the viewport height.
+ *   zoomed to fit the column and capped to a share of the viewport height,
+ *   hidden from assistive tech since the text says everything it shows.
  *   Both are decided at load, like the landing stage.
  */
 import { activeSection, isSceneId, SCENES, type SceneId, sceneState } from '../lib/dashboard-tour';
 import { mountMiniTui } from './mini-tui';
 
 const WIDE = '(min-width: 1100px)';
-/** Width the narrow layout renders the widget at before zooming it down. */
 const NARROW_WIDTH = 560;
-/** Most of the viewport height the pinned narrow widget may take. */
 const NARROW_MAX_VH = 0.4;
-/** Where the activation band sits on wide screens, as a share of the viewport height. */
 const WIDE_LINE = 0.35;
 
 for (const tour of document.querySelectorAll<HTMLElement>('[data-dash-tour]')) init(tour);
@@ -35,7 +35,6 @@ function init(tour: HTMLElement) {
 
   const wide = window.matchMedia(WIDE).matches;
   if (!wide) {
-    // A picture here: the text says everything the widget shows.
     root.removeAttribute('aria-describedby');
     stage.setAttribute('aria-hidden', 'true');
   }
@@ -44,8 +43,7 @@ function init(tour: HTMLElement) {
   const regions = [...root.querySelectorAll<HTMLElement>('[data-tui-region]')];
 
   let active = 0;
-  /** The reader took over the widget since the section became active. */
-  let manual = false;
+  let readerTookOver = false;
 
   function highlight(scene: SceneId | null) {
     const on = new Set<string>(scene ? SCENES[scene].regions : []);
@@ -55,14 +53,12 @@ function init(tour: HTMLElement) {
 
   function show(i: number) {
     active = i;
-    manual = false;
+    readerTookOver = false;
     steps.forEach((el, j) => el.toggleAttribute('data-active', j === i));
     widget.setState(sceneState(scenes[i]));
     highlight(scenes[i]);
   }
 
-  // Input reaches the widget's own listeners after these (capture on an
-  // ancestor), so the flag is up while that input's state change commits.
   let input = false;
   const mark = (e: Event) => {
     if (!root.contains(e.target as Node)) return;
@@ -72,8 +68,8 @@ function init(tour: HTMLElement) {
   tour.addEventListener('keydown', mark, { capture: true });
   tour.addEventListener('click', mark, { capture: true });
   widget.subscribe((s, prev) => {
-    if (!input || manual || s === prev) return;
-    manual = true;
+    if (!input || readerTookOver || s === prev) return;
+    readerTookOver = true;
     highlight(null);
   });
 
@@ -91,7 +87,6 @@ function init(tour: HTMLElement) {
     tour.style.setProperty('--tour-stage-h', `${Math.ceil(stage!.getBoundingClientRect().height)}px`);
   }
 
-  // The activation band, rebuilt when the viewport or the pinned stage changes size.
   let observer: IntersectionObserver | undefined;
   const crossing = new Map<Element, boolean>();
   function observe() {

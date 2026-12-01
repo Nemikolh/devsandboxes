@@ -1,3 +1,32 @@
+//! `devsandbox exec`: a command, the login shell or a session (`--attach`,
+//! `--sessions`, `--end`) in an instance, or a command in a service container.
+//! The argv builders ([`exec_argv_with`], [`ExecContext`],
+//! [`ssh_auth_sock_env`], [`SHELL_FALLBACK_CMD`]) are shared with the
+//! dashboard's integrated terminal, lifecycle execs and fleet `PTY` sessions
+//! so they can't drift; the ssh-agent decision is a pure function of a probed
+//! `host_agent`, so tests need no env mutation. Relay mode injects
+//! `SSH_AUTH_SOCK` only with a live host agent, so ssh never meets a dead
+//! socket; mount mode always does (the bind was decided at `run`).
+//!
+//! The shell probes zsh, then bash, then `sh`: images are often minimal.
+//! A session id is `valid_run_id`-shaped so a name sort is start order; its
+//! hex is std's per-process random hash, since a collision would attach to
+//! the other session (1 in 65536 among one instance's sessions started in the
+//! same second). An attach without an id counts attached sessions too:
+//! `attached` only means a client is connected, and the one docker leaves
+//! behind after its terminal went stays connected
+//! (docs/architecture/helper/in-container.md, *Sessions*).
+//!
+//! A tty exec records this host as the instance's attachment (its opens come
+//! here); a non-tty one (a script, cron, an agent) records nothing, so it
+//! can't take a user's opens away. The ssh-agent relay ([`AgentRelay`], also
+//! held by lifecycle commands) never fails the command and keeps its daemon
+//! connection open while it runs; failures go to stderr after the command, so
+//! stdout stays clean for `run --json`. A lifecycle command waits past the
+//! bridge's own 10 s handshake timeout, so a timed-out handshake still says
+//! so. `--reserve-255` (the reconnect loops over ssh) reports a program's 255
+//! as 254, so 255 only ever means ssh.
+
 use std::io::IsTerminal;
 
 use anyhow::{bail, Context, Result};
@@ -8,55 +37,28 @@ use crate::runtime::backend;
 use crate::runtime::procs::{parse_session, Session};
 use crate::state::{Instance, State};
 
-/// In-container login shell, as argv pieces: what `exec <name>` with no
-/// command runs, and what the dashboard's integrated terminal opens. Images
-/// are often minimal (no bash, no login profile wired up), so probe zsh first
-/// (most devsandboxes ship it), then bash, and fall back to POSIX `sh`, all as
-/// login shells. Shared so a CLI shell, a dashboard tab, and a programmatic
-/// pty consumer spawning `devsandbox exec <name>` all get the same shell.
 pub const SHELL_FALLBACK_CMD: [&str; 3] = [
     "sh",
     "-lc",
     "command -v zsh >/dev/null 2>&1 && exec zsh -l; command -v bash >/dev/null 2>&1 && exec bash -l; exec sh -l",
 ];
 
-/// What one `devsandbox exec` does in its instance.
 pub enum Exec<'a> {
-    /// Run `command` (empty: the login shell), through a session when
-    /// [`session_for`] says so; `session` is the caller's id (`--session`).
     Run { interactive: bool, tty: bool, command: &'a [String], session: Option<&'a str> },
-    /// `--attach [ID]`: attach to session `ID`, or to the one
-    /// [`choose_session`] picks.
     Attach(Option<&'a str>),
-    /// `--sessions`: the helper's `session ls`.
     Sessions,
-    /// `--end ID`: end session `ID` (the helper's `session rm`).
     End(&'a str),
-    /// `--service NAME`: `command` (empty: the login shell) in the container
-    /// of service `service` the instance uses, `-i -t`, never a session.
     Service { service: &'a str, command: &'a [String] },
 }
 
-/// CLI entry point: run the command, then exit the process with its status
-/// ([`reported_code`] under `reserve_255`).
 pub fn exec(name: &str, what: Exec, reserve_255: bool) -> Result<()> {
     std::process::exit(reported_code(exec_status(name, what)?, reserve_255));
 }
 
-/// The exit code `exec` reports for the command's `code`. `reserve_255`
-/// (the hidden `--reserve-255`, passed by the reconnect loops over ssh,
-/// `serve::machines::cli::Reconnect`): ssh exits 255 when the connection
-/// fails, and a reconnect's attach to an ended session reports the program's
-/// recorded code, so a program that exited 255 would look like a lost
-/// connection forever. It reports 254 instead: lossy, but 255 then only ever
-/// means ssh.
 pub(crate) fn reported_code(code: i32, reserve_255: bool) -> i32 {
     if reserve_255 && code == 255 { 254 } else { code }
 }
 
-/// Run `what` inside the matching instance and return its exit code. An
-/// empty command opens the login shell ([`SHELL_FALLBACK_CMD`]) with
-/// [`shell_flags`] defaults.
 pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
     let state = State::load()?;
     let key = resolve_instance(&state, name)?;
@@ -77,7 +79,6 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
             if !super::services::container_running(&container) {
                 bail!("service `{service}` of `{key}` isn't running ({container})");
             }
-            // Through its instance: where the instance's opens go.
             #[cfg(unix)]
             let _attach = crate::serve::client::attach_hold(&instance.instance_id, None);
             backend().run_inherit(&refs(&service_exec_argv(&container, command)))
@@ -143,9 +144,6 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
     }
 }
 
-/// The container of service `service` instance `key` uses, from the
-/// instance's own config root (`port::service_container_for`, as the
-/// forwards and a fleet worker derive it).
 fn instance_service_container(key: &str, instance: &Instance, state: &State, service: &str) -> Result<String> {
     let Some(dir) = instance.config_dir.as_deref() else {
         bail!("`{key}` has no config root recorded, so its services can't be found");
@@ -155,9 +153,6 @@ fn instance_service_container(key: &str, instance: &Instance, state: &State, ser
     super::port::service_container_for(&config, state, &project, key, service).map_err(anyhow::Error::msg)
 }
 
-/// The runtime argv of a terminal in service container `container`:
-/// `exec -i -t <container>` and `command`, else the login shell, as the
-/// dashboard's service tabs run it.
 fn service_exec_argv(container: &str, command: &[String]) -> Vec<String> {
     let mut args: Vec<String> = ["exec", "-i", "-t", container].map(String::from).to_vec();
     if command.is_empty() {
@@ -172,20 +167,10 @@ fn refs(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
 }
 
-/// Run `command` in `instance` (instance `key`) with stdio inherited, under
-/// the ssh-agent relay when it applies; the runtime's exit code.
 fn run_in(key: &str, instance: &Instance, interactive: bool, tty: bool, command: &[String]) -> Result<i32> {
-    // Same gate as the `SSH_AUTH_SOCK` injection: relay mode with a host agent.
     let host_agent = crate::devsbd::relay_mode(instance) && has_host_agent();
-    // The daemon's bridge for the command's lifetime, asked for alongside it:
-    // the in-container daemon holds an agent client until the bridge attaches
-    // (docs/architecture/helper/in-container.md).
     #[cfg(unix)]
     let relay = host_agent.then(|| AgentRelay::start(key));
-    // On a terminal, this host's user is at the instance while the command
-    // runs: its opens come here (`instances.attach`, best effort). A
-    // non-tty exec (a script, cron, an agent) records nothing, so it can't
-    // take a user's opens away from where they are.
     #[cfg(unix)]
     let _attach = tty.then(|| crate::serve::client::attach_hold(&instance.instance_id, None)).flatten();
     let args = exec_argv_with(instance, interactive, tty, command, host_agent);
@@ -197,26 +182,12 @@ fn run_in(key: &str, instance: &Instance, interactive: bool, tty: bool, command:
     Ok(code)
 }
 
-/// The ssh-agent relay a CLI command holds while it runs in a container
-/// (`exec`, `start`'s postStartCommand, `run`'s lifecycle chain): a
-/// `bridges.ensure` to the daemon, which owns the one bridge per container
-/// (docs/architecture/helper/ssh-agent.md). Two shapes: [`start`](Self::start)
-/// (`exec`) asks on a background thread and never waits, since the poll
-/// normally bridged a running instance already; [`ready`](Self::ready)
-/// (lifecycle commands, which may `git clone` over ssh at once) waits for the
-/// bridge before the command starts. Either way the connection stays open
-/// while the command runs, which makes it a daemon holder, and nothing fails
-/// the command: a relay that isn't there is one `note:`.
 #[cfg(unix)]
 pub(crate) struct AgentRelay(std::thread::JoinHandle<Result<crate::serve::client::Conn>>);
 
-/// How long a lifecycle command waits for its bridge: past the bridge's own
-/// 10 s handshake timeout, so a timed-out handshake still says so.
 #[cfg(unix)]
 const LIFECYCLE_RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
 
-/// Why a waited relay isn't usable, if it isn't: `None` when ready, or when
-/// an older daemon couldn't wait (no answer either way).
 #[cfg(unix)]
 fn relay_note(ready: Option<crate::devsbd::bridge::Readiness>) -> Option<String> {
     match ready {
@@ -228,7 +199,6 @@ fn relay_note(ready: Option<crate::devsbd::bridge::Readiness>) -> Option<String>
 
 #[cfg(unix)]
 impl AgentRelay {
-    /// Ask for instance `key`'s bridge, reporting this process's agent.
     pub(crate) fn start(key: &str) -> AgentRelay {
         let key = key.to_string();
         AgentRelay(std::thread::spawn(move || {
@@ -237,11 +207,6 @@ impl AgentRelay {
         }))
     }
 
-    /// Ask for instance `key`'s bridge and wait (up to
-    /// [`LIFECYCLE_RELAY_WAIT`]) for its handshake, before a lifecycle command
-    /// starts. Not ready → the `note:` now, on stderr (stdout stays clean for
-    /// `run --json`); the command runs anyway. Hold the returned connection
-    /// until the command is over.
     pub(crate) fn ready(key: &str, container: &str) -> Option<crate::serve::client::Conn> {
         let agent = crate::devsbd::bridge::own_agent();
         let (conn, note) = Self::wait(key, agent.as_deref());
@@ -251,8 +216,6 @@ impl AgentRelay {
         conn
     }
 
-    /// [`ready`](Self::ready)'s wait, reporting `agent`, without the
-    /// printing: the connection, and why the relay isn't usable if it isn't.
     pub(crate) fn wait(
         key: &str,
         agent: Option<&std::path::Path>,
@@ -263,12 +226,6 @@ impl AgentRelay {
         }
     }
 
-    /// [`wait`](Self::wait) from inside the daemon (a dispatcher's child op):
-    /// reports no agent (its own `$SSH_AUTH_SOCK` is already its last
-    /// candidate, and reporting it would rank it above the clients' fresher
-    /// ones) and never starts a daemon
-    /// ([`ensure_bridge_running`](crate::serve::client::ensure_bridge_running)).
-    /// Why the relay isn't usable, if it isn't.
     pub(crate) fn wait_in_daemon(key: &str) -> Option<String> {
         let dir = match crate::serve::endpoint::socket_dir() {
             Ok(dir) => dir,
@@ -281,9 +238,6 @@ impl AgentRelay {
         }
     }
 
-    /// The command is over: wait for the request if it's still out, report
-    /// a failure (on stderr, after the command so it can't interleave with
-    /// its output; stdout stays clean for `run --json`) and hang up.
     pub(crate) fn finish(self, container: &str) {
         let result = self.0.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the request panicked")));
         if let Err(e) = result {
@@ -292,12 +246,6 @@ impl AgentRelay {
     }
 }
 
-/// `-i`/`-t` for a command-less (login shell) exec. Explicit flags are taken
-/// as given. With neither, the shell keeps stdin open (`-i`: without it the
-/// shell reads EOF and exits at once, so piping a script in still works) and
-/// gets a pseudo-TTY when stdin is a terminal (`-t`), which is what an
-/// interactive user or a pty-hosting consumer (node-pty, a GUI terminal) wants
-/// without having to know the flags.
 pub(crate) fn shell_flags(interactive: bool, tty: bool, stdin_tty: bool) -> (bool, bool) {
     if interactive || tty {
         (interactive, tty)
@@ -306,21 +254,10 @@ pub(crate) fn shell_flags(interactive: bool, tty: bool, stdin_tty: bool) -> (boo
     }
 }
 
-/// `-i`/`-t` for an exec with a command. Explicit flags are taken as given.
-/// With neither, both when this process is on a terminal (`terminal`: stdin
-/// and stdout), so `exec web claude` gets a TTY (its size, raw input, mouse)
-/// and a session like the shell does; any redirect (`exec web cat f > out`,
-/// a script, an agent's tool call) keeps plain piped stdio.
 pub(crate) fn command_flags(interactive: bool, tty: bool, terminal: bool) -> (bool, bool) {
     if interactive || tty { (interactive, tty) } else { (terminal, terminal) }
 }
 
-/// The session a `Run` exec goes through, if any: none without the helper
-/// (`helper`: `Instance::devsbd_arch` is `Some`); else the caller's id
-/// (`requested`, `--session`, whether or not there is a tty); else a fresh
-/// id from `mint` when the exec gets a tty: every interactive exec is
-/// resumable, every command-less one a new shell. Piped execs stay plain
-/// (nothing to re-attach to).
 fn session_for(helper: bool, tty: bool, requested: Option<&str>, mint: impl FnOnce() -> String) -> Option<String> {
     match requested {
         _ if !helper => None,
@@ -329,38 +266,23 @@ fn session_for(helper: bool, tty: bool, requested: Option<&str>, mint: impl FnOn
     }
 }
 
-/// The in-container command that creates session `id` running `command` and
-/// attaches to it (an `id` already live attaches instead). No `--cwd`: the
-/// supervisor starts in the client's cwd and env, which the runtime exec's
-/// `-w`/`-u`/`-e` set as for a plain exec. Also a machine's piped
-/// `exec --session` (`machines::cli::pipe_mode`).
 pub(crate) fn session_new_command(id: &str, command: &[String]) -> Vec<String> {
     let head = [crate::devsbd::BIN, "session", "new", "--id", id, "--"];
     head.iter().map(|s| s.to_string()).chain(command.iter().cloned()).collect()
 }
 
-/// The in-container command attaching to session `id` (also a machine's
-/// piped `exec --attach`: `machines::cli::attach_mode`).
 pub(crate) fn session_attach_command(id: &str) -> Vec<String> {
     [crate::devsbd::BIN, "session", "attach", id].iter().map(|s| s.to_string()).collect()
 }
 
-/// The runtime argv of the helper's `session <args>` in `instance` (`ls`,
-/// `rm <id>`), as its user: a session's socket and dir are its user's.
 fn session_argv(instance: &Instance, args: &[&str]) -> Vec<String> {
     let command: Vec<String> =
         [crate::devsbd::BIN, "session"].iter().chain(args).map(|s| s.to_string()).collect();
     exec_argv_with(instance, false, false, &command, false)
 }
 
-/// The helper's `NO_SESSION_EXIT` (`devsbd/src/sessions.rs`): no such
-/// session, for an attach (unknown or `lost`) and for `session rm`.
 pub(crate) const NO_SESSION_EXIT: i32 = 250;
 
-/// How `--end`'s `session rm <id>` in instance `key` went, from its exit
-/// `code` and `stderr`: the exit code, not the text, says the session isn't
-/// there ([`NO_SESSION_EXIT`]); any other failure carries stderr's last
-/// line (the helper's or the runtime's own reason).
 fn ended(key: &str, id: &str, code: i32, stderr: &str) -> Result<()> {
     match code {
         0 => Ok(()),
@@ -372,11 +294,6 @@ fn ended(key: &str, id: &str, code: i32, stderr: &str) -> Result<()> {
     }
 }
 
-/// A fresh session id at `now` (unix secs), in `control::valid_run_id`'s
-/// shape so a name sort is start order. The hex comes from std's
-/// per-process random hash keys (as `inbox`'s event ids): no dependency. A
-/// collision would attach to that other session, so the odds matter: 1 in
-/// 65536 among sessions of one instance started in the same second.
 pub(crate) fn mint_session_id(now: u64) -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -385,8 +302,6 @@ pub(crate) fn mint_session_id(now: u64) -> String {
     format!("{now:010}-{:04x}", h.finish() as u16)
 }
 
-/// `id` when it is a session id the helper accepts (checked here too, so a
-/// typo fails before any runtime call).
 pub(crate) fn checked_session_id(id: &str) -> Result<&str> {
     if !valid_run_id(id) {
         bail!("bad session id `{id}` (expected <unix secs:010>-<4 hex>, see --sessions)");
@@ -394,14 +309,6 @@ pub(crate) fn checked_session_id(id: &str) -> Result<&str> {
     Ok(id)
 }
 
-/// What an attach without an id chooses from, in a `devsbd session ls`
-/// listing (lines `<id> <state> <attached|detached|-> <started> <argv…>`),
-/// as `(session, line)`: the one detached running session when there is
-/// exactly one, else every running one, detached first. Attached ones count
-/// because `attached` only means a client is connected: the one docker
-/// leaves behind after its terminal went stays connected, and nothing in
-/// the container can tell (docs/architecture/helper/in-container.md,
-/// *Sessions*); attaching takes it over.
 pub(crate) fn attach_candidates(listing: &str) -> Vec<(Session, &str)> {
     let mut running: Vec<(Session, &str)> = listing
         .lines()
@@ -409,7 +316,6 @@ pub(crate) fn attach_candidates(listing: &str) -> Vec<(Session, &str)> {
         .map(|line| (parse_session(line), line))
         .filter(|(s, _)| s.running())
         .collect();
-    // Stable: listing order kept within each group.
     running.sort_by_key(|(s, _)| s.attached);
     if running.iter().filter(|(s, _)| !s.attached).count() == 1 {
         running.truncate(1);
@@ -417,8 +323,6 @@ pub(crate) fn attach_candidates(listing: &str) -> Vec<(Session, &str)> {
     running
 }
 
-/// `--attach` without an id: the one of [`attach_candidates`]; several →
-/// `pick` on a TTY (`tty`), else an error naming them; none → an error.
 pub(crate) fn choose_session(
     key: &str,
     listing: &str,
@@ -444,27 +348,16 @@ pub(crate) fn choose_session(
     }
 }
 
-/// Build the runtime `exec` argv for `instance`: the flags, workspace,
-/// remoteUser, env (`Instance::exec_env`: remoteEnv, then the saved
-/// `--env`), container, and command, in the order the CLI has
-/// always emitted them. Factored out so the dashboard's integrated terminal
-/// spawns the exact same command the CLI does and the two can't drift.
 pub fn exec_argv(
     instance: &Instance,
     interactive: bool,
     tty: bool,
     command: &[String],
 ) -> Vec<String> {
-    // Relay mode injects `SSH_AUTH_SOCK` only when the host has a live agent,
-    // so an agent-less exec doesn't point ssh at a dead socket; mount mode
-    // always injects (the bind decision was made at `run`). The probe lives
-    // outside the pure builder so tests need no env mutation.
     let host_agent = crate::devsbd::relay_mode(instance) && has_host_agent();
     exec_argv_with(instance, interactive, tty, command, host_agent)
 }
 
-/// Whether the host currently has a usable ssh-agent, for relay-mode
-/// `SSH_AUTH_SOCK` injection. Unix-only (the relay is); `false` elsewhere.
 #[cfg(unix)]
 pub(crate) fn has_host_agent() -> bool {
     crate::devsbd::bridge::has_host_agent()
@@ -474,15 +367,6 @@ pub(crate) fn has_host_agent() -> bool {
     false
 }
 
-/// The container-side `SSH_AUTH_SOCK` value to inject on an exec into
-/// `instance`, or `None` when no agent forwarding applies. The single source
-/// of truth shared by the CLI/TUI builder ([`exec_argv_with`]) and lifecycle
-/// execs (`run::exec_lifecycle`), so the two can't drift. Mount mode carries
-/// the target on `ssh_auth_sock` and always injects (the bind decision was
-/// made at `run`); relay mode uses the fixed target but only when a host agent
-/// is actually present, so an agent-less exec doesn't point ssh at a dead
-/// socket. `host_agent` is the probe result ([`has_host_agent`]), passed in so
-/// the rule stays a pure function tests can drive without env mutation.
 pub(crate) fn ssh_auth_sock_env(instance: &Instance, host_agent: bool) -> Option<&str> {
     match &instance.ssh_auth_sock {
         Some(sock) => Some(sock.as_str()),
@@ -493,31 +377,20 @@ pub(crate) fn ssh_auth_sock_env(instance: &Instance, host_agent: bool) -> Option
     }
 }
 
-/// Where and as whom a command runs in `instance`, and with what env: the
-/// workspace, the remote user (`None`: the container's own), and
-/// `Instance::exec_env` then `SSH_AUTH_SOCK` ([`ssh_auth_sock_env`]). What
-/// the runtime exec argv sets ([`exec_argv_with`]) and what a fleet `PTY`
-/// session is created with (`serve::fleet::pty`), so the two can't drift.
 pub(crate) struct ExecContext<'a> {
     pub cwd: &'a str,
     pub user: Option<&'a str>,
     pub env: Vec<(String, String)>,
 }
 
-/// [`ExecContext`] of `instance`; `host_agent` as for [`ssh_auth_sock_env`].
 pub(crate) fn exec_context(instance: &Instance, host_agent: bool) -> ExecContext<'_> {
     let mut env: Vec<(String, String)> = instance.exec_env().into_iter().collect();
-    // agent forwarding: the activating env var rides every exec, same as
-    // remote_env, via the shared rule (docs/architecture/helper/ssh-agent.md).
     if let Some(sock) = ssh_auth_sock_env(instance, host_agent) {
         env.push(("SSH_AUTH_SOCK".into(), sock.to_string()));
     }
     ExecContext { cwd: &instance.workspace, user: instance.remote_user.as_deref(), env }
 }
 
-/// Pure argv builder. `host_agent` says the host has a live agent (relay mode
-/// only); mount mode ignores it and injects unconditionally. For callers that
-/// probed it already (to ask the daemon for a bridge on the same answer).
 pub(crate) fn exec_argv_with(
     instance: &Instance,
     interactive: bool,
@@ -636,7 +509,6 @@ mod tests {
                 "/workspaces/repository-1",
                 "-u",
                 "vscode",
-                // BTreeMap iterates sorted: BAZ before FOO
                 "-e",
                 "BAZ=qux",
                 "-e",
@@ -648,7 +520,6 @@ mod tests {
         );
     }
 
-    /// The saved `--env` rides every exec, overriding remoteEnv on a clash.
     #[test]
     fn argv_includes_extra_env_over_remote_env() {
         let mut inst = instance();
@@ -679,17 +550,14 @@ mod tests {
         let mut inst = instance();
         inst.remote_env.insert("FOO".into(), "bar".into());
         inst.ssh_auth_sock = Some("/run/devsandbox/ssh-agent.sock".into());
-        // Mount mode injects regardless of the host-agent flag.
         assert_eq!(
             exec_argv_with(&inst, false, false, &["ls".into()], false),
             vec![
                 "exec",
                 "-w",
                 "/workspaces/repository-1",
-                // remote_env -e pairs come first,
                 "-e",
                 "FOO=bar",
-                // then SSH_AUTH_SOCK, before the container name.
                 "-e",
                 "SSH_AUTH_SOCK=/run/devsandbox/ssh-agent.sock",
                 "devsandbox-repo-abc1",
@@ -698,9 +566,6 @@ mod tests {
         );
     }
 
-    /// Relay mode (`devsbd_arch` set, no mount): inject the fixed target only
-    /// when a host agent is present. Unix-only — `relay_mode` is `false` off
-    /// unix, so no injection there.
     #[cfg(unix)]
     #[test]
     fn argv_relay_injects_only_with_host_agent() {
@@ -718,7 +583,6 @@ mod tests {
                 "ls",
             ]
         );
-        // No host agent → no SSH_AUTH_SOCK, so ssh doesn't hit a dead socket.
         assert_eq!(
             exec_argv_with(&inst, false, false, &["ls".into()], false),
             vec!["exec", "-w", "/workspaces/repository-1", "devsandbox-repo-abc1", "ls"]
@@ -742,21 +606,14 @@ mod tests {
     fn session_only_with_the_helper_and_a_tty_or_an_explicit_id() {
         let mint = || ID.to_string();
         let never = || -> String { panic!("minted") };
-        // No helper: plain exec, even with an explicit id (no session to make).
         assert_eq!(session_for(false, true, None, never), None);
         assert_eq!(session_for(false, true, Some("1790000000-0000"), never), None);
-        // Helper, no tty: a piped exec stays plain.
         assert_eq!(session_for(true, false, None, never), None);
-        // Helper and a tty (explicit `-t`, or the login-shell default on a
-        // terminal, both decided before): a fresh session.
         assert_eq!(session_for(true, true, None, mint).as_deref(), Some(ID));
-        // `--session`: the caller's id, tty or not.
         assert_eq!(session_for(true, false, Some("1790000000-0000"), never).as_deref(), Some("1790000000-0000"));
         assert_eq!(session_for(true, true, Some("1790000000-0000"), never).as_deref(), Some("1790000000-0000"));
     }
 
-    /// The command-less shell on a terminal: `shell_flags` gives `-t`, so a
-    /// session wraps the login shell, with the same `-w`/`-u`/`-e` flags.
     #[test]
     fn session_argv_wraps_the_command_after_the_plain_flags() {
         let mut inst = instance();
@@ -778,12 +635,9 @@ mod tests {
         assert_eq!(session_attach_command(ID), [crate::devsbd::BIN, "session", "attach", ID]);
         let plain = ["exec", "-w", "/workspaces/repository-1", "-u", "vscode", "-e", "FOO=bar", "devsandbox-repo-abc1", crate::devsbd::BIN, "session"];
         assert_eq!(session_argv(&inst, &["ls"]), [&plain[..], &["ls"][..]].concat());
-        // `--end`'s: the same user, no -i/-t.
         assert_eq!(session_argv(&inst, &["rm", ID]), [&plain[..], &["rm", ID][..]].concat());
     }
 
-    /// `--end`'s outcome comes from `session rm`'s code: 250 is no such
-    /// session (pointing at `--sessions`), any other failure says why.
     #[test]
     fn ending_a_session_reads_the_code() {
         assert!(ended("web", ID, 0, "").is_ok());
@@ -807,6 +661,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn minted_ids_sort_in_start_order() {
+        assert!(mint_session_id(9_999) < mint_session_id(10_000));
+        assert!(mint_session_id(1_790_000_000) < mint_session_id(1_790_000_001));
+    }
+
     const LISTING: &str = "\
 1790000000-0001 exited 0 - 2026-09-21T10:00:00Z sh -lc x
 1790000000-0002 running attached 2026-09-21T10:00:01Z zidane
@@ -815,7 +675,6 @@ mod tests {
 1790000000-0005 killed 9 - 2026-09-21T10:00:04Z sh
 ";
 
-    /// [`attach_candidates`]' ids for `listing`.
     fn candidate_ids(listing: &str) -> Vec<String> {
         attach_candidates(listing).into_iter().map(|(s, _)| s.id).collect()
     }
@@ -830,8 +689,6 @@ mod tests {
     const A2: &str = "1790000000-0002 running attached 2026-09-21T10:00:01Z zidane\n";
     const A7: &str = "1790000000-0007 running attached 2026-09-21T10:00:06Z sh\n";
 
-    /// The rule's table: one detached wins over attached ones; else one
-    /// running is it; else all running, detached first; ended/lost never.
     #[test]
     fn attach_candidates_follow_the_rule() {
         let cases: [(String, &[&str]); 7] = [
@@ -895,7 +752,6 @@ mod tests {
 
     #[test]
     fn shell_flags_default_only_without_explicit_flags() {
-        // Neither flag: stdin stays open, a TTY only when stdin is one.
         assert_eq!(shell_flags(false, false, true), (true, true));
         assert_eq!(shell_flags(false, false, false), (true, false));
         assert_eq!(shell_flags(true, false, true), (true, false));
@@ -907,23 +763,18 @@ mod tests {
     fn shell_fallback_cmd_probes_zsh_bash_sh() {
         assert_eq!(SHELL_FALLBACK_CMD[0], "sh");
         assert_eq!(SHELL_FALLBACK_CMD[1], "-lc");
-        // zsh probed before bash before sh, all as login shells.
         let at = |s: &str| SHELL_FALLBACK_CMD[2].find(s).unwrap();
         assert!(at("exec zsh -l") < at("exec bash -l"));
         assert!(at("exec bash -l") < at("exec sh -l"));
     }
 
-    /// The shared rule the CLI/TUI builder and lifecycle execs both consult.
     #[test]
     fn ssh_auth_sock_env_rule() {
-        // Mount mode: the recorded target, regardless of the host-agent flag.
         let mut mount = instance();
         mount.ssh_auth_sock = Some("/run/devsandbox/ssh-agent.sock".into());
         assert_eq!(ssh_auth_sock_env(&mount, false), Some("/run/devsandbox/ssh-agent.sock"));
         assert_eq!(ssh_auth_sock_env(&mount, true), Some("/run/devsandbox/ssh-agent.sock"));
 
-        // Relay mode (`devsbd_arch` set, no mount): the fixed target only when a
-        // host agent is present. Unix-only — `relay_mode` is `false` off unix.
         let mut relay = instance();
         relay.devsbd_arch = Some(crate::devsbd::Arch::X86_64);
         #[cfg(unix)]

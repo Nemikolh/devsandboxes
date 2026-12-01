@@ -109,8 +109,6 @@ pub struct Notification {
     pub params: Value,
 }
 
-/// A daemon or client version: the semver plus the binary's mtime, so a
-/// rebuilt dev binary with the same semver counts as newer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Version {
     pub semver: String,
@@ -118,14 +116,10 @@ pub struct Version {
 }
 
 impl Version {
-    /// This binary: `CARGO_PKG_VERSION` + the mtime (unix seconds) of the
-    /// binary this process runs ([`crate::exe::own_build_stamp`], not the
-    /// file now at its path), 0 when unknown.
     pub fn current() -> Self {
         Self { semver: env!("CARGO_PKG_VERSION").into(), build: crate::exe::own_build_stamp().unwrap_or(0) }
     }
 
-    /// Ordering key: `(major, minor, patch, build)`, compared lexicographically.
     fn key(&self) -> (u64, u64, u64, u64) {
         let (a, b, c) = semver_triple(&self.semver);
         (a, b, c, self.build)
@@ -136,8 +130,6 @@ impl Version {
     }
 }
 
-/// `"1.2.3"` → `(1, 2, 3)`. Each component's leading digits count (so
-/// `"0.7.0-rc1"` is `(0, 7, 0)`); missing or non-numeric parts are 0.
 pub fn semver_triple(s: &str) -> (u64, u64, u64) {
     let mut parts = s.split('.').map(|p| {
         let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
@@ -168,9 +160,7 @@ mod tests {
         assert!(v("0.6.0", 2).is_newer_than(&v("0.6.0", 1)));
         assert!(!v("0.6.0", 1).is_newer_than(&v("0.6.0", 1)));
         assert!(!v("0.6.0", 0).is_newer_than(&v("0.6.0", 1)));
-        // Numeric, not string: 0.10 > 0.9.
         assert!(v("0.10.0", 0).is_newer_than(&v("0.9.0", 99)));
-        // Semver wins over build.
         assert!(!v("0.5.9", 999).is_newer_than(&v("0.6.0", 1)));
     }
 
@@ -194,7 +184,6 @@ mod tests {
         );
         let handoff = HelloResult { handoff: true, ..quiet };
         assert_eq!(serde_json::to_string(&handoff).unwrap(), r#"{"version":"0.6.0","build":1,"protocol":1,"handoff":true}"#);
-        // A pre-API daemon's reply still parses.
         let old: HelloResult = serde_json::from_str(r#"{"version":"0.6.0","build":1}"#).unwrap();
         assert_eq!(old.protocol, 0);
 

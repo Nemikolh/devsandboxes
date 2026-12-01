@@ -1,4 +1,11 @@
 ---
+// Every page's `<html>`. Home passes `fullTitle`, other pages get the
+// ` — devsandboxes` suffix. `noindex` keeps a page out of search results:
+// leaving it out of the sitemap alone doesn't stop a linked page being
+// indexed. One brand card (`public/og.png`) for every page, by absolute URL as
+// crawlers need. The inline head script runs before first paint, so the
+// reader's agent shows without a flash of the default and JS-only chrome
+// (collapsed code) applies without a layout jump.
 import '@fontsource/dm-sans/400.css';
 import '@fontsource/dm-sans/500.css';
 import '@fontsource/dm-sans/600.css';
@@ -20,19 +27,15 @@ import { AGENT_STORAGE_KEY, AGENTS, DEFAULT_AGENT } from '../lib/agents';
 export interface Props {
   title: string;
   description: string;
-  /** Home passes its own full title; other pages get the ` — devsandboxes` suffix. */
   fullTitle?: boolean;
   ogType?: 'website' | 'article';
-  /** Kept out of search results; leaving a page out of the sitemap alone doesn't stop a linked page being indexed. */
   noindex?: boolean;
-  /** schema.org JSON-LD for the page, emitted as-is. */
   structuredData?: Record<string, unknown>;
 }
 
 const { title, description, fullTitle = false, ogType = 'article', noindex = false, structuredData } = Astro.props;
 const pageTitle = fullTitle ? title : `${title} — devsandboxes`;
 const canonical = new URL(Astro.url.pathname, Astro.site);
-// One brand card for every page (`public/og.png`, 1200×630); crawlers need an absolute URL.
 const ogImage = new URL('/og.png', Astro.site);
 const OG_IMAGE_ALT = 'devsandboxes, devcontainers for AI agents: Let agents loose. Safely.';
 ---
@@ -40,8 +43,6 @@ const OG_IMAGE_ALT = 'devsandboxes, devcontainers for AI agents: Let agents loos
 <!doctype html>
 <html lang="en" data-agent={DEFAULT_AGENT.id}>
   <head>
-    <!-- Before first paint, so the reader's agent shows without a flash of the default,
-         and JS-only chrome (collapsed code) applies without a layout jump. -->
     <script is:inline define:vars={{ key: AGENT_STORAGE_KEY, ids: AGENTS.map((a) => a.id) }}>
       document.documentElement.dataset.js = '';
       try {

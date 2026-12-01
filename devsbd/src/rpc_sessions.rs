@@ -17,6 +17,29 @@
 //! helper of another session wire). A caller that hangs up mid-attach
 //! detaches: the session runs on, a later attach gets it. All three methods
 //! are root only (`rpc_server::METHODS`).
+//!
+//! `session.attach` with `create` is `devsbd session new --id <id> --cwd <cwd>
+//! -- <argv>` run as `user` (the session's dir handed to them, its supervisor
+//! started as them like `run.start`'s, so the session and its `sock` are
+//! theirs); an id that is already a session attaches to it; without `create`,
+//! attach only. The stream's input then goes into the session and its output
+//! back as `stdout` until the end; `stdin` records go through a pipe into
+//! `sessions::join_end`'s input and `resize` records set what the relay's size
+//! fn answers (polled every `sessions::SIZE_POLL`). `signal` and anything else
+//! are ignored: a session's program gets signals from its terminal, as input
+//! bytes. When this attach created the session its first size read waits up to
+//! `FIRST_SIZE_WAIT` for the caller's first `resize` (sent right after the
+//! call, read on another thread), because the supervisor spawns the command
+//! once the hello and size come in (`sessions::Supervisor::await_creator`) so
+//! the program starts at the caller's size; a caller that sends none costs
+//! this once. Once the caller's `Eof` arrives, `HANGUP_POLL` checks whether it
+//! hung up altogether (the stream's `Close`, or the bridge gone; its `Eof`
+//! alone is not one). A hang-up shuts the session socket (`Link`, whichever of
+//! connect and hang-up comes second), so the relay ends as a lost connection:
+//! the supervisor drops its client and the session runs on. `Stdout::close`
+//! (before the handler returns) waits out a write in progress and drops later
+//! ones, so no `stdout` lands after the last record. The daemon outlives the
+//! session, so the supervisor it spawned is waited for.
 
 use std::io::{self, PipeWriter, Write};
 use std::net::Shutdown;
@@ -34,15 +57,8 @@ use crate::rpc_runs::{hand_over, lookup, reap, switch_user};
 use crate::rpc_server::{hung_up, Ctx, Out};
 use crate::sessions::{self, End, SizeFn};
 
-/// How often an attach whose caller sent its `Eof` checks whether the caller
-/// hung up altogether (the stream's `Close`, or the bridge gone).
 const HANGUP_POLL: Duration = Duration::from_millis(100);
 
-/// When this attach created the session, how long its first size read waits
-/// for the caller's first `resize` (sent right after the call, but read on
-/// another thread): the supervisor spawns the command once the hello and
-/// size come in (`sessions::Supervisor::await_creator`), so the program
-/// starts at the caller's size. A caller that sends none costs this once.
 const FIRST_SIZE_WAIT: Duration = Duration::from_millis(500);
 
 fn bad(msg: impl Into<String>) -> Record {
@@ -53,7 +69,6 @@ fn failed(e: impl ToString) -> Record {
     Record::error(code::FAILED, e.to_string())
 }
 
-/// The `id` param, a valid session id.
 fn id(call: &Call) -> Result<&str, Record> {
     let id = call.params.str("id").ok_or_else(|| bad(format!("{} needs `id`", call.method)))?;
     if !valid_run_id(id) {
@@ -62,7 +77,6 @@ fn id(call: &Call) -> Result<&str, Record> {
     Ok(id)
 }
 
-/// `session.attach`'s `create`.
 struct Create {
     argv: Vec<String>,
     cwd: Option<String>,
@@ -85,12 +99,6 @@ fn create_params(c: &Obj) -> Result<Create, Record> {
     Ok(Create { argv: argv.to_vec(), cwd: c.str("cwd").map(str::to_string), env, user })
 }
 
-/// `session.attach`: with `create`, as `devsbd session new --id <id> --cwd
-/// <cwd> -- <argv>` run as `user` (the session's dir handed to them, its
-/// supervisor started as them like `run.start`'s, so the session and its
-/// `sock` are theirs); an id that is already a session attaches to it.
-/// Without, attach only. Then relays the stream's input into the session and
-/// its output back as `stdout` until the end.
 pub fn attach(ctx: &Ctx, call: &Call, out: &mut Out) -> Record {
     let id = match id(call) {
         Ok(id) => id,
@@ -113,7 +121,6 @@ pub fn attach(ctx: &Ctx, call: &Call, out: &mut Out) -> Record {
         },
     };
     let end = relay(&ctx.sessions, id, child.as_mut(), stream);
-    // The daemon outlives the session: wait for the supervisor it spawned.
     if let Some(child) = child {
         reap(child);
     }
@@ -123,7 +130,6 @@ pub fn attach(ctx: &Ctx, call: &Call, out: &mut Out) -> Record {
     }
 }
 
-/// Create session `id` (`Ok(None)`: it exists, attach to it).
 fn start(ctx: &Ctx, id: &str, c: &Create) -> io::Result<Option<Child>> {
     sessions::create_with(&ctx.sessions, id, &c.argv, c.cwd.as_deref(), |id| {
         if let Some((a, _)) = &c.user {
@@ -152,9 +158,6 @@ fn end_record(id: &str, end: End) -> Record {
     Record::error(code, end.done(id).note.unwrap_or_default())
 }
 
-/// The session's socket, once connected, and whether the caller hung up:
-/// whichever comes second shuts the socket, so the relay ends as a lost
-/// connection (the supervisor drops its client, the session runs on).
 #[derive(Default)]
 struct Link {
     sock: Mutex<(Option<UnixStream>, bool)>,
@@ -180,10 +183,6 @@ impl Link {
     }
 }
 
-/// The session's output as `stdout` records on the RPC stream, from
-/// `sessions::relay`'s writer thread. [`Stdout::close`] (before the handler
-/// returns) waits out a write in progress and drops later ones, so nothing
-/// lands after the last record.
 #[derive(Clone)]
 struct Stdout(Arc<Mutex<Option<UnixStream>>>);
 
@@ -207,11 +206,6 @@ impl Write for Stdout {
     }
 }
 
-/// Be session `id`'s client over the RPC `stream`: its `stdin` records go
-/// through a pipe into `sessions::join_end`'s input, its `resize` records set
-/// what the relay's size fn answers (polled every `sessions::SIZE_POLL`),
-/// the session's output comes back as `stdout`. A hang-up shuts the session
-/// socket ([`Link`]).
 fn relay(root: &Path, id: &str, child: Option<&mut Child>, stream: UnixStream) -> io::Result<End> {
     let (stdin_r, stdin_w) = io::pipe()?;
     let size = Arc::new(Mutex::new(None::<(u16, u16)>));
@@ -246,16 +240,11 @@ fn relay(root: &Path, id: &str, child: Option<&mut Child>, stream: UnixStream) -
     Ok(end)
 }
 
-/// The caller's records after the `call`, until its input ends; then, until
-/// the attach ends, a watch for the caller hanging up altogether (its `Eof`
-/// alone is not one). `signal` and anything else are ignored: a session's
-/// program gets signals from its terminal, i.e. as input bytes.
 fn feed(mut stream: UnixStream, stdin: PipeWriter, size: &Mutex<Option<(u16, u16)>>, link: &Link) {
     let mut stdin = Some(stdin);
     loop {
         match rpc::read_record(&mut stream) {
             Ok(Some(Record::Stdin(bytes))) => {
-                // A failed write: the relay is over; keep reading to the end.
                 if stdin.as_mut().is_some_and(|w| w.write_all(&bytes).is_err()) {
                     stdin = None;
                 }
@@ -277,7 +266,6 @@ fn feed(mut stream: UnixStream, stdin: PipeWriter, size: &Mutex<Option<(u16, u16
     }
 }
 
-/// `session.ls`: `session ls`' lines.
 pub fn ls(ctx: &Ctx, _: &Call, _: &mut Out) -> Record {
     match sessions::ls(&ctx.sessions) {
         Ok(text) => Record::Result(Obj::new().with("sessions", text.lines().map(str::to_string).collect::<Vec<_>>())),
@@ -285,7 +273,6 @@ pub fn ls(ctx: &Ctx, _: &Call, _: &mut Out) -> Record {
     }
 }
 
-/// `session.rm`: as `devsbd session rm <id>`.
 pub fn rm(ctx: &Ctx, call: &Call, _: &mut Out) -> Record {
     let id = match id(call) {
         Ok(id) => id,
@@ -304,15 +291,13 @@ mod tests {
     use crate::proto::channel;
     use crate::rpc_server::tests::{ctx, pair_with, round_trip};
     use crate::rpc_server::METHODS;
-    use crate::sessions::tests::{meta, temp_root, test_supervisor, wait_for};
+    use crate::sessions::tests::{meta, short_temp_root_for_sun_path_limit, test_supervisor, wait_for};
     use std::fs;
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    /// A daemon serving the real table (as root) over sessions under `root`,
-    /// the test binary as their supervisor.
     fn host(root: &Path, as_root: bool) -> Arc<Mux> {
         let r = root.to_path_buf();
         pair_with(move || Ctx { sessions: r.clone(), session_supervisor: test_supervisor, ..ctx(as_root, METHODS) })
@@ -330,7 +315,6 @@ mod tests {
         Obj::new().with("argv", strings(&["sh", "-c", script]))
     }
 
-    /// One host-side caller of a held stream.
     struct Caller {
         s: UnixStream,
         recs: Vec<Record>,
@@ -367,7 +351,6 @@ mod tests {
             String::from_utf8_lossy(&bytes).into_owned()
         }
 
-        /// Read one record; false at the stream's end.
         fn read_one(&mut self) -> bool {
             match rpc::read_record(&mut self.s).expect("a record within the timeout") {
                 Some(rec) => {
@@ -387,7 +370,6 @@ mod tests {
             }
         }
 
-        /// Every record to the end; the last one.
         fn finish(&mut self) -> Record {
             while !self.ended && self.read_one() {}
             self.recs.iter().rev().find(|r| !matches!(r, Record::Stdout(_))).cloned().expect("a last record")
@@ -398,27 +380,53 @@ mod tests {
         matches!(rec, Record::Error { code, .. } if code == want)
     }
 
-    #[test]
-    fn create_attach_round_trip_and_ends() {
-        let root = temp_root("rpc-echo");
-        let user = host(&root, false);
-        let host = host(&root, true);
-        let id = "1790000000-0001";
-        let mut c = Caller::open(&host, 1, attach_call(id, Some(sh("read l; echo got:$l; exit 3"))));
+    fn finished_with_code_3(host: &Arc<Mux>, id: &str) -> Caller {
+        let mut c = Caller::open(host, 1, attach_call(id, Some(sh("read l; echo got:$l; exit 3"))));
         c.stdin("hi\n");
         c.send(Record::StdinEof);
         assert_eq!(c.finish(), Record::Exit(Exit::Code(3)), "{:?}", c.recs);
+        c
+    }
+
+    #[test]
+    fn create_attach_round_trip_ends_with_the_commands_exit_code() {
+        let root = short_temp_root_for_sun_path_limit("rpc-echo");
+        let host = host(&root, true);
+        let c = finished_with_code_3(&host, "1790000000-0001");
         assert!(c.stdout().contains("got:hi"), "{:?}", c.stdout());
-        // Ended: its code at once, attach only or with `create` (the id is taken).
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_ended_session_answers_its_code_at_once_attached_only_or_with_create() {
+        let root = short_temp_root_for_sun_path_limit("rpc-ended");
+        let host = host(&root, true);
+        let id = "1790000000-0001";
+        finished_with_code_3(&host, id);
         assert_eq!(round_trip(&host, 2, &[attach_call(id, None)]), [Record::Exit(Exit::Code(3))]);
         assert_eq!(round_trip(&host, 3, &[attach_call(id, Some(sh("exit 9")))]), [Record::Exit(Exit::Code(3))]);
-        // Unknown: `no-session`; bad params: `bad-request`.
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unknown_session_is_no_session_and_bad_params_are_bad_request() {
+        let root = short_temp_root_for_sun_path_limit("rpc-unknown");
+        let host = host(&root, true);
         let got = round_trip(&host, 4, &[attach_call("1790000000-ffff", None)]);
         assert!(matches!(&got[..], [r] if is_error(r, code::NO_SESSION)), "{got:?}");
         let got = round_trip(&host, 5, &[attach_call("../x", None)]);
         assert!(matches!(&got[..], [r] if is_error(r, code::BAD_REQUEST)), "{got:?}");
         let got = round_trip(&host, 6, &[attach_call("1790000000-0002", Some(Obj::new()))]);
         assert!(matches!(&got[..], [r] if is_error(r, code::BAD_REQUEST)), "{got:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ls_lists_and_rm_deletes_an_ended_session() {
+        let root = short_temp_root_for_sun_path_limit("rpc-ls-rm");
+        let host = host(&root, true);
+        let id = "1790000000-0001";
+        finished_with_code_3(&host, id);
         let ls = Record::Call(Call { method: "session.ls".into(), ..Call::default() });
         let got = round_trip(&host, 7, &[ls]);
         let [Record::Result(o)] = &got[..] else { panic!("{got:?}") };
@@ -429,16 +437,21 @@ mod tests {
         assert!(!root.join(id).exists());
         let got = round_trip(&host, 9, &[rm(id)]);
         assert!(matches!(&got[..], [r] if is_error(r, code::FAILED)), "{got:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
 
-        // A non-root daemon offers none of them.
-        let got = round_trip(&user, 1, &[attach_call(id, Some(sh("true")))]);
+    #[test]
+    fn a_non_root_daemon_offers_no_session_methods() {
+        let root = short_temp_root_for_sun_path_limit("rpc-nonroot");
+        let user = host(&root, false);
+        let got = round_trip(&user, 1, &[attach_call("1790000000-0001", Some(sh("true")))]);
         assert!(matches!(&got[..], [r] if is_error(r, code::UNKNOWN_METHOD)), "{got:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_later_attach_takes_over() {
-        let root = temp_root("rpc-takeover");
+        let root = short_temp_root_for_sun_path_limit("rpc-takeover");
         let host = host(&root, true);
         let id = "1790000000-0001";
         let mut a = Caller::open(&host, 1, attach_call(id, Some(sh("read l; echo got:$l; exit 5"))));
@@ -455,7 +468,7 @@ mod tests {
 
     #[test]
     fn resize_reaches_the_program() {
-        let root = temp_root("rpc-size");
+        let root = short_temp_root_for_sun_path_limit("rpc-size");
         let host = host(&root, true);
         let id = "1790000000-0001";
         let mut c = Caller::open(&host, 1, attach_call(id, Some(sh("read a; stty size; read b; stty size"))));
@@ -471,12 +484,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// The creating caller is the session's client before the command runs:
-    /// it gets what the program prints at once, at the caller's first size
-    /// even when that `resize` comes a moment after the call.
     #[test]
     fn the_creator_sees_the_first_output_at_its_size() {
-        let root = temp_root("rpc-first");
+        let root = short_temp_root_for_sun_path_limit("rpc-first");
         let host = host(&root, true);
         let id = "1790000000-0001";
         let mut c = Caller::open(&host, 1, attach_call(id, Some(sh("echo at-once; exit 6"))));
@@ -491,11 +501,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// The caller's `Close` mid-attach detaches: the session runs on, a later
-    /// attach gets it. Its `Eof` alone doesn't.
     #[test]
     fn a_hang_up_detaches_and_the_session_runs_on() {
-        let root = temp_root("rpc-hangup");
+        let root = short_temp_root_for_sun_path_limit("rpc-hangup");
         let host = host(&root, true);
         let id = "1790000000-0001";
         let dir = root.join(id);
@@ -514,21 +522,16 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// `create` with `user`: the session's dir, and its command, are that
-    /// user's. Needs root to switch (and a `nobody` in passwd); skipped
-    /// otherwise.
     #[test]
     fn create_as_user_runs_the_session_as_them() {
         use std::os::unix::fs::MetadataExt;
         let is_root = fs::metadata("/proc/self").map(|m| m.uid() == 0).unwrap_or(false);
         let Some((a, _)) = lookup("nobody").filter(|_| is_root) else { return };
-        let root = temp_root("rpc-user");
+        let root = short_temp_root_for_sun_path_limit("rpc-user");
         let host = host(&root, true);
         let id = "1790000000-0001";
-        // Waits for a line: a command that exits before the attach connects
-        // leaves only its code.
-        let script = "read l; id -u; echo home:$HOME x:$X; exit 0";
-        let create = sh(script).with("user", "nobody").with("env", vec![("X".to_string(), "1".to_string())]);
+        let script_that_waits_for_a_line = "read l; id -u; echo home:$HOME x:$X; exit 0";
+        let create = sh(script_that_waits_for_a_line).with("user", "nobody").with("env", vec![("X".to_string(), "1".to_string())]);
         let mut c = Caller::open(&host, 1, attach_call(id, Some(create)));
         c.stdin("\n");
         c.send(Record::StdinEof);

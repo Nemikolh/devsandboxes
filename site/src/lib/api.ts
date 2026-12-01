@@ -1,11 +1,16 @@
+// Pure rendering helpers for the Node API page (src/pages/docs/node-api.astro):
+// anchors, type-text highlighting with links, JSDoc → HTML, signature layout.
+// Type text is coloured like the Shiki theme colours signatures. A signature
+// goes one parameter per line once it outgrows `WIDE` / `NARROW`, the
+// characters that fit the article column on desktop / on a phone. `linkTypes`
+// links declared names on the text, not on tokens, because Shiki merges
+// adjacent same-coloured tokens (`ServiceRow[]` is one span). `keepLines`
+// lets a fragment (a method signature) be highlighted inside the context that
+// gives it the right grammar (`declare const x: { … }`) without showing it.
 import type { Element, ElementContent, Root, RootContent } from 'hast';
 import type { ShikiTransformer } from 'shiki';
 import type { Decl, FunctionDecl, Group, Member, Param, Signature } from './dts';
 
-// Pure rendering helpers for the Node API page (src/pages/docs/node-api.astro):
-// anchors, type-text highlighting with links, JSDoc → HTML, signature layout.
-
-/** Anchor id of a declaration (`InstanceRow` → `instancerow`, `service.ls` → `service-ls`). */
 export function anchorId(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
 }
@@ -13,7 +18,6 @@ export function anchorId(name: string): string {
 export const escapeHtml = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-/** Names that get their own anchor on the page (types, classes), for linking. */
 export function linkableTypes(groups: Group[]): Map<string, string> {
   const out = new Map<string, string>();
   for (const d of groups.flatMap((g) => g.decls)) {
@@ -22,7 +26,6 @@ export function linkableTypes(groups: Group[]): Map<string, string> {
   return out;
 }
 
-// Coloured like the Shiki theme colours the same words in signatures.
 const KEYWORDS = new Set([
   'string', 'number', 'boolean', 'bigint', 'symbol', 'object', 'void', 'unknown', 'never', 'any',
   'readonly', 'keyof', 'typeof',
@@ -31,7 +34,6 @@ const LITERALS = new Set(['null', 'undefined', 'true', 'false']);
 
 export type TypeToken = { kind: 'ref' | 'kw' | 'lit' | 'str' | 'num' | 'name' | 'punct'; text: string };
 
-/** Lex a type expression just enough to colour it and find type references. */
 export function typeTokens(text: string, known: ReadonlyMap<string, string>): TypeToken[] {
   const out: TypeToken[] = [];
   const re = /('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|(\d+(?:\.\d+)?)|([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)|(\s+|[^\w\s'"$]+)/g;
@@ -47,12 +49,10 @@ export function typeTokens(text: string, known: ReadonlyMap<string, string>): Ty
   return out;
 }
 
-/** Declared type names referenced by a type expression, in order, deduplicated. */
 export function typeRefs(text: string, known: ReadonlyMap<string, string>): string[] {
   return [...new Set(typeTokens(text, known).filter((t) => t.kind === 'ref').map((t) => t.text))];
 }
 
-/** A type expression as inline HTML (`<code>` contents): coloured, declared types linked. */
 export function typeHtml(text: string, known: ReadonlyMap<string, string>): string {
   return typeTokens(text, known)
     .map(({ kind, text: t }) =>
@@ -65,7 +65,6 @@ export function typeHtml(text: string, known: ReadonlyMap<string, string>): stri
     .join('');
 }
 
-/** Inline JSDoc markup: `code` spans and `{@link Name}` (linked when declared). */
 function inlineDocHtml(text: string, known: ReadonlyMap<string, string>): string {
   return text
     .split(/(`[^`]*`|\{@link(?:code|plain)?\s+[^}\s]+(?:\s+[^}]*)?\})/)
@@ -83,7 +82,6 @@ function inlineDocHtml(text: string, known: ReadonlyMap<string, string>): string
     .join('');
 }
 
-/** A JSDoc comment as HTML paragraphs (blank lines separate them). */
 export function docHtml(doc: string, known: ReadonlyMap<string, string>): string {
   return doc
     .split(/\n\s*\n/)
@@ -93,7 +91,6 @@ export function docHtml(doc: string, known: ReadonlyMap<string, string>): string
     .join('');
 }
 
-/** First sentence of a JSDoc comment, inline (for the overview table). */
 export function summaryHtml(doc: string, known: ReadonlyMap<string, string>): string {
   const flat = doc.replace(/\s+/g, ' ').trim();
   const m = flat.match(/^.*?[.;](?=\s|$)/);
@@ -104,14 +101,9 @@ function paramText(p: Param): string {
   return `${p.rest ? '...' : ''}${p.name}${p.optional ? '?' : ''}: ${p.type}`;
 }
 
-/** Characters that fit the article column on desktop / on a phone. */
 export const WIDE = 84;
 export const NARROW = 44;
 
-/**
- * `name<T>(a: A, b?: B): R`, one parameter per line once `prefix` + the
- * signature outgrows `max` characters.
- */
 export function signatureCode(name: string, sig: Signature, max = WIDE, prefix = ''): string {
   const head = `${prefix}${name}${sig.typeParams}(`;
   const tail = `): ${sig.returns}`;
@@ -120,13 +112,11 @@ export function signatureCode(name: string, sig: Signature, max = WIDE, prefix =
   return `${head}\n${sig.params.map((p) => `  ${paramText(p)},`).join('\n')}\n${tail}`;
 }
 
-/** `Promise<X>` → `X`: what an async API call resolves to. */
 export function resolvesTo(returns: string): string {
   const m = returns.match(/^Promise<(.*)>$/);
   return m ? m[1] : returns;
 }
 
-/** Every function-like declaration with its qualified name (`service.ls`). */
 export function allFunctions(groups: Group[]): { qualified: string; fn: FunctionDecl }[] {
   return groups
     .flatMap((g) => g.decls)
@@ -139,7 +129,6 @@ export function allFunctions(groups: Group[]): { qualified: string; fn: Function
     );
 }
 
-/** Type texts a declaration mentions (members, params, returns, heritage). */
 function mentionedTypes(d: Decl): string[] {
   switch (d.kind) {
     case 'interface':
@@ -155,10 +144,6 @@ function mentionedTypes(d: Decl): string[] {
   }
 }
 
-/**
- * For each declared type, the declarations that mention it (functions by
- * qualified name, `service.ls`), in source order.
- */
 export function usedBy(groups: Group[], known: ReadonlyMap<string, string>): Map<string, string[]> {
   const out = new Map<string, string[]>();
   const add = (type: string, user: string) => {
@@ -174,7 +159,6 @@ export function usedBy(groups: Group[], known: ReadonlyMap<string, string>): Map
   return out;
 }
 
-/** Members an interface inherits through `extends`, by base, following chains. */
 export function inherited(groups: Group[], name: string): { from: string; members: string[] }[] {
   const decls = groups.flatMap((g) => g.decls);
   const find = (n: string) => decls.find((d) => (d.kind === 'interface' || d.kind === 'class') && d.name === n);
@@ -194,27 +178,22 @@ export function inherited(groups: Group[], name: string): { from: string; member
   return out;
 }
 
-/** One row of a parameter / property table; `doc` is HTML. */
 export interface Row {
   name: string;
-  /** Member of an inline options object (`opts.all`), indented under it. */
   sub?: boolean;
   optional: boolean;
   readonly?: boolean;
   type: string;
   doc: string;
-  /** JSDoc `@experimental`: the row gets the Experimental badge. */
   experimental?: boolean;
 }
 
-/** `<code>` list of names, declared ones linked. */
 export function linkList(names: string[], known: ReadonlyMap<string, string>): string {
   return names
     .map((n) => (known.has(n) ? `<a href="#${known.get(n)}"><code>${escapeHtml(n)}</code></a>` : `<code>${escapeHtml(n)}</code>`))
     .join(', ');
 }
 
-/** Parameter rows, with inline option objects expanded as `opts.x` rows. */
 export function paramRows(sig: Signature, known: ReadonlyMap<string, string>): Row[] {
   return sig.params.flatMap((p): Row[] => {
     const head: Row = { name: p.rest ? `...${p.name}` : p.name, optional: p.optional, type: p.type, doc: docHtml(p.doc, known) };
@@ -247,7 +226,6 @@ export function memberRows(members: Member[], known: ReadonlyMap<string, string>
   }));
 }
 
-/** The first fenced block of `lang` under the `## heading` of a Markdown file. */
 export function markdownFence(md: string, heading: string, lang: string): string {
   const section = md.split(/^## /m).find((s) => s.startsWith(`${heading}\n`));
   const m = section?.match(new RegExp('^```' + lang + '\\n([\\s\\S]*?)^```', 'm'));
@@ -255,7 +233,6 @@ export function markdownFence(md: string, heading: string, lang: string): string
   return m[1];
 }
 
-/** The Markdown paragraph starting with `start`. */
 export function markdownParagraph(md: string, start: string): string {
   const p = md.split(/\n\s*\n/).find((s) => s.trimStart().startsWith(start));
   if (!p) throw new Error(`README: no paragraph starting "${start}"`);
@@ -266,11 +243,6 @@ function isElement(n: RootContent | ElementContent): n is Element {
   return n.type === 'element';
 }
 
-/**
- * Shiki transformer: declared type names in highlighted code become links to
- * their anchors. Works on the text, not on tokens, because Shiki merges
- * adjacent same-coloured tokens (`ServiceRow[]` is one span).
- */
 export function linkTypes(known: ReadonlyMap<string, string>): ShikiTransformer {
   const re = /\b[A-Za-z_$][\w$]*\b/g;
   const visit = (node: Element) => {
@@ -307,11 +279,6 @@ export function linkTypes(known: ReadonlyMap<string, string>): ShikiTransformer 
   };
 }
 
-/**
- * Shiki transformer keeping only lines `from..to` (1-based, inclusive): lets a
- * fragment (a method signature) be highlighted inside the context that gives
- * it the right grammar (`declare const x: { … }`) without showing the context.
- */
 export function keepLines(from: number, to: number): ShikiTransformer {
   return {
     name: 'devsandboxes:keep-lines',

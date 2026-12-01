@@ -7,7 +7,9 @@
  * the agent, cyan forwards, grey a bundle of per-use ssh; a double line is
  * one held link, a single line an ssh per use. Desktop is one row of hosts
  * with the arrows pointing at the dialed host; narrow screens stack the
- * hosts and turn the arrows down.
+ * hosts and turn the arrows down, so the dialer of `gaps[i]` must be
+ * `hosts[i]`. Commands wrap between words only, a flag kept with its value
+ * (`--peer L`): Chromium otherwise breaks after any hyphen.
  */
 import { Cable, Server, Terminal, UserRound } from '@lucide/astro';
 import '../../styles/architecture.css';
@@ -19,19 +21,15 @@ export interface Socket {
   note?: string;
 }
 
-/** A process on a host: a card, or the CLI as a pill (`client`). */
 export interface Proc {
   name: string;
   sub?: string;
   icon?: 'server' | 'cable' | 'terminal';
-  /** Purple card: a `devsandbox serve`. */
   serve?: boolean;
   client?: boolean;
-  /** Text rows and socket lists, in order. */
   body?: (string | { sockets: Socket[] })[];
 }
 
-/** One down arrow between the cards around it, on the same host. */
 export interface Hop {
   hop: { n?: number; label: string }[];
   tone?: Tone;
@@ -44,17 +42,13 @@ export interface Host {
 }
 
 export interface Link {
-  /** The marker matching `(n)` in the arrow list. */
   n?: number;
   label: string;
-  /** What the link carries, one line each. */
   carries?: string[];
-  /** One held link (double line) rather than an ssh per use. */
   held?: boolean;
   tone?: Tone;
 }
 
-/** The links between two neighbouring hosts; `dialer` runs the ssh. */
 export interface Gap {
   dialer: string;
   dialed: string;
@@ -63,7 +57,6 @@ export interface Gap {
 
 export interface Diagram {
   hosts: Host[];
-  /** `gaps[i]` sits between `hosts[i]` and `hosts[i + 1]`. */
   gaps: Gap[];
   caption?: string;
 }
@@ -77,7 +70,6 @@ const { diagram, label } = Astro.props;
 const { hosts, gaps } = diagram;
 if (gaps.length !== hosts.length - 1) throw new Error(`${label}: ${hosts.length} hosts need ${hosts.length - 1} gaps`);
 gaps.forEach((g, i) => {
-  // Arrows point right (down when stacked): the dialer is the left host.
   if (g.dialer !== hosts[i].id || g.dialed !== hosts[i + 1].id)
     throw new Error(`${label}: gap ${i} must be dialed by ${hosts[i].id} to ${hosts[i + 1].id}`);
 });
@@ -88,8 +80,6 @@ const legend = [
 ].filter((x) => x !== false);
 const icons = { server: Server, cable: Cable, terminal: Terminal };
 const isHop = (item: Proc | Hop): item is Hop => 'hop' in item;
-// Commands wrap between words only, a flag kept with its value (`--peer L`):
-// Chromium otherwise breaks after any hyphen (`--\nstdio`).
 const words = (text: string) => text.replace(/(^|\s)(-[\w-]*) (?=[^\s-])/g, '$1$2\u00a0').split(/ +/);
 ---
 

@@ -8,11 +8,9 @@
 //! Only the daemon writes it: `forwards.add` appends, `forwards.rm` removes,
 //! the restore at registry start drops entries of removed instances (and of
 //! machines no longer registered) and records fallback ports; the registry's
-//! sync drops a removed machine's entries too. A daemon exiting doesn't touch it — dropping its
-//! forwards is not a removal. Two daemons can briefly overlap during a
-//! handoff, so every write is a read-modify-write under an exclusive lock on
-//! the sibling `forwards.lock`, written to a temp file and renamed
-//! (`serve::locked_file`).
+//! sync drops a removed machine's entries too. A daemon exiting doesn't touch
+//! it: dropping its forwards is not a removal. Writes go through
+//! `serve::locked_file`, as two daemons can briefly overlap during a handoff.
 
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr};
@@ -23,26 +21,17 @@ use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 1;
 
-/// One ad-hoc forward, as `forwards.add` asked for it, with the host port it
-/// actually bound (also when the request let the port be chosen).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
-    /// Canonical config root; with `machine`, the root on that machine as
-    /// sent (never canonicalized here).
     pub dir: PathBuf,
-    /// Instance state key; `None` for a service-only forward. With
-    /// `machine`, the instance's name there (its `tunnel` resolves it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
-    /// Bind address; `None` is the default `127.0.0.1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<IpAddr>,
     pub container_port: u16,
     pub host_port: u16,
-    /// The registered machine the forward reaches into (an ssh per bridge);
-    /// `None` for this host's instances and services.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
 }
@@ -52,7 +41,6 @@ impl Entry {
         self.address.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
     }
 
-    /// `bind` as stored: the default address is left out.
     pub fn address_of(bind: IpAddr) -> Option<IpAddr> {
         (bind != IpAddr::V4(Ipv4Addr::LOCALHOST)).then_some(bind)
     }
@@ -66,12 +54,10 @@ struct Doc {
     forwards: Vec<Entry>,
 }
 
-/// [`path_from`] over the process env.
 pub fn path() -> Result<PathBuf> {
     path_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
 }
 
-/// `<data>/devsandbox/forwards.toml`.
 pub fn path_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Result<PathBuf> {
     Ok(crate::daemon_config::data_dir_from(xdg_data_home, home)?.join("forwards.toml"))
 }
@@ -89,7 +75,6 @@ pub fn serialize(entries: &[Entry]) -> Result<String> {
     toml::to_string_pretty(&file).context("cannot serialize forwards")
 }
 
-/// The saved entries; a missing file is none.
 pub fn load(path: &Path) -> Result<Vec<Entry>> {
     match std::fs::read_to_string(path) {
         Ok(text) => parse(&text).with_context(|| format!("invalid {}", path.display())),
@@ -98,14 +83,10 @@ pub fn load(path: &Path) -> Result<Vec<Entry>> {
     }
 }
 
-/// Read-modify-write under the exclusive lock; saves only when `f` changed
-/// the entries. A file that doesn't parse fails the update rather than being
-/// overwritten.
 pub fn update<T>(path: &Path, f: impl FnOnce(&mut Vec<Entry>) -> T) -> Result<T> {
     super::locked_file::update(path, load, |e| serialize(e), f)
 }
 
-/// Remove the first entry equal to `entry`. Returns whether one was there.
 pub fn remove(entries: &mut Vec<Entry>, entry: &Entry) -> bool {
     match entries.iter().position(|e| e == entry) {
         Some(i) => {
@@ -155,8 +136,7 @@ mod tests {
         ];
         let text = serialize(&entries).unwrap();
         assert!(text.starts_with("version = 1\n"), "{text}");
-        // Additive: only the remote entry has the key.
-        assert_eq!(text.matches("machine = \"box\"").count(), 1, "{text}");
+        assert_eq!(text.matches("machine = \"box\"").count(), 1, "only the remote entry has the key: {text}");
         assert_eq!(parse(&text).unwrap(), entries);
         assert_eq!(parse("version = 1\n").unwrap(), vec![]);
         assert!(parse("version = 2\n").is_err());

@@ -48,7 +48,10 @@
 //! Nothing is cached but GitHub's answers about the repo fence's names
 //! ([`github::Cache`]) and orgs' ids ([`orgs::Cache`]): `state.toml` per request, `credentials.toml`, the
 //! store and the instance's config only for a call carrying its phantom,
-//! so an edit to any of them applies to the next call.
+//! so an edit to any of them applies to the next call. The member CA and the
+//! package store load at the first connection that needs them, so a host
+//! that intercepts nothing never makes a CA key, and one that serves no cache
+//! never makes a store; a failed load or open is retried.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufReader, Read, Write};
@@ -83,68 +86,41 @@ use crate::devsbd::bridge::{Broker, Caller};
 use crate::devsbd::proto::ProxyHeader;
 use crate::state::{Instance, State};
 
-/// Response fields that describe one hop, never passed on.
 const HOP_BY_HOP: &[&str] =
     &["connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"];
 
-/// A renewable call's body up to this is read before it's sent, so a 401 can
-/// be replayed with a renewed token; a longer or chunked one streams.
 pub const MAX_REPLAY: u64 = 1024 * 1024;
 
-/// Marks a response to a call sent outside the repo fence (`outside`), or
-/// one the read fence pruned (`pruned`); an upstream's own is dropped.
 const FENCE_HEADER: &str = "devsandbox-fence";
 
-/// The `access.log` reason of a search sent public-only.
 const PUBLIC_ONLY: &str = "search made public-only (`is:public` appended)";
 
-/// What a `503` for an unreachable token endpoint asks the tool to wait.
-const RETRY_AFTER: u16 = 30;
+const TOKEN_ENDPOINT_RETRY_AFTER_SECS: u16 = 30;
 
-/// The `access.log` kind of a package cache host's connection.
 const PACKAGES_KIND: &str = "packages";
 
 pub struct Service {
     state: PathBuf,
     data: PathBuf,
-    /// `Err`: the host had no usable TLS roots; calls answer 502 with it.
     upstream: std::result::Result<Upstream, String>,
-    /// The token endpoints' client: `upstream`'s, without the private
-    /// override.
     tokens: std::result::Result<Http, String>,
     renewer: Renewer,
     audit: Audit,
-    /// Upstream host → the authority dialed instead: tests' local servers.
     authorities: HashMap<String, String>,
-    /// Hosts dialed despite a private address: tests' local servers.
     private_hosts: BTreeSet<String>,
     lfs: Mutex<lfs::Store>,
-    /// What GitHub answered for the fence's names and ids, per credential.
     github: Mutex<github::Cache>,
-    /// What upstreams answered for the org fence's slugs, per credential.
     orgs: Mutex<orgs::Cache>,
-    /// Loaded at the first intercepted connection, so a host that
-    /// intercepts nothing never makes a CA key; a failed load is retried.
     ca: Mutex<Option<Arc<RwLock<MemberCa>>>>,
-    /// The package cache, opened at the first cache host's connection, so a
-    /// host that serves none never makes a store; a failed open is retried.
     packages: Mutex<Option<Arc<Cache>>>,
-    /// Who fills a caller's misses before upstream: the fleet's, set by the
-    /// daemon; `None` asks no one.
     peers: Option<Peers>,
     log: fn(&str),
     notices: Mutex<Notices>,
-    /// Shows a notice: its subject (the popup's title after `devsandbox: `)
-    /// and text, on the desktop's notifier or a test's sink.
     notify: Notify,
-    /// New requests' popups, per instance: the cap of open asks bounds a
-    /// burst, not a stream of asks answered one after another.
     popups: Mutex<crate::devsbd::desktop::RateLimit>,
-    /// The permission requests held calls wait on: the daemon's one.
     asks: Arc<Registry>,
 }
 
-/// A connection's bytes: the bridge's stream, or the TLS over it.
 enum Wire {
     Plain(UnixStream),
     Tls(Box<StreamOwned<ServerConnection, UnixStream>>),
@@ -194,7 +170,6 @@ type Conn = BufReader<Wire>;
 type Notify = Box<dyn Fn(&str, &str) + Send + Sync>;
 
 impl Service {
-    /// The data dir is `state`'s.
     pub fn new(state: PathBuf, upstream: std::result::Result<Upstream, String>) -> Result<Service> {
         let data = state.parent().context("state path has no parent")?.to_path_buf();
         let tokens = upstream.as_ref().map(|u| Http::new(u.clone())).map_err(Clone::clone);
@@ -228,8 +203,6 @@ impl Service {
         })
     }
 
-    /// The user's `state.toml` and the host's TLS roots and proxy env;
-    /// held calls wait on `asks`.
     pub fn from_host(log: fn(&str), asks: Arc<Registry>) -> Result<Service> {
         let upstream = Upstream::from_host().map_err(|e| {
             let why = format!("{e:#}");
@@ -239,8 +212,6 @@ impl Service {
         Ok(Service { log, asks, ..Service::new(State::path()?, upstream)? })
     }
 
-    /// A placed instance's package misses asked of the peer `peers` names
-    /// for its record first.
     pub fn with_peers(mut self, peers: Peers) -> Service {
         self.peers = Some(peers);
         self
@@ -257,15 +228,12 @@ impl Service {
         self
     }
 
-    /// `host` dialed at `authority`, its private address allowed: a test's
-    /// LFS storage host, or a claim's host past the one it may mark private.
     #[cfg(test)]
     pub fn with_private_host(mut self, host: &str, authority: &str) -> Service {
         self.private_hosts.insert(host.to_string());
         self.with_authority(host, authority)
     }
 
-    /// The package cache's store at `dir`, capped at `max` bytes.
     #[cfg(test)]
     pub fn with_packages(self, dir: &Path, max: u64) -> Service {
         *self.packages.lock().unwrap() = Some(Arc::new(Cache::open(dir, max).unwrap()));
@@ -291,8 +259,6 @@ impl Service {
         }
     }
 
-    /// The member CA's leaf for `host`, covering it first when the CA
-    /// doesn't yet.
     fn leaf(&self, host: &str) -> Result<Leaf> {
         let ca = {
             let mut slot = self.ca.lock().unwrap_or_else(|e| e.into_inner());
@@ -316,8 +282,6 @@ impl Service {
         ca.leaf(host)
     }
 
-    /// The package cache, opened from `daemon.config.toml`'s cap at the
-    /// daemon's store dir when it isn't yet; why it can't be.
     fn packages(&self) -> std::result::Result<Arc<Cache>, String> {
         let mut slot = self.packages.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cache) = &*slot {
@@ -332,11 +296,6 @@ impl Service {
         Ok(slot.insert(cache).clone())
     }
 
-    /// An intercepted stream admitted (before any TLS: devsbd already
-    /// answered the `CONNECT`, so a refusal can only close it) and its TLS
-    /// handshake done, with whether it's a package cache host's; `None`
-    /// when it was closed, with an `access.log` line unless the client
-    /// merely went away.
     fn open_intercept(&self, caller: &Caller, host: &str, port: u16, stream: UnixStream) -> Option<(Wire, bool)> {
         let mut line = self.line(caller);
         let admitted = match State::load_at(&self.state) {
@@ -381,8 +340,6 @@ impl Service {
         Some((Wire::Tls(Box::new(tls)), cache))
     }
 
-    /// An admitted cache host's connection, through the package cache (or
-    /// uncached without a store), until either side closes.
     fn serve_packages(&self, caller: &Caller, host: &str, wire: Wire) {
         let mut conn = BufReader::new(wire);
         let fetch = Dial { upstream: &self.upstream, authorities: &self.authorities, private_hosts: &self.private_hosts };
@@ -427,7 +384,6 @@ impl Service {
 
     fn request(&self, caller: &Caller, header: &ProxyHeader, conn: &mut Conn) -> io::Result<bool> {
         let read = head::read_head(conn);
-        // After the head: a keep-alive connection may idle for minutes.
         let state = State::load_at(&self.state);
         let shape = state.as_ref().ok().and_then(|s| claim_shape(s, caller, header));
         let mut line = self.line(caller);
@@ -486,9 +442,6 @@ impl Service {
                 ProxyHeader::Intercept { host, .. } => host == github::API,
                 ProxyHeader::Lfs { .. } => false,
             };
-            // Marked before policy, so a document the marker pass refuses
-            // is refused before any ask. Off the API host, policy refuses a
-            // fenced claim's GraphQL call before anything is dialed.
             let read_fenced = to_api && own.as_ref().is_some_and(|c| c.fenced());
             match graphql_body(&head, conn, read_fenced)? {
                 Ok((body, op, m)) => {
@@ -541,9 +494,6 @@ impl Service {
         let grants = Grants::new(&self.asks);
         let files = Files { data: &self.data, github: live, orgs: org_live, grants: &grants };
         let mut outcome = policy::decide(&call, &state, &files);
-        // Decided again after an answer: the call's held body (`call`
-        // borrows it) is reused, and `state.toml` reread, as minutes may
-        // have passed.
         while let Action::Ask(ask) = &outcome.action {
             let ask = ask.clone();
             let held = self.hold(&ask, &mut line).and_then(|()| {
@@ -566,7 +516,6 @@ impl Service {
         line.phantom = cx.phantom.map(policy::Phantom::marker);
         match outcome.action {
             Action::Refuse(r) => {
-                // A kept deny's request, which no hold set.
                 if line.request.is_none() {
                     line.request = r.request.clone();
                 }
@@ -576,8 +525,6 @@ impl Service {
             Action::Uninjected { private: true } => {
                 let close = close_after_refusal;
                 let mut out = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n".to_vec();
-                // git's curl sends the helper's credential only in answer to
-                // a challenge.
                 if matches!(cx.shape, Some(Shape::Git {})) {
                     out.extend_from_slice(b"WWW-Authenticate: Basic realm=\"devsandbox\"\r\n");
                 }
@@ -651,8 +598,6 @@ impl Service {
         }
     }
 
-    /// Holds the call on `ask`'s request until it's answered: `Ok` for an
-    /// answer that allows it, else the refusal. `line` gets the request and how it ended.
     fn hold(&self, ask: &Ask, line: &mut Line) -> Result<(), Refusal> {
         let named = |r: Refusal| Refusal { credential: Some(ask.key.credential.clone()), scope: Some(ask.key.scope.clone()), ..r };
         let ticket = self.asks.ask(ask).map_err(|r| {
@@ -673,7 +618,6 @@ impl Service {
         }
     }
 
-    /// The desktop popup of request `id`, just opened by `ask`.
     fn raise(&self, ask: &Ask, id: &str) {
         let now = std::time::Instant::now();
         let shown = self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&ask.key.instance_id, None, now);
@@ -705,15 +649,14 @@ impl Service {
         w.write_all(&r.response(shape, close))
     }
 
-    /// `pre`: the body, already read (an LFS batch's).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "the request, its route and context, a body already read for policy, and the connection it answers on")]
     fn forward(
         &self,
         head: &RequestHead,
         header: &ProxyHeader,
         via: Via<'_>,
         cx: &Context,
-        pre: Option<Vec<u8>>,
+        body_read_before_policy: Option<Vec<u8>>,
         conn: &mut Conn,
         line: &mut Line,
     ) -> io::Result<bool> {
@@ -738,7 +681,7 @@ impl Service {
             }
         };
         let authority = self.authorities.get(upstream_host).map_or(upstream_host, String::as_str);
-        let read_ahead = pre.is_some();
+        let read_ahead = body_read_before_policy.is_some();
         if head.expect_continue && !read_ahead {
             conn.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             conn.get_mut().flush()?;
@@ -747,7 +690,7 @@ impl Service {
         let mut body = BodyReader::new(&mut *conn, head.framing);
         let replayable = inject.as_ref().is_some_and(|(_, f)| f.renewable && !f.refreshed);
         let held = match head.framing {
-            _ if read_ahead => pre,
+            _ if read_ahead => body_read_before_policy,
             _ if !replayable => None,
             Framing::Empty => Some(Vec::new()),
             Framing::Length(n) if n <= MAX_REPLAY => {
@@ -981,10 +924,6 @@ impl Service {
         result
     }
 
-    /// Records a pasted token's expiry as the response reports it (the
-    /// claim's `tokens.expiry` header), and sends the desktop notice of a
-    /// credential ending soon (`tokens::Notices`): the daemon sees every
-    /// injected call, so a credential in use is noticed whatever runs it.
     fn track_expiry(&self, inj: &Injection, fresh: &Fresh, headers: &[Header]) {
         let mut end = if fresh.pasted { inj.expires_at } else { fresh.ends };
         if fresh.pasted {
@@ -1003,8 +942,6 @@ impl Service {
         }
     }
 
-    /// A call that couldn't be made, answered as `UpstreamError::status`
-    /// says (400 for a bad request body).
     fn failed(
         &self,
         w: &mut dyn Write,
@@ -1023,12 +960,7 @@ impl Service {
         Ok(keep)
     }
 
-    /// An injected call's 401 that stays one: never passed on (the tool
-    /// would start its own login), a refusal naming `devsandbox login`. The
-    /// broker calls the claim's `check` route itself, and only a 401 there
-    /// marks the credential broken: the tool shaped every byte of the call
-    /// but the slot.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "a 401 answer needs the target, injection, token, reason, context and connection state")]
     fn unauthorized(
         &self,
         w: &mut dyn Write,
@@ -1055,8 +987,6 @@ impl Service {
 }
 
 impl Service {
-    /// One request on the LFS listener: its path's handle, looked up for
-    /// the caller ([`lfs::Store::get`]), forwarded to the stored `href`.
     fn lfs_request(&self, caller: &Caller, listener: u16, conn: &mut Conn) -> io::Result<bool> {
         let read = head::read_head(conn);
         let mut line = Line { route: "lfs".into(), ..self.line(caller) };
@@ -1133,9 +1063,6 @@ impl Service {
         }
     }
 
-    /// The client's request to `e.href` with `e`'s header and none of the
-    /// client's credentials, the body streamed both ways. The log never
-    /// gets the href (its query is a signature) nor a header value.
     fn transfer(&self, head: &RequestHead, e: &lfs::Entry, conn: &mut Conn, line: &mut Line) -> io::Result<bool> {
         let keep = head.keep_alive();
         let target = upstream::Target::parse(&e.href);
@@ -1176,7 +1103,6 @@ impl Service {
                     .map(|h| h.status())
                     .or_else(|| upstream::upstream_error(&err).map(|u| u.status()))
                     .unwrap_or(502);
-                // An invalid request's error quotes it: the stored header.
                 let why = match upstream::upstream_error(&err) {
                     Some(UpstreamError::Invalid(_)) => "the stored LFS transfer isn't a valid request".to_string(),
                     _ => err.to_string(),
@@ -1208,12 +1134,8 @@ impl Service {
     }
 }
 
-/// Stored header fields that carry no credential: left unmasked, as a
-/// response may well repeat them.
 const PLAIN_FIELDS: &[&str] = &["accept", "content-type"];
 
-/// A transfer's fields: the client's, minus its credentials and any the
-/// stored header names, then the stored header.
 fn transfer_headers(client: &[Header], stored: &[(String, String)]) -> Vec<Header> {
     let mut out: Vec<Header> = upstream_headers(client)
         .into_iter()
@@ -1226,8 +1148,6 @@ fn transfer_headers(client: &[Header], stored: &[(String, String)]) -> Vec<Heade
     out
 }
 
-/// What a transfer's response must not show the container: the stored
-/// header's values and the href's query (a signed URL's signature).
 fn transfer_secrets(e: &lfs::Entry) -> Secrets {
     let values = e.headers.iter().filter(|(name, _)| !PLAIN_FIELDS.iter().any(|p| name.eq_ignore_ascii_case(p)));
     let query = e.href.split_once('?').map(|(_, q)| q.as_bytes().to_vec());
@@ -1235,35 +1155,21 @@ fn transfer_secrets(e: &lfs::Entry) -> Secrets {
 }
 
 enum Via<'a> {
-    /// As the tool sent it.
     Bare,
-    /// With the credential; under the read fence, with the marked
-    /// document's introspection response names (the body sent is the
-    /// marked one).
     Inject(&'a Injection, Fresh, Option<&'a BTreeSet<String>>),
-    /// Without the phantom's slot (`true`: a private upstream).
     Stripped(&'a Slot, bool),
 }
 
-/// Where one request goes: the upstream client, the authority dialed.
 struct Target<'a> {
     upstream: &'a Upstream,
     authority: &'a str,
     head: &'a RequestHead,
-    /// The slot removed and whether the upstream is private.
     strip: Option<(&'a Slot, bool)>,
-    /// A test's private host, whatever the claim says.
     private: bool,
-    /// The held body is the read fence's marked copy, decoded: sent without
-    /// the tool's `Content-Encoding`, as `application/json` whatever the
-    /// tool's `Content-Type` (GitHub could read another body format
-    /// differently than the marker pass did).
     marked: bool,
 }
 
 impl Target<'_> {
-    /// The tool's request with `token` in the slot: the body `held`, else
-    /// streamed from `body`. Also the path as sent.
     fn send(
         &self,
         inject: Option<(&Injection, &str)>,
@@ -1299,8 +1205,6 @@ impl Target<'_> {
         (sent, path)
     }
 
-    /// Calls the claim's `check` route (a `GET` or `HEAD` with no sandbox
-    /// input) with `token`: the route when it answered 401.
     fn check_401<'c>(&self, inj: &'c Injection, token: &str) -> Option<&'c claim::Route> {
         let route = inj.claim.check.as_ref()?;
         let claim::Route::Http { method, path } = route else { return None };
@@ -1349,8 +1253,6 @@ impl Broker for Service {
     }
 }
 
-/// The package cache's upstream calls through the service's client, a
-/// test's registry dialed at its authority with its private address allowed.
 struct Dial<'a> {
     upstream: &'a std::result::Result<Upstream, String>,
     authorities: &'a HashMap<String, String>,
@@ -1367,9 +1269,10 @@ impl Fetch for Dial<'_> {
             None => req.url.to_string(),
         };
         let private = req.private || self.private_hosts.contains(host);
-        // Rebuilt, not moved: `Body` is invariant over its reader, and the
-        // request it goes in lives only as long as `url`.
-        #[allow(clippy::needless_match)]
+        #[allow(
+            clippy::needless_match,
+            reason = "rebuilt, not moved: `Body` is invariant over its reader, and the request it goes in lives only as long as `url`"
+        )]
         let body = match req.body {
             Body::Empty => Body::Empty,
             Body::Length(n, r) => Body::Length(n, r),
@@ -1379,15 +1282,10 @@ impl Fetch for Dial<'_> {
     }
 }
 
-/// The instance's claim shape for the listener or intercepted host, for
-/// refusals before policy.
 fn claim_shape(state: &State, caller: &Caller, header: &ProxyHeader) -> Option<Shape> {
     instance_claim(state, caller, header)?.refusal
 }
 
-/// The instance's claim for the listener or intercepted host. Its version
-/// names the approved copy policy uses, so the two agree on what to read
-/// before policy.
 fn instance_claim(state: &State, caller: &Caller, header: &ProxyHeader) -> Option<claim::Pinned> {
     let inst = state.instances.get(&caller.instance).filter(|i| i.instance_id == caller.instance_id)?;
     let c = match header {
@@ -1398,12 +1296,8 @@ fn instance_claim(state: &State, caller: &Caller, header: &ProxyHeader) -> Optio
     Some(claim::from_canonical(&c.claim).ok()?.1)
 }
 
-/// A batch's body and its `operation`, else the refusal and whether the
-/// connection closes after it.
 type BatchBody = Result<(Vec<u8>, route::LfsOp), (Refusal, bool)>;
 
-/// An LFS batch's body, read whole before policy (its `operation` makes the
-/// call a read or a write), after the `100 Continue` it asked for.
 fn batch_body(head: &RequestHead, conn: &mut Conn) -> io::Result<BatchBody> {
     let too_large = || Refusal::new(413, "refused", format!("an LFS batch body over {} bytes", route::MAX_LFS_BATCH));
     if head::header(&head.headers, "content-encoding").is_some() {
@@ -1431,17 +1325,8 @@ fn batch_body(head: &RequestHead, conn: &mut Conn) -> io::Result<BatchBody> {
     }
 }
 
-/// A GraphQL request's body as sent, its operation and, under the read
-/// fence, its marked copy; else the refusal and whether the connection
-/// closes after it.
 type GraphqlBody = Result<(Vec<u8>, graphql::Operation, Option<graphql::MarkedBody>), (Refusal, bool)>;
 
-/// A GraphQL request's body, read whole before policy (its operation is the
-/// call's route), after the `100 Continue` it asked for: within
-/// [`graphql::MAX_BODY`] as sent and decoded, then [`graphql::parse`]d.
-/// The bytes as sent go upstream, but for an injected call under the read
-/// fence (`mark`): its marked copy, the operation still read from the
-/// document as sent (the markers would read as a mutation's fields).
 fn graphql_body(head: &RequestHead, conn: &mut Conn, mark: bool) -> io::Result<GraphqlBody> {
     let too_large = || Refusal::new(413, "refused", format!("a GraphQL body over {} bytes", graphql::MAX_BODY));
     if matches!(head.framing, Framing::Length(n) if n > graphql::MAX_BODY) {
@@ -1475,17 +1360,8 @@ fn graphql_body(head: &RequestHead, conn: &mut Conn, mark: bool) -> io::Result<G
     }
 }
 
-/// A body policy reads as sent and its JSON, else the refusal and whether
-/// the connection closes after it.
 type PresenceBody = Result<(Vec<u8>, serde_json::Value), (Refusal, bool)>;
 
-/// A presence route's body (it names the target, or a release's `draft`)
-/// or one policy places (a pull request's head or a fork's organization,
-/// [`policy::reads_placed_body`]), read whole before policy, after the
-/// `100 Continue` it asked for: within [`presence::MAX_BODY`], unencoded,
-/// strict JSON. Past the bound it's refused, never passed unread.
-/// `empty_is_object`: an empty body reads as `{}` (GitHub takes a fork
-/// without one), still forwarded empty.
 fn presence_body(head: &RequestHead, conn: &mut Conn, empty_is_object: bool) -> io::Result<PresenceBody> {
     let too_large = || {
         Refusal::new(413, "refused", format!("a body over {} bytes to a route whose body the broker reads", presence::MAX_BODY))
@@ -1521,7 +1397,6 @@ fn presence_body(head: &RequestHead, conn: &mut Conn, empty_is_object: bool) -> 
     }
 }
 
-/// An injected LFS batch's response rewrite ([`lfs::rewrite_batch`]).
 struct LfsRewrite<'a> {
     store: &'a Mutex<lfs::Store>,
     owner: lfs::Owner,
@@ -1552,15 +1427,13 @@ fn failure_refusal(f: Failure, credential: &str, scope: Option<String>) -> Refus
             Refusal::refused(format!("renewing credential `{credential}`'s token was refused: {why}")).todo(login)
         }
         Failure::Unavailable(why) => Refusal {
-            retry_after: Some(RETRY_AFTER),
+            retry_after_secs: Some(TOKEN_ENDPOINT_RETRY_AFTER_SECS),
             ..Refusal::new(503, "error", format!("cannot renew credential `{credential}`'s token: {why}"))
         },
     };
     Refusal { credential: Some(credential.to_string()), scope, ..r }
 }
 
-/// The request's fields minus what the upstream client writes itself and
-/// what the request's `Connection` names.
 pub(super) fn upstream_headers(headers: &[Header]) -> Vec<Header> {
     let named: Vec<String> = head::list_elements(headers, "connection")
         .map(|t| String::from_utf8_lossy(t).to_ascii_lowercase())
@@ -1575,32 +1448,21 @@ pub(super) fn upstream_headers(headers: &[Header]) -> Vec<Header> {
         .collect()
 }
 
-/// How one upstream response goes back to the tool.
 pub(super) struct Respond<'a> {
     http10: bool,
     keep: bool,
-    /// Sent stripped, outside the repo fence: marked `devsandbox-fence: outside`.
     outside: bool,
     secrets: Option<&'a Secrets>,
     listeners: &'a [(String, u16)],
-    /// The claim's `rewrite` fields for this route.
     fields: Option<&'a [String]>,
-    /// An injected LFS batch's 200: its actions go behind handles.
     lfs: Option<LfsRewrite<'a>>,
-    /// An `orgs.lists` route's 2xx: cut to the fence's orgs.
     orgs: Option<OrgFilter<'a>>,
-    /// A GraphQL answer under the read fence: pruned.
     read_fence: Option<ReadFence<'a>>,
-    /// A repo-less list's 2xx under the read fence: cut to the fence.
     repos: Option<RepoFilter<'a>>,
-    /// A REST answer under the read fence: scrubbed when it's JSON.
     scrub: Option<Scrub<'a>>,
     max_rewrite: usize,
 }
 
-/// An org list's filter ([`rewrite::org_list`]), and the refusals answered
-/// instead of a list too large to read or not a JSON array: passed whole,
-/// it would reach every org the account is in.
 struct OrgFilter<'a> {
     fields: &'a [String],
     allowed: &'a [String],
@@ -1616,25 +1478,15 @@ impl OrgFilter<'_> {
     }
 }
 
-/// The read fence's prune of a GraphQL answer ([`github::prune`]), and the
-/// refusals answered instead of one too large to read or not a JSON
-/// object: passed whole, it could hold any repo the credential reaches.
 struct ReadFence<'a> {
     ids: &'a BTreeSet<u64>,
     introspection: &'a BTreeSet<String>,
-    /// A 2xx: refused unless it's a JSON object. Any other status is pruned
-    /// too, as it may still carry `data`, but one that isn't JSON (an error
-    /// page) passes as sent.
     strict: bool,
     shape: Option<&'a Shape>,
     too_large: Refusal,
     unreadable: Refusal,
 }
 
-/// The read fence's cut of a REST list ([`github::lists::filter`]), and the
-/// refusals answered instead of one too large to read or not the list its
-/// route answers: passed whole, it could hold any repo the credential
-/// reaches.
 struct RepoFilter<'a> {
     list: &'a policy::RepoList,
     visibility: &'a dyn Fn(&[String]) -> std::collections::BTreeMap<String, github::lists::Visible>,
@@ -1643,16 +1495,9 @@ struct RepoFilter<'a> {
     unreadable: Refusal,
 }
 
-/// The read fence's scrub of a REST answer ([`github::scrub`]), and the
-/// refusals answered instead of one too large to read, not the JSON it
-/// says, or of no type it may pass whole: passed whole, it could embed any
-/// repo the credential reaches. Only a JSON `Content-Type` is scrubbed
-/// ([`json_type`]); a [`RAW_TYPES`] one passes as sent.
 struct Scrub<'a> {
     ids: &'a BTreeSet<u64>,
     visibility: &'a dyn Fn(&[String]) -> std::collections::BTreeMap<String, github::lists::Visible>,
-    /// A 2xx: refused unless it's JSON or [`RAW_TYPES`]. Any other status
-    /// that isn't passes as sent.
     strict: bool,
     shape: Option<&'a Shape>,
     too_large: Refusal,
@@ -1660,10 +1505,6 @@ struct Scrub<'a> {
     not_json: Refusal,
 }
 
-/// The types a 2xx answer passes the scrub unread in: the route's own
-/// in-fence repo's content (a raw file, a diff, a patch, rendered HTML, a
-/// sha, an archive, an image), never a wrapping of JSON data the way
-/// JSONP's `application/javascript` is. A `/*` entry is the whole family.
 const RAW_TYPES: &[&str] = &[
     "application/vnd.github.raw",
     "application/vnd.github.v3.raw",
@@ -1684,14 +1525,12 @@ const RAW_TYPES: &[&str] = &[
     "image/*",
 ];
 
-/// The first `Content-Type`'s media type, lowercased, parameters cut.
 fn media_type(headers: &[Header]) -> Option<String> {
     let h = headers.iter().find(|h| h.name.eq_ignore_ascii_case("content-type"))?;
     let value = String::from_utf8_lossy(&h.value).to_ascii_lowercase();
     Some(value.split(';').next().unwrap_or_default().trim().to_string())
 }
 
-/// `application/json` or `application/*+json`, parameters ignored.
 fn json_type(headers: &[Header]) -> bool {
     let Some(media) = media_type(headers) else { return false };
     media == "application/json" || media.strip_prefix("application/").is_some_and(|s| s.ends_with("+json"))
@@ -1713,7 +1552,6 @@ fn refuse_answer(r: &Refusal, shape: Option<&Shape>, w: &mut dyn Write, line: &m
 }
 
 impl Respond<'static> {
-    /// Passed on as it came, nothing masked or rewritten.
     pub(super) fn plain(http10: bool, keep: bool) -> Respond<'static> {
         Respond {
             http10,
@@ -1817,7 +1655,6 @@ impl Respond<'_> {
                 return refuse_answer(&f.too_large, f.shape, w, line, keep);
             }
             if prefix.len() <= self.max_rewrite {
-                // Before masking: the stored header is what goes upstream.
                 let mut out = match &self.lfs {
                     Some(lfs) => lfs.rewrite(&prefix).unwrap_or(prefix),
                     None => prefix,
@@ -1831,7 +1668,6 @@ impl Respond<'_> {
                         None => return o.refuse(&o.not_a_list, w, line, keep),
                     }
                 }
-                // What the read fence took out, each `<n> <what>`.
                 let mut pruned_by = Vec::new();
                 let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
                 let pruned = self.read_fence.as_ref().map(|f| (f, github::prune::prune(&out, f.ids, f.introspection)));
@@ -1940,8 +1776,6 @@ fn status_head(status: u16, reason: &[u8], headers: &[Header], keep: bool, http1
     out
 }
 
-/// `prefix` then the rest of `body`, through the redactor, flushed per
-/// read so a stream (SSE) goes out as it comes.
 fn pump(
     prefix: &[u8],
     body: &mut dyn Read,
@@ -1974,7 +1808,6 @@ fn pump(
     out.flush()
 }
 
-/// The files policy reads, from the data dir and the instance's config root.
 struct Files<'a> {
     data: &'a Path,
     github: Option<github::Live<'a>>,
@@ -2013,7 +1846,6 @@ impl Sources for Files<'_> {
     }
 }
 
-/// A held call's reason once its hold ended unanswered.
 fn waiting(id: &str, key: &AskKey) -> String {
     let on = key.repo.as_ref().map(|r| format!(" on `{r}`")).unwrap_or_default();
     match &key.presence {
@@ -2027,8 +1859,6 @@ fn waiting(id: &str, key: &AskKey) -> String {
     }
 }
 
-/// A new request's popup text, control characters escaped: the repo is
-/// what the sandbox's call named.
 fn request_popup(ask: &Ask, id: &str) -> String {
     let p = crate::open::printable;
     let on = ask.key.repo.as_deref().map(|r| format!(" on {}", p(r))).unwrap_or_default();

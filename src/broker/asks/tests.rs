@@ -5,7 +5,6 @@ use std::thread;
 
 use super::*;
 
-/// A registry whose clock moves only by [`Clock::advance`].
 struct Clock(Arc<AtomicU64>);
 
 impl Clock {
@@ -14,7 +13,6 @@ impl Clock {
     }
 }
 
-/// A fresh data dir for `tag`'s kept answers.
 fn data(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dsv-asks-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -94,12 +92,10 @@ fn past_the_cap_a_new_request_is_refused_at_once() {
     assert_eq!(e.request.as_deref(), Some(first.id()));
     assert_eq!(e.todo, Some(format!("devsandbox access approve {}", first.id)));
     assert_eq!(r.pending().len(), 3, "no new request");
-    // A retry still joins; another instance has its own cap.
     assert_eq!(r.ask(&ask("a", None, LONG)).unwrap().id, first.id);
     let mut other = ask("d", None, LONG);
     other.key.instance_id = "other-id".into();
     r.ask(&other).unwrap();
-    // Requests whose hold ended don't count.
     clock.advance(LONG);
     r.ask(&ask("d", None, LONG)).unwrap();
 }
@@ -131,7 +127,6 @@ fn an_answer_wakes_every_waiter() {
     assert!(r.answer(&id, Answer::Once).unwrap().is_none(), "answered once");
     assert!(!answers::path(&r.data).exists(), "a once keeps nothing");
     assert!(!r.granted(&ask("pr.write", None, LONG).key), "answered in the hold: no grant left over");
-    // Two opens/joins, one answer, two waiters leaving.
     assert_eq!(changes.load(Ordering::SeqCst), 5);
 }
 
@@ -176,7 +171,6 @@ fn always_is_a_rule_on_the_credential_and_wakes_the_waiters() {
     assert_eq!(rules, [want]);
     assert!(!answers::path(&r.data).exists(), "nothing in access.json");
 
-    // With its credential gone the answer fails and the request stays.
     home::update(&path, |h| {
         h.clear();
         Ok(())
@@ -212,7 +206,6 @@ fn the_hold_ends_unanswered_and_the_request_stays_listed() {
     assert!(started.elapsed() >= Duration::from_millis(50));
     let pending = r.pending();
     assert_eq!((pending[0].id.as_str(), pending[0].waiting), (id.as_str(), 0));
-    // A retry joins it, same id.
     assert_eq!(r.ask(&ask("pr.write", None, LONG)).unwrap().id, id);
 }
 
@@ -233,7 +226,6 @@ fn a_late_once_grants_the_next_matching_call_once() {
     assert!(r.granted(&key));
     assert!(!r.granted(&key), "one call only");
 
-    // Unused, it expires.
     let t = r.ask(&ask("pr.write", Some("o/r"), Duration::from_secs(1))).unwrap();
     let id = t.id.clone();
     clock.advance(Duration::from_secs(1));
@@ -242,7 +234,6 @@ fn a_late_once_grants_the_next_matching_call_once() {
     clock.advance(LATE_GRANT);
     assert!(!r.granted(&key));
 
-    // A late deny leaves nothing.
     let t = r.ask(&ask("pr.write", Some("o/r"), Duration::from_secs(1))).unwrap();
     let id = t.id.clone();
     clock.advance(Duration::from_secs(1));
@@ -313,7 +304,6 @@ fn a_call_keeps_the_grants_it_took() {
     assert!(grants.granted(&held));
 }
 
-/// A request whose only call's hold ended: answers no longer wake anyone.
 fn unheld(r: &Registry, clock: &Clock) -> (String, AskKey) {
     let a = ask("pr.write", None, Duration::from_secs(1));
     let t = r.ask(&a).unwrap();
@@ -330,7 +320,6 @@ fn wait_answer_reads_an_answer_given_before_it_and_leaves_the_late_grant() {
     r.answer(&id, Answer::Once).unwrap();
     assert_eq!(r.wait_answer(&id, "web-1-id", r.now()), Outcome::Answered(Answer::Once));
     assert!(r.granted(&key), "the retry still gets its one-shot grant");
-    // Kept for the late window, then forgotten.
     clock.advance(LATE_GRANT - Duration::from_millis(1));
     assert_eq!(r.wait_answer(&id, "web-1-id", r.now()), Outcome::Answered(Answer::Once));
     clock.advance(Duration::from_millis(1));
@@ -366,7 +355,6 @@ fn wait_answer_times_out_pending_and_hides_other_instances_requests() {
     r.answer(&id, Answer::Instance).unwrap();
     assert_eq!(r.wait_answer(&id, "other-id", r.now()), Outcome::Unknown, "nor their answers");
     assert_eq!(r.wait_answer(&id, "web-1-id", r.now()), Outcome::Answered(Answer::Instance));
-    // Past its late window unanswered, a request is gone.
     let (id, _) = unheld(&r, &clock);
     clock.advance(LATE_GRANT);
     assert_eq!(r.wait_answer(&id, "web-1-id", r.now()), Outcome::Unknown);
@@ -409,7 +397,6 @@ fn serve_wait_takes_only_a_request_id_and_a_timeout() {
     assert_eq!(usage(&keyed), "status usage\nbody `access-wait` takes only `id` and `timeout`\n");
 }
 
-/// A client gone mid-wait: the first ping fails, and the wait ends there.
 #[test]
 fn serve_wait_ends_when_a_ping_cannot_be_written() {
     struct Gone;
@@ -430,7 +417,6 @@ fn serve_wait_ends_when_a_ping_cannot_be_written() {
     assert!(started.elapsed() < LONG);
 }
 
-/// Every answer reads as an approval or a deny to the helper.
 #[test]
 fn every_answer_marker_has_an_exit_code() {
     for a in [Answer::Once, Answer::Instance, Answer::Always, Answer::Deny] {
@@ -452,7 +438,6 @@ fn presence_requests_dedupe_by_target_and_are_capped_at_one() {
     assert_eq!(r.ask(&presence_ask("v1")).unwrap().id, v1.id, "a retry joins");
     let e = r.ask(&presence_ask("v2")).unwrap_err();
     assert_eq!((e.status, e.verdict, e.request.as_deref()), (403, "pending", Some(v1.id())));
-    // Apart from the scope asks' cap, either way.
     for s in ["a", "b", "c"] {
         r.ask(&ask(s, None, LONG)).unwrap();
     }
@@ -479,4 +464,15 @@ fn a_presence_request_takes_no_always_and_keeps_its_target() {
     assert!(answers::lookup(&kept, &presence_ask("v2").key).is_none(), "another target");
     assert!(answers::lookup(&kept, &ask("git.push", Some("o/r"), LONG).key).is_none(), "nor the scope");
     let _ = std::fs::remove_dir_all(&r.data);
+}
+
+#[test]
+fn a_second_answer_to_the_same_request_finds_it_answered_and_writes_nothing() {
+    let r = registry("twice");
+    let t = r.ask(&ask("pr.write", Some("o/r"), LONG)).unwrap();
+    r.answer(&t.id, Answer::Instance).unwrap().unwrap();
+    let kept = answers::path(&r.data);
+    std::fs::remove_file(&kept).unwrap();
+    assert!(r.answer(&t.id, Answer::Instance).unwrap().is_none());
+    assert!(!kept.exists());
 }

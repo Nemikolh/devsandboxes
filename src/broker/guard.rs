@@ -2,13 +2,14 @@
 //! make the browser send requests to a loopback listener, but it can't
 //! drop `Origin` / `Sec-Fetch-Site` nor (past DNS rebinding) send a `Host`
 //! naming the listener, so requests carrying either, or a `Host` other
-//! than the expected authority, are refused before policy.
+//! than the expected authority, are refused before policy. The expected
+//! authority is the listener's `127.0.0.1:<port>` in base-URL mode and the
+//! `CONNECT` target in intercept mode, which also compares its SNI to the
+//! target by `same_authority`.
 
 use super::HttpError;
 use super::head::{Header, RequestHead, Target, header, header_count};
 
-/// Whatever their value (`Sec-Fetch-Site: none` included: no tool sends
-/// either).
 pub fn refuse_browser(headers: &[Header]) -> Result<(), HttpError> {
     if header_count(headers, "origin") + header_count(headers, "sec-fetch-site") > 0 {
         return Err(HttpError::Browser);
@@ -16,9 +17,6 @@ pub fn refuse_browser(headers: &[Header]) -> Result<(), HttpError> {
     Ok(())
 }
 
-/// `expected`: the listener's `127.0.0.1:<port>` in base-URL mode
-/// (`default_port` 80), the `CONNECT` target in intercept mode (443). No
-/// `Host` is refused too, HTTP/1.0 included.
 pub fn check_host(head: &RequestHead, expected: &str, default_port: u16) -> Result<(), HttpError> {
     if header_count(&head.headers, "host") != 1 {
         return Err(HttpError::Host);
@@ -37,10 +35,6 @@ pub fn check_host(head: &RequestHead, expected: &str, default_port: u16) -> Resu
     }
 }
 
-/// Host case-folded with one trailing dot dropped, a missing or empty port
-/// read as `default_port`. An authority that isn't a plain host (userinfo,
-/// percent-encoding, an unbracketed IPv6 address, …) matches nothing. Also
-/// what the intercept TLS layer compares SNI with the `CONNECT` target by.
 pub fn same_authority(a: &str, b: &str, default_port: u16) -> bool {
     match (normalize(a, default_port), normalize(b, default_port)) {
         (Some(a), Some(b)) => a == b,
@@ -139,9 +133,12 @@ mod tests {
     }
 
     #[test]
-    fn authorities() {
-        // Textual: no address canonicalization beyond case.
+    fn ipv6_authorities_compare_textually_without_canonicalizing() {
         assert!(!same_authority("[::1]:8080", "[0:0::1]:8080", 80));
+    }
+
+    #[test]
+    fn authorities() {
         assert!(same_authority("[::1]", "[::1]:80", 80));
         assert!(same_authority("[FE80::1]:443", "[fe80::1]", 443));
         assert!(!same_authority("::1", "::1", 80));

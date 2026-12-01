@@ -1,28 +1,22 @@
 //! Who attached to what, last (docs/architecture/daemon/fleet.md, *Last
-//! attach*): what routes an instance's `open` record to the member whose
-//! user is at it, and what that member checks before it opens one for an
-//! instance on another host. In memory only: a successor daemon starts
-//! with none, as a dropped attach connection ends its record.
+//! attach*): routes an instance's `open` record to the member whose user is at
+//! it, and is what that member checks before it opens one for an instance on
+//! another host. In memory only: a successor daemon starts with none, as a
+//! dropped attach connection ends its record.
 //!
-//! Two maps under one lock:
+//! - **inbound**, on the instance's host: per instance id, the [`Origin`] of
+//!   the latest attach to begin. The latest begin wins whatever the others do:
+//!   each guard keeps the epoch it joined, so an older origin's attaches ending
+//!   later never clobber a newer one's. An origin whose attaches all ended
+//!   [`OPEN_ATTACH_WINDOW`] ago or more no longer counts, so the instance's
+//!   opens fall back here, as the member would refuse them. Entries are never
+//!   pruned: one per instance id a daemon's life has seen.
+//! - **outgoing**, on the attaching member: per `(machine, instance)`, live or
+//!   ended less than [`OPEN_ATTACH_WINDOW`] ago; older entries are pruned on
+//!   each begin.
 //!
-//! - **inbound**, on the instance's host: per instance id, the [`Origin`]
-//!   of the latest attach to begin ([`Attaches::begin_in`]): a local
-//!   `exec`, dashboard tab or `devsandbox vscode` ([`Origin::Here`]), a
-//!   `PTY` stream's proven origin member ([`Origin::Member`]). The latest
-//!   begin wins whatever the others do: an older origin's attaches ending
-//!   later never clobber a newer one's (each guard keeps the epoch it
-//!   joined). An origin whose attaches all ended [`OPEN_ATTACH_WINDOW`] ago
-//!   or more no longer counts ([`Attaches::latest`]). One entry per
-//!   instance id ever attached, never pruned: that is bounded by the
-//!   instances this host had in a daemon's life.
-//! - **outgoing**, on the attaching member: per `(machine, instance)` it
-//!   attached to there ([`Attaches::begin_out`]), whether an attach is live
-//!   or when the last one ended ([`Attaches::attached_out`]). An entry
-//!   ended longer than [`OPEN_ATTACH_WINDOW`] ago is pruned on each begin.
-//!
-//! Pure over `Instant`s: an outgoing begin and the checks take `now`, a
-//! [`Guard`] stamps its end when dropped (or at [`Guard::end`]'s `now`).
+//! Pure over `Instant`s: begins and checks take `now`, a [`Guard`] stamps its
+//! end when dropped.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -30,32 +24,20 @@ use std::time::{Duration, Instant};
 
 use crate::open::OPEN_ATTACH_WINDOW;
 
-/// Where an attach to an instance on this host came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Origin {
-    /// This host's own user: a local `exec`, a dashboard tab, `devsandbox
-    /// vscode` (`instances.attach` without `machine`).
     Here,
-    /// A fleet member, by name: a `PTY` stream's proven origin
-    /// (`fleet::pty::serve`'s `Peer`; a routed stream's origin, not its
-    /// relay).
     Member(String),
 }
 
-/// An instance's latest attach on this host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Latest {
     origin: Origin,
-    /// Live attaches of `origin` since it became the latest.
     live: usize,
-    /// When the last of them ended, once none is live.
     ended: Option<Instant>,
-    /// The begin that made `origin` the latest: a guard of an earlier one
-    /// no longer counts.
     epoch: u64,
 }
 
-/// An attach this host made to an instance on another one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Out {
     live: usize,
@@ -69,12 +51,9 @@ struct Maps {
     next_epoch: u64,
 }
 
-/// The daemon's attach records (one per daemon, in its `Shared`; clones
-/// share it).
 #[derive(Debug, Clone, Default)]
 pub struct Attaches(Arc<Mutex<Maps>>);
 
-/// One attach while it lasts: dropped (or [`Guard::end`]ed), it ends.
 #[must_use = "an attach ends when its guard drops"]
 #[derive(Debug)]
 pub struct Guard {
@@ -94,9 +73,6 @@ fn lock(maps: &Mutex<Maps>) -> MutexGuard<'_, Maps> {
 }
 
 impl Attaches {
-    /// An attach to instance `id` (its `instance_id`) on this host from
-    /// `origin` begins: the latest now. The same origin as the latest
-    /// joins it; another replaces it.
     pub fn begin_in(&self, id: &str, origin: Origin) -> Guard {
         let mut m = lock(&self.0);
         m.next_epoch += 1;
@@ -111,12 +87,6 @@ impl Attaches {
         Guard { maps: Arc::clone(&self.0), key: Key::In { id: id.to_string(), epoch }, done: false }
     }
 
-    /// Where the latest attach to instance `id` came from, while one of its
-    /// attaches is live or the last ended less than [`OPEN_ATTACH_WINDOW`]
-    /// before `now`; `None` when none was seen or it ended longer ago. Past
-    /// the window a member would refuse the instance's opens (its
-    /// [`attached_out`](Self::attached_out) has the same window), so they
-    /// open here instead.
     pub fn latest(&self, id: &str, now: Instant) -> Option<Origin> {
         let m = lock(&self.0);
         let l = m.inbound.get(id)?;
@@ -124,15 +94,11 @@ impl Attaches {
         counts.then(|| l.origin.clone())
     }
 
-    /// Whether an attach of instance `id`'s latest origin is live.
     #[cfg(test)]
     pub fn live_in(&self, id: &str) -> bool {
         lock(&self.0).inbound.get(id).is_some_and(|l| l.live > 0)
     }
 
-    /// This host attaches to instance `instance` (an exact name or id, as
-    /// its caller named it) on machine `machine`. Entries ended past
-    /// [`OPEN_ATTACH_WINDOW`] are pruned first.
     pub fn begin_out(&self, machine: &str, instance: &str, now: Instant) -> Guard {
         let mut m = lock(&self.0);
         m.outgoing.retain(|_, o| o.live > 0 || o.ended.is_some_and(|e| now.saturating_duration_since(e) < OPEN_ATTACH_WINDOW));
@@ -142,8 +108,6 @@ impl Attaches {
         Guard { maps: Arc::clone(&self.0), key: Key::Out { machine: machine.to_string(), instance: instance.to_string() }, done: false }
     }
 
-    /// Whether this host is attached to `instance` on `machine`, or was
-    /// until less than `window` before `now`.
     pub fn attached_out(&self, machine: &str, instance: &str, now: Instant, window: Duration) -> bool {
         let m = lock(&self.0);
         let Some(o) = m.outgoing.get(&(machine.to_string(), instance.to_string())) else { return false };
@@ -152,7 +116,6 @@ impl Attaches {
 }
 
 impl Guard {
-    /// End the attach at `now` (dropping it ends it at `Instant::now()`).
     #[cfg(test)]
     pub fn end(mut self, now: Instant) {
         self.finish(now);
@@ -220,7 +183,6 @@ mod tests {
         here.end(at);
         assert_eq!((a.latest("id-1", at), inbound(&a, "id-1")), (Some(Origin::Here), Some((0, Some(at)))), "ended, still the latest");
 
-        // The same origin joins; the last of its attaches ends it.
         let one = a.begin_in("id-1", member("lap"));
         let two = a.begin_in("id-1", member("lap"));
         assert_eq!(inbound(&a, "id-1"), Some((2, None)));
@@ -231,8 +193,6 @@ mod tests {
         assert_eq!(a.latest("id-2", t0), None, "per instance");
     }
 
-    /// A member's attach routes opens while live and for the window after
-    /// its end, then no longer counts: the member would refuse them.
     #[test]
     fn the_latest_counts_while_live_and_for_the_window_after() {
         let (a, t0) = (Attaches::default(), Instant::now());

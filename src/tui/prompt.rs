@@ -5,7 +5,8 @@
 //! The prompt is data-agnostic: completion candidates are supplied by the
 //! caller through a closure keyed by token position, and history persistence
 //! lives in small [`load_history`]/[`append_history`] fns kept apart from the
-//! editing logic.
+//! editing logic. Cursor and spans are char indices, converted to bytes only
+//! at the `String` boundary.
 
 use std::path::PathBuf;
 
@@ -14,80 +15,42 @@ use anyhow::{Context, Result};
 use super::spec;
 use crate::commands::vscode::Goto;
 
-/// Command names offered for first-token completion, in display order.
-/// Derived from [`spec::SPECS`] (primary names only; aliases parse but
-/// don't complete, mirroring the CLI).
 pub fn commands() -> impl Iterator<Item = &'static str> {
     spec::SPECS.iter().map(|s| s.name)
 }
 
-/// Max history entries kept on disk (oldest trimmed first).
 const HISTORY_CAP: usize = 200;
 
-/// A parsed prompt line, handed up to the event loop to execute. Parsing lives
-/// in [`Prompt::parse`]; the loop sends the verb request (or suspends for
-/// `exec`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptAction {
-    /// `place`: `--place`, the fleet's control plane picks where (else it runs where
-    /// its config is).
     Run { sandbox: String, name: Option<String>, branch: Option<String>, base: Option<String>, place: bool },
     Exec { instance: String, argv: Vec<String> },
-    /// `goto`: also open a file at a line in the window (`--goto`, an Inbox
-    /// `vscode` action's path/line/col). `allow_credential_leak`: open an
-    /// instance with a credential claim anyway (`--allow-credential-leak`,
-    /// a yes to the leak modal).
     Code { instance: String, goto: Option<Goto>, allow_credential_leak: bool },
     Rename { instance: String, new_name: String },
-    /// `profile <instance> <profile>` (and `P`): `instances.setProfile`, a
-    /// one-shot call on the daemon worker, no suspend.
     Profile { instance: String, profile: String },
-    /// `delete_branch`: `None` sends rm with `ask` (its branch question comes
-    /// back as a Confirm modal); `Some` is that modal's answer, resent.
     Rm { instance: String, force: bool, delete_branch: Option<bool> },
     Stop { instance: String },
     Start { instance: String },
     Rebuild { instance: String, force: bool },
-    /// `rebuild`/`recreate` on the Services tab: recreate the named service's
-    /// backing containers. The parser emits [`PromptAction::Rebuild`]
-    /// tab-agnostically; `App` rewrites it to this on the Services tab.
     ServiceRebuild { name: String },
-    /// `port <instance> [--service s] [--address a] <[host:]port>`: add a forward.
-    /// `App` turns this into a `pending_port` request (not a suspending
-    /// `pending_action`) so the event loop never suspends the TUI for it.
     Port { instance: String, service: Option<String>, address: Option<String>, spec: String },
-    /// `access`: the oldest pending permission request's modal; `App`
-    /// opens it, nothing reaches the event loop.
     Access,
 }
 
-/// In-flight tab-completion over a single token.
 struct Completion {
-    /// Candidate replacements for the token, already filtered by its stem.
     candidates: Vec<String>,
-    /// Index of the candidate currently applied; advances on repeated tab.
     cycle: usize,
-    /// Char span `[start, end)` of the token being completed in `input`.
     start: usize,
     end: usize,
 }
 
-/// Editable prompt state. `input`/`cursor` are measured in chars (the line is
-/// short and this keeps the arithmetic obvious); conversions to bytes happen
-/// only at the String boundary.
 pub struct Prompt {
     input: String,
-    /// Cursor position as a char index into `input` (`0..=char_len`).
     cursor: usize,
-    /// History newest-last. Navigated with Up/Down.
     history: Vec<String>,
-    /// `Some(i)` while navigating history (index into `history`); `None` when
-    /// editing the live line.
     hist_idx: Option<usize>,
-    /// The in-progress line stashed when history navigation began.
     stash: String,
     completion: Option<Completion>,
-    /// Inline parse error, shown red under the line.
     pub error: Option<String>,
 }
 
@@ -104,9 +67,6 @@ impl Prompt {
         }
     }
 
-    /// Construct a prompt pre-filled with `text`, cursor at the end. The prefill
-    /// is treated as the live in-progress line, so history navigation stashes and
-    /// restores it like anything typed by hand.
     pub fn with_input(history: Vec<String>, text: String) -> Self {
         let cursor = text.chars().count();
         Self {
@@ -124,18 +84,14 @@ impl Prompt {
         &self.input
     }
 
-    /// Cursor position as a char index, for the renderer to place the caret.
     pub fn cursor(&self) -> usize {
         self.cursor
     }
 
-    /// Candidate labels for the active completion cycle, for the hint line.
-    /// Empty when no completion is in flight.
     pub fn candidates(&self) -> &[String] {
         self.completion.as_ref().map_or(&[], |c| c.candidates.as_slice())
     }
 
-    /// Index of the applied candidate within [`Self::candidates`].
     pub fn cycle_index(&self) -> usize {
         self.completion.as_ref().map_or(0, |c| c.cycle)
     }
@@ -144,7 +100,6 @@ impl Prompt {
         self.input.chars().count()
     }
 
-    /// Byte offset of char index `i` (== `input.len()` when `i == char_len`).
     fn byte_at(&self, i: usize) -> usize {
         self.input
             .char_indices()
@@ -153,8 +108,6 @@ impl Prompt {
             .unwrap_or(self.input.len())
     }
 
-    /// Any edit that changes the text invalidates the completion cycle and any
-    /// stale parse error.
     fn edited(&mut self) {
         self.completion = None;
         self.error = None;
@@ -210,22 +163,17 @@ impl Prompt {
         self.completion = None;
     }
 
-    /// Move the cursor to char index `at` (clamped), for callers that lay
-    /// the text out themselves (the wrapping [`super::textarea::TextArea`]).
     pub fn set_cursor(&mut self, at: usize) {
         self.cursor = at.min(self.char_len());
         self.completion = None;
     }
 
-    /// Ctrl-U: clear the whole line.
     pub fn clear(&mut self) {
         self.input.clear();
         self.cursor = 0;
         self.edited();
     }
 
-    /// Ctrl-W: delete the whitespace-delimited word before the cursor,
-    /// including any run of spaces immediately preceding it.
     pub fn delete_word(&mut self) {
         if self.cursor == 0 {
             return;
@@ -245,7 +193,6 @@ impl Prompt {
         self.edited();
     }
 
-    /// Up: step back into history, stashing the live line on the first step.
     pub fn history_prev(&mut self) {
         if self.history.is_empty() {
             return;
@@ -263,8 +210,6 @@ impl Prompt {
         self.set_line(self.history[next].clone());
     }
 
-    /// Down: step forward through history; past the newest entry restores the
-    /// stashed live line and leaves history navigation.
     pub fn history_next(&mut self) {
         let Some(i) = self.hist_idx else {
             return;
@@ -286,14 +231,6 @@ impl Prompt {
         self.error = None;
     }
 
-    /// Tab: complete the token under the cursor. `candidates(token_index,
-    /// tokens)` supplies the raw candidate list for that position given the
-    /// line's whitespace-split tokens (so callers can key on the command and
-    /// on preceding flags); the prompt filters by the token's stem (a stem
-    /// without `/` also matches the name after a candidate's `<machine>/`
-    /// or `@/`, so `web` completes to `@/web` and `box/web` when both
-    /// exist), applies the first match, and cycles on repeated calls. Any non-tab edit clears
-    /// the cycle (via [`Self::edited`]).
     pub fn complete<F>(&mut self, candidates: F)
     where
         F: Fn(usize, &[String]) -> Vec<String>,
@@ -325,14 +262,10 @@ impl Prompt {
         }
         let pick = cands[0].clone();
         self.replace_span(start, end, &pick);
-        // Re-anchor the span end to the freshly inserted candidate so a repeat
-        // tab replaces the whole candidate, not the original stem.
         let new_end = start + pick.chars().count();
         self.completion = Some(Completion { candidates: cands, cycle: 0, start, end: new_end });
     }
 
-    /// Replace char span `[start, end)` with `text`, leaving the cursor at its
-    /// end and refreshing the completion span. Does not clear `completion`.
     fn replace_span(&mut self, start: usize, end: usize, text: &str) {
         let from = self.byte_at(start);
         let to = self.byte_at(end);
@@ -345,13 +278,8 @@ impl Prompt {
         self.error = None;
     }
 
-    /// Char span of the token the cursor sits in (or the empty token at the
-    /// cursor when it is on whitespace), plus that token's index. Whitespace-
-    /// delimited; an empty trailing token counts as the next index.
     fn token_at_cursor(&self) -> (usize, usize, usize) {
         let chars: Vec<char> = self.input.chars().collect();
-        // The cursor belongs to the token whose span contains it, else to a new
-        // empty token at the cursor.
         let mut idx = 0;
         let mut i = 0;
         while i < chars.len() {
@@ -371,8 +299,6 @@ impl Prompt {
         (idx, self.cursor, self.cursor)
     }
 
-    /// Parse the current line into a [`PromptAction`]. On error, stash the
-    /// message in `self.error` (shown red) and return `None`.
     pub fn parse(&mut self) -> Option<PromptAction> {
         match parse_line(&self.input) {
             Ok(action) => {
@@ -387,10 +313,6 @@ impl Prompt {
     }
 }
 
-/// Pure line parser, split from [`Prompt`] so it is trivially testable. The
-/// grammar (flags, positionals, usage strings) lives in [`spec::SPECS`]; this
-/// only maps the generic [`spec::ParsedArgs`] onto [`PromptAction`] variants,
-/// so adding an option is a spec-table change, not a parser change.
 fn parse_line(line: &str) -> Result<PromptAction, String> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     let Some((&cmd, rest)) = tokens.split_first() else {
@@ -401,8 +323,6 @@ fn parse_line(line: &str) -> Result<PromptAction, String> {
         return Err(format!("unknown command `{cmd}` ({})", names.join(", ")));
     };
     let mut args = spec::parse_args(cmd_spec, rest)?;
-    // Aliases resolve to the primary name (`recreate` → `rebuild`), so matching
-    // on `cmd_spec.name` covers them.
     match cmd_spec.name {
         "run" => Ok(PromptAction::Run {
             sandbox: args.positionals.remove(0),
@@ -446,9 +366,6 @@ fn parse_line(line: &str) -> Result<PromptAction, String> {
         }),
         "port" => {
             let instance = args.positionals.remove(0);
-            // The second positional is the `[host:]port` spec. Validate its shape
-            // here (same rules as the CLI) so a bad spec is an inline prompt error,
-            // not a request the loop has to reject later.
             let spec = args.positionals.remove(0);
             crate::commands::port::validate_port_spec(&spec)?;
             Ok(PromptAction::Port {
@@ -463,9 +380,6 @@ fn parse_line(line: &str) -> Result<PromptAction, String> {
     }
 }
 
-/// Append `entry` to `history`, skipping a consecutive duplicate (returns
-/// `None` then) and trimming the oldest entries past [`HISTORY_CAP`]. Pure, so
-/// the dedup/cap policy is testable without touching the filesystem.
 fn push_capped(mut history: Vec<String>, entry: &str) -> Option<Vec<String>> {
     if history.last().map(String::as_str) == Some(entry) {
         return None;
@@ -478,8 +392,6 @@ fn push_capped(mut history: Vec<String>, entry: &str) -> Option<Vec<String>> {
     Some(history)
 }
 
-/// Path to the persisted history file, alongside `state.toml`
-/// (`<data>/devsandbox/prompt_history`). Mirrors `State::path`'s base-dir logic.
 pub fn history_path() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -488,7 +400,6 @@ pub fn history_path() -> Result<PathBuf> {
     Ok(base.join("devsandbox/prompt_history"))
 }
 
-/// Load history newest-last. Missing file → empty; best-effort otherwise.
 pub fn load_history() -> Vec<String> {
     let Ok(path) = history_path() else {
         return Vec::new();
@@ -504,9 +415,6 @@ pub fn load_history() -> Vec<String> {
     }
 }
 
-/// Append `entry` to the history file, skipping blanks and consecutive dups,
-/// capping the file at [`HISTORY_CAP`] lines. Best-effort: I/O errors are
-/// swallowed so a submitted command still runs.
 pub fn append_history(entry: &str) {
     let entry = entry.trim();
     if entry.is_empty() {
@@ -515,7 +423,7 @@ pub fn append_history(entry: &str) {
     let history = load_history();
     let history = match push_capped(history, entry) {
         Some(h) => h,
-        None => return, // consecutive duplicate, nothing to write
+        None => return,
     };
     let Ok(path) = history_path() else {
         return;
@@ -586,7 +494,6 @@ mod tests {
         assert_eq!(pr.input(), "run bar");
     }
 
-    /// Candidate source used by completion tests.
     fn cands(idx: usize, tokens: &[String]) -> Vec<String> {
         if idx == 0 {
             return commands().map(str::to_string).collect();
@@ -601,7 +508,7 @@ mod tests {
     #[test]
     fn first_token_completion_cycles() {
         let mut pr = p("r");
-        pr.complete(cands); // "r" matches rebuild, rename, rm, run → first sorted ("rebuild")
+        pr.complete(cands);
         assert_eq!(pr.input(), "rebuild");
         pr.complete(cands);
         assert_eq!(pr.input(), "rename");
@@ -616,7 +523,7 @@ mod tests {
     #[test]
     fn second_token_completion_filters_by_stem() {
         let mut pr = p("run b");
-        pr.complete(cands); // "b" → bacon, beta (sorted)
+        pr.complete(cands);
         assert_eq!(pr.input(), "run bacon");
         pr.complete(cands);
         assert_eq!(pr.input(), "run beta");
@@ -763,7 +670,6 @@ mod tests {
             parse_line("recreate box"),
             Ok(PromptAction::Rebuild { instance: "box".into(), force: false })
         );
-        // `--force` skips the drift check; position-independent like the CLI.
         assert_eq!(
             parse_line("rebuild --force box"),
             Ok(PromptAction::Rebuild { instance: "box".into(), force: true })

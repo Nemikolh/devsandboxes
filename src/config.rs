@@ -1,3 +1,50 @@
+//! The config schema (`[template.*]`, `[sandbox.*]`, `[services.*]`, TOML or
+//! YAML) and its resolution (docs/architecture/config.md).
+//!
+//! Template and sandbox bodies stay free-form tables so `extends` can
+//! deep-merge them: nested tables merge recursively, arrays concatenate (base
+//! first, so a sandbox adds to a template's `mounts` without restating them;
+//! overriding an inherited mount happens later, at `run`, where mounts
+//! collapse to the last entry per target), scalars are replaced. YAML lands in
+//! the same `toml::Table`s, so merging and hashes behave identically across
+//! formats, and an empty or comment-only document is an empty config. Both
+//! parsers run the checks over the whole file, so every consumer sees them.
+//!
+//! Drift hashes: the config hash is the key-sorted TOML of the merged table
+//! (`Table` is a `BTreeMap`, so it is deterministic) minus the keys that apply
+//! without recreating the container (`autostart`, `dispatcher`, `inbox`,
+//! `placement`, `forwardPorts`, `profiles`, `access`, `ssh-keys`). A `folders`
+//! entry that only restates the default is normalized to the plain string, so
+//! spelling it either way isn't drift. The build hash covers the dockerfile's
+//! contents (not its path, which the config hash covers), so an edit registers;
+//! the build context isn't hashed. With local features it also covers their
+//! folders, and without them it equals the plain build hash so existing
+//! containers don't drift on upgrade; OCI feature contents aren't hashed
+//! (their refs are in the config hash, tags are cached).
+//!
+//! `${…}` variables: `${instance}` and `${devcontainerId}` resolve to the
+//! instance id (devcontainer's stable per-container id, which features use to
+//! name their volumes; the instance id is unique and stable across rebuilds
+//! and renames). `${localEnv:NAME[:default]}` and `${containerEnv:NAME[:default]}`
+//! take the name up to the first `:` and the rest as the default; a set
+//! variable is its value even when empty. Under a fleet root the worker's env
+//! is read only for names `member.toml` allows, else the expression is left
+//! verbatim (`run` refuses such a config earlier, in
+//! `worker_policy::Policy::check_config`; this covers what no check saw, e.g. a
+//! control plane's `run --branch`). `${containerEnv:NAME}` reads, in order, the
+//! sandbox's `containerEnv` (substituted), the image's `ENV`, then for `HOME`
+//! the adopted account's home; inside the sandbox's own values it reads only
+//! the image env and the home, as devcontainer's does, so `PATH =
+//! "${containerEnv:PATH}:…"` extends the image's `PATH` and no order between
+//! keys matters. Unknown expressions are left verbatim.
+//!
+//! The map form of a lifecycle command is documented as parallel but runs its
+//! entries sequentially. Cache targets sit under `/var/cache/devsandbox/`, not
+//! a home directory: the env vars point each tool at its cache, and a non-root
+//! user can't reach `/root` (0700); the bind source is created on the host, so
+//! it is as writable in the container as the workspace mount. Profile names
+//! are safe as a TOML bare key, a path segment and a container-name part.
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -7,23 +54,14 @@ use toml::{Table, Value};
 
 use crate::runtime::identity::Identity;
 
-/// Default config file name, written by `run`'s example-config offer.
 pub const CONFIG_FILE: &str = "devsandboxes.toml";
-/// Every accepted config file name; more than one present is an error rather
-/// than a silent precedence pick.
 const CONFIG_FILES: [&str; 3] = [CONFIG_FILE, "devsandboxes.yaml", "devsandboxes.yml"];
-/// Pre-0.5.1 name. Still read when nothing else exists, and renamed to
-/// [`CONFIG_FILE`] by [`migrate_legacy`].
 const LEGACY_CONFIG_FILE: &str = "config.toml";
 
-/// Every path [`find`] may pick in `dir`, present or not: what a watcher
-/// stamps to notice an edit, a new file or a rename between them.
 pub fn candidates(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     CONFIG_FILES.iter().chain([&LEGACY_CONFIG_FILE]).map(move |f| dir.join(f))
 }
 
-/// The config file in `dir`: one of [`CONFIG_FILES`], else a legacy
-/// `config.toml` that looks like a devsandbox config, else `None`.
 pub fn find(dir: &Path) -> Result<Option<PathBuf>> {
     let present: Vec<PathBuf> =
         CONFIG_FILES.iter().map(|f| dir.join(f)).filter(|p| p.is_file()).collect();
@@ -38,15 +76,10 @@ pub fn find(dir: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-/// The config file [`Config::load`] reads in `dir`, for messages: the default
-/// name when there is none (or the lookup fails).
 pub fn display_path(dir: &Path) -> PathBuf {
     find(dir).ok().flatten().unwrap_or_else(|| dir.join(CONFIG_FILE))
 }
 
-/// A legacy `config.toml` in `dir`, only if it has a devsandbox top-level
-/// table: the name is common enough (Hugo, …) that an unrelated file must not
-/// be read, let alone renamed.
 fn legacy(dir: &Path) -> Option<PathBuf> {
     let path = dir.join(LEGACY_CONFIG_FILE);
     let table: Table = toml::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
@@ -56,8 +89,6 @@ fn legacy(dir: &Path) -> Option<PathBuf> {
         .then_some(path)
 }
 
-/// Rename a legacy `config.toml` in `dir` to [`CONFIG_FILE`] when no current
-/// config file exists. Returns the new path when it renamed.
 pub fn migrate_legacy(dir: &Path) -> Result<Option<PathBuf>> {
     let Some(old) = find(dir)? else { return Ok(None) };
     if old.file_name().and_then(|n| n.to_str()) != Some(LEGACY_CONFIG_FILE) {
@@ -99,9 +130,6 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct Profile {}
 
-/// `[a-z0-9][a-z0-9_.-]*`: a profile name. Config has no sandbox-name rule
-/// to share; this one is safe as a TOML bare key, a path segment and a
-/// container-name part, wherever a profile ends up later.
 pub fn check_profile_name(name: &str) -> Result<()> {
     let lower_alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
     let mut chars = name.chars();
@@ -117,7 +145,7 @@ pub fn check_profile_name(name: &str) -> Result<()> {
 
 /// A sandbox's config as text ([`Config::sandbox_text`]): what the
 /// dashboard's config view shows, and the daemon's `sandboxes.get` answer.
-#[cfg_attr(not(unix), allow(dead_code))] // only the dashboard and daemon (unix) use it
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the dashboard and daemon (unix) use it"))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct SandboxText {
     /// `[sandbox.<name>]` as written, `extends` included.
@@ -128,9 +156,7 @@ pub struct SandboxText {
     pub hash: String,
 }
 
-/// A table as TOML text for display; a table that won't serialize shows
-/// the error instead, so the view still renders something.
-#[cfg_attr(not(unix), allow(dead_code))] // only the dashboard and daemon (unix) use it
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the dashboard and daemon (unix) use it"))]
 pub fn table_text(table: &Table) -> String {
     match toml::to_string_pretty(table) {
         Ok(s) => s,
@@ -146,7 +172,6 @@ pub fn table_text(table: &Table) -> String {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SandboxProperties {
-    // devsandbox extras
     pub folder: Option<String>,
     pub services: Option<Vec<String>>,
     /// Package-manager caches to persist (e.g. `["pnpm", { name = "cargo",
@@ -231,7 +256,6 @@ pub struct SandboxProperties {
     #[serde(rename = "ssh-keys")]
     pub ssh_keys: Option<Vec<SshKey>>,
 
-    // implemented devcontainer properties
     pub image: Option<String>,
     pub build: Option<Build>,
     pub workspace_folder: Option<String>,
@@ -273,7 +297,6 @@ pub struct SandboxProperties {
     pub userns: Option<bool>,
     pub init: Option<bool>,
 
-    // devcontainer properties not implemented yet ([`Self::ignored`])
     pub name: Option<Value>,
     pub app_port: Option<Value>,
     pub ports_attributes: Option<Value>,
@@ -330,7 +353,6 @@ pub struct Access {
     /// The home's credential to take (`sentry-work`), over the one granted
     /// to the instance's profile.
     pub credential: Option<String>,
-    // Read from github-and-sentry-access step 2.
     #[serde(default)]
     pub repos: Vec<String>,
     #[serde(default)]
@@ -373,7 +395,6 @@ impl KeyRef {
     }
 }
 
-/// The base64 part of an OpenSSH `SHA256:` fingerprint: unpadded.
 pub fn fingerprint_b64(blob: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let full = crate::broker::redact::base64(&Sha256::digest(blob));
@@ -424,7 +445,6 @@ fn parse_key_ref(s: &str) -> Result<KeyRef, String> {
     };
     let blob = crate::broker::redact::base64_decode(b64.as_bytes())
         .ok_or_else(|| format!("`ssh-keys`: the public key line for `{kind}` has bad base64"))?;
-    // The blob opens with its own type name: a line whose two disagree was mangled.
     let named = blob.get(..4).map(|n| u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as usize);
     if named.and_then(|n| blob.get(4..4 + n)) != Some(kind.as_bytes()) {
         return Err(format!("`ssh-keys`: the public key line's blob isn't a `{kind}` key"));
@@ -449,19 +469,12 @@ pub struct Dispatcher {
 impl Dispatcher {
     pub const ANY: &'static str = "*";
 
-    /// `max-instances` when unset: a runaway (or hostile) dispatcher can't
-    /// fill the host with children by default.
     pub const DEFAULT_MAX_INSTANCES: u32 = 10;
 
-    /// The effective cap on children.
     pub fn cap(&self) -> u32 {
         self.max_instances.unwrap_or(Self::DEFAULT_MAX_INSTANCES)
     }
 
-    /// Whether `spawn` lists `sandbox` (or [`Dispatcher::ANY`]). `"*"` never
-    /// covers dispatcher sandboxes, this one included: children can't be
-    /// dispatchers, which `commands::dispatch` enforces on `ensure` whatever
-    /// `spawn` says.
     pub fn may_spawn(&self, sandbox: &str) -> bool {
         self.spawn.iter().any(|s| s == Self::ANY || s == sandbox)
     }
@@ -503,7 +516,6 @@ pub enum FolderWorktree {
 }
 
 impl FolderEntry {
-    /// The host dir, unsubstituted and relative to the config dir.
     pub fn path(&self) -> &str {
         match self {
             Self::Path(path) => path,
@@ -553,7 +565,6 @@ pub enum GpuNeed {
 }
 
 impl HostRequirements {
-    /// The GPU asked for, `None` when unset or `false`.
     pub fn gpu_need(&self) -> Option<GpuNeed> {
         match self.gpu.as_ref()? {
             GpuRequirement::No => None,
@@ -562,8 +573,6 @@ impl HostRequirements {
         }
     }
 
-    /// Dotted names (under `hostRequirements.`) of the keys set that
-    /// nothing acts on: `gpu` itself is, its minimums aren't.
     fn set_keys(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(GpuRequirement::Min { cores, memory }) = &self.gpu {
@@ -589,7 +598,6 @@ impl HostRequirements {
 
 impl<'de> Deserialize<'de> for GpuRequirement {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
-        /// The table form, its own struct so unknown keys error.
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Min {
@@ -647,8 +655,6 @@ impl<'de> Deserialize<'de> for Autostart {
 }
 
 impl SandboxProperties {
-    /// The `caches` entries, one per name: `extends` concatenates the arrays
-    /// base first, so the last entry for a name (the most derived) wins.
     pub fn caches(&self) -> Vec<(&str, CacheScope)> {
         let mut out: Vec<(&str, CacheScope)> = Vec::new();
         for entry in self.caches.iter().flatten() {
@@ -658,17 +664,12 @@ impl SandboxProperties {
         out
     }
 
-    /// Every registry host [`cache_hosts`] binds for the `caches` entries,
-    /// whatever their scope: sorted, once each.
     pub fn cache_hosts(&self) -> Vec<String> {
         let hosts: std::collections::BTreeSet<&str> =
             self.caches().into_iter().flat_map(|(name, _)| cache_hosts(name).iter().copied()).collect();
         hosts.into_iter().map(str::to_string).collect()
     }
 
-    /// The effective `identity`: an explicit one wins, else
-    /// `updateRemoteUserUID = false` means [`Identity::Image`], else
-    /// [`Identity::Host`].
     pub fn identity(&self) -> Identity {
         match (self.identity, self.update_remote_user_uid) {
             (Some(identity), _) => identity,
@@ -677,13 +678,10 @@ impl SandboxProperties {
         }
     }
 
-    /// The effective `userns`: on unless set to `false`.
     pub fn userns(&self) -> bool {
         self.userns != Some(false)
     }
 
-    /// Names of valid devcontainer properties that are set but not
-    /// implemented yet.
     pub fn ignored(&self) -> Vec<String> {
         let mut out = Vec::new();
         macro_rules! flag {
@@ -771,8 +769,6 @@ impl ForwardPort {
         }
     }
 
-    /// Canonical form (`3000` and `"3000"` agree): the key the chosen host
-    /// port is saved under in state.
     pub fn key(&self) -> String {
         let mut key = String::new();
         if let Some(host) = self.host {
@@ -785,7 +781,6 @@ impl ForwardPort {
         key
     }
 
-    /// Where the host port search starts.
     pub fn base(&self) -> u16 {
         self.host.unwrap_or(self.port)
     }
@@ -843,47 +838,24 @@ pub struct MountObject {
     pub readonly: Option<bool>,
 }
 
-/// Values for the devcontainer `${…}` variables devsandbox substitutes in mount
-/// sources. `localEnv:*` is read from the process environment separately.
 #[derive(Clone, Copy)]
 pub struct MountContext<'a> {
-    /// Directory holding `devsandboxes.toml` (`${configDir}`).
     pub config_dir: &'a str,
-    /// Host path of the project checkout (`${localWorkspaceFolder}`).
     pub workspace_folder: &'a str,
-    /// Its basename (`${localWorkspaceFolderBasename}`).
     pub workspace_folder_basename: &'a str,
-    /// `<configDir>/shared-volumes` (`${sharedVolumes}`), the host-backed
-    /// persistent-state root.
     pub shared_volumes: &'a str,
-    /// Persistent id of the instance being run (`${instance}`), e.g. `web` /
-    /// `web-2` — anchors per-instance state under `${sharedVolumes}`. This is
-    /// `Instance::instance_id` (the name at creation, unique forever), not the
-    /// current display name, so renames never move `${instance}`-anchored paths.
     pub instance: &'a str,
-    /// What `${containerEnv:NAME}` reads, known once the image is built
-    /// (`run` only). `None` (`ls`, the snapshot) leaves it verbatim.
     pub container_env: Option<&'a ContainerEnv>,
 }
 
-/// The env `${containerEnv:NAME}` reads at create time, in order: the
-/// sandbox's `containerEnv` (substituted), the image's `ENV`, then for
-/// `HOME` the adopted account's home (`runtime::identity::container_home`).
-/// A name none of them sets reads as its `${containerEnv:NAME:default}`,
-/// else empty, like an unset `localEnv:`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContainerEnv {
-    /// The sandbox's `containerEnv`, its values substituted.
     pub sandbox: BTreeMap<String, String>,
-    /// The image's `ENV`, in order (a later entry wins).
     pub image: Vec<(String, String)>,
-    /// `HOME` when neither sets it.
     pub home: String,
 }
 
 impl ContainerEnv {
-    /// `name`'s value, in [`ContainerEnv`]'s order; `None` when none of
-    /// them sets it (what `${containerEnv:NAME:default}` falls back on).
     fn get(&self, name: &str) -> Option<String> {
         match self.sandbox.get(name) {
             Some(v) => Some(v.clone()),
@@ -891,7 +863,6 @@ impl ContainerEnv {
         }
     }
 
-    /// `name` from the image's env, else the home fallback.
     fn from_image(&self, name: &str) -> Option<String> {
         match self.image.iter().rev().find(|(k, _)| k == name) {
             Some((_, v)) => Some(v.clone()),
@@ -900,12 +871,6 @@ impl ContainerEnv {
         }
     }
 
-    /// Build it from the image's env, the home fallback and the sandbox's
-    /// raw `containerEnv`, whose values get the other `${…}` variables of
-    /// `ctx` substituted. In those values `${containerEnv:X}` reads only the
-    /// image env and the home, as devcontainer's does: `PATH =
-    /// "${containerEnv:PATH}:…"` extends the image's `PATH`, and no order
-    /// between keys matters.
     pub fn resolve(
         sandbox_env: Option<&BTreeMap<String, String>>,
         image: Vec<(String, String)>,
@@ -924,30 +889,19 @@ impl ContainerEnv {
     }
 }
 
-/// A mount with variables substituted and defaults applied, ready to hand to
-/// `docker run --mount`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedMount {
     pub kind: String,
     pub source: Option<String>,
     pub target: String,
     pub readonly: bool,
-    /// A `volume` whose source names it after the instance (`${instance}` /
-    /// `${devcontainerId}`), so it belongs to that instance alone and `rm`
-    /// deletes it. Shared named volumes are never touched.
     pub per_instance: bool,
-    /// The unsubstituted source names the instance, whatever the kind: a
-    /// bind source devsandbox creates on that ground is the instance's own
-    /// (`Instance::bind_dirs`).
     pub instance_source: bool,
 }
 
-/// Variables that resolve to the instance id; a volume named with one is
-/// per-instance.
 pub(crate) const INSTANCE_VARS: [&str; 2] = ["${instance}", "${devcontainerId}"];
 
 impl Mount {
-    /// Apply variable substitution and defaults. `bind` mounts require a source.
     pub fn resolve(&self, ctx: &MountContext) -> Result<ResolvedMount> {
         let (kind, source, target, readonly) = match self {
             Mount::Shorthand(s) => parse_shorthand(s)?,
@@ -980,7 +934,6 @@ impl Mount {
 }
 
 impl ResolvedMount {
-    /// The value for a `docker run --mount <value>` flag.
     pub fn to_arg(&self) -> String {
         let mut arg = format!("type={}", self.kind);
         if let Some(source) = &self.source {
@@ -996,8 +949,6 @@ impl ResolvedMount {
 
 pub(crate) type MountParts = (Option<String>, Option<String>, String, bool);
 
-/// Parse a docker `--mount` shorthand (`key=value,…`) into
-/// (type, source, target, readonly).
 pub(crate) fn parse_shorthand(spec: &str) -> Result<MountParts> {
     let (mut kind, mut source, mut target, mut readonly) = (None, None, None, false);
     for part in spec.split(',') {
@@ -1014,7 +965,7 @@ pub(crate) fn parse_shorthand(spec: &str) -> Result<MountParts> {
             "source" | "src" => source = value,
             "target" | "destination" | "dst" => target = value,
             "readonly" | "ro" => readonly = value.as_deref() != Some("false"),
-            "consistency" | "bind-propagation" => {} // docker hints, no-op here
+            "consistency" | "bind-propagation" => {}
             other => bail!("unknown mount field `{other}` in `{spec}`"),
         }
     }
@@ -1022,18 +973,8 @@ pub(crate) fn parse_shorthand(spec: &str) -> Result<MountParts> {
     Ok((kind, source, target, readonly))
 }
 
-/// Package-manager caches supported by the `caches` field, in a stable order.
 pub const SUPPORTED_CACHES: &[&str] = &["pnpm", "cargo", "npm", "yarn", "go", "pip"];
 
-/// Resolve a cache name to `(source subdirectory under shared-volumes, mount
-/// target in the container, env vars that must point at the target)`. Returns
-/// `None` for an unknown name.
-///
-/// Targets sit under `/var/cache/devsandbox/`, not a home directory: the env
-/// vars are what point each tool at its cache, so no user's home is needed,
-/// and a non-root `remoteUser`/`containerUser` can't reach `/root` (0700).
-/// The bind source is created on the host, so it is as writable in the
-/// container as the workspace mount is.
 pub fn known_cache(name: &str) -> Option<(&'static str, &'static str, &'static [&'static str])> {
     Some(match name {
         "pnpm" => (
@@ -1050,9 +991,6 @@ pub fn known_cache(name: &str) -> Option<(&'static str, &'static str, &'static [
     })
 }
 
-/// The registry hosts a `caches` entry binds to the daemon's package cache
-/// (docs/architecture/daemon/package-cache.md, *Wiring*): only the public
-/// ones, a private registry keeps going direct.
 pub fn cache_hosts(name: &str) -> &'static [&'static str] {
     match name {
         "pnpm" | "npm" => &["registry.npmjs.org"],
@@ -1062,8 +1000,6 @@ pub fn cache_hosts(name: &str) -> &'static [&'static str] {
     }
 }
 
-/// Replace the devcontainer `${…}` variables devsandbox supports; unknown
-/// expressions are left verbatim.
 pub fn substitute(input: &str, ctx: &MountContext) -> String {
     let mut out = String::new();
     let mut rest = input;
@@ -1098,7 +1034,6 @@ fn resolve_var(expr: &str, ctx: &MountContext) -> Option<String> {
     )
 }
 
-/// [`resolve_var`] over a given `localEnv` gate and host env.
 fn resolve_var_with(
     expr: &str,
     ctx: &MountContext,
@@ -1107,10 +1042,6 @@ fn resolve_var_with(
 ) -> Option<String> {
     if let Some(rest) = expr.strip_prefix("localEnv:") {
         let (name, default) = env_name_and_default(rest);
-        // Under a fleet root the config is the control plane's: the worker's env only
-        // for names `member.toml` allows, else left verbatim (`run` refuses
-        // such a config before this, `worker_policy::Policy::check_config`;
-        // this is for what no check saw, e.g. a control plane's `run --branch`).
         if !local_env_allowed(name) {
             return None;
         }
@@ -1125,20 +1056,11 @@ fn resolve_var_with(
         "localWorkspaceFolder" => Some(ctx.workspace_folder.to_string()),
         "localWorkspaceFolderBasename" => Some(ctx.workspace_folder_basename.to_string()),
         "sharedVolumes" => Some(ctx.shared_volumes.to_string()),
-        // devcontainer's stable per-container id (features use it to name
-        // their volumes, e.g. docker-in-docker's `/var/lib/docker`). The
-        // instance id has the same properties: unique, and stable across
-        // rebuilds and renames.
         "instance" | "devcontainerId" => Some(ctx.instance.to_string()),
         _ => None,
     }
 }
 
-/// `NAME` and the default of a `localEnv:`/`containerEnv:` body
-/// (`NAME[:default]`): the name ends at the first `:`, the default is all
-/// the rest, `:`s included (`${localEnv:URL:http://x:1}` defaults to
-/// `http://x:1`). devcontainer semantics: a set variable is its value,
-/// even empty; an unset one is the default, empty without one.
 fn env_name_and_default(body: &str) -> (&str, &str) {
     body.split_once(':').unwrap_or((body, ""))
 }
@@ -1157,7 +1079,6 @@ pub struct Build {
 #[derive(Debug, Deserialize)]
 pub struct Customizations {
     pub vscode: Option<VscodeCustomizations>,
-    // Customizations for other tools; nothing to validate.
     #[serde(flatten)]
     pub other: Table,
 }
@@ -1212,8 +1133,6 @@ impl SimpleCommand {
 }
 
 impl LifecycleCommand {
-    /// Argv lists to run, in order. The map form is documented as parallel;
-    /// we run its entries sequentially for now.
     pub fn commands(&self) -> Vec<Vec<String>> {
         match self {
             Self::Simple(c) => vec![c.argv()],
@@ -1222,12 +1141,10 @@ impl LifecycleCommand {
     }
 }
 
-/// A sandbox with its `extends` template merged in and validated.
 #[derive(Debug)]
 pub struct ResolvedSandbox {
     pub name: String,
     pub properties: SandboxProperties,
-    /// Stable hash of the merged config, used to detect drift on reuse.
     pub config_hash: String,
 }
 
@@ -1236,7 +1153,6 @@ impl ResolvedSandbox {
         self.properties.folder.as_deref()
     }
 
-    /// Short description of what the sandbox is built from.
     pub fn source(&self) -> String {
         if let Some(image) = &self.properties.image {
             return format!("image {image}");
@@ -1333,7 +1249,6 @@ pub struct Service {
     pub host_requirements: Option<HostRequirements>,
 }
 
-/// A validated service with a stable hash of its definition.
 #[derive(Debug)]
 pub struct ResolvedService {
     pub name: String,
@@ -1347,8 +1262,6 @@ impl Config {
         config.validate()
     }
 
-    /// Checks over the whole file rather than one sandbox, run by both
-    /// parsers so every consumer sees them.
     fn validate(self) -> Result<Self> {
         for name in self.profiles.keys() {
             check_profile_name(name).context("invalid config")?;
@@ -1359,11 +1272,7 @@ impl Config {
         Ok(self)
     }
 
-    /// YAML lands in the same `toml::Table`s as TOML, so `extends`, merging
-    /// and drift hashes behave identically: the same config in either format
-    /// hashes the same.
     pub fn parse_yaml(contents: &str) -> Result<Self> {
-        // An empty (or comment-only) document is an empty config, as in TOML.
         let config: Option<Self> =
             serde_saphyr::from_str(contents).map_err(|e| anyhow!("{e}")).context("invalid config")?;
         config.unwrap_or_default().validate()
@@ -1416,8 +1325,6 @@ impl Config {
             .try_into()
             .map_err(|e| anyhow!("sandbox `{name}`: {e}"))?;
         if let Some(forwards) = &mut properties.forward_ports {
-            // `extends` concatenates arrays, so a template and its sandbox may
-            // both list an entry; one forward each is enough.
             let mut seen = std::collections::BTreeSet::new();
             forwards.retain(|f| seen.insert(f.key()));
             let services = properties.services.as_deref().unwrap_or_default();
@@ -1430,7 +1337,6 @@ impl Config {
             }
         }
         if let Some(profiles) = &mut properties.profiles {
-            // Concatenated under `extends` too: first occurrence keeps its rank.
             let mut seen = std::collections::BTreeSet::new();
             profiles.retain(|p| seen.insert(p.clone()));
             if let Some(p) = profiles.iter().find(|p| !self.profiles.contains_key(*p)) {
@@ -1458,18 +1364,12 @@ impl Config {
         })
     }
 
-    /// The raw `[sandbox.<name>]` table exactly as written (including `extends`),
-    /// for the config explorer's "original" view.
     pub fn sandbox_table(&self, name: &str) -> Result<&Table> {
         self.sandboxes
             .get(name)
             .with_context(|| format!("unknown sandbox `{name}`"))
     }
 
-    /// The merged-but-untyped sandbox table: `extends` resolved and dropped, so
-    /// it round-trips to TOML for the config explorer's "resolved" view. Unlike
-    /// [`Self::resolve_sandbox`] this skips typed validation. Returns the merged
-    /// table plus its config hash.
     pub fn resolved_table(&self, name: &str) -> Result<(Table, String)> {
         let sandbox = self.sandbox_table(name)?;
         let mut properties = self.resolve_extends(sandbox, &mut Vec::new())?;
@@ -1478,11 +1378,7 @@ impl Config {
         Ok((properties, hash))
     }
 
-    /// Sandbox `name` as the config explorer shows it (`sandboxes.get`): its
-    /// own table and the merged one as TOML text, plus the merged one's hash.
-    /// A side that fails carries its error as the text (and no hash), so the
-    /// view still shows why.
-    #[cfg_attr(not(unix), allow(dead_code))] // only the dashboard and daemon (unix) use it
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the dashboard and daemon (unix) use it"))]
     pub fn sandbox_text(&self, name: &str) -> SandboxText {
         let original = match self.sandbox_table(name) {
             Ok(t) => table_text(t),
@@ -1495,35 +1391,21 @@ impl Config {
         SandboxText { original, resolved, hash }
     }
 
-    /// The raw `[services.<name>]` table as TOML text (`services.get`; services
-    /// don't `extends`, so it's also the resolved one), `None` for an unknown one.
-    #[cfg_attr(not(unix), allow(dead_code))] // only the dashboard and daemon (unix) use it
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the dashboard and daemon (unix) use it"))]
     pub fn service_text(&self, name: &str) -> Option<String> {
         self.services.get(name).map(table_text)
     }
 
-    /// Resolve a table's `extends` into a fully-merged table: referenced
-    /// templates first (left-to-right, each with its own `extends` resolved
-    /// recursively), then the table's own body on top. `stack` tracks the active
-    /// resolution path for cycle detection.
     fn resolve_extends(&self, table: &Table, stack: &mut Vec<String>) -> Result<Table> {
         self.merge_extends(table, stack, &mut Vec::new())
     }
 
-    /// The templates `table`'s `extends` reaches, in merge order (each after
-    /// the templates it extends itself; one reached twice is listed twice):
-    /// the table that sets a scalar last wins it, `table` itself coming after
-    /// all of them. Fails as [`Self::resolve_sandbox`] would (unknown
-    /// template, cycle, bad `extends`).
-    #[cfg_attr(not(test), allow(dead_code))] // config_identity's, wired by identity steps 13–14
     pub fn extends_chain(&self, table: &Table) -> Result<Vec<String>> {
         let mut chain = Vec::new();
         self.merge_extends(table, &mut Vec::new(), &mut chain)?;
         Ok(chain)
     }
 
-    /// [`Self::resolve_extends`], also pushing each template it merges onto
-    /// `chain` ([`Self::extends_chain`]).
     fn merge_extends(&self, table: &Table, stack: &mut Vec<String>, chain: &mut Vec<String>) -> Result<Table> {
         let names = match table.get("extends") {
             None => Vec::new(),
@@ -1563,9 +1445,6 @@ impl Config {
         Ok(deep_merge(merged, body))
     }
 
-    /// The profiles `sandbox`'s instances may be in, in preference order: its
-    /// `profiles` if set, else every declared profile by name; empty when
-    /// the config declares none.
     pub fn allowed_profiles(&self, sandbox: &ResolvedSandbox) -> Vec<String> {
         match &sandbox.properties.profiles {
             Some(listed) => listed.clone(),
@@ -1585,8 +1464,6 @@ impl Config {
         Ok(all)
     }
 
-    /// Cross-sandbox check `resolve_sandbox` can't do alone: every `spawn`
-    /// entry names a sandbox of this config (or is `"*"`).
     pub fn validate_dispatcher(&self, sandbox: &ResolvedSandbox) -> Result<()> {
         let Some(dispatcher) = &sandbox.properties.dispatcher else {
             return Ok(());
@@ -1603,12 +1480,10 @@ impl Config {
     }
 }
 
-/// Stable FNV-1a hash of arbitrary text, rendered as 16 hex chars.
 pub fn short_hash(text: &str) -> String {
     fnv_hex(text.as_bytes())
 }
 
-/// [`short_hash`] over raw bytes (feature folders may hold binaries).
 fn fnv_hex(bytes: &[u8]) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
@@ -1618,14 +1493,6 @@ fn fnv_hex(bytes: &[u8]) -> String {
     format!("{h:016x}")
 }
 
-/// Short hash of a `build`'s dockerfile *contents*, or `""` when there is no
-/// build, no `dockerfile` key, or the file can't be read.
-///
-/// Hashing the bytes (not the path in the merged config, which `config_hash`
-/// already covers) is what lets a dockerfile edit register as drift: the path
-/// is unchanged, only the contents moved. Limitation: only the dockerfile file
-/// itself is hashed — the build context is not, so edits to it go undetected.
-/// Sandboxes also fold in local feature folders: [`sandbox_build_hash`].
 pub fn build_hash(dir: &Path, build: Option<&Build>) -> String {
     let Some(dockerfile) = build.and_then(|b| b.dockerfile.as_deref()) else {
         return String::new();
@@ -1636,11 +1503,6 @@ pub fn build_hash(dir: &Path, build: Option<&Build>) -> String {
     }
 }
 
-/// A sandbox's `build_hash` label: [`build_hash`] plus the contents of its
-/// enabled local-folder features, so editing a local feature's `install.sh`
-/// registers as drift. Without local features it equals [`build_hash`], so
-/// existing containers don't drift on upgrade. OCI feature contents are not
-/// hashed (their refs are in the config hash; tags are cached).
 pub fn sandbox_build_hash(dir: &Path, props: &SandboxProperties) -> String {
     let build = build_hash(dir, props.build.as_ref());
     match crate::features::local_features_fingerprint(dir, props.features.as_ref()) {
@@ -1652,16 +1514,10 @@ pub fn sandbox_build_hash(dir: &Path, props: &SandboxProperties) -> String {
     }
 }
 
-/// Stable hash of a merged config table. `Table` is a `BTreeMap`, so its TOML
-/// serialization is key-sorted and deterministic across runs.
 fn config_hash(table: &Table) -> String {
     short_hash(&toml::to_string(table).unwrap_or_default())
 }
 
-/// [`config_hash`] of a merged sandbox table minus the keys that apply without
-/// recreating the container (`autostart`, `dispatcher`, `inbox`, `placement`,
-/// the host-side `forwardPorts`, `profiles`, `access` and `ssh-keys`), so
-/// changing them isn't drift.
 fn sandbox_hash(table: &Table) -> String {
     let mut table = table.clone();
     table.remove("autostart");
@@ -1678,10 +1534,6 @@ fn sandbox_hash(table: &Table) -> String {
     config_hash(&table)
 }
 
-/// Rewrite `folders` table entries that only restate the default
-/// (`{ path = "x" }`, `{ path = "x", worktree = "auto" }`) to the plain string
-/// `"x"`, so spelling an entry either way isn't drift. `always`/`never` stay
-/// tables: they change the mount, applied on the next `rebuild`.
 fn normalize_folders(folders: &mut Table) {
     for (_, entry) in folders.iter_mut() {
         let toml::Value::Table(t) = entry else { continue };
@@ -1697,12 +1549,6 @@ fn normalize_folders(folders: &mut Table) {
     }
 }
 
-/// Deep merge: nested tables merge recursively, arrays concatenate
-/// (base first, then `over`), scalars are replaced by `over`. Concatenating
-/// arrays lets a sandbox add to a template's `mounts`/`extensions` without
-/// restating them (devcontainer merge semantics). Overriding an inherited
-/// mount happens later, at `run`: mounts collapse to the last entry per target
-/// (`commands::run::mounts::last_wins_by_target`).
 fn deep_merge(base: Table, over: Table) -> Table {
     let mut merged = base;
     for (key, value) in over {
@@ -1797,11 +1643,10 @@ sandbox:
     }
 
     #[test]
-    fn yaml_empty_and_invalid() {
+    fn yaml_empty_and_invalid_and_null_is_refused_as_toml_has_none() {
         assert!(Config::parse_yaml("").unwrap().sandboxes.is_empty());
         assert!(Config::parse_yaml("# nothing yet\n").unwrap().sandboxes.is_empty());
         assert!(Config::parse_yaml("sandbox: [").is_err());
-        // TOML has no null; resolving would otherwise see a key TOML can't express.
         assert!(Config::parse_yaml("sandbox: {s: {image: ~}}").is_err());
     }
 
@@ -1846,6 +1691,18 @@ sandbox:
     }
 
     #[test]
+    fn several_config_files_in_one_dir_are_an_error_not_a_silent_precedence_pick() {
+        let dir = std::env::temp_dir().join(format!("devsandbox-several-configs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("devsandboxes.toml"), "").unwrap();
+        std::fs::write(dir.join("devsandboxes.yaml"), "").unwrap();
+        let err = find(&dir).unwrap_err().to_string();
+        assert!(err.contains("several config files") && err.contains("devsandboxes.toml, devsandboxes.yaml"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unrelated_config_toml_is_left_alone() {
         let dir = scratch("unrelated");
         std::fs::write(dir.join("config.toml"), "baseURL = \"https://example.org\"\n").unwrap();
@@ -1865,12 +1722,11 @@ sandbox:
     }
 
     #[test]
-    fn resolve_deep_merges_nested_tables() {
+    fn resolve_deep_merges_nested_tables_template_a_kept_and_b_overridden() {
         let config = Config::parse(EXAMPLE).unwrap();
         let sandbox = config.resolve_sandbox("repository-2").unwrap();
         assert_eq!(sandbox.source(), "dockerfile ./Dockerfile");
         let args = sandbox.properties.build.as_ref().unwrap().args.as_ref().unwrap();
-        // A comes from the template, B is overridden by the sandbox.
         assert_eq!(args["A"], "1");
         assert_eq!(args["B"], "3");
     }
@@ -1919,7 +1775,7 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
     }
 
     #[test]
-    fn folders_worktree_mode_changes_config_hash() {
+    fn folders_worktree_mode_changes_config_hash_but_restating_the_default_does_not() {
         let hash = |entry: &str| {
             Config::parse(&format!(
                 "[sandbox.app]\nfolder = \"../app\"\nimage = \"img\"\nfolders = {{ \"/workspaces/lib\" = {entry} }}\n"
@@ -1932,7 +1788,6 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
         let plain = hash(r#""../lib""#);
         assert_ne!(plain, hash(r#"{ path = "../lib", worktree = "never" }"#));
         assert_ne!(plain, hash(r#"{ path = "../lib", worktree = "always" }"#));
-        // Restating the default in table form is not drift.
         assert_eq!(plain, hash(r#"{ path = "../lib" }"#));
         assert_eq!(plain, hash(r#"{ path = "../lib", worktree = "auto" }"#));
         assert_ne!(plain, hash(r#"{ path = "../other" }"#));
@@ -1954,14 +1809,13 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
     }
 
     #[test]
-    fn identity_parses_and_hint_applies() {
+    fn identity_parses_and_the_hint_applies_unless_identity_is_explicit() {
         let cases = [
             ("", Identity::Host),
             ("identity = \"host\"\n", Identity::Host),
             ("identity = \"image\"\n", Identity::Image),
             ("updateRemoteUserUID = true\n", Identity::Host),
             ("updateRemoteUserUID = false\n", Identity::Image),
-            // An explicit `identity` wins over the hint.
             ("identity = \"host\"\nupdateRemoteUserUID = false\n", Identity::Host),
             ("identity = \"image\"\nupdateRemoteUserUID = true\n", Identity::Image),
         ];
@@ -2063,7 +1917,7 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
     }
 
     #[test]
-    fn dispatcher_parses_and_rejects_unknown_keys() {
+    fn dispatcher_parses_and_rejects_unknown_keys_including_snake_case_max_instances() {
         let config = Config::parse(
             "[sandbox.d]\nfolder = \".\"\ndispatcher = { spawn = [\"web\", \"*\"], max-instances = 3 }\n\
              [sandbox.web]\nfolder = \".\"\n",
@@ -2080,7 +1934,6 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
         let bad = Config::parse("[sandbox.d]\ndispatcher = { spawn = [], max = 3 }\n").unwrap();
         let err = format!("{:#}", bad.resolve_sandbox("d").unwrap_err());
         assert!(err.contains("max"), "{err}");
-        // snake_case spelling is rejected too: the key is `max-instances`.
         let bad = Config::parse("[sandbox.d]\ndispatcher = { max_instances = 3 }\n").unwrap();
         assert!(bad.resolve_sandbox("d").is_err());
     }
@@ -2124,7 +1977,6 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
         assert_eq!(config.resolve_sandbox("a").unwrap().properties.inbox, Some(true));
         assert_eq!(config.resolve_sandbox("b").unwrap().properties.inbox, Some(false));
         assert_eq!(config.resolve_sandbox("c").unwrap().properties.inbox, None);
-        // Toggling it is not drift.
         let hash = |s| config.resolve_sandbox(s).unwrap().config_hash;
         assert_eq!(hash("a"), hash("c"));
         assert_eq!(hash("b"), hash("c"));
@@ -2445,7 +2297,7 @@ profiles = ["work"]
     }
 
     #[test]
-    fn build_hash_tracks_dockerfile_contents() {
+    fn build_hash_tracks_dockerfile_contents_even_though_the_path_is_unchanged() {
         let dir = std::env::temp_dir().join(format!("devsandbox-bh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Dockerfile");
@@ -2458,7 +2310,6 @@ profiles = ["work"]
         let first = build_hash(&dir, Some(&build));
         assert!(!first.is_empty());
         assert_eq!(first, build_hash(&dir, Some(&build)));
-        // A content change moves the hash even though the path is unchanged.
         std::fs::write(&path, "FROM alpine\nRUN echo hi\n").unwrap();
         assert_ne!(first, build_hash(&dir, Some(&build)));
 
@@ -2466,7 +2317,7 @@ profiles = ["work"]
     }
 
     #[test]
-    fn sandbox_build_hash_tracks_local_features_only() {
+    fn sandbox_build_hash_tracks_local_features_only_so_oci_only_sandboxes_keep_the_plain_build_hash() {
         let dir = std::env::temp_dir().join(format!("devsandbox-sbh-{}", std::process::id()));
         let feature = dir.join("features/toolkit");
         std::fs::create_dir_all(&feature).unwrap();
@@ -2486,13 +2337,10 @@ profiles = ["work"]
         "#;
         let first = hash(local);
         assert!(!first.is_empty());
-        // Unrelated config edits (and option values) leave it alone.
         assert_eq!(first, hash(&local.replace("folder = \"app\"", "folder = \"other\"\nremoteUser = \"x\"")));
         assert_eq!(first, hash(&local.replace("ripgrep = true", "ripgrep = false")));
-        // Editing the feature folder moves it.
         std::fs::write(feature.join("install.sh"), "#!/bin/sh\napk add ripgrep\n").unwrap();
         assert_ne!(first, hash(local));
-        // OCI-only sandboxes keep the plain `build_hash` ("" for an image).
         let oci = r#"
             [sandbox.app]
             image = "alpine"
@@ -2504,13 +2352,13 @@ profiles = ["work"]
     }
 
     #[test]
-    fn resolved_table_merges_and_drops_extends() {
+    fn resolved_table_merges_and_drops_extends_with_nested_build_args_a_kept_and_b_overridden() {
         let config = Config::parse(EXAMPLE).unwrap();
         let (table, hash) = config.resolved_table("repository-2").unwrap();
         assert!(!table.contains_key("extends"));
         assert_eq!(table["folder"].as_str(), Some("../repository-2"));
-        assert_eq!(table["caches"].as_array().unwrap().len(), 1); // from template
-        // Nested build.args deep-merged: A from template, B overridden.
+        let caches_from_template = table["caches"].as_array().unwrap();
+        assert_eq!(caches_from_template.len(), 1);
         let args = table["build"].as_table().unwrap()["args"].as_table().unwrap();
         assert_eq!(args["A"].as_str(), Some("1"));
         assert_eq!(args["B"].as_str(), Some("3"));
@@ -2741,7 +2589,7 @@ features = { "ghcr.io/x/y:1" = true }
     }
 
     #[test]
-    fn features_deep_merge_across_template() {
+    fn features_deep_merge_across_template_adding_and_overriding_by_sandbox() {
         let config = Config::parse(
             r#"
 [template.feat-base]
@@ -2759,17 +2607,14 @@ image = "alpine"
         )
         .unwrap();
         let features = config.resolve_sandbox("s").unwrap().properties.features.unwrap();
-        // common-utils comes from the template.
         assert!(matches!(
             features["ghcr.io/devcontainers/features/common-utils:2"],
             FeatureOptions::Enabled(true)
         ));
-        // go is added by the sandbox.
         assert!(matches!(
             &features["ghcr.io/devcontainers/features/go:1"],
             FeatureOptions::Version(v) if v == "1.22"
         ));
-        // node is overridden by the sandbox.
         match &features["ghcr.io/devcontainers/features/node:1"] {
             FeatureOptions::Options(opts) => assert_eq!(opts["version"].as_str(), Some("lts")),
             other => panic!("expected options table, got {other:?}"),
@@ -2819,14 +2664,13 @@ onCreateCommand = { b = "make", a = ["cargo", "build"] }
     }
 
     #[test]
-    fn container_env_order_and_home_fallback() {
+    fn container_env_order_and_home_fallback_the_images_home_beats_it_and_a_later_image_entry_wins() {
         let sandbox = BTreeMap::from([("LANG".into(), "en_US.UTF-8".into())]);
         let env = ContainerEnv { sandbox, image: image_env(), home: "/home/node".into() };
         assert_eq!(env.get("LANG").as_deref(), Some("en_US.UTF-8"));
         assert_eq!(env.get("PATH").as_deref(), Some("/usr/bin:/bin"));
         assert_eq!(env.get("HOME").as_deref(), Some("/home/node"));
         assert_eq!(env.get("UNSET"), None);
-        // The image's HOME beats the fallback; a later image entry wins.
         let mut image = image_env();
         image.push(("HOME".into(), "/srv".into()));
         let env = ContainerEnv { image, ..env };
@@ -2835,9 +2679,8 @@ onCreateCommand = { b = "make", a = ["cargo", "build"] }
     }
 
     #[test]
-    fn container_env_in_mounts_only_with_a_context() {
+    fn container_env_in_mounts_only_with_a_context_else_verbatim_for_ls_and_the_snapshot() {
         let m = Mount::Shorthand("type=volume,source=claude-${instance},target=${containerEnv:HOME}/.claude".into());
-        // `ls`, the snapshot: verbatim, not an error.
         assert_eq!(m.resolve(&ctx()).unwrap().target, "${containerEnv:HOME}/.claude");
         let env = ContainerEnv { home: "/home/vscode".into(), ..Default::default() };
         let with = MountContext { container_env: Some(&env), ..ctx() };
@@ -2855,7 +2698,6 @@ onCreateCommand = { b = "make", a = ["cargo", "build"] }
         assert_eq!(env.sandbox["CLAUDE_CONFIG_DIR"], "/home/node/.claude");
         assert_eq!(env.sandbox["TOOLS_PATH"], "/usr/bin:/bin:/opt/bin");
         assert_eq!(env.sandbox["WHERE"], "repo-2@/cfg");
-        // Later lookups (mounts, remoteEnv) see the substituted values.
         assert_eq!(env.get("TOOLS_PATH").as_deref(), Some("/usr/bin:/bin:/opt/bin"));
         let none = ContainerEnv::resolve(None, Vec::new(), "/root".into(), &ctx());
         assert!(none.sandbox.is_empty());
@@ -2863,7 +2705,6 @@ onCreateCommand = { b = "make", a = ["cargo", "build"] }
 
     #[test]
     fn container_env_values_read_the_image_not_each_other() {
-        // Its own key: the image's value (devcontainer's PATH idiom), the home.
         let path = BTreeMap::from([
             ("PATH".into(), "${containerEnv:PATH}:/opt/bin".into()),
             ("HOME".into(), "${containerEnv:HOME}".into()),
@@ -2871,7 +2712,6 @@ onCreateCommand = { b = "make", a = ["cargo", "build"] }
         let env = ContainerEnv::resolve(Some(&path), image_env(), "/root".into(), &ctx());
         assert_eq!(env.sandbox["PATH"], "/usr/bin:/bin:/opt/bin");
         assert_eq!(env.sandbox["HOME"], "/root");
-        // Another containerEnv key isn't seen: no order between keys.
         let other = BTreeMap::from([("A".into(), "x".into()), ("B".into(), "pre-${containerEnv:A}".into())]);
         let env = ContainerEnv::resolve(Some(&other), Vec::new(), "/root".into(), &ctx());
         assert_eq!(env.sandbox["B"], "pre-");
@@ -2892,8 +2732,7 @@ onCreateCommand = { b = "make", a = ["cargo", "build"] }
     }
 
     #[test]
-    fn devcontainer_id_is_the_instance_and_marks_volume_per_instance() {
-        // docker-in-docker's feature mount, object form.
+    fn devcontainer_id_is_the_instance_and_marks_volume_per_instance_but_a_shared_named_volume_is_not_its_to_delete() {
         let m = Mount::Object(MountObject {
             kind: Some("volume".into()),
             source: Some("dind-var-lib-docker-${devcontainerId}".into()),
@@ -2905,7 +2744,6 @@ onCreateCommand = { b = "make", a = ["cargo", "build"] }
         assert!(resolved.per_instance);
         let m = Mount::Shorthand("type=volume,source=cache-${instance},target=/c".into());
         assert!(m.resolve(&ctx()).unwrap().per_instance);
-        // A shared named volume is not the instance's to delete.
         let m = Mount::Shorthand("type=volume,source=pnpm-store,target=/p".into());
         assert!(!m.resolve(&ctx()).unwrap().per_instance);
     }
@@ -2951,7 +2789,6 @@ mounts = [{ source = "${localWorkspaceFolder}/x", target = "/x", readonly = true
 
     #[test]
     fn mount_localenv_expands_from_host() {
-        // PATH is reliably set; verify substitution reads the host env.
         let expected = format!("type=bind,source={}/c,target=/c", std::env::var("PATH").unwrap());
         let config = Config::parse(
             "[sandbox.s]\nimage = \"alpine\"\nmounts = [\"source=${localEnv:PATH}/c,target=/c\"]",
@@ -2963,7 +2800,7 @@ mounts = [{ source = "${localWorkspaceFolder}/x", target = "/x", readonly = true
     }
 
     #[test]
-    fn local_env_default_applies_only_when_unset() {
+    fn local_env_default_applies_only_when_unset_and_set_to_empty_is_set() {
         let env = |name: &str| match name {
             "SET" => Some("v".to_string()),
             "EMPTY" => Some(String::new()),
@@ -2973,13 +2810,11 @@ mounts = [{ source = "${localWorkspaceFolder}/x", target = "/x", readonly = true
         let r = |expr: &str| resolve_var_with(expr, &ctx(), allow_all, env);
         assert_eq!(r("localEnv:SET").as_deref(), Some("v"));
         assert_eq!(r("localEnv:SET:d").as_deref(), Some("v"));
-        // Set to empty is set: devcontainer's `typeof env === 'string'`.
         assert_eq!(r("localEnv:EMPTY:d").as_deref(), Some(""));
         assert_eq!(r("localEnv:UNSET:d").as_deref(), Some("d"));
         assert_eq!(r("localEnv:UNSET").as_deref(), Some(""));
         assert_eq!(r("localEnv:UNSET:").as_deref(), Some(""));
         assert_eq!(r("localEnv:UNSET:http://h:8080/x").as_deref(), Some("http://h:8080/x"));
-        // Through `substitute`, against the real host env.
         assert_eq!(
             substitute("${localEnv:DEVSANDBOX_TEST_SURELY_UNSET:fall:back}/x", &ctx()),
             "fall:back/x"
@@ -3009,7 +2844,6 @@ mounts = [{ source = "${localWorkspaceFolder}/x", target = "/x", readonly = true
         assert_eq!(substitute("${containerEnv:HOME:d}", &with), "/home/node");
         assert_eq!(substitute("${containerEnv:UNSET:a:b}", &with), "a:b");
         assert_eq!(substitute("${containerEnv:UNSET}", &with), "");
-        // No context yet: verbatim, default and all.
         assert_eq!(substitute("${containerEnv:UNSET:d}", &ctx()), "${containerEnv:UNSET:d}");
     }
 
@@ -3298,9 +3132,7 @@ caches = ["cargo", { name = "pnpm", scope = "global" }, { name = "npm" }]
     }
 
     #[test]
-    fn cache_targets_avoid_home_dirs() {
-        // A non-root user can't traverse `/root`; every target must be
-        // reachable whatever user the sandbox runs as.
+    fn cache_targets_avoid_home_dirs_so_a_non_root_user_can_reach_every_target() {
         for name in SUPPORTED_CACHES {
             let (_, target, _) = known_cache(name).unwrap();
             assert!(target.starts_with("/var/cache/devsandbox/"), "{name}: {target}");

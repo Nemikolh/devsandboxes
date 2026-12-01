@@ -11,22 +11,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-/// Every field defaults on its own (`#[serde(default)]` at the container
-/// takes them from [`Default`]), so a file written by an older version, or
-/// edited by hand down to one key, still loads; unknown keys (a newer
-/// version's settings) are ignored rather than failing the whole file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Releasing a mouse selection copies it. On by default: most Linux
-    /// terminals keep ctrl+shift+c for their own copy, and in the integrated
-    /// terminal ctrl+c is the shell's, so the release is the one copy that
-    /// always works. Off: only the copy keys do, so a stray drag never
-    /// clobbers the clipboard.
     pub copy_on_select: bool,
-    /// Relay integrated-terminal apps' OSC 52 copies to the outer clipboard.
-    /// On, as real terminals do; an off switch since it lets an app in a
-    /// container write the host clipboard.
     pub terminal_clipboard: bool,
 }
 
@@ -36,16 +24,10 @@ impl Default for Settings {
     }
 }
 
-/// One row of the settings section: data rather than code so the modal's
-/// rows, toggling and hit-testing all come from this table.
 pub struct SettingSpec {
-    /// The TOML key, for reference next to the label.
-    #[allow(dead_code)] // documents the row's file key; not rendered
+    #[allow(dead_code, reason = "documents the row's file key; not rendered")]
     pub key: &'static str,
     pub label: &'static str,
-    /// One line saying what "on" does, given whether the outer terminal
-    /// keeps ctrl+shift+c (`App::copy_key_intercepted`), so a key it names
-    /// reaches us.
     pub help: fn(bool) -> &'static str,
     pub get: fn(&Settings) -> bool,
     pub set: fn(&mut Settings, bool),
@@ -72,7 +54,6 @@ pub const SETTINGS: &[SettingSpec] = &[
 ];
 
 impl Settings {
-    /// Flip setting `i` of [`SETTINGS`]; no-op out of range.
     pub fn toggle(&mut self, i: usize) {
         if let Some(spec) = SETTINGS.get(i) {
             (spec.set)(self, !(spec.get)(self));
@@ -80,8 +61,6 @@ impl Settings {
     }
 }
 
-/// `<data>/devsandbox/dashboard.toml`, next to `state.toml`. Mirrors
-/// `State::path`'s base-dir logic, like `prompt::history_path`.
 pub fn path() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -90,12 +69,10 @@ pub fn path() -> Result<PathBuf> {
     Ok(base.join("devsandbox/dashboard.toml"))
 }
 
-/// The saved settings; a missing file is the defaults.
 pub fn load() -> Result<Settings> {
     load_from(&path()?)
 }
 
-/// Write `settings` to [`path`], creating its directory.
 pub fn save(settings: &Settings) -> Result<()> {
     save_to(&path()?, settings)
 }
@@ -169,8 +146,8 @@ mod tests {
             assert_eq!((spec.get)(&s), !before, "{}", spec.key);
         }
         assert_eq!(s, Settings { copy_on_select: false, terminal_clipboard: false });
-        s.toggle(SETTINGS.len()); // out of range: no-op
-        assert_eq!(s, Settings { copy_on_select: false, terminal_clipboard: false });
+        s.toggle(SETTINGS.len());
+        assert_eq!(s, Settings { copy_on_select: false, terminal_clipboard: false }, "out of range: no-op");
     }
 
     #[test]

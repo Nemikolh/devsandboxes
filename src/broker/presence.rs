@@ -15,35 +15,24 @@ use super::graphql::{self, Leaf};
 use super::route;
 use crate::credentials::claim::{self, Method, Pinned, Presence, RefOp, Route};
 
-/// The bound on a presence route's body, read whole before policy.
 pub const MAX_BODY: u64 = 1024 * 1024;
 
-/// GitHub's release id: the release's `tag_name` is what publishing it acts
-/// on.
 const RELEASE_ID: &str = "{release_id}";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Named {
-    /// As the call holds it.
     Target(String),
-    /// The release at the call's own path: its `tag_name`, looked up.
     Release,
-    /// A `Ref`'s node id: its full name, looked up.
     RefNode(String),
 }
 
-/// One presence target of a call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
-    /// The claim's `target` field, for a refusal.
     pub field: String,
     pub named: Named,
-    /// A ref target's operation: asked only when [`ref_asked`].
     pub ref_op: Option<RefOp>,
 }
 
-/// Whether a ref operation on full ref `name` is presence: a `ref` entry's
-/// pattern holds it and its `on` the operation (empty: every one).
 pub fn ref_asked(claim: &Pinned, name: &str, op: RefOp) -> bool {
     claim.presence.iter().any(|p| match p {
         Presence::Ref { pattern, on } => claim::ref_pattern_matches(pattern, name) && (on.is_empty() || on.contains(&op)),
@@ -51,7 +40,6 @@ pub fn ref_asked(claim: &Pinned, name: &str, op: RefOp) -> bool {
     })
 }
 
-/// The `git/refs` segment a ref route's path holds the ref past.
 const GIT_REFS: &str = "/git/refs/";
 
 fn ref_op_of_method(method: Method) -> Option<RefOp> {
@@ -63,7 +51,6 @@ fn ref_op_of_method(method: Method) -> Option<RefOp> {
     }
 }
 
-/// The ref mutations' operations.
 fn ref_op_of_mutation(name: &str) -> Option<RefOp> {
     match name {
         "createRef" => Some(RefOp::Create),
@@ -73,9 +60,6 @@ fn ref_op_of_mutation(name: &str) -> Option<RefOp> {
     }
 }
 
-/// A `git/refs` route's full ref from the request: `refs/` and the route's
-/// segments past `git/refs/`, each `{var}` the segment the path gave it
-/// (`heads/{prefix}/{branch}` → `refs/heads/a/x`).
 fn path_ref(route_path: &str, path: &str) -> Option<String> {
     let (_, rest) = route_path.split_once(GIT_REFS)?;
     let segs: Option<Vec<String>> = rest
@@ -88,8 +72,6 @@ fn path_ref(route_path: &str, path: &str) -> Option<String> {
     Some(format!("refs/{}", segs?.join("/")))
 }
 
-/// Why a presence call's target can't be named: its `target` field and the
-/// reason. The call is refused, never passed unasked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unnamed {
     pub field: String,
@@ -103,13 +85,10 @@ fn http_routes<'a>(claim: &'a Pinned, method: &'a str, path: &'a str) -> impl It
     })
 }
 
-/// A target that isn't a `{var}` of the path is a body field.
 fn body_field(target: &str) -> bool {
     !target.starts_with('{')
 }
 
-/// A release's create or edit route: whether it's presence turns on its
-/// body's `draft`.
 fn release(route: &Route) -> Option<Method> {
     match route {
         Route::Http { method, path } if path.ends_with("/releases") || path.ends_with("/releases/{release_id}") => {
@@ -119,14 +98,10 @@ fn release(route: &Route) -> Option<Method> {
     }
 }
 
-/// Whether `serve` reads the body before policy: a presence route whose
-/// target is a body field, or a release's.
 pub fn reads_body(claim: &Pinned, method: &str, path: &str) -> bool {
     http_routes(claim, method, path).any(|(r, t)| body_field(t) || release(r).is_some())
 }
 
-/// Draft-then-publish is one ask: creating a draft isn't presence, and an
-/// edit is only when it publishes (`"draft": false`).
 fn draft_exempt(route: &Route, body: Option<&Json>) -> bool {
     let draft = body.and_then(|b| b.get("draft"));
     match release(route) {
@@ -136,8 +111,6 @@ fn draft_exempt(route: &Route, body: Option<&Json>) -> bool {
     }
 }
 
-/// The presence targets of an HTTP call; `body` is its JSON when
-/// [`reads_body`] (`None` there is the caller's bug, refused).
 pub fn http(claim: &Pinned, method: &str, path: &str, body: Option<&Json>) -> Result<Vec<Found>, Unnamed> {
     let mut out = Vec::new();
     for (r, target) in http_routes(claim, method, path) {
@@ -166,8 +139,6 @@ pub fn http(claim: &Pinned, method: &str, path: &str, body: Option<&Json>) -> Re
     Ok(out)
 }
 
-/// The presence targets of one mutation field: a `…Id` input is a `Ref`'s
-/// node id, any other the ref's name as sent.
 pub fn mutation(claim: &Pinned, field: &graphql::Field) -> Result<Vec<Found>, Unnamed> {
     let mut out = Vec::new();
     for p in &claim.presence {
@@ -186,8 +157,6 @@ pub fn mutation(claim: &Pinned, field: &graphql::Field) -> Result<Vec<Found>, Un
     Ok(out)
 }
 
-/// A ref target named as sent must be a full ref: GitHub takes no other,
-/// and a short one would match no `ref` entry and pass unasked.
 fn full_ref(f: Found) -> Result<Found, Unnamed> {
     match (&f.named, f.ref_op) {
         (Named::Target(s), Some(_)) if !s.starts_with("refs/") => {
@@ -197,7 +166,6 @@ fn full_ref(f: Found) -> Result<Found, Unnamed> {
     }
 }
 
-/// The non-empty strings an input read holds, at least one.
 fn strings(read: Result<Vec<Leaf>, String>, unnamed: &dyn Fn(&str) -> Unnamed) -> Result<Vec<String>, Unnamed> {
     let leaves = read.map_err(|why| unnamed(&why))?;
     if leaves.is_empty() {

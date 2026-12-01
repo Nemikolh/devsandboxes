@@ -14,6 +14,10 @@
 //! the secrets are never on disk with wider permissions. A store readable
 //! by group or others is refused, not read. Kept out of every container by
 //! `key_guard`.
+//!
+//! [`Store::renew`] runs its closure under that lock, which may span a
+//! refresh call, so a login or a second daemon can't race a rotating
+//! refresh token.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -24,8 +28,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-/// A secret value: no `Display`, and `Debug` shows nothing of it, so it
-/// can't reach a log or an error by accident.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Secret(String);
@@ -46,18 +48,14 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// One credential's secret: `[secret.<name>]` with its `type`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Record {
-    /// Pasted: used as is until the next login.
     Static { token: Secret },
     #[serde(rename = "oauth")]
     OAuth(OAuthToken),
 }
 
-/// What an OAuth login (device flow or browser) got. Times are unix
-/// seconds; unset: the provider gave no lifetime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OAuthToken {
@@ -70,7 +68,6 @@ pub struct OAuthToken {
     pub refresh_expires_at: Option<u64>,
     pub token_url: String,
     pub client_id: String,
-    /// As the token response granted it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
 }
@@ -100,7 +97,6 @@ pub struct Store {
 }
 
 impl Store {
-    /// The store in the data dir `data` (`<data>/devsandbox`).
     pub fn in_data(data: &Path) -> Store {
         Store { path: data.join(crate::daemon_config::CREDENTIAL_STORE) }
     }
@@ -114,24 +110,17 @@ impl Store {
         Ok(self.load()?.secret.remove(name))
     }
 
-    /// The token as stored, an OAuth access token expired or not; the
-    /// broker renews through `oauth::refresh::Renewer`.
     #[cfg(test)]
     pub fn token_now(&self, name: &str) -> Result<Option<Secret>> {
         Ok(self.get(name)?.map(|r| r.access_token().clone()))
     }
 
-    /// Replaces the record whole.
     pub fn put(&self, name: &str, record: &Record) -> Result<()> {
         self.update(|doc| {
             doc.secret.insert(name.to_string(), record.clone());
         })
     }
 
-    /// `f` runs under the store's lock, which it may hold for a refresh
-    /// call, so a login or a second daemon can't race a rotating refresh
-    /// token. It sees `name`'s record as stored now and returns its
-    /// replacement, if any, written atomically with the rest.
     pub fn renew<T>(&self, name: &str, f: impl FnOnce(Option<&Record>) -> (Option<Record>, T)) -> Result<T> {
         let mut out = None;
         self.update(|doc| {
@@ -144,7 +133,6 @@ impl Store {
         Ok(out.expect("update runs f once loaded"))
     }
 
-    /// Whether there was one.
     pub fn remove(&self, name: &str) -> Result<bool> {
         let mut removed = false;
         self.update(|doc| removed = doc.secret.remove(name).is_some())?;
@@ -165,8 +153,6 @@ impl Store {
         crate::serve::locked_file::write_atomic_mode(&self.path, &text, 0o600)
     }
 
-    /// A missing file is an empty store. Parse errors name the file, never
-    /// its content.
     fn load(&self) -> Result<Doc> {
         let path = &self.path;
         let mut file = match std::fs::File::open(path) {
@@ -232,8 +218,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The temp file is created 0600 whatever the umask, and a stale temp
-    /// with a wider mode is replaced rather than written into.
     #[test]
     fn created_0600_even_over_a_stale_wide_temp() {
         let dir = temp("umask");

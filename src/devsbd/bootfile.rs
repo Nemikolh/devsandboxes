@@ -16,10 +16,11 @@
 //! Values are escaped (`escape.rs`) so they can hold anything: `\\` → `\`,
 //! `\n` → newline, `\0` → NUL (so a raw NUL is only ever `cmd`'s argv
 //! separator). Any other escape, an unknown key, or a repeated `user`/`cwd` is
-//! a parse error:
-//! host and helper ship together, so a mismatch is a bug, not a version skew
-//! to tolerate. Empty lines are ignored; a `cmd` with no value has no argv
-//! (and is skipped by the runner, like an empty lifecycle argv).
+//! a parse error: host and helper ship together, so a mismatch is a bug, not
+//! a version skew to tolerate. Empty lines are ignored; a `cmd` with no value
+//! has no argv (and is skipped by the runner, like an empty lifecycle argv).
+//! The tests compile into both crates, so serializer and parser are checked
+//! against the same bytes.
 
 use super::escape::{escape, unescape};
 
@@ -82,8 +83,6 @@ pub fn parse(text: &str) -> Result<BootSpec, String> {
                 *slot = Some(unescape(rest).map_err(at)?);
             }
             "env" => {
-                // Split before unescaping: an escaped `=` can't occur (only
-                // `\\`, `\n`, `\0` are escapes), so the first raw `=` ends the key.
                 let (k, v) = rest.split_once('=').ok_or_else(|| at("env without `=`".into()))?;
                 spec.env.push((unescape(k).map_err(at)?, unescape(v).map_err(at)?));
             }
@@ -105,8 +104,6 @@ pub fn parse(text: &str) -> Result<BootSpec, String> {
 mod tests {
     use super::*;
 
-    /// Checked from both crates (this module is compiled into each), so the
-    /// host's serializer and the helper's parser agree on the exact bytes.
     const FIXTURE: &str = "user vscode\n\
 cwd /workspaces/repo\n\
 env FOO=bar\n\
@@ -141,9 +138,13 @@ cmd ./loop.sh\0\0--flag\n";
             cmds: vec![vec!["printf".into(), "1\n2".into(), "nul\0inside".into()]],
         };
         let text = serialize(&spec);
-        // Exactly one line per directive: no raw newline leaked into a value.
         assert_eq!(text.lines().count(), 3);
         assert_eq!(parse(&text), Ok(spec));
+    }
+
+    #[test]
+    fn the_first_equals_ends_an_env_name() {
+        assert_eq!(parse("env K=a=b\n").unwrap().env, vec![("K".to_string(), "a=b".to_string())]);
     }
 
     #[test]

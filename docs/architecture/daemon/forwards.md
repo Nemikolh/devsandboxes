@@ -205,7 +205,10 @@ skipping ports saved for any other forward so a stopped instance keeps its
 own; each tried `Fixed`. The chosen port is saved in `state.toml`
 (`Instance.forwarded_ports`, kept across `rebuild`, gone with `rm`; or
 `State.global_forwarded_ports[project]`), keyed by the entry's canonical
-form; each sync prunes ports of entries no longer declared. `forwardPorts`
+form, at once, so the forwards started after it in the same sync skip it.
+Each sync prunes ports of entries no longer declared (`prune_saved`): an
+instance's only when its sandbox resolves, the root's global ones only
+when every sandbox does, as an entry may just be unreadable for now. `forwardPorts`
 is excluded from `config_hash`: editing it is never drift.
 
 ### Open forwards

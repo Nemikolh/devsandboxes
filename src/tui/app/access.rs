@@ -1,12 +1,9 @@
 //! Permission requests (docs/architecture/dashboard/tabs-and-actions.md,
-//! *Permission requests*): each pending one the user hasn't put off opens
-//! a modal, `o`/`i`/`a`/`d` answering it (once, this instance, always,
-//! deny; a presence one takes no `a`) and `esc` putting it off; `:access` reopens the oldest. A request
-//! listed while another modal is up, the prompt is open or keys go to a
-//! terminal or a text input waits for them to close, so a modal never
-//! takes keys typed for something else. One that opens by itself ignores
-//! answers for [`ANSWER_GUARD`], so a key already on its way (`a` to
-//! attach, `o` for VS Code) doesn't answer it.
+//! *Permission requests*). A request listed while another modal is up,
+//! the prompt is open or keys go to a terminal or a text input waits for
+//! them to close, so a modal never takes keys typed for something else.
+//! One that opens by itself ignores answers for [`ANSWER_GUARD`], so a key
+//! already on its way (`a` to attach, `o` for VS Code) doesn't answer it.
 //!
 //! I/O-free: the list comes in through [`App::set_access`], an answer goes
 //! out through [`App::take_pending_decide`].
@@ -17,10 +14,8 @@ use crate::serve::api::AccessRequest;
 use super::view::{ConfirmModal, Confirmed};
 use super::{App, Modal};
 
-/// How long a modal that opened by itself ignores `o`/`i`/`a`/`d`.
 pub const ANSWER_GUARD: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// The modal's question and body for `r`.
 fn modal_text(r: &AccessRequest) -> (String, Vec<String>) {
     let question = format!("`{}` (sandbox {}) asks for credential `{}` ({})", r.instance, r.sandbox, r.credential, r.kind);
     let scope = match &r.repo {
@@ -41,9 +36,6 @@ fn modal_text(r: &AccessRequest) -> (String, Vec<String>) {
 }
 
 impl App {
-    /// The daemon's pending requests: a modal on one answered or expired
-    /// meanwhile closes, and the next one not put off opens when nothing
-    /// else is up.
     pub fn set_access(&mut self, list: Vec<AccessRequest>) {
         self.access_quiet.retain(|id| list.iter().any(|r| &r.id == id));
         self.access = list;
@@ -57,7 +49,6 @@ impl App {
         self.open_access();
     }
 
-    /// Opens the oldest request not put off, if keys would reach it.
     pub(super) fn open_access(&mut self) {
         if !matches!(self.modal, Modal::None)
             || self.prompt.is_some()
@@ -72,18 +63,14 @@ impl App {
         }
     }
 
-    /// The event loop's time, read by the answer guard.
     pub fn set_clock(&mut self, now: std::time::Instant) {
         self.clock = Some(now);
     }
 
-    /// Whether an answer key now would be one typed before the modal
-    /// that opened by itself could be seen.
     pub(super) fn access_guarded(&self) -> bool {
         matches!((self.access_guard, self.clock), (Some(until), Some(now)) if now < until)
     }
 
-    /// `:access`: the oldest pending request, put off or not.
     pub(super) fn reopen_access(&mut self) {
         match self.access.first().cloned() {
             Some(r) => self.show_access(&r),
@@ -98,8 +85,6 @@ impl App {
         self.modal = Modal::Confirm(ConfirmModal::new(question, body, action));
     }
 
-    /// The modal's key: an answer goes to the daemon, `None` (`esc`) puts
-    /// the request off. Either way it doesn't open again by itself.
     pub(super) fn access_chosen(&mut self, id: String, answer: Option<Answer>) {
         self.modal = Modal::None;
         self.access_quiet.insert(id.clone());
@@ -113,7 +98,6 @@ impl App {
         self.open_access();
     }
 
-    /// The header's note while requests are pending.
     pub fn access_note(&self) -> Option<String> {
         match self.access.len() {
             0 => None,
@@ -122,7 +106,6 @@ impl App {
         }
     }
 
-    /// Take the answer for the daemon worker, if any.
     pub fn take_pending_decide(&mut self) -> Option<(String, Answer)> {
         self.pending_decide.take()
     }
@@ -179,9 +162,8 @@ mod tests {
         );
         assert_eq!(m.choices(), "[o] once  [i] this instance  [a] always  [d] deny  [esc] later");
         assert_eq!(app.access_note().as_deref(), Some("1 permission request (:access)"));
-        // A second one waits for the first.
         app.set_access(vec![request("R-1"), request("R-2")]);
-        assert_eq!(shown(&app), Some("R-1"));
+        assert_eq!(shown(&app), Some("R-1"), "a second one waits for the first");
         assert_eq!(app.access_note().as_deref(), Some("2 permission requests (:access)"));
     }
 
@@ -216,7 +198,6 @@ mod tests {
         app.open_help();
         app.set_access(vec![request("R-1")]);
         assert!(matches!(app.modal, Modal::Help(_)));
-        // Queued: it opens once the help closes.
         app.on_key(key(KeyCode::Esc));
         assert_eq!(shown(&app), Some("R-1"));
 
@@ -253,7 +234,6 @@ mod tests {
             app.on_key(key(KeyCode::Char(c)));
             assert!(matches!(app.modal, Modal::None), "{c}");
             assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), answer)), "{c}");
-            // Still listed until the daemon says otherwise: not asked again.
             app.set_access(vec![request("R-1")]);
             assert!(shown(&app).is_none(), "{c}");
         }
@@ -279,14 +259,12 @@ mod tests {
         app.on_key(key(KeyCode::Char('a')));
         assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), Answer::Always)));
 
-        // esc works inside the window.
         let mut app = new_app();
         app.set_clock(t0);
         app.set_access(vec![request("R-1")]);
         app.on_key(key(KeyCode::Esc));
-        assert!(matches!(app.modal, Modal::None));
+        assert!(matches!(app.modal, Modal::None), "esc works inside the guard");
 
-        // `:access` answers at once.
         for c in ":access".chars() {
             app.on_key(key(KeyCode::Char(c)));
         }
@@ -306,7 +284,6 @@ mod tests {
         app.set_access(vec![request("R-1")]);
         app.on_key(key(KeyCode::Down));
         assert!(shown(&app).is_none(), "put off");
-        // A new one still opens.
         app.set_access(vec![request("R-1"), request("R-2")]);
         assert_eq!(shown(&app), Some("R-2"));
         app.on_key(key(KeyCode::Esc));

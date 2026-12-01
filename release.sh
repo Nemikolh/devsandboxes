@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# Usage: release.sh [patch|minor|major]. Bumps the version everywhere it is
+# pinned (Cargo.toml and Cargo.lock, the npm manifests with the root's exact
+# pins on the platform packages, which ship the same binary, README's
+# download URLs), renames CHANGELOG.md's Unreleased section to it, then
+# commits, tags and pushes. CI publishes the tag with that section as the
+# GitHub release body, so it has to be written before anything is bumped.
 set -euo pipefail
 
 bump="${1:-patch}"
@@ -16,8 +22,6 @@ fi
 
 git pull --ff-only origin main
 
-# The Unreleased section becomes the GitHub release body, so it has to be
-# written (see .agents/skills/release) before anything gets bumped.
 if ! scripts/changelog-section.sh Unreleased >/dev/null; then
   echo "error: write the release notes under \"## Unreleased\" in CHANGELOG.md first" >&2
   exit 1
@@ -36,11 +40,8 @@ case "$bump" in
 esac
 
 sed -i "0,/^version = \"$current\"/s//version = \"$new\"/" Cargo.toml
-# refresh Cargo.lock with the new version
 cargo check --quiet
 
-# npm packages ship the same binary, so they share the crate version: each
-# manifest's own version plus the root's exact pins on the platform packages.
 npm_manifests=(npm/devsandboxes/package.json npm/platforms/*/package.json)
 sed -i -E \
   -e "s/^(  \"version\": )\"$current\"/\1\"$new\"/" \
@@ -51,7 +52,6 @@ if grep -nE "\"(version|@devsandboxes/[^\"]+)\": \"" "${npm_manifests[@]}" | gre
   exit 1
 fi
 
-# README's curl install example pins a release archive URL.
 current_re=${current//./\\.}
 sed -i -E \
   -e "s#/download/v$current_re/#/download/v$new/#g" \

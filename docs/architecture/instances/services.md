@@ -137,8 +137,13 @@ config and whose container is running, or that are mid-`run` (in flight).
 - Also reaps orphaned shell-history dirs under
   `shared-volumes/history/` and per-instance cache dirs under
   `shared-volumes/caches/` (`gc_caches`; both confirmed per entry unless
-  `--force`, neither following a symlink) and dangling
-  `<data-dir>/devsandbox/agent/<id>.sock` links.
+  `--force`, ids matched on the persistent id across every config root, and
+  neither following a symlink, as a container that can write `shared-volumes/`
+  could otherwise point one at any host dir and have its contents deleted)
+  and dangling `<data-dir>/devsandbox/agent/<id>.sock` links (left by an `rm`
+  that crashed midway; no prompt, as a dangling symlink carries no data).
+  `rm` keeps history so it survives rebuilds; this is the explicit reaping
+  path.
 
 "Live" means running: a stopped instance's isolated service containers are
 collected too; its next `start` recreates them from scratch via `ensure_services`.

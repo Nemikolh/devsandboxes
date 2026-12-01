@@ -5,6 +5,20 @@
  * widget's root and to the returned controller, so a page can mount several;
  * hosts (the landing diagram, a docs tutorial) watch it with `subscribe` and
  * drive it with `setState` / `dispatch`.
+ *
+ * `autoplay` and `interactive` default to the root's `data-tui-autoplay` /
+ * `data-tui-interactive`. The autoplay plays `TIMELINE` only while `observe`
+ * (default: the root) is at least 45% visible, re-arming the pending step's
+ * full pause when it comes back; reduced motion or no IntersectionObserver
+ * skip it, and the first user input (a `dispatch` with `user`) ends it for
+ * good. `setState` lets a running autoplay carry on from the state's `step`;
+ * `subscribe` calls back at once with the current state as both arguments.
+ *
+ * The widget is one tab stop: its buttons stay out of the tab order but work
+ * with a pointer, and Tab, `/`, ⌘K and other modified keys fall through to
+ * the page, even from the terminal; only ctrl-] is the widget's. Rendering
+ * only writes, text as text nodes, never HTML; the one layout read, keeping
+ * the selected row in view, waits for a frame.
  */
 import {
   buildLogFor,
@@ -50,41 +64,25 @@ import {
   SANDBOX_ROW,
 } from '../lib/mini-tui';
 
-/** How long a keycap looks pressed; the autoplay presses it this early. */
 const FLASH_MS = 320;
-/** How long an `o` / `t` result stays in the status line. */
 const MESSAGE_MS = 2600;
-/** How long a background `run` takes here before its row is `running`. */
 const BUILD_MS = 2400;
 
 export interface MiniTuiOptions {
-  /**
-   * Play `TIMELINE` while `observe` is on screen, until the user takes over
-   * (skipped under reduced motion or without IntersectionObserver). Default:
-   * the root's `data-tui-autoplay`.
-   */
   autoplay?: boolean;
-  /** What must be ≥ 45% visible for the autoplay to run. Default: the root. */
   observe?: Element;
-  /** Take keys and clicks; off, it's a picture driven only from outside. Default: the root's `data-tui-interactive`. */
   interactive?: boolean;
-  /** Only take keys while this media query matches (the landing stage is desktop-only). */
   media?: string;
-  /** Starting state. Default: `INITIAL` when the autoplay will run, else its end (`settled()`). */
   initial?: State;
 }
 
-/** Called after every state change with the new and the previous state. */
 export type Listener = (state: State, prev: State) => void;
 
 export interface MiniTui {
   readonly root: HTMLElement;
   getState(): State;
-  /** Run one event through `reduce`; `user` makes it act like input (announced, ends the autoplay). */
   dispatch(event: Event, opts?: { user?: boolean }): void;
-  /** Replace the state (a host jumping to a scene); a still-running autoplay carries on from its `step`. */
   setState(state: State): void;
-  /** Called at once with the current state (`prev` = it too), then on every change; returns the unsubscribe. */
   subscribe(listener: Listener): () => void;
   stopAutoplay(): void;
 }
@@ -127,11 +125,8 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
   const suspendedOut = one('[data-tui-suspended-lines]');
   const confirm = one('[data-tui-confirm]');
   const confirmQuestion = one('[data-tui-confirm-question]');
-  /** Pending `built` timers per building row, dropped when the row goes first (a cancelled `run`). */
   const builds = new Map<string, number>();
 
-  // Writes only (the row lists are rebuilt: a handful of nodes); the one
-  // layout read, keeping the selected row in view, waits for a frame.
   function render(s: State) {
     const sel = selectedName(s);
     for (const el of all('[data-tui-tab]')) {
@@ -148,7 +143,6 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
     if (rowsEl) {
       rowsEl.replaceChildren(
         ...s.instances.map((i) => row(instanceCells(s, i), { tuiRow: i.name }, i.name === sel)),
-        // `draw_tree`'s empty marker under a sandbox with no instances.
         ...(s.instances.length ? [] : [row([[{ text: `  no instances — : run ${SANDBOX}`, cls: 'tui-dim' }]], {}, false)]),
       );
       if (s.instances.length > 4) requestAnimationFrame(() => keepInView(rowsEl));
@@ -186,7 +180,6 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
     );
   }
 
-  // Logs and the config explorer: the visible slice after `scroll`, like a ratatui Paragraph.
   function renderViews(s: State) {
     const m = s.modal;
     if (logsView) logsView.hidden = m?.kind !== 'logs' && m?.kind !== 'build';
@@ -195,7 +188,6 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
       setText(logsView, '[data-tui-logs-title]', ` ${logsTitle(m.name)} `);
       fill(logsView, '[data-tui-logs-body]', logsFor(m.name).slice(m.scroll).map((t) => [{ text: t }]));
     }
-    // The build log is the same text modal; it re-renders as the build lands.
     if (m?.kind === 'build' && logsView) {
       setText(logsView, '[data-tui-logs-title]', ` ${buildLogTitle(s, m.name)} `);
       fill(logsView, '[data-tui-logs-body]', buildLogFor(s, m.name).slice(m.scroll).map((t) => [{ text: t }]));
@@ -208,14 +200,12 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
     }
   }
 
-  /** The Confirm question, over the dashboard like the help overlay. */
   function renderConfirm(s: State) {
     const m = s.modal;
     if (confirm) confirm.hidden = m?.kind !== 'confirm';
     if (m?.kind === 'confirm' && confirmQuestion) confirmQuestion.textContent = m.question;
   }
 
-  /** The hint bar for the mode (or the prompt in its place), and the suspended screen. */
   function renderBars(s: State) {
     const mode = helpMode(s);
     for (const el of all('[data-tui-help]')) el.hidden = el.dataset.tuiHelp !== mode;
@@ -230,7 +220,6 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
       flag(promptHint, 'data-error', Boolean(p.error));
       if (p.error) promptHint.textContent = p.error;
       else {
-        // `prompt_candidates_line`: space-joined, the applied one accented.
         const cands = p.completion?.candidates ?? [];
         promptHint.replaceChildren(
           ...cands.flatMap((c, i) => [
@@ -253,7 +242,6 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
     scope.querySelector(sel)?.replaceChildren(...lines.map((l) => line('div', l)));
   }
 
-  // The terminal pane, rebuilt from state (a handful of nodes); text only, never HTML.
   function renderTerms(s: State) {
     const open = s.terms.length > 0;
     const term = s.terms[s.active];
@@ -290,7 +278,6 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
   function renderHint(s: State) {
     if (!hint) return;
     const { kind, text } = hintFor(s, root.contains(document.activeElement));
-    // A picture-only widget has nothing to invite; it still shows messages.
     hint.hidden = !interactive && kind === 'hint';
     hint.dataset.kind = kind;
     hint.textContent = text;
@@ -299,7 +286,6 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
   function flash(key: string) {
     const cap = keycapFor(key);
     if (!cap) return;
-    // Several hint bars share keycaps (`esc`, `x`); only the shown one is visible.
     for (const el of all(`.tui-key[data-key="${CSS.escape(cap)}"]`)) {
       el.setAttribute('data-flash', '');
       window.setTimeout(() => el.removeAttribute('data-flash'), FLASH_MS);
@@ -311,7 +297,6 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
     state = next;
     render(state);
     for (const fn of listeners) fn(state, prev);
-    // A background `run` just started: it finishes on its own, like the real one.
     for (const i of state.instances) {
       if (i.status === 'building' && !builds.has(i.name)) {
         const timer = window.setTimeout(() => {
@@ -321,19 +306,21 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
         builds.set(i.name, timer);
       }
     }
-    // One that stopped building early (cancelled, or a host's `setState`):
-    // its timer must not finish a later row of the same name.
-    for (const [name, timer] of builds) {
-      if (!state.instances.some((i) => i.name === name && i.status === 'building')) {
-        window.clearTimeout(timer);
-        builds.delete(name);
-      }
-    }
+    dropTimersOfRowsNoLongerBuilding();
     if (state.message && state.message !== prev.message) {
       window.clearTimeout(messageTimer);
       messageTimer = window.setTimeout(() => {
         if (state.message) commit({ ...state, message: null });
       }, MESSAGE_MS);
+    }
+  }
+
+  function dropTimersOfRowsNoLongerBuilding() {
+    for (const [name, timer] of builds) {
+      if (!state.instances.some((i) => i.name === name && i.status === 'building')) {
+        window.clearTimeout(timer);
+        builds.delete(name);
+      }
     }
   }
 
@@ -349,8 +336,6 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
     if (user) stopAutoplay();
   }
 
-  // Autoplay: one timer for the pending step, dropped when off screen and
-  // re-armed (with that step's full pause) when the widget comes back.
   function schedule() {
     window.clearTimeout(timer);
     if (!observer || !visible || !playing(state)) return;
@@ -386,23 +371,17 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
 
   if (interactive) listen();
 
-  // Interaction. The widget is one tab stop; its buttons stay out of the
-  // tab order (tabindex=-1) but work with a pointer.
   function listen() {
     root.tabIndex = 0;
     root.setAttribute('role', 'application');
     root.setAttribute('aria-roledescription', 'interactive dashboard preview');
 
     root.addEventListener('keydown', (event) => {
-      // Tab, `/`, ⌘K / Ctrl+K and friends fall through to the page, even from the
-      // terminal; only ctrl-] (by key or physical key, layouts differ) is ours.
-      const ctrlBracket =
-        event.ctrlKey && !event.metaKey && !event.altKey && (event.key === ']' || event.code === 'BracketRight');
+      const ctrlBracket = isCtrlBracketOnAnyLayout(event);
       const key = ctrlBracket ? CTRL_BRACKET : event.key;
       const modified = !ctrlBracket && (event.metaKey || event.ctrlKey || event.altKey);
       if ((media && !media.matches) || modified || event.isComposing || !isHandledKey(state, key)) return;
       event.preventDefault();
-      // Typing into the shell or the prompt doesn't flash keycaps (they're hidden anyway).
       const typing = state.prompt !== null || state.suspended !== null;
       if (!typing && (state.focus === 'dashboard' || keycapFor(key) === 'Escape' || key === 'x')) flash(key);
       dispatch({ type: 'key', key }, true);
@@ -418,9 +397,6 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
       const inTerm = target.closest('[data-tui-term]');
       const termTab = target.closest<HTMLElement>('[data-tui-term-tab]')?.dataset.tuiTermTab;
       root.focus({ preventScroll: true });
-      // Like the real mouse routing: a click on the pane focuses it (a tab title
-      // also activates that tab), a click elsewhere hands focus back. On the
-      // suspended screen a click is "any key".
       if (state.suspended) dispatch({ type: 'key', key: ' ' }, true);
       else if (inTerm) dispatch({ type: 'focus', focus: 'terminal', term: termTab === undefined ? undefined : Number(termTab) }, true);
       else if (key) {
@@ -460,6 +436,11 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
   };
 }
 
+const isCtrlBracketOnAnyLayout = (event: KeyboardEvent): boolean =>
+  event.ctrlKey && !event.metaKey && !event.altKey && (event.key === ']' || event.code === 'BracketRight');
+
+const ONE_ROW_TALL = ' ';
+
 function span(className: string, text: string) {
   const el = document.createElement('span');
   el.className = className;
@@ -469,17 +450,14 @@ function span(className: string, text: string) {
 
 function div(text: string) {
   const el = document.createElement('div');
-  // Keep empty lines one row tall.
-  el.textContent = text || ' ';
+  el.textContent = text || ONE_ROW_TALL;
   return el;
 }
 
-/** A `Line` as an element of `tag`: text nodes and classed spans, never HTML. */
 function line(tag: 'div' | 'span', l: Line) {
   const el = document.createElement(tag);
   el.append(...l.map((s) => (s.cls ? span(s.cls, s.text) : document.createTextNode(s.text))));
-  // Keep empty lines one row tall.
-  if (!l.some((s) => s.text)) el.textContent = ' ';
+  if (!l.some((s) => s.text)) el.textContent = ONE_ROW_TALL;
   return el;
 }
 
@@ -489,7 +467,6 @@ const cell = (l: Line) => {
   return el;
 };
 
-/** A table row (`.tui-tr .tui-row`) of cells, with `data-*` hooks and the selection flag. */
 function row(cells: Line[], data: Record<string, string>, selected: boolean) {
   const el = document.createElement('div');
   el.className = 'tui-tr tui-row';
@@ -499,7 +476,6 @@ function row(cells: Line[], data: Record<string, string>, selected: boolean) {
   return el;
 }
 
-/** Scroll a clipped row list so its selected row shows, like ratatui's table offset. */
 function keepInView(list: HTMLElement) {
   const sel = list.querySelector<HTMLElement>('[data-selected]');
   if (!sel) return;

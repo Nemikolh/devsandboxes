@@ -54,24 +54,17 @@ use serde_json::{Map, Value as Json};
 use super::{document, operation, resolve, Kind, OpDef, Parsed, Selection, Value};
 use crate::broker::github::schema::{self, Class};
 
-/// What every response name the broker adds starts with.
 const PREFIX: &str = "dsbx__";
 const TYPENAME: &str = "dsbx__t: __typename";
 const REPOSITORY: &str = "dsbx__id: databaseId dsbx__vis: visibility";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Marked {
-    /// The document with the markers inserted.
     pub query: String,
-    /// The response names (alias, else name) of the `__schema` and `__type`
-    /// fields selected on `Query`, anywhere in the document.
     pub introspection: BTreeSet<String>,
-    /// Every `Query.search` field's `query` argument, resolved.
     pub searches: Vec<String>,
 }
 
-/// `query` with the markers inserted, or why it's refused; `variables` are
-/// the request's.
 pub fn mark(query: &str, variables: &Map<String, Json>) -> Result<Marked, String> {
     let (mut at, introspection, searches) = insertions(query, variables)?;
     at.sort_by_key(|(o, _)| *o);
@@ -87,11 +80,8 @@ pub fn mark(query: &str, variables: &Map<String, Json>) -> Result<Marked, String
     Ok(Marked { query: out, introspection, searches })
 }
 
-/// Each selection set's closing offset with its marker text.
 type Insertions = Vec<(usize, String)>;
 
-/// The document's [`Insertions`], its introspection response names and
-/// its searches.
 fn insertions(query: &str, vars: &Map<String, Json>) -> Parsed<(Insertions, BTreeSet<String>, Vec<String>)> {
     let doc = document(query).map_err(|e| format!("a GraphQL document that doesn't parse: {e}"))?;
     operation(&doc, None, &Map::new())?;
@@ -107,8 +97,6 @@ fn insertions(query: &str, vars: &Map<String, Json>) -> Parsed<(Insertions, BTre
     let mut m = Markers::new(op, vars);
     let mut at = Vec::new();
     m.set(root, &op.selection, op.close, &mut at)?;
-    // A fragment's markers depend only on its type condition, wherever
-    // it's spread.
     for f in doc.fragments.values() {
         m.set(known(&f.on)?, &f.selection, f.close, &mut at)?;
     }
@@ -143,12 +131,9 @@ fn known(ty: &str) -> Parsed<&str> {
 }
 
 struct Markers<'a> {
-    /// The operation and request variables a field's arguments resolve by.
     op: &'a OpDef,
     vars: &'a Map<String, Json>,
-    /// Each type's markers but `dsbx__t`.
     extra: BTreeMap<String, String>,
-    /// The types whose markers are being written, to cut an owner cycle.
     stack: Vec<String>,
     introspection: BTreeSet<String>,
     searches: Vec<String>,
@@ -196,7 +181,6 @@ impl<'a> Markers<'a> {
         Ok(())
     }
 
-    /// `Ref.compare`'s `headRef` names a ref of the compared repository.
     fn same_fork(&self, args: &[(String, Value)]) -> Parsed<()> {
         let head = args.iter().find(|(n, _)| n == "headRef").map(|(_, v)| resolve(v, self.op, self.vars)).transpose()?;
         match head {
@@ -230,7 +214,6 @@ impl<'a> Markers<'a> {
             return e.clone();
         }
         if self.stack.iter().any(|t| t == ty) {
-            // The schema tests rule a cycle out; left unmarked, its objects prune.
             debug_assert!(false, "an owner cycle through `{ty}`");
             return String::new();
         }
@@ -248,8 +231,6 @@ impl<'a> Markers<'a> {
         e
     }
 
-    /// `owned`'s owner key from `cur` along `path`; `None` when the path
-    /// doesn't resolve to a field selectable without arguments.
     fn hop(&mut self, owned: &str, cur: &str, path: &[&str]) -> Option<String> {
         let (f, rest) = path.split_first()?;
         let next = schema::field_type(cur, f).filter(|t| schema::is_composite(t))?;
@@ -294,9 +275,6 @@ impl<'a> Markers<'a> {
     }
 }
 
-/// The field `f` an interface's markers can be written on for all its
-/// possible types: each is `Owned([f])` and the interface has `f`, composite
-/// and selectable without arguments.
 fn group_field(i: &str) -> Option<&'static str> {
     let ps = schema::possible(i);
     let Some(Class::Owned([f])) = ps.first().and_then(|p| schema::class_of(p)) else { return None };

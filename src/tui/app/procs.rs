@@ -9,8 +9,6 @@ use crate::tui::remote::{self, instance_key};
 
 use super::{App, Tab};
 
-/// A POSIX signal the process-row shortcuts can send. Kept small and typed so
-/// the key handler, status text, and the event loop share one source of truth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
     Term,
@@ -18,8 +16,6 @@ pub enum Signal {
 }
 
 impl Signal {
-    /// The name `instances.signal` takes (the daemon maps it to the number
-    /// `kill -<n>` gets).
     pub fn wire(self) -> &'static str {
         match self {
             Signal::Term => "TERM",
@@ -27,7 +23,6 @@ impl Signal {
         }
     }
 
-    /// Display name for status messages.
     pub fn name(self) -> &'static str {
         match self {
             Signal::Term => "SIGTERM",
@@ -36,19 +31,13 @@ impl Signal {
     }
 }
 
-/// A pending `kill` the event loop should send as `instances.signal`: signal
-/// `pid` inside `instance`'s container (the daemon resolves it). Set by the
-/// SIGTERM/SIGKILL process-row shortcuts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingSignal {
-    /// State key (a snapshot row name).
     pub instance: String,
     pub pid: String,
     pub signal: Signal,
 }
 
-/// A pending `sessions.rm` the event loop should send: end helper session
-/// `id` of `instance` (a key). Set by `K` on a session row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingSessionRm {
     pub instance: String,
@@ -56,9 +45,6 @@ pub struct PendingSessionRm {
 }
 
 impl App {
-    /// The selected session row (`tui::procs::session_rows`) as `(instance
-    /// key, session id)`; `None` on every other selection. Not gated on
-    /// `signalable`: the sessions come from the helper, not `ps`.
     pub(super) fn selected_session(&self) -> Option<(String, String)> {
         let Node::Proc { instance, row } = self.selected_node()? else {
             return None;
@@ -72,15 +58,12 @@ impl App {
         Some((key, id))
     }
 
-    /// `a`/`enter` on a session row: a tab attached to it, taking it over
-    /// when another client is attached (the row was chosen).
     pub(super) fn attach_selected_session(&mut self) {
         if let Some((key, id)) = self.selected_session() {
             self.open_attach(&key, &id);
         }
     }
 
-    /// `K` on a session row: queue its `sessions.rm` for the event loop.
     pub(super) fn end_selected_session(&mut self) {
         let Some((instance, id)) = self.selected_session() else {
             return;
@@ -89,19 +72,14 @@ impl App {
         self.pending_session_rm = Some(PendingSessionRm { instance, id });
     }
 
-    /// Take the pending session end for the event loop to send, if any.
     pub fn take_pending_session_rm(&mut self) -> Option<PendingSessionRm> {
         self.pending_session_rm.take()
     }
 
-    /// Whether the cursor is on a session row (drives the help bar's legend).
     pub fn on_session_row(&self) -> bool {
         self.on_proc_row() && self.selected_session().is_some()
     }
 
-    /// The selected process row as `(instance, pid)`, when the cursor is on a
-    /// real process (not a `(message)` placeholder) with a numeric pid. Backs the
-    /// SIGTERM/SIGKILL shortcuts; `None` on every other selection.
     fn selected_proc(&self) -> Option<(String, String)> {
         let snapshot = self.snapshot.as_ref()?;
         let Node::Proc { instance, row } = self.selected_node()? else {
@@ -114,20 +92,14 @@ impl App {
         let ProcState::Rows { rows, signalable, .. } = self.procs.get(&instance_key(inst))? else {
             return None;
         };
-        // A `top` fallback listing has host-namespace pids that `exec kill` can't
-        // reach; don't offer signals for it.
         if !signalable {
             return None;
         }
         let proc = rows.get(row)?;
-        // Defensive: `parse_top` only yields numeric pids, but never hand a
-        // non-numeric token to `kill`.
         proc.pid.parse::<u32>().ok()?;
         Some((instance_key(inst), proc.pid.clone()))
     }
 
-    /// Queue `signal` for the selected process, for the event loop to send to
-    /// the daemon. No-op when the cursor is not on a signalable process.
     pub(super) fn signal_selected_proc(&mut self, signal: Signal) {
         let Some((instance, pid)) = self.selected_proc() else {
             return;
@@ -140,31 +112,20 @@ impl App {
         });
     }
 
-    /// Take the pending process signal for the event loop to send, if any.
     pub fn take_pending_signal(&mut self) -> Option<PendingSignal> {
         self.pending_signal.take()
     }
 
-    /// Whether the cursor is on a process row (Instances tab). Drives the help
-    /// bar's process-specific legend.
     pub fn on_proc_row(&self) -> bool {
         self.tab == Tab::Instances && matches!(self.selected_node(), Some(Node::Proc { .. }))
     }
 
-    /// Whether the selected process row can be signalled (its pids are
-    /// container-namespace). False for a `(message)` row or a `top` fallback
-    /// listing; drives whether the help bar advertises SIGTERM/SIGKILL.
     pub fn proc_row_signalable(&self) -> bool {
         self.selected_proc().is_some()
     }
 
-    /// Agent-process count for a cached instance: the number of forest rows whose
-    /// args name a known coding agent (see [`crate::tui::procs::is_agent`]). `None`
-    /// when the instance has no fetched forest yet (not running, error, or the
-    /// fetch is still in flight), which the Detail panel renders as `…`/`-`.
     pub fn agent_count(&self, instance: &str) -> Option<usize> {
         match self.procs.get(instance) {
-            // Run and session rows repeat a live agent's argv: count processes only.
             Some(ProcState::Rows { rows, .. }) => Some(
                 rows.iter()
                     .filter(|r| {
@@ -177,9 +138,6 @@ impl App {
         }
     }
 
-    /// The helper's session count for a cached instance (`instances.procs`'
-    /// `sessions`). `None` when nothing is cached, the cache is a message, or
-    /// the helper didn't answer one (missing or predating sessions).
     pub fn session_count(&self, instance: &str) -> Option<crate::tui::procs::SessionCount> {
         match self.procs.get(instance) {
             Some(ProcState::Rows { sessions, .. }) => *sessions,
@@ -187,10 +145,6 @@ impl App {
         }
     }
 
-    /// The selected instance's name as a fetch target, but only when its
-    /// container is running. Drives the on-demand proc fetch that backs the
-    /// Detail agent count for instances that aren't expanded. `None` on non-
-    /// instance nodes or a non-running selection.
     fn selected_running_instance(&self) -> Option<String> {
         let snapshot = self.snapshot.as_ref()?;
         let idx = self.selected_instance_index()?;
@@ -199,20 +153,10 @@ impl App {
         (reachable && matches!(row.status, ContainerStatus::Running(_))).then(|| instance_key(row))
     }
 
-    /// Consume the "fetch now" signal set on expand.
     pub fn take_needs_proc_fetch(&mut self) -> bool {
         std::mem::take(&mut self.needs_proc_fetch)
     }
 
-    /// The process-list fetch targets (`instances.procs` names): every
-    /// expanded instance whose container is running. Expanded instances that are
-    /// not running (or absent from the snapshot) get a `(not running)` message
-    /// row stored directly here — no fetch — and are omitted from the returned
-    /// list. Instances no longer in the snapshot are dropped from the cache. The
-    /// selected running instance is appended (deduped) so the Detail agent count
-    /// has a fresh forest even when its process layer isn't expanded. Empty off
-    /// the Instances tab: nothing there shows processes, and each target costs
-    /// three `docker exec`s (`ps`, `devsbd run ls`, `devsbd session ls`).
     pub fn proc_fetch_targets(&mut self) -> Vec<String> {
         if self.tab != Tab::Instances {
             return Vec::new();
@@ -224,7 +168,6 @@ impl App {
         let mut not_running: Vec<(String, &str)> = Vec::new();
         for name in &self.expanded_procs {
             match remote::find_instance(snapshot, name) {
-                // A machine that isn't connected can't be asked.
                 Some(row) if remote::unreachable(&self.machines, row.machine.as_deref()) => {
                     not_running.push((name.clone(), "(machine unreachable)"));
                 }
@@ -237,9 +180,6 @@ impl App {
         for (name, why) in not_running {
             self.procs.insert(name, ProcState::Message(why.to_string()));
         }
-        // The selected running instance is fetched too (for the Detail agent
-        // count), even when its process layer isn't expanded. Deduped against the
-        // expanded targets so it's never fetched twice in one batch.
         if let Some(name) = self.selected_running_instance() {
             if !targets.contains(&name) {
                 targets.push(name);
@@ -248,8 +188,6 @@ impl App {
         targets
     }
 
-    /// Merge a completed proc fetch into the cache, overwriting only fetched
-    /// keys (other instances' cached rows are left untouched).
     pub fn apply_proc_fetch(&mut self, fetched: BTreeMap<String, ProcState>) {
         self.procs.extend(fetched);
     }
@@ -261,8 +199,6 @@ mod tests {
     use crate::tui::app::test_support::*;
     use crate::tui::app::*;
 
-    /// Off the Instances tab nothing shows processes, so nothing is fetched;
-    /// coming back asks for a fetch right away.
     #[test]
     fn proc_fetch_only_on_instances_tab() {
         let mut app = new_app();
@@ -277,9 +213,6 @@ mod tests {
         assert_eq!(app.proc_fetch_targets().len(), 1);
     }
 
-    /// Processes are keyed per machine: the fetch targets are keys (the
-    /// poll asks each machine for its own), a machine that isn't connected
-    /// isn't asked, and a signal names its instance's key.
     #[test]
     fn procs_are_keyed_per_machine() {
         use crate::serve::snapshots::LinkState;
@@ -304,8 +237,6 @@ mod tests {
         );
     }
 
-    /// A pushed snapshot is installed as is: the daemon carries cpu/mem over,
-    /// so a row it left without them isn't filled from the last one.
     #[test]
     fn snapshots_are_installed_without_carrying_cpu_mem() {
         let mut app = new_app();
@@ -329,7 +260,6 @@ mod tests {
     #[test]
     fn instance_shortcuts_disabled_on_proc_row() {
         let mut app = app_on_proc_row(&["10"]);
-        // None of the instance-forwarding shortcuts fire on a process row.
         for code in [
             KeyCode::Char('s'),
             KeyCode::Char('o'),
@@ -403,8 +333,6 @@ mod tests {
         use crate::tui::procs::{ProcRow, ProcState};
         let mut app = new_app();
         app.set_snapshot(snapshot_with_status(1, running()));
-        // Non-signalable rows: a host-side `top` fallback (pids aren't reachable
-        // by `exec kill`).
         app.expanded_procs.insert("inst0".into());
         app.procs.insert(
             "inst0".into(),
@@ -417,7 +345,6 @@ mod tests {
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Down));
         assert!(app.on_proc_row());
-        // Help bar drops the signal keys, and the keys are inert.
         assert!(!app.proc_row_signalable());
         app.on_key(key(KeyCode::Char('t')));
         app.on_key(key(KeyCode::Char('K')));
@@ -492,7 +419,6 @@ mod tests {
 
         let targets = app.proc_fetch_targets();
         assert_eq!(targets, vec!["up".to_string()]);
-        // Non-running instance got a (not running) message row, no fetch.
         assert_eq!(
             app.procs.get("down"),
             Some(&crate::tui::procs::ProcState::Message("(not running)".into())),
@@ -508,8 +434,6 @@ mod tests {
         assert!(app.take_pending_signal().is_none());
     }
 
-    /// `K` on a session row ends it (its key's instance, machine included),
-    /// `t` says what the row's keys are; neither signals.
     #[test]
     fn session_rows_end_on_shift_k_and_never_signal() {
         let mut app = new_app();
@@ -547,13 +471,11 @@ mod tests {
             ProcRow { pid: "1".into(), depth: 0, args: "/sbin/init".into() },
             ProcRow { pid: "2".into(), depth: 1, args: "node /usr/local/bin/claude".into() },
             ProcRow { pid: "3".into(), depth: 1, args: "claude --resume".into() },
-            // A run row repeating an agent's argv isn't another agent.
             ProcRow {
                 pid: crate::tui::procs::RUN_PID.into(),
                 depth: 0,
                 args: "1790000000-a1b2 running claude -p x".into(),
             },
-            // Nor a session row.
             ProcRow {
                 pid: crate::tui::procs::SESSION_PID.into(),
                 depth: 0,
@@ -563,7 +485,6 @@ mod tests {
         app.procs.insert("x".into(), ProcState::Rows { rows, signalable: true, sessions: None });
         assert_eq!(app.agent_count("x"), Some(2));
 
-        // A message state (not running / error) has no countable forest.
         app.procs.insert("y".into(), ProcState::Message("(not running)".into()));
         assert_eq!(app.agent_count("y"), None);
     }
@@ -577,7 +498,6 @@ mod tests {
         let count = SessionCount { running: 3, detached: 1 };
         app.procs.insert("x".into(), ProcState::Rows { rows: Vec::new(), signalable: true, sessions: Some(count) });
         assert_eq!(app.session_count("x"), Some(count));
-        // An old helper (no `session ls`) and a message state: unknown.
         app.procs.insert("old".into(), ProcState::Rows { rows: Vec::new(), signalable: true, sessions: None });
         assert_eq!(app.session_count("old"), None);
         app.procs.insert("y".into(), ProcState::Message("(not running)".into()));
@@ -644,11 +564,8 @@ mod tests {
             no_runtime: false,
         });
 
-        // Cursor on the sandbox node: no instance selected, nothing expanded.
         assert!(app.proc_fetch_targets().is_empty());
 
-        // Move onto the running instance: it becomes a fetch target for the
-        // Detail agent count, without being expanded.
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.proc_fetch_targets(), vec!["up".to_string()]);
         assert!(app.expanded_procs.is_empty());

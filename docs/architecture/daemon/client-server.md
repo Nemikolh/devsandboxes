@@ -69,7 +69,9 @@ it comes on into that socket's byte stream
   `daemon::WakePeer` stands for the connection: it sends no `output` or
   `progress` (nothing may precede the answer on what becomes a byte
   stream), and a hang-up doesn't cancel the start, it only drops the
-  open. Then the host poll is asked to reconcile the container's bridge
+  open. Once the peer left, `WakePeer::hung_up` sleeps its tick per check
+  (the peer's EOF would answer at once, a spin), and a drain still reads
+  as a hang-up, so the verb goes to the successor like any other. Then the host poll is asked to reconcile the container's bridge
   (`Bridging::reconcile_now` / `wait_ready`, as `bridges.ensure`), retried
   `endpoint_open::RETRY` apart until `endpoint_open::BRIDGE_WAIT`, and the
   endpoint opened over it. The start failing is `failed`; no bridge by

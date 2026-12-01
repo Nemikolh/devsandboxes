@@ -1,16 +1,14 @@
-//! The daemon's API methods (docs/reference/api.md): the method table and one
-//! thin handler per method, each a call into `inbox::ops`, `snapshot`, or the
-//! daemon's bridges and forwards (behind [`Bridging`] / [`Forwarding`]). Params
-//! parse through serde structs; results are explicit wire views
-//! ([`ThreadSummary`], [`ThreadDetail`]), never the store model, whose JSON
-//! shape is internal (and carries what the wire must not, e.g. the client
-//! behind each user item).
+//! The daemon's API methods (docs/reference/api.md): [`call`] maps a method,
+//! its params and a [`Ctx`] to an answer, with no sockets, so every handler is
+//! tested against a temp store. Connection-level methods (`hello`,
+//! `subscribe`, `unsubscribe`, `instances.watch`, `instances.unwatch`) live in
+//! `daemon.rs`, which owns the connection; [`topics`] and [`watch_dir`] parse
+//! theirs.
 //!
-//! No sockets here: [`call`] is a function of the method, its params and a
-//! [`Ctx`] (the store path), so every handler is tested against a temp store.
-//! Connection-level methods (`hello`, `subscribe`, `unsubscribe`,
-//! `instances.watch`, `instances.unwatch`) live in `daemon.rs`, which owns
-//! the connection; [`topics`] and [`watch_dir`] parse theirs.
+//! Answers are explicit wire views ([`ThreadSummary`], [`ThreadDetail`]),
+//! never the store model: its JSON is internal and carries what the wire must
+//! not, e.g. the client behind each user item. Params ignore unknown fields,
+//! so a newer client's additions don't break an older daemon.
 //!
 //! Mutations check and apply in one locked write (`ops::apply_if`), so a
 //! thread removed between the check and the write can't turn `not-found`
@@ -31,82 +29,43 @@ use crate::devsbd::rpc::Obj;
 use crate::config_identity::ops as identity_ops;
 use crate::inbox::wire::{self, Addr, resolve};
 use crate::inbox::{Inbox, Kind, Op, View, ops};
-// The wire views and errors live in `inbox::wire` (the CLI shares them off
-// unix too); this module serves them.
 pub use crate::inbox::wire::{ApiError, ThreadDetail};
 
-/// What a handler needs from the daemon. The store path is injectable so
-/// tests (and a test daemon) use their own file.
 pub struct Ctx<'a> {
     pub inbox: &'a Path,
-    /// Who's calling, as the store records it on the user's feed items
-    /// ([`audit_client`] of the hello's `client`). Never shown to owners.
     pub client: &'a str,
-    /// The bridges `bridges.ensure` acts on; `None` on a daemon that runs no
-    /// host side (tests).
     pub bridges: Option<&'a dyn Bridging>,
-    /// The port forwards `forwards.*` act on; `None` like `bridges`.
     pub forwards: Option<&'a dyn Forwarding>,
-    /// The permission requests `access.*` list and answer; `None` like
-    /// `bridges`.
     pub access: Option<&'a Registry>,
-    /// Where `roots.list` and the instance methods look; `None` is the
-    /// user's (`State::path`, `$HOME`). A daemon passes its own, so a test
-    /// daemon standing in as a machine never reads the user's.
     pub host: Option<HostPaths<'a>>,
 }
 
-/// This host's `state.toml` and home, as `roots.list` reads them.
 #[derive(Clone, Copy)]
 pub struct HostPaths<'a> {
     pub state: &'a Path,
-    /// What `~` is; `None`: no `~/.devsandboxes` candidate, no `~` paths.
     pub home: Option<&'a Path>,
-    /// The data dir the signed configs' copies are under (`fleet::mesh`);
-    /// `None`: none listed.
     pub data: Option<&'a Path>,
-    /// `member.toml`, whose `roots` `roots.list` lists too; `None`: none.
     pub member: Option<&'a Path>,
 }
 
-/// The daemon's forward registry as `forwards.*` sees it
-/// (`forwards::Handle` in production), so the handlers are tested with a
-/// fake. Params are validated before these are called.
 pub trait Forwarding {
-    /// This host's forwards, or those of config root `dir` (absolute); with
-    /// `machines`, every forward into a machine as well, whatever `dir`.
     fn list(&self, dir: Option<PathBuf>, machines: bool) -> Result<Vec<ForwardRow>, ApiError>;
-    /// Start an ad-hoc forward: `not-found` (instance, dir, machine),
-    /// `bind-failed`.
     fn add(&self, req: AddRequest) -> Result<Added, ApiError>;
-    /// Stop forward `id`: `not-found`.
     fn rm(&self, id: u64) -> Result<Removed, ApiError>;
 }
 
-/// The daemon's bridges as `bridges.ensure` sees them (`host::Waker` in
-/// production), so the handler is tested without state or a runtime.
 pub trait Bridging {
-    /// The container of instance `instance` (a `state.toml` key), `None`
-    /// when there's no such instance.
     fn container(&self, instance: &str) -> anyhow::Result<Option<String>>;
-    /// A client's host agent socket, now the preferred candidate
-    /// (`devsbd::bridge::AgentCandidates`).
     fn report_agent(&self, path: PathBuf);
-    /// Reconcile `container`'s bridge now; doesn't wait for it. Returns the
-    /// request's ticket, for [`wait_ready`](Self::wait_ready).
     fn reconcile_now(&self, container: String) -> u64;
-    /// Block up to `timeout` for `container`'s bridge as of `ticket`.
     fn wait_ready(&self, container: &str, ticket: u64, timeout: Duration) -> Readiness;
 }
 
-/// The longest `bridges.ensure` `wait`: a bit over the bridge's own 10 s
-/// handshake timeout, so a handshake that times out still reports why.
 pub const MAX_ENSURE_WAIT: Duration = Duration::from_secs(15);
 
 
 type Answer = Result<Value, ApiError>;
 
-/// Run API method `method`. Unknown methods answer `unknown-method`.
 pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
     match method {
         "inbox.threads.list" => threads_list(parse(params)?, ctx),
@@ -191,8 +150,6 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
     }
 }
 
-/// Params into `T`; absent params count as `{}`. Unknown fields are
-/// ignored, so a newer client's additive fields don't break an older daemon.
 pub(crate) fn parse<T: DeserializeOwned>(params: Value) -> Result<T, ApiError> {
     let params = if params.is_null() { Value::Object(Default::default()) } else { params };
     serde_json::from_value(params).map_err(|e| ApiError::invalid(format!("bad params: {e}")))
@@ -237,7 +194,6 @@ struct TopicsParams {
     topics: Vec<String>,
 }
 
-/// `subscribe` / `unsubscribe` params: `{"topics":[…]}`, every one known.
 pub fn topics(params: Value) -> Result<Vec<Topic>, ApiError> {
     let p: TopicsParams = parse(params)?;
     p.topics
@@ -251,10 +207,6 @@ struct WatchParams {
     dir: PathBuf,
 }
 
-/// `instances.watch` / `instances.unwatch` params: `{"dir": …}`, checked
-/// like `instances.list`'s (absolute, an existing directory). Unwatching
-/// (`!exists`) only needs it absolute: a root deleted meanwhile can still be
-/// let go.
 pub fn watch_dir(params: Value, exists: bool) -> Result<PathBuf, ApiError> {
     let p: WatchParams = parse(params)?;
     if !p.dir.is_absolute() {
@@ -272,16 +224,10 @@ struct WatchFlags {
     machines: bool,
 }
 
-/// `instances.watch`'s `machines` flag (absent: `false`): federated
-/// snapshots, this root plus every machine's
-/// (docs/architecture/daemon/machines.md).
 pub fn watch_machines(params: &Value) -> Result<bool, ApiError> {
     Ok(parse::<WatchFlags>(params.clone())?.machines)
 }
 
-/// The client name the store records for a connection whose hello said
-/// `hello`: the dashboard (`tui`) and the CLI (`cli`) as themselves, every
-/// other client as `api:<name>` (an `api:` prefix isn't doubled).
 pub fn audit_client(hello: &str) -> String {
     match hello {
         "tui" | "cli" => hello.to_string(),
@@ -384,7 +330,6 @@ fn ok() -> Answer {
     Ok(json!({ "ok": true }))
 }
 
-/// Check and apply in one store write; see the module doc.
 fn mutate(ctx: &Ctx, decide: impl FnOnce(&Inbox) -> Result<Vec<Op>, ApiError>) -> Answer {
     ops::apply_if(ctx.inbox, ctx.client, decide).map_err(ApiError::internal)??;
     ok()
@@ -400,8 +345,6 @@ struct ListParams {
     view: Option<String>,
 }
 
-/// Threads in the view (default `all`), last change first, like the
-/// dashboard's list.
 fn threads_list(p: ListParams, ctx: &Ctx) -> Answer {
     let view = match p.view.as_deref() {
         None => View::All,
@@ -427,7 +370,6 @@ struct ActParams {
     action: String,
 }
 
-/// A dispatcher action's event half ([`wire::decide_act`]).
 fn act(p: ActParams, ctx: &Ctx) -> Answer {
     mutate(ctx, |inbox| wire::decide_act(inbox, &p.addr, &p.action))
 }
@@ -455,12 +397,10 @@ struct FormParams {
     answers: serde_json::Map<String, Value>,
 }
 
-/// Save a partial set of answers as the form's draft (no event).
 fn form_save_draft(p: FormParams, ctx: &Ctx) -> Answer {
     mutate(ctx, |inbox| wire::decide_save_draft(inbox, &p.addr, &p.message, &p.answers))
 }
 
-/// Submit the form: the owner gets one `submit` event with every answer.
 fn form_submit(p: FormParams, ctx: &Ctx) -> Answer {
     mutate(ctx, |inbox| wire::decide_submit(inbox, &p.addr, &p.message, &p.answers))
 }
@@ -473,8 +413,6 @@ struct DismissParams {
     addr: Addr,
 }
 
-/// Dismiss one notify thread, or every one (`all`). Dispatcher threads are
-/// state their owner re-asserts, so they can't be dismissed.
 fn dismiss(p: DismissParams, ctx: &Ctx) -> Answer {
     match (p.all, p.addr.is_empty()) {
         (true, true) => return mutate(ctx, |_| Ok(vec![Op::ClearNotify])),
@@ -490,8 +428,6 @@ fn dismiss(p: DismissParams, ctx: &Ctx) -> Answer {
     })
 }
 
-/// Mark one notify thread read, or every one (`all`): what the dashboard
-/// does with the notifications it showed when the user leaves the Inbox.
 fn notify_mark_read(p: DismissParams, ctx: &Ctx) -> Answer {
     match (p.all, p.addr.is_empty()) {
         (true, true) => return mutate(ctx, |_| Ok(vec![Op::MarkNotifyRead])),
@@ -510,13 +446,10 @@ fn notify_mark_read(p: DismissParams, ctx: &Ctx) -> Answer {
 #[derive(Deserialize)]
 struct InstancesParams {
     dir: PathBuf,
-    /// `disk` | `listing` | `full`; absent is `full`.
     #[serde(default)]
     depth: Option<String>,
 }
 
-/// `instances.list`'s `depth` as a [`Depth`](crate::snapshot::Depth):
-/// how much of the runtime to ask (absent: everything, stats included).
 fn depth(name: Option<&str>) -> Result<crate::snapshot::Depth, ApiError> {
     use crate::snapshot::Depth;
     match name {
@@ -540,17 +473,10 @@ pub struct InstancesList {
     pub thread_children: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
-/// The `ps --json` snapshot (without its envelope: the API versions
-/// itself through `hello`) for config root `dir`, down to `depth`, plus
-/// `thread_children` from `state` (injected for the tests; the snapshot
-/// itself reads the user's state, as `ps` does). Absolute only: the
-/// daemon's cwd is `/`, not the client's.
 fn instances_list(p: InstancesParams, state: &Path) -> Answer {
     instances_list_with(p, state, crate::snapshot::collect_with)
 }
 
-/// [`instances_list`] with the collection injected, so the tests never ask
-/// the runtime or read the user's state.
 fn instances_list_with(
     p: InstancesParams,
     state: &Path,
@@ -568,27 +494,17 @@ fn instances_list_with(
 }
 
 impl InstancesList {
-    /// `snapshot` plus `thread_children` from `state`: what `instances.list`
-    /// answers and `instances.snapshot` pushes.
-    /// Every row's `mesh_root` is set here, on the host that made it
-    /// ([`tag_mesh_roots`] over the data dir next to `state`).
     pub(crate) fn of(mut snapshot: crate::snapshot::Snapshot, state: &Path) -> Self {
-        // An unreadable state resolves no child, like the dashboard's own
-        // collection; the snapshot's `error` already says why.
         let thread_children = crate::state::State::load_at(state)
             .map(|s| crate::commands::dispatch::thread_children(&s))
             .unwrap_or_default();
         let data = state.parent().unwrap_or(Path::new("."));
-        // Bindings that don't load name no root: the rows stay unsigned.
         let bindings = crate::serve::fleet::mesh::load_roots(&crate::serve::fleet::mesh::roots_path(data)).unwrap_or_default();
         tag_mesh_roots(&mut snapshot, &bindings, data);
         InstancesList { snapshot, thread_children }
     }
 }
 
-/// Sets each instance, sandbox and service row's `mesh_root` from its
-/// `root` (`fleet::mesh::root_id` over the authority's `bindings` and the
-/// copies under data dir `data`); a row with no `root` has none.
 fn tag_mesh_roots(snapshot: &mut crate::snapshot::Snapshot, bindings: &std::collections::BTreeMap<String, PathBuf>, data: &Path) {
     let id = |root: &Option<String>| root.as_deref().and_then(|r| crate::serve::fleet::mesh::root_id(bindings, data, Path::new(r)));
     for row in &mut snapshot.instances {
@@ -602,13 +518,10 @@ fn tag_mesh_roots(snapshot: &mut crate::snapshot::Snapshot, bindings: &std::coll
     }
 }
 
-/// The user's `state.toml`, as the instance methods read it.
 fn state_path() -> Result<PathBuf, ApiError> {
     crate::state::State::path().map_err(ApiError::internal)
 }
 
-/// The daemon's `state.toml` (its `Options.state`), else the user's: a test
-/// daemon standing in as a machine answers from its own.
 fn host_state(ctx: &Ctx) -> Result<PathBuf, ApiError> {
     match ctx.host {
         Some(host) => Ok(host.state.to_path_buf()),
@@ -625,9 +538,6 @@ struct NameParams {
     name: String,
 }
 
-/// The instances `name` could mean, in the CLI's tiers
-/// (`commands::instance_matches`): a client picks among several itself, so
-/// ambiguity isn't an error here. `state` is injected for the tests.
 fn instances_resolve(p: NameParams, state: &Path) -> Answer {
     let state = load_state(state)?;
     let matches = crate::commands::instance_matches(&state, &p.name);
@@ -649,16 +559,11 @@ fn instances_resolve(p: NameParams, state: &Path) -> Answer {
     serde_json::to_value(Resolved { matches, found }).map_err(|e| ApiError::internal(e.into()))
 }
 
-/// `pub(crate)` for the dashboard's test that its call parses.
 #[derive(Deserialize)]
 pub(crate) struct CancelParams {
     pub(crate) instance: String,
 }
 
-/// SIGINT an instance's in-flight `run`/`rebuild` by its recorded pid
-/// (`cancel::cancel_instance`), whoever started it: the CLI's Ctrl-C on a
-/// second connection, the dashboard, a verb another daemon left running.
-/// `state` and `signal` are injected for the tests.
 fn instances_cancel(p: CancelParams, state: &Path, signal: fn(u32) -> Result<(), String>) -> Answer {
     use crate::commands::run::cancel::{NotCancelled, cancel_instance};
     let pid = cancel_instance(&load_state(state)?, &p.instance, signal).map_err(|e| match e {
@@ -676,8 +581,6 @@ struct SignalParams {
     signal: String,
 }
 
-/// The signals `instances.signal` sends, by wire name: the dashboard's kill
-/// keys. Numbers, as the runtime's `kill -<n>` in the container takes them.
 fn signal_number(name: &str) -> Option<i32> {
     match name {
         "TERM" => Some(15),
@@ -686,11 +589,6 @@ fn signal_number(name: &str) -> Option<i32> {
     }
 }
 
-/// Signal process `pid` inside an instance's container (`instances.procs`
-/// pids, when `signalable`). The pid goes into the runtime's `kill` argv,
-/// so it must be a plain positive number: no `-1`, no `0` (the exec's own
-/// group). `state` and `send` (the runtime's `signal_proc`) are injected
-/// for the tests.
 fn instances_signal(
     p: SignalParams,
     state: &Path,
@@ -721,10 +619,6 @@ pub struct Renamed {
     pub instance: String,
 }
 
-/// Rename an instance by its exact name (`rename::rename_exact`: only the
-/// state key moves). Refusals keep their CLI wording: `not-found` for no
-/// such instance, `invalid` for an empty / spaced / unchanged / taken name
-/// or an instance mid-`run`/`rebuild`. `state` is injected for the tests.
 fn instances_rename(p: RenameParams, state: &Path) -> Answer {
     use crate::commands::rename::{Refused, rename_exact_at};
     let instance = rename_exact_at(state, &p.instance, &p.new_name).map_err(|e| match e.downcast::<Refused>() {
@@ -748,14 +642,6 @@ pub struct ProfileSet {
     pub profile: String,
 }
 
-/// Switch an instance's profile by its exact name
-/// (`profile::set_profile_at`), checked against what its sandbox allows in
-/// its recorded config root now; also its sandbox's `last_profile`. No
-/// `root`: the instance's own `config_dir` is the root. Refusals keep their
-/// CLI wording: `not-found` for no such instance, `invalid` for a profile
-/// not allowed (naming the allowed ones), an allowed set that can't be told
-/// (saying why) or an instance mid-`run`/`rebuild`. `state` is injected for
-/// the tests.
 fn instances_set_profile(p: SetProfileParams, state: &Path) -> Answer {
     use crate::commands::profile::{Refused, set_profile_at};
     let profile = set_profile_at(state, &p.instance, &p.profile).map_err(|e| match e.downcast::<Refused>() {
@@ -784,9 +670,6 @@ pub struct DoneSet {
     pub warning: Option<String>,
 }
 
-/// Set or clear an instance's done flag (`done::set_saved`) by its exact
-/// name; idempotent, as the CLI's. The answer is data: the client words the
-/// status line. `state` is injected for the tests.
 fn instances_done(p: DoneParams, state: &Path) -> Answer {
     use crate::commands::done::{UnknownInstance, set_saved_at};
     set_saved_at(state, &p.instance, p.done).map_err(|e| match e.downcast::<UnknownInstance>() {
@@ -816,9 +699,6 @@ pub struct SessionsList {
     pub sessions: Vec<String>,
 }
 
-/// The container of instance `name` (an exact name, else an instance id)
-/// whose config root is under `root`, for a `session.*` call: `not-found`
-/// for no such instance there, `unsupported` without a helper.
 fn session_container(state: &Path, root: &Path, name: &str) -> Result<String, ApiError> {
     if !root.is_absolute() {
         return Err(ApiError::invalid(format!("`root` must be absolute, got `{}`", root.display())));
@@ -839,8 +719,6 @@ fn session_container(state: &Path, root: &Path, name: &str) -> Result<String, Ap
     Ok(instance.container.clone())
 }
 
-/// An instance's sessions (the helper's `session.ls`). `state` and `rpc`
-/// (a helper call's `result`, [`helper_rpc`]) are injected for the tests.
 fn sessions_list(p: SessionsParams, state: &Path, rpc: impl FnOnce(&str, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
     let container = session_container(state, &p.root, &p.instance)?;
     let result = rpc(&container, "session.ls", Obj::new())?;
@@ -848,8 +726,6 @@ fn sessions_list(p: SessionsParams, state: &Path, rpc: impl FnOnce(&str, &str, O
     to_value(SessionsList { sessions })
 }
 
-/// End an instance's session `id` (the helper's `session.rm`: SIGHUP, then
-/// SIGKILL). `state` and `rpc` as for [`sessions_list`].
 fn sessions_rm(p: SessionRmParams, state: &Path, rpc: impl FnOnce(&str, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
     if !crate::devsbd::control::valid_run_id(&p.id) {
         return Err(ApiError::invalid(format!("bad session id `{}`", p.id)));
@@ -859,11 +735,6 @@ fn sessions_rm(p: SessionRmParams, state: &Path, rpc: impl FnOnce(&str, &str, Ob
     ok()
 }
 
-/// One call into `container`'s helper through the daemon's client
-/// (`helper::shared`), by `caller`: its `result`. No bridge is
-/// `not-found`; a helper without RPC, or one that doesn't offer `method`
-/// (the `session.*` methods are root only), `unsupported`; its `error`
-/// otherwise `failed`, with its code.
 fn helper_rpc(container: &str, method: &str, params: Obj, caller: &str) -> Result<Obj, ApiError> {
     use super::helper::CallError;
     use crate::devsbd::rpc::{Record, code};
@@ -890,15 +761,11 @@ struct SandboxesParams {
     root: PathBuf,
 }
 
-/// The sandbox names of config root `root`, sorted. No config file is no
-/// sandboxes (the CLI then offers the example config); one that doesn't
-/// load is `invalid`, with why.
 fn sandboxes_list(p: SandboxesParams) -> Answer {
     let config = config_at(&p.root)?;
     let root = std::fs::canonicalize(&p.root).unwrap_or(p.root);
     let rows: Vec<SandboxEntry> = match config {
         None => Vec::new(),
-        // A BTreeMap: already sorted.
         Some(config) => config
             .sandboxes
             .into_keys()
@@ -908,16 +775,6 @@ fn sandboxes_list(p: SandboxesParams) -> Answer {
     serde_json::to_value(rows).map_err(|e| ApiError::internal(e.into()))
 }
 
-/// This host's config roots, what a machine's are to the hosts linked to
-/// it (docs/architecture/daemon/machines.md, *Live roots*):
-/// `fleet::lent::listed_roots` (every distinct `config_dir` in `state`,
-/// `~/.devsandboxes` when `home` has one, the signed configs' copies under
-/// data dir `data` and `member`'s (`member.toml`) `roots`, canonicalized
-/// where they exist, deduped), sorted. Known roots only, no disk scan. A
-/// `member.toml` that doesn't load adds none (fail closed, as
-/// `fleet::lent::Reach::load`). A root that no longer exists or whose
-/// config doesn't load answers with its `error`. A row's `copy` names the
-/// signed config it is the copy of, `home` flags `~/.devsandboxes`.
 fn roots_list(state: &Path, home: Option<&Path>, data: Option<&Path>, member: Option<&Path>) -> Answer {
     let member = member.and_then(|m| crate::serve::fleet::member::load(m).ok().flatten());
     let roots = crate::serve::fleet::lent::listed_roots(member.as_ref(), &load_state(state)?, home, data);
@@ -940,9 +797,6 @@ fn roots_list(state: &Path, home: Option<&Path>, data: Option<&Path>, member: Op
     serde_json::to_value(rows).map_err(|e| ApiError::internal(e.into()))
 }
 
-/// Config root `root`'s config, `None` when it has no config file. Errors:
-/// `invalid` (relative root, a config that doesn't load), `not-found` (no
-/// such directory).
 fn config_at(root: &Path) -> Result<Option<crate::config::Config>, ApiError> {
     if !root.is_absolute() {
         return Err(ApiError::invalid(format!("`root` must be absolute, got `{}`", root.display())));
@@ -963,10 +817,6 @@ struct ConfigEntryParams {
     name: String,
 }
 
-/// Sandbox `name` of config root `root` as TOML text: as written, merged,
-/// and the merged table's hash. One that doesn't merge (a bad `extends`)
-/// still answers, with why in `resolved` and no hash, as the view shows it.
-/// The answer is a [`SandboxText`](crate::config::SandboxText).
 fn sandboxes_get(p: ConfigEntryParams) -> Answer {
     let config = config_at(&p.root)?.unwrap_or_default();
     if !config.sandboxes.contains_key(&p.name) {
@@ -986,7 +836,6 @@ struct FindingsParams {
 #[serde(rename_all = "camelCase")]
 struct MigrateParams {
     root: PathBuf,
-    /// Absent: every finding with an edit (but `keep`'s).
     #[serde(default)]
     ids: Option<Vec<String>>,
     #[serde(default)]
@@ -1018,10 +867,8 @@ fn services_get(p: ConfigEntryParams) -> Answer {
     serde_json::to_value(ServiceConfig { original }).map_err(|e| ApiError::internal(e.into()))
 }
 
-/// Most lines `containers.logs` / `instances.buildLog` answer; more is capped.
 pub const MAX_LINES: usize = 10_000;
 
-/// Lines answered when a request names none: what the dashboard's modals show.
 const DEFAULT_LOG_LINES: usize = 50;
 const DEFAULT_BUILD_LOG_LINES: usize = 500;
 
@@ -1063,13 +910,8 @@ pub enum InstanceProcs {
     Failed { error: String },
 }
 
-/// `instances.procs`'s answer, keyed by instance name.
 pub type ProcsAnswer = std::collections::BTreeMap<String, InstanceProcs>;
 
-/// Each named instance's processes, one entry per name: a per-instance
-/// failure is its entry's `error`, never the call's, so one stopped
-/// instance doesn't hide the others. Containers from `state` (injected for
-/// the tests, as is `fetch`, the per-container listing).
 fn instances_procs(
     p: ProcsParams,
     state: &Path,
@@ -1091,9 +933,6 @@ fn instances_procs(
     serde_json::to_value(answer).map_err(|e| ApiError::internal(e.into()))
 }
 
-/// `container`'s listing from the runtime: `ps` in it (or `top` outside),
-/// then its helper's runs and sessions. A stopped container says so rather than
-/// quoting the runtime's exec error.
 fn fetch_procs(container: &str) -> Result<ProcsListing, String> {
     use crate::runtime::procs::{parse_runs, parse_sessions, parse_top, run_ls, session_ls};
     let backend = crate::runtime::backend();
@@ -1113,22 +952,12 @@ struct BuildLogParams {
     instance: String,
     #[serde(default)]
     lines: Option<usize>,
-    /// A pty log's lines with SGR escapes (colours, bold…), else plain.
     #[serde(default)]
     ansi: bool,
-    /// The log's bytes from here instead (`build_log::Page`), for a
-    /// follow; `lines` and `ansi` don't apply.
     #[serde(default)]
     offset: Option<u64>,
 }
 
-/// The end of an instance's build log (`build_log::tail_in`): `{text, cut}`,
-/// or `null` when it has none yet. `instance` is an exact name or
-/// instance id in `state` (injected for the tests; the logs live next to
-/// it); a cancelled `run` drops its record, and its log is `not-found` then.
-/// With `offset`, a `build_log::Page` from there instead, complete once the
-/// instance isn't in flight as `logs --build --follow` reads it
-/// (`commands::logs::in_flight`) and the page reaches the log's end.
 fn instances_build_log(p: BuildLogParams, state: &Path) -> Answer {
     let s = load_state(state)?;
     let instance = match s.instances.get(&p.instance) {
@@ -1158,8 +987,6 @@ struct ContainerParams {
     lines: Option<usize>,
 }
 
-/// `containers.*` act on devsandbox's own containers only, so the API is
-/// no generic runtime proxy.
 fn own_container(container: &str) -> Result<(), ApiError> {
     if container.starts_with(crate::runtime::NAME_PREFIX) {
         Ok(())
@@ -1175,11 +1002,6 @@ pub struct ContainerLogs {
     pub text: String,
 }
 
-/// The last `lines` lines of a container's output. `logs` is the runtime
-/// (injected for the tests); its errors are `internal` with the runtime's
-/// message, a missing container included: the runtimes don't tell "no
-/// such container" apart from a runtime that's down reliably enough to
-/// answer `not-found`.
 fn containers_logs(p: ContainerParams, logs: impl FnOnce(&str, usize) -> Result<String, ApiError>) -> Answer {
     own_container(&p.container)?;
     let lines = p.lines.unwrap_or(DEFAULT_LOG_LINES).min(MAX_LINES);
@@ -1187,9 +1009,6 @@ fn containers_logs(p: ContainerParams, logs: impl FnOnce(&str, usize) -> Result<
     serde_json::to_value(ContainerLogs { text }).map_err(|e| ApiError::internal(e.into()))
 }
 
-/// The runtime's inspect JSON for a container, parsed (docker's is an
-/// array of one object; Apple's `container` its own shape). Output that
-/// isn't JSON is `internal`; runtime errors as [`containers_logs`].
 fn containers_inspect(p: ContainerParams, inspect: impl FnOnce(&str) -> Result<String, ApiError>) -> Answer {
     own_container(&p.container)?;
     let raw = inspect(&p.container)?;
@@ -1202,19 +1021,10 @@ struct EnsureParams {
     instance: String,
     #[serde(default)]
     agent: Option<PathBuf>,
-    /// Seconds to wait for the bridge's handshake (capped at
-    /// [`MAX_ENSURE_WAIT`]); absent: don't wait.
     #[serde(default)]
     wait: Option<f64>,
 }
 
-/// Record the caller's agent (if any), then have the daemon reconcile the
-/// instance's bridge now. Without `wait` it doesn't wait for the bridge: the
-/// in-container daemon holds agent clients briefly until one attaches
-/// (docs/architecture/helper/in-container.md). With it (lifecycle commands,
-/// which may `git clone` over ssh at once), it answers once the bridge's
-/// handshake is decided or the wait ran out: `ready`, and `error` saying why
-/// not. The params are checked first, so a bad request records nothing.
 fn bridges_ensure(p: EnsureParams, ctx: &Ctx) -> Answer {
     let Some(bridges) = ctx.bridges else {
         return Err(ApiError::internal(anyhow::anyhow!("this daemon runs no bridges")));
@@ -1260,7 +1070,6 @@ fn absolute_dir(dir: &Path) -> Result<(), ApiError> {
 struct ForwardsListParams {
     #[serde(default)]
     dir: Option<PathBuf>,
-    /// Also the forwards into machines.
     #[serde(default)]
     machines: bool,
 }
@@ -1288,8 +1097,6 @@ struct ForwardsAddParams {
     machine: Option<String>,
 }
 
-/// `forwards.add`'s params, checked: everything that needs no state or
-/// socket. Empty `instance` / `service` / `machine` count as absent.
 fn add_request(p: ForwardsAddParams) -> Result<AddRequest, ApiError> {
     absolute_dir(&p.dir)?;
     let instance = p.instance.filter(|s| !s.is_empty());
@@ -1385,9 +1192,6 @@ struct DecideParams {
     answer: String,
 }
 
-/// Answers a listed request; the answer is kept before this returns
-/// (`asks::Registry::answer`). A request answered, or dropped past its
-/// late window, meanwhile is `not-found`.
 fn access_decide(p: DecideParams, ctx: &Ctx) -> Answer {
     let registry = asking(ctx)?;
     let answer = asks::Answer::parse(&p.answer)
@@ -1443,8 +1247,6 @@ mod tests {
         call(method, params, &Ctx { inbox: path, client: "api:test", bridges: None, forwards: None, access: None, host: None })
     }
 
-    /// Records what `bridges.ensure` asked for; knows instance `web` only.
-    /// Waits answer `readiness` at once, recording `(ticket, timeout)`.
     #[derive(Default)]
     struct FakeBridges {
         agents: std::cell::RefCell<Vec<PathBuf>>,
@@ -1490,10 +1292,10 @@ mod tests {
         );
         ensure(json!({"instance": "web", "wait": 0.5})).unwrap();
         ensure(json!({"instance": "web", "wait": 3600})).unwrap();
-        // Each wait is on its own request's ticket, capped.
         assert_eq!(
             *fake.waits.borrow(),
-            [(2, Duration::from_secs(10)), (3, Duration::from_millis(500)), (4, MAX_ENSURE_WAIT)]
+            [(2, Duration::from_secs(10)), (3, Duration::from_millis(500)), (4, MAX_ENSURE_WAIT)],
+            "each wait is on its own request's ticket; the cap is a bit over the bridge's 10 s handshake timeout, so a timed-out handshake still reports why"
         );
         assert_eq!(code(ensure(json!({"instance": "web", "wait": -1}))), "invalid");
         assert_eq!(code(ensure(json!({"instance": "web", "wait": "soon"}))), "invalid");
@@ -1516,7 +1318,6 @@ mod tests {
         assert_eq!(*fake.agents.borrow(), [PathBuf::from("/tmp/ssh-x/agent.1")]);
         assert_eq!(*fake.woken.borrow(), ["devsandbox-web"; 3]);
 
-        // Refused before anything is recorded or woken.
         assert_eq!(code(ensure(json!({"instance": "nope", "agent": "/a"}))), "not-found");
         assert_eq!(code(ensure(json!({"instance": "web", "agent": "rel/agent"}))), "invalid");
         assert_eq!(code(ensure(json!({"instance": "web", "agent": ""}))), "invalid");
@@ -1525,7 +1326,6 @@ mod tests {
         assert_eq!(fake.agents.borrow().len(), 1);
         assert_eq!(fake.woken.borrow().len(), 3);
 
-        // A daemon without a host side says so.
         assert_eq!(code(run(&path, "bridges.ensure", json!({"instance": "web"}))), "internal");
     }
 
@@ -1555,7 +1355,6 @@ mod tests {
             want.sort();
             assert_eq!(got, want, "{view:?}");
         }
-        // Default view is all.
         let all = run(&path, "inbox.threads.list", Value::Null).unwrap();
         assert_eq!(all.as_array().unwrap().len(), 5);
         let needs = run(&path, "inbox.threads.list", json!({"view":"needs-you"})).unwrap();
@@ -1618,8 +1417,6 @@ mod tests {
         assert_eq!(code(run(&path, "inbox.thread.get", json!({"thread": "x"}))), "invalid");
     }
 
-    /// The detail's feed on the wire: every item kind, tagged by `type`,
-    /// and never the client that made a user item.
     #[test]
     fn detail_feed_wire_shape() {
         let path = store_path("feed");
@@ -1677,7 +1474,6 @@ mod tests {
         );
         let wire = t.to_string();
         assert!(!wire.contains("client") && !wire.contains("api:test"), "{wire}");
-        // The store does know who did it.
         let stored = ops::load(&path).unwrap().to_json().unwrap();
         assert!(stored.contains("api:test"));
     }
@@ -1699,7 +1495,6 @@ mod tests {
         put(&path, "new-id", "d", "pr-1", State::NeedsYou);
         let t = run(&path, "inbox.thread.get", json!({"owner":"d","key":"pr-1"})).unwrap();
         assert_eq!(t["owner"], "new-id");
-        // The removed instance's id still reaches its archived thread.
         let t = run(&path, "inbox.thread.get", json!({"owner":"old-id","key":"pr-1"})).unwrap();
         assert_eq!(t["archived"], true);
     }
@@ -1740,7 +1535,6 @@ mod tests {
         assert_eq!(code(run(&path, "inbox.thread.markRead", json!({"thread": 999}))), "not-found");
         assert_eq!(code(run(&path, "inbox.thread.reopen", json!({"owner":"x","key":"pr-1"}))), "not-found");
 
-        // A notify thread takes no user ops; an archived one is read-only.
         notify(&path, "w-id", "n");
         let n = ops::load(&path).unwrap().threads.iter().find(|t| t.kind == Kind::Notify).unwrap().id;
         assert_eq!(code(run(&path, "inbox.thread.done", json!({ "thread": n }))), "invalid");
@@ -1749,9 +1543,6 @@ mod tests {
         assert_eq!(ops::events(&path, "d-id").unwrap().len(), 4, "refused ops enqueue nothing");
     }
 
-    /// Thread `pr-1` of `d-id` with message `run-1` carrying `mixed()`:
-    /// `pick` (required choice a|b), `tags` (optional multiple x|y), `note`
-    /// (required text, max 5), `sure` (optional confirm).
     fn with_form(path: &Path) -> u64 {
         put(path, "d-id", "d", "pr-1", State::NeedsYou);
         let blocks = vec![Block::Form(form::tests::mixed())];
@@ -1766,7 +1557,6 @@ mod tests {
         let id = with_form(&path);
         let call = |method: &str, answers: Value| run(&path, method, json!({"thread": id, "message": "run-1", "answers": answers}));
 
-        // Drafts: partial, merged, no event.
         assert_eq!(call("inbox.form.saveDraft", json!({"pick": "b"})).unwrap(), json!({"ok": true}));
         assert_eq!(call("inbox.form.saveDraft", json!({"tags": ["y"]})).unwrap(), json!({"ok": true}));
         let t = run(&path, "inbox.thread.get", json!({"thread": id})).unwrap();
@@ -1776,7 +1566,6 @@ mod tests {
         for bad in [json!({"nope": "a"}), json!({"pick": "z"}), json!({"pick": ["a"]}), json!({"note": "toolong"}), json!({"sure": "yes"})] {
             assert_eq!(code(call("inbox.form.saveDraft", bad.clone())), "invalid", "{bad}");
         }
-        // Submit: required answers checked, listing what's missing.
         let missing = call("inbox.form.submit", json!({})).unwrap_err();
         assert_eq!((missing.code, missing.message.as_str()), ("invalid", "required questions unanswered: note"));
         assert_eq!(code(call("inbox.form.submit", json!({"note": "hi", "tags": "x"}))), "invalid");
@@ -1786,7 +1575,6 @@ mod tests {
         let [(_, e)] = &events[..] else { panic!("{events:?}") };
         assert_eq!(e.answers, Some(json!({"pick": "b", "tags": ["y"], "note": "hi", "sure": null})));
 
-        // Closed now; the view shows the answers and the submission item.
         assert_eq!(code(call("inbox.form.submit", json!({}))), "closed-form");
         assert_eq!(code(call("inbox.form.saveDraft", json!({"note": "x"}))), "closed-form");
         let t = run(&path, "inbox.thread.get", json!({"thread": id})).unwrap();
@@ -1799,7 +1587,6 @@ mod tests {
         assert_eq!(sub["answers"], json!({"pick": "b", "tags": ["y"], "note": "hi", "sure": null}));
         assert!(!t.to_string().contains("api:test"), "{t}");
 
-        // Addressing: by owner and key too; unknown message or no form.
         let by_key = json!({"owner": "d", "key": "pr-1", "message": "run-1", "answers": {}});
         assert_eq!(code(run(&path, "inbox.form.submit", by_key)), "closed-form");
         let none = json!({"thread": id, "message": "nope", "answers": {}});
@@ -1812,7 +1599,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(code(run(&path, "inbox.form.submit", json!({"thread": id, "message": "plain"}))), "not-found");
-        // A withdrawn form is closed too.
         let other = crate::inbox::MessageSend { thread: "pr-1".into(), id: "run-2".into(), blocks: vec![Block::Form(form::tests::mixed())] };
         store::update_at(&path, |i| {
             i.send("d-id", 13, other);
@@ -1885,7 +1671,6 @@ mod tests {
         assert_eq!(code(run(&path, "inbox.notify.markRead", json!({}))), "invalid");
 
         assert_eq!(run(&path, "inbox.notify.markRead", json!({"all": true})).unwrap(), json!({"ok": true}));
-        // Every notification read; the dispatcher thread is only read by opening it.
         for (kind, unread) in unread(&path) {
             assert_eq!(unread, kind == Kind::Thread, "{kind:?}");
         }
@@ -1970,7 +1755,6 @@ mod tests {
         assert_eq!(list.snapshot.instances.iter().map(|r| r.mesh_root.clone()).collect::<Vec<_>>(), want);
         assert_eq!(list.snapshot.sandboxes.iter().map(|r| r.mesh_root.clone()).collect::<Vec<_>>(), want);
         assert_eq!(list.snapshot.services.iter().map(|r| r.mesh_root.clone()).collect::<Vec<_>>(), want);
-        // On the wire it's there when set, absent otherwise.
         let v = serde_json::to_value(&list).unwrap();
         assert_eq!(v["sandboxes"][0]["mesh_root"], json!("cfg"));
         assert!(v["sandboxes"][2].get("mesh_root").is_none());
@@ -1999,12 +1783,10 @@ mod tests {
         }
         let (v, _) = list(json!({"dir": dir})).unwrap();
         assert_eq!(v["thread_children"], json!({"d": {"one": "web-one"}}));
-        // The snapshot's fields stay at top level, as in `ps --json`.
         assert_eq!(v["runtime_name"], "docker");
         assert_eq!(v["instances"], json!([]));
         let bad = list(json!({"dir": dir, "depth": "deep"})).unwrap_err();
         assert_eq!((bad.code, bad.message.as_str()), ("invalid", "unknown depth `deep` (disk, listing, full)"));
-        // An unreadable state resolves no child; the snapshot still answers.
         let none = instances_list_with(parse(json!({"dir": dir})).unwrap(), &state.with_file_name("absent.toml"), |_: &Path, _| empty_snapshot());
         assert_eq!(none.unwrap()["thread_children"], json!({}));
     }
@@ -2031,7 +1813,6 @@ mod tests {
 
     #[test]
     fn instances_cancel_signals_only_while_in_flight() {
-        // Our own pid reads as alive; the signal fns send nothing.
         let me = std::process::id();
         let progress = |key: &str, phase: &str| format!("[instance.{key}.progress]\nphase = \"{phase}\"\npid = {me}\n");
         let state = state_file(
@@ -2100,7 +1881,6 @@ mod tests {
             )
         };
         let state = state_file("sessions", &[rooted("web", true), rooted("bare", false)].concat());
-        // After `state_file`, which makes the dir afresh.
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         let asked = std::cell::RefCell::new(Vec::new());
@@ -2197,9 +1977,8 @@ mod tests {
         let flag = || crate::state::State::load_at(&state).unwrap().instances["web"].done;
         assert_eq!(done(json!({"instance": "web", "done": true})).unwrap(), json!({"instance": "web", "done": true}));
         let since = flag().expect("marked done");
-        // Idempotent: the original since is kept.
         done(json!({"instance": "web", "done": true})).unwrap();
-        assert_eq!(flag(), Some(since));
+        assert_eq!(flag(), Some(since), "idempotent: the original `since` is kept");
         assert_eq!(done(json!({"instance": "web", "done": false})).unwrap(), json!({"instance": "web", "done": false}));
         assert_eq!(flag(), None);
         let unknown = done(json!({"instance": "nope", "done": true})).unwrap_err();
@@ -2230,8 +2009,6 @@ mod tests {
         let base = store_path("roots").with_file_name("roots");
         let (shared, bad, gone, home) = (base.join("shared"), base.join("bad"), base.join("gone"), base.join("home"));
         let with_root = |key: &str, root: &Path| format!("{}config_dir = {:?}\n", instance(key, "web", ""), root.to_str().unwrap());
-        // Two instances share a root (one written through a `..` path), one
-        // predates `config_dir`.
         let state = state_file(
             "roots",
             &[
@@ -2243,7 +2020,6 @@ mod tests {
             ]
             .concat(),
         );
-        // After `state_file`, which clears the scratch dir.
         for d in [&shared, &bad, &home.join(".devsandboxes")] {
             std::fs::create_dir_all(d).unwrap();
         }
@@ -2258,7 +2034,6 @@ mod tests {
         ];
         want.sort_by(|a, b| a["root"].as_str().cmp(&b["root"].as_str()));
         let mut got = roots_list(&state, Some(&home), None, None).unwrap();
-        // The parse error's text is the config module's; that there is one is ours.
         for row in got.as_array_mut().unwrap() {
             if row["root"] == json!(canon(&bad)) {
                 assert!(row["error"].as_str().unwrap().contains("devsandboxes.toml"), "{row}");
@@ -2266,9 +2041,6 @@ mod tests {
             }
         }
         assert_eq!(got, Value::Array(want));
-        // `member.toml`'s roots too: canonicalized where they exist (one
-        // through a `..` path: the same as a recorded one, deduped), a gone
-        // one as written, with its error.
         let (picked, member) = (base.join("picked"), base.join("member.toml"));
         std::fs::create_dir_all(&picked).unwrap();
         let roots = vec![picked.clone(), shared.join("../shared"), base.join("lost")];
@@ -2280,8 +2052,6 @@ mod tests {
         assert_eq!(roots, want.iter().collect::<Vec<_>>());
         let lost = listed.as_array().unwrap().iter().find(|r| r["root"] == json!(base.join("lost"))).unwrap();
         assert!(lost["error"].as_str().unwrap().starts_with("no directory"), "{lost}");
-        // A signed config's copy names it (the copy itself only, not a
-        // root inside it).
         let (data, copy_member) = (base.join("data"), base.join("copy-member.toml"));
         let copy = crate::serve::fleet::mesh::tree_path(&data, "cfg");
         std::fs::create_dir_all(copy.join("sub")).unwrap();
@@ -2290,10 +2060,8 @@ mod tests {
         let listed = roots_list(&state.with_file_name("absent.toml"), None, Some(&data), Some(&copy_member)).unwrap();
         let copies: Vec<(&Value, &Value)> = listed.as_array().unwrap().iter().map(|r| (&r["root"], &r["copy"])).collect();
         assert_eq!(copies, [(&json!(canon(&copy)), &json!("cfg")), (&json!(canon(&copy.join("sub"))), &Value::Null)]);
-        // A member.toml that doesn't load adds none.
         std::fs::write(&member, "trust = \"most\"\n").unwrap();
         assert_eq!(roots_list(&state.with_file_name("absent.toml"), None, None, Some(&member)).unwrap(), json!([]));
-        // No home `.devsandboxes`, no state: nothing.
         let none = roots_list(&state.with_file_name("absent.toml"), Some(&base), None, None).unwrap();
         assert_eq!(none, json!([]));
         assert_eq!(roots_list(&state.with_file_name("absent.toml"), None, None, None).unwrap(), json!([]));
@@ -2358,13 +2126,11 @@ mod tests {
                 "nope": {"error": "no instance `nope`"},
             })
         );
-        // What the dashboard will parse it back into.
         let back: ProcsAnswer = serde_json::from_value(r).unwrap();
         assert_eq!(back["web"], InstanceProcs::Listed(listing("1")));
         assert_eq!(back["off"], InstanceProcs::Failed { error: "not running".into() });
         assert_eq!(procs(json!({"instances": []})).unwrap(), json!({}));
         assert_eq!(code(procs(json!({}))), "invalid");
-        // An unreadable state fails the call: no entry could be right.
         std::fs::write(&state, "not = [toml").unwrap();
         assert_eq!(code(procs(json!({"instances": ["web"]}))), "internal");
     }
@@ -2387,20 +2153,17 @@ mod tests {
         assert_eq!(code(read(json!({"instance": "web", "ansi": "yes"}))), "invalid");
         assert_eq!(code(read(json!({}))), "invalid");
         assert_eq!(read(json!({"instance": "web", "ansi": true})).unwrap(), json!({"text": "one\ntwo\nthree", "cut": false}));
-        // A pty log is replayed: SGR with `ansi`, plain without.
         let pty = "$ devsandbox run\n# 1970-01-01T00:00:00Z\n# tty 80x24\n\x1b[32mok\x1b[0m\r\n";
         std::fs::write(log.join(crate::build_log::FILE), pty).unwrap();
         let ask = |ansi: bool| read(json!({"instance": "web", "lines": 1, "ansi": ansi})).unwrap();
         assert_eq!(ask(false), json!({"text": "ok", "cut": true}));
         assert_eq!(ask(true), json!({"text": "\u{1b}[0;32mok\u{1b}[0m", "cut": true}));
-        // With `offset`: the bytes from there, as they are.
         let page = read(json!({"instance": "web", "offset": 52, "lines": 1, "ansi": true})).unwrap();
         assert_eq!(page, json!({"text": "\x1b[32mok\x1b[0m\r\n", "next": pty.len(), "tty": true, "complete": true}));
         assert_eq!(read(json!({"instance": "new", "offset": 0})).unwrap(), Value::Null, "no log yet");
         assert_eq!(code(read(json!({"instance": "web", "offset": -1}))), "invalid");
     }
 
-    /// A page read while the instance is in flight isn't complete.
     #[test]
     fn build_log_pages_say_whether_the_build_goes_on() {
         let me = std::process::id();
@@ -2438,7 +2201,11 @@ mod tests {
         let failing = containers_logs(parse(json!({"container": "devsandbox-x"})).unwrap(), |_, _| {
             Err(ApiError::internal(anyhow::anyhow!("No such container: devsandbox-x")))
         });
-        assert_eq!(failing.unwrap_err().message, "No such container: devsandbox-x");
+        assert_eq!(
+            failing.unwrap_err().message,
+            "No such container: devsandbox-x",
+            "runtime errors pass through as `internal`: a missing container isn't told apart from a runtime that's down"
+        );
 
         let inspect = |container: &str, out: &'static str| {
             containers_inspect(parse(json!({"container": container}))?, |_| Ok(out.to_string()))
@@ -2468,14 +2235,12 @@ mod tests {
         assert_eq!(web["hash"], cfg.resolved_table("web").unwrap().1);
         let back: crate::config::SandboxText = serde_json::from_value(web).unwrap();
         assert_eq!(back, cfg.sandbox_text("web"));
-        // One that doesn't merge still answers, with why.
         let broken = get("sandboxes.get", "broken").unwrap();
         assert!(broken["resolved"].as_str().unwrap().contains("missing"), "{broken}");
         assert_eq!(broken["hash"], "");
         assert_eq!(code(get("sandboxes.get", "nope")), "not-found");
         assert_eq!(get("services.get", "db").unwrap(), json!({"original": "image = \"postgres\"\n"}));
         assert_eq!(code(get("services.get", "web")), "not-found", "a sandbox isn't a service");
-        // Root checks as `sandboxes.list`.
         assert_eq!(code(run(&root, "sandboxes.get", json!({"root": "rel", "name": "web"}))), "invalid");
         assert_eq!(code(run(&root, "services.get", json!({"root": "/nonexistent/devsandbox-api", "name": "db"}))), "not-found");
         assert_eq!(code(run(&root, "sandboxes.get", json!({"root": root}))), "invalid");
@@ -2522,21 +2287,18 @@ mod tests {
         assert_eq!(mount["edit"], "template.base: mounts entry \"source=/a,target=/root/.a\" -> \"source=/a,target=${containerEnv:HOME}/.a\"");
         assert_eq!(user["kind"], "root-user");
         assert_eq!(user["acked"], false);
-        // The sandbox filter; an unknown sandbox is not-found.
         let api = run("config.findings", json!({"root": root, "sandbox": "api"})).unwrap();
         assert_eq!(api["findings"].as_array().unwrap().len(), 1);
         assert_eq!(api["findings"][0]["id"], user["id"]);
         assert_eq!(run("config.findings", json!({"root": root, "sandbox": "ok"})).unwrap()["findings"], json!([]));
         assert_eq!(code(run("config.findings", json!({"root": root, "sandbox": "nope"}))), "not-found");
 
-        // Ack: shown as acked; an unknown id is invalid.
         assert_eq!(run("config.ack", json!({"root": root, "ids": [user["id"]]})).unwrap(), json!({"acked": [user["id"]]}));
         let again = run("config.findings", json!({"root": root})).unwrap();
         assert_eq!(again["findings"][1]["acked"], true);
         assert_eq!(again["findings"][0]["acked"], false);
         assert_eq!(code(run("config.ack", json!({"root": root, "ids": ["nope"]}))), "invalid");
 
-        // Migrate: a stale hash conflicts, unknown ids are invalid, then the mount only.
         let hash = all["fileHash"].clone();
         assert_eq!(code(run("config.migrate", json!({"root": root, "fileHash": "stale"}))), "conflict");
         assert_eq!(code(run("config.migrate", json!({"root": root, "ids": ["nope"], "fileHash": hash}))), "invalid");
@@ -2544,9 +2306,7 @@ mod tests {
         let got = run("config.migrate", json!({"root": root, "ids": [mount["id"]], "fileHash": hash})).unwrap();
         assert_eq!(got, json!({"edits": 1, "drifted": ["web", "web-2"]}));
         assert!(std::fs::read_to_string(&file).unwrap().contains("target=${containerEnv:HOME}/.a"));
-        // The acked user is kept; the next ack prunes nothing still found.
         assert_eq!(run("config.ack", json!({"root": root, "ids": []})).unwrap(), json!({"acked": [user["id"]]}));
-        // Keeping the root user fixes it for good, and the next ack prunes it.
         let hash = run("config.findings", json!({"root": root})).unwrap()["fileHash"].clone();
         let got = run("config.migrate", json!({"root": root, "ids": [], "keep": [user["id"]], "fileHash": hash})).unwrap();
         assert_eq!(got, json!({"edits": 1, "drifted": ["api"]}));
@@ -2554,7 +2314,6 @@ mod tests {
         assert_eq!(run("config.ack", json!({"root": root, "ids": []})).unwrap(), json!({"acked": []}));
         assert!(crate::state::State::load_at(&state).unwrap().identity_acks.is_empty());
 
-        // YAML: findings read, the rewrite refused with the edits.
         std::fs::remove_file(&file).unwrap();
         let yaml = "sandbox:\n  web:\n    image: img\n    remoteUser: root\n";
         std::fs::write(root.join("devsandboxes.yaml"), yaml).unwrap();
@@ -2567,8 +2326,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
-    /// Against a real throwaway container: its logs, its inspect JSON, and
-    /// its processes through the production fetch (no helper: no runs).
     #[test_utils::docker_test]
     fn containers_and_procs_against_docker() -> Result<(), &'static str> {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -2601,7 +2358,6 @@ mod tests {
                 backend.inspect_json(c).map_err(ApiError::internal)
             })
             .unwrap();
-            // docker prefixes the name with `/`, podman doesn't.
             assert_eq!(inspected[0]["Name"].as_str().map(|n| n.trim_start_matches('/')), Some(name.as_str()));
             let listing = fetch_procs(&name).unwrap();
             assert!(listing.signalable);
@@ -2617,7 +2373,6 @@ mod tests {
         })
     }
 
-    /// The resolve / cancel / sandboxes answers match `index.d.ts`.
     #[test]
     fn npm_typings_match_the_instance_and_sandbox_answers() {
         use crate::serve::dts::{assert_matches, prop_type, union_members};
@@ -2721,8 +2476,19 @@ mod tests {
         assert_eq!(watch_dir(json!({}), true).unwrap_err().code, "invalid");
         let gone = tmp.join(format!("dsv-gone-{}", std::process::id()));
         assert_eq!(watch_dir(json!({"dir": gone}), true).unwrap_err().code, "not-found");
-        // Letting go of a root deleted meanwhile is fine.
-        assert_eq!(watch_dir(json!({"dir": gone}), false).unwrap(), gone);
+        assert_eq!(watch_dir(json!({"dir": gone}), false).unwrap(), gone, "a root deleted meanwhile can still be let go");
+    }
+
+    #[test]
+    fn parse_ignores_unknown_fields_so_a_newer_clients_additions_dont_break_an_older_daemon() {
+        #[derive(Deserialize)]
+        struct P {
+            #[serde(default)]
+            name: String,
+        }
+        let p: P = parse(json!({"name": "web", "added_later": true})).unwrap();
+        assert_eq!(p.name, "web");
+        assert_eq!(parse::<P>(Value::Null).unwrap().name, "", "absent params count as `{{}}`");
     }
 
     #[test]
@@ -2731,7 +2497,6 @@ mod tests {
             topics(json!({"topics":["inbox","instances","forwards","opens","roots","access"]})).unwrap(),
             [Topic::Inbox, Topic::Instances, Topic::Forwards, Topic::Opens, Topic::Roots, Topic::Access]
         );
-        // The npm package's `ApiTopic` and the error's list name them all.
         let named = crate::serve::dts::union_members("ApiTopic");
         assert_eq!(named, ["'inbox'", "'instances'", "'forwards'", "'opens'", "'roots'", "'access'"]);
         let e = topics(json!({"topics":["ports"]})).unwrap_err();
@@ -2742,8 +2507,6 @@ mod tests {
         assert_eq!(topics(Value::Null).unwrap_err().code, "invalid");
     }
 
-    /// Records what `forwards.*` asked for; forward 1 exists (configured),
-    /// instance `web` exists.
     #[derive(Default)]
     struct FakeForwards {
         adds: std::cell::RefCell<Vec<AddRequest>>,
@@ -2824,7 +2587,6 @@ mod tests {
                     container_port: 5432,
                     machine: None,
                 },
-                // The machine's root and instance name, passed through as sent.
                 AddRequest {
                     dir: "/far/cfg".into(),
                     instance: Some("web".into()),
@@ -2836,7 +2598,6 @@ mod tests {
                 },
             ]
         );
-        // Refused before the registry sees them.
         for bad in [
             json!({"dir": "rel", "instance": "web", "spec": "3000"}),
             json!({"dir": "/cfg", "spec": "3000"}),
@@ -2858,7 +2619,6 @@ mod tests {
         assert_eq!(code(fwd("forwards.rm", json!({"id": 9}))), "not-found");
         assert_eq!(code(fwd("forwards.rm", json!({}))), "invalid");
 
-        // A daemon without a host side says so.
         assert_eq!(code(run(&path, "forwards.list", json!({}))), "internal");
     }
 
@@ -2901,7 +2661,6 @@ mod tests {
         let rows = listed["requests"].as_array().unwrap();
         assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ids);
         let first = &rows[0];
-        // What the call chose is escaped; the rest as is.
         assert_eq!(first["route"], "/repos/o/r/pulls\\n\\u{7}");
         assert_eq!(first["repo"], "o/r\\u{1b}[2J");
         assert_eq!((first["held"].as_bool(), first["waiting"].as_u64()), (Some(true), Some(2)), "the second call joined");
@@ -2932,11 +2691,9 @@ mod tests {
         access("access.decide", json!({"request": deny, "answer": "deny"})).unwrap();
         let kept = answers::load(&answers::path(&data)).unwrap();
         assert_eq!(answers::lookup(&kept, &held_ask("deny", "/").key).map(|a| a.answer), Some(answers::Kind::Deny));
-        // Answered already, or never raised.
         assert_eq!(code(access("access.decide", json!({"request": deny, "answer": "once"}))), "not-found");
         assert_eq!(code(access("access.decide", json!({"request": "R-0000000000AB", "answer": "once"}))), "not-found");
 
-        // A presence request lists its target, escaped, and takes no always.
         let mut tag = held_ask("git.push", "/repos/o/r/git/refs/tags/v1");
         tag.key.presence = Some(asks::PresenceAt { route: "DELETE /repos/o/r/git/refs/tags/v1".into(), target: "v1\u{1b}".into() });
         let id = registry.ask(&tag).unwrap().id().to_string();
@@ -2949,14 +2706,10 @@ mod tests {
         assert_eq!(access("access.pending", json!({})).unwrap()["requests"][0]["id"], id.as_str(), "still pending");
         access("access.decide", json!({"request": id, "answer": "instance"})).unwrap();
 
-        // A daemon brokering nothing says so.
         assert_eq!(code(run(&path, "access.pending", json!({}))), "internal");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// Every wire struct the npm package types matches its `index.d.ts`
-    /// interface (`serve::dts`). Option fields serialize as `null`, so one
-    /// value of each shows every key.
     #[test]
     fn npm_typings_match_the_wire_structs() {
         use crate::serve::dts::{assert_matches, assert_variant, union_members};
@@ -3037,8 +2790,6 @@ mod tests {
             assert_matches(iface, value);
         }
         assert_matches("MessageField", &v(&FieldView { label: "Head".into(), value: "36b1".into() }));
-        // Tagged unions: one interface per variant, its `type` (and a
-        // marker's `marker`) a literal the d.ts union is built from.
         let blocks = vec![BlockView::Markdown { text: "t".into() }];
         let variants: [(&str, Value); 6] = [
             ("FeedMessage", v(&FeedItemView::Message { seq: 1, at: 1, id: "m".into(), blocks, edited: false, withdrawn: false })),
@@ -3051,8 +2802,6 @@ mod tests {
         for (iface, value) in &variants {
             assert_variant(iface, value);
         }
-        // Forms: the block (open and submitted), each question type, the
-        // submission item.
         let mixed = form::tests::mixed();
         let open = FormRecord::open("f");
         let submitted = FormRecord {

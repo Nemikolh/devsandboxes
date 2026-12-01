@@ -6,21 +6,21 @@
 //! pids, `/proc/<pid>/comm` the names.
 //!
 //! Processes come and go during the scan: anything that fails to read is
-//! skipped, never an error. Bounded by `MAX_PIDS` and `proto::MAX_PORT_PROCS`.
+//! skipped, never an error. Bounded by `MAX_PIDS` (a huge process table can't
+//! turn one query into a long crawl) and `proto::MAX_PORT_PROCS`. Any local
+//! address counts, like `lsof -iTCP:<port>`.
 
 use std::fs;
 use std::path::Path;
 
 use crate::proto::MAX_PORT_PROCS;
 
-/// Processes scanned at most per lookup, so a container with a huge process
-/// table can't turn one query into a long crawl.
 const MAX_PIDS: usize = 4096;
 
-/// `st` of a listening socket in `/proc/net/tcp{,6}` (`TCP_LISTEN`).
+const TORN_DOWN_INODE: u64 = 0;
+
 const TCP_LISTEN: &str = "0A";
 
-/// The `(pid, comm)` listening on TCP `port`, in pid order, one per pid.
 pub fn lookup(port: u16) -> Vec<(u32, String)> {
     lookup_in(Path::new("/proc"), port)
 }
@@ -50,7 +50,6 @@ fn lookup_in(proc: &Path, port: u16) -> Vec<(u32, String)> {
         if !holds_any(&dir, &inodes) {
             continue;
         }
-        // The process may have exited since: no comm, nothing to show.
         if let Ok(comm) = fs::read_to_string(dir.join("comm")) {
             procs.push((pid, comm.trim_end_matches('\n').to_string()));
         }
@@ -58,17 +57,12 @@ fn lookup_in(proc: &Path, port: u16) -> Vec<(u32, String)> {
     procs
 }
 
-/// Whether one of `/proc/<pid>/fd`'s links is a socket in `inodes`.
 fn holds_any(pid_dir: &Path, inodes: &[u64]) -> bool {
     let Ok(fds) = fs::read_dir(pid_dir.join("fd")) else { return false };
     fds.filter_map(|fd| fs::read_link(fd.ok()?.path()).ok())
         .any(|target| target.to_str().and_then(socket_inode).is_some_and(|i| inodes.contains(&i)))
 }
 
-/// The socket inodes of LISTEN entries on local `port` in a `/proc/net/tcp`
-/// or `tcp6` table. Rows are `sl local rem st tx:rx tr:when retr uid timeout
-/// inode …`, `local` being `<hex addr>:<hex port>`; the header and anything
-/// malformed are skipped. Any local address counts (like `lsof -iTCP:<port>`).
 fn listen_inodes(table: &str, port: u16) -> Vec<u64> {
     table
         .lines()
@@ -77,14 +71,11 @@ fn listen_inodes(table: &str, port: u16) -> Vec<u64> {
             let (local, st, inode) = (fields.get(1)?, fields.get(3)?, fields.get(9)?);
             let (_, hex_port) = local.rsplit_once(':')?;
             let listening = *st == TCP_LISTEN && u16::from_str_radix(hex_port, 16).ok()? == port;
-            // Inode 0: a socket being torn down, owned by no fd.
-            listening.then(|| inode.parse().ok()).flatten().filter(|&i| i != 0)
+            listening.then(|| inode.parse().ok()).flatten().filter(|&i| i != TORN_DOWN_INODE)
         })
         .collect()
 }
 
-/// The inode in an fd link target `socket:[<inode>]`; `None` for anything
-/// else (files, pipes, `anon_inode:…`).
 fn socket_inode(target: &str) -> Option<u64> {
     target.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()
 }
@@ -107,14 +98,15 @@ mod tests {
 ";
 
     #[test]
-    fn listen_inodes_table() {
-        // 8080 = 0x1F90: the LISTEN row only; the established one (st 01) and
-        // the inode-0 row are not listeners we can attribute.
+    fn listen_inodes_keep_only_the_listen_row_of_the_port() {
         assert_eq!(listen_inodes(TCP, 8080), [4242]);
         assert_eq!(listen_inodes(TCP, 3000), [77]);
         assert_eq!(listen_inodes(TCP, 9), Vec::<u64>::new());
         assert_eq!(listen_inodes(TCP6, 8080), [9001]);
-        // Header only, empty, garbage: nothing, no panic.
+    }
+
+    #[test]
+    fn listen_inodes_of_header_only_empty_or_garbage_text_is_empty() {
         for text in ["", "  sl  local_address rem_address st\n", "0: zz:zz 0 0A\n", "0: 1:FFFFF 0 0A a b c d e 1\n"] {
             assert_eq!(listen_inodes(text, 8080), Vec::<u64>::new(), "{text:?}");
         }
@@ -128,8 +120,6 @@ mod tests {
         }
     }
 
-    /// Against this machine's real `/proc`: a listener this test process holds
-    /// is found under its own pid; a port nobody listens on finds nothing.
     #[cfg(target_os = "linux")]
     #[test]
     fn lookup_finds_this_process() {

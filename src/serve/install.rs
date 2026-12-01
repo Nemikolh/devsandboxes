@@ -11,7 +11,23 @@
 //! Also the manager-aware side of the lazy start ([`lazy_start`],
 //! docs/architecture/daemon/role.md, *Lazy start*): with a unit installed,
 //! clients start (and after a handoff, repoint and restart) it through the
-//! manager instead of spawning an unmanaged daemon.
+//! manager instead of spawning an unmanaged daemon. A handoff (this client is
+//! newer) always repoints the unit at this binary: the newest binary wins, dev
+//! builds included. A plain start leaves a working unit alone, so an older
+//! binary doesn't take it over, and only repoints one whose binary is gone (a
+//! Homebrew `Cellar` or npm path an upgrade removed). Failing that, the start
+//! is a detached one and the client's poll connects to whichever daemon comes
+//! up.
+//!
+//! The unit restarts on failure only: a version handoff exits 0, and the
+//! manager must not respawn the now stale binary against the newer daemon.
+//! Install uses `restart`, not `enable --now`: a managed daemon still draining
+//! after the shutdown counts as active, and `start` would no-op. The unit
+//! carries `PATH` (services start with a minimal one, so the runtime CLIs
+//! wouldn't resolve) and the XDG data/state dirs (the same `state.toml`,
+//! `inbox.json` and `serve.log` as the shell's clients), never
+//! `SSH_AUTH_SOCK`: it rotates, and clients report theirs through
+//! `bridges.ensure`.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -25,19 +41,9 @@ use super::client::{self, StartReason};
 use super::endpoint;
 use super::proto::Version;
 
-/// The systemd user unit's file name.
 pub const SYSTEMD_UNIT: &str = "devsandbox.service";
-/// The LaunchAgent's label; its plist is `<label>.plist`. The repo had no
-/// reverse-DNS id to reuse.
 pub const LAUNCHD_LABEL: &str = "dev.devsandbox.serve";
 
-/// Environment the unit carries, captured at install time when set and
-/// non-empty. systemd and launchd start services with a minimal `PATH`, so
-/// without it the runtime CLIs (docker, podman, OrbStack's) wouldn't
-/// resolve. The XDG data/state dirs keep the managed daemon on the same
-/// `state.toml`, `inbox.json` and `serve.log` as the shell's clients.
-/// Not `SSH_AUTH_SOCK`: it rotates, and clients report theirs through
-/// `bridges.ensure`.
 const CAPTURED_ENV: &[&str] = &[
     "PATH",
     crate::runtime::RUNTIME_ENV,
@@ -48,13 +54,9 @@ const CAPTURED_ENV: &[&str] = &[
     "XDG_STATE_HOME",
 ];
 
-/// How long install waits for a running daemon to stop after `shutdown`.
 const STOP_WAIT: Duration = Duration::from_secs(10);
-/// How long install waits for the manager's daemon to answer.
 const START_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
-/// `launchctl bootstrap` right after a `bootout` can fail while launchd
-/// still tears the old job down; it's retried this many times.
 const BOOTSTRAP_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,8 +84,6 @@ impl Manager {
     }
 }
 
-/// Where the unit file goes: `$XDG_CONFIG_HOME/systemd/user` (absolute values
-/// only) else `~/.config/systemd/user`; `~/Library/LaunchAgents`.
 pub fn unit_dir_from(manager: Manager, config_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     let home = home.map(PathBuf::from).filter(|h| h.is_absolute());
     match manager {
@@ -95,8 +95,6 @@ pub fn unit_dir_from(manager: Manager, config_home: Option<&OsStr>, home: Option
     }
 }
 
-/// What the unit runs: `exe serve --keep-alive --socket-dir <socket_dir>`,
-/// with `env`, output appended to `log`. UTF-8 only: unit files are text.
 #[derive(Debug, Clone)]
 pub struct Spec {
     pub exe: String,
@@ -106,8 +104,6 @@ pub struct Spec {
 }
 
 impl Spec {
-    /// The real values: this binary (canonicalized), the socket dir and log
-    /// this environment resolves, the [`CAPTURED_ENV`] set.
     pub fn current() -> Result<Self> {
         let exe = std::env::current_exe()
             .and_then(|p| p.canonicalize())
@@ -129,7 +125,6 @@ fn utf8(path: PathBuf, what: &str) -> Result<String> {
     path.into_string().map_err(|p| anyhow::anyhow!("{what} is not UTF-8: {}", p.to_string_lossy()))
 }
 
-/// [`CAPTURED_ENV`] through `get`, in that order, skipping unset and empty.
 pub fn capture(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     CAPTURED_ENV
         .iter()
@@ -137,9 +132,6 @@ pub fn capture(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The systemd user unit. `Restart=on-failure`, not `always`: a version
-/// handoff exits 0, and the manager must not respawn the (now stale) binary
-/// in a loop against the newer daemon.
 pub fn render_systemd(spec: &Spec) -> String {
     let exec: Vec<String> = spec.argv().iter().enumerate().map(|(i, w)| systemd_word(w, i > 0)).collect();
     let mut out = String::from(
@@ -168,7 +160,6 @@ pub fn render_systemd(spec: &Spec) -> String {
     out
 }
 
-/// Inside `"…"` in a unit file: C-style escapes, `%` specifiers doubled.
 fn systemd_quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -183,10 +174,6 @@ fn systemd_quoted(s: &str) -> String {
     out
 }
 
-/// One `ExecStart=` word: `%` doubled (specifiers), and in an argument `$`
-/// too (variable expansion; systemd takes the executable path's `$`
-/// literally), quoted when it holds anything but plain path characters.
-/// systemd refuses an executable path with `"`, `\` or `'` however escaped.
 fn systemd_word(w: &str, arg: bool) -> String {
     let plain = !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:=,@%$".contains(c));
     let dollar = if arg { "$$" } else { "$" };
@@ -197,9 +184,6 @@ fn systemd_word(w: &str, arg: bool) -> String {
     }
 }
 
-/// The LaunchAgent plist. `KeepAlive {SuccessfulExit false}` restarts it on
-/// a crash but not after a handoff's clean exit, like systemd's
-/// `Restart=on-failure`.
 pub fn render_launchd(spec: &Spec) -> String {
     let s = |v: &str| format!("<string>{}</string>", xml(v));
     let mut out = String::from(
@@ -230,9 +214,6 @@ pub fn render_launchd(spec: &Spec) -> String {
     out
 }
 
-/// The binary an existing unit runs: the first `ExecStart=` word (systemd,
-/// undoing [`systemd_word`]) or the first `ProgramArguments` string (launchd,
-/// undoing [`xml`]). `None` when the text has none.
 pub fn unit_exe(manager: Manager, text: &str) -> Option<String> {
     match manager {
         Manager::Systemd => text.lines().find_map(|l| l.trim_start().strip_prefix("ExecStart=")).and_then(systemd_first_word),
@@ -245,8 +226,6 @@ pub fn unit_exe(manager: Manager, text: &str) -> Option<String> {
     }
 }
 
-/// The first word of an `ExecStart=` value: quoted (C escapes) or bare, with
-/// `%%` collapsed (an executable path's `$` is literal).
 fn systemd_first_word(value: &str) -> Option<String> {
     let value = value.trim_start();
     let (quoted, mut chars) = match value.strip_prefix('"') {
@@ -272,7 +251,6 @@ fn systemd_first_word(value: &str) -> Option<String> {
             c => out.push(c),
         }
     }
-    // An unterminated quote isn't a word.
     (!quoted && !out.is_empty()).then_some(out)
 }
 
@@ -295,33 +273,25 @@ fn xml(s: &str) -> String {
     out
 }
 
-/// Runs a manager command (`systemctl`, `launchctl`) to completion.
 pub type Runner<'a> = &'a dyn Fn(&str, &[&str]) -> Result<Output>;
 
-/// Everything [`install`] / [`uninstall`] touch besides the socket.
 pub struct Setup<'a> {
     pub manager: Manager,
-    /// The unit file's dir (see [`unit_dir_from`]).
     pub unit_dir: PathBuf,
-    /// For launchd's `gui/<uid>` domain.
     pub uid: u32,
-    /// The hello's version when probing the daemon.
     pub version: Version,
     pub run: Runner<'a>,
     pub stop_wait: Duration,
     pub start_wait: Duration,
-    /// Between `launchctl bootstrap` attempts.
     pub retry_gap: Duration,
 }
 
 impl<'a> Setup<'a> {
-    /// The real values for this user and platform.
     pub fn current(run: Runner<'a>) -> Result<Self> {
         let manager = Manager::current()?;
         let var = std::env::var_os;
         let unit_dir = unit_dir_from(manager, var("XDG_CONFIG_HOME").as_deref(), var("HOME").as_deref())
             .context("cannot determine where the unit file goes ($HOME is unset or relative)")?;
-        // SAFETY: getuid has no preconditions and cannot fail.
         let uid = unsafe { libc::getuid() };
         Ok(Self {
             manager,
@@ -343,7 +313,6 @@ impl<'a> Setup<'a> {
         format!("gui/{}/{LAUNCHD_LABEL}", self.uid)
     }
 
-    /// Run `program args`; a non-zero exit is an error with its stderr.
     fn check(&self, program: &str, args: &[&str]) -> Result<()> {
         let out = (self.run)(program, args)?;
         if !out.status.success() {
@@ -354,14 +323,12 @@ impl<'a> Setup<'a> {
     }
 }
 
-/// `devsandbox serve install` with the real environment.
 pub fn install_cli() -> Result<()> {
     let setup = Setup::current(&run_command)?;
     println!("{}", install(&setup, &Spec::current()?)?);
     Ok(())
 }
 
-/// `devsandbox serve uninstall` with the real environment.
 pub fn uninstall_cli() -> Result<()> {
     let setup = Setup::current(&run_command)?;
     println!("{}", uninstall(&setup)?);
@@ -376,10 +343,6 @@ fn run_command(program: &str, args: &[&str]) -> Result<Output> {
         .with_context(|| format!("cannot run `{program}`"))
 }
 
-/// Write the unit, stop a daemon already answering (`shutdown`, so the
-/// manager's own can bind), then have the manager (re)start it and check it
-/// answers. Idempotent: running it again rewrites the unit and restarts.
-/// Returns the line to print.
 pub fn install(s: &Setup, spec: &Spec) -> Result<String> {
     let unit = write_unit(s, spec)?;
     let dir = Path::new(&spec.socket_dir);
@@ -399,12 +362,9 @@ pub fn install(s: &Setup, spec: &Spec) -> Result<String> {
     Ok(format!("installed {}; devsandbox serve is running (keep-alive) on {}", unit.display(), socket.display()))
 }
 
-/// Write the unit file for `spec` (creating its dir and the `serve.log`
-/// dir), as `serve install` and a handoff's rewrite do. Returns its path.
 fn write_unit(s: &Setup, spec: &Spec) -> Result<PathBuf> {
     let unit = s.unit_path();
     std::fs::create_dir_all(&s.unit_dir).with_context(|| format!("cannot create {}", s.unit_dir.display()))?;
-    // The manager appends to serve.log; its dir must exist.
     if let Some(parent) = Path::new(&spec.log).parent() {
         endpoint::ensure_private_dir(parent)?;
     }
@@ -416,22 +376,17 @@ fn write_unit(s: &Setup, spec: &Spec) -> Result<PathBuf> {
     Ok(unit)
 }
 
-/// Have the manager load the unit and (re)start its daemon.
 fn start(s: &Setup, unit: &Path) -> Result<()> {
     match s.manager {
         Manager::Systemd => {
             s.check("systemctl", &["--user", "daemon-reload"])?;
             s.check("systemctl", &["--user", "enable", SYSTEMD_UNIT])?;
-            // `restart`, not `enable --now`: a managed daemon still draining
-            // after the shutdown counts as active, and `start` would no-op.
             s.check("systemctl", &["--user", "restart", SYSTEMD_UNIT])
         }
         Manager::Launchd => bootstrap(s, unit),
     }
 }
 
-/// `launchctl bootout` (not loaded is fine), then `bootstrap`, retried: the
-/// way to (re)load a plist that changed, and to restart its job.
 fn bootstrap(s: &Setup, unit: &Path) -> Result<()> {
     let target = s.launchd_target();
     let _ = (s.run)("launchctl", &["bootout", &target]);
@@ -450,28 +405,18 @@ fn bootstrap(s: &Setup, unit: &Path) -> Result<()> {
     }
 }
 
-/// How a client's start goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Via {
-    /// Through the service manager, which runs the installed unit.
     Manager,
-    /// [`client::spawn_detached`]: an unmanaged daemon.
     Detached,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
-    /// Rewrite the unit from this binary and the current env first.
     pub rewrite: bool,
     pub via: Via,
 }
 
-/// A client's start, given whether a unit is installed and whether the binary
-/// it runs still exists. A handoff (this client is newer) always repoints the
-/// unit at this binary: the newest binary wins, dev builds included. A plain
-/// start leaves a working unit alone, so an older binary doesn't take it
-/// over, and only repoints one whose binary is gone (a Homebrew `Cellar` or
-/// npm path an upgrade removed).
 pub fn plan(unit_installed: bool, unit_exe_exists: bool, reason: StartReason) -> Plan {
     if !unit_installed {
         return Plan { rewrite: false, via: Via::Detached };
@@ -483,8 +428,6 @@ pub fn plan(unit_installed: bool, unit_exe_exists: bool, reason: StartReason) ->
     Plan { rewrite, via: Via::Manager }
 }
 
-/// The default spawner of [`client::connect`]: [`managed_start`] with the
-/// real environment. No supported manager or no `HOME` means no unit.
 pub(crate) fn lazy_start(dir: &Path, reason: StartReason) -> Result<()> {
     let detached = || client::spawn_detached(dir);
     let Ok(s) = Setup::current(&run_command) else { return detached() };
@@ -492,10 +435,6 @@ pub(crate) fn lazy_start(dir: &Path, reason: StartReason) -> Result<()> {
     managed_start(&s, reason, &spec, &detached, &client::log_line)
 }
 
-/// Start a daemon as [`plan`] says. With a unit installed: rewrite it from
-/// `spec` if planned, then have the manager start it ([`manager_start`]).
-/// Any failure there is one `log` line and a `detached` start instead; the
-/// client's poll then connects to whichever daemon comes up.
 fn managed_start(
     s: &Setup,
     reason: StartReason,
@@ -505,7 +444,6 @@ fn managed_start(
 ) -> Result<()> {
     let unit = s.unit_path();
     let installed = unit.is_file();
-    // Unreadable or unparsable counts as gone: rewriting it is the fix.
     let exe_exists = installed
         && std::fs::read_to_string(&unit)
             .ok()
@@ -536,12 +474,6 @@ fn managed_start(
     }
 }
 
-/// The manager calls for a client's start. A handoff restarts (the old
-/// daemon may still be draining, which counts as running; the new one waits
-/// for its lock). A plain start starts, reloading first if the unit was
-/// rewritten. launchd: a changed plist or a handoff is bootout + bootstrap;
-/// otherwise `kickstart` (starts the loaded job if it isn't running), and
-/// bootstrap if that fails (the job isn't loaded).
 fn manager_start(s: &Setup, unit: &Path, reason: StartReason, rewrote: bool) -> Result<()> {
     match s.manager {
         Manager::Systemd => {
@@ -563,8 +495,6 @@ fn manager_start(s: &Setup, unit: &Path, reason: StartReason, rewrote: bool) -> 
     }
 }
 
-/// Send `shutdown` to the daemon answering in `dir`, if one does, and wait
-/// up to `wait` until nothing answers.
 fn stop_running(dir: &Path, version: &Version, wait: Duration) -> Result<()> {
     if let Some(mut conn) = client::connect_running(dir, "cli", version, wait)? {
         let r = conn.call("shutdown", json!({}))?;
@@ -586,7 +516,6 @@ fn stop_running(dir: &Path, version: &Version, wait: Duration) -> Result<()> {
     Ok(())
 }
 
-/// A daemon answers a hello in `dir` within `wait`.
 fn wait_answering(dir: &Path, version: &Version, wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
     loop {
@@ -601,8 +530,6 @@ fn wait_answering(dir: &Path, version: &Version, wait: Duration) -> bool {
     }
 }
 
-/// Stop the managed daemon and remove the unit. A daemon a client started
-/// on demand isn't the manager's and is left alone. Returns the line to print.
 pub fn uninstall(s: &Setup) -> Result<String> {
     let unit = s.unit_path();
     if !unit.exists() {
@@ -615,13 +542,11 @@ pub fn uninstall(s: &Setup) -> Result<String> {
     };
     match s.manager {
         Manager::Systemd => {
-            // A failure (no user manager, unit not loaded) still removes the file.
             warn("systemctl", &["--user", "disable", "--now", SYSTEMD_UNIT]);
             std::fs::remove_file(&unit).with_context(|| format!("cannot remove {}", unit.display()))?;
             warn("systemctl", &["--user", "daemon-reload"]);
         }
         Manager::Launchd => {
-            // Not loaded is fine.
             let _ = (s.run)("launchctl", &["bootout", &s.launchd_target()]);
             std::fs::remove_file(&unit).with_context(|| format!("cannot remove {}", unit.display()))?;
         }
@@ -684,8 +609,8 @@ WantedBy=default.target
     #[test]
     fn systemd_exec_words_escape_specifiers_and_expansion() {
         assert_eq!(systemd_word("/usr/bin/devsandbox", false), "/usr/bin/devsandbox");
-        assert_eq!(systemd_word("/a/100%/$HOME", true), "/a/100%%/$$HOME");
-        assert_eq!(systemd_word("/a/100%/$HOME", false), "/a/100%%/$HOME");
+        assert_eq!(systemd_word("/a/100%/$HOME", true), "/a/100%%/$$HOME", "an argument's `$` expands");
+        assert_eq!(systemd_word("/a/100%/$HOME", false), "/a/100%%/$HOME", "the executable path's `$` is literal");
         assert_eq!(systemd_word(r#"/a b/"q"\$x%"#, true), r#""/a b/\"q\"\\$$x%%""#);
         assert_eq!(systemd_word("/a b/$x", false), r#""/a b/$x""#);
         assert_eq!(systemd_word("", true), r#""""#);
@@ -693,9 +618,6 @@ WantedBy=default.target
         assert!(render_systemd(&log).contains("StandardOutput=append:/st/100%%/serve.log\n"));
     }
 
-    /// systemd's own parser accepts the unit with every escape in play. The
-    /// binary must exist (`verify` checks `ExecStart`), so a mis-escaped path
-    /// names a missing file and fails.
     #[cfg(target_os = "linux")]
     #[test_utils::host_test]
     fn systemd_analyze_verifies_the_rendered_unit() -> Result<(), String> {
@@ -719,11 +641,20 @@ WantedBy=default.target
             r => r.unwrap(),
         };
         let stderr = String::from_utf8_lossy(&out.stderr);
-        // Unknown or malformed keys are only warnings, so any line naming the
-        // unit fails too.
         assert!(out.status.success() && !stderr.contains(SYSTEMD_UNIT), "{stderr}");
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn units_restart_only_after_a_failure_as_a_handoff_exits_cleanly() {
+        let systemd = render_systemd(&spec());
+        assert!(systemd.contains("Restart=on-failure"), "{systemd}");
+        assert!(!systemd.contains("Restart=always"), "{systemd}");
+        let launchd = render_launchd(&spec());
+        let keep_alive = launchd.split("<key>KeepAlive</key>").nth(1).expect("a KeepAlive key");
+        assert!(keep_alive.trim_start().starts_with("<dict>"), "{launchd}");
+        assert!(keep_alive.contains("<key>SuccessfulExit</key>\n\t\t<false/>"), "{launchd}");
     }
 
     #[test]
@@ -802,8 +733,6 @@ WantedBy=default.target
         Output { status: ExitStatus::from_raw(code << 8), stdout: vec![], stderr: stderr.as_bytes().to_vec() }
     }
 
-    /// A fake service manager: records every call; `respond` decides the
-    /// outcome (and may start a daemon, as the real manager would).
     struct Fake {
         calls: Mutex<Vec<String>>,
         respond: Box<dyn Fn(&str, usize) -> Output + Send + Sync>,
@@ -856,7 +785,6 @@ WantedBy=default.target
 
     type Daemon = Mutex<Option<std::thread::JoinHandle<Result<Exit>>>>;
 
-    /// Stop the daemon in `dir` the way install does, and join it.
     fn stop(dir: &Path, daemon: &Daemon) -> Exit {
         stop_running(dir, &Version { semver: "0.6.0".into(), build: 1 }, Duration::from_secs(10)).unwrap();
         daemon.lock().unwrap().take().expect("no daemon started").join().unwrap().unwrap()
@@ -899,7 +827,6 @@ WantedBy=default.target
         );
         assert!(line.starts_with(&format!("installed {}; devsandbox serve is running", unit.display())), "{line}");
 
-        // Again: rewrites the unit and restarts, stopping the managed daemon first.
         let first = managed.lock().unwrap().take().unwrap();
         install(&s, &spec).unwrap();
         assert_eq!(first.join().unwrap().unwrap(), Exit::Shutdown);
@@ -962,7 +889,6 @@ WantedBy=default.target
         assert!(units.join("devsandbox.service").exists());
         assert_eq!(fake.calls(), ["systemctl --user daemon-reload"]);
 
-        // The manager says yes, but no daemon shows up.
         let fake = Fake::new(|_, _| output(0, ""));
         let run = |p: &str, a: &[&str]| fake.run(p, a);
         let s = Setup { start_wait: Duration::from_millis(200), ..setup(Manager::Systemd, &units, &run) };
@@ -978,7 +904,6 @@ WantedBy=default.target
         let fake = Fake::new(|_, _| output(0, ""));
         let run = |p: &str, a: &[&str]| fake.run(p, a);
 
-        // Nothing installed: one line, no manager calls.
         let s = setup(Manager::Systemd, &root.join("systemd/user"), &run);
         assert!(uninstall(&s).unwrap().starts_with("devsandbox serve is not installed"));
         assert!(fake.calls().is_empty());
@@ -1044,8 +969,6 @@ WantedBy=default.target
         assert_eq!(unit_exe(Manager::Launchd, "<key>ProgramArguments</key><array></array>"), None);
     }
 
-    /// [`managed_start`] with `spec` as this binary's: how many detached
-    /// starts it made, and its log lines.
     fn managed(s: &Setup, reason: StartReason, spec: &Spec) -> (usize, Vec<String>) {
         let detached = AtomicUsize::new(0);
         let logs = Mutex::new(Vec::new());
@@ -1057,7 +980,6 @@ WantedBy=default.target
         (detached.into_inner(), logs.into_inner().unwrap())
     }
 
-    /// A unit spec whose binary exists (this test binary), and one whose is gone.
     fn alive_and_gone(new: &Spec, root: &Path) -> (Spec, Spec) {
         let alive = std::env::current_exe().unwrap().to_str().unwrap().to_string();
         let gone = root.join("gone/devsandbox").to_str().unwrap().to_string();
@@ -1076,18 +998,15 @@ WantedBy=default.target
         let (old, gone) = alive_and_gone(&new, &root);
         let unit = || std::fs::read_to_string(s.unit_path()).unwrap();
 
-        // No unit: detached; nothing written, no manager call.
         assert_eq!(managed(&s, Handoff, &new), (1, vec![]));
         assert_eq!(managed(&s, NothingAnswering, &new), (1, vec![]));
         assert!(fake.calls().is_empty() && !s.unit_path().exists());
 
-        // A plain start with the unit's binary present leaves the unit alone.
         write_unit(&s, &old).unwrap();
         assert_eq!(managed(&s, NothingAnswering, &new), (0, vec![]));
         assert_eq!(unit(), render_systemd(&old));
         assert_eq!(fake.calls(), ["systemctl --user start devsandbox.service"]);
 
-        // A handoff repoints it at this binary and restarts it.
         let (detached, logs) = managed(&s, Handoff, &new);
         assert_eq!(detached, 0);
         assert_eq!(unit(), render_systemd(&new));
@@ -1095,7 +1014,6 @@ WantedBy=default.target
         assert!(logs[0].contains("at /usr/bin/devsandbox (newer binary)"), "{logs:?}");
         assert_eq!(fake.calls()[1..], ["systemctl --user daemon-reload", "systemctl --user restart devsandbox.service"]);
 
-        // The unit's binary is gone: a plain start repoints it first.
         write_unit(&s, &gone).unwrap();
         let (detached, logs) = managed(&s, NothingAnswering, &new);
         assert_eq!(detached, 0);
@@ -1129,24 +1047,20 @@ WantedBy=default.target
         let bootout = "launchctl bootout gui/501/dev.devsandbox.serve".to_string();
         let bootstrap = format!("launchctl bootstrap gui/501 {}", s.unit_path().display());
 
-        // Loaded and present: kickstart, the plist untouched.
         write_unit(&s, &old).unwrap();
         assert_eq!(managed(&s, NothingAnswering, &new), (0, vec![]));
         assert_eq!(plist(), render_launchd(&old));
         assert_eq!(fake.calls(), [kickstart.clone()]);
 
-        // Not loaded: kickstart fails, so bootstrap it.
         loaded.store(false, Ordering::SeqCst);
         assert_eq!(managed(&s, NothingAnswering, &new), (0, vec![]));
         assert_eq!(fake.calls()[1..], [kickstart, bootout.clone(), bootstrap.clone()]);
 
-        // A handoff rewrites and reloads.
         let (detached, logs) = managed(&s, Handoff, &new);
         assert_eq!((detached, logs.len()), (0, 1));
         assert_eq!(plist(), render_launchd(&new));
         assert_eq!(fake.calls()[4..], [bootout.clone(), bootstrap.clone()]);
 
-        // A stale binary path: rewrite and reload, no kickstart.
         write_unit(&s, &gone).unwrap();
         let (detached, logs) = managed(&s, NothingAnswering, &new);
         assert_eq!((detached, logs.len()), (0, 1));
@@ -1163,7 +1077,6 @@ WantedBy=default.target
         let new = spec_at(&root.join("sock"), &root);
         let (old, _) = alive_and_gone(&new, &root);
 
-        // The manager refuses: the unit is still rewritten, the start detached.
         let fake = Fake::new(|call, _| match call {
             "systemctl --user restart devsandbox.service" => output(1, "Failed to connect to bus: No medium found"),
             _ => output(0, ""),
@@ -1175,7 +1088,6 @@ WantedBy=default.target
         assert_eq!((detached, logs.len()), (1, 2));
         assert!(logs[1].contains("unmanaged") && logs[1].contains("No medium found"), "{logs:?}");
 
-        // No `systemctl` at all.
         let missing = |p: &str, _: &[&str]| -> Result<Output> { bail!("cannot run `{p}`") };
         let s = setup(Manager::Systemd, &units, &missing);
         write_unit(&s, &old).unwrap();
@@ -1183,7 +1095,6 @@ WantedBy=default.target
         assert_eq!((detached, logs.len()), (1, 1));
         assert!(logs[0].contains("cannot run `systemctl`"), "{logs:?}");
 
-        // This binary's spec can't be built: the unit is left as it was.
         let fake = Fake::new(|_, _| output(0, ""));
         let run = |p: &str, a: &[&str]| fake.run(p, a);
         let s = setup(Manager::Systemd, &units, &run);

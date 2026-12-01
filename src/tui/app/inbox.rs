@@ -1,32 +1,11 @@
-//! Inbox tab: this dashboard's view of the shared store (`crate::inbox`,
-//! `inbox.json`). The content comes from the store — loaded at startup,
-//! reloaded whenever the file changes, since any dashboard or CLI may write
-//! it — and everything here is view state: the current view, the selection,
-//! the focused zone, all unit-testable without touching the file.
-//!
-//! Mutations (`d`, `D`, mark-read, and the pane's actions, replies, done and
-//! reopen) are only *requested* here, as [`crate::inbox::Op`]s the event loop
-//! applies through `inbox::ops::apply` before reloading; the local copy is
-//! updated at once so the next frame already shows the result, except for
-//! ops that enqueue an event: their ids and times are minted under the store
-//! lock, and the reload in the same loop pass shows them. Opening a link is
-//! requested the same way (`pending_open`).
-//!
-//! The list is one row per thread, newest change first, filtered by a
-//! [`View`] (docs/architecture/dashboard/inbox-tab.md, *List and views* and *Thread pane*). The
-//! thread pane beside it always shows the selected thread: a pinned header
-//! ([`pane_header`]), the thread's open forms pinned under it (`forms.rs`),
-//! then its feed, newest first ([`pane_feed`]). Keys go to one of four
-//! [`InboxFocus`] zones; all but the list shadow the dashboard keys.
-//!
-//! Read semantics: a thread is read when it becomes the selected one (it's on
-//! screen in the pane), and again whenever it changes while selected. Reading
-//! a notify record drops it from Needs you, so the selected thread stays
-//! listed until the cursor leaves it ([`InboxView::shown`]); otherwise the
-//! next row would slide under the cursor, get read, and so on down the list.
-//! Notify records are also read when the user leaves the Inbox after it
-//! showed them: a notify record has no state to resolve it, so without that
-//! every unkeyed `notify` would sit in Needs you until selected one by one.
+//! Inbox tab (docs/architecture/dashboard/inbox-tab.md): this dashboard's
+//! view of the shared store (`crate::inbox`, `inbox.json`). The content
+//! comes from the store, reloaded whenever the file changes since any
+//! dashboard or CLI may write it; everything here is view state (the view,
+//! the selection, the focused zone), unit-testable without the file.
+//! Mutations are only requested, as [`crate::inbox::Op`]s the event loop
+//! applies; the local copy shows them at once, except an op that enqueues
+//! an event, whose ids and times only the store lock mints.
 
 use std::cell::Cell;
 use std::cmp::Reverse;
@@ -43,11 +22,7 @@ use super::view::{divider_pct, point_in};
 use super::{App, Modal, Tab};
 use crate::tui::ui;
 
-/// Which threads the list shows, stepped with `←`/`→`. The membership rule
-/// ([`View::shows`]) lives in `crate::inbox::view`, shared with the daemon
-/// API; this adds the dashboard's display bits.
 pub use crate::inbox::View;
-/// A card's age and the pane's stamp (shared with `devsandbox inbox`).
 pub use crate::inbox::clock::{short_age, stamp};
 
 impl View {
@@ -60,83 +35,42 @@ impl View {
         }
     }
 
-    /// The view `step` places over (negative: left), clamped at the ends:
-    /// the views read as a strip, and wrapping would jump from All back to
-    /// Needs you on a held arrow key.
     fn step(self, step: isize) -> View {
         let i = View::ALL.iter().position(|v| *v == self).unwrap_or(0) as isize;
         View::ALL[(i + step).clamp(0, View::ALL.len() as isize - 1) as usize]
     }
 
-    /// Whether this view lists unread notify records, i.e. leaving the Inbox
-    /// from it means the user has seen them.
     fn shows_notify(self) -> bool {
         matches!(self, View::NeedsYou | View::All)
     }
 }
 
-/// Where Inbox keys go. The list is the dashboard's own zone (its keys are
-/// the normal Inbox arms); the thread and the input shadow the dashboard, so
-/// `1`-`9` and the letter keys mean the thread's actions and text there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InboxFocus {
     #[default]
     List,
     Thread,
-    /// The thread's pinned open forms (`forms.rs`); always paired with
-    /// [`InboxView::form`].
     Form,
-    /// The reply input at the bottom of the thread pane; always paired with
-    /// [`InboxView::reply`].
     Input,
 }
 
-/// The list's default share of the Inbox width, in percent.
 const DEFAULT_SPLIT_PCT: u16 = 40;
 
-/// The loaded Inbox plus this dashboard's view state, which is never
-/// persisted: it keys off thread ids, which outlive a reload.
 pub struct InboxView {
     content: Inbox,
     pub view: View,
     pub focus: InboxFocus,
-    /// The list's share of the width, in percent (the thread pane gets the
-    /// rest). Not saved.
     pub split_pct: u16,
-    /// True while the list/thread divider is being dragged with the mouse.
-    /// Separate from the config modal's drag flag so a drag in flight on one
-    /// can't carry over to the other when the modal opens or closes.
     pub(super) dragging: bool,
-    /// Id of the thread the pane shows, i.e. the selected one, as of the last
-    /// [`App::sync_inbox_selection`]. The pane's scroll and reply box belong
-    /// to it, and it stays listed while shown even once it leaves the view
-    /// (see the module doc). `None` off the Inbox tab.
     shown: Option<u64>,
-    /// First pane row shown.
     pub scroll: u16,
-    /// Largest useful `scroll`, written by the renderer, which alone knows the
-    /// pane's size and how its lines wrap. A `Cell` because drawing borrows
-    /// the app immutably; it only bounds the scroll keys, so a stale value
-    /// costs at most a frame of overscroll.
     pane_max: Cell<u16>,
-    /// First list card shown, written by the renderer (which alone knows the
-    /// list's height) and read back next frame, so the list only scrolls when
-    /// the selection would leave it instead of re-centering on every move.
     list_offset: Cell<usize>,
-    /// The reply input's line, while the input has focus.
     pub reply: Option<ReplyBox>,
-    /// The form cursor, while the form zone has focus.
     pub form: Option<FormEdit>,
-    /// First row of the pinned forms box shown, and its largest useful
-    /// value: renderer hooks like [`Self::pane_max`].
     forms_scroll: Cell<usize>,
     forms_max: Cell<usize>,
-    /// The form cursor moved: the next frame scrolls the forms box to it
-    /// (`forms::forms_offset`); the wheel clears it.
     pub(super) forms_follow: Cell<bool>,
-    /// `m`: show every thread's text as its markdown source instead of
-    /// rendered. For this session only: it's for the odd message the
-    /// renderer gets wrong, not a preference.
     pub raw: bool,
 }
 
@@ -162,11 +96,7 @@ impl Default for InboxView {
     }
 }
 
-/// The reply input at the bottom of the thread pane: a wrapping
-/// [`TextArea`] (the `:` prompt's editing over text that may hold newlines)
-/// that grows with what's typed.
 pub struct ReplyBox {
-    /// Id of the thread being replied to.
     pub thread: u64,
     pub line: TextArea,
 }
@@ -176,25 +106,18 @@ impl InboxView {
         &self.content.threads
     }
 
-    /// The tab-title badge: threads waiting on the user.
     pub fn needs_you(&self) -> usize {
         self.content.needs_you()
     }
 
-    /// The Instances-row badge for owner id `owner`.
     pub fn needs_you_for(&self, owner: &str) -> usize {
         self.content.needs_you_for(owner)
     }
 
-    /// Threads in `view`, for the view header.
     pub fn count(&self, view: View) -> usize {
         self.threads().iter().filter(|t| view.shows(t)).count()
     }
 
-    /// The visible rows: indices into [`Self::threads`] in the current view
-    /// (plus the shown thread, see [`Self::shown`]), last change first. The
-    /// sort is stable, so ties keep the store's order (newest arrival first).
-    /// Cheap, recomputed on demand.
     pub fn rows(&self) -> Vec<usize> {
         let threads = self.threads();
         let listed = |t: &Thread| self.view.shows(t) || Some(t.id) == self.shown;
@@ -203,20 +126,16 @@ impl InboxView {
         rows
     }
 
-    /// Renderer hook: the pane's largest scroll offset at its current size.
     pub fn set_pane_max(&self, max: u16) {
         self.pane_max.set(max);
     }
 
-    /// Scroll the pane by `delta` rows within the rendered bound; the new
-    /// scroll.
     pub(super) fn scroll_pane(&mut self, delta: i16) -> u16 {
         let max = self.pane_max.get();
         self.scroll = (self.scroll.min(max) as i32 + delta as i32).clamp(0, max as i32) as u16;
         self.scroll
     }
 
-    /// Renderer hook: the list's first visible card, as of the last frame.
     pub fn list_offset(&self) -> usize {
         self.list_offset.get()
     }
@@ -225,17 +144,14 @@ impl InboxView {
         self.list_offset.set(offset);
     }
 
-    /// Renderer hook: the forms box's first row as last drawn.
     pub fn forms_scroll(&self) -> usize {
         self.forms_scroll.get()
     }
 
-    /// Renderer hook: whether to scroll the forms box to the cursor, once.
     pub fn take_forms_follow(&self) -> bool {
         self.forms_follow.replace(false)
     }
 
-    /// Renderer hook: the forms box's scroll and its bound, as drawn.
     pub fn set_forms_scroll(&self, scroll: usize, max: usize) {
         self.forms_scroll.set(scroll);
         self.forms_max.set(max);
@@ -247,8 +163,6 @@ impl InboxView {
     }
 }
 
-/// A thread's one-line title: a dispatcher thread's `title`, or a notify
-/// thread's newest message, first line only.
 pub fn title_of(t: &Thread) -> String {
     match t.kind {
         Kind::Thread => t.title.clone(),
@@ -256,23 +170,14 @@ pub fn title_of(t: &Thread) -> String {
     }
 }
 
-/// The resolved `child` of a thread, for the pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChildInfo {
     pub key: String,
-    /// Instance name, `None` when the key resolves to none of the owner's
-    /// children (removed, renamed away from `<sandbox>-<key>`, or ambiguous).
     pub name: Option<String>,
-    /// The container's run state from the latest snapshot.
     pub status: Option<String>,
-    /// The container exists in the snapshot but isn't up (exited or gone),
-    /// so the header says `(stopped)`; false while its state is unknown or
-    /// a phase is set (`status` names it).
     pub stopped: bool,
 }
 
-/// How a pane segment is drawn; the renderer maps these to styles, so the
-/// content stays plain data (the source text) that tests can read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Plain,
@@ -281,27 +186,18 @@ pub enum Tone {
     Link,
     State(State),
     Level(Level),
-    /// Inline markdown (code, emphasis, links as text) on a plain base:
-    /// statuses and timeline rows.
     Text,
-    /// Inline markdown on a bold base: the title.
     Title,
-    /// A whole markdown document (the message, a notify body), rendered as
-    /// blocks; always alone on its line.
     Markdown,
-    /// The form option under the cursor: highlighted, plain text.
     Cursor,
 }
 
-/// One pane line: styled segments, unwrapped.
 pub type PaneLine = Vec<(Tone, String)>;
 
 fn line(tone: Tone, text: impl Into<String>) -> PaneLine {
     vec![(tone, text.into())]
 }
 
-/// A `fields` block as `label  value` rows, labels padded to the widest one
-/// (display columns, so wide glyphs line up), dim labels over plain values.
 fn field_rows(items: &[feed::Field]) -> Vec<PaneLine> {
     let cols = |s: &str| ratatui::text::Span::raw(s).width();
     let width = items.iter().map(|f| cols(&f.label)).max().unwrap_or(0);
@@ -314,9 +210,6 @@ fn field_rows(items: &[feed::Field]) -> Vec<PaneLine> {
         .collect()
 }
 
-/// A thread's state chip, the one source of its text for the card and the
-/// pane head: a dispatcher thread's state marker with its status (inline
-/// markdown) or, without one, the state's name; a notify thread's level.
 pub fn chip(t: &Thread) -> PaneLine {
     match t.kind {
         Kind::Thread => {
@@ -343,12 +236,10 @@ pub fn chip(t: &Thread) -> PaneLine {
     }
 }
 
-/// A multi-line value folded onto one timeline row.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A state as the chip names it.
 fn state_name(state: State) -> &'static str {
     match state {
         State::NeedsYou => "needs you",
@@ -357,7 +248,6 @@ fn state_name(state: State) -> &'static str {
     }
 }
 
-/// A marker's one line, after its `·`.
 fn marker_text(m: &Marker) -> String {
     match m {
         Marker::Done { .. } => "done".into(),
@@ -372,8 +262,6 @@ fn marker_text(m: &Marker) -> String {
     }
 }
 
-/// Blank lines between feed entries: around a block (a message, a reply, a
-/// notify record), not between one-row entries (actions, markers).
 fn push_entry(out: &mut Vec<PaneLine>, after_block: &mut bool, block: bool, lines: Vec<PaneLine>) {
     if !out.is_empty() && (block || *after_block) {
         out.push(Vec::new());
@@ -382,13 +270,6 @@ fn push_entry(out: &mut Vec<PaneLine>, after_block: &mut bool, block: bool, line
     out.extend(lines);
 }
 
-/// An owner thread's feed as pane lines, **newest first** (scroll 0 is the
-/// latest thing). A message or a reply is a dim stamp row (author, and a
-/// message's `(edited)`/`(withdrawn)` tag) over its full markdown, set off by
-/// blank lines; a withdrawn message keeps only its row. A submission is a
-/// block too: what the user answered, where they read the outcome (newest
-/// first, the form's message is further down); the message's form then
-/// only points up at it. Actions and markers are one row each, run together.
 fn feed_lines(t: &Thread, utc_offset: i64) -> Vec<PaneLine> {
     let mut out = Vec::new();
     let mut after_block = false;
@@ -417,9 +298,8 @@ fn feed_lines(t: &Thread, utc_offset: i64) -> Vec<PaneLine> {
                             }
                         }
                     }
-                    // A re-send that dropped the form withdrew it.
-                    let has_form = blocks.iter().any(|b| matches!(b, feed::Block::Form(_)));
-                    if !has_form && form.as_ref().is_some_and(|r| r.state == crate::inbox::FormState::Withdrawn) {
+                    let resent_without_form = !blocks.iter().any(|b| matches!(b, feed::Block::Form(_)));
+                    if resent_without_form && form.as_ref().is_some_and(|r| r.state == crate::inbox::FormState::Withdrawn) {
                         lines.push(line(Tone::Dim, "form withdrawn"));
                     }
                 }
@@ -441,8 +321,6 @@ fn feed_lines(t: &Thread, utc_offset: i64) -> Vec<PaneLine> {
     out
 }
 
-/// A notify thread's records as pane lines, newest (the head) first: each a
-/// dim stamp row with its level over its full markdown.
 fn note_lines(t: &Thread, utc_offset: i64) -> Vec<PaneLine> {
     let mut out = Vec::new();
     let mut after_block = false;
@@ -457,7 +335,6 @@ fn note_lines(t: &Thread, utc_offset: i64) -> Vec<PaneLine> {
     out
 }
 
-/// "2 events waiting for web": what the owner hasn't pulled yet.
 fn pending_line(t: &Thread) -> Option<String> {
     match t.events.len() {
         0 => None,
@@ -466,37 +343,17 @@ fn pending_line(t: &Thread) -> Option<String> {
     }
 }
 
-/// One row of the thread pane's pinned header ([`pane_header`]). Width-free:
-/// the renderer cuts and packs it to the pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeaderRow {
-    /// One screen row: `left` cut with `…` to the width, `right` (dim)
-    /// right-aligned while there's room for both.
     Line { left: PaneLine, right: Option<String> },
-    /// Buttons (`[1] Retry`, `[o] VS Code`), packed into as many rows as the
-    /// width needs, wrapped only between buttons.
     Buttons(Vec<PaneLine>),
 }
 
-/// The thread-target keys ([`App::on_inbox_thread_key`]) the action row
-/// offers next to the owner's actions, with their button labels and whether
-/// they start a stopped target first (`l` works on a stopped one).
 const TARGET_KEYS: [(char, &str, bool); 4] =
     [('o', "VS Code", true), ('t', "Terminal", true), ('l', "Logs", false), ('p', "Port", true)];
 
-/// The dim suffix of a button that will start its stopped target first.
 const STOPPED: &str = " (stopped)";
 
-/// The thread pane's pinned header for `t`: the title (`↗` with a link), the
-/// chip and stamp with `owner · key` on the right, the child (with
-/// `(stopped)`), `(archived: instance removed)`, then the action row: the
-/// numbered owner actions (`⌂` runs on the host, `✓` marks done; the rest is
-/// an event for the owner, which the status line says on press) and the
-/// target keys. Those are offered on a live dispatcher thread whose target
-/// resolves (not on an unresolved child); a notify thread's header is its
-/// title and level chip. `target_stopped` ([`App::thread_target_stopped`])
-/// marks the buttons that would start the target first `(stopped)`. Pure,
-/// so what the header says is unit-testable.
 pub fn pane_header(t: &Thread, child: Option<&ChildInfo>, target_stopped: bool, utc_offset: i64) -> Vec<HeaderRow> {
     let mut title = line(Tone::Title, title_of(t));
     if t.link.is_some() || t.head().is_some_and(|r| r.link.is_some()) {
@@ -563,10 +420,6 @@ pub fn pane_header(t: &Thread, child: Option<&ChildInfo>, target_stopped: bool, 
     rows
 }
 
-/// The thread pane's scrolling feed for `t`, under the header: the pending
-/// events line first (state, not history), then an owner thread's feed
-/// ([`feed_lines`]) or a notify thread's records ([`note_lines`]), newest
-/// first. Pure, so what the feed says is unit-testable.
 pub fn pane_feed(t: &Thread, utc_offset: i64) -> Vec<PaneLine> {
     let mut out = Vec::new();
     if let Some(pending) = pending_line(t) {
@@ -577,19 +430,12 @@ pub fn pane_feed(t: &Thread, utc_offset: i64) -> Vec<PaneLine> {
         Kind::Thread => feed_lines(t, utc_offset),
         Kind::Notify => note_lines(t, utc_offset),
     });
-    // No reply hint here: the pane's composer (or its no-replies line) says it.
     out
 }
 
 
 
 impl App {
-    /// Install Inbox content loaded from the store (startup and every reload),
-    /// keeping the cursor on the thread it was on. In the list, a cursor on
-    /// the top row stays on top (the newest); one moved down stays on its
-    /// thread, wherever that moved to. With the thread or its input focused
-    /// the cursor always stays on its thread: a new arrival must not swap the
-    /// pane (and drop a half-typed reply) under the user.
     pub fn set_inbox(&mut self, inbox: Inbox) {
         let selected = match (self.selected[Tab::Inbox.index()], self.inbox.focus) {
             (0, InboxFocus::List) => None,
@@ -597,19 +443,12 @@ impl App {
         };
         self.inbox.content = inbox;
         self.reselect_inbox(selected);
-        // A change to the selected thread reads it again; one that removed it
-        // (another dashboard, `thread rm`) moves the pane on.
         self.sync_inbox_selection();
         self.check_form_edit();
     }
 
-    /// Ask the event loop to apply `op` to the store, and apply it here at
-    /// once so the next frame shows it (the reload that follows confirms it).
-    /// The cursor stays on its thread, or on its row when the thread left
-    /// the view (e.g. a dismissed notify record).
     pub(super) fn request_inbox(&mut self, op: Op) {
         let selected = self.selected_inbox_id();
-        // An event-enqueuing op is the store's to stamp (see the module doc).
         if !op.enqueues_event() {
             self.inbox.content.apply(&op, 0, "tui");
         }
@@ -617,16 +456,10 @@ impl App {
         self.reselect_inbox(selected);
     }
 
-    /// Take the mutations the event loop owes the store.
     pub fn take_pending_inbox(&mut self) -> Vec<Op> {
         std::mem::take(&mut self.pending_inbox)
     }
 
-    /// Switch tabs. Leaving the Inbox resets it to the list and reads the
-    /// notify records it showed (see the module doc); entering it reads the
-    /// selected thread, now in the pane. Entering Instances refreshes the
-    /// process rows (they aren't fetched elsewhere). A selection goes with
-    /// the screen it was on.
     pub(super) fn set_tab(&mut self, tab: Tab) {
         self.clear_selection();
         if self.tab == Tab::Inbox && tab != Tab::Inbox {
@@ -637,8 +470,6 @@ impl App {
             if self.inbox.view.shows_notify() && unread_notify {
                 self.request_inbox(Op::MarkNotifyRead);
             }
-            // Unpinned only now: the cursor follows its thread through the
-            // read above, then the read records may leave the list.
             let selected = self.selected_inbox_id();
             self.inbox.shown = None;
             self.reselect_inbox(selected);
@@ -650,7 +481,6 @@ impl App {
         self.sync_inbox_selection();
     }
 
-    /// Tab-bar title, carrying the needs-you count on the Inbox.
     pub fn tab_title(&self, tab: Tab) -> String {
         match (tab, self.inbox.needs_you()) {
             (Tab::Inbox, n) if n > 0 => format!("{} ({n})", tab.title()),
@@ -658,7 +488,6 @@ impl App {
         }
     }
 
-    /// The thread under the Inbox cursor, if any: the one the pane shows.
     pub fn selected_inbox_thread(&self) -> Option<&Thread> {
         let i = *self.inbox.rows().get(self.selected[Tab::Inbox.index()])?;
         self.inbox.threads().get(i)
@@ -668,8 +497,6 @@ impl App {
         self.selected_inbox_thread().map(|t| t.id)
     }
 
-    /// Put the cursor back on thread `id` if it is still visible, else leave
-    /// the index and re-clamp.
     fn reselect_inbox(&mut self, id: Option<u64>) {
         if let Some(id) = id {
             let threads = self.inbox.threads();
@@ -680,12 +507,6 @@ impl App {
         self.clamp_selection();
     }
 
-    /// Bring the pane in line with the cursor, after anything that may have
-    /// moved it (a key, a reload, entering the tab). A newly selected thread
-    /// gets a fresh scroll, drops the previous thread's reply box and stays
-    /// listed while shown; the selected thread is read if it isn't (newly
-    /// selected, or changed while selected). Off the Inbox nothing is on
-    /// screen, so nothing is read.
     pub(super) fn sync_inbox_selection(&mut self) {
         if self.tab != Tab::Inbox {
             return;
@@ -693,10 +514,7 @@ impl App {
         let selected = self.selected_inbox_thread().map(|t| (t.id, t.unread));
         let id = selected.map(|(id, _)| id);
         if id != self.inbox.shown {
-            // A selection's rows are the old thread's: copying it now would
-            // read another thread's text.
             self.clear_selection();
-            // Before `shown` moves: a text edit is saved on its own thread.
             self.close_form_edit();
             self.inbox.shown = id;
             self.inbox.scroll = 0;
@@ -707,7 +525,6 @@ impl App {
                 (Some(_), InboxFocus::Input | InboxFocus::Form) => InboxFocus::Thread,
                 (Some(_), focus) => focus,
             };
-            // Pinning it may bring back rows the old pin hid; stay on it.
             self.reselect_inbox(id);
         }
         if let Some((id, true)) = selected {
@@ -715,12 +532,8 @@ impl App {
         }
     }
 
-    /// `←`/`→` (Inbox list): the view `step` over, clamped at the ends, the
-    /// cursor following its thread when the new view lists it, else starting
-    /// at the top: the old row number means nothing in another view.
     pub(super) fn step_inbox_view(&mut self, step: isize) {
         let selected = self.selected_inbox_id();
-        // Unpinned, so a thread the new view doesn't list isn't kept in it.
         self.inbox.shown = None;
         self.inbox.view = self.inbox.view.step(step);
         let threads = self.inbox.threads();
@@ -732,30 +545,22 @@ impl App {
         self.clamp_selection();
     }
 
-    /// `enter` (Inbox list): focus the selected thread's pane.
     pub(super) fn focus_inbox_thread(&mut self) {
         if self.selected_inbox_thread().is_some() {
             self.inbox.focus = InboxFocus::Thread;
         }
     }
 
-    /// `r`/`i` (list or thread): focus the selected thread's input, when it
-    /// takes replies.
     pub(super) fn focus_inbox_input(&mut self) {
         if let Some(t) = self.selected_inbox_thread().cloned() {
             self.open_reply(&t);
         }
     }
 
-    /// The selected thread, owned: the action keys borrow `self` mutably.
     pub(super) fn selected_inbox_owned(&self) -> Option<Thread> {
         self.selected_inbox_thread().cloned()
     }
 
-    /// The thread keys both zones share, on the selected thread: `o`/`t`/
-    /// `l`/`p` aimed at the thread's target rather than a table row
-    /// (docs/architecture/dashboard/inbox-tab.md, *Thread actions*), `d`/`u` done and reopen.
-    /// Whether `key` was one of them.
     pub(super) fn on_inbox_thread_key(&mut self, key: KeyCode) -> bool {
         if !matches!(key, KeyCode::Char('o' | 't' | 'l' | 'p' | 'd' | 'u')) {
             return false;
@@ -773,8 +578,6 @@ impl App {
         true
     }
 
-    /// The child of `t`, resolved through the map the event loop refreshes
-    /// with each snapshot, plus that instance's run state.
     pub fn thread_child(&self, t: &Thread) -> Option<ChildInfo> {
         let key = t.child.clone()?;
         let name = self.thread_children.get(&t.owner).and_then(|keys| keys.get(&key)).cloned();
@@ -783,7 +586,6 @@ impl App {
             snapshot.instances.iter().find(|r| &r.name == name)
         });
         let status = row.map(|r| r.status_label().to_string());
-        // A phase (in flight, failed) says more than `(stopped)`.
         let stopped = row.is_some_and(|r| {
             r.phase.is_none()
                 && matches!(r.status, crate::snapshot::ContainerStatus::Exited(_) | crate::snapshot::ContainerStatus::Missing)
@@ -791,12 +593,7 @@ impl App {
         Some(ChildInfo { key, name, status, stopped })
     }
 
-    /// Keys while the thread pane or its input has focus. They shadow the
-    /// dashboard like a modal does: tab keys, `d` and the rest mean the
-    /// thread's actions, not the list's. Quit, the prompt and help stay
-    /// reachable.
     pub(super) fn on_key_inbox_pane(&mut self, key: KeyEvent) {
-        // The input, when focused, takes every key (like the `:` prompt).
         if self.inbox.focus == InboxFocus::Input {
             self.on_key_reply(key);
             return;
@@ -827,14 +624,12 @@ impl App {
             },
             KeyCode::Char(c @ '1'..='9') => self.run_thread_action(&t, c as usize - '1' as usize),
             KeyCode::Char('r' | 'i') => self.open_reply(&t),
-            // The next zone down: the pinned forms, else the composer.
             KeyCode::Tab => {
                 if !self.focus_inbox_form(None) {
                     self.open_reply(&t);
                 }
             }
             KeyCode::Char('m') => {
-                // Raw rows aren't the rendered ones a selection points into.
                 self.clear_selection();
                 self.inbox.raw = !self.inbox.raw;
             }
@@ -847,9 +642,6 @@ impl App {
         }
     }
 
-    /// `d` (Inbox list or thread): dismiss a notify thread (its history with
-    /// it). A dispatcher thread is the dispatcher's to drop, so `d` marks it
-    /// done.
     pub(super) fn dismiss_selected_notification(&mut self) {
         let Some(t) = self.selected_inbox_owned() else {
             return;
@@ -860,8 +652,6 @@ impl App {
         }
     }
 
-    /// Why `t` takes no user op, if it doesn't: an archived thread's owner is
-    /// gone, so nobody would ever pull the event.
     pub(super) fn refuse_user_op(&mut self, t: &Thread) -> bool {
         if t.archived {
             self.status = Some(format!("archived: `{}` was removed", t.owner_name));
@@ -869,7 +659,6 @@ impl App {
         t.archived
     }
 
-    /// `d` on a dispatcher thread: done, with an event.
     pub(super) fn mark_thread_done(&mut self, t: &Thread) {
         if self.refuse_user_op(t) {
             return;
@@ -883,8 +672,6 @@ impl App {
         self.status = Some(format!("marked done{child} · event queued for {}", t.owner_name));
     }
 
-    /// `u`: reopen a done thread, with an event; its child's done flag is
-    /// cleared too.
     fn reopen_thread(&mut self, t: &Thread) {
         if self.refuse_user_op(t) {
             return;
@@ -898,8 +685,6 @@ impl App {
         self.status = Some(format!("reopened{child} · event queued for {}", t.owner_name));
     }
 
-    /// `r`/`i`: focus the input with an empty line, when the thread takes
-    /// replies; otherwise focus stays where it is, with a hint.
     pub(super) fn open_reply(&mut self, t: &Thread) {
         if self.refuse_user_op(t) {
             return;
@@ -912,12 +697,6 @@ impl App {
         self.inbox.focus = InboxFocus::Input;
     }
 
-    /// Keys while the input has focus: `esc` goes back to the thread (the
-    /// line with it), `enter` sends a non-empty reply and keeps the input,
-    /// empty, for the next one (an empty `enter` does nothing); `alt-enter`
-    /// (and `shift-enter`, where the terminal reports it) inserts a newline;
-    /// the rest edits the text as the `:` prompt does, with `↑`/`↓` and
-    /// `home`/`end` on its visual rows.
     fn on_key_reply(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let newline = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
@@ -950,13 +729,10 @@ impl App {
         self.inbox.focus = InboxFocus::Thread;
     }
 
-    /// `D` (Inbox tab): clear every notify thread; dispatcher threads stay.
     pub(super) fn clear_notifications(&mut self) {
         self.request_inbox(Op::ClearNotify);
     }
 
-    /// Ask the event loop to open `link`. A non-URL link (it comes from inside
-    /// the container) only gets a status line.
     pub(super) fn request_open_link(&mut self, link: String) {
         if is_url(&link) {
             self.status = Some(format!("opening {link}"));
@@ -966,21 +742,10 @@ impl App {
         }
     }
 
-    /// Take the pending link for the event loop to open, if any.
     pub fn take_pending_open(&mut self) -> Option<String> {
         self.pending_open.take()
     }
 
-    /// Drag the list/thread divider on a frame of size `area`: a left press
-    /// on (or a cell off) the divider, within the split's rows, starts a drag
-    /// and every drag event moves it, clamped like the config modal's split;
-    /// release ends it. Only on the Inbox tab with no modal or prompt over it,
-    /// since then the divider is what's under the mouse. A press off the
-    /// divider is a click ([`Self::inbox_click`]); the wheel goes to
-    /// [`Self::inbox_wheel`]. The hit-tests reuse `ui`'s layout functions so
-    /// they land where things are drawn. Never consumes the event: the
-    /// terminal panel still sees it (a click here unfocuses a terminal).
-    /// I/O-free.
     pub(super) fn inbox_mouse(&mut self, ev: &MouseEvent, area: Rect) {
         if self.tab != Tab::Inbox || self.prompt.is_some() || !matches!(self.modal, Modal::None) {
             self.inbox.dragging = false;
@@ -991,8 +756,6 @@ impl App {
         let pct = divider_pct(ev.column.saturating_sub(rect.x), rect.width);
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                // The two border columns only (list's right, pane's left): a
-                // press on the first text column starts a text selection.
                 if point_in(rect, ev.column, ev.row) && (divider.saturating_sub(1)..=divider).contains(&ev.column) {
                     self.inbox.dragging = true;
                     self.inbox.split_pct = pct;
@@ -1010,10 +773,6 @@ impl App {
         }
     }
 
-    /// A left click on the Inbox: a card selects its thread and focuses the
-    /// list (the caller's [`Self::sync_inbox_selection`] reads it), the strip
-    /// switches views, the pane focuses the thread, the input box the input.
-    /// The keys' own paths, so a click does what the matching key would.
     fn inbox_click(&mut self, hit: Option<ui::InboxHit>) {
         use ui::{InboxHit, StripHit};
         match hit {
@@ -1033,20 +792,16 @@ impl App {
                 }
                 self.focus_inbox_list();
             }
-            // Out of the input like `esc`, its line with it: the box is only
-            // drawn live while focused.
             Some(InboxHit::Thread | InboxHit::Hint) if self.inbox.focus == InboxFocus::Input => self.leave_reply(),
             Some(InboxHit::Thread | InboxHit::Hint) => {
                 self.close_form_edit();
                 self.focus_inbox_thread();
             }
-            // Already in it: keep the half-typed line `open_reply` would clear.
             Some(InboxHit::Input) if self.inbox.focus == InboxFocus::Input => {}
             Some(InboxHit::Input) => {
                 self.close_form_edit();
                 self.focus_inbox_input();
             }
-            // The composer box while a text question is edited in it.
             Some(InboxHit::Form(None)) if self.inbox.focus == InboxFocus::Form => {}
             Some(InboxHit::Form(spot)) => {
                 if self.inbox.focus == InboxFocus::Input {
@@ -1058,8 +813,6 @@ impl App {
         }
     }
 
-    /// One wheel notch on the Inbox: over the list it moves the selection a
-    /// card, over the thread pane it scrolls the pane like its scroll keys.
     fn inbox_wheel(&mut self, hit: Option<ui::InboxHit>, up: bool) {
         use ui::InboxHit;
         match hit {
@@ -1085,8 +838,6 @@ impl App {
         }
     }
 
-    /// Focus the list, dropping any reply box with the input's focus (and
-    /// the form cursor, a text edit saved).
     fn focus_inbox_list(&mut self) {
         self.close_form_edit();
         self.inbox.focus = InboxFocus::List;
@@ -1094,9 +845,6 @@ impl App {
     }
 }
 
-/// The editing keys a [`TextArea`] takes in the reply input and a form's
-/// text edit: the `:` prompt's, with `↑`/`↓` and `home`/`end` on its visual
-/// rows.
 pub(super) fn edit_text(line: &mut TextArea, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
@@ -1115,7 +863,6 @@ pub(super) fn edit_text(line: &mut TextArea, key: KeyEvent) {
     }
 }
 
-/// Thread-pane lines one wheel notch scrolls.
 const INBOX_WHEEL_LINES: u16 = 3;
 
 #[cfg(test)]
@@ -1131,7 +878,6 @@ mod tests {
         let f = |label: &str, value: &str| feed::Field { label: label.into(), value: value.into() };
         let rows = field_rows(&[f("Head", "36b13d41"), f("CI", "green"), f("界面", "wide")]);
         let text: Vec<String> = rows.iter().map(|r| r.iter().map(|(_, s)| s.as_str()).collect()).collect();
-        // Values start in one column; the CJK label counts as 4 cells.
         assert_eq!(text, ["Head  36b13d41", "CI    green", "界面  wide"]);
         assert_eq!(rows[0], vec![(Tone::Dim, "Head  ".to_string()), (Tone::Plain, "36b13d41".to_string())]);
     }
@@ -1146,8 +892,6 @@ mod tests {
         }
     }
 
-    /// What the event loop does on a record from instance `name` (owner id
-    /// `<name>-id`): the store gets the push, the dashboard reloads.
     fn push(app: &mut App, name: &str, record: Record) {
         let mut inbox = app.inbox.content.clone();
         inbox.push(format!("{name}-id"), name.into(), record, true);
@@ -1158,14 +902,12 @@ mod tests {
         ThreadPut { key: key.into(), title: key.into(), state, ..ThreadPut::default() }
     }
 
-    /// The same for a `thread put` from `name` at time `at`.
     fn put(app: &mut App, name: &str, at: u64, put: ThreadPut) {
         let mut inbox = app.inbox.content.clone();
         inbox.put(&format!("{name}-id"), name, at, put);
         app.set_inbox(inbox);
     }
 
-    /// Visible rows by title, in order.
     fn rows(app: &App) -> Vec<String> {
         app.inbox.rows().iter().map(|&i| title_of(&app.inbox.threads()[i])).collect()
     }
@@ -1182,7 +924,6 @@ mod tests {
         app.on_key(key(KeyCode::Char('4')));
     }
 
-    /// One of each kind of thread, at increasing times (so `old` is oldest).
     fn mixed(app: &mut App) {
         put(app, "d", 10, body("asks", State::NeedsYou));
         put(app, "d", 20, body("busy", State::Active));
@@ -1210,8 +951,6 @@ mod tests {
             t.sort();
             t
         };
-        // Unread notify joins needs-you; the read note and the archived
-        // needs-you thread only show in All.
         assert_eq!(titles(View::NeedsYou), ["asks", "unread note"]);
         assert_eq!(titles(View::Active), ["busy"]);
         assert_eq!(titles(View::Done), ["over"]);
@@ -1226,7 +965,6 @@ mod tests {
         mixed(&mut app);
         app.inbox.view = View::All;
         assert_eq!(rows(&app), ["read note", "unread note", "over", "busy", "asks"]);
-        // A thread that changes moves to the top, wherever it was.
         put(&mut app, "d", 70, ThreadPut { status: Some("ci".into()), ..body("asks", State::NeedsYou) });
         assert_eq!(rows(&app)[0], "asks");
     }
@@ -1240,7 +978,6 @@ mod tests {
         assert_eq!(app.inbox.needs_you_for("d-id"), 1);
         assert_eq!(app.inbox.needs_you_for("a-id"), 1);
         assert_eq!(app.inbox.needs_you_for("x-id"), 0);
-        // Noise that's merely unread doesn't count: an active thread changing.
         put(&mut app, "d", 80, ThreadPut { status: Some("new".into()), ..body("busy", State::Active) });
         assert_eq!(app.inbox.needs_you(), 2);
     }
@@ -1267,11 +1004,9 @@ mod tests {
         assert_eq!(app.selected(), 4);
         app.on_key(key(KeyCode::Char('v')));
         assert_eq!(app.inbox.view, View::All, "`v` no longer switches views");
-        // Into a view without it: the top row.
         app.on_key(key(KeyCode::Left));
         assert_eq!(app.selected(), 0);
         assert_eq!(selected(&app).as_deref(), Some("over"));
-        // Still visible in the next view: the cursor follows it.
         for _ in 0..2 {
             app.on_key(key(KeyCode::Right));
         }
@@ -1287,17 +1022,14 @@ mod tests {
         inbox_tab(&mut app);
         app.on_key(key(KeyCode::Right));
         app.on_key(key(KeyCode::Right));
-        // Done's only row, "over", is followed into All.
         app.on_key(key(KeyCode::Right));
         assert_eq!(selected(&app).as_deref(), Some("over"));
         assert_eq!(app.selected(), 2);
 
-        // Another writer adds a newer thread above it: the cursor follows.
         put(&mut app, "d", 90, body("newer", State::Active));
         assert_eq!(selected(&app).as_deref(), Some("over"));
         assert_eq!(app.selected(), 3);
 
-        // ... and removes it: the index stays, clamped into the list.
         let mut inbox = app.inbox.content.clone();
         let ids: Vec<u64> = inbox.threads.iter().map(|t| t.id).collect();
         for id in &ids[1..] {
@@ -1308,8 +1040,6 @@ mod tests {
         assert_eq!(rows(&app).len(), 1);
     }
 
-    /// A new arrival on top moves a top-row cursor in the list, but never
-    /// one whose thread has focus.
     #[test]
     fn a_focused_thread_keeps_the_cursor_through_new_arrivals() {
         let mut app = new_app();
@@ -1347,7 +1077,6 @@ mod tests {
         assert_eq!(app.inbox.focus, InboxFocus::List);
         assert_eq!(app.tab, Tab::Inbox);
 
-        // Nothing selected: enter stays in the list.
         app.on_key(key(KeyCode::Right));
         app.on_key(key(KeyCode::Right));
         let mut inbox = app.inbox.content.clone();
@@ -1377,8 +1106,6 @@ mod tests {
         assert_eq!(app.take_pending_inbox(), [Op::Act { thread: id, action: "post".into() }]);
     }
 
-    /// While the thread has focus, dashboard keys don't reach the rows or
-    /// tabs underneath.
     #[test]
     fn the_thread_shadows_dashboard_keys() {
         let mut app = new_app();
@@ -1394,7 +1121,7 @@ mod tests {
             },
         );
         inbox_tab(&mut app);
-        app.on_key(key(KeyCode::Enter)); // "asks", the newest
+        app.on_key(key(KeyCode::Enter));
         assert_eq!(app.inbox.focus, InboxFocus::Thread);
         app.take_pending_inbox();
 
@@ -1445,7 +1172,6 @@ mod tests {
         assert_eq!(app.inbox.scroll, 0);
         app.on_key(key(KeyCode::Char('G')));
         assert_eq!(app.inbox.scroll, 3);
-        // Another thread starts at the top.
         app.on_key(key(KeyCode::Esc));
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.inbox.scroll, 0);
@@ -1459,7 +1185,6 @@ mod tests {
         assert_eq!(app.take_pending_inbox(), [], "off the Inbox nothing is read");
         let (asks, other) = (thread(&app, "asks").id, thread(&app, "other").id);
 
-        // Entering the tab reads the first row: it's in the pane.
         inbox_tab(&mut app);
         assert_eq!(app.take_pending_inbox(), [Op::MarkRead(other)]);
         assert!(thread(&app, "asks").unread);
@@ -1467,18 +1192,14 @@ mod tests {
         assert_eq!(app.take_pending_inbox(), [Op::MarkRead(asks)]);
         assert!(!thread(&app, "asks").unread);
 
-        // The dispatcher changes it while it's selected: read again on reload.
-        // (It moves to the top; a cursor moved down stays on it.)
         put(&mut app, "d", 30, ThreadPut { status: Some("ci".into()), ..body("asks", State::NeedsYou) });
         assert_eq!(selected(&app).as_deref(), Some("asks"));
         assert_eq!(app.take_pending_inbox(), [Op::MarkRead(asks)]);
         assert!(!thread(&app, "asks").unread);
-        // A change to another thread isn't read for it.
         put(&mut app, "d", 5, ThreadPut { status: Some("x".into()), ..body("other", State::NeedsYou) });
         assert_eq!(app.take_pending_inbox(), []);
         assert!(thread(&app, "other").unread);
 
-        // The selected thread removed elsewhere: the next one is read.
         app.on_key(key(KeyCode::Enter));
         let mut inbox = app.inbox.content.clone();
         inbox.apply(&Op::RemoveThread(asks), 0, "tui");
@@ -1488,8 +1209,6 @@ mod tests {
         assert_eq!(app.inbox.focus, InboxFocus::Thread);
     }
 
-    /// Reading a notify record drops it from Needs you; it stays listed while
-    /// selected, so the cursor doesn't slide onto (and read) the next one.
     #[test]
     fn a_read_notify_record_stays_listed_while_selected() {
         let mut app = new_app();
@@ -1500,7 +1219,6 @@ mod tests {
         assert_eq!(app.take_pending_inbox(), [Op::MarkRead(thread(&app, "n3").id)]);
         assert_eq!(rows(&app), ["n3", "n2", "n1"]);
         assert_eq!(app.inbox.count(View::NeedsYou), 2);
-        // Moving on drops the read one, and reads only the next.
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.take_pending_inbox(), [Op::MarkRead(thread(&app, "n2").id)]);
         assert_eq!(rows(&app), ["n2", "n1"]);
@@ -1508,8 +1226,6 @@ mod tests {
         assert!(thread(&app, "n1").unread);
     }
 
-    /// Notify records have no state: leaving the Inbox after seeing them in
-    /// Needs you reads them, so they don't pile up there.
     #[test]
     fn leaving_the_inbox_reads_the_notify_records_it_showed() {
         let mut app = new_app();
@@ -1524,7 +1240,6 @@ mod tests {
         assert_eq!(app.take_pending_inbox(), [Op::MarkNotifyRead]);
         assert_eq!(app.inbox.needs_you(), 1, "the dispatcher's thread still asks");
 
-        // From a view that doesn't list notify records, nothing is read.
         push(&mut app, "a", rec("two", None, None));
         inbox_tab(&mut app);
         app.on_key(key(KeyCode::Right));
@@ -1546,7 +1261,6 @@ mod tests {
         inbox_tab(&mut app);
         assert_eq!(app.inbox.focus, InboxFocus::List);
 
-        // From the thread zone too (`tab` is shadowed there, `:` isn't).
         app.on_key(key(KeyCode::Enter));
         app.next_tab();
         assert_eq!(app.inbox.focus, InboxFocus::List);
@@ -1565,10 +1279,8 @@ mod tests {
         app.take_pending_inbox();
         app.on_key(key(KeyCode::Char('d')));
         assert_eq!(rows(&app), ["n1", "asks"]);
-        // The row under the cursor is gone: the next one is selected, so read.
         assert_eq!(app.take_pending_inbox(), [Op::RemoveThread(n2), Op::MarkRead(n1)]);
 
-        // On a dispatcher thread, `d` marks it done (an event for the store).
         app.on_key(key(KeyCode::Down));
         let asks = thread(&app, "asks").id;
         assert_eq!(app.take_pending_inbox(), [Op::MarkRead(asks)]);
@@ -1591,7 +1303,6 @@ mod tests {
         inbox_tab(&mut app);
         app.on_key(key(KeyCode::Down));
         app.take_pending_inbox();
-        // `o` aims at the thread's owner, not an Instances row: none here.
         app.on_key(key(KeyCode::Char('o')));
         assert_eq!(app.pending_action, None);
         assert_eq!(app.status.as_deref(), Some("`d` not found"));
@@ -1612,13 +1323,10 @@ mod tests {
         assert_eq!(app.take_pending_inbox(), []);
     }
 
-    /// Pane lines as their text, one string per line.
     fn texts(lines: &[PaneLine]) -> Vec<String> {
         lines.iter().map(|l| l.iter().map(|(_, s)| s.as_str()).collect()).collect()
     }
 
-    /// Header rows as text: a line's left, then ` | right`; buttons joined
-    /// by two spaces, prefixed `buttons: `.
     fn header_texts(rows: &[HeaderRow]) -> Vec<String> {
         rows.iter()
             .map(|r| match r {
@@ -1672,33 +1380,27 @@ mod tests {
         ]);
         let HeaderRow::Line { left: title, .. } = &rows[0] else { panic!() };
         assert_eq!(title[..], [(Tone::Title, "asks".into()), (Tone::Link, " ↗".into())]);
-        // Bold key, plain label.
         let HeaderRow::Buttons(buttons) = &rows[3] else { panic!() };
         for b in [&buttons[0], &buttons[4]] {
             assert_eq!(b[..2].iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Tone::Bold, Tone::Plain]);
         }
-        // Compose text and events are the composer's and the feed's.
         let all = header_texts(&rows).join("\n");
         for gone in ["next run", "starts a run", "waiting for", "https://x"] {
             assert!(!all.contains(gone), "{gone} in {all}");
         }
 
-        // Stopped: the container is in the snapshot but not up.
         app.set_snapshot(snapshot_with_status(1, ContainerStatus::Exited("Exited (0)".into())));
         let child = app.thread_child(&t).unwrap();
         assert!(child.stopped);
         assert!(app.thread_target_stopped(&t));
         let text = header_texts(&pane_header(&t, Some(&child), app.thread_target_stopped(&t), 0));
         assert_eq!(text[2], "child inst0  (stopped)");
-        // The buttons that start it first say so; `[l]` works stopped, and a
-        // button without a host action doesn't touch the child.
         assert_eq!(
             text[3],
             "buttons: [1] Open draft (stopped) ⌂  [2] Post replies  [3] Done ✓  [o] VS Code (stopped)  \
              [t] Terminal (stopped)  [l] Logs  [p] Port (stopped)"
         );
 
-        // A phase names itself instead, and nothing claims to start it.
         for (phase, label) in [(in_flight("building"), "building"), (failed("postCreateCommand"), "failed")] {
             app.set_snapshot(snapshot_with_phase(1, ContainerStatus::Missing, phase));
             let child = app.thread_child(&t).unwrap();
@@ -1706,7 +1408,6 @@ mod tests {
             let text = header_texts(&pane_header(&t, Some(&child), false, 0));
             assert_eq!(text[2], format!("child inst0  {label}"));
         }
-        // `t` on it doesn't start it: the status says why.
         app.set_snapshot(snapshot_with_phase(1, ContainerStatus::Missing, in_flight("building")));
         app.thread_terminal(&t);
         assert_eq!(app.status.as_deref(), Some("`inst0` is still building"));
@@ -1716,8 +1417,6 @@ mod tests {
         assert_eq!(app.status.as_deref(), Some("`inst0` failed at postStartCommand: rebuild it first (`s` on its row)"));
         assert_eq!(app.take_pending_action(), None);
 
-        // A child key the owner doesn't have stays visible, unresolved, and
-        // the target keys go: they'd only say "not found".
         app.thread_children.clear();
         let child = app.thread_child(&t).unwrap();
         assert_eq!(child.name, None);
@@ -1731,13 +1430,11 @@ mod tests {
         let mut app = new_app();
         put(&mut app, "d", 10, body("asks", State::Active));
         let t = thread(&app, "asks").clone();
-        // No child row; the target keys aim at the owner.
         assert_eq!(header_texts(&pane_header(&t, None, false, 0)), [
             "asks".to_string(),
             format!("○ active  ·  {} | d · asks", stamp(10, 0)),
             "buttons: [o] VS Code  [t] Terminal  [l] Logs  [p] Port".into(),
         ]);
-        // A stopped owner, the fallback target, is marked the same way.
         assert!(!app.thread_target_stopped(&t), "not in a snapshot: unknown, not stopped");
         let mut snap = snapshot_with_status(1, ContainerStatus::Exited("Exited (0)".into()));
         snap.instances[0].instance_id = "d-id".into();
@@ -1747,7 +1444,6 @@ mod tests {
             header_texts(&pane_header(&t, None, true, 0))[2],
             "buttons: [o] VS Code (stopped)  [t] Terminal (stopped)  [l] Logs  [p] Port (stopped)"
         );
-        // Archived: said in the header, and no keys (every one is refused).
         let mut inbox = app.inbox.content.clone();
         inbox.archive_owner("d-id");
         app.set_inbox(inbox);
@@ -1773,9 +1469,6 @@ mod tests {
         assert_eq!(header_texts(&pane_header(&t, None, false, 0))[1], format!("· info  ·  {} | a", stamp(0, 0)));
     }
 
-    /// The feed newest first: messages under their author's stamp row with
-    /// an `(edited)`/`(withdrawn)` tag, fields as aligned rows, the user's
-    /// items as `you`, markers as one dim `·` row each.
     #[test]
     fn pane_feed_is_newest_first() {
         let mut app = new_app();
@@ -1800,7 +1493,6 @@ mod tests {
         inbox.put("d-id", "d", 30, header(State::NeedsYou, "review"));
         inbox.send("d-id", 30, send("two"));
         inbox.apply(&Op::Reply { thread: id, text: "ok".into() }, 40, "tui");
-        // A fields message, straight into the feed (no put field makes one yet).
         let fields = vec![feed::Block::Fields { items: vec![feed::Field { label: "CI".into(), value: "green".into() }] }];
         let t = inbox.threads.iter_mut().find(|t| t.id == id).unwrap();
         let seq = t.feed.iter().map(|i| i.seq).max().unwrap_or(0) + 1;
@@ -1813,7 +1505,6 @@ mod tests {
         let (s10, s20, s30, s40, s50) = (stamp(10, 0), stamp(20, 0), stamp(30, 0), stamp(40, 0), stamp(50, 0));
         let lines = pane_feed(thread(&app, "asks"), 0);
         let text = texts(&lines);
-        // The reply's event first (state, not history), then the feed.
         assert_eq!(text, [
             "4 events waiting for d".to_string(),
             String::new(),
@@ -1835,7 +1526,6 @@ mod tests {
         assert_eq!(lines[15], [(Tone::Markdown, "two".to_string())]);
         assert_eq!(lines[11], [(Tone::Dim, format!("{s20}  · done"))]);
 
-        // Withdrawn: its row stays, tagged, without the text.
         let mut inbox = app.inbox.content.clone();
         inbox.withdraw("d-id", "asks", "m");
         app.set_inbox(inbox);
@@ -1865,8 +1555,6 @@ mod tests {
         assert_eq!(lines[1], [(Tone::Markdown, "v3\n\n- body".to_string())]);
     }
 
-    /// What the event loop does with the queued ops: apply them to the store
-    /// at time `now`, then reload.
     fn flush(app: &mut App, now: u64) -> Vec<Op> {
         let ops = app.take_pending_inbox();
         let mut inbox = app.inbox.content.clone();
@@ -1881,8 +1569,6 @@ mod tests {
         }
     }
 
-    /// `asks` from `d`, taking replies, its thread focused, its read mark
-    /// flushed.
     fn open_asks(app: &mut App, compose: Option<Compose>) -> u64 {
         put(app, "d", 10, ThreadPut { compose, ..body("asks", State::NeedsYou) });
         inbox_tab(app);
@@ -1900,7 +1586,6 @@ mod tests {
         let rb = app.inbox.reply.as_ref().expect("reply box open");
         assert_eq!((rb.thread, rb.line.input()), (id, ""));
 
-        // Keys edit the line, not the pane: `d`, `q`, `1` are just text.
         typed(&mut app, "do q1x");
         app.on_key(key(KeyCode::Backspace));
         app.on_key(key(KeyCode::Home));
@@ -1914,7 +1599,6 @@ mod tests {
         assert_eq!(app.inbox.reply.as_ref().unwrap().line.input(), "", "cleared for the next one");
         assert_eq!(app.status.as_deref(), Some("reply queued for d"));
         assert_eq!(flush(&mut app, 20), [Op::Reply { thread: id, text: ">do q1".into() }]);
-        // And again, without leaving the input.
         typed(&mut app, "more");
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.take_pending_inbox(), [Op::Reply { thread: id, text: "more".into() }]);
@@ -1982,7 +1666,6 @@ mod tests {
         assert!(app.inbox.reply.is_none());
         assert_eq!(app.inbox.focus, InboxFocus::Thread, "esc steps back to the thread");
         assert_eq!(app.take_pending_inbox(), []);
-        // From the list, `r` goes straight to the input.
         app.on_key(key(KeyCode::Esc));
         app.on_key(key(KeyCode::Char('r')));
         assert_eq!(app.inbox.focus, InboxFocus::Input);
@@ -1996,7 +1679,6 @@ mod tests {
         put(&mut app, "d", 20, body("other", State::NeedsYou));
         app.on_key(key(KeyCode::Char('r')));
         typed(&mut app, "half");
-        // The thread is removed under the input: the pane moves on.
         let mut inbox = app.inbox.content.clone();
         inbox.apply(&Op::RemoveThread(thread(&app, "asks").id), 0, "tui");
         app.set_inbox(inbox);
@@ -2012,7 +1694,6 @@ mod tests {
         put(&mut app, "d", 20, body("other", State::NeedsYou));
         app.on_key(key(KeyCode::Char('m')));
         assert!(app.inbox.raw);
-        // Not per thread: it holds on the next one.
         app.on_key(key(KeyCode::Esc));
         app.on_key(key(KeyCode::Up));
         assert_eq!(selected(&app).as_deref(), Some("other"));
@@ -2129,7 +1810,6 @@ mod tests {
         for _ in 0..3 {
             app.on_key(key(KeyCode::Right));
         }
-        // In All, select "over"; Done lists it too, at another row.
         let pos = rows(&app).iter().position(|r| r == "over").unwrap();
         assert_ne!(pos, 0);
         app.selected[Tab::Inbox.index()] = pos;
@@ -2142,7 +1822,6 @@ mod tests {
         app.on_key(key(KeyCode::Left));
         app.on_key(key(KeyCode::Left));
 
-        // A second Active thread, so "top" differs from the old row number.
         put(&mut app, "d", 15, body("busy2", State::Active));
         put(&mut app, "d", 12, body("asks2", State::NeedsYou));
         assert_eq!(rows(&app), ["asks2", "asks"]);
@@ -2150,7 +1829,7 @@ mod tests {
         app.sync_inbox_selection();
         assert_eq!(selected(&app).as_deref(), Some("asks"));
         app.inbox.set_list_offset(2);
-        app.on_key(key(KeyCode::Right)); // Active: busy, busy2
+        app.on_key(key(KeyCode::Right));
         assert_eq!(app.inbox.view, View::Active);
         assert_eq!(rows(&app), ["busy", "busy2"]);
         assert_eq!(app.selected(), 0, "top of the new view, not row 1");
@@ -2158,8 +1837,6 @@ mod tests {
         assert_eq!(app.inbox.list_offset(), 0, "offset reset");
     }
 
-    // FRAME (100x40, no prompt): content rows 1..=38; without terminals the
-    // split fills them all, the 40% divider (thread pane's left border) at 40.
     const ROW: u16 = 10;
 
     #[test]
@@ -2167,17 +1844,14 @@ mod tests {
         let mut app = new_app();
         inbox_tab(&mut app);
         assert_eq!(app.inbox.split_pct, 40);
-        // A cell off the divider still grabs it.
         app.on_mouse(&mouse_at(MouseEventKind::Down(MouseButton::Left), 39, ROW), FRAME);
         assert!(app.inbox.dragging);
         app.on_mouse(&mouse_at(MouseEventKind::Drag(MouseButton::Left), 30, ROW), FRAME);
         assert_eq!(app.inbox.split_pct, 30);
-        // Clamped like the config modal's split, both ways.
         app.on_mouse(&mouse_at(MouseEventKind::Drag(MouseButton::Left), 2, ROW), FRAME);
         assert_eq!(app.inbox.split_pct, 20);
         app.on_mouse(&mouse_at(MouseEventKind::Drag(MouseButton::Left), 99, ROW), FRAME);
         assert_eq!(app.inbox.split_pct, 80);
-        // Release; a later drag with no press does nothing.
         app.on_mouse(&mouse_at(MouseEventKind::Up(MouseButton::Left), 99, ROW), FRAME);
         assert!(!app.inbox.dragging);
         app.on_mouse(&mouse_at(MouseEventKind::Drag(MouseButton::Left), 50, ROW), FRAME);
@@ -2188,8 +1862,6 @@ mod tests {
     fn inbox_mouse_press_off_the_divider_ignored() {
         let mut app = new_app();
         inbox_tab(&mut app);
-        // Too far left, and on the divider's column but in the tab line or
-        // the help bar (outside the split's rows).
         for (col, row) in [(37, ROW), (40, 0), (40, 39)] {
             app.on_mouse(&mouse_at(MouseEventKind::Down(MouseButton::Left), col, row), FRAME);
             app.on_mouse(&mouse_at(MouseEventKind::Drag(MouseButton::Left), 60, row), FRAME);
@@ -2203,7 +1875,6 @@ mod tests {
         app.on_mouse(&mouse_at(MouseEventKind::Down(MouseButton::Left), 40, ROW), FRAME);
         app.on_mouse(&mouse_at(MouseEventKind::Drag(MouseButton::Left), 60, ROW), FRAME);
         assert_eq!(app.inbox.split_pct, 40);
-        // Nor with the prompt over the Inbox.
         inbox_tab(&mut app);
         app.on_key(key(KeyCode::Char(':')));
         assert!(app.prompt.is_some());
@@ -2218,23 +1889,16 @@ mod tests {
         inbox_tab(&mut app);
         open_test_term(&mut app, "web-1", "devsandbox-web-1");
         let panel = crate::tui::ui::terminal_panel_rect(FRAME, false);
-        // In the terminal panel's rows: not the divider; the click focuses
-        // the terminal as before.
         app.focus = super::super::Focus::Dashboard;
         app.on_mouse(&mouse_at(MouseEventKind::Down(MouseButton::Left), 40, panel.y + 1), FRAME);
         app.on_mouse(&mouse_at(MouseEventKind::Drag(MouseButton::Left), 60, panel.y + 1), FRAME);
         assert_eq!(app.inbox.split_pct, 40);
         assert_eq!(app.focus, super::super::Focus::Terminal);
-        // Above it: drags.
         app.on_mouse(&mouse_at(MouseEventKind::Down(MouseButton::Left), 40, panel.y - 1), FRAME);
         app.on_mouse(&mouse_at(MouseEventKind::Drag(MouseButton::Left), 60, panel.y - 1), FRAME);
         assert_eq!(app.inbox.split_pct, 60);
     }
 
-    // FRAME without terminals: view strip on row 1 (cols 0..40), list block
-    // rows 2..=38 with cards from row 3 (card 0: rows 3-4, spacer 5, card 1:
-    // rows 6-7); thread pane cols 40..100, rows 1..=38, inner rows 2..=37: an
-    // input in rows 35..=37, or the hint on row 37.
     fn click(app: &mut App, col: u16, row: u16) {
         app.on_mouse(&mouse_at(MouseEventKind::Down(MouseButton::Left), col, row), FRAME);
         app.on_mouse(&mouse_at(MouseEventKind::Up(MouseButton::Left), col, row), FRAME);
@@ -2255,18 +1919,15 @@ mod tests {
         assert_eq!(selected(&app).as_deref(), Some("asks"));
         assert_eq!(app.inbox.focus, InboxFocus::List);
         assert_eq!(app.take_pending_inbox(), [Op::MarkRead(asks)]);
-        // The spacer and rows past the last card select nothing.
         click(&mut app, 10, 5);
         click(&mut app, 10, 9);
         assert_eq!(selected(&app).as_deref(), Some("asks"));
-        // The offset the renderer last drew with shifts the cards.
         app.inbox.set_list_offset(1);
         click(&mut app, 10, 3);
         assert_eq!(selected(&app).as_deref(), Some("asks"));
         app.inbox.set_list_offset(0);
         click(&mut app, 10, 3);
         assert_eq!(selected(&app).as_deref(), Some("other"));
-        // A press on the divider still drags, and isn't a click.
         app.on_key(key(KeyCode::Enter));
         app.on_mouse(&mouse_at(MouseEventKind::Down(MouseButton::Left), 40, 6), FRAME);
         assert!(app.inbox.dragging);
@@ -2283,10 +1944,8 @@ mod tests {
         click(&mut app, 60, 36);
         assert_eq!(app.inbox.focus, InboxFocus::Input);
         typed(&mut app, "half");
-        // Clicking the input again keeps the line.
         click(&mut app, 60, 35);
         assert_eq!(app.inbox.reply.as_ref().unwrap().line.input(), "half");
-        // Back to the thread, like `esc`.
         click(&mut app, 60, 10);
         assert_eq!(app.inbox.focus, InboxFocus::Thread);
         assert!(app.inbox.reply.is_none());
@@ -2313,17 +1972,16 @@ mod tests {
         put(&mut app, "d", 10, body("asks", State::NeedsYou));
         put(&mut app, "d", 20, body("busy", State::Active));
         inbox_tab(&mut app);
-        // 40 columns drop the counts: ` ‹ Needs you │ Active │ Done │ All ›`.
         click(&mut app, 16, 1);
         assert_eq!(app.inbox.view, View::Active);
         assert_eq!(selected(&app).as_deref(), Some("busy"));
-        click(&mut app, 35, 1); // ›
+        click(&mut app, 35, 1);
         assert_eq!(app.inbox.view, View::Done);
-        click(&mut app, 2, 1); // ‹
+        click(&mut app, 2, 1);
         assert_eq!(app.inbox.view, View::Active);
         click(&mut app, 32, 1);
         assert_eq!(app.inbox.view, View::All);
-        click(&mut app, 14, 1); // the separator before Active
+        click(&mut app, 14, 1);
         assert_eq!(app.inbox.view, View::All);
     }
 
@@ -2373,7 +2031,6 @@ mod tests {
         inbox_tab(&mut app);
         open_test_term(&mut app, "web-1", "devsandbox-web-1");
         assert_eq!(app.focus, super::super::Focus::Terminal);
-        // With terminals the split ends above the panel; row 5 is in the pane.
         click(&mut app, 60, 5);
         assert_eq!(app.focus, super::super::Focus::Dashboard);
         assert_eq!(app.inbox.focus, InboxFocus::Thread);
@@ -2384,12 +2041,27 @@ mod tests {
         let mut app = new_app();
         push(&mut app, "a", rec("note", None, None));
         push(&mut app, "b", rec("other note", None, None));
-        inbox_tab(&mut app); // reads the selected one only
+        inbox_tab(&mut app);
         app.take_pending_inbox();
         let tabs = crate::tui::ui::tab_spans(&app);
         let services = tabs.iter().find(|(t, _, _)| *t == Tab::Services).unwrap().2.start;
         click(&mut app, services, 0);
         assert_eq!(app.tab, Tab::Services);
         assert_eq!(app.take_pending_inbox(), [Op::MarkNotifyRead]);
+    }
+
+    #[test]
+    fn a_tab_click_works_while_a_thread_has_focus_as_it_names_its_target() {
+        let mut app = new_app();
+        put(&mut app, "d", 10, body("asks", State::NeedsYou));
+        inbox_tab(&mut app);
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.inbox.focus, InboxFocus::Thread);
+        app.on_key(key(KeyCode::Char('2')));
+        assert_eq!(app.tab, Tab::Inbox, "the key is shadowed");
+        let tabs = crate::tui::ui::tab_spans(&app);
+        let services = tabs.iter().find(|(t, _, _)| *t == Tab::Services).unwrap().2.start;
+        click(&mut app, services, 0);
+        assert_eq!(app.tab, Tab::Services);
     }
 }

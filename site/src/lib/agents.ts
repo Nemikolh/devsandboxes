@@ -5,14 +5,8 @@
 
 export interface Agent {
   id: string;
-  /** Product name, in prose. */
   name: string;
-  /** The command that starts it, in code. */
   cmd: string;
-  /**
-   * Agent-specific strings highlighted in `agent="<id>"` code fences (package,
-   * config dir, env var…); matched whole, longest first.
-   */
   terms: string[];
 }
 
@@ -40,19 +34,13 @@ export function findAgent(id: string | null | undefined): Agent | undefined {
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** Matches any of the agent's terms, not glued to a longer word (`claude` in `claudes`). */
 export function termPattern(agent: Agent): RegExp {
   const alts = [...agent.terms].sort((a, b) => b.length - a.length).map(escape);
   return new RegExp(`(?<![\\w-])(?:${alts.join('|')})(?![\\w-])`, 'g');
 }
 
-/** The `<agent>` placeholder of agent prompts. */
 export const AGENT_PLACEHOLDER = '<agent>';
 
-/**
- * Prompt text for one agent: `<agent>` becomes its command inside `code`
- * runs (odd backtick runs) and its name elsewhere.
- */
 export function fillAgent(text: string, agent: Agent): string {
   return text
     .split('`')

@@ -8,7 +8,9 @@
 //! [`Source::Terminal`]) counts rows in content and keeps a selection across
 //! a scroll.
 //! A [`Source::Screen`] region is the identity case: row 0 is its rect's
-//! top.
+//! top. A region's rect is a pane's inner text area, so borders and titles
+//! are out of any selection by construction. What is highlighted is what is
+//! copied: whole glyphs, a wide one taken whole when any of its cells is in.
 
 use std::rc::Rc;
 
@@ -17,8 +19,6 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// The pane a region is. One region per id per frame, so a selection can
-/// find its region again in the next frame after a redraw moved it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionId {
     InstancesTree,
@@ -28,9 +28,7 @@ pub enum RegionId {
     PortsTable,
     MachinesTable,
     InboxList,
-    /// The thread pane's pinned header (screen cells: it never scrolls).
     InboxHeader,
-    /// The thread pane's scrolling feed.
     InboxThread,
     Terminal,
     ConfigLeft,
@@ -38,54 +36,28 @@ pub enum RegionId {
     TextModal,
 }
 
-/// Where a region's text comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
-    /// The cells of the rect in the frame buffer, as drawn.
     Screen,
-    /// A scrolled document whose every rendered row the draw had: `rows[scroll]`
-    /// is the rect's top. Positions are content rows, so a selection outlives
-    /// a scroll and can span rows that are off screen. `Rc`: the region is
-    /// cloned per mouse event and frame.
     Rows { scroll: usize, rows: Rc<[RowText]> },
-    /// The integrated terminal's vt100 screen, rows counted from the oldest
-    /// scrollback line ([`terminal_top`]): `top` is the row at the rect's
-    /// top. Output scrolling lines into the scrollback leaves a row's number
-    /// on the same text, so new output doesn't drift a selection, until the
-    /// scrollback is full and drops its oldest line per new one (then the
-    /// text shifts up one row under it), or the child redraws in place
-    /// (clear, full-screen apps): the numbers stay, the text under them
-    /// changes. Either way the highlight and the copy read the same rows.
-    /// The text is read from vt100 ([`extract_terminal`]), not the frame.
     Terminal { top: usize },
 }
 
-/// How a [`RowText`] continues the row before it when copied.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Join {
-    /// It doesn't: a line of its own.
     #[default]
     Newline,
-    /// A word-wrap break, which dropped the space there: one space.
     Space,
-    /// A word split mid-way, or a code row broken at the width keeping
-    /// every space: nothing.
     Tight,
 }
 
-/// What a renderer knows about one row it wrapped (`markdown::wrap_rows`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RowMeta {
     pub join: Join,
-    /// Display columns of decoration leading the row (a hanging indent, the
-    /// `│ ` of a quote): not text a continuation contributes to its line.
     pub prefix: u16,
-    /// Trailing columns of padding that aren't text (a code block's tint).
     pub fill: u16,
 }
 
-/// One row of a [`Source::Rows`] document: its text as drawn (minus
-/// [`RowMeta::fill`]) and how it joins the row before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowText {
     pub text: String,
@@ -94,21 +66,17 @@ pub struct RowText {
 }
 
 impl RowText {
-    /// A line of its own (config, inspect, help, logs: one row per line).
     pub fn plain(text: impl Into<String>) -> Self {
         Self { text: text.into(), join: Join::Newline, prefix: 0 }
     }
 
     pub fn new(line: &Line, meta: RowMeta) -> Self {
         let mut text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        // The fill is spaces, a byte a column.
         text.truncate(text.len().saturating_sub(meta.fill as usize));
         Self { text, join: meta.join, prefix: meta.prefix }
     }
 }
 
-/// A selectable area of the last frame. `rect` is a pane's *inner* text area,
-/// so its borders and title are out of any selection by construction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Region {
     pub id: RegionId,
@@ -116,9 +84,6 @@ pub struct Region {
     pub source: Source,
 }
 
-/// A cell in region coordinates. `row` first, so the derived order is
-/// reading order; `usize` because a content row ([`Source::Rows`], the
-/// terminal's scrollback) can lie far past the visible rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pos {
     pub row: usize,
@@ -130,10 +95,6 @@ impl Region {
         self.rect.contains(Position::new(col, row))
     }
 
-    /// The position under screen cell `(col, row)`, clamped to the region so
-    /// a drag past its edge never leaves it: above the rect is its first
-    /// visible cell, below it its last (the whole rest of the stream), left
-    /// or right of it the edge column of that row.
     pub fn pos_at(&self, col: u16, row: u16) -> Pos {
         let r = self.rect;
         let top = self.scroll();
@@ -147,7 +108,6 @@ impl Region {
         Pos { row: top + (row - r.y) as usize, col }
     }
 
-    /// The region row at the rect's top.
     pub fn scroll(&self) -> usize {
         match self.source {
             Source::Screen => 0,
@@ -156,26 +116,19 @@ impl Region {
         }
     }
 
-    /// Screen row of region row `row`, `None` when it isn't on screen.
     fn screen_row(&self, row: usize) -> Option<u16> {
         let on = row.checked_sub(self.scroll()).filter(|&r| r < self.rect.height as usize);
         on.map(|r| self.rect.y + r as u16)
     }
 }
 
-/// A press inside a region that may become a selection: the first drag to
-/// another cell turns it into one; released in place it was a click.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub region: RegionId,
     pub anchor: Pos,
-    /// Screen cell pressed, to tell a drag from a click.
     pub at: (u16, u16),
 }
 
-/// A stream selection from `anchor` (where the drag began) to `head` (where
-/// the pointer is), both inclusive, in `region`'s coordinates. `dragging`
-/// while the button is held; it stays shown after release until cleared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
     pub region: RegionId,
@@ -185,7 +138,6 @@ pub struct Selection {
 }
 
 impl Selection {
-    /// `(from, to)` in reading order, whichever way the drag went.
     pub fn range(&self) -> (Pos, Pos) {
         ordered(self.anchor, self.head)
     }
@@ -195,9 +147,6 @@ pub fn ordered(a: Pos, b: Pos) -> (Pos, Pos) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
-/// The inclusive column span the stream `from..=to` covers on `row` of a
-/// `width`-column region: a partial first row, full middle rows, a partial
-/// last row; `None` off the range.
 pub fn row_span(from: Pos, to: Pos, row: usize, width: u16) -> Option<(u16, u16)> {
     if row < from.row || row > to.row || width == 0 {
         return None;
@@ -207,10 +156,6 @@ pub fn row_span(from: Pos, to: Pos, row: usize, width: u16) -> Option<(u16, u16)
     (start <= end).then_some((start, end.min(width - 1)))
 }
 
-/// The glyphs of screen row `y` within `rect` as `(column from rect.x,
-/// width, symbol)`. A wide glyph's continuation cells (ratatui resets them
-/// to `" "`; some widgets leave `""`) are skipped, so they neither
-/// duplicate text nor add a space.
 fn glyphs(buf: &Buffer, rect: Rect, y: u16) -> Vec<(u16, u16, &str)> {
     let mut out = Vec::new();
     let mut x = rect.x;
@@ -224,9 +169,6 @@ fn glyphs(buf: &Buffer, rect: Rect, y: u16) -> Vec<(u16, u16, &str)> {
     out
 }
 
-/// The text of the stream `from..=to` of `rect` in `buf`: one line per row,
-/// trailing spaces trimmed, joined with `\n`. A wide glyph is taken whole
-/// when any of its cells is selected.
 pub fn extract_screen(buf: &Buffer, rect: Rect, from: Pos, to: Pos) -> String {
     let rect = rect.intersection(buf.area);
     let region = Region { id: RegionId::Detail, rect, source: Source::Screen };
@@ -245,16 +187,6 @@ pub fn extract_screen(buf: &Buffer, rect: Rect, from: Pos, to: Pos) -> String {
     lines.join("\n")
 }
 
-/// The text of the stream `from..=to` of a [`Source::Rows`] document shown
-/// `width` columns wide, from its rows rather than the screen, so rows
-/// scrolled out of view are copied too. Rows join as their [`Join`] says,
-/// a continuation without its `prefix` decoration; trailing spaces are
-/// trimmed per line, not at a [`Join::Tight`] break (they're code).
-///
-/// A row reaching the last visible column (always a middle row; the last
-/// one when the drag got to the right edge) is taken to its end: a line
-/// wider than the pane (config, inspect: `Paragraph` cuts them at the edge)
-/// is copied whole instead of cut where the pane happens to end.
 pub fn extract_rows(rows: &[RowText], width: u16, from: Pos, to: Pos) -> String {
     let mut out = String::new();
     let last = to.row.min(rows.len().saturating_sub(1));
@@ -288,9 +220,6 @@ fn trim_line_end(s: &mut String) {
     s.truncate(s.trim_end_matches(' ').len());
 }
 
-/// The glyphs of `text` covering display columns `start..=end`, a wide one
-/// whole when any of its cells is in (as [`extract_screen`] does); a
-/// zero-width one goes with the glyph before it.
 fn cols(text: &str, start: usize, end: usize) -> String {
     let mut out = String::new();
     let (mut x, mut taken) = (0usize, false);
@@ -311,8 +240,6 @@ fn cols(text: &str, start: usize, end: usize) -> String {
     out
 }
 
-/// The number of `screen`'s scrollback lines, which vt100 doesn't expose:
-/// the offset clamps to it. The view is put back.
 fn scrollback_len(screen: &mut vt100::Screen) -> usize {
     let offset = screen.scrollback();
     screen.set_scrollback(usize::MAX);
@@ -321,20 +248,10 @@ fn scrollback_len(screen: &mut vt100::Screen) -> usize {
     len
 }
 
-/// The [`Source::Terminal`] row shown at the top of `screen`'s view: the
-/// scrollback lines above it. The alternate screen has no scrollback, so
-/// there it is 0 and rows are screen rows.
 pub fn terminal_top(screen: &mut vt100::Screen) -> usize {
     scrollback_len(screen) - screen.scrollback()
 }
 
-/// The text of the stream `from..=to` of a [`Source::Terminal`] screen,
-/// rows past the view included: the view is moved over them a screenful at
-/// a time (vt100 reads only what is in view) and put back. Lines vt100
-/// wrapped join without a break, like [`vt100::Screen::contents_between`],
-/// which reads each screenful. Trailing spaces are trimmed per line, like
-/// every source, and so are trailing blank lines: the rows below a shell's
-/// cursor that a drag past the bottom takes in are nothing to paste.
 pub fn extract_terminal(screen: &mut vt100::Screen, from: Pos, to: Pos) -> String {
     let (rows, cols) = screen.size();
     if rows == 0 {
@@ -345,7 +262,6 @@ pub fn extract_terminal(screen: &mut vt100::Screen, from: Pos, to: Pos) -> Strin
     let mut out = String::new();
     let mut row = from.row;
     while row <= last {
-        // The view with `row` at its top, or as high as it goes.
         screen.set_scrollback(len.saturating_sub(row));
         let top = len - screen.scrollback();
         let (r0, r1) = ((row - top) as u16, (last.min(top + rows as usize - 1) - top) as u16);
@@ -353,8 +269,6 @@ pub fn extract_terminal(screen: &mut vt100::Screen, from: Pos, to: Pos) -> Strin
         let end = top + r1 as usize == to.row;
         let c1 = if end { to.col.saturating_add(1).min(cols) } else { cols };
         out.push_str(&screen.contents_between(r0, c0, r1, c1));
-        // A screenful's last row carries no break of its own; the last
-        // one read needs none.
         if top + (r1 as usize) < last && !screen.row_wrapped(r1) {
             out.push('\n');
         }
@@ -365,9 +279,6 @@ pub fn extract_terminal(screen: &mut vt100::Screen, from: Pos, to: Pos) -> Strin
     lines.join("\n").trim_end_matches('\n').to_string()
 }
 
-/// The selected text of `region` as drawn in `buf`. Not a
-/// [`Source::Terminal`]'s, which the frame doesn't hold: that is
-/// [`extract_terminal`]'s, over the session's screen.
 pub fn extract(buf: &Buffer, region: &Region, sel: &Selection) -> String {
     let (from, to) = sel.range();
     match &region.source {
@@ -377,13 +288,10 @@ pub fn extract(buf: &Buffer, region: &Region, sel: &Selection) -> String {
     }
 }
 
-/// Reverse the selected cells of `region` in `buf`, whole glyphs like
-/// [`extract_screen`], so what's highlighted is what gets copied.
 pub fn highlight(buf: &mut Buffer, region: &Region, sel: &Selection) {
     let (from, to) = sel.range();
     let rect = region.rect.intersection(buf.area);
     let reversed = Style::default().add_modifier(Modifier::REVERSED);
-    // Only the rows on screen: a scrolled selection may start above it.
     let top = from.row.max(region.scroll());
     let bottom = to.row.min(region.scroll() + rect.height as usize);
     for row in top..=bottom {
@@ -413,8 +321,6 @@ mod tests {
         Pos { row, col }
     }
 
-    /// A buffer with `rows` drawn at `(1, 1)`, inside a 1-cell frame of
-    /// `#`, and the inner rect they fill.
     fn framed(rows: &[&str], width: u16) -> (Buffer, Rect) {
         let inner = Rect::new(1, 1, width, rows.len() as u16);
         let mut buf = Buffer::filled(Rect::new(0, 0, width + 2, inner.height + 2), ratatui::buffer::Cell::new("#"));
@@ -444,23 +350,17 @@ mod tests {
     #[test]
     fn multi_row_partial_ends_and_trim() {
         let (buf, r) = framed(&["first line", "middle", "last line"], 12);
-        // From "line" on row 0 to "la" on row 2; the middle row is whole,
-        // and nothing of the `#` frame gets in.
         let (from, to) = sel(pos(2, 1), pos(0, 6)).range();
-        assert_eq!(extract_screen(&buf, r, from, to), "line\nmiddle\nla");
-        // Trailing blanks of a full row are trimmed, a selected run of
-        // blanks alone is an empty line.
-        assert_eq!(extract_screen(&buf, r, pos(1, 0), pos(2, 11)), "middle\nlast line");
-        assert_eq!(extract_screen(&buf, r, pos(1, 7), pos(1, 11)), "");
+        assert_eq!(extract_screen(&buf, r, from, to), "line\nmiddle\nla", "the middle row whole, none of the `#` frame");
+        assert_eq!(extract_screen(&buf, r, pos(1, 0), pos(2, 11)), "middle\nlast line", "trailing blanks trimmed");
+        assert_eq!(extract_screen(&buf, r, pos(1, 7), pos(1, 11)), "", "a run of blanks alone is an empty line");
     }
 
     #[test]
     fn wide_glyphs_are_taken_whole_once() {
         let (buf, r) = framed(&["a日本b"], 8);
         assert_eq!(extract_screen(&buf, r, pos(0, 0), pos(0, 7)), "a日本b");
-        // Starting on 日's continuation cell or ending on 本's first one
-        // still takes the glyph, once.
-        assert_eq!(extract_screen(&buf, r, pos(0, 2), pos(0, 3)), "日本");
+        assert_eq!(extract_screen(&buf, r, pos(0, 2), pos(0, 3)), "日本", "from 日's continuation cell to 本's first one");
         assert_eq!(extract_screen(&buf, r, pos(0, 4), pos(0, 4)), "本");
     }
 
@@ -468,12 +368,10 @@ mod tests {
     fn pos_at_clamps_to_the_region() {
         let region = Region { id: RegionId::Detail, rect: Rect::new(5, 3, 10, 4), source: Source::Screen };
         assert_eq!(region.pos_at(7, 4), pos(1, 2));
-        // Left / right of it: the edge column of that row.
-        assert_eq!(region.pos_at(0, 4), pos(1, 0));
+        assert_eq!(region.pos_at(0, 4), pos(1, 0), "left of it: the edge column of that row");
         assert_eq!(region.pos_at(50, 4), pos(1, 9));
-        // Above: the start; below: the end.
-        assert_eq!(region.pos_at(9, 0), pos(0, 0));
-        assert_eq!(region.pos_at(0, 30), pos(3, 9));
+        assert_eq!(region.pos_at(9, 0), pos(0, 0), "above: the start");
+        assert_eq!(region.pos_at(0, 30), pos(3, 9), "below: the end");
         assert!(region.contains(5, 3) && !region.contains(15, 3) && !region.contains(5, 7));
     }
 
@@ -501,16 +399,14 @@ mod tests {
             row("│  cd", Join::Tight, 2),
             row("plain", Join::Newline, 0),
         ];
-        // Whole: a continuation drops its prefix, a soft break gets one
-        // space, a hard one keeps the code's spaces at the break.
-        assert_eq!(extract_rows(&rows, 9, pos(0, 0), pos(4, 8)), "• one two three\n│ ab  cd\nplain");
-        // Partial ends cut by display column; the joined row's cut counts
-        // its prefix columns (dropped) like the screen shows them.
-        assert_eq!(extract_rows(&rows, 9, pos(0, 6), pos(1, 3)), "two th");
-        // Starting on a continuation, there's nothing to join: as shown.
-        assert_eq!(extract_rows(&rows, 9, pos(1, 0), pos(1, 6)), "  three");
-        // Past the content: up to its end.
-        assert_eq!(extract_rows(&rows, 9, pos(4, 0), pos(9, 8)), "plain");
+        assert_eq!(
+            extract_rows(&rows, 9, pos(0, 0), pos(4, 8)),
+            "• one two three\n│ ab  cd\nplain",
+            "a continuation drops its prefix, a soft break gets one space, a tight one keeps the code's spaces"
+        );
+        assert_eq!(extract_rows(&rows, 9, pos(0, 6), pos(1, 3)), "two th", "a joined row's cut counts its dropped prefix columns");
+        assert_eq!(extract_rows(&rows, 9, pos(1, 0), pos(1, 6)), "  three", "starting on a continuation: as shown");
+        assert_eq!(extract_rows(&rows, 9, pos(4, 0), pos(9, 8)), "plain", "past the content: up to its end");
         assert_eq!(extract_rows(&[], 9, pos(0, 0), pos(3, 3)), "");
     }
 
@@ -519,8 +415,7 @@ mod tests {
         let rows = [RowText::plain("key = \"a very long value\""), RowText::plain("x = 日本語")];
         assert_eq!(extract_rows(&rows, 8, pos(0, 0), pos(0, 7)), "key = \"a very long value\"");
         assert_eq!(extract_rows(&rows, 8, pos(0, 0), pos(0, 2)), "key");
-        // A middle row is whole; wide glyphs count two columns, taken whole.
-        assert_eq!(extract_rows(&rows, 8, pos(0, 6), pos(1, 4)), "\"a very long value\"\nx = 日");
+        assert_eq!(extract_rows(&rows, 8, pos(0, 6), pos(1, 4)), "\"a very long value\"\nx = 日", "a middle row is whole");
         assert_eq!(extract_rows(&rows, 8, pos(1, 5), pos(1, 6)), "日本");
     }
 
@@ -538,11 +433,10 @@ mod tests {
         assert_eq!(region.pos_at(2, 2), pos(6, 1));
         assert_eq!(region.pos_at(2, 0), pos(5, 0), "above: the first visible row");
         assert_eq!(region.pos_at(2, 9), pos(7, 3), "below: the last visible row");
-        // Highlighted only where on screen: rows 5-7 of a 2..=9 selection.
         let (mut buf, _) = framed(&["r5", "r6", "r7"], 4);
         highlight(&mut buf, &region, &sel(pos(2, 0), pos(9, 1)));
         let rev = |x, y| buf[(x, y)].modifier.contains(Modifier::REVERSED);
-        assert!((1..5).all(|x| (1..4).all(|y| rev(x, y))));
+        assert!((1..5).all(|x| (1..4).all(|y| rev(x, y))), "rows 5-7 of a 2..=9 selection, only where on screen");
         assert!(!rev(0, 1) && !rev(1, 4) && !rev(1, 0));
     }
 
@@ -552,21 +446,19 @@ mod tests {
         for i in 0..8 {
             parser.process(format!("line {i}\r\n").as_bytes());
         }
-        // 3 rows: "line 6", "line 7", the cursor's empty row; 6 lines above.
         let screen = parser.screen_mut();
         assert_eq!(terminal_top(screen), 6);
         screen.set_scrollback(2);
         assert_eq!(terminal_top(screen), 4);
-        // From the middle of row 1 to row 7, scrolled out of view both ends,
-        // read a screenful at a time; the view is put back.
         assert_eq!(extract_terminal(screen, pos(1, 2), pos(7, 3)), "ne 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline");
-        assert_eq!(screen.scrollback(), 2);
+        assert_eq!(screen.scrollback(), 2, "the view is put back");
         assert_eq!(extract_terminal(screen, pos(6, 0), pos(6, 9)), "line 6");
-        assert_eq!(extract_terminal(screen, pos(0, 0), pos(99, 9)).lines().count(), 8, "clamped to the last row");
-        // A line vt100 wrapped joins without a break.
+        let past_the_bottom = extract_terminal(screen, pos(0, 0), pos(99, 9));
+        assert_eq!(past_the_bottom.lines().count(), 8, "clamped to the last row");
+        assert!(past_the_bottom.ends_with("line 7"), "the blank rows below the cursor are trimmed: {past_the_bottom:?}");
         let mut parser = vt100::Parser::new(3, 4, 0);
         parser.process(b"abcdefg\r\nxy");
-        assert_eq!(extract_terminal(parser.screen_mut(), pos(0, 1), pos(2, 3)), "bcdefg\nxy");
+        assert_eq!(extract_terminal(parser.screen_mut(), pos(0, 1), pos(2, 3)), "bcdefg\nxy", "a line vt100 wrapped joins without a break");
     }
 
     #[test]
@@ -575,9 +467,8 @@ mod tests {
         let region = Region { id: RegionId::Detail, rect: r, source: Source::Screen };
         highlight(&mut buf, &region, &sel(pos(1, 3), pos(0, 2)));
         let rev = |x, y| buf[(x, y)].modifier.contains(Modifier::REVERSED);
-        // Row 0 from col 2 to the end, row 1 up to col 3: 日 (cols 2-3) whole.
         let got: Vec<(u16, u16)> =
             (0..buf.area.height).flat_map(|y| (0..buf.area.width).map(move |x| (x, y))).filter(|&(x, y)| rev(x, y)).collect();
-        assert_eq!(got, [(3, 1), (4, 1), (1, 2), (2, 2), (3, 2), (4, 2)]);
+        assert_eq!(got, [(3, 1), (4, 1), (1, 2), (2, 2), (3, 2), (4, 2)], "row 0 from col 2, row 1 up to col 3 with 日 whole");
     }
 }

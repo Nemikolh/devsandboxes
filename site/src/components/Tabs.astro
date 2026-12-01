@@ -2,18 +2,17 @@
 // Accessible tabs (WAI-ARIA tabs pattern, automatic activation). Each tab's
 // panel is the named slot matching its `id`. Rendered with every panel but
 // the first `hidden`, so without JS the first panel still reads correctly.
+// The component's `id` prefixes element ids, so it is unique on the page; a
+// tab's `id` is unique within the component.
 
 export interface Tab {
-  /** Slot name and id suffix; unique within this component. */
   id: string;
   label: string;
 }
 
 interface Props {
-  /** Prefix for element ids; unique on the page. */
   id: string;
   tabs: Tab[];
-  /** Accessible name of the tab list. */
   label: string;
 }
 

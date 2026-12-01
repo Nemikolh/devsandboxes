@@ -15,8 +15,6 @@ interface Props {
   size?: number;
 }
 
-// Exhaustive over `EXAMPLE_ICONS`: adding a name there without a component here
-// is a type error, so frontmatter icons can't silently render nothing.
 const ICONS: Record<ExampleIconName, typeof Database> = {
   'git-branch': GitBranch,
   database: Database,

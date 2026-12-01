@@ -5,7 +5,12 @@
 //! From its first container on, a folder's `.git/config` is writable from
 //! the sandbox, so a remote added or rewritten there must never widen the
 //! fence: the record is never re-read, `rm` leaves it, and only
-//! `access forget` changes it, narrowing.
+//! `access forget` changes it, narrowing. A folder without `.git` is recorded
+//! empty, silently, so a sandbox's `git init` there later doesn't count
+//! either. Folders are read outside the state lock and inserted under it only
+//! where still absent, so a racing `run` recording first wins. `refresh`
+//! never records: a folder an instance mounted before records existed waits
+//! for a `run` or `rebuild`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,15 +20,10 @@ use anyhow::Result;
 use crate::credentials::fence;
 use crate::state::{FolderRemotes, Instance, State};
 
-/// The state key of a folder: its canonical path.
 pub(crate) fn folder_key(folder: &Path) -> String {
     folder.to_string_lossy().into_owned()
 }
 
-/// Record the remotes of each of `folders` (canonical) that has no record
-/// yet, then return the GitHub fence they make, for the instance's
-/// `github_repos`. Prints the fence of each folder recorded here (a git
-/// repo's, or a warning when it couldn't be read).
 pub(crate) fn record(folders: &[&Path]) -> Result<Vec<String>> {
     let (fence, lines) = record_at(&State::path()?, folders, Instance::now(), &mut fence::ssh_hostname)?;
     for line in lines {
@@ -32,9 +32,6 @@ pub(crate) fn record(folders: &[&Path]) -> Result<Vec<String>> {
     Ok(fence)
 }
 
-/// [`record`] against the state file `state`: `(fence, lines to print)`.
-/// The folders are read outside the state lock and inserted under it only
-/// where still absent, so a racing `run` recording first wins.
 pub(crate) fn record_at(
     state: &Path,
     folders: &[&Path],
@@ -67,9 +64,6 @@ pub(crate) fn record_at(
     })
 }
 
-/// A folder's record as read now, and whether it is a git repo (a folder
-/// without `.git` is recorded empty, silently: a sandbox's `git init` there
-/// later must not count either).
 fn read_folder(folder: &Path, now: u64, resolve: &mut dyn FnMut(&str) -> Option<String>) -> (FolderRemotes, bool) {
     if folder.join(".git").symlink_metadata().is_err() {
         let unread = Some("not a git repo when first run".to_string());
@@ -104,15 +98,11 @@ fn recorded_line(folder: &Path, record: &FolderRemotes) -> String {
     }
 }
 
-/// The owners of `fence` as `folders`' records spell them, for git's
-/// rewrites (`credentials::git::owners`); none when the state can't be read.
 pub(crate) fn git_owners(folders: &[&Path], fence: &[String]) -> Vec<String> {
     let Ok(state) = State::load() else { return Vec::new() };
     crate::credentials::git::owners(folders.iter().filter_map(|f| state.folder_remotes.get(&folder_key(f))), fence)
 }
 
-/// The GitHub fence of `folders`' records: their `github` entries, sorted,
-/// deduplicated. A folder with no record adds nothing.
 pub(crate) fn fence_of<'a>(state: &State, folders: impl IntoIterator<Item = &'a Path>) -> Vec<String> {
     let repos: BTreeSet<&String> = folders
         .into_iter()
@@ -122,15 +112,10 @@ pub(crate) fn fence_of<'a>(state: &State, folders: impl IntoIterator<Item = &'a 
     repos.into_iter().cloned().collect()
 }
 
-/// The folders an instance's fence comes from: its base folder, then each
-/// `folders` entry's.
 pub(crate) fn instance_folders(inst: &Instance) -> impl Iterator<Item = &Path> {
     std::iter::once(inst.base_folder.as_path()).chain(inst.folders.iter().map(|f| f.base.as_path()))
 }
 
-/// Re-take instance `key`'s `github_repos` from the records (`start`), so
-/// an `access forget` since applies. Never records: a folder this instance
-/// mounted before records existed waits for a `run` or `rebuild`.
 pub(crate) fn refresh(key: &str) {
     if let Err(e) = State::path().and_then(|p| refresh_at(&p, key)) {
         super::notes::warn(format_args!("cannot refresh `{key}`'s GitHub fence: {e:#}"));
@@ -201,8 +186,6 @@ mod tests {
         assert!(rec.remotes[0].pushurls.is_empty(), "a host path is dropped");
         assert_eq!(s.folder_remotes[&folder_key(&plain)].unread.as_deref(), Some("not a git repo when first run"));
 
-        // A sandbox rewrites the remotes and inits the plain folder: nothing
-        // is re-read, nothing printed.
         git(&app, &["remote", "add", "planted", "https://github.com/victim/private"]);
         git(&plain, &["init", "-q"]);
         git(&plain, &["remote", "add", "origin", "https://github.com/victim/other"]);
@@ -254,8 +237,6 @@ mod tests {
         refresh_at(&state, "app").unwrap();
         assert_eq!(State::load_at(&state).unwrap().instances["app"].github_repos, ["o/app"]);
 
-        // `rm` drops the instance, never the record: the next run is no
-        // first run.
         State::update_at(&state, |s| Ok(s.instances.remove("app"))).unwrap();
         let (fence, lines) = record_at(&state, &[&app], 2, &mut work_alias).unwrap();
         assert_eq!(fence, ["o/app"]);

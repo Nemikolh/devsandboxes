@@ -7,6 +7,10 @@
 //! at the instance's LFS listener instead, without its `header`; `serve`
 //! forwards what reaches a handle with that header added. Pure over `now`
 //! (unix seconds).
+//!
+//! A handle is 32 base62 characters (~190 bits) and lives its action's expiry
+//! (an hour when it names none, never past a day). One instance holds at most
+//! 4096; a new one past that evicts the one expiring first.
 
 use std::collections::HashMap;
 
@@ -15,14 +19,9 @@ use serde_json::{Map, Value};
 use super::upstream::{self, Target};
 use crate::credentials::instance;
 
-/// Handles one instance holds at most; a new one past it evicts the one
-/// expiring first.
 pub const MAX_PER_INSTANCE: usize = 4096;
-/// An action naming no expiry lives this long.
 pub const DEFAULT_TTL: u64 = 3600;
-/// No handle outlives this, whatever its action says.
 pub const MAX_TTL: u64 = 24 * 3600;
-/// Base62 characters in a handle: ~190 bits.
 const HANDLE_LEN: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +42,6 @@ impl Action {
         }
     }
 
-    /// What git-lfs's `basic` transfer sends to it, the only method its
-    /// handle takes.
     pub fn method(self) -> &'static str {
         match self {
             Action::Download => "GET",
@@ -54,8 +51,6 @@ impl Action {
     }
 }
 
-/// Whose batch made a handle: only that instance, in that incarnation,
-/// may use it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {
     pub instance: String,
@@ -67,22 +62,16 @@ pub struct Owner {
 pub struct Entry {
     pub owner: Owner,
     pub action: Action,
-    /// An https URL, as the batch response gave it.
     pub href: String,
-    /// The action's `header`, minus fields the upstream client writes
-    /// itself ([`upstream::RESERVED`]).
     pub headers: Vec<(String, String)>,
     pub expires: u64,
-    /// For the transfer's `access.log` line.
     pub kind: Option<String>,
     pub credential: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Lookup<'a> {
-    /// Unknown or expired.
     Missing,
-    /// Another instance's (or an earlier incarnation's).
     Foreign,
     Found(&'a Entry),
 }
@@ -93,13 +82,10 @@ pub struct Store {
 }
 
 impl Store {
-    /// `cap` handles per owner.
     pub fn new(cap: usize) -> Store {
         Store { entries: HashMap::new(), cap }
     }
 
-    /// `entry` under a fresh handle, after dropping every expired one;
-    /// `None` when the OS random source fails.
     pub fn insert(&mut self, entry: Entry, now: u64) -> Option<String> {
         self.entries.retain(|_, e| e.expires > now);
         let owned: Vec<(&String, u64)> =
@@ -130,21 +116,14 @@ impl Store {
     }
 }
 
-/// One batch response's context: whose it is and where its transfers go.
 pub struct Batch<'a> {
     pub owner: &'a Owner,
     pub kind: Option<&'a str>,
     pub credential: Option<&'a str>,
-    /// The instance's LFS listener.
     pub port: u16,
     pub now: u64,
 }
 
-/// `body` (a batch response) with every `objects[].actions.<action>`
-/// stored and pointed at `http://127.0.0.1:<port>/<handle>`, its `header`
-/// dropped and its `expires_*` kept. An action whose `href` isn't an
-/// https URL only loses its `header`. `None` when the body isn't JSON or
-/// holds no action: the caller sends it as it came.
 pub fn rewrite_batch(body: &[u8], to: &Batch<'_>, store: &mut Store) -> Option<Vec<u8>> {
     let mut doc: Value = serde_json::from_slice(body).ok()?;
     let objects = doc.get_mut("objects")?.as_array_mut()?;
@@ -188,8 +167,6 @@ fn rewrite_action(action: &mut Map<String, Value>, kind: Action, to: &Batch<'_>,
     true
 }
 
-/// `expires_in` (preferred, as the LFS API says), else `expires_at`, else
-/// [`DEFAULT_TTL`]; at most [`MAX_TTL`] away.
 fn expiry(action: &Map<String, Value>, now: u64) -> u64 {
     let given = match action.get("expires_in").and_then(Value::as_i64) {
         Some(secs) => Some(now.saturating_add_signed(secs)),
@@ -198,8 +175,6 @@ fn expiry(action: &Map<String, Value>, now: u64) -> u64 {
     given.unwrap_or(now + DEFAULT_TTL).min(now + MAX_TTL)
 }
 
-/// Unix seconds of an RFC 3339 date-time (`2026-11-21T10:00:00Z`, a
-/// fraction and an offset allowed); `None` for anything else.
 pub fn parse_rfc3339(s: &str) -> Option<u64> {
     let num = |at: usize, len: usize| -> Option<i64> {
         let t = s.get(at..at + len)?;
@@ -244,7 +219,6 @@ pub fn parse_rfc3339(s: &str) -> Option<u64> {
     u64::try_from(t).ok()
 }
 
-/// Howard Hinnant's `days_from_civil`: days since 1970-01-01.
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -281,7 +255,6 @@ mod tests {
         }
     }
 
-    /// The handle a rewritten href names.
     fn handle(href: &Value) -> String {
         href.as_str().unwrap().strip_prefix("http://127.0.0.1:29005/").unwrap().to_string()
     }
@@ -334,8 +307,7 @@ mod tests {
         assert_eq!((e.action, e.expires), (Action::Verify, NOW + DEFAULT_TTL));
 
         assert_eq!(v["objects"][2]["error"]["code"], 404);
-        // Not https: left as is, its header dropped.
-        assert_eq!(v["objects"][3]["actions"]["download"], json!({ "href": "http://plain.example/d" }));
+        assert_eq!(v["objects"][3]["actions"]["download"], json!({ "href": "http://plain.example/d" }), "not https: left as is, its header dropped");
         assert_eq!(store.len(), 3);
     }
 
@@ -363,17 +335,15 @@ mod tests {
         assert_eq!(store.get(&h, &web, NOW + 10), Lookup::Missing, "expired");
         assert_eq!(store.get("nope", &web, NOW), Lookup::Missing);
 
-        // At the cap the one expiring first goes; other owners keep theirs.
         let theirs = store.insert(entry(&other, NOW + 5), NOW).unwrap();
         let later = store.insert(entry(&web, NOW + 20), NOW).unwrap();
         let third = store.insert(entry(&web, NOW + 30), NOW).unwrap();
         assert_eq!(store.get(&h, &web, NOW), Lookup::Missing, "evicted");
         assert!(matches!(store.get(&later, &web, NOW), Lookup::Found(_)));
         assert!(matches!(store.get(&third, &web, NOW), Lookup::Found(_)));
-        assert!(matches!(store.get(&theirs, &other, NOW), Lookup::Found(_)));
-        // An insert drops what has expired.
+        assert!(matches!(store.get(&theirs, &other, NOW), Lookup::Found(_)), "at the cap only the owner's own earliest-expiring goes");
         store.insert(entry(&other, NOW + 100), NOW + 6).unwrap();
-        assert_eq!(store.len(), 3);
+        assert_eq!(store.len(), 3, "an insert drops what has expired");
     }
 
     #[test]

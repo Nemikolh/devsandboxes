@@ -3,7 +3,7 @@
 //! A feature is an OCI artifact (e.g. `ghcr.io/devcontainers/features/node:1`):
 //! a tar layer holding `devcontainer-feature.json` + `install.sh`. This module
 //! parses a feature ref, pulls the artifact from its registry by shelling out to
-//! `curl` (mirroring the project's shell-out-to-docker/git philosophy; no new
+//! `curl` (like the project's shell-out-to-docker/git approach; no new
 //! crates), caches the extraction per user, reads the metadata, and computes an
 //! install order from `installsAfter`. Building the derived image lives in the
 //! `run` command (`commands/run/image.rs`); this module stops at a [`ResolvedFeature`].
@@ -11,6 +11,24 @@
 //! A ref starting with `./`, `../` or `/` is instead a local folder with the
 //! same layout ([`FeatureSource::Local`]), resolved against the config dir and
 //! read in place: no download, no cache.
+//!
+//! The cache holds `<cache>/<registry>/<path>/<tag>/` and is taken as-is when
+//! populated: mutable tags don't refresh, clear the dir to re-pull. An
+//! extraction goes to a sibling temp dir renamed into place, so a killed fetch
+//! never leaves a half-populated cache, and a concurrent fetch that lost the
+//! race keeps the winner's. Small requests are capped by time; blobs use a
+//! stall guard (under 1 B/s for 30s) so large layers can finish. A sandbox's
+//! build-context dir is recreated on every call so a rebuild starts clean.
+//!
+//! Install order is a topological sort with an alphabetical (by full ref)
+//! tie-break among ready features, for determinism. An `installsAfter` entry
+//! is written without a tag and matched against a feature's ref sans tag
+//! first, then its bare id (the official CLI matches loosely); an entry not in
+//! the requested set is a soft dependency and ignored. Metadata is tolerant of
+//! unknown fields and only an option's `default` is acted on. A feature's
+//! `mounts` apply at `run`, where a sandbox mount with the same target wins;
+//! one `privileged` feature makes the whole container privileged, as in the
+//! official CLI.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -24,37 +42,20 @@ use crate::credentials::claim::{self, Claim};
 use crate::endpoints::{self, Endpoint};
 use crate::updates::{self, Update};
 
-/// The layer mediaType carrying a feature's tarball.
 const FEATURE_LAYER_MEDIA_TYPE: &str = "application/vnd.devcontainers.layer.v1+tar";
-/// The manifest mediaType we request.
 const MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
-/// Cap the TCP/TLS handshake so an unreachable host fails fast instead of
-/// blocking a fetch indefinitely.
 const CONNECT_TIMEOUT_SECS: &str = "10";
-/// Cap a whole small request (headers, manifest, token). Blobs use a stall
-/// guard instead so large layers aren't cut off mid-download.
 const REQUEST_MAX_TIME_SECS: &str = "60";
 
-/// A parsed OCI feature reference.
-///
-/// `ghcr.io/devcontainers/features/node:1` becomes `registry = "ghcr.io"`,
-/// `path = "devcontainers/features/node"`, `id = "node"`, `tag = "1"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureRef {
-    /// Registry host (with optional port), e.g. `ghcr.io`.
     pub registry: String,
-    /// Repository path under the registry, e.g. `devcontainers/features/node`.
     pub path: String,
-    /// Last path segment, e.g. `node`.
     pub id: String,
-    /// Tag, e.g. `1`. Defaults to `latest` when absent.
     pub tag: String,
 }
 
 impl FeatureRef {
-    /// Parse an OCI feature ref. Rejects local paths (see
-    /// [`FeatureSource::parse`]), refs without a registry host, and https
-    /// tarball URLs with a clear error.
     pub fn parse(input: &str) -> Result<Self> {
         let input = input.trim();
         if input.is_empty() {
@@ -68,9 +69,6 @@ impl FeatureRef {
         if is_local(input) || input.starts_with('.') {
             bail!("feature `{input}`: not an OCI reference (local folders start with `./`, `../` or `/`)");
         }
-
-        // The tag is after the last `:` only when that `:` sits after the last
-        // `/` — otherwise the colon is a registry port (`localhost:5000/x`).
         let (name, tag) = match input.rfind(':') {
             Some(colon) if colon > input.rfind('/').unwrap_or(0) => {
                 (&input[..colon], input[colon + 1..].to_string())
@@ -88,8 +86,6 @@ impl FeatureRef {
             .with_context(|| format!("feature `{input}`: missing registry host"))?;
         let path = segments.next().unwrap_or("");
 
-        // A registry host must look like one: it has a `.` (domain) or `:`
-        // (host:port) or is `localhost`, and the ref must carry a path after it.
         let looks_like_host =
             registry.contains('.') || registry.contains(':') || registry == "localhost";
         if path.is_empty() || !looks_like_host {
@@ -113,27 +109,19 @@ impl FeatureRef {
         })
     }
 
-    /// The ref with its tag stripped, e.g. `ghcr.io/devcontainers/features/node`.
-    /// Used to match `installsAfter` entries, which are written without a tag.
     pub fn without_tag(&self) -> String {
         format!("{}/{}", self.registry, self.path)
     }
 
-    /// The full ref including tag, e.g. `ghcr.io/devcontainers/features/node:1`.
     pub fn full(&self) -> String {
         format!("{}/{}:{}", self.registry, self.path, self.tag)
     }
 }
 
-/// Whether a ref names a local folder: `./`, `../` or an absolute path, the
-/// same forms `folder` accepts.
 fn is_local(input: &str) -> bool {
     input.starts_with("./") || input.starts_with("../") || input.starts_with('/')
 }
 
-/// Where a feature comes from: an OCI artifact, or a local folder holding
-/// `devcontainer-feature.json` + `install.sh`. `Local` keeps the path as
-/// written; [`FeatureSource::local_dir`] resolves it against the config dir.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeatureSource {
     Oci(FeatureRef),
@@ -141,7 +129,6 @@ pub enum FeatureSource {
 }
 
 impl FeatureSource {
-    /// Parse a config feature key: a local folder ref, else an OCI ref.
     pub fn parse(input: &str) -> Result<Self> {
         let input = input.trim();
         if is_local(input) {
@@ -150,11 +137,8 @@ impl FeatureSource {
         FeatureRef::parse(input).map(FeatureSource::Oci)
     }
 
-    /// A local feature's folder, resolved against `config_dir` (an absolute
-    /// ref stays as-is). `None` for OCI features.
     pub fn local_dir(&self, config_dir: &Path) -> Option<PathBuf> {
         match self {
-            // Drop `.` components so messages read `<dir>/features/x`.
             FeatureSource::Local(path) => Some(
                 path.components()
                     .filter(|c| *c != std::path::Component::CurDir)
@@ -164,9 +148,6 @@ impl FeatureSource {
         }
     }
 
-    /// Stable identity: the full OCI ref, or a local ref as written. Keys the
-    /// option map and orders ties in [`install_order`]; written form (not the
-    /// resolved path) so it doesn't depend on the cwd or `-C`.
     pub fn key(&self) -> String {
         match self {
             FeatureSource::Oci(r) => r.full(),
@@ -174,8 +155,6 @@ impl FeatureSource {
         }
     }
 
-    /// What `installsAfter` entries match: the OCI ref sans tag, or a local
-    /// ref as written. Also the `Id` in the install banner.
     pub fn without_tag(&self) -> String {
         match self {
             FeatureSource::Oci(r) => r.without_tag(),
@@ -184,10 +163,6 @@ impl FeatureSource {
     }
 }
 
-/// Problems with the sandbox's enabled features that can be found without a
-/// network or runtime: unparseable refs, and local folders that are missing or
-/// lack a readable `devcontainer-feature.json`. One message per problem, for
-/// config validation (`ls`, the dashboard) ahead of a build.
 pub fn feature_issues(
     config_dir: &Path,
     features: Option<&BTreeMap<String, crate::config::FeatureOptions>>,
@@ -208,11 +183,6 @@ pub fn feature_issues(
     issues
 }
 
-/// The bytes that fingerprint the sandbox's enabled local features: per
-/// feature (sorted by ref), the ref, then each file's relative path and
-/// contents in sorted path order. `None` when there are no local features, so
-/// OCI-only sandboxes keep their prior `build_hash`. A missing folder
-/// contributes a marker instead of failing (validation reports it).
 pub fn local_features_fingerprint(
     config_dir: &Path,
     features: Option<&BTreeMap<String, crate::config::FeatureOptions>>,
@@ -250,8 +220,6 @@ pub fn local_features_fingerprint(
     any.then_some(out)
 }
 
-/// Relative paths of every non-directory entry under `root/rel`, walked the
-/// way the build-context copy walks it (directories recursed, the rest read).
 fn collect_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(root.join(rel))? {
         let entry = entry?;
@@ -265,8 +233,6 @@ fn collect_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> std::io::Re
     Ok(())
 }
 
-/// Base cache dir (`$XDG_CACHE_HOME/devsandbox/features`, falling back to
-/// `$HOME/.cache/devsandbox/features`). Mirrors `State::path`'s style.
 fn cache_root() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -275,9 +241,6 @@ fn cache_root() -> Result<PathBuf> {
     Ok(base.join("devsandbox/features"))
 }
 
-/// A fresh build-context dir for a sandbox's derived image build, under the
-/// features cache root: `<cache_root>/`[`build_context_name`]. Recreated each
-/// call (any prior contents are removed) so a rebuild starts clean.
 pub fn build_context_dir(project: &str, sandbox: &str) -> Result<PathBuf> {
     let dir = cache_root()?.join(build_context_name(project, sandbox));
     if dir.exists() {
@@ -288,15 +251,10 @@ pub fn build_context_dir(project: &str, sandbox: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `build-<project>-<sandbox>`: `project` (the config root's
-/// `services::project_id`) keeps two roots' same-named sandboxes from
-/// clearing each other's build context mid-build.
 pub fn build_context_name(project: &str, sandbox: &str) -> String {
     format!("build-{project}-{sandbox}")
 }
 
-/// A feature's `devcontainer-feature.json`. Tolerant of unknown fields and
-/// missing values so new schema keys don't break parsing.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeatureMetadata {
@@ -312,40 +270,24 @@ pub struct FeatureMetadata {
     pub container_env: BTreeMap<String, String>,
     #[serde(default)]
     pub installs_after: Vec<String>,
-    /// A command to run at every container start (e.g. docker-in-docker's
-    /// `dockerd` launcher). Chained ahead of the image's own ENTRYPOINT in the
-    /// derived image; see `docs/architecture/instances/images-and-features.md`.
     #[serde(default)]
     pub entrypoint: Option<String>,
-    /// Mounts the feature asks the container to carry (e.g.
-    /// docker-outside-of-docker's host socket bind). Applied at `run`, where a
-    /// sandbox mount with the same target takes precedence.
     #[serde(default)]
     pub mounts: Vec<Mount>,
-    /// Whether the feature needs a privileged container (e.g.
-    /// docker-in-docker). One requesting feature makes the whole container
-    /// privileged, as in the official CLI.
     #[serde(default)]
     pub privileged: Option<bool>,
     #[serde(default, rename = "documentationURL")]
     pub documentation_url: Option<String>,
     #[serde(default)]
     customizations: Option<serde_json::Value>,
-    /// Validated at parse.
     #[serde(skip)]
     pub credentials: Vec<Claim>,
-    /// `customizations.devsandbox.updates`, validated at parse against
-    /// `mounts`.
     #[serde(skip)]
     pub updates: Vec<Update>,
-    /// `customizations.devsandbox.endpoints`, validated at parse, in name
-    /// order.
     #[serde(skip)]
     pub endpoints: Vec<Endpoint>,
 }
 
-/// One entry in a feature's `options` map. Only `default` is acted on for now;
-/// other keys (`type`, `description`, `proposals`, `enum`) are tolerated.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeatureOption {
@@ -371,8 +313,6 @@ impl FeatureMetadata {
     }
 }
 
-/// A fetched feature: its source, the dir holding its contents (the cache dir
-/// for OCI, the folder itself for local), and the parsed metadata.
 #[derive(Debug, Clone)]
 pub struct ResolvedFeature {
     pub source: FeatureSource,
@@ -381,19 +321,14 @@ pub struct ResolvedFeature {
 }
 
 impl ResolvedFeature {
-    /// See [`FeatureSource::key`].
     pub fn key(&self) -> String {
         self.source.key()
     }
 
-    /// See [`FeatureSource::without_tag`].
     pub fn without_tag(&self) -> String {
         self.source.without_tag()
     }
 
-    /// Bare id for loose `installsAfter` matching and the build-context dir
-    /// name: the OCI ref's last segment; for a local feature its metadata
-    /// `id`, else the folder name.
     pub fn id(&self) -> String {
         match &self.source {
             FeatureSource::Oci(r) => r.id.clone(),
@@ -406,8 +341,6 @@ impl ResolvedFeature {
     }
 }
 
-/// Resolve a feature: an OCI one is fetched into the per-user cache, a local
-/// one is read in place from its folder under `config_dir`.
 pub fn resolve(source: &FeatureSource, config_dir: &Path) -> Result<ResolvedFeature> {
     match source {
         FeatureSource::Oci(reference) => fetch(reference),
@@ -428,22 +361,16 @@ pub fn resolve(source: &FeatureSource, config_dir: &Path) -> Result<ResolvedFeat
     }
 }
 
-/// Fetch a feature into the default per-user cache and read its metadata.
 pub fn fetch(reference: &FeatureRef) -> Result<ResolvedFeature> {
     fetch_into(reference, &cache_root()?)
 }
 
-/// Like [`fetch`] but with an explicit cache root (for tests). The feature is
-/// extracted into `<cache_root>/<registry>/<path>/<tag>/`.
 pub fn fetch_into(reference: &FeatureRef, cache_root: &Path) -> Result<ResolvedFeature> {
     let dir = cache_root
         .join(&reference.registry)
         .join(&reference.path)
         .join(&reference.tag);
     let metadata_path = dir.join("devcontainer-feature.json");
-
-    // Offline reuse: a populated cache is taken as-is (mutable tags won't
-    // auto-refresh; clear the cache dir to force a re-pull).
     if !metadata_path.exists() {
         download_and_extract(reference, &dir)
             .with_context(|| format!("fetching feature `{}`", reference.full()))?;
@@ -457,9 +384,6 @@ pub fn fetch_into(reference: &FeatureRef, cache_root: &Path) -> Result<ResolvedF
     })
 }
 
-/// Pull the manifest + layer blob and extract the tarball into `dir`. Extraction
-/// goes to a sibling temp dir that is renamed into place, so a killed fetch never
-/// leaves a half-populated cache.
 fn download_and_extract(reference: &FeatureRef, dir: &Path) -> Result<()> {
     let token = fetch_token(reference)?;
     let manifest = fetch_manifest(reference, token.as_deref())?;
@@ -472,14 +396,12 @@ fn download_and_extract(reference: &FeatureRef, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(parent)
         .with_context(|| format!("cannot create {}", parent.display()))?;
 
-    // Temp dir + temp tarball as siblings of the target, for an atomic rename.
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_dir = parent.join(format!(".{}-{}.tmp", reference.tag, stamp));
     let tmp_tar = parent.join(format!(".{}-{}.tar", reference.tag, stamp));
-    // Best-effort cleanup of leftovers from a previous crash.
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let _ = std::fs::remove_file(&tmp_tar);
     std::fs::create_dir_all(&tmp_dir)
@@ -487,7 +409,6 @@ fn download_and_extract(reference: &FeatureRef, dir: &Path) -> Result<()> {
 
     let result = (|| -> Result<()> {
         download_blob(reference, &digest, token.as_deref(), &tmp_tar)?;
-        // `tar` auto-detects compression (feature layers are gzip tarballs).
         run_checked(
             Command::new("tar").arg("-xf").arg(&tmp_tar).arg("-C").arg(&tmp_dir),
             "tar",
@@ -501,20 +422,19 @@ fn download_and_extract(reference: &FeatureRef, dir: &Path) -> Result<()> {
         return Err(e);
     }
     let _ = std::fs::remove_file(&tmp_tar);
+    publish_extracted(&tmp_dir, dir)
+}
 
-    // Atomic publish. If another concurrent fetch won the race, keep theirs.
+fn publish_extracted(tmp_dir: &Path, dir: &Path) -> Result<()> {
     if dir.exists() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-    } else if let Err(e) = std::fs::rename(&tmp_dir, dir) {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(tmp_dir);
+    } else if let Err(e) = std::fs::rename(tmp_dir, dir) {
+        let _ = std::fs::remove_dir_all(tmp_dir);
         return Err(e).with_context(|| format!("cannot publish cache dir {}", dir.display()));
     }
     Ok(())
 }
 
-/// Obtain a pull token if the registry demands one. Requests the manifest
-/// anonymously first; on a 401 it parses the `WWW-Authenticate: Bearer …`
-/// challenge and fetches a token. Returns `None` when anonymous access works.
 fn fetch_token(reference: &FeatureRef) -> Result<Option<String>> {
     let manifest_url = format!(
         "https://{}/v2/{}/manifests/{}",
@@ -554,7 +474,6 @@ fn fetch_token(reference: &FeatureRef) -> Result<Option<String>> {
     Ok(Some(token.to_string()))
 }
 
-/// GET the manifest JSON, sending the bearer token when present.
 fn fetch_manifest(reference: &FeatureRef, token: Option<&str>) -> Result<serde_json::Value> {
     let url = format!(
         "https://{}/v2/{}/manifests/{}",
@@ -571,7 +490,6 @@ fn fetch_manifest(reference: &FeatureRef, token: Option<&str>) -> Result<serde_j
     serde_json::from_str(&body).context("registry returned an invalid manifest")
 }
 
-/// GET a blob by digest, following redirects, writing the bytes to `out`.
 fn download_blob(
     reference: &FeatureRef,
     digest: &str,
@@ -583,9 +501,7 @@ fn download_blob(
         reference.registry, reference.path, digest
     );
     let mut cmd = Command::new("curl");
-    cmd.arg("-fsSL"); // -L: blob GETs redirect to storage.
-    // Fail fast on a dead connect; abort if the transfer stalls (<1 B/s for
-    // 30s) rather than a hard cap, so large layers can still complete.
+    cmd.arg("-fsSL");
     cmd.arg("--connect-timeout").arg(CONNECT_TIMEOUT_SECS);
     cmd.arg("--speed-limit").arg("1").arg("--speed-time").arg("30");
     if let Some(token) = token {
@@ -609,7 +525,6 @@ fn feature_layer_digest(manifest: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A parsed `WWW-Authenticate: Bearer …` challenge.
 #[derive(Debug, PartialEq, Eq)]
 struct BearerChallenge {
     realm: String,
@@ -617,8 +532,6 @@ struct BearerChallenge {
     scope: String,
 }
 
-/// Parse a `Bearer realm="…",service="…",scope="…"` challenge. `scope` defaults
-/// to `repository:<path>:pull` when the challenge omits it.
 fn parse_bearer_challenge(value: &str, path: &str) -> Result<BearerChallenge> {
     let params = value
         .strip_prefix("Bearer ")
@@ -649,8 +562,6 @@ fn parse_bearer_challenge(value: &str, path: &str) -> Result<BearerChallenge> {
     })
 }
 
-/// Split a challenge parameter list on commas that sit outside quotes, so a
-/// `scope="repository:x:pull,push"` value stays intact.
 fn split_challenge_params(params: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -673,7 +584,6 @@ fn split_challenge_params(params: &str) -> Vec<String> {
     out
 }
 
-/// Minimal percent-encoding for query values (token scope/service).
 fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -687,8 +597,6 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-/// Run `curl -sS -D - -o /dev/null <args>` and return the captured response
-/// headers (status line included), for inspecting a 401 challenge.
 fn curl_headers(args: &[&str]) -> Result<String> {
     let mut cmd = Command::new("curl");
     cmd.arg("-sS").arg("-D").arg("-").arg("-o").arg("/dev/null");
@@ -698,7 +606,6 @@ fn curl_headers(args: &[&str]) -> Result<String> {
     capture_stdout(&mut cmd, "curl")
 }
 
-/// Run `curl -fsSL <args>` and return the response body.
 fn curl_body(args: &[&str]) -> Result<String> {
     let mut cmd = Command::new("curl");
     cmd.arg("-fsSL");
@@ -708,8 +615,6 @@ fn curl_body(args: &[&str]) -> Result<String> {
     capture_stdout(&mut cmd, "curl")
 }
 
-/// Capture stdout; non-zero exit is an error with the first stderr line folded
-/// in (mirrors `runtime::output_quiet`).
 fn capture_stdout(cmd: &mut Command, name: &str) -> Result<String> {
     let out = cmd
         .output()
@@ -725,7 +630,6 @@ fn capture_stdout(cmd: &mut Command, name: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// Run a command, treating a non-zero exit as an error (stderr inherited).
 fn run_checked(cmd: &mut Command, name: &str) -> Result<()> {
     let status = cmd
         .status()
@@ -736,20 +640,17 @@ fn run_checked(cmd: &mut Command, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Split a raw HTTP header dump into `(status_code, header_lines)`. `curl -D -`
-/// may print multiple blocks on redirects; the last block's status wins.
 fn split_status(headers: &str) -> (u16, Vec<&str>) {
     let mut status = 0u16;
     let mut lines = Vec::new();
     for line in headers.lines() {
         let line = line.trim_end();
-        if let Some(rest) = line.strip_prefix("HTTP/") {
-            // e.g. "HTTP/2 401" or "HTTP/1.1 401 Unauthorized"
-            if let Some(code) = rest.split_whitespace().nth(1).and_then(|c| c.parse().ok()) {
-                status = code;
-                lines.clear();
-                continue;
-            }
+        if let Some(rest) = line.strip_prefix("HTTP/")
+            && let Some(code) = rest.split_whitespace().nth(1).and_then(|c| c.parse().ok())
+        {
+            status = code;
+            lines.clear();
+            continue;
         }
         if !line.is_empty() {
             lines.push(line);
@@ -758,15 +659,12 @@ fn split_status(headers: &str) -> (u16, Vec<&str>) {
     (status, lines)
 }
 
-/// Case-insensitive header-prefix helper.
 trait StripPrefixCi {
     fn strip_prefix_ci(&self, prefix: &str) -> Option<&str>;
 }
 
 impl StripPrefixCi for &str {
     fn strip_prefix_ci(&self, prefix: &str) -> Option<&str> {
-        // Compare bytes before slicing: a match implies the prefix region is
-        // ASCII, so the subsequent str slice cannot split a UTF-8 char.
         let head = self.as_bytes().get(..prefix.len())?;
         if head.eq_ignore_ascii_case(prefix.as_bytes()) {
             Some(&self[prefix.len()..])
@@ -776,20 +674,8 @@ impl StripPrefixCi for &str {
     }
 }
 
-/// Order features so every feature installs after the ones it declares in
-/// `installsAfter`. Topological sort with an alphabetical (by full ref)
-/// tie-break among ready nodes each round, for determinism. `installsAfter`
-/// entries not present in the requested set are ignored (soft deps). A cycle is
-/// an error naming its members.
-///
-/// `installsAfter` entries are written without a tag; each is matched against a
-/// candidate's ref-sans-tag first, then its bare id (the official CLI matches
-/// loosely).
 pub fn install_order(features: Vec<ResolvedFeature>) -> Result<Vec<ResolvedFeature>> {
     let keys: Vec<String> = features.iter().map(ResolvedFeature::key).collect();
-
-    // Map each dependency selector (ref-sans-tag or bare id) to the feature
-    // key(s) it resolves to, so `installsAfter` can be matched loosely.
     let mut by_sans_tag: BTreeMap<String, String> = BTreeMap::new();
     let mut by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for f in &features {
@@ -797,7 +683,6 @@ pub fn install_order(features: Vec<ResolvedFeature>) -> Result<Vec<ResolvedFeatu
         by_id.entry(f.id()).or_default().push(f.key());
     }
 
-    // Edges: `dep -> feature` (dep installs before feature).
     let mut deps: BTreeMap<String, BTreeSet<String>> = keys
         .iter()
         .map(|k| (k.clone(), BTreeSet::new()))
@@ -817,7 +702,6 @@ pub fn install_order(features: Vec<ResolvedFeature>) -> Result<Vec<ResolvedFeatu
                     }
                 }
             }
-            // else: soft dep not in the requested set — ignored.
         }
     }
 
@@ -827,8 +711,6 @@ pub fn install_order(features: Vec<ResolvedFeature>) -> Result<Vec<ResolvedFeatu
     let mut ordered = Vec::with_capacity(keys.len());
     let mut placed: BTreeSet<String> = BTreeSet::new();
     while placed.len() < keys.len() {
-        // Ready = all deps already placed. `deps` keys are sorted (BTreeMap),
-        // giving an alphabetical tie-break among ready nodes.
         let ready: Vec<String> = deps
             .iter()
             .filter(|(k, _)| !placed.contains(*k))
@@ -893,8 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_registry_with_port_no_tag() {
-        // The colon is a port, not a tag: tag must default to latest.
+    fn parse_registry_port_colon_is_not_a_tag_so_tag_defaults_to_latest() {
         let r = FeatureRef::parse("localhost:5000/team/feat").unwrap();
         assert_eq!(r.registry, "localhost:5000");
         assert_eq!(r.path, "team/feat");
@@ -924,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn source_parse_oci_unchanged_and_urls_error() {
+    fn source_parse_oci_unchanged_and_urls_and_dotfile_names_error() {
         let source = FeatureSource::parse("ghcr.io/devcontainers/features/node:1").unwrap();
         assert_eq!(
             source,
@@ -934,11 +815,9 @@ mod tests {
         assert_eq!(source.local_dir(Path::new("/cfg")), None);
         let err = FeatureSource::parse("https://example.com/f.tgz").unwrap_err().to_string();
         assert!(err.contains("tarball"), "{err}");
-        // A dotfile-ish name is neither a local folder nor an OCI ref.
         assert!(FeatureSource::parse(".x").is_err());
     }
 
-    /// A fresh temp dir per test (removed by the caller).
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "devsandbox-local-feat-{tag}-{}-{}",
@@ -959,15 +838,13 @@ mod tests {
     }
 
     #[test]
-    fn local_resolves_against_config_dir_not_cwd() {
+    fn local_resolves_against_config_dir_not_cwd_and_orders_by_its_installs_after() {
         let root = temp_dir("resolve");
         let config_dir = root.join("cfg");
         write_feature(&config_dir.join("features/toolkit"), r#"{"id": "toolkit", "installsAfter": ["common-utils"]}"#);
-        // A sibling folder reached with `../`.
         write_feature(&root.join("shared/extra"), r#"{"name": "Extra"}"#);
 
         let toolkit = FeatureSource::parse("./features/toolkit").unwrap();
-        // The cwd (the crate root under `cargo test`) has no such folder.
         assert!(!Path::new("./features/toolkit").exists());
         let resolved = resolve(&toolkit, &config_dir).unwrap();
         assert_eq!(resolved.dir, config_dir.join("./features/toolkit"));
@@ -975,16 +852,13 @@ mod tests {
         assert_eq!(resolved.id(), "toolkit");
         assert_eq!(resolved.key(), "./features/toolkit");
 
-        // No metadata id: the folder name stands in.
         let extra = resolve(&FeatureSource::parse("../shared/extra").unwrap(), &config_dir).unwrap();
         assert_eq!(extra.id(), "extra");
 
-        // Absolute refs ignore the config dir.
         let abs = format!("{}", root.join("shared/extra").display());
         let abs = resolve(&FeatureSource::parse(&abs).unwrap(), Path::new("/elsewhere")).unwrap();
         assert_eq!(abs.metadata.name.as_deref(), Some("Extra"));
 
-        // Takes part in ordering: its `installsAfter` names an OCI feature.
         let ordered = install_order(vec![
             resolved,
             feature("ghcr.io/devcontainers/features/common-utils:2", &[]),
@@ -997,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn feature_issues_flag_missing_folder_and_metadata() {
+    fn feature_issues_flag_missing_folder_and_metadata_but_not_disabled_features() {
         use crate::config::FeatureOptions;
         let root = temp_dir("issues");
         std::fs::create_dir_all(root.join("features/empty")).unwrap();
@@ -1006,7 +880,6 @@ mod tests {
             ("./features/ok".to_string(), FeatureOptions::Enabled(true)),
             ("./features/nope".to_string(), FeatureOptions::Enabled(true)),
             ("./features/empty".to_string(), FeatureOptions::Enabled(true)),
-            // Disabled: not checked.
             ("./features/off".to_string(), FeatureOptions::Enabled(false)),
             ("ghcr.io/devcontainers/features/node:1".to_string(), FeatureOptions::Enabled(true)),
         ]);
@@ -1019,7 +892,7 @@ mod tests {
     }
 
     #[test]
-    fn local_fingerprint_tracks_folder_contents_only() {
+    fn local_fingerprint_tracks_folder_contents_only_and_is_none_without_local_features_so_oci_only_keep_their_hash() {
         use crate::config::FeatureOptions;
         let root = temp_dir("hash");
         write_feature(&root.join("features/toolkit"), r#"{"id": "toolkit"}"#);
@@ -1030,15 +903,12 @@ mod tests {
         let first = local_features_fingerprint(&root, Some(&features)).unwrap();
         assert_eq!(Some(&first), local_features_fingerprint(&root, Some(&features)).as_ref());
 
-        // Option values and OCI features live in the config hash, not here.
         features.insert("./features/toolkit".into(), FeatureOptions::Version("2".into()));
         features.insert("ghcr.io/devcontainers/features/node:1".into(), FeatureOptions::Enabled(true));
         assert_eq!(Some(&first), local_features_fingerprint(&root, Some(&features)).as_ref());
-        // Unrelated files in the config dir don't count.
         std::fs::write(root.join("devsandboxes.toml"), "x").unwrap();
         assert_eq!(Some(&first), local_features_fingerprint(&root, Some(&features)).as_ref());
 
-        // Editing install.sh, or adding a nested file, does.
         std::fs::write(root.join("features/toolkit/install.sh"), "#!/bin/sh\necho changed\n").unwrap();
         let edited = local_features_fingerprint(&root, Some(&features)).unwrap();
         assert_ne!(first, edited);
@@ -1046,7 +916,6 @@ mod tests {
         std::fs::write(root.join("features/toolkit/lib/x.sh"), "").unwrap();
         assert_ne!(edited, local_features_fingerprint(&root, Some(&features)).unwrap());
 
-        // No local features: no fingerprint (OCI-only sandboxes keep their hash).
         let oci = BTreeMap::from([(
             "ghcr.io/devcontainers/features/node:1".to_string(),
             FeatureOptions::Enabled(true),
@@ -1074,8 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_hostless_ref() {
-        // First segment has no `.`/`:` and isn't localhost -> not a host.
+    fn parse_rejects_a_first_segment_without_dot_or_colon_that_is_not_localhost() {
         let err = FeatureRef::parse("myorg/feature:1").unwrap_err().to_string();
         assert!(err.contains("not an OCI reference"), "{err}");
     }
@@ -1095,7 +963,6 @@ mod tests {
 
     #[test]
     fn install_order_matches_installs_after_by_bare_id() {
-        // installsAfter uses a bare id ("common-utils"), not the full path.
         let feats = vec![
             feature("ghcr.io/devcontainers/features/node:1", &["common-utils"]),
             feature("ghcr.io/devcontainers/features/common-utils:2", &[]),
@@ -1140,9 +1007,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_deserializes_from_fixture() {
-        // Realistic go-feature snippet with unknown fields, camelCase renames,
-        // an option default, containerEnv with ${PATH}, and installsAfter.
+    fn metadata_deserializes_a_go_feature_with_unknown_fields_and_camel_case_renames() {
         let json = r#"{
             "id": "go",
             "version": "1.3.2",
@@ -1188,8 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_parses_mounts() {
-        // Object form as shipped by docker-outside-of-docker.
+    fn metadata_parses_the_object_form_of_mounts() {
         let json = r#"{
             "id": "docker-outside-of-docker",
             "mounts": [
@@ -1297,38 +1161,78 @@ mod tests {
     }
 
     #[test]
+    fn challenge_params_split_outside_quotes_so_a_comma_in_a_scope_stays_intact() {
+        let ch = parse_bearer_challenge(
+            r#"Bearer realm="https://r/token",scope="repository:x:pull,push",service="s""#,
+            "x",
+        )
+        .unwrap();
+        assert_eq!(ch.scope, "repository:x:pull,push");
+        assert_eq!(ch.service, "s");
+    }
+
+    #[test]
+    fn header_prefix_match_never_splits_a_utf8_char() {
+        assert_eq!("www-authenticate: x".strip_prefix_ci("WWW-Authenticate:"), Some(" x"));
+        assert_eq!("wwwé-authenticate: x".strip_prefix_ci("www-authenticate:"), None);
+        assert_eq!("é".strip_prefix_ci("abc"), None);
+    }
+
+    #[test]
+    fn build_context_names_differ_per_project_so_same_named_sandboxes_dont_clear_each_other() {
+        assert_eq!(build_context_name("p1", "dev"), "build-p1-dev");
+        assert_ne!(build_context_name("p1", "dev"), build_context_name("p2", "dev"));
+    }
+
+    #[test]
+    fn local_dir_drops_dot_components_so_messages_read_dir_features_x() {
+        let local = FeatureSource::parse("./features/x").unwrap();
+        assert_eq!(local.local_dir(Path::new("/cfg")).unwrap().to_str(), Some("/cfg/features/x"));
+    }
+
+    #[test]
+    fn publishing_keeps_the_winner_of_a_concurrent_fetch_and_drops_the_loser() {
+        let root = temp_dir("publish");
+        let (tmp, dir) = (root.join(".tmp"), root.join("1"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("f"), "new").unwrap();
+        publish_extracted(&tmp, &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "new");
+        assert!(!tmp.exists());
+
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("f"), "loser").unwrap();
+        publish_extracted(&tmp, &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "new");
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn bearer_challenge_rejects_non_bearer() {
         assert!(parse_bearer_challenge(r#"Basic realm="x""#, "team/feat").is_err());
     }
 
     #[test]
-    fn split_status_takes_last_block() {
+    fn split_status_takes_last_block_and_clears_the_earlier_blocks_headers() {
         let headers = "HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Bearer realm=\"x\"\r\n\r\nHTTP/2 200\r\ncontent-type: application/json\r\n";
         let (status, lines) = split_status(headers);
         assert_eq!(status, 200);
         assert!(lines.iter().any(|l| l.starts_with("content-type")));
-        // The 401 block's headers were cleared when the 200 status arrived.
         assert!(!lines.iter().any(|l| l.to_ascii_lowercase().starts_with("www-authenticate")));
     }
 
-    /// Network-gated: pulls common-utils from ghcr.io into a temp cache. Skips
-    /// (with a message) when the registry is unreachable.
     #[test]
-    fn fetches_common_utils_from_ghcr() {
-        // Probe reachability: a 401 counts as reachable (registry is up).
-        // No `-S`: ghcr's /v2/ answers 401, and we don't want curl printing that
-        // (harmless) error to the test's stderr — reachability is read from the
-        // exit code below, not the message.
+    fn fetches_common_utils_from_ghcr_when_the_registry_is_reachable() {
         let probe = Command::new("curl")
             .args(["-fs", "-o", "/dev/null", "--max-time", "10", "https://ghcr.io/v2/"])
             .status();
         let reachable = match probe {
-            // -f makes a 401 exit non-zero (22); treat exit 22 as reachable too.
             Ok(s) => s.success() || s.code() == Some(22),
             Err(_) => false,
         };
         if !reachable {
-            eprintln!("skipping fetches_common_utils_from_ghcr: ghcr.io unreachable");
+            eprintln!("skipping fetches_common_utils_from_ghcr_when_the_registry_is_reachable: ghcr.io unreachable");
             return;
         }
 

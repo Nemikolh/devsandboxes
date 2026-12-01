@@ -58,18 +58,40 @@ phantom files: [images and features](images-and-features.md#credential-claims)),
 `last_profile` per project id, and `folder_remotes` per folder, kept past
 `rm` ([fence](../credentials/fence.md)).
 
+`instance_id` is the instance's name at creation and never changes: `rename`
+only moves the state key, and the container name, `${instance}`, isolated
+services and networks, and managed shell history all key off the id, so a
+rename moves no per-instance state. `branch`, `folders`, `volumes` and
+`bind_dirs` record what `run` made, so `rm` deletes exactly that even if the
+config changed since; `branch_created` is false for a reused branch, which
+`rm` never offers to delete. `exec_env` layers `tool_env`, `home` as `HOME`,
+`remote_env`, `extra_env` and `git_env`, later winning: the saved `extra_env`
+may be newer than the container's own env (an `ensure` replaced it), and
+`git_env` already holds what the others set of git's command-scope env. An
+in-flight `progress` whose pid is dead, or recorded in an earlier boot, reads
+as interrupted without anyone rewriting it; a phase a newer binary added loads
+as an in-flight step of that name rather than failing the whole file.
+
 ## run
 
 `run` always creates a new instance; an existing name is refused (`start`
 restarts, `rm` frees it). Steps:
 
-1. Load config (no sandboxes → offer an example config), pick the sandbox
+1. Load config (no sandboxes → offer an example config, on the verb client and never in
+   the daemon: it writes into the user's dir), pick the sandbox
    (prompt on a TTY), `resolve_sandbox`, warn on `ignored()` properties.
 2. Name and id. A container with that name but no state entry is refused,
    except a dispatcher's orphaned child with no worktree left
    (`orphan_check`), which is removed. The profile is chosen first
    (`choose_profile`; [profiles](profiles.md#per-instance)): a `--profile`
-   the sandbox doesn't allow fails here.
+   the sandbox doesn't allow fails here. A dispatcher's `--profile` is its
+   parent's, passed through, and isn't remembered as `last_profile`.
+   The orphan exception exists because a dispatcher child's name is
+   deterministic: left in place, an orphaned container would block its
+   key's `ensure` for good, and the dispatcher can't reach the host to
+   clear it. It needs the dispatcher's label on the container and no
+   worktree left, so nothing `rm`'s dirty-worktree check protects is lost;
+   the work lives in the worktree, not the container.
 3. Worktree decision: a worktree when the base folder is already mounted
    directly by another instance, or always for a dispatcher's child (see
    [worktrees](worktrees.md)).
@@ -77,7 +99,14 @@ restarts, `rm` frees it). Steps:
    `preparing`) is inserted under the lock (`claim_name` re-checks the name
    and id), with the chosen `profile`; a user's `--profile` sets
    `last_profile` in the same write. From here a failure leaves a record
-   `rm` can find.
+   `rm` can find, Ctrl-C / SIGTERM cancel (`run::cancel`), and everything
+   printed, children's output and a rollback's included, also goes to the
+   instance's build log. The `state` snapshot `materialize` and the
+   worktree decisions read stays *without* the record: its absence is how
+   `materialize` knows this is not a rebuild (no prior entry to keep
+   folders, ports or env from), and those decisions must see only the other
+   instances. A cancel takes priority over the failing step's own error: a
+   child killed by the same Ctrl-C reports some failure of its own.
 5. `prepare_worktree`, then `materialize`.
 
 ## materialize
@@ -85,7 +114,16 @@ restarts, `rm` frees it). Steps:
 Shared by `run` and `rebuild`; replaces the record. Fields a previous record
 had (dispatcher, `profile`, `config_dir`, `extra_env`, `forwarded_ports`, `done`,
 `folders` worktrees, `volumes`, `bind_dirs`, `incarnation`, the claims'
-phantoms and listener ports) carry over.
+phantoms and listener ports) carry over: a rebuild keeps volumes and bind
+dirs on disk even when the config no longer mounts them, and `rm` must
+still find them; it keeps `done` since recreating the container doesn't
+mean the user is back on it (only `undone` / `ensure` clear it), and a
+kept profile isn't re-checked against the config. The `${instance}`
+context is rebuilt from `instance_id`, so per-instance mounts and history
+resolve to the same host paths across rebuilds and renames. `run --env`
+values win over `containerEnv` on a duplicate key and are recorded
+(`effective_extra_env`), so a rebuild, which passes none, keeps them; they
+passed the `run` boundary's checks when first given and aren't re-checked.
 
 1. The GPU decision (below), then `initializeCommand` on the host (in the
    config dir).
@@ -105,7 +143,9 @@ phantoms and listener ports) carry over.
    Phase `creating`: `run_container`
    (`run -d`, labels, `--privileged`, the GPU flags, the plan's
    `--user`/`--userns` and relabeled binds,
-   `--mount`s, env, first network; command
+   `--mount`s, env, first network (runtimes differ in how many networks a
+   container can start on; the backend attaches the rest after creation);
+   the final argv passes the key guard and the worker policy's bind check; command
    `sh -c '[ -x /run/devsandbox/bin/devsbd ] && /run/devsandbox/bin/devsbd boot & exec sleep infinity'`,
    `container_command`), then
    `connect_networks`, `wire_service_dns`, install the `devsbd` helper
@@ -117,10 +157,16 @@ phantoms and listener ports) carry over.
    userns check` as the exec user (the tool env,
    [identity](identity.md#the-check-and-the-env)), the exec cgroup check
    (below), write the `.code-workspace` file.
-6. Save the record (still in flight); when this run reissued the member
+6. Save the record (still in flight: only a lifecycle chain that ran
+   through clears `progress`, so after an error the `Tracker` says where
+   it stopped), before the lifecycle chain so a crash mid-lifecycle leaves
+   the container tracked; when this run reissued the member
    CA, install it in the other running instances that intercept
    (`claims::reinstall_running`); write the VS Code name config (with
-   the broker ports' `portsAttributes`), sync the helper's boot file.
+   the broker ports' `portsAttributes`), sync the helper's boot file (rewritten on `run`/`start`/`rebuild` only, so a
+   saved env an `ensure` changed reaches the hook from the start after the
+   next one; the host still runs the `postStartCommand` itself below, since
+   the hook can't have run before the helper was installed).
 7. Lifecycle (phase = step name): `shell-rc` wiring if any, then
    `onCreateCommand`, `updateContentCommand`, `postCreateCommand`,
    `postStartCommand`, `postAttachCommand`, each via `exec` with the
@@ -158,6 +204,16 @@ the pid is dead or the boot id changed, so nobody rewrites records.
   branch only if this run created it and it has no new commits. A
   cancelled or refused `rebuild` is recorded `failed`. A second signal
   kills as usual.
+- The `kept_hint` (what a failure from the container on adds to its error) is
+  added by the caller (`run`, `rebuild`), not inside `materialize`, so the
+  error recorded on the instance is just what failed; readers add their own
+  hint (`commands::not_ready`).
+- `rollback` removes the container best effort (harmless when absent: it
+  covers a container `docker run` created and failed to start, plus isolated
+  services and the per-instance network); a worktree left on disk keeps its
+  branch, which is checked out there; the build log goes with the record, as
+  on `rm` (a `logs --build --follow` reading it still gets the rest: it holds
+  the file open).
 - `not_ready` / `in_flight` gate other verbs on an in-flight or failed
   instance; `exec` only waits for the container to exist.
 
@@ -191,7 +247,8 @@ The dashboard's Detail panel shows them
 
 ## start and stop
 
-- `start <name>|--all`: refreshes the ssh-agent link and worktree locks. If
+- `start <name>|--all`: refreshes the ssh-agent link, worktree locks (also for
+  instances from before locking) and remote claims. If
   the config still resolves for this root: drift warning
   ([rebuild and drift](rebuild-and-drift.md)), `start` the container, apply
   the restart policy, ensure the helper (its broker file rewritten before
@@ -205,8 +262,12 @@ The dashboard's Detail panel shows them
   container and its labelled isolated services, then ensures the helper
   and refreshes the CA the same way. A missing container is an
   error (its message points at `devsandbox run`).
-- `stop <name>|--all`: stops the container, then its isolated services.
-  Global services keep running.
+- `stop <name>|--all`: stops the container, then its isolated services; the
+  container, its state entry and the networks stay, and global services keep
+  running. Idempotent: an already-stopped or missing container is no error.
+  An in-flight instance is refused (`--all` skips it): stopping its container
+  would only fail the step in progress, and Ctrl-C on the `run`/`rebuild`
+  cancels it properly.
 
 ## The exec cgroup check
 
@@ -227,25 +288,49 @@ runs afresh for every exec, so upgrading it fixes existing containers.
 1. Refuse an in-flight instance (even forced). Without `--force`, refuse
    up front if the base repo fails `check_repo` or a worktree is dirty, so
    nothing is half torn down.
-2. Decide the branch (`branch_plan`: the worktree's current branch, never
+2. Decide the branch before teardown, as the worktree's HEAD is the only
+   record of the branch it ended on and goes with the worktree
+   (`branch_plan`: the worktree's current branch, never
    the remote's default; plus the recorded one if it is an ancestor). With no
    flag: a pruning fetch of origin (`fetch_prune`, through
    `fetch_trusted_origin`: only the trusted URL, see
    [mounts and state](mounts-and-state.md#trusted-origin); offline or
-   untrusted, the last-fetched refs decide), delete when in sync with or
+   untrusted, the last-fetched refs decide, and a stale ref only ever makes
+   `rm` ask more, never delete more), delete (`-D`: unmerged commits go too,
+   the decision having been made) when in sync with or
    gone from the remote, else ask (off a TTY: keep; `--fail-on-ask` exits 3 for the
    daemon's confirm round).
 3. Remove the container, isolated services and instance network
-   (`remove_container`); per-instance volumes; the recorded `bind_dirs`,
+   (`remove_container`, by persistent id, as their names and labels carry the
+   id rather than the possibly renamed key; global services are shared and
+   left to `gc`); per-instance volumes (docker-in-docker's `/var/lib/docker`
+   dies with the instance, `rebuild` never comes through here, and they go
+   after the container as runtimes refuse to delete a volume in use); the recorded `bind_dirs`,
    per-instance caches included (`remove_bind_dirs`: only a path still
    resolving to itself, not a
    symlink, strictly inside the instance's `config_dir` and not
-   `shared-volumes/` itself; anything else is kept with a warning); the
-   ssh-agent link; `folders` worktrees; the worktree; the branch if
-   decided.
-4. Drop the record by `instance_id`, delete the build log, archive the
-   instance's Inbox threads, drop the permission answers `access.json`
-   keeps for it (`answers::forget_instance`; a failure only warns).
+   `shared-volumes/` itself; anything else is kept with a warning; a shared
+   container may still write under `shared-volumes/`, so nothing is followed:
+   a symlink is refused, and `remove_dir_all` unlinks symlinks inside a dir
+   rather than following them, std walking with `openat`/`unlinkat` and
+   `O_NOFOLLOW`, CVE-2022-21658); the
+   ssh-agent link (worthless without its instance, `run` recreates it, `gc`
+   sweeps any that outlive a crashed `rm`); `folders` worktrees (detached,
+   no branches to offer, then their `<id>.folders/` parent dirs once empty);
+   the worktree; the branch if decided. A failure keeps the instance in
+   state so `rm` can be retried, unless forced; a worktree a previous pass
+   already removed, or deleted by hand, is pruned rather than removed
+   (`remove_or_prune`), since a second `git worktree remove` fails. After
+   a forced `rm` that left the worktree, its branch stays: `branch -D` fails
+   on a checked-out branch anyway.
+4. Drop the record by `instance_id` on the current file (a rename since the
+   load moved the key, and saving the snapshot would drop what other
+   commands recorded since), delete the build log, archive the
+   instance's Inbox threads (read-only: it can never send again, and ids are
+   never reused, so they stay as history until retention drops them), drop
+   the permission answers `access.json`
+   keeps for it (`answers::forget_instance`). A failure in either only warns:
+   the instance is already removed.
 
 Kept: the shell-history dir (a later instance with the same id inherits it;
 `gc` reaps orphans) and the shared `worktree-link` store. Dropping the

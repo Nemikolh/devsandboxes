@@ -10,15 +10,8 @@
 //! ratatui then skips. Bidi overrides aren't controls to ratatui at all, and
 //! reorder whatever follows them on terminals that honour them.
 
-/// Tab stops every this many columns.
 const TAB: usize = 4;
 
-/// `s` without control characters: C0 (keeping `\n`), DEL and C1
-/// (U+0080–U+009F, e.g. the one-byte CSI `\u{9b}`) are dropped, and so are
-/// the bidi embeddings, overrides and isolates (U+202A–U+202E,
-/// U+2066–U+2069). `\r\n` and a lone `\r` become `\n`, so a CRLF body keeps
-/// its lines; `\t` becomes spaces up to the next multiple of 4 columns
-/// (counted in chars since the last newline), so code keeps its alignment.
 pub fn sanitize(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut col = 0;
@@ -61,8 +54,6 @@ mod tests {
 
     #[test]
     fn strips_escape_sequences_to_their_printable_rest() {
-        // The ESC goes; the rest is ordinary text, harmless once it can't
-        // start a sequence.
         assert_eq!(sanitize("a\x1b[31mred\x1b[0m"), "a[31mred[0m");
         assert_eq!(sanitize("\x1b]0;title\x07x"), "]0;titlex");
         assert_eq!(sanitize("\u{9b}31mx"), "31mx", "C1 CSI");
@@ -88,7 +79,6 @@ mod tests {
     fn drops_bidi_overrides() {
         assert_eq!(sanitize("a\u{202E}cba\u{202C}d"), "acbad");
         assert_eq!(sanitize("\u{2066}x\u{2069}"), "x");
-        // Plain right-to-left text is untouched.
         assert_eq!(sanitize("שלום"), "שלום");
     }
 }

@@ -5,7 +5,8 @@
 //! phantom for the credential. Anything else gets no answer, so git falls
 //! through to its next helper. `store` and `erase` are ignored: the phantom
 //! never changes on a success or a failure. The phantom comes from the
-//! broker file, never the env: git's callers may run under `env -i`.
+//! broker file, never the env: git's callers may run under `env -i`. The
+//! input is read even for `store` and `erase`: git writes it to every helper.
 
 use std::io::{Read, Write};
 
@@ -13,7 +14,6 @@ use crate::brokerfile;
 
 const USAGE: &str = "usage: devsbd credential get|store|erase";
 
-/// Bound on what git writes: a handful of `key=value` lines.
 const MAX_INPUT: u64 = 64 << 10;
 
 pub fn run(args: &[String]) -> i32 {
@@ -26,7 +26,6 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     let mut input = String::new();
-    // Read even for store/erase: git writes the description to every helper.
     let _ = std::io::stdin().take(MAX_INPUT).read_to_string(&mut input);
     if !get {
         return 0;
@@ -37,8 +36,6 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
-/// `get`'s output for git's `input` given the broker file's text (`None`:
-/// none): empty unless `input` asks for `https` on a listed host.
 pub fn answer(broker: Option<&str>, input: &str) -> String {
     let Some(spec) = broker.and_then(|t| brokerfile::parse(t).ok()) else { return String::new() };
     let mut protocol = None;

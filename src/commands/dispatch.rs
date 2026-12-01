@@ -2,56 +2,29 @@
 //! (docs/architecture/automations/dispatchers.md): authorize and carry out
 //! one decoded [`Request`] from a dispatcher instance, answering a
 //! [`Response`]. The transport (a `CONTROL` stream on the dispatcher's
-//! bridge) only decodes, calls [`handle`], and encodes.
+//! bridge) only decodes, calls [`handle`], and encodes; `events-follow`
+//! ([`follow`]) is the one op that doesn't answer a single [`Response`];
+//! `access-wait` is served on its own stream by `asks::serve_wait`, never here.
+//! The rules and why they hold are in
+//! docs/architecture/automations/decisions.md, *Dispatcher control on the host*.
 //!
-//! Every request is checked against the config as it is *now*: the
-//! dispatcher's sandbox (resolved from the config root recorded on its
-//! instance) must declare `dispatcher`, `ensure` needs the target in its
-//! `spawn` list, `stop`/`rm`/`done` only reach instances it owns, and `ensure` of a
-//! new child respects `max-instances` (all owned children in state count,
-//! stopped ones included; unset = `Dispatcher::DEFAULT_MAX_INSTANCES`).
-//! Children can't be dispatchers: `ensure` of a sandbox declaring
-//! `dispatcher` is denied whatever `spawn` says, and a request from a child
-//! instance (old state) is denied, so dispatch can't recurse. `--env` names
-//! on the control::denied_env list are denied. `ensure --env` on an existing
-//! child replaces its saved env (`Instance::extra_env`) before (re)starting
-//! it, so every later devsandbox exec there sees the new values. `done`
-//! marks a child done (docs/architecture/automations/dispatchers.md, "Done
-//! children"); an `ensure` that reuses a done child clears the flag, since
-//! the dispatcher is putting it back to work.
+//! Runs (`exec`, `run-ls|logs|wait|rm|prune`) live in the child's helper:
+//! over RPC when its daemon lists the op's `run.*` method
+//! ([`Executor::offers`]), else by exec of `devsbd run …` there; both answer
+//! the same body ([`rpc_answer`] mirrors what the CLI prints). `exec` goes
+//! over RPC only for a child with a recorded remote user: without one the
+//! runtime picks the image's `USER`, which the daemon doesn't know.
 //!
-//! Runs (`exec`, `run-ls|logs|wait|rm|prune`) live in the child, in its own
-//! helper (`devsbd/src/runs.rs`). When the child's daemon lists the op's
-//! `run.*` method ([`Executor::offers`]), the host calls it over the bridge
-//! ([`Executor::helper_call`], `serve::helper`); else it execs `devsbd run
-//! start|ls|logs|wait|rm|prune` there, as the child's remote user in its
-//! workspace with its `remoteEnv` and saved env (the `devsandbox exec` argv),
-//! output captured. Both paths answer the same body ([`rpc_answer`] mirrors
-//! what the CLI prints). `exec` goes over RPC only for a child with a
-//! recorded remote user: without one, the runtime picks the image's `USER`,
-//! which the daemon doesn't know. Only owned, running children with a helper
-//! are reachable.
-//!
-//! `branches` (read-only, a sandbox in `spawn`) lists the branches checked out
-//! in that sandbox's base repo, live from host `git worktree list`, each with
-//! its holder (this dispatcher's child, another instance, the base checkout,
-//! or a worktree devsandbox doesn't know), never a host path.
-//!
-//! `events`, `events-ack` and `thread-ls`
-//! (docs/architecture/inbox/threads-and-feed.md) read the shared Inbox store
-//! (`crate::inbox::store`) for the requester's own `instance_id` only:
-//! another instance never sees or acks them. `events` may long-poll up to
-//! [`MAX_WAIT`] on the bridge handler thread.
-//! `events-follow` streams them instead, for the stream's life ([`follow`],
-//! `follow.rs`): the one op that doesn't answer a single [`Response`].
+//! `events`, `events-ack` and `thread-ls` read the shared Inbox store
+//! (`crate::inbox::store`) for the requester's own `instance_id` only. The
+//! key rule and the [`MAX_WAIT`] cap live in `control`, which the helper
+//! compiles too, so both sides agree.
 //!
 //! Children are ordinary instances named `<sandbox>-<key>`. Operations run as
-//! `devsandbox -C <config root> run|start|rebuild|stop|rm …` subprocesses, not
-//! in-process: the handler runs on the host daemon's bridges
-//! (`devsbd::bridge::dispatch_control`, from `serve/host.rs`) and those
-//! commands print (and stream docker/git output) to inherited stdio, which
-//! would land in the daemon's own log. Their output goes to
-//! `<data>/devsandbox/logs/dispatch-<unix>-<op>.log`.
+//! `devsandbox -C <config root> run|start|rebuild|stop|rm …` subprocesses,
+//! not in-process: the handler runs on the daemon's bridges and those
+//! commands print to inherited stdio, which would land in the daemon's own
+//! log. Their output goes to `<data>/devsandbox/logs/dispatch-<unix>-<op>.log`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -69,41 +42,23 @@ use crate::inbox::{ops as inbox_ops, store, Event};
 use crate::runtime::{backend, bounded};
 use crate::state::{Instance, PhaseView, State};
 
-// The key rule lives in `control`, which the helper compiles too: `devsbd
-// thread put|rm` checks its key before queuing, and both sides must agree.
 pub use crate::devsbd::control::{valid_key, MAX_KEY};
 
-/// Cap on a `run-wait`/`events` request's `timeout`, seconds (a `run-wait`
-/// also holds a `docker exec`). Lives in `control` so the helper caps
-/// `events --wait` with the same number.
 pub use crate::devsbd::control::MAX_WAIT;
 
 mod follow;
 pub(crate) use follow::{follow_events, Followers};
 
-/// How often a waiting `events` request re-checks the store's stamp. Writes
-/// made in this process (the daemon's notify sink and acks) wake it at once
-/// (`inbox_ops::wait_changed`); this fallback is for the other processes
-/// still writing the store (dashboard ops, `devsandbox rm`).
 const EVENTS_POLL: Duration = Duration::from_millis(500);
 
-/// Wall-clock limit on one dispatch `devsandbox` subprocess (`ensure`,
-/// `stop`, `rm`): it holds the host-wide control lock, so a wedged build or
-/// git call must not hold it forever. Killed with its process group.
 const DEVSANDBOX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Wall-clock limit on one run-op exec in a child ([`Executor::exec_in`]).
 const EXEC_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// Wall-clock limit on one host git call of `branches` ([`Executor::git`]).
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Room over [`MAX_WAIT`] for a `run wait` exec, whose helper-side wait is
-/// already capped at that.
 const WAIT_SLACK: Duration = Duration::from_secs(30);
 
-/// The `exec_in` timeout for helper argv `command`: `run wait` may block up
-/// to [`MAX_WAIT`] by design, everything else gets [`EXEC_TIMEOUT`].
 fn exec_timeout(command: &[String]) -> Duration {
     match command {
         [_, run, wait, ..] if run == "run" && wait == "wait" => Duration::from_secs(MAX_WAIT) + WAIT_SLACK,
@@ -111,7 +66,6 @@ fn exec_timeout(command: &[String]) -> Duration {
     }
 }
 
-/// What an in-container command left behind (see [`Executor::exec_in`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecOutput {
     pub code: i32,
@@ -119,57 +73,22 @@ pub struct ExecOutput {
     pub stderr: String,
 }
 
-/// Side effects of a request, injectable so the decisions are testable
-/// without a runtime.
 pub trait Executor {
-    /// Container liveness, as `Backend::is_running`: `None` = no container.
     fn is_running(&self, container: &str) -> Result<Option<bool>, String>;
-    /// Run `devsandbox -C <config_dir> <args…>`; `Err` is a short message
-    /// for the response body.
     fn devsandbox(&mut self, config_dir: &Path, args: &[String]) -> Result<(), String>;
-    /// Run `command` in `child`'s container as `devsandbox exec` would (user,
-    /// workspace, `Instance::exec_env`), stdin null, output captured; `Err` only when it
-    /// couldn't run at all.
     fn exec_in(&mut self, child: &Instance, command: &[String]) -> Result<ExecOutput, String>;
-    /// Whether `child`'s helper serves RPC `method` (`HelperClient::offers`).
-    /// `false` (an older or non-root daemon, no bridge yet, no host daemon)
-    /// sends the op through [`Executor::exec_in`].
     fn offers(&mut self, child: &Instance, method: &str) -> bool;
-    /// Call RPC `method` in `child`'s helper with `params`: every reply
-    /// record, the last one included. `Err` when the call couldn't be made,
-    /// broke off, or outlived `timeout`.
     fn helper_call(&mut self, child: &Instance, method: &str, params: Obj, timeout: Duration)
     -> Result<Vec<Record>, String>;
-    /// Whether the host has a live ssh-agent (`exec::has_host_agent`), for
-    /// `run.start`'s `SSH_AUTH_SOCK` as `exec_in` would inject it.
     fn host_agent(&self) -> bool;
-    /// After `ensure` created or (re)started child `name`: wait (bounded) for
-    /// its ssh-agent bridge when an exec there gets `SSH_AUTH_SOCK` (relay
-    /// mode with a host agent), so the dispatcher's next `exec` can use ssh.
-    /// Why the relay isn't usable, if it isn't; never fails the op.
     fn wait_bridge(&mut self, name: &str) -> Option<String>;
-    /// Replace state entry `name`'s `extra_env` with `env` and save. Called
-    /// under the bridge's host-wide control lock, before the op's subprocess
-    /// (which then loads the updated entry).
     fn save_env(&mut self, name: &str, env: &BTreeMap<String, String>) -> Result<(), String>;
-    /// Set state entry `name`'s done flag (`Instance::done`) and save. Under
-    /// the control lock like [`Executor::save_env`]: `done` is a
-    /// state-writing op (`bridge::writes_state`).
     fn set_done(&mut self, name: &str, done: Option<u64>) -> Result<(), String>;
-    /// Run host git (`host_git`) on `repo` with `args`, output captured;
-    /// stdout on success, else a short message.
     fn git(&mut self, repo: &Path, args: &[String]) -> Result<String, String>;
-    /// The Inbox store file (`inbox::store::path`) the event ops read and
-    /// ack; a temp file in tests.
     fn inbox_path(&self) -> Result<PathBuf, String>;
 }
 
-/// Load state and the dispatcher's config, then [`handle_with`] the real
-/// executor. `dispatcher_key` is the state key of the instance whose bridge
-/// the request arrived on. Blocking (it waits for the subprocess). Called by
-/// the host daemon's bridges' `CONTROL` handler
-/// (`devsbd::bridge`), which is unix-only.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the unix helper bridge serves dispatch requests"))]
 pub fn handle(dispatcher_key: &str, req: &Request) -> Response {
     match load(dispatcher_key, req.op) {
         Ok((state, config)) => {
@@ -179,9 +98,6 @@ pub fn handle(dispatcher_key: &str, req: &Request) -> Response {
     }
 }
 
-/// State, and the config root recorded on instance `key`, as [`handle`] and
-/// [`follow`] need them; under a fleet root, `op` must have the worker
-/// policy's allowance ([`policy_gate`]).
 fn load(key: &str, op: Op) -> Result<(State, Config), Response> {
     let state = State::load().map_err(|e| failed(format!("{e:#}")))?;
     let config_dir = match state.instances.get(key) {
@@ -196,10 +112,6 @@ fn load(key: &str, op: Op) -> Result<(State, Config), Response> {
     Ok((state, config))
 }
 
-/// The worker policy on every request, not just at create: a config under a
-/// fleet root may gain `dispatcher` / `inbox` after its instance exists.
-/// Inbox ops need `inbox`, child ops `dispatcher`, in `member.toml`'s
-/// `[allow]` (`worker_policy`).
 fn policy_gate(config_dir: &Path, op: Op) -> Result<(), Response> {
     let policy = crate::worker_policy::Policy::for_dir(config_dir).map_err(|e| failed(format!("{e:#}")))?;
     let Some(policy) = policy else { return Ok(()) };
@@ -214,13 +126,7 @@ fn policy_gate(config_dir: &Path, op: Op) -> Result<(), Response> {
     Err(denied(crate::worker_policy::Refusal::new(what, format!("{key} = true")).to_string()))
 }
 
-/// Serve an `events-follow` request from instance `key` on `out` (the
-/// bridge's control stream) until the stream ends or a newer follower for
-/// the same owner replaces it: authorized like every inbox op, then
-/// [`follow_events`] against the process-wide [`Followers`]. A refusal is
-/// one encoded [`Response`], as for any op. Blocking; reads only, so it
-/// never takes the bridge's control lock.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the unix helper bridge serves dispatch requests"))]
 pub fn follow(key: &str, req: &Request, out: &mut dyn Write) {
     static FOLLOWERS: Followers = Followers::new();
     let resp = match load(key, req.op) {
@@ -236,9 +142,7 @@ pub fn follow(key: &str, req: &Request, out: &mut dyn Write) {
     let _ = out.write_all(control::encode_response(&resp).as_bytes());
 }
 
-/// The testable core of [`follow`]: `Err` is the refusal to answer instead
-/// of a stream (nothing written yet); `Ok` once the stream ended.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "`follow` with its state, config, executor, output and follower registry injected for tests")]
 pub(crate) fn follow_with(
     state: &State,
     config: &Config,
@@ -257,36 +161,24 @@ pub(crate) fn follow_with(
     follow_events(&path, &owner.instance_id, req.key.as_deref(), out, followers, ping)
 }
 
-/// Whether `key` is an instance whose sandbox declares `dispatcher`. Lets the
-/// bridge skip its host-wide lock for requests `handle` will deny anyway, so a
-/// child's lifecycle command calling `devsbd` can't stall behind the parent
-/// op that is waiting for it. A dispatcher's child is never one (see
-/// [`handle_with`]), even if its sandbox declares `dispatcher`.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the unix helper bridge asks"))]
 pub fn declares_dispatcher(key: &str) -> bool {
     current_sandbox(key).is_some_and(|(info, props)| is_dispatcher(&info, &props))
 }
 
-/// Whether `key` is an instance whose sandbox declares `inbox = true`: the
-/// right to own Inbox threads (`thread put|rm|ls`, `events`). Unlike
-/// [`declares_dispatcher`], a dispatcher's child may: it owns its own threads.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the unix helper bridge asks"))]
 pub fn declares_inbox(key: &str) -> bool {
     current_sandbox(key).is_some_and(|(_, props)| is_inbox_owner(&props))
 }
 
-/// [`declares_dispatcher`] over a loaded instance and its sandbox.
 pub(crate) fn is_dispatcher(info: &Instance, props: &SandboxProperties) -> bool {
     info.dispatcher.is_none() && props.dispatcher.is_some()
 }
 
-/// [`declares_inbox`] over a loaded sandbox.
 pub(crate) fn is_inbox_owner(props: &SandboxProperties) -> bool {
     props.inbox == Some(true)
 }
 
-/// Instance `key` and its sandbox as its recorded config root resolves it now;
-/// `None` when any of that is missing or fails to load.
 pub(crate) fn current_sandbox(key: &str) -> Option<(Instance, SandboxProperties)> {
     let mut state = State::load().ok()?;
     let info = state.instances.remove(key)?;
@@ -295,9 +187,6 @@ pub(crate) fn current_sandbox(key: &str) -> Option<(Instance, SandboxProperties)
     Some((info, props))
 }
 
-/// The control ops on the requester's own Inbox threads, gated on
-/// `inbox = true` rather than `dispatcher`
-/// (docs/architecture/inbox/threads-and-feed.md, _Ownership_).
 fn is_inbox_op(op: Op) -> bool {
     matches!(op, Op::Events | Op::EventsAck | Op::Subscribe | Op::ThreadLs)
 }
@@ -321,11 +210,6 @@ fn no_config_dir(key: &str) -> Response {
     ))
 }
 
-/// The checks every request passes before its op runs: the requester exists
-/// with a recorded config root, declares what the op needs (`inbox = true`
-/// for inbox ops, `dispatcher` for child ops), and sent well-formed fields.
-/// The requester, its config root, and its `dispatcher` declaration (`None`
-/// only for inbox ops).
 fn authorize<'a>(
     state: &'a State,
     config: &Config,
@@ -342,15 +226,12 @@ fn authorize<'a>(
         Ok(sandbox) => sandbox.properties,
         Err(e) => return Err(denied(format!("{e:#}"))),
     };
-    // Inbox ops need `inbox = true` (a child may own threads too); child ops
-    // need `dispatcher`. `decl` is only `None` for inbox ops.
     let decl = if is_inbox_op(req.op) {
         if !is_inbox_owner(&props) {
             return Err(denied(format!("`{dispatcher_key}` doesn't declare inbox = true")));
         }
         None
     } else {
-        // Only state from before children of dispatcher sandboxes were refused.
         if owner.dispatcher.is_some() {
             return Err(denied(format!(
                 "`{dispatcher_key}` is a dispatcher's child; children can't be dispatchers"
@@ -368,8 +249,6 @@ fn authorize<'a>(
     Ok((owner, config_dir, decl))
 }
 
-/// The pure core of [`handle`], over already-loaded `state` and `config`
-/// (the config root recorded on the dispatcher instance).
 pub(crate) fn handle_with(
     state: &State,
     config: &Config,
@@ -413,9 +292,6 @@ pub(crate) fn handle_with(
             let action = ensure_action(&name, child, owner_id, sandbox, owned, decl.cap(), |c| {
                 exec.is_running(c)
             });
-            // A new child is in its dispatcher's profile, never another
-            // (docs/architecture/instances/profiles.md): refused rather than
-            // defaulted. An existing one keeps its recorded profile.
             let profile = owner.profile.as_deref().filter(|_| matches!(action, Ok(Ensure::Run)));
             if let Some(p) = profile {
                 if !config.allowed_profiles(&target).iter().any(|a| a == p) {
@@ -430,8 +306,6 @@ pub(crate) fn handle_with(
                         return failed(e);
                     }
                 }
-                // Reusing a done child puts it back to work. Before the
-                // subprocess, which loads (and a rebuild keeps) the flag.
                 if child.done.is_some() {
                     if let Err(e) = exec.set_done(&name, None) {
                         return failed(e);
@@ -455,10 +329,6 @@ pub(crate) fn handle_with(
                 Ok(action) => {
                     let args = ensure_args(&action, sandbox, &name, req, owner_id, profile);
                     match exec.devsandbox(config_dir, &args) {
-                        // `start` without a `postStartCommand` never waits
-                        // for the bridge, and the daemon's poll may not have
-                        // bridged the fresh container yet: wait here, so
-                        // "ensured" means ssh works in the next `exec`.
                         Ok(()) => ensured(&action, exec.wait_bridge(&name)),
                         Err(e) => failed(e),
                     }
@@ -486,8 +356,6 @@ pub(crate) fn handle_with(
                 Ok(name) => name,
                 Err(resp) => return resp,
             };
-            // Idempotent, keeping the original since: a dispatcher may repeat
-            // it every pass.
             let marked = answer(&Marked { name: &name, key, done: true });
             if state.instances[&name].done.is_some() {
                 return marked;
@@ -521,7 +389,6 @@ pub(crate) fn handle_with(
                 Ok(target) => target,
                 Err(e) => return failed(format!("{e:#}")),
             };
-            // As `run` resolves it.
             let Some(folder) = target.folder() else {
                 return failed(format!("sandbox `{sandbox}` has no `folder`"));
             };
@@ -530,9 +397,7 @@ pub(crate) fn handle_with(
             };
             branches(state, owner_id, &base, req.ahead, exec)
         }
-        // Served by `follow` on the bridge; never answered as one response.
         Op::Subscribe => usage("`events-follow` streams; send it on its own control stream"),
-        // Served by `asks::serve_wait` on the bridge, never through here.
         Op::AccessWait => usage("`access-wait` is held; send it on its own control stream"),
         Op::Events | Op::EventsAck | Op::ThreadLs => {
             let path = match exec.inbox_path() {
@@ -554,11 +419,8 @@ pub(crate) fn handle_with(
     }
 }
 
-/// Room left in a response for the event ops' JSON: the response encoding
-/// escapes backslashes and newlines again, so a body may double in size.
 const EVENTS_BODY_CAP: usize = control::MAX_RESPONSE / 2 - 1024;
 
-/// One `events` line: the module doc of `devsbd::control` is the format.
 #[derive(Serialize)]
 struct EventLine<'a> {
     id: &'a str,
@@ -577,9 +439,6 @@ struct EventLine<'a> {
     at: String,
 }
 
-/// The `events` body for `pending` (oldest first): JSON lines, cut before
-/// [`EVENTS_BODY_CAP`] — the rest is still pending and comes with the next
-/// call, once the owner acked these.
 fn events_body(pending: &[(String, Event)]) -> String {
     let mut body = String::new();
     for (thread, e) in pending {
@@ -595,8 +454,6 @@ fn events_body(pending: &[(String, Event)]) -> String {
     body
 }
 
-/// Event `e` on `thread` as one `events` line (no newline); `None` only if
-/// it doesn't serialize.
 fn event_json(thread: &str, e: &Event) -> Option<String> {
     let line = EventLine {
         id: &e.id,
@@ -612,8 +469,6 @@ fn event_json(thread: &str, e: &Event) -> Option<String> {
     serde_json::to_string(&line).ok()
 }
 
-/// `pending` narrowed to `thread`'s events, if one is given. An unknown
-/// thread is just none: a dispatcher may filter before its first put lands.
 fn on_thread(mut pending: Vec<(String, Event)>, thread: Option<&str>) -> Vec<(String, Event)> {
     if let Some(thread) = thread {
         pending.retain(|(t, _)| t == thread);
@@ -621,19 +476,10 @@ fn on_thread(mut pending: Vec<(String, Event)>, thread: Option<&str>) -> Vec<(St
     pending
 }
 
-/// `events`: `owner_id`'s pending events in the store at `path`, only
-/// `thread`'s if given (so a wait ends on an event there, not on any). With
-/// nothing pending and a `timeout`, wait on the handler thread, re-reading
-/// the store only when this process wrote it or its stamp moved (checked
-/// every [`EVENTS_POLL`]); an empty body on timeout. Reads only: no lock
-/// beyond the store's own shared one, so a waiting `events` never holds up
-/// a click being written.
 fn events(path: &Path, owner_id: &str, thread: Option<&str>, timeout: u64) -> Response {
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let mut seen = None;
     loop {
-        // Stamp before reading: a write in between only costs one more read.
-        // The generation too, so two writes inside one mtime tick still read.
         let generation = inbox_ops::generation();
         let stamp = Some((generation, inbox_ops::stamp(path)));
         if stamp != seen {
@@ -654,7 +500,6 @@ fn events(path: &Path, owner_id: &str, thread: Option<&str>, timeout: u64) -> Re
     }
 }
 
-/// One `thread-ls` row: the put body, plus the owner's messages with `feed`.
 #[derive(serde::Serialize)]
 struct ThreadLsRow<'a> {
     #[serde(flatten)]
@@ -663,8 +508,6 @@ struct ThreadLsRow<'a> {
     messages: Option<Vec<MessageRow<'a>>>,
 }
 
-/// An owner message as `thread ls --feed` lists it: `blocks` in the shape
-/// `thread send` takes, so a dispatcher can compare or re-send them.
 #[derive(serde::Serialize)]
 struct MessageRow<'a> {
     id: &'a str,
@@ -676,14 +519,10 @@ struct MessageRow<'a> {
     form: Option<FormRow<'a>>,
 }
 
-/// A message's form as `thread ls --feed` lists it: enough for a
-/// dispatcher that lost its state to see what the user already answered.
 #[derive(serde::Serialize)]
 struct FormRow<'a> {
     id: &'a str,
-    /// `open` | `submitted` | `withdrawn`.
     state: &'static str,
-    /// When submitted: the answers, as the `submit` event carried them.
     #[serde(skip_serializing_if = "Option::is_none")]
     answers: Option<serde_json::Value>,
 }
@@ -702,10 +541,6 @@ impl<'a> FormRow<'a> {
     }
 }
 
-/// The owner's messages in `t`'s feed, first-insert order, each with its
-/// form's state. Replies, actions, submissions and markers are the user's
-/// or the host's, not what the owner sent (a submission's answers are on
-/// its message's `form`).
 fn message_rows(t: &crate::inbox::Thread) -> Vec<MessageRow<'_>> {
     t.feed
         .iter()
@@ -723,8 +558,6 @@ fn message_rows(t: &crate::inbox::Thread) -> Vec<MessageRow<'_>> {
         .collect()
 }
 
-/// `thread-ls`: `owner_id`'s live threads as a JSON array of put bodies;
-/// with `feed`, each with its `messages` too.
 fn thread_ls(path: &Path, owner_id: &str, feed: bool) -> Response {
     let threads = match inbox_ops::threads(path, owner_id) {
         Ok(threads) => threads,
@@ -741,17 +574,12 @@ fn thread_ls(path: &Path, owner_id: &str, feed: bool) -> Response {
     }
 }
 
-/// Which fields each op takes; the codec only checks syntax. Also validates
-/// the key's charset and the run id's shape.
 fn check_fields(req: &Request) -> Result<(), String> {
     let op = req.op.as_str();
-    // Some(true) = required, Some(false) = forbidden, None = optional.
     let (sandbox, key) = match req.op {
         Op::Ls => (Some(false), Some(false)),
         Op::Ensure => (Some(true), Some(true)),
         Op::Branches => (Some(true), Some(false)),
-        // Always the requester's own: nothing to name. `events` takes `key`
-        // as its optional thread filter (`devsbd events --thread`).
         Op::Events | Op::Subscribe => (Some(false), None),
         Op::EventsAck | Op::ThreadLs => (Some(false), Some(false)),
         _ => (None, Some(true)),
@@ -794,15 +622,12 @@ fn check_fields(req: &Request) -> Result<(), String> {
     if let Some(id) = req.ack.iter().find(|id| !control::valid_event_id(id)) {
         return Err(format!("bad event id `{id}`"));
     }
-    // Not echoed: it may hold control characters or template syntax.
     if req.branch.as_deref().is_some_and(|b| !control::valid_branch(b)) {
         return Err(format!("bad branch: use {}", control::BRANCH_RULES));
     }
     Ok(())
 }
 
-/// The child helper's argv for a run op (after the checks in
-/// [`check_fields`]).
 fn helper_argv(req: &Request) -> Vec<String> {
     let s = |v: &str| v.to_string();
     let mut argv = vec![s(crate::devsbd::BIN), s("run")];
@@ -842,8 +667,6 @@ fn helper_argv(req: &Request) -> Vec<String> {
     argv
 }
 
-/// Carry out a run op in child `name`: it must be running and have a helper.
-/// The body is the helper's output (`run-logs`: a [`control::logs_body`]).
 fn run_op(name: &str, child: &Instance, req: &Request, exec: &mut dyn Executor) -> Response {
     match exec.is_running(&child.container) {
         Ok(Some(true)) => {}
@@ -870,7 +693,6 @@ fn run_op(name: &str, child: &Instance, req: &Request, exec: &mut dyn Executor) 
         if out.code == control::EXIT_USAGE && why.starts_with("usage: devsbd version") {
             return failed(format!("child {name}'s devsbd predates runs; restart the child"));
         }
-        // The host built this argv, so a usage error means an older helper.
         if out.code == control::EXIT_USAGE && matches!(req.op, Op::RunRm | Op::RunPrune) {
             return failed(format!(
                 "child {name}'s devsbd predates `run rm`/`run prune`; restart the child ({why})"
@@ -885,12 +707,6 @@ fn run_op(name: &str, child: &Instance, req: &Request, exec: &mut dyn Executor) 
     Response::new(Status::Ok, body)
 }
 
-/// The `run.*` method and params carrying run op `req` in `child` (after
-/// [`check_fields`]), as [`helper_argv`] does for exec; `None` = exec only:
-/// an `exec` in a child without a recorded remote user. `run.start` gets
-/// what the exec argv sets: the workspace, the remote user, and
-/// `Instance::exec_env` plus `SSH_AUTH_SOCK` (`host_agent`: the host has an
-/// agent, `exec::ssh_auth_sock_env`).
 fn rpc_request(child: &Instance, req: &Request, host_agent: bool) -> Option<(&'static str, Obj)> {
     let id = || req.id.clone().expect("checked by check_fields");
     let int = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
@@ -930,10 +746,6 @@ fn rpc_request(child: &Instance, req: &Request, host_agent: bool) -> Option<(&'s
     })
 }
 
-/// The response to run op `req` from its `run.*` call's `reply`: the body
-/// the exec path prints (`run start`'s id, `run ls`' lines, a
-/// [`control::logs_body`], `run wait`'s state, `removed N`), and a helper's
-/// error as the exec path quotes its stderr (`in <child>: devsbd run: …`).
 fn rpc_answer(name: &str, req: &Request, reply: Result<Vec<Record>, String>) -> Response {
     let records = match reply {
         Ok(records) => records,
@@ -975,13 +787,10 @@ pub fn child_name(sandbox: &str, key: &str) -> String {
     format!("{sandbox}-{key}")
 }
 
-/// The key a child was ensured with, from its name; `None` once renamed away
-/// from `<sandbox>-<key>`.
 fn child_key<'a>(name: &'a str, info: &Instance) -> Option<&'a str> {
     name.strip_prefix(info.sandbox.as_str())?.strip_prefix('-').filter(|k| valid_key(k))
 }
 
-/// `owner_id`'s children in state, by name.
 fn children<'a>(
     state: &'a State,
     owner_id: &'a str,
@@ -989,28 +798,16 @@ fn children<'a>(
     state.instances.iter().filter(move |(_, i)| i.dispatcher.as_deref() == Some(owner_id))
 }
 
-/// `owner_id`'s children by the key they were ensured with, for callers that
-/// need to name a child without being a control op. Pure over state: feeds
-/// [`thread_children`], so the Inbox thread pane can resolve a thread's
-/// `child` without reading `state.toml` every frame.
-/// A child renamed away from `<sandbox>-<key>` has no key left and is skipped.
 pub fn child_names(state: &State, owner_id: &str) -> BTreeMap<String, String> {
     children(state, owner_id)
         .filter_map(|(name, info)| child_key(name, info).map(|k| (k.to_string(), name.clone())))
         .collect()
 }
 
-/// The instance `owner_id`'s thread `child` key names, by the same rule as
-/// the `stop`/`rm` control ops ([`find_child`]): never another dispatcher's
-/// child, and `None` when the key is ambiguous across sandboxes, since the
-/// pane would otherwise show (and act on) a guess.
 pub fn resolve_child(state: &State, owner_id: &str, key: &str) -> Option<String> {
     find_child(state, owner_id, key, None).ok()
 }
 
-/// Every dispatcher's resolvable children, owner id → key → instance name.
-/// The daemon sends this with each `instances.list` snapshot, so the
-/// dashboard's thread pane resolves a `child` from memory.
 pub fn thread_children(state: &State) -> BTreeMap<String, BTreeMap<String, String>> {
     let owners: std::collections::BTreeSet<&str> =
         state.instances.values().filter_map(|i| i.dispatcher.as_deref()).collect();
@@ -1025,31 +822,14 @@ pub fn thread_children(state: &State) -> BTreeMap<String, BTreeMap<String, Strin
         .collect()
 }
 
-/// What `ensure` must do for the child it names.
 #[derive(Debug, PartialEq, Eq)]
 enum Ensure {
-    /// Not in state: create it.
     Run,
-    /// Stopped: start it.
     Start,
-    /// In state without a container: recreate it, keeping its worktree.
     Rebuild,
-    /// Running: nothing to do.
     Nothing,
 }
 
-/// The `ensure` decision: ownership, cap, and the child's state. An existing
-/// child is only (re)started; a changed `branch` is ignored (it applies at
-/// creation). A given `env` replaces the saved one ([`replaced_env`], saved by
-/// the caller whatever the action): every devsandbox exec applies it from then
-/// on, the container's own env (PID 1, running processes) only changes on
-/// `rebuild` — which the containerless case does, from the saved env.
-/// `liveness` is only consulted for an owned child.
-///
-/// A child being materialized (its `run`/`rebuild` live) or failed
-/// (docs/architecture/instances/lifecycle.md) is neither started nor
-/// recreated: `failed`, with the phase, so the dispatcher retries later or
-/// `rm`s it.
 fn ensure_action(
     name: &str,
     child: Option<&Instance>,
@@ -1096,10 +876,6 @@ fn ensure_action(
     }
 }
 
-/// The saved env an `ensure` of existing `child` leaves: exactly `given`
-/// (replace, not merge, so a dispatcher can drop a variable; last value wins
-/// on a duplicate key, as with `-e`). `None` = keep the saved env: no env
-/// given, or the same set.
 fn replaced_env(child: &Instance, given: &[(String, String)]) -> Option<BTreeMap<String, String>> {
     if given.is_empty() {
         return None;
@@ -1108,8 +884,6 @@ fn replaced_env(child: &Instance, given: &[(String, String)]) -> Option<BTreeMap
     (env != child.extra_env).then_some(env)
 }
 
-/// `devsandbox` argv (after `-C <dir>`) carrying out `action`; `profile` is
-/// the dispatcher's, which a new child inherits.
 fn ensure_args(
     action: &Ensure,
     sandbox: &str,
@@ -1140,8 +914,6 @@ fn ensure_args(
     }
 }
 
-/// Resolve `stop`/`rm`/`done`'s `key` (optionally narrowed by `sandbox`) to one of
-/// `owner_id`'s children.
 fn find_child(
     state: &State,
     owner_id: &str,
@@ -1172,8 +944,6 @@ fn find_child(
     }
 }
 
-/// A child op's answer as one compact JSON line, so a dispatcher never
-/// parses prose (docs/architecture/automations/dispatchers.md, *Ops*).
 fn answer(body: &impl Serialize) -> Response {
     match serde_json::to_string(body) {
         Ok(json) => Response::new(Status::Ok, json),
@@ -1181,11 +951,6 @@ fn answer(body: &impl Serialize) -> Response {
     }
 }
 
-/// The `ensure` answer. `created`: the child didn't exist (`run`);
-/// `started`: it existed but wasn't up (`start`, or `rebuild` without a
-/// container). Both false: it was already running. `note`: the child is up
-/// but its ssh-agent relay isn't ([`Executor::wait_bridge`]); omitted when
-/// fine.
 #[derive(Serialize)]
 struct Ensured<'a> {
     name: &'a str,
@@ -1212,7 +977,6 @@ struct Removed<'a> {
     removed: bool,
 }
 
-/// The `done` answer (also when it already was).
 #[derive(Serialize)]
 struct Marked<'a> {
     name: &'a str,
@@ -1235,7 +999,6 @@ struct ChildRow<'a> {
     key: Option<&'a str>,
     state: ChildState,
     branch: Option<&'a str>,
-    /// Marked done (`Instance::done`): the dispatcher may evict it.
     done: bool,
 }
 
@@ -1263,39 +1026,26 @@ fn ls(state: &State, owner_id: &str, exec: &mut dyn Executor) -> Response {
     }
 }
 
-/// Who has a `branches` row's branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Holder {
-    /// A worktree of one of this dispatcher's children.
     Child,
-    /// A worktree of any other instance, from any config root.
     Instance,
-    /// The base checkout itself.
     Base,
-    /// A worktree devsandbox doesn't know.
     External,
-    /// (`ahead` only) In no worktree, with commits `origin` doesn't have.
     Local,
 }
 
-/// One `branches` entry. No path: host paths stay on the host.
 #[derive(Debug, Serialize)]
 struct BranchRow {
     branch: String,
     holder: Holder,
-    /// The holding instance's name (`child`, `instance`).
     #[serde(skip_serializing_if = "Option::is_none")]
     instance: Option<String>,
-    /// Commits on the local branch not on `origin/<branch>`; `None` without
-    /// `ahead`, or when `origin/<branch>` doesn't exist.
     #[serde(skip_serializing_if = "Option::is_none")]
     ahead: Option<u64>,
 }
 
-/// The rows for `git worktree list --porcelain` output: one per worktree
-/// with a branch, detached and prunable ones left out. A worktree some
-/// instance's folder is reports that instance, even the base checkout.
 fn holder_rows(state: &State, owner_id: &str, porcelain: &str) -> Vec<BranchRow> {
     parse_worktree_list(porcelain)
         .into_iter()
@@ -1307,7 +1057,6 @@ fn holder_rows(state: &State, owner_id: &str, porcelain: &str) -> Vec<BranchRow>
             let holder = match &instance {
                 Some(name) if state.instances[name].dispatcher.as_deref() == Some(owner_id) => Holder::Child,
                 Some(_) => Holder::Instance,
-                // Git always lists the main worktree first.
                 None if i == 0 => Holder::Base,
                 None => Holder::External,
             };
@@ -1316,8 +1065,6 @@ fn holder_rows(state: &State, owner_id: &str, porcelain: &str) -> Vec<BranchRow>
         .collect()
 }
 
-/// `for-each-ref --format=%(refname) refs/heads refs/remotes/origin` output
-/// → (local branches, branches on `origin`). `origin/HEAD` is not a branch.
 fn split_refs(refs: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     let (mut local, mut pushed) = (BTreeSet::new(), BTreeSet::new());
     for line in refs.lines().map(str::trim) {
@@ -1330,8 +1077,6 @@ fn split_refs(refs: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     (local, pushed)
 }
 
-/// The `branches` op on base repo `base` (see [`Holder`]). With `ahead`,
-/// one `rev-list` per local branch that has an `origin` counterpart.
 fn branches(state: &State, owner_id: &str, base: &Path, ahead: bool, exec: &mut dyn Executor) -> Response {
     let s = |v: &str| v.to_string();
     let porcelain = match exec.git(base, &[s("worktree"), s("list"), s("--porcelain")]) {
@@ -1348,7 +1093,6 @@ fn branches(state: &State, owner_id: &str, base: &Path, ahead: bool, exec: &mut 
         let (local, pushed) = split_refs(&refs);
         let mut counts = BTreeMap::new();
         for b in local.intersection(&pushed) {
-            // Full refs: a branch name can't read as an option.
             let range = format!("refs/remotes/origin/{b}..refs/heads/{b}");
             let out = match exec.git(base, &[s("rev-list"), s("--count"), range]) {
                 Ok(out) => out,
@@ -1376,9 +1120,6 @@ fn branches(state: &State, owner_id: &str, base: &Path, ahead: bool, exec: &mut 
     }
 }
 
-/// The real executor: the runtime for liveness, the daemon's
-/// `HelperClient` for RPC calls (as `caller`, the dispatcher's state key), a
-/// quiet `devsandbox` subprocess for everything else.
 struct Subprocess {
     caller: String,
 }
@@ -1389,7 +1130,6 @@ impl Subprocess {
     }
 }
 
-/// Lines of the log quoted back in a failure response.
 const TAIL_LINES: usize = 5;
 
 impl Executor for Subprocess {
@@ -1410,25 +1150,17 @@ impl Executor for Subprocess {
         let err = log.try_clone().map_err(|e| e.to_string())?;
         let mut timeout_log = log.try_clone().map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
-        // Own process group, so a timeout kills docker/git grandchildren too.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd
-            // It runs for the daemon: never lazy-start one (see `Cli::in_process`).
             .arg("--in-process")
             .arg("-C")
             .arg(config_dir)
             .args(args)
-            // Null stdin: every prompt (`rm`'s delete-branch `confirm`,
-            // ambiguous-name `pick`) takes its non-TTY default. Git would
-            // still ask for credentials on the controlling terminal — a
-            // foreground daemon's — so forbid that too.
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(err)
             .env("GIT_TERMINAL_PROMPT", "0")
-            // Pin the child to this process's backend rather than letting it
-            // re-run default detection (macOS PATH probe for `docker`).
             .env(crate::runtime::RUNTIME_ENV, backend().name())
             .spawn()
             .map_err(|e| format!("cannot run devsandbox: {e}"))?;
@@ -1460,9 +1192,6 @@ impl Executor for Subprocess {
     fn exec_in(&mut self, child: &Instance, command: &[String]) -> Result<ExecOutput, String> {
         let args = crate::commands::exec::exec_argv(child, false, false, command);
         let bin = backend().bin();
-        // Captured, never inherited: this runs on the daemon's bridges.
-        // Bounded: the child's helper (container-controlled) picks the size
-        // and duration of its output.
         let cap = control::MAX_RESPONSE;
         let out = bounded::run(Command::new(bin).args(&args).stdin(Stdio::null()), cap, exec_timeout(command))
             .map_err(|e| match e {
@@ -1482,8 +1211,6 @@ impl Executor for Subprocess {
     fn offers(&mut self, child: &Instance, method: &str) -> bool {
         #[cfg(unix)]
         {
-            // An error (no bridge yet, `rpc.methods` failed) is the exec
-            // path's to report; the call is logged either way.
             crate::serve::helper::shared()
                 .is_some_and(|c| c.offers(&child.container, method, &self.caller).unwrap_or(false))
         }
@@ -1509,8 +1236,6 @@ impl Executor for Subprocess {
             let mut call = client
                 .call(&child.container, method, params, Obj::new(), &self.caller, &|| false)
                 .map_err(|e| format!("`{method}` in the child: {e}"))?;
-            // Bounded like `exec_in`: the child's helper picks how long it
-            // holds the stream. Dropping `done` (any return) disarms it.
             let (done, disarmed) = mpsc::channel::<()>();
             let timed_out = Arc::new(AtomicBool::new(false));
             let (cancel, flag) = (call.canceller(), Arc::clone(&timed_out));
@@ -1557,17 +1282,14 @@ impl Executor for Subprocess {
     fn wait_bridge(&mut self, name: &str) -> Option<String> {
         #[cfg(unix)]
         {
-            // Reloaded: `run` just created the entry, `start` recorded the helper.
             let state = match State::load() {
                 Ok(state) => state,
                 Err(e) => return Some(format!("{e:#}")),
             };
             let child = state.instances.get(name)?;
-            // The gate `exec_in`'s `SSH_AUTH_SOCK` injection uses.
             if !(crate::devsbd::relay_mode(child) && crate::commands::exec::has_host_agent()) {
                 return None;
             }
-            // This runs in the daemon, which this reaches over its own socket.
             crate::commands::exec::AgentRelay::wait_in_daemon(name)
         }
         #[cfg(not(unix))]
@@ -1597,8 +1319,6 @@ impl Executor for Subprocess {
 
     fn git(&mut self, repo: &Path, args: &[String]) -> Result<String, String> {
         let mut cmd = crate::commands::run::host_git(repo).map_err(|e| format!("{e:#}"))?;
-        // Captured, never inherited: this runs on the daemon's bridges.
-        // Bounded like `exec_in`: a wedged git must not pin the handler.
         let cap = control::MAX_RESPONSE;
         let out = bounded::run(cmd.args(args).stdin(Stdio::null()), cap, GIT_TIMEOUT).map_err(|e| match e {
             bounded::Error::Io(e) => format!("cannot run git: {e}"),
@@ -1621,8 +1341,6 @@ impl Executor for Subprocess {
     }
 }
 
-/// `<data>/devsandbox/logs/dispatch-<unix>-<op>.log` (next to `state.toml`,
-/// like the verbs' spool files), its dir created.
 fn log_path(op: &str) -> Option<PathBuf> {
     let dir = State::path().ok()?.parent()?.join("logs");
     std::fs::create_dir_all(&dir).ok()?;
@@ -1708,9 +1426,6 @@ folder = "."
         }
     }
 
-    /// Dispatchers `d` (sandbox `disp`), `a` (`any`), plain `p`; `d` owns
-    /// `web-one` (running) and `web-two` (stopped); `web-other` belongs to
-    /// `a`; `web-mine` is a user instance.
     fn state() -> State {
         let mut state = State::default();
         for (key, sandbox, owner) in [
@@ -1727,10 +1442,6 @@ folder = "."
         state
     }
 
-    /// Records calls; `running`: container -> liveness (absent = no container).
-    /// `exec_in` answers `helper` and records `(container, argv)` in `execs`;
-    /// `save_env` records `(name, env)` in `saved`; `git` answers `git_out`
-    /// by argv (absent = an error) and records `(repo, argv)` in `gits`.
     #[derive(Default)]
     struct Fake {
         running: BTreeMap<String, bool>,
@@ -1739,23 +1450,15 @@ folder = "."
         helper: ExecOutput,
         execs: Vec<(String, Vec<String>)>,
         saved: Vec<(String, BTreeMap<String, String>)>,
-        /// `set_done` calls, `(name, done)`.
         dones: Vec<(String, Option<u64>)>,
         git_out: BTreeMap<Vec<String>, String>,
         gits: Vec<(PathBuf, Vec<String>)>,
-        /// The Inbox store the event ops use; `None` = the ops fail.
         inbox: Option<PathBuf>,
-        /// `wait_bridge` calls, by child name.
         bridge_waits: Vec<String>,
-        /// What `wait_bridge` answers.
         bridge_note: Option<String>,
-        /// RPC methods the children's helpers offer (none: the exec path).
         rpc: BTreeSet<String>,
-        /// What `helper_call` answers (`fail`: an error).
         rpc_reply: Vec<Record>,
-        /// `helper_call` calls, `(container, method, params)`.
         rpc_calls: Vec<(String, String, Obj)>,
-        /// What `host_agent` answers.
         agent: bool,
     }
 
@@ -1829,7 +1532,6 @@ folder = "."
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    /// The JSON answer of an `ensure` of `<sandbox>-<key>`.
     fn ensured(sandbox: &str, key: &str, created: bool, started: bool) -> Response {
         let body = format!(
             r#"{{"name":"{sandbox}-{key}","key":"{key}","sandbox":"{sandbox}","state":"running","created":{created},"started":{started}}}"#
@@ -1837,7 +1539,6 @@ folder = "."
         Response::new(Status::Ok, body)
     }
 
-    /// The JSON answer of `stop`/`rm`/`done` on child `name`.
     fn answered(op: Op, name: &str, key: &str) -> Response {
         let fact = match op {
             Op::Stop => r#""state":"stopped""#,
@@ -1853,24 +1554,17 @@ folder = "."
         let s = state();
         let ensure = |sb: &str| req(Op::Ensure, Some(sb), Some("new"));
         let cases: &[(&str, Request, Status, &str)] = &[
-            // Not a dispatcher / not an instance at all.
             ("p", ensure("web"), Status::Denied, "does not declare `dispatcher`"),
             ("p", req(Op::Ls, None, None), Status::Denied, "does not declare"),
             ("ghost", ensure("web"), Status::Denied, "not an instance"),
-            // Not in `spawn`, even though it exists.
             ("d", ensure("api"), Status::Denied, "may not spawn `api`"),
-            // `*` allows any sandbox of the root, but only existing ones.
             ("a", ensure("api"), Status::Ok, "api-new"),
             ("a", ensure("nope"), Status::Denied, "unknown sandbox `nope`"),
-            // Children can't be dispatchers: not via `*` (itself or another), not
-            // when named explicitly.
             ("a", ensure("any"), Status::Denied, "children can't be dispatchers"),
             ("a", ensure("disp"), Status::Denied, "children can't be dispatchers"),
             ("d", ensure("any"), Status::Denied, "children can't be dispatchers"),
-            // Name taken by a foreign instance (user-made or another dispatcher's).
             ("d", req(Op::Ensure, Some("web"), Some("mine")), Status::Denied, "not this dispatcher's"),
             ("d", req(Op::Ensure, Some("web"), Some("other")), Status::Denied, "not this dispatcher's"),
-            // stop/rm only reach owned children.
             ("d", req(Op::Stop, Some("web"), Some("other")), Status::Denied, "`web-other` is not"),
             ("d", req(Op::Rm, None, Some("mine")), Status::Denied, "`web-mine` is not"),
             ("a", req(Op::Rm, None, Some("one")), Status::Denied, "`web-one` is not"),
@@ -1887,8 +1581,6 @@ folder = "."
         }
     }
 
-    /// A child of a dispatcher sandbox (only possible in old state) can't
-    /// dispatch, whatever the op.
     #[test]
     fn requests_from_a_child_are_denied() {
         let mut s = state();
@@ -1904,7 +1596,6 @@ folder = "."
 
     #[test]
     fn denied_env_names_are_refused() {
-        // Room under `d`'s cap, so only the env can deny.
         let mut s = state();
         s.instances.remove("web-two");
         for name in ["PATH", "LD_PRELOAD", "path", "GIT_DIR", "PYTHONPATH", "BASH_ENV"] {
@@ -1940,7 +1631,6 @@ folder = "."
         s.instances.get_mut("d").unwrap().profile = Some("work".into());
         let ensure = req(Op::Ensure, Some("web"), Some("pr-1"));
 
-        // `web` allows every declared profile: the child gets `work`.
         let mut fake = Fake::new();
         let resp = handle_with(&s, &Config::parse(&profiles).unwrap(), "d", &ensure, &mut fake);
         assert_eq!(resp, ensured("web", "pr-1", true, false));
@@ -1949,7 +1639,6 @@ folder = "."
             vec![argv(&["run", "web", "--name", "web-pr-1", "--profile", "work", "--dispatcher", "d"])]
         );
 
-        // `web` doesn't allow `work`: refused, no fallback, nothing run.
         let personal_only = profiles.replace("[sandbox.web]\nfolder = \".\"", "[sandbox.web]\nfolder = \".\"\nprofiles = [\"personal\"]");
         let mut fake = Fake::new();
         let resp = handle_with(&s, &Config::parse(&personal_only).unwrap(), "d", &ensure, &mut fake);
@@ -1957,11 +1646,9 @@ folder = "."
         assert!(resp.body.contains("doesn't allow profile `work` (the dispatcher's)"), "{resp:?}");
         assert!(fake.calls.is_empty());
 
-        // An existing child keeps its own: started as is, no profile check.
         let resp = handle_with(&s, &Config::parse(&personal_only).unwrap(), "d", &r_with(Op::Ensure, "one"), &mut fake);
         assert_eq!(resp, ensured("web", "one", false, false));
 
-        // A profile-less dispatcher passes none: `run`'s default rule applies.
         s.instances.get_mut("d").unwrap().profile = None;
         let mut fake = Fake::new();
         handle_with(&s, &Config::parse(&personal_only).unwrap(), "d", &ensure, &mut fake);
@@ -1972,7 +1659,6 @@ folder = "."
     fn ensure_per_child_state() {
         let mut fake = Fake::new();
         let mut s = state();
-        // Room for one more under the cap: drop `web-two`.
         s.instances.remove("web-two");
         let mut r = req(Op::Ensure, Some("web"), Some("pr-1"));
         r.branch = Some("feat/x".into());
@@ -1987,7 +1673,6 @@ folder = "."
             ])]
         );
 
-        // Running: nothing, still the answer.
         let s = state();
         let mut fake = Fake::new();
         let resp = call(&s, "d", &req(Op::Ensure, Some("web"), Some("one")), &mut fake);
@@ -1995,12 +1680,10 @@ folder = "."
         assert!(fake.calls.is_empty());
         assert!(fake.saved.is_empty(), "no env given: saved env kept");
 
-        // Stopped: start (the branch of an existing child is ignored).
         let resp = call(&s, "d", &r_with(Op::Ensure, "two"), &mut fake);
         assert_eq!(resp, ensured("web", "two", false, true));
         assert_eq!(fake.calls, vec![argv(&["start", "web-two"])]);
 
-        // No container: rebuild, keeping the worktree.
         let mut fake = Fake::new();
         fake.running.remove("devsandbox-web-two");
         let resp = call(&s, "d", &r_with(Op::Ensure, "two"), &mut fake);
@@ -2013,8 +1696,6 @@ folder = "."
         assert!(fake.bridge_waits.is_empty(), "no child came up: no bridge wait");
     }
 
-    /// A child mid-`run` (this live process) or failed is reported, never
-    /// started or rebuilt, and its saved env is left alone.
     #[test]
     fn ensure_reports_an_in_flight_or_failed_child() {
         use crate::state::{Phase, Progress};
@@ -2045,10 +1726,6 @@ folder = "."
         }
     }
 
-    /// An `ensure` that brought a child up answers only once its ssh-agent
-    /// bridge was waited for, so an `exec` right after can use ssh; a relay
-    /// that isn't ready is a `note`, not a failure. An already running child
-    /// waits for nothing.
     #[test]
     fn ensure_waits_for_the_bridge_of_a_child_it_brought_up() {
         let mut s = state();
@@ -2083,9 +1760,6 @@ folder = "."
         );
     }
 
-    /// `--env` on an existing child replaces its saved env (not merged), before
-    /// the op runs, whatever the child's liveness; no env, or the same set,
-    /// writes nothing.
     #[test]
     fn ensure_env_replaces_the_saved_env_of_an_existing_child() {
         let mut s = state();
@@ -2094,7 +1768,6 @@ folder = "."
                 BTreeMap::from([("OLD".into(), "1".into()), ("X".into(), "old".into())]);
         }
         let want = BTreeMap::from([("X".to_string(), "y".to_string())]);
-        // Running, stopped, containerless.
         for (key, running, call_args) in [
             ("one", Some(true), None),
             ("two", Some(false), Some(argv(&["start", "web-two"]))),
@@ -2114,26 +1787,22 @@ folder = "."
             assert_eq!(fake.saved, vec![(format!("web-{key}"), want.clone())], "{key}");
             assert_eq!(fake.calls, call_args.into_iter().collect::<Vec<_>>(), "{key}");
         }
-        // Duplicate keys: last wins, as with `-e`.
         let mut r = req(Op::Ensure, Some("web"), Some("one"));
         r.env = vec![("A".into(), "1".into()), ("A".into(), "2".into())];
         let mut fake = Fake::new();
         call(&s, "d", &r, &mut fake);
         assert_eq!(fake.saved, vec![("web-one".into(), BTreeMap::from([("A".into(), "2".into())]))]);
-        // No env, or the saved set again: nothing written.
         let mut fake = Fake::new();
         call(&s, "d", &req(Op::Ensure, Some("web"), Some("one")), &mut fake);
         s.instances.get_mut("web-one").unwrap().extra_env = want.clone();
         call(&s, "d", &r_with(Op::Ensure, "one"), &mut fake);
         assert!(fake.saved.is_empty());
-        // Denied requests save nothing (not owned; a denied env name).
         let mut fake = Fake::new();
         call(&s, "d", &r_with(Op::Ensure, "other"), &mut fake);
         let mut r = r_with(Op::Ensure, "one");
         r.env.push(("PATH".into(), "/x".into()));
         call(&s, "d", &r, &mut fake);
         assert!(fake.saved.is_empty() && fake.calls.is_empty());
-        // A new child gets its env through `run --env`, not `save_env`.
         let mut fake = Fake::new();
         call(&s, "d", &r_with(Op::Ensure, "new"), &mut fake);
         assert!(fake.saved.is_empty());
@@ -2168,7 +1837,6 @@ folder = "."
         r
     }
 
-    /// `state()` with helpers recorded on the children.
     fn helper_state() -> State {
         let mut s = state();
         for i in s.instances.values_mut() {
@@ -2201,7 +1869,6 @@ folder = "."
                 assert!(resp.body.contains(needle), "{op:?} {who} {key}: {resp:?}");
                 assert!(fake.execs.is_empty() && fake.calls.is_empty());
             }
-            // No container, or no helper recorded.
             let mut fake = Fake::new();
             fake.running.remove("devsandbox-web-one");
             let resp = call(&s, "d", &run_req(op, "one"), &mut fake);
@@ -2243,7 +1910,6 @@ folder = "."
             assert_eq!(fake.execs, vec![("devsandbox-web-one".to_string(), argv(&want))]);
             assert!(fake.calls.is_empty(), "no devsandbox subprocess for runs");
         }
-        // The sandbox filter narrows the child lookup like stop/rm.
         let resp = call(&s, "d", &Request { sandbox: Some("api".into()), ..run_req(Op::RunLs, "one") }, &mut Fake::new());
         assert_eq!(resp.status, Status::Failed);
     }
@@ -2258,13 +1924,11 @@ folder = "."
         let mut fake = Fake { helper: helper(2, "", "usage: devsbd version|daemon|bridge\n"), ..Fake::new() };
         let resp = call(&s, "d", &r, &mut fake);
         assert!(resp.body.contains("predates runs"), "{resp:?}");
-        // A helper with runs but without `run rm`/`run prune`.
         let old = helper(2, "", "devsbd run: unknown subcommand `rm`\nusage: devsbd run start\n");
         for r in [run_req(Op::RunRm, "one"), run_req(Op::RunPrune, "one")] {
             let resp = call(&s, "d", &r, &mut Fake { helper: old.clone(), ..Fake::new() });
             assert!(resp.body.contains("predates `run rm`/`run prune`; restart the child"), "{resp:?}");
         }
-        // A refusal from a current helper is passed through.
         let busy = helper(1, "", "devsbd run: run `1790000000-a1b2` is running; `--force` kills it first\n");
         let resp = call(&s, "d", &run_req(Op::RunRm, "one"), &mut Fake { helper: busy, ..Fake::new() });
         assert_eq!(resp.status, Status::Failed);
@@ -2275,7 +1939,6 @@ folder = "."
         assert_eq!(call(&s, "d", &r, &mut fake), Response::new(Status::Failed, "no docker"));
     }
 
-    /// A Fake whose children's helpers offer every `run.*` method.
     fn rpc_fake(reply: Vec<Record>) -> Fake {
         let rpc = ["run.start", "run.ls", "run.logs", "run.wait", "run.rm", "run.prune"];
         Fake { rpc: rpc.iter().map(|m| m.to_string()).collect(), rpc_reply: reply, ..Fake::new() }
@@ -2285,9 +1948,6 @@ folder = "."
         Record::Result(o)
     }
 
-    /// The same ops as [`run_ops_exec_the_childs_helper`], over RPC: the
-    /// method and params each maps to, and the same bodies from the
-    /// records the helper's `run.*` methods answer. Nothing is exec'd.
     #[test]
     fn run_ops_call_the_childs_helper_when_it_offers_them() {
         let mut s = helper_state();
@@ -2333,19 +1993,14 @@ folder = "."
         }
     }
 
-    /// Which path an op takes: RPC only for methods the helper lists, and
-    /// `exec` only for a child with a recorded remote user; relay mode's
-    /// `SSH_AUTH_SOCK` only with a host agent, as `exec_argv` injects it.
     #[test]
     fn run_ops_fall_back_to_exec_per_method() {
         let mut s = helper_state();
         let exec = run_req(Op::Exec, "one");
-        // No remote user (the image's `USER`): exec, though offered.
         let mut fake = Fake { helper: helper(0, "x\n", ""), ..rpc_fake(Vec::new()) };
         assert_eq!(call(&s, "d", &exec, &mut fake), Response::new(Status::Ok, "x"));
         assert_eq!(fake.execs.len(), 1);
         assert!(fake.rpc_calls.is_empty());
-        // Only `run.ls` offered: `run-prune` (an older or non-root daemon) execs.
         let mut fake = Fake { helper: helper(0, "removed 1\n", ""), ..rpc_fake(vec![ok(Obj::new().with("runs", vec!["l".to_string()]))]) };
         fake.rpc.retain(|m| m == "run.ls");
         assert_eq!(call(&s, "d", &run_req(Op::RunLs, "one"), &mut fake), Response::new(Status::Ok, "l"));
@@ -2362,8 +2017,6 @@ folder = "."
         }
     }
 
-    /// [`run_op_failures`] over RPC: a helper's error reads as the exec
-    /// path quotes its stderr; a broken call or reply is a failure.
     #[test]
     fn rpc_run_op_failures() {
         let s = helper_state();
@@ -2381,7 +2034,6 @@ folder = "."
         assert!(resp.body.starts_with("in web-one: devsbd answered no result"), "{resp:?}");
         let resp = call(&s, "d", &run_req(Op::RunWait, "one"), &mut rpc_fake(vec![ok(Obj::new())]));
         assert_eq!(resp, Response::new(Status::Failed, "in web-one: unexpected devsbd reply {}"));
-        // The gates come first, as for exec.
         let mut fake = rpc_fake(Vec::new());
         let resp = call(&s, "d", &run_req(Op::RunLs, "two"), &mut fake);
         assert!(resp.body.contains("is stopped"), "{resp:?}");
@@ -2413,7 +2065,6 @@ folder = "."
             (Request { keep: Some(1), ..req(Op::Rm, None, Some("one")) }, "`rm` takes no `keep`"),
             (Request { id: Some("../x".into()), ..run_req(Op::RunRm, "one") }, "bad run id `../x`"),
         ];
-        // Checked before either path: nothing exec'd, nothing called.
         for (r, needle) in cases {
             for mut fake in [Fake::new(), rpc_fake(Vec::new())] {
                 let resp = call(&s, "d", r, &mut fake);
@@ -2424,9 +2075,6 @@ folder = "."
         }
     }
 
-    /// The real executor end to end: a throwaway container with the helper,
-    /// a fabricated child instance owning it, and every run op through
-    /// `handle_with` (argv from `exec_argv`, the helper's `run` commands).
     #[test_utils::docker_test(helper)]
     fn runs_in_a_child_container_with_docker() -> Result<(), &'static str> {
         let stamp = std::time::SystemTime::now()
@@ -2474,17 +2122,14 @@ folder = "."
             let resp = call(req(Op::RunLs, None, Some("one")));
             assert_eq!(resp.status, Status::Ok);
             assert!(resp.body.starts_with(&format!("{id} exited 4 ")), "{resp:?}");
-            // An unknown run is a clean failure from the helper.
             let resp = call(Request { id: Some("0000000000-0000".into()), ..with_id(Op::RunWait, None) });
             assert_eq!(resp.status, Status::Failed);
             assert!(resp.body.contains("no run `0000000000-0000`"), "{resp:?}");
-            // Clearing: a second run pruned, the first removed by id.
             let exec = Request { argv: argv(&["true"]), ..req(Op::Exec, None, Some("one")) };
             let id2 = call(exec).body;
             assert_eq!(call(Request { id: Some(id2.clone()), timeout: Some(30), ..req(Op::RunWait, None, Some("one")) }).body, "exited 0");
             let resp = call(Request { keep: Some(1), ..req(Op::RunPrune, None, Some("one")) });
             assert_eq!(resp, Response::new(Status::Ok, "removed 1"));
-            // Newest by id: both may share a start second, so either is left.
             let resp = call(req(Op::RunLs, None, Some("one")));
             assert_eq!(resp.body.lines().count(), 1, "{resp:?}");
             let left = resp.body.split(' ').next().unwrap().to_string();
@@ -2498,17 +2143,14 @@ folder = "."
 
     #[test]
     fn cap_counts_owned_children_only() {
-        // `d` owns two (one stopped) with max-instances = 2.
         let s = state();
         let mut fake = Fake::new();
         let resp = call(&s, "d", &req(Op::Ensure, Some("web"), Some("three")), &mut fake);
         assert_eq!(resp.status, Status::Denied);
         assert!(resp.body.contains("max-instances"), "{resp:?}");
         assert!(fake.calls.is_empty());
-        // Existing children are still ensured at the cap.
         let resp = call(&s, "d", &req(Op::Ensure, Some("web"), Some("two")), &mut fake);
         assert_eq!(resp.status, Status::Ok);
-        // No `max-instances`: `a` gets the default cap; others' children don't count.
         let resp = call(&s, "a", &req(Op::Ensure, Some("web"), Some("three")), &mut fake);
         assert_eq!(resp, ensured("web", "three", true, false));
         let mut s = state();
@@ -2524,7 +2166,6 @@ folder = "."
 
     #[test]
     fn same_name_from_another_sandbox_is_denied() {
-        // `web-pr` + `1` and `web` + `pr-1` both name `web-pr-1`.
         let mut s = state();
         s.instances.insert("web-pr-1".into(), inst("web", "web-pr-1", Some("a")));
         let mut config = Config::parse(CONFIG).unwrap();
@@ -2537,7 +2178,6 @@ folder = "."
 
     #[test]
     fn key_and_field_validation() {
-        // The rule itself is tested in `control`; this covers how `handle` uses it.
         let s = state();
         let cases: &[(Request, &str)] = &[
             (req(Op::Ensure, Some("web"), Some("Bad")), "bad key `Bad`"),
@@ -2557,8 +2197,6 @@ folder = "."
         }
     }
 
-    /// A branch is data: anything `run` could expand (`${localEnv:…}`) or git
-    /// could read as an option or revision expression is refused up front.
     #[test]
     fn ensure_branch_validation() {
         let s = state();
@@ -2587,7 +2225,6 @@ folder = "."
         let resp = call(&s, "d", &req(Op::Rm, Some("web"), Some("two")), &mut fake);
         assert_eq!(resp, answered(Op::Rm, "web-two", "two"));
         assert_eq!(fake.calls, vec![argv(&["stop", "web-one"]), argv(&["rm", "web-two"])]);
-        // The sandbox filter narrows the lookup.
         let resp = call(&s, "d", &req(Op::Stop, Some("api"), Some("one")), &mut fake);
         assert_eq!(resp.status, Status::Failed);
     }
@@ -2605,7 +2242,6 @@ folder = "."
         assert!(fake.dones.iter().all(|(_, d)| d.is_some()));
         assert!(fake.calls.is_empty(), "no subprocess: an in-process state write");
 
-        // Not owned / unknown / not a dispatcher: nothing written.
         for (who, r, status, needle) in [
             ("d", req(Op::Done, None, Some("other")), Status::Denied, "`web-other` is not"),
             ("d", req(Op::Done, None, Some("mine")), Status::Denied, "`web-mine` is not"),
@@ -2621,7 +2257,6 @@ folder = "."
             assert!(fake.dones.is_empty(), "{r:?}");
         }
 
-        // Already done: Ok, the original since kept (no write).
         let mut s = state();
         s.instances.get_mut("web-one").unwrap().done = Some(7);
         let mut fake = Fake::new();
@@ -2639,13 +2274,11 @@ folder = "."
         let mut s = state();
         s.instances.get_mut("web-one").unwrap().done = Some(7);
         s.instances.get_mut("web-two").unwrap().done = Some(7);
-        // Running: nothing to run, but the flag is cleared.
         let mut fake = Fake::new();
         let resp = call(&s, "d", &req(Op::Ensure, Some("web"), Some("one")), &mut fake);
         assert_eq!(resp, ensured("web", "one", false, false));
         assert_eq!(fake.dones, vec![("web-one".to_string(), None)]);
         assert!(fake.calls.is_empty());
-        // Stopped: cleared, then started.
         let mut fake = Fake::new();
         let resp = call(&s, "d", &req(Op::Ensure, Some("web"), Some("two")), &mut fake);
         assert_eq!(resp, ensured("web", "two", false, true));
@@ -2654,7 +2287,6 @@ folder = "."
         let mut fake = Fake::new();
         call(&state(), "d", &req(Op::Ensure, Some("web"), Some("one")), &mut fake);
         assert!(fake.dones.is_empty());
-        // Denied (foreign child): nothing cleared.
         let mut s = state();
         s.instances.get_mut("web-other").unwrap().done = Some(7);
         let mut fake = Fake::new();
@@ -2678,7 +2310,6 @@ folder = "."
     #[test]
     fn ls_lists_owned_children_as_json() {
         let mut s = state();
-        // A renamed child keeps its owner but loses its key.
         let mut renamed = inst("web", "web-x", Some("d"));
         renamed.branch = None;
         s.instances.insert("renamed".into(), renamed);
@@ -2708,12 +2339,9 @@ folder = "."
         assert_eq!(resp.body, "[]");
     }
 
-    /// The Inbox pane's resolver: a thread's `child` key to its instance name,
-    /// over state alone (no runtime, no control op).
     #[test]
     fn child_names_maps_keys_to_instances() {
         let mut s = state();
-        // A child renamed away from `<sandbox>-<key>` has no key to map.
         let mut renamed = inst("web", "web-x", Some("d"));
         renamed.branch = None;
         s.instances.insert("renamed".into(), renamed);
@@ -2722,15 +2350,11 @@ folder = "."
         assert_eq!(mine.get("one").map(String::as_str), Some("web-one"));
         assert_eq!(mine.get("two").map(String::as_str), Some("web-two"));
         assert_eq!(mine.len(), 2, "the renamed child is unresolvable: {mine:?}");
-        // Another dispatcher's child is never visible, and a dispatcher with
-        // no children resolves nothing.
         assert!(!mine.contains_key("other"));
         assert_eq!(child_names(&s, "a").get("other").map(String::as_str), Some("web-other"));
         assert!(child_names(&s, "p").is_empty());
     }
 
-    /// The pane resolves a thread's `child` like `stop`/`rm` would: the owner's
-    /// own child only, and nothing on an ambiguous key.
     #[test]
     fn resolve_child_is_owned_and_unambiguous() {
         let mut s = state();
@@ -2744,8 +2368,6 @@ folder = "."
         assert_eq!(all["d"].get("two").map(String::as_str), Some("web-two"));
         assert_eq!(all["a"].get("other").map(String::as_str), Some("web-other"));
 
-        // Same key in a second sandbox: `stop one` would need the sandbox, so
-        // the pane doesn't guess either.
         s.instances.insert("api-one".into(), inst("api", "api-one", Some("d")));
         assert_eq!(resolve_child(&s, "d", "one"), None);
         assert!(!thread_children(&s)["d"].contains_key("one"));
@@ -2758,8 +2380,6 @@ folder = "."
         argv(&["rev-list", "--count", &format!("refs/remotes/origin/{b}..refs/heads/{b}")])
     }
 
-    /// `state()` with `d`'s config root a real dir (the base repo path is
-    /// canonicalized, as `run` does), and the base checkout: `/w/base`.
     fn branches_state() -> (State, PathBuf) {
         let mut s = state();
         let root = std::env::temp_dir();
@@ -2767,8 +2387,6 @@ folder = "."
         (s, root.canonicalize().unwrap())
     }
 
-    /// One record per holder kind, plus a detached and a prunable worktree.
-    /// `web-one` was created on `sandbox/web-one` but switched by hand.
     const PORCELAIN: &str = "worktree /w/base\nHEAD 1\nbranch refs/heads/master\n\n\
         worktree /w/web-one\nHEAD 2\nbranch refs/heads/feat/switched\n\n\
         worktree /w/web-mine\nHEAD 3\nbranch refs/heads/joan/mine\n\n\
@@ -2794,8 +2412,6 @@ folder = "."
         let resp = call(&s, "d", &branches_req("web", false), &mut fake);
         assert_eq!(resp.status, Status::Ok, "{resp:?}");
         let rows: serde_json::Value = serde_json::from_str(&resp.body).unwrap();
-        // Sorted by branch; no `ahead`, no `local` rows; detached `web-two`
-        // and the prunable record left out; the live branch, not `sandbox/web-one`.
         assert_eq!(
             rows,
             serde_json::json!([
@@ -2809,7 +2425,6 @@ folder = "."
         assert!(!resp.body.contains("/w/") && !resp.body.contains("/elsewhere"), "no host paths");
         assert_eq!(fake.gits, vec![(base, argv(WORKTREES))], "no ref or rev-list calls");
         assert!(fake.calls.is_empty() && fake.execs.is_empty());
-        // An instance on the base checkout itself reports as `instance`.
         let mut s = s;
         s.instances.get_mut("web-mine").unwrap().folder = "/w/base".into();
         let resp = call(&s, "d", &branches_req("web", false), &mut branches_fake());
@@ -2839,17 +2454,13 @@ folder = "."
             rows,
             serde_json::json!([
                 {"branch": "feat/switched", "holder": "child", "instance": "web-one", "ahead": 2},
-                // Never pushed: no `ahead`.
                 {"branch": "joan/hand-made", "holder": "external"},
                 {"branch": "joan/mine", "holder": "instance", "instance": "web-mine"},
-                // Unpushed commits in no worktree; `joan/synced` (0) and
-                // `never-pushed` (no origin) get no row.
                 {"branch": "joan/wip", "holder": "local", "ahead": 3},
                 {"branch": "master", "holder": "base", "ahead": 0},
                 {"branch": "other/kid", "holder": "instance", "instance": "web-other"},
             ])
         );
-        // One ref listing, then rev-list only where `origin/B` exists.
         let mut called: Vec<Vec<String>> = fake.gits.into_iter().map(|(_, a)| a).collect();
         assert_eq!(called.drain(..2).collect::<Vec<_>>(), vec![argv(WORKTREES), argv(REFS)]);
         called.sort();
@@ -2878,7 +2489,6 @@ folder = "."
             assert!(resp.body.contains(needle), "{who} {r:?}: {resp:?}");
             assert!(fake.gits.is_empty(), "no git call: {r:?}");
         }
-        // A missing base folder (as `run`) and a git failure are `failed`.
         let resp = call(&state(), "d", &branches_req("web", false), &mut branches_fake());
         assert_eq!(resp, Response::new(Status::Failed, "sandbox folder `.` does not exist"));
         let resp = call(&s, "d", &branches_req("web", false), &mut Fake::new());
@@ -2889,9 +2499,6 @@ folder = "."
         assert_eq!(call(&s, "a", &branches_req("web", false), &mut branches_fake()).status, Status::Ok);
     }
 
-    /// A fresh store under the temp dir with a reply-taking thread `pr-1`
-    /// for each of dispatchers `d` and `a` (owner id = state key here), and
-    /// a Fake pointing at it.
     fn inbox_fake(name: &str) -> (PathBuf, Fake) {
         use crate::inbox::{Compose, State as TState, ThreadPut};
         let dir = std::env::temp_dir().join(format!("devsandbox-dispatch-{name}-{}", std::process::id()));
@@ -2914,7 +2521,6 @@ folder = "."
         (path, fake)
     }
 
-    /// The user replies `text` on `owner`'s thread, as a dashboard would.
     fn reply(path: &Path, owner: &str, text: &str, at: u64) {
         store::update_at(path, |i| {
             let id = i.threads.iter().find(|t| t.owner == owner).unwrap().id;
@@ -2945,21 +2551,18 @@ folder = "."
         assert_eq!(got[0]["text"], "first \"one\"");
         assert_eq!(got[0]["at"], "2026-10-02T00:13:21Z");
         assert!(got[0].get("action").is_none(), "absent fields are left out");
-        // Which client the user replied from is the user's: never the owner's.
         assert!(!resp.body.contains("client") && !resp.body.contains("some-gui"), "{}", resp.body);
         assert!(control::valid_event_id(got[0]["id"].as_str().unwrap()));
         assert_eq!(got[1]["text"], "second", "oldest first");
         let wire = control::decode_response(&control::encode_response(&resp)).unwrap();
         assert_eq!(wire, resp);
 
-        // At least once: asking again returns the same, until acked.
         assert_eq!(call(&s, "d", &Request::new(Op::Events), &mut fake), resp);
         let ids: Vec<String> = got.iter().map(|e| e["id"].as_str().unwrap().to_string()).collect();
         let theirs = lines(&call(&s, "a", &Request::new(Op::Events), &mut fake));
         assert_eq!(theirs.len(), 1);
         assert_eq!(theirs[0]["text"], "not yours");
 
-        // Acking another dispatcher's id does nothing to it.
         let foreign = Request { ack: vec![theirs[0]["id"].as_str().unwrap().into()], ..Request::new(Op::EventsAck) };
         assert_eq!(call(&s, "d", &foreign, &mut fake).body, "0");
         assert_eq!(lines(&call(&s, "a", &Request::new(Op::Events), &mut fake)).len(), 1);
@@ -2972,7 +2575,6 @@ folder = "."
     #[test]
     fn event_ops_need_inbox_and_well_formed_fields() {
         let mut s = state();
-        // `o`: inbox only; `owner-one`: a child of `d` whose sandbox declares inbox.
         s.instances.insert("o".into(), inst("owner", "o", None));
         s.instances.insert("owner-one".into(), inst("owner", "owner-one", Some("d")));
         let (_path, mut fake) = inbox_fake("auth");
@@ -2984,13 +2586,11 @@ folder = "."
             ("p", ack(&[id]), Status::Denied, no_inbox),
             ("p", Request::new(Op::ThreadLs), Status::Denied, no_inbox),
             ("web-one", Request::new(Op::Events), Status::Denied, no_inbox),
-            // Inbox without dispatcher: thread/event ops only.
             ("o", Request::new(Op::Events), Status::Ok, ""),
             ("o", ack(&[id]), Status::Ok, "0"),
             ("o", Request::new(Op::ThreadLs), Status::Ok, "[]"),
             ("o", req(Op::Ls, None, None), Status::Denied, "does not declare `dispatcher`"),
             ("o", req(Op::Ensure, Some("web"), Some("x")), Status::Denied, "does not declare `dispatcher`"),
-            // A child may own threads, but never runs child ops.
             ("owner-one", Request::new(Op::ThreadLs), Status::Ok, "[]"),
             ("owner-one", req(Op::Ls, None, None), Status::Denied, "children can't be dispatchers"),
             ("ghost", Request::new(Op::ThreadLs), Status::Denied, "not an instance"),
@@ -2998,7 +2598,6 @@ folder = "."
             ("d", ack(&["e-1"]), Status::Usage, "bad event id `e-1`"),
             ("d", Request { ack: vec![id.into()], ..Request::new(Op::Events) }, Status::Usage, "`events` takes no `ack`"),
             ("d", Request { timeout: Some(1), ..Request::new(Op::ThreadLs) }, Status::Usage, "`thread-ls` takes no `timeout`"),
-            // `key` is `events`' thread filter only: no other inbox op takes it.
             ("d", Request { key: Some("pr-1".into()), ..Request::new(Op::EventsAck) }, Status::Usage, "`events-ack` takes no `key`"),
             ("d", Request { key: Some("pr-1".into()), ..Request::new(Op::ThreadLs) }, Status::Usage, "`thread-ls` takes no `key`"),
             ("d", Request { key: Some("PR 1".into()), ..Request::new(Op::Events) }, Status::Usage, "bad key `PR 1`"),
@@ -3012,14 +2611,10 @@ folder = "."
             assert_eq!(resp.status, *status, "{who} {r:?}: {resp:?}");
             assert!(resp.body.contains(needle), "{who} {r:?}: {resp:?}");
         }
-        // No store: a failure, not a panic.
         let resp = call(&s, "d", &Request::new(Op::Events), &mut Fake::new());
         assert_eq!(resp, Response::new(Status::Failed, "no inbox in this test"));
     }
 
-    /// `events-follow` is authorized like the other inbox ops and takes
-    /// only the thread filter; a refusal comes back instead of a stream.
-    /// Never answered by `handle_with`.
     #[test]
     fn follow_needs_inbox_and_takes_only_a_thread() {
         struct Closed;
@@ -3039,7 +2634,6 @@ folder = "."
             follow_with(&s, &config, who, r, &fake, &mut Closed, &followers, Duration::from_secs(30))
         };
         let sub = Request::new(Op::Subscribe);
-        // Authorized: the stream starts (and ends at once on the closed writer).
         assert_eq!(follow("d", &sub), Ok(()));
         assert_eq!(follow("d", &Request { key: Some("pr-1".into()), ..sub.clone() }), Ok(()));
         let err = |who: &str, r: &Request| follow(who, r).unwrap_err();
@@ -3069,8 +2663,6 @@ folder = "."
         assert_eq!(call(&s, "d", &Request::new(Op::Events), &mut fake).body, "");
         assert!(started.elapsed() < Duration::from_millis(500));
 
-        // Another dispatcher's event doesn't wake this one; ours does, well
-        // before the timeout.
         let writer = {
             let path = path.clone();
             std::thread::spawn(move || {
@@ -3089,9 +2681,6 @@ folder = "."
         assert_eq!(got[0]["text"], "ours");
     }
 
-    /// An in-process write (the daemon's sink, an ack) wakes a waiter at once,
-    /// not at the next [`EVENTS_POLL`]; a write by another process (here: a
-    /// rename that bypasses `update_at`) is still seen by the stamp fallback.
     #[test]
     fn events_wait_hears_in_process_writes_at_once_and_others_by_polling() {
         let s = state();
@@ -3111,8 +2700,6 @@ folder = "."
         let ack = Request { ack: vec![lines(&resp)[0]["id"].as_str().unwrap().into()], ..Request::new(Op::EventsAck) };
         assert_eq!(call(&s, "d", &ack, &mut fake).body, "1");
 
-        // Prepare the next store beside it (this bumps the generation now,
-        // before the wait starts), then swap it in without a bump.
         let next = path.with_file_name("next.json");
         std::fs::copy(&path, &next).unwrap();
         reply(&next, "d", "slow", 11);
@@ -3130,8 +2717,6 @@ folder = "."
         assert_eq!(lines(&resp)[0]["text"], "slow");
     }
 
-    /// The user replies `text` on `owner`'s thread `key`, putting it first
-    /// (reply-taking) if it doesn't exist yet.
     fn reply_on(path: &Path, owner: &str, key: &str, text: &str, at: u64) {
         use crate::inbox::{Compose, State as TState, ThreadPut};
         store::update_at(path, |i| {
@@ -3171,13 +2756,10 @@ folder = "."
         assert_eq!(texts(&resp), ["two"]);
         assert_eq!(lines(&resp)[0]["thread"], "pr-2");
         assert_eq!(texts(&call(&s, "d", &on("pr-1"), &mut fake)), ["one", "three"]);
-        // Unknown (not put yet) or another owner's: nothing, not an error.
         assert_eq!(call(&s, "d", &on("pr-9"), &mut fake), Response::new(Status::Ok, ""));
         assert_eq!(texts(&call(&s, "a", &on("pr-2"), &mut fake)), Vec::<String>::new());
     }
 
-    /// A filtered wait isn't ended by the owner's event on another thread:
-    /// it keeps waiting for one on its own.
     #[test]
     fn events_wait_with_a_thread_filter_waits_for_that_thread() {
         let s = state();
@@ -3206,7 +2788,6 @@ folder = "."
         assert_eq!(got.len(), 1, "{resp:?}");
         assert_eq!((got[0]["thread"].as_str(), got[0]["text"].as_str()), (Some("pr-2"), Some("ours")));
 
-        // Only another thread's event pending: the filtered wait times out empty.
         let started = Instant::now();
         let req = Request { key: Some("pr-2".into()), timeout: Some(1), ..Request::new(Op::Events) };
         let ours = lines(&call(&s, "d", &Request { key: Some("pr-2".into()), ..Request::new(Op::Events) }, &mut fake));
@@ -3227,7 +2808,6 @@ folder = "."
         assert_eq!(got.len(), 1);
         assert_eq!((got[0].key.as_str(), got[0].title.as_str()), ("pr-1", "PR 1"));
         assert!(got[0].compose.is_some());
-        // Archived (the owner was removed) is history, not listed.
         store::update_at(&path, |i| i.archive_owner("d")).unwrap();
         assert_eq!(call(&s, "d", &Request::new(Op::ThreadLs), &mut fake).body, "[]");
         assert_eq!(call(&s, "a", &Request::new(Op::ThreadLs), &mut fake).body.matches("\"key\"").count(), 1);
@@ -3246,7 +2826,6 @@ folder = "."
             i.send("d", 5, MessageSend { thread: "pr-1".into(), id: "run-1".into(), blocks });
             i.send("d", 6, MessageSend { thread: "pr-1".into(), id: "run-2".into(), blocks: vec![Block::Markdown { text: "x".into() }] });
             i.withdraw("d", "pr-1", "run-2");
-            // A user reply is not an owner message.
             let id = i.threads.iter().find(|t| t.owner == "d").unwrap().id;
             i.apply(&crate::inbox::Op::Reply { thread: id, text: "ok".into() }, 7, "tui");
         })
@@ -3267,7 +2846,6 @@ folder = "."
                 {"id": "run-2", "at": 6, "edited": false, "withdrawn": true, "blocks": [{"type": "markdown", "text": "x"}]},
             ])
         );
-        // An older store's `header-message` item is an ordinary message now.
         store::update_at(&path, |i| {
             let t = i.threads.iter_mut().find(|t| t.owner == "d").unwrap();
             t.feed.push(crate::inbox::FeedItem::markdown(99, 8, "header-message", "old"));
@@ -3282,9 +2860,6 @@ folder = "."
         assert_eq!((resp.status, resp.body.as_str()), (Status::Usage, "`events` takes no `feed`"));
     }
 
-    /// A form's submission reaches the owner as one `submit` line with every
-    /// answer and no client, and `thread ls --feed` shows each form's state
-    /// (answers once submitted), so a dispatcher can recover.
     #[test]
     fn forms_show_in_events_and_thread_ls() {
         use crate::inbox::{message, Answer, Op as InboxOp};

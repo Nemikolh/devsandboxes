@@ -2,7 +2,15 @@
 //! (docs/reference/update-cli.md). The command comes from the features image
 //! it was baked in (its `devsandbox.updates` label), and runs in a throwaway
 //! container from that image with the update's `${sharedVolumes}` dir as
-//! its only bind, read-write; sandboxes mount that dir read-only.
+//! its only bind, read-write; sandboxes mount that dir read-only. That dir's
+//! source is created like a feature mount's: under `shared-volumes/` only, and
+//! past a worker policy's check. The container is never pulled, and the
+//! command's program is its entrypoint (the image's own would start a
+//! sandbox). It has no instance of its own, so it gets the guards
+//! `run_container` applies to its final argv, and every instance's paths are
+//! someone else's. Apple's container isn't supported: no image dates or labels
+//! to pick by, nor the identity plan's flags. The sandboxes whose features
+//! declare an update now are resolved and fetched into the cache like at `run`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -20,7 +28,6 @@ use crate::updates::{self, Baked, Update};
 pub fn update(dir: &Path, name: &str, args: &[String]) -> Result<()> {
     updates::check_name(name)?;
     let b = backend();
-    // No image dates or labels to pick by, nor the identity plan's flags.
     if b.name() == "container" {
         bail!("`devsandbox update` on Apple's container: {}", crate::NOT_SUPPORTED_YET);
     }
@@ -57,8 +64,6 @@ pub fn update(dir: &Path, name: &str, args: &[String]) -> Result<()> {
         eprintln!("warning: {warning}");
     }
     let argv = update_argv(&image, identity_args, &baked.update.command, args)?;
-    // `run_container`'s guards: the argv is everything the runtime gets.
-    // No instance of its own, so every instance's paths are someone else's.
     crate::key_guard::check_argv(&argv)?;
     run::check_bind_argv(dir, &argv, "")?;
     crate::worker_policy::enforce_argv(dir, &argv)?;
@@ -75,31 +80,27 @@ pub fn update(dir: &Path, name: &str, args: &[String]) -> Result<()> {
 }
 
 struct Facts {
-    created: Option<u64>,
+    created_unix: Option<u64>,
     labels: BTreeMap<String, String>,
 }
 
-/// `None`: the image isn't built (or can't be inspected).
 fn facts(b: &dyn Backend, tag: &str) -> Option<Facts> {
     let labels = b.image_labels(tag).ok()?.unwrap_or_default();
-    Some(Facts { created: b.image_created(tag).ok().flatten(), labels })
+    Some(Facts { created_unix: b.image_created(tag).ok().flatten(), labels })
 }
 
 struct Image {
     sandbox: String,
-    /// Unix seconds; `None` when unknown.
-    created: Option<u64>,
-    /// The updates its label lists; `Ok(None)` without the label.
+    created_unix: Option<u64>,
     baked: Result<Option<Vec<Baked>>>,
 }
 
-/// The built features images of `sandboxes`, in their order.
 fn images<'a>(sandboxes: impl Iterator<Item = &'a String>, mut facts: impl FnMut(&str) -> Option<Facts>) -> Vec<Image> {
     sandboxes
         .filter_map(|sandbox| {
-            let Facts { created, labels } = facts(sandbox)?;
+            let Facts { created_unix, labels } = facts(sandbox)?;
             let baked = labels.get(updates::LABEL).map(|label| updates::from_label(label)).transpose();
-            Some(Image { sandbox: sandbox.clone(), created, baked })
+            Some(Image { sandbox: sandbox.clone(), created_unix, baked })
         })
         .collect()
 }
@@ -108,15 +109,12 @@ fn baked<'a>(image: &'a Image, name: &str) -> Option<&'a Baked> {
     image.baked.as_ref().ok()?.as_ref()?.iter().find(|b| b.update.name == name)
 }
 
-/// The newest image whose label lists update `name`, and its entry.
 fn choose<'a>(images: &'a [Image], name: &str) -> Option<(usize, &'a Baked)> {
-    let built: Vec<Option<Option<u64>>> = images.iter().map(|i| baked(i, name).map(|_| i.created)).collect();
+    let built: Vec<Option<Option<u64>>> = images.iter().map(|i| baked(i, name).map(|_| i.created_unix)).collect();
     let i = newest(&built)?;
     Some((i, baked(&images[i], name)?))
 }
 
-/// Why no image runs update `name`, `declaring` the sandboxes whose
-/// features declare it now.
 fn refusal(name: &str, images: &[Image], declaring: &[String]) -> String {
     let quoted = |names: &[&String]| names.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
     if declaring.is_empty() {
@@ -136,18 +134,11 @@ fn refusal(name: &str, images: &[Image], declaring: &[String]) -> String {
     }
 }
 
-/// One update the config root's built images carry.
 pub struct Declared {
-    /// The first carrying sandbox's (in name order).
     pub update: Update,
-    /// Every sandbox whose features image carries it, in name order.
     pub sandboxes: Vec<String>,
 }
 
-/// Every update the features images of the config's sandboxes carry, by
-/// name, without running any. A sandbox whose image isn't built or has no
-/// label carries none; one whose label doesn't validate is in the second
-/// list with why.
 pub fn declared(project: &str, config: &Config) -> (BTreeMap<String, Declared>, Vec<(String, anyhow::Error)>) {
     let b = backend();
     declared_in(images(config.sandboxes.keys(), |sandbox| facts(b, &run::features_image(project, sandbox))))
@@ -175,8 +166,6 @@ fn declared_in(images: Vec<Image>) -> (BTreeMap<String, Declared>, Vec<(String, 
     (found, skipped)
 }
 
-/// Whether sandbox `sandbox`'s enabled features declare update `name` now
-/// (resolved and fetched into the cache like at `run`): its image predates it.
 fn declares(dir: &Path, config: &Config, sandbox: &str, name: &str) -> Result<bool> {
     let resolved = config.resolve_sandbox(sandbox)?;
     let Some(refs) = &resolved.properties.features else { return Ok(false) };
@@ -196,22 +185,17 @@ fn declares(dir: &Path, config: &Config, sandbox: &str, name: &str) -> Result<bo
     Ok(false)
 }
 
-/// Among the sandboxes' features images (`None`: not built; else its
-/// creation time, `None` when unknown), the newest; a tie goes to the first.
 fn newest(built: &[Option<Option<u64>>]) -> Option<usize> {
     let mut best: Option<(usize, Option<u64>)> = None;
-    for (i, created) in built.iter().enumerate() {
-        let Some(created) = created else { continue };
-        if best.is_none_or(|(_, b)| *created > b) {
-            best = Some((i, *created));
+    for (i, created_unix) in built.iter().enumerate() {
+        let Some(created_unix) = created_unix else { continue };
+        if best.is_none_or(|(_, b)| *created_unix > b) {
+            best = Some((i, *created_unix));
         }
     }
     best.map(|(i, _)| i)
 }
 
-/// The `--mount` of the update's dir, read-write: its source as the image's
-/// label names it, created like a feature mount's (under `shared-volumes/`
-/// only, past a worker policy's check).
 fn host_dir(dir: &Path, baked: &Baked) -> Result<String> {
     let update = &baked.update;
     let config_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
@@ -245,10 +229,6 @@ fn host_dir(dir: &Path, baked: &Baked) -> Result<String> {
     Ok(mount.to_arg())
 }
 
-/// The throwaway container: never pulled, default network, the identity
-/// plan's args (`identity_args`, the update's bind among them), the command's
-/// program as the entrypoint (the image's own would start a sandbox), then
-/// its args and the CLI's `extra`.
 fn update_argv(image: &str, identity_args: Vec<String>, command: &[String], extra: &[String]) -> Result<Vec<String>> {
     let (program, args) = command.split_first().context("the update's command is empty")?;
     let mut argv: Vec<String> = ["run", "--rm", "--pull=never"].map(String::from).into();
@@ -267,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn argv_runs_the_command_as_entrypoint() {
+    fn argv_runs_the_command_as_entrypoint_since_the_images_own_would_start_a_sandbox() {
         let identity = strings(&["--user", "0:0", "--mount", "type=bind,source=/sv/gh-bin,target=/opt/gh"]);
         let argv = update_argv("img", identity, &strings(&["/usr/lib/gh-update", "/opt/gh"]), &strings(&["2.60.0", "--force"]))
             .unwrap();
@@ -282,11 +262,10 @@ mod tests {
     }
 
     #[test]
-    fn newest_built_image_wins() {
+    fn newest_built_image_wins_a_known_date_beats_an_unknown_and_a_tie_keeps_the_first() {
         assert_eq!(newest(&[]), None);
         assert_eq!(newest(&[None, None]), None);
         assert_eq!(newest(&[None, Some(Some(5)), Some(Some(9)), Some(Some(7))]), Some(2));
-        // A known date beats an unknown one; a tie keeps the first.
         assert_eq!(newest(&[Some(None), Some(Some(1))]), Some(1));
         assert_eq!(newest(&[Some(None), Some(None)]), Some(0));
         assert_eq!(newest(&[Some(Some(3)), Some(Some(3))]), Some(0));
@@ -297,13 +276,11 @@ mod tests {
             "command": ["/bin/up"], "every": every})
     }
 
-    /// `label`: `None` for an image without one.
-    fn image(sandbox: &str, created: Option<u64>, label: Option<serde_json::Value>) -> (String, Facts) {
+    fn image(sandbox: &str, created_unix: Option<u64>, label: Option<serde_json::Value>) -> (String, Facts) {
         let labels = label.map(|l| (updates::LABEL.to_string(), l.to_string())).into_iter().collect();
-        (sandbox.to_string(), Facts { created, labels })
+        (sandbox.to_string(), Facts { created_unix, labels })
     }
 
-    /// `built`: the sandboxes with an image; the rest of `all` have none.
     fn seen(all: &[&str], built: Vec<(String, Facts)>) -> Vec<Image> {
         let mut built: BTreeMap<String, Facts> = built.into_iter().collect();
         let all: Vec<String> = all.iter().map(|s| s.to_string()).collect();
@@ -368,17 +345,11 @@ mod tests {
         assert_eq!(found["upd"].sandboxes, ["a", "b"]);
         assert_eq!(found["upd"].update.every, std::time::Duration::from_secs(86400));
         assert_eq!(found["tool"].sandboxes, ["b"]);
-        // Unlabelled `c` and unbuilt `e` say nothing; only a bad label is reported.
         assert_eq!(skipped.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["d"]);
     }
 
     const CHILD_ROOT: &str = "DEVSANDBOX_UPDATE_TEST_ROOT";
 
-    /// The update runs what a sandbox's features image's label says (alpine
-    /// plus the label, not the feature's current command), writes its dir
-    /// under `shared-volumes/`, gets the CLI's args, and its time lands in
-    /// `State`; an image without the label is refused. In a child with its own
-    /// `XDG_DATA_HOME`, so the state written is the test's.
     #[cfg(unix)]
     #[test_utils::docker_test]
     fn update_writes_its_dir_with_docker() -> Result<(), String> {
@@ -470,7 +441,6 @@ mod tests {
             let at = State::load().unwrap().updates[&project]["upd"].ok.unwrap();
             assert!(at.abs_diff(Instance::now()) < 600, "{at}");
 
-            // A failing command records nothing new.
             std::fs::remove_dir_all(cfg.join("shared-volumes/upd-bin")).unwrap();
             std::fs::write(cfg.join("shared-volumes/upd-bin"), "").unwrap();
             assert!(update(&cfg, "upd", &[]).is_err());

@@ -1,8 +1,8 @@
-//! Agent grants (docs/architecture/daemon/fleet.md, *AGENT*; fleet plan
-//! decisions 65-67): whom this host's ssh-agent reaches, kept in
-//! `member.toml` as `[[agent]]` tables (`member::Grant`, a member's name and
-//! key), written by the daemon only (`machines.set {agent}`, `machines.add
-//! {agent}`) through [`grant`] and [`withdraw`].
+//! Agent grants (docs/architecture/daemon/fleet.md, *AGENT*): whom
+//! this host's ssh-agent reaches, kept in `member.toml` as `[[agent]]`
+//! tables (`member::Grant`, a member's name and key), written by the daemon
+//! only (`machines.set {agent}`, `machines.add {agent}`) through [`grant`]
+//! and [`withdraw`].
 //!
 //! A grant is by key, not by name: [`granted`] holds for the key it was
 //! made with and every key the membership log's `rotate` entries move it to
@@ -20,8 +20,6 @@ use crate::serve::fleet::member::{self, Grant};
 use crate::serve::fleet::membership::{Op, Stored};
 use crate::serve::fleet::proof;
 
-/// `name`'s grant in `grants` set to `key` (one per name, by name order).
-/// Whether it changed.
 pub fn set(grants: &mut Vec<Grant>, name: &str, key: PublicKey) -> bool {
     let next = Grant { name: name.to_string(), key };
     if grants.iter().any(|g| *g == next) {
@@ -33,14 +31,12 @@ pub fn set(grants: &mut Vec<Grant>, name: &str, key: PublicKey) -> bool {
     true
 }
 
-/// `name`'s grant out of `grants`. Whether there was one.
 pub fn unset(grants: &mut Vec<Grant>, name: &str) -> bool {
     let before = grants.len();
     grants.retain(|g| g.name != name);
     grants.len() != before
 }
 
-/// `key` followed through the log's `rotate` entries for `name`, in order.
 fn rotated(stored: &Stored, name: &str, key: PublicKey) -> PublicKey {
     stored.log.entries().iter().fold(key, |cur, e| match &e.op {
         Op::Rotate { name: n, old, new, .. } if n == name && *old == cur => *new,
@@ -48,10 +44,6 @@ fn rotated(stored: &Stored, name: &str, key: PublicKey) -> PublicKey {
     })
 }
 
-/// Whether `grants` grant member `name` proving `proven`: `proven` is
-/// `name`'s current key in `stored` (`proof::resolve`: the log's, else a
-/// held introduction's) and a grant for `name` reaches it through the log's
-/// rotations of that name.
 pub fn granted(grants: &[Grant], stored: &Stored, name: &str, proven: &PublicKey) -> bool {
     if proof::resolve(stored, name).is_none_or(|(current, _)| current != *proven) {
         return false;
@@ -59,9 +51,6 @@ pub fn granted(grants: &[Grant], stored: &Stored, name: &str, proven: &PublicKey
     grants.iter().any(|g| g.name == name && rotated(stored, name, g.key) == *proven)
 }
 
-/// The names `grants` grant now: each whose current key in `stored` is
-/// [`granted`]. What `machines.list`, the snapshots and this host's link
-/// report say.
 pub fn granted_names(grants: &[Grant], stored: &Stored) -> BTreeSet<String> {
     grants
         .iter()
@@ -70,8 +59,6 @@ pub fn granted_names(grants: &[Grant], stored: &Stored) -> BTreeSet<String> {
         .collect()
 }
 
-/// [`granted_names`] of `member_toml`'s grants against the membership log
-/// beside it; none when either is missing or doesn't load.
 pub fn load_granted(member_toml: &Path) -> BTreeSet<String> {
     let grants = member::load(member_toml).ok().flatten().map(|m| m.agent).unwrap_or_default();
     if grants.is_empty() {
@@ -83,13 +70,10 @@ pub fn load_granted(member_toml: &Path) -> BTreeSet<String> {
     }
 }
 
-/// `name` granted as `key` in `member_toml` (locked, atomic:
-/// `member::update`). Whether the file changed.
 pub fn grant(member_toml: &Path, name: &str, key: PublicKey) -> Result<bool> {
     member::update(member_toml, |m| set(&mut m.agent, name, key))
 }
 
-/// `name`'s grant withdrawn from `member_toml`. Whether there was one.
 pub fn withdraw(member_toml: &Path, name: &str) -> Result<bool> {
     member::update(member_toml, |m| unset(&mut m.agent, name))
 }
@@ -105,7 +89,6 @@ mod tests {
         SigningKey::from_seed([n; 32])
     }
 
-    /// `lap` (1) the authority and control plane, `box` (2), `pi` (3).
     fn stored() -> Stored {
         test_support::fleet("lap", &k(1), "lap", &[("box", k(2).public_key()), ("pi", k(3).public_key())])
     }
@@ -144,7 +127,6 @@ mod tests {
         assert!(!granted(&[grant_of("box", 5)], &s, "pi", &k(3).public_key()));
         assert_eq!(granted_names(&grants, &s), BTreeSet::from(["box".to_string()]));
 
-        // Revoked: gone. Added again under the name with a new key: no grant.
         append(&mut s, Op::Revoke { name: "box".into(), key: k(5).public_key() });
         assert!(!granted(&grants, &s, "box", &k(5).public_key()), "revoked");
         assert!(granted_names(&grants, &s).is_empty());
@@ -199,12 +181,15 @@ mod tests {
         assert!(withdraw(&path, "box").unwrap());
         assert!(!withdraw(&path, "box").unwrap());
         assert_eq!(load_granted(&path), BTreeSet::from(["pi".to_string()]));
-        // Checked: names valid, one grant each.
+        assert!(!member::serialize(&member::Member::default()).unwrap().contains("agent"), "none: left out");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn member_toml_refuses_a_grant_with_a_bad_name_key_or_a_second_one_for_a_name() {
         let key = k(2).public_key();
         assert!(member::parse(&format!("[[agent]]\nname = \"a/b\"\nkey = \"{key}\"\n")).is_err());
         assert!(member::parse(&format!("[[agent]]\nname = \"b\"\nkey = \"{key}\"\n\n[[agent]]\nname = \"b\"\nkey = \"{key}\"\n")).is_err());
         assert!(member::parse("[[agent]]\nname = \"b\"\nkey = \"nope\"\n").is_err());
-        assert!(!member::serialize(&member::Member::default()).unwrap().contains("agent"), "none: left out");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

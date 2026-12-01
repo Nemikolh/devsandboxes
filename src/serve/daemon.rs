@@ -1,55 +1,34 @@
 //! The daemon side of `devsandbox serve`: start lock, accept loop, version
 //! handoff and idle exit (docs/architecture/daemon/role.md).
 //!
-//! Threading: the calling thread runs the accept loop, waking every [`TICK`]
-//! to re-check the idle countdown and the stop request (handoff, `shutdown`);
-//! each connection gets its own thread reading JSON lines and answering them
-//! (the API methods are in `api.rs`). Exiting (idle, handoff or shutdown) closes the listener and removes
-//! the socket first, sends subscribers a `closing` notification, then shuts
-//! down the read side of every connection, so idle ones end at once while a
-//! request in flight still writes its response, and waits up to
-//! [`DRAIN_TIMEOUT`] for them. Then the live host side ([`Host`]: bridges,
-//! autostart) stops, killing every bridge, and so does the forward
-//! [`Registry`], closing every forward's listener, and the machine links
-//! (`machines::service`), killing their ssh. The start lock is released
-//! last, so a successor never binds (or bridges) while this one drains.
-//!
-//! Notifications (docs/reference/api.md): one daemon-wide `serve-watch` thread
-//! notices changes (store writes by this process at once, by others within
-//! [`WATCH`] via the file stamp; `state.toml` by its stamp; the host's
-//! container poll) and only *flags* them on each subscribed connection's
-//! [`Outbox`]; it never does I/O, so a slow client can't hold up the others.
-//! A connection's first `subscribe` starts its `serve-notify-<n>` thread,
-//! which writes the flagged notifications.
-//! Flags coalesce (one pending `inbox.changed` however many writes; the
-//! host's sink posts `inbox.shown` the same way, latest line only, and the
-//! forward registry `forwards.changed` / `forwards.status`; `opens.done`
-//! keeps the last [`OPENS_KEPT`]), so the queue is bounded by
-//! construction; every write to a connection, response or notification,
-//! goes through its one writer lock, and a client that
-//! doesn't drain its socket for [`WRITE_TIMEOUT`] is disconnected.
-//!
-//! `instances.watch` adds a config root to the connection's `Pending`; the
-//! host poll reads every connection's watched roots each pass and posts
-//! each root's `instances.snapshot` there, latest wins per root
-//! (`snapshots.rs`). A hang-up drops the connection's entry, and its
-//! watches with it. A `state.toml` change wakes the poll while anything is
-//! watched. A watch with `machines: true` gets each push merged with the
-//! machines' rows, and is what has the machines watch their roots; a
-//! machine's push or state change re-publishes those watchers' roots from
-//! the last local params (`Shared::locals`).
-//!
-//! A verb request (`verbs.rs`) runs on its connection's thread until the
-//! verb's answer, writing `output`/`progress` through the same writer lock
-//! and watching the socket for a hang-up ([`ConnPeer`]). The drain's
-//! read-side shutdown ends it too, but sets `draining` first, so the verb
-//! is left running rather than cancelled, and doesn't hold the drain; the
-//! successor adopts it by its spool files and holds until it exits.
-//!
-//! A request with `machine` goes to that machine (`machines::forward`): a
-//! quick call over its held link, a verb over an ssh of its own, relayed on
-//! this connection. Such a verb has no spool here, so a drain cuts it like a
-//! hang-up (cancelled there unless `detach`).
+//! Contract:
+//! - The calling thread runs the accept loop, waking every [`TICK`] to
+//!   re-check the idle countdown and the stop request; each connection gets
+//!   its own thread reading JSON lines. [`Options`] holds every seam a test
+//!   replaces; `None` is the production default.
+//! - Exit (idle, handoff, `shutdown`) goes in this order: listener closed
+//!   and socket removed (so a handoff or shutdown reply is only read once
+//!   nothing answers), `closing` to subscribers, read side of every
+//!   connection shut down and up to [`DRAIN_TIMEOUT`] waited; then each part
+//!   stops before what it calls through (agent routes, routes, publisher,
+//!   machine links), then the [`Host`] bridges and the forward [`Registry`];
+//!   the start lock goes last, so a successor never binds or bridges while
+//!   this one drains.
+//! - A drain sets `draining` first, so a verb's connection ending is not a
+//!   hang-up: the verb keeps running and the successor adopts it by its spool
+//!   files. A verb forwarded to a machine has no spool here and is cut.
+//! - Notifications are flags on each connection's [`Outbox`], set by the
+//!   daemon-wide `serve-watch` thread, which never does I/O: a slow client
+//!   can't hold up the others, and coalescing bounds the queue ([`OPENS_KEPT`]
+//!   for `opens.done`). Every write to a connection goes through its one
+//!   writer lock; a client that doesn't drain its socket for
+//!   [`WRITE_TIMEOUT`] is disconnected.
+//! - The daemon is `member.toml`'s only writer: `control_plane` is read once
+//!   at start and kept by [`Shared::set_control_plane`], never re-read.
+//! - The machine hooks (`service::Hooks`, `machines::api::Ctx`) reach
+//!   [`Shared`] through a `Weak`: `Shared` holds the `Ctx` itself, so a
+//!   strong reference would be a cycle keeping a stopped daemon's `Shared`
+//!   alive for good.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -80,127 +59,50 @@ use super::snapshots::{self, Join, Snapshots};
 use super::verbs;
 use crate::inbox::ops;
 
-/// How often the accept loop wakes without a connection.
 const TICK: Duration = Duration::from_millis(100);
-/// How long an exiting daemon waits for in-flight requests.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a starting daemon waits for a lock whose holder doesn't answer
-/// (starting up, or draining after a handoff). Longer than [`DRAIN_TIMEOUT`].
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 const LOCK_POLL: Duration = Duration::from_millis(50);
-/// How often the watcher re-checks the store file for writes by other
-/// processes (the dashboard, `devsandbox rm`); this process's own writes
-/// wake it at once.
 const WATCH: Duration = Duration::from_millis(500);
-/// A client that doesn't drain its socket for this long is disconnected.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Options {
     pub version: Version,
-    /// No idle exit: `--keep-alive` (the unit `serve install` writes passes
-    /// it) or `[serve] keep-alive = true` in the per-user global config
-    /// ([`crate::daemon_config`]), resolved once by [`serve`].
     pub keep_alive: bool,
-    /// A control plane's `remotes.json` (this host is the control plane while `member.toml`'s
-    /// `control_plane` is `self`, [`Shared::control_plane`]); `None` is the default
-    /// ([`machines::saved::path`]). Tests point it at their own file.
     pub remotes: Option<PathBuf>,
-    /// [`idle::IDLE_TIMEOUT`] outside tests.
     pub idle_timeout: Duration,
-    /// Run the live host side ([`Host`]: bridges, popups, autostart). Off in
-    /// tests, which must not touch the user's state or containers.
     pub host: bool,
-    /// The Inbox store the API serves; `None` is the default
-    /// (`inbox::store::path`). Tests point it at their own file.
     pub inbox: Option<PathBuf>,
-    /// How verbs run; `None` is the default ([`verbs::Runner::new`]: this
-    /// binary, the user's state). Tests run scripts on scratch files.
     pub verbs: Option<verbs::Runner>,
-    /// The `state.toml` the watcher stamps for `instances.changed`; `None`
-    /// is the default (`State::path`). Tests point it at their own file.
     pub state: Option<PathBuf>,
-    /// How a watched root's snapshot is joined; `None` is the default
-    /// (`snapshot::collect_from` + `thread_children` from `state`). Tests
-    /// inject one that reads neither the user's state nor a runtime.
     pub join: Option<Join>,
-    /// The home `roots.list` expands `~` with and finds `~/.devsandboxes`
-    /// in; `None` is `$HOME`. Tests point it at a scratch dir.
     pub home: Option<PathBuf>,
-    /// `machines.toml`; `None` is the default ([`machines::path`]). Tests
-    /// point it at their own file.
     pub machines: Option<PathBuf>,
-    /// How `machines.probe` and `.add` reach a target at add time, before it
-    /// has a link; `None` is ssh ([`ssh::probe_dial`]). Tests dial another
-    /// test daemon's socket.
     pub probe: Option<Dial>,
-    /// How an ssh machine's link is dialed (`fleet::dialer`); `None` is ssh
-    /// (`Transport::ssh`). Tests run the far end's `fleet-link --peer`
-    /// in-process.
     pub link_transport: Option<fleet::transport::Transport>,
-    /// The machine links' backoff and timeouts; short in tests.
     pub machine_timing: service::Timing,
-    /// How `helper.call` reaches containers; `None` is the host side's
-    /// bridges (none without one). Tests pass a client over fake links.
     pub helper: Option<helper::HelperClient>,
-    /// `member.toml` (`fleet::member`), for `member.*` and `membership.*`
-    /// (`member.key` and `membership.json` beside it), the trust table and
-    /// the capacity's caps; its dir (the data dir) holds the peers' fleet
-    /// roots. `None` is the default ([`fleet::member::path`]). Tests point
-    /// it at their own file.
     pub member: Option<PathBuf>,
-    /// How the ssh machines' links follow a control plane's version; `None` is the
-    /// release download and a forced handoff on this daemon's socket
-    /// (`fleet::update::Release`). Tests fake it.
     pub update_steps: Option<Arc<dyn fleet::update::Steps>>,
-    /// The env a fleet peer's verbs run with; `None` is this process's.
     pub peer_env: Option<BTreeMap<String, String>>,
-    /// This host's capacity before its caps (which come from
-    /// `member.toml` either way), as `capacity.get` and a placed `run`
-    /// read it; `None` is `capacity::HostCapacity` (the runtime's cached
-    /// `info`, `HostFacts`, the poll's running count). Tests inject one.
     pub local_capacity: Option<LocalCapacity>,
-    /// Whether this host has a container runtime; `None` is
-    /// `runtime::installed::installed` (the backend's binary on `PATH`).
-    /// Without one the poll asks no runtime, the capacity says
-    /// `runtime: false` and `roots.list` lists no signed copies. Tests
-    /// inject one.
     pub runtime_installed: Option<super::capacity::InstalledFn>,
-    /// The agent a machine's `AGENT` streams reach while this host grants
-    /// it agent ([`agent_for`]); `None` is `bridge::host_agent`. Tests inject one.
     pub host_agent: Option<HostAgent>,
-    /// How often an `agent-route-<member>.sock`'s loop asks its member
-    /// whether it serves `AGENT` (`fleet::agent_routes`); `agent::PROBE`
-    /// outside tests.
     pub agent_probe: Duration,
-    /// The argv a peer's `PTY` stream runs for a piped or tty exec; `None`
-    /// is the runtime's `exec` (`fleet::pty::runtime_exec`). Tests run `sh`.
     pub pty_exec: Option<fleet::pty::ExecCommand>,
-    /// How this host opens a URL (a bridge's `open` record routed here, an
-    /// `open.deliver` taken); `None` is `open::open_here` on a thread of its
-    /// own through the forwards registry. Tests record the job.
     pub open_here: Option<opens::OpenHere>,
-    /// On the fleet's authority, pin this daemon's build in the membership
-    /// log ([`Shared::pin_build`]). Off in tests, whose binary is the test
-    /// harness.
     pub pin_builds: bool,
-    /// The package store a peer's `package-blob` pulls are served from;
-    /// `None` is the default (`daemon_config::package_store`). Tests point
-    /// it at their own dir.
     pub packages: Option<PathBuf>,
 }
 
-/// [`Options::host_agent`].
 pub type HostAgent = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
-/// [`Options::local_capacity`].
 pub type LocalCapacity = Arc<dyn Fn() -> super::capacity::Capacity + Send + Sync>;
 
-/// The runtime's `info`, as the capacity report asks it.
 fn engine_info() -> super::capacity::EngineInfoFn {
     Arc::new(|| crate::runtime::backend().engine_info())
 }
 
-/// The runtime's GPU support, as the capacity report asks it.
 fn gpu_support() -> super::capacity::GpuSupportFn {
     Arc::new(|| crate::runtime::backend().gpu_support())
 }
@@ -238,29 +140,18 @@ impl Options {
     }
 }
 
-/// The production [`Join`]: the snapshot of a root from the poll's runtime
-/// pass, `thread_children` from `state`.
 fn default_join(state: PathBuf) -> Join {
     Arc::new(move |dir, view| api::InstancesList::of(crate::snapshot::collect_from(dir, view), &state))
 }
 
-/// Why [`run`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
-    /// Another daemon holds the lock and answers: nothing to do.
     AlreadyRunning,
     Idle,
-    /// A newer client asked, or a forced hello; it starts the successor.
     Handoff,
-    /// A client sent `shutdown` (`serve install`, before the service manager
-    /// starts its own daemon).
     Shutdown,
 }
 
-/// `devsandbox serve`: run the daemon in the foreground until it idles out or
-/// hands off. `socket_dir` overrides [`endpoint::socket_dir`] (the lazy start
-/// passes the dir its client resolved, so both agree). The global config is
-/// read once here; a bad one is logged and ignored so the daemon still starts.
 pub fn serve(socket_dir: Option<PathBuf>, keep_alive: bool) -> Result<()> {
     let dir = match socket_dir {
         Some(dir) => dir,
@@ -280,8 +171,6 @@ pub fn serve(socket_dir: Option<PathBuf>, keep_alive: bool) -> Result<()> {
     Ok(())
 }
 
-/// Run a daemon on `dir` (created 0700 if needed). Returns at once with
-/// [`Exit::AlreadyRunning`] when another daemon owns the dir.
 pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     endpoint::ensure_private_dir(dir)?;
     let Some(_lock) = acquire_lock(dir)? else {
@@ -297,9 +186,6 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     };
     let listener = Listener::bind(dir)?;
     let member = member_path(opts);
-    // The daemon is `member.toml`'s only writer (fleet plan decision 3): its
-    // `control_plane` is read once here, then kept by each write of it (an adopted
-    // membership log, a leave: [`Shared::set_control_plane`]).
     let control_plane = match &member {
         Ok(path) => fleet::member::load(path).unwrap_or_else(|e| {
             log(&format!("warning: {e:#}; in no fleet until it's fixed"));
@@ -342,15 +228,9 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         Some(path) => path.clone(),
         None => machines::path()?,
     };
-    // Every machine, ssh or inbound, is dialed at its link's socket here;
-    // only `machines.probe`/`.add` ssh to a target (tests inject that part).
     let dial = fleet::dialer::dial(dir.to_path_buf());
     let route = fleet::dialer::routed(dir.to_path_buf());
     let probe = opts.probe.clone().unwrap_or_else(|| ssh::probe_dial(link::client_name()));
-    // Whenever the daemon runs, host side or not: every registered machine's
-    // link is held (a test daemon's registry has none unless the test writes
-    // one). The hooks reach `shared` once it exists; until then nothing
-    // watches, there's nobody to tell and a machine's streams are refused.
     let hooked: Arc<OnceLock<std::sync::Weak<Shared>>> = Arc::default();
     let hold = machine_dialer(dir, opts, &hooked, &shared.control_plane);
     let hooks = {
@@ -375,7 +255,6 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         let control_plane = Arc::clone(&shared.control_plane);
         service::ControlPlane { remotes, is_control_plane: Arc::new(move || lock_control_plane(&control_plane).is_this()) }
     };
-    // Inbound neighbors are machines too: the service follows them.
     let inbound: Arc<machines::inbound::Neighbors> = Arc::default();
     let links =
         service::Machines::spawn(registry_path.clone(), Arc::clone(&inbound), dial, route, hold, opts.machine_timing, hooks, Some(control_plane), log);
@@ -396,8 +275,6 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         member: shared.member.clone(),
         hostname: shared.hostname.clone(),
         home: shared.home.clone(),
-        // `machines.add` or a leave wrote this host's `control_plane`: the same
-        // follow-up as a `membership.adopt` call's.
         control_plane_changed: {
             let hooked = Arc::clone(&hooked);
             Box::new(move |control_plane| {
@@ -436,8 +313,6 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             let hooked = Arc::clone(&hooked);
             Box::new(move || hooked.get().and_then(std::sync::Weak::upgrade).map(|s| s.exposed_workers(None)).unwrap_or_default())
         },
-        // A grant changed: in this host's link report at once (fleet plan
-        // decision 66), and in the federated snapshots' `agent`.
         agent_changed: {
             let hooked = Arc::clone(&hooked);
             Box::new(move || {
@@ -455,14 +330,10 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     let shared = Arc::new(shared);
     let _ = hooked.set(Arc::downgrade(&shared));
     publish_access(&shared);
-    // On the authority: this build pinned, once the control plane's platform
-    // allows (now if this host is the control plane; else at the link to it).
     if opts.pin_builds {
         Shared::start_pinning(&shared);
         shared.pin_build(None);
     }
-    // This host's link report and the published graph (fleet plan step
-    // 10b.2): only with a `member.toml`, beside which the log and key are.
     let publisher = shared.member.clone().map(|member| {
         let (control_plane, always) = (Arc::clone(&shared.control_plane), Arc::clone(&shared.control_plane));
         let keep_alive = opts.keep_alive;
@@ -475,9 +346,6 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             log,
         })
     });
-    // A route socket per member this host has no link up to (fleet plan
-    // step 10b.5), following the graph and the links: only with a
-    // `member.toml`, as the graph.
     let routes = shared.member.is_some().then(|| {
         let (wanting, accepting) = (Arc::clone(&shared), Arc::clone(&shared));
         fleet::routes::Routes::spawn(fleet::routes::Io {
@@ -487,9 +355,6 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             log,
         })
     });
-    // An `agent-route-<member>.sock` per member whose report grants this
-    // host agent and that doesn't dial it (fleet plan decision 66),
-    // following the graph and the links as the route sockets do.
     let agent_routes = shared.member.is_some().then(|| {
         let wanting = Arc::clone(&shared);
         fleet::agent_routes::AgentRoutes::spawn(fleet::agent_routes::Io {
@@ -510,8 +375,6 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         Some(runner) => runner.clone(),
         None => verbs::Runner::new()?,
     });
-    // Under the start lock, so a predecessor's verbs are orphans by now:
-    // they hold this daemon until they exit.
     if let Some(runner) = shared.runner.get() {
         shared.verbs.adopt(&runner.spool, log);
     }
@@ -536,7 +399,6 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     let host = opts.host.then(|| {
         let shared = Arc::clone(&shared);
         let asks = Arc::clone(&shared.asks);
-        // Configured `forwardPorts` follow the running containers.
         let sync = registry.as_ref().map(Registry::handle);
         let observers = {
             let (watching, publishing, owning) = (Arc::clone(&shared), Arc::clone(&shared), Arc::clone(&shared));
@@ -607,7 +469,6 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             *shared.idle_since.lock().unwrap() = now;
         }
         let idle_since = *shared.idle_since.lock().unwrap();
-        // A control plane holds its members' links: it never idles out.
         let keep_alive = opts.keep_alive || shared.is_control_plane();
         if idle::decide(&holders, idle_since, now, keep_alive, opts.idle_timeout) == Decision::Exit {
             break Exit::Idle;
@@ -616,17 +477,12 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             Ok(Some(stream)) => shared.spawn_conn(shared.next_conn_id(), stream),
             Ok(None) => {}
             Err(e) => {
-                // EMFILE and friends: don't spin, the next tick retries.
                 log(&format!("accept failed: {e}"));
                 std::thread::sleep(TICK);
             }
         }
     };
 
-    // Stop accepting before anything else, then release the handoff and
-    // shutdown replies: once a client reads one, nothing answers on the
-    // socket, so the successor it (or the service manager) starts waits for
-    // this lock instead of seeing a live daemon and giving up.
     listener.remove();
     shared.close();
     shared.publish_closing(match exit {
@@ -636,21 +492,11 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     });
     shared.drain(DRAIN_TIMEOUT);
     drop(watcher);
-    // Its streams go over the route sockets and the links: stopped first.
     drop(agent_routes);
-    // Its streams go over the links: stopped before them.
     drop(routes);
-    // Its calls go over the links: stopped before them.
     drop(publisher);
-    // The machine links close (their ssh killed) after the connections whose
-    // forwarded calls they may still answer.
     drop(links);
-    // Before the lock goes: a successor's bridges must not overlap ours (two
-    // sink bridges on one container would split its notify/control streams).
     drop(host);
-    // Likewise the forwards: their listeners close here, so a successor can
-    // bind the configured ones' saved host ports again. Ad-hoc ones are
-    // closed too; the next daemon restores them from `forwards.toml`.
     drop(registry);
     Ok(exit)
 }
@@ -659,7 +505,6 @@ fn lock_control_plane(control_plane: &Mutex<fleet::member::ControlPlane>) -> std
     control_plane.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `member.toml`: [`Options::member`], else the data dir's.
 fn member_path(opts: &Options) -> Result<PathBuf> {
     match &opts.member {
         Some(path) => Ok(path.clone()),
@@ -667,9 +512,6 @@ fn member_path(opts: &Options) -> Result<PathBuf> {
     }
 }
 
-/// How this host follows the fleet's pinned build (the ssh machines'
-/// links): [`Options::update_steps`], dev builds as `member`
-/// (`member.toml`) says at each `Hello`, the kept builds next to it.
 fn follow_pin(dir: &Path, opts: &Options, member: PathBuf) -> fleet::follow::Follow {
     let steps = opts
         .update_steps
@@ -683,13 +525,6 @@ fn follow_pin(dir: &Path, opts: &Options, member: PathBuf) -> fleet::follow::Fol
     }
 }
 
-/// What carries an ssh machine's link (`fleet::dialer::Dialer::hold`):
-/// `fleet-link --peer <this host's member name>` through
-/// [`Options::link_transport`], this daemon answering the machine's streams
-/// in-process ([`Shared::open_lent`]) as peer `<entry name>`, with its
-/// fleet root `fleet/<entry name>/` under the data dir and the daemon's env
-/// (decision 24 of the fleet plan). Without a data dir no stream is served.
-/// Its hello says `control_plane` as it is at each dial.
 fn machine_dialer(
     dir: &Path,
     opts: &Options,
@@ -706,8 +541,6 @@ fn machine_dialer(
         Arc::new(move || fleet::proof::Identity::load(member_toml.as_deref().context("this daemon has no member.toml")?, &hostname))
     };
     let linked_member = member_toml.clone();
-    // A machine's newer membership entries: what `membership.adopt` does,
-    // `control_plane` followed the same way.
     let adopt: Arc<dyn Fn(&fleet::membership::Stored) -> Result<(), String> + Send + Sync> = {
         let (hooked, hostname) = (Arc::clone(hooked), hostname.clone());
         Arc::new(move |newer| {
@@ -771,9 +604,6 @@ fn machine_dialer(
     Arc::new(move |entry, held| dialer.hold(entry, held))
 }
 
-/// Take the start lock, or `None` when a live daemon (one answering on the
-/// socket) holds it. A holder that doesn't answer is starting up or draining
-/// after a handoff; wait for it, up to [`LOCK_WAIT`].
 fn acquire_lock(dir: &Path) -> Result<Option<File>> {
     let path = endpoint::lock_path(dir);
     let file = File::options()
@@ -806,136 +636,55 @@ fn acquire_lock(dir: &Path) -> Result<Option<File>> {
 
 struct Shared {
     version: Version,
-    /// The Inbox store the API serves.
     inbox: PathBuf,
-    /// The `state.toml` whose changes are `instances.changed`.
     state: PathBuf,
-    /// Live connections. Its size is the `clients` holder count.
     conns: Mutex<HashMap<u64, ConnEntry>>,
-    /// The last connection id handed out: the listener's and the machine
-    /// links' connections share it.
     next_conn: AtomicU64,
-    /// Inbox changes this daemon has seen: the `generation` of
-    /// `inbox.changed`.
     inbox_generation: AtomicU64,
-    /// The last moment a holder was seen.
     idle_since: Mutex<Instant>,
-    /// A client asked the daemon to exit: [`Exit::Handoff`] or
-    /// [`Exit::Shutdown`]. The first request wins.
     stop: Mutex<Option<Exit>>,
-    /// The listener is gone; handoff and shutdown replies may go out.
     closed: (Mutex<bool>, Condvar),
-    /// The host side's bridges, for `bridges.ensure`; unset without one.
     bridges: OnceLock<Waker>,
-    /// The forward registry, for `forwards.*`; unset without a host side.
     forwards: OnceLock<forwards::Handle>,
-    /// Host → container calls, for `helper.call`; unset without a host side.
     helper: OnceLock<helper::HelperClient>,
-    /// How verbs run; unset only in tests that build a bare `Shared`.
     runner: OnceLock<verbs::Runner>,
-    /// Per instance key, held by an `endpoint.open` across its wake's
-    /// is-it-running check and start.
     waking: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
-    /// The verbs not reaped yet, a predecessor's adopted ones included: the
-    /// `verbs` holder count.
     verbs: Arc<verbs::InFlight>,
-    /// Verbs forwarded to a machine, in flight: counted with `verbs`, so
-    /// the daemon doesn't idle out under a remote verb's ssh.
     remote_verbs: AtomicUsize,
-    /// Set when the drain starts: its read-side shutdown is not a client
-    /// hanging up, so a verb's connection must not cancel on it.
     draining: AtomicBool,
-    /// The watched roots' last snapshots (the host poll fills it).
     snapshots: Arc<Snapshots>,
-    /// How a root's snapshot is joined: the poll's, and a new watch's first
-    /// (disk-only) one.
     join: Join,
-    /// What `roots.list` reads `~` as.
     home: Option<PathBuf>,
-    /// `member.toml`'s `control_plane`: read at the start, then set by each write of
-    /// it (`membership.adopt`, `machines.add`, a leave: [`Shared::set_control_plane`]);
-    /// the daemon is the file's only writer (fleet plan decision 3), so
-    /// nothing re-reads it. The keep-alive, placement,
-    /// `remotes.json` (`service::ControlPlane`) and the links' hellos follow it.
     control_plane: Arc<Mutex<fleet::member::ControlPlane>>,
-    /// The `machines.*` methods' registry and probe, and the machine links;
-    /// unset only in tests that build a bare `Shared` (the methods are then
-    /// unknown, and no machine exists).
     machines: Option<machines::api::Ctx>,
-    /// Each watched root's last local `instances.snapshot` params (the poll's,
-    /// or a new watch's disk one): what a machine's push is merged with.
     locals: Mutex<BTreeMap<PathBuf, Arc<Value>>>,
-    /// Held through a [`publish_machines`](Shared::publish_machines), so
-    /// one called later posts later remotes (taken before `locals`).
     publishing: Mutex<()>,
-    /// `member.toml` ([`Options::member`]), for `member.*`, the trust table
-    /// and the capacity's caps; its dir is the data dir. `None` without a
-    /// data dir and in tests that build a bare `Shared`.
     member: Option<PathBuf>,
-    /// What names this host when `member.toml` doesn't.
     hostname: String,
-    /// The socket dir: a machine's `fleet-<name>.sock` is here.
     socket_dir: PathBuf,
-    /// [`Options::local_capacity`].
     local_capacity: Option<LocalCapacity>,
-    /// [`Options::host_agent`], resolved.
     host_agent: HostAgent,
-    /// [`Options::pty_exec`], resolved.
     pty_exec: fleet::pty::ExecCommand,
-    /// [`Options::packages`], resolved; `None` when there's no cache dir.
     packages: Option<PathBuf>,
-    /// This host's capacity on demand; the host poll keeps its running
-    /// count.
     host_capacity: Arc<super::capacity::HostCapacity>,
-    /// [`Options::runtime_installed`], resolved.
     installed: super::capacity::InstalledFn,
-    /// The env a fleet peer's verbs run with ([`Options::peer_env`], else
-    /// this process's): `lent::Peer::env` of a machine's link streams and
-    /// of a `link.attach {channel}`.
     peer_env: BTreeMap<String, String>,
-    /// Channel streams being served ([`Shared::serve_channel`]'s `PTY`,
-    /// `TUNNEL`, `TRANSFER`, `AGENT` and `ROUTE` threads): counted with the
-    /// `clients` holders, like connections.
     channels: Arc<AtomicUsize>,
-    /// The link reports this host holds (`fleet.report`, `fleet.graph`,
-    /// `graph.get`), in memory only; `fleet::reports::Publisher` keeps
-    /// this host's own.
     graph: Arc<fleet::reports::Published>,
-    /// What all the paths of one routed stream this host opens share
-    /// (`fleet::routes`): the machine links' handshake wait
-    /// (`service::Timing::handshake`), a client's hello waiting as long.
     route_budget: Duration,
-    /// Who attached to which instance last: a `PTY` stream's origin
-    /// ([`Shared::serve_channel`]) and `instances.attach`'s holders.
     attaches: super::attaches::Attaches,
-    /// How this host opens a URL ([`Options::open_here`], resolved): what
-    /// a taken `open.deliver` runs; unset in tests that build a bare
-    /// `Shared`.
     open_here: OnceLock<opens::OpenHere>,
-    /// `open.deliver`'s limit, per `(peer, instance)`: as a bridge's sink
-    /// limits a container's own.
     open_limit: Mutex<crate::devsbd::desktop::RateLimit>,
-    /// The config roots whose verbs already said this host isn't the
-    /// fleet's authority ([`config_notes`]).
     told_not_authority: Mutex<BTreeSet<String>>,
-    /// The `serve-pin` thread's queue ([`Shared::pin_build`]); unset
-    /// without [`Options::pin_builds`].
     pin: OnceLock<Mutex<std::sync::mpsc::Sender<PinTrigger>>>,
-    /// Why the last [`Shared::pin_now`] didn't pin this build
-    /// (`machines::changes::pin_skipped`): `member.get`'s `pin_skipped`.
     pin_skipped: Mutex<Option<String>>,
-    /// The broker's permission requests: its held calls wait on them.
     asks: Arc<crate::broker::asks::Registry>,
 }
 
-/// Why [`Shared::pin_build`] runs: the daemon's start (`None`), or a link
-/// to a peer whose `Hello` says it's the control plane coming up: its
-/// member name and platform.
 type PinTrigger = Option<(String, String)>;
 
 impl Shared {
     fn new(version: Version, inbox: PathBuf, state: PathBuf, join: Join) -> Self {
-        // The broker's data dir is `state.toml`'s too (`broker::serve::Service::new`).
         let data = state.parent().map(Path::to_path_buf).unwrap_or_default();
         Self {
             version,
@@ -989,19 +738,12 @@ impl Shared {
         }
     }
 
-    /// Pin this daemon's build, on the fleet's authority
-    /// (`machines::changes::sign_build`), on the `serve-pin` thread: one at
-    /// a time, best effort, logged. `trigger`: see [`PinTrigger`]. Nothing
-    /// without [`Options::pin_builds`].
     fn pin_build(&self, trigger: PinTrigger) {
         if let Some(pin) = self.pin.get() {
             let _ = pin.lock().unwrap_or_else(|e| e.into_inner()).send(trigger);
         }
     }
 
-    /// Start the `serve-pin` thread [`Shared::pin_build`] sends to. It
-    /// holds `shared` weakly and ends with it (its queue's sender is
-    /// `shared`'s).
     fn start_pinning(shared: &Arc<Shared>) {
         let (tx, rx) = std::sync::mpsc::channel::<PinTrigger>();
         let weak = Arc::downgrade(shared);
@@ -1019,7 +761,6 @@ impl Shared {
         }
     }
 
-    /// [`Shared::pin_build`]'s work, on its thread.
     fn pin_now(&self, trigger: PinTrigger) {
         let Some(ctx) = self.machines.as_ref() else { return };
         let sha256 = match fleet::update::own_sha256() {
@@ -1041,11 +782,6 @@ impl Shared {
         *skipped = machines::changes::pin_skipped(skipped.take(), signed.as_ref());
     }
 
-    /// This host's capacity now (`capacity.get`, a placed `run`'s own
-    /// candidate): [`Options::local_capacity`] or the [`HostCapacity`]
-    /// report, with `member.toml`'s caps.
-    ///
-    /// [`HostCapacity`]: super::capacity::HostCapacity
     fn capacity(&self) -> super::capacity::Capacity {
         let own = self.own();
         let base = match &self.local_capacity {
@@ -1055,11 +791,6 @@ impl Shared {
         base.with_own(&own)
     }
 
-    /// What the capacity report carries of this host's own files:
-    /// `member.toml`'s `[caps]` and whether it lends its GPU
-    /// (`Member::lends_gpu`; none and not lent while it's missing or
-    /// doesn't parse). Read each time, so a hand edit shows on the next
-    /// poll.
     fn own(&self) -> super::capacity::Own {
         let member = self.member.as_deref().and_then(|p| fleet::member::load(p).ok().flatten());
         let lends_gpu = member.as_ref().is_some_and(fleet::member::Member::lends_gpu);
@@ -1070,29 +801,16 @@ impl Shared {
         self.machines.as_ref()?.links.as_ref()
     }
 
-    /// This host is its fleet's control plane ([`Shared::control_plane`] is `self`).
     fn is_control_plane(&self) -> bool {
         lock_control_plane(&self.control_plane).is_this()
     }
 
-    /// This host's control plane when another member is, and this host's own member
-    /// name: what the machine links watch the control plane's fleet with
-    /// (`service::Hooks::control_plane`).
     fn control_plane_of(&self) -> Option<service::ControlPlaneOf> {
         let fleet::member::ControlPlane::Other(control_plane) = lock_control_plane(&self.control_plane).clone() else { return None };
-        // No name of its own: nothing to guard against (the control plane leaves the
-        // asking member out anyway).
         let me = self.member.as_deref().and_then(|p| fleet::dialer::member_name(p, &self.hostname).ok()).unwrap_or_default();
         Some(service::ControlPlaneOf { control_plane, me })
     }
 
-    /// `control_plane` was written (from an adopted membership log, or cleared on
-    /// leaving): keep it, and when it changed end every
-    /// link this host holds and every one it's dialed on, so both ends
-    /// redial saying the new control plane (`fleet::update::hello_of`). Held links:
-    /// `service::Handle::cycle`. Dialed ones: each `fleet-link --peer`'s
-    /// held `links.inbound` connection gets `links.cycle`
-    /// (`commands::fleet_link::LINKS_CYCLE`), on which it hangs up.
     fn set_control_plane(&self, control_plane: fleet::member::ControlPlane) {
         {
             let mut cur = lock_control_plane(&self.control_plane);
@@ -1105,18 +823,11 @@ impl Shared {
         self.cycle_links();
     }
 
-    /// This host's pending next key was promoted to `member.key` (fleet
-    /// plan step 10a.6, `membership_api::Taken::rotated`): every link it's
-    /// on ends, as on a control-plane change, so both ends redial and the link proves
-    /// the new key (a peer keeps the key a link proved, `lent::Peer::key`).
     pub(crate) fn key_rotated(&self) {
         log("this host's member key rotated: its links end and redial proving the new key");
         self.cycle_links();
     }
 
-    /// End every link this host holds (`service::Handle::cycle`) and every
-    /// one it's dialed on (`links.cycle` on each `fleet-link --peer`'s held
-    /// `links.inbound` connection).
     fn cycle_links(&self) {
         if let Some(links) = self.links() {
             links.cycle();
@@ -1131,9 +842,6 @@ impl Shared {
         }
     }
 
-    /// Inbound neighbor `name` is out of this host's fleet (`machine rm`,
-    /// `fleet.forget`): its `fleet-link`'s held `links.inbound` connection
-    /// gets `links.cycle` saying so, and it hangs up the link.
     fn end_inbound(&self, name: &str) {
         log(&format!("{name} is out of this host's fleet: its inbound link ends"));
         let why = format!("`{name}` is out of this host's fleet: the link ends");
@@ -1148,7 +856,6 @@ impl Shared {
         }
     }
 
-    /// Every machine's state and rows, for a merge.
     fn remotes(&self) -> Vec<snapshots::Machine> {
         self.links().map(|l| l.remotes().all()).unwrap_or_default()
     }
@@ -1175,12 +882,10 @@ impl Shared {
         self.next_conn.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// A local client's connection: the whole API.
     fn spawn_conn(self: &Arc<Self>, id: u64, stream: Stream) {
         self.spawn_conn_as(id, stream, Table::Full);
     }
 
-    /// [`lent::Files`] here: what a peer's [`lent::Reach`] is read from.
     fn reach_files(&self) -> lent::Files {
         lent::Files {
             state: self.state.clone(),
@@ -1189,16 +894,10 @@ impl Shared {
         }
     }
 
-    /// The data dir a fleet peer's root goes under (`lent::peer_fleet_root`):
-    /// `member.toml`'s; `None` without one.
     fn data_dir(&self) -> Option<&Path> {
         self.member.as_deref()?.parent()
     }
 
-    /// The set `roots.list` lists here ([`local_call`]'s inputs to
-    /// `lent::listed_roots`), for the watcher's `roots.changed`; `None`
-    /// while `state.toml` or `member.toml` doesn't load (the next write
-    /// retries), so a torn read never looks like roots going away.
     fn listed_roots(&self) -> Option<BTreeSet<PathBuf>> {
         let member = match self.member.as_deref() {
             Some(path) => fleet::member::load(path).ok()?,
@@ -1209,8 +908,6 @@ impl Shared {
         Some(lent::listed_roots(member.as_ref(), &state, self.home.as_deref(), data))
     }
 
-    /// What [`Shared::listed_roots`] reads, cheaply (stamps, one `stat`
-    /// each): the watcher re-reads the roots only when this moves.
     fn roots_inputs(&self) -> RootsInputs {
         let stamp = |p: &Path| crate::inbox::store::stamp_at(p);
         let home = self.home.as_ref().is_some_and(|h| h.join(".devsandboxes").is_dir());
@@ -1218,12 +915,6 @@ impl Shared {
         (stamp(&self.state), self.member.as_deref().map(stamp), installed, home)
     }
 
-    /// Fleet member `name` as this host serves its streams, whatever
-    /// carried them (a machine link's, a `link.attach`'s, a routed stream's
-    /// origin: fleet plan decision 57): the key it proved, its introducer,
-    /// its fleet root `fleet/<name>/` under `data` (created), the daemon's
-    /// env, `agent` its relayed agent (only a direct link's dialed end has
-    /// one).
     fn fleet_peer(&self, data: &Path, name: &str, key: fleet::identity::PublicKey, introduced_by: Option<String>, agent: Option<PathBuf>) -> Result<lent::Peer> {
         Ok(lent::Peer {
             name: name.to_string(),
@@ -1235,43 +926,11 @@ impl Shared {
         })
     }
 
-    /// One stream of an ssh machine's link (`fleet::dialer`), on
-    /// `channel`: a socket pair whose one end goes to the machine, the other [`serve_channel`](Self::serve_channel)'s
-    /// with `scope`. An `API` stream's first byte is the daemon's, as on a
-    /// `link.attach` connection (fleet plan decision 27). `None` when
-    /// refused.
     fn open_lent(self: &Arc<Self>, channel: lent::Channel, scope: &Arc<lent::Peer>) -> Option<crate::devsbd::mux::Conn> {
         let (control_plane, ours) = Stream::pair().ok()?;
         self.serve_channel(channel, scope, ours).then(|| control_plane.into())
     }
 
-    /// Serve `stream` as one `channel` stream of `peer`'s, under this
-    /// host's trust table for it: a `link.attach {channel}` connection's
-    /// (handed off once answered) and a machine link's ([`open_lent`](Self::open_lent)).
-    /// Quick (a machine link calls it on its mux's read thread): every
-    /// channel but `api` runs on a thread of its own, counted as a holder.
-    ///
-    /// - `api`: a `Peer` connection ([`Table::Peer`]: every request
-    ///   admitted, every answer and pushed snapshot filtered).
-    /// - `pty`: `fleet::pty::serve` (a session attach or an exec in an
-    ///   instance the peer reaches, its latest attach while it lasts);
-    ///   refused without a helper client.
-    /// - `tunnel`: `fleet::tunnel::serve` (a forward's bridge into one).
-    /// - `transfer`: one transfer into the peer's fleet root
-    ///   (`fleet::code::receivers`); refused without one. With a data dir
-    ///   also the bundle pulls (`fleet::mesh::serves`) and a signed copy's
-    ///   folders from the authority (`fleet::code::folders::receivers`);
-    ///   with a package store, its blobs' pulls (`fleet::packages::serves`).
-    /// - `agent`: `fleet::agent::answer` with this host's agent while
-    ///   `member.toml` grants it to the key the peer proved
-    ///   ([`agent_for`]), else with none (its `NOT_SERVING` byte, then the
-    ///   close). For a routed stream the peer is its origin, with the key
-    ///   its opening proved: never the relay that carried it.
-    /// - `route`: [`serve_route`](Self::serve_route), on a thread of its
-    ///   own: relayed, or served as its origin's stream when it's for this
-    ///   host.
-    ///
-    /// `false`, `stream` dropped: refused, or the daemon is stopping.
     fn serve_channel(self: &Arc<Self>, channel: lent::Channel, peer: &Arc<lent::Peer>, stream: Stream) -> bool {
         if *self.closed.0.lock().unwrap() {
             return false;
@@ -1295,14 +954,11 @@ impl Shared {
             }
             lent::Channel::Transfer => {
                 let Some(root) = peer.fleet_root.clone() else { return false };
-                // Each read and write bounded: a body flows, a pull's
-                // answer comes once the puller checked the body.
                 let bounded = [stream.set_read_timeout(Some(fleet::transfer::STREAM_WAIT)), stream.set_write_timeout(Some(fleet::transfer::STREAM_WAIT))];
                 if bounded.iter().any(Result::is_err) {
                     return false;
                 }
                 let state = self.state.clone();
-                // A state.toml that doesn't read: in use, so nothing is recut.
                 let in_use: fleet::code::InUse =
                     Arc::new(move |at| crate::state::State::load_at(&state).map(|s| fleet::code::mounted(&s, at)).unwrap_or(true));
                 let data = self.data_dir().map(Path::to_path_buf);
@@ -1336,17 +992,6 @@ impl Shared {
         }
     }
 
-    /// A `ROUTE` stream link peer `from` opened (`fleet::route::serve`, as
-    /// this host's identity, read now): a relay's, spliced to its next hop
-    /// through [`route_next`](Self::route_next) on this thread, so it's
-    /// counted while it lasts; relaying needs no trust (fleet plan decision
-    /// 56). One for this host is served as one of its origin's streams on
-    /// its inner channel ([`serve_channel`](Self::serve_channel)), under
-    /// this host's trust table for the origin ([`fleet_peer`](Self::fleet_peer),
-    /// no agent: decision 57): the handler gets one end of a socket pair,
-    /// the stream's session (`fleet::session::pump`) runs between the other
-    /// and the sealed stream on this thread, so it's counted while it lasts
-    /// (decision 64).
     fn serve_route(self: &Arc<Self>, from: &lent::Peer, stream: Stream) {
         let identity = self
             .member
@@ -1378,7 +1023,6 @@ impl Shared {
         };
         match peer.map(|p| self.serve_channel(routed.channel, &Arc::new(p), theirs)) {
             Ok(true) => {
-                // `AGENT` streams are mostly probes, one every `agent::PROBE`.
                 if routed.channel != lent::Channel::Agent {
                     log(&format!("fleet: a routed {channel} stream from {origin} (via {})", from.name));
                 }
@@ -1391,9 +1035,6 @@ impl Shared {
         }
     }
 
-    /// A relay's next hop `next`: a `ROUTE` stream through its link's
-    /// `fleet-<next>.sock`, when `next` is a machine here (registered or
-    /// inbound) whose link is connected; else why not.
     fn route_next(&self, next: &str) -> Result<Stream, String> {
         let machine = self.links().and_then(|l| l.remotes().get(next));
         match machine {
@@ -1409,14 +1050,10 @@ impl Shared {
             .map_err(|e| format!("its link to `{next}` isn't up ({}: {e})", socket.display()))
     }
 
-    /// `name`'s link here (a machine registered or inbound) is connected.
     fn link_up(&self, name: &str) -> bool {
         self.links().and_then(|l| l.remotes().get(name)).is_some_and(|m| m.state == snapshots::LinkState::Connected)
     }
 
-    /// The members this host binds a `route-<name>.sock` for
-    /// (`fleet::routes::wanted`): its graph's, but itself and those it has
-    /// a link up to. None outside a fleet's log.
     fn routed_members(&self) -> std::collections::BTreeSet<String> {
         match self.fleet_log() {
             Some((stored, me)) => fleet::routes::wanted(&self.graph.graph(), &stored, &me, |n| self.link_up(n)),
@@ -1424,17 +1061,12 @@ impl Shared {
         }
     }
 
-    /// The members this host binds an `agent-route-<name>.sock` for
-    /// (`fleet::agent_routes::wanted`): those whose report grants it agent,
-    /// but its inbound neighbors (their `fleet-link --peer` here binds
-    /// `agent-link-<name>.sock`). None outside a fleet's log.
     fn agent_routed_members(&self) -> BTreeSet<String> {
         let Some((stored, me)) = self.fleet_log() else { return BTreeSet::new() };
         let inbound = self.machines.as_ref().map(|m| &m.inbound);
         fleet::agent_routes::wanted(&self.graph.graph(), &stored, &me, |n| inbound.is_some_and(|i| i.contains(n)))
     }
 
-    /// This host's membership log (one with a genesis) and its member name.
     fn fleet_log(&self) -> Option<(fleet::membership::Stored, String)> {
         let member = self.member.as_deref()?;
         let stored = fleet::membership_api::load(member).ok().flatten()?;
@@ -1442,9 +1074,6 @@ impl Shared {
         stored.log.membership().is_some().then_some((stored, me))
     }
 
-    /// The members this host's graph says `worker` buys little for
-    /// (`fleet::graph::exposed_workers`), `me` overriding this host's own
-    /// trust; none outside a fleet's log.
     fn exposed_workers(&self, me: Option<(&str, fleet::member::Trust)>) -> BTreeMap<String, Vec<String>> {
         match self.fleet_log() {
             Some((stored, _)) => fleet::graph::exposed_workers(&self.graph.graph(), &stored, me),
@@ -1452,17 +1081,10 @@ impl Shared {
         }
     }
 
-    /// The members this host grants its agent to now
-    /// (`fleet::grants::load_granted`): the federated snapshots' `agent`.
     fn agent_granted(&self) -> BTreeSet<String> {
         self.member.as_deref().map(fleet::grants::load_granted).unwrap_or_default()
     }
 
-    /// The routed machines' reach (`service::Hooks::routed`): each of
-    /// [`routed_members`](Self::routed_members) the graph has a path to,
-    /// with the first hop its streams take now, or why none
-    /// (`fleet::routes::reach`). A member with no path at all (one that
-    /// left, its last report stale) is no routed machine.
     fn routed_reach(&self) -> Vec<(String, Result<String, String>)> {
         let Some((stored, me)) = self.fleet_log() else { return Vec::new() };
         let graph = self.graph.graph();
@@ -1479,8 +1101,6 @@ impl Shared {
             .collect()
     }
 
-    /// A connection to `dest`'s route socket (`fleet::routes`): served on
-    /// a thread of its own, counted while it lasts ([`serve_routed`](Self::serve_routed)).
     fn accept_routed(self: &Arc<Self>, dest: &str, conn: Stream) {
         if *self.closed.0.lock().unwrap() {
             return;
@@ -1489,11 +1109,6 @@ impl Shared {
         self.spawn_channel("serve-routed", move || shared.serve_routed(&dest, conn));
     }
 
-    /// `client`'s channel byte read, a routed stream to `dest` opened on it
-    /// ([`open_routed`](Self::open_routed)) and its session pumped between
-    /// `client` and it (`fleet::session::pump`, decision 64) until both
-    /// ways end. None opening: logged, and an `API` client answered why
-    /// (`fleet::routes::refuse_api`); any other closed.
     fn serve_routed(&self, dest: &str, client: Stream) {
         let Some(byte) = fleet::link::read_channel(&client) else { return };
         match self.open_routed(dest, byte) {
@@ -1503,7 +1118,6 @@ impl Shared {
                 }
             }
             Err(why) => {
-                // `AGENT` streams are mostly probes (`fleet::agent_routes`).
                 if byte != crate::devsbd::proto::channel::AGENT {
                     log(&format!("fleet: a routed stream to {dest}: {why}"));
                 }
@@ -1514,13 +1128,6 @@ impl Shared {
         }
     }
 
-    /// A routed stream to `dest` on channel `byte`, from this host's
-    /// identity (read now; a pending rotation's key as the link proof
-    /// picks it, `Identity::signer_for`): its graph's paths in order
-    /// (`fleet::routes::first_open`), skipping those whose first hop has
-    /// no link up here, each attempt within `fleet::routes::ATTEMPT` and
-    /// all within [`route_budget`](Self::route_budget): the stream and its
-    /// session's keys. Else why not.
     fn open_routed(&self, dest: &str, byte: u8) -> Result<(Stream, fleet::session::Keys), String> {
         let channel = fleet::route::channel_of(byte).ok_or_else(|| format!("no channel {byte}"))?;
         let identity = self
@@ -1530,7 +1137,6 @@ impl Shared {
             .and_then(|m| fleet::proof::Identity::load(m, &self.hostname))
             .map_err(|e| format!("{e:#}"))?;
         let me = identity.name.as_str();
-        // The channel and the names, checked once rather than per path.
         fleet::route::Header::new(me, channel, vec![dest.to_string()]).check().map_err(|e| format!("{e:#}"))?;
         let stored = &identity.stored;
         let key = identity.signer_for(stored);
@@ -1547,8 +1153,6 @@ impl Shared {
         fleet::routes::first_open(&paths, |hop| self.link_up(hop), open).map_err(|failed| fleet::routes::failure(dest, &failed))
     }
 
-    /// `serve` on a thread named `name`, counted in [`channels`](Self::channels)
-    /// until it returns; `false` when the thread didn't start.
     fn spawn_channel(&self, name: &str, serve: impl FnOnce() + Send + 'static) -> bool {
         struct Held(Arc<AtomicUsize>);
         impl Drop for Held {
@@ -1567,13 +1171,10 @@ impl Shared {
             .is_ok()
     }
 
-    /// Register before the thread starts, so the next holder snapshot counts
-    /// it even if the client is gone by then.
     fn spawn_conn_as(self: &Arc<Self>, id: u64, stream: Stream, table: Table) {
         let (Ok(clone), Ok(writer), Ok(ctl)) = (stream.try_clone(), stream.try_clone(), stream.try_clone()) else {
             return;
         };
-        // A socket option: covers every clone, responses and notifications.
         let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
         let out = Arc::new(Outbox::new(writer, ctl));
         if let Table::Peer(peer) = &table {
@@ -1590,8 +1191,6 @@ impl Shared {
             let handoff = serve_conn(id, stream, &shared, out, table, attach_only);
             shared.conns.lock().unwrap().remove(&id);
             *shared.idle_since.lock().unwrap() = Instant::now();
-            // Out of `conns` (the drain no longer cuts it), its notifier
-            // gone; the stream is the channel's or the endpoint's now.
             if let Some(Handoff { to, stream }) = handoff {
                 let _ = stream.set_write_timeout(None);
                 match to {
@@ -1617,9 +1216,6 @@ impl Shared {
         cvar.notify_all();
     }
 
-    /// Ask the accept loop to exit with `exit` (a handoff or shutdown) and
-    /// wait (bounded) until it has closed the listener; see the comment at
-    /// the end of [`run`].
     fn begin_stop(&self, exit: Exit) {
         self.stop.lock().unwrap().get_or_insert(exit);
         let (lock, cvar) = &self.closed;
@@ -1627,7 +1223,6 @@ impl Shared {
         let _ = cvar.wait_timeout_while(guard, Duration::from_secs(2), |closed| !*closed);
     }
 
-    /// Flag a notification on every connection subscribed to `topic`.
     fn publish(&self, topic: Topic, set: impl Fn(&mut Pending)) {
         for conn in self.conns.lock().unwrap().values() {
             conn.out.post(|p| {
@@ -1640,24 +1235,15 @@ impl Shared {
         }
     }
 
-    /// `inbox.shown`: a container message's status line, to `inbox`
-    /// subscribers. Latest wins: under backpressure older lines are dropped.
     fn publish_shown(&self, instance: &str, line: String) {
         self.publish(Topic::Inbox, |p| p.shown = Some((instance.to_string(), line.clone())));
     }
 
-    /// `opens.done`, to `opens` subscribers: the last [`OPENS_KEPT`] of
-    /// them, so a burst of opens isn't one line.
     fn publish_open(&self, done: &crate::open::OpenDone) {
         let params = serde_json::to_value(opens::DoneParams::new(done)).unwrap_or_default();
         self.publish(Topic::Opens, |p| p.push_open(params.clone()));
     }
 
-    /// `instances.snapshot` of root `dir`, to the connections watching it:
-    /// `params` as is, or merged with the machines' rows for a `machines:
-    /// true` watcher (merged once per asking peer: a link peer's own rows
-    /// are left out of its push, `Pending::except`). Latest wins per root:
-    /// under backpressure older snapshots are dropped.
     fn publish_snapshot(&self, dir: &Path, params: Arc<Value>) {
         self.locals.lock().unwrap().insert(dir.to_path_buf(), Arc::clone(&params));
         let mut merged: BTreeMap<Option<String>, Arc<Value>> = BTreeMap::new();
@@ -1683,17 +1269,8 @@ impl Shared {
         }
     }
 
-    /// A machine's rows or state changed: every root watched with `machines:
-    /// true` gets its last local params merged again, to those watchers
-    /// only. A root with no local params yet waits for its first.
-    /// One at a time: two at once could post in the other order, the older
-    /// remotes replacing the newer under latest-wins, and with no poll
-    /// nothing re-merges until the next change.
     fn publish_machines(&self) {
         let _one = self.publishing.lock().unwrap();
-        // `locals` before the remotes: a root `watch_root` adds after this
-        // clone merged its first push with remotes (and grants) read after
-        // the change that called this one.
         let locals = self.locals.lock().unwrap().clone();
         let remotes = self.remotes();
         let exposed = self.exposed_workers(None);
@@ -1716,12 +1293,6 @@ impl Shared {
         }
     }
 
-    /// Every root some live connection watches: what the host poll collects.
-    /// A connection that hung up is gone from `conns`, its watches with it
-    /// (and the root's local params, once nobody watches it). `locals` is
-    /// held from the collection to the prune, so a [`watch_root`] (which
-    /// adds its root's params and watch under it) is seen whole or not at
-    /// all, never pruned between the two.
     fn watched_roots(&self) -> BTreeSet<PathBuf> {
         let mut locals = self.locals.lock().unwrap();
         let mut roots = BTreeSet::new();
@@ -1735,9 +1306,6 @@ impl Shared {
         roots
     }
 
-    /// Whether a live connection watches some root with `machines: true`:
-    /// the machine links' want (docs/architecture/daemon/machines.md, *Held
-    /// links: `Machines`*).
     fn watching_machines(&self) -> bool {
         let mut any = false;
         for conn in self.conns.lock().unwrap().values() {
@@ -1749,8 +1317,6 @@ impl Shared {
         any
     }
 
-    /// The registry's events, to `forwards` subscribers: `forwards.changed`,
-    /// and `forwards.status` lines, latest wins like `inbox.shown`.
     fn publish_forwards(&self, event: forwards::Event) {
         match event {
             forwards::Event::Changed => self.publish(Topic::Forwards, |p| p.forwards = true),
@@ -1758,8 +1324,6 @@ impl Shared {
         }
     }
 
-    /// The reconnect hint: tell every subscriber the daemon is going away
-    /// (`reason`: `handoff`, `shutdown` or `idle`), before the drain closes them.
     fn publish_closing(&self, reason: &'static str) {
         for conn in self.conns.lock().unwrap().values() {
             conn.out.post(|p| {
@@ -1772,9 +1336,6 @@ impl Shared {
         }
     }
 
-    /// A verb's connection ends here too, leaving its verb running (the
-    /// [`draining`](Self::draining) flag), so verbs never hold the drain;
-    /// an attach-only one is cut and never waited on ([`ConnEntry::holds`]).
     fn drain(&self, timeout: Duration) {
         self.draining.store(true, Ordering::SeqCst);
         for conn in self.conns.lock().unwrap().values() {
@@ -1787,14 +1348,8 @@ impl Shared {
     }
 }
 
-/// The `opens.done` notifications a connection keeps while its notifier
-/// hasn't written them: opens are rare, but two in a burst are two lines,
-/// and a client that stops reading still costs a bounded few.
 const OPENS_KEPT: usize = 8;
 
-/// `access.changed` to `access` subscribers on every change of the
-/// permission requests. Weak like [`open_done`]: the hook lives in
-/// [`Shared::asks`].
 fn publish_access(shared: &Arc<Shared>) {
     let weak = Arc::downgrade(shared);
     shared.asks.on_change(Box::new(move || {
@@ -1804,10 +1359,6 @@ fn publish_access(shared: &Arc<Shared>) {
     }));
 }
 
-/// The daemon's `open::OnDone`: each outcome to `opens` subscribers
-/// ([`Shared::publish_open`]). Holds `shared` weakly: it ends up inside
-/// [`Shared::open_here`], and a strong one would keep a stopped daemon's
-/// `Shared` alive forever.
 fn open_done(shared: &Arc<Shared>) -> crate::open::OnDone {
     let shared = Arc::downgrade(shared);
     Arc::new(move |done: crate::open::OpenDone| {
@@ -1818,88 +1369,49 @@ fn open_done(shared: &Arc<Shared>) -> crate::open::OnDone {
 }
 
 struct ConnEntry {
-    /// For the drain's shutdown.
     stream: Stream,
     out: Arc<Outbox>,
-    /// Set while the connection's only business is `instances.attach`
-    /// ([`ConnState::attach_only`]).
     attach_only: Arc<AtomicBool>,
 }
 
 impl ConnEntry {
-    /// Whether it holds the daemon: a `clients` holder, waited on by the
-    /// drain. An attach-only one doesn't: an `exec` left open in a
-    /// terminal for days mustn't keep the daemon up, nor a handoff waiting
-    /// (docs/architecture/daemon/role.md, *Holders and idle exit*).
     fn holds(&self) -> bool {
         !self.attach_only.load(Ordering::SeqCst)
     }
 }
 
-/// Everything written to one connection goes through here: the writer lock
-/// serializes responses (from the connection thread) with notifications
-/// (from its notifier thread), and `pending` holds the flagged
-/// notifications the notifier hasn't written yet.
 struct Outbox {
     writer: Mutex<Stream>,
-    /// Unlocked clone, to cut the connection while a write holds `writer`.
     ctl: Stream,
     pending: Mutex<Pending>,
     wake: Condvar,
 }
 
-/// A connection's subscriptions and flagged notifications. Flags, not a
-/// queue: notifications are coarse ("re-fetch"), so any number of changes
-/// before the notifier runs is one line per topic.
 #[derive(Default)]
 struct Pending {
     topics: BTreeSet<Topic>,
-    /// `inbox.changed` with this generation.
     inbox: Option<u64>,
-    /// `inbox.shown` with `(instance, line)`, the latest only.
     shown: Option<(String, String)>,
     instances: bool,
-    /// The roots this connection watches (`instances.watch`), each with its
-    /// `machines` flag (federated snapshots); only while subscribed to
-    /// `instances`.
     watched: BTreeMap<PathBuf, bool>,
-    /// `instances.snapshot` per root, the latest only.
     snapshots: BTreeMap<PathBuf, Arc<Value>>,
-    /// `forwards.changed`.
     forwards: bool,
-    /// `forwards.status` with this line, the latest only.
     forwards_status: Option<String>,
-    /// `opens.done` params, oldest first, the last [`OPENS_KEPT`].
     opens: Vec<Value>,
-    /// `roots.changed`.
     roots: bool,
-    /// `access.changed`.
     access: bool,
-    /// `closing` with this reason; written last.
     closing: Option<&'static str>,
-    /// The connection holds a `links.inbound` announce (a `fleet-link
-    /// --peer`'s) of this neighbor: [`Shared::set_control_plane`] cycles it, as
-    /// [`Shared::end_inbound`] does for its name.
     inbound: Option<String>,
-    /// `links.cycle`, with why when it isn't this host's control plane changing: the
-    /// `fleet-link` hangs up.
     cycle: Option<Option<String>>,
-    /// A `Peer` connection's peer, and where its reach is read from: its
-    /// snapshots are cut to that reach, read per push
-    /// (`lent::filter_snapshot`), by the notifier.
     reach: Option<(Arc<lent::Peer>, lent::Files)>,
-    /// The connection ended: the notifier writes what's left and exits.
     closed: bool,
 }
 
 impl Pending {
-    /// The machine a federated push to this connection leaves out: a link
-    /// peer's own (its rows are never re-exported to it).
     fn except(&self) -> Option<String> {
         self.reach.as_ref().map(|(peer, _)| peer.name.clone())
     }
 
-    /// One more `opens.done`, the oldest dropped past [`OPENS_KEPT`].
     fn push_open(&mut self, params: Value) {
         if self.opens.len() == OPENS_KEPT {
             self.opens.remove(0);
@@ -1969,7 +1481,6 @@ impl Outbox {
         Self { writer: Mutex::new(writer), ctl, pending: Mutex::new(Pending::default()), wake: Condvar::new() }
     }
 
-    /// One JSON line, whole, under the writer lock.
     fn send(&self, msg: &impl serde::Serialize) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(msg)?;
         line.push(b'\n');
@@ -1978,8 +1489,6 @@ impl Outbox {
         writer.flush()
     }
 
-    /// Change `pending` under its lock; `f` says whether to wake the
-    /// notifier.
     fn post(&self, f: impl FnOnce(&mut Pending) -> bool) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if f(&mut pending) {
@@ -1988,9 +1497,6 @@ impl Outbox {
     }
 }
 
-/// A connection's notifier thread: write what's flagged, until the
-/// connection ends. A failed (or timed-out) write cuts the connection, which
-/// ends its reader too.
 fn notifier(out: &Outbox) {
     loop {
         let (mut notes, closed, reach) = {
@@ -2000,7 +1506,6 @@ fn notifier(out: &Outbox) {
             }
             (p.take(), p.closed, p.reach.clone())
         };
-        // A peer's snapshots are cut outside the lock: the reach reads files.
         if let Some((peer, files)) = reach
             && notes.iter().any(|n| n.method == "instances.snapshot")
         {
@@ -2021,8 +1526,6 @@ fn notifier(out: &Outbox) {
     }
 }
 
-/// The daemon-wide change watcher (see the module doc). Dropping it stops
-/// and joins the thread (within [`WATCH`]).
 struct Watcher {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -2049,12 +1552,6 @@ impl Drop for Watcher {
     }
 }
 
-/// `instances.changed` covers both the host's container poll (`instances`)
-/// and `state.toml` writes (phases, new/removed/renamed instances, done
-/// flags), stamped like the store each tick, so a build's phase reaches a
-/// subscriber within [`WATCH`]. Config files are stamped too
-/// ([`config_stamps`]): an edit wakes the poll, which re-reads them (holders,
-/// snapshots), since no container event announces one.
 fn watch(shared: &Shared, instances: Option<Arc<AtomicU64>>, stop: &AtomicBool) {
     let mut seen = ops::generation();
     let mut stamp = ops::stamp(&shared.inbox);
@@ -2076,8 +1573,6 @@ fn watch(shared: &Shared, instances: Option<Arc<AtomicU64>>, stop: &AtomicBool) 
         let n = instances_now();
         let state_now = crate::inbox::store::stamp_at(&shared.state);
         if n != instances_seen || state_now != state_stamp {
-            // A phase moved, an instance came or went: the watched roots'
-            // snapshots follow now, not on the poll's next tick.
             if state_now != state_stamp
                 && let Some(poll) = shared.bridges.get()
                 && !shared.watched_roots().is_empty()
@@ -2092,17 +1587,12 @@ fn watch(shared: &Shared, instances: Option<Arc<AtomicU64>>, stop: &AtomicBool) 
         }
         let configs_now = config_stamps(recorded.iter().chain(&shared.watched_roots()));
         if configs_now != configs {
-            // A root merely added (a new instance, a new watch) gets its pass
-            // from the state write or the watch itself; only a stamp that
-            // moved under a root already known is an edit.
             let edited = configs_now.iter().any(|(root, s)| configs.get(root).is_some_and(|old| old != s));
             if edited && let Some(poll) = shared.bridges.get() {
                 poll.refresh();
             }
             configs = configs_now;
         }
-        // Only an input that moved re-reads them, and only a listing that
-        // moved is told: a phase write mustn't have every link relist.
         let inputs_now = shared.roots_inputs();
         if inputs_now != roots_inputs {
             roots_inputs = inputs_now;
@@ -2116,14 +1606,10 @@ fn watch(shared: &Shared, instances: Option<Arc<AtomicU64>>, stop: &AtomicBool) 
     }
 }
 
-/// The config roots `state.toml` records (empty if it won't load: the next
-/// write retries).
 fn recorded_roots(state: &Path) -> BTreeSet<PathBuf> {
     crate::state::State::load_at(state).map(|s| super::host::config_roots(&s).into_iter().collect()).unwrap_or_default()
 }
 
-/// Each root's config candidates' stamps ([`crate::config::candidates`]):
-/// one `stat` per path, cheap enough for every [`WATCH`] tick.
 fn config_stamps<'a>(roots: impl Iterator<Item = &'a PathBuf>) -> ConfigStamps {
     roots
         .map(|root| {
@@ -2135,16 +1621,8 @@ fn config_stamps<'a>(roots: impl Iterator<Item = &'a PathBuf>) -> ConfigStamps {
 
 type ConfigStamps = BTreeMap<PathBuf, Vec<Option<(std::time::SystemTime, u64)>>>;
 
-/// [`Shared::roots_inputs`]: `state.toml`'s, `member.toml`'s and the
-/// signed copies' `installed.toml`'s stamps, and whether `~/.devsandboxes`
-/// is a directory.
 type RootsInputs = (Option<(std::time::SystemTime, u64)>, Option<Option<(std::time::SystemTime, u64)>>, Option<Option<(std::time::SystemTime, u64)>>, bool);
 
-/// The agent a peer's `AGENT` stream gets ([`Shared::serve_channel`]):
-/// `host_agent`'s, while `member`'s `[[agent]]` grants member `peer` the
-/// key it proved (`fleet::grants::granted`, against the membership log
-/// beside it, both read per stream); none otherwise: no key proven, or a
-/// member file, log or grant missing or not loading.
 fn agent_for(member: Option<&Path>, peer: &str, key: Option<&fleet::identity::PublicKey>, host_agent: &HostAgent) -> Option<PathBuf> {
     let (member, key) = (member?, key?);
     let grants = fleet::member::load(member).ok()??.agent;
@@ -2152,67 +1630,35 @@ fn agent_for(member: Option<&Path>, peer: &str, key: Option<&fleet::identity::Pu
     fleet::grants::granted(&grants, &stored, peer, key).then(|| host_agent()).flatten()
 }
 
-/// A connection that stops being JSON lines once its last answer is out:
-/// what its thread does with the stream then.
 struct Handoff {
     to: Takeover,
     stream: Stream,
 }
 
 enum Takeover {
-    /// A `link.attach {channel}`: one of a link peer's channel streams,
-    /// for [`Shared::serve_channel`].
     Channel(lent::Channel, Arc<lent::Peer>),
-    /// An `endpoint.open`: spliced to this endpoint stream, its caller line
-    /// already written (`endpoint_open::splice`).
     Endpoint(crate::devsbd::mux::Conn),
 }
 
-/// What a connection may call.
 enum Table {
-    /// A local client: the whole API.
     Full,
-    /// A remote caller (a machine over its link, or a `fleet-link`
-    /// connection after its `link.attach`): the trust table (`fleet::lent`).
     Peer(Arc<lent::Peer>),
 }
 
-/// A connection's own state, on its thread.
 struct ConnState {
     id: u64,
     table: Table,
-    /// The peer runs as this daemon's uid (`endpoint::peer_is_own_user`):
-    /// what a forced hello needs, besides the `Full` table.
     own_user: bool,
-    /// The hello's `client` (`tui`, `cli`, `api:<name>`), for the log.
     client: String,
-    /// What the store records as the client of this connection's user ops
-    /// (`api::audit_client` of `client`).
     audit: String,
     out: Arc<Outbox>,
     notifier: Option<JoinHandle<()>>,
-    /// The reader held bytes past the request line being handled: a
-    /// `link.attach {channel}` or an `endpoint.open` is then refused rather
-    /// than lose them.
     buffered: bool,
-    /// Set by a `link.attach {channel}` (not `api`) or an `endpoint.open`:
-    /// the loop ends once its answer is out and the stream is handed off.
     handoff: Option<Takeover>,
-    /// `links.inbound`'s announce: its neighbor is up while this
-    /// connection is (a repeat replaces it).
     inbound: Option<machines::inbound::Guard>,
-    /// `instances.attach`'s records, each held until the connection ends.
     attaches: Vec<super::attaches::Guard>,
-    /// Set (with [`ConnEntry`]'s copy) once an `instances.attach` is taken on
-    /// a connection that did nothing else but say hello; any other request
-    /// clears it for good ([`ConnState::busy`]).
     attach_only: Arc<AtomicBool>,
-    /// A request other than `hello` and `instances.attach` came: never
-    /// attach-only again.
     busy: bool,
-    /// What the links do once this request's answer is out
-    /// (`machines::leave::After`): a `fleet.*` call whose change ends the
-    /// link it came on.
     after: Option<machines::leave::After>,
 }
 
@@ -2225,9 +1671,6 @@ impl ConnState {
     }
 }
 
-/// One connection: a request per line, a response per request, until EOF,
-/// or until a `link.attach {channel}` or an `endpoint.open` is answered:
-/// then the stream, with nothing read past that line, is returned.
 fn serve_conn(
     id: u64,
     stream: Stream,
@@ -2268,13 +1711,11 @@ fn serve_conn(
         } else {
             match handle(&line, shared, &mut conn) {
                 Some(response) => response,
-                // A verb's client hung up (or the daemon drains): no answer.
                 None => break,
             }
         };
         let sent = conn.out.send(&response);
         if let Some(after) = conn.after.take() {
-            // The answer goes back over the link this ends: let it leave.
             std::thread::sleep(AFTER_ANSWER);
             if let Some(ctx) = shared.machines.as_ref() {
                 machines::leave::apply(after, ctx);
@@ -2308,12 +1749,9 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
         conn.busy = true;
         conn.attach_only.store(false, Ordering::SeqCst);
     }
-    // By who the peer is, not by the trust table.
     if req.method.starts_with("fleet.") {
         return Some(fleet_call(req, shared, conn));
     }
-    // A remote caller: the trust table, its params confined, before anything
-    // else looks at the request.
     let reach = match &conn.table {
         Table::Peer(peer) => {
             let (reach, warning) = lent::Reach::load(&shared.reach_files(), peer.fleet_root.as_deref());
@@ -2338,19 +1776,13 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
         "hello" => return Some(hello(req.id, req.params, shared, conn)),
         method if verbs::is_verb(method) => return verb(req.id, method, req.params, shared, conn),
         "helper.call" => return helper_call(req.id, req.params, shared, conn),
-        // Only reached on `Full`: the trust table refuses `link.*`.
         "link.attach" => return Some(link_attach(req.id, &req.params, shared, conn)),
         "links.inbound" => return Some(links_inbound(req.id, req.params, shared, conn)),
-        // Before `machine` routing: its `machine` is where this host attaches.
         "instances.attach" => return Some(instances_attach(req.id, req.params, shared, conn)),
-        // Takes `machine` itself (refused for now).
         "endpoint.open" => return endpoint_open(req.id, req.params, shared, conn),
-        // A peer's only: never routed by a `machine` (it refuses one).
         "open.deliver" => return Some(open_deliver(req.id, req.params, shared, conn)),
         _ => {}
     }
-    // On a machine: the remote's answer as is
-    // (docs/architecture/daemon/machines.md, *Forwarded requests*).
     match fwd::machine_of(&req.params) {
         Err(e) => return Some(Response::err(req.id, e.code, e.message)),
         Ok(Some(machine)) if req.method == "instances.done" => {
@@ -2359,21 +1791,18 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
         Ok(Some(machine)) if fwd::is_quick(&req.method) => {
             return Some(forward(req.id, &req.method, req.params, &machine, shared));
         }
-        // Served here, `machine` kept.
         Ok(Some(_)) if fwd::is_here(&req.method) => {}
         Ok(Some(_)) => {
             return Some(Response::err(req.id, "invalid", format!("`{}` can't take a machine yet", req.method)));
         }
         Ok(None) => {}
     }
-    // A peer's `roots.list` listing gets its fleet root.
     let lists_roots = req.method == "roots.list";
     let answer = match req.method.as_str() {
         "subscribe" => subscribe(req.params, conn, true),
         "unsubscribe" => subscribe(req.params, conn, false),
         "instances.watch" => watch_root(req.params, shared, conn),
         "instances.unwatch" => unwatch_root(req.params, conn),
-        // This host and every machine.
         "instances.resolve" if fwd::federated(&req.params) => {
             let local = local_call(&req.method, req.params.clone(), shared, conn);
             fwd::resolve_everywhere(&req.params, local, shared.links())
@@ -2388,7 +1817,6 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
             Ok(json!({ "ok": true }))
         }
         "capacity.get" => serde_json::to_value(shared.capacity()).map_err(|e| api::ApiError::internal(e.into())),
-        // About the caller's own fleet root here, so only a peer has one.
         "code.haves" => match &conn.table {
             Table::Peer(peer) => match peer.fleet_root.as_deref() {
                 Some(root) => fleet::code::haves_call(root, &req.params),
@@ -2396,15 +1824,10 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
             },
             Table::Full => Err(api::ApiError::denied("`code.haves` answers a link peer about its fleet root here: a local client has none")),
         },
-        // A signed copy's folders here, for the authority's run (`lent`
-        // confined `root` for a peer); a local client may ask too.
         "mesh.folders" => match shared.data_dir() {
             Some(data) => fleet::code::folders::folders_call(data, &req.params),
             None => Err(api::ApiError::failed("this daemon has no member.toml (no data dir)")),
         },
-        // A peer fetching back an instance it placed (`lent` admitted it:
-        // under its fleet root, or any under `full`); the bundle goes
-        // under its fleet root.
         "instances.fetch" => match &conn.table {
             Table::Peer(peer) => match peer.fleet_root.as_deref() {
                 Some(root) => crate::state::State::load_at(&shared.state)
@@ -2416,9 +1839,7 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
                 "`instances.fetch` answers a link peer, under its fleet root here: a local client fetches back with `placements.fetch`",
             )),
         },
-        // Local only (`lent` refuses `placements.*` to every peer).
         "placements.fetch" => placements_fetch(&req.params, shared),
-        // Local only: no link's table admits `member.*` (`fleet::lent`).
         method if method.starts_with("member.") => match &shared.member {
             Some(path) => {
                 let trust = |p: &Path| fleet::member::load(p).ok().map(Option::unwrap_or_default).map(|m| m.trust);
@@ -2427,8 +1848,6 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
                 let exposure = |name: &str, trust: fleet::member::Trust| shared.exposed_workers(Some((name, trust))).remove(name);
                 let answer = fleet::member::call(method, req.params, path, &shared.hostname, &exposure, pin_skipped.as_deref())
                 .unwrap_or_else(|| Err(api::ApiError::unknown_method(method)));
-                // A changed trust is in this host's link report at once,
-                // so the other members' exposure of it follows.
                 if answer.is_ok() && trust(path) != before {
                     shared.graph.republish();
                 }
@@ -2436,7 +1855,6 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
             }
             None => Err(api::ApiError::failed("this daemon has no member.toml (no data dir)")),
         },
-        // Local only (`lent::admit` refuses `graph.*`): the reports held here.
         "graph.get" => {
             let stored = match shared.member.as_deref() {
                 Some(path) => fleet::membership_api::load(path),
@@ -2444,23 +1862,17 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
             };
             stored.and_then(|s| serde_json::to_value(shared.graph.reports(s.as_ref())).map_err(|e| api::ApiError::internal(e.into())))
         }
-        // Local only too: the proposals queued here, approved over the links.
         "membership.pending" | "membership.approve" | "membership.deny" | "membership.rotate" | "membership.controlPlane" | "membership.propose"
             if shared.machines.is_some() =>
         {
             let ctx = shared.machines.as_ref().expect("checked");
             machines::changes::call(&req.method, req.params, ctx).expect("a membership.pending|approve|deny|rotate|control plane|propose method")
         }
-        // Local only too; an adopt wrote `control_plane` from the log and may have
-        // promoted this host's next key: both followed here.
         method if method.starts_with("membership.") => match &shared.member {
             Some(path) => {
                 let signing = (method == "membership.sign").then(|| req.params.get("name").and_then(Value::as_str).map(str::to_string));
                 match fleet::membership_api::call(method, req.params, path, &shared.hostname) {
                     Some((answer, follow)) => {
-                        // An introduction signed here (the sign's lock
-                        // released by now) goes out to the links, so the
-                        // authority holds it before it approves the add.
                         if let (Ok(_), Some(Some(name)), Some(ctx)) = (&answer, &signing, &shared.machines) {
                             machines::changes::push_introduction(ctx, name);
                         }
@@ -2500,14 +1912,8 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
     })
 }
 
-/// How long a [`ConnState::after`] waits once its answer is written.
 const AFTER_ANSWER: Duration = Duration::from_millis(300);
 
-/// `fleet.*` (docs/reference/api.md, *fleet*): admitted by the key the peer
-/// proved (`lent::admit_fleet` against this host's membership log, read
-/// per call), never from a local client, then run by
-/// `machines::leave::fleet_call` (`fleet.place` by [`fleet_place`]); what
-/// it ends of the links waits for the answer ([`ConnState::after`]).
 fn fleet_call(req: Request, shared: &Shared, conn: &mut ConnState) -> Response {
     let peer = match &conn.table {
         Table::Peer(peer) => Some(Arc::clone(peer)),
@@ -2539,7 +1945,6 @@ fn fleet_call(req: Request, shared: &Shared, conn: &mut ConnState) -> Response {
     };
     log(&format!("{}: {} from {from}", conn.label(), req.method));
     if matches!(req.method.as_str(), "fleet.report" | "fleet.graph") {
-        // Admitted: this host has a log and a name.
         let (Some(stored), Some(me)) = (stored.as_ref(), own.as_deref()) else {
             return Response::err(req.id, "failed", "this host is in no fleet's membership log");
         };
@@ -2567,12 +1972,6 @@ fn fleet_call(req: Request, shared: &Shared, conn: &mut ConnState) -> Response {
     }
 }
 
-/// `fleet.place` on the control plane, from member `from` (fleet plan decision 31):
-/// where its run goes, by `placed::for_member` over this host (its
-/// capacity now, its watched roots), the member's own report, and the
-/// machines this host reaches (a link up, or a route) that the member
-/// reaches too, each asked a fresh `capacity.get` as the control plane's own
-/// placement does.
 fn fleet_place(params: Value, from: &str, shared: &Shared) -> Result<Value, api::ApiError> {
     use fleet::placed;
     let ask: placed::PlaceParams = api::parse(params)?;
@@ -2594,26 +1993,15 @@ fn fleet_place(params: Value, from: &str, shared: &Shared) -> Result<Value, api:
 #[derive(serde::Deserialize)]
 struct InboundParams {
     peer: String,
-    /// Its link `Hello` (`fleet::update::hello_of`).
     version: String,
     #[serde(default)]
     control_plane: bool,
-    /// Why this host is behind the fleet's pinned build, as the
-    /// `fleet-link`'s decision on this link says.
     #[serde(default)]
     behind_here: Option<String>,
-    /// Why `peer` is (`fleet::update::peer_behind`).
     #[serde(default)]
     behind: Option<String>,
 }
 
-/// `links.inbound {peer, version, control_plane, behind_here?, behind?}`: a `fleet-link --peer <peer>` of
-/// this user says the link `peer` dialed to this host is up, for as long as
-/// this connection is (docs/reference/api.md, `links.inbound`). Refused for
-/// a name `machines.toml` has (an inbound neighbor and a registry entry
-/// never share a name). Once announced, the signed configs are followed
-/// from it ([`follow_configs`]); its roots are its link's listing, as any
-/// machine's (`machines::service`).
 fn links_inbound(id: Option<u64>, params: Value, shared: &Shared, conn: &mut ConnState) -> Response {
     if !matches!(conn.table, Table::Full) || !conn.own_user {
         return Response::err(id, "denied", "`links.inbound` is for this user's own `fleet-link`");
@@ -2644,7 +2032,6 @@ fn links_inbound(id: Option<u64>, params: Value, shared: &Shared, conn: &mut Con
         }
         Err(e) => return Response::err(id, "internal", format!("{e:#}")),
     }
-    // `links.cycle` comes on this connection, unsubscribed.
     if let Err(e) = start_notifier(conn) {
         return Response::err(id, "internal", format!("cannot start this connection's notifier: {e}"));
     }
@@ -2666,20 +2053,10 @@ fn links_inbound(id: Option<u64>, params: Value, shared: &Shared, conn: &mut Con
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AttachParams {
-    /// An exact instance name or id: on this host, or on `machine`.
     instance: String,
     machine: Option<String>,
 }
 
-/// `instances.attach {instance, machine?}`: this user's client attaches to
-/// `instance` (a local `exec`, a dashboard tab, `devsandbox vscode`) for as
-/// long as this connection is (docs/reference/api.md, `instances.attach`).
-/// Without `machine`, `instance` (exact name or id in `state.toml`) is this
-/// host's: its latest attach is now from here. With `machine`, it's that
-/// machine's, by the name this host gave it: recorded as this host's own
-/// attach there. Local own-user connections only; never forwarded. A
-/// connection that did nothing else is attach-only from then on: no holder,
-/// not waited on by a drain ([`ConnEntry::holds`]).
 fn instances_attach(id: Option<u64>, params: Value, shared: &Shared, conn: &mut ConnState) -> Response {
     if !matches!(conn.table, Table::Full) || !conn.own_user {
         return Response::err(id, "denied", "`instances.attach` is for this user's own local clients");
@@ -2712,12 +2089,6 @@ fn instances_attach(id: Option<u64>, params: Value, shared: &Shared, conn: &mut 
     Response::ok(id, json!({ "ok": true }))
 }
 
-/// `open.deliver {instance, root, url, profile}` from a fleet peer
-/// (docs/architecture/daemon/fleet.md, *Opening URLs*): `opens::receive`'s
-/// checks against this host's [`Shared::open_limit`] and its own outgoing
-/// attaches, then the job handed to [`Shared::open_here`] (which doesn't
-/// wait for the browser): `{ok: true}` means taken. A local client is
-/// refused. Every refusal is logged.
 fn open_deliver(id: Option<u64>, params: Value, shared: &Shared, conn: &mut ConnState) -> Response {
     let Table::Peer(peer) = &conn.table else {
         return Response::err(id, "denied", "`open.deliver` comes over a fleet link");
@@ -2743,21 +2114,6 @@ fn open_deliver(id: Option<u64>, params: Value, shared: &Shared, conn: &mut Conn
     Response::ok(id, json!({ "ok": true }))
 }
 
-/// `link.attach {peer, channel, key, introduced_by?}`: a connection of this
-/// user (a `fleet-link --peer`'s, `commands::fleet_link::attach_stream`)
-/// says the rest of it is one `channel` stream of link peer `peer`'s, which
-/// proved `key` on the link (docs/reference/api.md, `link.attach`).
-/// One-way: nothing turns it back to `Full`, and a second attach is refused
-/// by the table itself.
-///
-/// The peer is `{peer, fleet_root: <data>/fleet/<peer>/ (created), env:
-/// the daemon's, agent: its agent-link-<peer>.sock, key, introduced_by}`. `api` goes on served
-/// with the trust table (`Table::Peer`), its pushed snapshots filtered too;
-/// any other channel ends the line protocol once the answer is out, the
-/// stream handed to [`Shared::serve_channel`] (`ConnState::handoff`). The
-/// client sends nothing past the attach line before it has read the
-/// answer: bytes already buffered past it, or a subscribed connection (its
-/// notifier could still write), refuse the attach with `invalid`.
 fn link_attach(id: Option<u64>, params: &Value, shared: &Shared, conn: &mut ConnState) -> Response {
     if !matches!(conn.table, Table::Full) || !conn.own_user {
         return Response::err(id, "denied", "`link.attach` is for this user's own relay connections");
@@ -2801,22 +2157,12 @@ fn link_attach(id: Option<u64>, params: &Value, shared: &Shared, conn: &mut Conn
         }
         channel => conn.handoff = Some(Takeover::Channel(channel, peer)),
     }
-    // `AGENT` streams are mostly probes, one every `agent::PROBE`.
     if channel != lent::Channel::Agent {
         log(&format!("{}: {} stream from {name}, trust {trust_name}", conn.label(), channel.as_str()));
     }
     Response::ok(id, json!({ "ok": true, "trust": trust }))
 }
 
-/// `endpoint.open {instance, name, start}`: this user's local client asks
-/// for one of an instance's endpoints (docs/reference/api.md,
-/// `endpoint.open`), the request held while a stopped instance is woken
-/// ([`OpenWake`]). Once its `ok` is out the connection is that endpoint's
-/// stream (`ConnState::handoff`), whose first line, written here before
-/// any of the client's bytes, names the caller. As for `link.attach
-/// {channel}`, bytes buffered past the request or a subscribed connection
-/// refuse it. One `serve.log` line per open and per refusal. `None`: the
-/// client left during the wake; nothing is answered.
 fn endpoint_open(id: Option<u64>, params: Value, shared: &Shared, conn: &mut ConnState) -> Option<Response> {
     let caller = crate::endpoints::Caller::User;
     let what = endpoint_open::describe(&params);
@@ -2868,9 +2214,6 @@ fn open_endpoint(
     Ok(Some(endpoint))
 }
 
-/// [`endpoint_open::Wake`] for real: the `start` verb's subprocess as any
-/// client's (`verbs::serve`, the daemon's env as a fleet peer's verbs
-/// get, since an endpoint client sends none), the host poll's bridges.
 struct OpenWake<'a> {
     id: Option<u64>,
     target: &'a endpoint_open::Target,
@@ -2878,7 +2221,6 @@ struct OpenWake<'a> {
     shared: &'a Shared,
     conn: &'a ConnState,
     what: &'a str,
-    /// The client hung up during the start, which ran on regardless.
     left: Cell<bool>,
 }
 
@@ -2891,8 +2233,6 @@ impl endpoint_open::Wake for OpenWake<'_> {
 
     fn ensure_started(&mut self) -> Result<endpoint_open::Woke, String> {
         use endpoint_open::Woke;
-        // Two opens racing on one stopped instance start it once: the
-        // second sees it running.
         let gate = Arc::clone(self.shared.waking.lock().unwrap_or_else(|e| e.into_inner()).entry(self.target.instance.clone()).or_default());
         let _held = gate.lock().unwrap_or_else(|e| e.into_inner());
         let running = crate::runtime::backend().is_running(&self.target.container).map_err(|e| format!("{e:#}"))?;
@@ -2904,9 +2244,6 @@ impl endpoint_open::Wake for OpenWake<'_> {
         };
         let Some(runner) = self.shared.runner.get() else { return Err("this daemon runs no verbs".into()) };
         let params = json!({ "root": root, "env": self.shared.peer_env, "instance": self.target.instance });
-        // As `verb` does for a local `start`, so a refused signed copy gets
-        // repaired. No `sign_config`: its notes would go to this connection,
-        // which becomes the endpoint's stream.
         check_mesh_copy(&params, self.shared, None)?;
         let req = verbs::parse("start", params).map_err(|e| e.message)?;
         let label = self.conn.label();
@@ -2922,10 +2259,8 @@ impl endpoint_open::Wake for OpenWake<'_> {
 
     fn wait_bridge(&mut self, left: Duration) -> Result<(), String> {
         use api::Bridging;
-        // No host poll (tests): the next open decides.
         let Some(bridges) = self.shared.bridges.get() else { return Ok(()) };
         let ticket = bridges.reconcile_now(self.target.container.clone());
-        // Capped so a hang-up is noticed between waits.
         let r = bridges.wait_ready(&self.target.container, ticket, left.min(api::MAX_ENSURE_WAIT));
         if r.ready { Ok(()) } else { Err(r.error.unwrap_or_else(|| "not ready".into())) }
     }
@@ -2935,12 +2270,6 @@ impl endpoint_open::Wake for OpenWake<'_> {
     }
 }
 
-/// The client's connection as the woken `start` sees it: its output kept
-/// off the connection (bytes before the answer would corrupt the
-/// endpoint's stream for a client that only reads the answer), and a
-/// hang-up never cancelling it (the instance is woken anyway, only the
-/// open is dropped), noted in `left`. A drain still reads as a hang-up,
-/// so the verb is handed to its reaper and the connection freed.
 struct WakePeer<'a> {
     conn: ConnPeer<'a>,
     left: &'a Cell<bool>,
@@ -2953,7 +2282,6 @@ impl verbs::Peer for WakePeer<'_> {
 
     fn hung_up(&self, tick: Duration) -> bool {
         if self.left.get() {
-            // The peer's EOF would answer at once: a spin.
             std::thread::sleep(tick);
             return self.draining();
         }
@@ -2971,21 +2299,14 @@ impl verbs::Peer for WakePeer<'_> {
     }
 }
 
-/// An `api.rs` method, answered by this host.
 fn local_call(method: &str, params: Value, shared: &Shared, conn: &ConnState) -> Result<Value, api::ApiError> {
     let bridges = shared.bridges.get().map(|w| w as &dyn api::Bridging);
     let forwards = shared.forwards.get().map(|h| h as &dyn api::Forwarding);
-    // No runtime here: the signed copies aren't listed as roots (nothing
-    // could run them; the copies stay, for relaying).
     let data = shared.data_dir().filter(|_| (shared.installed)());
     let host = Some(api::HostPaths { state: &shared.state, home: shared.home.as_deref(), data, member: shared.member.as_deref() });
     api::call(method, params, &api::Ctx { inbox: &shared.inbox, client: &conn.audit, bridges, forwards, access: Some(&shared.asks), host })
 }
 
-/// A quick call with `machine`: the rest of its params to that machine's
-/// daemon over its link (docs/architecture/daemon/machines.md, *Forwarded
-/// requests*), answered with the remote's result or error, code and data
-/// kept, under this request's id.
 fn forward(id: Option<u64>, method: &str, params: Value, machine: &str, shared: &Shared) -> Response {
     let answer = match shared.links() {
         Some(links) => links.forward(machine, method, fwd::strip(params)),
@@ -2997,9 +2318,6 @@ fn forward(id: Option<u64>, method: &str, params: Value, machine: &str, shared: 
     }
 }
 
-/// A verb request (`serve::verbs`): held on this connection until the verb
-/// ends (or a `detach` answer), streaming its output. `None`: the client
-/// hung up, or the daemon drains; nothing is answered.
 fn verb(id: Option<u64>, method: &str, params: Value, shared: &Shared, conn: &ConnState) -> Option<Response> {
     let signs = matches!(method, "run" | "rebuild" | "start") && matches!(conn.table, Table::Full);
     match fwd::machine_of(&params) {
@@ -3056,11 +2374,6 @@ fn verb(id: Option<u64>, method: &str, params: Value, shared: &Shared, conn: &Co
     }
 }
 
-/// A `run`/`rebuild`/`start` typed on the fleet's authority: config root
-/// `root`'s version signed first when the root changed
-/// (`changes::sign_config`), logged, and said in request `id`'s output
-/// before the verb's own ([`config_notes`]). Best effort: the verb runs
-/// whatever this does.
 fn sign_config(id: Option<u64>, root: &Path, shared: &Shared, conn: &ConnState) {
     let Some(ctx) = shared.machines.as_ref() else { return };
     if let Some(signed) = machines::changes::sign_config(ctx, root) {
@@ -3068,8 +2381,6 @@ fn sign_config(id: Option<u64>, root: &Path, shared: &Shared, conn: &ConnState) 
     }
 }
 
-/// `signed` logged (`ConfigSigned::log_lines`) and said in request `id`'s
-/// output ([`config_notes`], `told` keyed by `key`).
 fn say_signed(id: Option<u64>, signed: &machines::changes::ConfigSigned, key: &str, shared: &Shared, conn: &ConnState) {
     for line in signed.log_lines() {
         log(&format!("{}: {line}", conn.label()));
@@ -3081,10 +2392,6 @@ fn say_signed(id: Option<u64>, signed: &machines::changes::ConfigSigned, key: &s
     }
 }
 
-/// What [`say_signed`] says in the verb's output (pure): `signed`'s
-/// notes, except a `NotAuthority` whose `key` is already in `told`, so a
-/// non-authority says it once per root per daemon. `key`: a local root's
-/// path, a machine's root's name (no `/`, so the two never meet).
 fn config_notes(signed: &machines::changes::ConfigSigned, key: &str, told: &mut BTreeSet<String>) -> Vec<String> {
     if matches!(signed, machines::changes::ConfigSigned::NotAuthority { .. }) && !told.insert(key.to_string()) {
         return Vec::new();
@@ -3092,18 +2399,6 @@ fn config_notes(signed: &machines::changes::ConfigSigned, key: &str, told: &mut 
     signed.notes()
 }
 
-/// A `run`/`rebuild`/`start`/`services.rebuild` whose `root` is a signed config's copy here
-/// (under `mesh/tree/` in the data dir), from any client: admitted only
-/// while `fleet::mesh::check_root_in` admits it, else why not (answered
-/// `denied`) before a placement or the runner. The verb's subprocess
-/// checks again at its command's entry (`fleet::mesh::check_root`), the
-/// same function, so the two agree. `stop`/`rm` never come here: they
-/// build nothing, and keep working on a changed copy. A refused copy is
-/// repaired off the request thread ([`repair_config`]), so the next try
-/// can pass. From a linked or routed `peer` (`Table::Peer`), also a root
-/// named like a signed config but not its copy, outside the peer's fleet
-/// root (`fleet::mesh::check_peer_root_in`); a local client's own roots
-/// stay unchecked (docs/architecture/decisions.md#config-is-the-security-boundary).
 fn check_mesh_copy(params: &Value, shared: &Shared, peer: Option<&lent::Peer>) -> Result<(), String> {
     let (Some(member), Some(data)) = (shared.member.as_deref(), shared.data_dir()) else { return Ok(()) };
     let Some(root) = params["root"].as_str().map(Path::new).filter(|r| r.is_absolute()) else { return Ok(()) };
@@ -3119,8 +2414,6 @@ fn check_mesh_copy(params: &Value, shared: &Shared, peer: Option<&lent::Peer>) -
     })
 }
 
-/// A [`fleet::code::Transfer`] with no peer behind it: what
-/// [`repair_config`] installs through, from stored bundles only.
 struct NoPeer;
 
 impl fleet::code::Transfer for NoPeer {
@@ -3132,12 +2425,6 @@ impl fleet::code::Transfer for NoPeer {
     }
 }
 
-/// The copy of config root `name` refused for a build: followed
-/// (`fleet::mesh::follow`, the log's head for `name` only) on a
-/// `serve-mesh` thread from its stored bundle, with no peer: a copy at the
-/// head but changed here is reinstalled from the bundle stored when it was
-/// installed; a head not installed yet is left to the next link-up or
-/// sync. Logged as [`follow_configs_now`] logs.
 fn repair_config(member: &Path, name: &str) {
     let (member, name) = (member.to_path_buf(), name.to_string());
     let spawned = std::thread::Builder::new().name("serve-mesh".into()).spawn(move || {
@@ -3154,16 +2441,11 @@ fn repair_config(member: &Path, name: &str) {
     }
 }
 
-/// The `config` heads of the log in `member` (`member.toml`), none without
-/// a log.
 fn config_heads(member: &Path) -> Result<BTreeMap<String, (u64, [u8; 32])>> {
     let stored = fleet::membership_api::load(member).map_err(|e| anyhow::anyhow!("{}", e.message))?;
     Ok(stored.and_then(|s| s.log.membership().map(|m| m.config.clone())).unwrap_or_default())
 }
 
-/// This host's link to `peer` is up (where the handshake's newer log is
-/// taken, and the next try after a failed pull): [`follow_configs_now`] on
-/// a thread of its own.
 fn follow_configs(member: Option<&Path>, socket_dir: &Path, peer: &str) {
     let (member, dir, from) = (member.map(Path::to_path_buf), socket_dir.to_path_buf(), peer.to_string());
     let spawned = std::thread::Builder::new().name("serve-mesh".into()).spawn(move || {
@@ -3174,24 +2456,12 @@ fn follow_configs(member: Option<&Path>, socket_dir: &Path, peer: &str) {
     }
 }
 
-/// Each config root whose signed head this host's copy isn't at installed,
-/// from its stored bundle or one pulled from `peer` over the link
-/// (`fleet::mesh::follow`), logged; returns once each is installed or
-/// failed. On the request thread of a `fleet.sync` that left a head not
-/// installed here (`Ctx::log_from`), so its answer says whether this host
-/// has them; at link-up through [`follow_configs`]. `Err` names each due
-/// config not installed and why (`; `-joined), or why none was followed.
-/// The next sync or link-up tries again. Nothing without a `member.toml`
-/// (no data dir, no log).
 fn follow_configs_now(member: Option<&Path>, socket_dir: &Path, peer: &str) -> Result<(), String> {
     let Some((member, data)) = member.and_then(|m| Some((m, m.parent()?))) else { return Ok(()) };
     let t = fleet::code::LinkTransfer::for_worker(socket_dir, peer);
     follow_logged(data, || config_heads(member), &t, peer)
 }
 
-/// `fleet::mesh::follow` under data dir `data` through `t` (`peer` its
-/// name in the log lines), each outcome logged; `Err` as
-/// [`follow_configs_now`]'s.
 fn follow_logged(
     data: &Path,
     heads: impl FnOnce() -> Result<BTreeMap<String, (u64, [u8; 32])>>,
@@ -3227,14 +2497,6 @@ fn follow_logged(
     }
 }
 
-/// [`sign_config`] for a verb aimed at a machine: its `root` is that
-/// machine's path, so what signs is the local root bound to the same name
-/// (`changes::bound_root`, the root's last component); unbound, nothing.
-/// On a member that isn't the authority, bound or not, the verb is told
-/// so (`NotAuthority`, once per root name): a host only the authority
-/// binds names on is where a wrong setup order shows. Not for a name the
-/// log signs (`changes::authority_elsewhere`): that's the machine's copy
-/// of a signed config.
 fn sign_remote_config(id: Option<u64>, params: &Value, shared: &Shared, conn: &ConnState) {
     use machines::changes::{self, ConfigSigned};
     let Some(ctx) = shared.machines.as_ref() else { return };
@@ -3248,20 +2510,10 @@ fn sign_remote_config(id: Option<u64>, params: &Value, shared: &Shared, conn: &C
     }
 }
 
-/// Whether a verb aimed at a machine brings a signed copy's folders first
-/// ([`bring_folders`]): a `run` (a `start`/`rebuild` has its instance, and
-/// its folders, there already) from a local client.
 fn brings_folders(method: &str, table: &Table) -> bool {
     method == "run" && matches!(table, Table::Full)
 }
 
-/// A `run` aimed at `machine`, on the fleet's authority, whose remote
-/// `root`'s name is bound here (`changes::authority_root`): the sandbox's
-/// folders from this host's checkouts first (`fleet::code::folders::bring`,
-/// on this connection's thread, before the forward), each `note:` said in
-/// request `id`'s output and logged. Elsewhere nothing: a member that isn't
-/// the authority runs the copy as it is (its missing folders said there).
-/// `Some`: the run's failure answer, naming the folder and the machine.
 fn bring_folders(id: Option<u64>, params: &Value, machine: &str, shared: &Shared, conn: &ConnState) -> Option<Response> {
     use fleet::code::folders::{self, Brought};
     let ctx = shared.machines.as_ref()?;
@@ -3290,9 +2542,6 @@ fn bring_folders(id: Option<u64>, params: &Value, machine: &str, shared: &Shared
     }
 }
 
-/// `helper.call` (`serve::helper`): held on this connection like a verb,
-/// the call's records relayed until its last one, which is the answer.
-/// `None`: the client hung up (the call is cancelled); nothing is answered.
 fn helper_call(id: Option<u64>, params: Value, shared: &Shared, conn: &ConnState) -> Option<Response> {
     match fwd::machine_of(&params) {
         Err(e) => return Some(Response::err(id, e.code, e.message)),
@@ -3324,9 +2573,6 @@ fn helper_call(id: Option<u64>, params: Value, shared: &Shared, conn: &ConnState
     }
 }
 
-/// A verb with `machine`: run there over a connection of its own
-/// (`machines::forward::verb`, which says how a hang-up and a drain end it),
-/// its notifications to `peer`.
 fn remote_verb(
     id: Option<u64>,
     method: &str,
@@ -3344,16 +2590,6 @@ fn remote_verb(
     fwd::verb(id, method, params, machine, &vctx, peer)
 }
 
-/// `rm` with `machine` (fleet plan decision 77; docs/architecture/daemon/fleet.md,
-/// *Fetch-back*): an instance this host placed there is fetched back first
-/// ([`fetch_placement`], its lines in the rm's output), and one that can't
-/// be refuses the `rm`, nothing forwarded; `force` skips it (a line says
-/// so). Every attempt fetches, the `ask` round's too (an `ask` that needs
-/// no question removes): a second one brings nothing new. The fetch runs
-/// on this connection's thread before the forward, so a hang-up meanwhile
-/// is seen once the forward starts. Once the forwarded `rm` is answered
-/// `ok`, the placement leaves `placements.json`. Any other instance's `rm`
-/// is [`remote_verb`]'s as is.
 fn remote_rm(id: Option<u64>, params: Value, machine: &str, shared: &Shared, conn: &ConnState) -> Option<Response> {
     use fleet::code::fetch::{self, Before};
     use fleet::placements;
@@ -3401,10 +2637,6 @@ fn remote_rm(id: Option<u64>, params: Value, machine: &str, shared: &Shared, con
     answer
 }
 
-/// `instances.done` with `machine` (fleet plan decision 77): a `done` of an
-/// instance this host placed there is fetched back first, best effort (a
-/// failure logged and the answer's `warning`, the flag set either way);
-/// then [`forward`]ed as any quick call.
 fn remote_done(id: Option<u64>, params: Value, machine: &str, shared: &Shared) -> Response {
     use fleet::code::fetch::{self, Before};
     let instance = params.get("instance").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -3421,19 +2653,12 @@ fn remote_done(id: Option<u64>, params: Value, machine: &str, shared: &Shared) -
     r
 }
 
-/// The `placements.json` entry of `machine/instance`, if this host placed
-/// it; why that isn't known (a file that doesn't load).
 fn placement_of(shared: &Shared, machine: &str, instance: &str) -> std::result::Result<Option<fleet::placements::Entry>, String> {
     use fleet::placements;
     let entries = placements::load(&placements::path_next_to(&shared.state)).map_err(|e| format!("{e:#}"))?;
     Ok(placements::find(&entries, Some(machine), instance).ok().cloned())
 }
 
-/// Fetch `entry`'s instance back over its worker's link or a route
-/// (`fleet::code::fetch::fetch_back`: `instances.fetch` there, the pull,
-/// the hidden refs here), logged either way: `placements.fetch`'s, and a
-/// placed instance's `rm` and `done` typed here ([`remote_rm`],
-/// [`remote_done`]).
 fn fetch_placement(shared: &Shared, entry: &fleet::placements::Entry) -> anyhow::Result<fleet::code::fetch::FetchedBack> {
     use fleet::code::{LinkTransfer, fetch};
     let t = LinkTransfer::for_worker(&shared.socket_dir, &entry.machine);
@@ -3445,22 +2670,6 @@ fn fetch_placement(shared: &Shared, entry: &fleet::placements::Entry) -> anyhow:
     got
 }
 
-/// `run --place` without `machine`, placed (docs/architecture/daemon/fleet.md,
-/// *Placement*; `fleet::placed`): `None` when it runs here (a note, if
-/// any, already in its output), as every run without `place` does
-/// ([`fleet::placed::asked`]: a typed run never asks the control plane), else the
-/// answer of the run forwarded to
-/// the worker it was placed on, in the worker's copy of the config root,
-/// or the failure to move the code there. On the control plane (`member.toml`'s
-/// `control_plane = "self"`, [`Shared::is_control_plane`]) this host places it, looking
-/// further than itself only when some machine's link is up or a routed
-/// one has a path (`placed::worth_placing`: any kind); on a member the control plane
-/// does (`fleet.place`, [`ask_control_plane`]), and the code moves over this host's
-/// own paths either way ([`move_code`]: a link, else a route); in no fleet
-/// it runs here. Moving the
-/// code (each folder's snapshot and bundle, the transfers) runs on this
-/// connection's thread before anything is forwarded; a hang-up meanwhile
-/// is seen once the forward starts.
 fn placed_run(id: Option<u64>, params: &Value, shared: &Shared, conn: &ConnState) -> Option<Option<Response>> {
     use fleet::member::ControlPlane;
     use fleet::placed::{self, Placed};
@@ -3478,7 +2687,6 @@ fn placed_run(id: Option<u64>, params: &Value, shared: &Shared, conn: &ConnState
     if control_plane.is_this() && !placed::worth_placing(&machines, &routed) {
         return None;
     }
-    // A bad `root` is the local parse's to refuse.
     let root = PathBuf::from(str_of("root")?);
     if !root.is_absolute() {
         return None;
@@ -3487,9 +2695,6 @@ fn placed_run(id: Option<u64>, params: &Value, shared: &Shared, conn: &ConnState
     let say = |line: &str| {
         let _ = verbs::Peer::notify(&peer, "output", verbs::output_params(id, "stderr", &format!("{line}\n")));
     };
-    // What ties the sandbox here is known before anything is asked; a
-    // config that doesn't load is the local run's to report (placed then
-    // as needing no GPU).
     let (ties, gpu) = fleet::code::ties_of(&root, sandbox).unwrap_or_default();
     if let Some(Placed::LocalWithNote(note)) = placed::tied(&ties) {
         log(&format!("{}: run: {note}", conn.label()));
@@ -3547,13 +2752,6 @@ fn placed_run(id: Option<u64>, params: &Value, shared: &Shared, conn: &ConnState
     }
 }
 
-/// Move the code of `sandbox` (config root `root`, `--branch` `branch`)
-/// into this host's fleet root on `worker`, over its link or a route
-/// (`route::connect`): the `prepare` of a placed run, the control plane's own or a
-/// member's placed by the control plane. Then, on a member placing on a worker that
-/// isn't its control plane, the control-plane mirror (fleet plan decision 75, `code::mirror`):
-/// the same refs into the control plane's cache, best effort, each failure a note
-/// in the run's output (`Prepared::notes`) and the log.
 fn move_code(
     shared: &Shared,
     worker: &str,
@@ -3563,7 +2761,6 @@ fn move_code(
 ) -> std::result::Result<fleet::code::Prepared, fleet::code::Unprepared> {
     use fleet::code::{self, LinkTransfer, Unprepared};
     use fleet::member::ControlPlane;
-    // The machine says where this host's fleet root is, over the same path.
     let worker_root = fleet_root_on(shared, worker).map_err(Unprepared::NotMovable)?;
     let t = LinkTransfer::for_worker(&shared.socket_dir, worker);
     let mut prepared = code::prepare(&t, &worker_root, root, sandbox, branch)?;
@@ -3580,11 +2777,6 @@ fn move_code(
     Ok(prepared)
 }
 
-/// A placed run's answer `r` naming its instance on worker `machine` (a
-/// successful or detached one, never a failure): the placement into
-/// `placements.json` (`fleet::placements`), so fetch-back knows the local
-/// checkout it came from. A write that fails is logged; the run is the
-/// worker's either way.
 fn record_placement(shared: &Shared, r: &Response, machine: &str, sandbox: &str, root: &Path, folder: &fleet::placed::MovedFolder) {
     use fleet::placements::{self, Entry};
     if r.error.is_some() {
@@ -3607,12 +2799,6 @@ fn record_placement(shared: &Shared, r: &Response, machine: &str, sandbox: &str,
     }
 }
 
-/// `placements.fetch {machine?, instance}` (a local client's; fleet plan
-/// decision 76): the `placements.json` entry it names (`not-found` when
-/// this host didn't place it; a bare `instance` when exactly one placement
-/// has that name), fetched back over the worker's link or a route
-/// (`fleet::code::fetch::fetch_back`: `instances.fetch` there, the pull,
-/// the hidden refs here); `failed` with why it didn't.
 fn placements_fetch(params: &Value, shared: &Shared) -> std::result::Result<Value, api::ApiError> {
     use fleet::code::fetch;
     use fleet::placements;
@@ -3628,11 +2814,6 @@ fn placements_fetch(params: &Value, shared: &Shared) -> std::result::Result<Valu
     serde_json::to_value(got).map_err(|e| api::ApiError::internal(e.into()))
 }
 
-/// The control plane `control_plane`'s `fleet.place` answer to `ask`, over a fresh `API`
-/// stream of any path to it (`Handle::open_member`: its link while up,
-/// else a route; the dial and hello bounded by `placed::CAPACITY_WAIT`,
-/// the answer by `placed::PLACE_WAIT`); why none, for the note of a run
-/// that then stays here.
 fn ask_control_plane(
     shared: &Shared,
     control_plane: &str,
@@ -3652,10 +2833,6 @@ fn ask_control_plane(
     serde_json::from_value(r.result.unwrap_or(Value::Null)).map_err(|e| Unplaced::Refused(format!("bad fleet.place answer: {e}")))
 }
 
-/// This host's fleet root on machine `worker`, as its `roots.list` answer
-/// over a fresh `API` stream of any path to it (`Handle::open_member`)
-/// flags it (`fleet::placed::fleet_root`); why not, for the note of a run
-/// that then stays here.
 fn fleet_root_on(shared: &Shared, worker: &str) -> std::result::Result<PathBuf, String> {
     use fleet::placed::CAPACITY_WAIT;
     let links = shared.links().ok_or("this daemon has no machines")?;
@@ -3672,11 +2849,6 @@ fn fleet_root_on(shared: &Shared, worker: &str) -> std::result::Result<PathBuf, 
     fleet::placed::fleet_root(&rows).ok_or_else(|| unknown("none listed".into()))
 }
 
-/// Each of `workers`' `capacity.get`, asked in parallel over any path to
-/// it (`Handle::open_member`: a fresh `API` stream of its link, else a
-/// route; hello, then the call), each bounded by `placed::CAPACITY_WAIT`
-/// for its dial-and-hello and again for its answer. A worker that doesn't
-/// answer in time, or fails, is left out: its saved report stands.
 fn fresh_capacities(shared: &Shared, workers: &[String]) -> BTreeMap<String, super::capacity::Capacity> {
     use fleet::placed::CAPACITY_WAIT;
     let Some(links) = shared.links() else { return BTreeMap::new() };
@@ -3698,7 +2870,6 @@ fn fresh_capacities(shared: &Shared, workers: &[String]) -> BTreeMap<String, sup
     })
 }
 
-/// A verb's view of its connection.
 struct ConnPeer<'a> {
     out: &'a Outbox,
     shared: &'a Shared,
@@ -3718,21 +2889,15 @@ impl verbs::Peer for ConnPeer<'_> {
     }
 }
 
-/// Wait up to `tick` for `stream`'s peer to hang up, without reading:
-/// readable and a peeked 0 bytes is EOF. Pending data (a request pipelined
-/// behind the verb) is left for the reader, and waited out by sleeping
-/// rather than polling again, which would return at once and spin.
 pub(crate) fn hung_up(stream: &Stream, tick: Duration) -> bool {
     use std::os::fd::AsRawFd;
     let fd = stream.as_raw_fd();
     let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     let ms = libc::c_int::try_from(tick.as_millis()).unwrap_or(libc::c_int::MAX);
-    // SAFETY: one valid pollfd, alive for the call.
     if unsafe { libc::poll(&mut pfd, 1, ms) } <= 0 {
         return false;
     }
     let mut byte = 0u8;
-    // SAFETY: a one-byte buffer we own; MSG_PEEK leaves the data queued.
     let n = unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
     match n {
         0 => true,
@@ -3747,7 +2912,6 @@ pub(crate) fn hung_up(stream: &Stream, tick: Duration) -> bool {
     }
 }
 
-/// The connection's notifier, started once.
 fn start_notifier(conn: &mut ConnState) -> std::io::Result<()> {
     if conn.notifier.is_none() {
         let out = Arc::clone(&conn.out);
@@ -3757,9 +2921,6 @@ fn start_notifier(conn: &mut ConnState) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `subscribe` (`on`) / `unsubscribe`. The first subscribe starts the
-/// connection's notifier. Nothing is sent for the past: a client subscribes,
-/// then fetches.
 fn subscribe(params: Value, conn: &mut ConnState, on: bool) -> Result<Value, api::ApiError> {
     let topics = api::topics(params)?;
     if on {
@@ -3796,21 +2957,9 @@ fn subscribe(params: Value, conn: &mut ConnState, on: bool) -> Result<Value, api
     Ok(json!({ "ok": true }))
 }
 
-/// `instances.watch {dir, machines}`: push `instances.snapshot` for root
-/// `dir` to this connection while it's connected and subscribed to
-/// `instances` (a watch needs that subscription first: the pushes are
-/// notifications). The first one goes out at once: the cached snapshot when
-/// another watcher keeps it fresh, else one from disk (no runtime call)
-/// while the poll is woken for the listing and stats. With `machines`, every
-/// push is merged with the machines' rows (the first with what they have
-/// now), and the machine links are wanted while it lasts. A re-watch with
-/// the other flag switches.
 fn watch_root(params: Value, shared: &Shared, conn: &ConnState) -> Result<Value, api::ApiError> {
     let machines = api::watch_machines(&params)?;
     let dir = api::watch_dir(params, true)?;
-    // A link peer's federated watch: a member watching its control plane. Only the
-    // control plane federates for a peer (it watches its members plain), so no two
-    // members re-export each other's rows.
     let except = match &conn.table {
         Table::Peer(peer) if machines => {
             if !shared.is_control_plane() {
@@ -3841,24 +2990,14 @@ fn watch_root(params: Value, shared: &Shared, conn: &ConnState) -> Result<Value,
             snapshots::params(&dir, &(shared.join)(&dir, &view))
         }
     };
-    // Under `locals`, the root's params, its watch and the first push's
-    // merge go in together: `watched_roots` can't prune the params before
-    // the watch lands, and a `publish_machines` either sees both (and
-    // posts after, with remotes read later) or neither (and this merge
-    // reads remotes after the change it was called for). Every remotes or
-    // grants change calls its own `publish_machines`, so none is missed.
     let mut locals = shared.locals.lock().unwrap();
     if cached.is_none()
         && let Some(first) = &first
     {
-        // Nothing fresher for a machine's push to merge with (with no
-        // poll, as in tests, the only one).
         locals.insert(dir.clone(), Arc::clone(first));
     }
     conn.out.post(|p| {
         let switched = p.watched.insert(dir.clone(), machines).is_some_and(|was| was != machines);
-        // A poll's snapshot already pending (a re-watch) is newer, unless
-        // it's the other variant.
         match first {
             Some(first) if switched || !p.snapshots.contains_key(&dir) => {
                 let first = if machines {
@@ -3885,8 +3024,6 @@ fn watch_root(params: Value, shared: &Shared, conn: &ConnState) -> Result<Value,
     Ok(json!({ "ok": true }))
 }
 
-/// `instances.unwatch {dir}`: stop pushing root `dir` here (a pending one is
-/// dropped). Not watching it is fine.
 fn unwatch_root(params: Value, conn: &ConnState) -> Result<Value, api::ApiError> {
     let dir = api::watch_dir(params, false)?;
     conn.out.post(|p| {
@@ -3905,10 +3042,6 @@ fn hello(id: Option<u64>, params: Value, shared: &Shared, conn: &mut ConnState) 
     conn.client.clone_from(&params.client);
     conn.audit = api::audit_client(&params.client);
     let client = Version { semver: params.version, build: params.build };
-    // A fleet control plane's hello never hands this daemon off: only a local client's
-    // newer binary replaces it, or any binary of this user's that forces it
-    // (a fleet worker following its control plane's version, a downgrade included:
-    // docs/architecture/daemon/decisions.md#pinned-fleet-build).
     let local = matches!(conn.table, Table::Full);
     let forced = params.force && local && conn.own_user;
     if params.force && !forced {
@@ -3934,7 +3067,6 @@ fn hello(id: Option<u64>, params: Value, shared: &Shared, conn: &mut ConnState) 
     Response::ok(id, serde_json::to_value(result).unwrap_or(Value::Null))
 }
 
-/// One line to stderr, which the lazy start points at `serve.log`.
 pub(super) fn log(msg: &str) {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     eprintln!("[{secs}] devsandbox serve: {msg}");
@@ -3951,9 +3083,6 @@ pub(crate) mod tests {
         dir
     }
 
-    /// Not the authority: said once per root; a sign or a failure every
-    /// time. (A signed config's root is never `NotAuthority`: see
-    /// `changes`' `the_authoritys_verbs_sign_config_versions`.)
     #[test]
     fn not_the_authority_is_said_once_per_root() {
         use machines::changes::ConfigSigned;
@@ -3972,8 +3101,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Only a local client's `run` brings a copy's folders: a `start` or
-    /// `rebuild` has its folders there, a link peer's run is the member's.
     #[test]
     fn only_a_local_run_brings_folders() {
         let p = lent::Peer { name: "lap".into(), fleet_root: None, env: None, agent: None, key: None, introduced_by: None };
@@ -4009,23 +3136,17 @@ pub(crate) mod tests {
         Options {
             version: Version { semver: "0.6.0".into(), build },
             keep_alive: false,
-            // Never the user's: a test control plane that checks it sets its own.
             remotes: Some(std::env::temp_dir().join(format!("dsv-remotes-{}", std::process::id())).join("remotes.json")),
             idle_timeout: Duration::from_millis(idle_ms),
             host: false,
             inbox: Some(std::env::temp_dir().join(format!("dsv-inbox-{}", std::process::id())).join("inbox.json")),
-            // Never this binary on the user's state: a verb sent to a test
-            // daemon that doesn't set its own fails fast.
             verbs: Some(verbs::Runner {
                 program: vec!["false".into()],
                 spool: std::env::temp_dir().join(format!("dsv-verbs-{}", std::process::id())),
                 state: std::env::temp_dir().join(format!("dsv-verbs-{}", std::process::id())).join("state.toml"),
             }),
-            // Never the user's: the watcher only stamps it, but a test that
-            // listens for `instances.changed` sets its own.
             state: Some(std::env::temp_dir().join(format!("dsv-state-{}", std::process::id())).join("state.toml")),
             join: Some(fake_join()),
-            // Never the user's home, registry or ssh.
             home: Some(std::env::temp_dir().join(format!("dsv-home-{}", std::process::id()))),
             machines: Some(std::env::temp_dir().join(format!("dsv-machines-{}", std::process::id())).join("machines.toml")),
             probe: Some(Arc::new(|e: &machines::Entry| {
@@ -4042,31 +3163,20 @@ pub(crate) mod tests {
                 tick: Duration::from_millis(20),
             },
             helper: None,
-            // Never the user's: absent unless a test writes its own.
             member: Some(std::env::temp_dir().join(format!("dsv-member-{}", std::process::id())).join("member.toml")),
-            // Never a download or a handoff of this test binary.
             update_steps: Some(Arc::new(crate::serve::fleet::update::tests::Fake::default())),
             peer_env: None,
-            // Never the runtime's `info`: an empty report (caps aside).
             local_capacity: Some(Arc::new(crate::serve::capacity::Capacity::default)),
-            // Never this host's `PATH`: a runtime, whatever is installed.
             runtime_installed: Some(Arc::new(|| true)),
-            // Never the user's agent.
             host_agent: Some(Arc::new(|| None)),
-            // Short, but each probe of a routed member is a routed opening.
             agent_probe: Duration::from_millis(200),
             pty_exec: None,
-            // Never a browser on the test host: taken opens go nowhere.
             open_here: Some(Arc::new(|_| {})),
-            // Never this test binary pinned in a test fleet's log.
             pin_builds: false,
-            // Never the user's package store.
             packages: Some(std::env::temp_dir().join(format!("dsv-packages-{}", std::process::id()))),
         }
     }
 
-    /// A [`Join`] that reads nothing: no rows, the view's depth as the
-    /// runtime's name (`Disk` for a new watch's first snapshot).
     pub(crate) fn fake_join() -> Join {
         Arc::new(|_, view| api::InstancesList {
             snapshot: {
@@ -4087,7 +3197,6 @@ pub(crate) mod tests {
         Version { semver: "0.6.0".into(), build }
     }
 
-    /// Connect (retrying while the daemon binds) and say hello.
     pub(crate) fn hello_at(dir: &Path, version: &Version) -> (Stream, Hello) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -4138,18 +3247,14 @@ pub(crate) mod tests {
         let started = Instant::now();
         let (_newer_conn, newer) = hello_at(&dir, &v(2));
         assert!(matches!(newer, Hello::Handoff), "{newer:?}");
-        // Nothing answers once the handoff reply is out.
-        assert!(endpoint::connect(&dir).is_err());
+        assert!(endpoint::connect(&dir).is_err(), "nothing answers once the handoff reply is out");
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Handoff);
-        // Idle connections are closed, not waited out.
-        assert!(started.elapsed() < DRAIN_TIMEOUT);
+        assert!(started.elapsed() < DRAIN_TIMEOUT, "idle connections are closed, not waited out");
         let mut buf = [0u8; 1];
         assert_eq!(idle_client.read(&mut buf).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A forced hello from this user's local client hands off even when the
-    /// client is older (a fleet worker's downgrade).
     #[test]
     fn a_forced_hello_hands_off_to_an_older_binary() {
         let dir = scratch("forced");
@@ -4200,8 +3305,6 @@ pub(crate) mod tests {
         crate::inbox::store::update_at(path, |i| i.push("w-id".into(), "w".into(), record, true)).unwrap();
     }
 
-    /// Notifications from other tests' store writes (the in-process
-    /// generation is process-wide) are harmless extras: drop what's queued.
     fn drain_notes(conn: &mut client::Conn, wait: Duration) {
         while conn.next_notification(wait).unwrap().is_some() {}
     }
@@ -4225,8 +3328,6 @@ pub(crate) mod tests {
         assert_eq!(n.method, "inbox.changed");
         assert!(n.params["generation"].as_u64().unwrap() >= 1, "{n:?}");
 
-        // A notification sent before a response doesn't break the call: it's
-        // set aside, and handed out without touching the socket.
         drain_notes(&mut conn, Duration::from_millis(100));
         note(&store, "two");
         std::thread::sleep(Duration::from_millis(300));
@@ -4235,7 +3336,6 @@ pub(crate) mod tests {
         let n = conn.next_notification(Duration::ZERO).unwrap().expect("not set aside by call");
         assert_eq!(n.method, "inbox.changed");
 
-        // API errors carry the request's id.
         let r = conn.call("inbox.thread.get", json!({"thread": 999})).unwrap();
         assert_eq!(r.error.unwrap().code, "not-found");
 
@@ -4251,8 +3351,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(store.parent().unwrap());
     }
 
-    /// A `state.toml` write (a phase, a new instance, a rename) is an
-    /// `instances.changed`, with no host side polling containers.
     #[test]
     fn subscribers_hear_state_changes() {
         let dir = scratch("state-watch");
@@ -4266,7 +3364,6 @@ pub(crate) mod tests {
 
         std::fs::write(&state, "[instance.a]\n").unwrap();
         wait_for(&mut conn, "instances.changed");
-        // A second write (longer: the size moves even within mtime's grain).
         std::fs::write(&state, "[instance.a]\n[instance.b]\n").unwrap();
         wait_for(&mut conn, "instances.changed");
 
@@ -4276,8 +3373,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(state.parent().unwrap());
     }
 
-    /// `roots.changed` follows what `roots.list` lists: an instance's root
-    /// coming and going, not a write that leaves the roots as they were.
     #[test]
     fn subscribers_hear_roots_changes() {
         let dir = scratch("roots-watch");
@@ -4299,10 +3394,8 @@ pub(crate) mod tests {
 
         std::fs::write(&state, instance("a")).unwrap();
         wait_for(&mut conn, "roots.changed");
-        // Another instance of the same root: the listing didn't move.
         std::fs::write(&state, format!("{}{}", instance("a"), instance("b"))).unwrap();
         assert!(conn.next_notification(Duration::from_millis(1200)).unwrap().is_none(), "same roots");
-        // Its last instance removed: the root goes.
         std::fs::write(&state, "").unwrap();
         wait_for(&mut conn, "roots.changed");
 
@@ -4312,8 +3405,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// The next notification named `method`, skipping others (stray
-    /// `inbox.changed` from other tests' writes).
     fn wait_for(conn: &mut client::Conn, method: &str) -> Notification {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
@@ -4338,7 +3429,6 @@ pub(crate) mod tests {
         let id = ops::load(&store).unwrap().threads[0].id;
         drain_notes(&mut a, Duration::from_millis(700));
         drain_notes(&mut b, Duration::ZERO);
-        // One write through the API, from `a`: both hear it.
         let r = a.call("inbox.thread.markRead", json!({ "thread": id })).unwrap();
         assert!(r.error.is_none(), "{r:?}");
         wait_for(&mut a, "inbox.changed");
@@ -4366,8 +3456,6 @@ pub(crate) mod tests {
             reader.get_ref().set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             clients.push((reader, writer));
         }
-        // Coalescing keeps the latest line when two land before a write;
-        // either way the last one seen is the newest.
         shared.publish_shown("disp", "disp: first".into());
         shared.publish_shown("disp", "disp: second".into());
         for (reader, _) in &mut clients[..2] {
@@ -4384,14 +3472,12 @@ pub(crate) mod tests {
             };
             assert!(last.get("id").is_none());
         }
-        // Not subscribed to `inbox`: nothing.
         let (reader, _) = &mut clients[2];
         reader.get_ref().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
         let mut line = String::new();
         assert!(reader.read_line(&mut line).is_err() || line.is_empty(), "{line}");
     }
 
-    /// A connection over a socket pair, subscribed to `topics`.
     fn subscribed(shared: &Arc<Shared>, id: u64, topics: Value) -> BufReader<std::os::unix::net::UnixStream> {
         let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         shared.spawn_conn(id, server);
@@ -4402,12 +3488,9 @@ pub(crate) mod tests {
         reader.read_line(&mut line).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["result"], json!({"ok": true}));
         reader.get_ref().set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        // Dropping `writer` closes one fd; the reader's clone keeps the socket.
         reader
     }
 
-    /// Send `method` on a [`subscribed`] connection; its answer, and the
-    /// notifications that came before it.
     fn ask(reader: &mut BufReader<std::os::unix::net::UnixStream>, method: &str, params: Value) -> (Value, Vec<Value>) {
         writeln!(reader.get_ref(), "{}", json!({"id": 9, "method": method, "params": params})).unwrap();
         let mut notes = Vec::new();
@@ -4422,8 +3505,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The next `instances.snapshot` (from `notes` first), or `None` within
-    /// `wait`.
     fn next_snapshot(reader: &mut BufReader<std::os::unix::net::UnixStream>, notes: &mut Vec<Value>, wait: Duration) -> Option<Value> {
         if let Some(i) = notes.iter().position(|n| n["method"] == "instances.snapshot") {
             return Some(notes.remove(i)["params"].clone());
@@ -4446,9 +3527,6 @@ pub(crate) mod tests {
         Arc::new(Shared::new(v(1), store.join("inbox.json"), store.join("state.toml"), fake_join()))
     }
 
-    /// A peer's build from a root named like a signed config but not its
-    /// copy is refused; a local client's isn't looked at
-    /// (docs/architecture/decisions.md#config-is-the-security-boundary).
     #[test]
     fn a_peer_cant_build_a_non_copy_named_like_a_signed_config() {
         use crate::serve::fleet::identity::{Signer, SigningKey};
@@ -4486,9 +3564,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&store);
     }
 
-    /// No runtime here (a driver): `roots.list` lists no signed copy (still
-    /// installed) and `capacity.get` says `runtime: false`; once one is
-    /// installed, both come back.
     #[test]
     fn a_driver_lists_no_signed_copies_and_reports_no_runtime() {
         use crate::serve::fleet::mesh;
@@ -4525,8 +3600,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&store);
     }
 
-    /// `instances.attach` records while its connection holds, and only for a
-    /// local client of this user.
     #[test]
     fn an_attach_records_while_its_connection_holds() {
         use crate::serve::attaches::Origin;
@@ -4545,7 +3618,11 @@ pub(crate) mod tests {
         let mut attach = |params: Value| ask(&mut c, "instances.attach", params).0;
         assert_eq!(attach(json!({"instance": "w"}))["result"], json!({"ok": true}));
         assert_eq!(attach(json!({"instance": "id-w"}))["result"], json!({"ok": true}), "by id");
-        assert_eq!(attach(json!({"instance": "w-1", "machine": "box"}))["result"], json!({"ok": true}), "on a machine");
+        assert_eq!(
+            attach(json!({"instance": "w-1", "machine": "box"}))["result"],
+            json!({"ok": true}),
+            "on a machine: recorded here before `machine` routing, never forwarded to the unregistered `box`"
+        );
         assert_eq!(attach(json!({"instance": "nope"}))["error"]["code"], "not-found");
         assert_eq!(attach(json!({"instance": "w", "root": "/x"}))["error"]["code"], "invalid", "strict params");
         assert_eq!(attach(json!({}))["error"]["code"], "invalid");
@@ -4562,7 +3639,6 @@ pub(crate) mod tests {
         assert!(shared.attaches.attached_out("box", "w-1", Instant::now(), window), "ended just now");
         assert!(!shared.attaches.attached_out("box", "w-1", Instant::now() + window, window), "ended");
 
-        // A link peer, `worker` or `full`: never.
         let peer = |shared: &Arc<Shared>| {
             let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
             let p = lent::Peer { name: "lap".into(), fleet_root: None, env: None, agent: None, key: None, introduced_by: None };
@@ -4582,9 +3658,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&store);
     }
 
-    /// A connection whose only business is `instances.attach` (a hello
-    /// aside) is no `clients` holder and doesn't hold up a drain; one that
-    /// did anything else, before or after, is and does.
     #[test]
     fn an_attach_only_connection_holds_nothing() {
         let store = scratch("attach-only");
@@ -4626,16 +3699,14 @@ pub(crate) mod tests {
         }
         assert_eq!(clients(), 0);
 
-        // The drain cuts it and doesn't wait on it.
         let started = Instant::now();
         shared.drain(DRAIN_TIMEOUT);
-        assert!(started.elapsed() < DRAIN_TIMEOUT / 2, "{:?}", started.elapsed());
+        assert!(started.elapsed() < DRAIN_TIMEOUT / 2, "the drain cuts an attach-only connection and doesn't wait on it: {:?}", started.elapsed());
         let mut line = String::new();
         assert_eq!(attach_only.read_line(&mut line).unwrap(), 0, "cut");
         let _ = std::fs::remove_dir_all(&store);
     }
 
-    /// A root dir that exists, for `instances.watch`.
     fn root(tag: &str) -> PathBuf {
         let dir = scratch(tag);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4659,8 +3730,6 @@ pub(crate) mod tests {
         next_snapshot(&mut on_b, &mut notes_b, Duration::from_secs(3)).expect("no first snapshot");
         assert_eq!(shared.watched_roots(), [a.clone(), b.clone()].into());
 
-        // Two pushes before the notifier writes: the latest, or both in
-        // order; never the older last. Only `a`'s watcher hears them.
         let push = |dir: &Path, n: u64| {
             let mut p = (*snapshots::params(dir, &fake_join()(dir, &crate::snapshot::RuntimeView::disk())).unwrap()).clone();
             p["sandbox_count"] = json!(n);
@@ -4686,7 +3755,6 @@ pub(crate) mod tests {
         assert!(next_snapshot(&mut on_a, &mut none, Duration::from_millis(300)).is_none());
         assert_eq!(shared.watched_roots(), [b.clone()].into());
 
-        // Unsubscribing from `instances` lets go of the watches too.
         let (r, _) = ask(&mut on_b, "unsubscribe", json!({"topics": ["instances"]}));
         assert!(r.get("error").is_none(), "{r}");
         assert!(shared.watched_roots().is_empty());
@@ -4699,7 +3767,6 @@ pub(crate) mod tests {
         let shared = bare_shared("snap-cache-store");
         let a = root("snap-cache");
         let view = |depth| crate::snapshot::RuntimeView { depth, ..crate::snapshot::RuntimeView::disk() };
-        // What the poll left for another watcher.
         shared.snapshots.collect(&view(crate::snapshot::Depth::Full), &[a.clone()].into(), &*fake_join());
         let mut conn = subscribed(&shared, 1, json!(["instances"]));
         let (_, mut notes) = ask(&mut conn, "instances.watch", json!({"dir": a}));
@@ -4725,13 +3792,11 @@ pub(crate) mod tests {
         assert_eq!(code(conn.call("instances.watch", json!({"dir": gone})).unwrap()).as_deref(), Some("not-found"));
         assert_eq!(code(conn.call("instances.unwatch", json!({"dir": gone})).unwrap()), None);
 
-        // No host side: the watch still answers, with its disk snapshot.
         assert_eq!(conn.call("instances.watch", json!({"dir": a})).unwrap().result, Some(json!({"ok": true})));
         let n = wait_for(&mut conn, "instances.snapshot");
         assert_eq!(n.params["dir"], a.to_str().unwrap());
         dts_check(&n);
 
-        // A hang-up lets go of the watch (and the daemon idles out).
         drop(conn);
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4775,14 +3840,11 @@ pub(crate) mod tests {
         let n: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(n["method"], "forwards.status");
         assert_eq!(n["params"]["line"], "3000: connection refused");
-        // Not subscribed to `forwards`: nothing.
         other.get_ref().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
         line.clear();
         assert!(other.read_line(&mut line).is_err() || line.is_empty(), "{line}");
     }
 
-    /// A request opened and one answered each reach `access` subscribers
-    /// as `access.changed`, over the hook `run` installs.
     #[test]
     fn access_subscribers_hear_requests_open_and_close() {
         use crate::broker::asks::{Answer, Ask, AskKey};
@@ -4817,8 +3879,6 @@ pub(crate) mod tests {
         assert!(other.read_line(&mut line).is_err() || line.is_empty(), "{line}");
     }
 
-    /// The daemon's `OnDone` pushes `opens.done` to `opens` subscribers
-    /// only, each open its own notification, typed as the npm package says.
     #[test]
     fn opens_subscribers_hear_every_outcome() {
         use crate::open::{Loopback, OpenDone, Outcome};
@@ -4850,17 +3910,13 @@ pub(crate) mod tests {
             json!({"instance": "web", "url": "https://x.example/", "profile": null, "outcome": "refused",
                 "why": "rate limit (5 per 10s)", "line": "web: open refused: rate limit (5 per 10s)"})
         );
-        // Not subscribed to `opens`: nothing.
         other.get_ref().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
         let mut line = String::new();
         assert!(other.read_line(&mut line).is_err() || line.is_empty(), "{line}");
-        // A stopped daemon's hook is a no-op, not a leak.
         drop(shared);
         done(at(Outcome::Failed("x".into())));
     }
 
-    /// Unwritten `opens.done` pile up to [`OPENS_KEPT`], oldest dropped, and
-    /// go out in order; an unsubscribe drops them.
     #[test]
     fn pending_opens_keep_the_last_few_in_order() {
         let mut p = Pending::default();
@@ -4902,7 +3958,6 @@ pub(crate) mod tests {
         };
         let h = registry.handle();
         let added = api::Forwarding::add(&h, req).unwrap();
-        // A request behind the post-command poll: the count is current.
         api::Forwarding::list(&h, None, false).unwrap();
         let holders = shared.holders(None, Some(&registry));
         assert_eq!(holders, Holders { forwards: 1, ..Default::default() });
@@ -4945,21 +4000,17 @@ pub(crate) mod tests {
         let mut conn = connect(&dir);
         let r = conn.call("shutdown", json!({})).unwrap();
         assert_eq!(r.result, Some(json!({"ok": true})), "{r:?}");
-        // The answer goes out once nothing answers on the socket any more.
-        assert!(endpoint::connect(&dir).is_err());
+        assert!(endpoint::connect(&dir).is_err(), "the answer goes out once nothing answers on the socket any more");
         let closing = wait_for(&mut sub, "closing");
         assert_eq!(closing.params, json!({"reason": "shutdown"}));
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
-        // Idle connections are closed, not waited out.
-        assert!(started.elapsed() < DRAIN_TIMEOUT);
+        assert!(started.elapsed() < DRAIN_TIMEOUT, "idle connections are closed, not waited out");
         let mut buf = [0u8; 1];
         assert_eq!(idle_client.read(&mut buf).unwrap(), 0);
         assert!(!endpoint::socket_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Every notification is an `ApiEvents` key in the npm typings, its
-    /// params matching the interface it names (`serve::dts`).
     #[test]
     fn npm_typings_match_every_notification() {
         use crate::serve::dts;
@@ -4986,14 +4037,12 @@ pub(crate) mod tests {
                 dts::assert_matches(&ty, &n.params);
             }
         }
-        // A `machines: true` watcher's variant.
         let machine = snapshots::Machine { name: "m".into(), target: Some("me@m".into()), ..Default::default() };
         let merged = snapshots::merge(&snapshots::params(&dir, &list).unwrap(), &[machine], None, &Default::default(), &Default::default());
         dts::assert_matches(&dts::prop_type("ApiEvents", "instances.snapshot").unwrap(), &merged);
         dts::assert_matches("SnapshotMachine", &merged["machines"][0]);
     }
 
-    /// A daemon whose verbs are one script: `$*` (the argv) picks the case.
     fn verb_daemon(tag: &str, idle_ms: u64, script: &str) -> (PathBuf, PathBuf, JoinHandle<Result<Exit>>) {
         let dir = scratch(tag);
         let (runner, root) = verbs::tests::script_runner(tag, script);
@@ -5030,7 +4079,6 @@ pub(crate) mod tests {
         let (stream, _) = hello_at(&dir, &v(1));
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut writer = stream;
-        // A request pipelined behind the verb is neither a hang-up nor lost.
         let lines = verb_line(1, "stop", &root, json!({"instance": "fast"})) + r#"{"id":2,"method":"nope"}"# + "\n";
         writer.write_all(lines.as_bytes()).unwrap();
         let mut seen = Vec::new();
@@ -5056,7 +4104,6 @@ pub(crate) mod tests {
         reader.read_line(&mut line).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["error"]["code"], "unknown-method");
 
-        // Hang up mid-verb: SIGINT to its group.
         writer.write_all(verb_line(3, "stop", &root, json!({"instance": "slow"})).as_bytes()).unwrap();
         loop {
             let mut line = String::new();
@@ -5073,9 +4120,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// `helper.call` over the socket: records as `helper.record`, the last
-    /// one the answer, request errors before any stream, and a hang-up
-    /// mid-call cancels it.
     #[test]
     fn helper_call_streams_records_and_a_hang_up_cancels() {
         use crate::devsbd::proto::caps;
@@ -5134,9 +4178,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 
-    /// `endpoint.open`'s refusals keep the connection an API one; an open
-    /// answers `ok`, then the connection is the endpoint's stream (the fake
-    /// container's echo server), the caller line first, our EOF passed on.
     #[test]
     fn endpoint_open_refuses_or_hands_the_connection_to_the_endpoint() {
         use crate::devsbd::proto::caps;
@@ -5173,11 +4214,9 @@ pub(crate) mod tests {
         assert_eq!(code(&mut c, json!({"instance": "web", "name": "echo"})), "invalid", "subscribed");
         drop(c);
 
-        // Bytes past the request line: refused, not lost.
         let (stream, _) = hello_at(&dir, &v(1));
         let mut c = BufReader::new(stream);
         let open = json!({"id": 1, "method": "endpoint.open", "params": {"instance": "web", "name": "echo"}});
-        // One write: the daemon reads both lines at once.
         let lines = format!("{open}\n{}\n", json!({"id": 2, "method": "nope"}));
         c.get_ref().write_all(lines.as_bytes()).unwrap();
         let mut line = String::new();
@@ -5200,8 +4239,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 
-    /// The dashboard's held verbs (`stop`, `rm`, `services.rebuild`) carry
-    /// `detach`: a quit mid-verb leaves it running to its exit.
     #[test]
     fn a_detached_held_verb_survives_a_hang_up() {
         let (dir, root, daemon) = verb_daemon("verb-held-detach", 150, VERB_SCRIPT);
@@ -5260,8 +4297,7 @@ pub(crate) mod tests {
         let r = connect(&dir).call("shutdown", json!({})).unwrap();
         assert!(r.error.is_none(), "{r:?}");
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
-        // The drain didn't wait the verb out, and didn't cancel it.
-        assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_millis(1500), "the drain neither waits the verb out nor cancels it: {:?}", started.elapsed());
         let mut rest = String::new();
         let _ = reader.read_to_string(&mut rest);
         assert!(!rest.contains("\"id\":1"), "answered: {rest}");
@@ -5286,13 +4322,11 @@ pub(crate) mod tests {
             std::fs::write(path, "x").unwrap();
         }
         let daemon = spawn_daemon(&dir, Options { verbs: Some(runner), ..opts(1, 150) });
-        // Seen through the socket: the sweep ran before the listener answers.
         let _ = hello_at(&dir, &v(1));
         assert!(files(dead.id()).iter().all(|p| !p.exists()), "a dead verb's files were kept");
         std::thread::sleep(Duration::from_millis(500));
         assert!(!daemon.is_finished(), "idled out with an adopted verb running");
         assert!(files(live.id()).iter().all(|p| p.exists()));
-        // Reaped here (a zombie is still alive to `kill(0)`).
         live.kill().unwrap();
         live.wait().unwrap();
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
@@ -5316,15 +4350,12 @@ pub(crate) mod tests {
         let _ = hello_at(&dir, &v(1));
         std::thread::sleep(Duration::from_millis(400));
         assert!(!daemon.is_finished(), "keep-alive daemon idled out");
-        // Stop it with a handoff (`shutdown` is the other way, tested above).
         let (_c, h) = hello_at(&dir, &v(2));
         assert!(matches!(h, Hello::Handoff));
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Handoff);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A `link.attach {channel: api}` turns its connection into a `Peer` one: the
-    /// trust table from there on, read per request from `member.toml`.
     #[test]
     fn an_attached_connection_gets_the_trust_table() {
         use crate::serve::fleet::member::{self, Member};
@@ -5348,7 +4379,6 @@ pub(crate) mod tests {
         let code = |conn: &mut client::Conn, method: &str, params: Value| conn.call(method, params).unwrap().error.map(|e| e.code);
 
         assert_eq!(code(&mut conn, "member.get", json!({})), Some("denied".into()));
-        // Allowances are this host's own grant (gpus plan decision 7).
         let allow = json!({"allow": {"gpus": true, "privileged": true, "binds_add": ["/"]}});
         assert_eq!(code(&mut conn, "member.set", allow.clone()), Some("denied".into()));
         let lent = || member::load(&data.join("member.toml")).unwrap().unwrap_or_default().allow;
@@ -5357,7 +4387,6 @@ pub(crate) mod tests {
         assert_eq!(code(&mut conn, "instances.list", json!({"dir": other})), Some("denied".into()));
         assert_eq!(code(&mut conn, "machines.list", json!({})), Some("denied".into()));
         assert_eq!(code(&mut conn, "link.attach", json!({"peer": "again", "channel": "api", "key": attach_key()})), Some("denied".into()), "one-way");
-        // `code.haves`: about this peer's own fleet root only.
         for (peer, hash) in [("lap.local", "0123456789abcdef"), ("other", "fedcba9876543210")] {
             std::fs::create_dir_all(data.join("fleet").join(peer).join("roots").join(hash)).unwrap();
         }
@@ -5365,8 +4394,6 @@ pub(crate) mod tests {
         assert_eq!(r.result, Some(json!({"roots": ["0123456789abcdef"], "tips": {}})), "{r:?}");
         assert_eq!(code(&mut conn, "code.haves", json!({"repos": ["../x"]})), Some("invalid".into()));
 
-        // `full` is read per request: the same connection opens up, but
-        // `member.*` and `link.*` stay local.
         member::write_for_test(&data.join("member.toml"), &Member { trust: crate::worker_policy::Trust::Full, ..Default::default() });
         assert_eq!(code(&mut conn, "machines.list", json!({})), None);
         assert_eq!(code(&mut conn, "instances.list", json!({"dir": other})), None);
@@ -5379,11 +4406,9 @@ pub(crate) mod tests {
         assert_eq!(r.result, Some(json!({"roots": ["0123456789abcdef"], "tips": {}})), "full: still its own fleet root: {r:?}");
         drop(conn);
 
-        // A bad `peer`, or no `channel`, leaves the connection as it was.
         let mut plain = connect(&dir);
         assert_eq!(code(&mut plain, "link.attach", json!({"peer": "", "channel": "api", "key": attach_key()})), Some("invalid".into()));
         assert_eq!(code(&mut plain, "link.attach", json!({"peer": "lap"})), Some("invalid".into()));
-        // No proven key: no link stream.
         assert_eq!(code(&mut plain, "link.attach", json!({"peer": "lap", "channel": "api"})), Some("invalid".into()));
         assert_eq!(code(&mut plain, "member.get", json!({})), None, "still a local client");
         assert_eq!(code(&mut plain, "member.set", allow), None, "a local client sets them");
@@ -5395,15 +4420,11 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// A member key, as `link.attach`'s `key` (the one the link proved).
     fn attach_key() -> String {
         use crate::serve::fleet::identity::{Signer, SigningKey};
         SigningKey::from_seed([7; 32]).public_key().to_string()
     }
 
-    /// A raw connection to `dir` (retrying while the daemon binds) whose
-    /// first line is `link.attach` with `params`, `extra` in the same
-    /// write; the answer read byte by byte, so nothing past it is taken.
     fn attach_raw(dir: &Path, params: Value, extra: &[u8]) -> (Stream, Value) {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut stream = loop {
@@ -5423,8 +4444,6 @@ pub(crate) mod tests {
         (stream, serde_json::from_slice(&answer).unwrap())
     }
 
-    /// `data` with `own` and `other` roots (canonical) and a `state.toml`
-    /// whose one instance `w` is in `own`.
     fn attach_fixture(data: &Path) -> (PathBuf, PathBuf, PathBuf) {
         let (own, other) = (data.join("own"), data.join("other"));
         std::fs::create_dir_all(&own).unwrap();
@@ -5437,10 +4456,6 @@ pub(crate) mod tests {
         (state, own, other)
     }
 
-    /// `link.attach {channel}`: the peer's fleet root `fleet/<peer>/` is
-    /// created and reached under `worker`; `api` stays an API connection,
-    /// `transfer` lands there; a bad name, an unknown channel, bytes past
-    /// the line or a subscribed connection are refused.
     #[test]
     fn a_channel_attach_is_the_peers_with_its_fleet_root() {
         let dir = scratch("attach-ch");
@@ -5465,7 +4480,6 @@ pub(crate) mod tests {
         assert_eq!(code(&mut conn, "member.get", json!({})), Some("denied".into()));
         drop(conn);
 
-        // A transfer: a root tar, unpacked under `fleet/control_plane/roots/`.
         use crate::serve::fleet::{code as fcode, transfer};
         let src = data.join("src/cfg");
         std::fs::create_dir_all(&src).unwrap();
@@ -5487,7 +4501,6 @@ pub(crate) mod tests {
         let landed = fleet.join("roots").join(fcode::short_hash(&tar)).join("cfg/devsandboxes.toml");
         assert_eq!(std::fs::read_to_string(landed).unwrap(), "[sandbox.web]\nimage = \"img\"\n");
 
-        // Refusals leave a local connection as it was.
         let refused = |params: Value, extra: &[u8]| {
             let (stream, answer) = attach_raw(&dir, params, extra);
             drop(stream);
@@ -5513,9 +4526,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// `pty` and `tunnel` streams of an attached peer go through its reach:
-    /// a root outside it is refused with `denied`, before any helper or
-    /// runtime is touched.
     #[test]
     fn pty_and_tunnel_channels_are_confined_to_the_peers_reach() {
         use crate::devsbd::rpc::{self, Call, Obj, Record};
@@ -5552,9 +4562,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// An `agent` stream gets this host's agent only while member.toml
-    /// grants it to the key the peer proved: else `NOT_SERVING` and the
-    /// close.
     #[test]
     fn an_agent_channel_follows_the_grant_of_the_peers_key() {
         use crate::serve::fleet::agent::{NOT_SERVING, SERVING};
@@ -5599,8 +4606,6 @@ pub(crate) mod tests {
             let got = status(&mut stream);
             (stream, got)
         };
-        // No log, no grant; then a log (`control_plane` is key 7) and no grant, a
-        // grant for another member, one for `control_plane` by another key.
         let (mut stream, got) = attached();
         assert_eq!(got, NOT_SERVING, "nothing");
         assert!(closed(&mut stream));
@@ -5633,7 +4638,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// `control_plane = "self"` in member.toml implies keep-alive.
     #[test]
     fn a_control_plane_never_idles() {
         use crate::serve::fleet::member::{self, Member};
@@ -5651,10 +4655,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// An adopted membership log flips the control plane under a running daemon: no
-    /// longer the control plane lets the daemon idle out again; a change sends
-    /// `links.cycle` on each held `links.inbound` connection (and nothing on
-    /// a repeat).
     #[test]
     fn a_control_plane_change_cycles_the_inbound_links_and_the_keep_alive_follows() {
         use crate::serve::fleet::identity::{Signer, SigningKey};
@@ -5665,7 +4665,6 @@ pub(crate) mod tests {
         let data = scratch("cp-flip-data");
         let member_toml = data.join("member.toml");
         member::write_for_test(&member_toml, &Member { name: "lap".into(), control_plane: "self".into(), ..Default::default() });
-        // `lap` the authority and the control plane; then `box` added and made the control plane.
         let lap = test_support::key_of(&member_toml);
         let box_key = SigningKey::from_seed([2; 32]).public_key();
         let first = test_support::fleet("lap", &lap, "lap", &[]);
@@ -5693,10 +4692,30 @@ pub(crate) mod tests {
         let n = inbound.next_notification(Duration::from_secs(5)).unwrap().expect("no links.cycle");
         assert_eq!(n.method, crate::commands::fleet_link::LINKS_CYCLE);
         assert_eq!(member::load(&member_toml).unwrap().unwrap().control_plane(), member::ControlPlane::Other("box".into()));
-        // No longer the control plane: it idles out once nobody holds it.
         drop((inbound, local));
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_starting_daemon_waits_out_a_draining_one() {
+        assert!(LOCK_WAIT > DRAIN_TIMEOUT);
+    }
+
+    #[test]
+    fn pending_data_is_not_a_hang_up_and_is_left_for_the_reader() {
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let tick = Duration::from_millis(100);
+        theirs.write_all(b"x").unwrap();
+        let started = Instant::now();
+        assert!(!hung_up(&ours, tick));
+        assert!(started.elapsed() >= tick, "readable data must be slept out, not polled again at once");
+        let mut byte = [0u8; 1];
+        (&ours).read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"x", "the peek must leave the byte queued");
+        assert!(!hung_up(&ours, Duration::ZERO), "nothing pending, peer still open");
+        drop(theirs);
+        assert!(hung_up(&ours, tick));
     }
 }

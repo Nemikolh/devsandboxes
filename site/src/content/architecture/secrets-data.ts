@@ -28,7 +28,6 @@ function md(...parts: string[]): string {
     .join('');
 }
 
-/** Where credentials live: today, brokered from a home, delegated to a member. */
 export const placement: MachinesState[] = [
   {
     id: 'today',
@@ -238,7 +237,6 @@ const expirySteps: Step[] = [
 
 export const sequences = { ghLanes, ghSteps, askLanes, askSteps, gitLanes, gitSteps, expiryLanes, expirySteps };
 
-/** One brokered request, from the bridge to the audit line. */
 export const decision: State[] = [
   {
     name: 'who',
@@ -318,7 +316,6 @@ export const decision: State[] = [
   },
 ];
 
-/** Who owns what, from the tool down to the host. */
 export const ownership: State[] = [
   {
     name: 'the tool',

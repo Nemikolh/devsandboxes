@@ -21,18 +21,19 @@
 //! (`%2F`, `%5C`, any case) is refused: an upstream that decodes it before
 //! routing would reach a route the claim never listed
 //! (`/users/me%2Fevents`).
+//!
+//! `never` routes are tried first and win when a scope's route matches the
+//! same path; among scopes, a route constraining the query wins over one
+//! that doesn't (`info/refs`'s `?service=`). An LFS batch body is bounded at
+//! 1 MiB: git-lfs sends at most 100 objects of an oid and a size per batch.
 
 use serde::Deserialize;
 
 use crate::credentials::claim::{self, Method, Pinned, Route};
 use crate::credentials::fence;
 
-/// The variable that names a repo: two segments, attributed by the fence.
 pub const REPO: &str = "{repo}";
 
-/// Why a path is refused before policy: dot-segments, encoded dots and
-/// empty segments (`//`) anywhere, which an upstream may resolve to a
-/// path the route match never saw.
 pub fn check_path(path: &str) -> Result<(), &'static str> {
     let path = path_only(path);
     if !path.starts_with('/') {
@@ -52,7 +53,6 @@ pub fn check_path(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The target's path without its query.
 pub fn path_only(target: &str) -> &str {
     target.split_once('?').map_or(target, |(p, _)| p)
 }
@@ -60,15 +60,10 @@ pub fn path_only(target: &str) -> &str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Match {
     No,
-    /// With the normalized `owner/repo` its `{repo}` took.
     Yes(Option<String>),
-    /// Past `{repo}` the path decodes to one an upstream may resolve
-    /// differently.
     Refused(&'static str),
 }
 
-/// `{var}` takes one non-empty segment, [`REPO`] two; a literal one equals
-/// it byte for byte; a trailing `/` must match too.
 pub fn matches(route_path: &str, path: &str) -> Match {
     let (want_path, want_query) = route_path.split_once('?').map_or((route_path, None), |(p, q)| (p, Some(q)));
     let want: Vec<&str> = want_path.split('/').collect();
@@ -98,10 +93,6 @@ pub fn matches(route_path: &str, path: &str) -> Match {
     }
 }
 
-/// `path` with the two segments `route_path`'s `{repo}` took replaced by
-/// `full_name` (a `.git` or `.wiki.git` suffix kept, the query too): a
-/// renamed repo's call sent to its current name. `None` when the route has
-/// no `{repo}` or `full_name` isn't one [`fence::normalize`] reads.
 pub fn with_repo(route_path: &str, path: &str, full_name: &str) -> Option<String> {
     let at = path_only(route_path).split('/').position(|w| w == REPO)?;
     let (owner, repo) = full_name.split_once('/')?;
@@ -119,9 +110,6 @@ pub fn with_repo(route_path: &str, path: &str, full_name: &str) -> Option<String
     })
 }
 
-/// The segment `path` gave `var` (a whole `{name}`) in `route_path`, which
-/// [`matches`] it: raw, or past `{repo}` as `matches` decoded it. `None`
-/// when the route doesn't hold `var`.
 pub fn var_value(route_path: &str, path: &str, var: &str) -> Option<String> {
     let want: Vec<&str> = path_only(route_path).split('/').collect();
     let got: Vec<&str> = path_only(path).split('/').collect();
@@ -140,8 +128,6 @@ fn segments_match(want: &[&str], got: &[&str]) -> bool {
         })
 }
 
-/// Why a variable's segment in `got`, which [`segments_match`] `want`, is
-/// refused: an encoded `/` or `\`.
 fn encoded_slash(want: &[&str], got: &[&str]) -> Option<&'static str> {
     let var = |w: &str| w.starts_with('{') && w.ends_with('}');
     let slash = |g: &str| {
@@ -154,7 +140,6 @@ fn encoded_slash(want: &[&str], got: &[&str]) -> Option<&'static str> {
         .then_some("an encoded `/` or `\\` (`%2F`, `%5C`) in a route variable outside a repo's path")
 }
 
-/// The segments past the repo with `%2F` decoded once.
 fn decoded_rest(raw: &[&str]) -> Result<Vec<String>, &'static str> {
     if raw.is_empty() {
         return Ok(Vec::new());
@@ -178,7 +163,6 @@ fn decoded_rest(raw: &[&str]) -> Result<Vec<String>, &'static str> {
     Ok(segments)
 }
 
-/// `name=value` is in the target's query exactly once for `name`, raw.
 fn query_holds(constraint: &str, target: &str) -> bool {
     let Some((name, value)) = constraint.split_once('=') else { return false };
     let mut values = target
@@ -191,9 +175,6 @@ fn query_holds(constraint: &str, target: &str) -> bool {
     values.next() == Some(value) && values.next().is_none()
 }
 
-/// The target's query has a parameter `name` (ASCII case ignored) once its
-/// `%XX` escapes are decoded, whatever its value. `;` separates too: some
-/// servers still split on it.
 pub fn query_names(target: &str, name: &str) -> bool {
     let Some((_, query)) = target.split_once('?') else { return false };
     query
@@ -202,10 +183,6 @@ pub fn query_names(target: &str, name: &str) -> bool {
         .any(|k| percent_decoded(k).eq_ignore_ascii_case(name.as_bytes()))
 }
 
-/// The value of the target's query parameter `name`, `+` read as a space
-/// and `%XX` decoded once; `Err` saying why when it's missing, given more
-/// than once (a `name[…]` form counted too, its name matched as
-/// [`query_names`] does) or isn't UTF-8. Splits on `&` only.
 pub fn query_value(target: &str, name: &str) -> Result<String, String> {
     let query = target.split_once('?').map_or("", |(_, q)| q);
     let mut found = Vec::new();
@@ -230,9 +207,6 @@ pub fn query_value(target: &str, name: &str) -> Result<String, String> {
     }
 }
 
-/// `target` with the value of its `name` parameter, the one
-/// [`query_value`] read, replaced by `encoded`; every other pair kept as
-/// sent.
 pub fn with_query_value(target: &str, name: &str, encoded: &str) -> String {
     let Some((p, query)) = target.split_once('?') else { return target.to_string() };
     let pairs: Vec<String> = query
@@ -248,7 +222,6 @@ pub fn with_query_value(target: &str, name: &str, encoded: &str) -> String {
     format!("{p}?{}", pairs.join("&"))
 }
 
-/// `%XX` decoded once; a `%` without two hex digits stays as is.
 fn percent_decoded(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -276,14 +249,10 @@ pub fn match_route(route: &Route, m: &str, path: &str) -> Match {
     }
 }
 
-/// Whether `route` is this HTTP request.
 pub fn is(route: &Route, m: &str, path: &str) -> bool {
     matches!(match_route(route, m, path), Match::Yes(_))
 }
 
-/// The git smart-HTTP service a request is part of: `…/info/refs` with one
-/// `service=git-upload-pack|git-receive-pack`, or a `POST` to
-/// `…/git-upload-pack|git-receive-pack`.
 pub fn git_service(m: &str, target: &str) -> Option<&'static str> {
     const SERVICES: [&str; 2] = ["git-upload-pack", "git-receive-pack"];
     let path = path_only(target);
@@ -294,13 +263,10 @@ pub fn git_service(m: &str, target: &str) -> Option<&'static str> {
     SERVICES.into_iter().find(|s| m == "POST" && *s == last)
 }
 
-/// The git-lfs batch API: `POST …/info/lfs/objects/batch`.
 pub fn lfs_batch(m: &str, target: &str) -> bool {
     m == "POST" && path_only(target).ends_with("/info/lfs/objects/batch")
 }
 
-/// A GraphQL request (`POST /graphql`), decided by its document when the
-/// claim has GraphQL routes ([`Pinned::graphql`]).
 pub fn graphql(m: &str, target: &str) -> bool {
     m == "POST" && path_only(target) == claim::GRAPHQL_PATH
 }
@@ -311,12 +277,8 @@ pub enum LfsOp {
     Upload,
 }
 
-/// The bound on an LFS batch request body the broker reads before policy:
-/// git-lfs sends at most 100 objects of an oid and a size per batch.
 pub const MAX_LFS_BATCH: u64 = 1024 * 1024;
 
-/// A batch request body's `operation`: a JSON object naming it once, as
-/// `download` or `upload`.
 pub fn lfs_operation(body: &[u8]) -> Result<LfsOp, &'static str> {
     #[derive(Deserialize)]
     struct Batch {
@@ -331,9 +293,6 @@ pub fn lfs_operation(body: &[u8]) -> Result<LfsOp, &'static str> {
     }
 }
 
-/// A call that would change something upstream: git's receive-pack, and
-/// any method but `GET`/`HEAD` other than upload-pack (a fetch's `POST`).
-/// An LFS batch's own answer is its [`LfsOp`], which policy reads.
 pub fn is_write(m: &str, target: &str) -> bool {
     match git_service(m, target) {
         Some(s) => s == "git-receive-pack",
@@ -345,7 +304,6 @@ pub fn is_write(m: &str, target: &str) -> bool {
 pub enum Scoped {
     Never,
     Scope(String),
-    /// No route of the claim: [`claim::OTHER_SCOPE`].
     Other,
 }
 
@@ -362,16 +320,10 @@ impl Scoped {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Matched {
     pub scoped: Scoped,
-    /// `None` for `other`.
     pub route: Option<Route>,
-    /// What the route's `{repo}` took.
     pub repo: Option<String>,
 }
 
-/// `never` first: a route is in one scope or `never` (`claim::parse`), but
-/// two patterns may both match one path, and `never` must win; then a
-/// route constraining the query over one that doesn't (`info/refs`'s
-/// `?service=`). `Err`: a refused path.
 pub fn scope_of(claim: &Pinned, m: &str, path: &str) -> Result<Matched, &'static str> {
     let first = |routes: &mut dyn Iterator<Item = &Route>| -> Result<Option<(Route, Option<String>)>, &'static str> {
         for r in routes {
@@ -609,8 +561,15 @@ mod tests {
     }
 
     #[test]
+    fn never_wins_when_a_scope_route_matches_the_same_path() {
+        let mut c = sentry();
+        c.never.push(Route::parse("GET /api/0/").unwrap());
+        assert_eq!(scope_of(&c, "GET", "/api/0/").unwrap().scoped, Scoped::Never);
+    }
+
+    #[test]
     fn github_scopes_by_service_and_repo() {
-        let mut c = crate::credentials::home::tests::github().pinned;
+        let c = crate::credentials::home::tests::github().pinned;
         let m = |c: &Pinned, m: &str, p: &str| scope_of(c, m, p).unwrap();
         let fetch = m(&c, "GET", "/o/r.git/info/refs?service=git-upload-pack");
         assert_eq!((fetch.scoped, fetch.repo.as_deref()), (Scoped::Scope("repo.read".into()), Some("o/r")));
@@ -621,8 +580,12 @@ mod tests {
         let user = m(&c, "GET", "/user");
         assert_eq!((user.scoped, user.repo), (Scoped::Scope("user.read".into()), None));
         assert!(scope_of(&c, "GET", "/repos/o/r/contents/a%2F..%2Fb").is_err());
+    }
 
-        // A constrained route wins over an unconstrained one in another scope.
+    #[test]
+    fn a_route_constraining_the_query_wins_over_an_unconstrained_one_in_another_scope() {
+        let mut c = crate::credentials::home::tests::github().pinned;
+        let m = |c: &Pinned, m: &str, p: &str| scope_of(c, m, p).unwrap();
         c.scopes.get_mut("user.read").unwrap().routes.push(Route::parse("GET /{repo}/info/refs").unwrap());
         assert_eq!(m(&c, "GET", "/o/r/info/refs?service=git-receive-pack").scoped, Scoped::Scope("git.push".into()));
         assert_eq!(m(&c, "GET", "/o/r/info/refs?service=x").scoped, Scoped::Scope("user.read".into()));

@@ -3,12 +3,6 @@
 
 use anyhow::{bail, Result};
 
-/// The profile `run` gives a new instance of `sandbox`, from its `allowed`
-/// set ([`crate::config::Config::allowed_profiles`], preference order): the
-/// `requested` one (`--profile`), which must be allowed; else `last`
-/// (`State::last_profile`) while it's still allowed; else the first allowed.
-/// `None` only when nothing is allowed and nothing was requested. Never a
-/// prompt.
 pub(crate) fn choose_profile(
     sandbox: &str,
     allowed: &[String],
@@ -30,8 +24,6 @@ pub(crate) fn choose_profile(
         .or_else(|| allowed.first().cloned()))
 }
 
-/// What `run` says about the profile it picked: only when there was a
-/// choice to make, so a one-profile (or profile-less) sandbox stays quiet.
 pub(crate) fn profile_note(allowed: &[String], chosen: Option<&str>, requested: bool) -> Option<String> {
     let p = chosen.filter(|_| allowed.len() > 1)?;
     Some(if requested { format!("profile: {p}") } else { format!("profile: {p} (--profile to choose)") })

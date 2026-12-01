@@ -6,35 +6,18 @@
 
 use sha2::{Digest, Sha256};
 
-/// The system bundles a probe looks for, in order: Debian, Ubuntu and
-/// Alpine; Fedora and RHEL; openSUSE.
 pub const BUNDLES: [&str; 3] = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem"];
 
-/// Where the CA variables point when the image has no bundle (or the probe
-/// couldn't run): the install script writes one there.
 pub const DEFAULT_BUNDLE: &str = BUNDLES[0];
 
-/// Prints the first of [`BUNDLES`] the image has, else `none`. Run from the
-/// image before the container exists: the CA variables are container env.
 pub const PROBE_SCRIPT: &str = "for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
      /etc/ssl/ca-bundle.pem; do if [ -s \"$f\" ]; then echo \"$f\"; exit 0; fi; done; echo none";
 
-/// The bundle [`PROBE_SCRIPT`]'s output names; `None` for `none` or
-/// anything else.
 pub fn parse_probe(out: &str) -> Option<&'static str> {
     let out = out.trim();
     BUNDLES.into_iter().find(|b| *b == out)
 }
 
-/// As root, `$1` the bundle the CA variables name, stdin the CA's PEM then
-/// the Mozilla set's ([`install_input`]). The CA goes into the distro's
-/// anchors dir and its tool regenerates the bundles, so a later
-/// regeneration keeps it; with no tool, it's appended to `$1` between
-/// markers (replacing an earlier copy) and still dropped where Debian's and
-/// Alpine's tool would read it. A `$1` that still doesn't exist gets the
-/// Mozilla set plus the CA (between the markers, so a reissued cert
-/// replaces it rather than sitting beside it), never the CA alone. Fails
-/// unless `$1` ends up holding the CA.
 pub const INSTALL_SCRIPT: &str = r#"set -e
 t=/run/devsandbox/ca.$
 trap 'rm -f "$t" "$t.all"' EXIT
@@ -69,7 +52,6 @@ k=$(sed -n 2p "$t")
 grep -qF -- "$k" "$1" || { echo "$1 doesn't hold the member CA after the install" >&2; exit 1; }
 "#;
 
-/// [`INSTALL_SCRIPT`]'s stdin: the CA first, then the Mozilla set.
 pub fn install_input(ca_pem: &str) -> String {
     let mut out = ca_pem.trim_end().to_string();
     out.push('\n');
@@ -90,7 +72,6 @@ fn pem(der: &[u8]) -> String {
     out
 }
 
-/// What the instance records as installed: a reissued cert differs.
 pub fn fingerprint(ca_pem: &str) -> String {
     hex::encode(&Sha256::digest(ca_pem.as_bytes())[..])
 }

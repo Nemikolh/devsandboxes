@@ -1,7 +1,10 @@
 /// <reference types="node" />
 
 // Mirrors the serde output of the Rust CLI's `--json` verbs (src/snapshot.rs,
-// src/runtime/mod.rs). Rust `Option<T>` serializes as `T | null`.
+// src/runtime/mod.rs) and, under *Daemon API*, the host daemon's JSON-lines API
+// over `devsandbox api --stdio` (docs/reference/api.md): the serde structs in
+// src/serve/{api,proto,forwards}.rs, which a Rust test (src/serve/dts.rs) checks
+// against their interfaces here. Rust `Option<T>` serializes as `T | null`.
 
 /** JSON envelope version this package understands. */
 export declare const SCHEMA: 1;
@@ -511,11 +514,6 @@ export declare const service: {
 
 // ---------------------------------------------------------------------------
 // Daemon API
-
-// The host daemon's JSON-lines API (docs/reference/api.md), over `devsandbox api
-// --stdio`. Mirrors the serde structs in src/serve/{api,proto,forwards}.rs;
-// a Rust test (src/serve/dts.rs) fails when a wire struct and its interface
-// here disagree.
 
 /** The API protocol number this package speaks; `connect()` rejects any other. */
 export declare const PROTOCOL: 1;
@@ -1816,7 +1814,6 @@ export interface StopParams extends VerbParams {
   detach?: boolean;
 }
 
-/** `rm` params. */
 export interface RmParams extends VerbParams {
   instance: string;
   /** `true` deletes the branch, `false` keeps it; absent: merged or gone branches go, local work stays. */
@@ -2262,7 +2259,6 @@ export interface ApiInbox {
   markNotifyRead: (target: NotifyTarget) => Promise<void>;
 }
 
-/** `instances.*` methods. */
 export interface ApiInstances {
   /** The {@link status} snapshot of config root `dir` (resolved against `process.cwd()`), full depth. */
   list: (dir: string) => Promise<InstancesList>;

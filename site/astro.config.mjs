@@ -1,4 +1,10 @@
 // @ts-check
+// Paths resolve from this file, not the cwd, so `astro build --root site`
+// works too. `astro dev` restarts on edits to the local modules imported
+// here, not only this file. `/architecture` is for contributors, reached by
+// URL only, so it stays out of the sitemap. Rolldown's warning that bundling
+// may drop Astro's own `"use astro:head-inject"` marker (once per MDX file;
+// upstream and harmless) is silenced, and only that one.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import mdx from '@astrojs/mdx';
@@ -13,21 +19,20 @@ import { dropSourceTitle, headingAnchors, tableKeyWeight, tableScroll } from './
 import { pagefind } from './src/lib/pagefind-integration.ts';
 import { devsandboxesTheme } from './src/lib/shiki-theme.ts';
 
-// Resolved from this file, not the cwd, so `astro build --root site` works too.
 const version = packageVersion(readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8'));
-// The local modules imported above: `astro dev` restarts on their edits, not only this file's.
-const deps = configDeps(fileURLToPath(import.meta.url));
+const localImports = configDeps(fileURLToPath(import.meta.url));
+const CONTRIBUTOR_PAGES = '/architecture';
+const ASTRO_HEAD_INJECT_MARKER = '"use astro:head-inject"';
 
 export default defineConfig({
   site: 'https://devsandboxes.com',
   redirects: { '/docs/host-daemon': '/docs/machines', '/examples/ssh-and-git-push': '/examples/credentials' },
-  // `/architecture` is for contributors, reached by URL only: kept out of the sitemap.
-  integrations: [mdx(), sitemap({ filter: (page) => !new URL(page).pathname.startsWith('/architecture') }), pagefind(), watchConfigDeps(deps)],
+  integrations: [mdx(), sitemap({ filter: (page) => !new URL(page).pathname.startsWith(CONTRIBUTOR_PAGES) }), pagefind(), watchConfigDeps(localImports)],
   markdown: {
     processor: satteri({ hastPlugins: [dropSourceTitle(), headingAnchors(), tableKeyWeight(), tableScroll()] }),
     shikiConfig: {
       theme: devsandboxesTheme,
-      transformers: [codeChrome(), agentCode(), configDepsStamp(deps)],
+      transformers: [codeChrome(), agentCode(), configDepsStamp(localImports)],
     },
   },
   vite: {
@@ -37,12 +42,7 @@ export default defineConfig({
     build: {
       rolldownOptions: {
         onwarn(warning, warn) {
-          // Astro's content-assets plugin prefixes every MDX entry's
-          // `?astroPropagatedAssets` module with a `"use astro:head-inject"`
-          // marker that Astro reads itself; rolldown warns that bundling may
-          // drop it, once per MDX file. Upstream and harmless, so drop exactly
-          // that warning.
-          if (warning.code === 'MODULE_LEVEL_DIRECTIVE' && warning.message.includes('"use astro:head-inject"')) return;
+          if (warning.code === 'MODULE_LEVEL_DIRECTIVE' && warning.message.includes(ASTRO_HEAD_INJECT_MARKER)) return;
           warn(warning);
         },
       },

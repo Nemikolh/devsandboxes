@@ -48,7 +48,9 @@ Still local:
 
 Without a daemon the tree says why (or keeps the last snapshot, marked
 stale), verbs fail with "needs devsandbox serve", and the Inbox
-works on the store alone.
+works on the store alone. A snapshot older than `tui::data::STALE_AFTER_SECS`
+(10 s) is marked stale too: the daemon pushes every collection every 2 s,
+changed or not, so that age means collection is slow or failing.
 
 ## Threads
 

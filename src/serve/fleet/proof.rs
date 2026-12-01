@@ -1,39 +1,33 @@
 //! A peer link's proof of both members' keys (docs/architecture/daemon/fleet.md,
-//! *Peer links*; fleet plan step 10a.4, decisions 44-46, 50-52): run by
-//! `link::opener_with` / `link::answerer_with` right after the `Hello`s,
-//! on the raw byte pipe before the mux, when their `Endpoint` carries an
-//! [`Auth`].
+//! *Peer links*): run by `link::opener_with` / `link::answerer_with` right
+//! after the `Hello`s, on the raw byte pipe before the mux, when their
+//! `Endpoint` carries an [`Auth`].
 //!
-//! Each message is a `u32` big-endian length, then a tag byte (`0` a
-//! message, `1` a refusal whose body says why in UTF-8), then the body,
-//! within a bound per round. The opener writes each round's message first
-//! and then reads the answerer's; the answerer reads first, then writes, so
-//! neither end ever blocks writing while the other does too. An end that
-//! refuses writes its refusal in place of its next message; the peer
-//! reports it as the peer's refusal.
+//! Each message is a `u32` big-endian length, then a tag byte (`0` a message,
+//! `1` a refusal whose body says why in UTF-8), then the body, within a bound
+//! per round. The opener writes each round's message first and then reads the
+//! answerer's; the answerer reads first, then writes, so neither end ever
+//! blocks writing while the other does too. An end that refuses writes its
+//! refusal in place of its next message.
 //!
-//! 1. `hello`: the member name, a 32-byte nonce from the OS RNG, the
-//!    membership log's [`Head`]. The name must be the one this end expects
-//!    (the dialer's entry name, `fleet-link`'s `--peer`); the heads are
+//! 1. `hello`: the member name, a 32-byte nonce, the membership log's
+//!    [`Head`]. The name must be the one this end expects; the heads are
 //!    compared ([`membership::compare`]): another fleet's or a fork refuses
-//!    the link, logged.
+//!    the link.
 //! 2. `sync`: what the peer lacks, as [`Wire`] JSON: the entries past its
 //!    head when ours is ahead, and every introduction held. The end behind
-//!    extends a copy of its log ([`Log::extend`](membership::Log::extend):
-//!    each entry authority-signed and chained to its head, so any member
-//!    can carry them) and holds the introductions that check; one that
-//!    doesn't is logged and dropped. Then it resolves the peer's name to a
-//!    key: a member's in the log, else a held introduction's (the peer is
-//!    capped, `Proven::introduced_by`). An unknown name is refused.
+//!    extends a copy of its log (each entry authority-signed and chained, so
+//!    any member can carry them) and holds the introductions that check.
+//!    Then it resolves the peer's name to a key: a member's in the log, else
+//!    a held introduction's (the peer is capped). An unknown name is refused.
 //! 3. `proof`: the end's public key and its signature, in [`DOMAIN`], over
-//!    the [`transcript`] (both names, nonces, `Hello`s and heads) and its
-//!    own role. The key must be the one the name resolved to (a revoked one
-//!    says so), the signature must verify. An end with a pending rotation
-//!    (`member.key.next`) proves with the next key when the log it just
-//!    merged lists it so (the peer carried the signed `rotate`), else with
-//!    its key.
-//! 4. `confirm`: the opener's verdict on the answerer's proof (empty, or a
-//!    refusal), so both ends agree the link is proven before either serves.
+//!    the [`transcript`] (both names, nonces, `Hello`s and heads) and its own
+//!    role, so neither end's signature serves as the other's. The key must be
+//!    the one the name resolved to (a revoked one says so). An end with a
+//!    pending rotation proves with the next key when the log it just merged
+//!    lists it so, else with its key.
+//! 4. `confirm`: the opener's verdict on the answerer's proof, so both ends
+//!    agree the link is proven before either serves.
 //!
 //! What the end behind received comes back as [`Proven::newer`], for the
 //! caller to store through its daemon (`membership.adopt`).
@@ -50,22 +44,16 @@ use super::membership::{self, Compare, Head, Stored, Wire};
 use super::membership_api::{lists, settle};
 use super::update;
 
-/// The domain a link proof's signature is made in.
 pub const DOMAIN: &str = "devsandbox/link/v1";
 
-/// The bound of a `hello`, `proof` or `confirm` message's body.
 const SMALL: usize = 4096;
-/// The bound of a `sync` message's body (entries and introductions as JSON).
 const SYNC_LIMIT: usize = 8 << 20;
 
 pub(crate) const MESSAGE: u8 = 0;
 pub(crate) const REFUSAL: u8 = 1;
 
-/// What every refusal for a missing identity ends with (decision 52).
 const MAKE_AGAIN: &str = "a fleet link proves both members' keys against the fleet's membership log: make the fleet again with `devsandbox machine add`";
 
-/// This member as a link proves it: its name, its key, its stored log, and
-/// a pending rotation's next key.
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub name: String,
@@ -75,12 +63,6 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// This host's identity, read now (each link reads it at its start):
-    /// the name `member.toml` at `member_toml` gives (else `hostname`'s),
-    /// `member.key` and `membership.json` next to it (a pending rotation the
-    /// log lists settled first: `membership_api::settle`). No key, no log, or
-    /// a log that doesn't list this host under that name and key is an
-    /// error naming the fix.
     pub fn load(member_toml: &Path, hostname: &str) -> Result<Identity> {
         let name = member::load(member_toml)?.unwrap_or_default().name_or(hostname)?;
         let key_path = member::key_path(member_toml);
@@ -99,16 +81,10 @@ impl Identity {
         Ok(Identity { name, key, stored, next })
     }
 
-    /// This member's public keys: its key's, then a pending rotation's next
-    /// key's (what a log names it by once the rotation is in).
     pub fn public_keys(&self) -> Vec<PublicKey> {
         std::iter::once(&self.key).chain(&self.next).map(|k| k.public_key()).collect()
     }
 
-    /// The key to prove with against `merged` (the log after this link's
-    /// sync): the pending next one when `merged` lists this host under it,
-    /// else the key. A routed stream's destination proves with the key
-    /// this picks against its own stored log (`fleet::route::Here`).
     pub(crate) fn signer_for(&self, merged: &Stored) -> &SigningKey {
         match &self.next {
             Some(next) if lists(merged, &self.name, &next.public_key()) => next,
@@ -117,17 +93,12 @@ impl Identity {
     }
 }
 
-/// What one end of a link proves, and whom it expects.
 pub struct Auth {
     pub identity: Identity,
-    /// The peer's member name: the dialer's registry entry, `fleet-link`'s
-    /// `--peer`.
     pub expect: String,
-    /// Where refusals worth a line go (a fork, a dropped introduction).
     pub log: fn(&str),
 }
 
-/// Which end of the link this is (`link`'s roles).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Opener,
@@ -150,20 +121,14 @@ impl Side {
     }
 }
 
-/// A peer that proved its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proven {
     pub name: String,
     pub key: PublicKey,
-    /// Who introduced it, when the log doesn't list it yet (capped,
-    /// decision 46).
     pub introduced_by: Option<String>,
-    /// Our stored log and introductions with what the peer carried, when
-    /// that changed them: for the daemon to adopt.
     pub newer: Option<Stored>,
 }
 
-/// One end's `hello` message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Hello {
     name: String,
@@ -171,7 +136,6 @@ struct Hello {
     head: Head,
 }
 
-/// `field` length-prefixed (u32 big-endian) onto `out`.
 pub(crate) fn put(out: &mut Vec<u8>, field: &[u8]) {
     let len = u32::try_from(field.len()).expect("a link proof field under 4 GiB");
     out.extend_from_slice(&len.to_be_bytes());
@@ -186,7 +150,6 @@ fn put_head(out: &mut Vec<u8>, head: &Head) {
     put(out, &h);
 }
 
-/// Reads [`put`]'s fields back, refusing anything short or left over.
 pub(crate) struct Fields<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Fields<'a> {
@@ -202,7 +165,6 @@ impl<'a> Fields<'a> {
         self.next()?.try_into().map_err(|_| anyhow!("a field of the wrong size"))
     }
 
-    /// Whether every field has been read.
     pub(crate) fn done(&self) -> bool {
         self.0.is_empty()
     }
@@ -239,7 +201,6 @@ impl Hello {
     }
 }
 
-/// sha256 of a `Hello` frame's hash string and caps.
 fn hello_digest(hello: &str, caps: u32) -> [u8; 32] {
     let mut out = Vec::new();
     put(&mut out, hello.as_bytes());
@@ -247,9 +208,6 @@ fn hello_digest(hello: &str, caps: u32) -> [u8; 32] {
     Sha256::digest(out).into()
 }
 
-/// What both ends sign: the opener's then the answerer's name, nonce,
-/// `Hello` digest (its hash string and caps) and head, each
-/// length-prefixed.
 fn transcript(opener: (&Hello, [u8; 32]), answerer: (&Hello, [u8; 32])) -> Vec<u8> {
     let mut out = Vec::new();
     for (h, digest) in [opener, answerer] {
@@ -261,8 +219,6 @@ fn transcript(opener: (&Hello, [u8; 32]), answerer: (&Hello, [u8; 32])) -> Vec<u
     out
 }
 
-/// What `side` signs: the transcript and its own role, so neither end's
-/// signature serves as the other's.
 fn signed(transcript: &[u8], side: Side) -> Vec<u8> {
     let mut out = transcript.to_vec();
     put(&mut out, side.tag());
@@ -278,22 +234,17 @@ pub(crate) fn write_raw(w: &mut impl Write, tag: u8, body: &[u8]) -> Result<()> 
     Ok(())
 }
 
-/// One message read off the pipe ([`read_frame`]).
 pub(crate) enum Frame {
     Message(Vec<u8>),
-    /// The other end's refusal: why, in its words.
     Refusal(String),
 }
 
-/// Why [`read_frame`] read no [`Frame`], for its caller to word.
 pub(crate) enum Bad {
     Closed(std::io::Error),
-    /// A length of 0 or over the bound (tag byte included).
     Size(usize),
     Tag(u8),
 }
 
-/// One message, bounded by `limit` (its body; the tag byte comes on top).
 pub(crate) fn read_frame(r: &mut impl Read, limit: usize) -> Result<Frame, Bad> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).map_err(Bad::Closed)?;
@@ -310,8 +261,6 @@ pub(crate) fn read_frame(r: &mut impl Read, limit: usize) -> Result<Frame, Bad> 
     }
 }
 
-/// One message, bounded by `limit`: its body, or the peer's refusal as an
-/// error.
 fn read_raw<R: Read>(r: &mut R, limit: usize, peer: &str) -> Result<Vec<u8>> {
     match read_frame(r, limit) {
         Ok(Frame::Message(body)) => Ok(body),
@@ -322,9 +271,6 @@ fn read_raw<R: Read>(r: &mut R, limit: usize, peer: &str) -> Result<Vec<u8>> {
     }
 }
 
-/// The ordered exchange of one round's messages (module doc), each read
-/// with `read` (its words for a close or a refusal: [`read_raw`]'s here,
-/// `route`'s for a routed opening).
 pub(crate) struct Chan<'a, R, W> {
     pub(crate) side: Side,
     pub(crate) r: &'a mut R,
@@ -334,7 +280,6 @@ pub(crate) struct Chan<'a, R, W> {
 }
 
 impl<R: Read, W: Write> Chan<'_, R, W> {
-    /// Write ours (or our refusal, which ends the proof with `Err(why)`).
     pub(crate) fn send(&mut self, ours: Result<Vec<u8>, String>) -> Result<()> {
         match ours {
             Ok(body) => write_raw(self.w, MESSAGE, &body),
@@ -345,8 +290,6 @@ impl<R: Read, W: Write> Chan<'_, R, W> {
         }
     }
 
-    /// One round: the opener writes then reads, the answerer reads then
-    /// writes.
     pub(crate) fn exchange(&mut self, ours: Result<Vec<u8>, String>, limit: usize) -> Result<Vec<u8>> {
         match self.side {
             Side::Opener => {
@@ -362,8 +305,6 @@ impl<R: Read, W: Write> Chan<'_, R, W> {
     }
 }
 
-/// What `stored` sends a peer at `theirs` ([`Compare`] says how ours stands
-/// to it): the entries it lacks when ours is ahead, and our introductions.
 fn sync_for(stored: &Stored, cmp: Compare, theirs: Head) -> Wire {
     let entries = match cmp {
         Compare::Ahead => stored.log.entries_after(theirs.len).to_vec(),
@@ -372,10 +313,6 @@ fn sync_for(stored: &Stored, cmp: Compare, theirs: Head) -> Wire {
     Wire { entries, introductions: stored.introductions.clone() }
 }
 
-/// `stored` with what a peer at `theirs` sent (`wire`): its entries
-/// continuing ours (an error when they don't, or don't reach its head
-/// while ours is behind), then its introductions the result doesn't settle,
-/// each held if it checks (else `log`ged and dropped).
 fn merge(stored: &Stored, cmp: Compare, theirs: Head, wire: Wire, peer: &str, log: fn(&str)) -> Result<Stored> {
     let mut merged = stored.clone();
     if !wire.entries.is_empty() {
@@ -397,8 +334,6 @@ fn merge(stored: &Stored, cmp: Compare, theirs: Head, wire: Wire, peer: &str, lo
     Ok(merged)
 }
 
-/// `name`'s key in `stored`: a member's in the log, else a held
-/// introduction's (with its introducer).
 pub(crate) fn resolve(stored: &Stored, name: &str) -> Option<(PublicKey, Option<String>)> {
     let m = stored.log.membership()?;
     if let Some(key) = m.key_of(name) {
@@ -422,9 +357,6 @@ fn decode_proof(body: &[u8]) -> Result<(PublicKey, Signature)> {
     Ok((key, sig))
 }
 
-/// The peer's proof checked: its key is the one its name resolved to (a
-/// revoked one, or another, refused) and it signed `message` with it in
-/// `domain`.
 pub(crate) fn check_proof(
     body: &[u8],
     expected: &PublicKey,
@@ -446,9 +378,6 @@ pub(crate) fn check_proof(
     Ok(key)
 }
 
-/// Both keys proven over `r`/`w` from `side` (module doc): `ours` this
-/// end's `Hello` (its hash string and caps), `theirs` the peer's. An error
-/// says why the link is refused (by this end or the peer).
 pub fn prove(side: Side, r: &mut impl Read, w: &mut impl Write, auth: &Auth, ours: (&str, u32), theirs: (&str, u32)) -> Result<Proven> {
     let id = &auth.identity;
     let peer = auth.expect.as_str();
@@ -457,7 +386,6 @@ pub fn prove(side: Side, r: &mut impl Read, w: &mut impl Write, auth: &Auth, our
     getrandom::fill(&mut nonce).map_err(|e| anyhow!("cannot read the OS random source: {e}"))?;
     let mine = Hello { name: id.name.clone(), nonce, head: id.stored.log.head() };
 
-    // 1. hello.
     let body = chan.exchange(Ok(mine.encode()), SMALL)?;
     let them = Hello::decode(&body).map_err(|e| anyhow!("`{peer}`'s key proof hello is malformed: {e:#}"))?;
     let cmp = membership::compare(&id.stored.log, them.head);
@@ -472,7 +400,6 @@ pub fn prove(side: Side, r: &mut impl Read, w: &mut impl Write, auth: &Auth, our
         serde_json::to_vec(&sync_for(&id.stored, cmp, them.head)).map_err(|e| format!("cannot encode the membership sync: {e}"))
     };
 
-    // 2. sync.
     let body = chan.exchange(checked, SYNC_LIMIT)?;
     let resolved = serde_json::from_slice::<Wire>(&body)
         .map_err(|e| format!("`{peer}`'s membership sync is malformed: {e}"))
@@ -482,7 +409,6 @@ pub fn prove(side: Side, r: &mut impl Read, w: &mut impl Write, auth: &Auth, our
             None => Err(format!("`{peer}` is neither a member of this fleet's membership log nor introduced to it")),
         });
 
-    // 3. proof.
     let (o, a) = match side {
         Side::Opener => ((&mine, hello_digest(ours.0, ours.1)), (&them, hello_digest(theirs.0, theirs.1))),
         Side::Answerer => ((&them, hello_digest(theirs.0, theirs.1)), (&mine, hello_digest(ours.0, ours.1))),
@@ -497,7 +423,6 @@ pub fn prove(side: Side, r: &mut impl Read, w: &mut impl Write, auth: &Auth, our
             let resolved = resolved;
             let theirs_proof = chan.exchange(resolved.as_ref().map(|(merged, _)| proof(merged)).map_err(Clone::clone), SMALL)?;
             let (merged, found) = resolved.expect("refused above otherwise");
-            // 4. confirm: our verdict on theirs.
             let verdict = check_proof(&theirs_proof, &found.0, &merged, peer, DOMAIN, &signed(&t, side.other()));
             chan.send(verdict.map(|_| Vec::new()))?;
             (merged, found)
@@ -516,9 +441,6 @@ pub fn prove(side: Side, r: &mut impl Read, w: &mut impl Write, auth: &Auth, our
     Ok(Proven { name: peer.to_string(), key: expected, introduced_by, newer })
 }
 
-/// Why a link ends after `newer` was adopted: the control plane its log names isn't
-/// the one this end's `Hello` (`hello`) said, so both ends redial saying
-/// it. `None` when it is.
 pub fn control_plane_moved(hello: &str, newer: &Stored) -> Option<String> {
     let control_plane = &newer.log.membership()?.control_plane;
     (update::control_plane_of(hello) != Some(control_plane.as_str()))
@@ -540,7 +462,6 @@ pub mod tests {
         key(n).public_key()
     }
 
-    /// `lap` (key 1) the authority, `box` (key 2) the control plane; fleet id `id`.
     fn two(id: u8) -> Stored {
         let mut log = Log::default();
         log.append(Op::genesis_with_id([id; 16], "lap", pk(1), "box"), "lap", &key(1)).unwrap();
@@ -560,7 +481,6 @@ pub mod tests {
     const HELLO_O: (&str, u32) = ("o hello", 1);
     const HELLO_A: (&str, u32) = ("a hello", 2);
 
-    /// The opener (`o`) and the answerer (`a`) proving over a socket pair.
     pub fn run(o: Auth, a: Auth) -> (Result<Proven>, Result<Proven>) {
         let (os, as_) = UnixStream::pair().unwrap();
         let opener = std::thread::spawn(move || {
@@ -588,12 +508,10 @@ pub mod tests {
 
     #[test]
     fn a_wrong_key_for_the_name_is_refused() {
-        // `box` signs with key 9: the log says key 2.
         let (o, a) = run(auth("box", 9, two(1), "lap"), auth("lap", 1, two(1), "box"));
         let a = err(a);
         assert!(a.contains("`box` proved key") && a.contains("not its key"), "{a}");
         assert!(err(o).contains("`lap` refused the link: `box` proved key"));
-        // The answerer's wrong key: the opener's confirm refuses it.
         let (o, a) = run(auth("box", 2, two(1), "lap"), auth("lap", 9, two(1), "box"));
         assert!(err(o).contains("`lap` proved key"));
         assert!(err(a).contains("`box` refused the link: `lap` proved key"));
@@ -611,14 +529,12 @@ pub mod tests {
 
     #[test]
     fn a_revoked_key_is_refused() {
-        // `pi` (key 3) revoked, then added back with key 4; the old key proves.
         let s = with(with(with(two(1), Op::Add { name: "pi".into(), key: pk(3) }), Op::Revoke { name: "pi".into(), key: pk(3) }), Op::Add {
             name: "pi".into(),
             key: pk(4),
         });
         let (_, a) = run(auth("pi", 3, s.clone(), "lap"), auth("lap", 1, s.clone(), "pi"));
         assert!(err(a).contains("which is revoked"));
-        // Revoked and gone: an unknown name.
         let gone = with(with(two(1), Op::Add { name: "pi".into(), key: pk(3) }), Op::Revoke { name: "pi".into(), key: pk(3) });
         let (_, a) = run(auth("pi", 3, gone.clone(), "lap"), auth("lap", 1, gone, "pi"));
         assert!(err(a).contains("neither a member"));
@@ -630,13 +546,11 @@ pub mod tests {
         let g = s.log.membership().unwrap().genesis;
         let mut new = s.clone();
         new.introduce(Introduction::sign(&g, "new", pk(5), "box", &key(2))).unwrap();
-        // `lap` doesn't hold the introduction: `new` carries it.
         let (o, a) = run(auth("new", 5, new.clone(), "lap"), auth("lap", 1, s.clone(), "new"));
         let a = a.unwrap();
         assert_eq!((a.key, a.introduced_by.as_deref()), (pk(5), Some("box")));
         assert_eq!(a.newer, Some(new.clone()), "the introduction to hold");
         assert_eq!(o.unwrap().newer, None);
-        // An introduction by a capped member doesn't check: dropped, the name unknown.
         let mut by_new = new.clone();
         by_new.introductions.push(Introduction::sign(&g, "x", pk(6), "new", &key(5)));
         let (_, a) = run(auth("x", 6, by_new, "lap"), auth("lap", 1, s, "x"));
@@ -650,7 +564,6 @@ pub mod tests {
         let (o, a) = run(auth("box", 2, s.clone(), "lap"), auth("lap", 1, ahead.clone(), "box"));
         assert_eq!(o.unwrap().newer, Some(ahead.clone()));
         assert_eq!(a.unwrap().newer, None);
-        // The peer exists only in the newer entries: resolved after them.
         let (o, a) = run(auth("pi", 3, ahead.clone(), "lap"), auth("lap", 1, s.clone(), "pi"));
         assert_eq!(a.unwrap().newer, Some(ahead.clone()));
         assert_eq!(o.unwrap().newer, None);
@@ -671,8 +584,6 @@ pub mod tests {
         assert!(err(a).contains("another fleet's"));
     }
 
-    /// An opener played by hand: the real `hello` and `sync`, then `proof`
-    /// as `forge` makes it from the transcript the answerer signs.
     fn forged(forge: impl FnOnce(&[u8]) -> Vec<u8> + Send + 'static) -> String {
         let (os, as_) = UnixStream::pair().unwrap();
         let s = two(1);
@@ -684,8 +595,6 @@ pub mod tests {
             write_raw(&mut w, MESSAGE, br#"{"entries":[]}"#).unwrap();
             read_raw(&mut r, SYNC_LIMIT, "lap").unwrap();
             let t = transcript((&mine, hello_digest(HELLO_O.0, HELLO_O.1)), (&them, hello_digest(HELLO_A.0, HELLO_A.1)));
-            // The answerer may refuse at the length (oversize) and hang up
-            // before the body is written: the test asserts its refusal.
             let _ = write_raw(&mut w, MESSAGE, &forge(&t));
             let _ = read_raw(&mut r, SMALL, "lap");
         });
@@ -698,14 +607,12 @@ pub mod tests {
 
     #[test]
     fn a_tampered_proof_is_refused() {
-        // The signature's bytes changed.
         let e = forged(|t| {
             let mut sig = key(2).sign(DOMAIN, &signed(t, Side::Opener)).to_bytes();
             sig[3] ^= 1;
             encode_proof(&pk(2), &Signature::from_bytes(sig))
         });
         assert!(e.contains("doesn't verify"), "{e}");
-        // Another transcript (another nonce), the answerer's role, another domain.
         let e = forged(|t| {
             let mut t = t.to_vec();
             t[10] ^= 1;
@@ -716,7 +623,6 @@ pub mod tests {
         assert!(e.contains("doesn't verify"), "reflected: {e}");
         let e = forged(|t| encode_proof(&pk(2), &key(2).sign(membership::ROTATE_DOMAIN, &signed(t, Side::Opener))));
         assert!(e.contains("doesn't verify"), "{e}");
-        // Malformed, oversize.
         assert!(forged(|_| b"junk".to_vec()).contains("malformed"));
         let e = forged(|_| vec![0; SMALL + 1]);
         assert!(e.contains("key proof message of"), "{e}");
@@ -743,8 +649,6 @@ pub mod tests {
         assert_eq!((id.name.as_str(), id.key.public_key()), ("box", k.public_key()));
         assert!(id.next.is_none());
 
-        // A pending rotation: carried while the log lists the key; promoted
-        // once it lists the next one; neither listed is refused as before.
         use crate::serve::fleet::identity::KeyStore as _;
         let store = FileKeyStore::new(member::key_path(&toml));
         let next = store.next_key().unwrap();
@@ -760,10 +664,6 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `box` (2) has a pending next key (9) and a log behind `lap`'s, whose
-    /// last entry rotates box to 9: the merged log lists box under 9, so box
-    /// proves with it and lap accepts; its old key is refused as revoked.
-    /// Before the rotate is in, box proves with its key.
     #[test]
     fn a_pending_rotation_proves_with_the_key_the_merged_log_lists() {
         let s = two(1);
@@ -775,16 +675,13 @@ pub mod tests {
             a.identity.next = Some(key(9));
             a
         };
-        // box opens, then answers.
         let (o, a) = run(pending(s.clone()), auth("lap", 1, rotated.clone(), "box"));
         let (o, a) = (o.unwrap(), a.unwrap());
         assert_eq!((a.key, o.newer.as_ref()), (pk(9), Some(&rotated)));
         let (o, a) = run(auth("lap", 1, rotated.clone(), "box"), pending(s.clone()));
         assert_eq!((o.unwrap().key, a.unwrap().newer), (pk(9), Some(rotated.clone())));
-        // No next key: the old one is refused as revoked.
         let (_, a) = run(auth("box", 2, s.clone(), "lap"), auth("lap", 1, rotated.clone(), "box"));
         assert!(err(a).contains("which is revoked"));
-        // The rotate not in: box proves with its key, next pending.
         let (o, a) = run(pending(s.clone()), auth("lap", 1, s.clone(), "box"));
         assert_eq!((o.unwrap().newer, a.unwrap().key), (None, pk(2)));
     }

@@ -25,42 +25,29 @@ use crate::credentials::store::Secret;
 
 const MAX_BODY: u64 = 1024 * 1024;
 
-/// Whose credential a lookup goes out with, and where.
 #[derive(Debug, Clone, Copy)]
 pub struct Via<'a> {
     pub credential: &'a str,
-    /// The call's upstream host: an org's id is the region's that answers.
     pub upstream: &'a str,
-    /// The approved claim marks `upstream` private.
     pub private: bool,
-    /// The claim's slot the call carried the phantom in.
     pub slot: &'a Slot,
 }
 
-/// What the home asks the upstream. `None`: no answer naming an id.
 pub trait Lookup {
-    /// `orgs.resolve` for `slug`, its `orgs.id` field.
     fn id_of(&self, via: &Via<'_>, orgs: &claim::Orgs, slug: &str) -> Option<String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
     In,
-    /// The credential's, left out by the config's `access.<kind>.orgs`:
-    /// the slug as the credential spells it.
     NotInConfig(String),
     Out,
 }
 
-/// Sentry's slugs are never all digits, so such a value is an id.
 pub fn is_id(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// `value` (a path segment or a list element's field) against `allowed`,
-/// the credential's `credential` set narrowed by the config: an allowed
-/// slug in any case, or the id of one. An id is matched only by resolving
-/// the credential's own slugs, allowed ones first.
 pub fn place(value: &str, credential: &[String], allowed: &[String], id_of: &dyn Fn(&str) -> Option<String>) -> Place {
     let same = |a: &String| a.eq_ignore_ascii_case(value);
     if allowed.iter().any(same) {
@@ -84,8 +71,6 @@ pub fn place(value: &str, credential: &[String], allowed: &[String], id_of: &dyn
     Place::Out
 }
 
-/// The credential's orgs, narrowed by the config's `access.<kind>.orgs`
-/// when it names any.
 pub fn allowed(credential: &[String], config: &[String]) -> Vec<String> {
     credential
         .iter()
@@ -94,17 +79,12 @@ pub fn allowed(credential: &[String], config: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// `orgs.resolve`'s path for `slug`. `None` for a slug that isn't one
-/// segment of letters, digits, `_` and `-`: a hand-edited
-/// `credentials.toml` never steers the credential to another route.
 pub fn resolve_path(orgs: &claim::Orgs, slug: &str) -> Option<String> {
     let claim::Route::Http { path, .. } = &orgs.resolve else { return None };
     let safe = !slug.is_empty() && slug.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
     safe.then(|| path.replace(&orgs.var, slug))
 }
 
-/// `field` of a JSON object: Sentry answers ids as strings, a number is
-/// taken too.
 pub fn parse_id(body: &[u8], field: &str) -> Option<String> {
     let doc: Value = serde_json::from_slice(body).ok()?;
     let id = match doc.get(field)? {
@@ -115,13 +95,10 @@ pub fn parse_id(body: &[u8], field: &str) -> Option<String> {
     is_id(&id).then_some(id)
 }
 
-/// One credentialed `GET` to `via.upstream`.
 pub trait Transport {
     fn get(&self, via: &Via<'_>, path: &str) -> io::Result<Answer>;
 }
 
-/// Answers per (credential, upstream, slug) until their expiry: what a
-/// credential sees is its own, and a region answers for its own orgs.
 #[derive(Default)]
 pub struct Cache {
     map: HashMap<(String, String, String), (Option<String>, u64)>,
@@ -143,7 +120,6 @@ impl Cache {
     }
 }
 
-/// The lookup `serve` runs: [`Cache`] in front of a [`Transport`].
 pub struct Live<'a> {
     pub cache: &'a Mutex<Cache>,
     pub transport: &'a dyn Transport,
@@ -168,9 +144,6 @@ impl Lookup for Live<'_> {
     }
 }
 
-/// [`Transport`] over the broker's upstream client, the token in the
-/// claim's slot: `authorities` dialed instead of an upstream (tests' local
-/// servers), `private_hosts` dialed despite a private address.
 pub struct Https<'a> {
     pub upstream: &'a Upstream,
     pub authorities: &'a HashMap<String, String>,
@@ -244,9 +217,8 @@ mod tests {
         assert_eq!(place("11", &cred, &narrowed, &ids), Place::In);
         assert_eq!(place("33", &cred, &narrowed, &ids), Place::Out);
         assert_eq!(place("11", &cred, &narrowed, &|_| None), Place::Out, "a failed lookup is no match");
-        // `Beta` resolved as the credential spells it.
-        let spelled = |slug: &str| (slug == "Beta").then(|| "22".to_string());
-        assert_eq!(place("22", &cred, &narrowed, &spelled), Place::NotInConfig("Beta".into()));
+        let beta_as_the_credential_spells_it = |slug: &str| (slug == "Beta").then(|| "22".to_string());
+        assert_eq!(place("22", &cred, &narrowed, &beta_as_the_credential_spells_it), Place::NotInConfig("Beta".into()));
         assert!(!is_id("") && !is_id("1a") && is_id("007"));
     }
 

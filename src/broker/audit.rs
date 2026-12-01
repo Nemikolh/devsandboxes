@@ -13,7 +13,6 @@ use std::sync::Mutex;
 use serde::Serialize;
 
 pub const FILE: &str = "access.log";
-/// Past this, the next line first moves the file to `access.log.1`.
 pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -27,21 +26,14 @@ pub struct Line {
     pub method: String,
     pub route: String,
     pub scope: Option<String>,
-    /// `allow`, `uninjected`, `outside`, `refused`, `pending`, `denied`,
-    /// `leak` or `error`; a package cache request's (kind `packages`) is
-    /// `hit`, `stored`, `peer`, `missed` or `passed`.
     pub verdict: String,
     pub reason: Option<String>,
     pub status: u16,
-    /// `own`, `other-claim`, `foreign`: whose phantom the call carried.
     pub phantom: Option<&'static str>,
-    /// The credential's token was renewed for this call; omitted when not.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub refreshed: bool,
-    /// The permission request the call was held on, or refused naming.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
-    /// How its hold ended: an `asks::Answer::marker`, or `timeout`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decided: Option<&'static str>,
 }
@@ -53,7 +45,6 @@ pub struct Audit {
 }
 
 impl Audit {
-    /// `<data>/access.log`.
     pub fn in_data(data: &Path) -> Audit {
         Audit::new(data.join(FILE), MAX_BYTES)
     }
@@ -62,7 +53,6 @@ impl Audit {
         Audit { path, max, lock: Mutex::new(()) }
     }
 
-    /// Best effort: the call is answered whether or not its line lands.
     pub fn write(&self, line: &Line) {
         let _ = self.try_write(line);
     }
@@ -117,6 +107,31 @@ mod tests {
         assert!(fs::metadata(dir.join(FILE)).unwrap().len() <= 700);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(dir.join(FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unset_optional_fields_are_omitted() {
+        let dir = std::env::temp_dir().join(format!("dsv-audit-omit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let audit = Audit::new(dir.join(FILE), MAX_BYTES);
+        audit.write(&Line::default());
+        let text = fs::read_to_string(dir.join(FILE)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        for key in ["refreshed", "request", "decided"] {
+            assert!(v.get(key).is_none(), "{key}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unwritable_log_never_fails_the_call() {
+        let dir = std::env::temp_dir().join(format!("dsv-audit-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("file");
+        fs::write(&blocker, "").unwrap();
+        Audit::new(blocker.join(FILE), MAX_BYTES).write(&Line::default());
         let _ = fs::remove_dir_all(&dir);
     }
 }

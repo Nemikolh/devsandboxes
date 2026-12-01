@@ -4,12 +4,15 @@
 //! - Quick calls with `machine` ([`QUICK`]): the daemon strips it and
 //!   sends the rest over the machine's held link (`service::Handle::forward`;
 //!   a routed machine's over a stream of its own, `fleet::route::connect`);
-//!   the remote's answer is the answer, its error code and data kept.
+//!   the remote's answer is the answer, its error code and data kept. Any
+//!   other non-verb with `machine` is refused, so a client never gets a
+//!   local answer it took for a remote one.
 //! - Verbs with `machine` ([`verb`]): one fresh connection per request, like
 //!   a local verb's one connection, so a long build never holds up the link's
 //!   quick calls (`service::Handle::dial`: on its link, or routed). The
 //!   remote's `output`/`progress` are relayed with `request` rewritten to
-//!   the local id, its answer passed through.
+//!   the local id, its answer passed through. Its params are only checked
+//!   for shape here: whether its `root` exists only the machine can tell.
 //! - Federated `instances.resolve` and `sandboxes.list` (`machines: true`):
 //!   this host and every machine, routed ones included, in parallel, each
 //!   machine given [`FANOUT_WAIT`] to answer; the joins are pure fns over
@@ -33,9 +36,6 @@ use crate::serve::proto::{Notification, Response};
 use crate::serve::snapshots::LinkState;
 use crate::serve::verbs;
 
-/// The non-verb methods that take a `machine`: the ones naming an
-/// instance, a container or a config root. Any other with `machine` is
-/// refused, so a client never gets a local answer it took for a remote one.
 pub const QUICK: &[&str] = &[
     "instances.list",
     "instances.cancel",
@@ -62,30 +62,16 @@ pub fn is_quick(method: &str) -> bool {
     QUICK.contains(&method)
 }
 
-/// The methods whose `machine` names where the work is aimed, not where it
-/// runs: the daemon answers them itself. `forwards.add` binds its listener
-/// here (a forward into a machine's instance is owned by this side,
-/// `docs/architecture/daemon/forwards.md`, *Remote bridges*).
-/// `placements.fetch` fetches back from the machine into this host's
-/// checkout (docs/architecture/daemon/fleet.md, *Fetch-back*).
 pub const HERE: &[&str] = &["forwards.add", "placements.fetch"];
 
 pub fn is_here(method: &str) -> bool {
     HERE.contains(&method)
 }
 
-/// How long a federated call waits for each machine: a link already
-/// up answers well within it; one that isn't connecting costs the caller
-/// this much at most, not `service`'s longer bound.
 pub const FANOUT_WAIT: Duration = Duration::from_secs(5);
-/// A forwarded verb's hello: a lazy start of the remote daemon.
 const HANDSHAKE: Duration = Duration::from_secs(20);
-/// How often a forwarded verb looks at its local client while the remote
-/// is silent.
 const TICK: Duration = Duration::from_millis(50);
 
-/// A request's `machine`: `None` when absent or `null`, else a non-empty
-/// string (`invalid` otherwise).
 pub fn machine_of(params: &Value) -> Result<Option<String>, ApiError> {
     match params.get("machine") {
         None | Some(Value::Null) => Ok(None),
@@ -94,13 +80,10 @@ pub fn machine_of(params: &Value) -> Result<Option<String>, ApiError> {
     }
 }
 
-/// Whether a resolve or sandboxes listing asks every machine.
 pub fn federated(params: &Value) -> bool {
     params.get("machines").and_then(Value::as_bool) == Some(true)
 }
 
-/// `params` as the machine gets them: without `machine`, and without
-/// `machines` (the machine must not fan out to its own machines).
 pub fn strip(mut params: Value) -> Value {
     if let Some(p) = params.as_object_mut() {
         p.remove("machine");
@@ -109,10 +92,6 @@ pub fn strip(mut params: Value) -> Value {
     params
 }
 
-/// `calls` (machine, method, params) in parallel, each on its machine's
-/// link: the remote's response, or why there is none (nothing within
-/// `wait`, a local error). A call still running at the deadline finishes on
-/// its own thread, its answer dropped.
 fn ask_all(links: &Handle, calls: Vec<(String, &'static str, Value)>, wait: Duration) -> Vec<Result<Response, String>> {
     let deadline = Instant::now() + wait;
     let (tx, rx) = mpsc::channel();
@@ -140,11 +119,7 @@ fn ask_all(links: &Handle, calls: Vec<(String, &'static str, Value)>, wait: Dura
     answers.into_iter().map(|a| a.unwrap_or_else(|| Err(late.clone()))).collect()
 }
 
-/// `instances.resolve {name, machines: true}`: `local` (this host's own
-/// answer) joined with every machine's, routed ones' too.
 pub fn resolve_everywhere(params: &Value, local: Result<Value, ApiError>, links: Option<&Handle>) -> Result<Value, ApiError> {
-    // A bad request (no `name`) or an unreadable state fails as it would
-    // locally, before anything goes out.
     if let Err(e) = &local
         && e.code != "not-found"
     {
@@ -163,10 +138,6 @@ pub fn resolve_everywhere(params: &Value, local: Result<Value, ApiError>, links:
     join_resolve(name, local, remotes)
 }
 
-/// The union of this host's resolve answer and each machine's: a remote
-/// match qualified `<machine>/<name>`, all sorted, `found` in the same
-/// order. A machine answering `not-found` has no matches; one that didn't
-/// answer (or failed) is named in the `not-found` when nothing matched.
 fn join_resolve(
     name: &str,
     local: Result<Value, ApiError>,
@@ -212,8 +183,6 @@ fn join_resolve(
     serde_json::to_value(Resolved { matches, found }).map_err(|e| ApiError::internal(e.into()))
 }
 
-/// A resolve answer with `found` filled for every match: an older daemon's
-/// has none, so its matches get no root or sandbox.
 fn resolved(v: Value) -> Resolved {
     let mut r: Resolved = serde_json::from_value(v).unwrap_or(Resolved { matches: Vec::new(), found: Vec::new() });
     r.found = r
@@ -232,18 +201,11 @@ fn resolved(v: Value) -> Resolved {
     r
 }
 
-/// A link's error as one `unreachable` item: without the machine's name
-/// (the item says it) or a second `unreachable:`.
 fn tidy(machine: &str, message: &str) -> String {
     let m = message.strip_prefix(&format!("{machine}: ")).unwrap_or(message);
     m.strip_prefix("unreachable: ").unwrap_or(m).to_string()
 }
 
-/// `sandboxes.list {root, machines: true}`: `local` (this root's entries)
-/// then each machine's roots' (what its link listed, `Handle::entries`), tagged `machine` and `root` (a
-/// routed machine's roots as the control plane's view has them, `snapshots::Routed`).
-/// A machine or root that doesn't answer adds nothing: the result stays an
-/// array, and a client wanting to say why reads `machines.list`.
 pub fn sandboxes_everywhere(local: Result<Value, ApiError>, links: Option<&Handle>) -> Result<Value, ApiError> {
     let local = local?;
     let Some(links) = links else { return Ok(local) };
@@ -271,19 +233,13 @@ fn join_sandboxes(local: Value, remotes: Vec<((String, PathBuf), Result<Response
     Value::Array(out)
 }
 
-/// What a forwarded verb needs from the daemon.
 pub struct VerbCtx<'a> {
-    /// The machines: a fresh stream to one (`Handle::dial`), and why one
-    /// whose link is down is unreachable.
     pub links: &'a Handle,
-    /// The forwarded verbs in flight: an idle holder each, while its ssh runs.
     pub held: &'a AtomicUsize,
-    /// The connection, for log lines.
     pub who: &'a str,
     pub log: fn(&str),
 }
 
-/// One forwarded verb in flight, counted in [`VerbCtx::held`] for its life.
 struct Holding<'a>(&'a AtomicUsize);
 
 impl<'a> Holding<'a> {
@@ -299,23 +255,6 @@ impl Drop for Holding<'_> {
     }
 }
 
-/// Verb `method` on machine `machine` (its `params` still carrying
-/// `machine`): a fresh `API` stream on its link, or a routed machine's
-/// over a route (`service::Handle::dial`), and hello,
-/// then the request minus `machine`, its notifications relayed to `peer`
-/// under local request id `id`. The machine runs it with its daemon's own
-/// env (the link's peer env, `fleet::lent::Peer`), so only the agent is
-/// taken from `env` here: reported to this daemon (`bridge::report_agent`),
-/// which answers the machine's `AGENT` streams from `bridge::host_agent`.
-/// A link that's down fails at once, with why.
-///
-/// `None`: the local client hung up, or this daemon drains. Either way the
-/// connection to the machine is cut, which the remote daemon takes as its
-/// client hanging up: the verb is cancelled there unless `detach`. So,
-/// unlike a local verb, a held non-`detach` remote verb does *not* outlive
-/// a drain (a handoff or a shutdown of this daemon cancels it): keeping its
-/// ssh alive past this process would need it adopted like a spooled verb,
-/// which nothing does yet. `detach` verbs (the dashboard's) run on.
 pub fn verb(id: Option<u64>, method: &str, params: Value, machine: &str, ctx: &VerbCtx, peer: &dyn verbs::Peer) -> Option<Response> {
     let failed = |message: String| {
         Some(Response::err_with(id, "failed", message, Some(json!({ "exit": null, "instance": null }))))
@@ -337,15 +276,12 @@ pub fn verb(id: Option<u64>, method: &str, params: Value, machine: &str, ctx: &V
             let down = ctx.links.remotes().get(machine).filter(|m| m.state != LinkState::Connected).and_then(|m| m.error);
             return failed(match down {
                 Some(why) => format!("{machine}: unreachable: {why}"),
-                // A routed machine (no link here): why no route opened.
                 None if ctx.links.remotes().get(machine).is_none() => format!("{machine}: unreachable: {e:#}"),
                 None => format!("{machine}: {e:#}"),
             });
         }
     };
-    // Kept to cut the connection: a test's socket has no ssh to kill, and
-    // shutting it is what the remote sees as a hang-up either way.
-    let cut = duplex.stream.try_clone().ok();
+    let shut_to_hang_up_there_even_without_ssh = duplex.stream.try_clone().ok();
     let mut link = match link::handshake(machine, duplex, HANDSHAKE, link::Over::Link) {
         Ok(link) => link,
         Err(e) => return failed(e.to_string()),
@@ -372,17 +308,13 @@ pub fn verb(id: Option<u64>, method: &str, params: Value, machine: &str, ctx: &V
         Ok(Streamed::Lost) => failed(format!("{machine}: connection lost; the verb may still be running there")),
         Err(e) => failed(format!("{machine}: {e:#}")),
     };
-    if let Some(stream) = cut {
+    if let Some(stream) = shut_to_hang_up_there_even_without_ssh {
         let _ = stream.shutdown(Shutdown::Both);
     }
     drop(link);
     answer
 }
 
-/// What a forwarded verb checks itself: `env` an object, `root` an absolute
-/// path (a path on the machine: whether it exists only the machine can
-/// tell, so `verbs::parse` isn't run here). The env's `SSH_AUTH_SOCK`, when
-/// it's an absolute path, is the requester's agent.
 fn check_verb_params(params: &Value) -> Result<Option<PathBuf>, ApiError> {
     let Some(env) = params.get("env").and_then(Value::as_object) else {
         return Err(ApiError::invalid("bad params: `env` must be an object"));
@@ -432,10 +364,10 @@ mod tests {
     #[test]
     fn resolve_joins_qualify_and_sort() {
         let local = Ok(json!({"matches": ["web-1"], "found": [{"name": "web-1", "machine": null, "root": "/here", "sandbox": "web"}]}));
+        let older_daemon_without_found_so_no_root = ok(json!({"matches": ["web-3"]}));
         let remotes = vec![
             ("b".to_string(), ok(json!({"matches": ["web-2"], "found": [{"name": "web-2", "machine": null, "root": "/there", "sandbox": "web"}]}))),
-            // An older daemon: no `found`, so no root.
-            ("a".to_string(), ok(json!({"matches": ["web-3"]}))),
+            ("a".to_string(), older_daemon_without_found_so_no_root),
             ("c".to_string(), err("not-found", "no sandbox instance matches `web`")),
             ("d".to_string(), Err("no answer within 5 s".into())),
         ];
@@ -487,14 +419,9 @@ mod tests {
         )
     }
 
-    /// A machine (`box`, a test daemon whose verbs are `script`) and this
-    /// host's test daemon, registered with `box` and `down` (whose dial
-    /// fails). Each side has its own state and a config root defining one
-    /// sandbox (`web` there, `loc` here).
     struct Pair {
         base: PathBuf,
         remote_dir: PathBuf,
-        /// The remote verbs' scratch dir (also a root they accept).
         verb_dir: PathBuf,
         remote_root: PathBuf,
         local_root: PathBuf,
@@ -528,9 +455,9 @@ mod tests {
             remote.state = Some(remote_state);
             remote.home = Some(base.join("remote-home"));
             remote.machines = Some(base.join("remote-machines.toml"));
-            // `full`: the verbs' scratch dir is no root of the machine's.
             remote.member = Some(base.join("remote-data/member.toml"));
-            std::fs::write(base.join("remote-data/member.toml"), "trust = \"full\"\n").unwrap();
+            let full_trust_as_the_verbs_scratch_dir_is_no_root_there = "trust = \"full\"\n";
+            std::fs::write(base.join("remote-data/member.toml"), full_trust_as_the_verbs_scratch_dir_is_no_root_there).unwrap();
             let mut local = opts(1, 300);
             local.state = Some(local_state);
             local.machines = Some(registry);
@@ -541,7 +468,6 @@ mod tests {
                 "box",
                 &[("lap", &base.join("local-data/member.toml")), ("box", &remote_member)],
             );
-            // `box` is the remote daemon over a peer link; `down` has no route.
             let (peer, _) = crate::serve::fleet::dialer::tests::peer_transport(&remote_dir, &remote_member);
             local.link_transport = Some(crate::serve::fleet::transport::Transport::new(move |target, args| match target {
                 "me@box" => peer.dial(target, "devsandbox", args),
@@ -551,8 +477,6 @@ mod tests {
             drop(conn_at(&remote_dir));
             let mut local = conn_at(&base.join("local"));
             let deadline = Instant::now() + Duration::from_secs(10);
-            // Settled: box connected and its roots listed (its link's
-            // `roots.list`: the remote root), down unreachable.
             let listed = |c: &mut Conn| machine_row(c, "box")["roots"].as_array().is_some_and(|a| a.contains(&json!(remote_root)));
             while machine_state(&mut local, "box") != "connected" || !listed(&mut local) || machine_state(&mut local, "down") != "unreachable" {
                 assert!(Instant::now() < deadline, "the links never settled");
@@ -568,8 +492,7 @@ mod tests {
         fn finish(mut self) {
             let r = conn_at(&self.remote_dir).call("shutdown", json!({})).unwrap();
             assert!(r.error.is_none(), "{r:?}");
-            // A registered machine's link holds the local daemon up.
-            assert!(self.local.call("shutdown", json!({})).unwrap().error.is_none());
+            assert!(self.local.call("shutdown", json!({})).unwrap().error.is_none(), "a registered machine's link holds the local daemon up");
             drop(self.local);
             let mut daemons = self.daemons.into_iter();
             assert_eq!(daemons.next().unwrap().join().unwrap().unwrap(), Exit::Shutdown);
@@ -579,7 +502,6 @@ mod tests {
         }
     }
 
-    /// A raw connection past the hello, retrying while the daemon binds.
     fn stream_at(dir: &Path) -> Stream {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -610,12 +532,14 @@ mod tests {
     fn quick_calls_and_federated_lookups_reach_the_machine() {
         let mut pair = Pair::new("fwd-quick", "exit 0");
         let c = &mut pair.local;
-        // The machine's own error, its code kept.
         let r = c.call("instances.buildLog", json!({"instance": "nope", "machine": "box"})).unwrap();
-        assert_eq!(code_message(&r), ("not-found", "no instance `nope`"));
-        // A forwarded resolve is the machine's answer as is.
+        assert_eq!(code_message(&r), ("not-found", "no instance `nope`"), "the machine's own error, its code kept");
         let r = c.call("instances.resolve", json!({"name": "web-r", "machine": "box"})).unwrap();
-        assert_eq!(r.result.unwrap(), json!({"matches": ["web-r"], "found": [{"name": "web-r", "machine": null, "root": pair.remote_root, "sandbox": "web"}]}));
+        assert_eq!(
+            r.result.unwrap(),
+            json!({"matches": ["web-r"], "found": [{"name": "web-r", "machine": null, "root": pair.remote_root, "sandbox": "web"}]}),
+            "a forwarded resolve is the machine's answer as is"
+        );
         let r = c.call("sandboxes.list", json!({"root": pair.remote_root, "machine": "box", "machines": true})).unwrap();
         assert_eq!(r.result.unwrap(), json!([{"name": "web", "root": pair.remote_root}]), "no fan-out there");
         let r = c.call("instances.buildLog", json!({"instance": "x", "machine": "nope"})).unwrap();
@@ -624,18 +548,18 @@ mod tests {
         assert_eq!(code_message(&r).0, "invalid");
         let r = c.call("inbox.threads.list", json!({"machine": "box"})).unwrap();
         assert_eq!(code_message(&r), ("invalid", "`inbox.threads.list` can't take a machine yet"));
-        // Served here, `machine` and all: the local API answers (a test
-        // daemon has no host side), not the machine and not the refusal.
         let add = json!({"dir": pair.remote_root, "instance": "web-r", "spec": "3000", "machine": "box"});
         let r = c.call("forwards.add", add).unwrap();
-        assert_eq!(code_message(&r), ("internal", "this daemon runs no forwards"));
-        // The link to `down` can't connect: `failed`, why.
+        assert_eq!(
+            code_message(&r),
+            ("internal", "this daemon runs no forwards"),
+            "served here, `machine` and all: the local API answers (a test daemon has no host side), not the machine and not the refusal"
+        );
         let r = c.call("instances.list", json!({"dir": "/x", "machine": "down"})).unwrap();
         assert_eq!(code_message(&r), ("failed", "down: unreachable: ssh: Could not resolve hostname down"));
 
-        // Federated: here and there, qualified, sorted; `down` adds nothing.
         let r = c.call("instances.resolve", json!({"name": "web", "machines": true})).unwrap().result.unwrap();
-        assert_eq!(r["matches"], json!(["box/web-r", "web-l"]));
+        assert_eq!(r["matches"], json!(["box/web-r", "web-l"]), "federated: here and there, qualified, sorted; `down` adds nothing");
         assert_eq!(
             r["found"],
             json!([
@@ -646,14 +570,17 @@ mod tests {
         crate::serve::dts::assert_matches("InstancesResolved", &r);
         let r = c.call("instances.resolve", json!({"name": "web-r", "machines": true})).unwrap().result.unwrap();
         assert_eq!(r["matches"], json!(["box/web-r"]), "only there");
-        // Without `machines`: this host only.
         let r = c.call("instances.resolve", json!({"name": "web-r"})).unwrap();
-        assert_eq!(code_message(&r).0, "not-found");
+        assert_eq!(code_message(&r).0, "not-found", "without `machines`: this host only");
         let r = c.call("instances.resolve", json!({"name": "zzz", "machines": true})).unwrap();
         let (code, message) = code_message(&r);
         let want = format!("{}; unreachable: down (", crate::commands::no_instance_matches("zzz"));
         assert!(code == "not-found" && message.starts_with(&want), "{message}");
-        assert_eq!(code_message(&c.call("instances.resolve", json!({"machines": true})).unwrap()).0, "invalid");
+        assert_eq!(
+            code_message(&c.call("instances.resolve", json!({"machines": true})).unwrap()).0,
+            "invalid",
+            "a bad request fails as it would locally, before anything goes out"
+        );
 
         let r = c.call("sandboxes.list", json!({"root": pair.local_root, "machines": true})).unwrap().result.unwrap();
         assert_eq!(
@@ -665,8 +592,6 @@ mod tests {
         pair.finish();
     }
 
-    /// The remote verbs: `*slow*` traps SIGINT (a marker `int-<name>`),
-    /// says `ready` and takes 2 s (then `done-<name>`); the rest fail.
     const SCRIPT: &str = r#"for a; do n=$a; done
         case "$*" in
         *slow*) trap 'touch "$DIR/int-$n"; exit 130' INT; echo ready; sleep 2; touch "$DIR/done-$n" ;;
@@ -683,7 +608,6 @@ mod tests {
         p
     }
 
-    /// Read until request `id`'s answer: it and the notifications before.
     fn answer(reader: &mut BufReader<Stream>, id: u64) -> (Value, Vec<Value>) {
         let mut notes = Vec::new();
         loop {
@@ -727,7 +651,6 @@ mod tests {
         let stream = stream_at(&pair.local_dir());
         let mut reader = BufReader::new(stream.try_clone().unwrap());
 
-        // Streamed under this request's id, the machine's `failed` as is.
         send(&stream, 7, "stop", verb_params(&root, json!({"instance": "fast"})));
         let (a, notes) = answer(&mut reader, 7);
         assert_eq!(a["error"], json!({"code": "failed", "message": "nope", "data": {"exit": 2, "instance": null}}));
@@ -737,14 +660,12 @@ mod tests {
             .map(|n| n["params"]["data"].as_str().unwrap())
             .collect();
         assert_eq!(out, "hi fast\n");
-        assert!(!notes.is_empty() && notes.iter().all(|n| n["params"]["request"] == 7), "{notes:?}");
+        assert!(!notes.is_empty() && notes.iter().all(|n| n["params"]["request"] == 7), "streamed under this request's id: {notes:?}");
 
-        // Refused here, before any dial.
         send(&stream, 8, "stop", verb_params(Path::new("rel"), json!({"instance": "fast"})));
-        assert_eq!(answer(&mut reader, 8).0["error"]["code"], "invalid");
+        assert_eq!(answer(&mut reader, 8).0["error"]["code"], "invalid", "refused here, before any dial");
         send(&stream, 9, "stop", verb_params(&root, json!({"instance": "fast", "machine": "nope"})));
         assert_eq!(answer(&mut reader, 9).0["error"]["code"], "not-found");
-        // A dial that fails: `failed`, why, no exit.
         send(&stream, 10, "stop", verb_params(&root, json!({"instance": "fast", "machine": "down"})));
         let e = answer(&mut reader, 10).0["error"].clone();
         assert_eq!(
@@ -752,20 +673,18 @@ mod tests {
             json!({"code": "failed", "message": "down: unreachable: ssh: Could not resolve hostname down", "data": {"exit": null, "instance": null}})
         );
 
-        // A hang-up mid-verb: SIGINT there.
         send(&stream, 11, "stop", verb_params(&root, json!({"instance": "slow-a"})));
         until_ready(&mut reader);
         drop((reader, stream));
-        assert!(wait_file(&root.join("int-slow-a"), Duration::from_secs(3)), "no SIGINT there");
+        assert!(wait_file(&root.join("int-slow-a"), Duration::from_secs(3)), "a hang-up mid-verb: no SIGINT there");
         assert!(!root.join("done-slow-a").exists());
 
-        // `detach`: a hang-up leaves it running to its end.
         let stream = stream_at(&pair.local_dir());
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         send(&stream, 1, "stop", verb_params(&root, json!({"instance": "slow-b", "detach": true})));
         until_ready(&mut reader);
         drop((reader, stream));
-        assert!(wait_file(&root.join("done-slow-b"), Duration::from_secs(5)), "the verb didn't finish");
+        assert!(wait_file(&root.join("done-slow-b"), Duration::from_secs(5)), "`detach`: a hang-up leaves it running, yet the verb didn't finish");
         assert!(!root.join("int-slow-b").exists(), "SIGINTed");
         pair.finish();
     }
@@ -779,8 +698,6 @@ mod tests {
         rows.as_array().unwrap().iter().find(|r| r["name"] == name).unwrap().clone()
     }
 
-    /// A verb reports the requester's agent to this daemon, which answers
-    /// the machine's `AGENT` streams with it.
     #[test]
     fn a_forwarded_verb_reports_the_agent() {
         let pair = Pair::new("fwd-agent", SCRIPT);
@@ -799,8 +716,6 @@ mod tests {
         pair.finish();
     }
 
-    /// `machines.get {agent}` reports the caller's agent (a CLI re-run's
-    /// terminal); a relative one is `invalid`.
     #[test]
     fn a_lookup_reports_the_callers_agent() {
         let mut pair = Pair::new("fwd-get-agent", "exit 0");

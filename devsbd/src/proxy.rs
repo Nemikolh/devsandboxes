@@ -9,7 +9,28 @@
 //!
 //! Only the request head is read, with [`HEAD_TIMEOUT`]; after it the
 //! connection is a byte relay with no idle timeout (git fetches and SSE
-//! streams sit quiet for minutes).
+//! streams sit quiet for minutes). The head is read a byte at a time so what
+//! follows stays in the socket for the relay, and parsed strictly: ASCII,
+//! CRLF line ends, a single-space request line, `HTTP/1.0|1.1`, token header
+//! names, no folded lines. The `200` for an intercepted `CONNECT` is written
+//! before `Open`, so it precedes anything the broker sends. `MAX_HEAD` bounds
+//! a client's head and an upstream proxy's answer; `DIAL_TIMEOUT` applies per
+//! address a name resolves to. Each client gets a thread: routing may hold it
+//! and a relay lasts as long as its connection.
+//!
+//! Proxy variables follow curl: lowercase beats uppercase, an empty value is
+//! unset, a name set twice takes the later. One that can't be used (an
+//! unparsable or non-`http://` URL; errors never echo it, as it may hold a
+//! password) makes each dial a 502 rather than a direct dial past the
+//! container's proxy. The proxy URL defaults to port 80, as Go, Node and
+//! Python read it. `no_proxy` matches `*`, a domain (leading `.` or `*.`
+//! optional) covering itself and its subdomains, an IP or a CIDR matching IP
+//! literals, each with an optional `:port`. A forwarded `http://` request is
+//! sent `Connection: close` unless the client asks to upgrade: after its head
+//! the connection is a relay to one destination, so a kept-alive client's next
+//! request, maybe for another host, must come on a new connection. Hosts
+//! compare case-folded with one trailing dot dropped (`GitHub.com.` matches a
+//! bound `github.com`); an IPv6 literal keeps its brackets.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
@@ -20,27 +41,20 @@ use std::time::Duration;
 use crate::broker::{respond, Route};
 use crate::proto::{channel, ProxyHeader};
 
-/// Bound on a client's request head, and on an upstream proxy's answer.
 pub const MAX_HEAD: usize = 8 * 1024;
 
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Per address a name resolves to.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 
-/// One proxy port's routing.
 pub struct ProxyPort {
-    /// Whose `CONNECT host:443` goes to the broker.
     pub hosts: Vec<String>,
-    /// Of `hosts`, the ones dialed instead of refused when there's no route.
     pub fallback: Vec<String>,
     pub upstreams: Arc<Upstreams>,
 }
 
-/// Accept on `listener` forever, a thread per client: routing may hold it,
-/// and a relay lasts as long as its connection.
 pub fn serve(listener: TcpListener, port: &Arc<ProxyPort>, route: &Route, ids: &Arc<AtomicU32>) {
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
@@ -70,7 +84,6 @@ fn handle(mut conn: TcpStream, port: &ProxyPort, route: &Route, ids: &AtomicU32)
                 }
                 return crate::broker::refuse(conn);
             };
-            // Before `Open`, so it precedes anything the broker sends.
             if conn.write_all(ESTABLISHED).is_err() {
                 return;
             }
@@ -101,9 +114,6 @@ fn tunnel(mut conn: TcpStream, upstreams: &Upstreams, host: &str, port: u16) {
     }
 }
 
-/// Read up to and including the blank line ending a head, one byte at a
-/// time so the bytes after it stay in the socket for the relay.
-/// `InvalidData`: no head within [`MAX_HEAD`].
 pub fn read_head(r: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
@@ -123,9 +133,7 @@ pub fn read_head(r: &mut impl Read) -> io::Result<Vec<u8>> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
-    /// Authority-form; `host` normalized ([`normalize_host`]).
     Connect { host: String, port: u16 },
-    /// Absolute-form `http://` request.
     Forward(Forward),
 }
 
@@ -133,18 +141,13 @@ pub enum Request {
 pub struct Forward {
     pub method: String,
     pub version: String,
-    /// The target as the client sent it, for an upstream proxy.
     pub absolute: String,
-    /// Path and query, for the origin itself.
     pub origin: String,
     pub host: String,
     pub port: u16,
     pub headers: Vec<(String, String)>,
 }
 
-/// Parse a head [`read_head`] returned, strictly: ASCII, CRLF line ends,
-/// single-space request line, `HTTP/1.0|1.1`, token header names, no
-/// folded lines.
 pub fn parse_request(head: &[u8]) -> Result<Request, String> {
     if !head.is_ascii() {
         return Err("request head isn't ASCII".into());
@@ -221,8 +224,6 @@ fn parse_header(line: &str) -> Result<(String, String), String> {
     Ok((name.to_string(), value.to_string()))
 }
 
-/// `host[:port]` or `[v6][:port]`; `default` when the port is absent
-/// (`None`: required).
 fn split_authority(s: &str, default: Option<u16>) -> Result<(String, u16), String> {
     let (host, port) = if s.starts_with('[') {
         let end = s.find(']').ok_or_else(|| format!("authority `{s}`"))?;
@@ -251,8 +252,6 @@ fn parse_port(port: &str) -> Option<u16> {
     }
 }
 
-/// Case-folded, one trailing dot dropped, so `GitHub.com.` matches a bound
-/// `github.com`; an IPv6 literal keeps its brackets.
 fn normalize_host(raw: &str) -> Result<String, String> {
     if let Some(inner) = raw.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
         return match inner.parse::<Ipv6Addr>() {
@@ -272,12 +271,9 @@ fn normalize_host(raw: &str) -> Result<String, String> {
     Ok(host.to_string())
 }
 
-/// The proxy the container had, from the broker file's `proxy` entries.
 #[derive(Debug, Default)]
 pub struct Upstreams {
-    /// For `CONNECT` targets.
     https: Option<Result<ProxyUrl, String>>,
-    /// For absolute-form `http://` requests.
     http: Option<Result<ProxyUrl, String>>,
     no_proxy: String,
 }
@@ -286,13 +282,10 @@ pub struct Upstreams {
 pub struct ProxyUrl {
     host: String,
     port: u16,
-    /// A `Proxy-Authorization` value, from the URL's userinfo.
     auth: Option<String>,
 }
 
 impl Upstreams {
-    /// Lowercase names win over uppercase, as curl's; an empty value is
-    /// unset; of a name set twice, the later.
     pub fn from_env(env: &[(String, String)]) -> Upstreams {
         let get = |names: &[&str]| {
             names.iter().find_map(|n| env.iter().rev().find(|(k, _)| k == n).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty()))
@@ -304,13 +297,10 @@ impl Upstreams {
         }
     }
 
-    /// Why a proxy variable can't be used; each such dial gets a 502
-    /// rather than a direct dial past the container's proxy.
     pub fn problems(&self) -> impl Iterator<Item = &String> {
         [&self.https, &self.http].into_iter().filter_map(|p| p.as_ref().and_then(|p| p.as_ref().err()))
     }
 
-    /// `Ok(None)`: dial direct.
     fn via(&self, tunnel: bool, host: &str, port: u16) -> Result<Option<&ProxyUrl>, String> {
         match if tunnel { &self.https } else { &self.http } {
             None => Ok(None),
@@ -321,9 +311,6 @@ impl Upstreams {
     }
 }
 
-/// `[http://][user[:pass]@]host[:port][/]`, port 80 by default (as Go,
-/// Node and Python read it). Errors never echo the URL: it may hold a
-/// password.
 fn parse_proxy_url(url: &str) -> Result<ProxyUrl, String> {
     let rest = match url.split_once("://") {
         Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => rest,
@@ -380,9 +367,6 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-/// Whether `no_proxy` exempts `host:port`: `*`, a domain (leading `.` or
-/// `*.` optional) matching itself and its subdomains, an IP, or a CIDR
-/// matching IP literals; any of them with `:port` matching that port only.
 pub fn bypass(no_proxy: &str, host: &str, port: u16) -> bool {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let ip = bare.parse::<IpAddr>().ok();
@@ -427,7 +411,6 @@ fn in_cidr(ip: IpAddr, net: &str, bits: &str) -> bool {
     }
 }
 
-/// Dial `host` with the container's resolver, each address in turn.
 fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let mut last = io::Error::new(io::ErrorKind::NotFound, format!("`{host}` resolves to no address"));
@@ -447,7 +430,6 @@ fn dial_proxy(proxy: &ProxyUrl) -> Result<TcpStream, String> {
     dial(&proxy.host, proxy.port).map_err(|e| format!("dialing the container's proxy {}:{}: {e}", proxy.host, proxy.port))
 }
 
-/// A connection to `host:port` ready to carry the client's bytes.
 fn open_tunnel(upstreams: &Upstreams, host: &str, port: u16) -> Result<TcpStream, String> {
     let target = format!("{host}:{port}");
     let Some(proxy) = upstreams.via(true, host, port)? else {
@@ -480,7 +462,6 @@ fn status_code(head: &[u8]) -> Option<u16> {
     (version.starts_with("HTTP/1.") && code.len() == 3).then(|| code.parse().ok()).flatten()
 }
 
-/// The upstream for `fwd` and the head to send it.
 fn open_forward(upstreams: &Upstreams, fwd: &Forward) -> Result<(TcpStream, Vec<u8>), String> {
     match upstreams.via(false, &fwd.host, fwd.port)? {
         None => {
@@ -491,11 +472,6 @@ fn open_forward(upstreams: &Upstreams, fwd: &Forward) -> Result<(TcpStream, Vec<
     }
 }
 
-/// `fwd`'s head for the origin (origin-form target) or for `via` (as sent,
-/// with `via`'s credentials). `Connection: close` unless the client asks
-/// to upgrade: after this head the connection is a relay to one
-/// destination, so a kept-alive client's next request, maybe for another
-/// host, must come on a new connection.
 fn forward_head(fwd: &Forward, via: Option<&ProxyUrl>) -> Vec<u8> {
     let upgrade = fwd.headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("connection") && value.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
@@ -519,7 +495,6 @@ fn forward_head(fwd: &Forward, via: Option<&ProxyUrl>) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// Copy both ways until both sides end, passing half-closes on.
 fn relay(client: TcpStream, upstream: TcpStream) {
     let (Ok(c), Ok(u)) = (client.try_clone(), upstream.try_clone()) else { return };
     let up = std::thread::spawn(move || pipe(c, u));
@@ -627,6 +602,12 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_proxy_variable_set_twice_takes_the_later() {
+        let up = Upstreams::from_env(&env(&[("https_proxy", "http://first:1"), ("https_proxy", "http://second:2")]));
+        assert_eq!(up.via(true, "a.io", 443).unwrap().map(|p| p.host.as_str()), Some("second"));
+    }
+
+    #[test]
     fn proxy_env_precedence_and_urls() {
         let up = Upstreams::from_env(&env(&[
             ("HTTPS_PROXY", "http://upper:1"),
@@ -706,12 +687,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// A proxy port on an ephemeral port binding `hosts`.
     pub(crate) fn proxy_port(hosts: &[&str], env: &[(String, String)], route: Route) -> u16 {
         proxy_port_with(hosts, &[], env, route)
     }
 
-    /// [`proxy_port`], with `fallback` of `hosts` dialed when there's no route.
     fn proxy_port_with(hosts: &[&str], fallback: &[&str], env: &[(String, String)], route: Route) -> u16 {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -729,8 +708,6 @@ pub(crate) mod tests {
         Arc::new(|| None)
     }
 
-    /// A server answering each connection's bytes upper-cased once it
-    /// half-closes.
     fn echo_server() -> u16 {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -747,8 +724,6 @@ pub(crate) mod tests {
         port
     }
 
-    /// A server that reports each connection's head, answers it with
-    /// `answer`, then echoes the rest upper-cased once it half-closes.
     fn head_server(answer: &'static [u8]) -> (u16, mpsc::Receiver<String>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -774,7 +749,6 @@ pub(crate) mod tests {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port()
     }
 
-    /// Send `head` then `body` (half-closing), and read everything back.
     fn exchange(port: u16, head: &str, body: &[u8]) -> String {
         let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -790,7 +764,6 @@ pub(crate) mod tests {
             let mut rest = vec![0u8; ESTABLISHED.len() - 12];
             client.read_exact(&mut rest).unwrap();
         }
-        // The proxy may have answered and closed already.
         let _ = client.write_all(body);
         let _ = client.shutdown(Shutdown::Write);
         let mut answer = String::new();
@@ -799,9 +772,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_bound_host_on_another_port_is_dialed_directly_as_only_443_goes_to_the_broker() {
+        let echo = echo_server();
+        let port = proxy_port(&["localhost"], &[], no_route());
+        assert_eq!(exchange(port, &format!("CONNECT localhost:{echo} HTTP/1.1\r\n\r\n"), b"hi"), "HI");
+    }
+
+    #[test]
     fn unbound_targets_are_dialed_directly() {
         let echo = echo_server();
-        // A bound host on another port is dialed too: only :443 goes to the broker.
         let port = proxy_port(&["localhost"], &[], no_route());
         assert_eq!(exchange(port, &format!("CONNECT 127.0.0.1:{echo} HTTP/1.1\r\n\r\n"), b"hi"), "HI");
         assert_eq!(exchange(port, &format!("CONNECT LocalHost.:{echo} HTTP/1.1\r\n\r\n"), b"hi"), "HI");
@@ -886,9 +865,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_fallback_host_with_no_route_is_tunneled_and_a_claim_host_still_gets_a_503() {
-        // The container's proxy stands in for the registry: nothing here can listen on :443.
-        let (upstream, heads) = head_server(b"HTTP/1.1 200 OK\r\n\r\n");
-        let env = env(&[("HTTPS_PROXY", &format!("http://127.0.0.1:{upstream}"))]);
+        let (containers_proxy_as_registry, heads) = head_server(b"HTTP/1.1 200 OK\r\n\r\n");
+        let env = env(&[("HTTPS_PROXY", &format!("http://127.0.0.1:{containers_proxy_as_registry}"))]);
         let port = proxy_port_with(&["github.com", "registry.npmjs.org"], &["registry.npmjs.org"], &env, no_route());
         assert_eq!(exchange(port, "CONNECT Registry.npmjs.org:443 HTTP/1.1\r\n\r\n", b"tls"), "TLS");
         let head = heads.recv_timeout(Duration::from_secs(5)).unwrap();

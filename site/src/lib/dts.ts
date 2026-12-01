@@ -4,16 +4,16 @@ import ts from 'typescript';
 // `npm/devsandboxes/index.d.ts` (no Program: the file is self-contained and a
 // syntax-level read keeps the build fast). Anything the renderer wouldn't know
 // how to show throws instead of being dropped, so the page can't silently lag
-// behind the typings.
+// behind the typings. Declarations are grouped under the file's `// ----` /
+// `// Title` banners. Type text is whitespace-collapsed, but a type alias
+// keeps its source layout: multi-line unions read better in their own.
 
 export interface Member {
   name: string;
-  /** Source text of the type, whitespace-collapsed. */
   type: string;
   optional: boolean;
   readonly: boolean;
   doc: string;
-  /** JSDoc `@experimental` (fleet: may change between releases). */
   experimental: boolean;
 }
 
@@ -23,16 +23,10 @@ export interface Param {
   optional: boolean;
   rest: boolean;
   doc: string;
-  /**
-   * Set when the type spells out an object literal (`CommonOptions & { all?:
-   * boolean }`): the named types it intersects with and the literal's members,
-   * so the page can list the extra options instead of an opaque type.
-   */
   inline?: { bases: string[]; members: Member[] };
 }
 
 export interface Signature {
-  /** `<T = unknown>`, or empty. */
   typeParams: string;
   params: Param[];
   returns: string;
@@ -43,22 +37,18 @@ export interface Signature {
 export interface FunctionDecl {
   kind: 'function';
   name: string;
-  /** One per overload, in source order. */
   signatures: Signature[];
 }
 
-/** `experimental`: as {@link Member.experimental}; a function's is per overload. */
 export type Decl =
   | { kind: 'const'; name: string; type: string; doc: string; experimental: boolean }
   | { kind: 'type'; name: string; typeParams: string; type: string; doc: string; experimental: boolean }
   | { kind: 'interface'; name: string; typeParams: string; extends: string[]; members: Member[]; doc: string; experimental: boolean }
   | { kind: 'class'; name: string; extends: string[]; members: Member[]; doc: string; experimental: boolean }
   | FunctionDecl
-  /** An exported const object of methods (`service.ls()`), shown like a namespace. */
   | { kind: 'namespace'; name: string; functions: FunctionDecl[]; doc: string; experimental: boolean };
 
 export interface Group {
-  /** From the file's `// ----` / `// Title` banner; null before the first one. */
   title: string | null;
   decls: Decl[];
 }
@@ -81,7 +71,6 @@ function docOf(node: ts.Node): string {
   return last ? (ts.getTextOfJSDocComment(last.comment) ?? '').trim() : '';
 }
 
-/** `@experimental` in the same (last) JSDoc block {@link docOf} reads. */
 function experimentalOf(node: ts.Node): boolean {
   return lastDoc(node)?.tags?.some((t) => t.tagName.text === 'experimental') ?? false;
 }
@@ -162,14 +151,12 @@ function extendsOf(sf: ts.SourceFile, node: ts.InterfaceDeclaration | ts.ClassDe
   return out;
 }
 
-/** Push a function signature, merging consecutive overloads of one name. */
 function pushFunction(list: FunctionDecl[] | Decl[], name: string, sig: Signature) {
   const prev = list.at(-1);
   if (prev?.kind === 'function' && prev.name === name) prev.signatures.push(sig);
   else (list as Decl[]).push({ kind: 'function', name, signatures: [sig] });
 }
 
-/** `// ----…` followed by `// Title` in a statement's leading comments. */
 function bannerTitle(source: string, stmt: ts.Statement): string | null {
   const ranges = ts.getLeadingCommentRanges(source, stmt.getFullStart()) ?? [];
   let title: string | null = null;
@@ -199,7 +186,6 @@ function declsOf(sf: ts.SourceFile, stmt: ts.Statement, out: Decl[]) {
       kind: 'type',
       name: stmt.name.text,
       typeParams: typeParamsOf(sf, stmt),
-      // Kept as written: multi-line unions read better in their own layout.
       type: stmt.type.getText(sf),
       doc: docOf(stmt),
       experimental: experimentalOf(stmt),

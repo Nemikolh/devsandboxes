@@ -56,8 +56,7 @@ describe('buildAgentPrompt', () => {
 });
 
 describe('AGENT_PROMPTS', () => {
-  // The reader pastes a prompt as copied, so nothing in it is left to fill in.
-  it.each(Object.entries(AGENT_PROMPTS))('%s has no placeholder once copied', (_, spec) => {
+  it.each(Object.entries(AGENT_PROMPTS))('%s has no placeholder once copied, it is pasted as is', (_, spec) => {
     for (const agent of AGENTS) {
       expect(fillAgent(buildAgentPrompt(spec), agent)).not.toMatch(/<[^>\n]*>/);
     }

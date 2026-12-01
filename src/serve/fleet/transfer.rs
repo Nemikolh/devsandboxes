@@ -1,34 +1,35 @@
 //! One bulk transfer on a fleet link's `TRANSFER` stream
 //! (docs/architecture/daemon/fleet.md, *Transfer*): the sender writes a
-//! [`Header`] line; the receiver answers `ready` (or `error <why>`, and
-//! no body is sent); the sender writes exactly `size` raw bytes, then
+//! [`Header`] line; the receiver answers `ready` (or `error <why>`, and no
+//! body is sent); the sender writes exactly `size` raw bytes, then
 //! half-closes; the receiver writes the body into a temp file next to its
 //! destination, checks its size and sha256, renames it into place and
-//! answers one line, `ok` or `error <why>`; then both close. The `ready`
-//! step is there because a receiver that refuses and closes while the body
-//! is still coming loses its answer on the mux: the sender would only see a
-//! broken pipe. A body longer or shorter than
-//! `size`, a hash mismatch, a `size` over the receiver's limit or a kind
-//! nobody receives is an `error`, the temp file removed. A kind may check
-//! or unpack the placed body before the answer ([`receive_then`],
-//! [`Receivers::then`]): its error is the answer too.
+//! answers one line, `ok` or `error <why>`; then both close. `ready` exists
+//! because a receiver that refuses and closes while the body is still coming
+//! loses its answer on the mux: the sender would only see a broken pipe, so
+//! a bad body is read and dropped (at most [`DRAIN_EXTRA`] past `size`)
+//! before the answer. A body longer or shorter than `size`, a hash mismatch,
+//! a `size` over the receiver's limit or a kind nobody receives is an
+//! `error`, the temp file removed. A kind may check or unpack the placed body
+//! before the answer ([`receive_then`], [`Receivers::then`]): its error is
+//! the answer too.
 //!
 //! A **pull** goes the other way on the same channel: the opener writes a
-//! [`PullRequest`] line (`{"pull": "<kind>", "name": "<file>"}`, never a
-//! valid [`Header`]: it has no `kind`); the serving end answers a
-//! [`Header`] line then exactly `size` raw bytes, or `error <why>` (and
-//! nothing else); the opener writes the body into a temp file next to its
-//! destination, checks its size (at most its limit) and sha256, renames it
-//! into place and answers one line, `ok` or `error <why>`; then both close.
-//! The serving end keeps its stream open until that answer, so the opener
-//! never has to read past the body (no half-close needed), and only a
-//! pull answered `ok` counts as sent ([`Receivers::serves`]).
+//! [`PullRequest`] line (never a valid [`Header`]: it has no `kind`); the
+//! serving end answers a [`Header`] line then exactly `size` raw bytes, or
+//! `error <why>`; the opener writes the body into a temp file, checks it
+//! (at most its limit) and answers `ok` or `error <why>`. The serving end
+//! keeps its stream open until that answer, so the opener never reads past
+//! the body, and only a pull answered `ok` counts as sent
+//! ([`Receivers::serves`]).
 //!
-//! [`send`] and [`receive`] are the two ends over any byte stream, as are
-//! [`pull`] and [`Receivers::receive`]; [`Receivers`] is an end's registry
-//! of what it accepts and serves, by kind, which the link hands each
-//! `TRANSFER` stream the peer opens (`link::opener_with`,
-//! `link::answerer_with`).
+//! [`send`], [`receive`], [`pull`] and [`Receivers::receive`] work over any
+//! byte stream; [`Receivers`] is an end's registry of what it accepts and
+//! serves, by kind, which the link hands each `TRANSFER` stream the peer
+//! opens. Reads and writes on a handed-out stream are bounded by
+//! [`STREAM_WAIT`]: a body flows, so that long means the other end is stuck.
+//! A socket read with a timeout fails with `EINTR` even under `SA_RESTART`,
+//! so an answer's read retries it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -47,73 +48,39 @@ use sha2::{Digest, Sha256};
 
 use crate::devsbd::mux::Conn;
 
-/// How long the header line may be, newline included.
 pub const HEADER_MAX: u64 = 4096;
 
-/// How long the receiver's answer line may be.
 const REPLY_MAX: u64 = 4096;
 
-/// The receiver's answer to a header it takes: send the body.
 pub const READY: &str = "ready\n";
 
-/// How much past its header's `size` a bad body is read and dropped before
-/// the receiver answers (a longer one may lose the answer to the sender's
-/// write error).
 pub const DRAIN_EXTRA: u64 = 64 * 1024;
 
-/// What a transfer carries, the first line on its stream (JSON).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
-    /// What the body is, which picks its receiver: `binary`, `root-tar`,
-    /// `bundle`. `[a-z0-9-]`, at most 32 bytes.
     pub kind: String,
-    /// The body's file name for the receiver (no `/`, not `.` or `..`).
     pub name: String,
-    /// The body's length in bytes.
     pub size: u64,
-    /// The body's sha256, lowercase hex.
     pub sha256: String,
-    /// Where below the receiver's tree the body belongs, for a kind that
-    /// places more than its file (a `bundle`'s checkout): a relative
-    /// `/`-separated path of plain components. Left out of the line when
-    /// unset; each receiver checks what it means.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
-    /// A `bundle`'s repo identity (16 lowercase hex,
-    /// `code::repo::identity`): which cache it goes into. Left out unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
-    /// A `bundle`'s refs, full name → commit id: what the receiver's cache
-    /// sets once the body is in (at most [`HEADER_REFS_MAX`]). Left out
-    /// unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs: Option<BTreeMap<String, String>>,
 }
 
-/// The most refs a header names.
 pub const HEADER_REFS_MAX: usize = 8;
 
-/// How long one read or write on a stream [`Receivers::accept`] hands out
-/// may block: a body flows (the link's flow control), a sender waits on a
-/// landing it doesn't read meanwhile, a puller checks a body before it
-/// answers; this long means the other end is stuck.
 pub const STREAM_WAIT: Duration = Duration::from_secs(5 * 60);
 
-/// A pull's opening line: what the opener wants from the serving end.
-/// `deny_unknown_fields`, and a [`Header`] needs `kind`: neither parses as
-/// the other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PullRequest {
-    /// Which provider ([`Receivers::serves`]): `[a-z0-9-]`, at most 32 bytes.
     pub pull: String,
-    /// The file the provider made for this opener (a plain name, as a
-    /// header's).
     pub name: String,
 }
 
-/// A pull request line (the newline optional), checked; `None` when the
-/// line isn't one (a header).
 fn parse_pull(line: &[u8]) -> Option<Result<PullRequest>> {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     let req: PullRequest = serde_json::from_slice(line).ok()?;
@@ -134,21 +101,18 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// A transfer the receiver took: its header and where the body now is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
     pub header: Header,
     pub path: PathBuf,
 }
 
-/// `header` as its line, newline included.
 pub fn encode_header(header: &Header) -> String {
     let mut line = serde_json::to_string(header).expect("a header serializes");
     line.push('\n');
     line
 }
 
-/// A header line (the newline optional), checked by [`check_header`].
 pub fn parse_header(line: &[u8]) -> Result<Header> {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     let header: Header = serde_json::from_slice(line).context("bad transfer header")?;
@@ -156,7 +120,6 @@ pub fn parse_header(line: &[u8]) -> Result<Header> {
     Ok(header)
 }
 
-/// What every header must be, whatever its receiver.
 pub fn check_header(h: &Header) -> Result<()> {
     check_kind(&h.kind)?;
     check_name(&h.name)?;
@@ -184,7 +147,6 @@ pub fn check_header(h: &Header) -> Result<()> {
     Ok(())
 }
 
-/// `size` against a receiver's `limit`.
 pub fn check_size(size: u64, limit: u64) -> Result<()> {
     if size > limit {
         bail!("{size} bytes is over this receiver's limit of {limit}");
@@ -192,8 +154,6 @@ pub fn check_size(size: u64, limit: u64) -> Result<()> {
     Ok(())
 }
 
-/// The receiver's answer line, newline included: `ok` or `error <why>`
-/// (`why` on one line).
 pub fn encode_reply(result: &Result<(), String>) -> String {
     match result {
         Ok(()) => "ok\n".into(),
@@ -201,7 +161,6 @@ pub fn encode_reply(result: &Result<(), String>) -> String {
     }
 }
 
-/// An answer line: `Ok` for `ok`, the receiver's why for `error <why>`.
 pub fn parse_reply(line: &[u8]) -> Result<(), String> {
     let line = String::from_utf8_lossy(line);
     let line = line.trim_end_matches(['\n', '\r']);
@@ -215,8 +174,6 @@ pub fn parse_reply(line: &[u8]) -> Result<(), String> {
     }
 }
 
-/// The size and sha256 (lowercase hex) of everything `body` reads: what a
-/// sender puts in its [`Header`].
 pub fn digest(mut body: impl Read) -> io::Result<(u64, String)> {
     let mut hash = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
@@ -235,7 +192,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A stream whose write half can be shut alone (the sender's end-of-body).
 pub trait HalfClose {
     fn close_write(&self) -> io::Result<()>;
 }
@@ -252,11 +208,6 @@ impl HalfClose for Conn {
     }
 }
 
-/// Send `header`, wait for the receiver's `ready`, send everything `body`
-/// reads, half-close, and wait for its answer: `Ok` on `ok`, its why as the
-/// error otherwise (`transfer refused: <why>`; a refused header sends no
-/// body). `body` is sent as is: one that doesn't match `header` is the
-/// receiver's to refuse.
 pub fn send(mut stream: impl Read + Write + HalfClose, header: &Header, body: impl Read) -> Result<()> {
     stream.write_all(encode_header(header).as_bytes()).and_then(|()| stream.flush()).context("cannot send the transfer")?;
     let mut line = Vec::new();
@@ -275,7 +226,6 @@ pub fn send(mut stream: impl Read + Write + HalfClose, header: &Header, body: im
     })();
     line.clear();
     let read = read_reply(&mut stream, &mut line);
-    // An answer beats our write error: the receiver closed on us.
     if !line.is_empty() {
         parse_reply(&line).map_err(|why| anyhow!("transfer refused: {why}"))?;
         return sent.context("cannot send the transfer");
@@ -285,11 +235,6 @@ pub fn send(mut stream: impl Read + Write + HalfClose, header: &Header, body: im
     bail!("no answer to the transfer: the receiver closed")
 }
 
-/// One answer line into `line`, a byte at a time (it's short, and the body
-/// may follow it), at most `REPLY_MAX` bytes. An `EINTR` is read again: a
-/// socket read with a timeout fails with it even under `SA_RESTART`
-/// (signal(7)) whenever a handler runs, and the wait for a landing's
-/// answer is long.
 fn read_reply(stream: &mut impl Read, line: &mut Vec<u8>) -> io::Result<()> {
     let mut byte = [0u8];
     while (line.len() as u64) < REPLY_MAX && !line.ends_with(b"\n") {
@@ -303,14 +248,6 @@ fn read_reply(stream: &mut impl Read, line: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
-/// Pull `name` of kind `kind` on `stream` into `dest` (the opener's end):
-/// the [`PullRequest`] line, then the serving end's [`Header`] (its kind
-/// and name the asked ones, its `size` at most `limit`) and exactly `size`
-/// bytes into a temp file next to `dest`, checked against its sha256 and
-/// renamed to `dest`; then this end's answer, `ok` or `error <why>` (so the
-/// serving end knows it may drop its copy). The size pulled, or why not
-/// (`pull refused: <why>` for the serving end's `error`; nothing left at
-/// `dest` or beside it). Every read and write as bounded as `stream` is.
 pub fn pull(stream: impl Read + Write, kind: &str, name: &str, limit: u64, dest: &Path) -> Result<u64> {
     let req = PullRequest { pull: kind.to_string(), name: name.to_string() };
     check_kind(kind)?;
@@ -347,23 +284,11 @@ pub fn pull(stream: impl Read + Write, kind: &str, name: &str, limit: u64, dest:
     Ok(size)
 }
 
-/// Receive one transfer on `stream`: read and check its header (its `size`
-/// at most `limit`), ask `decide` where the body goes (its error refuses
-/// the transfer with that why), answer `ready`, write the body to a temp
-/// file next to there, check it ended at `size` with the header's sha256,
-/// rename it into place, answer `ok`. Any failure answers `error <why>`
-/// (the temp file removed) and is returned too: a refused header at once,
-/// a bad body once the rest of it is read and dropped (at most what the
-/// header said plus [`DRAIN_EXTRA`]), so the answer isn't lost to a
-/// sender still writing.
-#[cfg_attr(not(test), allow(dead_code))] // every kind goes through `Receivers`
+#[cfg_attr(not(test), allow(dead_code, reason = "every kind goes through `Receivers`"))]
 pub fn receive(stream: impl Read + Write, limit: u64, decide: impl FnOnce(&Header) -> Result<PathBuf>) -> Result<Received> {
     receive_then(stream, limit, decide, |_| Ok(()))
 }
 
-/// [`receive`], with `then` run on what was received (in place, checked)
-/// before the answer: its error is the answer (`error <why>`), the file
-/// removed. So a receiver that unpacks the body reports the unpacking.
 pub fn receive_then(
     stream: impl Read + Write,
     limit: u64,
@@ -375,7 +300,6 @@ pub fn receive_then(
     finish(&mut stream, body, then)
 }
 
-/// A received body through `then` (removed if it fails), then the answer.
 fn finish(
     stream: &mut BufReader<impl Read + Write>,
     body: Result<Received>,
@@ -398,8 +322,6 @@ fn answer(out: &mut impl Write, result: &Result<(), String>) -> io::Result<()> {
     out.write_all(encode_reply(result).as_bytes()).and_then(|()| out.flush())
 }
 
-/// A stream's first line (a header or a pull request), at most
-/// [`HEADER_MAX`] bytes, newline included.
 fn first_line(stream: &mut BufReader<impl Read>) -> Result<Vec<u8>> {
     let mut line = Vec::new();
     stream.take(HEADER_MAX).read_until(b'\n', &mut line).context("cannot read the transfer header")?;
@@ -432,8 +354,6 @@ fn receive_body(
     Ok(Received { header, path: dest })
 }
 
-/// The body into `temp`, checked against `header`; `got` counts what was
-/// read of it.
 fn read_body(stream: &mut impl Read, header: &Header, temp: &Temp, got: &mut u64) -> Result<()> {
     let mut buf = vec![0u8; 64 * 1024];
     let hash = read_exact_into(stream, header.size, temp, got, &mut buf)?;
@@ -443,7 +363,6 @@ fn read_body(stream: &mut impl Read, header: &Header, temp: &Temp, got: &mut u64
     check_body(hash, header, temp)
 }
 
-/// Exactly `size` bytes of `stream` into `temp`, hashed; `got` counts them.
 fn read_exact_into(stream: &mut impl Read, size: u64, temp: &Temp, got: &mut u64, buf: &mut [u8]) -> Result<Sha256> {
     let mut hash = Sha256::new();
     let mut file = &temp.file;
@@ -464,7 +383,6 @@ fn read_exact_into(stream: &mut impl Read, size: u64, temp: &Temp, got: &mut u64
     Ok(hash)
 }
 
-/// A body read whole into `temp`: its sha256 against `header`'s, synced.
 fn check_body(hash: Sha256, header: &Header, temp: &Temp) -> Result<()> {
     let sha = hex(&hash.finalize());
     if sha != header.sha256 {
@@ -474,8 +392,6 @@ fn check_body(hash: Sha256, header: &Header, temp: &Temp) -> Result<()> {
     Ok(())
 }
 
-/// The temp file a body is written to, next to its destination; removed
-/// on drop unless placed.
 struct Temp {
     file: File,
     path: PathBuf,
@@ -518,7 +434,6 @@ impl Drop for Temp {
     }
 }
 
-/// Where one kind's transfers go and what happens once one is in.
 type Decide = Box<dyn Fn(&Header) -> Result<PathBuf> + Send + Sync>;
 type Done = Box<dyn Fn(Received) + Send + Sync>;
 type Failed = Box<dyn Fn(&str) + Send + Sync>;
@@ -535,15 +450,11 @@ struct Kind {
 type Resolve = Box<dyn Fn(&str) -> Result<PathBuf> + Send + Sync>;
 type Sent = Box<dyn Fn(&Path) + Send + Sync>;
 
-/// What one kind of pull serves.
 struct Provider {
     resolve: Resolve,
     sent: Sent,
 }
 
-/// An end's receivers and providers by kind: each `TRANSFER` stream the
-/// peer opens goes to the receiver its header names, or the provider its
-/// pull request names; any other kind is refused.
 pub struct Receivers {
     kinds: HashMap<String, Kind>,
     providers: HashMap<String, Provider>,
@@ -551,16 +462,10 @@ pub struct Receivers {
 }
 
 impl Receivers {
-    /// No kinds yet: every transfer is refused. `log` hears every transfer
-    /// that failed on this end.
     pub fn new(log: fn(&str)) -> Receivers {
         Receivers { kinds: HashMap::new(), providers: HashMap::new(), log }
     }
 
-    /// Serve pulls of `kind`: `resolve` maps an asked name to the file
-    /// served (its error refuses the pull with that why); the file must be
-    /// a regular one, opened without following a symlink. `sent` runs with
-    /// its path once the opener answered `ok` (on the stream's thread).
     pub fn serves(
         mut self,
         kind: &str,
@@ -571,14 +476,10 @@ impl Receivers {
         self
     }
 
-    /// The log fn [`Receivers::new`] took, for a kind's own lines.
     pub fn log(&self) -> fn(&str) {
         self.log
     }
 
-    /// Receive `kind`, at most `limit` bytes, into where `decide` says;
-    /// `done` runs with each one received (after its `ok` went out, on the
-    /// transfer's thread).
     pub fn with(
         mut self,
         kind: &str,
@@ -590,9 +491,6 @@ impl Receivers {
         self
     }
 
-    /// For `kind` (registered by [`Receivers::with`]): `then` runs with each
-    /// one received before its answer goes out ([`receive_then`]): its error
-    /// is the answer, and the kind's `failed`.
     pub fn then(mut self, kind: &str, then: impl Fn(&Received) -> Result<()> + Send + Sync + 'static) -> Receivers {
         if let Some(k) = self.kinds.get_mut(kind) {
             k.then = Some(Box::new(then));
@@ -600,9 +498,6 @@ impl Receivers {
         self
     }
 
-    /// For `kind` (registered by [`Receivers::with`]): `failed` runs with
-    /// why when one of its transfers failed after its `decide` took it (a
-    /// bad or cut body), on the transfer's thread.
     pub fn on_failure(mut self, kind: &str, failed: impl Fn(&str) + Send + Sync + 'static) -> Receivers {
         if let Some(k) = self.kinds.get_mut(kind) {
             k.failed = Some(Box::new(failed));
@@ -610,10 +505,6 @@ impl Receivers {
         self
     }
 
-    /// One `TRANSFER` stream by its first line: a pull request served by
-    /// its kind's provider (`None`, [`Receivers::serve`]), else
-    /// [`receive_then`] by its header's kind, then that kind's `done` (or,
-    /// failed once its `decide` took it, its `failed`).
     pub fn receive(&self, stream: impl Read + Write) -> Result<Option<Received>> {
         let mut stream = BufReader::new(stream);
         let line = match first_line(&mut stream) {
@@ -651,10 +542,6 @@ impl Receivers {
         }
     }
 
-    /// One pull (the serving end of [`pull`]): `req`'s provider resolves
-    /// the file, opened `O_NOFOLLOW` and checked to be a regular file;
-    /// its header and body go out, then the opener's answer is read: `ok`
-    /// runs the provider's `sent`. A refusal is answered `error <why>`.
     fn serve(&self, stream: &mut BufReader<impl Read + Write>, req: Result<PullRequest>) -> Result<()> {
         let opened = req.and_then(|req| {
             let p = self.providers.get(&req.pull).with_context(|| format!("nothing here serves `{}` pulls", req.pull))?;
@@ -696,10 +583,6 @@ impl Receivers {
         Ok(())
     }
 
-    /// The link's end of one `TRANSFER` stream the peer opened: a socket
-    /// pair whose other end [`Receivers::receive`]s on its own thread (the
-    /// link's callback runs on the mux's read thread and must be quick),
-    /// each read and write on it bounded by [`STREAM_WAIT`].
     pub fn accept(self: &Arc<Self>) -> Option<Conn> {
         let (ours, theirs) = UnixStream::pair().ok()?;
         ours.set_read_timeout(Some(STREAM_WAIT)).ok()?;
@@ -742,8 +625,6 @@ mod tests {
         names
     }
 
-    /// `send` of `header` + `body` against `receive(limit)` into `dir`, over
-    /// a socket pair: (the sender's result, the receiver's).
     fn transfer(dir: &Path, header: &Header, body: &[u8], limit: u64) -> (Result<()>, Result<Received>) {
         let (a, b) = UnixStream::pair().unwrap();
         let dir = dir.to_path_buf();
@@ -784,7 +665,6 @@ mod tests {
         let line = encode_header(&to);
         assert!(line.contains("\"to\":\"0123/repos/web\""), "{line}");
         assert_eq!(parse_header(line.as_bytes()).unwrap(), to);
-        // A bundle's repo and refs.
         let oid = "a".repeat(40);
         let refs: BTreeMap<String, String> =
             [("refs/heads/main".to_string(), oid.clone()), ("refs/devsandbox/wip/main".to_string(), "b".repeat(64))].into();
@@ -846,8 +726,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Each refusal: the sender's error carries the receiver's why, the
-    /// receiver's error is the same, nothing is left in `dir`.
     fn refused(tag: &str, header: &Header, body: &[u8], limit: u64, why: &str) {
         let dir = scratch(tag);
         let (sent, got) = transfer(&dir, header, body, limit);
@@ -867,7 +745,6 @@ mod tests {
         refused("long", &h, b"0123456789abc", 100, "the body is longer than its 10 bytes");
         refused("hash", &h, b"0123456780", 100, "its header says");
         refused("limit", &h, &body, 9, "10 bytes is over this receiver's limit of 9");
-        // Refused at the header: the body (more than a socket buffer) is never sent.
         let big = vec![1u8; 4 << 20];
         refused("limit-big", &header_for("binary", "b", &big), &big, 1024, "over this receiver's limit of 1024");
     }
@@ -887,7 +764,6 @@ mod tests {
         let err = format!("{:#}", send(a, &h, Untouched).unwrap_err());
         assert_eq!(err, "transfer refused: not now");
         assert!(receiver.join().unwrap().is_err());
-        // A destination in a dir that doesn't exist yet: created.
         let deep = dir.join("a/b/c");
         let (a, b) = UnixStream::pair().unwrap();
         let to = deep.clone();
@@ -960,7 +836,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A socket pair, both ends' reads and writes bounded by `wait`.
     fn bounded_pair(wait: std::time::Duration) -> (UnixStream, UnixStream) {
         let (a, b) = UnixStream::pair().unwrap();
         for s in [&a, &b] {
@@ -970,8 +845,6 @@ mod tests {
         (a, b)
     }
 
-    /// Receivers serving `kind` `pull` out of `dir` (`resolve` joins the
-    /// name), recording what was sent.
     fn providing(dir: &Path) -> (Arc<Receivers>, Arc<Mutex<Vec<PathBuf>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let heard = Arc::clone(&sent);
@@ -995,7 +868,6 @@ mod tests {
         assert_eq!(std::fs::read(dest.join("got")).unwrap(), body);
         assert_eq!(files(&dest), ["got"], "no temp file left");
         assert_eq!(*sent.lock().unwrap(), [src.join("b.bundle")]);
-        // A pull line never parses as a header, nor a header as a pull.
         assert!(parse_header(b"{\"pull\":\"pull\",\"name\":\"b\"}\n").is_err());
         assert!(parse_pull(encode_header(&header_for("pull", "b", b"")).as_bytes()).is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1011,7 +883,6 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("outside"), src.join("link")).unwrap();
         std::fs::create_dir_all(src.join("sub")).unwrap();
         let (r, sent) = providing(&src);
-        // Through `pull`: what its server refuses.
         for (kind, name, why) in [("pull", "missing", "no missing to pull here"), ("pull", "link", "no link to pull here"), ("pull", "sub", "sub isn't a file"), ("other", "x", "nothing here serves `other` pulls")] {
             let (a, b) = bounded_pair(std::time::Duration::from_secs(30));
             let r = Arc::clone(&r);
@@ -1020,7 +891,6 @@ mod tests {
             assert!(err.contains("pull refused") && err.contains(why), "{name}: {err}");
             assert!(server.join().unwrap().is_err(), "{name}");
         }
-        // Raw request lines `pull` itself never sends.
         for line in ["{\"pull\":\"pull\",\"name\":\"../outside\"}\n", "{\"pull\":\"pull\",\"name\":\"..\"}\n", "{\"pull\":\"pull\",\"name\":\"a/b\"}\n"] {
             let (mut a, b) = bounded_pair(std::time::Duration::from_secs(30));
             let r = Arc::clone(&r);
@@ -1037,8 +907,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `pull` against a server writing `answer` raw, then reading the
-    /// puller's reply: (the pull's error, that reply).
     fn pull_against(dir: &Path, answer: Vec<u8>, limit: u64) -> (String, String) {
         let (a, mut b) = bounded_pair(std::time::Duration::from_secs(30));
         let server = std::thread::spawn(move || {
@@ -1080,7 +948,6 @@ mod tests {
     fn a_stalled_pull_times_out() {
         let dir = scratch("pull-stall");
         let (a, b) = bounded_pair(std::time::Duration::from_millis(200));
-        // A server that reads the request, sends half a body and stalls.
         let server = std::thread::spawn(move || {
             let mut b = b;
             let mut reader = BufReader::new(b.try_clone().unwrap());
@@ -1113,9 +980,7 @@ mod tests {
                 .with("binary", 100, move |h| if h.name == "no" { bail!("not now") } else { Ok(to.join(&h.name)) }, |_| {})
                 .on_failure("binary", move |why| heard.lock().unwrap().push(why.to_string())),
         );
-        // Refused by `decide`: not taken, not a failure.
         assert!(send(receivers.accept().unwrap(), &header_for("binary", "no", b"x"), &b"x"[..]).is_err());
-        // Taken, then a bad body.
         let h = header_for("binary", "b", b"xyz");
         assert!(send(receivers.accept().unwrap(), &h, &b"xy"[..]).is_err());
         let start = std::time::Instant::now();

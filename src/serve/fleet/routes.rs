@@ -1,15 +1,17 @@
 //! The requester's side of routed streams (docs/architecture/daemon/fleet.md,
-//! *Routed streams*; fleet plan step 10b.5, decision 21): a
-//! `route-<member>.sock` (`endpoint::route_socket`) for each member of this
-//! host's link graph it has no link up to ([`wanted`]), bound and unbound
-//! as the graph and the links move by the `serve-routes` thread
-//! ([`Routes`]). Each connection there names its channel in its first
+//! *Routed streams*): a `route-<member>.sock` (`endpoint::route_socket`) for
+//! each member of this host's link graph it has no link up to ([`wanted`]),
+//! bound and unbound as the graph and the links move by the `serve-routes`
+//! thread ([`Routes`]). Each connection there names its channel in its first
 //! byte, as on a `fleet-<member>.sock`; the daemon opens it as a routed
 //! stream over the graph's paths in order ([`first_open`]), each attempt
-//! within [`ATTEMPT`], the next path's turn at a refusal, a timeout or a
-//! failed connect, and splices the connection to the first that opens.
-//! When none does, an `API` client reads why as the answer to its hello
-//! ([`refuse_api`]); any other channel's connection is closed.
+//! within [`ATTEMPT`] (a stalled hop costs that much, so a few attempts still
+//! fit a client's hello wait, `service::Timing::handshake`), and splices the
+//! connection to the first that opens. When none does, an `API` client reads
+//! why as the answer to its hello ([`refuse_api`], which reads the hello
+//! first: answered before it was written, the client's write would fail and
+//! the answer be lost); any other channel's connection is closed. A timed
+//! read interrupted by a signal is retried, even under `SA_RESTART`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -28,30 +30,16 @@ use super::proof;
 use crate::serve::endpoint;
 use crate::serve::proto::{MAX_LINE, Response};
 
-/// The most one path's attempt may take (its opening's reads together):
-/// a stalled hop costs this much before the next path is tried, so a few
-/// attempts still fit a client's hello wait (`service::Timing::handshake`,
-/// which bounds them all together).
 pub const ATTEMPT: Duration = Duration::from_secs(5);
 
-/// How often the accept loop looks up for a change or a stop.
 const POLL: Duration = Duration::from_millis(200);
 
-/// How long a refused `API` client has to send its hello before it's
-/// answered anyway.
 const HELLO_WAIT: Duration = Duration::from_secs(2);
 
-/// The members to bind a route socket for: every member `graph` names
-/// that `stored` knows (a log member or a held introduction), but `me`
-/// and those `direct` says this host has a link up to (their
-/// `fleet-<name>.sock` is there).
 pub fn wanted(graph: &Graph, stored: &Stored, me: &str, direct: impl Fn(&str) -> bool) -> BTreeSet<String> {
     graph.members().into_iter().filter(|m| m != me && proof::resolve(stored, m).is_some() && !direct(m)).collect()
 }
 
-/// `paths` tried in order (decision 21): one whose first hop `up` says has
-/// no link up here is skipped, the others `open`ed until one is `Ok`.
-/// Every path's failure otherwise, in order (the skipped ones' too).
 pub fn first_open<T>(paths: &[Vec<String>], up: impl Fn(&str) -> bool, mut open: impl FnMut(&[String]) -> Result<T>) -> Result<T, Vec<String>> {
     let mut failed = Vec::new();
     for path in paths {
@@ -69,11 +57,6 @@ pub fn first_open<T>(paths: &[Vec<String>], up: impl Fn(&str) -> bool, mut open:
     Err(failed)
 }
 
-/// Where a routed stream to `dest` goes first now (pure): the first hop
-/// of the first of `paths` whose first hop `up` says is a link up here (the
-/// one [`first_open`] tries first), else why none is. What a routed
-/// machine's row says (`snapshots::Routed`): a path that's there may still
-/// fail to open past its first hop.
 pub fn reach(dest: &str, paths: &[Vec<String>], up: impl Fn(&str) -> bool) -> Result<String, String> {
     if let Some(hop) = paths.iter().filter_map(|p| p.first()).find(|h| up(h)) {
         return Ok(hop.clone());
@@ -84,7 +67,6 @@ pub fn reach(dest: &str, paths: &[Vec<String>], up: impl Fn(&str) -> bool) -> Re
     Err(format!("no path to `{dest}` starts with a link up here"))
 }
 
-/// Why no routed stream to `dest` opened, from [`first_open`]'s failures.
 pub fn failure(dest: &str, failed: &[String]) -> String {
     if failed.is_empty() {
         return format!("no path to `{dest}` in this host's link graph");
@@ -92,10 +74,6 @@ pub fn failure(dest: &str, failed: &[String]) -> String {
     format!("no path to `{dest}` opened: {}", failed.join("; "))
 }
 
-/// Answer a refused `API` client on `client` with `why`: its hello line
-/// read first (within [`HELLO_WAIT`]: answered before it wrote it, its
-/// write would fail and the answer be lost), then one error response with
-/// its id, `failed`.
 pub fn refuse_api(client: &UnixStream, why: &str) {
     let _ = client.set_read_timeout(Some(HELLO_WAIT));
     let mut line = Vec::new();
@@ -103,7 +81,6 @@ pub fn refuse_api(client: &UnixStream, why: &str) {
     while (line.len() as u64) < MAX_LINE {
         match (&mut &*client).read(&mut byte) {
             Ok(1) if byte[0] != b'\n' => line.push(byte[0]),
-            // A timed read fails with it even under `SA_RESTART`.
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             _ => break,
         }
@@ -116,15 +93,9 @@ pub fn refuse_api(client: &UnixStream, why: &str) {
     let _ = client.shutdown(std::net::Shutdown::Write);
 }
 
-/// What the `serve-routes` thread works with.
 pub struct Io {
-    /// The socket dir: where the route sockets are bound.
     pub dir: PathBuf,
-    /// The members to bind for now ([`wanted`] over the daemon's graph and
-    /// links), read at each change.
     pub wanted: Box<dyn Fn() -> BTreeSet<String> + Send>,
-    /// One connection to member `name`'s route socket: the daemon's, which
-    /// must return fast (it reads the channel byte on a thread of its own).
     pub accept: Box<dyn Fn(&str, UnixStream) + Send>,
     pub log: fn(&str),
 }
@@ -147,28 +118,22 @@ impl Inner {
     }
 }
 
-/// Tells the `serve-routes` thread to look at the graph and links again.
 #[derive(Clone)]
 pub struct Poke(Arc<Inner>);
 
 impl Poke {
-    /// Doesn't block.
     pub fn poke(&self) {
         self.0.lock().dirty = true;
         self.0.cv.notify_all();
     }
 }
 
-/// The `serve-routes` thread, owned by the daemon's `run`; dropping it
-/// stops and joins it, its sockets unlinked.
 pub struct Routes {
     inner: Arc<Inner>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Routes {
-    /// Every `route-*.sock` left in `io.dir` removed (the caller holds the
-    /// daemon's start lock: they're a dead daemon's), then the thread.
     pub fn spawn(io: Io) -> Routes {
         sweep(&io.dir);
         let inner = Arc::new(Inner { state: Mutex::new(State { dirty: true, stop: false }), cv: Condvar::new() });
@@ -199,7 +164,6 @@ impl Drop for Routes {
     }
 }
 
-/// The route sockets' files in `dir` removed.
 fn sweep(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
@@ -220,7 +184,6 @@ fn run(inner: &Inner, io: &Io) {
                 return;
             }
             if bound.is_empty() && !st.dirty {
-                // Nothing to accept on: wait for a change.
                 st = inner.cv.wait_timeout(st, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             }
             std::mem::take(&mut st.dirty)
@@ -243,8 +206,6 @@ fn run(inner: &Inner, io: &Io) {
     }
 }
 
-/// `bound` made `wanted`'s: the others dropped (unlinked), the missing
-/// bound.
 fn reconcile(bound: &mut BTreeMap<String, Socket>, wanted: BTreeSet<String>, dir: &Path, log: fn(&str)) {
     bound.retain(|name, _| wanted.contains(name));
     for name in wanted {
@@ -281,7 +242,6 @@ mod tests {
         p.iter().map(|s| s.to_string()).collect()
     }
 
-    /// `lap` (1, the authority), `k` (2, the control plane), `b` (3), `m` (4).
     fn stored() -> Stored {
         let mut log = Log::default();
         log.append(Op::genesis_with_id([1; 16], "lap", key(1).public_key(), "k"), "lap", &key(1)).unwrap();
@@ -315,7 +275,6 @@ mod tests {
         report(&s, &mut g, "lap", 1, &["k"]);
         report(&s, &mut g, "k", 2, &["lap", "b", "zed"]);
         let names = |w: BTreeSet<String>| w.into_iter().collect::<Vec<_>>();
-        // `zed` isn't a member; `lap` is this host; `k` is linked.
         assert_eq!(names(wanted(&g, &s, "lap", |n| n == "k")), ["b"]);
         assert_eq!(names(wanted(&g, &s, "lap", |_| false)), ["b", "k"]);
         assert_eq!(names(wanted(&g, &s, "b", |_| false)), ["k", "lap"]);
@@ -335,7 +294,6 @@ mod tests {
         };
         let got = first_open(&paths, |hop| hop == "k", open);
         assert_eq!(got.unwrap(), "k,b");
-        // `m` isn't linked: skipped unopened; the open stops at the first Ok.
         assert_eq!(*tried.borrow(), ["k,x,b", "k,b"]);
     }
 
@@ -369,7 +327,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dsv-routes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // A dead daemon's leftover, swept.
         std::fs::write(endpoint::route_socket(&dir, "old"), "").unwrap();
         let want: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(["b".to_string()].into()));
         let (accepted_tx, accepted) = std::sync::mpsc::channel();

@@ -8,7 +8,8 @@
 //! the pinned URL by value with devsandbox's own refspec (a rewrite between
 //! check and fetch changes nothing, and the config's `remote.origin.fetch`
 //! is never used), and a config that disagrees with the pin is not fetched
-//! until `devsandbox trust-origin` re-pins it.
+//! until `devsandbox trust-origin` re-pins it. A single-branch fetch writes
+//! no `FETCH_HEAD`: its mtime marks a *full* fetch fresh.
 
 use std::path::Path;
 
@@ -19,30 +20,21 @@ use crate::state::State;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refs<'a> {
-    /// Every branch into `refs/remotes/origin/*`, dropping deleted ones when
-    /// `prune`.
     All { prune: bool },
-    /// One branch into `refs/remotes/origin/<branch>`, without writing
-    /// `FETCH_HEAD`: its mtime marks a *full* fetch fresh.
     Branch(&'a str),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Fetched {
-    /// The repo has no `origin`: nothing to fetch.
     NoOrigin,
     Done,
-    /// The config's URL isn't the pinned one: not fetched, warned.
     Untrusted,
-    /// git failed (offline, auth, a branch missing upstream): its stderr.
     Failed(String),
 }
 
-/// What to do with a repo whose config holds origin URL `current`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Trust {
     Fetch(String),
-    /// First fetch: pin `current`, then fetch it.
     Pin(String),
     Mismatch { pinned: String, current: String },
 }
@@ -55,15 +47,10 @@ pub(crate) fn decide(pinned: Option<&str>, current: &str) -> Trust {
     }
 }
 
-/// The state key of a repo: its canonical common dir.
 pub(crate) fn trust_key(common: &Path) -> String {
     common.to_string_lossy().into_owned()
 }
 
-/// Fetch `repo`'s origin into `refs/remotes/origin/*` if its URL is trusted
-/// (pins in the state file `state`), quietly. A mismatch warns on stderr
-/// here; every other outcome is the caller's to report. `Err`: the repo is
-/// refused (`check_repo`) or the state unreadable.
 pub(crate) fn fetch_trusted_origin(state: &Path, repo: &Path, refs: Refs) -> Result<Fetched> {
     let origin = read_origin(repo)?;
     let Some(current) = origin.url else { return Ok(Fetched::NoOrigin) };
@@ -102,8 +89,6 @@ pub(crate) fn mismatch_warning(repo: &Path, pinned: &str, current: &str) -> Stri
     )
 }
 
-/// `git fetch`'s arguments for `refs` from `url`. `--end-of-options`: a URL
-/// starting with `-` stays a URL.
 fn fetch_args(url: &str, refs: Refs) -> Vec<String> {
     let mut args = vec!["fetch".to_string(), "--quiet".to_string()];
     let refspec = match refs {
@@ -154,6 +139,13 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_url_starting_with_a_dash_stays_a_url() {
+        let args = fetch_args("--upload-pack=x", Refs::All { prune: false });
+        let end = args.iter().position(|a| a == "--end-of-options").unwrap();
+        assert_eq!(args[end + 1], "--upload-pack=x");
+    }
+
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .arg("-C")
@@ -166,9 +158,6 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// `<root>/upstream.git` with `main`, cloned to `<root>/base`, plus
-    /// `<root>/other.git` with a `secret` branch: a repo a sandbox would
-    /// like host git to fetch.
     fn repos(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("devsandbox-origin-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -201,12 +190,13 @@ mod tests {
         let pins = State::load_at(&state).unwrap().trusted_origins;
         assert_eq!(pins.get(&key).map(String::as_str), upstream.to_str());
         assert_eq!(git(&base, &["rev-parse", "origin/main"]), git(&seed, &["rev-parse", "HEAD"]));
-        // `origin/HEAD` survives, as with `git fetch --prune origin`.
         assert_eq!(fetch_trusted_origin(&state, &base, Refs::All { prune: true }).unwrap(), Fetched::Done);
-        assert_eq!(git(&base, &["symbolic-ref", "refs/remotes/origin/HEAD"]), "refs/remotes/origin/main");
+        assert_eq!(
+            git(&base, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+            "refs/remotes/origin/main",
+            "origin/HEAD survives a prune"
+        );
 
-        // A sandbox points origin at another repo: no fetch, refs untouched,
-        // pin unchanged.
         let before = remote_refs(&base);
         let other = root.join("other.git");
         git(&base, &["remote", "set-url", "origin", &format!("file://{}", other.display())]);
@@ -225,7 +215,6 @@ mod tests {
     fn fetches_the_pinned_url_not_the_config_refspec() {
         let (root, base, state) = repos("refspec");
         fetch_trusted_origin(&state, &base, Refs::All { prune: false }).unwrap();
-        // A configured refspec writing local branches is ignored.
         git(&base, &["config", "remote.origin.fetch", "+refs/heads/*:refs/heads/x/*"]);
         git(&base, &["config", "--add", "remote.origin.url", "/elsewhere"]);
         assert_eq!(fetch_trusted_origin(&state, &base, Refs::Branch("main")).unwrap(), Fetched::Done);

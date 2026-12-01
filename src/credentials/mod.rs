@@ -26,9 +26,6 @@ use anyhow::{Result, bail};
 
 const MAX_NAME: usize = 64;
 
-/// `[a-z0-9][a-z0-9_-]*`: a credential's name in `credentials.toml`
-/// (`sentry-work`) and in a config's `access.<kind>.credential`. No `.`, so a
-/// name is one bare TOML key.
 pub fn check_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > MAX_NAME

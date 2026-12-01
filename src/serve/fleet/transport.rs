@@ -1,13 +1,10 @@
 //! How one host reaches another's devsandbox (docs/architecture/daemon/fleet.md,
 //! *Transport*): [`Transport::dial`] of a target and a devsandbox command
-//! line (a machine's `command` and its args), a [`Duplex`] out: one byte pipe to that command's stdio, which a
-//! link (`fleet::link`) runs on. The seam exists so that what carries the
-//! bytes is one module's business: ssh is the only implementation
-//! ([`Transport::ssh`]), and swapping it, or spreading a link over more than
-//! one connection for bandwidth, changes this module and nothing that dials.
-//! Tests hand back one end of a socket pair whose other end runs in-process
-//! ([`Transport::new`]), seeing the target and the args they were asked
-//! for.
+//! line gives a [`Duplex`], one byte pipe to that command's stdio, which a
+//! link (`fleet::link`) runs on. The seam keeps what carries the bytes one
+//! module's business: ssh is the only implementation ([`Transport::ssh`]),
+//! and tests hand back one end of an in-process socket pair
+//! ([`Transport::new`]).
 
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -16,40 +13,26 @@ use anyhow::Result;
 
 use crate::serve::machines::ssh::{self, Duplex};
 
-/// The dial behind a [`Transport`]: the target, the program (`devsandbox`,
-/// or a machine's `command`) and its args in, the connection out.
 type Dial = dyn Fn(&str, &str, &[String]) -> Result<Duplex> + Send + Sync;
 
-/// A way to reach a devsandbox on another host.
 #[derive(Clone)]
 pub struct Transport(Arc<Dial>);
 
 impl Transport {
-    /// The production transport: `ssh -T -o BatchMode=yes [-p N] -- <host>
-    /// <devsandbox <args>>` through the target's login shell, as every
-    /// machine argv is (`ssh::target_argv`, `ssh::remote_command`), spawned
-    /// (`ssh::spawn`: its stdio behind a socket, its stderr's tail kept).
-    /// `BatchMode`: the daemon has no TTY to prompt on.
     pub fn ssh() -> Transport {
         Transport(Arc::new(|target, program, args| ssh::spawn(&ssh_argv(target, program, args)?)))
     }
 
-    /// A transport dialing with `dial` (tests: an in-process far end, which
-    /// is devsandbox whatever the program).
     #[cfg(test)]
     pub fn new(dial: impl Fn(&str, &[String]) -> Result<Duplex> + Send + Sync + 'static) -> Transport {
         Transport(Arc::new(move |target, _, args| dial(target, args)))
     }
 
-    /// A connection to `<program> <args>` on `target` (`[user@]host`, an
-    /// ssh-config alias or `ssh://[user@]host[:port]`): `program` is a
-    /// machine's `command` (`devsandbox`, or as its login shell reads it).
     pub fn dial(&self, target: &str, program: &str, args: &[String]) -> Result<Duplex> {
         (self.0)(target, program, args)
     }
 }
 
-/// [`Transport::ssh`]'s argv.
 fn ssh_argv(target: &str, program: &str, args: &[String]) -> Result<Vec<OsString>> {
     ssh::target_argv(target, &["-T", "-o", "BatchMode=yes"], program, args)
 }

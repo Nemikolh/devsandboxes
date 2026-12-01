@@ -141,24 +141,24 @@ pub mod caps {
     /// Daemon accepts host-opened `channel::RPC` streams.
     pub const RPC: u32 = 1 << 5;
     /// The peer answers `channel::API` streams (a fleet link's answerer).
-    #[allow(dead_code)] // host-only: devsbd never sends it
+    #[allow(dead_code, reason = "host-only: devsbd never sends it")]
     pub const API: u32 = 1 << 6;
     /// The peer receives `channel::TRANSFER` streams (both ends of a fleet
     /// link).
-    #[allow(dead_code)] // host-only: devsbd never sends it
+    #[allow(dead_code, reason = "host-only: devsbd never sends it")]
     pub const TRANSFER: u32 = 1 << 7;
     /// The peer answers `channel::PTY` streams (a fleet link's end).
-    #[allow(dead_code)] // host-only: devsbd never sends it
+    #[allow(dead_code, reason = "host-only: devsbd never sends it")]
     pub const PTY: u32 = 1 << 8;
     /// The peer answers `channel::TUNNEL` streams (a fleet link's end).
-    #[allow(dead_code)] // host-only: devsbd never sends it
+    #[allow(dead_code, reason = "host-only: devsbd never sends it")]
     pub const TUNNEL: u32 = 1 << 9;
     /// The peer answers `channel::AGENT` streams (a fleet link's end).
-    #[allow(dead_code)] // host-only: devsbd never sends it
+    #[allow(dead_code, reason = "host-only: devsbd never sends it")]
     pub const AGENT: u32 = 1 << 10;
     /// The peer relays or answers `channel::ROUTE` streams (a fleet link's
     /// end).
-    #[allow(dead_code)] // host-only: devsbd never sends it
+    #[allow(dead_code, reason = "host-only: devsbd never sends it")]
     pub const ROUTE: u32 = 1 << 11;
     /// Host serves `channel::HTTP_PROXY` streams for this bridge (a daemon
     /// bridge with a broker).
@@ -358,9 +358,6 @@ impl Frame {
         out
     }
 
-    /// `Ok(None)` for an unknown kind: its payload is already consumed, so the
-    /// caller skips it and reads on. Additive frames therefore need no
-    /// `VERSION` bump.
     fn decode(stream: u32, kind: u8, payload: Vec<u8>) -> io::Result<Option<Frame>> {
         Ok(Some(match kind {
             KIND_HELLO => {
@@ -368,9 +365,6 @@ impl Frame {
                     return Err(invalid("short Hello"));
                 }
                 let version = u32::from_le_bytes(payload[..4].try_into().unwrap());
-                // A mismatched version can carry any layout (a future build's
-                // Hello): keep `version` so the mismatch is reportable and
-                // don't fail on the rest, which this build can't interpret.
                 if version != VERSION {
                     return Ok(Some(Frame::Hello { version, hash: String::new(), caps: 0 }));
                 }
@@ -384,7 +378,6 @@ impl Frame {
                 let hash = String::from_utf8(rest[..hash_len].to_vec())
                     .map_err(|_| invalid("Hello hash is not utf-8"))?;
                 let caps = u32::from_le_bytes(rest[hash_len..hash_len + 4].try_into().unwrap());
-                // Bytes after `caps` are ignored (room for later fields).
                 Frame::Hello { version, hash, caps }
             }
             KIND_OPEN => match payload[..] {
@@ -392,14 +385,11 @@ impl Frame {
                 _ => return Err(invalid("Open payload must be one channel byte")),
             },
             KIND_DATA => Frame::Data { stream, bytes: payload },
-            // An empty payload is a plain close; a reason is decoded lossily so a
-            // garbled diagnostic never turns a close into a hard error.
             KIND_CLOSE => Frame::Close {
                 stream,
                 reason: String::from_utf8_lossy(&payload).into_owned(),
             },
             KIND_CONNECT => {
-                // u16 port LE | u8 host_len | host utf-8.
                 if payload.len() < 3 {
                     return Err(invalid("short Connect"));
                 }
@@ -452,7 +442,6 @@ impl Frame {
                     if procs.len() == MAX_PORT_PROCS {
                         return Err(invalid("PortInfo lists too many processes"));
                     }
-                    // Lossy: a process name is the process's own choice of bytes.
                     procs.push((u32::from_le_bytes(*pid), String::from_utf8_lossy(comm).into_owned()));
                     rest = after;
                 }
@@ -466,8 +455,6 @@ impl Frame {
     }
 }
 
-/// `s` cut to at most `max` bytes on a char boundary (a `PortInfo` comm
-/// length is one byte).
 fn truncate_utf8(s: &str, max: usize) -> &str {
     let mut end = s.len().min(max);
     while !s.is_char_boundary(end) {
@@ -499,12 +486,10 @@ impl fmt::Display for VersionMismatch {
 
 impl Error for VersionMismatch {}
 
-/// Recover a [`VersionMismatch`] from a handshake error, if that's what it is.
 pub fn version_mismatch(e: &io::Error) -> Option<&VersionMismatch> {
     e.get_ref()?.downcast_ref::<VersionMismatch>()
 }
 
-/// Write one frame and flush (stdio pipes are buffered on the helper side).
 pub fn write_frame(w: &mut impl Write, frame: &Frame) -> io::Result<()> {
     w.write_all(&frame.encode())?;
     w.flush()
@@ -533,7 +518,6 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Frame>> {
         }
         let mut payload = vec![0u8; len as usize];
         r.read_exact(&mut payload)?;
-        // Unknown kinds are consumed and skipped; keep reading for a known one.
         if let Some(frame) = Frame::decode(stream, kind, payload)? {
             return Ok(Some(frame));
         }
@@ -568,6 +552,8 @@ pub fn handshake(r: &mut impl Read, w: &mut impl Write, hash: &str, caps: u32) -
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    const UNKNOWN_KIND: u8 = 99;
 
     fn all_kinds() -> Vec<Frame> {
         vec![
@@ -611,34 +597,25 @@ mod tests {
         assert_eq!(wire, [4, 3, 2, 1, KIND_DATA, 2, 0, 0, 0, b'h', b'i']);
     }
 
-    /// `Quit` and `Hello`'s frozen prefix (the header + leading `u32` version)
-    /// must never change, or daemon takeover and mismatch reporting break for
-    /// old helpers. The rest of `Hello`'s payload (hash_len, hash, caps, later
-    /// fields) is *not* frozen; an old reader recovers `version` regardless.
     #[test]
     fn frozen_frames_keep_their_bytes() {
         assert_eq!(Frame::Quit.encode(), [0, 0, 0, 0, 6, 0, 0, 0, 0]);
         let hello = Frame::Hello { version: 1, hash: "h".into(), caps: 0 }.encode();
-        // stream 0 | KIND_HELLO | len 10 | version 1 — the frozen prefix.
         assert_eq!(hello[..HEADER_LEN + 4], [0, 0, 0, 0, 0, 10, 0, 0, 0, 1, 0, 0, 0]);
-        // Full current layout, for change awareness.
         assert_eq!(hello[HEADER_LEN + 4..], [1, b'h', 0, 0, 0, 0]);
     }
 
     #[test]
     fn connect_byte_layout() {
-        // u16 port LE | u8 host_len | host utf-8, after the header.
         let wire = Frame::Connect { stream: 0x8000_0002, host: "db".into(), port: 5432 }.encode();
+        let stream_with_high_bit = [0x02, 0x00, 0x00, 0x80];
+        let payload_len = [5, 0, 0, 0];
+        let port_5432_le = [0x38, 0x15];
+        let host_len = [2];
+        let host = *b"db";
         assert_eq!(
             wire,
-            [
-                0x02, 0x00, 0x00, 0x80, // stream, high bit set
-                KIND_CONNECT,
-                5, 0, 0, 0, // payload len
-                0x38, 0x15, // port 5432 LE
-                2,          // host_len
-                b'd', b'b',
-            ]
+            [&stream_with_high_bit[..], &[KIND_CONNECT], &payload_len, &port_5432_le, &host_len, &host].concat()
         );
     }
 
@@ -647,23 +624,15 @@ mod tests {
         let q = Frame::PortQuery { id: 2, port: 8080 }.encode();
         assert_eq!(q, [0, 0, 0, 0, KIND_PORT_QUERY, 6, 0, 0, 0, 2, 0, 0, 0, 0x90, 0x1f]);
         let info = Frame::PortInfo { id: 2, procs: vec![(412, "nc".into())] }.encode();
-        #[rustfmt::skip]
-        let want = [
-            0, 0, 0, 0, KIND_PORT_INFO,
-            11, 0, 0, 0,       // payload len
-            2, 0, 0, 0,        // id
-            0x9c, 0x01, 0, 0,  // pid 412
-            2, b'n', b'c',     // comm
-        ];
-        assert_eq!(info, want);
+        let (header, payload_len, id, pid_412_le, comm) =
+            ([0, 0, 0, 0, KIND_PORT_INFO], [11, 0, 0, 0], [2, 0, 0, 0], [0x9c, 0x01, 0, 0], [2, b'n', b'c']);
+        assert_eq!(info, [&header[..], &payload_len, &id, &pid_412_le, &comm].concat());
     }
 
-    /// A comm past 255 bytes is cut on a char boundary rather than producing a
-    /// length byte that wraps; a non-utf-8 comm on the wire decodes lossily.
     #[test]
-    fn port_info_comm_is_bounded_and_lossy() {
-        let long = "é".repeat(200); // 400 bytes
-        let wire = Frame::PortInfo { id: 1, procs: vec![(1, long)] }.encode();
+    fn port_info_comm_is_cut_at_a_char_boundary_not_wrapped_and_decodes_lossily() {
+        let long_comm = "é".repeat(200);
+        let wire = Frame::PortInfo { id: 1, procs: vec![(1, long_comm)] }.encode();
         let Some(Frame::PortInfo { procs, .. }) = read_frame(&mut Cursor::new(wire)).unwrap() else {
             panic!("want PortInfo")
         };
@@ -682,8 +651,7 @@ mod tests {
         short_query[5] = 5;
         short_query.truncate(HEADER_LEN + 5);
         let short_info = vec![0, 0, 0, 0, KIND_PORT_INFO, 3, 0, 0, 0, 1, 0, 0];
-        // A comm length past the payload's end.
-        let truncated = vec![0, 0, 0, 0, KIND_PORT_INFO, 9, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 9];
+        let comm_len_past_the_payload_end = vec![0, 0, 0, 0, KIND_PORT_INFO, 9, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 9];
         let too_many = {
             let procs = vec![(1u32, String::new()); MAX_PORT_PROCS + 1];
             let mut p = 1u32.to_le_bytes().to_vec();
@@ -696,7 +664,7 @@ mod tests {
             w.extend_from_slice(&p);
             w
         };
-        for wire in [short_query, short_info, truncated, too_many] {
+        for wire in [short_query, short_info, comm_len_past_the_payload_end, too_many] {
             let err = read_frame(&mut Cursor::new(wire)).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
@@ -705,21 +673,12 @@ mod tests {
     #[test]
     fn window_byte_layout() {
         let wire = Frame::Window { stream: 7, credit: INITIAL_WINDOW }.encode();
-        #[rustfmt::skip]
-        let want = [
-            7, 0, 0, 0,        // stream
-            KIND_WINDOW,
-            4, 0, 0, 0,        // payload len
-            0x00, 0x00, 0x04, 0x00, // 262144 LE
-        ];
-        assert_eq!(wire, want);
+        let (stream, payload_len, credit_262144_le) = ([7, 0, 0, 0], [4, 0, 0, 0], [0x00, 0x00, 0x04, 0x00]);
+        assert_eq!(wire, [&stream[..], &[KIND_WINDOW], &payload_len, &credit_262144_le].concat());
     }
 
-    /// An empty-reason `Close` carries no payload, so it encodes byte-identically
-    /// to the pre-`reason` `Close` (stream | KIND_CLOSE | len 0) and old peers see
-    /// no change. A reason rides along and decodes back.
     #[test]
-    fn close_reason_is_backward_compatible() {
+    fn an_empty_reason_close_is_byte_identical_to_the_original_close() {
         let bare = Frame::Close { stream: 4, reason: String::new() }.encode();
         assert_eq!(bare, [4, 0, 0, 0, KIND_CLOSE, 0, 0, 0, 0]);
 
@@ -729,17 +688,14 @@ mod tests {
             Some(Frame::Close { stream: 4, reason: "refused".into() })
         );
 
-        // An old-style empty-payload Close on the wire decodes to an empty reason.
         assert_eq!(
             read_frame(&mut Cursor::new(bare)).unwrap(),
             Some(Frame::Close { stream: 4, reason: String::new() })
         );
     }
 
-    /// A `Close` reason that isn't valid UTF-8 decodes lossily rather than
-    /// failing: a garbled diagnostic must never break tearing a stream down.
     #[test]
-    fn close_reason_non_utf8_decodes_lossily() {
+    fn a_garbled_close_reason_decodes_lossily_instead_of_failing_the_teardown() {
         let mut wire = vec![4, 0, 0, 0, KIND_CLOSE, 2, 0, 0, 0];
         wire.extend_from_slice(&[0xff, 0xfe]);
         assert_eq!(
@@ -751,11 +707,9 @@ mod tests {
     #[test]
     fn malformed_connect_and_window_rejected() {
         let base = Frame::Connect { stream: 0x8000_0001, host: "db".into(), port: 80 }.encode();
-        // Short (only 2 payload bytes, missing host_len).
-        let mut short = base.clone();
-        short[5..9].copy_from_slice(&2u32.to_le_bytes());
-        short.truncate(HEADER_LEN + 2);
-        // Empty host: port 80 | host_len 0 | (no host bytes).
+        let mut missing_host_len = base.clone();
+        missing_host_len[5..9].copy_from_slice(&2u32.to_le_bytes());
+        missing_host_len.truncate(HEADER_LEN + 2);
         let empty_host = {
             let mut w = vec![0x01, 0x00, 0x00, 0x80, KIND_CONNECT, 3, 0, 0, 0];
             w.extend_from_slice(&80u16.to_le_bytes());
@@ -771,18 +725,16 @@ mod tests {
         };
         let mut port_zero = base.clone();
         port_zero[HEADER_LEN..HEADER_LEN + 2].copy_from_slice(&0u16.to_le_bytes());
-        // Window with a payload that isn't four bytes.
-        let mut bad_window = Frame::Window { stream: 1, credit: 1 }.encode();
-        bad_window[5..9].copy_from_slice(&3u32.to_le_bytes());
-        bad_window.truncate(HEADER_LEN + 3);
+        let mut three_byte_window = Frame::Window { stream: 1, credit: 1 }.encode();
+        three_byte_window[5..9].copy_from_slice(&3u32.to_le_bytes());
+        three_byte_window.truncate(HEADER_LEN + 3);
 
-        for wire in [short, empty_host, bad_utf8, port_zero, bad_window] {
+        for wire in [missing_host_len, empty_host, bad_utf8, port_zero, three_byte_window] {
             let err = read_frame(&mut Cursor::new(wire)).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
     }
 
-    /// Reader yielding one byte per `read`, like a pipe under pressure.
     struct Trickle(Cursor<Vec<u8>>);
     impl Read for Trickle {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -815,23 +767,19 @@ mod tests {
         let mut open = Frame::Open { stream: 1, channel: 1 }.encode();
         open[5] = 2;
         open.push(0);
-        // A shell banner on stdout instead of frames.
-        let banner = b"Welcome to Ubuntu 24.04 LTS\n".to_vec();
-        // Our version but nothing after it: must error, not index past the end.
-        let mut bare_hello = vec![0, 0, 0, 0, KIND_HELLO, 4, 0, 0, 0];
-        bare_hello.extend_from_slice(&VERSION.to_le_bytes());
-        for wire in [big, open, banner, bare_hello] {
+        let shell_banner = b"Welcome to Ubuntu 24.04 LTS\n".to_vec();
+        let mut hello_with_only_the_version = vec![0, 0, 0, 0, KIND_HELLO, 4, 0, 0, 0];
+        hello_with_only_the_version.extend_from_slice(&VERSION.to_le_bytes());
+        for wire in [big, open, shell_banner, hello_with_only_the_version] {
             let err = read_frame(&mut Cursor::new(wire)).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
     }
 
-    /// An unknown kind is skipped (payload consumed), so a newer build's
-    /// additive frame between two known ones doesn't break an old reader.
     #[test]
     fn unknown_kinds_are_skipped_mid_stream() {
         let mut unknown = Frame::Data { stream: 9, bytes: b"future".to_vec() }.encode();
-        unknown[4] = 99; // a kind this build doesn't know
+        unknown[4] = UNKNOWN_KIND;
         let mut wire = Frame::Ping(b"a".to_vec()).encode();
         wire.extend_from_slice(&unknown);
         wire.extend_from_slice(&Frame::Pong(b"b".to_vec()).encode());
@@ -839,13 +787,15 @@ mod tests {
         assert_eq!(read_frame(&mut r).unwrap(), Some(Frame::Ping(b"a".to_vec())));
         assert_eq!(read_frame(&mut r).unwrap(), Some(Frame::Pong(b"b".to_vec())));
         assert_eq!(read_frame(&mut r).unwrap(), None);
+    }
 
-        // A trailing unknown kind alone reads as a clean end (EOF after skip).
+    #[test]
+    fn a_trailing_unknown_kind_reads_as_a_clean_end() {
+        let mut unknown = Frame::Data { stream: 9, bytes: b"future".to_vec() }.encode();
+        unknown[4] = UNKNOWN_KIND;
         assert_eq!(read_frame(&mut Cursor::new(unknown)).unwrap(), None);
     }
 
-    /// A `Hello` with trailing bytes past `caps` still decodes (room for later
-    /// fields), keeping `version`, `hash` and `caps`.
     #[test]
     fn hello_ignores_trailing_bytes() {
         let mut wire = Frame::Hello { version: VERSION, hash: "h".into(), caps: 3 }.encode();
@@ -859,12 +809,11 @@ mod tests {
         );
     }
 
-    /// A mismatched-version `Hello` recovers `version` even when the bytes
-    /// after it are garbage this build can't parse (a future layout).
     #[test]
     fn mismatch_hello_decodes_version_over_garbage() {
         let mut payload = (VERSION + 7).to_le_bytes().to_vec();
-        payload.extend_from_slice(&[0xff, 0xfe, 0x00]); // not our hash_len/hash/caps shape
+        let not_our_hello_shape = [0xff, 0xfe, 0x00];
+        payload.extend_from_slice(&not_our_hello_shape);
         let mut wire = Vec::new();
         wire.extend_from_slice(&0u32.to_le_bytes());
         wire.push(KIND_HELLO);
@@ -888,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn handshake_returns_peer_hash_and_caps() {
+    fn handshake_advertises_our_caps_and_returns_the_peer_hash_and_caps() {
         let mut peer = Vec::new();
         write_frame(
             &mut peer,
@@ -898,7 +847,6 @@ mod tests {
         let mut sent = Vec::new();
         let got = handshake(&mut Cursor::new(peer), &mut sent, "mine", caps::SSH_AGENT).unwrap();
         assert_eq!(got, Peer { hash: "peer".into(), caps: caps::TCP_FORWARD });
-        // We advertised our own caps in the Hello we sent.
         assert_eq!(
             read_frame(&mut Cursor::new(sent)).unwrap(),
             Some(Frame::Hello { version: VERSION, hash: "mine".into(), caps: caps::SSH_AGENT })
@@ -920,8 +868,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
-    /// Both ends over real OS pipes, each side on its own thread, as the host
-    /// and `devsbd bridge` will run.
     #[cfg(unix)]
     #[test]
     fn handshake_and_stream_over_pipes() {
@@ -955,9 +901,18 @@ mod tests {
         assert_eq!(lfs.encode(), b"lfs 29005\n");
         for h in [base, intercept, lfs] {
             assert_eq!(ProxyHeader::parse(&h.encode()), Ok(h.clone()));
-            // `read` stops at the newline: the client's bytes stay unread.
-            let mut wire = Cursor::new([h.encode(), b"GET / HTTP/1.1\r\n".to_vec()].concat());
-            assert_eq!(ProxyHeader::read(&mut wire).unwrap(), h);
+        }
+    }
+
+    #[test]
+    fn proxy_header_read_stops_at_the_newline_so_the_clients_bytes_stay_unread() {
+        for header in [
+            ProxyHeader::BaseUrl { upstream: "sentry.io".into(), listener: 41001 },
+            ProxyHeader::Intercept { host: "[::1]".into(), port: 443 },
+            ProxyHeader::Lfs { listener: 29005 },
+        ] {
+            let mut wire = Cursor::new([header.encode(), b"GET / HTTP/1.1\r\n".to_vec()].concat());
+            assert_eq!(ProxyHeader::read(&mut wire).unwrap(), header);
             assert_eq!(&wire.get_ref()[wire.position() as usize..], b"GET / HTTP/1.1\r\n");
         }
     }

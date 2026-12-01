@@ -115,9 +115,7 @@ fn fragments_expand_into_the_mutation_and_cycles_are_refused() {
     let q = "mutation { ...A ... on Mutation { addComment(input: {subjectId: \"I_1\"}) { clientMutationId } } } \
              fragment A on Mutation { ...B } fragment B on Mutation { createPullRequest(input: {}) { clientMutationId } }";
     assert_eq!(names(op(q)), ["createPullRequest", "addComment"]);
-    // Inline fragments without a type condition, and with directives.
     assert_eq!(names(op("mutation { ... @include(if: true) { deleteRef(input: {}) { a } } }")), ["deleteRef"]);
-    // A field below the top level isn't a mutation field.
     assert_eq!(names(op("mutation { a { createPullRequest(input: {}) { b } } }")), ["a"]);
 
     refused(op("mutation { ...A } fragment A on Mutation { ...A }"), "fragment `A` spreads itself");
@@ -144,7 +142,6 @@ fn arguments_resolve_from_literals_variables_and_defaults() {
     assert_eq!(ids(&f[1], "input.repositoryId"), [Leaf::Str("R_lit".into())]);
     assert_eq!(ids(&f[1], "input.headRepositoryId"), [Leaf::Str("R_head".into())], "the default");
 
-    // A variable sent as null is null, not its default.
     let f = fields(with_vars(q, json!({ "input": {}, "head": null })));
     assert_eq!(ids(&f[1], "input.headRepositoryId"), []);
 
@@ -189,7 +186,6 @@ fn bodies_decode_within_the_bound() {
     assert_eq!(decode(&plain, Some(b"gzip")).unwrap_err().status, 400, "doesn't decode");
     assert_eq!(decode(&plain, Some(b"br")).unwrap_err().status, 400);
     assert_eq!(decode(&plain, Some(b"gzip, gzip")).unwrap_err().status, 400);
-    // A bomb: small as sent, past the bound once decoded.
     let bomb = gz(&vec![b' '; MAX_BODY as usize + 1]);
     assert!(bomb.len() < 64 * 1024);
     assert_eq!(decode(&bomb, Some(b"gzip")).unwrap_err().status, 413);

@@ -1,12 +1,16 @@
-//! A host's capacity report (docs/architecture/daemon/fleet.md, *Capacity*;
-//! fleet plan decision 8): cpus and memory from the runtime's `info`
-//! (cached [`ENGINE_TTL`]), free memory and disk only for a native Linux
-//! engine, the running instance count and `member.toml`'s soft caps, and
-//! whether a GPU is usable and lent ([`GpuReport`]). The host poll (`host.rs`) builds one per watched tick and the
-//! snapshots carry it (`Snapshots::set_capacity`); a machine's comes from
-//! its pushed snapshot (`snapshots::SnapshotMachine::capacity`). On demand,
-//! `capacity.get` and a placed `run` build one through [`HostCapacity`],
-//! the same engine cache and running count the poll uses, watched or not.
+//! A host's capacity report (docs/architecture/daemon/fleet.md, *Capacity*):
+//! cpus and memory from the runtime's `info` (cached [`ENGINE_TTL`]: they
+//! rarely move), free memory and disk only for a native Linux engine, the
+//! running instance count and `member.toml`'s soft caps, and whether a GPU is
+//! usable and lent ([`GpuReport`]). The host poll (`host.rs`) builds one per
+//! watched tick and the snapshots carry it; on demand, `capacity.get` and a
+//! placed `run` build one through [`HostCapacity`], the same engine cache and
+//! running count the poll uses, watched or not.
+//!
+//! A failed `info` keeps the last answer and waits out the same interval, so a
+//! runtime that's down isn't asked every tick. A native engine with no GPU
+//! device node yet has an unknown count: the driver creates `/dev/nvidia<N>`
+//! on first use, so a usable runtime outweighs it.
 //!
 //! Everything but [`HostFacts::read`] and the injected runtime calls is pure:
 //! the parsers, the cache over [`Instant`]s, [`over_caps`] (what placement
@@ -25,8 +29,6 @@ use super::fleet::member::SoftCaps;
 use crate::runtime::gpu::GpuSupport;
 use crate::runtime::identity::EngineInfo;
 
-/// How long one `info` answer is used: cpus, total memory and GPU support
-/// rarely move.
 pub const ENGINE_TTL: Duration = Duration::from_secs(60);
 
 /// `member.toml`'s `[caps]` in bytes and counts (the wire's).
@@ -41,8 +43,6 @@ pub struct Caps {
 }
 
 impl Caps {
-    /// `None` when no cap is set. A size that doesn't parse is unset
-    /// (`member::check` refuses one).
     pub fn of(soft: &SoftCaps) -> Option<Caps> {
         let size = |s: &Option<String>| s.as_deref().and_then(|s| parse_size(s).ok());
         let caps = Caps { cpus: soft.cpus, mem: size(&soft.mem), disk: size(&soft.disk), instances: soft.instances };
@@ -95,7 +95,6 @@ fn installed() -> bool {
     true
 }
 
-/// Nothing known, a runtime installed.
 impl Default for Capacity {
     fn default() -> Self {
         Capacity {
@@ -112,29 +111,21 @@ impl Default for Capacity {
     }
 }
 
-/// What this host's own files put in its report: `member.toml`'s `[caps]`
-/// and whether it lends its GPU (`Member::lends_gpu`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Own {
     pub caps: SoftCaps,
     pub lends_gpu: bool,
 }
 
-/// What this host says about itself beyond the runtime's `info`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HostFacts {
     pub mem_available: Option<u64>,
     pub disk_free: Option<u64>,
     pub disk_total: Option<u64>,
-    /// NVIDIA GPU device nodes in `/dev` (`gpu::nvidia_device_count`).
     pub gpus: Option<u64>,
 }
 
 impl HostFacts {
-    /// Read for a native Linux engine only (`engine.native` on Linux):
-    /// anywhere else this host's memory, disk and devices aren't the
-    /// engine's. The disk is the filesystem of `root_dir`, when it exists
-    /// here.
     pub fn read(engine: Option<&EngineInfo>) -> HostFacts {
         let Some(engine) = engine.filter(|e| e.native && cfg!(target_os = "linux")) else {
             return HostFacts::default();
@@ -150,10 +141,6 @@ impl HostFacts {
 }
 
 impl Capacity {
-    /// The report from its parts (pure), a runtime installed. A `gpu`
-    /// support but `None` is no GPU. A native engine with no device node
-    /// yet (`host.gpus` `Some(0)`) has an unknown count: the driver creates
-    /// `/dev/nvidia<N>` on first use, so a usable runtime outweighs it.
     pub fn build(engine: Option<&EngineInfo>, host: HostFacts, gpu: Option<&GpuSupport>, running: usize, own: &Own) -> Capacity {
         let usable = matches!(gpu, Some(GpuSupport::Gpus | GpuSupport::Cdi));
         Capacity {
@@ -169,28 +156,18 @@ impl Capacity {
         }
     }
 
-    /// This report with `own`'s caps and GPU lending instead of its own
-    /// (pure).
     pub fn with_own(self, own: &Own) -> Capacity {
         let gpu = self.gpu.map(|g| GpuReport { lent: own.lends_gpu, ..g });
         Capacity { caps: Caps::of(&own.caps), gpu, ..self }
     }
 }
 
-/// How the runtime's `info` is asked (`Backend::engine_info` outside tests).
 pub type EngineInfoFn = Arc<dyn Fn() -> Result<EngineInfo> + Send + Sync>;
 
-/// How GPU support is asked (`Backend::gpu_support` outside tests).
 pub type GpuSupportFn = Arc<dyn Fn() -> Result<GpuSupport> + Send + Sync>;
 
-/// Whether a runtime is installed (`runtime::installed::installed`
-/// outside tests).
 pub type InstalledFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// This host's report, on demand: one [`EngineCache`] each for `info` and
-/// GPU support, and the running count, shared by the poll (which sets the count from each listing and
-/// asks for the report while a root is watched) and the daemon
-/// (`capacity.get`, a placed `run`), so asking needs no watched root.
 pub struct HostCapacity {
     engine: Mutex<EngineCache>,
     gpu_cache: Mutex<EngineCache<GpuSupport>>,
@@ -212,15 +189,10 @@ impl HostCapacity {
         }
     }
 
-    /// The poll's latest running count (`host::running_instances`).
     pub fn set_running(&self, running: usize) {
         self.running.store(running, Ordering::Release);
     }
 
-    /// The report now: the cached `info` and GPU support (each asked again
-    /// past [`ENGINE_TTL`]), [`HostFacts::read`], the last running count,
-    /// `own`. With no runtime installed: `runtime: false`, no GPU, and
-    /// nothing asked of one.
     pub fn report(&self, own: &Own) -> Capacity {
         if !(self.installed)() {
             return Capacity { runtime: false, ..Capacity::build(None, HostFacts::default(), None, 0, own) };
@@ -233,8 +205,6 @@ impl HostCapacity {
     }
 }
 
-/// The runtime's last `info` (or GPU support), asked again every
-/// [`ENGINE_TTL`].
 #[derive(Debug)]
 pub struct EngineCache<T = EngineInfo> {
     last: Option<(Instant, Option<T>)>,
@@ -247,9 +217,6 @@ impl<T> Default for EngineCache<T> {
 }
 
 impl<T> EngineCache<T> {
-    /// The cached answer, `fetch`ed first when there's none or it's
-    /// [`ENGINE_TTL`] old. A failed fetch keeps the last answer and waits
-    /// out the same interval (a runtime that's down isn't asked every tick).
     pub fn get(&mut self, now: Instant, fetch: impl FnOnce() -> Result<T>) -> Option<&T> {
         let due = self.last.as_ref().is_none_or(|(at, _)| now >= *at + ENGINE_TTL);
         if due {
@@ -260,7 +227,6 @@ impl<T> EngineCache<T> {
     }
 }
 
-/// `MemAvailable` of `/proc/meminfo`, in bytes.
 pub fn parse_meminfo(text: &str) -> Option<u64> {
     let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
     let mut words = line.split_whitespace();
@@ -272,13 +238,10 @@ pub fn parse_meminfo(text: &str) -> Option<u64> {
     }
 }
 
-/// `(free to unprivileged writers, total)` bytes of the filesystem holding
-/// `path`.
 fn statvfs(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c` is a NUL-terminated path, `st` a valid out-pointer.
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
@@ -286,8 +249,6 @@ fn statvfs(path: &Path) -> Option<(u64, u64)> {
     Some((st.f_bavail as u64 * frsize, st.f_blocks as u64 * frsize))
 }
 
-/// A size: bytes, or a number with `K`, `M`, `G` or `T` (binary; `Gi`,
-/// `GB`, `GiB` the same, any case).
 pub fn parse_size(text: &str) -> Result<u64> {
     let t = text.trim();
     let split = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
@@ -309,7 +270,6 @@ pub fn parse_size(text: &str) -> Result<u64> {
     Ok((value * (1u64 << shift) as f64) as u64)
 }
 
-/// A soft cap exceeded: `item`'s use over its cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Over {
     pub item: CapItem,
@@ -343,11 +303,6 @@ impl fmt::Display for Over {
     }
 }
 
-/// The soft caps `c` exceeds (pure; placement's score reads the same):
-/// memory in use (`mem_total - mem_available`) over `mem`, disk in use
-/// (`disk_total - disk_free`) over `disk`, `running` over `instances`.
-/// `cpus` has no item: no cpu use is reported. An item whose use is
-/// unknown is never over.
 pub fn over_caps(c: &Capacity) -> Vec<Over> {
     let Some(caps) = &c.caps else { return Vec::new() };
     let used = |total: Option<u64>, free: Option<u64>| Some(total?.saturating_sub(free?));
@@ -364,16 +319,11 @@ pub fn over_caps(c: &Capacity) -> Vec<Over> {
     .collect()
 }
 
-/// `over cap: mem 18G/16G, instances 4/3`; `None` when nothing is over.
 pub fn over_note(c: &Capacity) -> Option<String> {
     let over = over_caps(c);
     (!over.is_empty()).then(|| format!("over cap: {}", over.iter().map(Over::to_string).collect::<Vec<_>>().join(", ")))
 }
 
-/// The CAPACITY column: `8 cpu · 12/32G · 120G free · 3 run · 2 gpu`, each
-/// part left out while unknown (memory as `32G` without `mem_available`,
-/// the GPU as `gpu` without a count, `(not lent)` after it unless lent);
-/// `-` without a report, `no runtime` for a driver.
 pub fn summary(c: Option<&Capacity>) -> String {
     let Some(c) = c else { return "-".into() };
     if !c.runtime {
@@ -412,7 +362,6 @@ fn unit_of(bytes: u64) -> usize {
     unit
 }
 
-/// `bytes` in `unit`: whole from 10 up, else one decimal (`1.5`, `8`).
 fn number(bytes: u64, unit: usize) -> String {
     let v = bytes as f64 / (1u64 << (10 * unit)) as f64;
     if v >= 10.0 || unit == 0 {
@@ -423,7 +372,6 @@ fn number(bytes: u64, unit: usize) -> String {
     }
 }
 
-/// `18G`, `1.5G`, `512M`, `2T`: binary units, short.
 pub fn size(bytes: u64) -> String {
     let unit = unit_of(bytes);
     format!("{}{}", number(bytes, unit), UNITS[unit])
@@ -435,10 +383,8 @@ mod tests {
 
     const G: u64 = 1 << 30;
 
-    /// On demand: the cached `info` (asked once within the TTL), the poll's
-    /// running count, the caps given; `with_own` swaps the latter.
     #[test]
-    fn the_host_report_on_demand() {
+    fn the_host_report_on_demand_caches_info_and_takes_the_polls_running_count() {
         let asked = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&asked);
         let host = HostCapacity::new(
@@ -458,15 +404,11 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1, "cached");
         assert_eq!(r.clone().with_own(&capped), r.clone());
         assert_eq!(r.clone().with_own(&Own::default()), Capacity { caps: None, ..r });
-        // A runtime that won't answer: no engine part, the count still.
         let down = HostCapacity::new(Arc::new(|| bail!("no runtime")), Arc::new(|| bail!("no runtime")), Arc::new(|| true));
         down.set_running(1);
         assert_eq!(down.report(&Own::default()), Capacity { running: 1, ..Capacity::default() });
     }
 
-    /// No runtime installed: `runtime: false`, its `info` never asked, the
-    /// caps still; the column says so; a report without the field (or
-    /// `Capacity::default()`) has one.
     #[test]
     fn a_host_without_a_runtime_reports_none() {
         let host = HostCapacity::new(Arc::new(|| panic!("info asked")), Arc::new(|| panic!("gpu asked")), Arc::new(|| false));
@@ -531,10 +473,9 @@ mod tests {
         let never = || -> Result<EngineInfo> { panic!("asked within the ttl") };
         assert_eq!(cache.get(t0 + ENGINE_TTL - Duration::from_millis(1), never).unwrap().cpus, Some(4));
         assert_eq!(cache.get(t0 + ENGINE_TTL, || Ok(info(8))).unwrap().cpus, Some(8));
-        // A failure keeps the last answer, and isn't retried before the ttl.
         let t1 = t0 + 2 * ENGINE_TTL;
-        assert_eq!(cache.get(t1, || bail!("down")).unwrap().cpus, Some(8));
-        assert_eq!(cache.get(t1 + Duration::from_secs(1), never).unwrap().cpus, Some(8));
+        assert_eq!(cache.get(t1, || bail!("down")).unwrap().cpus, Some(8), "a failure keeps the last answer");
+        assert_eq!(cache.get(t1 + Duration::from_secs(1), never).unwrap().cpus, Some(8), "and isn't retried before the ttl");
         let mut empty = EngineCache::<EngineInfo>::default();
         assert!(empty.get(t0, || bail!("down")).is_none());
     }
@@ -564,16 +505,13 @@ mod tests {
             }
         );
         assert_eq!(summary(Some(&c)), "8 cpu · 12/32G · 120G free · 3 run");
-        // No engine answer, no member.toml.
         let bare = Capacity::build(None, HostFacts::default(), None, 0, &Own::default());
         assert_eq!((bare.cpus, bare.caps.as_ref()), (None, None));
         assert_eq!(summary(Some(&bare)), "0 run");
         assert_eq!(summary(None), "-");
-        // A VM's memory without what's free.
         let vm = Capacity { mem_total: Some(8 * G), ..bare.clone() };
         assert_eq!(summary(Some(&vm)), "8G · 0 run");
         assert_eq!(Capacity::build(None, HostFacts::default(), None, 0, &own(SoftCaps::default())).caps, None);
-        // Not native: never read.
         let vm_engine = EngineInfo { native: false, root_dir: Some("/".into()), ..engine };
         assert_eq!(HostFacts::read(Some(&vm_engine)), HostFacts::default());
         assert_eq!(HostFacts::read(None), HostFacts::default());
@@ -591,10 +529,6 @@ mod tests {
         assert_eq!(HostFacts::read(Some(&gone)).disk_free, None);
     }
 
-    /// A usable GPU is reported with the device count a native engine
-    /// gives and `own`'s lending; none usable, or a native engine with no
-    /// device node, is no GPU; `with_own` swaps the lending; the cache asks
-    /// GPU support once within the TTL.
     #[test]
     fn the_gpu_report() {
         let native = HostFacts { gpus: Some(2), ..HostFacts::default() };
@@ -608,13 +542,11 @@ mod tests {
         assert_eq!(summary(Some(&c)), "1 run · 2 gpu (not lent)");
         assert_eq!(c.clone().with_own(&lends).gpu, Some(GpuReport { count: Some(2), lent: true }));
         assert_eq!(summary(Some(&c.with_own(&lends))), "1 run · 2 gpu");
-        // Not native: usable, count unknown.
         let vm = Capacity::build(None, HostFacts::default(), Some(&GpuSupport::Gpus), 0, &lends);
         assert_eq!(vm.gpu, Some(GpuReport { count: None, lent: true }));
         assert_eq!(summary(Some(&vm)), "0 run · gpu");
         let one = Capacity { gpu: Some(GpuReport { count: Some(1), lent: false }), ..Capacity::default() };
         assert_eq!(summary(Some(&one)), "0 run · 1 gpu (not lent)");
-        // None usable, unknown, or no device node.
         let none = GpuSupport::None("no".into());
         assert_eq!(Capacity::build(None, native, Some(&none), 0, &lends).gpu, None);
         assert_eq!(Capacity::build(None, native, None, 0, &lends).gpu, None);
@@ -625,7 +557,6 @@ mod tests {
             "no node yet: the count is unknown"
         );
         assert_eq!(Capacity::default().with_own(&lends).gpu, None, "lending adds no GPU");
-        // Through the host report: asked once within the TTL.
         let asked = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&asked);
         let host = HostCapacity::new(
@@ -639,7 +570,6 @@ mod tests {
         assert_eq!(host.report(&lends).gpu, Some(GpuReport { count: None, lent: true }));
         assert_eq!(host.report(&Own::default()).gpu, Some(GpuReport { count: None, lent: false }));
         assert_eq!(asked.load(Ordering::SeqCst), 1, "cached");
-        // A report round-trips.
         let back: Capacity = serde_json::from_value(serde_json::to_value(&one).unwrap()).unwrap();
         assert_eq!(back, one);
     }
@@ -660,6 +590,13 @@ mod tests {
     }
 
     #[test]
+    fn a_cap_size_that_does_not_parse_is_unset() {
+        let soft = SoftCaps { mem: Some("lots".into()), disk: Some("2T".into()), ..SoftCaps::default() };
+        assert_eq!(Caps::of(&soft), Some(Caps { disk: Some(2048 * G), ..Caps::default() }));
+        assert_eq!(Caps::of(&SoftCaps { mem: Some("lots".into()), ..SoftCaps::default() }), None);
+    }
+
+    #[test]
     fn over_caps_lists_each_exceeded_cap() {
         let c = Capacity {
             mem_total: Some(32 * G),
@@ -676,7 +613,6 @@ mod tests {
             [Over { item: CapItem::Mem, used: 18 * G, cap: 16 * G }, Over { item: CapItem::Instances, used: 4, cap: 3 }]
         );
         assert_eq!(over_note(&c).as_deref(), Some("over cap: mem 18G/16G, instances 4/3"));
-        // At the cap isn't over; unknown use never is; no caps, nothing.
         let at = Capacity { running: 3, mem_available: None, ..c.clone() };
         assert_eq!(over_caps(&at), []);
         let disk = Capacity { disk_free: Some(100 * G), ..at.clone() };

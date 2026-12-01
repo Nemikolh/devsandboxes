@@ -19,8 +19,6 @@
 //! escapes) is never a tarball: what isn't recognized is passed through,
 //! never kept under a guessed key.
 
-/// Whether a request for origin-form `path` on `host` fetches an immutable
-/// tarball.
 pub fn is_tarball(host: &str, path: &str) -> bool {
     if path.contains('?') {
         return false;
@@ -59,8 +57,6 @@ fn crate_file(path: &str) -> bool {
     }
 }
 
-/// One path segment of a name, version or file: no `/`, no percent escape,
-/// not `.` or `..`.
 fn segment(s: &str) -> bool {
     !s.is_empty()
         && s != "."
@@ -119,7 +115,6 @@ mod tests {
         ] {
             assert!(!is_tarball("static.crates.io", path), "{path}");
         }
-        // The sparse index is metadata.
         for path in ["/config.json", "/se/rd/serde", "/3/s/syn"] {
             assert!(!is_tarball("index.crates.io", path), "{path}");
         }

@@ -1,44 +1,33 @@
 //! A routed stream's opening (docs/architecture/daemon/fleet.md, *Routed
-//! streams*; fleet plan steps 10b and 10c, decisions 53-58 and 61-62): the
-//! header a `ROUTE` stream starts with and the challenge-response both ways
-//! that proves its origin to its destination, and the destination back,
-//! and agrees the stream's end-to-end session, over any byte pipe, on
-//! [`proof`]'s framing (a `u32` length, a tag byte: a message or a refusal,
-//! the body).
+//! streams*): the header a `ROUTE` stream starts with and the
+//! challenge-response both ways that proves its origin to its destination,
+//! and the destination back, and agrees the stream's end-to-end session, over
+//! any byte pipe on [`proof`]'s framing.
 //!
-//! - **The header** ([`Header`], [`write_header`], [`read_header`]): its
-//!   destination, its origin, the inner channel (`API`, `PTY`, `TUNNEL`,
-//!   `TRANSFER` or `AGENT`, the last answered by the destination's agent
-//!   grant for the origin's proven key, decision 58; a route carries no
-//!   route), the path (the hops after the origin, ending in the
-//!   destination) and a TTL, at most [`HEADER_LIMIT`] bytes. The origin
-//!   sets the TTL to [`MAX_HOPS`]; each relay checks it ([`relay_header`])
-//!   and forwards it one lower, then splices the rest unread.
+//! - **The header** ([`Header`]): its destination, origin, inner channel
+//!   (`API`, `PTY`, `TUNNEL`, `TRANSFER` or `AGENT`; a route carries no
+//!   route), the path (the hops after the origin, ending in the destination)
+//!   and a TTL, at most [`HEADER_LIMIT`] bytes. The origin sets the TTL to
+//!   [`MAX_HOPS`]; each relay checks it ([`relay_header`]) and forwards it
+//!   one lower, then splices the rest unread, so the TTL stays out of the
+//!   signed [`transcript`].
 //! - **The session** (SIGMA-style, no round trip beyond the proof's): the
-//!   destination's challenge is a fresh ephemeral x25519 key
-//!   ([`Ephemeral`]); the origin answers with its own, its key and its
-//!   signature, in [`DOMAIN`], over the [`transcript`] (the fleet's genesis
-//!   hash, origin, destination, channel, path, both ephemeral keys) and its
-//!   role; the destination checks the origin's name resolves to that key
-//!   ([`proof::resolve`]: a log member or a held introduction, revoked keys
-//!   refused) and proves itself back the same way in its role; the origin
-//!   checks that key is the destination's and answers its verdict. Each end
-//!   refuses a peer's ephemeral key whose DH output isn't contributory. Both
-//!   ends then derive the session's keys from the DH output and the
-//!   transcript ([`Keys::derive`]), and the inner channel's bytes that
-//!   follow are sealed records ([`session`](super::session)): a relay that
-//!   swaps an ephemeral key breaks a signature, and one that touches a
-//!   record breaks the session.
+//!   destination's challenge is a fresh ephemeral x25519 key; the origin
+//!   answers with its own, its key and its signature over the [`transcript`]
+//!   and its role, so neither end's signature serves as the other's; the
+//!   destination checks the origin's name resolves to that key
+//!   ([`proof::resolve`]) and proves itself back the same way. Each end
+//!   refuses an ephemeral key whose DH output isn't contributory. Both ends
+//!   then derive the session's keys ([`Keys::derive`]) and the inner
+//!   channel's bytes that follow are sealed records
+//!   ([`session`](super::session)): a relay that swaps an ephemeral key
+//!   breaks a signature, and one that touches a record breaks the session.
 //!
 //! A relay or the destination refusing writes a refusal naming itself
-//! ([`refuse`]) back toward the origin, which reads it as the stream's
-//! refusal.
-//!
-//! A link end serves a `ROUTE` stream with [`serve`]: it relays it toward
-//! its next hop, or answers it as its destination; [`open`] is the
-//! origin's side over a link (`fleet::routes` tries the graph's paths with
-//! it). [`connect`] is how every local client reaches a member: its
-//! direct link's socket, else its route socket.
+//! ([`refuse`]) back toward the origin. A link end serves a `ROUTE` stream
+//! with [`serve`] (relays it, or answers it as its destination); [`open`] is
+//! the origin's side over a link; [`connect`] is how every local client
+//! reaches a member: its direct link's socket, else its route socket.
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -59,47 +48,32 @@ use super::membership::Stored;
 use super::proof::{self, Bad, Chan, Fields, Frame, MESSAGE, REFUSAL, Side, put, read_frame, write_raw};
 use super::session::{Ephemeral, Keys, Role};
 
-/// The domain a routed stream's proofs are signed in (apart from the link
-/// proof's, `proof::DOMAIN`).
 pub const DOMAIN: &str = "devsandbox/route/v2";
 
-/// The bound of a header's body.
 pub const HEADER_LIMIT: usize = 4096;
-/// The bound of a challenge, a proof or a verdict.
 const SMALL: usize = 4096;
 
-/// How long each read of a routed stream's opening may wait, at every hop
-/// (a header, a challenge, a proof, a verdict): a stalled origin or hop
-/// doesn't hold a thread.
 pub const OPENING: Duration = Duration::from_secs(10);
 
-/// A routed stream's header (module doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
     pub dest: String,
     pub origin: String,
-    /// The channel served at the destination.
     pub channel: Channel,
-    /// The hops after the origin, ending in `dest`.
     pub path: Vec<String>,
     pub ttl: u8,
 }
 
-/// What a relay does with a header ([`relay_header`]): hand it, one TTL
-/// lower, to `next`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hop {
     pub next: String,
     pub header: Header,
 }
 
-/// A routed stream's origin, proven at its destination: enough to serve
-/// `channel` for it as for a direct peer (decision 57).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Routed {
     pub origin: String,
     pub key: PublicKey,
-    /// Its introducer, when it's held as an introduction (capped).
     pub introduced_by: Option<String>,
     pub channel: Channel,
 }
@@ -128,8 +102,6 @@ pub(crate) fn channel_of(b: u8) -> Option<Channel> {
 }
 
 impl Header {
-    /// The header `origin` opens a stream with over `path` (the hops after
-    /// it, ending in the destination): the TTL [`MAX_HOPS`].
     pub fn new(origin: &str, channel: Channel, path: Vec<String>) -> Header {
         let dest = path.last().cloned().unwrap_or_default();
         Header { dest, origin: origin.to_string(), channel, path, ttl: MAX_HOPS as u8 }
@@ -162,10 +134,6 @@ impl Header {
         Ok(Header { dest, origin, channel, path, ttl })
     }
 
-    /// What every hop checks: a routed channel (any but `ROUTE`; an `AGENT`
-    /// one is answered by the destination's grant for the origin, never a
-    /// relay's), a TTL left, a path of at most [`MAX_HOPS`] ending in the
-    /// destination, valid names, no loop.
     pub fn check(&self) -> Result<()> {
         if self.channel == Channel::Route {
             bail!("a routed stream can't carry another");
@@ -201,7 +169,6 @@ impl Header {
     }
 }
 
-/// `header` written as a stream's first message, checked first.
 pub fn write_header(w: &mut impl Write, header: &Header) -> Result<()> {
     header.check().with_context(|| header.what())?;
     let body = header.encode();
@@ -211,9 +178,6 @@ pub fn write_header(w: &mut impl Write, header: &Header) -> Result<()> {
     write_raw(w, MESSAGE, &body)
 }
 
-/// One message of a routed opening: its body, or a refusal as an error
-/// (each refuser names itself in it, [`refuse`]). `peer` the member at the
-/// other end of the route.
 fn read_msg<R: Read>(r: &mut R, limit: usize, peer: &str) -> Result<Vec<u8>> {
     match read_frame(r, limit) {
         Ok(Frame::Message(body)) => Ok(body),
@@ -226,8 +190,6 @@ fn read_msg<R: Read>(r: &mut R, limit: usize, peer: &str) -> Result<Vec<u8>> {
     }
 }
 
-/// A stream's header, read from the link peer `from` (the previous hop)
-/// and checked ([`Header::check`]).
 pub fn read_header(r: &mut impl Read, from: &str) -> Result<Header> {
     let body = match read_frame(r, HEADER_LIMIT) {
         Ok(Frame::Message(body)) => body,
@@ -241,10 +203,6 @@ pub fn read_header(r: &mut impl Read, from: &str) -> Result<Header> {
     Ok(header)
 }
 
-/// What relay `me` forwards `header` as (decisions 55, 56): `me` is on its
-/// path, not its end; the TTL covers the hops left; the next hop and the
-/// destination are members `stored` knows (log or held introduction).
-/// Whether the next hop is a direct link that's up is the caller's.
 pub fn relay_header(header: &Header, me: &str, stored: &Stored) -> Result<Hop> {
     let refused = |why: String| anyhow!("{}: {why}", header.what());
     header.check().with_context(|| header.what())?;
@@ -267,11 +225,6 @@ pub fn relay_header(header: &Header, me: &str, stored: &Stored) -> Result<Hop> {
     Ok(Hop { next: next.clone(), header: Header { ttl: header.ttl - 1, ..header.clone() } })
 }
 
-/// That `header` came to `me` from link peer `from`, the hop before `me` on
-/// its path (its origin when `me` is the first): a peer can't hand on a
-/// stream as if it came through another, nor have it sent back to itself
-/// (its next hop would then be the hop it came from, a loop). `me` not on
-/// the path is [`relay_header`]'s refusal.
 pub fn came_from(header: &Header, me: &str, from: &str) -> Result<()> {
     let Some(at) = header.path.iter().position(|h| h == me) else { return Ok(()) };
     let before = if at == 0 { &header.origin } else { &header.path[at - 1] };
@@ -281,16 +234,10 @@ pub fn came_from(header: &Header, me: &str, from: &str) -> Result<()> {
     Ok(())
 }
 
-/// `why` written back toward the origin as `me`'s refusal (best effort:
-/// the stream may be gone).
 pub fn refuse(w: &mut impl Write, me: &str, why: &str) {
     let _ = write_raw(w, REFUSAL, format!("`{me}`: {why}").as_bytes());
 }
 
-/// What both ends sign: the fleet's genesis hash, origin, destination,
-/// channel, path (its hops as one field) and both ephemeral keys (the
-/// origin's, then the destination's), each length-prefixed. The TTL isn't
-/// in it: each relay lowers it.
 fn transcript(genesis: &[u8; 32], h: &Header, e_o: &[u8; 32], e_d: &[u8; 32]) -> Vec<u8> {
     let mut path = Vec::new();
     for hop in &h.path {
@@ -310,8 +257,6 @@ fn transcript(genesis: &[u8; 32], h: &Header, e_o: &[u8; 32], e_d: &[u8; 32]) ->
 const ORIGIN: &[u8] = b"origin";
 const DESTINATION: &[u8] = b"destination";
 
-/// What a role signs: the transcript and the role, so neither end's
-/// signature serves as the other's.
 fn signed(transcript: &[u8], role: &[u8]) -> Vec<u8> {
     let mut out = transcript.to_vec();
     put(&mut out, role);
@@ -326,12 +271,6 @@ fn resolved(stored: &Stored, name: &str) -> Result<(PublicKey, Option<String>), 
     proof::resolve(stored, name).ok_or_else(|| format!("`{name}` is neither a member of this fleet's membership log nor introduced to it"))
 }
 
-/// The origin's side, after it wrote `header` ([`write_header`]) on a
-/// stream reaching the destination: answers the challenge (the
-/// destination's ephemeral key) with its own and `key`'s proof, then checks
-/// the destination's against `stored`. Once both ends are proven, the
-/// session's keys ([`Keys`], the origin's end): the inner
-/// channel's bytes follow as its sealed records.
 pub fn origin_side(r: &mut impl Read, w: &mut impl Write, header: &Header, key: &SigningKey, stored: &Stored) -> Result<Keys> {
     let me = header.origin.as_str();
     let dest = header.dest.as_str();
@@ -360,12 +299,6 @@ pub fn origin_side(r: &mut impl Read, w: &mut impl Write, header: &Header, key: 
     Ok(Keys::derive(&dh, &t, Role::Origin))
 }
 
-/// The destination's side, after it read `header` ([`read_header`]):
-/// challenges the origin with an ephemeral key, checks its proof against
-/// `stored`, proves itself back with `key` and takes the origin's verdict:
-/// the proven origin and the session's keys (the destination's end). `me`
-/// is this member's name. A refusal is written back to the origin and
-/// returned.
 pub fn dest_side(r: &mut impl Read, w: &mut impl Write, header: &Header, me: &str, key: &SigningKey, stored: &Stored) -> Result<(Routed, Keys)> {
     let origin = header.origin.as_str();
     let mut chan = Chan { side: Side::Answerer, r, w, peer: origin, read: read_msg };
@@ -398,25 +331,12 @@ pub fn dest_side(r: &mut impl Read, w: &mut impl Write, header: &Header, me: &st
     Ok((routed, Keys::derive(&dh, &t, Role::Destination)))
 }
 
-/// Who serves a `ROUTE` stream here ([`serve`]): this member's name, the
-/// key it proves with as a destination, its stored log.
 pub struct Here<'a> {
     pub me: &'a str,
     pub key: &'a SigningKey,
     pub stored: &'a Stored,
 }
 
-/// A `ROUTE` stream link peer `from` opened to this member (`here`): its
-/// header read and checked within [`OPENING`] ([`read_header`], that it
-/// came from `from`: [`came_from`]). For this member, the destination's
-/// side ([`dest_side`]): the proven origin, the session's keys and the
-/// stream, its inner channel's sealed records next, to serve as the
-/// origin's (decision 57) through [`session::pump`](super::session::pump). Else a
-/// relay (decision 56, whatever this member's trust): [`relay_header`],
-/// then `reach` connects the next hop's link (`Err` why not: no direct
-/// link that's up), the header goes on one TTL lower and the rest is
-/// spliced unread until both ways end (`Ok(None)`). A refusal is written
-/// back toward the origin and returned.
 pub fn serve(
     stream: UnixStream,
     from: &str,
@@ -453,9 +373,6 @@ pub fn serve(
     Ok(None)
 }
 
-/// Copy `a` and `b` both ways, each direction's end passed on as a
-/// half-close; returns once both have ended (the caller's thread is the
-/// relay's, counted while it runs).
 pub fn splice(a: UnixStream, b: UnixStream) {
     let (Ok(a2), Ok(b2)) = (a.try_clone(), b.try_clone()) else { return };
     let back = std::thread::Builder::new().name("route-splice".into()).spawn(move || {
@@ -469,13 +386,6 @@ pub fn splice(a: UnixStream, b: UnixStream) {
     }
 }
 
-/// The origin's side over a link: a `ROUTE` stream through the link to
-/// `header`'s first hop (`fleet-<hop>.sock` in socket dir `dir`), its
-/// header written and its opening proven with `key` against `stored`
-/// ([`origin_side`]), all its reads within `budget` together (a stalled
-/// hop is a timeout, the next path's turn); the stream and the session's
-/// keys, the inner channel's bytes next as sealed records
-/// ([`session::pump`](super::session::pump)).
 pub fn open(dir: &Path, header: &Header, key: &SigningKey, stored: &Stored, budget: Duration) -> Result<(UnixStream, Keys)> {
     header.check().with_context(|| header.what())?;
     let first = &header.path[0];
@@ -490,8 +400,6 @@ pub fn open(dir: &Path, header: &Header, key: &SigningKey, stored: &Stored, budg
     Ok((stream, keys))
 }
 
-/// Reads of `stream` that end at `at`: each waits what's left, none is
-/// left a timeout.
 struct Until<'a> {
     stream: &'a UnixStream,
     at: Instant,
@@ -508,11 +416,6 @@ impl Read for Until<'_> {
     }
 }
 
-/// A stream on `channel` (its byte) to member `name`, from the socket dir
-/// `dir`: through `fleet-<name>.sock` when a link to it binds one there
-/// and answers, else through `route-<name>.sock` (`endpoint::route_socket`:
-/// the daemon opens it over its link graph's paths, `fleet::routes`). The
-/// error names both sockets.
 pub fn connect(dir: &Path, name: &str, channel: u8) -> io::Result<UnixStream> {
     let direct = endpoint::fleet_socket(dir, name);
     let first = match super::link::connect(&direct, channel) {
@@ -543,8 +446,6 @@ mod tests {
         key(n).public_key()
     }
 
-    /// `lap` (1) the authority, `k` (2) the control plane, `b` (3), `m` (4); one
-    /// fleet id, so every call is the same fleet.
     fn stored() -> Stored {
         let mut log = Log::default();
         log.append(Op::genesis_with_id([1; 16], "lap", pk(1), "k"), "lap", &key(1)).unwrap();
@@ -562,8 +463,6 @@ mod tests {
         (s.try_clone().unwrap(), s)
     }
 
-    /// A relay `me` ([`serve`], key 2) between `up` (toward the origin,
-    /// link peer `from`) and `down` (toward the destination).
     fn relay(me: &'static str, from: &'static str, stored: Stored, up: UnixStream, down: UnixStream) -> thread::JoinHandle<()> {
         thread::spawn(move || {
             let here = Here { me, key: &key(2), stored: &stored };
@@ -571,7 +470,6 @@ mod tests {
         })
     }
 
-    /// The destination `me` over `s`, its link peer `from`.
     fn destination(me: &'static str, from: &'static str, k: u8, stored: Stored, s: UnixStream) -> thread::JoinHandle<Result<Routed>> {
         thread::spawn(move || {
             let (mut r, mut w) = split(s);
@@ -593,8 +491,6 @@ mod tests {
         dest: Result<Routed>,
     }
 
-    /// `lap` (key `ok`) opening `header` to `b` (key `dk`), through `k`
-    /// when the path has two hops; each end with `stored`.
     fn run(header: Header, ok: u8, dk: u8, origin_stored: Stored, dest_stored: Stored) -> Run {
         let (o, far) = UnixStream::pair().unwrap();
         let relayed = header.path.len() == 2;
@@ -629,8 +525,6 @@ mod tests {
         }
     }
 
-    /// The inner channel's bytes follow the opening as its session's
-    /// sealed records, each way.
     #[test]
     fn the_inner_bytes_follow_the_opening_sealed() {
         let (o, d) = UnixStream::pair().unwrap();
@@ -678,7 +572,6 @@ mod tests {
 
     #[test]
     fn a_forged_origin_is_refused() {
-        // `lap` signs with key 9: the log says key 1.
         for p in [&["b"][..], &["k", "b"]] {
             let got = run(Header::new("lap", Channel::Api, path(p)), 9, 3, stored(), stored());
             let d = err(got.dest);
@@ -690,7 +583,6 @@ mod tests {
 
     #[test]
     fn a_revoked_origin_is_refused() {
-        // `pi` (6) revoked, then added back with 7; the old key proves.
         let mut s = stored();
         for op in [Op::Add { name: "pi".into(), key: pk(6) }, Op::Revoke { name: "pi".into(), key: pk(6) }] {
             s.log.append(op, "lap", &key(1)).unwrap();
@@ -709,13 +601,11 @@ mod tests {
         let got = open(s);
         assert!(err(got.dest).contains("which is revoked"));
         assert!(err(got.origin).contains("which is revoked"));
-        // Revoked and gone: an unknown name, refused at the challenge.
         let got = open(gone);
         assert!(err(got.dest).contains("`pi` is neither a member"));
         assert!(err(got.origin).contains("is refused: `b`: `pi` is neither a member"));
     }
 
-    /// Writes into `w` and keeps a copy.
     struct Tee<W>(W, Vec<u8>);
 
     impl<W: Write> Write for Tee<W> {
@@ -733,7 +623,6 @@ mod tests {
     #[test]
     fn a_replayed_proof_is_refused() {
         let h = Header::new("lap", Channel::Api, path(&["b"]));
-        // Record the origin's proof from one opening.
         let (o, d) = UnixStream::pair().unwrap();
         let dest = destination("b", "lap", 3, stored(), d);
         let (mut r, w) = split(o);
@@ -743,7 +632,6 @@ mod tests {
         dest.join().unwrap().unwrap();
         let len = u32::from_be_bytes(tee.1[..4].try_into().unwrap()) as usize;
         let recorded = tee.1[..4 + len].to_vec();
-        // Replay it in a new one: another challenge.
         let (o, d) = UnixStream::pair().unwrap();
         let dest = destination("b", "lap", 3, stored(), d);
         let (mut r, mut w) = split(o);
@@ -757,7 +645,6 @@ mod tests {
 
     #[test]
     fn a_relay_posing_as_the_destination_is_refused() {
-        // `k` answers the opening to `b` itself, with its own key.
         let (o, d) = UnixStream::pair().unwrap();
         let posing = destination("b", "lap", 2, stored(), d);
         let (mut r, mut w) = split(o);
@@ -768,8 +655,6 @@ mod tests {
         assert!(err(posing.join().unwrap()).contains("is refused: `lap`: `b` proved key"));
     }
 
-    /// `header` written unchecked to a relay `k` (or straight to `b`): the
-    /// origin's error.
     fn raw(body: Vec<u8>, relayed: bool) -> String {
         let (o, far) = UnixStream::pair().unwrap();
         let (dest, hop) = if relayed {
@@ -802,13 +687,11 @@ mod tests {
             (Header { dest: "b".into(), ..h(4, Channel::Api, &["k", "m"]) }, false, "its path doesn't end in its destination `b`"),
         ];
         for (header, relayed, want) in cases {
-            // The TTL's cover of the hops left is a relay's check.
             let relay_only = want.contains("doesn't cover");
             assert_eq!(write_header(&mut Vec::new(), &header).is_err(), !relay_only, "{header:?}");
             let e = raw(header.encode(), relayed);
             assert!(e.contains(want) && e.starts_with("the routed stream with `b` is refused: "), "{e}");
         }
-        // `AGENT` is routed (decision 58): its destination's grant decides.
         h(4, Channel::Agent, &["k", "b"]).check().unwrap();
         let e = raw(vec![0; HEADER_LIMIT + 1], false);
         assert!(e.contains("`b`: `lap` sent a routed stream header of 4098 bytes (at most 4097)"), "{e}");
@@ -838,10 +721,8 @@ mod tests {
         came_from(&h, "b", "k").unwrap();
         let e = format!("{:#}", came_from(&h, "b", "lap").unwrap_err());
         assert!(e.contains("it came from `lap`, not from `k`, the hop before `b`"), "{e}");
-        // `m` posing as the origin's first hop; `k` sent `b`'s stream back.
         assert!(came_from(&h, "k", "m").is_err());
         assert!(came_from(&Header::new("b", Channel::Api, path(&["k", "lap"])), "k", "lap").is_err());
-        // Over a stream: the relay refuses it at once.
         let (o, far) = UnixStream::pair().unwrap();
         let (near, _d) = UnixStream::pair().unwrap();
         let hop = relay("k", "m", stored(), far, near);
@@ -868,8 +749,6 @@ mod tests {
         assert!(hop.join().unwrap().is_err());
     }
 
-    /// The link's socket first; without one (or a dead one) the route
-    /// socket; neither, an error naming both.
     #[test]
     fn connect_prefers_the_link_then_the_route() {
         let dir = std::env::temp_dir().join(format!("dsv-route-connect-{}", std::process::id()));
@@ -886,7 +765,6 @@ mod tests {
         let routed = std::os::unix::net::UnixListener::bind(endpoint::route_socket(&dir, "b")).unwrap();
         let _s = connect(&dir, "b", channel::PTY).unwrap();
         assert_eq!(first_byte(&routed), channel::PTY);
-        // A leftover link socket nobody listens on: the route still.
         drop(std::os::unix::net::UnixListener::bind(endpoint::fleet_socket(&dir, "b")).unwrap());
         let _s = connect(&dir, "b", channel::API).unwrap();
         assert_eq!(first_byte(&routed), channel::API);
@@ -910,21 +788,15 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(10);
 
-    /// Where a middle is in a direction's bytes: the opening's frames, then
-    /// the session's records.
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Part {
         Opening,
         Record,
     }
 
-    /// What a middle does with one frame or record.
     enum To {
-        /// Forward it.
         On(Vec<u8>),
-        /// Send it back where it came from.
         Back(Vec<u8>),
-        /// End this direction here (a half-close onward).
         Close,
     }
 
@@ -934,9 +806,6 @@ mod tests {
 
     type Edit = Box<dyn FnMut(Part, usize, Vec<u8>) -> Vec<To> + Send>;
 
-    /// One direction of a middle: `opening` frames ([`proof`]'s: a `u32`
-    /// length, then that many bytes), then session records (a `u16`
-    /// length), each through `edit`; every byte it sends kept in `seen`.
     fn middle(from: UnixStream, to: UnixStream, opening: usize, mut edit: Edit, seen: Arc<Mutex<Vec<u8>>>) {
         thread::spawn(move || {
             let send = |s: &UnixStream, b: &[u8]| -> io::Result<()> {
@@ -976,10 +845,6 @@ mod tests {
         });
     }
 
-    /// A session from `lap` to `b` through relay `k` (a real [`serve`]),
-    /// with a middle between `lap` and `k` editing each direction: the
-    /// plaintext ends of both daemons' pumps, each end's result (its
-    /// opening, then its pump) and the bytes the middle carried.
     struct Wired {
         a: UnixStream,
         b: UnixStream,
@@ -994,8 +859,6 @@ mod tests {
             let (o, mid_o) = UnixStream::pair().unwrap();
             let (mid_k, far) = UnixStream::pair().unwrap();
             let (near, d) = UnixStream::pair().unwrap();
-            // Toward `b`: the header, the origin's proof, its verdict; back:
-            // the challenge, the destination's proof.
             middle(mid_o.try_clone().unwrap(), mid_k.try_clone().unwrap(), 3, to_d, seen.clone());
             middle(mid_k, mid_o, 2, to_o, seen.clone());
             relay("k", "lap", stored(), far, near);
@@ -1035,7 +898,6 @@ mod tests {
         buf
     }
 
-    /// What `s` reads to its end, a reset as the end.
     fn rest(s: &UnixStream) -> Vec<u8> {
         let mut out = Vec::new();
         let _ = (&mut &*s).read_to_end(&mut out);
@@ -1060,8 +922,6 @@ mod tests {
         assert!(!seen.windows(6).any(|x| x == b"MARKER"), "the middle saw plaintext");
     }
 
-    /// A middle editing the origin's session records (`to_d`): `b`'s end
-    /// fails with `want` and never delivers what `a` sent after `kept`.
     fn tampered_to_d(edit: impl FnMut(usize, Vec<u8>) -> Vec<To> + Send + 'static, kept: &[u8], want: &str) {
         let mut edit = edit;
         let w = Wired::new(
@@ -1072,8 +932,6 @@ mod tests {
         if !kept.is_empty() {
             assert_eq!(read_n(&w.b, kept.len()), kept);
         }
-        // A tampered record before it (a replayed `one`) may have torn the
-        // session down already: the write then fails, which is the point.
         let _ = (&w.a).write_all(b"two");
         let _ = w.a.shutdown(Shutdown::Write);
         let got = rest(&w.b);
@@ -1096,7 +954,6 @@ mod tests {
 
     #[test]
     fn a_dropped_or_replayed_record_breaks_the_session_end_to_end() {
-        // Each write is one record: `one` is record 0, `two` record 1.
         tampered_to_d(|i, rec| if i == 0 { vec![] } else { vec![To::On(rec)] }, b"", "authenticate");
         tampered_to_d(|i, rec| if i == 1 { vec![] } else { vec![To::On(rec)] }, b"one", "authenticate");
         tampered_to_d(|i, rec| if i == 0 { vec![To::On(rec.clone()), To::On(rec)] } else { vec![To::On(rec)] }, b"one", "authenticate");
@@ -1104,7 +961,6 @@ mod tests {
 
     #[test]
     fn a_truncation_breaks_the_session_end_to_end() {
-        // The middle closes after `one`, without the origin's END.
         let w = Wired::new(Box::new(|part, i, b| if part == Part::Record && i > 0 { vec![To::Close] } else { vec![To::On(b)] }), Box::new(on));
         (&w.a).write_all(b"one").unwrap();
         assert_eq!(read_n(&w.b, 3), b"one");
@@ -1123,8 +979,6 @@ mod tests {
         assert!(e.contains("authenticate"), "{e}");
     }
 
-    /// An ephemeral key in an opening frame (its body's first field: after
-    /// the frame's length and tag and the field's length) replaced.
     fn swap_key(mut frame: Vec<u8>, with: [u8; 32]) -> Vec<u8> {
         frame[9..41].copy_from_slice(&with);
         frame
@@ -1133,8 +987,6 @@ mod tests {
     #[test]
     fn a_swapped_ephemeral_key_is_refused() {
         let theirs = session::Ephemeral::new().unwrap().public();
-        // The destination's, in its challenge: the origin signs over the
-        // middle's key, so its proof doesn't verify at `b`.
         let w = Wired::new(
             Box::new(on),
             Box::new(move |part, i, b| vec![To::On(if part == Part::Opening && i == 0 { swap_key(b, theirs) } else { b })]),
@@ -1143,7 +995,6 @@ mod tests {
         assert!(d.contains("`lap`'s key proof doesn't verify"), "{d}");
         let o = format!("{:#}", w.origin().err().expect("refused"));
         assert!(o.contains("is refused: `b`: `lap`'s key proof doesn't verify"), "{o}");
-        // The origin's, in its proof: the same.
         let w = Wired::new(
             Box::new(move |part, i, b| vec![To::On(if part == Part::Opening && i == 1 { swap_key(b, theirs) } else { b })]),
             Box::new(on),

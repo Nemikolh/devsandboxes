@@ -1,25 +1,13 @@
 //! `member.toml`, next to `state.toml`: this host as a fleet member
-//! (docs/architecture/daemon/fleet.md, *Member file*): the name it goes by,
-//! its fleet's control plane, its trust, the config roots it shows the fleet, its
-//! `[allow]`, and the hand-edited `[caps]` and `dev-builds`. Next to it,
-//! `member.key` ([`key_path`]) is this member's private key
-//! (`fleet::identity::FileKeyStore`), whose public half `member.get` answers.
+//! (docs/architecture/daemon/fleet.md, *Member file*), and `member.key`
+//! beside it ([`key_path`]).
 //!
-//! Written by the daemon only (decision 3 of the fleet plan), through
-//! `member.set` ([`call`]; `devsandbox machine trust`, `machine roots` and
-//! `machine allow` are its clients), with [`update`]: under the sibling
-//! `member.lock`, a temp file and a rename (`serve::locked_file`). `control_plane`
-//! has no call: it's written from an accepted membership log
-//! (`membership.adopt`, `super::membership_api`) and cleared on leaving,
-//! both through [`set_fleet`].
-//! `member.*` is local only (`fleet::lent` admits none of it over a link):
-//! `[allow]` is this host's own grant, never a peer's or the control
-//! plane's to set (gpus plan decision 7). `[caps]` and `dev-builds` have
-//! no call: they're edited by hand. All of it is re-read at each use
-//! (`worker_policy` reads `trust` and `[allow]` itself, on every
-//! platform), so nothing is cached to invalidate. The `[[agent]]` grants have no
-//! `member.*` call either: `machines.set {agent}` and `machines.add
-//! {agent}` write them (`super::grants`), read at each `AGENT` stream.
+//! Only the daemon writes it: `member.set` ([`call`]) and [`set_fleet`] (an
+//! accepted membership log), both through [`update`]. `[caps]`, `dev-builds`
+//! and the `[[agent]]` grants have no `member.*` call. `member.*` is local
+//! only: `[allow]` is this host's own grant, never a peer's or the control
+//! plane's to set. Everything is re-read at each use, so nothing is cached
+//! to invalidate.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -36,49 +24,25 @@ pub use crate::worker_policy::{Allow, Trust};
 
 type Answer = Result<Value, ApiError>;
 
-/// The file. Unknown keys are ignored, as in `daemon.config.toml`: an
-/// allowance a newer binary knows is one an older one doesn't grant.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Member {
-    /// The name this host goes by in the fleet; empty is [`default_name`]
-    /// of the hostname.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
-    /// The fleet's control plane ([`Member::control_plane`]): `self` on the control plane, else the control plane's
-    /// member name; empty is in no fleet (fleet plan decision 1).
     #[serde(rename = "control_plane", skip_serializing_if = "String::is_empty")]
     pub control_plane: String,
-    /// What a remote caller reaches here (`worker_policy::Trust`).
     pub trust: Trust,
-    /// Take the fleet's pinned dev build from a peer that has it
-    /// (`fleet::update::Decision::Receive`): code the authority chooses, run
-    /// outside a container. Edited by hand, as `[allow]` is; `full` implies
-    /// it ([`Member::takes_dev_builds`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dev_builds: bool,
-    /// Config roots this host shows the fleet besides those its
-    /// `state.toml` has instances in (picked at `machine add`; decision 17
-    /// of the fleet plan). Absolute.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<PathBuf>,
-    /// The worker policy's allowances (`worker_policy`, which reads them
-    /// itself from this file).
     pub allow: Allow,
-    /// Soft caps, reported in this host's capacity
-    /// (`serve::capacity::Capacity::caps`); never enforced.
     #[serde(skip_serializing_if = "SoftCaps::is_empty")]
     pub caps: SoftCaps,
-    /// `[[agent]]`: the members this host's ssh-agent is granted to, by
-    /// name and key (fleet plan decision 65; `super::grants`). None by
-    /// default; one per name.
     #[serde(rename = "agent", skip_serializing_if = "Vec::is_empty")]
     pub agent: Vec<Grant>,
 }
 
-/// One `[[agent]]` grant: member `name`, as it proved `key` when granted
-/// (`ed25519:<hex>`). It holds for `key` and the keys the membership log
-/// rotates it to under `name` (`super::grants::granted`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Grant {
@@ -86,8 +50,6 @@ pub struct Grant {
     pub key: PublicKey,
 }
 
-/// `[caps]`: what this host means to give the fleet (fleet plan, *Placement*). All
-/// optional; sizes as `16G`, `512M`, `1.5T` (binary units) or bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SoftCaps {
@@ -106,7 +68,6 @@ impl SoftCaps {
         *self == SoftCaps::default()
     }
 
-    /// `mem` and `disk` must be sizes.
     pub fn check(&self) -> Result<()> {
         for (key, size) in [("mem", &self.mem), ("disk", &self.disk)] {
             if let Some(size) = size {
@@ -117,23 +78,17 @@ impl SoftCaps {
     }
 }
 
-/// `control_plane` in `member.toml`, typed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ControlPlane {
-    /// In no fleet.
     #[default]
     None,
-    /// This host is the control plane (`self`).
     This,
-    /// The control plane is the member of this name.
     Other(String),
 }
 
-/// The `control_plane` value naming this host.
 pub const CONTROL_PLANE_SELF: &str = "self";
 
 impl ControlPlane {
-    /// The file's `control_plane` value read (`""`: none). Unchecked: [`check`] is.
     pub fn of(field: &str) -> ControlPlane {
         match field {
             "" => ControlPlane::None,
@@ -142,7 +97,6 @@ impl ControlPlane {
         }
     }
 
-    /// What the file and `member.get` say: `None` in no fleet.
     pub fn field(&self) -> Option<String> {
         match self {
             ControlPlane::None => None,
@@ -156,8 +110,6 @@ impl ControlPlane {
     }
 }
 
-/// A member name: a valid machine name but `self`, which `control_plane = "self"`
-/// reads as this host.
 pub fn check_member_name(name: &str) -> Result<()> {
     check_name(name)?;
     if name == CONTROL_PLANE_SELF {
@@ -166,7 +118,6 @@ pub fn check_member_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `control_plane` is empty, `self` or a valid machine name.
 fn check_control_plane(control_plane: &str) -> Result<()> {
     if !control_plane.is_empty() && control_plane != CONTROL_PLANE_SELF {
         check_name(control_plane).context("`control_plane`")?;
@@ -179,20 +130,14 @@ impl Member {
         ControlPlane::of(&self.control_plane)
     }
 
-    /// Whether a pinned dev build is taken (fleet plan, *Versions*:
-    /// `dev-builds`, or `full`).
     pub fn takes_dev_builds(&self) -> bool {
         self.dev_builds || self.trust == Trust::Full
     }
 
-    /// Whether placed work may use this host's GPU (`[allow] gpus`, or
-    /// `full`, under which no worker policy applies): the capacity
-    /// report's `gpu.lent`.
     pub fn lends_gpu(&self) -> bool {
         self.allow.gpus || self.trust == Trust::Full
     }
 
-    /// `name`, else [`default_name`] of `hostname`.
     pub fn name_or(&self, hostname: &str) -> Result<String> {
         match self.name.as_str() {
             "" => default_name(hostname),
@@ -201,31 +146,24 @@ impl Member {
     }
 }
 
-/// [`path_from`] over the process env.
 pub fn path() -> Result<PathBuf> {
     path_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
 }
 
-/// `<data>/devsandbox/member.toml`.
 pub fn path_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Result<PathBuf> {
     Ok(crate::daemon_config::data_dir_from(xdg_data_home, home)?.join("member.toml"))
 }
 
-/// `member.key` next to the `member.toml` at `member_toml`: this member's
-/// private key (`fleet::identity::FileKeyStore`).
 pub fn key_path(member_toml: &Path) -> PathBuf {
     member_toml.with_file_name(crate::daemon_config::MEMBER_KEY)
 }
 
-/// `text` as a [`Member`], [`check`]ed.
 pub fn parse(text: &str) -> Result<Member> {
     let member: Member = toml::from_str(text)?;
     check(&member)?;
     Ok(member)
 }
 
-/// A `name` that's set is a valid member name, `roots` are absolute, and
-/// `[caps]` and `[allow]` are well-formed.
 pub fn check(member: &Member) -> Result<()> {
     if !member.name.is_empty() {
         check_member_name(&member.name).context("`name`")?;
@@ -249,14 +187,10 @@ pub fn serialize(member: &Member) -> Result<String> {
     toml::to_string_pretty(member).context("cannot serialize member.toml")
 }
 
-/// Read-modify-write of the file at `path` under its lock (a missing file is
-/// the default); saved only when `f` changed it. A file that doesn't parse
-/// fails the update rather than being overwritten.
 pub fn update<T>(path: &Path, f: impl FnOnce(&mut Member) -> T) -> Result<T> {
     crate::serve::locked_file::update(path, |p| Ok(load(p)?.unwrap_or_default()), serialize, f)
 }
 
-/// The file at `path`; a missing file is `None` (the defaults).
 pub fn load(path: &Path) -> Result<Option<Member>> {
     match std::fs::read_to_string(path) {
         Ok(text) => parse(&text).map(Some).with_context(|| format!("invalid {}", path.display())),
@@ -265,8 +199,6 @@ pub fn load(path: &Path) -> Result<Option<Member>> {
     }
 }
 
-/// The name a member goes by without `name`: the hostname's first label
-/// (`lap.local` → `lap`), if it's a valid member name.
 pub fn default_name(hostname: &str) -> Result<String> {
     let label = hostname.split('.').next().unwrap_or_default();
     match check_member_name(label) {
@@ -330,7 +262,6 @@ pub struct AllowInfo {
 }
 
 impl AllowInfo {
-    /// The on/off allowances by wire name, in the file's order.
     pub fn flags(&self) -> [(&'static str, bool); 9] {
         [
             ("privileged", self.privileged),
@@ -388,8 +319,6 @@ pub struct AllowPatch {
 }
 
 impl AllowPatch {
-    /// What `apply` would refuse, checked against no allowances (pure):
-    /// `machines.add` checks it before any write.
     pub fn check(&self) -> Result<(), ApiError> {
         self.apply(&mut Allow::default())
     }
@@ -431,8 +360,6 @@ impl AllowPatch {
     }
 }
 
-/// A name `${localEnv:NAME}` can say and an env var can have: not empty,
-/// no `:` (the default's separator), `}`, `=` or NUL.
 pub fn check_env_name(name: &str) -> Result<()> {
     if name.is_empty() {
         bail!("empty env var name");
@@ -443,8 +370,6 @@ pub fn check_env_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The [`MemberInfo::exposed_by`] chain of the member of this name at this
-/// trust (the daemon's link graph).
 pub type Exposure<'a> = &'a dyn Fn(&str, Trust) -> Option<Vec<String>>;
 
 /// `member.set`'s params: each one present is changed, the rest kept.
@@ -467,7 +392,6 @@ pub struct SetParams {
     pub allow: Option<AllowPatch>,
 }
 
-/// `member` with `p` applied, checked (pure).
 pub fn merge(mut member: Member, p: &SetParams) -> Result<Member, ApiError> {
     if let Some(name) = &p.name {
         if !name.is_empty() {
@@ -494,8 +418,6 @@ pub fn merge(mut member: Member, p: &SetParams) -> Result<Member, ApiError> {
     Ok(member)
 }
 
-/// The answer for `member`, its key loaded (or created) from `member.key`
-/// next to `path`.
 fn info(member: &Member, path: &Path, hostname: &str, exposure: Exposure, pin_skipped: Option<&str>) -> Result<MemberInfo, ApiError> {
     let key = FileKeyStore::new(key_path(path)).public_key().map_err(ApiError::internal)?;
     let next = crate::serve::fleet::membership_api::pending_next(path)?;
@@ -515,18 +437,11 @@ fn info(member: &Member, path: &Path, hostname: &str, exposure: Exposure, pin_sk
     })
 }
 
-/// `member.get` over the file at `path`; `hostname` names this host when
-/// the file doesn't. The first one creates `member.key`. `pin_skipped` is
-/// the daemon's ([`MemberInfo::pin_skipped`]).
 pub fn get(path: &Path, hostname: &str, exposure: Exposure, pin_skipped: Option<&str>) -> Result<MemberInfo, ApiError> {
     let member = load(path).map_err(ApiError::internal)?.unwrap_or_default();
     info(&member, path, hostname, exposure, pin_skipped)
 }
 
-/// `member.set`: `p` merged into the file, checked, written. Nothing else
-/// follows it: a peer link reads the name at its next dial
-/// (`fleet::dialer::member_name`), the rest is read at each use. The
-/// answer's `exposed_by` is at the new trust.
 pub fn set(path: &Path, hostname: &str, p: &SetParams, exposure: Exposure, pin_skipped: Option<&str>) -> Result<MemberInfo, ApiError> {
     let after = update(path, |cur| -> Result<Member, ApiError> {
         *cur = merge(cur.clone(), p)?;
@@ -536,10 +451,6 @@ pub fn set(path: &Path, hostname: &str, p: &SetParams, exposure: Exposure, pin_s
     info(&after, path, hostname, exposure, pin_skipped)
 }
 
-/// `control_plane` written as `control_plane` (from an accepted membership log, or
-/// [`ControlPlane::None`] on leaving), and with it `name` when given (the name the
-/// log knows this host by, pinned). Not an API call: the daemon follows a
-/// change itself (`daemon::Shared::set_control_plane`).
 pub fn set_fleet(path: &Path, name: Option<&str>, control_plane: &ControlPlane) -> Result<Member> {
     update(path, |cur| -> Result<Member> {
         let mut next = cur.clone();
@@ -553,7 +464,6 @@ pub fn set_fleet(path: &Path, name: Option<&str>, control_plane: &ControlPlane) 
     })?
 }
 
-/// Run `method` if it's a `member.*` one; `None` otherwise.
 pub fn call(method: &str, params: Value, path: &Path, hostname: &str, exposure: Exposure, pin_skipped: Option<&str>) -> Option<Answer> {
     let to_value = |info: MemberInfo| serde_json::to_value(info).map_err(|e| ApiError::internal(e.into()));
     let answer = match method {
@@ -564,8 +474,6 @@ pub fn call(method: &str, params: Value, path: &Path, hostname: &str, exposure: 
     Some(answer)
 }
 
-/// Write `member` at `path` (tests: what an earlier `member.set` or a hand
-/// edit left).
 #[cfg(test)]
 pub fn write_for_test(path: &Path, member: &Member) {
     update(path, |m| *m = member.clone()).unwrap();
@@ -611,7 +519,6 @@ mod tests {
             serialize(&Member { allow: a, ..Default::default() }).unwrap(),
             "trust = \"worker\"\n\n[allow]\nprivileged = true\nbinds = [\"/srv/x\"]\n"
         );
-        // Soft caps: sizes checked, unset ones left out of the file.
         let caps = parse("[caps]\ncpus = 4\nmem = \"16G\"\ninstances = 3\n").unwrap().caps;
         assert_eq!(caps, SoftCaps { cpus: Some(4), mem: Some("16G".into()), disk: None, instances: Some(3) });
         assert_eq!(
@@ -622,13 +529,11 @@ mod tests {
         let bad = parse("[caps]\ndisk = \"lots\"\n").unwrap_err();
         assert!(format!("{bad:#}").contains("caps.disk"), "{bad:#}");
         assert!(parse("[caps]\ncpus = -1\n").is_err());
-        // `dev-builds`: off unless set, left out of the file while off.
         assert!(!parse("").unwrap().dev_builds);
         let dev = parse("dev-builds = true\n").unwrap();
         assert!(dev.dev_builds);
         assert_eq!(serialize(&dev).unwrap(), "trust = \"worker\"\ndev-builds = true\n\n[allow]\n");
         assert!(!serialize(&Member::default()).unwrap().contains("dev-builds"));
-        // Roots go before the tables.
         let rooted = Member { roots: vec!["/a".into()], ..Default::default() };
         assert_eq!(parse(&serialize(&rooted).unwrap()).unwrap(), rooted);
     }
@@ -690,8 +595,6 @@ mod tests {
         assert_eq!(code(json!({"name": "a/b"})), "invalid");
         assert_eq!(code(json!({"name": "self"})), "invalid");
         assert_eq!(code(json!({"roots_add": ["rel"]})), "invalid");
-        // Hand-edited parts aren't settable, nor `control_plane` (only an accepted
-        // membership log writes it).
         for bad in [json!({"trust": "most"}), json!({"dev_builds": true}), json!({"caps": {}}), json!({"control_plane": "self"})] {
             assert!(serde_json::from_value::<SetParams>(bad.clone()).is_err(), "{bad}");
         }
@@ -716,7 +619,6 @@ mod tests {
         for bad in ["", "A:B", "A}", "A=B"] {
             assert_eq!(code(json!({"allow": {"local_env_add": [bad]}})), "invalid", "{bad:?}");
         }
-        // Unknown keys and the TOML's kebab names aren't the wire's.
         for bad in [json!({"allow": {"nope": true}}), json!({"allow": {"runtime-socket": true}}), json!({"allow": {"binds": ["/a"]}}), json!({"allow": {"gpus": "on"}})] {
             assert!(serde_json::from_value::<SetParams>(bad.clone()).is_err(), "{bad}");
         }
@@ -754,12 +656,10 @@ mod tests {
         let dir = scratch("api");
         let path = dir.join("member.toml");
         let host = "lap.local";
-        // Exposed while `worker`, as the daemon's graph would say.
         let exposure = |name: &str, trust: Trust| (trust == Trust::Worker).then(|| vec!["k".to_string(), name.to_string()]);
         let call = |method: &str, params: Value| super::call(method, params, &path, host, &exposure, Some("not pinned: x"));
         let mut got = call("member.get", Value::Null).unwrap().unwrap();
         assert!(!path.exists(), "a get writes no member.toml");
-        // The first get makes the key; every answer says the same one.
         let key = FileKeyStore::new(key_path(&path)).public_key().unwrap();
         assert_eq!(key_path(&path), dir.join("member.key"));
         let key_fields = json!({"key": key.to_string(), "fingerprint": key.fingerprint()});
@@ -772,7 +672,6 @@ mod tests {
                 "allow": {"privileged": false, "runtime_socket": false, "host_network": false, "global_services": false, "dispatcher": false,
                     "inbox": false, "initialize_command": false, "publish": false, "gpus": false, "local_env": [], "binds": []}})
         );
-        // A pending rotation shows.
         let next = FileKeyStore::new(key_path(&path)).next_key().unwrap().public_key();
         let got = call("member.get", Value::Null).unwrap().unwrap();
         assert_eq!((&got["key"], &got["next"]), (&key_fields["key"], &json!({"key": next, "fingerprint": next.fingerprint()})));
@@ -789,12 +688,10 @@ mod tests {
         assert_eq!(set.unwrap().unwrap()["name"], "box");
         let set = call("member.set", json!({"allow": {"gpus": true, "binds_add": ["/srv/x"]}})).unwrap().unwrap();
         assert_eq!((&set["allow"]["gpus"], &set["allow"]["binds"], &set["allow"]["publish"]), (&json!(true), &json!(["/srv/x"]), &json!(false)));
-        // What the worker policy reads, on its next check.
         let (_, allow) = crate::worker_policy::load_member(&path).unwrap();
         assert_eq!(allow, Allow { gpus: true, binds: vec!["/srv/x".into()], ..Default::default() });
         assert_eq!(call("member.set", json!({"allow": {"gpus": 1}})).unwrap().unwrap_err().code, "invalid");
         assert_eq!(call("member.set", json!({"control_plane": "self"})).unwrap().unwrap_err().code, "invalid");
-        // The log's control plane, written internally; the name pinned with it.
         set_fleet(&path, Some("box2"), &ControlPlane::This).unwrap();
         let m = load(&path).unwrap().unwrap();
         assert_eq!((m.control_plane(), m.name.as_str()), (ControlPlane::This, "box2"), "written");
@@ -804,7 +701,6 @@ mod tests {
         set_fleet(&path, Some("box"), &ControlPlane::None).unwrap();
         assert_eq!(load(&path).unwrap().unwrap().control_plane(), ControlPlane::None, "cleared");
 
-        // Hand edits survive a set; a refused set changes nothing.
         update(&path, |m| m.dev_builds = true).unwrap();
         let bad = call("member.set", json!({"name": "a/b"}));
         assert_eq!(bad.unwrap().unwrap_err().code, "invalid");
@@ -813,7 +709,6 @@ mod tests {
         assert_eq!((m.name.as_str(), m.dev_builds, m.trust), ("box", true, Trust::Full));
         assert!(call("member.nope", Value::Null).is_none());
 
-        // A file that doesn't parse isn't overwritten.
         std::fs::write(&path, "trust = 1\n").unwrap();
         assert_eq!(call("member.get", Value::Null).unwrap().unwrap_err().code, "internal");
         assert!(call("member.set", json!({"trust": "worker"})).unwrap().is_err());

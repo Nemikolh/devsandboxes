@@ -13,6 +13,19 @@
 //! exception: one held-open `events-follow` stream, its lines copied to
 //! stdout until it ends ([`subscribe`]). `access wait` holds one stream too,
 //! pings until its one response ([`access_wait`]).
+//!
+//! `--wait` and `access wait --timeout` are capped like the host caps them,
+//! so a long one still waits the most the host would instead of failing.
+//! `FOLLOW_WAIT` bounds how long each host round trip holds a bridge thread
+//! and a `docker exec`, and the latency of output arriving mid-wait;
+//! `WAIT_STEP` is `run wait`'s (the host caps it too). `run ls` arrives as
+//! the op `run-ls`, `events ack` as `events-ack`, and so on. Flags take
+//! `--flag value` or `--flag=value`; the host validates the rest (key
+//! charset, authorization). A followed or waited stream that ends without its
+//! terminator (the bridge dropped, the daemon died, or silence past
+//! `control::FOLLOW_SILENCE`, as the host pings) exits `EXIT_NO_HOST` (75):
+//! reconnect. A missing daemon is `NoHost`, and one predating the control API
+//! drops the unknown verb, which reads as an outdated helper.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
@@ -40,20 +53,11 @@ const USAGE: &str = "usage: devsbd ensure <sandbox> --key <key> [--branch B] [--
        devsbd thread ls [--feed]\n\
        devsbd access wait <request> [--timeout SECS]";
 
-/// `devsbd run <sub>` forms that name a child (`run_remote`); each is the
-/// [`Op`] `run-<sub>`.
 const REMOTE_RUN_SUBS: [&str; 5] = ["ls", "logs", "wait", "rm", "prune"];
 
-/// Per-request wait while following a run: bounds how long each host
-/// round trip holds a bridge thread and a `docker exec`, and the latency of
-/// output that arrives while a wait is in flight.
 const FOLLOW_WAIT: u64 = 5;
-/// Per-request wait for `run wait` (the host caps it too).
 const WAIT_STEP: u64 = 60;
 
-/// Run control verb `verb` with its argv (after the verb); returns the exit
-/// code. `verb` is an [`Op`] name: `run ls` arrives as `run-ls`, `events ack`
-/// as `events-ack`, `thread ls` as `thread-ls`, `access wait` as `access-wait`.
 pub fn run(verb: &str, args: &[String]) -> i32 {
     let cmd = match parse_args(verb, args) {
         Ok(cmd) => cmd,
@@ -77,7 +81,6 @@ pub fn run(verb: &str, args: &[String]) -> i32 {
     }
 }
 
-/// `devsbd run <sub> <key> …` (the dispatcher form; `runs::is_local` picks).
 pub fn run_remote(args: &[String]) -> i32 {
     match args.split_first() {
         Some((sub, rest)) if REMOTE_RUN_SUBS.contains(&sub.as_str()) => {
@@ -90,7 +93,6 @@ pub fn run_remote(args: &[String]) -> i32 {
     }
 }
 
-/// Print a failed response's message; its exit code.
 fn report(resp: &Response) -> i32 {
     if resp.body.is_empty() {
         eprintln!("devsbd: {}", resp.status.as_str());
@@ -100,24 +102,14 @@ fn report(resp: &Response) -> i32 {
     resp.status.exit_code()
 }
 
-/// A parsed command line: the request plus the client-side behavior flags
-/// that never reach the host.
 #[derive(Debug, PartialEq, Eq)]
 struct Cmd {
     req: Request,
-    /// `exec --detach`: print the run id and return.
     detach: bool,
-    /// `run logs --follow`: stream until the run ends. (`events --follow`
-    /// becomes the `events-follow` op instead.)
     follow: bool,
-    /// `run wait --timeout`: overall seconds (none = until the run ends).
     deadline: Option<u64>,
 }
 
-/// Verb + argv → the command, checking only its shape (which fields each op
-/// takes, env syntax); the host validates the rest (key charset,
-/// authorization). Flags take `--flag value` or `--flag=value`; `--env`
-/// repeats; `exec`'s command follows `--`.
 fn parse_args(verb: &str, args: &[String]) -> Result<Cmd, String> {
     let op = Op::parse(verb).ok_or_else(|| format!("unknown command `{verb}`"))?;
     let mut cmd = Cmd { req: Request::new(op), detach: false, follow: false, deadline: None };
@@ -179,21 +171,17 @@ fn parse_args(verb: &str, args: &[String]) -> Result<Cmd, String> {
                 let v = value()?;
                 let secs: u64 = v.parse().map_err(|_| format!("--timeout: bad number `{v}`"))?;
                 if op == Op::AccessWait {
-                    // One request, capped like `--wait`.
                     set_once(&mut req.timeout, secs.min(control::MAX_WAIT), flag)?;
                 } else {
                     set_once(&mut cmd.deadline, secs, flag)?;
                 }
             }
-            // Capped like the host does, so a long `--wait` still waits
-            // (the most the host would) instead of failing.
             "--wait" => {
                 let v = value()?;
                 let secs: u64 = v.parse().map_err(|_| format!("--wait: bad number `{v}`"))?;
                 set_once(&mut req.timeout, secs.min(control::MAX_WAIT), flag)?;
             }
             "--key" => set_once(&mut req.key, value()?, flag)?,
-            // The request's `key` is `events`' thread filter.
             "--thread" => set_once(&mut req.key, value()?, flag)?,
             "--branch" => {
                 let b = value()?;
@@ -272,9 +260,6 @@ fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String>
     }
 }
 
-/// Carry out `cmd` over `send` (one request → one response), writing output
-/// to `out`; `Ok` is the exit code, `Err` a failed response to report.
-/// `wait_step` is `run wait`'s per-request timeout (short in tests).
 fn execute(
     cmd: &Cmd,
     send: &mut dyn FnMut(&Request) -> Response,
@@ -328,7 +313,6 @@ fn execute(
     }
 }
 
-/// `base` retargeted at run `id` of the same child, as `op`.
 fn run_req(base: &Request, op: Op, id: &str) -> Request {
     Request { sandbox: base.sandbox.clone(), key: base.key.clone(), id: Some(id.into()), ..Request::new(op) }
 }
@@ -347,8 +331,6 @@ fn wait_once(
     Ok(resp.body.trim().to_string())
 }
 
-/// Write the run's output from `*offset` until the host has no more,
-/// advancing `*offset` (bytes of the log).
 fn drain(
     base: &Request,
     id: &str,
@@ -374,8 +356,6 @@ fn drain(
     }
 }
 
-/// Stream run `id`'s output until it ends; its final state (`exited N`, …).
-/// Drains once more after the end so the tail isn't lost.
 fn follow(
     base: &Request,
     id: &str,
@@ -396,8 +376,6 @@ fn follow(
     }
 }
 
-/// A run's exit code from its state: `exited N` → N, `killed N` → 128 + N
-/// (as a shell reports it), `lost` or anything else → 1 with a note.
 fn exit_code_of(state: &str) -> i32 {
     let num = |s: &str| s.parse::<i32>().ok();
     match state.split_once(' ') {
@@ -410,8 +388,6 @@ fn exit_code_of(state: &str) -> i32 {
     }
 }
 
-/// `events --follow`: send the `events-follow` request over the API socket
-/// at `sock` and copy the held-open response's lines to `out`; the exit code.
 fn subscribe(sock: &str, req: &Request, out: &mut dyn Write) -> i32 {
     let Ok(mut conn) = UnixStream::connect(sock) else {
         return report(&Response::new(Status::NoHost, "no host connected (devsbd daemon not running)"));
@@ -421,22 +397,15 @@ fn subscribe(sock: &str, req: &Request, out: &mut dyn Write) -> i32 {
     if conn.write_all(&msg).and_then(|()| conn.shutdown(Shutdown::Write)).is_err() {
         return lost();
     }
-    // The host pings, so this much silence is a dead stream.
     let _ = conn.set_read_timeout(Some(control::FOLLOW_SILENCE));
     relay_follow(BufReader::new(conn), out)
 }
 
-/// The follower's stream ended without a `replaced`: the bridge dropped, the
-/// daemon died, or the stream went silent. Exit 75: reconnect.
 fn lost() -> i32 {
     eprintln!("devsbd: host disconnected");
     control::EXIT_NO_HOST
 }
 
-/// Read an `events-follow` response from `from` (`control`'s module doc):
-/// a non-`ok` header is reported like any failed op (an older host's `usage`
-/// is exit 2); after `ok`, every complete line goes to `out` as it arrives
-/// until `replaced` (exit 0) or the stream ends (exit 75, [`lost`]).
 fn relay_follow(mut from: impl BufRead, out: &mut dyn Write) -> i32 {
     let mut header = String::new();
     for _ in 0..2 {
@@ -454,7 +423,6 @@ fn relay_follow(mut from: impl BufRead, out: &mut dyn Write) -> i32 {
     loop {
         line.clear();
         match from.read_line(&mut line) {
-            // A line cut short by the end is never printed.
             Ok(n) if n > 0 && line.ends_with('\n') => {}
             _ => return lost(),
         }
@@ -467,9 +435,6 @@ fn relay_follow(mut from: impl BufRead, out: &mut dyn Write) -> i32 {
     }
 }
 
-/// `access wait`: send the `access-wait` request over the API socket at
-/// `sock` and wait for its one response past the host's pings; the exit
-/// code ([`relay_wait`]).
 fn access_wait(sock: &str, req: &Request, out: &mut dyn Write) -> i32 {
     let Ok(mut conn) = UnixStream::connect(sock) else {
         return report(&Response::new(Status::NoHost, "no host connected (devsbd daemon not running)"));
@@ -483,11 +448,6 @@ fn access_wait(sock: &str, req: &Request, out: &mut dyn Write) -> i32 {
     relay_wait(BufReader::new(conn), out)
 }
 
-/// Read an `access-wait` response from `from` (`control`'s module doc):
-/// pings skipped, then one response. An `ok` body is the outcome, printed
-/// to `out`, its exit code [`control::access_exit_code`]'s; any other
-/// status is reported like a failed op; a stream that ends before a
-/// response is exit 75 ([`lost`]): ask again.
 fn relay_wait(mut from: impl BufRead, out: &mut dyn Write) -> i32 {
     let mut text = loop {
         let mut line = String::new();
@@ -502,7 +462,6 @@ fn relay_wait(mut from: impl BufRead, out: &mut dyn Write) -> i32 {
     if (&mut from).take(control::MAX_RESPONSE as u64).read_to_string(&mut text).is_err() {
         return lost();
     }
-    // Cut short: the bridge or daemon went away mid-wait.
     if !text.ends_with('\n') || text.lines().count() < 2 {
         return lost();
     }
@@ -522,8 +481,6 @@ fn relay_wait(mut from: impl BufRead, out: &mut dyn Write) -> i32 {
     code
 }
 
-/// One round trip over the API socket at `sock`. Never fails: a missing
-/// daemon is `NoHost`, anything else unexpected `Failed`.
 fn request(sock: &str, req: &Request) -> Response {
     let Ok(conn) = UnixStream::connect(sock) else {
         return Response::new(Status::NoHost, "no host connected (devsbd daemon not running)");
@@ -543,7 +500,6 @@ fn exchange(mut conn: UnixStream, req: &Request) -> Result<Response, String> {
     let mut buf = Vec::new();
     (&conn).take(control::MAX_RESPONSE as u64 + 1).read_to_end(&mut buf).map_err(io_err)?;
     if buf.is_empty() {
-        // A daemon predating the control API drops the unknown verb.
         return Err("daemon closed the connection without a reply (outdated helper? restart the instance)".into());
     }
     if buf.len() > control::MAX_RESPONSE {
@@ -631,8 +587,6 @@ mod tests {
         assert_eq!(control::decode_request(&control::encode_request(&r)), Ok(r));
     }
 
-    /// Every `devsbd run <sub> <key> …` form maps to an op `run_remote` can
-    /// send, and `main`'s local/remote split sends the child forms here.
     #[test]
     fn remote_run_subcommands_are_ops() {
         for sub in REMOTE_RUN_SUBS {
@@ -665,7 +619,6 @@ mod tests {
         assert_eq!(ack, Request { ack: vec![e1.into(), e2.into()], ..Request::new(Op::EventsAck) });
         assert_eq!(control::decode_request(&control::encode_request(&ack)), Ok(ack));
         assert_eq!(parse("thread-ls", &[]).unwrap(), Request::new(Op::ThreadLs));
-        // `--thread` filters (the request's `key`), alone or with `--wait`.
         let on = |k: &str| Request { key: Some(k.into()), ..Request::new(Op::Events) };
         assert_eq!(parse("events", &["--thread", "pr-1"]).unwrap(), on("pr-1"));
         assert_eq!(parse("events", &["--thread=pr-1"]).unwrap(), on("pr-1"));
@@ -698,8 +651,6 @@ mod tests {
         assert_eq!(parse("ls", &["--feed"]).unwrap_err(), "unknown option `--feed`");
     }
 
-    /// `events` prints the body as is (one JSON line per event), nothing
-    /// when empty; a missing host is exit 75 like every control op.
     #[test]
     fn events_print_the_body() {
         let lines = "{\"id\":\"e-1\"}\n{\"id\":\"e-2\"}";
@@ -742,8 +693,6 @@ mod tests {
         (code, String::from_utf8(out).unwrap())
     }
 
-    /// Lines pass through; `replaced` is the last and exits 0; any other end
-    /// is 75; a non-ok header is that status's code (an older host's usage).
     #[test]
     fn follow_relays_lines_until_replaced_or_lost() {
         let ev = "{\"id\":\"e-1\"}\n";
@@ -792,8 +741,6 @@ mod tests {
         (code, String::from_utf8(out).unwrap())
     }
 
-    /// Pings are skipped; the outcome is printed and picks the exit code; a
-    /// stream cut before a whole response is 75; other statuses are reported.
     #[test]
     fn access_wait_relays_the_outcome_past_the_pings() {
         let ping = format!("{}\n", control::FOLLOW_PING_LINE);
@@ -878,11 +825,8 @@ mod tests {
         assert_eq!(parse("run-rm", &["k", ID, "--ahead"]).unwrap_err(), "unknown option `--ahead`");
     }
 
-    /// A fake host over a scripted run: `log` is the whole output, `states`
-    /// the successive `run-wait` answers; records every request.
     struct FakeHost {
         log: Vec<u8>,
-        /// How much of `log` is "written" so far; grows per wait.
         visible: usize,
         states: Vec<&'static str>,
         seen: Vec<Request>,
@@ -925,10 +869,14 @@ mod tests {
         let cmd = parse_cmd("exec", &["pr-1", "--sandbox", "web", "--", "sh"]).unwrap();
         let (code, out) = exec_with(&mut fake, &cmd);
         assert_eq!(code, Ok(4));
-        // Everything visible by the end, including what arrived after the
-        // last `running`, in order and exactly once.
         assert_eq!(out, "line one\nlin");
-        // Every follow-up targets the same child and run.
+    }
+
+    #[test]
+    fn exec_follow_ups_target_the_same_child_and_run() {
+        let mut fake = host("line one\nline two\n", vec!["running", "running", "exited 4"]);
+        let cmd = parse_cmd("exec", &["pr-1", "--sandbox", "web", "--", "sh"]).unwrap();
+        let _ = exec_with(&mut fake, &cmd);
         assert!(fake.seen[1..].iter().all(|r| r.key.as_deref() == Some("pr-1")
             && r.sandbox.as_deref() == Some("web")
             && r.id.as_deref() == Some(ID)));
@@ -1009,8 +957,6 @@ mod tests {
         assert!(resp.body.contains("no host connected"), "{}", resp.body);
     }
 
-    /// Against a fake daemon: the verb byte + encoded request go out, the
-    /// reply comes back decoded; an empty reply (old daemon) is `Failed`.
     #[test]
     fn exchange_sends_verb_and_request_and_decodes_the_reply() {
         let (client, mut daemon) = UnixStream::pair().unwrap();

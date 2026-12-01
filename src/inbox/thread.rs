@@ -8,6 +8,16 @@
 //! an action targets must be a key a dispatcher could actually have ensured.
 //! A reject is one line, because that line becomes an `error` record in the
 //! sender's own Inbox — it is the only feedback the author gets.
+//!
+//! Free-text caps are far under `notify::MAX_RECORD`, so a runaway dispatcher
+//! can't fill the store. Actions are numbered `1`-`9` in the thread pane, so
+//! nine is the ceiling. A host verb is one object from a fixed table, never an
+//! arbitrary command. An action id is only a handle the dispatcher gets back
+//! in its event, never a path or a name, so unlike a key it may start with
+//! `-`. A forward port is read as `u32` and range-checked, so `0` and `70000`
+//! get the same one-line reason as every other field. The fields a put used
+//! to take are named in `REMOVED` with where they went, since serde's
+//! "unknown field" doesn't say.
 
 use std::collections::BTreeSet;
 
@@ -16,11 +26,8 @@ use serde::{Deserialize, Serialize};
 use super::is_url;
 use crate::devsbd::control::{valid_key, MAX_KEY};
 
-/// Numbered `1`-`9` in the thread pane, so nine is the ceiling.
 pub const MAX_ACTIONS: usize = 9;
 
-/// Caps on the free-text fields. Generous for their purpose and far under
-/// `notify::MAX_RECORD`, so a runaway dispatcher can't fill the store.
 const MAX_TITLE: usize = 200;
 const MAX_STATUS: usize = 60;
 const MAX_LINK: usize = 2000;
@@ -29,7 +36,6 @@ const MAX_PATH: usize = 400;
 const MAX_PLACEHOLDER: usize = 100;
 const MAX_HINT: usize = 100;
 
-/// A fixed set: it drives the Inbox views and the unread badge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum State {
@@ -49,9 +55,6 @@ impl State {
     }
 }
 
-/// One `devsbd thread put` body: the thread's header. Also serialized (as
-/// JSON) by `devsbd thread ls`, which hands a dispatcher back exactly what it
-/// put.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadPut {
@@ -62,47 +65,33 @@ pub struct ThreadPut {
     pub state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    /// Key of one of the sender's dispatcher children: the instance the
-    /// thread is about, and what its host actions target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
-    /// Present when the thread takes replies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compose: Option<Compose>,
 }
 
-/// A button on the thread. Field order is load-bearing for TOML: `host` is a
-/// table and must be serialized after every scalar.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
     pub id: String,
     pub label: String,
-    /// Also enqueue an event for the owner, even with a `host` verb.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notify: bool,
-    /// Built-in: set the thread (and its child) done, and enqueue an event.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub done: bool,
-    /// Runs in the dashboard with no dispatcher round trip; absent means the
-    /// action is only an event for the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<HostVerb>,
 }
 
 impl Action {
-    /// Whether pressing it enqueues an event for the owner: a dispatcher
-    /// action (no `host`), `notify: true`, or the `done: true` built-in.
     pub fn enqueues_event(&self) -> bool {
         self.host.is_none() || self.notify || self.done
     }
 }
 
-/// The fixed host-action table (docs/architecture/inbox/threads-and-feed.md, *`thread put`*). Externally
-/// tagged, so the body is exactly one verb object — two keys don't deserialize.
-/// There is no arbitrary host command, ever.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HostVerb {
@@ -114,8 +103,6 @@ pub enum HostVerb {
     Rm(NoArgs),
 }
 
-/// A verb that takes no arguments; still written `{}` so every verb has the
-/// same shape.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoArgs {}
@@ -123,7 +110,6 @@ pub struct NoArgs {}
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Vscode {
-    /// Relative to the instance's workspace folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,8 +121,6 @@ pub struct Vscode {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Forward {
-    /// Checked as 1-65535 rather than typed `u16`, so 0 and 70000 get the
-    /// same one-line reason as every other field.
     pub port: u32,
 }
 
@@ -146,8 +130,6 @@ pub struct Open {
     pub url: String,
 }
 
-/// The reply box: its placeholder, and `hint`, one dim line under it saying
-/// what sending does now ("Starts a comments run with your message").
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Compose {
@@ -157,25 +139,17 @@ pub struct Compose {
     pub hint: Option<String>,
 }
 
-/// Fields a put used to take, with what to do instead: `deny_unknown_fields`
-/// rejects them anyway, but serde's "unknown field" doesn't say where they
-/// went.
 const REMOVED: &[(&str, &str)] = &[
     ("message", "`message` was removed: send explanations with `devsbd thread send`"),
     ("reply", "`reply` was renamed `compose`"),
 ];
 
-/// Parse and check one put body. `Err` is a single line naming the field to
-/// fix: it is shown to the sender as an `error` record.
 pub fn parse(body: &str) -> Result<ThreadPut, String> {
     let put: ThreadPut = serde_json::from_str(body).map_err(|e| removed_field(body).unwrap_or_else(|| e.to_string()))?;
     validate(&put)?;
     Ok(put)
 }
 
-/// The reason for the first [`REMOVED`] field in `body`, if it has one. Only
-/// called on a body that already failed, so the second parse costs nothing
-/// on the happy path.
 fn removed_field(body: &str) -> Option<String> {
     let serde_json::Value::Object(map) = serde_json::from_str(body).ok()? else { return None };
     REMOVED.iter().find(|(field, _)| map.contains_key(*field)).map(|(_, why)| why.to_string())
@@ -249,8 +223,6 @@ fn check_action(action: &Action) -> Result<(), String> {
     Ok(())
 }
 
-/// `[a-z0-9-]{1,40}`: the action id is a stable handle the dispatcher gets
-/// back in its event, never a path or a name, so a leading `-` is harmless.
 fn valid_action_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_KEY
@@ -271,9 +243,6 @@ pub(super) fn check_text(field: &str, value: &str, max: usize) -> Result<(), Str
     if value.len() > max {
         return Err(format!("`{field}` is longer than {max} bytes"));
     }
-    // Control characters would corrupt a terminal row. Tabs and CRs are
-    // allowed: `sanitize` expands/normalizes them right after, and LLM code
-    // blocks are often tab-indented or CRLF.
     if value.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r')) {
         return Err(format!("`{field}` contains a control character"));
     }
@@ -287,10 +256,6 @@ fn check_url(field: &str, url: &str) -> Result<(), String> {
     Err(format!("`{field}` is not an http(s) URL: {url}"))
 }
 
-/// A path the `vscode` action may open: relative to the instance workspace,
-/// with no component that could climb out of it. Normalization isn't enough —
-/// an absolute path or a `..` is refused outright, so nothing downstream has
-/// to re-derive where the workspace ends.
 fn check_workspace_path(path: &str) -> Result<(), String> {
     check_text("vscode.path", path, MAX_PATH)?;
     if path.is_empty() {
@@ -314,7 +279,6 @@ fn check_workspace_path(path: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// The plan's example body (docs/architecture/inbox/threads-and-feed.md, *`thread put`*).
     const EXAMPLE: &str = r##"{
       "key": "pr-6900",
       "title": "#6900 feat/agent-run-cost-event",
@@ -386,11 +350,10 @@ mod tests {
     fn rejects_unknown_fields_and_bad_shapes() {
         let bad = [
             r#"{"key":"k","title":"t","state":"active","nope":1}"#,
-            r#"{"key":"k","title":"t"}"#,                              // no state
-            r#"{"key":"k","state":"active"}"#,                         // no title
-            r#"{"title":"t","state":"active"}"#,                       // no key
-            r#"{"key":"k","title":"t","state":"later"}"#,              // unknown state
-            // Exactly one verb per action, with its own fields only.
+            r#"{"key":"k","title":"t"}"#,
+            r#"{"key":"k","state":"active"}"#,
+            r#"{"title":"t","state":"active"}"#,
+            r#"{"key":"k","title":"t","state":"later"}"#,
             r#"{"key":"k","title":"t","state":"active","actions":[{"id":"a","label":"A","host":{"terminal":{},"logs":{}}}]}"#,
             r#"{"key":"k","title":"t","state":"active","actions":[{"id":"a","label":"A","host":{"shell":{}}}]}"#,
             r#"{"key":"k","title":"t","state":"active","actions":[{"id":"a","label":"A","host":{"vscode":{"file":"x"}}}]}"#,
@@ -401,7 +364,6 @@ mod tests {
         }
     }
 
-    /// Each rule gets its own body, so a reason can't be reached by accident.
     #[test]
     fn rejects_every_invalid_field() {
         let put = |extra: &str| format!(r#"{{"key":"k","title":"t","state":"active"{extra}}}"#);
@@ -434,19 +396,23 @@ mod tests {
             let err = parse(body).unwrap_err();
             assert!(err.contains(reason), "{body}\nwanted {reason:?}, got {err:?}");
         }
-        // Ten actions is one too many.
         let actions: Vec<String> =
             (0..10).map(|i| format!(r#"{{"id":"a{i}","label":"A"}}"#)).collect();
         let err = parse(&put(&format!(r#","actions":[{}]"#, actions.join(",")))).unwrap_err();
         assert!(err.contains("at most 9 allowed"), "{err}");
         assert!(parse(&put(&format!(r#","actions":[{}]"#, actions[..9].join(",")))).is_ok());
-        // Tab-indented, CRLF text (common in LLM code blocks) passes;
-        // `sanitize` normalizes it after.
         assert!(parse(&put(r#","status":"\tfn x()\r\n""#)).is_ok());
     }
 
-    /// The fields puts used to take fail with where they went, not serde's
-    /// generic "unknown field".
+    #[test]
+    fn an_action_id_may_start_with_a_dash_unlike_a_key() {
+        let body = |key: &str, id: &str| {
+            format!(r#"{{"key":"{key}","title":"t","state":"active","actions":[{{"id":"{id}","label":"A"}}]}}"#)
+        };
+        assert!(parse(&body("k", "-a")).is_ok());
+        assert!(parse(&body("-k", "a")).is_err());
+    }
+
     #[test]
     fn rejects_removed_fields_with_what_to_do_instead() {
         let message = parse(r#"{"key":"k","title":"t","state":"active","message":"hi"}"#).unwrap_err();
@@ -456,7 +422,6 @@ mod tests {
         );
         let reply = parse(r#"{"key":"k","title":"t","state":"active","reply":{"placeholder":"p"}}"#).unwrap_err();
         assert_eq!(reply, "`reply` was renamed `compose`");
-        // Any other unknown field keeps serde's reason.
         let other = parse(r#"{"key":"k","title":"t","state":"active","nope":1}"#).unwrap_err();
         assert!(other.contains("unknown field `nope`"), "{other}");
     }

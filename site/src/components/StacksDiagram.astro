@@ -7,7 +7,9 @@
  * between the sandboxes and the host: tunneled ports, the forwarded ssh-agent,
  * `devsbd notify`, and the brokered credentials. Static, in the
  * landing diagram's visual language (`HowItWorks.astro`): one grid on
- * desktop, stacked on narrow screens.
+ * desktop, stacked on narrow screens. Each stack's services are isolated, one
+ * per instance; a bottom-row edge with `up` runs from the host into the
+ * sandboxes, the others out of them.
  */
 import {
   Bell,
@@ -26,18 +28,13 @@ import '../styles/stacks-diagram.css';
 
 interface Box {
   name: string;
-  /** Sandboxes: the repo checkout, or the worktree branch of a repeat instance. */
   tree?: string;
   worktree?: boolean;
-  /** Services: `global` or `isolated`. */
   scope?: string;
 }
 
-/** The workspace's one config; every sandbox below is a table in it. */
 const CONFIG = '~/work/devsandboxes.toml';
 
-// One group per sandbox: its instances (the first on the checkout, repeats on
-// worktrees) and its services, isolated, so one per instance.
 const stacks: { name: string; sandboxes: Box[]; services: Box[] }[] = [
   {
     name: 'shop',
@@ -59,8 +56,6 @@ const stacks: { name: string; sandboxes: Box[]; services: Box[] }[] = [
 
 const repos = ['shop', 'billing'];
 
-// Bottom row: what crosses the sandbox boundary. `up` = from the host into
-// the sandboxes, else out of them.
 const edges = [
   { id: 'ports', icon: Plug, label: 'devsandbox port', title: 'localhost:3000', sub: 'shop:3000 · no -p' },
   { id: 'ssh', icon: KeyRound, label: 'ssh · signing', title: 'ssh-agent', sub: 'keys stay on the host', up: true },

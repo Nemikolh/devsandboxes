@@ -1,5 +1,4 @@
-//! Fetch-back (docs/architecture/daemon/fleet.md, *Fetch-back*; fleet plan
-//! decision 76): a placed instance's branch and WIP come back to the host
+//! Fetch-back (docs/architecture/daemon/fleet.md, *Fetch-back*): a placed instance's branch and WIP come back to the host
 //! that placed it, as hidden refs in the checkout the placement came from.
 //!
 //! - **On the worker** ([`fetch_call`], `instances.fetch` from a link
@@ -29,7 +28,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::repo::{self, QUICK, Repo, run};
+use super::repo::{self, QUICK, Repo, WHOLE, run};
 use super::{BUNDLE_LIMIT, Transfer, wip};
 use crate::commands::run::host_git;
 use crate::serve::api::ApiError;
@@ -37,23 +36,12 @@ use crate::serve::fleet::placements::Entry;
 use crate::serve::fleet::transfer::Receivers;
 use crate::state::{Instance, State};
 
-/// The worker's half: a link peer asks it about one of its instances.
 pub const FETCH_METHOD: &str = "instances.fetch";
-/// The placing host's half: a local client asks its daemon to fetch back.
 pub const PLACEMENTS_FETCH: &str = "placements.fetch";
-/// The pull kind of an `instances.fetch` bundle.
 pub const FETCH_KIND: &str = "fetch-bundle";
-/// Where the worker leaves bundles for a peer, under its fleet root.
 pub const OUT_DIR: &str = "out";
-/// An `out/` file this old was never pulled: swept when a new one is made.
 pub const OUT_STALE: Duration = Duration::from_secs(60 * 60);
-/// How long the asker waits for `instances.fetch`'s answer: a snapshot
-/// (`add -A`) and a bundle there, each git step bounded by `repo::WHOLE`
-/// (30 min); longer than both and some is stuck.
-pub const FETCH_WAIT: Duration = Duration::from_secs(65 * 60);
-/// How long `devsandbox fetch` waits for its daemon's `placements.fetch`:
-/// [`FETCH_WAIT`], the pull (each read bounded, a big bundle takes a while)
-/// and the unbundle here (`repo::WHOLE`).
+pub const FETCH_WAIT: Duration = Duration::from_secs(2 * WHOLE.as_secs() + 5 * 60);
 pub const CLI_WAIT: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// `instances.fetch`'s answer (`InstancesFetched`).
@@ -83,22 +71,14 @@ pub struct FetchedBack {
     pub fetched: u64,
 }
 
-/// What a request with `machine`, typed on this host, does about fetch-back
-/// before it's forwarded (fleet plan decision 77).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Before {
-    /// Not a placement of this host's, or not a request that fetches back.
     Nothing,
-    /// `rm`: fetched back first; one that fails refuses the `rm`.
     Required,
-    /// `rm --force` (which already discards uncommitted work): none.
     Skipped,
-    /// `done` (not `undone`): fetched back first, a failure a warning.
     BestEffort,
 }
 
-/// [`Before`] for `method` with `params` (its `force` or `done`) when the
-/// instance it names is one this host placed (`placed`).
 pub fn before(method: &str, params: &Value, placed: bool) -> Before {
     let flag = |k: &str| params.get(k).and_then(Value::as_bool);
     match method {
@@ -110,8 +90,6 @@ pub fn before(method: &str, params: &Value, placed: bool) -> Before {
     }
 }
 
-/// The instance `name` names in `state`: a state key, else an
-/// `instance_id` (one backfilled to its key when empty).
 pub fn find_instance<'a>(state: &'a State, name: &str) -> Option<(&'a String, &'a Instance)> {
     state.instances.get_key_value(name).or_else(|| state.instances.iter().find(|(k, i)| id_of(k, i) == name))
 }
@@ -120,10 +98,6 @@ fn id_of<'a>(key: &'a str, i: &'a Instance) -> &'a str {
     if i.instance_id.is_empty() { key } else { &i.instance_id }
 }
 
-/// `instances.fetch {instance, haves}` from a peer whose fleet root here is
-/// `fleet_root`, over this host's `state`: [`fetch_of`] the instance.
-/// `not-found` for an instance `state` lacks, `invalid` for bad params,
-/// `failed` for what git or the checkout refused (a detached `HEAD`).
 pub fn fetch_call(state: &State, fleet_root: &Path, params: &Value) -> Result<Value, ApiError> {
     let instance = params.get("instance").and_then(Value::as_str).ok_or_else(|| ApiError::invalid(format!("`{FETCH_METHOD}` needs `instance`")))?;
     let haves = match params.get("haves") {
@@ -143,14 +117,6 @@ pub fn fetch_call(state: &State, fleet_root: &Path, params: &Value) -> Result<Va
     serde_json::to_value(fetched).map_err(|e| ApiError::internal(e.into()))
 }
 
-/// One instance's branch and WIP bundled for the peer whose fleet root is
-/// `fleet_root`. The working dir is `inst.folder` (a worktree instance's
-/// worktree); the branch a worktree instance's recorded one, else the
-/// checkout's current branch (a detached `HEAD` is refused). The snapshot
-/// goes onto `refs/devsandbox/wip/<id>` and stays (the previous one kept
-/// when its tree and base are the same); the bundle of the branch
-/// and that ref `--not` `haves` into `out/<token>.bundle` (none when
-/// nothing is new), stale `out/` files swept first.
 pub fn fetch_of(id: &str, inst: &Instance, fleet_root: &Path, haves: &[String]) -> Result<Fetched> {
     let folder = &inst.folder;
     let wip_ref = format!("refs/devsandbox/wip/{id}");
@@ -165,9 +131,6 @@ pub fn fetch_of(id: &str, inst: &Instance, fleet_root: &Path, haves: &[String]) 
     let heads = format!("refs/heads/{branch}");
     let old = repo::commit_at(Repo::Checkout(folder), &wip_ref)?;
     let mut snap = wip::snapshot(folder, &wip_ref)?;
-    // The same tree over the same base as last time: the old commit, so a
-    // fetch with nothing new carries nothing (a new one differs only by
-    // its time).
     if let Some(old) = old.filter(|o| *o != snap.wip)
         && same_snapshot(folder, old.as_str(), &snap.wip)?
     {
@@ -188,8 +151,6 @@ pub fn fetch_of(id: &str, inst: &Instance, fleet_root: &Path, haves: &[String]) 
     Ok(Fetched { repo: id, branch, refs, bundle: made.then_some(name) })
 }
 
-/// Whether commits `a` and `b` of `checkout` have the same tree and the
-/// same first parent.
 fn same_snapshot(checkout: &Path, a: &str, b: &str) -> Result<bool> {
     repo::check_oid(a)?;
     repo::check_oid(b)?;
@@ -198,7 +159,6 @@ fn same_snapshot(checkout: &Path, a: &str, b: &str) -> Result<bool> {
     Ok(ids.len() == 4 && ids[0] == ids[2] && ids[1] == ids[3])
 }
 
-/// Remove `out`'s regular files last modified over `age` ago.
 fn sweep(out: &Path, age: Duration) {
     let Ok(entries) = std::fs::read_dir(out) else { return };
     let now = SystemTime::now();
@@ -211,14 +171,10 @@ fn sweep(out: &Path, age: Duration) {
     }
 }
 
-/// A name [`fetch_of`] makes: `[0-9a-f-]` then `.bundle`.
 fn is_out_name(name: &str) -> bool {
     name.strip_suffix(".bundle").is_some_and(|t| !t.is_empty() && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-')))
 }
 
-/// `receivers` serving [`FETCH_KIND`] pulls out of `<fleet_root>/out/`:
-/// only a name [`fetch_of`] makes, a regular file (no symlink, `out/` a
-/// real dir), removed once the peer answered `ok`.
 pub fn serves(fleet_root: &Path, receivers: Receivers) -> Receivers {
     let out = fleet_root.join(OUT_DIR);
     receivers.serves(
@@ -243,11 +199,6 @@ pub fn serves(fleet_root: &Path, receivers: Receivers) -> Receivers {
     )
 }
 
-/// The refs fetch-back sets for `machine/instance`: under
-/// `refs/devsandbox/<machine>/<instance>`, each a plain ref component
-/// (`repo::check_branch`, no `/`); `wip` and `root` are refused as a
-/// machine name (devsandbox's own `refs/devsandbox/wip/…` and
-/// `refs/devsandbox/root`).
 pub fn hidden_prefix(machine: &str, instance: &str) -> Result<String> {
     for (what, c) in [("machine", machine), ("instance", instance)] {
         if c.contains('/') || repo::check_branch(c).is_err() {
@@ -260,11 +211,6 @@ pub fn hidden_prefix(machine: &str, instance: &str) -> Result<String> {
     Ok(format!("refs/devsandbox/{machine}/{instance}"))
 }
 
-/// Fetch back `entry`'s instance (the placing host's end): the local
-/// checkout must still be the repo sent ([`check_local`]), its tips are the
-/// haves `ask` sends the worker (`instances.fetch`), the answer's repo must
-/// be the entry's, its bundle (if any) is pulled through `t` into a temp
-/// file in the checkout's git dir (removed after), then [`land`]ed.
 pub fn fetch_back(entry: &Entry, ask: impl FnOnce(&[String]) -> Result<Fetched>, t: &dyn Transfer) -> Result<FetchedBack> {
     let prefix = hidden_prefix(&entry.machine, &entry.instance)?;
     let local = &entry.folder;
@@ -286,9 +232,6 @@ pub fn fetch_back(entry: &Entry, ask: impl FnOnce(&[String]) -> Result<Fetched>,
     Ok(FetchedBack { machine: entry.machine.clone(), instance: entry.instance.clone(), folder: local.clone(), refs, fetched: size })
 }
 
-/// The local checkout at `local` is still the repo `entry` sent: one of its
-/// placed branch, its devsandbox root (an unborn repo's) or `HEAD` has
-/// `entry.repo` as its identity.
 pub fn check_local(local: &Path, entry: &Entry) -> Result<()> {
     if repo::probe(local)?.is_none() {
         bail!("{} (where {}/{} was placed from) isn't a git checkout any more", local.display(), entry.machine, entry.instance);
@@ -302,12 +245,6 @@ pub fn check_local(local: &Path, entry: &Entry) -> Result<()> {
     bail!("{} isn't repo {} any more (where {}/{} was placed from)", local.display(), entry.repo, entry.machine, entry.instance)
 }
 
-/// Land `fetched` (its `bundle` already here, if any) in the checkout at
-/// `checkout`: the bundle's objects into its object store
-/// (`repo::unbundle_into`, no ref touched), then `<prefix>/heads/<branch>`
-/// at the branch's commit and `<prefix>/wip` at the WIP's, each checked to
-/// be a commit there first. Nothing else changes: not the user's branches,
-/// index, `HEAD` or working tree. The refs set.
 pub fn land(checkout: &Path, prefix: &str, fetched: &Fetched, bundle: Option<&Path>) -> Result<BTreeMap<String, String>> {
     repo::check_branch(&fetched.branch)?;
     let heads = format!("refs/heads/{}", fetched.branch);
@@ -349,7 +286,6 @@ mod tests {
         toml::from_str(body).unwrap()
     }
 
-    /// A socket pair, each end's reads and writes bounded.
     fn pair() -> (UnixStream, UnixStream) {
         let (a, b) = UnixStream::pair().unwrap();
         for s in [&a, &b] {
@@ -366,7 +302,6 @@ mod tests {
         )
     }
 
-    /// What fetch-back must leave alone in a checkout.
     fn user_state(repo: &Path) -> Vec<String> {
         vec![
             std::fs::read(repo.join(".git/index")).map(|b| super::super::short_hash(&b)).unwrap_or_default(),
@@ -402,12 +337,12 @@ mod tests {
         assert_eq!(git(&web, &["show", &format!("{wip}:README")]), "dirty", "the WIP ref stays on the worker");
         assert_eq!(f.repo, repo::identity(Repo::Checkout(&web), "HEAD").unwrap());
         let name = f.bundle.clone().unwrap();
+        assert!(is_out_name(&name), "{name}");
         assert_eq!(out_files(&fleet), [name.clone()], "only under the peer's out/");
         assert_eq!(git(&web, &["status", "--porcelain=v1"]), "M README", "the worker's checkout untouched");
-        // By its id too; with every commit as a have: nothing new, no bundle.
         let again: Fetched =
             serde_json::from_value(fetch_call(&s, &fleet, &json!({"instance": "web-id", "haves": [main, wip]})).unwrap()).unwrap();
-        assert_eq!(again.bundle, None);
+        assert_eq!(again.bundle, None, "by its id too; with every commit as a have there is nothing new");
         assert_eq!(out_files(&fleet), [name]);
         let code = |p: Value| fetch_call(&s, &fleet, &p).unwrap_err().code;
         assert_eq!(code(json!({})), "invalid");
@@ -440,11 +375,44 @@ mod tests {
         assert_eq!(f.refs["refs/heads/joan/web-2"], git(&wt, &["rev-parse", "HEAD"]));
         let wip = &f.refs["refs/devsandbox/wip/web-2"];
         assert_eq!(git(&web, &["show", &format!("{wip}:untracked")]), "u");
-        // The bundle carries both refs; it verifies in a clone of the base.
         let bundle = fleet.join(OUT_DIR).join(f.bundle.unwrap());
         let listed = git(&web, &["bundle", "list-heads", bundle.to_str().unwrap()]);
-        assert!(listed.contains("refs/heads/joan/web-2") && listed.contains("refs/devsandbox/wip/web-2"), "{listed}");
+        assert!(listed.contains("refs/heads/joan/web-2") && listed.contains("refs/devsandbox/wip/web-2"), "the bundle carries both refs: {listed}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unchanged_snapshot_keeps_the_previous_wip_commit_so_a_second_fetch_carries_nothing() {
+        let dir = scratch("fetch-same-wip");
+        let web = repo_with_branches(&dir, "web");
+        let fleet = dir.join("fleet");
+        std::fs::create_dir_all(&fleet).unwrap();
+        std::fs::write(web.join("README"), "dirty\n").unwrap();
+        let s = state(&instance_toml("web", "web-id", &web, ""));
+        let first: Fetched = serde_json::from_value(fetch_call(&s, &fleet, &json!({"instance": "web"})).unwrap()).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        let haves: Vec<String> = first.refs.values().cloned().collect();
+        let second: Fetched = serde_json::from_value(fetch_call(&s, &fleet, &json!({"instance": "web", "haves": haves})).unwrap()).unwrap();
+        assert_eq!(second.refs, first.refs);
+        assert_eq!(second.bundle, None);
+        assert_eq!(git(&web, &["rev-parse", "refs/devsandbox/wip/web-id"]), first.refs["refs/devsandbox/wip/web-id"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_instance_without_an_instance_id_is_named_by_its_key() {
+        let dir = scratch("fetch-no-id");
+        let s = state(&instance_toml("web", "", &dir, ""));
+        let (key, inst) = find_instance(&s, "web").unwrap();
+        assert_eq!(id_of(key, inst), "web");
+        assert!(find_instance(&s, "other").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_waits_nest_the_worker_inside_the_asker_inside_the_cli() {
+        assert!(FETCH_WAIT > WHOLE * 2);
+        assert!(CLI_WAIT > FETCH_WAIT + WHOLE);
     }
 
     #[test]
@@ -513,9 +481,6 @@ mod tests {
         }
     }
 
-    /// `web` (the source, placed from) and a clone `there` standing for the
-    /// worker's checkout, with a commit and uncommitted work on it; the
-    /// placement's entry.
     fn placed(tag: &str) -> (PathBuf, PathBuf, PathBuf, Entry) {
         let dir = scratch(tag);
         let web = repo_with_branches(&dir, "web");
@@ -537,7 +502,6 @@ mod tests {
         (dir, web, there, entry)
     }
 
-    /// A [`Transfer`] pulling straight out of a fleet root's `out/`.
     struct OutDir(PathBuf);
     impl Transfer for OutDir {
         fn send(&self, _: &crate::serve::fleet::transfer::Header, _: &mut dyn std::io::Read) -> Result<()> {
@@ -583,10 +547,9 @@ mod tests {
         let again = fetch_back(&entry, ask, &OutDir(fleet.clone())).unwrap();
         assert_eq!((again.fetched, &again.refs), (0, &got.refs));
 
-        // A placement whose names can't be refs, or whose repo isn't the checkout's.
         let err = |e: &Entry| format!("{:#}", fetch_back(e, ask, &OutDir(fleet.clone())).unwrap_err());
-        assert!(err(&Entry { machine: "a/b".into(), ..entry.clone() }).contains("can't name a ref"));
-        assert!(err(&Entry { repo: "0000000000000000".into(), ..entry.clone() }).contains("isn't repo 0000000000000000 any more"));
+        assert!(err(&Entry { machine: "a/b".into(), ..entry.clone() }).contains("can't name a ref"), "a placement whose names can't be refs");
+        assert!(err(&Entry { repo: "0000000000000000".into(), ..entry.clone() }).contains("isn't repo 0000000000000000 any more"), "a placement whose repo isn't the checkout's");
         let other = dir.join("other");
         std::fs::create_dir_all(&other).unwrap();
         git(&other, &["init", "-q", "-b", "main"]);

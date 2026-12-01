@@ -3,6 +3,20 @@
 //! `--network-alias`, `top`. Podman's `ps --format {{json .}}` differs slightly
 //! in field types (arrays/maps where docker emits strings); the parsers accept
 //! both.
+//!
+//! The `ps` template names only the fields [`PsLine`] reads, never
+//! `{{json .}}`: a template touching `.Size` makes the docker CLI request
+//! `size=1`, so the daemon computes every listed container's disk usage on
+//! each call (~300ms and a dockerd CPU spike per TUI tick, vs ~20ms). The
+//! `name=` filter is a plain prefix (docker matches it as a regex against
+//! `/name`, podman against the bare name) and is enforced again on the
+//! parsed rows. Events carry no `event=` filter, since docker says `die`
+//! where podman says `died`: [`super::events::relevant`] whitelists
+//! instead. A process list prefers `exec ps` (container-namespace pids, so a
+//! signal sent to the shown pid reaches it) and falls back to `top` for
+//! images without `ps`, whose host pids can't be signalled from inside.
+//! The identity canary binds its dir with `-v`, since `--mount` has no SELinux
+//! relabel, so a dir holding `:` or `,` (`-v`'s separators) is refused.
 
 use std::collections::BTreeMap;
 
@@ -25,7 +39,6 @@ impl Dockerlike {
     pub const DOCKER: Dockerlike = Dockerlike { name: "docker", bin: "docker" };
     pub const PODMAN: Dockerlike = Dockerlike { name: "podman", bin: "podman" };
 
-    /// `inspect -f <template> <name>`, `None` when the object does not exist.
     fn inspect_template(&self, name: &str, template: &str) -> Result<Option<String>> {
         let out = std::process::Command::new(self.bin)
             .args(["inspect", "-f", template, name])
@@ -64,7 +77,6 @@ impl Backend for Dockerlike {
         Ok(self.inspect_template(network, "{{.Id}}")?.is_some())
     }
 
-    /// `--format`: docker's `-q` prints IDs.
     fn network_names(&self) -> Result<Vec<String>> {
         let out = self.output_quiet(&["network", "ls", "--format", "{{.Name}}"])?;
         Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
@@ -88,10 +100,7 @@ impl Backend for Dockerlike {
         self.output_quiet(&["inspect", container])
     }
 
-    /// No `event=` filter: docker says `die` where podman says `died`, so
-    /// [`super::events::relevant`] whitelists instead.
     fn events_argv(&self) -> Option<Vec<&'static str>> {
-        // Podman's `--format` takes `json`, not a Go template of it.
         let format = if self.name == "podman" { "json" } else { "{{json .}}" };
         Some(vec!["events", "--filter", "type=container", "--format", format])
     }
@@ -101,9 +110,6 @@ impl Backend for Dockerlike {
         if all {
             args.push("--all");
         }
-        // docker matches `name=` as a regex against `/name`, podman against the
-        // bare name; a plain substring works for both and the prefix is
-        // enforced below.
         let filter = format!("name={name_prefix}");
         if !name_prefix.is_empty() {
             args.extend(["--filter", &filter]);
@@ -130,10 +136,6 @@ impl Backend for Dockerlike {
     }
 
     fn proc_list(&self, container: &str) -> Result<ProcList> {
-        // Prefer container-namespace pids via `exec ps` so process-row signals
-        // can target the shown pid (`top` reports host-namespace pids, which
-        // `exec kill` inside the container can't reach). Fall back to `top` for
-        // images without `ps`: those still list, but as non-signalable host pids.
         let mut exec = vec!["exec", container];
         exec.extend_from_slice(&PROC_PS_ARGS);
         match self.output_quiet(&exec) {
@@ -256,7 +258,6 @@ impl Backend for Dockerlike {
         let linux = cfg!(target_os = "linux");
         let var = |key| std::env::var(key).ok().filter(|v| !v.is_empty());
         if self.name == "podman" {
-            // Podman's `--format` takes `json`, not a Go template of it.
             let out = self.output_quiet(&["info", "--format", "json"])?;
             identity::podman_fast_path(&out, var("CONTAINER_HOST").as_deref(), linux)
         } else {
@@ -293,7 +294,6 @@ impl Backend for Dockerlike {
 
     fn identity_canary(&self, image: &str, dir: &std::path::Path, relabel: bool) -> Result<Canary> {
         let host_dir = dir.to_str().context("identity canary dir is not UTF-8")?;
-        // `-v`'s separators; `--mount` would take them but has no relabel.
         if host_dir.contains([':', ',']) {
             bail!("identity canary dir `{host_dir}` has a `:` or `,`");
         }
@@ -308,8 +308,6 @@ impl Backend for Dockerlike {
     }
 }
 
-/// Subnets in a `network inspect` array: docker's `IPAM.Config[].Subnet`,
-/// podman's `subnets[].subnet`.
 fn parse_network_subnets(json: &str) -> Result<Vec<String>> {
     let nets: Vec<serde_json::Value> = serde_json::from_str(json).context("unexpected `network inspect` JSON")?;
     let mut out = Vec::new();
@@ -324,26 +322,19 @@ fn parse_network_subnets(json: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// `{{json .Created}}`: a JSON RFC 3339 string on docker and podman alike.
-/// `None` for a date before the epoch (reproducible builds stamp year 1).
 fn parse_created(json: &str) -> Result<Option<u64>> {
     let created: String = serde_json::from_str(json).context("unexpected `image inspect` created date")?;
     Ok(crate::broker::lfs::parse_rfc3339(&created))
 }
 
-/// `{{json .Config.Labels}}`: `null` for an image without any.
 fn parse_image_labels(json: &str) -> Result<BTreeMap<String, String>> {
     let labels: Option<BTreeMap<String, String>> =
         serde_json::from_str(json).context("unexpected `image inspect` labels")?;
     Ok(labels.unwrap_or_default())
 }
 
-/// Where the canary's host dir is bound inside.
 const CANARY_TARGET: &str = "/devsandbox-probe";
 
-/// One canary run: a throwaway container from the local `image` (never
-/// pulled, no network, entrypoint replaced) creating `<uid>` in the bound
-/// `host_dir` as `user`. `:z` relabels the bind for SELinux.
 fn canary_argv(image: &str, host_dir: &str, user: Ids, relabel: bool) -> Vec<String> {
     let relabel = if relabel { ":z" } else { "" };
     vec![
@@ -359,23 +350,16 @@ fn canary_argv(image: &str, host_dir: &str, user: Ids, relabel: bool) -> Vec<Str
         format!("{host_dir}:{CANARY_TARGET}{relabel}"),
         image.into(),
         "-c".into(),
-        // A builtin and a redirect: no tool needed from the image.
         format!(": > {CANARY_TARGET}/{}", user.uid),
     ]
 }
 
-/// `Backend::image_passwd`'s run: like the canary (local image only, no
-/// network, `sh` for the entrypoint), as root so any image's file is
-/// readable.
 fn passwd_argv(image: &str) -> Vec<String> {
     ["run", "--rm", "--pull=never", "--network=none", "--user", "0:0", "--entrypoint", super::SH, image, "-c", "cat /etc/passwd"]
         .map(String::from)
         .into()
 }
 
-/// The passwd run's outcome: stdout on success; `None` on 126/127 (no `sh`
-/// to start, or no `cat` in it: the runtime and `sh` both say so that way);
-/// any other failure is an error with stderr's first line.
 fn passwd_outcome(code: Option<i32>, stdout: &str, stderr: &str) -> Result<Option<String>> {
     match code {
         Some(0) => Ok(Some(stdout.to_string())),
@@ -384,7 +368,6 @@ fn passwd_outcome(code: Option<i32>, stdout: &str, stderr: &str) -> Result<Optio
     }
 }
 
-/// A canary file's owner, as the host sees it.
 #[cfg(unix)]
 fn owner(path: &std::path::Path) -> Result<Ids> {
     use std::os::unix::fs::MetadataExt;
@@ -403,28 +386,24 @@ fn owner(_path: &std::path::Path) -> Result<Ids> {
     bail!("the identity canary needs a unix host")
 }
 
-/// `{{json .Config.Entrypoint}}`: `null` (unset) or a string array.
 fn parse_entrypoint(out: &str) -> Result<Vec<String>> {
     let value: Option<Vec<String>> = serde_json::from_str(out.trim())
         .with_context(|| format!("unexpected image entrypoint `{}`", out.trim()))?;
     Ok(value.unwrap_or_default())
 }
 
-/// `{{json .Config.User}}`: a JSON string, empty (or `null`) when unset.
 fn parse_image_user(out: &str) -> Result<Option<String>> {
     let value: Option<String> = serde_json::from_str(out.trim())
         .with_context(|| format!("unexpected image user `{}`", out.trim()))?;
     Ok(value.filter(|u| !u.is_empty()))
 }
 
-/// `{{json .Config.Env}}`: a JSON list of `KEY=VALUE`, `null` when unset.
 fn parse_image_env(out: &str) -> Result<Vec<(String, String)>> {
     let value: Option<Vec<String>> = serde_json::from_str(out.trim())
         .with_context(|| format!("unexpected image env `{}`", out.trim()))?;
     Ok(super::split_env(value.unwrap_or_default()))
 }
 
-/// A string, or a list of strings (podman emits `Names` as an array).
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum StringOrList {
@@ -441,7 +420,6 @@ impl StringOrList {
     }
 }
 
-/// `k=v,k2=v2` (docker) or a JSON object (podman).
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum LabelsField {
@@ -462,7 +440,6 @@ impl LabelsField {
     }
 }
 
-/// One line of `ps --format {{json .}}`.
 #[derive(Debug, Deserialize)]
 struct PsLine {
     #[serde(rename = "Names")]
@@ -479,17 +456,11 @@ struct PsLine {
     ports: Option<serde_json::Value>,
 }
 
-/// `ps --format` template naming only the [`PsLine`] fields. Never `{{json .}}`:
-/// a template that touches `.Size` (as `{{json .}}` does) makes the docker CLI
-/// request `size=1`, so the daemon computes every listed container's disk usage
-/// on each call (~300ms and a dockerd CPU spike per TUI tick, vs ~20ms).
 const PS_FORMAT: &str = concat!(
     r#"{"Names":{{json .Names}},"Image":{{json .Image}},"Status":{{json .Status}},"#,
     r#""State":{{json .State}},"Labels":{{json .Labels}},"Ports":{{json .Ports}}}"#,
 );
 
-/// Parse `ps --format` [`PS_FORMAT`] output (one JSON object per line).
-/// Unparseable lines are skipped rather than failing the whole listing.
 fn parse_ps(out: &str) -> Vec<ContainerRow> {
     out.lines()
         .filter(|l| !l.trim().is_empty())
@@ -505,8 +476,6 @@ fn parse_ps(out: &str) -> Vec<ContainerRow> {
         .collect()
 }
 
-/// Host ports out of docker's `Ports` string (`0.0.0.0:5432->5432/tcp, …`) or
-/// podman's list of `{host_port, …}` objects.
 fn host_ports(ports: Option<&serde_json::Value>) -> Vec<String> {
     let mut out = Vec::new();
     match ports {
@@ -534,7 +503,6 @@ fn host_ports(ports: Option<&serde_json::Value>) -> Vec<String> {
     out
 }
 
-/// One line of `stats --no-stream --format {{json .}}`.
 #[derive(Debug, Deserialize)]
 struct StatsLine {
     #[serde(rename = "Name")]
@@ -557,9 +525,8 @@ fn parse_stats(out: &str) -> Vec<StatsRow> {
 mod tests {
     use super::*;
 
-    /// Every field `PsLine` reads, and nothing that triggers `size=1`.
     #[test]
-    fn ps_format_names_fields_without_size() {
+    fn ps_format_names_its_fields_so_docker_computes_no_disk_usage_per_container() {
         for field in ["Names", "Image", "Status", "State", "Labels", "Ports"] {
             assert!(PS_FORMAT.contains(&format!("\"{field}\":{{{{json .{field}}}}}")), "{field}");
         }
@@ -625,7 +592,6 @@ mod tests {
 
     #[test]
     fn parse_image_env_splits_at_the_first_equals() {
-        // Captured from `docker image inspect --format '{{json .Config.Env}}' alpine:3.20`, plus one.
         let out = "[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\",\"OPTS=a=b\"]\n";
         assert_eq!(
             parse_image_env(out).unwrap(),
@@ -647,8 +613,6 @@ mod tests {
         assert!(parse_image_user("garbage").is_err());
     }
 
-    /// Docker-gated: a removed volume reports `true`, a second removal hits the
-    /// real "no such volume" error and reports `false` instead of failing.
     #[test_utils::docker_test]
     fn remove_volume_reports_missing() -> Result<(), &'static str> {
         let name = format!(
@@ -688,7 +652,6 @@ mod tests {
             ["run", "--rm", "--pull=never", "--network=none", "--user", "0:0", "--entrypoint", "/bin/sh", "img", "-c", "cat /etc/passwd"]
         );
         assert_eq!(passwd_outcome(Some(0), "root:x:0:0::/root:/bin/sh\n", "").unwrap().as_deref(), Some("root:x:0:0::/root:/bin/sh\n"));
-        // No `sh` (the runtime's 127/126) or no `cat` (sh's 127): nothing to read.
         assert_eq!(passwd_outcome(Some(127), "", "exec: \"/bin/sh\": stat /bin/sh: no such file").unwrap(), None);
         assert_eq!(passwd_outcome(Some(126), "", "").unwrap(), None);
         let err = passwd_outcome(Some(125), "", "Error: No such image: img\nmore").unwrap_err();
@@ -696,8 +659,6 @@ mod tests {
         assert!(passwd_outcome(None, "", "").is_err());
     }
 
-    /// Docker-gated: alpine's passwd through a throwaway container, and an id
-    /// to key it by. Runs under rootless docker too (no bind involved).
     #[test_utils::docker_test]
     fn image_passwd_and_id_from_alpine() -> Result<(), &'static str> {
         let image = "alpine:3.20";
@@ -705,7 +666,6 @@ mod tests {
         let passwd = crate::runtime::backend().image_passwd(image).unwrap().expect("alpine has sh");
         assert_eq!(identity::account(&passwd, "root").map(|a| (a.uid, a.home)), Some((0, "/root".into())));
         let id = crate::runtime::backend().image_id(image).unwrap().expect("an id");
-        // docker says `sha256:<hex>`, podman the bare hex.
         let hex = id.strip_prefix("sha256:").unwrap_or(&id);
         assert!(hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
         assert!(crate::runtime::backend().image_id("devsandbox-no-such-image:never").is_err());
@@ -730,8 +690,6 @@ mod tests {
         assert!(parse_image_labels("").is_err());
     }
 
-    /// Runtime-gated: the canary agrees with the fast path (CI: rootful
-    /// docker, rootless podman). Unverified on a dev Mac (no docker there).
     #[cfg(unix)]
     #[test_utils::docker_test]
     fn canary_agrees_with_the_fast_path() -> Result<(), &'static str> {
@@ -763,9 +721,6 @@ mod tests {
         assert!(Dockerlike::DOCKER.network_run_args(&[]).is_empty());
     }
 
-    /// gc's sweep and `ensure_network`'s overlap check against the runtime:
-    /// names (not docker's `-q` IDs), a stopped container counts as attached,
-    /// and the subnet the runtime gave reads back.
     #[test_utils::docker_test]
     fn network_names_subnets_and_use() -> Result<(), &'static str> {
         let rt = crate::runtime::backend();

@@ -1,8 +1,7 @@
 //! The ssh transport to a machine (docs/architecture/daemon/machines.md,
-//! *ssh*): the add-time argvs (`machine add`'s probe and install script,
-//! before a link exists), the dial that spawns one,
-//! and the quoting every remote command goes through (the link's own ssh
-//! too: `fleet::transport` over [`target_argv`]).
+//! *ssh*): the add-time argvs, before a link exists, and the quoting every
+//! remote command goes through (the link's own ssh too: `fleet::transport`
+//! over [`target_argv`]).
 //!
 //! Plain ssh: no ControlMaster of our own, the user's `~/.ssh/config`
 //! decides. The remote command goes through the login shell
@@ -14,6 +13,8 @@
 //! `client::hello` work on a machine connection as they do on the local
 //! daemon's, read timeouts included, and tests dial a test daemon's socket
 //! behind a pump that adds the probe's sentinel (`test_support::relayed`).
+//! The pumps are a plain read/write loop: `io::copy`'s Linux fast path
+//! (splice) stalled there, the hello never reaching the child.
 //!
 //! [`skip_lines`] is how a reader finds our first line past what the login
 //! shell printed: the probe's and the link's sentinels.
@@ -31,23 +32,14 @@ use anyhow::{Context, Result, bail};
 use super::Entry;
 use crate::serve::endpoint::Stream;
 
-/// How much of ssh's stderr is kept: enough for its last lines
-/// (`Permission denied (publickey).`, `sh: 1: devsandbox: not found`).
 pub(super) const STDERR_TAIL: usize = 4096;
 
-/// A parsed `target`: what ssh takes as its destination, plus a port from
-/// an `ssh://` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    /// `user@host`, `host` or an ssh-config alias.
     pub host: String,
     pub port: Option<u16>,
 }
 
-/// `ssh://[user@]host[:port]` becomes `[user@]host` and `-p port`; anything
-/// else (`me@host`, an alias) passes through for ssh to interpret. Refused:
-/// empty, whitespace or control characters, and a leading `-`, which ssh
-/// would take as an option (`-oProxyCommand=…`).
 pub fn parse_target(target: &str) -> Result<Target> {
     if target.is_empty() {
         bail!("empty ssh target");
@@ -70,7 +62,6 @@ pub fn parse_target(target: &str) -> Result<Target> {
         Some(_) => bail!("ssh target `{target}`: empty user"),
         None => (None, rest),
     };
-    // `[::1]:22`: brackets only to set a v6 address apart from its port.
     let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
         let (host, after) = v6.split_once(']').with_context(|| format!("ssh target `{target}`: unclosed `[`"))?;
         match after {
@@ -103,19 +94,10 @@ pub fn parse_target(target: &str) -> Result<Target> {
     Ok(Target { host, port })
 }
 
-/// `word` as one POSIX shell word: single-quoted, each `'` as `'\''`.
 pub fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
-/// The string ssh hands the remote user's shell: `exec "$SHELL" -lc
-/// '<cmd>'`, `<cmd>` being `exec <command> <args…>`. Plain `$SHELL`, which
-/// sshd always sets, not `${SHELL:-…}`: fish and csh don't parse that, and
-/// the outer string is parsed by the user's shell, whatever it is. Two shells parse
-/// it: the remote's (sshd's `$shell -c`) the outer string, then the login
-/// shell `<cmd>`, so each arg is quoted for the inner one and `<cmd>` as a
-/// whole for the outer one. `command` is shell text as the user wrote it
-/// (`~/bin/devsandbox` must still expand), never quoted.
 pub fn remote_command(command: &str, args: &[impl AsRef<str>]) -> String {
     let mut cmd = format!("exec {command}");
     for arg in args {
@@ -125,26 +107,10 @@ pub fn remote_command(command: &str, args: &[impl AsRef<str>]) -> String {
     format!("exec \"$SHELL\" -lc {}", quote(&cmd))
 }
 
-/// The argv of `machine add`'s probe of `entry` (`machines.probe`, `.add`,
-/// before it has a link): `ssh -T -o BatchMode=yes [-p N] -- <host>
-/// <devsandbox api --stdio --client <client> --sentinel>`, a local client
-/// of the daemon there under the user's own login. `BatchMode`: whoever
-/// runs it (the daemon) has no TTY, so ssh fails rather than prompting.
-/// `--sentinel`: the relay's first line, past whatever the login shell
-/// printed (`link::handshake` with `link::Over::Ssh`). No `-A`: a probe
-/// needs no agent.
 pub fn probe_argv(entry: &Entry, client: &str) -> Result<Vec<OsString>> {
     argv(entry, &["-T", "-o", "BatchMode=yes"], &["api", "--stdio", "--client", client, "--sentinel"])
 }
 
-/// The argv of a POSIX sh `script` run on `entry` by a person at the CLI
-/// (`install::check` / `install::install`, docs/architecture/daemon/machines.md,
-/// *Install*): `ssh -T [-p N] -- <host> <sh -c <script> sh <args…>>`, through
-/// the login shell like every remote command, so `PATH` is the user's.
-/// `-T`: stdin carries bytes (the binary being installed). No `BatchMode`:
-/// a person is there to answer ssh's prompts. No `-A`: a script needs no
-/// agent. `script` is one line: the login shell may be csh, which refuses a
-/// newline inside quotes.
 pub fn script_argv(entry: &Entry, script: &str, args: &[impl AsRef<str>]) -> Result<Vec<OsString>> {
     let mut remote_args = vec!["-c", script, "sh"];
     remote_args.extend(args.iter().map(AsRef::as_ref));
@@ -155,59 +121,39 @@ fn argv(entry: &Entry, opts: &[&str], remote_args: &[impl AsRef<str>]) -> Result
     argv_with(entry, opts, entry.command(), remote_args)
 }
 
-/// Every argv above comes through here, so an inbound machine (no ssh to
-/// it) is refused for all of them alike (`Entry::ssh_target`).
 fn argv_with(entry: &Entry, opts: &[&str], program: &str, remote_args: &[impl AsRef<str>]) -> Result<Vec<OsString>> {
     target_argv(entry.ssh_target()?, opts, program, remote_args)
 }
 
-/// `ssh <opts> [-p N] -- <host> <remote_command>` to a bare target: what
-/// [`argv_with`] builds for an entry, and `fleet::transport::Transport::ssh`'s
-/// dial of a bare target.
 pub(crate) fn target_argv(target: &str, opts: &[&str], program: &str, remote_args: &[impl AsRef<str>]) -> Result<Vec<OsString>> {
     let target = parse_target(target)?;
     let mut argv: Vec<OsString> = ["ssh"].iter().chain(opts).map(OsString::from).collect();
     if let Some(port) = target.port {
         argv.extend(["-p".into(), port.to_string().into()]);
     }
-    // `--`: the host can't be read as an option (parse_target refuses a
-    // leading `-` too).
     argv.extend(["--".into(), target.host.into(), remote_command(program, remote_args).into()]);
     Ok(argv)
 }
 
-/// Opens a connection to a machine: production connects its link's socket
-/// (`fleet::dialer::dial`) or, at add time, spawns ssh ([`probe_dial`]);
-/// tests connect to a test daemon's socket.
 pub type Dial = Arc<dyn Fn(&Entry) -> Result<Duplex> + Send + Sync>;
 
-/// Opens an `API` stream to a routed machine (no entry, no link of its
-/// own here) by name: production's is `fleet::dialer::routed`.
 pub type RouteDial = Arc<dyn Fn(&str) -> Result<Duplex> + Send + Sync>;
 
-/// The production add-time [`Dial`] to a target's daemon: [`spawn`] of
-/// [`probe_argv`], saying `client` to the remote relay (its `serve.log`).
 pub fn probe_dial(client: String) -> Dial {
     Arc::new(move |entry: &Entry| spawn(&probe_argv(entry, &client)?))
 }
 
-/// A connection to a peer daemon: a socket to read and write lines on, and
-/// the [`Peer`] behind it (an ssh child, or nothing).
 pub struct Duplex {
     pub stream: Stream,
     pub peer: Peer,
 }
 
 impl Duplex {
-    /// A plain socket to a daemon: a machine's fleet socket
-    /// (`fleet::dialer::dial`), a test daemon's.
     pub fn socket(stream: Stream) -> Self {
         Self { stream, peer: Peer::default() }
     }
 }
 
-/// What's behind a [`Duplex`]: the ssh child and its stderr tail. Dropping
-/// it kills and reaps the child.
 #[derive(Default)]
 pub struct Peer {
     child: Option<Child>,
@@ -215,7 +161,6 @@ pub struct Peer {
 }
 
 impl Peer {
-    /// Kill and reap the ssh child, if any. Idempotent.
     pub fn close(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -223,9 +168,6 @@ impl Peer {
         }
     }
 
-    /// The last of ssh's stderr, trimmed; `""` without a child. Waits up to
-    /// `wait` for stderr's EOF, so after a connection lost to ssh exiting
-    /// the reason (written just before) is in.
     pub fn stderr_tail(&self, wait: Duration) -> String {
         self.stderr.as_ref().map(|t| t.read(wait)).unwrap_or_default()
     }
@@ -237,7 +179,6 @@ impl Drop for Peer {
     }
 }
 
-/// A bounded ring of a stream's last bytes, filled by a thread.
 #[derive(Default)]
 pub struct Tail {
     state: Mutex<(VecDeque<u8>, bool)>,
@@ -245,8 +186,6 @@ pub struct Tail {
 }
 
 impl Tail {
-    /// Keep the tail of `stream` (a child's stderr), read to its end on a
-    /// thread named `name`. Fails only when the thread can't start.
     pub fn collect(mut stream: impl Read + Send + 'static, name: &str) -> std::io::Result<Arc<Tail>> {
         let tail = Arc::new(Tail::default());
         let filled = Arc::clone(&tail);
@@ -277,8 +216,6 @@ impl Tail {
         self.eof.notify_all();
     }
 
-    /// The tail so far, trimmed, after waiting up to `wait` for the stream's
-    /// EOF.
     pub fn read(&self, wait: Duration) -> String {
         let deadline = Instant::now() + wait;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -293,10 +230,6 @@ impl Tail {
     }
 }
 
-/// Spawn `argv` (an ssh) as a [`Duplex`]: stdin and stdout pumped to a
-/// socket pair, stderr kept in a [`Tail`]. The child's stdout EOF reaches
-/// the socket as EOF; the socket's EOF (the [`Duplex`] dropped or shut)
-/// closes the child's stdin.
 pub fn spawn(argv: &[OsString]) -> Result<Duplex> {
     let (program, args) = argv.split_first().context("empty ssh argv")?;
     let mut cmd = Command::new(program);
@@ -311,7 +244,6 @@ pub fn spawn(argv: &[OsString]) -> Result<Duplex> {
     let mut peer = peer_of(child);
     let (ours, theirs) = Stream::pair().context("cannot make a socket pair")?;
     let up = theirs.try_clone().context("cannot clone the socket pair")?;
-    // A failed spawn drops `peer`: the child is killed.
     peer.stderr = Some(Tail::collect(stderr, "machine-ssh-stderr").context("cannot start the ssh pumps")?);
     let threads = [
         std::thread::Builder::new().name("machine-ssh-down".into()).spawn(move || {
@@ -320,19 +252,14 @@ pub fn spawn(argv: &[OsString]) -> Result<Duplex> {
         }),
         std::thread::Builder::new().name("machine-ssh-up".into()).spawn(move || {
             pipe(&mut &up, &mut stdin);
-            // `stdin` drops here: ssh sees EOF, the remote relay a hang-up.
         }),
     ];
     for t in threads {
-        // A failed spawn drops `peer`: the child is killed.
         t.context("cannot start the ssh pumps")?;
     }
     Ok(Duplex { stream: ours, peer })
 }
 
-/// `from` → `to` until either ends, chunk by chunk as they come (a plain
-/// loop: `io::copy`'s Linux fast path (splice) stalled here, the hello
-/// never reaching the child).
 fn pipe(from: &mut impl Read, to: &mut impl std::io::Write) {
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -348,27 +275,16 @@ fn pipe(from: &mut impl Read, to: &mut impl std::io::Write) {
     }
 }
 
-/// How much of the first skipped line [`skip_lines`] keeps, in chars.
 const NOISE_CHARS: usize = 200;
 
-/// Why [`skip_lines`] found no line.
 #[derive(Debug)]
 pub enum SkipError<E> {
     Eof,
-    /// The bound was reached first.
     TooLong,
     Io(std::io::Error),
-    /// The matcher refused a line.
     Refused(E),
 }
 
-/// Read `r` up to the first line `matcher` takes (`Ok(Some)`), skipping the
-/// ones it doesn't (`Ok(None)`): what a login shell or a motd printed before
-/// our own first line. One byte at a time, so nothing past that line's
-/// newline is consumed; at most `limit` bytes, skipped lines included. The
-/// matcher gets a line without its `\n`. `noise` gets the first non-blank
-/// skipped line (or, when nothing was skipped, the partial line the stream
-/// or the bound cut off), lossy and cut at [`NOISE_CHARS`], for diagnostics.
 pub fn skip_lines<T, E>(
     r: &mut impl Read,
     limit: usize,
@@ -419,17 +335,10 @@ pub fn skip_lines<T, E>(
 pub(crate) mod test_support {
     use super::*;
 
-    /// `stream` as a dial through a stand-in for ssh whose stderr is
-    /// `stderr` (what [`Peer::stderr_tail`] reads): a far end run
-    /// in-process writes there what the real one's stderr would carry.
     pub fn with_stderr(stream: Stream, stderr: impl Read + Send + 'static) -> Result<Duplex> {
         Ok(Duplex { stream, peer: Peer { child: None, stderr: Some(Tail::collect(stderr, "test-ssh-stderr")?) } })
     }
 
-    /// A test daemon's socket as the add-time probe sees it through ssh and
-    /// `api --stdio --sentinel`: the relay's first line
-    /// (`relay::write_sentinel`), then the daemon's bytes, both ways pumped
-    /// over a socket pair. Either end closing reaches the other as EOF.
     pub fn relayed(daemon: Stream) -> Result<Duplex> {
         let (ours, theirs) = Stream::pair()?;
         crate::serve::relay::write_sentinel(&mut &theirs)?;
@@ -481,7 +390,6 @@ mod tests {
         assert_eq!(parse_target("ssh://host/").unwrap(), t("host", None));
         assert_eq!(parse_target("ssh://me@[::1]:22").unwrap(), t("me@::1", Some(22)));
         assert_eq!(parse_target("ssh://[fe80::1]").unwrap(), t("fe80::1", None));
-        // ssh's own `user@host:port` isn't a port there; left for ssh as is.
         assert_eq!(parse_target("me@host:22").unwrap(), t("me@host:22", None));
         for bad in ["", " ", "me@ho st", "host\n", "-oProxyCommand=x", "ssh://", "ssh://-o@x", "ssh://host:0", "ssh://host:x",
             "ssh://host:99999", "ssh://@host", "ssh://host/path", "ssh://[::1", "ssh://[::1]x", "ssh://me@:22"]
@@ -501,6 +409,51 @@ mod tests {
     }
 
     #[test]
+    fn the_command_stays_shell_text_so_a_tilde_still_expands() {
+        assert_eq!(remote_command("~/bin/devsandbox", &[] as &[&str]), r#"exec "$SHELL" -lc 'exec ~/bin/devsandbox'"#);
+    }
+
+    #[test]
+    fn skip_lines_consumes_nothing_past_the_matched_line() {
+        let mut r: &[u8] = b"motd\n\nOK\nrest";
+        let mut noise = None;
+        let found = skip_lines(&mut r, 64, &mut noise, |l| Ok::<_, ()>((l == b"OK").then_some(l.len()))).unwrap();
+        assert_eq!(found, 2, "the matcher gets the line without its newline");
+        assert_eq!(r, b"rest");
+        assert_eq!(noise.as_deref(), Some("motd"));
+    }
+
+    #[test]
+    fn skip_lines_noise_is_the_first_non_blank_skipped_line_cut_at_noise_chars() {
+        let long = format!("  \n{}\nsecond\n", "x".repeat(NOISE_CHARS + 50));
+        let mut noise = None;
+        let err = skip_lines(&mut long.as_bytes(), 4096, &mut noise, |_| Ok::<Option<()>, ()>(None)).unwrap_err();
+        assert!(matches!(err, SkipError::Eof), "{err:?}");
+        assert_eq!(noise, Some("x".repeat(NOISE_CHARS)));
+    }
+
+    #[test]
+    fn skip_lines_with_nothing_skipped_keeps_the_cut_off_line_as_noise() {
+        let mut noise = None;
+        let err = skip_lines(&mut &b"partial"[..], 64, &mut noise, |_| Ok::<Option<()>, ()>(None)).unwrap_err();
+        assert!(matches!(err, SkipError::Eof), "{err:?}");
+        assert_eq!(noise.as_deref(), Some("partial"));
+
+        let mut noise = None;
+        let err = skip_lines(&mut &b"abcdefgh"[..], 4, &mut noise, |_| Ok::<Option<()>, ()>(None)).unwrap_err();
+        assert!(matches!(err, SkipError::TooLong), "{err:?}");
+        assert_eq!(noise.as_deref(), Some("abcd"));
+    }
+
+    #[test]
+    fn skip_lines_bound_counts_the_skipped_lines() {
+        let mut noise = None;
+        let err = skip_lines(&mut &b"aaaa\nbbbb\nOK\n"[..], 8, &mut noise, |l| Ok::<_, ()>((l == b"OK").then_some(()))).unwrap_err();
+        assert!(matches!(err, SkipError::TooLong), "{err:?}");
+        assert_eq!(noise.as_deref(), Some("aaaa"));
+    }
+
+    #[test]
     fn add_time_argvs() {
         let probe = probe_argv(&entry("ssh://me@box:2200", None), "machine:laptop").unwrap();
         let remote = remote_command("devsandbox", &["api", "--stdio", "--client", "machine:laptop", "--sentinel"]);
@@ -510,15 +463,12 @@ mod tests {
         let remote = remote_command("sh", &["-c", "echo \"$1\"", "sh", "it's"]);
         assert_eq!(strs(&script), ["ssh", "-T", "-p", "2200", "--", "box", remote.as_str()]);
         assert!(!strs(&script).contains(&"BatchMode=yes"), "a person is there");
-        // No ssh agent forwarding anywhere: nothing at add time needs one.
         for argv in [&probe, &script] {
             assert!(!strs(argv).contains(&"-A"), "{argv:?}");
         }
         assert!(probe_argv(&entry("-oProxyCommand=x", None), "c").is_err());
     }
 
-    /// A script that prints each arg as `[arg]`, at a path with a space and
-    /// a `'` in it.
     fn echo_args(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("dsv-ssh-{tag}-{}", std::process::id())).join("it's here");
         std::fs::create_dir_all(&dir).unwrap();
@@ -529,14 +479,11 @@ mod tests {
         script
     }
 
-    /// The remote string through two real shells, as sshd would run it: the
-    /// outer `sh -c`, then the login shell's `-lc`.
     #[test]
     fn remote_commands_survive_both_shells() {
         let script = echo_args("quote");
         let home = script.parent().unwrap();
         let args = ["plain", "two words", "it's", r#"say "hi""#, "$HOME", "`id`", "a\\b", "", "-l", "*"];
-        // The command is shell text: quote a path that needs it.
         let remote = remote_command(&quote(script.to_str().unwrap()), &args);
         let out = Command::new("/bin/sh")
             .arg("-c")
@@ -554,8 +501,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(home.parent().unwrap());
     }
 
-    /// A script's remote string through both shells: the script text and
-    /// its positional args arrive intact.
     #[test]
     fn scripts_survive_both_shells() {
         let home = std::env::temp_dir().join(format!("dsv-ssh-script-{}", std::process::id()));
@@ -595,7 +540,6 @@ mod tests {
         line.clear();
         reader.read_line(&mut line).unwrap();
         assert_eq!(line, "two\n");
-        // Our EOF is the child's: `cat` exits, stdout's EOF comes back.
         duplex.stream.shutdown(Shutdown::Write).unwrap();
         line.clear();
         assert_eq!(reader.read_line(&mut line).unwrap(), 0);
@@ -613,7 +557,6 @@ mod tests {
                 .collect();
         let mut duplex = spawn(&argv).unwrap();
         let started = Instant::now();
-        // Still running: the wait runs out; what's there by then is kept.
         let deadline = Instant::now() + Duration::from_secs(5);
         while !duplex.peer.stderr_tail(Duration::ZERO).ends_with("line-599") && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));

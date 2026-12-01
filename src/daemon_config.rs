@@ -1,9 +1,16 @@
 //! The per-user global config, `<data>/devsandbox/daemon.config.toml`: settings
 //! that belong to the user rather than to one `-C` config root (the daemon is
 //! per user). Read by `devsandbox serve`; top-level so other per-user code can
-//! read it too.
-// Only `serve` (unix-only) reads it so far.
-#![cfg_attr(not(unix), allow(dead_code))]
+//! read it too. Unknown keys are ignored so a file written for a newer binary
+//! still loads in an older one.
+//!
+//! It also names the per-user files no container may reach (member key,
+//! credentials, member CA, package store). They live here, not in `serve` or
+//! `broker`, because the run pipeline guards them on every platform
+//! (`key_guard`): a container that could write the credentials would approve
+//! its own claims, the CA cert would get its own CA installed in the others,
+//! the package store would poison every other instance's installs.
+#![cfg_attr(not(unix), allow(dead_code, reason = "only `serve` (unix-only) reads it so far"))]
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -11,8 +18,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-/// Unknown keys are ignored (no `deny_unknown_fields`) so a file written for a
-/// newer binary still loads in an older one.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct DaemonConfig {
@@ -23,15 +28,12 @@ pub struct DaemonConfig {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct ServeConfig {
-    /// No idle exit, as `serve --keep-alive`.
     pub keep_alive: bool,
 }
 
-/// The package cache's store (`broker::packages`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct PackagesConfig {
-    /// The store's cap in GiB; past it the least recently used tarballs go.
     pub max_gib: u64,
 }
 
@@ -42,26 +44,20 @@ impl Default for PackagesConfig {
 }
 
 impl PackagesConfig {
-    // Nothing opens the store outside tests yet.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "nothing opens the store outside tests yet"))]
     pub fn max_bytes(&self) -> u64 {
         self.max_gib.saturating_mul(1 << 30)
     }
 }
 
-/// [`path_from`] over the process env.
 pub fn path() -> Result<PathBuf> {
     path_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
 }
 
-/// `<data>/devsandbox/daemon.config.toml`, next to `state.toml`.
 fn path_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Result<PathBuf> {
     Ok(data_dir_from(xdg_data_home, home)?.join("daemon.config.toml"))
 }
 
-/// `<data>/devsandbox`, the dir of `state.toml`: `State::path`'s base-dir logic
-/// over the given `$XDG_DATA_HOME` / `$HOME`. Shared by the daemon's other
-/// per-user files (`serve::forward_store`).
 pub fn data_dir_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Result<PathBuf> {
     let base = xdg_data_home
         .map(PathBuf::from)
@@ -70,49 +66,28 @@ pub fn data_dir_from(xdg_data_home: Option<OsString>, home: Option<OsString>) ->
     Ok(base.join("devsandbox"))
 }
 
-/// `member.key` in the data dir `data` (`<data>/devsandbox`, next to
-/// `member.toml`): this member's private key (fleet identity,
-/// `serve::fleet::identity::FileKeyStore`). Here, not in `serve`, because
-/// the run pipeline guards it on every platform (`key_guard`).
 pub fn member_key(data: &Path) -> PathBuf {
     data.join(MEMBER_KEY)
 }
 
 pub const MEMBER_KEY: &str = "member.key";
 
-/// The sibling of the key file `key` named with `suffix` appended
-/// (`member.key.next`, `member.key.lock`).
 pub fn member_key_sibling(key: &Path, suffix: &str) -> PathBuf {
     let mut name = key.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
     key.with_file_name(name)
 }
 
-/// Every file of the member key at `key`: the key, a pending rotation's
-/// next key (`.next`) and the lock both are made under (`.lock`).
 pub fn member_key_files(key: &Path) -> [PathBuf; 3] {
     [key.to_path_buf(), member_key_sibling(key, ".next"), member_key_sibling(key, ".lock")]
 }
 
-/// The home's credentials (`credentials::home`): grants and approved
-/// claims. No secret in it, but a container that could write it would
-/// approve its own claims.
 pub const CREDENTIALS: &str = "credentials.toml";
-/// The file store's secrets (`credentials::store`), 0600.
 pub const CREDENTIAL_STORE: &str = "credentials-store.toml";
-/// Reserved for the broker's remembered answers (credential-broker,
-/// *Permission requests*), guarded before anything writes it.
 pub const ACCESS: &str = "access.json";
-/// The member CA's key (`credentials::ca`), 0600.
 pub const MEMBER_CA_KEY: &str = "member-ca.key";
-/// The member CA's cert and the hosts it covers (`credentials::ca`),
-/// written under `member-ca.lock` like the key. Public, but a container
-/// that could write it would get its own CA installed in the others.
 pub const MEMBER_CA_CERT: &str = "member-ca.toml";
 
-/// Every credential-broker file in the data dir `data` no container may
-/// reach, with the locks they're written under (`serve::locked_file`'s
-/// `<stem>.lock`).
 pub fn credential_files(data: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for name in [CREDENTIALS, CREDENTIAL_STORE, ACCESS, MEMBER_CA_KEY, MEMBER_CA_CERT] {
@@ -126,15 +101,10 @@ pub fn credential_files(data: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// [`package_store_from`] over the process env.
 pub fn package_store() -> Result<PathBuf> {
     package_store_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
 }
 
-/// `<cache>/devsandbox/packages` (`$XDG_CACHE_HOME`, else `~/.cache`): the
-/// package cache's store, one per machine. Here, not in `broker`, because
-/// the run pipeline guards it on every platform (`key_guard`): a container
-/// that could write it would poison every other instance's installs.
 pub fn package_store_from(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Result<PathBuf> {
     let base = xdg_cache_home
         .map(PathBuf::from)
@@ -143,7 +113,6 @@ pub fn package_store_from(xdg_cache_home: Option<OsString>, home: Option<OsStrin
     Ok(base.join("devsandbox/packages"))
 }
 
-/// The global config; a missing file is the defaults.
 pub fn load() -> Result<DaemonConfig> {
     load_from(&path()?)
 }
@@ -165,7 +134,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn member_key_files_sit_in_the_data_dir() {
+    fn member_key_files_are_the_key_its_pending_rotation_and_their_lock() {
         let key = member_key(Path::new("/d/devsandbox"));
         assert_eq!(key, PathBuf::from("/d/devsandbox/member.key"));
         assert_eq!(

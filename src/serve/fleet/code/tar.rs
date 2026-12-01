@@ -9,9 +9,12 @@
 //! [`read`] refuses anything else: another type (hard links, devices,
 //! global pax headers), a pax key other than those two, a base-256 number,
 //! a bad checksum, an absolute path, a `.` / `..` / empty component, and a
-//! symlink whose target isn't [`check_link`]'s shape. [`extract`] then
-//! never writes through a symlink (every parent must be a real directory
-//! it made) and never over an existing member.
+//! symlink whose target isn't [`check_link`]'s shape: relative, its `..`
+//! components all first and no more than the link has parents. The kernel
+//! resolves `..` from the link's real directory and every link is checked
+//! so, which is why following links never leaves the tree. [`extract`]
+//! then never writes through a symlink (every parent must be a real
+//! directory it made) and never over an existing member.
 
 use std::fs::File;
 use std::io::Write;
@@ -22,11 +25,8 @@ use anyhow::{Context, Result, bail};
 
 const BLOCK: usize = 512;
 
-/// At most this many members in a tar [`read`] takes.
 pub const MEMBERS_MAX: usize = 200_000;
 
-/// One member: its path (relative, `/`-separated, no trailing `/`) and what
-/// it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member<'a> {
     pub path: String,
@@ -40,7 +40,6 @@ pub enum Kind<'a> {
     Link(String),
 }
 
-/// A tar being written, in memory.
 #[derive(Default)]
 pub struct Writer {
     out: Vec<u8>,
@@ -68,7 +67,6 @@ impl Writer {
         Ok(())
     }
 
-    /// The tar's bytes: two zero blocks end it.
     pub fn finish(mut self) -> Vec<u8> {
         self.out.extend_from_slice(&[0; 2 * BLOCK]);
         self.out
@@ -102,7 +100,6 @@ impl Writer {
     }
 }
 
-/// `<len> key=value\n`, `len` counting itself.
 fn pax_record(key: &str, value: &str) -> String {
     let rest = key.len() + value.len() + 3;
     let mut len = rest + 1;
@@ -112,8 +109,6 @@ fn pax_record(key: &str, value: &str) -> String {
     format!("{len} {key}={value}\n")
 }
 
-/// One ustar header block (long names cut: the pax record before it says
-/// the real one).
 fn raw_header(name: &str, typeflag: u8, mode: u32, size: u64, link: &str) -> [u8; BLOCK] {
     let mut h = [0u8; BLOCK];
     let put = |h: &mut [u8; BLOCK], at: usize, len: usize, bytes: &[u8]| {
@@ -136,8 +131,6 @@ fn raw_header(name: &str, typeflag: u8, mode: u32, size: u64, link: &str) -> [u8
     h
 }
 
-/// A member path: relative, `/`-separated, every component plain (not
-/// empty, `.` or `..`), no NUL.
 pub fn check_path(path: &str) -> Result<()> {
     let plain = |c: &str| !c.is_empty() && c != "." && c != ".." && !c.contains('\0');
     if path.is_empty() || path.starts_with('/') || !path.split('/').all(plain) {
@@ -146,11 +139,6 @@ pub fn check_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// A symlink at `path` may point at `target` when `target` is relative, its
-/// `..` components all come first, no more of them than `path` has parents
-/// (so it never leaves the tree), and the rest are plain. Then, as the
-/// kernel resolves `..` from the link's real directory and every link is
-/// checked so, following links never leaves the tree either.
 pub fn check_link(path: &str, target: &str) -> Result<()> {
     let refuse = || anyhow::anyhow!("symlink {path} points outside the config root ({target})");
     if target.is_empty() || target.starts_with('/') || target.contains('\0') {
@@ -172,8 +160,6 @@ pub fn check_link(path: &str, target: &str) -> Result<()> {
     Ok(())
 }
 
-/// The members of `tar` (as [`Writer`] writes it), each checked (see the
-/// module docs).
 pub fn read(tar: &[u8]) -> Result<Vec<Member<'_>>> {
     let mut members = Vec::new();
     let mut at = 0;
@@ -236,13 +222,11 @@ pub fn read(tar: &[u8]) -> Result<Vec<Member<'_>>> {
     }
 }
 
-/// A NUL-terminated (or full) text field.
 fn field(bytes: &[u8]) -> Result<&str> {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     std::str::from_utf8(&bytes[..end]).context("a tar name isn't UTF-8")
 }
 
-/// An octal number field (NULs and spaces around it); base-256 refused.
 fn octal(bytes: &[u8]) -> Result<u64> {
     if bytes.first().is_some_and(|b| b & 0x80 != 0) {
         bail!("base-256 numbers aren't taken");
@@ -269,10 +253,6 @@ fn pax_records(data: &[u8]) -> Result<Vec<(&str, &str)>> {
     Ok(out)
 }
 
-/// Write `tar`'s members into `into`, a directory this creates (it must not
-/// exist yet). Parents are made as real directories (0755); a parent that
-/// is anything else (a symlink a member made) or a member that exists
-/// already is refused. Files are 0644 or 0755 by their exec bit.
 pub fn extract(tar: &[u8], into: &Path) -> Result<()> {
     let members = read(tar)?;
     std::fs::create_dir(into).with_context(|| format!("cannot create {}", into.display()))?;
@@ -303,8 +283,6 @@ pub fn extract(tar: &[u8], into: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `dir` is a real directory: made if missing, refused if it's anything
-/// else.
 fn real_dir(dir: &Path, member: &str) -> Result<()> {
     match dir.symlink_metadata() {
         Ok(meta) if meta.is_dir() => Ok(()),
@@ -347,12 +325,11 @@ mod tests {
         assert_eq!(got[2].kind, Kind::File { exec: true, data: b"#!/bin/sh\n" });
         assert_eq!(got[4].kind, Kind::Link("run.sh".into()));
         assert_eq!(got[5].kind, Kind::Link(target));
-        // GNU tar reads it too (where installed): the format is plain ustar + pax.
         let dir = scratch("gnu");
         std::fs::write(dir.join("t.tar"), &tar).unwrap();
         if let Ok(out) = std::process::Command::new("tar").arg("-tf").arg(dir.join("t.tar")).output() {
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            assert!(String::from_utf8_lossy(&out.stdout).contains(&long));
+            assert!(String::from_utf8_lossy(&out.stdout).contains(&long), "GNU tar reads the plain ustar + pax format too");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -360,8 +337,7 @@ mod tests {
     #[test]
     fn pax_record_lengths_count_themselves() {
         assert_eq!(pax_record("path", "a"), "9 path=a\n");
-        // The length's own digits roll over to two.
-        assert_eq!(pax_record("path", "ab"), "11 path=ab\n");
+        assert_eq!(pax_record("path", "ab"), "11 path=ab\n", "the length's own digits roll over to two");
         let r = pax_record("path", &"x".repeat(91));
         assert_eq!(r.len(), r.split(' ').next().unwrap().parse::<usize>().unwrap());
     }
@@ -383,8 +359,7 @@ mod tests {
         assert!(w.file("../x", false, b"").is_err());
     }
 
-    /// A tar written by hand, members [`Writer`] won't write.
-    fn hand(name: &str, typeflag: u8, link: &str) -> Vec<u8> {
+    fn hand_written(name: &str, typeflag: u8, link: &str) -> Vec<u8> {
         let mut t = raw_header(name, typeflag, 0o644, 0, link).to_vec();
         t.extend_from_slice(&[0; 2 * BLOCK]);
         t
@@ -393,26 +368,35 @@ mod tests {
     #[test]
     fn read_refuses_what_writer_never_writes() {
         let err = |t: &[u8]| format!("{:#}", read(t).unwrap_err());
-        assert!(err(&hand("/etc/passwd", b'0', "")).contains("unsafe path"));
-        assert!(err(&hand("a/../../x", b'0', "")).contains("unsafe path"));
-        assert!(err(&hand("..", b'5', "")).contains("unsafe path"));
-        assert!(err(&hand("l", b'2', "/etc")).contains("points outside"));
-        assert!(err(&hand("a/l", b'2', "../../x")).contains("points outside"));
-        assert!(err(&hand("h", b'1', "x")).contains("type `1`"));
-        assert!(err(&hand("d", b'3', "")).contains("type `3`"));
-        assert!(err(&hand("g", b'g', "")).contains("type `g`"));
-        let mut bad_sum = hand("x", b'0', "");
+        assert!(err(&hand_written("/etc/passwd", b'0', "")).contains("unsafe path"));
+        assert!(err(&hand_written("a/../../x", b'0', "")).contains("unsafe path"));
+        assert!(err(&hand_written("..", b'5', "")).contains("unsafe path"));
+        assert!(err(&hand_written("l", b'2', "/etc")).contains("points outside"));
+        assert!(err(&hand_written("a/l", b'2', "../../x")).contains("points outside"));
+        assert!(err(&hand_written("h", b'1', "x")).contains("type `1`"));
+        assert!(err(&hand_written("d", b'3', "")).contains("type `3`"));
+        assert!(err(&hand_written("g", b'g', "")).contains("type `g`"));
+        let mut bad_sum = hand_written("x", b'0', "");
         bad_sum[0] = b'y';
         assert!(err(&bad_sum).contains("checksum"));
         assert!(err(&[0; 10]).contains("ends without"));
-        // A pax `size` (or any key but the two) is refused.
         let mut t = Vec::new();
         let rec = pax_record("size", "1");
         t.extend_from_slice(&raw_header("p", b'x', 0o644, rec.len() as u64, ""));
         t.extend_from_slice(rec.as_bytes());
         t.resize(2 * BLOCK, 0);
-        t.extend_from_slice(&hand("f", b'0', ""));
-        assert!(err(&t).contains("pax key `size`"));
+        t.extend_from_slice(&hand_written("f", b'0', ""));
+        assert!(err(&t).contains("pax key `size`"), "any pax key but path and linkpath is refused");
+    }
+
+    #[test]
+    fn read_refuses_more_than_members_max_members() {
+        let one = raw_header("d/", b'5', 0o755, 0, "");
+        let mut t: Vec<u8> = one.iter().copied().cycle().take((MEMBERS_MAX + 1) * BLOCK).collect();
+        t.extend_from_slice(&[0; 2 * BLOCK]);
+        assert!(format!("{:#}", read(&t).unwrap_err()).contains("more than"));
+        t.drain(..BLOCK);
+        assert_eq!(read(&t).unwrap().len(), MEMBERS_MAX);
     }
 
     #[test]
@@ -431,14 +415,13 @@ mod tests {
         assert_eq!(std::fs::read_link(out.join("l")).unwrap(), Path::new("x"));
         assert!(extract(&Writer::default().finish(), &dir.join("out")).is_err(), "into an existing dir");
 
-        // A link then a member through it: refused, nothing written past it.
         let mut w = Writer::default();
         w.dir("d").unwrap();
         w.link("l", "d").unwrap();
         w.file("l/f", false, b"x").unwrap();
         let err = format!("{:#}", extract(&w.finish(), &dir.join("through")).unwrap_err());
-        assert!(err.contains("isn't a directory"), "{err}");
-        assert!(!dir.join("through/d/f").exists());
+        assert!(err.contains("isn't a directory"), "a member through a link is refused: {err}");
+        assert!(!dir.join("through/d/f").exists(), "nothing written past the link");
         let mut w = Writer::default();
         w.file("f", false, b"1").unwrap();
         w.file("f", false, b"2").unwrap();

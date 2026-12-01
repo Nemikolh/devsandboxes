@@ -5,7 +5,10 @@
 //! URL is queued in the outbox as a `kind open` record and the host opens it
 //! (docs/architecture/helper/in-container.md, *Opener*;
 //! docs/architecture/helper/bridges.md, *Opening URLs*). Only syntax and
-//! length are checked here: the host decides which schemes it opens.
+//! length are checked here (a scheme as RFC 3986 spells it): the host decides
+//! which schemes it opens. Exit codes are `xdg-open`'s: 1 a bad command line,
+//! 3 a required tool missing (here: nothing can open a file), 4 the action
+//! failing.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -16,22 +19,17 @@ use crate::outbox;
 
 pub const NAMES: [&str; 4] = ["xdg-open", "sensible-browser", "x-www-browser", "www-browser"];
 
-/// `xdg-open`'s exit codes: a bad command line, and "a required tool could
-/// not be found" (here: nothing can open a file), and the action failing.
 const EXIT_USAGE: i32 = 1;
 const EXIT_UNSUPPORTED: i32 = 3;
 const EXIT_FAILED: i32 = 4;
 
 const NOT_A_URL: &str = "devsbd: opening files isn't supported; open URLs only";
 
-/// The opener name `argv0`'s basename is, if any.
 pub fn invoked_as(argv0: &OsStr) -> Option<&'static str> {
     let base = Path::new(argv0).file_name()?;
     NAMES.into_iter().find(|n| OsStr::new(n) == base)
 }
 
-/// Queue the one URL in `args` and poke the daemon; the exit code. `invoked`
-/// is what the usage line calls the command (`xdg-open`, `devsbd open`).
 pub fn run(invoked: &str, args: Vec<OsString>) -> i32 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let message = match message(&args, now.as_secs()) {
@@ -53,15 +51,12 @@ pub fn run(invoked: &str, args: Vec<OsString>) -> i32 {
     0
 }
 
-/// Why the arguments can't be queued.
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
     Usage(String),
     NotAUrl,
 }
 
-/// The record for `args`: exactly one argument, a URL with a scheme that
-/// fits a record.
 fn message(args: &[OsString], at: u64) -> Result<Message, Refusal> {
     let [arg] = args else {
         return Err(Refusal::Usage(format!("expected exactly one URL, got {} arguments", args.len())));
@@ -74,8 +69,6 @@ fn message(args: &[OsString], at: u64) -> Result<Message, Refusal> {
     Ok(message)
 }
 
-/// RFC 3986's `scheme ":"`: a letter, then letters, digits, `+`, `-` or
-/// `.`, then a colon, with something after it.
 fn has_scheme(s: &str) -> bool {
     let Some((scheme, rest)) = s.split_once(':') else { return false };
     let mut chars = scheme.chars();

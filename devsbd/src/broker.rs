@@ -4,6 +4,16 @@
 //! stream to the newest bridge whose host serves one, its `ProxyHeader`
 //! first; the broker itself runs in the host's `serve`. The proxy ports
 //! are `proxy.rs`.
+//!
+//! A phantom file is written by `devsbd phantom-write` run as the file's
+//! owner from `/proc/self/exe` (the running binary even if an install replaced
+//! the file), so a link in the user's home can't steer a root write; a
+//! non-root daemon writes only its own user's files. A file not already
+//! holding the phantom, and any link, dir or other non-file, is left alone.
+//! Every failure skips only its own entry: the daemon's other sockets matter
+//! more. Each client gets a thread, as routing may hold it. A client no host can take gets a 503 (valid for a request and a
+//! `CONNECT` alike) and is drained briefly before the close: unread bytes
+//! would make the kernel reset the connection and discard the answer.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -20,28 +30,18 @@ use crate::mux::Mux;
 use crate::proto::{channel, ProxyHeader};
 use crate::proxy::{self, ProxyPort, Upstreams};
 
-/// The hidden verb [`write_phantom`] runs as a phantom file's owner.
 pub const WRITE_VERB: &str = "phantom-write";
 
-/// [`write_main`]'s exit code for a file it left alone.
 const SKIPPED_EXIT: i32 = 3;
 
-/// Bound on a phantom file's content (a tool's config file).
 const MAX_CONTENT: u64 = 1 << 20;
 
-/// How long a refused client gets to read the 503 before the close.
 const REFUSE_LINGER: Duration = Duration::from_millis(500);
 
-/// The bridge for one new connection, held as the agent's are; `None`:
-/// no host serves `HTTP_PROXY`.
 pub type Route = Arc<dyn Fn() -> Option<Arc<Mux>> + Send + Sync>;
 
 const NO_HOST_BODY: &str = "no devsandbox host connected\n";
 
-/// Read the broker file at `path` (absent: nothing to do), write its phantom
-/// files, then bind its listeners and proxy ports and serve each on its own thread. Every
-/// failure is logged and skips only its own entry: the daemon's other
-/// sockets matter more.
 pub fn start(path: &Path, route: Route, ids: Arc<AtomicU32>) {
     let spec = match fs::read_to_string(path).map(|t| brokerfile::parse(&t)) {
         Ok(Ok(spec)) => spec,
@@ -90,7 +90,6 @@ pub fn start(path: &Path, route: Route, ids: Arc<AtomicU32>) {
     }
 }
 
-/// Accept on `listener` forever, a thread per client: routing may hold it.
 pub(crate) fn serve(listener: TcpListener, header: &ProxyHeader, route: &Route, ids: &Arc<AtomicU32>) {
     let header = header.encode();
     for conn in listener.incoming() {
@@ -105,13 +104,10 @@ pub(crate) fn serve(listener: TcpListener, header: &ProxyHeader, route: &Route, 
     }
 }
 
-/// Answer a client no host can take with a 503 (a valid answer to a request
-/// and to a `CONNECT` alike), so the tool reports why instead of a reset.
 pub(crate) fn refuse(conn: TcpStream) {
     respond(conn, "503 Service Unavailable", NO_HOST_BODY);
 }
 
-/// Answer `status` with a plain-text `body`, then close.
 pub(crate) fn respond(mut conn: TcpStream, status: &str, body: &str) {
     let answer = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -121,24 +117,16 @@ pub(crate) fn respond(mut conn: TcpStream, status: &str, body: &str) {
         return;
     }
     let _ = conn.shutdown(Shutdown::Write);
-    // Unread request bytes at close would make the kernel reset the
-    // connection, which can discard the answer before the client reads it.
     let _ = conn.set_read_timeout(Some(REFUSE_LINGER));
     let _ = io::copy(&mut (&conn).take(64 * 1024), &mut io::sink());
 }
 
-/// Write `file` by running [`WRITE_VERB`] as its owner, so a path the
-/// container's user controls (a link in their home) can't steer a root
-/// write: the write can do only what the owner could. A daemon that isn't
-/// root (`devsbd boot` as the container command's user) writes only its own
-/// user's files.
 fn write_phantom(file: &PhantomFile) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let Some((account, groups)) = crate::rpc_runs::lookup(&file.owner) else {
         return Err(io::Error::other(format!("no user `{}` in this container", file.owner)));
     };
     let euid = fs::metadata("/proc/self")?.uid();
-    // The running binary itself, even if an install has replaced the file.
     let mut cmd = Command::new("/proc/self/exe");
     cmd.args([WRITE_VERB, &file.path, &file.phantom])
         .env_clear()
@@ -161,8 +149,6 @@ fn write_phantom(file: &PhantomFile) -> io::Result<()> {
     }
 }
 
-/// `devsbd phantom-write <path> <phantom>`, content on stdin, run as the
-/// file's owner by [`write_phantom`].
 pub fn write_main(args: &[String]) -> i32 {
     let [path, phantom] = args else {
         eprintln!("usage: devsbd {WRITE_VERB} <path> <phantom> < content");
@@ -187,9 +173,6 @@ pub fn write_main(args: &[String]) -> i32 {
     }
 }
 
-/// Whether a file holding `existing` (`None`: no file) may be replaced by
-/// a phantom file for `phantom`: only one already holding that phantom, so
-/// a file the user or the image put there is never overwritten.
 fn replaceable(existing: Option<&[u8]>, phantom: &[u8]) -> bool {
     match existing {
         None => true,
@@ -197,10 +180,6 @@ fn replaceable(existing: Option<&[u8]>, phantom: &[u8]) -> bool {
     }
 }
 
-/// Write `content` at `path` atomically (temp file in the same dir, 0600,
-/// renamed over), creating missing parent dirs, when [`replaceable`]. A
-/// link, dir or other non-file at `path` is left alone. `Ok(false)`: left
-/// alone.
 fn write_file(path: &Path, phantom: &[u8], content: &[u8]) -> io::Result<bool> {
     let existing = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -254,27 +233,55 @@ mod tests {
     }
 
     #[test]
-    fn write_file_creates_replaces_its_own_and_skips_others() {
-        let dir = test_dir("write");
+    fn write_file_creates_missing_parents_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("create");
         let path = dir.join("a/b/.sentryclirc");
         assert!(write_file(&path, b"p1", b"token=p1\n").unwrap());
         assert_eq!(fs::read(&path).unwrap(), b"token=p1\n");
-        use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        // Its own earlier content: replaced.
+        let left: Vec<_> = fs::read_dir(dir.join("a/b")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from(".sentryclirc")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_replaces_its_own_earlier_content() {
+        let dir = test_dir("replace");
+        let path = dir.join(".sentryclirc");
+        assert!(write_file(&path, b"p1", b"token=p1\n").unwrap());
         assert!(write_file(&path, b"p1", b"[auth]\ntoken=p1\n").unwrap());
         assert_eq!(fs::read(&path).unwrap(), b"[auth]\ntoken=p1\n");
-        // Someone else's file (another phantom, a real token): kept.
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_keeps_a_file_holding_another_phantom_or_a_real_token() {
+        let dir = test_dir("keep");
+        let path = dir.join(".sentryclirc");
+        assert!(write_file(&path, b"p1", b"[auth]\ntoken=p1\n").unwrap());
         assert!(!write_file(&path, b"p2", b"token=p2\n").unwrap());
         assert_eq!(fs::read(&path).unwrap(), b"[auth]\ntoken=p1\n");
-        // A link is never written through nor replaced, even to a phantom file.
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_never_writes_through_or_replaces_a_link_even_to_a_phantom_file() {
+        let dir = test_dir("link");
+        let path = dir.join(".sentryclirc");
+        assert!(write_file(&path, b"p1", b"[auth]\ntoken=p1\n").unwrap());
         let link = dir.join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(!write_file(&link, b"p1", b"token=p1 via link\n").unwrap());
         assert_eq!(fs::read(&path).unwrap(), b"[auth]\ntoken=p1\n");
-        assert!(!write_file(&dir.join("a"), b"p1", b"p1").unwrap(), "a dir is left alone");
-        let left: Vec<_> = fs::read_dir(dir.join("a/b")).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(left, [std::ffi::OsString::from(".sentryclirc")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_leaves_a_directory_alone() {
+        let dir = test_dir("dir");
+        fs::create_dir(dir.join("a")).unwrap();
+        assert!(!write_file(&dir.join("a"), b"p1", b"p1").unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 

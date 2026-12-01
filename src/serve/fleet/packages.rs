@@ -2,12 +2,11 @@
 //! *Fleet*): a worker fills a placed instance's misses from the member that
 //! placed it, before going upstream.
 //!
-//! - **On the placing member** ([`serves`]): `TRANSFER` pulls of
-//!   [`BLOB_KIND`], named by a URL key (`broker::packages::store::url_key`),
-//!   served out of this host's package store (`store::find`).
-//! - **On the worker** ([`peers`]): the broker's `packages::Peers`, which
-//!   names the member whose fleet root holds an instance's config
-//!   ([`placer`]) and pulls from it over its link or a route ([`Link`]).
+//! The placing member [`serves`] `TRANSFER` pulls of [`BLOB_KIND`], named by
+//! a URL key, out of its package store; the worker's [`peers`] name the
+//! member whose fleet root holds an instance's config ([`placer`]) and pull
+//! over its link or a route ([`Link`]). [`PULL_WAIT`] only ends a stuck
+//! pull's thread: the cache gives up far sooner (`packages::PEER_WAIT`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,22 +19,14 @@ use crate::broker::packages::store;
 use crate::broker::packages::{Peer, Peers};
 use crate::state::Instance;
 
-/// The pull kind of a package store's blob.
 pub const BLOB_KIND: &str = "package-blob";
 
-/// How long one read or write of a blob's pull may block: the member sends
-/// a file it has, so this long is a stuck link. The cache gives up on the
-/// pull far sooner (`packages::PEER_WAIT`); this only ends its thread.
 pub const PULL_WAIT: Duration = Duration::from_secs(30);
 
-/// A name [`serves`] takes: a URL key, 64 lowercase hex.
 fn is_key(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// `receivers` serving [`BLOB_KIND`] pulls out of the package store at
-/// `store_dir`: only a URL key whose entry is a cache host's tarball, its
-/// blob whole (`store::find`), kept once sent.
 pub fn serves(store_dir: &Path, receivers: Receivers) -> Receivers {
     let dir = store_dir.to_path_buf();
     receivers.serves(
@@ -50,10 +41,6 @@ pub fn serves(store_dir: &Path, receivers: Receivers) -> Receivers {
     )
 }
 
-/// The member that placed `inst` here: the one whose fleet root under the
-/// data dir `data` (`<data>/fleet/<member>`, `lent::peer_fleet_root`) holds
-/// its config root (else its folder). `None` for an instance of this host's
-/// own.
 pub fn placer(data: &Path, inst: &Instance) -> Option<String> {
     let dir = inst.config_dir.as_deref().unwrap_or(&inst.folder);
     let root = crate::worker_policy::fleet_root_of(data, dir).ok()??;
@@ -66,8 +53,6 @@ pub fn placer(data: &Path, inst: &Instance) -> Option<String> {
     Some(name.to_string())
 }
 
-/// The broker's [`Peers`]: an instance [`placer`] names a member for is
-/// filled from it, through the socket dir `socket_dir`.
 pub fn peers(data: PathBuf, socket_dir: PathBuf) -> Peers {
     Arc::new(move |inst| {
         let member = placer(&data, inst)?;
@@ -75,10 +60,7 @@ pub fn peers(data: PathBuf, socket_dir: PathBuf) -> Peers {
     })
 }
 
-/// [`Peer`] over a member's link: each pull one `TRANSFER` stream through
-/// its `fleet-<member>.sock`, else its route socket (`route::connect`).
 pub struct Link {
-    /// The socket dir.
     pub dir: PathBuf,
     pub member: String,
 }
@@ -108,7 +90,6 @@ pub(crate) mod tests {
         d
     }
 
-    /// `body` kept in the store at `dir` under `url`.
     pub(crate) fn keep(dir: &Path, url: &str, body: &[u8]) {
         let store = Store::open(dir, 1 << 20).unwrap();
         let (tmp, mut f) = store.temp().unwrap();
@@ -117,7 +98,6 @@ pub(crate) mod tests {
         store.commit(&tmp, &Entry { url: url.into(), sha256, size, content_type: None }).unwrap();
     }
 
-    /// One pull of `name` against [`serves`] over a socket pair.
     fn pull(store_dir: &Path, name: &str, limit: u64, dest: &Path) -> Result<u64> {
         let r = Arc::new(serves(store_dir, Receivers::new(|_| {})));
         let (a, b) = UnixStream::pair().unwrap();
@@ -136,7 +116,6 @@ pub(crate) mod tests {
         let dest = d.join("got");
         assert_eq!(pull(&store_dir, &url_key(url), 1 << 20, &dest).unwrap(), 11);
         assert_eq!(std::fs::read(&dest).unwrap(), b"the tarball");
-        // Kept once sent.
         assert!(store::find(&store_dir, &url_key(url)).is_some());
 
         let refused = |name: &str, limit: u64| {
@@ -148,10 +127,8 @@ pub(crate) mod tests {
         assert!(refused(&url_key("https://registry.npmjs.org/x/-/x-1.0.0.tgz"), 1 << 20).contains("no package"));
         assert!(refused("not-a-key", 1 << 20).contains("isn't a package's key"));
         assert!(refused(&url_key(url), 5).contains("over this receiver's limit"));
-        // Not a cache host's tarball, though kept.
         keep(&store_dir, "https://example.com/a.tgz", b"other");
         assert!(refused(&url_key("https://example.com/a.tgz"), 1 << 20).contains("no package"));
-        // A blob cut short under its entry.
         let blob = store::find(&store_dir, &url_key(url)).unwrap();
         std::fs::write(&blob, b"cut").unwrap();
         assert!(refused(&url_key(url), 1 << 20).contains("no package"));
@@ -172,13 +149,10 @@ pub(crate) mod tests {
             inst
         };
         assert_eq!(placer(&data, &inst(Some(&root), Path::new("/w"))).as_deref(), Some("lap"));
-        // No config root recorded: the folder.
         assert_eq!(placer(&data, &inst(None, &root)).as_deref(), Some("lap"));
-        // This host's own.
         let own = d.join("own");
         std::fs::create_dir_all(&own).unwrap();
         assert_eq!(placer(&data, &inst(Some(&own), &root)), None);
-        // The fleet dir itself names no member.
         assert_eq!(placer(&data, &inst(Some(&data.join("fleet")), &own)), None);
         let _ = std::fs::remove_dir_all(&d);
     }

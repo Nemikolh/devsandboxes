@@ -1,5 +1,5 @@
 //! Dashboard state machine. Deliberately free of terminal I/O so key handling
-//! and selection logic stay unit-testable; `mod.rs` owns the crossterm/ratatui
+//! and selection logic stay unit-testable; `tui/mod.rs` owns the crossterm/ratatui
 //! side and feeds decoded key events in here.
 
 use std::cell::{Cell, RefCell};
@@ -51,8 +51,6 @@ pub use view::{
 };
 use view::{col_near, divider_pct};
 
-/// The five top-level views. Machines is listed only while a machine is
-/// registered ([`App::tabs`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Instances,
@@ -86,47 +84,25 @@ impl Tab {
     }
 }
 
-/// Where keystrokes go. `Dashboard` is the classic table/tree navigation;
-/// `Terminal` forwards nearly every key to the active integrated terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
     Dashboard,
     Terminal,
 }
 
-/// One row of the Ports tab: a live forward, projected from the daemon's
-/// `forwards.list` rows by the daemon worker (`tui/daemon.rs`). Plain data,
-/// so [`App`] stays free of the forward module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortRow {
-    /// Stable forward id, used to target a `d` (stop) at the right forward.
     pub id: u64,
-    /// Host side, e.g. `"127.0.0.1:3000"`.
     pub local: String,
-    /// Route label, e.g. `"api:3000"` or `"postgres:5432 (via instance api)"`.
-    /// Already carries the `(via …)` suffix, so the table needs no VIA column.
     pub target: String,
-    /// Listening process (`node (pid 412)`), when known.
     pub process: Option<String>,
-    /// Coarse state: `"active"`, `"connecting"`, or `"error: …"`.
     pub state: String,
-    /// Open connection count.
     pub conns: usize,
-    /// Started from a sandbox's `forwardPorts`, not by hand.
     pub configured: bool,
-    /// Made by the opener for a URL's loopback port, not by hand.
     pub open: bool,
-    /// The machine whose instance or service it reaches; `None` for this
-    /// host's.
     pub machine: Option<String>,
 }
 
-/// A forward the user asked for, for the event loop to send as `forwards.add`
-/// through the daemon worker. Mirrors the CLI's `(instance, service, address, spec)` inputs;
-/// `spec` is a validated `[host:]port` string. `instance` and `service` are
-/// names on `machine` (bare, never [`qualify`](crate::tui::remote::qualify)d keys); a machine's
-/// forward carries the config root there (`root`), which the call sends as
-/// its `dir`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PortRequest {
     pub instance: String,
@@ -140,187 +116,64 @@ pub struct PortRequest {
 pub struct App {
     pub dir: PathBuf,
     pub tab: Tab,
-    /// Selected row per tab, indexed by `Tab::index`.
     selected: [usize; 5],
-    /// Collapsed tree groups on the Instances tab, keyed by sandbox name (and
-    /// [`ORPHANS_NAME`](super::data::ORPHANS_NAME) for the orphan group). Empty
-    /// means all expanded; survives snapshot refreshes.
     collapsed: BTreeSet<String>,
-    /// Instances (by name) whose process layer is expanded on the Instances tab.
-    /// Default empty (all collapsed); survives snapshot refreshes.
     expanded_procs: BTreeSet<String>,
-    /// Cached process state per instance name. Kept across collapse (stale is
-    /// fine); a fetch overwrites only the keys it fetched. Absent = not yet
-    /// fetched, which renders as a placeholder row.
     pub procs: BTreeMap<String, ProcState>,
-    /// Set when an instance's procs are freshly expanded so the event loop
-    /// fetches immediately instead of waiting for the next proc tick; the loop
-    /// clears it.
     pub needs_proc_fetch: bool,
-    /// Latest data collected off-thread; `None` until the first snapshot lands.
     pub snapshot: Option<Snapshot>,
     pub modal: Modal,
-    /// Command prompt, when open (`:`). Occupies the bottom bar and swallows keys.
     pub prompt: Option<Prompt>,
-    /// Action awaiting execution by the event loop (it sends the verb
-    /// request, or suspends for `exec`, keeping [`App`] I/O-free).
     pub pending_action: Option<PromptAction>,
-    /// A verb the identity modal let go (`identity.rs`): returned by
-    /// [`Self::take_pending_action`] ahead of `pending_action`, unasked.
     cleared_action: Option<PromptAction>,
-    /// The identity request (the offer's read, a modal's answer) for the
-    /// event loop to hand the daemon worker.
     pending_identity: Option<IdentityReq>,
-    /// The first snapshot asked for the identity offer.
     identity_offered: bool,
-    /// What an identity answer did, for the released verb's status line.
     identity_note: Option<String>,
-    /// Pending permission requests (`access.pending`), oldest first.
     pub access: Vec<crate::serve::api::AccessRequest>,
-    /// Requests answered or put off here: their modal doesn't open by
-    /// itself again (`access.rs`).
     access_quiet: BTreeSet<String>,
-    /// An answer for the event loop to send as `access.decide`.
     pending_decide: Option<(String, crate::broker::asks::Answer)>,
-    /// Until when the access modal that opened by itself ignores answers.
     access_guard: Option<std::time::Instant>,
-    /// The event loop's clock as of its last [`Self::set_clock`]; `None`
-    /// before the first.
     clock: Option<std::time::Instant>,
-    /// Appended to the status line the event loop writes after launching a
-    /// [`PromptAction::Code`]: an Inbox `vscode` action's caveats (a goto it
-    /// couldn't honor, the event and child done queued), which would
-    /// otherwise be overwritten by the launch outcome.
     pub code_note: Option<String>,
-    /// Instances with an `s` stop request in flight, so repeated `s` presses
-    /// don't send a second one. Cleared when its answer arrives
-    /// ([`App::verb_answered`]).
     pub stopping: BTreeSet<String>,
-    /// Instances with a start request in flight (same dedup rule as
-    /// `stopping`).
     pub starting: BTreeSet<String>,
-    /// A thread host action waiting on the start of its stopped target
-    /// (`thread_actions.rs`): run once a snapshot shows the target up
-    /// ([`App::set_snapshot`]), dropped if the start request fails. A newer
-    /// such action replaces it.
     after_start: Option<(String, thread_actions::Deferred)>,
-    /// Done-flag changes the event loop should send as `instances.done`
-    /// requests (a thread's child on the Inbox thread `done`/reopen).
     pub pending_done: Vec<PendingDone>,
-    /// An `instances.signal` request the event loop should send (the
-    /// SIGTERM/SIGKILL shortcuts on a process row). Runs without suspending.
     pub pending_signal: Option<PendingSignal>,
-    /// A `sessions.rm` the event loop should send (`K` on a session row).
     pub pending_session_rm: Option<PendingSessionRm>,
-    /// Instance whose `run`/`rebuild`/`start` the event loop should cancel
-    /// (`d` on an in-flight row, confirmed): `instances.cancel` through the
-    /// daemon, which SIGINTs its recorded pid's group.
     pub pending_cancel: Option<String>,
-    /// Instance id whose build log the event loop should read into the open
-    /// [`BuildLogModal`].
     pub pending_build_log: Option<String>,
-    /// A build-log read was handed to the event loop and isn't answered yet
-    /// ([`App::take_build_log_read`]).
     build_log_in_flight: bool,
-    /// When the open build log is next re-read while it's being written
-    /// ([`App::tick_build_log`]).
     build_log_due: Option<std::time::Instant>,
-    /// Daemon reads the open modals wait on, for the event loop to send.
     pending_fetch: Vec<Fetch>,
-    /// The container the logs modal shows, so a late answer for another
-    /// one is dropped ([`App::set_logs`]).
     logs_container: Option<String>,
-    /// Live forwards shown on the Ports tab, fed by the daemon worker
-    /// (`forwards.list`). Empty until the worker reports; set via
-    /// [`Self::set_ports`].
     pub ports: Vec<PortRow>,
-    /// A forward the event loop should start through the daemon worker (the
-    /// `p` shortcut / `port` prompt).
     pub pending_port: Option<PortRequest>,
-    /// Id of a forward the event loop should stop (the `d` shortcut on the Ports
-    /// tab), through the daemon worker.
     pub pending_unport: Option<u64>,
-    /// A machine whose `agent` the event loop should set, and to what (the
-    /// `a` shortcut on the Machines tab), through the daemon worker.
     pub pending_machine_set: Option<(String, bool)>,
-    /// Container notifications shown on the Inbox tab (docs/architecture/dashboard/inbox-tab.md),
-    /// as last loaded from the shared store (`crate::inbox::store`).
     pub inbox: InboxView,
-    /// Changes the event loop owes the store (`d`, `D`, mark-read); already
-    /// applied to `inbox`, which the reload after them confirms.
     pub pending_inbox: Vec<crate::inbox::Op>,
-    /// A notification link the event loop should hand to the desktop opener
-    /// (`enter` in the Inbox thread pane).
     pub pending_open: Option<String>,
-    /// Every dispatcher's children by key, owner id → key → instance name
-    /// (`dispatch::thread_children`), refreshed by the event loop with each
-    /// snapshot so the thread pane resolves a `child` without reading state.
     pub thread_children: BTreeMap<String, BTreeMap<String, String>>,
-    /// Why the snapshot is stale (the daemon connection is down), until the
-    /// next push: the header marks the kept snapshot stale with it, or with
-    /// none yet the tree says it in place of the rows.
     pub snapshot_error: Option<crate::tui::data::FetchError>,
-    /// The registered machines' link states, from the last snapshot
-    /// (docs/architecture/daemon/machines.md, *Dashboard*), set by [`Self::set_machines`]. Empty
-    /// without any: the tree is exactly as before machines (no machine column) and the Machines
-    /// tab isn't listed.
     pub machines: Vec<crate::serve::snapshots::SnapshotMachine>,
-    /// Seconds east of UTC for Inbox timestamps; the event loop sets it once
-    /// at startup (0 = UTC when unknown).
     pub utc_offset: i64,
-    /// One-line status shown in the help-bar area (e.g. `code` launch outcome).
     pub status: Option<String>,
-    /// True while the config-modal divider is being dragged with the mouse.
-    dragging_divider: bool,
-    /// Whether keys drive the dashboard or the active terminal.
+    dragging_config_divider: bool,
     pub focus: Focus,
-    /// Open integrated-terminal tabs, shared across both top-level tabs. Empty
-    /// until the user opens one with `t`.
     pub terms: TermTabs,
-    /// Whether the outer terminal speaks the kitty keyboard protocol, so new
-    /// terminals offer it to their child. Set once by the event loop.
     pub kitty: bool,
-    /// The `devsandbox exec` an instance's terminal tab runs. Set once by
-    /// the event loop (finding the executable is I/O); `Err` is why a tab
-    /// can't open.
     pub exec_cli: Result<ExecCli, String>,
-    /// The mouse text selection, shown until a press elsewhere, `esc`, a tab
-    /// switch or a modal opening/closing clears it (`selection.rs`).
     selection: Option<Selection>,
-    /// A left press inside a region that a drag would turn into a selection.
     candidate: Option<Candidate>,
-    /// Selectable regions of the last frame, registered by `ui::draw` (hence
-    /// the `RefCell`: drawing borrows the app immutably), so a press is
-    /// hit-tested against what is on screen.
     regions: RefCell<Vec<Region>>,
-    /// Set by a release ending a selection drag or a copy key: the next draw
-    /// reads the text off the frame it drew, into `clipboard` to copy it, or
-    /// into `measured` for the `selected N chars` hint.
     extract_requested: Cell<Option<Extract>>,
-    /// Text the event loop owes the clipboard (OSC 52), filled by the draw.
     clipboard: RefCell<Option<String>>,
-    /// Char count of a selection released without copying (copy on select
-    /// off), filled by the draw for the event loop's status hint.
     measured: Cell<Option<(usize, RegionId)>>,
-    /// Dashboard settings (`settings.rs`), loaded by the event loop at
-    /// startup; the `?` modal flips them.
     pub settings: Settings,
-    /// A toggle changed `settings` since the event loop last saved them.
     settings_dirty: bool,
-    /// The outer terminal keeps ctrl+shift+c for its own copy
-    /// (`selection::copy_key_intercepted`, detected by the event loop at
-    /// startup): hints and help name ctrl-c instead. Wording only.
     pub copy_key_intercepted: bool,
-    /// The button of a press forwarded to a mouse-tracking terminal child,
-    /// until its release: its drags and release go to the child too (clamped
-    /// to the body when they leave it), and the press forms no selection.
     term_mouse_down: Option<MouseButton>,
-    /// The last hover report sent to an `AnyMotion` terminal child: which
-    /// session (a `Weak` so a closed tab's slot can't be mistaken for a new
-    /// one) and the body cell. crossterm reports a `Moved` per pixel-cell
-    /// change in the *outer* terminal, so the same body cell repeats; this
-    /// sends each cell once. Cleared off the body and on any press, so the
-    /// next hover after either is always reported.
     term_hover: Option<(Weak<Mutex<TermParser>>, (u16, u16))>,
     pub should_quit: bool,
 }
@@ -373,7 +226,7 @@ impl App {
             machines: Vec::new(),
             utc_offset: 0,
             status: None,
-            dragging_divider: false,
+            dragging_config_divider: false,
             focus: Focus::Dashboard,
             terms: TermTabs::default(),
             kitty: false,
@@ -393,10 +246,6 @@ impl App {
         }
     }
 
-    /// Install a freshly collected snapshot and re-clamp the Instances selection
-    /// in case rows shrank. I/O-free: the caller does the collecting. Installed
-    /// as is: the daemon carries cpu/mem over between its stats rounds, and a
-    /// row it left without them (a stopped container) stays so.
     pub fn set_snapshot(&mut self, snapshot: Snapshot) {
         self.snapshot = Some(snapshot);
         self.clamp_selection();
@@ -405,17 +254,11 @@ impl App {
         self.offer_identity_once();
     }
 
-    /// Install the daemon's latest forward rows and re-clamp the Ports
-    /// selection in case it shrank. I/O-free: the daemon worker does the
-    /// collecting.
     pub fn set_ports(&mut self, ports: Vec<PortRow>) {
         self.ports = ports;
         self.clamp_selection();
     }
 
-    /// Install the snapshot's registered machines. The last one gone while
-    /// the Machines tab is open leaves it for Instances (the tab is no
-    /// longer listed).
     pub fn set_machines(&mut self, machines: Vec<crate::serve::snapshots::SnapshotMachine>) {
         self.machines = machines;
         if self.machines.is_empty() && self.tab == Tab::Machines {
@@ -424,13 +267,10 @@ impl App {
         self.clamp_selection();
     }
 
-    /// The tabs listed in the bar, in order: [`Tab::ALL`] minus Machines
-    /// while no machine is registered.
     pub fn tabs(&self) -> Vec<Tab> {
         Tab::ALL.into_iter().filter(|&t| t != Tab::Machines || !self.machines.is_empty()).collect()
     }
 
-    /// Clamp every tab's selection into `[0, row_count)` (or 0 when empty).
     fn clamp_selection(&mut self) {
         for tab in Tab::ALL {
             let rows = self.row_count_for(tab);
@@ -443,12 +283,10 @@ impl App {
         }
     }
 
-    /// Selected row index for the active tab.
     pub fn selected(&self) -> usize {
         self.selected[self.tab.index()]
     }
 
-    /// Row count for the active tab. Zero means "nothing to select".
     fn row_count(&self) -> usize {
         self.row_count_for(self.tab)
     }
@@ -463,8 +301,6 @@ impl App {
         }
     }
 
-    /// Flattened Instances-tree nodes for the current snapshot + collapse state.
-    /// Empty until a snapshot lands. Cheap; recomputed on demand.
     pub fn visible_nodes(&self) -> Vec<Node> {
         match &self.snapshot {
             Some(s) => visible_nodes(
@@ -478,21 +314,16 @@ impl App {
         }
     }
 
-    /// Whether a tree group (sandbox name /
-    /// [`ORPHANS_NAME`](super::data::ORPHANS_NAME)) is collapsed. Used by the
-    /// renderer to pick the ▸/▾ marker.
     pub fn is_collapsed_group(&self, key: &str) -> bool {
         self.collapsed.contains(key)
     }
 
-    /// The tree node under the Instances-tab cursor, if any.
     fn selected_node(&self) -> Option<Node> {
         self.visible_nodes()
             .get(self.selected[Tab::Instances.index()])
             .copied()
     }
 
-    /// Cycle over the listed tabs ([`Self::tabs`]), by position in that list.
     pub fn next_tab(&mut self) {
         let tabs = self.tabs();
         let i = tabs.iter().position(|&t| t == self.tab).unwrap_or(0);
@@ -505,43 +336,26 @@ impl App {
         self.set_tab(tabs[(i + tabs.len() - 1) % tabs.len()]);
     }
 
-    /// Apply a key event to the state. No terminal I/O here (the modal open path queues
-    /// daemon `Fetch`es for the event loop — see [`Self::open_config`]).
     pub fn on_key(&mut self, key: KeyEvent) {
         let modal = std::mem::discriminant(&self.modal);
         let term = (self.terms.active(), self.terms.sessions().len());
         self.dispatch_key(key);
-        // A request listed while keys went elsewhere opens once they don't.
         self.open_access();
-        // A modal opening or closing, or another terminal tab (`[`/`]`/`x`,
-        // `t`), changes what's on screen under the selection: a terminal
-        // selection would otherwise read the next session's rows.
         if std::mem::discriminant(&self.modal) != modal || (self.terms.active(), self.terms.sessions().len()) != term {
             self.clear_selection();
         }
-        // Whatever the key did to the Inbox cursor (moved it, dismissed the
-        // row under it, switched views), the pane follows in one place.
         self.sync_inbox_selection();
     }
 
     fn dispatch_key(&mut self, key: KeyEvent) {
-        // `esc` drops a selection first, and only that, wherever the keys go
-        // except a focused terminal's shell, which owns its `esc`.
         let to_shell = self.prompt.is_none() && matches!(self.modal, Modal::None) && self.focus == Focus::Terminal;
         if key.code == KeyCode::Esc && self.selection.is_some() && !to_shell {
             self.clear_selection();
             return;
         }
-        // The copy shortcut over a selection, even into a focused terminal
-        // (this runs ahead of `on_key_terminal`): it re-copies rather than
-        // reaching the PTY. Without a selection it goes on as before.
         if self.selection_key(&key) {
             return;
         }
-        // A legacy terminal sends ctrl+shift+c as plain ctrl+c, which would
-        // quit: over a dashboard selection it copies (a second one, with the
-        // selection cleared by `esc` or a click, still quits). A focused shell
-        // keeps its ctrl+c (SIGINT), the prompt its own.
         if self.selection.is_some()
             && !to_shell
             && self.prompt.is_none()
@@ -551,42 +365,27 @@ impl App {
             self.extract_requested.set(Some(Extract::Copy));
             return;
         }
-        // The prompt swallows every key while open, ahead of the modal and the
-        // dashboard bindings.
         if self.prompt.is_some() {
             self.on_key_prompt(key);
             return;
         }
-        // Ctrl-D out of shell habit, or the EOF a closing pty sends, must not
-        // count as `d` (rm), nor alt-y as a confirm.
         if self.stray_chord(&key) {
             return;
         }
-        // The modal swallows every key while it is up; the tab bar and tables
-        // must not react underneath it.
         if !matches!(self.modal, Modal::None) {
             self.on_key_modal(key);
             return;
         }
-        // A focused terminal is next in line, ahead of the dashboard bindings:
-        // nearly every key belongs to the shell, not the tables.
         if self.focus == Focus::Terminal {
             self.on_key_terminal(key);
             return;
         }
-        // A focused Inbox thread (or its input) shadows the dashboard keys:
-        // the `1`-`9` action keys over the tab keys, text over everything.
         if self.tab == Tab::Inbox && self.inbox.focus != InboxFocus::List {
             self.on_key_inbox_pane(key);
             return;
         }
-        // Any dashboard key dismisses a lingering status line.
         self.status = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        // A selected process row has its own action set: signals only. The
-        // instance-forwarding shortcuts (rename/vscode/stop/logs/config/terminal)
-        // are disabled here, leaving navigation and the SIGTERM/SIGKILL keys.
-        // A session row's are attach and end instead.
         let on_proc = self.tab == Tab::Instances
             && matches!(self.selected_node(), Some(Node::Proc { .. }));
         let on_session = on_proc && self.selected_session().is_some();
@@ -601,17 +400,11 @@ impl App {
             KeyCode::Char('3') => self.set_tab(Tab::Ports),
             KeyCode::Char('4') => self.set_tab(Tab::Inbox),
             KeyCode::Char('5') if !self.machines.is_empty() => self.set_tab(Tab::Machines),
-            // Enter a terminal: ctrl-] or F12. No-op with a status hint when none
-            // are open.
             KeyCode::Char(']') if ctrl => self.enter_terminal(),
             KeyCode::F(12) => self.enter_terminal(),
-            // Inbox list: `o`/`t`/`l`/`p`/`d`/`u` act on the selected thread,
-            // ahead of the instance keys they share letters with.
             KeyCode::Char('o' | 't' | 'l' | 'p' | 'd' | 'u') if self.tab == Tab::Inbox => {
                 self.on_inbox_thread_key(key.code);
             }
-            // Process-row signals; `t` doubles as SIGTERM there, otherwise it
-            // opens a terminal.
             KeyCode::Char('a') | KeyCode::Enter if on_session => self.attach_selected_session(),
             KeyCode::Char('K') if on_session => self.end_selected_session(),
             KeyCode::Char('t') if on_session => self.status = Some("a attaches, K ends the session".into()),
@@ -628,9 +421,6 @@ impl App {
             KeyCode::Right if self.tab == Tab::Instances => self.tree_expand(),
             KeyCode::Char(' ') if self.tab == Tab::Instances => self.tree_toggle(),
             KeyCode::Left if self.tab == Tab::Instances => self.tree_collapse(),
-            // Inbox list: `enter` focuses the selected thread (whose own
-            // `enter` opens the link), `r`/`i` its input; `←`/`→` step the
-            // views.
             KeyCode::Enter if self.tab == Tab::Inbox => self.focus_inbox_thread(),
             KeyCode::Char('r' | 'i') if self.tab == Tab::Inbox => self.focus_inbox_input(),
             KeyCode::Left if self.tab == Tab::Inbox => self.step_inbox_view(-1),
@@ -647,9 +437,6 @@ impl App {
             KeyCode::Char('P') if self.tab == Tab::Instances && !on_proc => self.switch_profile(),
             KeyCode::Char('l') if !on_proc => self.open_logs(),
             KeyCode::Char('b') if self.tab == Tab::Instances && !on_proc => self.open_build_log(),
-            // Forwarding: `p` opens the `port` prompt prefilled from the selected
-            // instance (Instances, not a process row) or service (Services); `d`
-            // stops the selected forward on the Ports tab.
             KeyCode::Char('p') if self.tab == Tab::Instances && !on_proc => {
                 self.open_port_prompt_instance()
             }
@@ -665,10 +452,6 @@ impl App {
         }
     }
 
-    /// Whether `key` is a character with modifiers beyond shift (uppercase
-    /// may arrive with it) bound for a zone of one-key bindings that doesn't
-    /// bind it: those zones' letters and symbols fire bare, their only chords
-    /// being ctrl-c (quit) and ctrl-] (the terminal). A modal binds none.
     fn stray_chord(&self, key: &KeyEvent) -> bool {
         let KeyCode::Char(c) = key.code else { return false };
         let mods = key.modifiers.difference(KeyModifiers::SHIFT);
@@ -678,8 +461,6 @@ impl App {
         !matches!(self.modal, Modal::None) || !(mods == KeyModifiers::CONTROL && matches!(c, 'c' | ']'))
     }
 
-    /// Whether keys go to the PTY or a text input (past the prompt), which
-    /// own their modified keys.
     fn takes_raw_keys(&self) -> bool {
         if !matches!(self.modal, Modal::None) {
             return false;
@@ -695,15 +476,6 @@ impl App {
             }
     }
 
-    /// Apply a mouse event over the full frame `area`. The config modal (when
-    /// open) owns the mouse: a press/drag on or near the divider column resizes
-    /// the split; the scroll wheel scrolls the pane under the cursor. Otherwise,
-    /// with terminals open, clicks and the wheel drive the terminal panel
-    /// ([`Self::terminal_mouse`]); on the Inbox tab, the list/thread divider
-    /// drags and the list and pane take clicks ([`Self::inbox_mouse`]); a
-    /// click on a tab title switches to it ([`Self::tab_bar_mouse`]). Text
-    /// selection comes first ([`Self::selection_mouse`]): a drag it owns
-    /// never reaches them, and a press reaches both. I/O-free.
     pub fn on_mouse(&mut self, ev: &MouseEvent, area: Rect) {
         let modal = std::mem::discriminant(&self.modal);
         if !self.selection_mouse(ev) {
@@ -718,9 +490,6 @@ impl App {
         }
     }
 
-    /// [`Self::on_mouse`] for everything but text selection. A text modal
-    /// (logs, build log, help) takes the wheel, 3 lines a notch like the
-    /// config view; nothing under it sees it.
     fn route_mouse(&mut self, ev: &MouseEvent, area: Rect) {
         let wheel = match ev.kind {
             MouseEventKind::ScrollUp => Some(-3),
@@ -733,7 +502,6 @@ impl App {
                     view.scroll_by(delta);
                     return;
                 }
-                // Its own, so scrolling to the bottom follows the build again.
                 Modal::BuildLog(view) => {
                     view.scroll_by(delta);
                     return;
@@ -742,32 +510,29 @@ impl App {
             }
         }
         let Modal::Config(view) = &mut self.modal else {
-            self.dragging_divider = false;
+            self.dragging_config_divider = false;
             self.help_mouse(ev, area);
             self.inbox_mouse(ev, area);
             self.tab_bar_mouse(ev, area);
             self.terminal_mouse(ev, area);
-            // As after a key: a click or wheel may have moved the Inbox cursor.
             self.sync_inbox_selection();
             return;
         };
-        // Divider column: the boundary between the left (config) pane and the
-        // right (inspect) pane, i.e. split_pct of the modal width.
         let divider = (area.width as u32 * view.split_pct as u32 / 100) as u16;
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if col_near(ev.column, divider) {
-                    self.dragging_divider = true;
+                    self.dragging_config_divider = true;
                     view.split_pct = divider_pct(ev.column, area.width);
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.dragging_divider {
+                if self.dragging_config_divider {
                     view.split_pct = divider_pct(ev.column, area.width);
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                self.dragging_divider = false;
+                self.dragging_config_divider = false;
             }
             MouseEventKind::ScrollDown => {
                 Self::wheel_scroll(view, ev.column, divider, 3);
@@ -779,12 +544,6 @@ impl App {
         }
     }
 
-    /// A left press on a tab title switches to that tab, through [`Self::set_tab`]
-    /// like the `1`-`5` keys (so leaving the Inbox reads what it showed). Not
-    /// under a modal or the prompt, which own the input. Unlike the keys it
-    /// works while an Inbox thread has focus: the click names its target.
-    /// The terminal panel's click-away unfocuses a focused terminal on the
-    /// same press. The hit-test is `ui`'s, shared with the drawing.
     fn tab_bar_mouse(&mut self, ev: &MouseEvent, area: Rect) {
         if ev.kind != MouseEventKind::Down(MouseButton::Left)
             || self.prompt.is_some()
@@ -848,12 +607,10 @@ mod tests {
             app.on_mouse(&press(r.end - 1, 0), FRAME);
             assert_eq!(app.tab, tab);
         }
-        // The divider after a title and the row below hit nothing.
         let r = start(&app, Tab::Services);
         app.on_mouse(&press(r.end, 0), FRAME);
         app.on_mouse(&press(r.start, 1), FRAME);
         assert_eq!(app.tab, Tab::Instances);
-        // Not under the prompt or a modal.
         app.on_key(key(KeyCode::Char(':')));
         app.on_mouse(&press(r.start, 0), FRAME);
         assert_eq!(app.tab, Tab::Instances);
@@ -863,9 +620,6 @@ mod tests {
         assert_eq!(app.tab, Tab::Instances);
     }
 
-    /// No machine: Machines isn't listed, `5` is a no-op and cycling skips
-    /// it. One machine, whatever its link state: listed last, reached by
-    /// `5`, `tab`/`S-tab` (wrapping both ways) and a click on its title.
     #[test]
     fn machines_tab_listed_only_with_a_machine() {
         use crate::serve::snapshots::LinkState;
@@ -901,9 +655,6 @@ mod tests {
         assert_eq!(app.tab, Tab::Machines);
     }
 
-    /// The selection clamps as the list shrinks; the last machine gone
-    /// while the tab is open lands on Instances. Keys of other tabs
-    /// (`l`, `e`, `t`, `d`, `p`) do nothing here.
     #[test]
     fn set_machines_clamps_and_leaves_an_emptied_tab() {
         use crate::serve::snapshots::LinkState;

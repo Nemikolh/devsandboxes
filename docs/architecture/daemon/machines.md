@@ -148,14 +148,17 @@ target over ssh with the argvs in `ssh.rs`:
   its sentinel line first ([Link handshake](#link-handshake)).
 - `script_argv`: `ssh -T [-p N] -- <host> sh -c <script> sh <args…>`, a
   POSIX script run for a person at the CLI ([Install](#install)); no
-  `BatchMode`. A script is one line: the login shell may be csh, which
-  refuses a newline inside quotes.
+  `BatchMode`; `-T`, since stdin carries the installed binary's bytes. A
+  script is one line: the login shell may be csh, which refuses a newline
+  inside quotes.
 
 Each goes through `argv_with`, which takes `Entry::ssh_target`, so none
 is built for an inbound machine. Plain ssh, no ControlMaster of its own:
 `~/.ssh/config` decides. The remote command runs through the login shell
 (`exec "$SHELL" -lc '…'`, each arg quoted for it), so the remote `PATH` is
-the user's. No argv passes `-A`: this host's ssh-agent reaches a machine
+the user's. Plain `"$SHELL"`, which sshd always sets, not `${SHELL:-…}`:
+fish and csh don't parse that. The program is shell text, never quoted,
+so `~/bin/devsandbox` still expands. No argv passes `-A`: this host's ssh-agent reaches a machine
 only over `AGENT` streams ([Agent](#agent)), only while this host grants
 it.
 
@@ -288,7 +291,8 @@ neighbor up now, plus, for an ssh machine, a `serve-machine-<name>-link`
 thread carrying its link, started, stopped or restarted when `add`/`set`/`rm`
 change the registry or a neighbor comes or goes
 (`Handle::reload`, which the neighbors' hook, `Neighbors::on_change`,
-calls; one reload at a time; a change to a machine's entry restarts its
+calls; one reload at a time, since two reading the sources apart could
+leave a gone neighbor's link behind; a change to a machine's entry restarts its
 link, and a reload leaves a kept machine's roots and rows in `Remotes`
 as its link left them, `Remotes::sync`).
 Agent grants aren't the registry's: a grant change reloads nothing.
@@ -309,7 +313,8 @@ one's while its neighbor is up.
   (`daemon::machine_dialer`: `Shared::open_lent`, peer `<name>`, its
   fleet root `fleet/<name>/` under the data dir). It reports through
   `Held`: `up` once the `Hello`s are through (the link's sentinel and
-  the `Hello`s within `Timing::handshake`), `note` for a link up but serving
+  the `Hello`s within `Timing::handshake`, 20 s for ssh's connect and
+  auth, the remote login shell and a lazy start of the remote daemon), `note` for a link up but serving
   nothing yet (waiting for the fleet's pinned build), and returns why it ended,
   with ssh's stderr tail (where the far end's refusal is, such as a name
   clash: [inbound neighbors](#inbound-neighbors) there). The fleet's pinned build is followed first over the link, unless this
@@ -340,7 +345,11 @@ one's while its neighbor is up.
   the control plane loses its view. A carrier going
   down ends the link at once and is the machine's `error`; a carrier
   coming up is dialed at once; a connect that fails or a link lost over a
-  live carrier is retried with the backoff.
+  live carrier is retried with the backoff. A watch makes the remote
+  poll its runtime, hence only while wanted. Connected, a queued call goes
+  before a tick's wait for a notification, so neither starves. A
+  reconnect's first push is disk-depth: stored rows keep the last remote
+  statuses (`snapshots::carry_remote_status`).
 - **Live roots.** A machine's roots are what its last `roots.list`
   over the link answered, in that order (sorted: `serve::api::roots_list`;
   its state.toml `config_dir`s, `~/.devsandboxes`, its signed copies,
@@ -355,7 +364,8 @@ one's while its neighbor is up.
   (`LinkLoop::apply_roots`). Before a machine's link first lists, its
   roots are none, or on a control plane the ones `remotes.json` restored with its
   rows and default (`saved::SavedMachine::roots`, `default_root`), kept
-  until it lists.
+  until it lists. A `roots.list` error answer keeps the last listing
+  (logged).
 - **Default root.** The root a command on a machine with no root given
   takes (`machines::default_root`, pure over the listing's rows): the
   row `roots.list` flags `copy` (a signed config's copy, `mesh::copy_of`)
@@ -448,6 +458,12 @@ for it by its key in this host's membership log, as for any machine
 machine's routed `AGENT` streams carry this host's agent there.
 
 ## Forwarded requests
+
+Before anything else reads a request (`serve::daemon`'s `handle`), a
+remote caller's goes through the trust table (`lent::admit`), its params
+confined; `fleet.*` is decided by who the peer is, not by the table.
+`instances.attach` is matched before `machine` routing: its `machine` is
+where this host attaches, not where to send it.
 
 A request carrying `machine` (neither registered, an inbound neighbor
 up now nor [routed](#routed-machines): `not-found`, `Handle::unknown`)
@@ -663,7 +679,10 @@ API calls and `PTY` and `TUNNEL` streams within its trust, never a
   m:<root>` line, the roots as `ls` takes them); `port --service <svc>`
   naming no instance (`MachineUse::Port`) forwards the machine's global
   service from its default root, as above. On a named command
-  it's an error (qualify the name instead); refused for `inbox`, `vscode`,
+  it's an error (qualify the name instead); refused for `trust-origin` (a pin is this host's), `fetch` (it runs
+  here, against this host's placements), `endpoint` (the verb refuses a
+  qualified name itself), `login` and `access` (this host's credentials),
+  `inbox`, `vscode`,
   `serve`, `api`, `machine`, the dashboard.
 - **Trust**: every call and stream is served by the machine's daemon
   under its trust for this host ([ssh](#ssh)). Under `worker` (the
@@ -747,7 +766,8 @@ API calls and `PTY` and `TUNNEL` streams within its trust, never a
   both `--reserve-255` (a program's 255 reported as 254), in
   `reconnect_loop`. `Reconnect` (pure, shared with the dashboard's remote
   tabs) decides after each dial: after a dial that ran `CONNECTED_AFTER`
-  (5 s) a 255 is an outage: `connection lost, reconnecting… (Ctrl-C to
+  (5 s; a 255 sooner on a first dial is ssh failing to connect at all, a
+  bad host or auth that no retry fixes) a 255 is an outage: `connection lost, reconnecting… (Ctrl-C to
   stop)` on stderr, then `reconnecting… (attempt N)` per further try,
   re-dialed after `backoff` (1, 2, 4, 8, then 10 s, no limit on tries). A
   255 before any dial got that far ends the loop with it. Any other code

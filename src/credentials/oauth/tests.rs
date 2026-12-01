@@ -13,7 +13,6 @@ use super::device::{self, Authorization, Poller};
 use super::*;
 use crate::broker::upstream::Timeouts;
 
-/// No sleeping: `sleep` moves `now`.
 pub(crate) struct FakeClock {
     pub now: Duration,
     pub slept: Vec<Duration>,
@@ -40,8 +39,6 @@ impl Clock for FakeClock {
     }
 }
 
-/// The upstream client trusting the test CA (`tests/fixtures/broker/`),
-/// loopback let through.
 pub(crate) fn http() -> Http {
     let mut roots = RootCertStore::empty();
     let ca = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/broker/ca.pem");
@@ -59,7 +56,6 @@ pub(crate) fn json(status: u16, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// The request line's target.
 pub(crate) fn path(head: &str) -> &str {
     head.split(' ').nth(1).unwrap_or_default()
 }
@@ -74,16 +70,12 @@ pub(crate) fn field<'a>(form: &'a [(String, String)], key: &str) -> Option<&'a s
 
 pub(crate) const GITHUB_TOKEN: &str = r#"{"access_token":"ghu_live","expires_in":28800,"refresh_token":"ghr_live","refresh_token_expires_in":15897600,"token_type":"bearer","scope":""}"#;
 
-/// gh's OAuth app's token: no expiry, no refresh token.
 pub(crate) const GH_OAUTH_TOKEN: &str = r#"{"access_token":"gho_x","token_type":"bearer","scope":"repo,read:org"}"#;
 
-/// A device-flow provider: `/device` answers a code, `/token` is pending
-/// once, asks to slow down once, then issues GitHub's app user token.
 pub(crate) fn device_provider() -> (u16, crate::broker::serve::tests::Seen) {
     device_provider_issuing(GITHUB_TOKEN)
 }
 
-/// [`device_provider`] issuing `token` (a JSON reply).
 pub(crate) fn device_provider_issuing(token: &'static str) -> (u16, crate::broker::serve::tests::Seen) {
     let polls = AtomicUsize::new(0);
     crate::broker::serve::tests::upstream_server(move |head, body| {
@@ -124,11 +116,9 @@ fn github_token_replies() {
     assert_eq!((r.expires_at, r.refresh_expires_at), (Some(UNIX + 28800), Some(UNIX + 15897600)));
     assert_eq!((r.token_url.as_str(), r.client_id.as_str()), ("https://x/t", "Iv1.c"));
 
-    // GitHub's errors come with a 200.
     let e = reply(parse_token_reply(200, JSON, br#"{"error":"slow_down","error_description":"Too many","interval":10}"#));
     let e = e.err().unwrap();
     assert_eq!((e.code.as_str(), e.description.as_deref(), e.interval), ("slow_down", Some("Too many"), Some(10)));
-    // And a form when not asked for JSON.
     let form = Some("application/x-www-form-urlencoded; charset=utf-8");
     let t = reply(parse_token_reply(200, form, b"access_token=gho_x&scope=repo%2Cgist&token_type=bearer")).ok().unwrap();
     assert_eq!((t.access_token.expose(), t.scope.as_deref(), t.expires_in), ("gho_x", Some("repo,gist"), None));
@@ -140,7 +130,6 @@ fn github_token_replies() {
 fn rfc6749_replies_and_refusals() {
     let e = reply(parse_token_reply(400, JSON, br#"{"error":"invalid_grant","error_description":"bad\ncode"}"#));
     assert_eq!(e.err().unwrap().to_string(), "invalid_grant (bad\\ncode)", "control characters escaped");
-    // A string `expires_in`, as some providers send.
     let t = reply(parse_token_reply(200, None, br#"{"access_token":"a","expires_in":"3600","token_type":"Bearer"}"#));
     assert_eq!(t.ok().unwrap().expires_in, Some(3600));
 
@@ -153,6 +142,14 @@ fn rfc6749_replies_and_refusals() {
     ] {
         let err = format!("{:#}", parse_token_reply(status, JSON, body).err().unwrap());
         assert!(err.contains(wants) && !err.contains("sekrit"), "{err}");
+    }
+}
+
+#[test]
+fn only_https_urls_without_control_characters_reach_the_opener() {
+    assert!(openable("https://github.com/login/device"));
+    for url in ["http://github.com/login/device", "file:///etc/passwd", "javascript:alert(1)", "https://x/\u{1b}[31m", "https://x/\n", "-https://x"] {
+        assert!(!openable(url), "{url:?}");
     }
 }
 
@@ -171,7 +168,6 @@ fn base64url_and_pkce() {
         assert_eq!(base64url(raw.as_bytes()), want);
     }
     assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
-    // RFC 7636 appendix B.
     let octets = [
         116, 24, 223, 180, 151, 153, 224, 37, 79, 250, 96, 125, 216, 173, 187, 186, 22, 212, 37, 77, 105, 214, 191, 240,
         91, 88, 5, 88, 83, 132, 141, 121,
@@ -229,8 +225,6 @@ fn token() -> Reply {
     parse_token_reply(200, JSON, GITHUB_TOKEN.as_bytes()).unwrap()
 }
 
-/// `device::poll` over `replies`, in order: what it ended in, and the
-/// sleeps between.
 fn run_poll(a: &Authorization, replies: Vec<Reply>) -> (Result<TokenSet>, Vec<u64>) {
     let mut clock = FakeClock::new();
     let mut replies = replies.into_iter();
@@ -244,8 +238,6 @@ fn the_device_poll_waits_slows_down_and_ends() {
     assert_eq!(out.unwrap().access_token.expose(), "ghu_live");
     assert_eq!(slept, [5, 5]);
 
-    // `slow_down` adds 5 s, or takes the provider's interval when longer,
-    // and it sticks.
     let replies = vec![err("slow_down", None), err("slow_down", Some(30)), err("authorization_pending", None), token()];
     let (out, slept) = run_poll(&auth(900, None), replies);
     assert!(out.is_ok());
@@ -261,7 +253,6 @@ fn the_device_poll_waits_slows_down_and_ends() {
         assert!(e.contains(wants), "{code}: {e}");
     }
 
-    // Past `expires_in` it stops without asking again.
     let (out, slept) = run_poll(&auth(12, Some(5)), vec![err("authorization_pending", None), err("authorization_pending", None)]);
     assert!(out.err().unwrap().to_string().contains("the code expired"));
     assert_eq!(slept, [5, 5, 5]);
@@ -313,8 +304,6 @@ fn device_login_end_to_end() {
     assert_eq!((field(&poll, "client_id"), field(&poll, "device_code")), (Some("Iv1.mine"), Some("dev-123")));
 }
 
-/// gh's own app: the code request carries the scope; the token has no
-/// expiry and no refresh token, which the renewer leaves alone.
 #[test]
 fn device_login_with_a_scope_and_a_token_that_never_expires() {
     let (port, seen) = device_provider_issuing(GH_OAUTH_TOKEN);
@@ -389,8 +378,6 @@ fn authorize_urls() {
     assert!(u.ends_with("&code_challenge_method=S256&scope=repo%20read%3Aorg"), "{u}");
 }
 
-/// Plays the browser: a stray request, one with a forged state, then the
-/// provider's redirect with the code.
 pub(crate) fn browser_opener(challenge: Arc<Mutex<Option<String>>>) -> impl FnMut(&str) + Send + 'static {
     move |url: &str| {
         let query = form_decode(url.split_once('?').unwrap().1);
@@ -416,8 +403,6 @@ pub(crate) fn browser_opener(challenge: Arc<Mutex<Option<String>>>) -> impl FnMu
     }
 }
 
-/// A token endpoint for the authorization code: `the-code` with the
-/// verifier matching the challenge the browser carried.
 pub(crate) fn code_provider(challenge: Arc<Mutex<Option<String>>>) -> (u16, crate::broker::serve::tests::Seen) {
     crate::broker::serve::tests::upstream_server(move |head, body| {
         let f = form(body);

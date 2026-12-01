@@ -15,6 +15,18 @@ An instance the user stops after autostart stays stopped until the next boot.
 `autostart = "runtime"` instead carries a runtime `--restart unless-stopped`
 policy where the backend has one.
 
+- The boot is recorded before acting, so a start that keeps failing can't
+  retrigger on every invocation; the next boot retries. It is not recorded
+  when no sandbox has `autostart` (adding it later this boot must still take
+  effect), when the runtime is unreachable (every inspect would read as "no
+  such container", so acting would print misleading notes and burn the
+  pass), or when the claim under the state lock fails (acting without the
+  record would repeat on every invocation). Of two racing passes only one
+  claims.
+- Restart policy: `autostart = "runtime"` uses `unless-stopped` so a container
+  the user stopped stays stopped across a runtime restart. `autostart` isn't
+  hashed for drift, so a flip is applied in place on start rather than
+  requiring a rebuild.
 - Why: automations must come back after a reboot without the user running
   anything, and the daemon (or their next command) brings them back with the
   full start path (helper install, `postStartCommand`, bridges).
@@ -42,6 +54,30 @@ no durable command queue (notify, by contrast, is queued). Git questions are
 answered by the host through [host git](../instances/decisions.md#host-git), so
 host paths never reach a container.
 
+- `ensure` of an existing child only (re)starts it: a changed `branch` is
+  ignored, a given `--env` replaces its saved env (not merged, so a
+  dispatcher can drop a variable) before the op, and a done child is
+  cleared. A new child is in its dispatcher's profile, never another:
+  refused rather than defaulted. A child being materialized or failed is
+  reported, never started. After a start `ensure` waits (bounded) for the
+  ssh-agent bridge, so "ensured" means ssh works in the next `exec`; a relay
+  that isn't ready is a `note`, not a failure. `done` is idempotent and keeps
+  its original since.
+- Subprocess hygiene: each op subprocess gets its own process group (a
+  timeout kills docker and git grandchildren too), a null stdin (every
+  prompt takes its non-TTY default and git can't ask on the daemon's
+  terminal), `--in-process` (it never lazy-starts a daemon) and the daemon's
+  own backend rather than a re-run of detection. Wall-clock limits apply
+  because the host-wide control lock is held meanwhile. A container's helper
+  picks the size and duration of its output, so execs and git calls are
+  captured, never inherited, and bounded.
+- A response body for the event ops stays under a cap with room for the
+  response encoding, which escapes backslashes and newlines again; the rest
+  stays pending for the next call.
+- A waiting `events` takes the store's stamp and generation before reading,
+  so a write in between only costs one more read and two writes inside one
+  mtime tick still read. `branches` gives git full refs, so a branch name
+  can't read as an option.
 - Why: a dispatcher is container code with power over the host, so the grant
   must come from the user's config and re-checking it on every request lets a
   config edit revoke or narrow that power at once.

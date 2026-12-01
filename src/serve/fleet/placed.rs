@@ -1,26 +1,27 @@
 //! The daemon's `run` verb placed (docs/architecture/daemon/fleet.md,
-//! *Placement*; fleet step 3c): a `run` that names no `machine` and asks
-//! for it (`place`, `run --place`: [`asked`]; fleet plan decision 38) goes
-//! where [`place::place`] says among this host, every
-//! machine whose link is up (ssh or inbound) and every routed machine a
-//! path reaches (fleet plan decision 60). On a
-//! machine, its sandbox's code moves first, into this host's fleet root
-//! there (`code::prepare`; [`fleet_root`] says where that is), then the
-//! request is forwarded as a `machine` one would be, in the moved config
-//! root.
+//! *Placement*): a `run` that names no `machine` and asks for it (`place`,
+//! `run --place`: [`asked`]) goes where [`place::place`] says among this
+//! host, every machine whose link is up and every routed machine a path
+//! reaches. On a machine, its sandbox's code moves first, into this host's
+//! fleet root there (`code::prepare`; [`fleet_root`]), then the request is
+//! forwarded as a `machine` one would be, in the moved config root. A run
+//! the user typed without `place` runs here: nothing asks the control plane
+//! or probes a worker's capacity for it, and [`worth_placing`] spares a host
+//! with no machine reachable even a `capacity.get`.
 //!
-//! Pure but for the `prepare` the daemon passes [`decide`]: the
-//! candidates ([`candidates`], each worker's fresh `capacity.get` answer
-//! over its saved report, [`with_fresh`]), the cheap check that placing
-//! can matter ([`worth_placing`]), the request the worker gets
-//! ([`forwarded`]), its answer tagged ([`tag_answer`]) and the lines the
-//! verb's output starts with.
+//! Pure but for the `prepare` the daemon passes [`decide`]: the candidates
+//! ([`candidates`], each worker's fresh `capacity.get` answer over its saved
+//! report, [`with_fresh`]), the request the worker gets ([`forwarded`]), its
+//! answer tagged ([`tag_answer`]) and the lines the verb's output starts
+//! with.
 //!
-//! On a member (fleet plan decision 31) the control plane decides: the member sends
-//! `fleet.place` ([`PlaceParams`]: its spec, capacity and the machines it
-//! reaches, over a link or a route), the control plane scores those it reaches too
-//! among them ([`for_member`]) and answers a [`PlaceAnswer`], and the
-//! member moves the code and forwards over its own paths ([`by_control_plane`]).
+//! On a member the control plane decides: the member sends `fleet.place`
+//! ([`PlaceParams`]: its spec, capacity and the machines it reaches), the
+//! control plane scores those it reaches too among them ([`for_member`]) and
+//! answers a [`PlaceAnswer`], and the member moves the code and forwards over
+//! its own paths ([`by_control_plane`]). The moved checkout has no remote, so
+//! a `--branch` the source checkout doesn't have starts at the branch the
+//! bundle carried ([`start_point`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -38,63 +39,35 @@ use crate::serve::capacity::Capacity;
 use crate::serve::snapshots::{Machine, Routed};
 use crate::serve::verbs;
 
-/// The machines placement may pick besides this host: every one, whatever
-/// its kind (the candidates are every neighbor); [`place::reachable`]
-/// keeps those whose link is up.
 pub fn workers(machines: &[Machine]) -> impl Iterator<Item = &Machine> {
     machines.iter()
 }
 
-/// This host's fleet root on a machine, from its `roots.list` answer over
-/// the link (the row flagged `fleet`, `fleet::lent::with_fleet_root`):
-/// where placement moves code to. `None` when none is flagged.
 pub fn fleet_root(rows: &[RootCandidate]) -> Option<PathBuf> {
     rows.iter().find(|r| r.fleet).map(|r| r.root.clone())
 }
 
-/// How long a worker's `capacity.get` (its dial, hello and answer) may
-/// take before its saved report is used instead.
 pub const CAPACITY_WAIT: Duration = Duration::from_secs(2);
 
-/// How long a member waits for the control plane's `fleet.place` answer once its
-/// hello is through: the control plane asks its own machines' `capacity.get` first,
-/// each up to twice [`CAPACITY_WAIT`].
 pub const PLACE_WAIT: Duration = Duration::from_secs(6);
 
-/// Whether the `run` request `params` asks to be placed (`place`, `run
-/// --place`). A run the user typed without it runs on this host, whose
-/// config it names (fleet plan decision 38): nothing asks the control plane or
-/// probes a worker's capacity for it.
 pub fn asked(params: &Value) -> bool {
     params.get("place").and_then(Value::as_bool) == Some(true)
 }
 
-/// A placed run whose sandbox has `ties` (`code::ties`, fleet plan decision
-/// 40) runs here with a note naming them, before the control plane is asked or any
-/// worker scored; none: placement goes on (`None`).
 pub fn tied(ties: &[String]) -> Option<Placed> {
     (!ties.is_empty()).then(|| Placed::LocalWithNote(format!("note: not placed: {}; running here", ties.join(", "))))
 }
 
-/// The workers placement asks for a fresh report: the reachable ones
-/// (their link up, or a `routed` one a path reaches), whatever their saved
-/// report says.
 pub fn reachable_workers(machines: &[Machine], routed: &[Routed]) -> Vec<String> {
     let direct = workers(machines).filter(|m| place::reachable(m.state)).map(|m| m.name.clone());
     direct.chain(routed.iter().filter(|r| place::reachable(r.state)).map(|r| r.name.clone())).collect()
 }
 
-/// Whether placing can pick anything but this host: some machine is
-/// reachable. Checked first (no I/O: the links' and the graph's last
-/// states), so a host with no machine linked pays nothing, not even a
-/// `capacity.get`.
 pub fn worth_placing(machines: &[Machine], routed: &[Routed]) -> bool {
     !reachable_workers(machines, routed).is_empty()
 }
 
-/// `c` with its machine's fresh report, when one came: its capacity
-/// replaces the saved report's (pure). None came (a timeout, an error):
-/// the saved one stands.
 pub fn with_fresh(c: Candidate, fresh: Option<&Capacity>) -> Candidate {
     match fresh {
         Some(f) => Candidate { capacity: Some(f.clone()), ..c },
@@ -102,10 +75,6 @@ pub fn with_fresh(c: Candidate, fresh: Option<&Capacity>) -> Candidate {
     }
 }
 
-/// The GPU need placement places `sandbox` of `config` by: required when
-/// it or one of its services requires one, else optional when any asks
-/// for one, else none. A service that doesn't resolve is the run's to
-/// report.
 pub fn gpu_need(config: &Config, sandbox: &ResolvedSandbox) -> Option<GpuNeed> {
     let own = sandbox.properties.host_requirements.as_ref().and_then(|h| h.gpu_need());
     let services = sandbox.properties.services.iter().flatten().filter_map(|name| {
@@ -119,9 +88,6 @@ pub fn gpu_need(config: &Config, sandbox: &ResolvedSandbox) -> Option<GpuNeed> {
     }
 }
 
-/// What placement places: `sandbox` with its GPU need `gpu` ([`gpu_need`]),
-/// its hashes from `root`'s snapshot (`instances.snapshot` params; none
-/// known: no image locality), asked for on this host, pinned nowhere.
 pub fn spec(sandbox: &str, gpu: Option<GpuNeed>, root: Option<&Value>) -> Spec {
     let row = root
         .and_then(|r| r.get("sandboxes")?.as_array()?.iter().find(|s| s.get("name").and_then(Value::as_str) == Some(sandbox)));
@@ -137,9 +103,6 @@ pub fn spec(sandbox: &str, gpu: Option<GpuNeed>, root: Option<&Value>) -> Spec {
     }
 }
 
-/// This host (its `capacity`, its watched roots' snapshots `local_roots`),
-/// every worker among `machines` and every `routed` machine, each with its
-/// `fresh` report by name ([`with_fresh`]).
 pub fn candidates(
     spec: &Spec,
     capacity: Option<Capacity>,
@@ -154,62 +117,36 @@ pub fn candidates(
     out
 }
 
-/// What the request asked that placement reads.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Ask<'a> {
-    /// `--branch`.
     pub branch: Option<&'a str>,
-    /// `--base`.
     pub base: Option<&'a str>,
 }
 
-/// Where a `run` goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Placed {
-    /// Here, as without a fleet.
     Local,
-    /// Here, after placement picked a worker the sandbox can't move to
-    /// (or a member's control plane couldn't place it, or the sandbox is tied here,
-    /// [`tied`]): this note first in the verb's output.
     LocalWithNote(String),
-    /// Here, where a member's control plane placed it: the control plane's [`lines`] first.
     Here(Vec<String>),
-    /// On worker `name`, in its copy of the config root `root`; `base` is
-    /// the `--base` it gets ([`start_point`]); `lines` start the output;
-    /// `folder` is what the sandbox's `folder` repo moved as, for the
-    /// placement's record (`placements.json`, fetch-back).
     Worker { name: String, root: PathBuf, base: Option<String>, lines: Vec<String>, folder: Option<MovedFolder> },
-    /// Moving the code failed: the verb fails with this, it doesn't run
-    /// anywhere else.
     Failed(String),
 }
 
-/// The sandbox's `folder` repo as [`moved`] sent it: its first folder and
-/// repo of a [`Prepared`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MovedFolder {
-    /// The checkout here.
     pub local: PathBuf,
-    /// Its path on the worker.
     pub remote: PathBuf,
     pub branch: String,
-    /// The repo's identity.
     pub repo: String,
 }
 
 impl MovedFolder {
-    /// `prepared`'s `folder` repo: its first folder with the first repo
-    /// sent (`code::send` keeps them in the offer's order, `folder` first).
     pub fn of(prepared: &Prepared) -> Option<MovedFolder> {
         let ((local, remote, branch), sent) = prepared.folders.first().zip(prepared.sent.first())?;
         (sent.host == *local).then(|| MovedFolder { local: local.clone(), remote: remote.clone(), branch: branch.clone(), repo: sent.id.clone() })
     }
 }
 
-/// Where `run` goes: here when placement picks this host; here with a note
-/// naming why when nothing qualifies (a required GPU no candidate lends, or
-/// this host a driver); else `prepare(worker)` moves the code there, and its
-/// answer decides: there, here with a note (`NotMovable`), or failed.
 pub fn decide(
     ask: &Ask,
     spec: &Spec,
@@ -224,10 +161,6 @@ pub fn decide(
     moved(ask, name, lines(&placement), prepare)
 }
 
-/// Placement picked worker `name` (`lines` start the output once there):
-/// `prepare(name)` moves the code, and its answer decides: there (its
-/// notes after `lines`), here with a note (`NotMovable`), or failed. Shared by a control plane's own placement
-/// ([`decide`]) and a member's placed by the control plane ([`by_control_plane`]).
 pub fn moved(ask: &Ask, name: &str, lines: Vec<String>, prepare: impl FnOnce(&str) -> Result<Prepared, Unprepared>) -> Placed {
     match prepare(name) {
         Err(Unprepared::NotMovable(why)) => Placed::LocalWithNote(format!("note: not placed on {name}: {why}; running here")),
@@ -265,7 +198,6 @@ pub struct PlaceParams {
 }
 
 impl PlaceParams {
-    /// A member's ask: `spec` as [`spec`] built it.
     pub fn of(spec: &Spec, capacity: Capacity, reachable: Vec<String>) -> PlaceParams {
         let spec = PlaceSpec {
             sandbox: spec.sandbox.clone(),
@@ -299,23 +231,11 @@ pub struct PlaceAnswer {
     pub lines: Vec<String>,
 }
 
-/// The control plane's machines `fleet.place` from `from` asks a fresh
-/// `capacity.get`: those it reaches ([`reachable_workers`]: a link up
-/// here, or a route), that the requester reaches too (`ask.reachable`),
-/// the requester itself left out (it sent its own).
 pub fn member_workers(ask: &PlaceParams, from: &str, machines: &[Machine], routed: &[Routed]) -> Vec<String> {
     reachable_workers(machines, routed).into_iter().filter(|m| m != from && ask.reachable.contains(m)).collect()
 }
 
-/// The control plane's placement of member `from`'s run (pure): the candidates are
-/// the requester (its own `capacity`, its image as the control plane's view of its
-/// rows shows; `place`'s [`place::REQUESTER`] bias), the control plane `control_plane` itself
-/// (`capacity`, its watched roots `control_plane_roots`) and each of
-/// [`member_workers`] (among `machines` and the control plane's `routed` ones) with
-/// its `fresh` report. Every candidate is named as
-/// the control plane knows it, the control plane by its member name, so the answer's lines
-/// read the same on the member.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "placement reads the ask, the caller and every capacity source at once")]
 pub fn for_member(
     ask: &PlaceParams,
     from: &str,
@@ -336,7 +256,6 @@ pub fn for_member(
         pinned: None,
         gpu: ask.spec.gpu,
     };
-    // The request came over its link: reachable, whatever the last state.
     let asker = match machines.iter().find(|m| m.name == from) {
         Some(m) => Candidate { reachable: true, capacity: Some(ask.capacity.clone()), ..Candidate::from_machine(&spec, m) },
         None => Candidate { machine: requester.clone(), reachable: true, capacity: Some(ask.capacity.clone()), has_image: false, has_repo: false },
@@ -364,20 +283,12 @@ pub fn for_member(
     Ok(PlaceAnswer { on, machine: name.clone(), lines: lines(&placement) })
 }
 
-/// Why a member's control plane didn't place its run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unplaced {
-    /// Its link is down, or the call didn't make it or timed out.
     Unreachable(String),
-    /// It answered an error (or an answer this host can't read).
     Refused(String),
 }
 
-/// A member's `run` as control plane `control_plane` answered it (`reachable`: the machines
-/// this host reaches, [`reachable_workers`]): here (the control plane's lines
-/// first), or on a worker this host reaches, `prepare` moving the code
-/// there as for a control plane's own placement ([`moved`]). No answer, or a worker
-/// this host can't reach: here, with a note naming the control plane.
 pub fn by_control_plane(
     ask: &Ask,
     control_plane: &str,
@@ -401,11 +312,6 @@ pub fn by_control_plane(
     moved(ask, &name, a.lines, prepare)
 }
 
-/// The worker's `--base`: the user's, else, for a `--branch` the source
-/// checkout doesn't have (a new branch), the branch the bundle carried
-/// (the source checkout's current one, `code::offer`), so the new branch
-/// starts at that tip. The moved checkout has no remote to start one
-/// from, and its `HEAD` is whichever branch first landed there.
 pub fn start_point(ask: &Ask, prepared: &Prepared) -> Option<String> {
     if let Some(base) = ask.base {
         return Some(base.to_string());
@@ -417,9 +323,6 @@ pub fn start_point(ask: &Ask, prepared: &Prepared) -> Option<String> {
     }
 }
 
-/// `placed on <worker> (<reasons>)`, then each warning
-/// (`warning: <worker>: over cap: …`); the over-cap note is the warning's,
-/// not repeated among the reasons.
 pub fn lines(p: &Placement) -> Vec<String> {
     let reasons: Vec<&str> = p.reasons.iter().map(String::as_str).filter(|r| !r.starts_with("over cap")).collect();
     let mut out = vec![if reasons.is_empty() {
@@ -431,10 +334,6 @@ pub fn lines(p: &Placement) -> Vec<String> {
     out
 }
 
-/// The `run` request `params` as worker `worker` gets it: `machine` set
-/// (the daemon forwards it as a `machine` request), `root` its copy of the
-/// config root, no `place` (it runs there, never placed again), `base`
-/// when [`start_point`] gave one.
 pub fn forwarded(mut params: Value, worker: &str, root: &Path, base: Option<&str>) -> Value {
     if let Some(p) = params.as_object_mut() {
         p.insert("machine".into(), json!(worker));
@@ -447,8 +346,6 @@ pub fn forwarded(mut params: Value, worker: &str, root: &Path, base: Option<&str
     params
 }
 
-/// A placed run's answer with `machine` (the worker) in its result, so the
-/// client names the instance where it is (`lap/web-2`).
 pub fn tag_answer(mut r: crate::serve::proto::Response, worker: &str) -> crate::serve::proto::Response {
     if let Some(Value::Object(result)) = &mut r.result {
         result.insert("machine".into(), json!(worker));
@@ -456,9 +353,6 @@ pub fn tag_answer(mut r: crate::serve::proto::Response, worker: &str) -> crate::
     r
 }
 
-/// The client's [`verbs::Peer`] with `machine` (the worker) added to each
-/// `progress`: the CLI learns where the instance is before the answer (its
-/// Ctrl-C cancels it there, its name prints qualified).
 pub struct Tagged<'a> {
     pub inner: &'a dyn verbs::Peer,
     pub machine: &'a str,
@@ -494,6 +388,11 @@ mod tests {
     use crate::serve::snapshots::LinkState;
 
     const G: u64 = 1 << 30;
+
+    #[test]
+    fn the_members_wait_covers_the_control_planes_two_rounds_of_capacity_asks() {
+        assert!(PLACE_WAIT >= 2 * CAPACITY_WAIT);
+    }
 
     #[test]
     fn a_tied_sandbox_runs_here_with_its_ties_named() {
@@ -547,7 +446,6 @@ mod tests {
                 assert!(!worth_placing(&[worker("m", kind, down, roomy())], &[]), "{kind:?} {down:?}: its link is down");
             }
         }
-        // No saved report: asked afresh either way.
         assert!(worth_placing(&[worker("lap", MachineKind::Inbound, Connected, None)], &[]));
         let all = [
             worker("a", MachineKind::Inbound, Connected, None),
@@ -564,7 +462,6 @@ mod tests {
         let row = |root: &str, fleet| RootCandidate { root: root.into(), sandboxes: vec![], error: None, fleet, copy: None, home: false };
         assert_eq!(fleet_root(&[row("/own", false), row("/d/fleet/control_plane", true)]), Some(PathBuf::from("/d/fleet/control_plane")));
         assert_eq!(fleet_root(&[row("/own", false)]), None);
-        // As the wire has it: absent is unflagged.
         let rows: Vec<RootCandidate> = serde_json::from_value(json!([
             {"root": "/own", "sandboxes": [], "error": null},
             {"root": "/d/fleet/control_plane", "sandboxes": [], "error": null, "fleet": true},
@@ -575,7 +472,6 @@ mod tests {
         crate::serve::dts::assert_matches("RootCandidate", &serde_json::to_value(&rows[0]).unwrap());
     }
 
-    /// A fresh `capacity.get` answer over the saved report; none: the saved one.
     #[test]
     fn a_fresh_report_replaces_the_saved_one() {
         let s = spec("web", None, None);
@@ -586,7 +482,6 @@ mod tests {
         assert_eq!(c.capacity.as_ref(), Some(&fresh));
         let c = with_fresh(Candidate::from_machine(&s, &m), None);
         assert_eq!(c.capacity.as_ref(), Some(&saved));
-        // Through `candidates`, by name; the fresh one decides the placement.
         let neutral = worker("lap", MachineKind::Inbound, LinkState::Connected, None);
         let stale = candidates(&s, None, &[], std::slice::from_ref(&neutral), &[], &BTreeMap::new());
         assert_eq!(decide(&Ask::default(), &s, &stale, |_| unreachable!()), Placed::Local, "neutral both: this host's bias");
@@ -595,8 +490,6 @@ mod tests {
         assert!(matches!(decide(&Ask::default(), &s, &c, |_| Ok(prepared("main"))), Placed::Worker { .. }));
     }
 
-    /// A required GPU nothing takes runs here, saying why (the run itself
-    /// then refuses it unless this host has one).
     #[test]
     fn a_required_gpu_nothing_takes_runs_here_with_why() {
         let s = spec("web", Some(GpuNeed::Required), None);
@@ -628,8 +521,6 @@ mod tests {
         let want = [("this host", true), ("srv", true), ("lap", true), ("nb", true), ("off", false)];
         assert_eq!(names, want.map(|(n, r)| (n.to_string(), r)));
 
-        // A control plane's view of its machines (on a member) adds no candidate of
-        // itself: those are the routed ones (`Handle::routed`), passed apart.
         let mut control_plane = worker("k", MachineKind::Ssh, LinkState::Connected, None);
         control_plane.fleet = Some(Arc::new(json!({"machines": [{"name": "x", "state": "connected"}], "instances": []})));
         let seen = candidates(&spec("web", None, None), None, &[], std::slice::from_ref(&control_plane), &[], &BTreeMap::new());
@@ -637,7 +528,6 @@ mod tests {
         assert_eq!(reachable_workers(std::slice::from_ref(&control_plane), &[]), ["k"]);
         assert_eq!(c[0].capacity.as_ref().map(|c| c.running), Some(2));
 
-        // An inbound or ssh machine with more room wins over a busy host.
         let over = Some(Caps { instances: Some(1), ..Caps::default() });
         for kind in [MachineKind::Inbound, MachineKind::Ssh] {
             let roomy = [worker("m", kind, LinkState::Connected, Some(cap(28, 0, None)))];
@@ -651,10 +541,6 @@ mod tests {
         Routed { name: name.into(), via: Some("k".into()), state, capacity, ..Routed::default() }
     }
 
-    /// Routed machines (no link of their own, a path in the graph) are
-    /// workers too: reachable while a path starts with a link up here,
-    /// scored by the control-plane view's capacity or a fresh one, picked and moved
-    /// to like any other.
     #[test]
     fn routed_machines_are_candidates() {
         let machines = [worker("k", MachineKind::Ssh, LinkState::Connected, None)];
@@ -668,7 +554,6 @@ mod tests {
         assert_eq!(names, [("this host", true, false), ("k", true, false), ("b", true, false), ("far", false, false)].map(|(n, r, i)| (n.to_string(), r, i)));
         assert_eq!(c[3].capacity.as_ref().map(|c| c.running), Some(0), "the control-plane view's report");
 
-        // A busy host, b roomy by its fresh report: placed on b, moved there.
         let over = Some(Caps { instances: Some(1), ..Caps::default() });
         let fresh = BTreeMap::from([("b".to_string(), cap(28, 0, None))]);
         let c = candidates(&s, Some(cap(4, 3, over.clone())), &[], &[], &r, &fresh);
@@ -677,13 +562,10 @@ mod tests {
             Ok(prepared("main"))
         });
         assert!(matches!(&placed, Placed::Worker { name, .. } if name == "b"), "{placed:?}");
-        // Unreachable, however roomy: never picked.
         let c = candidates(&s, Some(cap(4, 3, over)), &[], &[], &r[1..], &BTreeMap::new());
         assert_eq!(decide(&Ask::default(), &s, &c, |_| unreachable!()), Placed::Local);
     }
 
-    /// On the control plane: a member's run may go to a machine the control plane reaches over
-    /// a route, when the member reaches it too (it says so in `reachable`).
     #[test]
     fn the_control_plane_places_on_a_routed_machine_both_reach() {
         let over = Some(Caps { instances: Some(1), ..Caps::default() });
@@ -694,13 +576,10 @@ mod tests {
         let fresh = BTreeMap::from([("b".to_string(), cap(30, 0, None)), ("c".to_string(), cap(31, 0, None))]);
         let got = for_member(&a, "lap", "box", cap(4, 3, over), &[], &machines, &r, &fresh).unwrap();
         assert_eq!((got.on, got.machine.as_str()), (PlaceOn::Machine, "b"));
-        // The member moves the code there: b is among what it reaches.
         let Placed::Worker { name, .. } = by_control_plane(&Ask::default(), "box", Ok(got), &a.reachable, |_| Ok(prepared("main"))) else { panic!() };
         assert_eq!(name, "b");
     }
 
-    /// The decision over (request, candidates), `prepare` faked: what it
-    /// was asked and what it answered.
     #[test]
     fn the_decision() {
         let over = Some(Caps { instances: Some(1), ..Caps::default() });
@@ -717,15 +596,12 @@ mod tests {
         let s = spec("web", None, None);
         let ask = Ask::default();
 
-        // This host has more room: here, nothing moved.
         assert_eq!(decide(&ask, &s, &idle_here(), ok("main")), Placed::Local);
         assert!(asked.borrow().is_empty());
 
-        // The worker wins: moved, then there.
         let Placed::Worker { name, root, base, lines, folder } = decide(&ask, &s, &busy_here(), ok("main")) else { panic!() };
         assert_eq!((name.as_str(), root, base), ("lap", PathBuf::from("/fleet/control_plane/roots/0123456789abcdef/cfg"), None));
         assert_eq!(folder, None, "no repo sent");
-        // With its repo sent: the record's folder.
         let sent = |_: &str| {
             let p = prepared("main");
             let sent = crate::serve::fleet::code::Sent { id: "fedcba9876543210".into(), host: "/w/web".into(), refs: Default::default() };
@@ -743,22 +619,18 @@ mod tests {
         );
         assert_eq!(lines, ["placed on lap (mem 87% free, disk 50% free, cpu 100% free)"]);
         assert_eq!(*asked.borrow(), ["lap"]);
-        // The move's notes (the control-plane mirror's) follow the placement's lines.
         let noted = |_: &str| Ok(Prepared { notes: vec!["note: the control plane has no copy".into()], ..prepared("main") });
         let Placed::Worker { lines, .. } = decide(&ask, &s, &busy_here(), noted) else { panic!() };
         assert_eq!(lines, ["placed on lap (mem 87% free, disk 50% free, cpu 100% free)", "note: the control plane has no copy"]);
 
-        // A sandbox that can't move: here, with the note.
         let not_movable = |_: &str| Err(Unprepared::NotMovable("/w/web has a detached HEAD".into()));
         assert_eq!(
             decide(&ask, &s, &busy_here(), not_movable),
             Placed::LocalWithNote("note: not placed on lap: /w/web has a detached HEAD; running here".into())
         );
-        // A move that fails: the verb fails, nowhere else.
         let failed = |_: &str| Err(Unprepared::Failed(anyhow::anyhow!("transfer refused: full")));
         assert_eq!(decide(&ask, &s, &busy_here(), failed), Placed::Failed("cannot place on lap: transfer refused: full".into()));
 
-        // Every candidate over a cap: the best, warned.
         let over_mem = Some(Caps { mem: Some(G), ..Caps::default() });
         let all_over = candidates(&s, Some(cap(4, 3, over.clone())), &[], &[worker("lap", MachineKind::Inbound, LinkState::Connected, Some(cap(28, 0, over_mem)))], &[], &BTreeMap::new());
         let Placed::Worker { lines, .. } = decide(&ask, &s, &all_over, ok("main")) else { panic!() };
@@ -769,9 +641,6 @@ mod tests {
         n.iter().map(|s| s.to_string()).collect()
     }
 
-    /// The control plane's side of `fleet.place`: the requester (its own report, the
-    /// bias), the control plane (by its member name) and the control plane's connected machines
-    /// the requester also links to, each with its fresh report.
     #[test]
     fn the_control_plane_places_a_members_run() {
         let over = Some(Caps { instances: Some(1), ..Caps::default() });
@@ -782,40 +651,33 @@ mod tests {
             worker("nb", MachineKind::Inbound, LinkState::Connected, None),
             worker("off", MachineKind::Ssh, LinkState::Unreachable, None),
         ];
-        // Asked afresh: the control plane's connected ones lap reaches, never lap itself.
         let a = ask(cap(4, 3, over.clone()), &["box", "srv", "off", "lap"]);
         assert_eq!(member_workers(&a, "lap", &machines, &[]), ["srv"]);
 
-        // A busy requester (its own report, not the control plane's saved one), a roomy control plane.
         let none = BTreeMap::new();
         let busy_srv = BTreeMap::from([("srv".to_string(), cap(2, 6, over.clone()))]);
         let got = for_member(&a, "lap", "box", cap(28, 0, None), &[], &machines, &[], &busy_srv).unwrap();
         assert_eq!((got.on, got.machine.as_str()), (PlaceOn::ControlPlane, "box"));
         assert_eq!(got.lines, ["placed on box (mem 87% free, disk 50% free, cpu 100% free)"]);
 
-        // A roomy requester: it stays there, the bias among its reasons.
         let a = ask(cap(28, 0, None), &["box"]);
         let got = for_member(&a, "lap", "box", cap(28, 0, None), &[], &machines, &[], &none).unwrap();
         assert_eq!((got.on, got.machine.as_str()), (PlaceOn::Requester, "lap"));
         assert!(got.lines[0].starts_with("placed on lap (") && got.lines[0].contains("requester's host"), "{:?}", got.lines);
 
-        // Another machine, roomier by its fresh report, which lap links to.
         let a = ask(cap(4, 3, over.clone()), &["box", "srv"]);
         let roomy_srv = BTreeMap::from([("srv".to_string(), cap(30, 0, None))]);
         let got = for_member(&a, "lap", "box", cap(4, 3, over.clone()), &[], &machines, &[], &roomy_srv).unwrap();
         assert_eq!((got.on, got.machine.as_str()), (PlaceOn::Machine, "srv"));
-        // One lap doesn't link to is no candidate, however roomy.
         let a = ask(cap(4, 3, over.clone()), &["box"]);
         let got = for_member(&a, "lap", "box", cap(16, 1, None), &[], &machines, &[], &roomy_srv).unwrap();
         assert_eq!(got.on, PlaceOn::ControlPlane);
 
-        // Every candidate over a cap: the best, warned by name.
         let a = ask(cap(4, 3, over.clone()), &["box"]);
         let got = for_member(&a, "lap", "box", cap(28, 2, over.clone()), &[], &[], &[], &none).unwrap();
         assert_eq!(got.machine, "box");
         assert_eq!(got.lines[1], "warning: box: over cap: instances 2/1");
 
-        // The wire, both ways.
         let params = serde_json::to_value(&a).unwrap();
         assert_eq!(serde_json::from_value::<PlaceParams>(params.clone()).unwrap(), a);
         crate::serve::dts::assert_matches("FleetPlaceParams", &params);
@@ -830,8 +692,6 @@ mod tests {
         assert_eq!(crate::serve::dts::union_members("FleetPlaceOn"), on);
     }
 
-    /// A required GPU travels in `fleet.place`: the control plane places it
-    /// only where one is lent, or on the requester when it has one.
     #[test]
     fn the_control_plane_places_a_members_gpu() {
         use crate::serve::capacity::GpuReport;
@@ -839,20 +699,16 @@ mod tests {
         let gpu_spec = |need| Spec { gpu: Some(need), ..spec("web", None, None) };
         let machines = [worker("srv", MachineKind::Ssh, LinkState::Connected, None)];
         let fresh = BTreeMap::from([("srv".to_string(), with_gpu(cap(4, 3, None), true))]);
-        // A roomy requester and control plane without one: the lent GPU on srv.
         let a = PlaceParams::of(&gpu_spec(GpuNeed::Required), cap(28, 0, None), names(&["box", "srv"]));
         let got = for_member(&a, "lap", "box", cap(28, 0, None), &[], &machines, &[], &fresh).unwrap();
         assert_eq!((got.on, got.machine.as_str()), (PlaceOn::Machine, "srv"));
-        // The requester's own GPU, lent or not.
         let a = PlaceParams::of(&gpu_spec(GpuNeed::Required), with_gpu(cap(4, 3, None), false), names(&["box", "srv"]));
         let got = for_member(&a, "lap", "box", cap(28, 0, None), &[], &machines, &[], &BTreeMap::new()).unwrap();
         assert_eq!(got.on, PlaceOn::Requester);
-        // None anywhere: no place, each with why.
         let a = PlaceParams::of(&gpu_spec(GpuNeed::Required), cap(28, 0, None), names(&["box"]));
         let e = for_member(&a, "lap", "box", with_gpu(cap(28, 0, None), false), &[], &machines, &[], &BTreeMap::new()).unwrap_err();
         assert_eq!(e.to_string(), "no machine takes new work (lap: no GPU, box: GPU not lent)");
 
-        // The wire: lowercase, `null` without one.
         let params = serde_json::to_value(PlaceParams::of(&gpu_spec(GpuNeed::Optional), cap(4, 3, None), names(&["box"]))).unwrap();
         assert_eq!(params["spec"]["gpu"], "optional");
         assert_eq!(serde_json::from_value::<PlaceParams>(params.clone()).unwrap().spec.gpu, Some(GpuNeed::Optional));
@@ -885,7 +741,6 @@ mod tests {
         assert_eq!(need("hostRequirements.gpu = \"optional\"\nservices = [\"gpu\"]"), Some(GpuNeed::Required));
     }
 
-    /// The member's side: the control plane's answer, or why none came.
     #[test]
     fn a_member_runs_where_the_control_plane_says() {
         let ask = Ask::default();
@@ -915,7 +770,6 @@ mod tests {
             by_control_plane(&ask, "box", Err(Unplaced::Refused("fleet.place: denied".into())), &reach, ok),
             Placed::LocalWithNote("note: the control plane `box` didn't place it (fleet.place: denied): running here".into())
         );
-        // A sandbox that can't move to the control plane's pick: here, as on the control plane.
         let not_movable = |_: &str| Err(Unprepared::NotMovable("/w/web has a detached HEAD".into()));
         assert_eq!(
             by_control_plane(&ask, "box", answer(PlaceOn::ControlPlane, "box"), &reach, not_movable),
@@ -924,8 +778,6 @@ mod tests {
         assert_eq!(*asked.borrow(), ["box", "srv"]);
     }
 
-    /// Only `run --place` is placed: a typed run's request (no `place`,
-    /// or `false`) runs here without asking anyone.
     #[test]
     fn only_a_place_request_is_placed() {
         assert!(asked(&json!({"root": "/w/cfg", "sandbox": "web", "place": true})));
@@ -937,12 +789,9 @@ mod tests {
     #[test]
     fn a_new_branch_starts_at_the_bundled_tip() {
         let ask = |branch, base| Ask { branch, base };
-        // Origin has it: the bundle carried it, no base needed.
         assert_eq!(start_point(&ask(Some("feature"), None), &prepared("feature")), None);
-        // A new one: the bundle carried the checkout's branch, its start.
         assert_eq!(start_point(&ask(Some("new-one"), None), &prepared("main")).as_deref(), Some("main"));
         assert_eq!(start_point(&ask(None, None), &prepared("main")), None);
-        // The user's `--base` stays theirs.
         assert_eq!(start_point(&ask(Some("new-one"), Some("v1")), &prepared("main")).as_deref(), Some("v1"));
     }
 
@@ -950,7 +799,6 @@ mod tests {
     fn the_worker_gets_the_request_in_its_root() {
         let params = json!({"root": "/w/cfg", "env": {}, "sandbox": "web", "branch": "new-one", "base": null, "place": true});
         let p = forwarded(params, "lap", Path::new("/fleet/control_plane/roots/h/cfg"), Some("main"));
-        // No `place`: the worker runs it, never places it again.
         assert_eq!(
             p,
             json!({"root": "/fleet/control_plane/roots/h/cfg", "env": {}, "sandbox": "web", "branch": "new-one", "base": "main", "machine": "lap"})

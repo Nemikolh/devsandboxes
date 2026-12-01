@@ -9,22 +9,16 @@ use super::{State, Thread};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum View {
-    /// Waiting on the user ([`Thread::needs_you`]): the default, and what the
-    /// badges count.
     #[default]
     NeedsYou,
     Active,
     Done,
-    /// Everything, archived threads and read notify records included.
     All,
 }
 
 impl View {
     pub const ALL: [View; 4] = [View::NeedsYou, View::Active, View::Done, View::All];
 
-    /// Whether `t` belongs in this view. Archived threads (their owner is
-    /// gone) are history and only show in All; so do read notify records,
-    /// which have no state to file them under.
     pub fn shows(self, t: &Thread) -> bool {
         match self {
             View::NeedsYou => t.needs_you(),
@@ -34,7 +28,6 @@ impl View {
         }
     }
 
-    /// The wire name (kebab-case, like [`State::as_str`]).
     pub fn as_str(self) -> &'static str {
         match self {
             View::NeedsYou => "needs-you",
@@ -52,6 +45,7 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inbox::Kind;
 
     #[test]
     fn wire_names_round_trip() {
@@ -59,5 +53,20 @@ mod tests {
             assert_eq!(View::parse(v.as_str()), Some(v));
         }
         assert_eq!(View::parse("needs_you"), None);
+    }
+
+    #[test]
+    fn archived_threads_and_read_notify_records_show_only_in_all() {
+        let thread = |state, archived| Thread { kind: Kind::Thread, state: Some(state), archived, ..Thread::default() };
+        let shown_in = |t: &Thread| View::ALL.into_iter().filter(|v| v.shows(t)).collect::<Vec<_>>();
+
+        assert_eq!(shown_in(&thread(State::Active, true)), [View::All]);
+        assert_eq!(shown_in(&thread(State::Done, true)), [View::All]);
+        assert_eq!(shown_in(&thread(State::NeedsYou, true)), [View::All]);
+        assert_eq!(shown_in(&thread(State::Active, false)), [View::Active, View::All]);
+
+        let notify = |unread| Thread { kind: Kind::Notify, unread, ..Thread::default() };
+        assert_eq!(shown_in(&notify(false)), [View::All]);
+        assert_eq!(shown_in(&notify(true)), [View::NeedsYou, View::All]);
     }
 }

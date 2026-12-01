@@ -1,17 +1,14 @@
 //! `placements.json`, next to `state.toml`: the runs this host placed on
-//! other machines (docs/architecture/daemon/fleet.md, *Fetch-back*; fleet
-//! plan decision 76). Fetch-back lands a placed instance's work in the local
-//! checkout its placement came from, and that checkout is known only from
-//! here, never from what the worker says.
+//! other machines (docs/architecture/daemon/fleet.md, *Fetch-back*).
+//! Fetch-back lands a placed instance's work in the local checkout its
+//! placement came from, and that checkout is known only from here, never
+//! from what the worker says.
 //!
 //! Only the daemon writes it: `placed_run` adds an entry once a forwarded
-//! run's answer names its instance (a repeat placement of the same name on
-//! the same machine replaces it), and drops it once an `rm` of that
-//! instance typed here is answered `ok` (`serve::daemon`'s `remote_rm`; one
-//! removed any other way stays). Every write is a
-//! read-modify-write under an exclusive lock on the sibling
-//! `placements.lock`, written to a temp file and renamed
-//! (`serve::locked_file`), as two daemons can overlap during a handoff.
+//! run's answer names its instance, and `remote_rm` drops it once an `rm` of
+//! that instance typed here is answered `ok`. Every write is a
+//! read-modify-write under an exclusive lock (`serve::locked_file`), as two
+//! daemons can overlap during a handoff.
 
 use std::path::{Path, PathBuf};
 
@@ -22,18 +19,12 @@ pub const VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
-    /// The worker, by the name this host knows it by (`Placed::Worker`'s).
     pub machine: String,
-    /// The instance's name there (the run's answer).
     pub instance: String,
     pub sandbox: String,
-    /// The local config root the run was typed against.
     pub root: PathBuf,
-    /// The local checkout of the sandbox's `folder` the code came from.
     pub folder: PathBuf,
-    /// Where that folder is on the worker.
     pub remote: PathBuf,
-    /// The repo's identity (`code::repo::identity`) when it was sent.
     pub repo: String,
     pub branch: String,
 }
@@ -46,7 +37,6 @@ struct Doc {
     placements: Vec<Entry>,
 }
 
-/// `placements.json` next to the `state.toml` at `state`.
 pub fn path_next_to(state: &Path) -> PathBuf {
     state.with_file_name("placements.json")
 }
@@ -66,7 +56,6 @@ pub fn serialize(entries: &[Entry]) -> Result<String> {
     Ok(text)
 }
 
-/// The saved entries; a missing file is none.
 pub fn load(path: &Path) -> Result<Vec<Entry>> {
     match std::fs::read_to_string(path) {
         Ok(text) => parse(&text).with_context(|| format!("invalid {}", path.display())),
@@ -75,26 +64,19 @@ pub fn load(path: &Path) -> Result<Vec<Entry>> {
     }
 }
 
-/// Read-modify-write under the exclusive lock; saves only when `f` changed
-/// the entries. A file that doesn't parse fails the update rather than
-/// being overwritten.
 pub fn update<T>(path: &Path, f: impl FnOnce(&mut Vec<Entry>) -> T) -> Result<T> {
     crate::serve::locked_file::update(path, load, |e| serialize(e), f)
 }
 
-/// Add `entry`, replacing one of the same machine and instance.
 pub fn record(entries: &mut Vec<Entry>, entry: Entry) {
     entries.retain(|e| !(e.machine == entry.machine && e.instance == entry.instance));
     entries.push(entry);
 }
 
-/// Drop the entry of `machine` and `instance`, if any.
 pub fn remove(entries: &mut Vec<Entry>, machine: &str, instance: &str) {
     entries.retain(|e| !(e.machine == machine && e.instance == instance));
 }
 
-/// The entry `machine/instance` names; with no `machine`, the one placed
-/// instance of that name, if exactly one. Why none, for the caller.
 pub fn find<'a>(entries: &'a [Entry], machine: Option<&str>, instance: &str) -> Result<&'a Entry, String> {
     let matches: Vec<&Entry> = entries.iter().filter(|e| e.instance == instance && machine.is_none_or(|m| e.machine == m)).collect();
     match (matches.as_slice(), machine) {
@@ -153,7 +135,6 @@ mod tests {
         update(&path, |e| record(e, Entry { branch: "feature".into(), ..entry("lap", "web-2") })).unwrap();
         let got = load(&path).unwrap();
         assert_eq!(got, vec![entry("box", "web-2"), Entry { branch: "feature".into(), ..entry("lap", "web-2") }]);
-        // A no-op doesn't write.
         let other = dir.join("sub/placements.json");
         update(&other, |_| ()).unwrap();
         assert!(!other.exists());

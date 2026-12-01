@@ -3,7 +3,8 @@
 //! is for (credential-broker, *`credentials.toml`*; github-and-sentry-access,
 //! *The claim contract*). Local only: this host is its credentials' home.
 //! The secret comes by paste, the device flow or the browser's OAuth login,
-//! per the claim's `login` (docs/architecture/credentials/login.md).
+//! per the claim's `login` (docs/architecture/credentials/login.md). The order
+//! of the steps is in docs/architecture/credentials/decisions.md, *Login order*.
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
@@ -25,41 +26,23 @@ pub struct Args {
     pub kind: Option<String>,
     pub profiles: Vec<String>,
     pub yes: bool,
-    /// `paste`, `device` or `browser`: one of the claim's methods.
     pub method: Option<String>,
-    /// The OAuth app to log in to instead of the claim's (one the home
-    /// owns), required when the claim names none; kept in the token
-    /// record, not the claim.
     pub client_id: Option<String>,
-    /// The user or org a paste login's token page prefills as the token's
-    /// resource owner.
     pub owner: Option<String>,
-    /// A broad credential: its token may be one of the claim's
-    /// `tokens.broad`, reaching every repo the account can.
     pub broad: bool,
-    /// The orgs a new credential reaches, by slug, for a claim with an org
-    /// fence.
     pub orgs: Vec<String>,
 }
 
-/// What the OAuth logins reach beyond the terminal, a seam for tests.
 pub(crate) struct Flows {
-    /// Called only once an OAuth method is picked.
     pub http: Box<dyn Fn() -> Result<Http>>,
     pub clock: Box<dyn Clock>,
-    /// Whether a browser opens on this host: the browser login's redirect
-    /// lands on this host's loopback.
     pub browser: bool,
     pub open: Box<dyn FnMut(&str)>,
     pub browser_timeout: Duration,
-    /// The authority dialed for a claim's upstream host: the host itself,
-    /// a local server in tests.
     pub authority: Box<dyn Fn(&str) -> String>,
 }
 
 impl Flows {
-    /// Pages open in `profile`'s browser where `profiles.toml` maps it, as
-    /// container URLs do (`open::open_argv`), else with the system opener.
     fn host(profile: Option<String>, term: &mut dyn Term) -> Flows {
         let os = std::env::consts::OS;
         let profiles = match &profile {
@@ -109,15 +92,11 @@ impl oauth::Ui for TermUi<'_> {
     }
 }
 
-/// The terminal side of `login` and `access approve`, a seam for tests.
 pub(crate) trait Term {
-    /// Whether stdin is a terminal to ask on.
     fn tty(&self) -> bool;
     fn show(&mut self, text: &str);
     fn choose(&mut self, question: &str, choices: &[Choice], default: usize) -> Result<Answer>;
-    /// `question` under `tree`, the details it is about.
     fn review(&mut self, tree: Vec<Node>, question: &str, choices: &[Choice], default: usize) -> Result<Answer>;
-    /// The secret from stdin: unechoed on a terminal, else all of it.
     fn secret(&mut self, prompt: &str) -> Result<Secret>;
 }
 
@@ -156,8 +135,6 @@ impl Term for Stdio {
     }
 }
 
-/// `text`'s lines styled by what they start with. By prefix so the callers
-/// stay one plain `show`, which the tests' `Script` records as is.
 fn styled(text: &str, style: Style) -> String {
     const CREATE: &str = "Create the token at ";
     style
@@ -177,12 +154,10 @@ fn styled(text: &str, style: Style) -> String {
         .collect()
 }
 
-/// Stdin's terminal with echo off (line editing kept) until dropped.
 struct EchoOff(libc::termios);
 
 impl EchoOff {
     fn new() -> Result<EchoOff> {
-        // SAFETY: tcgetattr fills the struct on success; it is read only then.
         let mut term: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut term) } != 0 {
             return Err(std::io::Error::last_os_error()).context("cannot read the terminal's mode");
@@ -202,7 +177,6 @@ impl Drop for EchoOff {
     }
 }
 
-/// `<data>/devsandbox` over the process env.
 pub(crate) fn data_dir() -> Result<std::path::PathBuf> {
     crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
 }
@@ -221,9 +195,6 @@ pub fn login(args: Args) -> Result<()> {
     Ok(())
 }
 
-/// The profile whose browser login pages open in: the credential's only
-/// profile, the existing `entry`'s, else among the `--profile` `flags` of a
-/// new one. Several or every profile: none.
 fn login_profile(entry: Option<&Entry>, flags: &[String]) -> Option<String> {
     let profiles = match entry {
         Some(e) => e.profiles.as_deref()?,
@@ -235,9 +206,6 @@ fn login_profile(entry: Option<&Entry>, flags: &[String]) -> Option<String> {
     }
 }
 
-/// The claims of the feature `reference`: an OCI ref, or a local folder
-/// (`./…`, `../…`, `/…`, as a config writes it) resolved against the
-/// current dir.
 fn feature_claims(reference: &str) -> Result<Vec<Claim>> {
     let source = crate::features::FeatureSource::parse(reference)?;
     let cwd = std::env::current_dir().context("cannot read the current dir")?;
@@ -248,8 +216,6 @@ fn feature_claims(reference: &str) -> Result<Vec<Claim>> {
     Ok(feature.metadata.credentials)
 }
 
-/// The claim of `claims` the credential `name` is for: `kind`'s, else the
-/// only one, else the one whose kind is `name`.
 fn pick(claims: Vec<Claim>, name: &str, kind: Option<&str>) -> Result<Claim> {
     let kinds = || claims.iter().map(|c| format!("`{}`", c.kind)).collect::<Vec<_>>().join(", ");
     if let Some(kind) = kind {
@@ -278,7 +244,6 @@ fn method_name(login: &Login) -> &'static str {
     }
 }
 
-/// A device or browser login whose claim names no OAuth app.
 fn needs_client_id(login: &Login) -> bool {
     matches!(login, Login::Device { client_id: None, .. } | Login::Browser { client_id: None, .. })
 }
@@ -290,8 +255,6 @@ fn client_id_required(login: &Login, kind: &str) -> anyhow::Error {
     )
 }
 
-/// A `broad` login only with `broad` (`--broad`), which takes no other but
-/// paste.
 fn fits(login: &Login, broad: bool) -> bool {
     login.broad() == broad || matches!(login, Login::Paste { .. })
 }
@@ -299,8 +262,6 @@ fn fits(login: &Login, broad: bool) -> bool {
 const TTY_ORDER: [&str; 3] = ["device", "browser", "paste"];
 const PIPED_ORDER: [&str; 3] = ["paste", "device", "browser"];
 
-/// The first login of each method in `order` that works here: browser
-/// only where a browser opens, a login needing `--client-id` only with one.
 fn usable<'a>(logins: &'a [Login], order: &[&str], client_id: bool, broad: bool, browser: bool) -> Vec<&'a Login> {
     order
         .iter()
@@ -310,10 +271,6 @@ fn usable<'a>(logins: &'a [Login], order: &[&str], client_id: bool, broad: bool,
         .collect()
 }
 
-/// The login method: `wanted` if the claim lists it, else the first of
-/// the claim's that works here ([`usable`]), in this order: off a terminal
-/// paste (stdin), device, browser; on one device, browser, paste. A claim's
-/// own order isn't kept (its version sorts them).
 fn choose<'a>(
     logins: &'a [Login],
     wanted: Option<&str>,
@@ -366,10 +323,6 @@ fn choose<'a>(
     bail!("the `{kind}` claim logs in by {}: {}", listed(), crate::NOT_SUPPORTED_YET)
 }
 
-/// What a terminal's method question offers: [`usable`] in its terminal
-/// order, less what the flags rule out, so a pick never fails their
-/// checks: `--client-id` paste, `--owner` all but a paste with a token
-/// page.
 fn offered(logins: &[Login], client_id: bool, broad: bool, browser: bool, owner: bool) -> Vec<&Login> {
     let page = |l: &Login| matches!(l, Login::Paste { create: Some(_), .. }) && !broad;
     let mut offered = usable(logins, &TTY_ORDER, client_id, broad, browser);
@@ -389,8 +342,6 @@ fn method_choice(login: &Login) -> Choice {
     Choice::new(name).hint(crate::open::printable(&hint)).hotkey(name.chars().next().expect("a name"))
 }
 
-/// `picked` unless `offered` has another to pick, then the user's pick,
-/// `picked` preselected.
 fn pick_method<'a>(term: &mut dyn Term, name: &str, offered: &[&'a Login], picked: &'a Login) -> Result<&'a Login> {
     if offered.len() < 2 {
         return Ok(picked);
@@ -417,9 +368,6 @@ fn check_owner(owner: &str) -> Result<()> {
     Ok(())
 }
 
-/// `--org`'s slugs, deduped case-insensitively (the fence matches them so),
-/// the first spelling kept. An all-digit value is refused: the fence reads
-/// one as an id, never a slug.
 fn org_slugs(flags: &[String]) -> Result<Vec<String>> {
     let mut slugs: Vec<String> = Vec::new();
     for slug in flags {
@@ -437,13 +385,8 @@ fn org_slugs(flags: &[String]) -> Result<Vec<String>> {
     Ok(slugs)
 }
 
-/// GitHub's cap on a token's name.
 const TOKEN_NAME_MAX: usize = 40;
 
-/// The page a paste login's `create` opens: its `url` with the token's
-/// name, description and owner prefilled and, with `permissions`, every
-/// permission the granted scopes (the claim's within `max`; unset: all)
-/// ask, at the highest level any of them asks.
 fn create_url(
     create: &Create,
     scopes: &BTreeMap<String, Scope>,
@@ -473,8 +416,6 @@ fn create_url(
     format!("{}?{}", create.url, oauth::form_encode(&params))
 }
 
-/// The secret by `login`'s method; `page`: where a paste login's token is
-/// created ([`create_url`]).
 fn obtain(
     login: &Login,
     name: &str,
@@ -488,7 +429,6 @@ fn obtain(
     };
     match login {
         Login::Paste { hint, .. } => {
-            // Piped, the secret exists already: no page to send the user to.
             if let Some(url) = page
                 && term.tty()
             {
@@ -531,32 +471,19 @@ fn obtain(
     }
 }
 
-/// What the claim's `check` route said of a token.
 #[derive(Debug, PartialEq)]
 enum Checked {
-    /// A 401, as the broker's `check_401` reads it: a 403 may be a rate
-    /// limit or an org policy, not a bad token.
     Refused,
-    /// `shows`: the claim's `checkShows` field; `expires_at`: its expiry
-    /// header's (unix seconds).
     Valid { shows: Option<String>, expires_at: Option<u64> },
-    /// Anything else: says nothing of the token.
     Unknown(String),
 }
 
-/// The claim's `check` call with `token` in its first slot, as the broker
-/// makes it (`check_401`): method, URL on the first upstream at
-/// `authority`, headers, whether that upstream is private. `None`: no
-/// check, or no slot.
 fn check_request(pinned: &Pinned, token: &str, authority: &dyn Fn(&str) -> String) -> Option<(&'static str, String, Vec<Header>, bool)> {
     let Some(Route::Http { method, path }) = &pinned.check else { return None };
     let (url, headers, private) = credentialed(pinned, path, token, authority)?;
     Some((method.as_str(), url, headers, private))
 }
 
-/// A call to `path` on the claim's first upstream at `authority` with
-/// `token` in its first slot: URL, headers, whether that upstream is
-/// private. `None`: no slot or no upstream.
 fn credentialed(pinned: &Pinned, path: &str, token: &str, authority: &dyn Fn(&str) -> String) -> Option<(String, Vec<Header>, bool)> {
     let slot = pinned.inject.first()?;
     let upstream = pinned.upstreams.first()?;
@@ -576,8 +503,6 @@ fn credentialed(pinned: &Pinned, path: &str, token: &str, authority: &dyn Fn(&st
     Some((url, headers, upstream.private))
 }
 
-/// The check's answer. A 2xx's body is read for `checkShows` only; a
-/// missing or non-string field shows nothing.
 fn read_check(pinned: &Pinned, status: u16, headers: &[Header], body: &[u8]) -> Checked {
     match status {
         401 => Checked::Refused,
@@ -594,7 +519,6 @@ fn read_check(pinned: &Pinned, status: u16, headers: &[Header], body: &[u8]) -> 
     }
 }
 
-/// `None` when the claim has no check.
 fn check_token(pinned: &Pinned, token: &str, flows: &Flows) -> Option<Checked> {
     let (method, url, headers, private) = check_request(pinned, token, &*flows.authority)?;
     let answer = (flows.http)().and_then(|http| http.fetch(method, &url, &headers, private));
@@ -604,19 +528,14 @@ fn check_token(pinned: &Pinned, token: &str, flows: &Flows) -> Option<Checked> {
     })
 }
 
-/// What the claim's `orgs.resolve` said of an org with the token.
 #[derive(Debug, PartialEq)]
 enum OrgChecked {
     Reachable,
-    /// A 403 or 404: the account isn't in it, or the token doesn't reach it.
     Unreachable(u16),
-    /// A 401, as [`Checked::Refused`].
     Refused,
     Unknown(String),
 }
 
-/// A 2xx counts only with an id in `orgs.id`: that's what the broker's
-/// fence later learns from the same route.
 fn read_org(orgs: &claim::Orgs, status: u16, body: &[u8]) -> OrgChecked {
     match status {
         401 => OrgChecked::Refused,
@@ -627,7 +546,6 @@ fn read_org(orgs: &claim::Orgs, status: u16, body: &[u8]) -> OrgChecked {
     }
 }
 
-/// `orgs.resolve` for `slug`, sent as [`check_token`] sends the check.
 fn check_org(pinned: &Pinned, orgs: &claim::Orgs, slug: &str, token: &str, flows: &Flows) -> OrgChecked {
     let Some(path) = crate::broker::orgs::resolve_path(orgs, slug) else {
         unreachable!("org_slugs keeps only one-segment slugs")
@@ -641,7 +559,6 @@ fn check_org(pinned: &Pinned, orgs: &claim::Orgs, slug: &str, token: &str, flows
     }
 }
 
-/// Returns the line to print.
 pub(crate) fn login_at(
     data: &Path,
     args: &Args,
@@ -695,8 +612,6 @@ pub(crate) fn login_at(
         bail!("credential `{name}` is a `{kind}` credential, not `{k}`");
     }
 
-    // What decides the login method: the claim about to be approved, else
-    // the one already approved.
     let deciding = match (&candidate, existing.as_ref().and_then(Entry::latest_approved)) {
         (Some(c), _) => c,
         (None, Some(v)) => v,
@@ -719,8 +634,6 @@ pub(crate) fn login_at(
         check_client_id(id)?;
     }
     let page_of = |login: &Login| match login {
-        // Its page makes a narrow token; a broad paste is a token at hand
-        // (`gh auth token`).
         Login::Paste { create: Some(create), .. } if !args.broad => {
             let profiles = match &existing {
                 Some(e) => e.profiles.as_deref(),
@@ -743,7 +656,6 @@ pub(crate) fn login_at(
     if let Some(c) = approving {
         approve_or_refuse(term, args.yes, shown.fold(c.short()), &format!("Approve this claim for `{name}`?"))?;
     }
-    // A broad entry's reach was agreed when it was made.
     if args.broad && existing.is_none() {
         term.show(&format!(
             "warning: `{name}` is broad: its token reaches every repo your account can access. The broker refuses writes \
@@ -752,8 +664,6 @@ pub(crate) fn login_at(
         ));
         approve_or_refuse(term, args.yes, Vec::new(), &format!("Make `{name}` a broad credential?"))?;
     }
-    // Asked after the approvals: a refused claim never asks for a method.
-    // `--yes` approves; it doesn't pick.
     let login = match &args.method {
         None if term.tty() => {
             let offered = offered(&pinned.login, args.client_id.is_some(), args.broad, flows.browser, args.owner.is_some());
@@ -769,15 +679,12 @@ pub(crate) fn login_at(
     let (whose, expires_at) = match check_token(&pinned, record.access_token().expose(), flows) {
         None => (None, None),
         Some(Checked::Refused) => bail!("the token was refused by {host} (401): nothing changed"),
-        // A home may be offline.
         Some(Checked::Unknown(why)) => {
             term.show(&format!("warning: cannot check the token, stored unchecked: {}\n", crate::open::printable(&why)));
             (None, None)
         }
-        // An OAuth record carries its own expiry.
         Some(Checked::Valid { shows, expires_at }) => (shows, expires_at.filter(|_| matches!(record, Record::Static { .. }))),
     };
-    // A slug the token can't reach would only ever be refused upstream.
     if let Some(fence) = &pinned.orgs {
         for slug in &orgs {
             match check_org(&pinned, fence, slug, record.access_token().expose(), flows) {
@@ -791,7 +698,6 @@ pub(crate) fn login_at(
             }
         }
     }
-    // The secret first: a claim approved without one serves nothing.
     Store::in_data(data).put(name, &record)?;
     let profiles = (!args.profiles.is_empty()).then(|| args.profiles.clone());
     let approved = home::update(&path, |h: &mut Home| {
@@ -814,8 +720,6 @@ pub(crate) fn login_at(
     })
 }
 
-/// Shown wherever a credential under an org fence ends up naming no orgs:
-/// the broker refuses its org routes from then on.
 pub(crate) fn no_orgs_note(name: &str, path: &Path) -> String {
     format!(
         "`{name}` names no orgs, so the broker refuses its org routes until `orgs` is set in {} \
@@ -824,8 +728,6 @@ pub(crate) fn no_orgs_note(name: &str, path: &Path) -> String {
     )
 }
 
-/// The pending version `login` without `--feature` approves; `None` when
-/// nothing is pending but a version is approved (a re-login).
 fn pending_one(name: &str, entry: Option<&Entry>, path: &Path) -> Result<Option<Version>> {
     let Some(entry) = entry else {
         bail!(
@@ -850,9 +752,6 @@ fn pending_one(name: &str, entry: Option<&Entry>, path: &Path) -> Result<Option<
     }
 }
 
-/// `--yes` approves; else ask on a terminal, under `tree` when it has
-/// one, and refuse off one. Unasked, `tree` is still shown: what `--yes`
-/// approved, or what a later `--yes` would.
 pub(crate) fn approve_or_refuse(term: &mut dyn Term, yes: bool, tree: Vec<Node>, question: &str) -> Result<()> {
     if yes || !term.tty() {
         let lines = crate::ask::fold::Fold::new(tree).plain_lines(Style::plain());
@@ -868,7 +767,6 @@ pub(crate) fn approve_or_refuse(term: &mut dyn Term, yes: bool, tree: Vec<Node>,
     Ok(())
 }
 
-/// Approve or Refuse, Refuse preselected; a cancel refuses.
 pub(crate) fn approved(term: &mut dyn Term, tree: Vec<Node>, question: &str) -> Result<bool> {
     let choices = [Choice::new("Approve").hotkey('a'), Choice::new("Refuse").hotkey('r')];
     let answer = if tree.is_empty() { term.choose(question, &choices, 1)? } else { term.review(tree, question, &choices, 1)? };
@@ -881,13 +779,8 @@ pub(crate) mod tests {
     use crate::credentials::home::tests::sentry;
     use std::path::PathBuf;
 
-    /// A scripted answer that cancels the question, as Esc does.
     pub(crate) const ESC: &str = "<esc>";
 
-    /// A scripted terminal: answers in order, each the label of the choice
-    /// picked (or [`ESC`]); everything shown kept, a review's tree as the
-    /// plain fallback prints it, each question's choices and default in
-    /// `asked`.
     pub(crate) struct Script {
         pub tty: bool,
         pub answers: Vec<String>,
@@ -945,7 +838,6 @@ pub(crate) mod tests {
         dir
     }
 
-    /// Flows that refuse to reach any network.
     pub(crate) fn offline() -> Flows {
         Flows {
             http: Box::new(|| bail!("no network in this test")),
@@ -1025,12 +917,10 @@ pub(crate) mod tests {
         assert_eq!(e.profiles.as_deref(), Some(&["work".to_string()][..]));
         assert_eq!(e.approved_claim(&sentry().version()), Some(sentry().canonical().as_str()));
 
-        // Again with the same feature: nothing to approve, the secret only.
         let mut term = Script::new(false, &[], Some("tok-2"));
         let done = login_at(&data, &args("sentry-work"), Some(vec![sentry()]), &mut term).unwrap();
         assert!(done.ends_with("secret replaced"), "{done}");
         assert!(term.shown.starts_with("warning: cannot check the token, stored unchecked: no network in this test\nnote: `sentry-work` names no orgs"), "{}", term.shown);
-        // And without one, which clears a broken mark.
         let at = home::Broken { at: "2026-11-21T10:00:00Z".into(), reason: "refused".into() };
         home::mark_broken(&home::path(&data), "sentry-work", at).unwrap();
         let mut term = Script::new(false, &[], Some("tok-3"));
@@ -1155,13 +1045,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// gh's own app's device login: a broad token, a scope.
     fn broad_device(port: u16) -> Login {
         let Login::Device { device_url, token_url, .. } = device(port) else { unreachable!() };
         Login::Device { client_id: Some("178c6fc778ccc68e1d6a".into()), device_url, token_url, scope: Some("repo read:org".into()), broad: true }
     }
 
-    /// A device login whose claim leaves the OAuth app to the home.
     fn home_device(port: u16) -> Login {
         let Login::Device { device_url, token_url, .. } = device(port) else { unreachable!() };
         Login::Device { client_id: None, device_url, token_url, scope: None, broad: false }
@@ -1259,8 +1147,6 @@ pub(crate) mod tests {
         assert_eq!(got, want);
     }
 
-    /// [`sentry`] logs in by paste or device: a terminal asks which, after
-    /// the approval, device preselected.
     #[test]
     fn a_terminal_asks_the_method_among_several() {
         let data = temp("ask-method");
@@ -1275,11 +1161,9 @@ pub(crate) mod tests {
         assert!(choices[1].hint.as_deref().unwrap().starts_with("paste a user auth token"), "{choices:?}");
         assert!(term.shown.contains("Approve this claim for `s`?Log in `s` by"), "{}", term.shown);
 
-        // --yes still asks; the pick is honored.
         let yes = Args { yes: true, ..args("s") };
         let err = login_at(&data, &yes, None, &mut Script::new(true, &["device"], None)).unwrap_err();
         assert!(err.to_string().contains("no network in this test"), "the device login: {err}");
-        // --method, or off a terminal: not asked.
         let paste = Args { method: Some("paste".into()), ..args("s") };
         let mut term = Script::new(true, &[], Some("sntryu_2"));
         login_at(&data, &paste, None, &mut term).unwrap();
@@ -1305,7 +1189,6 @@ pub(crate) mod tests {
         let err = login_at(&fresh, &args("s"), Some(vec![sentry()]), &mut term).unwrap_err();
         assert_eq!(err.to_string(), "no login method picked: nothing changed");
         assert!(!home::path(&fresh).exists() && !Store::in_data(&fresh).path().exists());
-        // Refused: never asked.
         let mut term = Script::new(true, &["Refuse"], None);
         login_at(&fresh, &args("s"), Some(vec![sentry()]), &mut term).unwrap_err();
         assert_eq!(term.asked.len(), 1);
@@ -1319,14 +1202,10 @@ pub(crate) mod tests {
             browser: true,
             open: Box::new(open),
             browser_timeout: Duration::from_secs(20),
-            // Nothing listens there: the check fails fast, a warning.
             authority: Box::new(|_| "127.0.0.1:1".into()),
         }
     }
 
-    /// The device flow against a local provider, with the home's own app
-    /// for a claim naming none; a re-login by paste then replaces the
-    /// record and nothing else.
     #[test]
     fn device_login_stores_the_token_set_under_the_home_client_id() {
         use crate::credentials::oauth::tests::{FakeClock, UNIX, device_provider, field, form};
@@ -1390,8 +1269,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// gh's own device flow on a new broad credential: asked about, its
-    /// scope sent, its `gho_` stored with no expiry; the entry stays broad.
     #[test]
     fn a_broad_login_asks_then_takes_a_broad_token() {
         use crate::credentials::home::tests::github;
@@ -1415,7 +1292,6 @@ pub(crate) mod tests {
         assert_eq!(field(&form(&seen.lock().unwrap()[0].1), "scope"), Some("repo read:org"));
         assert!(home::load(&home::path(&data)).unwrap()["gh"].broad);
 
-        // A re-login keeps it broad, unasked; a plain one is refused.
         let piped = Args { broad: true, method: Some("paste".into()), ..args("gh") };
         let done = login_at(&data, &piped, None, &mut Script::new(false, &[], Some("gho_y"))).unwrap();
         assert!(done.ends_with("secret replaced"), "{done}");
@@ -1502,7 +1378,6 @@ pub(crate) mod tests {
         assert!(term.shown.contains(&format!("Create the token at {url}\n")), "{}", term.shown);
         assert!(term.shown.contains("check its resource owner is acme"), "{}", term.shown);
 
-        // The entry's `max` narrows the permissions; piped, nothing opens.
         home::update(&home::path(&data), |h| {
             h.get_mut("gh").unwrap().max = Some(vec!["user.read".into()]);
             Ok(())
@@ -1530,8 +1405,6 @@ pub(crate) mod tests {
 
     const EXPIRY: &str = "2026-12-01 10:00:00 UTC";
 
-    /// Offline flows whose claim upstreams are a local server answering
-    /// `answer` to every request.
     fn checked_by(answer: Vec<u8>) -> (Flows, crate::broker::serve::tests::Seen) {
         let (port, seen) = crate::broker::serve::tests::upstream_server(move |_, _| answer.clone());
         let mut f = offline();
@@ -1659,8 +1532,6 @@ pub(crate) mod tests {
         assert_eq!(read_check(&quiet, 200, &[], br#"{"login":"alice"}"#), valid(None, None));
     }
 
-    /// Flows whose claim upstream answers the check with `{}` and each
-    /// `orgs.resolve` of `/api/0/organizations/<slug>/` as `orgs` says.
     fn orgs_answered(orgs: &'static [(&'static str, u16, &'static str)]) -> (Flows, crate::broker::serve::tests::Seen) {
         let (port, seen) = crate::broker::serve::tests::upstream_server(move |head, _| {
             let org = orgs.iter().find(|(slug, ..)| head.starts_with(&format!("GET /api/0/organizations/{slug}/ ")));
@@ -1675,7 +1546,6 @@ pub(crate) mod tests {
         (f, seen)
     }
 
-    /// [`sentry`] without its org fence.
     fn unfenced() -> Claim {
         let mut c = sentry();
         c.pinned.orgs = None;

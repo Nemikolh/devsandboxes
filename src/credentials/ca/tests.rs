@@ -24,8 +24,6 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// A client trusting only `ca_pem` dials `host`, the server presenting
-/// `leaf`, over in-memory buffers; the client's verdict.
 fn handshake(ca_pem: &str, host: &str, leaf: &Leaf) -> Result<(), rustls::Error> {
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
@@ -90,7 +88,6 @@ fn a_leaf_for_a_covered_host_passes_a_client_trusting_only_the_ca() {
     for host in ["github.com", "api.github.com"] {
         handshake(ca.cert_pem().unwrap(), host, &ca.leaf(host).unwrap()).unwrap();
     }
-    // The leaf names its own host only.
     let leaf = ca.leaf("api.github.com").unwrap();
     invalid_cert(handshake(ca.cert_pem().unwrap(), "github.com", &leaf));
 }
@@ -106,6 +103,12 @@ fn the_client_enforces_the_name_constraints() {
     let ip = ca.mint("10.0.0.1", now).unwrap();
     let e = invalid_cert(handshake(ca.cert_pem().unwrap(), "10.0.0.1", &ip));
     assert!(format!("{e:?}").contains("NameConstraintViolation"), "{e:?}");
+}
+
+#[test]
+fn no_leaf_for_a_subdomain_the_name_constraints_admit() {
+    let (_, ca) = ca("subdomain", &["github.com"]);
+    assert!(ca.leaf("evil.github.com").is_err());
 }
 
 #[test]
@@ -160,7 +163,6 @@ fn a_new_host_reissues_over_the_same_key_and_old_leaves_still_chain() {
 
     handshake(ca.cert_pem().unwrap(), "github.com", &old_leaf).unwrap();
     handshake(ca.cert_pem().unwrap(), "sentry.io", &ca.leaf("sentry.io").unwrap()).unwrap();
-    // The old cert doesn't cover the new host.
     invalid_cert(handshake(&before, "sentry.io", &ca.leaf("sentry.io").unwrap()));
 }
 
@@ -212,7 +214,6 @@ fn leaves_are_backdated_for_a_lagging_clock() {
     let (_, ca) = ca("skew", &["github.com"]);
     let now = SystemTime::now();
     let pem = ca.cert_pem().unwrap();
-    // Minted on a host 12 hours ahead of the client.
     handshake(pem, "github.com", &ca.mint("github.com", now + Duration::from_secs(12 * 3600)).unwrap()).unwrap();
     let ahead = ca.mint("github.com", now + 2 * DAY).unwrap();
     let e = invalid_cert(handshake(pem, "github.com", &ahead));

@@ -112,6 +112,26 @@ approve` shows it), and
 the run is resent, once per credential (`with_answers`); a no is `run`'s
 refusal. The request env is the CLI's whole env (`caller_env`, non-UTF-8 vars dropped).
 
+While the request streams, `output` is printed as it comes (a closed
+pipe such as `| head` loses output, not the verb). `-d`, and rm's `ask`
+round, hold it back instead (`Streaming::held`) so stdout is the instance
+name alone (`NAME=$(devsandbox run -d web)`): a detached answer prints
+only the daemon's own `note:` stderr lines (`held_notes`), a `confirm`
+drops it (a resend follows), anything else replays it. A remote or placed
+`run` prints its instance name qualified (`m/web-2`) so it pastes into the
+next command; its stdout therefore goes out a line late (`Streaming::pending`),
+the name being the last line, known for sure only at the answer. `run
+--json`'s stdout is the record, unchanged. The first Ctrl-C with a name
+cancels by `instances.cancel` on a second connection; it hangs up
+instead when no daemon answers or the instance isn't building (`start`,
+`stop` and `rm` record no builder; the hang-up SIGINTs their group just the
+same). A daemon lost before the answer (handoff, crash) leaves the verb
+running orphaned: a local build with a known instance is followed through
+its build log and exits by its phase (`settled`), anything else can't be
+watched, and a machine's verb can't be followed from here (its build log is
+there). `stop`, `rm`, `service rebuild` and `gc` never send `detach`, so
+Ctrl-C cancels them.
+
 No daemon reachable, or one too old for verbs: one `warning:` line and the
 verb runs in the CLI's process as `--in-process` (`Done::InProcess`); `-d`
 refuses instead (`detach_needs_daemon` in `main.rs`). A verb aimed at a

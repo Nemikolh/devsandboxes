@@ -1,11 +1,11 @@
 // Pure helpers behind the examples collection: ordering, prev/next, related
 // lookups and the agent prompt. No `astro:content` import, so vitest can load it.
+// The frontmatter schema accepts only `EXAMPLE_ICONS`, and `ExampleIcon.astro`
+// maps each through a `Record<ExampleIconName, …>`, so a new icon name fails
+// `astro check` until mapped. Every agent prompt is framed by the same shared
+// items (read the skills, work out the specifics, validate, ask before
+// destructive actions), so all prompts stay consistent.
 
-/**
- * Lucide icons an example may name in its frontmatter. The schema accepts only
- * these, and `ExampleIcon.astro` maps each to its component through a
- * `Record<ExampleIconName, …>`, so a new name fails `astro check` until mapped.
- */
 export const EXAMPLE_ICONS = [
   'git-branch',
   'database',
@@ -18,7 +18,6 @@ export const EXAMPLE_ICONS = [
 
 export type ExampleIconName = (typeof EXAMPLE_ICONS)[number];
 
-/** The slice of an example entry these helpers need. */
 export interface ExampleMeta {
   id: string;
   data: {
@@ -31,20 +30,14 @@ export interface ExampleMeta {
   };
 }
 
-/** Reading order: `order`, then slug, so equal orders stay deterministic. */
 export function sortExamples<T extends ExampleMeta>(examples: T[]): T[] {
   return [...examples].sort((a, b) => a.data.order - b.data.order || a.id.localeCompare(b.id));
 }
 
-/** `EXAMPLE 03`-style number for the 0-based position in reading order. */
 export function exampleNumber(index: number): string {
   return String(index + 1).padStart(2, '0');
 }
 
-/**
- * Resolve `related` slugs against the collection. An unknown or self slug
- * throws, so a renamed example breaks the build instead of dropping a card.
- */
 export function resolveRelated<T extends ExampleMeta>(entry: T, all: T[]): T[] {
   return (entry.data.related ?? []).map((slug) => {
     const found = all.find((e) => e.id === slug);
@@ -57,21 +50,12 @@ export function resolveRelated<T extends ExampleMeta>(entry: T, all: T[]): T[] {
 export const SKILLS_URL = 'https://github.com/Nemikolh/devsandboxes/tree/main/skills';
 
 export interface AgentPromptSpec {
-  /** What the prompt sets up, a few words, shown on the copy button. */
   summary: string;
-  /** What to set up, one or two sentences. */
   goal: string;
-  /** The use-case-specific edits, in order. */
   steps: string[];
-  /** How to bring it up and check it once `devsandbox ls` is clean. */
   verify: string[];
 }
 
-/**
- * The full prompt: the use-case steps framed by the parts every example
- * shares (read the skills, work out the specifics, validate, ask before
- * destructive actions), so all prompts stay consistent.
- */
 export function buildAgentPrompt({ goal, steps, verify }: AgentPromptSpec): string {
   const items = [
     `Read the devsandbox-cli and config-toml-spec skills first (load them if they are installed, otherwise read them from ${SKILLS_URL}). Follow them over your own assumptions: unknown config keys are hard errors.`,

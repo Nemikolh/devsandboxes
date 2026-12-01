@@ -11,20 +11,29 @@
 //! The work happens in a forked child, so the caller's namespaces are
 //! untouched. [`enter_userns`] is the reusable core (the browser wrapper,
 //! `browser.rs`, enters one in place before its exec).
+//!
+//! `WRAPPED_ID` is the inner id `--as-root` maps the container's root to:
+//! non-root so Chrome keeps its sandbox, any fixed id works (nothing is
+//! looked up), and the browser wrapper uses the same one. A plain check at
+//! euid 0 fails up front (`ROOT_LINE`): Chromium refuses its sandbox there
+//! whatever namespaces could be made. `enter_userns` needs a single-threaded
+//! process and denies `setgroups` before the one-line maps (required before
+//! an unprivileged `gid_map`); the forked child is single-threaded too and
+//! only makes syscalls, writes stderr and exits. The raw clone passes a null
+//! stack, which makes it fork-like (the child returns on a copy of this
+//! stack), and its remaining args are all 0, so their per-arch order doesn't
+//! matter. The grandchild only `_exit(0)`s, so any other status is the
+//! clone's. Errnos not named are printed as numbers (Linux values, the same
+//! on x86_64 and aarch64).
 
 const USAGE: &str = "usage: devsbd userns check [--as-root]";
 
-/// The inner id `--as-root` maps the container's root to: non-root, so
-/// Chrome keeps its sandbox; any fixed id works, nothing is looked up.
-/// The browser wrapper uses the same id.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only the Linux `imp` maps the container's root to it"))]
 pub const WRAPPED_ID: u32 = 1001;
 
-/// A plain check's outcome at euid 0.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only the Linux `imp` refuses euid 0"))]
 const ROOT_LINE: &str = "devsbd: userns: euid: root";
 
-/// The step that failed, named as in the outcome line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     UnshareUser,
@@ -71,18 +80,14 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(target_os = "linux")]
 pub use imp::enter_userns;
 
-/// The one stderr line of a failed check.
 pub fn outcome_line(step: Step, errno: i32) -> String {
     format!("devsbd: userns: {}", describe(step, errno))
 }
 
-/// `<step>: <errno name>`, the tail of [`outcome_line`].
 pub fn describe(step: Step, errno: i32) -> String {
     format!("{}: {}", step.name(), errno_name(errno))
 }
 
-/// The errnos namespace creation is known to fail with, by name; others as
-/// the number (Linux values, the same on x86_64 and aarch64).
 fn errno_name(errno: i32) -> String {
     match errno {
         1 => "EPERM".into(),
@@ -94,8 +99,7 @@ fn errno_name(errno: i32) -> String {
     }
 }
 
-/// A `waitpid` status as the exit code (`Ok`) or the killing signal (`Err`).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only the Linux `imp` waits on the wrapped child"))]
 fn exit_status(status: i32) -> Result<i32, i32> {
     if status & 0x7f == 0 { Ok((status >> 8) & 0xff) } else { Err(status & 0x7f) }
 }
@@ -104,6 +108,8 @@ fn exit_status(status: i32) -> Result<i32, i32> {
 mod imp {
     use super::{Fail, Step, WRAPPED_ID, exit_status, outcome_line};
     use std::ffi::{c_int, c_long};
+
+    const EINTR: i32 = 4;
 
     mod sys {
         use std::ffi::{c_int, c_long};
@@ -130,12 +136,7 @@ mod imp {
         std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
     }
 
-    /// Move this process into a new user namespace where `inner_uid` /
-    /// `inner_gid` are its current euid/egid: `unshare(CLONE_NEWUSER)`,
-    /// `setgroups` denied (required before an unprivileged `gid_map`), then
-    /// one-line maps. The process must be single-threaded.
     pub fn enter_userns(inner_uid: u32, inner_gid: u32) -> Result<(), Fail> {
-        // SAFETY: plain syscall wrappers; no memory is shared.
         let (uid, gid) = unsafe { (sys::geteuid(), sys::getegid()) };
         if unsafe { sys::unshare(sys::CLONE_NEWUSER) } != 0 {
             return Err(Fail { step: Step::UnshareUser, errno: errno() });
@@ -148,17 +149,11 @@ mod imp {
         write("/proc/self/gid_map", format!("{inner_gid} {gid} 1\n"), Step::GidMap)
     }
 
-    /// Fork, run the sequence in the child, exit with its outcome. At euid 0
-    /// without `--as-root` it fails up front: Chromium refuses its sandbox
-    /// there whatever namespaces could be made.
     pub fn check(as_root: bool) -> i32 {
-        // SAFETY: plain syscall wrapper.
         if !as_root && unsafe { sys::geteuid() } == 0 {
             eprintln!("{}", super::ROOT_LINE);
             return 1;
         }
-        // SAFETY: the helper is single-threaded here; the child only makes
-        // syscalls, writes stderr and exits.
         let pid = unsafe { sys::fork() };
         if pid < 0 {
             eprintln!("{}", outcome_line(Step::Fork, errno()));
@@ -190,30 +185,22 @@ mod imp {
     fn wait(pid: c_int) -> Result<Result<i32, i32>, Fail> {
         let mut status: c_int = 0;
         loop {
-            // SAFETY: `status` outlives the call.
             if unsafe { sys::waitpid(pid, &mut status, 0) } == pid {
                 return Ok(exit_status(status));
             }
             let e = errno();
-            if e != 4 {
-                // not EINTR
+            if e != EINTR {
                 return Err(Fail { step: Step::Wait, errno: e });
             }
         }
     }
 
-    /// Chrome's zygote sequence; with `as_root`, nested in a single-uid
-    /// namespace at [`WRAPPED_ID`] first.
     fn zygote(as_root: bool) -> Result<(), Fail> {
         if as_root {
             enter_userns(WRAPPED_ID, WRAPPED_ID)?;
         }
         let (uid, gid) = unsafe { (sys::geteuid(), sys::getegid()) };
         enter_userns(uid, gid)?;
-        // A null stack makes the raw clone fork-like (the child returns on a
-        // copy of this stack), and the remaining args are all 0, so their
-        // per-arch order doesn't matter.
-        // SAFETY: the child only calls `_exit`.
         let pid = unsafe { sys::syscall(sys::SYS_CLONE, sys::CLONE_NEWPID | sys::SIGCHLD, 0 as c_long, 0 as c_long, 0 as c_long, 0 as c_long) };
         if pid < 0 {
             return Err(Fail { step: Step::ClonePid, errno: errno() });
@@ -223,7 +210,6 @@ mod imp {
         }
         match wait(pid as c_int)? {
             Ok(0) => Ok(()),
-            // The grandchild only `_exit(0)`s; anything else is the clone's.
             _ => Err(Fail { step: Step::ClonePid, errno: 0 }),
         }
     }

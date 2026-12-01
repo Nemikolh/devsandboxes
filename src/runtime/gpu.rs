@@ -2,6 +2,13 @@
 //! `run` flags (docs/architecture/runtimes.md, *GPUs*). Pure over the
 //! engine's `info` and the CDI spec files' contents; the one read of spec
 //! files is [`read_cdi_dir`].
+//!
+//! Docker is `Gpus` when its `Runtimes` has `nvidia` (the devcontainers CLI's
+//! own check), else `Cdi` when the engine is native (this host's kernel) and a
+//! `nvidia.com/gpu` spec sits in a dir it reports: a non-native engine's spec
+//! dirs are on its own host, unreadable here. Podman has no `--gpus` runtime,
+//! so only `Cdi`. GPUs are counted from `/dev/nvidia<N>` nodes, not CDI specs,
+//! which may name one GPU twice (by index and by UUID).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,26 +16,18 @@ use std::path::{Path, PathBuf};
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 
-/// The CDI kind NVIDIA's `nvidia-ctk cdi generate` writes.
 const NVIDIA_KIND: &str = "nvidia.com/gpu";
 
-/// Where podman reads CDI specs by default (containers.conf
-/// `cdi_spec_dirs`).
 pub const PODMAN_CDI_DIRS: [&str; 2] = ["/etc/cdi", "/var/run/cdi"];
 
-/// How a container gets every NVIDIA GPU on this runtime, or why it can't.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GpuSupport {
-    /// docker's `--gpus all`: the `nvidia` runtime is registered.
     Gpus,
-    /// `--device nvidia.com/gpu=all`: a CDI spec for NVIDIA GPUs.
     Cdi,
-    /// No way to a GPU; the reason, for the user.
     None(String),
 }
 
 impl GpuSupport {
-    /// The `run` flags that give the container every GPU.
     pub fn run_args(&self) -> Vec<String> {
         let args: &[&str] = match self {
             GpuSupport::Gpus => &["--gpus", "all"],
@@ -39,24 +38,19 @@ impl GpuSupport {
     }
 }
 
-/// The fields of `docker info --format '{{json .}}'` GPU support reads.
 #[derive(Debug, Deserialize)]
 struct DockerGpuInfo {
     #[serde(rename = "Runtimes", default)]
     runtimes: Option<BTreeMap<String, IgnoredAny>>,
-    /// Empty or missing when the daemon has CDI off.
     #[serde(rename = "CDISpecDirs", default)]
     cdi_spec_dirs: Option<Vec<String>>,
 }
 
-/// A CDI spec file's fields read here (YAML or JSON).
 #[derive(Debug, Deserialize)]
 struct CdiSpec {
     kind: String,
 }
 
-/// The NVIDIA specs among a dir's files; a file that doesn't parse as a
-/// spec is skipped, as the engine would.
 fn nvidia_specs<P: AsRef<Path>>(dirs: &[P], cdi: &impl Fn(&Path) -> Vec<String>) -> Vec<CdiSpec> {
     dirs.iter()
         .flat_map(|dir| cdi(dir.as_ref()))
@@ -69,12 +63,6 @@ fn dir_list<P: AsRef<Path>>(dirs: &[P]) -> String {
     dirs.iter().map(|d| d.as_ref().display().to_string()).collect::<Vec<_>>().join(", ")
 }
 
-/// docker, from `docker info --format '{{json .}}'`: `Gpus` when
-/// `Runtimes` has `nvidia` (the devcontainers CLI's own check), else `Cdi`
-/// when `native` (the engine is this host's kernel, `EngineInfo::native`)
-/// and a spec of kind `nvidia.com/gpu` sits in one of `CDISpecDirs`. A
-/// non-native engine's spec dirs are on its own host, unreadable here.
-/// `cdi` returns the spec files' contents in a dir ([`read_cdi_dir`]).
 pub fn docker(info_json: &str, native: bool, cdi: impl Fn(&Path) -> Vec<String>) -> anyhow::Result<GpuSupport> {
     let info: DockerGpuInfo = serde_json::from_str(info_json.trim())
         .map_err(|e| anyhow::anyhow!("unexpected `docker info` output: {e}"))?;
@@ -100,8 +88,6 @@ pub fn docker(info_json: &str, native: bool, cdi: impl Fn(&Path) -> Vec<String>)
     Ok(GpuSupport::Cdi)
 }
 
-/// podman: `Cdi` when `native` and a spec of kind `nvidia.com/gpu` sits
-/// in [`PODMAN_CDI_DIRS`]; podman has no `--gpus` runtime of its own.
 pub fn podman(native: bool, cdi: impl Fn(&Path) -> Vec<String>) -> GpuSupport {
     if !native {
         return GpuSupport::None("podman's engine isn't on this host's kernel, so its CDI specs can't be read".into());
@@ -115,17 +101,11 @@ pub fn podman(native: bool, cdi: impl Fn(&Path) -> Vec<String>) -> GpuSupport {
     GpuSupport::Cdi
 }
 
-/// The NVIDIA GPUs among a `/dev` listing's names: one `nvidia<N>` node
-/// per GPU (digits only; `nvidiactl`, `nvidia-uvm`, `nvidia-modeset` are
-/// the driver's). Counted here rather than from CDI specs, which may name
-/// one GPU twice (by index and by UUID).
 pub fn nvidia_device_count<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> u64 {
     let gpu = |n: &str| n.strip_prefix("nvidia").is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
     names.into_iter().filter(|n| gpu(n.as_ref())).count() as u64
 }
 
-/// The contents of the `*.yaml`, `*.yml` and `*.json` files in `dir`, in
-/// name order; a missing dir or unreadable file is none.
 pub fn read_cdi_dir(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut paths: Vec<PathBuf> = entries
@@ -152,7 +132,6 @@ mod tests {
     const WITH_NVIDIA: &str = r#"{"runc":{"path":"runc"},"nvidia":{"path":"nvidia-container-runtime"}}"#;
     const DIRS: &str = r#"["/etc/cdi","/var/run/cdi"]"#;
 
-    /// Spec files by dir.
     fn fs(files: &[(&str, &str)]) -> impl Fn(&Path) -> Vec<String> {
         let files: Vec<(String, String)> = files.iter().map(|(d, t)| (d.to_string(), t.to_string())).collect();
         move |dir| files.iter().filter(|(d, _)| Path::new(d) == dir).map(|(_, t)| t.clone()).collect()
@@ -186,7 +165,6 @@ mod tests {
         let text = info(RUNC, DIRS);
         assert_eq!(docker(&text, true, fs(&[("/etc/cdi", NVIDIA_YAML)])).unwrap(), GpuSupport::Cdi);
         assert_eq!(docker(&text, true, fs(&[("/var/run/cdi", NVIDIA_JSON)])).unwrap(), GpuSupport::Cdi);
-        // Only the dirs docker reports are read.
         let custom = info(RUNC, r#"["/opt/cdi"]"#);
         assert_eq!(docker(&custom, true, fs(&[("/opt/cdi", NVIDIA_YAML)])).unwrap(), GpuSupport::Cdi);
         let why = reason(docker(&custom, true, fs(&[("/etc/cdi", NVIDIA_YAML)])).unwrap());
@@ -203,13 +181,10 @@ mod tests {
     fn docker_nothing_usable() {
         let why = reason(docker(&info(RUNC, DIRS), true, fs(&[])).unwrap());
         assert_eq!(why, "docker has no `nvidia` runtime and no CDI spec for `nvidia.com/gpu` in /etc/cdi, /var/run/cdi");
-        // Other kinds and malformed files don't count.
         let others = fs(&[("/etc/cdi", OTHER_YAML), ("/etc/cdi", "kind: [unclosed"), ("/etc/cdi", "devices: []\n")]);
         assert!(matches!(docker(&info(RUNC, DIRS), true, others).unwrap(), GpuSupport::None(_)));
-        // A malformed file beside a good one is skipped.
         let mixed = fs(&[("/etc/cdi", "{{{"), ("/etc/cdi", NVIDIA_YAML)]);
         assert_eq!(docker(&info(RUNC, DIRS), true, mixed).unwrap(), GpuSupport::Cdi);
-        // CDI off: no dirs at all.
         for dirs in ["[]", "null"] {
             let why = reason(docker(&info(RUNC, dirs), true, fs(&[("/etc/cdi", NVIDIA_YAML)])).unwrap());
             assert!(why.contains("CDI is off"), "{why}");

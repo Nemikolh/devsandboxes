@@ -1,49 +1,53 @@
 //! The daemon's port forwards (docs/architecture/daemon/forwards.md,
 //! docs/reference/api.md *Forwards*): every live [`Forward`], ad-hoc
-//! (`forwards.add`) and configured (the sandboxes' `forwardPorts`), owned by
-//! one `serve-forwards` thread so they outlive any dashboard and count as
-//! idle holders.
+//! (`forwards.add`), configured (the sandboxes' `forwardPorts`), open (made by
+//! the opener for a URL's loopback port) and remote (into a machine's
+//! instance or service), owned by one `serve-forwards` thread so they outlive
+//! any dashboard and count as idle holders.
 //!
-//! Threading: the [`Registry`] thread blocks on its command channel with a
-//! [`POLL`] timeout, so it wakes both for requests ([`Handle`]: the API's
-//! `forwards.*`, each with a reply channel, and the host poll's running
-//! containers) and for the periodic status poll. All config/state work, route
-//! resolution and binding happens there, never on a connection thread; a
-//! request only waits for its reply (up to [`REPLY_TIMEOUT`]). Dropping the
-//! [`Registry`] stops the thread and drops every forward (closing its
-//! listener, killing its bridge) before it returns.
-//!
-//! Open forwards ([`Handle::open_forward`]) are the third kind: made by the
-//! opener for a URL's loopback port before the browser opens, reusing any
-//! forward of the same instance port, never persisted, stopped after
-//! [`OPEN_FORWARD_IDLE`] without a connection or when their instance stops.
-//! One into another member's instance (an open delivered from there) is a
-//! [`Remote`] like an ad-hoc one; its instance stopping isn't seen here, so
-//! it stops on idle or when its machine goes.
+//! The [`Registry`] thread blocks on its command channel with a [`POLL`]
+//! timeout, so it wakes both for requests ([`Handle`]: the API's `forwards.*`
+//! and the host poll's running containers) and for the periodic status poll.
+//! All config/state work, route resolution and binding happens there, never on
+//! a connection thread; a request only waits for its reply (up to
+//! `REPLY_TIMEOUT`). Dropping the [`Registry`] sends an explicit stop (the
+//! [`Handle`]s outlive it, so a closed channel is no signal) and drops every
+//! forward, closing its listener and killing its bridge, before it returns.
+//! The `on_event` callback runs on that thread and must not block. Status goes
+//! out through [`Event`]s and `serve.log`; nothing else is printed.
 //!
 //! Forwards are grouped per config root ([`Root`], keyed by the canonical
 //! `dir`); ids are unique daemon-wide. Configured forwards are reconciled for
 //! every config root recorded in `state.toml` against the host's poll of the
-//! running containers (`docs/architecture/daemon/forwards.md`, _Configured
-//! forwards (`forwardPorts`)_), reusing the host port saved in state. Status
-//! goes out through [`Event`]s (the API's `forwards.changed` /
-//! `forwards.status`) and `serve.log`; nothing else is printed.
+//! running containers, reusing the host port saved in state: state is updated
+//! in place, so a `run`/`rm` since the load isn't undone, and stale saved
+//! ports are pruned before reservations are computed, or they would block
+//! allocation forever.
 //!
-//! Ad-hoc forwards persist in `forwards.toml` ([`forward_store`]): an add
-//! appends, an rm removes, and the thread restores them first thing, on
-//! their saved host ports, so they survive a handoff or restart. Stopping
-//! the thread leaves the file alone: dropping forwards on exit isn't removal.
+//! Ad-hoc forwards persist in `forwards.toml` ([`forward_store`]): the thread
+//! restores them first thing, on their saved host ports, so they survive a
+//! handoff or restart; stopping the thread leaves the file alone, as dropping
+//! forwards on exit isn't removal. A restore retries a taken saved port for
+//! `RESTORE_PORT_WAIT` before falling back to a free one: right after a
+//! handoff, or while a fork briefly holds the old listener, the port frees
+//! within moments and moving the forward would surprise. Its store changes are
+//! applied as diffs, so a write by an overlapping daemon since the load isn't
+//! undone.
 //!
-//! Forwards into a machine's instance or service ([`Remote`], `forwards.add`
-//! with `machine`, or an open forward with one) live apart from the
-//! [`Root`]s (which load local config): bound here, each bridge a `TUNNEL`
-//! stream through the machine's link socket in the socket dir
-//! (`tunnel::remote_opener`, [`via`] per spawn), served under the machine's
-//! trust there. Ad-hoc ones persist like local ones; a sync drops those of a
-//! machine gone from `machines.toml`, open ones included.
+//! Open forwards ([`Handle::open_forward`]) reuse any forward of the same
+//! instance port, are never persisted, never take a host port saved for a
+//! configured forward of their root, and stop after [`OPEN_FORWARD_IDLE`]
+//! without a connection or when their instance stops. Open forwards stop
+//! before a sync reconciles the root's configured ones, as that bails when
+//! config or state don't load.
 //!
-//! Each forward keeps its own self-healing bridge (`Forward::start`); riding
-//! the instance's daemon bridge mux instead is a later optimization.
+//! Remote forwards ([`Remote`]) live apart from the [`Root`]s (which load
+//! local config): bound here, each bridge a `TUNNEL` stream through the
+//! machine's link socket in the socket dir, served under the machine's trust
+//! there. `machines.toml` is re-read on every spawn, so a removed machine is
+//! the bridge's error until the next sync drops its forwards (open ones
+//! included). A remote instance stopping isn't seen here: an open one stops on
+//! idle or when its machine goes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -65,18 +69,9 @@ use crate::config::{Config, ForwardPort, ServiceScope};
 use crate::devsbd::forward::{local_opener, Forward, ForwardSpec, ForwardState, ForwardStatus, HostPort, PREFER_SPAN};
 use crate::state::State;
 
-/// How often the registry re-polls every forward's `status()` while idle, so
-/// a state change (Connecting → Active, a note) reaches subscribers within a
-/// poll. Also the cadence at which per-connection notes are drained.
 pub const POLL: Duration = Duration::from_millis(500);
-/// How long an API request waits for the registry's answer (a sync binding
-/// several configured forwards may be ahead of it in the queue).
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a restore retries a saved host port that's taken before it
-/// falls back to the next free one.
 const RESTORE_PORT_WAIT: Duration = Duration::from_secs(1);
-/// How long an open forward lives without a connection (counted from its
-/// last connection, or its last reuse, whichever is later).
 pub const OPEN_FORWARD_IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// One row of `forwards.list`: the dashboard's Ports-tab row plus the forward's
@@ -110,45 +105,29 @@ pub struct ForwardRow {
     pub machine: Option<String>,
 }
 
-/// A validated `forwards.add` (the API handler parses and checks the params).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddRequest {
-    /// Absolute config root; canonicalized by the registry. With `machine`,
-    /// the root on that machine, taken as is.
     pub dir: PathBuf,
-    /// Instance name as the user typed it; `None` for a service-only forward.
-    /// With `machine`, its name there (resolved by the far `tunnel`).
     pub instance: Option<String>,
     pub service: Option<String>,
     pub bind: IpAddr,
     pub host_port: HostPort,
     pub container_port: u16,
-    /// A registered machine: the forward still binds here.
     pub machine: Option<String>,
 }
 
-/// The opener's ask for a forward to an instance port a URL names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRequest {
-    /// The machine the instance runs on (an open delivered over the fleet,
-    /// `open.deliver`); `None`: this host.
     pub machine: Option<String>,
-    /// Absolute config root (on `machine`, as it gave it); canonicalized by
-    /// the registry for a local one.
     pub dir: PathBuf,
-    /// Instance state key, already resolved; with `machine`, its name there.
     pub instance: String,
     pub container_port: u16,
-    /// An OAuth callback port: only a forward bound on the same host port
-    /// will do (the provider redirects to exactly that port).
     pub callback: bool,
 }
 
-/// [`Handle::open_forward`]'s answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenForward {
     pub host_port: u16,
-    /// An existing forward (of any kind) answered.
     pub reused: bool,
 }
 
@@ -162,28 +141,20 @@ pub struct Added {
     pub target: String,
 }
 
-/// What `forwards.rm` stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Removed {
     pub local: String,
     pub configured: bool,
 }
 
-/// From the registry to the daemon's subscribers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// The rows changed: `forwards.changed`.
     Changed,
-    /// A one-line status (a configured forward started or failed, a
-    /// connection note): `forwards.status`.
     Status(String),
 }
 
 pub type OnEvent = Box<dyn Fn(Event) + Send>;
 
-/// How one spawn of a forward into a machine's `request` reaches it: its
-/// link's socket in `socket_dir`, else its route socket there
-/// (`fleet::route::connect`), for every kind of machine.
 fn via(socket_dir: &Path, request: tunnel::Request) -> tunnel::Via {
     tunnel::Via::Fleet { dir: socket_dir.to_path_buf(), request }
 }
@@ -193,36 +164,22 @@ enum Cmd {
     Add { req: AddRequest, reply: Sender<Result<Added, ApiError>> },
     Remove { id: u64, reply: Sender<Result<Removed, ApiError>> },
     Open { req: OpenRequest, reply: Sender<Result<OpenForward, ApiError>> },
-    /// The runtime's running containers, from the host poll.
     Sync(Vec<String>),
     Stop,
 }
 
-/// The registry thread's handle, owned by the daemon. Dropping it stops the
-/// thread and drops every forward.
 pub struct Registry {
     tx: Sender<Cmd>,
     active: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
-/// A cheap clone of the registry's command channel: the API and the host
-/// poll talk through it. Requests after the registry stopped fail.
 #[derive(Clone)]
 pub struct Handle {
     tx: Sender<Cmd>,
 }
 
 impl Registry {
-    /// Start the registry thread. `log` writes one `serve.log` line; `store`
-    /// is the ad-hoc forwards' file ([`forward_store::path`] outside tests),
-    /// restored before any request is served; `machines` is `machines.toml`,
-    /// read for remote forwards (each add, each bridge spawn, each sync),
-    /// with `inbound`'s neighbors machines beside its entries (while up),
-    /// and `routed`'s;
-    /// `socket_dir` is the daemon's, where each machine's link has its
-    /// socket; `on_event` gets every [`Event`] (called on the registry
-    /// thread: it must not block).
     pub fn spawn(
         log: fn(&str),
         store: PathBuf,
@@ -252,8 +209,6 @@ impl Registry {
         Handle { tx: self.tx.clone() }
     }
 
-    /// Live forwards, ad-hoc, configured, open and remote: the `forwards`
-    /// holder count.
     pub fn active(&self) -> usize {
         self.active.load(Ordering::Acquire)
     }
@@ -261,8 +216,6 @@ impl Registry {
 
 impl Drop for Registry {
     fn drop(&mut self) {
-        // Not a channel close: `Handle`s outlive us (in the daemon's shared
-        // state), so the thread is told to stop explicitly.
         let _ = self.tx.send(Cmd::Stop);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -271,13 +224,10 @@ impl Drop for Registry {
 }
 
 impl Handle {
-    /// Hand the registry the running containers. Never blocks.
     pub fn sync(&self, running: Vec<String>) {
         let _ = self.tx.send(Cmd::Sync(running));
     }
 
-    /// A forward for the opener: an existing one of the same instance port
-    /// when one fits, else a new open forward.
     pub fn open_forward(&self, req: OpenRequest) -> Result<OpenForward, ApiError> {
         self.ask(|reply| Cmd::Open { req, reply })?
     }
@@ -310,11 +260,8 @@ impl super::api::Forwarding for Handle {
     }
 }
 
-/// The routed machines' names now (`machines::service::Handle::routed`).
 pub type RoutedNames = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
-/// The machines a remote forward may go into: `machines.toml`'s entries,
-/// the inbound neighbors up now and the routed machines.
 #[derive(Clone)]
 struct Known {
     registry: PathBuf,
@@ -331,23 +278,17 @@ impl Known {
     }
 }
 
-/// The registry thread's state.
 struct Daemon {
     log: fn(&str),
-    /// `forwards.toml`.
     store: PathBuf,
     machines: Known,
-    /// The daemon's socket dir: the machines' link sockets.
     socket_dir: PathBuf,
     on_event: OnEvent,
     active: Arc<AtomicUsize>,
     roots: BTreeMap<PathBuf, Root>,
-    /// Forwards into machines, by id.
     remote: BTreeMap<u64, Remote>,
     next_id: u64,
-    /// Last rows seen, so an unchanged poll sends no [`Event::Changed`].
     last_rows: Vec<ForwardRow>,
-    /// Last note sent, so a repeated one isn't re-sent.
     last_status: Option<String>,
 }
 
@@ -396,8 +337,6 @@ impl Daemon {
             }
             self.poll();
         }
-        // Every Forward drops here: listeners close, bridges die. The store
-        // keeps them, for the successor.
         self.roots.clear();
         self.remote.clear();
         self.active.store(0, Ordering::Release);
@@ -408,9 +347,6 @@ impl Daemon {
         (self.on_event)(Event::Status(line));
     }
 
-    /// Rows of every local root, or of `dir` (canonicalized; a dir that
-    /// doesn't resolve has none), plus with `machines` every remote forward
-    /// (whatever `dir`), by id.
     fn rows(&self, dir: Option<&Path>, machines: bool) -> Vec<ForwardRow> {
         let dir = dir.map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()));
         let mut rows: Vec<ForwardRow> = self
@@ -446,10 +382,6 @@ impl Daemon {
         Ok(added)
     }
 
-    /// The opener's forward: into this host's instance ([`Root::open`]) or,
-    /// with `machine`, into that member's ([`Daemon::open_remote`]). A
-    /// callback port that can't be bound is also a status line: the OAuth
-    /// redirect will miss.
     fn open(&mut self, req: OpenRequest) -> Result<OpenForward, ApiError> {
         let now = Instant::now();
         let opened = match req.machine.clone() {
@@ -469,8 +401,6 @@ impl Daemon {
             .dir
             .canonicalize()
             .map_err(|e| (ApiError::not_found(format!("no directory {}: {e}", req.dir.display())), None))?;
-        // Unreadable state: nothing reserved (the configured forwards then
-        // can't start either).
         let project = self.root(&dir).project.clone();
         let reserved = project.and_then(|p| State::load().ok().map(|s| root_saved_ports(&s, &p))).unwrap_or_default();
         let mut next_id = self.next_id;
@@ -479,14 +409,6 @@ impl Daemon {
         opened
     }
 
-    /// An open forward into `machine`'s instance: `req.dir` is the root
-    /// there, as sent (never resolved here), `req.instance` its name there.
-    /// The machine must be known like for [`Daemon::add_remote`]. Reuse
-    /// follows [`Root::reusable`] over the remote forwards ([`Remote::reaches`],
-    /// an ad-hoc one included; an open one's `touched` refreshed), binding
-    /// follows [`bind_open`]. Its instance stopping there isn't visible
-    /// here: it stops on idle ([`Daemon::expire_open`]) or with its machine
-    /// ([`Daemon::drop_unregistered`]).
     fn open_remote(&mut self, machine: String, req: &OpenRequest, now: Instant) -> Result<OpenForward, OpenError> {
         let known = self.registered().map_err(|e| (ApiError::internal(e), None))?;
         if !known.contains(&machine) {
@@ -511,7 +433,6 @@ impl Daemon {
             host_port: 0,
             machine: Some(machine),
         };
-        // No reserved ports: a member's root has no configured forwards here.
         let (id, entry) =
             bind_open(key, port, req.callback, &BTreeSet::new(), |host_port| self.start_remote(entry.clone(), host_port))?;
         if let Some(r) = self.remote.get_mut(&id) {
@@ -520,9 +441,6 @@ impl Daemon {
         Ok(OpenForward { host_port: entry.host_port, reused: false })
     }
 
-    /// `forwards.add` into `machine`: it must be registered (or an inbound
-    /// neighbor up now, or routed); the far side resolves the rest, on the forward's
-    /// own thread.
     fn add_remote(&mut self, machine: String, req: &AddRequest) -> Result<Added, ApiError> {
         let known = self.registered().map_err(ApiError::internal)?;
         if !known.contains(&machine) {
@@ -544,8 +462,6 @@ impl Daemon {
         Ok(added)
     }
 
-    /// Bind `entry`'s remote forward (its `machine` set) on `host_port` and
-    /// register it. Returns its id and the entry with the bound host port.
     fn start_remote(&mut self, mut entry: Entry, host_port: HostPort) -> std::io::Result<(u64, Entry)> {
         let machine = entry.machine.clone().unwrap_or_default();
         let (registry, socket_dir) = (self.machines.clone(), self.socket_dir.clone());
@@ -556,8 +472,6 @@ impl Daemon {
             service: entry.service.clone(),
             port: entry.container_port,
         };
-        // Re-read on every spawn: a removed machine (a gone neighbor) is
-        // the bridge's error until the next sync drops the forward.
         let dial: tunnel::TunnelVia = Box::new(move || {
             if !registry.names().map_err(|e| format!("{e:#}"))?.contains(&name) {
                 return Err(machines::no_machine(&name).to_string());
@@ -565,7 +479,6 @@ impl Daemon {
             Ok(via(&socket_dir, request.clone()))
         });
         let open = tunnel::remote_opener(machine, dial);
-        // No probe fallback: the far helper is the only listening-process lookup.
         let probe = Box::new(|_: &str, _: u16| None);
         let forward = Forward::start(ForwardSpec { bind: entry.bind(), host_port, open, probe })?;
         entry.host_port = forward.status().local_addr.port();
@@ -575,15 +488,10 @@ impl Daemon {
         Ok((id, entry))
     }
 
-    /// The machines' names: registered, or inbound neighbors up now.
     fn registered(&self) -> anyhow::Result<BTreeSet<String>> {
         self.machines.names()
     }
 
-    /// Drop the remote forwards, and the ad-hoc ones' store entries, of
-    /// machines no longer in `machines.toml` (`machine rm`) or up as an
-    /// inbound neighbor (its link went). A registry that doesn't load drops
-    /// nothing; with no remote forwards it isn't read.
     fn drop_unregistered(&mut self) {
         if self.remote.is_empty() {
             return;
@@ -620,7 +528,6 @@ impl Daemon {
         let found = self.roots.values_mut().find_map(|root| root.remove(id)).or_else(|| {
             let r = self.remote.remove(&id)?;
             let local = r.forward.status().local_addr.to_string();
-            // An open one has no store entry.
             Some((Removed { local, configured: false }, r.opened.is_none().then_some(r.entry)))
         });
         let Some((removed, entry)) = found else {
@@ -634,20 +541,12 @@ impl Daemon {
         Ok(removed)
     }
 
-    /// Apply `f` to the store. A failure is logged, never the request's.
     fn persist(&self, f: impl FnOnce(&mut Vec<Entry>)) {
         if let Err(e) = forward_store::update(&self.store, f) {
             (self.log)(&format!("forwards: cannot save {}: {e:#}", self.store.display()));
         }
     }
 
-    /// Recreate the saved ad-hoc forwards: each on its saved host port, else
-    /// (taken now) on an automatic one near it, which the store then records.
-    /// Entries of instances gone from state, and remote ones of machines no
-    /// longer registered, are dropped from the store; a stopped instance's
-    /// forward is restored anyway (it heals when the instance runs). Other
-    /// failures (a `machines.toml` that doesn't load included) are logged and
-    /// the entry kept.
     fn restore(&mut self) {
         let saved = match forward_store::load(&self.store) {
             Ok(saved) if saved.is_empty() => return,
@@ -659,8 +558,6 @@ impl Daemon {
             Err(e) => return (self.log)(&format!("forwards: cannot restore: {e:#}")),
         };
         let (keep, dropped) = restorable(saved, &state);
-        // (old entry, its replacement; `None` drops it), applied as diffs so a
-        // write by an overlapping daemon since the load isn't undone.
         let mut changes: Vec<(Entry, Option<Entry>)> = Vec::new();
         for entry in dropped {
             (self.log)(&format!(
@@ -711,11 +608,8 @@ impl Daemon {
         }
     }
 
-    /// Start one saved forward; the entry as it now runs, `None` when it
-    /// couldn't start (logged).
     fn restore_one(&mut self, entry: &Entry) -> Option<Entry> {
         let log = self.log;
-        // A machine's root is a path there: nothing to resolve here.
         let dir = match &entry.machine {
             Some(_) => entry.dir.clone(),
             None => match entry.dir.canonicalize() {
@@ -726,9 +620,6 @@ impl Daemon {
                 }
             },
         };
-        // Retried briefly before falling back: right after a handoff, or while
-        // some process's fork briefly holds the old listener, the saved port
-        // frees within moments, and moving the forward would surprise.
         let deadline = std::time::Instant::now() + RESTORE_PORT_WAIT;
         let mut first = self.start_saved(&dir, entry, HostPort::Fixed(entry.host_port));
         while matches!(&first, Err(e) if e.kind() == std::io::ErrorKind::AddrInUse)
@@ -764,8 +655,6 @@ impl Daemon {
         }
     }
 
-    /// Start one saved forward (local in root `dir`, or remote) on
-    /// `host_port`; the entry as it now runs.
     fn start_saved(&mut self, dir: &Path, entry: &Entry, host_port: HostPort) -> std::io::Result<Entry> {
         if entry.machine.is_some() {
             return self.start_remote(entry.clone(), host_port).map(|(_, now)| now);
@@ -776,10 +665,6 @@ impl Daemon {
         started.map(|(_, now)| now)
     }
 
-    /// Drop the remote forwards of machines gone from `machines.toml`, then
-    /// reconcile configured forwards for every config root recorded in state
-    /// (plus roots that only have ad-hoc forwards, whose configured ones then
-    /// stop if their instances went away).
     fn sync(&mut self, running: &[String]) {
         self.drop_unregistered();
         let Ok(state) = State::load() else { return };
@@ -791,7 +676,6 @@ impl Daemon {
         let mut stopped = Vec::new();
         for root in self.roots.values_mut() {
             let keys = running_keys(&state, running, &root.dir);
-            // Before `Root::sync`, which bails when config or state don't load.
             stopped.extend(root.stop_open(|o, _| !keys.contains(&o.instance)));
             root.sync(&keys, &mut next_id, &mut notes);
         }
@@ -804,9 +688,6 @@ impl Daemon {
         }
     }
 
-    /// Rebuild the rows and send [`Event::Changed`] only when they changed,
-    /// then drain each forward's notes and send the newest as a deduped
-    /// [`Event::Status`].
     fn poll(&mut self) {
         self.expire_open(Instant::now());
         let rows = self.rows(None, true);
@@ -815,8 +696,6 @@ impl Daemon {
             self.last_rows = rows;
             (self.on_event)(Event::Changed);
         }
-        // The newest note per forward, prefixed with the local port, is the one
-        // worth showing; dedup so a retry loop doesn't repeat the same line.
         let mut newest: Option<String> = None;
         let local = self.roots.values().flat_map(|r| r.live.values());
         for f in local.chain(self.remote.values().map(|r| &r.forward)) {
@@ -833,8 +712,6 @@ impl Daemon {
         }
     }
 
-    /// Stop the open forwards, local and remote, idle for
-    /// [`OPEN_FORWARD_IDLE`] at `now` ([`open_expired`]); each one logged.
     fn expire_open(&mut self, now: Instant) {
         let mut expired: Vec<(String, String)> = self
             .roots
@@ -860,18 +737,8 @@ impl Daemon {
     }
 }
 
-/// An open forward's failure: the error, and a status line to send with it.
 type OpenError = (ApiError, Option<String>);
 
-/// Bind a new open forward to instance `key`'s `port` with `start`, never
-/// on a `reserved` host port (one saved for a configured forward of the
-/// root, [`root_saved_ports`]: it would take that forward's port away). A
-/// direct one prefers the container port, walking up past taken and
-/// reserved ones ([`candidates`]), falling back to an automatic one when
-/// none is free or one can't bind for any reason but being taken (a
-/// privileged port say); a callback needs exactly that port, and failing
-/// that (taken, reserved, or not bindable) comes with a status line: the
-/// OAuth redirect will miss.
 fn bind_open<T>(
     key: &str,
     port: u16,
@@ -903,9 +770,6 @@ fn bind_open<T>(
     start(HostPort::Prefer(0)).map_err(|e| (bind_failed(HostPort::Prefer(port), &e), None))
 }
 
-/// The running instances (state keys) that may belong to config root `root`:
-/// recorded there, or recorded nowhere (from before roots were recorded;
-/// [`wanted`] then matches them by sandbox name).
 fn running_keys(state: &State, running: &[String], root: &Path) -> BTreeSet<String> {
     state
         .instances
@@ -916,19 +780,12 @@ fn running_keys(state: &State, running: &[String], root: &Path) -> BTreeSet<Stri
         .collect()
 }
 
-/// Who a configured forward belongs to, which is also where its host port is
-/// saved in state.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Owner {
-    /// Instance state key: its own ports and its isolated services'.
     Instance(String),
-    /// A `global` service's port: one forward per config root, however many
-    /// running instances declare it.
     Global,
 }
 
-/// Identity of a configured forward: its owner plus the entry's
-/// [`ForwardPort::key`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Configured {
     owner: Owner,
@@ -936,39 +793,23 @@ struct Configured {
 }
 
 struct ConfiguredLive {
-    /// Its id in `Root::live`.
     id: u64,
-    /// The instance port it reaches when it has no service: what an open
-    /// request may reuse it for, without reloading config.
     direct: Option<u16>,
 }
 
 struct Opened {
-    /// Instance state key.
     instance: String,
     container_port: u16,
-    /// Its start or last reuse: the idle stop counts from the later of this
-    /// and the forward's last connection.
     touched: Instant,
 }
 
-/// Whether an open forward has been idle for [`OPEN_FORWARD_IDLE`]: no
-/// connection open (`idle_since` is `Some`) and nothing since, counting its
-/// last reuse (`touched`).
 fn open_expired(idle_since: Option<Instant>, touched: Instant, now: Instant) -> bool {
     idle_since.is_some_and(|idle| now.saturating_duration_since(idle.max(touched)) >= OPEN_FORWARD_IDLE)
 }
 
-/// One forward into a machine's instance or service: ad-hoc or open (a
-/// machine's `forwardPorts` are never mirrored here), bound here, its bridge
-/// a `TUNNEL` stream over the machine's link.
 struct Remote {
     forward: Forward,
-    /// What it reaches (`machine` set); an ad-hoc one's store entry, what
-    /// `forwards.rm` removes.
     entry: Entry,
-    /// `Some` for an open forward (never in the store): its start or last
-    /// reuse, like [`Opened::touched`].
     opened: Option<Instant>,
 }
 
@@ -977,8 +818,6 @@ impl Remote {
         self.entry.machine.as_deref().unwrap_or_default()
     }
 
-    /// Whether it reaches instance `key`'s `port` (no service) in root `dir`
-    /// on `machine`: what an open there may reuse.
     fn reaches(&self, machine: &str, dir: &Path, key: &str, port: u16) -> bool {
         let e = &self.entry;
         e.machine.as_deref() == Some(machine)
@@ -988,7 +827,6 @@ impl Remote {
             && e.container_port == port
     }
 
-    /// Its best-effort `<machine>/target:port`.
     fn label(&self) -> String {
         let e = &self.entry;
         format!("{}/{}", self.machine(), target_label(e.service.as_deref(), e.instance.as_deref(), e.container_port))
@@ -1005,25 +843,14 @@ impl Remote {
     }
 }
 
-/// One config root's forwards.
 struct Root {
     dir: PathBuf,
-    /// Config-root id (`services::project_id`), the key for global forwards'
-    /// saved ports. `None` when `dir` doesn't resolve: no configured forwards.
     project: Option<String>,
     live: BTreeMap<u64, Forward>,
-    /// Live ad-hoc forwards' ids -> their store entry, what `forwards.rm`
-    /// removes from the store.
     adhoc: BTreeMap<u64, Entry>,
-    /// Live configured forwards -> their id in `live`.
     configured: BTreeMap<Configured, ConfiguredLive>,
-    /// Live open forwards' ids -> what they reach. Never in the store.
     opened: BTreeMap<u64, Opened>,
-    /// Configured forwards stopped by `forwards.rm`: not restarted until their
-    /// owner stops (drops out of the wanted set) and comes back.
     suppressed: BTreeSet<Configured>,
-    /// Configured forwards that failed to start (reported once); retried when
-    /// their owner stops and comes back.
     failed: BTreeSet<Configured>,
 }
 
@@ -1053,9 +880,6 @@ impl Root {
             .collect()
     }
 
-    /// A live forward of instance `key`'s `port` with no service, of any
-    /// kind, lowest id first; with `callback`, only one bound on host port
-    /// `port` itself.
     fn reusable(&self, key: &str, port: u16, callback: bool) -> Option<u64> {
         let adhoc = self.adhoc.iter().filter(|(_, e)| {
             e.instance.as_deref() == Some(key) && e.service.is_none() && e.container_port == port && e.machine.is_none()
@@ -1072,12 +896,6 @@ impl Root {
         })
     }
 
-    /// The opener's forward to `req`'s instance port: an existing one that
-    /// fits ([`Root::reusable`]; an open one's `touched` refreshed), else a
-    /// new open forward on 127.0.0.1 ([`bind_open`], never on a `reserved`
-    /// port: [`root_saved_ports`] of this root). The instance key is
-    /// taken as given: a bad one is the route's error, on the forward's own
-    /// thread.
     fn open(&mut self, req: &OpenRequest, reserved: &BTreeSet<u16>, next_id: &mut u64, now: Instant) -> Result<OpenForward, OpenError> {
         let (key, port) = (req.instance.as_str(), req.container_port);
         if let Some(why) = State::load().ok().and_then(|s| broker_port_refusal(&s, key, port)) {
@@ -1103,8 +921,6 @@ impl Root {
         Ok(OpenForward { host_port, reused: false })
     }
 
-    /// Drop the open forwards `stop` picks (given the forward's status).
-    /// Returns each one's `(target, local)` for the log.
     fn stop_open(&mut self, stop: impl Fn(&Opened, &ForwardStatus) -> bool) -> Vec<(String, String)> {
         let picked: Vec<u64> = self
             .opened
@@ -1128,9 +944,6 @@ impl Root {
         id
     }
 
-    /// Start one ad-hoc forward: resolve the instance name non-interactively,
-    /// bind the listener. The route resolves on the forward's own thread.
-    /// Returns the answer and the store entry to save.
     fn start(&mut self, req: &AddRequest, next_id: &mut u64) -> Result<(Added, Entry), ApiError> {
         let instance_key = match &req.instance {
             Some(name) => {
@@ -1162,9 +975,6 @@ impl Root {
         Ok((Added { id, local, target }, entry))
     }
 
-    /// Bind `entry`'s forward on `host_port` (its saved `host_port` is
-    /// ignored) and register it as ad-hoc. Returns its id and the entry with
-    /// the bound host port.
     fn start_adhoc(&mut self, mut entry: Entry, host_port: HostPort, next_id: &mut u64) -> std::io::Result<(u64, Entry)> {
         entry.dir = self.dir.clone();
         let open = local_opener(port::resolver(self.dir.clone(), entry.instance.clone(), entry.service.clone(), entry.container_port));
@@ -1176,10 +986,6 @@ impl Root {
         Ok((id, entry))
     }
 
-    /// Drop the forward with `id` (its `Drop` kills the bridge/`exec`), `None`
-    /// when this root has no such forward. A configured forward stays stopped
-    /// until its owner restarts instead of coming straight back on the next
-    /// sync. An ad-hoc one comes with its store entry; an open one has none.
     fn remove(&mut self, id: u64) -> Option<(Removed, Option<Entry>)> {
         let forward = self.live.remove(&id)?;
         let local = forward.status().local_addr.to_string();
@@ -1194,10 +1000,6 @@ impl Root {
         Some((Removed { local, configured: configured.is_some() }, entry))
     }
 
-    /// Reconcile configured forwards with the running instances: stop those
-    /// no longer wanted, start the missing ones on their saved (or a newly
-    /// allocated) host port, and save newly chosen ports. Config or state that
-    /// doesn't load leaves everything as it is. Status lines go to `notes`.
     fn sync(&mut self, running: &BTreeSet<String>, next_id: &mut u64, notes: &mut Vec<String>) {
         let Some(project) = self.project.clone() else { return };
         let (Ok(config), Ok(mut state)) = (Config::load(&self.dir), State::load()) else { return };
@@ -1212,15 +1014,12 @@ impl Root {
         self.failed.retain(|c| wanted.contains_key(c));
         self.suppressed.retain(|c| wanted.contains_key(c));
 
-        // Stale saved ports would block allocation forever; prune before
-        // computing reservations.
         let mut dirty = prune_saved(&mut state, &config, &project);
         let mut chosen = Vec::new();
         for (c, fp) in &wanted {
             if self.configured.contains_key(c) || self.suppressed.contains(c) || self.failed.contains(c) {
                 continue;
             }
-            // Noted once: `failed` holds it while it's wanted.
             if let (Owner::Instance(key), None) = (&c.owner, &fp.service)
                 && let Some(why) = broker_port_refusal(&state, key, fp.port)
             {
@@ -1233,7 +1032,6 @@ impl Root {
                     let direct = fp.service.is_none().then_some(fp.port);
                     self.configured.insert(c.clone(), ConfiguredLive { id, direct });
                     notes.push(format!("forwarding 127.0.0.1:{port} -> {label}"));
-                    // Later allocations in this pass must see it as taken.
                     dirty |= save_port(&mut state, &project, c, port);
                     chosen.push((c.clone(), port));
                 }
@@ -1246,7 +1044,6 @@ impl Root {
         if !dirty {
             return;
         }
-        // Applied to the current file so a `run`/`rm` since the load isn't undone.
         let saved = State::update(|fresh| {
             prune_saved(fresh, &config, &project);
             for (c, port) in &chosen {
@@ -1259,8 +1056,6 @@ impl Root {
         }
     }
 
-    /// Bind the first free candidate host port for `c` and start its forward.
-    /// Returns `(id, host port, route label)`.
     fn start_configured(
         &mut self,
         state: &State,
@@ -1299,8 +1094,6 @@ impl Root {
     }
 }
 
-/// Project a `ForwardStatus` into a wire row. Pure, so the state-string
-/// mapping is unit-tested without a forwarder.
 fn status_to_row(id: u64, dir: &Path, status: &ForwardStatus, configured: bool) -> ForwardRow {
     ForwardRow {
         id,
@@ -1316,28 +1109,19 @@ fn status_to_row(id: u64, dir: &Path, status: &ForwardStatus, configured: bool) 
     }
 }
 
-/// Why instance `key`'s container port `port` can't be forwarded: it's one of
-/// its credential broker ports.
 fn broker_port_refusal(state: &State, key: &str, port: u16) -> Option<String> {
     let info = state.instances.get(key)?;
     crate::credentials::instance::forward_refusal(&info.claims, info.intercept.as_ref(), key, port)
 }
 
-/// Whether `service` is a `global` one (its forward is shared by the config
-/// root). An unknown service counts as isolated; its route reports the error.
 fn is_global(config: &Config, service: &str) -> bool {
     config.resolve_service(service).is_ok_and(|s| s.spec.scope == ServiceScope::Global)
 }
 
-/// Whether `inst` belongs to this config root. Instances from before `project`
-/// was recorded match on the sandbox name alone.
 fn in_root(config: &Config, inst: &crate::state::Instance, project: &str) -> bool {
     config.sandboxes.contains_key(&inst.sandbox) && (inst.project.is_empty() || inst.project == project)
 }
 
-/// The configured forwards the running instances declare. Pure over
-/// `(config, state, running)`. A global service's entry is keyed once for the
-/// whole root; sandboxes that don't resolve are skipped.
 fn wanted(
     config: &Config,
     state: &State,
@@ -1359,7 +1143,6 @@ fn wanted(
     out
 }
 
-/// The host port saved for `c`, if any.
 fn saved_port(state: &State, project: &str, c: &Configured) -> Option<u16> {
     match &c.owner {
         Owner::Instance(key) => state.instances.get(key)?.forwarded_ports.get(&c.entry).copied(),
@@ -1367,8 +1150,6 @@ fn saved_port(state: &State, project: &str, c: &Configured) -> Option<u16> {
     }
 }
 
-/// Every saved host port except `c`'s own: what other forwards (running or
-/// not, any config root) hold, so a stopped instance keeps its ports.
 fn reserved_ports(state: &State, project: &str, c: &Configured) -> BTreeSet<u16> {
     let mut out = BTreeSet::new();
     for (key, inst) in &state.instances {
@@ -1388,24 +1169,17 @@ fn reserved_ports(state: &State, project: &str, c: &Configured) -> BTreeSet<u16>
     out
 }
 
-/// Every host port `state.toml` saves for a configured forward of config
-/// root `project` (its instances' and its global services'): what an open
-/// forward there never binds, though the forward may be stopped now
-/// ([`bind_open`]).
 fn root_saved_ports(state: &State, project: &str) -> BTreeSet<u16> {
     let instances = state.instances.values().filter(|i| i.project == project).flat_map(|i| i.forwarded_ports.values());
     let global = state.global_forwarded_ports.get(project).into_iter().flat_map(|e| e.values());
     instances.chain(global).copied().collect()
 }
 
-/// Host ports to try, in order: the saved one, then `base` upward over
-/// [`PREFER_SPAN`] ports, skipping ones other forwards hold.
 fn candidates(saved: Option<u16>, base: u16, reserved: &BTreeSet<u16>) -> Vec<u16> {
     let scan = (base..=base.saturating_add(PREFER_SPAN - 1)).filter(|p| Some(*p) != saved && !reserved.contains(p));
     saved.into_iter().chain(scan).collect()
 }
 
-/// Record `port` as `c`'s host port. Returns whether state changed.
 fn save_port(state: &mut State, project: &str, c: &Configured, port: u16) -> bool {
     let map = match &c.owner {
         Owner::Instance(key) => match state.instances.get_mut(key) {
@@ -1417,10 +1191,6 @@ fn save_port(state: &mut State, project: &str, c: &Configured, port: u16) -> boo
     map.insert(c.entry.clone(), port) != Some(port)
 }
 
-/// Drop saved ports of entries this config root no longer declares, so they
-/// stop reserving host ports. Only touches instances of this root whose
-/// sandbox resolves; global entries only when every sandbox resolves (else an
-/// entry might just be unreadable right now). Returns whether state changed.
 fn prune_saved(state: &mut State, config: &Config, project: &str) -> bool {
     let mut changed = false;
     let mut global_keys = BTreeSet::new();
@@ -1459,7 +1229,6 @@ fn prune_saved(state: &mut State, config: &Config, project: &str) -> bool {
     changed
 }
 
-/// The row's state string: `"active"`, `"connecting"`, or `"error: …"`.
 fn state_string(state: &ForwardState) -> String {
     match state {
         ForwardState::Active => "active".into(),
@@ -1468,8 +1237,6 @@ fn state_string(state: &ForwardState) -> String {
     }
 }
 
-/// `forwards.add`'s error for a failed bind: the immediate, precise one worth
-/// naming a port for.
 fn bind_failed(host_port: HostPort, e: &std::io::Error) -> ApiError {
     let port = match host_port {
         HostPort::Fixed(p) | HostPort::Prefer(p) => p,
@@ -1477,8 +1244,6 @@ fn bind_failed(host_port: HostPort, e: &std::io::Error) -> ApiError {
     ApiError::bind_failed(format!("port {port}: {}", bind_reason(e)))
 }
 
-/// A short reason for a bind failure. `AddrInUse` is the common one and worth its
-/// own phrasing (`address in use`); anything else falls back to the OS message.
 fn bind_reason(e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::AddrInUse {
         "address in use".into()
@@ -1487,16 +1252,12 @@ fn bind_reason(e: &std::io::Error) -> String {
     }
 }
 
-/// Split saved entries into those to restore and those whose instance is
-/// gone from state (a service-only entry always stays, a remote one too: its
-/// instance is in the machine's state, not this one's). Pure over `state`.
 fn restorable(entries: Vec<Entry>, state: &State) -> (Vec<Entry>, Vec<Entry>) {
     entries.into_iter().partition(|e| {
         e.machine.is_some() || e.instance.as_ref().is_none_or(|key| state.instances.contains_key(key))
     })
 }
 
-/// A forward's best-effort `target:port` before its route resolves.
 fn target_label(service: Option<&str>, instance: Option<&str>, port: u16) -> String {
     match (service, instance) {
         (Some(svc), _) => format!("{svc}:{port}"),
@@ -1505,8 +1266,6 @@ fn target_label(service: Option<&str>, instance: Option<&str>, port: u16) -> Str
     }
 }
 
-/// A saved forward for `serve.log`: `db:5432 on 127.0.0.1:15432`,
-/// `box/web:3000 on 127.0.0.1:3000`.
 fn describe(entry: &Entry) -> String {
     let target = target_label(entry.service.as_deref(), entry.instance.as_deref(), entry.container_port);
     let target = match &entry.machine {
@@ -1516,10 +1275,6 @@ fn describe(entry: &Entry) -> String {
     format!("{target} on {}", std::net::SocketAddr::new(entry.bind(), entry.host_port))
 }
 
-/// The route label for `forwards.add`'s answer: the resolved label once the
-/// supervisor has published one, else a best-effort `target:port` from the
-/// request, `<machine>/target:port` for a remote one (the resolve runs on
-/// the forward's thread, so it's usually empty this early).
 fn route_label_or(forward: &Forward, req: &AddRequest) -> String {
     let label = forward.status().route_label;
     if !label.is_empty() {
@@ -1593,11 +1348,9 @@ forwardPorts = ["redis:6379"]
                 cfg(api(), "3000"),
                 cfg(api(), "8080:3000"),
                 cfg(api(), "db:5432"),
-                // Declared by both `api` and `web`, forwarded once.
                 cfg(Owner::Global, "redis:6379"),
             ]
         );
-        // Another root's instance and stopped instances contribute nothing.
         assert!(wanted(&config, &state, &BTreeSet::new(), "p1").is_empty());
     }
 
@@ -1659,9 +1412,6 @@ forwardPorts = ["redis:6379"]
         assert!(root_saved_ports(&state, "p3").is_empty());
     }
 
-    /// A fake `start` for [`bind_open`]: `taken` ports are in use, port 80
-    /// is privileged, anything else binds (as the port asked for, 0 as
-    /// 40000). Records every attempt.
     fn fake_start<'a>(attempts: &'a mut Vec<HostPort>, taken: &'a [u16]) -> impl FnMut(HostPort) -> std::io::Result<u16> + 'a {
         move |hp| {
             attempts.push(hp);
@@ -1714,7 +1464,6 @@ forwardPorts = ["redis:6379"]
         let api2 = cfg(Owner::Instance("api-2".into()), "3000");
         assert_eq!(saved_port(&state, "p1", &api3000), Some(3001));
         assert_eq!(saved_port(&state, "p1", &api2), None);
-        // `api-2` must not take `api`'s port, nor the other root's.
         assert_eq!(reserved_ports(&state, "p1", &api2), [3000, 3001].into());
         assert_eq!(reserved_ports(&state, "p1", &api3000), [3000].into());
 
@@ -1736,9 +1485,24 @@ forwardPorts = ["redis:6379"]
         assert!(prune_saved(&mut state, &config, "p1"));
         assert_eq!(state.instances["api"].forwarded_ports, BTreeMap::from([("3000".into(), 3001)]));
         assert_eq!(state.global_forwarded_ports["p1"], BTreeMap::from([("redis:6379".into(), 6379)]));
-        // Other roots' instances are left alone.
         assert_eq!(state.instances["elsewhere"].forwarded_ports["3000"], 3000);
         assert!(!prune_saved(&mut state, &config, "p1"), "idempotent");
+    }
+
+    #[test]
+    fn prune_keeps_global_entries_while_a_sandbox_does_not_resolve() {
+        let config = Config::parse(&format!("{CONFIG}\n[sandbox.broken]\nforwardPorts = [\"db:1\"]\n")).unwrap();
+        assert!(config.resolve_sandbox("broken").is_err());
+        let (_, mut state) = fixture();
+        state.instances.get_mut("api").unwrap().forwarded_ports.insert("4000".into(), 4000);
+        state.global_forwarded_ports.entry("p1".into()).or_default().insert("redis:1".into(), 1);
+        assert!(prune_saved(&mut state, &config, "p1"));
+        assert_eq!(state.instances["api"].forwarded_ports, BTreeMap::from([("3000".into(), 3001)]), "resolved sandboxes still pruned");
+        assert_eq!(
+            state.global_forwarded_ports["p1"],
+            BTreeMap::from([("redis:1".into(), 1)]),
+            "the broken sandbox might declare it: kept until every sandbox resolves"
+        );
     }
 
     fn status(state: ForwardState, process: Option<&str>, conns: usize) -> ForwardStatus {
@@ -1770,7 +1534,6 @@ forwardPorts = ["redis:6379"]
             status_to_row(1, dir, &status(ForwardState::Error("no such host db".into()), None, 0), false).state,
             "error: no such host db"
         );
-        // Unknown process → None (rendered as `-` by the table).
         assert_eq!(status_to_row(1, dir, &status(ForwardState::Connecting, None, 0), false).process, None);
     }
 
@@ -1797,8 +1560,6 @@ forwardPorts = ["redis:6379"]
         assert_eq!(bind_reason(&other), "nope");
     }
 
-    /// The `rows != last_rows` gate: identical rows produce no update; a change
-    /// (a new state string) does.
     #[test]
     fn rows_changed_gate() {
         let dir = Path::new("/cfg");
@@ -1811,16 +1572,12 @@ forwardPorts = ["redis:6379"]
 
     fn quiet(_: &str) {}
 
-    /// A registry on a store of its own (in a fresh temp dir).
     fn registry() -> (Registry, Arc<Mutex<Vec<Event>>>) {
         static N: AtomicUsize = AtomicUsize::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         registry_at(&tmp(&format!("store-{n}")).join("forwards.toml"))
     }
 
-    /// `machines.toml` and the socket dir are the store's sibling and dir:
-    /// a remote bridge fails at once unless the test binds the machine's
-    /// link socket there.
     fn registry_at(store: &Path) -> (Registry, Arc<Mutex<Vec<Event>>>) {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
@@ -1836,7 +1593,6 @@ forwardPorts = ["redis:6379"]
         (reg, events)
     }
 
-    /// A fresh empty dir under the test tmp dir.
     fn tmp(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("devsandbox-fwd-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1856,28 +1612,20 @@ forwardPorts = ["redis:6379"]
         }
     }
 
-    /// An unknown instance is `not-found` (state is read, nothing else: no
-    /// docker), a missing dir too; dropping the registry joins promptly.
     #[test]
     fn add_unknown_instance_or_dir_is_not_found_then_drop_joins() {
         let dir = std::env::temp_dir();
         let (reg, _) = registry();
         let h = reg.handle();
-        // The name is chosen to be absurd: a machine that had it would start it.
         let e = h.add(request(&dir, Some("ghost-instance-xyz"), None)).unwrap_err();
         assert_eq!(e.code, "not-found", "{e:?}");
         let e = h.add(request(Path::new("/nonexistent/devsandbox-fwd"), None, Some("db"))).unwrap_err();
         assert_eq!(e.code, "not-found", "{e:?}");
         assert_eq!(h.rm(42).unwrap_err().code, "not-found");
         drop(reg);
-        // Stopped: requests fail instead of hanging.
         assert_eq!(h.list(None, false).unwrap_err().code, "internal");
     }
 
-    /// A service-only forward on a root without a config binds (the route
-    /// fails on its own thread: config load, before any docker), lists under
-    /// its canonical root, counts as a holder, announces `Changed`, and goes
-    /// away on `rm`.
     #[test]
     fn add_list_rm_round_trip_counts_holders_and_announces_changes() {
         let dir = std::env::temp_dir().join(format!("devsandbox-fwd-registry-{}", std::process::id()));
@@ -1892,15 +1640,11 @@ forwardPorts = ["redis:6379"]
         let rows = h.list(Some(dir.clone()), false).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].id, &rows[0].dir, rows[0].configured), (added.id, &canonical, false));
-        // Ids only: the row's state moves on its own (the resolver fails here,
-        // no config) between the two lists.
         let ids = |rows: &[ForwardRow]| rows.iter().map(|r| r.id).collect::<Vec<_>>();
         assert_eq!(ids(&h.list(None, false).unwrap()), ids(&rows));
         assert!(h.list(Some(PathBuf::from("/nonexistent/other")), false).unwrap().is_empty());
-        // A second add gets the next daemon-wide id.
         let second = h.add(request(&dir, None, Some("db"))).unwrap();
         assert_eq!(second.id, added.id + 1);
-        // The poll after each command counts them; a request behind it waits.
         h.list(None, false).unwrap();
         assert_eq!(reg.active(), 2);
         assert!(events.lock().unwrap().contains(&Event::Changed));
@@ -1915,7 +1659,6 @@ forwardPorts = ["redis:6379"]
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A fixed host port another listener holds is `bind-failed`.
     #[test]
     fn a_taken_fixed_port_is_bind_failed() {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1939,24 +1682,17 @@ forwardPorts = ["redis:6379"]
         assert!(!open_expired(Some(t0), at(5), at(idle)), "reused since");
         assert!(!open_expired(Some(at(5)), t0, at(idle)), "a connection closed since");
         assert!(open_expired(Some(at(5)), at(3), at(idle + 5)));
-        // A clock before `touched` (never in practice) isn't expired.
         assert!(!open_expired(Some(at(9)), at(9), t0));
     }
 
     fn open_req(dir: &Path, port: u16, callback: bool) -> OpenRequest {
-        // An instance no state has: the forward binds anyway, its route errors
-        // on its own thread.
         OpenRequest { machine: None, dir: dir.to_path_buf(), instance: "ghost-open-xyz".into(), container_port: port, callback }
     }
 
-    /// A port free right now (bound and released).
     fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
-    /// A callback open (`Fixed`) of `req(port)` on a port that was free a
-    /// moment ago: another test may take it in between, so a `bind-failed`
-    /// is retried with a fresh port. The port it bound, and the answer.
     fn first_callback(h: &Handle, req: impl Fn(u16) -> OpenRequest) -> (u16, OpenForward) {
         for _ in 0..5 {
             let port = free_port();
@@ -1968,13 +1704,6 @@ forwardPorts = ["redis:6379"]
         panic!("no free port bound in 5 tries");
     }
 
-    /// A callback open binds its own port, makes an `open` row and no store
-    /// entry; the next callback and a direct open of the same instance port
-    /// reuse it. A direct open whose port is taken walks up, and a callback
-    /// won't reuse that one (wrong host port), so it tries its own port and
-    /// fails. `rm` stops one. The first callback's port is picked free and
-    /// may be taken before it binds ([`first_callback`] retries); after that
-    /// no port is freed for a later bind, so a parallel test can't take it.
     #[test]
     fn open_forwards_reuse_by_instance_port_never_persist_and_rm() {
         let root = tmp("open-root");
@@ -2017,8 +1746,6 @@ forwardPorts = ["redis:6379"]
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A callback port someone else holds is `bind-failed`, and a status
-    /// line says the callback won't arrive.
     #[test]
     fn a_taken_callback_port_is_bind_failed_with_a_status_line() {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2035,10 +1762,6 @@ forwardPorts = ["redis:6379"]
         );
     }
 
-    /// A reserved port (saved for a configured forward of the root) is
-    /// never an open forward's: a direct open walks past it, a callback on
-    /// it is refused with a status line, unless a forward of that instance
-    /// port is live on it already (reuse comes first).
     #[test]
     fn open_forwards_never_take_a_reserved_port() {
         let root = tmp("open-reserved");
@@ -2092,7 +1815,6 @@ forwardPorts = ["redis:6379"]
         assert_eq!(keep, vec![saved(dir, Some("api"), 1), saved(dir, None, 3)]);
         assert_eq!(dropped, vec![saved(dir, Some("gone"), 2)]);
         assert_eq!(describe(&saved(dir, None, 3)), "db:5432 on 127.0.0.1:3");
-        // A machine's instance isn't in this host's state.
         let far = Entry { machine: Some("box".into()), service: None, ..saved(dir, Some("gone"), 4) };
         assert_eq!(restorable(vec![far.clone()], &state), (vec![far.clone()], vec![]));
         assert_eq!(describe(&far), "box/gone:5432 on 127.0.0.1:4");
@@ -2100,8 +1822,6 @@ forwardPorts = ["redis:6379"]
 
     const MACHINES: &str = "[machine.box]\ntarget = \"me@box.invalid\"\nroots = [\"/far/cfg\"]\n";
 
-    /// A forward into `box`'s `web` (a root that doesn't exist here: it's
-    /// never resolved locally).
     fn remote_request() -> AddRequest {
         AddRequest { machine: Some("box".into()), ..request(Path::new("/far/cfg"), Some("web"), None) }
     }
@@ -2120,9 +1840,6 @@ forwardPorts = ["redis:6379"]
         assert_eq!(forward_store::load(&store).unwrap(), vec![]);
     }
 
-    /// A remote forward binds here, lists only with `machines` (whatever
-    /// `dir`), counts as a holder, persists with its machine, comes back on
-    /// its port in a successor, and goes away on `rm`.
     #[test]
     fn remote_forwards_list_persist_restore_and_rm() {
         let store = tmp("remote").join("forwards.toml");
@@ -2130,7 +1847,6 @@ forwardPorts = ["redis:6379"]
         let (reg, _) = registry_at(&store);
         let h = reg.handle();
         let added = h.add(remote_request()).unwrap();
-        // The bridge never answers (no header): the best effort stays.
         assert_eq!(added.target, "box/web:5432");
         assert!(h.list(None, false).unwrap().is_empty(), "local only by default");
         let rows = h.list(Some(std::env::temp_dir()), true).unwrap();
@@ -2157,8 +1873,6 @@ forwardPorts = ["redis:6379"]
         assert_eq!(forward_store::load(&store).unwrap(), vec![]);
     }
 
-    /// A saved remote forward of a machine no longer registered isn't
-    /// restored and leaves the store.
     #[test]
     fn restore_drops_forwards_of_unregistered_machines() {
         let store = tmp("remote-restore").join("forwards.toml");
@@ -2168,10 +1882,6 @@ forwardPorts = ["redis:6379"]
         assert_eq!(forward_store::load(&store).unwrap(), vec![]);
     }
 
-    /// `machine rm`: what each sync runs first drops the machine's forwards
-    /// and their store entries, and only theirs; an inbound neighbor's go
-    /// when it does. Called on a [`Daemon`] directly: a whole sync also
-    /// reconciles this host's real state.
     #[test]
     fn a_removed_machines_forwards_are_dropped() {
         let store = tmp("remote-drop").join("forwards.toml");
@@ -2191,7 +1901,6 @@ forwardPorts = ["redis:6379"]
         let routed: RoutedNames = Arc::new(move || names.lock().unwrap().clone());
         let known = Known { registry: machines_toml.clone(), inbound: Arc::clone(&inbound), routed };
         let mut d = Daemon::new(quiet, store.clone(), known, tmp("remote-drop-sock"), on_event, Arc::default());
-        // A routed machine's forward, while it's routed.
         let into_r = || AddRequest { machine: Some("r".into()), ..remote_request() };
         assert_eq!(d.add(into_r()).unwrap_err().code, "not-found", "no routed `r` yet");
         routed_now.lock().unwrap().push("r".into());
@@ -2230,14 +1939,11 @@ forwardPorts = ["redis:6379"]
         let left = forward_store::load(&store).unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].machine.as_deref(), Some("other"));
-        // A registry that doesn't load drops nothing.
         std::fs::write(&machines_toml, "not toml [").unwrap();
         d.drop_unregistered();
         assert_eq!(d.rows(None, true).len(), 1);
     }
 
-    /// Every machine, whatever its kind, is reached from the socket dir, a
-    /// `TUNNEL` stream; the request is the forward's.
     #[test]
     fn every_machine_tunnels_over_its_link() {
         let dir = Path::new("/run/devsandbox");
@@ -2245,7 +1951,6 @@ forwardPorts = ["redis:6379"]
         assert_eq!(via(dir, request.clone()), tunnel::Via::Fleet { dir: dir.into(), request });
     }
 
-    /// An open delivered from `box` for its `web`'s `port`.
     fn remote_open(port: u16, callback: bool) -> OpenRequest {
         OpenRequest {
             machine: Some("box".into()),
@@ -2265,11 +1970,6 @@ forwardPorts = ["redis:6379"]
         assert!(reg.handle().list(None, true).unwrap().is_empty());
     }
 
-    /// An open into a machine's instance is a remote `open` row, never in
-    /// the store, reused like a local one (a user's ad-hoc remote forward
-    /// too, a callback only on its own host port); `rm` leaves the store
-    /// alone. As above, the first port is retried if taken, and no port is
-    /// freed for a later bind.
     #[test]
     fn remote_open_forwards_reuse_never_persist_and_rm() {
         let store = tmp("remote-open").join("forwards.toml");
@@ -2309,7 +2009,6 @@ forwardPorts = ["redis:6379"]
         let want = format!("web: port {taken} is taken; an OAuth callback to it won't reach web");
         assert!(events.lock().unwrap().contains(&Event::Status(want)));
 
-        // A user's ad-hoc forward of the same instance port answers an open.
         let added = h.add(remote_request()).unwrap();
         let saved_now = forward_store::load(&store).unwrap();
         assert_eq!(saved_now, vec![remote_saved(port_of(&added.local))]);
@@ -2330,9 +2029,6 @@ forwardPorts = ["redis:6379"]
         assert!(!rows[0].open);
     }
 
-    /// A remote open forward stops after the idle time (an ad-hoc one
-    /// doesn't), and with its machine, never touching the store. On a
-    /// [`Daemon`] directly, the sweep given a later `now`.
     #[test]
     fn remote_open_forwards_expire_and_go_with_their_machine() {
         let store = tmp("remote-open-drop").join("forwards.toml");
@@ -2367,8 +2063,6 @@ forwardPorts = ["redis:6379"]
         drop(held);
     }
 
-    /// A forward into an ssh machine dials its link's socket (a `TUNNEL`
-    /// stream) on every spawn: the machine's refusal is the row's error.
     #[test]
     fn a_forward_into_an_ssh_machine_dials_its_link() {
         let base = tmp("remote-link");
@@ -2406,9 +2100,6 @@ forwardPorts = ["redis:6379"]
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// An add saves the bound port (an automatic one here), an rm removes only
-    /// its entry, stopping the registry leaves the file alone, and a successor
-    /// on the same store brings the forward back on the same host port.
     #[test]
     fn adds_persist_rm_removes_its_entry_and_a_successor_restores_them() {
         let root = tmp("persist-root");
@@ -2434,16 +2125,12 @@ forwardPorts = ["redis:6379"]
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!((rows[0].local.as_str(), &rows[0].dir, rows[0].configured), (b.local.as_str(), &canonical, false));
         assert_eq!(std::fs::read_to_string(&store).unwrap(), text, "restored as saved: no rewrite");
-        // The restored forward is removable like any other.
         successor.handle().rm(rows[0].id).unwrap();
         assert_eq!(forward_store::load(&store).unwrap(), vec![]);
         drop(successor);
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A saved port that's taken now: restored on an automatic port, which
-    /// the store then records. An entry whose instance is gone from state is
-    /// dropped (the name is chosen to be absurd, as above).
     #[test]
     fn restore_falls_back_from_a_taken_port_and_drops_removed_instances() {
         let root = tmp("restore-root").canonicalize().unwrap();

@@ -41,18 +41,15 @@ impl<R: BufRead> BodyReader<R> {
         BodyReader { inner, state }
     }
 
-    /// Whether the body has been read to its end (the reader then sits at
-    /// the next request's first byte).
     pub fn is_done(&self) -> bool {
         self.state == State::Done
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the tests read the stream past the body"))]
     pub fn into_inner(self) -> R {
         self.inner
     }
 
-    /// EOF before `left` is a truncated body.
     fn read_data(&mut self, buf: &mut [u8], left: u64) -> io::Result<usize> {
         let max = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
         let n = self.inner.read(&mut buf[..max])?;
@@ -107,8 +104,6 @@ impl<R: BufRead> Read for BodyReader<R> {
     }
 }
 
-/// A bare LF, a lone CR, or more than `max` bytes before the CRLF is a
-/// [`HttpError::BadChunk`].
 fn read_crlf_line<R: BufRead>(r: &mut R, max: usize) -> io::Result<Vec<u8>> {
     let mut line = Vec::new();
     loop {
@@ -129,7 +124,6 @@ fn read_crlf_line<R: BufRead>(r: &mut R, max: usize) -> io::Result<Vec<u8>> {
                 (Some(b'\r'), _) | (_, b'\n') => return Err(HttpError::BadChunk.into()),
                 _ => {}
             }
-            // The pending CR is allowed past `max`: it may end the line.
             if line.len() >= max && b != b'\r' {
                 return Err(HttpError::BadChunk.into());
             }
@@ -161,8 +155,6 @@ fn parse_chunk_size(line: &[u8]) -> Result<u64, HttpError> {
         .ok_or(HttpError::BadChunk)
 }
 
-/// One chunk per non-empty `write`; [`ChunkedWriter::finish`] writes the
-/// last chunk.
 pub struct ChunkedWriter<W: Write> {
     inner: W,
 }
@@ -181,7 +173,6 @@ impl<W: Write> ChunkedWriter<W> {
 
 impl<W: Write> Write for ChunkedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // An empty chunk would end the body.
         if buf.is_empty() {
             return Ok(0);
         }
@@ -201,9 +192,10 @@ mod tests {
     use super::*;
     use crate::broker::refusal;
 
+    const MID_BUFFER_BOUNDARIES: usize = 2;
+
     fn body(raw: &[u8], framing: Framing) -> io::Result<(Vec<u8>, Vec<u8>)> {
-        // A tiny buffer, so every state boundary falls mid-buffer somewhere.
-        let mut r = BodyReader::new(io::BufReader::with_capacity(2, raw), framing);
+        let mut r = BodyReader::new(io::BufReader::with_capacity(MID_BUFFER_BOUNDARIES, raw), framing);
         let mut out = Vec::new();
         r.read_to_end(&mut out)?;
         assert!(r.is_done());
@@ -259,9 +251,6 @@ mod tests {
             b"0x5\r\nhello\r\n0\r\n\r\n",
             b"5;x\x00\r\nhello\r\n0\r\n\r\n",
             b"g\r\n",
-            // Past u64.
-            b"10000000000000000\r\n",
-            b"ffffffffffffffffff\r\n",
         ] {
             assert_eq!(refused(raw), HttpError::BadChunk, "{raw:?}");
         }
@@ -272,6 +261,18 @@ mod tests {
     }
 
     #[test]
+    fn chunk_size_past_u64_refused() {
+        for raw in [&b"10000000000000000\r\n"[..], b"ffffffffffffffffff\r\n"] {
+            assert_eq!(refused(raw), HttpError::BadChunk, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn chunk_data_longer_than_its_size_refused() {
+        assert_eq!(refused(b"5\r\nhelloX\r\n0\r\n\r\n"), HttpError::BadChunk);
+    }
+
+    #[test]
     fn chunk_line_endings_refused() {
         for raw in [
             &b"5\nhello\r\n0\r\n\r\n"[..],
@@ -279,8 +280,6 @@ mod tests {
             b"5\r\nhello\r\n0\n\r\n",
             b"5\r\nhello\r\n0\r\n\n",
             b"5\rhello\r\n0\r\n\r\n",
-            // Data longer than its size.
-            b"5\r\nhelloX\r\n0\r\n\r\n",
         ] {
             let e = body(raw, Framing::Chunked).unwrap_err();
             assert!(matches!(refusal(&e), Some(HttpError::BadChunk)), "{raw:?}: {e}");

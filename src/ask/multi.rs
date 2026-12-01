@@ -1,5 +1,6 @@
 //! A checklist: any number of answers checked with Space, confirmed with
-//! Enter.
+//! Enter. Moves like `Select`, but a hotkey toggles its choice instead of
+//! answering; nothing checked is an answer, not a cancel.
 
 use super::Key;
 use super::select::{Choice, choice_text, question_line};
@@ -8,13 +9,10 @@ use super::style::Style;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Pending,
-    /// The checked indexes, ascending; empty is an answer, not a cancel.
     Done(Vec<usize>),
     Cancelled,
 }
 
-/// Moves like `Select` (clamped, `k`/`j` unless claimed as hotkeys), but
-/// a hotkey toggles its choice instead of answering.
 #[derive(Clone, Debug)]
 pub struct Multi {
     question: String,
@@ -24,7 +22,6 @@ pub struct Multi {
 }
 
 impl Multi {
-    /// `checked` shorter than `choices` leaves the rest unchecked.
     pub fn new(question: impl Into<String>, choices: Vec<Choice>, checked: &[bool]) -> Multi {
         let checked = (0..choices.len()).map(|i| checked.get(i).copied().unwrap_or(false)).collect();
         Multi { question: question.into(), choices, checked, cursor: 0 }
@@ -81,8 +78,6 @@ impl Multi {
         Outcome::Pending
     }
 
-    /// The question, then one line per choice; the cursor's line is
-    /// `1 + cursor()`.
     pub fn lines(&self, style: Style) -> Vec<String> {
         let mut lines = vec![question_line(&self.question, style)];
         for (i, choice) in self.choices.iter().enumerate() {

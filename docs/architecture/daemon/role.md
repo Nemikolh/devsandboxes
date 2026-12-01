@@ -170,6 +170,11 @@ start a host process).
 | Linux | `$XDG_CONFIG_HOME/systemd/user/devsandbox.service` (else `~/.config/…`) | `systemctl --user daemon-reload`, `enable`, `restart` |
 | macOS | `~/Library/LaunchAgents/dev.devsandbox.serve.plist` | `launchctl bootout` (failure ignored), `bootstrap` (`BOOTSTRAP_ATTEMPTS` = 3) |
 
+`ExecStart=` words double `%` (specifiers) and, in arguments only, `$`
+(systemd takes the executable path's `$` literally; it refuses one with
+`"`, `\` or `'` however escaped). `bootstrap` right after a `bootout` can
+fail while launchd still tears the old job down, hence the retries.
+
 Other unix systems get an error. The unit runs the installing binary's
 absolute, symlink-resolved path with `serve --keep-alive --socket-dir
 <dir>`, output appended to `serve.log`, and carries `CAPTURED_ENV` as set
@@ -188,7 +193,9 @@ for an answer. Restart policy `Restart=on-failure` / `KeepAlive
 
 With a unit installed, every lazy start goes through `install::plan`: a
 handoff always rewrites the unit from the client's binary and env (newest
-binary wins, dev builds included) then restarts it; a plain start leaves a
+binary wins, dev builds included) then restarts it (`install::manager_start`:
+the old daemon may still be draining, which counts as running, so `start`
+would no-op; the new one waits for its lock); a plain start leaves a
 working unit alone and only rewrites one whose binary is gone. Any manager
 failure is one `serve.log` line and a detached start instead.
 

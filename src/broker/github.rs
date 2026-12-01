@@ -14,6 +14,10 @@
 //! [`Fence`] is the placement, pure over a [`Lookup`]; [`Live`] is the
 //! lookup `serve` runs, cached per credential ([`Cache`]) over a
 //! [`Transport`] ([`Https`]: the broker's upstream client, redirects off).
+//!
+//! [`Lookup::visibility`] is the one lookup of names outside the fence: what
+//! it reads (an id and a visibility) only decides whether an item is removed,
+//! an object nulled or a search credentialed, and never reaches the tool.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read};
@@ -29,22 +33,14 @@ use crate::credentials::fence;
 use crate::credentials::store::Secret;
 use crate::state::{GithubPin, State};
 
-/// The host the home resolves against.
 pub const API: &str = "api.github.com";
 
-/// How long a resolved repository is trusted before it's asked again.
 pub const TTL: u64 = 3600;
-/// A 404 (no access, or no such repo).
 pub const MISSING_TTL: u64 = 300;
-/// Any other answer, or none: short, so GitHub being down costs one call a
-/// minute per name, not one per request.
 pub const FAILED_TTL: u64 = 60;
-/// Entries past this drop the expired ones, then all.
 pub const CACHE_CAP: usize = 4096;
 const MAX_BODY: u64 = 1024 * 1024;
 
-/// The `node(id:)` query: a repository, or the repository of an object
-/// that has one.
 const NODE_QUERY: &str = "query($id:ID!){node(id:$id){__typename \
     ...on Repository{databaseId id nameWithOwner} \
     ...on RepositoryNode{repository{databaseId id nameWithOwner}} \
@@ -54,12 +50,10 @@ const NODE_QUERY: &str = "query($id:ID!){node(id:$id){__typename \
     ...on Label{repository{databaseId id nameWithOwner}} \
     ...on Commit{repository{databaseId id nameWithOwner}}}}";
 
-/// A repository as GitHub answered for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoRef {
     pub id: u64,
     pub node_id: String,
-    /// As GitHub spells it, checked to be one [`fence::normalize`] reads.
     pub full_name: String,
 }
 
@@ -71,63 +65,34 @@ impl RepoRef {
             .then_some(RepoRef { id, node_id, full_name })
     }
 
-    /// `full_name` normalized, as fence entries are.
     pub fn name(&self) -> String {
         self.full_name.to_ascii_lowercase()
     }
 }
 
-/// Whose credential a lookup goes out with.
 #[derive(Debug, Clone, Copy)]
 pub struct Via<'a> {
     pub credential: &'a str,
-    /// The approved claim marks `api.github.com` private.
     pub private: bool,
 }
 
-/// What the home asks GitHub. `None`: no such repository for this
-/// credential, or no answer.
 pub trait Lookup {
-    /// `GET /repos/{repo}`, a rename's 301 followed once.
     fn by_name(&self, via: &Via<'_>, repo: &str) -> Option<RepoRef>;
-    /// `GET /repositories/{id}`.
     fn by_id(&self, via: &Via<'_>, id: u64) -> Option<RepoRef>;
-    /// `node(id:)`: the repository a global id names or belongs to. Only a
-    /// repository's answer may be cached: any other object can move (a
-    /// transferred issue keeps its id).
     fn node(&self, via: &Via<'_>, node_id: &str) -> Option<RepoRef>;
-    /// Records `repo`'s pin unless it has one.
     fn pin(&self, repo: &str, to: &RepoRef);
-    /// `GET` of a release's own path (`/repos/{repo}/releases/{id}`): its
-    /// `tag_name`, what a presence call publishing it acts on.
     fn release_tag(&self, _via: &Via<'_>, _path: &str) -> Option<String> {
         None
     }
-    /// `node(id:)` of a `Ref`: its full name (`refs/tags/v1`).
     fn ref_name(&self, _via: &Via<'_>, _node_id: &str) -> Option<String> {
         None
     }
-    /// `node(id:)` of a `PullRequest`: its head repository's database id,
-    /// `Some(None)` when it has none (a deleted fork); `None` when the node
-    /// isn't a pull request or there's no answer.
     fn pull_head(&self, _via: &Via<'_>, _node_id: &str) -> Option<Option<u64>> {
         None
     }
-    /// `GET /repositories/{id}`: its fork parent's id and whether it's
-    /// public ([`lists::public`]), `Some(None)` when it isn't a fork; `None`
-    /// when there's no answer.
     fn parent(&self, _via: &Via<'_>, _repo_id: u64) -> Option<Option<(u64, bool)>> {
         None
     }
-    /// The id and visibility of `repos` (normalized `owner/name`), for a
-    /// `/search/issues` or received events answer ([`lists`]), a
-    /// `repository_url` in any REST answer ([`scrub`]) or a code search's
-    /// `repo:` qualifiers ([`search::Search::Code`]); a repo left out is
-    /// unresolved.
-    ///
-    /// The one lookup of names outside the fence: what's read (an id and a
-    /// visibility) only decides whether the item is removed, the object
-    /// nulled or the search credentialed, never reaching the tool.
     fn visibility(&self, _via: &Via<'_>, _repos: &[String]) -> BTreeMap<String, lists::Visible> {
         BTreeMap::new()
     }
@@ -135,15 +100,10 @@ pub trait Lookup {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
-    /// `current`: the repository's current name when the call named an
-    /// older one, the call to be sent there.
     In { current: Option<String> },
     Out,
 }
 
-/// The instance's fence for one call: its entries, their pins, and the
-/// lookup for what isn't pinned yet. Without a lookup (a claim without
-/// `api.github.com`) entries match by name only.
 pub struct Fence<'a> {
     names: BTreeSet<String>,
     pins: BTreeMap<String, GithubPin>,
@@ -164,7 +124,6 @@ impl<'a> Fence<'a> {
         Fence { names, pins, lookup }
     }
 
-    /// `entry`'s pin, resolving and pinning it the first time.
     fn pin_of(&mut self, entry: &str) -> Option<GithubPin> {
         if let Some(p) = self.pins.get(entry) {
             return Some(p.clone());
@@ -177,18 +136,12 @@ impl<'a> Fence<'a> {
         Some(pin)
     }
 
-    /// The repository `entry` is pinned to, as GitHub names it now.
     fn current(&mut self, entry: &str) -> Option<RepoRef> {
         let pin = self.pin_of(entry)?;
         let (lookup, via) = self.lookup?;
         lookup.by_id(&via, pin.id).filter(|r| r.id == pin.id)
     }
 
-    /// `repo` (normalized): an entry, matched by name and sent to its
-    /// pinned repository's current name; else the current name of an
-    /// entry's pinned repository. Every call made is one per entry,
-    /// whatever the sandbox names: a name outside the fence is never
-    /// looked up itself.
     pub fn place_name(&mut self, repo: &str) -> Place {
         if self.names.contains(repo) {
             let current = self.current(repo).map(|r| r.full_name).filter(|c| c.to_ascii_lowercase() != repo);
@@ -203,14 +156,10 @@ impl<'a> Fence<'a> {
         Place::Out
     }
 
-    /// A repository id (`/repositories/{id}`, a mutation's `databaseId`):
-    /// in when an entry is pinned to it.
     pub fn place_id(&mut self, id: u64) -> bool {
         self.entry_with_id(id).is_some()
     }
 
-    /// The repository ids the entries are pinned to, resolving each pin the
-    /// first time; an entry that can't be pinned has none.
     pub fn pinned_ids(&mut self) -> BTreeSet<u64> {
         let entries: Vec<String> = self.names.iter().cloned().collect();
         entries.iter().filter_map(|e| self.pin_of(e)).map(|p| p.id).collect()
@@ -221,10 +170,6 @@ impl<'a> Fence<'a> {
         entries.into_iter().find(|e| self.pin_of(e).is_some_and(|p| p.id == id))
     }
 
-    /// A global node id: a repository node id an entry is pinned to, with
-    /// no call; else the repository `node(id:)` resolves it to, placed by
-    /// its id. `Ok`: in, with the repository (`full_name` the entry's for
-    /// a pinned one); `Err`: out, with the repository when it resolved.
     pub fn place_node(&mut self, node_id: &str) -> Result<RepoRef, Option<RepoRef>> {
         let entries: Vec<String> = self.names.iter().cloned().collect();
         for e in &entries {
@@ -240,16 +185,11 @@ impl<'a> Fence<'a> {
         }
     }
 
-    /// [`Lookup::pull_head`] with the fence's credential; `None` without a
-    /// lookup.
     pub fn pull_head(&self, node_id: &str) -> Option<Option<u64>> {
         let (lookup, via) = self.lookup?;
         lookup.pull_head(&via, node_id)
     }
 
-    /// [`Lookup::parent`] of the repository `repo` (normalized, placed in
-    /// the fence) is pinned to; `None` when it has no pin or there's no
-    /// lookup.
     pub fn parent(&mut self, repo: &str) -> Option<Option<(u64, bool)>> {
         let entry = match self.names.contains(repo) {
             true => repo.to_string(),
@@ -263,14 +203,11 @@ impl<'a> Fence<'a> {
         lookup.parent(&via, id)
     }
 
-    /// [`Lookup::visibility`] with the fence's credential; `None` without a
-    /// lookup.
     pub fn visibility(&self, repos: &[String]) -> Option<BTreeMap<String, lists::Visible>> {
         let (lookup, via) = self.lookup?;
         Some(lookup.visibility(&via, repos))
     }
 
-    /// What a repository id outside the fence is called, for a refusal.
     pub fn name_of(&self, id: u64) -> Option<String> {
         let (lookup, via) = self.lookup?;
         lookup.by_id(&via, id).filter(|r| r.id == id).map(|r| r.name())
@@ -284,7 +221,6 @@ pub struct Answer {
     pub body: Vec<u8>,
 }
 
-/// One credentialed call to [`API`].
 pub trait Transport {
     fn call(&self, via: &Via<'_>, method: &str, path: &str, body: Option<&[u8]>) -> io::Result<Answer>;
 }
@@ -292,7 +228,6 @@ pub trait Transport {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Fetched {
     Found(RepoRef),
-    /// 404, or a `node(id:)` that names nothing with a repository.
     Missing,
     Failed,
 }
@@ -309,8 +244,6 @@ pub fn parse_repo(body: &[u8]) -> Option<RepoRef> {
     RepoRef::new(r.id, r.node_id, r.full_name)
 }
 
-/// The path a redirect's `Location` names on [`API`] itself; any other
-/// host is never followed with the credential.
 pub fn redirect_path(location: &[u8]) -> Option<String> {
     let t = upstream::Target::parse(std::str::from_utf8(location).ok()?.trim()).ok()?;
     (t.host == API && t.port == 443 && route::check_path(&t.path).is_ok()).then_some(t.path)
@@ -336,7 +269,6 @@ fn fetch_repo(t: &dyn Transport, via: &Via<'_>, path: &str) -> Fetched {
     }
 }
 
-/// `GET /repos/{repo}`, a rename's 301 followed once.
 pub fn fetch_name(t: &dyn Transport, via: &Via<'_>, repo: &str) -> Fetched {
     let Some((owner, name)) = repo.split_once('/').filter(|(o, r)| fence::normalize(o, r).is_some()) else {
         return Fetched::Missing;
@@ -348,7 +280,6 @@ pub fn fetch_id(t: &dyn Transport, via: &Via<'_>, id: u64) -> Fetched {
     fetch_repo(t, via, &format!("/repositories/{id}"))
 }
 
-/// `node(id:)` over GraphQL, and whether the node is the repository itself.
 pub fn fetch_node(t: &dyn Transport, via: &Via<'_>, node_id: &str) -> (Fetched, bool) {
     let body = serde_json::json!({ "query": NODE_QUERY, "variables": { "id": node_id } }).to_string();
     let a = match t.call(via, "POST", "/graphql", Some(body.as_bytes())) {
@@ -399,10 +330,8 @@ pub fn parse_node(body: &[u8]) -> (Fetched, bool) {
     (r.map_or(Fetched::Missing, Fetched::Found), repo)
 }
 
-/// The `node(id:)` query for a ref's name.
 const REF_QUERY: &str = "query($id:ID!){node(id:$id){__typename ...on Ref{name prefix}}}";
 
-/// `GET path` (a release's): its `tag_name`; `None` for any other answer.
 pub fn fetch_release_tag(t: &dyn Transport, via: &Via<'_>, path: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct Release {
@@ -413,8 +342,6 @@ pub fn fetch_release_tag(t: &dyn Transport, via: &Via<'_>, path: &str) -> Option
     (!r.tag_name.is_empty()).then_some(r.tag_name)
 }
 
-/// `node(id:)` of a ref: `prefix` and `name`; `None` when the node isn't a
-/// `Ref` or there's no answer.
 pub fn fetch_ref_name(t: &dyn Transport, via: &Via<'_>, node_id: &str) -> Option<String> {
     let body = serde_json::json!({ "query": REF_QUERY, "variables": { "id": node_id } }).to_string();
     let a = t.call(via, "POST", "/graphql", Some(body.as_bytes())).ok().filter(|a| a.status == 200)?;
@@ -451,14 +378,11 @@ pub fn parse_pull_head(body: &[u8]) -> Option<Option<u64>> {
     }
 }
 
-/// No redirect is followed: an id names one repository.
 pub fn fetch_parent(t: &dyn Transport, via: &Via<'_>, repo_id: u64) -> Option<Option<(u64, bool)>> {
     let a = t.call(via, "GET", &format!("/repositories/{repo_id}"), None).ok().filter(|a| a.status == 200)?;
     parse_parent(&a.body, repo_id)
 }
 
-/// A fork without a `parent` object, or an answer for another id, is no
-/// answer.
 pub fn parse_parent(body: &[u8], repo_id: u64) -> Option<Option<(u64, bool)>> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     if v["id"].as_u64() != Some(repo_id) {
@@ -481,12 +405,9 @@ enum Key {
     Node(String),
 }
 
-/// Answers per (credential, key) until their expiry: what a credential sees
-/// is its own.
 #[derive(Default)]
 pub struct Cache {
     map: HashMap<(String, Key), (Option<RepoRef>, u64)>,
-    /// [`Lookup::visibility`]'s, per (credential, repo).
     visibility: HashMap<(String, String), (Option<lists::Visible>, u64)>,
 }
 
@@ -509,7 +430,6 @@ impl Cache {
         bounded_put(&mut self.map, (credential.to_string(), key), r, until, now);
     }
 
-    /// A found repository under its id and node id too.
     fn found(&mut self, credential: &str, r: &RepoRef, now: u64) {
         let until = now + TTL;
         self.put(credential, Key::Id(r.id), Some(r.clone()), until, now);
@@ -517,8 +437,6 @@ impl Cache {
     }
 }
 
-/// The lookup `serve` runs per call: [`Cache`] in front of a [`Transport`],
-/// pins written to `state.toml`.
 pub struct Live<'a> {
     pub cache: &'a Mutex<Cache>,
     pub transport: &'a dyn Transport,
@@ -574,8 +492,6 @@ impl Lookup for Live<'_> {
         }
     }
 
-    // Never cached: a release's tag can change between two calls, and an
-    // asked call is rare enough to look up each time.
     fn release_tag(&self, via: &Via<'_>, path: &str) -> Option<String> {
         fetch_release_tag(self.transport, via, path)
     }
@@ -584,14 +500,10 @@ impl Lookup for Live<'_> {
         fetch_ref_name(self.transport, via, node_id)
     }
 
-    // Never cached: it guards a write, and a head repository can be
-    // deleted between two calls.
     fn pull_head(&self, via: &Via<'_>, node_id: &str) -> Option<Option<u64>> {
         fetch_pull_head(self.transport, via, node_id)
     }
 
-    // Never cached: it guards a write, and a parent made private since
-    // would still read as public.
     fn parent(&self, via: &Via<'_>, repo_id: u64) -> Option<Option<(u64, bool)>> {
         fetch_parent(self.transport, via, repo_id)
     }
@@ -627,8 +539,6 @@ impl Lookup for Live<'_> {
 
     fn pin(&self, repo: &str, to: &RepoRef) {
         let pin = GithubPin { id: to.id, node_id: to.node_id.clone(), pinned_at: self.now };
-        // Unwritten, the pin still holds for this call and is taken again
-        // at the next.
         let _ = State::update_at(self.state, |s| {
             s.github_ids.entry(repo.to_string()).or_insert(pin);
             Ok(())
@@ -636,8 +546,6 @@ impl Lookup for Live<'_> {
     }
 }
 
-/// [`Transport`] over the broker's upstream client: `authority` dialed for
-/// [`API`] (tests' local server), the credential's token from `token`.
 pub struct Https<'a> {
     pub upstream: &'a Upstream,
     pub authority: &'a str,

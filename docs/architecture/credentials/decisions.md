@@ -59,3 +59,28 @@ anything else goes without the credential, and an unscoped GraphQL
   needlessly.
 - Code: `broker::github::Fence::pinned_ids`, `broker::github::prune::prune`,
   `broker::github::scrub::scrub`, `broker::github::search::decide`
+
+## Revoking
+
+`devsandbox access revoke <credential>` removes the secret from the store
+before its entry in `credentials.toml`, so a failure in between leaves an
+entry that serves nothing, never a secret nobody lists. An OAuth credential's
+token stays valid at the provider until it expires: no claim declares a
+revocation endpoint to call. `access revoke <request id>` drops a kept answer
+or rule without asking: the calls it covered are asked again, nothing is lost.
+
+- Code: `commands::access::revoke_credential`
+
+## Login order
+
+`devsandbox login` approves the claim first, then asks for the login method
+(a refused claim never asks; `--yes` approves, it doesn't pick the method),
+checks the token and each `--org` slug against the claim's routes (a slug the
+token can't reach would only ever be refused upstream, and a home may be
+offline: an unreachable check warns and stores unchecked), and stores the
+secret before the claim's approval is recorded: a claim approved without a
+secret serves nothing. A broad entry's reach is agreed when it is made, so a
+re-login doesn't ask again. The paste login's token page makes a narrow token;
+a broad paste is a token at hand (`gh auth token`), so it opens no page.
+
+- Code: `commands::login`

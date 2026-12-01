@@ -11,8 +11,6 @@ fn marked(q: &str) -> String {
     m
 }
 
-/// `m` with each marker run (from ` dsbx__t: __typename` to the `}` closing
-/// its selection set) cut out.
 fn unmarked(m: &str) -> String {
     let start = " dsbx__t: __typename";
     let mut out = String::new();
@@ -97,7 +95,6 @@ fn an_abstract_type_marks_each_possible_type_that_needs_it() {
         ] {
             assert!(m.contains(&want), "{want} not in {m}");
         }
-        // Covered by `RepositoryNode`; a `Free` or `Denied` type needs nothing.
         for not in ["... on Issue {", "... on User {", "... on Gist {"] {
             assert!(!m.contains(not), "{not} in {m}");
         }
@@ -134,8 +131,6 @@ fn a_mutation_is_marked_from_its_root() {
         format!(r#"mutation{{createIssue(input:{{repositoryId:"x",title:"t"}}){{issue{{id dsbx__t: __typename {issue}}} dsbx__t: __typename}} dsbx__t: __typename}}"#)
     );
     match parse(json!({ "query": m }).to_string().as_bytes()) {
-        // The root's own marker reads as a top-level field: policy decides
-        // on the document as sent, not this one.
         Ok(Operation::Mutation(f)) => {
             assert_eq!(f.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["createIssue", "__typename"])
         }
@@ -176,7 +171,6 @@ fn what_the_marker_pass_refuses() {
     refused("{viewer{login{x}}}", "`User.login` is a leaf");
     refused("{viewer{__typename{x}}}", "`User.__typename` is a leaf");
     refused("mutation{__schema{types{name}}}", "`Mutation.__schema` isn't in");
-    // What `parse` refuses of the document.
     refused("{a{b}} {c{d}}", "of 2 operations");
     refused("subscription{viewer{id}}", "a GraphQL subscription");
     refused("{viewer{...F}}", "undefined fragment `F`");
@@ -192,7 +186,6 @@ fn a_compare_against_another_fork_is_refused() {
     assert!(with(&cmp(r#""alice:main""#), json!({})).unwrap_err().contains(fork));
     assert!(with(&cmp(r#""""alice:main""""#), json!({})).unwrap_err().contains("isn't a string"), "a block string");
 
-    // Through a variable, its value or the operation's default.
     let var = |default: &str| {
         format!(r#"query($h: String{default}){{repository(owner:"a",name:"b"){{ref(qualifiedName:"main"){{compare(headRef:$h){{aheadBy}}}}}}}}"#)
     };
@@ -204,7 +197,6 @@ fn a_compare_against_another_fork_is_refused() {
     assert!(with(&var(""), json!({})).unwrap_err().contains("isn't a string"), "no value, no default");
     assert!(with(&var(""), json!({ "h": 1 })).unwrap_err().contains("isn't a string"));
 
-    // Under an alias, an inline fragment or a named one.
     let q = r#"{repository(owner:"a",name:"b"){r: ref(qualifiedName:"main"){c: compare(headRef:"alice:main"){aheadBy}}}}"#;
     assert!(with(q, json!({})).unwrap_err().contains(fork));
     let q = r#"{node(id:"x"){... on Ref{compare(headRef:"alice:main"){aheadBy}}}}"#;

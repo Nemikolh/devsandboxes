@@ -1,13 +1,14 @@
 //! The daemon's relayed agents from members reached by name
-//! (docs/architecture/daemon/fleet.md, *AGENT*; fleet plan step 10c.4,
-//! decision 66): an `agent-route-<member>.sock` (`endpoint::route_agent_socket`)
-//! for each member whose link report lists this host among its agent
-//! grantees ([`wanted`]), probed and bound by `fleet::agent::serve` over
-//! `fleet::route::connect` (`agent::ToMember`: the member's
-//! `fleet-<member>.sock` when a link to it binds one here, else its
-//! `route-<member>.sock`, a routed stream). One `serve-agent-route` thread
-//! per member, started and stopped as the graph and the links move by the
-//! `serve-agent-routes` thread ([`AgentRoutes`]).
+//! (docs/architecture/daemon/fleet.md, *AGENT*): an
+//! `agent-route-<member>.sock` (`endpoint::route_agent_socket`) for each
+//! member whose link report lists this host among its agent grantees
+//! ([`wanted`]), probed and bound by `fleet::agent::serve` over
+//! `fleet::route::connect` (`agent::ToMember`). One `serve-agent-route`
+//! thread per member, started and stopped as the graph and the links move
+//! by the `serve-agent-routes` thread ([`AgentRoutes`]); one that ended on
+//! its own (its socket failed) is restarted at the next change or 5 s look.
+//! Sockets left in the dir are a dead daemon's (the caller holds the start
+//! lock) and are swept on spawn.
 //!
 //! A member that dials this host has its `fleet-link --peer` here probe it
 //! and bind `agent-link-<member>.sock` (`fleet::agent`): no loop for it.
@@ -27,11 +28,6 @@ use super::membership::Stored;
 use super::proof;
 use crate::serve::endpoint;
 
-/// The members to probe for agent (pure): every one whose report in
-/// `graph` lists `me` among its grantees and that still resolves to the key
-/// that signed it in `stored`, but `me` and those `dials_me` says are an
-/// inbound neighbor here (their `fleet-link --peer` binds
-/// `agent-link-<member>.sock`).
 pub fn wanted(graph: &Graph, stored: &Stored, me: &str, dials_me: impl Fn(&str) -> bool) -> BTreeSet<String> {
     graph
         .reports()
@@ -45,15 +41,9 @@ pub fn wanted(graph: &Graph, stored: &Stored, me: &str, dials_me: impl Fn(&str) 
         .collect()
 }
 
-/// What the `serve-agent-routes` thread works with.
 pub struct Io {
-    /// The socket dir: where the agent sockets are bound and the members'
-    /// link and route sockets are.
     pub dir: PathBuf,
-    /// The members to probe now ([`wanted`] over the daemon's graph and
-    /// inbound neighbors), read at each change.
     pub wanted: Box<dyn Fn() -> BTreeSet<String> + Send>,
-    /// The probe period (`agent::PROBE` outside tests).
     pub every: Duration,
     pub log: fn(&str),
 }
@@ -76,30 +66,22 @@ impl Inner {
     }
 }
 
-/// Tells the `serve-agent-routes` thread to look at the graph and links
-/// again.
 #[derive(Clone)]
 pub struct Poke(Arc<Inner>);
 
 impl Poke {
-    /// Doesn't block.
     pub fn poke(&self) {
         self.0.lock().dirty = true;
         self.0.cv.notify_all();
     }
 }
 
-/// The `serve-agent-routes` thread, owned by the daemon's `run`; dropping
-/// it stops and joins it and every member's loop, their sockets unlinked.
 pub struct AgentRoutes {
     inner: Arc<Inner>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl AgentRoutes {
-    /// Every `agent-route-*.sock` left in `io.dir` removed (the caller
-    /// holds the daemon's start lock: they're a dead daemon's), then the
-    /// thread.
     pub fn spawn(io: Io) -> AgentRoutes {
         sweep(&io.dir);
         let inner = Arc::new(Inner { state: Mutex::new(State { dirty: true, stop: false }), cv: Condvar::new() });
@@ -130,7 +112,6 @@ impl Drop for AgentRoutes {
     }
 }
 
-/// The agent route sockets' files in `dir` removed.
 fn sweep(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
@@ -142,7 +123,6 @@ fn sweep(dir: &Path) {
     }
 }
 
-/// One member's probe-and-bind loop: `over` ends it.
 struct Loop {
     over: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -154,8 +134,6 @@ fn run(inner: &Inner, io: &Io) {
         {
             let mut st = inner.lock();
             while !st.stop && !st.dirty {
-                // A loop that ended on its own (its socket failed) is
-                // restarted at the next look, a change or this timeout.
                 st = inner.cv.wait_timeout(st, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
                 if loops.values().any(|l| l.thread.is_finished()) {
                     break;
@@ -176,8 +154,6 @@ fn run(inner: &Inner, io: &Io) {
     }
 }
 
-/// `loops` made `wanted`'s: the others told to stop (each unbinds its
-/// socket as it returns), the missing and ended ones started.
 fn reconcile(loops: &mut BTreeMap<String, Loop>, wanted: BTreeSet<String>, io: &Io) {
     loops.retain(|name, l| {
         let keep = wanted.contains(name) && !l.thread.is_finished();
@@ -220,7 +196,6 @@ mod tests {
         SigningKey::from_seed([n; 32])
     }
 
-    /// `lap` (1, the authority), `k` (2), `b` (3), `m` (4).
     fn stored() -> Stored {
         let mut log = Log::default();
         log.append(Op::genesis_with_id([1; 16], "lap", key(1).public_key(), "k"), "lap", &key(1)).unwrap();
@@ -251,7 +226,6 @@ mod tests {
         report(&s, &mut g, "m", 4, &["k"]);
         assert_eq!(names(wanted(&g, &s, "b", |_| false)), ["lap"]);
         assert_eq!(names(wanted(&g, &s, "k", |_| false)), ["lap", "m"]);
-        // `lap` dials `k`: its `fleet-link --peer` there binds the agent-link.
         assert_eq!(names(wanted(&g, &s, "k", |n| n == "lap")), ["m"]);
         assert_eq!(names(wanted(&g, &s, "lap", |_| false)), ["k"]);
         assert!(wanted(&g, &s, "m", |_| false).is_empty());
@@ -268,9 +242,6 @@ mod tests {
         assert!(wanted(&g, &s, "b", |_| false).is_empty());
     }
 
-    /// The thread starts a loop per wanted member (nothing answers at
-    /// these names: never bound) and stops them all when dropped; a dead
-    /// daemon's leftover is swept.
     #[test]
     fn the_thread_follows_what_is_wanted_and_sweeps_leftovers() {
         let dir = std::env::temp_dir().join(format!("dsv-agent-routes-{}", std::process::id()));

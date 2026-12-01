@@ -7,7 +7,14 @@
 //! sleep infinity'`), as the container's user. The daemon is started as a
 //! detached child so it outlives this process; the commands then run in
 //! order, stopping at the first failure like the host's lifecycle chain, with
-//! their output appended to `bootfile::LOG`.
+//! their output appended to `bootfile::LOG` (stderr, the container's log, when
+//! it can't be opened).
+//!
+//! Starting the daemon is idempotent: one of this build already holding the
+//! pidfile exits at once, so the host's `start` racing this hook is harmless.
+//! The user resolves as `docker exec -u` would pick it (a numeric uid missing
+//! from passwd is valid: gid 0, home `/`). std drops supplementary groups
+//! when switching away from root, so the commands get the primary group only.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -18,8 +25,6 @@ use std::process::{Command, Stdio};
 use crate::bootfile::{self, BootSpec};
 
 pub fn run() -> io::Result<()> {
-    // Idempotent: a daemon of this build already holding the pidfile makes
-    // this one exit at once (the host's `start` races us harmlessly).
     let exe = std::env::current_exe()?;
     let _ = Command::new(&exe)
         .arg("daemon")
@@ -62,7 +67,6 @@ fn run_spec(spec: &BootSpec, log: &mut Log) -> io::Result<()> {
             cmd.current_dir(cwd);
         }
         if let Some(a) = &account {
-            // std drops supplementary groups when switching away from root.
             cmd.uid(a.uid).gid(a.gid).env("HOME", &a.home);
             if let Some(name) = &a.name {
                 cmd.env("USER", name);
@@ -83,7 +87,6 @@ fn run_spec(spec: &BootSpec, log: &mut Log) -> io::Result<()> {
     Ok(())
 }
 
-/// The boot log, or stderr (the container's log) when it can't be opened.
 struct Log {
     file: Option<File>,
 }
@@ -102,14 +105,12 @@ impl Log {
         }
     }
 
-    /// Log `msg` and hand it back as the error `main` exits with.
     fn fail(&mut self, msg: String) -> io::Error {
         self.line(&msg);
         io::Error::other(msg)
     }
 }
 
-/// Who to run as: what `docker exec -u` would pick for the same spec.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Account {
     pub(crate) name: Option<String>,
@@ -118,9 +119,6 @@ pub(crate) struct Account {
     pub(crate) home: String,
 }
 
-/// Resolve `name|uid[:group|gid]` against `/etc/passwd` and `/etc/group`
-/// contents. A numeric uid missing from passwd is still valid (gid 0, home
-/// `/`, as docker does); an unknown name or group is `None`.
 pub(crate) fn resolve_user(passwd: &str, group: &str, spec: &str) -> Option<Account> {
     let (user, grp) = match spec.split_once(':') {
         Some((u, g)) => (u, Some(g)),
@@ -154,10 +152,6 @@ pub(crate) fn resolve_user(passwd: &str, group: &str, spec: &str) -> Option<Acco
     Some(account)
 }
 
-/// The groups `docker exec -u` gives `name` (`None`: a uid passwd doesn't
-/// know, which gets only its primary group): `primary` first, then every
-/// `/etc/group` entry (`group` contents) listing `name` as a member, each
-/// once.
 pub(crate) fn supplementary_groups(group: &str, name: Option<&str>, primary: u32) -> Vec<u32> {
     let mut gids = vec![primary];
     let Some(name) = name else { return gids };
@@ -175,7 +169,6 @@ pub(crate) fn supplementary_groups(group: &str, name: Option<&str>, primary: u32
     gids
 }
 
-/// `YYYY-MM-DDTHH:MM:SSZ` for the log header, without a date dependency.
 fn utc_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -186,7 +179,6 @@ fn utc_now() -> String {
 
 pub(crate) fn format_utc(secs: u64) -> String {
     let (days, rem) = (secs / 86400, secs % 86400);
-    // Howard Hinnant's civil_from_days.
     let z = days as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -234,11 +226,17 @@ broken:x:notanumber:1:::\n";
     }
 
     #[test]
-    fn unknown_users() {
+    fn unknown_name_is_none() {
         assert_eq!(resolve_user(PASSWD, GROUP, "nobody"), None);
-        // Numeric uids need no passwd entry (docker's rule).
+    }
+
+    #[test]
+    fn numeric_uid_needs_no_passwd_entry() {
         assert_eq!(resolve_user(PASSWD, GROUP, "4242"), Some(account(None, 4242, 0, "/")));
-        // A malformed entry doesn't match by name.
+    }
+
+    #[test]
+    fn malformed_passwd_entry_does_not_match_by_name() {
         assert_eq!(resolve_user(PASSWD, GROUP, "broken"), None);
     }
 
@@ -260,8 +258,6 @@ broken:x:notanumber:1:::\n";
         assert_eq!(format_utc(1_790_000_000), "2026-09-21T14:13:20Z");
     }
 
-    /// The runner end to end on the host (no user switch): env, cwd,
-    /// stop-at-first-failure, output in the log.
     #[test]
     fn runs_commands_in_order_and_stops_on_failure() {
         let dir = std::env::temp_dir().join(format!("devsbd-boot-test-{}", std::process::id()));

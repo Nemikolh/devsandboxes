@@ -1,7 +1,13 @@
 // Client side of `Search.astro`. A native modal <dialog> gives the inert
 // background, Esc and the top layer; this adds shortcuts, the combobox /
 // listbox keyboard model (focus stays in the input, `aria-activedescendant`
-// tracks the option), focus restore, and Pagefind, loaded on first open.
+// tracks the option), focus restore, and Pagefind, loaded on first open from
+// the URL the build hook writes it to (a variable, so Vite doesn't resolve or
+// bundle it; dev serves the last build's copy, if any). A result's excerpt
+// goes in as HTML: Pagefind escapes the page text and only adds `<mark>`.
+// Opening closes the mobile drawer first (also modal, its close hands focus
+// back to the menu button, the restore target), and following a result, even
+// an anchor on this page, closes search.
 import { isApplePlatform, shortcutAction, stepIndex, toHit, type PagefindData, type SearchHit } from '../lib/search';
 
 interface Pagefind {
@@ -10,8 +16,6 @@ interface Pagefind {
   search(query: string): Promise<{ results: { data(): Promise<PagefindData> }[] } | null>;
 }
 
-// Written by the `astro:build:done` hook; a variable so Vite doesn't try to
-// resolve or bundle it (dev serves the last build's copy, if any).
 const PAGEFIND_URL = '/pagefind/pagefind.js';
 const DEBOUNCE_MS = 120;
 const MAX_HITS = 10;
@@ -109,7 +113,6 @@ function setup(dialog: HTMLDialogElement) {
       text.append(heading);
     }
     const excerpt = document.createElement('small');
-    // Pagefind's excerpt is escaped page text with <mark> around the matches.
     excerpt.innerHTML = hit.excerpt;
     text.append(excerpt);
     a.append(text, arrow.content.cloneNode(true));
@@ -145,8 +148,6 @@ function setup(dialog: HTMLDialogElement) {
 
   function open() {
     if (dialog.open) return;
-    // The drawer is modal too; close it first so search isn't stacked over it
-    // (its close handler hands focus back to the menu button, our restore target).
     const drawer = document.getElementById('mobile-drawer') as HTMLDialogElement | null;
     if (drawer?.open) drawer.close();
     restore = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -169,9 +170,7 @@ function setup(dialog: HTMLDialogElement) {
 
   dialog.addEventListener('click', (event) => {
     const target = event.target as Element;
-    // The dialog box is the whole viewport; anything outside the panel is "outside".
     if (target === dialog) return dialog.close();
-    // Following a result (possibly an anchor on this page) must not leave search over it.
     if (target.closest('a[href]')) dialog.close();
   });
 
@@ -193,7 +192,6 @@ function setup(dialog: HTMLDialogElement) {
     }
   });
 
-  // Pointer and keyboard share one selection, like a native listbox.
   $('#search-listbox').addEventListener('pointermove', (event) => {
     const opt = (event.target as Element).closest<HTMLAnchorElement>('[role="option"]');
     const i = opt ? options().indexOf(opt) : -1;
@@ -210,7 +208,6 @@ function setup(dialog: HTMLDialogElement) {
     else open();
   });
 
-  // The header hint says ⌘ K in the HTML; other platforms use Ctrl.
   const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
   if (!isApplePlatform(nav.userAgentData?.platform || navigator.platform || '')) {
     document.querySelectorAll('.search-trigger kbd').forEach((k) => (k.textContent = 'Ctrl K'));

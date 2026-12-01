@@ -1,33 +1,23 @@
 //! The asking end of a fleet link's `PTY` stream
 //! (docs/architecture/daemon/fleet.md, *PTY*): a terminal on this host into
-//! a machine's instance, what a tty `exec` on that machine runs
-//! instead of ssh (`machines::cli`), and so the dashboard's terminal tabs
-//! (which spawn that `exec`).
+//! a machine's instance, what a tty `exec` on that machine runs instead of
+//! ssh (`machines::cli`), and so the dashboard's terminal tabs.
 //!
-//! One [`dial`] is one stream on the machine's `fleet-<name>.sock`
-//! (`link::connect`, bound by this host's end of its link): the
+//! One [`dial`] is one stream on the machine's `fleet-<name>.sock`: the
 //! [`header`] (`session.attach` with the [`Request`]), the terminal's size
-//! at once and on every change, stdin as `stdin` records (EOF:
-//! `stdin-eof`); the worker's `stdout` records to stdout until its one end
-//! record. How it ended becomes this process's exit code ([`exit_of`]), in
-//! the codes an ssh dial gives, so `cli::Reconnect` (and the dashboard's
-//! `Redial`) treat both alike: 255 is a lost link and nothing else.
+//! at once and on every change, stdin as `stdin` records; the worker's
+//! `stdout` records to stdout until its one end record. How it ended becomes
+//! this process's exit code ([`exit_of`]), in the codes an ssh dial gives,
+//! so `cli::Reconnect` treats both alike: 255 is a lost link and nothing
+//! else. The size is polled ([`SIZE_POLL`]) as the helper's own session
+//! client does, rather than handled on `SIGWINCH`.
 //!
-//! A piped request ([`Mode::Pipe`], a non-tty `exec`) is the same dial
-//! without a terminal: no raw mode and no size; stdin goes out only when
-//! it is interactive, the worker's `stdout` / `stderr` records go to this
-//! process's stdout / stderr. It is never re-dialed (no session to go back
-//! to): its 255 is a lost link's, reported once.
-//!
-//! A service request ([`Mode::Service`], `exec --service`) is a session
-//! dial's terminal (raw mode, size) without a session: never re-dialed
-//! either. A terminal the worker can't make a session (a fallback tty exec)
-//! starts with a `stderr` record saying so, already in the raw terminal's
-//! `\r\n` form.
+//! A piped request ([`Mode::Pipe`]) is the same dial without a terminal; a
+//! service request ([`Mode::Service`]) has the terminal without a session.
+//! Neither is ever re-dialed: there is no session to go back to.
 //!
 //! [`header`] and [`exit_of`] are pure; [`attach`] is the relay over any
-//! stream and input fd, the terminal (raw mode, size) injected; [`dial`]
-//! the I/O on this process's stdio.
+//! stream and input fd; [`dial`] is the I/O on this process's stdio.
 
 use std::io::{self, Write};
 use std::net::Shutdown;
@@ -42,32 +32,17 @@ use crate::devsbd::rpc::{self, Call, Exit, Obj, Record, code as helper};
 use crate::serve::endpoint::Stream;
 use crate::serve::machines::cli::{DETACHED_EXIT, NO_SESSION_EXIT, SSH_FAILED, VERSION_EXIT};
 
-/// How often the input side looks for a size change (and a stop): as the
-/// helper's own session client (`devsbd/src/sessions.rs` `SIZE_POLL`), a
-/// poll rather than a `SIGWINCH` handler, which would need `sigaction` and a
-/// self-pipe to wake anything for at most this much latency on a resize.
 pub const SIZE_POLL: Duration = Duration::from_millis(200);
 
-/// The exit code of a refusal (`bad-request`, `denied`, `not-found`,
-/// `not-running`, `unsupported`, `failed`): an error like any CLI's, never
-/// 255, so no reconnect loop retries it.
 pub const REFUSED_EXIT: i32 = 1;
 
-/// What one dial asks the worker for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
-    /// The instance's config root on the worker (absolute).
     pub root: PathBuf,
-    /// The instance's exact name there (or its id).
     pub instance: String,
-    /// A session (its id, and `create`: `None` attach only, `Some(argv)`
-    /// create it running `argv`, empty the login shell, unless it exists,
-    /// then attach), a piped exec, or a service terminal.
     pub mode: Mode,
 }
 
-/// The stream's first record: a `session.attach` call of `r`
-/// (`pty::parse_header` reads it on the worker).
 pub fn header(r: &Request) -> Record {
     let mut params = Obj::new().with("root", r.root.to_string_lossy().as_ref()).with("instance", r.instance.as_str());
     match &r.mode {
@@ -89,28 +64,13 @@ pub fn header(r: &Request) -> Record {
     Record::Call(Call { method: METHOD.into(), params, meta: Obj::new() })
 }
 
-/// How a dial ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
-    /// The session's program ended (its `exit` record).
     Exit(Exit),
-    /// The worker's `error` record.
     Error { code: String, message: String },
-    /// No end record: the socket isn't there (the link is down), or the
-    /// stream ended or broke before one; why.
     Lost(String),
 }
 
-/// This process's exit code for `end`, and the line for stderr. An exit is
-/// the program's code (`128 + n` for a signal), 255 reported as 254 under
-/// `reserve_255` (as `exec::reported_code`: 255 then only means a lost
-/// link); `no-session` / `detached` / `version` the helper's codes
-/// ([`NO_SESSION_EXIT`], [`DETACHED_EXIT`], [`VERSION_EXIT`]) with its note
-/// as its own session client prints it (none for an empty message: the
-/// worker ran that client, `fleet::pty::client_exit_record`, and its note
-/// came as output already); `lost` and an end without a record
-/// [`SSH_FAILED`]; any other error [`REFUSED_EXIT`] with the worker's
-/// message.
 pub fn exit_of(end: &End, reserve_255: bool) -> (i32, Option<String>) {
     match end {
         End::Exit(Exit::Code(n)) => (crate::commands::exec::reported_code(*n, reserve_255), None),
@@ -129,10 +89,6 @@ pub fn exit_of(end: &End, reserve_255: bool) -> (i32, Option<String>) {
     }
 }
 
-/// The terminal one [`attach`] relays: `input` read (polled, so the relay
-/// can stop without a byte to read; `None`: nothing is, not even its EOF),
-/// `output` written (`errors`, the worker's `stderr` records), `size` its
-/// size (`None`: not a terminal, no `resize` sent).
 pub struct Terminal<'a> {
     pub input: Option<RawFd>,
     pub output: &'a mut dyn Write,
@@ -140,10 +96,6 @@ pub struct Terminal<'a> {
     pub size: &'a (dyn Fn() -> Option<(u16, u16)> + Sync),
 }
 
-/// Relay one `PTY` stream to its end: `header` first, then the size and
-/// `input` on a thread of their own, the worker's `stdout` to `output`
-/// (`stderr` to `errors`) until its end record. Closing the stream
-/// at the end (or on a write failure) leaves the session running there.
 pub fn attach(stream: Stream, header: &Record, term: Terminal) -> End {
     if let Err(e) = rpc::write_record(&mut &stream, header) {
         return End::Lost(format!("cannot start the terminal: {e}"));
@@ -160,12 +112,9 @@ pub fn attach(stream: Stream, header: &Record, term: Terminal) -> End {
                 Ok(Some(Record::Stdout(bytes))) => {
                     match output.write_all(&bytes).and_then(|()| output.flush()) {
                         Ok(()) => {}
-                        // A reader that closed (a pipe exec into `| head`):
-                        // end as a local exec does, by SIGPIPE, quietly.
                         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
                             break End::Exit(Exit::Signal(libc::SIGPIPE));
                         }
-                        // A terminal that went away: nothing left to show it on.
                         Err(_) => break End::Lost("cannot write to the terminal".into()),
                     }
                 }
@@ -185,10 +134,6 @@ pub fn attach(stream: Stream, header: &Record, term: Terminal) -> End {
     })
 }
 
-/// The input side: the size at once and whenever it changes (looked at
-/// every [`SIZE_POLL`]), `input`'s bytes as `stdin` and its EOF as
-/// `stdin-eof` (no `input`: neither), until `stop` or the stream refuses a
-/// write.
 fn feed(mut w: Stream, input: Option<RawFd>, size: &(dyn Fn() -> Option<(u16, u16)> + Sync), stop: &AtomicBool) {
     let mut send = |rec: &Record| rpc::write_record(&mut w, rec).is_ok();
     let resize = |s: (u16, u16)| Record::Resize { cols: s.0, rows: s.1 };
@@ -218,7 +163,6 @@ fn feed(mut w: Stream, input: Option<RawFd>, size: &(dyn Fn() -> Option<(u16, u1
                     }
                 }
                 Ok(None) => {}
-                // An input that can't be read: as its end.
                 Err(_) => {
                     eof = true;
                     if !send(&Record::StdinEof) {
@@ -239,11 +183,8 @@ fn feed(mut w: Stream, input: Option<RawFd>, size: &(dyn Fn() -> Option<(u16, u1
     }
 }
 
-/// One read of `fd` if it becomes readable within [`SIZE_POLL`]: `None`
-/// when it didn't (or a signal interrupted the wait), `Some(0)` at its end.
 fn read_ready(fd: RawFd, buf: &mut [u8]) -> io::Result<Option<usize>> {
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    // SAFETY: one valid pollfd for the duration of the call.
     let n = unsafe { libc::poll(&mut p, 1, SIZE_POLL.as_millis() as libc::c_int) };
     if n < 0 {
         let e = io::Error::last_os_error();
@@ -252,7 +193,6 @@ fn read_ready(fd: RawFd, buf: &mut [u8]) -> io::Result<Option<usize>> {
     if n == 0 {
         return Ok(None);
     }
-    // SAFETY: `buf` is valid for `buf.len()` bytes of writes.
     let got = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
     if got < 0 {
         let e = io::Error::last_os_error();
@@ -264,12 +204,9 @@ fn read_ready(fd: RawFd, buf: &mut [u8]) -> io::Result<Option<usize>> {
     Ok(Some(got as usize))
 }
 
-/// This process's terminal in raw mode while held (crossterm's, as the
-/// dashboard's), restored on drop: every return and an unwinding panic.
 struct Raw;
 
 impl Raw {
-    /// Raw mode when stdin is a terminal; else nothing to restore.
     fn enter() -> Option<Raw> {
         use std::io::IsTerminal;
         (io::stdin().is_terminal() && crossterm::terminal::enable_raw_mode().is_ok()).then_some(Raw)
@@ -282,10 +219,6 @@ impl Drop for Raw {
     }
 }
 
-/// One dial of `r` to machine `machine`, whose link sockets are in `dir`, on this process's stdio: its exit code
-/// ([`exit_of`], its line on stderr once the terminal is restored). A
-/// piped request leaves the terminal as it is and reads stdin only when
-/// interactive.
 pub fn dial(dir: &Path, machine: &str, r: &Request, reserve_255: bool) -> i32 {
     let end = match super::route::connect(dir, machine, crate::devsbd::proto::channel::PTY) {
         Err(e) => End::Lost(format!("machine `{machine}`: {e}")),
@@ -308,7 +241,6 @@ pub fn dial(dir: &Path, machine: &str, r: &Request, reserve_255: bool) -> i32 {
     };
     let (code, note) = exit_of(&end, reserve_255);
     if let Some(note) = note {
-        // Raw mode is off: a plain line again.
         eprintln!("{note}");
     }
     code
@@ -333,7 +265,6 @@ mod tests {
         Request { mode: Mode::Pipe { argv: vec!["ls".into(), "-l".into()], interactive }, ..req(None) }
     }
 
-    /// What the worker parses back is what was asked.
     #[test]
     fn the_header_is_what_the_worker_parses() {
         let sessions = [None, Some(Vec::new()), Some(vec!["htop".to_string(), "-d".into()])].map(|create| req(create).mode);
@@ -342,7 +273,6 @@ mod tests {
             let h = pty::parse_header(header(&Request { mode: mode.clone(), ..req(None) })).unwrap();
             assert_eq!(h, pty::Header { root: "/w/fleet/control_plane/cfg".into(), instance: "web-1".into(), mode });
         }
-        // The login shell is `create` without an argv.
         let Record::Call(c) = header(&req(Some(Vec::new()))) else { panic!() };
         assert_eq!(c.params.obj("create"), Some(&Obj::new()));
     }
@@ -367,15 +297,10 @@ mod tests {
             assert_eq!(code, REFUSED_EXIT, "{c}");
             assert_eq!(note, Some(format!("error: why {c} ({c})")));
         }
-        // None of them is retried as a lost connection but `lost`.
         let mut r = crate::serve::machines::cli::Reconnect::default();
         assert!(matches!(r.after(REFUSED_EXIT, Duration::from_secs(60)), crate::serve::machines::cli::Next::Done { .. }));
     }
 
-    /// A worker end on `s`: reads the header, sends `stdout` `hi`, echoes
-    /// `stdin` as `stdout`, a `resize` as `stdout` `<cols>x<rows>`, and at
-    /// `stdin-eof` sends `exit 3` (or, `then` given, ends with it instead,
-    /// or with nothing when `None`).
     fn worker(s: UnixStream, then: Option<Option<Record>>) -> std::thread::JoinHandle<Vec<Record>> {
         std::thread::spawn(move || {
             let mut seen = Vec::new();
@@ -408,10 +333,6 @@ mod tests {
         })
     }
 
-    /// [`attach`] over a socket pair, its input another pair's end (written
-    /// by `typed` and closed), its size from `sizes` (the first answer, then
-    /// the rest in turn). Returns what was written, how it ended, and what
-    /// the worker read.
     fn run(then: Option<Option<Record>>, typed: &[u8], sizes: Vec<Option<(u16, u16)>>) -> (String, End, Vec<Record>) {
         let (control_plane, w) = UnixStream::pair().unwrap();
         let worker = worker(w, then);
@@ -424,7 +345,6 @@ mod tests {
         let mut out = Vec::new();
         let typed = typed.to_vec();
         let typist = std::thread::spawn(move || {
-            // After the first size went out: the order the worker reads is then fixed.
             std::thread::sleep(Duration::from_millis(50));
             (&keys).write_all(&typed).unwrap();
             std::thread::sleep(SIZE_POLL * 2);
@@ -464,9 +384,6 @@ mod tests {
         assert_eq!(seen.len(), 1, "no size: no `resize`");
     }
 
-    /// A pipe's worker end on `s`: reads the header, sends `stdout` `out`
-    /// and `stderr` `err`, takes records until `stdin-eof` (or none come
-    /// for a while), then sends `end` (`None`: closes without one).
     fn pipe_worker(s: UnixStream, end: Option<Record>) -> std::thread::JoinHandle<Vec<Record>> {
         std::thread::spawn(move || {
             let mut seen = Vec::new();
@@ -491,9 +408,6 @@ mod tests {
         })
     }
 
-    /// [`attach`] of a pipe request as [`dial`] makes it, its stdin a
-    /// pair's end holding `abc` then closed: stdout, stderr, the end, and
-    /// what the worker read after the header.
     fn pipe_run(interactive: bool, end: Option<Record>) -> (String, String, End, Vec<Record>) {
         let (control_plane, w) = UnixStream::pair().unwrap();
         let worker = pipe_worker(w, end);
@@ -531,7 +445,6 @@ mod tests {
         assert_eq!(exit_of(&end, true), (255, Some("the terminal's connection was lost: bridge gone".into())));
     }
 
-    /// A stdout whose reader closed (`| head`).
     struct Closed;
     impl Write for Closed {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {

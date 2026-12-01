@@ -1,31 +1,20 @@
 //! `AGENT` in the fleet (docs/architecture/daemon/fleet.md, *AGENT*): a
-//! member's ssh agent reaching every instance on another member while it
-//! grants that member agent by its member key (`member.toml`'s
-//! `[[agent]]`, `fleet::grants`; decisions 14, 18, 30, 65 and 66 of the
-//! fleet plan), carried on a link or a routed stream instead of an ssh of
+//! member's ssh agent reaching every instance on another member that grants
+//! it by member key, over a link or a routed stream instead of an ssh of
 //! its own.
 //!
 //! Every `AGENT` stream starts with one status byte from the granting end:
 //! [`SERVING`], then the relay to its agent, or [`NOT_SERVING`], then the
 //! close.
 //!
-//! - The relaying end, [`serve`] over an [`Opener`]: it probes the
-//!   granting end every [`PROBE`] (an `AGENT` stream it reads the status
-//!   byte of and closes) and binds its socket (as `link::opener` binds:
-//!   temp name and rename, newest wins, 0600, unlinked while still its own)
-//!   only while that end serves ([`decide`]). Each connection there becomes
-//!   one `AGENT` stream ([`Opener::open`]), spliced both ways past a
-//!   `SERVING` byte; any other answer closes the client and unbinds. A
-//!   `fleet-link --peer` binds `agent-link-<dialer>.sock`
-//!   (`endpoint::link_agent_socket`) over its link's [`Outlet`]; the daemon
-//!   binds `agent-route-<member>.sock` (`endpoint::route_agent_socket`,
-//!   `fleet::agent_routes`) for a member reached by name ([`ToMember`]).
-//!   Named `agent-*.sock`, each is one of the relayed agents' sockets
-//!   `bridge::host_agent` tries, and only while it leads somewhere.
-//! - The granting end, [`answer`]: the daemon answers each `AGENT` stream
-//!   (`Shared::serve_channel`, direct or routed) with the status byte, then,
-//!   once the far end sends its first bytes, a connection to this host's
-//!   agent.
+//! - The relaying end, [`serve`] over an [`Opener`]: it probes the granting
+//!   end every [`PROBE`] and binds its `agent-*.sock` (one of the sockets
+//!   `bridge::host_agent` tries, so only while it leads somewhere) while
+//!   that end serves ([`decide`]); any other answer closes the client and
+//!   unbinds. The file is unlinked unless a newer one replaced it when
+//!   `serve` returns.
+//! - The granting end, [`answer`]: a probe sends no bytes and closes, so
+//!   only a stream whose far end sends some reaches this host's agent.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -41,34 +30,22 @@ use crate::devsbd::mux::Conn;
 use crate::devsbd::proto::channel;
 use crate::serve::endpoint;
 
-/// The status byte of a stream the dialer serves: the relay follows.
 pub const SERVING: u8 = 1;
-/// The status byte of a stream the dialer doesn't serve: the close follows.
 pub const NOT_SERVING: u8 = 0;
 
-/// How often the dialed end asks the dialer whether it serves `AGENT`: a
-/// `machine set <m> agent on|off` there binds or unbinds the socket here
-/// within about this.
 pub const PROBE: Duration = Duration::from_secs(2);
 
-/// How long the dialed end waits for a stream's status byte.
 const STATUS_WAIT: Duration = Duration::from_secs(5);
 
-/// How often [`serve`] looks up from its listener (or its sleep) to see
-/// whether the link ended or a probe is due.
 const POLL: Duration = Duration::from_millis(200);
 
-/// What a stream's status byte said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Serving,
     NotServing,
-    /// No byte (the stream closed, the wait ran out, it couldn't be
-    /// opened), or another one.
     Failed,
 }
 
-/// The status of the byte read (`None`: none came).
 pub fn status_of(byte: Option<u8>) -> Status {
     match byte {
         Some(SERVING) => Status::Serving,
@@ -77,7 +54,6 @@ pub fn status_of(byte: Option<u8>) -> Status {
     }
 }
 
-/// What the dialed end does with its socket after an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Bind,
@@ -85,8 +61,6 @@ pub enum Action {
     Keep,
 }
 
-/// The dialed end's socket after an answer `status` (pure): bound while
-/// the dialer serves, unbound on anything else.
 pub fn decide(bound: bool, status: Status) -> Action {
     match (bound, status) {
         (false, Status::Serving) => Action::Bind,
@@ -95,14 +69,8 @@ pub fn decide(bound: bool, status: Status) -> Action {
     }
 }
 
-/// Where [`serve`]'s `AGENT` streams come from: a link's [`Outlet`] (the
-/// dialed end's, to its dialer), or a member reached by name
-/// ([`ToMember`]: `route::connect`, a link socket or a route socket).
 pub trait Opener {
-    /// A new `AGENT` stream to the granting end.
     fn open(&self) -> Result<Conn>;
-    /// Whether streams can be opened now: [`serve`] waits for it, and
-    /// returns once it no longer is.
     fn is_up(&self) -> bool;
 }
 
@@ -116,9 +84,6 @@ impl Opener for Outlet {
     }
 }
 
-/// Member `member` reached from the socket dir `dir` (`route::connect`:
-/// its `fleet-<member>.sock`, else its `route-<member>.sock`): always up,
-/// the caller's `over` flag ends it.
 pub struct ToMember {
     pub dir: PathBuf,
     pub member: String,
@@ -135,12 +100,6 @@ impl Opener for ToMember {
     }
 }
 
-/// The relaying end at `path` for the granting end `opener` reaches, until
-/// `over` is set or the opener goes down: once it is up, a probe every
-/// `every` ([`PROBE`] in production) binds or unbinds the socket
-/// ([`decide`]); a client the granting end turns down unbinds it too.
-/// Unbound (the file unlinked unless a newer one replaced it) when this
-/// returns.
 pub fn serve(path: &Path, opener: &impl Opener, over: &AtomicBool, every: Duration) -> Result<()> {
     while !opener.is_up() {
         if over.load(Ordering::Relaxed) {
@@ -185,7 +144,6 @@ pub fn serve(path: &Path, opener: &impl Opener, over: &AtomicBool, every: Durati
     Ok(())
 }
 
-/// One probe: an `AGENT` stream's status byte, the stream then closed.
 fn probe(opener: &impl Opener) -> Status {
     match opener.open() {
         Ok(stream) => read_status(&stream, STATUS_WAIT),
@@ -193,8 +151,6 @@ fn probe(opener: &impl Opener) -> Status {
     }
 }
 
-/// The status byte on `stream`, waiting up to `wait`; the wait cleared
-/// after.
 fn read_status(stream: &Conn, wait: Duration) -> Status {
     let timeout = |t| match stream {
         Conn::Unix(s) => s.set_read_timeout(t),
@@ -212,9 +168,6 @@ fn read_status(stream: &Conn, wait: Duration) -> Status {
     status
 }
 
-/// A client of the dialed end's socket on its own thread: past a `SERVING`
-/// byte spliced to `stream`; else both closed and `refused` set (the
-/// socket goes).
 fn relay(client: UnixStream, stream: Conn, refused: Arc<AtomicBool>) {
     let _ = std::thread::Builder::new().name("fleet-link-agent-conn".into()).spawn(move || {
         match read_status(&stream, STATUS_WAIT) {
@@ -224,10 +177,6 @@ fn relay(client: UnixStream, stream: Conn, refused: Arc<AtomicBool>) {
     });
 }
 
-/// One `AGENT` stream on the dialer: [`NOT_SERVING`] without an agent;
-/// else [`SERVING`], and once the far end's first bytes come (a probe
-/// sends none and closes: no connection to the agent), a connection to
-/// `agent` they open, spliced (`Shared::serve_channel`).
 pub fn answer(ours: UnixStream, agent: Option<PathBuf>) {
     let Some(agent) = agent else {
         let _ = (&ours).write_all(&[NOT_SERVING]);
@@ -283,7 +232,6 @@ mod tests {
         }
     }
 
-    /// A fake agent at `dir/agent`: echoes each connection, counted.
     fn echo_agent(dir: &Path) -> (PathBuf, Arc<AtomicUsize>) {
         let path = dir.join("agent");
         let listener = UnixListener::bind(&path).unwrap();
@@ -301,10 +249,6 @@ mod tests {
         (path, n)
     }
 
-    /// The dialed end over a real link to a fake dialer ([`answer`] in front
-    /// of an echo agent while `on`): bound only while the dialer serves,
-    /// relaying with half-closes, unbound when it stops serving or the link
-    /// dies.
     #[test]
     fn the_socket_follows_the_dialer_and_goes_with_the_link() {
         use super::super::LINK;
@@ -370,7 +314,6 @@ mod tests {
         on.store(true, Ordering::SeqCst);
         wait(true, "served again");
 
-        // The link dies: the outlet goes down, the socket with it.
         cut.shutdown(Shutdown::Both).unwrap();
         serving.join().unwrap().unwrap();
         assert!(!path.exists(), "unlinked");
@@ -378,6 +321,27 @@ mod tests {
         assert!(matches!(worker.join().unwrap(), link::End::Closed));
         control_plane.join().unwrap().unwrap();
         assert!(!over.load(Ordering::Relaxed), "it ended with the outlet, not the flag");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_probe_that_sends_nothing_never_connects_to_the_agent() {
+        let dir = scratch("probe");
+        let (agent_path, connections) = echo_agent(&dir);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let agent = agent_path.clone();
+        let answering = std::thread::spawn(move || answer(ours, Some(agent)));
+        theirs.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut byte = [0u8; 1];
+        (&theirs).read_exact(&mut byte).unwrap();
+        assert_eq!(byte[0], SERVING);
+        drop(theirs);
+        answering.join().unwrap();
+        let mut accepted_after_any_probe_connection = UnixStream::connect(&agent_path).unwrap();
+        accepted_after_any_probe_connection.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        accepted_after_any_probe_connection.write_all(b"x").unwrap();
+        (&accepted_after_any_probe_connection).read_exact(&mut byte).unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 1, "only our own connection reached the agent");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

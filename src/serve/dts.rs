@@ -13,13 +13,10 @@ use serde_json::Value;
 
 pub const DTS: &str = include_str!("../../npm/devsandboxes/index.d.ts");
 
-/// `interface <name>`'s properties, own first then inherited through
-/// `extends`, as `(name, type text)`. Panics when there's no such interface.
 pub fn interface(name: &str) -> Vec<(String, String)> {
     fields(name).into_iter().map(|(n, t, _)| (n, t)).collect()
 }
 
-/// [`interface`] with each property's optionality (`name?:`).
 fn fields(name: &str) -> Vec<(String, String, bool)> {
     let (header, body) = block(name).unwrap_or_else(|| panic!("index.d.ts has no `interface {name}`"));
     let mut out = props(body);
@@ -34,13 +31,10 @@ fn fields(name: &str) -> Vec<(String, String, bool)> {
     out
 }
 
-/// The type text of `interface <iface>`'s property `prop`.
 pub fn prop_type(iface: &str, prop: &str) -> Option<String> {
     interface(iface).into_iter().find(|(n, _)| n == prop).map(|(_, t)| t)
 }
 
-/// `value` (a JSON object) has exactly the properties of `interface <iface>`;
-/// an optional one (`name?:`) may be absent.
 pub fn assert_matches(iface: &str, value: &Value) {
     let keys: BTreeSet<&str> = value
         .as_object()
@@ -60,9 +54,6 @@ pub fn assert_matches(iface: &str, value: &Value) {
     );
 }
 
-/// One variant of a `type`-tagged union: `value` matches `interface <iface>`
-/// exactly, and the interface types `type` as the literal the value carries
-/// (`type: 'reply';` for `{"type":"reply",…}`).
 pub fn assert_variant(iface: &str, value: &Value) {
     assert_matches(iface, value);
     let tag = value["type"].as_str().unwrap_or_else(|| panic!("{iface}: no string `type` in {value}"));
@@ -73,8 +64,6 @@ pub fn assert_variant(iface: &str, value: &Value) {
     );
 }
 
-/// The members of `export type <name> = A | B | …;`, in order. Panics when
-/// there's no such alias.
 pub fn union_members(name: &str) -> Vec<String> {
     let needle = format!("export type {name} =");
     let at = DTS.find(&needle).unwrap_or_else(|| panic!("index.d.ts has no `export type {name}`")) + needle.len();
@@ -82,8 +71,6 @@ pub fn union_members(name: &str) -> Vec<String> {
     DTS[at..end].split('|').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect()
 }
 
-/// `(header, body)` of `interface <name>`: the text between the name and the
-/// `{`, and the block's contents.
 fn block(name: &str) -> Option<(&'static str, &'static str)> {
     let needle = format!("interface {name}");
     let mut from = 0;
@@ -112,8 +99,6 @@ fn block(name: &str) -> Option<(&'static str, &'static str)> {
     None
 }
 
-/// The block's top-level properties: `name: T;`, `name?: T;`,
-/// `readonly name: T;`, `'quoted.name': T;`. Comment lines are skipped.
 fn props(body: &str) -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
     let mut depth = 0i32;
@@ -161,7 +146,6 @@ mod tests {
         assert_eq!(names, ["id", "name", "inbox.changed", "close", "after"]);
         assert_eq!(props(body)[1].1, "string | null");
         assert_eq!(props(body).iter().map(|p| p.2).collect::<Vec<_>>(), [false, true, false, false, false]);
-        // Inherited through `extends`.
         assert!(interface("ThreadDetail").iter().any(|(n, _)| n == "owner_name"));
     }
 }

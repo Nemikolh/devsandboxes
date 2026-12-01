@@ -7,7 +7,9 @@ import {
   newPrompt,
   parseLine,
   type Prompt,
+  PROMPT_MAX,
   SPECS,
+  typeChar,
   validatePortSpec,
 } from './mini-tui-spec';
 
@@ -94,5 +96,11 @@ describe('completion (candidates_for + Prompt::complete)', () => {
     expect(tab(p)).toBe(p);
     const run = tab(newPrompt('ru'));
     expect(tab(run)).toBe(run);
+  });
+
+  it('stops typing at PROMPT_MAX, the narrow widget has no room for more', () => {
+    const full = newPrompt('x'.repeat(PROMPT_MAX));
+    expect(typeChar(full, 'y')).toBe(full);
+    expect(typeChar(newPrompt('x'.repeat(PROMPT_MAX - 1)), 'y').input).toHaveLength(PROMPT_MAX);
   });
 });

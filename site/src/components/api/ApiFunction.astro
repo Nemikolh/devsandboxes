@@ -1,6 +1,7 @@
 ---
 // One function (or `service` method) of the Node API page: JSDoc, highlighted
-// signature, parameters, return type; one block per overload.
+// signature, parameters, return type; one block per overload, each with its
+// pre-highlighted signature (`narrow` when phones need other line breaks).
 import { anchorId, docHtml, paramRows, typeHtml } from '../../lib/api';
 import type { FunctionDecl, Signature } from '../../lib/dts';
 import ApiHeading from './ApiHeading.astro';
@@ -8,10 +9,8 @@ import ApiTable from './ApiTable.astro';
 
 interface Props {
   fn: FunctionDecl;
-  /** Owning object for methods (`service`). */
   ns?: string;
   known: ReadonlyMap<string, string>;
-  /** Pre-highlighted signature per overload; `narrow` when phones need other line breaks. */
   highlighted: ReadonlyMap<Signature, { wide: string; narrow?: string }>;
 }
 

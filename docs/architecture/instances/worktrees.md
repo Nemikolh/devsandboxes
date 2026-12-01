@@ -31,8 +31,15 @@ the sandbox. See [mounts and state](mounts-and-state.md#host-git).
 
 `base_in_use`: the sandbox's base folder is already mounted directly by
 another instance (its `folder`, or a `folders` entry without a worktree), any
-sandbox, any config root. The first instance mounts the base checkout; the
-next ones get `<config dir>/.worktrees/<instance_id>/`. A dispatcher's child
+sandbox, any config root; running or stopped, since a stopped one can start
+anytime. It matches the mounted source, not `base_folder`: a worktree
+instance carries the base's `base_folder` but has its own tree, so it must
+not keep the base checkout reserved after its direct-mount instance is
+removed. The first instance mounts the base checkout; the
+next ones get `<config dir>/.worktrees/<instance_id>/` (an absolute path:
+`git -C <base>` would resolve a relative one under the base repo; keyed by
+id, so a renamed instance keeps its dir and a new one reusing the freed name
+doesn't collide). A dispatcher's child
 always gets a worktree: an unattended agent never works in the user's
 checkout.
 
@@ -45,26 +52,37 @@ store.
 
 `worktree_branch`: `run --branch`, else `worktree-branch`, else
 `sandbox/${instance}`, `${…}` substituted. A dispatcher's `--branch` is
-validated and used verbatim.
+validated and used verbatim: it comes from a container, and substitution
+would expand `${localEnv:…}` from the host's environment.
 
 `create_worktree` picks the source:
 
 - local `refs/heads/<branch>` exists → checked out as is (refused with the
   owning path/instance if it's checked out elsewhere);
 - only `origin/<branch>` → a local branch tracking it (an explicit branch
-  name triggers a one-branch fetch first);
-- neither → new branch, `--no-track`, from the start point.
+  name triggers a one-branch fetch first; a generated name like
+  `sandbox/${instance}` is new by construction and skips it);
+- neither → new branch, `--no-track` (from `origin/<default>` it would
+  otherwise get that as upstream, aiming a bare `git push` at main), from
+  the start point. A local branch wins over the remote one: it may hold
+  unpushed work.
 
 Start point (`worktree_start_point`): `run --base` / `worktree-base` →
 `origin/HEAD` → `origin/main` → `origin/master` → `HEAD`; never the base
 checkout's branch, which another agent may be using. A fetch of origin's
 branches runs first unless `FETCH_HEAD` is under 2 minutes old; failure,
 or an origin URL that isn't the trusted one, only warns and the
-last-fetched refs decide. Both fetches (this one and the one-branch fetch)
+last-fetched refs decide. Git records no fetch time, so `FETCH_HEAD`'s
+mtime stands in (a future one, from clock skew, counts as fresh); an
+existing local branch needs no start point, so no fetch either. Both fetches (this one and the one-branch fetch)
 go through `fetch_trusted_origin` (see
 [mounts and state](mounts-and-state.md#trusted-origin)). No `origin` → the
-explicit ref if any, else `HEAD`, with no fetch. An unborn start or empty
-result is an error.
+explicit ref if any, else `HEAD`, with no fetch. `origin/HEAD` is unset for a
+repo that added the remote after `git init`; `remote set-head` would write
+to the base repo, so it isn't used. An unborn start or empty result is an
+error: `worktree add -b` on an unborn `HEAD` infers `--orphan` and exits 0
+with an empty worktree, which would reach the container as an empty bind
+mount.
 
 `Instance.branch_created` records whether `run` made the branch; `rm` only
 considers deleting branches it made (see [lifecycle](lifecycle.md#rm)).
@@ -91,28 +109,47 @@ still cleans them.
 
 ## .worktreeinclude and worktree-link
 
-Both run in `materialize` after `initializeCommand` and before the container,
-on `run` and every `rebuild`, for the primary repo only.
+Both run in `materialize` after `initializeCommand` (so files it generates
+get adopted, and `folders` repos it clones exist) and before the container
+(so lifecycle commands see them), on `run` and every `rebuild`, for the
+primary repo only. Copies run on rebuild too, so adding a pattern and
+rebuilding, the fix the resulting drift points at, delivers the file; the
+copy never overwrites, so edits in the worktree survive.
 
 - **Copy** (`copy_worktree_includes`, worktree instances): gitignored,
-  untracked files matching the base repo's `.worktreeinclude` plus the
+  untracked files (a checkout has none, so `.env` and friends would be
+  missing) matching the base repo's `.worktreeinclude` plus the
   sandbox's `worktree-include` patterns (applied after, so they can negate)
   are copied from the base into the worktree. Git does the matching
-  (`ls-files --others --ignored --exclude-from`, then `check-ignore`).
+  (`ls-files --others --ignored --exclude-from`, then `check-ignore`:
+  `ls-files` given only these exclude sources ignores `.gitignore`, so
+  negation behaves as written, and `check-ignore` drops anything not
+  gitignored while keeping files under an ignored directory).
   Never overwrites. Best effort: problems warn. Both trees are
   container-writable, so on unix every path component below the two roots
   is opened without following symlinks (`copy_include_paths`,
   `nofollow::copy_entry`): a file behind a symlinked directory on either
-  side is skipped with a warning; a leaf symlink is recreated as a symlink.
+  side is skipped with a warning; a leaf symlink is recreated as a symlink;
+  the source is opened non-blocking, so a fifo swapped in after the stat
+  can't hang it.
 - **Link** (`link_shared_files`, every instance): each `worktree-link` entry
-  (repo-relative, gitignored; `*`/`?` per segment, no `**`, no `..`/`.git`)
+  (repo-relative, gitignored since a symlink over a tracked or untracked
+  path would show in `git status`; `*`/`?` per segment, no `**`, no
+  `..`/`.git`; a glob lists only the directories it names, never a
+  recursive walk, and also matches what is only in the store)
   lives once in `<config dir>/shared-files/<basename>-<hash8>/` (one store
-  per base repo, shared by every sandbox on it). The first sighting moves the
+  per base repo, shared by every sandbox on it: the base checkout holds a
+  single link per path, so two sandboxes on one folder must share the copy
+  it points at; the hash keeps two same-named repos apart). The first sighting moves the
   base's real file into the store; the base and each worktree get an absolute
   symlink; the store is mounted at its host path so links resolve in the
   container (a directory mount, so it works on Apple `container`). Links run
   before copies, so a path in both ends up linked. Only an invalid entry fails
-  `run`; everything else warns.
+  `run`, and every entry is validated before anything is moved, so none is
+  half adopted; everything else warns. A link into a sibling store (an
+  older one-store-per-sandbox layout) is reported with how to move it by
+  hand, never rewritten: an automatic move broke every instance it didn't
+  relink in the same run.
 
 `rm` and a rolled-back `run` leave the store alone.
 
@@ -134,8 +171,13 @@ from inside every other worktree looks missing and `git worktree prune` (or
   once locked; best effort). A missing admin dir is reported, not repaired.
 - `gc_keeps_worktrees_env`: containers get `gc.worktreePruneExpire=never`
   via `GIT_CONFIG_COUNT` env, covering worktrees devsandbox didn't make
-  against `gc`.
-- `unlock_worktree` runs before removing or re-adding one.
+  against `gc`; it lands after every other layer that sets git's
+  command-scope env, extends a count already set, and leaves an unparsable
+  one alone (git rejects it anyway).
+- `unlock_worktree` runs before removing or re-adding one: `worktree
+  remove` refuses a locked worktree, `prune` skips its record, and `add`
+  won't reuse a locked missing path. With the checkout gone its `.git`
+  pointer can't be read, so git is asked anyway.
 
 ## Removal
 

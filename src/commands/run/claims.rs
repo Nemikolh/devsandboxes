@@ -5,8 +5,25 @@
 //! files the instance gets (`credentials::instance`, pure); for intercept
 //! claims and the package cache's hosts the shared proxy port, its env, and
 //! the member CA's trust in the container (`credentials::trust`); for
-//! git-host claims git's own port,
-//! its settings and the boot check (`credentials::git`).
+//! git-host claims git's own port, its settings and the boot check
+//! (`credentials::git`).
+//!
+//! `Unapproved` is what `run` does with a claim version its credential hasn't
+//! approved, once recorded pending: `Refuse` (off a TTY, `--json`, the
+//! dashboard, `rebuild`) names `devsandbox access approve`; `Ask` (`run`
+//! in-process on a TTY) shows the review on this terminal and a yes lets the
+//! run go on; `FailOnAsk` (`run --fail-on-ask`, the daemon's `run` with
+//! `ask`) fails with `NeedsApproval` so the verb client asks on its own
+//! terminal and resends. A `Refused` after `rebuild` keeps the instance as
+//! failed, so retrying means rebuilding it; a refused `run` left nothing.
+//!
+//! A claim with no credential here is wired anyway, so a later `login` works
+//! without a rebuild. The package cache's hosts are wired outside
+//! `brokered_here` (the cache holds no credential) but only on unix with the
+//! helper embedded: without it nothing listens on the port `HTTPS_PROXY`
+//! would name and every install would fail. `brokered_here` skips, with a
+//! warning, claims the broker can't serve yet: off unix, and on an instance
+//! placed here by another member.
 
 use std::path::Path;
 
@@ -18,24 +35,14 @@ use crate::credentials::instance::{self, Intercept, InstanceClaim};
 use crate::runtime::backend;
 use crate::state::Instance;
 
-/// What `run` does with a claim version its credential hasn't approved,
-/// once it's recorded pending.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Unapproved {
-    /// Refuse, naming `devsandbox access approve`: off a TTY, `--json`, the
-    /// dashboard, `rebuild`.
     #[default]
     Refuse,
-    /// Show its review and ask on this process's terminal (`run` in-process
-    /// on a TTY): a yes approves it and the run goes on.
     Ask,
-    /// Fail with [`NeedsApproval`] (`run --fail-on-ask`, the daemon's `run`
-    /// with `ask`): the verb client asks on its own terminal and resends.
     FailOnAsk,
 }
 
-/// [`Unapproved::FailOnAsk`]'s failure; its message is [`unapproved`]'s,
-/// which [`parse_unapproved`] reads back.
 #[derive(Debug)]
 pub struct NeedsApproval(pub String);
 
@@ -47,8 +54,6 @@ impl std::fmt::Display for NeedsApproval {
 
 impl std::error::Error for NeedsApproval {}
 
-/// The refusal of a claim version its credential hasn't approved
-/// ([`refusal`]'s message): typed so a fresh `run` rolls it back.
 #[derive(Debug)]
 pub struct Refused(pub String);
 
@@ -60,31 +65,24 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// Whether `e` is a stop for an unapproved claim version, asked for
-/// ([`NeedsApproval`]) or refused ([`Refused`]).
 pub(crate) fn unapproved_stop(e: &anyhow::Error) -> bool {
     e.is::<NeedsApproval>() || e.is::<Refused>()
 }
 
-/// What hasn't been approved, short `version` included.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the unix credential check refuses unapproved claims"))]
 fn unapproved(credential: &str, feature: &str, kind: &str, version: &str) -> String {
     let short = &version[..version.len().min(12)];
     format!("credential `{credential}` hasn't approved this version of feature `{feature}`'s `{kind}` claim ({short})")
 }
 
-/// The credential and short version an [`unapproved`] message names.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the unix daemon parses refusals"))]
 pub(crate) fn parse_unapproved(message: &str) -> Option<(String, String)> {
     let (credential, rest) = message.strip_prefix("credential `")?.split_once('`')?;
     let version = rest.rsplit_once('(')?.1.strip_suffix(')')?;
     Some((credential.to_string(), version.to_string()))
 }
 
-/// The refusal: [`unapproved`]'s `message` and what to run. `rebuilt`: the
-/// instance a `rebuild` refused for, kept as failed, so retrying means
-/// rebuilding it; a refused `run` left nothing, so it's run again.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the unix credential check and daemon client word refusals"))]
 pub(crate) fn refusal(message: &str, credential: &str, rebuilt: Option<&str>) -> String {
     match rebuilt {
         Some(instance) => {
@@ -94,56 +92,29 @@ pub(crate) fn refusal(message: &str, credential: &str, rebuilt: Option<&str>) ->
     }
 }
 
-/// What `materialize` puts on the instance and its container.
 pub(super) struct Wired {
     pub(super) incarnation: String,
     pub(super) claims: Vec<InstanceClaim>,
     pub(super) intercept: Option<Intercept>,
-    /// What to install once the container exists ([`install_trust`]).
     pub(super) ca: Option<MemberCert>,
-    /// `-e` for the container.
     pub(super) env: Vec<(String, String)>,
-    /// git's settings for the git-host claims (`credentials::git::entries`),
-    /// merged into the command-scope env behind a config's own by the caller.
     pub(super) git: Vec<(String, String)>,
 }
 
 pub(super) struct MemberCert {
     pub(super) pem: String,
-    /// This run grew the CA's host set: running instances get the reissued
-    /// cert too ([`reinstall_running`]).
     pub(super) grew: bool,
 }
 
-/// What the intercept side reads from the image and the run's env.
 pub(super) struct Proxying<'a> {
-    /// Built, local: probed for its system bundle.
     pub(super) image: &'a str,
-    /// `instance::original_proxy_env` of the image's `ENV`, `containerEnv`
-    /// and `--env`.
     pub(super) proxy_env: Vec<(String, String)>,
-    /// The services' aliases, for `NO_PROXY`.
     pub(super) aliases: Vec<String>,
-    /// `--env`'s keys: set on every exec, like `remoteEnv`'s.
     pub(super) run_env_keys: Vec<String>,
-    /// The fenced owners as the folders' recorded URLs spell them
-    /// (`credentials::git::owners`).
     pub(super) owners: Vec<String>,
 }
 
-/// Wire `found` (the enabled features' claims) for `instance` in
-/// `profile`, keeping what `prior` (the instance being rebuilt) had. `home`
-/// is the remote user's, `owner` who the phantom files belong to, `targets`
-/// every mount and volume target. Refuses a second claim of one kind and a
-/// claim version its credential hasn't approved (recorded pending first, for
-/// `devsandbox access approve`), unless `unapproved` asks and it's approved.
-/// A claim with no credential here is wired
-/// anyway, so a later `login` works without a rebuild. The `caches`
-/// entries' registry hosts (`SandboxProperties::cache_hosts`) are bound for
-/// the package cache, claims or not, but for a host an intercept claim
-/// takes. With intercept claims or cache hosts, the member CA covers them
-/// before the container exists.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "wiring reads the sandbox, the instance's prior record, the found credentials and the proxy and approval modes")]
 pub(super) fn wire(
     dir: &Path,
     props: &SandboxProperties,
@@ -167,9 +138,6 @@ pub(super) fn wire(
         true => Vec::new(),
         false => brokered_here(dir, instance::select(found)?)?.unwrap_or_default(),
     };
-    // Not behind `brokered_here`: the cache holds no credential. Off unix
-    // there's no daemon to serve it, and without the helper nothing listens
-    // on the port `HTTPS_PROXY` would name, so every install would fail.
     let cache_hosts = match cfg!(unix) && crate::devsbd::embedded() {
         true => props.cache_hosts(),
         false => Vec::new(),
@@ -225,8 +193,6 @@ pub(super) fn wire(
         wired.env.extend(side_env(&intercept, &kept, &proxying.aliases));
         if let Some(git) = &intercept.git {
             wired.git = crate::credentials::git::entries(&git.hosts, &proxying.owners, git.port, &intercept.bundle);
-            // cargo's libgit2 fetcher skips URL-scoped proxies: it'd take the
-            // shared port, where git hosts are dialed directly.
             wired.env.push(("CARGO_NET_GIT_FETCH_WITH_CLI".into(), "true".into()));
         }
         wired.ca = member_cert(&intercept.bound_hosts());
@@ -235,9 +201,6 @@ pub(super) fn wire(
     Ok(wired)
 }
 
-/// The container env of `intercept`: `instance::intercept_env`, each kept
-/// claim's CA variable and, when cargo's registry goes to the package
-/// cache, `CARGO_HTTP_CAINFO`, all at the system bundle.
 fn side_env(intercept: &Intercept, kept: &[(String, Claim)], aliases: &[String]) -> Vec<(String, String)> {
     let mut env = instance::intercept_env(intercept, aliases);
     let knobs = kept.iter().filter_map(|(_, c)| c.wiring.ca.as_ref()).map(|ca| ca.env.clone());
@@ -252,9 +215,6 @@ fn data_dir() -> Result<std::path::PathBuf> {
     crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
 }
 
-/// The image's system bundle (`credentials::trust::PROBE_SCRIPT`, from a
-/// throwaway container like `Backend::image_passwd`'s); none, or a probe
-/// that can't run, reads as the default path, where the install writes one.
 #[cfg(unix)]
 fn probe_bundle(image: &str) -> String {
     use crate::credentials::trust;
@@ -270,8 +230,6 @@ fn probe_bundle(_: &str) -> String {
     unreachable!("neither claims (`brokered_here`) nor cache hosts are wired off unix")
 }
 
-/// The member CA cert covering `hosts`, reissued when they're new to it.
-/// A failure is a warning: the run goes on, its TLS to them failing.
 #[cfg(unix)]
 fn member_cert(hosts: &[String]) -> Option<MemberCert> {
     let covered = || -> Result<(Option<String>, bool)> {
@@ -297,8 +255,6 @@ fn member_cert(_: &[String]) -> Option<MemberCert> {
     None
 }
 
-/// Put `pem` into `container`'s trust ([`install_in`]), recording it on
-/// `intercept`; a failure is a warning naming what breaks.
 #[cfg(unix)]
 pub(super) fn install_trust(container: &str, intercept: &mut Intercept, pem: &str) {
     match install_in(container, &intercept.bundle, pem) {
@@ -315,8 +271,6 @@ fn install_warning(container: &str, hosts: &[String], why: &str) -> String {
     )
 }
 
-/// `credentials::trust::INSTALL_SCRIPT` as root, `bundle` the file the CA
-/// variables name.
 #[cfg(unix)]
 fn install_in(container: &str, bundle: &str, pem: &str) -> Result<(), String> {
     use crate::credentials::trust;
@@ -325,9 +279,6 @@ fn install_in(container: &str, bundle: &str, pem: &str) -> Result<(), String> {
     backend().run_with_stdin(&args, trust::install_input(pem).as_bytes()).map_err(|e| format!("{e:#}"))
 }
 
-/// The reissued `pem` into every other running instance with an intercept
-/// side that doesn't have it yet; a stopped one gets it at its next
-/// `start` ([`refresh_trust`]).
 #[cfg(unix)]
 pub(super) fn reinstall_running(except: &str, pem: &str) {
     let Ok(state) = crate::state::State::load() else { return };
@@ -360,10 +311,6 @@ fn reinstall(key: &str, container: &str, intercept: &Intercept, pem: &str, finge
     }
 }
 
-/// `start`'s side: the member CA cert covering the instance's hosts, into
-/// its container when it isn't the one installed there (reissued for
-/// another instance's host while this one was stopped, or a failed
-/// install); a set this grows reaches the running instances too.
 #[cfg(unix)]
 pub(crate) fn refresh_trust(key: &str, info: &Instance) {
     let Some(intercept) = &info.intercept else { return };
@@ -377,9 +324,6 @@ pub(crate) fn refresh_trust(key: &str, info: &Instance) {
     }
 }
 
-/// git's settings into the container's system gitconfig too
-/// (`credentials::git::SYSTEM_SCRIPT`, as root), for tools that run git with
-/// a cleared env; a failure is a warning.
 #[cfg(unix)]
 pub(super) fn install_git_config(container: &str, entries: &[(String, String)]) {
     use crate::credentials::git;
@@ -397,16 +341,10 @@ pub(super) fn install_git_config(container: &str, entries: &[(String, String)]) 
     }
 }
 
-/// Whether `props`' `ssh-keys` names a key the agent relay lets sign git
-/// commits under a git-host claim: `signing-only`, or one with no
-/// `destinations` (docs/architecture/helper/ssh-agent.md, *Key filtering*).
 pub(crate) fn signs_git(props: &SandboxProperties) -> bool {
     props.ssh_keys.iter().flatten().any(|k| k.signing_only || k.destinations.is_none())
 }
 
-/// `devsbd git-check`'s command for `info`: `None` without git's port.
-/// `no_signing_key`: check ssh commit signing too (the config is known and
-/// names no key that signs git: [`signs_git`]).
 pub(crate) fn git_check_command(info: &Instance, no_signing_key: bool) -> Option<Vec<String>> {
     let intercept = info.intercept.as_ref()?;
     let git = intercept.git.as_ref()?;
@@ -424,9 +362,6 @@ pub(crate) fn git_check_command(info: &Instance, no_signing_key: bool) -> Option
     Some(cmd)
 }
 
-/// The boot check's warnings (docs/architecture/credentials/git.md, *The
-/// boot check*), run as the exec user with the exec env; none when it can't
-/// run (no helper, no git-host claim).
 #[cfg(unix)]
 pub(crate) fn git_check(info: &Instance, no_signing_key: bool) -> Vec<String> {
     let Some(cmd) = git_check_command(info, no_signing_key).filter(|_| info.devsbd_arch.is_some()) else {
@@ -442,9 +377,6 @@ pub(crate) fn git_check(_: &Instance, _: bool) -> Vec<String> {
     Vec::new()
 }
 
-/// `kept`, or `None` (each skipped with a warning) where the broker can't
-/// serve it yet: off unix (no daemon), and on an instance placed here by
-/// another member, whose claims need `CRED` (credential-broker step 5).
 fn brokered_here(dir: &Path, kept: instance::Found) -> Result<Option<instance::Found>> {
     let why = if cfg!(unix) {
         let data = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))?;
@@ -460,11 +392,6 @@ fn brokered_here(dir: &Path, kept: instance::Found) -> Result<Option<instance::F
     Ok(None)
 }
 
-/// Each claim's credential here (`home::resolve`): none is a warning naming
-/// `devsandbox login`; one that hasn't approved the claim's version records
-/// it pending, then does as `unapproved` says; a token kind it can't be
-/// taken as (`credentials::tokens::pick`) refuses the run. `rebuilt`: as
-/// [`refusal`]'s.
 #[cfg(unix)]
 fn check_credentials(
     props: &SandboxProperties,
@@ -478,8 +405,6 @@ fn check_credentials(
     check_credentials_at(&path, props, profile, kept, unapproved, rebuilt, &mut crate::commands::login::Stdio)
 }
 
-/// [`check_credentials`] against the `credentials.toml` at `path`, asking
-/// on `term`.
 #[cfg(unix)]
 fn check_credentials_at(
     path: &Path,
@@ -499,7 +424,6 @@ fn check_credentials_at(
         let named = access.and_then(|a| a.credential.as_deref());
         let wanted = access.and_then(|a| a.as_.as_deref()).map(TokenKind::parse).transpose()?;
         let Some((name, entry)) = home::resolve(&creds, kind, named, profile)? else {
-            // No home `as` to narrow by yet: the claim's and step 3's refusals only.
             let any = [TokenKind::App, TokenKind::User];
             tokens::pick(claim.pinned.tokens.as_ref(), &any, wanted, kind, named.unwrap_or(kind))?;
             super::notes::noted!(
@@ -540,17 +464,12 @@ fn check_credentials(
     Ok(())
 }
 
-/// Every container path a phantom file may not land on: the workspace, the
-/// `src:dst` volumes and the `--mount` targets.
 pub(super) fn mount_targets(workspace: &str, volumes: &[String], mounts: &[String]) -> Vec<String> {
     let volume_targets = volumes.iter().filter_map(|v| v.split(':').nth(1).map(str::to_string));
     let mount_targets = mounts.iter().filter_map(|m| parse_shorthand(m).ok().map(|(_, _, target, _)| target));
     std::iter::once(workspace.to_string()).chain(volume_targets).chain(mount_targets).collect()
 }
 
-/// Warn of each phantom file devsbd will leave alone because something else
-/// is at its path (from the image, say). Checked as the file's owner; the
-/// daemon's own writes are atomic, so a check racing one never misfires.
 pub(super) fn warn_foreign_files(container: &str, claims: &[InstanceClaim]) {
     const SCRIPT: &str = "if [ -L \"$1\" ] || { [ -e \"$1\" ] && ! { [ -f \"$1\" ] && grep -qF -- \"$2\" \"$1\"; }; }; \
                           then echo foreign; fi";
@@ -582,8 +501,6 @@ mod tests {
         assert_eq!(got, ["/workspaces/repo", "/host/.git", "/home/dev/.cache", "/b"]);
     }
 
-    /// The intercept side of a sandbox with `caches` and no claims, as
-    /// `wire` builds it.
     fn cache_side(caches: &str) -> Intercept {
         let config = crate::config::Config::parse(&format!("[sandbox.s]\nimage = \"x\"\ncaches = {caches}\n")).unwrap();
         let props = config.resolve_sandbox("s").unwrap().properties;
@@ -655,7 +572,6 @@ mod tests {
             let config = crate::config::Config::parse(&format!("[sandbox.s]\nimage = \"x\"\n{toml}")).unwrap();
             config.resolve_sandbox("s").unwrap().properties
         };
-        // No credential: wired anyway.
         check_credentials_at(&path, &props(""), None, &kept, Unapproved::Refuse, None, &mut no_term()).unwrap();
 
         home::update(&path, |h: &mut Home| Ok(h.insert("sentry-work".into(), Entry::new("sentry", None)))).unwrap();
@@ -663,7 +579,6 @@ mod tests {
         assert!(unapproved_stop(&err), "{err}");
         assert!(err.to_string().ends_with("run `devsandbox access approve sentry-work`, then try again"), "{err}");
         assert_eq!(home::load(&path).unwrap()["sentry-work"].pending[0].version, claim.version());
-        // A rebuild's names the instance it keeps.
         let err = check_credentials_at(&path, &props(""), None, &kept, Unapproved::Refuse, Some("web"), &mut no_term()).unwrap_err();
         assert!(unapproved_stop(&err), "{err}");
         assert!(err.to_string().ends_with("run `devsandbox access approve sentry-work`, then `devsandbox rebuild web`"), "{err}");
@@ -699,7 +614,6 @@ mod tests {
         let check = |toml: &str| check_credentials_at(&path, &props(toml), None, &kept, Unapproved::Refuse, None, &mut no_term()).map_err(|e| e.to_string());
         let app = "[sandbox.s.access.github]\nas = \"app\"\n";
         let user = "[sandbox.s.access.github]\nas = \"user\"\n";
-        // No credential yet: only the claim's and step 3's refusals.
         check("").unwrap();
         assert!(check(app).unwrap_err().contains("installation tokens: not supported yet!"));
 
@@ -750,7 +664,6 @@ mod tests {
         let approved = || home::load(&path).unwrap()["sentry-work"].approved_claim(&new.version()).is_some();
         let check = |mode, term: &mut Script| check_credentials_at(&path, &props, None, &kept, mode, None, term);
 
-        // The client's round: recorded pending, its message read back.
         let err = check(Unapproved::FailOnAsk, &mut Script::new(true, &[], None)).unwrap_err();
         let message = err.downcast_ref::<NeedsApproval>().expect("NeedsApproval").0.clone();
         assert_eq!(parse_unapproved(&message), Some(("sentry-work".into(), new.version()[..12].to_string())));
@@ -758,7 +671,6 @@ mod tests {
         assert!(unapproved_stop(&err));
         assert!(refusal(&message, "sentry-work", None).ends_with("run `devsandbox access approve sentry-work`, then try again"));
 
-        // Off a terminal, asking refuses as `Refuse` does.
         let err = check(Unapproved::Ask, &mut no_term()).unwrap_err().to_string();
         assert!(err.contains("run `devsandbox access approve sentry-work`"), "{err}");
 

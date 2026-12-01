@@ -24,6 +24,58 @@
 //!
 //! Runs are kept until `rm <id>` / `prune` deletes them (the dispatcher's
 //! job, through `devsbd run rm|prune <key>`).
+//!
+//! `DIR` lives next to the notify outbox in the container's writable layer, so
+//! runs survive a restart (not a rebuild), and is world-writable and sticky
+//! like the outbox (`INSTALL_SCRIPT`): runs start as the sandbox user. `ls`
+//! lists only the newest `MAX_LS_RUNS`, picked by name (ids start with the
+//! start time) before anything is read, because anyone in the container can
+//! fill the dir and the host reads `ls` often; an unreadable run, or an
+//! entry that isn't a real dir (never a symlink to one), is skipped. Argv
+//! words are escaped as in `escape.rs` so a run stays one `ls` line, cut at
+//! `MAX_LS_ARGV_CHARS`. `MAX_CHUNK` keeps a `run-logs` response (up to 3x
+//! after U+FFFD replacement) under `control::MAX_RESPONSE`. `argv` and `meta`
+//! are read capped, and a bigger file or anything not a regular file (a
+//! planted FIFO, link) makes the run unreadable rather than parsed from a
+//! cut-off prefix, so it can't make a reader block or buffer without bound.
+//!
+//! `meta` lines are appended with one `write` on an `O_APPEND` file, so lines
+//! from `start` and the supervisor never interleave mid-line. A run with
+//! neither `supervisor` nor `ended` is still starting for `STARTING_GRACE`
+//! seconds (`start` records the supervisor right after spawning it), then
+//! `lost`; a `lost` verdict is re-read once before it stands, as the
+//! supervisor may have written `ended` and exited between the read and the
+//! liveness check, or be mid-exec (spawn returns before exec sets up its
+//! cmdline). A zombie's cmdline is empty, so a finished unreaped supervisor
+//! doesn't count as alive. Unknown `meta` keys are skipped, as a newer helper
+//! may add some. `start` exits right after spawning, so its supervisor needs
+//! no reaping; the supervisor runs the command with stdin null, output to
+//! `out.log`, cwd and env inherited from `start`, as the leader of a new
+//! process group (what `rm --force` kills: the command and whatever it
+//! forks, while the supervisor survives to record the end); a command that
+//! can't be spawned ends at once with exit 127, its error in the log, as a
+//! shell would. A bad `cwd` fails in `start`, before anything runs.
+//!
+//! `is_local` decides local or remote by positional count: `ls` and `prune`
+//! take none here and a `<key>` remotely, `logs`/`wait`/`rm` take `<id>` here
+//! and `<key> <id>` remotely, `start`/`supervise` exist only here. `rm`
+//! refuses a running run unless `--force` (which kills its group first and
+//! waits `KILL_WAIT` for the end to be recorded, so the supervisor isn't
+//! writing into the dir as it's deleted) and one whose `meta` can't be read,
+//! which `--force` deletes as is; `remove_dir_all` never follows symlinks, not
+//! even a dir swapped for one in between. `meta` is written by the run's user,
+//! so its numbers alone must not pick what gets killed: `kill_target` checks
+//! them against the live process table (the command's group while its leader
+//! is still the supervisor's child leading it; for a supervisor from before
+//! `pgid`, or one that never spawned, the supervisor's own group), and never
+//! a group of 0 or 1 (`kill(-1)` would signal everything we may). The kill
+//! uses libc's `kill` directly: std links it anyway (musl, static), unlike
+//! `/bin/kill`, which a minimal image may lack and whose group syntax differs
+//! between procps, util-linux and busybox. `prune` deletes ended and `lost`
+//! runs but the newest `keep`; running and unreadable ones stay, and one that
+//! can't be deleted (another user's, in the sticky dir) doesn't stop the rest
+//! but makes the result an error naming it. `/proc/<pid>/stat` fields are
+//! counted from the last `)`, as comm may hold spaces or `)`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -36,39 +88,22 @@ use crate::control::{self, valid_run_id};
 use crate::escape::{escape, unescape};
 use crate::outbox;
 
-/// Runs live next to the notify outbox: `/var/lib` is in the container's
-/// writable layer, so they survive a restart (not a rebuild). World-writable +
-/// sticky like the outbox (`INSTALL_SCRIPT`): runs start as the sandbox user.
 pub const DIR: &str = "/var/lib/devsandbox/runs";
 
-/// Most log bytes one `logs` call prints: keeps a `run-logs` response (up to
-/// 3x after U+FFFD replacement) under `control::MAX_RESPONSE`.
 pub const MAX_CHUNK: u64 = 256 * 1024;
 
-/// `ls` lists only this many runs, the newest: the runs dir is world-writable,
-/// so anyone in the container can fill it, and the host reads `ls` often.
 pub(crate) const MAX_LS_RUNS: usize = 50;
 
-/// Characters of rendered (escaped) argv per `ls` line; longer is cut, `…`
-/// appended.
 const MAX_LS_ARGV_CHARS: usize = 200;
 
-/// Largest `argv` / `meta` read; a bigger file makes the run unreadable
-/// rather than parsed from a cut-off prefix.
 const MAX_ARGV_BYTES: u64 = 64 * 1024;
 const MAX_META_BYTES: u64 = 4 * 1024;
 
-/// `wait`'s default timeout, seconds.
 pub(crate) const DEFAULT_WAIT: u64 = 60;
 pub(crate) const POLL: Duration = Duration::from_millis(100);
 
-/// A run with neither `supervisor` nor `ended` is still starting for this
-/// long (`start` records the supervisor right after spawning it); after that,
-/// `start` died in between and the run is `lost`.
 pub(crate) const STARTING_GRACE: u64 = 10;
 
-/// How long `rm --force` waits for a young run's supervisor to record the
-/// command's group, then for the killed run to be recorded as ended.
 pub(crate) const KILL_WAIT: Duration = Duration::from_secs(5);
 
 const USAGE: &str = "usage: devsbd run start [--cwd DIR] -- <cmd>...\n\
@@ -78,11 +113,6 @@ const USAGE: &str = "usage: devsbd run start [--cwd DIR] -- <cmd>...\n\
        devsbd run rm <id> [--force]\n\
        devsbd run prune [--keep N]";
 
-/// Whether argv after `run` is this container's own form (else it names a
-/// child: `ctl::run_remote`). Decided by positional count: `ls` takes none
-/// here and a `<key>` remotely; `logs`/`wait`/`rm` take `<id>` here and `<key>
-/// <id>` remotely; `prune` takes none here and a `<key>` remotely.
-/// `start`/`supervise` only exist here.
 pub fn is_local(args: &[String]) -> bool {
     let (sub, rest) = match args.split_first() {
         Some((sub, rest)) => (sub.as_str(), rest),
@@ -96,8 +126,6 @@ pub fn is_local(args: &[String]) -> bool {
     }
 }
 
-/// Count of non-flag words, skipping the values of `value_flags` given as
-/// `--flag value`; stops at `--`.
 fn positionals(args: &[String], value_flags: &[&str]) -> usize {
     let (mut n, mut it) = (0, args.iter());
     while let Some(a) = it.next() {
@@ -113,7 +141,6 @@ fn positionals(args: &[String], value_flags: &[&str]) -> usize {
     n
 }
 
-/// `devsbd run …` in this container; returns the exit code.
 pub fn run(args: &[String]) -> i32 {
     let root = Path::new(DIR);
     let usage = |e: String| {
@@ -238,14 +265,10 @@ pub(crate) fn run_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// A directory itself, not a symlink to one (`ls` and `run_dir` skip those).
 pub(crate) fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-/// `path` as text, when it's a regular file (not a symlink, dir, FIFO, …) of
-/// at most `cap` bytes; anything else is an error, so a planted file can't
-/// make a reader block or buffer without bound.
 pub(crate) fn read_capped(path: &Path, cap: u64) -> io::Result<String> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a regular file", path.display())));
@@ -259,14 +282,9 @@ pub(crate) fn read_capped(path: &Path, cap: u64) -> io::Result<String> {
 }
 
 pub(crate) fn append(dir: &Path, text: &str) -> io::Result<()> {
-    // One `write` per call on an O_APPEND file: lines from `start` and the
-    // supervisor never interleave mid-line.
     OpenOptions::new().create(true).append(true).open(dir.join("meta"))?.write_all(text.as_bytes())
 }
 
-/// Create run `<now>-<hex>` for `argv`: its dir (a fresh name: `create_dir`
-/// fails on a taken one, so concurrent starts can't share), `argv`, and the
-/// `started` line. Returns the id.
 fn create(root: &Path, argv: &[String], now: u64) -> io::Result<String> {
     outbox::ensure_dir(root)?;
     let seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0)
@@ -285,8 +303,6 @@ fn create(root: &Path, argv: &[String], now: u64) -> io::Result<String> {
     Err(io::Error::other("no free run id"))
 }
 
-/// Fill a fresh run (or session, `sessions.rs`) dir: `argv` and the
-/// `started` line.
 pub(crate) fn init(dir: &Path, argv: &[String], now: u64) -> io::Result<()> {
     let mut text = String::new();
     for arg in argv {
@@ -298,27 +314,17 @@ pub(crate) fn init(dir: &Path, argv: &[String], now: u64) -> io::Result<()> {
     append(dir, &format!("started {now}\n"))
 }
 
-/// `run start`: create the run, spawn its supervisor detached (in `cwd`, so
-/// the command runs there; a bad `cwd` fails here, before anything runs),
-/// record the supervisor's pid.
 fn start(root: &Path, argv: &[String], cwd: Option<&str>) -> io::Result<String> {
     let exe = std::env::current_exe()?;
-    // This process exits right after, so the supervisor needs no reaping.
     start_with(root, argv, cwd, |id| Ok(supervisor_cmd(&exe, id))).map(|(id, _)| id)
 }
 
-/// `<exe> run supervise <id>`: the supervisor of run `id`.
 pub(crate) fn supervisor_cmd(exe: &Path, id: &str) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(["run", "supervise", id]);
     cmd
 }
 
-/// [`start`] with the supervisor command for run `id` from `supervisor`
-/// (tests run it from the test binary, over their own root; the daemon's
-/// `run.start` hands the run's dir to its user and sets user and env on it;
-/// its error deletes the run). Returns the id and the spawned supervisor,
-/// which a long-lived caller must reap.
 pub(crate) fn start_with(
     root: &Path,
     argv: &[String],
@@ -364,13 +370,6 @@ pub(crate) fn read_argv(dir: &Path) -> io::Result<Vec<String>> {
         .map_err(io::Error::other)
 }
 
-/// `run supervise`: run the command (stdin null, output to `out.log`, cwd and
-/// env inherited from `start`) as the leader of a new process group, record
-/// its pid and group, wait, record the end. The group is what `rm --force`
-/// kills: the command and whatever it forks, while the supervisor survives
-/// to record the end. A
-/// command that can't be spawned ends at once with exit 127, its error in the
-/// log, as a shell would.
 fn supervise(root: &Path, id: &str) -> io::Result<()> {
     let dir = run_dir(root, id)?;
     let argv = read_argv(&dir)?;
@@ -412,18 +411,12 @@ pub(crate) struct Meta {
     pub(crate) started: Option<u64>,
     pub(crate) supervisor: Option<u32>,
     pub(crate) pid: Option<u32>,
-    /// The command's process group (absent: not spawned yet, or a supervisor
-    /// from before `rm`, whose command shares the supervisor's group).
     pub(crate) pgid: Option<u32>,
     pub(crate) ended: Option<u64>,
     pub(crate) exit: Option<State>,
-    /// The session wire version its supervisor speaks (`sessions.rs`
-    /// `WIRE_VERSION`); runs never write it.
     pub(crate) proto: Option<u8>,
 }
 
-/// Complete lines of a `meta` file; unknown keys are skipped (a newer helper
-/// may add some), as is a torn last line.
 pub(crate) fn parse_meta(text: &str) -> Meta {
     let mut meta = Meta::default();
     let complete = &text[..text.rfind('\n').map_or(0, |i| i + 1)];
@@ -453,7 +446,6 @@ pub(crate) enum State {
 }
 
 impl State {
-    /// As printed by `ls` and `wait` (and parsed by `ctl.rs`).
     pub(crate) fn label(self) -> String {
         match self {
             State::Running => "running".into(),
@@ -464,9 +456,6 @@ impl State {
     }
 }
 
-/// A run's state from its `meta`: ended → how; else running while the
-/// supervisor lives (`alive`), `lost` once it's gone. No supervisor recorded
-/// yet: starting (running) within `STARTING_GRACE` of `started`.
 pub(crate) fn state_of(meta: &Meta, now: u64, alive: impl Fn(u32) -> bool) -> State {
     if meta.ended.is_some() {
         return meta.exit.unwrap_or(State::Lost);
@@ -479,8 +468,6 @@ pub(crate) fn state_of(meta: &Meta, now: u64, alive: impl Fn(u32) -> bool) -> St
     }
 }
 
-/// Whether `pid` is run `id`'s supervisor: alive, and its cmdline names the
-/// id (a zombie's cmdline is empty, so a finished unreaped one doesn't count).
 pub(crate) fn is_supervisor(pid: u32, id: &str) -> bool {
     let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     cmdline.split(|&b| b == 0).any(|w| w == id.as_bytes())
@@ -493,10 +480,6 @@ pub(crate) fn load_state(dir: &Path, id: &str) -> io::Result<(Meta, State)> {
     if state != State::Lost {
         return Ok((meta, state));
     }
-    // The supervisor may have written `ended` and exited between the read and
-    // the liveness check: look once more before calling it lost. A young run's
-    // supervisor may also be mid-exec (spawn returns before exec sets up its
-    // cmdline), so give that a moment.
     if now().saturating_sub(meta.started.unwrap_or(0)) < STARTING_GRACE {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -505,14 +488,6 @@ pub(crate) fn load_state(dir: &Path, id: &str) -> io::Result<(Meta, State)> {
     Ok((meta, state))
 }
 
-/// `run ls`: one line per run, oldest first, only the newest
-/// [`MAX_LS_RUNS`]: `<id> <state> <started, UTC> <argv…>` (state is one or
-/// two words: `running`, `exited N`, `killed N`, `lost`). Argv words are
-/// joined by spaces, escaped as in `escape.rs` so a run stays one line, and
-/// cut at [`MAX_LS_ARGV_CHARS`]. Runs that aren't real dirs or whose
-/// `meta`/`argv` can't be read are skipped. The newest are picked by name
-/// (ids start with the start time) before anything is read, so a flood of
-/// dirs costs one `lstat` each.
 pub(crate) fn ls(root: &Path) -> io::Result<String> {
     let ids = run_ids(root)?;
     let mut out = String::new();
@@ -532,9 +507,6 @@ pub(crate) fn ls(root: &Path) -> io::Result<String> {
     Ok(out)
 }
 
-/// Every run id under `root` that is a real dir, sorted (start order; runs
-/// started in the same second tie-break on the id's random part). A missing
-/// root has none.
 pub(crate) fn run_ids(root: &Path) -> io::Result<Vec<String>> {
     let mut ids: Vec<String> = match fs::read_dir(root) {
         Ok(entries) => entries
@@ -548,7 +520,6 @@ pub(crate) fn run_ids(root: &Path) -> io::Result<Vec<String>> {
     Ok(ids)
 }
 
-/// ` <word> <word>…`, escaped, cut to [`MAX_LS_ARGV_CHARS`] chars plus `…`.
 pub(crate) fn render_argv(argv: &[String]) -> String {
     let mut text = String::new();
     for arg in argv {
@@ -565,8 +536,6 @@ pub(crate) fn render_argv(argv: &[String]) -> String {
     }
 }
 
-/// `run logs`: up to `cap` bytes of the log from `offset` (none past the end,
-/// or before the command wrote anything).
 pub(crate) fn read_chunk(root: &Path, id: &str, offset: u64, cap: u64) -> io::Result<Vec<u8>> {
     let dir = run_dir(root, id)?;
     let mut f = match File::open(dir.join("out.log")) {
@@ -580,8 +549,6 @@ pub(crate) fn read_chunk(root: &Path, id: &str, offset: u64, cap: u64) -> io::Re
     Ok(buf)
 }
 
-/// `run wait`: the run's state once it isn't running, or `Running` after
-/// `timeout` (callers loop).
 fn wait(root: &Path, id: &str, timeout: Duration) -> io::Result<State> {
     let dir = run_dir(root, id)?;
     let deadline = Instant::now() + timeout;
@@ -598,11 +565,6 @@ fn other(msg: String) -> io::Error {
     io::Error::other(msg)
 }
 
-/// `run rm`: delete a run's dir. A running run is refused unless `force`,
-/// which kills it first ([`kill_run`]); so is one whose `meta` can't be read
-/// (its state is unknown), which `force` deletes as is. The dir is checked to
-/// be a real one (`run_dir`), and `remove_dir_all` never follows symlinks,
-/// not even a dir swapped for one in between.
 pub(crate) fn rm(root: &Path, id: &str, force: bool) -> io::Result<()> {
     let dir = run_dir(root, id)?;
     match load_state(&dir, id) {
@@ -622,10 +584,6 @@ pub(crate) fn rm(root: &Path, id: &str, force: bool) -> io::Result<()> {
     fs::remove_dir_all(&dir)
 }
 
-/// SIGKILL running run `id`'s process group ([`kill_target`]) and wait for
-/// its end to be recorded, so the supervisor isn't writing into the dir as
-/// it's deleted. A young run whose command isn't spawned yet gets a moment to
-/// record it first.
 fn kill_run(root: &Path, dir: &Path, id: &str, mut meta: Meta) -> io::Result<()> {
     let deadline = Instant::now() + KILL_WAIT;
     while meta.pid.is_none() && Instant::now() < deadline {
@@ -645,8 +603,6 @@ fn kill_run(root: &Path, dir: &Path, id: &str, mut meta: Meta) -> io::Result<()>
     Ok(())
 }
 
-/// `/proc/<pid>/stat`'s `(ppid, pgrp)`. The comm field is parenthesized and
-/// may hold spaces or `)`, so fields are counted from the last `)`.
 fn parse_stat(text: &str) -> Option<(u32, u32)> {
     let mut fields = text[text.rfind(')')? + 1..].split_whitespace();
     let _state = fields.next()?;
@@ -657,28 +613,15 @@ pub(crate) fn proc_stat(pid: u32) -> Option<(u32, u32)> {
     parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
-/// The process group `rm --force` kills for a running run, checked against
-/// the live process table (`stat`: pid → `(ppid, pgrp)`): `meta` is written
-/// by the run's user, so its numbers alone must not pick what gets killed.
-/// The command's group (`pgid`) while its leader is still the supervisor's
-/// child leading it; for a supervisor from before `pgid` (a `pid` without
-/// one: the command shares the supervisor's group) or one that never got to
-/// spawn, the supervisor's own group (it leads one: `start`). `None`: nothing
-/// verifiably the run's (e.g. the command just ended).
 pub(crate) fn kill_target(meta: &Meta, stat: impl Fn(u32) -> Option<(u32, u32)>) -> Option<u32> {
     let sup = meta.supervisor?;
     let target = match meta.pgid {
         Some(pgid) => (stat(pgid) == Some((sup, pgid))).then_some(pgid),
         None => (stat(sup).map(|(_, pgrp)| pgrp) == Some(sup)).then_some(sup),
     }?;
-    // `kill(-1)` would signal everything we may, `kill(0)` our own group.
     (target > 1).then_some(target)
 }
 
-/// SIGKILL process group `pgid` (> 1). libc's `kill` directly: std links it
-/// anyway (musl, static), unlike `/bin/kill`, which a minimal image may lack
-/// and whose group syntax differs between procps, util-linux and busybox. A
-/// group that's already gone is fine.
 fn kill_group(pgid: u32) -> io::Result<()> {
     signal_group(pgid, SIGKILL)
 }
@@ -686,14 +629,12 @@ fn kill_group(pgid: u32) -> io::Result<()> {
 pub(crate) const SIGHUP: i32 = 1;
 pub(crate) const SIGKILL: i32 = 9;
 
-/// Send `sig` to process group `pgid` (> 1), as [`kill_group`] does.
 pub(crate) fn signal_group(pgid: u32, sig: i32) -> io::Result<()> {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
     const ESRCH: i32 = 3;
     let pgid = i32::try_from(pgid).map_err(|_| other(format!("bad process group {pgid}")))?;
-    // SAFETY: a plain syscall wrapper; no memory is shared.
     if unsafe { kill(-pgid, sig) } != 0 {
         let e = io::Error::last_os_error();
         if e.raw_os_error() != Some(ESRCH) {
@@ -703,24 +644,14 @@ pub(crate) fn signal_group(pgid: u32, sig: i32) -> io::Result<()> {
     Ok(())
 }
 
-/// `run prune`: delete ended (`exited`/`killed`) and `lost` runs but the
-/// newest `keep` of them ([`run_ids`] order); running runs and ones whose
-/// `meta` can't be read are left alone. Returns how many were deleted. One
-/// that can't be (another user's, in the sticky dir) doesn't stop the rest,
-/// but makes the result an error naming it.
 pub(crate) fn prune(root: &Path, keep: usize) -> io::Result<usize> {
     prune_where(root, keep, |_| true)
 }
 
-/// [`prune`] with no `keep`, for dirs that may still be asked how they
-/// ended: deletes `lost` ones (no `ended` recorded) and ended ones whose
-/// `ended` is before `cutoff` (unix seconds); running ones and unreadable
-/// ones stay, as in [`prune`].
 pub(crate) fn prune_ended_before(root: &Path, cutoff: u64) -> io::Result<usize> {
     prune_where(root, 0, |meta| meta.ended.is_none_or(|ended| ended < cutoff))
 }
 
-/// [`prune`] over the finished dirs `pick` accepts (it sees their `meta`).
 fn prune_where(root: &Path, keep: usize, pick: impl Fn(&Meta) -> bool) -> io::Result<usize> {
     let ended: Vec<String> = run_ids(root)?
         .into_iter()
@@ -842,22 +773,17 @@ pub(crate) mod tests {
         assert_eq!(state_of(&m, 200, |_| false), State::Exited(3));
         let m = parse_meta("started 100\nended 101\nsignal 9\nfuture x\n");
         assert_eq!(state_of(&m, 200, |_| true), State::Killed(9));
-        // Torn last line: `ended` not complete yet.
         let m = parse_meta("started 100\nsupervisor 7\nended 10");
-        assert_eq!(m.ended, None);
+        assert_eq!(m.ended, None, "a torn last line: `ended` not complete yet");
         assert_eq!(state_of(&m, 101, |pid| pid == 7), State::Running);
-        // Supervisor gone without `ended`: lost.
-        assert_eq!(state_of(&m, 101, |_| false), State::Lost);
-        // Not recorded yet: starting, then lost after the grace.
+        assert_eq!(state_of(&m, 101, |_| false), State::Lost, "supervisor gone without `ended`");
         let m = parse_meta("started 100\n");
-        assert_eq!(state_of(&m, 100 + STARTING_GRACE - 1, |_| false), State::Running);
-        assert_eq!(state_of(&m, 100 + STARTING_GRACE, |_| false), State::Lost);
+        assert_eq!(state_of(&m, 100 + STARTING_GRACE - 1, |_| false), State::Running, "starting");
+        assert_eq!(state_of(&m, 100 + STARTING_GRACE, |_| false), State::Lost, "lost after the grace");
         assert_eq!(State::Exited(0).label(), "exited 0");
         assert_eq!(State::Killed(15).label(), "killed 15");
     }
 
-    /// start → supervise → ended on the host itself (in-process supervisor:
-    /// the test binary isn't devsbd), then logs with offsets, ls, wait.
     #[test]
     fn a_run_end_to_end_in_process() {
         let root = temp_root("e2e");
@@ -865,8 +791,7 @@ pub(crate) mod tests {
         let id = create(&root, &argv, now()).unwrap();
         assert!(valid_run_id(&id), "{id}");
         assert_eq!(read_argv(&root.join(&id)).unwrap(), argv);
-        // No supervisor yet, fresh: running; a zero wait says so.
-        assert_eq!(wait(&root, &id, Duration::ZERO).unwrap(), State::Running);
+        assert_eq!(wait(&root, &id, Duration::ZERO).unwrap(), State::Running, "no supervisor yet, fresh");
         supervise(&root, &id).unwrap();
         assert_eq!(wait(&root, &id, Duration::from_secs(5)).unwrap(), State::Exited(3));
         assert_eq!(read_chunk(&root, &id, 0, MAX_CHUNK).unwrap(), b"hi\nerr\n");
@@ -881,13 +806,12 @@ pub(crate) mod tests {
         assert!(line.starts_with(&format!("{id} exited 3 20")), "{line}");
         assert!(line.ends_with("Z sh -c echo hi; echo err >&2; exit 3"), "{line}");
 
-        // A killed command and one that can't be spawned.
         let id2 = create(&root, &strings(&["sh", "-c", "kill -9 $$"]), now()).unwrap();
         supervise(&root, &id2).unwrap();
-        assert_eq!(wait(&root, &id2, Duration::ZERO).unwrap(), State::Killed(9));
+        assert_eq!(wait(&root, &id2, Duration::ZERO).unwrap(), State::Killed(9), "a killed command");
         let id3 = create(&root, &strings(&["/nonexistent/cmd"]), now()).unwrap();
         supervise(&root, &id3).unwrap();
-        assert_eq!(wait(&root, &id3, Duration::ZERO).unwrap(), State::Exited(127));
+        assert_eq!(wait(&root, &id3, Duration::ZERO).unwrap(), State::Exited(127), "a command that can't be spawned");
         let log = read_chunk(&root, &id3, 0, MAX_CHUNK).unwrap();
         assert!(String::from_utf8_lossy(&log).contains("cannot run `/nonexistent/cmd`"));
         assert_eq!(ls(&root).unwrap().lines().count(), 3);
@@ -898,13 +822,15 @@ pub(crate) mod tests {
     fn lost_runs_and_unknown_ids() {
         let root = temp_root("lost");
         let id = create(&root, &strings(&["sleep", "1000"]), now()).unwrap();
-        // A recorded supervisor that doesn't exist (pid beyond pid_max), or is
-        // some other process (ours: its cmdline doesn't name the id).
         append(&root.join(&id), "supervisor 4294967\n").unwrap();
-        assert_eq!(wait(&root, &id, Duration::from_secs(5)).unwrap(), State::Lost);
+        assert_eq!(wait(&root, &id, Duration::from_secs(5)).unwrap(), State::Lost, "pid beyond pid_max");
         let id2 = create(&root, &strings(&["true"]), now()).unwrap();
         append(&root.join(&id2), &format!("supervisor {}\n", std::process::id())).unwrap();
-        assert_eq!(wait(&root, &id2, Duration::ZERO).unwrap(), State::Lost);
+        assert_eq!(
+            wait(&root, &id2, Duration::ZERO).unwrap(),
+            State::Lost,
+            "some other process: its cmdline doesn't name the id"
+        );
         assert!(ls(&root).unwrap().lines().all(|l| l.split(' ').nth(1) == Some("lost")));
 
         let missing = "1790000000-ffff";
@@ -915,7 +841,6 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A finished run made by hand: `argv` and `meta` as given.
     fn fake_run(root: &Path, id: &str, argv: &str, meta: &str) {
         let dir = root.join(id);
         fs::create_dir_all(&dir).unwrap();
@@ -949,8 +874,7 @@ pub(crate) mod tests {
         let lines: Vec<&str> = listed.lines().collect();
         assert!(lines[0].ends_with(&format!(" {}\u{2026}", "x".repeat(MAX_LS_ARGV_CHARS))), "{}", lines[0]);
         assert!(!lines[0].contains(&"x".repeat(MAX_LS_ARGV_CHARS + 1)));
-        // Exactly at the limit: kept whole, no marker.
-        assert!(lines[1].ends_with(&format!(" {}", "y".repeat(MAX_LS_ARGV_CHARS))), "{}", lines[1]);
+        assert!(lines[1].ends_with(&format!(" {}", "y".repeat(MAX_LS_ARGV_CHARS))), "exactly at the limit, kept whole: {}", lines[1]);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -958,18 +882,16 @@ pub(crate) mod tests {
     fn unreadable_runs_are_skipped_or_refused() {
         let root = temp_root("ls-bad");
         fake_run(&root, "1790000000-0000", "arg ok\n", DONE);
-        // Oversized argv / meta (padding lines a parser would ignore).
         let big_argv = "arg a\n".repeat(MAX_ARGV_BYTES as usize / 6 + 1);
         fake_run(&root, "1790000001-0000", &big_argv, DONE);
         let big_meta = format!("{DONE}{}", "pad x\n".repeat(MAX_META_BYTES as usize / 6 + 1));
         fake_run(&root, "1790000002-0000", "arg a\n", &big_meta);
-        // `meta` that's a directory, and a run dir that's a symlink.
-        let dir = root.join("1790000003-0000");
-        fs::create_dir_all(dir.join("meta")).unwrap();
-        fs::write(dir.join("argv"), "arg a\n").unwrap();
+        let meta_is_a_dir = root.join("1790000003-0000");
+        fs::create_dir_all(meta_is_a_dir.join("meta")).unwrap();
+        fs::write(meta_is_a_dir.join("argv"), "arg a\n").unwrap();
         std::os::unix::fs::symlink(root.join("1790000000-0000"), root.join("1790000004-0000")).unwrap();
-        // A plain file with a run-id name.
-        fs::write(root.join("1790000005-0000"), DONE).unwrap();
+        let plain_file_named_like_a_run = root.join("1790000005-0000");
+        fs::write(plain_file_named_like_a_run, DONE).unwrap();
 
         let listed = ls(&root).unwrap();
         assert_eq!(listed.lines().count(), 1, "{listed}");
@@ -987,16 +909,7 @@ pub(crate) mod tests {
     fn wait_times_out_on_a_live_run() {
         let root = temp_root("wait");
         let id = create(&root, &strings(&["true"]), now()).unwrap();
-        // The test thread's own cmdline doesn't name the id, so fake a live
-        // supervisor by spawning one whose argv does (`; :` keeps sh from
-        // exec'ing sleep in its place).
-        let mut sup = Command::new("sh").args(["-c", "sleep 5; :", &id]).spawn().unwrap();
-        append(&root.join(&id), &format!("supervisor {}\n", sup.id())).unwrap();
-        // A vfork-style spawn returns before exec has set up the new cmdline.
-        let t = Instant::now();
-        while !is_supervisor(sup.id(), &id) && t.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let mut sup = sh_supervisor_whose_cmdline_names_the_id(&root, &id);
         let t = Instant::now();
         assert_eq!(wait(&root, &id, Duration::from_millis(300)).unwrap(), State::Running);
         assert!(t.elapsed() >= Duration::from_millis(300));
@@ -1006,10 +919,9 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A live stand-in supervisor for run `id`: its cmdline names the id
-    /// (`; :` keeps sh from exec'ing sleep in its place). Recorded in `meta`.
-    fn fake_supervisor(root: &Path, id: &str) -> std::process::Child {
-        let sup = Command::new("sh").args(["-c", "sleep 30; :", id]).spawn().unwrap();
+    fn sh_supervisor_whose_cmdline_names_the_id(root: &Path, id: &str) -> std::process::Child {
+        let trailing_colon_keeps_sh_from_exec_ing_sleep_in_its_place = "sleep 30; :";
+        let sup = Command::new("sh").args(["-c", trailing_colon_keeps_sh_from_exec_ing_sleep_in_its_place, id]).spawn().unwrap();
         append(&root.join(id), &format!("supervisor {}\n", sup.id())).unwrap();
         let t = Instant::now();
         while !is_supervisor(sup.id(), id) && t.elapsed() < Duration::from_secs(5) {
@@ -1026,20 +938,18 @@ pub(crate) mod tests {
         assert!(!root.join("1790000000-0000").exists());
         assert_eq!(rm(&root, "1790000000-0000", false).unwrap_err().kind(), io::ErrorKind::NotFound);
 
-        // Running (a live supervisor, no command recorded): refused, kept.
         let id = create(&root, &strings(&["true"]), now()).unwrap();
-        let mut sup = fake_supervisor(&root, &id);
+        let mut sup = sh_supervisor_whose_cmdline_names_the_id(&root, &id);
         let err = rm(&root, &id, false).unwrap_err().to_string();
-        assert!(err.contains("is running; `--force` kills it first"), "{err}");
+        assert!(err.contains("is running; `--force` kills it first"), "a running run is refused, kept: {err}");
         assert!(root.join(&id).is_dir());
         let _ = sup.kill();
         let _ = sup.wait();
 
-        // State unknown (`meta` a directory): refused, `--force` deletes it.
         let bad = root.join("1790000001-0000");
         fs::create_dir_all(bad.join("meta")).unwrap();
         let err = rm(&root, "1790000001-0000", false).unwrap_err().to_string();
-        assert!(err.contains("`--force` removes it anyway"), "{err}");
+        assert!(err.contains("`--force` removes it anyway"), "state unknown, refused: {err}");
         rm(&root, "1790000001-0000", true).unwrap();
         assert!(!bad.exists());
         let _ = fs::remove_dir_all(&root);
@@ -1070,23 +980,20 @@ pub(crate) mod tests {
         fake_run(&root, "1790000001-0000", "arg a\n", "started 1790000001\nended 1790000002\nsignal 9\n");
         fake_run(&root, "1790000002-0000", "arg a\n", "started 1790000002\nsupervisor 4294967\n");
         fake_run(&root, "1790000003-0000", "arg a\n", "started 1790000003\n");
-        let mut sup = fake_supervisor(&root, "1790000003-0000");
+        let mut sup = sh_supervisor_whose_cmdline_names_the_id(&root, "1790000003-0000");
         fake_run(&root, "1790000004-0000", "arg a\n", DONE);
         fs::create_dir_all(root.join("1790000005-0000/meta")).unwrap();
         let left = || run_ids(&root).unwrap();
 
-        // Ended: 0 (exited), 1 (killed), 2 (lost), 4 (exited); keep the newest 2.
-        assert_eq!(prune(&root, 2).unwrap(), 2);
+        assert_eq!(prune(&root, 2).unwrap(), 2, "ended: exited, killed, lost, exited; the newest 2 kept");
         assert_eq!(left(), ["1790000002-0000", "1790000003-0000", "1790000004-0000", "1790000005-0000"]);
         assert_eq!(prune(&root, 2).unwrap(), 0, "already at the limit");
         assert_eq!(prune(&root, 99).unwrap(), 0);
         assert_eq!(prune(&root, 0).unwrap(), 2);
-        // The running run and the unreadable one stay.
-        assert_eq!(left(), ["1790000003-0000", "1790000005-0000"]);
+        assert_eq!(left(), ["1790000003-0000", "1790000005-0000"], "the running run and the unreadable one stay");
         let _ = sup.kill();
         let _ = sup.wait();
-        // Its supervisor gone, the run is lost: prunable now.
-        assert_eq!(prune(&root, 0).unwrap(), 1);
+        assert_eq!(prune(&root, 0).unwrap(), 1, "its supervisor gone, the run is lost and prunable");
         assert_eq!(left(), ["1790000005-0000"]);
         let _ = fs::remove_dir_all(&root);
     }
@@ -1099,8 +1006,6 @@ pub(crate) mod tests {
         assert_eq!(parse_stat(""), None);
 
         let meta = |text: &str| parse_meta(text);
-        // The command's group, only while its leader is the supervisor's child
-        // leading that group.
         let stat = |pid: u32| match pid {
             50 => Some((7, 50)),
             60 => Some((1, 60)),
@@ -1113,20 +1018,15 @@ pub(crate) mod tests {
         assert_eq!(kill_target(&meta("supervisor 7\npid 60\npgid 60\n"), stat), None, "not its child");
         assert_eq!(kill_target(&meta("supervisor 7\npid 70\npgid 70\n"), stat), None, "not a leader");
         assert_eq!(kill_target(&meta("supervisor 7\npid 99\npgid 99\n"), stat), None, "gone");
-        // Older supervisor (no pgid): its own group, if it leads one.
-        assert_eq!(kill_target(&meta("supervisor 7\npid 50\n"), stat), Some(7));
+        assert_eq!(kill_target(&meta("supervisor 7\npid 50\n"), stat), Some(7), "an older supervisor without pgid: its own group");
         assert_eq!(kill_target(&meta("supervisor 8\npid 50\n"), stat), None);
         assert_eq!(kill_target(&meta("started 1\n"), stat), None, "no supervisor yet");
-        // Planted 0/1 never reach `kill`.
         let all = |pid: u32| Some((pid, pid));
-        assert_eq!(kill_target(&meta("supervisor 1\npid 1\n"), all), None);
+        assert_eq!(kill_target(&meta("supervisor 1\npid 1\n"), all), None, "a planted 0 or 1 never reaches kill");
         assert_eq!(kill_target(&meta("supervisor 0\npid 0\npgid 0\n"), all), None);
         assert_eq!(kill_target(&meta("supervisor 1\npid 1\npgid 1\n"), all), None);
     }
 
-    /// Not a test by itself: the supervisor process of
-    /// `rm_force_kills_a_real_runs_group` (run from this test binary, which
-    /// isn't devsbd), over the root and id in its env.
     #[test]
     #[ignore]
     fn supervisor_process() {
@@ -1136,8 +1036,6 @@ pub(crate) mod tests {
         supervise(Path::new(&root), &id).unwrap();
     }
 
-    /// The command running [`supervisor_process`] for run `id` under `root`
-    /// from the test binary `exe` (also `rpc_runs`' tests).
     pub(crate) fn test_supervisor(exe: &Path, root: &Path, id: &str) -> Command {
         let mut cmd = Command::new(exe);
         cmd.args(["--exact", "--ignored", "runs::tests::supervisor_process", id])
@@ -1146,14 +1044,11 @@ pub(crate) mod tests {
         cmd
     }
 
-    /// Whether `pid` is a live process (a zombie isn't: an orphan's may sit
-    /// unreaped under a non-reaping PID 1).
     fn alive(pid: u32) -> bool {
         fs::read_to_string(format!("/proc/{pid}/stat"))
             .is_ok_and(|s| s.rfind(')').is_some_and(|i| !s[i + 1..].trim_start().starts_with('Z')))
     }
 
-    /// Members of process group `pgid`, from `/proc`.
     fn group_members(pgid: u32) -> Vec<u32> {
         fs::read_dir("/proc")
             .unwrap()
@@ -1162,10 +1057,6 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// The real start → supervise path (a separate supervisor process, the
-    /// command in its own group with a forked grandchild): `rm` refuses,
-    /// `rm --force` kills the whole group, lets the supervisor record the
-    /// kill, and deletes the run.
     #[test]
     fn rm_force_kills_a_real_runs_group() {
         let root = temp_root("rm-kill");

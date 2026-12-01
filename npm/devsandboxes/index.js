@@ -1,3 +1,14 @@
+// The `devsandboxes` package: CLI verbs as promises, by spawning the native
+// binary, and the daemon API over `devsandbox api --stdio`.
+// - A verb's stdin is closed unless `input` is given, so it never blocks on a
+//   prompt (they are all TTY-gated); `--json` verbs print one document on stdout.
+// - `execArgv` puts `--` before the name, so neither a name nor a command word
+//   like `-t` parses as one of devsandbox's flags.
+// - The daemon's cwd is `/`: config roots are resolved here before they're sent.
+// - The relay passes the daemon's bytes through: a line that isn't JSON is
+//   dropped, and a dead relay's EPIPE on stdin surfaces as its `close`.
+// - `module.exports` stays a plain `{ ident }` object so Node's CJS lexer exposes
+//   the ESM named imports.
 'use strict';
 
 const { spawn } = require('node:child_process');
@@ -7,8 +18,7 @@ const path = require('node:path');
 /** JSON envelope version this shim understands (`commands::SCHEMA`). */
 const SCHEMA = 1;
 
-/** `<process.platform>-<process.arch>` keys with a published binary package. */
-const PLATFORMS = ['darwin-arm64', 'linux-arm64', 'linux-x64', 'win32-x64'];
+const PUBLISHED_PLATFORMS = ['darwin-arm64', 'linux-arm64', 'linux-x64', 'win32-x64'];
 
 class DevsandboxError extends Error {
   constructor(message, { args, exitCode = null, signal = null, stdout = '', stderr = '' } = {}) {
@@ -26,9 +36,9 @@ function binaryPath() {
   if (process.env.DEVSANDBOX_BINARY) return process.env.DEVSANDBOX_BINARY;
   const key = `${process.platform}-${process.arch}`;
   const pkg = `@devsandboxes/${key}`;
-  if (!PLATFORMS.includes(key)) {
+  if (!PUBLISHED_PLATFORMS.includes(key)) {
     throw new Error(
-      `devsandbox: no prebuilt binary for ${key} (available: ${PLATFORMS.join(', ')}). ` +
+      `devsandbox: no prebuilt binary for ${key} (available: ${PUBLISHED_PLATFORMS.join(', ')}). ` +
         'Build it with `cargo install devsandbox` and set DEVSANDBOX_BINARY to its path.',
     );
   }
@@ -54,8 +64,6 @@ function cli(args, opts = {}) {
         cwd: opts.cwd,
         env: opts.env,
         signal: opts.signal,
-        // stdin is closed unless we feed it, so the CLI never blocks on an
-        // interactive prompt (they are all TTY-gated).
         stdio: [opts.input === undefined ? 'ignore' : 'pipe', 'pipe', stderrMode],
       });
     } catch (e) {
@@ -76,7 +84,6 @@ function cli(args, opts = {}) {
   });
 }
 
-/** Run a `--json` verb and unwrap its `{ schema, data }` envelope. */
 async function json(args, opts) {
   const res = await cli([...args, '--json'], opts);
   let doc;
@@ -94,7 +101,6 @@ async function json(args, opts) {
   return doc.data;
 }
 
-/** `name` or `{ all: true }` → CLI positional / `--all`. */
 function target(t) {
   if (typeof t === 'string') return [t];
   if (t && t.all) return ['--all'];
@@ -105,10 +111,8 @@ const unit = () => undefined;
 
 const ls = (opts) => json(['ls'], opts);
 const ps = (opts = {}) => json(['ps', ...(opts.all ? ['--all'] : [])], opts);
-// The runtime's own inspect document, not enveloped.
 const inspect = (name, opts) => cli(['inspect', name, '--json'], opts).then((r) => JSON.parse(r.stdout));
 
-// `run --json` keeps stdout to the one document (build/hook output goes to stderr).
 function run(sandbox, opts = {}) {
   const args = ['run', sandbox];
   for (const flag of ['name', 'branch', 'base']) {
@@ -122,7 +126,6 @@ const rebuild = (t, opts = {}) => cli(['rebuild', ...target(t), ...(opts.force ?
 const rename = (name, newName, opts) => cli(['rename', name, newName], opts).then(unit);
 const done = (name, opts) => cli(['done', name], opts).then(unit);
 const undone = (name, opts) => cli(['undone', name], opts).then(unit);
-// `deleteBranch` unset passes neither flag: the CLI then keeps the branch (no TTY here).
 const rm = (name, opts = {}) => {
   const branch = opts.deleteBranch === undefined ? [] : [opts.deleteBranch ? '--delete-branch' : '--keep-branch'];
   return cli(['rm', name, ...branch, ...(opts.force ? ['--force'] : [])], opts).then(unit);
@@ -135,19 +138,13 @@ function logs(name, opts = {}) {
     return out === '(no log output)' ? '' : out;
   });
 }
-// Resolves with the command's exit code instead of rejecting on non-zero.
 const exec = (name, command, opts = {}) =>
   cli(['exec', ...(opts.input !== undefined ? ['-i'] : []), name, ...command], { ...opts, reject: false });
 
-// argv for spawning `exec` yourself (node-pty, child_process) without a shell.
-// Unset flags are left to the CLI: no `cmd` gets a login shell with `-i`, plus
-// `-t` when its stdin is a TTY.
 function execArgv(name, cmd = [], opts = {}) {
   const args = ['exec'];
   if (opts.interactive) args.push('-i');
   if (opts.tty) args.push('-t');
-  // `--` before `name` so neither a name nor a command word like `-t` is
-  // parsed as one of devsandbox's flags.
   args.push('--', name, ...cmd);
   return { file: binaryPath(), args };
 }
@@ -157,14 +154,11 @@ const service = {
   rebuild: (name, opts) => cli(['service', 'rebuild', name], opts).then(unit),
 };
 
-// Daemon API (docs/reference/api.md) over `devsandbox api --stdio`.
-
 /** The API protocol this client speaks (`serve::proto::PROTOCOL`). */
 const PROTOCOL = 1;
-/** `devsandbox api --stdio`'s exit when the daemon hung up first (`EX_TEMPFAIL`). */
 const EXIT_DAEMON_GONE = 75;
-/** Bytes of the relay's stderr kept for error messages. */
-const STDERR_TAIL = 4096;
+const STDERR_TAIL_BYTES = 4096;
+const NO_HANDOFF_VERSION = '0.0.0';
 
 class DevsandboxApiError extends Error {
   constructor(message, { code, method, data }) {
@@ -190,9 +184,8 @@ class Api extends EventEmitter {
 
     child.stdout.setEncoding('utf8').on('data', (d) => this._data(d));
     if (child.stderr) {
-      child.stderr.setEncoding('utf8').on('data', (d) => (this._stderr = (this._stderr + d).slice(-STDERR_TAIL)));
+      child.stderr.setEncoding('utf8').on('data', (d) => (this._stderr = (this._stderr + d).slice(-STDERR_TAIL_BYTES)));
     }
-    // A dead relay's EPIPE surfaces as `close`; don't let it throw.
     child.stdin.on('error', () => {});
     child.on('error', (e) => this._closed(null, null, e));
     child.on('close', (code, signal) => this._closed(code, signal));
@@ -208,7 +201,6 @@ class Api extends EventEmitter {
       dismiss: (target) => this.call('inbox.notify.dismiss', target).then(unit),
       markNotifyRead: (target) => this.call('inbox.notify.markRead', target).then(unit),
     };
-    // The daemon's cwd is `/`: config roots go absolute from here.
     this.instances = {
       list: (dir) => this.call('instances.list', { dir: path.resolve(dir) }),
     };
@@ -261,7 +253,7 @@ class Api extends EventEmitter {
     try {
       msg = JSON.parse(line);
     } catch {
-      return; // Not ours to fix: the relay passes the daemon's bytes through.
+      return;
     }
     if (typeof msg.method === 'string' && msg.id === undefined) {
       const params = msg.params ?? {};
@@ -320,10 +312,7 @@ async function connect(opts = {}) {
     stdio: ['pipe', 'pipe', opts.stderr === 'inherit' ? 'inherit' : 'pipe'],
   });
   const api = new Api(child);
-  // Version `0.0.0`: the relay, a real devsandbox binary, already said hello
-  // with its own version (and handed off an older daemon); ours must never
-  // trigger a handoff, whatever binary DEVSANDBOX_BINARY points at.
-  const hello = await api._send(0, 'hello', { version: '0.0.0', build: 0, client: `npm:${name}` });
+  const hello = await api._send(0, 'hello', { version: NO_HANDOFF_VERSION, build: 0, client: `npm:${name}` });
   if (!hello || hello.protocol !== PROTOCOL) {
     await api.close();
     throw new DevsandboxApiError(
@@ -335,7 +324,6 @@ async function connect(opts = {}) {
   return api;
 }
 
-// Plain `{ ident }` object so Node's CJS lexer exposes ESM named imports.
 module.exports = {
   SCHEMA,
   DevsandboxError,

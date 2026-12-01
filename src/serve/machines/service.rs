@@ -1,68 +1,32 @@
 //! The held link per machine (docs/architecture/daemon/machines.md, *Held
 //! links: `Machines`*): one `serve-machine-<name>` thread per registered
-//! machine and per inbound neighbor up now (`inbound::Neighbors`, whose
-//! hook reloads the service as one comes or goes), owned
-//! by the [`Machines`] service the daemon runs for its whole life.
-//!
-//! Every link is held for as long as the service runs (fleet plan decision
-//! 7), an inbound neighbor's while it's up. What carries it depends on the
-//! machine's kind: an ssh machine's carrier is its peer link, held by a
-//! `serve-machine-<name>-link` thread running the [`Hold`]
-//! (`fleet::dialer`: `fleet-link --peer <this host>` there through the
-//! transport, this end binding `fleet-<name>.sock` here), redialed after
-//! the backoff below whenever it ends; an inbound neighbor's is the
-//! `fleet-link --peer <it>` that announced it. Once the carrier
-//! is up the link thread dials `fleet-<name>.sock` (the [`Dial`]) and says
-//! hello, subscribes to `instances` and `roots`, asks its `roots.list` (its
-//! live roots, the machine's only ones: again on its `roots.changed` and
-//! on [`Handle::relist`]), watches
-//! each of them while a local connection watches with `machines: true`
-//! ([`Hooks::watching`]), and stores every pushed `instances.snapshot` in
-//! the shared [`Remotes`] ([`Hooks::changed`] then re-publishes). The link
-//! to this host's control plane ([`Hooks::control_plane`]: another member) also watches the
-//! control plane's fleet root for this host (its `roots.list`'s `fleet` row) with
-//! `machines: true`, the federated view, whose other machines are kept as
-//! the control plane's `snapshots::Machine::fleet` (`snapshots::fleet_view`). A carrier
-//! that's down, a failed connect or a lost link is `unreachable` with the
-//! reason, rows kept; a failed connect or lost link over a live carrier is
-//! retried with a doubling backoff, a carrier coming back is dialed at
-//! once. A failure is logged when it differs from the last one logged since
-//! the link (or carrier) was last up, not per retry.
-//!
-//! A control plane also saves `Remotes` to `remotes.json` (`machines::saved`) from a
-//! `serve-remotes` thread, at most every `saved::SAVE_EVERY` while rows
-//! change and once more at the stop, and restores it at the start: those
-//! rows (and their machine's roots as last listed) show `unreachable`
-//! until their machine's link connects, and stay until it lists. Whether
-//! this host is the control plane is asked each time ([`ControlPlane::is_control_plane`]: `member.toml`'s
-//! `control_plane` can change under a running daemon), so a host that stops being
-//! the control plane stops saving, one that becomes it saves from the next change.
-//!
-//! [`Handle::cycle`] ends every ssh machine's carrier and redials it at
-//! once, with no backoff (this host's control plane changed: its hello did).
-//!
-//! Forwarded calls reach the thread over its channel, one in flight
-//! per machine, each with [`Timing::call`] to answer. A timed-out call drops
-//! the link (its answer would come out of turn for the next call), not its
-//! carrier. A call made while the carrier is down fails at once with why
-//! (or waits for the carrier's first attempt to end).
-//!
-//! Routed machines ([`Handle::routed`], fleet plan decision 60: members of
-//! this host's link graph with no link up here, or ones its control plane's view
-//! lists) have no thread: nothing holds or watches them (their rows are the
-//! control plane's view's). A call forwarded to one opens an `API` stream of its own
-//! over the [`RouteDial`] (`fleet::route::connect`), says hello, makes the
-//! call within [`Timing::call`] and closes it, on the caller's thread.
-//!
-//! Agent isn't the link's business: this host answers the machine's
-//! `AGENT` streams per stream by its grants in `member.toml`
-//! (`daemon::agent_for`), not the registry.
+//! machine and per inbound neighbor up now, held for as long as the
+//! service runs, and for an ssh machine a
+//! `serve-machine-<name>-link` thread carrying it (the [`Hold`]). An
+//! inbound neighbor's carrier is the `fleet-link --peer` that announced it.
+//! Routed machines have no thread: a call to one opens an `API` stream of
+//! its own over the [`RouteDial`], on the caller's thread.
 //!
 //! Nothing here blocks a connection or the daemon's locks on the network:
-//! the threads do all the I/O, a caller only waits for its reply. A stop
-//! (`machines.rm`, daemon exit) shuts the link's socket and the carrier's
-//! down, so even a handshake in progress ends at once, and joins both
-//! threads.
+//! the threads do all the I/O, a caller only waits for its reply. Forwarded
+//! calls are one in flight per machine; a timed-out one drops the link (its
+//! late answer would be read as the next call's), not its carrier. A stop
+//! shuts the link's socket and the carrier's, so even a handshake in
+//! progress ends at once, and joins both threads. The [`Hooks`] run on link
+//! threads and must not block; [`Hooks::routed`] (which may read
+//! `membership.json`) runs only on API threads.
+//!
+//! Lock order: the links lock, then `Remotes`. `Handle::reload` joins the
+//! links it stops outside the links lock (forwarded calls take it) and
+//! before it syncs `Remotes` and starts their successors, which record
+//! their state there; nothing holding the links lock waits on a link
+//! thread, and the hooks run after it's released. A link thread writes its
+//! roots and rows only while it is still in the links table: a stopping
+//! one leaves `Remotes` to the reload.
+//!
+//! Whether this host is the control plane, which saves `Remotes` to
+//! `remotes.json`, is asked each time ([`ControlPlane::is_control_plane`]):
+//! `member.toml`'s `control_plane` can change under a running daemon.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::Shutdown;
@@ -86,19 +50,12 @@ use crate::serve::fleet::update::Behind;
 use crate::serve::proto::Response;
 use crate::serve::snapshots::{self, LinkState, Remotes};
 
-/// The link's clocks; [`Timing::default`] in production, short in tests.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
-    /// The first retry's delay; each failure doubles it, up to `backoff_cap`.
     pub backoff: Duration,
     pub backoff_cap: Duration,
-    /// A forwarded call's wait for its answer.
     pub call: Duration,
-    /// The hello's wait: for a carrier, ssh's connect and auth, the remote
-    /// login shell and its `Hello`; for the link, a lazy start of the
-    /// remote daemon.
     pub handshake: Duration,
-    /// How often a link thread looks at its queue and its carrier.
     pub tick: Duration,
 }
 
@@ -114,57 +71,31 @@ impl Default for Timing {
     }
 }
 
-/// What the service needs from the daemon. All are called on link threads
-/// and must not block.
 pub struct Hooks {
-    /// Whether any local connection watches a root with `machines: true`.
     pub watching: Box<dyn Fn() -> bool + Send + Sync>,
-    /// A machine's rows or state changed: re-publish the federated
-    /// snapshots.
     pub changed: Box<dyn Fn() + Send + Sync>,
-    /// This host's control plane, when another member is (`member.toml`'s `control_plane`, as
-    /// the daemon keeps it): asked at each look at the watchers.
     pub control_plane: Box<dyn Fn() -> Option<ControlPlaneOf> + Send + Sync>,
-    /// The members this host's link graph routes to (no link up here),
-    /// each with the first hop of its first usable path or why there is
-    /// none. Called on API threads (it may read `membership.json`), never
-    /// on a link thread.
     pub routed: Box<dyn Fn() -> Vec<(String, Result<String, String>)> + Send + Sync>,
 }
 
-/// This host as a member of a fleet whose control plane is another member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlPlaneOf {
-    /// The control plane's member name: the machine whose link watches with
-    /// `machines: true`.
     pub control_plane: String,
-    /// This host's own member name: never taken from the control plane's view.
     pub me: String,
 }
 
-/// How an ssh machine's link is carried: hold `entry`'s peer link until it
-/// ends, telling `held` how it stands; returns why it ended. The daemon's
-/// is `fleet::dialer::Dialer::hold`; tests fake it.
 pub type Hold = Arc<dyn Fn(&Entry, &Held) -> String + Send + Sync>;
 
-/// Where a fleet control plane's `Remotes` lives on, and whether this host is the
-/// control plane now (`member.toml`'s `control_plane = "self"`, as the daemon keeps it).
 pub struct ControlPlane {
-    /// `remotes.json` (`saved::path`; a scratch file in tests).
     pub remotes: PathBuf,
     pub is_control_plane: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
-/// The service, owned by the daemon's `run`. Dropping it stops and joins
-/// every link (closing its connection, killing its carrier's ssh), then a
-/// control plane's last save.
 pub struct Machines {
     inner: Arc<Inner>,
     saver: Option<JoinHandle<()>>,
 }
 
-/// A control plane's save of `Remotes`: the file and the `serve-remotes` thread's
-/// wake-ups.
 struct ControlPlaneSave {
     path: PathBuf,
     is_control_plane: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -174,31 +105,21 @@ struct ControlPlaneSave {
 
 #[derive(Default)]
 struct SaveState {
-    /// The rows changed since the last save.
     dirty: bool,
-    /// The links are stopped: save what's dirty, then end.
     stop: bool,
 }
 
-/// A cheap clone for the API: forwarded calls, registry reloads, link
-/// states. After the service stopped, calls fail and reloads do nothing.
 #[derive(Clone)]
 pub struct Handle {
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    /// `machines.toml`.
     registry: PathBuf,
-    /// The inbound neighbors: a machine each, beside the registry's.
     inbound: Arc<Neighbors>,
-    /// One [`Handle::reload`] at a time: two reading the sources apart
-    /// could leave a gone neighbor's link behind.
     reloading: Mutex<()>,
     dial: Dial,
-    /// Opens a routed machine's `API` stream.
     route: RouteDial,
-    /// Carries an ssh machine's link.
     hold: Hold,
     timing: Timing,
     hooks: Hooks,
@@ -206,53 +127,36 @@ struct Inner {
     remotes: Arc<Remotes>,
     links: Mutex<BTreeMap<String, LinkThread>>,
     stopped: AtomicBool,
-    /// `Some` on a daemon that may be a fleet control plane ([`ControlPlaneSave::is_control_plane`]).
     control_plane: Option<ControlPlaneSave>,
 }
 
-/// One machine's threads, as the service holds them.
 struct LinkThread {
     entry: Entry,
     tx: Sender<Cmd>,
     ctl: Arc<Ctl>,
     thread: Option<JoinHandle<()>>,
-    /// An ssh machine's carrier thread.
     carrier: Option<JoinHandle<()>>,
 }
 
-/// The machine's link has a carrier of its own (an ssh machine): an
-/// inbound neighbor's is a `fleet-link` here.
 fn carried(entry: &Entry) -> bool {
     matches!(entry.kind, Kind::Ssh { .. })
 }
 
-/// What a machine's link and carrier threads share with the service: how
-/// it stops them wherever they are blocked, and how the carrier stands.
 #[derive(Default)]
 struct Ctl {
     stop: AtomicBool,
-    /// [`Handle::cycle`] cut the carrier: redial with no backoff.
     cycled: AtomicBool,
-    /// The link's connection while one is open, to shut it down.
     stream: Mutex<Option<Stream>>,
     carrier: Mutex<Carrier>,
-    /// Wakes the carrier thread's backoff at a stop.
     carrier_cv: Condvar,
 }
 
-/// An ssh machine's carrier as its [`Hold`] last reported it.
 #[derive(Default)]
 struct Carrier {
-    /// Its `Hello`s are through: `fleet-<name>.sock` is bound.
     up: bool,
-    /// Counts the times it came up, so the link sees a new carrier.
     generation: u64,
-    /// Why it's down; `None` before its first attempt ended.
     why: Option<String>,
-    /// Who is behind the fleet's pinned build on it ([`Held::behind`]),
-    /// until it ends.
     behind: Behind,
-    /// Its transport's socket while one is open, to shut it down.
     stream: Option<Stream>,
 }
 
@@ -280,7 +184,6 @@ impl Ctl {
         *lock(&self.stream) = stream;
     }
 
-    /// End the carrier (not the machine): [`carry`] redials at once.
     fn cycle(&self) {
         self.cycled.store(true, Ordering::SeqCst);
         if let Some(s) = lock(&self.carrier).stream.as_ref() {
@@ -289,14 +192,16 @@ impl Ctl {
         self.carrier_cv.notify_all();
     }
 
-    /// Sleep up to `wait` unless stopped or cycled first.
+    fn spend_pending_cycle(&self) {
+        self.cycled.store(false, Ordering::SeqCst);
+    }
+
     fn sleep(&self, wait: Duration) {
         let c = lock(&self.carrier);
         let _ = self.carrier_cv.wait_timeout_while(c, wait, |_| !self.stopped() && !self.cycled.load(Ordering::SeqCst));
     }
 }
 
-/// What a [`Hold`] reports to its machine's link thread while it runs.
 pub struct Held<'a> {
     ctl: &'a Ctl,
     tx: &'a Sender<Cmd>,
@@ -304,13 +209,10 @@ pub struct Held<'a> {
 }
 
 impl Held<'_> {
-    /// The service stops this machine: end the hold.
     pub fn stopped(&self) -> bool {
         self.ctl.stopped()
     }
 
-    /// The transport's socket, shut at a stop; `false` (nothing kept) when
-    /// the stop already came.
     pub fn hold(&self, stream: Option<Stream>) -> bool {
         let mut c = lock(&self.ctl.carrier);
         if self.ctl.stopped() {
@@ -320,21 +222,15 @@ impl Held<'_> {
         true
     }
 
-    /// The carrier is up (its sockets bound): the link dials it now.
     pub fn up(&self) {
         self.came_up.store(true, Ordering::SeqCst);
         self.set(true, None);
     }
 
-    /// Who is behind the fleet's pinned build on this carrier, as its
-    /// decision says (before [`Held::up`]): the machine shows it while
-    /// connected, beside its state.
     pub fn behind(&self, behind: Behind) {
         lock(&self.ctl.carrier).behind = behind;
     }
 
-    /// The carrier is connected but serves nothing yet, with why (it
-    /// waits for the fleet's pinned build): the machine shows `unreachable`, why.
     pub fn note(&self, why: String) {
         self.set(false, Some(why));
     }
@@ -356,32 +252,19 @@ impl Held<'_> {
 
 enum Cmd {
     Call(Call),
-    /// Look at the carrier and the watchers again now (a watch came or
-    /// went, the carrier moved, a stop).
     Wake,
-    /// Ask the machine's `roots.list` again ([`Handle::relist`]).
     Relist,
 }
 
-/// A forwarded call: the remote's response (its `id` is the remote's; the
-/// daemon answers with its own) or a local error as a response.
 struct Call {
     method: String,
     params: Value,
-    /// The wait for its answer ([`Timing::call`] unless the caller said).
     wait: Duration,
     reply: Sender<Response>,
 }
 
 impl Machines {
-    /// Start the service: one link per entry of `registry` and per neighbor
-    /// of `inbound` (from now on as they come and go), each held at once.
-    /// `dial` opens a machine's link (its `fleet-<name>.sock`, or a test
-    /// daemon's socket), `route` a routed machine's stream, `hold` carries
-    /// an ssh machine's link. A `control_plane`'s saved
-    /// rows are restored before the links start when this host is the control plane
-    /// then.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "the service is built once from every machine-link dependency, each injectable for tests")]
     pub fn spawn(
         registry: PathBuf,
         inbound: Arc<Neighbors>,
@@ -423,11 +306,9 @@ impl Machines {
                 .map_err(|e| log(&format!("cannot start saving remotes.json: {e}")))
                 .ok()
         });
-        // Weak: the neighbors outlive the service (the API's `Ctx` holds
-        // them), and a stopped service has nothing to reload.
-        let weak = Arc::downgrade(&inner);
+        let not_kept_alive_by_the_neighbors = Arc::downgrade(&inner);
         inner.inbound.on_change(Arc::new(move || {
-            if let Some(inner) = weak.upgrade() {
+            if let Some(inner) = not_kept_alive_by_the_neighbors.upgrade() {
                 Handle { inner }.reload();
             }
         }));
@@ -456,15 +337,10 @@ impl Drop for Machines {
     }
 }
 
-/// Unix seconds now.
 fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// A control plane's `serve-remotes` thread: each change of the rows saves them,
-/// at most every `saved::SAVE_EVERY` ([`saved::save_wait`]); the stop saves
-/// what's left at once. A failed save is logged; the next change retries.
-/// Changes while this host isn't the control plane are dropped.
 fn save_loop(inner: &Inner) {
     let Some(control_plane) = &inner.control_plane else { return };
     let mut last: Option<Instant> = None;
@@ -494,7 +370,6 @@ fn save_loop(inner: &Inner) {
     }
 }
 
-/// Cut every link first, then join: they wind down in parallel.
 fn stop_all(links: Vec<LinkThread>) {
     for l in &links {
         l.ctl.cut();
@@ -512,7 +387,6 @@ impl Inner {
         lock(&self.links)
     }
 
-    /// The rows changed: a control plane saves them soon.
     fn rows_changed(&self) {
         if let Some(control_plane) = &self.control_plane {
             lock(&control_plane.state).dirty = true;
@@ -521,9 +395,6 @@ impl Inner {
     }
 }
 
-/// The registry's `entries` and an inbound entry per neighbor up now
-/// (`Entry::inbound`), sorted by name; a registry name wins (the clash
-/// rules refuse one, this covers a race between them).
 fn with_inbound(mut entries: Vec<Entry>, inbound: &Neighbors) -> Vec<Entry> {
     for n in inbound.list() {
         if !entries.iter().any(|e| e.name == n.name) {
@@ -535,12 +406,6 @@ fn with_inbound(mut entries: Vec<Entry>, inbound: &Neighbors) -> Vec<Entry> {
 }
 
 impl Handle {
-    /// Re-read the registry and the inbound neighbors: start links for new
-    /// machines, stop (and drop the rows of) removed ones, restart changed
-    /// ones. A machine's roots and rows stay as its link (or a control plane's
-    /// restore) left them: its roots are its listing's, not the registry's.
-    /// `machines.add` and `.rm` call it, as does the neighbors' hook; a
-    /// registry that doesn't load is logged and changes nothing.
     pub fn reload(&self) {
         let inner = &self.inner;
         let _one = lock(&inner.reloading);
@@ -557,14 +422,11 @@ impl Handle {
                 links.iter().filter(|(name, l)| !entries.iter().any(|e| e.name == **name && *e == l.entry)).map(|(name, _)| name.clone()).collect();
             stale.iter().filter_map(|name| links.remove(name)).collect()
         };
-        // Joined outside the lock (a forwarded call looks links up), and
-        // before a changed entry's new thread starts writing its state.
         stop_all(gone);
         let mut links = inner.lock_links();
         if inner.stopped.load(Ordering::SeqCst) {
             return;
         }
-        // Before the new threads run: they record their state there.
         inner.remotes.sync(&entries);
         inner.rows_changed();
         for e in &entries {
@@ -577,10 +439,6 @@ impl Handle {
         (inner.hooks.changed)();
     }
 
-    /// End every ssh machine's carrier and redial it at once (this host's
-    /// control plane changed, so its hello did; the far end's `fleet-link` exits with
-    /// it). An inbound machine's carrier is its `fleet-link` here, which the
-    /// daemon ends itself (`links.cycle`).
     pub fn cycle(&self) {
         for l in self.inner.lock_links().values() {
             if carried(&l.entry) {
@@ -589,9 +447,6 @@ impl Handle {
         }
     }
 
-    /// [`Handle::cycle`] for ssh machine `name` alone (`machine upgrade`
-    /// copied a new binary there: the redial runs it as the far end's
-    /// `fleet-link`). `false`: no ssh machine by that name here.
     pub fn cycle_one(&self, name: &str) -> bool {
         match self.inner.lock_links().get(name) {
             Some(l) if carried(&l.entry) => {
@@ -602,53 +457,35 @@ impl Handle {
         }
     }
 
-    /// Every link looks at its watchers now (a `machines: true` watch came).
     pub fn wake(&self) {
         for l in self.inner.lock_links().values() {
             let _ = l.tx.send(Cmd::Wake);
         }
     }
 
-    /// The machines as of the last reload (the registry's and the inbound
-    /// neighbors'), sorted by name, each with its live roots (`Remotes`':
-    /// what its link's last `roots.list` answered, before that what a control plane
-    /// restored, else none): what a forwarded verb dials and a federated
-    /// call fans out to, without a registry read per request.
     pub fn entries(&self) -> Vec<Entry> {
         let links = self.inner.lock_links();
         links.values().map(|l| Entry { roots: self.inner.remotes.roots(&l.entry.name), ..l.entry.clone() }).collect()
     }
 
-    /// Machine `name`'s link asks its `roots.list` again (now if it's up,
-    /// else at its next link-up, which always does): a config copy may have
-    /// been installed there. Called once a `fleet.sync` went to it or came
-    /// from it (`changes::push`, `changes::sync`): it installs a moved
-    /// config before answering one, and sends the log on only after
-    /// installing. A name with no link here does nothing.
     pub fn relist(&self, name: &str) {
         if let Some(l) = self.inner.lock_links().get(name) {
             let _ = l.tx.send(Cmd::Relist);
         }
     }
 
-    /// The machines' states and rows.
     pub fn remotes(&self) -> &Arc<Remotes> {
         &self.inner.remotes
     }
 
-    /// The error for `machine`, neither a machine here nor routed:
-    /// `not-found`.
     pub fn unknown(&self, machine: &str) -> ApiError {
         ApiError::not_found(format!("no machine named `{machine}`"))
     }
 
-    /// The routed machines now (`snapshots::routed`): the graph's
-    /// ([`Hooks::routed`]) and the control-plane view's, none with a link here.
     pub fn routed(&self) -> Vec<snapshots::Routed> {
         self.inner.remotes.routed((self.inner.hooks.routed)())
     }
 
-    /// Routed machine `name`, if it is one.
     pub fn routed_one(&self, name: &str) -> Option<snapshots::Routed> {
         if self.inner.lock_links().contains_key(name) {
             return None;
@@ -656,9 +493,6 @@ impl Handle {
         self.routed().into_iter().find(|r| r.name == name)
     }
 
-    /// A fresh `API` stream to `machine`'s daemon: over its link for a
-    /// machine here, over the [`RouteDial`] for a routed one; `None` for a
-    /// name that's neither. What a forwarded verb runs on.
     pub fn dial(&self, machine: &str) -> Option<anyhow::Result<Duplex>> {
         let entry = self.inner.lock_links().get(machine).map(|l| l.entry.clone());
         match entry {
@@ -667,18 +501,10 @@ impl Handle {
         }
     }
 
-    /// Call `method` on machine `machine`'s daemon over its link (a routed
-    /// machine's: a stream of its own, [`Self::call_routed`]): the remote's
-    /// response as is (its error code kept), or `not-found` for a name
-    /// that's no machine here nor routed.
     pub fn forward(&self, machine: &str, method: &str, params: Value) -> Result<Response, ApiError> {
         self.forward_within(machine, method, params, self.inner.timing.call)
     }
 
-    /// [`Self::forward`], the answer waited for up to `wait` instead of
-    /// [`Timing::call`] (a call the far end answers only after slow work:
-    /// `fleet.sync`, which installs the configs it moved first). A call
-    /// that times out ends the link, as any does.
     pub fn forward_within(&self, machine: &str, method: &str, params: Value, wait: Duration) -> Result<Response, ApiError> {
         let tx = self.inner.lock_links().get(machine).map(|l| l.tx.clone());
         let tx = match tx {
@@ -689,18 +515,14 @@ impl Handle {
         let (reply, rx) = mpsc::channel();
         let stopping = || ApiError::internal(anyhow::anyhow!("{machine}: the link is stopping"));
         tx.send(Cmd::Call(Call { method: method.into(), params, wait, reply })).map_err(|_| stopping())?;
-        // The thread always answers (in time or not); this bound only covers
-        // a thread that's gone.
         let t = &self.inner.timing;
-        let bound = t.handshake * 2 + wait + t.backoff_cap + Duration::from_secs(5);
-        rx.recv_timeout(bound).map_err(|e| match e {
+        let only_for_a_gone_thread = t.handshake * 2 + wait + t.backoff_cap + Duration::from_secs(5);
+        rx.recv_timeout(only_for_a_gone_thread).map_err(|e| match e {
             RecvTimeoutError::Timeout => ApiError::internal(anyhow::anyhow!("{machine}: no answer")),
             RecvTimeoutError::Disconnected => stopping(),
         })
     }
 
-    /// Whether `machine`'s own link here is connected: `Err` why not (its
-    /// error, or no link to it at all).
     fn direct_up(&self, machine: &str) -> Result<(), String> {
         match self.inner.remotes.get(machine) {
             Some(m) if m.state == LinkState::Connected => Ok(()),
@@ -709,11 +531,6 @@ impl Handle {
         }
     }
 
-    /// Whether a route is worth trying to `machine`, whose own link isn't
-    /// up (`direct`: why): one with a link here (down) may have a route
-    /// socket bound (`fleet::routes::wanted` skips only links that are up);
-    /// a routed one while the graph has a path starting with a link up
-    /// here. Else why there's no way to it.
     fn route_worth(&self, machine: &str, direct: &str) -> Result<(), String> {
         if self.inner.lock_links().contains_key(machine) {
             return Ok(());
@@ -725,11 +542,6 @@ impl Handle {
         }
     }
 
-    /// A fresh `API` stream to member `machine`'s daemon over any path:
-    /// its own link while that's connected, else a route (the
-    /// [`RouteDial`]). Why neither, naming the link's and the route's
-    /// failures. What the fleet's calls to a member dial (the control plane's
-    /// `fleet.place`, a placement's `capacity.get` and `roots.list`).
     pub fn open_member(&self, machine: &str) -> Result<Duplex, String> {
         let direct = match self.direct_up(machine) {
             Ok(()) => {
@@ -745,11 +557,6 @@ impl Handle {
         (self.inner.route)(machine).map_err(|e| format!("{direct}; over a route: {e:#}"))
     }
 
-    /// `method` on member `machine` over any path ([`Self::open_member`]'s
-    /// rule): over its link while connected ([`Self::forward`]), else a
-    /// routed stream of its own ([`Self::call_routed`]). The remote's
-    /// response as is, or why it didn't get there. The fleet's membership
-    /// calls go this way (`leave::call`).
     pub fn call_member(&self, machine: &str, method: &str, params: Value) -> Result<Response, String> {
         match self.direct_up(machine) {
             Ok(()) => self.forward(machine, method, params).map_err(|e| e.message),
@@ -760,10 +567,6 @@ impl Handle {
         }
     }
 
-    /// `method` on routed machine `machine`: an `API` stream opened over
-    /// the [`RouteDial`], the hello within [`Timing::handshake`], the call
-    /// within `wait`, then closed. No path or a failed hello is `failed`,
-    /// why.
     fn call_routed(&self, machine: &str, method: &str, params: Value, wait: Duration) -> Result<Response, ApiError> {
         let t = &self.inner.timing;
         let duplex = (self.inner.route)(machine).map_err(|e| ApiError::failed(format!("{machine}: unreachable: {e:#}")))?;
@@ -787,8 +590,6 @@ fn spawn_link(entry: Entry, inner: Arc<Inner>) -> LinkThread {
             .spawn(move || LinkLoop::new(entry, &inner, &ctl).run(&rx))
     };
     let thread = thread.map_err(|e| log(&format!("cannot start machine {}'s link: {e}", entry.name))).ok();
-    // An inbound machine's carrier is the `fleet-link --peer` that
-    // announced it.
     let carrier = carried(&entry).then(|| {
         let (entry, ctl, tx) = (entry.clone(), Arc::clone(&ctl), tx.clone());
         std::thread::Builder::new()
@@ -799,24 +600,17 @@ fn spawn_link(entry: Entry, inner: Arc<Inner>) -> LinkThread {
     LinkThread { entry, tx, ctl, thread, carrier }
 }
 
-/// The delay before the next attempt after `failures` failures in a row: 1,
-/// 2, 4 … units, capped; counts this one.
 pub(crate) fn backoff(t: &Timing, failures: &mut u32) -> Duration {
     let delay = t.backoff.saturating_mul(1u32 << (*failures).min(16)).min(t.backoff_cap);
     *failures = failures.saturating_add(1);
     delay
 }
 
-/// An ssh machine's carrier thread: the [`Hold`] again and again until the
-/// stop, the backoff between (reset once a carrier came up). Each end is
-/// the carrier's `why` (the machine's `error` until the next one is up),
-/// logged as [`log_failure`] says.
 fn carry(entry: &Entry, inner: &Inner, ctl: &Ctl, tx: &Sender<Cmd>) {
     let mut failures = 0;
     let mut logged = None;
     while !ctl.stopped() {
-        // A cycle before this attempt (in the backoff) is spent by it.
-        ctl.cycled.store(false, Ordering::SeqCst);
+        ctl.spend_pending_cycle();
         let held = Held { ctl, tx, came_up: AtomicBool::new(false) };
         let mut why = (inner.hold)(entry, &held);
         let cycled = ctl.cycled.swap(false, Ordering::SeqCst);
@@ -848,41 +642,28 @@ fn carry(entry: &Entry, inner: &Inner, ctl: &Ctl, tx: &Sender<Cmd>) {
     }
 }
 
-/// Why a connected link ended.
 enum End {
-    /// The service stops it.
     Stopped,
-    /// Lost: the reason, for `error`.
     Lost(String),
 }
 
-/// One machine's thread state.
 struct LinkLoop<'a> {
     entry: Entry,
     inner: &'a Inner,
     ctl: &'a Ctl,
-    /// Forwarded calls not answered yet, oldest first.
     pending: VecDeque<Call>,
     failures: u32,
-    /// The last failure logged since the link was last up.
     logged: Option<String>,
-    /// The carrier generation this link last dialed.
-    generation: u64,
-    /// The machine's last `roots.list` answer over this link (its `fleet`
-    /// row is the control plane's fleet root for this host).
+    dialed_generation: u64,
     listing: Vec<crate::serve::api::RootCandidate>,
-    /// A [`Cmd::Relist`] came: list again on the connected loop.
     relist: bool,
 }
 
 impl<'a> LinkLoop<'a> {
-    /// `entry`'s roots stay empty until the link lists: they are what this
-    /// link watches and stores pushes of.
     fn new(entry: Entry, inner: &'a Inner, ctl: &'a Ctl) -> Self {
-        Self { entry, inner, ctl, pending: VecDeque::new(), failures: 0, logged: None, generation: 0, listing: Vec::new(), relist: false }
+        Self { entry, inner, ctl, pending: VecDeque::new(), failures: 0, logged: None, dialed_generation: 0, listing: Vec::new(), relist: false }
     }
 
-    /// A command for the loop (a call is queued).
     fn take(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Call(call) => self.pending.push_back(call),
@@ -900,7 +681,6 @@ impl<'a> LinkLoop<'a> {
                         self.set(LinkState::Unreachable, Some(why.clone()));
                         self.fail_pending(&why);
                     }
-                    // Its first attempt is under way: calls wait for it.
                     None => self.set(LinkState::Connecting, None),
                 }
                 if !self.recv(rx, tick) {
@@ -930,7 +710,6 @@ impl<'a> LinkLoop<'a> {
             if self.ctl.stopped() {
                 break;
             }
-            // Its carrier went: that's the reason, at once.
             if self.carrier_moved() {
                 continue;
             }
@@ -938,12 +717,9 @@ impl<'a> LinkLoop<'a> {
                 (self.inner.log)(&format!("machine {}: {failed}", self.entry.name));
             }
             self.set(LinkState::Unreachable, Some(failed.clone()));
-            // A queued call doesn't wait out the backoff for an answer.
             self.fail_pending(&failed);
             let delay = self.backoff();
             let until = Instant::now() + delay;
-            // A call arriving meanwhile retries at once, as does a carrier
-            // that went or came back.
             while self.pending.is_empty() && !self.ctl.stopped() && !self.carrier_moved() {
                 let left = until.saturating_duration_since(Instant::now());
                 if left.is_zero() || !self.recv(rx, left.min(tick)) {
@@ -957,8 +733,6 @@ impl<'a> LinkLoop<'a> {
         self.ctl.hold(None);
     }
 
-    /// `Some` while an ssh machine's carrier is down: why (`None` before
-    /// its first attempt ended). A new carrier resets the backoff.
     fn carrier_down(&mut self) -> Option<Option<String>> {
         if !carried(&self.entry) {
             return None;
@@ -967,25 +741,22 @@ impl<'a> LinkLoop<'a> {
         if !c.up {
             return Some(c.why.clone());
         }
-        if c.generation != self.generation {
-            self.generation = c.generation;
+        if c.generation != self.dialed_generation {
+            self.dialed_generation = c.generation;
             self.failures = 0;
             self.logged = None;
         }
         None
     }
 
-    /// An ssh machine's carrier went down, or came up again, since this
-    /// link dialed it.
     fn carrier_moved(&self) -> bool {
         if !carried(&self.entry) {
             return false;
         }
         let c = lock(&self.ctl.carrier);
-        !c.up || c.generation != self.generation
+        !c.up || c.generation != self.dialed_generation
     }
 
-    /// Answer every queued call: the machine is unreachable, `why`.
     fn fail_pending(&mut self, why: &str) {
         for call in self.pending.drain(..) {
             let _ = call.reply.send(Response::err(None, "failed", format!("{}: unreachable: {why}", self.entry.name)));
@@ -996,7 +767,6 @@ impl<'a> LinkLoop<'a> {
         backoff(&self.inner.timing, &mut self.failures)
     }
 
-    /// Wait up to `wait` for a command; `false` when the channel is gone.
     fn recv(&mut self, rx: &Receiver<Cmd>, wait: Duration) -> bool {
         match rx.recv_timeout(wait) {
             Ok(cmd) => self.take(cmd),
@@ -1014,9 +784,6 @@ impl<'a> LinkLoop<'a> {
         }
     }
 
-    /// Connected, with who is behind on the link: an ssh machine's as its
-    /// carrier's decision said ([`Held::behind`]), an inbound one's as its
-    /// `fleet-link`'s announce did (`inbound::Neighbor::behind`).
     fn set_up(&self) {
         let behind = if carried(&self.entry) { lock(&self.ctl.carrier).behind.clone() } else { self.inner.inbound.behind(&self.entry.name) };
         let mut moved = false;
@@ -1026,8 +793,6 @@ impl<'a> LinkLoop<'a> {
         }
     }
 
-    /// Dial and say hello. The socket is held for [`Ctl::cut`] before the
-    /// hello.
     fn connect(&self) -> Result<Link, String> {
         let duplex = (self.inner.dial)(&self.entry).map_err(|e| format!("{}: {e:#}", self.entry.name))?;
         self.ctl.hold(duplex.stream.try_clone().ok());
@@ -1037,22 +802,18 @@ impl<'a> LinkLoop<'a> {
         link::handshake(&self.entry.name, duplex, self.inner.timing.handshake, link::Over::Link).map_err(|e| e.to_string())
     }
 
-    /// The connected loop: queued calls first, else a short wait for a
-    /// notification, so neither starves the other.
     fn serve(&mut self, link: &mut Link, rx: &Receiver<Cmd>) -> End {
         let name = self.entry.name.clone();
         let t = self.inner.timing;
         if let Err(why) = self.quick(link, "subscribe", json!({ "topics": ["instances", "roots"] })) {
             return End::Lost(why);
         }
-        // Every link-up lists: the machine may have new roots since.
         self.relist = true;
         let mut watched = Watched::default();
         loop {
             if self.ctl.stopped() {
                 return End::Stopped;
             }
-            // The connection rides the carrier; its end is the carrier's.
             if self.carrier_moved() {
                 return End::Lost(format!("{name}: its link went down"));
             }
@@ -1068,9 +829,6 @@ impl<'a> LinkLoop<'a> {
             {
                 return End::Lost(why);
             }
-            // The remote polls its runtime for a watch: only while a local
-            // watcher wants machines. This host's control plane is watched federated
-            // too, for the machines it sees.
             let roots = (self.inner.hooks.watching)();
             let control_plane = (self.inner.hooks.control_plane)().filter(|h| h.control_plane == name);
             if control_plane.is_none() {
@@ -1101,7 +859,6 @@ impl<'a> LinkLoop<'a> {
             }
             match link.conn.next_notification(t.tick) {
                 Ok(Some(n)) if n.method == "instances.snapshot" => self.store(n.params, watched.fleet.as_deref()),
-                // An instance removed there, a root picked or dropped.
                 Ok(Some(n)) if n.method == "roots.changed" => self.relist = true,
                 Ok(Some(n)) if n.method == "closing" => {
                     let reason = n.params.get("reason").and_then(Value::as_str).unwrap_or("closing");
@@ -1113,12 +870,6 @@ impl<'a> LinkLoop<'a> {
         }
     }
 
-    /// Ask the machine's `roots.list`: its rows kept for the control plane's fleet
-    /// root ([`Self::watch`]), its roots the machine's from now on, in the
-    /// answer's order ([`Self::apply_roots`]). A row with an `error` (a recorded root
-    /// whose directory is gone) is dropped unless it's the `fleet` one:
-    /// its watch would only be refused. An error answer keeps the last
-    /// listing (logged); a dead connection is lost.
     fn list_roots(&mut self, link: &mut Link) -> Result<(), String> {
         let name = self.entry.name.clone();
         let r = link
@@ -1145,15 +896,6 @@ impl<'a> LinkLoop<'a> {
         Ok(())
     }
 
-    /// Make `listed` (a `roots.list` answer) the machine's roots, here and
-    /// in `Remotes` with `default` (its [`super::default_root`]), the
-    /// machine `listed` from now on: a root no longer listed loses its rows (a control plane's
-    /// restored ones too). Under the links lock, as `reload` syncs
-    /// `Remotes` under it, so a link no longer in the table (stopping)
-    /// leaves `Remotes` to the reload. No deadlock: the lock order is
-    /// `reload`'s (links, then `Remotes`), nothing holding the links lock
-    /// waits on this thread (`stop_all` joins outside it), and the hooks
-    /// run after it's released.
     fn apply_roots(&mut self, listed: Vec<PathBuf>, default: Option<PathBuf>) {
         let name = self.entry.name.clone();
         let inner = self.inner;
@@ -1178,13 +920,6 @@ impl<'a> LinkLoop<'a> {
         }
     }
 
-    /// Go from what `watched` has to `want`: everything watched is
-    /// unwatched, then each root `instances.watch`ed plain and, for the
-    /// control plane, its fleet root for this host (the last `roots.list`'s `fleet`
-    /// row: there even on a control plane with no config root of its own) with
-    /// `machines: true`. A root the remote refuses (gone since it
-    /// listed) is the machine's `error`, the others still watched; a dead
-    /// connection is lost.
     fn watch(&self, link: &mut Link, watched: &mut Watched, want: Want) -> Result<(), String> {
         let name = &self.entry.name;
         let t = self.inner.timing;
@@ -1217,7 +952,6 @@ impl<'a> LinkLoop<'a> {
         if want.roots {
             watched.roots.clone_from(&self.entry.roots);
             for root in &self.entry.roots {
-                // Watched federated already: its own rows come in that push.
                 if watched.fleet.as_ref() == Some(root) {
                     continue;
                 }
@@ -1232,7 +966,6 @@ impl<'a> LinkLoop<'a> {
         Ok(())
     }
 
-    /// This machine is no longer this host's control plane: its fleet view goes.
     fn drop_fleet(&self) {
         let mut had = false;
         self.inner.remotes.update(&self.entry.name, |m| had = m.fleet.take().is_some());
@@ -1241,8 +974,6 @@ impl<'a> LinkLoop<'a> {
         }
     }
 
-    /// A call of the link's own; an error answer or a lost connection is the
-    /// reason it's lost.
     fn quick(&self, link: &mut Link, method: &str, params: Value) -> Result<(), String> {
         let name = &self.entry.name;
         match link.conn.call_within(method, params, self.inner.timing.call) {
@@ -1255,10 +986,6 @@ impl<'a> LinkLoop<'a> {
         }
     }
 
-    /// A pushed snapshot of one of the machine's roots: its rows now. The
-    /// push of `fleet` (the control plane's fleet root, watched federated) is split:
-    /// the machines it sees are the control plane's fleet view
-    /// (`snapshots::fleet_view`), the rest that root's own rows.
     fn store(&self, mut params: Value, fleet: Option<&std::path::Path>) {
         let Some(dir) = params.get("dir").and_then(Value::as_str).map(PathBuf::from) else { return };
         if fleet == Some(dir.as_path()) {
@@ -1273,11 +1000,8 @@ impl<'a> LinkLoop<'a> {
         if !self.entry.roots.contains(&dir) {
             return;
         }
-        // A reconnect's first push is disk-depth: keep the last statuses.
         let mut stored = false;
         self.inner.remotes.update(&self.entry.name, |m| {
-            // The stored roots too, not only this thread's: a machine no
-            // longer in the table is the reload's to drop.
             if !m.roots.contains(&dir) {
                 return;
             }
@@ -1296,31 +1020,19 @@ impl<'a> LinkLoop<'a> {
     }
 }
 
-/// What a link wants watched on its machine.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Want {
-    /// Each of the machine's roots (a local watcher wants machines).
     roots: bool,
-    /// The fleet through it (it's this host's control plane, and `roots`).
     fleet: bool,
 }
 
-/// What a link has watched on its machine.
 #[derive(Debug, Default)]
 struct Watched {
-    /// What it last asked for (a refused fleet watch isn't retried every
-    /// tick: only once the want changes, or on the next connect).
     asked: Want,
-    /// The control plane's fleet root for this host, watched with `machines: true`.
     fleet: Option<PathBuf>,
-    /// The machine's roots as last watched: the ones to unwatch, and a
-    /// new listing of other roots watches again.
     roots: Vec<PathBuf>,
 }
 
-/// Whether a link's `failed` goes to the log (`logged`: the last one that
-/// did since the link was up): only when it differs from that one, since
-/// a link is retried for as long as its machine is away.
 fn log_failure(logged: &mut Option<String>, failed: &str) -> bool {
     if logged.as_deref() == Some(failed) {
         return false;
@@ -1342,8 +1054,6 @@ mod tests {
     use crate::serve::machines::ssh::Duplex;
     use crate::serve::snapshots::Machine;
 
-    /// A fake machine daemon: answers the hello, `subscribe` and the
-    /// link-up's `roots.list` (no roots), never anything else.
     fn mute_peer() -> Duplex {
         let (ours, theirs) = UnixStream::pair().unwrap();
         std::thread::spawn(move || {
@@ -1381,9 +1091,6 @@ mod tests {
         }
     }
 
-    /// A fake carrier: up (until the stop, or `up` goes false: then
-    /// `closed`) while `up` says so, else failing with `ssh: no route`;
-    /// counts its runs by machine name.
     fn fake_hold(up: &Arc<AtomicBool>, runs: &Arc<Mutex<Vec<String>>>) -> Hold {
         let (up, runs) = (Arc::clone(up), Arc::clone(runs));
         Arc::new(move |e: &Entry, held: &Held| {
@@ -1407,7 +1114,6 @@ mod tests {
         Hooks { watching: Box::new(|| false), changed: Box::new(|| {}), control_plane: Box::new(|| None), routed: Box::new(Vec::new) }
     }
 
-    /// No routed machine is ever dialed in these tests.
     fn no_route() -> RouteDial {
         Arc::new(|name: &str| anyhow::bail!("no route to `{name}`"))
     }
@@ -1420,10 +1126,6 @@ mod tests {
         })
     }
 
-    /// A call the machine doesn't answer in time answers `internal`
-    /// and drops the link (a late answer would desync the ids), not its
-    /// carrier; the next call dials again. An unregistered machine is
-    /// `not-found`.
     #[test]
     fn a_timed_out_call_drops_the_link() {
         let base = short_scratch("link-timeout");
@@ -1449,12 +1151,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn the_backoff_doubles_from_one_unit_up_to_its_cap() {
+        let t = Timing { backoff: Duration::from_secs(1), backoff_cap: Duration::from_secs(5), ..Timing::default() };
+        let mut failures = 0;
+        let delays: Vec<u64> = (0..5).map(|_| backoff(&t, &mut failures).as_secs()).collect();
+        assert_eq!(delays, [1, 2, 4, 5, 5]);
+        assert_eq!(failures, 5, "each call counts its failure");
+    }
+
+    #[test]
+    fn a_registry_entry_wins_a_name_race_with_an_inbound_neighbor() {
+        let neighbors: Arc<inbound::Neighbors> = Arc::default();
+        let _m = neighbors.announce("m", "0.6.0 abc dev x/y member", false, Default::default());
+        let _a = neighbors.announce("a", "0.6.0 abc dev x/y member", false, Default::default());
+        let entries = with_inbound(vec![Entry::ssh("z", "me@z"), Entry::ssh("m", "me@m")], &neighbors);
+        let names: Vec<_> = entries.iter().map(|e| (e.name.as_str(), carried(e))).collect();
+        assert_eq!(names, [("a", false), ("m", true), ("z", true)]);
+    }
+
+    #[test]
+    fn held_keeps_no_stream_once_stopped_so_none_outlives_the_stop() {
+        let ctl = Ctl::default();
+        let (tx, _rx) = mpsc::channel();
+        let held = Held { ctl: &ctl, tx: &tx, came_up: AtomicBool::new(false) };
+        ctl.cut();
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        assert!(!held.hold(Some(ours)));
+        assert!(lock(&ctl.carrier).stream.is_none());
+    }
+
+    #[test]
+    fn the_neighbors_hook_holds_the_service_weakly_so_a_drop_frees_it() {
+        let base = short_scratch("weak-hook");
+        let neighbors: Arc<inbound::Neighbors> = Arc::default();
+        let in_the_service = Arc::new(());
+        let hooks = {
+            let in_the_service = Arc::clone(&in_the_service);
+            Hooks { changed: Box::new(move || assert!(Arc::strong_count(&in_the_service) > 0)), ..no_hooks() }
+        };
+        let hold = fake_hold(&Arc::new(AtomicBool::new(false)), &Arc::default());
+        let machines =
+            Machines::spawn(base.join("machines.toml"), Arc::clone(&neighbors), counting_dial(&Arc::default()), no_route(), hold, opts(1, 0).machine_timing, hooks, None, |_| {});
+        assert_eq!(Arc::strong_count(&in_the_service), 2);
+        drop(machines);
+        assert_eq!(Arc::strong_count(&in_the_service), 1, "the neighbors outlive the service, not keeping it");
+        drop(neighbors);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    /// An ssh machine is held with nobody wanting it: while its carrier
-    /// fails it's `unreachable` with why (logged once however often it's
-    /// retried), a call fails at once with it; the carrier coming up is
-    /// dialed at once and connects; it going down drops the link.
     #[test]
     fn a_machine_follows_its_carrier() {
         let base = short_scratch("carrier");
@@ -1492,12 +1239,7 @@ mod tests {
 
     static CONTROL_PLANE_LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    /// Inbound neighbor `w` (announced: the returned guard) and ssh machine
-    /// `s`, nobody watching; `w`'s fleet-link socket is "up" while the flag
-    /// says so (a [`mute_peer`]), else its dial fails as
-    /// `fleet::dialer::dial`'s does; `s`'s carrier always fails. Dials and
-    /// carrier runs by name.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, reason = "a test fixture returning the service, its guard and the probes the test asserts on")]
     fn inbound_and_ssh(
         base: &Path,
         control_plane: Option<ControlPlane>,
@@ -1525,17 +1267,11 @@ mod tests {
         (machines, guard, up, dials, runs)
     }
 
-    /// Every link is held with no watcher: an inbound one retries an absent
-    /// socket (logging that once) and connects when it comes, with no
-    /// carrier of its own; an ssh one runs its carrier, never dialing its
-    /// socket while that's down.
     #[test]
     fn every_link_is_held() {
         let base = short_scratch("held");
         let (machines, _w, up, dials, runs) = inbound_and_ssh(&base, None, |l| CONTROL_PLANE_LOGGED.lock().unwrap().push(l.into()));
         let h = machines.handle();
-        // Each retry goes `Connecting` before its dial: the state is only
-        // read once that dial's failure has landed.
         wait_for("the inbound link retrying", Duration::from_secs(5), || {
             ran(&dials, "w") >= 3 && h.remotes().get("w").unwrap().state == LinkState::Unreachable
         });
@@ -1555,9 +1291,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A control plane restores `remotes.json` (unreachable until the link connects,
-    /// machines no longer registered dropped; roots and rows kept until
-    /// the machine's link lists) and saves it back at the stop.
     #[test]
     fn a_control_plane_restores_and_saves_remotes() {
         let base = short_scratch("cp-save");
@@ -1575,7 +1308,6 @@ mod tests {
         let (machines, _w, up, _, runs) = inbound_and_ssh(&base, Some(control_plane), |_| {});
         let h = machines.handle();
         assert!(h.remotes().get("gone").is_none(), "not registered: dropped");
-        // Nothing listed yet: the restored roots and rows stay.
         let s = h.remotes().get("s").unwrap();
         assert!(s.restored && s.rows.contains_key(Path::new("/r")));
         assert_eq!(h.entries().iter().map(|e| e.roots.clone()).collect::<Vec<_>>(), vec![vec![PathBuf::from("/r")], vec![PathBuf::from("/r")]]);
@@ -1585,7 +1317,6 @@ mod tests {
         assert_eq!(s.state, LinkState::Unreachable, "restored: unreachable");
         assert!(s.error.as_deref().unwrap().ends_with("(rows from Oct 27 12:00 UTC)"), "{:?}", s.error);
 
-        // `w` lists no roots once its link is up: its restored `/r` goes.
         up.store(true, Ordering::SeqCst);
         wait_for("w listed", Duration::from_secs(5), || h.remotes().get("w").unwrap().roots.is_empty());
         let w = h.remotes().get("w").unwrap();
@@ -1599,8 +1330,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Not the control plane at the start: nothing restored, nothing saved; the flag
-    /// flipping on (member.set) saves from the next change.
     #[test]
     fn only_while_the_control_plane_are_remotes_saved() {
         let base = short_scratch("cp-flip");
@@ -1629,8 +1358,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// The control plane at the start, then not (the role moved): restored, then
-    /// nothing saved from the flip on, the stop included.
     #[test]
     fn a_control_plane_no_longer_the_control_plane_stops_saving_remotes() {
         let base = short_scratch("cp-unflip");
@@ -1647,7 +1374,6 @@ mod tests {
         let h = machines.handle();
         assert!(h.remotes().get("s").unwrap().restored, "the control plane: restored");
         flag.store(false, Ordering::SeqCst);
-        // A save already past its check lands now; none after it.
         std::thread::sleep(Duration::from_millis(100));
         let before = std::fs::read(&path).unwrap();
         up.store(true, Ordering::SeqCst);
@@ -1659,8 +1385,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// An inbound neighbor's roots are its link's listing, as any
-    /// machine's: listed and watched over that one link, no redial.
     #[test]
     fn an_inbound_neighbors_roots_are_its_links_listing() {
         let base = short_scratch("roots");
@@ -1689,13 +1413,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A fake machine daemon whose `roots.list` answers `listed` as it is
-    /// then (a `!/x` entry: root `/x` with an `error`, as a recorded root
-    /// whose directory is gone lists, its watch refused `not-found`) and
-    /// whose `sandboxes.list {root}` answers one `s` there; every other
-    /// call `ok`, a watch followed by its root's (empty) snapshot, a
-    /// `test.rootsChanged` by a `roots.changed`, each call's `method
-    /// dir|root` kept in `calls`.
     fn listing_peer(calls: &Arc<Mutex<Vec<String>>>, listed: &Arc<Mutex<Vec<String>>>) -> Duplex {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let (calls, listed) = (Arc::clone(calls), Arc::clone(listed));
@@ -1746,11 +1463,6 @@ mod tests {
         Duplex::socket(ours)
     }
 
-    /// A machine's roots are what its link lists: a root it lists later (a
-    /// signed config copy it installed since) is, once its link lists
-    /// again (`relist`, as a `fleet.sync` does), among its entry's roots:
-    /// watched, and asked by a federated `sandboxes.list`, in the
-    /// listing's order.
     #[test]
     fn a_root_listed_later_is_watched_and_listed() {
         let base = short_scratch("live-roots");
@@ -1788,8 +1500,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Machine `b` listing `listed` (`/a` among them): its link up, `/a`
-    /// watched.
     fn listing_machine(tag: &str, listed: Vec<String>) -> (PathBuf, Machines, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
         let base = short_scratch(tag);
         let registry = base.join("machines.toml");
@@ -1807,8 +1517,6 @@ mod tests {
         (base, machines, calls, listed)
     }
 
-    /// The machine's `roots.changed` (its last instance of a root removed
-    /// there) has the link list again: the root, and its rows, go.
     #[test]
     fn roots_changed_relists() {
         let (base, machines, calls, listed) = listing_machine("roots-changed", vec!["/a".into(), "/b".into()]);
@@ -1823,15 +1531,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A listed root with an `error` (recorded there, its directory gone)
-    /// is no live root: not watched, so no refusal on the machine's row.
     #[test]
     fn a_listed_root_with_an_error_is_not_watched() {
         let (base, machines, calls, _) = listing_machine("dead-root", vec!["/a".into(), "!/gone".into()]);
         let h = machines.handle();
-        // Queued behind the watch that's under way: once it's answered,
-        // that watch is done and the row's error set.
-        assert!(h.forward("b", "ping", json!({})).unwrap().error.is_none());
+        let queued_behind_the_watches = h.forward("b", "ping", json!({})).unwrap();
+        assert!(queued_behind_the_watches.error.is_none());
         assert!(!calls.lock().unwrap().iter().any(|c| c == "instances.watch /gone"), "{:?}", calls.lock().unwrap());
         let b = h.remotes().get("b").unwrap();
         assert_eq!((b.state, b.error), (LinkState::Connected, None));
@@ -1840,8 +1545,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A reload (the registry rewritten, the machine unchanged) keeps the
-    /// link and what it listed: roots, rows, no relisting.
     #[test]
     fn a_reload_keeps_the_listed_roots() {
         let (base, machines, calls, _) = listing_machine("reload-keeps", vec!["/a".into()]);
@@ -1858,8 +1561,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// `cycle` ends a live carrier and redials it at once, not after the
-    /// backoff; a carrier down in its backoff is redialed at once too.
     #[test]
     fn a_cycle_redials_the_carrier_at_once() {
         let base = short_scratch("cycle");
@@ -1867,7 +1568,6 @@ mod tests {
         crate::serve::machines::update(&registry, |e| e.push(Entry::ssh("c", "me@c"))).unwrap();
         let runs = Arc::new(AtomicUsize::new(0));
         let fail = Arc::new(AtomicBool::new(false));
-        // Up until its stream is shut (by `cycle` or the stop), or failing.
         let hold: Hold = {
             let (runs, fail) = (Arc::clone(&runs), Arc::clone(&fail));
             Arc::new(move |_: &Entry, held: &Held| {
@@ -1891,7 +1591,6 @@ mod tests {
         wait_for("up", Duration::from_secs(5), || runs.load(Ordering::SeqCst) == 1 && lock(&h.inner.lock_links()["c"].ctl.carrier).up);
         h.cycle();
         wait_for("redialed at once", Duration::from_secs(5), || runs.load(Ordering::SeqCst) == 2);
-        // Down, in a 60 s backoff: a cycle redials it now.
         fail.store(true, Ordering::SeqCst);
         h.cycle();
         wait_for("failed", Duration::from_secs(5), || runs.load(Ordering::SeqCst) == 3);
@@ -1900,7 +1599,6 @@ mod tests {
         fail.store(false, Ordering::SeqCst);
         h.cycle();
         wait_for("redialed out of the backoff", Duration::from_secs(5), || runs.load(Ordering::SeqCst) == 4);
-        // One machine's alone; a name with no ssh link does nothing.
         wait_for("up again", Duration::from_secs(5), || lock(&h.inner.lock_links()["c"].ctl.carrier).up);
         assert!(h.cycle_one("c"));
         wait_for("redialed by name", Duration::from_secs(5), || runs.load(Ordering::SeqCst) == 5);

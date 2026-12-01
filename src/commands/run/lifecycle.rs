@@ -1,5 +1,6 @@
 //! Lifecycle hooks: `initializeCommand` on the host, the rest via `exec` in the
-//! container.
+//! container, with the flags `commands::exec::exec_argv_with` passes so they
+//! carry the same agent env as the CLI and TUI.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,7 +10,6 @@ use anyhow::{bail, Context, Result};
 use crate::config::LifecycleCommand;
 use crate::runtime::backend;
 
-/// Run a lifecycle command's argv lists on the host (initializeCommand).
 pub(super) fn run_host_commands(dir: &Path, cmd: &LifecycleCommand) -> Result<()> {
     for argv in cmd.commands() {
         let Some((program, rest)) = argv.split_first() else { continue };
@@ -25,10 +25,6 @@ pub(super) fn run_host_commands(dir: &Path, cmd: &LifecycleCommand) -> Result<()
     Ok(())
 }
 
-/// Run a lifecycle command inside the container via `exec`. `env` is the
-/// instance's `Instance::exec_env` (the plan's `HOME`, remoteEnv, then the
-/// saved `--env`) and `remote_user` its `Instance::remote_user` (the plan's
-/// exec user), the same as `devsandbox exec` passes.
 pub(crate) fn exec_lifecycle(
     container: &str,
     workspace: &str,
@@ -48,11 +44,6 @@ pub(crate) fn exec_lifecycle(
     Ok(())
 }
 
-/// Pure argv builder for one lifecycle exec, mirroring
-/// `commands::exec::exec_argv_with`'s flag order (`-w`, `-u`, env,
-/// `SSH_AUTH_SOCK`, container, command) so lifecycle execs carry the same agent
-/// env the CLI/TUI do. `ssh_auth_sock` is the shared rule's result
-/// (`commands::exec::ssh_auth_sock_env`).
 fn lifecycle_argv(
     container: &str,
     workspace: &str,
@@ -84,7 +75,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lifecycle_argv_flag_order_and_env() {
+    fn lifecycle_argv_puts_sorted_env_then_ssh_sock_before_the_container() {
         let mut env = BTreeMap::new();
         env.insert("FOO".to_string(), "bar".to_string());
         env.insert("BAZ".to_string(), "qux".to_string());
@@ -104,12 +95,10 @@ mod tests {
                 "/workspaces/repository-1",
                 "-u",
                 "vscode",
-                // BTreeMap iterates sorted: BAZ before FOO,
                 "-e",
                 "BAZ=qux",
                 "-e",
                 "FOO=bar",
-                // then SSH_AUTH_SOCK, before the container name.
                 "-e",
                 "SSH_AUTH_SOCK=/run/devsandbox/ssh-agent.sock",
                 "devsandbox-repo-abc1",

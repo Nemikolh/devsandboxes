@@ -28,7 +28,6 @@ pub struct ConfigFindings {
     pub findings: Vec<IdentityFinding>,
 }
 
-/// One [`Finding`] on the wire.
 #[derive(Debug, Serialize)]
 pub struct IdentityFinding {
     pub id: String,
@@ -69,9 +68,6 @@ fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
-/// Root `root`'s config file, its text and the parsed config. Errors as
-/// `serve::api`'s `config_at`: `invalid` (relative root, several files, a
-/// config that doesn't parse), `not-found` (no directory, no config file).
 fn read(root: &Path) -> Result<(PathBuf, bool, String, Config), ApiError> {
     if !root.is_absolute() {
         return Err(ApiError::invalid(format!("`root` must be absolute, got `{}`", root.display())));
@@ -90,14 +86,10 @@ fn read(root: &Path) -> Result<(PathBuf, bool, String, Config), ApiError> {
     Ok((file, yaml, text, config))
 }
 
-/// The key `root`'s acks live under: its project id, as `autostart_boot`'s.
 fn project(root: &Path) -> Result<String, ApiError> {
     crate::commands::services::project_id(root).map_err(ApiError::internal)
 }
 
-/// `config.findings {root, sandbox?}`: every finding of `root`'s config, or
-/// only those applying to `sandbox` (`not-found` when it has no such
-/// sandbox), each with whether it's acked.
 pub fn findings(root: &Path, state: &Path, sandbox: Option<&str>) -> Result<ConfigFindings, ApiError> {
     let (file, yaml, text, config) = read(root)?;
     if let Some(name) = sandbox
@@ -128,15 +120,6 @@ fn wire(f: Finding, acks: Option<&BTreeSet<String>>) -> IdentityFinding {
     }
 }
 
-/// `config.migrate {root, ids?, keep?, fileHash}`: [`migrate_file`] on
-/// `root`'s config file, then the instances it drifted. Errors: `conflict`
-/// (the file changed since `file_hash`), `unsupported` (YAML; the message
-/// lists the edits), `invalid` (unknown ids, a kept non-root-user, a rewrite
-/// that didn't come out right), `internal` (the write; names a `.bak` left),
-/// `denied` (a signed config's copy, or inside one: `fleet::mesh::copy_of`
-/// under `state`'s dir, the data dir. An edit there would refuse every
-/// build until the authority signs again, so for every caller, the
-/// daemon's API and the CLI's no-daemon fallback alike).
 pub fn migrate(
     root: &Path,
     state: &Path,
@@ -169,16 +152,8 @@ pub fn migrate(
     Ok(ConfigMigrated { edits: migrated.edits, drifted })
 }
 
-/// The instances of project `project` whose sandbox's config hash
-/// (`Config::resolved_table`, what the `config_hash` label records) differs
-/// between `before` and `after`: their containers now drift
-/// (`commands::drift_decision`), without asking the runtime. A container
-/// that already drifted still does; one with no label (pre-upgrade) is
-/// counted though `drift_decision` would let it be. A sandbox that doesn't
-/// merge on both sides isn't counted.
 pub fn drifted(state: &State, project: &str, before: &Config, after: &Config) -> Vec<String> {
     let hash = |config: &Config, name: &str| config.resolved_table(name).ok().map(|(_, h)| h);
-    // A BTreeMap: names already sorted.
     state
         .instances
         .iter()
@@ -188,9 +163,6 @@ pub fn drifted(state: &State, project: &str, before: &Config, after: &Config) ->
         .collect()
 }
 
-/// `config.ack {root, ids}`: add `ids` (each a current finding of `root`,
-/// else `invalid`) to the root's acks, dropping every acked id no longer
-/// among its findings; no ids left removes the root's entry.
 pub fn ack(root: &Path, state: &Path, ids: &[String]) -> Result<ConfigAcked, ApiError> {
     let (_, _, _, config) = read(root)?;
     let current: BTreeSet<String> = identity_findings(&config).into_iter().map(|f| f.id).collect();
@@ -239,7 +211,7 @@ mod tests {
         let after = Config::parse(&CONFIG.replace("target=/root/.a", "target=/opt/a")).unwrap();
         let mut state = State::default();
         for (name, sandbox, project) in
-            [("web", "web", "p1"), ("web-2", "web", "p1"), ("api", "api", "p1"), ("other", "web", "p2"), ("gone", "nope", "p1")]
+            [("web-2", "web", "p1"), ("web", "web", "p1"), ("api", "api", "p1"), ("other", "web", "p2"), ("gone", "nope", "p1")]
         {
             state.instances.insert(name.into(), instance(sandbox, project));
         }
@@ -258,7 +230,6 @@ mod tests {
         want.sort();
         assert_eq!(got.acked, want);
         let project = crate::commands::services::project_id(&root).unwrap();
-        // A stale id from an earlier config is dropped on the next write.
         State::update_at(&state, |s| {
             s.identity_acks.get_mut(&project).unwrap().insert("stale".into());
             Ok(())
@@ -267,7 +238,6 @@ mod tests {
         let got = ack(&root, &state, &[]).unwrap();
         assert_eq!(got.acked, want);
         assert_eq!(code(ack(&root, &state, &["nope".into()])), "invalid");
-        // Every finding fixed: the root's entry goes.
         std::fs::write(root.join("devsandboxes.toml"), "[sandbox.ok]\nimage = \"img\"\n").unwrap();
         assert_eq!(ack(&root, &state, &[]).unwrap().acked, Vec::<String>::new());
         assert!(State::load_at(&state).unwrap().identity_acks.is_empty());
@@ -290,8 +260,19 @@ mod tests {
             assert!(err.message.ends_with("copy of config root `cfg`, signed by the fleet's authority: edit the config on the authority"), "{}", err.message);
         }
         assert_eq!(std::fs::read_to_string(copy.join("devsandboxes.toml")).unwrap(), CONFIG, "nothing written");
-        // Any other root is still rewritten.
         assert_eq!(migrate(&root, &state, None, &[], &hash).unwrap().edits, 2);
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn findings_and_migrate_refuse_bad_roots_missing_sandboxes_and_stale_hashes() {
+        let (root, state) = scratch("errors");
+        assert_eq!(code(findings(Path::new("relative"), &state, None)), "invalid");
+        assert_eq!(code(findings(&root.join("missing"), &state, None)), "not-found");
+        assert_eq!(code(findings(&root, &state, None)), "not-found");
+        std::fs::write(root.join("devsandboxes.toml"), CONFIG).unwrap();
+        assert_eq!(code(findings(&root, &state, Some("nope"))), "not-found");
+        assert_eq!(code(migrate(&root, &state, None, &[], "stale-hash")), "conflict");
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 

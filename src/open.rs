@@ -22,41 +22,24 @@ use serde::Deserialize;
 
 use crate::state::{Instance, State};
 
-/// An `open` record queued longer ago than this is dropped at delivery: the
-/// outbox keeps records while no host is attached, and an OAuth URL opening
-/// an hour later is worse than none. Measured from the record's `at`.
 pub const OPEN_TTL: Duration = Duration::from_secs(30);
 
-/// URLs one instance may open back to back before [`OPEN_RATE_REFILL`]
-/// applies, so a looping script can't flood the desktop with tabs.
 pub const OPEN_RATE_BURST: u32 = 5;
 
-/// One more open per instance is allowed every this long.
 pub const OPEN_RATE_REFILL: Duration = Duration::from_secs(10);
 
-/// How long after its attach to an instance on another host ended a member
-/// still takes that instance's opens (`serve::attaches`): a user who just
-/// closed the terminal may still be finishing the login it started.
 pub const OPEN_ATTACH_WINDOW: Duration = Duration::from_secs(10 * 60);
 
-/// What happens to one `open` record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Open,
-    /// A control character or whitespace somewhere in the URL: a real one
-    /// percent-encodes them, and a raw one could forge a log or status line.
     BadChars,
-    /// Not `http`/`https`; the scheme as given (empty when there is none).
     BadScheme(String),
-    /// Queued `age` seconds ago, past [`OPEN_TTL`].
     Expired { age: u64 },
-    /// The instance's rate limit is spent.
     Limited,
 }
 
 impl Verdict {
-    /// Why a record isn't opened (the [`Outcome::Refused`] text); `None`
-    /// for [`Verdict::Open`].
     pub fn refusal(&self) -> Option<String> {
         Some(match self {
             Verdict::Open => return None,
@@ -68,9 +51,6 @@ impl Verdict {
         })
     }
 
-    /// The `serve.log` line for a refusal or drop, naming `instance` and
-    /// `url` ([`printable`]: both may come from a container or a peer);
-    /// `None` for [`Verdict::Open`].
     pub fn log_line(&self, instance: &str, url: &str) -> Option<String> {
         let why = self.refusal()?;
         let verb = if matches!(self, Verdict::Expired { .. }) { "dropped" } else { "refused" };
@@ -78,20 +58,14 @@ impl Verdict {
     }
 }
 
-/// Whether `c` may not appear raw in an opened URL ([`Verdict::BadChars`]).
 fn bad_char(c: char) -> bool {
     c.is_control() || c.is_whitespace()
 }
 
-/// Whether `url` holds a control character or whitespace
-/// ([`Verdict::BadChars`]).
 pub fn has_bad_chars(url: &str) -> bool {
     url.chars().any(bad_char)
 }
 
-/// `s` safe for one log or status line: control characters and whitespace
-/// other than a space escaped (`\n`, `\u{1b}`), the rest as is. For text a
-/// container or a fleet peer chose (a refused URL, a member's error).
 pub fn printable(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -104,27 +78,13 @@ pub fn printable(s: &str) -> String {
     out
 }
 
-/// What became of one open, for the user (`opens.done`,
-/// docs/reference/api.md): each open ends in exactly one, reported by the
-/// host that knows: the instance's host for a refusal at intake or a failed
-/// delivery, the opening host for the rest ([`open_here`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// The opener was started. `unforwarded`: callback ports the URL named
-    /// that couldn't be forwarded (taken, say); the URL opened anyway (its
-    /// page isn't on them), so this is still one `opened` line, naming them.
     Opened { unforwarded: Vec<Loopback> },
-    /// The policy said no ([`Verdict::refusal`]).
     Refused(String),
-    /// Nothing could open it: no display, no opener, a failed spawn, a
-    /// delivery the member didn't take.
     Failed(String),
 }
 
-/// One open's [`Outcome`], with what it was about: `instance` as the line
-/// names it (`machine/name` for an instance on another member), `url` the one
-/// opened (rewritten to a forward's port) or, when nothing opened, the one
-/// given, `profile` the name it carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenDone {
     pub instance: String,
@@ -133,15 +93,10 @@ pub struct OpenDone {
     pub outcome: Outcome,
 }
 
-/// The longest URL a [`OpenDone::line`] shows whole: a status line is one
-/// row, and an OAuth URL easily runs to a kilobyte.
 const LINE_URL: usize = 120;
 
-/// The longest reason a [`OpenDone::line`] shows whole (a member's refusal
-/// may quote the URL).
 const LINE_WHY: usize = 160;
 
-/// `s` cut to `max` chars, ending in `…` when cut.
 fn shorten(s: &str, max: usize) -> String {
     match s.char_indices().nth(max.saturating_sub(1)) {
         Some((at, _)) if s.chars().count() > max => format!("{}…", &s[..at]),
@@ -150,7 +105,6 @@ fn shorten(s: &str, max: usize) -> String {
 }
 
 impl OpenDone {
-    /// The wire's `outcome`: `opened`, `refused` or `failed`.
     pub fn kind(&self) -> &'static str {
         match self.outcome {
             Outcome::Opened { .. } => "opened",
@@ -159,8 +113,6 @@ impl OpenDone {
         }
     }
 
-    /// The wire's `why`: the refusal or failure, or for an open the ports
-    /// it couldn't forward (`None` when there are none).
     pub fn why(&self) -> Option<String> {
         match &self.outcome {
             Outcome::Opened { unforwarded } if unforwarded.is_empty() => None,
@@ -175,11 +127,6 @@ impl OpenDone {
         }
     }
 
-    /// The status line: `web: opened https://… (work)`, with `; cannot
-    /// forward callback port 8085` when a port didn't forward; `web: open
-    /// refused: <why>`; `web: open failed: <why>`. The URL and the reason are
-    /// [`shorten`]ed, and everything is [`printable`]: a refused URL or a
-    /// member's reason may carry anything.
     pub fn line(&self) -> String {
         let why = self.why().map(|w| printable(&shorten(&w, LINE_WHY)));
         let instance = printable(&self.instance);
@@ -195,17 +142,8 @@ impl OpenDone {
     }
 }
 
-/// Gets every [`OpenDone`] this host reports. The daemon's pushes
-/// `opens.done` (`serve::opens`); a seam, so this module stays free of
-/// `serve` (unix-only) and tests record them.
 pub type OnDone = Arc<dyn Fn(OpenDone) + Send + Sync>;
 
-/// Decide whether `url`, queued at `at` (unix seconds), opens at `now` (unix
-/// seconds). Checked in order: its characters (no control character or
-/// whitespace, [`Verdict::BadChars`]), the scheme (`http`/`https`, any case,
-/// followed by `://`), then [`OPEN_TTL`], then `limit`, which is only asked
-/// (and only spends a token) once the others pass. A record from the future
-/// (clock skew between container and host) counts as fresh.
 pub fn decide(url: &str, at: u64, now: u64, limit: impl FnOnce() -> bool) -> Verdict {
     if has_bad_chars(url) {
         return Verdict::BadChars;
@@ -228,9 +166,6 @@ pub fn decide(url: &str, at: u64, now: u64, limit: impl FnOnce() -> bool) -> Ver
     Verdict::Open
 }
 
-/// The system opener's argv for `url` on `os` (`std::env::consts::OS`
-/// values), `None` where there is no known one. `url` is the last entry;
-/// [`decide`] already held it to `http(s)://`, so it can't read as an option.
 pub fn opener_argv(os: &str, url: &str) -> Option<Vec<String>> {
     match os {
         "linux" => Some(vec!["xdg-open".into(), url.into()]),
@@ -239,30 +174,18 @@ pub fn opener_argv(os: &str, url: &str) -> Option<Vec<String>> {
     }
 }
 
-/// What one profile does on this host: a `[<profile>]` table of
-/// `profiles.toml` (docs/architecture/instances/profiles.md, *On the opening
-/// host*).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostProfile {
-    /// The command that opens a URL in this profile (a browser and its
-    /// profile flag); the URL is appended as the last argument.
     pub open: Vec<String>,
 }
 
-/// `profiles.toml`, by profile name. Commands only ever come from this
-/// host's own file: only a profile's *name* comes from `state.toml` (and,
-/// later, over a fleet link), so no config or machine can make this host run
-/// a command.
 pub type HostProfiles = BTreeMap<String, HostProfile>;
 
-/// `profiles.toml`, next to `state.toml`.
 pub fn profiles_path() -> Result<PathBuf> {
     Ok(State::path()?.with_file_name("profiles.toml"))
 }
 
-/// Parse `profiles.toml`'s contents: `[<profile>]` tables with a non-empty
-/// `open` array of strings, nothing else. An empty file is no profiles.
 pub fn parse_profiles(contents: &str) -> Result<HostProfiles> {
     let profiles: HostProfiles = toml::from_str(contents)?;
     if let Some(name) = profiles.iter().find(|(_, p)| p.open.is_empty()).map(|(n, _)| n) {
@@ -271,7 +194,6 @@ pub fn parse_profiles(contents: &str) -> Result<HostProfiles> {
     Ok(profiles)
 }
 
-/// The profiles in `path`; a missing file is none.
 pub fn load_profiles(path: &Path) -> Result<HostProfiles> {
     match std::fs::read_to_string(path) {
         Ok(contents) => parse_profiles(&contents).with_context(|| format!("invalid {}", path.display())),
@@ -280,9 +202,6 @@ pub fn load_profiles(path: &Path) -> Result<HostProfiles> {
     }
 }
 
-/// The argv that opens `url` in `profile` on `os`: the profile's `open`
-/// command from `profiles` with `url` appended when it maps one, else the
-/// system opener ([`opener_argv`]); also for no profile.
 pub fn open_argv(os: &str, profile: Option<&str>, profiles: &HostProfiles, url: &str) -> Option<Vec<String>> {
     match profile.and_then(|p| profiles.get(p)) {
         Some(p) => Some(p.open.iter().cloned().chain([url.to_string()]).collect()),
@@ -290,14 +209,6 @@ pub fn open_argv(os: &str, profile: Option<&str>, profiles: &HostProfiles, url: 
     }
 }
 
-/// The profile an open of `url` for `instance` (its `state.toml` entry
-/// `inst`, found by id; `None` when it's gone) carries to the opening host,
-/// decided on the instance's host: the instance's profile, unless
-/// `snapshot::profile_disallowed` says its sandbox no longer allows that one
-/// (`allowed` is asked only then, it loads the config), in which case none
-/// and a `serve.log` warning (config drift is flagged, never followed). No
-/// instance or no profile: none. Only this name ever leaves the host
-/// (`open.deliver`); the opening host maps it ([`open_argv`]).
 pub fn profile_to_send(
     instance: &str,
     url: &str,
@@ -315,10 +226,6 @@ pub fn profile_to_send(
     (Some(profile.to_string()), None)
 }
 
-/// Where an open's loopback forwards go: an instance on this host
-/// (`machine` `None`: `dir` its `config_dir`, `instance` its state key) or
-/// on fleet member `machine` (an open delivered from there, `open.deliver`:
-/// `dir` and `instance` as it named them).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardTarget {
     pub machine: Option<String>,
@@ -327,8 +234,6 @@ pub struct ForwardTarget {
 }
 
 impl ForwardTarget {
-    /// The target of a local instance (its state key and entry), or why it
-    /// has none.
     pub fn local(inst: Option<(&str, &Instance)>) -> Result<ForwardTarget, String> {
         let (key, i) = inst.ok_or_else(|| "not in state.toml".to_string())?;
         let dir = i.config_dir.clone().ok_or_else(|| "no config root in state.toml".to_string())?;
@@ -336,9 +241,6 @@ impl ForwardTarget {
     }
 }
 
-/// One URL for the opening host to open ([`open_here`]): `instance` its
-/// display name (for log lines), `profile` the name [`profile_to_send`]
-/// chose, `target` where its loopback forwards go (or why there is none).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenJob {
     pub instance: String,
@@ -347,9 +249,6 @@ pub struct OpenJob {
     pub target: Result<ForwardTarget, String>,
 }
 
-/// The job for an open of `url` from local `instance`, whose `state.toml`
-/// entry (key and record) is `found`: [`profile_to_send`] (its warning
-/// second) and the [`ForwardTarget::local`].
 pub fn local_job(
     instance: &str,
     url: &str,
@@ -361,32 +260,19 @@ pub fn local_job(
     (job, warning)
 }
 
-/// A loopback port a URL needs reachable on this host: a container's
-/// `localhost` is its own, so the opener forwards it first
-/// (docs/architecture/helper/bridges.md, *Loopback forwards*).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Loopback {
     pub port: u16,
-    /// An OAuth callback (`redirect_uri` and the like): the provider
-    /// redirects to exactly this port, so it can't be moved.
     pub callback: bool,
 }
 
-/// The query keys whose value may be a loopback callback URL.
 const CALLBACK_KEYS: [&str; 3] = ["redirect_uri", "redirect_url", "callback"];
 
-/// A `scheme://[userinfo@]host[:port]...` URL cut into byte ranges, as a
-/// browser cuts an http(s) one: the authority ends at `/`, `\`, `?` or `#`
-/// (WHATWG reads `\` as `/` in an http(s) URL, so `http://a.com\@localhost/`
-/// is `a.com`'s).
 struct Parts<'a> {
     scheme: &'a str,
-    /// Where the host starts (after any userinfo).
     host_at: usize,
     host: &'a str,
-    /// The text after `:`, when there is one (may be empty or garbage).
     port: Option<&'a str>,
-    /// Where the authority ends (the path, query or fragment, if any).
     rest_at: usize,
 }
 
@@ -411,18 +297,10 @@ fn parts(url: &str) -> Option<Parts<'_>> {
     Some(Parts { scheme, host_at, host, port, rest_at: start + authority.len() })
 }
 
-/// A host's dotted-quad IPv4 address, a trailing dot allowed (`127.0.0.1.`).
-/// Only the four-decimal form: shorthand and hex/octal forms aren't parsed
-/// (`127.1`, `0x7f.0.0.1`), so they never count as loopback.
 fn ipv4(host: &str) -> Option<Ipv4Addr> {
     host.strip_suffix('.').unwrap_or(host).parse().ok()
 }
 
-/// Whether `host` (as [`parts`] cuts it) is the container's own loopback:
-/// `localhost` (any case), any dotted quad in `127.0.0.0/8`, `0.0.0.0`
-/// (each with or without a trailing dot), or a bracketed IPv6 loopback
-/// (`[::1]`, also spelled out). Zone ids and percent-encoded hosts aren't
-/// parsed: not loopback.
 fn is_loopback(host: &str) -> bool {
     if host.strip_suffix('.').unwrap_or(host).eq_ignore_ascii_case("localhost") {
         return true;
@@ -434,11 +312,6 @@ fn is_loopback(host: &str) -> bool {
     v6.and_then(|h| h.parse::<Ipv6Addr>().ok()).is_some_and(|ip| ip.is_loopback())
 }
 
-/// The host a loopback host is opened as here, when it isn't kept: the
-/// forward listens on 127.0.0.1, so another `127.0.0.0/8` address or IPv6's
-/// loopback would miss it, and reach whatever the host itself runs there
-/// (127.0.0.1); Chrome refuses to navigate to 0.0.0.0, and a server
-/// listening on it takes localhost too (`localhost`).
 fn host_here(host: &str) -> Option<&'static str> {
     let v6 = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
     if v6.and_then(|h| h.parse::<Ipv6Addr>().ok()).is_some_and(|ip| ip.is_loopback()) {
@@ -454,9 +327,6 @@ fn host_here(host: &str) -> Option<&'static str> {
     }
 }
 
-/// The port of an http(s) URL on a loopback host: given (ASCII digits
-/// only), else the scheme's default. `None`: not http(s), not loopback, or
-/// a port that isn't 1-65535.
 fn loopback_port(url: &str) -> Option<u16> {
     let p = parts(url)?;
     if !is_loopback(p.host) {
@@ -474,7 +344,6 @@ fn loopback_port(url: &str) -> Option<u16> {
     }
 }
 
-/// `%XX` decoded (a malformed escape stays as it is).
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -495,13 +364,6 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The loopback ports `url` needs forwarded: its own port when its host is
-/// loopback ([`is_loopback`]), and the port
-/// of each loopback http(s) URL in its query under [`CALLBACK_KEYS`]
-/// (percent-decoded). Only a key's first value counts, so repeating a key
-/// can't make the host bind many ports; nested URLs aren't followed. One
-/// entry per port, the direct one first; a port that is both is a callback
-/// (it needs that exact port).
 pub fn loopback_ports(url: &str) -> Vec<Loopback> {
     let mut out: Vec<Loopback> = loopback_port(url).map(|port| Loopback { port, callback: false }).into_iter().collect();
     let query = parts(url).map_or("", |p| {
@@ -525,10 +387,6 @@ pub fn loopback_ports(url: &str) -> Vec<Loopback> {
     out
 }
 
-/// `url` with its loopback host and port made right for this host: the port
-/// set to `port` (added, or replaced; userinfo, path, query and fragment
-/// kept), and the host [`host_here`] says, also with `port` `None`. A URL
-/// that doesn't parse is returned as is.
 pub fn rewrite_direct(url: &str, port: Option<u16>) -> String {
     let Some(p) = parts(url) else { return url.to_string() };
     let host = host_here(p.host).unwrap_or(p.host);
@@ -540,28 +398,8 @@ pub fn rewrite_direct(url: &str, port: Option<u16>) -> String {
     format!("{}{host}{port}{}", &url[..p.host_at], &url[p.rest_at..])
 }
 
-/// Forward one [`Loopback`] port of the instance at a [`ForwardTarget`] →
-/// the bound host port. `Err(Some(why))` for the opener's log line,
-/// `Err(None)` when the forwarder already logged why (an OAuth callback
-/// port it couldn't bind). The daemon's is the forwards registry's open
-/// forwards (`serve::opens`); a seam, so this module stays free of `serve`
-/// (unix-only) and tests fake it.
 pub type Forwarder = Arc<dyn Fn(&ForwardTarget, Loopback) -> Result<u16, Option<String>> + Send + Sync>;
 
-/// The forwarding step before an open: each of `url`'s [`loopback_ports`]
-/// forwarded to `target` through `forward`, and the URL to open: rewritten
-/// to the direct port's bound host port when that differs, and to the host
-/// [`host_here`] says ([`rewrite_direct`]).
-///
-/// The URL's own loopback port (the direct one, first) must forward: when it
-/// can't (no target, a forward refused, a port that is also the callback
-/// and couldn't be bound), the URL isn't opened (`Err`, `cannot forward port
-/// N: <why>`) and nothing else is forwarded, since the browser would reach
-/// whatever this host runs on that port, the URL (maybe a token) with it. A
-/// callback port that fails is only a log line naming `instance` and `url`
-/// (unless the forwarder logged it, `Err(None)`): the page itself is
-/// remote, so the URL still opens. Third: every callback port that didn't
-/// forward, for the [`Outcome::Opened`] line.
 pub fn forward_loopbacks(
     instance: &str,
     url: &str,
@@ -613,22 +451,12 @@ pub fn forward_loopbacks(
     (Ok(opened), lines, unforwarded)
 }
 
-/// The session variables a browser on this host needs: the display
-/// (X11 or Wayland) and X11's auth cookie (GNOME's Xwayland puts it under
-/// `$XDG_RUNTIME_DIR`, so `~/.Xauthority` isn't it).
 const DISPLAY_ENV: [&str; 3] = ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"];
 
-/// Whether this host can show a browser: on Linux, `DISPLAY` or
-/// `WAYLAND_DISPLAY` set (non-empty), read through `env`. Other OSes always
-/// say yes (macOS's `open` needs no env).
 pub fn has_display(os: &str, env: impl Fn(&str) -> Option<OsString>) -> bool {
     os != "linux" || DISPLAY_ENV[..2].iter().any(|k| env(k).is_some_and(|v| !v.is_empty()))
 }
 
-/// [`DISPLAY_ENV`] out of `systemctl --user show-environment`'s output
-/// (`KEY=value` lines). A shell-quoted value (systemd prints one with special
-/// characters as `$'...'`) is skipped: display names and the auth path never
-/// need quoting.
 pub fn session_display_env(show_environment: &str) -> Vec<(String, String)> {
     show_environment
         .lines()
@@ -638,14 +466,6 @@ pub fn session_display_env(show_environment: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The display env for the opener on `os`: `Some(empty)` when the daemon's
-/// own env has a display (the child inherits it); on Linux otherwise the
-/// user manager's current env, which the desktop session imports into at
-/// login (GNOME and Plasma do; `systemctl --user import-environment` in
-/// other sessions). A `serve install`ed daemon starts with `default.target`,
-/// before the session does that, so its own env never has one; reading the
-/// manager's at open time also follows a session that came (or went) since.
-/// `None`: no display anywhere.
 fn display_env(os: &str) -> Option<Vec<(String, String)>> {
     if has_display(os, |k| std::env::var_os(k)) {
         return Some(Vec::new());
@@ -665,11 +485,6 @@ fn display_env(os: &str) -> Option<Vec<(String, String)>> {
     has_display(os, lookup).then_some(env)
 }
 
-/// The instance's host's half of an open from `instance` (`instance_id`, so
-/// a rename doesn't lose it): its `state.toml` entry, read on every open,
-/// made into an [`OpenJob`] ([`local_job`]; the drift warning logged). An
-/// unreadable `state.toml` is logged and the job goes on with no profile
-/// and no forward target.
 pub fn prepare(instance: &str, instance_id: &str, url: &str, log: fn(&str)) -> OpenJob {
     let state = State::load().unwrap_or_else(|e| {
         log(&format!("{instance}: {e:#}; opening {url} with the default opener"));
@@ -684,19 +499,6 @@ pub fn prepare(instance: &str, instance_id: &str, url: &str, log: fn(&str)) -> O
     job
 }
 
-/// The opening host's half: open `job`'s URL here with the command
-/// [`open_argv`] maps its profile to in this host's `profiles.toml` (read on
-/// every open, so an edit applies without a daemon restart; unreadable, it
-/// is logged and the system opener used) and the [`display_env`], all stdio
-/// null, after [`forward_loopbacks`] through `forward` (the URL the command
-/// gets is the rewritten one). Blocks until the child exits (it reaps it):
-/// callers run it on a thread of its own, so a bridge's handler or an API
-/// request never waits on it (nor on the forwards), like
-/// `desktop::notify_desktop`. No display, a direct loopback port that can't
-/// forward, no known opener or a failed spawn is one `log` line naming the
-/// instance and the URL, and nothing opens. Every open ends in
-/// one `done` ([`Outcome::Opened`] once the child is spawned, else
-/// [`Outcome::Failed`]), naming a delivered open's instance `machine/name`.
 pub fn open_here(job: OpenJob, forward: &Forwarder, log: fn(&str), done: &OnDone) {
     let OpenJob { instance, url, profile, target } = job;
     let who = match &target {
@@ -737,8 +539,6 @@ pub fn open_here(job: OpenJob, forward: &Forwarder, log: fn(&str), done: &OnDone
         .spawn();
     match spawned {
         Ok(mut child) => {
-            // Told before the wait: `xdg-open` may not exit until the
-            // browser does.
             finish(&url, Outcome::Opened { unforwarded });
             let _ = child.wait();
         }
@@ -818,7 +618,6 @@ mod tests {
         let mut rl = RateLimit::new(OPEN_RATE_BURST, OPEN_RATE_REFILL);
         let t0 = Instant::now();
         let mut try_open = |url: &str, at: u64, t: Instant| decide(url, at, AT, || rl.allow("web-1", None, t));
-        // Refused and expired records don't spend tokens.
         for _ in 0..10 {
             assert_eq!(try_open("ssh://x", AT, t0), Verdict::BadScheme("ssh".into()));
             assert!(matches!(try_open("https://x", AT - 60, t0), Verdict::Expired { .. }));
@@ -828,7 +627,6 @@ mod tests {
         }
         assert_eq!(try_open("https://x", AT, t0), Verdict::Limited);
         assert_eq!(try_open("https://x", AT, t0 + OPEN_RATE_REFILL), Verdict::Open, "one refilled");
-        // Another instance has its own bucket.
         assert!(rl.allow("web-2", None, t0));
     }
 
@@ -899,7 +697,6 @@ mod tests {
         assert_eq!(open_argv("linux", None, &HostProfiles::new(), url), argv(&["xdg-open", url]));
     }
 
-    /// One state entry, as `state.toml` holds it, with `profile`.
     fn instance(profile: Option<&str>) -> Instance {
         let profile = profile.map_or(String::new(), |p| format!("profile = \"{p}\"\n"));
         let state: State = toml::from_str(&format!(
@@ -978,15 +775,11 @@ mod tests {
             ("https://localhost", &[direct(443)]),
             ("http://localhost:/", &[direct(80)]),
             ("http://user:pw@localhost:9000/", &[direct(9000)]),
-            // A trailing dot, and the whole of 127.0.0.0/8.
             ("http://localhost.:3000/", &[direct(3000)]),
             ("http://127.0.0.1.:3000/", &[direct(3000)]),
             ("http://0.0.0.0.:3000/", &[direct(3000)]),
             ("http://127.0.0.2:3000/", &[direct(3000)]),
             ("http://127.255.1.9/", &[direct(80)]),
-            // A browser reads `\` as `/`: the host is evil.com.
-            ("http://evil.com\\@localhost:3000/", &[]),
-            ("http://localhost\\@evil.com:3000/", &[direct(80)]),
             ("http://localhost@example.com:3000/", &[]),
             ("https://example.com/", &[]),
             ("http://localhost.evil.com:3000/", &[]),
@@ -1000,17 +793,43 @@ mod tests {
             ("http://localhost:-1/", &[]),
             ("http://localhost: 80/", &[]),
             ("http://[::1]x/", &[]),
-            // Not parsed, so not loopback (they open unforwarded).
-            ("http://127.1:3000/", &[]),
-            ("http://0x7f.0.0.1:3000/", &[]),
-            ("http://2130706433:3000/", &[]),
-            ("http://[fe80::1%25lo]:3000/", &[]),
-            ("http://%6cocalhost:3000/", &[]),
             ("not a url", &[]),
         ];
         for (url, want) in cases {
             assert_eq!(loopback_ports(url), *want, "{url}");
         }
+    }
+
+    #[test]
+    fn a_backslash_ends_the_authority_as_a_browser_reads_it() {
+        assert_eq!(loopback_ports("http://evil.com\\@localhost:3000/"), []);
+        assert_eq!(loopback_ports("http://localhost\\@evil.com:3000/"), [direct(80)]);
+    }
+
+    #[test]
+    fn shorthand_hex_zone_and_encoded_hosts_are_not_loopback_so_they_open_unforwarded() {
+        for url in [
+            "http://127.1:3000/",
+            "http://0x7f.0.0.1:3000/",
+            "http://2130706433:3000/",
+            "http://[fe80::1%25lo]:3000/",
+            "http://%6cocalhost:3000/",
+        ] {
+            assert_eq!(loopback_ports(url), [], "{url}");
+        }
+    }
+
+    #[test]
+    fn repeating_a_callback_key_cannot_make_the_host_bind_many_ports() {
+        let query: String = (1..=50).map(|p| format!("&redirect_uri=http://localhost:{p}")).collect();
+        assert_eq!(loopback_ports(&format!("https://idp.example/a?x=1{query}")), [callback(1)]);
+    }
+
+    #[test]
+    fn loopback_hosts_are_rewritten_to_what_the_forward_listens_on() {
+        assert_eq!(rewrite_direct("http://127.0.0.2:8000/", None), "http://127.0.0.1:8000/");
+        assert_eq!(rewrite_direct("http://[::1]:8000/", None), "http://127.0.0.1:8000/");
+        assert_eq!(rewrite_direct("http://0.0.0.0:8000/", None), "http://localhost:8000/");
     }
 
     #[test]
@@ -1027,7 +846,6 @@ mod tests {
                 "https://idp.example/auth?redirect_uri=http://localhost:1&redirect_url=http://localhost:2&callback=http://localhost:3",
                 &[callback(1), callback(2), callback(3)],
             ),
-            // Only a key's first value, even when it isn't a loopback one.
             ("https://idp.example/a?redirect_uri=http://localhost:1&redirect_uri=http://localhost:2", &[callback(1)]),
             ("https://idp.example/a?redirect_uri=https://example.com&redirect_uri=http://localhost:2", &[]),
             ("https://idp.example/a?callback=ssh://localhost:22", &[]),
@@ -1036,9 +854,7 @@ mod tests {
             ("https://idp.example/a?return_to=http://localhost:1", &[]),
             ("https://idp.example/a#redirect_uri=http://localhost:1", &[]),
             ("https://idp.example/a?x=1#redirect_uri=http://localhost:1", &[]),
-            // Nested URLs aren't followed.
             ("https://idp.example/a?next=https%3A%2F%2Fb%2F%3Fredirect_uri%3Dhttp%3A%2F%2Flocalhost%3A1", &[]),
-            // Direct first; the same port both ways is a callback.
             ("http://localhost:3000/login?redirect_uri=http://localhost:4000/cb", &[direct(3000), callback(4000)]),
             ("http://localhost:3000/login?redirect_uri=http://localhost:3000/cb", &[callback(3000)]),
         ];
@@ -1075,14 +891,12 @@ mod tests {
         }
     }
 
-    /// The local target of state key `web-1` with config root `/cfg`.
     fn local() -> ForwardTarget {
         ForwardTarget::local(Some(("web-1", &Instance { config_dir: Some("/cfg".into()), ..instance(None) }))).unwrap()
     }
 
     type Call = (ForwardTarget, Loopback);
 
-    /// A fake forwarder: bind `bound(port)`, recording each call.
     fn forwarding(
         calls: &std::cell::RefCell<Vec<Call>>,
         bound: impl Fn(Loopback) -> Result<u16, Option<String>>,
@@ -1136,15 +950,12 @@ mod tests {
         assert_eq!(got, (opens(url), vec![], vec![]));
         assert_eq!(calls.into_inner(), vec![(t.clone(), callback(8085))]);
 
-        // A callback the forwarder already reported: no second log line,
-        // still unforwarded, and the URL (its page remote) still opens.
         let got = forward_loopbacks("web", url, Ok(&t), |_: &ForwardTarget, _| Err(None));
         assert_eq!(got, (opens(url), vec![], vec![callback(8085)]));
         let got = forward_loopbacks("web", url, Ok(&t), |_: &ForwardTarget, _| Err(Some("registry stopped".into())));
         assert_eq!(got.1, vec![format!("web: cannot forward callback port 8085 for {url}: registry stopped")]);
         assert_eq!((got.0, got.2), (opens(url), vec![callback(8085)]));
 
-        // No target: the same, one line for them all.
         let never = |_: &ForwardTarget, _| -> Result<u16, Option<String>> { panic!("nothing to forward to") };
         let url = "https://idp.example/a?redirect_uri=http://localhost:1&callback=http://localhost:2";
         let got = forward_loopbacks("web", url, Err("not in state.toml"), never);
@@ -1158,8 +969,6 @@ mod tests {
         );
     }
 
-    /// The URL's own port not forwarded: it isn't opened (the browser would
-    /// reach whatever this host runs there), and nothing else is forwarded.
     #[test]
     fn forward_loopbacks_never_opens_an_unforwarded_direct_port() {
         let calls = Default::default();
@@ -1169,13 +978,10 @@ mod tests {
         assert_eq!(got, (Err("cannot forward port 3000: port 3000: nope".into()), vec![], vec![]));
         assert_eq!(calls.into_inner(), vec![(t.clone(), direct(3000))], "the callback isn't bound");
 
-        // Direct and callback at once, its `Fixed` bind failed (the
-        // forwarder's status line said why).
         let url = "http://localhost:3000/login?redirect_uri=http://localhost:3000/cb";
         let got = forward_loopbacks("web", url, Ok(&t), |_: &ForwardTarget, _| Err(None));
         assert_eq!(got.0, Err("cannot forward port 3000: it is also the callback port, which couldn't be bound".into()));
 
-        // A later callback failing doesn't matter once the direct one bound.
         let url = "http://localhost:3000/?redirect_uri=http://localhost:4000/cb";
         let got = forward_loopbacks("web", url, Ok(&t), |_: &ForwardTarget, lb: Loopback| if lb.callback { Err(None) } else { Ok(3001) });
         assert_eq!(got, (opens("http://localhost:3001/?redirect_uri=http://localhost:4000/cb"), vec![], vec![callback(4000)]));
@@ -1209,7 +1015,6 @@ mod tests {
         assert_eq!((failed.kind(), failed.line().as_str()), ("failed", "web: open failed: no display on this host"));
         assert_eq!(failed.why().as_deref(), Some("no display on this host"));
 
-        // Whatever a refused URL or a member's reason holds, one line.
         let d = OpenDone { url: "https://x/\u{1b}[2J".into(), ..done(None, Outcome::Failed("nope\nweb: opened".into())) };
         assert_eq!(d.line(), "web: open failed: nope\\nweb: opened");
         let d = OpenDone { url: "https://x/\r\n".into(), ..done(None, Outcome::Opened { unforwarded: vec![] }) };
@@ -1261,7 +1066,6 @@ mod tests {
                 pair("XAUTHORITY", "/run/user/1000/.mutter-Xwaylandauth.AB12"),
             ]
         );
-        // A headless manager: nothing; quoted and empty values are skipped.
         assert!(session_display_env("HOME=/home/u\nPATH=/usr/bin\n").is_empty());
         assert!(session_display_env("DISPLAY=\nXAUTHORITY=$'/tmp/a b'\n").is_empty());
     }

@@ -15,8 +15,7 @@
 //! Strict on purpose (unknown fields refused): a field the home couldn't
 //! see in the pinned part would be one no approval covered.
 
-// The broker, `run` and `login` steps read these (credential-broker rollout 1).
-#![cfg_attr(not(test), allow(dead_code))]
+#![cfg_attr(not(unix), allow(dead_code, reason = "off unix, the broker modules that read the fences and routes (`policy`, `orgs`) aren't built"))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -29,7 +28,6 @@ use sha2::{Digest, Sha256};
 
 pub const TOKEN: &str = "{token}";
 pub const PHANTOM: &str = "{phantom}";
-/// `base-url` only.
 pub const BASE_URL: &str = "{baseUrl}";
 
 const MAX_INJECT: usize = 2;
@@ -37,9 +35,7 @@ const MAX_HOLD_SECS: u32 = 3600;
 const MAX_TEMPLATE: usize = 64 * 1024;
 const MAX_KIND: usize = 32;
 const MAX_PREFIX: usize = 32;
-/// Unknown routes' scope for a credential without a fence; no claim names it.
 pub const OTHER_SCOPE: &str = "other";
-/// Where a claim's GraphQL routes are called: `POST` with a JSON body.
 pub const GRAPHQL_PATH: &str = "/graphql";
 
 const FIELDS: &[&str] = &[
@@ -58,7 +54,6 @@ pub struct Claim {
 }
 
 impl Claim {
-    /// Keys in declaration or sorted order, sets sorted.
     pub fn canonical(&self) -> String {
         #[derive(Serialize)]
         struct Canonical<'a> {
@@ -69,16 +64,11 @@ impl Claim {
             .expect("a claim always serializes: every map key is a string")
     }
 
-    /// Not the feature's digest, so a release that leaves the claim alone
-    /// keeps it.
     pub fn version(&self) -> String {
         hex::encode(&Sha256::digest(self.canonical().as_bytes())[..])
     }
 }
 
-/// The pinned claim back from [`Claim::canonical`]'s JSON (the home's
-/// approved copy), with its kind. Trusts the content: the home re-hashed it
-/// at load and it was checked when first parsed from a feature.
 pub fn from_canonical(canonical: &str) -> Result<(String, Pinned)> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -93,59 +83,38 @@ pub fn from_canonical(canonical: &str) -> Result<(String, Pinned)> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Pinned {
-    /// As declared, not sorted: the first is where `login` checks a token
-    /// (and `baseUrl`'s).
     pub upstreams: Vec<Upstream>,
     pub mode: Mode,
     pub inject: Vec<Slot>,
     pub rewrite: Vec<Rewrite>,
     pub login: Vec<Login>,
     pub check: Option<Route>,
-    /// A top-level string field of `check`'s response naming whose the
-    /// token is (GitHub's `login`): `login` shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_shows: Option<String>,
     pub mint: Option<Mint>,
     pub scopes: BTreeMap<String, Scope>,
     pub never: Vec<Route>,
     pub presence: Vec<Presence>,
-    /// `None` takes the broker's default.
     pub hold: Option<u32>,
     pub refusal: Option<Refusal>,
-    /// `{var}` from the path, else a body field path. Non-empty: the
-    /// credential is repo-fenced ([`Pinned::fenced`]).
     pub fence: BTreeMap<Route, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orgs: Option<Orgs>,
-    /// Pinned, not wiring: it sends LFS transfers, with the credentials a
-    /// batch response hands out, through the broker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lfs: Option<Lfs>,
-    /// Pinned: which secrets the home takes for it and what it may act as.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<Tokens>,
 }
 
-/// What the credential's secret may be (docs/reference/credentials-cli.md;
-/// github-and-sentry-access, *Whose token*).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tokens {
-    /// The kinds a credential of this claim can be, sorted: a claim
-    /// declaring any is one the home's `as` and a config's
-    /// `access.<kind>.as` apply to (`credentials::tokens`).
     #[serde(default, rename = "as", skip_serializing_if = "Vec::is_empty")]
     pub as_: Vec<TokenKind>,
-    /// Prefixes `login` takes a secret by, sorted; empty: any secret.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accept: Vec<String>,
-    /// Prefixes `login` takes only for a broad credential (`login --broad`),
-    /// sorted, none of `accept`'s: tokens reaching every repo the account
-    /// can, more than the claim fences.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broad: Vec<String>,
-    /// A response header, lowercased, in which the upstream reports a
-    /// pasted token's expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expiry: Option<String>,
 }
@@ -153,10 +122,7 @@ pub struct Tokens {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TokenKind {
-    /// Minted per instance for the app's installation (github-and-sentry-access
-    /// step 3).
     App,
-    /// The user's own: a pasted token or an OAuth login's.
     User,
 }
 
@@ -177,44 +143,28 @@ impl TokenKind {
     }
 }
 
-/// The org fence: one path variable naming the account's organization
-/// (github-and-sentry-access, *Sentry's org fence*).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Orgs {
-    /// A whole `{name}`, as routes write it.
     pub var: String,
-    /// Answers an org's slug with its `id`: an org may be named by either.
     pub resolve: Route,
-    /// The top-level field of `resolve`'s answer holding the id.
     pub id: String,
-    /// Org-less routes whose JSON array answer lists orgs: each element is
-    /// kept by the named top-level fields (sorted) holding a slug or id.
     #[serde(default)]
     pub lists: BTreeMap<Route, Vec<String>>,
 }
 
-/// git-lfs through the broker (docs/architecture/credentials/git.md, *LFS*).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lfs {
-    /// Sorted; each one of `git.hosts`.
     pub hosts: Vec<String>,
-    /// The scope an `upload` batch needs, whatever scope the batch route is
-    /// in: the route can't tell an upload from a download.
     pub upload: String,
 }
 
 impl Pinned {
-    /// A claim declaring any `fence` input is fenced: its `{repo}` routes
-    /// are checked against the instance's repo fence (credential-broker,
-    /// *Policy*).
     pub fn fenced(&self) -> bool {
         !self.fence.is_empty()
     }
 
-    /// Any scope or `never` route is a GraphQL one: the broker reads
-    /// `POST /graphql`'s document to decide it (`broker::graphql`).
     pub fn graphql(&self) -> bool {
         self.scopes.values().flat_map(|s| &s.routes).chain(&self.never).any(Route::is_graphql)
     }
@@ -223,7 +173,6 @@ impl Pinned {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Upstream {
     pub host: String,
-    /// On the LAN: the broker dials it despite its private address.
     pub private: bool,
 }
 
@@ -237,9 +186,7 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Slot {
-    /// `name` lowercased; `format` holds [`TOKEN`] once.
     Header { name: String, format: String },
-    /// The token as the password.
     Basic { username: String },
     Query { param: String },
 }
@@ -264,9 +211,6 @@ pub enum Login {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         create: Option<Create>,
     },
-    /// No `client_id`: the home names its own OAuth app at login. `scope`:
-    /// sent as the request's OAuth `scope`. `broad`: it yields one of
-    /// `tokens.broad`, so only `login --broad` uses it.
     Device {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_id: Option<String>,
@@ -287,7 +231,6 @@ pub enum Login {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         broad: bool,
     },
-    /// Empty, not unit: see [`Refusal`].
     GithubAppManifest {},
 }
 
@@ -297,14 +240,10 @@ impl Login {
     }
 }
 
-/// The page a paste login opens to create the token on.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Create {
-    /// https, no query: login appends its own.
     pub url: String,
-    /// Prefill the granted scopes' `permissions` as `<permission>=<level>`
-    /// query params (GitHub's fine-grained PAT page reads them).
     #[serde(default)]
     pub permissions: bool,
 }
@@ -322,7 +261,6 @@ pub struct Scope {
     pub permissions: BTreeMap<String, Level>,
 }
 
-/// Ordered: a higher level includes the lower ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
@@ -344,9 +282,7 @@ impl Level {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Presence {
-    /// `{var}` from the route's path, else a body field path.
     Route { route: Route, target: String },
-    /// Sorted.
     Ref { pattern: String, on: Vec<RefOp> },
 }
 
@@ -361,10 +297,7 @@ pub enum RefOp {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "shape", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Refusal {
-    /// GitHub's `message`, Sentry's `detail`.
     Json { field: String },
-    // Empty struct variants, not unit ones: serde's `deny_unknown_fields`
-    // skips unit variants of an internally tagged enum.
     Anthropic {},
     Git {},
     Mcp {},
@@ -380,7 +313,6 @@ pub struct Wiring {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Phantom {
-    /// For a client that reads its auth mode from the key's prefix.
     pub prefix: Option<String>,
     pub env: Vec<String>,
     pub files: Vec<PhantomFile>,
@@ -388,16 +320,13 @@ pub struct Phantom {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhantomFile {
-    /// Relative to the remote user's home, no `.` or `..`.
     pub path: String,
-    /// Holds [`PHANTOM`]; [`BASE_URL`] too in `base-url` mode.
     pub template: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BaseUrl {
     pub env: String,
-    /// The first upstream as written.
     pub upstream: String,
 }
 
@@ -409,8 +338,6 @@ pub struct Ca {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Git {
-    /// Whose ssh remote forms become https and whose credential helper is
-    /// devsbd's.
     pub hosts: Vec<String>,
 }
 
@@ -445,10 +372,6 @@ impl Method {
     }
 }
 
-/// `METHOD /path/{var}/…[?name=value]`, `graphql query` (every query) or
-/// `graphql mutation <name>` (a top-level mutation field). Path segments
-/// are literal or a whole `{var}`; `{repo}` takes two, `owner/repo`
-/// (`broker::route`); a trailing `/` is part of the route.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Route {
     Http { method: Method, path: String },
@@ -518,7 +441,6 @@ impl<'de> Deserialize<'de> for Route {
     }
 }
 
-/// `feature` names it in errors.
 pub fn from_customizations(feature: &str, customizations: Option<&Value>) -> Result<Vec<Claim>> {
     match customizations.and_then(|c| c.pointer("/devsandbox/credentials")) {
         None | Some(Value::Null) => Ok(Vec::new()),
@@ -658,7 +580,6 @@ struct RawUpstreamEntry {
     private: bool,
 }
 
-/// The first one is `baseUrl`'s.
 fn upstreams(raw: Vec<RawUpstream>) -> Result<Vec<Upstream>> {
     if raw.is_empty() {
         bail!("`upstreams` must name at least one host");
@@ -961,8 +882,6 @@ fn tokens(raw: Option<Tokens>, inject: &[Slot]) -> Result<Option<Tokens>> {
         }
         list.sort();
     }
-    // Disjoint as prefixes, not only as strings: else one secret would be
-    // both accepted and broad.
     for b in &raw.broad {
         if let Some(a) = raw.accept.iter().find(|a| a.starts_with(b.as_str()) || b.starts_with(a.as_str())) {
             bail!("`tokens.broad`: `{b}` overlaps `tokens.accept`'s `{a}`: a prefix is accepted or broad, not both");
@@ -1026,8 +945,6 @@ fn login(raw: Option<Vec<Login>>, inject: &[Slot], tokens: Option<&Tokens>) -> R
     }
     for (i, l) in raw.iter().enumerate() {
         let at = || format!("`login[{i}]`");
-        // A method twice only as a broad and a narrow one: `--broad` picks
-        // between them.
         if raw[..i].iter().any(|o| std::mem::discriminant(o) == std::mem::discriminant(l) && o.broad() == l.broad()) {
             bail!("{}: the same method twice", at());
         }
@@ -1081,8 +998,6 @@ struct RawScope {
     permissions: BTreeMap<String, Level>,
 }
 
-/// A scope is its routes (`"pr.write": ["POST /repos/{repo}/pulls", …]`)
-/// or `{routes, permissions}`.
 fn scopes(raw: BTreeMap<String, Value>) -> Result<BTreeMap<String, Scope>> {
     let mut out = BTreeMap::new();
     let mut seen: BTreeMap<Route, String> = BTreeMap::new();
@@ -1128,8 +1043,6 @@ fn scopes(raw: BTreeMap<String, Value>) -> Result<BTreeMap<String, Scope>> {
     Ok(out)
 }
 
-/// A claim with GraphQL routes has `POST /graphql` decided by its document,
-/// so an HTTP route on that path could only mislead.
 fn check_graphql_path(scopes: &BTreeMap<String, Scope>, never: &[Route]) -> Result<()> {
     let routes = || scopes.values().flat_map(|s| &s.routes).chain(never);
     if !routes().any(Route::is_graphql) {
@@ -1141,8 +1054,6 @@ fn check_graphql_path(scopes: &BTreeMap<String, Scope>, never: &[Route]) -> Resu
     }
 }
 
-/// A route is scoped or `never`, not both: no ask or rule opens a `never`
-/// route, so a scope naming one could only mislead.
 fn never(raw: Vec<String>, scopes: &BTreeMap<String, Scope>) -> Result<Vec<Route>> {
     let mut out = Vec::new();
     for (i, raw) in raw.iter().enumerate() {
@@ -1290,7 +1201,6 @@ fn check_client_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// RFC 6749 §3.3: space-separated tokens of printable ASCII, no `"` or `\`.
 fn check_scope(scope: &str) -> Result<()> {
     let token = |t: &str| !t.is_empty() && t.bytes().all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e));
     if !scope.split(' ').all(token) {
@@ -1316,8 +1226,6 @@ fn check_home_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// A route's path, then at most one `?name=value` the request's query must
-/// hold exactly once ([`query_constraint`]).
 fn check_path(path: &str) -> Result<()> {
     let (path, query) = path.split_once('?').map_or((path, None), |(p, q)| (p, Some(q)));
     let Some(rest) = path.strip_prefix('/') else {
@@ -1391,9 +1299,6 @@ fn check_ref_pattern(p: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether full ref `name` is one [`check_ref_pattern`]'s `pattern` names:
-/// equal, or under a trailing `*`'s prefix by one or more segments
-/// (`refs/heads/*` holds `refs/heads/a/x`), as git's refspec globs read.
 pub fn ref_pattern_matches(pattern: &str, name: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some(prefix) => name.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/')),
@@ -1438,13 +1343,10 @@ mod tests {
         feature.pointer("/customizations/devsandbox/credentials/sentry").unwrap().clone()
     }
 
-    /// The base-url claim most error cases start from: `baseUrl`, `rewrite`,
-    /// a phantom prefix and file all set.
     fn cli_value() -> Value {
         claim_of(SENTRY_CLI)
     }
 
-    /// The sentry-cli claim with `field` set (`Null` removes it).
     fn cli_with(field: &str, value: Value) -> Value {
         let mut claim = cli_value();
         let obj = claim.as_object_mut().unwrap();
@@ -1464,7 +1366,6 @@ mod tests {
         parse("sentry", &claim).unwrap().version()
     }
 
-    /// The full error chain, as through a feature named `sentry`.
     fn err(claim: Value) -> String {
         let all = json!({ "sentry": claim });
         format!("{:#}", parse_all("sentry", &all).unwrap_err())
@@ -1672,7 +1573,6 @@ mod tests {
         let mut intercept = cli_with("mode", json!("intercept"));
         assert_err(intercept.clone(), &["`baseUrl` is only for `base-url` mode"]);
         intercept.as_object_mut().unwrap().remove("baseUrl");
-        // the fixture's rc template holds {baseUrl}
         assert_err(intercept.clone(), &["`phantom.files[0]`: `{baseUrl}` is only for `base-url` mode"]);
         let obj = intercept.as_object_mut().unwrap();
         obj.insert("phantom".into(), json!({ "env": ["SENTRY_AUTH_TOKEN"] }));
@@ -2098,7 +1998,6 @@ mod tests {
             scope["routes"].as_array_mut().unwrap().reverse();
         }
         assert_eq!(parse("sentry", &claim).unwrap().version(), base);
-        // The first upstream is pinned: the host `login` checks a token on.
         claim["upstreams"].as_array_mut().unwrap().reverse();
         let reordered = parse("sentry", &claim).unwrap();
         assert_ne!(reordered.version(), base);
@@ -2108,7 +2007,6 @@ mod tests {
         let bearer = json!({ "header": "Authorization", "format": "Bearer {token}" });
         let key = json!({ "header": "x-api-key", "format": "{token}" });
         assert_eq!(two(bearer.clone(), key.clone()), two(key, bearer));
-        // header names compare case-insensitively
         assert_eq!(
             version_of(cli_with("inject", json!([{ "header": "AUTHORIZATION", "format": "Bearer {token}" }]))),
             base

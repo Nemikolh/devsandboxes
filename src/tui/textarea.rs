@@ -9,7 +9,8 @@
 //! own cell, so the caret never lands on a cell shared with another position.
 //! The cursor needs a cell of its own after the last char of a row and at the
 //! end of the text, so those slots take one column like a char: a row filled
-//! to the exact width puts the caret at the start of the next row.
+//! to the exact width puts the caret at the start of the next row. Widths
+//! come from ratatui's unicode-width, not a direct dependency.
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -18,36 +19,25 @@ use ratatui::text::Span;
 
 use super::prompt::Prompt;
 
-/// Content rows the box grows to before it scrolls vertically.
 pub const MAX_ROWS: u16 = 6;
 
-/// Display width of `c` in columns, through ratatui's unicode-width (no direct
-/// dependency). A wide glyph is 2, a combining mark 0.
 fn char_width(c: char) -> usize {
     let mut buf = [0u8; 4];
     Span::raw(&*c.encode_utf8(&mut buf)).width()
 }
 
-/// `text` wrapped at `width` columns.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Wrapped {
-    /// Char range of each visual row's text (a `\n` belongs to no row).
     pub rows: Vec<Range<usize>>,
-    /// `(row, col)` of every cursor position `0..=char_len`.
     pub pos: Vec<(usize, usize)>,
 }
 
 impl Wrapped {
-    /// The positions on `row`, in order (never empty for a row that exists).
     fn on_row(&self, row: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.pos.iter().enumerate().filter(move |(_, p)| p.0 == row).map(|(k, p)| (k, p.1))
     }
 }
 
-/// Wrap `text` by display width. A char that doesn't fit in what's left of a
-/// row starts the next one (a wide glyph is never split); a `\n` ends its row;
-/// a glyph wider than the whole row still gets a row of its own. The `\n` and
-/// end-of-text cursor slots take a column, see the module doc.
 pub fn wrap(text: &str, width: usize) -> Wrapped {
     let width = width.max(1);
     let chars: Vec<char> = text.chars().collect();
@@ -77,13 +67,10 @@ pub fn wrap(text: &str, width: usize) -> Wrapped {
     Wrapped { rows, pos }
 }
 
-/// Content rows the box shows for `rows` wrapped rows: 1 to [`MAX_ROWS`].
 pub fn height(rows: usize) -> u16 {
     (rows.min(MAX_ROWS as usize) as u16).max(1)
 }
 
-/// First visible row: the previous one, moved just enough that `cursor_row`
-/// is in the `height`-row window and the window doesn't run past `rows`.
 pub fn viewport_top(prev: usize, cursor_row: usize, rows: usize, height: usize) -> usize {
     let height = height.max(1);
     let top = prev.min(rows.saturating_sub(height));
@@ -96,8 +83,6 @@ pub fn viewport_top(prev: usize, cursor_row: usize, rows: usize, height: usize) 
     }
 }
 
-/// What a `height`-row window over `text` shows: its first row, the visible
-/// rows' text and the caret's `(col, row)` within the window.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Viewport {
     pub top: usize,
@@ -105,8 +90,6 @@ pub struct Viewport {
     pub caret: (u16, u16),
 }
 
-/// The window over `text` wrapped at `width`, `height` rows tall, scrolled
-/// from `prev_top` so the cursor is in it.
 pub fn viewport(text: &str, cursor: usize, width: usize, height: usize, prev_top: usize) -> Viewport {
     let w = wrap(text, width);
     let chars: Vec<char> = text.chars().collect();
@@ -116,9 +99,6 @@ pub fn viewport(text: &str, cursor: usize, width: usize, height: usize, prev_top
     Viewport { top, lines, caret: (col as u16, (row - top) as u16) }
 }
 
-/// Position of the cursor one visual row up (`up`) or down from `cursor`, at
-/// the nearest column not past its own. Past the first row it goes to the
-/// start, past the last to the end, like most editors.
 pub fn vertical(text: &str, cursor: usize, width: usize, up: bool) -> usize {
     let w = wrap(text, width);
     let last = w.pos.len() - 1;
@@ -138,7 +118,6 @@ pub fn vertical(text: &str, cursor: usize, width: usize, up: bool) -> usize {
     best.unwrap_or(cursor)
 }
 
-/// Start (`home`) or end of the cursor's visual row.
 pub fn row_edge(text: &str, cursor: usize, width: usize, home: bool) -> usize {
     let w = wrap(text, width);
     let row = w.pos[cursor.min(w.pos.len() - 1)].0;
@@ -147,11 +126,6 @@ pub fn row_edge(text: &str, cursor: usize, width: usize, home: bool) -> usize {
     edge.unwrap_or(cursor)
 }
 
-/// The `:` prompt's horizontal scroll over a single line `width` columns
-/// wide: the char index the visible part starts at, that part, and the
-/// caret's column. Unscrolled while the caret fits; past that the caret sits
-/// on the last column. A wide glyph is never cut: one straddling the left
-/// edge is dropped whole, one past the right edge isn't drawn.
 pub fn hscroll(text: &str, cursor: usize, width: usize) -> (usize, String, u16) {
     let width = width.max(1);
     let chars: Vec<char> = text.chars().collect();
@@ -176,17 +150,13 @@ pub fn hscroll(text: &str, cursor: usize, width: usize) -> (usize, String, u16) 
     (start, shown, (caret_col - skipped) as u16)
 }
 
-/// The wrapping input: [`Prompt`]'s edits (no history, no completion) over
-/// text that may hold `\n`, with the viewport state the renderer updates.
 pub struct TextArea {
     edit: Prompt,
-    /// First visible row as last drawn, so the window only moves when the
-    /// cursor leaves it.
     top: Cell<usize>,
-    /// Wrap width as last drawn, for the row-aware keys (`↑`/`↓`/home/end).
-    /// `usize::MAX` (never drawn) wraps at newlines only.
     width: Cell<usize>,
 }
+
+const NOT_DRAWN_WRAPS_AT_NEWLINES_ONLY: usize = usize::MAX;
 
 impl Default for TextArea {
     fn default() -> Self {
@@ -196,11 +166,9 @@ impl Default for TextArea {
 
 impl TextArea {
     pub fn new() -> Self {
-        Self { edit: Prompt::new(Vec::new()), top: Cell::new(0), width: Cell::new(usize::MAX) }
+        Self { edit: Prompt::new(Vec::new()), top: Cell::new(0), width: Cell::new(NOT_DRAWN_WRAPS_AT_NEWLINES_ONLY) }
     }
 
-    /// Pre-filled with `text`, the cursor at its end: a form's text question
-    /// opened on its current answer.
     pub fn with_text(text: &str) -> Self {
         Self { edit: Prompt::with_input(Vec::new(), text.to_string()), ..Self::new() }
     }
@@ -209,18 +177,14 @@ impl TextArea {
         self.edit.input()
     }
 
-    /// Cursor position as a char index.
     pub fn cursor(&self) -> usize {
         self.edit.cursor()
     }
 
-    /// Content rows the box takes at `width` columns, 1 to [`MAX_ROWS`].
     pub fn height(&self, width: u16) -> u16 {
         height(wrap(self.input(), width as usize).rows.len())
     }
 
-    /// The window to draw at `width` x `height`; records the scroll and width
-    /// for the next frame and the row-aware keys.
     pub fn view(&self, width: u16, height: u16) -> Viewport {
         let v = viewport(self.input(), self.cursor(), width as usize, height as usize, self.top.get());
         self.top.set(v.top);
@@ -271,13 +235,11 @@ impl TextArea {
         self.edit.set_cursor(at);
     }
 
-    /// Start of the cursor's visual row.
     pub fn home(&mut self) {
         let at = row_edge(self.input(), self.cursor(), self.width.get(), true);
         self.edit.set_cursor(at);
     }
 
-    /// End of the cursor's visual row.
     pub fn end(&mut self) {
         let at = row_edge(self.input(), self.cursor(), self.width.get(), false);
         self.edit.set_cursor(at);
@@ -313,7 +275,6 @@ mod tests {
     fn long_input_wraps_by_char() {
         assert_eq!(rows("abcdefghij", 4), ["abcd", "efgh", "ij"]);
         let w = wrap("abcdefghij", 4);
-        // A row boundary: after `d` is the start of the next row.
         assert_eq!(w.pos[3], (0, 3));
         assert_eq!(w.pos[4], (1, 0));
         assert_eq!(w.pos[10], (2, 2), "end of text");
@@ -331,14 +292,11 @@ mod tests {
 
     #[test]
     fn wide_glyphs_take_two_columns_and_never_split() {
-        // 漢 is 2 columns: three fit in 6, the fourth wraps.
         assert_eq!(rows("漢漢漢漢", 6), ["漢漢漢", "漢"]);
-        // In 5 columns two fit; the third would straddle, so it wraps.
         assert_eq!(rows("漢漢漢", 5), ["漢漢", "漢"]);
         let w = wrap("a漢b", 3);
         assert_eq!(w.pos, [(0, 0), (0, 1), (1, 0), (1, 1)]);
-        // Wider than the whole row: alone on its row, never looping.
-        assert_eq!(rows("漢x", 1), ["漢", "x", ""]);
+        assert_eq!(rows("漢x", 1), ["漢", "x", ""], "wider than the whole row: alone on its row, never looping");
     }
 
     #[test]
@@ -366,24 +324,21 @@ mod tests {
         assert_eq!(viewport_top(2, 4, 10, 3), 2);
         assert_eq!(viewport_top(0, 7, 10, 3), 5);
         assert_eq!(viewport_top(5, 1, 10, 3), 1);
-        // Never past the end (text got shorter).
-        assert_eq!(viewport_top(8, 2, 4, 3), 1);
+        assert_eq!(viewport_top(8, 2, 4, 3), 1, "never past the end (text got shorter)");
     }
 
     #[test]
     fn caret_at_every_edge_is_visible() {
-        let text = "abcdefghijklmnopqrstuvwxyz"; // 26 chars at 4 cols: 7 rows
+        let text = "abcdefghijklmnopqrstuvwxyz";
         for cursor in 0..=26 {
             let v = viewport(text, cursor, 4, 3, 0);
             assert!(v.caret.0 < 4 && v.caret.1 < 3, "cursor {cursor}: {v:?}");
             assert!(v.lines.len() <= 3);
         }
         assert_eq!(viewport(text, 0, 4, 3, 0), Viewport { top: 0, lines: vec!["abcd".into(), "efgh".into(), "ijkl".into()], caret: (0, 0) });
-        // End: the last row holds `yz`.
         let v = viewport(text, 26, 4, 3, 0);
         assert_eq!((v.top, v.caret), (4, (2, 2)));
         assert_eq!(v.lines, ["qrst", "uvwx", "yz"]);
-        // Exact width: 8 chars at 4 cols, end caret on the empty third row.
         let v = viewport("abcdefgh", 8, 4, 6, 0);
         assert_eq!((v.lines.len(), v.caret), (3, (0, 2)));
     }
@@ -393,17 +348,15 @@ mod tests {
         let text = "x".repeat(60);
         let wide = viewport(&text, 60, 30, 6, 0);
         assert_eq!((wide.top, wide.caret), (0, (0, 2)));
-        // Narrower: 60 chars at 8 cols is 8 rows; the window scrolls to the cursor.
         let narrow = viewport(&text, 60, 8, 6, wide.top);
         assert_eq!((narrow.top, narrow.caret), (2, (4, 5)));
-        // Wider again: everything fits, the stale top is clamped back.
         let back = viewport(&text, 60, 80, 6, narrow.top);
         assert_eq!((back.top, back.caret), (0, (60, 0)));
     }
 
     #[test]
     fn up_and_down_move_by_visual_row() {
-        let text = "abcdefghij"; // abcd / efgh / ij
+        let text = "abcdefghij";
         assert_eq!(vertical(text, 6, 4, true), 2);
         assert_eq!(vertical(text, 2, 4, false), 6);
         assert_eq!(vertical(text, 7, 4, false), 10);
@@ -417,8 +370,7 @@ mod tests {
     fn home_and_end_stay_on_the_row() {
         let text = "abcdefghij";
         assert_eq!(row_edge(text, 6, 4, true), 4);
-        // A soft-wrapped row ends before its last char: the next position is the next row's.
-        assert_eq!(row_edge(text, 5, 4, false), 7);
+        assert_eq!(row_edge(text, 5, 4, false), 7, "a soft-wrapped row ends before its last char");
         assert_eq!(row_edge(text, 8, 4, false), 10);
         assert_eq!(row_edge("ab\ncd", 1, 10, false), 2, "before the newline");
     }
@@ -439,7 +391,6 @@ mod tests {
         assert_eq!(t.input(), "hello\nworl");
         t.clear();
         assert_eq!((t.input(), t.cursor()), ("", 0));
-        // A long line scrolls, then follows the cursor back to the top.
         let mut t = typed(&"y".repeat(50));
         assert_eq!(t.view(5, 6).top, 5);
         for _ in 0..10 {
@@ -452,11 +403,9 @@ mod tests {
     #[test]
     fn hscroll_keeps_the_caret_in_view() {
         assert_eq!(hscroll("hello", 5, 10), (0, "hello".into(), 5));
-        // Caret at the very end of an exact fit needs one more column.
-        assert_eq!(hscroll("hello", 5, 5), (1, "ello".into(), 4));
+        assert_eq!(hscroll("hello", 5, 5), (1, "ello".into(), 4), "the end caret of an exact fit needs one more column");
         assert_eq!(hscroll("hello", 0, 5), (0, "hello".into(), 0));
         assert_eq!(hscroll("abcdefghijklmnop", 12, 5), (8, "ijklm".into(), 4));
-        // Wide glyphs: columns, not chars; a straddler is dropped whole.
         assert_eq!(hscroll("漢漢漢", 3, 4), (2, "漢".into(), 2));
         assert_eq!(hscroll("a漢漢", 3, 4), (2, "漢".into(), 2));
         assert_eq!(hscroll("漢漢漢", 1, 4), (0, "漢漢".into(), 2));

@@ -1,11 +1,11 @@
 ---
 // The reader's coding agent, inline: its name (or `cmd` for the command) in
 // its colour; a click opens the agent picker. Every agent is rendered and CSS
-// shows the picked one, so it's right before any script runs.
+// shows the picked one, so it's right before any script runs. `cmd` shows
+// the command (`claude`) instead of the product name (`Claude Code`).
 import { AGENTS } from '../lib/agents';
 
 interface Props {
-  /** The command (`claude`) instead of the product name (`Claude Code`). */
   cmd?: boolean;
 }
 

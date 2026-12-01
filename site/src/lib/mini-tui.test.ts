@@ -40,7 +40,6 @@ import {
 
 const keys = (s: State, ...ks: string[]) => ks.reduce((acc, key) => reduce(acc, { type: 'key', key }), s);
 const run = (s: State, ...es: Event[]) => es.reduce(reduce, s);
-/** Type `line` into the focused terminal and press Enter. */
 const type = (s: State, line: string) => keys(s, ...line, 'Enter');
 const tabs = (s: State) => s.terms.map((t) => t.name);
 
@@ -364,9 +363,7 @@ describe('render helpers', () => {
 
 const names = (s: State) => s.instances.map((i) => i.name);
 const inst = (s: State, name: string) => s.instances.find((i) => i.name === name);
-/** Open the prompt, type `line`, press Enter. */
 const command = (s: State, line: string) => keys(s, ':', ...line, 'Enter');
-/** Press any key on the suspended screen. */
 const back = (s: State) => keys(s, ' ');
 const text = (line: { text: string }[]) => line.map((sp) => sp.text).join('');
 
@@ -396,8 +393,7 @@ describe(': prompt', () => {
     expect(stop.prompt?.input).toBe('stop web');
     expect(stop.prompt?.completion?.candidates).toEqual(['web', 'web-2', 'web-3']);
     expect(keys(stop, 'Tab', 'Tab').prompt?.input).toBe('stop web-3');
-    // Typing ends the cycle.
-    expect(keys(stop, 'x').prompt?.completion).toBeNull();
+    expect(keys(stop, 'x').prompt?.completion, 'typing ends the cycle').toBeNull();
   });
 
   it('a parse error stays inline and keeps the prompt open', () => {
@@ -411,8 +407,7 @@ describe(': prompt', () => {
   it('run web adds web-4 on a worktree in the background, building until built', () => {
     const s = command(STATIC, 'run web');
     expect(s.prompt).toBeNull();
-    // No suspended screen: the dashboard stays, a status line says it started.
-    expect(s.suspended).toBeNull();
+    expect(s.suspended, 'the dashboard stays').toBeNull();
     expect(s.message).toBe('run web: web-4 started (b opens its build log)');
     expect(names(s)).toEqual(['web', 'web-2', 'web-3', 'web-4']);
     expect(inst(s, 'web-4')).toEqual({ name: 'web-4', status: 'building', worktree: true, uptime: '0s', run: 'run web' });
@@ -422,8 +417,7 @@ describe(': prompt', () => {
     expect(inst(done, 'web-4')).toEqual({ name: 'web-4', status: 'running', worktree: true, uptime: '0s' });
     expect(done.agents['web-4']).toBe('idle');
     expect(done.message).toBe('run web: done');
-    // A second `built` (or one for a gone row) changes nothing.
-    expect(run(done, { type: 'built', name: 'web-4' })).toBe(done);
+    expect(run(done, { type: 'built', name: 'web-4' }), 'a second built').toBe(done);
     expect(names(command(done, 'run web'))).toContain('web-5');
   });
 
@@ -464,15 +458,13 @@ describe(': prompt', () => {
     expect(hintFor(asking, true).text).toBe('Y OR N ANSWERS');
     for (const k of ['y', 'n', 'q', 'Enter', 'Escape']) expect(isHandledKey(asking, k)).toBe(true);
     for (const k of ['Tab', 'j', 's', ' ']) expect(isHandledKey(asking, k)).toBe(false);
-    // Other keys neither answer nor reach the dashboard.
-    expect(keys(asking, 'j', 's', 'x')).toEqual(asking);
+    expect(keys(asking, 'j', 's', 'x'), 'other keys neither answer nor reach the dashboard').toEqual(asking);
     const yes = keys(asking, 'y');
     expect(yes.modal).toBeNull();
     expect(yes.message).toBe('cancelling web-4…');
     expect(names(yes)).toEqual(['web', 'web-2', 'web-3']);
     expect(names(keys(asking, 'Enter'))).toEqual(['web', 'web-2', 'web-3']);
-    // A late `built` for the rolled-back row changes nothing.
-    expect(run(yes, { type: 'built', name: 'web-4' })).toBe(yes);
+    expect(run(yes, { type: 'built', name: 'web-4' }), 'a late built for the rolled-back row').toBe(yes);
     for (const k of ['n', 'Escape', 'q']) {
       const no = keys(asking, k);
       expect(no.modal, k).toBeNull();
@@ -493,10 +485,9 @@ describe(': prompt', () => {
     expect(command(STATIC, 'run api').message).toBe(
       'run api failed: unknown sandbox `api` (b on its row opens the build log)',
     );
-    // With `web` removed the base checkout is free again: `run web` takes it back.
     const freed = command(STATIC, 'rm web');
     const again = command(freed, 'run web');
-    expect(inst(again, 'web')).toMatchObject({ worktree: false, status: 'building' });
+    expect(inst(again, 'web'), 'run takes the freed base checkout back').toMatchObject({ worktree: false, status: 'building' });
   });
 
   it('stop and start run in the background, the dashboard stays', () => {
@@ -509,8 +500,7 @@ describe(': prompt', () => {
     expect(started.suspended).toBeNull();
     expect(started.message).toBe('start web-2: done');
     expect(inst(started, 'web-2')?.status).toBe('running');
-    // A held verb's failure has no build log to point at.
-    expect(command(STATIC, 'stop nope').message).toBe(
+    expect(command(STATIC, 'stop nope').message, "a held verb's failure has no build log").toBe(
       'stop nope failed: no sandbox instance matches `nope` (see `devsandbox ps -a`)',
     );
     expect(command(STATIC, 'start nope').message).toBe(
@@ -546,9 +536,8 @@ describe(': prompt', () => {
       'delete branch `sandbox/web-2`? it has commits not on its remote y or Enter yes, n no, Escape cancels.',
     );
     expect(announce(asking, keys(asking, 'y'))).toBe('removed web-2');
-    // The base checkout has no branch of its own to offer.
     const base = command(STATIC, 'rm web');
-    expect(base.modal).toBeNull();
+    expect(base.modal, 'the base checkout has no branch of its own').toBeNull();
     expect(base.message).toBe('removed web');
     expect(names(base)).toEqual(['web-2', 'web-3']);
     expect(command(STATIC, 'rm nope').message).toBe(
@@ -561,7 +550,6 @@ describe(': prompt', () => {
     expect(keys(STATIC, 'd').message).toBe('removed web');
     expect(keys(STATIC, 'j', 'd').modal).toMatchObject({ kind: 'confirm', action: { type: 'rmBranch', instance: 'web-2' } });
     expect(names(keys(STATIC, 'j', 'd', 'n'))).toEqual(['web', 'web-3']);
-    // Nothing on the sandbox row, or off the Instances / Ports tabs.
     const row = run(STATIC, { type: 'selectSandbox' });
     expect(keys(row, 'd')).toBe(row);
     expect(keys(STATIC, '2', 'd').instances).toBe(STATIC.instances);
@@ -687,9 +675,8 @@ describe('r and the sandbox row', () => {
     expect(runRenameHint(row)).toBe('run');
     expect(keys(row, 'r').prompt?.input).toBe('run web ');
     expect(names(keys(row, 'r', 'Enter'))).toContain('web-4');
-    // ↓ goes to the first instance; o/s/l/p have nothing to act on.
     expect(selectedName(keys(row, 'j'))).toBe('web');
-    expect(keys(row, 'o', 's', 'l', 'p')).toEqual({ ...row });
+    expect(keys(row, 'o', 's', 'l', 'p'), 'o/s/l/p have nothing to act on').toEqual({ ...row });
     expect(keys(row, 't').message).toBe('terminal: select an instance');
     expect(text(detailLines(row)[2])).toBe('config hash: c61bbaac526146dd');
   });
@@ -705,8 +692,7 @@ describe('logs (l)', () => {
     expect(keys(s, 'G', 'j', 'g').modal).toMatchObject({ scroll: 0 });
     expect(keys(s, 'Escape').modal).toBeNull();
     expect(keys(s, 'q').modal).toBeNull();
-    // Swallows dashboard keys while up.
-    expect(keys(s, 'o', '2', 's').modal).toEqual(s.modal);
+    expect(keys(s, 'o', '2', 's').modal, 'swallows dashboard keys').toEqual(s.modal);
     expect(keys(s, 'o', '2', 's').tab).toBe('instances');
   });
 

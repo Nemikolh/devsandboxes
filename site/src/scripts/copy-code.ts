@@ -16,7 +16,6 @@ document.addEventListener('click', async (event) => {
   const agent = findAgent(document.documentElement.dataset.agent) ?? DEFAULT_AGENT;
   const text = root?.dataset.copyText === undefined ? raw : fillAgent(raw, agent);
   const label = button.querySelector('.copy-text');
-  // Each button resets to its own label ("Copy", "Copy prompt").
   const idle = (button.dataset.copyLabel ??= label?.textContent ?? 'Copy');
   try {
     await navigator.clipboard.writeText(text.replace(/\n$/, ''));

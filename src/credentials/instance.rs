@@ -21,42 +21,30 @@ use serde::{Deserialize, Serialize};
 use super::claim::{self, Claim, Mode};
 use crate::devsbd::brokerfile::{self, BrokerSpec};
 
-/// The container-loopback ports broker listeners take: below the default
-/// ephemeral range (`ip_local_port_range` starts at 32768), so no outgoing
-/// connection holds one; below Kubernetes' NodePorts (30000-32767), which a
-/// cluster in the sandbox binds; above the ports dev servers and databases
-/// default to. Per container, so instances never contend for them.
 pub const PORTS: RangeInclusive<u16> = 29000..=29999;
 
-/// Claims by the feature ref that made them, as the config names it.
 pub type Found = Vec<(String, Claim)>;
 
-/// Random characters in a phantom: base62, ~143 bits.
 const PHANTOM_RANDOM: usize = 24;
 const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const BASE62_UNBIASED_BELOW: u8 = (256 / BASE62.len() * BASE62.len()) as u8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstanceClaim {
     pub kind: String,
-    /// The feature that claimed it, as the config names it.
     pub feature: String,
-    /// [`Claim::version`] at `run`: which approved copy the home serves.
     pub version: String,
-    /// [`Claim::canonical`], for a home that lacks the version.
     pub claim: String,
     pub phantom: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<Listener>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<File>,
-    /// The claim's `git.hosts`: while any claim has some, the agent relay
-    /// filters keys (docs/architecture/helper/ssh-agent.md, *Key filtering*).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_hosts: Vec<String>,
 }
 
-/// Every claim's `git.hosts`, in claim order.
 pub fn git_hosts(claims: &[InstanceClaim]) -> Vec<String> {
     claims.iter().flat_map(|c| c.git_hosts.iter().cloned()).collect()
 }
@@ -64,57 +52,35 @@ pub fn git_hosts(claims: &[InstanceClaim]) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Listener {
-    /// On the container's `127.0.0.1`.
     pub port: u16,
     pub upstream: String,
 }
 
-/// An instance's intercept side: one proxy port handing `hosts` (every
-/// intercept claim's upstreams but the ones only git's own port takes,
-/// git-gateway, and the package cache's hosts) to the broker, git's own
-/// port, the proxy env the container
-/// had (how devsbd dials every other target), the system bundle the CA
-/// variables name, and the member CA cert last installed there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Intercept {
-    /// On the container's `127.0.0.1`, from [`PORTS`], kept by `rebuild`.
     pub port: u16,
-    /// Empty when every intercepted host is a git host.
     pub hosts: Vec<String>,
-    /// Of `hosts`, the ones the broker hands the package cache: the
-    /// `caches` entries' registry hosts no intercept claim takes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caches: Vec<String>,
-    /// The claims' `git.hosts` on a port of their own, the only one where
-    /// they're handed to the broker: only git's URL-scoped `http.proxy`
-    /// points there (docs/architecture/credentials/git.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<ProxyPort>,
-    /// The LFS transfers' listener, from [`PORTS`], kept by `rebuild`: with a
-    /// claim pinning `lfs`, batch responses point transfers at its handles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lfs: Option<u16>,
-    /// [`original_proxy_env`]; never the `HTTPS_PROXY` `run` sets, which
-    /// would loop.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proxy_env: Vec<(String, String)>,
     pub bundle: String,
-    /// [`crate::credentials::trust::fingerprint`] of the cert installed;
-    /// `None` until an install succeeds. `start` reinstalls on a mismatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed: Option<String>,
 }
 
 impl Intercept {
-    /// Every host either port hands the broker: what the member CA covers.
     pub fn bound_hosts(&self) -> Vec<String> {
         let git = self.git.iter().flat_map(|g| g.hosts.iter());
         self.hosts.iter().chain(git).cloned().collect()
     }
 }
 
-/// A proxy port [`plan`] picks and the hosts it binds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyPort {
@@ -125,17 +91,12 @@ pub struct ProxyPort {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Planned {
     pub claims: Vec<InstanceClaim>,
-    /// The shared port: `None` without an intercept claim or a cache host.
     pub proxy: Option<ProxyPort>,
-    /// Of the shared port's hosts, the package cache's ([`Intercept::caches`]).
     pub caches: Vec<String>,
-    /// git's own port: `None` without a claim naming `git.hosts`.
     pub git: Option<ProxyPort>,
-    /// The LFS listener's port: `None` without a claim pinning `lfs`.
     pub lfs: Option<u16>,
 }
 
-/// A phantom file as devsbd writes it ([`brokerfile::PhantomFile`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct File {
@@ -144,29 +105,22 @@ pub struct File {
     pub content: String,
 }
 
-/// The claim whose phantom is `phantom`, by the table, never by shape.
 pub fn by_phantom<'a>(claims: &'a [InstanceClaim], phantom: &str) -> Option<&'a InstanceClaim> {
     claims.iter().find(|c| c.phantom == phantom)
 }
 
-/// The claim listening on container port `port`, with that listener's
-/// upstream.
 pub fn by_port(claims: &[InstanceClaim], port: u16) -> Option<(&InstanceClaim, &str)> {
     claims
         .iter()
         .find_map(|c| c.listeners.iter().find(|l| l.port == port).map(|l| (c, l.upstream.as_str())))
 }
 
-/// Every broker port: the listeners, then the shared proxy port, git's and
-/// the LFS listener.
 pub fn ports<'a>(claims: &'a [InstanceClaim], intercept: Option<&'a Intercept>) -> impl Iterator<Item = u16> + 'a {
     let proxies =
         intercept.into_iter().flat_map(|i| std::iter::once(i.port).chain(i.git.as_ref().map(|g| g.port)).chain(i.lfs));
     claims.iter().flat_map(|c| c.listeners.iter().map(|l| l.port)).chain(proxies)
 }
 
-/// `forwards.*`' refusal of a container port that's a broker port: it
-/// answers only the container's own clients.
 pub fn forward_refusal(claims: &[InstanceClaim], intercept: Option<&Intercept>, key: &str, port: u16) -> Option<String> {
     if intercept.is_some_and(|i| i.port == port) {
         return Some(format!(
@@ -190,8 +144,6 @@ pub fn forward_refusal(claims: &[InstanceClaim], intercept: Option<&Intercept>, 
     ))
 }
 
-/// The helper's broker file for `claims` and the instance's intercept
-/// side; `None` without either.
 pub fn broker_spec(claims: &[InstanceClaim], intercept: Option<&Intercept>) -> Option<BrokerSpec> {
     if claims.is_empty() && intercept.is_none() {
         return None;
@@ -234,10 +186,6 @@ pub fn broker_spec(claims: &[InstanceClaim], intercept: Option<&Intercept>) -> O
     Some(BrokerSpec { listeners, proxy_listeners, files, proxy_env, credentials })
 }
 
-/// Of the claims a sandbox's features make (feature, claim), the ones `run`
-/// wires. One feature per instance claims a credential: a second is
-/// refused, naming both; so is a second intercept claim of an upstream (the
-/// broker picks a connection's claim by its host), naming both features.
 pub fn select(found: Found) -> Result<Found> {
     let mut seen: Vec<(String, String)> = Vec::new();
     let mut intercepted: BTreeMap<String, String> = BTreeMap::new();
@@ -264,8 +212,6 @@ pub fn select(found: Found) -> Result<Found> {
     Ok(found)
 }
 
-/// What a claim's phantom starts with: its declared prefix, else
-/// `dsbx_<kind>_`.
 fn phantom_head(claim: &Claim) -> String {
     match &claim.wiring.phantom.prefix {
         Some(prefix) => prefix.clone(),
@@ -273,13 +219,10 @@ fn phantom_head(claim: &Claim) -> String {
     }
 }
 
-/// A fresh phantom for `claim`: its head and [`PHANTOM_RANDOM`] base62
-/// characters, safe in a header, a URL and a TOML string.
 pub fn mint_phantom(claim: &Claim) -> Result<String> {
     Ok(format!("{}{}", phantom_head(claim), random_base62(PHANTOM_RANDOM)?))
 }
 
-/// An instance's incarnation (credential-broker, *Identity is the bridge*).
 pub fn mint_incarnation() -> Result<String> {
     random_base62(PHANTOM_RANDOM)
 }
@@ -289,29 +232,16 @@ pub(crate) fn random_base62(len: usize) -> Result<String> {
     let mut buf = [0u8; 64];
     while out.len() < len {
         getrandom::fill(&mut buf).map_err(|e| anyhow::anyhow!("cannot read the OS random source: {e}"))?;
-        // 248 = 4 * 62: rejecting the rest keeps every character equally likely.
-        for b in buf.iter().filter(|&&b| b < 248) {
+        for b in buf.iter().filter(|&&b| b < BASE62_UNBIASED_BELOW) {
             if out.len() == len {
                 break;
             }
-            out.push(BASE62[(b % 62) as usize] as char);
+            out.push(BASE62[(b % BASE62.len() as u8) as usize] as char);
         }
     }
     Ok(out)
 }
 
-/// The records for `selected` (run's kept claims), files left to
-/// [`render_files`], and the shared proxy port. Base-URL claims get a
-/// listener per upstream; intercept claims none: their upstreams go on the
-/// shared port, but for the hosts their `git` field names, which go on
-/// git's own port (git-gateway); a claim pinning `lfs` adds the LFS
-/// listener. From `prior` (the instance being rebuilt) each kind keeps its
-/// phantom, while it still has the claim's head, each upstream its port,
-/// the shared port `prior_port`, git's `prior_git_port` and the LFS
-/// listener `prior_lfs_port`; new ones take the lowest free ports of
-/// [`PORTS`]. The package cache's `cache_hosts` are bound on the shared port
-/// too, which they open without any claim; a host an intercept claim takes
-/// (on either port) stays the claim's. `mint` makes a new phantom.
 pub fn plan(
     selected: &[(String, Claim)],
     prior: &[InstanceClaim],
@@ -394,22 +324,13 @@ pub fn plan(
     Ok(Planned { claims: out, proxy, caches: caches.into_iter().collect(), git, lfs })
 }
 
-/// The proxy variables `run` reads from the container's env.
 pub const PROXY_VARS: [&str; 8] =
     ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"];
 
-/// Variables naming a CA bundle that add to a tool's roots
-/// (`NODE_EXTRA_CA_CERTS`, `DENO_CERT`) or replace certifi's
-/// (`REQUESTS_CA_BUNDLE`, `AWS_CA_BUNDLE`), each pointed at the system
-/// bundle itself so a CA added to it later still counts. No
-/// `SSL_CERT_FILE`: OpenSSL, libcurl, Go and Bun read the system bundle.
 pub const CA_VARS: [&str; 4] = ["NODE_EXTRA_CA_CERTS", "DENO_CERT", "REQUESTS_CA_BUNDLE", "AWS_CA_BUNDLE"];
 
 const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
-/// The proxy env the container has without `run`'s: of `layers` (key,
-/// value) in the order they apply (the image's `ENV`, then `containerEnv`,
-/// then `--env`), each of [`PROXY_VARS`]' last value.
 pub fn original_proxy_env<'a>(layers: impl IntoIterator<Item = (&'a String, &'a String)>) -> Vec<(String, String)> {
     let mut last: BTreeMap<&str, &str> = BTreeMap::new();
     for (k, v) in layers {
@@ -420,9 +341,6 @@ pub fn original_proxy_env<'a>(layers: impl IntoIterator<Item = (&'a String, &'a 
     PROXY_VARS.iter().filter_map(|var| last.get(var).map(|v| (var.to_string(), v.to_string()))).collect()
 }
 
-/// `NO_PROXY`'s value: loopback, the services' `aliases`, then the
-/// container's own `NO_PROXY` and `no_proxy` entries, each but the ones
-/// that would exempt a bound host (it would skip the broker).
 pub fn no_proxy(original: &[(String, String)], bound: &[String], aliases: &[String]) -> String {
     let theirs = original
         .iter()
@@ -438,8 +356,6 @@ pub fn no_proxy(original: &[(String, String)], bound: &[String], aliases: &[Stri
     out.join(",")
 }
 
-/// Whether `NO_PROXY` entry `entry` (`*`, a name, `.name`, `*.name`, with
-/// or without `:port`) exempts `host`, as curl and Go read it.
 fn exempts(entry: &str, host: &str) -> bool {
     let entry = entry.to_ascii_lowercase();
     let name = match entry.rsplit_once(':') {
@@ -450,9 +366,6 @@ fn exempts(entry: &str, host: &str) -> bool {
     name.is_empty() || host == name || host.strip_suffix(name).is_some_and(|rest| rest.ends_with('.'))
 }
 
-/// The container env an intercept side sets: both cases of `HTTPS_PROXY`
-/// and `NO_PROXY` ([`no_proxy`], with the services' `aliases`),
-/// `NODE_USE_ENV_PROXY`, and [`CA_VARS`] at the system bundle.
 pub fn intercept_env(intercept: &Intercept, aliases: &[String]) -> Vec<(String, String)> {
     let proxy = format!("http://127.0.0.1:{}", intercept.port);
     let no_proxy = no_proxy(&intercept.proxy_env, &intercept.hosts, aliases);
@@ -467,21 +380,17 @@ pub fn intercept_env(intercept: &Intercept, aliases: &[String]) -> Vec<(String, 
     out
 }
 
-/// The proxy variables of `keys` (remoteEnv's, `--env`'s): set on every
-/// exec, they'd send it around the shared port.
 pub fn proxy_overrides<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
     let routed = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"];
     keys.into_iter().map(String::as_str).filter(|k| routed.contains(k)).collect()
 }
 
-/// `baseUrl`'s value: the listener standing for the claim's first upstream.
 pub fn base_url(claim: &Claim, record: &InstanceClaim) -> Option<String> {
     let wanted = &claim.wiring.base_url.as_ref()?.upstream;
     let l = record.listeners.iter().find(|l| l.upstream == *wanted)?;
     Some(format!("http://127.0.0.1:{}", l.port))
 }
 
-/// The container env `claim` sets: each phantom variable, and `baseUrl`'s.
 pub fn env(claim: &Claim, record: &InstanceClaim) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> =
         claim.wiring.phantom.env.iter().map(|name| (name.clone(), record.phantom.clone())).collect();
@@ -491,12 +400,6 @@ pub fn env(claim: &Claim, record: &InstanceClaim) -> Vec<(String, String)> {
     out
 }
 
-/// `claim`'s phantom files under `home` (the remote user's), owned by
-/// `owner`, plus a warning per file skipped because it lands on or under a
-/// mount or volume target in `targets`: a shared login mounted there would
-/// be overwritten (and every other instance's calls flagged as leaks). The
-/// claim's phantom env still reaches a tool that reads it before the file
-/// (gh's `GH_TOKEN` over its mounted `hosts.yml`).
 pub fn render_files(
     claim: &Claim,
     record: &InstanceClaim,
@@ -530,7 +433,6 @@ pub fn render_files(
     (files, warnings)
 }
 
-/// Whether container path `path` is `target` or below it.
 fn covers(target: &str, path: &str) -> bool {
     let t = target.trim_end_matches('/');
     path == t || path.strip_prefix(t).is_some_and(|rest| rest.starts_with('/'))
@@ -584,7 +486,6 @@ mod tests {
         let other = intercept_of("ghe", serde_json::json!(["example.com", "api.github.com"]), None);
         let err = select(vec![("./gh".into(), intercept("github")), ("./ghe".into(), other)]).unwrap_err().to_string();
         assert!(err.contains("features `./gh` and `./ghe` both intercept `api.github.com`"), "{err}");
-        // A base-URL claim of the same host is no conflict: it has its own listener.
         let base = sentry_cli();
         let shared = intercept_of("x", serde_json::json!([base.pinned.upstreams[0].host.clone()]), None);
         select(vec![("./s".into(), base), ("./x".into(), shared)]).unwrap();
@@ -599,15 +500,12 @@ mod tests {
         let c = &first[0];
         assert_eq!((c.kind.as_str(), c.phantom.as_str()), ("sentry", "sntrys_1"));
         assert_eq!(c.version, sentry_cli().version());
-        // Upstreams in the claim's order; ports from the bottom of the range.
         let got: Vec<(u16, &str)> = c.listeners.iter().map(|l| (l.port, l.upstream.as_str())).collect();
         assert_eq!(got, [(29000, "sentry.io"), (29001, "us.sentry.io"), (29002, "de.sentry.io")]);
 
         let again = plan(&selected, &first, None, None, None, &[], |_| panic!("kept")).unwrap().claims;
         assert_eq!(again, first);
 
-        // A new version drops one upstream and adds one: the others keep
-        // theirs, the new one takes the lowest free port.
         let mut prior = first.clone();
         prior[0].listeners.retain(|l| l.upstream != "us.sentry.io");
         let next = plan(&selected, &prior, None, None, None, &[], counter()).unwrap().claims;
@@ -615,7 +513,6 @@ mod tests {
         assert_eq!(got, [(29000, "sentry.io"), (29001, "us.sentry.io"), (29002, "de.sentry.io")]);
         assert_eq!(next[0].phantom, "sntrys_1");
 
-        // A phantom without the claim's head is minted again.
         let mut odd = first.clone();
         odd[0].phantom = "other_x".into();
         assert_eq!(plan(&selected, &odd, None, None, None, &[], counter()).unwrap().claims[0].phantom, "sntrys_1");
@@ -634,7 +531,6 @@ mod tests {
         assert!(first.claims[1].listeners.is_empty() && first.claims[2].listeners.is_empty());
         assert_eq!(git_hosts(&first.claims), ["github.com"]);
         assert!(first.claims[0].git_hosts.is_empty());
-        // git's host stays off the shared port (git-gateway gives git its own).
         assert_eq!(
             first.proxy,
             Some(ProxyPort {
@@ -644,8 +540,6 @@ mod tests {
         );
         assert_eq!(first.git, Some(ProxyPort { port: 29004, hosts: vec!["github.com".into()] }));
 
-        // A rebuild whose sentry claim gained an upstream: both proxy ports
-        // keep their numbers, the new listener takes the next free one.
         let mut prior = first.claims.clone();
         prior[0].listeners.retain(|l| l.upstream != "de.sentry.io");
         let next = plan(&selected, &prior, Some(29002), Some(29004), None, &[], counter()).unwrap();
@@ -655,10 +549,8 @@ mod tests {
         assert_eq!(added.port, 29003);
         let again = plan(&selected, &first.claims, Some(29003), Some(29004), None, &[], counter()).unwrap();
         assert_eq!((again.proxy, again.git), (first.proxy.clone(), first.git.clone()));
-        // An instance from before git's port gets one, the lowest free.
         let upgraded = plan(&selected, &first.claims, Some(29003), None, None, &[], counter()).unwrap();
         assert_eq!(upgraded.git.map(|g| g.port), Some(29004));
-        // A kept git port out of the range is replaced.
         let moved = plan(&selected, &first.claims, Some(29003), Some(80), None, &[], counter()).unwrap();
         assert_eq!(moved.git.map(|g| g.port), Some(29004));
 
@@ -666,7 +558,6 @@ mod tests {
         let planned = plan(&[("./g".into(), git_only)], &[], Some(29000), Some(29001), None, &[], counter()).unwrap();
         assert_eq!(planned.proxy, Some(ProxyPort { port: 29000, hosts: vec![] }));
         assert_eq!(planned.git, Some(ProxyPort { port: 29001, hosts: vec!["github.com".into()] }));
-        // No git field: no git port, whatever was kept.
         assert_eq!(plan(&selected[2..], &[], None, Some(29001), None, &[], counter()).unwrap().git, None);
     }
 
@@ -768,7 +659,6 @@ mod tests {
         let (files, _) = render_files(&claim, &rec, "/home/dev", "dev", &["/home/devx".into()]);
         assert_eq!(files.len(), 1);
 
-        // The sentry fixture's intercept claim.
         let claim = sentry();
         let planned = plan(&[("./s".into(), claim.clone())], &[], None, None, None, &[], counter()).unwrap();
         let rec = &planned.claims[0];
@@ -779,8 +669,6 @@ mod tests {
         assert_eq!(hosts, ["de.sentry.io", "sentry.io", "us.sentry.io"]);
     }
 
-    /// gh's `hosts.yml` from the github fixture, and the live config's gh
-    /// mount keeping its own.
     #[cfg(unix)]
     #[test]
     fn gh_hosts_yml_renders_unless_mounted() {
@@ -959,11 +847,9 @@ mod tests {
         assert_eq!(planned.caches, npm_and_cargo());
         let again = plan(&[], &[], Some(29007), None, None, &npm_and_cargo(), counter()).unwrap();
         assert_eq!(again.proxy.map(|p| p.port), Some(29007));
-        // No cache host and no claim: no port, whatever was kept.
         let none = plan(&[], &[], Some(29007), None, None, &[], counter()).unwrap();
         assert_eq!((none.proxy, none.caches), (None, Vec::new()));
 
-        // Next to a base-URL claim's listeners.
         let selected = vec![("./s".to_string(), sentry_cli())];
         let planned = plan(&selected, &[], None, None, None, &npm_and_cargo(), counter()).unwrap();
         assert_eq!(planned.proxy.map(|p| (p.port, p.hosts)), Some((29003, npm_and_cargo())));
@@ -987,7 +873,6 @@ mod tests {
         );
         assert_eq!(brokerfile::parse(&text), Ok(spec));
 
-        // A claim host on the same port keeps its 503: only the cache hosts fall back.
         let mixed = Intercept {
             hosts: vec!["api.github.com".into(), "registry.npmjs.org".into()],
             caches: vec!["registry.npmjs.org".into()],
@@ -1008,7 +893,6 @@ mod tests {
         );
         let selected = vec![("./npm".to_string(), npm)];
         let planned = plan(&selected, &[], None, None, None, &npm_and_cargo(), counter()).unwrap();
-        // Bound once; the claim's git host stays on git's port alone.
         assert_eq!(planned.proxy.unwrap().hosts, ["index.crates.io", "registry.npmjs.org"]);
         assert_eq!(planned.git.unwrap().hosts, ["static.crates.io"]);
         assert_eq!(planned.caches, ["index.crates.io"]);

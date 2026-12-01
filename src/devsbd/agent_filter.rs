@@ -12,7 +12,11 @@
 //! and the agent; [`Gate`] is what a bridge holds for an instance with a
 //! git-host claim. It runs where the relay ends, on the instance's host, so
 //! a remote instance's agent arriving over `AGENT` streams is filtered
-//! there, against that host's `known_hosts`.
+//! there, against that host's `known_hosts`, never the container's, where the
+//! sandbox could plant a key under a destination's name. `ssh-keygen` runs per
+//! lookup, so a rotated host key is followed, and a [`Gate`] reads the
+//! sandbox's `ssh-keys` per connection, so a config edit applies to the next
+//! one without a rebuild.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -36,12 +40,9 @@ const SESSION_BIND: &[u8] = b"session-bind@openssh.com";
 const USERAUTH_REQUEST: u8 = 50;
 const SSHSIG_MAGIC: &[u8] = b"SSHSIG";
 const GIT_NAMESPACE: &[u8] = b"git";
-/// OpenSSH's `AGENT_MAX_LEN`.
-const MAX_MESSAGE: usize = 256 * 1024;
-/// OpenSSH's `AGENT_MAX_SESSION_IDS`.
-const MAX_BINDS: usize = 16;
+const OPENSSH_AGENT_MAX_LEN: usize = 256 * 1024;
+const OPENSSH_AGENT_MAX_SESSION_IDS: usize = 16;
 
-/// SSH wire reads (RFC 4251 §5) over a borrowed buffer.
 struct Wire<'a>(&'a [u8]);
 
 impl<'a> Wire<'a> {
@@ -78,24 +79,16 @@ fn put_string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
 }
 
-/// Where a destination's host keys come from: the filtering host's own
-/// `known_hosts`, never the container's, where the sandbox could plant a
-/// key under the destination's name.
 pub trait KnownHosts {
-    /// `host`'s key blobs, revoked ones dropped; `Err` when the lookup
-    /// couldn't run.
     fn keys(&self, host: &str) -> Result<Vec<Vec<u8>>, String>;
 }
 
-/// `ssh-keygen -F <host> -f <file>` over each file that exists, run per
-/// lookup so a rotated host key is followed.
 pub struct SshKeygen {
     pub program: PathBuf,
     pub files: Vec<PathBuf>,
 }
 
 impl SshKeygen {
-    /// The files OpenSSH's client reads by default.
     pub fn for_host_user() -> SshKeygen {
         let mut files: Vec<PathBuf> =
             std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".ssh/known_hosts")).into_iter().collect();
@@ -115,7 +108,6 @@ impl KnownHosts for SshKeygen {
                 .stderr(Stdio::null())
                 .output()
                 .map_err(|e| format!("`ssh-keygen -F` didn't run: {e}"))?;
-            // Exit 1 is "not found"; its output is empty either way.
             found.push_str(&String::from_utf8_lossy(&out.stdout));
             found.push('\n');
         }
@@ -123,9 +115,6 @@ impl KnownHosts for SshKeygen {
     }
 }
 
-/// The key blobs in `ssh-keygen -F`'s output (`known_hosts` lines, `#`
-/// comments), but `@revoked` ones; `@cert-authority` lines are skipped:
-/// a certificate host key never matches a plain one.
 pub fn parse_known_hosts(out: &str) -> Vec<Vec<u8>> {
     let (mut keys, mut revoked) = (Vec::new(), Vec::new());
     for line in out.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -143,10 +132,6 @@ pub fn parse_known_hosts(out: &str) -> Vec<Vec<u8>> {
     keys
 }
 
-/// Checks `signature` (SSH signature encoding) by `hostkey` (a key blob)
-/// over `data`. ed25519, ecdsa nistp256/384 and rsa-sha2-256/512; the rest
-/// (nistp521, ssh-rsa's SHA-1, certificates, security keys) is refused with
-/// its name: OpenSSH negotiates one of the checked ones by default.
 pub fn verify(hostkey: &[u8], data: &[u8], signature: &[u8]) -> Result<(), String> {
     use ring::signature as sig;
     let mut key = Wire(hostkey);
@@ -203,14 +188,12 @@ pub fn verify(hostkey: &[u8], data: &[u8], signature: &[u8]) -> Result<(), Strin
     }
 }
 
-/// An mpint as `width` big-endian bytes.
 fn fixed_width(mpint: &[u8], width: usize) -> Option<Vec<u8>> {
     let digits: Vec<u8> = mpint.iter().skip_while(|&&b| b == 0).copied().collect();
     let pad = width.checked_sub(digits.len())?;
     Some([vec![0; pad], digits].concat())
 }
 
-/// One verified `session-bind@openssh.com`.
 #[derive(Debug, Clone)]
 struct Bind {
     hostkey: Vec<u8>,
@@ -218,18 +201,13 @@ struct Bind {
     forwarding: bool,
 }
 
-/// What to do with one client request.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Pass it to the agent, its answer back as is.
     Forward,
-    /// Pass it to the agent, its answer back through [`Filter::identities`].
     Identities,
-    /// Answer [`FAILURE`]; the reason goes to the user.
     Refuse(String),
 }
 
-/// One agent connection's filter.
 pub struct Filter<K> {
     keys: Vec<SshKey>,
     git_hosts: Vec<String>,
@@ -239,13 +217,10 @@ pub struct Filter<K> {
 }
 
 impl<K: KnownHosts> Filter<K> {
-    /// `keys`: the sandbox's `ssh-keys`; `git_hosts`: its claims' git hosts,
-    /// for messages.
     pub fn new(keys: Vec<SshKey>, git_hosts: Vec<String>, known: K) -> Filter<K> {
         Filter { keys, git_hosts, known, binds: Vec::new(), looked_up: HashMap::new() }
     }
 
-    /// `msg`: one request, its type byte first.
     pub fn request(&mut self, msg: &[u8]) -> Step {
         let mut w = Wire(msg);
         match w.u8() {
@@ -259,8 +234,6 @@ impl<K: KnownHosts> Filter<K> {
         }
     }
 
-    /// The agent's answer to a key listing, keeping the named keys. Not an
-    /// identities answer (a failure): as is; malformed: [`FAILURE`].
     pub fn identities(&self, answer: &[u8]) -> Vec<u8> {
         let mut w = Wire(answer);
         if w.u8() != Some(IDENTITIES_ANSWER) {
@@ -396,11 +369,10 @@ impl<K: KnownHosts> Filter<K> {
         if !w.done() {
             return Step::Refuse("a malformed session-bind".into());
         }
-        // As OpenSSH's agent: a connection bound for a login is done binding.
         if self.binds.last().is_some_and(|b| !b.forwarding) {
             return Step::Refuse("a session-bind after one for a login".into());
         }
-        if self.binds.len() >= MAX_BINDS {
+        if self.binds.len() >= OPENSSH_AGENT_MAX_SESSION_IDS {
             return Step::Refuse("too many session-binds on one connection".into());
         }
         if let Err(why) = verify(hostkey, session_id, signature) {
@@ -411,8 +383,6 @@ impl<K: KnownHosts> Filter<K> {
     }
 }
 
-/// An SSHSIG signed-data blob's namespace (`ssh-keygen -Y sign`'s
-/// preamble), `None` for anything else.
 fn sshsig_namespace(data: &[u8]) -> Option<&[u8]> {
     let mut w = Wire(data.strip_prefix(SSHSIG_MAGIC)?);
     let namespace = w.string()?;
@@ -423,11 +393,9 @@ fn sshsig_namespace(data: &[u8]) -> Option<&[u8]> {
 struct Userauth<'a> {
     session_id: &'a [u8],
     key: &'a [u8],
-    /// `publickey-hostbound-v00@openssh.com`'s server host key.
     hostkey: Option<&'a [u8]>,
 }
 
-/// A publickey `SSH_MSG_USERAUTH_REQUEST` as signed (RFC 4252 §7).
 fn parse_userauth(data: &[u8]) -> Option<Userauth<'_>> {
     let mut w = Wire(data);
     let session_id = w.string()?;
@@ -448,7 +416,6 @@ fn parse_userauth(data: &[u8]) -> Option<Userauth<'_>> {
     w.done().then_some(Userauth { session_id, key, hostkey })
 }
 
-/// One length-prefixed message; `None` at a clean end.
 fn read_message(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len) {
@@ -457,7 +424,7 @@ fn read_message(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
         Err(e) => return Err(e),
     }
     let n = u32::from_be_bytes(len) as usize;
-    if n == 0 || n > MAX_MESSAGE {
+    if n == 0 || n > OPENSSH_AGENT_MAX_LEN {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "agent message length out of range"));
     }
     let mut msg = vec![0u8; n];
@@ -472,9 +439,6 @@ fn write_message(w: &mut impl Write, msg: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
-/// Serves `client`'s requests through `filter` until it hangs up: the
-/// protocol is one answer per request, in order, so one at a time.
-/// `report` gets each refusal's reason.
 pub fn relay<K: KnownHosts>(
     client: &mut (impl Read + Write),
     agent: &mut (impl Read + Write),
@@ -501,9 +465,6 @@ pub fn relay<K: KnownHosts>(
 
 pub type Report = Arc<dyn Fn(String) + Send + Sync>;
 
-/// A bridge's filter for an instance with a git-host claim: the sandbox's
-/// `ssh-keys` are read from its config per connection, like the broker's
-/// `access`, so an edit applies to the next connection without a rebuild.
 pub struct Gate {
     git_hosts: Vec<String>,
     config_dir: Option<PathBuf>,
@@ -512,7 +473,6 @@ pub struct Gate {
 }
 
 impl Gate {
-    /// `None` without a git-host claim: the agent passes as is.
     pub fn for_instance(info: &Instance, report: Report) -> Option<Gate> {
         let git_hosts = crate::credentials::instance::git_hosts(&info.claims);
         (!git_hosts.is_empty()).then(|| Gate {
@@ -529,7 +489,6 @@ impl Gate {
         Ok(resolved.properties.ssh_keys.unwrap_or_default())
     }
 
-    /// One agent connection, on its own thread, until either end hangs up.
     pub fn serve(&self, client: UnixStream, agent: UnixStream) {
         let keys = self.keys().unwrap_or_else(|e| {
             (self.report)(format!("ssh-agent: offering no keys, the sandbox's `ssh-keys` didn't load: {e:#}"));

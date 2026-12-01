@@ -13,9 +13,6 @@ use crate::tui::spec;
 
 use super::{App, PortRequest, Tab};
 
-/// `action`'s typed names as row keys (`remote::resolve`): a bare name
-/// unique across machines, `box/web`, `@/web`. `services`: a `rebuild`
-/// names a service (the Services tab). `Err`: the line to show.
 fn resolve_action(s: &crate::snapshot::Snapshot, action: PromptAction, services: bool) -> Result<PromptAction, String> {
     use remote::{Kind, resolve};
     let inst = |name: String| resolve(s, &name, Kind::Instance);
@@ -45,13 +42,6 @@ fn resolve_action(s: &crate::snapshot::Snapshot, action: PromptAction, services:
     })
 }
 
-/// `port`'s instance and `--service` as keys on one machine. The instance
-/// names the machine (`port box/web --service db`: box's `db`, the CLI's
-/// rule); a qualified `--service box/db` puts a bare instance there too
-/// (`port web --service box/db` is `box/web`), so the Services tab's
-/// prefill for a service nobody uses yet still says where. A service on
-/// another machine than the instance is an error. An empty instance (a
-/// service-only forward) resolves the service like any name.
 fn resolve_port(s: &crate::snapshot::Snapshot, instance: &str, service: Option<&str>) -> Result<(String, Option<String>), String> {
     use crate::serve::machines::{Where, parse_name};
     use remote::{Kind, resolve};
@@ -85,11 +75,6 @@ fn resolve_port(s: &crate::snapshot::Snapshot, instance: &str, service: Option<&
     Ok((key, service))
 }
 
-/// A resolved `port` (keys from [`resolve_port`]) as the request: bare names
-/// on the machine the keys name, plus that machine's config root (the
-/// instance's, else the service's: `remote::instance_route` /
-/// `service_route`). A machine without a known root (no snapshot rows of
-/// it yet) is the status line to show.
 pub(super) fn port_request(
     s: Option<&crate::snapshot::Snapshot>,
     instance: &str,
@@ -120,17 +105,11 @@ pub(super) fn port_request(
 }
 
 impl App {
-    /// Open the command prompt, loading persisted history. Clears any status.
     pub(super) fn open_prompt(&mut self) {
         self.status = None;
         self.prompt = Some(Prompt::new(crate::tui::prompt::load_history()));
     }
 
-    /// `r` (Instances tab): open the prompt pre-filled `run <sandbox> ` for the
-    /// sandbox under the cursor (a sandbox / empty node's sandbox, or the sandbox
-    /// behind an instance). The orphan group, its children, and no selection fall
-    /// back to a plain empty prompt (identical to `:`). The name is written
-    /// as it resolves back (`remote::typed`: `@/s` when a machine has an `s`).
     fn open_run_prompt(&mut self) {
         self.status = None;
         let sandbox = self.snapshot.as_ref().and_then(|snapshot| {
@@ -153,10 +132,6 @@ impl App {
         });
     }
 
-    /// `r` (Instances tab): rename the instance under the cursor (or its process
-    /// row's parent) via the command prompt pre-filled `rename <instance> `.
-    /// Sandbox / empty / orphan-group selections have no instance, so they fall
-    /// back to [`Self::open_run_prompt`] — `r` keeps its run behavior there.
     pub(super) fn open_rename_or_run_prompt(&mut self) {
         let Some(key) = self.selected_instance_name() else {
             self.open_run_prompt();
@@ -171,10 +146,6 @@ impl App {
         self.prompt = Some(Prompt::with_input(history, format!("rename {name} ")));
     }
 
-    /// `p` (Instances tab): open the prompt prefilled `port <instance> ` for the
-    /// instance under the cursor (or a process row's parent), cursor at the end.
-    /// Sandbox / empty / orphan-group selections have no instance, so `p` is a
-    /// no-op there (nothing to forward from).
     pub(super) fn open_port_prompt_instance(&mut self) {
         let Some(name) = self.selected_instance_name() else {
             return;
@@ -182,10 +153,6 @@ impl App {
         self.open_port_prompt_for(&name);
     }
 
-    /// The prompt prefilled `port <name> `, whatever is selected (the Inbox
-    /// thread pane's `p` targets the thread's child). `key` written as it
-    /// resolves back (`remote::typed`): `port box/web `, or `port @/web `
-    /// when a machine has a `web` too.
     pub(super) fn open_port_prompt_for(&mut self, key: &str) {
         let name = match &self.snapshot {
             Some(s) => remote::typed(s, key, remote::Kind::Instance),
@@ -196,17 +163,6 @@ impl App {
         self.prompt = Some(Prompt::with_input(history, format!("port {name} ")));
     }
 
-    /// `p` (Services tab): open the prompt prefilled `port <instance> --service
-    /// <svc> ` for the selected service, using its first `used_by` instance as the
-    /// instance slot (a global service reached via a named instance works because
-    /// the resolver falls back to another referencing instance). With no user, the
-    /// instance slot is left blank for the user to fill.
-    ///
-    /// A machine's service: `port box/<user> --service <svc> ` (the instance
-    /// key names the machine, as everywhere), or with no user `port  --service
-    /// box/<svc> `, the qualified service putting the instance typed next on
-    /// that machine ([`resolve_port`]). A local name a machine also has is
-    /// `@/` (`remote::typed`), so the line isn't ambiguous.
     pub(super) fn open_port_prompt_service(&mut self) {
         let Some((s, row)) = self.snapshot.as_ref().and_then(|s| Some((s, s.services.get(self.selected())?))) else {
             return;
@@ -222,23 +178,14 @@ impl App {
             Some(Prompt::with_input(history, format!("port {instance} --service {svc} ")));
     }
 
-    /// Hand a forward to the event loop and show the Ports tab, where it
-    /// appears. Shared by the `port` prompt and the Inbox `forward` host
-    /// action, so both start forwards the same way. The tab is set directly,
-    /// not via `set_tab`: a focused Inbox thread stays focused for the way back.
     pub(super) fn request_port(&mut self, req: PortRequest) {
         self.status = Some(format!("forwarding {} …", req.spec));
         self.pending_port = Some(req);
         self.tab = Tab::Ports;
     }
 
-    /// Key handling while the prompt is open. `esc` cancels, `enter` parses
-    /// (a parse error stays inline and keeps the prompt open), `tab` completes,
-    /// everything else edits the line. Assumes `self.prompt` is `Some`.
     pub(super) fn on_key_prompt(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        // Candidate lists are read here (config/snapshot) so the prompt stays
-        // data-agnostic; computed only on tab.
         match key.code {
             KeyCode::Esc => {
                 self.prompt = None;
@@ -251,7 +198,6 @@ impl App {
                     return;
                 };
                 if let Some(action) = prompt.parse() {
-                    // Typed names (`web`, `box/web`, `@/web`) as row keys.
                     let services = self.tab == Tab::Services;
                     let action = match &self.snapshot {
                         Some(s) => match resolve_action(s, action, services) {
@@ -265,10 +211,6 @@ impl App {
                     };
                     let line = prompt.input().to_string();
                     crate::tui::prompt::append_history(&line);
-                    // `port` is not a suspending action: it goes to the daemon
-                    // worker via `pending_port`, and the TUI stays up on
-                    // the Ports tab. Handled before the generic `pending_action`
-                    // path so the loop never suspends the screen for it.
                     if let PromptAction::Port { instance, service, address, spec } = action {
                         self.prompt = None;
                         match port_request(self.snapshot.as_ref(), &instance, service.as_deref(), address, spec) {
@@ -282,12 +224,7 @@ impl App {
                         self.reopen_access();
                         return;
                     }
-                    // `rebuild`/`recreate` parses tab-agnostically as an instance
-                    // action; on the Services tab it targets the named service
-                    // instead. Rewrite here where the tab is known, keeping the
-                    // parser pure.
                     let action = match action {
-                        // `force` is dropped: service rebuild always recreates.
                         PromptAction::Rebuild { instance, .. } if self.tab == Tab::Services => {
                             PromptAction::ServiceRebuild { name: instance }
                         }
@@ -301,9 +238,6 @@ impl App {
                 let instances = self.instance_names();
                 let services = self.service_names();
                 let tab = self.tab;
-                // From the snapshot's sandbox rows, never the config: names
-                // for the positional argument, `worktree-branch` for
-                // `--branch` values.
                 let rows = self.snapshot.as_ref().map(|s| s.sandboxes.as_slice()).unwrap_or_default();
                 let sandboxes = self.snapshot.as_ref().map(|s| remote::candidates(s, remote::Kind::Sandbox)).unwrap_or_default();
                 let branches = Self::worktree_branches(rows);
@@ -347,16 +281,10 @@ impl App {
         }
     }
 
-    /// Each sandbox's resolved `worktree-branch`, for `--branch` values; a
-    /// sandbox without one (or that doesn't resolve) gets the default.
     fn worktree_branches(rows: &[SandboxRow]) -> BTreeMap<String, String> {
         rows.iter().filter_map(|r| Some((remote::sandbox_key(r), r.worktree_branch.clone()?))).collect()
     }
 
-    /// Each instance's allowed profiles (its sandbox row's, `remote::
-    /// instance_sandbox`), for `profile`'s second argument: keyed by the
-    /// name as completion writes it (`remote::typed`), and by the bare name
-    /// too where that resolves to the same instance.
     fn instance_profiles(s: &crate::snapshot::Snapshot) -> BTreeMap<String, Vec<String>> {
         let mut out = BTreeMap::new();
         for r in &s.instances {
@@ -370,20 +298,7 @@ impl App {
         out
     }
 
-    /// Candidate list for the token at `idx` of the whitespace-split `tokens`
-    /// (the token being completed is absent when empty). Command names for the
-    /// first token; everything past it walks the command's [`spec::CommandSpec`]:
-    /// the value of the preceding flag, the spec's unused flags on a `-` stem,
-    /// the next unconsumed positional, and — once the positionals are filled —
-    /// the unused flags again. Trailing argv (`exec`) gets no candidates.
-    ///
-    /// [`spec::ArgValue::Branch`] offers the branch the run would use anyway
-    /// (the sandbox's `worktree-branch`, else the default pattern) so the user
-    /// edits a base instead of typing from scratch; `${…}` variables stay
-    /// unsubstituted, exactly as `run` would receive them.
-    /// [`spec::ArgValue::Profile`] offers the allowed profiles of the
-    /// instance on the line (`profiles`: [`Self::instance_profiles`]).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "the completer stays a pure function of the line and the snapshot's candidate lists, each passed apart")]
     fn candidates_for(
         tab: Tab,
         idx: usize,
@@ -429,7 +344,6 @@ impl App {
                 spec::ArgValue::Free => Vec::new(),
             }
         };
-        // Value position: the previous token is a value-taking flag.
         if let Some(value) = tokens
             .get(idx - 1)
             .and_then(|p| cmd_spec.flags.iter().find(|f| f.name == p.as_str()))
@@ -437,8 +351,6 @@ impl App {
         {
             return value_candidates(value);
         }
-        // Flags in spec order (the prompt sorts later); one already on the
-        // line — anywhere but at `idx` itself — is not re-offered.
         let unused_flags = || -> Vec<String> {
             cmd_spec
                 .flags
@@ -458,15 +370,11 @@ impl App {
             return value_candidates(value);
         }
         if cmd_spec.trailing {
-            return Vec::new(); // verbatim argv: no candidates
+            return Vec::new();
         }
         unused_flags()
     }
 
-    /// Positional tokens already on the line: tokens after the command that
-    /// are neither a known flag, a value-taking flag's value, nor the token
-    /// currently being completed (at index `skip`). For `trailing` specs the
-    /// argv after the positionals is not scanned.
     fn consumed_positionals<'a>(
         cmd_spec: &spec::CommandSpec,
         tokens: &'a [String],
@@ -491,8 +399,6 @@ impl App {
         out
     }
 
-    /// Instance names from the latest snapshot (empty until one lands), a
-    /// machine's qualified (`box/web-2`).
     fn instance_names(&self) -> Vec<String> {
         self.snapshot.as_ref().map(|s| remote::candidates(s, remote::Kind::Instance)).unwrap_or_default()
     }
@@ -501,14 +407,10 @@ impl App {
         self.snapshot.as_ref().map(|s| remote::candidates(s, remote::Kind::Service)).unwrap_or_default()
     }
 
-    /// Take the pending action for the event loop to execute, if any: one
-    /// the identity modal released first, else the queued one, unless that
-    /// opens the identity modal (`identity.rs`), which then holds it.
     pub fn take_pending_action(&mut self) -> Option<PromptAction> {
         if let Some(action) = self.cleared_action.take() {
             return Some(action);
         }
-        // A build verb on a sandbox using /root asks first (`identity.rs`).
         let action = self.pending_action.take()?;
         self.identity_gate(action)
     }
@@ -529,7 +431,6 @@ mod tests {
             app.on_key(key(KeyCode::Char(c)));
         }
         app.on_key(key(KeyCode::Enter));
-        // Routed to pending_port (worker), never pending_action (suspend path).
         assert_eq!(app.take_pending_action(), None);
         assert_eq!(
             app.take_pending_port(),
@@ -539,9 +440,6 @@ mod tests {
         assert_eq!(app.status.as_deref(), Some("forwarding 3000 …"));
     }
 
-    /// Typed names resolve across machines: a bare one when unique, `box/`
-    /// and `@/` where they say; an ambiguous one keeps the prompt open with
-    /// the qualified names. Completion offers a machine's rows qualified.
     #[test]
     fn prompt_names_resolve_across_machines() {
         let submit = |app: &mut App, line: &str| {
@@ -562,7 +460,6 @@ mod tests {
             submit(&mut app, "run box/s"),
             Some(PromptAction::Run { sandbox: "box/s".into(), name: None, branch: None, base: None, place: false })
         );
-        // Unique across machines: bare is enough.
         let mut s = app.snapshot.clone().unwrap();
         s.instances.retain(|r| !(r.machine.is_none() && r.name == "inst1"));
         app.set_snapshot(s);
@@ -579,9 +476,6 @@ mod tests {
         assert_eq!(got, instances);
     }
 
-    /// `profile`'s second argument completes the allowed profiles of the
-    /// instance named first, each machine's from its own sandbox row; the
-    /// line submits as `instances.setProfile`'s action.
     #[test]
     fn profile_completes_the_named_instances_profiles() {
         let mut app = machine_app();
@@ -613,11 +507,9 @@ mod tests {
         );
     }
 
-    /// `r` and tab write a name a machine also has qualified, so the line
-    /// submits instead of failing as ambiguous.
     #[test]
     fn r_and_tab_qualify_names_on_several_machines() {
-        let mut app = machine_app(); // tree: s, inst0, inst1, box's s, inst0, inst1
+        let mut app = machine_app();
         app.on_key(key(KeyCode::Char('r')));
         assert_eq!(prompt(&app).input(), "run @/s ");
         app.on_key(key(KeyCode::Enter));
@@ -636,7 +528,6 @@ mod tests {
         assert_eq!(prompt(&app).input(), "run box/s ");
         app.prompt = None;
 
-        // A bare stem completes to `@/` first, then the machine's.
         app.on_key(key(KeyCode::Char(':')));
         type_line(&mut app, "run s");
         app.on_key(key(KeyCode::Tab));
@@ -650,8 +541,6 @@ mod tests {
         assert_eq!(prompt(&app).input(), "stop box/inst0");
         app.prompt = None;
 
-        // `p` too: on the local inst0, and on a local service whose name
-        // and first user a machine also has.
         app.set_tab(Tab::Instances);
         for _ in 0..3 {
             app.on_key(key(KeyCode::Up));
@@ -724,9 +613,6 @@ mod tests {
         }
     }
 
-    /// A machine's instance forwards like a local one: `p` prefills its key,
-    /// and the request carries the machine, its root there, and the bare
-    /// name on it.
     #[test]
     fn port_on_a_machines_instance_carries_its_route() {
         let mut app = machine_app();
@@ -736,7 +622,6 @@ mod tests {
         assert_eq!(app.take_pending_port(), Some(boxed("inst0", None, "3000")));
         assert_eq!(app.tab, Tab::Ports);
 
-        // `p` on box's inst0 (the tree: s, inst0, inst1, then box's s, inst0).
         app.set_tab(Tab::Instances);
         for _ in 0..4 {
             app.on_key(key(KeyCode::Down));
@@ -748,8 +633,6 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.take_pending_port(), Some(boxed("inst0", Some("db"), "5432")));
 
-        // A qualified service puts a bare instance on its machine; one on
-        // another machine than the instance is refused inline.
         app.on_key(key(KeyCode::Char(':')));
         type_line(&mut app, "port inst1 --service box/db 5432");
         app.on_key(key(KeyCode::Enter));
@@ -761,16 +644,12 @@ mod tests {
         assert_eq!(prompt(&app).error.as_deref(), Some("`--service box/db` isn't on the machine of `inst1`"));
     }
 
-    /// The Services tab's `p` on a machine's service: the prefill names the
-    /// machine (through its first user, else the service) and round-trips
-    /// to a request routed there.
     #[test]
     fn port_on_a_machines_service_round_trips() {
         let mut app = machine_app();
         app.set_tab(Tab::Services);
         app.on_key(key(KeyCode::Char('p')));
         assert_eq!(prompt(&app).input(), "port  --service box/db ");
-        // The user fills the instance slot with a bare name: box's.
         app.on_key(key(KeyCode::Home));
         for _ in 0..5 {
             app.on_key(key(KeyCode::Right));
@@ -792,8 +671,6 @@ mod tests {
         assert_eq!(app.take_pending_port(), Some(boxed("inst0", Some("db"), "5432")));
     }
 
-    /// A service-only forward (no instance, from code) on a machine still
-    /// carries the machine and root; a machine with no known root is refused.
     #[test]
     fn service_only_port_requests_route_by_the_service() {
         let app = machine_app();
@@ -854,7 +731,7 @@ mod tests {
     #[test]
     fn p_on_instance_prefills_port_prompt() {
         let mut app = new_app();
-        app.set_snapshot(snapshot_with(1)); // [Sandbox(0), inst0]
+        app.set_snapshot(snapshot_with(1));
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('p')));
         let p = prompt(&app);
@@ -865,7 +742,7 @@ mod tests {
     #[test]
     fn p_on_sandbox_is_noop() {
         let mut app = new_app();
-        app.set_snapshot(snapshot_with(1)); // cursor on Sandbox(0)
+        app.set_snapshot(snapshot_with(1));
         app.on_key(key(KeyCode::Char('p')));
         assert!(app.prompt.is_none());
     }
@@ -878,14 +755,13 @@ mod tests {
         app.set_snapshot(snap);
         app.tab = Tab::Services;
         app.on_key(key(KeyCode::Char('p')));
-        // First used_by instance fills the instance slot; service via --service.
         assert_eq!(prompt(&app).input(), "port api --service svc ");
     }
 
     #[test]
     fn p_on_service_without_used_by_leaves_instance_blank() {
         let mut app = new_app();
-        app.set_snapshot(service_snapshot(Vec::new())); // used_by empty
+        app.set_snapshot(service_snapshot(Vec::new()));
         app.tab = Tab::Services;
         app.on_key(key(KeyCode::Char('p')));
         assert_eq!(prompt(&app).input(), "port  --service svc ");
@@ -894,7 +770,7 @@ mod tests {
     #[test]
     fn r_on_sandbox_prefills_run() {
         let mut app = new_app();
-        app.set_snapshot(snapshot_with(1)); // [Sandbox(0), inst0], cursor on sandbox
+        app.set_snapshot(snapshot_with(1));
         app.on_key(key(KeyCode::Char('r')));
         let p = prompt(&app);
         assert_eq!(p.input(), "run s ");
@@ -904,7 +780,7 @@ mod tests {
     #[test]
     fn r_on_empty_marker_prefills_run() {
         let mut app = new_app();
-        app.set_snapshot(snapshot_with(0)); // [Sandbox(0), Empty(0)]
+        app.set_snapshot(snapshot_with(0));
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.selected_node(), Some(Node::Empty(0)));
         app.on_key(key(KeyCode::Char('r')));
@@ -914,7 +790,7 @@ mod tests {
     #[test]
     fn r_on_instance_prefills_rename() {
         let mut app = new_app();
-        app.set_snapshot(snapshot_with(2)); // [Sandbox(0), inst0, inst1]
+        app.set_snapshot(snapshot_with(2));
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.selected_node(), Some(Node::Instance(0)));
         app.on_key(key(KeyCode::Char('r')));
@@ -924,7 +800,7 @@ mod tests {
     #[test]
     fn r_on_orphans_gives_empty_prompt() {
         let mut app = new_app();
-        app.set_snapshot(orphan_snapshot()); // [Orphans, inst0], cursor on Orphans
+        app.set_snapshot(orphan_snapshot());
         assert_eq!(app.selected_node(), Some(Node::Orphans));
         app.on_key(key(KeyCode::Char('r')));
         assert_eq!(prompt(&app).input(), "");
@@ -939,8 +815,6 @@ mod tests {
 
     #[test]
     fn prefilled_prompt_history_up_stashes_prefill() {
-        // Seed one history entry, prefill, then Up shows history and Down restores
-        // the prefill as the stashed live line.
         let mut app = new_app();
         app.set_snapshot(snapshot_with(1));
         app.prompt = Some(Prompt::with_input(vec!["run other".into()], "run s ".into()));
@@ -960,8 +834,6 @@ mod tests {
             app.on_key(key(KeyCode::Char(c)));
         }
         app.on_key(key(KeyCode::Enter));
-        // On the Services tab, `rebuild <name>` targets the service, not an
-        // instance.
         assert_eq!(
             app.take_pending_action(),
             Some(PromptAction::ServiceRebuild { name: "db".into() }),
@@ -1027,7 +899,6 @@ mod tests {
 
     #[test]
     fn run_candidates_branch_value_offers_default() {
-        // As the snapshot's sandbox rows carry them (`SandboxRow.worktree_branch`).
         let rows = [sandbox_row("api", None), sandbox_row("web", Some("wt/${instance}"))];
         let sandboxes: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
         let branches = App::worktree_branches(&rows);
@@ -1043,8 +914,6 @@ mod tests {
             .is_empty());
     }
 
-    /// Tab on a `run` line completes the snapshot's sandbox names, with no
-    /// config load (no snapshot yet: none).
     #[test]
     fn tab_completes_sandboxes_from_the_snapshot() {
         let mut app = new_app();

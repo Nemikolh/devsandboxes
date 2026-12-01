@@ -5,17 +5,10 @@
 //! ([`host_helper`]), since terminals may ignore OSC 52. Pure: the event loop
 //! writes the bytes and spawns the command, since `App` stays I/O-free.
 
-/// Most text one copy sends. Terminals cap the payload (xterm-likes ~100 KB),
-/// and a runaway selection shouldn't stall the tty; the caller says when a
-/// copy was cut (see [`cap`]).
 pub const MAX_COPY: usize = 1 << 20;
 
-/// [`MAX_COPY`] as base64 length: the bound on an OSC 52 payload relayed from
-/// a terminal app, which arrives already encoded.
 pub const MAX_COPY_BASE64: usize = MAX_COPY.div_ceil(3) * 4;
 
-/// `text` cut to at most [`MAX_COPY`] bytes on a char boundary. The caller
-/// compares lengths to report a cut.
 pub fn cap(text: &str) -> &str {
     if text.len() <= MAX_COPY {
         return text;
@@ -27,15 +20,10 @@ pub fn cap(text: &str) -> &str {
     &text[..end]
 }
 
-/// The OSC 52 "set clipboard" sequence for `text`: `ESC ] 52 ; c ; <base64>
-/// BEL`. Under tmux (`tmux`), wrapped in its DCS passthrough with every ESC
-/// doubled, so tmux hands it to the outer terminal instead of eating it.
 pub fn osc52(text: &str, tmux: bool) -> Vec<u8> {
     osc52_base64(base64(text.as_bytes()).as_bytes(), tmux)
 }
 
-/// [`osc52`] for a payload that is already base64, as relayed from an app in
-/// the integrated terminal: passed through untouched, never re-encoded.
 pub fn osc52_base64(b64: &[u8], tmux: bool) -> Vec<u8> {
     let mut seq = b"\x1b]52;c;".to_vec();
     seq.extend_from_slice(b64);
@@ -54,10 +42,6 @@ pub fn osc52_base64(b64: &[u8], tmux: bool) -> Vec<u8> {
     out
 }
 
-/// The host clipboard command a local dashboard also pipes each copy to, so
-/// a copy lands even when the outer terminal ignores OSC 52 (iTerm2 does by
-/// default). `None` over ssh, where the host clipboard is the remote's and
-/// OSC 52 is the only way to the user. `env`: a variable's value, if set.
 pub fn host_helper(os: &str, env: impl Fn(&str) -> Option<String>) -> Option<(&'static str, &'static [&'static str])> {
     let set = |k: &str| env(k).is_some_and(|v| !v.is_empty());
     if ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"].into_iter().any(set) {
@@ -71,8 +55,6 @@ pub fn host_helper(os: &str, env: impl Fn(&str) -> Option<String>) -> Option<(&'
     }
 }
 
-/// Decode standard base64 (padding optional), as an app's OSC 52 payload
-/// arrives; `None` on anything else.
 pub fn decode_base64(b64: &[u8]) -> Option<Vec<u8>> {
     let value = |c: u8| match c {
         b'A'..=b'Z' => Some(c - b'A'),
@@ -97,8 +79,6 @@ pub fn decode_base64(b64: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Standard (RFC 4648 §4) base64 with `=` padding. Inline: one call site
-/// doesn't earn a crate.
 fn base64(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -180,9 +160,8 @@ mod tests {
     }
 
     #[test]
-    fn cap_cuts_on_a_char_boundary() {
+    fn cap_cuts_on_a_char_boundary_dropping_a_straddling_glyph_whole() {
         assert_eq!(cap("short"), "short");
-        // A 3-byte glyph straddling the limit is dropped whole.
         let text = format!("{}日", "a".repeat(MAX_COPY - 1));
         let cut = cap(&text);
         assert_eq!(cut.len(), MAX_COPY - 1);

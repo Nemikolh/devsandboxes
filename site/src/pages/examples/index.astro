@@ -1,4 +1,8 @@
 ---
+// The examples index. Its cards repeat every example's title and description,
+// so search ignores them: those pages are indexed themselves. The closing card
+// spans whatever the last row leaves open (a full row when the cards divide
+// evenly), at both the 3- and 2-column layouts.
 import { getCollection } from 'astro:content';
 import { ArrowRight, ArrowUpRight, Bot, FileCode, FlaskConical, Workflow } from '@lucide/astro';
 import ExampleIcon from '../../components/ExampleIcon.astro';
@@ -10,12 +14,9 @@ import '../../styles/examples.css';
 
 const examples = sortExamples(await getCollection('examples'));
 const total = exampleNumber(examples.length - 1);
-// The closing card takes whatever the last row leaves open (a full row when
-// the cards divide evenly), at both the 3- and 2-column layouts.
 const open = (cols: number) => cols - (examples.length % cols);
 const closingSpans = `--span-3: ${open(3)}; --span-2: ${open(2)}`;
 
-// What every example page contains, in page order.
 const anatomy = [
   { icon: FileCode, label: 'A complete devsandboxes.toml' },
   { icon: FlaskConical, label: 'Commands to try it' },
@@ -53,7 +54,6 @@ const anatomy = [
       </div>
     </header>
 
-    {/* The cards repeat every example's title and description; those pages are indexed themselves. */}
     <section class="examples-list" aria-label="All examples" data-pagefind-ignore>
       <div class="feature-grid examples-grid">
         {
@@ -81,7 +81,6 @@ const anatomy = [
             </a>
           ))
         }
-        {/* Closes the grid: spans the columns the last row leaves open. */}
         <aside class="examples-closing" aria-labelledby="examples-closing-title" style={closingSpans}>
           <p class="examples-closing-kicker">// NEXT STEPS</p>
           <h2 id="examples-closing-title">

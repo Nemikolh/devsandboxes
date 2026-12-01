@@ -8,25 +8,14 @@
 
 use crate::state::FolderRemotes;
 
-/// The only host the repo fence knows: owners get identity rewrites there.
 pub const GITHUB: &str = "github.com";
 
-/// Where the system copy lives, included from `/etc/gitconfig`.
 pub const SYSTEM_FILE: &str = "/etc/gitconfig.d/devsandbox";
 
-/// The credential helper git runs (`!` = through the shell, `get` /
-/// `store` / `erase` appended).
 pub fn helper() -> String {
     format!("!{} credential", crate::devsbd::BIN)
 }
 
-/// The settings, in the order git must read them (each helper list reset
-/// before devsbd's is set): per host `H` of `hosts`, the ssh forms
-/// rewritten to `https://H/`, then per owner in `owners` (as the recorded
-/// URLs spell them; `github.com` only) `https://H/<owner>/` mapped to
-/// itself for fetch and push, so a dotfile's shorter rewrite of
-/// `https://H/` loses to the longer match; then `H`'s proxy, CA bundle and
-/// credential helper.
 pub fn entries(hosts: &[String], owners: &[String], port: u16, bundle: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut set = |k: String, v: String| out.push((k, v));
@@ -47,9 +36,6 @@ pub fn entries(hosts: &[String], owners: &[String], port: u16, bundle: &str) -> 
     out
 }
 
-/// The owners of `records`' GitHub URLs that are in `fence` (normalized
-/// `owner/repo`s), each spelling once, sorted. Aliased ssh hosts aren't
-/// resolved here: those URLs keep their alias, which no rewrite matches.
 pub fn owners<'a>(records: impl IntoIterator<Item = &'a FolderRemotes>, fence: &[String]) -> Vec<String> {
     let mut out: Vec<String> = records
         .into_iter()
@@ -64,7 +50,6 @@ pub fn owners<'a>(records: impl IntoIterator<Item = &'a FolderRemotes>, fence: &
     out
 }
 
-/// Whether `key` is one of git's command-scope variables.
 pub fn is_config_var(key: &str) -> bool {
     let indexed = |prefix: &str| {
         key.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -72,11 +57,6 @@ pub fn is_config_var(key: &str) -> bool {
     key == "GIT_CONFIG_COUNT" || indexed("GIT_CONFIG_KEY_") || indexed("GIT_CONFIG_VALUE_")
 }
 
-/// The command-scope env for `ours` behind `user` (env layers in the order
-/// they apply, last wins): the user's entries first, renumbered from 0
-/// (one without its key or value is dropped: git would refuse the whole
-/// env), then `ours`, then the count. An unparsable user count reads as no
-/// entries, as git would refuse them all.
 pub fn config_env<'a>(
     user: impl IntoIterator<Item = (&'a String, &'a String)>,
     ours: &[(String, String)],
@@ -103,10 +83,6 @@ pub fn config_env<'a>(
     out
 }
 
-/// [`config_env`] for every exec, over `layers` (the image's, containerEnv,
-/// remoteEnv, `--env`), when `exec_keys` (remoteEnv's and `--env`'s, which
-/// each exec sets over the container's env) hold some of git's variables;
-/// else empty, the container's env being enough.
 pub fn exec_config_env<'a>(
     layers: impl IntoIterator<Item = (&'a String, &'a String)>,
     mut exec_keys: impl Iterator<Item = &'a String>,
@@ -118,7 +94,6 @@ pub fn exec_config_env<'a>(
     config_env(layers, ours)
 }
 
-/// `entries` as a gitconfig file, one section per entry so the order holds.
 pub fn system_config(entries: &[(String, String)]) -> String {
     let mut out = String::from("# Written by devsandbox for this sandbox's git-host claim; rewritten at run.\n");
     for (key, value) in entries {
@@ -133,9 +108,6 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// As root, stdin [`system_config`]'s text: written to [`SYSTEM_FILE`]
-/// atomically and included from `/etc/gitconfig` (git honors `include` in
-/// every scope), whose rewrite is atomic too. Exit 3: `/etc` isn't writable.
 pub const SYSTEM_SCRIPT: &str = r#"set -e
 f=/etc/gitconfig.d/devsandbox
 [ -w /etc ] || { echo "/etc isn't writable" >&2; exit 3; }
@@ -178,7 +150,6 @@ mod tests {
         ]);
         assert_eq!(got, want);
         assert_eq!(helper, "!/run/devsandbox/bin/devsbd credential");
-        // Owners are GitHub's: another git host gets none.
         let other = entries(&["git.example".into()], &["Org".into()], 1, "/b");
         assert!(other.iter().all(|(k, _)| !k.contains("Org")), "{other:?}");
         assert_eq!(other.len(), 6);
@@ -214,8 +185,6 @@ mod tests {
                 ("GIT_CONFIG_COUNT", "2"),
             ])
         );
-        // Image layer, then containerEnv overriding the count and one entry;
-        // entry 1 has no value and is dropped, entry 3 is past the count.
         let layers = pairs(&[
             ("GIT_CONFIG_COUNT", "1"),
             ("GIT_CONFIG_KEY_0", "core.editor"),
@@ -288,7 +257,6 @@ mod tests {
         );
     }
 
-    /// git itself reads the file as the env form means it.
     #[test]
     fn git_reads_the_system_copy_like_the_env() {
         let dir = std::env::temp_dir().join(format!("devsandbox-gitcfg-{}", std::process::id()));

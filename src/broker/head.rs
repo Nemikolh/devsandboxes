@@ -15,6 +15,10 @@
 //! `Transfer-Encoding`, `Content-Length`s that differ, a
 //! `Transfer-Encoding` other than exactly one `chunked` (or any on
 //! HTTP/1.0) are refused, as are `Upgrade` and `Connection: upgrade`.
+//!
+//! `read_head` is `None` when a keep-alive connection ends cleanly before a
+//! request starts; `read_raw_head` has the same bounds and CRLF rule and also
+//! reads upstream response heads.
 
 use std::io::{self, BufRead};
 
@@ -76,8 +80,6 @@ impl Target {
     }
 }
 
-/// The name keeps its case (lookups ignore it), the value is bytes
-/// (obs-text is legal) with surrounding whitespace trimmed by httparse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
     pub name: String,
@@ -86,7 +88,6 @@ pub struct Header {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Framing {
-    /// Neither `Content-Length` nor `Transfer-Encoding`: no body.
     Empty,
     Length(u64),
     Chunked,
@@ -99,9 +100,6 @@ pub struct RequestHead {
     pub version: Version,
     pub headers: Vec<Header>,
     pub framing: Framing,
-    /// `Expect: 100-continue` on an HTTP/1.1 request: the caller sends
-    /// `100 Continue` once policy allows the call, or its refusal instead
-    /// (HTTP/1.0's `Expect` is ignored, RFC 9110 10.1.1).
     pub expect_continue: bool,
 }
 
@@ -119,8 +117,6 @@ impl RequestHead {
     }
 }
 
-/// `None` when the connection ends cleanly before a request starts (the
-/// end of a keep-alive connection).
 pub fn read_head<R: BufRead>(r: &mut R) -> io::Result<Option<RequestHead>> {
     match read_raw_head(r)? {
         Some(head) => Ok(Some(parse_head(&head)?)),
@@ -128,8 +124,6 @@ pub fn read_head<R: BufRead>(r: &mut R) -> io::Result<Option<RequestHead>> {
     }
 }
 
-/// A head's bytes through its blank line, with `read_head`'s bounds and
-/// CRLF rule; `broker::upstream` reads response heads with it too.
 pub fn read_raw_head<R: BufRead>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
     let mut head = Vec::new();
     let mut seen = 0usize;
@@ -263,7 +257,6 @@ pub(super) fn parse_decimal(v: &[u8]) -> Option<u64> {
         .try_fold(0u64, |n, d| n.checked_mul(10)?.checked_add(u64::from(d - b'0')))
 }
 
-/// Case-insensitive: policy refuses a request carrying its inject slot twice.
 pub fn header_indices<'a>(headers: &'a [Header], name: &'a str) -> impl Iterator<Item = usize> + 'a {
     headers
         .iter()
@@ -283,7 +276,6 @@ pub fn header<'a>(headers: &'a [Header], name: &str) -> Option<&'a [u8]> {
         .map(|h| h.value.as_slice())
 }
 
-/// Whitespace-trimmed (empty elements kept, so `chunked,` is two codings).
 pub(super) fn list_elements<'a>(headers: &'a [Header], name: &'a str) -> impl Iterator<Item = &'a [u8]> + 'a {
     header_indices(headers, name)
         .flat_map(move |i| headers[i].value.split(|&b| b == b','))
@@ -377,12 +369,15 @@ mod tests {
     }
 
     #[test]
+    fn content_length_repeats_of_one_value_are_one_length() {
+        let h = parse("POST / HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 5, 5\r\n\r\n").unwrap();
+        assert_eq!(h.framing, Framing::Length(5));
+    }
+
+    #[test]
     fn content_length() {
         let h = parse("POST / HTTP/1.1\r\nContent-Length: 12\r\n\r\n").unwrap();
         assert_eq!(h.framing, Framing::Length(12));
-        // Repeats of one value are one length (RFC 9112 6.3).
-        let h = parse("POST / HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 5, 5\r\n\r\n").unwrap();
-        assert_eq!(h.framing, Framing::Length(5));
         for cl in [
             "Content-Length: 5\r\nContent-Length: 6",
             "Content-Length: 5, 6",
@@ -441,19 +436,26 @@ mod tests {
 
     #[test]
     fn smuggling_header_shapes_refused() {
-        for head in [
-            // Whitespace before the colon.
+        let whitespace_before_colon = [
             "POST / HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n",
             "POST / HTTP/1.1\r\nContent-Length\t: 4\r\n\r\n",
-            // obs-fold.
+        ];
+        let obs_fold = [
             "GET / HTTP/1.1\r\nX-A: a\r\n  folded\r\n\r\n",
             "GET / HTTP/1.1\r\nX-A: a\r\n\tfolded\r\n\r\n",
-            // A header line with no colon, a leading space before the first one.
+        ];
+        let no_colon_or_leading_space_before_first_header = [
             "GET / HTTP/1.1\r\nTransfer-Encoding chunked\r\n\r\n",
             "GET / HTTP/1.1\r\n Host: h\r\n\r\n",
-            // Two spaces in the request line.
-            "GET  / HTTP/1.1\r\n\r\n",
-        ] {
+        ];
+        let two_spaces_in_request_line = ["GET  / HTTP/1.1\r\n\r\n"];
+        let shapes = [
+            whitespace_before_colon.as_slice(),
+            &obs_fold,
+            &no_colon_or_leading_space_before_first_header,
+            &two_spaces_in_request_line,
+        ];
+        for head in shapes.concat() {
             assert_eq!(parse(head), Err(HttpError::Malformed), "{head:?}");
         }
     }

@@ -4,8 +4,6 @@
 
 use std::io::IsTerminal;
 
-/// Whether prompts on stderr get color: stderr is a TTY, `NO_COLOR` is
-/// unset and `TERM` isn't `dumb`.
 pub fn enabled() -> bool {
     enabled_from(
         std::io::stderr().is_terminal(),
@@ -18,7 +16,6 @@ fn enabled_from(tty: bool, no_color: bool, term: Option<&str>) -> bool {
     tty && !no_color && term != Some("dumb")
 }
 
-/// What a piece of text is, rather than how it looks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Role {
     #[default]
@@ -32,7 +29,6 @@ pub enum Role {
     Dim,
     Added,
     Removed,
-    /// The cursor and the picked answer.
     Accent,
 }
 
@@ -51,7 +47,6 @@ impl Role {
     }
 }
 
-/// The color decision taken once, so pure renders can be tested with it off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Style {
     pub on: bool,
@@ -97,8 +92,6 @@ impl Style {
         self.paint(Role::Accent, text)
     }
 
-    /// Style lines by prefix: `warning:` yellow, `note:` cyan, line endings
-    /// kept. Off: unchanged.
     pub fn lines(self, text: &str) -> String {
         text.split_inclusive('\n')
             .map(|line| {

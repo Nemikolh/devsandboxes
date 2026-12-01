@@ -7,7 +7,11 @@
 //! fences, and `forget` narrowing one (docs/architecture/credentials/fence.md).
 //! Local only: the files directly, but for permission requests (`pending`,
 //! `approve <request>`, `deny`), which live in the daemon's memory and so
-//! go through its `access.*` methods.
+//! go through its `access.*` methods; their ids are never credential names
+//! (no uppercase), so `approve` routes on the argument's shape. A listing
+//! never shows a secret. Dropping a request's answer asks nothing and an
+//! instance's snapshot of a forgotten repo lasts until its next start or
+//! rebuild (docs/architecture/credentials/decisions.md, *Revoking*).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -35,7 +39,6 @@ use crate::serve::endpoint;
 use crate::serve::proto::Response;
 use crate::state::{Instance, State};
 
-/// An instance's config `access`, read now; a seam for tests.
 type AccessOf<'a> = dyn FnMut(&Instance) -> Result<BTreeMap<String, Access>> + 'a;
 
 fn config_access(inst: &Instance) -> Result<BTreeMap<String, Access>> {
@@ -53,7 +56,6 @@ fn now() -> u64 {
 pub fn ls(credential: Option<&str>, json: bool) -> Result<()> {
     let state = State::load()?;
     let list = list_at(&data_dir()?, &state, credential, &mut config_access, now())?;
-    // Naming a credential asks about it alone.
     let fences = if credential.is_none() { fences(&state) } else { Vec::new() };
     if json {
         let data = Listing { credentials: list, fences };
@@ -71,7 +73,6 @@ struct Listing {
     fences: Vec<Fence>,
 }
 
-/// One folder's GitHub repo fence as recorded (`State::folder_remotes`).
 #[derive(Debug, PartialEq, Serialize)]
 struct Fence {
     folder: String,
@@ -84,8 +85,6 @@ struct Fence {
 #[derive(Debug, PartialEq, Serialize)]
 struct FenceUse {
     instance: String,
-    /// Its snapshot (`Instance::github_repos`) differs from its folders'
-    /// records: an `access forget` it takes at its next start or rebuild.
     stale: bool,
 }
 
@@ -137,12 +136,8 @@ pub fn forget(folder: &Path, repo: &str) -> Result<()> {
     Ok(())
 }
 
-/// Drop `repo` from `folder`'s recorded GitHub fence in the state file
-/// `state`. Instances keep their snapshot until their next start or
-/// rebuild. Returns the line to print.
 pub(crate) fn forget_at(state: &Path, folder: &Path, repo: &str) -> Result<String> {
     let repo = fence::repo_arg(repo)?;
-    // A folder since moved or deleted is named as recorded.
     let key = remotes::folder_key(&folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf()));
     State::update_at(state, |s| {
         let Some(record) = s.folder_remotes.get_mut(&key) else {
@@ -166,16 +161,13 @@ pub(crate) fn forget_at(state: &Path, folder: &Path, repo: &str) -> Result<Strin
     })
 }
 
-/// One credential as `access ls` shows it: never a secret.
 #[derive(Debug, Serialize)]
 struct Credential {
     name: String,
     kind: String,
     source: String,
     token: Token,
-    /// `None`: every profile.
     profiles: Option<Vec<String>>,
-    /// `None`: every scope.
     max: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     members: Vec<String>,
@@ -187,37 +179,29 @@ struct Credential {
     as_: Vec<String>,
     broad: bool,
     orgs: Vec<String>,
-    /// The latest approved claim has an org fence: with no `orgs`, its org
-    /// routes are refused.
     org_fence: bool,
     approved: Vec<VersionRow>,
     pending: Vec<VersionRow>,
     broken: Option<Broken>,
-    /// When the secret stops working, if known (`tokens::ends_at`).
     #[serde(skip_serializing_if = "Option::is_none")]
     expires: Option<Expires>,
     instances: Vec<Use>,
     rules: Vec<Rule>,
-    /// The answers `access.json` keeps for it.
     answers: Vec<Remembered>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
 struct Expires {
-    /// Unix seconds.
     at: u64,
     days: u64,
     expired: bool,
-    /// Within `tokens::WARN_DAYS`.
     warn: bool,
 }
 
 #[derive(Debug, Serialize)]
 struct VersionRow {
     version: String,
-    /// The last approved: what a new instance's claim is diffed against.
     latest: bool,
-    /// Neither latest nor pinned by an instance here: safe to drop.
     unused: bool,
 }
 
@@ -236,15 +220,11 @@ enum Token {
     Unreadable { error: String },
 }
 
-/// An instance on this host whose claim resolves to the credential.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct Use {
     instance: String,
-    /// The claim version it pinned at `run`.
     version: String,
     approved: bool,
-    /// Why the credential it takes can't be told (its config doesn't load,
-    /// `home::resolve` refuses): it may take this one, or another of the kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     unknown: Option<String>,
 }
@@ -253,9 +233,6 @@ fn short(version: &str) -> &str {
     &version[..version.len().min(12)]
 }
 
-/// Every instance claim in `state`, under the credential it takes from
-/// `home` as the broker resolves it per call; one that can't be resolved
-/// goes under every credential of its kind, marked unknown.
 fn uses(home: &Home, state: &State, access_of: &mut AccessOf) -> BTreeMap<String, Vec<Use>> {
     let mut out: BTreeMap<String, Vec<Use>> = BTreeMap::new();
     for (key, inst) in state.instances.iter().filter(|(_, i)| !i.claims.is_empty()) {
@@ -476,7 +453,6 @@ fn render(list: &[Credential], now: u64) -> String {
                 };
                 let mut scope = on_repo(&a.scope, a.repo.as_deref());
                 if let Some(p) = &a.presence {
-                    // The target is what the sandbox's call named.
                     scope.push_str(&format!(" for {}", crate::open::printable(&p.target)));
                 }
                 out.push_str(&format!("    {:<width$}  {scope}  {answer}  {}  {}\n", a.instance, a.id, a.at));
@@ -520,10 +496,6 @@ pub fn revoke_answer(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Drops what request `id`'s answer left: its kept answer in
-/// `access.json`, else its rule in `credentials.toml`. No confirmation:
-/// the calls it covered are asked again, nothing is lost. Returns the line
-/// to print.
 pub(crate) fn revoke_answer_at(data: &Path, id: &str) -> Result<String> {
     let kept = answers::update(&answers::path(data), |a| {
         let found = a.answers.iter().find(|r| r.id == id).cloned();
@@ -554,8 +526,6 @@ pub(crate) fn revoke_answer_at(data: &Path, id: &str) -> Result<String> {
     }
 }
 
-/// `--yes` revokes; else ask on a terminal, `revoke` against Keep (the
-/// default; a cancel keeps too), and refuse off one.
 fn confirm_revoke(term: &mut dyn Term, yes: bool, question: &str, revoke: Choice) -> Result<()> {
     if yes {
         return Ok(());
@@ -577,8 +547,6 @@ fn instance_list(uses: &[&Use]) -> String {
     uses.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
-/// The whole credential, or one claim version of it. Returns the line to
-/// print.
 pub(crate) fn revoke_at(
     data: &Path,
     state: &State,
@@ -610,12 +578,10 @@ fn revoke_credential(data: &Path, name: &str, entry: &Entry, uses: &[Use], yes: 
     }
     term.show(&text);
     confirm_revoke(term, yes, &format!("Revoke `{name}`?"), Choice::new("Revoke").hotkey('r'))?;
-    // The secret first: an entry left by a failure serves nothing.
     store.remove(name)?;
     home::update(&home::path(data), |h| Ok(h.remove(name).is_some()))?;
     let mut done = format!("revoked `{name}`");
     if oauth {
-        // No claim declares a revocation endpoint to call.
         done.push_str(": its OAuth token stays valid at the provider until it expires (revoke the app's access there)");
     }
     Ok(done)
@@ -664,7 +630,6 @@ fn revoke_version(
     Ok(format!("dropped {list} claim version {short} of `{name}`"))
 }
 
-/// The approved or pending version `prefix` starts, with its list's name.
 fn pick_any<'a>(name: &str, entry: &'a Entry, prefix: &str) -> Result<(&'static str, &'a Version)> {
     let all = || entry.approved.iter().map(|v| ("approved", v)).chain(entry.pending.iter().map(|v| ("pending", v)));
     let found: Vec<_> = all().filter(|(_, v)| !prefix.is_empty() && v.version.starts_with(prefix)).collect();
@@ -688,7 +653,6 @@ pub fn approve(credential: &str, version: Option<&str>, yes: bool) -> Result<()>
     Ok(())
 }
 
-/// Returns the line to print.
 pub(crate) fn approve_at(data: &Path, name: &str, version: Option<&str>, yes: bool, term: &mut dyn Term) -> Result<String> {
     let path = home::path(data);
     let (pending, tree) = review_pending(&path, name, version)?;
@@ -701,10 +665,6 @@ pub(crate) fn approve_at(data: &Path, name: &str, version: Option<&str>, yes: bo
     })
 }
 
-/// `run`'s question (`run::claims`, the verb client): `name`'s pending
-/// `version` (a prefix; `None`: the only one) shown as `access approve`
-/// shows it, approved on a yes. `Ok(false)`: not approved, nothing changed.
-/// The caller has checked there's a terminal to ask on.
 pub(crate) fn ask_approve(path: &Path, name: &str, version: Option<&str>, term: &mut dyn Term) -> Result<bool> {
     let (pending, tree) = review_pending(path, name, version)?;
     if !approved(term, tree, &format!("Approve this claim for `{name}`?"))? {
@@ -718,8 +678,6 @@ pub(crate) fn ask_approve(path: &Path, name: &str, version: Option<&str>, term: 
     Ok(true)
 }
 
-/// The pending version and its review: the diff against the latest
-/// approved version, else the claim's summary.
 fn review_pending(path: &Path, name: &str, version: Option<&str>) -> Result<(Version, Vec<Node>)> {
     let entry = home::load(path)?
         .remove(name)
@@ -736,8 +694,6 @@ fn review_pending(path: &Path, name: &str, version: Option<&str>) -> Result<(Ver
     Ok((pending, tree))
 }
 
-/// The note to show when the version brings an org fence to a credential
-/// naming no orgs: its org routes start being refused.
 fn approve_pending(path: &Path, name: &str, pending: &Version) -> Result<Option<String>> {
     let no_orgs = home::update(path, |h| {
         let entry = h.get_mut(name).with_context(|| format!("credential `{name}` is gone"))?;
@@ -751,7 +707,6 @@ fn approve_pending(path: &Path, name: &str, pending: &Version) -> Result<Option<
     Ok((no_orgs && fenced).then(|| crate::commands::login::no_orgs_note(name, path)))
 }
 
-/// `version` (a prefix of one), else the only one.
 fn pick_pending<'a>(name: &str, pending: &'a [Version], version: Option<&str>) -> Result<&'a Version> {
     let list = || pending.iter().map(Version::short).collect::<Vec<_>>().join(", ");
     match version {
@@ -771,9 +726,6 @@ fn pick_pending<'a>(name: &str, pending: &'a [Version], version: Option<&str>) -
     }
 }
 
-/// What `access approve <arg>` answers: `Some` a permission request, with
-/// the `--for` answer (default once), `None` a credential's pending claim
-/// version. Request ids are never credential names (no uppercase).
 pub(crate) fn approve_route(arg: &str, version: Option<&str>, for_: Option<&str>) -> Result<Option<Answer>> {
     if !asks::is_request_id(arg) {
         if for_.is_some() {
@@ -790,8 +742,6 @@ pub(crate) fn approve_route(arg: &str, version: Option<&str>, for_: Option<&str>
     }
 }
 
-/// `access deny` takes a request only: a claim version isn't denied, it's
-/// dropped.
 pub(crate) fn deny_route(arg: &str) -> Result<()> {
     if asks::is_request_id(arg) {
         return Ok(());
@@ -802,7 +752,6 @@ pub(crate) fn deny_route(arg: &str) -> Result<()> {
     )
 }
 
-/// One daemon call; a seam for tests.
 type Call<'a> = dyn FnMut(&str, Value) -> Result<Response> + 'a;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -838,7 +787,6 @@ pub fn pending(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `access pending`'s table, or a note when there's none.
 fn pending_text(list: &[AccessRequest], now: u64, utc_offset: i64) -> String {
     if list.is_empty() {
         return "no pending requests\n".into();
@@ -866,7 +814,6 @@ fn pending_text(list: &[AccessRequest], now: u64, utc_offset: i64) -> String {
     crate::render::table(&["ID", "INSTANCE", "CREDENTIAL", "SCOPE", "REPO", "CALL", "AGE", "HELD"], &cells)
 }
 
-/// The call, and a presence request's target.
 fn call_text(r: &AccessRequest) -> String {
     match &r.presence {
         Some(target) => format!("{} {} (presence: {target})", r.method, r.route),
@@ -874,7 +821,6 @@ fn call_text(r: &AccessRequest) -> String {
     }
 }
 
-/// `access approve <request>` and `access deny <request>`.
 pub fn decide(id: &str, answer: Answer) -> Result<()> {
     let mut conn = connect()?;
     let done = decide_with(id, answer, &mut |m, p| conn.call(m, p), &mut |line| println!("{line}"))?;
@@ -886,8 +832,6 @@ fn not_found(id: &str) -> String {
     format!("no pending request `{id}` (answered already, or expired)")
 }
 
-/// Shows the request before answering it: the user named an id, so no
-/// question, but they see what it covers. Returns the line to print.
 fn decide_with(id: &str, answer: Answer, call: &mut Call, show: &mut dyn FnMut(&str)) -> Result<String> {
     let listed = requests(call)?;
     let Some(request) = listed.iter().find(|r| r.id == id) else { bail!("{}", not_found(id)) };
@@ -918,7 +862,6 @@ fn what(r: &AccessRequest) -> String {
     )
 }
 
-/// What an answer did, one line: the CLI's and the dashboard's.
 pub(crate) fn decided_line(r: &AccessRequest, answer: Answer) -> String {
     let (id, mut scope) = (&r.id, on_repo(&r.scope, r.repo.as_deref()));
     if let Some(target) = &r.presence {
@@ -1035,7 +978,6 @@ mod tests {
     use crate::credentials::claim::Claim;
     use crate::credentials::store::OAuthToken;
 
-    /// `sentry` with `n` `never` routes fewer: another claim version.
     fn trimmed(n: usize) -> Claim {
         let mut c = sentry();
         for _ in 0..n {
@@ -1050,8 +992,6 @@ mod tests {
         inst
     }
 
-    /// `sentry-work` (profile `work`, approved v0 then v1, v2 pending),
-    /// `sentry-oss` (profile `oss`), `gh`.
     fn home_fixture() -> Home {
         let mut work = Entry::new("sentry", Some(vec!["work".into()]));
         work.approve(Version::of(&trimmed(0)));
@@ -1064,8 +1004,6 @@ mod tests {
         ])
     }
 
-    /// `w0` pins v0 and `w2` v2 (both `work`); `named` names `sentry-oss`;
-    /// `lost` has a config that won't load; `stray` is in no granted profile.
     fn state_fixture() -> State {
         let mut state = State::default();
         for (key, claim, profile) in [
@@ -1192,8 +1130,6 @@ mod tests {
     const ALWAYS: &str = "R-AAAAAAAAAAAA";
     const KEPT: &str = "R-BBBBBBBBBBBB";
 
-    /// `gh` with an *always* rule and a hand-written one, and two kept
-    /// answers: `w0`'s on `gh`, `w1`'s on `sentry-work`.
     fn answers_fixture(tag: &str) -> std::path::PathBuf {
         let data = data_fixture(tag);
         home::update(&home::path(&data), |h| {
@@ -1388,7 +1324,6 @@ mod tests {
         assert_eq!((json["expired"].clone(), json["warn"].clone()), (true.into(), false.into()));
         assert!(text.contains("  expires   warning: expired (2027-02-14T08:00:00Z)"), "{text}");
 
-        // An OAuth record's end is its refresh token's, whatever was recorded.
         Store::in_data(&data).put("sentry-work", &oauth_record()).unwrap();
         let (json, _) = show(&data, 1_900_000_000 - 3 * day);
         assert_eq!(json, serde_json::json!({"at": 1_900_000_000u64, "days": 3, "expired": false, "warn": true}));
@@ -1589,7 +1524,6 @@ mod tests {
         }
         let err = approve_route(RID, Some("3f2a"), None).unwrap_err().to_string();
         assert_eq!(err, "`--version` names a claim version of a credential, not of a request");
-        // Lowercase: a credential name, never a request.
         assert_eq!(approve_route(&RID.to_lowercase(), None, None).unwrap(), None);
 
         deny_route(RID).unwrap();
@@ -1645,8 +1579,6 @@ mod tests {
         assert!(done.starts_with("approved R-7Q2M9XK4TB0D for this instance: `web-1` `gh` git.push on o/r for v1, until its `rm`"), "{done}");
     }
 
-    /// A daemon answering `access.pending` with `listed` and
-    /// `access.decide` with `decided`, recording the decide params.
     fn daemon<'a>(listed: Vec<AccessRequest>, decided: Response, sent: &'a mut Vec<Value>) -> impl FnMut(&str, Value) -> Result<Response> + 'a {
         let mut decided = Some(decided);
         move |method, params| match method {
@@ -1709,7 +1641,6 @@ mod tests {
         assert_eq!(err.to_string(), gone);
         assert!(sent.is_empty() && shown == 0, "nothing decided or shown");
 
-        // Answered between the listing and the decide.
         let raced = Response::err(None, "not-found", "no pending request `R-7Q2M9XK4TB0D`");
         let err = decide_with(RID, Answer::Deny, &mut daemon(vec![request(None, 1)], raced, &mut sent), &mut |_| {}).unwrap_err();
         assert_eq!(err.to_string(), gone);

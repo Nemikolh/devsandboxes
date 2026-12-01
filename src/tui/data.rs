@@ -10,18 +10,13 @@ use super::procs::{ProcState, MESSAGE_ROW};
 
 pub use crate::snapshot::{ContainerStatus, InstanceRow, SandboxRow, ServiceRow, Snapshot};
 
-/// Why a request to the daemon got no answer (`tui::poll`), or why the
-/// tree's snapshot is stale (`tui::daemon`'s connection is down).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchError {
-    /// No daemon answered, or the connection broke: the dashboard needs one.
-    /// Otherwise the daemon answered with an error.
     pub unreachable: bool,
     pub reason: String,
 }
 
 impl FetchError {
-    /// The full line, for where there's room (the empty tree).
     pub fn line(&self) -> String {
         if self.unreachable {
             format!("needs devsandbox serve: {}", self.reason)
@@ -30,64 +25,36 @@ impl FetchError {
         }
     }
 
-    /// A few words for the header's stale marker, which shares its row with
-    /// the tabs: the connect error's full text is the daemon worker's
-    /// status line.
     fn short(&self) -> String {
         if self.unreachable {
             return "needs devsandbox serve".into();
         }
-        const MAX: usize = 40;
-        match self.reason.char_indices().nth(MAX) {
+        const STALE_MARKER_MAX_CHARS: usize = 40;
+        match self.reason.char_indices().nth(STALE_MARKER_MAX_CHARS) {
             Some((cut, _)) => format!("{}…", &self.reason[..cut]),
             None => self.reason.clone(),
         }
     }
 }
 
-/// The literal sandbox name of the synthetic group holding instances whose
-/// sandbox is not in config. Keyed by this string in the collapsed set.
 pub const ORPHANS_NAME: &str = "(not in config)";
 
-/// One visible row of the Instances tree, flattened from
-/// (sandboxes, instances, collapsed) by [`visible_nodes`]. Payloads are indices
-/// into `Snapshot::sandboxes` / `Snapshot::instances`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Node {
-    /// A configured sandbox root (index into `sandboxes`).
     Sandbox(usize),
-    /// An instance row (index into `instances`), a child of the sandbox or the
-    /// orphan group above it.
     Instance(usize),
-    /// The dim "no instances" child under an expanded, empty sandbox (index into
-    /// `sandboxes`).
     Empty(usize),
-    /// The synthetic `(not in config)` group header, holding orphan instances.
-    /// Only emitted when such instances exist.
     Orphans,
-    /// A process row under an expanded instance. `instance` indexes into
-    /// `instances`; `row` indexes into that instance's [`ProcState::Rows`], or is
-    /// [`MESSAGE_ROW`] for the single placeholder row
-    /// of a [`ProcState::Message`] (not fetched / not running / error).
     Proc { instance: usize, row: usize },
 }
 
-/// A group of the Instances tree (docs/architecture/dashboard/tabs-and-actions.md,
-/// *Tabs*): one config root's sandbox. A signed root's rows merge
-/// across machines; an unsigned root is its host's, so two roots defining
-/// one sandbox name are two groups either way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GroupKey {
-    /// A signed config root (`mesh_root`, its signed name).
     Mesh { root: String, sandbox: String },
-    /// An unsigned root: its machine (`None`: this host) and path there.
     Host { machine: Option<String>, root: Option<String>, sandbox: String },
 }
 
 impl GroupKey {
-    /// The key in the dashboard's `collapsed` set. Fields are joined by a
-    /// control character, which no root name, machine name or sandbox name
-    /// holds, so no two groups (nor [`ORPHANS_NAME`]) share one.
     pub fn collapse_key(&self) -> String {
         const SEP: char = '\u{1f}';
         match self {
@@ -108,8 +75,6 @@ pub fn group_key(r: &SandboxRow) -> GroupKey {
     }
 }
 
-/// Where row `i` sits in tree order: this host's (`None` sorts first) in
-/// config order, then each machine's by machine and name.
 fn tree_rank(sandboxes: &[SandboxRow], i: usize) -> (Option<&str>, &str, usize) {
     match &sandboxes[i].machine {
         None => (None, "", i),
@@ -117,9 +82,6 @@ fn tree_rank(sandboxes: &[SandboxRow], i: usize) -> (Option<&str>, &str, usize) 
     }
 }
 
-/// The representative of row `i`'s group: its first row in tree order, so
-/// this host's when it has the root. A merged group's header is that row,
-/// and actions on the header take its route (`remote::sandbox_route`).
 fn representative(sandboxes: &[SandboxRow], i: usize) -> usize {
     let key = group_key(&sandboxes[i]);
     (0..sandboxes.len())
@@ -128,13 +90,6 @@ fn representative(sandboxes: &[SandboxRow], i: usize) -> usize {
         .unwrap_or(i)
 }
 
-/// The group instance `inst` sits in, as its representative row
-/// ([`sandbox_order`]); `None`: an orphan. In order: its `mesh_root`'s
-/// group of its sandbox; else the group of its machine's row from its own
-/// root; else, with no recorded root (an instance older than
-/// `state::Instance::config_dir`), the first mesh group in tree order
-/// defining its sandbox (nothing on disk is rewritten). Failing those, its machine's first
-/// row of its sandbox's name.
 pub fn group_of(sandboxes: &[SandboxRow], inst: &InstanceRow) -> Option<usize> {
     let named = |s: &SandboxRow| s.name == inst.sandbox;
     let same = |s: &SandboxRow| named(s) && s.machine == inst.machine;
@@ -152,9 +107,6 @@ pub fn group_of(sandboxes: &[SandboxRow], inst: &InstanceRow) -> Option<usize> {
     Some(representative(sandboxes, found))
 }
 
-/// The groups in tree order, as their representative rows: this host's
-/// rows in config order, then each machine's, by machine and name, a group
-/// at its first row in that order.
 pub fn sandbox_order(sandboxes: &[SandboxRow]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..sandboxes.len()).collect();
     order.sort_by(|&a, &b| tree_rank(sandboxes, a).cmp(&tree_rank(sandboxes, b)));
@@ -170,17 +122,6 @@ pub fn sandbox_order(sandboxes: &[SandboxRow]) -> Vec<usize> {
     order
 }
 
-/// Flatten the tree into the visible node list, in render/selection order.
-///
-/// Groups appear in [`sandbox_order`], each as its representative's
-/// [`Node::Sandbox`]; an expanded group lists its instances ([`group_of`],
-/// in `instances` order, whatever machine they're on) as children, or one
-/// [`Node::Empty`] child when it has none. Instances with no sandbox row group
-/// under a trailing [`Node::Orphans`] header (keyed by [`ORPHANS_NAME`] in
-/// `collapsed`), which only appears when such instances exist: one group for
-/// every machine, this host's first (a machine column says whose). A group's
-/// [`GroupKey::collapse_key`] in `collapsed` hides its children; processes
-/// are keyed by `remote::instance_key`.
 pub fn visible_nodes(
     sandboxes: &[SandboxRow],
     instances: &[InstanceRow],
@@ -209,8 +150,6 @@ pub fn visible_nodes(
         }
     }
 
-    // Orphans: instances whose sandbox is not configured, grouped at the
-    // bottom; this host's before the machines' (`instances`' order).
     let mut orphans: Vec<usize> = (0..instances.len()).filter(|&ii| groups[ii].is_none()).collect();
     orphans.sort_by_key(|&ii| instances[ii].machine.is_some());
     if !orphans.is_empty() {
@@ -226,11 +165,6 @@ pub fn visible_nodes(
     nodes
 }
 
-/// Emit the process child nodes for one visible instance, if its procs are
-/// expanded. A running container with a fetched forest emits one
-/// [`Node::Proc`] per [`ProcRow`](super::procs::ProcRow); every other case
-/// (not fetched yet, container not running, fetch error) emits the single
-/// [`MESSAGE_ROW`] placeholder.
 fn push_proc_nodes(
     nodes: &mut Vec<Node>,
     instance: usize,
@@ -248,53 +182,32 @@ fn push_proc_nodes(
                 nodes.push(Node::Proc { instance, row });
             }
         }
-        // Message state, or not fetched yet: one placeholder row.
         _ => nodes.push(Node::Proc { instance, row: MESSAGE_ROW }),
     }
 }
 
-/// The dim suffix marking a dispatcher's child in the Instances tree
-/// (docs/architecture/automations/dispatchers.md): `⇠ <dispatcher instance name>`, or `⇠ <id> (orphan)`
-/// when no instance in `instances` has the recorded owner id any more. `None`
-/// for user-created instances. Children stay under their own sandbox group
-/// (the tree groups by sandbox) rather than being nested under the dispatcher.
 pub fn dispatcher_label(row: &InstanceRow, instances: &[InstanceRow]) -> Option<String> {
     let id = row.dispatcher.as_deref()?;
-    // Ids are per host: the owner is on the child's machine.
     Some(match instances.iter().find(|i| i.instance_id == id && i.machine == row.machine) {
         Some(owner) => format!("⇠ {}", owner.name),
         None => format!("⇠ {id} (orphan)"),
     })
 }
 
-/// The `N/M running` stats string for a sandbox row: `M` instances, `N` running.
-/// Pure so the rendering layer and tests share one format.
 pub fn sandbox_stats(instances: usize, running: usize) -> String {
     format!("{running}/{instances} running")
 }
 
 pub use crate::render::humanize_secs;
 
-/// How stale a snapshot may be before the header flags it, in seconds. The
-/// daemon pushes every collection, changed or not, every 2s
-/// (`serve::snapshots`), and the age counts from arrival; 10s means
-/// collection is slow or failing.
 pub const STALE_AFTER_SECS: u64 = 10;
 
-/// Right-aligned totals summary for the header, e.g.
-/// `3 sandboxes · 1 running / 2 stopped · 2 service containers · docker 24.0.7`
-/// (`· no runtime` on a host without one, `Snapshot::no_runtime`).
-/// A trailing ` (stale Ns)` is appended when `collected_at` is older than
-/// [`STALE_AFTER_SECS`], or ` (stale Ns: why)` as soon as the last refresh
-/// failed (`error`, e.g. the daemon is down). Pure over the snapshot so it is
-/// unit-testable; `age` is passed in rather than read from the clock.
 pub fn totals_line(snapshot: &Snapshot, age: std::time::Duration, error: Option<&FetchError>) -> String {
     let running = snapshot
         .instances
         .iter()
         .filter(|r| matches!(r.status, ContainerStatus::Running(_)))
         .count();
-    // Not-yet-listed (`Unknown`) rows count as neither.
     let stopped = snapshot
         .instances
         .iter()
@@ -325,10 +238,6 @@ pub fn totals_line(snapshot: &Snapshot, age: std::time::Duration, error: Option<
     line
 }
 
-/// The header's yellow identity line, e.g. `2 sandboxes use /root (U to
-/// update)`: the sandboxes (every row, a machine's included) with at least
-/// one un-acked identity note, and the key opening the offer. `None` when
-/// there's none.
 pub fn identity_line(snapshot: &Snapshot) -> Option<String> {
     let n = snapshot
         .sandboxes
@@ -338,8 +247,6 @@ pub fn identity_line(snapshot: &Snapshot) -> Option<String> {
     (n > 0).then(|| format!("{n} {} /root (U to update)", plural(n, "sandbox uses", "sandboxes use")))
 }
 
-/// `n singular` / `n plural` word choice (the count itself is rendered by the
-/// caller; this only returns the noun).
 fn plural<'a>(n: usize, singular: &'a str, plural: &'a str) -> &'a str {
     if n == 1 { singular } else { plural }
 }
@@ -452,7 +359,6 @@ mod tests {
         );
     }
 
-    /// A disk-only snapshot (statuses `Unknown`) claims nothing running or stopped.
     #[test]
     fn totals_line_skips_unlisted_rows() {
         let s = snap(
@@ -494,8 +400,6 @@ mod tests {
         assert!(!fresh.contains("stale"), "got: {fresh}");
     }
 
-    /// A failed refresh marks the kept snapshot at once, with why: the
-    /// daemon being gone in a few words, its error cut short.
     #[test]
     fn totals_line_says_why_a_refresh_failed() {
         let s = snap(Vec::new(), Vec::new(), 0, Some("24.0.7"));
@@ -565,12 +469,22 @@ mod tests {
         assert_eq!(dispatcher_label(&owner, &rows), None, "user-created");
         assert_eq!(dispatcher_label(&child, &rows).as_deref(), Some("⇠ pr-dispatcher"));
         assert_eq!(dispatcher_label(&orphan, &rows).as_deref(), Some("⇠ gone-7 (orphan)"));
-        // The dispatcher itself removed: its children turn orphan.
-        assert_eq!(dispatcher_label(&child, &rows[1..]).as_deref(), Some("⇠ d-1 (orphan)"));
+        assert_eq!(dispatcher_label(&child, &rows[1..]).as_deref(), Some("⇠ d-1 (orphan)"), "the dispatcher removed");
     }
 
-    /// An instance in a given sandbox (extends the `inst` helper, which pins
-    /// sandbox to "s").
+    #[test]
+    fn dispatcher_label_owner_is_on_the_childs_machine_since_ids_are_per_host() {
+        let mut owner = inst("pr-dispatcher", ContainerStatus::Missing);
+        owner.instance_id = "d-1".into();
+        owner.machine = Some("box".into());
+        let mut child = inst("web-pr-1", ContainerStatus::Missing);
+        child.dispatcher = Some("d-1".into());
+        let rows = vec![owner.clone(), child.clone()];
+        assert_eq!(dispatcher_label(&child, &rows).as_deref(), Some("⇠ d-1 (orphan)"));
+        child.machine = Some("box".into());
+        assert_eq!(dispatcher_label(&child, &[owner]).as_deref(), Some("⇠ pr-dispatcher"));
+    }
+
     fn inst_in(name: &str, sandbox: &str) -> InstanceRow {
         let mut row = inst(name, ContainerStatus::Missing);
         row.sandbox = sandbox.into();
@@ -581,13 +495,10 @@ mod tests {
         names.iter().map(|s| s.to_string()).collect()
     }
 
-    /// The collapse key of this host's root-less group of sandbox `name`.
     fn local_key(name: &str) -> String {
         group_key(&sb(name)).collapse_key()
     }
 
-    /// The no-processes-expanded argument pair for `visible_nodes` callers that
-    /// only exercise the sandbox/instance levels.
     fn no_procs() -> (BTreeSet<String>, BTreeMap<String, ProcState>) {
         (BTreeSet::new(), BTreeMap::new())
     }
@@ -606,11 +517,12 @@ mod tests {
             nodes,
             vec![
                 Node::Sandbox(0),
-                Node::Instance(0), // a1
-                Node::Instance(2), // a2 (instances order preserved)
+                Node::Instance(0),
+                Node::Instance(2),
                 Node::Sandbox(1),
-                Node::Instance(1), // b1
+                Node::Instance(1),
             ],
+            "a1, a2 in instances order, then b1",
         );
     }
 
@@ -628,10 +540,10 @@ mod tests {
         let instances = vec![inst_in("a1", "a"), inst_in("b1", "b")];
         let (ep, pm) = no_procs();
         let nodes = visible_nodes(&sandboxes, &instances, &collapsed(&[&local_key("a")]), &ep, &pm);
-        // a is collapsed (no children, not even a marker); b stays expanded.
         assert_eq!(
             nodes,
             vec![Node::Sandbox(0), Node::Sandbox(1), Node::Instance(1)],
+            "a collapsed: no children, not even a marker",
         );
     }
 
@@ -730,7 +642,6 @@ mod tests {
         assert_eq!(nodes, vec![Node::Sandbox(0)]);
     }
 
-    /// Sandbox `name` read from `root` on `machine`, signed as `mesh`.
     fn sb_at(name: &str, machine: Option<&str>, root: &str, mesh: Option<&str>) -> SandboxRow {
         let mut row = sb(name);
         row.machine = machine.map(str::to_string);
@@ -739,7 +650,6 @@ mod tests {
         row
     }
 
-    /// Instance `name` of `sandbox` made on `machine` from `root`.
     fn inst_at(name: &str, sandbox: &str, machine: Option<&str>, root: Option<&str>, mesh: Option<&str>) -> InstanceRow {
         let mut row = inst_in(name, sandbox);
         row.machine = machine.map(str::to_string);
@@ -764,51 +674,47 @@ mod tests {
         assert!(!strings.contains(ORPHANS_NAME));
     }
 
-    /// One representative per group, local first in config order, then
-    /// machines by machine and name; a mesh group at its first row.
     #[test]
     fn sandbox_order_yields_one_representative_per_group() {
         let rows = vec![
-            sb_at("z", Some("box"), "/r", Some("tree")), // 0: merges with 3
-            sb_at("b", Some("box"), "/r", None),         // 1
-            sb_at("y", Some("ant"), "/r", Some("tree")), // 2: merges with 5
-            sb_at("z", None, "/here", Some("tree")),     // 3
-            sb_at("a", None, "/here", None),             // 4
-            sb_at("y", Some("box"), "/r", Some("tree")), // 5
-            sb_at("a", None, "/other", None),            // 6: a second root's `a`
+            sb_at("z", Some("box"), "/r", Some("tree")),
+            sb_at("b", Some("box"), "/r", None),
+            sb_at("y", Some("ant"), "/r", Some("tree")),
+            sb_at("z", None, "/here", Some("tree")),
+            sb_at("a", None, "/here", None),
+            sb_at("y", Some("box"), "/r", Some("tree")),
+            sb_at("a", None, "/other", None),
         ];
-        assert_eq!(sandbox_order(&rows), vec![3, 4, 6, 2, 1]);
+        assert_eq!(
+            sandbox_order(&rows),
+            vec![3, 4, 6, 2, 1],
+            "z merges 0 and 3, y merges 2 and 5, 6 is a second root's `a`"
+        );
     }
 
     #[test]
     fn group_of_returns_the_groups_representative() {
         let rows = vec![
-            sb_at("s", Some("box"), "/r", Some("tree")), // 0
-            sb_at("s", None, "/here", Some("tree")),     // 1: the mesh group's representative
-            sb_at("u", Some("box"), "/r", None),         // 2
-            sb_at("u", None, "/here", None),             // 3
-            sb_at("u", None, "/two", None),              // 4
-            sb_at("t", Some("lap"), "/l", None),         // 5
-            sb_at("t", Some("box"), "/r", Some("tree")), // 6
+            sb_at("s", Some("box"), "/r", Some("tree")),
+            sb_at("s", None, "/here", Some("tree")),
+            sb_at("u", Some("box"), "/r", None),
+            sb_at("u", None, "/here", None),
+            sb_at("u", None, "/two", None),
+            sb_at("t", Some("lap"), "/l", None),
+            sb_at("t", Some("box"), "/r", Some("tree")),
         ];
+        let s_mesh_representative = Some(1);
         let of = |i: InstanceRow| group_of(&rows, &i);
-        // A mesh instance: its mesh group's representative, whatever its host.
-        assert_eq!(of(inst_at("a", "s", Some("box"), Some("/r"), Some("tree"))), Some(1));
-        assert_eq!(of(inst_at("b", "s", None, Some("/here"), Some("tree"))), Some(1));
-        // Unsigned: its own host's row from its root.
-        assert_eq!(of(inst_at("c", "u", Some("box"), Some("/r"), None)), Some(2));
+        assert_eq!(of(inst_at("a", "s", Some("box"), Some("/r"), Some("tree"))), s_mesh_representative, "mesh, whatever its host");
+        assert_eq!(of(inst_at("b", "s", None, Some("/here"), Some("tree"))), s_mesh_representative);
+        assert_eq!(of(inst_at("c", "u", Some("box"), Some("/r"), None)), Some(2), "unsigned: its host's row from its root");
         assert_eq!(of(inst_at("d", "u", None, Some("/two"), None)), Some(4));
-        // A root no row matches: the machine's first of that name.
-        assert_eq!(of(inst_at("e", "u", None, Some("/gone"), None)), Some(3));
-        // A mesh root with no group of that sandbox: as a rooted instance.
-        assert_eq!(of(inst_at("f", "u", None, Some("/two"), Some("tree"))), Some(4));
-        // No root: the first mesh group in tree order defining it...
-        assert_eq!(of(inst_at("g", "s", Some("lap"), None, None)), Some(1));
+        assert_eq!(of(inst_at("e", "u", None, Some("/gone"), None)), Some(3), "no row of its root: the machine's first of the name");
+        assert_eq!(of(inst_at("f", "u", None, Some("/two"), Some("tree"))), Some(4), "no mesh group of its sandbox: as rooted");
+        assert_eq!(of(inst_at("g", "s", Some("lap"), None, None)), s_mesh_representative, "no root: the first mesh group defining it");
         assert_eq!(of(inst_at("h", "t", Some("lap"), None, None)), Some(6));
-        // ...else the machine's first of that name.
-        assert_eq!(of(inst_at("i", "u", Some("box"), None, None)), Some(2));
-        // Nothing of its name on its machine: an orphan.
-        assert_eq!(of(inst_at("j", "u", Some("lap"), Some("/l"), None)), None);
+        assert_eq!(of(inst_at("i", "u", Some("box"), None, None)), Some(2), "else the machine's first of the name");
+        assert_eq!(of(inst_at("j", "u", Some("lap"), Some("/l"), None)), None, "nothing of its name on its machine: an orphan");
         assert_eq!(of(inst_at("k", "gone", None, None, None)), None);
     }
 

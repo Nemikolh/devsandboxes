@@ -9,29 +9,31 @@
 //! [`context_key`]. Pure: no I/O and no `backend()`, so every row is
 //! table-tested; running the commands and the canary, and applying the plan,
 //! belong to the callers (docs/architecture/runtimes.md, *Mode detection*).
+//!
+//! [`classify`] compares only uids: gids follow them, and a squashing share
+//! may not translate groups the same way. A remote engine is left to the
+//! canary (binds name the remote host's paths, so neither the metadata nor
+//! this host's view says anything), and an engine off this host's own Linux
+//! kernel is not `native`, so this host's free memory and disk say nothing
+//! about it. [`context_key`] is the runtime context the CLI resolves
+//! (`DOCKER_HOST` beats a context), never the machine that asked: a machine
+//! probes for itself. [`Plan::seccomp`] is set by `run`, not by [`plan`],
+//! since it depends on the runtime, the sandbox's `userns` and `--privileged`.
+//! A [`Plan::label`] is `;`-separated `key=value` fields (bare keys for flags,
+//! unset ones omitted, `;` and `%` escaped); warnings aren't recorded.
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// The user-namespace situation of a runtime context, as the probe found it.
-/// Serialized as [`Mode::as_str`] (the probe cache in `state.toml`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
-    /// uid 0 inside is host root, uid 1000 inside is host 1000.
     Rootful,
-    /// uid 0 inside is the host user; every other uid is a subuid.
     RootlessDocker,
-    /// Same mapping as rootless docker, but podman's `keep-id` can map the
-    /// host user onto a non-root uid.
     RootlessPodman,
-    /// A VM's file share translates ownership (Docker Desktop, OrbStack,
-    /// colima, podman machine, Apple `container`).
     #[serde(rename = "vm")]
     VmBacked,
-    /// The probe failed: never cached, only recorded on a fallback plan
-    /// (`identity = "image"` semantics, nothing relabeled).
     Unknown,
 }
 
@@ -46,14 +48,13 @@ impl Mode {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // for `Plan::parse_label`
+    #[cfg_attr(not(test), allow(dead_code, reason = "for `Plan::parse_label`"))]
     fn parse(s: &str) -> Option<Mode> {
         [Mode::Rootful, Mode::RootlessDocker, Mode::RootlessPodman, Mode::VmBacked, Mode::Unknown]
             .into_iter()
             .find(|m| m.as_str() == s)
     }
 
-    /// How [`Plan::summary`] names the mode.
     fn describe(self) -> &'static str {
         match self {
             Mode::Rootful => "rootful",
@@ -65,23 +66,17 @@ impl Mode {
     }
 }
 
-/// A probe's result for one runtime context (cached in `state.toml`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Probe {
     pub mode: Mode,
-    /// SELinux is enforcing: binds need relabeling or every access is EACCES.
     pub selinux: bool,
 }
 
-/// The sandbox's `identity` field: what the user wants, as opposed to the
-/// devcontainer fields' mechanism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Identity {
-    /// Inside you are the adopted account, with the host's uid/gid.
     #[default]
     Host,
-    /// Users taken literally, no remapping (the pre-identity behavior).
     Image,
 }
 
@@ -93,7 +88,7 @@ impl Identity {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // for `Plan::parse_label`
+    #[cfg_attr(not(test), allow(dead_code, reason = "for `Plan::parse_label`"))]
     fn parse(s: &str) -> Option<Identity> {
         match s {
             "host" => Some(Identity::Host),
@@ -103,39 +98,26 @@ impl Identity {
     }
 }
 
-/// A uid/gid pair: the host user's, or a file's owner as `stat` reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ids {
     pub uid: u32,
     pub gid: u32,
 }
 
-/// The ids the adopted account is assumed to have when the image's
-/// `/etc/passwd` can't be read (*Assumed ids*): what devcontainer base images
-/// and common-utils' `automatic` user use. The canary writes its non-root
-/// file as this uid too.
 pub const ASSUMED: Ids = Ids { uid: 1000, gid: 1000 };
 
-/// Which rootless runtime ran the canary: the stats alone can't tell rootless
-/// docker from rootless podman, the backend's name can.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
     Docker,
     Podman,
 }
 
-/// Classify the canary: `as_root` and `as_1000` are the host-side owners of
-/// the files written inside as uid 0 and uid 1000. Only uids are compared;
-/// gids follow them and a squashing share may not translate groups the same
-/// way. `None` when the outcome matches no known mode.
 pub fn classify(host: Ids, as_root: Ids, as_1000: Ids, engine: Engine) -> Option<Mode> {
     if as_root.uid == 0 && as_1000.uid == ASSUMED.uid {
         Some(Mode::Rootful)
     } else if as_root.uid == host.uid && as_1000.uid == host.uid {
-        // Everything squashed onto the host user: a VM's file share.
         Some(Mode::VmBacked)
     } else if as_root.uid == host.uid && as_1000.uid != 0 {
-        // Root is you, 1000 a subuid.
         Some(match engine {
             Engine::Docker => Mode::RootlessDocker,
             Engine::Podman => Mode::RootlessPodman,
@@ -145,43 +127,32 @@ pub fn classify(host: Ids, as_root: Ids, as_1000: Ids, engine: Engine) -> Option
     }
 }
 
-/// The canary's two host-side `stat`s: the owners of the files written inside
-/// as uid 0 and as uid [`ASSUMED`] (fed to [`classify`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Canary {
     pub as_root: Ids,
     pub as_1000: Ids,
 }
 
-/// What the runtime's own metadata says (the probe's fast path).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FastPath {
-    /// The mode, or why the metadata can't tell (the canary decides).
     pub mode: Result<Mode, &'static str>,
-    /// The engine labels containers for SELinux: binds need relabeling. The
-    /// canary doesn't test this, so it holds even when `mode` is ambiguous.
     pub selinux: bool,
 }
 
-/// The fields of `docker info --format '{{json .}}'` the fast path reads.
 #[derive(Debug, Deserialize)]
 struct DockerInfo {
     #[serde(rename = "SecurityOptions", default)]
     security_options: Option<Vec<String>>,
     #[serde(rename = "OperatingSystem", default)]
     operating_system: String,
-    /// The engine host's hostname: `colima`, `lima-rancher-desktop`, …
     #[serde(rename = "Name", default)]
     name: String,
-    /// Only in newer CLIs' output.
     #[serde(rename = "ClientInfo", default)]
     client_info: Option<DockerClientInfo>,
-    /// The engine host's cpus and memory (a VM's, for a VM-backed engine).
     #[serde(rename = "NCPU", default)]
     ncpu: Option<u64>,
     #[serde(rename = "MemTotal", default)]
     mem_total: Option<u64>,
-    /// Where the engine keeps images and containers, on the engine host.
     #[serde(rename = "DockerRootDir", default)]
     root_dir: Option<String>,
 }
@@ -192,39 +163,18 @@ struct DockerClientInfo {
     context: String,
 }
 
-/// `OperatingSystem` values of VM-backed engines.
 const VM_OPERATING_SYSTEMS: [&str; 3] = ["Docker Desktop", "OrbStack", "Rancher Desktop"];
-/// Engine hostnames (`Name`) and context names of VM-backed engines, exact or
-/// as a `<marker>-` prefix (`colima-work`, `lima-rancher-desktop`).
 const VM_NAMES: [&str; 6] = ["colima", "lima", "orbstack", "docker-desktop", "desktop-linux", "rancher-desktop"];
-/// Socket paths of VM-backed engines, as found in `DOCKER_HOST`.
 const VM_SOCKET_DIRS: [&str; 6] = ["/.colima/", "/.lima/", "/.rd/", "/.orbstack/", "/.docker/desktop/", "/.docker/run/"];
 
 fn vm_name(name: &str) -> bool {
     VM_NAMES.iter().any(|m| name == *m || name.strip_prefix(m).is_some_and(|rest| rest.starts_with('-')))
 }
 
-/// An endpoint on another host: binds name that host's paths, so neither the
-/// metadata nor this host's view of a bind says anything. Left to the canary,
-/// which then fails (its files never show up here).
 fn remote_endpoint(endpoint: Option<&str>) -> bool {
     endpoint.is_some_and(|e| e.starts_with("tcp://") || e.starts_with("ssh://"))
 }
 
-/// The fast path over `docker info --format '{{json .}}'`. `endpoint` is
-/// `DOCKER_HOST` when set; `linux_host` whether devsandbox runs on Linux
-/// (anywhere else a local engine is in a VM). In order:
-/// - a remote endpoint (`tcp://`, `ssh://`): ambiguous;
-/// - not Linux, or a VM marker (`OperatingSystem` Docker Desktop / OrbStack /
-///   Rancher Desktop, a colima/lima/… hostname or context, a VM's socket
-///   path): `VmBacked`;
-/// - `name=rootless` in `SecurityOptions`: `RootlessDocker`;
-/// - `name=userns` (a `userns-remap` daemon: root is a subuid, uid 1000
-///   another): ambiguous;
-/// - otherwise `Rootful`: a local daemon with no user namespace.
-///
-/// `selinux` is `name=selinux` (the daemon's `selinux-enabled`; without it
-/// docker doesn't label containers and binds need no relabel).
 pub fn docker_fast_path(info: &str, endpoint: Option<&str>, linux_host: bool) -> anyhow::Result<FastPath> {
     let info = parse_docker_info(info)?;
     let options: Vec<&str> = info
@@ -252,7 +202,6 @@ fn parse_docker_info(info: &str) -> anyhow::Result<DockerInfo> {
     serde_json::from_str(info.trim()).map_err(|e| anyhow::anyhow!("unexpected `docker info` output: {e}"))
 }
 
-/// The engine runs in a VM: not Linux, or a VM marker ([`docker_fast_path`]).
 fn docker_vm(info: &DockerInfo, endpoint: Option<&str>, linux_host: bool) -> bool {
     let context = info.client_info.as_ref().map_or("", |c| c.context.as_str());
     !linux_host
@@ -262,26 +211,14 @@ fn docker_vm(info: &DockerInfo, endpoint: Option<&str>, linux_host: bool) -> boo
         || endpoint.is_some_and(|e| VM_SOCKET_DIRS.iter().any(|d| e.contains(d)))
 }
 
-/// What the runtime's metadata says about the engine host, for the daemon's
-/// capacity report (docs/architecture/daemon/fleet.md, *Capacity*).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngineInfo {
     pub cpus: Option<u64>,
-    /// Bytes.
     pub mem_total: Option<u64>,
-    /// Where the engine keeps its images and containers, as the engine host
-    /// names it.
     pub root_dir: Option<PathBuf>,
-    /// The engine runs on this host's own Linux kernel: local, no VM
-    /// marker, the same rule as the fast path's `VmBacked` and remote
-    /// checks. Only then are this host's free memory and `root_dir`'s disk
-    /// the engine's.
     pub native: bool,
 }
 
-/// [`EngineInfo`] from `docker info --format '{{json .}}'` (`NCPU`,
-/// `MemTotal`, `DockerRootDir`); `endpoint` and `linux_host` as for
-/// [`docker_fast_path`]. Native: not remote and not a VM.
 pub fn docker_engine_info(info: &str, endpoint: Option<&str>, linux_host: bool) -> anyhow::Result<EngineInfo> {
     let info = parse_docker_info(info)?;
     let native = !remote_endpoint(endpoint) && !docker_vm(&info, endpoint, linux_host);
@@ -293,8 +230,6 @@ pub fn docker_engine_info(info: &str, endpoint: Option<&str>, linux_host: bool) 
     })
 }
 
-/// The fields of `podman info --format json` the fast path reads (podman's
-/// own lowerCamel keys under `host`).
 #[derive(Debug, Deserialize)]
 struct PodmanInfo {
     host: PodmanHost,
@@ -314,13 +249,10 @@ struct PodmanStore {
 struct PodmanHost {
     #[serde(default)]
     security: PodmanSecurity,
-    /// The client talks to a podman service elsewhere (podman machine, a
-    /// connection, `--remote`).
     #[serde(default)]
     service_is_remote: bool,
     #[serde(default)]
     cpus: Option<u64>,
-    /// Bytes.
     #[serde(default)]
     mem_total: Option<u64>,
 }
@@ -334,15 +266,6 @@ struct PodmanSecurity {
     selinux_enabled: bool,
 }
 
-/// The fast path over `podman info --format json`. `endpoint` is
-/// `CONTAINER_HOST` when set. Podman's metadata is never ambiguous:
-/// - not Linux, or a remote service not on a local `unix://` socket (a
-///   podman machine's `ssh://` connection, by name or by URL): `VmBacked`;
-/// - `host.security.rootless`: `RootlessPodman`;
-/// - otherwise `Rootful`.
-///
-/// `selinux` is `host.security.selinuxEnabled`: podman labels containers
-/// whenever the engine host has SELinux on.
 pub fn podman_fast_path(info: &str, endpoint: Option<&str>, linux_host: bool) -> anyhow::Result<FastPath> {
     let info = parse_podman_info(info)?;
     let host = info.host;
@@ -360,15 +283,11 @@ fn parse_podman_info(info: &str) -> anyhow::Result<PodmanInfo> {
     serde_json::from_str(info.trim()).map_err(|e| anyhow::anyhow!("unexpected `podman info` output: {e}"))
 }
 
-/// Not Linux, or a remote service not on a local `unix://` socket.
 fn podman_vm(host: &PodmanHost, endpoint: Option<&str>, linux_host: bool) -> bool {
     let local_socket = endpoint.is_some_and(|e| e.starts_with("unix://"));
     !linux_host || (host.service_is_remote && !local_socket)
 }
 
-/// [`EngineInfo`] from `podman info --format json` (`host.cpus`,
-/// `host.memTotal`, `store.graphRoot`). Native: what [`podman_fast_path`]
-/// doesn't call `VmBacked`.
 pub fn podman_engine_info(info: &str, endpoint: Option<&str>, linux_host: bool) -> anyhow::Result<EngineInfo> {
     let info = parse_podman_info(info)?;
     Ok(EngineInfo {
@@ -379,18 +298,6 @@ pub fn podman_engine_info(info: &str, endpoint: Option<&str>, linux_host: bool) 
     })
 }
 
-/// The probe cache's key: the backend plus the runtime context it talks to,
-/// as the runtime's own CLI resolves it, so pointing the CLI elsewhere is a
-/// fresh probe. Never the machine that asked (a machine probes for itself).
-/// - docker: `docker:host=<DOCKER_HOST>`, else
-///   `docker:context=<DOCKER_CONTEXT>`, else the CLI config's
-///   `currentContext` (`current_context`, read lazily), else
-///   `docker:context=default` (docker's own order: `DOCKER_HOST` wins);
-/// - podman: `podman:host=<CONTAINER_HOST>`, else
-///   `podman:connection=<CONTAINER_CONNECTION>`, else `podman:default`;
-/// - anything else: the backend name.
-///
-/// `env` returns non-empty values only.
 pub fn context_key(
     backend: &str,
     env: impl Fn(&str) -> Option<String>,
@@ -411,8 +318,6 @@ pub fn context_key(
     }
 }
 
-/// `currentContext` of the docker CLI's `config.json`; `None` when unset,
-/// empty or unreadable.
 pub fn docker_current_context(config_json: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct DockerConfig {
@@ -423,24 +328,15 @@ pub fn docker_current_context(config_json: &str) -> Option<String> {
     config.current_context.filter(|c| !c.is_empty())
 }
 
-/// The devcontainer user fields a plan starts from. The image's `USER` is the
-/// caller's to read (from the image config); `None` there means unknown or
-/// unset.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Accounts<'a> {
     pub container_user: Option<&'a str>,
     pub remote_user: Option<&'a str>,
     pub image_user: Option<&'a str>,
-    /// The adopted account's real ids, from the image's `/etc/passwd`
-    /// ([`account`]); `None` when unknown ([`ASSUMED`] stands in).
     pub ids: Option<Ids>,
 }
 
 impl<'a> Accounts<'a> {
-    /// The account `identity = "host"` adopts: `remoteUser`, else
-    /// `containerUser`, else the image's `USER`, as an account name (a
-    /// `user:group` spec loses its group). `None` when that is root or
-    /// empty: there is no account to adopt.
     pub fn adopted(&self) -> Option<&'a str> {
         let spec = self.remote_user.or(self.container_user).or(self.image_user)?;
         let user = spec.split(':').next().unwrap_or_default().trim();
@@ -448,7 +344,6 @@ impl<'a> Accounts<'a> {
     }
 }
 
-/// One account of an image's `/etc/passwd`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     pub uid: u32,
@@ -456,8 +351,6 @@ pub struct Account {
     pub home: String,
 }
 
-/// The account `name_or_uid` names in `passwd` (`/etc/passwd` text): by
-/// name, else (all digits) by uid. Malformed lines are skipped.
 pub fn account(passwd: &str, name_or_uid: &str) -> Option<Account> {
     let by_uid = name_or_uid.parse::<u32>().ok();
     fn parse(line: &str) -> Option<(&str, Account)> {
@@ -472,11 +365,6 @@ pub fn account(passwd: &str, name_or_uid: &str) -> Option<Account> {
     named.or_else(|| accounts.iter().find(|(_, a)| Some(a.uid) == by_uid)).map(|(_, a)| a.clone())
 }
 
-/// The home `${containerEnv:HOME}` falls back to: the account `user` names
-/// (remoteUser, else containerUser, else the image's `USER`; whatever the
-/// plan) as `passwd` has it, else `/home/<user>`; `/root` when `user` is
-/// root or unset. A rootless-docker root plan gets the account's home too
-/// (its `HOME` is that home), so a config doesn't depend on the plan.
 pub fn container_home(accounts: &Accounts, passwd: Option<&str>) -> String {
     let Some(user) = accounts.adopted() else {
         return "/root".into();
@@ -488,7 +376,6 @@ pub fn container_home(accounts: &Accounts, passwd: Option<&str>) -> String {
     }
 }
 
-/// The account `devsbd identity apply` moves to the host's ids (rootful).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Remap {
     pub user: String,
@@ -496,46 +383,26 @@ pub struct Remap {
     pub gid: u32,
 }
 
-/// How a sandbox is created and exec'd into, decided once at create and
-/// recorded on the container ([`Plan::label`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub mode: Mode,
     pub identity: Identity,
-    /// The adopted account (`identity = "host"` with one to adopt).
     pub account: Option<String>,
-    /// `--user` at create; `None` leaves the image's (or keep-id's) user.
     pub create_user: Option<String>,
-    /// `--userns` at create.
     pub userns: Option<String>,
-    /// Move the account to these ids after create.
     pub remap: Option<Remap>,
-    /// `-u` for every exec; `None` leaves the container's user.
     pub exec_user: Option<String>,
-    /// Exec as root with `HOME` = the adopted account's home, chowned to 0
-    /// (rootless docker, where root is you).
     pub root_home: bool,
-    /// Relabel binds (SELinux enforcing).
     pub relabel: bool,
-    /// Create with devsandbox's seccomp profile (`runtime::seccomp`), which
-    /// allows unprivileged user namespaces. Set by `run`, not by [`plan`]:
-    /// it depends on the runtime, the sandbox's `userns` and `--privileged`.
     pub seccomp: bool,
-    /// Said once by `run`, never recorded.
     pub warnings: Vec<String>,
 }
 
 const ROOT: &str = "root";
 
-/// The warning for an image with nothing to adopt (*The model*).
 pub const NO_ACCOUNT_WARNING: &str = "no non-root account to adopt (remoteUser, containerUser and the image's USER are unset or root): running as root; \
      add the `ghcr.io/devcontainers/features/common-utils` feature to the config for one";
 
-/// The strategy table (*The plan*) plus the no-account case (*The model*).
-/// `Identity::Image` is the pre-identity behavior: create as
-/// `containerUser`, exec as `remoteUser` (else `containerUser`), nothing
-/// remapped. An unknown mode can only be taken literally, so it plans
-/// `Image` whatever was asked. Relabeling applies to every plan.
 pub fn plan(probe: Probe, identity: Identity, accounts: Accounts, host: Ids) -> Plan {
     let identity = if probe.mode == Mode::Unknown { Identity::Image } else { identity };
     let mut p = Plan {
@@ -559,8 +426,6 @@ pub fn plan(probe: Probe, identity: Identity, accounts: Accounts, host: Ids) -> 
     let Some(account) = accounts.adopted() else {
         p.create_user = Some(ROOT.into());
         p.exec_user = Some(ROOT.into());
-        // Under rootless docker (or rootful as a host root) root is the
-        // plan anyway.
         if probe.mode != Mode::RootlessDocker && !(probe.mode == Mode::Rootful && host.uid == 0) {
             p.warnings.push(NO_ACCOUNT_WARNING.into());
         }
@@ -568,8 +433,6 @@ pub fn plan(probe: Probe, identity: Identity, accounts: Accounts, host: Ids) -> 
     };
     p.account = Some(account.into());
     match probe.mode {
-        // A host root can't be remapped to (the helper refuses uid 0) and
-        // needn't be: root inside is the host user, as under rootless docker.
         Mode::Rootful if host.uid != 0 => {
             p.create_user = Some(ROOT.into());
             p.remap = Some(Remap { user: account.into(), uid: host.uid, gid: host.gid });
@@ -581,8 +444,6 @@ pub fn plan(probe: Probe, identity: Identity, accounts: Accounts, host: Ids) -> 
             p.root_home = true;
         }
         Mode::RootlessPodman => {
-            // keep-id runs the container as the mapped uid unless `--user`
-            // says otherwise.
             let ids = accounts.ids.unwrap_or(ASSUMED);
             p.userns = Some(format!("keep-id:uid={},gid={}", ids.uid, ids.gid));
             p.exec_user = Some(account.into());
@@ -597,8 +458,6 @@ pub fn plan(probe: Probe, identity: Identity, accounts: Accounts, host: Ids) -> 
 }
 
 impl Plan {
-    /// The ids keep-id maps the account at (`--userns keep-id:uid=…,gid=…`),
-    /// which `devsbd identity apply --expect` checks.
     pub fn keep_id(&self) -> Option<Ids> {
         let ids = self.userns.as_deref()?.strip_prefix("keep-id:")?;
         let (mut uid, mut gid) = (None, None);
@@ -612,7 +471,6 @@ impl Plan {
         Some(Ids { uid: uid?, gid: gid? })
     }
 
-    /// The one line `run` prints (*The plan*).
     pub fn summary(&self) -> String {
         let mode = self.mode.describe();
         let mut s = match (self.identity, self.mode, self.account.as_deref()) {
@@ -648,9 +506,6 @@ impl Plan {
         s
     }
 
-    /// The container label recording the plan: `;`-separated `key=value`
-    /// fields (bare keys for flags), unset ones omitted. Warnings aren't
-    /// recorded.
     pub fn label(&self) -> String {
         let mut fields = vec![format!("mode={}", self.mode.as_str()), format!("identity={}", self.identity.as_str())];
         let mut opt = |key: &str, v: &Option<String>| {
@@ -677,9 +532,7 @@ impl Plan {
         fields.join(";")
     }
 
-    /// The inverse of [`Plan::label`]; `None` on anything it wouldn't write.
-    // Nothing reads a container's label back yet (`inspect` shows it raw).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "nothing reads a container's label back yet; `inspect` shows it raw"))]
     pub fn parse_label(s: &str) -> Option<Plan> {
         let (mut mode, mut identity) = (None, None);
         let mut p = Plan {
@@ -727,12 +580,11 @@ impl Plan {
     }
 }
 
-/// Keep `;` (the field separator) out of values; `%` escapes itself.
 fn escape(v: &str) -> String {
     v.replace('%', "%25").replace(';', "%3B")
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // for `Plan::parse_label`
+#[cfg_attr(not(test), allow(dead_code, reason = "for `Plan::parse_label`"))]
 fn unescape(v: &str) -> Option<String> {
     let mut out = String::with_capacity(v.len());
     let mut rest = v;
@@ -770,21 +622,16 @@ mod tests {
 
     #[test]
     fn classify_outcomes() {
-        // host-uid / root / subuid / squashed, and unknown.
         let rootful = classify(HOST, ids(0, 0), ids(1000, 1000), Engine::Docker);
         assert_eq!(rootful, Some(Mode::Rootful));
         let sub = ids(100_999, 100_999);
         assert_eq!(classify(HOST, HOST, sub, Engine::Docker), Some(Mode::RootlessDocker));
         assert_eq!(classify(HOST, HOST, sub, Engine::Podman), Some(Mode::RootlessPodman));
         assert_eq!(classify(HOST, HOST, HOST, Engine::Docker), Some(Mode::VmBacked));
-        // A host user that is itself 1000 on a VM share still reads as VM.
         let h1000 = ids(1000, 1000);
         assert_eq!(classify(h1000, h1000, h1000, Engine::Podman), Some(Mode::VmBacked));
-        // Root lands on a subuid: no known mode.
         assert_eq!(classify(HOST, sub, sub, Engine::Docker), None);
-        // Root is root but 1000 lands elsewhere (e.g. userns-remap daemon).
         assert_eq!(classify(HOST, ids(0, 0), ids(231_072, 231_072), Engine::Docker), None);
-        // Root is you but 1000 squashed to root.
         assert_eq!(classify(HOST, HOST, ids(0, 0), Engine::Docker), None);
     }
 
@@ -814,10 +661,8 @@ mod tests {
         let a = |r| Accounts { remote_user: r, ..Default::default() };
         assert_eq!(container_home(&a(Some("svc")), Some(PASSWD)), "/srv/svc");
         assert_eq!(container_home(&a(Some("1001")), Some(PASSWD)), "/home/vscode");
-        // Not in passwd, or no passwd: the conventional home.
         assert_eq!(container_home(&a(Some("dev")), Some(PASSWD)), "/home/dev");
         assert_eq!(container_home(&a(Some("svc")), None), "/home/svc");
-        // Root or nobody named.
         assert_eq!(container_home(&a(Some("root")), Some(PASSWD)), "/root");
         assert_eq!(container_home(&a(None), None), "/root");
         let image = Accounts { image_user: Some("node:node"), ..Default::default() };
@@ -844,7 +689,6 @@ mod tests {
         assert_eq!(a(None, None, None).adopted(), None);
         assert_eq!(a(None, None, Some("")).adopted(), None);
         assert_eq!(a(None, None, Some("0:0")).adopted(), None);
-        // remoteUser root wins over a non-root containerUser.
         assert_eq!(a(Some("vscode"), Some("root"), None).adopted(), None);
     }
 
@@ -1006,8 +850,6 @@ mod tests {
         assert_eq!(Plan::parse_label("mode=rootful;identity=host;remap=u:x:1"), None);
     }
 
-    // `docker info --format '{{json .}}'` captures, trimmed to the fields
-    // around the ones read (the real output carries ~60 more).
     const DOCKER_ROOTFUL: &str = r#"{"ID":"0c5d6d2e-7b1f-4f0e-9a43-2c1b8e1d9f10","Containers":3,"ContainersRunning":1,"Images":12,"Driver":"overlay2","CgroupDriver":"systemd","CgroupVersion":"2","KernelVersion":"6.8.0-45-generic","OperatingSystem":"Ubuntu 24.04.1 LTS","OSVersion":"24.04","OSType":"linux","Architecture":"x86_64","NCPU":8,"MemTotal":33363566592,"DockerRootDir":"/var/lib/docker","Name":"build-01","ServerVersion":"27.3.1","SecurityOptions":["name=apparmor","name=seccomp,profile=builtin","name=cgroupns"],"Warnings":null,"ClientInfo":{"Debug":false,"Version":"27.3.1","GitCommit":"ce12230","GoVersion":"go1.22.7","Os":"linux","Arch":"amd64","BuildTime":"Fri Sep 20 11:41:00 2024","Context":"default","Plugins":[],"Warnings":null}}"#;
     const DOCKER_ROOTLESS: &str = r#"{"ID":"8f1e2a3b-1c4d-4e5f-8a9b-0c1d2e3f4a5b","Containers":0,"Driver":"overlay2","CgroupDriver":"systemd","CgroupVersion":"2","OperatingSystem":"Ubuntu 24.04.1 LTS","OSType":"linux","Architecture":"x86_64","DockerRootDir":"/home/dev/.local/share/docker","Name":"build-01","ServerVersion":"27.3.1","SecurityOptions":["name=seccomp,profile=builtin","name=rootless","name=cgroupns"],"Warnings":["WARNING: No cpu cfs quota support"],"ClientInfo":{"Debug":false,"Version":"27.3.1","Os":"linux","Arch":"amd64","Context":"rootless","Plugins":[],"Warnings":null}}"#;
     const DOCKER_USERNS_REMAP: &str = r#"{"ID":"5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d","Driver":"overlay2","OperatingSystem":"Debian GNU/Linux 12 (bookworm)","OSType":"linux","DockerRootDir":"/var/lib/docker/231072.231072","Name":"ci-runner","ServerVersion":"26.1.4","SecurityOptions":["name=apparmor","name=seccomp,profile=builtin","name=userns","name=cgroupns"],"ClientInfo":{"Context":"default"}}"#;
@@ -1015,13 +857,10 @@ mod tests {
     const DOCKER_DESKTOP: &str = r#"{"ID":"c0ffee00-1111-4222-8333-444455556666","Driver":"overlayfs","KernelVersion":"6.10.14-linuxkit","OperatingSystem":"Docker Desktop","OSType":"linux","Architecture":"aarch64","DockerRootDir":"/var/lib/docker","Name":"docker-desktop","ServerVersion":"27.3.1","SecurityOptions":["name=seccomp,profile=unconfined","name=cgroupns"],"ClientInfo":{"Version":"27.3.1","Os":"darwin","Arch":"arm64","Context":"desktop-linux"}}"#;
     const DOCKER_ORBSTACK: &str = r#"{"ID":"2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a","Driver":"overlay2","KernelVersion":"6.11.9-orbstack-00279-g5a4d8b3c5d1b","OperatingSystem":"OrbStack","OSType":"linux","Architecture":"aarch64","DockerRootDir":"/var/lib/docker","Name":"orbstack","ServerVersion":"27.3.1","SecurityOptions":["name=seccomp,profile=builtin","name=cgroupns"],"ClientInfo":{"Os":"darwin","Context":"orbstack"}}"#;
     const DOCKER_COLIMA: &str = r#"{"ID":"3e4f5a6b-7c8d-4e9f-8a0b-1c2d3e4f5a6b","Driver":"overlay2","OperatingSystem":"Ubuntu 24.04 LTS","OSType":"linux","DockerRootDir":"/var/lib/docker","Name":"colima","ServerVersion":"27.4.0","SecurityOptions":["name=apparmor","name=seccomp,profile=builtin","name=cgroupns"],"ClientInfo":{"Os":"linux","Context":"colima"}}"#;
-    /// An older CLI: no `ClientInfo`, `SecurityOptions` null.
     const DOCKER_OLD: &str = r#"{"ID":"ABCD:EFGH","Driver":"overlay2","OperatingSystem":"CentOS Linux 7 (Core)","OSType":"linux","Name":"legacy","ServerVersion":"20.10.24","SecurityOptions":null}"#;
 
-    // `podman info --format json` captures, trimmed the same way.
     const PODMAN_ROOTLESS: &str = r#"{"host":{"arch":"amd64","buildahVersion":"1.33.7","cgroupManager":"systemd","cgroupVersion":"v2","distribution":{"distribution":"ubuntu","version":"24.04","codename":"noble"},"hostname":"build-01","idMappings":{"gidmap":[{"container_id":0,"host_id":1000,"size":1},{"container_id":1,"host_id":100000,"size":65536}],"uidmap":[{"container_id":0,"host_id":1000,"size":1},{"container_id":1,"host_id":100000,"size":65536}]},"kernel":"6.8.0-45-generic","os":"linux","remoteSocket":{"exists":false,"path":"/run/user/1000/podman/podman.sock"},"security":{"apparmorEnabled":false,"capabilities":"CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_FOWNER,CAP_FSETID,CAP_KILL,CAP_NET_BIND_SERVICE,CAP_SETFCAP,CAP_SETGID,CAP_SETPCAP,CAP_SETUID,CAP_SYS_CHROOT","rootless":true,"seccompEnabled":true,"seccompProfilePath":"/usr/share/containers/seccomp.json","selinuxEnabled":false},"serviceIsRemote":false},"store":{"graphDriverName":"overlay","graphRoot":"/home/dev/.local/share/containers/storage"},"registries":{},"plugins":{"log":["k8s-file","none","passthrough","journald"]},"version":{"APIVersion":"4.9.3","Version":"4.9.3","GoVersion":"go1.22.2","GitCommit":"","BuiltTime":"Thu Jan  1 00:00:00 1970","Built":0,"OsArch":"linux/amd64","Os":"linux"}}"#;
     const PODMAN_ROOTFUL_SELINUX: &str = r#"{"host":{"arch":"amd64","cgroupVersion":"v2","distribution":{"distribution":"fedora","variant":"workstation","version":"40"},"hostname":"fedora","idMappings":{"gidmap":null,"uidmap":null},"os":"linux","remoteSocket":{"exists":true,"path":"/run/podman/podman.sock"},"security":{"apparmorEnabled":false,"rootless":false,"seccompEnabled":true,"seccompProfilePath":"/usr/share/containers/seccomp.json","selinuxEnabled":true},"serviceIsRemote":false},"store":{"graphRoot":"/var/lib/containers/storage"},"version":{"APIVersion":"5.2.3","Version":"5.2.3","OsArch":"linux/amd64","Os":"linux"}}"#;
-    /// macOS client talking to a podman machine (Fedora CoreOS in the VM).
     const PODMAN_MACHINE: &str = r#"{"host":{"arch":"arm64","cgroupVersion":"v2","distribution":{"distribution":"fedora","variant":"coreos","version":"40"},"hostname":"localhost.localdomain","os":"linux","remoteSocket":{"exists":true,"path":"/run/user/501/podman/podman.sock"},"security":{"apparmorEnabled":false,"rootless":true,"seccompEnabled":true,"selinuxEnabled":true},"serviceIsRemote":true},"store":{"graphRoot":"/var/home/core/.local/share/containers/storage"},"version":{"APIVersion":"5.2.3","Version":"5.2.3","OsArch":"linux/arm64","Os":"linux"}}"#;
 
     fn known(mode: Mode, selinux: bool) -> FastPath {
@@ -1037,18 +876,14 @@ mod tests {
         assert_eq!(fp(DOCKER_SELINUX, None, true), known(Mode::Rootful, true));
         let remap = fp(DOCKER_USERNS_REMAP, None, true);
         assert!(remap.mode.is_err(), "{remap:?}");
-        // VM markers, on a Linux host (Docker Desktop for Linux) or not.
         for info in [DOCKER_DESKTOP, DOCKER_ORBSTACK, DOCKER_COLIMA] {
             assert_eq!(fp(info, None, true), known(Mode::VmBacked, false), "{info}");
             assert_eq!(fp(info, None, false), known(Mode::VmBacked, false), "{info}");
         }
-        // Off Linux any local engine is in a VM, rootless or remapped included.
         assert_eq!(fp(DOCKER_ROOTFUL, None, false), known(Mode::VmBacked, false));
         assert_eq!(fp(DOCKER_USERNS_REMAP, None, false), known(Mode::VmBacked, false));
-        // A VM's socket in DOCKER_HOST, whatever the engine reports.
         let colima_sock = Some("unix:///home/dev/.colima/default/docker.sock");
         assert_eq!(fp(DOCKER_ROOTFUL, colima_sock, true), known(Mode::VmBacked, false));
-        // A remote engine: ambiguous, even off Linux.
         for host in ["tcp://10.0.0.5:2376", "ssh://me@box"] {
             assert!(fp(DOCKER_ROOTFUL, Some(host), true).mode.is_err(), "{host}");
             assert!(fp(DOCKER_DESKTOP, Some(host), false).mode.is_err(), "{host}");
@@ -1063,8 +898,6 @@ mod tests {
             info(DOCKER_ROOTFUL, None, true),
             EngineInfo { cpus: Some(8), mem_total: Some(33363566592), root_dir: Some("/var/lib/docker".into()), native: true }
         );
-        // Missing fields are unknown; native follows the fast path's VM and
-        // remote rules (a remapped daemon is still this host's kernel).
         let rootless = info(DOCKER_ROOTLESS, Some("unix:///run/user/1000/docker.sock"), true);
         assert_eq!((rootless.cpus, rootless.mem_total, rootless.native), (None, None, true));
         assert_eq!(rootless.root_dir, Some("/home/dev/.local/share/docker".into()));
@@ -1116,8 +949,6 @@ mod tests {
         assert_eq!(fp(PODMAN_ROOTLESS, None, true), known(Mode::RootlessPodman, false));
         assert_eq!(fp(PODMAN_ROOTFUL_SELINUX, None, true), known(Mode::Rootful, true));
         assert_eq!(fp(PODMAN_MACHINE, None, false), known(Mode::VmBacked, true));
-        // A remote service on Linux: a machine's ssh connection is a VM, a
-        // local socket is the engine's own mode.
         assert_eq!(fp(PODMAN_MACHINE, Some("ssh://core@127.0.0.1:50123/run/user/501/podman/podman.sock"), true), known(Mode::VmBacked, true));
         assert_eq!(fp(PODMAN_MACHINE, None, true), known(Mode::VmBacked, true));
         assert_eq!(fp(PODMAN_MACHINE, Some("unix:///run/user/1000/podman/podman.sock"), true), known(Mode::RootlessPodman, true));
@@ -1139,7 +970,6 @@ mod tests {
         let podman = &[("CONTAINER_HOST", "ssh://core@127.0.0.1:50123/run/podman.sock"), ("CONTAINER_CONNECTION", "m")];
         assert_eq!(context_key("podman", env(podman), never), "podman:host=ssh://core@127.0.0.1:50123/run/podman.sock");
         assert_eq!(context_key("podman", env(&[("CONTAINER_CONNECTION", "podman-machine-default")]), never), "podman:connection=podman-machine-default");
-        // Docker's variables mean nothing to podman, and the reverse.
         assert_eq!(context_key("podman", env(&[("DOCKER_HOST", "tcp://x")]), never), "podman:default");
         assert_eq!(context_key("docker", env(&[("CONTAINER_HOST", "unix:///x")]), || None), "docker:context=default");
         assert_eq!(context_key("container", env(host), never), "container");

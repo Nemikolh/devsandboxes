@@ -1,5 +1,7 @@
 //! A `Fold` of details above a `Select`, so the details can be opened
-//! before answering.
+//! before answering. Focus starts on the choices at `select`'s default, and
+//! hotkeys only count with the choices focused, so keys meant for the tree
+//! never answer.
 
 use super::fold::{Fold, Node};
 use super::select::{Outcome, Select};
@@ -14,7 +16,6 @@ pub struct Review {
 }
 
 impl Review {
-    /// Focus starts on the choices, at `select`'s default.
     pub fn new(tree: Vec<Node>, select: Select) -> Review {
         Review { fold: Fold::new(tree), select, tree_focus: false }
     }
@@ -27,8 +28,6 @@ impl Review {
         &self.select
     }
 
-    /// Hotkeys only count with the choices focused, so keys meant for the
-    /// tree never answer.
     pub fn key(&mut self, key: Key) -> Outcome {
         match key {
             Key::Esc | Key::CtrlC => return Outcome::Cancelled,

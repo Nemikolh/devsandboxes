@@ -10,7 +10,6 @@
 
 import { type Event, reduce, type State, STATIC } from './mini-tui';
 
-/** The `data-tui-region` hooks of `components/MiniTui.astro` (a test keeps the two in sync). */
 export const REGIONS = [
   'tabs',
   'instances',
@@ -31,13 +30,10 @@ export const REGIONS = [
 export type Region = (typeof REGIONS)[number];
 
 export interface Scene {
-  /** Input replayed from `TOUR_BASE`: a string is a key press. */
   input: readonly (string | Event)[];
-  /** What the section talks about; the rest of the widget is dimmed. */
   regions: readonly Region[];
 }
 
-/** Every scene starts here: `web` selected on Instances, one unread notification. */
 export const TOUR_BASE: State = STATIC;
 
 const typed = (text: string): string[] => [...text];
@@ -59,16 +55,10 @@ export const isSceneId = (id: string): id is SceneId => Object.hasOwn(SCENES, id
 
 const toEvent = (i: string | Event): Event => (typeof i === 'string' ? { type: 'key', key: i } : i);
 
-/** The widget state a scene shows. */
 export function sceneState(id: SceneId): State {
   return SCENES[id].input.map(toEvent).reduce(reduce, TOUR_BASE);
 }
 
-/**
- * The active section, from which sections cross the activation line (in
- * document order): the topmost of them, else the previous one, so the gap
- * between two sections doesn't blank the widget.
- */
 export function activeSection(prev: number, crossing: readonly boolean[]): number {
   const i = crossing.indexOf(true);
   return i >= 0 ? i : prev;

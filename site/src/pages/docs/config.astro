@@ -1,9 +1,9 @@
 ---
+// Rendered from the agent skill (the `spec` collection); its frontmatter
+// `description` is written for agents, so the lead here is site-owned.
 import { getCollection, render } from 'astro:content';
 import Docs from '../../layouts/Docs.astro';
 
-// Rendered from the agent skill (the `spec` collection); its frontmatter
-// `description` is written for agents, so the lead here is site-owned.
 const SOURCE_PATH = 'skills/config-toml-spec/SKILL.md';
 
 const [entry] = await getCollection('spec');

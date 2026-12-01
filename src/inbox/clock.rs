@@ -1,15 +1,11 @@
 //! How Inbox times read: a card's short age, the pane's stamp, the local
 //! UTC offset both shift by. Shared by the dashboard and `devsandbox inbox`,
 //! and outside `src/tui/` because the dashboard is unix-only while the CLI
-//! isn't.
+//! isn't. std has no timezone support, so the offset comes from `date +%z`
+//! and falls back to UTC when `date` is missing or odd.
 
-/// Past this age a card shows a date instead of a relative age.
 const RELATIVE_FOR: u64 = 7 * 86_400;
 
-/// A card's age, as short as it gets (`now`, `5m`, `3h`, `2d`), then the
-/// date alone (`Oct 12`) once it's a week old: a card's corner has no room
-/// for words, and the pane shows the full [`stamp`]. A timestamp
-/// ahead of `now` (clock skew) reads `now`.
 pub fn short_age(at: u64, now: u64, utc_offset: i64) -> String {
     match now.saturating_sub(at) {
         a if a < 60 => "now".into(),
@@ -25,8 +21,6 @@ pub fn short_age(at: u64, now: u64, utc_offset: i64) -> String {
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-/// `Oct 2 14:32` of unix time `at`, shifted by `utc_offset` seconds (no year:
-/// the Inbox only holds recent notifications).
 pub fn stamp(at: u64, utc_offset: i64) -> String {
     let local = at as i64 + utc_offset;
     let (days, secs) = (local.div_euclid(86_400), local.rem_euclid(86_400));
@@ -34,8 +28,6 @@ pub fn stamp(at: u64, utc_offset: i64) -> String {
     format!("{} {day} {:02}:{:02}", MONTHS[month as usize - 1], secs / 3600, secs % 3600 / 60)
 }
 
-/// (month 1-12, day 1-31) of `days` since 1970-01-01 in the proleptic
-/// Gregorian calendar (Howard Hinnant's `civil_from_days`; std has no dates).
 fn month_day(days: i64) -> (i64, i64) {
     let z = days + 719_468;
     let doe = z - z.div_euclid(146_097) * 146_097;
@@ -46,7 +38,6 @@ fn month_day(days: i64) -> (i64, i64) {
     (if mp < 10 { mp + 3 } else { mp - 9 }, day)
 }
 
-/// Parse `date +%z` output (`+0200`, `-0530`) into seconds east of UTC.
 fn parse_utc_offset(s: &str) -> Option<i64> {
     let s = s.trim();
     let (sign, digits) = match s.as_bytes().first()? {
@@ -62,9 +53,6 @@ fn parse_utc_offset(s: &str) -> Option<i64> {
     Some(sign * (hours * 3600 + minutes * 60))
 }
 
-/// Seconds east of UTC for the Inbox clock, from `date +%z` (std has no
-/// timezone support and no tz crate is in the tree). 0 (UTC) when `date` is
-/// missing or odd; read once, so a DST switch mid-session isn't picked up.
 pub fn local_utc_offset() -> i64 {
     std::process::Command::new("date")
         .arg("+%z")
@@ -93,8 +81,6 @@ mod tests {
         assert_eq!(short_age(now - 86_399, now, 0), "23h");
         assert_eq!(short_age(now - 2 * 86_400, now, 0), "2d");
         assert_eq!(short_age(now - (7 * 86_400 - 1), now, 0), "6d");
-        // 1_000_000_000 is 2001-09-09 01:46:40 UTC: a week back is Sep 2,
-        // and the date follows the local offset across midnight.
         assert_eq!(short_age(now - 7 * 86_400, now, 0), "Sep 2");
         assert_eq!(short_age(now - 7 * 86_400, now, -2 * 3600), "Sep 1");
     }
@@ -105,7 +91,6 @@ mod tests {
         assert_eq!(stamp(13 * 3600 + 7 * 60 + 59, 0), "Jan 1 13:07");
         assert_eq!(stamp(23 * 3600, 2 * 3600), "Jan 2 01:00");
         assert_eq!(stamp(3600, -2 * 3600), "Dec 31 23:00");
-        // Leap day, and the day after (2024-02-29 / 03-01, noon UTC).
         assert_eq!(stamp(1_709_208_000, 0), "Feb 29 12:00");
         assert_eq!(stamp(1_709_294_400, 0), "Mar 1 12:00");
         assert_eq!(stamp(1_000_000_000, 0), "Sep 9 01:46");

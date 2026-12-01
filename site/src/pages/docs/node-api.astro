@@ -1,4 +1,10 @@
 ---
+// The Node API reference, generated from `npm/devsandboxes/index.d.ts` and its
+// README, imported `?raw`: that resolves relative to this file in dev and build
+// alike, and the dev server reloads the page when either changes. Sections go
+// by declaration kind, types keeping the file's banner groups; the switch is
+// exhaustive, so a new kind in `dts.ts` fails the type check. Anchors are
+// checked unique and nothing is dropped, at build time.
 import type { MarkdownHeading } from 'astro';
 import ApiFunction from '../../components/api/ApiFunction.astro';
 import ApiHeading from '../../components/api/ApiHeading.astro';
@@ -28,8 +34,6 @@ import {
 import { highlightTs } from '../../lib/api-highlight';
 import { parseDts, type Decl, type Signature } from '../../lib/dts';
 import '../../styles/api.css';
-// `?raw` resolves relative to this file in dev and build alike, and the dev
-// server reloads the page when the typings or the README change.
 import dtsSource from '../../../../npm/devsandboxes/index.d.ts?raw';
 import readme from '../../../../npm/devsandboxes/README.md?raw';
 
@@ -40,8 +44,6 @@ const known = linkableTypes(groups);
 const users = usedBy(groups, known);
 const functionNames = new Set(allFunctions(groups).map((f) => f.qualified));
 
-// Page sections by kind; types keep the file's banner groups. The switch is
-// exhaustive, so a new declaration kind in dts.ts fails the type check.
 type Of<K extends Decl['kind']> = Extract<Decl, { kind: K }>;
 type TypeDecl = Of<'interface'> | Of<'type'>;
 const functions: Of<'function'>[] = [];
@@ -82,9 +84,6 @@ const usage = markdownFence(readme, 'Node API', 'ts');
 const commonNote = markdownParagraph(readme, 'Every function takes');
 const platformsNote = markdownParagraph(readme, 'The binary comes from');
 
-// Highlighted snippets (Shiki is async, the template isn't).
-
-// Two layouts per signature: phones get one parameter per line much sooner.
 const sigHtml = new Map<Signature, { wide: string; narrow?: string }>();
 async function addSignature(name: string, s: Signature, prefix: string, context?: { before: string; after: string }) {
   const [wide, narrow] = [WIDE, NARROW].map((max) => signatureCode(name, s, max, prefix));
@@ -113,8 +112,6 @@ const errorExample = `try {
   if (!(e instanceof devsandbox.DevsandboxError)) throw e;
   console.error(e.args, e.exitCode, e.stderr);
 }`;
-
-// TOC, plus the build-time guarantees: unique anchors, nothing dropped.
 
 const headings: MarkdownHeading[] = [];
 const h = (depth: 2 | 3, slug: string, text: string) => headings.push({ depth, slug, text });

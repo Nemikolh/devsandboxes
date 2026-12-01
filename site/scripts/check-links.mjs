@@ -18,7 +18,6 @@ function htmlFiles(dir) {
   });
 }
 
-/** The URL path a built file is served at (`docs/x/index.html` → `/docs/x`). */
 function pagePath(file) {
   const rel = relative(dist, file).split(sep).join('/');
   return '/' + rel.replace(/(^|\/)index\.html$/, '').replace(/\.html$/, '').replace(/\/$/, '');
@@ -26,12 +25,13 @@ function pagePath(file) {
 
 const decode = (s) => s.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
 
-/** Built file for a URL path, or undefined (directory index, `.html`, or a static asset). */
 function resolveTarget(path) {
   const clean = decodeURIComponent(path).replace(/\/+$/, '') || '/';
   const candidates = [join(dist, clean, 'index.html'), join(dist, `${clean}.html`), join(dist, clean)];
   return candidates.find((c) => existsSync(c) && statSync(c).isFile());
 }
+
+const isInternal = (href) => href.startsWith('#') || (href.startsWith('/') && !href.startsWith('//'));
 
 const files = htmlFiles(dist);
 const ids = new Map();
@@ -47,8 +47,7 @@ for (const file of files) {
   const from = pagePath(file);
   for (const [, raw] of html.matchAll(/\shref="([^"]*)"/g)) {
     const href = decode(raw);
-    // External, protocol-relative, mailto: and friends are out of scope.
-    if (!href.startsWith('#') && !(href.startsWith('/') && !href.startsWith('//'))) continue;
+    if (!isInternal(href)) continue;
     checked++;
     const [pathAndQuery, fragment] = href.split('#', 2);
     const path = pathAndQuery.split('?')[0];

@@ -21,6 +21,32 @@
 //! required off one), then has its daemon hand off to it
 //! (`install::handoff`) and redials this host's link to it
 //! (`machines.cycle`), so the far end's `fleet-link` runs it too.
+//!
+//! `add` validates its `--allow*` flags before anything reaches the machine;
+//! a bind is a path on the machine, so it must be absolute (this host's `~`
+//! and cwd mean nothing there), and `components` drops `.`s and trailing `/`s.
+//! Off a TTY without allowance flags nothing is asked or changed: an unset
+//! allowance is the safe default, unlike an unconfirmed key. A machine
+//! without devsandbox on its login `PATH` is registered with `command =
+//! "~/.local/bin/devsandbox"`, shell text whose `~` the remote login shell
+//! expands. `upgrade` names the machine's `command` so the check never falls
+//! back to `~/.local/bin`, which isn't what the link runs, and compares the
+//! bytes it copied; a semver downgrade isn't handed off to
+//! (docs/architecture/daemon/decisions.md#newest-binary-wins), so the daemon
+//! keeps its build until restarted, and a daemon without a `member.toml` has
+//! no skip to report.
+//!
+//! `machine trust`, `roots` and `allow` act on this host only: `member.*` is
+//! never answered over a link, and `--machine` refuses `devsandbox machine`
+//! (`machines::cli::plan`). Their paths are resolved here (`~` and relative
+//! paths are the caller's, which the daemon doesn't know), a root as its
+//! canonical form when it still exists and the literal one too so a removed
+//! dir can be dropped, a bind not canonicalized because the policy resolves
+//! it at each check. `trust` warns while this host is `worker` and exposed,
+//! as the machine that dials it has a shell here, which `worker` doesn't
+//! stop. `machine ls` names a member held as an introduction (capped, fleet
+//! plan decision 51) with its introducer; `--control-plane` on `add` makes
+//! the machine the control plane, which `fleet_line` says by its name.
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -46,13 +72,11 @@ use crate::serve::machines::install::{self, Dest, Plan, Remote, Upgrade};
 
 const HEADERS: [&str; 7] = ["NAME", "TARGET", "ROOTS", "AGENT", "STATE", "VERSION", "CAPACITY"];
 
-/// One line on stderr, its `note:` / `warning:` prefix styled.
 fn say(text: &str) {
     eprintln!("{}", Style::detect().lines(text));
 }
 
 pub fn add(target: &str, name: Option<&str>, agent: bool, control_plane: bool, auto_install: bool, yes: bool, allow: &AddAllow) -> Result<()> {
-    // Checked before anything reaches the machine.
     let flagged = add_patch(target, allow)?;
     let command = ensure_devsandbox(target, auto_install)?;
     let mut conn = connect()?;
@@ -100,8 +124,6 @@ pub fn add(target: &str, name: Option<&str>, agent: bool, control_plane: bool, a
     Ok(())
 }
 
-/// `machine add`'s `--allow <allowance>` (wire names, [`parse_allowance`]),
-/// `--allow-bind <path>` and `--allow-local-env <NAME>`.
 #[derive(Debug, Default)]
 pub struct AddAllow {
     pub flags: Vec<&'static str>,
@@ -109,10 +131,6 @@ pub struct AddAllow {
     pub local_env: Vec<String>,
 }
 
-/// `machines.add`'s `allow` from the flags (`None`: none given). Each
-/// allowance is added, nothing removed. A bind is a path on the machine,
-/// so it must be absolute: neither this host's `~` nor its current
-/// directory means anything there.
 fn add_patch(target: &str, allow: &AddAllow) -> Result<Option<AllowPatch>> {
     let mut patch = AllowPatch::default();
     for key in &allow.flags {
@@ -123,7 +141,6 @@ fn add_patch(target: &str, allow: &AddAllow) -> Result<Option<AllowPatch>> {
         if !path.is_absolute() {
             bail!("--allow-bind `{bind}`: give the path on {target} as an absolute one");
         }
-        // `components` drops `.`s and trailing `/`s.
         patch.binds_add.push(path.components().collect());
     }
     for name in &allow.local_env {
@@ -133,7 +150,6 @@ fn add_patch(target: &str, allow: &AddAllow) -> Result<Option<AllowPatch>> {
     Ok((patch != AllowPatch::default()).then_some(patch))
 }
 
-/// Set allowance `key` (a wire name from [`AllowInfo::flags`]) in `patch`.
 fn set_allowance(patch: &mut AllowPatch, key: &str, on: bool) {
     let slot = match key {
         "privileged" => &mut patch.privileged,
@@ -150,13 +166,10 @@ fn set_allowance(patch: &mut AllowPatch, key: &str, on: bool) {
     *slot = Some(on);
 }
 
-/// The on/off allowances as the CLI spells them (`machine allow`'s flags).
 fn allowance_names() -> Vec<String> {
     AllowInfo::default().flags().iter().map(|(key, _)| key.replace('_', "-")).collect()
 }
 
-/// `--allow`'s value: an allowance as the CLI spells it (`host-network`),
-/// answered as its wire name.
 pub fn parse_allowance(s: &str) -> Result<&'static str, String> {
     AllowInfo::default()
         .flags()
@@ -166,17 +179,11 @@ pub fn parse_allowance(s: &str) -> Result<&'static str, String> {
         .ok_or_else(|| format!("`{s}` isn't an allowance (one of: {})", allowance_names().join(", ")))
 }
 
-/// What `machine add` does about the machine's allowances.
 #[derive(Debug, PartialEq, Eq)]
 enum AllowStep {
-    /// `--allow*` given: those, nothing asked.
     Flags,
-    /// On a TTY: ask which the machine lends, its current ones checked.
     Ask,
-    /// On a TTY, the machine at `trust = full`: no allowance applies, a note.
     Full,
-    /// Off a TTY: nothing asked, nothing changed (an unset allowance is
-    /// the safe default, unlike an unconfirmed key).
     Nothing,
 }
 
@@ -189,7 +196,6 @@ fn allow_step(flagged: bool, tty: bool, trust: Trust) -> AllowStep {
     }
 }
 
-/// The question's choices, in [`AllowInfo::flags`]' order.
 fn allowance_choices() -> Vec<Choice> {
     AllowInfo::default().flags().iter().map(|(key, _)| Choice::new(key.replace('_', "-")).hint(allowance_hint(key))).collect()
 }
@@ -209,9 +215,6 @@ fn allowance_hint(key: &str) -> &'static str {
     }
 }
 
-/// The answer (indexes into [`AllowInfo::flags`]) is the set the machine
-/// lends: only the flags it changes are set, so `None` when it changes
-/// nothing.
 fn allow_patch(current: &AllowInfo, checked: &[usize]) -> Option<AllowPatch> {
     let mut patch = AllowPatch::default();
     for (i, (key, on)) in current.flags().into_iter().enumerate() {
@@ -223,8 +226,6 @@ fn allow_patch(current: &AllowInfo, checked: &[usize]) -> Option<AllowPatch> {
     (patch != AllowPatch::default()).then_some(patch)
 }
 
-/// The question can't set binds or env vars: shown above it with the
-/// flags that do.
 fn lists_note(target: &str, allow: &AllowInfo) -> String {
     let flags = "--allow-bind and --allow-local-env set binds and env vars";
     if allow.binds.is_empty() && allow.local_env.is_empty() {
@@ -234,8 +235,6 @@ fn lists_note(target: &str, allow: &AllowInfo) -> String {
     format!("note: {}; {flags}", lends_line(target, &lists))
 }
 
-/// `<who> lends placed work: <what>` in one line, `nothing` when no
-/// allowance is set.
 fn lends_line(who: &str, allow: &AllowInfo) -> String {
     let mut groups = Vec::new();
     let on: Vec<String> = allow.flags().iter().filter(|(_, on)| *on).map(|(key, _)| key.replace('_', "-")).collect();
@@ -252,22 +251,15 @@ fn lends_line(who: &str, allow: &AllowInfo) -> String {
     format!("{who} lends placed work: {what}")
 }
 
-/// The add put this host in a fleet it wasn't in, so the fleet can place
-/// work here from now on.
 fn newly_in_a_fleet(joined: Joined) -> bool {
     matches!(joined, Joined::This | Joined::New)
 }
 
-/// A hint when this host lends placed work nothing (`worker` trust, no
-/// allowance): `machine add` asks the machine's allowances, never this
-/// host's, which only `machine allow` here sets.
 fn own_allow_hint(own: &MemberInfo) -> Option<String> {
     (own.trust == Trust::Worker && own.allow == AllowInfo::default())
         .then(|| "note: this host lends nothing to placed work; set it with `devsandbox machine allow`".to_string())
 }
 
-/// Show `target`'s key fingerprint and have it confirmed: asked on a TTY
-/// unless `yes`; off one, `yes` is required.
 fn confirm_key(target: &str, fingerprint: &str, tty: bool, yes: bool) -> Result<()> {
     let shown = key_line(target, fingerprint);
     match consent(tty, yes) {
@@ -292,7 +284,6 @@ fn key_line(target: &str, fingerprint: &str) -> String {
     format!("{target}'s key fingerprint is {fingerprint}")
 }
 
-/// Off a TTY without `--yes`.
 fn key_refusal(target: &str, fingerprint: &str) -> String {
     format!(
         "{}: pass --yes to take it without a TTY to confirm it on (check it against `devsandbox machine key` run there)",
@@ -300,26 +291,19 @@ fn key_refusal(target: &str, fingerprint: &str) -> String {
     )
 }
 
-/// What `add`'s join did, in one line.
 fn fleet_line(name: &str, fleet: &Fleet) -> String {
     let control_plane = &fleet.control_plane;
     match fleet.joined {
         Joined::Target => format!("{name} joined {control_plane}'s fleet"),
         Joined::This => format!("this host joined {control_plane}'s fleet"),
-        // `--control-plane` made the machine the control plane: the control plane is its name.
         Joined::New if *control_plane == name => format!("a fleet of two: {name} is the control plane"),
         Joined::New => format!("a fleet of two: this host ({control_plane}) is the control plane"),
         Joined::Same => format!("an extra link in {control_plane}'s fleet"),
     }
 }
 
-/// [`install::DEFAULT_DEST`] as the registry's `command`: shell text, the
-/// remote login shell expands the `~`.
 const LOCAL_COMMAND: &str = "~/.local/bin/devsandbox";
 
-/// Check `target`'s devsandbox and copy this one there when it's missing or
-/// another version (docs/architecture/daemon/machines.md, *Install*). The
-/// machine's `command`: `None` is `devsandbox` on its login `PATH`.
 fn ensure_devsandbox(target: &str, auto_install: bool) -> Result<Option<String>> {
     let ours = env!("CARGO_PKG_VERSION");
     let entry = Entry::ssh(target, target);
@@ -341,7 +325,6 @@ fn ensure_devsandbox(target: &str, auto_install: bool) -> Result<Option<String>>
             say(&format!("warning: found no devsandbox on {target}, and {why}: install it there yourself"));
             return Ok(None);
         }
-        // Left as is: the daemon warns about the other version.
         say(&format!("note: {why}: leaving its devsandbox as it is"));
         return Ok(found_command);
     }
@@ -382,7 +365,6 @@ fn ensure_devsandbox(target: &str, auto_install: bool) -> Result<Option<String>>
     Ok(command)
 }
 
-/// Whether to install without asking, ask, or refuse.
 #[derive(Debug, PartialEq, Eq)]
 enum Consent {
     Install,
@@ -398,13 +380,10 @@ fn consent(tty: bool, auto_install: bool) -> Consent {
     }
 }
 
-/// `from` as a sentence's object: `0.7.0`, or that it's unknown.
 fn version_text(from: Option<&str>) -> &str {
     from.unwrap_or("of an unknown (older) version")
 }
 
-/// The error off a TTY without `--auto-install`. `found`: the machine's
-/// devsandbox, `None` when missing.
 fn refusal(target: &str, found: Option<&str>, from: Option<&str>, ours: &str) -> String {
     match found {
         None => format!("{target} has no devsandbox: pass --auto-install to copy this one ({ours}) there"),
@@ -415,7 +394,6 @@ fn refusal(target: &str, found: Option<&str>, from: Option<&str>, ours: &str) ->
     }
 }
 
-/// The install question on a TTY.
 fn question(target: &str, found: Option<&str>, from: Option<&str>, ours: &str) -> String {
     match found {
         None => format!("devsandbox isn't on {target}'s PATH. Copy this one ({ours}) to {LOCAL_COMMAND} there?"),
@@ -436,19 +414,12 @@ fn platform_mismatch(target: &str, remote: &Remote) -> String {
     )
 }
 
-/// What the check after the copy says about the login `PATH`.
 #[derive(Debug, PartialEq, Eq)]
 enum Rechecked {
-    /// `devsandbox` there is ours now.
     OnPath,
-    /// Installed to [`LOCAL_COMMAND`], which the login `PATH` doesn't reach
-    /// first: the machine's `command` is that path.
     OffPath,
 }
 
-/// `after`: the login shell's devsandbox after copying ours to `dest`,
-/// `installed` there. An update in place that `PATH` still doesn't resolve
-/// to is an error: no `command` can fix that.
 fn rechecked(after: &Remote, dest: &Dest, ours: &str, target: &str, installed: &str) -> Result<Rechecked> {
     if after.version.as_deref() == Some(ours) {
         return Ok(Rechecked::OnPath);
@@ -465,10 +436,6 @@ fn rechecked(after: &Remote, dest: &Dest, ours: &str, target: &str, installed: &
     }
 }
 
-/// `machine upgrade <name>`: copy this binary over registered machine
-/// `name`'s devsandbox (the one its `command` names) when its build
-/// differs (docs/architecture/daemon/machines.md, *Install*), then have the
-/// daemon there hand off to it and this host's link to it redial.
 pub fn upgrade(name: &str, yes: bool) -> Result<()> {
     let ours = update::HELLO;
     let info: MachineInfo = call(&mut connect()?, "machines.get", json!({ "name": name }))?;
@@ -476,11 +443,8 @@ pub fn upgrade(name: &str, yes: bool) -> Result<()> {
         bail!("{}", no_ssh(name, info.kind));
     };
     let entry = Entry { command: info.command.clone(), ..Entry::ssh(&info.name, target) };
-    // Named, so the check never falls back to `~/.local/bin`: that isn't
-    // what the link runs.
     let program = entry.command().to_string();
     let remote = install::check(&entry, Some(&program))?;
-    // What is copied, so what the machine's bytes must be.
     let binary = crate::exe::devsandbox()?;
     let sha = hex::encode(update::sha256_of(&binary)?);
     let (path, from) = match install::decide_upgrade(&remote, ours, &sha) {
@@ -516,18 +480,14 @@ pub fn upgrade(name: &str, yes: bool) -> Result<()> {
     Ok(())
 }
 
-/// A `fleet-hello` as a build label (`0.7.0 (dev, 1a2b)`); unknown: an
-/// older build, from before `fleet-hello`.
 fn label(hello: Option<&str>) -> String {
     hello.map_or_else(|| "of an unknown (older) build".into(), |h| Build::parse(h).label())
 }
 
-/// What `upgrade` is about to do, in a clause.
 fn upgrade_what(name: &str, path: &str, from: Option<&str>, ours: &str) -> String {
     format!("{name} runs devsandbox {} at {path}; this is {}", label(from), label(Some(ours)))
 }
 
-/// Why `upgrade` can't reach `name`: no ssh target here.
 fn no_ssh(name: &str, kind: MachineKind) -> String {
     let how = match kind {
         MachineKind::Routed => "is reached over a route",
@@ -538,8 +498,6 @@ fn no_ssh(name: &str, kind: MachineKind) -> String {
     )
 }
 
-/// A downgrade by semver: the daemon there doesn't hand off to an older
-/// semver (docs/architecture/daemon/decisions.md#newest-binary-wins), so it keeps its build until restarted.
 fn older_note(name: &str, from: &str, ours: &str) -> Option<String> {
     let semver = |hello: &str| crate::serve::proto::semver_triple(hello.split_whitespace().next().unwrap_or(""));
     (semver(ours) < semver(from)).then(|| {
@@ -559,7 +517,6 @@ pub fn ls(json: bool) -> Result<()> {
         println!("no machines; `devsandbox machine add <target>` adds one");
         return Ok(());
     }
-    // Best effort: a daemon without a member.toml has no skip to say.
     let member: Option<MemberInfo> = call(&mut conn, "member.get", Value::Null).ok();
     let notes = ls_notes(&rows, member.as_ref().and_then(|m| m.pin_skipped.as_deref()));
     let cells: Vec<[String; 7]> = rows.into_iter().map(cells).collect();
@@ -570,10 +527,6 @@ pub fn ls(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `machine ls`'s lines under the table (pure): this host behind the
-/// fleet's pinned build, as its links decided (each distinct why once),
-/// and, on the authority, why its build isn't pinned (`member.get`'s
-/// `pin_skipped`).
 fn ls_notes(rows: &[MachineRow], pin_skipped: Option<&str>) -> Vec<String> {
     let mut notes: Vec<String> = Vec::new();
     for why in rows.iter().filter_map(|r| r.behind_here.as_deref()) {
@@ -593,8 +546,6 @@ pub fn set(name: &str, agent: bool) -> Result<()> {
     Ok(())
 }
 
-/// `machine trust [worker|full]`: set this host's trust (`member.set`), or
-/// show it (`member.get`).
 pub fn trust(to: Option<Trust>) -> Result<()> {
     let mut conn = connect()?;
     let info: MemberInfo = match to {
@@ -608,9 +559,6 @@ pub fn trust(to: Option<Trust>) -> Result<()> {
     Ok(())
 }
 
-/// What `machine trust` warns of while this host is `worker` and exposed
-/// (`member.get`'s `exposed_by`, the chain from the control plane): the machine that
-/// dials this host has a shell here, which `worker` doesn't stop.
 fn exposure_warning(chain: &[String]) -> Option<String> {
     let dialer = crate::serve::fleet::graph::dialer(chain)?;
     Some(format!(
@@ -619,8 +567,6 @@ fn exposure_warning(chain: &[String]) -> Option<String> {
     ))
 }
 
-/// `machine key`: this host's member key (`member.get`'s `key`, created
-/// there on first ask) and its fingerprint.
 pub fn key() -> Result<()> {
     let mut conn = connect()?;
     let info: MemberInfo = call(&mut conn, "member.get", Value::Null)?;
@@ -628,8 +574,6 @@ pub fn key() -> Result<()> {
     Ok(())
 }
 
-/// `<name> <key>`, then the fingerprint; `-` for a host with no valid name.
-/// A pending rotation's next key after.
 fn key_text(info: &MemberInfo) -> String {
     let mut text = format!("{} {}\n{}\n", info.name.as_deref().unwrap_or("-"), info.key, info.fingerprint);
     if let Some(next) = &info.next {
@@ -638,8 +582,6 @@ fn key_text(info: &MemberInfo) -> String {
     text
 }
 
-/// `machine key rotate`: a new key for this host (`membership.rotate`),
-/// signed here on the authority or proposed to it.
 pub fn rotate_key() -> Result<()> {
     let mut conn = connect()?;
     let r: Rotation = call(&mut conn, "membership.rotate", Value::Null)?;
@@ -663,8 +605,6 @@ fn rotation_lines(r: &Rotation) -> Vec<String> {
     }
 }
 
-/// `machine control-plane <name>`: the fleet's control-plane role moved to member `name`
-/// (`membership.controlPlane`), signed here on the authority or proposed to it.
 pub fn control_plane(name: &str) -> Result<()> {
     let mut conn = connect()?;
     let r: ControlPlaneMove = call(&mut conn, "membership.controlPlane", json!({ "name": name }))?;
@@ -691,10 +631,6 @@ pub enum RootsOp {
     Rm(Vec<String>),
 }
 
-/// `machine roots [add|rm] [<path>…]`: this host's picked roots
-/// (`member.toml`'s `roots`): shown (`member.get`), added or removed
-/// (`member.set {roots_add|roots_rm}`). The paths are resolved here: `~` and
-/// relative paths are the caller's, which the daemon doesn't know.
 pub fn roots(op: RootsOp) -> Result<()> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
@@ -708,8 +644,6 @@ pub fn roots(op: RootsOp) -> Result<()> {
             let mut roots = Vec::new();
             for p in &paths {
                 let path = resolve_root(home.as_deref(), &cwd, p)?;
-                // The canonical form when it still exists, and the literal
-                // one, so a removed dir can be dropped too.
                 if let Ok(canonical) = path.canonicalize() {
                     roots.push(canonical);
                 }
@@ -734,8 +668,6 @@ fn roots_text(roots: &[PathBuf]) -> String {
     roots.iter().map(|r| format!("{}\n", r.display())).collect()
 }
 
-/// `machine allow`'s flags: `(wire key, on)` per `--<allowance> on|off`
-/// given, and the list changes as typed.
 #[derive(Debug, Default)]
 pub struct AllowChange {
     pub flags: Vec<(&'static str, bool)>,
@@ -745,11 +677,6 @@ pub struct AllowChange {
     pub local_env_rm: Vec<String>,
 }
 
-/// `machine allow [--<allowance> on|off]… [--bind-add|--bind-rm <path>]…
-/// [--local-env-add|--local-env-rm <NAME>]…`: this host's worker policy
-/// allowances (`member.toml`'s `[allow]`), shown (`member.get`) or changed
-/// (`member.set {allow}`). This host's only: `member.*` is never answered
-/// over a link, and `--machine` refuses `devsandbox machine` (`machines::cli::plan`).
 pub fn allow(change: AllowChange) -> Result<()> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
@@ -763,11 +690,7 @@ pub fn allow(change: AllowChange) -> Result<()> {
     Ok(())
 }
 
-/// `member.set`'s params for `change` (`None`: nothing to change, a show).
-/// Bind paths are resolved as `roots` are ([`resolve_root`]), not
-/// canonicalized: the policy resolves them at each check.
 fn allow_params(change: &AllowChange, home: Option<&Path>, cwd: &Path) -> Result<Option<Value>> {
-    // `components` drops `.`s, so `./x` is saved as `/cwd/x`.
     let resolve = |paths: &[String]| {
         paths.iter().map(|p| resolve_root(home, cwd, p).map(|p| p.components().collect::<PathBuf>())).collect::<Result<Vec<_>>>()
     };
@@ -789,8 +712,6 @@ fn allow_params(change: &AllowChange, home: Option<&Path>, cwd: &Path) -> Result
     Ok((!allow.is_empty()).then(|| json!({ "allow": allow })))
 }
 
-/// One `<key>: on|off` line per allowance (the file's kebab names, as the
-/// flags), then `binds` and `local-env`; under `full`, that none applies.
 fn allow_text(allow: &AllowInfo, trust: Trust) -> String {
     let mut text: String = allow.flags().iter().map(|(key, on)| format!("{}: {}\n", key.replace('_', "-"), on_off(*on))).collect();
     let list = |items: Vec<String>| if items.is_empty() { "none".to_string() } else { items.join(", ") };
@@ -802,9 +723,6 @@ fn allow_text(allow: &AllowInfo, trust: Trust) -> String {
     text
 }
 
-/// `arg` as an absolute path: a leading `~` or `~/` is `home`, a relative
-/// path is against `cwd`. Not canonicalized (the caller does, where the
-/// path must exist).
 fn resolve_root(home: Option<&Path>, cwd: &Path, arg: &str) -> Result<PathBuf> {
     if arg.is_empty() {
         bail!("empty path");
@@ -823,7 +741,6 @@ fn resolve_root(home: Option<&Path>, cwd: &Path, arg: &str) -> Result<PathBuf> {
     })
 }
 
-/// `path` canonicalized, which must be an existing directory.
 fn existing_dir(path: &Path) -> Result<PathBuf> {
     let canonical = path.canonicalize().with_context(|| format!("no directory {}", path.display()))?;
     if !canonical.is_dir() {
@@ -839,7 +756,6 @@ fn trust_line(trust: Trust) -> String {
     }
 }
 
-/// `machine trust`'s value: `worker` or `full`.
 pub fn parse_trust(s: &str) -> Result<Trust, String> {
     match s {
         "worker" => Ok(Trust::Worker),
@@ -848,7 +764,6 @@ pub fn parse_trust(s: &str) -> Result<Trust, String> {
     }
 }
 
-/// `--agent`'s value: `on` or `off`.
 pub fn parse_on_off(s: &str) -> Result<bool, String> {
     match s {
         "on" => Ok(true),
@@ -868,8 +783,6 @@ pub fn unlink(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `machine rm`: `name` out of the fleet (or this host leaving it), one
-/// line per outcome.
 pub fn rm(name: &str) -> Result<()> {
     let mut conn = connect()?;
     let answer: RmAnswer = call(&mut conn, "machines.rm", json!({ "name": name }))?;
@@ -879,7 +792,6 @@ pub fn rm(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `machine rm`'s lines (pure).
 fn rm_lines(answer: &RmAnswer) -> Vec<String> {
     match answer {
         RmAnswer::Revoked(s) => signed_lines(s),
@@ -909,14 +821,10 @@ fn rm_lines(answer: &RmAnswer) -> Vec<String> {
     }
 }
 
-/// `machine add`'s proposal: of the machine's add when this host
-/// introduced it, else of this host's join (the machine introduced this
-/// host and proposed it).
 fn added_proposal_line(machine: &str, p: &Proposed) -> String {
     proposed_line(if p.name == machine { "its add" } else { "this host's join" }, p)
 }
 
-/// A proposal's outcome: where to approve it, or why it wasn't sent.
 fn proposed_line(what: &str, p: &Proposed) -> String {
     match (p.id, &p.error) {
         (Some(id), _) => format!("proposed {what} to {}: approve there with `devsandbox machine approve {id}`", p.authority),
@@ -925,8 +833,6 @@ fn proposed_line(what: &str, p: &Proposed) -> String {
     }
 }
 
-/// A change signed here (the authority): the change, whom its push
-/// reached, then the removal's lines.
 fn signed_lines(s: &Signed) -> Vec<String> {
     let mut lines = vec![format!("signed {}", s.change)];
     if !s.pushed.is_empty() {
@@ -944,7 +850,6 @@ fn signed_lines(s: &Signed) -> Vec<String> {
     lines
 }
 
-/// `machine pending`: the proposals waiting for approval here.
 pub fn pending() -> Result<()> {
     let mut conn = connect()?;
     let list: Vec<Proposal> = call(&mut conn, "membership.pending", Value::Null)?;
@@ -956,7 +861,6 @@ fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// `machine pending`'s table, or a note when there's none (pure).
 fn pending_text(list: &[Proposal], now: u64) -> String {
     if list.is_empty() {
         return "no pending proposals\n".into();
@@ -969,7 +873,6 @@ fn pending_text(list: &[Proposal], now: u64) -> String {
     table(&["ID", "FROM", "WHAT", "WHEN"], &cells)
 }
 
-/// `machine approve <id>`: sign the proposal here and run it.
 pub fn approve(id: u64) -> Result<()> {
     let mut conn = connect()?;
     let approved: Approved = call(&mut conn, "membership.approve", json!({ "id": id }))?;
@@ -979,7 +882,6 @@ pub fn approve(id: u64) -> Result<()> {
     Ok(())
 }
 
-/// `machine deny <id>`: drop the proposal.
 pub fn deny(id: u64) -> Result<()> {
     let mut conn = connect()?;
     let _: Value = call(&mut conn, "membership.deny", json!({ "id": id }))?;
@@ -1013,8 +915,6 @@ fn connect() -> Result<Conn> {
     client::connect(&endpoint::socket_dir()?, "cli").context("`devsandbox machine` needs devsandbox serve")
 }
 
-/// One call; an error answer is the command's error, with the daemon's
-/// message.
 pub(crate) fn call<T: DeserializeOwned>(conn: &mut Conn, method: &str, params: Value) -> Result<T> {
     let r = conn.call(method, params)?;
     if let Some(e) = r.error {
@@ -1023,10 +923,6 @@ pub(crate) fn call<T: DeserializeOwned>(conn: &mut Conn, method: &str, params: V
     serde_json::from_value(r.result.unwrap_or(Value::Null)).with_context(|| format!("unexpected {method} answer"))
 }
 
-/// `ls`'s cells: the first root and how many more; an inbound neighbor's
-/// TARGET is `inbound` (it has none); a member held as an introduction
-/// (capped, fleet plan decision 51) named with its introducer, one exposed
-/// while `worker` with the machine that dials it.
 fn cells(r: MachineRow) -> [String; 7] {
     let notes: Vec<String> = r
         .introduced_by
@@ -1041,7 +937,6 @@ fn cells(r: MachineRow) -> [String; 7] {
         Some((first, [])) => first.display().to_string(),
         Some((first, rest)) => format!("{} +{}", first.display(), rest.len()),
     };
-    // An inbound machine has no target: its kind; a routed one, its first hop.
     let target = match (r.target, r.kind, r.via) {
         (Some(target), ..) => target,
         (None, crate::serve::machines::MachineKind::Routed, via) => format!("routed via {}", via.as_deref().unwrap_or("-")),
@@ -1158,7 +1053,6 @@ mod tests {
     #[test]
     fn the_key_is_confirmed_on_a_tty_or_by_yes() {
         let fp = "SHA256:aaaa";
-        // `--yes`: taken whatever the TTY (no prompt is read in a test).
         for tty in [true, false] {
             confirm_key("me@box", fp, tty, true).unwrap();
         }
@@ -1236,13 +1130,10 @@ mod tests {
         let found = Dest::Found("/b/devsandbox".into());
         let local = "/home/me/.local/bin/devsandbox";
         let check = |after: &Remote, dest: &Dest, installed: &str| rechecked(after, dest, "1.0.0", "box", installed);
-        // On the login PATH now, wherever it went.
         assert_eq!(check(&remote(Some(local), Some("1.0.0")), &Dest::Default, local).unwrap(), Rechecked::OnPath);
         assert_eq!(check(&remote(Some("/b/devsandbox"), Some("1.0.0")), &found, "/b/devsandbox").unwrap(), Rechecked::OnPath);
-        // `~/.local/bin` off the login PATH, or behind another devsandbox.
         assert_eq!(check(&remote(None, None), &Dest::Default, local).unwrap(), Rechecked::OffPath);
         assert_eq!(check(&remote(Some("/opt/devsandbox"), Some("0.1.0")), &Dest::Default, local).unwrap(), Rechecked::OffPath);
-        // Updated in place, yet PATH resolves elsewhere.
         let err = check(&remote(Some("/opt/devsandbox"), Some("0.1.0")), &found, "/b/devsandbox").unwrap_err().to_string();
         assert_eq!(err, "updated /b/devsandbox, but `devsandbox` on box's login PATH is /opt/devsandbox (devsandbox 0.1.0)");
         let err = check(&remote(Some("/opt/devsandbox"), None), &found, "/b/devsandbox").unwrap_err().to_string();
@@ -1342,7 +1233,6 @@ mod tests {
         assert_eq!(r("~/cfg"), PathBuf::from("/home/me/cfg"));
         assert_eq!(r("/srv/cfg"), PathBuf::from("/srv/cfg"));
         assert_eq!(r("cfg/x"), PathBuf::from("/work/cfg/x"));
-        // `~user` and `a~` aren't expanded.
         assert_eq!(r("~bob/cfg"), PathBuf::from("/work/~bob/cfg"));
         assert_eq!(r("a~"), PathBuf::from("/work/a~"));
         assert!(resolve_root(home, cwd, "").is_err());
@@ -1390,7 +1280,6 @@ mod tests {
             assert!(e.contains("absolute") && e.contains("box"), "{e}");
         }
         assert!(add_patch("box", &AddAllow { local_env: vec!["A=B".into()], ..Default::default() }).is_err());
-        // What goes on the wire: what `member.set` takes.
         let wire = serde_json::to_value(add_patch("box", &AddAllow { flags: vec!["inbox"], ..Default::default() }).unwrap()).unwrap();
         assert_eq!(serde_json::from_value::<AllowPatch>(wire).unwrap(), AllowPatch { inbox: Some(true), ..Default::default() });
     }
@@ -1402,7 +1291,6 @@ mod tests {
         let e = parse_allowance("host_network").unwrap_err();
         assert!(e.starts_with("`host_network` isn't an allowance (one of: privileged, runtime-socket, "), "{e}");
         assert!(parse_allowance("").is_err());
-        // Every allowance can be set.
         for (key, _) in AllowInfo::default().flags() {
             let mut patch = AllowPatch::default();
             set_allowance(&mut patch, key, true);
@@ -1439,12 +1327,10 @@ mod tests {
         assert_eq!(allow_patch(&none, &[]), None);
         let want = AllowPatch { host_network: Some(true), gpus: Some(true), ..Default::default() };
         assert_eq!(allow_patch(&none, &[index("host-network"), index("gpus")]), Some(want));
-        // Binds and env vars are never touched.
         let lent = AllowInfo { gpus: true, publish: true, binds: vec!["/a".into()], local_env: vec!["T".into()], ..Default::default() };
         assert_eq!(allow_patch(&lent, &[index("publish"), index("gpus")]), None, "unchanged");
         let want = AllowPatch { inbox: Some(true), gpus: Some(false), ..Default::default() };
         assert_eq!(allow_patch(&lent, &[index("inbox"), index("publish")]), Some(want.clone()));
-        // What `machines.add` checks before any write.
         assert!(want.check().is_ok());
     }
 
@@ -1542,8 +1428,6 @@ mod tests {
         };
         assert_eq!(cells(row(&["/a"], None)), ["m", "me@m", "/a", "off", "idle", "-", "-"].map(String::from));
         assert_eq!(cells(row(&["/a", "/b", "/c"], Some("0.7.0")))[2..6], ["/a +2", "off", "idle", "0.7.0"].map(String::from));
-        // Capacity from the machine's last snapshot, and what's over a soft
-        // cap.
         let g = 1u64 << 30;
         let capacity = crate::serve::capacity::Capacity {
             cpus: Some(8),
@@ -1561,15 +1445,12 @@ mod tests {
         assert_eq!(cells(inbound)[1], "inbound");
         let routed = MachineRow { kind: crate::serve::machines::MachineKind::Routed, target: None, via: Some("box".into()), ..row(&[], None) };
         assert_eq!(cells(routed)[1..4], ["routed via box", "-", "off"].map(String::from), "a routed member's grant shows too");
-        // A capped member: named with its introducer.
         let capped = MachineRow { introduced_by: Some("lap".into()), ..row(&[], None) };
         assert_eq!(cells(capped)[0], "m (introduced by lap)");
-        // Exposed while `worker`: the machine that dials it.
         let chain = Some(vec!["box".into(), "k".into(), "m".into()]);
         assert_eq!(cells(MachineRow { exposed_by: chain.clone(), ..row(&[], None) })[0], "m (exposed via k)");
         let both = MachineRow { exposed_by: chain, introduced_by: Some("lap".into()), ..row(&[], None) };
         assert_eq!(cells(both)[0], "m (introduced by lap, exposed via k)");
-        // Behind: still connected, with why; this host behind is a note.
         let connected = crate::serve::snapshots::LinkState::Connected;
         let behind = MachineRow { state: connected, behind: Some("dev build: not taken".into()), ..row(&[], None) };
         assert_eq!(cells(behind)[4], "connected (behind: dev build: not taken)");

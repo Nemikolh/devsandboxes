@@ -23,15 +23,11 @@ use std::collections::BTreeMap;
 use super::form::{self, Answer, Form, FormRecord};
 use super::State;
 
-/// Feed items kept per thread; past it, [`cap`] drops the least valuable.
 pub const MAX_FEED: usize = 300;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedItem {
-    /// Arrival order across the whole Inbox (like `Note::id`).
     pub seq: u64,
-    /// Unix seconds of first insert (a merged status marker: of its last
-    /// change).
     pub at: u64,
     pub kind: ItemKind,
 }
@@ -39,52 +35,36 @@ pub struct FeedItem {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ItemKind {
-    /// From the owner. `id` is its idempotency key, unique in the thread.
     Message {
         id: String,
         blocks: Vec<Block>,
-        /// Replaced in place since it was first inserted.
         #[serde(default)]
         edited: bool,
-        /// The owner took it back; kept so the story stays readable.
         #[serde(default)]
         withdrawn: bool,
-        /// Set once the message has carried a form: its state and draft.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form: Option<FormRecord>,
     },
-    /// The user's free text from the composer.
     Reply { text: String, client: String },
-    /// The user submitted form `form` of message `message`: the complete
-    /// answers, as the owner's event carried them.
     Submission { message: String, form: String, answers: BTreeMap<String, Answer>, client: String },
-    /// The user pressed a header button: its id and its label at the time.
     Action { action: String, label: String, client: String },
     Marker(Marker),
 }
 
-/// A message block (docs/architecture/inbox/threads-and-feed.md, *`thread send`*). Serialized in the
-/// same shape `thread send` takes, so `thread ls --feed` hands an owner back
-/// what it sent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Block {
     Markdown { text: String },
-    /// A compact key/value list.
     Fields { items: Vec<Field> },
-    /// Questions for the user (`form.rs`); at most one per message.
     Form(Form),
 }
 
-/// One row of a [`Block::Fields`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Field {
     pub label: String,
     pub value: String,
 }
 
-/// A one-line feed item. Done/Reopen are the user's (with the client),
-/// State/Status the owner's put changing those fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "marker", rename_all = "lowercase")]
 pub enum Marker {
@@ -95,7 +75,6 @@ pub enum Marker {
 }
 
 impl FeedItem {
-    /// A message of one markdown block, for tests.
     #[cfg(test)]
     pub fn markdown(seq: u64, at: u64, id: &str, text: &str) -> FeedItem {
         let blocks = vec![Block::Markdown { text: text.to_string() }];
@@ -111,13 +90,11 @@ impl FeedItem {
         matches!(self.kind, ItemKind::Message { .. })
     }
 
-    /// A message whose form still waits for the user: [`cap`] never drops it.
     fn has_open_form(&self) -> bool {
         matches!(&self.kind, ItemKind::Message { form: Some(r), .. } if r.is_open())
     }
 }
 
-/// Message `id`'s form and its record, when it has a form block.
 pub fn form_of<'a>(feed: &'a [FeedItem], id: &str) -> Option<(&'a Form, &'a FormRecord)> {
     feed.iter().find_map(|i| match &i.kind {
         ItemKind::Message { id: have, blocks, form: Some(record), .. } if have == id => {
@@ -127,7 +104,6 @@ pub fn form_of<'a>(feed: &'a [FeedItem], id: &str) -> Option<(&'a Form, &'a Form
     })
 }
 
-/// Message `id`'s form record, to change it.
 pub fn form_record_mut<'a>(feed: &'a mut [FeedItem], id: &str) -> Option<&'a mut FormRecord> {
     feed.iter_mut().find_map(|i| match &mut i.kind {
         ItemKind::Message { id: have, form: Some(record), .. } if have == id => Some(record),
@@ -135,8 +111,6 @@ pub fn form_record_mut<'a>(feed: &'a mut [FeedItem], id: &str) -> Option<&'a mut
     })
 }
 
-/// A message's markdown blocks joined by a blank line (other blocks left
-/// out): a message's one-line summary.
 pub fn markdown_of(blocks: &[Block]) -> String {
     blocks
         .iter()
@@ -148,32 +122,13 @@ pub fn markdown_of(blocks: &[Block]) -> String {
         .join("\n\n")
 }
 
-/// What a `thread send` did to the feed ([`send`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sent {
-    /// Same id, same blocks, not withdrawn: nothing to do.
     Unchanged,
-    /// Same id, replaced in place (`edited`), or a withdrawn one sent again.
-    /// `form_opened`: it brought a form where none was open (news, like an
-    /// insert).
     Edited { form_opened: bool },
-    /// A new id, appended.
     Inserted,
 }
 
-/// Apply owner message `id` with `blocks` (docs/architecture/inbox/threads-and-feed.md,
-/// *`thread send`*): the id is the owner's idempotency key, so the same content is
-/// a no-op, other content replaces the message in place (its `seq`, `at` and
-/// feed position stay: order is first-insert order) and tags it `edited`.
-/// A withdrawn message sent again comes back, replaced and `edited` even with
-/// the same blocks: it was gone from the reader's view, so it changed. `seq`
-/// is only called for an insert, so a no-op mints no id.
-///
-/// A form block moves the message's form record ([`form::resend`]): a
-/// re-send while open replaces the form and prunes the draft, one without
-/// the form withdraws it, and a **submitted form is frozen**: the re-send's
-/// form block is ignored and the stored form keeps its answers, so a
-/// dispatcher re-asserting its original message stays a no-op.
 pub fn send(feed: &mut Vec<FeedItem>, id: &str, blocks: Vec<Block>, seq: impl FnOnce() -> u64, at: u64) -> Sent {
     let existing = feed.iter_mut().find_map(|i| match &mut i.kind {
         ItemKind::Message { id: have, blocks, edited, withdrawn, form } if have == id => {
@@ -202,10 +157,6 @@ pub fn send(feed: &mut Vec<FeedItem>, id: &str, blocks: Vec<Block>, seq: impl Fn
     }
 }
 
-/// Withdraw owner message `id`: tagged `withdrawn` and kept, so the story
-/// stays readable; an open form on it is withdrawn too (a submitted one
-/// keeps its answers). Whether anything changed (an unknown or already
-/// withdrawn id is a no-op).
 pub fn withdraw(feed: &mut [FeedItem], id: &str) -> bool {
     feed.iter_mut().any(|i| match &mut i.kind {
         ItemKind::Message { id: have, withdrawn, form, .. } if have == id && !*withdrawn => {
@@ -219,11 +170,6 @@ pub fn withdraw(feed: &mut [FeedItem], id: &str) -> bool {
     })
 }
 
-/// Append `item`, collapsing status changes: a status marker right after
-/// another status marker (nothing in between) merges into it, keeping the
-/// earlier `from` and taking the new `to` and `at`; a merge that lands back
-/// where it started (`from == to`) leaves no marker at all. State markers
-/// never merge: a state change is always news.
 pub fn push(feed: &mut Vec<FeedItem>, item: FeedItem) {
     let back_to_start = match (&item.kind, feed.last().map(|l| &l.kind)) {
         (ItemKind::Marker(Marker::Status { to, .. }), Some(ItemKind::Marker(Marker::Status { from, .. }))) => from == to,
@@ -243,11 +189,6 @@ pub fn push(feed: &mut Vec<FeedItem>, item: FeedItem) {
     last.at = item.at;
 }
 
-/// Bring `feed` down to `max` items: the oldest markers go first, then the
-/// oldest messages, then the oldest replies, actions and submissions (the
-/// user's own words outlast the owner's narration, which it can re-send).
-/// A message whose form is open is never dropped: it is still waiting on
-/// the user. Past only those, the cap goes soft.
 pub fn cap(feed: &mut Vec<FeedItem>, max: usize) {
     while feed.len() > max {
         let pos = feed
@@ -293,7 +234,6 @@ mod tests {
         push(&mut feed, status(2, Some("a"), Some("b")));
         push(&mut feed, status(3, Some("b"), Some("c")));
         assert_eq!(feed.len(), 1);
-        // The earlier `from` and seq, the new `to` and time.
         assert_eq!(statuses(&feed), [(1, 30, None, Some("c"))]);
     }
 
@@ -303,7 +243,6 @@ mod tests {
         push(&mut feed, status(2, Some("a"), Some("b")));
         push(&mut feed, status(3, Some("b"), Some("a")));
         assert_eq!(feed, [reply(1)]);
-        // Also from and to both absent.
         push(&mut feed, status(4, None, Some("x")));
         push(&mut feed, status(5, Some("x"), None));
         assert_eq!(feed, [reply(1)]);
@@ -327,7 +266,6 @@ mod tests {
         push(&mut feed, state(1, State::Active, State::NeedsYou));
         push(&mut feed, state(2, State::NeedsYou, State::Active));
         assert_eq!(feed.len(), 2);
-        // A status marker after a state marker starts fresh, too.
         push(&mut feed, status(3, None, Some("x")));
         assert_eq!(feed.len(), 3);
     }
@@ -373,13 +311,10 @@ mod tests {
         let mut feed = vec![reply(1)];
         assert_eq!(send(&mut feed, "a", md("one"), || 2, 20), Sent::Inserted);
         assert_eq!(send(&mut feed, "b", md("two"), || 3, 30), Sent::Inserted);
-        // Same content: nothing, and no id minted.
         assert_eq!(send(&mut feed, "a", md("one"), || panic!("minted"), 40), Sent::Unchanged);
-        // New content: replaced in place, first-insert seq/time/position kept.
         assert_eq!(send(&mut feed, "a", md("uno"), || panic!("minted"), 50), Sent::Edited { form_opened: false });
         assert_eq!(message(&feed, "a"), (2, 20, md("uno"), true, false));
         assert_eq!(feed.iter().map(|i| i.seq).collect::<Vec<_>>(), [1, 2, 3]);
-        // The edited content again is a no-op too.
         assert_eq!(send(&mut feed, "a", md("uno"), || panic!("minted"), 60), Sent::Unchanged);
     }
 
@@ -391,7 +326,6 @@ mod tests {
         assert!(withdraw(&mut feed, "a"));
         assert!(!withdraw(&mut feed, "a"), "already withdrawn");
         assert_eq!(message(&feed, "a"), (1, 10, md("one"), false, true));
-        // Sent again, same blocks: back, in place, and tagged edited.
         assert_eq!(send(&mut feed, "a", md("one"), || panic!("minted"), 20), Sent::Edited { form_opened: false });
         assert_eq!(message(&feed, "a"), (1, 10, md("one"), true, false));
         assert_eq!(feed.len(), 1);
@@ -415,20 +349,15 @@ mod tests {
         assert_eq!(record(&feed, "a"), Some(FormRecord::open("f")));
         assert_eq!(form_of(&feed, "a").map(|(f, _)| f.id.as_str()), Some("f"));
         assert!(form_of(&feed, "nope").is_none());
-        // Re-asserted: nothing. A changed markdown block: an edit, form open.
         assert_eq!(send(&mut feed, "a", with_form("one"), || panic!(), 11), Sent::Unchanged);
         assert_eq!(send(&mut feed, "a", with_form("uno"), || panic!(), 12), Sent::Edited { form_opened: false });
-        // Withdrawing the message withdraws the open form.
         assert!(withdraw(&mut feed, "a"));
         assert_eq!(record(&feed, "a").unwrap().state, form::FormState::Withdrawn);
-        // Sent again: back, with a fresh open form (news).
         assert_eq!(send(&mut feed, "a", with_form("uno"), || panic!(), 13), Sent::Edited { form_opened: true });
         assert_eq!(record(&feed, "a"), Some(FormRecord::open("f")));
-        // A form added to a message that had none.
         send(&mut feed, "b", md("two"), || 2, 20);
         assert_eq!(record(&feed, "b"), None);
         assert_eq!(send(&mut feed, "b", with_form("two"), || panic!(), 21), Sent::Edited { form_opened: true });
-        // The form dropped while open: withdrawn, a quiet edit.
         assert_eq!(send(&mut feed, "b", md("two"), || panic!(), 22), Sent::Edited { form_opened: false });
         assert_eq!(record(&feed, "b").unwrap().state, form::FormState::Withdrawn);
         assert!(form_of(&feed, "b").is_none(), "no form block left");
@@ -442,15 +371,12 @@ mod tests {
         let answers: BTreeMap<String, Answer> = [("note".to_string(), Answer::Text("hi".into()))].into();
         let submitted = form::FormState::Submitted { at: 11, answers, client: "tui".into() };
         form_record_mut(&mut feed, "a").unwrap().state = submitted.clone();
-        // The original again: invisible.
         assert_eq!(send(&mut feed, "a", with_form("one"), || panic!(), 12), Sent::Unchanged);
-        // Other blocks change, the stored form doesn't, whatever was sent.
         let other = vec![Block::Markdown { text: "uno".into() }, Block::Form(form::tests::example())];
         assert_eq!(send(&mut feed, "a", other.clone(), || panic!(), 13), Sent::Edited { form_opened: false });
         assert_eq!(message(&feed, "a").2, with_form("uno"));
         assert_eq!(record(&feed, "a").unwrap().state, submitted);
         assert_eq!(send(&mut feed, "a", other, || panic!(), 14), Sent::Unchanged, "frozen re-sends settle");
-        // Withdrawn: the answers stay.
         withdraw(&mut feed, "a");
         assert_eq!(record(&feed, "a").unwrap().state, submitted);
     }

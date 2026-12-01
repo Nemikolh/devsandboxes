@@ -34,7 +34,6 @@ fn search_repositories_keep_the_fences_and_public_ones() {
     let body = json!({ "total_count": 9, "incomplete_results": false, "items": [
         repo(42, "renamed/now", true),
         { "full_name": "O/R", "private": true },
-        // Another repository under the entry's name: not the pinned one.
         repo(1, "o/r", true),
         repo(5, "cli/cli", false),
         repo(6, "x/private", true),
@@ -81,9 +80,7 @@ fn received_events_by_lookup_never_their_public_flag() {
         { "n": 2, "public": false, "repo": { "name": "O/r" } },
         { "n": 3, "public": false, "repo": { "id": 5, "name": "cli/cli" } },
         { "n": 4, "repo": { "name": "cli/cli" } },
-        // Public when it happened, private since.
         { "n": 5, "public": true, "repo": { "id": 6, "name": "x/y" } },
-        // `o/r` now held by another repository than the event's.
         { "n": 6, "public": false, "repo": { "id": 3, "name": "o/r" } },
         { "n": 7, "public": true, "repo": { "id": 9, "name": "cli/cli" } },
         { "n": 8, "public": true, "repo": { "id": 7, "name": "gone/away" } },
@@ -135,11 +132,9 @@ fn search_issues_look_up_every_repo_once() {
     assert_eq!((ns, removed), (vec![1, 2, 3], 6), "unresolved and malformed removed");
     assert_eq!(*asked.borrow(), [vec!["cli/cli", "gone/away", "o/r", "renamed/now", "x/y"]], "once, distinct, entries too");
 
-    // Another repository holding the entry's old name isn't the pinned one.
     let taken = |_: &[String]| BTreeMap::from([("o/r".to_string(), Visible { id: 1, public: false })]);
     let (_, removed) = cut(List::SearchIssues, json!({ "items": [{ "repository_url": url("o/r") }] }), &taken);
     assert_eq!(removed, 1);
-    // An entry left unresolved (no pin to match) is removed too.
     let unresolved = |_: &[String]| BTreeMap::new();
     let (_, removed) = cut(List::SearchIssues, json!({ "items": [{ "repository_url": url("o/r") }] }), &unresolved);
     assert_eq!(removed, 1);
@@ -173,7 +168,6 @@ fn routes_map_to_their_lists() {
 
 type Answers = Box<dyn Fn(&str) -> io::Result<Answer>>;
 
-/// GitHub's GraphQL as a function of the query; every call recorded.
 struct Fake {
     answer: Answers,
     calls: RefCell<Vec<String>>,
@@ -193,7 +187,6 @@ fn ok(body: Value) -> io::Result<Answer> {
     Ok(Answer { status: 200, location: None, body: body.to_string().into_bytes() })
 }
 
-/// `r0` public 5, `r1` private 6, `r2` `null`.
 fn github(_: &str) -> io::Result<Answer> {
     ok(json!({ "data": {
         "r0": { "databaseId": 5, "visibility": "PUBLIC" },

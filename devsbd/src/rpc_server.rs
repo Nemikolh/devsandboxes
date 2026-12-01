@@ -12,7 +12,27 @@
 //! What a daemon offers depends on who it runs as: methods that must act as
 //! another user (`needs_root`) are listed and served only when the euid is 0,
 //! since `devsbd boot` starts the daemon as the container command's user. A
-//! method not offered answers like an unknown one.
+//! method not offered answers like an unknown one. `run.start`, `run.rm`,
+//! `run.prune` and the `session.*` methods are root only: they start a
+//! supervisor as the run's or session's user, or delete dirs (and kill
+//! groups) belonging to that user in a sticky dir, or attach to sessions of
+//! any user, which only root (or that user, whom a non-root daemon may not be)
+//! can, so the host execs them as the user instead. The reads work as any
+//! user.
+//!
+//! A `Method`'s `version` bumps when its params or reply change shape; the
+//! host picks per container from `rpc.methods` (`name@version`, in table
+//! order). A stream's first record must be a `call`; its reply is the last
+//! record written, then our side is half-closed and the caller's input
+//! drained until its `Eof` or `Close`, so the mux tears the stream down
+//! cleanly instead of failing a write into a closed socket. The stream is
+//! handed to the handler once (`Out::take_input`; `None` in-process or after
+//! the first take): it may write intermediate records to it from other
+//! threads as long as none still writes when it returns. Whether the caller
+//! hung up is whether the mux shut our end down both ways (a `Close`, or a
+//! dead bridge): the caller's `Eof` only shuts its write side, which reads as
+//! end of input. Each stream's thread has a small stack as it holds one
+//! record at a time on the heap.
 
 use std::io::{self, Write};
 use std::net::Shutdown;
@@ -28,38 +48,24 @@ use crate::rpc_sessions;
 use crate::runs;
 use crate::sessions;
 
-/// One RPC method. `version` bumps when its params or reply change shape;
-/// the host picks per container from `rpc.methods` (`name@version`).
 pub struct Method {
     pub name: &'static str,
     pub version: u32,
-    /// Acts as another user (e.g. starts a process as the container's user):
-    /// offered only by a root daemon.
     pub needs_root: bool,
-    /// Serves a call: intermediate records through [`Out`], the final one
-    /// (`result` or `error`) returned.
     pub(crate) handler: Handler,
 }
 
 pub type Handler = fn(&Ctx, &Call, &mut Out) -> Record;
 
-/// What a handler may know about the daemon serving it.
 pub struct Ctx {
     pub root: bool,
     pub table: &'static [Method],
-    /// The runs dir (`runs::DIR`; a temp dir in tests).
     pub runs: PathBuf,
-    /// The supervisor command for run `id` under `runs`
-    /// (`runs::supervisor_cmd` of this binary; the test binary in tests).
     pub supervisor: fn(&Path, &str) -> Command,
-    /// The sessions dir (`sessions::DIR`; a temp dir in tests).
     pub sessions: PathBuf,
-    /// The supervisor command for session `id` under `sessions`
-    /// (`sessions::supervisor_cmd` of this binary; the test binary in tests).
     pub session_supervisor: fn(&Path, &str) -> Command,
 }
 
-/// A call's reply stream, before its last record.
 pub struct Out<'a> {
     w: &'a mut dyn Write,
     gone: &'a dyn Fn() -> bool,
@@ -71,40 +77,23 @@ impl<'a> Out<'a> {
         Out { w, gone, input: None }
     }
 
-    /// Over a stream whose caller's records after the `call` a handler may
-    /// read ([`Out::take_input`]).
     fn with_input(self, input: Option<UnixStream>) -> Out<'a> {
         Out { input, ..self }
     }
 
-    /// The stream itself, once: the caller's records after the `call` are
-    /// read from it, and the handler may write intermediate records to it
-    /// from other threads, as long as none still writes when it returns (the
-    /// last record follows). `None` in-process (tests) or after the first
-    /// take. Whatever input the handler leaves is drained after its reply.
     pub fn take_input(&mut self) -> Option<UnixStream> {
         self.input.take()
     }
 
-    /// Write one intermediate record; an error means the caller is gone.
     pub fn send(&mut self, rec: &Record) -> io::Result<()> {
         rpc::write_record(&mut self.w, rec)
     }
 
-    /// The caller closed the stream (cancelled, or its bridge went): a
-    /// waiting handler stops instead of waiting for nobody.
     pub fn gone(&self) -> bool {
         (self.gone)()
     }
 }
 
-/// Every method this helper knows. `run.start` starts the supervisor as the
-/// run's user; `run.rm`/`run.prune` delete dirs (and kill groups) that
-/// belong to that user in the sticky runs dir, which only root (or that
-/// user, whom a non-root daemon may not be) can: all three root only, the
-/// host execs them as the user otherwise. The reads work as any user. The
-/// `session.*` methods start a session's supervisor as its user and attach to
-/// or delete sessions of any user: root only too.
 pub const METHODS: &[Method] = &[
     Method { name: "rpc.methods", version: 1, needs_root: false, handler: list_methods },
     Method { name: "run.start", version: 1, needs_root: true, handler: rpc_runs::start },
@@ -118,11 +107,8 @@ pub const METHODS: &[Method] = &[
     Method { name: "session.rm", version: 1, needs_root: true, handler: rpc_sessions::rm },
 ];
 
-/// Stack for a stream's thread: it holds one record at a time on the heap.
 const STACK: usize = 128 * 1024;
 
-/// The mux's `on_host_open` hook: an `RPC` stream gets a socket pair, one end
-/// served on its own thread; any other channel is refused.
 pub fn accept(channel: u8) -> Option<Conn> {
     let ctx = Ctx {
         root: is_root(),
@@ -139,12 +125,10 @@ fn own_exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into())
 }
 
-/// This binary's `run supervise <id>`.
 fn supervisor(_: &Path, id: &str) -> Command {
     runs::supervisor_cmd(&own_exe(), id)
 }
 
-/// This binary's `session supervise <id>`.
 fn session_supervisor(_: &Path, id: &str) -> Command {
     sessions::supervisor_cmd(&own_exe(), id)
 }
@@ -162,10 +146,6 @@ fn accept_with(channel: u8, ctx: Ctx) -> Option<Conn> {
     Some(ours.into())
 }
 
-/// One stream: the first record must be a `call`; its reply is the last
-/// record we write. Then our side is half-closed and the caller's input
-/// drained until its `Eof` (or `Close`), so the mux tears the stream down
-/// cleanly instead of failing a write into a closed socket.
 fn serve(stream: UnixStream, ctx: &Ctx) {
     let mut r = &stream;
     let mut w = &stream;
@@ -185,7 +165,6 @@ fn serve(stream: UnixStream, ctx: &Ctx) {
     let _ = io::copy(&mut r, &mut io::sink());
 }
 
-/// Run `call` against the methods `ctx` offers.
 fn dispatch(ctx: &Ctx, call: &Call, out: &mut Out) -> Record {
     match offered(ctx).find(|m| m.name == call.method) {
         Some(m) => (m.handler)(ctx, call, out),
@@ -197,15 +176,11 @@ fn offered(ctx: &Ctx) -> impl Iterator<Item = &'static Method> + '_ {
     ctx.table.iter().filter(|m| ctx.root || !m.needs_root)
 }
 
-/// `rpc.methods`: `{"methods": ["name@version", …]}`, in table order.
 fn list_methods(ctx: &Ctx, _: &Call, _: &mut Out) -> Record {
     let names: Vec<String> = offered(ctx).map(|m| format!("{}@{}", m.name, m.version)).collect();
     Record::Result(Obj::new().with("methods", names))
 }
 
-/// Whether the mux shut our stream's peer end down both ways: a `Close`
-/// (cancel) or a dead bridge. The caller's `Eof` only shuts its write side,
-/// which reads as end of input, not as a hang-up. `poll` with no wait.
 pub(crate) fn hung_up(s: &UnixStream) -> bool {
     use std::os::fd::AsRawFd;
     #[repr(C)]
@@ -224,7 +199,6 @@ pub(crate) fn hung_up(s: &UnixStream) -> bool {
     const POLLERR: i16 = 0x8;
     const POLLHUP: i16 = 0x10;
     let mut fd = PollFd { fd: s.as_raw_fd(), events: 0, revents: 0 };
-    // SAFETY: one valid pollfd for the call's duration; no wait.
     let n = unsafe { poll(&mut fd, 1, 0) };
     n > 0 && fd.revents & (POLLHUP | POLLERR) != 0
 }
@@ -233,7 +207,6 @@ fn is_root() -> bool {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }
-    // SAFETY: no arguments, no memory shared; always succeeds.
     unsafe { geteuid() == 0 }
 }
 
@@ -264,7 +237,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// `dispatch` with intermediate records dropped.
     fn dispatch(ctx: &Ctx, call: &Call) -> Record {
         let mut sink = io::sink();
         super::dispatch(ctx, call, &mut Out::new(&mut sink, &|| false))
@@ -310,15 +282,15 @@ pub(crate) mod tests {
             "session.rm@1",
         ];
         assert_eq!(listed(dispatch(&ctx(true, METHODS), &call("rpc.methods"))), all);
-        // A non-root daemon can't act as the run's (or session's) user: the
-        // host execs those.
-        let user = ["rpc.methods@1", "run.ls@1", "run.logs@1", "run.wait@1"];
-        assert_eq!(listed(dispatch(&ctx(false, METHODS), &call("rpc.methods"))), user);
         assert!(accept(channel::CONTROL).is_none(), "only RPC streams are served");
     }
 
-    /// A peer's `Eof` (write side shut) isn't a hang-up; its `Close` (both
-    /// sides) or dropping its end is.
+    #[test]
+    fn a_non_root_daemon_lists_only_the_methods_that_do_not_act_as_another_user() {
+        let user = ["rpc.methods@1", "run.ls@1", "run.logs@1", "run.wait@1"];
+        assert_eq!(listed(dispatch(&ctx(false, METHODS), &call("rpc.methods"))), user);
+    }
+
     #[test]
     fn hang_up_is_both_sides_shut() {
         let (ours, theirs) = UnixStream::pair().unwrap();
@@ -327,9 +299,10 @@ pub(crate) mod tests {
         assert!(!hung_up(&ours), "eof only");
         theirs.shutdown(Shutdown::Both).unwrap();
         assert!(hung_up(&ours));
-        // Dropping only closes our fd: a test thread forking right then
-        // holds the socket open until its child execs, so the hang-up may
-        // come a moment later (production re-checks `hung_up` in a loop).
+    }
+
+    #[test]
+    fn dropping_the_peer_hangs_up_though_a_forking_thread_may_delay_it() {
         let (ours, theirs) = UnixStream::pair().unwrap();
         drop(theirs);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -339,13 +312,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// A host and a daemon mux over pipes, the daemon serving host `Open`s
-    /// with `accept_with(TABLE)`, as `serve_bridge` does with `accept`.
     pub(crate) fn pair(root: bool) -> Arc<Mux> {
         pair_with(move || ctx(root, TABLE))
     }
 
-    /// [`pair`] serving each stream with a fresh `make()`.
     pub(crate) fn pair_with(make: impl Fn() -> Ctx + Send + Sync + 'static) -> Arc<Mux> {
         let (d_r, h_w) = std::io::pipe().unwrap();
         let (h_r, d_w) = std::io::pipe().unwrap();
@@ -359,8 +329,6 @@ pub(crate) mod tests {
         host
     }
 
-    /// Open host stream `n` on `RPC`, send `records` then `Eof`, and collect
-    /// every record until the daemon's end.
     pub(crate) fn round_trip(host: &Arc<Mux>, n: u32, records: &[Record]) -> Vec<Record> {
         let (mut caller, theirs) = UnixStream::pair().unwrap();
         caller.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -391,14 +359,15 @@ pub(crate) mod tests {
 
         let bad = round_trip(&host, 4, &[Record::Exit(Exit::Code(0))]);
         assert_eq!(bad, [Record::error(code::BAD_REQUEST, "the first record must be a call")]);
+    }
 
-        // Extra input after the call is drained, not an error.
+    #[test]
+    fn extra_input_after_the_call_is_drained_not_an_error() {
+        let host = pair(false);
         let extra = round_trip(&host, 5, &[Record::Call(call("echo")), Record::Stdin(b"x".to_vec()), Record::StdinEof]);
         assert_eq!(extra, [Record::Result(Obj::new())]);
     }
 
-    /// Streams are served concurrently: one caller that never sends its call
-    /// doesn't hold up another.
     #[test]
     fn a_stalled_stream_does_not_block_others() {
         let host = pair(true);

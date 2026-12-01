@@ -222,6 +222,10 @@ source. Mechanism: [images and features](images-and-features.md#running-an-updat
 
 - Why: tools stay current without a rebuild, the update is trusted as much
   as the feature's `install.sh`, and each image runs its own updater.
+  `from_label` checks the label like a declaration: it is the runtime's
+  word and picks the dir the update writes. Update names share one
+  namespace across an image's features, as the config and the CLI name an
+  update alone.
 - Rejected: sandboxes writing the shared binary (one changes what all run);
   running updates on the host (gives feature code the host); the feature's
   current metadata (an updater that moves breaks older images, and the
@@ -246,3 +250,21 @@ global cache every time. Mechanism:
   daemon's [package store](../daemon/package-cache.md)).
 - Code: `commands::run::mounts::resolve_caches`,
   `commands::run::mounts::global_cache_warning`
+
+## Build log tee
+
+`run`, `rebuild` and `start` tee fds 1 and 2 into the instance's build log
+only when the CLI asked (`build_log::enable`), and on a terminal through a
+pty the process owns. Mechanism:
+[images and features](images-and-features.md#drift-and-logs).
+
+- Why: the tee is process-wide fd surgery, so the daemon's in-process
+  autostart pass, whose fds belong to `serve.log`, must not do it. The pty
+  is the verb process's own so a daemon exit can't hang it up under a
+  running verb. A stdout terminal with stderr redirected keeps pipes, since
+  one pty would send the errors to stdout. Dropping the tee restores fds
+  first so the copiers drain to EOF; a stop flag ends the wait when a child
+  that outlives the command still holds the last write end or slave ref.
+- Rejected: a "stdout goes to stderr" flag through every spawn site (misses
+  the next one added).
+- Code: `build_log::open`, `build_log::pty_size`, `build_log::copy`

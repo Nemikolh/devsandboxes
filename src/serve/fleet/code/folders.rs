@@ -1,30 +1,28 @@
 //! A signed config's folders on a member (docs/architecture/daemon/fleet.md,
-//! *Config versions*; fleet-driver plan decision 3): a member's copy of a
-//! signed config root (`mesh::tree_path`, `<data>/devsandbox/mesh/tree/<name>/`)
-//! carries no code, so a relative `folder = "../x"` resolves to
-//! `mesh/tree/x`, which the authority's run fills from its own checkout.
+//! *Config versions*): a member's copy of a signed config root
+//! (`mesh::tree_path`, `<data>/devsandbox/mesh/tree/<name>/`) carries no code,
+//! so a relative `folder = "../x"` resolves to `mesh/tree/x`, which the
+//! authority's run fills from its own checkout.
 //!
-//! - **ask** ([`folders_call`], `mesh.folders {root, sandbox}`): each
-//!   `folder` / `folders` entry of a sandbox of an installed copy, its path
-//!   relative to `mesh/tree/` and its state ([`classify`]): `missing`,
-//!   `landed` (a checkout devsandbox landed: [`MARKER`] in its `.git/`),
-//!   `user` (anything else there: never touched) or `unsupported`.
-//! - **send** ([`send`], on the authority): one branch of the folder's
-//!   checkout (and its WIP) as a [`FOLDER_KIND`] transfer, `to` relative to
-//!   `mesh/tree/`, `--not` the member's tips of that repo (`code.haves`
-//!   about the authority's fleet root there, where its cache is).
-//! - **bring** ([`bring`], the authority's `run` aimed at a member's copy,
-//!   from `daemon::verb`): ask, [`plan`] (pure: what to send, what to say),
-//!   map each folder to this host's checkout under the root bound to the
-//!   copy's name, send.
-//! - **receive** ([`receivers`], on the member): only from the log's
-//!   authority by its proven key; the objects into the authority's repo
-//!   cache (`<data>/fleet/<authority>/repos/<id>.git`), then a missing
-//!   folder cut fresh (WIP applied, the marker written, renamed into
-//!   place) or a landed one's refs moved as `repo::land_from` does for a
-//!   checkout in use (never recut); a `user` one is refused.
-//! - **missing** ([`missing_in`]): a `run` of a copy whose folder is
-//!   missing says where, and how to get it there.
+//! The authority asks which folders a copy has and in what state
+//! ([`folders_call`], [`classify`]), then [`bring`]s: [`plan`] (pure), each
+//! folder mapped to this host's checkout under the root bound to the copy's
+//! name, then [`send`] of a branch and its WIP as a [`FOLDER_KIND`] transfer
+//! `--not` the member's tips. A checkout devsandbox landed carries [`MARKER`]
+//! in its `.git/`; any other checkout there is the user's and is never
+//! touched. A copy's folders are sent without the `ties` and layout checks
+//! `super::offer` makes (`super::repo_offer`): the signature is the consent.
+//!
+//! The member ([`receivers`]) takes a transfer only from the log's authority
+//! by its proven key, read per transfer. Its target is checked before the
+//! body is accepted and again right before landing, since the path may change
+//! meanwhile. The objects go into the authority's repo cache
+//! (`<fleet root>/repos/<id>.git`), the one its `code.haves` answers from, so
+//! the next delta has its base. A missing folder is cut fresh in a temp dir
+//! next to it and renamed into place; a landed one's refs move as
+//! `repo::land_from` does for a checkout in use (never recut). The incoming
+//! bundle's name carries a nonce beside the body's sha256, as two empty
+//! bodies share theirs. [`missing_in`] says where a missing folder comes from.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -41,15 +39,8 @@ use crate::serve::api::ApiError;
 use crate::serve::fleet::identity::PublicKey;
 use crate::serve::fleet::mesh;
 
-/// The API call an authority asks a member's copy's folders with
-/// (docs/reference/api.md, `mesh.folders`), answered by [`folders_call`].
 pub const FOLDERS_METHOD: &str = "mesh.folders";
-/// One branch of a signed copy's folder: a git bundle, landed at its
-/// header's `to` below `mesh/tree/`.
 pub const FOLDER_KIND: &str = "mesh-folder";
-/// The file in a landed checkout's `.git/` (never in its working tree)
-/// that marks it devsandbox's: the repo identity it was landed as, one
-/// line. A checkout without it is the user's.
 pub const MARKER: &str = "devsandbox-landed";
 
 /// A folder's state on the member ([`classify`]).
@@ -93,23 +84,14 @@ pub struct Folders {
     pub folders: Vec<Folder>,
 }
 
-/// What is at a folder's path under `mesh/tree/` ([`probe`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probe {
     Missing,
-    /// A real dir whose real `.git/` holds [`MARKER`] naming this repo.
     Landed(String),
     User,
-    /// Missing, but not landable there: a parent on the way is a symlink,
-    /// a file, or a checkout.
     Blocked(String),
 }
 
-/// Where config entry `config` of copy `copy` resolves, relative to
-/// `mesh/tree/` (pure): `copy/<config>` normalized lexically. Refused (as
-/// why): a `${…}` variable, an absolute path, one out of `mesh/tree/` or
-/// `mesh/tree/` itself, one in the copy (`.`) or in another installed copy
-/// (`copies`, every installed name), a name a transfer's `to` can't carry.
 pub fn target(copy: &str, config: &str, copies: &BTreeSet<String>) -> Result<String, String> {
     if config.contains("${") {
         return Err("it uses a variable".into());
@@ -144,10 +126,6 @@ pub fn target(copy: &str, config: &str, copies: &BTreeSet<String>) -> Result<Str
     Ok(rel)
 }
 
-/// A [`FOLDER_KIND`] transfer's `to` (pure): relative to `mesh/tree/`,
-/// plain `/`-separated components (no `.`, `..` or empty one, no `\`,
-/// NUL or newline, at most 1024 bytes, as `transfer::check_header`), its
-/// first not an installed copy's name (`copies`).
 pub fn check_to(to: &str, copies: &BTreeSet<String>) -> Result<(), String> {
     let plain = |c: &str| !c.is_empty() && c != "." && c != ".." && !c.contains(['\0', '\n', '\\']);
     if to.is_empty() || to.len() > 1024 || !to.split('/').all(plain) {
@@ -160,10 +138,6 @@ pub fn check_to(to: &str, copies: &BTreeSet<String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Each of `entries` (config strings, `folder` first) of copy `copy`
-/// classified (pure but for `probe`, asked once per resolved path):
-/// [`target`]'s refusals and entries whose paths nest (one inside another,
-/// not the same) are `unsupported`; the others by what `probe` finds.
 pub fn classify(copy: &str, entries: &[String], copies: &BTreeSet<String>, probe: impl Fn(&str) -> Probe) -> Vec<Folder> {
     let targets: Vec<Result<String, String>> = entries.iter().map(|e| target(copy, e, copies)).collect();
     let mut out = Vec::with_capacity(entries.len());
@@ -194,12 +168,6 @@ pub fn classify(copy: &str, entries: &[String], copies: &BTreeSet<String>, probe
     out
 }
 
-/// What is at `rel` (a [`check_to`] path) under `tree` (`mesh/tree/`): each
-/// parent a real dir that isn't a checkout (else [`Probe::Blocked`] while
-/// nothing resolves there, [`Probe::User`] once something does); then the
-/// path itself: missing, a real dir with a real `.git/` holding a
-/// [`MARKER`] with a repo identity ([`Probe::Landed`]), anything else the
-/// user's.
 pub fn probe(tree: &Path, rel: &str) -> Probe {
     let parts: Vec<&str> = rel.split('/').collect();
     let mut at = tree.to_path_buf();
@@ -224,8 +192,6 @@ pub fn probe(tree: &Path, rel: &str) -> Probe {
     }
 }
 
-/// The repo identity a checkout's [`MARKER`] names: `.git` a real dir, the
-/// marker a regular file holding one identity.
 fn landed_id(checkout: &Path) -> Option<String> {
     let git = checkout.join(".git");
     if !git.symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -239,11 +205,6 @@ fn landed_id(checkout: &Path) -> Option<String> {
     repo::check_id(&id).ok().map(|()| id)
 }
 
-/// `mesh.folders {root, sandbox}` against data dir `data`
-/// (`<data>/devsandbox/`): `root` exactly an installed copy
-/// ([`mesh::copy_of`], its name in `installed.toml`), else `denied`; its
-/// config loaded there and `sandbox` resolved (`failed`, `not-found`);
-/// each entry [`classify`]d against `mesh/tree/` ([`probe`]).
 pub fn folders_call(data: &Path, params: &Value) -> Result<Value, ApiError> {
     let text = |key: &str| {
         params.get(key).and_then(Value::as_str).ok_or_else(|| ApiError::invalid(format!("`{FOLDERS_METHOD}` needs `{key}`, a string")))
@@ -267,46 +228,26 @@ pub fn folders_call(data: &Path, params: &Value) -> Result<Value, ApiError> {
     serde_json::to_value(Folders { folders }).map_err(|e| ApiError::internal(e.into()))
 }
 
-/// Send repo `r` (its `at` unused) to a member's `mesh/tree/<to>` through
-/// `t` (its link) as a [`FOLDER_KIND`] transfer, bundled `--not` `tips`
-/// (the member's of that repo, `code.haves`): `code::send_repo`'s bundle
-/// and header, this kind and `to`. The refs sent.
 pub fn send(r: &RepoOffer, to: &str, tips: &[String], t: &dyn Transfer) -> Result<BTreeMap<String, String>> {
     check_to(to, &BTreeSet::new()).map_err(|e| anyhow!(e))?;
     super::send_repo_as(r, FOLDER_KIND, to, tips, t)
 }
 
-/// One folder [`bring`] sends ([`plan`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wanted {
-    /// The entry as the config writes it.
     pub config: String,
-    /// Where it lands, relative to `mesh/tree/` on the member.
     pub to: String,
-    /// This host's checkout: the bound root joined with `config`, not
-    /// resolved yet.
     pub host: PathBuf,
-    /// A `landed` one's repo identity there: this checkout's must be it.
     pub landed: Option<String>,
-    /// The `run --branch` asked, for the first entry (the sandbox's
-    /// `folder`) only, as `code::offer`.
     pub branch: Option<String>,
 }
 
-/// What [`bring`] does with a `mesh.folders` answer ([`plan`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
     pub wanted: Vec<Wanted>,
-    /// The run's `note:` lines for what isn't sent.
     pub notes: Vec<String>,
 }
 
-/// What the authority sends of `folders` (machine `machine`'s answer)
-/// from config root `bound` (pure): each `missing` or `landed` path once
-/// (the first entry naming it); a `user` one left alone and an
-/// `unsupported` one not sent, each with a note (the member's run says
-/// so itself if that folder is missing there). `branch` goes with the
-/// first entry.
 pub fn plan(folders: &[Folder], bound: &Path, machine: &str, branch: Option<&str>) -> Plan {
     let mut out = Plan::default();
     for (i, f) in folders.iter().enumerate() {
@@ -333,22 +274,12 @@ pub fn plan(folders: &[Folder], bound: &Path, machine: &str, branch: Option<&str
     out
 }
 
-/// What [`bring`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Brought {
-    /// The machine answered `mesh.folders` with an error (`root` isn't a
-    /// copy there, no such sandbox, a config that doesn't load there):
-    /// nothing to bring, the run says the rest itself. Why, for the log.
     Nothing(String),
-    /// The `note:` lines for the run's output: what was sent, what wasn't.
     Notes(Vec<String>),
 }
 
-/// The authority's `run` of sandbox `sandbox` of machine `machine`'s copy
-/// at `remote_root`, whose name is bound here to config root `bound`
-/// (fleet-driver decision 3): `mesh.folders` asked there over `t`, then
-/// [`plan`], then [`send_planned`]. `Err` is the run's: the machine can't
-/// be asked, or a folder can't be sent.
 pub fn bring(t: &super::LinkTransfer, remote_root: &Path, sandbox: &str, bound: &Path, branch: Option<&str>) -> Result<Brought, String> {
     let machine = t.worker.as_str();
     let answer = t
@@ -364,12 +295,6 @@ pub fn bring(t: &super::LinkTransfer, remote_root: &Path, sandbox: &str, bound: 
     Ok(Brought::Notes(notes))
 }
 
-/// Each of `wanted` sent to `machine` through `t`: its checkout resolved
-/// (canonical, a checkout's root: `code::repo_offer`, its branch or
-/// `--branch`, its WIP), a `landed` one's identity checked against it, one
-/// `code.haves` for every repo, then each [`send`] `--not` the member's
-/// tips. The notes saying what went; the first failure, naming its
-/// folder and the machine, stops it.
 pub fn send_planned(wanted: &[Wanted], machine: &str, t: &dyn Transfer) -> Result<Vec<String>, String> {
     let fail = |w: &Wanted, why: String| format!("cannot bring `{}` to {machine}: {why}", w.config);
     let mut offers = Vec::with_capacity(wanted.len());
@@ -406,9 +331,6 @@ pub fn send_planned(wanted: &[Wanted], machine: &str, t: &dyn Transfer) -> Resul
     Ok(notes)
 }
 
-/// Whether peer `peer` (key `key`, the one its link proved) is the
-/// authority of the membership log next to data dir `data`'s
-/// `member.toml`, read now: its name and key both the log's authority's.
 fn check_authority(data: &Path, peer: &str, key: Option<&PublicKey>) -> Result<()> {
     let stored = crate::serve::fleet::membership_api::load(&data.join("member.toml")).map_err(|e| anyhow!("{}", e.message))?;
     let membership = stored.as_ref().and_then(|s| s.log.membership());
@@ -419,8 +341,6 @@ fn check_authority(data: &Path, peer: &str, key: Option<&PublicKey>) -> Result<(
     }
 }
 
-/// `mesh/tree/` under data dir `data`, `mesh` and it real dirs (a copy
-/// installed made them).
 fn tree_of(data: &Path) -> Result<PathBuf> {
     let mesh = data.join("mesh");
     let tree = mesh.join("tree");
@@ -432,9 +352,6 @@ fn tree_of(data: &Path) -> Result<PathBuf> {
     Ok(tree)
 }
 
-/// Where `h` lands, checked against what's there now: the `to` path
-/// ([`check_to`]) and what [`probe`] finds, `missing` or `landed` as this
-/// repo; a `user` path, another repo's or a blocked one is refused.
 fn check_target(tree: &Path, copies: &BTreeSet<String>, h: &Header, id: &str) -> Result<(String, Probe)> {
     let to = h.to.as_deref().context("a mesh folder names where it goes (`to`, below `mesh/tree/`)")?;
     check_to(to, copies).map_err(|e| anyhow!(e))?;
@@ -447,27 +364,6 @@ fn check_target(tree: &Path, copies: &BTreeSet<String>, h: &Header, id: &str) ->
     }
 }
 
-/// The member's [`FOLDER_KIND`] receiver, added to `receivers`, for peer
-/// `peer` (key `key`, the one its link proved) whose fleet root here is
-/// `fleet_root`, under data dir `data` (`<data>/devsandbox/`):
-///
-/// - taken only while `peer` is the log's authority ([`check_authority`],
-///   read per transfer), with `repo` and `refs` as a `bundle`'s
-///   (`code::bundle_refs_of`: one branch, at most its WIP ref) and `to`
-///   landable ([`check_target`]: under `mesh/tree/`, outside every
-///   installed copy, each parent a real dir and no checkout, the path
-///   missing or landed as this repo), checked before the body comes and
-///   again once it's in;
-/// - the objects into the authority's repo cache (`code::make_cache`:
-///   `<fleet root>/repos/<repo>.git`, so its `code.haves` stays the
-///   delta's base), its refs set (`repo::set_refs`);
-/// - a missing path: its parents made (real dirs), then a checkout cut
-///   fresh from the cache next to it (`.<name>.landing-<nonce>`,
-///   `repo::land_from`: the branch checked out, the WIP applied), the
-///   [`MARKER`] written, renamed into place (removed on any error);
-/// - a landed one: `repo::land_from` as for a checkout in use, never a
-///   recut: another branch's ref moved, the checked-out one fast-forwarded
-///   on a clean tree only, else kept (logged); the WIP stays in the cache.
 pub fn receivers(data: &Path, fleet_root: &Path, peer: &str, key: Option<PublicKey>, receivers: Receivers) -> Receivers {
     let log = receivers.log();
     let in_dir = fleet_root.join("repos").join(".in");
@@ -483,7 +379,6 @@ pub fn receivers(data: &Path, fleet_root: &Path, peer: &str, key: Option<PublicK
                 repo::check_id(id)?;
                 let copies = mesh::copy_names(&data_in)?;
                 check_target(&tree_of(&data_in)?, &copies, h, id)?;
-                // Unique: two empty bodies share their sha256.
                 Ok(in_dir.join(format!("{}-{}.bundle", h.sha256, repo::nonce())))
             },
             |_| {},
@@ -500,7 +395,6 @@ pub fn receivers(data: &Path, fleet_root: &Path, peer: &str, key: Option<PublicK
                     repo::unbundle(&cache, &r.path)?;
                 }
                 repo::set_refs(&cache, refs)?;
-                // Again, right before landing: the path may have changed meanwhile.
                 match check_target(&tree, &copies, &r.header, id)? {
                     (to, Probe::Missing) => land_new(&cache, &tree, &to, branch, wip, id),
                     (to, _) => {
@@ -520,9 +414,6 @@ pub fn receivers(data: &Path, fleet_root: &Path, peer: &str, key: Option<PublicK
         })
 }
 
-/// A fresh checkout of `branch` (with `wip`) of repo `id` from `cache` at
-/// `tree/<to>`: parents made (real dirs, [`super::real_dir`]), cut in a
-/// temp dir next to it, marked, renamed into place.
 fn land_new(cache: &Path, tree: &Path, to: &str, branch: &str, wip: Option<&str>, id: &str) -> Result<()> {
     let parts: Vec<&str> = to.split('/').collect();
     let (leaf, parents) = parts.split_last().context("a path has a component")?;
@@ -545,7 +436,6 @@ fn land_new(cache: &Path, tree: &Path, to: &str, branch: &str, wip: Option<&str>
     cut
 }
 
-/// `path` with `.` and `..` resolved lexically (it may not exist).
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
@@ -560,10 +450,6 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// A missing folder's error in a signed copy (pure): `what` (`sandbox
-/// folder`, `` `folders` entry ``) `config` at `abs`, that the signed
-/// config `copy` carries no code, and how to get it: a run from the
-/// fleet's `authority`, which lands it from its checkout, or a clone.
 pub fn missing_text(what: &str, config: &str, abs: &Path, copy: &str, authority: Option<&str>) -> String {
     let from = match authority {
         Some(a) => format!("the fleet's authority `{a}`"),
@@ -576,9 +462,6 @@ pub fn missing_text(what: &str, config: &str, abs: &Path, copy: &str, authority:
     )
 }
 
-/// [`missing_text`] when config dir `dir` is a signed config's copy under
-/// data dir `data` ([`mesh::copy_of`], the copy itself), the authority
-/// read from the log next to its `member.toml`; `None` for any other dir.
 pub fn missing_in(data: &Path, dir: &Path, what: &str, config: &str) -> Option<String> {
     let (copy, true) = mesh::copy_of(data, dir)? else { return None };
     let base = std::fs::canonicalize(dir).ok()?;
@@ -587,7 +470,6 @@ pub fn missing_in(data: &Path, dir: &Path, what: &str, config: &str) -> Option<S
     Some(missing_text(what, config, &normalize(&base.join(config)), &copy, authority.as_deref()))
 }
 
-/// [`missing_in`] over the process env's data dir (as `mesh::check_root`).
 pub fn missing_here(dir: &Path, what: &str, config: &str) -> Option<String> {
     let data = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME")).ok()?;
     missing_in(&data, dir, what, config)
@@ -631,7 +513,8 @@ mod tests {
             assert!(got.contains(why), "{c}: {got}");
         }
         assert!(check_to("a/b", &copies).is_ok());
-        for bad in ["", "a//b", "a/../b", "./a", "/a", "other/x", "a/\n"] {
+        assert!(check_to(&"a".repeat(1024), &copies).is_ok());
+        for bad in ["", "a//b", "a/../b", "./a", "/a", "other/x", "a/\n", "a\\b", "a/\0b", &"a".repeat(1025)] {
             assert!(check_to(bad, &copies).is_err(), "{bad:?}");
         }
     }
@@ -659,10 +542,10 @@ mod tests {
                 (Unsupported, Some("x/y")),
                 (Unsupported, Some("a")),
                 (Unsupported, Some("a/b")),
-                // The same path twice doesn't nest.
                 (Missing, Some("web")),
                 (Unsupported, None),
-            ]
+            ],
+            "the same path twice doesn't nest"
         );
         assert_eq!(got[1].repo.as_deref(), Some("0123456789abcdef"));
         assert_eq!(got[4].why.as_deref(), Some("it nests with `../a/b`"));
@@ -683,24 +566,20 @@ mod tests {
         let user = repo_with_branches(&tree, "user");
         assert_eq!(probe(&tree, "user"), Probe::User);
         assert!(matches!(probe(&tree, "user/sub"), Probe::Blocked(w) if w.contains("inside the checkout `user`")));
-        // Something there inside a checkout is the user's.
-        assert_eq!(probe(&tree, "user/README"), Probe::User);
+        assert_eq!(probe(&tree, "user/README"), Probe::User, "something there inside a checkout is the user's");
         std::fs::write(user.join(".git").join(MARKER), "0123456789abcdef\n").unwrap();
         assert_eq!(probe(&tree, "user"), Probe::Landed("0123456789abcdef".into()));
         std::fs::write(user.join(".git").join(MARKER), "garbage\n").unwrap();
         assert_eq!(probe(&tree, "user"), Probe::User);
-        // Symlinks: one at the path is the user's, one on the way blocks.
         std::os::unix::fs::symlink(&user, tree.join("link")).unwrap();
-        assert_eq!(probe(&tree, "link"), Probe::User);
+        assert_eq!(probe(&tree, "link"), Probe::User, "a symlink at the path is the user's");
         std::os::unix::fs::symlink(dir.join("elsewhere"), tree.join("via")).unwrap();
-        assert!(matches!(probe(&tree, "via/x"), Probe::Blocked(w) if w.contains("`via` isn't a directory")));
+        assert!(matches!(probe(&tree, "via/x"), Probe::Blocked(w) if w.contains("`via` isn't a directory")), "a symlink on the way blocks");
         std::fs::create_dir_all(dir.join("elsewhere/x")).unwrap();
         assert_eq!(probe(&tree, "via/x"), Probe::User);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `<dir>/data` with copies `cfg` (its config `toml`) and `other`
-    /// installed (as `installed.toml` lists them).
     fn data_with_copies(dir: &Path, toml: &str) -> PathBuf {
         let data = dir.join("data");
         for name in ["cfg", "other"] {
@@ -744,7 +623,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Sends straight into `Receivers` over a socket pair.
     struct Direct(Arc<Receivers>);
 
     impl Transfer for Direct {
@@ -753,8 +631,6 @@ mod tests {
         }
     }
 
-    /// The authority `auth` (seed 1) and member `m` (seed 2) in one log,
-    /// written next to `data`'s `member.toml`.
     fn fleet(data: &Path) -> (PublicKey, PublicKey) {
         let (a, m) = (SigningKey::from_seed([1; 32]), SigningKey::from_seed([2; 32]));
         let stored = test_support::fleet("auth", &a, "auth", &[("m", m.public_key())]);
@@ -762,7 +638,6 @@ mod tests {
         (a.public_key(), m.public_key())
     }
 
-    /// A member's receivers for peer `peer` with `key`.
     fn member(data: &Path, peer: &str, key: PublicKey) -> (Direct, PathBuf) {
         let fleet_root = crate::serve::fleet::lent::peer_fleet_root(data, peer).unwrap();
         (Direct(Arc::new(receivers(data, &fleet_root, peer, Some(key), Receivers::new(|_| {})))), fleet_root)
@@ -773,14 +648,11 @@ mod tests {
         RepoOffer { host: host.to_path_buf(), at: PathBuf::new(), branch: branch.into(), wip, id }
     }
 
-    /// What landing must leave alone in an existing checkout: its index
-    /// (hashed), status, `HEAD`, working-tree files.
     fn tree_state(repo: &Path) -> Vec<String> {
-        // Status first: it refreshes the index's stat data itself.
-        let status = git(repo, &["status", "--porcelain=v1", "-uall"]);
+        let status_refreshing_the_index = git(repo, &["status", "--porcelain=v1", "-uall"]);
         vec![
             std::fs::read(repo.join(".git/index")).map(|b| super::super::short_hash(&b)).unwrap_or_default(),
-            status,
+            status_refreshing_the_index,
             git(repo, &["symbolic-ref", "HEAD"]),
             std::fs::read_to_string(repo.join("README")).unwrap_or_default(),
         ]
@@ -796,10 +668,9 @@ mod tests {
         let (t, fleet_root) = member(&data, "auth", auth);
         let o = offer(&src, "main", true);
 
-        // Missing: cut fresh, on `main`, the WIP applied, marked.
         let refs = send(&o, "stackblitz/web", &[], &t).unwrap();
         let at = data.join("mesh/tree/stackblitz/web");
-        assert_eq!(git(&at, &["symbolic-ref", "--short", "HEAD"]), "main");
+        assert_eq!(git(&at, &["symbolic-ref", "--short", "HEAD"]), "main", "missing: cut fresh on main, the WIP applied, marked");
         assert_eq!(git(&at, &["rev-parse", "HEAD"]), refs["refs/heads/main"]);
         assert_eq!(std::fs::read_to_string(at.join("README")).unwrap(), "dirty\n");
         assert_eq!(git(&at, &["status", "--porcelain=v1"]), "M README");
@@ -811,8 +682,6 @@ mod tests {
         let leftovers: Vec<_> = std::fs::read_dir(data.join("mesh/tree/stackblitz")).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(leftovers, ["web"], "no landing temp dir left");
 
-        // Landed: a delta (`--not` the cache's tips), the working tree and
-        // index untouched (dirty: `main` kept), `feature`'s ref moved.
         git(&src, &["checkout", "-q", "--", "README"]);
         std::fs::write(src.join("N"), "n\n").unwrap();
         git(&src, &["add", "N"]);
@@ -820,19 +689,18 @@ mod tests {
         let before = tree_state(&at);
         let tips = haves_of(&fleet_root, std::slice::from_ref(&o.id)).unwrap().tips.remove(&o.id).unwrap();
         let refs = send(&o, "stackblitz/web", &tips, &t).unwrap();
-        assert_eq!(tree_state(&at), before);
+        assert_eq!(tree_state(&at), before, "landed and dirty: a delta, the working tree and index untouched");
         assert_eq!(git(&cache, &["rev-parse", "refs/heads/main"]), refs["refs/heads/main"]);
         assert!(!at.join("N").exists());
         let feature = offer(&src, "feature", false);
         let tips = haves_of(&fleet_root, std::slice::from_ref(&o.id)).unwrap().tips.remove(&o.id).unwrap();
         let sent = send(&feature, "stackblitz/web", &tips, &t).unwrap();
-        assert_eq!(git(&at, &["rev-parse", "refs/heads/feature"]), sent["refs/heads/feature"]);
+        assert_eq!(git(&at, &["rev-parse", "refs/heads/feature"]), sent["refs/heads/feature"], "another branch's ref moved");
         assert_eq!(tree_state(&at), before);
 
-        // Clean and behind: fast-forwarded, never recut.
         git(&at, &["checkout", "-q", "--", "README"]);
         let refs = send(&o, "stackblitz/web", &[], &t).unwrap();
-        assert_eq!(git(&at, &["rev-parse", "HEAD"]), refs["refs/heads/main"]);
+        assert_eq!(git(&at, &["rev-parse", "HEAD"]), refs["refs/heads/main"], "clean and behind: fast-forwarded, never recut");
         assert_eq!(std::fs::read_to_string(at.join("N")).unwrap(), "n\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -847,20 +715,17 @@ mod tests {
         let tree = data.join("mesh/tree");
         let refused = |t: &Direct, to: &str| format!("{:#}", send(&o, to, &[], t).unwrap_err());
 
-        // Not the authority: another member, or the authority's name with another key.
         let err = refused(&member(&data, "m", m).0, "web");
-        assert!(err.contains("come from the fleet's authority `auth`, not `m`"), "{err}");
+        assert!(err.contains("come from the fleet's authority `auth`, not `m`"), "another member: {err}");
         let err = refused(&member(&data, "auth", m).0, "web");
-        assert!(err.contains("not `auth`"), "{err}");
+        assert!(err.contains("not `auth`"), "the authority's name with another key: {err}");
         assert!(!tree.join("web").exists());
 
         let (t, _) = member(&data, "auth", auth);
-        // `..`, inside a copy: refused before anything is sent.
-        assert!(send(&o, "../web", &[], &t).is_err());
+        assert!(send(&o, "../web", &[], &t).is_err(), "`..` is refused before anything is sent");
         let err = refused(&t, "cfg/web");
         assert!(err.contains("inside the copy of signed config `cfg`"), "{err}");
         assert!(!tree.join("cfg/web").exists());
-        // A raw header with `..` never reaches the receiver.
         let (size, sha256) = transfer::digest(&b""[..]).unwrap();
         let h = Header {
             kind: FOLDER_KIND.into(),
@@ -872,28 +737,61 @@ mod tests {
             refs: Some([("refs/heads/main".to_string(), "a".repeat(40))].into()),
         };
         let err = format!("{:#}", t.send(&h, &mut &b""[..]).unwrap_err());
-        assert!(err.contains("bad transfer path"), "{err}");
+        assert!(err.contains("bad transfer path"), "a raw header with `..` never reaches the receiver: {err}");
 
-        // A user's checkout: untouched.
         let user = repo_with_branches(&tree, "mine");
         std::fs::write(user.join("README"), "mine\n").unwrap();
         let before = tree_state(&user);
         let err = refused(&t, "mine");
         assert!(err.contains("devsandbox didn't land it"), "{err}");
-        assert_eq!(tree_state(&user), before);
-        // Landed as another repo: untouched too.
+        assert_eq!(tree_state(&user), before, "a user's checkout is untouched");
         std::fs::write(user.join(".git").join(MARKER), "0123456789abcdef\n").unwrap();
         let err = refused(&t, "mine");
         assert!(err.contains("landed as repo 0123456789abcdef"), "{err}");
-        assert_eq!(tree_state(&user), before);
-        // Through a symlinked parent, or inside a checkout.
+        assert_eq!(tree_state(&user), before, "a checkout landed as another repo is untouched too");
         std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(dir.join("elsewhere"), tree.join("via")).unwrap();
         let err = refused(&t, "via/web");
-        assert!(err.contains("`via` isn't a directory"), "{err}");
+        assert!(err.contains("`via` isn't a directory"), "through a symlinked parent: {err}");
         assert_eq!(std::fs::read_dir(dir.join("elsewhere")).unwrap().count(), 0);
         let err = refused(&t, "mine/sub");
-        assert!(err.contains("inside the checkout `mine`"), "{err}");
+        assert!(err.contains("inside the checkout `mine`"), "inside a checkout: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_authority_is_read_from_the_log_per_transfer() {
+        let dir = scratch("folders-authority-per-transfer");
+        let data = data_with_copies(&dir, "[sandbox.web]\nimage = \"i\"\nfolder = \"../web\"\n");
+        let (auth, _) = fleet(&data);
+        let src = repo_with_branches(&dir.join("src"), "web");
+        let o = offer(&src, "main", false);
+        let (t, _) = member(&data, "auth", auth);
+        send(&o, "web", &[], &t).unwrap();
+        let boss = SigningKey::from_seed([3; 32]);
+        test_support::write(&data.join("member.toml"), &test_support::fleet("boss", &boss, "boss", &[]));
+        let err = format!("{:#}", send(&o, "web2", &[], &t).unwrap_err());
+        assert!(err.contains("come from the fleet's authority `boss`, not `auth`"), "{err}");
+        assert!(!data.join("mesh/tree/web2").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nothing_lands_where_mesh_or_its_tree_is_missing_or_not_a_real_dir() {
+        let dir = scratch("folders-no-tree");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (auth, _) = fleet(&data);
+        let src = repo_with_branches(&dir.join("src"), "web");
+        let o = offer(&src, "main", false);
+        let (t, _) = member(&data, "auth", auth);
+        let err = format!("{:#}", send(&o, "web", &[], &t).unwrap_err());
+        assert!(err.contains("no signed config is installed here"), "{err}");
+        std::fs::create_dir_all(dir.join("elsewhere/tree")).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), data.join("mesh")).unwrap();
+        let err = format!("{:#}", send(&o, "web", &[], &t).unwrap_err());
+        assert!(err.contains("no signed config is installed here"), "a symlinked mesh/: {err}");
+        assert!(!dir.join("elsewhere/tree/web").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -935,9 +833,8 @@ mod tests {
                 "note: `../${localEnv:X}` isn't sent to juchu: it uses a variable",
             ]
         );
-        // `--branch` is the `folder`'s only, even when that one isn't sent.
         let got = plan(&[folders[2].clone(), folders[0].clone()], bound, "juchu", Some("feature"));
-        assert_eq!(got.wanted.len(), 1);
+        assert_eq!(got.wanted.len(), 1, "`--branch` is the `folder`'s only, even when that one isn't sent");
         assert!(got.wanted.iter().all(|w| w.branch.is_none()));
         assert_eq!(plan(&[], bound, "juchu", None), Plan::default());
     }

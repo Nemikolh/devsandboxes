@@ -5,7 +5,8 @@
 //! errors and warnings go to stderr. The daemon wakes a stopped instance
 //! first unless `--no-start`; its start's output stays in the daemon
 //! (`serve.log`, the build log), so nothing reaches stdout before the
-//! endpoint's bytes.
+//! endpoint's bytes. [`pipe`] ends with the endpoint's stream; the input
+//! thread is left behind, blocked on a read the process's exit ends.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
@@ -31,8 +32,6 @@ pub fn endpoint(instance: &str, name: &str, start: bool) -> Result<()> {
     pipe(io::stdin(), io::stdout().lock(), stream, &early)
 }
 
-/// The instance part of `arg`: a bare name or `@/<name>`; a machine's
-/// endpoints aren't reachable yet.
 fn local_name(arg: &str) -> Result<String> {
     match parse_name(arg)? {
         (Where::Machine(_), _) => bail!("endpoints on a machine: {}", crate::NOT_SUPPORTED_YET),
@@ -40,9 +39,6 @@ fn local_name(arg: &str) -> Result<String> {
     }
 }
 
-/// `endpoint.open` for `instance` (its exact `state.toml` key) on `conn`,
-/// woken first when `start`: the endpoint's stream and the bytes of it read
-/// with the answer, or the daemon's refusal as the error.
 pub(crate) fn open(mut conn: Conn, instance: &str, name: &str, start: bool) -> Result<(Stream, Vec<u8>)> {
     let r = conn.call("endpoint.open", json!({ "instance": instance, "name": name, "start": start }))?;
     if let Some(e) = r.error {
@@ -51,11 +47,6 @@ pub(crate) fn open(mut conn: Conn, instance: &str, name: &str, start: bool) -> R
     Ok(conn.into_stream())
 }
 
-/// Copy `input` to `stream` (its EOF a half-close of the stream's write
-/// side) and `early`, then `stream`, to `output`, flushed per read, until
-/// the stream ends. A closed `output` (EPIPE) ends it quietly: the reader
-/// is done. The input side's thread is left behind, blocked on a read the
-/// process's exit ends.
 pub(crate) fn pipe(input: impl Read + Send + 'static, mut output: impl Write, stream: Stream, early: &[u8]) -> Result<()> {
     let up = stream.try_clone().context("cannot clone the endpoint stream")?;
     std::thread::Builder::new()
@@ -100,8 +91,6 @@ mod tests {
         assert!(local_name("box/").is_err());
     }
 
-    /// Input reaches the endpoint, its EOF as a half-close; the early bytes
-    /// and the endpoint's come out in order, and the endpoint's EOF ends it.
     #[test]
     fn bytes_go_both_ways_and_each_eof_is_passed_on() {
         let (stream, far) = Stream::pair().unwrap();

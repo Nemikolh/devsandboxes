@@ -10,13 +10,10 @@ use anyhow::{Result, bail};
 use super::claim::{TokenKind, Tokens};
 use super::store::Record;
 
-/// `access ls` warns of a credential ending within this many days.
 pub const WARN_DAYS: u64 = 14;
-/// The broker's desktop notice starts this many days ahead.
 pub const NOTICE_DAYS: u64 = 7;
 const DAY: u64 = 86_400;
 
-/// The home's `as` list read: each a kind, none twice.
 pub fn offered(list: &[String]) -> Result<Vec<TokenKind>> {
     let mut out = Vec::new();
     for s in list {
@@ -29,12 +26,6 @@ pub fn offered(list: &[String]) -> Result<Vec<TokenKind>> {
     Ok(out)
 }
 
-/// The kind an instance takes credential `credential` as, for a claim of
-/// kind `kind`: `None` when the claim declares no token kinds (a config's
-/// `access.<kind>.as` is then refused: it would change nothing). The home
-/// offers its `as` list, `["user"]` when unset; the config's `as` picks
-/// within it, else `user` when offered, else `app`. A config only narrows:
-/// a kind the home doesn't offer is refused, as is one the claim lacks.
 pub fn pick(
     claim: Option<&Tokens>,
     home_as: &[TokenKind],
@@ -68,10 +59,6 @@ pub fn pick(
     Ok(Some(picked))
 }
 
-/// Refuses a secret none of the claim's `accept` prefixes start (and, for a
-/// `broad` credential, none of its `broad` ones), naming the secret's own
-/// prefix (up to its first `_`) when it has a short one. A `broad` prefix
-/// is refused from a credential that isn't, even when `accept` is empty.
 pub fn check_accepted(claim: Option<&Tokens>, secret: &str, kind: &str, broad: bool) -> Result<()> {
     let accept = claim.map(|t| t.accept.as_slice()).unwrap_or_default();
     let wide = claim.map(|t| t.broad.as_slice()).unwrap_or_default();
@@ -100,8 +87,6 @@ pub fn check_accepted(claim: Option<&Tokens>, secret: &str, kind: &str, broad: b
     )
 }
 
-/// An expiry header's value, unix seconds: `2026-12-01 10:00:00 UTC` or
-/// with a numeric offset (`+0500`), as GitHub sends either.
 pub fn parse_expiry(value: &str) -> Option<u64> {
     let (date, rest) = value.trim().split_once(' ')?;
     let (time, zone) = rest.split_once(' ')?;
@@ -118,8 +103,6 @@ pub fn parse_expiry(value: &str) -> Option<u64> {
     crate::broker::lfs::parse_rfc3339(&format!("{date}T{time}{offset}"))
 }
 
-/// The expiry to record for a pasted secret from response `headers` (name,
-/// value): the claim's `expiry` header's, when it parses and isn't `known`.
 pub fn captured<'a>(
     claim: Option<&Tokens>,
     headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
@@ -131,10 +114,6 @@ pub fn captured<'a>(
     (Some(at) != known).then_some(at)
 }
 
-/// When the secret stops working, as far as the home knows: an OAuth
-/// record's refresh token's expiry (its access token renews until then),
-/// else a pasted one's recorded `expires_at`. A short-lived OAuth token with
-/// nothing to renew it is left out: `access ls` shows its own expiry.
 pub fn ends_at(record: Option<&Record>, recorded: Option<u64>) -> Option<u64> {
     match record? {
         Record::OAuth(t) if t.refresh_token.is_some() => t.refresh_expires_at,
@@ -145,10 +124,8 @@ pub fn ends_at(record: Option<&Record>, recorded: Option<u64>) -> Option<u64> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Left {
-    /// Whole days left; 0 under a day or past.
     pub days: u64,
     pub expired: bool,
-    /// Within [`WARN_DAYS`] and not past.
     pub warn: bool,
 }
 
@@ -157,7 +134,6 @@ pub fn left(end: u64, now: u64) -> Left {
     Left { days: rest / DAY, expired: end <= now, warn: end > now && rest <= WARN_DAYS * DAY }
 }
 
-/// "in 9 days", "in less than a day", "expired".
 pub fn in_days(l: Left) -> String {
     match (l.expired, l.days) {
         (true, _) => "expired".into(),
@@ -167,16 +143,12 @@ pub fn in_days(l: Left) -> String {
     }
 }
 
-/// The broker's desktop notices of a credential ending soon: within
-/// [`NOTICE_DAYS`], before it ends, at most once per credential per UTC day.
-/// In memory: a restarted daemon may notify again the same day.
 #[derive(Debug, Default)]
 pub struct Notices {
     last: HashMap<String, u64>,
 }
 
 impl Notices {
-    /// The notice's text, when one is due now (and then counted as sent).
     pub fn due(&mut self, credential: &str, end: u64, now: u64) -> Option<String> {
         if end <= now || end - now > NOTICE_DAYS * DAY {
             return None;

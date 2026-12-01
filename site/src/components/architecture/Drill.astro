@@ -3,7 +3,9 @@
  * A card read top-down: title and summary always visible, then the layers
  * as nested native `<details>` (`DrillLayers.astro`), then the sources.
  * Native disclosure, so it reads and works without JS; the script only adds
- * the expand-all / collapse-all button (hidden without JS).
+ * the expand-all / collapse-all button (hidden without JS), whose label
+ * follows manual toggles too, caught in the capture phase since `toggle`
+ * doesn't bubble.
  */
 import { ArrowUpRight } from '@lucide/astro';
 import DrillLayers from './DrillLayers.astro';
@@ -12,9 +14,7 @@ import './drill.css';
 
 interface Props {
   card: Card;
-  /** Start with the first layer open. */
   open?: boolean;
-  /** Skip the title, tag and summary (the container already shows them: `CommandTable`). */
   headless?: boolean;
 }
 
@@ -64,8 +64,6 @@ const links = card.links ?? [];
 </section>
 
 <script>
-  // One button per drill: opens every layer, or closes them all once all are open.
-  // The label follows manual toggles too (`toggle` doesn't bubble: capture).
   for (const root of document.querySelectorAll<HTMLElement>('[data-drill]')) {
     const button = root.querySelector<HTMLButtonElement>(':scope > [data-drill-all]');
     if (!button) continue;

@@ -8,23 +8,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Kills the daemon even when an assertion fails.
-struct Daemon(Child);
+struct KillOnDrop(Child);
 
-impl Drop for Daemon {
+impl Drop for KillOnDrop {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
-fn serve(runtime: &Path) -> Command {
+fn isolated_serve(runtime: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_devsandbox"));
     cmd.arg("serve")
         .env("XDG_RUNTIME_DIR", runtime)
         .env("XDG_STATE_HOME", runtime.join("state"))
-        // The daemon's host side reads state.toml (bridges, autostart) and
-        // restores forwards.toml from here: never the user's real ones.
         .env("XDG_DATA_HOME", runtime.join("data"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -70,7 +67,7 @@ fn serve_binds_privately_refuses_a_second_copy_and_hands_off() {
     let dir = runtime.join("devsandbox");
     let sock = dir.join("serve.sock");
 
-    let mut daemon = Daemon(serve(&runtime).spawn().unwrap());
+    let mut daemon = KillOnDrop(isolated_serve(&runtime).spawn().unwrap());
     let stream = connect(&sock);
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!((mode(&dir), mode(&sock)), (0o700, 0o600));
@@ -80,9 +77,8 @@ fn serve_binds_privately_refuses_a_second_copy_and_hands_off() {
     assert_eq!(reply["result"]["version"], env!("CARGO_PKG_VERSION"));
     assert!(reply["result"].get("handoff").is_none(), "{reply}");
 
-    // A second daemon sees the first and exits 0 at once.
-    let mut second = serve(&runtime).spawn().unwrap();
-    assert!(wait_exit(&mut second).success());
+    let mut second_copy = isolated_serve(&runtime).spawn().unwrap();
+    assert!(wait_exit(&mut second_copy).success());
 
     let newer = hello(&connect(&sock), "999.0.0");
     assert_eq!(newer["result"]["handoff"], true, "{newer}");
@@ -91,12 +87,8 @@ fn serve_binds_privately_refuses_a_second_copy_and_hands_off() {
     let _ = std::fs::remove_dir_all(&runtime);
 }
 
-/// The CLI as a client of a scratch daemon, no docker: `rm` of a missing
-/// instance is the daemon's `not-found`, printed as the CLI's error (exit
-/// 1), and `stop --all` with an empty state runs in the daemon (exit 0, its
-/// output streamed back). Neither falls back to running in-process.
 #[test]
-fn cli_verbs_go_through_the_daemon() {
+fn cli_verbs_run_in_the_daemon_never_in_process() {
     let runtime: PathBuf = std::env::temp_dir().join(format!("dsv-e2e-verbs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&runtime);
     let root = runtime.join("cfg");
@@ -104,13 +96,11 @@ fn cli_verbs_go_through_the_daemon() {
     let home = runtime.join("home");
     std::fs::create_dir_all(&home).unwrap();
 
-    let _daemon = Daemon(serve(&runtime).env("HOME", &home).spawn().unwrap());
-    // Answering before any CLI runs: none of them may lazy start one.
-    let reply = hello(&connect(&runtime.join("devsandbox/serve.sock")), env!("CARGO_PKG_VERSION"));
-    assert_eq!(reply["id"], 0, "{reply}");
+    let _daemon = KillOnDrop(isolated_serve(&runtime).env("HOME", &home).spawn().unwrap());
+    let listening = hello(&connect(&runtime.join("devsandbox/serve.sock")), env!("CARGO_PKG_VERSION"));
+    assert_eq!(listening["id"], 0, "{listening}");
 
-    // The same isolated dirs as the daemon: the request's env is the verb's.
-    let cli = |args: &[&str]| {
+    let cli_in_the_daemons_dirs = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_devsandbox"))
             .arg("-C")
             .arg(&root)
@@ -124,20 +114,23 @@ fn cli_verbs_go_through_the_daemon() {
             .unwrap()
     };
 
-    let rm = cli(&["rm", "nope"]);
+    let rm = cli_in_the_daemons_dirs(&["rm", "nope"]);
     let stderr = String::from_utf8_lossy(&rm.stderr);
     assert_eq!(rm.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("no sandbox instance matches `nope` (see `devsandbox ps -a`)"), "{stderr}");
     assert!(!stderr.contains("in-process"), "fell back: {stderr}");
 
-    let stop = cli(&["stop", "--all"]);
+    let stop = cli_in_the_daemons_dirs(&["stop", "--all"]);
     let stderr = String::from_utf8_lossy(&stop.stderr);
     assert_eq!(stop.status.code(), Some(0), "{stderr}");
     assert_eq!(String::from_utf8_lossy(&stop.stdout), "nothing to stop\n");
     assert!(!stderr.contains("in-process"), "fell back: {stderr}");
 
-    // `-d` where it doesn't apply is clap's error, before any request.
-    assert_eq!(cli(&["stop", "-d", "--all"]).status.code(), Some(2));
+    assert_eq!(
+        cli_in_the_daemons_dirs(&["stop", "-d", "--all"]).status.code(),
+        Some(2),
+        "`-d` where it doesn't apply is clap's error, before any request"
+    );
     drop(_daemon);
     let _ = std::fs::remove_dir_all(&runtime);
 }

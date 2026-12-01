@@ -5,10 +5,8 @@ import Experimental from '../Experimental.astro';
 
 interface Props {
   id: string;
-  /** Qualifier shown dimmed before the name (`service.`). */
   prefix?: string;
   name: string;
-  /** Dimmed suffix: `()` for functions, type parameters for generics. */
   suffix?: string;
   kind: string;
   experimental?: boolean;

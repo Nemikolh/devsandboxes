@@ -5,7 +5,10 @@
 //! for), machines' rows included. Under `--in-process`, off unix, or with no
 //! daemon to ask, this host's own collection instead.
 //! The runtime being down is data, not a failure: the rows still come from
-//! state and the snapshot's `error` says why.
+//! state and the snapshot's `error` says why. This host's rows show `@` as
+//! their MACHINE, as `@/<name>` names one of them. `watch_once` takes the last
+//! push once one is complete or the deadline passes; its `Err` is the reason
+//! for the local fallback's warning.
 
 use std::path::Path;
 #[cfg(unix)]
@@ -27,7 +30,6 @@ use crate::serve::{
     snapshots::{LinkState, SnapshotMachine},
 };
 
-/// MACHINE of this host's rows: `@`, as `@/<name>` names one of them.
 pub(crate) const LOCAL_MACHINE: &str = "@";
 
 pub fn ps(dir: &Path, all: bool, json: bool) -> Result<()> {
@@ -50,7 +52,6 @@ pub fn ps(dir: &Path, all: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Without the state there are no rows to show.
 fn no_state(snapshot: &Snapshot) -> Result<()> {
     if let Some(e) = snapshot.error.as_deref().filter(|e| e.starts_with("state: ")) {
         bail!("{e}");
@@ -58,25 +59,19 @@ fn no_state(snapshot: &Snapshot) -> Result<()> {
     Ok(())
 }
 
-/// How long `ps` waits for a complete push, connecting included.
 #[cfg(unix)]
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT_FOR_PUSH: Duration = Duration::from_secs(5);
 
-/// The root's federated push, through the daemon (started if needed); why
-/// not when there's none to show.
 #[cfg(unix)]
 fn from_daemon(dir: &Path) -> Result<Value, String> {
-    let deadline = Instant::now() + WAIT;
-    // The daemon's cwd isn't ours: `instances.watch` takes absolute roots.
-    let dir = dir.canonicalize().or_else(|_| std::path::absolute(dir)).unwrap_or_else(|_| dir.to_path_buf());
+    let deadline = Instant::now() + WAIT_FOR_PUSH;
+    let absolute_dir = dir.canonicalize().or_else(|_| std::path::absolute(dir)).unwrap_or_else(|_| dir.to_path_buf());
     let mut conn = crate::serve::endpoint::socket_dir()
         .and_then(|sock| crate::serve::client::connect(&sock, "cli"))
         .map_err(|e| format!("{e:#}"))?;
-    watch_once(&mut conn, &dir, deadline, &Instant::now)
+    watch_once(&mut conn, &absolute_dir, deadline, &Instant::now)
 }
 
-/// Print an `instances.snapshot`'s params as `ps` prints its own
-/// collection, each machine's trouble a `warning:` line.
 #[cfg(unix)]
 fn show_push(mut params: Value, all: bool, json: bool) -> Result<()> {
     let machines = match params.as_object_mut().and_then(|o| o.remove("machines")) {
@@ -102,17 +97,12 @@ fn show_push(mut params: Value, all: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// The runtime's parts of the snapshot's `error`, as the local collection
-/// warns with them: a config error is about the root, which `ps` lists
-/// regardless of.
 #[cfg(unix)]
 fn runtime_errors(snapshot: &Snapshot) -> Vec<&str> {
     let runtime = format!("{} ", snapshot.runtime_name);
     snapshot.error.as_deref().into_iter().flat_map(|e| e.split("; ")).filter(|e| e.starts_with(&runtime)).collect()
 }
 
-/// What [`watch_once`] needs of a daemon connection, so tests feed it
-/// scripted answers.
 #[cfg(unix)]
 pub(crate) trait Watcher {
     fn call(&mut self, method: &str, params: Value) -> Result<Response>;
@@ -121,9 +111,8 @@ pub(crate) trait Watcher {
 
 #[cfg(unix)]
 impl Watcher for Conn {
-    /// Bounded: a daemon that stops answering can't hang `ps`.
     fn call(&mut self, method: &str, params: Value) -> Result<Response> {
-        self.call_within(method, params, WAIT)?.with_context(|| format!("devsandbox serve didn't answer {method}"))
+        self.call_within(method, params, WAIT_FOR_PUSH)?.with_context(|| format!("devsandbox serve didn't answer {method}"))
     }
 
     fn next_notification(&mut self, timeout: Duration) -> Result<Option<Notification>> {
@@ -131,11 +120,6 @@ impl Watcher for Conn {
     }
 }
 
-/// Subscribe to `instances`, watch root `dir` with machines, and keep the
-/// `instances.snapshot` pushes until one is [`complete`] or `deadline`
-/// passes (`now` the clock); then unwatch (best effort) and return the last
-/// push. `Err`: why there's none (a refused subscribe or watch, a lost
-/// connection, no push in time), for the local fallback's warning.
 #[cfg(unix)]
 pub(crate) fn watch_once(conn: &mut dyn Watcher, dir: &Path, deadline: Instant, now: &dyn Fn() -> Instant) -> Result<Value, String> {
     let ask = |conn: &mut dyn Watcher, method: &str, params: Value| match conn.call(method, params) {
@@ -168,14 +152,9 @@ pub(crate) fn watch_once(conn: &mut dyn Watcher, dir: &Path, deadline: Instant, 
         }
     }
     let _ = conn.call("instances.unwatch", json!({ "dir": dir }));
-    last.ok_or_else(|| lost.unwrap_or_else(|| format!("no snapshot within {}s", WAIT.as_secs())))
+    last.ok_or_else(|| lost.unwrap_or_else(|| format!("no snapshot within {}s", WAIT_FOR_PUSH.as_secs())))
 }
 
-/// A push worth printing: this host's rows have their statuses and cpu/mem
-/// (`depth` `full`, which the daemon also says when it carried them over;
-/// or nothing more is coming: no runtime installed, or a listing that
-/// failed with the runtime down, where no stats pass follows), and every
-/// machine is [`settled`].
 #[cfg(unix)]
 pub(crate) fn complete(params: &Value) -> bool {
     let depth: Depth = params.get("depth").cloned().and_then(|d| serde_json::from_value(d).ok()).unwrap_or_default();
@@ -191,15 +170,11 @@ fn machines_of(params: &Value) -> Vec<SnapshotMachine> {
     entries.filter_map(|m| serde_json::from_value(m.clone()).ok()).collect()
 }
 
-/// A machine whose rows won't get better by waiting: it has an error, or
-/// it's connected with every root's statuses in (a host with no runtime
-/// never lists: its rows in are as far as they go).
 #[cfg(unix)]
 fn settled(m: &SnapshotMachine) -> bool {
     m.error.is_some() || (m.state == LinkState::Connected && m.depth.is_some_and(|d| d >= Depth::Listing || m.runtime.is_none()))
 }
 
-/// One `warning:` per machine with an error or not [`settled`].
 #[cfg(unix)]
 fn machine_warnings(machines: &[Value]) -> Vec<String> {
     let machines: Vec<SnapshotMachine> = machines.iter().filter_map(|m| serde_json::from_value(m.clone()).ok()).collect();
@@ -207,7 +182,6 @@ fn machine_warnings(machines: &[Value]) -> Vec<String> {
         .iter()
         .filter_map(|m| {
             let why = match &m.error {
-                // The link's messages start with the machine's name.
                 Some(e) => e.strip_prefix(m.name.as_str()).and_then(|e| e.strip_prefix(": ")).unwrap_or(e.as_str()),
                 None if settled(m) => return None,
                 None if m.state == LinkState::Connected => "its rows aren't in yet",
@@ -218,8 +192,6 @@ fn machine_warnings(machines: &[Value]) -> Vec<String> {
         .collect()
 }
 
-/// `ps --json`'s data: the snapshot, plus the federated push's `machines`
-/// when it has any.
 #[derive(Serialize)]
 struct Listed<'a> {
     #[serde(flatten)]
@@ -232,11 +204,6 @@ fn no_machines(machines: &&[Value]) -> bool {
     machines.is_empty()
 }
 
-/// What `ps` prints for `snapshot`: its instances cut and sorted ([`rows`]),
-/// as the `--json` envelope (one line ending, `machines` beside the
-/// snapshot's fields) or the table ([`table_of`], a MACHINE column when
-/// there are `machines`). Shared with the run on a machine
-/// (`machines::cli::calls`).
 pub(crate) fn render(mut snapshot: Snapshot, machines: &[Value], all: bool, json: bool) -> Result<String> {
     snapshot.instances = rows(std::mem::take(&mut snapshot.instances), all);
     if json {
@@ -246,19 +213,12 @@ pub(crate) fn render(mut snapshot: Snapshot, machines: &[Value], all: bool, json
     Ok(table_of(&snapshot.instances, !machines.is_empty()))
 }
 
-/// The running instances, plus those a `run`/`rebuild` is materializing
-/// (no container up yet); every one with `all`. This host's first, then by
-/// machine, each by name.
 pub(crate) fn rows(mut rows: Vec<InstanceRow>, all: bool) -> Vec<InstanceRow> {
     rows.retain(|r| all || matches!(r.status, ContainerStatus::Running(_)) || matches!(r.phase, Some(PhaseRow::InFlight { .. })));
     rows.sort_by(|a, b| (&a.machine, &a.name).cmp(&(&b.machine, &b.name)));
     rows
 }
 
-/// The table: `NAME SANDBOX STATUS UPTIME CPU MEM`, then PROFILE when some
-/// row has a profile and MACHINE when `machines`. STATUS is
-/// [`InstanceRow::status_label`], ` (done)` added for a done instance;
-/// PROFILE `<p> (not allowed)` when its sandbox no longer allows it.
 fn table_of(rows: &[InstanceRow], machines: bool) -> String {
     let profiles = rows.iter().any(|r| r.profile.is_some());
     let mut headers = vec!["NAME", "SANDBOX", "STATUS", "UPTIME", "CPU", "MEM"];
@@ -293,7 +253,6 @@ fn table_of(rows: &[InstanceRow], machines: bool) -> String {
             row
         })
         .collect();
-    // An empty PROFILE last would leave MEM's padding behind.
     table(&headers, &cells).lines().map(|l| format!("{}\n", l.trim_end())).collect()
 }
 
@@ -356,8 +315,6 @@ mod tests {
         rows.iter().map(|r| (r.machine.as_deref(), r.name.as_str())).collect()
     }
 
-    /// Running and in-flight by default, everything with `all`; this host's
-    /// rows first, then each machine's, by name.
     #[test]
     fn rows_are_the_running_ones_unless_all() {
         let mut building = row("b", ContainerStatus::Missing);
@@ -390,8 +347,6 @@ mod tests {
         );
     }
 
-    /// PROFILE only when some row has one; MACHINE only with `machines`
-    /// entries, `@` for this host's rows.
     #[test]
     fn profile_and_machine_columns_show_when_they_apply() {
         let mut a = up("a");
@@ -417,7 +372,6 @@ mod tests {
         assert!(out.lines().all(|l| l == l.trim_end()), "no trailing padding: {out:?}");
     }
 
-    /// `--json` is the snapshot's envelope, its instances cut as the table's.
     #[test]
     fn json_is_the_snapshot_envelope_with_the_shown_instances() {
         let rows = vec![up("up"), row("gone", ContainerStatus::Missing)];
@@ -459,8 +413,6 @@ mod tests {
             Ok(Some(Notification { method: "instances.snapshot".into(), params }))
         }
 
-        /// Scripted notifications; an empty script or `Ok(None)` waits out
-        /// the timeout on the fake clock.
         struct Fake {
             calls: Vec<(String, Value)>,
             refuse: Option<&'static str>,
@@ -494,7 +446,7 @@ mod tests {
             let t0 = Instant::now();
             let clock = Rc::new(Cell::new(t0));
             let mut fake = Fake { calls: Vec::new(), refuse, notes: notes.into(), clock: Rc::clone(&clock) };
-            let got = watch_once(&mut fake, Path::new("/cfg"), t0 + WAIT, &|| clock.get());
+            let got = watch_once(&mut fake, Path::new("/cfg"), t0 + WAIT_FOR_PUSH, &|| clock.get());
             (got, fake, t0)
         }
 
@@ -523,14 +475,13 @@ mod tests {
             assert_eq!(methods(&fake).last(), Some(&"instances.unwatch"));
         }
 
-        /// Past the deadline: the last push, and its unsettled machine a warning.
         #[test]
         fn the_deadline_takes_the_last_push_with_a_machine_still_connecting() {
             let connecting = push("full", vec![machine("box", "connecting", None, None), machine("lap", "connected", None, Some("full"))]);
             let (got, fake, t0) = run(None, vec![note(connecting.clone())]);
             let got = got.unwrap();
             assert_eq!(got, connecting);
-            assert!(fake.clock.get() >= t0 + WAIT);
+            assert!(fake.clock.get() >= t0 + WAIT_FOR_PUSH);
             assert_eq!(methods(&fake).last(), Some(&"instances.unwatch"));
             let machines = got["machines"].as_array().unwrap();
             assert_eq!(machine_warnings(machines), ["warning: machine `box`: not connected yet"]);
@@ -546,7 +497,6 @@ mod tests {
             assert_eq!(methods(&fake), ["subscribe", "instances.watch"]);
             let (got, _, _) = run(Some("io"), vec![]);
             assert_eq!(got.unwrap_err(), "closed");
-            // Lost before any push: why; after one: that push.
             let (got, fake, _) = run(None, vec![Err("devsandbox serve closed the connection".into())]);
             assert_eq!(got.unwrap_err(), "devsandbox serve closed the connection");
             assert_eq!(methods(&fake).last(), Some(&"instances.unwatch"), "best effort");
@@ -578,8 +528,6 @@ mod tests {
             );
         }
 
-        /// `--json`'s data with machines: the federated push's entries beside
-        /// the snapshot, as `PsSnapshot` types them; MACHINE in the table.
         #[test]
         fn a_federated_push_renders_with_its_machines() {
             let mut params = push("full", vec![machine("box", "unreachable", Some("x"), None)]);

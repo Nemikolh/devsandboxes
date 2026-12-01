@@ -16,8 +16,6 @@ thread_local! {
     static COLLECTED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
-/// Collecting on this thread until [`Capture::finish`] (or drop). A capture
-/// started inside another hands its lines on to the outer one when it ends.
 pub(crate) struct Capture {
     outer: Option<Vec<String>>,
     done: bool,
@@ -29,7 +27,6 @@ impl Capture {
         Capture { outer, done: false }
     }
 
-    /// Stop collecting; what was collected since [`Capture::start`].
     pub(crate) fn finish(mut self) -> Vec<String> {
         self.done = true;
         self.end()
@@ -54,7 +51,6 @@ impl Drop for Capture {
     }
 }
 
-/// [`Capture`]'s closure form: `f`'s result and the lines it collected.
 #[cfg(test)]
 pub(crate) fn capture<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let capture = Capture::start();
@@ -62,13 +58,10 @@ pub(crate) fn capture<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     (out, capture.finish())
 }
 
-/// What the innermost capture on this thread collected so far (none when
-/// nothing collects).
 pub(crate) fn collected() -> Vec<String> {
     COLLECTED.with(|c| c.borrow().clone().unwrap_or_default())
 }
 
-/// Print `line` on stderr as is, and collect it.
 pub(crate) fn line(line: impl Display) {
     let line = line.to_string();
     eprintln!("{line}");
@@ -79,7 +72,6 @@ pub(crate) fn line(line: impl Display) {
     });
 }
 
-/// `eprintln!` that collects the line too ([`line`]).
 macro_rules! noted {
     ($($arg:tt)*) => {
         $crate::commands::run::notes::line(format_args!($($arg)*))
@@ -87,12 +79,10 @@ macro_rules! noted {
 }
 pub(crate) use noted;
 
-/// [`line`] as `warning: <msg>`.
 pub(crate) fn warn(msg: impl Display) {
     line(format!("warning: {msg}"));
 }
 
-/// [`line`] as `note: <msg>`.
 pub(crate) fn note(msg: impl Display) {
     line(format!("note: {msg}"));
 }

@@ -1,26 +1,20 @@
 //! The worker's end of a fleet link's `TUNNEL` stream
 //! (docs/architecture/daemon/fleet.md, *TUNNEL*): one port forward's bridge
-//! into a lent instance, or into a service one of them uses, what `devsandbox
-//! tunnel` is at the far end of an ssh machine's forward.
+//! into a lent instance, or into a service one of them uses.
 //!
-//! The control plane's first line is a `commands::tunnel::Request` (`{"root",
-//! "instance"?, "service"?, "port"}`). The worker answers one
-//! `commands::tunnel::Header` line, `{"error"}` for any refusal, then runs
-//! the in-container `devsbd bridge` (`bridge::bridge_command`) with the
-//! stream itself as its stdin and stdout, so the bridge's handshake and mux
-//! follow the header as over ssh. The bridge is killed and reaped once the
+//! The control plane's first line is a `commands::tunnel::Request`. The
+//! worker answers one `commands::tunnel::Header` line (`{"error"}` for any
+//! refusal), then runs the in-container `devsbd bridge` with the stream
+//! itself as its stdin and stdout; the bridge is killed and reaped once the
 //! control plane closes the stream.
 //!
-//! The gate: the root confined to the peer's reach (`lent::confine_path`:
-//! the fleet root or an own root under `worker`, any under `full`); routes
-//! resolved (`commands::tunnel::resolve`) over [`scoped`] state only, the
-//! lent instances whose config root is under it, so neither an instance
-//! name nor a service's via-instance pick can reach another; a service must
-//! be one such an instance (the named one, when given) uses
-//! ([`check_service`]), so an injection is only into a service container of
-//! that root's project. [`read_request`], [`scoped`], [`confine`] and
-//! [`check_service`] are pure (`confine` canonicalizes); [`serve`] is the
-//! I/O.
+//! The gate: the root is confined to the peer's reach (`lent::confine_path`),
+//! and routes resolve over [`scoped`] state only (the lent instances whose
+//! config root is under it), so neither an instance name nor a service's
+//! via-instance pick can reach another; a service must be one such an
+//! instance uses ([`check_service`]), so an injection is only into a service
+//! container of that root's project. Everything but [`serve`] is pure
+//! (`confine` canonicalizes).
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -40,19 +34,12 @@ use crate::serve::api::ApiError;
 use crate::serve::endpoint::Stream;
 use crate::state::State;
 
-/// How long the control plane has to send its request once it opened the stream.
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 
-/// The longest request line taken.
 const REQUEST_LIMIT: usize = 64 * 1024;
 
-/// How often a running bridge is checked for its exit and the control plane's
-/// hang-up.
 const WATCH_TICK: Duration = Duration::from_millis(200);
 
-/// The control plane's request, its first line: read one byte at a time, so nothing
-/// past its newline is taken (there's nothing before the bridge's bytes, but
-/// the stream is the bridge's stdin next). Bounded by [`REQUEST_LIMIT`].
 pub fn read_request(r: &mut impl Read) -> Result<Request, String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
@@ -68,23 +55,15 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, String> {
     }
 }
 
-/// `state` with only the instances a `TUNNEL` into `root` may reach: lent
-/// ones (`lent::lent_instances`' rule, over `reach`) whose config root is
-/// under `root` (canonical, already [`confine`]d).
 pub fn scoped(mut state: State, root: &Path, reach: &Reach) -> State {
     state.instances.retain(|_, i| i.config_dir.as_deref().is_some_and(|d| reach.admits_recorded(d) && lent::root_under(d, root)));
     state
 }
 
-/// The request's root, canonical and confined to `reach` as
-/// `lent::confine_path` does (it must exist).
 pub fn confine(req: &Request, reach: &Reach) -> Result<PathBuf, ApiError> {
     lent::confine_path(reach, &req.root, true)
 }
 
-/// A service forward's own gate, over [`scoped`] `state` and the config at
-/// the root: `service` must be one an instance there uses, the named one
-/// (as `resolve_instance` takes `instance`) when there is one.
 pub fn check_service(config: &Config, state: &State, instance: Option<&str>, service: &str) -> Result<(), String> {
     let key = match instance {
         Some(name) => Some(crate::commands::resolve_instance_noninteractive(state, name).map_err(|e| format!("{e:#}"))?),
@@ -99,10 +78,6 @@ pub fn check_service(config: &Config, state: &State, instance: Option<&str>, ser
     })
 }
 
-/// Serve one `TUNNEL` stream, `link` the worker's end, to its end (see the
-/// module doc). `files` are this host's (its `state.toml`, and what the
-/// peer's [`Reach`] is read from), `peer` the link's. Refusals with
-/// `denied` and bridges that can't start are logged.
 pub fn serve(link: Stream, files: &Files, peer: &Peer, log: fn(&str)) {
     let _ = link.set_read_timeout(Some(REQUEST_WAIT));
     let request = read_request(&mut &link);
@@ -121,7 +96,6 @@ pub fn serve(link: Stream, files: &Files, peer: &Peer, log: fn(&str)) {
     let _ = link.shutdown(Shutdown::Both);
 }
 
-/// The gate, then the route (see the module doc).
 fn route(req: Request, files: &Files, peer: &Peer, log: fn(&str)) -> Result<Route, String> {
     let (reach, warning) = Reach::load(files, peer.fleet_root.as_deref());
     if let Some(w) = warning {
@@ -144,8 +118,6 @@ fn route(req: Request, files: &Files, peer: &Peer, log: fn(&str)) -> Result<Rout
     far::resolve(root, req.instance, req.service, req.port, load)
 }
 
-/// `bridge_command(container)` with `link` as its stdin and stdout; its
-/// stderr goes to the daemon's log, line by line.
 fn spawn_bridge(link: &Stream, route: &Route, log: fn(&str)) -> std::io::Result<Child> {
     let (stdin, stdout) = (OwnedFd::from(link.try_clone()?), OwnedFd::from(link.try_clone()?));
     let mut child = bridge::bridge_command(&route.container)
@@ -165,8 +137,6 @@ fn spawn_bridge(link: &Stream, route: &Route, log: fn(&str)) -> std::io::Result<
     Ok(child)
 }
 
-/// Until the bridge exits or the control plane closes its end (then it's killed),
-/// then reap it.
 fn watch(link: &Stream, mut child: Child) {
     loop {
         if !matches!(child.try_wait(), Ok(None)) {
@@ -224,9 +194,6 @@ image = "node"
 services = ["cache"]
 "#;
 
-    /// `state.toml` text: `app-1` (sandbox `app`) and `other-1` lent under
-    /// `cfg`, `far` lent under the fleet root's `elsewhere`, `own` (sandbox
-    /// `app` too) outside the fleet root.
     fn state_with(base: &Path, root: &Path) -> State {
         let inst = |name: &str, sandbox: &str, dir: &Path| {
             format!(
@@ -259,7 +226,6 @@ services = ["cache"]
         assert_eq!(confine(&req(&root.join("cfg/../../../mine")), &r).unwrap_err().code, "denied");
         assert_eq!(confine(&req(&root.join("gone")), &r).unwrap_err().code, "not-found");
         assert_eq!(confine(&req(Path::new("rel")), &r).unwrap_err().code, "invalid");
-        // An own root, exactly.
         let with_own = fleet(&root, &[&b.join("mine")]);
         assert_eq!(confine(&req(&b.join("mine")), &with_own).unwrap(), b.join("mine"));
         assert_eq!(confine(&req(&b.join("mine/nested")), &with_own).unwrap_err().code, "denied");
@@ -291,7 +257,6 @@ services = ["cache"]
         let _ = std::fs::remove_dir_all(&b);
     }
 
-    /// A `worker` reach of fleet root `root` and own roots `own`.
     fn fleet(root: &Path, own: &[&Path]) -> Reach {
         Reach {
             trust: crate::worker_policy::Trust::Worker,
@@ -300,8 +265,6 @@ services = ["cache"]
         }
     }
 
-    /// The control plane's end of a stream served on a thread, its request sent;
-    /// what it reads back to the end.
     fn served(peer: &Peer, state: &Path, request: &str) -> String {
         let (control_plane, ours) = UnixStream::pair().unwrap();
         let (peer, files) = (peer.clone(), Files { state: state.to_path_buf(), member: None, home: None });
@@ -314,8 +277,6 @@ services = ["cache"]
         out
     }
 
-    /// Every refusal is one error header, then the stream ends (no
-    /// runtime: each is refused before a route is tried).
     #[test]
     fn refusals_are_one_error_header() {
         let b = scratch("refuse");
@@ -340,8 +301,6 @@ services = ["cache"]
         std::fs::create_dir_all(b.join("other")).unwrap();
         let e = error(&served(&scope, &state, &line(Some("own"), None, &b.join("other"))));
         assert!(e.contains("isn't one of this member's roots"), "{e}");
-        // An own root (`own`'s, from `state.toml`) is reached: here a
-        // service no instance of it uses is the refusal.
         std::fs::write(b.join("mine").join(crate::config::CONFIG_FILE), CONFIG).unwrap();
         assert_eq!(error(&served(&scope, &state, &line(Some("own"), Some("cache"), &b.join("mine")))), "instance `own` doesn't use service `cache`");
         assert!(crate::serve::helper::tests::logged("fleet: refused a TUNNEL stream from me@control_plane"));

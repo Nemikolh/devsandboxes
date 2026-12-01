@@ -1,10 +1,7 @@
 //! The identity modals (docs/architecture/dashboard/tabs-and-actions.md,
-//! *Identity modals*): before a `run`/`rebuild`/`start` is sent for a
-//! sandbox whose row carries un-acked identity notes, a three-choice modal holds it (`[u]pdate / [c]ontinue as
-//! is / [s]kip this time`, as the CLI's prompt, `serve::verbs_client::
-//! identity`); and the offer, on the first snapshot and on `U`, listing
-//! every un-acked finding of the roots (unused templates included) with
-//! `update / continue as is / later`.
+//! *Identity modals*): the one holding a `run`/`rebuild`/`start` for a
+//! sandbox with un-acked identity notes, and the offer listing every
+//! un-acked finding.
 //!
 //! I/O-free: what the user picks is an [`IdentityReq`] the event loop hands
 //! to the daemon worker, and its answer comes back through
@@ -21,31 +18,18 @@ use crate::tui::remote::{Route, find_instance, instance_sandbox, machine_root, s
 use super::view::{ConfirmModal, Confirmed};
 use super::{App, Modal, VerbEnd};
 
-/// What the event loop asks the daemon worker for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum IdentityReq {
-    /// The offer's findings: every un-acked one in these roots (a default
-    /// route: the dashboard's own). `asked`: `U`, which says so when
-    /// there's nothing; the first snapshot's is quiet.
     Offer { routes: Vec<Route>, asked: bool },
-    /// An answer (`Update` or `Keep`), and the verb it holds, sent once
-    /// done (but after a `conflict`).
     Answer { choice: Choice, on: IdentityOn, then: Option<PromptAction> },
 }
 
-/// Which findings an answer is about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum IdentityOn {
-    /// The offer's, as fetched (their file hashes guard the write).
     Groups(Vec<Group>),
-    /// A sandbox row's notes, by id, in the root at `route`.
     Notes { route: Route, ids: Vec<String> },
 }
 
-/// The sandbox row verb `action` creates or rebuilds an instance of:
-/// `run`'s sandbox, `rebuild`/`start`'s instance's own row
-/// (`remote::instance_sandbox`: its machine's, not its merged group's
-/// representative). `None` for the other verbs (and an orphan).
 fn target<'a>(s: &'a Snapshot, action: &PromptAction) -> Option<&'a SandboxRow> {
     match action {
         PromptAction::Run { sandbox, .. } => s.sandboxes.iter().find(|r| sandbox_key(r) == *sandbox),
@@ -57,8 +41,6 @@ fn target<'a>(s: &'a Snapshot, action: &PromptAction) -> Option<&'a SandboxRow> 
     }
 }
 
-/// Where a sandbox row's config is: its machine and root there; this
-/// host's rows route nowhere special (the dashboard's root).
 fn row_route(s: &Snapshot, row: &SandboxRow) -> Route {
     match &row.machine {
         None => Route::default(),
@@ -66,9 +48,6 @@ fn row_route(s: &Snapshot, row: &SandboxRow) -> Route {
     }
 }
 
-/// The roots the offer reads: the dashboard's own, plus each machine root
-/// whose rows carry un-acked notes (a machine's unused templates are left
-/// to its own dashboard).
 pub(super) fn offer_routes(s: &Snapshot) -> Vec<Route> {
     let mut routes = vec![Route::default()];
     for row in &s.sandboxes {
@@ -83,8 +62,6 @@ pub(super) fn offer_routes(s: &Snapshot) -> Vec<Route> {
 }
 
 impl App {
-    /// The identity check on a verb about to go out: `Some` when it may,
-    /// else the modal holding it is open.
     pub(super) fn identity_gate(&mut self, action: PromptAction) -> Option<PromptAction> {
         let Some(s) = &self.snapshot else { return Some(action) };
         let Some(row) = target(s, &action) else { return Some(action) };
@@ -100,14 +77,12 @@ impl App {
         None
     }
 
-    /// `U` (Instances / Services): read the offer's findings.
     pub(super) fn request_identity_offer(&mut self) {
         let routes = self.snapshot.as_ref().map(offer_routes).unwrap_or_else(|| vec![Route::default()]);
         self.status = Some("reading the config for /root…".into());
         self.pending_identity = Some(IdentityReq::Offer { routes, asked: true });
     }
 
-    /// The first snapshot's offer, once per dashboard.
     pub(super) fn offer_identity_once(&mut self) {
         if std::mem::replace(&mut self.identity_offered, true) {
             return;
@@ -117,8 +92,6 @@ impl App {
         }
     }
 
-    /// The offer's findings came: list them, unless there are none (`U`
-    /// says so) or, for the quiet first one, another modal is up.
     pub fn identity_offer(&mut self, groups: Vec<Group>, asked: bool) {
         if groups.is_empty() {
             if asked {
@@ -137,8 +110,6 @@ impl App {
         self.modal = Modal::Confirm(ConfirmModal::new(question, body, Confirmed::IdentityOffer(groups)));
     }
 
-    /// A modal's answer: `u`/`c` go to the worker with the held verb, a
-    /// skip (or the offer's later) sends it as is.
     pub(super) fn identity_chosen(&mut self, choice: Choice, on: IdentityOn, then: Option<PromptAction>) {
         match choice {
             Choice::Skip => self.cleared_action = then,
@@ -152,10 +123,6 @@ impl App {
         }
     }
 
-    /// The worker's report on an answer: what it did (`Ok`, maybe empty),
-    /// then the held verb goes out with that line ahead of its own; `Err`
-    /// is a file changed meanwhile: the verb isn't sent, and its guards
-    /// (`s`'s in-flight sets) clear as for a failed verb.
     pub fn identity_answered(&mut self, outcome: Result<String, String>, then: Option<PromptAction>) {
         match outcome {
             Ok(line) => {
@@ -174,12 +141,10 @@ impl App {
         }
     }
 
-    /// Take the request for the daemon worker, if any.
     pub fn take_pending_identity(&mut self) -> Option<IdentityReq> {
         self.pending_identity.take()
     }
 
-    /// What an answer said, for the status line of the verb it released.
     pub fn take_identity_note(&mut self) -> Option<String> {
         self.identity_note.take()
     }
@@ -199,8 +164,6 @@ mod tests {
         IdentityNote { id: id.into(), text: format!("sandbox.s: mounts entry {id}"), acked }
     }
 
-    /// One sandbox `s`, instances `inst0`/`inst1` exited, the sandbox's
-    /// notes `notes`; the first snapshot's offer already taken.
     fn app_with(notes: Vec<IdentityNote>) -> App {
         let mut app = new_app();
         let mut s = snapshot_with_status(2, crate::tui::data::ContainerStatus::Exited("Exited (0)".into()));
@@ -223,7 +186,6 @@ mod tests {
 
     #[test]
     fn the_modal_holds_a_build_verb_only_with_unacked_notes() {
-        // None, or acked only: straight through.
         for notes in [vec![], vec![note("a", true)]] {
             let mut app = app_with(notes);
             app.pending_action = Some(start());
@@ -247,8 +209,6 @@ mod tests {
         }
     }
 
-    /// `s` sends the held verb as is; `u`/`c` queue the answer holding it;
-    /// esc is a skip too. The verb, once released, isn't asked about again.
     #[test]
     fn each_key_of_the_modal() {
         for (code, choice) in [(KeyCode::Char('u'), Some(Choice::Update)), (KeyCode::Char('c'), Some(Choice::Keep))] {
@@ -266,7 +226,6 @@ mod tests {
                     then: Some(start()),
                 })
             );
-            // Done: the verb goes, the answer's line ahead of its own.
             app.identity_answered(Ok("updated devsandboxes.toml (1 edit)".into()), Some(start()));
             assert_eq!(app.take_pending_action(), Some(start()), "not asked again");
             assert_eq!(app.take_identity_note().as_deref(), Some("updated devsandboxes.toml (1 edit)"));
@@ -287,8 +246,6 @@ mod tests {
         assert!(identity_modal(&app).is_some());
     }
 
-    /// A conflict drops the held verb and clears its guard; `s`'s start
-    /// goes through the same modal.
     #[test]
     fn a_conflict_sends_nothing_and_clears_the_guard() {
         let mut app = app_with(vec![note("b", false)]);
@@ -304,8 +261,6 @@ mod tests {
         assert_eq!(app.status.as_deref(), Some("devsandboxes.toml changed while you were asked"));
     }
 
-    /// The first snapshot asks for the offer once; `U` any time, from the
-    /// Instances and Services tabs.
     #[test]
     fn the_offer_is_read_on_the_first_snapshot_and_on_u() {
         let mut app = new_app();
@@ -324,7 +279,6 @@ mod tests {
         assert_eq!(app.take_pending_identity(), None);
     }
 
-    /// A machine's root with un-acked notes is read too.
     #[test]
     fn the_offer_reads_machines_roots_with_notes() {
         let mut app = machine_app();
@@ -343,7 +297,6 @@ mod tests {
     #[test]
     fn the_offer_lists_and_answers() {
         let group = Group::sample("/cfg", &[("a", "sandbox.web: mounts entry \"/root/x\" -> \"${containerEnv:HOME}/x\"")]);
-        // Nothing: `U` says so, the first one is quiet.
         let mut app = app_with(vec![]);
         app.identity_offer(Vec::new(), false);
         assert_eq!(app.status, None);
@@ -359,12 +312,10 @@ mod tests {
             app.take_pending_identity(),
             Some(IdentityReq::Answer { choice: Choice::Keep, on: IdentityOn::Groups(vec![group.clone()]), then: None })
         );
-        // Later: nothing.
         app.identity_offer(vec![group.clone()], true);
         app.on_key(key(KeyCode::Char('l')));
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.take_pending_identity(), None);
-        // The quiet one doesn't cover another modal.
         app.open_help();
         app.identity_offer(vec![group], false);
         assert!(matches!(app.modal, Modal::Help(_)));

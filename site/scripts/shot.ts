@@ -59,7 +59,6 @@ if (paths.length === 0 || widths.some((w) => !Number.isInteger(w) || w <= 0)) {
   process.exit(2);
 }
 
-/** The built file for a URL path, resolved like `check-links.mjs` does. */
 function resolve(urlPath: string): string | undefined {
   const clean = normalize(decodeURIComponent(urlPath.split('?')[0])).replace(/\/+$/, '');
   if (clean.split('/').includes('..')) return undefined;

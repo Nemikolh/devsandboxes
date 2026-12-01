@@ -1,7 +1,8 @@
 //! The broker's own answers, in the upstream's error shape the claim
 //! declares (credential-broker, *Refusals*), so a tool shows the reason the
 //! way it shows the upstream's errors. Never `WWW-Authenticate`: that starts
-//! a client's own login.
+//! a client's own login. The git shape is a `text/plain` body: git prints a
+//! failed request's text body as the error.
 
 use serde_json::{Map, Value, json};
 
@@ -10,25 +11,18 @@ use crate::credentials::claim::Refusal as Shape;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub status: u16,
-    /// `refused`, `leak` (a phantom where it doesn't belong), `pending`
-    /// (a permission request unanswered), `denied` (answered no) or
-    /// `error` (the broker or the upstream failed).
     pub verdict: &'static str,
-    /// One line.
     pub reason: String,
     pub credential: Option<String>,
     pub scope: Option<String>,
-    /// The permission request the call was held on (`R-…`).
     pub request: Option<String>,
-    /// What would let the call through (`devsandbox login sentry`).
     pub todo: Option<String>,
-    /// Seconds, sent as `Retry-After`.
-    pub retry_after: Option<u16>,
+    pub retry_after_secs: Option<u16>,
 }
 
 impl Refusal {
     pub fn new(status: u16, verdict: &'static str, reason: impl Into<String>) -> Refusal {
-        Refusal { status, verdict, reason: reason.into(), credential: None, scope: None, request: None, todo: None, retry_after: None }
+        Refusal { status, verdict, reason: reason.into(), credential: None, scope: None, request: None, todo: None, retry_after_secs: None }
     }
 
     pub fn refused(reason: impl Into<String>) -> Refusal {
@@ -58,7 +52,6 @@ impl Refusal {
         }
     }
 
-    /// (content type, body). No shape: `json` with `message`.
     pub fn body(&self, shape: Option<&Shape>) -> (&'static str, Vec<u8>) {
         let message = self.message();
         let doc = match shape {
@@ -75,13 +68,11 @@ impl Refusal {
                 "error": { "code": -32001, "message": message },
                 "devsandbox": self.devsandbox(),
             }),
-            // git prints a failed request's text body as the error.
             Some(Shape::Git {}) => return ("text/plain; charset=utf-8", format!("{message}\n").into_bytes()),
         };
         ("application/json", serde_json::to_vec(&doc).expect("a JSON value serializes"))
     }
 
-    /// The whole response; `close` adds `Connection: close`.
     pub fn response(&self, shape: Option<&Shape>, close: bool) -> Vec<u8> {
         let (content_type, body) = self.body(shape);
         let mut out = format!(
@@ -91,7 +82,7 @@ impl Refusal {
             body.len()
         )
         .into_bytes();
-        if let Some(s) = self.retry_after {
+        if let Some(s) = self.retry_after_secs {
             out.extend_from_slice(format!("Retry-After: {s}\r\n").as_bytes());
         }
         if close {
@@ -103,7 +94,6 @@ impl Refusal {
     }
 }
 
-/// `field` is a field path (`detail`, `error.message`): nested objects.
 fn nested(field: &str, message: String, devsandbox: Value) -> Value {
     let mut value = Value::String(message);
     for name in field.rsplit('.') {

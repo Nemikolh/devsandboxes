@@ -1,15 +1,13 @@
 //! A control plane's saved remote rows, `remotes.json` next to `state.toml`
 //! (docs/architecture/daemon/fleet.md, *Control-plane mode*): what the machine links
 //! last stored in `snapshots::Remotes`, so a restarted control plane shows the fleet
-//! before its machines reconnect. Written by the link service's
-//! `serve-remotes` thread (debounced, [`save_wait`]), read once at start.
+//! before its machines reconnect. Written debounced ([`save_wait`]), read
+//! once at start.
 //!
-//! Only the pieces `snapshots::merge` can't get from the registry are saved
-//! (the rows, their time, the machine's version and its roots as last
-//! listed, in order, with their default); kind, target and the rest come from `machines.toml`
-//! as for any machine. The restored roots and rows stay until the
-//! machine's link lists again (`service::LinkLoop::apply_roots`). A file
-//! of another [`VERSION`], or one that doesn't parse, is ignored and
+//! Only the pieces `snapshots::merge` can't get from the registry are saved;
+//! kind, target and the rest come from `machines.toml` as for any machine.
+//! The restored roots and rows stay until the machine's link lists again.
+//! A file of another [`VERSION`], or one that doesn't parse, is ignored and
 //! overwritten by the next save.
 
 use std::collections::BTreeMap;
@@ -24,50 +22,37 @@ use serde_json::Value;
 
 use crate::serve::snapshots::{LinkState, Machine, restored_error};
 
-/// The file's format; another one is ignored.
 pub const VERSION: u32 = 2;
 
-/// At most one write per this long while rows keep changing.
 pub const SAVE_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     pub version: u32,
-    /// By machine name.
     pub machines: BTreeMap<String, SavedMachine>,
 }
 
-/// One machine's last known rows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedMachine {
-    /// Unix seconds of the rows (their last push).
     pub at: u64,
-    /// Its devsandbox semver, from the last hello.
     #[serde(default)]
     pub version: Option<String>,
-    /// Its roots as its link last listed them (`snapshots::Machine::roots`).
     #[serde(default)]
     pub roots: Vec<PathBuf>,
-    /// The default among them (`snapshots::Machine::default_root`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_root: Option<PathBuf>,
-    /// Remote root → its last `instances.snapshot` params.
     #[serde(default)]
     pub rows: BTreeMap<PathBuf, Value>,
 }
 
-/// [`path_from`] over the process env.
 pub fn path() -> Result<PathBuf> {
     path_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
 }
 
-/// `<data>/devsandbox/remotes.json`, next to `state.toml`.
 pub fn path_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Result<PathBuf> {
     Ok(crate::daemon_config::data_dir_from(xdg_data_home, home)?.join("remotes.json"))
 }
 
-/// What to save of `machines`: those with rows or a version; `now` (unix
-/// seconds) for rows of no known time.
 pub fn of(machines: &[Machine], now: u64) -> Saved {
     let machines = machines
         .iter()
@@ -81,10 +66,6 @@ pub fn of(machines: &[Machine], now: u64) -> Saved {
     Saved { version: VERSION, machines }
 }
 
-/// The saved machines as [`Remotes::restore`] takes them: `unreachable`,
-/// restored, their roots, rows and time.
-///
-/// [`Remotes::restore`]: crate::serve::snapshots::Remotes::restore
 pub fn machines(saved: Saved) -> Vec<Machine> {
     saved
         .machines
@@ -104,8 +85,6 @@ pub fn machines(saved: Saved) -> Vec<Machine> {
         .collect()
 }
 
-/// The file's content; missing, unparsable or of another [`VERSION`] is
-/// empty (`Err` only for a read error other than missing).
 pub fn load(path: &Path) -> Result<Saved> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(parse(&text)),
@@ -118,8 +97,6 @@ fn parse(text: &str) -> Saved {
     serde_json::from_str::<Saved>(text).ok().filter(|s| s.version == VERSION).unwrap_or_default()
 }
 
-/// Replace the file with `saved` (`locked_file::update`: under
-/// `remotes.lock`, temp file + rename; unchanged content isn't written).
 pub fn save(path: &Path, saved: &Saved) -> Result<()> {
     crate::serve::locked_file::update(
         path,
@@ -129,8 +106,6 @@ pub fn save(path: &Path, saved: &Saved) -> Result<()> {
     )
 }
 
-/// How long a save due now waits: none at first, else until
-/// [`SAVE_EVERY`] after the `last` one.
 pub fn save_wait(last: Option<Instant>, now: Instant) -> Duration {
     last.map_or(Duration::ZERO, |last| (last + SAVE_EVERY).saturating_duration_since(now))
 }
@@ -203,13 +178,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Restored rows show `unreachable` with their time until the link
-    /// connects; the registry still decides which machines stay, their
-    /// roots and rows stay as saved (a sync doesn't touch them).
     #[test]
     fn restored_rows_are_unreachable_until_the_link_connects() {
         let rows = json!({"dir": "/r", "instances": [{"name": "web-1", "root": "/r"}], "runtime_name": "podman"});
-        let at = 1_761_566_400; // Oct 27 12:00 UTC
+        let at = 1_761_566_400;
         let saved = of(&[machine("lap", &[("/r", rows.clone()), ("/old", json!({}))], Some(at)), machine("gone", &[], None)], 0);
         let remotes = Remotes::default();
         remotes.restore(machines(saved));
@@ -222,20 +194,18 @@ mod tests {
         let merged = crate::serve::snapshots::merge(&json!({"instances": []}), &remotes.all(), None, &Default::default(), &Default::default());
         assert_eq!((&merged["instances"][0]["name"], &merged["instances"][0]["machine"]), (&json!("web-1"), &json!("lap")));
         assert_eq!((&merged["machines"][0]["state"], &merged["machines"][0]["runtime"]), (&json!("unreachable"), &json!("podman")));
-        // Saving again keeps the rows' time and drops what the registry dropped.
         let again = of(&remotes.all(), 0);
-        assert_eq!((again.machines.len(), again.machines["lap"].at), (1, at));
+        assert_eq!((again.machines.len(), again.machines["lap"].at), (1, at), "saving again keeps the rows' time and drops what the registry dropped");
 
         let set = |state, error: Option<&str>| {
             let mut moved = false;
             remotes.update("lap", |m| moved = m.set_link(state, error.map(String::from)));
             (moved, remotes.get("lap").unwrap())
         };
-        // Idle or connecting: still unreachable, no flapping.
         let (moved, m) = set(LinkState::Idle, None);
-        assert_eq!((moved, m.state), (false, LinkState::Unreachable));
+        assert_eq!((moved, m.state), (false, LinkState::Unreachable), "idle: still unreachable, no flapping");
         let (moved, _) = set(LinkState::Connecting, None);
-        assert!(!moved);
+        assert!(!moved, "connecting: still unreachable, no flapping");
         let (moved, m) = set(LinkState::Unreachable, Some("lap: its fleet link isn't up"));
         assert!(moved);
         assert_eq!(m.error.as_deref(), Some("lap: its fleet link isn't up (rows from Oct 27 12:00 UTC)"));

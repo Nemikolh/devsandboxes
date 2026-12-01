@@ -65,16 +65,27 @@ The text is read off the frame just drawn (`take_extract_request` in
 covers. The release asks for `Extract::Copy` with `copy_on_select` on,
 else `Extract::Measure` (a `selected N chars` hint naming a key that
 works). The copy key (`is_copy_key`: ctrl+shift+c, or cmd/super+c under
-kitty flags) always copies; over a dashboard pane plain ctrl+c copies too
+kitty flags; the letter as `c` or `C` depending on those flags) always copies; over a dashboard pane plain ctrl+c copies too
 (a legacy terminal sends ctrl+shift+c as it), and quits once the
 selection is gone. `copy_key_intercepted` guesses from env vars whether
 the outer terminal keeps ctrl+shift+c for itself; it changes wording only.
 An all-blank selection copies nothing.
 
+Trailing spaces are trimmed per line. A `Rows` copy joins rows as their
+`Join` says (a continuation without its `prefix` decoration), and a row
+reaching the pane's right edge is taken to its end, so a line wider than
+the pane is copied whole rather than cut where the pane ends. A `Terminal`
+copy moves the vt100 view over off-screen rows a screenful at a time and
+puts it back; it drops trailing blank lines (the rows below a shell's
+cursor). Its row numbers stay on the same text as output scrolls, until
+the scrollback is full or the child redraws in place.
+
 ## OSC 52
 
 The event loop writes the text to the outer terminal as OSC 52
-(`clipboard::osc52`), cut to 1 MiB on a char boundary (`cap`), wrapped in
+(`clipboard::osc52`, base64 encoded inline since one call site doesn't earn
+a crate), cut to 1 MiB on a char boundary (`cap`, `MAX_COPY`: terminals cap
+the payload and a runaway selection shouldn't stall the tty), wrapped in
 tmux's DCS passthrough when `TMUX` is set. OSC 52 has no reply, so the
 status line says `copied N chars`. A local dashboard also pipes the text to
 the host clipboard command (`clipboard::host_helper`: `pbcopy` on macOS,

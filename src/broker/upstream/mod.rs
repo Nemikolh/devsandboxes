@@ -5,7 +5,10 @@
 //! It owns the transport and nothing else: no redirects followed (a 3xx
 //! comes back as is), no headers of its own beyond `Host`, the body's
 //! framing, `Accept-Encoding: identity` and `Connection: close`, and every
-//! address dialed passes [`addr::allowed`] first.
+//! address dialed passes [`addr::allowed`] first. The idle timeout bounds one
+//! read or write, never the call (a streamed response may run for hours);
+//! its default is 5 min, as a non-streamed model call may think that long
+//! before its first byte.
 //!
 //! Hand-rolled over rustls and the broker's own head and body parsers
 //! rather than ureq: the check has to run on the address dialed, the proxy
@@ -37,9 +40,6 @@ pub use url::Target;
 
 use super::head::{Framing, Header};
 
-/// Fields the client writes itself; a caller's list carrying one (or any
-/// other hop-by-hop field) is refused, so they are stripped before the
-/// call, never sent twice.
 pub const RESERVED: &[&str] = &[
     "host",
     "content-length",
@@ -57,16 +57,11 @@ pub const RESERVED: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeouts {
-    /// Per address dialed (the proxy's or the upstream's).
     pub connect: Duration,
-    /// The longest one read or write may block: an idle bound, not a bound
-    /// on the call (a streamed response may run for hours).
     pub idle: Duration,
 }
 
 impl Default for Timeouts {
-    /// 10 s to connect; 5 min idle, as a non-streamed model call may think
-    /// that long before its first byte.
     fn default() -> Self {
         Timeouts {
             connect: Duration::from_secs(10),
@@ -76,63 +71,39 @@ impl Default for Timeouts {
 }
 
 pub enum Body<'a> {
-    /// No body and no framing field (a `GET`).
     Empty,
-    /// Sent with `Content-Length`; the reader ending early is an error.
     Length(u64, &'a mut dyn Read),
-    /// Sent chunked, one chunk per read.
     Chunked(&'a mut dyn Read),
 }
 
 pub struct Request<'a> {
     pub method: &'a str,
-    /// `https://host[:port]/path?query` ([`Target::parse`]).
     pub url: &'a str,
-    /// Sent verbatim and in order after `Host`; none of [`RESERVED`].
     pub headers: &'a [Header],
     pub body: Body<'a>,
-    /// The upstream is one an approved claim marks private: the address
-    /// check lets private ranges through ([`addr::allowed`]).
     pub private: bool,
 }
 
 pub struct Response {
     pub status: u16,
     pub reason: String,
-    /// As received: names in their case, duplicates kept, in order.
     pub headers: Vec<Header>,
-    /// How [`Response::body`] relates to `headers`' framing.
     pub length: Length,
-    /// The `Content-Encoding` the body was decoded from: the caller drops
-    /// that field before passing the headers on.
     pub decoded: Option<Encoding>,
-    /// De-framed (and decoded) as it streams; reading past its end never
-    /// touches the connection, which closes when this drops.
     pub body: Box<dyn Read + Send>,
 }
 
-/// What reaches a caller as an `io::Error` of kind `InvalidData` carrying
-/// this ([`upstream_error`]); every other error is the transport's (a
-/// timeout is `WouldBlock` or `TimedOut`, a TLS failure `InvalidData`
-/// carrying a `rustls::Error`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpstreamError {
-    /// A request the client won't send: bad URL, method or field, or a
-    /// reserved field. The caller's bug, never the upstream's.
     Invalid(String),
-    /// Every address the upstream resolved to failed the address check;
-    /// the first one.
     Refused(IpAddr),
     Unresolved,
-    /// The proxy answered `CONNECT` with this status.
     Proxy(u16),
     BadResponse(String),
-    /// A `Content-Encoding` the client doesn't decode.
     Encoding(String),
 }
 
 impl UpstreamError {
-    /// The status the broker answers its own client with.
     pub fn status(&self) -> u16 {
         match self {
             UpstreamError::Invalid(_) => 500,
@@ -169,8 +140,6 @@ pub fn upstream_error(e: &io::Error) -> Option<&UpstreamError> {
     e.get_ref()?.downcast_ref()
 }
 
-/// A head the shared reader refused (`HttpError`) as a bad response;
-/// transport errors as they are.
 fn bad_response(e: io::Error, what: &str) -> io::Error {
     match super::refusal(&e) {
         Some(why) => UpstreamError::BadResponse(format!("{what}: {why}")).into(),
@@ -178,7 +147,6 @@ fn bad_response(e: io::Error, what: &str) -> io::Error {
     }
 }
 
-/// Built once and shared: holds no connection.
 #[derive(Clone)]
 pub struct Upstream {
     tls: Arc<ClientConfig>,
@@ -187,9 +155,7 @@ pub struct Upstream {
 }
 
 impl Upstream {
-    /// The host's native roots (so a corporate TLS-inspection CA the host
-    /// trusts is trusted) and proxy env.
-    #[cfg_attr(test, allow(dead_code))] // Tests inject their roots.
+    #[cfg_attr(test, allow(dead_code, reason = "tests inject their roots"))]
     pub fn from_host() -> Result<Upstream> {
         let found = rustls_native_certs::load_native_certs();
         let mut roots = RootCertStore::empty();
@@ -218,8 +184,6 @@ impl Upstream {
         })
     }
 
-    /// Sends the whole request, then reads the response head. A body read
-    /// error aborts the request (the connection drops before its end).
     pub fn send(&self, req: Request<'_>) -> io::Result<Response> {
         let target = Target::parse(req.url)?;
         let head = request_head(req.method, &target, req.headers, &req.body)?;
@@ -267,8 +231,6 @@ impl Upstream {
     }
 }
 
-/// Each chunk is one write (and so one TLS record), flushed, so a body
-/// streamed in pieces reaches the upstream in those pieces.
 fn send_chunked(body: &mut dyn Read, out: &mut impl Write) -> io::Result<()> {
     let mut buf = vec![0u8; 16 * 1024];
     let mut frame = Vec::with_capacity(buf.len() + 16);
@@ -300,7 +262,6 @@ fn request_head(method: &str, target: &Target, headers: &[Header], body: &Body<'
         if RESERVED.iter().any(|r| h.name.eq_ignore_ascii_case(r)) {
             return Err(UpstreamError::Invalid(format!("reserved field {:?}", h.name)));
         }
-        // VCHAR, SP, HTAB and obs-text: never CR, LF or NUL.
         if h.value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
             return Err(UpstreamError::Invalid(format!("value of field {:?}", h.name)));
         }
@@ -326,7 +287,6 @@ fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-/// The first of `addrs` that connects, in order.
 fn dial(addrs: &[SocketAddr], timeouts: &Timeouts) -> io::Result<TcpStream> {
     first_ok(addrs, |a| {
         let tcp = TcpStream::connect_timeout(a, timeouts.connect)?;
@@ -336,7 +296,6 @@ fn dial(addrs: &[SocketAddr], timeouts: &Timeouts) -> io::Result<TcpStream> {
     })
 }
 
-/// The first success, else the last error.
 fn first_ok<T>(addrs: &[SocketAddr], mut f: impl FnMut(&SocketAddr) -> io::Result<T>) -> io::Result<T> {
     let mut last = io::Error::from(UpstreamError::Unresolved);
     for a in addrs {

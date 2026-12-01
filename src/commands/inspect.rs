@@ -1,3 +1,10 @@
+//! `devsandbox inspect`: the runtime's `inspect` JSON, with an instance's
+//! browser, profile, helper and cgroup lines on stderr first (the cgroup
+//! check is live, so a stopped container gives none). [`render`] is shared
+//! with the re-run on a machine (`machines::cli::calls`), [`pretty_inspect`]
+//! with the TUI's inspect pane; `--json` is the backend's own document, no
+//! envelope: its schema isn't ours.
+
 use anyhow::Result;
 
 use super::resolve_container;
@@ -5,13 +12,6 @@ use crate::render::{classify_json_line, dim, green, JsonLine};
 use crate::runtime::backend;
 use crate::state::{Instance, State};
 
-/// Pretty-print the runtime's `inspect` JSON for an instance or service
-/// container, with the same light key highlighting as the TUI inspect pane
-/// (color only on a TTY; see `render::paint`). For an instance, its browser
-/// sandbox line goes first, on stderr, from the record ([`browser_line`]),
-/// then its profile's when it has one ([`profile_line`]), then why it has no
-/// helper ([`helper_line`]) or, when it has one, the exec cgroup warning if its execs land outside its cgroup
-/// (`run::cgroup`, checked live: no answer from a stopped container).
 pub fn inspect(name: &str, json: bool) -> Result<()> {
     let state = State::load()?;
     let container = resolve_container(&state, name)?;
@@ -31,10 +31,6 @@ pub fn inspect(name: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// What `inspect` prints of raw inspect output (one `println` of it), shared
-/// with the re-run on a machine (`machines::cli::calls`). JSON
-/// mode is the runtime's own inspect document verbatim (no color, no
-/// envelope): the payload is the backend's schema, not ours.
 pub(crate) fn render(raw: &str, json: bool) -> String {
     if json {
         return pretty_inspect(raw);
@@ -42,8 +38,6 @@ pub(crate) fn render(raw: &str, json: bool) -> String {
     pretty_inspect(raw).lines().map(paint_json_line).collect::<Vec<_>>().join("\n")
 }
 
-/// `run`'s browser sandbox line for a recorded instance
-/// (`run::tool_env::summary`); an instance from before the check says so.
 fn browser_line(info: &Instance) -> String {
     if info.browser_sandbox.is_none() && info.tool_env.is_empty() {
         return "browser sandbox: not recorded (created before the userns check; `devsandbox rebuild` checks it)".into();
@@ -52,8 +46,6 @@ fn browser_line(info: &Instance) -> String {
     tool_env::summary(tool_env::root_plan(info.remote_user.as_deref()), info.browser_sandbox.as_ref())
 }
 
-/// `profile: <p>`, with ` (no longer allowed by the config)` when `allowed`
-/// (its sandbox's allowed profiles now, `None` when unknown) lacks it.
 fn profile_line(info: &Instance, allowed: Option<&[String]>) -> String {
     let profile = info.profile.as_deref().unwrap_or("-");
     match crate::snapshot::profile_disallowed(info.profile.as_deref(), allowed) {
@@ -62,8 +54,6 @@ fn profile_line(info: &Instance, allowed: Option<&[String]>) -> String {
     }
 }
 
-/// `helper: unavailable: <why>` for an instance recorded without the helper
-/// (no notifications, opener or agent relay), `None` with one.
 fn helper_line(info: &Instance) -> Option<String> {
     if info.devsbd_arch.is_some() {
         return None;
@@ -72,9 +62,6 @@ fn helper_line(info: &Instance) -> Option<String> {
     Some(format!("helper: unavailable: {why} (`devsandbox stop` + `start` retries the install)"))
 }
 
-/// Pretty-print raw `inspect` output. On JSON parse failure the raw output is
-/// kept with the parse error as the first line. Shared with the TUI's inspect
-/// pane so both render identically.
 pub fn pretty_inspect(raw: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(v) => match serde_json::to_string_pretty(&v) {
@@ -85,8 +72,6 @@ pub fn pretty_inspect(raw: &str) -> String {
     }
 }
 
-/// ANSI rendering of one pretty-printed JSON line: structural lines dim,
-/// `"key":` prefixes green, everything else verbatim.
 fn paint_json_line(line: &str) -> String {
     match classify_json_line(line) {
         JsonLine::Structural => dim(line),
@@ -108,6 +93,12 @@ mod tests {
             pretty_inspect(r#"[{"Id":"abc"}]"#),
             "[\n  {\n    \"Id\": \"abc\"\n  }\n]"
         );
+    }
+
+    #[test]
+    fn json_mode_is_the_backends_document_unpainted() {
+        let raw = r#"[{"Id":"abc"}]"#;
+        assert_eq!(render(raw, true), pretty_inspect(raw));
     }
 
     #[test]

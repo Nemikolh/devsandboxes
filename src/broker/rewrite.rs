@@ -13,11 +13,8 @@
 
 use serde_json::Value;
 
-/// A JSON body past this passes through unrewritten (and is logged so).
 pub const MAX_REWRITE: usize = 16 * 1024 * 1024;
 
-/// `listeners`: (upstream host, container port) of every listener the
-/// instance has. `None` when `url` isn't one to rewrite.
 pub fn loopback_url(url: &str, listeners: &[(String, u16)]) -> Option<String> {
     let rest = url.get(..8).filter(|s| s.eq_ignore_ascii_case("https://")).map(|_| &url[8..])?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -36,15 +33,10 @@ pub fn loopback_url(url: &str, listeners: &[(String, u16)]) -> Option<String> {
     Some(format!("http://127.0.0.1:{port}{tail}"))
 }
 
-/// A `Location` value rewritten, if it's an absolute URL to a bound
-/// upstream.
 pub fn location(value: &[u8], listeners: &[(String, u16)]) -> Option<Vec<u8>> {
     loopback_url(std::str::from_utf8(value).ok()?, listeners).map(String::into_bytes)
 }
 
-/// `body` with each of `fields` (`url`, `regions[].url`, `a.b`) holding a
-/// URL to a bound upstream replaced by its loopback one. `None` when the
-/// body isn't JSON or nothing changed: the caller sends it as it came.
 pub fn json_fields(body: &[u8], fields: &[String], listeners: &[(String, u16)]) -> Option<Vec<u8>> {
     let mut doc: Value = serde_json::from_slice(body).ok()?;
     let mut changed = false;
@@ -55,11 +47,6 @@ pub fn json_fields(body: &[u8], fields: &[String], listeners: &[(String, u16)]) 
     changed.then(|| serde_json::to_vec(&doc).expect("a parsed JSON value serializes"))
 }
 
-/// `body`, a JSON array, keeping only the elements one of whose top-level
-/// `fields` holds an `allowed` slug (any case) or the id of one: `id_of`
-/// resolves the slugs once, and only for an element whose fields hold all
-/// digits and no slug. `None` when the body isn't a JSON array: the
-/// caller refuses it rather than pass a list it couldn't cut.
 pub fn org_list(body: &[u8], fields: &[String], allowed: &[String], id_of: &dyn Fn(&str) -> Option<String>) -> Option<Vec<u8>> {
     let Value::Array(items) = serde_json::from_slice(body).ok()? else { return None };
     let mut ids: Option<Vec<String>> = None;

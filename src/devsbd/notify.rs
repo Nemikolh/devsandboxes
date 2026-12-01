@@ -36,7 +36,9 @@
 //! Unknown keys, repeats, a missing required key, a directive on the wrong
 //! kind, or a bad escape are parse errors (the daemon moves such a file aside
 //! so it can't block the queue). The host answers each stream with
-//! [`REPLY_OK`] once it has the record.
+//! [`REPLY_OK`] once it has the record. The tests compile into both crates,
+//! so the helper's encoder and the host's decoder are checked against the
+//! same bytes.
 
 use super::escape::{escape, unescape};
 
@@ -128,7 +130,7 @@ impl Message {
     }
 
     /// The thread (or dedupe) key, when the message carries one.
-    #[allow(dead_code)] // host-only: the helper coalesces on `supersedes`
+    #[allow(dead_code, reason = "host-only: the helper coalesces on `supersedes`")]
     pub fn key(&self) -> Option<&str> {
         match self {
             Message::Notify(r) => r.key.as_deref(),
@@ -140,20 +142,6 @@ impl Message {
         }
     }
 
-    /// Whether queuing `self` makes the still-queued `older` pointless, so
-    /// the outbox can drop it (docs/architecture/helper/in-container.md, *Outbox: `devsbd notify`,
-    /// `devsbd thread put|send|withdraw|rm`*):
-    ///
-    /// - a put replaces a queued put for its thread (the newest header wins);
-    /// - an rm replaces a queued put or rm for its thread, and every queued
-    ///   send/withdraw in it (they'd only hit a removed thread);
-    /// - a send or withdraw replaces a queued send or withdraw of the same
-    ///   `(thread, id)` (the newest body, or the withdrawal, wins).
-    ///
-    /// A put never replaces a queued rm: rm then put is a fresh thread with an
-    /// empty feed, not the old one re-headed. Plain notify records are a log
-    /// and are never dropped, even with the same key. Opens are never
-    /// coalesced either: two opens are two tabs.
     pub fn supersedes(&self, older: &Message) -> bool {
         use Message::*;
         match (self, older) {
@@ -216,8 +204,6 @@ pub fn encode(m: &Message) -> String {
         out.push('\n');
     };
     match m {
-        // Unchanged from before `kind` existed, so a host that predates threads
-        // still reads what this helper queues.
         Message::Notify(r) => {
             line("level", r.level.as_str());
             line("at", &r.at.to_string());
@@ -331,8 +317,6 @@ pub fn decode(text: &str) -> Result<Message, String> {
             link,
         }));
     };
-    // The notify-only directives would be silently dropped otherwise, hiding a
-    // sender that mixed the two forms.
     for (name, present) in [("level", level.is_some()), ("link", link.is_some()), ("msg", msg.is_some())] {
         if present {
             return Err(format!("`{name}` is not allowed on a `{}` record", kind.as_str()));
@@ -371,15 +355,12 @@ pub fn decode(text: &str) -> Result<Message, String> {
 mod tests {
     use super::*;
 
-    /// Checked from both crates (this module is compiled into each), so the
-    /// helper's encoder and the host's decoder agree on the exact bytes.
     const FIXTURE: &str = "level warn\n\
 at 1790000000\n\
 key pr-123\n\
 link https://example.com/pr/123\n\
 msg PR 123\\nneeds you\n";
 
-    /// The thread verbs, checked from both crates for the same reason.
     const PUT_FIXTURE: &str = "kind thread-put\n\
 at 1790000000\n\
 key pr-123\n\
@@ -401,7 +382,6 @@ body {\"key\":\"pr-123\",\"title\":\"a\\nb\"}\n";
         Message::ThreadPut {
             at: 1_790_000_000,
             key: "pr-123".into(),
-            // A newline inside the JSON body: escaped on the wire, not a line break.
             body: "{\"key\":\"pr-123\",\"title\":\"a\nb\"}".into(),
         }
     }
@@ -419,15 +399,17 @@ body {\"key\":\"pr-123\",\"title\":\"a\\nb\"}\n";
         let rm = Message::ThreadRm { at: 1_790_000_000, key: "pr-123".into() };
         assert_eq!(encode(&rm), RM_FIXTURE);
         assert_eq!(decode(RM_FIXTURE), Ok(rm.clone()));
-        // Accessors the outbox and the host route on.
         assert_eq!((put_fixture().at(), put_fixture().key()), (1_790_000_000, Some("pr-123")));
         assert!(put_fixture().supersedes(&put_fixture()));
         assert!(rm.supersedes(&put_fixture()));
         assert!(rm.supersedes(&rm));
         assert!(!Message::ThreadRm { at: 1, key: "pr-124".into() }.supersedes(&put_fixture()));
-        // rm then put is a fresh thread: the put keeps the rm.
+    }
+
+    #[test]
+    fn a_put_never_replaces_a_queued_rm_and_notify_records_are_never_coalesced() {
+        let rm = Message::ThreadRm { at: 1_790_000_000, key: "pr-123".into() };
         assert!(!put_fixture().supersedes(&rm));
-        // A notify record with the same key is a log entry, never coalesced.
         assert!(!put_fixture().supersedes(&fixture()));
         assert!(!rm.supersedes(&fixture()));
         assert!(!fixture().supersedes(&fixture()));
@@ -464,8 +446,6 @@ body {\"thread\":\"pr-123\",\"id\":\"run-1\",\"blocks\":[]}\n";
         assert_eq!(withdraw("pr-9", "a").key(), Some("pr-9"));
     }
 
-    /// Checked from both crates, like the others: the shim queues it, the
-    /// host's sink decodes it.
     const OPEN_FIXTURE: &str = "kind open\nat 1790000000\nurl https://example.com/a?b=c d\\n\n";
 
     fn open(url: &str) -> Message {
@@ -478,7 +458,11 @@ body {\"thread\":\"pr-123\",\"id\":\"run-1\",\"blocks\":[]}\n";
         assert_eq!(encode(&o), OPEN_FIXTURE);
         assert_eq!(decode(OPEN_FIXTURE), Ok(o.clone()));
         assert_eq!((o.at(), o.key()), (1_790_000_000, None));
-        // Two opens are two tabs, even of the same URL; nothing else drops one.
+    }
+
+    #[test]
+    fn two_opens_are_two_tabs_and_nothing_else_drops_one() {
+        let o = open("https://example.com/a");
         assert!(!o.supersedes(&o));
         assert!(!Message::ThreadRm { at: 1, key: "t".into() }.supersedes(&o));
         assert!(!o.supersedes(&fixture()));
@@ -501,17 +485,13 @@ body {\"thread\":\"pr-123\",\"id\":\"run-1\",\"blocks\":[]}\n";
     #[test]
     fn messages_coalesce_per_thread_and_id() {
         let (s, w) = (send("t", "a"), withdraw("t", "a"));
-        // Same (thread, id): the newer send or withdraw wins, either way round.
         assert!(s.supersedes(&send("t", "a")));
         assert!(w.supersedes(&s));
         assert!(s.supersedes(&w));
         assert!(w.supersedes(&w));
-        // Another id or another thread: both kept, in order.
         assert!(!s.supersedes(&send("t", "b")));
         assert!(!s.supersedes(&send("u", "a")));
         assert!(!w.supersedes(&send("t", "b")));
-        // Headers and messages don't replace each other, except an rm,
-        // which takes the thread's messages with it.
         let put = Message::ThreadPut { at: 1, key: "t".into(), body: "{}".into() };
         let rm = Message::ThreadRm { at: 1, key: "t".into() };
         assert!(!put.supersedes(&s));
@@ -562,7 +542,6 @@ body {\"thread\":\"pr-123\",\"id\":\"run-1\",\"blocks\":[]}\n";
             Message::Notify(Record { level: Level::Info, key: None, link: None, msg: String::new(), at: 5 });
         assert_eq!(encode(&r), "level info\nat 5\nmsg \n");
         assert_eq!(decode("level info\nat 5\nmsg \n"), Ok(r.clone()));
-        // A bare `msg` (no space) is an empty value too; order doesn't matter.
         assert_eq!(decode("msg\nat 5\nlevel info\n"), Ok(r));
     }
 
@@ -589,7 +568,6 @@ body {\"thread\":\"pr-123\",\"id\":\"run-1\",\"blocks\":[]}\n";
         assert!(decode(&format!("{ok}level warn\n")).unwrap_err().contains("repeated `level`"));
         assert!(decode(&format!("{ok}bogus x\n")).unwrap_err().contains("unknown key `bogus`"));
         assert!(decode("level info\nat 1\nmsg a\\tb\n").unwrap_err().contains("bad escape"));
-        // Binary junk (e.g. a truncated or foreign file) is rejected, not guessed at.
         assert!(decode("\u{1}\u{2}garbage").is_err());
     }
 
@@ -601,7 +579,6 @@ body {\"thread\":\"pr-123\",\"id\":\"run-1\",\"blocks\":[]}\n";
         assert!(decode("kind thread-put\nat 1\nbody {}\n").unwrap_err().contains("missing `key`"));
         assert!(decode("kind thread-rm\nkey k\n").unwrap_err().contains("missing `at`"));
         assert!(decode("kind thread-rm\nat 1\n").unwrap_err().contains("missing `key`"));
-        // Directives from the other form are a mistake, not something to drop.
         assert!(decode("kind thread-rm\nat 1\nkey k\nbody {}\n").unwrap_err().contains("`body` is not allowed"));
         for bad in ["level info", "link https://x", "msg hi"] {
             let err = decode(&format!("kind thread-put\nat 1\nkey k\nbody {{}}\n{bad}\n")).unwrap_err();

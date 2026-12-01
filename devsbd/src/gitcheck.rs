@@ -13,18 +13,22 @@
 //!
 //! `--no-signing-key`: the sandbox's `ssh-keys` names no key that signs git,
 //! so ssh commit signing is checked too.
+//!
+//! The effective proxy and CA come from `--get-urlmatch` with the real URL (a
+//! user's `http.https://<host>/<owner>/.proxy` only shows there), and their
+//! origins from `--show-origin`, as `--show-scope` prints `unknown` for
+//! `--get-urlmatch` on git 2.39. `GIT_SSL_*` env is read ahead of every config
+//! scope. Each warning is reported once, in the order found.
 
 use std::process::{Command, Stdio};
 
 const USAGE: &str =
     "usage: devsbd git-check --proxy <url> --ca <path> --host <host>... [--no-signing-key] [--] <dir>...";
 
-/// What git's settings should resolve to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Want {
     pub proxy: String,
     pub ca: String,
-    /// Lowercase.
     pub hosts: Vec<String>,
     pub no_signing_key: bool,
     pub dirs: Vec<String>,
@@ -69,7 +73,6 @@ pub fn parse_args(args: &[String]) -> Result<Want, String> {
     Ok(want)
 }
 
-/// git's stdout for `args` in `dir`, `None` when it fails or isn't there.
 fn run_git(dir: &str, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
@@ -83,11 +86,8 @@ fn run_git(dir: &str, args: &[&str]) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
-/// Env variables git reads ahead of every config scope.
 const SSL_ENV: [&str; 3] = ["GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "GIT_SSL_NO_VERIFY"];
 
-/// The warnings for `want`, `env` the process env, `git` running git in a
-/// directory ([`run_git`]). Each warning once, in the order found.
 pub fn check(
     want: &Want,
     env: &dyn Fn(&str) -> Option<String>,
@@ -177,13 +177,10 @@ fn check_dir(want: &Want, dir: &str, git: &mut dyn FnMut(&str, &[&str]) -> Optio
 
 #[derive(Debug, PartialEq, Eq)]
 enum Place {
-    /// `https://<host>/…` (port 443 or none).
     Https(String),
-    /// Any other way to the host: ssh, `git://`, `http://`, another port.
     Elsewhere(String),
 }
 
-/// Where remote URL `url` goes, when it names one of `hosts`.
 fn on_git_host(url: &str, hosts: &[String]) -> Option<Place> {
     let (scheme, authority) = match url.split_once("://") {
         Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest.split('/').next().unwrap_or(rest)),
@@ -211,8 +208,6 @@ fn on_git_host(url: &str, hosts: &[String]) -> Option<Place> {
     }
 }
 
-/// The effective proxy and CA bundle for `url` (`--get-urlmatch` with the
-/// real URL: a user's `http.https://<host>/<owner>/.proxy` only shows there).
 fn check_url(
     want: &Want,
     dir: &str,
@@ -225,8 +220,6 @@ fn check_url(
         matched.lines().filter_map(|l| l.split_once(' ')).filter(|(k, _)| *k == var).map(|(_, v)| v.to_string()).next_back()
     };
     let mut out = Vec::new();
-    // `--show-scope` prints `unknown` for `--get-urlmatch` on git 2.39, so
-    // the origins come from `--show-origin`.
     let mut origins: Option<String> = None;
     for (var, wanted, what) in [
         ("proxy", &want.proxy, "sends git past the credential broker"),
@@ -255,8 +248,6 @@ fn check_url(
     out
 }
 
-/// Of `--show-origin --get-regexp` output, the last non-command-line
-/// setting of `var` with `value`: `(file, key)`.
 fn origin_of(origins: &str, var: &str, value: &str) -> Option<(String, String)> {
     origins
         .lines()
@@ -288,7 +279,6 @@ mod tests {
         s.iter().map(|a| a.to_string()).collect()
     }
 
-    /// A fake git: `answers` keyed on `dir` + args joined by spaces.
     fn fake(answers: &[(&str, &str)]) -> impl FnMut(&str, &[&str]) -> Option<String> {
         let map: BTreeMap<String, String> = answers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         move |dir, args| map.get(&format!("{dir} {}", args.join(" "))).cloned()
@@ -325,6 +315,14 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_is_not_a_repo_is_nothing_to_check() {
+        let mut git = fake(&[("/ --version", "git version 2.39.5\n")]);
+        let mut w = want();
+        w.dirs = vec!["/plain".into()];
+        assert!(check(&w, &|_| None, &mut git).is_empty());
+    }
+
+    #[test]
     fn a_clean_repo_warns_of_nothing_and_no_git_checks_nothing() {
         let mut git = fake(&[
             ("/ --version", "git version 2.39.5\n"),
@@ -337,10 +335,6 @@ mod tests {
             ("/w config --get-urlmatch http https://github.com/o/r", OURS),
         ]);
         assert!(check(&want(), &|_| None, &mut git).is_empty());
-        // A folder that isn't a repo.
-        let mut w = want();
-        w.dirs = vec!["/plain".into()];
-        assert!(check(&w, &|_| None, &mut git).is_empty());
         let env = |k: &str| (k == "GIT_SSL_NO_VERIFY").then(|| "1".to_string());
         assert!(check(&want(), &env, &mut fake(&[])).is_empty(), "no git");
     }

@@ -21,8 +21,6 @@ use crate::tui::remote::{Route, instance_key, qualify, sandbox_key, service_key}
 use super::identity::IdentityOn;
 use super::{App, Tab};
 
-/// Keybinding reference shown by the `?` overlay, grouped by context;
-/// `{copy}` is the copy-key lines, [`help_body`] picks them.
 const HELP_BODY: &str = "\
 Global
   q, ctrl-c   quit
@@ -160,9 +158,6 @@ Command prompt (:)
   ctrl-u      clear line       ctrl-w  delete word
   esc         cancel";
 
-/// [`HELP_BODY`] with copy keys that reach us. Where the outer terminal
-/// keeps ctrl+shift+c (`App::copy_key_intercepted`) ctrl+c is the dashboard's
-/// copy key, except in a focused shell, which gets it as usual.
 fn help_body(copy_key_intercepted: bool) -> String {
     let copy = if copy_key_intercepted {
         "  ctrl-c / cmd-c        copy the selection to the clipboard (OSC 52)\n              \
@@ -174,13 +169,8 @@ fn help_body(copy_key_intercepted: bool) -> String {
     HELP_BODY.replacen("{copy}", copy, 1)
 }
 
-/// A scrollable full-screen text overlay (help, logs). Body is captured once at
-/// open time; scrolling is the only interaction. Shared scroll math lives in
-/// [`scroll_key`]/[`line_count`] so the config modal and this stay in sync.
 pub struct TextModal {
-    /// Rendered in the modal border title.
     pub title: String,
-    /// Full body text; rendered as-is (no per-line highlighting).
     pub body: String,
     pub scroll: u16,
 }
@@ -190,111 +180,63 @@ impl TextModal {
         Self { title, body, scroll: 0 }
     }
 
-    /// Apply a scroll key. Returns `false` for keys that don't scroll (so the
-    /// caller can treat esc/q/? as close).
     fn on_scroll_key(&mut self, key: KeyEvent) -> bool {
         scroll_key(&mut self.scroll, line_count(&self.body), key)
     }
 
-    /// Scroll by `delta` lines, clamped like the scroll keys; the new scroll.
     pub(super) fn scroll_by(&mut self, delta: i16) -> u16 {
         self.scroll = apply_delta(self.scroll, delta, line_count(&self.body).saturating_sub(1));
         self.scroll
     }
 }
 
-/// The `?` Settings & help modal: the settings rows (from
-/// [`SETTINGS`](crate::tui::settings::SETTINGS)) with a cursor on top, the
-/// key reference below in a [`TextModal`] that scrolls and selects as
-/// before. The settings own `tab`/`S-tab` and `space`/`enter`, keys the
-/// text never used, so the help keeps its `↑↓`/`j`/`k` scrolling.
 pub struct HelpModal {
     pub text: TextModal,
-    /// Index into `SETTINGS` of the row `space`/`enter` toggles.
     pub cursor: usize,
 }
 
-/// Lines of a build log the modal shows: the end is what matters (where it
-/// failed, what it's doing), `logs --build` has the rest.
 pub const BUILD_LOG_LINES: usize = 500;
 
-/// How long after an answer an open build log is re-read while its
-/// instance is in flight: often enough to read as live (the snapshots it
-/// otherwise follows come 2 s or more apart).
 pub const BUILD_LOG_REREAD: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Lines of container output the logs modal (`l`) shows.
 pub const LOG_LINES: usize = 50;
 
-/// What a modal's body waits on: a read the event loop asks the daemon for
-/// ([`App::take_pending_fetch`]), answered through the matching setter
-/// ([`App::set_logs`], [`App::set_config`], [`App::set_inspect`]). The
-/// answer names its target, so one for a modal since closed or retargeted
-/// is dropped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fetch {
-    /// `containers.logs`: the last [`LOG_LINES`] lines.
     Logs { container: String },
-    /// `sandboxes.get` / `services.get` in the dashboard's config root.
     Config { kind: ConfigKind, name: String },
-    /// `containers.inspect` for the config view's inspect pane.
     Inspect { container: String },
-    /// `sessions.list` for instance `instance` (a key): what `a` attaches
-    /// to, answered through [`App::sessions_listed`].
     Sessions { instance: String },
 }
 
-/// What a [`ConfigView`] shows: a sandbox or a service (their names may
-/// collide).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigKind {
     Sandbox,
     Service,
 }
 
-/// A modal body whose answer hasn't come yet.
 const LOADING: &str = "(loading…)";
 
-/// An instance's build log (`b`), re-read on each snapshot while the
-/// instance is in flight. The event loop does the reading
-/// ([`App::take_build_log_read`] / [`App::set_build_log`]), so this stays
-/// I/O-free. Sticks to the bottom, following the build, until the user
-/// scrolls up; scrolling back to the bottom sticks again.
 pub struct BuildLogModal {
-    /// The instance's row name (for the title and the hint).
     pub instance: String,
-    /// Its id: the row it follows and the log's directory.
     pub instance_id: String,
-    /// `text.body` is the plain text (selection, scroll bounds, [`slid_by`]).
     pub text: TextModal,
-    /// A read log's lines styled from its SGR escapes, one per `text.body`
-    /// line; empty for a placeholder or an error (drawn plain).
     pub styled: Vec<Line<'static>>,
-    /// Following the end: the shown top is [`bottom_top`], not `text.scroll`.
     pub stick: bool,
-    /// The body is a read log tail (not a placeholder or an error), and
-    /// whether it was cut (its first line is the "earlier lines" note).
     cut: Option<bool>,
-    /// In flight at the last snapshot: the next one re-reads (once more
-    /// after it ends, for the last lines).
     live: bool,
-    /// Body rows the last draw had, written by `ui` (only it knows them).
     pub height: Cell<u16>,
 }
 
-/// The top line that puts the last of `lines` at the bottom of `height`
-/// rows.
 pub(super) fn bottom_top(lines: u16, height: u16) -> u16 {
     lines.saturating_sub(height)
 }
 
 impl BuildLogModal {
-    /// The first line shown.
     pub fn top(&self) -> u16 {
         if self.stick { bottom_top(line_count(&self.text.body), self.height.get()) } else { self.text.scroll }
     }
 
-    /// Move from where it is shown, then stick when that's the bottom.
     fn scroll_with(&mut self, f: impl FnOnce(&mut TextModal)) -> u16 {
         self.text.scroll = self.top();
         f(&mut self.text);
@@ -308,7 +250,6 @@ impl BuildLogModal {
         });
     }
 
-    /// [`TextModal::scroll_by`], from where it is shown.
     pub(super) fn scroll_by(&mut self, delta: i16) -> u16 {
         self.scroll_with(|t| {
             t.scroll_by(delta);
@@ -316,7 +257,6 @@ impl BuildLogModal {
     }
 }
 
-/// The build-log modal's title: whose, and how it's going.
 fn build_log_title(instance: &str, phase: Option<&PhaseRow>) -> String {
     match phase {
         Some(PhaseRow::InFlight { step }) => format!(" build log — {instance} ({}) ", crate::commands::doing(step)),
@@ -325,19 +265,8 @@ fn build_log_title(instance: &str, phase: Option<&PhaseRow>) -> String {
     }
 }
 
-/// A question over the dashboard (`d` on an in-flight row, rm's branch
-/// question, the identity modals): `y` or `enter` goes ahead, `n`/`esc`/`q`
-/// doesn't. For rm, `n` is an answer too (keep the branch) and only
-/// `esc`/`q` abort. The identity ones (`identity.rs`) list `body` under the
-/// question and take `u`/`c`/`s` (the offer: `u`/`c`/`l`), `esc`/`q` being
-/// a skip. The profile picker (`P` with more than two allowed) lists the
-/// profiles as `body`, the cursor's marked: `↑↓`/`j`/`k` move, `enter`
-/// switches to it, `esc`/`q` cancel. The session picker (`a` with several
-/// sessions to choose from) is the same, `enter` attaching. A permission
-/// request (`access.rs`) takes `o`/`i`/`a`/`d`, `esc`/`q` putting it off.
 pub struct ConfirmModal {
     pub question: String,
-    /// Lines listed under the question (the identity findings).
     pub body: Vec<String>,
     action: Confirmed,
 }
@@ -347,7 +276,6 @@ impl ConfirmModal {
         ConfirmModal { question, body, action }
     }
 
-    /// The help bar's keys for this question.
     pub fn keys_hint(&self) -> &'static str {
         match self.action {
             Confirmed::CancelBuild(_) | Confirmed::CodeLeak { .. } => "y/enter yes · n/esc no",
@@ -361,7 +289,6 @@ impl ConfirmModal {
         }
     }
 
-    /// The choices line the modal shows under the question.
     pub fn choices(&self) -> &'static str {
         match self.action {
             Confirmed::CancelBuild(_) | Confirmed::RmBranch { .. } | Confirmed::CodeLeak { .. } => "[y] yes  [n] no",
@@ -378,7 +305,6 @@ impl ConfirmModal {
         matches!(self.action, Confirmed::Identity { .. } | Confirmed::IdentityOffer(_))
     }
 
-    /// The permission request this modal answers, if it's one.
     pub fn access_id(&self) -> Option<&str> {
         match &self.action {
             Confirmed::Access { id, .. } => Some(id),
@@ -387,35 +313,18 @@ impl ConfirmModal {
     }
 }
 
-/// What a [`ConfirmModal`]'s answer does.
 #[derive(Clone)]
 pub(super) enum Confirmed {
-    /// Cancel the instance's `run`/`rebuild`/`start` (`App::pending_cancel`).
     CancelBuild(String),
-    /// Resend rm with the answer as `deleteBranch` (the CLI's
-    /// `verbs_client::with_confirm`), same `force`, no `ask`.
     RmBranch { instance: String, force: bool },
-    /// The verb `action`, held for its sandbox's un-acked identity notes
-    /// `ids` (config at `route`).
     Identity { route: Route, ids: Vec<String>, action: PromptAction },
     IdentityOffer(Vec<Group>),
-    /// The profile picker for `instance` (a key): its sandbox's allowed
-    /// `profiles`, its `current` one, the `cursor` over them.
     Profile { instance: String, profiles: Vec<String>, current: Option<String>, cursor: usize },
-    /// The session picker for `instance` (a key, `a` with several
-    /// running): its `sessions` as `(id, line)`, detached first, the
-    /// `cursor` over them.
     Attach { instance: String, sessions: Vec<(String, String)>, cursor: usize },
-    /// Permission request `id`; a `presence` one is never answered always.
     Access { id: String, presence: bool },
-    /// The VS Code launch refused for `instance`'s credential claims: a
-    /// yes resends it allowed, with its `goto` and `note`
-    /// ([`App::code_note`]).
     CodeLeak { instance: String, goto: Option<Goto>, note: Option<String> },
 }
 
-/// The session picker's body: one `session ls` line per session (it says
-/// attached or detached), the cursor's marked `›`.
 pub(super) fn session_lines(sessions: &[(String, String)], cursor: usize) -> Vec<String> {
     sessions
         .iter()
@@ -424,8 +333,6 @@ pub(super) fn session_lines(sessions: &[(String, String)], cursor: usize) -> Vec
         .collect()
 }
 
-/// The profile picker's body: one line per allowed profile, the cursor's
-/// marked `›`, the instance's current one `(current)`.
 pub(super) fn profile_lines(profiles: &[String], current: Option<&str>, cursor: usize) -> Vec<String> {
     profiles
         .iter()
@@ -438,13 +345,6 @@ pub(super) fn profile_lines(profiles: &[String], current: Option<&str>, cursor: 
         .collect()
 }
 
-/// How many lines dropped off the top of a log's window between two reads,
-/// `old` then `new`: the smallest `k` where `old[k..]`, less its last line
-/// (it may have been partial then), starts `new`. A replayed pty log isn't
-/// append-only: its last screenful can be redrawn between reads, so when
-/// no `k` fits whole, the `k` whose `old[k..]` shares the longest prefix
-/// with `new` (the smallest on a tie). At least one line must overlap;
-/// `None` when none does (rewritten, or more than a window appended).
 fn slid_by(old: &[&str], new: &[&str]) -> Option<usize> {
     let whole = old.len().checked_sub(1)?;
     if let Some(k) = (0..whole).find(|&k| new.starts_with(&old[k..whole])) {
@@ -455,14 +355,10 @@ fn slid_by(old: &[&str], new: &[&str]) -> Option<usize> {
     (n > 0).then_some(k)
 }
 
-/// Line count of `body`, clamped to `u16`, for scroll bounds.
 fn line_count(body: &str) -> u16 {
     body.lines().count().min(u16::MAX as usize) as u16
 }
 
-/// Apply a scroll key to `scroll`, clamped to `[0, lines-1]`. Returns `true`
-/// when the key was a scroll key (consumed), `false` otherwise. Shared by the
-/// config modal, [`TextModal`] and the Inbox thread pane.
 pub(super) fn scroll_key(scroll: &mut u16, lines: u16, key: KeyEvent) -> bool {
     let max = lines.saturating_sub(1);
     match key.code {
@@ -477,57 +373,38 @@ pub(super) fn scroll_key(scroll: &mut u16, lines: u16, key: KeyEvent) -> bool {
     true
 }
 
-/// Which side of a [`ConfigView`]'s config pane is currently shown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Side {
     Original,
     Resolved,
 }
 
-/// Which pane of the split config modal has focus (receives scroll keys).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane {
     Config,
     Inspect,
 }
 
-/// Lower/upper bounds for the split percentage, inclusive.
 const SPLIT_MIN: u16 = 20;
 
 const SPLIT_MAX: u16 = 80;
 
-/// Full-screen config explorer state. Opens with "(loading…)" bodies the
-/// daemon's answers fill (`sandboxes.get`/`services.get`, `containers.inspect`);
-/// on error the bodies carry the error text so the modal still renders.
 pub struct ConfigView {
-    /// Sandbox (or service) name, shown in the title.
     pub title: String,
-    /// Whether `title` names a sandbox or a service: with it, the key of the
-    /// config answer this view takes.
     pub kind: ConfigKind,
-    /// Raw table TOML as written (plus `extends` for sandboxes).
     pub original: String,
-    /// Merged table TOML. Equal to `original` for services.
     pub resolved: String,
     pub showing: Side,
     pub scroll: u16,
-    /// Short config hash of the resolved table, empty when unavailable.
     pub hash: String,
-    /// Pretty-printed `docker inspect` (or explanatory text) for the target
-    /// container, asked for at open time.
     pub inspect: String,
     pub inspect_scroll: u16,
-    /// Container the inspect pane is showing, for the pane title. Empty when
-    /// there is no target container (the body is then explanatory text).
     pub inspect_container: String,
-    /// Which pane has focus for scroll keys.
     pub focus: Pane,
-    /// Left (config) pane width as a percentage, clamped to [SPLIT_MIN, SPLIT_MAX].
     pub split_pct: u16,
 }
 
 impl ConfigView {
-    /// The body for the current side.
     pub fn body(&self) -> &str {
         match self.showing {
             Side::Original => &self.original,
@@ -535,12 +412,10 @@ impl ConfigView {
         }
     }
 
-    /// Line count of the current side, for scroll clamping.
     fn line_count(&self) -> u16 {
         line_count(self.body())
     }
 
-    /// Clamp `scroll` into `[0, line_count)` (0 when empty).
     fn clamp_scroll(&mut self) {
         let max = self.line_count().saturating_sub(1);
         if self.scroll > max {
@@ -548,7 +423,6 @@ impl ConfigView {
         }
     }
 
-    /// Route a scroll key to the focused pane, clamped to that pane's line count.
     fn scroll_focused(&mut self, key: KeyEvent) {
         match self.focus {
             Pane::Config => {
@@ -562,8 +436,6 @@ impl ConfigView {
         }
     }
 
-    /// Scroll `pane` by `delta` lines, clamped to its line count; its new
-    /// scroll.
     pub(super) fn scroll_pane(&mut self, pane: Pane, delta: i16) -> u16 {
         match pane {
             Pane::Config => {
@@ -578,7 +450,6 @@ impl ConfigView {
         }
     }
 
-    /// Move the divider by `delta` percent, clamped to [SPLIT_MIN, SPLIT_MAX].
     fn resize(&mut self, delta: i16) {
         self.split_pct = clamp_split(self.split_pct as i16 + delta);
     }
@@ -588,8 +459,6 @@ fn clamp_split(pct: i16) -> u16 {
     pct.clamp(SPLIT_MIN as i16, SPLIT_MAX as i16) as u16
 }
 
-/// Divider percentage for a mouse at column `col` over a modal `width` cells
-/// wide, clamped to [SPLIT_MIN, SPLIT_MAX]. Pure so the drag math is testable.
 pub fn divider_pct(col: u16, width: u16) -> u16 {
     if width == 0 {
         return SPLIT_MIN;
@@ -598,13 +467,10 @@ pub fn divider_pct(col: u16, width: u16) -> u16 {
     clamp_split(pct)
 }
 
-/// Whether `col` is on or within one cell of the divider column.
 pub(super) fn col_near(col: u16, divider: u16) -> bool {
     col.abs_diff(divider) <= 1
 }
 
-/// Whether `(col, row)` falls inside `rect` (border included). Pure so the
-/// terminal-panel hit-testing stays unit-testable.
 pub(super) fn point_in(rect: Rect, col: u16, row: u16) -> bool {
     col >= rect.x
         && col < rect.x + rect.width
@@ -617,32 +483,20 @@ fn apply_delta(scroll: u16, delta: i16, max: u16) -> u16 {
     next.clamp(0, max as i32) as u16
 }
 
-/// Overlay state. `None` is the normal dashboard; the rest are full-screen
-/// modals that swallow every key until dismissed.
 pub enum Modal {
     None,
     Config(ConfigView),
-    /// Settings & keybinding reference (`?`).
     Help(HelpModal),
-    /// Container log tail (`l` on the Instances tab); whose is
-    /// [`App::logs_container`].
     Logs(TextModal),
-    /// An instance's build log (`b` on the Instances tab).
     BuildLog(BuildLogModal),
     Confirm(ConfirmModal),
 }
 
 impl App {
-    /// Scroll the pane under `col` (left of `divider` = config, else inspect) by
-    /// `delta` lines, clamped to that pane's line count.
     pub(super) fn wheel_scroll(view: &mut ConfigView, col: u16, divider: u16, delta: i16) {
         view.scroll_pane(if col < divider { Pane::Config } else { Pane::Inspect }, delta);
     }
 
-    /// Key handling while any modal is open. `esc`/`q` (and `?` for the help
-    /// overlay) close; the config modal additionally toggles sides on `tab`;
-    /// scroll keys are shared across all three. Assumes `self.modal` is not
-    /// `None`.
     pub(super) fn on_key_modal(&mut self, key: KeyEvent) {
         match &mut self.modal {
             Modal::None => {}
@@ -816,13 +670,10 @@ impl App {
         }
     }
 
-    /// rm's branch `question` for `instance` (its `confirm` answer), shown
-    /// as rm words it.
     pub(super) fn confirm_rm_branch(&mut self, instance: String, force: bool, question: String) {
         self.modal = Modal::Confirm(ConfirmModal::new(question, Vec::new(), Confirmed::RmBranch { instance, force }));
     }
 
-    /// Ask before cancelling `instance`'s build (`d` on an in-flight row).
     pub(super) fn confirm_cancel_build(&mut self, instance: String) {
         self.modal = Modal::Confirm(ConfirmModal::new(
             format!("cancel {instance}'s build?"),
@@ -831,14 +682,10 @@ impl App {
         ));
     }
 
-    /// Take the instance whose build the event loop should cancel.
     pub fn take_pending_cancel(&mut self) -> Option<String> {
         self.pending_cancel.take()
     }
 
-    /// `b` (Instances tab): the selected instance's build log, read by the
-    /// event loop (see [`BuildLogModal`]). No-op off an instance row; an
-    /// unrecorded one (no id) has no log to read.
     pub(super) fn open_build_log(&mut self) {
         if self.tab != Tab::Instances {
             return;
@@ -850,7 +697,6 @@ impl App {
             return;
         };
         let name = instance_key(row);
-        // Ids are per host: keyed like names (`box/<id>` on a machine).
         let id = qualify(row.machine.as_deref(), &row.instance_id);
         let title = build_log_title(&name, row.phase.as_ref());
         let (body, read) = if row.instance_id.is_empty() {
@@ -871,11 +717,6 @@ impl App {
         });
     }
 
-    /// The event loop's clock, on every pass: an open build log whose
-    /// instance is in flight is re-read [`BUILD_LOG_REREAD`] after the last
-    /// read was answered (only that one log; snapshots are untouched), so a
-    /// slow daemon or link isn't asked back to back. The first tick after
-    /// an answer only starts the interval.
     pub fn tick_build_log(&mut self, now: std::time::Instant) {
         let Modal::BuildLog(view) = &self.modal else {
             self.build_log_due = None;
@@ -894,17 +735,10 @@ impl App {
         }
     }
 
-    /// An open build log is being written: the event loop wakes at its
-    /// short cadence, so [`Self::tick_build_log`] and the answers keep pace
-    /// with [`BUILD_LOG_REREAD`].
     pub fn following_build_log(&self) -> bool {
         matches!(&self.modal, Modal::BuildLog(view) if view.live)
     }
 
-    /// The build log the event loop should ask the daemon for now, by
-    /// instance id: just opened, a snapshot landed while it's being
-    /// written, or [`Self::tick_build_log`]'s timer. `None` while an earlier read is unanswered, so a snapshot
-    /// every 2 s can't pile reads up: the queued one goes after the answer.
     pub fn take_build_log_read(&mut self) -> Option<String> {
         if self.build_log_in_flight {
             return None;
@@ -914,13 +748,6 @@ impl App {
         read
     }
 
-    /// Install what the daemon answered for `instance_id` (`Err`: why it
-    /// couldn't), if its modal is still the open one. Keeps the user's
-    /// place unless following the bottom: once the log outgrew
-    /// [`BUILD_LOG_LINES`], each read's window slides, so the scroll moves
-    /// up by the lines that dropped off ([`slid_by`]) to keep the same
-    /// lines shown. Any answer frees the read slot (one is outstanding at a
-    /// time, whichever modal asked).
     pub fn set_build_log(&mut self, instance_id: &str, read: Result<Option<Tail>, String>) {
         self.build_log_in_flight = false;
         self.build_log_due = None;
@@ -950,9 +777,6 @@ impl App {
             ),
             Err(e) => (e, Vec::new(), None),
         };
-        // Lines only drop off the top of a cut window. Off the note line
-        // (scroll 0 on a cut body), the shown log line moves with them; one
-        // that dropped off leaves the note on top.
         if let (false, Some(old_cut), Some(true)) = (view.stick, view.cut, cut) {
             let skip = usize::from(old_cut);
             let old: Vec<&str> = view.text.body.lines().skip(skip).collect();
@@ -971,9 +795,6 @@ impl App {
         view.text.scroll = view.text.scroll.min(max);
     }
 
-    /// After a snapshot: retitle an open build log with its instance's
-    /// phase, and re-read it while that instance is in flight (plus once
-    /// after, for the lines the build ended with).
     pub(super) fn refresh_build_log(&mut self) {
         let Modal::BuildLog(view) = &mut self.modal else {
             return;
@@ -987,8 +808,6 @@ impl App {
                 })
             });
         let Some(row) = row else {
-            // Removed (a cancelled `run` takes its record and log along):
-            // what was read stays up, nothing more to follow.
             view.live = false;
             return;
         };
@@ -1000,16 +819,11 @@ impl App {
         }
     }
 
-    /// Open the Settings & help overlay: the settings, then all keybindings
-    /// grouped by context.
     pub(super) fn open_help(&mut self) {
         let text = TextModal::new(" settings & help ".to_string(), help_body(self.copy_key_intercepted));
         self.modal = Modal::Help(HelpModal { text, cursor: 0 });
     }
 
-    /// Flip setting `i` of `SETTINGS` (a key or a click in the `?` modal),
-    /// with its cursor following a click, and mark the settings for the
-    /// event loop to save.
     pub(super) fn toggle_setting(&mut self, i: usize) {
         if i >= SETTINGS.len() {
             return;
@@ -1021,13 +835,10 @@ impl App {
         }
     }
 
-    /// The settings to save, once after each change; `None` when unchanged.
     pub fn take_settings_save(&mut self) -> Option<Settings> {
         std::mem::take(&mut self.settings_dirty).then_some(self.settings)
     }
 
-    /// A left press on a settings row of the `?` modal toggles it. The
-    /// hit-test is `ui`'s, shared with the drawing.
     pub(super) fn help_mouse(&mut self, ev: &MouseEvent, area: Rect) {
         if ev.kind != MouseEventKind::Down(MouseButton::Left) || !matches!(self.modal, Modal::Help(_)) {
             return;
@@ -1037,16 +848,10 @@ impl App {
         }
     }
 
-    /// Open a full-screen log tail for the selected instance's container:
-    /// the last [`LOG_LINES`] lines (stdout+stderr merged), asked of the
-    /// daemon at open time; a missing container or runtime error renders as
-    /// the body. Instances tab only; no-op with no selectable row.
     pub(super) fn open_logs(&mut self) {
         if self.tab != Tab::Instances {
             return;
         }
-        // Logs route to an instance; a process row uses its parent instance. A
-        // no-op on sandbox / empty / orphan-group nodes.
         let Some(i) = self.selected_instance_index() else {
             return;
         };
@@ -1060,8 +865,6 @@ impl App {
         self.open_logs_for(&container);
     }
 
-    /// The log tail modal for `container`, whatever is selected: the Inbox
-    /// thread pane targets a thread's child, not a table row.
     pub(super) fn open_logs_for(&mut self, container: &str) {
         let title = format!(" logs — {container} (last {LOG_LINES}) ");
         self.modal = Modal::Logs(TextModal::new(title, LOADING.to_string()));
@@ -1069,13 +872,10 @@ impl App {
         self.pending_fetch.push(Fetch::Logs { container: container.to_string() });
     }
 
-    /// The reads the event loop should ask the daemon for, in order.
     pub fn take_pending_fetch(&mut self) -> Vec<Fetch> {
         std::mem::take(&mut self.pending_fetch)
     }
 
-    /// Install `container`'s log tail (or why there's none) if its logs
-    /// modal is still the open one.
     pub fn set_logs(&mut self, container: &str, body: String) {
         let Modal::Logs(view) = &mut self.modal else {
             return;
@@ -1087,8 +887,6 @@ impl App {
         view.scroll = view.scroll.min(line_count(&view.body).saturating_sub(1));
     }
 
-    /// Install a config answer (`Err`: its message, in both bodies) if the
-    /// open config view is `kind` `name`'s.
     pub fn set_config(&mut self, kind: ConfigKind, name: &str, text: Result<SandboxText, String>) {
         let Modal::Config(view) = &mut self.modal else {
             return;
@@ -1106,8 +904,6 @@ impl App {
         view.clamp_scroll();
     }
 
-    /// Install `container`'s pretty-printed inspect (or why there's none) if
-    /// the open config view's inspect pane shows it.
     pub fn set_inspect(&mut self, container: &str, body: String) {
         let Modal::Config(view) = &mut self.modal else {
             return;
@@ -1119,11 +915,6 @@ impl App {
         view.inspect_scroll = view.inspect_scroll.min(line_count(&view.inspect).saturating_sub(1));
     }
 
-    /// Open the config explorer for the current selection. On the Instances tab
-    /// the target is the sandbox under the cursor (a sandbox node, or the sandbox
-    /// behind an instance / empty node); the orphan group and its children have no
-    /// config. On the Services tab it is the selected service (original ==
-    /// resolved). No-op when there is no row to key off.
     pub(super) fn open_config(&mut self) {
         let Some(snapshot) = &self.snapshot else {
             return;
@@ -1163,8 +954,6 @@ impl App {
                 let target = service_inspect_target(&row.containers).map(|c| qualify(row.machine.as_deref(), &c));
                 (ConfigKind::Service, service_key(row), target)
             }
-            // The Ports, Inbox and Machines tabs have no config to explore;
-            // `e` is a no-op (`enter` on the Inbox focuses the thread instead).
             Tab::Ports | Tab::Inbox | Tab::Machines => return,
         };
         let placeholder = match self.tab {
@@ -1172,8 +961,6 @@ impl App {
             Tab::Services => "(no containers)",
             Tab::Ports | Tab::Inbox | Tab::Machines => "",
         };
-        // Sandbox: original = raw table, resolved = merged; a service's two
-        // are the same (services don't `extends`). The daemon fills both.
         self.pending_fetch.push(Fetch::Config { kind, name: name.clone() });
         let (inspect, inspect_container) = match target {
             Some(container) => {
@@ -1199,19 +986,11 @@ impl App {
     }
 }
 
-/// What the inspect pane targets, keyed off the selected Instances-tab node.
 enum Target<'a> {
-    /// An instance row by index: inspect its own container.
     Instance(usize),
-    /// A sandbox by key (`remote::sandbox_key`): inspect its first running
-    /// instance's container.
     Sandbox(&'a str),
 }
 
-/// Container to `docker inspect` for an Instances-tab target, or `None` when
-/// there is none (an unknown index, or a sandbox with no running instance).
-/// Pure over the instance rows so the per-node-kind pick is testable. The
-/// container is keyed like an instance (`box/devsandbox-web` on a machine).
 fn inspect_target(instances: &[InstanceRow], target: Target) -> Option<String> {
     let container = |r: &InstanceRow| qualify(r.machine.as_deref(), &r.container);
     match target {
@@ -1223,8 +1002,6 @@ fn inspect_target(instances: &[InstanceRow], target: Target) -> Option<String> {
     }
 }
 
-/// Container to `docker inspect` for a Services-tab row: the first running
-/// backing container, else the first container, else `None`.
 fn service_inspect_target(containers: &[(String, ContainerStatus)]) -> Option<String> {
     containers
         .iter()
@@ -1264,7 +1041,6 @@ mod tests {
     fn modal_scroll_clamps() {
         let mut app = new_app();
         open_modal(&mut app);
-        // Switch to the 10-line resolved body.
         app.on_key(key(KeyCode::Char('t')));
 
         app.on_key(key(KeyCode::Up));
@@ -1273,7 +1049,6 @@ mod tests {
         app.on_key(key(KeyCode::Down));
         assert_eq!(view(&app).scroll, 1);
 
-        // G jumps to the last line (10 lines → max index 9).
         app.on_key(key(KeyCode::Char('G')));
         assert_eq!(view(&app).scroll, 9);
 
@@ -1288,7 +1063,6 @@ mod tests {
     fn modal_swallows_dashboard_keys() {
         let mut app = new_app();
         open_modal(&mut app);
-        // '2' would switch tabs on the dashboard; the modal must swallow it.
         app.on_key(key(KeyCode::Char('2')));
         assert_eq!(app.tab, Tab::Instances);
         assert!(matches!(app.modal, Modal::Config(_)));
@@ -1341,7 +1115,6 @@ mod tests {
         assert_eq!(help(&app).cursor, 0);
         app.on_key(key(KeyCode::BackTab));
         assert_eq!(help(&app).cursor, 1);
-        // ↑↓ still scroll the help, not the settings.
         app.on_key(key(KeyCode::Down));
         assert_eq!((help(&app).cursor, help(&app).text.scroll), (1, 1));
         assert_eq!(
@@ -1365,7 +1138,6 @@ mod tests {
         let moved = body(true);
         assert!(line(&moved, "  ctrl-shift-c").is_none(), "{moved}");
         let ctrl_c = line(&moved, "  ctrl-c / cmd-c ").expect("ctrl-c line");
-        // The description stays in the same column.
         let col = |l: &str| l.find("copy the selection").unwrap();
         assert_eq!(col(&ctrl_c), col(&copy));
         assert_eq!(plain.lines().count(), moved.lines().count());
@@ -1376,12 +1148,10 @@ mod tests {
         let mut app = new_app();
         app.on_key(key(KeyCode::Char('?')));
         let press = |col, row| mouse_at(MouseEventKind::Down(MouseButton::Left), col, row);
-        // Inside the border: row 1 is the first setting, row 2 the second.
         app.on_mouse(&press(5, 2), FRAME);
         assert!(!app.settings.terminal_clipboard);
         assert_eq!(help(&app).cursor, 1, "the cursor follows");
         assert!(app.take_settings_save().is_some());
-        // The border, the gap row and the help text toggle nothing.
         for (col, row) in [(5, 0), (0, 1), (5, 3), (5, 10)] {
             app.on_mouse(&press(col, row), FRAME);
             assert_eq!(app.take_settings_save(), None, "({col}, {row})");
@@ -1393,7 +1163,6 @@ mod tests {
 
     #[test]
     fn text_modal_scroll_shares_config_logic() {
-        // A 10-line body scrolls and clamps identically to the config modal.
         let mut m = TextModal::new("t".into(), (0..10).map(|i| format!("l{i}\n")).collect());
         assert_eq!(m.scroll, 0);
         assert!(m.on_scroll_key(key(KeyCode::Up)));
@@ -1418,8 +1187,6 @@ mod tests {
 
     #[test]
     fn logs_modal_opens_on_selected_instance() {
-        // Instances tab with a row: the modal opens at once, loading, and
-        // queues the daemon read.
         let mut app = new_app();
         app.set_snapshot(snapshot_with(1));
         app.on_key(key(KeyCode::Down));
@@ -1436,12 +1203,10 @@ mod tests {
     fn the_logs_answer_fills_its_own_modal_only() {
         let mut app = new_app();
         app.open_logs_for("devsandbox-a");
-        // Another container's (a modal since retargeted): dropped.
         app.set_logs("devsandbox-b", "b's".into());
         assert_eq!(logs(&app).body, "(loading…)");
         app.set_logs("devsandbox-a", "l1\nl2".into());
         assert_eq!(logs(&app).body, "l1\nl2");
-        // Reopened on b: a's late answer doesn't land there.
         app.on_key(key(KeyCode::Esc));
         app.open_logs_for("devsandbox-b");
         app.set_logs("devsandbox-a", "late".into());
@@ -1449,7 +1214,6 @@ mod tests {
         app.on_key(key(KeyCode::Esc));
         app.set_logs("devsandbox-b", "late".into());
         assert!(matches!(app.modal, Modal::None));
-        // Nor into another modal.
         app.open_help();
         app.set_logs("devsandbox-b", "a late answer".into());
         assert!(!help(&app).text.body.contains("a late answer"));
@@ -1473,7 +1237,6 @@ mod tests {
                 Fetch::Inspect { container: "devsandbox-inst0".into() },
             ]
         );
-        // A service of the same name, another sandbox, another container: dropped.
         let text = |o: &str| SandboxText { original: o.into(), resolved: format!("{o}+"), hash: "abc".into() };
         app.set_config(ConfigKind::Service, &sandbox, Ok(text("svc")));
         app.set_config(ConfigKind::Sandbox, "other", Ok(text("other")));
@@ -1484,7 +1247,6 @@ mod tests {
         let v = view(&app);
         assert_eq!((v.original.as_str(), v.resolved.as_str(), v.hash.as_str()), ("mine", "mine+", "abc"));
         assert_eq!(v.inspect, "[\n  {}\n]");
-        // An error fills both sides.
         app.set_config(ConfigKind::Sandbox, &sandbox, Err("config: needs devsandbox serve".into()));
         assert_eq!((view(&app).original.as_str(), view(&app).resolved.as_str()), ("config: needs devsandbox serve", "config: needs devsandbox serve"));
         app.on_key(key(KeyCode::Esc));
@@ -1495,25 +1257,21 @@ mod tests {
 
     #[test]
     fn the_config_view_keeps_its_placeholder_without_a_target() {
-        // A sandbox with no running instance: no inspect read, the placeholder.
         let mut app = new_app();
-        app.set_snapshot(snapshot_with(1)); // inst0 not running
+        app.set_snapshot(snapshot_with(1));
         app.on_key(key(KeyCode::Char('e')));
         assert_eq!(view(&app).inspect, "(no running instance)");
         assert_eq!(view(&app).kind, ConfigKind::Sandbox);
         let fetches = app.take_pending_fetch();
         assert!(matches!(fetches.as_slice(), [Fetch::Config { kind: ConfigKind::Sandbox, .. }]), "{fetches:?}");
-        // Nothing in the pane takes an inspect answer then.
         app.set_inspect("", "x".into());
         assert_eq!(view(&app).inspect, "(no running instance)");
-        // A service with no containers: a service read, its placeholder.
         let mut app = new_app();
         app.set_snapshot(service_snapshot(Vec::new()));
         app.tab = Tab::Services;
         app.on_key(key(KeyCode::Char('e')));
         assert_eq!(view(&app).inspect, "(no containers)");
         assert_eq!(app.take_pending_fetch(), [Fetch::Config { kind: ConfigKind::Service, name: "svc".into() }]);
-        // With one, an inspect read too, keyed by the service's kind.
         let mut app = new_app();
         app.set_snapshot(service_snapshot(vec![("devsandbox-svc-1".into(), ContainerStatus::Running("Up".into()))]));
         app.tab = Tab::Services;
@@ -1537,14 +1295,12 @@ mod tests {
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('b')));
         assert_eq!(app.take_build_log_read(), Some("id0".into()));
-        // Snapshots land while it's unanswered: one read waits, none is sent.
         app.set_snapshot(recorded(Some(in_flight("building"))));
         app.set_snapshot(recorded(Some(in_flight("building"))));
         assert_eq!(app.take_build_log_read(), None);
         app.set_build_log("id0", tail(0..1));
         assert_eq!(app.take_build_log_read(), Some("id0".into()), "the waiting one, after the answer");
         assert_eq!(app.take_build_log_read(), None);
-        // An answer for a closed modal still frees the slot.
         app.on_key(key(KeyCode::Esc));
         app.set_build_log("id0", tail(0..1));
         app.on_key(key(KeyCode::Char('b')));
@@ -1563,7 +1319,6 @@ mod tests {
         Ok(Some(Tail { text, cut: false }))
     }
 
-    /// A snapshot with inst0 recorded (id `id0`) at `phase`.
     fn recorded(phase: Option<PhaseRow>) -> crate::tui::data::Snapshot {
         let mut snap = snapshot_with(1);
         snap.instances[0].instance_id = "id0".into();
@@ -1575,7 +1330,7 @@ mod tests {
     fn b_opens_the_build_log_for_the_loop_to_read() {
         let mut app = new_app();
         app.set_snapshot(recorded(Some(in_flight("building"))));
-        app.on_key(key(KeyCode::Char('b'))); // the sandbox row: nothing
+        app.on_key(key(KeyCode::Char('b')));
         assert!(matches!(app.modal, Modal::None));
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('b')));
@@ -1584,7 +1339,6 @@ mod tests {
         assert_eq!(app.take_build_log_read(), None, "once");
         app.set_build_log("id0", tail(0..3));
         assert_eq!(build_log(&app).text.body, "l0\nl1\nl2");
-        // Not for another instance's modal.
         app.set_build_log("other", tail(0..1));
         assert_eq!(build_log(&app).text.body, "l0\nl1\nl2");
         app.on_key(key(KeyCode::Char('q')));
@@ -1606,9 +1360,8 @@ mod tests {
         assert_eq!(build_log(&app).text.body, "… (earlier lines: devsandbox logs --build inst0)\nx");
         app.set_build_log("id0", Err("cannot read".into()));
         assert_eq!(build_log(&app).text.body, "cannot read");
-        // An unrecorded row has nothing to read.
         let mut app = new_app();
-        app.set_snapshot(snapshot_with(1)); // no instance id
+        app.set_snapshot(snapshot_with(1));
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('b')));
         assert_eq!(app.take_build_log_read(), None);
@@ -1627,14 +1380,12 @@ mod tests {
         assert_eq!(app.take_build_log_read(), Some("id0".into()));
         assert_eq!(build_log(&app).text.title, " build log — inst0 (running postCreateCommand) ");
         app.set_build_log("id0", tail(0..2));
-        // It ended: one last read, then no more.
         app.set_snapshot(recorded(Some(failed("postCreateCommand"))));
         assert_eq!(app.take_build_log_read(), Some("id0".into()));
         app.set_build_log("id0", tail(0..3));
         assert_eq!(build_log(&app).text.title, " build log — inst0 (failed at postCreateCommand) ");
         app.set_snapshot(recorded(Some(failed("postCreateCommand"))));
         assert_eq!(app.take_build_log_read(), None);
-        // A finished build's log is read once, on open.
         let mut app = new_app();
         app.set_snapshot(recorded(None));
         app.on_key(key(KeyCode::Down));
@@ -1644,8 +1395,6 @@ mod tests {
         assert_eq!(app.take_build_log_read(), None);
     }
 
-    /// While in flight the open log is re-read on the clock, between
-    /// snapshots; one read at a time, and none once it ended or closed.
     #[test]
     fn the_build_log_rereads_on_a_timer_while_in_flight() {
         let t0 = std::time::Instant::now();
@@ -1664,24 +1413,20 @@ mod tests {
         assert_eq!(app.take_build_log_read(), None);
         app.tick_build_log(t0 + BUILD_LOG_REREAD);
         assert_eq!(app.take_build_log_read(), Some("id0".into()));
-        // Unanswered: later ticks wait for it.
         app.tick_build_log(t0 + BUILD_LOG_REREAD * 3);
         assert_eq!(app.take_build_log_read(), None);
-        // A slow answer: the next read waits an interval after it.
         app.set_build_log("id0", tail(0..2));
         app.tick_build_log(t0 + BUILD_LOG_REREAD * 3);
         assert_eq!(app.take_build_log_read(), None, "due an interval after the answer");
         app.tick_build_log(t0 + BUILD_LOG_REREAD * 4);
         assert_eq!(app.take_build_log_read(), Some("id0".into()));
         app.set_build_log("id0", tail(0..3));
-        // Ended: the snapshot's last read, then the clock asks nothing.
         app.set_snapshot(recorded(Some(failed("building"))));
         assert_eq!(app.take_build_log_read(), Some("id0".into()));
         app.set_build_log("id0", tail(0..4));
         assert!(!app.following_build_log());
         app.tick_build_log(t0 + BUILD_LOG_REREAD * 10);
         assert_eq!(app.take_build_log_read(), None);
-        // Closed: nothing either.
         app.set_snapshot(recorded(Some(in_flight("building"))));
         app.take_build_log_read();
         app.set_build_log("id0", tail(0..4));
@@ -1696,19 +1441,17 @@ mod tests {
         app.set_snapshot(recorded(Some(in_flight("building"))));
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('b')));
-        build_log(&app).height.set(10); // as `ui` would
+        build_log(&app).height.set(10);
         app.set_build_log("id0", tail(0..30));
         assert!(build_log(&app).stick);
         assert_eq!(build_log(&app).top(), 20, "the last line at the bottom");
         app.set_build_log("id0", tail(0..40));
         assert_eq!(build_log(&app).top(), 30, "follows new lines");
-        // Up unsticks, from where it was shown; new lines keep the spot.
         app.on_key(key(KeyCode::Up));
         assert!(!build_log(&app).stick);
         assert_eq!(build_log(&app).top(), 29);
         app.set_build_log("id0", tail(0..50));
         assert_eq!(build_log(&app).top(), 29);
-        // Back down to the bottom sticks again; so does `G`.
         app.on_key(key(KeyCode::PageDown));
         assert!(build_log(&app).stick);
         assert_eq!(build_log(&app).top(), 40);
@@ -1718,7 +1461,6 @@ mod tests {
         assert!(build_log(&app).stick);
         app.set_build_log("id0", tail(0..60));
         assert_eq!(build_log(&app).top(), 50);
-        // A shorter body (rotated by a new build) clamps a kept spot.
         app.on_key(key(KeyCode::Char('g')));
         app.on_key(key(KeyCode::PageDown));
         assert_eq!(build_log(&app).top(), 20);
@@ -1731,7 +1473,6 @@ mod tests {
         Ok(Some(Tail { text, cut: true }))
     }
 
-    /// The build log's first shown line.
     fn shown(app: &App) -> &str {
         let view = build_log(app);
         view.text.body.lines().nth(usize::from(view.top())).unwrap_or("")
@@ -1744,28 +1485,23 @@ mod tests {
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('b')));
         build_log(&app).height.set(10);
-        // Under the cap: appends never move a scrolled-up view.
         app.set_build_log("id0", tail(0..400));
         app.on_key(key(KeyCode::Char('g')));
         for _ in 0..5 {
             app.on_key(key(KeyCode::PageDown));
         }
         assert_eq!(shown(&app), "l100");
-        // Past it (the note line comes in on top): 50 lines dropped off.
         app.set_build_log("id0", cut_tail(50..550));
         assert_eq!(shown(&app), "l100");
         assert_eq!(build_log(&app).top(), 51);
-        // The window keeps sliding: still the same line.
         app.set_build_log("id0", cut_tail(53..553));
         assert_eq!(shown(&app), "l100");
         app.set_build_log("id0", cut_tail(53..553));
         assert_eq!(shown(&app), "l100");
-        // Its line dropped off: the note on top.
         app.set_build_log("id0", cut_tail(120..620));
         assert_eq!(build_log(&app).top(), 0);
         app.set_build_log("id0", cut_tail(130..630));
         assert_eq!(build_log(&app).top(), 0, "the note stays");
-        // A rewritten log (a new build) shares nothing: the index stays.
         app.on_key(key(KeyCode::PageDown));
         let top = build_log(&app).top();
         let fresh = (0..500).map(|i| format!("m{i}")).collect::<Vec<_>>().join("\n");
@@ -1792,7 +1528,6 @@ mod tests {
         assert_eq!(view.styled[0], Line::from("… (earlier lines: devsandbox logs --build inst0)"));
         let green: Vec<_> = view.styled[2].spans.iter().map(|s| (s.content.to_string(), s.style)).collect();
         assert_eq!(green, [("green".to_string(), Style::default().fg(Color::Green)), (" tail".to_string(), Style::default())]);
-        // Placeholders and errors are plain.
         app.set_build_log("id0", Err("cannot read".into()));
         assert!(build_log(&app).styled.is_empty());
         app.set_build_log("id0", Ok(None));
@@ -1801,8 +1536,6 @@ mod tests {
 
     #[test]
     fn a_sliding_replayed_window_keeps_the_shown_lines_while_its_screen_redraws() {
-        // A replayed pty log: lines that scrolled off stay put, the last
-        // screenful (here 5 rows) is redrawn between reads.
         let window = |from: usize, step: usize| -> Result<Option<Tail>, String> {
             let mut lines: Vec<String> = (from..from + 495).map(|i| format!("l{i}")).collect();
             lines.extend((0..5).map(|r| format!("[+] Building {step} row {r}")));
@@ -1830,23 +1563,18 @@ mod tests {
         let old = ["a", "b", "c", "d"];
         assert_eq!(slid_by(&old, &["a", "b", "c", "d", "e"]), Some(0));
         assert_eq!(slid_by(&old, &["c", "d", "e", "f"]), Some(2));
-        // The old last line may have been partial: it isn't compared.
         assert_eq!(slid_by(&old, &["b", "c", "dd", "e"]), Some(1));
-        // Repeated lines: the smallest slide that fits.
         assert_eq!(slid_by(&["x", "x", "x", "y"], &["x", "x", "y", "z"]), Some(1));
         assert_eq!(slid_by(&old, &["e", "f"]), None);
         assert_eq!(slid_by(&["a"], &["a"]), None, "nothing to overlap");
-        // Its end redrawn (a replayed screen): the longest shared prefix.
         assert_eq!(slid_by(&old, &["b", "c", "x", "y"]), Some(1));
         assert_eq!(slid_by(&["a", "b", "c", "d", "e"], &["c", "x", "y"]), Some(2));
     }
 
     #[test]
     fn the_wheel_scrolls_the_text_modals() {
-        // Over the terminal panel's body, where the wheel scrolls it back.
         let panel = crate::tui::ui::terminal_panel_rect(FRAME, false);
         let wheel = |app: &mut App, kind| app.on_mouse(&mouse_at(kind, panel.x + 2, panel.y + 2), FRAME);
-        // Logs, with a terminal under it that must not scroll back.
         let mut app = new_app();
         app.terms.open(term_sess("web-1", "devsandbox-web-1"));
         {
@@ -1867,7 +1595,6 @@ mod tests {
         assert_eq!(view.scroll, 3);
         let scrollback = app.terms.active_session().unwrap().parser().lock().unwrap().screen().scrollback();
         assert_eq!(scrollback, 0, "the terminal under the modal didn't see it");
-        // Help's key reference.
         let mut app = new_app();
         app.on_key(key(KeyCode::Char('?')));
         wheel(&mut app, MouseEventKind::ScrollDown);
@@ -1877,7 +1604,6 @@ mod tests {
         wheel(&mut app, MouseEventKind::ScrollUp);
         let Modal::Help(view) = &app.modal else { panic!("help closed") };
         assert_eq!(view.text.scroll, 0, "clamped");
-        // The build log: up unsticks from where it's shown, back down sticks.
         let mut app = new_app();
         app.set_snapshot(recorded(Some(in_flight("building"))));
         app.on_key(key(KeyCode::Down));
@@ -1905,12 +1631,10 @@ mod tests {
     fn scroll_reclamps_on_side_toggle() {
         let mut app = new_app();
         open_modal(&mut app);
-        // Scroll to bottom of the 10-line resolved side.
         app.on_key(key(KeyCode::Char('t')));
         app.on_key(key(KeyCode::Char('G')));
         assert_eq!(view(&app).scroll, 9);
 
-        // Toggling back to the 2-line original re-clamps the offset.
         app.on_key(key(KeyCode::Char('t')));
         assert_eq!(view(&app).showing, Side::Original);
         assert_eq!(view(&app).scroll, 1);
@@ -1933,19 +1657,16 @@ mod tests {
     fn scroll_routes_to_focused_pane() {
         let mut app = new_app();
         open_modal(&mut app);
-        // Config focus, resolved side (10 lines): Down moves config scroll only.
         app.on_key(key(KeyCode::Char('t')));
         app.on_key(key(KeyCode::Down));
         assert_eq!(view(&app).scroll, 1);
         assert_eq!(view(&app).inspect_scroll, 0);
 
-        // Focus the inspect pane (20 lines): Down moves inspect scroll only.
         app.on_key(key(KeyCode::Tab));
         app.on_key(key(KeyCode::Down));
         assert_eq!(view(&app).scroll, 1);
         assert_eq!(view(&app).inspect_scroll, 1);
 
-        // G on the inspect pane jumps to its last line (20 → max 19).
         app.on_key(key(KeyCode::Char('G')));
         assert_eq!(view(&app).inspect_scroll, 19);
     }
@@ -1978,7 +1699,6 @@ mod tests {
         assert_eq!(divider_pct(100, 100), SPLIT_MAX);
         assert_eq!(divider_pct(5, 100), SPLIT_MIN);
         assert_eq!(divider_pct(95, 100), SPLIT_MAX);
-        // Zero width never panics.
         assert_eq!(divider_pct(10, 0), SPLIT_MIN);
     }
 
@@ -1986,11 +1706,9 @@ mod tests {
     fn mouse_drag_resizes_divider() {
         let mut app = new_app();
         open_modal(&mut app);
-        // Width 100, split 50 → divider at column 50. Press on it starts a drag.
         app.on_mouse(&mouse(MouseEventKind::Down(MouseButton::Left), 50), MODAL_AREA);
         app.on_mouse(&mouse(MouseEventKind::Drag(MouseButton::Left), 30), MODAL_AREA);
         assert_eq!(view(&app).split_pct, 30);
-        // Release; a later drag with no press does nothing.
         app.on_mouse(&mouse(MouseEventKind::Up(MouseButton::Left), 30), MODAL_AREA);
         app.on_mouse(&mouse(MouseEventKind::Drag(MouseButton::Left), 70), MODAL_AREA);
         assert_eq!(view(&app).split_pct, 30);
@@ -2000,7 +1718,6 @@ mod tests {
     fn mouse_press_far_from_divider_ignored() {
         let mut app = new_app();
         open_modal(&mut app);
-        // Divider at 50; press at 10 is far away → no drag started.
         app.on_mouse(&mouse(MouseEventKind::Down(MouseButton::Left), 10), MODAL_AREA);
         app.on_mouse(&mouse(MouseEventKind::Drag(MouseButton::Left), 70), MODAL_AREA);
         assert_eq!(view(&app).split_pct, 50);
@@ -2010,12 +1727,10 @@ mod tests {
     fn wheel_scrolls_pane_under_cursor() {
         let mut app = new_app();
         open_modal(&mut app);
-        app.on_key(key(KeyCode::Char('t'))); // resolved side, 10 lines
-        // Divider at column 50. Wheel down left of it scrolls config by 3.
+        app.on_key(key(KeyCode::Char('t')));
         app.on_mouse(&mouse(MouseEventKind::ScrollDown, 10), MODAL_AREA);
         assert_eq!(view(&app).scroll, 3);
         assert_eq!(view(&app).inspect_scroll, 0);
-        // Wheel down right of it scrolls inspect by 3.
         app.on_mouse(&mouse(MouseEventKind::ScrollDown, 90), MODAL_AREA);
         assert_eq!(view(&app).inspect_scroll, 3);
         app.on_mouse(&mouse(MouseEventKind::ScrollUp, 10), MODAL_AREA);
@@ -2059,12 +1774,10 @@ mod tests {
             mk("c", "t", ContainerStatus::Missing),
         ];
 
-        // Instance node → that instance's own container, regardless of status.
         assert_eq!(
             inspect_target(&rows, Target::Instance(0)),
             Some("devsandbox-a".into()),
         );
-        // Sandbox with a running instance → its first running container.
         assert_eq!(
             inspect_target(&rows, Target::Sandbox("s")),
             Some("devsandbox-b".into()),
@@ -2082,7 +1795,6 @@ mod tests {
         ];
         assert_eq!(service_inspect_target(&running), Some("svc-2".into()));
 
-        // No running → first container.
         let none_running = vec![
             ("svc-1".to_string(), ContainerStatus::Exited("x".into())),
             ("svc-2".to_string(), ContainerStatus::Missing),

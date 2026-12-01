@@ -1,6 +1,7 @@
-//! One-key instance actions (stop/start, remove, open in VS Code, stop
-//! forward) and the pending-request queue `tui::mod` drains onto background
-//! threads.
+//! One-key instance actions (stop/start, remove, VS Code, profile switch,
+//! stop forward, machine agent) and the pending queues `tui::mod` drains
+//! onto background threads. Every action refuses an instance a live
+//! `run`/`rebuild` is materializing (`busy`): anything else would race it.
 
 use crate::commands::vscode::Goto;
 use crate::snapshot::{InstanceRow, PhaseRow};
@@ -11,9 +12,6 @@ use crate::tui::remote::{self, instance_key};
 use super::view::{profile_lines, Confirmed, ConfirmModal};
 use super::{App, Modal, PortRequest};
 
-/// Why `row` is off-limits to the one-key actions: a live `run`/`rebuild`
-/// is materializing it, and anything else would race it (the CLI guards
-/// refuse too, but the dashboard shouldn't offer it). `None` = go.
 fn busy(row: &InstanceRow) -> Option<String> {
     match &row.phase {
         Some(PhaseRow::InFlight { step }) => {
@@ -23,26 +21,17 @@ fn busy(row: &InstanceRow) -> Option<String> {
     }
 }
 
-/// VS Code on a machine's instance: not yet (docs/plans/active/machines-next.md, *2. VS Code on a remote machine (rollout step 7, spike)*).
 pub fn not_yet_code(machine: &str, name: &str) -> String {
     format!("code {machine}/{name}: VS Code on a machine isn't supported yet")
 }
 
-/// What `P` does with an instance's `current` profile and its sandbox's
-/// `allowed` set.
 #[derive(Debug, PartialEq, Eq)]
 enum ProfileSwitch {
-    /// Switch to this one.
     To(String),
-    /// More than two allowed: the picker.
     Pick,
-    /// None other than the current one.
     Nothing,
 }
 
-/// [`ProfileSwitch`] for `current` within `allowed`: more than two → the
-/// picker; else the first allowed one that isn't `current` (two allowed:
-/// the other one, or the first when `current` is neither), if any.
 fn profile_switch(current: Option<&str>, allowed: &[String]) -> ProfileSwitch {
     if allowed.len() > 2 {
         return ProfileSwitch::Pick;
@@ -53,37 +42,20 @@ fn profile_switch(current: Option<&str>, allowed: &[String]) -> ProfileSwitch {
     }
 }
 
-/// How a verb request the event loop sent for a [`PromptAction`] ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerbEnd {
-    /// Its status line, and whether it failed.
     Done { status: String, failed: bool },
-    /// rm's `confirm`: its branch question, nothing removed yet.
     Confirm(String),
 }
 
-/// A done-flag write for the event loop to send (`instances.done`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingDone {
-    /// State key (a snapshot row name).
     pub instance: String,
-    /// Set (`true`) or clear the flag.
     pub done: bool,
-    /// Whether the outcome replaces the status line. A thread's child write
-    /// leaves the thread's own status (which already names the child) unless
-    /// it fails.
     pub report: bool,
 }
 
 impl App {
-    /// `d` (Instances tab): remove the instance under the cursor right away,
-    /// no prompt, as the same `rm` request `:rm` sends (non-forced, so `rm`'s
-    /// own dirty-worktree refusal and branch-delete question, a Confirm modal
-    /// via [`Self::verb_answered`], still guard it).
-    /// A no-op off an instance (process rows are filtered by the caller). An
-    /// in-flight one can't be removed: `d` asks to cancel its build instead
-    /// (a cancelled `run` rolls back, so that's its removal); a failed one is
-    /// removable.
     pub(super) fn remove_instance(&mut self) {
         let Some(i) = self.selected_instance_index() else {
             return;
@@ -99,12 +71,6 @@ impl App {
         self.pending_action = Some(PromptAction::Rm { instance: key, force: false, delete_branch: None });
     }
 
-    /// `P` (Instances tab): switch the instance under the cursor to another
-    /// of its sandbox's allowed profiles (the sandbox row's `profiles`), as
-    /// the same `instances.setProfile` request `:profile` sends
-    /// ([`profile_switch`]): straight to the other one with two allowed, a
-    /// picker with more, a status line when there's none to switch to. A
-    /// no-op off an instance.
     pub(super) fn switch_profile(&mut self) {
         let Some(i) = self.selected_instance_index() else {
             return;
@@ -134,19 +100,14 @@ impl App {
         }
     }
 
-    /// Queue a done-flag write for `instance` on behalf of an Inbox thread
-    /// (its outcome only shows on failure).
     pub(super) fn request_child_done(&mut self, instance: String, done: bool) {
         self.pending_done.push(PendingDone { instance, done, report: false });
     }
 
-    /// Take the pending done-flag writes for the event loop to send.
     pub fn take_pending_done(&mut self) -> Vec<PendingDone> {
         std::mem::take(&mut self.pending_done)
     }
 
-    /// `d` (Ports tab): stop the selected forward, queuing its id for the event
-    /// loop to remove through the daemon worker. No-op with no row selected.
     pub(super) fn stop_selected_forward(&mut self) {
         let Some(row) = self.ports.get(self.selected()) else {
             return;
@@ -155,11 +116,6 @@ impl App {
         self.pending_unport = Some(row.id);
     }
 
-    /// `a` (Machines tab): flip the selected machine's `agent`, queuing the
-    /// new value for the event loop to set through the daemon worker. The row
-    /// changes with the next snapshot push. No-op with no row selected. Any
-    /// kind: registered, inbound or routed (the grant is by member key,
-    /// fleet plan decision 67).
     pub(super) fn toggle_selected_agent(&mut self) {
         let Some(m) = self.machines.get(self.selected()) else {
             return;
@@ -169,26 +125,18 @@ impl App {
         self.pending_machine_set = Some((m.name.clone(), agent));
     }
 
-    /// Take the pending `agent` change (machine name, new value) for the
-    /// event loop to send, if any.
     pub fn take_pending_machine_set(&mut self) -> Option<(String, bool)> {
         self.pending_machine_set.take()
     }
 
-    /// Take the pending forward request for the event loop to start, if any.
     pub fn take_pending_port(&mut self) -> Option<PortRequest> {
         self.pending_port.take()
     }
 
-    /// Take the pending forward-stop id for the event loop to remove, if any.
     pub fn take_pending_unport(&mut self) -> Option<u64> {
         self.pending_unport.take()
     }
 
-    /// `o` (Instances tab): VS Code attach for the instance under the cursor,
-    /// routed through the same [`PromptAction::Code`] path the `code` command
-    /// uses. Works for orphan-group instance children and process rows (routing
-    /// to the parent instance); a no-op on sandbox / empty / orphan-group nodes.
     pub(super) fn attach_code(&mut self) {
         let Some(i) = self.selected_instance_index() else {
             return;
@@ -206,9 +154,6 @@ impl App {
         self.pending_action = Some(PromptAction::Code { instance: row.name.clone(), goto: None, allow_credential_leak: false });
     }
 
-    /// The event loop's VS Code launch for `instance` was refused for its
-    /// credential claims: ask whether to open it anyway. `exposed`: a
-    /// running VS Code window lacks the overrides (else unverifiable here).
     pub fn code_refused(&mut self, instance: String, goto: Option<Goto>, note: Option<String>, exposed: bool) {
         let question = format!(
             "`{instance}` has credential claims: VS Code's attach gives it your host's git logins and ssh-agent. Open anyway?"
@@ -221,25 +166,6 @@ impl App {
         self.modal = Modal::Confirm(ConfirmModal::new(question, body, Confirmed::CodeLeak { instance, goto, note }));
     }
 
-    /// `s` (Instances tab): stop the running instance under the cursor, or
-    /// start it when its container is exited, as a `stop` / detached `start`
-    /// verb request the event loop sends (keeping [`App`] I/O-free). Works for
-    /// orphan-group instance children and process rows (routing to the parent
-    /// instance); a no-op on sandbox / empty / orphan-group nodes and while a
-    /// stop/start for the same instance is in flight.
-    ///
-    /// Two cases can't be served by a `start` and are *rebuilt* instead, by queuing a [`PromptAction::Rebuild`] like the `:` prompt's
-    /// (the loop runs it as a detached `devsandbox rebuild`): an exited
-    /// instance whose container drifted from the current config, and a
-    /// missing container — `rebuild` is the worktree-preserving way to
-    /// recreate it (`run` refuses the taken name, `rm` destroys the
-    /// worktree). It needs no `starting` guard: once the rebuild records its
-    /// phase the row is in flight, which `busy` refuses, and `rebuild`
-    /// itself refuses an in-flight instance.
-    ///
-    /// The phase comes first: an in-flight instance gets nothing (a status
-    /// line says what it's doing), and a failed one is rebuilt, the retry
-    /// (`rebuild` re-materializes it whatever its container's state).
     pub(super) fn stop_or_start_instance(&mut self) {
         let Some(i) = self.selected_instance_index() else {
             return;
@@ -269,8 +195,6 @@ impl App {
                 self.pending_action = Some(PromptAction::Stop { instance: name });
             }
             ContainerStatus::Exited(_) if row.drift => {
-                // Config drifted: recreate the container (worktree preserved)
-                // with a detached rebuild instead of a start.
                 self.pending_action =
                     Some(PromptAction::Rebuild { instance: name, force: false });
             }
@@ -283,18 +207,12 @@ impl App {
                 self.status = Some(format!("{name}: status still loading"));
             }
             ContainerStatus::Missing => {
-                // No container to start: recreate it via the CLI rebuild (its
-                // "config label gone → rebuild anyway" rule covers exactly
-                // this).
                 self.pending_action =
                     Some(PromptAction::Rebuild { instance: name, force: false });
             }
         }
     }
 
-    /// Help-bar verb for the `r` key: `rename` when the cursor is on an
-    /// instance (or one of its process rows), `run` otherwise — mirrors what
-    /// [`Self::open_rename_or_run_prompt`] would do.
     pub fn run_rename_hint(&self) -> &'static str {
         if self.selected_instance_index().is_some() {
             "rename"
@@ -303,11 +221,6 @@ impl App {
         }
     }
 
-    /// Help-bar verb for the `s` key, matching what
-    /// [`Self::stop_or_start_instance`] would actually do to the instance under
-    /// the cursor: `wait` while it's in flight, `rebuild` once failed, `start`
-    /// when it is exited or missing (drifted/missing ones rebuild, which is
-    /// still a start from the user's seat), `stop` otherwise.
     pub fn stop_start_hint(&self) -> &'static str {
         let row = self.selected_instance_index().and_then(|i| self.snapshot.as_ref()?.instances.get(i));
         match row {
@@ -318,8 +231,6 @@ impl App {
         }
     }
 
-    /// Help-bar verb for the `d` key, matching [`Self::remove_instance`]:
-    /// `cancel` on an in-flight instance, else `rm`.
     pub fn remove_hint(&self) -> &'static str {
         let row = self.selected_instance_index().and_then(|i| self.snapshot.as_ref()?.instances.get(i));
         match row {
@@ -328,18 +239,12 @@ impl App {
         }
     }
 
-    /// The event loop's report that the verb request for `action` ended:
-    /// show its status, clear `s`'s in-flight guard (a detached start
-    /// answers once spawned: a thread action waiting on it runs when a
-    /// snapshot shows the instance up, [`Self::set_snapshot`]), and turn rm's
-    /// branch question into a Confirm modal whose answer resends it.
     pub fn verb_answered(&mut self, action: &PromptAction, end: VerbEnd) {
         match (action, end) {
             (PromptAction::Rm { instance, force, .. }, VerbEnd::Confirm(question)) => {
                 self.status = None;
                 self.confirm_rm_branch(instance.clone(), *force, question);
             }
-            // Only rm asks.
             (_, VerbEnd::Confirm(question)) => self.status = Some(question),
             (action, VerbEnd::Done { status, failed }) => {
                 self.status = Some(status);
@@ -388,15 +293,12 @@ mod tests {
         app.on_key(key(KeyCode::Char('a')));
         assert_eq!(app.take_pending_machine_set(), Some(("a".into(), true)));
         assert_eq!(app.status.as_deref(), Some("a: agent on…"));
-        // Not applied ahead of the push.
         assert!(!app.machines[0].agent);
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('a')));
         assert_eq!(app.take_pending_machine_set(), Some(("b".into(), false)));
         assert_eq!(app.status.as_deref(), Some("b: agent off…"));
 
-        // Inbound and routed machines alike: a grant by member key (fleet
-        // plan decision 67), queued.
         let lap = crate::serve::snapshots::SnapshotMachine {
             kind: crate::serve::machines::MachineKind::Inbound,
             target: None,
@@ -476,7 +378,6 @@ mod tests {
         assert_eq!(app.take_pending_unport(), None);
         assert_eq!(app.tab, Tab::Ports);
         assert!(!app.should_quit);
-        // Shift alone is bare: `?` and uppercase letters arrive with it.
         app.on_key(key_mods(KeyCode::Char('?'), KeyModifiers::SHIFT));
         assert!(matches!(app.modal, Modal::Help(_)));
         app.on_key(key(KeyCode::Esc));
@@ -540,7 +441,7 @@ mod tests {
     #[test]
     fn o_on_instance_sets_pending_code() {
         let mut app = new_app();
-        app.set_snapshot(snapshot_with(1)); // [Sandbox(0), inst0]
+        app.set_snapshot(snapshot_with(1));
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('o')));
         assert_eq!(
@@ -552,7 +453,7 @@ mod tests {
     #[test]
     fn o_on_orphan_instance_sets_pending_code() {
         let mut app = new_app();
-        app.set_snapshot(orphan_snapshot()); // [Orphans, orphan0]
+        app.set_snapshot(orphan_snapshot());
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.selected_node(), Some(Node::Instance(0)));
         app.on_key(key(KeyCode::Char('o')));
@@ -565,7 +466,7 @@ mod tests {
     #[test]
     fn o_on_sandbox_is_noop() {
         let mut app = new_app();
-        app.set_snapshot(snapshot_with(1)); // cursor on Sandbox(0)
+        app.set_snapshot(snapshot_with(1));
         app.on_key(key(KeyCode::Char('o')));
         assert_eq!(app.take_pending_action(), None);
     }
@@ -611,7 +512,7 @@ mod tests {
     #[test]
     fn s_on_running_instance_sets_pending_stop() {
         let mut app = new_app();
-        app.set_snapshot(snapshot_with_status(1, running())); // [Sandbox(0), inst0]
+        app.set_snapshot(snapshot_with_status(1, running()));
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('s')));
         assert!(app.stopping.contains("inst0"));
@@ -620,9 +521,6 @@ mod tests {
         assert_eq!(app.take_pending_action(), None);
     }
 
-    /// A machine's row: the actions name it qualified (the event loop
-    /// routes it, `tui::verb_route`), its in-flight guard is its own, and
-    /// VS Code isn't offered yet.
     #[test]
     fn actions_on_a_machines_row_queue_its_key() {
         let mut app = machine_app();
@@ -631,7 +529,6 @@ mod tests {
         assert_eq!(app.status.as_deref(), Some("stopping box/inst1…"));
         assert!(app.stopping.contains("box/inst1") && !app.stopping.contains("inst1"));
         assert_eq!(app.take_pending_action(), Some(PromptAction::Stop { instance: "box/inst1".into() }));
-        // The local `inst1` isn't guarded by box's.
         app.selected[Tab::Instances.index()] = 2;
         app.on_key(key(KeyCode::Char('s')));
         assert_eq!(app.take_pending_action(), Some(PromptAction::Stop { instance: "inst1".into() }));
@@ -645,12 +542,10 @@ mod tests {
         app.on_key(key(KeyCode::Char('o')));
         assert_eq!(app.take_pending_action(), None);
         assert_eq!(app.status.as_deref(), Some("code box/inst0: VS Code on a machine isn't supported yet"));
-        // `p` prefills the key, which the prompt resolves back to the machine.
         app.on_key(key(KeyCode::Char('p')));
         assert_eq!(prompt(&app).input(), "port box/inst0 ");
         app.prompt = None;
 
-        // Reads name the remote target by key; the daemon worker splits it.
         app.on_key(key(KeyCode::Char('l')));
         assert_eq!(app.take_pending_fetch(), [Fetch::Logs { container: "box/devsandbox-inst0".into() }]);
         app.modal = Modal::None;
@@ -677,7 +572,6 @@ mod tests {
         assert_eq!(app.take_pending_action(), None);
     }
 
-    /// Before the runtime is listed, `s` can't know whether to stop or start.
     #[test]
     fn s_on_unknown_instance_does_nothing() {
         let mut app = new_app();
@@ -701,7 +595,6 @@ mod tests {
             app.take_pending_action(),
             Some(PromptAction::Rebuild { instance: "inst0".into(), force: false })
         );
-        // Drift rebuilds: no start guard.
         assert_eq!(app.take_pending_action(), None);
         assert!(app.starting.is_empty());
         assert_eq!(app.take_pending_action(), None);
@@ -735,10 +628,8 @@ mod tests {
 
     #[test]
     fn s_on_missing_container_queues_rebuild() {
-        // A missing container can't be started; `s` recreates it via a
-        // detached rebuild (worktree preserved), like the drifted-exited case.
         let mut app = new_app();
-        app.set_snapshot(snapshot_with(1)); // status Missing
+        app.set_snapshot(snapshot_with(1));
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('s')));
         assert_eq!(
@@ -753,7 +644,7 @@ mod tests {
     #[test]
     fn s_on_orphan_instance_sets_pending_stop() {
         let mut app = new_app();
-        let mut snap = orphan_snapshot(); // [Orphans, orphan0]
+        let mut snap = orphan_snapshot();
         snap.instances[0].status = running();
         app.set_snapshot(snap);
         app.on_key(key(KeyCode::Down));
@@ -765,7 +656,7 @@ mod tests {
     #[test]
     fn s_on_sandbox_is_noop() {
         let mut app = new_app();
-        app.set_snapshot(snapshot_with(1)); // cursor on Sandbox(0)
+        app.set_snapshot(snapshot_with(1));
         app.on_key(key(KeyCode::Char('s')));
         assert_eq!(app.take_pending_action(), None);
         assert!(app.stopping.is_empty());
@@ -778,8 +669,7 @@ mod tests {
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('s')));
         assert_eq!(app.take_pending_action(), Some(PromptAction::Stop { instance: "inst0".into() }));
-        // Still in flight (loop hasn't cleared `stopping`): a second `s` is a no-op.
-        app.on_key(key(KeyCode::Down)); // keep cursor on inst0
+        app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('s')));
         assert_eq!(app.take_pending_action(), None);
     }
@@ -792,14 +682,11 @@ mod tests {
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('s')));
         assert_eq!(app.take_pending_action(), Some(PromptAction::Start { instance: "inst0".into() }));
-        // Still in flight (loop hasn't cleared `starting`): a second `s` is a no-op.
-        app.on_key(key(KeyCode::Down)); // keep cursor on inst0
+        app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('s')));
         assert_eq!(app.take_pending_action(), None);
     }
 
-    /// The answer to `s`'s request clears its guard (failed or not), so `s`
-    /// works again; the status line is the answer's.
     #[test]
     fn s_guards_clear_when_the_answer_arrives() {
         let mut app = new_app();
@@ -821,9 +708,6 @@ mod tests {
         assert_eq!(app.take_pending_action(), Some(start));
     }
 
-    /// rm's branch question opens the Confirm modal as rm words it: `y`/
-    /// `enter` resend with `deleteBranch: true`, `n` with `false` (same
-    /// `force`), `esc`/`q` send nothing.
     #[test]
     fn rms_question_is_a_three_way_confirm() {
         let q = "delete branch `b`? it has commits not on its remote";
@@ -848,7 +732,6 @@ mod tests {
             (KeyCode::Char('q'), false, None),
         ] {
             ask(&mut app, force);
-            // Other keys neither answer nor reach the dashboard.
             app.on_key(key(KeyCode::Char('s')));
             assert!(matches!(app.modal, Modal::Confirm(_)));
             app.on_key(key(code));
@@ -878,17 +761,12 @@ mod tests {
         ));
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.stop_start_hint(), "start");
-        // Running → `stop`; Missing (s rebuilds — a start from the user's
-        // seat) → `start`.
         app.set_snapshot(snapshot_with_status(1, running()));
         assert_eq!(app.stop_start_hint(), "stop");
         app.set_snapshot(snapshot_with_status(1, ContainerStatus::Missing));
         assert_eq!(app.stop_start_hint(), "start");
     }
 
-    /// An in-flight row offers nothing that would race the build: `s` only
-    /// says what it's doing, whatever its container does, and `d` asks to
-    /// cancel it rather than remove it.
     #[test]
     fn s_and_d_on_an_in_flight_instance_queue_nothing() {
         for status in [ContainerStatus::Missing, running(), ContainerStatus::Exited("Exited (1)".into())] {
@@ -906,8 +784,6 @@ mod tests {
         }
     }
 
-    /// `d` on an in-flight row: confirm, then the loop SIGINTs its build;
-    /// any answer but yes queues nothing.
     #[test]
     fn d_on_an_in_flight_instance_confirms_a_cancel() {
         let mut app = new_app();
@@ -918,7 +794,6 @@ mod tests {
             Modal::Confirm(c) => assert_eq!(c.question, "cancel inst0's build?"),
             _ => panic!("no confirm"),
         }
-        // Other keys neither answer nor reach the dashboard.
         app.on_key(key(KeyCode::Char('s')));
         assert!(matches!(app.modal, Modal::Confirm(_)));
         app.on_key(key(KeyCode::Char('n')));
@@ -935,8 +810,6 @@ mod tests {
         assert_eq!(app.take_pending_cancel(), Some("inst0".into()));
     }
 
-    /// A failed row retries with `s` (a rebuild, even over a running or
-    /// exited container) and removes with `d`.
     #[test]
     fn s_rebuilds_and_d_removes_a_failed_instance() {
         for status in [ContainerStatus::Missing, running(), ContainerStatus::Exited("Exited (1)".into())] {
@@ -959,7 +832,7 @@ mod tests {
     fn run_rename_hint_tracks_selection() {
         let mut app = new_app();
         assert_eq!(app.run_rename_hint(), "run");
-        app.set_snapshot(snapshot_with(2)); // [Sandbox(0), inst0, inst1]
+        app.set_snapshot(snapshot_with(2));
         assert_eq!(app.run_rename_hint(), "run");
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.run_rename_hint(), "rename");
@@ -982,8 +855,6 @@ mod tests {
         assert_eq!(profile_switch(Some("a"), &strings(&["a", "b", "c"])), ProfileSwitch::Pick);
     }
 
-    /// A snapshot app on `inst0` (`[Sandbox(0), inst0]`), its profile
-    /// `current`, sandbox `s` allowing `allowed`.
     fn profile_app(current: Option<&str>, allowed: &[&str]) -> App {
         let mut s = snapshot_with(1);
         s.instances[0].profile = current.map(String::from);
@@ -1031,8 +902,6 @@ mod tests {
         assert_eq!(app.take_pending_action(), None);
     }
 
-    /// A machine's row: its own sandbox row's set, and the key qualified (the
-    /// daemon worker sends it with `machine`).
     #[test]
     fn p_on_a_machines_row_uses_its_sandbox_row() {
         let mut app = machine_app();
@@ -1042,7 +911,6 @@ mod tests {
         app.selected[Tab::Instances.index()] = 4;
         app.on_key(key(KeyCode::Char('P')));
         assert_eq!(app.take_pending_action(), Some(PromptAction::Profile { instance: "box/inst0".into(), profile: "office".into() }));
-        // The local `inst0`'s sandbox allows none.
         app.selected[Tab::Instances.index()] = 1;
         app.on_key(key(KeyCode::Char('P')));
         assert_eq!(app.status.as_deref(), Some("inst0: no other profile to switch to"));

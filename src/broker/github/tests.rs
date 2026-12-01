@@ -14,29 +14,21 @@ pub(crate) fn repo(id: u64, full_name: &str) -> RepoRef {
     RepoRef { id, node_id: format!("R_{id}"), full_name: full_name.into() }
 }
 
-/// GitHub as a table: names (a renamed one answering its new name), ids,
-/// non-repository nodes; every lookup and pin recorded.
 #[derive(Default)]
 pub(crate) struct Fake {
     pub names: BTreeMap<String, RepoRef>,
     pub ids: BTreeMap<u64, RepoRef>,
     pub nodes: BTreeMap<String, RepoRef>,
-    /// A release's path → its `tag_name`.
     pub releases: BTreeMap<String, String>,
-    /// A ref's node id → its full name.
     pub refs: BTreeMap<String, String>,
-    /// A pull request's node id → its head repository's id.
     pub pulls: BTreeMap<String, Option<u64>>,
-    /// A repository's id → its parent's id and whether it's public.
     pub parents: BTreeMap<u64, Option<(u64, bool)>>,
-    /// What [`Lookup::visibility`] resolves; any other name is unresolved.
     pub visible: BTreeMap<String, lists::Visible>,
     pub calls: RefCell<Vec<String>>,
     pub pins: RefCell<Vec<(String, u64)>>,
 }
 
 impl Fake {
-    /// `repo` answering `names` (its current name and older ones).
     pub fn with(mut self, r: RepoRef, names: &[&str]) -> Fake {
         for n in names {
             self.names.insert(n.to_string(), r.clone());
@@ -120,7 +112,6 @@ fn the_pinned_ids_resolve_each_entry_once() {
 
 #[test]
 fn a_renamed_repo_matches_by_both_names_and_goes_to_the_current_one() {
-    // `o/r` was renamed to `N/R`: GitHub's 301 answers the old name with it.
     let fake = Fake::default().with(repo(42, "N/R"), &["o/r", "n/r"]);
     let mut fence = Fence::new(names(&["o/r"]), &BTreeMap::new(), Some((&fake, VIA)));
     assert_eq!(fence.place_name("o/r"), Place::In { current: Some("N/R".into()) });
@@ -131,8 +122,6 @@ fn a_renamed_repo_matches_by_both_names_and_goes_to_the_current_one() {
 
 #[test]
 fn whoever_re_registers_an_old_name_gets_nothing() {
-    // `o/r` was pinned to 42, since renamed to `n/r`; someone else now owns
-    // `o/r` (99).
     let fake = Fake::default().with(repo(42, "n/r"), &["n/r"]).with(repo(99, "o/r"), &["o/r"]);
     let mut fence = Fence::new(names(&["o/r"]), &pinned(&[("o/r", 42)]), Some((&fake, VIA)));
     assert_eq!(fence.place_name("o/r"), Place::In { current: Some("n/r".into()) }, "sent to the pinned repo");
@@ -265,8 +254,6 @@ fn redirects_are_followed_only_on_api_github_com() {
     }
 }
 
-// Over the broker's upstream client, against a local TLS server.
-
 const TOKEN: &str = "REALtoken-gh";
 
 fn fixture(name: &str) -> PathBuf {
@@ -289,7 +276,6 @@ fn reply(status: u16, extra: &str, body: &str) -> Vec<u8> {
 
 const REPO_42: &str = r#"{"id":42,"node_id":"R_42","full_name":"N/R"}"#;
 
-/// GitHub's answers by request line.
 fn github(head: &str, body: &[u8]) -> Vec<u8> {
     let line = head.lines().next().unwrap();
     let path = line.split(' ').nth(1).unwrap();
@@ -341,7 +327,6 @@ impl Rig {
         Rig { dir, upstream: client(), authority: format!("localhost:{port}"), cache: Mutex::default() }
     }
 
-    /// `f` with the live lookup at `now`.
     fn at<T>(&self, now: u64, f: impl FnOnce(&Live<'_>) -> T) -> T {
         let https = Https { upstream: &self.upstream, authority: &self.authority, token: &token };
         let state = self.dir.join("state.toml");
@@ -372,7 +357,6 @@ fn a_rename_is_followed_once_with_the_credential() {
         assert!(head.contains("\r\nAccept: application/vnd.github+json\r\n"), "{head}");
         assert!(head.contains("\r\nUser-Agent: devsandbox-broker\r\n"), "{head}");
     }
-    // Cached under its name, id and node id.
     assert_eq!(rig.at(1001, |l| (l.by_id(&LOCAL, 42), l.node(&LOCAL, "R_42"))), (Some(repo(42, "N/R")), Some(repo(42, "N/R"))));
     assert_eq!(seen.lock().unwrap().len(), 2);
 

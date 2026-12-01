@@ -3,7 +3,17 @@
 //! child, idle until a container changes, instead of a listing on a timer.
 //!
 //! The watcher only says *that* something changed ([`relevant`] lines) and
-//! whether the stream is up; the poll re-lists and works out what.
+//! whether the stream is up; the poll re-lists and works out what. Events from
+//! before a subscribe or during an outage are lost, so every up/down change
+//! wakes a re-list too.
+//!
+//! The child runs in its own process group and is shared with `Drop`, which
+//! kills the group under the slot's lock after setting `stop` (the thread
+//! spawns only under that lock, after checking `stop`): that closes the
+//! stdout the thread's read blocks on, and no child outlives the watcher. An
+//! outage is logged once, and ends once a respawned stream delivers its first
+//! line: a child that starts but exits at once (podman with
+//! `events_logger = "none"`) isn't back.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -15,28 +25,18 @@ use std::time::Duration;
 use crate::runtime::bounded::kill_group;
 use crate::runtime::events::{parse, relevant};
 
-/// Gap between a stream ending (or failing to start) and the next try.
 pub const EVENTS_RETRY: Duration = Duration::from_secs(10);
 
 type Stop = Arc<(Mutex<bool>, Condvar)>;
 
-/// The `serve-events` thread and its child. Dropping it kills the child and
-/// joins the thread.
 pub struct EventWatcher {
     live: Arc<AtomicBool>,
     stop: Stop,
-    /// The current child, shared so `Drop` can kill it: that closes its
-    /// stdout, which is what unblocks the thread's read.
     child: Arc<Mutex<Option<Child>>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl EventWatcher {
-    /// Follow `program argv…` (no argv: no thread, never live). `wake` is
-    /// called on each relevant event and on every up/down change of the
-    /// stream (so a listing follows each subscribe and each loss); `log`
-    /// writes one `serve.log` line; `retry` is the gap before a respawn
-    /// ([`EVENTS_RETRY`]).
     pub fn start(
         program: &str,
         argv: Option<Vec<String>>,
@@ -63,8 +63,6 @@ impl EventWatcher {
         watcher
     }
 
-    /// Whether the event stream's child is running, i.e. changes are being
-    /// pushed. False with no stream, between retries, and after a loss.
     pub fn is_live(&self) -> bool {
         self.live.load(Ordering::Acquire)
     }
@@ -75,11 +73,8 @@ impl Drop for EventWatcher {
         let (lock, cvar) = &*self.stop;
         *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
         cvar.notify_all();
-        // Set before taking the slot: the thread spawns only under the slot's
-        // lock after checking `stop`, so no child can appear after this.
         if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             kill_group(&mut child);
-            // The thread finds the slot empty and won't reap it: do it here.
             let _ = child.wait();
         }
         if let Some(t) = self.thread.take() {
@@ -92,11 +87,7 @@ fn stopped(stop: &(Mutex<bool>, Condvar)) -> bool {
     *stop.0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The thread: spawn, read, and on the end wait `retry` and respawn, until
-/// stopped. The outage is logged once when the stream goes down, and its
-/// end once a respawned stream delivers its first line: a child that starts
-/// but exits at once (podman with `events_logger = "none"`) isn't "back".
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the runtime events child, its retry and liveness, and the stop signal and child slot it shares with its owner")]
 fn follow(
     program: &str,
     argv: &[String],
@@ -116,7 +107,6 @@ fn follow(
             }
             let mut cmd = Command::new(program);
             cmd.args(argv).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-            // Its own group, so `Drop`'s kill reaches anything it forks.
             std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
             match cmd.spawn() {
                 Ok(mut child) => {
@@ -135,7 +125,6 @@ fn follow(
         };
         if let Some(stdout) = stdout {
             live.store(true, Ordering::Release);
-            // Events from before the subscribe are lost: re-list now.
             wake();
             let mut reader = BufReader::new(stdout);
             let mut line = Vec::new();
@@ -154,7 +143,6 @@ fn follow(
                 }
             }
             live.store(false, Ordering::Release);
-            // Reap it, unless `Drop` took it to kill it.
             let status = slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|mut c| {
                 kill_group(&mut c);
                 c.wait()
@@ -162,7 +150,6 @@ fn follow(
             if stopped(stop) {
                 return;
             }
-            // Whatever changed meanwhile goes unpushed: re-list now.
             wake();
             if !down {
                 let how = match status {
@@ -195,7 +182,6 @@ mod tests {
     const START: &str = r#"{"Type":"container","Action":"start","Actor":{"ID":"a","Attributes":{"name":"devsandbox-x"}}}"#;
     const EXEC: &str = r#"{"Type":"container","Action":"exec_start: sh -c true","Actor":{"ID":"a","Attributes":{"name":"devsandbox-x"}}}"#;
 
-    /// A watcher over `sh -c script`, its wakes counted.
     fn watch(script: &str, retry: Duration) -> (EventWatcher, Arc<AtomicUsize>) {
         let wakes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&wakes);
@@ -219,12 +205,11 @@ mod tests {
 
     #[test]
     fn relevant_lines_wake_and_noise_does_not() {
-        // Subscribe (1), START, EXEC (no), START, garbage (no), then blocked.
         let script = format!("printf '%s\\n' '{START}' '{EXEC}' '{START}' 'garbage'; exec sleep 1000");
         let (w, wakes) = watch(&script, Duration::from_secs(60));
         assert!(until(|| wakes.load(Ordering::SeqCst) >= 3));
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+        assert_eq!(wakes.load(Ordering::SeqCst), 3, "subscribe, then the two relevant lines");
         assert!(w.is_live());
     }
 
@@ -239,12 +224,11 @@ mod tests {
             }
         });
         let argv = vec!["-c".to_string(), "exit 3".to_string()];
-        // Hold the wake until the watcher's flag is wired in.
-        let slot = live.lock().unwrap();
+        let wiring = live.lock().unwrap();
         let w = EventWatcher::start("sh", Some(argv), wake, quiet, Duration::from_millis(300));
-        let mut slot = slot;
-        *slot = Some(Arc::clone(&w.live));
-        drop(slot);
+        let mut wiring = wiring;
+        *wiring = Some(Arc::clone(&w.live));
+        drop(wiring);
         let t0 = Instant::now();
         let wait = |rx: &mpsc::Receiver<bool>| rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(wait(&rx), "up on spawn");
@@ -256,15 +240,13 @@ mod tests {
     }
 
     #[test]
-    fn drop_kills_a_blocked_child_promptly() {
-        // Not `exec`: the kill must reach the forked `sleep` holding stdout.
+    fn drop_kills_a_forked_child_holding_stdout_promptly() {
         let (w, wakes) = watch("sleep 1000; true", Duration::from_secs(60));
         assert!(until(|| w.is_live() && wakes.load(Ordering::SeqCst) == 1));
         let t0 = Instant::now();
         drop(w);
         assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
-        // Stopped: no wake for the loss.
-        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1, "a stopped watcher doesn't wake for the loss");
     }
 
     #[test]
@@ -289,8 +271,26 @@ mod tests {
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
     }
 
-    /// Against the real `<runtime> events`: a devsandbox container starting
-    /// wakes the watcher.
+    #[test]
+    fn a_child_that_exits_at_once_never_logs_the_stream_back() {
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn record(line: &str) {
+            LOG.lock().unwrap().push(line.to_string());
+        }
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let wake = Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let argv = Some(vec!["-c".to_string(), "exit 0".to_string()]);
+        let w = EventWatcher::start("sh", argv, wake, record, Duration::from_millis(20));
+        assert!(until(|| wakes.load(Ordering::SeqCst) >= 6), "several respawns");
+        drop(w);
+        let log = LOG.lock().unwrap();
+        assert_eq!(log.iter().filter(|l| l.contains("events ended")).count(), 1, "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("flow again")), "{log:?}");
+    }
+
     #[test_utils::docker_test]
     fn runtime_events_wake_on_a_container_start() -> Result<(), &'static str> {
         let rt = crate::runtime::backend();

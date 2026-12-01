@@ -248,6 +248,40 @@ not repository data.
   `Workflow`, `UserContentEdit`, rulesets, events like
   `CommentDeletedEvent`).
 
+Hand entries that need a reason, by table:
+
+- `OWNED`: the blocking, blocked, parent and sub-issue events name only
+  the other issue, the one path to a repository they have.
+  `CrossReferencedEvent` is owned by its `target`, `MarkedAsDuplicateEvent`
+  by its `duplicate` and `ReferencedEvent` by its `subject` (the timeline
+  each sits in; the source issue or commit is placed on its own).
+  `Comparison` follows `baseTarget`: both targets are in the compared
+  repository, since the marker pass refuses a `headRef` naming another
+  fork. `PackageVersion` follows `package`, so a package without a
+  repository is pruned. `PendingLabelSuggestion` follows its `label`, a
+  repository's.
+- `FREE`: `ContributionCalendar*` and `ContributionsCollection` (a user's
+  counts, private ones only as counts), `IssueType` (an organization's
+  names), `RepositoryCopilotCodeReview*` and `RepositoryInteractionAbility`
+  (a repository's settings, reached under the repository or in the payload
+  of the write updating them, which the write fence places),
+  `RepositoryTopic` (a topic and its URL), `SecurityAdvisory*` (the
+  advisory database is public), `Team` (membership and names; gh shows
+  teams as reviewers).
+- `DENIED`: `AddedToProjectEvent` and `UserBlockedEvent` have no path to
+  the issue whose timeline they are in; `IssueFieldAddedEvent` (an
+  organization's issue fields) likewise; `IssueTypeAddedEvent` likewise
+  and its `intent` holds an agent's rationale about the issue;
+  `PendingAssigneeSuggestion` has no path to its issue; `RepositoryRule`'s
+  source may be an organization or an enterprise; `SponsorsListing` holds
+  billing, payout and contact details next to the public profile;
+  `SubscribedEvent`'s `subscribable` may be a team, which places nothing;
+  `TextMatch` is a fragment of a search hit, on its edge next to the hit's
+  own prune; `ReviewStatusHovercardContext` names a pull request only by
+  the hovercard's argument; `DeploymentReview`, `PullRequestStack`,
+  `UserContentEdit` and `Workflow` have no path to their repository or
+  comment.
+
 The tests in `src/broker/github/schema/tests.rs` fail on a reachable
 object type classified zero or several times (derived and hand tables
 may not overlap), on a hand entry the graph doesn't have, on an `Owned`

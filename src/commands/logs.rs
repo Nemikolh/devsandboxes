@@ -1,3 +1,12 @@
+//! `devsandbox logs`: a container's output verbatim, empty output flagged
+//! rather than silent. `logs --build` prints `crate::build_log`'s file: a pty
+//! log goes to a terminal as it is, anywhere else it is plain text (replayed,
+//! or with escapes stripped as they come when following). `--follow` stops
+//! once the record is gone or no longer in flight, after printing what's
+//! left. [`render_logs`], [`in_flight`] and [`FOLLOW_POLL`] are shared with
+//! the re-run on a machine (`machines::cli::calls`); the daemon's
+//! `instances.buildLog` pages use the same in-flight rule.
+
 use std::io::{IsTerminal, Read, Seek, Write};
 use std::time::Duration;
 
@@ -7,13 +16,8 @@ use super::{resolve_container, resolve_instance};
 use crate::runtime::backend;
 use crate::state::{PhaseView, State};
 
-/// How often `--follow` checks for new output and whether the build ended
-/// (a machine's follow too: `machines::cli::calls`).
 pub(crate) const FOLLOW_POLL: Duration = Duration::from_millis(500);
 
-/// Print the last `lines` lines of a container's stdout+stderr. Mirrors the
-/// TUI logs modal: empty output is flagged rather than silent. Logs are shown
-/// verbatim (no coloring).
 pub fn logs(name: &str, lines: usize) -> Result<()> {
     let state = State::load()?;
     let container = resolve_container(&state, name)?;
@@ -22,22 +26,10 @@ pub fn logs(name: &str, lines: usize) -> Result<()> {
     Ok(())
 }
 
-/// What `logs` prints of a container's output `out` (one `println` of it),
-/// shared with the re-run on a machine (`machines::cli::calls`).
 pub(crate) fn render_logs(out: &str) -> &str {
     if out.trim().is_empty() { "(no log output)" } else { out }
 }
 
-/// `logs --build`: print an instance's build log (`crate::build_log`).
-/// `follow` keeps printing what's appended while the instance is in flight,
-/// and stops once it isn't (done, failed, interrupted) or its record is gone
-/// (rolled back, removed), after printing what's left.
-///
-/// A pty log (`# tty` header) goes to a terminal as it is, colours and
-/// redraws and all. Anywhere else it's plain text: replayed
-/// (`build_log::replay_file`, the whole file, redraws collapsed), or, when
-/// following, with its escapes stripped as they come (`build_log::Strip`;
-/// redrawn lines repeat).
 pub fn build_log(name: &str, follow: bool) -> Result<()> {
     let state = State::load()?;
     let key = resolve_instance(&state, name)?;
@@ -46,8 +38,6 @@ pub fn build_log(name: &str, follow: bool) -> Result<()> {
     let mut file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // An instance not built since build logs, or one only ever
-            // started by autostart (in-process, unlogged).
             bail!("`{key}` has no build log (no {})", path.display())
         }
         Err(e) => return Err(e).with_context(|| format!("cannot open {}", path.display())),
@@ -65,8 +55,6 @@ pub fn build_log(name: &str, follow: bool) -> Result<()> {
     }
     file.rewind().with_context(|| format!("cannot read {}", path.display()))?;
     let mut strip = tty.map(|_| crate::build_log::Strip::default());
-    // Kept open while following: a rotation or `rm` moves or unlinks the
-    // path, not the file this reads.
     let mut drain = |file: &mut std::fs::File| -> Result<()> {
         match &mut strip {
             None => {
@@ -92,7 +80,6 @@ pub fn build_log(name: &str, follow: bool) -> Result<()> {
             .find(|i| i.instance_id == instance_id)
             .map(|i| i.phase_view());
         if !in_flight(view.as_ref()) {
-            // Whatever the command wrote before it recorded its end.
             return drain(&mut file);
         }
         std::thread::sleep(FOLLOW_POLL);
@@ -100,9 +87,6 @@ pub fn build_log(name: &str, follow: bool) -> Result<()> {
     }
 }
 
-/// Whether `--follow` waits on: the record exists (`Some`) and its phase is in
-/// flight. Done (`Some(None)`), failed and gone (`None`) all end it. The
-/// daemon's `instances.buildLog` pages say the same (`serve::api`).
 pub(crate) fn in_flight(view: Option<&Option<PhaseView>>) -> bool {
     matches!(view, Some(Some(PhaseView::InFlight(_))))
 }
@@ -110,6 +94,12 @@ pub(crate) fn in_flight(view: Option<&Option<PhaseView>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_output_is_flagged_not_silent() {
+        assert_eq!(render_logs(" \n"), "(no log output)");
+        assert_eq!(render_logs("a\n"), "a\n");
+    }
 
     #[test]
     fn follow_stops_unless_the_record_is_in_flight() {

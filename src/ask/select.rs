@@ -1,4 +1,8 @@
-//! A list of answers, one picked with the arrows, a hotkey or Enter.
+//! A list of answers, one picked with the arrows, a hotkey or Enter. The
+//! cursor clamps at both ends rather than wrapping: a held arrow never lands
+//! on the answer at the other end, and `Review` needs "up on the first
+//! choice" to mean leaving the list. `k`/`j` move unless a choice claims them
+//! as its hotkey.
 
 use super::Key;
 use super::style::Style;
@@ -33,9 +37,6 @@ pub enum Outcome {
     Cancelled,
 }
 
-/// The cursor clamps at both ends rather than wrapping: a held arrow
-/// never lands on the answer at the other end, and `Review` needs "up on
-/// the first choice" to mean leaving the list.
 #[derive(Clone, Debug)]
 pub struct Select {
     question: String,
@@ -70,7 +71,6 @@ impl Select {
         self.choices.iter().position(|choice| choice.key.map(|k| k.to_ascii_lowercase()) == Some(c))
     }
 
-    /// `k`/`j` move unless a choice claims them as its hotkey.
     pub(super) fn is_up(&self, key: Key) -> bool {
         key == Key::Up || (key == Key::Char('k') && self.hotkey_index('k').is_none())
     }
@@ -97,9 +97,6 @@ impl Select {
         }
     }
 
-    /// The question, then one line per choice; the cursor's line is
-    /// `1 + cursor()`. `focused` off hides the cursor (focus is elsewhere
-    /// in a `Review`).
     pub fn lines(&self, style: Style, focused: bool) -> Vec<String> {
         let mut lines = vec![question_line(&self.question, style)];
         for (i, choice) in self.choices.iter().enumerate() {
@@ -117,7 +114,6 @@ pub(super) fn question_line(question: &str, style: Style) -> String {
     format!("{} {}", style.accent("?"), style.heading(question))
 }
 
-/// `label [k]  hint`, shared by the widget and the plain fallback.
 pub(super) fn choice_text(choice: &Choice, style: Style, bold: bool) -> String {
     let mut text = if bold { style.heading(&choice.label) } else { choice.label.clone() };
     if let Some(k) = choice.key {

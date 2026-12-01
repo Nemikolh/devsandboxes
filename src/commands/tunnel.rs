@@ -10,6 +10,17 @@
 //! handshake and mux right after the header line. This side reads the
 //! header byte by byte (nothing past its newline is consumed) and hands the
 //! rest of the stream to `bridge::attach`.
+//!
+//! The header line is `devsandbox-tunnel <version> <json>`: lines before it
+//! are skipped, the magic may follow noise on its line (a motd without a
+//! final newline), and a reader refuses any version but its own. It waits at
+//! most 10 s, the far side's route resolution (a helper install included).
+//! A `Route` header's `helper` says the port lives in the container the
+//! bridge runs in, so the far helper can say who listens; otherwise (a
+//! via-instance route) the process stays unknown and the engine's probe is
+//! the caller's (`None` for remote). The opener asks its [`TunnelVia`] per
+//! spawn, so a removed registry entry is the bridge's error, and a stream that
+//! ends is a bridge that's done, as a dead child is.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -24,37 +35,20 @@ use crate::devsbd::bridge::{self, Bridge};
 use crate::devsbd::forward::{Opened, Opener, ProcessLookup, Route};
 use crate::serve::machines::ssh::{self, SkipError};
 
-/// What starts the header line; lines before it are skipped, and it may
-/// follow other bytes on its line.
 const MAGIC: &str = "devsandbox-tunnel";
 
-/// The header's format version, after the magic. Bumped only on an
-/// incompatible change; a reader refuses any other.
 const VERSION: u32 = 1;
 
-/// How much a reader takes before giving up on a header: noise and the line
-/// itself together.
 const HEADER_LIMIT: usize = 64 * 1024;
 
-/// How long the remote opener waits for the header: the far side's route
-/// resolution (a helper install included). Matches the engine's handshake
-/// wait.
 const HEADER_WAIT: Duration = Duration::from_secs(10);
 
-/// How often the remote opener checks `stop` while it waits.
 const STOP_POLL: Duration = Duration::from_millis(50);
 
-/// The one line a machine's `TUNNEL` stream starts with, before the
-/// bridge's bytes: `devsandbox-tunnel 1 <json>\n`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Header {
-    /// The route couldn't be resolved there: why, as the far side says it.
     Error { error: String },
-    /// The route, resolved there: its label, what the far helper dials, the
-    /// helper's hash (informational, for the Hello) and whether the port
-    /// lives in the container the bridge runs in (`helper`: its helper can
-    /// say who listens; not for a via-instance route).
     Route {
         label: String,
         host: String,
@@ -67,7 +61,6 @@ pub enum Header {
 }
 
 impl Header {
-    /// The header of a [`resolve`]: the route, or why there is none.
     pub fn of(route: &Result<Route, String>) -> Header {
         match route {
             Ok(route) => Header::of_route(route),
@@ -75,7 +68,6 @@ impl Header {
         }
     }
 
-    /// The header of a route resolved on this host.
     fn of_route(route: &Route) -> Header {
         Header::Route {
             label: route.label.clone(),
@@ -86,7 +78,6 @@ impl Header {
         }
     }
 
-    /// The header as its line, newline included.
     pub fn line(&self) -> String {
         let json = serde_json::to_string(self).expect("a header serializes");
         format!("{MAGIC} {VERSION} {json}\n")
@@ -95,12 +86,8 @@ impl Header {
 
 #[derive(Debug)]
 pub enum HeaderError {
-    /// The stream ended first: the far side never got to write one (the
-    /// link refused the stream, or it went away).
     Eof,
-    /// [`HEADER_LIMIT`] bytes and no header.
     TooLong,
-    /// A header line that doesn't parse (another version, garbage).
     Bad(String),
     Io(io::Error),
 }
@@ -116,10 +103,6 @@ impl std::fmt::Display for HeaderError {
     }
 }
 
-/// Read the header from `r`, one byte at a time so nothing past its newline
-/// is taken (the bridge's handshake follows). Lines without the magic are
-/// skipped; the magic may follow noise on its line (a motd without a final
-/// newline). Bounded by [`HEADER_LIMIT`].
 pub fn read_header(r: &mut impl Read) -> Result<Header, HeaderError> {
     ssh::skip_lines(r, HEADER_LIMIT, &mut None, parse_line).map_err(|e| match e {
         SkipError::Eof => HeaderError::Eof,
@@ -129,7 +112,6 @@ pub fn read_header(r: &mut impl Read) -> Result<Header, HeaderError> {
     })
 }
 
-/// One line: `Ok(None)` when it's noise.
 fn parse_line(line: &[u8]) -> Result<Option<Header>, HeaderError> {
     let line = String::from_utf8_lossy(line);
     let Some(at) = line.find(&format!("{MAGIC} ")) else { return Ok(None) };
@@ -143,14 +125,10 @@ fn parse_line(line: &[u8]) -> Result<Option<Header>, HeaderError> {
     serde_json::from_str(json).map(Some).map_err(|e| HeaderError::Bad(format!("bad tunnel header: {e}")))
 }
 
-/// What a machine's `TUNNEL` stream is asked, its first line (`{"root",
-/// "instance"?, "service"?, "port"}`, JSON, then `\n`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    /// The config root there (absolute).
     pub root: PathBuf,
-    /// An instance, as `resolve_instance` takes a name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,13 +137,11 @@ pub struct Request {
 }
 
 impl Request {
-    /// The request as its line, newline included.
     pub fn line(&self) -> String {
         let json = serde_json::to_string(self).expect("a request serializes");
         format!("{json}\n")
     }
 
-    /// One line (its `\n` or `\r\n` optional) back as a request.
     pub fn parse(line: &[u8]) -> Result<Request, String> {
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -173,10 +149,6 @@ impl Request {
     }
 }
 
-/// The route to `port` of `instance` (a name, as `resolve_instance` takes
-/// it, among the instances `load` gives) and/or `service` in the config at
-/// `dir`: what a machine's `TUNNEL` stream writes the [`Header`] of
-/// (`serve::fleet::tunnel`).
 pub fn resolve(
     dir: PathBuf,
     instance: Option<String>,
@@ -197,26 +169,13 @@ pub fn resolve(
     port::resolver_in(dir, key, service, port, load)()
 }
 
-/// How one spawn of a remote forward's bridge reaches its machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Via {
-    /// A machine whose link sockets are in the socket dir `dir`: one
-    /// `TUNNEL` stream through its link, else its route
-    /// (`fleet::route::connect`), and send `request`.
     Fleet { dir: PathBuf, request: Request },
 }
 
-/// Says a remote forward's [`Via`]; called on every spawn.
 pub type TunnelVia = Box<dyn Fn() -> Result<Via, String> + Send + Sync>;
 
-/// The opener of a forward into `machine`'s instance or service: `via()`
-/// (asked per spawn, so a removed registry entry is the bridge's error),
-/// then open its `TUNNEL` stream, read the [`Header`], then run the bridge
-/// over the rest of its bytes (`bridge::attach`; a stream that ends is a
-/// bridge that's done, as a dead child is). The route shows as
-/// `<machine>/<label>`; the far helper answers the listening-process lookup
-/// when the header says the port lives in its container, else it stays
-/// unknown (the engine's probe fallback is the caller's: `None` for remote).
 pub fn remote_opener(machine: String, via: TunnelVia) -> Opener {
     Box::new(move |stop| match via()? {
         Via::Fleet { dir, request } => open_fleet(&machine, &dir, &request, stop),
@@ -230,8 +189,6 @@ enum Waited<T> {
     ReaderDied,
 }
 
-/// Wait up to [`HEADER_WAIT`] for the header reader's answer on `rx`,
-/// checking `stop` every [`STOP_POLL`].
 fn wait_header<T>(rx: &mpsc::Receiver<T>, stop: &AtomicBool) -> Waited<T> {
     let deadline = Instant::now() + HEADER_WAIT;
     loop {
@@ -250,9 +207,6 @@ fn wait_header<T>(rx: &mpsc::Receiver<T>, stop: &AtomicBool) -> Waited<T> {
     }
 }
 
-/// [`Via::Fleet`]: connect to `machine` from socket dir `dir`, send
-/// `request`'s line, read the worker's [`Header`], then attach the bridge
-/// to the stream itself.
 fn open_fleet(machine: &str, dir: &Path, request: &Request, stop: &AtomicBool) -> Result<(Opened, Bridge), String> {
     let stream = crate::serve::fleet::route::connect(dir, machine, crate::devsbd::proto::channel::TUNNEL)
         .map_err(|e| format!("machine `{machine}`: {e}"))?;
@@ -272,7 +226,6 @@ fn open_fleet(machine: &str, dir: &Path, request: &Request, stop: &AtomicBool) -
         return Err(format!("cannot start the tunnel's reader: {e}"));
     }
     let give_up = |why: String| {
-        // Ends the reader's read.
         let _ = stream.shutdown(std::net::Shutdown::Both);
         Err(why)
     };
@@ -346,7 +299,6 @@ mod tests {
         let mut r = stream.as_bytes();
         assert_eq!(read_header(&mut r).unwrap(), route_header());
         assert_eq!(r, b"BRIDGE", "the bridge's bytes stay unread");
-        // CRLF on the header line itself.
         let crlf = route_header().line().replace('\n', "\r\n");
         assert_eq!(read_header(&mut crlf.as_bytes()).unwrap(), route_header());
     }
@@ -372,12 +324,10 @@ mod tests {
         assert_eq!(bad(&AtomicBool::new(false)).err().as_deref(), Some("no machine `box`"));
     }
 
-    /// The far side stays silent: the opener gives up once stopped.
     #[test]
     fn a_silent_tunnel_gives_up_when_stopped() {
         let (socket, worker) = fake_worker("silent", |s, _| {
             let mut sink = [0u8; 1];
-            // Until the opener gives up and shuts its end.
             let _ = (&s).read(&mut sink);
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -411,8 +361,6 @@ mod tests {
         }
     }
 
-    /// A socket in a fresh dir whose one connection `worker` takes, with
-    /// the request line it read.
     fn fake_worker(
         tag: &str,
         worker: impl FnOnce(UnixStream, Request) + Send + 'static,
@@ -436,7 +384,6 @@ mod tests {
         (socket, t)
     }
 
-    /// `socket`'s dir is the socket dir (`socket` is `fleet-lap.sock` there).
     fn fleet(socket: &Path, request: &Request) -> TunnelVia {
         let (dir, request) = (socket.parent().unwrap().to_path_buf(), request.clone());
         Box::new(move || Ok(Via::Fleet { dir: dir.clone(), request: request.clone() }))
@@ -446,9 +393,6 @@ mod tests {
         Request { root: "/worker/fleet/control_plane/cfg".into(), instance: Some("web".into()), service: None, port: 3000 }
     }
 
-    /// The worker's route header, then its end of the bridge handshake; it
-    /// reads the host's first frame (its caps) and goes away: the bridge
-    /// came up, then is seen dead.
     #[test]
     fn a_fleet_tunnel_runs_the_bridge_on_its_stream_and_a_closed_stream_ends_it() {
         use crate::devsbd::proto::{self, caps};
@@ -482,13 +426,11 @@ mod tests {
         assert_eq!(got.err().as_deref(), Some("no instance `web` in /worker/fleet/control_plane/cfg"));
         worker.join().unwrap();
 
-        // The link refused the stream (or the worker went away): no header.
         let (socket, worker) = fake_worker("closed", |_, _| {});
         let got = remote_opener("lap".into(), fleet(&socket, &web_request()))(&AtomicBool::new(false));
         assert_eq!(got.err().as_deref(), Some("lap: the tunnel ended before its header"));
         worker.join().unwrap();
 
-        // No link: no socket.
         std::fs::remove_file(&socket).unwrap();
         let got = remote_opener("lap".into(), fleet(&socket, &web_request()))(&AtomicBool::new(false));
         let e = got.err().unwrap();
@@ -496,11 +438,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(socket.parent().unwrap());
     }
 
-    /// Docker-gated: a forward through the remote opener over a fake
-    /// machine's link socket, whose end of each stream writes a header,
-    /// then runs the bridge into the container on the rest of it, as
-    /// `serve::fleet::tunnel` does. The echo round-trips and the listening
-    /// process comes from the helper over that stream.
     #[test_utils::docker_test(helper)]
     fn forwards_through_a_tunnel_with_docker() -> Result<(), &'static str> {
         use std::os::fd::OwnedFd;
@@ -528,8 +465,6 @@ mod tests {
             let socket = dir.join("fleet-box.sock");
             let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
             let container = name.clone();
-            // Every stream the forward opens (it may reopen one): the request
-            // line, the header, then the bridge on the stream's fd.
             std::thread::spawn(move || {
                 for s in listener.incoming().flatten() {
                     let mut byte = [0u8; 1];
@@ -576,7 +511,6 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(200));
             }
             assert!(round_tripped, "echo did not round-trip");
-            // The first probe may beat `nc`'s bind; the next is 10 s later.
             let deadline = Instant::now() + Duration::from_secs(15);
             let found = loop {
                 if let Some(p) = forward.status().process {

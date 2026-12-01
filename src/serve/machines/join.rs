@@ -12,17 +12,19 @@
 //! | control plane K | control plane K | an extra link in the same fleet |
 //! | control plane K | control plane L | refused, naming both |
 //!
-//! `--control-plane` (fleet plan decision 36) only chooses the control plane of a new fleet:
-//! with either end in a fleet it is refused unless the machine already is
-//! the control plane, since moving the role is `machine control-plane`'s.
+//! `--control-plane` only chooses the control plane of a new fleet: with
+//! either end in a fleet it is refused unless the machine already is the
+//! control plane, since moving the role is `machine control-plane`'s.
 //!
-//! Names (fleet plan decisions 2 and 35): the machine is registered under
-//! its member name; `--name` renames it only while it joins by this add.
-//! The joining side's name must be new to the fleet it joins.
+//! Names: the machine is registered under its member name; `--name` renames
+//! it only while it joins by this add. The joining side's name must be new
+//! to the fleet it joins, and is always written to it, pinned so a later
+//! hostname change can't rename a member the fleet knows by name.
 //!
-//! Neither end's `control_plane` is written from the plan: [`logs`] says what each
-//! end's membership log becomes (decisions 48-50), and each end's `control_plane`
-//! follows the log it adopts (`fleet::membership_api::adopt`).
+//! Neither end's `control_plane` is written from the plan: [`logs`] says
+//! what each end's membership log becomes, every check made on both ends'
+//! logs before anything is written, and each end's `control_plane` follows
+//! the log it adopts (`fleet::membership_api::adopt`).
 
 use serde::{Deserialize, Serialize};
 
@@ -32,41 +34,28 @@ use crate::serve::fleet::member::{CONTROL_PLANE_SELF, ControlPlane, check_member
 use crate::serve::fleet::membership::{self, Compare, Log, Op, Stored};
 use crate::serve::fleet::membership_api::{Own, adopt_into, can_sign, lists, sign_into};
 
-/// This host's side: its member name, its control plane, and the names of the
-/// machines it knows (registry and inbound neighbors).
 pub struct This<'a> {
     pub name: &'a str,
     pub control_plane: &'a ControlPlane,
     pub known: &'a [String],
 }
 
-/// The machine's side, as its `member.get` and `machines.list` over the
-/// add-time probe answer: `name` is `None` when it has none (no `name` and
-/// a hostname that isn't one).
 pub struct Target<'a> {
-    /// What messages call it (the typed target).
     pub label: &'a str,
     pub name: Option<&'a str>,
     pub control_plane: &'a ControlPlane,
     pub known: &'a [String],
 }
 
-/// What the add does, every check passed.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// The registry name: the machine's member name once the add is done.
     pub name: String,
-    /// The machine's `member.set {name}`, when it joins.
     pub target_set: Option<TargetSet>,
     pub fleet: Fleet,
 }
 
-/// The machine's `member.set {name}`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TargetSet {
-    /// Its member name, always written: `--name`, or the name it goes by
-    /// now, pinned so a later hostname change can't rename a member the
-    /// fleet knows by name.
     pub name: String,
 }
 
@@ -92,7 +81,6 @@ pub enum Joined {
     Same,
 }
 
-/// A control plane as a name: `self` is the member's own.
 fn resolve(control_plane: &ControlPlane, own: Option<&str>) -> Option<String> {
     match control_plane {
         ControlPlane::None => None,
@@ -101,8 +89,6 @@ fn resolve(control_plane: &ControlPlane, own: Option<&str>) -> Option<String> {
     }
 }
 
-/// The join rule over both sides, `--name` (`asked`) and `--control-plane`
-/// (`target_control_plane`: the machine is to be the control plane).
 pub fn plan(this: &This, target: &Target, asked: Option<&str>, target_control_plane: bool) -> Result<Plan, ApiError> {
     let label = target.label;
     if let Some(asked) = asked {
@@ -162,9 +148,6 @@ pub fn plan(this: &This, target: &Target, asked: Option<&str>, target_control_pl
     }
 }
 
-/// One end of an add as [`logs`] sees it: its member name once the add is
-/// done, its key (the machine's as the user confirmed it), and its stored
-/// membership log.
 pub struct Side<'a> {
     pub name: &'a str,
     pub key: PublicKey,
@@ -177,21 +160,13 @@ impl Side<'_> {
     }
 }
 
-/// What the add does to the membership logs.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Logs {
-    /// Both ends adopt this (`new`: the genesis and the machine's `add`
-    /// signed here; `target`: the machine's `add`, or its introduction,
-    /// signed here).
     Both(Stored),
-    /// `this`: the machine lets this host in (`membership.sign` there), and
-    /// this host adopts its answer.
     Signed,
-    /// `same`: each end adopts the other's.
     Exchange,
 }
 
-/// A fleet made before member keys: no log to sign into (decision 52).
 fn no_log(who: &str, control_plane: &str) -> ApiError {
     ApiError::failed(format!(
         "{who} is in `{control_plane}`'s fleet but holds no membership log (a fleet made before member keys): make the fleet again \
@@ -199,10 +174,6 @@ fn no_log(who: &str, control_plane: &str) -> ApiError {
     ))
 }
 
-/// The membership logs for `fleet` (the plan's), this host signing with
-/// `signer` (`this.key`'s), every check made on both ends' logs before
-/// anything is written: what each end adopts must take on its log and list
-/// it. `label` names the machine in messages.
 pub fn logs(fleet: &Fleet, this: &Side, signer: &impl Signer, target: &Side, label: &str) -> Result<Logs, ApiError> {
     let both = |next: Stored| -> Result<Logs, ApiError> {
         adopt_into(this.stored, &next, &this.own())?;
@@ -211,8 +182,6 @@ pub fn logs(fleet: &Fleet, this: &Side, signer: &impl Signer, target: &Side, lab
     };
     match fleet.joined {
         Joined::New => {
-            // Decision 48: the host running the fleet-creating add is the
-            // authority, whichever end is the control plane.
             let invalid = |e: anyhow::Error| ApiError::invalid(format!("{e:#}"));
             let mut log = Log::default();
             log.append(Op::genesis(this.name, this.key, &fleet.control_plane).map_err(ApiError::internal)?, this.name, signer).map_err(invalid)?;
@@ -258,14 +227,11 @@ pub fn logs(fleet: &Fleet, this: &Side, signer: &impl Signer, target: &Side, lab
     }
 }
 
-/// `e` as the machine's refusal.
 fn on(label: &str, mut e: ApiError) -> ApiError {
     e.message = format!("{label}: {}", e.message);
     e
 }
 
-/// A machine already in fleet `k` keeps its member name: `--name` must say
-/// it.
 fn fixed_name(target: &Target, asked: Option<&str>, k: &str) -> Result<String, ApiError> {
     let label = target.label;
     let Some(name) = target.name else {
@@ -279,7 +245,6 @@ fn fixed_name(target: &Target, asked: Option<&str>, k: &str) -> Result<String, A
     }
 }
 
-/// A machine joining by this add: `--name`, else its member name.
 fn joining_name(target: &Target, asked: Option<&str>) -> Result<String, ApiError> {
     match (asked, target.name) {
         (Some(asked), _) => Ok(asked.to_string()),
@@ -291,7 +256,6 @@ fn joining_name(target: &Target, asked: Option<&str>) -> Result<String, ApiError
     }
 }
 
-/// The machine's name isn't this host's.
 fn not_this(this: &This, label: &str, name: &str, renamable: bool) -> Result<(), ApiError> {
     if name != this.name {
         return Ok(());
@@ -300,7 +264,6 @@ fn not_this(this: &This, label: &str, name: &str, renamable: bool) -> Result<(),
     Err(ApiError::invalid(format!("{label}'s member name `{name}` is this host's too: {hint}")))
 }
 
-/// A joining `name` isn't control plane `k`'s nor one of `known`.
 fn new_to(name: &str, k: &str, known: &[String], label: &str, renamable: bool) -> Result<(), ApiError> {
     if name != k && !known.iter().any(|n| n == name) {
         return Ok(());
@@ -321,13 +284,10 @@ mod tests {
         ControlPlane::Other(k.into())
     }
 
-    /// `plan` with this host `lap` (knowing `this_known`) and the machine
-    /// `box` (or `target_name`) at `me@box`, knowing `target_known`.
     fn run(this_control_plane: ControlPlane, target_name: Option<&str>, target_control_plane: ControlPlane, asked: Option<&str>) -> Result<Plan, ApiError> {
         run_control_plane(this_control_plane, target_name, target_control_plane, asked, false)
     }
 
-    /// `run` with `--control-plane` as `make_control_plane`.
     fn run_control_plane(this_control_plane: ControlPlane, target_name: Option<&str>, target_control_plane: ControlPlane, asked: Option<&str>, make_control_plane: bool) -> Result<Plan, ApiError> {
         let (this_known, target_known) = (names(&["old"]), names(&["peer"]));
         let this = This { name: "lap", control_plane: &this_control_plane, known: &this_known };
@@ -352,10 +312,9 @@ mod tests {
                 }
             );
         }
-        // `--name` renames it as it joins; it may have no name of its own.
         for own in [Some("box"), None] {
             let p = run(other("k"), own, ControlPlane::None, Some("b2")).unwrap();
-            assert_eq!(p.name, "b2");
+            assert_eq!(p.name, "b2", "--name renames it as it joins, with a name of its own or none");
             assert_eq!(p.target_set, Some(TargetSet { name: "b2".into() }));
         }
         let p = run(other("k"), Some("box"), ControlPlane::None, Some("box")).unwrap();
@@ -364,9 +323,12 @@ mod tests {
 
     #[test]
     fn this_host_joins_the_machines_fleet() {
-        // Its control plane `self`: the control plane is the machine, by its member name.
         let p = run(ControlPlane::None, Some("box"), ControlPlane::This, None).unwrap();
-        assert_eq!(p, Plan { name: "box".into(), target_set: None, fleet: Fleet { control_plane: "box".into(), joined: Joined::This } });
+        assert_eq!(
+            p,
+            Plan { name: "box".into(), target_set: None, fleet: Fleet { control_plane: "box".into(), joined: Joined::This } },
+            "its control plane `self`: the control plane is the machine, by its member name"
+        );
         let p = run(ControlPlane::None, Some("box"), other("k"), Some("box")).unwrap();
         assert_eq!((p.target_set, p.fleet), (None, Fleet { control_plane: "k".into(), joined: Joined::This }));
     }
@@ -396,7 +358,6 @@ mod tests {
                 fleet: Fleet { control_plane: "box".into(), joined: Joined::New },
             }
         );
-        // Named as a joining machine is: `--name`, else its own.
         let p = run_control_plane(ControlPlane::None, None, ControlPlane::None, Some("srv"), true).unwrap();
         assert_eq!((p.target_set.unwrap().name, p.fleet.control_plane), ("srv".into(), "srv".into()));
         assert!(message(run_control_plane(ControlPlane::None, None, ControlPlane::None, None, true)).ends_with("pass --name"));
@@ -406,7 +367,6 @@ mod tests {
 
     #[test]
     fn control_plane_in_a_fleet_needs_the_machine_to_be_its_control_plane() {
-        // Refused whichever end is in a fleet, the machine not its control plane.
         for (this, target, m) in [
             (ControlPlane::This, ControlPlane::None, "--control-plane: this host is in `lap`'s fleet and me@box isn't its control plane"),
             (other("k"), ControlPlane::None, "--control-plane: this host is in `k`'s fleet and me@box isn't its control plane"),
@@ -417,7 +377,6 @@ mod tests {
             assert_eq!(e.code, "denied");
             assert_eq!(e.message, format!("{m}; move the control-plane role with `devsandbox machine control-plane <m>` instead"));
         }
-        // The machine is the control plane: the table as without `--control-plane`.
         for this in [ControlPlane::None, other("box")] {
             assert_eq!(run_control_plane(this.clone(), Some("box"), ControlPlane::This, None, true).unwrap(), run(this, Some("box"), ControlPlane::This, None).unwrap());
         }
@@ -442,23 +401,17 @@ mod tests {
 
     #[test]
     fn names_are_checked() {
-        // In a fleet: `--name` must be its name.
         let m = message(run(ControlPlane::None, Some("box"), other("k"), Some("b2")));
         assert_eq!(m, "me@box is in `k`'s fleet as `box`: pass --name box, or no --name");
         assert!(message(run(other("k"), Some("box"), other("k"), Some("b2"))).contains("as `box`"));
         assert!(message(run(ControlPlane::None, None, other("k"), None)).contains("no member name"));
         assert!(message(run(ControlPlane::None, None, ControlPlane::This, None)).contains("no member name"));
-        // Joining: a name or `--name`; never `self`.
         assert!(message(run(ControlPlane::None, None, ControlPlane::None, None)).ends_with("pass --name"));
         assert_eq!(run(ControlPlane::None, Some("box"), ControlPlane::None, Some("self")).unwrap_err().code, "invalid");
         assert_eq!(run(ControlPlane::None, Some("box"), ControlPlane::None, Some("a/b")).unwrap_err().code, "invalid");
-        // Never this host's name, in any row.
         for (this, target) in [(ControlPlane::None, ControlPlane::None), (ControlPlane::This, ControlPlane::None), (ControlPlane::None, other("k")), (other("k"), other("k"))] {
-            assert!(message(run(this, Some("lap"), target, None)).contains("`lap` is this host's too"));
+            assert!(message(run(this, Some("lap"), target, None)).contains("`lap` is this host's too"), "never this host's name, in any row");
         }
-        // The joiner's name is new to the fleet it joins: this host's
-        // machines and control plane when the machine joins, the machine's when this
-        // host does.
         for (this, known) in [(ControlPlane::None, "old"), (other("k"), "old"), (other("k"), "k")] {
             let m = message(run(this, Some(known), ControlPlane::None, None));
             assert!(m.contains(&format!("`{known}` (me@box) is already a member")) && m.ends_with("pass --name"), "{m}");
@@ -487,9 +440,7 @@ mod tests {
             key(n).public_key()
         }
 
-        /// `k`'s fleet (key 7) with member `m` (key 8), which introduces
-        /// `name` (key `n`): capped there.
-        fn capped(name: &str, n: u8) -> Stored {
+        fn capped_introduced_by_member_m_of_ks_fleet(name: &str, n: u8) -> Stored {
             let s = made("k", &key(7), "k", &[("m", pk(8))]);
             sign_into(&s, &Own { name: "m", key: pk(8), next: None }, &key(8), name, &pk(n)).unwrap()
         }
@@ -498,8 +449,6 @@ mod tests {
             Fleet { control_plane: control_plane.into(), joined }
         }
 
-        /// [`logs`] with this host `lap` (key 1, holding `this`) and the
-        /// machine `box` (key 2, holding `target`).
         fn run(fleet: Fleet, this: &Stored, target: &Stored) -> Result<Logs, ApiError> {
             let this_side = Side { name: "lap", key: pk(1), stored: this };
             let target_side = Side { name: "box", key: pk(2), stored: target };
@@ -522,28 +471,23 @@ mod tests {
                 assert_eq!((&m.authority, m.control_plane.as_str(), m.head.len), (&("lap".to_string(), pk(1)), control_plane, 2));
                 assert_eq!(m.key_of("box"), Some(pk(2)));
             }
-            // A stale log on either end: another fleet's, refused.
-            let stale = made("x", &key(9), "x", &[("lap", pk(1)), ("box", pk(2))]);
-            assert_eq!(run(f("lap", Joined::New), &stale, &none).unwrap_err().code, "denied");
-            let e = run(f("lap", Joined::New), &none, &stale).unwrap_err();
+            let another_fleets_stale_log = made("x", &key(9), "x", &[("lap", pk(1)), ("box", pk(2))]);
+            assert_eq!(run(f("lap", Joined::New), &another_fleets_stale_log, &none).unwrap_err().code, "denied");
+            let e = run(f("lap", Joined::New), &none, &another_fleets_stale_log).unwrap_err();
             assert!(e.code == "denied" && e.message.starts_with("me@box: "), "{}", e.message);
         }
 
         #[test]
         fn the_machine_joining_is_added_or_introduced_here() {
             let none = Stored::default();
-            // This host the authority: an `add`.
             let ours = made("lap", &key(1), "lap", &[]);
             let s = both(run(f("lap", Joined::Target), &ours, &none));
-            assert_eq!((s.log.head().len, s.log.membership().unwrap().key_of("box")), (2, Some(pk(2))));
-            // A member: an introduction, the log as it was.
+            assert_eq!((s.log.head().len, s.log.membership().unwrap().key_of("box")), (2, Some(pk(2))), "this host the authority: an `add`");
             let ours = made("k", &key(7), "k", &[("lap", pk(1))]);
             let s = both(run(f("k", Joined::Target), &ours, &none));
-            assert_eq!(s.log, ours.log);
+            assert_eq!(s.log, ours.log, "a member: an introduction, the log as it was");
             assert_eq!((s.introductions[0].name.as_str(), s.introductions[0].introducer.as_str()), ("box", "lap"));
-            // Capped here: refused.
-            assert_eq!(run(f("k", Joined::Target), &capped("lap", 1), &none).unwrap_err().code, "denied");
-            // No log here (a fleet made before keys).
+            assert_eq!(run(f("k", Joined::Target), &capped_introduced_by_member_m_of_ks_fleet("lap", 1), &none).unwrap_err().code, "denied");
             let e = run(f("k", Joined::Target), &none, &none).unwrap_err();
             assert!(e.code == "failed" && e.message.contains("no membership log"), "{}", e.message);
         }
@@ -555,14 +499,12 @@ mod tests {
             assert_eq!(run(f("box", Joined::This), &none, &theirs), Ok(Logs::Signed));
             let e = run(f("box", Joined::This), &none, &none).unwrap_err();
             assert!(e.code == "failed" && e.message.starts_with("me@box is in `box`'s fleet but holds no membership log"), "{}", e.message);
-            // The machine capped, or this host's name taken there.
-            let e = run(f("k", Joined::This), &none, &capped("box", 2)).unwrap_err();
+            let e = run(f("k", Joined::This), &none, &capped_introduced_by_member_m_of_ks_fleet("box", 2)).unwrap_err();
             assert!(e.code == "denied" && e.message.starts_with("me@box: "), "{}", e.message);
-            let taken = made("box", &key(2), "box", &[("lap", pk(5))]);
-            assert_eq!(run(f("box", Joined::This), &none, &taken).unwrap_err().code, "invalid");
-            // A log of another fleet here.
-            let stale = made("x", &key(9), "x", &[("lap", pk(1))]);
-            assert_eq!(run(f("box", Joined::This), &stale, &theirs).unwrap_err().code, "denied");
+            let this_hosts_name_taken = made("box", &key(2), "box", &[("lap", pk(5))]);
+            assert_eq!(run(f("box", Joined::This), &none, &this_hosts_name_taken).unwrap_err().code, "invalid");
+            let another_fleets_log_here = made("x", &key(9), "x", &[("lap", pk(1))]);
+            assert_eq!(run(f("box", Joined::This), &another_fleets_log_here, &theirs).unwrap_err().code, "denied");
         }
 
         #[test]
@@ -572,15 +514,13 @@ mod tests {
             let longer = sign_into(&s, &Own { name: "lap", key: pk(1), next: None }, &key(1), "pi", &pk(3)).unwrap();
             assert_eq!(run(f("lap", Joined::Same), &s, &longer), Ok(Logs::Exchange));
             assert_eq!(run(f("lap", Joined::Same), &longer, &s), Ok(Logs::Exchange));
-            // Another fleet; a fork.
-            let other = made("lap", &key(1), "lap", &[("box", pk(2))]);
-            let e = run(f("lap", Joined::Same), &s, &other).unwrap_err();
+            let another_fleet = made("lap", &key(1), "lap", &[("box", pk(2))]);
+            let e = run(f("lap", Joined::Same), &s, &another_fleet).unwrap_err();
             assert!(e.code == "denied" && e.message.contains("another fleet"), "{}", e.message);
             let fork = sign_into(&s, &Own { name: "lap", key: pk(1), next: None }, &key(1), "pi", &pk(4)).unwrap();
             assert_eq!(run(f("lap", Joined::Same), &longer, &fork).unwrap_err().code, "denied");
-            // Not each other's: the machine isn't in the log.
-            let alone = made("lap", &key(1), "lap", &[]);
-            assert_eq!(run(f("lap", Joined::Same), &alone, &alone).unwrap_err().code, "denied");
+            let without_the_machine = made("lap", &key(1), "lap", &[]);
+            assert_eq!(run(f("lap", Joined::Same), &without_the_machine, &without_the_machine).unwrap_err().code, "denied");
             let e = run(f("lap", Joined::Same), &Stored::default(), &s).unwrap_err();
             assert!(e.code == "failed" && e.message.starts_with("this host is in"), "{}", e.message);
         }

@@ -2,7 +2,12 @@
 //! each update a config root's sandboxes declare runs as `devsandbox
 //! --in-process update <name>` once its interval has passed since its last
 //! success. [`pass`] is one round over every root, its I/O behind [`Env`];
-//! `host.rs` runs it at start and every [`CHECK_EVERY`].
+//! `host.rs` runs it at start and every [`CHECK_EVERY`]. `Env::records` is a
+//! snapshot, so what isn't due is skipped without the state lock; `claim`
+//! re-checks under it. A failed or interrupted attempt is retried after
+//! [`RETRY`], whatever the interval. The failure notices are owned by
+//! [`INBOX_OWNER`], which is no instance id (those never hold a `:`), so no
+//! `rm` archives them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -21,30 +26,20 @@ use crate::updates::Interval;
 
 pub const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 
-/// The gap after a failed (or interrupted) attempt before the next one,
-/// whatever the interval.
 pub const RETRY: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// One update's subprocess is killed past this.
 pub const TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// The Inbox owner of the failure notices: not an instance (instance ids
-/// never hold a `:`), so no `rm` archives them.
 pub const INBOX_OWNER: &str = "devsandbox:updates";
 
-/// `State.updates`.
 pub type Records = BTreeMap<String, BTreeMap<String, UpdateRecord>>;
 
-/// What one config root declares, as the pass needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Root {
-    /// `services::project_id`: the `State.updates` key.
     pub project: String,
-    /// Each update's interval; `None` when the config turns it off.
     pub updates: Vec<(String, Option<Duration>)>,
 }
 
-/// The config's interval for an update, else the feature's `every`.
 pub fn interval(config: Option<Interval>, every: Duration) -> Option<Duration> {
     match config {
         Some(Interval::Never) => None,
@@ -53,21 +48,15 @@ pub fn interval(config: Option<Interval>, every: Duration) -> Option<Duration> {
     }
 }
 
-/// The last attempt failed or never finished: a success at least as recent
-/// clears it.
 fn failing(record: &UpdateRecord) -> bool {
     record.tried.is_some_and(|tried| record.ok.is_none_or(|ok| ok < tried))
 }
 
-/// Due once `every` has passed since the last success, and, while failing,
-/// [`RETRY`] since the last attempt.
 pub fn due(every: Duration, record: &UpdateRecord, now: u64) -> bool {
     let since = |t: Option<u64>| t.map_or(u64::MAX, |t| now.saturating_sub(t));
     since(record.ok) >= every.as_secs() && (!failing(record) || since(record.tried) >= RETRY.as_secs())
 }
 
-/// Claim a run of `name` at `now` if it's still [`due`] in `records` (the
-/// state under its lock): the record before the claim, or `None`.
 pub fn claim(records: &mut Records, project: &str, name: &str, every: Duration, now: u64) -> Option<UpdateRecord> {
     let record = records.entry(project.to_string()).or_default().entry(name.to_string()).or_default();
     let before = *record;
@@ -78,26 +67,18 @@ pub fn claim(records: &mut Records, project: &str, name: &str, every: Duration, 
     Some(before)
 }
 
-/// The pass's I/O, injectable for tests.
 pub trait Env {
     fn now(&self) -> u64;
     fn roots(&mut self) -> Vec<PathBuf>;
     fn declared(&mut self, root: &Path) -> Result<Root>;
-    /// A snapshot of the records, to skip what isn't due without the lock.
     fn records(&mut self) -> Records;
-    /// Whether anything can run now (the runtime answers).
     fn ready(&mut self) -> Result<(), String>;
-    /// [`claim`] under the state lock.
     fn claim(&mut self, project: &str, name: &str, every: Duration, now: u64) -> Result<Option<UpdateRecord>>;
     fn run(&mut self, root: &Path, name: &str) -> Result<(), String>;
     fn notify(&mut self, root: &Path, name: &str, why: &str);
-    /// The daemon is stopping: the pass ends, a run it cut short is no
-    /// failure to report.
     fn stopped(&self) -> bool;
 }
 
-/// One round: every due update of every root, one at a time. A failure is
-/// logged; the first of a streak also goes to the Inbox.
 pub fn pass(env: &mut impl Env, log: &dyn Fn(&str)) {
     let mut ready: Option<bool> = None;
     for root in env.roots() {
@@ -118,7 +99,6 @@ pub fn pass(env: &mut impl Env, log: &dyn Fn(&str)) {
             if env.stopped() {
                 return;
             }
-            // Asked once a run is due, so a pass with nothing to do asks nothing.
             let ok = *ready.get_or_insert_with(|| match env.ready() {
                 Ok(()) => true,
                 Err(why) => {
@@ -154,19 +134,14 @@ pub fn pass(env: &mut impl Env, log: &dyn Fn(&str)) {
     }
 }
 
-/// The real [`Env`]: `state.toml`, the config roots, a logged subprocess per
-/// run, the Inbox store.
 pub struct Live<'a> {
-    /// Cuts a running update short (the daemon stopping).
     pub stopped: &'a dyn Fn() -> bool,
-    /// Per root, the sandboxes with an instance: only their updates run, as
-    /// an instance means its image is built.
-    sandboxes: BTreeMap<PathBuf, BTreeSet<String>>,
+    sandboxes_with_an_instance: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 
 impl<'a> Live<'a> {
     pub fn new(stopped: &'a dyn Fn() -> bool) -> Live<'a> {
-        Live { stopped, sandboxes: BTreeMap::new() }
+        Live { stopped, sandboxes_with_an_instance: BTreeMap::new() }
     }
 }
 
@@ -177,10 +152,10 @@ impl Env for Live<'_> {
 
     fn roots(&mut self) -> Vec<PathBuf> {
         let Ok(state) = State::load() else { return Vec::new() };
-        self.sandboxes = BTreeMap::new();
+        self.sandboxes_with_an_instance = BTreeMap::new();
         for info in state.instances.values() {
             if let Some(root) = &info.config_dir {
-                self.sandboxes.entry(root.clone()).or_default().insert(info.sandbox.clone());
+                self.sandboxes_with_an_instance.entry(root.clone()).or_default().insert(info.sandbox.clone());
             }
         }
         super::host::config_roots(&state)
@@ -193,7 +168,7 @@ impl Env for Live<'_> {
         for (sandbox, e) in skipped {
             eprintln!("updates: {}: sandbox `{sandbox}`: {e:#}", root.display());
         }
-        let running = self.sandboxes.get(root);
+        let running = self.sandboxes_with_an_instance.get(root);
         let updates = declared
             .into_iter()
             .filter(|(_, d)| d.sandboxes.iter().any(|s| running.is_some_and(|r| r.contains(s))))
@@ -233,10 +208,8 @@ impl Env for Live<'_> {
         let err = log.try_clone().map_err(|e| e.to_string())?;
         let mut note = log.try_clone().map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
-        // Own process group, so a kill takes the runtime CLI with it.
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        killable_as_a_group(&mut cmd);
         let mut child = cmd
-            // It runs for the daemon: never lazy-start one.
             .arg("--in-process")
             .arg("-C")
             .arg(root)
@@ -295,7 +268,10 @@ impl Env for Live<'_> {
     }
 }
 
-/// `<data>/devsandbox/logs/update-<unix>-<name>.log`, its dir created.
+fn killable_as_a_group(cmd: &mut Command) {
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+}
+
 fn log_path(name: &str) -> Option<PathBuf> {
     let dir = State::path().ok()?.parent()?.join("logs");
     std::fs::create_dir_all(&dir).ok()?;
@@ -326,19 +302,14 @@ mod tests {
     fn due_after_the_interval_and_retry_gap() {
         let now = 100 * 24 * H;
         let hour = Duration::from_secs(H);
-        // Never run, never tried.
         assert!(due(DAY, &rec(None, None), now));
-        // Ran recently; due once the interval has passed.
         assert!(!due(DAY, &rec(Some(now - 23 * H), Some(now - 23 * H)), now));
         assert!(due(DAY, &rec(Some(now - 24 * H), Some(now - 24 * H)), now));
-        // A success clears the retry gap: an hourly update runs hourly.
         assert!(due(hour, &rec(Some(now - H), Some(now - H - 10)), now));
-        // Failed (or still running): retried only after the gap.
         assert!(!due(hour, &rec(Some(now - 30 * H), Some(now - 5 * H)), now));
         assert!(due(hour, &rec(Some(now - 30 * H), Some(now - 6 * H)), now));
         assert!(!due(DAY, &rec(None, Some(now - 5 * H)), now));
         assert!(due(DAY, &rec(None, Some(now - 6 * H)), now));
-        // A clock that went back is not due.
         assert!(!due(DAY, &rec(Some(now + 10), None), now));
     }
 
@@ -347,7 +318,6 @@ mod tests {
         let mut records = Records::new();
         assert_eq!(claim(&mut records, "p", "gh", DAY, 1000), Some(UpdateRecord::default()));
         assert_eq!(records["p"]["gh"], rec(None, Some(1000)));
-        // A second daemon racing it finds it claimed.
         assert_eq!(claim(&mut records, "p", "gh", DAY, 1001), None);
         assert_eq!(records["p"]["gh"], rec(None, Some(1000)));
     }
@@ -358,7 +328,6 @@ mod tests {
         records: Records,
         ready: Result<(), String>,
         fail: BTreeSet<String>,
-        /// Stops the daemon during the run of this update.
         stop_in: Option<String>,
         stop: bool,
         runs: Vec<String>,
@@ -408,7 +377,6 @@ mod tests {
         }
         fn run(&mut self, _root: &Path, name: &str) -> Result<(), String> {
             self.runs.push(name.to_string());
-            // The verb takes time and records its own success.
             self.advance(60);
             if self.stop_in.as_deref() == Some(name) {
                 self.stop = true;
@@ -441,7 +409,6 @@ mod tests {
         assert!(env.records["p"]["gh"].ok.is_some());
         assert!(!env.records["p"].contains_key("off"));
 
-        // Nothing due an hour later; both once a day has passed.
         env.advance(H);
         pass(&mut env, &quiet);
         assert_eq!(env.runs, ["gh"]);
@@ -466,10 +433,8 @@ mod tests {
         env.advance(H);
         pass(&mut env, &quiet);
         assert_eq!(env.runs.len(), 2);
-        // Same streak: no second notice.
         assert_eq!(env.notices.len(), 1);
 
-        // A success ends the streak; the next failure notifies again.
         env.fail.clear();
         env.advance(6 * H);
         pass(&mut env, &quiet);
@@ -491,7 +456,6 @@ mod tests {
         let log = |l: &str| lines.borrow_mut().push(l.to_string());
         pass(&mut env, &log);
         assert!(env.runs.is_empty());
-        // Not claimed: the next round after the runtime is back runs it.
         assert!(env.records.is_empty());
         assert_eq!(*lines.borrow(), ["updates: skipping /bad: invalid config", "updates: skipped this round: down"]);
 
@@ -507,15 +471,31 @@ mod tests {
         pass(&mut env, &quiet);
         assert_eq!(env.runs, ["a"]);
         assert!(env.notices.is_empty());
-        // Its claim stays: retried after the gap, like a failure.
         assert_eq!(env.records["p"]["a"].tried, Some(1_000_000));
         assert!(!env.records["p"].contains_key("b"));
     }
 
     #[test]
+    fn a_pass_with_nothing_due_never_asks_the_runtime() {
+        let mut env = Fake::new(&[("gh", Some(DAY))]);
+        let now = env.now();
+        env.records.entry("p".into()).or_default().insert("gh".into(), rec(Some(now - H), Some(now - H)));
+        env.ready = Err("down".into());
+        let lines = RefCell::new(Vec::new());
+        let log = |l: &str| lines.borrow_mut().push(l.to_string());
+        pass(&mut env, &log);
+        assert!(lines.borrow().is_empty());
+        assert!(env.runs.is_empty());
+    }
+
+    #[test]
+    fn the_inbox_owner_is_never_an_instance_id() {
+        assert!(INBOX_OWNER.contains(':'));
+    }
+
+    #[test]
     fn claimed_elsewhere_is_left_alone() {
         let mut env = Fake::new(&[("gh", Some(DAY))]);
-        // Another daemon claimed it after this one's snapshot.
         struct Racing(Fake);
         impl Env for Racing {
             fn now(&self) -> u64 {

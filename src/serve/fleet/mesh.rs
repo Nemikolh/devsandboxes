@@ -1,13 +1,36 @@
 //! A config root's bundle (docs/architecture/daemon/fleet.md, *Config
 //! versions*): what the authority signs as a config version and keeps to
-//! serve it. The bundle is the config file plus each file under the root
-//! the config references (sandboxes' and services' `build` dockerfile and
-//! context, `${configDir}` bind sources, local features); its hash is over
-//! the config's structure and those files, not the root's text: comments,
-//! formatting, notes and logs in the root change nothing.
+//! serve it. The bundle is the config file plus each file under the root the
+//! config references (`build` dockerfile and context, `${configDir}` bind
+//! sources, local features); its hash is over the config's structure and
+//! those files, not the root's text, so comments, formatting, notes and logs
+//! change nothing. [`collect`] runs over any dir, so a receiver recomputes
+//! the hash over what it unpacked from [`Bundle::tar`].
 //!
-//! [`collect`] runs over any dir, so a receiver recomputes the hash over
-//! the copy it unpacked from [`Bundle::tar`] and gets the same one.
+//! A member's copy of a root lives at [`tree_path`], one path per name
+//! whatever the version, outside `fleet/` (no worker policy: the authority's
+//! signature is the consent). `installed.toml` ([`installed_path`]) lists
+//! what the last [`install`] wrote, so the next removes only what this one
+//! listed and [`verify`] rehashes exactly that.
+//!
+//! The guards: a transfer only checks that a body is its header's, so
+//! [`install`] unpacks into a temp dir, [`collect`]s there and refuses
+//! unless the bundle hashes to the log's head (no rollback, no tampered file
+//! or stray member), leaving the tree as it was. [`verify`] rehashes the copy
+//! because a sandbox may mount its config dir read-write: an edit to the
+//! config or a listed file, or any entry under the installed dirs the list
+//! doesn't name (a file dropped into a build context would be built; a
+//! `.git` is never bundled yet a build reads it), is refused.
+//! [`check_peer_root_in`] refuses a peer's root named like a signed config
+//! that isn't its copy: the peer's `<machine>/<sandbox>` names the signed
+//! config, and this host's own dir of that name is unsigned and checked by
+//! nobody (docs/architecture/decisions.md#config-is-the-security-boundary).
+//! [`follow`] runs one at a time per process, reading the log's heads inside,
+//! so a run that read an older log never installs after one that read a
+//! newer; a stored bundle that is unreadable or refused as not the head's is
+//! removed and pulled again, else it would be refused forever. Two roots with
+//! one name would bump each other's version: the first path a name is signed
+//! from keeps it ([`bind`]).
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -22,45 +45,28 @@ use crate::config::{self, Build, Config, FeatureOptions, Mount, MountContext};
 use crate::features::FeatureSource;
 use crate::serve::fleet::code::{ROOT_SKIPS, ROOT_TAR_LIMIT, tar};
 
-/// The domain the hash starts with.
 pub const HASH_DOMAIN: &str = "devsandbox/mesh-config/v1";
 
-/// One referenced file: its contents and exec bit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File {
     pub exec: bool,
     pub data: Vec<u8>,
 }
 
-/// A config root's bundle: the config file (its name in the root and its
-/// bytes as written) and the files it references, by relative path.
 #[derive(Debug, Clone)]
 pub struct Bundle {
     pub config_name: String,
     pub config: Vec<u8>,
-    /// The parsed config file, what the hash covers of it.
     table: Table,
     pub files: BTreeMap<String, File>,
-    /// The build contexts and local features the config references under
-    /// the root (relative, as `files` keys them): what a build reads whole,
-    /// so [`verify`] admits nothing under them that `files` doesn't list.
-    /// Not hashed apart: it follows from the config's table alone, which
-    /// the hash covers, so both ends derive the same set.
     pub dirs: std::collections::BTreeSet<String>,
 }
 
-/// `field` length-prefixed (u64 big-endian), so no two field lists encode
-/// alike.
 fn put(out: &mut Sha256, field: &[u8]) {
     out.update((field.len() as u64).to_be_bytes());
     out.update(field);
 }
 
-/// sha256 over [`HASH_DOMAIN`], the config table's canonical encoding
-/// (`toml::Table` is a `BTreeMap`: its TOML is key-sorted, as
-/// `config::config_hash` relies on), then per referenced file in path
-/// order (`files` comes sorted) its path, exec bit and contents' sha256.
-/// [`Bundle::hash`] and [`verify`]'s recomputation both go through it.
 fn hash_parts<'a>(table: &Table, files: impl IntoIterator<Item = (&'a str, bool, [u8; 32])>) -> [u8; 32] {
     let mut h = Sha256::new();
     put(&mut h, HASH_DOMAIN.as_bytes());
@@ -74,14 +80,10 @@ fn hash_parts<'a>(table: &Table, files: impl IntoIterator<Item = (&'a str, bool,
 }
 
 impl Bundle {
-    /// [`hash_parts`] over the parsed config and the referenced files.
     pub fn hash(&self) -> [u8; 32] {
         hash_parts(&self.table, self.files.iter().map(|(path, f)| (path.as_str(), f.exec, Sha256::digest(&f.data).into())))
     }
 
-    /// The bundle as a [`tar`]: the config file then the referenced files,
-    /// at their relative paths. Deterministic: the same bundle, the same
-    /// bytes.
     pub fn tar(&self) -> Result<Vec<u8>> {
         let mut w = tar::Writer::default();
         w.file(&self.config_name, false, &self.config)?;
@@ -92,22 +94,10 @@ impl Bundle {
     }
 }
 
-/// Where the authority keeps the bundle hashing to `hash`, under data dir
-/// `data` (`<data>/devsandbox/`, `member.toml`'s): outside `fleet/`, which
-/// the worker policy covers.
 pub fn bundle_path(data: &Path, hash: &[u8; 32]) -> PathBuf {
     data.join("mesh").join("bundles").join(format!("{}.tar", hex::encode(hash)))
 }
 
-/// `bundle` stored at [`bundle_path`] (0600: a referenced file may hold a
-/// token). Left as is when the file there is a regular file with exactly
-/// [`Bundle::tar`]'s bytes (the tar is deterministic, so that one hashes
-/// to its name without unpacking it); anything else there (cut short,
-/// garbage, another tar of the same hash) is replaced. Written to a temp
-/// name of this writer's own (pid + [`next_seq`]: two signings of one hash
-/// can run at once, see [`bind`]; a stale one is a dead process's),
-/// synced, renamed into place, then the dir synced: a crash leaves the
-/// old file or the whole new one.
 pub fn store(data: &Path, bundle: &Bundle) -> Result<PathBuf> {
     let path = bundle_path(data, &bundle.hash());
     let tar = bundle.tar()?;
@@ -134,16 +124,10 @@ pub fn store(data: &Path, bundle: &Bundle) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The authority's name → root bindings: `<data>/devsandbox/mesh/roots.toml`,
-/// `name = "/canonical/path"`. A config root is named in the log by its
-/// directory's name, so two roots with one name would bump each other's
-/// version: the first path a name is signed from keeps it ([`bind`]).
-/// The name may become a full path or another identity later.
 pub fn roots_path(data: &Path) -> PathBuf {
     data.join("mesh").join("roots.toml")
 }
 
-/// The bindings at `path`; a missing file is none.
 pub fn load_roots(path: &Path) -> Result<BTreeMap<String, PathBuf>> {
     match std::fs::read_to_string(path) {
         Ok(text) => toml::from_str(&text).with_context(|| format!("invalid {}", path.display())),
@@ -152,13 +136,10 @@ pub fn load_roots(path: &Path) -> Result<BTreeMap<String, PathBuf>> {
     }
 }
 
-/// The path `name` is bound to under data dir `data`, if any.
 pub fn bound_root(data: &Path, name: &str) -> Result<Option<PathBuf>> {
     Ok(load_roots(&roots_path(data))?.remove(name))
 }
 
-/// `name` bound to `path` in `roots` when unbound (pure). `Err`: the path
-/// it is bound to, another one.
 pub fn bind_in(roots: &mut BTreeMap<String, PathBuf>, name: &str, path: &Path) -> Result<(), PathBuf> {
     match roots.get(name) {
         Some(bound) if bound != path => Err(bound.clone()),
@@ -170,9 +151,6 @@ pub fn bind_in(roots: &mut BTreeMap<String, PathBuf>, name: &str, path: &Path) -
     }
 }
 
-/// [`bind_in`] over [`roots_path`] under data dir `data`, under its lock
-/// (`serve::locked_file`: two verbs can sign at once); written only when
-/// `name` is newly bound.
 pub fn bind(data: &Path, name: &str, path: &Path) -> Result<Result<(), PathBuf>> {
     crate::serve::locked_file::update(
         &roots_path(data),
@@ -182,42 +160,23 @@ pub fn bind(data: &Path, name: &str, path: &Path) -> Result<Result<(), PathBuf>>
     )
 }
 
-/// Where a member keeps its copy of the config root named `name` in the
-/// log, under data dir `data`: `<data>/devsandbox/mesh/tree/<name>/`, one
-/// path per name whatever the version (so worktrees, `shared-volumes`, the
-/// services project id and instances' recorded roots survive a new one),
-/// beside `bundles/` and `roots.toml` without colliding with them, outside
-/// `fleet/` (no worker policy: the authority's signature is the consent).
-/// A relative `folder` of `../x` lands at `mesh/tree/x`.
 pub fn tree_path(data: &Path, name: &str) -> PathBuf {
     data.join("mesh").join("tree").join(name)
 }
 
-/// What [`install`] wrote last per name: `<data>/devsandbox/mesh/installed.toml`,
-/// `[<name>] hash = "<hex>", config = "<file>", files = [...], dirs = [...]`,
-/// so the next install removes only what this one listed and no longer
-/// does, and [`verify`] rehashes exactly what was installed and admits
-/// nothing else under its dirs.
 pub fn installed_path(data: &Path) -> PathBuf {
     data.join("mesh").join("installed.toml")
 }
 
-/// One name's [`installed_path`] entry.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 struct InstalledRoot {
     hash: String,
-    /// The config file's name in the copy.
     config: String,
-    /// The bundle's referenced files (what the hash covers besides the
-    /// config's table; the config file itself only when it references
-    /// itself).
     files: Vec<String>,
-    /// The bundle's [`Bundle::dirs`].
     dirs: Vec<String>,
 }
 
 impl InstalledRoot {
-    /// Every path this install wrote: the config file, then the files.
     fn listed(&self) -> Vec<String> {
         let config = Some(&self.config).filter(|c| !c.is_empty() && !self.files.contains(c)).cloned();
         config.into_iter().chain(self.files.iter().cloned()).collect()
@@ -232,15 +191,10 @@ fn load_installed(path: &Path) -> Result<BTreeMap<String, InstalledRoot>> {
     }
 }
 
-/// The hash (hex) [`install`] last installed per name under data dir
-/// `data`. An install cut short still names the previous one.
 pub fn installed(data: &Path) -> Result<BTreeMap<String, String>> {
     Ok(load_installed(&installed_path(data))?.into_iter().map(|(name, r)| (name, r.hash)).collect())
 }
 
-/// Every name `installed.toml` under data dir `data` lists, whatever its
-/// entry's state: each one's [`tree_path`] is a copy's dir, which nothing
-/// else lands in (`code::folders`).
 pub fn copy_names(data: &Path) -> Result<std::collections::BTreeSet<String>> {
     Ok(load_installed(&installed_path(data))?.into_keys().collect())
 }
@@ -250,10 +204,6 @@ fn save_installed(path: &Path, roots: &BTreeMap<String, InstalledRoot>) -> Resul
     crate::serve::locked_file::write_atomic_mode(path, &text, 0o644)
 }
 
-/// What [`install`] refuses a tar as: not the head's bundle (over the
-/// limit, it won't unpack or collect, or it hashes to another). [`follow`]
-/// drops a stored bundle refused so and pulls one instead; any other
-/// failure (the copy can't be written) keeps it.
 #[derive(Debug)]
 struct BadBundle(String);
 
@@ -265,48 +215,18 @@ impl std::fmt::Display for BadBundle {
 
 impl std::error::Error for BadBundle {}
 
-/// A unique suffix for this process's temp names.
 fn next_seq() -> u32 {
     use std::sync::atomic::{AtomicU32, Ordering};
     static SEQ: AtomicU32 = AtomicU32::new(0);
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-/// What [`install`] did: the copy's path and what it removed (the
-/// previous version's files no longer listed, then every entry under the
-/// bundle's dirs the list doesn't name).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
     pub path: PathBuf,
     pub removed: Vec<String>,
 }
 
-/// Install `tar` (a [`Bundle::tar`], pulled from a peer) as the copy of
-/// config root `name` ([`tree_path`]) under data dir `data`, when it is
-/// the version `head` (the log's latest `config` entry's hash for `name`).
-///
-/// The guard against rollback and tampering is here: a transfer checks
-/// only that the body is what its sender's header says, so the tar is
-/// unpacked into a temp dir under `mesh/` (`code::tar`'s checks: no
-/// absolute path, no `..`, no symlink out of the tree, never through a
-/// link), [`collect`]ed there, and refused unless that bundle hashes to
-/// `head`: an older version's bundle, a tampered file or a stray member
-/// doesn't get in, and the tree is left as it was.
-///
-/// Then the re-collected bundle (not the tar's members: what isn't
-/// referenced doesn't travel) is stored ([`store`]) to serve pulls, and
-/// the copy updated in place: each of its files written (temp + rename,
-/// every parent a real dir, whatever was in the way replaced), then the
-/// files the previous install listed and this bundle doesn't removed, then
-/// every entry under the bundle's dirs that it doesn't list ([`strays`]:
-/// what [`verify`] would refuse, a `.git` included), so a file added to a
-/// context here doesn't outlive the next install. Nothing else in the copy
-/// is touched: `ROOT_SKIPS` and local files outside the bundle's dirs that
-/// no bundle listed (the dispatcher's `.leader`, logs) stay. Installs run
-/// one at a time per data dir (a lock next to [`installed_path`]).
-///
-/// Refused for a name [`bound_root`] binds: the authority's original is
-/// the root, it never gets a copy.
 pub fn install(data: &Path, name: &str, tar: &[u8], head: &[u8; 32]) -> Result<Installed> {
     super::membership::check_root_name(name).context("config root")?;
     if let Some(root) = bound_root(data, name)? {
@@ -320,7 +240,6 @@ pub fn install(data: &Path, name: &str, tar: &[u8], head: &[u8; 32]) -> Result<I
     let temp = mesh.join(format!(".in-{}-{}", std::process::id(), next_seq()));
     let _ = std::fs::remove_dir_all(&temp);
     std::fs::create_dir(&temp).with_context(|| format!("cannot create {}", temp.display()))?;
-    // Under its own name, as the authority's root is.
     let unpacked = temp.join(name);
     let bundle = tar::extract(tar, &unpacked).and_then(|()| collect(&unpacked));
     let _ = std::fs::remove_dir_all(&temp);
@@ -344,8 +263,6 @@ pub fn install(data: &Path, name: &str, tar: &[u8], head: &[u8; 32]) -> Result<I
         dirs: bundle.dirs.iter().cloned().collect(),
     };
     let (before, files) = (previous.listed(), entry.listed());
-    // First the union, so a write cut short still has every file listed
-    // that the next install may have to remove.
     let mut union = before.clone();
     union.extend(files.iter().filter(|f| !before.contains(f)).cloned());
     installed.insert(
@@ -377,18 +294,11 @@ pub fn install(data: &Path, name: &str, tar: &[u8], head: &[u8; 32]) -> Result<I
     Ok(Installed { path: tree, removed })
 }
 
-/// The copies [`install`]ed under data dir `data` ([`tree_path`] of each
-/// name in `installed.toml` that exists), canonical: own config roots of
-/// this member (`fleet::lent::own_roots`). An `installed.toml` that doesn't
-/// load is none.
 pub fn roots(data: &Path) -> Vec<PathBuf> {
     let names = load_installed(&installed_path(data)).map(|i| i.into_keys().collect()).unwrap_or_else(|_| Vec::new());
     names.into_iter().filter_map(|name| std::fs::canonicalize(tree_path(data, &name)).ok()).collect()
 }
 
-/// The name of the copy config root `root` is in, when `root`
-/// (canonicalized) is under data dir `data`'s `mesh/tree/`: the dir right
-/// under it. Whether `root` is that copy itself, or somewhere inside it.
 pub fn copy_of(data: &Path, root: &Path) -> Option<(String, bool)> {
     let tree = std::fs::canonicalize(data.join("mesh").join("tree")).ok()?;
     let root = std::fs::canonicalize(root).ok()?;
@@ -398,11 +308,6 @@ pub fn copy_of(data: &Path, root: &Path) -> Option<(String, bool)> {
     Some((name, parts.next().is_none()))
 }
 
-/// The name the membership log signs config root `root` under, here: the
-/// binding (`bindings`, [`load_roots`]) whose path is `root`
-/// (canonicalized, as [`bind`] stores them; as given when it doesn't
-/// resolve), else the copy under data dir `data` that `root` is exactly
-/// ([`copy_of`]). `None` for an unsigned root, and for a dir inside a copy.
 pub fn root_id(bindings: &BTreeMap<String, PathBuf>, data: &Path, root: &Path) -> Option<String> {
     let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     if let Some((name, _)) = bindings.iter().find(|(_, path)| **path == canonical) {
@@ -414,8 +319,6 @@ pub fn root_id(bindings: &BTreeMap<String, PathBuf>, data: &Path, root: &Path) -
     }
 }
 
-/// Whether `root` (canonicalized) is data dir `data`'s `mesh/` or under
-/// it: where the signed copies live, so never a config root of its own.
 fn in_mesh(data: &Path, root: &Path) -> bool {
     let (Ok(mesh), Ok(root)) = (std::fs::canonicalize(data.join("mesh")), std::fs::canonicalize(root)) else {
         return false;
@@ -423,23 +326,6 @@ fn in_mesh(data: &Path, root: &Path) -> bool {
     root.starts_with(mesh)
 }
 
-/// Whether this member's copy of config root `name` (under data dir
-/// `data`) is the signed version `head` (the log's latest `config` entry
-/// for `name`, `(version, hash)`): what a `run` / `rebuild` / `start`
-/// against the copy needs. Refused when there is no head or no install,
-/// when what's installed isn't the head (not pulled yet), and when the
-/// copy, rehashed, isn't the head: the copy can be edited in place (a
-/// sandbox may mount its config dir read-write).
-///
-/// The rehash is over the config file's parsed table and exactly the
-/// files `installed.toml` lists for `name`, not a fresh [`collect`]: a
-/// bind source `run` creates under the copy, or a file a container writes
-/// there, isn't the config; an edit to the config's structure or to a
-/// listed file (or one removed, or turned into a link) is. Comments and
-/// formatting aren't, as for the signer. Under the installed dirs (build
-/// contexts, local features: what a build reads whole) any entry the list
-/// doesn't name is refused too ([`unlisted`]): a file a container drops
-/// into a context would be built.
 pub fn verify(data: &Path, name: &str, head: Option<(u64, [u8; 32])>) -> Result<()> {
     let installed = load_installed(&installed_path(data))?;
     let (Some((version, head)), Some(copy)) = (head, installed.get(name)) else {
@@ -461,19 +347,10 @@ pub fn verify(data: &Path, name: &str, head: Option<(u64, [u8; 32])>) -> Result<
     }
 }
 
-/// The first of [`strays`].
 fn unlisted(tree: &Path, copy: &InstalledRoot) -> Result<Option<String>> {
     Ok(strays(tree, copy, true)?.into_iter().next())
 }
 
-/// The entries under `copy`'s dirs in the copy at `tree` that `copy`
-/// doesn't list (a regular file, a symlink, anything but a real dir; only
-/// the first when `first`), walked as [`collect`]'s `add` walks them, but
-/// a `.git` in one is unlisted too (never bundled, yet a build reads it),
-/// as one entry. A dir missing in the copy has nothing under it; one whose
-/// parent is anything but a real dir has that parent unlisted (a listed
-/// file there: nothing, the dir can't be). Never descends through a link,
-/// never into [`skipped`] places.
 fn strays(tree: &Path, copy: &InstalledRoot, first: bool) -> Result<Vec<String>> {
     fn walk(tree: &Path, rel: &str, listed: &std::collections::BTreeSet<String>, first: bool, out: &mut Vec<String>) -> Result<()> {
         let path = tree.join(rel);
@@ -507,8 +384,6 @@ fn strays(tree: &Path, copy: &InstalledRoot, first: bool) -> Result<Vec<String>>
                 return Ok(());
             }
             let child = format!("{rel}/{name}");
-            // A `.git` is never bundled, yet a build's `COPY .` reads it:
-            // in a copy it can only have been put there.
             if name == ".git" {
                 out.push(child);
                 continue;
@@ -558,9 +433,6 @@ fn strays(tree: &Path, copy: &InstalledRoot, first: bool) -> Result<Vec<String>>
     Ok(out)
 }
 
-/// `rel` under `tree` removed, whatever it is (a link itself, never what
-/// it points to; a dir with what's in it), when reached through real
-/// directories only. Its parents stay.
 fn remove_entry(tree: &Path, rel: &str) -> Result<()> {
     tar::check_path(rel)?;
     let mut at = tree.to_path_buf();
@@ -581,29 +453,11 @@ fn remove_entry(tree: &Path, rel: &str) -> Result<()> {
     .with_context(|| format!("cannot remove {}", path.display()))
 }
 
-/// Whether config root `root` may be built from here: [`check_root_in`]
-/// over the data dir and `member.toml` of the process env (`$XDG_DATA_HOME`
-/// / `$HOME`, as `fleet::member::path`). At the entry of every command that
-/// builds from a config dir (`run`, `rebuild`, `start`, `services
-/// rebuild`), so the dispatcher's subprocesses, autostart and the CLI's
-/// in-process fallback check what the daemon's verb path does. A verb's
-/// subprocess runs with its request's env: for a peer that's the daemon's
-/// own (`lent::peer_env`), the same data dir; a local client whose env
-/// names another data dir has this look there, and only the daemon's
-/// check (`daemon::check_mesh_copy`, over its own data dir) holds.
 pub fn check_root(root: &Path) -> Result<()> {
     let data = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))?;
     check_root_in(&data, &data.join("member.toml"), root)
 }
 
-/// Whether config root `root` may be built from under data dir `data`
-/// (`member_toml` the member file whose log holds the signed heads): when
-/// `root` is a signed config's copy here ([`copy_of`]), only while that
-/// copy is the log's head for its name ([`verify`]). A root inside a copy
-/// but not the copy itself is no signed config, nor is anything else under
-/// `mesh/` ([`in_mesh`]: `mesh/tree` itself, `mesh`) that isn't a copy.
-/// Any other root: nothing to check. The daemon's early `denied` answer
-/// (`daemon::check_mesh_copy`) is this too.
 pub fn check_root_in(data: &Path, member_toml: &Path, root: &Path) -> Result<()> {
     let Some((name, exact)) = copy_of(data, root) else {
         if in_mesh(data, root) {
@@ -619,16 +473,6 @@ pub fn check_root_in(data: &Path, member_toml: &Path, root: &Path) -> Result<()>
     verify(data, &name, head)
 }
 
-/// Whether config root `root` may be built from here at a linked or
-/// routed peer's request: [`check_root_in`], and a root that isn't a copy
-/// but is named (its last component, as asked or canonical) like a
-/// `config` name in the log is refused. A peer's `<machine>/<sandbox>`
-/// names the signed config; this host's own dir of that name (say
-/// `~/.devsandboxes`, `fleet::lent::own_roots`) is unsigned, maybe stale,
-/// and nobody else checks it. A root in the peer's own `fleet_root`
-/// (`lent::Peer::fleet_root`: code it moved here, a placed run's) isn't
-/// this host's, so not refused. Local clients never come here
-/// (docs/architecture/decisions.md#config-is-the-security-boundary).
 pub fn check_peer_root_in(data: &Path, member_toml: &Path, root: &Path, fleet_root: Option<&Path>) -> Result<()> {
     check_root_in(data, member_toml, root)?;
     if copy_of(data, root).is_some() {
@@ -660,9 +504,6 @@ pub fn check_peer_root_in(data: &Path, member_toml: &Path, root: &Path, fleet_ro
     Ok(())
 }
 
-/// [`hash_parts`] over the copy at `tree` as `copy` lists it: the config
-/// file (the one `config::find` picks, which must be the installed one)
-/// and each listed file, a regular file reached through real dirs.
 fn rehash(tree: &Path, copy: &InstalledRoot) -> Result<[u8; 32]> {
     let path = config::find(tree)?.with_context(|| format!("no config file in {}", tree.display()))?;
     if path.file_name().and_then(|n| n.to_str()) != Some(copy.config.as_str()) {
@@ -697,11 +538,6 @@ fn rehash(tree: &Path, copy: &InstalledRoot) -> Result<[u8; 32]> {
     Ok(hash_parts(&table, files))
 }
 
-/// `bytes` at `rel` under `tree` (temp file + rename, mode by `exec`),
-/// every parent a real directory: made if missing, and a symlink or a
-/// file on the way removed first (the link itself, never followed), as is
-/// a directory at `rel`. It's this host's copy: what's in the way of the
-/// signed version goes.
 fn write_in(tree: &Path, rel: &str, exec: bool, bytes: &[u8]) -> Result<()> {
     tar::check_path(rel)?;
     let mut parts: Vec<&str> = rel.split('/').collect();
@@ -741,9 +577,6 @@ fn write_in(tree: &Path, rel: &str, exec: bool, bytes: &[u8]) -> Result<()> {
     written.with_context(|| format!("cannot write {}", path.display()))
 }
 
-/// `rel` under `tree` removed when it is a file or a symlink reached
-/// through real directories only, then its parents up to `tree` while
-/// empty. Whether it was there.
 fn remove_in(tree: &Path, rel: &str) -> Result<bool> {
     let mut at = tree.to_path_buf();
     let parts: Vec<&str> = rel.split('/').collect();
@@ -768,19 +601,12 @@ fn remove_in(tree: &Path, rel: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// The transfer kind a member pulls a stored bundle by.
 pub const BUNDLE_KIND: &str = "mesh-bundle";
 
-/// A name [`bundle_path`] makes: 64 lowercase hex then `.tar`.
 fn is_bundle_name(name: &str) -> bool {
     name.strip_suffix(".tar").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
-/// `receivers` serving [`BUNDLE_KIND`] pulls out of data dir `data`'s
-/// `mesh/bundles/`: only a name [`bundle_path`] makes, a regular file (no
-/// symlink, `bundles/` a real dir), kept once sent. Every host keeps the
-/// bundles it signed or installed, so whoever gave a member the log can
-/// give it the bundle too.
 pub fn serves(data: &Path, receivers: crate::serve::fleet::transfer::Receivers) -> crate::serve::fleet::transfer::Receivers {
     let bundles = data.join("mesh").join("bundles");
     receivers.serves(
@@ -803,10 +629,6 @@ pub fn serves(data: &Path, receivers: crate::serve::fleet::transfer::Receivers) 
     )
 }
 
-/// The bundle hashing to `hash` pulled through `t` (a `code::LinkTransfer`
-/// to the peer that gave this host the log), at most [`ROOT_TAR_LIMIT`]
-/// bytes, through a temp file under data dir `data`'s `mesh/` (removed):
-/// its bytes, for [`install`] to check against the head.
 pub fn pull_bundle(t: &dyn crate::serve::fleet::code::Transfer, data: &Path, hash: &[u8; 32]) -> Result<Vec<u8>> {
     let mesh = data.join("mesh");
     std::fs::create_dir_all(&mesh).with_context(|| format!("cannot create {}", mesh.display()))?;
@@ -817,29 +639,16 @@ pub fn pull_bundle(t: &dyn crate::serve::fleet::code::Transfer, data: &Path, has
     pulled.with_context(|| format!("cannot pull the config bundle {name}"))
 }
 
-/// A config root whose signed head this host's copy isn't at, or is at but
-/// changed here: version `version` (hash `hash`) to install, from its
-/// bundle stored here (`stored`) or pulled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Due {
     pub name: String,
     pub version: u64,
     pub hash: [u8; 32],
     pub stored: bool,
-    /// Why [`follow`] dropped the stored bundle (unreadable, or refused by
-    /// [`install`] as [`BadBundle`]) and pulled instead; `stored` is then
-    /// false.
     pub dropped: Option<String>,
-    /// Why the copy, installed at the head, failed [`verify`] ([`follow`]
-    /// reinstalls it); `None` when the head isn't installed.
     pub changed: Option<String>,
 }
 
-/// The names of `heads` (the log's `Membership::config`) to install (pure):
-/// those whose head isn't what `installed` ([`installed`]) holds, but not
-/// one `bound` ([`load_roots`]) binds (the authority's own: no copy).
-/// `stored`: the heads' bundles already in `bundles/`, installed without a
-/// pull.
 pub fn due(
     heads: &BTreeMap<String, (u64, [u8; 32])>,
     installed: &BTreeMap<String, String>,
@@ -860,27 +669,6 @@ pub fn due(
         .collect()
 }
 
-/// After this host took a log from a peer (or linked to one, or a build
-/// from a copy was refused): every [`due`] name installed ([`install`])
-/// from its stored bundle, else from one pulled through `from` (a
-/// `code::LinkTransfer` to that peer). A name whose head is installed but
-/// whose copy fails [`verify`] (edited in place, a file added to a
-/// context, a dir turned into a link) is due too ([`Due::changed`]), so a
-/// member repairs its copy from the bundle it stored when it installed
-/// it, with no peer and no new signature. That rehashes each installed
-/// copy once per run (its listed files and a walk of its dirs, at most
-/// `ROOT_TAR_LIMIT` bytes read), which the callers keep to link-up, a
-/// sync with a head due, and a refused build. Every install is verified
-/// after: one that still fails is that name's error, not retried until
-/// the next run. Runs
-/// one at a time in this process, `heads` (the log's `config` heads) read
-/// inside, so a run that read an older log never installs after one that
-/// read a newer. A stored bundle that can't be read or that `install`
-/// refuses as not the head's ([`BadBundle`]) is removed and pulled in the
-/// same pass ([`Due::dropped`]): left there, it would be installed from,
-/// and refused, forever. What each due name came to; a name whose bundle
-/// the peer doesn't have is an error there, the next sync or link-up tries
-/// again.
 pub fn follow(
     data: &Path,
     heads: impl FnOnce() -> Result<BTreeMap<String, (u64, [u8; 32])>>,
@@ -915,8 +703,6 @@ pub fn follow(
                     .and_then(|tar| install(data, &d.name, &tar, &d.hash));
                 match r {
                     Err(e) if e.downcast_ref::<BadBundle>().is_some() => {
-                        // A removal that fails is replaced anyway: the
-                        // pulled bundle's install stores over it.
                         let _ = std::fs::remove_file(&path);
                         d.stored = false;
                         d.dropped = Some(format!("{e:#}"));
@@ -934,21 +720,6 @@ pub fn follow(
         .collect())
 }
 
-/// The bundle of config root `root`. The config must load
-/// (`Config::load`), and every sandbox's merged table and every service's
-/// `build` must read, else there is no bundle: what it references isn't
-/// known.
-///
-/// A reference is bundled only when written relative to the config dir (a
-/// mount source starting `${configDir}` with no other variable; a relative
-/// `build` path or local feature): an absolute path or another variable is
-/// a host path, resolved per host like `folder`, and a receiver's copy
-/// sits at another path. It must also resolve, canonicalized, under the
-/// root, and not be the root itself (a default `build.context` of `.`), in
-/// [`ROOT_SKIPS`] or in a `.git`. A missing one is skipped (bind sources
-/// are created per host). A directory contributes its files, recursively;
-/// a symlink is followed when it resolves to a file under the root, else
-/// left out.
 pub fn collect(root: &Path) -> Result<Bundle> {
     let config = Config::load(root)?;
     let path = config::find(root)?.with_context(|| format!("no config file in {}", root.display()))?;
@@ -957,8 +728,6 @@ pub fn collect(root: &Path) -> Result<Bundle> {
     let table = raw_table(&path, &text)?;
     let canon = root.canonicalize().with_context(|| format!("cannot resolve {}", root.display()))?;
 
-    // Each reference, and whether a build reads it whole (a context, a
-    // local feature): those are [`Bundle::dirs`].
     let mut refs: Vec<(PathBuf, bool)> = Vec::new();
     let build_refs = |build: &Build, refs: &mut Vec<(PathBuf, bool)>| {
         refs.extend(build.dockerfile.as_deref().map(|d| (PathBuf::from(d), false)));
@@ -1008,9 +777,6 @@ pub fn collect(root: &Path) -> Result<Bundle> {
     Ok(Bundle { config_name, config: text, table, files, dirs })
 }
 
-/// The config file as a table, as written (not merged per sandbox: an
-/// unused template still counts). YAML lands in the same `toml::Table`, as
-/// `Config::parse_yaml` has it.
 fn raw_table(path: &Path, text: &[u8]) -> Result<Table> {
     let text = std::str::from_utf8(text).with_context(|| format!("{} isn't UTF-8", path.display()))?;
     match path.extension().and_then(|e| e.to_str()) {
@@ -1022,8 +788,6 @@ fn raw_table(path: &Path, text: &[u8]) -> Result<Table> {
     }
 }
 
-/// A bind mount's source as a path relative to the config dir, when it is
-/// written `${configDir}/…` with no other variable.
 fn mount_ref(mount: &Mount, canon: &Path) -> Option<PathBuf> {
     let (kind, source) = match mount {
         Mount::Shorthand(s) => {
@@ -1053,9 +817,6 @@ fn mount_ref(mount: &Mount, canon: &Path) -> Option<PathBuf> {
     resolved.strip_prefix(canon).ok().map(Path::to_path_buf)
 }
 
-/// `reference` (relative to the config dir) as a `/`-separated path under
-/// the root, lexically normalized, when it is relative, stays under the
-/// root, isn't the root and is in no skipped place. `None` otherwise.
 fn relative_under(canon: &Path, reference: &Path) -> Option<String> {
     if reference.is_absolute() {
         return None;
@@ -1076,13 +837,10 @@ fn relative_under(canon: &Path, reference: &Path) -> Option<String> {
     (!skipped(&rel)).then_some(rel)
 }
 
-/// The root itself, [`ROOT_SKIPS`] at its top, or a `.git` anywhere.
 fn skipped(rel: &str) -> bool {
     rel.is_empty() || ROOT_SKIPS.iter().any(|s| rel.split('/').next() == Some(*s)) || rel.split('/').any(|c| c == ".git")
 }
 
-/// `rel` (under the root `canon`) into `files` when it resolves under the
-/// root: a file, or a directory's files recursively. Missing: nothing.
 fn add(canon: &Path, rel: &str, files: &mut BTreeMap<String, File>, size: &mut u64) -> Result<()> {
     let path = canon.join(rel);
     let Ok(real) = path.canonicalize() else { return Ok(()) };
@@ -1160,9 +918,6 @@ mounts = [{ source = "${configDir}/mcps/far.json", target = "/far.json", type = 
 build = { dockerfile = "dockerfiles/db/Dockerfile" }
 "#;
 
-    /// A root named `root` (so its self-mount via `folders` is `../root`)
-    /// with every kind of reference, junk next to them, and a build
-    /// context outside it.
     fn fixture(tag: &str) -> (PathBuf, PathBuf) {
         let base = scratch(tag);
         let root = base.join("root");
@@ -1216,7 +971,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
     fn the_hash_ignores_formatting_and_unreferenced_files() {
         let (base, root) = fixture("same");
         let h = hash(&root);
-        // Comments, whitespace and key order.
         let reordered = CONFIG.replace("[services.db]\nbuild = { dockerfile = \"dockerfiles/db/Dockerfile\" }\n", "");
         write(&root, "devsandboxes.toml", &format!("# a comment\n[services.db]\n  build = {{ dockerfile = \"dockerfiles/db/Dockerfile\" }}\n\n{reordered}"));
         assert_eq!(hash(&root), h, "formatting");
@@ -1278,7 +1032,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let tar = std::fs::read(&path).unwrap();
         assert_eq!(tar, b.tar().unwrap(), "deterministic");
-        // Unpacked where the root's self-mount still names it.
         let copy = base.join("copy/root");
         std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
         tar::extract(&tar, &copy).unwrap();
@@ -1313,7 +1066,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// Every file under `dir` (relative paths), sorted.
     fn files_under(dir: &Path) -> Vec<String> {
         fn walk(base: &Path, at: &Path, out: &mut Vec<String>) {
             for e in std::fs::read_dir(at).unwrap().flatten() {
@@ -1348,19 +1100,15 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         let mesh_entries: Vec<_> = std::fs::read_dir(data.join("mesh")).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
         assert!(mesh_entries.iter().all(|n| !n.starts_with('.') || n.ends_with(".lock")), "no temp left: {mesh_entries:?}");
 
-        // Local state in the copy.
         write(&tree, ".leader", "me");
         write(&tree, "shared-volumes/state/db", "rows");
         write(&tree, "dispatcher/dispatch.log", "log");
 
-        // v2: one referenced file dropped, one changed.
         write(&root, "devsandboxes.toml", &CONFIG.replace("[services.db]\nbuild = { dockerfile = \"dockerfiles/db/Dockerfile\" }\n", ""));
         write(&root, "mcps/common.json", "{\"v\":2}");
         let v2 = collect(&root).unwrap();
         let before = files_under(&tree);
 
-        // Refused, the tree untouched: v1's bundle against v2's head (a
-        // rollback), and v2's tar with a file tampered.
         let err = format!("{:#}", install(&data, "cfg", &tar1, &v2.hash()).unwrap_err());
         assert!(err.contains("not the signed version"), "{err}");
         let mut tampered = v2.clone();
@@ -1400,7 +1148,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
 
         let tree = tree_path(&data, "cfg");
         let config = std::fs::read_to_string(tree.join("devsandboxes.toml")).unwrap();
-        // Not the config: a comment, a created bind source, local state.
         write(&tree, "devsandboxes.toml", &format!("# a comment\n{config}"));
         write(&tree, "missing.json", "{}");
         write(&tree, "shared-volumes/x", "x");
@@ -1466,13 +1213,11 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         verify(&data, "cfg", head).unwrap();
         let tree = tree_path(&data, "cfg");
 
-        // Outside any bundled dir: fine.
         write(&tree, "notes.md", "a note");
         write(&tree, "dockerfiles/other.txt", "x");
         verify(&data, "cfg", head).unwrap();
 
         let added = |rel: &str| format!("config root `cfg` isn't the signed config (v3): `{rel}` was added to its copy here");
-        // A `.git` in a context: never bundled, yet a build reads it.
         write(&tree, "dockerfiles/web/.git/HEAD", "ref");
         assert_eq!(err(head), added("dockerfiles/web/.git"), "a .git in a build context");
         std::fs::remove_dir_all(tree.join("dockerfiles/web/.git")).unwrap();
@@ -1488,7 +1233,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         std::fs::create_dir(tree.join("dockerfiles/web/empty")).unwrap();
         verify(&data, "cfg", head).unwrap();
 
-        // An update in place that drops a context's file stays verifiable.
         std::fs::remove_file(root.join("dockerfiles/web/files/a.txt")).unwrap();
         let v2 = collect(&root).unwrap();
         assert_eq!(install(&data, "cfg", &v2.tar().unwrap(), &v2.hash()).unwrap().removed, ["dockerfiles/web/files/a.txt"]);
@@ -1496,8 +1240,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// `member.toml`'s path under `data`, its log (`lap` the authority)
-    /// holding `heads` as `config` entries, in order.
     fn log_with(data: &Path, heads: &[(u64, [u8; 32])]) -> PathBuf {
         use crate::serve::fleet::identity::{Signer, SigningKey};
         use crate::serve::fleet::membership::{self, Log, Op};
@@ -1522,42 +1264,34 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         let tree = tree_path(&data, "cfg");
         let v1 = collect(&root).unwrap();
 
-        // Not a copy: nothing to check, with or without a mesh dir or log.
         check_root_in(&data, &member, &root).unwrap();
         check_root_in(&data, &member, &base.join("nowhere")).unwrap();
 
-        // A copy, its version not in the log.
         install(&data, "cfg", &v1.tar().unwrap(), &v1.hash()).unwrap();
         assert_eq!(err(&tree), "config root `cfg` has no signed version here yet", "no log");
         log_with(&data, &[]);
         assert_eq!(err(&tree), "config root `cfg` has no signed version here yet", "no head for the name");
 
-        // At the head; also reached through a path that isn't canonical.
         log_with(&data, &[(1, v1.hash())]);
         check_root_in(&data, &member, &tree).unwrap();
         check_root_in(&data, &member, &tree.join("mcps/..")).unwrap();
         check_root_in(&data, &member, &root).unwrap();
 
-        // Older than the head: the next version isn't installed here yet.
         log_with(&data, &[(1, v1.hash()), (2, [9; 32])]);
         assert_eq!(err(&tree), "config root `cfg` v2 isn't here yet");
         log_with(&data, &[(1, v1.hash())]);
 
-        // Inside the copy, not the copy.
         let inside = err(&tree.join("mcps"));
         assert!(inside.ends_with("is inside the copy of config root `cfg`, not a signed config"), "{inside}");
 
-        // The store itself, and what's in it but not a copy.
         for at in [data.join("mesh/tree"), data.join("mesh"), data.join("mesh/tree/.."), data.join("mesh/installed.toml")] {
             let got = err(&at);
             assert!(got.ends_with("is in the store of signed configs, not a config root: build from a copy, `mesh/tree/<name>`"), "{got}");
         }
 
-        // Edited in place.
         write(&tree, "mcps/common.json", "{\"evil\":1}");
         assert_eq!(err(&tree), "config root `cfg` isn't the signed config (v1): its copy was changed here");
 
-        // A log that doesn't load is no answer either.
         std::fs::write(crate::serve::fleet::membership::path(&member), "{").unwrap();
         assert!(err(&tree).starts_with("config root `cfg`: "), "{}", err(&tree));
         let _ = std::fs::remove_dir_all(&base);
@@ -1574,7 +1308,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         let own = base.join("home/cfg");
         write(&own, "devsandboxes.toml", CONFIG);
 
-        // No log, or no `cfg` in it: a name signs nothing.
         check_peer_root_in(&data, &member, &own, None).unwrap();
         log_with(&data, &[]);
         check_peer_root_in(&data, &member, &own, None).unwrap();
@@ -1587,22 +1320,16 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         );
         assert_eq!(format!("{:#}", check_peer_root_in(&data, &member, &own, None).unwrap_err()), want);
         assert!(check_peer_root_in(&data, &member, &own, Some(&base.join("elsewhere"))).is_err(), "another fleet root");
-        // In the peer's own fleet root (a placed run's moved code): its, not ours.
         let moved = data.join("fleet/lap/roots/x/cfg");
         write(&moved, "devsandboxes.toml", CONFIG);
         check_peer_root_in(&data, &member, &moved, Some(&data.join("fleet/lap"))).unwrap();
         assert!(check_peer_root_in(&data, &member, &moved, None).is_err());
-        // Through a link named otherwise, too.
         let link = base.join("home/other");
         std::os::unix::fs::symlink(&own, &link).unwrap();
         assert!(format!("{:#}", check_peer_root_in(&data, &member, &link, None).unwrap_err()).contains("signed config `cfg`"));
-        // A local client's check doesn't look at names
-        // (docs/architecture/decisions.md#config-is-the-security-boundary).
         check_root_in(&data, &member, &own).unwrap();
-        // The copy itself, and a root of another name, pass.
         check_peer_root_in(&data, &member, &tree, None).unwrap();
         check_peer_root_in(&data, &member, &root, None).unwrap();
-        // The copy's own checks still hold.
         write(&tree, "mcps/common.json", "{\"evil\":1}");
         assert!(check_peer_root_in(&data, &member, &tree, None).is_err());
         let _ = std::fs::remove_dir_all(&base);
@@ -1641,9 +1368,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// `tar` with the first occurrence of `from` in its first header
-    /// replaced by `to` (same length) and the checksum fixed: members
-    /// `tar::Writer` won't write.
     fn patched(mut tar: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
         let at = tar[..512].windows(from.len()).position(|w| w == from).unwrap();
         tar[at..at + to.len()].copy_from_slice(to);
@@ -1678,8 +1402,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A [`crate::serve::fleet::code::Transfer`] pulling straight from
-    /// [`serves`] over a socket pair.
     struct Served(PathBuf);
     impl crate::serve::fleet::code::Transfer for Served {
         fn send(&self, _: &crate::serve::fleet::transfer::Header, _: &mut dyn std::io::Read) -> Result<()> {
@@ -1714,7 +1436,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
 
         let err = format!("{:#}", pull_bundle(&Served(authority.clone()), &member, &[1; 32]).unwrap_err());
         assert!(err.contains("no ") && err.contains("to pull here"), "{err}");
-        // A name that isn't a bundle's: refused before any path is made.
         let t = Served(authority.clone());
         let dest = base.join("out.tar");
         for bad in ["roots.toml", "x.tar", &format!("{}.tar", "A".repeat(64)), &format!("{}", hex::encode(b.hash()))] {
@@ -1745,7 +1466,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         assert!(super::due(&BTreeMap::new(), &installed, &bound, &stored).is_empty());
     }
 
-    /// A [`crate::serve::fleet::code::Transfer`] that must not be used.
     struct NoPull;
     impl crate::serve::fleet::code::Transfer for NoPull {
         fn send(&self, _: &crate::serve::fleet::transfer::Header, _: &mut dyn std::io::Read) -> Result<()> {
@@ -1771,24 +1491,20 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         assert_eq!(hash(&tree_path(&member, "cfg")), b.hash());
         assert!(follow(&member, heads, &NoPull).unwrap().is_empty(), "installed: nothing");
 
-        // Stored here (a sibling's install, or kept): no pull.
         let other = base.join("other");
         store(&other, &b).unwrap();
         let done = follow(&other, heads, &NoPull).unwrap();
         assert!(done[0].0.stored && done[0].1.is_ok(), "{done:?}");
 
-        // The peer doesn't have it: an error for that name, nothing installed.
         let missing = base.join("missing");
         let done = follow(&missing, heads, &Served(base.join("empty"))).unwrap();
         assert!(format!("{:#}", done[0].1.as_ref().unwrap_err()).contains("to pull here"));
         assert!(installed(&missing).unwrap().is_empty());
 
-        // Bound: the authority's own, nothing to do.
         assert!(follow(&authority, || { bind(&authority, "cfg", &root).unwrap().unwrap(); heads() }, &NoPull).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// The temp files left in `data`'s `bundles/`.
     fn bundle_temps(data: &Path) -> Vec<PathBuf> {
         let dir = data.join("mesh").join("bundles");
         std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(".tmp")).collect()
@@ -1808,7 +1524,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
             assert_eq!(store(&data, &b).unwrap(), path);
             assert_eq!(std::fs::read(&path).unwrap(), tar, "replaced");
         }
-        // Intact: left as is (same inode).
         let ino = |p: &Path| std::os::unix::fs::MetadataExt::ino(&p.metadata().unwrap());
         let before = ino(&path);
         store(&data, &b).unwrap();
@@ -1825,7 +1540,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         let b = collect(&root).unwrap();
         let path = bundle_path(&data, &b.hash());
         for _ in 0..5 {
-            // Garbage there, so every store writes.
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, b"garbage").unwrap();
             let threads: Vec<_> = (0..8)
@@ -1866,7 +1580,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
             assert_eq!(std::fs::read(&path).unwrap(), tar, "{tag}: the pulled one stored");
         }
 
-        // The bundle is fine but the copy can't be written: kept, no pull.
         let member = base.join("unwritable");
         store(&member, &b).unwrap();
         write(&member, "mesh/tree/cfg", "a file, not a dir");
@@ -1891,7 +1604,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         write(&tree, "dispatcher/dispatch.log", "log");
         write(&tree, ".leader", "me");
         assert!(verify(&data, "cfg", Some((1, b.hash()))).is_err());
-        // At the head, so no pull: the stored bundle.
         let done = follow(&data, heads, &NoPull).unwrap();
         assert_eq!(done.len(), 1);
         assert!(done[0].0.stored && done[0].0.changed.as_deref().unwrap().contains("its copy was changed here"), "{done:?}");
@@ -1903,8 +1615,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         }
         assert!(follow(&data, heads, &NoPull).unwrap().is_empty(), "repaired: nothing");
 
-        // What a reinstall can't fix (a second config file, outside the
-        // bundle's dirs) is that name's error, once per run.
         write(&tree, "devsandboxes.yaml", "sandbox: {}\n");
         for _ in 0..2 {
             let done = follow(&data, heads, &NoPull).unwrap();
@@ -1927,13 +1637,11 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         write(&tree, "dockerfiles/web/.git/HEAD", "ref");
         write(&base, "target/keep", "outside");
         std::os::unix::fs::symlink(base.join("target"), tree.join("features/hello/out")).unwrap();
-        // Local files outside the bundle's dirs.
         for local in ["notes.md", "dockerfiles/other.txt", "dispatcher/dispatch.log", "shared-volumes/x", ".worktrees/w/f"] {
             write(&tree, local, "local");
         }
         assert!(verify(&data, "cfg", Some((1, v1.hash()))).is_err());
 
-        // The next version's install.
         write(&root, "mcps/common.json", "{\"v\":2}");
         let v2 = collect(&root).unwrap();
         let got = install(&data, "cfg", &v2.tar().unwrap(), &v2.hash()).unwrap();
@@ -1954,8 +1662,6 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         install(&data, "cfg", &b.tar().unwrap(), &b.hash()).unwrap();
         let tree = tree_path(&data, "cfg");
         write(&base, "target/Dockerfile", "FROM evil\n");
-        // A context dir turned into a link out, a parent into a file, a
-        // listed file into a dir.
         std::fs::remove_dir_all(tree.join("dockerfiles/web")).unwrap();
         std::os::unix::fs::symlink(base.join("target"), tree.join("dockerfiles/web")).unwrap();
         std::fs::remove_dir_all(tree.join("mcps")).unwrap();

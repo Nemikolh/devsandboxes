@@ -10,14 +10,20 @@
 //!
 //! The one addition is `--sentinel` (docs/architecture/daemon/machines.md,
 //! *ssh*), for `machine add`'s probe over ssh: one line of the relay's own
-//! ([`write_sentinel`]) before the daemon's bytes, so the probe can tell
-//! them from whatever the remote login shell printed first. The
-//! connection is a local client's there (the user's own ssh login).
+//! ([`write_sentinel`], `devsandbox-api <SENTINEL_VERSION>`) before the
+//! daemon's bytes, so the probe can tell them from whatever the remote login
+//! shell printed first. Its leading newline ends a motd printed without a
+//! final one. The reader (`machines::link::handshake` with `Over::Ssh`)
+//! refuses any other version; the version is bumped only on an incompatible
+//! change to what follows the line. The connection is a local client's
+//! there (the user's own ssh login).
 //!
 //! Exit: 0 once stdin hits EOF (after the daemon has answered what was in
 //! flight, up to [`GRACE`]) or stdout is gone; [`EXIT_NO_HOST`] (75) when the
 //! daemon closes the connection first (it exited: reconnect, which starts a
-//! new one).
+//! new one). A failing stdin read counts as its EOF, a refused socket write
+//! as the daemon leaving, a refused stdout write as the client leaving. The
+//! stdin thread may stay blocked in a read: the caller exits the process.
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -31,28 +37,16 @@ use super::client::{self, Conn};
 use super::endpoint::{self, Stream};
 use crate::devsbd::control::{EXIT_NO_HOST, EXIT_OK};
 
-/// How long, after stdin's EOF, the relay waits for the daemon to answer the
-/// requests still in flight and hang up.
 pub const GRACE: Duration = Duration::from_secs(5);
 
-/// The line a `--sentinel` relay writes before the daemon's bytes:
-/// `devsandbox-api <SENTINEL_VERSION>`. The add-time probe
-/// (`machines::link::handshake` with `Over::Ssh`) skips everything before
-/// it.
 pub const SENTINEL: &str = "devsandbox-api";
 
-/// The sentinel's format version, after the word. Bumped only on an
-/// incompatible change to what follows it; a reader refuses any other.
 pub const SENTINEL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
-    /// stdin hit EOF: the client is done.
     Stdin,
-    /// stdout can't be written: the client is gone.
     Client,
-    /// The daemon closed the connection (or it broke) while the client was
-    /// still there.
     Daemon,
 }
 
@@ -65,10 +59,6 @@ impl End {
     }
 }
 
-/// `devsandbox api --stdio`: lazy-start the daemon, then relay until one side
-/// ends. Returns the exit code. `client` names the relay's own probe hello
-/// (`serve.log`); the client's hello goes through the relay untouched.
-/// `sentinel`: [`write_sentinel`] first (see the module doc).
 pub fn stdio(client: &str, sentinel: bool) -> Result<i32> {
     let dir = endpoint::socket_dir()?;
     let stream = open(&dir, || client::connect(&dir, client))?;
@@ -78,35 +68,21 @@ pub fn stdio(client: &str, sentinel: bool) -> Result<i32> {
     Ok(pump(std::io::stdin(), std::io::stdout(), stream, GRACE)?.code())
 }
 
-/// The sentinel line, flushed. Its leading newline ends a motd printed
-/// without a final one, so the sentinel always starts a line.
 pub fn write_sentinel(out: &mut impl Write) -> std::io::Result<()> {
     write!(out, "\n{SENTINEL} {SENTINEL_VERSION}\n")?;
     out.flush()
 }
 
-/// A fresh connection for the relay, after `probe` (a hello'd connection: the
-/// lazy start and any version handoff). The relayed connection sends no hello
-/// of its own; the client's first line is. The probe is held until the new
-/// connection is up, so the daemon can't idle out in between.
 fn open(dir: &Path, probe: impl FnOnce() -> Result<Conn>) -> Result<Stream> {
-    let _probe = probe()?;
+    let _keeps_the_daemon_from_idling_out = probe()?;
     endpoint::connect(dir).with_context(|| format!("cannot connect to {}", endpoint::socket_path(dir).display()))
 }
 
 enum Event {
-    /// stdin is done (EOF or a read error): `Ok`; the socket refused a
-    /// write: `Err`.
     Up(std::result::Result<(), ()>),
-    /// The socket is done (EOF or a read error): `Ok`; stdout refused a
-    /// write: `Err`.
     Down(std::result::Result<(), ()>),
 }
 
-/// Copy `input` → `daemon` and `daemon` → `output` until one side ends.
-/// After `input`'s EOF the socket's write half is shut, so the daemon answers
-/// what it has and hangs up; that's waited for up to `grace`. The `input`
-/// thread may stay blocked in a read: the caller exits the process.
 pub fn pump<R, W>(input: R, output: W, daemon: Stream, grace: Duration) -> Result<End>
 where
     R: Read + Send + 'static,
@@ -119,14 +95,7 @@ where
         .name("api-relay-up".into())
         .spawn(move || {
             let r = copy(input, &to_daemon);
-            let eof = r.is_ok();
-            // Report before half-closing: once shut, the daemon may answer and
-            // hang up before this thread runs again, and a `Down` seen first
-            // would read as the daemon leaving (exit 75) instead of stdin's EOF.
-            let _ = up.send(Event::Up(r));
-            if eof {
-                let _ = to_daemon.shutdown(Shutdown::Write);
-            }
+            report_before_half_closing(&up, &to_daemon, r);
         })
         .context("cannot start the relay")?;
     std::thread::Builder::new()
@@ -141,7 +110,6 @@ where
             Ok(Event::Down(Err(()))) => End::Client,
             _ => End::Stdin,
         },
-        // The daemon refused a write: it's gone.
         Ok(Event::Up(Err(()))) => End::Daemon,
         Ok(Event::Down(Ok(()))) => End::Daemon,
         Ok(Event::Down(Err(()))) => End::Client,
@@ -149,8 +117,14 @@ where
     })
 }
 
-/// `input` → the socket. `Ok` at EOF (or when `input` fails: the client side
-/// is gone either way); `Err` when the socket refuses a write.
+fn report_before_half_closing(up: &mpsc::Sender<Event>, to_daemon: &Stream, r: std::result::Result<(), ()>) {
+    let eof = r.is_ok();
+    let _ = up.send(Event::Up(r));
+    if eof {
+        let _ = to_daemon.shutdown(Shutdown::Write);
+    }
+}
+
 fn copy(mut input: impl Read, mut to: &Stream) -> std::result::Result<(), ()> {
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -164,8 +138,6 @@ fn copy(mut input: impl Read, mut to: &Stream) -> std::result::Result<(), ()> {
     }
 }
 
-/// The socket → `output`, flushed per read so a line is never held back.
-/// `Ok` at the socket's EOF (or a read error); `Err` when `output` fails.
 fn copy_down(mut from: &Stream, mut output: impl Write) -> std::result::Result<(), ()> {
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -193,8 +165,6 @@ mod tests {
     use crate::serve::daemon::tests::{opts, scratch, spawn_daemon};
     use crate::serve::proto::{self, Version};
 
-    /// A relay over socket pairs: returns (client's stdin writer, client's
-    /// stdout reader, the fake daemon's end, the relay's result).
     fn relay() -> (UnixStream, BufReader<UnixStream>, UnixStream, std::thread::JoinHandle<Result<End>>) {
         let (stdin_w, stdin_r) = UnixStream::pair().unwrap();
         let (stdout_w, stdout_r) = UnixStream::pair().unwrap();
@@ -216,7 +186,6 @@ mod tests {
         let (mut stdin, mut stdout, daemon, relay) = relay();
         let mut from_relay = BufReader::new(daemon.try_clone().unwrap());
         let mut to_relay = daemon;
-        // Two lines in one write, one split across writes: all arrive as sent.
         stdin.write_all(b"{\"id\":0}\n{\"id\":1}\n{\"id\"").unwrap();
         stdin.write_all(b":2}\n").unwrap();
         assert_eq!(line(&mut from_relay), "{\"id\":0}\n");
@@ -227,7 +196,6 @@ mod tests {
         to_relay.write_all(b"\"result\":{}}\n").unwrap();
         assert_eq!(line(&mut stdout), "{\"id\":0,\"result\":{}}\n");
 
-        // stdin's EOF reaches the daemon as EOF; its late answer still gets out.
         stdin.shutdown(Shutdown::Write).unwrap();
         let mut rest = Vec::new();
         from_relay.read_to_end(&mut rest).unwrap();
@@ -267,7 +235,6 @@ mod tests {
         let (_stdin, stdout, daemon, relay) = relay();
         drop(stdout);
         let mut to_relay = daemon;
-        // The first write may land in the socket buffer; keep writing.
         for _ in 0..50 {
             if relay.is_finished() || to_relay.write_all(b"{\"method\":\"inbox.changed\"}\n").is_err() {
                 break;
@@ -278,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sentinel_is_one_line_of_its_own() {
+    fn the_sentinel_starts_its_own_line_so_an_unterminated_motd_does_not_swallow_it() {
         let mut out = Vec::new();
         write_sentinel(&mut out).unwrap();
         assert_eq!(out, b"\ndevsandbox-api 1\n");
@@ -287,8 +254,8 @@ mod tests {
     #[test]
     fn relays_a_real_daemon_without_its_own_hello() {
         let dir = scratch("relay");
-        // 1 s idle: 200 ms flaked under a loaded parallel test run.
-        let daemon = spawn_daemon(&dir, opts(1, 1000));
+        const IDLE_MS_THAT_SURVIVES_A_LOADED_RUN: u64 = 1000;
+        let daemon = spawn_daemon(&dir, opts(1, IDLE_MS_THAT_SURVIVES_A_LOADED_RUN));
         let probe = || {
             let v = Version { semver: "0.6.0".into(), build: 1 };
             client::connect_with(&dir, "api", &v, client::START_TIMEOUT, &|_, _| Ok(()))
@@ -308,7 +275,6 @@ mod tests {
         assert_eq!((r["id"].as_u64(), r["result"]["protocol"].as_u64()), (Some(0), Some(proto::PROTOCOL as u64)));
         let r = ask(&mut stdin, &mut stdout, json!({"id": 1, "method": "nope"}));
         assert_eq!(r["error"]["code"], "unknown-method");
-        // A request in flight when stdin closes is still answered.
         stdin.write_all(b"{\"id\":2,\"method\":\"inbox.threads.list\"}\n").unwrap();
         stdin.shutdown(Shutdown::Write).unwrap();
         let r: Value = serde_json::from_str(&line(&mut stdout)).unwrap();

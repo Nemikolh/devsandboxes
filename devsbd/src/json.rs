@@ -9,29 +9,30 @@
 //! Rejecting malformed JSON here, rather than letting the host do it, keeps a
 //! typo from becoming an error record minutes later with no exit status for
 //! the dispatcher to notice.
+//!
+//! Only the asked-for fields are decoded; every other value is validated and
+//! dropped. A field is `None` until seen and `Some(None)` when its value
+//! isn't a string. Nesting is capped at `MAX_DEPTH` so a mistake, or an
+//! attempt to blow the recursive parser's stack, is an error. Numbers follow
+//! RFC 8259 §6 (no leading `+` or zeros, no bare `.5`, no `1.`, no hex),
+//! unescaped control characters are refused, and a lone surrogate escape is
+//! refused rather than turned into U+FFFD. Slicing the input is sound because
+//! the scanner stops only on ASCII bytes, never inside a multi-byte sequence.
+//! Errors are one line, `<what> at byte <offset>`, fit for stderr.
 
-/// Nesting cap for objects and arrays. A thread body is a flat record with one
-/// array of small objects; anything deeper is a mistake or an attempt to blow
-/// the (recursive) parser's stack.
 const MAX_DEPTH: usize = 32;
 
-/// Validate `text` as exactly one JSON document and return its top-level
-/// object's `key` field. The error is one line, fit for stderr.
 pub fn parse_key(text: &str) -> Result<String, String> {
     let [key] = parse_fields(text, ["key"])?;
     Ok(key)
 }
 
-/// Validate `text` as exactly one JSON document and return the top-level
-/// object's string fields `names`, in that order; each must be present and a
-/// string. The error is one line, fit for stderr.
 pub fn parse_fields<const N: usize>(text: &str, names: [&str; N]) -> Result<[String; N], String> {
     let mut p = Parser { b: text.as_bytes(), i: 0 };
     p.ws();
     if p.peek() != Some(b'{') {
         return Err(p.err("expected a JSON object"));
     }
-    // Outer: the member was seen; inner: its value, `None` when not a string.
     let mut found: [Option<Option<String>>; N] = std::array::from_fn(|_| None);
     p.i += 1;
     p.ws();
@@ -44,7 +45,6 @@ pub fn parse_fields<const N: usize>(text: &str, names: [&str; N]) -> Result<[Str
             p.ws();
             p.expect(b':')?;
             p.ws();
-            // Only `names` are decoded; every other value is validated and dropped.
             if let Some(slot) = names.iter().position(|n| *n == name) {
                 found[slot] = Some(match p.peek() {
                     Some(b'"') => Some(p.string()?),
@@ -85,7 +85,6 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
-    /// `<what> at byte <offset>`: enough to find the problem in a one-liner.
     fn err(&self, what: &str) -> String {
         format!("{what} at byte {}", self.i)
     }
@@ -114,7 +113,6 @@ impl Parser<'_> {
         Err(self.err(&format!("expected `{}`", c as char)))
     }
 
-    /// One value at `depth` levels of nesting, validated and discarded.
     fn value(&mut self, depth: usize) -> Result<(), String> {
         if depth > MAX_DEPTH {
             return Err(self.err(&format!("nested deeper than {MAX_DEPTH}")));
@@ -181,8 +179,6 @@ impl Parser<'_> {
         Err(self.err("expected a JSON value"))
     }
 
-    /// `-? int frac? exp?`, RFC 8259 §6: no leading `+`, no leading zeros, no
-    /// bare `.5`, no `1.` and no hex.
     fn number(&mut self) -> Result<(), String> {
         if self.peek() == Some(b'-') {
             self.i += 1;
@@ -218,8 +214,6 @@ impl Parser<'_> {
         }
     }
 
-    /// One string, decoded. The input is a `&str`, so non-escaped bytes are
-    /// already valid UTF-8 and are copied through; only escapes are rebuilt.
     fn string(&mut self) -> Result<String, String> {
         self.expect(b'"')?;
         let mut out = String::new();
@@ -237,21 +231,16 @@ impl Parser<'_> {
                     out.push(self.escape()?);
                     plain = self.i;
                 }
-                // RFC 8259: unescaped control characters are not allowed.
                 0x00..=0x1f => return Err(self.err("raw control character in a string")),
                 _ => {}
             }
         }
     }
 
-    /// `self.b[from..to]` as a `&str`. Both ends are character boundaries: the
-    /// scanner only stops on ASCII bytes, which never occur inside a multi-byte
-    /// UTF-8 sequence.
     fn slice(&self, from: usize, to: usize) -> &str {
         std::str::from_utf8(&self.b[from..to]).unwrap_or("")
     }
 
-    /// The character after a `\`.
     fn escape(&mut self) -> Result<char, String> {
         let c = self.next().ok_or_else(|| self.err("unterminated escape"))?;
         Ok(match c {
@@ -268,9 +257,6 @@ impl Parser<'_> {
         })
     }
 
-    /// `\uXXXX`, with a surrogate pair for anything past the BMP. A lone
-    /// surrogate has no character to decode to, so it's refused rather than
-    /// turned into U+FFFD.
     fn unicode_escape(&mut self) -> Result<char, String> {
         let hi = self.hex4()?;
         if !(0xd800..0xdc00).contains(&hi) {
@@ -318,10 +304,16 @@ mod tests {
             "empty": {}
         } "#;
         assert_eq!(parse_key(json), Ok("pr-123".into()));
-        // Minimal, and a duplicate member (JSON allows it; last wins).
         assert_eq!(parse_key("{\"key\":\"a\"}"), Ok("a".into()));
+    }
+
+    #[test]
+    fn a_duplicate_member_takes_the_last_value() {
         assert_eq!(parse_key("{\"key\":\"a\",\"key\":\"b\"}"), Ok("b".into()));
-        // An empty key is syntactically fine here; the key rules reject it later.
+    }
+
+    #[test]
+    fn an_empty_key_is_syntactically_valid_and_left_to_the_key_rules() {
         assert_eq!(parse_key("{\"key\":\"\"}"), Ok(String::new()));
     }
 
@@ -345,8 +337,15 @@ mod tests {
     fn extracts_several_fields_in_the_asked_order() {
         let json = r#"{"blocks":[{"type":"markdown","text":"hi","id":"inner"}],"id":"run-1","thread":"pr-1"}"#;
         assert_eq!(parse_fields(json, ["thread", "id"]), Ok(["pr-1".to_string(), "run-1".to_string()]));
-        // Nested members with the same name are not top-level fields.
+    }
+
+    #[test]
+    fn nested_members_named_like_a_field_are_not_top_level_fields() {
         assert_eq!(parse_fields(r#"{"thread":"t","x":{"id":"a"}}"#, ["thread", "id"]).unwrap_err(), "no `id` field");
+    }
+
+    #[test]
+    fn missing_or_non_string_fields_are_errors() {
         assert_eq!(parse_fields(r#"{"id":"a"}"#, ["thread", "id"]).unwrap_err(), "no `thread` field");
         assert_eq!(parse_fields(r#"{"thread":"t","id":7}"#, ["thread", "id"]).unwrap_err(), "`id` is not a string");
         assert!(parse_fields(r#"{"thread":"t","id":"a""#, ["thread", "id"]).is_err());
@@ -361,29 +360,29 @@ mod tests {
 
     #[test]
     fn rejects_bad_syntax() {
-        for bad in [
-            r#"{"key":"a""#,            // unterminated object
-            r#"{"key":"a}"#,            // unterminated string
-            r#"{key:"a"}"#,             // unquoted member name
-            r#"{"key":'a'}"#,           // single quotes
-            r#"{"key":"a",}"#,          // trailing comma
-            r#"{"a":01,"key":"k"}"#,    // leading zero
-            r#"{"a":+1,"key":"k"}"#,    // leading plus
-            r#"{"a":.5,"key":"k"}"#,    // bare fraction
-            r#"{"a":1.,"key":"k"}"#,    // trailing point
-            r#"{"a":1e,"key":"k"}"#,    // empty exponent
-            r#"{"a":0x10,"key":"k"}"#,  // hex
-            r#"{"a":tru,"key":"k"}"#,   // truncated literal
-            r#"{"a":[1,,2],"key":"k"}"#,
-            r#"{"a":[1,2,],"key":"k"}"#,
-            r#"{"key":"a\q"}"#,         // bad escape
-            r#"{"key":"a\u00"}"#,       // short \u
-            r#"{"key":"a\uZZZZ"}"#,     // non-hex \u
-            r#"{"key":"\ud83d"}"#,      // lone high surrogate
-            r#"{"key":"\udc00"}"#,      // lone low surrogate
-            "{\"key\":\"a\nb\"}",       // raw control character
+        for (what, bad) in [
+            ("unterminated object", r#"{"key":"a""#),
+            ("unterminated string", r#"{"key":"a}"#),
+            ("unquoted member name", r#"{key:"a"}"#),
+            ("single quotes", r#"{"key":'a'}"#),
+            ("trailing comma", r#"{"key":"a",}"#),
+            ("leading zero", r#"{"a":01,"key":"k"}"#),
+            ("leading plus", r#"{"a":+1,"key":"k"}"#),
+            ("bare fraction", r#"{"a":.5,"key":"k"}"#),
+            ("trailing point", r#"{"a":1.,"key":"k"}"#),
+            ("empty exponent", r#"{"a":1e,"key":"k"}"#),
+            ("hex", r#"{"a":0x10,"key":"k"}"#),
+            ("truncated literal", r#"{"a":tru,"key":"k"}"#),
+            ("double comma in an array", r#"{"a":[1,,2],"key":"k"}"#),
+            ("trailing comma in an array", r#"{"a":[1,2,],"key":"k"}"#),
+            ("bad escape", r#"{"key":"a\q"}"#),
+            ("short unicode escape", r#"{"key":"a\u00"}"#),
+            ("non-hex unicode escape", r#"{"key":"a\uZZZZ"}"#),
+            ("lone high surrogate", r#"{"key":"\ud83d"}"#),
+            ("lone low surrogate", r#"{"key":"\udc00"}"#),
+            ("raw control character", "{\"key\":\"a\nb\"}"),
         ] {
-            assert!(parse_key(bad).is_err(), "{bad:?} parsed");
+            assert!(parse_key(bad).is_err(), "{what}: {bad:?} parsed");
         }
     }
 
@@ -401,7 +400,11 @@ mod tests {
         assert!(parse_key(&nest(MAX_DEPTH - 1)).is_ok());
         let err = parse_key(&nest(MAX_DEPTH + 1)).unwrap_err();
         assert!(err.contains("nested deeper than"), "{err}");
-        // Deep enough to overflow an unguarded recursive parser.
+    }
+
+    #[test]
+    fn nesting_far_past_the_cap_errors_instead_of_overflowing_the_stack() {
+        let nest = |n: usize| format!("{{\"key\":\"k\",\"a\":{}{}}}", "[".repeat(n), "]".repeat(n));
         assert!(parse_key(&nest(100_000)).is_err());
     }
 }

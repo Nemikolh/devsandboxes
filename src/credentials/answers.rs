@@ -21,20 +21,15 @@ pub const VERSION: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
-    /// The instance's matching calls go through.
     Instance,
-    /// Its matching calls are refused without asking.
     Deny,
 }
 
-/// One kept answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Remembered {
-    /// The request it answered: what `access revoke` names.
     pub id: String,
     pub instance_id: String,
-    /// The instance's name when answered, for display only.
     pub instance: String,
     pub credential: String,
     pub scope: String,
@@ -43,7 +38,6 @@ pub struct Remembered {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence: Option<PresenceAt>,
     pub answer: Kind,
-    /// RFC 3339, UTC.
     pub at: String,
 }
 
@@ -72,26 +66,22 @@ struct Doc {
     answers: Vec<Remembered>,
 }
 
-/// The answer kept for `key`, if any.
 pub fn lookup<'a>(answers: &'a Answers, key: &AskKey) -> Option<&'a Remembered> {
     answers.answers.iter().find(|a| a.key() == *key)
 }
 
-/// Keeps `answer`, replacing the one kept for its key.
 pub fn record(answers: &mut Answers, answer: Remembered) {
     let key = answer.key();
     answers.answers.retain(|a| a.key() != key);
     answers.answers.push(answer);
 }
 
-/// Drops the answer kept from request `id`; whether there was one.
 pub fn revoke(answers: &mut Answers, id: &str) -> bool {
     let before = answers.answers.len();
     answers.answers.retain(|a| a.id != id);
     answers.answers.len() != before
 }
 
-/// `<data>/access.json`.
 pub fn path(data: &Path) -> PathBuf {
     data.join(crate::daemon_config::ACCESS)
 }
@@ -109,7 +99,6 @@ pub fn serialize(answers: &Answers) -> Result<String> {
     Ok(serde_json::to_string_pretty(&doc).context("cannot serialize access answers")? + "\n")
 }
 
-/// A missing file is no answers.
 pub fn load(path: &Path) -> Result<Answers> {
     match std::fs::read_to_string(path) {
         Ok(text) => parse(&text).with_context(|| format!("invalid {}", path.display())),
@@ -118,12 +107,10 @@ pub fn load(path: &Path) -> Result<Answers> {
     }
 }
 
-/// Read-modify-write under the lock, saved only when `f` changed it.
 pub fn update<T>(path: &Path, f: impl FnOnce(&mut Answers) -> T) -> Result<T> {
     crate::serve::locked_file::update(path, load, serialize, f)
 }
 
-/// Drops every answer kept for the instance: its `rm`.
 pub fn forget_instance(data: &Path, instance_id: &str) -> Result<()> {
     update(&path(data), |a| a.answers.retain(|r| r.instance_id != instance_id))
 }

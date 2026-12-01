@@ -201,11 +201,24 @@ count). A stamp that moves under an already-known root wakes the poll
 Watches live with the connection: a hang-up drops them, and
 `unsubscribe` from `instances` clears them.
 
+Federated pushes (`machines: true`) merge a root's last local params
+(`Shared::locals`) with the machines' rows. Why the locks nest as they do:
+`publish_machines` holds `publishing` throughout, so a later call posts
+later remotes (two at once could post in the other order and, under
+latest-wins, leave the older remotes standing until the next change); it
+clones `locals` before reading the remotes, so a root `watch_root` adds
+meanwhile has its first push merged with remotes read after the change
+that called it. `watch_root` inserts the root's params, its watch and the
+first push's merge under `locals`, and `watched_roots` holds `locals` from
+collection to prune, so a watch is seen whole or not at all and its params
+are never pruned before it lands.
+
 ## Autostart
 
 At start a `serve-autostart` thread runs the `autostart = true` pass once
 for every config root recorded in `state.toml`; its notes go to
-`serve.log`, and it's an `autostart` holder while it runs. The pass is
+`serve.log`, and it's an `autostart` holder while it runs, counted from
+before its thread starts (`Host::start`) so the first idle check sees it. The pass is
 once per boot per root (`State.autostart_boot`), so `run`/`rebuild`/`start`
 calling it too is harmless. Detail: the automations docs.
 

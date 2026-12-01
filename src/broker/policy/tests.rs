@@ -8,12 +8,10 @@ pub(crate) const FOREIGN: &str = "sntrys_foreign";
 pub(crate) const OTHER_CLAIM: &str = "dsbx_anth_x";
 pub(crate) const GH: &str = "dsbx_github_own";
 
-/// The base-url claim: one listener per upstream.
 pub(crate) fn sentry() -> claim::Claim {
     crate::credentials::home::tests::sentry_cli()
 }
 
-/// A second claim on the instance, its slot `x-api-key`.
 fn anth() -> claim::Claim {
     let v = serde_json::json!({
         "upstreams": ["api.anthropic.com"],
@@ -26,7 +24,6 @@ fn anth() -> claim::Claim {
     claim::parse("anth", &v).unwrap()
 }
 
-/// An intercept-mode claim on two hosts, its slot `Authorization: token`.
 pub(crate) fn github() -> claim::Claim {
     let v = serde_json::json!({
         "upstreams": ["api.github.com", "github.com"],
@@ -39,8 +36,6 @@ pub(crate) fn github() -> claim::Claim {
     claim::parse("github", &v).unwrap()
 }
 
-/// `web-1` with sentry ([`OWN`]) and `github` ([`GH`]), `other` with
-/// github ([`FOREIGN`]).
 pub(crate) fn intercept_state(github: claim::Claim) -> State {
     let mut state = State::default();
     state.instances.insert("web-1".into(), instance("web-1", claims(&[sentry(), github.clone()], &[OWN, GH])));
@@ -48,7 +43,6 @@ pub(crate) fn intercept_state(github: claim::Claim) -> State {
     state
 }
 
-/// [`home_with`] plus `github-work`, granted to `work`, with `claim` approved.
 pub(crate) fn intercept_home(claim: &claim::Claim) -> Home {
     let mut home = home_with(&sentry());
     let mut e = Entry::new("github", Some(vec!["work".into()]));
@@ -57,7 +51,6 @@ pub(crate) fn intercept_home(claim: &claim::Claim) -> Home {
     home
 }
 
-/// `key` (id `<key>-id`) in profile `work` with `claims`, as `state.toml` holds it.
 pub(crate) fn instance(key: &str, claims: Vec<InstanceClaim>) -> Instance {
     let state: State = toml::from_str(&format!(
         "[instance.{key}]\nsandbox = \"web\"\ninstance_id = \"{key}-id\"\ncontainer = \"devsandbox-{key}\"\n\
@@ -70,14 +63,12 @@ pub(crate) fn instance(key: &str, claims: Vec<InstanceClaim>) -> Instance {
     inst
 }
 
-/// Claims for `selected` with phantoms in order.
 pub(crate) fn claims(selected: &[claim::Claim], phantoms: &[&str]) -> Vec<InstanceClaim> {
     let selected: Vec<(String, claim::Claim)> = selected.iter().map(|c| (format!("./{}", c.kind), c.clone())).collect();
     let mut next = phantoms.iter();
     plan(&selected, &[], None, None, None, &[], |_| Ok(next.next().unwrap().to_string())).unwrap().claims
 }
 
-/// `web-1` with sentry (+ anth) and `other` with sentry.
 pub(crate) fn state_with(claim: claim::Claim) -> State {
     let mut state = State::default();
     state.instances.insert("web-1".into(), instance("web-1", claims(&[claim.clone(), anth()], &[OWN, OTHER_CLAIM])));
@@ -89,7 +80,6 @@ pub(crate) fn caller() -> Caller {
     Caller { instance: "web-1".into(), instance_id: "web-1-id".into() }
 }
 
-/// `sentry-work`, granted to `work`, with `claim` approved.
 pub(crate) fn home_with(claim: &claim::Claim) -> Home {
     let mut e = Entry::new("sentry", Some(vec!["work".into()]));
     e.approve(Version::of(claim));
@@ -129,7 +119,6 @@ impl Case {
         Case { state, src: Src { home: home_with(&sentry()), access: None }, upstream: "sentry.io".into(), port }
     }
 
-    /// `extra` header lines, CRLF-terminated.
     fn run(&self, method: &str, path: &str, extra: &str) -> Outcome {
         let head =
             parse_head(format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{extra}\r\n", self.port).as_bytes())
@@ -167,7 +156,6 @@ fn injected(o: &Outcome) -> &Injection {
     }
 }
 
-/// The ask `o` holds for, its key's scope and repo checked.
 fn asked<'a>(o: &'a Outcome, scope: &str, repo: Option<&str>) -> &'a Ask {
     match &o.action {
         Action::Ask(a) => {
@@ -178,7 +166,6 @@ fn asked<'a>(o: &'a Outcome, scope: &str, repo: Option<&str>) -> &'a Ask {
     }
 }
 
-/// `src` with the asks in `keys` answered.
 struct Granted<'a>(&'a dyn Sources, Vec<AskKey>);
 
 impl Sources for Granted<'_> {
@@ -210,7 +197,6 @@ fn allowed_call_injects_into_the_slot_with_the_homes_copy() {
     assert_eq!(o.context.incarnation.as_deref(), Some("inc-web-1"));
     assert_eq!(o.context.shape, Some(Shape::Json { field: "detail".into() }));
     assert!(o.context.listeners.contains(&("us.sentry.io".to_string(), port(&c.state, "us.sentry.io"))));
-    // The scheme is case-insensitive.
     injected(&c.get("/api/0/", &format!("Authorization: bearer {OWN}\r\n")));
 }
 
@@ -237,7 +223,6 @@ fn strict_paths_refused_before_anything() {
     for path in ["/api/0/organizations/acme/../other/", "/api/0/%2e%2e/", "/api//0/", "/api/0/./"] {
         let r = refused(&c.get(path, &bearer(OWN)), "");
         assert_eq!(r.status, 400, "{path}");
-        // Without a phantom too: nothing upstream would resolve differently.
         assert!(matches!(c.get(path, "").action, Action::Refuse(_)), "{path}");
     }
 }
@@ -250,10 +235,8 @@ fn no_phantom_goes_uninjected() {
         assert!(matches!(o.action, Action::Uninjected { private: false }), "{extra}: {:?}", o.action);
         assert_eq!(o.context.phantom, None);
     }
-    // The phantom outside its slot goes as is, never swapped.
     let o = c.get(&format!("/api/0/?token={OWN}"), &format!("X-Note: {OWN}\r\n"));
     assert!(matches!(o.action, Action::Uninjected { .. }), "{:?}", o.action);
-    // The wrong scheme isn't the slot's format.
     assert!(matches!(c.get("/api/0/", &format!("Authorization: token {OWN}\r\n")).action, Action::Uninjected { .. }));
 }
 
@@ -276,7 +259,6 @@ fn leaks_are_refused_and_marked() {
     assert_eq!((r.status, r.verdict), (403, "leak"));
     assert_eq!(o.context.phantom, Some(Phantom::Foreign));
 
-    // Another claim's phantom in its own slot, sent to this listener.
     let o = c.get("/api/0/", &format!("X-Api-Key: {OTHER_CLAIM}\r\n"));
     let r = refused(&o, "the `anth` claim's phantom was sent to a `sentry` listener");
     assert_eq!(r.verdict, "leak");
@@ -344,8 +326,6 @@ fn version_must_be_approved_and_the_homes_copy_rules() {
     assert_eq!(r.todo.as_deref(), Some("devsandbox access approve sentry-work"));
     assert_eq!(r.credential.as_deref(), Some("sentry-work"));
 
-    // The instance's claim carries a route the approved copy doesn't: the
-    // copy decides. Same version on purpose (a tampered record).
     let mut c = Case::new();
     let mut narrower = sentry();
     narrower.pinned.scopes.remove("releases.read");
@@ -373,7 +353,6 @@ fn scopes_never_other_ask_and_defaults() {
     let o = c.run("POST", "/api/0/projects/acme/web/keys/", &bearer(OWN));
     refused(&o, "a `never` route");
     assert_eq!(o.context.scope.as_deref(), Some("never"));
-    // Unfenced: `other` is asked, whatever `access` says.
     let o = c.get("/api/0/unknown/", &bearer(OWN));
     let a = asked(&o, "other", None);
     assert_eq!(
@@ -387,7 +366,6 @@ fn scopes_never_other_ask_and_defaults() {
     narrow.src.home.get_mut("sentry-work").unwrap().max = Some(vec!["org.read".into()]);
     asked(&narrow.get("/api/0/unknown/", &bearer(OWN)), "other", None);
 
-    // Unset scopes and max: every scope.
     for (method, path) in
         [("GET", "/api/0/"), ("POST", "/api/0/organizations/acme/releases/"), ("GET", "/api/0/issues/42/")]
     {
@@ -405,7 +383,6 @@ fn scopes_never_other_ask_and_defaults() {
     let o = c.get("/api/0/issues/1/", &bearer(OWN));
     let key = asked(&o, "issues.read", None).key.clone();
     injected(&c.get("/api/0/", &bearer(OWN)));
-    // Answered: the same call injects; another scope's grant doesn't count.
     let head = parse_head(format!("GET /api/0/issues/1/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}\r\n", c.port, bearer(OWN)).as_bytes())
         .unwrap();
     let header = ProxyHeader::BaseUrl { upstream: "sentry.io".into(), listener: c.port };
@@ -413,7 +390,6 @@ fn scopes_never_other_ask_and_defaults() {
     injected(&decide(&call, &c.state, &Granted(&c.src, vec![key.clone()])));
     let wrong = AskKey { scope: "org.read".into(), ..key };
     asked(&decide(&call, &c.state, &Granted(&c.src, vec![wrong])), "issues.read", None);
-    // `access.scopes` and `max` refuse before anything is asked.
     c.src.access = Some(Access { ask: vec!["issues.read".into()], scopes: vec!["org.read".into()], ..Access::default() });
     refused(&c.get("/api/0/issues/1/", &bearer(OWN)), "scope `issues.read` isn't in `access.sentry.scopes`");
     c.src.access = Some(Access { ask: vec!["issues.read".into()], ..Access::default() });
@@ -434,7 +410,6 @@ fn scopes_never_other_ask_and_defaults() {
     assert_eq!(r.scope.as_deref(), Some("issues.read"));
 }
 
-/// A call through intercept to `host:port`.
 fn through(state: &State, src: &Src, host: &str, port: u16, path: &str, extra: &str) -> Outcome {
     let head = parse_head(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port };
@@ -456,7 +431,6 @@ fn intercept_matches_the_claim_by_host() {
     assert!(matches!(through(&state, &src, "github.com", 443, "/user", "").action, Action::Uninjected { .. }));
     asked(&through(&state, &src, "api.github.com", 443, "/repos/a/b", &token(GH)), "other", None);
 
-    // A base-URL claim's upstream, an unbound host, another port.
     for (host, port) in [("sentry.io", 443), ("example.com", 443), ("api.github.com", 8443)] {
         let o = through(&state, &src, host, port, "/user", &token(GH));
         refused(&o, &format!("`{host}:{port}` is no intercepted upstream of instance `web-1`"));
@@ -470,15 +444,12 @@ fn intercept_matches_the_claim_by_host() {
 fn intercept_leaks_and_mode_mismatches() {
     let state = intercept_state(github());
     let src = Src { home: intercept_home(&github()), access: None };
-    // The base-URL claim's phantom in its own slot, sent to the intercepted host.
     let o = through(&state, &src, "api.github.com", 443, "/user", &bearer(OWN));
     let r = refused(&o, "the `sentry` claim's phantom was sent to the `github` claim's `api.github.com`");
     assert_eq!((r.verdict, o.context.phantom), ("leak", Some(Phantom::OtherClaim)));
     let o = through(&state, &src, "api.github.com", 443, "/user", &format!("Authorization: token {FOREIGN}\r\n"));
     assert_eq!(o.context.phantom, Some(Phantom::Foreign));
 
-    // An intercept claim's upstream reached as a base-URL listener (`run`
-    // gives intercept claims none: a hand-edited record).
     let mut state = state;
     let listener = 29900;
     let gh = &mut state.instances.get_mut("web-1").unwrap().claims[1];
@@ -490,8 +461,6 @@ fn intercept_leaks_and_mode_mismatches() {
     refused(&o, &format!("port {listener} is no broker listener for `api.github.com`"));
 }
 
-/// [`intercept_state`] with the repo-fenced github fixture, `web-1`'s
-/// folders recording `o/r`.
 pub(crate) fn fenced_state() -> State {
     let mut state = intercept_state(crate::credentials::home::tests::github());
     state.instances.get_mut("web-1").unwrap().github_repos = vec!["o/r".into()];
@@ -502,7 +471,6 @@ pub(crate) fn fenced_src(access: Option<Access>) -> Src {
     Src { home: intercept_home(&crate::credentials::home::tests::github()), access }
 }
 
-/// git's `Authorization: Basic` with `p` as the password.
 pub(crate) fn git_basic(p: &str) -> String {
     let b = String::from_utf8(redact::basic_auth(b"x-access-token", p.as_bytes())).unwrap();
     format!("Authorization: Basic {b}\r\n")
@@ -515,7 +483,6 @@ fn fenced(src: &Src, method: &str, host: &str, path: &str, extra: &str) -> Outco
     decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref() }, &fenced_state(), src)
 }
 
-/// The body the serve layer reads for a pull request's creation, `{}`.
 fn pull_body(method: &str, path: &str) -> Option<serde_json::Value> {
     (method == "POST" && path.ends_with("/pulls")).then(|| serde_json::json!({}))
 }
@@ -530,7 +497,6 @@ fn fence_admits_its_repos_with_either_slot() {
     assert_eq!(i.slot, Slot::Basic { username: "x-access-token".into() });
     assert_eq!((o.context.scope.as_deref(), o.context.outside.as_deref()), (Some("repo.read"), None));
     assert_eq!(o.context.shape, Some(Shape::Git {}), "git's shape for smart HTTP");
-    // Case-folded, `.git`/`.wiki.git` reduced, the REST form.
     injected(&fenced(&src, "GET", "github.com", "/O/R.wiki.git/info/refs?service=git-upload-pack", &git_basic(GH)));
     injected(&fenced(&src, "POST", "github.com", "/o/r.git/git-upload-pack", &git_basic(GH)));
     let o = fenced(&src, "POST", "api.github.com", "/repos/o/R/pulls", &format!("Authorization: token {GH}\r\n"));
@@ -562,7 +528,6 @@ fn outside_the_fence_reads_go_stripped_and_writes_are_refused() {
         let r = refused(&o, "`x/y` is outside the instance's repo fence: no credential writes to it");
         assert_eq!(r.todo.as_deref(), Some("add `x/y` to `access.github.repos` in the sandbox's config"), "{path}");
     }
-    // `never` wins over the fence.
     refused(&fenced(&src, "GET", "api.github.com", "/repos/x/y/keys", &token), "a `never` route");
 }
 
@@ -588,10 +553,8 @@ fn a_push_in_the_fence_still_needs_its_scope() {
     assert_eq!(o.context.shape, Some(Shape::Git {}));
 }
 
-/// The LFS listener port [`with_lfs`] gives an instance.
 pub(crate) const LFS_PORT: u16 = 29005;
 
-/// `inst`'s intercept side with the LFS listener on [`LFS_PORT`].
 pub(crate) fn with_lfs(inst: &mut Instance) {
     inst.intercept = Some(crate::credentials::instance::Intercept {
         port: 29003,
@@ -621,7 +584,6 @@ fn lfs_batches_read_or_write_by_their_operation() {
     let inside = "/o/r.git/info/lfs/objects/batch";
     let o = batch(&state, &src, inside, Some(Download));
     assert_eq!((injected(&o).lfs, o.context.scope.as_deref()), (Some(LFS_PORT), Some("repo.read")));
-    // An upload needs the claim's `lfs.upload` scope, not the route's.
     let o = batch(&state, &src, inside, Some(Upload));
     assert_eq!((injected(&o).lfs, o.context.scope.as_deref()), (Some(LFS_PORT), Some("git.push")));
     let read_only = fenced_src(Some(Access { scopes: vec!["repo.read".into()], ..Access::default() }));
@@ -629,17 +591,14 @@ fn lfs_batches_read_or_write_by_their_operation() {
     let r = refused(&batch(&state, &read_only, inside, Some(Upload)), "scope `git.push` isn't in `access.github.scopes`");
     assert_eq!(r.scope.as_deref(), Some("git.push"));
 
-    // Outside the fence a download goes stripped, an upload is refused.
     let outside = "/x/y.git/info/lfs/objects/batch";
     let o = batch(&state, &src, outside, Some(Download));
     assert!(matches!(o.action, Action::Outside { .. }), "{:?}", o.action);
     refused(&batch(&state, &src, outside, Some(Upload)), "`x/y` is outside the instance's repo fence: no credential writes");
     refused(&batch(&state, &src, outside, None), "no credential writes");
 
-    // No LFS listener on the instance: nothing to point transfers at.
     let o = batch(&fenced_state(), &src, inside, Some(Download));
     assert_eq!(injected(&o).lfs, None);
-    // Nor for a claim approved without `lfs`.
     let mut plain = crate::credentials::home::tests::github();
     plain.pinned.lfs = None;
     let mut home = fenced_src(None).home;
@@ -671,7 +630,6 @@ fn repo_less_and_unplaced_routes() {
     asked(&fenced(&ask, "GET", "api.github.com", "/repos/O/R", &token), "repo.read", Some("o/r"));
     asked(&fenced(&ask, "GET", "github.com", UPLOAD_REFS, &git_basic(GH)), "repo.read", Some("o/r"));
 
-    // A body input isn't placed.
     let mut body = crate::credentials::home::tests::github();
     let pulls = claim::Route::parse("POST /repos/{repo}/pulls").unwrap();
     body.pinned.fence.insert(pulls, vec!["{repo}".into(), "head".into()]);
@@ -679,14 +637,11 @@ fn repo_less_and_unplaced_routes() {
     src.home.get_mut("github-work").unwrap().approved[0].claim = body.canonical();
     let o = fenced(&src, "POST", "api.github.com", "/repos/o/r/pulls", &token);
     refused(&o, "`POST /repos/o/r/pulls` names its repo by `head`, which the broker can't resolve yet");
-    // A fenced claim's unknown routes are `other`, never asked.
     let o = fenced(&fenced_src(None), "GET", "api.github.com", "/repos/o/r/hooks", &token);
     refused(&o, "`GET /repos/o/r/hooks` is in no scope of the `github` claim (scope `other`), and a repo-fenced claim never asks for one");
     assert_eq!(o.context.scope.as_deref(), Some("other"));
-    // A path past the repo that decodes badly.
     let o = fenced(&fenced_src(None), "GET", "api.github.com", "/repos/o/r/contents/a%2F..%2Fb", &token);
     assert_eq!(refused(&o, "dot-segment past the repo").status, 400);
-    // A repo-less route's variable that would decode to another route.
     for path in ["/users/alice%2Fevents", "/users/alice%2freceived_events", "/gists/abc%2Fcomments", "/users/a%5Cb"] {
         let o = fenced(&fenced_src(None), "GET", "api.github.com", path, &token);
         assert_eq!(refused(&o, "an encoded `/` or `\\`").status, 400, "{path}");
@@ -732,7 +687,6 @@ fn a_compare_against_another_fork_is_refused() {
     }
 }
 
-/// `acme/lib` widens the fence, so `acme` owns an entry.
 fn acme() -> Option<Access> {
     Some(Access { repos: vec!["acme/lib".into()], ..Access::default() })
 }
@@ -762,10 +716,8 @@ fn a_pull_requests_head_names_the_repos_or_a_fence_owners_fork() {
         assert_eq!(refused(&create(bad), why).status, 400, "{why}");
     }
     assert_eq!(refused(&rest(&src, "POST", "/repos/o/r/pulls", None), "its body unread").status, 500);
-    // Without the fence `acme` owns nothing.
     refused(&rest(&gql_src(None), "POST", "/repos/o/r/pulls", Some(serde_json::json!({ "head": "acme:b" }))), "names a branch of `acme`'s fork");
 
-    // The base repo's owner is its current one too.
     use github::tests::{Fake, repo};
     let src = Resolving { src: fenced_src(None), fake: Fake::default().with(repo(42, "N/R"), &["o/r", "n/r"]) };
     let o = rest(&src, "POST", "/repos/o/r/pulls", Some(serde_json::json!({ "head": "n:b" })));
@@ -792,7 +744,6 @@ fn a_graphql_pull_requests_head_names_the_repos_or_a_fence_owners_fork() {
     let var = |head: &str| serde_json::json!({ "query": "mutation($h: String!) { createPullRequest(input: {repositoryId: \"R_42\", headRefName: $h}) { x } }", "variables": { "h": head } });
     injected(&gql(&state, &src, var("acme:b")));
     refused(&gql(&state, &src, var("alice:b")), "names a branch of `alice`'s fork");
-    // Under an alias too.
     let aliased = serde_json::json!({ "query": "mutation { a: createPullRequest(input: {repositoryId: \"R_42\", headRefName: \"o:b\"}) { x } b: createPullRequest(input: {repositoryId: \"R_42\", headRefName: \"alice:b\"}) { x } }" });
     refused(&gql(&state, &src, aliased), "names a branch of `alice`'s fork");
 }
@@ -844,7 +795,6 @@ fn secrets_cover_basic_and_query_forms() {
     assert!(body.iter().all(|&b| b == b'*' || b == b' '), "{}", String::from_utf8_lossy(&body));
 }
 
-/// [`fenced_src`] with GitHub answered by `fake`.
 struct Resolving {
     src: Src,
     fake: github::tests::Fake,
@@ -891,7 +841,6 @@ fn repository_ids_are_placed_by_the_fences_pins() {
         assert_eq!(refused(&resolving(&state, &src, "GET", "api.github.com", bad), "names no repository id").status, 400);
     }
 
-    // Without a lookup only a pin places an id.
     let o = fenced(&fenced_src(None), "GET", "api.github.com", "/repositories/42", &format!("Authorization: token {GH}\r\n"));
     assert_eq!(o.context.outside.as_deref(), Some("repository 42"));
     let mut pinned = fenced_state();
@@ -915,7 +864,6 @@ fn repository_ids_are_placed_by_the_fences_pins() {
 #[test]
 fn a_renamed_repo_is_reached_by_either_name_at_its_current_one() {
     use github::tests::{Fake, repo};
-    // `o/r` (recorded) is now `N/R`.
     let src = Resolving { src: fenced_src(None), fake: Fake::default().with(repo(42, "N/R"), &["o/r", "n/r"]) };
     let state = fenced_state();
     let o = resolving(&state, &src, "POST", "api.github.com", "/repos/o/r/pulls");
@@ -929,9 +877,20 @@ fn a_renamed_repo_is_reached_by_either_name_at_its_current_one() {
 }
 
 #[test]
+fn a_graphql_input_naming_a_renamed_repo_by_its_old_name_is_refused_not_swapped() {
+    use github::tests::{Fake, repo};
+    let src = Resolving { src: fenced_src(None), fake: Fake::default().with(repo(42, "N/R"), &["o/r", "n/r"]) };
+    let commit = |nwo: &str| {
+        serde_json::json!({ "query": "mutation($b: CommittableBranch!) { createCommitOnBranch(input: {branch: $b, message: {headline: \"h\"}, expectedHeadOid: \"0\"}) { commit { oid } } }", "variables": { "b": { "repositoryNameWithOwner": nwo, "branchName": "main" } } })
+    };
+    let state = fenced_state();
+    refused(&gql(&state, &src, commit("o/r")), "name it by its current name");
+    injected(&gql(&state, &src, commit("n/r")));
+}
+
+#[test]
 fn a_re_registered_old_name_never_gets_the_credential() {
     use github::tests::{Fake, repo};
-    // `o/r` was pinned to 42, renamed `n/r`; someone else registered `o/r`.
     let fake = Fake::default().with(repo(42, "n/r"), &["n/r"]).with(repo(99, "o/r"), &["o/r"]);
     let src = Resolving { src: fenced_src(None), fake };
     let mut state = fenced_state();
@@ -955,13 +914,10 @@ fn a_claim_without_api_github_com_matches_names_only() {
     assert!(src.fake.calls.borrow().is_empty());
 }
 
-/// `POST /graphql` to `api.github.com` with `body` read as the serve layer
-/// reads it.
 fn gql(state: &State, src: &dyn Sources, body: serde_json::Value) -> Outcome {
     gql_to(state, src, "api.github.com", "/graphql", body)
 }
 
-/// [`gql`] to `host`'s `target`.
 fn gql_to(state: &State, src: &dyn Sources, host: &str, target: &str, body: serde_json::Value) -> Outcome {
     let op = graphql::parse(body.to_string().as_bytes()).unwrap();
     let head = parse_head(
@@ -997,7 +953,6 @@ fn graphql_queries_are_repo_less_reads() {
     let ask = gql_src(Some(Access { ask: vec!["api.read".into()], ..Access::default() }));
     refused(&gql(&state, &ask, viewer.clone()), "scope `api.read` is in `access.github.ask`, but `POST /graphql` names no repo, so it's never asked");
 
-    // A claim without `graphql query`: queries are `other`.
     let mut no_query = crate::credentials::home::tests::github();
     no_query.pinned.scopes.get_mut("api.read").unwrap().routes.retain(|r| *r != claim::Route::GraphqlQuery);
     let mut src = gql_src(None);
@@ -1006,7 +961,6 @@ fn graphql_queries_are_repo_less_reads() {
     refused(&o, "`graphql query` is in no scope of the `github` claim (scope `other`)");
     assert_eq!(o.context.scope.as_deref(), Some("other"));
 
-    // The serve layer reads every GraphQL body of a claim with GraphQL routes.
     let head = parse_head(format!("POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token {GH}\r\n\r\n").as_bytes())
         .unwrap();
     let header = ProxyHeader::Intercept { host: "api.github.com".into(), port: 443 };
@@ -1019,20 +973,17 @@ fn graphql_mutations_are_placed_by_their_fence_inputs() {
     let state = fenced_state();
     let pr = |input: serde_json::Value| serde_json::json!({ "query": CREATE_PR, "variables": { "input": input } });
 
-    // A repository node id is matched against the pin: no `node` call.
     let src = gql_src(None);
     let o = gql(&state, &src, pr(serde_json::json!({ "repositoryId": "R_42", "headRepositoryId": "R_42", "title": "t" })));
     assert_eq!((injected(&o).path.as_deref(), o.context.scope.as_deref()), (None, Some("pr.write")));
     assert!(!src.fake.calls.borrow().iter().any(|c| c.starts_with("node")), "{:?}", src.fake.calls.borrow());
 
-    // Another object's id is resolved to its repository.
     let comment = |id: &str| serde_json::json!({ "query": format!("mutation {{ addComment(input: {{subjectId: \"{id}\", body: \"b\"}}) {{ clientMutationId }} }}") });
     let o = gql(&state, &src, comment("I_in"));
     assert_eq!(o.context.scope.as_deref(), Some("issues.write"));
     injected(&o);
     assert!(src.fake.calls.borrow().contains(&"node I_in".to_string()));
 
-    // Outside the fence a mutation is refused, never stripped.
     let o = gql(&state, &src, pr(serde_json::json!({ "repositoryId": "R_42", "headRepositoryId": "R_7" })));
     let r = refused(&o, "`createPullRequest`'s `input.headRepositoryId` names `x/y`, outside the instance's repo fence");
     assert_eq!(r.todo.as_deref(), Some("add `x/y` to `access.github.repos` in the sandbox's config"));
@@ -1041,7 +992,6 @@ fn graphql_mutations_are_placed_by_their_fence_inputs() {
     refused(&o, "`addComment`'s `input.subjectId` holds `I_nothing`, which doesn't resolve to a repository (scope `other`)");
     assert_eq!(o.context.scope.as_deref(), Some("other"));
 
-    // By name: `…NameWithOwner` inputs.
     let commit = |nwo: &str| {
         serde_json::json!({ "query": "mutation($b: CommittableBranch!) { createCommitOnBranch(input: {branch: $b, message: {headline: \"h\"}, expectedHeadOid: \"0\"}) { commit { oid } } }", "variables": { "b": { "repositoryNameWithOwner": nwo, "branchName": "main" } } })
     };
@@ -1053,7 +1003,6 @@ fn graphql_mutations_are_placed_by_their_fence_inputs() {
 
     let delete = serde_json::json!({ "query": "mutation { deleteRepository(input: {}) { a } }" });
     refused(&gql(&state, &src, delete.clone()), "`graphql mutation deleteRepository` is in no scope");
-    // Without a repo fence it's asked.
     let mut open = crate::credentials::home::tests::github();
     open.pinned.fence.clear();
     let mut osrc = gql_src(None);
@@ -1075,18 +1024,14 @@ fn every_graphql_mutation_field_needs_its_scope() {
     assert_eq!(o.context.scope.as_deref(), Some("pr.write,issues.write"));
     let only_pr = gql_src(Some(Access { scopes: vec!["pr.write".into()], ..Access::default() }));
     refused(&gql(&state, &only_pr, both.clone()), "scope `issues.write` isn't in `access.github.scopes`");
-    // One field outside the fence refuses the whole call.
     let mixed = serde_json::json!({ "query": "mutation { createPullRequest(input: {repositoryId: \"R_42\"}) { x } addComment(input: {subjectId: \"I_out\"}) { x } }" });
     refused(&gql(&state, &gql_src(None), mixed), "outside the instance's repo fence");
 
-    // Asked scopes: a placed mutation is asked, per repo; one naming no
-    // repo is never asked.
     let ask = gql_src(Some(Access { ask: vec!["pr.write".into(), "issues.write".into()], ..Access::default() }));
     let key = asked(&gql(&state, &ask, both.clone()), "pr.write", Some("o/r")).key.clone();
     let next = gql(&state, &Granted(&ask, vec![key.clone()]), both.clone());
     let issues = asked(&next, "issues.write", Some("o/r")).key.clone();
     injected(&gql(&state, &Granted(&ask, vec![key, issues]), both));
-    // A fenced claim's mapped mutation holding none of its `fence` inputs.
     let bare = serde_json::json!({ "query": "mutation { createPullRequest(input: {title: \"t\", repositoryId: null}) { x } }" });
     refused(
         &gql(&state, &gql_src(None), bare),
@@ -1096,7 +1041,6 @@ fn every_graphql_mutation_field_needs_its_scope() {
     injected(&gql(&state, &gql_src(None), one));
     let commit = serde_json::json!({ "query": "mutation { createCommitOnBranch(input: {branch: {branchName: \"main\"}, message: {headline: \"h\"}, expectedHeadOid: \"0\"}) { x } }" });
     refused(&gql(&state, &gql_src(None), commit), "`createCommitOnBranch` names no repository");
-    // A mutation the claim has no `fence` for names no repo: never asked.
     let mut no_fence = crate::credentials::home::tests::github();
     no_fence.pinned.fence.remove(&claim::Route::GraphqlMutation("createPullRequest".into()));
     let mut nf = gql_src(None);
@@ -1162,16 +1106,13 @@ fn a_pull_request_branch_update_needs_its_head_in_the_fence() {
     refused(&gql(&state, &src, update("PR_unknown")), &format!("{at} is repository 8, outside"));
     refused(&gql(&state, &src, update("PR_deleted")), &format!("{at} has no repository (a deleted fork)"));
     refused(&gql(&state, &src, update("PR_unresolved")), &format!("{at} doesn't resolve"));
-    // The base is placed first: a pull request outside never asks its head.
     refused(&gql(&state, &src, update("I_out")), "`input.pullRequestId` names `x/y`, outside");
     assert!(!src.fake.calls.borrow().contains(&"pull I_out".to_string()));
 
-    // Only this mutation asks for a head.
     let n = src.fake.calls.borrow().iter().filter(|c| c.starts_with("pull ")).count();
     injected(&gql(&state, &src, serde_json::json!({ "query": "mutation { enqueuePullRequest(input: {pullRequestId: \"PR_fork\"}) { x } }" })));
     assert_eq!(src.fake.calls.borrow().iter().filter(|c| c.starts_with("pull ")).count(), n);
 
-    // REST's `update-branch` is in no scope of the fenced claim.
     let token = format!("Authorization: token {GH}\r\n");
     refused(&fenced(&fenced_src(None), "PUT", "api.github.com", "/repos/o/r/pulls/3/update-branch", &token), "in no scope");
 }
@@ -1206,7 +1147,6 @@ fn merge_upstream_needs_the_forks_parent_in_the_fence_or_public() {
     src.fake.parents.remove(&42);
     refused(&merge(&src), &format!("{at}, which doesn't resolve"));
 
-    // A renamed fork is looked up by its pin; another route never is.
     let mut renamed = Resolving { src: fenced_src(None), fake: Fake::default().with(repo(42, "N/R"), &["o/r", "n/r"]) };
     renamed.fake.parents.insert(42, None);
     let o = resolving(&state, &renamed, "POST", "api.github.com", "/repos/n/r/merge-upstream");
@@ -1215,7 +1155,6 @@ fn merge_upstream_needs_the_forks_parent_in_the_fence_or_public() {
     let n = renamed.fake.calls.borrow().len();
     injected(&resolving(&state, &renamed, "POST", "api.github.com", "/repos/o/r/pulls"));
     assert!(!renamed.fake.calls.borrow()[n..].iter().any(|c| c.starts_with("parent")));
-    // Outside the fence it's refused before any lookup.
     refused(&resolving(&state, &renamed, "POST", "api.github.com", "/repos/x/y/merge-upstream"), "no credential writes");
     assert!(!renamed.fake.calls.borrow().contains(&"parent 7".to_string()));
 }
@@ -1266,11 +1205,9 @@ fn a_fenced_claims_graphql_and_repo_less_calls_go_to_the_api_host_only() {
         assert_eq!((r.status, o.context.scope.as_deref()), (403, Some("search.read")));
         refused(&resolving(&state, &src, "GET", host, "/user"), "only `api.github.com` serves it");
 
-        // Without a repo fence there's nothing to cut to, whatever the host.
         assert_eq!(injected(&gql_to(&state, &osrc, host, "/graphql", viewer.clone())).read_fence, None);
         injected(&resolving(&state, &osrc, "GET", host, "/search/issues?q=x"));
     }
-    // A `{repo}` route is placed by the fence on any of the claim's hosts.
     injected(&resolving(&state, &src, "POST", "uploads.github.com", "/repos/o/r/releases/1/assets?name=a"));
 }
 
@@ -1295,7 +1232,6 @@ fn jsonp_is_refused_under_the_read_fence() {
     let src = gql_src(None);
     let why = "a JSONP call (a `callback` query parameter), under the repo fence";
     for query in ["callback=x", "CallBack=x", "%63allback=x", "%63ALLBACK", "a=1&callback=x", "a=1;callback=x", "callback=", "callback"] {
-        // In the fence, outside it (stripped), repo-less, by id.
         for route in ["/repos/o/r/issues/1/timeline", "/repos/x/y/issues", "/user/repos", "/repositories/42/issues"] {
             let o = resolving(&state, &src, "GET", "api.github.com", &format!("{route}?{query}"));
             assert_eq!(refused(&o, why).status, 400, "{route}?{query}");
@@ -1392,7 +1328,6 @@ fn a_search_goes_with_the_credential_scoped_to_the_fence_or_public_only() {
         outside(&get(&format!("/search/code?q={q}")), q);
     }
 
-    // A code search naming other repos: each must resolve public or pinned.
     let code = |visible: &[(&str, u64, bool)], q: &str| {
         let mut src = gql_src(None);
         for (name, id, public) in visible {
@@ -1414,7 +1349,6 @@ fn a_search_goes_with_the_credential_scoped_to_the_fence_or_public_only() {
     let (o, _) = code(&[], "repo:x/y");
     outside(&o, "a failed lookup");
 
-    // Not a search: its `q` isn't read.
     injected(&get("/repos/o/r/issues?q=the"));
     assert!(injected(&get("/repos/o/r/issues")).repo_list.is_none());
 
@@ -1440,9 +1374,6 @@ fn a_graphql_call_hands_serve_the_fences_names() {
     assert_eq!(injected(&gql(&state, &osrc, q)).fence_names, None);
 }
 
-/// Every repo-less `GET` of the github fixture claim is either cut to the
-/// fence or listed as holding no repository's data, and both tables name
-/// only routes the claim has.
 #[test]
 fn every_repo_less_get_is_a_list_or_holds_no_repo_data() {
     use github::lists::{LISTS, NO_REPO_DATA};
@@ -1473,8 +1404,6 @@ fn every_repo_less_get_is_a_list_or_holds_no_repo_data() {
     }
 }
 
-/// [`sentry`] with an org fence on `{org}`, `GET /api/0/organizations/`
-/// filtered by `slug` and `id`.
 pub(crate) fn org_fenced() -> claim::Claim {
     let mut c = sentry();
     let get = |path: &str| claim::Route::Http { method: claim::Method::Get, path: path.into() };
@@ -1487,8 +1416,6 @@ pub(crate) fn org_fenced() -> claim::Claim {
     c
 }
 
-/// [`Src`] for [`org_fenced`], `sentry-work` naming `orgs`, ids answered
-/// from `ids` (slug, id).
 struct OrgSrc {
     src: Src,
     ids: Vec<(&'static str, &'static str)>,
@@ -1546,7 +1473,6 @@ fn the_org_fence_takes_the_credentials_slugs_in_any_case() {
     }
     refused(&org_call(&src, "GET", "/api/0/organizations/ac%6De/releases/"), "org `ac%6De` is outside");
     assert!(src.asked.borrow().is_empty(), "slugs need no lookup");
-    // Routes without `{org}` aren't fenced.
     injected(&org_call(&src, "GET", "/api/0/issues/1/"));
 }
 
@@ -1558,7 +1484,6 @@ fn the_config_narrows_the_credentials_orgs() {
     assert_eq!(r.todo.as_deref(), Some("add `Beta` to `access.sentry.orgs` in the sandbox's config"));
     let r = refused(&org_call(&src, "GET", "/api/0/organizations/gamma/"), "outside the orgs credential");
     assert_eq!(r.todo.as_deref(), Some("add `gamma` to `orgs` of [sentry-work] in credentials.toml"));
-    // A config org the credential doesn't name opens nothing.
     let src = OrgSrc::new(&["acme"], &["gamma"], &[]);
     refused(&org_call(&src, "GET", "/api/0/organizations/gamma/"), "outside the orgs credential");
     refused(&org_call(&src, "GET", "/api/0/organizations/acme/"), "org `acme` isn't in `access.sentry.orgs`");
@@ -1573,7 +1498,6 @@ fn a_credential_naming_no_orgs_reaches_none() {
     );
     assert_eq!(r.todo.as_deref(), Some("add the orgs it may reach to `orgs` of [sentry-work] in credentials.toml"));
     injected(&org_call(&src, "GET", "/api/0/"));
-    // A claim without `orgs` fences nothing.
     let c = Case::new();
     injected(&c.get("/api/0/organizations/anything/releases/", &bearer(OWN)));
 }
@@ -1590,7 +1514,6 @@ fn an_org_named_by_id_is_placed_by_its_resolved_slug() {
         "org id `33` is none of the orgs credential `sentry-work` may reach",
     );
     assert_eq!(r.todo.as_deref(), Some("add the org's slug to `orgs` of [sentry-work] in credentials.toml"));
-    // A failed lookup, or none, places nothing.
     let failing = OrgSrc::new(&["acme"], &[], &[]);
     refused(&org_call(&failing, "GET", "/api/0/organizations/11/releases/"), "org id `11` is none");
     let mut bare = Src { home: failing.src.home.clone(), access: None };
@@ -1610,7 +1533,6 @@ fn an_org_list_route_hands_serve_the_fence() {
     assert_eq!(injected(&org_call(&none, "GET", "/api/0/organizations/")).orgs.as_ref().unwrap().allowed, Vec::<String>::new());
 }
 
-/// `src` with `kept` in `access.json`.
 struct Kept<'a>(&'a dyn Sources, Vec<Remembered>);
 
 impl Sources for Kept<'_> {
@@ -1670,7 +1592,6 @@ fn rules_and_kept_answers_let_asked_calls_through_and_a_kept_deny_refuses() {
     let key = asked(&call(&ask()), "repo.read", Some("o/r")).key.clone();
     assert_eq!(asked(&call(&ask()), "repo.read", Some("o/r")).sandbox, "web");
 
-    // A rule: its scope, and each field it sets equal to the call's.
     for (r, through) in [
         (rule("repo.read", None, None, None), true),
         (rule("repo.read", Some("O/R"), Some("web"), Some("work")), true),
@@ -1688,13 +1609,11 @@ fn rules_and_kept_answers_let_asked_calls_through_and_a_kept_deny_refuses() {
         }
     }
 
-    // A kept *this instance* answer, its own instance's only.
     let src = ask();
     injected(&call(&Kept(&src, vec![kept("R-AAAAAAAAAAAA", &key, Kind::Instance)])));
     let elsewhere = AskKey { instance_id: "other-id".into(), ..key.clone() };
     asked(&call(&Kept(&src, vec![kept("R-AAAAAAAAAAAA", &elsewhere, Kind::Instance)])), "repo.read", Some("o/r"));
 
-    // A kept deny beats a rule.
     let mut src = ask();
     src.home.get_mut("github-work").unwrap().rules = vec![rule("repo.read", None, None, None)];
     let o = call(&Kept(&src, vec![kept(DENIED, &key, Kind::Deny)]));
@@ -1702,7 +1621,6 @@ fn rules_and_kept_answers_let_asked_calls_through_and_a_kept_deny_refuses() {
     assert_eq!((r.status, r.verdict, r.request.as_deref()), (403, "denied", Some(DENIED)));
     assert_eq!(r.todo.as_deref(), Some(format!("devsandbox access revoke {DENIED}").as_str()));
     assert_eq!((r.credential.as_deref(), r.scope.as_deref()), (Some("github-work"), Some("repo.read")));
-    // Another instance's deny doesn't count.
     injected(&call(&Kept(&src, vec![kept(DENIED, &elsewhere, Kind::Deny)])));
 }
 
@@ -1717,7 +1635,6 @@ fn a_kept_deny_refuses_before_another_scope_is_asked() {
     refused(&o, "denied for this instance");
 }
 
-/// [`gql_src`] with a release and a ref for the home to resolve.
 fn presence_src(access: Option<Access>) -> Resolving {
     let mut src = gql_src(access);
     src.fake.releases.insert("/repos/o/r/releases/5".into(), "v1.2".into());
@@ -1727,8 +1644,6 @@ fn presence_src(access: Option<Access>) -> Resolving {
     src
 }
 
-/// A REST call to `api.github.com` with `body` read as the serve layer
-/// reads a presence route's.
 fn rest(src: &dyn Sources, method: &str, path: &str, body: Option<serde_json::Value>) -> Outcome {
     let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token {GH}\r\n\r\n").as_bytes())
         .unwrap();
@@ -1736,7 +1651,6 @@ fn rest(src: &dyn Sources, method: &str, path: &str, body: Option<serde_json::Va
     decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref() }, &fenced_state(), src)
 }
 
-/// The presence ask `o` holds for: its scope, repo, route and target.
 #[track_caller]
 fn presence_asked(o: &Outcome, scope: &str, route: &str, target: &str) -> AskKey {
     let a = asked(o, scope, Some("o/r"));
@@ -1752,7 +1666,6 @@ fn presence_is_asked_even_when_the_scope_allows_the_call() {
     let src = presence_src(None);
     let key = presence_asked(&rest(&src, "DELETE", TAG_V1, None), "git.push", &format!("DELETE {TAG_V1}"), "refs/tags/v1");
     injected(&rest(&Granted(&src, vec![key.clone()]), "DELETE", TAG_V1, None));
-    // Another target is another ask.
     let v2 = rest(&Granted(&src, vec![key]), "DELETE", "/repos/o/r/git/refs/tags/v2", None);
     presence_asked(&v2, "git.push", "DELETE /repos/o/r/git/refs/tags/v2", "refs/tags/v2");
     injected(&rest(&src, "PATCH", "/repos/o/r/git/refs/heads/main", None));
@@ -1766,8 +1679,6 @@ fn presence_is_asked_even_when_the_scope_allows_the_call() {
     );
     assert_eq!(refused(&rest(&src, "POST", "/repos/o/r/git/refs", None), "its body unread").status, 500);
 
-    // A release: published at create, or by an edit setting `draft: false`
-    // (its tag looked up by the home); a draft and other edits aren't asked.
     let create = |body: serde_json::Value| rest(&src, "POST", "/repos/o/r/releases", Some(body));
     presence_asked(&create(json!({ "tag_name": "v1" })), "releases.write", "POST /repos/o/r/releases", "v1");
     injected(&create(json!({ "tag_name": "v1", "draft": true })));
@@ -1777,7 +1688,6 @@ fn presence_is_asked_even_when_the_scope_allows_the_call() {
     injected(&rest(&src, "PATCH", "/repos/o/r/releases/5", Some(json!({ "name": "notes" }))));
     let r = refused(&rest(&src, "PATCH", "/repos/o/r/releases/6", Some(json!({ "draft": false }))), "can't name its target");
     assert!(r.reason.ends_with("(`{release_id}`: the release doesn't resolve to its `tag_name`)"), "{}", r.reason);
-    // Without a lookup no id resolves.
     refused(&rest(&fenced_src(None), "PATCH", "/repos/o/r/releases/5", Some(json!({ "draft": false }))), "doesn't resolve");
 }
 
@@ -1804,7 +1714,6 @@ fn presence_takes_no_rule_and_a_kept_answer_only_for_its_target() {
     injected(&rest(&Kept(&src, vec![kept("R-AAAAAAAAAAAA", &key, Kind::Instance)]), "DELETE", TAG_V1, None));
     let v2 = rest(&Kept(&src, vec![kept("R-AAAAAAAAAAAA", &key, Kind::Instance)]), "DELETE", "/repos/o/r/git/refs/tags/v2", None);
     presence_asked(&v2, "git.push", "DELETE /repos/o/r/git/refs/tags/v2", "refs/tags/v2");
-    // A scope's kept answer isn't a presence one.
     let scope_only = AskKey { presence: None, ..key.clone() };
     asked(&rest(&Kept(&src, vec![kept("R-AAAAAAAAAAAA", &scope_only, Kind::Instance)]), "DELETE", TAG_V1, None), "git.push", Some("o/r"));
     refused(&rest(&Kept(&src, vec![kept(DENIED, &key, Kind::Deny)]), "DELETE", TAG_V1, None), "denied for this instance");
@@ -1818,7 +1727,6 @@ fn an_asked_scope_comes_before_its_presence() {
     let next = rest(&Granted(&src, vec![scope.clone()]), "DELETE", TAG_V1, None);
     let presence = presence_asked(&next, "git.push", &format!("DELETE {TAG_V1}"), "refs/tags/v1");
     injected(&rest(&Granted(&src, vec![scope, presence]), "DELETE", TAG_V1, None));
-    // A kept deny on the presence refuses before the scope is asked.
     let deny = AskKey { presence: Some(PresenceAt { route: format!("DELETE {TAG_V1}"), target: "refs/tags/v1".into() }), ..asked(&rest(&src, "DELETE", TAG_V1, None), "git.push", Some("o/r")).key.clone() };
     refused(&rest(&Kept(&src, vec![kept(DENIED, &deny, Kind::Deny)]), "DELETE", TAG_V1, None), "denied for this instance");
 }

@@ -18,29 +18,15 @@ use super::mounts::{
     creatable_feature_source, feature_mount_decision, guard_create, provision_bind_source, MountDecision,
 };
 
-/// What the sandbox's enabled features ask of the container itself (the image
-/// side lives in [`build_features_image`]).
 pub(super) struct FeatureContainerOpts {
-    /// `--mount` args.
     pub(super) mounts: Vec<String>,
-    /// Per-instance volume names among `mounts` (for `rm`).
     pub(super) volumes: Vec<String>,
-    /// Per-instance bind sources created here (for `rm`), applied or not.
     pub(super) bind_dirs: Vec<std::path::PathBuf>,
-    /// Refs of the enabled features declaring `privileged: true`; the backend
-    /// check happens in [`privileged_decision`].
     pub(super) privileged_by: Vec<String>,
-    /// Every enabled feature's credential claims, by feature ref, in config
-    /// order (`claims::wire` decides which apply).
     pub(super) claims: Vec<(String, crate::credentials::claim::Claim)>,
-    /// Every enabled feature's endpoints, unique by name across them.
     pub(super) endpoints: Vec<crate::endpoints::Endpoint>,
 }
 
-/// Whether to pass `--privileged`, plus the warnings to print. Requested by the
-/// sandbox's `privileged = true` or any enabled feature's `privileged: true`;
-/// on a backend without the flag every request is skipped with a warning, like
-/// an unsatisfiable feature mount.
 pub(super) fn privileged_decision(sandbox: bool, features: &[String], supported: bool) -> (bool, Vec<String>) {
     let requested = sandbox || !features.is_empty();
     if supported || !requested {
@@ -55,21 +41,6 @@ pub(super) fn privileged_decision(sandbox: bool, features: &[String], supported:
     (false, warnings)
 }
 
-/// Resolve the container-side settings declared by the sandbox's enabled
-/// features (fetches hit the per-user cache also used by the image build).
-///
-/// Mounts are turned into `--mount` args. The
-/// sandbox always wins: a feature mount whose target is already claimed is
-/// dropped, so the config can replace e.g. docker-outside-of-docker's hardcoded
-/// `/var/run/docker.sock` source with a rootless socket path. Mounts the
-/// backend cannot apply, or whose bind source is missing on the host, are
-/// skipped with a warning — auto-creating the source (the config-mount
-/// behavior) would hand the container an empty stub instead of a clear signal.
-/// The exception is a source under `${sharedVolumes}`: that is devsandbox's own
-/// persistent state, so it is created like a config mount's (a devsandbox
-/// feature's per-instance dirs don't exist before the first run), once a
-/// worker `policy` has seen it resolve under the fleet root
-/// ([`guard_create`]).
 pub(super) fn feature_container_opts(
     props: &SandboxProperties,
     ctx: &MountContext,
@@ -99,7 +70,7 @@ pub(super) fn feature_container_opts(
             .with_context(|| format!("feature `{reference}`: invalid options"))?
             .is_none()
         {
-            continue; // `= false`: disabled.
+            continue;
         }
         let source = features::FeatureSource::parse(reference)?;
         let feature = features::resolve(&source, Path::new(ctx.config_dir))
@@ -111,8 +82,6 @@ pub(super) fn feature_container_opts(
         endpoints.push((reference.clone(), feature.metadata.endpoints.clone()));
         for mount in &feature.metadata.mounts {
             let mut resolved = mount.resolve(ctx)?;
-            // The feature schema's mounts can't say `readonly`; an update's
-            // dir is written by the update alone, never by a sandbox.
             if feature.metadata.updates.iter().any(|u| u.mount == resolved.target) {
                 resolved.readonly = true;
             }
@@ -147,33 +116,14 @@ pub(super) fn feature_container_opts(
     Ok(opts)
 }
 
-/// Tag of a `build.dockerfile` sandbox's image: `project` is the config
-/// root's [`services::project_id`], so same-named sandboxes of two roots
-/// never share (or clobber) a tag.
-///
-/// No two of devsandbox's image tags collide: after `devsandbox-` each
-/// kind has its own head (`img-<project>-` here, `feat-` for
-/// [`features_image`], `img-svc-` for [`services::service_image_tag`]; a
-/// project id is 8 lowercase hex chars, and `s` isn't hex), and within a
-/// kind the fixed-length, `-`-free project id ends at a known offset, so
-/// the rest is the sandbox (or service) name exactly. A suffix scheme
-/// (`…-<sandbox>-feat`) wasn't: sandbox `web-feat`'s image was sandbox
-/// `web`'s features image.
 pub(super) fn sandbox_image(project: &str, sandbox: &str) -> String {
     format!("{NAME_PREFIX}img-{project}-{sandbox}")
 }
 
-/// Tag of a sandbox's derived features image (scoped like [`sandbox_image`],
-/// whose doc has why no tag collides with it).
 pub(crate) fn features_image(project: &str, sandbox: &str) -> String {
     format!("{NAME_PREFIX}feat-{project}-{sandbox}")
 }
 
-/// Image to run: the `image` property as-is, or a local build for
-/// `build.dockerfile` sandboxes ([`sandbox_image`]). When the sandbox declares
-/// `features`, the base (image or build) is extended into a derived image
-/// tagged [`features_image`]. `project` is the config root's
-/// [`services::project_id`].
 pub(super) fn image_for(dir: &Path, project: &str, sandbox: &ResolvedSandbox) -> Result<String> {
     let base = base_image_for(dir, project, sandbox)?;
     let props = &sandbox.properties;
@@ -185,8 +135,6 @@ pub(super) fn image_for(dir: &Path, project: &str, sandbox: &ResolvedSandbox) ->
     }
 }
 
-/// The base image: the `image` property as-is, or a local build for
-/// `build.dockerfile` sandboxes.
 fn base_image_for(dir: &Path, project: &str, sandbox: &ResolvedSandbox) -> Result<String> {
     let props = &sandbox.properties;
     if let Some(image) = &props.image {
@@ -216,26 +164,11 @@ fn base_image_for(dir: &Path, project: &str, sandbox: &ResolvedSandbox) -> Resul
     Ok(tag)
 }
 
-// Derived-image build from devcontainer `features`.
-//
-// The impure orchestration (`build_features_image`) fetches + orders the
-// features, assembles a build context, and shells out to the runtime. The
-// generation of the Dockerfile, env-files, and install wrapper is factored into
-// pure functions (below) so they're unit-testable without docker or network.
-// The layout mirrors the official devcontainers CLI
-// (`containerFeaturesConfiguration.ts`, `containerFeatures.ts`).
-
-/// A feature ready to be baked in: its build-context directory name, its id,
-/// metadata, and the resolved option map (defaults merged under user values).
 struct FeatureBuild {
-    /// `<idx>-<id>`, the per-feature directory name in the build context.
     dir_name: String,
     metadata: FeatureMetadata,
 }
 
-/// Fetch + order the sandbox's features, assemble a build context under the
-/// features cache, and build the derived image. Returns its tag. `dir` is the
-/// config dir local feature folders resolve against.
 fn build_features_image(
     dir: &Path,
     project: &str,
@@ -251,7 +184,7 @@ fn build_features_image(
         let Some(values) = feature_option_values(opts)
             .with_context(|| format!("feature `{reference}`: invalid options"))?
         else {
-            continue; // `= false`: skip entirely.
+            continue;
         };
         let source = features::FeatureSource::parse(reference)?;
         let feature = features::resolve(&source, dir)
@@ -313,9 +246,6 @@ fn build_features_image(
     let tag = features_image(project, &sandbox.name);
     features_build(&tag, &dockerfile_path, &context, &updates_label)?;
 
-    // Feature entrypoints: a second, metadata-only build on the same tag. The
-    // image's own ENTRYPOINT is read from the first build (which inherits the
-    // base's untouched) because a Dockerfile cannot reference its parent's.
     let entrypoints: Vec<(String, String)> = ordered
         .iter()
         .filter_map(|f| {
@@ -337,9 +267,6 @@ fn build_features_image(
     Ok(tag)
 }
 
-/// `build -t tag --label label -f dockerfile context` of the features image's
-/// generated context, past the member key's guard like every build. The
-/// label is set even when empty, so none is inherited from the base image.
 fn features_build(tag: &str, dockerfile: &Path, context: &Path, label: &str) -> Result<()> {
     let args: Vec<String> =
         ["build", "-t", tag, "--label", label, "-f", &dockerfile.to_string_lossy(), &context.to_string_lossy()]
@@ -350,19 +277,10 @@ fn features_build(tag: &str, dockerfile: &Path, context: &Path, label: &str) -> 
     backend().run_checked(&refs)
 }
 
-/// Build-context name of the generated entrypoint chain.
 const ENTRYPOINT_WRAPPER_FILE: &str = "devsandbox-entrypoint.sh";
 
-/// Where the entrypoint chain lives in the derived image.
 const ENTRYPOINT_WRAPPER_PATH: &str = "/usr/local/share/devsandbox-entrypoint.sh";
 
-/// The entrypoint chain: each feature's `entrypoint` (`(id, command)` pairs,
-/// in install order), then `exec "$@"`, which is the image's own ENTRYPOINT
-/// followed by the container command. Each feature entrypoint runs with no
-/// arguments, so its trailing `exec "$@"` is a no-op and it returns. The
-/// command is inserted verbatim, as the official CLI does. A failing one warns
-/// and the chain continues (no `set -e`, same as the CLI), so a broken feature
-/// can't keep the sandbox from starting.
 fn entrypoint_wrapper(entrypoints: &[(String, String)]) -> String {
     let mut out = String::from(
         "#!/bin/sh\n\
@@ -378,10 +296,6 @@ fn entrypoint_wrapper(entrypoints: &[(String, String)]) -> String {
     out
 }
 
-/// The second-stage Dockerfile that installs the entrypoint chain on top of
-/// `image`, keeping `image_entrypoint` (the image's own ENTRYPOINT) as the
-/// chain's arguments. The chain runs through `/bin/sh` so it needs no exec bit
-/// (COPY mode handling differs between builders).
 fn entrypoint_dockerfile(image: &str, image_entrypoint: &[String]) -> String {
     let mut entrypoint = vec!["/bin/sh".to_string(), ENTRYPOINT_WRAPPER_PATH.to_string()];
     entrypoint.extend(image_entrypoint.iter().cloned());
@@ -393,10 +307,6 @@ ENTRYPOINT {}\n",
     )
 }
 
-/// Turn a config `FeatureOptions` into a stringified option map, or `None` when
-/// the feature is disabled (`= false`). `Options` tables reject array/table
-/// values with a clear error; scalars stringify (strings as-is, bools
-/// `true`/`false`, ints/floats via their `Display`).
 pub(crate) fn feature_option_values(opts: &FeatureOptions) -> Result<Option<BTreeMap<String, String>>> {
     match opts {
         FeatureOptions::Enabled(false) => Ok(None),
@@ -414,8 +324,6 @@ pub(crate) fn feature_option_values(opts: &FeatureOptions) -> Result<Option<BTre
     }
 }
 
-/// Stringify a scalar TOML option value. Arrays and tables are rejected: feature
-/// options are flat scalars.
 fn toml_option_value(key: &str, value: &toml::Value) -> Result<String> {
     match value {
         toml::Value::String(s) => Ok(s.clone()),
@@ -429,15 +337,10 @@ fn toml_option_value(key: &str, value: &toml::Value) -> Result<String> {
     }
 }
 
-/// The `devcontainer-features.builtin.env` body: `_CONTAINER_USER` and
-/// `_REMOTE_USER`. The `_*_HOME` lines are appended in-container by the Dockerfile.
 fn builtin_env(container_user: &str, remote_user: &str) -> String {
     format!("_CONTAINER_USER={container_user}\n_REMOTE_USER={remote_user}\n")
 }
 
-/// A feature's option env-name, mirroring the CLI's `getSafeId`: non-word chars
-/// (outside `[A-Za-z0-9_]`) become `_`, then any leading run of digits and
-/// underscores collapses to a single `_`, then the whole thing is uppercased.
 fn safe_id(name: &str) -> String {
     let mapped: String = name
         .chars()
@@ -452,17 +355,11 @@ fn safe_id(name: &str) -> String {
     out.to_uppercase()
 }
 
-/// Escape a value for a double-quoted context: backslash and double-quote only.
-/// A literal dollar sign is left intact so a value like /usr/local/go/bin:${PATH}
-/// still expands at build time when emitted as an ENV instruction.
 fn escape_dq(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// The `devcontainer-features.env` body: one `NAME="value"` per option, names via
-/// [`safe_id`], values = metadata defaults overridden by user-provided values.
 fn feature_env_file(metadata: &FeatureMetadata, values: &BTreeMap<String, String>) -> String {
-    // BTreeMap keeps a stable (alphabetical) order.
     let mut merged: BTreeMap<String, String> = BTreeMap::new();
     for (name, option) in &metadata.options {
         if let Some(default) = &option.default {
@@ -479,8 +376,6 @@ fn feature_env_file(metadata: &FeatureMetadata, values: &BTreeMap<String, String
         .join("\n")
 }
 
-/// Stringify a JSON scalar option default: strings as-is, everything else via its
-/// JSON rendering (bool becomes `true`/`false`, numbers become their text).
 fn json_scalar(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(s) => s.clone(),
@@ -488,16 +383,10 @@ fn json_scalar(value: &serde_json::Value) -> String {
     }
 }
 
-/// Single-quote escape for a value printed inside `'...'` in the wrapper banner,
-/// mirroring the CLI's `escapeQuotesForShell`: each `'` becomes `'\''`.
 fn escape_sq(value: &str) -> String {
     value.replace('\'', "'\\''")
 }
 
-/// The per-feature `devcontainer-features-install.sh` wrapper: a banner echoing
-/// the feature identity + options, then `set -a` sourcing of the builtin and
-/// feature env-files, then `./install.sh`. `env_file` is the already-generated
-/// `devcontainer-features.env` body, echoed (indented) in the banner.
 fn install_wrapper(metadata: &FeatureMetadata, id: &str, env_file: &str) -> String {
     let name = metadata.name.as_deref().unwrap_or("Unknown");
     let version = metadata.version.as_deref().unwrap_or("");
@@ -535,9 +424,6 @@ chmod +x ./install.sh\n\
     )
 }
 
-/// Generate the derived-image Dockerfile. `container_user` is `Some` only when
-/// the sandbox set `containerUser`; when `None` the final stage stays `root`.
-/// `remote_user` is the effective remote user (used for the `_*_HOME` probe).
 fn generate_dockerfile(
     base: &str,
     features: &[FeatureBuild],
@@ -577,8 +463,6 @@ chmod +x ./devcontainer-features-install.sh && \
     out
 }
 
-/// Recursively copy `src` into `dst` (created if missing), using plain `std::fs`
-/// (no external deps).
 fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst).with_context(|| format!("cannot create {}", dst.display()))?;
     for entry in std::fs::read_dir(src).with_context(|| format!("cannot read {}", src.display()))? {
@@ -604,11 +488,8 @@ mod tests {
     fn image_tags_are_scoped_by_project() {
         assert_eq!(sandbox_image("ab12cd34", "web"), "devsandbox-img-ab12cd34-web");
         assert_eq!(features_image("ab12cd34", "web"), "devsandbox-feat-ab12cd34-web");
-        // Sandbox `web-feat`'s build used to be sandbox `web`'s features image.
         assert_ne!(sandbox_image("ab12cd34", "web-feat"), features_image("ab12cd34", "web"));
-        // Nor does a sandbox image meet a service's (`svc` isn't hex).
         assert_ne!(sandbox_image("ab12cd34", "db"), services::service_image_tag("ab12cd34", "db"));
-        // Two roots, one sandbox name: nothing shared.
         assert_ne!(sandbox_image("ab12cd34", "web"), sandbox_image("00ff00ff", "web"));
         assert_ne!(features_image("ab12cd34", "web"), features_image("00ff00ff", "web"));
         assert_ne!(
@@ -629,7 +510,6 @@ mod tests {
 
     #[test]
     fn privileged_decision_unsupported_warns_per_request() {
-        // Apple `container` has no `--privileged`.
         let dind = ["ghcr.io/devcontainers/features/docker-in-docker:2".to_string()];
         assert_eq!(privileged_decision(false, &[], false), (false, vec![]));
         let (on, warnings) = privileged_decision(true, &dind, false);
@@ -661,7 +541,6 @@ mod tests {
     fn escape_dq_escapes_quote_and_backslash_not_dollar() {
         assert_eq!(escape_dq(r#"a"b"#), r#"a\"b"#);
         assert_eq!(escape_dq(r"a\b"), r"a\\b");
-        // Dollar stays literal so ENV expands ${PATH} at build time.
         assert_eq!(escape_dq("/usr/local/go/bin:${PATH}"), "/usr/local/go/bin:${PATH}");
     }
 
@@ -704,10 +583,8 @@ mod tests {
         m.options.insert("version".into(), opt_default(serde_json::json!("latest")));
         m.options.insert("installTools".into(), opt_default(serde_json::json!(true)));
         m.options.insert("uid".into(), opt_default(serde_json::json!(1000)));
-        // User overrides `version`; leaves the others at their default.
         let values = BTreeMap::from([("version".to_string(), "1.22".to_string())]);
         let env = feature_env_file(&m, &values);
-        // BTreeMap => alphabetical option order (installTools, uid, version).
         assert_eq!(
             env,
             "INSTALLTOOLS=\"true\"\nUID=\"1000\"\nVERSION=\"1.22\""
@@ -745,14 +622,10 @@ mod tests {
 COPY devsandbox-entrypoint.sh /usr/local/share/devsandbox-entrypoint.sh\n\
 ENTRYPOINT [\"/bin/sh\",\"/usr/local/share/devsandbox-entrypoint.sh\",\"/usr/bin/tini\",\"--\"]\n"
         );
-        // No image ENTRYPOINT: the chain execs the container command directly.
         assert!(entrypoint_dockerfile("i", &[])
             .contains("ENTRYPOINT [\"/bin/sh\",\"/usr/local/share/devsandbox-entrypoint.sh\"]\n"));
     }
 
-    /// Runs the generated chain under the real `/bin/sh`: feature entrypoints
-    /// in order with no arguments, a failing one warns without stopping the
-    /// chain, then `exec "$@"` hands over to the image entrypoint + command.
     #[test]
     fn entrypoint_wrapper_runs_in_order_and_execs_args() {
         let dir = std::env::temp_dir().join(format!(
@@ -769,7 +642,6 @@ ENTRYPOINT [\"/bin/sh\",\"/usr/local/share/devsandbox-entrypoint.sh\",\"/usr/bin
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             path.display().to_string()
         };
-        // Same shape as docker-in-docker's docker-init.sh: work, then exec "$@".
         let first = script("a.sh", &format!("echo \"a:$#\" >> {}\nexec \"$@\"", log.display()));
         let broken = script("b.sh", "exit 3");
         let wrapper = entrypoint_wrapper(&[
@@ -850,11 +722,6 @@ chmod +x ./devcontainer-features-install.sh && \
         assert!(df.contains("_REMOTE_USER_HOME=$(getent passwd vscode | cut -d: -f6)"), "{df}");
     }
 
-    /// Docker-gated: builds a derived image from a synthetic pre-extracted feature
-    /// (no network) using the pure generators, then runs it and checks the option
-    /// value and remote user landed. Skips (with a message) when `docker info`
-    /// fails — so it's a no-op in a sandbox without docker, but exercises the real
-    /// build on CI (where it fails instead of skipping).
     #[test_utils::docker_test]
     fn derived_image_builds_with_docker() -> Result<(), &'static str> {
         let stamp = std::time::SystemTime::now()
@@ -870,9 +737,6 @@ chmod +x ./devcontainer-features-install.sh && \
             let _ = crate::test_support::runtime_cmd().args(["rmi", "-f", tag]).output();
         };
 
-        // Synthetic feature: one option `myopt` (default "fallback"), a
-        // containerEnv, and an install.sh writing a marker with the option and
-        // remote user. Uses /bin/sh (alpine busybox).
         let mut m = md();
         m.id = Some("marker".into());
         m.name = Some("Marker".into());
@@ -987,10 +851,6 @@ chmod +x ./devcontainer-features-install.sh && \
         );
     }
 
-    /// Docker-gated: the real derived-image build with a local-folder feature
-    /// (`./features/marker` in a temp config dir, not the cwd): resolved in
-    /// place, copied into the context as-is (a nested helper file included),
-    /// option override and metadata default both land.
     #[test_utils::docker_test]
     fn derived_image_builds_with_local_feature() -> Result<(), &'static str> {
         let stamp = std::time::SystemTime::now()
@@ -1066,9 +926,6 @@ chmod +x ./devcontainer-features-install.sh && \
         Ok(())
     }
 
-    /// Docker-gated: an image with its own ENTRYPOINT gets the feature
-    /// entrypoint chain via the real inspect + same-tag rebuild, and a run
-    /// executes feature entrypoint, then image entrypoint, then the command.
     #[test_utils::docker_test]
     fn entrypoint_chain_builds_with_docker() -> Result<(), &'static str> {
         let stamp = std::time::SystemTime::now()
@@ -1091,8 +948,6 @@ chmod +x ./devcontainer-features-install.sh && \
             let _ = crate::test_support::runtime_cmd().args(["rmi", "-f", &tag]).output();
         };
 
-        // Stand-in for the features build: a feature entrypoint baked in, and
-        // an image ENTRYPOINT that must keep running (and pass the command on).
         let base = build(
             "FROM alpine:3.20\n\
 RUN printf '#!/bin/sh\\necho feature >> /tmp/log\\nexec \"$@\"\\n' > /usr/local/share/f-init.sh && chmod +x /usr/local/share/f-init.sh\n\

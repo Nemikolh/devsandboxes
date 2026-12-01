@@ -94,7 +94,9 @@
 //! ```
 //!
 //! Unknown keys, repeats of a non-repeatable key, a missing required key, or
-//! a bad escape are decode errors.
+//! a bad escape are decode errors. The tests compile into both crates,
+//! so the helper's encoder and the host's decoder are checked against the same
+//! bytes.
 
 use super::escape::{escape, unescape};
 
@@ -267,7 +269,6 @@ pub fn valid_request_id(id: &str) -> bool {
     id.strip_prefix("R-").is_some_and(|rest| rest.len() == 12 && rest.bytes().all(|b| CROCKFORD.contains(&b)))
 }
 
-/// Longest accepted child/thread key (the charset is checked by [`valid_key`]).
 pub const MAX_KEY: usize = 40;
 
 /// `[a-z0-9][a-z0-9-]{0,39}`: always a valid tail for an instance name, a
@@ -283,7 +284,6 @@ pub fn valid_key(key: &str) -> bool {
         && chars.all(|c| lower_alnum(c) || c == '-')
 }
 
-/// Longest accepted message id (`devsbd thread send|withdraw`).
 pub const MAX_MESSAGE_ID: usize = 60;
 
 /// `[a-z0-9-]{1,60}`: a message's id, the owner's idempotency key in its
@@ -295,10 +295,8 @@ pub fn valid_message_id(id: &str) -> bool {
         && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-/// Longest branch name [`valid_branch`] accepts.
 pub const MAX_BRANCH: usize = 200;
 
-/// Short statement of the [`valid_branch`] rules, for error messages.
 pub const BRANCH_RULES: &str = "1-200 chars of [A-Za-z0-9._/-], not starting with `-`, `/` or `.`, \
 not ending with `/` or `.`, no `..` or `//`, no component starting with `.` or ending in `.lock`";
 
@@ -314,7 +312,6 @@ pub fn valid_branch(s: &str) -> bool {
         && !s.starts_with('-')
         && !s.ends_with('.')
         && !s.contains("..")
-        // Empty components cover leading/trailing `/` and `//`.
         && s.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
 }
 
@@ -337,7 +334,6 @@ pub struct Request {
 }
 
 impl Request {
-    /// `op` with every field empty.
     pub fn new(op: Op) -> Request {
         Request {
             op,
@@ -395,7 +391,6 @@ impl Status {
         }
     }
 
-    /// The `devsbd` exit code reporting this status.
     pub fn exit_code(self) -> i32 {
         match self {
             Status::Ok => EXIT_OK,
@@ -435,12 +430,10 @@ pub fn parse_env(s: &str) -> Result<(String, String), String> {
     Ok((k.to_string(), v.to_string()))
 }
 
-/// Env names a dispatcher may not set on a child ([`denied_env`]).
 const DENIED_ENV: &[&str] = &[
     "PATH", "HOME", "SHELL", "USER", "ENV", "BASH_ENV", "IFS", "CDPATH", "PS4",
     "PROMPT_COMMAND", "SSH_AUTH_SOCK", "TMPDIR", "GCONV_PATH", "NODE_OPTIONS", "RUBYOPT",
 ];
-/// Env name prefixes denied the same way.
 const DENIED_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "GIT_", "PYTHON", "PERL5"];
 
 /// Whether a dispatcher's `--env` may not set `name`: variables that steer
@@ -461,7 +454,6 @@ fn line(out: &mut String, key: &str, value: &str) {
     out.push('\n');
 }
 
-/// Split `text` into `(line number, key, unescaped value)` directives.
 fn directives(text: &str) -> impl Iterator<Item = Result<(usize, &str, String), String>> {
     text.split('\n').enumerate().filter(|(_, l)| !l.is_empty()).map(|(n, l)| {
         let (name, rest) = l.split_once(' ').unwrap_or((l, ""));
@@ -589,20 +581,18 @@ pub fn logs_body(offset: u64, chunk: &[u8]) -> String {
     format!("{}\n{}", offset + len as u64, String::from_utf8_lossy(&chunk[..len]))
 }
 
-/// Split a [`logs_body`] into `(next offset, text)`.
 pub fn parse_logs_body(body: &str) -> Result<(u64, &str), String> {
     let (next, text) = body.split_once('\n').unwrap_or((body, ""));
     let next = number(next, 1, "offset")?;
     Ok((next, text))
 }
 
-/// Length of `b` without a trailing incomplete UTF-8 sequence.
 fn complete_len(b: &[u8]) -> usize {
     let n = b.len();
     for back in 1..=n.min(4) {
         let c = b[n - back];
         if c & 0xC0 == 0x80 {
-            continue; // continuation byte: look further back for its lead
+            continue;
         }
         let need = match c {
             0xC0..=0xDF => 2,
@@ -648,8 +638,6 @@ pub fn decode_response(text: &str) -> Result<Response, String> {
 mod tests {
     use super::*;
 
-    /// Checked from both crates (this module is compiled into each), so the
-    /// helper's encoder and the host's decoder agree on the exact bytes.
     const REQUEST: &str = "op ensure\n\
 sandbox web\n\
 key pr-123\n\
@@ -668,7 +656,6 @@ env B=x=y\\nz\n";
         }
     }
 
-    /// Every run field; `arg`s keep order, empty and multi-line words included.
     const RUN_REQUEST: &str = "op exec\n\
 key pr-1\n\
 arg sh\n\
@@ -702,7 +689,6 @@ timeout 5\n";
         assert_eq!(decode_request(BRANCHES_REQUEST), Ok(branches_request()));
     }
 
-    /// `ack` repeats, in order; `events` takes a `timeout` like `run-wait`.
     const ACK_REQUEST: &str = "op events-ack\nack e-1790900001-3f2a\nack e-1790900042-77c1\n";
 
     #[test]
@@ -725,7 +711,6 @@ timeout 5\n";
         assert_eq!(decode_request("op thread-ls\nfeed\n"), Ok(feed));
         assert!(decode_request("op thread-ls\nfeed 1\n").unwrap_err().contains("takes no value"));
         assert!(decode_request("op thread-ls\nfeed\nfeed\n").unwrap_err().contains("repeated `feed`"));
-        // The codec only carries the ids; their shape is the host's check.
         assert_eq!(decode_request("op events-ack\nack x\n").map(|r| r.ack), Ok(vec!["x".to_string()]));
     }
 
@@ -762,7 +747,6 @@ timeout 5\n";
         }
     }
 
-    /// `ahead` is a bare directive, like `force`.
     const BRANCHES_REQUEST: &str = "op branches\nsandbox web\nahead\n";
 
     fn branches_request() -> Request {
@@ -777,7 +761,6 @@ timeout 5\n";
         assert!(decode_request("op branches\nahead\nahead\n").unwrap_err().contains("repeated `ahead`"));
     }
 
-    /// The run-clearing fields: `force` is a bare directive.
     const CLEAR_REQUEST: &str = "op run-rm\n\
 key pr-1\n\
 id 1790000000-a1b2\n\
@@ -799,7 +782,6 @@ keep 5\n";
         let prune = Request { key: Some("k".into()), keep: Some(0), ..Request::new(Op::RunPrune) };
         assert_eq!(encode_request(&prune), "op run-prune\nkey k\nkeep 0\n");
         assert_eq!(decode_request(&encode_request(&prune)), Ok(prune));
-        // `force ` (empty value after the space) is the same flag.
         assert_eq!(decode_request("op run-rm\nforce \n").map(|r| r.force), Ok(true));
         assert_eq!(decode_request("op run-rm\n").map(|r| r.force), Ok(false));
         assert!(decode_request("op run-rm\nforce 1\n").unwrap_err().contains("takes no value"));
@@ -925,19 +907,28 @@ keep 5\n";
         assert_eq!(logs_body(7, b""), "7\n");
         assert_eq!(parse_logs_body("7\n"), Ok((7, "")));
         assert_eq!(parse_logs_body("7"), Ok((7, "")));
-        // A character cut at the chunk end waits for the next read ...
+        assert!(parse_logs_body("x\nout").is_err());
+        assert!(parse_logs_body("").is_err());
+    }
+
+    #[test]
+    fn a_character_cut_at_the_chunk_end_waits_for_the_next_read() {
         let e_acute = "é".as_bytes();
         assert_eq!(logs_body(10, &[b'a', e_acute[0]]), "11\na");
         assert_eq!(logs_body(0, &[0xE2, 0x82]), "0\n");
         assert_eq!(logs_body(0, "a€".as_bytes()), "4\na€");
         assert_eq!(logs_body(0, "😀".as_bytes()), "4\n😀");
         assert_eq!(logs_body(0, &"😀".as_bytes()[..3]), "0\n");
-        // ... but invalid bytes are replaced and counted.
+    }
+
+    #[test]
+    fn invalid_log_bytes_are_replaced_and_counted() {
         assert_eq!(logs_body(0, &[0xFF, b'x']), "2\n\u{FFFD}x");
         assert_eq!(logs_body(0, &[0x80]), "1\n\u{FFFD}");
-        assert!(parse_logs_body("x\nout").is_err());
-        assert!(parse_logs_body("").is_err());
-        // Round trip through a response: newlines, NULs, backslashes survive.
+    }
+
+    #[test]
+    fn a_logs_body_survives_a_response_round_trip_with_newlines_nuls_and_backslashes() {
         let body = logs_body(0, b"a\n\0\\\n");
         let resp = decode_response(&encode_response(&Response::new(Status::Ok, body.clone()))).unwrap();
         assert_eq!(parse_logs_body(&resp.body), Ok((5, "a\n\0\\\n")));
@@ -960,8 +951,6 @@ keep 5\n";
             "PROMPT_COMMAND", "SSH_AUTH_SOCK", "TMPDIR", "GCONV_PATH", "NODE_OPTIONS", "RUBYOPT",
             "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_", "DYLD_INSERT_LIBRARIES", "GIT_DIR",
             "GIT_SSH_COMMAND", "PYTHONPATH", "PYTHONSTARTUP", "PERL5LIB", "PERL5OPT",
-            // Case-insensitive.
-            "path", "Path", "ld_preload", "Git_Dir", "pythonpath", "node_options",
         ] {
             assert!(denied_env(bad), "{bad:?}");
         }
@@ -970,6 +959,13 @@ keep 5\n";
             "OLD_PATH", "LD", "GIT", "PERL", "NODE_ENV", "RUBY", "TERM", "LANG", "_",
         ] {
             assert!(!denied_env(good), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn denied_env_ignores_case() {
+        for bad in ["path", "Path", "ld_preload", "Git_Dir", "pythonpath", "node_options"] {
+            assert!(denied_env(bad), "{bad:?}");
         }
     }
 

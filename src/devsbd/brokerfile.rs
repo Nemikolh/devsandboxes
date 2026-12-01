@@ -36,7 +36,9 @@
 //! `proxy-listen`, a host twice on one proxy port or across `credential`s,
 //! a fallback host its port doesn't bind,
 //! a file twice, a relative path or one with `.`/`..`, content without its
-//! phantom) is a parse error: host and helper ship together.
+//! phantom) is a parse error: host and helper ship together. The tests
+//! compile into both crates, so serializer and parser are checked against the
+//! same bytes.
 
 use super::escape::{escape, unescape};
 
@@ -216,8 +218,6 @@ pub fn parse(text: &str) -> Result<BrokerSpec, String> {
                 spec.files.push(file);
             }
             "proxy" => {
-                // Split before unescaping: only `\\`, `\n`, `\0` are escapes,
-                // so the first raw `=` ends the key.
                 let (k, v) = rest.split_once('=').ok_or_else(|| at("proxy without `=`".into()))?;
                 let k = unescape(k).map_err(at)?;
                 if k.is_empty() || k.contains(['\0', '\n']) {
@@ -337,8 +337,6 @@ fn parse_file(rest: &str) -> Result<PhantomFile, String> {
 mod tests {
     use super::*;
 
-    /// Checked from both crates (this module is compiled into each), so the
-    /// host's serializer and the helper's parser agree on the exact bytes.
     const FIXTURE: &str = "listen 41001 base-url sentry.io\n\
 listen 41002 base-url us.sentry.io\n\
 listen 41005 lfs\n\
@@ -393,6 +391,12 @@ proxy NO_PROXY=\n";
         assert_eq!(parse(FIXTURE), Ok(fixture_spec()));
         assert_eq!(serialize(&BrokerSpec::default()), "");
         assert_eq!(parse(""), Ok(BrokerSpec::default()));
+    }
+
+    #[test]
+    fn the_first_equals_ends_a_proxy_variable_name() {
+        let spec = parse("proxy K=a=b\n").unwrap();
+        assert_eq!(spec.proxy_env, vec![("K".to_string(), "a=b".to_string())]);
     }
 
     #[test]

@@ -13,6 +13,26 @@
 //! The text edits are pure fns over file contents; the walk's per-entry
 //! choice is too, and every path is under a root prefix so tests run the
 //! whole thing against a temp dir.
+//!
+//! Modes: no flag keeps the ids (VM-backed runtimes); `--remap` moves the
+//! account to given ids (rootful); `--expect` keeps them and warns when they
+//! aren't those (keep-id); `--root-home` keeps them and hands the home to root
+//! (rootless docker, where root is the host user). At most one per run.
+//!
+//! The walk runs before the `/etc` writes: a run cut short leaves `/etc`
+//! naming the old ids, so the next run walks again and finishes the job;
+//! after the writes the old ids are gone and there'd be nothing left to
+//! compare to. A remap moves another account holding the new uid to a free
+//! one (never the account's old uid either: files outside its home keep it)
+//! without chowning its files, as scanning the whole filesystem is what this
+//! verb avoids; they now belong to the remapped account, on the images this
+//! targets a default one nobody uses (`ubuntu` in `ubuntu:24.04`). An existing
+//! group with the new primary gid is used as is, as renumbering a system
+//! group like `dialout` or `staff` would orphan its files. The home is
+//! chowned entry by entry, never following symlinks and never across devices,
+//! unlike a blind `chown -R` (slow on big homes, and it would take over
+//! mounts). `--volume` claims a root-owned empty mount point, as named volumes
+//! start root-owned unless the image has the path.
 
 use std::fs;
 use std::io;
@@ -27,16 +47,11 @@ struct Ids {
     gid: u32,
 }
 
-/// What happens to the account's ids. At most one per run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// No flag: ids kept (VM-backed runtimes).
     Keep,
-    /// `--remap`: move the account to these ids (rootful).
     Remap(Ids),
-    /// `--expect`: ids kept; warn when they aren't these (keep-id).
     Expect(Ids),
-    /// `--root-home`: ids kept, the home handed to root (rootless docker).
     RootHome,
 }
 
@@ -105,14 +120,11 @@ fn parse_args(args: &[String]) -> Option<Args> {
     Some(Args { user: user?, mode: mode.unwrap_or(Mode::Keep), socket_gid, volumes })
 }
 
-/// `UID:GID`.
 fn parse_ids(s: &str) -> Option<Ids> {
     let (u, g) = s.split_once(':')?;
     Some(Ids { uid: u.parse().ok()?, gid: g.parse().ok()? })
 }
 
-/// The whole verb with every path under `root`. Returns the account's home
-/// as `/etc/passwd` has it.
 fn apply(root: &Path, args: &Args) -> io::Result<String> {
     let under = |p: &str| root.join(p.trim_start_matches('/'));
     let passwd_path = under("/etc/passwd");
@@ -140,19 +152,14 @@ fn apply(root: &Path, args: &Args) -> io::Result<String> {
         new_group = add_member(&new_group, &account.name, now.gid, gid).map_err(io::Error::other)?;
     }
 
-    // Who the home and volumes belong to from now on: root when root is the
-    // dev user (rootless docker: root is the host user).
-    let owner = if args.mode == Mode::RootHome { Ids { uid: 0, gid: 0 } } else { now };
-    // The walk before the /etc writes: a run cut short leaves /etc naming the
-    // old ids, so the next run walks again and finishes the job; after the
-    // writes the old ids are gone and there'd be nothing left to compare to.
-    if owner != old && account.home != "/" {
-        chown_tree(&under(&account.home), old, owner, &mut |p, ids| {
+    let home_owner = if args.mode == Mode::RootHome { Ids { uid: 0, gid: 0 } } else { now };
+    if home_owner != old && account.home != "/" {
+        chown_tree(&under(&account.home), old, home_owner, &mut |p, ids| {
             std::os::unix::fs::lchown(p, Some(ids.uid), Some(ids.gid))
         })?;
     }
     for v in &args.volumes {
-        claim_volume(&under(v), owner)?;
+        claim_volume(&under(v), home_owner)?;
     }
     if new_passwd != passwd {
         write_replacing(&passwd_path, &new_passwd)?;
@@ -183,15 +190,11 @@ struct Account {
     home: String,
 }
 
-/// A passwd/group line's fields, `None` for comments, blanks and lines of
-/// the wrong shape (kept verbatim by every edit).
 fn fields(line: &str, n: usize) -> Option<Vec<&str>> {
     let f: Vec<&str> = line.split(':').collect();
     (f.len() == n && !line.starts_with('#') && !f[0].is_empty()).then_some(f)
 }
 
-/// The account named `user`, else (a numeric `user`, as `containerUser`
-/// may be) the first with that uid.
 fn find_account(passwd: &str, user: &str) -> Option<Account> {
     let entries = passwd.lines().filter_map(|l| {
         let f = fields(l, 7)?;
@@ -203,8 +206,6 @@ fn find_account(passwd: &str, user: &str) -> Option<Account> {
     all.into_iter().nth(pos)
 }
 
-/// Rebuild `text` with `edit` applied to each well-formed line's fields;
-/// keeps everything else, including a missing final newline.
 fn edit_lines(text: &str, n: usize, mut edit: impl FnMut(&mut Vec<String>)) -> String {
     let mut out: Vec<String> = text
         .split('\n')
@@ -229,11 +230,6 @@ fn append_line(text: &str, line: &str) -> String {
     format!("{text}{sep}{line}\n")
 }
 
-/// Move `user` to `to`. Another account holding `to.uid` moves to a free uid;
-/// its files aren't chowned (they could be anywhere, and scanning the whole
-/// filesystem is what this verb avoids), so they now belong to `user`,
-/// which on the images this targets is a default account nobody uses (e.g.
-/// `ubuntu` in `ubuntu:24.04`).
 fn remap_passwd(passwd: &str, user: &str, to: Ids) -> Result<String, String> {
     if to.uid == 0 {
         return Err(format!("refusing to remap {user} to uid 0"));
@@ -243,7 +239,6 @@ fn remap_passwd(passwd: &str, user: &str, to: Ids) -> Result<String, String> {
         return Err(format!("refusing to remap {user}: it is uid 0"));
     }
     let used: Vec<u32> = passwd.lines().filter_map(|l| fields(l, 7)?[2].parse().ok()).collect();
-    // Not the account's old uid either: files outside its home keep it.
     let free = (1000..u32::MAX).find(|n| *n != to.uid && *n != account.uid && !used.contains(n));
     let mut err = None;
     let out = edit_lines(passwd, 7, |f| {
@@ -260,10 +255,6 @@ fn remap_passwd(passwd: &str, user: &str, to: Ids) -> Result<String, String> {
     err.map_or(Ok(out), Err)
 }
 
-/// Give `gid` a group for `user`'s primary gid: an existing group with that
-/// gid is used as is (renumbering a system group like `dialout` or `staff`
-/// would orphan the files it owns); else `user`'s own group is renumbered;
-/// else one is added.
 fn remap_group(group: &str, user: &str, gid: u32) -> String {
     let gids = || group.lines().filter_map(|l| fields(l, 4));
     if gids().any(|f| f[2] == gid.to_string()) {
@@ -279,8 +270,6 @@ fn remap_group(group: &str, user: &str, gid: u32) -> String {
     append_line(group, &format!("{user}:x:{gid}:"))
 }
 
-/// Put `user` (primary gid `primary`) in a group with `gid`: the existing
-/// one, else a new `docker` (or `docker-<gid>` when that name is taken).
 fn add_member(group: &str, user: &str, primary: u32, gid: u32) -> Result<String, String> {
     if primary == gid {
         return Ok(group.to_string());
@@ -300,18 +289,13 @@ fn add_member(group: &str, user: &str, primary: u32, gid: u32) -> Result<String,
     Ok(append_line(group, &format!("{name}:x:{gid}:{user}")))
 }
 
-/// What the walk does with one entry.
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
-    /// On another device (a bind mount or volume under the home): left
-    /// alone, not descended into.
     OtherDevice,
     Keep,
     Chown(Ids),
 }
 
-/// Entries owned by `from.uid` move to `to.uid`, their group too when it's
-/// `from.gid`; nothing else changes owner.
 fn step(uid: u32, gid: u32, dev: u64, root_dev: u64, from: Ids, to: Ids) -> Step {
     if dev != root_dev {
         return Step::OtherDevice;
@@ -323,9 +307,6 @@ fn step(uid: u32, gid: u32, dev: u64, root_dev: u64, from: Ids, to: Ids) -> Step
     if new == (Ids { uid, gid }) { Step::Keep } else { Step::Chown(new) }
 }
 
-/// Chown what `step` picks under `root` (itself included), never following
-/// symlinks: not a blind `chown -R`, which is slow on big homes and would
-/// take over mounts. A missing `root` is nothing to do.
 fn chown_tree(root: &Path, from: Ids, to: Ids, chown: &mut dyn FnMut(&Path, Ids) -> io::Result<()>) -> io::Result<()> {
     let meta = match fs::symlink_metadata(root) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -345,7 +326,6 @@ fn chown_tree(root: &Path, from: Ids, to: Ids, chown: &mut dyn FnMut(&Path, Ids)
         }
         for entry in fs::read_dir(&path).map_err(ctx)? {
             let entry = entry.map_err(ctx)?;
-            // DirEntry::metadata doesn't follow symlinks.
             match entry.metadata() {
                 Ok(m) => stack.push((entry.path(), m)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -356,8 +336,6 @@ fn chown_tree(root: &Path, from: Ids, to: Ids, chown: &mut dyn FnMut(&Path, Ids)
     Ok(())
 }
 
-/// `--volume`: a mount point that's root-owned and empty goes to `owner`
-/// (named volumes start root-owned unless the image has the path).
 fn claim_volume(path: &Path, owner: Ids) -> io::Result<()> {
     let ctx = |e: io::Error| io::Error::other(format!("{}: {e}", path.display()));
     let meta = match fs::symlink_metadata(path) {
@@ -378,8 +356,6 @@ fn claimable(uid: u32, empty_dir: bool, owner: Ids) -> bool {
     uid == 0 && empty_dir && owner.uid != 0
 }
 
-/// Replace `path` by a temp file next to it, renamed over it, with the
-/// original's mode and owner.
 fn write_replacing(path: &Path, text: &str) -> io::Result<()> {
     let ctx = |e: io::Error| io::Error::other(format!("{}: {e}", path.display()));
     let meta = fs::metadata(path).map_err(ctx)?;
@@ -463,7 +439,7 @@ vscode:x:1001:
     }
 
     #[test]
-    fn remap_moves_a_clashing_account_aside() {
+    fn remap_moves_a_clashing_account_aside_to_a_uid_that_is_not_the_old_one() {
         let p = remap_passwd(PASSWD, "vscode", ids(1000, 1000)).unwrap();
         assert_eq!(
             p,
@@ -483,7 +459,10 @@ vscode:x:1000:1000::/home/vscode:/bin/bash
         let p = remap_passwd(PASSWD, "vscode", ids(501, 20)).unwrap();
         assert_eq!(p, PASSWD.replace("vscode:x:1001:1001:", "vscode:x:501:20:"));
         assert_eq!(remap_passwd(&p, "vscode", ids(501, 20)).unwrap(), p);
-        // No trailing newline survives as is.
+    }
+
+    #[test]
+    fn remap_keeps_a_missing_final_newline_missing() {
         let trimmed = PASSWD.trim_end();
         assert!(!remap_passwd(trimmed, "vscode", ids(501, 20)).unwrap().ends_with('\n'));
     }
@@ -496,32 +475,43 @@ vscode:x:1000:1000::/home/vscode:/bin/bash
     }
 
     #[test]
-    fn group_prefers_an_existing_gid() {
-        // dialout keeps its gid; vscode's primary gid becomes 20 (passwd).
+    fn group_remap_uses_an_existing_group_with_the_gid_as_is() {
         assert_eq!(remap_group(GROUP, "vscode", 20), GROUP);
-        // No group with the gid: vscode's own group is renumbered.
+    }
+
+    #[test]
+    fn group_remap_renumbers_the_users_own_group_when_no_group_has_the_gid() {
         let g = remap_group(GROUP, "vscode", 4242);
         assert_eq!(g, GROUP.replace("vscode:x:1001:", "vscode:x:4242:"));
         assert_eq!(remap_group(&g, "vscode", 4242), g);
-        // No own group either: one is added.
+    }
+
+    #[test]
+    fn group_remap_adds_a_group_when_the_user_has_none() {
         let g = remap_group("root:x:0:", "dev", 4242);
         assert_eq!(g, "root:x:0:\ndev:x:4242:\n");
         assert_eq!(remap_group(&g, "dev", 4242), g);
     }
 
     #[test]
-    fn socket_group_reuses_or_adds() {
+    fn socket_group_reuses_the_group_holding_the_gid() {
         let g = add_member(GROUP, "vscode", 1001, 999).unwrap();
         assert_eq!(g, GROUP.replace("docker:x:999:", "docker:x:999:vscode"));
         assert_eq!(add_member(&g, "vscode", 1001, 999).unwrap(), g);
         let g2 = add_member(&g.replace("docker:x:999:vscode", "docker:x:999:a,b"), "vscode", 1001, 999).unwrap();
         assert!(g2.contains("docker:x:999:a,b,vscode\n"));
-        // gid unknown, `docker` taken by another gid.
+    }
+
+    #[test]
+    fn socket_group_is_named_docker_gid_when_docker_is_taken_by_another_gid() {
         let g = add_member(GROUP, "vscode", 1001, 968).unwrap();
         assert!(g.ends_with("vscode:x:1001:\ndocker-968:x:968:vscode\n"));
         assert_eq!(add_member(&g, "vscode", 1001, 968).unwrap(), g);
         assert_eq!(add_member("root:x:0:", "dev", 1000, 968).unwrap(), "root:x:0:\ndocker:x:968:dev\n");
-        // Already the primary gid.
+    }
+
+    #[test]
+    fn socket_group_equal_to_the_primary_gid_changes_nothing() {
         assert_eq!(add_member(GROUP, "vscode", 999, 999).unwrap(), GROUP);
     }
 
@@ -552,7 +542,6 @@ vscode:x:1000:1000::/home/vscode:/bin/bash
         dir
     }
 
-    /// This process's ids, as the files it creates get them.
     fn me(dir: &Path) -> Ids {
         let m = fs::metadata(dir).unwrap();
         ids(m.uid(), m.gid())
@@ -580,10 +569,16 @@ vscode:x:1000:1000::/home/vscode:/bin/bash
         let want: Vec<(PathBuf, Ids)> =
             ["", ".bashrc", ".cache", ".cache/deep", ".cache/deep/f", "link"].iter().map(|p| (PathBuf::from(p), to)).collect();
         assert_eq!(seen, want, "the link itself, not its target's content");
-        // Missing home: nothing.
-        chown_tree(&root.join("nope"), me, to, &mut |_, _| panic!("visited")).unwrap();
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn chown_tree_of_a_missing_home_visits_nothing() {
+        let root = temp_root("walk-missing");
+        let me = me(&root);
+        chown_tree(&root.join("nope"), me, ids(me.uid.wrapping_add(1), me.gid), &mut |_, _| panic!("visited")).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn setup(tag: &str, passwd: &str) -> PathBuf {
@@ -598,9 +593,8 @@ vscode:x:1000:1000::/home/vscode:/bin/bash
 
     #[test]
     fn apply_remaps_and_is_idempotent() {
-        // The account's uid is no one's here, so the walk finds nothing it
-        // owns and runs unprivileged; the /etc rewrite is the real one.
-        let root = setup("apply", &PASSWD.replace("vscode:x:1001:1001", "vscode:x:54321:54321"));
+        let unowned_uid = 54321;
+        let root = setup("apply", &PASSWD.replace("vscode:x:1001:1001", &format!("vscode:x:{unowned_uid}:{unowned_uid}")));
         fs::set_permissions(root.join("etc/passwd"), std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
         let args = Args {
             user: "vscode".into(),

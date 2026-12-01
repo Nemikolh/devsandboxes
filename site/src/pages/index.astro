@@ -1,4 +1,9 @@
 ---
+// The landing page. Its title says what devsandboxes is: nobody searches for
+// the name yet. Search indexes it at a lower weight, an overview, so a topic's
+// docs page ranks above it. The benefits run high level to low level (one
+// sandbox, many, what stays on your side, what it builds on), the second row
+// where it reaches beyond one host; few words, the docs say the rest.
 import {
   ArrowRight,
   ArrowUpRight,
@@ -20,9 +25,6 @@ import { searchSection } from '../lib/search';
 import '../styles/home.css';
 import '../styles/how-it-works.css';
 
-// High level to low level: what one sandbox is, then many, then what stays
-// on your side, then what it builds on; the second row is where it reaches
-// beyond one host. Few words; the docs say the rest.
 const benefits = [
   {
     icon: Layers,
@@ -97,9 +99,7 @@ const structuredData = {
 };
 ---
 
-{/* The title says what it is: nobody searches for the name yet. */}
 <Base title="devsandboxes: devcontainers for AI coding agents" {description} fullTitle ogType="website" {structuredData}>
-  {/* Indexed at a lower weight: an overview, so the docs page on a topic should rank above it. */}
   <main
     id="main-content"
     tabindex="-1"

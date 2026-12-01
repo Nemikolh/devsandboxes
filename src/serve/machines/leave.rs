@@ -1,6 +1,5 @@
 //! `machine rm` and leaving (docs/architecture/daemon/fleet.md, *How a
-//! machine leaves*; fleet plan decisions 32 and 49, step 10a.6):
-//! `machines.rm` here, and the `fleet.rm`, `fleet.leave` and `fleet.forget`
+//! machine leaves*): `machines.rm` here, and the `fleet.rm`, `fleet.leave` and `fleet.forget`
 //! calls between members over their links (admitted by
 //! `fleet::lent::admit_fleet`).
 //!
@@ -8,19 +7,26 @@
 //! authority signs `revoke m`, pushes it (`super::changes`), then runs the
 //! removal; typed on another member it's proposed to the authority
 //! (`fleet.propose`) and runs when the user approves it there. The removal
-//! runs on the control plane: it sends the member and every other member it links to
-//! its log first (`fleet.sync`), then tells the member (`fleet.leave`: it
-//! clears its `control_plane`, drops its membership log and its own registry
-//! entries), tells every other member (`fleet.forget`: each drops its entry
-//! for it, or ends its inbound link), then unlinks it here. Each of those
-//! follows only a revoke its own log holds; an authority that isn't the control plane
-//! asks the control plane with `fleet.rm`. `machine rm` of this host's own name
-//! leaves. [`plan`] is the pure part; the rest is the I/O over [`Ctx`].
+//! runs on the control plane: it sends the member and every other member,
+//! direct or routed, its log first (`fleet.sync`, best effort, so the
+//! revoke the next call follows is there even before a push reached it),
+//! then tells the member (`fleet.leave`: it clears its `control_plane`,
+//! drops its membership log and its own registry entries), tells every
+//! other member (`fleet.forget`: each drops its entry for it, or ends its
+//! inbound link), then unlinks it here. Each of those follows only a revoke
+//! its own log holds; an authority that isn't the control plane asks the
+//! control plane with `fleet.rm`. `machine rm` of this host's own name
+//! leaves, proposing its own revoke while its links are still up.
+//!
+//! Membership calls to a member go over any path ([`call`]: its link, else
+//! a route); a push's flood and the link reports stay on direct links
+//! ([`call_on`]).
 //!
 //! A change that ends the link a request came in on (the member answering
-//! `fleet.leave`, the control plane answering a leaving member's own `fleet.rm`) is
-//! written at once but applied to the links ([`After`]) only once the
-//! answer is out, so the caller reads it.
+//! `fleet.leave`, the control plane answering a leaving member's own
+//! `fleet.rm`, a `fleet.sync` that rotates this host's key or moves its
+//! control plane) is written at once but applied to the links ([`After`])
+//! only once the answer is out, so the caller reads it.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,24 +43,15 @@ use crate::serve::snapshots::LinkState;
 
 type Answer = Result<Value, ApiError>;
 
-/// What refuses a control plane's own leave while it has machines.
 pub const CONTROL_PLANE_HAS_MEMBERS: &str = "the control plane can't leave while it has members: machine rm each first";
 
-/// Who signs this host's fleet's membership changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Authority<'a> {
-    /// No membership log here.
     None,
-    /// This host (its name and key are the log's authority's).
     This,
     Other(&'a str),
 }
 
-/// This host as a removal sees it: its member name, its control plane, the machines
-/// it links to directly (registry and inbound neighbors), whether the name
-/// asked about is a routed machine here (no link of its own,
-/// `service::Handle::routed`), the fleet's authority,
-/// and whether the name is in its membership log (a member, or revoked).
 pub struct Here<'a> {
     pub name: &'a str,
     pub control_plane: &'a ControlPlane,
@@ -64,24 +61,14 @@ pub struct Here<'a> {
     pub in_log: bool,
 }
 
-/// What a `rm` of a name does here.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Plan {
-    /// `fleet.rm` on the control plane: take `name` out of the fleet. `tell`: send it
-    /// `fleet.leave` (not when it asked itself: it's leaving).
     Remove { name: String, tell: bool },
-    /// This host is the authority: sign `name`'s revoke, push it, then the
-    /// removal (here on the control plane, else the control plane's `fleet.rm`).
     Revoke { name: String },
-    /// Another member's: proposed to the authority (`fleet.propose`).
     Propose { authority: String },
-    /// This host leaves its fleet, telling `control_plane` first (`None`: this host is
-    /// the control plane, alone).
     Leave { control_plane: Option<String> },
 }
 
-/// `rm name` here (pure): `from` is the link peer that asked (`fleet.rm`,
-/// only ever admitted on the control plane), `None` for a local `machines.rm`.
 pub fn plan(here: &Here, name: &str, from: Option<&str>) -> Result<Plan, ApiError> {
     let known = here.machines.iter().any(|m| m == name) || here.in_log;
     if name == here.name {
@@ -197,21 +184,11 @@ pub enum RmAnswer {
     Left(Left),
 }
 
-/// What the links do once an answer is out ([`apply`]).
 #[derive(Debug, PartialEq, Eq)]
 pub enum After {
-    /// This host's `control_plane` was cleared and its entries dropped: every link
-    /// ends (`Ctx::control_plane_changed`), the registry reloads.
     Left,
-    /// This machine's entry was dropped, or it's an inbound neighbor whose
-    /// link ends.
     Unlinked(String),
-    /// A `fleet.sync` promoted this host's next key: every link it's on
-    /// ends (`Ctx::key_rotated`), after the answer to the sync is out.
     Rotated,
-    /// A `fleet.sync` moved this host's control plane: it's followed
-    /// (`Ctx::control_plane_changed`, every link ending so both ends redial saying
-    /// it) after the answer to the sync is out and the log was sent on.
     ControlPlane(ControlPlane),
 }
 
@@ -245,7 +222,6 @@ pub(super) fn member_toml(ctx: &Ctx) -> Result<&std::path::Path, ApiError> {
     ctx.member.as_deref().ok_or_else(|| ApiError::failed("this daemon has no member.toml (no data dir)"))
 }
 
-/// Who signs `stored`'s changes, seen from `me` (key `key`).
 pub fn authority_of<'a>(stored: Option<&'a Stored>, me: &str, key: &crate::serve::fleet::identity::PublicKey) -> Authority<'a> {
     match stored.and_then(|s| s.log.membership()) {
         None => Authority::None,
@@ -254,13 +230,10 @@ pub fn authority_of<'a>(stored: Option<&'a Stored>, me: &str, key: &crate::serve
     }
 }
 
-/// Whether `stored`'s log has `name`: a member, or revoked.
 fn in_log(stored: Option<&Stored>, name: &str) -> bool {
     stored.is_some_and(|s| s.log.membership().is_some_and(|m| m.members.contains_key(name)) || s.log.revoked_name(name))
 }
 
-/// `machines.rm {name}`, a local client's: a revoke on the authority, a
-/// proposal from another member, or this host leaving.
 pub fn rm(params: Value, ctx: &Ctx) -> Answer {
     let p: NameParams = parse(params)?;
     let (me, control_plane) = api::own_member(ctx)?;
@@ -278,14 +251,7 @@ pub fn rm(params: Value, ctx: &Ctx) -> Answer {
             RmAnswer::Proposed(Proposed { name: p.name, authority, id: Some(id), error: None })
         }
         Plan::Leave { control_plane } => {
-            // Its own revoke, while the links are still up.
-            let proposed = match authority {
-                Authority::Other(a) => Some(match changes::propose(ctx, a, Change::Revoke { name: me.clone() }) {
-                    Ok(id) => Proposed { name: me.clone(), authority: a.into(), id: Some(id), error: None },
-                    Err(e) => Proposed { name: me.clone(), authority: a.into(), id: None, error: Some(e.message) },
-                }),
-                _ => None,
-            };
+            let proposed = propose_own_revoke_while_the_links_are_up(ctx, authority, &me);
             RmAnswer::Left(leave(ctx, &me, control_plane, proposed)?)
         }
         Plan::Remove { .. } => unreachable!("only `fleet.rm` removes without a revoke here"),
@@ -293,8 +259,16 @@ pub fn rm(params: Value, ctx: &Ctx) -> Answer {
     serde_json::to_value(answer).map_err(|e| ApiError::internal(e.into()))
 }
 
-/// This host leaves its fleet: the control plane told first (best effort), then its
-/// `control_plane` cleared and its registry entries dropped.
+fn propose_own_revoke_while_the_links_are_up(ctx: &Ctx, authority: Authority, me: &str) -> Option<Proposed> {
+    match authority {
+        Authority::Other(a) => Some(match changes::propose(ctx, a, Change::Revoke { name: me.to_string() }) {
+            Ok(id) => Proposed { name: me.to_string(), authority: a.into(), id: Some(id), error: None },
+            Err(e) => Proposed { name: me.to_string(), authority: a.into(), id: None, error: Some(e.message) },
+        }),
+        _ => None,
+    }
+}
+
 fn leave(ctx: &Ctx, me: &str, control_plane: Option<String>, proposed: Option<Proposed>) -> Result<Left, ApiError> {
     let (removed, error) = match &control_plane {
         None => (None, None),
@@ -311,9 +285,6 @@ fn leave(ctx: &Ctx, me: &str, control_plane: Option<String>, proposed: Option<Pr
     Ok(Left { name: me.into(), control_plane: control_plane.unwrap_or_else(|| me.into()), removed, error, dropped, proposed })
 }
 
-/// Clear this host's `control_plane`, drop its membership log (`membership.json`:
-/// leaving a fleet drops its log) and every registry entry (written, not
-/// applied: [`After::Left`]). The entries dropped.
 fn drop_all(ctx: &Ctx) -> Result<Vec<String>, ApiError> {
     let path = member_toml(ctx)?;
     let dropped = super::update(&ctx.registry, |entries| std::mem::take(entries).into_iter().map(|e| e.name).collect());
@@ -328,13 +299,6 @@ fn drop_all(ctx: &Ctx) -> Result<Vec<String>, ApiError> {
     Ok(dropped)
 }
 
-/// On the control plane `control_plane`: take `name` out of the fleet (see the module doc).
-/// `machines` are this host's direct ones; the members it tells are those
-/// and its routed ones ([`forget_targets`]), each over any path ([`call`]).
-/// Each it tells gets this host's log first (`fleet.sync`, best effort),
-/// so the revoke its `fleet.leave` / `fleet.forget` follows is there even
-/// before a push reached it. The unlink here is written; the links follow
-/// with the returned [`After`].
 pub(super) fn remove(ctx: &Ctx, control_plane: &str, name: &str, tell: bool, machines: &[String]) -> Result<(Removed, After), ApiError> {
     let log = membership_api::load(member_toml(ctx)?)?.map(|s| serde_json::to_value(s.to_wire()));
     let log = log.transpose().map_err(|e| ApiError::internal(e.into()))?;
@@ -366,10 +330,6 @@ pub(super) fn remove(ctx: &Ctx, control_plane: &str, name: &str, tell: bool, mac
     Ok((removed, After::Unlinked(name.into())))
 }
 
-/// Who a removal of `name` on control plane `control_plane` sends `fleet.forget` (pure): the
-/// control plane's direct `machines`, then its `routed` members (graph members with
-/// no link of their own here) that aren't among them; never `name` or the
-/// control plane itself.
 fn forget_targets(machines: &[String], routed: &[String], control_plane: &str, name: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for m in machines.iter().chain(routed) {
@@ -380,16 +340,10 @@ fn forget_targets(machines: &[String], routed: &[String], control_plane: &str, n
     out
 }
 
-/// Drop `name`'s registry entry, if it has one (written, not applied).
 fn unregister(ctx: &Ctx, name: &str) -> Result<(), ApiError> {
     super::update(&ctx.registry, |entries| entries.retain(|e| e.name != name)).map_err(ApiError::internal)
 }
 
-/// `method` on member `name` over any path: its link while connected,
-/// else a route over this host's link graph (`service::Handle::call_member`):
-/// its result, or why not. Every membership call to a member goes this
-/// way (`fleet.propose`, `fleet.rm`, `fleet.leave`, `fleet.forget` and the
-/// `fleet.sync` before them).
 pub(super) fn call(ctx: &Ctx, name: &str, method: &str, params: Value) -> Result<Value, String> {
     match &ctx.links {
         Some(links) => answer_of(method, links.call_member(name, method, params)?),
@@ -397,15 +351,11 @@ pub(super) fn call(ctx: &Ctx, name: &str, method: &str, params: Value) -> Result
     }
 }
 
-/// `method` on machine `name` over its own link only, while it's
-/// connected: its result, or why not. What stays on direct links: a push's
-/// flood (`changes::push`) and the link reports (`fleet::reports`).
 pub(crate) fn call_on(links: &Handle, name: &str, method: &str, params: Value) -> Result<Value, String> {
     direct_up(links, name)?;
     answer_of(method, links.forward(name, method, params).map_err(|e| e.message)?)
 }
 
-/// [`call_on`], its answer waited for up to `wait` (`Handle::forward_within`).
 pub(crate) fn call_on_within(links: &Handle, name: &str, method: &str, params: Value, wait: std::time::Duration) -> Result<Value, String> {
     direct_up(links, name)?;
     answer_of(method, links.forward_within(name, method, params, wait).map_err(|e| e.message)?)
@@ -426,9 +376,6 @@ fn answer_of(method: &str, r: crate::serve::proto::Response) -> Result<Value, St
     Ok(r.result.unwrap_or(Value::Null))
 }
 
-/// A `fleet.*` call from link peer `from`, admitted
-/// (`fleet::lent::admit_fleet`): its answer, and what the links do once
-/// it's out.
 pub fn fleet_call(method: &str, params: Value, from: &str, ctx: &Ctx) -> (Answer, Option<After>) {
     match fleet_call_inner(method, params, from, ctx) {
         Ok((value, after)) => (Ok(value), after),
@@ -439,7 +386,6 @@ pub fn fleet_call(method: &str, params: Value, from: &str, ctx: &Ctx) -> (Answer
 fn fleet_call_inner(method: &str, params: Value, from: &str, ctx: &Ctx) -> Result<(Value, Option<After>), ApiError> {
     let ok = json!({ "ok": true });
     match method {
-        // From this host's control plane: it ends the link the call came on.
         "fleet.leave" => {
             drop_all(ctx)?;
             Ok((ok, Some(After::Left)))
@@ -466,7 +412,6 @@ fn fleet_call_inner(method: &str, params: Value, from: &str, ctx: &Ctx) -> Resul
             };
             let (removed, after) = remove(ctx, &me, &name, tell, &machines)?;
             let value = serde_json::to_value(removed).map_err(|e| ApiError::internal(e.into()))?;
-            // A leaving member's own `fleet.rm` came over the link this ends.
             if tell {
                 apply(after, ctx);
                 Ok((value, None))
@@ -487,14 +432,11 @@ mod tests {
         n.iter().map(|s| s.to_string()).collect()
     }
 
-    /// `plan` on host `lap` with control plane `control_plane`, direct machines `machines`, the
-    /// fleet's authority `authority`, `in_log` whether the name is in its log.
     fn plan_on(control_plane: ControlPlane, machines: &[&str], seen: bool, authority: Authority, in_log: bool, name: &str, from: Option<&str>) -> Result<Plan, ApiError> {
         let machines = names(machines);
         plan(&Here { name: "lap", control_plane: &control_plane, machines: &machines, routed: seen, authority, in_log }, name, from)
     }
 
-    /// [`plan_on`] with `lap` the authority, the name not in the log.
     fn run(control_plane: ControlPlane, machines: &[&str], seen: bool, name: &str, from: Option<&str>) -> Result<Plan, ApiError> {
         plan_on(control_plane, machines, seen, Authority::This, false, name, from)
     }
@@ -507,11 +449,13 @@ mod tests {
     #[test]
     fn the_authority_revokes() {
         assert_eq!(run(ControlPlane::This, &["box"], false, "box", None), Ok(Plan::Revoke { name: "box".into() }));
-        // In the log, not linked: revoked all the same.
-        assert_eq!(plan_on(ControlPlane::This, &[], false, Authority::This, true, "pi", None), Ok(Plan::Revoke { name: "pi".into() }));
+        assert_eq!(
+            plan_on(ControlPlane::This, &[], false, Authority::This, true, "pi", None),
+            Ok(Plan::Revoke { name: "pi".into() }),
+            "in the log, not linked: revoked all the same"
+        );
         assert_eq!(run(ControlPlane::Other("k".into()), &["k", "box"], false, "box", None), Ok(Plan::Revoke { name: "box".into() }));
         assert_eq!(code(run(ControlPlane::This, &["box"], false, "nope", None)).0, "not-found");
-        // The control plane: another control plane first.
         assert_eq!(
             code(run(ControlPlane::Other("k".into()), &["k"], false, "k", None)),
             ("denied", "`k` is the control plane: move the role first (`devsandbox machine control-plane <m>`)".into())
@@ -520,17 +464,15 @@ mod tests {
 
     #[test]
     fn the_control_plane_removes_on_fleet_rm() {
-        // Asked by another member (the authority, after its revoke), or by the member itself (leaving).
-        assert_eq!(run(ControlPlane::This, &["box", "x"], false, "box", Some("x")), Ok(Plan::Remove { name: "box".into(), tell: true }));
-        assert_eq!(run(ControlPlane::This, &["box"], false, "box", Some("box")), Ok(Plan::Remove { name: "box".into(), tell: false }));
+        assert_eq!(run(ControlPlane::This, &["box", "x"], false, "box", Some("x")), Ok(Plan::Remove { name: "box".into(), tell: true }), "asked by another member");
+        assert_eq!(run(ControlPlane::This, &["box"], false, "box", Some("box")), Ok(Plan::Remove { name: "box".into(), tell: false }), "asked by the member itself: it's leaving");
         assert_eq!(
             plan_on(ControlPlane::This, &[], false, Authority::None, true, "pi", Some("x")),
             Ok(Plan::Remove { name: "pi".into(), tell: true }),
             "in the log only"
         );
         assert_eq!(code(run(ControlPlane::This, &["box"], false, "nope", Some("x"))).0, "not-found");
-        // Nobody removes the control plane from elsewhere.
-        assert_eq!(code(run(ControlPlane::This, &["box"], false, "lap", Some("box"))), ("denied", "`lap` is the control plane: it leaves on its own host".into()));
+        assert_eq!(code(run(ControlPlane::This, &["box"], false, "lap", Some("box"))), ("denied", "`lap` is the control plane: it leaves on its own host".into()), "nobody removes the control plane from elsewhere");
         assert_eq!(code(run(ControlPlane::Other("k".into()), &["k", "box"], false, "box", Some("k"))).0, "denied", "`fleet.rm` on a member");
     }
 
@@ -545,8 +487,7 @@ mod tests {
         assert_eq!(code(plan_on(k(), &["k"], false, a, false, "x", None)).0, "not-found");
         assert_eq!(code(plan_on(k(), &["k", "auth"], false, a, true, "auth", None)), ("denied", "`auth` is the fleet's authority: it can't be removed".into()));
         assert_eq!(code(plan_on(k(), &["k"], false, a, true, "k", None)).0, "denied", "the control plane");
-        // A fleet with no log.
-        assert_eq!(code(plan_on(k(), &["k", "box"], false, Authority::None, false, "box", None)).0, "failed");
+        assert_eq!(code(plan_on(k(), &["k", "box"], false, Authority::None, false, "box", None)).0, "failed", "a fleet with no log");
     }
 
     #[test]

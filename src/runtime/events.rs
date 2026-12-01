@@ -3,33 +3,34 @@
 //!
 //! Docker (`--format {{json .}}`) says `Action` and `Actor.Attributes.name`;
 //! podman (`--format json`) says `Status` and `Name`. Both are accepted.
+//!
+//! `relevant` is a whitelist of the actions that change a container's
+//! existence, name or running state (docker says `die`/`destroy`, podman
+//! `died`/`remove`), not a blacklist of noise: the daemon's own bridges `exec`
+//! into containers and every exec emits events (`exec_create`, `exec_die`,
+//! podman `exec`, `exec_died`), so accepting them would make each poll wake
+//! the next one. Health checks, `attach` and `top` change nothing either.
 
 use serde::Deserialize;
 
 use super::NAME_PREFIX;
 
-/// A container event: the container's name and what happened to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub name: String,
     pub action: String,
 }
 
-/// Docker's and podman's line shapes, merged: every field optional.
 #[derive(Debug, Deserialize)]
 struct Line {
     #[serde(rename = "Type", default)]
     kind: Option<String>,
-    /// Docker.
     #[serde(rename = "Action", default)]
     action: Option<String>,
-    /// Docker.
     #[serde(rename = "Actor", default)]
     actor: Option<Actor>,
-    /// Podman.
     #[serde(rename = "Status", default)]
     status: Option<String>,
-    /// Podman.
     #[serde(rename = "Name", default)]
     name: Option<String>,
 }
@@ -40,8 +41,6 @@ struct Actor {
     attributes: Option<std::collections::BTreeMap<String, serde_json::Value>>,
 }
 
-/// One event line, `None` for anything that isn't a container event with a
-/// name and an action (garbage, an empty line, another object type).
 pub fn parse(line: &str) -> Option<Event> {
     let line: Line = serde_json::from_str(line.trim()).ok()?;
     if line.kind.as_deref().is_some_and(|k| k != "container") {
@@ -55,20 +54,10 @@ pub fn parse(line: &str) -> Option<Event> {
     Some(Event { name, action })
 }
 
-/// The actions that change a container's existence, name or running state,
-/// i.e. what a re-list could see differently. Docker says `die` and
-/// `destroy`, podman `died` and `remove`.
 const RELEVANT: &[&str] = &[
     "create", "start", "restart", "die", "died", "stop", "kill", "destroy", "remove", "rename", "pause", "unpause",
 ];
 
-/// Whether `e` should wake the poll: a devsandbox container ([`NAME_PREFIX`])
-/// and an action in [`RELEVANT`]. A whitelist, not a blacklist: the daemon's
-/// own bridges `exec` into containers, and each exec emits `exec_create: …`,
-/// `exec_start: …` and `exec_die` (podman: `exec`, `exec_died`); accepting
-/// those would make every poll pass wake the next one, a loop. Health checks
-/// (`health_status: …`), `attach`, `top` and the like change nothing listed
-/// either.
 pub fn relevant(e: &Event) -> bool {
     e.name.starts_with(NAME_PREFIX) && RELEVANT.contains(&e.action.as_str())
 }
@@ -97,7 +86,6 @@ mod tests {
     fn docker_lines_parse() {
         let e = parse(&docker("die", "devsandbox-web")).unwrap();
         assert_eq!(e, Event { name: "devsandbox-web".into(), action: "die".into() });
-        // Docker 28 drops the legacy lowercase fields.
         let modern = r#"{"Type":"container","Action":"start","Actor":{"ID":"d04a","Attributes":{"image":"alpine:3.20","name":"devsandbox-x"}},"scope":"local","time":1,"timeNano":1}"#;
         assert_eq!(parse(modern).unwrap(), Event { name: "devsandbox-x".into(), action: "start".into() });
         for action in ["create", "start", "restart", "die", "stop", "kill", "destroy", "rename", "pause", "unpause"] {
@@ -116,7 +104,6 @@ mod tests {
 
     #[test]
     fn noise_is_rejected() {
-        // The bridges' own execs: these must never wake the poll.
         assert!(!accepted(&docker("exec_create: sh -c devsbd bridge", "devsandbox-web")));
         assert!(!accepted(&docker("exec_start: sh -c devsbd bridge", "devsandbox-web")));
         assert!(!accepted(&docker("exec_die", "devsandbox-web")));

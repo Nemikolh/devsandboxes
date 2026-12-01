@@ -1,35 +1,27 @@
 //! A routed stream's end-to-end session (docs/architecture/daemon/fleet.md,
-//! *Routed streams*; fleet plan step 10c, decisions 61-63): what lets the
-//! relays between a stream's origin and its destination carry ciphertext
-//! only, so they can't read, change, inject into, replay or reflect it.
-//! Pure over `Read`/`Write` (and a socket pair for [`pump`]); the opening
-//! that authenticates the keys is `route`'s.
+//! *Routed streams*): what lets the relays between a stream's origin and its
+//! destination carry ciphertext only, so they can't read, change, inject
+//! into, replay or reflect it. Pure over `Read`/`Write` (and a socket pair
+//! for [`pump`]); the opening that authenticates the keys is `route`'s.
 //!
 //! - **The key agreement** ([`Ephemeral`]): each end's fresh x25519 key,
-//!   carried in the opening and signed in its transcript (decision 61); a
-//!   DH output that isn't contributory (the peer sent a low-order key) is
-//!   refused.
-//! - **The keys** ([`Keys::derive`]): HKDF-SHA256, the transcript's SHA-256
-//!   as salt and the DH output as input, expanded once per direction with
-//!   the direction in the info ([`O_TO_D`], [`D_TO_O`]); each end seals
-//!   with its own direction's and opens with the other's, so a record
-//!   reflected back to its sender doesn't open (decision 62).
-//! - **The records** ([`Sealer`], [`Opener`]; decision 63): a `u16`
-//!   big-endian length, then that many bytes of ChaCha20-Poly1305
-//!   ciphertext and tag, of at most [`MAX_RECORD`] bytes of plaintext. The
-//!   nonce is the direction's record counter (big-endian in the last 8 of
-//!   its 12 bytes, from 0, never wrapping), so a dropped, reordered or
-//!   replayed record doesn't open. The record's type ([`DATA`] or [`END`])
-//!   is its associated data and follows from its length: an END's
-//!   plaintext is empty and a DATA's never is, so a reader opens an
-//!   empty record only as an END and any other only as a DATA, and a
-//!   DATA can't pass for an END (or the reverse) without the tag failing.
-//!   Each direction ends with an END; a bare EOF, a bad tag, a length out
-//!   of bounds or a byte after the END is an error.
-//! - **The pump** ([`pump`]): a plaintext stream (the inner channel's
-//!   handler) and a sealed one (toward the relays), each read sealed and
-//!   sent at once (`PTY` and `TUNNEL` are interactive), an END a
-//!   half-close; any error tears both directions down, never a half-close.
+//!   signed in the opening's transcript; a DH output that isn't contributory
+//!   (a low-order key) is refused.
+//! - **The keys** ([`Keys::derive`]): HKDF-SHA256 over the DH output, the
+//!   transcript's SHA-256 as salt, expanded once per direction ([`O_TO_D`],
+//!   [`D_TO_O`]); each end seals with its own direction's and opens with the
+//!   other's, so a record reflected back to its sender doesn't open.
+//! - **The records** ([`Sealer`], [`Opener`]): a `u16` big-endian length,
+//!   then ChaCha20-Poly1305 ciphertext and tag of at most [`MAX_RECORD`]
+//!   bytes of plaintext. The nonce is the direction's record counter (from 0,
+//!   never wrapping), so a dropped, reordered or replayed record doesn't
+//!   open. The record's type ([`DATA`] or [`END`]) is its associated data and
+//!   follows from its length (an END is empty, a DATA never is), so neither
+//!   can pass for the other. Each direction ends with an END; a bare EOF, a
+//!   bad tag, a length out of bounds or a byte after the END is an error.
+//! - **The pump** ([`pump`]): a plaintext stream and a sealed one, each read
+//!   sealed and sent at once; an EOF is an END and a half-close, and any
+//!   error tears both directions down, never a half-close.
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -42,25 +34,15 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, SharedSecret, StaticSecret};
 
-/// The most plaintext one record carries.
 pub const MAX_RECORD: usize = 16 * 1024;
-/// A record's tag, the ciphertext's bytes beyond its plaintext.
 const TAG: usize = 16;
 
-/// A data record's type (its associated data).
 pub const DATA: u8 = 0;
-/// An end record's type: its direction's authenticated end.
 pub const END: u8 = 1;
 
-/// The origin-to-destination direction's HKDF info.
 pub const O_TO_D: &[u8] = b"devsandbox/route/v2 origin->destination";
-/// The destination-to-origin direction's HKDF info.
 pub const D_TO_O: &[u8] = b"devsandbox/route/v2 destination->origin";
 
-/// This end's ephemeral x25519 key for one session: used once, by
-/// [`Ephemeral::agree`]. (`StaticSecret` only for its from-bytes
-/// constructor: the seed comes from the OS RNG, as `route`'s nonces do,
-/// rather than through `rand_core`.)
 pub struct Ephemeral(StaticSecret);
 
 impl Ephemeral {
@@ -70,14 +52,10 @@ impl Ephemeral {
         Ok(Ephemeral(StaticSecret::from(seed)))
     }
 
-    /// The public half, for the opening.
     pub fn public(&self) -> [u8; 32] {
         PublicKey::from(&self.0).to_bytes()
     }
 
-    /// The DH output with the peer's public key `theirs`, consuming this
-    /// key. A non-contributory output (a low-order `theirs`: the output
-    /// is then known to anyone) is refused.
     pub fn agree(self, theirs: &[u8; 32]) -> Result<SharedSecret> {
         let dh = self.0.diffie_hellman(&PublicKey::from(*theirs));
         if !dh.was_contributory() {
@@ -87,26 +65,21 @@ impl Ephemeral {
     }
 }
 
-/// Which end of a routed stream this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Origin,
     Destination,
 }
 
-/// One direction's cipher (opaque; zeroized on drop).
 #[derive(Clone)]
 pub struct DirectionKey(ChaCha20Poly1305);
 
-/// A session's two directions: `seal` this end's own, `open` the peer's.
 pub struct Keys {
     pub seal: DirectionKey,
     pub open: DirectionKey,
 }
 
 impl Keys {
-    /// Both directions' keys from the DH output `dh` and the opening's
-    /// `transcript` (both ephemeral keys among it), for `role`'s end.
     pub fn derive(dh: &SharedSecret, transcript: &[u8], role: Role) -> Keys {
         let salt = Sha256::digest(transcript);
         let hk = hkdf::Hkdf::<Sha256>::new(Some(salt.as_slice()), dh.as_bytes());
@@ -123,8 +96,6 @@ impl Keys {
     }
 }
 
-/// A direction's record counter: the next nonce, `None` once the last
-/// one is spent (a counter never wraps: a nonce is used once).
 struct Counter(Option<u64>);
 
 impl Counter {
@@ -137,7 +108,6 @@ impl Counter {
     }
 }
 
-/// The sealing end of one direction over `w` (module doc, *The records*).
 pub struct Sealer<W: Write> {
     w: W,
     key: DirectionKey,
@@ -150,8 +120,6 @@ impl<W: Write> Sealer<W> {
         Sealer { w, key, counter: Counter(Some(0)), ended: false }
     }
 
-    /// `data` as records of at most [`MAX_RECORD`], written and flushed.
-    /// Empty `data` writes nothing (an empty record is an END).
     pub fn seal_data(&mut self, data: &[u8]) -> Result<()> {
         for chunk in data.chunks(MAX_RECORD) {
             self.record(DATA, chunk)?;
@@ -160,7 +128,6 @@ impl<W: Write> Sealer<W> {
         Ok(())
     }
 
-    /// This direction's END, flushed; nothing is sealed after it.
     pub fn seal_end(&mut self) -> Result<()> {
         self.record(END, &[])?;
         self.ended = true;
@@ -182,7 +149,6 @@ impl<W: Write> Sealer<W> {
     }
 }
 
-/// The opening end of one direction over `r` (module doc, *The records*).
 pub struct Opener<R: Read> {
     r: R,
     key: DirectionKey,
@@ -195,8 +161,6 @@ impl<R: Read> Opener<R> {
         Opener { r, key, counter: Counter(Some(0)), ended: false }
     }
 
-    /// The next record's plaintext, `None` at the direction's END and,
-    /// after it, at the stream's EOF. Reads one record at a time.
     pub fn next(&mut self) -> Result<Option<Vec<u8>>> {
         let mut len = [0u8; 2];
         let got = read_full(&mut self.r, &mut len)?;
@@ -234,8 +198,6 @@ impl<R: Read> Opener<R> {
     }
 }
 
-/// Fills `buf` from `r` up to EOF: the bytes read (fewer than `buf.len()`
-/// only at EOF).
 fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut at = 0;
     while at < buf.len() {
@@ -249,15 +211,6 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(at)
 }
 
-/// Pumps a session between `plain` (the inner channel's handler) and
-/// `sealed` (toward the peer, through the relays) with `keys`, one
-/// direction on a `route-session` thread, the other on this one, until
-/// both end (modeled on `route::splice`). Each read of `plain` is sealed
-/// and sent at once; its EOF is an END and `sealed`'s half-close. An END
-/// read from `sealed` is `plain`'s half-close. Any error (a record that
-/// doesn't open, a bare EOF, a failed write) shuts both sockets down both
-/// ways, so the other direction ends too and the handler sees the stream
-/// die, not end; it's the first error returned.
 pub fn pump(plain: UnixStream, sealed: UnixStream, keys: Keys) -> Result<()> {
     let first: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
     let (plain2, sealed2) = (plain.try_clone()?, sealed.try_clone()?);
@@ -293,7 +246,6 @@ pub fn pump(plain: UnixStream, sealed: UnixStream, keys: Keys) -> Result<()> {
     }
 }
 
-/// `plain` → `sealed`: each read one or more records at once, EOF an END.
 fn seal_from(plain: &UnixStream, sealed: &UnixStream, key: DirectionKey) -> Result<()> {
     let mut sealer = Sealer::new(sealed, key);
     let mut buf = vec![0u8; MAX_RECORD];
@@ -312,8 +264,6 @@ fn seal_from(plain: &UnixStream, sealed: &UnixStream, key: DirectionKey) -> Resu
     }
 }
 
-/// `sealed` → `plain`: each record's plaintext written, an END `plain`'s
-/// half-close, then the stream's EOF expected (a byte after it is an error).
 fn open_into(sealed: &UnixStream, plain: &UnixStream, key: DirectionKey) -> Result<()> {
     let mut opener = Opener::new(sealed, key);
     while let Some(data) = opener.next()? {
@@ -356,7 +306,6 @@ mod tests {
         s.w
     }
 
-    /// A sealed byte stream split into its records (header included).
     fn records(bytes: &[u8]) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let mut at = 0;
@@ -368,8 +317,6 @@ mod tests {
         out
     }
 
-    /// Everything `key` opens from `bytes`: the data, then `Ok` at an END
-    /// with EOF after it, else the error.
     fn open_all(key: &DirectionKey, bytes: &[u8]) -> (Vec<u8>, Result<()>) {
         let mut o = Opener::new(bytes, key.clone());
         let mut data = Vec::new();
@@ -424,8 +371,6 @@ mod tests {
         assert_eq!(&data[2..], &big[..]);
     }
 
-    /// `edit` applied to a two-data-record stream with its END: the data
-    /// it still opens and the error.
     fn tampered(edit: impl FnOnce(&mut Vec<Vec<u8>>)) -> (Vec<u8>, String) {
         let (o, d) = pair_keys();
         let mut recs = records(&sealed(&o.seal, &[b"one", b"two"], true));
@@ -494,8 +439,6 @@ mod tests {
 
     #[test]
     fn a_data_record_cant_pass_for_an_end() {
-        // A DATA's tag over an empty body: the length says END, the AD
-        // doesn't match.
         let (_, err) = tampered(|r| {
             r[1].truncate(2 + TAG);
             r[1][..2].copy_from_slice(&(TAG as u16).to_be_bytes());
@@ -530,9 +473,6 @@ mod tests {
         assert!(format!("{:#}", s.seal_data(b"wrapped").unwrap_err()).contains("spent"));
     }
 
-    /// The bytes from `from` to `to`, each record (whole, header included)
-    /// through `edit` (`None` drops the rest and ends there); `to`'s
-    /// half-close at `from`'s EOF, both down at an error.
     fn middle(from: UnixStream, to: UnixStream, mut edit: impl FnMut(usize, Vec<u8>) -> Option<Vec<u8>> + Send + 'static) {
         std::thread::spawn(move || {
             let mut i = 0;
@@ -573,8 +513,6 @@ mod tests {
         }
     }
 
-    /// Plain `a` ↔ the origin's pump ↔ the middle (one edit per
-    /// direction) ↔ the destination's pump ↔ plain `b`.
     fn wired(
         to_d: impl FnMut(usize, Vec<u8>) -> Option<Vec<u8>> + Send + 'static,
         to_o: impl FnMut(usize, Vec<u8>) -> Option<Vec<u8>> + Send + 'static,
@@ -639,12 +577,9 @@ mod tests {
         }
     }
 
-    /// A torn-down plain end: its read ends (EOF or reset) before `want`
-    /// all arrived, and a write fails soon.
     fn torn_down(s: &UnixStream, want: &[u8]) {
         let got = read_to_end(s).unwrap_or_default();
         assert!(want.is_empty() || got != want, "a full stream with a clean end");
-        // A clean half-close would still take writes; a torn-down end doesn't.
         let deadline = std::time::Instant::now() + WAIT;
         while (&mut &*s).write_all(b"x").is_ok() {
             assert!(std::time::Instant::now() < deadline, "writes still go through");
@@ -674,12 +609,10 @@ mod tests {
 
     #[test]
     fn a_truncation_tears_the_session_down() {
-        // The middle swallows the origin's END and closes: a bare EOF.
         let e = wired(|i, rec| (i == 0).then_some(rec), pass);
         (&e.a).write_all(b"one").unwrap();
         assert_eq!(read_n(&e.b, 3), b"one");
         e.a.shutdown(Shutdown::Write).unwrap();
-        // The destination saw no END: B can't write on as after a half-close.
         torn_down(&e.b, b"");
         let rs = e.results();
         let err = format!("{:#}", rs[1].1.as_ref().expect_err("the destination's pump fails"));
@@ -688,7 +621,6 @@ mod tests {
 
     #[test]
     fn a_reflected_record_tears_the_session_down() {
-        // The middle sends the origin's own records back to it.
         let (ok, _) = pair_keys();
         let (a, a_pump) = UnixStream::pair().unwrap();
         let (o_sealed, mid) = UnixStream::pair().unwrap();

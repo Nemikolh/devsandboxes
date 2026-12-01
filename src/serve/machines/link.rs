@@ -7,8 +7,7 @@
 //! the relay's sentinel line (`relay::write_sentinel`) comes before the
 //! hello: whatever the remote login shell printed ahead of it is skipped,
 //! and the first such line kept for the log. A link's `API` stream
-//! ([`Over::Link`]) has no login shell in it: the hello comes first (fleet
-//! plan decision 27).
+//! ([`Over::Link`]) has no login shell in it: the hello comes first.
 //!
 //! The hello says version `0.0.0`, build 0: older than any daemon, so a
 //! machine connection never hands off the remote daemon (only that host's
@@ -24,34 +23,21 @@ use crate::serve::client::{self, Conn, Hello};
 use crate::serve::proto::{self, HelloResult, Version};
 use crate::serve::relay::{SENTINEL, SENTINEL_VERSION};
 
-/// How long a closed connection waits for ssh's stderr to say why.
 const STDERR_WAIT: Duration = Duration::from_secs(2);
 
-/// How much a probe reads looking for the sentinel: the login shell's
-/// noise and the line itself together.
 const SENTINEL_LIMIT: usize = 64 * 1024;
 
-/// What a [`handshake`]'s stream is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Over {
-    /// An ssh to `api --stdio --sentinel` (`ssh::probe_dial`): login-shell
-    /// noise, then the sentinel, then the daemon.
     Ssh,
-    /// One `API` stream of a machine's link: the daemon from the first byte.
     Link,
 }
 
-/// A machine connection past the hello. `conn.daemon` is the remote's
-/// hello reply. Dropping it closes the socket, then kills the ssh.
 pub struct Link {
     pub conn: Conn,
-    /// Held for its drop (kills the ssh).
-    #[allow(dead_code)] // read by tests
+    #[allow(dead_code, reason = "held for its drop, which kills the ssh; read by tests")]
     pub peer: Peer,
-    /// The first line the remote login shell printed before the sentinel,
-    /// cut short; `None` when it printed nothing (always over a link). A
-    /// failed handshake's error carries it; tests read it on success.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "a failed handshake's error carries it; tests read it on success"))]
     pub noise: Option<String>,
 }
 
@@ -61,13 +47,9 @@ impl Link {
     }
 }
 
-/// Why [`handshake`] failed.
 #[derive(Debug)]
 pub enum LinkError {
-    /// The remote speaks another protocol: one side needs an upgrade.
     Protocol { machine: String, remote_version: String, remote_protocol: u32 },
-    /// The connection ended before the hello's reply: ssh failed, or the
-    /// remote has no (working) devsandbox. `stderr` is ssh's last words.
     Closed { machine: String, stderr: String },
     Other { machine: String, error: anyhow::Error },
 }
@@ -93,10 +75,6 @@ impl fmt::Display for LinkError {
 
 impl std::error::Error for LinkError {}
 
-/// Say hello over `duplex` to machine `machine` (its name, for errors),
-/// waiting up to `timeout` for the reply (ssh's connect and auth included),
-/// past the sentinel when `over` is [`Over::Ssh`]. An equal `protocol` is
-/// a [`Link`]; anything else a [`LinkError`].
 pub fn handshake(machine: &str, duplex: Duplex, timeout: Duration, over: Over) -> Result<Link, LinkError> {
     let Duplex { mut stream, peer } = duplex;
     let other = |error: anyhow::Error| LinkError::Other { machine: machine.into(), error };
@@ -129,11 +107,8 @@ pub fn handshake(machine: &str, duplex: Duplex, timeout: Duration, over: Over) -
     let reply = match client::hello(&mut stream, &version, &client_name()) {
         Ok(Hello::Ready(reply)) => reply,
         Ok(Hello::Closed) => return Err(LinkError::Closed { machine: machine.into(), stderr: peer.stderr_tail(STDERR_WAIT) }),
-        // Build 0 is older than any daemon: a handoff means something's off.
         Ok(Hello::Handoff) => return Err(other(anyhow::anyhow!("the remote daemon asked a machine connection to take over"))),
         Err(e) => {
-            // A reply that doesn't parse (the relay's daemon misbehaving):
-            // ssh's stderr may still help.
             let tail = peer.stderr_tail(Duration::ZERO);
             let e = if tail.is_empty() { e } else { e.context(tail) };
             return Err(other(e));
@@ -151,9 +126,6 @@ pub fn handshake(machine: &str, duplex: Duplex, timeout: Duration, over: Over) -
     Ok(Link { conn, peer, noise })
 }
 
-/// The matcher of the sentinel line: exactly `devsandbox-api 1` (a trailing
-/// `\r` tolerated; its leading newline makes it start a line). Another
-/// version is an error, anything else noise.
 fn sentinel(line: &[u8]) -> anyhow::Result<Option<()>> {
     let line = String::from_utf8_lossy(line);
     let Some(version) = line.trim_end_matches('\r').strip_prefix(SENTINEL).and_then(|r| r.strip_prefix(' ')) else {
@@ -167,15 +139,12 @@ fn sentinel(line: &[u8]) -> anyhow::Result<Option<()>> {
     Ok(Some(()))
 }
 
-/// `machine:<this host's name>`: how the remote's `serve.log` names us.
 pub fn client_name() -> String {
     format!("machine:{}", hostname())
 }
 
 pub(crate) fn hostname() -> String {
     let mut buf = [0u8; 256];
-    // SAFETY: the buffer is valid for its length; gethostname NUL-terminates
-    // within it or truncates (we cut at the first NUL either way).
     let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
     let name = if ok { String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(buf.len())]).into_owned() } else { String::new() };
     if name.is_empty() { "unknown".into() } else { name }
@@ -196,8 +165,6 @@ mod tests {
     use crate::serve::endpoint;
     use crate::serve::machines::ssh;
 
-    /// A fake peer: writes `before` (the login shell's noise and the
-    /// sentinel), reads the hello, answers `reply` (a line), returns the hello.
     fn fake_peer_after(before: String, reply: &'static str) -> (Duplex, std::thread::JoinHandle<Value>) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let peer = std::thread::spawn(move || {
@@ -205,15 +172,13 @@ mod tests {
             let mut r = BufReader::new(theirs.try_clone().unwrap());
             let mut line = String::new();
             r.read_line(&mut line).unwrap();
-            // A handshake that failed on `before` may have closed its end.
             let _ = (&theirs).write_all(reply.as_bytes());
             serde_json::from_str(&line).unwrap()
         });
         (Duplex::socket(ours), peer)
     }
 
-    /// [`fake_peer_after`] a quiet login shell.
-    fn fake_peer(reply: &'static str) -> (Duplex, std::thread::JoinHandle<Value>) {
+    fn fake_peer_after_a_quiet_login_shell(reply: &'static str) -> (Duplex, std::thread::JoinHandle<Value>) {
         fake_peer_after(sentinel_line(), reply)
     }
 
@@ -223,8 +188,6 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
-    /// A link's `API` stream: the hello first, nothing skipped; a sentinel
-    /// there would be the daemon's first line, not one.
     #[test]
     fn a_link_stream_is_the_daemon_from_its_first_byte() {
         let (duplex, peer) = fake_peer_after(String::new(), READY);
@@ -235,7 +198,7 @@ mod tests {
         let (duplex, peer) = fake_peer_after(sentinel_line(), READY);
         let err = handshake("m", duplex, Duration::from_secs(5), Over::Link).err().unwrap();
         peer.join().unwrap();
-        assert!(matches!(err, LinkError::Other { .. }), "{err:?}");
+        assert!(matches!(err, LinkError::Other { .. }), "a sentinel on a link stream is the daemon's first line, not one: {err:?}");
     }
 
     const READY: &str = "{\"id\":0,\"result\":{\"version\":\"0.6.0\",\"build\":1,\"protocol\":1}}\n";
@@ -248,17 +211,15 @@ mod tests {
         assert_eq!(peer.join().unwrap()["method"], "hello");
         assert_eq!(link.noise.as_deref(), Some("Welcome to box!"));
 
-        // A motd without a final newline: the sentinel's own ends it.
         let (duplex, peer) = fake_peer_after(format!("motd{}", sentinel_line()), READY);
         let link = handshake("m", duplex, Duration::from_secs(5), Over::Ssh).unwrap();
         peer.join().unwrap();
-        assert_eq!(link.noise.as_deref(), Some("motd"));
+        assert_eq!(link.noise.as_deref(), Some("motd"), "a motd without a final newline: the sentinel's own ends it");
 
-        // CRLF on the sentinel; a quiet shell leaves no noise.
         let (duplex, peer) = fake_peer_after(sentinel_line().replace('\n', "\r\n"), READY);
         let link = handshake("m", duplex, Duration::from_secs(5), Over::Ssh).unwrap();
         peer.join().unwrap();
-        assert_eq!(link.noise, None);
+        assert_eq!(link.noise, None, "CRLF on the sentinel; a quiet shell leaves no noise");
     }
 
     #[test]
@@ -272,7 +233,6 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let writer = std::thread::spawn(move || {
             let line = format!("{}\n", "x".repeat(1000));
-            // Stops once the link gives up and drops its end.
             while (&theirs).write_all(line.as_bytes()).is_ok() {}
         });
         let err = handshake("box", Duplex::socket(ours), Duration::from_secs(5), Over::Ssh).err().unwrap();
@@ -313,7 +273,6 @@ mod tests {
                 Err(_) => std::thread::sleep(Duration::from_millis(20)),
             }
         };
-        // The add-time dial as tests inject it.
         let dial: ssh::Dial = Arc::new(move |_| ssh::test_support::relayed(stream.try_clone()?));
         let entry = super::super::Entry::ssh("m", "m");
         let mut link = handshake("m", dial(&entry).unwrap(), Duration::from_secs(5), Over::Ssh).unwrap();
@@ -321,14 +280,13 @@ mod tests {
         let r = link.conn.call("nope", Value::Null).unwrap();
         assert_eq!(r.error.unwrap().code, "unknown-method");
         drop((link, dial));
-        // Build 0 never hands the daemon off: it idles out as usual.
-        assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
+        assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle, "build 0 never hands the daemon off: it idles out as usual");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn hello_says_version_zero_and_its_host() {
-        let (duplex, peer) = fake_peer("{\"id\":0,\"result\":{\"version\":\"0.6.0\",\"build\":1,\"protocol\":1}}\n");
+        let (duplex, peer) = fake_peer_after_a_quiet_login_shell("{\"id\":0,\"result\":{\"version\":\"0.6.0\",\"build\":1,\"protocol\":1}}\n");
         let link = handshake("m", duplex, Duration::from_secs(5), Over::Ssh).unwrap();
         let hello = peer.join().unwrap();
         assert_eq!(hello["method"], "hello");
@@ -340,7 +298,7 @@ mod tests {
 
     #[test]
     fn another_protocol_names_both_versions() {
-        let (duplex, peer) = fake_peer("{\"id\":0,\"result\":{\"version\":\"0.7.0\",\"build\":1,\"protocol\":2}}\n");
+        let (duplex, peer) = fake_peer_after_a_quiet_login_shell("{\"id\":0,\"result\":{\"version\":\"0.7.0\",\"build\":1,\"protocol\":2}}\n");
         let err = handshake("my-server", duplex, Duration::from_secs(5), Over::Ssh).err().unwrap();
         peer.join().unwrap();
         assert!(matches!(err, LinkError::Protocol { remote_protocol: 2, .. }), "{err:?}");
@@ -359,16 +317,14 @@ mod tests {
         assert!(matches!(err, LinkError::Closed { .. }), "{err:?}");
         assert_eq!(err.to_string(), "box: me@box: Permission denied (publickey).");
 
-        // A silent EOF still says what happened.
         let (ours, theirs) = UnixStream::pair().unwrap();
         drop(theirs);
         let err = handshake("box", Duplex::socket(ours), Duration::from_secs(5), Over::Ssh).err().unwrap();
-        assert!(err.to_string().contains("closed before devsandbox answered"), "{err}");
+        assert!(err.to_string().contains("closed before devsandbox answered"), "a silent EOF still says what happened: {err}");
     }
 
     #[test]
-    fn a_spawned_peer_links() {
-        // The pumps carry the hello both ways, and the conn's calls after it.
+    fn a_spawned_peers_pumps_carry_the_hello_and_the_calls_after_it() {
         let script = "echo motd; printf '\\ndevsandbox-api 1\\n'; read l; echo '{\"id\":0,\"result\":{\"version\":\"0.6.0\",\"build\":1,\"protocol\":1}}'; \
                       read l; echo '{\"id\":1,\"result\":[]}'; exec cat >/dev/null";
         let argv: Vec<std::ffi::OsString> = ["sh", "-c", script].into_iter().map(Into::into).collect();

@@ -5,6 +5,10 @@
 //!
 //! A refused refresh marks the credential broken in `credentials.toml`
 //! (`home::Entry::broken`); a provider that can't be reached marks nothing.
+//!
+//! [`RECENT`]: a 401 right after a refresh is about something else, so it
+//! doesn't refresh again. [`MARGIN`] exceeds the upstream client's idle
+//! timeout, so no token expires mid-call.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -14,17 +18,10 @@ use super::{Http, OAuthError, Reply, TokenSet};
 use crate::credentials::home::{self, Broken};
 use crate::credentials::store::{OAuthToken, Record, Secret, Store};
 
-/// Renewed this long before `expires_at`: longer than a long request (the
-/// upstream client idles up to 5 minutes for a first byte), so no token
-/// expires mid-call.
 pub const MARGIN: u64 = 10 * 60;
 
-/// A 401 this soon after a refresh doesn't refresh again: the token is new,
-/// so the 401 is about something else.
 pub const RECENT: u64 = 60;
 
-/// Whether `t` is within [`MARGIN`] of its expiry at `now` (unix seconds).
-/// No `expires_at`: never.
 pub fn due(t: &OAuthToken, now: u64) -> bool {
     t.expires_at.is_some_and(|at| now.saturating_add(MARGIN) >= at)
 }
@@ -32,18 +29,14 @@ pub fn due(t: &OAuthToken, now: u64) -> bool {
 #[derive(Debug)]
 pub enum Refreshed {
     Token(OAuthToken),
-    /// The provider said no: the refresh token is dead.
     Refused(String),
-    /// Unreachable, or an answer that is neither a token nor a refusal.
     Unavailable(String),
 }
 
-/// Error codes that say "later", not "never".
 fn transient(e: &OAuthError) -> bool {
     matches!(e.code.as_str(), "temporarily_unavailable" | "server_error" | "slow_down")
 }
 
-/// Asks `t`'s token endpoint for a new token with its refresh token.
 pub fn refresh(http: &Http, t: &OAuthToken, now: u64) -> Refreshed {
     let Some(rt) = &t.refresh_token else {
         return Refreshed::Refused("no refresh token was issued".into());
@@ -57,9 +50,6 @@ pub fn refresh(http: &Http, t: &OAuthToken, now: u64) -> Refreshed {
     }
 }
 
-/// The record after a refresh. A new refresh token (GitHub rotates them)
-/// comes with its own expiry; without one the old is kept with its expiry,
-/// as RFC 6749 §6 lets a provider reissue none. So is the scope.
 pub fn renewed(old: &OAuthToken, set: TokenSet, now: u64) -> OAuthToken {
     let rotated = set.refresh_token.is_some();
     let scope = set.scope.clone().or_else(|| old.scope.clone());
@@ -72,18 +62,12 @@ pub fn renewed(old: &OAuthToken, set: TokenSet, now: u64) -> OAuthToken {
     new
 }
 
-/// The token to inject.
 #[derive(Debug, Clone)]
 pub struct Fresh {
     pub token: Secret,
-    /// An OAuth token with a refresh token: a 401 may renew it.
     pub renewable: bool,
-    /// Renewed for this call.
     pub refreshed: bool,
-    /// A pasted token, whose expiry the broker reads off responses.
     pub pasted: bool,
-    /// `credentials::tokens::ends_at` of the record, for a pasted one
-    /// without its recorded expiry.
     pub ends: Option<u64>,
 }
 
@@ -99,34 +83,22 @@ fn fresh(rec: &Record, refreshed: bool) -> Fresh {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
-    /// No secret stored.
     Missing,
-    /// The store can't be read or written; marked broken.
     Store(String),
-    /// The provider refused the refresh; marked broken.
     Refused(String),
-    /// The provider can't be reached now; not broken.
     Unavailable(String),
 }
 
-/// The broker's renewals, shared by every connection thread of the daemon.
 pub struct Renewer {
     data: PathBuf,
-    /// Per credential, held across its refresh so the connection threads
-    /// wait for one refresh instead of each spending the refresh token;
-    /// holds when this process last refreshed it (unix seconds). The
-    /// store's file lock, taken inside, covers a login and a second daemon.
     flights: Mutex<HashMap<String, Arc<Mutex<Option<u64>>>>>,
 }
 
 impl Renewer {
-    /// The store and `credentials.toml` in the data dir `data`.
     pub fn new(data: PathBuf) -> Renewer {
         Renewer { data, flights: Mutex::default() }
     }
 
-    /// `name`'s token at `now`, renewed first when [`due`]. Only a due
-    /// token takes a lock.
     pub fn token(&self, name: &str, now: u64, refresh: &dyn Fn(&OAuthToken) -> Refreshed) -> Result<Fresh, Failure> {
         match Store::in_data(&self.data).get(name) {
             Err(e) => Err(self.store_failure(name, &e, now)),
@@ -138,10 +110,6 @@ impl Renewer {
         }
     }
 
-    /// After an upstream 401 to `used`: the token to replay with (renewed,
-    /// or one another thread or a login stored meanwhile), or `None` when
-    /// there's nothing newer to try (no refresh token, or refreshed within
-    /// [`RECENT`]).
     pub fn after_401(
         &self,
         name: &str,
@@ -162,7 +130,6 @@ impl Renewer {
         let flight = self.flight(name);
         let mut last = flight.lock().unwrap_or_else(PoisonError::into_inner);
         let recent = last.is_some_and(|at| now < at.saturating_add(RECENT));
-        // Re-read under both locks: whoever held them may have renewed it.
         let out = Store::in_data(&self.data).renew(name, |rec| {
             let Some(rec) = rec else { return (None, Err(Failure::Missing)) };
             let current = fresh(rec, false);
@@ -214,7 +181,6 @@ impl Renewer {
         Failure::Store(why)
     }
 
-    /// Best effort: the call is answered either way.
     pub fn mark_broken(&self, name: &str, reason: String, now: u64) {
         let broken = Broken { at: crate::inbox::rfc3339(now), reason };
         let _ = home::mark_broken(&home::path(&self.data), name, broken);
@@ -245,6 +211,11 @@ mod tests {
     }
 
     #[test]
+    fn the_margin_outlasts_a_call_the_upstream_client_waits_on() {
+        assert!(MARGIN > crate::broker::upstream::Timeouts::default().idle.as_secs());
+    }
+
+    #[test]
     fn due_within_the_margin() {
         let t = token("a", Some("r"), Some(UNIX + MARGIN + 1), "https://x/t");
         assert!(!due(&t, UNIX));
@@ -270,8 +241,6 @@ mod tests {
         assert_eq!((new.refresh_expires_at, new.expires_at, new.scope.as_deref()), (old.refresh_expires_at, Some(UNIX + 60), Some("gist")));
     }
 
-    /// A token endpoint taking `ghr_old` (rotating it), refusing `ghr_dead`,
-    /// and saying "later" to `ghr_busy` and 500 to `ghr_500`.
     fn provider() -> (u16, crate::broker::serve::tests::Seen) {
         crate::broker::serve::tests::upstream_server(|head, body| {
             let f = form(body);
@@ -302,7 +271,6 @@ mod tests {
         assert!(why.contains("answered 500"), "{why}");
         assert_eq!(seen.lock().unwrap().len(), 4);
 
-        // Nothing listens there any more.
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let Refreshed::Unavailable(why) =
             refresh(&http, &token("a", Some("ghr_old"), None, &format!("https://127.0.0.1:{closed}/token")), UNIX)
@@ -347,7 +315,6 @@ mod tests {
         }
     }
 
-    /// Hands out `new-<n>` tokens, counting calls.
     fn counting(calls: &AtomicUsize) -> impl Fn(&OAuthToken) -> Refreshed + '_ {
         move |old| {
             let n = calls.fetch_add(1, Ordering::SeqCst);
@@ -419,7 +386,6 @@ mod tests {
         let b = rig.broken().unwrap();
         assert_eq!((b.at.as_str(), b.reason.as_str()), ("2023-11-14T22:13:20Z", "its refresh was refused: invalid_grant"));
         assert_eq!(rig.stored().access_token.expose(), "old", "the store is left alone");
-        // The first reason stays.
         rig.renewer.mark_broken("gh", "later".into(), UNIX + 1);
         assert_eq!(rig.broken(), Some(b));
 
@@ -448,10 +414,8 @@ mod tests {
         let old = Secret::new("old".into());
         let f = rig.renewer.after_401("gh", &old, UNIX, &call).unwrap().unwrap();
         assert_eq!((f.token.expose(), f.refreshed), ("new-0", true));
-        // Another thread's 401 on the token just replaced: replay with the new one.
         let f = rig.renewer.after_401("gh", &old, UNIX + 1, &call).unwrap().unwrap();
         assert_eq!((f.token.expose(), f.refreshed), ("new-0", false));
-        // A 401 on the new token so soon: nothing newer to try.
         let new = Secret::new("new-0".into());
         assert!(rig.renewer.after_401("gh", &new, UNIX + RECENT - 1, &call).unwrap().is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);

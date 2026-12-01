@@ -1,11 +1,11 @@
 //! The published link graph (docs/architecture/daemon/fleet.md, *Link
-//! graph*; fleet plan step 10b.2, decision 59): this host's own report built
-//! from its links ([`Tracker`], pure), signed and sent to the control plane
-//! (`fleet.report`); every member's exchanges of the reports it holds
-//! (`fleet.graph`): on a link coming up, and a flood of each change to
-//! its linked peers ([`Flood`]), all on one `serve-fleet-graph` thread
-//! ([`Publisher`]). [`Published`] is the graph a daemon holds, in memory
-//! only: a restarted daemon rebuilds it from the reports its peers hold.
+//! graph*): this host's own report built from its links ([`Tracker`], pure),
+//! signed and sent to the control plane (`fleet.report`); every member's
+//! exchanges of the reports it holds (`fleet.graph`) on a link coming up,
+//! and a flood of each change to its linked peers ([`Flood`]), all on one
+//! `serve-fleet-graph` thread ([`Publisher`]). [`Published`] is the graph a
+//! daemon holds, in memory only: a restarted daemon rebuilds it from the
+//! reports its peers hold.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -26,12 +26,8 @@ use crate::serve::machines::MachineKind;
 use crate::serve::machines::service::Handle;
 use crate::serve::snapshots::{LinkState, Machine};
 
-/// How long after a link change this host's report waits for more changes
-/// to join it (a link coming up often moves several states at once).
 pub const DEBOUNCE: Duration = Duration::from_millis(1500);
 
-/// How long the thread sleeps with nothing due: a stop is noticed by then
-/// at the latest (it's also woken).
 const IDLE_WAIT: Duration = Duration::from_secs(1);
 
 /// A report as it travels: `{statement, report}` (`fleet.report`'s params,
@@ -58,7 +54,6 @@ pub struct Took {
     pub changed: bool,
 }
 
-/// One link as this host's report says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Tracked {
     dials: bool,
@@ -66,30 +61,17 @@ struct Tracked {
     since_ms: u64,
 }
 
-/// This host's links as its report says them, and when the next report is
-/// due (pure: the caller passes the time).
 #[derive(Debug, Default)]
 pub struct Tracker {
     links: BTreeMap<String, Tracked>,
     due: Option<Instant>,
 }
 
-/// Each machine's link: its name, whether this host dials it (an ssh
-/// machine: this host has a shell there; an inbound one dialed this host)
-/// and its state.
 pub fn links_of(machines: &[Machine]) -> Vec<(String, bool, LinkState)> {
     machines.iter().map(|m| (m.name.clone(), m.kind == MachineKind::Ssh, m.state)).collect()
 }
 
 impl Tracker {
-    /// `links` ([`links_of`]) as they are at `at` (`now_ms` on the clock).
-    /// A peer new or gone, a link that came up or went down, or one whose
-    /// `dials` changed makes a report due [`DEBOUNCE`] after the first such
-    /// change (later ones join it); `since_ms` is when the link last came
-    /// up or went down. A down link moving between `idle`, `connecting`
-    /// and `unreachable` keeps the state first recorded: an edge is only up
-    /// or not, and a retrying link doesn't flap. The peers whose links came
-    /// up (or are new and up).
     pub fn observe(&mut self, links: &[(String, bool, LinkState)], at: Instant, now_ms: u64) -> Vec<String> {
         let before = self.links.len();
         self.links.retain(|name, _| links.iter().any(|(n, ..)| n == name));
@@ -122,17 +104,14 @@ impl Tracker {
         up
     }
 
-    /// A report due at `at`, whatever was pending (the control-plane link came up).
     pub fn now(&mut self, at: Instant) {
         self.due = Some(at);
     }
 
-    /// When the next report is due, if one is.
     pub fn due(&self) -> Option<Instant> {
         self.due
     }
 
-    /// Whether a report is due by `at`; taking it clears it.
     pub fn take_due(&mut self, at: Instant) -> bool {
         let due = self.due.is_some_and(|d| d <= at);
         if due {
@@ -141,9 +120,6 @@ impl Tracker {
         due
     }
 
-    /// `member`'s report of the links whose peer `known` (a member of the
-    /// log or a held introduction: no registry entry outside the fleet),
-    /// and of `agent`, the members it grants its agent to.
     pub fn report(&self, member: &str, trust: crate::worker_policy::Trust, always_on: bool, agent: Vec<String>, known: impl Fn(&str) -> bool) -> Report {
         let links = self
             .links
@@ -155,12 +131,6 @@ impl Tracker {
     }
 }
 
-/// `reports` taken into `graph` against `stored` one by one, the graph
-/// pruned first (a log changed since drops what no longer resolves). A
-/// report of `me`'s (its own, back from a peer after this daemon restarted)
-/// moves `last` past it, so the next one signed is newer. Whether any
-/// changed the graph, and each refusal (older ones included: not fatal,
-/// each verifies alone).
 pub fn take_into(graph: &mut Graph, last: &mut u64, stored: &Stored, me: &str, reports: &[Signed]) -> (bool, Vec<String>) {
     let mut changed = graph.prune(stored);
     let mut refused = Vec::new();
@@ -178,50 +148,33 @@ pub fn take_into(graph: &mut Graph, last: &mut u64, stored: &Stored, me: &str, r
     (changed, refused)
 }
 
-/// The graph a daemon holds, and the `serve-fleet-graph` thread's work.
 #[derive(Default)]
 pub struct Published {
     state: Mutex<State>,
     cv: Condvar,
-    /// Called on each [`poke`](Self::poke) and each change of the graph
-    /// (the daemon's route sockets follow both: `fleet::routes`).
     on_change: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
 struct State {
     graph: Graph,
-    /// The version of this host's last report (signed here, or taken back
-    /// from a peer): the next one is past it.
     last: u64,
     tracker: Tracker,
-    /// The links changed since the thread last looked.
     dirty: bool,
-    /// Peers to exchange reports with (`fleet.graph`): each link that came up.
     exchange: BTreeSet<String>,
-    /// The graph changed: send it on to every linked peer ([`Flood`]).
     push: Flood,
     stop: bool,
 }
 
-/// The graph's changes not yet sent on, and who the flood skips (pure): a
-/// host whose graph took something newer sends every report it holds to
-/// each peer whose link is up (`fleet.graph`), as a `fleet.sync` floods a
-/// log. Only strictly newer reports change a graph, so the flood ends once
-/// every host connected holds the newest ones. Skipped: the one peer every
-/// change since the last flood came from (it holds them).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Flood {
     #[default]
     None,
-    /// Every change came from this peer.
     From(String),
-    /// Changes from several peers, or this host's own report: to every one.
     All,
 }
 
 impl Flood {
-    /// A change taken from `from` (`None`: this host's own).
     pub fn add(&mut self, from: Option<&str>) {
         *self = match (std::mem::take(self), from) {
             (Flood::None, Some(f)) => Flood::From(f.to_string()),
@@ -252,24 +205,17 @@ impl Published {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A machine's state or rows changed (`service::Hooks::changed`): the
-    /// thread looks at the links. Doesn't block.
     pub fn poke(&self) {
         self.lock().dirty = true;
         self.cv.notify_all();
         self.changed();
     }
 
-    /// This host's report due at once, whatever its links did (its trust
-    /// changed: `member.set`; an agent grant: `machines.set {agent}`), and
-    /// the thread woken. Doesn't block.
     pub fn republish(&self) {
         self.lock().tracker.now(Instant::now());
         self.cv.notify_all();
     }
 
-    /// `f` called on each poke and graph change from now on (once: a
-    /// second one is ignored). Must not block.
     pub fn on_change(&self, f: Box<dyn Fn() + Send + Sync>) {
         let _ = self.on_change.set(f);
     }
@@ -280,13 +226,10 @@ impl Published {
         }
     }
 
-    /// The graph held now.
     pub fn graph(&self) -> Graph {
         self.lock().graph.clone()
     }
 
-    /// [`take_into`] this daemon's graph; a change is sent on to its other
-    /// linked peers ([`Flood`]). Refusals logged with `from`.
     pub fn take(&self, stored: &Stored, me: &str, reports: &[Signed], from: &str, log: fn(&str)) -> bool {
         let mut st = self.lock();
         let State { graph, last, .. } = &mut *st;
@@ -305,8 +248,6 @@ impl Published {
         changed
     }
 
-    /// Every report held, by member name; pruned against `stored` first
-    /// when there's one.
     pub fn reports(&self, stored: Option<&Stored>) -> Reports {
         let mut st = self.lock();
         if let Some(stored) = stored {
@@ -321,10 +262,6 @@ fn to_value(x: impl Serialize) -> Result<Value, ApiError> {
     serde_json::to_value(x).map_err(|e| ApiError::internal(e.into()))
 }
 
-/// `fleet.report {statement, report}` on the control plane, from link peer `from`
-/// (admitted, `lent::admit_fleet`): its own report only, taken into the
-/// control plane's graph (`invalid` saying why when refused, an older one included);
-/// a change is sent on to the control plane's other linked peers ([`Flood`]).
 pub fn report_call(params: Value, from: &str, published: &Published, stored: &Stored, me: &str, log: fn(&str)) -> Result<Value, ApiError> {
     let s: Signed = parse(params)?;
     if s.report.member != from {
@@ -350,33 +287,21 @@ pub fn report_call(params: Value, from: &str, published: &Published, stored: &St
     to_value(Took { changed })
 }
 
-/// `fleet.graph {reports?}` from link peer `from` (admitted): the reports
-/// it carries taken (each verifies itself; a refusal is logged), answered
-/// with every report this host holds after. A change is sent on to this
-/// host's other linked peers ([`Flood`]), on any member.
 pub fn graph_call(params: Value, from: &str, published: &Published, stored: &Stored, me: &str, log: fn(&str)) -> Result<Value, ApiError> {
     let theirs: Reports = parse(params)?;
     published.take(stored, me, &theirs.reports, from, log);
     to_value(published.reports(Some(stored)))
 }
 
-/// What the thread reads and calls through.
 pub struct Io {
-    /// `member.toml`: its `trust` and agent grants, and beside it
-    /// `membership.json` and `member.key`.
     pub member: PathBuf,
     pub hostname: String,
     pub links: Handle,
-    /// This host's control plane, as the daemon keeps it (`Shared::control_plane`).
     pub control_plane: Arc<dyn Fn() -> ControlPlane + Send + Sync>,
-    /// Whether this daemon stays up: a keep-alive daemon or the control plane, which
-    /// never idles out.
     pub always_on: Arc<dyn Fn() -> bool + Send + Sync>,
     pub log: fn(&str),
 }
 
-/// The `serve-fleet-graph` thread, owned by the daemon's `run`; dropping it
-/// stops and joins it (before the machine links go).
 pub struct Publisher {
     published: Arc<Published>,
     thread: Option<JoinHandle<()>>,
@@ -407,8 +332,6 @@ impl Drop for Publisher {
     }
 }
 
-/// This host in its fleet, read per round: its name, key and stored log
-/// (none: in no fleet's log, nothing to report).
 struct Own {
     me: String,
     key: crate::serve::fleet::identity::SigningKey,
@@ -460,8 +383,6 @@ fn run(p: &Published, io: &Io) {
             for peer in &exchange {
                 exchange_with(p, io, &own, peer);
             }
-            // The changes before this round, flooded; one taken during it
-            // (an own report, an exchange's answer) is the next round's.
             for e in io.links.entries() {
                 if push.sends_to(&e.name) && up(io, &e.name) {
                     exchange_with(p, io, &own, &e.name);
@@ -472,9 +393,6 @@ fn run(p: &Published, io: &Io) {
     }
 }
 
-/// This host's report signed, taken into its own graph, and sent to its
-/// control plane while that link is up; when it changed the graph, flooded to every
-/// linked peer too ([`Flood`]).
 fn publish_own(p: &Published, io: &Io, own: &Own, control_plane: &ControlPlane) {
     let Some(genesis) = own.stored.log.membership().map(|m| m.genesis) else { return };
     let file = member::load(&io.member).ok().flatten().unwrap_or_default();
@@ -509,7 +427,6 @@ fn publish_own(p: &Published, io: &Io, own: &Own, control_plane: &ControlPlane) 
     }
 }
 
-/// Every report held sent to `peer` (`fleet.graph`), and its answer taken.
 fn exchange_with(p: &Published, io: &Io, own: &Own, peer: &str) {
     let params = match serde_json::to_value(p.reports(Some(&own.stored))) {
         Ok(v) => v,
@@ -554,7 +471,6 @@ mod tests {
         assert_eq!(t.due(), None, "no links, no change");
         assert!(t.observe(&[link("box", true, LinkState::Connecting)], t0, 1).is_empty());
         assert_eq!(t.due(), Some(t0 + DEBOUNCE));
-        // Another change joins the pending report.
         let up = t.observe(&[link("box", true, LinkState::Connected)], t0 + Duration::from_millis(500), 2);
         assert_eq!(up, ["box"]);
         assert_eq!(t.due(), Some(t0 + DEBOUNCE));
@@ -563,7 +479,6 @@ mod tests {
         assert!(!t.take_due(t0 + DEBOUNCE), "taken");
         assert!(t.observe(&[link("box", true, LinkState::Connected)], t0 + DEBOUNCE, 3).is_empty());
         assert_eq!(t.due(), None);
-        // Sent now (the control-plane link came up), whatever was pending.
         t.observe(&[link("box", true, LinkState::Unreachable)], t0 + DEBOUNCE, 4);
         t.now(t0);
         assert!(t.take_due(t0));
@@ -575,7 +490,6 @@ mod tests {
         let mut t = Tracker::default();
         t.observe(&[link("box", true, LinkState::Connecting), link("pi", false, LinkState::Connected), link("x", true, LinkState::Connected)], t0, 10);
         assert!(t.take_due(t0 + DEBOUNCE));
-        // A down link retrying doesn't flap: its first down state stays.
         assert!(t.observe(&[link("box", true, LinkState::Unreachable), link("pi", false, LinkState::Connected), link("x", true, LinkState::Connected)], t0, 20).is_empty());
         assert_eq!(t.due(), None);
         let r = t.report("lap", Trust::Worker, true, vec![], |p| p != "x");
@@ -584,7 +498,6 @@ mod tests {
             LinkReport { peer: "pi".into(), dials: false, state: LinkState::Connected, since_ms: 10 },
         ];
         assert_eq!(r, Report { member: "lap".into(), trust: Trust::Worker, always_on: true, links: want, agent: vec![] }, "x isn't in the fleet");
-        // Up, then a peer gone: since moves, the gone one goes.
         assert_eq!(t.observe(&[link("box", true, LinkState::Connected)], t0, 30), ["box"]);
         let r = t.report("lap", Trust::Full, false, vec!["pi".into()], |_| true);
         assert_eq!(r.links, [LinkReport { peer: "box".into(), dials: true, state: LinkState::Connected, since_ms: 30 }]);
@@ -602,7 +515,6 @@ mod tests {
         assert!(st.tracker.take_due(at));
     }
 
-    /// `lap` (1) the authority, `box` (2) the control plane, `pi` (3).
     fn stored() -> Stored {
         let k = |n: u8| SigningKey::from_seed([n; 32]);
         test_support::fleet("lap", &k(1), "box", &[("box", k(2).public_key()), ("pi", k(3).public_key())])
@@ -650,10 +562,6 @@ mod tests {
         assert_eq!(f, Flood::All);
     }
 
-    /// A [`Pair`](crate::serve::fleet::dialer::tests::Pair): L (`lap`, the
-    /// authority) dials K (`box`, the control plane). L's report reaches K
-    /// (`fleet.report`), K's reaches L (K's push, or L's exchange on its link
-    /// coming up), each saying who dials.
     #[test]
     fn a_members_report_reaches_the_control_plane_and_the_control_planes_reaches_the_member() {
         use crate::serve::fleet::dialer::tests::{Pair, connect, wait_for};
@@ -681,7 +589,6 @@ mod tests {
         let always_on = |g: &Value, member: &str| g["reports"].as_array().unwrap().iter().find(|r| r["report"]["member"] == member).unwrap()["report"]["always_on"].clone();
         assert_eq!((always_on(&on_l, "box"), always_on(&on_k, "lap")), (json!(true), json!(false)), "the control plane never idles out");
 
-        // A trust change on L reaches K's graph with no link change.
         let trust = |g: &Value, member: &str| {
             g["reports"].as_array().and_then(|rs| rs.iter().find(|r| r["report"]["member"] == member)).map(|r| r["report"]["trust"].clone())
         };
@@ -690,7 +597,6 @@ mod tests {
         assert_eq!(set.result.unwrap()["trust"], "full");
         wait_for("lap's full trust on K", Duration::from_secs(20), || trust(&get(&pair.k_dir), "lap") == Some(json!("full")));
 
-        // So does an agent grant (decision 66): lap's report lists box.
         let agent = |g: &Value, member: &str| {
             g["reports"].as_array().and_then(|rs| rs.iter().find(|r| r["report"]["member"] == member)).map(|r| r["report"]["agent"].clone())
         };

@@ -37,34 +37,23 @@ use serde::{Deserialize, Serialize};
 use crate::daemon_config::{MEMBER_CA_CERT, MEMBER_CA_KEY};
 
 const DAY: Duration = Duration::from_secs(86_400);
-/// How far a container's clock may lag the host's: every cert starts this
-/// long before it is made.
-pub const SKEW: Duration = DAY;
+pub const CONTAINER_CLOCK_LAG: Duration = DAY;
 pub const LEAF_LIFETIME: Duration = Duration::from_secs(7 * 86_400);
-/// A cached leaf with less left than this is minted again.
 pub const LEAF_RENEW: Duration = DAY;
 pub const CA_LIFETIME: Duration = Duration::from_secs(3650 * 86_400);
-/// A CA cert with less left than this is reissued at the next load or
-/// `ensure_hosts`.
 pub const CA_RENEW: Duration = Duration::from_secs(30 * 86_400);
 
 const CA_NAME: &str = "devsandbox member CA";
 
-/// `member-ca.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CaFile {
-    /// The key the cert was issued over (hex of its raw public key): a
-    /// replaced `member-ca.key` reissues the cert.
     public_key: String,
     hosts: BTreeSet<String>,
-    /// Unix seconds.
     not_after: u64,
     cert: String,
 }
 
-/// A minted leaf: the chain to present (the leaf alone: containers have
-/// the CA as an anchor) and its key.
 pub struct Leaf {
     pub chain: Vec<CertificateDer<'static>>,
     pub key: PrivateKeyDer<'static>,
@@ -89,9 +78,6 @@ pub struct MemberCa {
 }
 
 impl MemberCa {
-    /// The CA in the data dir `data` (`<data>/devsandbox`), its key made on
-    /// first use; a cert past `CA_RENEW` or issued over another key is
-    /// reissued for the hosts it had.
     pub fn load_or_create(data: &Path) -> Result<MemberCa> {
         MemberCa::load_or_create_at(data, SystemTime::now())
     }
@@ -122,20 +108,14 @@ impl MemberCa {
         Ok(MemberCa { dir: data.to_path_buf(), key, issued, leaves: Mutex::default() })
     }
 
-    /// The hosts the current cert covers; empty: no cert.
     pub fn hosts(&self) -> BTreeSet<String> {
         self.issued.as_ref().map(|f| f.hosts.clone()).unwrap_or_default()
     }
 
-    /// What a container installs as its anchor; `None` while no host is
-    /// covered.
     pub fn cert_pem(&self) -> Option<&str> {
         self.issued.as_ref().map(|f| f.cert.as_str())
     }
 
-    /// Covers `hosts` too (in [`check_host`]'s form), reissuing the cert
-    /// when the set grows; whether the cert changed. The set on disk counts
-    /// as well, so a second daemon's hosts aren't dropped.
     pub fn ensure_hosts(&mut self, hosts: &BTreeSet<String>) -> Result<bool> {
         self.ensure_hosts_at(hosts, SystemTime::now())
     }
@@ -152,9 +132,6 @@ impl MemberCa {
         Ok(changed)
     }
 
-    /// `host`'s leaf, cached until `LEAF_RENEW` before it expires. Only a
-    /// host in the set: the constraints also admit its subdomains, the
-    /// broker never mints for them.
     pub fn leaf(&self, host: &str) -> Result<Leaf> {
         self.leaf_at(host, SystemTime::now())
     }
@@ -174,15 +151,14 @@ impl MemberCa {
         Ok(leaf)
     }
 
-    /// Unchecked against the host set.
     fn mint(&self, host: &str, now: SystemTime) -> Result<Leaf> {
         let mut params = CertificateParams::new(vec![host.to_string()]).with_context(|| format!("`{host}` as a certificate name"))?;
         params.distinguished_name = name(host);
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
-        params.serial_number = Some(serial()?);
-        validity(&mut params, now - SKEW, now + LEAF_LIFETIME)?;
+        params.serial_number = Some(positive_127_bit_serial()?);
+        validity(&mut params, now - CONTAINER_CLOCK_LAG, now + LEAF_LIFETIME)?;
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("cannot make a leaf key")?;
         let issuer = Issuer::new(ca_params(&BTreeSet::new()), &self.key);
         let cert = params.signed_by(&key, &issuer).context("cannot sign a leaf")?;
@@ -190,8 +166,6 @@ impl MemberCa {
     }
 }
 
-/// A host as the CA covers it: lowercase DNS labels, no trailing dot, not
-/// an IP address. The broker case-folds and drops the dot before asking.
 pub fn check_host(host: &str) -> Result<()> {
     let label_ok = |l: &str| {
         !l.is_empty()
@@ -207,8 +181,6 @@ pub fn check_host(host: &str) -> Result<()> {
     Ok(())
 }
 
-/// The cert `current` should become for `want` on top of its hosts: the
-/// same when it covers them, is over `key` and has `CA_RENEW` left.
 fn reconcile(key: &KeyPair, current: Option<CaFile>, want: &BTreeSet<String>, now: SystemTime) -> Result<Option<CaFile>> {
     let mut hosts = current.as_ref().map(|f| f.hosts.clone()).unwrap_or_default();
     hosts.extend(want.iter().cloned());
@@ -228,14 +200,12 @@ fn reconcile(key: &KeyPair, current: Option<CaFile>, want: &BTreeSet<String>, no
     }
     let not_after = now + CA_LIFETIME;
     let mut params = ca_params(&hosts);
-    params.serial_number = Some(serial()?);
-    validity(&mut params, now - SKEW, not_after)?;
+    params.serial_number = Some(positive_127_bit_serial()?);
+    validity(&mut params, now - CONTAINER_CLOCK_LAG, not_after)?;
     let cert = params.self_signed(key).context("cannot sign the member CA cert")?;
     Ok(Some(CaFile { public_key, hosts, not_after: unix(not_after), cert: cert.pem() }))
 }
 
-/// The CA's subject, usages and constraints; also what leaves are issued
-/// under (rcgen's `Issuer` takes the subject and usages from it).
 fn ca_params(hosts: &BTreeSet<String>) -> CertificateParams {
     let mut params = CertificateParams::default();
     params.distinguished_name = name(CA_NAME);
@@ -257,8 +227,6 @@ fn name(cn: &str) -> DistinguishedName {
     dn
 }
 
-/// rcgen's times are `time::OffsetDateTime`, reached from its epoch
-/// rather than through a direct `time` dependency.
 fn validity(params: &mut CertificateParams, from: SystemTime, to: SystemTime) -> Result<()> {
     let since = |t: SystemTime| t.duration_since(UNIX_EPOCH).context("a time before 1970");
     params.not_before = rcgen::date_time_ymd(1970, 1, 1) + since(from)?;
@@ -266,8 +234,7 @@ fn validity(params: &mut CertificateParams, from: SystemTime, to: SystemTime) ->
     Ok(())
 }
 
-/// 127 random bits, positive as DER wants.
-fn serial() -> Result<SerialNumber> {
+fn positive_127_bit_serial() -> Result<SerialNumber> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e| anyhow!("cannot read the OS random source: {e}"))?;
     bytes[0] &= 0x7f;
@@ -282,7 +249,6 @@ fn lock(data: &Path) -> Result<std::fs::File> {
     crate::serve::locked_file::lock_at(&data.join(MEMBER_CA_KEY).with_extension("lock"))
 }
 
-/// A missing file is `None`; one group or others can reach is refused.
 fn read_private(path: &Path) -> Result<Option<String>> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,

@@ -30,7 +30,6 @@ fn ref_ops_are_asked_as_the_claims_ref_entries_name_them() {
     any.presence = vec![Presence::Ref { pattern: "refs/heads/main".into(), on: vec![] }];
     assert!(ref_asked(&any, "refs/heads/main", RefOp::Create), "empty `on`: every op");
     assert!(!ref_asked(&any, "refs/heads/mainx", RefOp::Create));
-    // Release routes aren't ref ops.
     let f = http(&c, "POST", "/repos/o/r/releases", Some(&json!({ "tag_name": "v1" }))).unwrap();
     assert_eq!(f[0].ref_op, None);
 }
@@ -41,7 +40,6 @@ fn path_variable_targets() {
     for (m, path, want) in [
         ("DELETE", "/repos/o/r/git/refs/tags/v1", "refs/tags/v1"),
         ("PATCH", "/repos/o/r/git/refs/tags/v1", "refs/tags/v1"),
-        // gh's encoded form, as matching decodes it.
         ("DELETE", "/repos/o/r/git/refs/tags%2Fv2", "refs/tags/v2"),
         ("DELETE", "/repos/o/r/git/refs/heads/main", "refs/heads/main"),
         ("DELETE", "/repos/o/r/git/refs/heads/a/x", "refs/heads/a/x"),
@@ -49,7 +47,6 @@ fn path_variable_targets() {
         assert!(!reads_body(&c, m, path), "{m} {path}");
         assert_eq!(targets(m, path, None).unwrap(), named(want), "{m} {path}");
     }
-    // Not presence: a branch update, a read, another route.
     for (m, path) in [
         ("PATCH", "/repos/o/r/git/refs/heads/main"),
         ("GET", "/repos/o/r/git/refs/tags/v1"),
@@ -103,7 +100,6 @@ fn a_release_is_presence_when_it_publishes() {
     for body in [json!({}), json!({ "draft": true }), json!({ "name": "n", "tag_name": "v9" }), json!({ "draft": null })] {
         assert_eq!(edit(body.clone()).unwrap(), [], "{body}: an edit that doesn't publish");
     }
-    // Other release routes aren't presence.
     assert!(!reads_body(&c, "DELETE", "/repos/o/r/releases/5"));
     assert!(!reads_body(&c, "POST", "/repos/o/r/releases/generate-notes"));
 }

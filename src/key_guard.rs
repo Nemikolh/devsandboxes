@@ -17,7 +17,19 @@
 //! like the worker policy's authority, and over a config's `mounts` before
 //! their missing sources are created on the host ([`check_mount`]).
 //! Cross-platform: the key's path is `daemon_config::member_key`'s, not
-//! `serve`'s.
+//! `serve`'s. The guard reads no fleet root and no `member.toml`, so a plain
+//! local config's dir and `trust = "full"` change nothing. Guarded files
+//! count even before they exist (reserved names, the store before the daemon
+//! first writes it), each as written and as resolved, so a symlinked data dir
+//! is caught either way. With no data or cache dir in the env there is
+//! nothing to guard.
+//!
+//! A `run` argv is read up to the image: devsandbox writes every flag of it,
+//! so `worker_policy::args` knows which take a value, and a malformed tail is
+//! left to the runtime. A `build` argv's `build.options` are free-form, so a
+//! flag's arity isn't known: each path flag is found by itself, not by
+//! walking the argv, and the context is the last argument
+//! (`services::build_args` puts it there).
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -26,18 +38,11 @@ use anyhow::Result;
 
 use crate::worker_policy::{self, Arg};
 
-/// A host path the runtime would hand a container or a build that covers a
-/// member key file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exposure {
-    /// What the path is (`bind mount of`, `build context`, …).
     pub what: &'static str,
-    /// The path as the argv names it.
     pub source: String,
-    /// The guarded file or dir it covers; for a path inside a guarded dir,
-    /// that path.
     pub key: PathBuf,
-    /// What that file is, for the message.
     pub guards: &'static str,
 }
 
@@ -61,21 +66,14 @@ const MEMBER_KEY: &str = "this member's private key (fleet identity)";
 const CREDENTIALS: &str = "this host's credentials (credential broker)";
 const PACKAGES: &str = "the package cache's store";
 
-/// The files to keep out, each as written and as resolved (a symlinked
-/// data dir is caught either way) with what it is, and `$HOME` for a `~`
-/// source.
 #[derive(Debug, Clone, Default)]
 pub struct Guard {
     keys: Vec<(PathBuf, PathBuf, &'static str)>,
-    /// Dirs refused whole: covering them or inside them.
     trees: Vec<(PathBuf, PathBuf, &'static str)>,
     home: Option<PathBuf>,
 }
 
 impl Guard {
-    /// The guard over the process env (`$XDG_DATA_HOME` / `$XDG_CACHE_HOME`
-    /// / `$HOME`). With none set there's no data or cache dir, so nothing
-    /// there to guard.
     pub fn from_env() -> Guard {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let guard = match crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), home.clone().map(Into::into)) {
@@ -88,7 +86,6 @@ impl Guard {
         }
     }
 
-    /// The guard over the data dir `data` (`<data>/devsandbox`).
     pub fn for_data(data: &Path, home: Option<PathBuf>) -> Guard {
         let data = lexical(data);
         let key = crate::daemon_config::member_key(&data);
@@ -104,7 +101,6 @@ impl Guard {
         Guard { keys, trees: Vec::new(), home }
     }
 
-    /// Also guards the package store at `store`.
     pub fn with_package_store(mut self, store: &Path) -> Guard {
         let store = lexical(store);
         let resolved = worker_policy::resolve(&store).unwrap_or_else(|| store.clone());
@@ -112,9 +108,6 @@ impl Guard {
         self
     }
 
-    /// A host path `source` the runtime gets as `what`: refused when it is a
-    /// key file or a dir above one, as written (made absolute, `..` dropped
-    /// lexically, as the runtime cleans it) or resolved (symlinks).
     pub fn check_path(&self, source: &str, what: &'static str) -> Result<(), Exposure> {
         for form in &source_forms(source, self.home.as_deref()) {
             for (key, resolved, guards) in &self.keys {
@@ -134,8 +127,6 @@ impl Guard {
         Ok(())
     }
 
-    /// A `--mount` value: a bind's source passes [`Self::check_path`]
-    /// (volumes and tmpfs aren't host paths).
     pub fn check_mount(&self, value: &str) -> Result<(), Exposure> {
         let fields = worker_policy::mount_fields(value);
         match (fields.kind, fields.source) {
@@ -144,7 +135,6 @@ impl Guard {
         }
     }
 
-    /// The runtime argv `argv` (`run …` or `build …`).
     pub fn check_argv(&self, argv: &[String]) -> Result<(), Exposure> {
         match argv.first().map(String::as_str) {
             Some("build") => self.check_build(argv),
@@ -152,9 +142,6 @@ impl Guard {
         }
     }
 
-    /// A `run` argv's binds (`-v`, `--volume`, `--mount`), up to the image.
-    /// devsandbox writes every flag of it, so `worker_policy::args` knows
-    /// which take a value; a malformed tail is left to the runtime.
     fn check_run(&self, argv: &[String]) -> Result<(), Exposure> {
         for arg in worker_policy::args(argv, worker_policy::RUN_SWITCHES, "runtime") {
             match arg {
@@ -171,10 +158,6 @@ impl Guard {
         Ok(())
     }
 
-    /// A `build` argv's paths: the context (last: `services::build_args`
-    /// puts it there), `-f`, `--build-context`, `--secret`'s `src`, `--ssh`'s
-    /// files. `build.options` are free-form, so a flag's arity isn't known:
-    /// each path flag is found by itself, not by walking the argv.
     fn check_build(&self, argv: &[String]) -> Result<(), Exposure> {
         let rest = argv.get(1..).unwrap_or_default();
         for (i, arg) in rest.iter().enumerate() {
@@ -219,22 +202,16 @@ impl Guard {
     }
 }
 
-/// [`Guard::check_argv`] over the process env, before `argv` runs.
 pub fn check_argv(argv: &[String]) -> Result<()> {
     Guard::from_env().check_argv(argv)?;
     Ok(())
 }
 
-/// [`Guard::check_mount`] over the process env.
 pub fn check_mount(value: &str) -> Result<()> {
     Guard::from_env().check_mount(value)?;
     Ok(())
 }
 
-/// The forms a host path `source` is checked in: as written (a leading `~`
-/// expanded with `home`, made absolute, `..` dropped lexically, as the
-/// runtime cleans it) and resolved (symlinks). Shared with `run`'s bind
-/// checks (`commands::run::binds`).
 pub(crate) fn source_forms(source: &str, home: Option<&Path>) -> Vec<PathBuf> {
     let expanded = match (source.strip_prefix('~'), home) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
@@ -245,8 +222,6 @@ pub(crate) fn source_forms(source: &str, home: Option<&Path>) -> Vec<PathBuf> {
     std::iter::once(written).chain(resolved.into_iter().flatten()).collect()
 }
 
-/// `path` made absolute with `.` and `..` dropped lexically (as a runtime
-/// cleans a bind source), no filesystem access.
 pub(crate) fn lexical(path: &Path) -> PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut out = PathBuf::new();
@@ -266,8 +241,6 @@ pub(crate) fn lexical(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// A temp base with `home/.local/share/devsandbox` (the data dir) and a
-    /// sibling `home/work`. Returns (base, home, data).
     fn fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
         let base = std::env::temp_dir().join(format!("dsv-keyguard-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -293,7 +266,7 @@ mod tests {
 
     #[test]
     fn binds_covering_the_key_are_refused() {
-        let (base, home, data) = fixture("binds");
+        let (_, home, data) = fixture("binds");
         let g = Guard::for_data(&data, Some(home.clone()));
         let s = |p: &Path| p.display().to_string();
         let key = data.join("member.key");
@@ -324,7 +297,13 @@ mod tests {
                 assert!(err.to_string().contains("private key (fleet identity)"), "{err}");
             }
         }
-        // A symlink to the data dir (or above it) is caught where it points.
+    }
+
+    #[test]
+    fn symlinks_to_the_data_dir_or_above_it_are_caught_where_they_point() {
+        let (base, home, data) = fixture("symlinks");
+        let g = Guard::for_data(&data, Some(home.clone()));
+        let s = |p: &Path| p.display().to_string();
         let link = base.join("link");
         std::os::unix::fs::symlink(&data, &link).unwrap();
         let up = base.join("up");
@@ -333,7 +312,12 @@ mod tests {
             let err = g.check_argv(&run(&["-v", &format!("{source}:/d")])).unwrap_err();
             assert!(err.key.ends_with("member.key"), "{source}: {err}");
         }
-        // The data dir itself a symlink: the bind of its target is caught too.
+    }
+
+    #[test]
+    fn a_symlinked_data_dir_catches_the_bind_of_its_target_too() {
+        let (base, _, _) = fixture("linked-data");
+        let s = |p: &Path| p.display().to_string();
         let real = base.join("real-data");
         std::fs::create_dir_all(&real).unwrap();
         let linked = base.join("linked/devsandbox");
@@ -342,7 +326,13 @@ mod tests {
         let g2 = Guard::for_data(&linked, None);
         assert!(g2.check_argv(&run(&["-v", &format!("{}:/d", s(&real))])).is_err());
         assert!(g2.check_argv(&run(&["-v", &format!("{}:/d", s(&base.join("linked")))])).is_err());
-        // Narrower or unrelated paths, volumes, tmpfs, the command's args.
+    }
+
+    #[test]
+    fn narrower_or_unrelated_paths_volumes_tmpfs_and_command_args_pass() {
+        let (_, home, data) = fixture("narrower");
+        let g = Guard::for_data(&data, Some(home.clone()));
+        let s = |p: &Path| p.display().to_string();
         for extra in [
             vec!["-v".to_string(), format!("{}:/w", s(&home.join("work/repo")))],
             vec!["-v".to_string(), format!("{}:/w", s(&home.join("work")))],
@@ -386,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn credential_files_are_refused_like_the_key() {
+    fn credential_files_are_refused_like_the_key_even_before_they_exist() {
         let (_, home, data) = fixture("creds");
         let g = Guard::for_data(&data, Some(home.clone()));
         let names = [
@@ -399,7 +389,6 @@ mod tests {
             "member-ca.toml",
         ];
         for name in names {
-            // Missing files too: reserved names are guarded before they exist.
             let path = data.join(name).display().to_string();
             let err = g.check_argv(&run(&["-v", &format!("{path}:/c:ro")])).unwrap_err();
             assert_eq!(err.key, data.join(name));
@@ -407,7 +396,6 @@ mod tests {
             let err = g.check_argv(&argv(&["build", "-t", "t", "--secret", &format!("id=c,src={path}"), "/x"])).unwrap_err();
             assert_eq!(err.what, "build secret");
         }
-        // A dir above them names the member key first.
         let err = g.check_argv(&run(&["-v", &format!("{}:/d", data.display())])).unwrap_err();
         assert!(err.key.ends_with("member.key"), "{err}");
         for ok in ["credentials.toml.bak", "access.log", "credentials"] {
@@ -417,12 +405,11 @@ mod tests {
     }
 
     #[test]
-    fn the_package_store_is_refused_covered_or_inside() {
-        let (base, home, data) = fixture("packages");
+    fn the_package_store_is_refused_covered_or_inside_even_before_it_exists() {
+        let (_, home, data) = fixture("packages");
         let store = home.join(".cache/devsandbox/packages");
         let g = Guard::for_data(&data, Some(home.clone())).with_package_store(&store);
         let s = |p: &Path| p.display().to_string();
-        // Missing too: guarded before the daemon first writes it.
         for source in [
             s(&store),
             s(&store.join("blobs")),
@@ -432,16 +419,32 @@ mod tests {
         ] {
             let err = g.check_argv(&run(&["-v", &format!("{source}:/p")])).unwrap_err();
             assert!(err.to_string().contains("the package cache's store"), "{source}: {err}");
+            if source.starts_with(&s(&store)) {
+                assert_eq!(err.key, PathBuf::from(&source), "a path inside the store is named itself");
+            }
             let err = g.check_argv(&argv(&["build", "-t", "t", &source])).unwrap_err();
             assert_eq!(err.what, "build context", "{source}");
         }
-        // A symlink into it is caught where it points.
+    }
+
+    #[test]
+    fn a_symlink_into_the_package_store_is_caught_where_it_points() {
+        let (base, home, data) = fixture("packages-link");
+        let store = home.join(".cache/devsandbox/packages");
+        let s = |p: &Path| p.display().to_string();
         std::fs::create_dir_all(store.join("blobs")).unwrap();
         let g = Guard::for_data(&data, Some(home.clone())).with_package_store(&store);
         let link = base.join("blobs-link");
         std::os::unix::fs::symlink(store.join("blobs"), &link).unwrap();
         assert!(g.check_argv(&run(&["-v", &format!("{}:/p", s(&link))])).is_err());
-        // Siblings stay usable: the features cache, other tools' caches.
+    }
+
+    #[test]
+    fn package_store_siblings_stay_usable() {
+        let (_, home, data) = fixture("packages-siblings");
+        let store = home.join(".cache/devsandbox/packages");
+        let g = Guard::for_data(&data, Some(home.clone())).with_package_store(&store);
+        let s = |p: &Path| p.display().to_string();
         for ok in [
             home.join(".cache/devsandbox/features/ctx"),
             home.join(".cache/devsandbox/packages-old"),
@@ -451,8 +454,6 @@ mod tests {
         }
     }
 
-    /// The guard reads no fleet root and no `member.toml`: a plain local
-    /// config's dir and `trust = "full"` change nothing.
     #[test]
     fn it_holds_without_a_fleet_root_and_under_full() {
         let (_, home, data) = fixture("full");
@@ -462,7 +463,10 @@ mod tests {
         let g = Guard::for_data(&data, Some(home.clone()));
         assert!(g.check_argv(&run(&["-v", &format!("{}:/h", home.display())])).is_err());
         assert!(g.check_mount(&format!("type=bind,source={},target=/h", data.display())).is_err());
-        // No data dir (neither env var): nothing to guard.
+    }
+
+    #[test]
+    fn without_a_data_dir_nothing_is_guarded() {
         assert_eq!(Guard::default().check_argv(&run(&["-v", "/:/r"])), Ok(()));
     }
 }

@@ -41,54 +41,44 @@ impl ApiError {
         Self::new("denied", message)
     }
 
-    /// A form that was already submitted or withdrawn.
     pub fn closed_form(message: impl Into<String>) -> Self {
         Self::new("closed-form", message)
     }
 
-    /// A forward's host port couldn't be bound (in use, privileged, an
-    /// address not on this host).
-    #[cfg_attr(not(unix), allow(dead_code))] // only the daemon (unix) uses it
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the daemon (unix) uses it"))]
     pub fn bind_failed(message: impl Into<String>) -> Self {
         Self::new("bind-failed", message)
     }
 
-    /// Something outside the daemon failed: a machine's ssh, or its hello.
-    #[cfg_attr(not(unix), allow(dead_code))] // only the daemon (unix) uses it
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the daemon (unix) uses it"))]
     pub fn failed(message: impl Into<String>) -> Self {
         Self::new("failed", message)
     }
 
-    /// What the request was based on changed meanwhile (a config file
-    /// edited since its findings were read).
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new("conflict", message)
     }
 
-    /// Valid, but not something this target can do (a YAML config isn't
-    /// rewritten); the message says what to do instead.
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self::new("unsupported", message)
     }
 
-    /// An instance declares no endpoint of that name.
-    #[cfg_attr(not(unix), allow(dead_code))] // only the daemon (unix) uses it
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the daemon (unix) uses it"))]
     pub fn no_endpoint(message: impl Into<String>) -> Self {
         Self::new("no-endpoint", message)
     }
 
-    /// The instance isn't running: no live bridge to its helper.
-    #[cfg_attr(not(unix), allow(dead_code))] // only the daemon (unix) uses it
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the daemon (unix) uses it"))]
     pub fn not_running(message: impl Into<String>) -> Self {
         Self::new("not-running", message)
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))] // only the daemon (unix) uses it
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the daemon (unix) uses it"))]
     pub fn internal(e: anyhow::Error) -> Self {
         Self::new("internal", format!("{e:#}"))
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))] // only the daemon (unix) uses it
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the daemon (unix) uses it"))]
     pub fn unknown_method(method: &str) -> Self {
         Self::new("unknown-method", format!("unknown method `{method}`"))
     }
@@ -257,7 +247,6 @@ pub struct OptionView {
 }
 
 impl BlockView {
-    /// `record`: the message's form record (a form block always has one).
     pub(crate) fn of(b: &Block, record: Option<&FormRecord>) -> Self {
         match b {
             Block::Markdown { text } => BlockView::Markdown { text: text.clone() },
@@ -335,8 +324,6 @@ pub struct FieldView {
 }
 
 impl FeedItemView {
-    /// `item` of `thread_feed` (a submission's answers are typed by its
-    /// message's form).
     pub fn of(item: &FeedItem, thread_feed: &[FeedItem]) -> Self {
         let (seq, at) = (item.seq, item.at);
         match &item.kind {
@@ -353,9 +340,6 @@ impl FeedItemView {
                 at,
                 message: message.clone(),
                 form: form_id.clone(),
-                // Every question, as the owner's event had them, while the
-                // message still holds the form (it always does: submitted
-                // forms are frozen).
                 answers: match feed::form_of(thread_feed, message) {
                     Some((f, _)) if &f.id == form_id => form::answers_json(f, answers),
                     _ => form::partial_json(answers),
@@ -467,11 +451,8 @@ impl ThreadDetail {
     }
 }
 
-/// The threads in `view`, last change first, like the dashboard's list:
-/// `inbox.threads.list` and `devsandbox inbox ls`.
 pub fn summaries(inbox: &Inbox, view: super::View) -> Vec<ThreadSummary> {
     let mut rows: Vec<&Thread> = inbox.threads.iter().filter(|t| view.shows(t)).collect();
-    // Stable: ties keep the store's order (newest arrival first).
     rows.sort_by_key(|t| std::cmp::Reverse(t.changed_at()));
     rows.into_iter().map(ThreadSummary::of).collect()
 }
@@ -489,21 +470,16 @@ pub struct Addr {
 }
 
 impl Addr {
-    /// Thread `id` by its store id.
     pub fn id(id: u64) -> Self {
         Self { thread: Some(id), ..Self::default() }
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))] // only the daemon (unix) uses it
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the daemon (unix) uses it"))]
     pub fn is_empty(&self) -> bool {
         self.thread.is_none() && self.owner.is_none() && self.key.is_none()
     }
 }
 
-/// The thread `addr` names. `owner` matches the instance id first, then the
-/// instance name (`owner_name`); a name can have named several instances
-/// over time (removed ones keep theirs on archived threads), so a live
-/// thread wins, then the most recently changed.
 pub fn resolve<'a>(inbox: &'a Inbox, addr: &Addr) -> Result<&'a Thread, ApiError> {
     let id = match (addr.thread, &addr.owner, &addr.key) {
         (Some(id), None, None) => Some(id),
@@ -525,9 +501,6 @@ pub fn resolve<'a>(inbox: &'a Inbox, addr: &Addr) -> Result<&'a Thread, ApiError
     })
 }
 
-/// The target of a user op (act, reply, done, reopen): a live dispatcher
-/// thread. A notify record has no owner to answer it; an archived thread's
-/// owner is gone, so it's read-only.
 pub fn user_target<'a>(inbox: &'a Inbox, addr: &Addr) -> Result<&'a Thread, ApiError> {
     let t = resolve(inbox, addr)?;
     if t.kind != Kind::Thread {
@@ -539,19 +512,14 @@ pub fn user_target<'a>(inbox: &'a Inbox, addr: &Addr) -> Result<&'a Thread, ApiE
     Ok(t)
 }
 
-/// `inbox.thread.done`.
 pub fn decide_done(inbox: &Inbox, addr: &Addr) -> Result<Vec<Op>, ApiError> {
     Ok(vec![Op::MarkDone(user_target(inbox, addr)?.id)])
 }
 
-/// `inbox.thread.reopen`.
 pub fn decide_reopen(inbox: &Inbox, addr: &Addr) -> Result<Vec<Op>, ApiError> {
     Ok(vec![Op::Reopen(user_target(inbox, addr)?.id)])
 }
 
-/// `inbox.thread.act`: a dispatcher action's event half. Host verbs run in
-/// the client that shows the button (the dashboard); a host-only action is
-/// refused rather than pretend it ran.
 pub fn decide_act(inbox: &Inbox, addr: &Addr, action: &str) -> Result<Vec<Op>, ApiError> {
     let t = user_target(inbox, addr)?;
     let Some(a) = t.actions.iter().find(|a| a.id == action) else {
@@ -567,7 +535,6 @@ pub fn decide_act(inbox: &Inbox, addr: &Addr, action: &str) -> Result<Vec<Op>, A
     Ok(vec![Op::Act { thread: t.id, action: a.id.clone() }])
 }
 
-/// `inbox.thread.reply`: free text to a thread that takes replies.
 pub fn decide_reply(inbox: &Inbox, addr: &Addr, text: &str) -> Result<Vec<Op>, ApiError> {
     if text.trim().is_empty() {
         return Err(ApiError::invalid("empty reply"));
@@ -579,9 +546,6 @@ pub fn decide_reply(inbox: &Inbox, addr: &Addr, text: &str) -> Result<Vec<Op>, A
     Ok(vec![Op::Reply { thread: t.id, text: text.to_string() }])
 }
 
-/// The form of `message` on `addr`'s thread, and `answers` typed by its
-/// questions: `not-found` (thread, message, no form), `invalid` (unknown
-/// question, wrong type).
 fn form_target<'a>(
     inbox: &'a Inbox,
     addr: &Addr,
@@ -602,9 +566,7 @@ fn form_error(e: FormError) -> ApiError {
     }
 }
 
-/// `inbox.form.saveDraft`: a partial set of answers as the form's draft (no
-/// event), checked first so a bad one is refused rather than dropped.
-#[cfg_attr(not(unix), allow(dead_code))] // only the daemon (unix) uses it
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the daemon (unix) uses it"))]
 pub fn decide_save_draft(
     inbox: &Inbox,
     addr: &Addr,
@@ -616,8 +578,6 @@ pub fn decide_save_draft(
     Ok(vec![Op::SaveDraft { thread: t.id, message: message.to_string(), answers }])
 }
 
-/// `inbox.form.submit`: any subset of answers (the draft and the defaults
-/// fill in the rest); the owner gets one `submit` event with every answer.
 pub fn decide_submit(
     inbox: &Inbox,
     addr: &Addr,
@@ -627,4 +587,74 @@ pub fn decide_submit(
     let (t, f, record, answers) = form_target(inbox, addr, message, answers)?;
     form::resolve_submission(f, record, &answers).map_err(form_error)?;
     Ok(vec![Op::Submit { thread: t.id, message: message.to_string(), answers }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devsbd::notify::{Level, Record};
+    use crate::inbox::{State, ThreadPut};
+
+    fn put(inbox: &mut Inbox, owner: &str, at: u64, state: State) -> u64 {
+        let body = ThreadPut { key: "pr-1".into(), title: "t".into(), state, ..ThreadPut::default() };
+        inbox.put(owner, "web", at, body);
+        inbox.threads.iter().find(|t| t.owner == owner).unwrap().id
+    }
+
+    fn by_name(inbox: &Inbox) -> Result<u64, ApiError> {
+        let addr = Addr { owner: Some("web".into()), key: Some("pr-1".into()), ..Addr::default() };
+        resolve(inbox, &addr).map(|t| t.id)
+    }
+
+    #[test]
+    fn a_reused_name_resolves_to_the_live_thread_then_the_most_recently_changed() {
+        let mut inbox = Inbox::default();
+        let older = put(&mut inbox, "a-id", 10, State::Active);
+        let newer = put(&mut inbox, "b-id", 20, State::Active);
+        inbox.archive_owner("a-id");
+        inbox.archive_owner("b-id");
+        assert_eq!(by_name(&inbox), Ok(newer), "archived ones: the most recently changed");
+        let live = put(&mut inbox, "c-id", 5, State::Active);
+        assert_eq!(by_name(&inbox), Ok(live), "a live thread beats newer archived ones");
+        assert_ne!(older, newer);
+    }
+
+    #[test]
+    fn user_ops_target_only_live_owner_threads() {
+        let mut inbox = Inbox::default();
+        let live = put(&mut inbox, "a-id", 10, State::Active);
+        let archived = put(&mut inbox, "b-id", 10, State::Active);
+        inbox.archive_owner("b-id");
+        let record = Record { level: Level::Info, key: None, link: None, msg: "n".into(), at: 0 };
+        inbox.push("a-id".into(), "web".into(), record, true);
+        let notify = inbox.threads.iter().find(|t| t.kind == Kind::Notify).unwrap().id;
+
+        assert_eq!(decide_done(&inbox, &Addr::id(live)), Ok(vec![Op::MarkDone(live)]));
+        assert_eq!(decide_done(&inbox, &Addr::id(archived)).unwrap_err().code, "denied");
+        assert_eq!(decide_done(&inbox, &Addr::id(notify)).unwrap_err().code, "invalid");
+    }
+
+    #[test]
+    fn a_host_only_action_is_refused_rather_than_pretend_it_ran() {
+        let mut inbox = Inbox::default();
+        let body = ThreadPut {
+            key: "pr-1".into(),
+            title: "t".into(),
+            state: State::Active,
+            actions: vec![
+                crate::inbox::Action {
+                    id: "logs".into(),
+                    label: "Logs".into(),
+                    host: Some(HostVerb::Logs(Default::default())),
+                    ..Default::default()
+                },
+                crate::inbox::Action { id: "go".into(), label: "Go".into(), ..Default::default() },
+            ],
+            ..ThreadPut::default()
+        };
+        inbox.put("a-id", "web", 1, body);
+        let id = inbox.threads[0].id;
+        assert_eq!(decide_act(&inbox, &Addr::id(id), "logs").unwrap_err().code, "invalid");
+        assert_eq!(decide_act(&inbox, &Addr::id(id), "go"), Ok(vec![Op::Act { thread: id, action: "go".into() }]));
+    }
 }

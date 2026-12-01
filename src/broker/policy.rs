@@ -92,12 +92,6 @@
 //! A `CONNECT` to a package cache host the caller's record binds and no
 //! claim takes is admitted by [`admit_connect`] and never reaches these
 //! steps: the package cache serves it (`super::packages`).
-//!
-//! Not here yet: token and registration endpoints a claim marks (no claim
-//! field for them), REST body inputs a claim's `fence` names (only a pull
-//! request creation's `head` and `head_repo` and a fork's `organization`
-//! are placed, by this module),
-//! `presence` `ref` entries (git pushes).
 
 use anyhow::Result;
 
@@ -120,32 +114,20 @@ use crate::devsbd::bridge::Caller;
 use crate::devsbd::proto::ProxyHeader;
 use crate::state::{Instance, State};
 
-/// Why a fenced claim's unattributable call is refused, not asked: an
-/// answer couldn't name a repo.
 const FENCED_OTHER: &str = "and a repo-fenced claim never asks for one";
 
-/// What policy reads on demand, only for a call carrying the phantom.
 pub trait Sources {
     fn home(&self) -> Result<Home>;
-    /// The instance's config `access.<kind>`, read now.
     fn access(&self, instance: &Instance, kind: &str) -> Result<Option<Access>>;
-    /// What resolves the fence to GitHub's ids; `None`: entries match by
-    /// name only.
     fn github(&self) -> Option<&dyn github::Lookup> {
         None
     }
-    /// What resolves an org's slug to its id; `None`: orgs match by slug
-    /// only.
     fn orgs(&self) -> Option<&dyn orgs::Lookup> {
         None
     }
-    /// Whether an ask with `key` is answered for this call: it goes
-    /// through instead of asking. May take a one-shot grant, so it's
-    /// asked only once every refusal is ruled out.
     fn granted(&self, _key: &AskKey) -> bool {
         false
     }
-    /// The answer kept in `access.json` for `key`, read now.
     fn remembered(&self, _key: &AskKey) -> Result<Option<Remembered>> {
         Ok(None)
     }
@@ -155,26 +137,15 @@ pub struct Call<'a> {
     pub caller: &'a Caller,
     pub header: &'a ProxyHeader,
     pub head: &'a RequestHead,
-    /// An LFS batch's `operation`, read from its body before policy
-    /// ([`route::lfs_operation`]); `None` for any other call.
     pub lfs: Option<route::LfsOp>,
-    /// A GraphQL request's operation, read from its body before policy
-    /// ([`graphql::parse`]) when the claim has GraphQL routes.
     pub graphql: Option<&'a graphql::Operation>,
-    /// A presence route's, a pull request creation's or a fork's JSON body,
-    /// read before policy when [`presence::reads_body`] or
-    /// [`reads_placed_body`]; an empty fork body reads as `{}`.
     pub body: Option<&'a serde_json::Value>,
 }
 
-/// Which phantom a call carried, for the log: never its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phantom {
-    /// The claim's own, in its slot.
     Own,
-    /// Another claim's of the same instance.
     OtherClaim,
-    /// Another instance's.
     Foreign,
 }
 
@@ -195,48 +166,27 @@ pub struct Context {
     pub credential: Option<String>,
     pub scope: Option<String>,
     pub phantom: Option<Phantom>,
-    /// Every listener of the instance, (upstream, port): where `Location`
-    /// and `rewrite` fields point back to. Empty in intercept mode: the
-    /// tool already talks to the real host.
     pub listeners: Vec<(String, u16)>,
-    /// The approved claim's, once read, else the instance's; git's for a
-    /// smart-HTTP request.
     pub shape: Option<Shape>,
-    /// The `owner/repo` of an [`Action::Outside`] call.
     pub outside: Option<String>,
-    /// An [`Action::Outside`] call's: a search the repo fence can't take
-    /// with the credential ([`github::search::decide`]), `outside` naming
-    /// no repo.
     pub search: bool,
-    /// An [`Action::Inject`] search's: sent public-only
-    /// ([`github::search::Search::Public`]).
     pub public_only: bool,
 }
 
 #[derive(Debug)]
 pub enum Action {
     Refuse(Refusal),
-    /// `private`: the upstream is on the LAN; answer a bare 401 instead.
     Uninjected { private: bool },
     Inject(Box<Injection>),
-    /// Outside the repo fence: upstream with the phantom's slot removed,
-    /// no credential (`private`: dialed as the upstream's injected calls
-    /// are).
     Outside { slot: Slot, private: bool },
-    /// Held for a permission request; decided again once it's answered.
     Ask(Box<Ask>),
 }
 
-/// A scope a call needs, for the last step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Need {
     scope: String,
-    /// The repo a fenced claim's call names.
     repo: Option<String>,
-    /// A fenced claim's call naming no repo: never asked.
     repo_less: bool,
-    /// Scope `other`: always asked, past `max` and `access.<kind>.scopes`,
-    /// which name claim scopes only.
     other: bool,
 }
 
@@ -244,53 +194,28 @@ struct Need {
 pub struct Injection {
     pub credential: String,
     pub slot: Slot,
-    /// The home's approved copy.
     pub claim: Pinned,
     pub private: bool,
-    /// The instance's LFS listener, for an LFS batch to a host the approved
-    /// claim's `lfs` names: its response's transfers are pointed there.
     pub lfs: Option<u16>,
-    /// The entry's recorded `expires_at` (unix seconds).
     pub expires_at: Option<u64>,
-    /// The path to send instead of the tool's: the repo it named renamed to
-    /// the current name of the repository that name was pinned to, so a
-    /// later owner of the old name never gets the credential; a search's
-    /// `q` made public-only.
     pub path: Option<String>,
-    /// An `orgs.lists` route's: its answer keeps only the fence's orgs.
     pub orgs: Option<OrgList>,
-    /// A fenced claim's GraphQL call to [`github::API`]: the repository ids
-    /// the fence's entries are pinned to. The call goes upstream marked
-    /// and its answer is pruned against them ([`github::prune`]); never
-    /// sent unmarked.
     pub read_fence: Option<std::collections::BTreeSet<u64>>,
-    /// With [`Injection::read_fence`]: the fence's entries, normalized, each
-    /// `search` field's `query` must be scoped to ([`github::search::scoped`]).
     pub fence_names: Option<std::collections::BTreeSet<String>>,
-    /// A fenced claim's repo-less list route to [`github::API`]
-    /// ([`github::lists::LISTS`]): its answer keeps only the items of the
-    /// fence's or public repositories.
     pub repo_list: Option<RepoList>,
-    /// A fenced claim's REST call to [`github::API`]: the repository ids
-    /// the fence's entries are pinned to. Its JSON answer is scrubbed of
-    /// other repositories' objects against them ([`github::scrub`]).
     pub scrub: Option<std::collections::BTreeSet<u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoList {
     pub list: github::lists::List,
-    /// The repository ids the fence's entries are pinned to.
     pub ids: std::collections::BTreeSet<u64>,
-    /// The fence's entries, normalized.
     pub names: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrgList {
-    /// The list elements' top-level fields naming an org.
     pub fields: Vec<String>,
-    /// The allowed slugs ([`orgs::allowed`]).
     pub allowed: Vec<String>,
 }
 
@@ -317,7 +242,6 @@ fn internal(why: impl std::fmt::Display) -> Refusal {
     Refusal::new(500, "error", why.to_string())
 }
 
-/// The caller's record, by key and `instance_id`.
 fn record<'a>(state: &'a State, caller: &Caller) -> Result<&'a Instance, Refusal> {
     let Caller { instance: key, instance_id } = caller;
     state
@@ -327,7 +251,6 @@ fn record<'a>(state: &'a State, caller: &Caller) -> Result<&'a Instance, Refusal
         .ok_or_else(|| Refusal::refused(format!("instance `{key}` has no record on this host")))
 }
 
-/// Step 1: the caller's record, carrying claims.
 fn known<'a>(state: &'a State, caller: &Caller) -> Result<&'a Instance, Refusal> {
     let key = &caller.instance;
     let inst = record(state, caller)?;
@@ -337,8 +260,6 @@ fn known<'a>(state: &'a State, caller: &Caller) -> Result<&'a Instance, Refusal>
     Ok(inst)
 }
 
-/// The intercept-mode claim of `inst` with `host` among its upstreams, for a
-/// `CONNECT` to `host:port`; only port 443 is intercepted.
 pub fn intercept_claim<'a>(inst: &'a Instance, host: &str, port: u16) -> Option<&'a InstanceClaim> {
     if port != 443 {
         return None;
@@ -349,8 +270,6 @@ pub fn intercept_claim<'a>(inst: &'a Instance, host: &str, port: u16) -> Option<
     })
 }
 
-/// Steps 1 and 2 for an intercepted connection, before its TLS: whether the
-/// caller's instance intercepts `host:port`, and the claim that does.
 pub fn admit_intercept<'a>(state: &'a State, caller: &Caller, host: &str, port: u16) -> Result<&'a InstanceClaim, Refusal> {
     let inst = known(state, caller)?;
     intercept_claim(inst, host, port).ok_or_else(|| {
@@ -358,18 +277,12 @@ pub fn admit_intercept<'a>(state: &'a State, caller: &Caller, host: &str, port: 
     })
 }
 
-/// What an intercepted `host:port` is for its instance.
 #[derive(Debug)]
 pub enum Intercepted<'a> {
-    /// An intercept claim's upstream: the claim's policy applies.
     Claim(&'a InstanceClaim),
-    /// A package cache host its record binds (`Intercept::caches`) that no
-    /// claim takes: served by the package cache, no policy, no phantom.
     Cache,
 }
 
-/// [`admit_intercept`], else a cache host of the caller's record, port 443
-/// only: a claim wins a host both name.
 pub fn admit_connect<'a>(state: &'a State, caller: &Caller, host: &str, port: u16) -> Result<Intercepted<'a>, Refusal> {
     let refused = match admit_intercept(state, caller, host, port) {
         Ok(c) => return Ok(Intercepted::Claim(c)),
@@ -493,8 +406,6 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
             if upstream != github::API && serves_api(&approved) {
                 return Err(off_api(upstream, "GraphQL", kind));
             }
-            // GitHub may read a document from the URL too, which the
-            // marker pass never sees.
             if path.contains('?') {
                 return Err(Refusal::new(400, "refused", "a GraphQL call with a query string, under the repo fence"));
             }
@@ -507,8 +418,6 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         }
         needed
     } else {
-        // JSONP answers `application/javascript`, which no scrub reads.
-        // Refused stripped too, though no credential goes there: one rule.
         if approved.fenced() && serves_api(&approved) && route::query_names(path, "callback") {
             return Err(Refusal::new(400, "refused", "a JSONP call (a `callback` query parameter), under the repo fence"));
         }
@@ -581,7 +490,6 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                         let q = route::query_value(path, "q")
                             .map_err(|why| Refusal::new(400, "refused", format!("a search with {why}, under the repo fence")))?;
                         let code = route_path == Some("/search/code");
-                        // GitHub may split the query on a `;` too.
                         let search = match path.contains(';') {
                             true => github::search::Search::Anonymous,
                             false => github::search::decide(code, &q, fence.names()),
@@ -666,7 +574,6 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         }));
         vec![Need { scope, repo, repo_less, other }]
     };
-    // Every refusal before any ask, so an answer is never followed by one.
     for Need { scope, .. } in needed.iter().filter(|n| !n.other) {
         if entry.max.as_ref().is_some_and(|max| !max.contains(scope)) {
             return Err(Refusal::refused(format!("scope `{scope}` isn't granted by credential `{name}` (its `max`)"))
@@ -691,8 +598,6 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         presence,
     };
     let mut keys: Vec<AskKey> = needed.iter().filter(|n| asked(n)).map(|n| key_of(&n.scope, &n.repo, None)).collect();
-    // Presence after the scope asks, each target resolved by the home now:
-    // one that can't be named is refused, before any ask.
     let api = approved.upstreams.iter().find(|u| u.host == github::API);
     let lookup = sources.github().zip(api).map(|(l, u)| (l, github::Via { credential: name, private: u.private }));
     let own_path = route::path_only(renamed.as_deref().unwrap_or(path));
@@ -707,8 +612,6 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
             }
         };
         let target = target.map_err(|why| unnamed(&p.route, presence::Unnamed { field: p.found.field, why: why.into() }))?;
-        // A ref the claim's `ref` entries don't name for this operation
-        // isn't presence: the call is any other of its scope.
         if p.found.ref_op.is_some_and(|op| !presence::ref_asked(&approved, &target, op)) {
             continue;
         }
@@ -768,19 +671,15 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     })))
 }
 
-/// Every one of `repos` resolves public or to a pinned id; a failed lookup
-/// is neither.
 fn code_public(fence: &mut github::Fence<'_>, repos: &[String]) -> bool {
     let Some(seen) = fence.visibility(repos) else { return false };
     let ids = fence.pinned_ids();
     repos.iter().all(|r| seen.get(r).is_some_and(|v| v.public || ids.contains(&v.id)))
 }
 
-/// A presence target of a call, before the home resolves it.
 struct PresenceNeed {
     scope: String,
     repo: Option<String>,
-    /// What the key names: `<METHOD> <path>` or `graphql mutation <name>`.
     route: String,
     found: presence::Found,
 }
@@ -792,7 +691,6 @@ fn unnamed(route: &str, u: presence::Unnamed) -> Refusal {
     ))
 }
 
-/// `value`, the org a route's `orgs.var` took, against the fence.
 fn check_org(
     value: &str,
     credential: &[String],
@@ -821,15 +719,10 @@ fn check_org(
     }
 }
 
-/// A claim with [`github::API`] among its upstreams: the read fence is
-/// GitHub's, so only such a claim's other hosts are refused its routes.
 fn serves_api(claim: &Pinned) -> bool {
     claim.upstreams.iter().any(|u| u.host == github::API)
 }
 
-/// A fenced claim's GraphQL or repo-less call to another upstream than
-/// [`github::API`]: only there is the answer pruned to the fence, and
-/// routes match whatever the host.
 fn off_api(upstream: &str, what: &str, kind: &str) -> Refusal {
     Refusal::refused(format!(
         "{what} to `{upstream}` isn't served under the `{kind}` claim's repo fence: only `{}` serves it",
@@ -837,12 +730,6 @@ fn off_api(upstream: &str, what: &str, kind: &str) -> Refusal {
     ))
 }
 
-/// A GraphQL call's scopes: a query's `graphql query` scope (repo-less:
-/// never asked), else each top-level mutation field's, once per repo its
-/// `fence` inputs name, placed in the fence first (a fenced claim) or
-/// refused: a mutation is a write. Under a fenced claim, one holding none
-/// of its `fence` inputs, or one of [`BY_URL`], is refused. A route in no scope is `other`,
-/// refused for a fenced claim.
 fn graphql_scopes(
     claim: &Pinned,
     op: &graphql::Operation,
@@ -909,8 +796,6 @@ fn graphql_scopes(
                     repos.push(Some(repo));
                 }
             }
-            // A side-door input (a URL, an owner and name) would otherwise
-            // skip placement.
             if repos.is_empty() && !inputs.is_empty() {
                 let set = inputs.iter().map(|i| format!("`{i}`")).collect::<Vec<_>>().join(", ");
                 return Err(Refusal::refused(format!(
@@ -966,10 +851,6 @@ fn graphql_scopes(
     Ok(needed)
 }
 
-/// One value of a mutation's `fence` input, inside the fence (the repo it
-/// names) or refused: an input named `…NameWithOwner` holds `owner/name`,
-/// any other a global id (a repository's matched against the pins, another
-/// object's resolved to its repository) or a repository's database id.
 fn place_input(
     fence: &mut github::Fence<'_>,
     field: &str,
@@ -992,8 +873,6 @@ fn place_input(
             };
             match fence.place_name(&repo) {
                 Place::In { current: None } => Ok(repo),
-                // The inputs go upstream as sent, so the old name can't be
-                // swapped for the current one as a REST path is.
                 Place::In { current: Some(c) } => {
                     Err(Refusal::refused(format!("{at} names `{repo}`, which is `{c}` now: name it by its current name")))
                 }
@@ -1021,24 +900,17 @@ fn place_input(
     }
 }
 
-/// What a matched route of a fenced claim names.
 #[derive(Debug, PartialEq, Eq)]
 enum Placed {
     Repo(String),
     RepoLess,
-    /// A `/repositories/{id}` route's id.
     Id(u64),
-    /// A `/repositories/{id}` route whose `{id}` isn't ASCII digits.
     BadId,
-    /// The `fence` inputs beyond `{repo}`, for the reason.
     Unplaced(String),
 }
 
-/// A route naming its repository by id.
 const REPOSITORY_ID: &str = "/repositories/{id}";
 
-/// `fork`: the call is [`creates_fork`], whose `organization` input
-/// [`check_fork_body`] places.
 fn attribute(claim: &Pinned, matched: &route::Matched, path: &str, fork: bool) -> Placed {
     let inputs: Vec<&String> = matched.route.as_ref().and_then(|r| claim.fence.get(r)).into_iter().flatten().collect();
     let by_id = match &matched.route {
@@ -1069,28 +941,19 @@ fn attribute(claim: &Pinned, matched: &route::Matched, path: &str, fork: bool) -
     }
 }
 
-/// The route variable of a compare's `base...head` (or `base..head`).
 const BASEHEAD: &str = "{basehead}";
 
-/// GitHub reads a `:` on either side of a basehead (`USER:branch`,
-/// `USER:REPO:branch`) as a ref of another fork in the network: the call
-/// names the in-fence `{repo}` but answers with the fork's commits and
-/// patches.
 fn across_forks(route_path: &str, path: &str) -> bool {
     route::var_value(route_path, path, BASEHEAD).is_some_and(|b| b.contains(':') || b.to_ascii_lowercase().contains("%3a"))
 }
 
 const MERGE_UPSTREAM: &str = "/repos/{repo}/merge-upstream";
 
-/// `merge-upstream` merges a branch of the fork's parent into the in-fence
-/// fork, whose routes then read the parent's content.
 fn merges_upstream(method: &str, path: &str) -> bool {
     let merge = claim::Route::Http { method: claim::Method::Post, path: MERGE_UPSTREAM.into() };
     route::is(&merge, method, path)
 }
 
-/// `repo`'s fork parent must be pinned or public. Fails closed: no answer
-/// is refused; a repo that isn't a fork passes (GitHub refuses the merge).
 fn check_parent(fence: &mut github::Fence<'_>, repo: &str, kind: &str) -> Result<(), Refusal> {
     let at = format!("`POST /repos/{repo}/merge-upstream` merges from the fork's parent");
     match fence.parent(repo) {
@@ -1114,14 +977,8 @@ const CREATE_PULL: &str = "/repos/{repo}/pulls";
 const UPDATE_PULL_REQUEST_BRANCH: &str = "updatePullRequestBranch";
 const PR_ID: &str = "input.pullRequestId";
 
-/// Mutation inputs naming an object by URL, refused under a repo fence:
-/// no `fence` input places them, so the object could be outside it.
 pub(super) const BY_URL: &[(&str, &str)] = &[("addSubIssue", "input.subIssueUrl")];
 
-/// `updatePullRequestBranch` pushes to the pull request's head, which can
-/// be a fork outside the fence while its id places the base repository:
-/// the head repository must be pinned too. Fails closed: no head
-/// repository (a deleted fork) or no answer is refused.
 fn check_pull_head(fence: &mut github::Fence<'_>, node_id: &str, field: &str, kind: &str) -> Result<(), Refusal> {
     let at = format!("`{field}`'s `{PR_ID}` names a pull request whose head");
     let unplaced = |why: &str| {
@@ -1139,14 +996,10 @@ fn check_pull_head(fence: &mut github::Fence<'_>, node_id: &str, field: &str, ki
     }
 }
 
-/// Whether `serve` reads the body before policy to place it: a fenced
-/// claim serving [`github::API`] creating a pull request (its head,
-/// [`check_pull_body`]) or a fork (its organization, [`check_fork_body`]).
 pub fn reads_placed_body(claim: &Pinned, method: &str, path: &str) -> bool {
     creates_pull(claim, method, path) || creates_fork(claim, method, path)
 }
 
-/// A pull request's edit can't change its head, so only its creation is read.
 fn creates_pull(claim: &Pinned, method: &str, path: &str) -> bool {
     let create = claim::Route::Http { method: claim::Method::Post, path: CREATE_PULL.into() };
     claim.fenced() && serves_api(claim) && route::is(&create, method, path)
@@ -1160,10 +1013,6 @@ pub fn creates_fork(claim: &Pinned, method: &str, path: &str) -> bool {
     claim.fenced() && serves_api(claim) && route::is(&fork, method, path)
 }
 
-/// A fork into an organization creates a repository there, a write outside
-/// the fence, so the body's `organization` must be absent or `null`. One
-/// into the caller's own account only copies the in-fence `{repo}`; writes
-/// to the copy are refused as outside the fence.
 fn check_fork_body(body: &serde_json::Value, call_route: &str) -> Result<(), Refusal> {
     let serde_json::Value::Object(o) = body else {
         return Err(Refusal::new(400, "refused", "a fork's body that isn't a JSON object"));
@@ -1178,8 +1027,6 @@ fn check_fork_body(body: &serde_json::Value, call_route: &str) -> Result<(), Ref
     }
 }
 
-/// A pull request's `head` ([`check_head`]) and `head_repo`, which must be
-/// a fence entry, of a REST creation's body.
 fn check_pull_body(body: &serde_json::Value, base: &[&str], fence: &mut github::Fence<'_>, kind: &str) -> Result<(), Refusal> {
     let serde_json::Value::Object(o) = body else {
         return Err(Refusal::new(400, "refused", "a pull request's body that isn't a JSON object"));
@@ -1206,10 +1053,6 @@ fn check_pull_body(body: &serde_json::Value, base: &[&str], fence: &mut github::
     Ok(())
 }
 
-/// GitHub reads a pull request's head `X:branch` as a branch of X's fork in
-/// the base repo's network (one per account), whose commits the pull
-/// request then shows in the fence: X must own `base` (`owner/name`) or a
-/// fence entry. `at` names the head, for the refusal.
 fn check_head(head: &str, base: &[&str], names: &std::collections::BTreeSet<String>, at: &str) -> Result<(), Refusal> {
     let Some((owner, _)) = head.split_once(':') else { return Ok(()) };
     let owns = |repo: &str| repo.split_once('/').is_some_and(|(o, _)| o.eq_ignore_ascii_case(owner));
@@ -1222,17 +1065,11 @@ fn check_head(head: &str, base: &[&str], names: &std::collections::BTreeSet<Stri
     )))
 }
 
-/// The instance's repo fence: its folders' recorded GitHub repos and the
-/// config's `access.<kind>.repos`, normalized (an entry naming no repo
-/// adds none).
 pub fn fence_of(inst: &Instance, access: &Access) -> std::collections::BTreeSet<String> {
     let config = access.repos.iter().filter_map(|r| fence::repo_arg(r).ok());
     inst.github_repos.iter().cloned().chain(config).collect()
 }
 
-/// The instance's fence as a [`github::Fence`]: [`fence_of`]'s entries,
-/// their pins in `state`, and `sources`' lookup with `credential` when the
-/// approved `claim` has `api.github.com` among its upstreams.
 pub fn fence_for<'a>(
     inst: &Instance,
     access: &Access,
@@ -1253,8 +1090,6 @@ pub fn repos_todo(repo: &str, kind: &str) -> String {
     format!("add `{repo}` to `access.{kind}.repos` in the sandbox's config")
 }
 
-/// Step 4: the slot holding the claim's phantom, `None` without one. `to`
-/// names where the call went, for a leak's reason.
 fn phantom_slot(
     head: &RequestHead,
     inst: &Instance,
@@ -1332,8 +1167,6 @@ fn slot_count(head: &RequestHead, s: &Slot) -> usize {
     }
 }
 
-/// Every value `s` holds in the request, in the slot's format (a header
-/// that doesn't fit the format holds none).
 fn slot_values(head: &RequestHead, s: &Slot) -> Vec<String> {
     let text = |v: &[u8]| std::str::from_utf8(v).ok().map(str::to_string);
     match s {
@@ -1348,8 +1181,6 @@ fn slot_values(head: &RequestHead, s: &Slot) -> Vec<String> {
     }
 }
 
-/// The `{token}` part of `value` written in `format`; the text before it
-/// (an auth scheme) compares case-insensitively.
 fn unformat(value: &str, format: &str) -> Option<String> {
     let (pre, post) = format.split_once(claim::TOKEN)?;
     let head = value.get(..pre.len())?;
@@ -1367,7 +1198,6 @@ fn basic_password(value: &[u8]) -> Option<String> {
     plain.split_once(':').map(|(_, p)| p.to_string()).filter(|p| !p.is_empty())
 }
 
-/// Raw values of `param` in the target's query, compared undecoded.
 fn query_values<'a>(target: &'a str, param: &'a str) -> impl Iterator<Item = &'a str> + 'a {
     target
         .split_once('?')
@@ -1380,8 +1210,6 @@ fn query_values<'a>(target: &'a str, param: &'a str) -> impl Iterator<Item = &'a
         })
 }
 
-/// The request with the phantom replaced by `token` in `slot` only: one
-/// header value, or one query parameter of `path`.
 pub fn inject(headers: &mut [super::head::Header], path: &mut String, slot: &Slot, token: &str) {
     match slot {
         Slot::Header { name, format } => {
@@ -1413,7 +1241,6 @@ pub fn inject(headers: &mut [super::head::Header], path: &mut String, slot: &Slo
     }
 }
 
-/// The request without `slot`: its header, or its query parameter.
 pub fn strip(headers: &mut Vec<super::head::Header>, path: &mut String, slot: &Slot) {
     match slot {
         Slot::Header { name, .. } => headers.retain(|h| !h.name.eq_ignore_ascii_case(name)),
@@ -1442,8 +1269,6 @@ pub fn percent_encode(s: &str) -> String {
     out
 }
 
-/// What redaction masks for an injection of `token`: the value, each
-/// basic-auth form the claim's slots would carry it in, and its query form.
 pub fn secrets(claim: &Pinned, token: &str) -> redact::Secrets {
     let mut values = vec![token.as_bytes().to_vec(), percent_encode(token).into_bytes()];
     for s in &claim.inject {

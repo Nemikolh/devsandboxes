@@ -43,15 +43,26 @@
 //! replaced by key, in an inline table or a `[[….mounts]]` entry; a root
 //! user's key removed), and the output is reparsed to check the findings
 //! are gone. [`migrate_file`] applies it to a config file: YAML is refused
-//! with the edits as text, a file whose [`file_hash`] changed is a
-//! conflict, and the write goes through a `.bak` copy and tmp + rename.
+//! with the edits as text ([`edit_line`]), a file whose [`file_hash`]
+//! (`short_hash` of its text, UTF-8, so the same as of its bytes) changed is
+//! a conflict. The write is a `<file>.bak` copy, the new text to a tmp file
+//! in the same dir with the old mode, renamed over the file (a symlink's
+//! target: the link stays), then reread and checked; the `.bak` is removed
+//! once that passes and left (named in the error) when anything fails.
+//! [`MigrateError`] is shaped for the API's error codes (`conflict`,
+//! `unsupported`, `invalid`; `Io` is an internal error).
 //!
 //! [`ops`] is all of it as the API's `config.*` methods, with the acks in
-//! `state.toml`. [`warning`] is `run`'s line for the un-acked ones.
-
-// The rewrite and [`ops`] are called by the daemon and the CLI's verb client
-// (`serve`, unix-only); elsewhere only the findings and `run`'s warning are.
-#![cfg_attr(not(unix), allow(dead_code))]
+//! `state.toml`. [`warning`] is `run`'s line for the un-acked ones; it is
+//! printed in every mode (a daemon's subprocess, `--in-process`, autostart),
+//! so it points at the prompt on a terminal, the one fix path they all have.
+#![cfg_attr(
+    not(unix),
+    allow(
+        dead_code,
+        reason = "the rewrite and `ops` are called by the daemon and the CLI's verb client (`serve`, unix-only); elsewhere only the findings and `run`'s warning are"
+    )
+)]
 
 pub mod ops;
 
@@ -64,12 +75,9 @@ use toml_edit::{DocumentMut, Item, TableLike};
 use crate::config::{self, Config, SandboxProperties};
 use crate::runtime::identity::Identity;
 
-/// The path the findings are about.
 const ROOT: &str = "/root";
-/// What a `/root` prefix becomes.
 const HOME: &str = "${containerEnv:HOME}";
 
-/// The table a finding is in.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Origin {
     Template(String),
@@ -77,8 +85,6 @@ pub enum Origin {
 }
 
 impl Origin {
-    /// `template.<name>` / `sandbox.<name>`: the table's TOML header, and the
-    /// first part of a finding's id.
     pub fn table(&self) -> String {
         match self {
             Origin::Template(name) => format!("template.{name}"),
@@ -95,43 +101,28 @@ pub enum Kind {
     RootUser,
 }
 
-/// The automatic fix for a finding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Edit {
-    /// Replace [`Finding::value`] with this (for a mount, the whole mount
-    /// rendered as [`mount_text`] renders it).
     Set(String),
-    /// Remove [`Finding::key`] from the table.
     Remove,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
-    /// `short_hash("<table>|<key>|<value>")` (module doc).
     pub id: String,
     pub origin: Origin,
     pub kind: Kind,
-    /// Where in the table: `mounts`, `containerEnv.<NAME>`,
-    /// `remoteEnv.<NAME>`, `workspaceFolder`, `folders`, `remoteUser`,
-    /// `containerUser`.
     pub key: String,
-    /// The current value: the mount's [`mount_text`], the env value, the
-    /// path (for `folders`, the entry's key), or `root`.
     pub value: String,
-    /// `None`: fixed by hand (`RootPath`).
     pub edit: Option<Edit>,
-    /// The sandboxes it applies to, sorted (module doc); empty for a
-    /// template no sandbox reaches.
     pub sandboxes: Vec<String>,
 }
 
-/// Every finding in `config`: templates' first, then sandboxes', each table
-/// in its keys' order (`mounts`, env, paths, users).
 pub fn identity_findings(config: &Config) -> Vec<Finding> {
     let chains: Vec<(&String, Vec<Origin>)> = config
         .sandboxes
         .iter()
-        .map(|(name, table)| (name, order(config, table, Origin::Sandbox(name.clone()))))
+        .map(|(name, table)| (name, merge_order(config, table, Origin::Sandbox(name.clone()))))
         .collect();
     let origins = config
         .templates
@@ -154,13 +145,13 @@ pub fn identity_findings(config: &Config) -> Vec<Finding> {
                 if !reached.is_empty() {
                     continue;
                 }
-                if identity(config, &order(config, table, origin.clone())) == Identity::Image {
+                if identity(config, &merge_order(config, table, origin.clone())) == Identity::Image {
                     continue;
                 }
             }
             let id = config::short_hash(&format!("{}|{key}|{value}", origin.table()));
             if findings.iter().any(|f| f.id == id) {
-                continue; // the same mount listed twice in one table
+                continue;
             }
             findings.push(Finding { id, origin: origin.clone(), kind, key, value, edit, sandboxes });
         }
@@ -168,8 +159,7 @@ pub fn identity_findings(config: &Config) -> Vec<Finding> {
     findings
 }
 
-/// The tables merged for `table` (`me`), in merge order, `me` last.
-fn order(config: &Config, table: &Table, me: Origin) -> Vec<Origin> {
+fn merge_order(config: &Config, table: &Table, me: Origin) -> Vec<Origin> {
     let mut order: Vec<Origin> = config
         .extends_chain(table)
         .unwrap_or_default()
@@ -187,8 +177,6 @@ fn table_of<'a>(config: &'a Config, origin: &Origin) -> Option<&'a Table> {
     }
 }
 
-/// The table in `order` whose top-level `key` the merge keeps (the last to
-/// set it), with its value.
 fn last_set<'a>(config: &'a Config, order: &'a [Origin], key: &str) -> Option<(&'a Origin, &'a Value)> {
     order
         .iter()
@@ -200,8 +188,6 @@ fn winner<'a>(config: &'a Config, order: &'a [Origin], key: &str) -> Option<&'a 
     last_set(config, order, key).map(|(origin, _)| origin)
 }
 
-/// The merged identity of `order`, read like `SandboxProperties::identity`
-/// (a malformed value counts as unset; validation reports it elsewhere).
 fn identity(config: &Config, order: &[Origin]) -> Identity {
     let props = SandboxProperties {
         identity: last_set(config, order, "identity").and_then(|(_, v)| v.clone().try_into().ok()),
@@ -211,7 +197,6 @@ fn identity(config: &Config, order: &[Origin]) -> Identity {
     props.identity()
 }
 
-/// One table's own findings, without ids or sandboxes.
 fn scan(table: &Table) -> Vec<(Kind, String, String, Option<Edit>)> {
     let mut out = Vec::new();
     if let Some(Value::Array(mounts)) = table.get("mounts") {
@@ -249,21 +234,14 @@ fn scan(table: &Table) -> Vec<(Kind, String, String, Option<Edit>)> {
     out
 }
 
-/// `/root` itself or a path under it.
 pub fn under_root(path: &str) -> bool {
     path.strip_prefix(ROOT).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// `path` with its leading `/root` replaced by `${containerEnv:HOME}`;
-/// `None` unless it's [`under_root`].
 pub fn home_path(path: &str) -> Option<String> {
     under_root(path).then(|| format!("{HOME}{}", &path[ROOT.len()..]))
 }
 
-/// A `mounts` entry as a finding's value: a shorthand string as written; an
-/// object as `key=value` pairs in key order, joined by `,` (strings bare,
-/// other values as TOML), e.g. `readonly=true,source=/x,target=/root/.x`.
-/// `None` for anything else.
 pub fn mount_text(mount: &Value) -> Option<String> {
     match mount {
         Value::String(s) => Some(s.clone()),
@@ -280,10 +258,6 @@ pub fn mount_text(mount: &Value) -> Option<String> {
     }
 }
 
-/// The mount with its target moved to [`home_path`], as [`mount_text`];
-/// `None` when the target isn't under `/root` (or the mount doesn't parse:
-/// validation reports it elsewhere). A shorthand keeps every other part as
-/// written.
 fn mount_edit(mount: &Value) -> Option<String> {
     match mount {
         Value::String(spec) => {
@@ -310,11 +284,6 @@ fn mount_edit(mount: &Value) -> Option<String> {
     }
 }
 
-/// Apply `findings`' edits to the config text `text`; returns the new text
-/// and the number of findings applied. `RootPath` findings (no edit) are
-/// skipped and not counted. A finding that isn't where it says (its table,
-/// key and current value) is an error, as is output that doesn't parse or
-/// still has an applied finding.
 pub fn rewrite(text: &str, findings: &[Finding]) -> anyhow::Result<(String, usize)> {
     let mut doc: DocumentMut = text.parse().context("invalid config")?;
     let mut applied: Vec<&str> = Vec::new();
@@ -331,9 +300,6 @@ pub fn rewrite(text: &str, findings: &[Finding]) -> anyhow::Result<(String, usiz
     Ok((out, applied.len()))
 }
 
-/// "Continue as is" for a `RootUser` finding: `identity = "image"` in its
-/// table (an existing `identity` is overwritten), so keeping root is explicit
-/// and the finding is gone for good. Checked like [`rewrite`].
 pub fn keep_root(text: &str, finding: &Finding) -> anyhow::Result<String> {
     if finding.kind != Kind::RootUser {
         bail!("only a root user can be kept, not {} in [{}]", finding.key, finding.origin.table());
@@ -355,8 +321,6 @@ fn not_found(finding: &Finding) -> String {
     format!("{} = {:?} not found in [{}]", finding.key, finding.value, finding.origin.table())
 }
 
-/// `[template.<name>]` / `[sandbox.<name>]` in whatever form it's written:
-/// a standard, dotted, implicit or inline table.
 fn table_mut<'a>(doc: &'a mut DocumentMut, origin: &Origin) -> Option<&'a mut dyn TableLike> {
     let (top, name) = match origin {
         Origin::Template(name) => ("template", name),
@@ -365,7 +329,6 @@ fn table_mut<'a>(doc: &'a mut DocumentMut, origin: &Origin) -> Option<&'a mut dy
     doc.as_table_mut().get_mut(top)?.as_table_like_mut()?.get_mut(name)?.as_table_like_mut()
 }
 
-/// One finding's edit on its table; `false` when it isn't there.
 fn apply(table: &mut dyn TableLike, finding: &Finding, edit: &Edit) -> bool {
     match (finding.kind, edit) {
         (Kind::RootTarget, Edit::Set(new)) => set_mount(table, &finding.value, new),
@@ -395,10 +358,6 @@ fn apply(table: &mut dyn TableLike, finding: &Finding, edit: &Edit) -> bool {
     }
 }
 
-/// Every `mounts` entry whose [`mount_text`] is `old` (a table may list one
-/// twice: one finding) gets the edit: a shorthand string becomes `new`, an
-/// object's `target` its [`home_path`]. Entries are in an array (strings,
-/// inline tables) or an array of tables (`[[sandbox.x.mounts]]`).
 fn set_mount(table: &mut dyn TableLike, old: &str, new: &str) -> bool {
     let mut hit = false;
     match table.get_mut("mounts") {
@@ -429,7 +388,6 @@ fn set_mount(table: &mut dyn TableLike, old: &str, new: &str) -> bool {
     hit
 }
 
-/// An object mount's `target` moved to its [`home_path`].
 fn set_target(mount: &mut dyn TableLike) -> bool {
     let Some(target) = mount.get_mut("target").and_then(Item::as_value_mut) else { return false };
     let Some(new) = target.as_str().and_then(home_path) else { return false };
@@ -437,23 +395,18 @@ fn set_target(mount: &mut dyn TableLike) -> bool {
     true
 }
 
-/// `toml_edit`'s value as `toml`'s, for [`mount_text`]: its text, without
-/// the decor (comments around it), reparsed.
 fn plain(value: &toml_edit::Value) -> Option<Value> {
     let mut value = value.clone();
     value.decor_mut().clear();
     toml::from_str::<Table>(&format!("v = {value}\n")).ok()?.remove("v")
 }
 
-/// Replace a value with the string `new`, keeping its decor (the spacing and
-/// comments around it).
 fn set_str(value: &mut toml_edit::Value, new: &str) {
     let decor = value.decor().clone();
     *value = new.into();
     *value.decor_mut() = decor;
 }
 
-/// `out` parses, and none of `ids` is among its findings.
 fn verify(out: &str, ids: &[&str]) -> anyhow::Result<()> {
     let config = Config::parse(out).context("the rewritten config doesn't parse")?;
     let left: Vec<String> = identity_findings(&config)
@@ -467,16 +420,10 @@ fn verify(out: &str, ids: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A config file's hash, as read for its findings and checked again before
-/// [`migrate_file`] writes: [`config::short_hash`] of its text (UTF-8, so the
-/// same as of its bytes).
 pub fn file_hash(text: &str) -> String {
     config::short_hash(text)
 }
 
-/// One finding's edit as a line for a person (YAML configs get these instead
-/// of a rewrite); `None` for a finding fixed by hand. `keep` is "continue as
-/// is" for a `RootUser`.
 pub fn edit_line(finding: &Finding, keep: bool) -> Option<String> {
     let table = finding.origin.table();
     if keep {
@@ -491,12 +438,10 @@ pub fn edit_line(finding: &Finding, keep: bool) -> Option<String> {
     }
 }
 
-/// The `warning:` line `run` prints for sandbox `sandbox` (without the
-/// prefix): its findings not among `acked` (the root's
-/// `State::identity_acks`), counted, with the way to fix them. `None`: none.
-/// It's printed in every mode (a daemon's subprocess, `--in-process`,
-/// autostart), so it points at the prompt on a terminal, the one fix path
-/// they all have.
+pub fn by_hand_line(table: &str, key: &str, value: &str) -> String {
+    format!("{table}: {key} = \"{value}\" is under /root (fix by hand)")
+}
+
 pub fn warning(findings: &[Finding], sandbox: &str, acked: Option<&std::collections::BTreeSet<String>>) -> Option<String> {
     let n = findings
         .iter()
@@ -514,29 +459,17 @@ pub fn warning(findings: &[Finding], sandbox: &str, acked: Option<&std::collecti
     ))
 }
 
-/// What [`migrate_file`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Migrated {
-    /// Findings fixed (edits + keeps); 0 wrote nothing.
     pub edits: usize,
-    /// The file as given (a symlink's target was written).
     pub file: PathBuf,
 }
 
-/// Why [`migrate_file`] wrote nothing (or failed writing). Shaped for the
-/// API's error codes: `conflict`, `unsupported`, `invalid`; `Io` is an
-/// internal error.
 #[derive(Debug)]
 pub enum MigrateError {
-    /// The file's [`file_hash`] isn't the one its findings were read at.
     Conflict,
-    /// A YAML config: not rewritten. `edits_text` is the edits, one
-    /// [`edit_line`] per line, for the user to make by hand.
     Unsupported { edits_text: String },
-    /// The config doesn't parse, an id isn't a current finding (or a kept
-    /// one isn't a root user), or the rewrite didn't come out right.
     Invalid(String),
-    /// Reading or writing failed; the message names a `.bak` left behind.
     Io(anyhow::Error),
 }
 
@@ -555,15 +488,6 @@ impl std::fmt::Display for MigrateError {
 
 impl std::error::Error for MigrateError {}
 
-/// Fix the config file at `path` (as [`config::find`] picks it): the findings
-/// `ids` (`None`: every one with an edit, but `keep`'s), and "continue as
-/// is" for the `RootUser` findings `keep`. `expected_hash` is the
-/// [`file_hash`] the ids were read at.
-///
-/// The write: a `<file>.bak` copy, the new text to a tmp file in the same
-/// dir with the old mode, renamed over the file (a symlink's target: the
-/// link stays), then reread and checked. The `.bak` is removed once that
-/// passes, and left (named in the error) when anything fails.
 pub fn migrate_file(
     path: &Path,
     ids: Option<&[String]>,
@@ -601,8 +525,6 @@ pub fn migrate_file(
     Ok(Migrated { edits: count, file })
 }
 
-/// `ids`/`keep` as findings: `(edits, keeps)`. Every id must be a current
-/// finding, a kept one a `RootUser`, and none both.
 fn select(findings: Vec<Finding>, ids: Option<&[String]>, keep: &[String]) -> Result<(Vec<Finding>, Vec<Finding>), String> {
     let known = |id: &String| findings.iter().any(|f| &f.id == id);
     if let Some(id) = ids.into_iter().flatten().chain(keep).find(|id| !known(id)) {
@@ -622,7 +544,6 @@ fn select(findings: Vec<Finding>, ids: Option<&[String]>, keep: &[String]) -> Re
     Ok((edits, keeps))
 }
 
-/// [`migrate_file`]'s write of `new` over `path`, checked for `ids` gone.
 fn write(path: &Path, new: &str, ids: &[&str]) -> anyhow::Result<()> {
     let target = std::fs::canonicalize(path).with_context(|| format!("cannot resolve {}", path.display()))?;
     let name = target.file_name().context("config path has no file name")?.to_string_lossy().into_owned();
@@ -653,7 +574,6 @@ mod tests {
         identity_findings(&Config::parse(toml).unwrap())
     }
 
-    /// `(table, kind, key, value, sandboxes)` per finding, for compact asserts.
     fn summary(toml: &str) -> Vec<(String, Kind, String, String, Vec<String>)> {
         findings(toml)
             .into_iter()
@@ -777,7 +697,7 @@ extends = "mid"
     }
 
     #[test]
-    fn root_user_counts_only_where_it_wins() {
+    fn root_user_counts_only_where_it_wins_and_not_at_all_when_every_sandbox_overrides_it() {
         let got = summary(
             r#"
 [template.base]
@@ -805,7 +725,6 @@ containerUser = "root"
                 row("sandbox.own", Kind::RootUser, "containerUser", "root", &["own"]),
             ]
         );
-        // Overridden in every sandbox reaching it: not a finding at all.
         let got = summary("[template.base]\nremoteUser = \"root\"\n[sandbox.web]\nextends = \"base\"\nremoteUser = \"dev\"\n");
         assert_eq!(got, vec![]);
     }
@@ -842,8 +761,7 @@ mounts = ["source=/h,target=/commandhistory", "source=/c,target=/var/cache/devsa
     }
 
     #[test]
-    fn image_identity_is_not_affected() {
-        // Explicit, through the hint, and inherited from a template.
+    fn image_identity_is_not_affected_explicit_via_the_hint_or_inherited_from_a_template() {
         for extra in ["identity = \"image\"", "updateRemoteUserUID = false"] {
             let got = summary(&format!("[sandbox.web]\nremoteUser = \"root\"\nmounts = [\"source=/a,target=/root/.a\"]\n{extra}\n"));
             assert_eq!(got, vec![], "{extra}");
@@ -860,23 +778,35 @@ extends = ["base", "keep"]
 identity = "host"
 "#;
         assert_eq!(summary(toml), vec![row("template.base", Kind::RootTarget, "mounts", "source=/a,target=/root/.a", &["web"])]);
-        // "Continue as is" on an unused template's root user clears it.
+    }
+
+    #[test]
+    fn continue_as_is_clears_an_unused_templates_root_user() {
         assert_eq!(summary("[template.old]\nremoteUser = \"root\"\nidentity = \"image\"\n"), vec![]);
     }
 
     #[test]
-    fn ids_name_the_table_key_and_value_not_the_index() {
+    fn a_malformed_identity_counts_as_unset() {
+        let got = summary("[sandbox.web]\nidentity = 5\nremoteUser = \"root\"\n");
+        assert_eq!(got, summary("[sandbox.web]\nremoteUser = \"root\"\n"));
+        assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn ids_name_the_table_key_and_value_not_the_index_so_other_tables_and_edits_are_other_ids() {
         let a = findings("[sandbox.web]\nmounts = [\"source=/a,target=/root/.a\", \"source=/b,target=/root/.b\"]\n");
         let b = findings("[sandbox.web]\nmounts = [\"source=/b,target=/root/.b\", \"source=/a,target=/root/.a\"]\n");
         let ids = |f: &[Finding]| f.iter().map(|f| f.id.clone()).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(ids(&a), ids(&b));
         assert_eq!(a[0].id, config::short_hash("sandbox.web|mounts|source=/a,target=/root/.a"));
-        // The same text in another table, or an edited value, is another id.
         let t = findings("[template.web]\nmounts = [\"source=/a,target=/root/.a\"]\n");
         assert_ne!(t[0].id, a[0].id);
         let edited = findings("[sandbox.web]\nmounts = [\"source=/a,target=/root/.c\"]\n");
         assert!(!ids(&a).contains(&edited[0].id));
-        // A duplicate entry in one table is one finding.
+    }
+
+    #[test]
+    fn a_duplicate_mount_in_one_table_is_one_finding() {
         let dup = findings("[sandbox.web]\nmounts = [\"source=/a,target=/root/.a\", \"source=/a,target=/root/.a\"]\n");
         assert_eq!(dup.len(), 1);
     }
@@ -904,7 +834,6 @@ remoteUser = "root"
         );
     }
 
-    /// [`rewrite`] with every finding of `toml`.
     fn rewrite_all(toml: &str) -> (String, usize) {
         rewrite(toml, &findings(toml)).unwrap()
     }
@@ -1005,7 +934,10 @@ target = "/opt/c"
         let (out, n) = rewrite(toml, &found).unwrap();
         assert_eq!(n, 1);
         assert!(out.contains("target=${containerEnv:HOME}/.a"), "{out}");
-        // A duplicate entry (one finding) is fixed everywhere it's listed.
+    }
+
+    #[test]
+    fn a_duplicated_mount_entry_is_fixed_everywhere_it_is_listed() {
         let (out, n) = rewrite_all("[sandbox.web]\nmounts = [\"source=/a,target=/root/.a\", \"source=/a,target=/root/.a\"]\n");
         assert_eq!(n, 1);
         assert!(!out.contains("/root"), "{out}");
@@ -1067,7 +999,7 @@ target = "/opt/c"
     const AFFECTED: &str = "# top\n[sandbox.web]\nimage = \"img\"\nremoteUser = \"root\"\nmounts = [\"source=/a,target=/root/.a\"]\n";
 
     #[test]
-    fn migrate_file_writes_and_removes_the_backup() {
+    fn migrate_file_writes_and_removes_the_backup_then_writes_nothing_when_nothing_is_left() {
         let dir = scratch("ok");
         let path = dir.join("devsandboxes.toml");
         std::fs::write(&path, AFFECTED).unwrap();
@@ -1088,21 +1020,19 @@ target = "/opt/c"
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
         }
-        // Nothing left to fix: nothing written.
         let got = migrate_file(&path, None, &[], &file_hash(&text)).unwrap();
         assert_eq!(got.edits, 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn migrate_file_picks_ids_and_keeps() {
+    fn migrate_file_picks_ids_and_keeps_and_refuses_unknown_ids_a_kept_non_user_and_an_id_both_ways() {
         let dir = scratch("pick");
         let path = dir.join("devsandboxes.toml");
         std::fs::write(&path, AFFECTED).unwrap();
         let found = findings(AFFECTED);
         let (user, mount) = (found.iter().find(|f| f.kind == Kind::RootUser).unwrap(), found.iter().find(|f| f.kind == Kind::RootTarget).unwrap());
         let hash = file_hash(AFFECTED);
-        // Unknown ids, a kept non-user and an id both ways are invalid.
         for (ids, keep) in [
             (Some(vec!["nope".to_string()]), vec![]),
             (None, vec![mount.id.clone()]),
@@ -1168,13 +1098,12 @@ target = "/opt/c"
     }
 
     #[test]
-    fn migrate_file_leaves_the_backup_when_the_write_fails() {
+    fn migrate_file_leaves_the_backup_when_the_write_fails_after_the_copy() {
         let dir = scratch("fail");
         let path = dir.join("devsandboxes.toml");
         std::fs::write(&path, AFFECTED).unwrap();
-        // A dir where the tmp file goes: the write fails after the copy.
-        let squat = dir.join(format!(".devsandboxes.toml.{}.tmp", std::process::id()));
-        std::fs::create_dir_all(squat.join("x")).unwrap();
+        let dir_squatting_the_tmp_path = dir.join(format!(".devsandboxes.toml.{}.tmp", std::process::id()));
+        std::fs::create_dir_all(dir_squatting_the_tmp_path.join("x")).unwrap();
         let err = migrate_file(&path, None, &[], &file_hash(AFFECTED)).unwrap_err();
         assert!(matches!(err, MigrateError::Io(_)), "{err}");
         let bak = dir.join("devsandboxes.toml.bak");

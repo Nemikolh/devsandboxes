@@ -40,7 +40,9 @@ When the sandbox has enabled `features`, `image_for` builds a derived image
 `devsandbox-feat-<project>-<sandbox>` (`features_image`) on top of the
 base. Its own `feat-` head keeps it apart from every sandbox's
 `img-<project>-` build tag and every service's `img-svc-` one
-(`sandbox_image` has the argument), where a `-feat` suffix would give
+(a project id is 8 lowercase hex chars, `svc` isn't hex, and the
+fixed-length, `-`-free id ends at a known offset, so the rest is the name
+exactly), where a `-feat` suffix would give
 sandbox `foo-feat`'s build and sandbox `foo`'s feature image one tag. Layout mirrors the
 official devcontainers CLI.
 
@@ -93,7 +95,8 @@ one, a second metadata-only build on the same tag reads the image's own
 `ENTRYPOINT` (`Backend::image_entrypoint`, since a Dockerfile can't reference
 its parent's), copies `devsandbox-entrypoint.sh` to
 `/usr/local/share/devsandbox-entrypoint.sh`, and sets `ENTRYPOINT
-["/bin/sh", <wrapper>, <image entrypoint…>]`. The wrapper runs each feature
+["/bin/sh", <wrapper>, <image entrypoint…>]` (through `/bin/sh` so the
+wrapper needs no exec bit: `COPY` mode handling differs between builders). The wrapper runs each feature
 entrypoint in install order (a failure prints a warning to the container log
 and continues), then `exec "$@"`: the image's own entrypoint, then the
 container command.
@@ -119,10 +122,14 @@ Order (install order) and the lack of arguments are the same.
 
 - `mounts`: `${…}` substituted (`${devcontainerId}` = instance id, so a
   volume named with it is per-instance and `rm` deletes it). A sandbox mount
-  on the same target wins. A missing bind source under `${sharedVolumes}` is
+  on the same target wins, so the config can swap e.g.
+  docker-outside-of-docker's hardcoded `/var/run/docker.sock` source for a
+  rootless socket path. A missing bind source under `${sharedVolumes}` is
   created like a config mount's (`creatable_feature_source`: devsandbox's own
-  state, e.g. a feature's per-instance dirs). Skipped with a warning: unknown
-  variable, any other missing bind source, a file bind on a runtime without
+  state, e.g. a feature's per-instance dirs; no `..` hop out of it, so a
+  feature can't make devsandbox create arbitrary host paths). Skipped with a warning: unknown
+  variable, any other missing bind source (creating it would hand the
+  container an empty stub instead of a clear signal), a file bind on a runtime without
   file binds. The target of one of the feature's own updates is mounted
   read-only.
 - `privileged`: OR-ed with the sandbox's `privileged` (`false` can't veto a
@@ -253,7 +260,7 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   | `NODE_EXTRA_CA_CERTS`, `DENO_CERT`, `REQUESTS_CA_BUNDLE`, `AWS_CA_BUNDLE` (`instance::CA_VARS`) | the image's system bundle |
   | each intercept claim's `ca.env` | the image's system bundle |
   | `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>` (with git hosts) | the image's, `containerEnv`'s and `--env`'s own entries, renumbered from 0, then git's settings for each git host ([git](../credentials/git.md#settings)) |
-  | `CARGO_NET_GIT_FETCH_WITH_CLI` (with git hosts) | `true` |
+  | `CARGO_NET_GIT_FETCH_WITH_CLI` (with git hosts) | `true` (cargo's libgit2 fetcher skips URL-scoped proxies and would take the shared port, where git hosts are dialed directly) |
 
   No `HTTP_PROXY` (plain HTTP is never intercepted) and no
   `SSL_CERT_FILE` (OpenSSL, libcurl, Go and Bun read the system bundle).
@@ -292,7 +299,8 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   `--mount`s) is skipped with a warning: a login shared through a mount
   would be overwritten. After the daemon starts, `claims::warn_foreign_files`
   warns of each one devsbd leaves alone because something else is at its
-  path.
+  path, checked as the file's owner (the daemon's own writes are atomic, so
+  a check racing one never misfires).
 
 The records (`credentials::instance::InstanceClaim`: kind, feature,
 `version`, the canonical pinned `claim`, `phantom`, `listeners`,

@@ -23,14 +23,10 @@ use super::lists::{self, Visible};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scrubbed {
-    /// `body` as sent when nothing was nulled.
     pub body: Vec<u8>,
-    /// The objects replaced by `null`, not counting what they held.
     pub nulled: usize,
 }
 
-/// `body` scrubbed against the fence's pinned repository ids. `Err` when
-/// it isn't JSON.
 pub fn scrub(
     body: &[u8],
     ids: &BTreeSet<u64>,

@@ -12,6 +12,9 @@
 //! bools, `null` and arrays of strings, objects nested at most
 //! [`MAX_DEPTH`] deep. Enough for a call's `params` (argv, cwd, env, user);
 //! anything bigger travels as raw-byte records instead.
+//!
+//! The tests compile into both crates, so the two codecs are checked against
+//! the same bytes.
 
 use std::io::{self, Read, Write};
 
@@ -99,7 +102,6 @@ pub enum Record {
 }
 
 impl Record {
-    /// `error {code, message}`.
     pub fn error(code: &str, message: impl Into<String>) -> Record {
         Record::Error { code: code.to_string(), message: message.into() }
     }
@@ -141,7 +143,6 @@ impl Record {
         }
     }
 
-    /// The record on the wire: header + payload.
     pub fn encode(&self) -> Vec<u8> {
         let (tag, payload) = self.tag_and_payload();
         let mut out = Vec::with_capacity(5 + payload.len());
@@ -151,7 +152,7 @@ impl Record {
         out
     }
 
-    /// Decode one record's payload. The error is one line.
+    /// The error is one line.
     pub fn decode(tag: u8, payload: &[u8]) -> Result<Record, String> {
         let json = || -> Result<Obj, String> {
             let text = std::str::from_utf8(payload).map_err(|_| "payload is not UTF-8".to_string())?;
@@ -268,7 +269,6 @@ impl Obj {
         Obj(Vec::new())
     }
 
-    /// Builder: append (or replace) `key`.
     pub fn with(mut self, key: &str, value: impl Into<Json>) -> Obj {
         let value = value.into();
         match self.0.iter_mut().find(|(k, _)| k == key) {
@@ -361,14 +361,12 @@ impl From<Obj> for Json {
         Json::Obj(o)
     }
 }
-/// A string map as an object (`env`).
 impl From<Vec<(String, String)>> for Json {
     fn from(m: Vec<(String, String)>) -> Json {
         Json::Obj(Obj(m.into_iter().map(|(k, v)| (k, Json::Str(v))).collect()))
     }
 }
 
-/// Compact JSON text for `v`.
 pub fn encode_json(v: &Json) -> String {
     let mut out = String::new();
     write_json(&mut out, v);
@@ -565,7 +563,6 @@ impl Parser<'_> {
         if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
             return Err(self.err("only integers are supported"));
         }
-        // ASCII digits with an optional sign: valid UTF-8 by construction.
         let text = std::str::from_utf8(&self.b[start..self.i]).unwrap();
         text.parse::<i64>().map(Json::Int).map_err(|_| {
             self.i = start;
@@ -584,7 +581,6 @@ impl Parser<'_> {
                 }
                 self.i += 1;
             }
-            // Splits only at ASCII bytes, so the run stays valid UTF-8.
             out.push_str(std::str::from_utf8(&self.b[start..self.i]).unwrap());
             match self.peek() {
                 Some(b'"') => {
@@ -622,7 +618,6 @@ impl Parser<'_> {
         Ok(v)
     }
 
-    /// After `\u`: one code point, joining a surrogate pair.
     fn unicode(&mut self) -> Result<char, String> {
         let hi = self.hex4()?;
         let cp = if (0xD800..0xDC00).contains(&hi) {
@@ -646,8 +641,6 @@ impl Parser<'_> {
 mod tests {
     use super::*;
 
-    /// Checked from both crates (this module is compiled into each), so the
-    /// host's and the helper's codecs agree on the exact bytes.
     const CALL_JSON: &str = r#"{"method":"run.start","params":{"argv":["sh","-c","echo \"hi\"\n"],"cwd":"/workspaces/repo","env":{"FOO":"bar","EMPTY":""},"user":"vscode","detach":true,"timeout":-5,"resume":null},"meta":{"caller":"web-1"}}"#;
     const EVENT_JSON: &str = r#"{"state":"running"}"#;
     const RESULT_JSON: &str = r#"{"methods":["rpc.methods@1"]}"#;
@@ -746,7 +739,6 @@ mod tests {
         assert!(Record::decode(tag::EXIT, b"\x02\0\0\0\0").unwrap_err().contains("unknown kind"));
         assert!(Record::decode(tag::RESULT, b"[]").is_err(), "results are objects");
         assert!(Record::decode(tag::RESULT, b"\xff").unwrap_err().contains("UTF-8"));
-        // Truncated header / payload; oversized length.
         assert_eq!(read_record(&mut &b"\x06\x05\x00"[..]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(read_record(&mut &b"\x06\x05\x00\x00\x00ab"[..]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         let huge = [&[tag::STDOUT][..], &(MAX_RECORD + 1).to_le_bytes()].concat();

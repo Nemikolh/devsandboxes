@@ -4,10 +4,13 @@
 //! nothing but the one `binary` transfer the peer that has the pin pushes
 //! (`update::pushes`, `update::push`), into a private scratch dir, then
 //! ends the link so the binary can be checked against the pin, installed
-//! and handed off to (`update::install_received`). Shared by a peer link's
-//! two ends: the dialer's (`fleet::dialer`) and the dialed end's
-//! (`commands::fleet_link`, *Peer links*). [`Follow`] is how either one
-//! follows the pin and pushes it.
+//! and handed off to (`update::install_received`). A link whose transfer
+//! doesn't start within [`PUSH_WAIT`] ends too, and is redialed. Shared by
+//! a peer link's two ends: the dialer's (`fleet::dialer`) and the dialed
+//! end's (`commands::fleet_link`, *Peer links*). [`Follow`] is how either
+//! one follows the pin and pushes it; its `dev_builds` is read at each
+//! link's `Hello`s, so a hand edit of `member.toml` counts from the next
+//! link.
 
 use std::net::Shutdown;
 use std::path::PathBuf;
@@ -20,38 +23,23 @@ use super::transfer::Receivers;
 use super::update::{BINARY_KIND, BINARY_LIMIT, Steps};
 use crate::serve::endpoint::Stream;
 
-/// How this host follows the fleet's pinned build on a peer link.
 #[derive(Clone)]
 pub struct Follow {
-    /// The update's steps (`update::Release` in production).
     pub steps: Arc<dyn Steps>,
-    /// `member.toml`'s `dev-builds` or trust `full`
-    /// (`fleet::member::Member::takes_dev_builds`), read at each link's
-    /// `Hello`s (a hand edit counts from the next link).
     pub dev_builds: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// This host's kept builds (`update::builds_dir` of `member.toml`'s
-    /// dir): what the authority pushes once it runs another build
-    /// (`update::Source::Kept`).
     pub builds: PathBuf,
 }
 
-/// How long a link waiting for the pinned binary waits for its transfer to
-/// start; then it ends (and is redialed).
 pub const PUSH_WAIT: Duration = Duration::from_secs(60);
 
-/// How a wait ends its link: the dialer's stream shut, the dialed end's
-/// `link::Outlet::hang_up`.
 pub type EndLink = Box<dyn Fn() + Send + Sync>;
 
-/// The [`EndLink`] of a link over `stream`: shut both ways.
 pub fn shutting(stream: Stream) -> EndLink {
     Box::new(move || {
         let _ = stream.shutdown(Shutdown::Both);
     })
 }
 
-/// The pinned binary on its way (`Decision::Receive`): what the `binary`
-/// receiver takes, for the one link waiting for it.
 #[derive(Default)]
 pub struct Incoming {
     want: Mutex<Option<Want>>,
@@ -61,16 +49,11 @@ pub struct Incoming {
 
 pub struct Want {
     seq: u64,
-    /// The fleet's pin: what the binary must be (`update::install_received`).
     pub pin: Pin,
-    /// The private scratch dir it lands in.
     pub dir: PathBuf,
-    /// Ends the link once the wait is over (received or not).
     end: Option<EndLink>,
-    /// Its transfer's header was taken: no other is.
     started: bool,
     pub received: Option<PathBuf>,
-    /// Why it didn't come.
     pub why: Option<String>,
 }
 
@@ -81,14 +64,12 @@ impl Want {
 }
 
 impl Incoming {
-    /// Wait for `pin`'s binary on the link `end` ends; the wait's `seq`.
     pub fn expect(&self, pin: Pin, dir: PathBuf, end: Option<EndLink>) -> u64 {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         *self.want.lock().unwrap() = Some(Want { seq, pin, dir, end, started: false, received: None, why: None });
         seq
     }
 
-    /// End the current wait with `f`: its link ended.
     fn finish(&self, f: impl FnOnce(&mut Want)) {
         if let Some(w) = self.want.lock().unwrap().as_mut() {
             f(w);
@@ -99,14 +80,12 @@ impl Incoming {
         self.wake.notify_all();
     }
 
-    /// The wait, over (its link ended).
     pub fn take(&self) -> Option<Want> {
         let want = self.want.lock().unwrap().take();
         self.wake.notify_all();
         want
     }
 
-    /// After `wait` without the transfer starting, wait `seq` ends with why.
     pub fn watch(self: &Arc<Self>, seq: u64, wait: Duration) {
         let me = Arc::clone(self);
         let _ = std::thread::Builder::new().name("fleet-push-wait".into()).spawn(move || {
@@ -120,8 +99,6 @@ impl Incoming {
         });
     }
 
-    /// `receivers` taking the pinned binary ([`BINARY_KIND`]) into the
-    /// current wait's dir, once; with no wait, refused at the header.
     pub fn receiver(self: &Arc<Self>, receivers: Receivers) -> Receivers {
         let (take, done, failed) = (Arc::clone(self), Arc::clone(self), Arc::clone(self));
         receivers
@@ -149,9 +126,6 @@ impl Incoming {
 mod tests {
     use super::*;
 
-    /// The `binary` receiver takes one transfer, only while a link waits
-    /// for it; a wait whose transfer never starts ends with why, its link
-    /// shut.
     #[test]
     fn the_binary_receiver_takes_one_while_waited_for() {
         use crate::serve::fleet::transfer::{self, Header};

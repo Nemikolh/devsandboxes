@@ -5,7 +5,8 @@
 //! controllers enabled at the root, as docker-in-docker sets up), leaving
 //! the exec'd process in the engine's cgroup, outside the container's
 //! namespace. A container runtime started from such a process can't place
-//! its own containers (docs/architecture/helper/in-container.md).
+//! its own containers (docs/architecture/helper/in-container.md). A v2 path
+//! is outside when it starts with `/..`, the kernel's name for an ancestor.
 
 const USAGE: &str = "usage: devsbd cgroup check";
 
@@ -29,9 +30,6 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
-/// The cgroup v2 path in `/proc/self/cgroup` when it lies outside this
-/// cgroup namespace's root (`/..` up front: the kernel's way of naming an
-/// ancestor). `None` when inside, or with no v2 entry (cgroup v1 only).
 fn outside(text: &str) -> Option<&str> {
     let path = text.lines().find_map(|l| l.strip_prefix("0::"))?;
     (path == "/.." || path.starts_with("/../")).then_some(path)
@@ -48,7 +46,10 @@ mod tests {
         assert_eq!(outside("0::/init\n"), None);
         assert_eq!(outside("0::/\n"), None);
         assert_eq!(outside("0::/..x\n"), None, "a name, not the parent");
-        // Hybrid: the v1 lines don't count, the v2 one does.
+    }
+
+    #[test]
+    fn hybrid_cgroup_ignores_the_v1_lines_and_reads_the_v2_one() {
         assert_eq!(outside("12:memory:/../x\n0::/\n"), None);
         assert_eq!(outside("12:memory:/\n0::/../y\n"), Some("/../y"));
         assert_eq!(outside("12:memory:/../x\n"), None, "v1 only");

@@ -13,22 +13,16 @@ use serde_json::{Map, Value};
 use crate::ask::Node;
 use crate::ask::style::Role;
 
-/// Fields read on their own; every other pinned field is compared whole.
-const READ: &[&str] = &["upstreams", "mode", "scopes", "never", "login"];
+const FIELDS_READ_ON_THEIR_OWN: &[&str] = &["upstreams", "mode", "scopes", "never", "login"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct View {
     pub kind: String,
     pub mode: String,
-    /// `host`, or `host (private)`.
     pub upstreams: BTreeSet<String>,
-    /// Scope name → its routes.
     pub scopes: BTreeMap<String, BTreeSet<String>>,
     pub never: BTreeSet<String>,
-    /// `(method, hint)`, a broad login's method as `<method>.broad`.
     pub login: Vec<(String, Option<String>)>,
-    /// The other pinned fields, plus `scopes.<name>.permissions`,
-    /// `login.<method>.create` and `login.<method>.scope`.
     pub rest: BTreeMap<String, Value>,
 }
 
@@ -50,8 +44,11 @@ impl View {
                 })
             })
             .collect::<Result<_>>()?;
-        let mut rest: BTreeMap<String, Value> =
-            claim.iter().filter(|(k, _)| !READ.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut rest: BTreeMap<String, Value> = claim
+            .iter()
+            .filter(|(k, _)| !FIELDS_READ_ON_THEIR_OWN.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let mut scopes = BTreeMap::new();
         for (name, scope) in claim.get("scopes").and_then(Value::as_object).into_iter().flatten() {
             scopes.insert(name.clone(), strings(scope.get("routes"))?);
@@ -63,7 +60,6 @@ impl View {
             .iter()
             .map(|l| {
                 let method = l.get("method").and_then(Value::as_str).context("a login without `method`")?;
-                // A claim may have a method twice, broad and not.
                 let method = match l.get("broad").and_then(Value::as_bool) {
                     Some(true) => format!("{method}.broad"),
                     _ => method.to_string(),
@@ -87,8 +83,6 @@ impl View {
         })
     }
 
-    /// What a version asks, as a prompt's tree: scopes and `never` fold to
-    /// a preview, each scope opening to its routes.
     pub fn fold(&self, version: &str) -> Vec<Node> {
         let mut tree = vec![self.heading().hint(format!("version {version}"))];
         tree.push(match self.upstreams.len() {
@@ -152,12 +146,8 @@ fn strings(v: Option<&Value>) -> Result<BTreeSet<String>> {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Diff {
     pub upstreams: Change,
-    /// Only scopes whose routes changed; a new scope's routes all added, a
-    /// dropped one's all removed.
     pub scopes: BTreeMap<String, Change>,
     pub never: Change,
-    /// Other fields whose value differs (`mode`, `inject`, `refusal`,
-    /// `scopes.<name>.permissions`, …), in name order.
     pub changed: Vec<String>,
 }
 
@@ -203,7 +193,6 @@ pub fn diff(old: &View, new: &View) -> Diff {
         .keys()
         .chain(new.rest.keys())
         .filter(|k| old.rest.get(*k) != new.rest.get(*k))
-        // A new or dropped scope's permissions go with its routes.
         .filter(|k| match k.strip_prefix("scopes.").and_then(|s| s.strip_suffix(".permissions")) {
             Some(scope) => old.scopes.contains_key(scope) && new.scopes.contains_key(scope),
             None => true,
@@ -225,9 +214,6 @@ pub fn diff(old: &View, new: &View) -> Diff {
 }
 
 impl Diff {
-    /// The diff as a prompt's tree, `new`'s `version` against `old`'s
-    /// `approved`. Edited scopes, upstreams and `never` start open;
-    /// a new or dropped scope folds, its lines all one sign.
     pub fn fold(&self, old: &View, new: &View, version: &str, approved: &str) -> Vec<Node> {
         let mut tree = vec![new.heading().hint(format!("version {version}, against approved {approved}"))];
         if !self.upstreams.is_empty() {
@@ -271,7 +257,6 @@ mod tests {
         View::parse(&claim::parse("sentry", claim).unwrap().canonical()).unwrap()
     }
 
-    /// The tree as the plain fallback prints it, one string.
     fn plain(tree: Vec<Node>) -> String {
         crate::ask::fold::Fold::new(tree).plain_lines(crate::ask::Style::plain()).iter().map(|l| format!("{l}\n")).collect()
     }

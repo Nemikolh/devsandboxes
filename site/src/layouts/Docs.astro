@@ -1,4 +1,9 @@
 ---
+// The docs shell: sidebar, article, TOC. `source.action` is `edit` for
+// hand-written pages, `view` for generated ones, where the file isn't the
+// page's text. Search indexes the main column minus the breadcrumb, the
+// eyebrow/tags line (excerpt noise) and the bottom cards, where other pages'
+// titles would match and examples put related cards above the pager.
 import type { MarkdownHeading } from 'astro';
 import { ArrowUpRight, ChevronRight } from '@lucide/astro';
 import Pager from '../components/Pager.astro';
@@ -14,18 +19,11 @@ export interface Props {
   description: string;
   eyebrow: string;
   headings: MarkdownHeading[];
-  /**
-   * Repo-relative file the page comes from. `edit` for hand-written pages;
-   * `view` for generated ones, where the file isn't the page's text.
-   */
   source: { path: string; action: 'edit' | 'view' };
-  /** Breadcrumb section; defaults to Docs. */
   section?: { label: string; href: string };
 }
 
 const { title, description, eyebrow, headings, source, section = { label: 'Docs', href: '/docs/quick-start' } } = Astro.props;
-// Search indexes the main column minus the breadcrumb, the eyebrow/tags line
-// (excerpt noise) and the bottom cards (other pages' titles would match there).
 ---
 
 <Base title={title} description={description}>
@@ -58,7 +56,6 @@ const { title, description, eyebrow, headings, source, section = { label: 'Docs'
           </a>
         </p>
       </article>
-      {/* Examples put related cards above the pager through the `bottom` slot. */}
       <div class="article-bottom" data-pagefind-ignore>
         <slot name="bottom" />
         <Pager />

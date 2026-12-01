@@ -6,6 +6,41 @@
 //! sends and deletes them. Files are named `<secs:010>-<nanos:09>-<pid>` so a
 //! plain name sort is queue order; a record that replaces a queued one takes
 //! its place as `<that name's base>+<n:06>` ([`enqueue_thread`]).
+//!
+//! A file the flusher couldn't parse is moved aside as `BAD_SUFFIX`, left for
+//! a human, so it can't block the queue. A record is written to a dot-prefixed
+//! temp file (skipped by `pending`) and renamed into place, so the flusher
+//! never reads half of one. The outbox is world-writable and sticky because
+//! `notify` runs as the sandbox user and only root can create it under
+//! `/var/lib` (the installer and the daemon make it too); the chmod is
+//! best-effort, as a non-root user fails it on a root-owned dir that is
+//! already right. A thread body is only syntax-checked here and travels
+//! opaque; the key (and a message's thread and id) are pulled out so the
+//! outbox can coalesce and the host can report a rejected body against the
+//! right thread. A message is held to the plan's budget (`MAX_SEND_BODY`), so
+//! it always fits a record with room to spare; the host checks it again.
+//! Flags of `notify` are recognized anywhere before `--`, so `notify "done"
+//! --level warn` doesn't silently fold the flag into the message; the `thread`
+//! JSON body is taken verbatim, even with a leading `-`.
+//!
+//! Queuing a thread message drops every pending record it makes pointless
+//! (`Message::supersedes`): a put carries the whole header, a send the whole
+//! message, so only the newest matters, and a dispatcher that re-asserts every
+//! pass with no dashboard open must not pile up files. Notify records are a
+//! log and are never coalesced, even keyed; unreadable or unparsable files are
+//! left alone, as guessing could drop an unrelated record. The new record
+//! takes the queue position of the oldest one it replaces, not the tail: the
+//! host inserts a new message at the end of the feed when it first sees it, so
+//! moving `send a` behind a later `send b` would swap them in the feed, and
+//! moving a put behind the sends that need its thread would get them rejected.
+//! It is written as `<base>+<n:06>`, the replaced name's base with the next
+//! counter: that sorts right after the replaced name and before any other
+//! record (`+` sorts below the digits every other name continues with).
+//! Racing the flusher is harmless: the new file is in place before the old
+//! one goes, the flusher skips a file that vanished before it could read it
+//! and tolerates one vanishing after the host's `ok` (see `daemon::flush`).
+//! The worst case is the host applying the older record and then the newer
+//! one, which is exactly what the two mean.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -19,8 +54,6 @@ use crate::daemon;
 use crate::json;
 use crate::notify::{self, Level, Message, Record};
 
-/// Suffix of a file the flusher couldn't parse, moved aside so it can't block
-/// the queue; left for a human to inspect.
 pub const BAD_SUFFIX: &str = ".bad";
 
 const USAGE: &str = "usage: devsbd notify [--level info|warn|error] [--link URL] [--key K] [--] <msg>...";
@@ -41,9 +74,6 @@ pub fn run(args: &[String]) -> io::Result<()> {
 
 const THREAD_USAGE: &str = "usage: devsbd thread put [--json '<json>']    (reads stdin without --json)\n       devsbd thread send [--json '<json>']   (reads stdin without --json)\n       devsbd thread withdraw <thread> <id>\n       devsbd thread rm <key>\n       devsbd thread ls [--feed]";
 
-/// What `devsbd thread <verb>` was asked to do. `Put`'s and `Send`'s payload
-/// is `None` until stdin has been read, which [`thread`] does outside the
-/// parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ThreadVerb {
     Put(Option<String>),
@@ -52,8 +82,6 @@ enum ThreadVerb {
     Rm(String),
 }
 
-/// `devsbd thread put|send|withdraw|rm` (docs/architecture/inbox/threads-and-feed.md): queue a thread message in the same durable outbox
-/// `notify` uses, so it lands even with no dashboard open.
 pub fn thread(args: &[String]) -> io::Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let bail = |e: String| -> ! {
@@ -80,8 +108,6 @@ pub fn thread(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-/// argv after `thread` → the verb. The JSON body is taken verbatim, including
-/// a leading `-`, so only `--json` itself is parsed as a flag.
 fn parse_thread_args(args: &[String]) -> Result<ThreadVerb, String> {
     let mut it = args.iter();
     let verb = it.next().ok_or("no verb (put|send|withdraw|rm)")?;
@@ -123,10 +149,6 @@ fn parse_thread_args(args: &[String]) -> Result<ThreadVerb, String> {
     }
 }
 
-/// The record to queue for `verb`. The body is only syntax-checked here and
-/// travels opaque (docs/architecture/helper/decisions.md#dependency-free-helper); the key (and a
-/// message's thread and id) are pulled out so the outbox can coalesce and the
-/// host can report a rejected body against the right thread.
 fn thread_message(verb: ThreadVerb, at: u64) -> Result<Message, String> {
     let bad_key = |key: &str| {
         format!(
@@ -160,8 +182,6 @@ fn thread_message(verb: ThreadVerb, at: u64) -> Result<Message, String> {
             let body = body.unwrap_or_default();
             let [thread, id] = json::parse_fields(&body, ["thread", "id"])?;
             check_message(&thread, &id)?;
-            // The plan's per-message budget, so a message always fits a
-            // record with room to spare; the host checks it again.
             if body.len() > notify::MAX_SEND_BODY {
                 return Err(format!("message longer than {} bytes", notify::MAX_SEND_BODY));
             }
@@ -184,26 +204,6 @@ fn thread_message(verb: ThreadVerb, at: u64) -> Result<Message, String> {
     Ok(message)
 }
 
-/// Queue `message`, dropping every pending record it makes pointless
-/// ([`Message::supersedes`]): a put carries the whole header, a send the
-/// whole message, so only the newest matters, and a dispatcher that
-/// re-asserts every pass with no dashboard open must not pile up files.
-/// Notify records are a log and are never coalesced, even keyed.
-///
-/// **In place.** The new record takes the queue position of the oldest one it
-/// replaces, not the tail: the host inserts a new message at the end of the
-/// feed when it first sees it, so moving `send a` behind a later `send b`
-/// would swap them in the feed, and moving a put behind the sends that need
-/// its thread would get them rejected. It is written as `<base>+<n:06>`, the
-/// replaced name's base with the next counter: that sorts right after the
-/// replaced name and before any other record (`+` sorts below the digits
-/// every other name continues with).
-///
-/// Racing the flusher is harmless: the new file is in place before the old
-/// one goes, the flusher skips a file that vanished before it could read it
-/// and tolerates a vanished file after the host's `ok` (see
-/// `daemon::flush`). The worst case is the host applying the older record and
-/// then the newer one, which is exactly what the two mean.
 pub fn enqueue_thread(dir: &Path, message: &Message, nanos: u32) -> io::Result<PathBuf> {
     let replaced: Vec<PathBuf> = pending(dir)?.into_iter().filter(|p| supersedes(p, message)).collect();
     let path = match replaced.first().and_then(|p| p.file_name()?.to_str()) {
@@ -216,8 +216,6 @@ pub fn enqueue_thread(dir: &Path, message: &Message, nanos: u32) -> io::Result<P
     Ok(path)
 }
 
-/// The name a record replacing queued file `name` is written under:
-/// `<base>+<n + 1:06>` for `<base>+<n>`, else `<name>+000001`.
 fn successor(name: &str) -> String {
     let (base, n) = match name.split_once('+') {
         Some((base, n)) => (base, n.parse::<u64>().unwrap_or(0)),
@@ -226,9 +224,6 @@ fn successor(name: &str) -> String {
     format!("{base}+{:06}", n + 1)
 }
 
-/// Whether `message` replaces the queued file at `path`. Unreadable or
-/// unparsable files are left alone: the flusher moves those aside, and
-/// guessing at them could drop an unrelated record.
 fn supersedes(path: &Path, message: &Message) -> bool {
     fs::read_to_string(path)
         .ok()
@@ -236,10 +231,6 @@ fn supersedes(path: &Path, message: &Message) -> bool {
         .is_some_and(|queued| message.supersedes(&queued))
 }
 
-/// argv after `notify` → the record to queue. Flags are recognized anywhere
-/// before `--` (so `notify "done" --level warn` doesn't silently fold the flag
-/// into the message); after `--`, everything is message. The message is the
-/// remaining words joined by spaces and must be non-empty.
 fn parse_args(args: &[String], at: u64) -> Result<Record, String> {
     let mut record = Record { level: Level::Info, key: None, link: None, msg: String::new(), at };
     let mut words: Vec<&str> = Vec::new();
@@ -278,10 +269,6 @@ fn parse_args(args: &[String], at: u64) -> Result<Record, String> {
     Ok(record)
 }
 
-/// Create the outbox if missing, world-writable + sticky (`notify` runs as
-/// the sandbox user; only root can create it under `/var/lib`, so the
-/// installer and the daemon make it too). The chmod is best-effort: as a
-/// non-root user it fails on a root-owned dir that is already right.
 pub fn ensure_dir(dir: &Path) -> io::Result<()> {
     if !dir.is_dir() {
         fs::create_dir_all(dir)?;
@@ -290,14 +277,11 @@ pub fn ensure_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Write `message` into `dir` atomically: a dot-prefixed temp file (skipped by
-/// `pending`) renamed into place, so the flusher never reads half a record.
 pub fn enqueue(dir: &Path, message: &Message, nanos: u32) -> io::Result<PathBuf> {
     let name = format!("{:010}-{nanos:09}-{}", message.at(), std::process::id());
     write_record(dir, &name, message)
 }
 
-/// Write `message` atomically as `dir/name` (see [`enqueue`]).
 fn write_record(dir: &Path, name: &str, message: &Message) -> io::Result<PathBuf> {
     ensure_dir(dir)?;
     let tmp = dir.join(format!(".{name}.tmp"));
@@ -314,8 +298,6 @@ fn write_record(dir: &Path, name: &str, message: &Message) -> io::Result<PathBuf
     Ok(path)
 }
 
-/// Queued records in `dir`, oldest first. Skips temp files (leading `.`) and
-/// moved-aside ones (`BAD_SUFFIX`). A missing dir is an empty queue.
 pub fn pending(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
@@ -332,10 +314,6 @@ pub fn pending(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(names.into_iter().map(|n| dir.join(n)).collect())
 }
 
-/// Read and validate one queued file: `Ok(Ok(bytes))` for a well-formed
-/// record, `Ok(Err(reason))` when its content is bad and it must be moved
-/// aside (not UTF-8, unparseable, over `MAX_RECORD`). `Err` is an I/O error:
-/// the flush stops and retries later.
 pub fn load(path: &Path) -> io::Result<Result<Vec<u8>, String>> {
     let bytes = fs::read(path)?;
     if bytes.len() > notify::MAX_RECORD {
@@ -348,23 +326,18 @@ pub fn load(path: &Path) -> io::Result<Result<Vec<u8>, String>> {
     Ok(verdict.map(|()| bytes))
 }
 
-/// Rename `path` to `<path>.bad`, out of the queue.
 pub fn move_aside(path: &Path) -> io::Result<()> {
     let mut bad = path.as_os_str().to_owned();
     bad.push(BAD_SUFFIX);
     fs::rename(path, bad)
 }
 
-/// Tell a running daemon there's something to flush. Best-effort: no daemon
-/// means the record waits for the next one (or its periodic retry).
 pub fn poke() {
     if let Ok(mut s) = UnixStream::connect(daemon::API_SOCK) {
         let _ = s.write_all(&[daemon::API_POKE]);
     }
 }
 
-/// A fresh, not-yet-created directory under the temp dir, for tests that
-/// need a real outbox (`notify::OUTBOX` is injectable everywhere it's used).
 #[cfg(test)]
 pub fn test_dir(tag: &str) -> PathBuf {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -396,12 +369,21 @@ mod tests {
                 at: 42,
             }
         );
-        // Defaults, and flags after words.
+    }
+
+    #[test]
+    fn args_default_and_flags_may_follow_words() {
         let r = parse(&["done", "--level", "error"]).unwrap();
         assert_eq!((r.level, r.msg.as_str(), r.key), (Level::Error, "done", None));
-        // `--` ends option parsing: dashes and `=` stay in the message.
+    }
+
+    #[test]
+    fn double_dash_ends_option_parsing_so_dashes_and_equals_stay_in_the_message() {
         assert_eq!(parse(&["--", "--level", "-x", "a=b"]).unwrap().msg, "--level -x a=b");
-        // A lone `-` is a word; so is a word with `=`.
+    }
+
+    #[test]
+    fn a_lone_dash_and_a_word_with_equals_are_words() {
         assert_eq!(parse(&["-", "k=v"]).unwrap().msg, "- k=v");
     }
 
@@ -424,16 +406,14 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_creates_the_dir_and_pending_is_oldest_first() {
+    fn enqueue_creates_the_dir_and_pending_sorts_by_padded_name_skipping_temp_moved_aside_and_dirs() {
         let dir = test_dir("order").join("outbox");
         assert_eq!(pending(&dir).unwrap(), Vec::<PathBuf>::new(), "missing dir = empty queue");
-        // Queued out of order; digit counts differ, so padding is what sorts them.
         let late = enqueue(&dir, &rec(1_000_000_000, "late"), 5).unwrap();
         let early = enqueue(&dir, &rec(999, "early"), 7).unwrap();
         let same_sec_first = enqueue(&dir, &rec(1_000_000_000, "first"), 1).unwrap();
         let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o1777);
-        // Noise the queue must skip: temp files, moved-aside files, dirs.
         fs::write(dir.join(".0000000001-000000000-1.tmp"), "half").unwrap();
         fs::write(dir.join(format!("0000000002-000000000-1{BAD_SUFFIX}")), "junk").unwrap();
         fs::create_dir(dir.join("0000000003-sub")).unwrap();
@@ -450,7 +430,6 @@ mod tests {
         pending(dir)
             .unwrap()
             .iter()
-            // Junk a test planted is skipped, as the coalescer skips it.
             .filter_map(|p| notify::decode(&fs::read_to_string(p).unwrap()).ok())
             .collect()
     }
@@ -492,7 +471,6 @@ mod tests {
             thread_message(ThreadVerb::Rm("pr-1".into()), 7).unwrap(),
             Message::ThreadRm { at: 7, key: "pr-1".into() }
         );
-        // Syntax, shape and the key rules, each a one-liner.
         assert!(put("{").unwrap_err().contains("expected"));
         assert!(put("[]").unwrap_err().contains("expected a JSON object"));
         assert_eq!(put("{}").unwrap_err(), "no `key` field");
@@ -501,41 +479,67 @@ mod tests {
             assert!(put(bad).unwrap_err().starts_with("bad key "), "{bad}");
         }
         assert!(thread_message(ThreadVerb::Rm("A".into()), 7).unwrap_err().starts_with("bad key "));
-        // The record cap applies to a body as much as to a message.
+    }
+
+    #[test]
+    fn the_record_cap_applies_to_a_thread_body_as_much_as_to_a_message() {
+        let put = |json: &str| thread_message(ThreadVerb::Put(Some(json.into())), 7);
         let big = format!("{{\"key\":\"k\",\"m\":\"{}\"}}", "x".repeat(notify::MAX_RECORD));
         assert!(put(&big).unwrap_err().contains("longer than"));
     }
 
+    fn keyed_note() -> Message {
+        Message::Notify(Record { level: Level::Info, key: Some("pr-1".into()), link: None, msg: "hi".into(), at: 1 })
+    }
+
     #[test]
-    fn queuing_a_thread_message_coalesces_the_same_key_in_place() {
-        let dir = test_dir("coalesce");
-        // A keyed notify record for the same key: a log entry, kept.
-        let note = Message::Notify(Record {
-            level: Level::Info,
-            key: Some("pr-1".into()),
-            link: None,
-            msg: "hi".into(),
-            at: 1,
-        });
+    fn a_newer_put_takes_the_older_ones_place_and_a_keyed_notify_stays_a_log_entry() {
+        let dir = test_dir("coalesce-put");
+        let note = keyed_note();
         enqueue(&dir, &note, 0).unwrap();
         enqueue_thread(&dir, &put(2, "pr-1", "v1"), 1).unwrap();
         enqueue_thread(&dir, &put(3, "pr-2", "other"), 2).unwrap();
         enqueue_thread(&dir, &put(4, "pr-1", "v2"), 3).unwrap();
-        // The newer put took the older one's place, ahead of pr-2's.
-        assert_eq!(queued(&dir), [note.clone(), put(4, "pr-1", "v2"), put(3, "pr-2", "other")]);
-        // An rm supersedes a pending put for its key, in its place too.
+        assert_eq!(queued(&dir), [note, put(4, "pr-1", "v2"), put(3, "pr-2", "other")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_rm_supersedes_a_pending_put_for_its_key_in_its_place() {
+        let dir = test_dir("coalesce-rm");
+        let note = keyed_note();
+        enqueue(&dir, &note, 0).unwrap();
+        enqueue_thread(&dir, &put(2, "pr-1", "v1"), 1).unwrap();
+        enqueue_thread(&dir, &put(3, "pr-2", "other"), 2).unwrap();
+        enqueue_thread(&dir, &put(4, "pr-1", "v2"), 3).unwrap();
         let rm = Message::ThreadRm { at: 5, key: "pr-1".into() };
         enqueue_thread(&dir, &rm, 4).unwrap();
-        assert_eq!(queued(&dir), [note.clone(), rm.clone(), put(3, "pr-2", "other")]);
-        // A put after an rm is a fresh thread: both stay, rm first.
-        let names = |dir: &Path| pending(dir).unwrap().iter().map(|p| p.file_name().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(queued(&dir), [note, rm, put(3, "pr-2", "other")]);
+        let names = pending(&dir).unwrap().iter().map(|p| p.file_name().unwrap().to_owned()).collect::<Vec<_>>();
+        assert!(names.iter().any(|n| n.to_str().unwrap().ends_with("+000002")), "{names:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_put_after_an_rm_is_a_fresh_thread_and_both_stay_rm_first() {
+        let dir = test_dir("coalesce-put-after-rm");
+        enqueue_thread(&dir, &put(2, "pr-1", "v1"), 0).unwrap();
+        let rm = Message::ThreadRm { at: 3, key: "pr-1".into() };
+        enqueue_thread(&dir, &rm, 1).unwrap();
+        enqueue_thread(&dir, &put(6, "pr-1", "v3"), 2).unwrap();
+        assert_eq!(queued(&dir), [rm, put(6, "pr-1", "v3")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unparsable_file_is_left_alone_not_guessed_at() {
+        let dir = test_dir("coalesce-junk");
         let junk = dir.join("0000000000-000000000-9");
+        enqueue_thread(&dir, &put(2, "pr-1", "v1"), 0).unwrap();
         fs::write(&junk, "not a record").unwrap();
-        enqueue_thread(&dir, &put(6, "pr-1", "v3"), 5).unwrap();
-        assert_eq!(queued(&dir), [note, rm, put(3, "pr-2", "other"), put(6, "pr-1", "v3")]);
-        // A file the flusher already moved aside, and junk, are left alone.
-        assert!(junk.is_file(), "an unparsable file is not guessed at");
-        assert!(names(&dir).iter().any(|n| n.to_str().unwrap().ends_with("+000002")), "{:?}", names(&dir));
+        enqueue_thread(&dir, &put(3, "pr-1", "v2"), 1).unwrap();
+        assert!(junk.is_file());
+        assert_eq!(queued(&dir), [put(3, "pr-1", "v2")]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -548,31 +552,47 @@ mod tests {
         Message::ThreadWithdraw { at, key: thread.into(), id: id.into() }
     }
 
-    #[test]
-    fn sends_coalesce_per_thread_and_id_keeping_cross_id_order() {
-        let dir = test_dir("coalesce-send");
+    fn queue_with_sends(dir: &Path) -> Message {
         let put = put(1, "t", "h");
-        enqueue_thread(&dir, &put, 0).unwrap();
-        enqueue_thread(&dir, &send(2, "t", "a", "a1"), 1).unwrap();
-        enqueue_thread(&dir, &send(3, "t", "b", "b1"), 2).unwrap();
-        enqueue_thread(&dir, &send(4, "u", "a", "other thread"), 3).unwrap();
-        // `a` re-sent: the newest body, still ahead of `b`.
+        enqueue_thread(dir, &put, 0).unwrap();
+        enqueue_thread(dir, &send(2, "t", "a", "a1"), 1).unwrap();
+        enqueue_thread(dir, &send(3, "t", "b", "b1"), 2).unwrap();
+        enqueue_thread(dir, &send(4, "u", "a", "other thread"), 3).unwrap();
+        put
+    }
+
+    #[test]
+    fn a_resent_send_takes_the_newest_body_and_stays_ahead_of_later_ids() {
+        let dir = test_dir("coalesce-send");
+        let put = queue_with_sends(&dir);
         enqueue_thread(&dir, &send(5, "t", "a", "a2"), 4).unwrap();
-        assert_eq!(queued(&dir), [put.clone(), send(5, "t", "a", "a2"), send(3, "t", "b", "b1"), send(4, "u", "a", "other thread")]);
-        // A withdraw replaces a queued send of its id, and a send a withdraw.
-        enqueue_thread(&dir, &withdraw(6, "t", "b"), 5).unwrap();
+        assert_eq!(queued(&dir), [put, send(5, "t", "a", "a2"), send(3, "t", "b", "b1"), send(4, "u", "a", "other thread")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_withdraw_replaces_a_queued_send_of_its_id_and_a_send_replaces_a_withdraw() {
+        let dir = test_dir("coalesce-withdraw");
+        let put = queue_with_sends(&dir);
+        enqueue_thread(&dir, &withdraw(6, "t", "b"), 4).unwrap();
         assert_eq!(queued(&dir)[2], withdraw(6, "t", "b"));
-        enqueue_thread(&dir, &send(7, "t", "b", "b2"), 6).unwrap();
-        enqueue_thread(&dir, &send(8, "t", "a", "a3"), 7).unwrap();
+        enqueue_thread(&dir, &send(7, "t", "b", "b2"), 5).unwrap();
+        enqueue_thread(&dir, &send(8, "t", "a", "a3"), 6).unwrap();
         assert_eq!(
             queued(&dir),
-            [put.clone(), send(8, "t", "a", "a3"), send(7, "t", "b", "b2"), send(4, "u", "a", "other thread")]
+            [put, send(8, "t", "a", "a3"), send(7, "t", "b", "b2"), send(4, "u", "a", "other thread")]
         );
-        // A put leaves queued sends alone; an rm takes its thread's with it.
-        enqueue_thread(&dir, &self::put(9, "t", "h2"), 8).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_put_leaves_queued_sends_alone_and_an_rm_takes_its_threads_with_it() {
+        let dir = test_dir("coalesce-put-rm");
+        queue_with_sends(&dir);
+        enqueue_thread(&dir, &put(9, "t", "h2"), 4).unwrap();
         assert_eq!(queued(&dir).len(), 4);
         let rm = Message::ThreadRm { at: 10, key: "t".into() };
-        enqueue_thread(&dir, &rm, 9).unwrap();
+        enqueue_thread(&dir, &rm, 5).unwrap();
         assert_eq!(queued(&dir), [rm, send(4, "u", "a", "other thread")]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -617,14 +637,18 @@ mod tests {
             let err = send(&format!(r#"{{"thread":"t","id":"{bad}"}}"#)).unwrap_err();
             assert!(err.starts_with("bad id "), "{bad}: {err}");
         }
-        // The message budget, under the record cap.
-        let pad = "x".repeat(notify::MAX_SEND_BODY);
-        let err = send(&format!(r#"{{"thread":"t","id":"a","p":"{pad}"}}"#)).unwrap_err();
-        assert_eq!(err, format!("message longer than {} bytes", notify::MAX_SEND_BODY));
         let withdraw = |t: &str, id: &str| thread_message(ThreadVerb::Withdraw { thread: t.into(), id: id.into() }, 7);
         assert_eq!(withdraw("pr-1", "run-1").unwrap(), self::withdraw(7, "pr-1", "run-1"));
         assert!(withdraw("-x", "a").unwrap_err().starts_with("bad thread "));
         assert!(withdraw("t", "A").unwrap_err().starts_with("bad id "));
+    }
+
+    #[test]
+    fn a_send_body_over_the_message_budget_is_refused_under_the_record_cap() {
+        let send = |json: &str| thread_message(ThreadVerb::Send(Some(json.into())), 7);
+        let pad = "x".repeat(notify::MAX_SEND_BODY);
+        let err = send(&format!(r#"{{"thread":"t","id":"a","p":"{pad}"}}"#)).unwrap_err();
+        assert_eq!(err, format!("message longer than {} bytes", notify::MAX_SEND_BODY));
     }
 
     #[test]

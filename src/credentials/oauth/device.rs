@@ -12,13 +12,10 @@ use crate::credentials::store::{OAuthToken, Secret};
 
 const GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
-/// RFC 8628 §3.2's default when the provider sends none.
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 
-/// §3.5: `slow_down` adds this to the interval.
 const SLOW_DOWN: Duration = Duration::from_secs(5);
 
-/// The device authorization response (§3.2).
 pub struct Authorization {
     pub device_code: Secret,
     pub user_code: String,
@@ -28,7 +25,6 @@ pub struct Authorization {
     pub interval: Option<u64>,
 }
 
-/// Errors name the status and the provider's error, never the body.
 pub fn parse_authorization(status: u16, content_type: Option<&str>, body: &[u8]) -> Result<Authorization> {
     let map = fields(content_type, body).with_context(|| format!("the device endpoint answered {status}"))?;
     if let Some(e) = super::error(&map) {
@@ -41,7 +37,6 @@ pub fn parse_authorization(status: u16, content_type: Option<&str>, body: &[u8])
     Ok(Authorization {
         device_code: Secret::new(need("device_code")?),
         user_code: need("user_code")?,
-        // Google's pre-RFC name.
         verification_uri: text(&map, "verification_uri")
             .or_else(|| text(&map, "verification_url"))
             .context("the device endpoint's reply has no `verification_uri`")?,
@@ -51,11 +46,9 @@ pub fn parse_authorization(status: u16, content_type: Option<&str>, body: &[u8])
     })
 }
 
-/// The poll's state between two token requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Poller {
     pub interval: Duration,
-    /// On the [`Clock`]'s scale: past it the code is dead.
     pub deadline: Duration,
 }
 
@@ -72,7 +65,6 @@ impl Poller {
         }
     }
 
-    /// One token reply: wait and ask again, done, or the login's end.
     pub fn next(&mut self, reply: Reply) -> Result<Step> {
         let e = match reply {
             Reply::Token(t) => return Ok(Step::Done(t)),
@@ -92,8 +84,6 @@ impl Poller {
     }
 }
 
-/// Polls with `ask` every interval until a token, a refusal, or the code's
-/// expiry.
 pub fn poll(auth: &Authorization, clock: &mut dyn Clock, mut ask: impl FnMut() -> Result<Reply>) -> Result<TokenSet> {
     let mut p = Poller::new(auth, clock.now());
     loop {

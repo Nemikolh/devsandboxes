@@ -18,13 +18,10 @@ use crate::credentials::ca::Leaf;
 
 pub const ALPN: &[u8] = b"http/1.1";
 
-/// A `CONNECT` target or SNI as the CA and the claims name hosts:
-/// lowercase, one trailing dot dropped.
 pub fn fold(host: &str) -> String {
     host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
 }
 
-/// The server side for one intercepted connection to `host`.
 pub fn server_config(host: &str, leaf: Leaf) -> Result<Arc<ServerConfig>> {
     let key = rustls::crypto::ring::sign::any_supported_type(&leaf.key).context("the leaf's key")?;
     let only = OnlyHost { host: host.to_string(), key: Arc::new(CertifiedKey::new(leaf.chain, key)) };
@@ -37,7 +34,6 @@ pub fn server_config(host: &str, leaf: Leaf) -> Result<Arc<ServerConfig>> {
     Ok(Arc::new(config))
 }
 
-/// Answers only a ClientHello whose SNI is the `CONNECT` target.
 struct OnlyHost {
     host: String,
     key: Arc<CertifiedKey>,

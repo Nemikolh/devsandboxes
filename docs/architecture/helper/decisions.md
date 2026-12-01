@@ -114,3 +114,196 @@ instances and service terminals stay plain execs. Mechanism:
   opt-in timeout can come later).
 - Code: `commands::exec::session_for`, `commands::exec::choose_session`,
   `devsbd::sessions`
+
+## Session client exit codes
+
+A `devsbd session` client exits with its program's own status, or with a code
+the helper reserves: `NO_SESSION_EXIT` (250) when there is no session to attach
+to (unknown id, `lost`, or the connection to the supervisor went away without
+an end), `DETACHED_EXIT` (251) when another client took the session over, and
+`VERSION_EXIT` (252) when the session was started by a helper speaking another
+session wire version. `session rm` reports a missing session as 250 too. An
+attach is kept as an end value apart from exit codes until it reaches the CLI
+or the RPC caller. Mechanism: [in-container](in-container.md#sessions-devsbd-session-newattachlsrmprune).
+
+- Why: the codes sit above every status a shell reports for a program (0–125,
+  126/127, 128+n for signals up to 64 → 192), below ssh's 255, and apart from
+  the helper's own (`control::EXIT_*`, `proto::MISMATCH_EXIT`), so a caller
+  can tell them from the program's own status (only a program choosing the
+  exact code can't be told). `VERSION_EXIT` is not 250 because the session is
+  still there and its program runs on: the supervisor keeps its binary while a
+  newer helper is installed. `session rm` uses 250 so the host's `exec --end`
+  tells "not there" from a failed end without reading stderr.
+- Rejected: reusing 250 for a version mismatch (the host would report a live
+  session as gone).
+- Code: `sessions::NO_SESSION_EXIT`, `sessions::DETACHED_EXIT`,
+  `sessions::VERSION_EXIT`
+
+## Mux never blocks its frame reader
+
+The frame reader of a `Mux` (`serve_with`) never waits on the connection's
+writer, a flow stream's local socket or a callback that takes long: replies
+it owes go through a control queue drained by their own thread
+(`Mux::send_ctl`), each flow stream has a write queue and a writer thread, and
+`on_open`, `on_connect` and `on_close` must return at once. Mechanism:
+[protocol](protocol.md#mux).
+
+- Why: a pump can hold the writer while blocked on a full pipe that only the
+  peer's reader drains; if the peer's reader sits in the same spot, neither
+  pipe drains again. A reader that stalls also leaves `last_inbound` stale,
+  so the keepalive would call a live peer dead. Identical queued `Pong`s
+  coalesce so a peer flooding `Ping`s without reading can't grow the queue.
+  The keepalive `Ping` uses `try_lock` on the writer for the same reason: a
+  writer stuck on a wedged peer must not park the thread that decides the
+  peer is dead. `last_inbound` starts at construction, so a peer that never
+  sends a frame is still declared dead after `KEEPALIVE_TIMEOUT`.
+- Why per-stream state is small: the per-stream threads run on 128 KiB stacks
+  (`STREAM_STACK`; buffers are on the heap, and it still leaves room for a
+  panic's message and backtrace). One condvar serves a flow stream's pump
+  (waiting for credit) and writer (waiting for data), every change is
+  announced with `notify_all`, so neither misses its wake-up. `recv_credit`
+  mirrors the peer's send credit, so an inbound `Data` beyond it is an
+  overrun and the write queue is bounded by the window by construction.
+  Host-allocated ids count up and skip live ones: after a both-`Eof`
+  teardown the peer may not have processed our last frame for an id yet, and
+  reusing it at once could graft stale frames onto the new stream.
+- Why the ordering rules: a stream is registered before its `Connect` or
+  `Open` goes out so the peer's answer finds it, and its threads start after
+  so no `Data` precedes that frame. `serve` sets `ended` before it clears
+  pending queries and drains streams, so a `port_query` or `open_host` racing
+  the end either sees `ended` or has its entry cleaned up. A refused duplicate
+  id makes a misbehaving peer drop its existing stream with that id, which is
+  acceptable: only a broken or hostile peer reuses a live id. Stream caps
+  count peer-allocated streams apart from forwarded ones, so forwards can't
+  crowd out the agent. An older peer never sends `Caps`, so `peer_caps` is
+  `None` and the daemon treats it as agent-capable.
+- Rejected: writing replies inline from the reader (the deadlock above); a
+  trait object for `Conn` (the mux stays std-only and monomorphic).
+- Code: `mux::Mux::send_ctl`, `mux::Mux::serve_with`, `mux::STREAM_STACK`,
+  `mux::next_host_id`
+
+## Host bridge ordering and caps
+
+A host bridge publishes state in a fixed order and bounds what a container
+can make it run. Mechanism: [bridges](bridges.md#lifecycle-of-one-bridge).
+
+- Why the order: the handshake thread sets `done` before it records a
+  failed `outcome`, so a caller that sees the failure also sees the bridge
+  dead and an urgent reconcile respawns it; it publishes the mux and the
+  daemon's caps before it reports `Ready`, so a caller that sees `Ready` finds
+  `peer_caps()` and `connect()` ready, and likewise the board's link. A
+  watchdog kills the child if no handshake result comes within
+  `HANDSHAKE_TIMEOUT`, which unblocks the blocking read; `timed_out` makes the
+  handshake thread report the timeout, not the EOF. A bridge exiting
+  `MISMATCH_EXIT` is classified a version mismatch from the exit code, not
+  its text. The bridge advertises `own & daemon` caps, so `daemon_caps` is
+  what the whole path can serve.
+- Why the board is keyed by spawn id: a replaced bridge's late news must not
+  overwrite its successor's, and its late link must not outlive the
+  successor's arrival. A spawn that fails (the `exec` can't start) does not
+  wake the host poll: the wake would make the next pass retry at once, in a
+  loop.
+- Why the caps: handler threads are capped apart (`MAX_HANDLERS`,
+  `MAX_BROKER_HANDLERS`) because the container controls its end of the mux and
+  a peer `Close` frees the mux entry while our handler keeps going, so
+  `mux::MAX_STREAMS` alone doesn't bound them; broker connections last
+  (keep-alive, SSE) and must not starve notify and control. A control stream
+  whose request doesn't end within its timeout is dropped, a wedged
+  `events-follow` writer is cut well past `control::FOLLOW_PING`, so a healthy
+  idle follower never is.
+- Why control ops are serialized: each state-writing op is a `devsandbox`
+  subprocess loading and saving `state.toml`; two at once would lose a write.
+  Reads (`ls`, every run op) and non-dispatchers skip the lock so they never
+  wait behind a long `ensure`.
+- Why `NOTIFY`/`CONTROL`/`HTTP_PROXY` are advertised only with a sink or
+  broker: short-lived sink-less bridges (forwards) must not take notify
+  streams, whose records would be dropped with them, nor control requests,
+  which must outlive a one-shot command; without a broker the helper answers
+  its clients `503` itself rather than routing them to a bridge that refuses
+  the stream. An `open` record's `ok` means taken, not opened: a refused URL
+  isn't worth a resend.
+- Code: `bridge::attach_with`, `bridge::BridgeBoard`, `bridge::own_caps`,
+  `bridge::dispatch_control`
+
+## Daemon routes by the host's caps
+
+The daemon sends a stream to the newest attached bridge whose host serves its
+channel, and keeps every attached bridge so one ending falls back to the
+next. A bridge counts as capable by `daemon::known_host_caps`: a bridge whose
+own `Hello` carries no caps is a pre-forwarding one whose host never sends
+`Caps` (agent only); one with caps whose host `Caps` hasn't arrived yet is
+pending, capable of nothing; once `Caps` arrives, exactly those. Held agent and
+broker clients wait for a capable bridge, not merely a non-empty list.
+Mechanism: [protocol](protocol.md#frames).
+
+- Why: the daemon registers a bridge right after the bridge↔daemon handshake,
+  but the host's `Caps` comes a `docker exec` round trip later, so "no `Caps`
+  yet" is ambiguous. Counting a pending bridge as agent-capable would route
+  agent clients to a just-spawned `devsandbox port` bridge that refuses them,
+  breaking ssh in the container whenever a forward reconnects. A bridge is
+  registered before its mux starts reading, and notifiers take the list lock
+  before waking waiters, so no wake-up slips between a route's predicate
+  check and its wait. A client arriving with no bridge waits `HOLD`: the host
+  starts a CLI `exec`'s bridge concurrently with the command, so a command
+  using the agent at once can beat it.
+- Why the keepalive: a wedged bridge stops reading, so it also stops sending;
+  inbound silence is what catches it, `on_dead` shuts the control connection
+  so `serve` returns and the bridge leaves the list. Without it a wedged
+  newest bridge would stall every agent request routed to it.
+- Why the daemon's `Hello` advertises `DAEMON_CAPS`: the bridge passes the
+  host `own & daemon` caps, so the host only uses what this daemon can serve.
+  `RPC` is always advertised; which methods a daemon offers is `rpc.methods`'
+  answer. A `Connect` is dialed on its own thread so the frame reader never
+  blocks on a slow TCP handshake.
+- Why a bounded follow queue: an `events-follow` relay queues `FOLLOW_QUEUE`
+  chunks for a slow client and drops the follower past that (it exits 75 and
+  reconnects, getting everything unacked again) rather than backing the
+  host's bytes up into the mux, whose frame reader writes legacy streams
+  inline and would stall every stream on the bridge.
+- Accepted gap: an older CLI exec'ing a newer helper sends no `Caps` behind a
+  capable bridge, so that bridge is never used for agent routing and the
+  daemon falls back to others. Mixed CLI builds already evict each other on
+  takeover, so it is rare.
+- Rejected: treating a pending bridge as agent-capable (the ssh breakage
+  above).
+- Code: `daemon::known_host_caps`, `daemon::route_index`, `daemon::Bridges`,
+  `daemon::serve_bridge`
+
+## Root writes into the container
+
+The host writes the helper, the boot file and the broker file as root
+through `exec -i -u root … /bin/sh -c` with `PATH` pinned
+(`runtime::fixed_path`), each to a temp file renamed into place. Install
+tries the recorded arch, else the host's, then the other, and keeps the
+first whose `devsbd version` reports its hash. Mechanism:
+[in-container](in-container.md#files-and-sockets).
+
+- Why: the rename means a concurrent `devsbd version`, a hook firing
+  mid-write or a starting daemon sees the old file or the new one, never half
+  (the install's temp name is per shell, `$$`, so the daemon's install and
+  `start`'s can't interleave). A container whose env puts a planted dir
+  first on `PATH` must not get its fakes run by these root execs. The
+  broker file is world-readable: `devsbd boot` may start the daemon as the
+  container command's user, and it holds nothing secret (phantoms are on the
+  container env anyway). It is rewritten on every ensure and before the
+  daemon starts, since `/run` may be a tmpfs a restart emptied and the
+  daemon reads it only as it starts. The binary survives a docker restart
+  (`/run` is in the writable layer; the daemon doesn't, the bridge
+  self-heals that); the reinstall on every `start` is for CLI upgrades and
+  images that mount a tmpfs at `/run`. The arch retry is blind, not an
+  `exec format error` match whose code and text differ per runtime, and not
+  a `uname`/inspect probe: local runtimes run host-arch containers except
+  emulated images, which the second try covers.
+- The install script makes the outbox, runs and sessions dirs world-writable
+  and sticky because `devsbd notify`, `run start` and `session new` run as
+  the sandbox user. The dirs and the `/usr/local/bin` links are best-effort
+  (read-only or missing dirs), each wrapped in `{ …; }` so none turns a good
+  install into a failure. `/usr/local/bin/xdg-open` (ahead of `/usr/bin` on
+  every default `PATH`, so it covers processes outside `devsandbox exec`'s
+  env) is linked only when nothing is there, not even a dangling link: an
+  image's own `xdg-open` is never clobbered, and one this script made already
+  points at `devsbd`.
+- Rejected: a plain `cat >` over the binary (a half-written helper is
+  visible); resolving the shell or tools through the container's `PATH`.
+- Code: `devsbd::install`, `devsbd::sync_boot`, `devsbd::sync_broker`,
+  `devsbd::ensure_recorded`, `INSTALL_SCRIPT`

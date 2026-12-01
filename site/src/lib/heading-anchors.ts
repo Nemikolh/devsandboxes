@@ -1,21 +1,24 @@
+// Sätteri hast plugins for the Markdown pipeline. Astro's own heading-ids
+// plugin runs after these and keeps an existing `id`, so `headingAnchors`
+// assigns ids with the same slugger and text Astro uses and `getHeadings()`
+// agrees with the anchors. Every depth is slugged so the dedupe sequence
+// (`-1`, `-2`) matches Astro's, and `dropSourceTitle` (the H1 of repo files
+// rendered as pages, `SKILL.md` and `CHANGELOG.md`, whose layout owns the
+// real title) runs before it. Only the TOC's two depths get a visible `#`
+// permalink, an empty anchor (the `#` is CSS) so it stays out of the heading
+// text Astro collects. `tableKeyWeight` weights a table row's first cell, the
+// key a reference table defines, up for Pagefind, so a search for it lands
+// on its row; `tableScroll` wraps tables so wide ones scroll on their own on
+// mobile while staying real full-width tables.
 import type { SatteriProcessorOptions } from '@astrojs/markdown-satteri';
 import GithubSlugger from 'github-slugger';
 
 type HastPluginEntry = NonNullable<SatteriProcessorOptions['hastPlugins']>[number];
 
-/** Depths that get a visible `#` permalink (the TOC shows the same two). */
-const ANCHORED = new Set(['h2', 'h3']);
+const TOC_DEPTHS = new Set(['h2', 'h3']);
 
-/**
- * Sätteri hast plugin: ids + `#` permalinks on headings.
- *
- * Astro's own heading-ids plugin runs after user plugins, so the ids are
- * assigned here with the same slugger and text Astro would use; it then keeps
- * them (it honours an existing `id`), so `getHeadings()` and the anchors
- * agree. Every depth is slugged to keep the dedupe sequence (`-1`, `-2`)
- * identical to Astro's. The anchor is empty (the `#` is CSS) so it doesn't
- * leak into the heading text Astro collects for the TOC.
- */
+export const slugSource = (headingText: string): string => headingText.trim().replace(/^[^\p{L}\p{N}]+/u, '');
+
 export function headingAnchors(): HastPluginEntry {
   return () => {
     const slugger = new GithubSlugger();
@@ -24,14 +27,11 @@ export function headingAnchors(): HastPluginEntry {
       element: {
         filter: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'],
         visit(node, ctx) {
-          // Trimmed: an inline component after the text (`## X <Experimental />`)
-          // leaves a trailing space that would slug to `x-`.
           const text = ctx.textContent(node).trim();
           const existing = node.properties?.id;
-          // Leading punctuation (`${…} variables`) would slug to `-variables`.
-          const slug = typeof existing === 'string' ? existing : slugger.slug(text.replace(/^[^\p{L}\p{N}]+/u, ''));
+          const slug = typeof existing === 'string' ? existing : slugger.slug(slugSource(text));
           if (typeof existing !== 'string') ctx.setProperty(node, 'id', slug);
-          if (!ANCHORED.has(node.tagName)) return;
+          if (!TOC_DEPTHS.has(node.tagName)) return;
           ctx.prependChild(node, {
             type: 'element',
             tagName: 'a',
@@ -48,13 +48,6 @@ export function headingAnchors(): HastPluginEntry {
   };
 }
 
-/**
- * Sätteri hast plugin: drop the H1 of repo files rendered as pages (agent
- * skills' `SKILL.md`, the root `CHANGELOG.md`). Their H1 is the file's own
- * title; the page layout owns the real one, and a second H1 would also land in
- * the TOC data. Must run before `headingAnchors` so slug dedupe matches
- * Astro's pass over the final tree.
- */
 export function dropSourceTitle(): HastPluginEntry {
   return ({ fileURL }) => {
     const path = fileURL?.pathname ?? '';
@@ -71,12 +64,6 @@ export function dropSourceTitle(): HastPluginEntry {
   };
 }
 
-/**
- * Sätteri hast plugin: weight the first cell of each table body row up for
- * Pagefind. In reference tables that cell is the key being defined
- * (`worktree-link`, `scope`), so a search for it should land on its row's
- * section rather than on a passing mention elsewhere.
- */
 export function tableKeyWeight(): HastPluginEntry {
   return {
     name: 'devsandboxes:table-key-weight',
@@ -93,10 +80,6 @@ export function tableKeyWeight(): HastPluginEntry {
   };
 }
 
-/**
- * Sätteri hast plugin: wrap tables in a scroll container, so wide tables
- * scroll on their own on mobile while staying real full-width tables.
- */
 export function tableScroll(): HastPluginEntry {
   return {
     name: 'devsandboxes:table-scroll',

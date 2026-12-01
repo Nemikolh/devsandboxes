@@ -3,6 +3,13 @@
 //! socket pair from [`accept`] (the mux's `on_host_open` hook) and a thread
 //! here that reads the host's request line, dials the named unix socket,
 //! answers (`endpoint.rs`), then splices the two until both directions end.
+//!
+//! Each direction's EOF is passed on as a half-close; a failed copy (the
+//! host's `Close`, the endpoint dying) shuts both sockets so the other
+//! direction doesn't wait on a gone peer. A refusal is answered, our side
+//! half-closed and the host's input drained until its `Eof` or `Close`, as
+//! `rpc_server` does, so the mux ends the stream cleanly. The request line
+//! has a read timeout only to bound a thread held by a host that never sends it.
 
 use std::io;
 use std::net::Shutdown;
@@ -12,15 +19,10 @@ use std::time::Duration;
 use crate::endpoint::{self, Request};
 use crate::mux::Conn;
 
-/// Stack for a stream's threads: buffers live in `io::copy`'s 8 KiB stack
-/// array, well inside this.
 const STACK: usize = 128 * 1024;
 
-/// How long the host has to send its request line: it writes it right after
-/// the `Open`, so this only bounds a thread held by a host that never does.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The mux's `on_host_open` hook for `channel::ENDPOINT`.
 pub fn accept() -> Option<Conn> {
     let (ours, theirs) = UnixStream::pair().ok()?;
     std::thread::Builder::new()
@@ -31,9 +33,6 @@ pub fn accept() -> Option<Conn> {
     Some(ours.into())
 }
 
-/// One stream. A refusal is answered, then our side half-closed and the
-/// host's input drained until its `Eof` (or `Close`), as `rpc_server` does,
-/// so the mux ends the stream cleanly.
 fn serve(stream: UnixStream, dial: impl Fn(&str) -> io::Result<UnixStream>) {
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     let dialed = endpoint::read_line(&mut &stream)
@@ -57,7 +56,6 @@ fn serve(stream: UnixStream, dial: impl Fn(&str) -> io::Result<UnixStream>) {
     splice(stream, target);
 }
 
-/// A short reason the host surfaces, naming the socket.
 fn dial_error(socket: &str, e: &io::Error) -> String {
     match e.kind() {
         io::ErrorKind::NotFound => format!("no such socket ({socket})"),
@@ -67,10 +65,6 @@ fn dial_error(socket: &str, e: &io::Error) -> String {
     }
 }
 
-/// Copy both ways until both end, each direction's EOF passed on as a
-/// half-close. A failed copy (the host's `Close`, the endpoint dying) shuts
-/// both sockets so the other direction ends too instead of waiting on a
-/// peer that's gone.
 fn splice(stream: UnixStream, target: UnixStream) {
     let (Ok(s2), Ok(t2)) = (stream.try_clone(), target.try_clone()) else { return };
     let up = std::thread::Builder::new().name("endpoint-up".into()).stack_size(STACK).spawn(move || pipe(&s2, &t2));
@@ -106,7 +100,6 @@ mod tests {
         dir
     }
 
-    /// The host's end of a served stream, the server on its own thread.
     fn open(dial: impl Fn(&str) -> io::Result<UnixStream> + Send + 'static) -> UnixStream {
         let (host, theirs) = UnixStream::pair().unwrap();
         host.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -133,7 +126,6 @@ mod tests {
         host.write_all(&Request { socket: sock.to_str().unwrap().into() }.encode()).unwrap();
         assert_eq!(answer(&mut host), Ok(()));
         host.write_all(b"ping").unwrap();
-        // Our EOF reaches the endpoint, which only answers after it.
         host.shutdown(Shutdown::Write).unwrap();
         let mut back = Vec::new();
         host.read_to_end(&mut back).unwrap();

@@ -42,10 +42,12 @@ daemon's, not the dashboard's.
 
 One row per thread, newest change first, filtered by `View` (`NeedsYou`,
 `Active`, `Done`, `All`; membership from `src/inbox/view.rs`, shared with
-the API), stepped with `←`/`→` and clamped at the ends. The tab title
+the API), stepped with `←`/`→` and clamped at the ends (wrapping would
+jump from All back to Needs you on a held arrow key). The tab title
 carries the needs-you count. `D` clears notify threads; `d` dismisses a
 notify thread or marks a dispatcher thread done; `u` reopens. The
-list/pane divider drags.
+list/pane divider drags, its drag flag apart from the config modal's so a
+drag in flight on one can't carry over to the other.
 
 ## Read semantics
 
@@ -62,7 +64,9 @@ Always the selected thread: a pinned header (`pane_header`: owner, state,
 child and its status), the thread's open forms pinned under it, then the
 feed newest first (`pane_feed`). Focus zones (`InboxFocus`): `List`,
 `Thread`, `Form`, `Input`; all but `List` shadow the dashboard keys like a
-modal (quit, `:` and `?` stay reachable). `m` toggles raw text.
+modal (quit, `:` and `?` stay reachable). `m` toggles raw text for the
+session, not as a setting: it's for the odd message the renderer gets
+wrong.
 
 Message text renders as markdown (`markdown::render`: headings, lists,
 quotes, code, tables; `inline_spans` for one-line titles and cards),
@@ -79,7 +83,13 @@ rows) when the thread takes replies; `enter` sends `Op::Reply`,
 in the `Form` zone keys pick options or edit a text answer, each finished
 change an `Op::SaveDraft` applied locally at once, and a second `enter`
 after the summary submits (`Op::Submit`). Archived threads (owner removed)
-refuse every user op.
+refuse every user op. Only the focused question shows its `context`: the
+box stays short, and the context is what the user reads while answering.
+Leaving the zone any way keeps a text edit in progress, as `esc` does
+(`close_form_edit`). In the feed, a submitted form points up at its
+submission when that is in the feed (the answers show there, newer, where
+the user reads the outcome), else shows its answers read-only; a
+submission whose message the feed cap dropped shows them by question id.
 
 ## Thread actions
 
@@ -93,12 +103,23 @@ thread's `child` (resolved through the owner's `thread_children` entry
 from the snapshot) or else the owner; nothing a container writes can aim
 a host action elsewhere. VS Code, terminal and forward on a stopped
 target start it first and run when a snapshot shows it up
-(`after_start`); a failed start request drops the waiting action. Marking
+(`after_start`); a failed start request drops the waiting action, and a
+newer such action replaces it (the latest click is what the user wants).
+A missing container or one with a phase isn't started: a rebuild isn't
+the dashboard's to run unasked, and a live run owns its instance. A
+child that doesn't resolve is refused, never swapped for the owner (the
+action was meant for the child's work); the owner is found by
+`instance_id`, so a renamed one still resolves. A host verb that can't
+run sends no event either: the click didn't do what the button says. A
+`vscode` action's caveats (a dropped `--goto`, the queued event) ride
+`App::code_note`, appended to the launch's status line. Marking
 a dispatcher thread done (`d`) or reopening it (`u`) also sets or clears
 its child's done flag (`instances.done`), and so does a button with
 `done: true` (`send_act` → `mark_thread_child`); a thread without a
 `child`, or one whose child doesn't resolve, leaves every flag alone (a
-dispatcher is never marked done for its thread). This is the dashboard's
+dispatcher is never marked done for its thread). That write's outcome
+shows only on failure (`PendingDone::report`), so the thread's own
+status, which names the child, stays. This is the dashboard's
 doing: `inbox.thread.act`/`done`/`reopen` over the API or the CLI change
 the thread only. Links open through `xdg-open`/`open` only
 when they are URLs.

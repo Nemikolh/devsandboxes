@@ -16,8 +16,6 @@ fn dir(tag: &str) -> std::path::PathBuf {
     d
 }
 
-/// The client's side: what it sends, what it's answered. Writes past
-/// `fail_after` bytes fail, as a client gone mid-body.
 struct Client {
     input: Cursor<Vec<u8>>,
     output: Vec<u8>,
@@ -50,12 +48,8 @@ impl Write for Client {
     }
 }
 
-/// Called with the method.
 type Answer = Box<dyn Fn(&str) -> io::Result<Response> + Sync>;
 
-/// Answers every call with `answer`, counting them and keeping each one's
-/// URL and fields; a request body is read whole first, as the real one
-/// sends it.
 struct Registry {
     calls: AtomicUsize,
     seen: Mutex<Vec<(String, Vec<Header>)>>,
@@ -100,7 +94,6 @@ fn ok(body: &'static [u8]) -> io::Result<Response> {
     })
 }
 
-/// Yields `body` then fails, as a connection dropped mid-body.
 struct Cut(&'static [u8]);
 
 impl Read for Cut {
@@ -130,8 +123,6 @@ fn serve_with(cache: &Cache, fetch: &dyn Fetch, peer: Option<&Arc<dyn Peer>>, cl
     (log, String::from_utf8_lossy(&conn.into_inner().output).into_owned())
 }
 
-/// A placing member that keeps `body` (none: it lacks every blob) under
-/// [`TARBALL`]'s key, answering after `delay`; it counts its pulls.
 struct FakePeer {
     pulls: AtomicUsize,
     body: Option<&'static [u8]>,
@@ -182,7 +173,6 @@ fn a_kept_tarball_is_served_again_without_upstream() {
     assert!(out.ends_with("\r\n\r\nthe tarball"), "{out}");
     assert_eq!(reg.seen.lock().unwrap()[0].0, format!("https://{NPM}{TARBALL}"));
 
-    // Both on one keep-alive connection, from the store.
     let requests = get(TARBALL, "") + &get(TARBALL, "Connection: close\r\n");
     let (log, out) = serve(&cache, &reg, Client::new(&requests));
     assert_eq!(reg.calls(), 1);
@@ -207,7 +197,6 @@ fn private_requests_are_not_kept() {
         assert!(out.ends_with("private"), "{out}");
     }
     assert_eq!(reg.calls(), 3);
-    // The credential reaches the registry: passing through, not stripping.
     let seen = reg.seen.lock().unwrap();
     assert!(seen[0].1.iter().any(|h| h.name == "Authorization" && h.value == b"Bearer npm_x"));
     assert_eq!(blobs(&d), 0);
@@ -247,14 +236,12 @@ fn a_partial_upstream_body_never_lands() {
     let (log, out) = serve(&cache, &cut, Client::new(&get(TARBALL, "")));
     assert_eq!((log[0].served, log[0].keep), (Served::Missed, false), "{log:?}");
     assert!(out.ends_with("only part"), "{out}");
-    // A body that ends early without an error (no proof of its end) too.
     let short = Registry::new(|_| {
         let mut r = ok(b"short")?;
         r.length = Length::Exact(100);
         Ok(r)
     });
     serve(&cache, &short, Client::new(&get(TARBALL, "")));
-    // Not a 200, a body delimited by the connection's end, a decoded one.
     let others = [
         Registry::new(|_| ok(b"gone").map(|r| Response { status: 404, ..r })),
         Registry::new(|_| ok(b"to the end").map(|r| Response { length: Length::Unframed, headers: Vec::new(), ..r })),
@@ -321,7 +308,6 @@ fn concurrent_misses_fetch_once() {
         let first = s.spawn(|| serve(&cache, &reg, Client::new(&get(TARBALL, ""))));
         started.recv_timeout(Duration::from_secs(10)).unwrap();
         let second = s.spawn(|| serve(&cache, &reg, Client::new(&get(TARBALL, ""))));
-        // Long enough for the second to reach the flight and wait on it.
         std::thread::sleep(Duration::from_millis(200));
         release.send(()).unwrap();
         let (a, out_a) = first.join().unwrap();
@@ -365,7 +351,6 @@ fn a_miss_is_filled_from_the_peer_without_upstream() {
     assert_eq!(Served::Peer.marker(), "peer");
     assert!(out.ends_with("\r\n\r\nfrom the member"), "{out}");
     assert!(out.contains("Content-Type: application/octet-stream\r\n"), "{out}");
-    // Kept as an upstream blob is: the next one is a hit, asking no one.
     let (log, out) = serve_with(&cache, &reg, Some(&as_peer(&peer)), Client::new(&get(TARBALL, "")));
     assert_eq!(log[0].served, Served::Hit);
     assert!(out.ends_with("from the member"), "{out}");
@@ -373,7 +358,6 @@ fn a_miss_is_filled_from_the_peer_without_upstream() {
     let entry = cache.store.lookup(&format!("https://{NPM}{TARBALL}")).unwrap().entry;
     assert_eq!(entry.sha256, hex::encode(&Sha256::digest(b"from the member")[..]));
     assert_eq!(entry.content_type.as_deref(), Some(PEER_CONTENT_TYPE));
-    // Metadata never asks the peer.
     serve_with(&cache, &reg, Some(&as_peer(&peer)), Client::new(&get("/left-pad", "")));
     assert_eq!((reg.calls(), peer.pulls()), (1, 1));
     assert_eq!(temps(&d), 0);
@@ -444,7 +428,6 @@ fn eviction_keeps_the_store_under_its_cap() {
         let total: u64 = std::fs::read_dir(d.join("blobs")).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
         assert!(total <= 25, "{total}");
     }
-    // Over the cap by itself: answered, never kept.
     let big = Registry::new(|_| ok(&[7; 30]));
     let (log, _) = serve(&cache, &big, Client::new(&get("/big/-/big-1.0.0.tgz", "")));
     assert_eq!((log[0].status, log[0].served), (200, Served::Missed));

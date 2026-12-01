@@ -2,6 +2,7 @@
 //! *Peer links*; docs/architecture/daemon/machines.md, *ssh*): how this
 //! host's daemon carries the link to one of its ssh machines
 //! ([`Dialer::hold`], the `machines::service::Hold` of every ssh entry).
+//! [`Open`] runs on the link's read thread, so it must return fast.
 //!
 //! It dials `devsandbox fleet-link --peer <this host's member name>`
 //! ([`link_args`]; the entry's `command` in place of `devsandbox`) on the
@@ -16,6 +17,9 @@
 //! peer, the key and introducer it proved, its fleet root
 //! `fleet/<entry>/`), under this host's trust table for it; `AGENT` is answered with this host's agent while
 //! `member.toml` grants it to the key the machine proved (`daemon::agent_for`).
+//! [`dial`] reaches a machine only through its `fleet-<entry>.sock`, never a
+//! route socket: that connection is the machine's link state, which this
+//! host's link report says as a direct link.
 //!
 //! Right after the `Hello`s both ends prove their member keys
 //! (`super::proof`): this host's identity (`proof::Identity`: its name,
@@ -24,12 +28,13 @@
 //! introduction), and a log behind the machine's takes its newer entries
 //! through the daemon's `membership.adopt` path ([`Dialer::adopt`]), the
 //! link then redialed if they moved the control plane (`proof::control_plane_moved`). No
-//! identity, no dial.
+//! identity, no dial. The sentinel, `Hello`s and key proof are bounded by
+//! `handshake`, cleared after as the mux reads unbounded.
 //!
 //! This host's hello (`update::hello_of`: its role and its fleet's control plane) is
 //! read at each dial, so a control-plane change counts from the next one
 //! (`service::Handle::cycle` ends every link then); a machine naming
-//! another control plane is refused (`update::same_fleet`, fleet plan decision 34).
+//! another control plane is refused (`update::same_fleet`).
 //!
 //! Versions follow the fleet's pinned build (`update::decide` over the
 //! newest log's `Membership::build` after the proof, `fleet_link::pinned`,
@@ -47,6 +52,10 @@
 //! behind: the link is served, why logged, and who is behind on it (this
 //! host, the machine: `update::Behind`) goes to the machine's state
 //! (`service::Held::behind`). The authority follows no one.
+//! Following ends the ssh first: nothing is served while the binary changes.
+//! Once the link is up ([`Dialer::linked`]) the daemon follows the signed
+//! configs from it and, on the authority, pins its build once the control
+//! plane's platform is known.
 //!
 //! The link's socket is bound as `link::Socket` binds one (the newest
 //! binder wins), so after a version handoff the next daemon's links take
@@ -78,27 +87,13 @@ use crate::serve::machines::service::Held;
 use crate::serve::machines::ssh::{Dial, Duplex, RouteDial};
 use crate::serve::machines::{Entry, check_name};
 
-/// How the daemon answers one stream a machine opens on `Channel`, the
-/// machine being who its link proved (`Proven`: its entry's name, its key,
-/// its introducer; `newer` always `None`): the machine's end of a new
-/// connection, `None` to refuse it. Runs on the link's read thread: it
-/// must return fast.
 pub type Open = Arc<dyn Fn(&Proven, Channel) -> Option<Conn> + Send + Sync>;
 
-/// The far end's devsandbox args: `fleet-link --peer <member>`, `member`
-/// being this host's member name (`fleet::member`), which the machine
-/// knows this host by.
 pub fn link_args(member: &str) -> Result<Vec<String>> {
     check_name(member)?;
     Ok(["fleet-link", "--peer", member].map(String::from).to_vec())
 }
 
-/// The daemon's [`Dial`] of a machine, ssh or inbound: a
-/// connection to its `fleet-<name>.sock` in `socket_dir` (one `API` stream
-/// on its link, `link::connect`, the daemon from its first byte:
-/// `machines::link::handshake` with `Over::Link`). Never its route socket
-/// (`fleet::route::connect`): this connection is the machine's link state,
-/// which this host's link report says as a direct link.
 pub fn dial(socket_dir: PathBuf) -> Dial {
     Arc::new(move |entry: &Entry| {
         let path = endpoint::fleet_socket(&socket_dir, &entry.name);
@@ -108,11 +103,6 @@ pub fn dial(socket_dir: PathBuf) -> Dial {
     })
 }
 
-/// The daemon's [`RouteDial`] of a routed machine: one `API` stream over
-/// `route::connect` (its `fleet-<name>.sock` if a link came up meanwhile,
-/// else its `route-<name>.sock`, opened over the graph's paths), the daemon
-/// from its first byte like [`dial`]'s. A routed machine's forwarded calls
-/// and verbs go this way; nothing holds it.
 pub fn routed(socket_dir: PathBuf) -> RouteDial {
     Arc::new(move |name: &str| {
         let stream = super::route::connect(&socket_dir, name, channel::API).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -120,43 +110,21 @@ pub fn routed(socket_dir: PathBuf) -> RouteDial {
     })
 }
 
-/// What the daemon's ssh machines' links need.
 pub struct Dialer {
     pub transport: Transport,
-    /// The socket dir: where the link's socket is bound.
     pub dir: PathBuf,
-    /// This host's member name, read at each dial (a `member.toml` change
-    /// counts from the next one).
     pub member: Arc<dyn Fn() -> Result<String> + Send + Sync>,
-    /// IN: the daemon's answer to each of the machine's streams.
     pub open: Open,
-    /// What this host says on a peer link (`update::hello_for` of its
-    /// `control_plane`, as the daemon keeps it), read at each dial.
     pub hello: Arc<dyn Fn() -> &'static str + Send + Sync>,
-    /// How this host follows the fleet's pinned build, and pushes it.
     pub follow: Follow,
-    /// The sentinel's, the `Hello`s' and the key proof's wait
-    /// (`service::Timing::handshake`).
     pub handshake: Duration,
     pub log: fn(&str),
-    /// This host's identity, read at each dial ([`Identity::load`]).
     pub identity: Arc<dyn Fn() -> Result<Identity> + Send + Sync>,
-    /// Newer membership entries (and introductions) a machine carried,
-    /// stored as `membership.adopt` stores them (`control_plane` written from the
-    /// log, the daemon following it); `Err` says why not.
     pub adopt: Arc<dyn Fn(&Stored) -> Result<(), String> + Send + Sync>,
-    /// The link to machine `name`, whose `Hello` is the second argument, is
-    /// up (its socket bound, any newer log it carried taken): the daemon
-    /// follows the signed configs from it (`daemon::follow_configs`) and, on
-    /// the authority, pins its build once the control plane's platform is
-    /// known (`daemon::Shared::pin_build`).
     pub linked: Arc<dyn Fn(&str, &str) + Send + Sync>,
 }
 
 impl Dialer {
-    /// Hold `entry`'s link until it ends (module doc), telling `held` when
-    /// it's up; returns why it ended, with ssh's stderr tail (where the far
-    /// end's refusal is).
     pub fn hold(&self, entry: &Entry, held: &Held) -> String {
         let Some(target) = entry.target() else {
             return format!("{} has no ssh target", entry.name);
@@ -180,13 +148,11 @@ impl Dialer {
         if !held.hold(duplex.stream.try_clone().ok()) {
             return "stopping".into();
         }
-        // Cleared once the `Hello`s are through: the mux reads unbounded.
         let _ = duplex.stream.set_read_timeout(Some(self.handshake));
         let end = self.answer(entry, identity, &duplex, reader, writer, killer, held);
         let why = match end {
             Ended::Link(end) => end_why(end, &duplex),
             Ended::Follow(follow, lock) => {
-                // The ssh goes first: nothing is served while this binary changes.
                 duplex.peer.close();
                 if held.stopped() {
                     return "stopping".into();
@@ -200,8 +166,7 @@ impl Dialer {
         why
     }
 
-    /// The answerer over `duplex` until the link ends, proving `identity`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "one answered dial: the entry, identity, duplex, its three streams and the hold")]
     fn answer(
         &self,
         entry: &Entry,
@@ -215,12 +180,9 @@ impl Dialer {
         let name = entry.name.as_str();
         let dir = &self.dir;
         let socket = endpoint::fleet_socket(dir, name);
-        // While the pinned binary is on its way nothing but it is served.
         let receiving = AtomicBool::new(false);
         let incoming = Arc::new(Incoming::default());
         let binary = Arc::new(incoming.receiver(Receivers::new(self.log)));
-        // Who the machine proved it is, set once the `Hello`s and the proof
-        // are through (before any stream is served).
         let proven: OnceLock<Proven> = OnceLock::new();
         let served = |ch: Channel| {
             let (receiving, proven) = (&receiving, &proven);
@@ -240,7 +202,6 @@ impl Dialer {
         let ours = (self.hello)();
         let spec = link::Spec { hello: ours, ..LINK };
         let wanted: Mutex<Option<(String, [u8; 32])>> = Mutex::new(None);
-        // This host's update lock, from the decision to the handoff.
         let update_lock: Mutex<Option<std::fs::File>> = Mutex::new(None);
         let mut end_link = duplex.stream.try_clone().ok().map(follow::shutting);
         let (stored, own_keys) = (identity.stored.clone(), identity.public_keys());
@@ -318,9 +279,6 @@ impl Dialer {
         }
     }
 
-    /// Follow the fleet's pinned build from machine `name`'s link (module
-    /// doc); the outcome is why the link ended (the machine's `error` until
-    /// the handoff, or the next attempt).
     fn follow(&self, name: &str, following: Following, duplex: &Duplex, held: &Held) -> String {
         let steps = self.follow.steps.as_ref();
         let why = match following {
@@ -357,22 +315,16 @@ impl Dialer {
     }
 }
 
-/// How [`Dialer::answer`] ended.
 enum Ended {
     Link(link::End),
-    /// This host follows the fleet's pin from this link, holding its update
-    /// lock (`update::under_lock`) until the handoff.
     Follow(Following, Option<std::fs::File>),
 }
 
 enum Following {
-    /// A dev pin pushed (or not, by the link's end) over `TRANSFER`.
     Dev(follow::Want, link::End),
-    /// A published pin, to download.
     Published { semver: String, sums_sha256: [u8; 32] },
 }
 
-/// Why the link ended, with ssh's stderr tail.
 fn end_why(end: link::End, duplex: &Duplex) -> String {
     let why = match end {
         link::End::Handshake(why) | link::End::Refused(why) => why,
@@ -383,8 +335,6 @@ fn end_why(end: link::End, duplex: &Duplex) -> String {
     if tail.is_empty() { why } else { format!("{why} (ssh: {tail})") }
 }
 
-/// This host's member name: `member.toml`'s `name` at `member`, else
-/// `hostname`'s (`fleet::member::Member::name_or`).
 pub fn member_name(member: &std::path::Path, hostname: &str) -> Result<String> {
     super::member::load(member)?.unwrap_or_default().name_or(hostname).context("no member name")
 }
@@ -423,8 +373,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// What [`peer_transport`] dialed: each far end's socket (shut it to
-    /// lose the link as a dead ssh would) and the `--peer` it was given.
     #[derive(Default)]
     pub(crate) struct Dialed {
         pub ends: Mutex<Vec<UnixStream>>,
@@ -433,7 +381,6 @@ pub(crate) mod tests {
     }
 
     impl Dialed {
-        /// Shut every far end: the links end.
         pub(crate) fn cut(&self) {
             for end in self.ends.lock().unwrap().drain(..) {
                 let _ = end.shutdown(Shutdown::Both);
@@ -441,11 +388,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A transport whose far end is `fleet-link --peer <member>` run
-    /// in-process (`commands::fleet_link::run_peer`) against the daemon in
-    /// `k_dir`, a member taking no dev builds (`Fake` steps), proving with
-    /// the identity next to `k_member` (its `member.toml`). Its error, as
-    /// `main` would print it, goes to the stand-in ssh's stderr.
     pub(crate) fn peer_transport(k_dir: &Path, k_member: &Path) -> (Transport, Arc<Dialed>) {
         let dialed = Arc::new(Dialed::default());
         let (k_dir, seen, k_member) = (k_dir.to_path_buf(), Arc::clone(&dialed), k_member.to_path_buf());
@@ -458,7 +400,6 @@ pub(crate) mod tests {
             let (ours, theirs) = UnixStream::pair()?;
             let (mut err_w, err_r) = UnixStream::pair()?;
             seen.ends.lock().unwrap().push(theirs.try_clone()?);
-            // Shut when it returns, as ssh's exit closes the pipe.
             let exited = theirs.try_clone()?;
             let (r, w) = (theirs.try_clone()?, theirs);
             let (daemon_dir, peer) = (k_dir.clone(), peer.to_string());
@@ -487,7 +428,6 @@ pub(crate) mod tests {
         (transport, dialed)
     }
 
-    /// K's join: one instance `web-1` in the watched root.
     fn k_join() -> Join {
         Arc::new(|dir, view| {
             let mut list = fake_join()(dir, view);
@@ -498,12 +438,6 @@ pub(crate) mod tests {
         })
     }
 
-    /// Two daemons: K (`base/k`, its own root `base/k-own` with one
-    /// instance, its data in `base/k-data`) and L (`base/l`, member name
-    /// `lap`, its data in `base/l-data`) whose registry has ssh machine
-    /// `box` (K, its root K's own), reached through [`peer_transport`]. Both
-    /// in one membership log (`lap` its authority, `box` its control plane), K named
-    /// `box` there.
     pub(crate) struct Pair {
         pub(crate) base: PathBuf,
         pub(crate) k_dir: PathBuf,
@@ -530,15 +464,12 @@ pub(crate) mod tests {
             Pair::with(tag, k_entries, |_| {}, l)
         }
 
-        /// [`Pair::new`], K's options set by `k` too.
         fn with(tag: &str, k_entries: Vec<Entry>, k: impl FnOnce(&mut Options), l: impl FnOnce(&mut Options)) -> Pair {
             Pair::build(tag, k_entries, k, l, |k_member, l_member| {
                 test_support::fleet_of("box", &[("lap", l_member), ("box", k_member)]);
             })
         }
 
-        /// [`Pair::with`], the membership logs written by `fleet` (given K's
-        /// and L's `member.toml`) once both options are set.
         pub(crate) fn build(
             tag: &str,
             k_entries: Vec<Entry>,
@@ -585,17 +516,15 @@ pub(crate) mod tests {
             rows.as_array().unwrap().iter().find(|r| r["name"] == "box").cloned().unwrap()
         }
 
-        /// The row `cond` matched, not a later read: box's link loop may
-        /// retry in between (`Connecting` clears the error).
         pub(crate) fn wait_box(&self, what: &str, cond: impl Fn(&Value) -> bool) -> Value {
-            let mut matched = None;
+            let mut row_matched_before_a_link_retry_clears_it = None;
             wait_for(what, Duration::from_secs(10), || {
                 let row = self.box_row();
                 let hit = cond(&row);
-                matched = hit.then_some(row);
+                row_matched_before_a_link_retry_clears_it = hit.then_some(row);
                 hit
             });
-            matched.unwrap()
+            row_matched_before_a_link_retry_clears_it.unwrap()
         }
 
         pub(crate) fn finish(self) {
@@ -612,11 +541,6 @@ pub(crate) mod tests {
         r["state"] == "connected"
     }
 
-    /// An ssh machine's link comes up with nobody wanting it, over
-    /// `fleet-link --peer lap` there: `machines.list` says connected with
-    /// its version, K lists `lap` as inbound, a quick call and a watch's
-    /// rows go over `fleet-box.sock`; K's side dropping is redialed;
-    /// `machines.hold` is gone.
     #[test]
     fn an_ssh_machine_is_held_over_its_peer_link() {
         let pair = Pair::new("dial-held", Vec::new(), |_| {});
@@ -632,7 +556,6 @@ pub(crate) mod tests {
         };
         wait_for("lap inbound on K", Duration::from_secs(5), || inbound().is_some_and(|r| r["name"] == "lap"));
 
-        // A quick call and a watch's rows: K's answer, under K's trust for lap.
         let mut l = connect(&pair.l_dir);
         let r = l.call("instances.list", json!({"dir": pair.k_own, "machine": "box"})).unwrap();
         assert!(r.error.is_none(), "{r:?}");
@@ -654,25 +577,17 @@ pub(crate) mod tests {
         let r = connect(&pair.l_dir).call("machines.hold", json!({"name": "box"})).unwrap();
         assert_eq!(r.error.unwrap().code, "unknown-method");
 
-        // K's side goes (its `fleet-link` exits): redialed.
         pair.dialed.cut();
         pair.wait_box("box redialed", |r| connected(r) && pair.dialed.count.load(Ordering::SeqCst) == 2);
         drop((k.call("machines.list", Value::Null), l));
         pair.finish();
     }
 
-    /// K's `PTY` exec: the instance argv's first word run by `sh -c`.
     fn sh(t: &crate::serve::fleet::pty::Target) -> Vec<String> {
         let crate::serve::fleet::pty::Target::Instance { argv, .. } = t else { panic!("not an instance exec") };
         vec!["sh".into(), "-c".into(), argv[0].clone()]
     }
 
-    /// The CLI's re-runs on ssh machine `box` go over its link, under K's
-    /// trust for `lap` (K's own root admitted, nothing else): `--machine
-    /// box ls` and `done box/web-1` as API calls (`cli::calls`), a piped
-    /// `exec box/web-1 -- …` one `PTY` dial through `fleet-box.sock`
-    /// ending in the command's exit code; a root K doesn't admit is K's
-    /// refusal.
     #[test]
     fn cli_re_runs_on_an_ssh_machine_go_over_its_link() {
         use clap::Parser;
@@ -708,7 +623,6 @@ pub(crate) mod tests {
         let e = e.unwrap_err().to_string();
         assert!(e.starts_with("machine `box`: ") && e.contains("isn't one of this member's roots"), "K's trust refuses what isn't its own: {e}");
 
-        // A piped exec, as `cli::pipe_mode` makes it of the typed command.
         let typed = crate::Cli::try_parse_from(["devsandbox", "exec", "box/web-1", "--", "echo out; echo err >&2; exit 3"]).unwrap();
         let mode = cli::pipe_mode(typed.command.as_ref().unwrap(), false).unwrap().unwrap();
         let request = pty_client::Request { root: pair.k_own.clone(), instance: "web-1".into(), mode };
@@ -718,9 +632,6 @@ pub(crate) mod tests {
         let end = pty_client::attach(stream, &pty_client::header(&request), term);
         assert_eq!((pty_client::exit_of(&end, false).0, out, err), (3, b"out\n".to_vec(), b"err\n".to_vec()));
 
-        // A forward's bridge: one `TUNNEL` stream through
-        // `fleet-box.sock`, answered by K's daemon under its trust for
-        // lap.
         use crate::commands::tunnel::{self, Request, Via};
         let bridge = |root: &Path| {
             let request = Request { root: root.to_path_buf(), instance: Some("web-1".into()), service: None, port: 3000 };
@@ -736,10 +647,6 @@ pub(crate) mod tests {
         pair.finish();
     }
 
-    /// K's `AGENT` streams are answered with this host's agent while L
-    /// grants it to K's key (`machines.set {agent}`, L's `member.toml`): K
-    /// binds `agent-link-lap.sock` then, and it leads to L's agent;
-    /// withdrawn, it goes. The link stays up throughout.
     #[test]
     fn the_machines_agent_streams_follow_the_entrys_agent() {
         let base = scratch("dial-agent-sock");
@@ -783,7 +690,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A verb on `conn`: its answer, its streamed stdout and stderr.
     fn verb(conn: &mut Conn, method: &str, params: Value) -> (crate::serve::proto::Response, String, String) {
         let (mut out, mut err) = (String::new(), String::new());
         let streamed = conn.call_streaming(method, params, Duration::from_millis(50), &mut |n| {
@@ -801,20 +707,12 @@ pub(crate) mod tests {
         rows.as_array()?.iter().find(|r| r["name"] == name).cloned()
     }
 
-    /// From K's side, the dialed host, L is a machine (kind `inbound`) like
-    /// any other: `machines.list` says connected with its link's version
-    /// and its roots (its fleet root for K among them), `machines.get`
-    /// answers it, a quick call and a forwarded verb run on L under L's
-    /// trust for K (`box` there), K's federated snapshot has L's rows; its
-    /// `unlink` is refused here, an agent grant by its key written. L dropping its entry for K takes
-    /// the machine and its rows away on K.
     #[test]
     fn the_dialer_is_an_inbound_machine_on_the_dialed_host() {
         let (l_runner, l_verbs) = crate::serve::verbs::tests::script_runner("dial-inbound-l", r#"echo "lap $*""#);
         let pair = Pair::new("dial-inbound", Vec::new(), |l| {
             l.verbs = Some(l_runner);
             l.peer_env = Some(std::collections::BTreeMap::from([("PATH".into(), std::env::var("PATH").unwrap_or_default())]));
-            // L's join: one instance in the watched root.
             l.join = Some(Arc::new(|dir, view| {
                 let mut list = fake_join()(dir, view);
                 let mut row = crate::serve::snapshots::tests::row("lap-1", true, None);
@@ -824,7 +722,6 @@ pub(crate) mod tests {
             }));
         });
         pair.wait_box("box connected", connected);
-        // L's fleet root for K: `fleet/<its name for K>/`.
         let fleet_root = std::fs::canonicalize(pair.base.join("l-data/fleet/box")).unwrap();
         let k_rows = || connect(&pair.k_dir).call("machines.list", Value::Null).unwrap().result.unwrap();
         wait_for("lap connected on K, its roots listed", Duration::from_secs(10), || {
@@ -843,7 +740,6 @@ pub(crate) mod tests {
         );
         let e = k.call("machines.unlink", json!({"name": "lap"})).unwrap().error.unwrap();
         assert!(e.code == "denied" && e.message.contains("links to this host from its end"), "{e:?}");
-        // An agent grant by lap's key (fleet plan decision 67), in K's member.toml.
         let r = k.call("machines.set", json!({"name": "lap", "agent": true})).unwrap();
         assert!(r.error.is_none(), "{r:?}");
         let k_member = pair.base.join("k-data/member.toml");
@@ -856,12 +752,10 @@ pub(crate) mod tests {
         assert!(r.error.is_none(), "{r:?}");
         assert!(crate::serve::fleet::member::load(&k_member).unwrap().unwrap().agent.is_empty(), "withdrawn");
 
-        // A quick call: L's answer, within L's trust for K.
         let r = k.call("instances.list", json!({"dir": fleet_root, "machine": "lap"})).unwrap();
         assert!(r.error.is_none(), "{r:?}");
         let r = k.call("instances.list", json!({"dir": pair.base, "machine": "lap"})).unwrap();
         assert_eq!(r.error.unwrap().code, "denied", "outside what L's trust table lets K reach");
-        // A forwarded verb runs on L, in L's fleet root for K.
         let stop = |root: &Path| json!({"root": root, "env": {}, "instance": "lap-1", "machine": "lap"});
         let (r, out, _) = verb(&mut k, "stop", stop(&fleet_root));
         assert!(r.error.is_none(), "{r:?}");
@@ -869,7 +763,6 @@ pub(crate) mod tests {
         let (r, ..) = verb(&mut k, "stop", stop(&pair.k_own));
         assert_eq!(r.error.unwrap().code, "denied", "L's trust: K's own root isn't K's to reach on L");
 
-        // K's federated snapshot: L's rows, tagged `lap`, and the machine.
         k.call("subscribe", json!({"topics": ["instances"]})).unwrap();
         k.call("instances.watch", json!({"dir": pair.k_own, "machines": true})).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -885,8 +778,6 @@ pub(crate) mod tests {
             }
         }
 
-        // L drops its entry for K: the link goes, and with it the machine
-        // and its rows on K.
         assert!(connect(&pair.l_dir).call("machines.unlink", json!({"name": "box"})).unwrap().error.is_none());
         wait_for("lap gone on K", Duration::from_secs(10), || named(&k_rows(), "lap").is_none());
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -905,10 +796,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&l_verbs);
     }
 
-    /// A worker's package miss for an instance L placed: K (`box`) pulls
-    /// the blob L keeps under the URL's key over its link to `lap`
-    /// (`fleet::packages::Link`, the worker's `packages::Peer`); a blob L
-    /// lacks is refused.
     #[test]
     fn a_worker_pulls_a_package_blob_from_the_placing_member() {
         use crate::broker::packages::{Peer, store::url_key};
@@ -932,13 +819,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&l_store);
     }
 
-    /// `open.deliver` from K (`box`) to L, the member a user attached to
-    /// K's `web-1` from: taken while L holds an outgoing attach to it (and
-    /// after it ends, within the window), the job L's opener gets naming
-    /// `box` and K's root as the forward target; refused for an instance L
-    /// never attached to, a scheme past `http(s)` and a local client;
-    /// taken under L's `full` trust for K too, its `machine` key refused
-    /// under both.
     #[test]
     fn an_open_is_delivered_to_the_member_that_attached() {
         use crate::open::{ForwardTarget, OpenJob};
@@ -950,7 +830,6 @@ pub(crate) mod tests {
         pair.wait_box("box connected", connected);
         let lap = endpoint::fleet_socket(&pair.k_dir, "lap");
         wait_for("lap's link socket on K", Duration::from_secs(10), || lap.exists());
-        // An `API` stream over K's link to L: L serves it as peer `box`.
         let stream = link::connect(&lap, channel::API).unwrap();
         let duplex = crate::serve::machines::ssh::Duplex::socket(stream);
         let mut from_box =
@@ -982,11 +861,9 @@ pub(crate) mod tests {
         let local = connect(&pair.l_dir).call("open.deliver", params("web-1", url)).unwrap();
         assert_eq!(code(local), Some("denied".into()), "a local client");
 
-        // The attach ends: still within the window.
         drop(hold);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(deliver(params("web-1", url)).result, Some(json!({"ok": true})));
-        // L trusts K fully: the same gate.
         let r = connect(&pair.l_dir).call("member.set", json!({"trust": "full"})).unwrap();
         assert!(r.error.is_none(), "{r:?}");
         assert_eq!(deliver(params("web-1", url)).result, Some(json!({"ok": true})));
@@ -997,10 +874,6 @@ pub(crate) mod tests {
         pair.finish();
     }
 
-    /// A `run` on K (the dialed host) is placed on L, the inbound machine
-    /// whose fresh `capacity.get` has room: the config root's tar and the
-    /// branch's bundle land in L's fleet root for K (as L's `roots.list`
-    /// flags it), and the run is forwarded there.
     #[test]
     fn a_run_is_placed_on_an_inbound_machine() {
         use crate::serve::capacity::Capacity;
@@ -1023,7 +896,6 @@ pub(crate) mod tests {
             "dial-place",
             Vec::new(),
             |k| {
-                // Placement runs on the control plane.
                 let control_plane = crate::serve::fleet::member::Member { control_plane: "self".into(), ..Default::default() };
                 crate::serve::fleet::member::write_for_test(k.member.as_ref().unwrap(), &control_plane);
                 k.verbs = Some(k_runner);
@@ -1067,15 +939,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Fetch-back end to end (fleet plan decision 76): a run on K placed on
-    /// L is recorded in K's `placements.json` once its answer names the
-    /// instance; the instance commits and leaves work uncommitted on L; K's
-    /// `placements.fetch` asks L's `instances.fetch` (under `worker` trust:
-    /// the instance is under K's fleet root there), pulls the bundle and
-    /// lands it in the source checkout as hidden refs only. Then (decision
-    /// 77) a `done` there fetches back first, best effort (a warning when the
-    /// checkout is gone); an `rm` fetches back first or is refused, unforwarded;
-    /// `rm --force` skips it; an `rm` answered `ok` drops the placement.
     #[test]
     fn a_placed_run_is_recorded_and_fetched_back() {
         use crate::serve::capacity::Capacity;
@@ -1101,8 +964,6 @@ pub(crate) mod tests {
                 k.verbs = Some(k_runner);
             },
             |l| {
-                // The "run" on L: an instance on the moved checkout, in L's
-                // daemon's state.toml; it commits, then leaves work uncommitted.
                 let state = l.state.clone().unwrap();
                 let script = format!(
                     r#"case "$4" in rm) echo "lap $*"; exit 0;; esac; S='{}'; W=$(cd "$3/../web" && pwd -P); printf '[instance.web-2]\nsandbox = "web"\ninstance_id = "web-2"\ncontainer = "c"\nworkspace = "/w"\ncreated_unix = 0\nfolder = "%s"\nconfig_dir = "%s"\n' "$W" "$3" > "$S"; echo worker > "$W/README"; git -C "$W" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -am worker; echo wip > "$W/later""#,
@@ -1145,16 +1006,13 @@ pub(crate) mod tests {
         assert_eq!(git(&web, &["show", "refs/devsandbox/lap/web-2/heads/main:README"]), "worker");
         assert_eq!(git(&web, &["show", "refs/devsandbox/lap/web-2/wip:later"]), "wip");
         assert_eq!(git(&web, &["status", "--porcelain=v1", "-uall"]) + &git(&web, &["for-each-ref", "refs/heads"]), before, "the user's work untouched");
-        // A bare name resolves among the placements; one never placed is `not-found`.
         let r = k.call_within("placements.fetch", json!({"instance": "web-2"}), Duration::from_secs(120)).unwrap().unwrap();
         assert!(r.error.is_none(), "{r:?}");
         let r = k.call_within("placements.fetch", json!({"machine": "lap", "instance": "nope"}), Duration::from_secs(10)).unwrap().unwrap();
         assert_eq!(r.error.unwrap().code, "not-found");
-        // A local client can't ask `instances.fetch` itself.
         let r = k.call_within("instances.fetch", json!({"instance": "web-2"}), Duration::from_secs(10)).unwrap().unwrap();
         assert_eq!(r.error.unwrap().code, "denied");
 
-        // Fleet plan decision 77. `done` there fetches back first.
         let worker = placed[0].remote.clone();
         let remote_root = worker.parent().unwrap().join("cfg");
         let placements_now = || crate::serve::fleet::placements::load(&pair.base.join("k-data/placements.json")).unwrap();
@@ -1168,8 +1026,6 @@ pub(crate) mod tests {
         assert!(r.error.is_none(), "{r:?}");
         assert_eq!(r.result.as_ref().unwrap().get("warning"), None, "{r:?}");
         assert_eq!(git(&web, &["show", "refs/devsandbox/lap/web-2/wip:later"]), "at done");
-        // The local checkout gone: `done` still flags it, with a warning;
-        // `rm` is refused, nothing forwarded, the placement kept.
         let moved = src.join("web.moved");
         std::fs::rename(&web, &moved).unwrap();
         let r = done(&mut k);
@@ -1183,17 +1039,14 @@ pub(crate) mod tests {
         assert!(e.message.starts_with("cannot fetch lap/web-2 back, so it isn't removed: ") && e.message.contains("rm --force"), "{e:?}");
         assert_eq!(out, "", "not forwarded");
         assert_eq!(placements_now().len(), 1);
-        // `rm --force` skips the fetch-back: forwarded, the placement dropped.
         let (r, out, err) = verb(&mut k, "rm", rm(true));
         assert!(r.error.is_none(), "{r:?} {err}");
         assert_eq!(err, "not fetching lap/web-2 back (--force)\n");
         assert_eq!(out, format!("lap --in-process -C {} rm --force -- web-2\n", remote_root.display()));
         assert_eq!(placements_now(), vec![]);
-        // An `rm` of an instance not placed from here: forwarded as is.
         let (r, out, err) = verb(&mut k, "rm", rm(false));
         assert!(r.error.is_none(), "{r:?} {err}");
         assert_eq!((out, err.as_str()), (format!("lap --in-process -C {} rm -- web-2\n", remote_root.display()), ""));
-        // Back in place: `rm` fetches back first, then the placement goes.
         std::fs::rename(&moved, &web).unwrap();
         crate::serve::fleet::placements::update(&pair.base.join("k-data/placements.json"), |all| all.push(placed[0].clone())).unwrap();
         wip("at rm");
@@ -1210,11 +1063,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A `run --place` on member L (`lap`, control plane `box`) is placed by the control plane K
-    /// (`fleet.place`): L is over a cap, K has room, so L moves the code
-    /// into its fleet root on K (as K's `roots.list` flags it) and forwards
-    /// the run there, the control plane's lines first. Without `place` it runs on L,
-    /// whatever the control plane would say.
     #[test]
     fn a_members_run_is_placed_by_the_control_plane() {
         use crate::serve::capacity::{Capacity, Caps};
@@ -1269,7 +1117,6 @@ pub(crate) mod tests {
         let (r, out, err) = verb(&mut l, "run", json!({"root": cfg, "env": {"PATH": path}, "sandbox": "web", "branch": "feature"}));
         assert!(r.error.is_none(), "{r:?} {err}");
         assert_eq!(r.result.as_ref().unwrap().get("machine"), None, "{r:?}");
-        // L is the fleet's authority: its first verb signs `cfg`.
         let signed = "note: signed config `cfg` v1\n";
         assert_eq!((out, err.as_str()), (format!("local --in-process -C {} run --branch=feature -- web\n", cfg.display()), signed));
         assert!(!fleet_root.join("roots").exists() || std::fs::read_dir(fleet_root.join("roots")).unwrap().flatten().all(|e| e.file_name() == ".in"));
@@ -1290,9 +1137,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Member L's control plane `box` can't be reached (its ssh fails): a `run
-    /// --place` on L runs on L, its output starting with a note naming the
-    /// control plane.
     #[test]
     fn a_members_run_stays_here_when_its_control_plane_is_unreachable() {
         use crate::serve::fleet::member::{Member, write_for_test};
@@ -1319,10 +1163,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&l_verbs);
     }
 
-    /// L's membership log is behind K's, whose last entry makes `lap` the
-    /// control plane: the link's proof carries the entry to L, L's daemon adopts it
-    /// (its `member.toml` control plane follows: this host), the link ends since L's
-    /// `Hello` said no control plane, and the redial comes up.
     #[test]
     fn the_end_behind_takes_the_newer_entries_and_follows_their_control_plane() {
         use crate::serve::fleet::member::ControlPlane;
@@ -1344,9 +1184,6 @@ pub(crate) mod tests {
         pair.finish();
     }
 
-    /// K has no membership log (a fleet made before keys): its `fleet-link`
-    /// refuses to link, saying how to make the fleet again; box's error
-    /// here.
     #[test]
     fn a_machine_with_no_membership_log_is_refused() {
         let pair = Pair::build("dial-no-log", Vec::new(), |_| {}, |_| {}, |k_member, l_member| {
@@ -1361,8 +1198,6 @@ pub(crate) mod tests {
         pair.finish();
     }
 
-    /// K already has a machine named `lap` (the two hosts added each
-    /// other): its refusal is box's error here.
     #[test]
     fn a_clash_refused_there_is_the_machines_error() {
         let pair = Pair::new("dial-clash", vec![Entry::ssh("lap", "me@lap")], |_| {});
@@ -1373,9 +1208,6 @@ pub(crate) mod tests {
         pair.finish();
     }
 
-    /// The fleet's pin is a release this host isn't on, and the machine is
-    /// the authority: this host refuses the link, installs that release and
-    /// hands off, and says so as box's error.
     #[test]
     fn this_host_follows_a_published_pin() {
         let base = scratch("dial-follow");
@@ -1384,8 +1216,6 @@ pub(crate) mod tests {
         crate::serve::machines::update(&registry, |e| e.push(Entry::ssh("box", "me@box"))).unwrap();
         let box_member = base.join("box-data/member.toml");
         std::fs::create_dir_all(box_member.parent().unwrap()).unwrap();
-        // box the authority, its log pinning release 9.9.9: lap, an
-        // ordinary member, follows it.
         let lap_member = base.join("member.toml");
         let mut stored = test_support::fleet_of("box", &[("box", &box_member), ("lap", &lap_member)]);
         let pin = crate::serve::fleet::membership::Pin::Published { semver: "9.9.9".into(), sums_sha256: update::tests::sums_sha256("9.9.9") };
@@ -1425,10 +1255,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A dev pin for another platform than box's: box is behind and the
-    /// link works anyway. lap (the authority, the dialer) shows box
-    /// `connected` and behind; box shows lap connected and itself behind,
-    /// as its `fleet-link`'s announce said; both with why.
     #[test]
     fn a_behind_machine_is_up_and_both_ends_say_so() {
         let pin = crate::serve::fleet::membership::Pin::Dev { semver: "9.9.9".into(), git: "zzz".into(), platform: "other/os".into(), sha256: [7; 32] };
@@ -1451,7 +1277,6 @@ pub(crate) mod tests {
         wait_for("lap connected on box", Duration::from_secs(10), || lap_on_k().is_some_and(|r| connected(&r)));
         let lap = lap_on_k().unwrap();
         assert_eq!((&lap["behind"], &lap["behind_here"]), (&Value::Null, &json!(why)), "{lap}");
-        // The federated snapshot carries it too.
         let mut watch = connect(&pair.l_dir);
         let own = pair.base.join("l-own");
         std::fs::create_dir_all(&own).unwrap();
@@ -1463,8 +1288,6 @@ pub(crate) mod tests {
         pair.finish();
     }
 
-    /// The next `instances.snapshot` on `conn` that `pick` takes, within
-    /// 10 s.
     fn snapshot_where(conn: &mut Conn, what: &str, pick: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -1481,14 +1304,6 @@ pub(crate) mod tests {
         rows.iter().filter(|r| r["machine"] == machine).map(|r| r["name"].as_str().unwrap_or_default().to_string()).collect()
     }
 
-    /// A fleet: K (member `box`) is the control plane, with a third machine `x` it
-    /// knows rows of (restored from its `remotes.json`; x itself is never
-    /// reached); L (`lap`) is a member whose control plane is `box`. L's federated
-    /// snapshot shows K's rows and, through K, x's (`via: box`, kind
-    /// `routed`), never its own as K sees them; x is a routed machine on L
-    /// (`machines.list`/`get`), acted on over a route (none reaches it: the
-    /// route's error), its agent refused. K serves a federated watch only
-    /// as the control plane.
     #[test]
     fn a_member_sees_the_fleet_through_its_control_plane() {
         let base_remotes = scratch("dial-via-files");
@@ -1516,7 +1331,6 @@ pub(crate) mod tests {
                 let member = crate::serve::fleet::member::Member { name: "lap".into(), control_plane: "box".into(), ..Default::default() };
                 crate::serve::fleet::member::write_for_test(l.member.as_ref().unwrap(), &member);
                 l.remotes = Some(l_remotes.clone());
-                // L's join: one instance in the watched root, which K sees.
                 l.join = Some(Arc::new(|dir, view| {
                     let mut list = fake_join()(dir, view);
                     let mut row = crate::serve::snapshots::tests::row("lap-1", true, None);
@@ -1528,7 +1342,6 @@ pub(crate) mod tests {
         );
         pair.wait_box("box connected", connected);
 
-        // L's dashboard: K's rows, x's through K, nothing of lap's own as K has them.
         let l_root = pair.base.join("l-root");
         std::fs::create_dir_all(&l_root).unwrap();
         let mut l = connect(&pair.l_dir);
@@ -1542,13 +1355,10 @@ pub(crate) mod tests {
         assert_eq!(named(&seen["machines"], "box").unwrap()["via"], Value::Null);
         crate::serve::dts::assert_matches("SnapshotMachine", &x);
 
-        // K has lap's rows by now (its own federated watch shows them),
-        // yet L's next pushes still carry none of them.
         let mut k = connect(&pair.k_dir);
         k.call("subscribe", json!({"topics": ["instances"]})).unwrap();
         k.call("instances.watch", json!({"dir": pair.k_own, "machines": true})).unwrap();
         snapshot_where(&mut k, "lap's rows on K", |p| !tagged(p, "lap").is_empty());
-        // A re-watch pushes the merge as it is now.
         l.call("instances.watch", json!({"dir": l_root, "machines": true})).unwrap();
         let until = Instant::now() + Duration::from_millis(1500);
         let mut pushes = 0;
@@ -1562,8 +1372,6 @@ pub(crate) mod tests {
             }
         }
         assert!(pushes > 0, "no push after the re-watch");
-        // K itself leaves lap out (not only L's guard): a federated watch
-        // on lap's own API stream to K.
         let api_to = |socket: &Path, name: &str| {
             let stream = link::connect(socket, channel::API).unwrap();
             let duplex = crate::serve::machines::ssh::Duplex::socket(stream);
@@ -1579,9 +1387,6 @@ pub(crate) mod tests {
         assert_eq!(tagged(&pushed, "x"), ["x-1"], "{pushed}");
         assert!(tagged(&pushed, "lap").is_empty() && named(&pushed["machines"], "lap").is_none(), "{pushed}");
 
-        // Routed (fleet plan decision 60): x is a machine of its own here,
-        // kind `routed`, acted on over a route, which x (no daemon, not in
-        // the log, so in no graph) never has.
         let rows = connect(&pair.l_dir).call("machines.list", Value::Null).unwrap().result.unwrap();
         let row = named(&rows, "x").unwrap();
         assert_eq!((&row["kind"], &row["via"], &row["state"], &row["target"]), (&json!("routed"), &json!("box"), &json!("unreachable"), &Value::Null));
@@ -1593,7 +1398,6 @@ pub(crate) mod tests {
             info,
             json!({"name": "x", "kind": "routed", "target": null, "command": null, "roots": [], "default_root": null, "listed": true, "agent": false})
         );
-        // A machine, but not in the log: no key to grant agent by.
         let e = connect(&pair.l_dir).call("machines.set", json!({"name": "x", "agent": true})).unwrap().error.unwrap();
         assert!(e.code == "failed" && e.message.contains("no key to grant agent by"), "{e:?}");
         let r = connect(&pair.l_dir).call("machines.set", json!({"name": "x", "agent": false})).unwrap();
@@ -1606,10 +1410,8 @@ pub(crate) mod tests {
         let (r, ..) = verb(&mut connect(&pair.l_dir), "stop", json!({"root": x_root, "env": {}, "instance": "x-1", "machine": "x"}));
         let e = r.error.unwrap();
         assert!(e.code == "failed" && e.message.starts_with("x: unreachable: no link to `x` is up"), "{e:?}");
-        // A name nobody sees is still unknown.
         assert_eq!(connect(&pair.l_dir).call("machines.get", json!({"name": "nope"})).unwrap().error.unwrap().code, "not-found");
 
-        // Only the control plane federates for a peer: L refuses K's federated watch.
         let fleet_root = std::fs::canonicalize(pair.base.join("l-data/fleet/box")).unwrap();
         let mut k_on_l = api_to(&endpoint::fleet_socket(&pair.k_dir, "lap"), "lap");
         k_on_l.conn.call("subscribe", json!({"topics": ["instances"]})).unwrap();
@@ -1621,9 +1423,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base_remotes);
     }
 
-    /// A [`Pair`] in one fleet: K (`box`, with a registry entry `x` it never
-    /// reaches) and L (`lap`), `k_control_plane` / `l_control_plane` their `control_plane`s, the log's control plane
-    /// the one they name (`lap` when L says `self`, else `box`).
     fn fleet_pair(tag: &str, k_control_plane: &str, l_control_plane: &str) -> Pair {
         use crate::serve::fleet::member::{Member, write_for_test};
         let control_plane = if l_control_plane == "self" { "lap" } else { "box" };
@@ -1639,7 +1438,6 @@ pub(crate) mod tests {
         )
     }
 
-    /// `who`'s (`k` or `l`) `member.toml` control plane, and its registry's names.
     pub(crate) fn member_and_registry(pair: &Pair, who: &str) -> (crate::serve::fleet::member::ControlPlane, Vec<String>) {
         let data = pair.base.join(format!("{who}-data"));
         let control_plane = crate::serve::fleet::member::load(&data.join("member.toml")).unwrap().unwrap().control_plane();
@@ -1651,11 +1449,6 @@ pub(crate) mod tests {
         named(&connect(&pair.k_dir).call("machines.list", Value::Null).unwrap().result.unwrap(), "lap")
     }
 
-    /// L, the authority and the control plane, removes member K: it signs K's
-    /// revoke, pushes it to K (`fleet.sync`), then K hears `fleet.leave`
-    /// over the link, which it follows since its log revokes its key: its
-    /// `control_plane` is cleared, its log and its own entries dropped; L unlinks it,
-    /// and the link ends.
     #[test]
     fn the_authoritys_rm_of_a_member_revokes_and_removes_it() {
         use crate::serve::fleet::member::ControlPlane;
@@ -1676,18 +1469,12 @@ pub(crate) mod tests {
         let l_log = test_support::read(&pair.base.join("l-data/member.toml")).unwrap();
         assert!(l_log.log.revoked_name("box"), "L's log revokes box");
         wait_for("lap gone on K", Duration::from_secs(10), || lap_on_k(&pair).is_none());
-        // Again: the revoke stands, nothing more to reach.
         let r = connect(&pair.l_dir).call("machines.rm", json!({"name": "box"})).unwrap().result.unwrap();
         assert_eq!((&r["pushed"], &r["removed"]["leave"]), (&json!([]), &json!("unreachable")));
         assert_eq!(test_support::read(&pair.base.join("l-data/member.toml")).unwrap(), l_log, "signed once");
         pair.finish();
     }
 
-    /// `fleet.*` goes by who asks: from a peer that isn't this host's control plane
-    /// (or from a local client) `fleet.forget` / `fleet.leave` are refused
-    /// and nothing changes; from the control plane they still follow only a revoke.
-    /// The control plane removes no member its log hasn't revoked, and the control plane itself
-    /// isn't removed.
     #[test]
     fn fleet_forget_from_a_non_control_plane_peer_is_refused() {
         use crate::serve::fleet::member::ControlPlane;
@@ -1699,7 +1486,6 @@ pub(crate) mod tests {
             let duplex = crate::serve::machines::ssh::Duplex::socket(stream);
             crate::serve::machines::link::handshake(name, duplex, Duration::from_secs(10), crate::serve::machines::link::Over::Link).unwrap()
         };
-        // lap on K: not K's control plane (K is the control plane).
         let mut lap = api_to(&endpoint::fleet_socket(&pair.l_dir, "box"), "box");
         for (method, params) in [("fleet.forget", json!({"name": "x"})), ("fleet.leave", json!({}))] {
             let e = lap.conn.call(method, params.clone()).unwrap().error.unwrap();
@@ -1711,10 +1497,8 @@ pub(crate) mod tests {
         assert_eq!(e.code, "denied");
         assert!(e.message.contains("`box`: its key isn't revoked in the control plane's membership log"), "{}", e.message);
         assert_eq!(member_and_registry(&pair, "k"), (ControlPlane::This, vec!["x".to_string()]), "nothing changed on K");
-        // From the member's own `machine rm`, too.
         let e = connect(&pair.l_dir).call("machines.rm", json!({"name": "box"})).unwrap().error.unwrap();
         assert_eq!(e.code, "denied");
-        // K on L: L's control plane, but `fleet.forget` follows a revoke L's log hasn't.
         let mut k = api_to(&endpoint::fleet_socket(&pair.k_dir, "lap"), "lap");
         let e = k.conn.call("fleet.forget", json!({"name": "nobody"})).unwrap().error.unwrap();
         assert!(e.code == "denied" && e.message.contains("follows a revoke"), "{e:?}");
@@ -1722,9 +1506,6 @@ pub(crate) mod tests {
         pair.finish();
     }
 
-    /// Member L leaves: it tells the control plane K (`fleet.rm` of itself: K forgets
-    /// it, `x` unreached), then clears its `control_plane` and drops its entries; the
-    /// link ends.
     #[test]
     fn a_member_leaves_its_fleet() {
         use crate::serve::fleet::member::ControlPlane;
@@ -1748,19 +1529,11 @@ pub(crate) mod tests {
         assert_eq!(member_and_registry(&pair, "k"), (ControlPlane::This, vec!["x".to_string()]), "K stays the control plane");
         wait_for("lap gone on K", Duration::from_secs(10), || lap_on_k(&pair).is_none());
         assert_eq!(connect(&pair.l_dir).call("member.get", json!({})).unwrap().result.unwrap()["control_plane"], Value::Null);
-        // Out of every fleet: nothing more to leave.
         let e = connect(&pair.l_dir).call("machines.rm", json!({"name": "lap"})).unwrap().error.unwrap();
         assert_eq!(e.code, "failed");
         pair.finish();
     }
 
-    /// Three daemons in one fleet, A and B not linked: A (`base/a`, member
-    /// `lap`) dials K (`base/k`, `box`), K dials B (`base/b`, `b`), each
-    /// through [`peer_transport`], so each of K's links has one end of each
-    /// kind (A → K reaches K's `fleet-link`, B → K K's dialer). The log
-    /// (authority `lap`, control plane `box`) also has `m`, who has no daemon. With
-    /// `introduced`, the log is `b`'s (control plane `box`) without `lap`, which every
-    /// host holds as `box`'s introduction (capped).
     struct Trio {
         base: PathBuf,
         a_dir: PathBuf,
@@ -1778,15 +1551,10 @@ pub(crate) mod tests {
             Trio::build(tag, introduced, None, |_, _, _| {})
         }
 
-        /// [`Trio::new`] (not introduced) whose `member.toml`s also name
-        /// the control plane (`box`): the members report their links to it and it
-        /// pushes the graph (`fleet::reports`).
         fn with_control_plane(tag: &str) -> Trio {
             Trio::build(tag, false, Some("box"), |_, _, _| {})
         }
 
-        /// A's, K's and B's options set by `set` too; with `control_plane`, the log's
-        /// control plane (not introduced) and every `member.toml`'s.
         fn build(tag: &str, introduced: bool, control_plane: Option<&str>, set: impl FnOnce(&mut Options, &mut Options, &mut Options)) -> Trio {
             use crate::serve::fleet::member::{Member, write_for_test};
             use crate::serve::fleet::identity::Signer;
@@ -1799,7 +1567,6 @@ pub(crate) mod tests {
             let (_, m_data) = daemon_opts(&base, "m");
             let (a_member, k_member, b_member) = (a_opts.member.clone().unwrap(), k_opts.member.clone().unwrap(), b_opts.member.clone().unwrap());
             let m_member = m_data.join("member.toml");
-            // B's fleet roots for both peers, so a refusal of one is the trust table's.
             for peer in ["lap", "box"] {
                 std::fs::create_dir_all(b_data.join("fleet").join(peer)).unwrap();
             }
@@ -1846,7 +1613,6 @@ pub(crate) mod tests {
             trio
         }
 
-        /// The fleet root `who` (`a` or `b`) has for `peer`, canonical.
         fn fleet_root(&self, who: &str, peer: &str) -> PathBuf {
             let root = self.base.join(format!("{who}-data/fleet/{peer}"));
             std::fs::create_dir_all(&root).unwrap();
@@ -1867,10 +1633,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// `member_toml`'s member opening `header` over its link in `dir`
-    /// (`route::open`, its own key and log): the plaintext end of its
-    /// session, pumped on a thread (`session::pump`) as the daemon's
-    /// `serve_routed` does.
     fn open_routed(dir: &Path, member_toml: &Path, header: &route::Header) -> Result<UnixStream> {
         let (sealed, keys) = route::open(dir, header, &test_support::key_of(member_toml), &test_support::read(member_toml).unwrap(), route::OPENING)?;
         let (plain, pumped) = UnixStream::pair()?;
@@ -1878,8 +1640,6 @@ pub(crate) mod tests {
         Ok(plain)
     }
 
-    /// An API connection over a routed `stream` to `dest` (the hello as
-    /// `0.0.0`, as over a link).
     fn routed_api(stream: UnixStream, dest: &str) -> crate::serve::machines::link::Link {
         use crate::serve::machines::link;
         link::handshake(dest, Duplex::socket(stream), Duration::from_secs(10), link::Over::Link).unwrap()
@@ -1889,14 +1649,9 @@ pub(crate) mod tests {
         p.iter().map(|s| s.to_string()).collect()
     }
 
-    /// A's `API` stream to B through K is served by B under its trust for
-    /// A: A's fleet root there is reached, B's for K isn't; the other way
-    /// too (K relaying from its dialer's end, A answering on its own). K
-    /// relays under `worker`, its default.
     #[test]
     fn a_routed_api_stream_is_served_as_its_origins() {
         let trio = Trio::new("route-api", false);
-        // (origin's socket dir, its member.toml, origin, destination, the destination's data prefix)
         for (dir, member, origin, dest, data) in [
             (&trio.a_dir, &trio.a_member, "lap", "b", "b"),
             (&trio.b_dir, &trio.b_member, "b", "lap", "a"),
@@ -1915,9 +1670,6 @@ pub(crate) mod tests {
         trio.finish();
     }
 
-    /// K holds no key of A's: a stream claiming to come from A, sent on K's
-    /// own link to B, is refused, as through K (the hop before B) or
-    /// straight (not from A, its first hop).
     #[test]
     fn a_relay_cannot_open_a_stream_as_another_member() {
         let trio = Trio::new("route-forged", false);
@@ -1937,9 +1689,6 @@ pub(crate) mod tests {
         trio.finish();
     }
 
-    /// A relay refuses, naming itself, a next hop with no link to it (`m`
-    /// has no daemon); a routed `AGENT` stream isn't refused as a channel
-    /// (decision 58): B, granting nobody, answers it `NOT_SERVING`.
     #[test]
     fn a_relay_refuses_a_hop_that_isnt_up_not_agent_streams() {
         let trio = Trio::new("route-refused", false);
@@ -1952,16 +1701,12 @@ pub(crate) mod tests {
         trio.finish();
     }
 
-    /// The first byte on `stream` (an `AGENT` stream's status), `None` at
-    /// its end or after 10 s.
     fn status_byte(stream: &UnixStream) -> Option<u8> {
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut b = [0u8; 1];
         (&mut &*stream).read_exact(&mut b).ok().map(|()| b[0])
     }
 
-    /// A fake host agent at `dir/agent.sock`: answers `pong` to each
-    /// connection's `ping`.
     fn ping_agent(dir: &Path) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join("agent.sock");
@@ -1977,7 +1722,6 @@ pub(crate) mod tests {
         path
     }
 
-    /// `ping` to the agent socket at `socket`: its answer.
     fn ping(socket: &Path) -> [u8; 4] {
         let mut c = UnixStream::connect(socket).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1987,15 +1731,11 @@ pub(crate) mod tests {
         got
     }
 
-    /// Whether `dir`'s daemon holds `member`'s report granting agent to
-    /// exactly `grantees`.
     fn grants_in_graph(dir: &Path, member: &str, grantees: &[&str]) -> bool {
         let g = connect(dir).call("graph.get", json!({})).unwrap().result.unwrap();
         g["reports"].as_array().unwrap().iter().any(|r| r["report"]["member"] == member && r["report"]["agent"] == json!(grantees))
     }
 
-    /// Whether `dir`'s daemon holds `member`'s report with a connected link
-    /// to each of `peers`.
     fn links_in_graph(dir: &Path, member: &str, peers: &[&str]) -> bool {
         let g = connect(dir).call("graph.get", json!({})).unwrap().result.unwrap();
         g["reports"].as_array().unwrap().iter().filter(|r| r["report"]["member"] == member).any(|r| {
@@ -2004,11 +1744,6 @@ pub(crate) mod tests {
         })
     }
 
-    /// `lap` grants `b`, which it has no link to, agent (decision 66): B
-    /// sees it in lap's report (through the control plane), binds
-    /// `agent-route-lap.sock`, and a client there reaches lap's agent over
-    /// a routed `AGENT` stream through K; K, not granted, binds nothing.
-    /// Withdrawn, B's socket goes.
     #[test]
     fn a_routed_member_reaches_the_agent_of_a_member_granting_it() {
         let base = scratch("route-agent-fake");
@@ -2032,10 +1767,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// `lap` grants `box` (K, the relay between it and B) but not `b`: K
-    /// has its agent-link from lap's dialing, B binds nothing, and a routed
-    /// `AGENT` stream from B to lap is answered `NOT_SERVING`: the grant is
-    /// checked for the origin's key, never the relay's.
     #[test]
     fn a_relays_agent_grant_does_not_reach_past_it() {
         let base = scratch("route-agent-relay-fake");
@@ -2058,10 +1789,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// K (`box`) grants `lap`, its inbound neighbor, agent: L, the dialer,
-    /// binds `agent-route-box.sock` over its own link socket (no route:
-    /// K's `fleet-link --peer lap` serves `AGENT`), and a client there
-    /// reaches K's agent. K binds no socket for lap.
     #[test]
     fn the_dialer_reaches_the_agent_of_the_machine_it_dialed_when_granted() {
         let base = scratch("dial-agent-inbound-fake");
@@ -2087,13 +1814,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A reaches B, which it has no link to, through `route-b.sock`: its
-    /// daemon opens the stream over the graph K pushed (`lap` → `box` →
-    /// `b`), and B serves it as A's. `m` (no daemon) signs a report saying
-    /// it's linked to everyone since long ago and is always on, so its
-    /// paths sort first: `m → b` is skipped (A has no link to `m`), and to
-    /// `m` itself every path fails over to the next, the API client reading
-    /// why as its hello's answer. A has no route socket for `box`, its link.
     #[test]
     fn a_member_without_a_link_is_reached_through_its_route_socket() {
         use crate::serve::fleet::graph::{LinkReport, Report, sign_report};
@@ -2107,16 +1827,12 @@ pub(crate) mod tests {
         let report = Report { member: "m".into(), trust: Default::default(), always_on: true, links, agent: vec![] };
         let later = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 3_600_000;
         let (statement, report) = sign_report(&test_support::key_of(&m_member), &genesis, &report, 0, later);
-        // Carried to K, the control plane, as `b` over B's link: K pushes it on to
-        // `lap`. Not over A's: K's flood skips the peer a change came from
-        // (it holds it), and A never would.
         let mut k = routed_api(link::connect(&endpoint::fleet_socket(&trio.b_dir, "box"), channel::API).unwrap(), "box");
         let params = serde_json::to_value(Reports { reports: vec![Signed { statement, report }] }).unwrap();
         let r = k.conn.call("fleet.graph", params).unwrap();
         assert!(r.error.is_none(), "{r:?}");
         let (to_b, to_m) = (endpoint::route_socket(&trio.a_dir, "b"), endpoint::route_socket(&trio.a_dir, "m"));
         wait_for("A's route sockets for b and m", Duration::from_secs(15), || to_b.exists() && to_m.exists());
-        // m's report alone binds both: A's `box → b` comes from box's.
         wait_for("A holds box's report linking lap and b", Duration::from_secs(15), || {
             links_in_graph(&trio.a_dir, "box", &["lap", "b"])
         });
@@ -2142,19 +1858,12 @@ pub(crate) mod tests {
         trio.finish();
     }
 
-    /// A reaches B, which it has no link to, as a routed machine (fleet
-    /// plan decision 60): `machines.list` and `machines.get` say `routed`,
-    /// via `box`, connected (a path starts with A's link up); a quick call,
-    /// a forwarded verb and a federated resolve go to it by name over
-    /// `route-b.sock`, served under B's trust for A (not for the relay);
-    /// an agent grant for it is written by B's key (decision 67), and shows.
     #[test]
     fn a_routed_machine_takes_quick_calls_and_verbs() {
         let (b_runner, b_verbs) = crate::serve::verbs::tests::script_runner("route-machine-b", r#"echo "b $*""#);
         let trio = Trio::build("route-machine", false, Some("box"), |_, _, b| {
             b.verbs = Some(b_runner);
             b.peer_env = Some(std::collections::BTreeMap::from([("PATH".into(), std::env::var("PATH").unwrap_or_default())]));
-            // One instance in B's fleet root for lap.
             let state = b.state.clone().unwrap();
             let root = std::fs::canonicalize(state.parent().unwrap().join("fleet/lap")).unwrap();
             let toml = format!(
@@ -2196,9 +1905,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&b_verbs);
     }
 
-    /// An introduced origin (capped) is served capped at its destination:
-    /// B, the authority, refuses its `fleet.propose` as a capped member's,
-    /// while its fleet root is reached.
     #[test]
     fn an_introduced_origin_is_served_capped() {
         let trio = Trio::new("route-capped", true);
@@ -2211,7 +1917,6 @@ pub(crate) mod tests {
         trio.finish();
     }
 
-    /// `method` on the daemon in `dir`: its result, or its error's code and message.
     fn call(dir: &Path, method: &str, params: Value) -> std::result::Result<Value, (String, String)> {
         let r = connect(dir).call(method, params).unwrap();
         match r.error {
@@ -2220,15 +1925,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// Whether `dir`'s daemon lists `name` as a routed machine, connected.
     fn routed_up(dir: &Path, name: &str) -> bool {
         named(&call(dir, "machines.list", Value::Null).unwrap(), name).is_some_and(|r| r["kind"] == "routed" && connected(&r))
     }
 
-    /// B has no link to the fleet's authority `lap` (A): its `machine rm m`
-    /// is proposed over a route (`b` → `box` → `lap`), admitted at A as
-    /// B's (the routed origin, not the relay `box`), and waits in A's
-    /// pending list; the same again collapses with it.
     #[test]
     fn a_proposal_reaches_the_authority_over_a_route() {
         let trio = Trio::with_control_plane("route-propose");
@@ -2243,11 +1943,6 @@ pub(crate) mod tests {
         trio.finish();
     }
 
-    /// `b` is the control plane, A (`lap`, the authority) not linked to it: A's
-    /// `machine rm m` signs the revoke, pushes it to K (which floods it to
-    /// B) and asks B's `fleet.rm` over a route; B's removal tells `box`
-    /// over its link and `lap`, a routed member, over a route
-    /// (`fleet.forget`, admitted there as from the control plane `b`).
     #[test]
     fn a_removal_forgets_on_a_routed_member() {
         let trio = Trio::build("route-forget", false, Some("b"), |_, _, _| {});
@@ -2257,10 +1952,8 @@ pub(crate) mod tests {
         let mut r = call(&trio.a_dir, "machines.rm", json!({"name": "m"})).unwrap();
         assert_eq!((&r["type"], &r["pushed"]), (&json!("revoked"), &json!(["box"])), "{r}");
         wait_for("b holds the revoke", Duration::from_secs(10), || test_support::read(&trio.b_member).unwrap().log.revoked_name("m"));
-        if r["removed"].is_null() {
-            // K sends the revoke on to B off its `fleet.sync`'s request
-            // thread, so A's `fleet.rm` can reach B first, refused there
-            // (no revoke of `m` yet): the retry removes it.
+        let fleet_rm_raced_the_revoke_k_forwards_off_thread = r["removed"].is_null();
+        if fleet_rm_raced_the_revoke_k_forwards_off_thread {
             r = call(&trio.a_dir, "machines.rm", json!({"name": "m"})).unwrap();
         }
         let removed = &r["removed"];
@@ -2269,11 +1962,6 @@ pub(crate) mod tests {
         trio.finish();
     }
 
-    /// `b` is the control plane, A linked only to K (not the control plane): B's link reports
-    /// reach A through K's flood, with no exchange of A's own. B starts
-    /// with a registry entry `m` it can't reach (its report lists the link
-    /// down); `machine unlink m` there changes its report, and the newer
-    /// one, without `m`, reaches A the same way.
     #[test]
     fn a_report_change_on_the_control_plane_reaches_a_member_it_has_no_link_to() {
         let trio = Trio::build("graph-flood", false, Some("b"), |_, _, b| {
@@ -2299,10 +1987,6 @@ pub(crate) mod tests {
         trio.finish();
     }
 
-    /// A `run --place` on member A (`lap`, control plane `box`), A and K busy, B
-    /// roomy: A tells the control plane it reaches `b` over a route, the control plane places it
-    /// there (its fresh `capacity.get` of B), and A moves the code into its
-    /// fleet root on B and forwards the run, both over the route.
     #[test]
     fn a_members_run_is_placed_on_a_routed_machine() {
         use crate::serve::capacity::{Capacity, Caps};
@@ -2356,7 +2040,6 @@ pub(crate) mod tests {
         let remote = fleet_root.join("roots").join(&roots[0]).join("cfg");
         assert_eq!(out, format!("b --in-process -C {} run --branch=feature -- web\nFROM x\nfeature\n", remote.display()));
         assert_eq!(git(&remote.join("../web"), &["symbolic-ref", "--short", "HEAD"]), "feature");
-        // The control-plane mirror: K's cache of the repo has `feature`, no checkout there.
         assert!(!err.contains("has no copy"), "{err}");
         let caches: Vec<_> = std::fs::read_dir(control_plane_root.join("repos")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "git")).collect();
         assert_eq!(caches.len(), 1, "{caches:?}");

@@ -48,7 +48,9 @@ arrives on reader threads and only shows on the next draw.
 - An instance (`t` on a running instance or one of its process rows, or a
   thread's child from the Inbox): `devsandbox -C <root> exec -i -t --
   <instance>` (`ExecCli::argv`), the executable re-resolved per spawn
-  (`exe::devsandbox`) so tabs opened after an upgrade run the new binary.
+  (`exe::devsandbox`) so tabs opened after an upgrade run the new binary,
+  `<root>` absolute (a PTY child starts in `$HOME`) and `--` so an
+  instance name can't read as a flag.
   The CLI owns the runtime argv, the in-flight guard and the ssh-agent
   relay; with no command it runs `SHELL_FALLBACK_CMD` (zsh, then bash, then
   `sh`, as login shells), in a new helper session when the instance has
@@ -89,7 +91,7 @@ arrives on reader threads and only shows on the next draw.
   cancel). The tab
   (`App::attach_argvs`) runs `devsandbox -C <root> exec --attach=<id> --
   <instance>` (`ExecCli::attach_argv`, no `-i -t`: the session has its
-  pty) with no re-dial; on a machine `remote::attach_argv`, which is also
+  pty; the `=` form, as `--attach`'s value is optional) with no re-dial; on a machine `remote::attach_argv`, which is also
   its `Redial`'s, so a lost attach tab re-dials the same session.
 - An attach from a session row (`a`/`enter` on a `session` row under an
   expanded instance; `App::attach_selected_session`): the same
@@ -157,7 +159,11 @@ Buttons on the body go to a child that enabled mouse tracking, in its
 mode and encoding, with drags and the release clamped to the body;
 otherwise the body is a local selection region
 ([selection.md](selection.md)). Hover goes only to an `AnyMotion` child,
-once per cell. The wheel follows xterm: a tracking child gets wheel
+once per cell: crossterm reports a move per outer-terminal cell, so
+`term_hover` keeps the last one sent (its session as a `Weak`, so a closed
+tab's slot isn't taken for a new one), cleared off the body and on any
+press so the next hover is always reported. Off the body nothing is sent,
+not even a clamped position: the protocol has no leave event. The wheel follows xterm: a tracking child gets wheel
 reports, an alternate-screen app without tracking gets 3 arrow keys per
 notch, otherwise the vt100 scrollback scrolls.
 

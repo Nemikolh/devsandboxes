@@ -8,6 +8,16 @@
 //! Access control is the file permissions: the dir is 0700 and the socket
 //! 0600. Whoever can connect can exec into every container, like
 //! `docker.sock`.
+//!
+//! Socket paths stay short: macOS caps them at 104 bytes, so no config-root
+//! hashes in the socket dir (one daemon per user; config roots are a field in
+//! requests), and names built from a machine or member are cut to
+//! `[A-Za-z0-9._-]` and [`AGENT_CLIENT_MAX`] bytes, a long one ending in a
+//! hash of the full name. The listener is non-blocking so a connection that
+//! vanishes between poll and accept can't park the accept loop; accepted
+//! streams are set blocking, as macOS hands them the listener's `O_NONBLOCK`.
+//! Only the start-lock holder binds, and removes the socket file right before
+//! exiting, so it never removes a successor's.
 
 use std::ffi::OsStr;
 use std::io;
@@ -19,26 +29,17 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-/// A connection in either direction. A named-pipe build would provide a type
-/// with the same surface.
 pub type Stream = std::os::unix::net::UnixStream;
 
 pub const SOCKET_FILE: &str = "serve.sock";
 pub const LOCK_FILE: &str = "serve.lock";
 pub const LOG_FILE: &str = "serve.log";
-/// Held while this host updates its binary (`fleet::update::lock_update`).
 pub const UPDATE_LOCK_FILE: &str = "update.lock";
 
-/// The socket dir from the environment's values: `$XDG_RUNTIME_DIR/devsandbox`,
-/// else the state dir ([`state_dir_from`]). The path stays short on purpose:
-/// macOS caps socket paths at 104 bytes, so no config-root hashes in it (one
-/// daemon per user; config roots are a field in requests).
 pub fn socket_dir_from(runtime: Option<&OsStr>, state: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     xdg_base(runtime).map(|r| r.join("devsandbox")).or_else(|| state_dir_from(state, home))
 }
 
-/// `$XDG_STATE_HOME/devsandbox`, else `~/.local/state/devsandbox`; holds
-/// `serve.log`. Empty and relative XDG values are ignored, as the XDG spec says.
 pub fn state_dir_from(state: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     let base = xdg_base(state).or_else(|| xdg_base(home).map(|h| h.join(".local/state")))?;
     Some(base.join("devsandbox"))
@@ -49,14 +50,12 @@ fn xdg_base(value: Option<&OsStr>) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-/// [`socket_dir_from`] over the real environment.
 pub fn socket_dir() -> Result<PathBuf> {
     let var = std::env::var_os;
     socket_dir_from(var("XDG_RUNTIME_DIR").as_deref(), var("XDG_STATE_HOME").as_deref(), var("HOME").as_deref())
         .context("cannot determine the devsandbox serve socket dir ($XDG_RUNTIME_DIR, $XDG_STATE_HOME or $HOME)")
 }
 
-/// Where the detached daemon's stdout/stderr go: `<state dir>/serve.log`.
 pub fn log_path() -> Result<PathBuf> {
     let var = std::env::var_os;
     let dir = state_dir_from(var("XDG_STATE_HOME").as_deref(), var("HOME").as_deref())
@@ -76,57 +75,26 @@ pub fn update_lock_path(dir: &Path) -> PathBuf {
     dir.join(UPDATE_LOCK_FILE)
 }
 
-/// How many bytes of a client name a link socket's name keeps before
-/// cutting it and appending a hash of the whole name.
 const AGENT_CLIENT_MAX: usize = 40;
 
-/// A machine's link socket in `dir` (docs/architecture/daemon/fleet.md,
-/// *Peer links*): `fleet-<machine>.sock`, bound by this host's end of the
-/// link (the daemon's `fleet::dialer` for an ssh machine, the
-/// `fleet-link --peer <machine>` for an inbound one); each connection there
-/// is one stream to the machine on the channel its first byte names
-/// (`fleet::link::connect`: `API`, `PTY`, `TUNNEL`, `TRANSFER`). The name is cut down to
-/// `[A-Za-z0-9._-]` (the rest become `_`) and to [`AGENT_CLIENT_MAX`]
-/// bytes, a long one ending in a hash of the full name so two long names
-/// don't collide: macOS caps socket paths at 104 bytes (a valid machine
-/// name needs only the length cut).
 pub fn fleet_socket(dir: &Path, machine: &str) -> PathBuf {
     dir.join(format!("fleet-{}.sock", agent_socket_name(machine)))
 }
 
-/// A routed member's socket in `dir` (docs/architecture/daemon/fleet.md,
-/// *Routed streams*): `route-<member>.sock`, bound by the daemon
-/// (`fleet::routes`) for each member of its link graph it has no link up
-/// to; each connection there is one stream to the member on the channel
-/// its first byte names, as on [`fleet_socket`], opened over the graph's
-/// paths (`fleet::route::connect` tries `fleet-<member>.sock` first). The
-/// name is cut down as [`fleet_socket`]'s is.
 pub fn route_socket(dir: &Path, member: &str) -> PathBuf {
     dir.join(format!("{ROUTE_PREFIX}{}.sock", agent_socket_name(member)))
 }
 
-/// What every [`route_socket`]'s file name starts with.
 pub const ROUTE_PREFIX: &str = "route-";
 
-/// The agent socket of a `fleet-link --peer <dialer>` in `dir`
-/// (docs/architecture/daemon/fleet.md, *Peer links*):
-/// `agent-link-<dialer>.sock`, bound while the dialer serves `AGENT`
-/// (`fleet::agent::serve`). Named `agent-*.sock`, it is one of
-/// [`agent_sockets`], so this host's bridges pick it up as a relayed agent.
 pub fn link_agent_socket(dir: &Path, dialer: &str) -> PathBuf {
     dir.join(format!("agent-link-{}.sock", agent_socket_name(dialer)))
 }
 
-/// The agent socket the daemon binds for member `member` in `dir`
-/// (docs/architecture/daemon/fleet.md, *AGENT*): `agent-route-<member>.sock`,
-/// bound while `member` serves `AGENT` to this host over
-/// `fleet::route::connect` (`fleet::agent_routes`). Named `agent-*.sock`
-/// like [`link_agent_socket`], and cut down as [`fleet_socket`]'s name is.
 pub fn route_agent_socket(dir: &Path, member: &str) -> PathBuf {
     dir.join(format!("{ROUTE_AGENT_PREFIX}{}.sock", agent_socket_name(member)))
 }
 
-/// What every [`route_agent_socket`]'s file name starts with.
 pub const ROUTE_AGENT_PREFIX: &str = "agent-route-";
 
 fn agent_socket_name(client: &str) -> String {
@@ -138,15 +106,9 @@ fn agent_socket_name(client: &str) -> String {
         return safe;
     }
     let hash = crate::config::short_hash(client);
-    // ASCII only by now, so any byte index is a char boundary.
     format!("{}-{}", &safe[..AGENT_CLIENT_MAX - 9], &hash[..8])
 }
 
-/// The relayed agents' sockets (`agent-*.sock`: [`link_agent_socket`],
-/// [`route_agent_socket`]) in
-/// `dir`, newest mtime first,
-/// unchecked: whoever uses one tries it (`bridge::host_agent`). Nothing
-/// when `dir` is missing or unreadable.
 pub fn agent_sockets(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut found: Vec<(std::time::SystemTime, PathBuf)> = entries
@@ -162,8 +124,6 @@ pub fn agent_sockets(dir: &Path) -> Vec<PathBuf> {
     found.into_iter().map(|(_, p)| p).collect()
 }
 
-/// Create `dir` if needed and make it 0700 (also when it already existed:
-/// it's ours, and a looser mode would open the socket to other users).
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -180,8 +140,6 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// Bind `dir/serve.sock` (0600). The caller holds the start lock, so any
-    /// socket file already there is a dead daemon's and is replaced.
     pub fn bind(dir: &Path) -> Result<Self> {
         let path = socket_path(dir);
         match std::fs::remove_file(&path) {
@@ -190,43 +148,30 @@ impl Listener {
             Err(e) => return Err(e).with_context(|| format!("cannot remove stale {}", path.display())),
         }
         let inner = UnixListener::bind(&path).with_context(|| format!("cannot bind {}", path.display()))?;
-        // The 0700 dir already keeps others out between bind and chmod.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("cannot chmod {}", path.display()))?;
-        // Non-blocking so a connection that vanishes between poll and accept
-        // can't park the accept loop.
         inner.set_nonblocking(true).context("cannot make the listener non-blocking")?;
         Ok(Self { inner, path })
     }
 
-    /// Wait up to `timeout` for a connection: `Ok(None)` when none came, so
-    /// the accept loop can check its idle/drain state between connections
-    /// without a busy loop or a listener thread.
     pub fn accept_timeout(&self, timeout: Duration) -> io::Result<Option<Stream>> {
         accept_timeout(&self.inner, timeout)
     }
 
-    /// Remove the socket file. Only the lock holder calls this, right before
-    /// exiting, so it never removes a successor's socket.
     pub fn remove(self) {
         drop(self.inner);
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-/// [`Listener::accept_timeout`] on any non-blocking `listener` (an agent
-/// relay's too): wait up to `timeout`, `Ok(None)` when no connection came.
 pub fn accept_timeout(listener: &UnixListener, timeout: Duration) -> io::Result<Option<Stream>> {
     Ok(accept_any(&[listener], timeout)?.map(|(_, stream)| stream))
 }
 
-/// [`accept_timeout`] over several non-blocking listeners at once: a
-/// connection on the first ready one, with its index in `listeners`.
 pub fn accept_any(listeners: &[&UnixListener], timeout: Duration) -> io::Result<Option<(usize, Stream)>> {
     let mut fds: Vec<libc::pollfd> =
         listeners.iter().map(|l| libc::pollfd { fd: l.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
     let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-    // SAFETY: `fds` is valid for its length for the duration of the call.
     let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
     if n < 0 {
         let e = io::Error::last_os_error();
@@ -235,7 +180,6 @@ pub fn accept_any(listeners: &[&UnixListener], timeout: Duration) -> io::Result<
     let Some(i) = fds.iter().position(|fd| fd.revents != 0) else { return Ok(None) };
     match listeners[i].accept().map(|(stream, _)| (i, stream)) {
         Ok((i, stream)) => {
-            // macOS hands out accepted sockets with the listener's O_NONBLOCK.
             stream.set_nonblocking(false)?;
             Ok(Some((i, stream)))
         }
@@ -244,17 +188,11 @@ pub fn accept_any(listeners: &[&UnixListener], timeout: Duration) -> io::Result<
     }
 }
 
-/// Connect to the daemon in `dir`. Fails (not found / refused) when no daemon
-/// is listening; the caller decides whether to start one.
 pub fn connect(dir: &Path) -> io::Result<Stream> {
     Stream::connect(socket_path(dir))
 }
 
-/// Whether the process at the other end of `stream` runs as this process's
-/// uid (`SO_PEERCRED` on Linux, `getpeereid` elsewhere); `false` when it
-/// can't be told.
 pub fn peer_is_own_user(stream: &Stream) -> bool {
-    // SAFETY: getuid has no preconditions and cannot fail.
     let ours = unsafe { libc::getuid() };
     peer_uid(stream) == Some(ours)
 }
@@ -263,8 +201,6 @@ pub fn peer_is_own_user(stream: &Stream) -> bool {
 fn peer_uid(stream: &Stream) -> Option<u32> {
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` and `len` are valid for writes of the sizes given; the
-    // fd is open for `stream`'s life.
     let r = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),
@@ -280,7 +216,6 @@ fn peer_uid(stream: &Stream) -> Option<u32> {
 #[cfg(not(target_os = "linux"))]
 fn peer_uid(stream: &Stream) -> Option<u32> {
     let (mut uid, mut gid) = (0, 0);
-    // SAFETY: both out-params are valid; the fd is open for `stream`'s life.
     let r = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
     (r == 0).then_some(uid)
 }
@@ -324,13 +259,12 @@ mod tests {
     }
 
     #[test]
-    fn bind_makes_dir_0700_and_socket_0600() {
+    fn bind_replaces_a_dead_daemons_socket_file_and_makes_dir_0700_and_socket_0600() {
         let root = std::env::temp_dir().join(format!("devsandbox-serve-perm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("devsandbox");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // A stale socket file from a dead daemon is replaced.
         std::fs::write(socket_path(&dir), "").unwrap();
 
         ensure_private_dir(&dir).unwrap();

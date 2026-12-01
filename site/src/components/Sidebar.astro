@@ -1,11 +1,12 @@
 ---
+// `mobile` renders the drawer's copy: its own class, and a distinct label so
+// the two navs are distinguishable.
 import { getCollection } from 'astro:content';
 import { ChevronRight } from '@lucide/astro';
 import { sortExamples } from '../lib/examples';
 import { normalizePath, sidebarGroups } from '../lib/nav';
 
 interface Props {
-  /** Drawer copy: different class, and a distinct label so the two navs are distinguishable. */
   mobile?: boolean;
 }
 

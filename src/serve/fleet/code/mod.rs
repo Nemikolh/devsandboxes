@@ -1,37 +1,35 @@
 //! Moving a config root and its repos onto a worker (docs/architecture/daemon/fleet.md,
-//! *Moving code*; fleet step 3c1). The plan's `Transfer` seam, in its git +
-//! tar implementation:
+//! *Moving code*): the `Transfer` seam in its git + tar implementation.
 //!
-//! - **offer** ([`offer`], on the placing host): what a sandbox needs on
-//!   the worker: its config root as a tar ([`tar`], content-hashed) and,
-//!   for its `folder` and each `folders` entry outside the root, one branch
-//!   of the folder's own checkout ([`repo`]; no remote involved, fleet plan
-//!   decision 72). Anything that can't move is [`Unprepared::NotMovable`]:
-//!   the run stays where it is.
-//! - **haves** ([`Transfer::haves`]): what the worker has already under its
-//!   fleet root for this host, one `code.haves` ([`haves_of`]): the roots
-//!   unpacked there and the tips of its cache of each repo.
-//! - **send** ([`send`]): the tar unless the worker has it, then each
-//!   repo's branch and, for the checked-out one, a fresh WIP snapshot
-//!   ([`wip`], decision 73) as a bundle from the checkout `--not` its tips
-//!   (0 bytes when it has everything), one `TRANSFER` each, through the
-//!   worker's link ([`LinkTransfer`]).
-//! - **receive** ([`receivers`], on the worker): `root-tar` unpacked into
-//!   `<fleet root>/roots/<hash>/`; `bundle` into the repo's cache
-//!   `<fleet root>/repos/<repo id>.git`, then a checkout below the root cut
-//!   from it; a `bundle` with no `to` into the cache only.
-//! - **mirror** ([`mirror`], on a member placing elsewhere than its control plane):
-//!   the same refs again into the control plane's cache, best effort (decision 75).
-//! - **pull** ([`Transfer::pull`], [`fetch`]): fetch-back (decision 76), a
-//!   placed instance's branch and WIP bundled on the worker for the host
-//!   that placed it, pulled by that host into its own checkout's hidden
-//!   refs.
+//! [`offer`] (on the placing host) is what a sandbox needs on the worker: its
+//! config root as a content-hashed tar ([`tar`]) and one branch of the
+//! folder's own checkout for its `folder` and each `folders` entry outside the
+//! root ([`repo`]; no remote involved). Anything that can't move is
+//! [`Unprepared::NotMovable`] and the run stays where it is. [`send`] asks the
+//! worker's haves (`code.haves`: the roots unpacked there, the tips of its
+//! cache of each repo), then sends the tar unless it has it and each repo's
+//! branch (the checked-out one with a fresh [`wip`] snapshot) as a bundle from
+//! the checkout `--not` those tips, 0 bytes when the worker has everything,
+//! one `TRANSFER` each through the worker's link ([`LinkTransfer`]).
+//! [`prepare`] is offer + send. A bundle is written to a temp file in the
+//! checkout's git dir, never its working tree (where the user, or a
+//! snapshot's `add -A`, would see it), and removed after the send.
+//!
+//! [`receivers`] (on the worker) unpacks the tar into
+//! `<fleet root>/roots/<hash>/`, takes a bundle into the repo's cache
+//! `<fleet root>/repos/<repo id>.git` and cuts a checkout below the root from
+//! it; a bundle with no `to` goes into the cache only. Bodies wait in
+//! `roots/.in/` (`repos/.in/` for a cache-only bundle) named by their sha256
+//! and a nonce, as two empty bodies share a sha256; the unpacking's error is
+//! the transfer's answer, so the sender hears it. [`mirror`] sends the same
+//! refs again into the control plane's cache when a member places elsewhere
+//! than its control plane, best effort. [`Transfer::pull`] and [`fetch`] are
+//! fetch-back.
 //!
 //! The layout keeps every `folder` where the config says, relative to the
-//! root: the tar's members sit under the root's last components on the control plane
-//! (as many as the folders climb with `..`, [`layout`]), so `../web` from
-//! `/w/cfg` is `<hash>/cfg` and `<hash>/web` on the worker.
-//! [`prepare`] is offer + send.
+//! root: the tar's members sit under the root's last components on the control
+//! plane (as many as the folders climb with `..`, [`layout`]), so `../web`
+//! from `/w/cfg` is `<hash>/cfg` and `<hash>/web` on the worker.
 
 pub mod fetch;
 pub mod folders;
@@ -58,25 +56,15 @@ use crate::serve::api::ApiError;
 use crate::config::{Build, Config, GpuNeed, MountContext, Placement, ResolvedSandbox};
 use crate::worker_policy::{self, Allow, Policy, Refusal};
 
-/// A config root's tar: [`tar`], unpacked under `roots/<hash>/`.
 pub const ROOT_TAR_KIND: &str = "root-tar";
-/// One branch of a folder's repo: a git bundle, landed at its header's `to`.
 pub const BUNDLE_KIND: &str = "bundle";
-/// The largest config root tar either end takes.
 pub const ROOT_TAR_LIMIT: u64 = 256 << 20;
-/// The largest bundle a worker takes.
 pub const BUNDLE_LIMIT: u64 = 4 << 30;
 
-/// Top-level entries of a config root that never travel: per-host and
-/// per-instance state (worktrees, shared volumes, `worktree-link` stores).
-/// `.git` is skipped at every depth.
 pub const ROOT_SKIPS: [&str; 3] = [".worktrees", "shared-volumes", "shared-files"];
 
-/// Why a sandbox doesn't go to a worker.
 #[derive(Debug)]
 pub enum Unprepared {
-    /// It can't move (a folder that isn't a checkout, a detached `HEAD`,
-    /// …): it runs where it is; the reason is for the user.
     NotMovable(String),
     Failed(anyhow::Error),
 }
@@ -100,29 +88,13 @@ fn not_movable<T>(why: impl Into<String>) -> Result<T, Unprepared> {
     Err(Unprepared::NotMovable(why.into()))
 }
 
-/// The API call a peer asks a worker's haves with (docs/reference/api.md,
-/// `code.haves`), answered by [`haves_call`].
 pub const HAVES_METHOD: &str = "code.haves";
-/// The most repos one `code.haves` asks about.
 pub const HAVES_REPOS_MAX: usize = 32;
-/// The most roots `code.haves` answers (by name): one past it is only sent
-/// again, and kept.
 pub const ROOTS_CAP: usize = 1024;
-/// How long [`LinkTransfer::haves`] waits for the worker's hello, then for
-/// its answer: listing a dir and each cache's tips (at most
-/// `repo::HAVES_CAP`) is quick.
 pub const HAVES_HELLO_WAIT: Duration = Duration::from_secs(5);
 pub const HAVES_WAIT: Duration = Duration::from_secs(30);
-/// How long one write of a transfer's body may block: the link's flow
-/// control holds it while the worker writes the body out, never this long
-/// unless the link is stuck.
 pub const SEND_WRITE_WAIT: Duration = Duration::from_secs(5 * 60);
-/// How long a sender waits for the worker's answer once the body is sent:
-/// the worker takes a bundle into its cache and cuts the checkout before it
-/// answers, each git step bounded by `repo::WHOLE`; a landing that takes
-/// longer than one such step and some is treated as stuck (the next
-/// `prepare` sends again).
-pub const ANSWER_WAIT: Duration = Duration::from_secs(35 * 60);
+pub const ANSWER_WAIT: Duration = Duration::from_secs(repo::WHOLE.as_secs() + 5 * 60);
 
 /// What the receiver has already, under its fleet root for the sender: the
 /// `code.haves` answer.
@@ -137,48 +109,30 @@ pub struct Haves {
     pub tips: BTreeMap<String, Vec<String>>,
 }
 
-/// The seam bodies cross: production sends through a worker's link
-/// ([`LinkTransfer`]); another implementation (a sync layer) replaces it
-/// without changing [`prepare`]'s callers.
 pub trait Transfer {
-    /// What the receiver has already, with the tips of its cache of each of
-    /// `repos` (repo identities). The default: nothing, so everything is
-    /// sent.
     fn haves(&self, repos: &[String]) -> Result<Haves> {
         let _ = repos;
         Ok(Haves::default())
     }
-    /// One transfer: `header`, then `body`; the receiver's refusal is the
-    /// error.
     fn send(&self, header: &Header, body: &mut dyn Read) -> Result<()>;
-    /// One pull (`transfer::pull`): the file `name` the other end made for
-    /// this host, of `kind`, at most `limit` bytes, into `dest`; its size.
-    /// The default pulls nothing.
     fn pull(&self, kind: &str, name: &str, limit: u64, dest: &Path) -> Result<u64> {
         let _ = (kind, limit, dest);
         bail!("this transfer pulls nothing (asked for {name})")
     }
 }
 
-/// [`Transfer`] over a worker's link: each send one `TRANSFER` stream
-/// through its link's socket, else its route socket
-/// (`fleet::route::connect`).
 pub struct LinkTransfer {
-    /// The socket dir.
     pub dir: PathBuf,
     pub worker: String,
 }
 
 impl LinkTransfer {
-    /// `worker`, its sockets in the socket dir `dir`.
     pub fn for_worker(dir: &Path, worker: &str) -> LinkTransfer {
         LinkTransfer { dir: dir.to_path_buf(), worker: worker.to_string() }
     }
 }
 
 impl Transfer for LinkTransfer {
-    /// `code.haves` over a fresh `API` stream of the same path (hello, then
-    /// the call), each step bounded ([`HAVES_HELLO_WAIT`], [`HAVES_WAIT`]).
     fn haves(&self, repos: &[String]) -> Result<Haves> {
         use crate::serve::machines::{link, ssh::Duplex};
         let stream = super::route::connect(&self.dir, &self.worker, crate::devsbd::proto::channel::API)
@@ -202,9 +156,6 @@ impl Transfer for LinkTransfer {
         transfer::send(stream, header, body)
     }
 
-    /// A fresh `TRANSFER` stream of the same path, each read and write on
-    /// it bounded by [`SEND_WRITE_WAIT`]: the worker serves a file it made
-    /// already, so a stall that long is a stuck link.
     fn pull(&self, kind: &str, name: &str, limit: u64, dest: &Path) -> Result<u64> {
         let stream = super::route::connect(&self.dir, &self.worker, crate::devsbd::proto::channel::TRANSFER)
             .with_context(|| format!("cannot reach the worker `{}`", self.worker))?;
@@ -215,10 +166,6 @@ impl Transfer for LinkTransfer {
 }
 
 impl LinkTransfer {
-    /// `instances.fetch {instance, haves}` on the worker ([`fetch::fetch_call`])
-    /// over a fresh `API` stream of the same path: the hello within
-    /// [`HAVES_HELLO_WAIT`], the answer within [`fetch::FETCH_WAIT`] (a
-    /// snapshot and a bundle there).
     pub fn fetch_instance(&self, instance: &str, haves: &[String]) -> Result<fetch::Fetched> {
         use crate::serve::machines::{link, ssh::Duplex};
         let method = fetch::FETCH_METHOD;
@@ -235,10 +182,6 @@ impl LinkTransfer {
         serde_json::from_value(r.result.unwrap_or(Value::Null)).with_context(|| format!("bad {method} answer"))
     }
 
-    /// `mesh.folders {root, sandbox}` on the machine ([`folders::folders_call`])
-    /// over a fresh `API` stream of the same path, each step bounded as
-    /// [`Transfer::haves`]' ([`HAVES_HELLO_WAIT`], [`HAVES_WAIT`]). The
-    /// machine's refusal is the inner error (its code, its message).
     pub fn folders(&self, root: &Path, sandbox: &str) -> Result<Result<folders::Folders, (String, String)>> {
         use crate::serve::machines::{link, ssh::Duplex};
         let method = folders::FOLDERS_METHOD;
@@ -256,22 +199,12 @@ impl LinkTransfer {
     }
 }
 
-/// Where things land below `roots/<hash>/` on the worker ([`layout`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
-    /// The config root.
     pub root: PathBuf,
-    /// Each folder, in the order given.
     pub folders: Vec<PathBuf>,
 }
 
-/// The layout of config root `root` and `folders` outside it (absolute,
-/// canonical) below the transferred tree, pure. Each folder's path relative
-/// to `root` climbs `n` times (`..`) then goes down; the root sits under
-/// its last `max(n)` components (at least one, its own name), so every
-/// folder's relative path resolves inside the tree, with the control plane's names.
-/// Refused (as why): a folder at or in the root, one holding the root, two
-/// folders where one holds the other, a root too shallow for its folders.
 pub fn layout(root: &Path, folders: &[PathBuf]) -> Result<Layout, String> {
     let names = |p: &Path| -> Vec<String> {
         p.components().filter_map(|c| match c {
@@ -315,72 +248,38 @@ pub fn layout(root: &Path, folders: &[PathBuf]) -> Result<Layout, String> {
     Ok(Layout { root: root_at.iter().collect(), folders: out })
 }
 
-/// One repo an [`Offer`] carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoOffer {
-    /// The folder on this host: the checkout the bundle is made from.
     pub host: PathBuf,
-    /// Where it lands below `roots/<hash>/`.
     pub at: PathBuf,
     pub branch: String,
-    /// `branch` is the one checked out: [`send`] snapshots the working
-    /// tree over it. A requested other branch goes as it is committed.
     pub wip: bool,
-    /// The repo's identity (`repo::identity` of the branch, or of the
-    /// devsandbox root of a repo with no commit yet): which of the
-    /// worker's caches it goes into.
     pub id: String,
 }
 
-/// What [`send`] sends for one sandbox.
 #[derive(Debug, Clone)]
 pub struct Offer {
-    /// The config root's tar and its hash (the sha256's first 16 hex).
     pub tar: Vec<u8>,
     pub hash: String,
     pub layout: Layout,
     pub repos: Vec<RepoOffer>,
 }
 
-/// Where a sandbox is on the worker once [`prepare`]d.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
-    /// The config root there (`<fleet root>/roots/<hash>/<root>`): the
-    /// `root` a placed `run` names.
     pub remote_root: PathBuf,
-    /// Each moved folder: its host path, its path there, the branch its
-    /// bundle carried (checked out in a new checkout or one no instance
-    /// mounts; one in use keeps what it has checked out and gets that
-    /// branch updated, `repo::land_from`).
     pub folders: Vec<(PathBuf, PathBuf, String)>,
-    /// What each repo's bundle carried, for the control-plane mirror ([`mirror`]).
     pub sent: Vec<Sent>,
-    /// Lines for the run's output after the placement's (the control-plane mirror's
-    /// failures); set by the caller, [`send`] leaves it empty.
     pub notes: Vec<String>,
 }
 
-/// One repo [`send`] sent: the control-plane mirror sends the same refs again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sent {
-    /// The repo's identity.
     pub id: String,
-    /// The checkout it was bundled from.
     pub host: PathBuf,
-    /// The header's refs: `refs/heads/<branch>` and maybe its WIP ref, at
-    /// the commits sent (the snapshot no longer named by any ref here).
     pub refs: BTreeMap<String, String>,
 }
 
-/// What sandbox `sandbox` of `config_root` needs on a worker, each repo
-/// from its own checkout here (decision 72). `branch` (a `run --branch`) is
-/// the `folder`'s branch when its checkout has it; else, and for `folders`
-/// entries, the checkout's current branch (it may have no commit yet: its
-/// identity is then that of the devsandbox root, `repo::ensure_root`, made
-/// here once); a detached `HEAD` doesn't move. `folders` entries inside the
-/// config root travel in its tar (their `.git` doesn't); one with a `${…}`
-/// variable doesn't move; nor does a sandbox with [`ties`]. Only reads the
-/// checkouts (and maybe makes that root): the snapshot is [`send`]'s.
 pub fn offer(config_root: &Path, sandbox: &str, branch: Option<&str>) -> Result<Offer, Unprepared> {
     let root = config_root.canonicalize().with_context(|| format!("config root {} does not exist", config_root.display()))?;
     let config = Config::load(&root)?;
@@ -416,13 +315,6 @@ pub fn offer(config_root: &Path, sandbox: &str, branch: Option<&str>) -> Result<
     Ok(Offer { tar, hash, layout, repos: repos_out })
 }
 
-/// One repo of an [`offer`]: the checkout at `host` (its root, `.git` in
-/// it), landing at `at`. `branch` (a `run --branch`) when the checkout has
-/// it, committed, no WIP; else its current branch with its WIP (one with
-/// no commit yet as its devsandbox root, `repo::ensure_root`); a detached
-/// `HEAD` doesn't move. Also a signed copy's folder on a member
-/// (`folders::bring`), with no `ties` or layout checks: the signature is
-/// the consent.
 pub fn repo_offer(host: &Path, at: &Path, branch: Option<&str>) -> Result<RepoOffer, Unprepared> {
     let Some(checkout) = repo::probe(host)? else {
         return not_movable(format!("{} isn't a git checkout", host.display()));
@@ -449,9 +341,6 @@ pub fn repo_offer(host: &Path, at: &Path, branch: Option<&str>) -> Result<RepoOf
     Ok(RepoOffer { host: host.to_path_buf(), at: at.to_path_buf(), branch: current, wip: true, id })
 }
 
-/// [`ties`] of sandbox `sandbox` of the config at `config_root`, and its
-/// GPU need for placement (`placed::gpu_need`), off the one load; a config
-/// that doesn't load or resolve is the error (the run reports it itself).
 pub fn ties_of(config_root: &Path, sandbox: &str) -> Result<(Vec<String>, Option<GpuNeed>)> {
     let root = config_root.canonicalize().with_context(|| format!("config root {} does not exist", config_root.display()))?;
     let config = Config::load(&root)?;
@@ -459,20 +348,6 @@ pub fn ties_of(config_root: &Path, sandbox: &str) -> Result<(Vec<String>, Option
     Ok((ties(&root, &config, &resolved), super::placed::gpu_need(&config, &resolved)))
 }
 
-/// What ties `sandbox` of `config` (at the canonical config root `root`) to
-/// this host, for the user (fleet plan decision 40): first the pin
-/// (`placement = "home"`), then the inferred ties, what a
-/// worker policy with no allowances would refuse, over the config root and
-/// the folders that move with it (`folder`, `folders` outside the root) as
-/// the only paths that travel. From the config ([`Policy::config_refusals`]:
-/// `initializeCommand`, `privileged`, global services,
-/// `${localEnv:…}`, …; a required GPU isn't a tie, since placement filters
-/// for it) and each `mounts` bind ([`Policy::check_bind`]:
-/// sources outside those paths, runtime sockets; not `${sharedVolumes}`
-/// ones, a fresh dir on a worker whatever they point to here) and each `build` context or
-/// dockerfile, the sandbox's or a service's. Any tie keeps the sandbox home,
-/// whatever a worker's trust or allowances. Folders that can't move are
-/// [`offer`]'s to say (they need git).
 pub fn ties(root: &Path, config: &Config, sandbox: &ResolvedSandbox) -> Vec<String> {
     let props = &sandbox.properties;
     let at = |f: &str| {
@@ -480,27 +355,24 @@ pub fn ties(root: &Path, config: &Config, sandbox: &ResolvedSandbox) -> Vec<Stri
         worker_policy::resolve(&p).unwrap_or(p)
     };
     let main = props.folder.as_deref().map(at);
-    let mut moved: Vec<PathBuf> = main.iter().cloned().collect();
-    moved.extend(props.folders.iter().flat_map(|f| f.values()).filter(|e| !e.path().contains("${")).map(|e| at(e.path())));
-    moved.retain(|f| !f.starts_with(root));
-    // The moved folders as `binds`: paths under them travel as the root does.
+    let mut travelling: Vec<PathBuf> = main.iter().cloned().collect();
+    travelling.extend(props.folders.iter().flat_map(|f| f.values()).filter(|e| !e.path().contains("${")).map(|e| at(e.path())));
+    travelling.retain(|f| !f.starts_with(root));
     let policy = Policy {
         root: root.to_path_buf(),
         data: root.to_path_buf(),
-        allow: Allow { binds: moved, ..Allow::default() },
+        allow: Allow { binds: travelling, ..Allow::default() },
         sockets: worker_policy::host_sockets(),
     };
     let mut out: Vec<String> = Vec::new();
     if props.placement == Some(Placement::Home) {
         out.push("`placement = \"home\"`".into());
     }
-    // GPU refusals aren't ties: placement keeps a required GPU to machines
-    // that lend one, and the worker's `check_run` still enforces it.
     out.extend(
         policy
             .config_refusals(root, config, sandbox)
             .into_iter()
-            .filter(|r| r.allow.as_deref() != Some("gpus = true"))
+            .filter(|r| r.allow.as_deref() != Some(PLACEMENT_FILTERED_ALLOW))
             .map(tie),
     );
     let root_s = root.to_string_lossy();
@@ -517,17 +389,11 @@ pub fn ties(root: &Path, config: &Config, sandbox: &ResolvedSandbox) -> Vec<Stri
         container_env: None,
     };
     for mount in props.mounts.iter().flatten() {
-        // A bad mount is the run's to report.
         let Ok(m) = mount.resolve(&ctx) else { continue };
         let Some(source) = m.source.as_deref().filter(|_| m.kind == "bind") else { continue };
-        // `${localEnv:…}` is counted above; what's still a variable (or
-        // relative) isn't a host path to judge.
         if source.contains("${") || !Path::new(source).is_absolute() || reads_local_env(mount) {
             continue;
         }
-        // `shared-volumes/` never travels: on a worker the source is a fresh
-        // dir under its fleet root, whatever it resolves to here (a symlink
-        // to `~/.config/gh`, say).
         let source_path = Path::new(source);
         if source_path.starts_with(&shared) && !source_path.components().any(|c| c == std::path::Component::ParentDir) {
             continue;
@@ -536,9 +402,6 @@ pub fn ties(root: &Path, config: &Config, sandbox: &ResolvedSandbox) -> Vec<Stri
             out.push(tie(r));
         }
     }
-    // Build paths, the sandbox's and its services' (both relative to the
-    // config dir, as `services::build_args` takes them); a missing one is
-    // the build's to report.
     let services: Vec<Build> = props.services.iter().flatten().filter_map(|n| config.resolve_service(n).ok()?.spec.build).collect();
     for build in props.build.iter().chain(&services) {
         let paths = [("build context", build.context.as_deref().or(Some("."))), ("dockerfile", build.dockerfile.as_deref())];
@@ -554,8 +417,6 @@ pub fn ties(root: &Path, config: &Config, sandbox: &ResolvedSandbox) -> Vec<Stri
     out
 }
 
-/// A mount whose raw source reads `${localEnv:…}`: [`ties`] counts it once,
-/// as that variable.
 fn reads_local_env(mount: &crate::config::Mount) -> bool {
     let raw = match mount {
         crate::config::Mount::Shorthand(s) => s.as_str(),
@@ -564,23 +425,16 @@ fn reads_local_env(mount: &crate::config::Mount) -> bool {
     raw.contains("${localEnv:")
 }
 
-/// A refusal as a tie: what it names, with the policy's root called what it
-/// is here.
 fn tie(r: Refusal) -> String {
     r.what.replace("(outside the fleet root)", "(outside the config root)")
 }
 
-/// The first 16 hex of `bytes`' sha256.
+const PLACEMENT_FILTERED_ALLOW: &str = "gpus = true";
+
 pub fn short_hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// The config root `root` as a [`tar`] with its members under `at`: every
-/// dir, regular file (exec bit kept) and symlink (stored, never followed)
-/// in sorted order, but [`ROOT_SKIPS`] at the top and `.git` anywhere;
-/// other kinds (sockets, fifos) are left out. A symlink pointing out of the
-/// root ([`tar::check_link`] over its path in the root) or a non-UTF-8
-/// name refuses the root; so does a tar over [`ROOT_TAR_LIMIT`].
 pub fn pack_root(root: &Path, at: &Path) -> Result<Vec<u8>> {
     let at = at.to_str().context("the root's name isn't UTF-8")?.to_string();
     let mut w = tar::Writer::default();
@@ -629,10 +483,6 @@ fn walk(dir: &Path, rel: &str, at: &str, w: &mut tar::Writer) -> Result<()> {
     Ok(())
 }
 
-/// Send `offer` through `t`: first its haves (one ask, every repo's
-/// identity), then the root's tar unless the worker has it, then each
-/// repo as a bundle `--not` the worker's tips of that repo ([`send_repo`]);
-/// where it all is on the worker whose fleet root is `worker_root`.
 pub fn send(offer: &Offer, worker_root: &Path, t: &dyn Transfer) -> Result<Prepared> {
     let ids: Vec<String> = offer.repos.iter().map(|r| r.id.clone()).collect::<BTreeSet<_>>().into_iter().collect();
     let haves = t.haves(&ids).context("cannot ask the worker what it has")?;
@@ -654,14 +504,6 @@ pub fn send(offer: &Offer, worker_root: &Path, t: &dyn Transfer) -> Result<Prepa
     Ok(Prepared { remote_root: tree.join(&offer.layout.root), folders, sent, notes: Vec::new() })
 }
 
-/// The control-plane mirror (fleet plan decision 75): each of `sent` again, through
-/// `t` (the control plane's link), into the control plane's cache of that repo only: one
-/// `code.haves`, then per repo a bundle from its checkout `--not` the control plane's
-/// tips of the same refs at the same commits (each pointed at by a
-/// transient `repo::TempRef`, so a snapshot no ref names any more still
-/// goes), a header with no `to` (no checkout there, no root needed); a
-/// body of 0 bytes when the control plane has it all. Best effort: each repo that
-/// didn't make it, with why (all of them when the control plane can't be asked).
 pub fn mirror(sent: &[Sent], t: &dyn Transfer) -> Vec<(PathBuf, String)> {
     let ids: Vec<String> = sent.iter().map(|s| s.id.clone()).collect::<BTreeSet<_>>().into_iter().collect();
     let haves = match t.haves(&ids) {
@@ -681,9 +523,6 @@ pub fn mirror(sent: &[Sent], t: &dyn Transfer) -> Vec<(PathBuf, String)> {
     failed
 }
 
-/// One repo of [`mirror`]: its refs' commits on transient refs in its
-/// checkout, bundled `--not` `tips` into a temp file in its git dir (as
-/// [`send_repo`]), both gone once sent.
 fn mirror_repo(s: &Sent, tips: &[String], t: &dyn Transfer) -> Result<()> {
     let checkout = Repo::Checkout(&s.host);
     let file = repo::TempPath::new(&checkout.git_dir()?, "bundle");
@@ -706,28 +545,11 @@ fn mirror_repo(s: &Sent, tips: &[String], t: &dyn Transfer) -> Result<()> {
     t.send(&header, &mut body)
 }
 
-/// One repo of an offer of root `hash`, bundled from its checkout `--not`
-/// `tips` (the worker's of that repo): its branch and, when it's the one
-/// checked out ([`RepoOffer::wip`]), a snapshot of the working tree
-/// ([`wip::snapshot`]) made just now on a transient
-/// `refs/devsandbox/wip/send-<nonce>` (`repo::TempRef`), deleted once the
-/// bundle is written (and on any error). A branch with no commit yet is
-/// bundled as its devsandbox root ([`repo::ROOT_REF`]), so the worker's
-/// `refs/heads/<branch>` is that empty commit with the snapshot over it.
-/// The bundle goes to a temp file in the checkout's git dir (never its
-/// working tree, where the user or a snapshot's `add -A` would see it; on
-/// the objects' disk), removed after the send; a body of 0 bytes when the
-/// worker has every commit. The header names the repo,
-/// `refs/heads/<branch>` at the base commit and, with a snapshot,
-/// `refs/devsandbox/wip/<branch>` at it; those refs are the answer.
 fn send_repo(r: &RepoOffer, hash: &str, tips: &[String], t: &dyn Transfer) -> Result<BTreeMap<String, String>> {
     let to = r.at.to_str().context("a folder's name isn't UTF-8")?;
     send_repo_as(r, BUNDLE_KIND, &format!("{hash}/{to}"), tips, t)
 }
 
-/// [`send_repo`]'s body, as a transfer of `kind` landing at `to` (what
-/// that kind's receiver resolves it against): a placed run's `bundle`
-/// below its root, a signed copy's `mesh-folder` ([`folders::send`]).
 fn send_repo_as(r: &RepoOffer, kind: &str, to: &str, tips: &[String], t: &dyn Transfer) -> Result<BTreeMap<String, String>> {
     let full = format!("refs/heads/{}", r.branch);
     let checkout = Repo::Checkout(&r.host);
@@ -743,7 +565,7 @@ fn send_repo_as(r: &RepoOffer, kind: &str, to: &str, tips: &[String], t: &dyn Tr
         refs.insert(full.clone(), snap.base);
         refs.insert(repo::wip_ref(&r.branch), snap.wip);
         let new = repo::bundle_refs(checkout, &[base_ref, &temp.name], tips, &file.0)?;
-        drop(temp); // the ref is gone before anything is sent
+        drop(temp);
         new
     } else {
         let commit = repo::commit_at(checkout, &full)?.with_context(|| format!("no {full}"))?;
@@ -766,16 +588,12 @@ fn send_repo_as(r: &RepoOffer, kind: &str, to: &str, tips: &[String], t: &dyn Tr
     Ok(refs)
 }
 
-/// `code.haves {repos}` from a peer whose fleet root here is `fleet_root`
-/// (the daemon's `Table::Peer`): [`haves_params`], then [`haves_of`].
 pub fn haves_call(fleet_root: &Path, params: &Value) -> Result<Value, ApiError> {
     let repos = haves_params(params)?;
     let haves = haves_of(fleet_root, &repos).map_err(ApiError::internal)?;
     serde_json::to_value(haves).map_err(|e| ApiError::internal(e.into()))
 }
 
-/// `code.haves`' `repos`: at most [`HAVES_REPOS_MAX`] repo identities
-/// (`repo::check_id`).
 pub fn haves_params(params: &Value) -> Result<Vec<String>, ApiError> {
     let Some(list) = params.get("repos").and_then(Value::as_array) else {
         return Err(ApiError::invalid(format!("`{HAVES_METHOD}` needs `repos`, a list of repo identities")));
@@ -792,9 +610,6 @@ pub fn haves_params(params: &Value) -> Result<Vec<String>, ApiError> {
         .collect()
 }
 
-/// What fleet root `fleet_root` has: the root hashes unpacked under
-/// `roots/` (real dirs named as one, sorted, at most [`ROOTS_CAP`]) and,
-/// for each of `repos` with a cache under `repos/`, its tips.
 pub fn haves_of(fleet_root: &Path, repos: &[String]) -> Result<Haves> {
     let mut out = Haves::default();
     let roots = fleet_root.join("roots");
@@ -826,13 +641,10 @@ pub fn haves_of(fleet_root: &Path, repos: &[String]) -> Result<Haves> {
     Ok(out)
 }
 
-/// Fleet root `fleet_root`'s cache of repo `id`: `repos/<id>.git`.
 pub fn cache_path(fleet_root: &Path, id: &str) -> PathBuf {
     fleet_root.join("repos").join(format!("{id}.git"))
 }
 
-/// [`cache_path`], made a bare repo if it isn't one: `repos/` and the cache
-/// real dirs, never through a symlink.
 fn make_cache(fleet_root: &Path, id: &str) -> Result<PathBuf> {
     repo::check_id(id)?;
     let cache = cache_path(fleet_root, id);
@@ -842,8 +654,6 @@ fn make_cache(fleet_root: &Path, id: &str) -> Result<PathBuf> {
     Ok(cache)
 }
 
-/// `dir` made if missing (its parent must exist); refused unless it's a
-/// real dir (a symlink is refused, whatever it points at).
 fn real_dir(dir: &Path) -> Result<()> {
     match std::fs::create_dir(dir) {
         Ok(()) => {}
@@ -856,14 +666,10 @@ fn real_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 16 lowercase hex: a root hash's (and a repo identity's) shape.
 fn is_hash(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Put sandbox `sandbox` of `config_root` on the worker whose fleet root is
-/// `worker_root`, through `t` ([`offer`], then [`send`]). The `run` verb's
-/// step before it runs there.
 pub fn prepare(t: &dyn Transfer, worker_root: &Path, config_root: &Path, sandbox: &str, branch: Option<&str>) -> Result<Prepared, Unprepared> {
     let offer = offer(config_root, sandbox, branch)?;
     Ok(send(&offer, worker_root, t)?)
@@ -874,30 +680,6 @@ fn next_seq() -> u32 {
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The worker's receivers for code, into fleet root `fleet_root`, added to
-/// `receivers`:
-///
-/// - `root-tar` named `root-<hash>.tar`, `<hash>` its sha256's first 16
-///   hex: unpacked ([`tar::extract`]) into a temp dir renamed to
-///   `roots/<hash>/`; a hash already there is kept.
-/// - `bundle` with `to` = `<hash>/<path>`, `<hash>` a root unpacked here,
-///   `repo` its repo identity and `refs` one `refs/heads/<branch>` and at
-///   most its WIP ref (`refs/devsandbox/wip/<branch>`, [`bundle_refs_of`]):
-///   its objects into the cache `repos/<repo>.git` (made, bare, if missing;
-///   a 0-byte body brings none), the refs set there (each a commit the
-///   cache now has, `repo::set_refs`), then the checkout at
-///   `roots/<hash>/<path>` cut from the cache ([`repo::land_from`]: a new
-///   one, or one `in_use` says no instance mounts, is cut to what was sent,
-///   the WIP applied; one in use keeps its working tree, a line logged
-///   when its branch stays), every dir on the way a real one (no symlink).
-/// - `bundle` with no `to` (the control-plane mirror, [`mirror`]): cache-only, the
-///   same checks of `repo` and `refs`, into `repos/<repo>.git` with its
-///   refs set, no checkout and no root needed.
-///
-/// Bodies wait in `roots/.in/` (`repos/.in/` for a cache-only bundle); the
-/// unpacking's error is the transfer's answer, so the sender hears it.
-/// It also serves the peer's fetch-back pulls ([`fetch::serves`]: the
-/// bundles `instances.fetch` made under `out/`).
 pub fn receivers(fleet_root: &Path, receivers: Receivers, in_use: InUse) -> Receivers {
     let receivers = fetch::serves(fleet_root, receivers);
     let log = receivers.log();
@@ -927,7 +709,6 @@ pub fn receivers(fleet_root: &Path, receivers: Receivers, in_use: InUse) -> Rece
             BUNDLE_KIND,
             BUNDLE_LIMIT,
             move |h| {
-                // Unique: two empty bodies share their sha256.
                 let name = format!("{}-{}.bundle", h.sha256, repo::nonce());
                 if h.to.is_none() {
                     let (id, _, _) = bundle_refs_of(h)?;
@@ -982,16 +763,8 @@ pub fn receivers(fleet_root: &Path, receivers: Receivers, in_use: InUse) -> Rece
         })
 }
 
-/// Whether an instance on this host mounts a checkout ([`mounted`] over
-/// `state.toml`, the daemon's), as [`receivers`] asks before landing in an
-/// existing one.
 pub type InUse = std::sync::Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
-/// Whether an instance in `state` mounts `checkout` directly: its `folder`,
-/// or a `folders` entry bind-mounted as is (no worktree), is the checkout,
-/// inside it or holds it. A worktree instance whose base is the checkout
-/// runs in its own working tree: it doesn't count. Paths compare
-/// canonicalized where they exist.
 pub fn mounted(state: &crate::state::State, checkout: &Path) -> bool {
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let checkout = canon(checkout);
@@ -1001,7 +774,6 @@ pub fn mounted(state: &crate::state::State, checkout: &Path) -> bool {
     })
 }
 
-/// A bundle header's `to`, as `(root hash, path below it)`.
 fn bundle_target(h: &Header) -> Result<(&str, &str)> {
     let to = h.to.as_deref().context("a bundle names where it goes (`to`)")?;
     let (hash, rest) = to.split_once('/').with_context(|| format!("a bundle goes below a root, not to {to}"))?;
@@ -1011,10 +783,6 @@ fn bundle_target(h: &Header) -> Result<(&str, &str)> {
     Ok((hash, rest))
 }
 
-/// A bundle header's `repo` and `refs` (both checked by
-/// `transfer::check_header`), as `(repo id, branch, its WIP commit)`:
-/// exactly one `refs/heads/<branch>`, besides it at most
-/// `refs/devsandbox/wip/<branch>` (the same branch's), nothing else.
 fn bundle_refs_of(h: &Header) -> Result<(&str, &str, Option<&str>)> {
     let id = h.repo.as_deref().context("a bundle names its repo (`repo`)")?;
     let refs = h.refs.as_ref().context("a bundle names its refs (`refs`)")?;
@@ -1029,7 +797,6 @@ fn bundle_refs_of(h: &Header) -> Result<(&str, &str, Option<&str>)> {
     Ok((id, branch, refs.get(&wip).map(String::as_str)))
 }
 
-/// The root tar at `tar` into `roots/<hash>/` (kept if there).
 fn unpack_root(tar: &Path, roots: &Path, hash: &str) -> Result<()> {
     let dest = roots.join(hash);
     if dest.is_dir() {
@@ -1040,10 +807,10 @@ fn unpack_root(tar: &Path, roots: &Path, hash: &str) -> Result<()> {
         bail!("the tar isn't root {hash}");
     }
     let temp = roots.join(format!(".{hash}.{}-{}.part", std::process::id(), next_seq()));
+    let unpacked_meanwhile = || dest.is_dir();
     let unpacked = tar::extract(&bytes, &temp).and_then(|()| match std::fs::rename(&temp, &dest) {
         Ok(()) => Ok(()),
-        // Another transfer of the same root got there first.
-        Err(_) if dest.is_dir() => Ok(()),
+        Err(_) if unpacked_meanwhile() => Ok(()),
         Err(e) => Err(anyhow!(e).context(format!("cannot move the root to {}", dest.display()))),
     });
     let _ = std::fs::remove_dir_all(&temp);
@@ -1065,6 +832,11 @@ mod tests {
     }
 
     #[test]
+    fn the_answer_wait_outlasts_one_git_step_and_the_waits_nest() {
+        assert!(ANSWER_WAIT > repo::WHOLE);
+    }
+
+    #[test]
     fn layout_keeps_each_folders_offset() {
         let l = layout(&p("/w/.devsandboxes"), &[p("/w/devsandboxes"), p("/w/stackblitz/bolt")]).unwrap();
         assert_eq!(l, Layout { root: p(".devsandboxes"), folders: vec![p("devsandboxes"), p("stackblitz/bolt")] });
@@ -1077,13 +849,13 @@ mod tests {
         assert!(err("/w/cfg", &["/w"]).contains("holds the config root"));
         assert!(err("/w/cfg", &["/w/a", "/w/a/b"]).contains("nest"));
         assert!(err("/", &[]).contains("too shallow"));
-        // A folder elsewhere entirely climbs to the top: the root keeps all its names.
-        assert_eq!(layout(&p("/w/cfg"), &[p("/x/y")]).unwrap(), Layout { root: p("w/cfg"), folders: vec![p("x/y")] });
+        assert_eq!(
+            layout(&p("/w/cfg"), &[p("/x/y")]).unwrap(),
+            Layout { root: p("w/cfg"), folders: vec![p("x/y")] },
+            "a folder elsewhere entirely climbs to the top: the root keeps all its names"
+        );
     }
 
-    /// `<dir>/cfg` (the config root, sandbox `web` with `folder = "../web"`,
-    /// plus what must not travel) and `<dir>/web`, a checkout with no
-    /// remote on `main` with a local `feature` ([`repo_with_branches`]).
     fn fixture(dir: &Path) -> PathBuf {
         repo_with_branches(dir, "web");
         let cfg = dir.join("cfg");
@@ -1123,12 +895,17 @@ mod tests {
                 "cfg/features/f/install.sh",
             ]
         );
-        // Stable: same content, same bytes, whatever the mtimes.
+        let members = tar::read(&tar).unwrap();
+        let script = members.iter().find(|m| m.path == "cfg/features/f/install.sh").unwrap();
+        assert!(matches!(script.kind, tar::Kind::File { exec: true, .. }), "the exec bit is kept");
+        let socket = std::os::unix::net::UnixListener::bind(cfg.join("sock")).unwrap();
+        assert_eq!(member_paths(&pack_root(&cfg, &p("cfg")).unwrap()), member_paths(&tar), "sockets and other kinds are left out");
+        drop(socket);
+        std::fs::remove_file(cfg.join("sock")).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(cfg.join("dockerfiles/web.Dockerfile"), "FROM x\n").unwrap();
-        assert_eq!(short_hash(&pack_root(&cfg, &p("cfg")).unwrap()), short_hash(&tar));
-        // The layout is in the bytes too.
-        assert_ne!(short_hash(&pack_root(&cfg, &p("w/cfg")).unwrap()), short_hash(&tar));
+        assert_eq!(short_hash(&pack_root(&cfg, &p("cfg")).unwrap()), short_hash(&tar), "same content, same bytes, whatever the mtimes");
+        assert_ne!(short_hash(&pack_root(&cfg, &p("w/cfg")).unwrap()), short_hash(&tar), "the layout is in the bytes too");
         std::fs::write(cfg.join("dockerfiles/web.Dockerfile"), "FROM y\n").unwrap();
         assert_ne!(short_hash(&pack_root(&cfg, &p("cfg")).unwrap()), short_hash(&tar));
         std::os::unix::fs::symlink("../web", cfg.join("out")).unwrap();
@@ -1137,7 +914,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `receivers(root)` taking one `send` over a socket pair.
     fn deliver(r: &Arc<Receivers>, header: &Header, body: &[u8]) -> Result<()> {
         transfer::send(r.accept().unwrap(), header, body)
     }
@@ -1147,7 +923,6 @@ mod tests {
         Header { kind: ROOT_TAR_KIND.into(), name: format!("root-{}.tar", short_hash(tar)), size, sha256, to: None, repo: None, refs: None }
     }
 
-    /// A `bundle` header for `body` into `to`, of repo `repo` with `refs`.
     fn bundle_header(body: &[u8], to: &str, repo: &str, refs: &[(&str, &str)]) -> Header {
         let (size, sha256) = transfer::digest(body).unwrap();
         Header {
@@ -1181,9 +956,8 @@ mod tests {
         assert_eq!(leftovers.len(), 2, "the tree and `.in`: {leftovers:?}");
         assert_eq!(std::fs::read_dir(fleet.join("roots/.in")).unwrap().count(), 0);
 
-        // A name that isn't its hash; a member escaping.
         let err = format!("{:#}", deliver(&r, &Header { name: "root-0000000000000000.tar".into(), ..h.clone() }, &tar).unwrap_err());
-        assert!(err.contains("a root tar is named"), "{err}");
+        assert!(err.contains("a root tar is named"), "a name that isn't its hash: {err}");
         let mut evil = tar::Writer::default();
         evil.dir("cfg").unwrap();
         let mut bytes = evil.finish();
@@ -1199,7 +973,7 @@ mod tests {
         bytes.extend_from_slice(&raw);
         bytes.extend_from_slice(&[0; 1024]);
         let err = format!("{:#}", deliver(&r, &tar_header(&bytes), &bytes).unwrap_err());
-        assert!(err.contains("unsafe path \"../escape\""), "{err}");
+        assert!(err.contains("unsafe path \"../escape\""), "a member escaping: {err}");
         assert!(!dir.join("fleet/roots/../escape").exists() && !fleet.join("escape").exists());
         assert!(!fleet.join("roots").join(short_hash(&bytes)).exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1214,7 +988,6 @@ mod tests {
         let h = bundle_header(b"x", "0123456789abcdef/web", "fedcba9876543210", &[("refs/heads/main", &oid)]);
         let err = format!("{:#}", deliver(&r, &h, b"x").unwrap_err());
         assert!(err.contains("root 0123456789abcdef isn't here"), "{err}");
-        // Its repo and refs: one branch, at most that branch's WIP ref.
         let err = format!("{:#}", deliver(&r, &Header { repo: None, ..h.clone() }, b"x").unwrap_err());
         assert!(err.contains("names its repo"), "{err}");
         let err = format!("{:#}", deliver(&r, &Header { refs: None, ..h.clone() }, b"x").unwrap_err());
@@ -1234,12 +1007,11 @@ mod tests {
         }
         let err = format!("{:#}", deliver(&r, &Header { to: Some("web".into()), ..h.clone() }, b"x").unwrap_err());
         assert!(err.contains("below a root"), "{err}");
-        // Through a symlink the root's tar made: refused.
         let tree = fleet.join("roots/0123456789abcdef");
         std::fs::create_dir_all(&tree).unwrap();
         std::os::unix::fs::symlink("/tmp", tree.join("web")).unwrap();
         let err = format!("{:#}", deliver(&r, &h, b"x").unwrap_err());
-        assert!(err.contains("isn't a directory"), "{err}");
+        assert!(err.contains("isn't a directory"), "through a symlink the root's tar made: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1262,9 +1034,8 @@ mod tests {
         git(&dir.join("web"), &["checkout", "-q", "--detach"]);
         assert!(why(web, None).contains("web has a detached HEAD (check out a branch first)"));
         assert!(why(web, Some("nope")).contains("detached HEAD"), "a missing branch falls back to the current one");
-        // A detached checkout's requested, existing branch moves as committed.
         let got = offer(&cfg, "web", Some("feature")).unwrap();
-        assert_eq!((got.repos[0].branch.as_str(), got.repos[0].wip), ("feature", false));
+        assert_eq!((got.repos[0].branch.as_str(), got.repos[0].wip), ("feature", false), "a detached checkout's requested, existing branch moves as committed");
         git(&dir.join("web"), &["checkout", "-q", "main"]);
         assert!(why("[sandbox.web]\nfolder = \"../web\"\nimage = \"i\"\nfolders = { \"/w/x\" = \"../${localEnv:X}\" }\n", None)
             .contains("uses a variable"));
@@ -1289,7 +1060,6 @@ mod tests {
             let s = config.resolve_sandbox("s").unwrap();
             ties(&cfg, &config, &s)
         };
-        // What travels (the root, the moved folders) and what isn't a bind.
         let web = dir.join("web").display().to_string();
         let lib = dir.join("lib").display().to_string();
         let clean = format!(
@@ -1298,24 +1068,21 @@ mod tests {
              \"source={lib},target=/l\", \"source=v-${{instance}},target=/v,type=volume\", \
              {{ type = \"tmpfs\", target = \"/t\" }}]"
         );
-        assert_eq!(ties_of_toml(&clean), Vec::<String>::new());
-        // A build inside the root isn't a tie; one whose context climbs out is.
+        assert_eq!(ties_of_toml(&clean), Vec::<String>::new(), "the root and the moved folders travel; a volume or tmpfs isn't a bind");
         std::fs::write(cfg.join("Dockerfile"), "FROM alpine\n").unwrap();
-        assert_eq!(ties_of_toml("build = { dockerfile = \"Dockerfile\" }"), Vec::<String>::new());
+        assert_eq!(ties_of_toml("build = { dockerfile = \"Dockerfile\" }"), Vec::<String>::new(), "a build inside the root isn't a tie");
         assert_eq!(
             ties_of_toml("build = { dockerfile = \"Dockerfile\", context = \"../elsewhere\" }"),
-            [format!("build context `{}` (outside the config root)", cfg.join("../elsewhere").display())]
+            [format!("build context `{}` (outside the config root)", cfg.join("../elsewhere").display())],
+            "a build whose context climbs out is"
         );
-        // The pin: a tie on its own, and first among others.
-        assert_eq!(ties_of_toml("placement = \"home\""), ["`placement = \"home\"`"]);
-        assert_eq!(ties_of_toml("privileged = true\nplacement = \"home\""), ["`placement = \"home\"`", "privileged"]);
+        assert_eq!(ties_of_toml("placement = \"home\""), ["`placement = \"home\"`"], "the pin is a tie on its own");
+        assert_eq!(ties_of_toml("privileged = true\nplacement = \"home\""), ["`placement = \"home\"`", "privileged"], "the pin is first among others");
         assert_eq!(ties_of_toml(""), Vec::<String>::new());
-        // An optional GPU runs without one anywhere; a required GPU is not a tie
-        // (placement filters for it).
-        assert_eq!(ties_of_toml("hostRequirements.gpu = \"optional\""), Vec::<String>::new());
+        assert_eq!(ties_of_toml("hostRequirements.gpu = \"optional\""), Vec::<String>::new(), "an optional GPU runs without one anywhere");
         assert_eq!(ties_of_toml("services = [\"opt\"]"), Vec::<String>::new());
-        assert_eq!(ties_of_toml("hostRequirements.gpu = true"), Vec::<String>::new());
-        assert_eq!(ties_of_toml("services = [\"gpu\"]"), Vec::<String>::new());
+        assert_eq!(ties_of_toml("hostRequirements.gpu = true"), Vec::<String>::new(), "a required GPU isn't a tie: placement filters for it");
+        assert_eq!(ties_of_toml("services = [\"gpu\"]"), Vec::<String>::new(), "a required GPU isn't a tie: placement filters for it");
         assert_eq!(
             ties_of_toml(
                 "caches = [\"cargo\"]\npersist-shell-history = true\nworktree-link = [\".env\"]\n\
@@ -1323,13 +1090,15 @@ mod tests {
             ),
             Vec::<String>::new()
         );
-        // Nor is one whose dir here is a symlink out of the root; a `..` out
-        // of `shared-volumes/` still counts.
         std::fs::create_dir_all(cfg.join("shared-volumes")).unwrap();
         std::fs::create_dir_all(dir.join("gh")).unwrap();
         std::os::unix::fs::symlink(dir.join("gh"), cfg.join("shared-volumes/gh")).unwrap();
-        assert_eq!(ties_of_toml("mounts = [\"source=${sharedVolumes}/gh,target=/g\"]"), Vec::<String>::new());
-        assert_eq!(ties_of_toml("mounts = [\"source=${sharedVolumes}/../../gh,target=/g\"]").len(), 1);
+        assert_eq!(
+            ties_of_toml("mounts = [\"source=${sharedVolumes}/gh,target=/g\"]"),
+            Vec::<String>::new(),
+            "a shared volume whose dir here is a symlink out of the root isn't a tie"
+        );
+        assert_eq!(ties_of_toml("mounts = [\"source=${sharedVolumes}/../../gh,target=/g\"]").len(), 1, "a `..` out of `shared-volumes/` still counts");
         let out = dir.join("elsewhere").display().to_string();
         for (extra, want) in [
             (format!("mounts = [\"source={out},target=/o\"]"), format!("bind mount of `{out}` (outside the config root)")),
@@ -1344,7 +1113,6 @@ mod tests {
         ] {
             assert_eq!(ties_of_toml(&extra), [want], "{extra}");
         }
-        // All of them, a `${localEnv:…}` mount counted once, as its variable.
         let all = ties_of_toml(&format!(
             "privileged = true\nmounts = [\"source=${{localEnv:HOME}}/.gh,target=/g\", \"source={out},target=/o\"]"
         ));
@@ -1354,17 +1122,18 @@ mod tests {
                 "privileged".to_string(),
                 "`${localEnv:HOME}` (this host's env)".into(),
                 format!("bind mount of `{out}` (outside the config root)"),
-            ]
+            ],
+            "a `${{localEnv:…}}` mount is counted once, as its variable"
         );
-        // A source repeated apart from its first use is listed once; an
-        // instance-named path reads as the variable, not a literal `instance`.
         assert_eq!(
             ties_of_toml(&format!("mounts = [\"source={out},target=/a\", \"source=/var/run/docker.sock,target=/s\", \"source={out},target=/b\"]")),
-            [format!("bind mount of `{out}` (outside the config root)"), "runtime socket mount `/var/run/docker.sock`".into()]
+            [format!("bind mount of `{out}` (outside the config root)"), "runtime socket mount `/var/run/docker.sock`".into()],
+            "a source repeated apart from its first use is listed once"
         );
         assert_eq!(
             ties_of_toml(&format!("mounts = [\"source={out}/${{instance}},target=/i\"]")),
-            [format!("bind mount of `{out}/<instance>` (outside the config root)")]
+            [format!("bind mount of `{out}/<instance>` (outside the config root)")],
+            "an instance-named path reads as the variable, not a literal `instance`"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1384,11 +1153,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The machine's end of one `API` stream, as the daemon answers a peer
-    /// whose fleet root is `fleet`: a hello, then `code.haves`
-    /// ([`haves_call`]) and `instances.fetch` ([`fetch::fetch_call`], over
-    /// the `state.toml` next to `fleet`'s parent); anything else unknown.
-    /// Reads bounded.
     fn serve_api(stream: UnixStream, fleet: &Path) {
         use std::io::{BufRead, BufReader, Write};
 
@@ -1428,14 +1192,10 @@ mod tests {
         Arc::new(|_| false)
     }
 
-    /// [`link_with`], no checkout in use.
     fn link(dir: &Path, fleet: &Path) -> PathBuf {
         link_with(dir, fleet, free())
     }
 
-    /// A link's two ends in-process (this host the opener, the machine the
-    /// answerer), the machine's receivers [`receivers`] into `fleet` (with
-    /// `in_use`) and its `API` [`serve_api`]; this host's link socket.
     fn link_with(dir: &Path, fleet: &Path, in_use: InUse) -> PathBuf {
         use crate::devsbd::proto::channel;
         use crate::serve::fleet::link::{Endpoint, Serves, answerer_with, opener_with};
@@ -1468,9 +1228,6 @@ mod tests {
         socket
     }
 
-    /// What sending must leave alone in a source checkout: its index file
-    /// (hashed), status, what `HEAD` names, the branch tips, the stash and
-    /// devsandbox's refs.
     fn source_state(repo: &Path) -> Vec<String> {
         vec![
             std::fs::read(repo.join(".git/index")).map(|b| short_hash(&b)).unwrap_or_default(),
@@ -1482,7 +1239,6 @@ mod tests {
         ]
     }
 
-    /// No transient ref and no temp file of a send left in `repo`.
     fn assert_no_leftovers(repo: &Path) {
         assert!(!git(repo, &["for-each-ref", "--format=%(refname)", "refs/devsandbox"]).contains("/wip/send-"));
         let temps: Vec<_> = std::fs::read_dir(repo.join(".git"))
@@ -1502,7 +1258,6 @@ mod tests {
             "[sandbox.web]\nfolder = \"../web\"\nimage = \"img\"\nfolders = { \"/workspaces/lib\" = \"../lib\", \"/workspaces/cfg\" = \".\" }\n",
         )
         .unwrap();
-        // `../lib`: a second repo, on `feature`; `../web` has uncommitted work on `main`.
         let (web, lib) = (dir.join("web"), repo_with_branches(&dir, "lib"));
         git(&lib, &["checkout", "-q", "feature"]);
         std::fs::write(web.join("README"), "dirty\n").unwrap();
@@ -1510,15 +1265,17 @@ mod tests {
         let fleet = dir.join("worker/fleet/control_plane");
         let t = LinkTransfer::for_worker(link(&dir, &fleet).parent().unwrap(), "w");
 
-        // `feature` isn't checked out in `web`: it moves as committed, no WIP.
         let got = prepare(&t, &fleet, &cfg, "web", Some("feature")).unwrap();
         let tree = got.remote_root.parent().unwrap().to_path_buf();
         assert_eq!(got.remote_root, tree.join("cfg"));
         assert_eq!(tree.parent().unwrap(), fleet.join("roots"));
-        assert_eq!(got.folders, [(web.clone(), tree.join("web"), "feature".to_string()), (lib.clone(), tree.join("lib"), "feature".to_string())]);
-        // `folder = "../web"` resolves from the moved root to the moved checkout.
+        assert_eq!(
+            got.folders,
+            [(web.clone(), tree.join("web"), "feature".to_string()), (lib.clone(), tree.join("lib"), "feature".to_string())],
+            "`feature` isn't checked out in `web`: it moves as committed, no WIP"
+        );
         let moved = got.remote_root.join("../web").canonicalize().unwrap();
-        assert_eq!(moved, tree.join("web").canonicalize().unwrap());
+        assert_eq!(moved, tree.join("web").canonicalize().unwrap(), "`folder = \"../web\"` resolves from the moved root to the moved checkout");
         assert_eq!(std::fs::read_to_string(moved.join("F")).unwrap(), "feature\n");
         assert_eq!(std::fs::read_to_string(moved.join("README")).unwrap(), "main\n");
         assert_eq!(git(&moved, &["symbolic-ref", "--short", "HEAD"]), "feature");
@@ -1527,18 +1284,14 @@ mod tests {
         assert!(got.remote_root.join("dockerfiles/web.Dockerfile").exists());
         assert!(!got.remote_root.join(".worktrees").exists() && !got.remote_root.join(".git").exists());
 
-        // No `--branch`: the checkout's own (`main`); same root, kept; the
-        // existing checkout, which no instance mounts, is recut onto `main`
-        // with its WIP.
         let again = prepare(&t, &fleet, &cfg, "web", None).unwrap();
-        assert_eq!(again.remote_root, got.remote_root);
-        assert_eq!(again.folders[0].2, "main");
+        assert_eq!(again.remote_root, got.remote_root, "same root, kept");
+        assert_eq!(again.folders[0].2, "main", "no `--branch`: the checkout's own");
         assert_eq!(git(&moved, &["rev-parse", "main"]), git(&web, &["rev-parse", "main"]));
         assert_eq!(git(&moved, &["symbolic-ref", "--short", "HEAD"]), "main");
-        assert_eq!(std::fs::read_to_string(moved.join("README")).unwrap(), "dirty\n");
-        // A requested branch the checkout lacks: its own, which a new branch starts at.
+        assert_eq!(std::fs::read_to_string(moved.join("README")).unwrap(), "dirty\n", "the existing checkout no instance mounts is recut onto `main` with its WIP");
         let new = prepare(&t, &fleet, &cfg, "web", Some("new-one")).unwrap();
-        assert_eq!(new.folders[0].2, "main");
+        assert_eq!(new.folders[0].2, "main", "a requested branch the checkout lacks falls back to its own, which a new branch starts at");
         let ask = crate::serve::fleet::placed::Ask { branch: Some("new-one"), base: None };
         assert_eq!(crate::serve::fleet::placed::start_point(&ask, &new).as_deref(), Some("main"));
         assert_eq!((source_state(&web), source_state(&lib)), before, "the sources are untouched");
@@ -1552,14 +1305,12 @@ mod tests {
         let dir = scratch("prepare-wip");
         let cfg = fixture(&dir);
         let web = dir.join("web");
-        // A local-only branch with a commit no remote has (there is none).
         git(&web, &["checkout", "-q", "-b", "local-only"]);
         for (f, body) in [("keep", "k\n"), ("edit", "e\n"), ("gone", "g\n"), ("staged", "s\n"), (".gitignore", "*.log\n")] {
             std::fs::write(web.join(f), body).unwrap();
         }
         git(&web, &["add", "-A"]);
         git(&web, &["commit", "-q", "-m", "local"]);
-        // A stash, then work: modified, deleted, staged, untracked, ignored.
         std::fs::write(web.join("keep"), "stashed\n").unwrap();
         git(&web, &["stash", "-q"]);
         std::fs::write(web.join("edit"), "e2\n").unwrap();
@@ -1619,8 +1370,41 @@ mod tests {
     }
 
     #[test]
+    fn a_root_with_a_non_utf8_name_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = scratch("pack-non-utf8");
+        let cfg = fixture(&dir);
+        if std::fs::write(cfg.join(std::ffi::OsStr::from_bytes(b"bad-\xff")), "x").is_err() {
+            return;
+        }
+        let err = format!("{:#}", pack_root(&cfg, &p("cfg")).unwrap_err());
+        assert!(err.contains("non-UTF-8 name"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_snapshots_transient_ref_is_gone_before_anything_is_sent() {
+        struct RefsAtSend(PathBuf);
+        impl Transfer for RefsAtSend {
+            fn send(&self, header: &Header, body: &mut dyn Read) -> Result<()> {
+                std::io::copy(body, &mut std::io::sink())?;
+                if header.kind == BUNDLE_KIND {
+                    let refs = git(&self.0, &["for-each-ref", "--format=%(refname)", "refs/devsandbox"]);
+                    assert!(!refs.contains("/wip/send-"), "{refs}");
+                }
+                Ok(())
+            }
+        }
+        let dir = scratch("ref-before-send");
+        let cfg = fixture(&dir);
+        let web = dir.join("web");
+        std::fs::write(web.join("README"), "dirty\n").unwrap();
+        prepare(&RefsAtSend(web), &dir.join("fleet"), &cfg, "web", None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_refused_transfer_fails_prepare() {
-        /// Refuses every send of a kind in its list.
         struct Refuse(&'static [&'static str], Mutex<Vec<String>>);
         impl Transfer for Refuse {
             fn send(&self, header: &Header, body: &mut dyn Read) -> Result<()> {
@@ -1643,7 +1427,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(*t.1.lock().unwrap(), ["root-tar"]);
-        // The bundle refused: the snapshot's ref and the bundle are gone all the same.
         let t = Refuse(&[BUNDLE_KIND], Mutex::default());
         match prepare(&t, &dir.join("fleet"), &cfg, "web", None) {
             Err(Unprepared::Failed(e)) => {
@@ -1652,12 +1435,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(*t.1.lock().unwrap(), ["root-tar", "bundle"]);
-        assert_eq!(source_state(&web), before);
+        assert_eq!(source_state(&web), before, "the bundle refused: the snapshot's ref and the bundle are gone all the same");
         assert_no_leftovers(&web);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A [`Transfer`] recording each send's kind and size, passing it on.
     struct Recorded<'a> {
         inner: &'a dyn Transfer,
         sent: Mutex<Vec<(String, u64)>>,
@@ -1684,7 +1466,6 @@ mod tests {
         let dir = scratch("repeat");
         let cfg = fixture(&dir);
         let web = dir.join("web");
-        // Some bulk, so a delta is visibly smaller than the first send.
         let bulk: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
         std::fs::write(web.join("bulk"), bulk).unwrap();
         git(&web, &["add", "bulk"]);
@@ -1705,15 +1486,11 @@ mod tests {
         let main = git(&web, &["rev-parse", "main"]);
         assert_eq!(git(&cache, &["rev-parse", "refs/heads/main"]), main);
         assert_eq!(git(&cache, &["rev-parse", &format!("{}^", repo::wip_ref("main"))]), main, "the snapshot sits on main");
-        // The worker answers its root and the cache's tips, over the link.
         let haves = link.haves(std::slice::from_ref(&id)).unwrap();
         let hash = got.remote_root.parent().unwrap().file_name().unwrap().to_str().unwrap().to_string();
-        assert_eq!(haves.roots, [hash].into());
+        assert_eq!(haves.roots, [hash].into(), "the worker answers its root and the cache's tips, over the link");
         assert!(haves.tips[&id].contains(&main), "{haves:?}");
 
-        // A new commit, then new uncommitted work: only the bundle goes,
-        // only the delta; the existing checkout, which no instance mounts,
-        // is recut to it, the new snapshot applied.
         std::fs::write(web.join("README"), "two\n").unwrap();
         git(&web, &["commit", "-q", "-am", "two"]);
         std::fs::write(web.join("later"), "wip\n").unwrap();
@@ -1726,11 +1503,10 @@ mod tests {
         let wip = git(&cache, &["rev-parse", &repo::wip_ref("main")]);
         assert_eq!(git(&cache, &["show", &format!("{wip}:later")]), "wip");
 
-        // A committed branch the worker has: an empty bundle, still answered `ok`.
         prepare(&t, &fleet, &cfg, "web", Some("feature")).unwrap();
         t.take();
         prepare(&t, &fleet, &cfg, "web", Some("feature")).unwrap();
-        assert_eq!(t.take(), [("bundle".to_string(), 0)]);
+        assert_eq!(t.take(), [("bundle".to_string(), 0)], "a committed branch the worker has: an empty bundle, still answered `ok`");
         assert_eq!(git(&checkout, &["rev-parse", "feature"]), git(&web, &["rev-parse", "feature"]));
         assert_eq!(std::fs::read_dir(fleet.join("roots/.in")).unwrap().count(), 0, "no body left behind");
         assert_no_leftovers(&web);
@@ -1761,10 +1537,9 @@ mod tests {
         assert_eq!(mirror(&got.sent, &t), none);
         let first = t.take();
         assert!(matches!(first.as_slice(), [(k, n)] if k == "bundle" && *n > 0), "{first:?}");
-        // The same refs at the same commits as the worker's cache, nothing else.
         let (control_plane_cache, worker_cache) = (cache_path(&control_plane, &sent.id), cache_path(&worker, &sent.id));
         let refs = |c: &Path| git(c, &["for-each-ref", "--format=%(refname) %(objectname)"]);
-        assert_eq!(refs(&control_plane_cache), refs(&worker_cache));
+        assert_eq!(refs(&control_plane_cache), refs(&worker_cache), "the same refs at the same commits as the worker's cache, nothing else");
         assert_eq!(git(&control_plane_cache, &["rev-parse", "refs/heads/main"]), git(&web, &["rev-parse", "main"]));
         let wip = git(&control_plane_cache, &["rev-parse", &repo::wip_ref("main")]);
         assert_eq!(git(&control_plane_cache, &["show", &format!("{wip}:README")]), "dirty");
@@ -1778,7 +1553,6 @@ mod tests {
         assert_eq!(t.take(), [("bundle".to_string(), 0)]);
         assert_eq!(source_state(&web), before, "the source is untouched");
         assert_no_leftovers(&web);
-        // A new commit: only the delta.
         std::fs::write(web.join("two"), "two\n").unwrap();
         git(&web, &["add", "two"]);
         git(&web, &["commit", "-q", "-m", "two"]);
@@ -1789,14 +1563,12 @@ mod tests {
         assert_eq!(refs(&control_plane_cache), refs(&worker_cache));
         assert_no_leftovers(&web);
 
-        // A commit the checkout doesn't have: that repo's failure, no ref left.
         let gone = Sent { refs: [("refs/heads/main".to_string(), "1".repeat(40))].into(), ..sent.clone() };
         let failed = mirror(std::slice::from_ref(&gone), &t);
-        assert!(matches!(failed.as_slice(), [(h, why)] if *h == web && why.contains("cannot point a ref at")), "{failed:?}");
+        assert!(matches!(failed.as_slice(), [(h, why)] if *h == web && why.contains("cannot point a ref at")), "a commit the checkout doesn't have is that repo's failure: {failed:?}");
         assert_no_leftovers(&web);
-        // A control plane that can't be asked: every repo's failure.
-        struct NoHaves;
-        impl Transfer for NoHaves {
+        struct ControlPlaneThatCantBeAsked;
+        impl Transfer for ControlPlaneThatCantBeAsked {
             fn haves(&self, _: &[String]) -> Result<Haves> {
                 bail!("unreachable")
             }
@@ -1804,7 +1576,7 @@ mod tests {
                 unreachable!()
             }
         }
-        assert_eq!(mirror(&got.sent, &NoHaves), [(web.clone(), "cannot ask the control plane what it has: unreachable".to_string())]);
+        assert_eq!(mirror(&got.sent, &ControlPlaneThatCantBeAsked), [(web.clone(), "cannot ask the control plane what it has: unreachable".to_string())]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1819,7 +1591,6 @@ mod tests {
         let got = prepare(&t, &fleet, &cfg, "web", None).unwrap();
         let moved = crate::serve::fleet::placed::MovedFolder::of(&got).unwrap();
         assert_eq!((moved.local.as_path(), moved.branch.as_str()), (web.as_path(), "main"));
-        // On the worker: an instance on that checkout commits, then leaves work uncommitted.
         let there = moved.remote.clone();
         let instance = format!(
             "[instance.web-2]\nsandbox = \"web\"\ninstance_id = \"web-2\"\ncontainer = \"c\"\nworkspace = \"/w\"\ncreated_unix = 0\nfolder = {:?}\n",
@@ -1880,7 +1651,6 @@ mod tests {
         let fleet = dir.join("fleet");
         std::fs::create_dir_all(fleet.join("roots/0123456789abcdef")).unwrap();
         let r = Arc::new(receivers(&fleet, Receivers::new(|_| {}), Arc::new(|_| true)));
-        // The sender's checkout: a commit, then uncommitted work.
         let src = dir.join("src");
         std::fs::create_dir_all(&src).unwrap();
         git(&src, &["init", "-q", "-b", "main"]);
@@ -1913,38 +1683,28 @@ mod tests {
         let cache = cache_path(&fleet, &id);
         assert_eq!(git(&cache, &["rev-parse", &wip_ref]), first.wip);
 
-        // Again, more work: the cache gets the new snapshot, the existing
-        // checkout (in use, dirty) is left alone, and the transfer is ok.
         std::fs::write(src.join("f"), "changed again\n").unwrap();
         let tips = repo::tips(Repo::Bare(&cache)).unwrap();
         let second = send("2.bundle", &tips);
-        assert_ne!(second.wip, first.wip);
+        assert_ne!(second.wip, first.wip, "the cache gets the new snapshot");
         assert_eq!(git(&cache, &["rev-parse", &wip_ref]), second.wip);
-        assert_eq!(std::fs::read_to_string(at.join("f")).unwrap(), "changed\n");
+        assert_eq!(std::fs::read_to_string(at.join("f")).unwrap(), "changed\n", "in use and dirty: the existing checkout is left alone, and the transfer is ok");
 
-        // A ref naming a commit neither the body nor the cache has.
         let missing = "1".repeat(40);
         let h = bundle_header(b"", "0123456789abcdef/a", &id, &[("refs/heads/main", &missing)]);
         let err = format!("{:#}", deliver(&r, &h, b"").unwrap_err());
-        assert!(err.contains("is neither in the bundle nor already here"), "{err}");
+        assert!(err.contains("is neither in the bundle nor already here"), "a ref naming a commit neither the body nor the cache has: {err}");
         assert_eq!(git(&cache, &["rev-parse", "refs/heads/main"]), second.base, "no ref moved");
-        // The cache is never reached through a symlink.
         let other = dir.join("elsewhere");
         std::fs::create_dir_all(&other).unwrap();
         std::os::unix::fs::symlink(&other, cache_path(&fleet, "fedcba9876543210")).unwrap();
         let h = bundle_header(b"", "0123456789abcdef/b", "fedcba9876543210", &[("refs/heads/main", &second.base)]);
         let err = format!("{:#}", deliver(&r, &h, b"").unwrap_err());
-        assert!(err.contains("isn't a directory"), "{err}");
+        assert!(err.contains("isn't a directory"), "the cache is never reached through a symlink: {err}");
         assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `fixture`'s `web` with `.gitignore` (`*.log`) committed on `main`, a
-    /// placement of it (WIP-1: `README` changed, `U` untracked), then a
-    /// commit of `README` and WIP-2 (`README` changed again, no `U`) at the
-    /// source, and `x.log` made in the worker's checkout; `in_use` the
-    /// receivers'. The checkout, its first `HEAD`, the second placement's
-    /// result, the repo cache and `web`.
     fn place_twice(tag: &str, in_use: bool) -> (PathBuf, PathBuf, String, Result<Prepared, Unprepared>, PathBuf, PathBuf) {
         let dir = scratch(tag);
         let cfg = fixture(&dir);
@@ -1986,15 +1746,16 @@ mod tests {
     #[test]
     fn a_checkout_an_instance_mounts_keeps_its_tree_unless_it_can_fast_forward() {
         let (dir, checkout, first, again, cache, web) = place_twice("in-use", true);
-        // README changed both in the WIP there and in the new commit: the
-        // fast-forward would clash, so the branch stays; still ok.
         again.unwrap();
-        assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), first);
+        assert_eq!(
+            git(&checkout, &["rev-parse", "HEAD"]),
+            first,
+            "README changed both in the WIP there and in the new commit: the fast-forward would clash, so the branch stays"
+        );
         assert_eq!(std::fs::read_to_string(checkout.join("README")).unwrap(), "wip 1\n");
         assert!(checkout.join("U").exists());
         assert_eq!(git(&cache, &["rev-parse", "refs/heads/main"]), git(&web, &["rev-parse", "main"]), "the new tip is in the cache");
 
-        // Clean there, a descendant sent: fast-forwarded.
         git(&checkout, &["checkout", "-q", "--", "README"]);
         std::fs::remove_file(checkout.join("U")).unwrap();
         std::fs::write(web.join("README"), "three\n").unwrap();
@@ -2003,7 +1764,7 @@ mod tests {
         let fleet = dir.join("worker/fleet/control_plane");
         let t = LinkTransfer::for_worker(&dir.join("cp"), "w");
         prepare(&t, &fleet, &cfg, "web", None).unwrap();
-        assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), git(&web, &["rev-parse", "main"]));
+        assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), git(&web, &["rev-parse", "main"]), "clean there, a descendant sent: fast-forwarded");
         assert_eq!(std::fs::read_to_string(checkout.join("README")).unwrap(), "three\n");
         assert_eq!(git(&checkout, &["status", "--porcelain=v1", "-uall"]), "", "no WIP applied");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2021,17 +1782,28 @@ mod tests {
         let q = |p: &Path| p.display().to_string();
         assert!(!mounted(&crate::state::State::default(), &at));
         assert!(mounted(&state(&format!("folder = \"{}\"\n", q(&at))), &at));
-        // Through a symlink: compared canonicalized.
         std::os::unix::fs::symlink(&at, dir.join("link")).unwrap();
-        assert!(mounted(&state(&format!("folder = \"{}\"\n", q(&dir.join("link")))), &at));
+        assert!(mounted(&state(&format!("folder = \"{}\"\n", q(&dir.join("link")))), &at), "through a symlink: compared canonicalized");
         assert!(!mounted(&state(&format!("folder = \"{}\"\n", q(&other))), &at));
-        // A worktree instance based on it runs elsewhere.
         let wt = format!("folder = \"{}\"\nbase_folder = \"{}\"\nworktree = \"{0}\"\n", q(&dir.join("wt")), q(&at));
-        assert!(!mounted(&state(&wt), &at));
-        // A `folders` entry: direct counts, a worktree of it doesn't.
+        assert!(!mounted(&state(&wt), &at), "a worktree instance based on it runs elsewhere");
         let entry = |worktree: &str| format!("folder = \"{}\"\n[[instance.a.folders]]\ntarget = \"/w/web\"\nbase = \"{}\"\n{worktree}", q(&other), q(&at));
-        assert!(mounted(&state(&entry("")), &at));
-        assert!(!mounted(&state(&entry(&format!("worktree = \"{}\"\n", q(&dir.join("wt2"))))), &at));
+        assert!(mounted(&state(&entry("")), &at), "a `folders` entry mounted directly counts");
+        assert!(!mounted(&state(&entry(&format!("worktree = \"{}\"\n", q(&dir.join("wt2"))))), &at), "a worktree of a `folders` entry doesn't");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roots_past_the_cap_are_left_out_of_the_haves() {
+        let dir = scratch("haves-roots-cap");
+        let fleet = dir.join("fleet");
+        for i in 0..=ROOTS_CAP {
+            std::fs::create_dir_all(fleet.join("roots").join(format!("{i:016x}"))).unwrap();
+        }
+        let got = haves_of(&fleet, &[]).unwrap();
+        assert_eq!(got.roots.len(), ROOTS_CAP);
+        assert!(got.roots.contains(&format!("{:016x}", 0)));
+        assert!(!got.roots.contains(&format!("{ROOTS_CAP:016x}")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

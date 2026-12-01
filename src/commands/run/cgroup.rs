@@ -3,31 +3,22 @@
 //! `devsbd cgroup check` finds it. Run after create, on every `start` and by
 //! `inspect`, never recorded: runc runs afresh for each exec, so a host
 //! runtime upgrade fixes existing containers at once. Only a process outside
-//! is reported, with what to do about it.
+//! is reported, with what to do about it. The check execs as the container's
+//! own user: any exec is placed the same way.
 
 use std::process::{Command, Stdio};
 
 use crate::runtime::backend;
 
-/// The exec of `devsbd cgroup check` in `container`, as its own user (any
-/// exec is placed the same way).
 fn check_argv(container: &str) -> Vec<String> {
     ["exec", container, crate::devsbd::BIN, "cgroup", "check"].map(String::from).to_vec()
 }
 
-/// The cgroup path an exec'd process got, when it lies outside the
-/// container's cgroup. `None` when inside or unknown (the exec failed, a
-/// helper too old for the check).
 pub(crate) fn outside(container: &str) -> Option<String> {
     let out = Command::new(backend().bin()).args(check_argv(container)).stdin(Stdio::null()).output().ok()?;
     verdict(out.status.code(), &String::from_utf8_lossy(&out.stderr))
 }
 
-/// `devsbd cgroup check`'s outcome (contract in
-/// docs/architecture/helper/in-container.md): exit 1 with its
-/// `devsbd: cgroup: outside: <path>` line is outside; anything else is
-/// inside or unknown. The line is required, not just the code: the
-/// runtime's own exec failures exit 1 too.
 fn verdict(code: Option<i32>, stderr: &str) -> Option<String> {
     if code != Some(1) {
         return None;
@@ -35,8 +26,6 @@ fn verdict(code: Option<i32>, stderr: &str) -> Option<String> {
     stderr.lines().find_map(|l| l.trim().strip_prefix("devsbd: cgroup: outside: ")).map(String::from)
 }
 
-/// What `run`, `start` and `inspect` say when `container`'s execs land
-/// outside its cgroup (at `path`).
 pub(crate) fn warning(container: &str, path: &str) -> String {
     format!(
         "warning: processes exec'd into `{container}` run outside its cgroup ({path}), so a container \

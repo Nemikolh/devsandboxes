@@ -1,4 +1,8 @@
 ---
+// The mobile nav drawer, a modal `<dialog>`: `showModal()` makes the page
+// behind inert and handles Esc; focus goes back to the opener on close. A
+// click on the backdrop, following any link (an in-page one included) or
+// resizing up to the desktop layout, which hides the menu button, closes it.
 import { ArrowUpRight, X } from '@lucide/astro';
 import { activeHeaderHref, headerNav, REPO_URL } from '../lib/nav';
 import Sidebar from './Sidebar.astro';
@@ -28,8 +32,6 @@ const primary = headerNav.filter((l) => !l.external);
 </dialog>
 
 <script>
-  // `showModal()` makes the page behind inert (focus stays in the drawer) and
-  // handles Esc; focus is restored to the opener explicitly on close.
   const drawer = document.getElementById('mobile-drawer') as HTMLDialogElement | null;
   const openers = document.querySelectorAll<HTMLButtonElement>('[data-drawer-open]');
   let opener: HTMLElement | null = null;
@@ -49,7 +51,6 @@ const primary = headerNav.filter((l) => !l.external);
 
     drawer.querySelector('[data-drawer-close]')?.addEventListener('click', () => drawer.close());
 
-    // A click on the ::backdrop lands on the <dialog> itself, outside its box.
     drawer.addEventListener('click', (event) => {
       if (event.target !== drawer) return;
       const r = drawer.getBoundingClientRect();
@@ -57,7 +58,6 @@ const primary = headerNav.filter((l) => !l.external);
       if (!inside) drawer.close();
     });
 
-    // Following an in-page link (or the current page) must not leave the drawer over it.
     drawer.addEventListener('click', (event) => {
       if ((event.target as Element).closest('a[href]')) drawer.close();
     });
@@ -68,7 +68,6 @@ const primary = headerNav.filter((l) => !l.external);
       opener?.focus();
     });
 
-    // Resizing up to the desktop layout hides the menu button; don't strand the drawer.
     window.matchMedia('(min-width: 981px)').addEventListener('change', (e) => {
       if (e.matches && drawer.open) drawer.close();
     });

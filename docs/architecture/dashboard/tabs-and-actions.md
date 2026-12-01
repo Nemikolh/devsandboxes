@@ -118,7 +118,9 @@ counting the rows (a machine's included) with an un-acked identity note.
 daemon (`instances.procs`) for the expanded running instances plus the
 selected one (for the Detail agent count), on expand, after a change, and
 every 5 s (`PROC_TICK`), one request at a time and only on the Instances
-tab. `proc_state` turns each answer into a `ps --forest`-style
+tab (nothing else shows processes, and each target costs three `docker
+exec`s). Signals are offered only on a container-namespace listing: a
+`top` fallback's host pids are out of `exec kill`'s reach. `proc_state` turns each answer into a `ps --forest`-style
 `ProcState::Rows` (then up to 5 tracked `devsbd run` rows, `run` in the
 pid column, then a row per running helper session, `session` in the pid
 column and `<id> attached|detached <argv>`: `session_rows`; ended and
@@ -161,8 +163,17 @@ fills the modal if it is still the one open:
   is in flight, it's re-read `BUILD_LOG_REREAD` (100 ms) after each
   answer (`App::tick_build_log`, the event loop's clock, which then wakes
   every 30 ms: `App::following_build_log`) and on each
-  snapshot, plus once after it ends (one read outstanding); only the open
-  log is read. It follows the bottom unless scrolled away.
+  snapshot, plus once after it ends; only the open log is read. One read
+  is outstanding at a time, the interval counted from its answer, so
+  2 s snapshots can't pile reads up and a slow daemon or link isn't
+  asked back to back; 100 ms reads as live where snapshots alone come
+  2 s or more apart. It shows the last `BUILD_LOG_LINES` (the end is
+  what matters; `logs --build` has the rest) and follows the bottom
+  unless scrolled away. Scrolled up, a re-read keeps the same lines shown
+  as the cut window slides (`slid_by`: a replayed pty log isn't
+  append-only, its last screenful may be redrawn between reads, so the
+  longest shared prefix counts too). A removed instance's log (a
+  cancelled `run` takes its record along) stays up as last read.
 - `Confirm`: rm's branch question, "cancel the build?", and the identity
   modals (`Confirmed::Identity`/`IdentityOffer`, a listing under the
   question: [Identity modals](#identity-modals)), and `P`'s profile
@@ -181,6 +192,17 @@ fills the modal if it is still the one open:
 `pending_open`, `pending_identity`, `pending_decide`), and the
 event loop takes each once per pass and hands it to a thread.
 
+`App::dispatch_key` gives a key to the first of these that takes it:
+`esc` over a selection (not into a focused shell, which owns `esc`), the
+copy key over a selection, plain ctrl-c over a dashboard selection (a
+legacy terminal sends ctrl+shift+c as it; a focused shell keeps its
+SIGINT), the prompt, a stray chord (dropped), the modal, a focused
+terminal, a focused Inbox thread zone, then the dashboard bindings. After
+every key `App::on_key` opens a waiting permission request, clears the
+selection when a modal opened or closed or the terminal tab changed (it
+would read another screen's rows), and brings the Inbox pane in line with
+the cursor.
+
 A letter or symbol key fires bare or with shift only: `App::stray_chord`
 drops it with ctrl, alt or super ahead of the modals, the Inbox thread
 and form zones and the tables, so ctrl-d (a shell habit, or the EOF a
@@ -190,7 +212,8 @@ edit and a focused terminal take modified keys as their own.
 
 - `s`: stop a running instance, start an exited one; an exited drifted
   one, a missing container or a failed phase gets a `rebuild` instead
-  (worktree kept). `stopping`/`starting` sets drop repeat presses until
+  (worktree kept: `run` refuses the taken name and `rm` would destroy
+  the worktree). `stopping`/`starting` sets drop repeat presses until
   the answer.
 - `d`: `rm` right away (non-forced, so rm's own refusals and branch
   question still apply); on an in-flight row it asks to cancel the build
@@ -270,7 +293,8 @@ machine (`machine`, `config.*` being forwarded quick calls).
   dashboard) and on `U` (Instances and Services tabs), an
   `IdentityReq::Offer` reads every un-acked finding, an unused template's
   included (`Scope::All`), of the dashboard's root plus each machine root
-  whose rows carry un-acked notes (`offer_routes`). The answer
+  whose rows carry un-acked notes (`offer_routes`; a machine's unused
+  templates are left to its own dashboard). The answer
   (`DaemonUpdate::IdentityOffer`, `App::identity_offer`) opens a modal
   listing them per file, `[u] update / [c] continue as is / [l] later`;
   `u`/`c` send `IdentityOn::Groups`, whose file hashes guard the write

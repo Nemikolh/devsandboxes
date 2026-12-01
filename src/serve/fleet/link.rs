@@ -17,18 +17,25 @@
 //!   socket, writes the sentinel, exchanges `Hello`s; it opens low-bit ids
 //!   (`next_stream_id`, `Mux::attach`: flowing when `channel::flows` says
 //!   so, legacy otherwise) and answers the peer's high-bit ones
-//!   (`Mux::on_host_open`).
+//!   (`Mux::on_host_open`). Its reader runs on a thread of its own, so a
+//!   dead keepalive (or a failed listener) ends it without waiting for a
+//!   read that may never return.
 //! - [`answerer_with`], the end that dials: skips to the sentinel, binds its
 //!   socket, exchanges `Hello`s; it opens high-bit ids (`Mux::open_host`:
 //!   flowing channels only, every link channel flows; a socket's connection
-//!   spliced to the stream) and answers the peer's low-bit ones.
+//!   spliced to the stream) and answers the peer's low-bit ones. Its
+//!   `on_dead` must end the reader (kill the ssh) so it returns.
 //!
-//! Each end's `Hello` advertises the caps of the channels its table serves
-//! ([`cap_of`]); an `Open` on a channel missing from it is refused with
-//! `Close`, and the link stays up. The opener requires the peer to serve
-//! the spec's channel. Handlers run on the mux's read thread, so they
-//! return fast: a local connect, or a socket pair whose other end a thread
-//! takes (`transfer::Receivers::accept`).
+//! Each end binds its socket before its `Hello`, so once an end has
+//! answered, the peer's socket is there. Each end's `Hello` advertises the
+//! caps of the channels its table serves ([`cap_of`]); an `Open` on a
+//! channel missing from it is refused with `Close`, and the link stays up.
+//! The opener requires the peer to serve the spec's channel. Handlers run on
+//! the mux's read thread, so they return fast: a local connect, or a socket
+//! pair whose other end a thread takes (`transfer::Receivers::accept`). An
+//! accepted connection is read for its channel on a thread of its own, so a
+//! client slow to name it holds up only itself. A failed write (an `Open`
+//! too) is reported by `Reporting` and ends the link.
 //!
 //! An end whose [`Endpoint`] carries an `auth` proves its member key right
 //! after the `Hello`s, before the mux starts (`super::proof`); the peer
@@ -41,12 +48,13 @@
 //! through [`Serves::transfers`], `AGENT` by the opener, `fleet::agent`;
 //! `ROUTE` by both ends, `fleet::route`).
 //!
-//! The newest end binding a socket wins: it binds a temp name and renames
-//! it over the path. An end unlinks its socket, if it is still its own,
-//! when the link ends: the opener when its reader ends, its writer fails,
-//! or the keepalive hears nothing for `mux::KEEPALIVE_TIMEOUT`; the answerer
-//! when its reader ends (`on_dead` ends it after that same silence). So a
-//! partitioned link can't leave a socket that accepts and hangs.
+//! The newest end binding a socket wins: it binds a short temp name (it must
+//! fit a socket address too) and renames it over the path. An end unlinks
+//! its socket, if it is still its own, when the link ends: the opener when
+//! its reader ends, its writer fails, or the keepalive hears nothing for
+//! `mux::KEEPALIVE_TIMEOUT`; the answerer when its reader ends (`on_dead`
+//! ends it after that same silence). So a partitioned link can't leave a
+//! socket that accepts and hangs.
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -68,30 +76,16 @@ use super::proof::{self, Auth, Proven, Side};
 #[cfg(test)]
 use super::transfer::Receivers;
 
-/// What one kind of link is.
 #[derive(Debug, Clone, Copy)]
 pub struct Spec {
-    /// What errors call the link: `fleet link`.
     pub name: &'static str,
-    /// What the peer serves on `channel`, for the opener's refusal of a
-    /// peer that doesn't: `ssh-agent`, `API`.
     pub serves: &'static str,
-    /// The sentinel line's word; the line is `\n<sentinel> <version>\n`.
     pub sentinel: &'static str,
-    /// The sentinel's format version; a reader refuses any other.
     pub sentinel_version: u32,
-    /// The channel the link stands for: the opener requires the peer to
-    /// advertise it ([`cap_of`]); the opener opens it, the answerer serves
-    /// it.
     pub channel: u8,
-    /// What both ends say in their `Hello` (the frame protocol's `VERSION`
-    /// is what has to match; a fleet worker follows the build its control plane says
-    /// here, `fleet::update`).
     pub hello: &'static str,
 }
 
-/// The cap a link end advertises to say it serves `channel`; `None` for a
-/// channel no link carries.
 pub const fn cap_of(channel: u8) -> Option<u32> {
     match channel {
         channel::SSH_AGENT => Some(caps::SSH_AGENT),
@@ -105,27 +99,18 @@ pub const fn cap_of(channel: u8) -> Option<u32> {
     }
 }
 
-/// Whether a peer whose `Hello` said `caps` serves `channel`.
 fn advertised(caps: u32, channel: u8) -> bool {
     cap_of(channel).is_some_and(|cap| caps & cap != 0)
 }
 
-/// One served channel's handler: the local end of a stream the peer opens,
-/// `None` to refuse it. Runs on the mux's read thread: it must return fast.
 pub type Handler<'a> = Box<dyn Fn() -> Option<Conn> + Send + Sync + 'a>;
 
-/// What one end of a link serves the peer: channel → [`Handler`]. The end's
-/// `Hello` advertises their caps ([`cap_of`]); any other channel is
-/// refused.
 #[derive(Default)]
 pub struct Serves<'a> {
     table: Vec<(u8, Handler<'a>)>,
 }
 
 impl<'a> Serves<'a> {
-    /// Also serve `channel` with `handler` (replacing an earlier one).
-    /// Panics on a channel no link carries (no [`cap_of`]): the channels are
-    /// constants, so that's a bug here.
     pub fn with(mut self, channel: u8, handler: impl Fn() -> Option<Conn> + Send + Sync + 'a) -> Self {
         assert!(cap_of(channel).is_some(), "channel {channel} isn't a link channel");
         self.table.retain(|(c, _)| *c != channel);
@@ -133,8 +118,6 @@ impl<'a> Serves<'a> {
         self
     }
 
-    /// Also serve `TRANSFER`, each stream handed to `receivers` (tests: the
-    /// daemon's ends take `TRANSFER` with [`with`](Self::with)).
     #[cfg(test)]
     pub fn transfers(self, receivers: Arc<Receivers>) -> Self {
         self.with(channel::TRANSFER, move || receivers.accept())
@@ -144,34 +127,19 @@ impl<'a> Serves<'a> {
         self.table.iter().filter_map(|(c, _)| cap_of(*c)).fold(0, |all, cap| all | cap)
     }
 
-    /// The answer to the peer's `Open { channel }`: its handler's, `None`
-    /// (refused) for a channel not served.
     fn answer(&self, channel: u8) -> Option<Conn> {
         self.table.iter().find(|(c, _)| *c == channel).and_then(|(_, open)| open())
     }
 }
 
-/// One end of a link, whichever its role (see the module doc). `serves`
-/// outlives the call for an opener (`'s = 'static`): its peer's streams are
-/// answered on a thread of the link's own.
 #[derive(Default)]
 pub struct Endpoint<'a, 's> {
-    /// OUT: the socket path, bound before the `Hello`s (a temp name in the
-    /// same dir first, [`Socket::bind`]); each accepted connection one
-    /// stream on the channel its first byte names ([`connect`]).
     pub socket: Option<&'a Path>,
-    /// IN: what this end answers the peer's streams with.
     pub serves: Serves<'s>,
-    /// OUT for this end's own code: set to the link from the `Hello`s until
-    /// it ends.
     pub outlet: Option<&'a Outlet>,
-    /// This end's member identity and the peer it expects: the keys are
-    /// proven after the `Hello`s (`super::proof`); `None` proves nothing.
     pub auth: Option<Auth>,
 }
 
-/// What `on_ready` gets: the peer's `Hello` (what it derefs to) and, when
-/// the endpoint had an `auth`, the peer's proven identity.
 pub struct Ready<'p> {
     pub peer: &'p proto::Peer,
     pub proven: Option<Proven>,
@@ -185,43 +153,27 @@ impl std::ops::Deref for Ready<'_> {
     }
 }
 
-/// `auth`'s proof from `side`, if any, `ours` this end's `Hello` hash and
-/// caps.
 fn prove(side: Side, auth: Option<&Auth>, r: &mut impl Read, w: &mut impl Write, ours: (&str, u32), peer: &proto::Peer) -> Result<Option<Proven>> {
     auth.map(|auth| proof::prove(side, r, w, auth, ours, (&peer.hash, peer.caps))).transpose()
 }
 
-/// How much [`answerer_with`] reads looking for the sentinel: the login shell's
-/// noise and the line itself together.
 pub const SENTINEL_LIMIT: usize = 64 * 1024;
 
-/// How often an end's accept loop looks up from its listener to see
-/// whether the link has ended.
 const POLL: Duration = Duration::from_millis(200);
 
-/// How long an accepted connection has to name its channel before it is
-/// dropped.
 const CHANNEL_WAIT: Duration = Duration::from_secs(10);
 
-/// A connection to a link end's `socket` for one stream on `channel`: its
-/// first byte names the channel ([`Endpoint::socket`]); the rest is the
-/// stream's.
 pub fn connect(socket: &Path, channel: u8) -> io::Result<UnixStream> {
     let mut stream = UnixStream::connect(socket)?;
     stream.write_all(&[channel])?;
     Ok(stream)
 }
 
-/// `spec`'s sentinel line, flushed. Its leading newline ends a motd printed
-/// without a final one, so the sentinel always starts a line.
 pub fn write_sentinel(spec: &Spec, out: &mut impl Write) -> io::Result<()> {
     write!(out, "\n{} {}\n", spec.sentinel, spec.sentinel_version)?;
     out.flush()
 }
 
-/// The sentinel matcher for `ssh::skip_lines`: exactly `spec`'s line (a
-/// trailing `\r` tolerated); another version is an error, anything else
-/// noise.
 pub fn match_sentinel(spec: &Spec, line: &[u8]) -> Result<Option<()>, String> {
     let line = String::from_utf8_lossy(line);
     let Some(version) = line.trim_end_matches('\r').strip_prefix(spec.sentinel).and_then(|r| r.strip_prefix(' ')) else {
@@ -236,35 +188,23 @@ pub fn match_sentinel(spec: &Spec, line: &[u8]) -> Result<Option<()>, String> {
     Ok(Some(()))
 }
 
-/// Why a link's body ended, as each part reports it ([`run`]).
 enum Ending {
-    /// The peer's stream ended (or carried a bad frame).
     Closed,
-    /// The keepalive heard nothing.
     Dead,
-    /// Writing to the peer failed: it's gone too, seen from the other side.
     Write,
     Accept(io::Error),
 }
 
-/// Which end of the link this is: who writes the sentinel, and which half
-/// of the stream ids it allocates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
-    /// Writes the sentinel; opens low-bit ids.
     Opener,
-    /// Reads the sentinel; opens high-bit ids (`Mux::open_host`).
     Answerer,
 }
 
-/// A live link's OUT half: the streams this end opens, in its role's id
-/// space.
 struct Out {
     mux: Arc<Mux>,
     role: Role,
-    /// The peer's caps: what it serves.
     theirs: u32,
-    /// The opener's next id ([`next_stream_id`]).
     next: Mutex<u32>,
 }
 
@@ -273,9 +213,6 @@ impl Out {
         next_stream_id(&mut self.next.lock().unwrap())
     }
 
-    /// A new stream on flowing `channel`: this end's half of a socket pair
-    /// the mux relays. An error when the peer didn't advertise `channel`,
-    /// or it doesn't flow, or the link is gone.
     fn open(&self, channel: u8) -> Result<Conn> {
         if !advertised(self.theirs, channel) {
             bail!("the peer serves no channel {channel}");
@@ -293,18 +230,11 @@ impl Out {
         opened.with_context(|| format!("cannot open a channel {channel} stream"))
     }
 
-    /// One accepted connection that named `channel`, as a stream on it:
-    /// dropped unopened (the client reads EOF at once) when the peer didn't
-    /// advertise `channel`. The opener attaches the connection itself (a
-    /// legacy channel too); the answerer
-    /// splices it to an [`open`](Self::open)ed stream (flowing channels
-    /// only, else dropped too).
     fn relay(&self, channel: u8, conn: UnixStream) {
         if !advertised(self.theirs, channel) {
             return;
         }
         match self.role {
-            // A failed `Open` is a write error, which `Reporting` reports.
             Role::Opener => {
                 let _ = self.mux.attach(self.next_id(), conn, Some(channel));
             }
@@ -317,35 +247,22 @@ impl Out {
     }
 }
 
-/// An end's way to open streams toward the peer while its link is up (an
-/// `Endpoint`'s `outlet`): a `TRANSFER` one for `transfer::send`, an
-/// `AGENT` one (`fleet::agent`).
 #[derive(Default)]
 pub struct Outlet {
-    /// The live link's OUT half.
     up: Mutex<Option<Arc<Out>>>,
-    /// The live link's ending: [`hang_up`](Self::hang_up) sends on it.
     end: Mutex<Option<mpsc::Sender<Ending>>>,
 }
 
 impl Outlet {
-    /// A new stream on flowing `channel` to the peer; an error when no link
-    /// is up, the peer didn't advertise `channel`, or `channel` doesn't
-    /// flow.
     pub fn open(&self, channel: u8) -> Result<Conn> {
         let out = self.up.lock().unwrap().clone().context("no link is up")?;
         out.open(channel)
     }
 
-    /// Whether a link is up (its `Hello`s through, not ended yet).
     pub fn is_up(&self) -> bool {
         self.up.lock().unwrap().is_some()
     }
 
-    /// End the live link from this end (a peer link's end that must follow
-    /// the fleet's pinned build, `fleet::follow`): its body ends as when the peer's
-    /// stream ends ([`opener_with`] returns `Ok`, [`answerer_with`]
-    /// `End::Closed`), its socket unlinked. Nothing when no link is up.
     pub fn hang_up(&self) {
         if let Some(end) = self.end.lock().unwrap().as_ref() {
             let _ = end.send(Ending::Closed);
@@ -359,8 +276,6 @@ impl Outlet {
     }
 }
 
-/// [`opener_with`] binding `socket` and serving nothing: the tests'
-/// opener.
 #[cfg(test)]
 pub fn opener(
     spec: &Spec,
@@ -372,16 +287,6 @@ pub fn opener(
     opener_with(spec, reader, writer, Endpoint { socket: Some(socket), ..Endpoint::default() }, on_ready)
 }
 
-/// The opener over `reader`/`writer`: bind `endpoint`'s socket, sentinel
-/// and `Hello`s advertising its `serves`' caps (the peer must advertise
-/// `spec.channel`'s), `endpoint.auth`'s proof, then the link's body until
-/// it ends ([`run`], see the module doc). `on_ready` runs once the `Hello`s
-/// (and the proof) are through, with the peer's (its `hash` is what the
-/// far end's spec says, e.g. its semver), before the first accept; its
-/// error, or a failed proof, ends the opener (the socket unlinked) with
-/// that error. `Ok` when the peer went away (the reader
-/// ended or the writer broke, whichever was seen first); an error when the
-/// keepalive heard nothing or a listener failed.
 pub fn opener_with(
     spec: &Spec,
     mut reader: impl Read + Send + 'static,
@@ -389,8 +294,6 @@ pub fn opener_with(
     endpoint: Endpoint<'_, 'static>,
     on_ready: impl FnOnce(&Ready) -> Result<()>,
 ) -> Result<()> {
-    // Bound before the `Hello`s, so once this end has answered, the socket
-    // is there.
     let bound = endpoint.socket.map(Socket::bind).transpose()?;
     let (tx, ended) = mpsc::channel();
     let mut writer = Reporting { inner: writer, failed: tx.clone() };
@@ -406,13 +309,8 @@ pub fn opener_with(
     let serves = Arc::new(endpoint.serves);
     mux.on_host_open(Arc::new(move |_, ch| serves.answer(ch)));
     let reading = Arc::clone(&mux);
-    // The reader on a thread of its own: a dead keepalive (or a failed
-    // listener) ends the opener without waiting for a read that may never
-    // return.
     let read = move |done: mpsc::Sender<Ending>| {
         std::thread::spawn(move || {
-            // Low-bit opens from the peer are refused (high-bit ones go to
-            // `on_host_open`); `serve` refuses `Connect`.
             reading.serve(reader, |_, _| None);
             let _ = done.send(Ending::Closed);
         });
@@ -425,24 +323,14 @@ pub fn opener_with(
     }
 }
 
-/// How [`answerer_with`] ended.
 #[derive(Debug)]
 pub enum End {
-    /// The link never came up: no sentinel, the socket not bound, or the
-    /// `Hello`s failed.
     Handshake(String),
-    /// The key proof failed, or `answerer_with`'s `on_ready` turned the
-    /// peer down, with why: nothing was served.
     Refused(String),
-    /// No frame for `mux::KEEPALIVE_TIMEOUT`: `on_dead` ran.
     Dead,
-    /// The stream ended (the far end exited, the transport closed).
     Closed,
 }
 
-/// [`answerer_with`] serving only `spec.channel`, with `open()`'s
-/// connections, and opening nothing. `on_ready` runs once the `Hello`s are
-/// through (the opener's socket is bound by then): the tests' answerer.
 #[cfg(test)]
 pub fn answerer(
     spec: &Spec,
@@ -465,19 +353,6 @@ pub fn answerer(
     )
 }
 
-/// The answerer over `reader`/`writer` until the link ends: skip to the
-/// sentinel, bind `endpoint`'s socket, exchange `Hello`s advertising its
-/// `serves`' caps, `endpoint.auth`'s proof (a failed one is
-/// [`End::Refused`]), then the link's body ([`run`], see the module doc) on
-/// this thread: each `Open { channel }` answered from `serves` (`None`, or
-/// a channel not there, refuses it with `Close`). `on_ready` gets the
-/// opener's `Hello` (its `hash` is the far end's `spec.hello`); an `Err`
-/// ends the link at once, before anything is served, as [`End::Refused`]
-/// (a fleet worker that must first follow its control plane's version,
-/// `fleet::worker`). Keepalive pings go out every `mux::KEEPALIVE_INTERVAL`;
-/// after `mux::KEEPALIVE_TIMEOUT` without a frame `on_dead` runs once: it
-/// must end `reader` (kill the ssh) so this returns. A failed listener
-/// ends only the accepts (its socket unlinked); the link stays up.
 pub fn answerer_with(
     spec: &Spec,
     mut reader: impl Read,
@@ -499,7 +374,6 @@ pub fn answerer_with(
             None => why,
         });
     }
-    // Bound before this end's `Hello`, as the opener's are.
     let bound = match endpoint.socket.map(Socket::bind).transpose() {
         Ok(bound) => bound,
         Err(e) => return End::Handshake(format!("{e:#}")),
@@ -520,8 +394,6 @@ pub fn answerer_with(
     let mux = Mux::new(writer);
     let serves = &endpoint.serves;
     let read = |done: mpsc::Sender<Ending>| {
-        // High-bit opens from the peer go to `on_host_open`, unset here:
-        // refused.
         mux.serve(reader, |_, ch| serves.answer(ch));
         let _ = done.send(Ending::Closed);
     };
@@ -529,16 +401,7 @@ pub fn answerer_with(
     if dead { End::Dead } else { End::Closed }
 }
 
-/// The link's body past the `Hello`s, the same for both roles, until it
-/// ends: `outlet` set to it, the keepalive (reporting [`Ending::Dead`],
-/// then running `on_dead`), OUT's accept loop over `bound` on a thread of
-/// its own, and `read`, which serves the peer's frames (IN) and reports
-/// [`Ending::Closed`] when they end: on a thread of its own (returning at
-/// once) or on this one. `tx`'s receiver gets the first ending; then the
-/// accepts stop (`bound` unlinked), `outlet` is unset and every stream
-/// closed. Returns the first ending and whether the keepalive found the
-/// link dead.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one link run: the mux, its role and ids, the socket or outlet, the ending channel and both callbacks")]
 fn run(
     mux: &Arc<Mux>,
     role: Role,
@@ -573,7 +436,6 @@ fn run(
             });
         }
         read(tx);
-        // Never disconnected: the mux's writer (`Reporting`) holds a sender.
         let first = ended.recv().unwrap_or(Ending::Closed);
         stop.store(true, Ordering::Relaxed);
         first
@@ -585,16 +447,10 @@ fn run(
     (first, dead.load(Ordering::Relaxed))
 }
 
-/// OUT's accept loop: each connection to `bound` relayed as a stream on
-/// the channel its first byte names ([`Out::relay`]), until `stop`
-/// (looked at every [`POLL`]) or the listener fails. The socket goes
-/// (unlinked unless replaced) when it returns.
 fn accept(bound: Socket, out: &Arc<Out>, stop: &AtomicBool) -> io::Result<()> {
     while !stop.load(Ordering::Relaxed) {
         if let Some((_, conn)) = crate::serve::endpoint::accept_any(&[&bound.listener], POLL)? {
             let out = Arc::clone(out);
-            // Off the accept loop: a client slow to name its channel holds
-            // up only itself.
             let _ = std::thread::Builder::new().name("link-accept".into()).spawn(move || {
                 if let Some(channel) = read_channel(&conn) {
                     out.relay(channel, conn);
@@ -605,8 +461,6 @@ fn accept(bound: Socket, out: &Arc<Out>, stop: &AtomicBool) -> io::Result<()> {
     Ok(())
 }
 
-/// The channel byte a connection starts with ([`connect`]), waiting up to
-/// [`CHANNEL_WAIT`]; `None` when it closed or said nothing in time.
 pub(crate) fn read_channel(conn: &UnixStream) -> Option<u8> {
     conn.set_read_timeout(Some(CHANNEL_WAIT)).ok()?;
     let mut byte = [0u8; 1];
@@ -615,9 +469,6 @@ pub(crate) fn read_channel(conn: &UnixStream) -> Option<u8> {
     Some(byte[0])
 }
 
-/// Relay `client` and `stream` both ways on threads of their own, each
-/// direction's end passed on as a half-close (the answerer's socket
-/// connections, `fleet::agent`'s clients).
 pub(crate) fn splice(client: UnixStream, stream: Conn) {
     let (Ok(client2), Ok(stream2)) = (client.try_clone(), stream.try_clone()) else { return };
     let up = move || {
@@ -632,16 +483,12 @@ pub(crate) fn splice(client: UnixStream, stream: Conn) {
     let _ = std::thread::Builder::new().name("link-splice-down".into()).spawn(down);
 }
 
-/// The next stream id the opener allocates: 1..2^31, wrapping back to 1,
-/// the in-container daemon's id space (the high bit is the peer's).
 fn next_stream_id(next: &mut u32) -> u32 {
     let id = *next;
     *next = if id >= (1 << 31) - 1 { 1 } else { id + 1 };
     id
 }
 
-/// The writer to the peer, telling the link's body when a write fails (the
-/// peer is gone).
 struct Reporting<W> {
     inner: W,
     failed: mpsc::Sender<Ending>,
@@ -668,24 +515,16 @@ impl<W: Write> Write for Reporting<W> {
     }
 }
 
-/// A link end's listening socket (also a link's agent socket,
-/// `fleet::agent::serve`). Dropping it unlinks the socket file unless a
-/// newer end has replaced it since (another inode there).
 pub(crate) struct Socket {
-    /// Non-blocking: accept with `endpoint::accept_any`.
     pub(crate) listener: UnixListener,
     path: PathBuf,
     id: (u64, u64),
 }
 
 impl Socket {
-    /// Bind a temp name next to `path` (0600), then rename it over `path`: a
-    /// live socket there is another end's, and the newest wins; a dead one
-    /// is a leftover.
     pub(crate) fn bind(path: &Path) -> Result<Socket> {
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let dir = path.parent().unwrap_or(Path::new("."));
-        // Short: the temp path must fit a socket address too.
         let tmp = dir.join(format!(".link-{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_file(&tmp);
         let listener = UnixListener::bind(&tmp).with_context(|| format!("cannot bind {}", tmp.display()))?;
@@ -740,10 +579,6 @@ mod tests {
         }
     }
 
-    /// An opener and an answerer of [`LINK`] back to back over two pipes
-    /// (stdio, as over ssh), the answerer serving `open`. Returns once the
-    /// opener's socket accepts. The pipes can't be shut from outside, so
-    /// both ends outlive the test (their keepalives are 15 s apart).
     fn link(socket: &Path, open: impl Fn() -> Option<Conn> + Send + Sync + 'static) {
         let (a_r, o_w) = std::io::pipe().unwrap();
         let (o_r, a_w) = std::io::pipe().unwrap();
@@ -764,7 +599,6 @@ mod tests {
         let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
-        // The daemon may still be binding: the link's `Open` is refused until it does.
         let (stream, hello) = {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -782,14 +616,12 @@ mod tests {
         let r = conn.call("nope", Value::Null).unwrap();
         assert_eq!(r.error.unwrap().code, "unknown-method");
         drop(conn);
-        // The link's stream closed with the client: the daemon idles out.
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn the_answerer_refuses_other_channels() {
-        // Play the opener by hand: sentinel, `Hello`, then `Open`s.
         let (a_r, mut o_w) = std::io::pipe().unwrap();
         let (mut o_r, a_w) = std::io::pipe().unwrap();
         let (ours, theirs) = UnixStream::pair().unwrap();
@@ -808,8 +640,6 @@ mod tests {
                 other => panic!("channel {ch}: {other:?}"),
             }
         }
-        // `API` is answered: the stream is flowing, so a `Window` credit
-        // comes back once data is consumed; data reaches the callback's end.
         proto::write_frame(&mut o_w, &Frame::Open { stream: 3, channel: channel::API }).unwrap();
         proto::write_frame(&mut o_w, &Frame::Data { stream: 3, bytes: b"hi".to_vec() }).unwrap();
         let mut ours = ours;
@@ -835,7 +665,6 @@ mod tests {
         let dir = scratch("fleet-newer");
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("fleet-w.sock");
-        // Each answerer connects to its own echo, tagged so the test sees which link answered.
         let tagged = |tag: &'static [u8]| {
             move || {
                 let (ours, theirs) = UnixStream::pair().ok()?;
@@ -859,9 +688,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A file each way over a real link: the control plane (opener) sends to the
-    /// worker (answerer) through its socket (a `TRANSFER` stream), the worker to the control plane
-    /// through its outlet; each end's receivers by kind.
     #[test]
     fn transfers_cross_the_link_both_ways() {
         use crate::serve::fleet::transfer::{self, Header, Received};
@@ -894,7 +720,6 @@ mod tests {
         wait_for(|| UnixStream::connect(&socket).is_ok(), "the socket accepts");
         let xfer = || connect(&socket, channel::TRANSFER).unwrap();
 
-        // Control plane → worker: bigger than a window, so credit has to flow.
         let body: Vec<u8> = (0..600_000u32).map(|i| i as u8).collect();
         let (size, sha256) = transfer::digest(&body[..]).unwrap();
         let header = Header { kind: "root-tar".into(), name: "cfg.tar".into(), size, sha256, to: None, repo: None, refs: None };
@@ -902,11 +727,9 @@ mod tests {
         let got = worker_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(got.path, worker_dir.join("cfg.tar"));
         assert_eq!(std::fs::read(&got.path).unwrap(), body);
-        // A kind the worker doesn't take is refused over the link.
         let other = Header { kind: "binary".into(), ..header.clone() };
         let err = transfer::send(xfer(), &other, &body[..]).unwrap_err();
         assert_eq!(format!("{err:#}"), "transfer refused: nothing here receives `binary` transfers");
-        // A bad body's answer still arrives, the whole body through the mux.
         let bad = Header { sha256: "0".repeat(64), ..header.clone() };
         let err = transfer::send(xfer(), &bad, &body[..]).unwrap_err();
         assert!(format!("{err:#}").starts_with("transfer refused: the body's sha256 is"), "{err:#}");
@@ -916,7 +739,6 @@ mod tests {
         assert!(format!("{err:#}").contains("the body is longer than its 600000 bytes"), "{err:#}");
         assert_eq!(std::fs::read_dir(&worker_dir).unwrap().count(), 1, "only cfg.tar, no temp files");
 
-        // Worker → control plane, once the outlet is set (the `Hello`s are through).
         wait_for(|| outlet.is_up(), "the outlet is up");
         transfer::send(outlet.open(channel::TRANSFER).unwrap(), &header, &body[..]).unwrap();
         let got = control_plane_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -925,8 +747,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The answerer's `on_ready` sees the opener's `Hello` and may turn the
-    /// link down before anything is served.
     #[test]
     fn the_answerer_may_refuse_the_opener_it_hears() {
         let dir = scratch("fleet-refuse");
@@ -941,12 +761,10 @@ mod tests {
             End::Refused(why) => assert_eq!(why, format!("not {}", LINK.hello)),
             other => panic!("{other:?}"),
         }
-        // The answerer's ends are dropped: the opener sees the link close.
         opener.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A handler whose every stream gets `tag` written and is then dropped.
     fn tagged(tag: &'static [u8]) -> impl Fn() -> Option<Conn> + Send + Sync + 'static {
         move || {
             let (mut ours, theirs) = UnixStream::pair().ok()?;
@@ -957,31 +775,24 @@ mod tests {
         }
     }
 
-    /// What a stream reads until its end (5 s at most).
     fn read_all(mut c: impl Read) -> Vec<u8> {
         let mut got = Vec::new();
         let _ = c.read_to_end(&mut got);
         got
     }
 
-    /// An outlet's stream, with a read timeout.
     fn timed(c: Conn) -> UnixStream {
         let Conn::Unix(c) = c else { panic!("an outlet's stream is a socket pair") };
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         c
     }
 
-    /// A connection to `socket` for one `channel` stream, with a read
-    /// timeout.
     fn dial(socket: &Path, channel: u8) -> UnixStream {
         let c = connect(socket, channel).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         c
     }
 
-    /// The opener serves `PTY` and binds a socket; the answerer serves
-    /// `API` and `PTY`. Returns the socket's path and the answerer's
-    /// outlet, once it is up.
     fn two_way(dir: &Path) -> (PathBuf, Arc<Outlet>) {
         std::fs::create_dir_all(dir).unwrap();
         let socket = endpoint::fleet_socket(dir, "w");
@@ -1005,10 +816,8 @@ mod tests {
     fn a_second_channel_reaches_the_peers_handler_both_ways() {
         let dir = scratch("fleet-two-way");
         let (socket, outlet) = two_way(&dir);
-        // Opener → answerer: each named channel reaches its handler.
         assert_eq!(read_all(dial(&socket, channel::PTY)), b"worker pty");
         assert_eq!(read_all(dial(&socket, channel::API)), b"worker api");
-        // Answerer → opener, through the outlet.
         assert_eq!(read_all(timed(outlet.open(channel::PTY).unwrap())), b"control-plane pty");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1017,20 +826,16 @@ mod tests {
     fn a_channel_the_peer_doesnt_serve_is_refused_and_the_link_stays_up() {
         let dir = scratch("fleet-unserved");
         let (socket, outlet) = two_way(&dir);
-        // The answerer didn't advertise `TUNNEL`: connections naming it are
-        // dropped unopened, as are ones naming no channel at all.
         assert_eq!(read_all(dial(&socket, channel::TUNNEL)), b"");
         assert_eq!(read_all(dial(&socket, 0xff)), b"");
         let mut silent = UnixStream::connect(&socket).unwrap();
         silent.shutdown(Shutdown::Write).unwrap();
         silent.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         assert_eq!(read_all(&mut silent), b"");
-        // The opener didn't advertise `API` or `TUNNEL`: the outlet won't open them.
         for ch in [channel::API, channel::TUNNEL] {
             let err = outlet.open(ch).err().expect("refused");
             assert_eq!(format!("{err:#}"), format!("the peer serves no channel {ch}"));
         }
-        // Nor a legacy channel, even served.
         assert!(outlet.open(channel::SSH_AGENT).is_err());
         assert_eq!(read_all(dial(&socket, channel::API)), b"worker api");
         assert_eq!(read_all(timed(outlet.open(channel::PTY).unwrap())), b"control-plane pty");
@@ -1039,7 +844,6 @@ mod tests {
 
     #[test]
     fn the_opener_refuses_peer_opens_it_doesnt_serve() {
-        // Play the answerer by hand: sentinel, `Hello`, then high-bit `Open`s.
         let dir = scratch("fleet-opener-refuses");
         std::fs::create_dir_all(&dir).unwrap();
         let (mut a_r, o_w) = std::io::pipe().unwrap();
@@ -1063,7 +867,6 @@ mod tests {
                 }
             }
         }
-        // A served one is answered: its handler's bytes come back.
         proto::write_frame(&mut a_w, &Frame::Open { stream: high | 4, channel: channel::PTY }).unwrap();
         let mut got = Vec::new();
         while got != b"control-plane pty" {
@@ -1076,9 +879,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The roles' OUT halves swapped: the answerer binds sockets (opening
-    /// high-bit streams the opener's table answers) and the opener opens
-    /// through an outlet (low-bit streams the answerer's table answers).
     #[test]
     fn the_answerer_binds_sockets_and_the_opener_has_an_outlet() {
         let dir = scratch("fleet-swapped");
@@ -1101,16 +901,10 @@ mod tests {
             });
         }
         wait_for(|| opening.is_up() && answering.is_up(), "both outlets are up");
-        // The answerer's socket reaches the opener's table, twice (two
-        // high-bit ids)...
         assert_eq!(read_all(dial(&theirs_sock, channel::PTY)), b"opener pty");
         assert_eq!(read_all(dial(&theirs_sock, channel::PTY)), b"opener pty");
-        // ...a channel the opener doesn't serve is dropped unopened...
         assert_eq!(read_all(dial(&theirs_sock, channel::TUNNEL)), b"");
-        // ...and the opener's own socket still reaches the answerer's.
         assert_eq!(read_all(dial(&api, channel::API)), b"answerer api");
-        // The opener's outlet: low-bit streams to the answerer's table,
-        // alongside its socket's.
         assert_eq!(read_all(timed(opening.open(channel::TRANSFER).unwrap())), b"answerer xfer");
         assert_eq!(read_all(timed(opening.open(channel::API).unwrap())), b"answerer api");
         let err = opening.open(channel::PTY).err().expect("refused");
@@ -1118,8 +912,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An end's own code ends its live link through its outlet: the opener
-    /// returns `Ok`, its socket unlinked; nothing happens with no link up.
     #[test]
     fn an_outlet_hangs_up_its_link() {
         let dir = scratch("fleet-hang-up");
@@ -1148,13 +940,25 @@ mod tests {
             assert!(proto::channel::flows(ch), "{ch}");
             assert!(cap_of(ch).is_some(), "{ch}");
         }
-        // The containers' agent channel stays legacy.
         assert!(!proto::channel::flows(channel::SSH_AGENT));
         assert_eq!(cap_of(channel::SSH_AGENT), Some(caps::SSH_AGENT));
         assert_eq!(cap_of(channel::RPC), None);
         let all = [channel::API, channel::TRANSFER, channel::PTY, channel::TUNNEL, channel::AGENT, channel::ROUTE, channel::SSH_AGENT]
             .map(|c| cap_of(c).unwrap());
         assert_eq!(all.iter().fold(0, |a, c| a | c).count_ones(), all.len() as u32, "distinct bits");
+    }
+
+    #[test]
+    fn the_sentinel_line_starts_with_a_newline_so_it_follows_a_motd_without_one() {
+        let mut out = Vec::new();
+        write_sentinel(&LINK, &mut out).unwrap();
+        assert!(out.starts_with(b"\n"));
+    }
+
+    #[test]
+    #[should_panic(expected = "isn't a link channel")]
+    fn serving_a_channel_no_link_carries_is_a_bug() {
+        let _ = Serves::default().with(channel::RPC, || None);
     }
 
     #[test]

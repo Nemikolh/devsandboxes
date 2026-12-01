@@ -948,7 +948,10 @@ entry has. Then (`fetch::fetch_back`):
 - `instances.fetch {instance, haves}` on the worker
   (`LinkTransfer::fetch_instance`: an `API` stream of any path, hello
   within `HAVES_HELLO_WAIT`, the answer within `fetch::FETCH_WAIT`, 65
-  min: a snapshot and a bundle there). The worker (`fetch::fetch_call`,
+  min: a snapshot and a bundle there, each git step bounded by
+  `repo::WHOLE`, plus a margin; `devsandbox fetch` waits `fetch::CLI_WAIT`,
+  4 h, for its daemon: `FETCH_WAIT` plus the pull and the unbundle here).
+  The worker (`fetch::fetch_call`,
   `fetch_of`) finds the instance in its `state.toml` by name or id;
   under `worker` trust `lent` admitted it only under the caller's fleet
   root ([The trust table](#the-trust-table)). Its `folder` (a worktree
@@ -1916,7 +1919,9 @@ signatures, signed statements and the rollback rule.
   and bytes that aren't a curve point). The fingerprint
   (`PublicKey::fingerprint`) is `SHA256:` and the first 16 bytes of the
   sha256 of the raw 32 key bytes, in lowercase hex, in eight groups of
-  four joined by `-`: 128 bits, short enough to compare by eye.
+  four joined by `-`: 128 bits, beyond any second-preimage search and
+  short enough to compare by eye or read aloud; hex because no base64
+  crate is a direct dependency.
   Signatures (`Signature`) are 128 lowercase hex digits.
 - **Domain separation**: every signature is over `domain || 0x00 ||
   message`, `domain` a constant per use (`Signer::sign(domain,
@@ -2122,7 +2127,8 @@ it never signs on a remote request alone (decision 49;
   `devsandbox machine pending|approve|deny` (`membership.pending`,
   `.approve`, `.deny`, local only) list them, sign one (checked against
   the log again, then signed, pushed and, for a revoke, removed as
-  `machine rm` typed there would) or drop one.
+  `machine rm` typed there would) or drop one. A proposal that no longer
+  applies stays queued, `invalid` saying why, until `deny` drops it.
 - **Rotations.** A member's `machine key rotate` proposes `{"kind":
   "rotate", "name", "old", "new", "by_old"}` the same way
   ([Member identity](#member-identity)). `proposals::check` takes it only
@@ -2382,7 +2388,8 @@ it never signs on a remote request alone (decision 49;
   floods to pull from it. With nothing due the check is two small reads
   (`mesh/installed.toml`, `mesh/roots.toml`). So an authority whose push
   reached a machine with no miss can go offline. The push waits
-  `changes::SYNC_WAIT` (10 minutes) per answer
+  `changes::SYNC_WAIT` (10 minutes) per answer (a full
+  `code::ROOT_TAR_LIMIT` bundle in that time needs about 0.45 MB/s)
   (`service::Handle::forward_within`), not `Timing::call`, whose timeout
   ends the link. The sender's link thread is blocked meanwhile, but the
   pull is a `TRANSFER` stream of its own that the sender's daemon serves

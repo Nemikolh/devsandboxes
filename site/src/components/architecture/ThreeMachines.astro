@@ -4,7 +4,9 @@
  * segmented control (WAI-ARIA tabs, like `Tabs.astro`). Each state is a
  * `FleetDiagram` and its arrows as `<details>`, numbered like the diagram's
  * markers: the list is the diagram's long description. Without JS
- * every state shows, stacked under its own heading; the control is hidden.
+ * every state shows, stacked under its own heading; the control is hidden,
+ * and the script sets the tab roles. `detail` and `note` are short trusted
+ * HTML; `id` prefixes element ids, unique on the page.
  */
 import './drill.css';
 import FleetDiagram, { type Diagram } from './FleetDiagram.astro';
@@ -13,7 +15,6 @@ export interface Arrow {
   from: string;
   to: string;
   label: string;
-  /** Short trusted HTML. */
   detail: string;
 }
 
@@ -22,15 +23,12 @@ export interface MachinesState {
   label: string;
   diagram: Diagram;
   arrows: Arrow[];
-  /** Short trusted HTML under the arrows. */
   note?: string;
 }
 
 interface Props {
   states: MachinesState[];
-  /** Prefix for element ids; unique on the page. */
   id?: string;
-  /** Accessible name of the state switcher. */
   label?: string;
 }
 
@@ -85,7 +83,6 @@ const { states, id = 'machines', label = 'Diagram state' } = Astro.props;
   for (const root of document.querySelectorAll<HTMLElement>('[data-tm]')) {
     const list = root.querySelector<HTMLElement>('[role="tablist"]')!;
     const tabs = [...list.querySelectorAll<HTMLElement>('[role="tab"]')];
-    // Tab semantics only once the switcher works; without JS the panels are plain sections.
     for (const tab of tabs) {
       const panel = document.getElementById(tab.getAttribute('aria-controls') ?? '');
       panel?.setAttribute('role', 'tabpanel');

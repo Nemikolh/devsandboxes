@@ -1,15 +1,16 @@
-//! The fleet's link graph (docs/architecture/daemon/fleet.md, *Link graph*;
-//! fleet plan step 10b, decisions 55, 59), pure: each member's signed
-//! [`Report`] of its links, a [`Graph`] holding the latest verified one per
-//! member, [`Graph::paths`], the routes from one member to another in
-//! the order a requester tries them, and [`exposure`], whom the control plane's
-//! shells and `full` members put beyond `worker`'s protection (*Trust*,
-//! *Exposure*).
+//! The fleet's link graph (docs/architecture/daemon/fleet.md, *Link graph*),
+//! pure: each member's signed [`Report`] of its links, a [`Graph`] holding
+//! the latest verified one per member, [`Graph::paths`], the routes from one
+//! member to another in the order a requester tries them, and [`exposure`],
+//! whom the control plane's shells and `full` members put beyond `worker`'s
+//! protection (*Trust*, *Exposure*).
 //!
 //! A report is an [`identity::Statement`](Statement) of kind [`KIND`] by
 //! the member's key over [`encode`] (the fleet's genesis hash, then the
-//! report), its version [`next_version`]: it only goes up, and [`Seen`]
-//! refuses an older one whoever carries it.
+//! report, every field length-prefixed as the membership log's are: not
+//! JSON, so no serializer's choices are in what's signed), its version
+//! [`next_version`]: it only goes up, and [`Seen`] refuses an older one
+//! whoever carries it. [`MAX_HOPS`] is a routed stream's TTL.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,18 +23,13 @@ use crate::serve::fleet::proof;
 use crate::serve::snapshots::LinkState;
 use crate::worker_policy::Trust;
 
-/// A link report's [`Statement::kind`].
 pub const KIND: &str = "links";
 
-/// The longest path [`Graph::paths`] answers, in hops: a routed stream's
-/// TTL (decision 55).
-// No caller yet: the paths are tried in fleet plan step 10b.5.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const MAX_HOPS: usize = 4;
 
-/// One member's word on its links (decision 59): its trust, whether it's
-/// always on, each link it has, and the members it grants its agent to
-/// (decision 66; `fleet::grants::granted_names`, sorted). On the wire
+/// One member's word on its links: its trust, whether it's always on, each
+/// link it has, and the members it grants its agent to
+/// (`fleet::grants::granted_names`, sorted). On the wire
 /// `{"member", "trust", "always_on", "links": [{"peer", "dials", "state",
 /// "since_ms"}], "agent": ["<member>"]}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,15 +49,13 @@ pub struct Report {
 pub struct LinkReport {
     pub peer: String,
     /// The reporting member dials the peer (has a shell there, over ssh):
-    /// what exposure follows (fleet plan step 10b.8), not routing.
+    /// what exposure follows, not routing.
     pub dials: bool,
     pub state: LinkState,
     pub since_ms: u64,
 }
 
-/// `field` length-prefixed (u32 big-endian) onto `out`, so no two field
-/// lists encode alike.
-fn put(out: &mut Vec<u8>, field: &[u8]) {
+fn put_prefixed(out: &mut Vec<u8>, field: &[u8]) {
     let len = u32::try_from(field.len()).expect("a link report field under 4 GiB");
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(field);
@@ -74,39 +68,29 @@ fn trust_str(t: Trust) -> &'static str {
     }
 }
 
-/// What a report's statement signs: the fleet's genesis hash (a report is
-/// one fleet's), the member, trust, always-on and the link count, then
-/// each link's peer, dials, state and since, then the grantee count and
-/// each grantee's name, every field length-prefixed
-/// as the membership log's are (not JSON: no serializer's choices in what's
-/// signed).
 pub fn encode(genesis: &[u8; 32], r: &Report) -> Vec<u8> {
     let mut out = Vec::new();
     let count = u32::try_from(r.links.len()).expect("under 4 Gi links");
     for f in [&genesis[..], r.member.as_bytes(), trust_str(r.trust).as_bytes(), &[u8::from(r.always_on)], &count.to_be_bytes()] {
-        put(&mut out, f);
+        put_prefixed(&mut out, f);
     }
     for l in &r.links {
         for f in [l.peer.as_bytes(), &[u8::from(l.dials)], l.state.as_str().as_bytes(), &l.since_ms.to_be_bytes()] {
-            put(&mut out, f);
+            put_prefixed(&mut out, f);
         }
     }
     let grantees = u32::try_from(r.agent.len()).expect("under 4 Gi grantees");
-    put(&mut out, &grantees.to_be_bytes());
+    put_prefixed(&mut out, &grantees.to_be_bytes());
     for name in &r.agent {
-        put(&mut out, name.as_bytes());
+        put_prefixed(&mut out, name.as_bytes());
     }
     out
 }
 
-/// A new report's version: the time, unless that isn't past the last one
-/// this member signed (`last`, 0 for none; a clock that went back).
 pub fn next_version(last: u64, now_ms: u64) -> u64 {
     now_ms.max(last + 1)
 }
 
-/// `report` signed by `key` for the fleet of genesis hash `genesis`, at
-/// [`next_version`], its links in peer order, its grantees sorted.
 pub fn sign_report(key: &impl Signer, genesis: &[u8; 32], report: &Report, last: u64, now_ms: u64) -> (Statement, Report) {
     let mut report = report.clone();
     report.links.sort_by(|a, b| a.peer.cmp(&b.peer));
@@ -116,8 +100,6 @@ pub fn sign_report(key: &impl Signer, genesis: &[u8; 32], report: &Report, last:
     (s, report)
 }
 
-/// The latest verified report of each member, and the rollback memory
-/// they were checked against.
 #[derive(Debug, Clone, Default)]
 pub struct Graph {
     reports: BTreeMap<String, (Statement, Report)>,
@@ -125,13 +107,6 @@ pub struct Graph {
 }
 
 impl Graph {
-    /// `report` with its statement `s` taken, against `stored`: by a member
-    /// of the log or a held introduction (`proof::resolve`) with the key it
-    /// resolves to (a revoked one refused), for this fleet, no link to
-    /// itself or two to one peer, and newer than any from that key
-    /// ([`Seen`]). Whether it changed the graph: the report held already
-    /// is `false`; an older one, or another at its version, is refused.
-    /// A refusal changes nothing.
     pub fn apply(&mut self, s: &Statement, report: &Report, stored: &Stored) -> Result<bool> {
         let who = &report.member;
         if s.kind != KIND || s.signer != *who {
@@ -158,8 +133,6 @@ impl Graph {
         }
         s.verify_payload(&encode(&m.genesis, report))
             .with_context(|| format!("`{who}`'s link report isn't signed for this fleet (another fleet's, or tampered)"))?;
-        // `Seen` is per key: a report by a key since rotated away doesn't
-        // hold back the new key's, and is replaced by it here.
         match self.seen.accept(s)? {
             Accepted::Again => Ok(false),
             Accepted::Newer => {
@@ -169,22 +142,16 @@ impl Graph {
         }
     }
 
-    /// Every report held, by member name.
     pub fn reports(&self) -> impl Iterator<Item = &(Statement, Report)> {
         self.reports.values()
     }
 
-    /// The reports whose member no longer resolves to the key that signed
-    /// them dropped (revoked, rotated, or gone from the log and the held
-    /// introductions). Whether any was.
     pub fn prune(&mut self, stored: &Stored) -> bool {
         let before = self.reports.len();
         self.reports.retain(|name, (s, _)| proof::resolve(stored, name).is_some_and(|(k, _)| k == s.key));
         self.reports.len() != before
     }
 
-    /// Every member the graph names: each report's, and each peer one
-    /// lists.
     pub fn members(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         for (name, (_, r)) in &self.reports {
@@ -194,11 +161,6 @@ impl Graph {
         out
     }
 
-    /// The edge between `a` and `b`: up when the newer of the two ends'
-    /// reports (by statement version) says the link is connected; a report
-    /// that doesn't list the other end says it isn't. At equal versions,
-    /// up when either says so (a path tried and failed over costs less
-    /// than one hidden). `Some(since_ms)` of the deciding link when up.
     fn edge(&self, a: &str, b: &str) -> Option<u64> {
         let link = |from: &str, to: &str| {
             self.reports.get(from).map(|(s, r)| (s.version, r.links.iter().find(|l| l.peer == to).filter(|l| l.state == LinkState::Connected)))
@@ -218,13 +180,6 @@ impl Graph {
         }
     }
 
-    /// The simple paths from `from` to `to` over up edges, at most
-    /// `max_hops` long, each the hops after `from` ending in `to`; only
-    /// members of `stored`'s log or held introductions are on one. In the
-    /// order to try (decision 21, fleet plan step 10b): fewest hops (the
-    /// direct link first), then fewest hops through members not always on
-    /// (or with no report), then the longest up (the most recent `since`
-    /// of its edges oldest), then by name. None for `from == to`.
     pub fn paths(&self, stored: &Stored, from: &str, to: &str, max_hops: usize) -> Vec<Vec<String>> {
         let known = |n: &str| proof::resolve(stored, n).is_some();
         if from == to || !known(from) || !known(to) {
@@ -252,11 +207,6 @@ impl Graph {
         keyed.into_iter().map(|(_, hops)| hops).collect()
     }
 
-    /// Whether `a` and `b` have a link, in any state, by either end's
-    /// report, and whether `a` dials it (`None`: no link). Either end's
-    /// word: a down link is one that comes back on its own, and an exposed
-    /// member's report leaving out a link it dials doesn't hide it while
-    /// the dialed one's says so.
     fn linked(&self, a: &str, b: &str) -> Option<bool> {
         let listed = |from: &str, to: &str| self.reports.get(from).and_then(|(_, r)| r.links.iter().find(|l| l.peer == to));
         match (listed(a, b), listed(b, a)) {
@@ -265,8 +215,6 @@ impl Graph {
         }
     }
 
-    /// Whether `from` reaches `to` over links in any state ([`linked`](Self::linked))
-    /// through `nodes`, within [`MAX_HOPS`] (a routed stream's TTL).
     fn reaches(&self, nodes: &BTreeSet<&str>, from: &str, to: &str) -> bool {
         let mut seen = BTreeSet::from([from]);
         let mut frontier = vec![from];
@@ -288,8 +236,6 @@ impl Graph {
         false
     }
 
-    /// Depth-first over up edges from `path`'s last node: every simple path
-    /// to `to` within `max_hops`, with its edges' most recent `since`.
     fn walk(&self, nodes: &BTreeSet<&str>, to: &str, max_hops: usize, path: &mut Vec<String>, newest: u64, out: &mut Vec<(Vec<String>, u64)>) {
         if path.len() > max_hops {
             return;
@@ -312,26 +258,11 @@ impl Graph {
     }
 }
 
-/// Who controls whom beyond `worker`'s reach (fleet plan, *What `worker`
-/// protects*; step 10b.8), pure: every exposed member of `stored`'s log or
-/// held introductions, by name, with its chain from the control plane. The control plane is
-/// exposed (chain `[control_plane]`); so is each member an exposed one dials (it has
-/// a shell there, over ssh: a dialed link is a standing credential, up or
-/// not), and each `full` member (by its report) an exposed one reaches
-/// over links in any state within [`MAX_HOPS`] (a `full` member gives its
-/// whole API to any caller), to a fixed point. A chain is the steps, each
-/// member dialing or reaching the next (`["box", "lap"]`: box dials lap):
-/// the fewest steps, ties to the smallest chain by name. Empty outside a
-/// fleet's log or before its control plane is added.
-// The daemon asks [`exposed_workers`] (this host's trust its own); this is
-// the plain fixed point it's built on.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code, reason = "the daemon asks `exposed_workers`; this is the plain fixed point it is built on"))]
 pub fn exposure(graph: &Graph, stored: &Stored) -> BTreeMap<String, Vec<String>> {
     exposure_with(graph, stored, |n| graph.reports.get(n).map(|(_, r)| r.trust))
 }
 
-/// [`exposure`] with each member's trust from `trust` (`None`: unknown,
-/// not `full`).
 fn exposure_with(graph: &Graph, stored: &Stored, trust: impl Fn(&str) -> Option<Trust>) -> BTreeMap<String, Vec<String>> {
     let mut out = BTreeMap::new();
     let Some(control_plane) = stored.log.membership().map(|m| m.control_plane.clone()) else { return out };
@@ -345,8 +276,6 @@ fn exposure_with(graph: &Graph, stored: &Stored, trust: impl Fn(&str) -> Option<
     out.insert(control_plane.clone(), vec![control_plane.clone()]);
     let mut frontier = vec![control_plane.clone()];
     while !frontier.is_empty() {
-        // Each level in chain order: the first exposed member to get to a
-        // new one gives it the smallest chain of the fewest steps.
         frontier.sort_by(|a, b| out[a].cmp(&out[b]));
         let mut next = Vec::new();
         for x in &frontier {
@@ -368,11 +297,6 @@ fn exposure_with(graph: &Graph, stored: &Stored, trust: impl Fn(&str) -> Option<
     out
 }
 
-/// The members `worker` buys little for, by name, with their [`exposure`]
-/// chains: exposed through another machine (a chain of two or more; the
-/// control plane itself isn't), and `worker` (or no report: the default), a `full`
-/// one being exposed by design. `me` overrides one member's trust: this
-/// host's own as `member.toml` has it now, its report maybe older.
 pub fn exposed_workers(graph: &Graph, stored: &Stored, me: Option<(&str, Trust)>) -> BTreeMap<String, Vec<String>> {
     let trust = |n: &str| match me {
         Some((name, t)) if name == n => Some(t),
@@ -383,14 +307,10 @@ pub fn exposed_workers(graph: &Graph, stored: &Stored, me: Option<(&str, Trust)>
     out
 }
 
-/// The member that dials the last one of an [`exposed_workers`] chain (it
-/// has a shell there): the one before it.
 pub fn dialer(chain: &[String]) -> Option<&str> {
     chain.len().checked_sub(2).map(|i| chain[i].as_str())
 }
 
-/// A machine row's note for its `exposed_by` (`machine ls`, the Machines
-/// tab): `exposed via <dialer>`.
 pub fn exposed_note(chain: Option<&[String]>) -> Option<String> {
     Some(format!("exposed via {}", dialer(chain?)?))
 }
@@ -399,7 +319,7 @@ pub fn exposed_note(chain: Option<&[String]>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::serve::fleet::identity::{PublicKey, SigningKey};
-    use crate::serve::fleet::membership::{Introduction, Log, Op};
+    use crate::serve::fleet::membership::{Introduction, Log, Op, countersign_rotate};
 
     fn key(n: u8) -> SigningKey {
         SigningKey::from_seed([n; 32])
@@ -409,15 +329,12 @@ mod tests {
         key(n).public_key()
     }
 
-    /// Each test member's name and key seed.
     const MEMBERS: [(&str, u8); 5] = [("lap", 1), ("box", 2), ("pi", 3), ("k", 4), ("m", 5)];
 
     fn seed(name: &str) -> u8 {
         MEMBERS.iter().chain(&[("new", 6)]).find(|(n, _)| *n == name).unwrap().1
     }
 
-    /// `lap` (key 1) the authority, `box` (key 2) the control plane, then `pi`, `k`,
-    /// `m` (keys 3-5); fleet id `[id; 16]`.
     fn fleet(id: u8) -> Stored {
         let mut log = Log::default();
         log.append(Op::genesis_with_id([id; 16], "lap", pk(1), "box"), "lap", &key(1)).unwrap();
@@ -440,7 +357,6 @@ mod tests {
         Report { member: member.into(), trust: Trust::Worker, always_on, links, agent: vec![] }
     }
 
-    /// `r` signed by its member's own key for `stored`'s fleet at `version`.
     fn signed(stored: &Stored, r: &Report, version: u64) -> (Statement, Report) {
         sign_report(&key(seed(&r.member)), &genesis(stored), r, version - 1, 0)
     }
@@ -450,8 +366,6 @@ mod tests {
         g.apply(&s, &r, stored)
     }
 
-    /// A graph of `edges` (`a`, `b`, since), both ends reporting each one
-    /// connected at version 1; `always_on` members say so.
     fn graph(stored: &Stored, edges: &[(&str, &str, u64)], always_on: &[&str]) -> Graph {
         let mut links: BTreeMap<&str, Vec<LinkReport>> = MEMBERS.iter().map(|(n, _)| (*n, vec![])).collect();
         for &(a, b, since) in edges {
@@ -511,36 +425,48 @@ mod tests {
         let r = report("pi", false, vec![link("box", true, 1)]);
         let (s, r) = signed(&stored, &r, 5);
 
-        // Another key's signature under pi's key.
         let forged = Statement { key: pk(3), ..sign_report(&key(4), &genesis(&stored), &r, 4, 0).0 };
-        assert!(g.apply(&forged, &r, &stored).is_err());
-        // k's key signing a report for pi.
+        assert!(g.apply(&forged, &r, &stored).is_err(), "another key's signature under pi's key");
         let (by_k, _) = sign_report(&key(4), &genesis(&stored), &r, 4, 0);
         let e = format!("{:#}", g.apply(&by_k, &r, &stored).unwrap_err());
-        assert!(e.contains("not its key"), "{e}");
-        // The statement's signer isn't the report's member.
+        assert!(e.contains("not its key"), "k's key signing a report for pi: {e}");
         let (as_k, _) = sign_report(&key(4), &genesis(&stored), &report("k", false, vec![]), 4, 0);
-        assert!(g.apply(&as_k, &r, &stored).is_err());
-        // The report changed after signing.
+        assert!(g.apply(&as_k, &r, &stored).is_err(), "the statement's signer isn't the report's member");
         let mut changed = r.clone();
         changed.links[0].since_ms = 2;
-        assert!(format!("{:#}", g.apply(&s, &changed, &stored).unwrap_err()).contains("tampered"));
-        // A grantee added after signing (a relay granting itself agent).
+        assert!(format!("{:#}", g.apply(&s, &changed, &stored).unwrap_err()).contains("tampered"), "the report changed after signing");
         let granting = Report { agent: vec!["k".into()], ..r.clone() };
-        assert!(format!("{:#}", g.apply(&s, &granting, &stored).unwrap_err()).contains("tampered"));
-        // Another fleet's report, the same keys.
+        assert!(format!("{:#}", g.apply(&s, &granting, &stored).unwrap_err()).contains("tampered"), "a grantee added after signing: a relay granting itself agent");
         let other = fleet(2);
         let (foreign, _) = signed(&other, &r, 5);
-        assert!(g.apply(&foreign, &r, &stored).is_err());
-        // Not a member at all.
+        assert!(g.apply(&foreign, &r, &stored).is_err(), "another fleet's report, the same keys");
         let (ghost, gr) = sign_report(&key(9), &genesis(&stored), &report("ghost", false, vec![]), 0, 1);
-        assert!(format!("{:#}", g.apply(&ghost, &gr, &stored).unwrap_err()).contains("not a member"));
-        // Links to itself, or two to one peer.
+        assert!(format!("{:#}", g.apply(&ghost, &gr, &stored).unwrap_err()).contains("not a member"), "not a member at all");
         for links in [vec![link("pi", true, 1)], vec![link("box", true, 1), link("box", false, 2)]] {
-            assert!(apply(&mut g, &stored, &report("pi", false, links), 6).is_err());
+            assert!(apply(&mut g, &stored, &report("pi", false, links), 6).is_err(), "a link to itself, or two to one peer");
         }
         assert!(g.reports.is_empty());
         assert!(g.apply(&s, &r, &stored).unwrap(), "the genuine one");
+    }
+
+    #[test]
+    fn a_report_by_a_rotated_away_key_does_not_hold_back_the_new_keys() {
+        let mut stored = fleet(1);
+        let mut g = Graph::default();
+        assert!(apply(&mut g, &stored, &report("pi", false, vec![]), 10).unwrap());
+        let by_old = countersign_rotate(&genesis(&stored), "pi", &pk(7), &key(3));
+        stored.log.append(Op::Rotate { name: "pi".into(), old: pk(3), new: pk(7), by_old }, "lap", &key(1)).unwrap();
+        let newer_key = report("pi", true, vec![]);
+        let (s, r) = sign_report(&key(7), &genesis(&stored), &newer_key, 0, 5);
+        assert!(g.apply(&s, &r, &stored).unwrap());
+        assert_eq!(g.reports["pi"].1, newer_key);
+    }
+
+    #[test]
+    fn encoding_length_prefixes_fields_so_no_two_reports_encode_alike() {
+        let genesis = [0; 32];
+        let with = |agent: &[&str]| Report { agent: agent.iter().map(|a| a.to_string()).collect(), ..report("pi", false, vec![]) };
+        assert_ne!(encode(&genesis, &with(&["ab", "c"])), encode(&genesis, &with(&["a", "bc"])));
     }
 
     #[test]
@@ -587,12 +513,10 @@ mod tests {
     #[test]
     fn ties_go_to_always_on_hops_then_the_longest_up_then_names() {
         let stored = fleet(1);
-        // lap>k>m and lap>pi>m, two hops each.
         let edges = [("lap", "k", 1), ("k", "m", 1), ("lap", "pi", 1), ("pi", "m", 1)];
         assert_eq!(paths(&graph(&stored, &edges, &[]), &stored, "lap", "m"), ["k>m", "pi>m"], "by name");
         assert_eq!(paths(&graph(&stored, &edges, &["pi"]), &stored, "lap", "m"), ["pi>m", "k>m"], "always on");
         assert_eq!(paths(&graph(&stored, &edges, &["m"]), &stored, "lap", "m"), ["k>m", "pi>m"], "the destination doesn't count");
-        // k's path came up more recently (its newest edge since 50).
         let edges = [("lap", "k", 1), ("k", "m", 50), ("lap", "pi", 10), ("pi", "m", 20)];
         assert_eq!(paths(&graph(&stored, &edges, &[]), &stored, "lap", "m"), ["pi>m", "k>m"], "the longest up");
         assert_eq!(paths(&graph(&stored, &edges, &["k"]), &stored, "lap", "m"), ["k>m", "pi>m"], "always on before since");
@@ -613,33 +537,28 @@ mod tests {
         assert!(apply(&mut g, &stored, &report("box", false, vec![]), 40).unwrap());
         assert!(paths(&g, &stored, "lap", "box").is_empty(), "a newer report without the link: down");
         assert!(apply(&mut g, &stored, &box_down, 30).is_err(), "box's older report doesn't come back");
-        // Equal versions disagreeing: up.
         let mut g = Graph::default();
         assert!(apply(&mut g, &stored, &lap_up, 10).unwrap());
         assert!(apply(&mut g, &stored, &box_down, 10).unwrap());
-        assert_eq!(paths(&g, &stored, "lap", "box"), ["box"]);
+        assert_eq!(paths(&g, &stored, "lap", "box"), ["box"], "equal versions disagreeing: up, a path tried and failed over costs less than one hidden");
     }
 
     #[test]
     fn cycles_unknown_members_and_the_trivial_cases() {
         let stored = fleet(1);
         let mut g = graph(&stored, &[("lap", "box", 1), ("box", "pi", 1), ("pi", "lap", 1), ("pi", "k", 1)], &[]);
-        // Simple paths only: around the triangle once, never back through lap.
-        assert_eq!(paths(&g, &stored, "lap", "k"), ["pi>k", "box>pi>k"]);
+        assert_eq!(paths(&g, &stored, "lap", "k"), ["pi>k", "box>pi>k"], "simple paths: around the triangle once, never back through lap");
         assert!(paths(&g, &stored, "lap", "lap").is_empty());
         assert!(paths(&g, &stored, "lap", "ghost").is_empty());
         assert!(paths(&g, &stored, "ghost", "lap").is_empty());
         assert!(paths(&g, &stored, "lap", "m").is_empty(), "no edge to m");
-        // A peer no log names is never a hop, even reported up by both
-        // sides it would join.
         let lap = report("lap", true, vec![link("box", true, 1), link("ghost", true, 1), link("pi", true, 1)]);
         let m = report("m", true, vec![link("ghost", true, 1)]);
         assert!(apply(&mut g, &stored, &lap, 2).unwrap());
         assert!(apply(&mut g, &stored, &m, 2).unwrap());
-        assert!(paths(&g, &stored, "lap", "m").is_empty());
+        assert!(paths(&g, &stored, "lap", "m").is_empty(), "a peer no log names is never a hop, even reported up by both sides it would join");
     }
 
-    /// `(member, trust, [(peer, dials, up)])` reports, each at version 1.
     fn exposed_graph(stored: &Stored, reports: &[(&str, Trust, &[(&str, bool, bool)])]) -> Graph {
         let mut g = Graph::default();
         for (member, trust, links) in reports {
@@ -663,34 +582,27 @@ mod tests {
     fn the_control_plane_and_whom_it_dials_are_exposed() {
         let stored = fleet(1);
         assert_eq!(chains(&exposure(&Graph::default(), &stored)), ["box=box"], "the control plane alone");
-        // box dials pi (down: still a shell credential); lap dials box (no
-        // shell for box on lap).
         let g = exposed_graph(&stored, &[("box", Worker, &[("pi", true, false), ("lap", false, true)])]);
-        assert_eq!(chains(&exposure(&g, &stored)), ["box=box", "pi=box>pi"]);
-        // The dialed end's word alone: pi says box dials it.
+        assert_eq!(chains(&exposure(&g, &stored)), ["box=box", "pi=box>pi"], "box dials pi, down: still a shell credential; lap dials box: no shell for box on lap");
         let g = exposed_graph(&stored, &[("pi", Worker, &[("box", false, true)])]);
-        assert_eq!(chains(&exposure(&g, &stored)), ["box=box", "pi=box>pi"]);
+        assert_eq!(chains(&exposure(&g, &stored)), ["box=box", "pi=box>pi"], "the dialed end's word alone: pi says box dials it");
         assert!(exposure(&g, &Stored::default()).is_empty(), "no fleet");
     }
 
     #[test]
     fn a_full_member_reached_is_exposed_and_so_is_whom_it_dials() {
         let stored = fleet(1);
-        // k dials box: box reaches k; k is full, then k dials m.
         let reports: [(&str, Trust, &[(&str, bool, bool)]); 2] = [("k", Full, &[("box", true, true), ("m", true, true)]), ("m", Worker, &[("k", false, true)])];
-        assert_eq!(chains(&exposure(&exposed_graph(&stored, &reports), &stored)), ["box=box", "k=box>k", "m=box>k>m"]);
-        // A worker k: reached, not controlled.
+        assert_eq!(chains(&exposure(&exposed_graph(&stored, &reports), &stored)), ["box=box", "k=box>k", "m=box>k>m"], "k dials box so box reaches k; k is full, then k dials m");
         let worker = [("k", Worker, reports[0].2), reports[1]];
-        assert_eq!(chains(&exposure(&exposed_graph(&stored, &worker), &stored)), ["box=box"]);
-        // Reached over hops through a worker (pi dials box and k).
+        assert_eq!(chains(&exposure(&exposed_graph(&stored, &worker), &stored)), ["box=box"], "a worker k: reached, not controlled");
         let hops: [(&str, Trust, &[(&str, bool, bool)]); 2] = [("pi", Worker, &[("box", true, false), ("k", true, true)]), ("k", Full, &[("pi", false, true)])];
-        assert_eq!(chains(&exposure(&exposed_graph(&stored, &hops), &stored)), ["box=box", "k=box>k"]);
+        assert_eq!(chains(&exposure(&exposed_graph(&stored, &hops), &stored)), ["box=box", "k=box>k"], "reached over hops through a worker: pi dials box and k");
     }
 
     #[test]
     fn cycles_end_and_chains_are_the_fewest_steps_then_by_name() {
         let stored = fleet(1);
-        // box dials pi and k, both dial m, m dials box and lap.
         let g = exposed_graph(
             &stored,
             &[
@@ -701,7 +613,7 @@ mod tests {
             ],
         );
         let want = ["box=box", "k=box>k", "lap=box>k>m>lap", "m=box>k>m", "pi=box>pi"];
-        assert_eq!(chains(&exposure(&g, &stored)), want);
+        assert_eq!(chains(&exposure(&g, &stored)), want, "box dials pi and k, both dial m, m dials box and lap");
         assert_eq!(exposure(&g, &stored), exposure(&g.clone(), &stored), "deterministic");
     }
 
@@ -719,10 +631,12 @@ mod tests {
         let stored = fleet(1);
         let g = exposed_graph(&stored, &[("box", Worker, &[("pi", true, true), ("k", true, true)]), ("k", Full, &[("box", false, true)])]);
         assert_eq!(chains(&exposed_workers(&g, &stored, None)), ["pi=box>pi"]);
-        // This host's trust as member.toml says now, its report older.
-        assert_eq!(chains(&exposed_workers(&g, &stored, Some(("k", Worker)))), ["k=box>k", "pi=box>pi"]);
+        assert_eq!(chains(&exposed_workers(&g, &stored, Some(("k", Worker)))), ["k=box>k", "pi=box>pi"], "this host's trust as member.toml says now, its report older");
         assert_eq!(chains(&exposed_workers(&g, &stored, Some(("pi", Full)))), Vec::<String>::new());
         assert_eq!(dialer(&["box".into(), "k".into(), "m".into()]), Some("k"));
         assert_eq!(dialer(&["box".into()]), None);
+        assert_eq!(exposed_note(Some(&["box".to_string(), "pi".to_string()])), Some("exposed via box".to_string()));
+        assert_eq!(exposed_note(Some(&["box".to_string()])), None);
+        assert_eq!(exposed_note(None), None);
     }
 }

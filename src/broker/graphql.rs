@@ -12,6 +12,8 @@
 //! spread or inline, are expanded into the mutation's top-level selection
 //! whatever their type condition (an over-read only denies more); aliases
 //! only rename a response key, so a field is mapped by its name.
+//! Nesting past 64 (selections, values, types) is refused, so a body within
+//! [`MAX_BODY`] can't exhaust the stack.
 //!
 //! The parse also keeps what [`mark`] needs to rewrite the document in
 //! place: each token's byte offset, each fragment's and inline fragment's
@@ -30,15 +32,10 @@ use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{Map, Number, Value as Json};
 
-/// The bound on the body as sent and once decoded: gh's largest documents
-/// are a few KiB.
 pub const MAX_BODY: u64 = 1024 * 1024;
 
-/// Nesting past this (selections, values, types) is refused, so a body
-/// within the bound can't exhaust the stack.
 const MAX_DEPTH: usize = 64;
 
-/// Why a request is refused, with its status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bad {
     pub status: u16,
@@ -51,8 +48,6 @@ impl Bad {
     }
 }
 
-/// The body decoded per its `Content-Encoding` (`gzip`, `deflate`'s zlib
-/// stream, `identity`), within [`MAX_BODY`].
 pub fn decode(raw: &[u8], encoding: Option<&[u8]>) -> Result<Vec<u8>, Bad> {
     let enc = match encoding.map(|e| std::str::from_utf8(e).map(|s| s.trim().to_ascii_lowercase())) {
         None => return Ok(raw.to_vec()),
@@ -79,12 +74,9 @@ pub fn decode(raw: &[u8], encoding: Option<&[u8]>) -> Result<Vec<u8>, Bad> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Operation {
     Query,
-    /// Its top-level fields, fragments expanded, in document order.
     Mutation(Vec<Field>),
 }
 
-/// A top-level mutation field, its arguments resolved: variables replaced
-/// by their JSON value or the definition's default.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
     pub name: String,
@@ -99,14 +91,12 @@ pub enum Value {
     Int(String),
     Float(String),
     Str(String),
-    /// A block string: never read as an input.
     Block,
     Enum(String),
     List(Vec<Value>),
     Object(Vec<(String, Value)>),
 }
 
-/// The decoded body as an [`Operation`], or why it's refused (`400`).
 pub fn parse(body: &[u8]) -> Result<Operation, Bad> {
     let bad = |why: String| Bad::new(400, why);
     let req = request(body).map_err(bad)?;
@@ -114,19 +104,13 @@ pub fn parse(body: &[u8]) -> Result<Operation, Bad> {
     operation(&doc, req.operation_name.as_deref(), &req.variables).map_err(bad)
 }
 
-/// The read fence's copy of a GraphQL body ([`mark_body`]).
 #[derive(Debug)]
 pub struct MarkedBody {
-    /// Decoded, its document marked.
     pub body: Vec<u8>,
     pub introspection: BTreeSet<String>,
     pub searches: Vec<String>,
 }
 
-/// The decoded body with its `query` marked ([`mark::mark`]), for the read
-/// fence's copy that goes upstream, with what the marker pass reports
-/// ([`mark::Marked`]); or why it's refused (`400`). `variables` and
-/// `operationName` are re-serialized as [`parse`] read them.
 pub fn mark_body(body: &[u8]) -> Result<MarkedBody, Bad> {
     let bad = |why: String| Bad::new(400, why);
     let Json::Object(mut obj) = strict_json(body).map_err(|e| bad(format!("a GraphQL body that isn't strict JSON: {e}")))?
@@ -152,7 +136,6 @@ struct Request {
     operation_name: Option<String>,
 }
 
-/// `body` as one JSON value, no object naming a key twice.
 pub fn strict_json(body: &[u8]) -> Result<Json, String> {
     let mut de = serde_json::Deserializer::from_slice(body);
     let Strict(v) = Strict::deserialize(&mut de).map_err(|e| e.to_string())?;
@@ -187,8 +170,6 @@ fn request(body: &[u8]) -> Result<Request, String> {
     Ok(Request { query, variables, operation_name })
 }
 
-/// JSON as `serde_json` reads it, but an object naming a key twice is an
-/// error: the upstream may take the other one.
 struct Strict(Json);
 
 impl<'de> Deserialize<'de> for Strict {
@@ -257,7 +238,6 @@ enum Tok {
     Block,
 }
 
-/// The tokens of `src`, each with the byte offset it starts at.
 fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
     let b = src.as_bytes();
     let mut i = 0;
@@ -365,7 +345,6 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
     Ok((out, offs))
 }
 
-/// A string's value from just past its opening quote, and where it ends.
 fn string(src: &str, mut i: usize) -> Result<(String, usize), String> {
     let b = src.as_bytes();
     let mut out = String::new();
@@ -438,7 +417,6 @@ struct OpDef {
     name: Option<String>,
     vars: BTreeMap<String, Option<Value>>,
     selection: Vec<Selection>,
-    /// The byte offset of the selection set's closing `}`.
     close: usize,
 }
 
@@ -456,7 +434,6 @@ enum Selection {
         name: String,
         args: Vec<(String, Value)>,
         selection: Vec<Selection>,
-        /// `None` without a selection set.
         close: Option<usize>,
     },
     Spread(String),
@@ -640,7 +617,6 @@ impl Parser {
         }
     }
 
-    /// The selections and the byte offset of the closing `}`.
     fn selection_set(&mut self) -> Parsed<(Vec<Selection>, usize)> {
         self.deeper()?;
         self.expect(b'{')?;
@@ -690,7 +666,6 @@ impl Parser {
         Ok(Selection::Field { alias, name, args, selection, close })
     }
 
-    /// `konst`: a variable's default, where no variable may appear.
     fn value(&mut self, konst: bool) -> Parsed<Value> {
         self.deeper()?;
         let v = match self.next()? {
@@ -748,7 +723,6 @@ fn spreads<'a>(sel: &'a [Selection], out: &mut Vec<&'a str>) {
     }
 }
 
-/// Every spread names a defined fragment, and no fragment reaches itself.
 fn check_fragments(doc: &Document) -> Parsed<()> {
     let mut all = Vec::new();
     for op in &doc.ops {
@@ -852,18 +826,12 @@ fn from_json(j: &Json) -> Value {
     }
 }
 
-/// A value a `fence` input holds: an id or name as a string, or an integer
-/// id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Leaf {
     Str(String),
     Int(u64),
 }
 
-/// Every value at `path` (a claim `fence` input: dotted, `[]` for each
-/// element of a list) in `field`'s arguments; an absent or `null` step
-/// holds none. A `[]` step over a single value takes it as a list of one,
-/// as GraphQL coerces it.
 pub fn inputs(field: &Field, path: &str) -> Result<Vec<Leaf>, String> {
     let root = Value::Object(field.args.clone());
     let mut at = vec![&root];
@@ -904,7 +872,6 @@ pub fn inputs(field: &Field, path: &str) -> Result<Vec<Leaf>, String> {
     Ok(out)
 }
 
-/// [`inputs`] over a REST call's JSON body, an object.
 pub fn json_inputs(body: &Json, path: &str) -> Result<Vec<Leaf>, String> {
     let Json::Object(o) = body else { return Err("a body that isn't a JSON object".into()) };
     let field = Field { name: "the body".into(), args: o.iter().map(|(k, v)| (k.clone(), from_json(v))).collect() };

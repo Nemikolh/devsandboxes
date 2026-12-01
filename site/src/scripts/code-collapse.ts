@@ -1,6 +1,9 @@
 // One delegated listener for the show-all toggle of `collapsed` code fences
 // (`lib/code-chrome.ts`). Collapsing only clips the `<pre>`, so copy still
-// reads every line.
+// reads every line. "Show less" at the end of a long block keeps the toggle
+// under the pointer instead of leaving the reader far past the block, with an
+// instant scroll (the page is `scroll-behavior: smooth`): a jump the reader
+// doesn't see, not motion.
 import { COLLAPSE_LABEL, expandLabel } from '../lib/code-chrome';
 
 document.addEventListener('click', (event) => {
@@ -13,8 +16,5 @@ document.addEventListener('click', (event) => {
   button.setAttribute('aria-expanded', String(!collapse));
   const label = button.querySelector('.collapse-text');
   if (label) label.textContent = collapse ? expandLabel(Number(block.dataset.lines)) : COLLAPSE_LABEL;
-  // "Show less" at the end of a long block: keep the toggle under the pointer
-  // instead of leaving the reader far past the block. Instant (the page is
-  // `scroll-behavior: smooth`): a jump the reader doesn't see, not motion.
   if (collapse) window.scrollBy({ top: button.getBoundingClientRect().top - before, behavior: 'instant' });
 });

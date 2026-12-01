@@ -1,9 +1,12 @@
+// Shiki transformer for per-agent fences (` ```toml agent="codex" `): the
+// block only shows while that agent is picked, and its agent terms in the code
+// (not the chrome) become buttons that open the agent picker. Runs after
+// `codeChrome`, so the `.code-block` wrapper exists.
 import type { Element, ElementContent, Root, RootContent } from 'hast';
 import type { ShikiTransformer } from 'shiki';
 import { type Agent, findAgent, termPattern } from './agents';
 import { metaAttr, rawMeta } from './code-chrome';
 
-/** An agent word: its colour, and a click opens the agent picker (`scripts/agent-picker.ts`). */
 export function agentRef(agent: Agent, text: string): Element {
   return {
     type: 'element',
@@ -20,7 +23,6 @@ export function agentRef(agent: Agent, text: string): Element {
   };
 }
 
-/** Text split around the agent's terms, each match an `agentRef`. */
 export function splitTerms(value: string, agent: Agent): ElementContent[] {
   const out: ElementContent[] = [];
   let last = 0;
@@ -36,7 +38,6 @@ export function splitTerms(value: string, agent: Agent): ElementContent[] {
 function wrapTerms(node: Element | Root, agent: Agent) {
   node.children = node.children.flatMap((child: RootContent): RootContent[] => {
     if (child.type === 'text') return splitTerms(child.value, agent);
-    // Skip the chrome (label, copy button, collapse toggle): only the code itself is agent text.
     const cls = child.type === 'element' ? (child.properties.className as string[] | undefined) : undefined;
     if (child.type === 'element' && !cls?.includes('code-head') && !cls?.includes('code-foot'))
       wrapTerms(child, agent);
@@ -44,11 +45,6 @@ function wrapTerms(node: Element | Root, agent: Agent) {
   });
 }
 
-/**
- * Shiki transformer for per-agent fences (` ```toml agent="codex" `): the
- * block only shows while that agent is picked, and its agent terms render as
- * agent refs. Must run after `codeChrome` so the `.code-block` wrapper exists.
- */
 export function agentCode(): ShikiTransformer {
   return {
     name: 'devsandboxes:agent-code',

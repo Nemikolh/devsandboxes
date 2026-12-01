@@ -1,48 +1,31 @@
 //! The worker's end of a fleet link's `PTY` stream
 //! (docs/architecture/daemon/fleet.md, *PTY*): a terminal into a lent
 //! instance, as a session attach through its helper's `session.attach`
-//! (`HelperClient::call_with_input`, decision 13 of
-//! docs/plans/active/fleet.md: no `exec -it`, no in-container client).
+//! (`HelperClient::call_with_input`): no `exec -it`, no in-container client.
 //!
-//! The stream carries `rpc` records (`src/devsbd/rpc.rs`). The control plane's first
-//! is a `call` of [`METHOD`] whose params are the [`Header`]; then its
-//! `stdin`, `resize` and `stdin-eof` records go into the attach, and the
-//! helper's records come back unchanged: `stdout`…, then one end record,
-//! `exit` or `error`. A stream refused before the attach gets one `error`
-//! record ([`code`]). The control plane closing the stream detaches (the call is
-//! cancelled; the session runs on in the container); an attach that ends
-//! without an end record is [`code::LOST`].
+//! The stream carries `rpc` records (`src/devsbd/rpc.rs`). The control
+//! plane's first is a `call` of [`METHOD`] whose params are the [`Header`];
+//! then its `stdin`, `resize` and `stdin-eof` records go into the attach, and
+//! the helper's records come back unchanged, then one end record, `exit` or
+//! `error`. A refusal before the attach is one `error` record ([`code`]); an
+//! attach that ends without an end record is [`code::LOST`]. The control
+//! plane closing the stream detaches: the call is cancelled, the session runs
+//! on in the container.
 //!
-//! A header with `pipe` instead of `session` is a piped exec ([`Mode::Pipe`],
-//! a non-tty `exec`): no session and no helper, a `<runtime> exec` without
-//! `-t` on this host ([`runtime_exec`]) with its stdio piped. The control plane's
-//! `stdin` records go to its stdin (`stdin-eof` closes it; only when
-//! `interactive`, else its stdin is empty); its stdout and stderr come back
-//! as `stdout` and `stderr` records, then one `exit` once both are drained
-//! and it was reaped ([`exit_record`]). The control plane closing the stream first
-//! kills and reaps it, and nothing more is written.
+//! A `pipe` header is a non-tty exec: no session and no helper, a `<runtime>
+//! exec` without `-t` ([`runtime_exec`]) with its stdio piped, one `exit`
+//! once both outputs are drained and it was reaped. A session header for an
+//! instance whose helper's daemon doesn't offer `session.attach` (not root,
+//! or older) runs the helper's session client under a host pty
+//! ([`decide`], [`Terminal::Client`]), so it is resumable too. One without a
+//! helper runs a plain tty exec when it creates ([`Terminal::Tty`], not
+//! resumable: [`TTY_NOTE`] says so); an attach-only one gets `no-session`. A
+//! `service` header is the same plain tty exec into a service container the
+//! instance uses. The control plane closing first kills and reaps the
+//! runtime's exec client; a session client left in the container is displaced
+//! by the next attach.
 //!
-//! A session header for an instance whose helper's daemon doesn't offer
-//! `session.attach` (not root, or older) runs the helper's session client
-//! instead ([`decide`], [`Terminal::Client`]): `<runtime> exec -it …
-//! devsbd session new|attach` under a host pty ([`run_tty`]), what a local
-//! tty exec runs ([`client_command`]), so it is resumable too; its
-//! `no-session` / `detached` / `version` exits end the stream as the
-//! attach's error records do ([`client_exit_record`]). One without a helper
-//! runs a plain tty exec when it creates ([`Terminal::Tty`]): `<runtime>
-//! exec -it` under a host pty, not resumable (one `stderr` note says so
-//! first, [`TTY_NOTE`]); an attach-only one gets `no-session`. A header
-//! with `service` ([`Mode::Service`]) is the same plain tty exec into a
-//! service container the instance uses ([`service_container`]). The pty's
-//! output comes back as `stdout` records, the control plane's `stdin` and
-//! `resize` go into it, its exit is one `exit` record; the control plane
-//! closing first kills and reaps the runtime's exec client (a session
-//! client it leaves in the container is displaced by the next attach).
-//!
-//! [`parse_header`], [`gate`], [`decide`], [`attach_params`],
-//! [`client_command`], [`exit_record`], [`tty_exit_record`] and
-//! [`client_exit_record`] are pure (`gate` canonicalizes the header's
-//! root); [`serve`] is the I/O.
+//! Everything but [`serve`] is pure (`gate` canonicalizes the header's root).
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -62,65 +45,34 @@ use crate::serve::helper::{Call, CallError, Cancel, HelperClient, Input};
 use crate::serve::machines::cli::{DETACHED_EXIT, NO_SESSION_EXIT, VERSION_EXIT};
 use crate::state::{Instance, State};
 
-/// The header's method, and the helper's.
 pub const METHOD: &str = "session.attach";
 
-/// The `error` codes a `PTY` stream ends with besides the helper's own
-/// (`rpc::code`: `no-session`, `detached`, `version`, `bad-request`,
-/// `failed`), which are relayed as it sent them. The worker's refusals use
-/// `bad-request` and `failed` too.
 pub mod code {
     pub use crate::devsbd::rpc::code::{BAD_REQUEST, FAILED};
-    /// The header's root is outside the fleet root, or not this control plane's to
-    /// reach.
     pub const DENIED: &str = "denied";
-    /// No such root, or no lent instance by that name or id in it.
     pub const NOT_FOUND: &str = "not-found";
-    /// The instance isn't running (no live bridge to its helper).
     pub const NOT_RUNNING: &str = "not-running";
-    /// The helper stopped offering `session.attach` between the check
-    /// ([`super::decide`]) and the call.
     pub const UNSUPPORTED: &str = "unsupported";
-    /// The attach ended without an end record (the bridge to the instance
-    /// was lost): neither an exit nor a refusal; the session may live on.
     pub const LOST: &str = "lost";
 }
 
-/// How long the control plane has to send the header once it opened the stream.
 const HEADER_WAIT: Duration = Duration::from_secs(30);
 
-/// How often a piped exec is checked for its exit and the control plane's hang-up.
 const PIPE_TICK: Duration = Duration::from_millis(100);
 
-/// The most bytes one `stdout` / `stderr` record of a piped exec carries.
 const PIPE_CHUNK: usize = 64 * 1024;
 
-/// What the control plane asks: `{"root", "instance", "session", "create"?:
-/// {"argv"?}}`, `{"root", "instance", "pipe": {"argv",
-/// "interactive"?}}`, or `{"root", "instance", "service", "create":
-/// {"argv"?}}`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Header {
-    /// The instance's config root (absolute, under the fleet root).
     pub root: PathBuf,
-    /// An exact instance name or instance id.
     pub instance: String,
     pub mode: Mode,
 }
 
-/// A session attach, a piped exec, or a service terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
-    /// Session `id` (`control::valid_run_id`). `create`: `None`, attach
-    /// only; `Some(argv)`, create it running `argv` (empty: the login shell,
-    /// `SHELL_FALLBACK_CMD`) unless it exists, then attach.
     Session { id: String, create: Option<Vec<String>> },
-    /// A non-tty exec of `argv` (never empty: the control plane sends the login shell
-    /// itself), the control plane's stdin forwarded when `interactive` (`exec -i`).
     Pipe { argv: Vec<String>, interactive: bool },
-    /// A tty exec of `argv` (empty: the login shell) in the container of
-    /// service `name` that the header's instance uses; always a new
-    /// terminal (no sessions).
     Service { name: String, argv: Vec<String> },
 }
 
@@ -128,7 +80,6 @@ fn bad(message: impl Into<String>) -> Record {
     Record::error(code::BAD_REQUEST, message)
 }
 
-/// A record's name, for a refusal.
 fn kind(rec: &Record) -> &'static str {
     match rec {
         Record::Call(_) => "call",
@@ -145,8 +96,6 @@ fn kind(rec: &Record) -> &'static str {
     }
 }
 
-/// The control plane's first record as a [`Header`], or the `bad-request` to end the
-/// stream with.
 pub fn parse_header(rec: Record) -> Result<Header, Record> {
     let call = match rec {
         Record::Call(call) => call,
@@ -206,13 +155,6 @@ pub fn parse_header(rec: Record) -> Result<Header, Record> {
     Ok(Header { root, instance, mode: Mode::Session { id, create } })
 }
 
-/// The instance the header names, and its `state.toml` key: `root`
-/// confined to `reach` as `lent::confine_path` does (the fleet root or an
-/// own root under `worker`, any under `full`); the instance by exact name,
-/// else by id, among those lent (`lent::lent_instances`) whose config root
-/// is under `root`. Neither the helper nor running is checked here: a
-/// session's helper is asked ([`decide`]); a runtime exec (a pipe, a tty)
-/// says so itself.
 pub fn gate<'a>(h: &Header, state: &'a State, reach: &Reach) -> Result<(&'a str, &'a Instance), Record> {
     let root = lent::confine_path(reach, &h.root, true).map_err(|e| match e.code {
         "invalid" => bad(e.message),
@@ -229,33 +171,15 @@ pub fn gate<'a>(h: &Header, state: &'a State, reach: &Reach) -> Result<(&'a str,
     Ok((name.as_str(), instance))
 }
 
-/// How a session header's terminal runs ([`decide`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Terminal {
-    /// A session attach through the helper's daemon (`session.attach`).
     Attach,
-    /// The helper's session client through a tty exec under a host pty
-    /// ([`client_command`], [`run_tty`]): a session as a local tty exec
-    /// makes one, which needs no root daemon. For a helper whose daemon
-    /// doesn't offer `session.attach` (decision 13: it is root only; a
-    /// `containerUser` instance, or an older helper).
     Client,
-    /// A plain tty exec under a host pty ([`run_tty`]): no helper, not
-    /// resumable ([`TTY_NOTE`]).
     Tty,
 }
 
-/// The `stderr` record's text a [`Terminal::Tty`] starts with (`\r\n`: the
-/// control plane's terminal is raw by then).
 pub const TTY_NOTE: &str = "this terminal isn't resumable (no helper): a dropped link ends it\r\n";
 
-/// The terminal a session header for instance `name` gets: `create`
-/// whether it creates one; `offers` the helper's answer to whether it
-/// offers `session.attach` (`HelperClient::offers`), `None` without a
-/// helper. A helper that takes it: [`Terminal::Attach`]; one that doesn't:
-/// [`Terminal::Client`], creating or not. Without a helper a creating
-/// header falls back to [`Terminal::Tty`], an attach-only one gets
-/// `no-session` (nothing resumable exists). No bridge is `not-running`.
 pub fn decide(create: bool, offers: Option<Result<bool, CallError>>, name: &str) -> Result<Terminal, Record> {
     match offers {
         Some(Ok(true)) => Ok(Terminal::Attach),
@@ -269,10 +193,6 @@ pub fn decide(create: bool, offers: Option<Result<bool, CallError>>, name: &str)
     }
 }
 
-/// The in-container command of a [`Terminal::Client`] for session `id`:
-/// with `create`, the helper's `session new` running it (empty: the login
-/// shell), which attaches instead to a live `id`; without, `session
-/// attach`. What a local tty exec runs (`exec::session_new_command`).
 pub fn client_command(id: &str, create: Option<&[String]>) -> Vec<String> {
     match create {
         Some(argv) => session_new_command(id, &or_shell(argv)),
@@ -280,7 +200,6 @@ pub fn client_command(id: &str, create: Option<&[String]>) -> Vec<String> {
     }
 }
 
-/// The refusal for a helper call that couldn't be made.
 fn refusal(e: CallError, name: &str) -> Record {
     match e {
         CallError::NoBridge(_) => {
@@ -291,10 +210,6 @@ fn refusal(e: CallError, name: &str) -> Record {
     }
 }
 
-/// The container of service `service` that lent instance `name` uses: the
-/// config read from the instance's own config root (`gate` put it under
-/// the header's), named as the forwards name it
-/// (`port::service_container_for`), never by the control plane.
 pub fn service_container(instance: &Instance, name: &str, state: &State, service: &str) -> Result<String, Record> {
     let failed = |e: anyhow::Error| Record::error(code::FAILED, format!("{e:#}"));
     let dir = instance
@@ -307,17 +222,11 @@ pub fn service_container(instance: &Instance, name: &str, state: &State, service
         .map_err(|e| Record::error(code::NOT_FOUND, e))
 }
 
-/// `session.attach`'s params (devsbd's `rpc_sessions`) for session `id`:
-/// `{id, create?: {argv, cwd, env, user?}}`, `create` as an exec into
-/// `instance` runs (`exec::exec_context`: workspace, remote user, env with
-/// `SSH_AUTH_SOCK`; `host_agent` as there).
 pub fn attach_params(id: &str, create: Option<&[String]>, instance: &Instance, host_agent: bool) -> Obj {
     let params = Obj::new().with("id", id);
     let Some(argv) = create else { return params };
     let argv = if argv.is_empty() { SHELL_FALLBACK_CMD.iter().map(|s| s.to_string()).collect() } else { argv.to_vec() };
     let ctx = exec_context(instance, host_agent);
-    // `with` replaces a repeated name (the decoder refuses repeats), the
-    // later one winning as with repeated `-e`s.
     let env = ctx.env.iter().fold(Obj::new(), |env, (k, v)| env.with(k, v.as_str()));
     let mut create = Obj::new().with("argv", argv).with("cwd", ctx.cwd).with("env", env);
     if let Some(user) = ctx.user {
@@ -326,23 +235,13 @@ pub fn attach_params(id: &str, create: Option<&[String]>, instance: &Instance, h
     params.with("create", create)
 }
 
-/// What a worker's exec runs in.
 pub enum Target<'a> {
-    /// Instance `instance`, as a local `exec` (`-i` when `interactive`, `-t`
-    /// when `tty`; `host_agent` as `exec_argv_with` takes it).
     Instance { instance: &'a Instance, interactive: bool, tty: bool, argv: &'a [String], host_agent: bool },
-    /// A service container, as the dashboard's local service tab: `-i -t`.
     Service { container: &'a str, argv: &'a [String] },
 }
 
-/// The argv (program first) of an exec into a [`Target`]: a piped exec's
-/// and a tty one's. [`runtime_exec`] in the daemon; tests run a program of
-/// their own.
 pub type ExecCommand = fn(&Target) -> Vec<String>;
 
-/// The runtime's `exec` into `t`: for an instance, the argv a local `exec`
-/// builds (`exec::exec_argv_with`); for a service, `exec -i -t <container>
-/// <argv…>`.
 pub fn runtime_exec(t: &Target) -> Vec<String> {
     let mut argv = vec![crate::runtime::backend().bin().to_string()];
     match t {
@@ -357,13 +256,10 @@ pub fn runtime_exec(t: &Target) -> Vec<String> {
     argv
 }
 
-/// `argv`, or the login shell (`SHELL_FALLBACK_CMD`) when it is empty.
 fn or_shell(argv: &[String]) -> Vec<String> {
     if argv.is_empty() { SHELL_FALLBACK_CMD.iter().map(|s| s.to_string()).collect() } else { argv.to_vec() }
 }
 
-/// The `exit` record of a piped exec that ended with `status`: its code, or
-/// the signal that killed it.
 pub fn exit_record(status: ExitStatus) -> Record {
     use std::os::unix::process::ExitStatusExt;
     Record::Exit(match (status.code(), status.signal()) {
@@ -373,9 +269,6 @@ pub fn exit_record(status: ExitStatus) -> Record {
     })
 }
 
-/// The `exit` record of a tty exec that ended with `status`: its code, or
-/// the signal that killed it (portable-pty keeps only the signal's
-/// `strsignal` name, [`signal_number`] maps it back).
 pub fn tty_exit_record(status: &portable_pty::ExitStatus) -> Record {
     Record::Exit(match status.signal() {
         Some(name) => signal_number(name).map(Exit::Signal).unwrap_or(Exit::Code(i32::try_from(status.exit_code()).unwrap_or(1))),
@@ -383,14 +276,6 @@ pub fn tty_exit_record(status: &portable_pty::ExitStatus) -> Record {
     })
 }
 
-/// The last record of a [`Terminal::Client`] that ended with `status`: the
-/// session client's `NO_SESSION_EXIT` / `DETACHED_EXIT` / `VERSION_EXIT`
-/// as the `no-session` / `detached` / `version` error a
-/// [`Terminal::Attach`] ends with, so the caller (`pty_client::exit_of`)
-/// treats both alike; anything else as [`tty_exit_record`]. The message is
-/// empty: the client already printed its note into the pty, which the
-/// caller got as `stdout`. A program's own 250-252 read as those, as for a
-/// local session exec.
 pub fn client_exit_record(status: &portable_pty::ExitStatus) -> Record {
     let code = match i32::try_from(status.exit_code()) {
         _ if status.signal().is_some() => None,
@@ -405,22 +290,16 @@ pub fn client_exit_record(status: &portable_pty::ExitStatus) -> Record {
     }
 }
 
-/// The signal `strsignal` names `name` (portable-pty's `Signal <n>` for one
-/// it doesn't).
 fn signal_number(name: &str) -> Option<i32> {
     if let Some(n) = name.strip_prefix("Signal ") {
         return n.parse().ok();
     }
     (1..65).find(|&n| {
-        // SAFETY: `strsignal` returns a NUL-terminated string (or null),
-        // read at once, before another call could reuse its buffer.
         let s = unsafe { libc::strsignal(n) };
         !s.is_null() && unsafe { std::ffi::CStr::from_ptr(s) }.to_string_lossy() == name
     })
 }
 
-/// A program on a host pty: the master (for `resize`), the child, the
-/// pty's read half and write half.
 pub struct Tty {
     master: Box<dyn portable_pty::MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
@@ -428,41 +307,25 @@ pub struct Tty {
     writer: Box<dyn Write + Send>,
 }
 
-/// Spawn `argv` on a fresh host pty (80×24 until the control plane's first `resize`),
-/// as the dashboard's terminal tabs do (`tui::term`).
 pub fn spawn_tty(argv: Vec<String>) -> anyhow::Result<Tty> {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
     let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })?;
     let mut cmd = CommandBuilder::from_argv(argv.into_iter().map(Into::into).collect());
-    // Only the runtime client sees it, as in a dashboard tab.
     cmd.env("TERM", "xterm-256color");
     let child = pair.slave.spawn_command(cmd)?;
-    // Only the child holds the slave: its exit ends the reader.
     drop(pair.slave);
     let reader = pair.master.try_clone_reader()?;
     let writer = pair.master.take_writer()?;
     Ok(Tty { master: pair.master, child, reader, writer })
 }
 
-/// What a stream's header started.
 enum Started {
     Attach(Call, Input),
     Pipe(Child),
-    /// A tty exec, the note to send before its output, and its last
-    /// record ([`tty_exit_record`], [`client_exit_record`]).
     Tty(Tty, Option<String>, EndOf),
 }
 
-/// Serve one `PTY` stream, `link` the worker's end, to its end (see the
-/// module doc). `files` are this host's (its `state.toml`, and what the
-/// peer's [`Reach`] is read from), `peer` the link's;
-/// `host_agent` probes for a host ssh-agent (`exec::has_host_agent`);
-/// `exec` builds a piped or tty exec's argv ([`runtime_exec`]). Refusals
-/// with `denied` are logged. A stream that started (any mode, a service
-/// terminal's through its instance) is its instance's latest attach in
-/// `attaches`, from `peer` (the proven origin of a routed stream), until it
-/// ends: where that instance's opens go.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the pty link's handler needs the helper, files, peer, attaches and the injectable agent and exec hooks")]
 pub fn serve(
     link: Stream,
     helper: &HelperClient,
@@ -484,10 +347,6 @@ pub fn serve(
     };
     match started {
         Ok((started, instance_id)) => {
-            // A terminal only: a piped exec (a script's, an agent's) is no
-            // user at the instance, and its origin records no attach of its
-            // own (`machines::cli::records_attach`), so it would only route
-            // opens to a member that refuses them.
             let _attach = (!matches!(started, Started::Pipe(_)))
                 .then(|| attaches.begin_in(&instance_id, Origin::Member(peer.name.clone())));
             match started {
@@ -508,10 +367,7 @@ pub fn serve(
     let _ = link.shutdown(Shutdown::Both);
 }
 
-/// Header, gate, then the call (the attach and its input), the piped
-/// exec's spawn or the tty exec's, with the instance's `instance_id`; or
-/// the `error` to end the stream with.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "decodes the first record, then needs everything `start_in` does")]
 fn start(
     first: Record,
     link: &Stream,
@@ -534,8 +390,7 @@ fn start(
     start_in(&h, &state, name, instance, link, helper, host_agent, exec, caller).map(|s| (s, id))
 }
 
-/// [`start`] past the gate: what instance `name` runs for header `h`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the header, the resolved instance and the hooks to start its session")]
 fn start_in(
     h: &Header,
     state: &State,
@@ -585,7 +440,6 @@ fn start_in(
         return tty(exec(&target), note, end);
     }
     let params = attach_params(id, create.as_deref(), instance, host_agent());
-    // While it queues: whether the control plane closed its end.
     let abandoned = || crate::serve::daemon::hung_up(link, Duration::ZERO);
     let (call, input) = helper.call_with_input(&instance.container, METHOD, params, Obj::new(), caller, &abandoned).map_err(|e| match e {
         CallError::NoBridge(_) | CallError::Unsupported(_) => refusal(e, name),
@@ -595,17 +449,11 @@ fn start_in(
     Ok(Started::Attach(call, input))
 }
 
-/// A piped exec to its end: the control plane's input into its stdin and its stdout
-/// and stderr out as records, each on a thread of its own; once it exited
-/// and both pipes are drained, its `exit` record. The control plane hanging up first
-/// (`feed_pipe` reads the stream's end, or a peek between waits does)
-/// kills and reaps it, and nothing more is written.
 fn run_pipe(link: &Stream, mut child: Child) {
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    // One writer at a time: a record is one write, never interleaved.
-    let writer = Mutex::new(());
+    let one_writer_at_a_time = Mutex::new(());
     let send = |rec: &Record| {
-        let _turn = writer.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = one_writer_at_a_time.lock().unwrap_or_else(|e| e.into_inner());
         rpc::write_record(&mut &*link, rec).is_ok()
     };
     let done = AtomicBool::new(false);
@@ -646,28 +494,18 @@ fn run_pipe(link: &Stream, mut child: Child) {
             send(&last);
         }
         done.store(true, Ordering::SeqCst);
-        // Ends `feed_pipe`'s read.
         let _ = link.shutdown(Shutdown::Both);
     });
 }
 
-/// How a tty exec's exit becomes its last record.
 type EndOf = fn(&portable_pty::ExitStatus) -> Record;
 
-/// A tty exec to its end: `note` first (as a `stderr` record), then the
-/// pty's output as `stdout` records on a thread of its own, the control plane's
-/// `stdin` into the pty and its `resize`s onto it on another; once the
-/// child exited and the output is drained, its last record (`end`:
-/// [`tty_exit_record`], [`client_exit_record`]). The control plane hanging
-/// up first kills (SIGHUP, then SIGKILL: portable-pty's `kill`) and reaps
-/// it, and nothing more is written.
 fn run_tty(link: &Stream, tty: Tty, note: Option<&str>, end: EndOf) {
     let Tty { master, mut child, reader, writer } = tty;
     let master = Mutex::new(master);
-    // One writer at a time: a record is one write, never interleaved.
-    let turn = Mutex::new(());
+    let one_writer_at_a_time = Mutex::new(());
     let send = |rec: &Record| {
-        let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = one_writer_at_a_time.lock().unwrap_or_else(|e| e.into_inner());
         rpc::write_record(&mut &*link, rec).is_ok()
     };
     if let Some(note) = note {
@@ -693,7 +531,6 @@ fn run_tty(link: &Stream, tty: Tty, note: Option<&str>, end: EndOf) {
                 break Err(std::io::Error::other("the caller hung up"));
             }
         };
-        // The child gone, its pty's last bytes, then the read's end.
         let _ = out.join();
         if !gone.load(Ordering::SeqCst) {
             let last = match ended {
@@ -707,23 +544,13 @@ fn run_tty(link: &Stream, tty: Tty, note: Option<&str>, end: EndOf) {
             send(&last);
         }
         done.store(true, Ordering::SeqCst);
-        // Ends `feed_tty`'s read.
         let _ = link.shutdown(Shutdown::Both);
-        // Only now, the child reaped: dropping the writer types `\n` and
-        // EOF into the pty (portable-pty's `UnixMasterWriter`), which the
-        // runtime's raw exec client would relay to the program, ending a
-        // session's shell on every hang-up.
         if let Some(feeder) = feeder {
             drop(feeder.join());
         }
     });
 }
 
-/// The control plane's records into a tty exec until the control plane closes its end, which
-/// flags `gone` unless the exec is over (`done`): `stdin` to the pty,
-/// `resize` onto it. `stdin-eof` is ignored (a terminal has no end of its
-/// own to give), as is anything else. Returns `writer` undropped, for
-/// [`run_tty`] to drop once the child is gone.
 fn feed_tty(
     mut reader: Stream,
     mut writer: Box<dyn Write + Send>,
@@ -751,8 +578,6 @@ fn feed_tty(
     }
 }
 
-/// One of a piped exec's outputs to its end, each read as one `wrap`
-/// record, until the control plane refuses a write (a tty's too).
 fn drain(mut r: impl Read, wrap: fn(Vec<u8>) -> Record, send: &(dyn Fn(&Record) -> bool + Sync)) {
     let mut buf = vec![0u8; PIPE_CHUNK];
     loop {
@@ -769,10 +594,6 @@ fn drain(mut r: impl Read, wrap: fn(Vec<u8>) -> Record, send: &(dyn Fn(&Record) 
     }
 }
 
-/// The control plane's records into a piped exec's `stdin` (`None`: not interactive,
-/// its input ignored) until the control plane closes its end, which flags `gone`
-/// unless the exec is over (`done`). `stdin-eof`, or a write the exec
-/// refuses, closes its stdin.
 fn feed_pipe(mut reader: Stream, mut stdin: Option<std::process::ChildStdin>, done: &AtomicBool, gone: &AtomicBool) {
     loop {
         match rpc::read_record(&mut reader) {
@@ -795,15 +616,10 @@ fn feed_pipe(mut reader: Stream, mut stdin: Option<std::process::ChildStdin>, do
     }
 }
 
-/// The attach's last record.
 fn is_end(rec: &Record) -> bool {
     matches!(rec, Record::Exit(_) | Record::Error { .. } | Record::Result(_))
 }
 
-/// Relay until the attach ends: the control plane's records into `input` on a thread
-/// of their own, the call's records back to the control plane, unchanged, up to and
-/// including its end record. The control plane closing its end cancels the call; a
-/// call that ends without an end record is answered with [`code::LOST`].
 fn pump(link: &Stream, mut call: Call, input: Input) {
     let done = AtomicBool::new(false);
     let gone = AtomicBool::new(false);
@@ -817,8 +633,6 @@ fn pump(link: &Stream, mut call: Call, input: Input) {
             match call.next() {
                 Ok(Some(rec)) => {
                     let end = is_end(&rec);
-                    // A failed write: the control plane is gone; dropping the call
-                    // (unfinished) cancels it.
                     if rpc::write_record(&mut &*link, &rec).is_err() || end {
                         break None;
                     }
@@ -832,14 +646,10 @@ fn pump(link: &Stream, mut call: Call, input: Input) {
             let _ = rpc::write_record(&mut &*link, &rec);
         }
         done.store(true, Ordering::SeqCst);
-        // Ends `feed`'s read.
         let _ = link.shutdown(Shutdown::Both);
     });
 }
 
-/// The control plane's records into the attach until the control plane closes its end (or
-/// sends something undecodable), which cancels the call unless it is over.
-/// Records other than input are ignored, as the helper ignores them.
 fn feed(mut reader: Stream, mut input: Input, done: &AtomicBool, gone: &AtomicBool, cancel: &Cancel) {
     loop {
         let sent = match rpc::read_record(&mut reader) {
@@ -855,7 +665,6 @@ fn feed(mut reader: Stream, mut input: Input, done: &AtomicBool, gone: &AtomicBo
                 return;
             }
         };
-        // The call's stream is gone: it's ending, `pump` answers.
         if sent.is_err() {
             return;
         }
@@ -982,8 +791,6 @@ mod tests {
         assert_eq!(rpc::read_record(&mut &rec.encode()[..]).unwrap(), Some(rec), "as rpc carries it");
     }
 
-    /// `state.toml` text: `web-1` lent (under `cfg`, with a helper), `bare`
-    /// lent without one, `own` outside the fleet root.
     fn state_with(base: &Path, root: &Path) -> State {
         let inst = |name: &str, dir: &Path, helper: bool| {
             format!(
@@ -1017,7 +824,6 @@ mod tests {
         let cfg = root.join("cfg");
         let h = |root: &Path, instance: &str| Header { root: root.to_path_buf(), instance: instance.into(), mode: session(None) };
         let reach = |own: &[PathBuf]| Reach { trust: crate::worker_policy::Trust::Worker, fleet_root: Some(root.clone()), own: own.iter().cloned().collect() };
-        // An own root reaches its instances, exactly.
         let mine = b.join("mine");
         std::fs::create_dir_all(mine.join("nested")).unwrap();
         let with_own = reach(&[mine.clone()]);
@@ -1049,12 +855,10 @@ mod tests {
     fn a_helper_that_cant_attach_runs_its_session_client() {
         assert_eq!(decide(true, Some(Ok(true)), "w"), Ok(Terminal::Attach));
         assert_eq!(decide(false, Some(Ok(true)), "w"), Ok(Terminal::Attach), "an attach is the helper's");
-        // Not root (or an older helper): the session client, creating or not.
         for create in [true, false] {
             assert_eq!(decide(create, Some(Ok(false)), "w"), Ok(Terminal::Client));
             assert_eq!(decide(create, Some(Err(CallError::Unsupported("c".into()))), "w"), Ok(Terminal::Client), "an older helper");
         }
-        // No helper: a plain tty; attach only, nothing resumable exists.
         assert_eq!(decide(true, None, "w"), Ok(Terminal::Tty));
         let Err(Record::Error { code, message }) = decide(false, None, "w") else { panic!() };
         assert_eq!(code, rpc::code::NO_SESSION);
@@ -1102,7 +906,6 @@ mod tests {
         assert_eq!(svc, [bin.as_str(), "exec", "-i", "-t", "devsandbox-svc-p-db", "ls"]);
         assert_eq!(or_shell(&[]), SHELL_FALLBACK_CMD);
 
-        // A session client's: what a local tty exec of a session runs.
         let client = |create: Option<&[String]>| {
             runtime_exec(&Target::Instance { instance: inst, interactive: true, tty: true, argv: &client_command(SESSION, create), host_agent: false })
         };
@@ -1132,7 +935,6 @@ mod tests {
         assert_eq!(c.str("cwd"), Some("/workspaces/web-1"));
         assert_eq!(c.str("user"), Some("vscode"));
         assert_eq!(c.map("env").unwrap(), [("A".to_string(), "1".to_string()), ("SSH_AUTH_SOCK".into(), "/ssh-agent".into())], "one each, the agent's last");
-        // What the helper decodes: env sits at the RPC JSON's depth cap.
         let rec = Record::Call(RpcCall { method: METHOD.into(), params: p, meta: Obj::new() });
         assert_eq!(rpc::read_record(&mut &rec.encode()[..]).unwrap(), Some(rec));
 
@@ -1142,11 +944,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&b);
     }
 
-    /// A container's helper for [`serve`]: `rpc.methods` offering
-    /// `session.attach`; the attach sends its params' `id` and `create`'s
-    /// `cwd` as `stdout`, then `stdin` back as `stdout`, a `resize` as
-    /// `stdout` `<cols>x<rows>`, `exit 7` at `stdin-eof`. Session
-    /// `1700000000-0105` (lost) sends one `stdout` and closes without an end.
     fn sessions(s: UnixStream) {
         let mut r = &s;
         let Ok(Some(Record::Call(call))) = rpc::read_record(&mut r) else { return };
@@ -1170,7 +967,6 @@ mod tests {
                         Ok(Some(Record::Resize { cols, rows })) => Record::Stdout(format!("{cols}x{rows}").into_bytes()),
                         Ok(Some(Record::StdinEof)) => Record::Exit(Exit::Code(7)),
                         Ok(Some(_)) => continue,
-                        // The caller hung up: detached.
                         _ => return,
                     };
                     let last = matches!(rec, Record::Exit(_));
@@ -1188,7 +984,6 @@ mod tests {
         let _ = std::io::copy(&mut r, &mut std::io::sink());
     }
 
-    /// A non-root helper: offers nothing of the sessions.
     fn not_root(s: UnixStream) {
         let mut r = &s;
         let Ok(Some(Record::Call(_))) = rpc::read_record(&mut r) else { return };
@@ -1209,7 +1004,6 @@ mod tests {
         }
     }
 
-    /// The config at `cfg`: sandbox `web` (every instance's) uses `db`.
     const CONFIG: &str = "[services.db]\nimage = \"postgres\"\nscope = \"isolated\"\n\n\
                           [services.cache]\nimage = \"redis\"\nscope = \"global\"\n\n\
                           [sandbox.web]\nimage = \"node\"\nservices = [\"db\"]\n";
@@ -1223,11 +1017,9 @@ mod tests {
         let fake = Fake::default();
         fake.add("devsandbox-web-1", caps::RPC, 1, sessions);
         let helper = HelperClient::new(fake.clone(), log);
-        // `bare` has no helper in `state.toml`; `own` isn't lent.
         World { state: base.join("state.toml"), base, root, helper, attaches: Attaches::default() }
     }
 
-    /// The control plane's end of a stream served on a thread, its header sent.
     fn open(w: &World, header: Record, helper: HelperClient) -> (UnixStream, std::thread::JoinHandle<()>) {
         let (control_plane, ours) = UnixStream::pair().unwrap();
         let peer = Peer { name: "me@control_plane".into(), fleet_root: Some(w.root.clone()), env: None, agent: None, key: None, introduced_by: None };
@@ -1283,8 +1075,6 @@ mod tests {
         assert!(matches!(rpc::read_record(&mut &control_plane), Ok(Some(Record::Stdout(_)))), "attached");
         assert_eq!(attached(&w, "id-web-1"), Some(Origin::Member("me@control_plane".into())), "during the stream");
         assert!(w.attaches.live_in("id-web-1"));
-        // A local attach begins later: the latest, and the stream's end
-        // doesn't clobber it.
         let here = w.attaches.begin_in("id-web-1", Origin::Here);
         rpc::write_record(&mut &control_plane, &Record::StdinEof).unwrap();
         rest(&control_plane);
@@ -1292,7 +1082,6 @@ mod tests {
         assert_eq!(attached(&w, "id-web-1"), Some(Origin::Here));
         drop(here);
 
-        // A service terminal counts too; a pipe and a refusal don't.
         let (control_plane, t) = open(&w, pipe_header(&w, "bare", "exit 0", false), w.helper.clone());
         rest(&control_plane);
         t.join().unwrap();
@@ -1320,8 +1109,6 @@ mod tests {
         assert_eq!(recs.len(), 2, "{recs:?}");
         assert!(matches!(&recs[1], Record::Error { code, .. } if code == code::LOST), "{recs:?}");
 
-        // The control plane closes mid-attach: the call is cancelled (the session
-        // detaches and runs on), nothing more is written.
         let (control_plane, t) = open(&w, create_header(&w, "1700000000-0106"), w.helper.clone());
         assert!(matches!(rpc::read_record(&mut &control_plane), Ok(Some(Record::Stdout(_)))));
         drop(control_plane);
@@ -1329,10 +1116,6 @@ mod tests {
         assert!(logged("helper devsandbox-web-1: session.attach from fleet control plane me@control_plane: cancelled ("));
     }
 
-    /// The tests' exec: `sh -c <argv[0]>` on this host; into a service,
-    /// its container's name echoed first. A session client: `session new`
-    /// runs its command's `argv[0]` (after a `new <id>` line), `session
-    /// attach` says `attach <id>` and exits `DETACHED_EXIT`.
     fn sh(t: &Target) -> Vec<String> {
         let script = match t {
             Target::Instance { argv, .. } if argv[0] == crate::devsbd::BIN => match &argv[1..] {
@@ -1352,7 +1135,6 @@ mod tests {
         header(Obj::new().with("root", cfg.to_str().unwrap()).with("instance", instance).with("pipe", pipe))
     }
 
-    /// The `stdout` and `stderr` bytes of `recs`, and their last record.
     fn split(recs: &[Record]) -> (String, String, Option<Record>) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         for rec in recs {
@@ -1368,9 +1150,7 @@ mod tests {
     #[test]
     fn a_pipe_splits_its_outputs_and_ends_with_its_exit() {
         let w = world("pipe-out");
-        // `bare` has no helper: a pipe doesn't need one.
         let (control_plane, t) = open(&w, pipe_header(&w, "bare", "echo out; echo err >&2; cat; exit 5", false), w.helper.clone());
-        // It may be over already: the write's outcome doesn't matter.
         let _ = rpc::write_record(&mut &control_plane, &Record::Stdin(b"ignored\n".to_vec()));
         let recs = rest(&control_plane);
         t.join().unwrap();
@@ -1407,7 +1187,6 @@ mod tests {
         drop(control_plane);
         t.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(10), "killed, not waited out");
-        // SAFETY: signal 0 only checks the pid; reaped, it's gone.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "killed and reaped");
     }
 
@@ -1431,14 +1210,11 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         assert_eq!(refusal(header(base(other.to_str().unwrap()).with("instance", "own")), w.helper.clone()), code::DENIED);
         assert!(logged("fleet: refused a PTY stream from me@control_plane"));
-        // An own root's instance is reached (its helper isn't running here).
         let mine = w.base.join("mine");
         std::fs::create_dir_all(&mine).unwrap();
         assert_eq!(refusal(header(base(mine.to_str().unwrap()).with("instance", "own")), w.helper.clone()), code::NOT_RUNNING);
-        // Attach only, without a helper that attaches: nothing to resume.
         assert_eq!(refusal(header(base(cfg).with("instance", "bare")), w.helper.clone()), rpc::code::NO_SESSION);
 
-        // Not running: no bridge.
         let none = HelperClient::new(Fake::default(), log);
         assert_eq!(refusal(header(base(cfg)), none), code::NOT_RUNNING);
 
@@ -1493,10 +1269,8 @@ mod tests {
         let (out, err, last) = run(tty_header(&w, "web-1", "echo ok"));
         assert!(out.contains(&format!("new {SESSION}")) && out.contains("ok"), "{out:?}");
         assert_eq!((err.as_str(), last), ("", Some(Record::Exit(Exit::Code(0)))), "no note: it is a session");
-        // The client's own codes end it as an attach would.
         let (_, _, last) = run(tty_header(&w, "web-1", &format!("exit {VERSION_EXIT}")));
         assert_eq!(last, Some(Record::error(rpc::code::VERSION, "")));
-        // Attach only: the client's `session attach`, not a refusal.
         let (out, _, last) = run(header(base(w.root.join("cfg").to_str().unwrap())));
         assert!(out.contains(&format!("attach {SESSION}")), "{out:?}");
         assert_eq!(last, Some(Record::error(rpc::code::DETACHED, "")));
@@ -1505,10 +1279,6 @@ mod tests {
     #[test]
     fn a_hang_up_kills_the_tty() {
         let w = world("tty-hup");
-        // `read` ends only if the hang-up types a line or EOF into the pty,
-        // which a session client would relay to its program. HUP ignored:
-        // only the SIGKILL after portable-pty's grace ends it, time enough
-        // for `touch`.
         let typed = w.base.join("typed");
         let script = format!("trap '' HUP; echo $$; read x; touch {}; exec sleep 30", typed.display());
         let (control_plane, t) = open(&w, tty_header(&w, "bare", &script), w.helper.clone());
@@ -1527,7 +1297,6 @@ mod tests {
         drop(control_plane);
         t.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(10), "killed, not waited out");
-        // SAFETY: signal 0 only checks the pid; reaped, it's gone.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "killed and reaped");
         assert!(!typed.exists(), "nothing typed into the pty on the hang-up");
     }
@@ -1549,13 +1318,6 @@ mod tests {
         assert_eq!(last, Some(Record::Exit(Exit::Code(4))));
     }
 
-    /// A [`Terminal::Client`] for real, as a worker runs it for a
-    /// `containerUser` instance: the helper installed in an alpine container,
-    /// the session client run as `nobody` (no root daemon involved) through
-    /// `runtime_exec` under a host pty ([`run_tty`]). The caller hanging up
-    /// kills the runtime's exec client; an attach-only one reaches the same
-    /// program (its pid), a second attach takes over (`detached`, the
-    /// client's own note as output), and the program's exit ends the last.
     #[test_utils::docker_test(helper)]
     fn a_session_client_outlives_its_callers_hang_up_with_docker() -> Result<(), &'static str> {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -1588,7 +1350,6 @@ mod tests {
                 control_plane.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
                 (control_plane, t)
             };
-            // The pty's output until it holds `needle`.
             let until = |mut s: &UnixStream, needle: &str| {
                 let mut out = String::new();
                 while !out.contains(needle) {
@@ -1601,13 +1362,9 @@ mod tests {
             };
             let say = |s: &UnixStream, text: &str| rpc::write_record(&mut &*s, &Record::Stdin(text.as_bytes().to_vec())).unwrap();
 
-            // Answers each line with its pid, so later attaches can tell they
-            // reached the same program.
             let program = vec!["sh".to_string(), "-c".into(), "while read l; do echo \"got $l $$.\"; done".into()];
             let (first, t) = open(Some(&program));
             say(&first, "zero\n");
-            // The hang-up must type nothing into the pty: an EOF would
-            // reach the program through the raw client and end it.
             let out = until(&first, ".\r\n");
             let pid = out.split("got zero ").nth(1).and_then(|r| r.split('.').next()).unwrap_or_else(|| panic!("{out:?}")).to_string();
             let started = std::time::Instant::now();
@@ -1627,7 +1384,6 @@ mod tests {
 
             say(&b, "two\n");
             until(&b, &format!("got two {pid}."));
-            // Ctrl-D: `read` sees its end, the program exits 0.
             say(&b, "\x04");
             let rest_b = rest(&b);
             tb.join().unwrap();

@@ -10,6 +10,16 @@
 //! it), and refuses to touch an already-installed unit. Like the
 //! `#[test_utils::*]` gates (which this crate can't reach), an unmet
 //! requirement skips locally and fails on CI.
+//!
+//! The scratch root is short (macOS caps socket paths at 104 bytes), holds the
+//! XDG data/state that `install` captures into the unit, and the binary lives
+//! in a dir needing systemd's quoting and specifier escapes. Respawn waits
+//! outlast systemd's `RestartSec=5` and launchd's 10 s throttle. A handoff
+//! exits 0 and the manager must leave it down: the newer client restarts the
+//! unit itself, which the test's hello doesn't. Install brings a stopped unit
+//! back and restarts a running one.
+//! `$XDG_RUNTIME_DIR` is not overridden (systemctl needs the real one), so
+//! the socket lands there, else in the state dir.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::io::{BufRead, BufReader, Write};
@@ -22,8 +32,7 @@ const OPT_IN: &str = "DEVSANDBOX_SERVICE_MANAGER_E2E";
 const SYSTEMD_UNIT: &str = "devsandbox.service";
 const LAUNCHD_LABEL: &str = "dev.devsandbox.serve";
 
-/// Longer than systemd's `RestartSec=5` and launchd's 10 s respawn throttle.
-const RESPAWN_WAIT: Duration = Duration::from_secs(30);
+const RESPAWN_WAIT_PAST_THROTTLE: Duration = Duration::from_secs(30);
 
 #[test]
 fn serve_install_runs_under_the_real_service_manager() {
@@ -40,7 +49,6 @@ fn on_ci() -> bool {
     std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
 }
 
-/// The user's service manager, as the test sees it.
 struct Manager {
     uid: u32,
     unit: PathBuf,
@@ -48,7 +56,6 @@ struct Manager {
 
 impl Manager {
     fn probe() -> Result<Self, String> {
-        // SAFETY: getuid has no preconditions and cannot fail.
         let uid = unsafe { libc::getuid() };
         let home = PathBuf::from(std::env::var_os("HOME").ok_or("$HOME is unset")?);
         let unit = if cfg!(target_os = "linux") {
@@ -76,7 +83,6 @@ impl Manager {
         format!("gui/{}/{LAUNCHD_LABEL}", self.uid)
     }
 
-    /// The managed daemon's pid, if it runs.
     fn pid(&self) -> Option<u32> {
         if cfg!(target_os = "linux") {
             let out = stdout("systemctl", &["--user", "show", "-p", "MainPID", "--value", SYSTEMD_UNIT]);
@@ -87,7 +93,6 @@ impl Manager {
         }
     }
 
-    /// After a clean exit: stopped, and not as a failure.
     fn assert_stopped_cleanly(&self) {
         if cfg!(target_os = "linux") {
             let state = stdout("systemctl", &["--user", "show", "-p", "ActiveState,SubState", SYSTEMD_UNIT]);
@@ -99,7 +104,6 @@ impl Manager {
         }
     }
 
-    /// After `serve uninstall`: the manager no longer knows the unit.
     fn assert_unloaded(&self) {
         if cfg!(target_os = "linux") {
             let load = stdout("systemctl", &["--user", "show", "-p", "LoadState", "--value", SYSTEMD_UNIT]);
@@ -110,7 +114,6 @@ impl Manager {
         }
     }
 
-    /// The manager's own linter accepts the unit file.
     fn lint(&self) -> Result<(), String> {
         let unit = self.unit.to_str().unwrap();
         let out = if cfg!(target_os = "linux") {
@@ -124,7 +127,6 @@ impl Manager {
     }
 }
 
-/// Run `program`; not installed is an environment problem.
 fn tool(program: &str, args: &[&str]) -> Result<Output, String> {
     Command::new(program).args(args).output().map_err(|e| format!("cannot run `{program}`: {e}"))
 }
@@ -133,8 +135,6 @@ fn stdout(program: &str, args: &[&str]) -> String {
     String::from_utf8_lossy(&tool(program, args).unwrap().stdout).into_owned()
 }
 
-/// The devsandbox under test, with its XDG data/state (which `install`
-/// captures into the unit) under `root`.
 struct Sandbox {
     root: PathBuf,
     exe: PathBuf,
@@ -161,8 +161,7 @@ impl Sandbox {
         format!("serve.log:\n{}", std::fs::read_to_string(log).unwrap_or_default())
     }
 
-    /// A hello as `version`: `Some(handoff)` when a daemon answers.
-    fn hello(&self, version: &str) -> Option<bool> {
+    fn handoff_in_reply_to_hello(&self, version: &str) -> Option<bool> {
         let stream = UnixStream::connect(&self.socket).ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut w = stream.try_clone().unwrap();
@@ -174,14 +173,13 @@ impl Sandbox {
     }
 
     fn answers(&self) -> bool {
-        self.hello(env!("CARGO_PKG_VERSION")).is_some()
+        self.handoff_in_reply_to_hello(env!("CARGO_PKG_VERSION")).is_some()
     }
 }
 
-/// Uninstalls and removes the scratch dir even when an assertion fails.
-struct Cleanup<'a>(&'a Sandbox);
+struct UninstallOnDrop<'a>(&'a Sandbox);
 
-impl Drop for Cleanup<'_> {
+impl Drop for UninstallOnDrop<'_> {
     fn drop(&mut self) {
         let _ = self.0.devsandbox(&["serve", "uninstall"]);
         let _ = std::fs::remove_dir_all(&self.0.root);
@@ -205,22 +203,18 @@ fn e2e() -> Result<(), String> {
         return Err(format!("{} is already installed; not replacing it", m.unit.display()));
     }
 
-    // A short root (macOS caps socket paths at 104 bytes) and a binary path
-    // that needs systemd's quoting and specifier escapes.
-    let root = PathBuf::from(format!("/tmp/dsv-sm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let bin = root.join("bin 100% $HOME");
-    std::fs::create_dir_all(&bin).unwrap();
-    let exe = bin.join("devsandbox");
+    let short_root = PathBuf::from(format!("/tmp/dsv-sm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&short_root);
+    let bin_dir_needing_unit_escapes = short_root.join("bin 100% $HOME");
+    std::fs::create_dir_all(&bin_dir_needing_unit_escapes).unwrap();
+    let exe = bin_dir_needing_unit_escapes.join("devsandbox");
     std::fs::copy(env!("CARGO_BIN_EXE_devsandbox"), &exe).unwrap();
-    // Where the binary puts it: `$XDG_RUNTIME_DIR` (not overridden, systemctl
-    // needs the real one), else the state dir.
-    let socket_dir = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|r| r.is_absolute()) {
+    let socket_dir_the_binary_picks = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|r| r.is_absolute()) {
         Some(runtime) => runtime.join("devsandbox"),
-        None => root.join("state dir/devsandbox"),
+        None => short_root.join("state dir/devsandbox"),
     };
-    let sb = Sandbox { root, exe, socket: socket_dir.join("serve.sock") };
-    let _cleanup = Cleanup(&sb);
+    let sb = Sandbox { root: short_root, exe, socket: socket_dir_the_binary_picks.join("serve.sock") };
+    let _cleanup = UninstallOnDrop(&sb);
 
     sb.install();
     assert!(m.unit.is_file());
@@ -230,22 +224,18 @@ fn e2e() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     assert_eq!(std::fs::read_link(format!("/proc/{first}/exe")).unwrap(), sb.exe, "the unit runs another binary");
 
-    // A crash is the manager's to restart.
-    // SAFETY: plain syscall on a pid the manager just reported.
     assert_eq!(unsafe { libc::kill(first as i32, libc::SIGKILL) }, 0);
-    wait_for("the manager respawns a killed daemon", RESPAWN_WAIT, || {
+    wait_for("the manager respawns a killed daemon", RESPAWN_WAIT_PAST_THROTTLE, || {
         m.pid().is_some_and(|p| p != first) && sb.answers()
     });
 
-    // A handoff exits 0, and the manager must leave it down: the newer
-    // client restarts the unit itself, which this hello doesn't.
-    assert_eq!(sb.hello("999.0.0"), Some(true), "no handoff offered");
+    assert_eq!(sb.handoff_in_reply_to_hello("999.0.0"), Some(true), "no handoff offered");
     wait_for("the handed-off daemon exits", Duration::from_secs(15), || m.pid().is_none() && !sb.answers());
-    std::thread::sleep(Duration::from_secs(12));
+    let respawn_throttle_elapsed = Duration::from_secs(12);
+    std::thread::sleep(respawn_throttle_elapsed);
     m.assert_stopped_cleanly();
     assert!(!sb.answers());
 
-    // Install brings a stopped unit back, and restarts a running one.
     sb.install();
     let again = m.pid().expect("reinstalled, but nothing runs");
     sb.install();

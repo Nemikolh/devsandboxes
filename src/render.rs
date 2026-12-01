@@ -1,15 +1,15 @@
 //! Small ANSI styling helpers, gated on stdout being a terminal with `NO_COLOR`
 //! unset. When color is disabled every helper returns its input unchanged, so
-//! callers can wrap text unconditionally.
+//! callers can wrap text unconditionally. The JSON line classification and
+//! `humanize_secs` are shared by the dashboard and the CLI so both render
+//! alike.
 
 use std::io::IsTerminal;
 
-/// Whether colored output is enabled: stdout is a TTY and `NO_COLOR` is unset.
 pub fn color_enabled() -> bool {
     std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
-/// Wrap `text` in the SGR `code` (e.g. `"1;36"`) when color is enabled.
 pub fn paint(text: &str, code: &str) -> String {
     if color_enabled() {
         format!("\x1b[{code}m{text}\x1b[0m")
@@ -38,21 +38,13 @@ pub fn dim(text: &str) -> String {
     paint(text, "2")
 }
 
-/// Style-agnostic classification of one pretty-printed JSON line, shared by the
-/// TUI inspect pane and the CLI `inspect` command so both highlight identically.
 #[derive(Debug, PartialEq, Eq)]
 pub enum JsonLine {
-    /// Punctuation-only structural line (`{`, `}`, `[`, `],`): render dim.
     Structural,
-    /// `"key": value` — the key half ends at the given byte index (just past
-    /// the colon): render it green, the rest plain.
     KeyValue(usize),
-    /// Anything else: render verbatim.
     Plain,
 }
 
-/// Classify a pretty-printed JSON line for light highlighting: keys scannable,
-/// values plain — no real parser.
 pub fn classify_json_line(line: &str) -> JsonLine {
     let trimmed = line.trim();
     if !trimmed.is_empty() && trimmed.chars().all(|c| matches!(c, '{' | '}' | '[' | ']' | ',')) {
@@ -66,8 +58,6 @@ pub fn classify_json_line(line: &str) -> JsonLine {
     JsonLine::Plain
 }
 
-/// Humanize an elapsed-seconds duration: `3d4h`, `2h05m`, `12m`, `40s`.
-/// Shared by the dashboard's UPTIME column and `ps`'.
 pub fn humanize_secs(secs: u64) -> String {
     let days = secs / 86_400;
     let hours = (secs % 86_400) / 3_600;
@@ -83,9 +73,6 @@ pub fn humanize_secs(secs: u64) -> String {
     }
 }
 
-/// Fixed-width plain-text table: header row first, two-space gutter, no
-/// trailing padding on the last column.
-/// Every row has `headers.len()` cells.
 pub fn table<R: AsRef<[String]>>(headers: &[&str], rows: &[R]) -> String {
     let n = headers.len();
     let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
@@ -117,13 +104,20 @@ mod tests {
 
     #[test]
     fn classify_json_lines_by_kind() {
-        // `"key": value` splits just past the colon.
         assert_eq!(classify_json_line("    \"Id\": \"abc\","), JsonLine::KeyValue(9));
         assert_eq!(classify_json_line("  {"), JsonLine::Structural);
         assert_eq!(classify_json_line("],"), JsonLine::Structural);
         assert_eq!(classify_json_line("    \"abc\""), JsonLine::Plain);
         assert_eq!(classify_json_line(""), JsonLine::Plain);
         assert_eq!(classify_json_line("not json"), JsonLine::Plain);
+    }
+
+    #[test]
+    fn humanize_secs_keeps_two_largest_units() {
+        assert_eq!(humanize_secs(40), "40s");
+        assert_eq!(humanize_secs(12 * 60), "12m");
+        assert_eq!(humanize_secs(2 * 3600 + 5 * 60), "2h05m");
+        assert_eq!(humanize_secs(3 * 86_400 + 4 * 3600 + 59), "3d4h");
     }
 
     #[test]

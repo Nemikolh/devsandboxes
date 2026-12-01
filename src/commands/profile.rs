@@ -1,7 +1,12 @@
 //! `devsandbox profile` and the daemon's `instances.setProfile`: show or
 //! switch a running instance's profile (docs/architecture/instances/profiles.md,
 //! *Switching*). Only the user switches: nothing a container can send
-//! reaches this (no control request names a profile).
+//! reaches this (no control request names a profile). `name` is the exact
+//! instance key, as `rename` takes it. `set_profile_at` is the silent core the
+//! daemon shares (no stdout, stderr or prompts): it judges the record it
+//! writes by reading it inside the locked state update, and restarts nothing,
+//! as the container doesn't know its profile. A refusal is a typed
+//! [`Refused`] so the daemon can answer `not-found` vs `invalid`.
 
 use std::path::Path;
 
@@ -10,16 +15,9 @@ use anyhow::{Result, bail};
 use crate::config::Config;
 use crate::state::{Instance, State};
 
-/// Why a switch changed nothing (I/O errors aside), typed so the daemon's
-/// `instances.setProfile` can answer `not-found` vs `invalid`; the message
-/// is the CLI's error either way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
-    /// No instance by that exact name.
     Unknown(String),
-    /// A profile its sandbox doesn't allow, an allowed set that can't be
-    /// told (no recorded root, unreadable config, sandbox gone), or the
-    /// instance is mid-`run`/`rebuild`.
     Invalid(String),
 }
 
@@ -37,9 +35,6 @@ fn unknown(name: &str) -> Refused {
     Refused::Unknown(format!("no instance named `{name}` (see `devsandbox ps -a`)"))
 }
 
-/// `devsandbox profile <name> [<profile>]`: without `profile`, print the
-/// instance's profile and what its sandbox allows now; with it, switch.
-/// `name` is the exact instance key, as `rename` takes it.
 pub fn profile(name: &str, profile: Option<&str>) -> Result<()> {
     let state_path = State::path()?;
     match profile {
@@ -60,17 +55,12 @@ pub fn profile(name: &str, profile: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// The line naming `name`'s profile: what a switch prints, and the show
-/// form's first line (also the re-run on a machine, `machines::cli::calls`).
 pub(crate) fn profile_line(name: &str, profile: Option<&str>, disallowed: bool) -> String {
     let p = profile.unwrap_or("(none)");
     let flag = if disallowed { " (its sandbox doesn't allow it any more)" } else { "" };
     format!("profile {name}: {p}{flag}")
 }
 
-/// The show form: [`profile_line`], then the allowed set when known
-/// (`allowed`: `None` on a machine, whose rows carry the profile and its
-/// flag but not the set).
 pub(crate) fn show_lines(
     name: &str,
     profile: Option<&str>,
@@ -87,10 +77,6 @@ pub(crate) fn show_lines(
     lines
 }
 
-/// The profiles `inst`'s sandbox allows in its own config root's config as
-/// it is now (`Config::allowed_profiles`), or why that can't be told. Like
-/// `snapshot::allowed_now`, with the reason kept for the user. `loaded`
-/// lets a caller pass a config it already read for that root.
 fn allowed_for(loaded: &mut Option<Config>, inst: &Instance) -> Result<Vec<String>, String> {
     let Some(dir) = inst.config_dir.as_ref() else {
         return Err("it has no recorded config root (`devsandbox rebuild` records one)".into());
@@ -105,8 +91,6 @@ fn allowed_for(loaded: &mut Option<Config>, inst: &Instance) -> Result<Vec<Strin
     Ok(config.allowed_profiles(&resolved))
 }
 
-/// Whether `sandbox`'s `allowed` set takes `profile`, in `run --profile`'s
-/// words (`run::choose_profile`).
 fn check(sandbox: &str, allowed: &[String], profile: &str) -> Result<(), Refused> {
     if allowed.is_empty() {
         return Err(Refused::Invalid(format!("sandbox `{sandbox}` has no profiles")));
@@ -120,14 +104,6 @@ fn check(sandbox: &str, allowed: &[String], profile: &str) -> Result<(), Refused
     Ok(())
 }
 
-/// Silent core shared with the daemon's `instances.setProfile`, so it never
-/// touches stdout/stderr or prompts. Switches instance `name` (exact key)
-/// to `profile` and makes it its sandbox's `last_profile` (`run`'s
-/// default), in one locked update of the state file at `state`. The check
-/// reads the record inside that update, so it judges the record it writes;
-/// the config is read there too (a TOML parse). Nothing restarts: the
-/// container doesn't know its profile. A refusal is a [`Refused`] (downcast
-/// it). Returns the profile set.
 pub fn set_profile_at(state: &Path, name: &str, profile: &str) -> Result<String> {
     State::update_at(state, |state| {
         let mut config = None;
@@ -135,27 +111,25 @@ pub fn set_profile_at(state: &Path, name: &str, profile: &str) -> Result<String>
     })
 }
 
-/// [`set_profile_at`]'s change to `state`; `config` as [`allowed_for`]'s,
-/// so tests pass one in without a config file.
 fn set_in_state(state: &mut State, name: &str, profile: &str, config: &mut Option<Config>) -> Result<String> {
     let Some(info) = state.instances.get(name) else { return Err(unknown(name).into()) };
-    // A `run`/`rebuild` mid-flight saves the record it loaded before the
-    // build, which would put the old profile back.
     if let Some(why) = crate::commands::in_flight(name, info.progress.as_ref(), info.phase_view().as_ref()) {
         return Err(Refused::Invalid(why).into());
     }
     let allowed = allowed_for(config, info).map_err(|why| Refused::Invalid(format!("can't switch `{name}`'s profile: {why}")))?;
     check(&info.sandbox, &allowed, profile)?;
-    // `Instance::project` is `services::project_id` of the root `run` read,
-    // the key `run` keeps `last_profile` under.
-    let project = match &info.project {
-        p if !p.is_empty() => p.clone(),
-        _ => crate::commands::services::project_id(info.config_dir.as_deref().expect("allowed_for checked it"))?,
-    };
+    let project = last_profile_key(info)?;
     let sandbox = info.sandbox.clone();
     state.instances.get_mut(name).expect("checked above").profile = Some(profile.to_string());
     state.last_profile.entry(project).or_default().insert(sandbox, profile.to_string());
     Ok(profile.to_string())
+}
+
+fn last_profile_key(info: &Instance) -> Result<String> {
+    match &info.project {
+        p if !p.is_empty() => Ok(p.clone()),
+        _ => crate::commands::services::project_id(info.config_dir.as_deref().expect("allowed_for checked it")),
+    }
 }
 
 #[cfg(test)]
@@ -218,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn in_flight_is_refused() {
+    fn in_flight_is_refused_because_its_run_would_save_the_old_profile_back() {
         let mut s = state(Some("/cfg"), "web");
         let me = std::process::id();
         s.instances.get_mut("a").unwrap().progress =

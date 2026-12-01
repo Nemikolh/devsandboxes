@@ -1,6 +1,8 @@
 //! Feature updates: a feature's `customizations.devsandbox.updates` (a
 //! command baked in its image that refreshes a `${sharedVolumes}` dir its
-//! sandboxes mount read-only) and the config's per-update intervals.
+//! sandboxes mount read-only, whatever the feature's mount says) and the
+//! config's per-update intervals. The [`LABEL`] on the features image is what
+//! `devsandbox update` runs from, whatever the features declare since.
 
 use std::time::Duration;
 
@@ -10,12 +12,8 @@ use serde_json::Value;
 
 use crate::config::{parse_shorthand, Mount, INSTANCE_VARS};
 
-/// The features image's label listing the updates baked in it: what
-/// `devsandbox update` runs from that image, whatever its features declare
-/// since.
 pub const LABEL: &str = "devsandbox.updates";
 
-/// A feature's `every` when it sets none.
 pub const DEFAULT_EVERY: Duration = Duration::from_secs(7 * DAY);
 
 const HOUR: u64 = 60 * 60;
@@ -26,20 +24,17 @@ const MAX_NAME: usize = 32;
 
 const SHARED_VOLUMES: &str = "${sharedVolumes}/";
 
-/// One declared update, validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))] // `every`: read by the daemon, unix-only
+#[cfg_attr(not(unix), allow(dead_code, reason = "`every` is read by the daemon, unix-only"))]
 pub struct Update {
     pub name: String,
-    /// The target of the feature's `${sharedVolumes}` bind the command writes.
     pub mount: String,
     pub command: Vec<String>,
     pub every: Duration,
 }
 
-/// A config `updates` value: `"never"` or a duration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))] // read by the daemon, unix-only
+#[cfg_attr(not(unix), allow(dead_code, reason = "read by the daemon, unix-only"))]
 pub enum Interval {
     Never,
     Every(Duration),
@@ -61,7 +56,6 @@ impl<'de> Deserialize<'de> for Interval {
     }
 }
 
-/// `<n>h`, `<n>d` or `<n>w`, `n` ≥ 1.
 pub fn parse_duration(s: &str) -> Result<Duration> {
     let bad = || anyhow::anyhow!("`{}` isn't a duration (`<n>h`, `<n>d` or `<n>w`, e.g. `7d`)", s.escape_debug());
     let unit = match s.chars().last() {
@@ -81,8 +75,6 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
     n.checked_mul(unit).map(Duration::from_secs).ok_or_else(bad)
 }
 
-/// `[a-z0-9][a-z0-9-]*`, at most 32 bytes: an update's name, the config's
-/// `updates` key and the CLI's argument.
 pub fn check_name(name: &str) -> Result<()> {
     let lower_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     let ok = name.len() <= MAX_NAME
@@ -106,8 +98,6 @@ struct RawUpdate {
     every: Option<String>,
 }
 
-/// The feature's `customizations.devsandbox.updates`, each checked against
-/// the feature's own `mounts`. `feature` names it in errors.
 pub fn from_customizations(feature: &str, customizations: Option<&Value>, mounts: &[Mount]) -> Result<Vec<Update>> {
     let updates = match customizations.and_then(|c| c.pointer("/devsandbox/updates")) {
         None | Some(Value::Null) => return Ok(Vec::new()),
@@ -153,14 +143,12 @@ fn check_command(command: &[String]) -> Result<()> {
     }
 }
 
-/// A dir under `${sharedVolumes}`, never above it.
 fn under_shared_volumes(source: &str) -> bool {
     source
         .strip_prefix(SHARED_VOLUMES)
         .is_some_and(|rest| !rest.is_empty() && rest.split('/').all(|seg| seg != ".."))
 }
 
-/// The unresolved source of the feature's mount at `target`.
 fn mount_source(target: &str, mounts: &[Mount]) -> Option<String> {
     mounts.iter().find_map(|m| {
         let (source, t) = match m {
@@ -171,9 +159,6 @@ fn mount_source(target: &str, mounts: &[Mount]) -> Option<String> {
     })
 }
 
-/// `target` must be one of the feature's `mounts`, a bind of a dir under
-/// `${sharedVolumes}`: the only dir the update writes. Sandboxes get it
-/// read-only whatever the mount says (`feature_container_opts`).
 fn check_mount(target: &str, mounts: &[Mount]) -> Result<()> {
     let found = mounts.iter().find_map(|m| {
         let (kind, source, t) = match m {
@@ -194,14 +179,10 @@ fn check_mount(target: &str, mounts: &[Mount]) -> Result<()> {
     Ok(())
 }
 
-/// An update as a features image was built with it: one entry of [`LABEL`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Baked {
-    /// The declaring feature's reference, for messages.
     pub feature: String,
     pub update: Update,
-    /// The source of the feature's mount at `update.mount`, unresolved
-    /// (`${sharedVolumes}/…`): the host dir the update writes.
     pub source: String,
 }
 
@@ -213,11 +194,9 @@ struct LabelEntry {
     mount: String,
     source: String,
     command: Vec<String>,
-    /// `<n>h`, read back by [`parse_duration`].
     every: String,
 }
 
-/// A feature's updates (already validated against `mounts`) as label entries.
 pub fn baked(feature: &str, updates: &[Update], mounts: &[Mount]) -> Vec<Baked> {
     updates
         .iter()
@@ -228,8 +207,6 @@ pub fn baked(feature: &str, updates: &[Update], mounts: &[Mount]) -> Vec<Baked> 
         .collect()
 }
 
-/// [`LABEL`]'s value: a JSON list sorted by name (then feature), so an
-/// unchanged set of features labels its image alike.
 pub fn to_label(baked: &[Baked]) -> String {
     let mut entries: Vec<LabelEntry> = baked
         .iter()
@@ -243,21 +220,19 @@ pub fn to_label(baked: &[Baked]) -> String {
         })
         .collect();
     entries.sort_by(|a, b| (&a.name, &a.feature).cmp(&(&b.name, &b.feature)));
-    // Podman expands `$…` in a `--label` value; a `$` only occurs inside
-    // JSON strings, where `\u0024` reads back as the same `$`.
-    serde_json::to_string(&entries).expect("strings serialize").replace('$', "\\u0024")
+    escape_dollars(&serde_json::to_string(&entries).expect("strings serialize"))
 }
 
-/// [`LABEL`]'s value, checked like a feature's declaration: an image's label
-/// is the runtime's word, and it picks the dir an update writes.
+fn escape_dollars(json: &str) -> String {
+    json.replace('$', "\\u0024")
+}
+
 pub fn from_label(json: &str) -> Result<Vec<Baked>> {
     let entries: Vec<LabelEntry> = serde_json::from_str(json).context("label `devsandbox.updates`")?;
     let mut parsed: Vec<Baked> = Vec::new();
     for entry in entries {
         let name = entry.name.clone();
         let baked = check_entry(entry).with_context(|| format!("label `devsandbox.updates`: update `{name}`"))?;
-        // One namespace across the image's features: the config and the CLI
-        // name an update alone.
         if parsed.iter().any(|b| b.update.name == baked.update.name) {
             bail!("label `devsandbox.updates`: update `{}` is declared twice", baked.update.name);
         }
@@ -377,8 +352,6 @@ mod tests {
     fn refusals() {
         let e = format!("{:#}", from_customizations("gh", Some(&custom(json!({}))), &[]).unwrap_err());
         assert!(e.contains("must be a list"), "{e}");
-        // A mount that says `readonly` is as good as one that doesn't.
-        parse_one(json!({"name": "ro", "mount": "/ro", "command": ["/bin/up"]})).unwrap();
 
         let ok = |extra: Value| {
             let mut v = json!({"name": "gh", "mount": "/var/lib/gh/bin", "command": ["/bin/up"]});
@@ -414,6 +387,29 @@ mod tests {
     }
 
     #[test]
+    fn label_has_no_dollar_because_podman_expands_them_in_label_values() {
+        let updates = parse_one(json!({"name": "gh", "mount": "/var/lib/gh/bin", "command": ["/bin/up", "$HOME"]})).unwrap();
+        let label = to_label(&baked("gh", &updates, &mounts()));
+        assert!(!label.contains('$'), "{label}");
+        assert_eq!(from_label(&label).unwrap()[0].update.command, ["/bin/up", "$HOME"]);
+    }
+
+    #[test]
+    fn label_is_the_same_whatever_the_declaration_order() {
+        let both = parse_one(json!({"name": "gh", "mount": "/var/lib/gh/bin", "command": ["/bin/up"]})).unwrap();
+        let tool = parse_one(json!({"name": "tool", "mount": "/opt/tool", "command": ["/bin/up"]})).unwrap();
+        let mut forward = baked("a", &both, &mounts());
+        forward.extend(baked("b", &tool, &mounts()));
+        let backward: Vec<Baked> = forward.iter().rev().cloned().collect();
+        assert_eq!(to_label(&forward), to_label(&backward));
+    }
+
+    #[test]
+    fn readonly_flag_on_the_feature_mount_is_irrelevant() {
+        parse_one(json!({"name": "ro", "mount": "/ro", "command": ["/bin/up"]})).unwrap();
+    }
+
+    #[test]
     fn label_round_trip() {
         let updates = from_customizations(
             "gh",
@@ -428,7 +424,6 @@ mod tests {
         assert_eq!(baked.iter().map(|b| b.source.as_str()).collect::<Vec<_>>(), ["${sharedVolumes}/tool", "${sharedVolumes}/gh-bin"]);
         let label = to_label(&baked);
         assert!(!label.contains('$'), "{label}");
-        // Sorted by name, whatever the declaration order.
         assert!(label.starts_with(r#"[{"feature":"ghcr.io/x/gh:1","name":"gh","mount":"/var/lib/gh/bin","source":"\u0024{sharedVolumes}/gh-bin","#), "{label}");
         let mut back = from_label(&label).unwrap();
         back.sort_by(|a, b| b.update.name.cmp(&a.update.name));

@@ -1,28 +1,44 @@
 //! Verbs as requests (docs/reference/api.md, *Verbs*;
-//! docs/architecture/daemon/verbs.md): `run`, `rebuild`, `start`, `stop` and
-//! `rm` as API methods, and `services.rebuild` and `gc` (no instance verbs:
-//! `service rebuild <name>`, `gc [--force]`). The daemon runs each as a `devsandbox --in-process -C
-//! <root> <verb> …` subprocess built from the request's typed params
-//! ([`argv`]), so a verb that panics or hangs takes down one request, not the
-//! daemon, and a handoff doesn't wait for a build
-//! (docs/architecture/daemon/verbs.md, *Why a subprocess*).
+//! docs/architecture/daemon/verbs.md): `run`, `rebuild`, `start`, `stop`,
+//! `rm`, `services.rebuild` and `gc` as API methods (the last two name no
+//! instance: `service rebuild <name>`, `gc [--force]`). The daemon runs each
+//! as a `devsandbox --in-process -C <root> <verb> …` subprocess built from
+//! the request's typed params ([`argv`]), so a verb that panics or hangs
+//! takes down one request, not the daemon, and a handoff doesn't wait for a
+//! build (docs/architecture/daemon/verbs.md, *Why a subprocess*). [`argv`]
+//! always puts the target in, so no pick prompt can come up, and writes
+//! `--flag=value` and `--` so a value starting with `-` stays a value. The
+//! program is re-resolved per spawn ([`Runner::program`]), so verbs run the
+//! upgraded binary.
 //!
 //! The subprocess gets the request's env and nothing of the daemon's
 //! (`${localEnv:…}`, `SSH_AUTH_SOCK`, `GIT_*` must be the caller's), its own
-//! process group (a cancel reaches docker and git under it), null stdin (no
-//! prompt can block) and `GIT_TERMINAL_PROMPT=0`. Its stdout and stderr go
-//! to spool files, `<data-dir>/devsandbox/logs/verbs/<pid>.out|.err`, not
-//! pipes: a daemon exiting mid-verb (handoff, crash) would EPIPE a pipe, and
-//! `stop`/`rm` have no build-log tee to fall back on. The files are removed
-//! once the exit is reported; a successor finds live verbs by them and holds
-//! itself open until they exit ([`InFlight::adopt`]).
+//! process group (a cancel reaches docker and git under it, and nothing aimed
+//! at the daemon's group reaches it), null stdin (no prompt can block) and
+//! `GIT_TERMINAL_PROMPT=0`. Its stdout and stderr go to 0600 spool files (verb
+//! output can carry secrets), `<data-dir>/devsandbox/logs/verbs/<pid>.out|.err`,
+//! not pipes: a daemon exiting mid-verb (handoff, crash) would EPIPE a pipe,
+//! and `stop`/`rm` have no build-log tee to fall back on. Until the pid is
+//! known they are `.<daemon-pid>-<seq>.out|.err.tmp`; the daemon's pid keeps a
+//! draining daemon's and its successor's apart. The files are removed once
+//! the exit is reported; a successor finds live verbs by them
+//! ([`InFlight::adopt`], only for a daemon holding the start lock: no
+//! predecessor is still draining, so every file is a leftover or a live
+//! orphan) and holds itself open until they exit. Adopted verbs aren't its
+//! children: they're polled with `pid_alive`, never waited on. An unreadable
+//! spool loses output, not the verb.
 //!
 //! One loop on the connection's thread per request ([`serve`]): copy new
 //! spool bytes into `output` notifications, re-read `state.toml` for
 //! `progress`, reap the child, and watch the socket ([`Peer`]): a hang-up
-//! SIGINTs the group (the verb rolls back), unless the request is `detach`
-//! or the daemon is draining, whose read-side shutdown looks the same and
-//! must not cancel anything.
+//! SIGINTs the group (the verb rolls back; the child leads its own group and
+//! isn't reaped yet, so its pid can't have been reused), unless the request
+//! is `detach` or the daemon is draining, whose read-side shutdown looks the
+//! same and must not cancel anything. A client that stops reading (the write
+//! timeout: a paused `devsandbox run | less`) doesn't cancel either, but its
+//! connection is cut: a timed-out write may have left half a line.
+//! [`Peer::notify`] writes a notification whole, and an error means the client
+//! is gone; a pipelined request pending on the socket is not a hang-up.
 //! Socket-free, so the loop is tested with a fake [`Peer`] and `sh` scripts.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,14 +58,9 @@ use serde_json::{Value, json};
 use super::api::{self, ApiError};
 use crate::state::{PhaseView, Progress, State};
 
-/// How long one turn of the loop waits on the socket: the output latency.
 const TICK: Duration = Duration::from_millis(50);
-/// How often `state.toml` is re-read for `progress`.
 const STATE_POLL: Duration = Duration::from_millis(250);
-/// Most bytes one `output` notification carries (escaped, well under
-/// `proto::MAX_LINE`).
 const CHUNK: usize = 64 * 1024;
-/// How much of stderr is kept for a `failed` message.
 const ERR_TAIL: usize = 16 * 1024;
 
 pub fn is_verb(method: &str) -> bool {
@@ -208,7 +219,6 @@ pub struct GcParams {
     pub detach: bool,
 }
 
-/// What a verb acts on: an instance as the CLI's `<name>` takes it, or `--all`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     One(String),
@@ -231,15 +241,11 @@ pub enum Verb {
     Start { target: Target },
     Stop { target: Target },
     Rm { instance: String, delete_branch: Option<bool>, force: bool, ask: bool },
-    /// A service, not an instance: answers `instance: null`.
     ServicesRebuild { name: String },
-    /// Host maintenance of the root, no instance: answers `instance: null`.
     Gc { force: bool },
 }
 
 impl Verb {
-    /// The CLI's words for it: the subprocess's subcommand (split on the
-    /// space) and what log lines and `failed` messages call it.
     pub fn name(&self) -> &'static str {
         match self {
             Verb::Run { .. } => "run",
@@ -259,7 +265,6 @@ impl Verb {
         }
     }
 
-    /// The instance name the request gave, if it names one.
     fn named(&self) -> Option<&str> {
         match self {
             Verb::Rm { instance, .. } => Some(instance),
@@ -271,23 +276,15 @@ impl Verb {
     }
 }
 
-/// A checked verb request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerbRequest {
-    /// Absolute config root (`-C`).
     pub root: PathBuf,
-    /// The subprocess's whole env.
     pub env: BTreeMap<String, String>,
     pub verb: Verb,
     pub detach: bool,
-    /// The pty size its build log tees through (`run`/`rebuild`/`start`).
     pub tty: Option<TtySize>,
 }
 
-/// Params of verb `method` into a [`VerbRequest`]: `invalid` for bad params
-/// (a relative `root`, a missing `env`, `instance` and `all` both or
-/// neither, a `tty` side 0 or over [`TtySize::MAX`]), `not-found` for a
-/// `root` that isn't a directory.
 pub fn parse(method: &str, params: Value) -> Result<VerbRequest, ApiError> {
     let (root, env, verb, detach, tty) = match method {
         "run" => {
@@ -360,9 +357,6 @@ fn target(instance: Option<String>, all: bool) -> Result<Target, ApiError> {
     }
 }
 
-/// The subprocess's arguments: `--in-process -C <root> <verb> --flag=value …
-/// -- <target>`. `--flag=value` and `--` keep a value starting with `-` a
-/// value; the target always goes in, so no pick prompt can come up.
 pub fn argv(req: &VerbRequest) -> Vec<String> {
     let mut args = vec!["--in-process".to_string(), "-C".into(), req.root.to_string_lossy().into_owned()];
     args.extend(req.verb.name().split(' ').map(String::from));
@@ -437,17 +431,10 @@ fn one_or_all<'a>(args: &mut Vec<String>, target: &'a Target) -> Option<&'a Stri
     }
 }
 
-/// When a `detach` request is answered (docs/reference/api.md, *Verbs*).
-/// Held verbs (`stop`, `rm`, `services.rebuild`, `gc`) answer at the exit, detached
-/// or not: for them `detach` only means a hang-up leaves them running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DetachAt {
-    /// Not detached: at the exit.
     Never,
-    /// Right after the spawn: nothing records the child's pid on one
-    /// instance (`start`, `--all`).
     Spawn,
-    /// Once an instance's `progress.pid` is the child's (`run`, `rebuild`).
     Registered,
 }
 
@@ -486,17 +473,10 @@ fn failed_data(exit: i32, instance: Option<&str>) -> Value {
     json!({ "exit": exit, "instance": instance })
 }
 
-/// How the daemon runs verbs. Injectable so tests run `sh -c` scripts
-/// against scratch files instead of devsandbox against the user's state.
 #[derive(Debug, Clone)]
 pub struct Runner {
-    /// The program and its leading args ([`argv`] follows). Empty in
-    /// production: the devsandbox binary, re-resolved per spawn
-    /// ([`crate::exe::devsandbox`]) so verbs run the upgraded binary.
     pub program: Vec<OsString>,
-    /// The spool dir: `<data-dir>/devsandbox/logs/verbs`.
     pub spool: PathBuf,
-    /// The `state.toml` `progress` is read from.
     pub state: PathBuf,
 }
 
@@ -508,11 +488,6 @@ impl Runner {
     }
 }
 
-/// The verbs in flight: the `verbs` holder count. Our own subprocesses not
-/// reaped yet, by pid, detached ones included; and the *adopted* ones, verbs
-/// a previous daemon left running at its exit (handoff, idle, crash), found
-/// by their spool files at start ([`InFlight::adopt`]). Those aren't our
-/// children: they're polled with `pid_alive`, never waited on.
 #[derive(Debug, Default)]
 pub struct InFlight {
     own: Mutex<BTreeMap<u32, &'static str>>,
@@ -533,11 +508,6 @@ impl InFlight {
         self.own.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
     }
 
-    /// The start sweep of `spool`: a live verb's files make it adopted (it
-    /// holds the daemon until it exits), a dead one's are removed, and so
-    /// are temp files whose daemon is gone (it died between create and
-    /// rename). Only for a daemon holding the start lock: no predecessor is
-    /// still draining, so every file is a leftover or a live orphan.
     pub fn adopt(&self, spool: &Path, log: fn(&str)) {
         let adopted = sweep(spool, &crate::state::pid_alive, log);
         for pid in &adopted {
@@ -546,8 +516,6 @@ impl InFlight {
         self.adopted.lock().unwrap_or_else(|e| e.into_inner()).extend(adopted);
     }
 
-    /// Drop the adopted verbs that have exited and remove their spool files.
-    /// Cheap (a `kill(0)` each), so the accept loop calls it every tick.
     pub fn check_adopted(&self, spool: &Path, log: fn(&str)) {
         let mut adopted = self.adopted.lock().unwrap_or_else(|e| e.into_inner());
         adopted.retain(|&pid| {
@@ -561,12 +529,9 @@ impl InFlight {
     }
 }
 
-/// A file in the spool dir, by its name (the rest isn't ours to touch).
 #[derive(Debug, PartialEq, Eq)]
 enum SpoolName {
-    /// `<pid>.out|.err`: a verb's.
     Verb(u32),
-    /// `.<daemon-pid>-<seq>.out.tmp|.err.tmp`: before the rename.
     Temp(u32),
 }
 
@@ -584,8 +549,6 @@ fn spool_name(name: &str) -> Option<SpoolName> {
     pid(stem).map(SpoolName::Verb)
 }
 
-/// Remove the dead verbs' and dead daemons' files in `spool`; the live
-/// verbs' pids. A missing dir has nothing in it.
 fn sweep(spool: &Path, alive: &dyn Fn(u32) -> bool, log: fn(&str)) -> BTreeSet<u32> {
     let mut live = BTreeSet::new();
     let Ok(entries) = std::fs::read_dir(spool) else { return live };
@@ -618,27 +581,18 @@ fn remove_spool(spool: &Path, pid: u32) {
     let _ = std::fs::remove_file(spool.join(format!("{pid}.err")));
 }
 
-/// The requesting connection, as the loop sees it.
 pub trait Peer {
-    /// Write one notification, whole. An error means the client is gone.
     fn notify(&self, method: &str, params: Value) -> io::Result<()>;
-    /// Wait up to `tick` for the client to hang up; `true` once it has.
-    /// Pending data (a pipelined request) is not a hang-up.
     fn hung_up(&self, tick: Duration) -> bool;
-    /// The daemon is draining: its read-side shutdown is what looked like a
-    /// hang-up.
     fn draining(&self) -> bool;
 }
 
-/// A verb's answer, or `Gone`: the client hung up (or the daemon is
-/// draining), so nothing is sent and the connection closes.
 #[derive(Debug)]
 pub enum Outcome {
     Answer(Result<Value, Failure>),
     Gone,
 }
 
-/// An error response, with `data` for `failed`.
 #[derive(Debug)]
 pub struct Failure {
     pub code: &'static str,
@@ -652,8 +606,6 @@ impl From<ApiError> for Failure {
     }
 }
 
-/// Run `req` to its answer, streaming to `peer` (`request` is the id the
-/// notifications carry). `who` names the connection in `log` lines.
 pub fn serve(
     req: &VerbRequest,
     request: Option<u64>,
@@ -665,10 +617,7 @@ pub fn serve(
 ) -> Outcome {
     let verb = req.verb.name();
     let before = State::load_at(&runner.state).unwrap_or_default();
-    // What the answer names when no instance records the child's pid (a
-    // no-op rebuild, `start`, `stop`, `rm`): the request's name, resolved
-    // as the verb will (it gets the same name and never prompts).
-    let resolved =
+    let resolved_for_the_answer =
         req.verb.named().and_then(|name| crate::commands::resolve_instance_noninteractive(&before, name).ok());
     let mut running = match Running::spawn(runner, req) {
         Ok(running) => running,
@@ -681,7 +630,7 @@ pub fn serve(
     let all = req.verb.target() == Some(&Target::All);
     let detach = detach_at(req);
     if detach == DetachAt::Spawn {
-        let instance = if all { None } else { resolved.as_deref() };
+        let instance = if all { None } else { resolved_for_the_answer.as_deref() };
         running.reap_later(Arc::clone(table), label, log);
         return Outcome::Answer(Ok(detached_result(instance, None)));
     }
@@ -723,7 +672,6 @@ pub fn serve(
         }
     };
 
-    // Output before the answer: the files are complete now.
     let _ = running.pump(request, peer);
     let _ = running.flush(request, peer);
     let mut added = None;
@@ -741,7 +689,7 @@ pub fn serve(
     };
     let exit = exit_code(status);
     log(&format!("{label} exited {exit}"));
-    let instance = if all { None } else { tracker.instance.or(added).or(resolved) };
+    let instance = if all { None } else { tracker.instance.or(added).or(resolved_for_the_answer) };
     if exit == 0 {
         return Outcome::Answer(Ok(done_result(instance.as_deref())));
     }
@@ -766,7 +714,6 @@ pub fn serve(
     }))
 }
 
-/// A spawned verb: the child and its two spool files.
 struct Running {
     child: Child,
     pid: u32,
@@ -774,13 +721,10 @@ struct Running {
     err: Spool,
 }
 
-/// One spool file and the read side the loop tails.
 struct Spool {
     path: PathBuf,
     file: File,
-    /// The start of a UTF-8 sequence cut by the last read, sent with the next.
-    held: Vec<u8>,
-    /// The last [`ERR_TAIL`] bytes, kept for stderr only.
+    held_utf8_head: Vec<u8>,
     tail: Vec<u8>,
     keep_tail: bool,
 }
@@ -788,7 +732,6 @@ struct Spool {
 impl Running {
     fn spawn(runner: &Runner, req: &VerbRequest) -> anyhow::Result<Running> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        // Before the spool files, so a failure leaves none behind.
         let (program, lead) = match runner.program.split_first() {
             Some((program, lead)) => (program.clone(), lead),
             None => {
@@ -797,11 +740,9 @@ impl Running {
             }
         };
         std::fs::create_dir_all(&runner.spool).with_context(|| format!("cannot create {}", runner.spool.display()))?;
-        // Temp names until the pid is known; the daemon's pid keeps two
-        // daemons' (a draining one and its successor) apart.
-        let stem = format!(".{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
-        let (out_w, out) = Spool::create(&runner.spool.join(format!("{stem}.out.tmp")), false)?;
-        let (err_w, err) = match Spool::create(&runner.spool.join(format!("{stem}.err.tmp")), true) {
+        let temp_stem = format!(".{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+        let (out_w, out) = Spool::create(&runner.spool.join(format!("{temp_stem}.out.tmp")), false)?;
+        let (err_w, err) = match Spool::create(&runner.spool.join(format!("{temp_stem}.err.tmp")), true) {
             Ok(created) => created,
             Err(e) => {
                 let _ = std::fs::remove_file(&out.path);
@@ -817,13 +758,10 @@ impl Running {
             .env_clear()
             .envs(&req.env)
             .env("GIT_TERMINAL_PROMPT", "0");
-        // The request's size, never one the caller's env happened to carry.
         match req.tty {
             Some(size) => cmd.env(crate::build_log::TTY_ENV, size.to_string()),
             None => cmd.env_remove(crate::build_log::TTY_ENV),
         };
-        // Own process group: a cancel's SIGINT reaches docker and git under
-        // it, and nothing aimed at the daemon's group reaches it.
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let child = match cmd.spawn() {
             Ok(child) => child,
@@ -840,27 +778,21 @@ impl Running {
         Ok(running)
     }
 
-    /// Send what both files gained, as `output`. An error: the client is gone.
     fn pump(&mut self, request: Option<u64>, peer: &dyn Peer) -> io::Result<()> {
         self.out.pump("stdout", request, peer)?;
         self.err.pump("stderr", request, peer)
     }
 
-    /// Send the held-back bytes too (the child is done).
     fn flush(&mut self, request: Option<u64>, peer: &dyn Peer) -> io::Result<()> {
         for (spool, stream) in [(&mut self.out, "stdout"), (&mut self.err, "stderr")] {
-            if !spool.held.is_empty() {
-                let data = std::mem::take(&mut spool.held);
+            if !spool.held_utf8_head.is_empty() {
+                let data = std::mem::take(&mut spool.held_utf8_head);
                 peer.notify("output", output_params(request, stream, &String::from_utf8_lossy(&data)))?;
             }
         }
         Ok(())
     }
 
-    /// The client is gone (hung up, or its writes fail): SIGINT the group
-    /// (the verb rolls back) on a plain hang-up, unless the daemon is
-    /// draining; otherwise the verb runs on. Either way it's reaped off this
-    /// thread.
     fn gone(self, peer: &dyn Peer, left: Left, table: Arc<InFlight>, label: String, log: fn(&str)) -> Outcome {
         if peer.draining() {
             log(&format!("{label}: the daemon is exiting, left running"));
@@ -869,8 +801,6 @@ impl Running {
         } else if left == Left::Detached {
             log(&format!("{label}: detached client left before the answer, left running"));
         } else {
-            // The child leads its own group and isn't reaped yet, so its
-            // pid can't have been reused.
             match crate::commands::run::cancel::interrupt(self.pid) {
                 Ok(()) => log(&format!("{label}: client hung up, SIGINT sent")),
                 Err(e) => log(&format!("{label}: client hung up, {e}")),
@@ -880,8 +810,6 @@ impl Running {
         Outcome::Gone
     }
 
-    /// Hand the child to a thread that reaps it and cleans up, so the
-    /// connection is free (a detached answer) or can close.
     fn reap_later(self, table: Arc<InFlight>, label: String, log: fn(&str)) {
         type Slot = Mutex<Option<(Running, Arc<InFlight>, String)>>;
         fn reap(slot: &Slot, log: fn(&str)) {
@@ -899,14 +827,11 @@ impl Running {
         let slot: Arc<Slot> = Arc::new(Mutex::new(Some((self, table, label))));
         let theirs = Arc::clone(&slot);
         if let Err(e) = std::thread::Builder::new().name(name).spawn(move || reap(&theirs, log)) {
-            // Never leave a zombie and a holder behind: wait here instead.
             log(&format!("cannot start a reaper thread ({e}), waiting inline"));
             reap(&slot, log);
         }
     }
 
-    /// The exit is reported (or nobody is left to report it to): the spool
-    /// files and the table entry go.
     fn finish(&mut self, table: &InFlight) {
         let _ = std::fs::remove_file(&self.out.path);
         let _ = std::fs::remove_file(&self.err.path);
@@ -915,8 +840,6 @@ impl Running {
 }
 
 impl Spool {
-    /// The writable file for the child and the read side, 0600: verb output
-    /// can carry secrets.
     fn create(path: &Path, keep_tail: bool) -> anyhow::Result<(File, Spool)> {
         use std::os::unix::fs::OpenOptionsExt;
         let write = std::fs::OpenOptions::new()
@@ -927,11 +850,9 @@ impl Spool {
             .open(path)
             .with_context(|| format!("cannot create {}", path.display()))?;
         let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-        Ok((write, Spool { path: path.to_path_buf(), file, held: Vec::new(), tail: Vec::new(), keep_tail }))
+        Ok((write, Spool { path: path.to_path_buf(), file, held_utf8_head: Vec::new(), tail: Vec::new(), keep_tail }))
     }
 
-    /// Best effort: an unrenamed file still works (the fds stay valid), it
-    /// just isn't findable by pid.
     fn rename(&mut self, to: &Path) {
         if std::fs::rename(&self.path, to).is_ok() {
             self.path = to.to_path_buf();
@@ -945,15 +866,14 @@ impl Spool {
                 Ok(0) => return Ok(()),
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                // An unreadable spool loses output, not the verb.
                 Err(_) => return Ok(()),
             };
-            self.held.extend_from_slice(&buf[..n]);
-            let cut = complete_utf8(&self.held);
+            self.held_utf8_head.extend_from_slice(&buf[..n]);
+            let cut = complete_utf8(&self.held_utf8_head);
             if cut == 0 {
                 continue;
             }
-            let data: Vec<u8> = self.held.drain(..cut).collect();
+            let data: Vec<u8> = self.held_utf8_head.drain(..cut).collect();
             if self.keep_tail {
                 self.tail.extend_from_slice(&data);
                 let over = self.tail.len().saturating_sub(ERR_TAIL);
@@ -964,15 +884,12 @@ impl Spool {
     }
 }
 
-/// How much of `buf` to send now: all of it but a trailing UTF-8 sequence
-/// the read cut short, so a character split across reads isn't mangled.
-/// Invalid bytes aren't held (the lossy decode replaces them).
 fn complete_utf8(buf: &[u8]) -> usize {
     let len = buf.len();
     for back in 1..=len.min(3) {
         let b = buf[len - back];
         if b & 0xC0 == 0x80 {
-            continue; // a continuation byte: look further back for the lead
+            continue;
         }
         let need = match b {
             0xF0.. => 4,
@@ -985,14 +902,10 @@ fn complete_utf8(buf: &[u8]) -> usize {
     len
 }
 
-/// The verb's subprocess tracked through `state.toml`: every instance whose
-/// `progress.pid` is the child's, and the phase last sent for each.
 struct Tracker {
     pid: u32,
-    /// The instances before the spawn (for [`Tracker::added`]).
     before: BTreeSet<String>,
     sent: BTreeMap<String, String>,
-    /// The first instance seen with the child's pid: the verb's instance.
     instance: Option<String>,
 }
 
@@ -1001,8 +914,6 @@ impl Tracker {
         Self { pid, before, sent: BTreeMap::new(), instance: None }
     }
 
-    /// The `(instance, phase)` changes since the last call; `phase` is the
-    /// `PhaseView` label, or `failed`. `view` is injected to keep it pure.
     fn observe(&mut self, state: &State, view: impl Fn(&Progress) -> PhaseView) -> Vec<(String, String)> {
         let mut changes = Vec::new();
         for (key, info) in &state.instances {
@@ -1020,8 +931,6 @@ impl Tracker {
         changes
     }
 
-    /// The one instance added since the spawn: a `run` that went from start
-    /// to ready between two polls.
     fn added(&self, state: &State) -> Option<String> {
         let mut new = state.instances.keys().filter(|k| !self.before.contains(*k));
         let first = new.next()?;
@@ -1029,23 +938,14 @@ impl Tracker {
     }
 }
 
-/// How the client left before the answer; only [`Left::HungUp`] cancels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Left {
     HungUp,
-    /// It stopped reading for the write timeout: a paused `devsandbox run |
-    /// less` mustn't roll a build back. Its connection is cut anyway (a
-    /// timed-out write may have left half a line).
     Slow,
-    /// A `detach` request: hang-up = cancel unless detached
-    /// (docs/architecture/daemon/verbs.md, *Detach and hang-up*), so a
-    /// dashboard quit right after `r` doesn't roll its build back, nor
-    /// interrupt its `stop`/`rm`.
     Detached,
 }
 
 impl Left {
-    /// After a failed write to the client.
     fn after_write(e: &io::Error, detach: bool) -> Left {
         match e.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Left::Slow,
@@ -1055,15 +955,11 @@ impl Left {
     }
 }
 
-/// The `exit` of a `failed`: the code, or 128 + the signal, as shells say.
 fn exit_code(status: ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
     status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
-/// A failed verb's message from its stderr: `main`'s last `Error: …` line
-/// without the prefix, its `Caused by:` chain joined as `{:#}` would. Else
-/// the last non-empty line (a panic, a signal).
 fn error_message(stderr: &str) -> Option<String> {
     let lines: Vec<&str> = stderr.lines().collect();
     let Some(at) = lines.iter().rposition(|l| l.starts_with("Error: ") || l.starts_with("error: ")) else {
@@ -1074,7 +970,6 @@ fn error_message(stderr: &str) -> Option<String> {
     if let Some(c) = rest.iter().position(|l| l.trim() == "Caused by:") {
         if rest[..c].iter().all(|l| l.trim().is_empty()) {
             for line in rest[c + 1..].iter().map(|l| l.trim()).take_while(|l| !l.is_empty()) {
-                // Several causes are numbered (`0: …`), a single one isn't.
                 let cause = match line.split_once(": ") {
                     Some((n, cause)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => cause,
                     _ => line,
@@ -1092,13 +987,12 @@ pub(crate) mod tests {
     use super::*;
     use crate::serve::daemon::tests::scratch;
 
-    fn env() -> BTreeMap<String, String> {
-        // `sh` scripts need a PATH; a real client sends its whole env.
+    fn env_with_path_for_sh() -> BTreeMap<String, String> {
         BTreeMap::from([("PATH".to_string(), std::env::var("PATH").unwrap_or_default())])
     }
 
     fn req(verb: Verb, detach: bool) -> VerbRequest {
-        VerbRequest { root: "/cfg".into(), env: env(), verb, detach, tty: None }
+        VerbRequest { root: "/cfg".into(), env: env_with_path_for_sh(), verb, detach, tty: None }
     }
 
     fn one(name: &str) -> Target {
@@ -1145,8 +1039,6 @@ pub(crate) mod tests {
         assert_eq!(argv(&req(Verb::Gc { force: true }, false)), with(&["gc", "--force"]));
     }
 
-    /// The argv parses as the CLI's own verb with the request's values, so a
-    /// flag rename can't drift.
     #[test]
     fn argv_parses_as_the_cli() {
         use crate::{Cli, Command};
@@ -1174,8 +1066,6 @@ pub(crate) mod tests {
                 assert_eq!(sandbox.as_deref(), Some("-web"));
                 assert_eq!(profile.as_deref(), Some("work"));
                 assert_eq!((name.as_deref(), branch.as_deref(), base.as_deref()), (Some("w2"), Some("-b"), Some("origin/main")));
-                // The daemon detaches by itself: the subprocess never gets `-d`.
-                // Nor `--place`: placement is the daemon's, the subprocess runs here.
                 assert!(json && reprobe && env.is_empty() && dispatcher.is_none() && !detach && !place);
             }
             _ => panic!("not run"),
@@ -1226,7 +1116,6 @@ pub(crate) mod tests {
         assert_eq!(code("stop", json!({"root": r, "env": {}, "all": true})), Ok(()));
         assert_eq!(code("stop", json!({"root": "rel", "env": {}, "all": true})), Err("invalid"));
         assert_eq!(code("stop", json!({"root": "/nonexistent/dsv", "env": {}, "all": true})), Err("not-found"));
-        // Never the daemon's env.
         assert_eq!(code("stop", json!({"root": r, "all": true})), Err("invalid"));
         assert_eq!(code("stop", json!({"root": r, "env": {"A": 1}, "all": true})), Err("invalid"));
         assert_eq!(code("stop", json!({"root": r, "env": {"A=B": "x"}, "all": true})), Err("invalid"));
@@ -1257,7 +1146,6 @@ pub(crate) mod tests {
         assert_eq!(parse("gc", json!({"root": r, "env": {}})).unwrap().verb, Verb::Gc { force: false });
         assert_eq!(code("gc", json!({"root": r})), Err("invalid"));
         assert_eq!(code("gc", json!({"env": {}})), Err("invalid"));
-        // `tty`: the build verbs', checked.
         let size = TtySize { cols: 100, rows: 30 };
         let tty = |method: &str, extra: Value| {
             let mut params = json!({"root": r, "env": {}, "instance": "w", "sandbox": "web"});
@@ -1283,7 +1171,6 @@ pub(crate) mod tests {
         assert_eq!(detach_at(&req(Verb::Rebuild { target: one("w"), force: false, reprobe: false }, true)), DetachAt::Registered);
         assert_eq!(detach_at(&req(Verb::Rebuild { target: Target::All, force: false, reprobe: false }, true)), DetachAt::Spawn);
         assert_eq!(detach_at(&req(Verb::Start { target: one("w") }, true)), DetachAt::Spawn);
-        // Held verbs: `detach` only spares them a hang-up's cancel.
         assert_eq!(detach_at(&req(Verb::ServicesRebuild { name: "db".into() }, true)), DetachAt::Never);
         assert_eq!(detach_at(&req(Verb::Gc { force: false }, true)), DetachAt::Never);
         assert_eq!(detach_at(&req(Verb::Stop { target: one("w") }, true)), DetachAt::Never);
@@ -1294,12 +1181,11 @@ pub(crate) mod tests {
 
     #[test]
     fn utf8_split_across_reads_is_held_back() {
-        let euro = "€".as_bytes(); // 3 bytes
+        let euro = "€".as_bytes();
         assert_eq!(complete_utf8(b"abc"), 3);
         assert_eq!(complete_utf8(&[b'a', euro[0]]), 1);
         assert_eq!(complete_utf8(&[b'a', euro[0], euro[1]]), 1);
         assert_eq!(complete_utf8(&[b'a', euro[0], euro[1], euro[2]]), 4);
-        // Garbage isn't held forever.
         assert_eq!(complete_utf8(&[0x80, 0x80, 0x80, 0x80]), 4);
         assert_eq!(complete_utf8(&[]), 0);
     }
@@ -1338,7 +1224,6 @@ pub(crate) mod tests {
         assert_eq!(t.instance.as_deref(), Some("web-2"));
         let s = state(&progress("web-2", "failed", 42));
         assert_eq!(t.observe(&s, alive), vec![("web-2".to_string(), "failed".to_string())]);
-        // A dead pid's in-flight phase reads as failed (interrupted).
         let mut t = Tracker::new(42, BTreeSet::new());
         let dead = |p: &Progress| p.view(|_| false, None);
         assert_eq!(t.observe(&state(&progress("w", "creating", 42)), dead), vec![("w".to_string(), "failed".to_string())]);
@@ -1348,7 +1233,6 @@ pub(crate) mod tests {
         assert_eq!(t.added(&state(&format!("{}{}", instance_toml("a", ""), instance_toml("b", "")))), None, "two: unknown");
     }
 
-    /// A fake connection: records notifications, hangs up on cue.
     #[derive(Default)]
     pub(crate) struct FakePeer {
         notes: Mutex<Vec<(String, Value)>>,
@@ -1395,8 +1279,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A runner whose verbs are `script` (`sh -c`, the argv as `$1…`), with
-    /// a scratch spool and state; `$STATE` and `$DIR` point at them.
     pub(crate) fn script_runner(tag: &str, script: &str) -> (Runner, PathBuf) {
         let dir = scratch(&format!("verbs-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1433,7 +1315,6 @@ pub(crate) mod tests {
             std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, [".30-0.out.tmp", "10.err", "10.out", "notes"]);
-        // A missing dir: nothing to adopt.
         assert!(sweep(&dir.join("nope"), &|_| true, |_| {}).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1456,19 +1337,15 @@ pub(crate) mod tests {
         let table = Arc::new(InFlight::default());
         let peer = FakePeer::default();
         let out = serve(&stop("web"), Some(7), &runner, &table, &peer, "test", |_| {});
-        // No such instance in the (empty) state: unknown.
         assert_eq!(out.answer().unwrap(), json!({"instance": null, "exit": 0}));
         assert_eq!(peer.output("stdout"), "args: --in-process -C /cfg stop -- web\no2\n");
         assert_eq!(peer.output("stderr"), "e1\ne2 €\n");
         assert!(peer.notes.lock().unwrap().iter().all(|(_, p)| p["request"] == 7));
         assert_eq!(table.len(), 0);
-        // Spool files are gone once the exit is reported.
         assert_eq!(std::fs::read_dir(&runner.spool).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The request's `tty` reaches the verb as `DEVSANDBOX_TTY`, and only
-    /// the request's: none, and the caller's env can't slip one in.
     #[test]
     fn a_tty_request_runs_its_verb_with_the_size_in_the_env() {
         let (runner, dir) = script_runner("tty", r#"echo "tty=${DEVSANDBOX_TTY-unset}""#);
@@ -1487,8 +1364,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// No instance verb: even an instance named like the service isn't
-    /// what the answer names, on success or failure.
     #[test]
     fn services_rebuild_answers_no_instance() {
         let (runner, dir) = script_runner("svc", r#"echo "args: $*"; [ "$7" = db ] || { echo 'Error: no service' >&2; exit 2; }"#);
@@ -1525,10 +1400,8 @@ pub(crate) mod tests {
         let f = out.answer().unwrap_err();
         assert_eq!((f.code, f.message.as_str()), ("failed", "no space"));
         assert_eq!(f.data, Some(json!({"exit": 3, "instance": null})));
-        // A name that resolves (sandbox `web` → its one instance) is named.
         let out = serve(&stop("web"), Some(2), &runner, &Arc::default(), &peer, "test", |_| {});
         assert_eq!(out.answer().unwrap_err().data, Some(json!({"exit": 3, "instance": "web-2"})));
-        // Killed by a signal: 128 + it.
         let (runner, dir2) = script_runner("killed", "kill -9 $$");
         let f = serve(&stop("x"), None, &runner, &Arc::default(), &peer, "test", |_| {}).answer().unwrap_err();
         assert_eq!(f.data.unwrap()["exit"], 137);
@@ -1544,7 +1417,6 @@ pub(crate) mod tests {
         let peer = FakePeer::default();
         let f = serve(&rm(true), None, &runner, &Arc::default(), &peer, "test", |_| {}).answer().unwrap_err();
         assert_eq!((f.code, f.message.as_str(), f.data), ("confirm", q, None));
-        // Not asked for: exit 3 is any failure.
         let f = serve(&rm(false), None, &runner, &Arc::default(), &peer, "test", |_| {}).answer().unwrap_err();
         assert_eq!((f.code, f.data), ("failed", Some(json!({"exit": 3, "instance": null}))));
         let (runner, dir2) = script_runner("confirm-other", "echo 'Error: boom' >&2; exit 1");
@@ -1567,7 +1439,6 @@ pub(crate) mod tests {
         let f = serve(&run(true), None, &runner, &Arc::default(), &peer, "test", |_| {}).answer().unwrap_err();
         assert_eq!((f.code, f.message.as_str()), ("approve", m));
         assert_eq!(f.data, Some(json!({"credential": "sentry-work", "version": "0123456789ab"})));
-        // Not asked for: exit 3 is any failure.
         let f = serve(&run(false), None, &runner, &Arc::default(), &peer, "test", |_| {}).answer().unwrap_err();
         assert_eq!(f.code, "failed");
         let (runner, dir2) = script_runner("approve-other", "echo 'Error: boom' >&2; exit 3");
@@ -1577,8 +1448,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
-    /// `$` is the child's pid: the script records itself as the verb does.
-    fn phase_script(steps: &[&str]) -> String {
+    fn script_recording_its_pid_per_phase(steps: &[&str]) -> String {
         let mut script = String::new();
         for phase in steps {
             let progress = match *phase {
@@ -1593,7 +1463,7 @@ pub(crate) mod tests {
 
     #[test]
     fn progress_follows_the_childs_instance() {
-        let (runner, dir) = script_runner("progress", &phase_script(&["preparing", "building", "ready"]));
+        let (runner, dir) = script_runner("progress", &script_recording_its_pid_per_phase(&["preparing", "building", "ready"]));
         let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, json: false, reprobe: false, ask: false };
         let peer = FakePeer::default();
         let out = serve(&req(run, false), Some(3), &runner, &Arc::default(), &peer, "test", |_| {});
@@ -1607,7 +1477,7 @@ pub(crate) mod tests {
 
     #[test]
     fn detach_answers_once_registered_and_the_verb_runs_on() {
-        let script = format!("{} touch \"$DIR/finished\"", phase_script(&["building", "building", "building", "ready"]));
+        let script = format!("{} touch \"$DIR/finished\"", script_recording_its_pid_per_phase(&["building", "building", "building", "ready"]));
         let (runner, dir) = script_runner("detach", &script);
         let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, json: true, reprobe: false, ask: false };
         let table = Arc::new(InFlight::default());
@@ -1619,13 +1489,11 @@ pub(crate) mod tests {
         assert_eq!((&answer["instance"], &answer["detached"]), (&json!("web-2"), &json!(true)));
         assert_eq!(answer["record"]["name"], "web-2");
         assert_eq!(answer["record"]["container"], "devsandbox-web-2");
-        // Still a holder until reaped, then cleaned up.
         assert_eq!(table.len(), 1);
         wait_for("the reaper", || table.len() == 0);
         assert!(dir.join("finished").exists());
         assert_eq!(std::fs::read_dir(&runner.spool).unwrap().count(), 0);
 
-        // `start`: right after the spawn.
         let (runner, dir2) = script_runner("detach-start", "sleep 0.5");
         let started = Instant::now();
         let out = serve(&req(Verb::Start { target: Target::All }, true), None, &runner, &table, &peer, "test", |_| {});
@@ -1673,23 +1541,84 @@ pub(crate) mod tests {
             assert_eq!(Left::after_write(&kind.into(), false), Left::HungUp, "{kind:?}");
             assert_eq!(Left::after_write(&kind.into(), true), Left::Detached, "{kind:?}");
         }
-        // The write timeout: a client that stopped reading (a paused pager).
         for kind in [WouldBlock, TimedOut] {
             assert_eq!(Left::after_write(&kind.into(), false), Left::Slow, "{kind:?}");
         }
     }
 
     #[test]
-    fn a_detached_request_survives_a_hang_up_before_its_answer() {
+    fn a_detached_request_not_yet_registered_survives_a_hang_up_before_its_answer() {
         let (runner, dir) = script_runner("detach-hangup", TRAPPED);
         let table = Arc::new(InFlight::default());
         let peer = FakePeer::default();
         *peer.hang_up_at.lock().unwrap() = Some(Instant::now() + Duration::from_millis(300));
-        // `rebuild <one>` detaches only once registered, which the script never does.
         let out = serve(&req(Verb::Rebuild { target: one("w"), force: false, reprobe: false }, true), None, &runner, &table, &peer, "test", |_| {});
         assert!(matches!(out, Outcome::Gone));
         wait_for("the verb", || dir.join("done").exists());
         assert!(!dir.join("int").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spool_files_are_owner_only_because_verb_output_can_carry_secrets() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("verbs-spool-mode");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_write, spool) = Spool::create(&dir.join("x.out"), false).unwrap();
+        assert_eq!(std::fs::metadata(&spool.path).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_output_chunk_fits_a_wire_line_even_when_every_byte_escapes() {
+        assert!((CHUNK as u64) * 6 < crate::serve::proto::MAX_LINE);
+    }
+
+    #[test]
+    fn the_subprocess_never_gets_detach_or_place_flags() {
+        let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, json: true, reprobe: false, ask: false };
+        let rm = Verb::Rm { instance: "w".into(), delete_branch: None, force: false, ask: false };
+        let verbs = [
+            run,
+            Verb::Rebuild { target: one("w"), force: false, reprobe: false },
+            Verb::Rebuild { target: Target::All, force: false, reprobe: false },
+            Verb::Start { target: one("w") },
+            Verb::Stop { target: one("w") },
+            rm,
+            Verb::ServicesRebuild { name: "db".into() },
+            Verb::Gc { force: false },
+        ];
+        for verb in verbs {
+            let args = argv(&req(verb.clone(), true));
+            for banned in ["-d", "--detach", "--place"] {
+                assert!(!args.iter().any(|a| a == banned), "{verb:?}: {args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_verb_that_cannot_spawn_leaves_no_spool_files_or_holder() {
+        let dir = scratch("verbs-nospawn");
+        std::fs::create_dir_all(&dir).unwrap();
+        let runner = Runner {
+            program: vec!["/nonexistent/devsandbox-prog".into()],
+            spool: dir.join("spool"),
+            state: dir.join("state.toml"),
+        };
+        let table = Arc::new(InFlight::default());
+        let out = serve(&stop("w"), None, &runner, &table, &FakePeer::default(), "test", |_| {});
+        assert!(out.answer().is_err());
+        assert_eq!(std::fs::read_dir(&runner.spool).unwrap().count(), 0);
+        assert_eq!(table.len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_answers_no_instance() {
+        let (runner, dir) = script_runner("gc", "true");
+        std::fs::write(&runner.state, instance_toml("web", "")).unwrap();
+        let out = serve(&req(Verb::Gc { force: false }, false), Some(1), &runner, &Arc::default(), &FakePeer::default(), "test", |_| {});
+        assert_eq!(out.answer().unwrap(), json!({"instance": null, "exit": 0}));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1702,7 +1631,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every verb's params, results and notifications match `index.d.ts`.
     #[test]
     fn npm_typings_match_the_verb_wire() {
         use crate::serve::dts::{assert_matches, prop_type};

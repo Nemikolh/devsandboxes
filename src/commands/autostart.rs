@@ -1,3 +1,16 @@
+//! Autostart: bring up every `autostart` sandbox of a config root once per
+//! host boot (docs/architecture/automations/autostart.md), after
+//! `run`/`start`/`rebuild` and at the daemon's startup pass. [`autostart`]
+//! never fails its caller: problems are warnings on stderr, and no loadable
+//! config or no readable boot id is a silent no-op. The decision
+//! ([`actions`]) is pure over state rows and an injected liveness query.
+//! The boot id is the key of the once-per-boot record and is also stamped on
+//! an instance's `progress` (`state::Progress::view`); it is cached for the
+//! process because the snapshot asks once per instance per tick (a `sysctl`
+//! spawn on macOS). Where the runtime restarts the container
+//! ([`runtime_restarts`]) the in-container boot hook, not the host, owns
+//! `postStartCommand` on `start`.
+
 use std::path::Path;
 
 use super::{run, services, start};
@@ -5,15 +18,6 @@ use crate::config::{Autostart, Config};
 use crate::runtime::backend;
 use crate::state::State;
 
-/// Bring up every `autostart` sandbox of the config root in `dir`, once per
-/// host boot (docs/architecture/automations/autostart.md). Called after
-/// `run`/`start`/`rebuild` and by the daemon's startup pass
-/// (`serve/host.rs`); never fails the caller — problems are
-/// warnings on stderr. No loadable config or no readable boot id is a silent
-/// no-op.
-///
-/// The boot is recorded (and saved) *before* acting, so a start that keeps
-/// failing can't retrigger on every invocation; the next boot retries.
 pub fn autostart(dir: &Path) {
     let Ok(config) = Config::load(dir) else { return };
     let Some(boot) = boot_id() else { return };
@@ -34,19 +38,13 @@ pub fn autostart(dir: &Path) {
         .keys()
         .filter(|name| match config.resolve_sandbox(name) {
             Ok(sandbox) => sandbox.properties.autostart.unwrap_or_default() != Autostart::Off,
-            // Surfaced by the command that uses it; autostart just skips it.
             Err(_) => false,
         })
         .cloned()
         .collect();
-    // Not recorded: adding `autostart` later this boot must still take effect.
     if sandboxes.is_empty() {
         return;
     }
-    // Not recorded either: with the runtime down (Docker Desktop not up yet,
-    // Apple `container system start` not run) every inspect reads as "no such
-    // container", so acting now would only print misleading notes and burn
-    // this boot's pass.
     if let Err(e) = backend().list(false, crate::runtime::NAME_PREFIX) {
         eprintln!(
             "warning: autostart: {} is not reachable ({e:#}); retried on the next \
@@ -56,7 +54,6 @@ pub fn autostart(dir: &Path) {
         return;
     }
 
-    // Claimed under the state lock, so of two racing passes only one acts.
     let claimed = State::update(|fresh| {
         let due = due(fresh.autostart_boot.get(&project).map(String::as_str), &boot);
         if due {
@@ -68,7 +65,6 @@ pub fn autostart(dir: &Path) {
         Ok(true) => {}
         Ok(false) => return,
         Err(e) => {
-            // Acting without the record would repeat on every invocation.
             eprintln!("warning: autostart skipped: {e:#}");
             return;
         }
@@ -130,21 +126,14 @@ pub fn autostart(dir: &Path) {
     }
 }
 
-/// An instance row from state, as the decision sees it.
 struct Row<'a> {
     key: &'a str,
     sandbox: &'a str,
     project: &'a str,
-    /// Dispatcher-owned (`Instance.dispatcher` set).
     child: bool,
-    /// Being materialized, or failed (`Instance.progress` set,
-    /// docs/architecture/instances/lifecycle.md).
     not_ready: bool,
 }
 
-/// Container state of an instance. `Unknown` (the runtime query failed) is
-/// left alone but still counts as an existing instance, so no duplicate is
-/// created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Liveness {
     Running,
@@ -155,36 +144,16 @@ enum Liveness {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
-    /// Start this stopped instance (full `start` path).
     Start(String),
-    /// Create a first instance of this sandbox (`run` semantics).
     Run(String),
-    /// The instance's container is gone; tell the user instead of recreating.
     SkipMissing(String),
-    /// In flight or failed: its `run`/`rebuild` owns it, or the user decides
-    /// (`rebuild` retries, `rm` removes); noted, never started.
     SkipNotReady(String),
 }
 
-/// Whether this boot still needs an autostart pass for the project.
 fn due(recorded: Option<&str>, boot: &str) -> bool {
     recorded != Some(boot)
 }
 
-/// What to do for each autostart sandbox (in `sandboxes` order): its
-/// instances from `project` are started when stopped, skipped when running,
-/// noted when containerless; a sandbox with none gets a `Run`. Instances of
-/// other config roots are ignored. `liveness` is only queried for relevant
-/// instances, so unrelated containers cost no runtime call.
-///
-/// In-flight and failed instances are noted, never started (nor queried);
-/// they still count as existing, so they get no duplicate `Run`.
-///
-/// Dispatcher children are never started or noted (and not queried): their
-/// dispatcher `ensure`s them when it needs them. They still count as existing
-/// instances, so a sandbox whose only instances are children gets no `Run` —
-/// the dispatcher owns that fleet, and a stray non-child instance would be
-/// one nobody asked for.
 fn actions(
     project: &str,
     sandboxes: &[String],
@@ -216,15 +185,8 @@ fn actions(
     out
 }
 
-/// Restart policy an `autostart = "runtime"` container carries; `unless-stopped`
-/// so a container the user stopped stays stopped across a runtime restart.
 const RUNTIME_RESTART: &str = "unless-stopped";
 
-/// The `--restart` policy to create a container with (only on backends that
-/// support one) and the warnings to print at `run`. Podman only honors the
-/// policy at boot through `podman-restart.service`, which devsandbox never
-/// installs; Apple `container` has no restart policy, so the sandbox falls
-/// back to the devsandbox-driven pass (`autostart = true`).
 pub(crate) fn restart_decision(
     mode: Option<Autostart>,
     supported: bool,
@@ -253,32 +215,20 @@ pub(crate) fn restart_decision(
     (Some(RUNTIME_RESTART), warnings)
 }
 
-/// Backend name as users know it in messages.
 fn runtime_label(backend: &str) -> &str {
     if backend == "container" { "Apple container" } else { backend }
 }
 
-/// Whether the runtime itself restarts the container (`"runtime"` on a backend
-/// with restart policies). Then the in-container boot hook, not the host, owns
-/// `postStartCommand` on `start` (docs/architecture/automations/autostart.md);
-/// elsewhere `"runtime"` behaves as `true` (see [`restart_decision`]).
 pub(crate) fn runtime_restarts(mode: Option<Autostart>, supported: bool) -> bool {
     mode == Some(Autostart::Runtime) && supported
 }
 
-/// The policy to switch an existing container to so it matches `mode`, or
-/// `None` when `current` already does. `autostart` isn't hashed for drift, so
-/// a flip is applied in place on start instead of requiring a rebuild. An
-/// unset policy (empty) counts as `no`; an unknown current policy is updated.
 fn restart_update(mode: Option<Autostart>, current: Option<&str>) -> Option<&'static str> {
     let desired = if mode == Some(Autostart::Runtime) { RUNTIME_RESTART } else { "no" };
     let current = current.map(|c| if c.is_empty() { "no" } else { c });
     (current != Some(desired)).then_some(desired)
 }
 
-/// Bring `container`'s restart policy in line with `mode` (no-op on backends
-/// without restart policies). Never fails the caller: an old podman without
-/// `update --restart` gets a warning pointing at a recreate.
 pub(crate) fn apply_restart_policy(container: &str, instance: &str, mode: Option<Autostart>) {
     if !backend().supports_restart_policy() {
         return;
@@ -293,11 +243,6 @@ pub(crate) fn apply_restart_policy(container: &str, instance: &str, mode: Option
     }
 }
 
-/// The host's current boot id, or `None` when it can't be read (or the OS has
-/// no supported source). Also stamped on an instance's `progress`, so a
-/// reader can tell a phase recorded before a reboot (`state::Progress::view`).
-/// Cached for the process: it can't change while we run, and the snapshot
-/// asks once per instance per tick (a `sysctl` spawn on macOS).
 pub(crate) fn boot_id() -> Option<String> {
     static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     CACHED.get_or_init(read_boot_id).clone()
@@ -327,16 +272,13 @@ fn read_boot_id() -> Option<String> {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only Linux reads `/proc/sys/kernel/random/boot_id`"))]
 fn parse_linux_boot_id(text: &str) -> Option<String> {
     let id = text.trim();
     (!id.is_empty()).then(|| id.to_string())
 }
 
-/// `sysctl -n kern.boottime` prints `{ sec = 1695000000, usec = 123456 } Mon
-/// Sep 18 …`; the braced part is the stable id (the date suffix is
-/// locale/timezone-dependent).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only macOS reads `kern.boottime`"))]
 fn parse_macos_boottime(text: &str) -> Option<String> {
     let text = text.trim_start();
     if !text.starts_with('{') {
@@ -451,6 +393,12 @@ mod tests {
         );
         assert_eq!(parse_macos_boottime("garbage"), None);
         assert_eq!(parse_macos_boottime("{ sec = 1"), None);
+    }
+
+    #[test]
+    fn macos_boottime_id_ignores_the_locale_dependent_date_suffix() {
+        let id = parse_macos_boottime("{ sec = 1695000000, usec = 123456 } Mon Sep 18 10:00:00 2023\n");
+        assert_eq!(id, parse_macos_boottime("{ sec = 1695000000, usec = 123456 } lun. 18 sept. 2023\n"));
     }
 
     #[test]

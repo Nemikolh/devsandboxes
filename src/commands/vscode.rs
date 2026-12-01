@@ -1,3 +1,44 @@
+//! `devsandbox vscode` and the dashboard's `o` (both through [`launch`]): open
+//! VS Code attached to an instance's container, detached and silent, since
+//! the dashboard owns the terminal and `code`'s chatter must not land on it.
+//! Extensions come from the sandbox resolved in the instance's own config
+//! root (state is global, so the cwd's may be another or none); failing to
+//! resolve is non-fatal and keeps the extensions `run` registered. The window
+//! is the generated `.code-workspace` (named after the instance, with the
+//! extra `folders` roots), else the plain workspace folder. The Remote-
+//! Containers authority is `attached-container+<hex name>` on docker/podman;
+//! Apple `container` uses `apple-container+<hex of JSON {id, image}>`, needs
+//! the user's `dev.containers.experimentalAppleContainerSupport`, and sends an
+//! empty image when inspect can't tell (the resolver only requires `id`). A
+//! launch is a point-in-time attach, so this host becomes the instance's
+//! latest attach.
+//!
+//! With a [`Goto`], the host `code` runs first, as it opens or focuses the
+//! window the in-container CLI needs, then the helper's `devsbd vscode-goto`
+//! (docs/architecture/helper/in-container.md) opens the file. That exec runs
+//! as root, to find the window whoever owns it (the helper drops to the owner
+//! for the CLI), and is captured and bounded, never inherited: the container
+//! controls its output and duration, which must not hang `vscode` or the
+//! TUI's worker. The helper polls up to `GOTO_WAIT_SECS` for the window, as a
+//! first attach may install the VS Code server before the extension host
+//! appears; the host's bound adds slack for the exec and the remote CLI. A
+//! [`Goto`] path is relative to the workspace folder, normalized, never
+//! absolute or `..`, so joining it can't leave the workspace.
+//!
+//! An instance with a credential claim (git-gateway, *Other ways around the
+//! gateway*) is refused with [`LeakRefused`] (which the dashboard tells from
+//! other errors to offer the open anyway; `exposed` is a running extension
+//! host lacking [`leak_overrides`], else unverified) unless the running
+//! extension hosts check safe or `allow_credential_leak`. Dev Containers
+//! hands an attached container the local extension host's agent
+//! (`SSH_AUTH_SOCK`, any non-empty value: a window's env is VS Code's own
+//! overlaid with the CLI's) and a git credential helper running host `git
+//! credential` with that env, so `code` gets [`leak_overrides`]: the
+//! `GIT_CONFIG_*` entry resets every configured helper and `GIT_ASKPASS`
+//! stops an inherited prompt. `code` reuses a running VS Code whose extension
+//! hosts keep the env they started with, hence the [`Safety`] check of them.
+//! These switches are host-side user settings devsandbox can't set.
+
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
@@ -12,36 +53,22 @@ use crate::credentials::instance::InstanceClaim;
 use crate::runtime::{backend, bounded};
 use crate::state::{Instance, State};
 
-/// How long `devsbd vscode-goto` polls for the window to attach: a first
-/// attach may install the VS Code server before the extension host appears.
 const GOTO_WAIT_SECS: u32 = 30;
 
-/// Host-side bound on the whole goto exec: the helper's wait plus slack for
-/// the exec itself and the remote CLI. The container controls how long it
-/// runs, so it must not hang `vscode` (or the TUI's worker) forever.
 const GOTO_TIMEOUT: Duration = Duration::from_secs(GOTO_WAIT_SECS as u64 + 10);
 
-/// Helper stdout kept: it prints one `socket=… pid=… cli=…` line plus the
-/// remote CLI's output, none of which is shown.
 const GOTO_OUTPUT_CAP: usize = 64 * 1024;
 
-/// `devsbd vscode-goto`'s exit code for "no VS Code window attached".
 const GOTO_NO_WINDOW: i32 = 3;
 
-/// A file position to open in the attached window: `path` is relative to the
-/// instance's workspace folder and normalized (no `.`/empty components), with
-/// no `..` and not absolute, so joining it can't leave the workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Goto {
     pub path: String,
     pub line: Option<u32>,
-    /// Only with a `line` (VS Code's `-g` has no column-only form).
     pub col: Option<u32>,
 }
 
 impl Goto {
-    /// Validate and normalize the parts (the Inbox `vscode` action carries
-    /// them separately).
     pub fn new(path: &str, line: Option<u32>, col: Option<u32>) -> Result<Goto, String> {
         if path.starts_with('/') || path.starts_with('~') {
             return Err(format!("goto path must be relative to the workspace: {path}"));
@@ -62,9 +89,6 @@ impl Goto {
         Ok(Goto { path: parts.join("/"), line, col })
     }
 
-    /// `PATH[:LINE[:COL]]`. Numbers are taken from the right, so a `:` inside
-    /// the path (`a:b.rs:3`) survives; what's left must not still end in
-    /// `:<digits>` (`x:1:2:3`), which VS Code's `-g` would read differently.
     pub fn parse(spec: &str) -> Result<Goto, String> {
         let mut path = spec;
         let mut nums = Vec::new();
@@ -88,13 +112,10 @@ impl Goto {
         Goto::new(path, nums.first().copied(), nums.get(1).copied())
     }
 
-    /// The in-container absolute path: `workspace` is the instance's
-    /// workspace folder as the container sees it (`Instance::workspace`).
     pub fn abs_in(&self, workspace: &str) -> String {
         format!("{}/{}", workspace.trim_end_matches('/'), self.path)
     }
 
-    /// `devsbd vscode-goto`'s argument: `<abs>[:line[:col]]`.
     fn arg_in(&self, workspace: &str) -> String {
         format!("{}{}", self.abs_in(workspace), self.suffix())
     }
@@ -108,27 +129,20 @@ impl Goto {
     }
 }
 
-/// The relative form, `path[:line[:col]]`, as the user wrote it.
 impl fmt::Display for Goto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}{}", self.path, self.suffix())
     }
 }
 
-/// How the in-container half of a goto went.
 #[derive(Debug, PartialEq, Eq)]
 pub enum GotoOutcome {
     Opened,
-    /// No window attached within the helper's wait.
     NotReady,
-    /// No helper recorded for the instance: nothing to exec.
     NoHelper,
-    /// Anything else, with a one-line reason.
     Failed(String),
 }
 
-/// The status line for a launch with a goto; `hint` is the runtime caveat
-/// `launch` appends either way.
 pub fn goto_status(goto: &Goto, outcome: &GotoOutcome, hint: &str) -> String {
     let why = match outcome {
         GotoOutcome::Opened => return format!("opened VS Code at {goto}{hint}"),
@@ -139,10 +153,6 @@ pub fn goto_status(goto: &Goto, outcome: &GotoOutcome, hint: &str) -> String {
     format!("opened VS Code; --goto dropped ({why}){hint}")
 }
 
-/// Run `devsbd vscode-goto` as root in `container` (root to find the window
-/// whoever owns it; the helper drops to the owner for the CLI). Captured and
-/// bounded, never inherited: the TUI runs this while it owns the terminal,
-/// and the container controls the output and the duration.
 pub fn goto_in(container: &str, workspace: &str, goto: &Goto) -> GotoOutcome {
     let arg = goto.arg_in(workspace);
     let wait = GOTO_WAIT_SECS.to_string();
@@ -166,10 +176,6 @@ pub fn goto_in(container: &str, workspace: &str, goto: &Goto) -> GotoOutcome {
     }
 }
 
-/// CLI entry point: open VS Code attached to the instance `name` resolves to
-/// (same as `o` in the dashboard), at `goto` when given. An instance with
-/// a credential claim opens only when no VS Code window can leak
-/// ([`launch`]), else only with `allow_credential_leak`, warned.
 pub fn vscode(dir: &Path, name: &str, goto: Option<&Goto>, allow_credential_leak: bool) -> Result<()> {
     let state = State::load()?;
     let key = resolve_instance(&state, name)?;
@@ -184,12 +190,9 @@ pub fn vscode(dir: &Path, name: &str, goto: Option<&Goto>, allow_credential_leak
     Ok(())
 }
 
-/// [`launch`]'s refusal of an instance with a credential claim: the
-/// dashboard tells it from other errors to offer the open anyway.
 #[derive(Debug)]
 pub struct LeakRefused {
     pub message: String,
-    /// A running extension host lacks [`leak_overrides`] (else unverified).
     pub exposed: bool,
 }
 
@@ -201,8 +204,6 @@ impl fmt::Display for LeakRefused {
 
 impl std::error::Error for LeakRefused {}
 
-/// [`launch`]'s refusal of an instance with `claims`, unless `allowed` or
-/// the running extension hosts are `safety`-checked safe.
 fn leak_refusal(instance: &str, claims: &[InstanceClaim], allowed: bool, safety: Safety) -> Option<String> {
     let why = credential_leak(instance, claims).filter(|_| !allowed && safety != Safety::Safe)?;
     let anyway = format!("`devsandbox vscode --allow-credential-leak {instance}` opens it anyway");
@@ -214,13 +215,6 @@ fn leak_refusal(instance: &str, claims: &[InstanceClaim], allowed: bool, safety:
     })
 }
 
-/// The env `code` gets for an instance with a claim, cutting what Dev
-/// Containers hands an attached container: it forwards the agent at the
-/// local extension host's `SSH_AUTH_SOCK` (any non-empty value; empty or
-/// unset isn't enough, since a window's env is VS Code's own overlaid with
-/// the CLI's), and its git credential helper runs host `git credential`
-/// with the extension host's env, where the `GIT_CONFIG_*` entry resets
-/// every configured helper and `GIT_ASKPASS` stops an inherited prompt.
 pub fn leak_overrides() -> [(&'static str, &'static str); 5] {
     [
         ("SSH_AUTH_SOCK", "/nonexistent"),
@@ -231,23 +225,15 @@ pub fn leak_overrides() -> [(&'static str, &'static str); 5] {
     ]
 }
 
-/// Whether the local VS Code extension hosts already running would leak
-/// to a new attach: `code` reuses a running VS Code, whose windows'
-/// extension hosts keep the env they started with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Safety {
-    /// None running, or every one started with [`leak_overrides`].
     Safe,
-    /// One started without them.
     Exposed,
-    /// Not checkable on this platform.
     Unverified,
 }
 
-/// The local extension hosts' marker in their environ.
 const EXT_HOST_ENTRYPOINT: (&str, &str) = ("VSCODE_ESM_ENTRYPOINT", "vs/workbench/api/node/extensionHostProcess");
 
-/// [`Safety`] over the environs of this user's processes.
 fn verdict<'a>(environs: impl IntoIterator<Item = &'a HashMap<String, String>>) -> Safety {
     let (key, value) = EXT_HOST_ENTRYPOINT;
     let exposed = environs
@@ -257,7 +243,6 @@ fn verdict<'a>(environs: impl IntoIterator<Item = &'a HashMap<String, String>>) 
     if exposed { Safety::Exposed } else { Safety::Safe }
 }
 
-/// One `/proc/<pid>/environ`: NUL-separated `KEY=VALUE`s, non-UTF-8 lossy.
 fn parse_environ(bytes: &[u8]) -> HashMap<String, String> {
     bytes
         .split(|&b| b == 0)
@@ -269,12 +254,9 @@ fn parse_environ(bytes: &[u8]) -> HashMap<String, String> {
         .collect()
 }
 
-/// [`verdict`] over the current uid's processes; unreadable ones (gone,
-/// another user's) are skipped.
 #[cfg(target_os = "linux")]
 fn ext_hosts_safety() -> Safety {
     use std::os::unix::fs::MetadataExt;
-    // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Safety::Unverified;
@@ -294,11 +276,6 @@ fn ext_hosts_safety() -> Safety {
     Safety::Unverified
 }
 
-/// Why attaching VS Code to an instance with `claims` hands the sandbox
-/// what the broker keeps out (git-gateway, *Other ways around the
-/// gateway*): Dev Containers' git credential helper, its forwarded agent
-/// and the git extension's askpass reach the host's logins, and their
-/// switches are host-side user settings devsandbox can't set.
 fn credential_leak(instance: &str, claims: &[InstanceClaim]) -> Option<String> {
     if claims.is_empty() {
         return None;
@@ -310,16 +287,6 @@ fn credential_leak(instance: &str, claims: &[InstanceClaim]) -> Option<String> {
     ))
 }
 
-/// Launch VS Code attached to `info`'s container, detached. Writes the
-/// extensions name-config (best-effort), then spawns `code`. With `goto`,
-/// then has the helper open the file in that window
-/// (docs/architecture/helper/in-container.md, *`devsbd vscode-goto
-/// <abs>[:line[:col]] [--wait SECS]`*): the host `code` always runs first,
-/// since it opens or focuses the window the in-container CLI needs. Blocks up
-/// to [`GOTO_TIMEOUT`] then. Returns a one-line status. Shared with the TUI's
-/// `o` so both open identically. An instance with a credential claim gets
-/// `code` with [`leak_overrides`], and is refused ([`LeakRefused`]) unless
-/// the running extension hosts check safe or `allow_credential_leak`.
 pub fn launch(
     dir: &Path,
     instance: &str,
@@ -332,12 +299,6 @@ pub fn launch(
     if let Some(message) = leak_refusal(instance, &info.claims, allow_credential_leak, safety) {
         return Err(LeakRefused { message, exposed: safety == Safety::Exposed }.into());
     }
-    // Extensions come from the resolved sandbox, read from the instance's own
-    // config root: state is global, so `dir` (the cwd by default) may be
-    // another root or none. Failure to resolve is non-fatal: keep the
-    // extensions `run` registered. The user is the one every exec runs as,
-    // recorded at create (the identity plan's, not the config's
-    // `remoteUser`), so the attach opens as the user that owns the files.
     let config_dir = info.config_dir.as_deref().unwrap_or(dir);
     let resolved = Config::load(config_dir)
         .and_then(|cfg| cfg.resolve_sandbox(&info.sandbox))
@@ -352,18 +313,10 @@ pub fn launch(
         &crate::credentials::instance::ports(&info.claims, info.intercept.as_ref()).collect::<Vec<_>>(),
     );
 
-    // Prefer the generated `.code-workspace` (window named after the instance,
-    // carries the extra `folders` roots); instances created before it existed
-    // fall back to a plain folder open.
     let (flag, path) = match &info.workspace_file {
         Some(file) => ("--file-uri", file.as_str()),
         None => ("--folder-uri", info.workspace.as_str()),
     };
-    // The Remote-Containers extension resolves a different authority per runtime.
-    // Docker/podman use `attached-container` (hex of the bare container name).
-    // Apple `container` uses `apple-container` (hex of a JSON `{id, image}`
-    // payload) and requires the user's opt-in
-    // `dev.containers.experimentalAppleContainerSupport` setting.
     let (authority, hint) = if backend().name() == "container" {
         let image = apple_image_reference(&info.container).unwrap_or_default();
         let payload = serde_json::json!({ "id": info.container, "image": image }).to_string();
@@ -375,8 +328,6 @@ pub fn launch(
         (format!("attached-container+{}", hex_encode(&info.container)), "")
     };
     let uri = format!("vscode-remote://{authority}/{path}");
-    // Detached and silent: the dashboard calls this while it owns the
-    // terminal, so `code`'s own chatter must not land on the screen.
     let mut code = std::process::Command::new("code");
     if leaks {
         code.envs(leak_overrides());
@@ -387,8 +338,6 @@ pub fn launch(
         .stderr(std::process::Stdio::null())
         .spawn()
         .context("code: failed to launch (`code` on PATH?)")?;
-    // A point-in-time attach (`code` runs detached): it begins and ends at
-    // once, so this host is the instance's latest attach.
     #[cfg(unix)]
     drop(crate::serve::client::attach_hold(&info.instance_id, None));
     let Some(goto) = goto else {
@@ -401,10 +350,6 @@ pub fn launch(
     Ok(goto_status(goto, &outcome, hint))
 }
 
-/// Apple `container` image reference (`configuration.image.reference`) for
-/// `container`, needed in the `apple-container` attach URI payload. Best-effort:
-/// `None` when inspect fails or the field is absent, in which case the caller
-/// sends an empty image (the resolver only requires `id`).
 fn apple_image_reference(container: &str) -> Option<String> {
     let json = backend().inspect_json(container).ok()?;
     let v: serde_json::Value = serde_json::from_str(&json).ok()?;
@@ -416,7 +361,6 @@ fn apple_image_reference(container: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Lowercase hex of a string's UTF-8 bytes, as the Remote-Containers URI wants.
 fn hex_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {
@@ -435,14 +379,17 @@ mod tests {
     }
 
     #[test]
+    fn goto_normalizes_dot_and_empty_components() {
+        assert_eq!(Goto::parse("./src//a.rs/:7"), Ok(goto("src/a.rs", Some(7), None)));
+    }
+
+    #[test]
     fn goto_parses_numbers_from_the_right() {
         assert_eq!(Goto::parse("x.rs"), Ok(goto("x.rs", None, None)));
         assert_eq!(Goto::parse("x.rs:3"), Ok(goto("x.rs", Some(3), None)));
         assert_eq!(Goto::parse("x.rs:3:4"), Ok(goto("x.rs", Some(3), Some(4))));
         assert_eq!(Goto::parse("a:b.rs:3"), Ok(goto("a:b.rs", Some(3), None)));
         assert_eq!(Goto::parse("a:b.rs"), Ok(goto("a:b.rs", None, None)));
-        // Normalized: `.` and empty components dropped.
-        assert_eq!(Goto::parse("./src//a.rs/:7"), Ok(goto("src/a.rs", Some(7), None)));
         assert_eq!(Goto::parse("x.rs:3:4").unwrap().to_string(), "x.rs:3:4");
     }
 
@@ -486,8 +433,6 @@ mod tests {
         );
     }
 
-    /// `goto_in` against the fake window (`devsbd::fake_vscode_window`):
-    /// the helper ends up running the window's CLI with the joined path.
     #[test_utils::docker_test(helper)]
     fn goto_in_opens_the_joined_path_in_the_window_with_docker() -> Result<(), &'static str> {
         let stamp = std::time::SystemTime::now()
@@ -576,10 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn apple_authority_payload_roundtrips() {
-        // The `apple-container` authority carries hex of a JSON `{id, image}`
-        // payload; VS Code hex-decodes and `JSON.parse`s it. Verify the encoding
-        // devsandbox emits decodes back to that object.
+    fn apple_authority_payload_hex_decodes_to_the_json_vscode_parses() {
         let payload = serde_json::json!({ "id": "devsandbox-web", "image": "img:latest" })
             .to_string();
         let hex = hex_encode(&payload);

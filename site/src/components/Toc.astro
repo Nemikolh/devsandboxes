@@ -1,4 +1,8 @@
 ---
+// Highlights the section being read: the last heading scrolled past the top
+// band. The observer only signals that something moved across the band; the
+// pick itself is a position scan, so fast scrolls can't leave it stale. At
+// the very bottom the last heading wins, since it may never reach the band.
 import type { MarkdownHeading } from 'astro';
 import { ExternalLink } from '@lucide/astro';
 import { REPO_URL } from '../lib/nav';
@@ -32,9 +36,6 @@ const items = Astro.props.headings.filter((h) => h.depth === 2 || h.depth === 3)
 </aside>
 
 <script>
-  // Highlight the section being read: the last heading scrolled past the top
-  // band. The observer only signals "something moved across the band"; the
-  // pick itself is a position scan, so fast scrolls can't leave it stale.
   const links = [...document.querySelectorAll<HTMLAnchorElement>('[data-toc] a')];
   const targets = links
     .map((a) => document.getElementById(decodeURIComponent(a.hash.slice(1))))
@@ -45,7 +46,6 @@ const items = Astro.props.headings.filter((h) => h.depth === 2 || h.depth === 3)
     const update = () => {
       let current = targets[0];
       for (const t of targets) if (t.getBoundingClientRect().top <= band()) current = t;
-      // At the very bottom, the last heading may never reach the band.
       if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) {
         current = targets[targets.length - 1];
       }

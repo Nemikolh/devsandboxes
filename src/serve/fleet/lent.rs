@@ -7,31 +7,39 @@
 //! [`admit`] first and its answer through [`filter_answer`], every
 //! `instances.snapshot` pushed to it through [`filter_snapshot`], each
 //! against the [`Reach`] read from this host's files for that request
-//! ([`Reach::load`]: `member.toml`'s `trust` and `roots`, `state.toml`).
+//! ([`Reach::load`]: `member.toml`'s `trust` and `roots`, `state.toml`; a
+//! file that doesn't load fails closed: `worker`, no picked roots, no
+//! instances' roots).
 //!
 //! Under `trust = "worker"` (the default) a peer reaches this member's own
 //! roots ([`own_roots`] plus `member.toml`'s `roots`: each exactly, not
 //! what's nested in one) and its fleet root (all under it):
 //!
 //! - [`decide`] (pure, over the method and params): hello, `subscribe` /
-//!   `unsubscribe` to `instances` only, `instances.watch` / `unwatch`, the
-//!   quick calls (`machines::forward::QUICK`), `capacity.get`, `code.haves`, `mesh.folders`, `roots.list`,
-//!   `open.deliver` and the verbs but `gc` (host maintenance); never a `machine` param or a federated (`machines:
-//!   true`) request but `instances.watch` (a member watching its control plane);
-//!   everything else (`machines.*`,
-//!   `shutdown`, `helper.call`, `forwards.*`, the
-//!   Inbox, …) is `denied`.
+//!   `unsubscribe` to `instances` and `roots` only (`roots` says no more
+//!   than `roots.list`), `instances.watch` / `unwatch`, the quick calls
+//!   (`machines::forward::QUICK`), `capacity.get`, `code.haves`,
+//!   `mesh.folders`, `roots.list`, `open.deliver` and the verbs but `gc`
+//!   (host maintenance); never a `machine` param or a federated (`machines:
+//!   true`) request but `instances.watch` (a member watching its control
+//!   plane); everything else (`machines.*`, `shutdown`, `helper.call`,
+//!   `forwards.*`, the Inbox, …) is `denied`.
 //! - [`admit`] then confines the params: every `root` / `dir` canonicalized
 //!   and admitted by the [`Reach`] (rewritten to its canonical form), every
 //!   instance or container named one whose `config_dir` the reach admits (a
 //!   service container: one of those roots'), a verb's `all` only while
 //!   every instance in `state.toml` is reached, `config.migrate` /
-//!   `config.ack` (edits of a config) only under the fleet root, and a
+//!   `config.ack` (edits of a config) only under the fleet root, an
+//!   `instances.fetch` only of an instance under the fleet root (an own
+//!   root's code never moves off this member for another machine), and a
 //!   verb's `env` replaced by the peer's when it has one. `open.deliver`
 //!   is the exception: its `root` is the caller's path (the instance is
 //!   there), so it passes as it came; the daemon's own check gates it
 //!   under both trusts (`serve::opens::receive`: only for an instance this
 //!   host attached to on the caller, within the window).
+//! - [`with_fleet_root`] adds the fleet root to a `roots.list` answer, so a
+//!   peer link's other end lists it among this member's roots and knows
+//!   where its placement moves code to (`fleet::placed::fleet_root`).
 //!
 //! Under `trust = "full"` none of that: the peer has the API a local client
 //! has, except `member.*`, `membership.*`, `graph.*`, `link.*`, `links.*`, `access.*` and
@@ -61,39 +69,18 @@ use crate::serve::verbs;
 use crate::state::State;
 use crate::worker_policy::Trust;
 
-/// A remote caller of this member: one per machine link stream this
-/// daemon answers in-process, one per attached connection
-/// (`link.attach {channel}`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
-    /// Who it is (a link peer's machine name), for the log.
     pub name: String,
-    /// This member's fleet root for it, canonical ([`peer_fleet_root`]).
-    /// `None` only in tests.
     pub fleet_root: Option<PathBuf>,
-    /// `Some`: the env its verbs run with, whatever it sent (a link peer's:
-    /// this host's own, the daemon's). `None`: a verb's env as sent.
     pub env: Option<BTreeMap<String, String>>,
-    /// The linking host's agent relayed here (a peer link's
-    /// `agent-link-<peer>.sock`, `endpoint::link_agent_socket`): with `env`,
-    /// a verb's `SSH_AUTH_SOCK` while it answers, so host git there (a
-    /// worktree's clone) uses the agent the linking host serves. `None`:
-    /// `env` as it is.
     pub agent: Option<PathBuf>,
-    /// The member key the link proved for it (`fleet::proof`); `None` only
-    /// in tests: [`admit_fleet`] admits nothing from a peer without one.
     pub key: Option<PublicKey>,
-    /// Who introduced it, while this host's log doesn't list it (capped,
-    /// fleet plan decisions 46 and 51).
     pub introduced_by: Option<String>,
 }
 
-/// The longest `link.attach` `peer` taken: a hostname fits well within it.
 pub const PEER_NAME_MAX: usize = 255;
 
-/// `link.attach`'s `peer` (pure): a non-empty string of at most
-/// [`PEER_NAME_MAX`] bytes without control characters ([`attach_params`]
-/// then holds it to `machines::check_name`).
 pub fn attach_peer(params: &Value) -> Result<String, ApiError> {
     let Some(name) = params.get("peer").and_then(Value::as_str) else {
         return Err(ApiError::invalid("`link.attach` needs `peer`, the link peer's machine name"));
@@ -106,22 +93,13 @@ pub fn attach_peer(params: &Value) -> Result<String, ApiError> {
     Ok(name.to_string())
 }
 
-/// What a `link.attach {channel}` stream carries: one link channel's
-/// streams handed to the daemon (docs/reference/api.md, `link.attach`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channel {
-    /// API requests, served with the trust table.
     Api,
-    /// A session attach or an exec (`fleet::pty::serve`).
     Pty,
-    /// A forward's bridge (`fleet::tunnel::serve`).
     Tunnel,
-    /// One bulk transfer into the peer's fleet root (`fleet::code::receivers`).
     Transfer,
-    /// This host's ssh agent, while its `member.toml` grants it to the
-    /// peer's proven key (`daemon::agent_for`).
     Agent,
-    /// A routed stream to relay or answer (`fleet::route`).
     Route,
 }
 
@@ -150,22 +128,14 @@ impl Channel {
     }
 }
 
-/// `link.attach`'s params, parsed ([`attach_params`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attach {
     pub name: String,
     pub channel: Channel,
-    /// The key the link proved for the peer.
     pub key: PublicKey,
-    /// Its introducer, when it's held as an introduction.
     pub introduced_by: Option<String>,
 }
 
-/// `link.attach`'s params (pure): [`attach_peer`]'s `peer`, the required
-/// `channel` and `key` (the peer's proven member key: no link stream
-/// without one), and `introduced_by` (none, or a name). The peer's name
-/// also names its fleet root ([`peer_fleet_root`]): it must pass
-/// `machines::check_name`.
 pub fn attach_params(params: &Value) -> Result<Attach, ApiError> {
     let name = attach_peer(params)?;
     let channel = match params.get("channel") {
@@ -193,9 +163,6 @@ pub fn attach_params(params: &Value) -> Result<Attach, ApiError> {
     Ok(Attach { name, channel, key, introduced_by })
 }
 
-/// A fleet member `peer`'s fleet root under data dir `data`:
-/// `<data>/fleet/<peer>/` (decision 24 of the fleet plan), created,
-/// canonical. `peer` must be a machine name (one plain path component).
 pub fn peer_fleet_root(data: &Path, peer: &str) -> anyhow::Result<PathBuf> {
     use anyhow::Context;
     crate::serve::machines::check_name(peer)?;
@@ -204,35 +171,20 @@ pub fn peer_fleet_root(data: &Path, peer: &str) -> anyhow::Result<PathBuf> {
     std::fs::canonicalize(&root).with_context(|| format!("cannot resolve {}", root.display()))
 }
 
-/// Where a [`Reach`] is read from: this host's files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Files {
     pub state: PathBuf,
-    /// `member.toml`; `None` without a data dir (then: `worker`, no picked
-    /// roots).
     pub member: Option<PathBuf>,
-    /// The home `~/.devsandboxes` is found in ([`own_roots`]).
     pub home: Option<PathBuf>,
 }
 
-/// What a [`Peer`] reaches here, for one request (see the module doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reach {
     pub trust: Trust,
-    /// Canonical; everything under it is reached.
     pub fleet_root: Option<PathBuf>,
-    /// This member's own roots (canonical where they exist): each is
-    /// reached exactly, not what's nested in it.
     pub own: BTreeSet<PathBuf>,
 }
 
-/// This host's own config roots: every distinct `config_dir` in `state`,
-/// plus `~/.devsandboxes` when `home` has one, plus each signed config's
-/// copy installed under data dir `data` (`mesh::roots`), canonicalized (a
-/// root that's gone stays as recorded). With `member.toml`'s `roots`,
-/// [`listed_roots`]: what `roots.list` answers and a [`Reach`]'s `own`. A copy is reached like any own root; the
-/// daemon checks it is the signed head before a verb builds from it
-/// (`mesh::verify`).
 pub fn own_roots(state: &State, home: Option<&Path>, data: Option<&Path>) -> BTreeSet<PathBuf> {
     let recorded = state.instances.values().filter_map(|i| i.config_dir.clone());
     let home = home.map(|h| h.join(".devsandboxes")).filter(|d| d.is_dir());
@@ -240,9 +192,6 @@ pub fn own_roots(state: &State, home: Option<&Path>, data: Option<&Path>) -> BTr
     recorded.chain(home).chain(mesh).map(|r| std::fs::canonicalize(&r).unwrap_or(r)).collect()
 }
 
-/// [`own_roots`] of `state`, `home` and data dir `data` plus `member`'s
-/// `roots` (the ones picked with `machine roots add`), canonicalized where
-/// they exist, deduped.
 pub fn listed_roots(member: Option<&Member>, state: &State, home: Option<&Path>, data: Option<&Path>) -> BTreeSet<PathBuf> {
     let mut own = own_roots(state, home, data);
     if let Some(m) = member {
@@ -252,20 +201,12 @@ pub fn listed_roots(member: Option<&Member>, state: &State, home: Option<&Path>,
 }
 
 impl Reach {
-    /// Over what's read (pure but for canonicalizing): `member`'s `trust`
-    /// (none: `worker`), [`listed_roots`] of `member`, `state`, `home` and
-    /// data dir `data`.
     pub fn of(member: Option<&Member>, state: &State, home: Option<&Path>, data: Option<&Path>, fleet_root: Option<&Path>) -> Reach {
         let own = listed_roots(member, state, home, data);
         let trust = member.map(|m| m.trust).unwrap_or_default();
         Reach { trust, fleet_root: fleet_root.map(Path::to_path_buf), own }
     }
 
-    /// [`Reach::of`] this host's `files` (the data dir: `member.toml`'s).
-    /// Fails closed: a `member.toml` that
-    /// doesn't load is `worker` with no picked roots, a `state.toml` that
-    /// doesn't load is no instances' roots; either comes back as the error
-    /// to log.
     pub fn load(files: &Files, fleet_root: Option<&Path>) -> (Reach, Option<String>) {
         let mut warning = None;
         let member = match files.member.as_deref().map(member::load) {
@@ -284,19 +225,14 @@ impl Reach {
         (Reach::of(member.as_ref(), &state, files.home.as_deref(), data, fleet_root), warning)
     }
 
-    /// Whether the peer reaches canonical path `real`: anything under
-    /// `full`; else under the fleet root, or exactly an own root.
     pub fn admits(&self, real: &Path) -> bool {
         self.trust == Trust::Full || self.in_fleet_root(real) || self.own.contains(real)
     }
 
-    /// Whether canonical path `real` is under the fleet root.
     pub fn in_fleet_root(&self, real: &Path) -> bool {
         self.fleet_root.as_deref().is_some_and(|r| real.starts_with(r))
     }
 
-    /// Whether recorded config root `dir` is admitted: canonicalized when it
-    /// still exists, else as recorded; never with a `..`.
     pub fn admits_recorded(&self, dir: &Path) -> bool {
         if dir.components().any(|c| c == Component::ParentDir) {
             return false;
@@ -305,7 +241,6 @@ impl Reach {
     }
 }
 
-/// What kind of request [`decide`] let through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
     Hello,
@@ -313,42 +248,25 @@ pub enum Gate {
     Watch,
     Unwatch,
     Quick,
-    /// `capacity.get`: this host's report, for the control plane's placement.
     Capacity,
-    /// `code.haves`: what the caller's own fleet root here has (the daemon
-    /// answers it about that root only).
     Code,
-    /// `mesh.folders`: a signed config's copy here (one of this member's
-    /// own roots), its folders' states for the authority's run.
     Mesh,
-    /// `instances.fetch`: an instance under the caller's fleet root (never
-    /// one of this member's own roots), bundled for it (fetch-back).
     Fetch,
-    /// `roots.list`: read-only.
     Roots,
     Verb,
-    /// `open.deliver`: a URL for this host's desktop, about an instance on
-    /// the caller (its `root` is the caller's path, never confined here).
-    /// The daemon's own check is its gate: only for an instance this host
-    /// attached to on that caller (`serve::opens::receive`).
     Open,
 }
 
-/// Whether a `worker` member's peer may send `method` with `params` at all
-/// (pure).
 pub fn decide(method: &str, params: &Value) -> Result<Gate, ApiError> {
     if fwd::machine_of(params)?.is_some() {
         return Err(ApiError::denied("a remote caller can't reach past this member (`machine`)"));
     }
-    // But a federated watch: a member watching its control plane, which only a control plane
-    // serves (the daemon's `watch_root`).
     if fwd::federated(params) && method != "instances.watch" {
         return Err(ApiError::denied("a remote caller can't reach past this member (`machines`)"));
     }
     let gate = match method {
         "hello" => Gate::Hello,
         "subscribe" | "unsubscribe" => {
-            // `roots` says no more than `roots.list`, which it may call.
             let topics = params.get("topics").and_then(Value::as_array);
             if topics.is_some_and(|t| t.iter().any(|t| !matches!(t.as_str(), Some("instances" | "roots")))) {
                 return Err(ApiError::denied("a remote caller subscribes to `instances` and `roots` only"));
@@ -373,11 +291,8 @@ pub fn decide(method: &str, params: &Value) -> Result<Gate, ApiError> {
     Ok(gate)
 }
 
-/// How a `worker` refusal says what opens it.
 const FULL_HINT: &str = "`devsandbox machine trust full` there opens it";
 
-/// The params naming an instance (an exact name or id, as the quick calls
-/// take it), per method.
 fn instance_keys(method: &str) -> &'static [&'static str] {
     match method {
         "instances.cancel" | "instances.signal" | "instances.rename" | "instances.setProfile" | "instances.done"
@@ -387,15 +302,10 @@ fn instance_keys(method: &str) -> &'static [&'static str] {
     }
 }
 
-/// The verbs that act on an existing instance, which a control plane must name.
 fn needs_instance(method: &str) -> bool {
     matches!(method, "rebuild" | "start" | "stop" | "rm")
 }
 
-/// `path` checked against `reach`: absolute, no `..`, and canonicalized
-/// (symlinks resolved) to one the reach admits ([`Reach::admits`]). A path
-/// that doesn't exist is `not-found`, unless `!exists` (an unwatch of a
-/// removed root), where it is checked as written.
 pub fn confine_path(reach: &Reach, path: &Path, exists: bool) -> Result<PathBuf, ApiError> {
     if !path.is_absolute() {
         return Err(ApiError::invalid(format!("`{}` must be absolute", path.display())));
@@ -417,8 +327,6 @@ pub fn confine_path(reach: &Reach, path: &Path, exists: bool) -> Result<PathBuf,
     Ok(real)
 }
 
-/// Whether recorded config root `dir` is under `root`: canonicalized when it
-/// still exists, else as recorded; never with a `..`.
 pub(crate) fn root_under(dir: &Path, root: &Path) -> bool {
     if dir.components().any(|c| c == Component::ParentDir) {
         return false;
@@ -426,8 +334,6 @@ pub(crate) fn root_under(dir: &Path, root: &Path) -> bool {
     std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()).starts_with(root)
 }
 
-/// The instances of `state` the peer may name: names and ids of those whose
-/// `config_dir` `reach` admits ([`Reach::admits_recorded`]).
 pub fn lent_instances(state: &State, reach: &Reach) -> Lent {
     let mut lent = Lent::default();
     for (name, i) in &state.instances {
@@ -443,28 +349,20 @@ pub fn lent_instances(state: &State, reach: &Reach) -> Lent {
     lent
 }
 
-/// [`lent_instances`]' answer.
 #[derive(Debug, Default)]
 pub struct Lent {
     pub names: BTreeSet<String>,
     pub ids: BTreeSet<String>,
     pub containers: BTreeSet<String>,
-    /// Their config roots, as recorded.
     pub roots: BTreeSet<PathBuf>,
 }
 
 impl Lent {
-    /// The `project_id`s of [`Lent::roots`] (`commands::services`): what
-    /// their service containers are labelled and named by. A root that no
-    /// longer resolves has none.
     fn projects(&self) -> BTreeSet<String> {
         self.roots.iter().filter_map(|d| crate::commands::services::project_id(d).ok()).collect()
     }
 }
 
-/// This host's membership, as [`admit_fleet`] reads it: its stored log and
-/// held introductions, its own member name and its own key (`None`: no
-/// `member.key` yet).
 #[derive(Debug, Clone, Copy)]
 pub struct Log<'a> {
     pub stored: &'a Stored,
@@ -472,30 +370,9 @@ pub struct Log<'a> {
     pub key: Option<PublicKey>,
 }
 
-/// The `fleet.*` methods [`admit_fleet`] knows.
 pub const FLEET_METHODS: &[&str] =
     &["fleet.leave", "fleet.forget", "fleet.rm", "fleet.place", "fleet.propose", "fleet.sync", "fleet.report", "fleet.graph"];
 
-/// Whether `fleet.*` `method` with `params` is admitted (pure), under either
-/// trust, by the key `from` proved (`None`: a local client, which uses
-/// `machines.*`) against `log` (`None`: this host is in no fleet's log).
-/// Fleet plan decisions 31, 32 and 49, step 10a.6:
-///
-/// - `fleet.leave` / `fleet.forget` come only from the log's control plane (its name
-///   and its key in the log, never the name alone), and follow a revoke:
-///   `leave` only once the log revokes this host's own key, `forget
-///   {name}` only once it revokes `name`.
-/// - `fleet.rm` and `fleet.place` run only on the control plane (the log's control plane is this
-///   host): `fleet.rm {name}` from a member of the log (name and key), of
-///   itself (leaving) or of a member the log has revoked; `fleet.place` from
-///   a member or a held introduction's (a capped member runs work as the
-///   others do, but changes no one's membership, decision 51).
-/// - `fleet.propose` runs only on the authority (this host's key is the
-///   log's authority's), from a member of the log; never from a capped one.
-/// - `fleet.sync` and `fleet.graph` from a member of the log or an
-///   introduced (capped) one: what they carry verifies itself.
-/// - `fleet.report` runs only on the control plane, from a member of the log or a
-///   held introduction's (name and key): a capped member's links route too.
 pub fn admit_fleet(method: &str, params: &Value, from: Option<&Peer>, log: Option<Log>) -> Result<(), ApiError> {
     let Some(peer) = from else {
         return Err(ApiError::denied(format!(
@@ -585,19 +462,13 @@ pub fn admit_fleet(method: &str, params: &Value, from: Option<&Peer>, log: Optio
     }
 }
 
-/// Gate, then confine, a peer's request (see the module doc): the params
-/// to run it with. `state` is this host's `state.toml`, read only when the
-/// request names an instance or a container under `worker`.
 pub fn admit(method: &str, mut params: Value, peer: &Peer, reach: &Reach, state: &Path) -> Result<Value, ApiError> {
     if ["member.", "membership.", "graph.", "link.", "links.", "placements.", "access.", "credentials."].iter().any(|p| method.starts_with(p)) {
         return Err(ApiError::denied(format!("`{method}` is this member's own: local clients only")));
     }
-    // `full` skips the topic check below: a permission request is this
-    // member's own too.
     if method == "subscribe" && params.get("topics").and_then(Value::as_array).is_some_and(|t| t.iter().any(|t| t == "access")) {
         return Err(ApiError::denied("`access` is this member's own: local clients only"));
     }
-    // [`admit_fleet`]'s, which knows this host's control plane: never through here.
     if method.starts_with("fleet.") {
         return Err(ApiError::denied(format!("`{method}` goes by this host's control plane, not its trust table")));
     }
@@ -630,9 +501,7 @@ pub fn admit(method: &str, mut params: Value, peer: &Peer, reach: &Reach, state:
         }
         obj.insert(key.into(), Value::String(real.to_string_lossy().into_owned()));
     }
-    // The methods whose path is how they find what they act on: without
-    // one they'd fall back to something outside the scope, or fail anyway.
-    let path_key = match gate {
+    let required_path_key = match gate {
         Gate::Watch | Gate::Unwatch => Some("dir"),
         Gate::Verb | Gate::Mesh => Some("root"),
         Gate::Quick if method == "instances.list" => Some("dir"),
@@ -646,7 +515,7 @@ pub fn admit(method: &str, mut params: Value, peer: &Peer, reach: &Reach, state:
         }
         _ => None,
     };
-    if let Some(key) = path_key
+    if let Some(key) = required_path_key
         && !obj.contains_key(key)
     {
         return Err(ApiError::invalid(format!("`{method}` needs `{key}`")));
@@ -657,7 +526,6 @@ pub fn admit(method: &str, mut params: Value, peer: &Peer, reach: &Reach, state:
     }
     let keys = instance_keys(method);
     let named_container = matches!(method, "containers.logs" | "containers.inspect");
-    // `--all` is every instance in `state.toml`, not the root's.
     let all = gate == Gate::Verb && obj.get("all").and_then(Value::as_bool) == Some(true);
     if !keys.is_empty() || method == "instances.procs" || named_container || all {
         let state = State::load_at(state).map_err(ApiError::internal)?;
@@ -668,12 +536,9 @@ pub fn admit(method: &str, mut params: Value, peer: &Peer, reach: &Reach, state:
                 if needs_instance(method) && !all {
                     return Err(ApiError::invalid(format!("`{method}` from a remote caller needs `{key}`")));
                 }
-                // Not a string: the method's own parse refuses it.
                 continue;
             };
             if gate == Gate::Verb {
-                // Resolved as the CLI resolves it (`commands::resolve_instance`):
-                // every candidate must be lent.
                 let matches = crate::commands::instance_matches(&state, name);
                 if matches.iter().any(|m| !lent.names.contains(m)) {
                     return Err(unknown(name));
@@ -707,10 +572,6 @@ pub fn admit(method: &str, mut params: Value, peer: &Peer, reach: &Reach, state:
     Ok(params)
 }
 
-/// `instances.fetch`'s `instance` under `worker`: an instance in `state`
-/// whose config root and `folder` are both under the caller's fleet root
-/// (fleet plan decision 76: an own root's code never moves off this member
-/// for another machine); else `not-found`, as a quick call's unlent one.
 fn fetch_in_fleet_root(obj: &serde_json::Map<String, Value>, reach: &Reach, state: &Path) -> Result<(), ApiError> {
     let Some(name) = obj.get("instance").and_then(Value::as_str) else {
         return Err(ApiError::invalid("`instances.fetch` needs `instance`"));
@@ -723,9 +584,6 @@ fn fetch_in_fleet_root(obj: &serde_json::Map<String, Value>, reach: &Reach, stat
     }
 }
 
-/// A verb's `env` replaced by the peer's, when it has one, its
-/// `SSH_AUTH_SOCK` the peer's relayed agent while that answers
-/// ([`Peer::agent`]).
 fn peer_env(obj: &mut serde_json::Map<String, Value>, peer: &Peer) -> Result<(), ApiError> {
     if let Some(env) = &peer.env {
         let mut env = env.clone();
@@ -737,10 +595,6 @@ fn peer_env(obj: &mut serde_json::Map<String, Value>, peer: &Peer) -> Result<(),
     Ok(())
 }
 
-/// A local answer to a peer's request, cut to `reach` (nothing cut under
-/// `full`): an `instances.list` like a snapshot ([`filter_snapshot`]); an
-/// `instances.resolve`'s matches to lent instances (none left is
-/// `not-found`). Others pass as they are: their params were confined.
 pub fn filter_answer(method: &str, mut answer: Value, reach: &Reach) -> Result<Value, ApiError> {
     if reach.trust == Trust::Full {
         return Ok(answer);
@@ -765,13 +619,6 @@ pub fn filter_answer(method: &str, mut answer: Value, reach: &Reach) -> Result<V
     Ok(answer)
 }
 
-/// A `roots.list` answer to a peer with
-/// a fleet root, that root added last unless listed already (as
-/// `{root, sandboxes: [], error: null, fleet: true}`: the placed configs
-/// are under it), flagged `fleet` either way: what the peer reaches here
-/// besides this member's own roots, so a peer link's other end lists it
-/// among this member's roots (an inbound machine's roots) and knows where
-/// its placement moves code to (`fleet::placed::fleet_root`).
 pub fn with_fleet_root(mut answer: Value, reach: &Reach) -> Value {
     let (Some(root), Some(rows)) = (&reach.fleet_root, answer.as_array_mut()) else { return answer };
     match rows.iter_mut().find(|r| r.get("root").and_then(Value::as_str) == root.to_str()) {
@@ -785,20 +632,10 @@ pub fn with_fleet_root(mut answer: Value, reach: &Reach) -> Value {
     answer
 }
 
-/// Whether a row (`InstanceRow`, a resolve's `found`) has a `root` `reach`
-/// admits; a row without one isn't lent.
 fn row_lent(row: &Value, reach: &Reach) -> bool {
     row.get("root").and_then(Value::as_str).is_some_and(|r| reach.admits_recorded(Path::new(r)))
 }
 
-/// An `instances.list` answer / `instances.snapshot` params cut to the
-/// instances `reach` admits (by their rows' `root`), in place: other rows
-/// gone, and their names from services' `used_by` and from
-/// `thread_children`. The snapshot lists every instance in `state.toml`,
-/// whatever `dir`, so this is what keeps what isn't reached out. Rows
-/// tagged `machine` (a control plane's federated push: other machines' rows, their
-/// `root` a path there) aren't this host's and stay. Nothing is cut under
-/// `full`.
 pub fn filter_snapshot(snapshot: &mut Value, reach: &Reach) {
     if reach.trust == Trust::Full {
         return;
@@ -815,9 +652,6 @@ pub fn filter_snapshot(snapshot: &mut Value, reach: &Reach) {
         }
     }
     let keep = |v: &Value| v.as_str().is_some_and(|n| kept.contains(n));
-    // An isolated service's container is per instance
-    // (`services::isolated_service_container`: `…svc-<project>-<instance id>-<name>`),
-    // so another root's instance of a same-named sandbox would show by name.
     let lent_container = |c: &Value| {
         let name = c.get(0).and_then(Value::as_str).unwrap_or_default();
         ids.iter().any(|id| name.contains(&format!("-{id}-")))
@@ -857,12 +691,10 @@ mod tests {
         std::fs::canonicalize(&dir).unwrap()
     }
 
-    /// A `worker` reach of fleet root `root` and own roots `own`.
     fn worker(root: &Path, own: &[&Path]) -> Reach {
         Reach { trust: Trust::Worker, fleet_root: Some(root.to_path_buf()), own: own.iter().map(|p| p.to_path_buf()).collect() }
     }
 
-    /// The fleet root only.
     fn fleet(root: &Path) -> Reach {
         worker(root, &[])
     }
@@ -879,7 +711,6 @@ mod tests {
             ("subscribe", json!({"topics": ["instances", "inbox"]}), Err("denied")),
             ("subscribe", json!({"topics": ["forwards"]}), Err("denied")),
             ("instances.watch", json!({"dir": "/x"}), Ok(Watch)),
-            // A member watching its control plane: the daemon serves it on a control plane only.
             ("instances.watch", json!({"dir": "/x", "machines": true}), Ok(Watch)),
             ("instances.unwatch", json!({"dir": "/x"}), Ok(Unwatch)),
             ("instances.list", json!({"dir": "/x"}), Ok(Quick)),
@@ -921,7 +752,6 @@ mod tests {
             ("roots.list", json!({"machine": "m"}), Err("denied")),
             ("bridges.ensure", p.clone(), Err("denied")),
             ("inbox.threads.list", p.clone(), Err("denied")),
-            // Local only: a peer's attach is its `PTY` stream.
             ("instances.attach", json!({"instance": "w"}), Err("denied")),
             ("open.deliver", json!({"instance": "w", "root": "/x", "url": "https://x", "profile": null}), Ok(Open)),
             ("open.deliver", json!({"instance": "w", "machine": "m"}), Err("denied")),
@@ -931,7 +761,6 @@ mod tests {
             let got = decide(method, params).map_err(|e| e.code);
             assert_eq!(got, *want, "{method} {params}");
         }
-        // A refusal says what opens it.
         let e = decide("machines.list", &p).unwrap_err();
         assert_eq!(
             e.message,
@@ -942,7 +771,6 @@ mod tests {
             e.message,
             "`gc` is host maintenance: not open to remote callers under this member's `worker` trust (`devsandbox machine trust full` there opens it)"
         );
-        // Every quick call and verb but `gc` is lent (with confined params).
         for m in fwd::QUICK {
             assert_eq!(decide(m, &p).unwrap(), Quick, "{m}");
         }
@@ -976,12 +804,10 @@ mod tests {
             json!({"peer": "lap", "channel": null, "key": k}),
             json!({"peer": "lap", "channel": "rpc", "key": k}),
             json!({"peer": "lap", "channel": 1, "key": k}),
-            // The name names a directory: one plain component.
             json!({"peer": "lap/../x", "channel": "api", "key": k}),
             json!({"peer": "..", "channel": "pty", "key": k}),
             json!({"peer": "a b", "channel": "transfer", "key": k}),
             json!({"channel": "api", "key": k}),
-            // No proven key: no link stream.
             json!({"peer": "lap", "channel": "api"}),
             json!({"peer": "lap", "channel": "api", "key": null}),
             json!({"peer": "lap", "channel": "api", "key": "ed25519:00"}),
@@ -1017,8 +843,7 @@ mod tests {
         let reach = fleet(&root);
         assert_eq!(confine_path(&reach, &root.join("cfg"), true).unwrap(), root.join("cfg"));
         assert_eq!(confine_path(&reach, &root, true).unwrap(), root, "the root itself");
-        // A symlink from outside into the root resolves inside: fine.
-        assert_eq!(confine_path(&reach, &base.join("into/sub"), true).unwrap(), root.join("cfg/sub"));
+        assert_eq!(confine_path(&reach, &base.join("into/sub"), true).unwrap(), root.join("cfg/sub"), "a symlink from outside into the root resolves inside");
         let code = |p: &Path, exists| confine_path(&reach, p, exists).unwrap_err().code;
         assert_eq!(code(&base.join("mine"), true), "denied", "outside");
         assert_eq!(code(&root.join("escape"), true), "denied", "a symlink out");
@@ -1028,13 +853,11 @@ mod tests {
         assert_eq!(code(&root.join("gone"), true), "not-found");
         assert_eq!(confine_path(&reach, &root.join("gone"), false).unwrap(), root.join("gone"), "an unwatch");
         assert_eq!(code(&base.join("gone"), false), "denied");
-        // A sibling whose name extends the root's isn't under it.
         std::fs::create_dir_all(base.join("fleet/control_plane2")).unwrap();
-        assert_eq!(code(&base.join("fleet/control_plane2"), true), "denied");
+        assert_eq!(code(&base.join("fleet/control_plane2"), true), "denied", "a sibling whose name extends the root's isn't under it");
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// `state.toml` with `in` under the fleet root and `own` outside.
     fn state_with(base: &Path, root: &Path) -> PathBuf {
         let state = base.join("state.toml");
         let inst = |name: &str, dir: &Path| {
@@ -1048,7 +871,6 @@ mod tests {
         state
     }
 
-    /// A link peer: this host's env.
     fn peer(root: &Path) -> Peer {
         Peer {
             name: "me@control_plane".into(),
@@ -1087,31 +909,27 @@ mod tests {
         assert!(admit("instances.setProfile", json!({"instance": "in", "profile": "work"}), &s, &state).is_ok());
         assert_eq!(code("instances.setProfile", json!({"instance": "own", "profile": "work"})), "not-found");
         assert!(admit("instances.procs", json!({"instances": ["in"]}), &s, &state).is_ok());
+        assert!(admit("instances.done", json!({"instance": 5, "done": true}), &s, &state).is_ok(), "a non-string instance is left for the method's own parse");
         assert_eq!(code("instances.procs", json!({"instances": ["in", "own"]})), "not-found");
         assert!(admit("containers.logs", json!({"container": "devsandbox-in"}), &s, &state).is_ok());
         assert_eq!(code("containers.inspect", json!({"container": "devsandbox-own"})), "not-found");
-        // A reached root's service containers, global or isolated; not another root's.
         let svc = |dir: &Path, rest: &str| {
             crate::commands::services::service_container(&crate::commands::services::project_id(dir).unwrap(), rest)
         };
-        assert!(admit("containers.logs", json!({"container": svc(&cfg, "db")}), &s, &state).is_ok());
+        assert!(admit("containers.logs", json!({"container": svc(&cfg, "db")}), &s, &state).is_ok(), "a reached root's service containers, global or isolated");
         assert!(admit("containers.inspect", json!({"container": svc(&cfg, "id-in-db")}), &s, &state).is_ok());
-        assert_eq!(code("containers.logs", json!({"container": svc(&base.join("mine"), "db")})), "not-found");
+        assert_eq!(code("containers.logs", json!({"container": svc(&base.join("mine"), "db")})), "not-found", "not another root's");
 
-        // `all`: only while every instance in `state.toml` is reached.
         let e = admit("stop", json!({"root": cfg, "all": true}), &s, &state).unwrap_err();
         assert_eq!(e.code, "denied");
         assert!(e.message.contains("machine trust full"), "{}", e.message);
 
-        // Sessions: the root confined and needed, the instance lent.
         assert_eq!(ok("sessions.list", json!({"root": cfg, "instance": "id-in"})), json!({"root": cfg, "instance": "id-in"}));
         assert!(admit("sessions.rm", json!({"root": cfg, "instance": "in", "id": "1700000000-ab12"}), &s, &state).is_ok());
         assert_eq!(code("sessions.list", json!({"root": cfg, "instance": "own"})), "not-found");
         assert_eq!(code("sessions.rm", json!({"root": base.join("mine"), "instance": "own", "id": "x"})), "denied");
         assert_eq!(code("sessions.list", json!({"instance": "in"})), "invalid", "a root is needed");
 
-        // Verbs: the root confined, the instance resolved (a sandbox name
-        // matching both is refused), and named.
         assert_eq!(code("stop", json!({"root": base.join("mine"), "instance": "in"})), "denied");
         assert_eq!(code("stop", json!({"root": cfg, "instance": "own"})), "not-found");
         assert_eq!(code("stop", json!({"root": cfg, "instance": "web"})), "not-found", "matches `own` too");
@@ -1119,12 +937,10 @@ mod tests {
         assert_eq!(code("start", json!({"root": cfg, "instance": null})), "invalid");
         assert!(admit("run", json!({"root": cfg, "sandbox": "web", "env": {}}), &s, &state).is_ok(), "run names none");
 
-        // `open.deliver`'s root is the caller's: as it came, even one this
-        // member doesn't reach or have.
         let open = json!({"instance": "own", "root": base.join("mine"), "url": "https://x", "profile": null});
-        assert_eq!(ok("open.deliver", open.clone()), open);
+        assert_eq!(ok("open.deliver", open.clone()), open, "its root is the caller's: as it came, even one this member doesn't reach or have");
         let open = json!({"instance": "x", "root": "/no/such/dir", "url": "https://x", "profile": "work"});
-        assert_eq!(ok("open.deliver", open.clone()), open);
+        assert_eq!(ok("open.deliver", open.clone()), open, "its root is the caller's: as it came, even one this member doesn't reach or have");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1148,7 +964,6 @@ mod tests {
         let own = (base.join("mine/cfg"), base.join("mine/web"));
         let text = inst("placed", &placed.0, &placed.1) + &inst("own", &own.0, &own.1) + &inst("mixed", &placed.0, &own.1);
         std::fs::write(&state, text).unwrap();
-        // The own root is one of this member's roots: a quick call reaches it, a fetch doesn't.
         let r = Reach { own: [own.0.canonicalize().unwrap()].into(), ..fleet(&root) };
         let s = peer(&root);
         let fetch = |name: &str, r: &Reach| admit("instances.fetch", json!({"instance": name}), &s, r, &state);
@@ -1156,13 +971,11 @@ mod tests {
         assert!(fetch("id-placed", &r).is_ok(), "by id");
         assert!(admit("instances.done", json!({"instance": "own", "done": true}), &s, &r, &state).is_ok());
         for name in ["own", "mixed", "nope"] {
-            assert_eq!(fetch(name, &r).unwrap_err().code, "not-found", "{name}");
+            assert_eq!(fetch(name, &r).unwrap_err().code, "not-found", "{name}: an own root's code never moves off this member for a fetch");
         }
         assert_eq!(admit("instances.fetch", json!({}), &s, &r, &state).unwrap_err().code, "invalid");
-        // Under `full`: any instance.
         let full = Reach { trust: Trust::Full, ..r.clone() };
         assert!(fetch("own", &full).is_ok());
-        // `placements.*` is this host's own, under either trust.
         for r in [&r, &full] {
             assert_eq!(admit("placements.fetch", json!({"instance": "x"}), &s, r, &state).unwrap_err().code, "denied");
         }
@@ -1179,31 +992,23 @@ mod tests {
         let r = fleet(&root);
         let got = admit("stop", p.clone(), &peer(&root), &r, &state).unwrap();
         assert_eq!(got["env"], json!({"PATH": "/worker/bin"}));
-        // Missing too: the verb gets it all the same.
         let got = admit("run", json!({"root": root.join("cfg"), "sandbox": "web"}), &peer(&root), &r, &state).unwrap();
         assert_eq!(got["env"], json!({"PATH": "/worker/bin"}));
-        // Not a verb: params untouched.
         let got = admit("sandboxes.list", json!({"root": root.join("cfg"), "env": {"A": "b"}}), &peer(&root), &r, &state).unwrap();
         assert_eq!(got["env"], json!({"A": "b"}));
-        // `code.haves`: admitted as sent under either trust (the daemon
-        // answers it about the peer's own fleet root).
         let haves = json!({"repos": ["0123456789abcdef"]});
         assert_eq!(admit("code.haves", haves.clone(), &peer(&root), &r, &state).unwrap(), haves);
         let full_reach = Reach { trust: Trust::Full, ..r.clone() };
         assert_eq!(admit("code.haves", haves.clone(), &peer(&root), &full_reach, &state).unwrap(), haves);
-        // `mesh.folders`: its `root` needed and confined, as a verb's.
         let got = admit("mesh.folders", json!({"root": root.join("cfg"), "sandbox": "web"}), &peer(&root), &r, &state).unwrap();
         assert_eq!(got["root"], json!(root.join("cfg").canonicalize().unwrap()));
         assert_eq!(admit("mesh.folders", json!({"sandbox": "web"}), &peer(&root), &r, &state).unwrap_err().code, "invalid");
         assert_eq!(admit("mesh.folders", json!({"root": base, "sandbox": "web"}), &peer(&root), &r, &state).unwrap_err().code, "denied");
-        // A peer without one: the verb's as sent, under either trust.
         let as_sent = Peer { env: None, ..peer(&root) };
         assert_eq!(admit("stop", p.clone(), &as_sent, &r, &state).unwrap()["env"], p["env"]);
         let full = Reach { trust: Trust::Full, ..r.clone() };
         assert_eq!(admit("stop", p.clone(), &as_sent, &full, &state).unwrap()["env"], p["env"]);
-        // `full` still takes the peer's.
         assert_eq!(admit("stop", p.clone(), &peer(&root), &full, &state).unwrap()["env"], json!({"PATH": "/worker/bin"}));
-        // A relayed agent: the verb's `SSH_AUTH_SOCK` while it answers.
         let sock = base.join("agent-link-lap.sock");
         let linked = Peer { agent: Some(sock.clone()), ..peer(&root) };
         assert_eq!(admit("stop", p.clone(), &linked, &r, &state).unwrap()["env"], json!({"PATH": "/worker/bin"}), "not bound");
@@ -1213,7 +1018,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Own roots are reached exactly, beside the fleet root.
     #[test]
     fn worker_admits_own_roots_exactly() {
         let base = scratch("own");
@@ -1230,23 +1034,17 @@ mod tests {
         assert_eq!(code("sandboxes.list", json!({"root": mine.join("nested")})), "denied", "not what's nested in one");
         assert_eq!(code("sandboxes.list", json!({"root": base.join("other")})), "denied", "nor another path");
         assert_eq!(code("sandboxes.list", json!({"root": mine.join("nested/..")})), "denied", "`..`");
-        // Every instance reached: `all` goes (`own` here, `in` under the fleet root).
         assert!(admit("start", json!({"root": mine, "all": true}), &s, &r, &state).is_ok());
-        // A peer without a fleet root: `in`'s root is reached as an own root
-        // (it's in `state.toml`), and so is `all`.
         let ssh = Reach { fleet_root: None, ..r.clone() };
         let own = own_roots(&State::load_at(&state).unwrap(), None, None);
         let ssh = Reach { own: ssh.own.union(&own).cloned().collect(), ..ssh };
         assert!(admit("stop", json!({"root": root.join("cfg"), "all": true}), &s, &ssh, &state).is_ok());
-        // Without a `Peer.env` its verbs keep the env they sent.
         let attached = Peer { name: "lap".into(), fleet_root: None, env: None, agent: None, key: None, introduced_by: None };
         let sent = json!({"root": mine, "instance": "own", "env": {"SSH_AUTH_SOCK": "/run/agent-machine_lap.sock"}});
         assert_eq!(admit("stop", sent.clone(), &attached, &ssh, &state).unwrap(), sent);
         assert_eq!(admit("config.migrate", json!({"root": mine}), &s, &ssh, &state).unwrap_err().code, "denied");
-        // Its instances are named, verbs reach them.
         assert!(admit("instances.done", json!({"instance": "own", "done": true}), &s, &r, &state).is_ok());
         assert!(admit("stop", json!({"root": mine, "instance": "web"}), &s, &r, &state).is_ok(), "both matches reached");
-        // Edits of a config: under the fleet root only.
         for m in ["config.migrate", "config.ack"] {
             let e = admit(m, json!({"root": mine}), &s, &r, &state).unwrap_err();
             assert_eq!(e.code, "denied", "{m}");
@@ -1258,8 +1056,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// `full`: nothing confined, but `member.*`, `membership.*`, `link.*`, `links.*`, `access.*`
-    /// and `credentials.*` stay local.
     #[test]
     fn full_skips_the_table_but_not_member_or_link() {
         let base = scratch("full");
@@ -1280,7 +1076,6 @@ mod tests {
             let as_sent = Peer { env: None, ..s.clone() };
             assert_eq!(admit(m, p.clone(), &as_sent, &r, &state).unwrap(), p, "{m}: as sent");
         }
-        // `gc`: a verb, so the peer's env; under `worker` refused whatever the root.
         let gc = json!({"root": root, "env": {"PATH": "/control_plane/bin"}});
         assert_eq!(admit("gc", gc.clone(), &s, &r, &state).unwrap()["env"], json!({"PATH": "/worker/bin"}));
         let e = admit("gc", gc, &s, &fleet(&root), &state).unwrap_err();
@@ -1291,7 +1086,6 @@ mod tests {
                 assert_eq!(admit(m, json!({}), &s, reach, &state).unwrap_err().code, "denied", "{m}");
             }
         }
-        // The `access` topic too; `full` subscribes to the others.
         for reach in [&r, &fleet(&root)] {
             let e = admit("subscribe", json!({"topics": ["instances", "access"]}), &s, reach, &state).unwrap_err();
             assert_eq!(e.code, "denied");
@@ -1309,13 +1103,10 @@ mod tests {
         crate::serve::fleet::identity::Signer::public_key(&sk(n))
     }
 
-    /// A peer named `name` that proved key `n`.
     fn proved(name: &str, n: u8) -> Peer {
         Peer { name: name.into(), fleet_root: None, env: None, agent: None, key: Some(pk(n)), introduced_by: None }
     }
 
-    /// `lap` (1) the authority, `box` (2) the control plane, `pi` (3) a member; `new`
-    /// (5) introduced by `pi`.
     fn fleet_log() -> Stored {
         use crate::serve::fleet::membership::Introduction;
         let mut s = crate::serve::fleet::membership_api::test_support::fleet("lap", &sk(1), "box", &[("box", pk(2)), ("pi", pk(3))]);
@@ -1324,11 +1115,6 @@ mod tests {
         s
     }
 
-    /// `fleet.*` goes by the key the peer proved: `leave` / `forget` from
-    /// the log's control plane (name and key), `rm` and `place` to the control plane from a
-    /// member (`place` from an introduced one too); never from a local
-    /// client, nor from a peer that proved no key.
-    /// The key of each member of [`fleet_log`] by name (seeds 1, 2, 3, 5).
     fn own_key(own: &str) -> Option<PublicKey> {
         match own {
             "lap" => Some(pk(1)),
@@ -1342,7 +1128,6 @@ mod tests {
     #[test]
     fn fleet_calls_go_by_the_proven_key() {
         let stored = fleet_log();
-        // `pi` revoked: what `fleet.leave` / `.forget` / `.rm` follow.
         let mut revoked = stored.clone();
         revoked.log.append(crate::serve::fleet::membership::Op::Revoke { name: "pi".into(), key: pk(3) }, "lap", &sk(1)).unwrap();
         let on = |own| Some(Log { stored: &stored, own, key: own_key(own) });
@@ -1363,7 +1148,6 @@ mod tests {
             assert_eq!(admit_fleet(m, params, Some(&proved("box", 2)), None).unwrap_err().code, "denied", "{m}: no log");
             assert_eq!(admit_fleet(m, params, None, after("pi")).unwrap_err().code, "denied", "{m}: a local client");
         }
-        // `fleet.leave` follows a revoke of this host's own key, not another's.
         assert_eq!(code("fleet.leave", &proved("box", 2), after("lap")), "denied");
         assert_eq!(admit_fleet("fleet.forget", &none, Some(&proved("box", 2)), after("lap")).unwrap_err().code, "invalid");
         for m in ["fleet.rm", "fleet.place"] {
@@ -1377,10 +1161,8 @@ mod tests {
             assert_eq!(code(m, &Peer { key: None, ..proved("pi", 3) }, on("box")), "denied", "{m}: no key");
             assert_eq!(admit_fleet(m, &pi, None, on("box")).unwrap_err().code, "denied");
         }
-        // `fleet.rm` of another member: only once the log revokes it.
         let e = admit_fleet("fleet.rm", &pi, Some(&proved("lap", 1)), on("box")).unwrap_err();
         assert!(e.code == "denied" && e.message.contains("isn't revoked in the control plane's membership log"), "{}", e.message);
-        // A capped member's run is placed; it removes no one.
         assert_eq!(admit_fleet("fleet.place", &none, Some(&capped), on("box")), Ok(()));
         assert_eq!(admit_fleet("fleet.place", &none, Some(&Peer { key: Some(pk(9)), ..capped.clone() }), on("box")).unwrap_err().code, "denied");
         let e = admit_fleet("fleet.rm", &pi, Some(&capped), on("box")).unwrap_err();
@@ -1389,9 +1171,6 @@ mod tests {
         assert_eq!(admit_fleet("fleet.other", &none, Some(&proved("box", 2)), on("pi")).unwrap_err().code, "unknown-method");
     }
 
-    /// The control plane is the one the log names at the call: once a `control_plane` entry
-    /// moves it from `box` to `pi`, `box`'s key no longer sends `fleet.forget`
-    /// and `pi`'s does; `rm` / `place` / `report` run on `pi`, not `box`.
     #[test]
     fn the_control_plane_only_calls_follow_the_logs_control_plane() {
         use crate::serve::fleet::membership::Op;
@@ -1417,9 +1196,6 @@ mod tests {
         }
     }
 
-    /// `fleet.propose` on the authority only (by its own key), from a member
-    /// of the log, never a capped one; `fleet.sync` from a member or an
-    /// introduced peer, anywhere.
     #[test]
     fn proposals_go_to_the_authority_and_syncs_come_from_members() {
         let stored = fleet_log();
@@ -1430,7 +1206,6 @@ mod tests {
         assert_eq!(admit_fleet("fleet.propose", &p, Some(&proved("box", 2)), on("lap")), Ok(()), "the control plane is a member too");
         let e = admit_fleet("fleet.propose", &p, Some(&proved("pi", 3)), on("box")).unwrap_err();
         assert_eq!((e.code, e.message.as_str()), ("denied", "`fleet.propose` goes to the fleet's authority `lap`, and this host isn't it"));
-        // The authority's name with another key (a stale `member.toml`).
         let impostor = Some(Log { stored: &stored, own: "lap", key: Some(pk(9)) });
         assert_eq!(admit_fleet("fleet.propose", &p, Some(&proved("pi", 3)), impostor).unwrap_err().code, "denied");
         let e = admit_fleet("fleet.propose", &p, Some(&capped), on("lap")).unwrap_err();
@@ -1446,8 +1221,6 @@ mod tests {
         assert_eq!(admit_fleet("fleet.sync", &sync, None, on("pi")).unwrap_err().code, "denied");
     }
 
-    /// `fleet.report` on the control plane only, from a member or a held
-    /// introduction by its key; `fleet.graph` anywhere from either.
     #[test]
     fn link_reports_go_to_the_control_plane_and_graphs_come_from_members() {
         let stored = fleet_log();
@@ -1470,10 +1243,8 @@ mod tests {
             assert_eq!(admit_fleet(m, &p, Some(&proved("pi", 3)), None).unwrap_err().code, "denied", "{m}: no log");
             assert_eq!(admit_fleet(m, &p, None, on).unwrap_err().code, "denied", "{m}: a local client");
         }
-        // An introduction's name under another key.
         let e = admit_fleet("fleet.report", &p, Some(&proved("new", 9)), on("box")).unwrap_err();
         assert_eq!(e.code, "denied");
-        // `graph.get` is this member's own: never over a link.
         let r = Reach { trust: Trust::Full, fleet_root: None, own: BTreeSet::new() };
         let e = admit("graph.get", json!({}), &proved("pi", 3), &r, Path::new("/nonexistent")).unwrap_err();
         assert_eq!(e.code, "denied");
@@ -1501,21 +1272,16 @@ mod tests {
         let (r, warn) = Reach::load(&files, Some(&root));
         assert_eq!((r.trust, warn), (Trust::Full, None));
         assert!(r.own.is_superset(&own(&["picked", "gone"])), "picked ones, a missing one as written");
-        // A member.toml that doesn't load: `worker`, no picked roots, said.
         std::fs::write(files.member.as_ref().unwrap(), "trust = 1\n").unwrap();
         let (r, warn) = Reach::load(&files, Some(&root));
         assert_eq!(r.trust, Trust::Worker);
         assert!(!r.own.contains(&base.join("picked")));
         assert!(warn.unwrap().contains("trust = \"worker\""));
-        // No data dir: `worker`.
         let (r, _) = Reach::load(&Files { member: None, ..files }, None);
         assert_eq!((r.trust, r.fleet_root), (Trust::Worker, None));
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A signed config's installed copy (`mesh/tree/<name>/` under the data
-    /// dir, `member.toml`'s) is an own root: listed, reached exactly under
-    /// `worker`; what's nested in it and the rest of `mesh/` aren't.
     #[test]
     fn an_installed_mesh_copy_is_an_own_root() {
         use crate::serve::fleet::mesh;
@@ -1586,10 +1352,6 @@ mod tests {
         assert_eq!(filter_answer("sandboxes.list", json!({"a": 1}), root).unwrap(), json!({"a": 1}));
     }
 
-    /// A control plane's federated push: other machines' rows (tagged, their `root` a
-    /// path there) stay, their services untouched; this host's own rows are
-    /// cut, and a remote instance of the same name keeps no local
-    /// row's service user.
     #[test]
     fn a_federated_push_keeps_other_machines_rows() {
         let root = Path::new("/nonexistent/fleet/control_plane");
@@ -1621,7 +1383,6 @@ mod tests {
         let got = with_fleet_root(own.clone(), &reach);
         assert_eq!(got, json!([own[0], {"root": "/d/fleet/control_plane", "sandboxes": [], "error": null, "fleet": true}]));
         assert_eq!(with_fleet_root(got.clone(), &reach), got, "listed already");
-        // Listed among the own roots already: flagged there.
         let listed = json!([{"root": "/d/fleet/control_plane", "sandboxes": [], "error": null, "fleet": false}]);
         assert_eq!(with_fleet_root(listed, &reach), json!([{"root": "/d/fleet/control_plane", "sandboxes": [], "error": null, "fleet": true}]));
         let relay = Reach { fleet_root: None, ..reach.clone() };

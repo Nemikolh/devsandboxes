@@ -10,10 +10,8 @@ pub const DEFAULT_PORT: u16 = 443;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    /// Lowercased; an IPv6 literal without its brackets.
     pub host: String,
     pub port: u16,
-    /// Origin-form: starts with `/`, query included.
     pub path: String,
 }
 
@@ -72,8 +70,6 @@ impl Target {
         })
     }
 
-    /// The `Host` field: brackets around an IPv6 literal, the port only when
-    /// it isn't 443.
     pub fn authority(&self) -> String {
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)

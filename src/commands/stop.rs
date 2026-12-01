@@ -1,18 +1,9 @@
 use anyhow::Result;
 
 use super::resolve_instance;
-use crate::runtime::{backend, NAME_PREFIX};
+use crate::runtime::{backend, ContainerRow, NAME_PREFIX};
 use crate::state::State;
 
-/// Stop a sandbox instance: stop the container plus its isolated
-/// service containers. The container and its state entry survive (`start`
-/// restarts a stopped instance); networks and global services are left alone.
-/// `--all` stops every running instance in state. Forgiving by design
-/// (idempotent): an already-stopped or missing container is not an error.
-/// One a live `run`/`rebuild` is materializing
-/// (docs/architecture/instances/lifecycle.md) is refused (skipped by
-/// `--all`): stopping its container would only fail the step in progress;
-/// Ctrl-C on that command cancels it properly.
 pub fn stop(name: Option<String>, all: bool) -> Result<()> {
     let state = State::load()?;
     if all {
@@ -50,16 +41,19 @@ pub fn stop(name: Option<String>, all: bool) -> Result<()> {
     Ok(())
 }
 
-/// Container names of this instance's isolated services, matched on the
-/// project+instance labels (same rule as `rm`); `instance_id` is the persistent
-/// id the labels carry, not the display name. Empty when `project` is empty
-/// (pre-upgrade state) or on any runtime error. Listing always captures
-/// stderr.
 pub(crate) fn service_containers(project: &str, instance_id: &str) -> Vec<String> {
+    service_containers_in(|| backend().list(true, NAME_PREFIX), project, instance_id)
+}
+
+fn service_containers_in(
+    list: impl FnOnce() -> Result<Vec<ContainerRow>>,
+    project: &str,
+    instance_id: &str,
+) -> Vec<String> {
     if project.is_empty() {
         return Vec::new();
     }
-    match backend().list(true, NAME_PREFIX) {
+    match list() {
         Ok(rows) => rows
             .into_iter()
             .filter(|r| {
@@ -72,14 +66,22 @@ pub(crate) fn service_containers(project: &str, instance_id: &str) -> Vec<String
     }
 }
 
-/// Stop the main `container` then each service container. Exit codes are
-/// ignored throughout (already-stopped / missing containers must not fail the
-/// stop). Stdio is inherited.
 pub(crate) fn stop_containers(container: &str, services: &[String]) {
     let mut targets: Vec<&str> = Vec::with_capacity(services.len() + 1);
     targets.push(container);
     targets.extend(services.iter().map(String::as_str));
     for target in targets {
         let _ = backend().run_inherit(&["stop", target]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_project_has_no_service_containers_without_asking_the_runtime() {
+        let got = service_containers_in(|| panic!("the runtime was asked"), "", "abc123");
+        assert!(got.is_empty());
     }
 }

@@ -1,15 +1,12 @@
-//! Inbox forms (docs/architecture/inbox/forms.md and docs/architecture/dashboard/inbox-tab.md, *Replies and forms*): the open
+//! Inbox forms (docs/architecture/inbox/forms.md and
+//! docs/architecture/dashboard/inbox-tab.md, *Replies and forms*): the open
 //! forms pinned under the thread pane's header, their focus zone
-//! ([`InboxFocus::Form`]) and keys, and the read-only answers of a submitted
-//! one in the feed.
+//! ([`InboxFocus::Form`]) and keys, and a submitted one's answers in the
+//! feed.
 //!
-//! What a form says is pure ([`form_lines`], [`answer_rows`]), from the form,
-//! its stored record and the cursor. The answers shown are the stored draft
-//! over the defaults ([`value_of`]): a pick or a finished text edit is an
-//! [`Op::SaveDraft`] of that one answer, which [`App::request_inbox`] applies
-//! to the local copy at once (it enqueues no event), so the next frame shows
-//! it without waiting for the store. Only the cursor ([`FormEdit`]) is view
-//! state here.
+//! What a form shows is pure ([`form_lines`], [`answer_rows`]) over the
+//! form, its stored record (the draft over the defaults, [`value_of`]) and
+//! the cursor; only the cursor ([`FormEdit`]) is view state here.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -24,40 +21,27 @@ use crate::tui::ui;
 use super::inbox::{edit_text, InboxFocus, PaneLine, Tone};
 use super::App;
 
-/// The form zone's cursor: which pinned form and question has the keys, the
-/// option under the cursor, the text edit in progress, the Confirm step.
 pub struct FormEdit {
     pub thread: u64,
-    /// The message carrying the form (forms are keyed by it).
     pub message: String,
-    /// Index into the form's questions.
     pub question: usize,
-    /// Index into the focused question's options (confirm: 0 yes, 1 no).
     pub option: usize,
-    /// `e` on a text question: the text being edited, in the composer box.
     pub editing: Option<TextArea>,
-    /// `enter` was pressed once: the summary line shows, a second `enter`
-    /// submits.
     pub confirming: bool,
 }
 
-/// An open form of a thread, as pinned.
 pub struct Pinned<'a> {
     pub message: &'a str,
     pub form: &'a Form,
     pub record: &'a FormRecord,
 }
 
-/// Where in the pinned forms a screen row is: form index (into
-/// [`pinned_forms`]) and question, when the row belongs to one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FormSpot {
     pub form: usize,
     pub question: Option<usize>,
 }
 
-/// `t`'s open forms, newest message first: what the pane pins. A withdrawn
-/// message's form is withdrawn with it, so it never shows here.
 pub fn pinned_forms(t: &Thread) -> Vec<Pinned<'_>> {
     if t.kind != Kind::Thread {
         return Vec::new();
@@ -74,14 +58,10 @@ pub fn pinned_forms(t: &Thread) -> Vec<Pinned<'_>> {
         .collect()
 }
 
-/// A question's current answer: the draft's, else its default.
 pub fn value_of(q: &Question, record: &FormRecord) -> Option<Answer> {
     record.draft.get(&q.id).cloned().or_else(|| form::default_of(q))
 }
 
-/// Whether `a` counts as an answer to a required question
-/// (`form::resolve_submission`'s rule: text not blank, a multiple choice at
-/// least one pick).
 fn answered(a: Option<&Answer>) -> bool {
     match a {
         None => false,
@@ -91,8 +71,6 @@ fn answered(a: Option<&Answer>) -> bool {
     }
 }
 
-/// Whether `q` is asked now: a follow-up with `when` only while its parent's
-/// current answer picks that option (`form::applies`).
 pub fn shown(form: &Form, q: &Question, record: &FormRecord) -> bool {
     form::applies(form, q, |p| value_of(p, record))
 }
@@ -101,15 +79,11 @@ fn missing(form: &Form, q: &Question, record: &FormRecord) -> bool {
     q.required && shown(form, q, record) && !answered(value_of(q, record).as_ref())
 }
 
-/// The confirm step's outcome over the stored draft.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confirm {
-    /// The complete answers a submit sends (defaults filled in).
     Ready(BTreeMap<String, Answer>),
-    /// Labels of the required questions left unanswered.
     Missing(Vec<String>),
     Closed,
-    /// A stored answer no longer fits (shouldn't happen: the store prunes).
     Invalid(String),
 }
 
@@ -125,15 +99,10 @@ pub fn confirm(form: &Form, record: &FormRecord) -> Confirm {
     }
 }
 
-/// How many questions `answers` really answers (an empty optional text is
-/// sent, but isn't an answer): the summary's count, and the folded
-/// submission's in the feed.
 pub(super) fn answer_count(answers: &BTreeMap<String, Answer>) -> usize {
     answers.values().filter(|a| answered(Some(a))).count()
 }
 
-/// Options the cursor moves over: a choice's, a confirm's yes/no, none for
-/// text.
 fn option_count(q: &Question) -> usize {
     match &q.kind {
         QuestionKind::Choice { options, .. } => options.len(),
@@ -142,8 +111,6 @@ fn option_count(q: &Question) -> usize {
     }
 }
 
-/// Where the cursor starts on `q`: on its current single answer, else the
-/// first option.
 fn option_cursor(q: &Question, value: Option<&Answer>) -> usize {
     match (&q.kind, value) {
         (QuestionKind::Choice { options, .. }, Some(Answer::Choice(id))) => {
@@ -154,9 +121,6 @@ fn option_cursor(q: &Question, value: Option<&Answer>) -> usize {
     }
 }
 
-/// `space` on option `option` of `q` answered `value`: a single choice
-/// picks it, a multiple one toggles it (kept in the options' order), a
-/// confirm picks yes (0) or no. `None` on a text question.
 pub fn pick(q: &Question, value: Option<&Answer>, option: usize) -> Option<Answer> {
     match &q.kind {
         QuestionKind::Choice { options, multiple: false, .. } => options.get(option).map(|o| Answer::Choice(o.id.clone())),
@@ -186,8 +150,6 @@ fn yes_no(q: &Question) -> (&str, &str) {
     }
 }
 
-/// An answer as the user reads it: option labels, the confirm's labels, the
-/// text; `–` for none.
 pub fn answer_text(q: &Question, a: Option<&Answer>) -> String {
     let label = |id: &str| match &q.kind {
         QuestionKind::Choice { options, .. } => {
@@ -209,10 +171,6 @@ pub fn answer_text(q: &Question, a: Option<&Answer>) -> String {
     }
 }
 
-/// A submitted form's answers, read-only, as `label: value` rows; a
-/// multi-line text question's answer is its own markdown line under the
-/// label. A follow-up is marked `↳` under its parent; one that didn't apply
-/// (its option wasn't picked) isn't listed.
 pub fn answer_rows(form: &Form, answers: &BTreeMap<String, Answer>) -> Vec<PaneLine> {
     let mut out = Vec::new();
     for q in &form.questions {
@@ -240,40 +198,22 @@ pub fn answer_rows(form: &Form, answers: &BTreeMap<String, Answer>) -> Vec<PaneL
     out
 }
 
-/// The cursor, for [`form_lines`], when the form has the keys.
 pub struct FormCursor<'a> {
     pub question: usize,
     pub option: usize,
-    /// The text being edited, shown live in place of the stored answer.
     pub editing: Option<&'a str>,
     pub confirming: bool,
 }
 
-/// A pinned form's lines (the box's content) and the line range of each
-/// question, so the renderer can scroll the box to the focused one.
 pub struct FormLines {
     pub lines: Vec<PaneLine>,
     pub questions: Vec<Range<usize>>,
 }
 
-/// Text answers show at most this many lines in the box.
-const TEXT_LINES: usize = 3;
+const TEXT_ANSWER_LINES: usize = 3;
 const INDENT: &str = "    ";
-/// A follow-up's extra indent.
-const SUB: &str = "  ";
+const FOLLOW_UP_INDENT: &str = "  ";
 
-/// A pinned form as lines `width` columns wide (text answers are cut to it;
-/// the rest is wrapped by the renderer). Per question: `› i/N label` (`N`
-/// counts top-level questions; a follow-up is an unnumbered `↳ label`,
-/// its rows indented under its parent's, and only while it applies: a
-/// hidden one's range is empty), a `*`
-/// while it's required and unanswered, the focused question's `context`
-/// (only the focused one's: the box stays short, and the context is what
-/// the user reads while answering), then its widget: `(•) A   ( ) B` (one
-/// pick), `[x] A  [ ] B` (several), `(•) Yes  ( ) No`, a text answer's first
-/// lines or its placeholder; the option under the cursor highlighted, its
-/// `description` under the widget. Then the Confirm summary while
-/// `confirming`, and the key hints.
 pub fn form_lines(form: &Form, record: &FormRecord, cursor: Option<&FormCursor>, width: usize) -> FormLines {
     let mut lines: Vec<PaneLine> = Vec::new();
     let mut questions = Vec::new();
@@ -289,12 +229,12 @@ pub fn form_lines(form: &Form, record: &FormRecord, cursor: Option<&FormCursor>,
             questions.push(start..start);
             continue;
         }
-        let room = width.saturating_sub(INDENT.len() + if sub { SUB.len() } else { 0 });
+        let room = width.saturating_sub(INDENT.len() + if sub { FOLLOW_UP_INDENT.len() } else { 0 });
         let at = cursor.filter(|c| c.question == i);
         let value = value_of(q, record);
         let mut head = vec![
             if at.is_some() { (Tone::Bold, "› ".to_string()) } else { (Tone::Plain, "  ".to_string()) },
-            (Tone::Dim, if sub { format!("{SUB}↳ ") } else { format!("{number}/{n} ") }),
+            (Tone::Dim, if sub { format!("{FOLLOW_UP_INDENT}↳ ") } else { format!("{number}/{n} ") }),
             (Tone::Text, q.label.clone()),
         ];
         if missing(form, q, record) {
@@ -346,21 +286,19 @@ pub fn form_lines(form: &Form, record: &FormRecord, cursor: Option<&FormCursor>,
                     lines.push(vec![(Tone::Plain, format!("{INDENT}{mark}")), (Tone::Dim, ui::truncate(hint, room))]);
                 } else {
                     let all: Vec<&str> = text.lines().collect();
-                    for (j, l) in all.iter().take(TEXT_LINES).enumerate() {
+                    for (j, l) in all.iter().take(TEXT_ANSWER_LINES).enumerate() {
                         let mark = if j == 0 { mark } else { "" };
                         lines.push(vec![(Tone::Plain, format!("{INDENT}{}", ui::truncate(&format!("{mark}{l}"), room)))]);
                     }
-                    if all.len() > TEXT_LINES {
-                        lines.push(vec![(Tone::Dim, format!("{INDENT}… {} more lines", all.len() - TEXT_LINES))]);
+                    if all.len() > TEXT_ANSWER_LINES {
+                        lines.push(vec![(Tone::Dim, format!("{INDENT}… {} more lines", all.len() - TEXT_ANSWER_LINES))]);
                     }
                 }
             }
         }
         if sub {
-            // Under the parent's widget, not level with it. Markdown (the
-            // context) is left whole: it is rendered as a block.
             for l in lines[start + 1..].iter_mut().filter(|l| !l.iter().any(|(t, _)| *t == Tone::Markdown)) {
-                l.insert(0, (Tone::Plain, SUB.to_string()));
+                l.insert(0, (Tone::Plain, FOLLOW_UP_INDENT.to_string()));
             }
         }
         questions.push(start..lines.len());
@@ -393,8 +331,6 @@ pub fn form_lines(form: &Form, record: &FormRecord, cursor: Option<&FormCursor>,
     FormLines { lines, questions }
 }
 
-/// One widget line: each option as its mark and label, three spaces apart;
-/// the one under the cursor highlighted as a whole.
 fn widget(labels: &[(bool, &str)], cursor: Option<usize>, mark: impl Fn(bool) -> &'static str) -> PaneLine {
     let mut out = vec![(Tone::Plain, INDENT.to_string())];
     for (j, (on, label)) in labels.iter().enumerate() {
@@ -411,11 +347,6 @@ fn widget(labels: &[(bool, &str)], cursor: Option<usize>, mark: impl Fn(bool) ->
     out
 }
 
-/// A message's form in the feed: an open one is pinned above (one dim
-/// line here), a submitted one points up at its submission when that's in
-/// the feed (`answered_above`: the answers show there, newer, where the user
-/// reads the outcome), else shows its answers read-only; a withdrawn one a
-/// dim `form withdrawn`.
 pub fn feed_form_lines(f: &Form, record: Option<&FormRecord>, answered_above: bool, utc_offset: i64) -> Vec<PaneLine> {
     let title = f.title.as_deref().unwrap_or("Form");
     match record.map(|r| &r.state) {
@@ -435,10 +366,6 @@ pub fn feed_form_lines(f: &Form, record: Option<&FormRecord>, answered_above: bo
     }
 }
 
-/// A submission in the feed: a dim `<at>  you answered "<title>" (N
-/// questions)` row over its answers, as [`answer_rows`] shows them. `form`
-/// is its message's form; with the message gone (the feed cap drops
-/// messages before submissions) the answers show by question id.
 pub fn submission_lines(form: Option<&Form>, answers: &BTreeMap<String, Answer>, at: &str) -> Vec<PaneLine> {
     let n = answer_count(answers);
     let s = if n == 1 { "" } else { "s" };
@@ -467,9 +394,6 @@ pub fn submission_lines(form: Option<&Form>, answers: &BTreeMap<String, Answer>,
 }
 
 impl App {
-    /// The form the cursor is on, while it's still pinned: its thread (the
-    /// shown one; looked up by id so an edit is still saved while the
-    /// selection moves off it) and its index in [`pinned_forms`].
     fn form_target(&self) -> Option<(Thread, usize)> {
         let e = self.inbox.form.as_ref()?;
         let t = self.inbox.threads().iter().find(|t| t.id == e.thread)?;
@@ -477,9 +401,6 @@ impl App {
         Some((t.clone(), i))
     }
 
-    /// Focus the selected thread's pinned forms at `spot` (default: the
-    /// newest form's first question). Whether the thread has an open form
-    /// (an archived one's is refused with a status line, focus unchanged).
     pub(super) fn focus_inbox_form(&mut self, spot: Option<FormSpot>) -> bool {
         let Some(t) = self.selected_inbox_owned() else { return false };
         let pinned = pinned_forms(&t);
@@ -499,7 +420,6 @@ impl App {
             .map(|e| (e.question, e.editing.is_some()));
         let qi = spot.question.or(current.map(|(q, _)| q)).unwrap_or(0);
         if current == Some((qi, true)) {
-            // A click on the question being edited: keep typing.
             self.inbox.focus = InboxFocus::Form;
             return true;
         }
@@ -509,8 +429,6 @@ impl App {
         true
     }
 
-    /// Put the cursor on question `qi` of pinned form `fi`, its option
-    /// cursor on the current answer.
     fn set_form_cursor(&mut self, t: &Thread, fi: usize, qi: usize) {
         let pinned = pinned_forms(t);
         let Some(p) = pinned.get(fi) else { return };
@@ -527,15 +445,11 @@ impl App {
         self.inbox.forms_follow.set(true);
     }
 
-    /// Leave the form zone for the thread, keeping a text edit in progress.
     fn leave_form(&mut self) {
         self.close_form_edit();
         self.inbox.focus = InboxFocus::Thread;
     }
 
-    /// Drop the form cursor; a text edit in progress is saved first (`esc`
-    /// keeps an edit, so leaving any other way must too), unless it no longer
-    /// fits the question.
     pub(super) fn close_form_edit(&mut self) {
         if self.inbox.form.as_ref().is_some_and(|e| e.editing.is_some()) {
             let _ = self.commit_text_edit();
@@ -543,8 +457,6 @@ impl App {
         self.inbox.form = None;
     }
 
-    /// After a reload: a cursor on a form that's gone (submitted elsewhere,
-    /// withdrawn) leaves the zone, with a status line.
     pub(super) fn check_form_edit(&mut self) {
         if self.inbox.form.is_some() && self.form_target().is_none() {
             self.inbox.form = None;
@@ -555,8 +467,6 @@ impl App {
         }
     }
 
-    /// Queue `answer` to question `q` of the cursor's form as a draft, when
-    /// it changes anything.
     fn save_answer(&mut self, t: &Thread, fi: usize, q: &Question, answer: Answer) {
         let pinned = pinned_forms(t);
         let Some(p) = pinned.get(fi) else { return };
@@ -567,8 +477,6 @@ impl App {
         self.request_inbox(op);
     }
 
-    /// Save the text edit in progress and close it; `Err` (the edit stays
-    /// open) when the text doesn't fit the question.
     fn commit_text_edit(&mut self) -> Result<(), String> {
         let Some((t, fi)) = self.form_target() else {
             self.inbox.form = None;
@@ -587,12 +495,6 @@ impl App {
         Ok(())
     }
 
-    /// Keys while the form zone has focus (docs/architecture/dashboard/inbox-tab.md,
-    /// *Replies and forms*): `tab`/`S-tab` step through every pinned form's questions,
-    /// `↑`/`↓` (and `←`/`→`) the options, `space` picks (a text question:
-    /// edits), `e` edits a text question in the composer box, `enter` is
-    /// Confirm then submit, `esc` cancels Confirm or goes back to the
-    /// thread, `r`/`i` the reply input. `q`, `:` and `?` stay reachable.
     pub(super) fn on_key_form(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Some((t, fi)) = self.form_target() else {
@@ -661,7 +563,6 @@ impl App {
                     self.inbox.focus = InboxFocus::Thread;
                     self.status = Some("form is no longer open".into());
                 }
-                // The summary already names what's missing.
                 Confirm::Missing(_) | Confirm::Invalid(_) => {}
             },
             KeyCode::Char('r' | 'i') => {
@@ -677,15 +578,11 @@ impl App {
         self.inbox.form.as_mut().expect("the form zone has a cursor")
     }
 
-    /// `tab`/`S-tab`: the next/previous question over all pinned forms,
-    /// newest form first, wrapping.
     fn step_question(&mut self, t: &Thread, step: isize) {
         let pinned = pinned_forms(t);
         let Some(e) = self.inbox.form.as_ref() else { return };
         let Some(fi) = pinned.iter().position(|p| p.message == e.message) else { return };
         let here = (fi, e.question);
-        // The shown questions (a follow-up whose option isn't picked is
-        // skipped), plus the cursor's own: it may have just been hidden.
         let all: Vec<(usize, usize)> = pinned
             .iter()
             .enumerate()
@@ -700,10 +597,6 @@ impl App {
         self.set_form_cursor(t, f, q);
     }
 
-    /// Keys while a text question is being edited: `enter` and `esc` both
-    /// keep the edit (saved as the draft; refused with a status line when
-    /// it's too long), `alt-enter` / `shift-enter` insert a newline on a
-    /// multi-line question; the rest edits as in the reply input.
     fn on_key_form_text(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let newline = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
@@ -733,20 +626,16 @@ impl App {
         }
     }
 
-    /// The text question being edited, for the composer box's title and
-    /// placeholder.
     pub fn editing_question(&self) -> Option<Question> {
         let e = self.inbox.form.as_ref().filter(|e| e.editing.is_some())?;
         let (t, fi) = self.form_target()?;
         pinned_forms(&t)[fi].form.questions.get(e.question).cloned()
     }
 
-    /// The text edit in progress, while the form zone has the keys.
     pub fn form_text_edit(&self) -> Option<&TextArea> {
         self.inbox.form.as_ref().filter(|_| self.inbox.focus == InboxFocus::Form)?.editing.as_ref()
     }
 
-    /// The cursor to draw on pinned form `message` of thread `thread`.
     pub fn form_cursor(&self, thread: u64, message: &str) -> Option<FormCursor<'_>> {
         let e = self.inbox.form.as_ref().filter(|e| {
             self.inbox.focus == InboxFocus::Form && e.thread == thread && e.message == message
@@ -760,10 +649,6 @@ impl App {
     }
 }
 
-/// First row of the forms box to show so the focused question's rows
-/// (`focus`) are in view in `height` rows, moving `prev` as little as
-/// possible; only when `follow` (the cursor moved), so the wheel can scroll
-/// away from it. Clamped to the content either way.
 pub fn forms_offset(prev: usize, focus: Option<Range<usize>>, total: usize, height: usize, follow: bool) -> usize {
     let mut off = prev.min(total.saturating_sub(height));
     if let (true, Some(r)) = (follow, focus) {
@@ -776,7 +661,6 @@ pub fn forms_offset(prev: usize, focus: Option<Range<usize>>, total: usize, heig
     off
 }
 
-/// A pinned form's title: the form's, else `Form`.
 pub fn form_title(f: &Form) -> &str {
     f.title.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or("Form")
 }
@@ -808,9 +692,6 @@ mod tests {
         QuestionKind::Text { placeholder: Some("Reply to post".into()), default: default.map(str::to_string), multiline, max: 20 }
     }
 
-    /// The plan's example, plus a confirm: 1 choice (default post), 2 its
-    /// follow-up text for `post` (default, multiline), 3 optional text, 4
-    /// required confirm, no default.
     fn drafts() -> Form {
         let mut first = q("c-1", "greptile on `src/cost.ts:42`", true, choice(false, Some(ChoiceDefault::One("post".into()))));
         first.context = Some("> Consider batching these writes.".into());
@@ -852,22 +733,19 @@ mod tests {
             "[Tab] next  [Space] pick  [e] edit  [Enter] Confirm",
         ]);
         assert_eq!(out.questions, [0..2, 2..4, 4..6, 6..8]);
-        // The placeholder is dim, the marker yellow, labels inline markdown.
-        assert_eq!(out.lines[5][1], (Tone::Dim, "Reply to post".into()));
-        assert_eq!(out.lines[6][3], (Tone::State(State::NeedsYou), " *".into()));
-        assert_eq!(out.lines[0][2].0, Tone::Text);
+        assert_eq!(out.lines[5][1], (Tone::Dim, "Reply to post".into()), "the placeholder is dim");
+        assert_eq!(out.lines[6][3], (Tone::State(State::NeedsYou), " *".into()), "the required marker");
+        assert_eq!(out.lines[0][2].0, Tone::Text, "labels are inline markdown");
 
-        // Several picks: checkboxes; a draft answer beats the default. With
-        // `post` not picked, its follow-up is hidden: an empty range.
         let mut multi = drafts();
         multi.questions[0].kind = choice(true, None);
         let mut record = FormRecord::open("drafts");
         record.draft.insert("c-1".into(), Answer::Choices(vec!["skip".into()]));
         record.draft.insert("merge".into(), Answer::Confirm(false));
         let out = form_lines(&multi, &record, None, 40);
-        assert_eq!(texts(&out.lines)[1], "    [ ] Post the reply   [x] Don't reply");
+        assert_eq!(texts(&out.lines)[1], "    [ ] Post the reply   [x] Don't reply", "checkboxes; the draft beats the default");
         assert_eq!(texts(&out.lines)[2], "  2/3 Anything else?");
-        assert_eq!(out.questions, [0..2, 2..2, 2..4, 4..6]);
+        assert_eq!(out.questions, [0..2, 2..2, 2..4, 4..6], "`post` not picked: its follow-up hidden, an empty range");
         assert_eq!(texts(&out.lines)[4], "  3/3 Merge after?", "answered: no marker");
         assert_eq!(texts(&out.lines)[5], "    ( ) Merge   (•) No");
     }
@@ -883,9 +761,18 @@ mod tests {
         assert_eq!(t[2], "    (•) Post the reply   ( ) Don't reply");
         assert_eq!(out.lines[2].last(), Some(&(Tone::Cursor, "( ) Don't reply".to_string())));
         assert_eq!(out.questions[0], 0..3);
-        // Unfocused, the context is left out.
         let out = form_lines(&form, &record, Some(&cursor(1, 0)), 40);
-        assert!(!texts(&out.lines).iter().any(|l| l.contains("Consider")));
+        assert!(!texts(&out.lines).iter().any(|l| l.contains("Consider")), "unfocused, the context is left out");
+    }
+
+    #[test]
+    fn a_follow_ups_context_is_not_indented_as_it_renders_as_a_markdown_block() {
+        let mut form = drafts();
+        form.questions[1].context = Some("> why".into());
+        let record = FormRecord::open("drafts");
+        let out = form_lines(&form, &record, Some(&cursor(1, 0)), 40);
+        assert_eq!(out.lines[out.questions[1].start + 1], [(Tone::Markdown, "> why".to_string())]);
+        assert_eq!(out.lines[out.questions[1].start + 2][0], (Tone::Plain, FOLLOW_UP_INDENT.to_string()));
     }
 
     #[test]
@@ -912,8 +799,7 @@ mod tests {
         assert_eq!(t[t.len() - 2..], ["missing: Merge after?", "[Esc] back"]);
         record.draft.insert("merge".into(), Answer::Confirm(true));
         let t = texts(&form_lines(&form, &record, Some(&c), 40).lines);
-        // The empty optional text is sent, but isn't counted.
-        assert_eq!(t[t.len() - 2..], ["Post replies: submit 3 answers?", "[Enter] yes  [Esc] no"]);
+        assert_eq!(t[t.len() - 2..], ["Post replies: submit 3 answers?", "[Enter] yes  [Esc] no"], "the empty optional text is sent but not counted");
         record.state = FormState::Withdrawn;
         assert_eq!(confirm(&form, &record), Confirm::Closed);
     }
@@ -937,12 +823,11 @@ mod tests {
             "Merge after?: Merge",
         ]);
         assert_eq!(rows[2], [(Tone::Markdown, "line one\n\nline two".to_string())]);
-        // `skip`: the follow-up for `post` didn't apply, so isn't listed.
         let mut skipped = answers.clone();
         skipped.insert("c-1".into(), Answer::Choice("skip".into()));
         skipped.remove("c-1-text");
         let rows = texts(&answer_rows(&form, &skipped));
-        assert_eq!(rows, ["greptile on `src/cost.ts:42`: Don't reply", "Anything else?: –", "Merge after?: Merge"]);
+        assert_eq!(rows, ["greptile on `src/cost.ts:42`: Don't reply", "Anything else?: –", "Merge after?: Merge"], "a follow-up that didn't apply isn't listed");
         let mut multi = q("m", "Which", true, choice(true, None));
         assert_eq!(answer_text(&multi, Some(&Answer::Choices(vec!["post".into(), "skip".into()]))), "Post the reply, Don't reply");
         assert_eq!(answer_text(&multi, Some(&Answer::Choices(vec![]))), "none");
@@ -957,11 +842,10 @@ mod tests {
         let rows = texts(&submission_lines(Some(&drafts()), &answers, "10:52"));
         assert_eq!(rows[0], r#"10:52  you answered "Replies to post" (2 questions)"#);
         assert_eq!(rows[1], "greptile on `src/cost.ts:42`: Post the reply");
-        // The message capped away: by question id.
         let mut bare = answers.clone();
         bare.insert("notes".into(), Answer::Text("a\nb".into()));
         let rows = texts(&submission_lines(None, &bare, "10:52"));
-        assert_eq!(rows, [r#"10:52  you answered "Form" (3 questions)"#, "c-1: post", "merge: yes", "notes:", "a\nb"]);
+        assert_eq!(rows, [r#"10:52  you answered "Form" (3 questions)"#, "c-1: post", "merge: yes", "notes:", "a\nb"], "message capped away: by question id");
     }
 
     #[test]
@@ -981,18 +865,13 @@ mod tests {
 
     #[test]
     fn forms_offset_follows_the_focus_only_when_asked() {
-        // 20 rows in 5: a focus below the window pulls it down to show it.
-        assert_eq!(forms_offset(0, Some(8..10), 20, 5, true), 5);
+        assert_eq!(forms_offset(0, Some(8..10), 20, 5, true), 5, "a focus below pulls the window down");
         assert_eq!(forms_offset(9, Some(2..4), 20, 5, true), 2);
-        // Taller than the window: its start shows.
-        assert_eq!(forms_offset(0, Some(8..16), 20, 5, true), 8);
+        assert_eq!(forms_offset(0, Some(8..16), 20, 5, true), 8, "taller than the window: its start shows");
         assert_eq!(forms_offset(3, Some(8..10), 20, 5, false), 3);
         assert_eq!(forms_offset(30, None, 20, 5, false), 15);
     }
 
-    /// `asks` from `d` taking replies, with message `run-1` carrying
-    /// [`drafts`] (older) and `run-2` a one-question form (newer), its
-    /// thread focused and read.
     fn form_app() -> (App, u64) {
         let mut app = new_app();
         let mut inbox = Inbox::default();
@@ -1060,8 +939,7 @@ mod tests {
         assert_eq!(app.inbox.focus, InboxFocus::Thread);
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.inbox.focus, InboxFocus::Form);
-        // The newest form first; its confirm defaults to yes.
-        assert_eq!(at(&app), ("run-2".into(), 0, 0));
+        assert_eq!(at(&app), ("run-2".into(), 0, 0), "the newest form first, its confirm defaulting to yes");
         app.on_key(key(KeyCode::Tab));
         assert_eq!(at(&app), ("run-1".into(), 0, 0), "on to the older form");
         for want in [1, 2, 3] {
@@ -1072,10 +950,8 @@ mod tests {
         assert_eq!(at(&app), ("run-2".into(), 0, 0), "wraps");
         app.on_key(key(KeyCode::BackTab));
         assert_eq!(at(&app), ("run-1".into(), 3, 0));
-        // Esc: back to the thread; Tab there again starts at the top.
         app.on_key(key(KeyCode::Esc));
         assert_eq!((app.inbox.focus, app.inbox.form.is_none()), (InboxFocus::Thread, true));
-        // `r` from the form: the composer.
         app.on_key(key(KeyCode::Tab));
         app.on_key(key(KeyCode::Char('r')));
         assert_eq!(app.inbox.focus, InboxFocus::Input);
@@ -1104,20 +980,16 @@ mod tests {
         assert_eq!(at(&app).2, 1, "clamped to the last option");
         app.on_key(key(KeyCode::Char(' ')));
         let save = |q: &str, a: Answer| Op::SaveDraft { thread: id, message: "run-1".into(), answers: [(q.to_string(), a)].into() };
-        // Applied at once, before the store reload.
-        assert_eq!(record(&app, "run-1").draft.get("c-1"), Some(&Answer::Choice("skip".into())));
+        assert_eq!(record(&app, "run-1").draft.get("c-1"), Some(&Answer::Choice("skip".into())), "applied before the store reload");
         assert_eq!(flush(&mut app), [save("c-1", Answer::Choice("skip".into()))]);
         app.on_key(key(KeyCode::Char(' ')));
         assert_eq!(flush(&mut app), []);
-        // Confirm: `no` with a custom-label yes. `skip` hid the reply under
-        // `post`, so tab skips it: two tabs, not three.
         for _ in 0..2 {
             app.on_key(key(KeyCode::Tab));
         }
         app.on_key(key(KeyCode::Right));
         app.on_key(key(KeyCode::Char(' ')));
-        assert_eq!(flush(&mut app), [save("merge", Answer::Confirm(false))]);
-        // `e` on a choice is only a hint.
+        assert_eq!(flush(&mut app), [save("merge", Answer::Confirm(false))], "`skip` hid the follow-up: two tabs reach `merge`");
         app.on_key(key(KeyCode::Tab));
         app.on_key(key(KeyCode::Tab));
         app.on_key(key(KeyCode::Char('e')));
@@ -1167,13 +1039,12 @@ mod tests {
         assert_eq!(at(&app), ("run-1".into(), 1, 0));
         app.on_key(key(KeyCode::Char('e')));
         assert_eq!(app.form_text_edit().map(TextArea::input), Some("Already batched"), "opened on the default");
-        // Keys are text now: `q` doesn't quit, tab doesn't move.
         for c in " q".chars() {
             app.on_key(key(KeyCode::Char(c)));
         }
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         app.on_key(key(KeyCode::Char('x')));
-        assert!(!app.should_quit);
+        assert!(!app.should_quit, "`q` is text while editing");
         assert_eq!(flush(&mut app), [], "no save per keystroke");
         app.on_key(key(KeyCode::Enter));
         assert!(app.form_text_edit().is_none());
@@ -1186,7 +1057,6 @@ mod tests {
         }]);
         assert_eq!(record(&app, "run-1").draft["c-1-text"], text);
 
-        // Esc keeps too; the edit reopens on the saved text.
         app.on_key(key(KeyCode::Char('e')));
         assert_eq!(app.form_text_edit().map(TextArea::input), Some("Already batched q\nx"));
         app.on_key(key(KeyCode::Backspace));
@@ -1195,20 +1065,18 @@ mod tests {
         assert_eq!(record(&app, "run-1").draft["c-1-text"], Answer::Text("Already batched q\n".into()));
         flush(&mut app);
 
-        // Too long (max 20): refused, the edit stays open.
         app.on_key(key(KeyCode::Char('e')));
         for _ in 0..5 {
             app.on_key(key(KeyCode::Char('y')));
         }
         app.on_key(key(KeyCode::Enter));
         assert!(app.form_text_edit().is_some());
-        assert_eq!(app.status.as_deref(), Some("`c-1-text`: longer than 20 bytes"));
-        // Leaving another way still keeps a fitting edit.
+        assert_eq!(app.status.as_deref(), Some("`c-1-text`: longer than 20 bytes"), "too long: refused, the edit stays open");
         app.on_key(key(KeyCode::Backspace));
         app.on_key(key(KeyCode::Backspace));
         app.on_key(key(KeyCode::Backspace));
         app.close_form_edit();
-        assert_eq!(record(&app, "run-1").draft["c-1-text"], Answer::Text("Already batched q\nyy".into()));
+        assert_eq!(record(&app, "run-1").draft["c-1-text"], Answer::Text("Already batched q\nyy".into()), "leaving another way keeps a fitting edit");
     }
 
     #[test]
@@ -1216,12 +1084,10 @@ mod tests {
         let (mut app, id) = form_app();
         app.on_key(key(KeyCode::Tab));
         app.on_key(key(KeyCode::Tab));
-        // `merge` is required and unanswered: the summary says so, a second
-        // enter does nothing.
         app.on_key(key(KeyCode::Enter));
         assert!(app.inbox.form.as_ref().unwrap().confirming);
         app.on_key(key(KeyCode::Enter));
-        assert_eq!((app.inbox.focus, app.take_pending_inbox()), (InboxFocus::Form, vec![]));
+        assert_eq!((app.inbox.focus, app.take_pending_inbox()), (InboxFocus::Form, vec![]), "`merge` unanswered: a second enter does nothing");
         let t = app.selected_inbox_thread().unwrap();
         let (form, rec) = form_of(t, "run-1").unwrap();
         assert_eq!(confirm(form, rec), Confirm::Missing(vec!["Merge after?".into()]));
@@ -1245,8 +1111,6 @@ mod tests {
         assert_eq!(ops.last(), Some(&Op::Submit { thread: id, message: "run-1".into(), answers }));
         assert_eq!(app.inbox.focus, InboxFocus::Thread);
         assert_eq!(app.status.as_deref(), Some("submitted to d"));
-        // The store applies it: the form leaves the pins, the feed shows the
-        // answers under the submission, and the message points up at them.
         let mut inbox = app.inbox.content_clone();
         ops.iter().for_each(|op| inbox.apply(op, 60, "tui"));
         app.set_inbox(inbox);

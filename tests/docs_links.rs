@@ -1,7 +1,9 @@
 //! Docs stay navigable after files move: every relative link in `docs/`
 //! resolves (anchors included), nothing outside the archive links into
 //! `docs/plans/archive/`, and every `docs/….md` path cited from code, the
-//! READMEs, the skills and the site exists.
+//! READMEs, the skills and the site exists. Archived plans are history, so
+//! their own links go unchecked; this file's fixtures cite made-up paths, so
+//! it is skipped.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -29,8 +31,7 @@ fn walk(dir: &Path, keep: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// `a/b/../c` → `a/c`, without touching the filesystem.
-fn normalize(path: &Path) -> PathBuf {
+fn normalize_lexically(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
@@ -44,8 +45,6 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// GitHub's heading anchor: lowercase, drop punctuation, spaces → `-`,
-/// repeats get `-1`, `-2`, ….
 fn slugs(markdown: &str) -> HashSet<String> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut out = HashSet::new();
@@ -96,7 +95,6 @@ fn docs_relative_links_resolve() {
 
     let mut bad = Vec::new();
     for file in &files {
-        // Archived plans are history: their links may point at docs long gone.
         if file.starts_with(&archive) {
             continue;
         }
@@ -113,7 +111,7 @@ fn docs_relative_links_resolve() {
             let target = if path.is_empty() {
                 file.clone()
             } else {
-                normalize(&file.parent().unwrap().join(path))
+                normalize_lexically(&file.parent().unwrap().join(path))
             };
             if !target.exists() {
                 bad.push(format!("{rel}: {link} (no such file)"));
@@ -133,8 +131,6 @@ fn docs_relative_links_resolve() {
     assert!(bad.is_empty(), "broken docs links:\n{}", bad.join("\n"));
 }
 
-/// `docs/<path>.md` mentions in `text`: at the start of a path (not inside
-/// e.g. `site/src/content/docs/x.mdx`), or after a GitHub `/blob/main/`.
 fn cited_docs(text: &str) -> Vec<String> {
     let path_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_');
     let mut out = Vec::new();
@@ -175,7 +171,6 @@ fn docs_cited_from_code_exist() {
 
     let mut bad = Vec::new();
     for file in &files {
-        // This file's own fixtures cite made-up paths.
         if file.ends_with("tests/docs_links.rs") {
             continue;
         }

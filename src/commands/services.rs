@@ -1,3 +1,28 @@
+//! Services (docs/architecture/instances/services.md): names, networks,
+//! `ensure_services`, `gc`, `service rebuild` and `service ls`.
+//!
+//! `project_id` is 8 hex chars (32 bits) of the canonical config-root path's
+//! hash, scoping networks, services and image tags so two projects don't
+//! collide; a collision (about 1 in 4 billion per pair) is accepted. Isolated
+//! containers, labels and networks carry the persistent `instance_id`, never
+//! the display name, so they survive renames and `service_refs` keys on it.
+//! `ensure_network` recreates a new network that overlaps what the host
+//! reaches on a free /24 of `subnet::FALLBACK`, as a rootless runtime can't
+//! see the host's routes when it picks; a concurrent create may take a
+//! candidate first, hence a few tried. Creating a service container runs the
+//! worker policy's scope check first, decides the GPU flags before the image
+//! is built or pulled (a required GPU fails fast), publishes `ports` without
+//! a host address on loopback only under a policy, and runs the key guard and
+//! the policy on the final argv. Bare `-p` specs prefer the same host port
+//! when free, since nobody wants `5432` on a random port when `5432` was
+//! available; the probe is best-effort (std's `TcpListener` sets
+//! `SO_REUSEADDR`, which on macOS lets a wildcard bind coexist with a
+//! loopback listener, so TCP also tries to connect), and the runtime has the
+//! final say. The service's alias is its name; runtimes without aliases wire
+//! it into the sandbox's `/etc/hosts` instead. `build_args` is shared with
+//! sandbox image builds and drops `--cache-from`, with a warning, on runtimes
+//! without it.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -10,10 +35,6 @@ use crate::render::{bold_cyan, dim, green, magenta, yellow};
 use crate::runtime::{backend, Backend, ServiceEndpoint, NAME_PREFIX};
 use crate::state::{PhaseView, State};
 
-/// Short, stable id for a config root, scoping its networks, services and
-/// image tags so two projects never collide: 8 hex chars (32 bits) of the
-/// canonical path's hash. A collision needs two roots on one runtime landing
-/// on the same 32-bit value (about 1 in 4 billion per pair), accepted.
 pub fn project_id(dir: &Path) -> Result<String> {
     let canonical = dir
         .canonicalize()
@@ -21,37 +42,28 @@ pub fn project_id(dir: &Path) -> Result<String> {
     Ok(short_hash(&canonical.to_string_lossy())[..8].to_string())
 }
 
-/// Shared network for a config root's `global` services.
 pub fn network_name(project: &str) -> String {
     format!("{NAME_PREFIX}net-{project}")
 }
 
-/// Per-instance network for a config root's `isolated` services.
 pub fn instance_network(project: &str, instance: &str) -> String {
     format!("{NAME_PREFIX}net-{project}-{instance}")
 }
 
-/// Container name for a `global` service (one per config root).
 pub fn service_container(project: &str, name: &str) -> String {
     format!("{NAME_PREFIX}svc-{project}-{name}")
 }
 
-/// Container name for an `isolated` service (one per sandbox instance).
 pub fn isolated_service_container(project: &str, instance: &str, name: &str) -> String {
     format!("{NAME_PREFIX}svc-{project}-{instance}-{name}")
 }
 
-/// Image tag of a service's local `build` (shared by its global or isolated
-/// containers within one config root).
 pub fn service_image_tag(project: &str, name: &str) -> String {
     format!("{NAME_PREFIX}img-svc-{project}-{name}")
 }
 
-/// Create the given network if it does not already exist. A new network
-/// whose subnet covers something the host reaches (a route, its gateway, a
-/// nameserver) is recreated on a free /24 of [`subnet::FALLBACK`]: its
-/// bridge route would otherwise take that traffic from every container
-/// (rootless runtimes can't see the host's routes when they pick).
+const SUBNET_CANDIDATES_TRIED: usize = 3;
+
 pub fn ensure_network(network: &str) -> Result<()> {
     if backend().network_exists(network)? {
         return Ok(());
@@ -60,7 +72,6 @@ pub fn ensure_network(network: &str) -> Result<()> {
         .run_checked(&["network", "create", network])
         .with_context(|| format!("cannot create network `{network}` (services need runtime network support)"))?;
     let host = subnet::host_nets();
-    // Best-effort: a network whose subnets can't be read is kept as is.
     let subnets = backend().network_subnets(&[network]).unwrap_or_default();
     let Some((got, hit)) = subnets
         .iter()
@@ -77,9 +88,8 @@ pub fn ensure_network(network: &str) -> Result<()> {
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let taken: Vec<subnet::Net> =
         backend().network_subnets(&names)?.iter().filter_map(|s| subnet::Net::parse(s)).collect();
-    // A few tries: a concurrent create may take a candidate first.
     let mut last = None;
-    for candidate in subnet::free_subnets(&taken, &host).take(3) {
+    for candidate in subnet::free_subnets(&taken, &host).take(SUBNET_CANDIDATES_TRIED) {
         let cidr = candidate.to_string();
         match backend().output_quiet(&["network", "create", "--subnet", &cidr, network]) {
             Ok(_) => {
@@ -97,12 +107,6 @@ pub fn ensure_network(network: &str) -> Result<()> {
     )
 }
 
-/// Ensure the networks exist and every service the sandbox declares is up:
-/// `global` services on the shared network, `isolated` ones on a per-instance
-/// network. `instance_id` (the persistent id, not the display name) names and
-/// labels the isolated containers/network so they survive renames. Returns the
-/// networks the instance container must join and the endpoints it must be able
-/// to resolve by service name.
 pub fn ensure_services(
     config: &Config,
     dir: &Path,
@@ -173,8 +177,6 @@ pub fn ensure_services(
     Ok((networks, endpoints))
 }
 
-/// Idempotently bring a service container up: create it if absent, start it if
-/// stopped, warn on config drift, and no-op if already running.
 fn ensure_service(
     dir: &Path,
     project: &str,
@@ -183,8 +185,6 @@ fn ensure_service(
     service: &ResolvedService,
     labels: &[String],
 ) -> Result<()> {
-    // Every service container is created (or started) here: the worker
-    // policy's scope check, then its argv checks below.
     let policy = crate::worker_policy::Policy::for_dir(dir)?;
     if let Some(policy) = &policy {
         policy.check_service(service)?;
@@ -204,7 +204,6 @@ fn ensure_service(
             }
         }
         None => {
-            // Before the image is built or pulled, so a required GPU fails fast.
             let (gpu_args, warnings) = super::run::gpu_decision(
                 service.spec.host_requirements.as_ref().and_then(|h| h.gpu_need()),
                 || backend().gpu_support(),
@@ -214,8 +213,6 @@ fn ensure_service(
             for warning in warnings {
                 eprintln!("warning: {warning}");
             }
-            // Under the policy, `ports` without a host address publish on
-            // loopback only (`worker_policy::loopback_publish`).
             let ports: Vec<String> = match &policy {
                 Some(_) => service.spec.ports.iter().map(|p| crate::worker_policy::loopback_publish(p)).collect(),
                 None => service.spec.ports.clone(),
@@ -235,8 +232,6 @@ fn ensure_service(
     Ok(())
 }
 
-/// Resolve a service to a runnable image: its `image` as-is, or a local build
-/// of its `build.dockerfile` (tagged [`service_image_tag`]).
 fn service_image(dir: &Path, project: &str, service: &ResolvedService) -> Result<String> {
     if let Some(image) = &service.spec.image {
         return Ok(image.clone());
@@ -260,10 +255,6 @@ fn service_image(dir: &Path, project: &str, service: &ResolvedService) -> Result
     Ok(tag)
 }
 
-/// `build` argv for a `build` block: `-t tag -f dockerfile [--build-arg …]
-/// [--target …] [--cache-from …] [options…] context`. `--cache-from` is dropped
-/// with a warning on runtimes without it (`what` names the owner in the
-/// message). Shared with sandbox image builds.
 pub fn build_args(
     rt: &dyn Backend,
     dir: &Path,
@@ -308,10 +299,7 @@ pub fn build_args(
     args
 }
 
-/// Build the `run` argv for a service container. Pure apart from the
-/// backend's alias flag, so it can be tested without a runtime.
-/// `gpu_args` are `run::gpu_decision`'s flags.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one service container's `run` argv from the runtime, names, ports, labels and GPU flags")]
 pub fn service_run_args(
     rt: &dyn Backend,
     container: &str,
@@ -329,8 +317,6 @@ pub fn service_run_args(
     }
     args.push("--network".into());
     args.push(network.to_string());
-    // Alias = service name, so sandboxes reach it as `<name>:<port>`. Runtimes
-    // without aliases wire it into the sandbox's /etc/hosts instead.
     args.extend(rt.service_alias_args(&service.name));
     for (key, value) in &service.spec.env {
         args.push("-e".into());
@@ -350,15 +336,11 @@ pub fn service_run_args(
     args
 }
 
-/// Host port of a `-p` spec (`8080:80`, `127.0.0.1:8080:80`), or None when the
-/// host port is left to docker (`80`).
 fn host_port(spec: &str) -> Option<&str> {
     let parts: Vec<&str> = spec.split(':').collect();
     (parts.len() >= 2).then(|| parts[parts.len() - 2])
 }
 
-/// A `-p` spec that leaves the host port to the runtime: `5432`, `5432/udp`,
-/// `127.0.0.1::5432`. Ranges and other shapes aren't bare.
 #[derive(Debug, PartialEq)]
 struct BarePort<'a> {
     ip: Option<&'a str>,
@@ -389,7 +371,6 @@ impl BarePort<'_> {
         self.proto == Some("udp")
     }
 
-    /// The spec with the host port pinned to the container port.
     fn pinned(&self) -> String {
         let ip = self.ip.map(|ip| format!("{ip}:")).unwrap_or_default();
         let proto = self.proto.map(|p| format!("/{p}")).unwrap_or_default();
@@ -397,10 +378,6 @@ impl BarePort<'_> {
     }
 }
 
-/// Rewrite bare `-p` specs so the host port matches the container port when
-/// it's free (not published by another container, not bound on the host);
-/// otherwise leave the spec bare and let the runtime pick one. Nobody wants
-/// `5432` to land on a random host port when `5432` was available.
 fn prefer_same_host_ports(container: &str, ports: &[String]) -> Result<Vec<String>> {
     if !ports.iter().any(|p| BarePort::parse(p).is_some()) {
         return Ok(ports.to_vec());
@@ -422,11 +399,6 @@ fn prefer_same_host_ports(container: &str, ports: &[String]) -> Result<Vec<Strin
         .collect())
 }
 
-/// Best-effort probe that nothing on the host holds `bare`'s port. std's
-/// `TcpListener` sets `SO_REUSEADDR`, which on macOS lets a wildcard bind
-/// coexist with a loopback-only listener, so TCP also tries to connect. Any
-/// error (in use, privileged port) counts as taken; the runtime has the final
-/// say either way.
 fn host_port_free(bare: &BarePort) -> bool {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
     let ip: IpAddr = match bare.ip {
@@ -447,9 +419,6 @@ fn host_port_free(bare: &BarePort) -> bool {
     TcpStream::connect_timeout(&SocketAddr::new(target, bare.port), std::time::Duration::from_millis(200)).is_err()
 }
 
-/// Fail before creating a service if another running container already
-/// publishes one of its host ports (best-effort; the runtime is the final
-/// arbiter).
 fn check_port_conflicts(container: &str, ports: &[String]) -> Result<()> {
     let wanted: Vec<&str> = ports.iter().filter_map(|p| host_port(p)).collect();
     if wanted.is_empty() {
@@ -470,25 +439,12 @@ fn check_port_conflicts(container: &str, ports: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Which services of this config root the given running instances reference,
-/// split by scope. Pure over `(config, state, running)` — the impure
-/// `container_running` liveness check lives at the call sites — so `gc` and
-/// `rebuild` derive references the same way and it stays unit-testable without a
-/// runtime. `running` is the set of instance keys whose container is up.
-///
-/// Isolated refs and live instances are keyed by the *persistent id*, not the
-/// state key: service containers, labels, and networks all carry the id, so a
-/// renamed instance still owns its services.
-///
-/// - `global_refs`: global service names any running instance references (one
-///   shared container regardless of how many reference it).
-/// - `isolated_refs`: isolated service names per running instance id.
-/// - `live_instances`: ids of running instances belonging to this config root.
 fn service_refs(config: &Config, state: &State, running: &BTreeSet<String>) -> ServiceRefs {
     let mut refs = ServiceRefs::default();
     for (name, instance) in &state.instances {
-        if !config.sandboxes.contains_key(&instance.sandbox) {
-            continue; // belongs to a different config root
+        let foreign_config_root = !config.sandboxes.contains_key(&instance.sandbox);
+        if foreign_config_root {
+            continue;
         }
         if !running.contains(name) {
             continue;
@@ -518,29 +474,18 @@ fn service_refs(config: &Config, state: &State, running: &BTreeSet<String>) -> S
     refs
 }
 
-/// The service references a set of running instances hold, keyed by scope.
 #[derive(Default)]
 struct ServiceRefs {
-    /// Global service names referenced by any running instance.
     global: BTreeSet<String>,
-    /// Isolated service names per running instance id.
     isolated: BTreeMap<String, BTreeSet<String>>,
-    /// Persistent ids of running instances belonging to this config root.
     live_instances: BTreeSet<String>,
 }
 
-/// Stop and remove service containers of this project that no live sandbox
-/// instance references, and networks nothing needs. Refcounting is derived from
-/// state + the runtime, never stored. Also reaps orphaned managed shell-history
-/// files (confirmed per file unless `force`).
 pub fn gc(dir: &Path, force: bool) -> Result<()> {
     let project = project_id(dir)?;
     let config = Config::load(dir).unwrap_or_default();
     let state = State::load()?;
 
-    // What live instances of this config root still reference, split by scope.
-    // One a live `run` is materializing counts as live: its services come up
-    // before its container does (docs/architecture/instances/lifecycle.md).
     let running: BTreeSet<String> = state
         .instances
         .iter()
@@ -577,9 +522,6 @@ pub fn gc(dir: &Path, force: bool) -> Result<()> {
         removed += 1;
     }
 
-    // Drop networks nothing needs: the shared net once no live instance uses a
-    // global service, and each instance net whose instance isn't live; either
-    // only once no container, stopped ones included, is still attached.
     let global_net = network_name(&project);
     for net in backend().network_names()? {
         let drop = if net == global_net {
@@ -589,8 +531,7 @@ pub fn gc(dir: &Path, force: bool) -> Result<()> {
         } else {
             false
         };
-        // A failed check keeps the network.
-        if drop && !backend().network_in_use(&net).unwrap_or(true) {
+        if drop && !network_in_use_or_unknown(&net) {
             match backend().output_quiet(&["network", "rm", &net]) {
                 Ok(_) => println!("removed network {net}"),
                 Err(e) => eprintln!("warning: cannot remove network `{net}`: {e:#}"),
@@ -608,29 +549,14 @@ pub fn gc(dir: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Recreate a service's container(s) from the current config and rewire every
-/// running sandbox that references it — no sandbox restart on any runtime.
-///
-/// Recreating (rather than restarting) is what applies dockerfile edits: the
-/// create path in `ensure_services` re-runs `docker build`, whose cache picks up
-/// the changed dockerfile, and stamps fresh labels. A recreated container gets a
-/// new address, so referencing sandboxes must be re-pointed at it. On
-/// docker/podman that is free — the service keeps its network alias, so DNS
-/// resolves the new container with no action (`wire_service_dns` is a no-op
-/// there). On Apple, aliases don't exist and the sandbox's `/etc/hosts` holds a
-/// baked address, so `wire_service_dns` rewrites that file in place on the live
-/// container. Either way the sandbox never restarts. Stopped sandboxes are
-/// rewired by their next `start`.
 pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
-    // A signed config's copy only at its signed head (as `run`).
     #[cfg(unix)]
     crate::serve::fleet::mesh::check_root(dir)?;
     let project = project_id(dir)?;
     let config = Config::load(dir)?;
-    let service = config.resolve_service(name)?; // unknown service bails here
+    let service = config.resolve_service(name)?;
     let state = State::load()?;
 
-    // The referencing instances (or the global arm below) recreate them fresh.
     let mut removed = 0;
     for row in backend().list(true, NAME_PREFIX)? {
         if row.label("devsandbox.project") != Some(project.as_str())
@@ -646,8 +572,6 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
         removed += 1;
     }
 
-    // Recreate on each running instance that references the service, then rewire
-    // that live container to the new backing container.
     let running: BTreeSet<String> = state
         .instances
         .iter()
@@ -658,8 +582,6 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
     let names = [name.to_string()];
     let mut recreated = 0;
 
-    // Iterate state (not `live_instances`) so both the display key (messages)
-    // and the persistent id (service names/labels) are at hand.
     for (key, inst) in &state.instances {
         if !refs.live_instances.contains(&inst.instance_id) {
             continue;
@@ -682,9 +604,6 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
         recreated += 1;
     }
 
-    // A global service with no running referencer still has one shared container;
-    // recreate it once on the global network (mirrors the `Global` arm of
-    // `ensure_services`) so `rebuild` applies drift even with nothing to wire.
     if service.spec.scope == ServiceScope::Global && !refs.global.contains(name) {
         let global_net = network_name(&project);
         ensure_network(&global_net)?;
@@ -702,8 +621,6 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
     }
 
     if removed == 0 && recreated == 0 {
-        // Isolated service with no running instances: containers exist only
-        // per instance, so there was nothing to remove or recreate.
         println!("no containers for service `{name}`");
     }
     Ok(())
@@ -711,16 +628,10 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
 
 const LS_HEADERS: [&str; 6] = ["NAME", "SCOPE", "SOURCE", "PORTS", "USED BY", "STATUS"];
 
-/// List the services defined in this config root, mirroring `commands::ls` for
-/// sandboxes. Shares `snapshot::service_rows` with the TUI so the two views
-/// cannot drift. Docker being down is data, not failure: the runtime error goes
-/// to stderr and rows still render (statuses `missing`), matching the snapshot.
 pub fn ls(dir: &Path, json: bool) -> Result<()> {
     let config = Config::load(dir)?;
     let project = project_id(dir)?;
 
-    // Container statuses come from one listing; a runtime that is down leaves an
-    // empty ps so every status renders `missing` rather than aborting the command.
     let ps = match backend().list(true, NAME_PREFIX) {
         Ok(rows) => rows,
         Err(e) => {
@@ -729,10 +640,6 @@ pub fn ls(dir: &Path, json: bool) -> Result<()> {
         }
     };
 
-    // Which services each instance of this config root references, derived from
-    // state+config directly (no full snapshot): every state instance whose
-    // sandbox resolves in this config, paired with that sandbox's service list.
-    // Same config-root filter as `service_refs`.
     let state = State::load()?;
     let instance_services: Vec<(String, String, Vec<String>)> = state
         .instances
@@ -751,9 +658,6 @@ pub fn ls(dir: &Path, json: bool) -> Result<()> {
     let (rows, errors) =
         crate::snapshot::service_rows(dir, &project, &config, &instance_services, &ps);
 
-    // Table path surfaces resolve failures on stderr (like the snapshot folds
-    // them into `error`), but still prints the rows. The JSON path ignores
-    // them: the `?` source row is the signal.
     if !json {
         for err in &errors {
             eprintln!("{err}");
@@ -763,10 +667,6 @@ pub fn ls(dir: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// What `service ls` prints of `rows` (one `print!`), shared with the re-run
-/// on a machine (`machines::cli::calls`): `--json` mirrors `ls
-/// --json` (the `ServiceRow`s the TUI has, `data: []` when none), else the
-/// table, or a line naming `config_file` when there are no services.
 pub(crate) fn ls_render(rows: &[crate::snapshot::ServiceRow], json: bool, config_file: &Path) -> Result<String> {
     if json {
         let out = serde_json::to_string_pretty(&Envelope::new(rows)).context("serialize services")?;
@@ -776,8 +676,6 @@ pub(crate) fn ls_render(rows: &[crate::snapshot::ServiceRow], json: bool, config
         return Ok(format!("no services defined in {}\n", config_file.display()));
     }
 
-    // Plain cells (width math) and colored cells (display) kept in lockstep so
-    // widths derive from visible text, not escapes — same shape as `commands::ls`.
     let mut plain: Vec<[String; 6]> = Vec::with_capacity(rows.len());
     let mut colored: Vec<[String; 6]> = Vec::with_capacity(rows.len());
 
@@ -818,10 +716,6 @@ pub(crate) fn ls_render(rows: &[crate::snapshot::ServiceRow], json: bool, config
     Ok(out)
 }
 
-/// STATUS cell from a service's backing containers: `-` when it has none,
-/// `missing` when none of them exist (never created, removed, or the runtime
-/// is down — calling that `stopped` would overstate), `running`/`stopped` when
-/// all existing ones share one state, else `<up>/<total> running`.
 fn ls_status_cell(containers: &[(String, crate::snapshot::ContainerStatus)]) -> String {
     use crate::snapshot::ContainerStatus;
     if containers.is_empty() {
@@ -844,7 +738,6 @@ fn ls_status_cell(containers: &[(String, crate::snapshot::ContainerStatus)]) -> 
     }
 }
 
-/// Color the SOURCE cell like `commands::ls::color_source`.
 fn ls_color_source(source: &str) -> String {
     if source.starts_with("image ") {
         green(source)
@@ -855,8 +748,6 @@ fn ls_color_source(source: &str) -> String {
     }
 }
 
-/// Color the STATUS cell: green when fully running, dim when absent or never
-/// created, else yellow.
 fn ls_color_status(status: &str) -> String {
     match status {
         "running" => green(status),
@@ -865,7 +756,6 @@ fn ls_color_status(status: &str) -> String {
     }
 }
 
-/// Widest plain cell per column, header included (mirrors `commands::ls`).
 fn ls_column_widths(headers: &[&str; 6], rows: &[[String; 6]]) -> [usize; 6] {
     let mut widths = headers.map(str::len);
     for row in rows {
@@ -876,8 +766,6 @@ fn ls_column_widths(headers: &[&str; 6], rows: &[[String; 6]]) -> [usize; 6] {
     widths
 }
 
-/// Render one row with a two-space gutter, padding colored cells to plain widths,
-/// no trailing pad on the last column (mirrors `commands::ls`).
 fn ls_format_row(colored: &[String; 6], plain: &[String; 6], widths: &[usize; 6]) -> String {
     let mut out = String::new();
     for i in 0..6 {
@@ -894,17 +782,6 @@ fn ls_format_row(colored: &[String; 6], plain: &[String; 6], widths: &[usize; 6]
     out
 }
 
-/// Delete `shared-volumes/history/<instance_id>/` dirs (and legacy flat
-/// `<instance_id>.zsh_history` files from the pre-directory layout) whose id no
-/// instance in state holds (any config root: ids are global, so a match
-/// anywhere means the entry is still owned). Matched on the persistent id, not
-/// the key, so a renamed instance keeps its history. Kept on `rm` so history
-/// survives rebuilds; this is the explicit reaping path. Confirmed per entry
-/// unless `force`.
-///
-/// Symlinks are never followed (`shared-volumes/`, `history/` or an entry):
-/// a container that can write `shared-volumes/` could otherwise point them at
-/// any host dir and have its contents deleted. A symlinked entry is skipped.
 fn gc_shell_history(dir: &Path, state: &State, force: bool) -> Result<()> {
     let volumes = dir.join("shared-volumes");
     let history_dir = volumes.join("history");
@@ -915,7 +792,7 @@ fn gc_shell_history(dir: &Path, state: &State, force: bool) -> Result<()> {
                 eprintln!("warning: not reaping shell history: `{}` is a symlink", d.display());
                 return Ok(());
             }
-            _ => return Ok(()), // never provisioned
+            _ => return Ok(()),
         }
     }
     let Ok(entries) = std::fs::read_dir(&history_dir) else {
@@ -957,10 +834,6 @@ fn gc_shell_history(dir: &Path, state: &State, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Delete `shared-volumes/caches/<instance_id>/` dirs whose id no instance in
-/// state holds: `rm` deletes an instance's caches (`bind_dirs`), this reaps
-/// what a crashed one left. Confirmed per entry unless `force`; symlinks are
-/// never followed, as in [`gc_shell_history`].
 fn gc_caches(dir: &Path, state: &State, force: bool) -> Result<()> {
     let volumes = dir.join("shared-volumes");
     let caches_dir = volumes.join("caches");
@@ -971,7 +844,7 @@ fn gc_caches(dir: &Path, state: &State, force: bool) -> Result<()> {
                 eprintln!("warning: not reaping caches: `{}` is a symlink", d.display());
                 return Ok(());
             }
-            _ => return Ok(()), // never provisioned
+            _ => return Ok(()),
         }
     }
     let Ok(entries) = std::fs::read_dir(&caches_dir) else {
@@ -999,21 +872,16 @@ fn gc_caches(dir: &Path, state: &State, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Delete `<data-dir>/agent/<instance_id>.sock` symlinks whose id no instance in
-/// state holds. Links leak when an `rm` crashed mid-way or predate this feature;
-/// matched on the persistent id (like `gc_shell_history`, since ids are global
-/// across config roots). No confirm prompt: unlike history, a dangling symlink
-/// carries no data (docs/architecture/helper/ssh-agent.md).
 fn gc_agent_links(state: &State) -> Result<()> {
     let Some(agent_dir) = crate::commands::run::ssh_agent_dir() else {
-        return Ok(()); // no data dir → nothing to sweep
+        return Ok(());
     };
     gc_agent_links_in(&agent_dir, state)
 }
 
 fn gc_agent_links_in(agent_dir: &Path, state: &State) -> Result<()> {
     let Ok(entries) = std::fs::read_dir(agent_dir) else {
-        return Ok(()); // never provisioned
+        return Ok(());
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -1028,6 +896,10 @@ fn gc_agent_links_in(agent_dir: &Path, state: &State) -> Result<()> {
         println!("removed agent link {}", path.display());
     }
     Ok(())
+}
+
+fn network_in_use_or_unknown(net: &str) -> bool {
+    backend().network_in_use(net).unwrap_or(true)
 }
 
 pub(crate) fn container_running(container: &str) -> bool {
@@ -1052,7 +924,6 @@ mod tests {
         let id = project_id(&a).unwrap();
         assert_eq!(id.len(), 8);
         assert!(id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{id}");
-        // The same root through a non-canonical path gives the same key.
         assert_eq!(project_id(&base.join("b/../a")).unwrap(), id);
         assert_ne!(project_id(&b).unwrap(), id);
         let _ = std::fs::remove_dir_all(&base);
@@ -1065,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn ls_status_cell_summarizes_containers() {
+    fn ls_status_cell_summarizes_containers_and_says_missing_not_stopped_when_none_exist() {
         use crate::snapshot::ContainerStatus::{Exited, Missing, Running};
         let up = |n: &str| (n.to_string(), Running("Up".into()));
         let down = |n: &str| (n.to_string(), Exited("Exited".into()));
@@ -1124,9 +995,6 @@ ports = ["5432:5432"]
         assert_eq!(args.last().unwrap(), "postgres:16");
     }
 
-    /// Services get no identity treatment (docs/architecture/instances/identity.md,
-    /// *Services*): no user, user namespace or mount may leak in through a
-    /// shared args builder.
     #[test]
     fn service_run_args_have_no_identity_flags() {
         let svc = service("[services.db]\nimage = \"postgres:16\"\nenv = { A = \"1\" }\nports = [\"5432:5432\"]");
@@ -1165,8 +1033,6 @@ ports = ["5432:5432"]
         assert!(!joined.contains("--network-alias"));
     }
 
-    /// The GPU flags go before the image, so the runtime reads them as its
-    /// own and the service's `command` stays last.
     #[test]
     fn service_run_args_put_gpu_flags_before_the_image() {
         let svc = service("[services.db]\nimage = \"ollama\"\ncommand = [\"serve\"]\nhostRequirements.gpu = true");
@@ -1216,7 +1082,6 @@ ports = ["5432:5432"]
         assert_eq!(pin("53/udp").as_deref(), Some("53:53/udp"));
         assert_eq!(pin("80/tcp").as_deref(), Some("80:80/tcp"));
         assert_eq!(pin("127.0.0.1::5432").as_deref(), Some("127.0.0.1:5432:5432"));
-        // Already has a host port, or a shape we don't touch.
         for spec in ["8080:80", "127.0.0.1:8080:80", "8000-8010", "0", "80/sctp", "::80", "x"] {
             assert_eq!(BarePort::parse(spec), None, "{spec}");
         }
@@ -1239,7 +1104,6 @@ ports = ["5432:5432"]
         std::fs::create_dir_all(&agent_dir).unwrap();
         let owned = agent_dir.join("owned-1.sock");
         let orphan = agent_dir.join("orphan-1.sock");
-        // Targets need not exist — a dangling symlink is enough for the sweep.
         std::os::unix::fs::symlink("/nonexistent/agent-a.sock", &owned).unwrap();
         std::os::unix::fs::symlink("/nonexistent/agent-b.sock", &orphan).unwrap();
 
@@ -1248,8 +1112,6 @@ ports = ["5432:5432"]
 
         gc_agent_links_in(&agent_dir, &state).unwrap();
 
-        // `exists()` follows the (dangling) link and reports false; probe the
-        // link itself with `symlink_metadata`.
         assert!(std::fs::symlink_metadata(&owned).is_ok(), "owned link removed");
         assert!(std::fs::symlink_metadata(&orphan).is_err(), "orphan link kept");
 
@@ -1335,9 +1197,7 @@ image = "node"
 
         let refs = service_refs(&config, &state, &running);
 
-        // Global service: one entry regardless of how many instances reference it.
         assert_eq!(refs.global, BTreeSet::from(["cache".to_string()]));
-        // Isolated service: recorded per running instance.
         assert_eq!(refs.isolated["app-1"], BTreeSet::from(["db".to_string()]));
         assert_eq!(refs.isolated["app-2"], BTreeSet::from(["db".to_string()]));
         assert_eq!(refs.live_instances, BTreeSet::from(["app-1".to_string(), "app-2".to_string()]));
@@ -1347,7 +1207,6 @@ image = "node"
     fn service_refs_skips_non_running_instances() {
         let config = Config::parse(REFS_CONFIG).unwrap();
         let state = refs_state();
-        // Only app-1 is running; app-2 is stopped, so its isolated ref is absent.
         let running: BTreeSet<String> = ["app-1"].iter().map(|s| s.to_string()).collect();
 
         let refs = service_refs(&config, &state, &running);
@@ -1361,7 +1220,6 @@ image = "node"
     fn service_refs_skips_non_referencing_and_foreign_instances() {
         let config = Config::parse(REFS_CONFIG).unwrap();
         let state = refs_state();
-        // plain-1 references no service; foreign belongs to another config root.
         let running: BTreeSet<String> =
             ["plain-1", "foreign"].iter().map(|s| s.to_string()).collect();
 
@@ -1369,15 +1227,11 @@ image = "node"
 
         assert!(refs.global.is_empty());
         assert!(refs.isolated.is_empty());
-        // plain-1 is live (this config root); foreign is not counted at all.
         assert_eq!(refs.live_instances, BTreeSet::from(["plain-1".to_string()]));
     }
 
     #[test]
     fn service_refs_key_by_persistent_id_not_state_key() {
-        // A renamed instance: state key `app-renamed`, id still `app-1`. Refs
-        // must carry the id — service containers/labels/networks are named by
-        // it — so gc keeps the right containers and reaps the right network.
         let config = Config::parse(REFS_CONFIG).unwrap();
         let mut state = State::default();
         state.instances.insert("app-renamed".into(), instance("app", "app-1"));
@@ -1398,12 +1252,9 @@ image = "node"
         let (cfg, outside) = (base.join("cfg"), base.join("outside"));
         std::fs::create_dir_all(outside.join("victim")).unwrap();
         std::fs::create_dir_all(cfg.join("shared-volumes")).unwrap();
-        // `history` itself a symlink out: nothing behind it is touched.
         symlink(&outside, cfg.join("shared-volumes/history")).unwrap();
         gc_shell_history(&cfg, &State::default(), true).unwrap();
         assert!(outside.join("victim").is_dir());
-        // A real `history` with a symlinked entry: the entry (and its target)
-        // stay, an orphaned real one goes.
         std::fs::remove_file(cfg.join("shared-volumes/history")).unwrap();
         std::fs::create_dir_all(cfg.join("shared-volumes/history/orphan")).unwrap();
         symlink(outside.join("victim"), cfg.join("shared-volumes/history/linked")).unwrap();
@@ -1411,7 +1262,6 @@ image = "node"
         assert!(!cfg.join("shared-volumes/history/orphan").exists());
         assert!(cfg.join("shared-volumes/history/linked").symlink_metadata().is_ok());
         assert!(outside.join("victim").is_dir());
-        // `shared-volumes` a symlink: `history` under it isn't reaped either.
         std::fs::remove_dir_all(cfg.join("shared-volumes")).unwrap();
         std::fs::create_dir_all(outside.join("history/other")).unwrap();
         symlink(&outside, cfg.join("shared-volumes")).unwrap();

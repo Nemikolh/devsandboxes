@@ -5,8 +5,6 @@ import Architecture from '../../layouts/Architecture.astro';
 
 const pages = (await getCollection('architecture')).sort((a, b) => a.data.order - b.data.order);
 
-// Every long-lived process, where it runs and what owns it: the map the
-// subpages zoom into.
 const processes = [
   { name: 'devsandbox <cmd>', where: 'host', lives: 'one command', code: 'src/commands/' },
   { name: 'devsandbox (dashboard)', where: 'host', lives: 'while open', code: 'src/tui/' },

@@ -49,8 +49,6 @@ struct Server {
 }
 
 impl Server {
-    /// Answers one connection with `handle`, then closes it with a
-    /// `close_notify`.
     fn start(handle: impl FnOnce(&mut Conn) + Send + 'static) -> Server {
         let chain = CertificateDer::pem_file_iter(fixture("localhost.pem"))
             .unwrap()
@@ -84,7 +82,6 @@ impl Server {
         format!("https://{host}:{}{path}", self.port)
     }
 
-    /// Joins the handler, then checks nothing else connected.
     fn finish(self) {
         self.thread.join().unwrap();
         assert_no_connection(&self.listener);
@@ -141,6 +138,11 @@ fn expect_err(r: io::Result<Response>) -> io::Error {
 }
 
 #[test]
+fn the_default_idle_timeout_outlasts_a_model_thinking_before_its_first_byte() {
+    assert!(Timeouts::default().idle >= Duration::from_secs(300));
+}
+
+#[test]
 fn exact_head_on_the_wire_and_raw_headers_back() {
     let (tx, rx) = mpsc::channel();
     let server = Server::start(move |conn| {
@@ -179,8 +181,6 @@ fn redirect_passed_back_not_followed() {
     server.finish();
 }
 
-/// Yields its parts in order, waiting on `gate` before each part after the
-/// first.
 struct Gated {
     parts: VecDeque<&'static [u8]>,
     gate: Receiver<()>,
@@ -400,8 +400,6 @@ fn invalid_requests_refused_before_dialing() {
     assert_no_connection(&listener);
 }
 
-/// An HTTP proxy that records each `CONNECT` head, dials its target and
-/// splices; a target it can't dial gets a 502.
 fn start_proxy() -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -454,7 +452,6 @@ fn proxy_tunnels_to_the_checked_address_with_sni_by_name() {
     server.finish();
 
     let seen = seen.lock().unwrap();
-    // `localhost` may resolve to ::1 first, which the server doesn't listen on.
     let last = seen.last().unwrap();
     let want = format!("CONNECT 127.0.0.1:{0} HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nProxy-Authorization: Basic ", port);
     assert!(last.starts_with(&want), "{last:?}");

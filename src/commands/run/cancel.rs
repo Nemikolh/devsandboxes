@@ -5,22 +5,24 @@
 //! children in the foreground process group, which die, so the step in
 //! progress errors out; a SIGTERM to us alone leaves them running, which is
 //! why [`check`] runs at every phase boundary too. The first signal restores
-//! the default disposition, so a second one kills as before (a rollback that
-//! hangs can still be escaped). A SIGTERM still ends the process once the
-//! cleanup is done.
+//! the default disposition of both, so a second one kills as before (a
+//! rollback that hangs can still be escaped); `SA_RESTART` keeps the
+//! dashboard's other threads' syscalls from failing with EINTR.
+//!
+//! A SIGTERM still ends the process once the cleanup is done (`serve`
+//! running autostart's `run` must stop on `systemctl stop`); SIGINT cancels
+//! the command only, so the dashboard running a verb in-process survives it.
+//! Guards may overlap (concurrent `run`s in one process): the first installs,
+//! the last restores. [`interrupt`] signals a pid's process group (a
+//! detached or daemon-run verb leads its own, so docker and git under it get
+//! it too), else the pid alone.
 
 use anyhow::{bail, Result};
 
-/// What a cancelled command's error and `failed` record say.
 pub(crate) const CANCELLED: &str = "cancelled";
 
-/// Catches SIGINT/SIGTERM while alive and puts back what was there before
-/// (the default for the CLI, whatever the dashboard set when it runs a verb
-/// in-process) when dropped. Guards may overlap (concurrent `run`s in one
-/// process, e.g. tests): the first installs, the last restores.
 pub(crate) struct Guard(());
 
-/// Start catching SIGINT/SIGTERM, with a clear cancel flag. No-op off unix.
 pub(crate) fn catch() -> Guard {
     #[cfg(unix)]
     imp::acquire();
@@ -34,7 +36,6 @@ impl Drop for Guard {
     }
 }
 
-/// Whether a cancel signal arrived since the outermost live [`Guard`] was made.
 pub(crate) fn requested() -> bool {
     #[cfg(unix)]
     {
@@ -46,8 +47,6 @@ pub(crate) fn requested() -> bool {
     }
 }
 
-/// The phase-boundary checkpoint: a cancel that arrived while the last step
-/// still completed stops the command here.
 pub(crate) fn check() -> Result<()> {
     if requested() {
         bail!(CANCELLED);
@@ -55,21 +54,13 @@ pub(crate) fn check() -> Result<()> {
     Ok(())
 }
 
-/// Why [`cancel_instance`] signalled nothing.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NotCancelled {
     Unknown,
-    /// Not in flight (ready, failed, or its pid is gone): nothing to cancel.
     Done,
     Signal(String),
 }
 
-/// Cancel `instance`'s in-flight `run`/`rebuild` from outside it: `signal`
-/// (production: [`interrupt`]) its recorded pid, returned. Only while
-/// `state` (read fresh by the caller) says it's in flight, so a pid recycled
-/// since the build ended isn't signalled. The command then rolls back
-/// (`run`) or records failed. Shared by the dashboard's `d` and the daemon's
-/// `instances.cancel`; `signal` is injected so tests signal nothing real.
 pub(crate) fn cancel_instance(
     state: &crate::state::State,
     instance: &str,
@@ -84,14 +75,9 @@ pub(crate) fn cancel_instance(
     }
 }
 
-/// SIGINT `pid`'s process group (a detached or daemon-run verb leads its
-/// own, so docker and git under it get it too), else `pid` alone (a CLI run
-/// started from a shell pipeline isn't a group leader).
 #[cfg(unix)]
 pub(crate) fn interrupt(pid: u32) -> std::result::Result<(), String> {
-    // 0 and 1 would be our own group and init.
     let pid = libc::pid_t::try_from(pid).ok().filter(|&p| p > 1).ok_or(format!("bad pid {pid}"))?;
-    // SAFETY: plain syscalls on integers.
     if unsafe { libc::kill(-pid, libc::SIGINT) } == 0 || unsafe { libc::kill(pid, libc::SIGINT) } == 0 {
         return Ok(());
     }
@@ -112,11 +98,8 @@ mod imp {
 
     const CANCEL: [c_int; 2] = [libc::SIGINT, libc::SIGTERM];
 
-    /// One flag per signal number, so the handler can be exercised on a
-    /// signal nothing else uses (the tests) without cancelling a real run.
     static RAISED: [AtomicBool; 65] = [const { AtomicBool::new(false) }; 65];
 
-    /// Live guards, and the dispositions the first one replaced.
     static INSTALLED: Mutex<(usize, Vec<(c_int, libc::sigaction)>)> = Mutex::new((0, Vec::new()));
 
     pub(super) fn requested() -> bool {
@@ -147,11 +130,6 @@ mod imp {
         installed.0 += 1;
     }
 
-    /// A SIGTERM that found the default disposition is re-raised once it's
-    /// back: SIGTERM asks the process to end, and the cleanup was only what
-    /// it waited for (`serve` running autostart's `run` must still stop on
-    /// `systemctl stop`). SIGINT cancels the command only, so the dashboard
-    /// running a verb in-process survives a Ctrl-C.
     pub(super) fn release() {
         let mut installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
         installed.0 = installed.0.saturating_sub(1);
@@ -166,33 +144,22 @@ mod imp {
         }
         drop(installed);
         if terminate {
-            // SAFETY: the default disposition is back: this ends the process.
             unsafe { libc::raise(libc::SIGTERM) };
         }
     }
 
-    /// Only async-signal-safe work: an atomic store and `sigaction`. A cancel
-    /// signal puts both back to the default, so the next one of either kills
-    /// (`SA_RESETHAND` alone would only reset the one received).
     extern "C" fn on_signal(sig: c_int) {
         if let Some(f) = RAISED.get(sig as usize) {
             f.store(true, Ordering::SeqCst);
         }
         if CANCEL.contains(&sig) {
             for other in CANCEL {
-                // SAFETY: `signal` is async-signal-safe; SIG_DFL is valid.
                 unsafe { libc::signal(other, libc::SIG_DFL) };
             }
         }
     }
 
-    /// Route `sig` to [`on_signal`], once (`SA_RESETHAND`); returns the
-    /// disposition it replaced. `SA_RESTART`: the dashboard's other threads
-    /// must not see their syscalls fail with EINTR.
     pub(super) fn catch(sig: c_int) -> std::io::Result<libc::sigaction> {
-        // SAFETY: a zeroed `sigaction` is a valid starting point; the handler
-        // is an `extern "C" fn(c_int)`, as `sa_sigaction` without SA_SIGINFO
-        // expects.
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = on_signal as extern "C" fn(c_int) as libc::sighandler_t;
@@ -207,13 +174,14 @@ mod imp {
     }
 
     pub(super) fn restore(sig: c_int, prev: &libc::sigaction) {
-        // SAFETY: `prev` came from `sigaction` itself.
         unsafe { libc::sigaction(sig, prev, std::ptr::null_mut()) };
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        const SIGNAL_NO_GUARD_USES: c_int = libc::SIGUSR2;
 
         static PREVIOUS_RAN: AtomicBool = AtomicBool::new(false);
 
@@ -222,7 +190,6 @@ mod imp {
         }
 
         fn current(sig: c_int) -> libc::sighandler_t {
-            // SAFETY: a null new action only queries.
             unsafe {
                 let mut cur: libc::sigaction = std::mem::zeroed();
                 libc::sigaction(sig, std::ptr::null(), &mut cur);
@@ -230,15 +197,10 @@ mod imp {
             }
         }
 
-        /// On SIGUSR2, not SIGINT/SIGTERM: the test harness runs tests
-        /// concurrently, and a docker test's `run` may hold a real guard
-        /// whose flag (and dispositions) this must not touch. Same handler
-        /// and install/restore code as the real signals.
         #[test]
         fn handler_flags_once_then_the_previous_disposition_comes_back() {
-            let sig = libc::SIGUSR2;
+            let sig = SIGNAL_NO_GUARD_USES;
             let previous = previous as extern "C" fn(c_int) as libc::sighandler_t;
-            // SAFETY: installing a handler that only stores an atomic.
             let original = unsafe {
                 let mut action: libc::sigaction = std::mem::zeroed();
                 action.sa_sigaction = previous;
@@ -251,17 +213,14 @@ mod imp {
             let replaced = catch(sig).unwrap();
             assert_eq!(replaced.sa_sigaction, previous);
             assert!(!raised(sig));
-            // SAFETY: our handler is installed, so this doesn't kill.
             unsafe { libc::raise(sig) };
             assert!(raised(sig));
             assert!(!PREVIOUS_RAN.load(Ordering::SeqCst));
-            // Caught once: the default is back for a second signal.
             assert_eq!(current(sig), libc::SIG_DFL);
 
             restore(sig, &replaced);
             clear(sig);
             assert_eq!(current(sig), previous);
-            // SAFETY: `previous` is installed again.
             unsafe { libc::raise(sig) };
             assert!(PREVIOUS_RAN.load(Ordering::SeqCst));
             assert!(!raised(sig));
@@ -275,6 +234,8 @@ mod imp {
 mod tests {
     use super::*;
 
+    const DEAD_PID: u32 = 999_999_999;
+
     fn state(phase: &str, pid: u32) -> crate::state::State {
         toml::from_str(&format!(
             "[instance.w]\nsandbox = \"web\"\ncontainer = \"devsandbox-w\"\nfolder = \"/w\"\nworkspace = \"/w\"\n\
@@ -283,9 +244,16 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn interrupt_refuses_pids_that_name_our_own_group_or_init() {
+        assert_eq!(interrupt(0), Err("bad pid 0".to_string()));
+        assert_eq!(interrupt(1), Err("bad pid 1".to_string()));
+        assert_eq!(interrupt(u32::MAX), Err(format!("bad pid {}", u32::MAX)));
+    }
+
     #[test]
     fn cancel_signals_only_an_in_flight_instance() {
-        // Our own pid reads as alive; the fake signal sends nothing.
         let me = std::process::id();
         let mut sent = Vec::new();
         assert_eq!(cancel_instance(&state("building", me), "w", |p| Ok(sent.push(p))), Ok(me));
@@ -293,8 +261,7 @@ mod tests {
         let refuse = |_| -> std::result::Result<(), String> { panic!("signalled") };
         assert_eq!(cancel_instance(&state("building", me), "nope", refuse), Err(NotCancelled::Unknown));
         assert_eq!(cancel_instance(&state("failed", me), "w", refuse), Err(NotCancelled::Done));
-        // A dead pid (beyond any pid_max) is interrupted, not in flight.
-        assert_eq!(cancel_instance(&state("building", 999_999_999), "w", refuse), Err(NotCancelled::Done));
+        assert_eq!(cancel_instance(&state("building", DEAD_PID), "w", refuse), Err(NotCancelled::Done));
         let failing = |_| Err("EPERM".to_string());
         assert_eq!(cancel_instance(&state("creating", me), "w", failing), Err(NotCancelled::Signal("EPERM".into())));
     }

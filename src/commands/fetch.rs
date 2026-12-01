@@ -2,7 +2,8 @@
 //! and WIP back into the local checkout it was placed from, as hidden refs
 //! (docs/architecture/daemon/fleet.md, *Fetch-back*). A client of this
 //! host's daemon's `placements.fetch` only: the links to the worker are the
-//! daemon's.
+//! daemon's. [`lines`] is also what a placed instance's `rm` says before
+//! it's forwarded.
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -28,8 +29,6 @@ pub fn fetch(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `<machine>/<instance>`, or a bare `<instance>` the daemon resolves among
-/// this host's placements; `@/<name>` is this host's own, never placed.
 fn target(name: &str) -> Result<(Option<String>, String)> {
     match parse_name(name)? {
         (Where::Machine(m), i) => Ok((Some(m), i)),
@@ -38,8 +37,6 @@ fn target(name: &str) -> Result<(Option<String>, String)> {
     }
 }
 
-/// What `fetch` prints (and a placed instance's `rm` says before it's
-/// forwarded): the refs set, then how to look at them.
 pub(crate) fn lines(got: &FetchedBack) -> Vec<String> {
     let who = format!("{}/{}", got.machine, got.instance);
     let mut out = vec![if got.fetched == 0 {

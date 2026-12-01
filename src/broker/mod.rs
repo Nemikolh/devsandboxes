@@ -33,11 +33,12 @@
 //! carrying an [`HttpError`] ([`refusal`]), so one `?` covers transport
 //! failures and protocol violations alike while the caller can still answer
 //! the latter with a status.
+//! Any other `io::Error` is a transport failure: the connection drops with no
+//! answer. `CONNECT` inside a brokered connection is refused (devsbd opens
+//! tunnels), and `Upgrade` until it is designed.
 
-// Off unix nothing serves the broker.
-#![cfg_attr(not(unix), allow(dead_code))]
-// A `Refusal` is the slow path's value; boxing it would touch every `?`.
-#![allow(clippy::result_large_err)]
+#![cfg_attr(not(unix), allow(dead_code, reason = "off unix nothing serves the broker"))]
+#![allow(clippy::result_large_err, reason = "a `Refusal` is the slow path's value; boxing it would touch every `?`")]
 
 #[cfg(unix)]
 pub mod asks;
@@ -78,23 +79,13 @@ pub enum HttpError {
     TooManyHeaders,
     Truncated,
     BareLineEnding,
-    /// Not an HTTP/1.x request httparse accepts (obs-fold, whitespace
-    /// before a colon, a bad token, …).
     Malformed,
     UnsupportedVersion,
     BadTarget,
-    /// `CONNECT` inside the broker: tunnels are opened by devsbd, never
-    /// through a brokered connection.
     Connect,
-    /// Both `Content-Length` and `Transfer-Encoding`.
     LengthAndChunked,
-    /// A `Content-Length` that isn't one decimal number, or several that
-    /// differ.
     BadContentLength,
-    /// A `Transfer-Encoding` other than exactly `chunked`, or one on an
-    /// HTTP/1.0 request.
     BadTransferEncoding,
-    /// `Upgrade`, or `Connection: upgrade`: refused until designed.
     Upgrade,
     Expectation,
     BadChunk,
@@ -147,8 +138,6 @@ impl From<HttpError> for io::Error {
     }
 }
 
-/// The protocol refusal inside `e`, if it is one (else a transport error:
-/// drop the connection, no answer).
 pub fn refusal(e: &io::Error) -> Option<&HttpError> {
     e.get_ref()?.downcast_ref()
 }

@@ -13,6 +13,11 @@
 //!   (github-and-sentry-access, *Routes the broker can attribute*), one
 //!   naming it by URL there or in `policy::BY_URL`, and every `fence` or
 //!   `BY_URL` input must exist.
+//!   An input names a repo when it is an `ID`, a `…RepositoryId` / `ownerId`
+//!   or a `…NameWithOwner`, and names by URL when it is `…Url` typed `URI`
+//!   or `String` (`addSubIssue`'s `subIssueUrl` is a `String`). An `ID` naming
+//!   an actor (user, team, bot) or an owner's issue metadata (types, fields,
+//!   statuses) is no repository's object, so no fence could place it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,8 +47,6 @@ fn routes() -> Routes {
     serde_json::from_str(include_str!("../../tests/fixtures/gh/routes.json")).unwrap()
 }
 
-/// Where the claim puts one call: `graphql …` by its route, an HTTP
-/// request line by [`route::scope_of`].
 fn placed(c: &Pinned, call: &str) -> Scoped {
     if let Some(rest) = call.strip_prefix("graphql ") {
         let r = Route::parse(&format!("graphql {rest}")).unwrap();
@@ -95,7 +98,6 @@ fn every_gh_call_is_placed() {
     assert!(misplaced.is_empty(), "{misplaced:#?}");
 }
 
-/// `{repo}` as `acme/app`, any other variable as one segment.
 fn instance(path: &str) -> String {
     path.replace(route::REPO, "acme/app")
         .split('/')
@@ -156,9 +158,6 @@ fn named(t: &str) -> &str {
     t.trim_matches(|c| matches!(c, '[' | ']' | '!'))
 }
 
-/// Inputs typed `ID` that name an actor (a user, team or bot) or an owner's
-/// issue metadata (types, fields, statuses): no repository's object, so
-/// nothing a fence could place them in.
 const NOT_IN_A_REPO: &[&str] = &[
     "actorId",
     "actorIds",
@@ -173,8 +172,6 @@ const NOT_IN_A_REPO: &[&str] = &[
     "statusId",
 ];
 
-/// Every leaf under `t` as `(fence path, type)`, `[]` after each list step;
-/// with each input object holding both `owner` and `name`.
 fn leaves(s: &Schema, path: &str, t: &str, seen: &mut Vec<String>, out: &mut Vec<(String, String)>, pairs: &mut Vec<String>) {
     let path = match t.trim_end_matches('!').starts_with('[') {
         true => format!("{path}[]"),
@@ -197,15 +194,11 @@ fn leaves(s: &Schema, path: &str, t: &str, seen: &mut Vec<String>, out: &mut Vec
     seen.pop();
 }
 
-/// An input naming an object by URL: `…Url`, typed `URI` or `String`
-/// (`addSubIssue`'s `subIssueUrl` is a `String`).
 fn names_by_url(path: &str, t: &str) -> bool {
     let last = path.rsplit('.').next().unwrap_or(path).trim_end_matches("[]");
     last.ends_with("Url") && matches!(named(t), "URI" | "String")
 }
 
-/// What the plan's schema walk flags: an `ID`, a `…RepositoryId`/`ownerId`
-/// or a `…NameWithOwner`.
 fn names_a_repo(path: &str, t: &str) -> bool {
     let last = path.rsplit('.').next().unwrap_or(path).trim_end_matches("[]");
     let lower = last.to_ascii_lowercase();

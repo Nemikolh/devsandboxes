@@ -217,7 +217,9 @@ extracts `key` / `thread` + `id`, nothing more. Thread records coalesce with
 queued ones they supersede (`Message::supersedes`: a newer put of the same
 key, an rm over that key's put/send/withdraw, a send/withdraw over the same
 `(thread, id)`), taking the oldest replaced file's place (`<base>+<n>`) so
-order is kept. Plain notify records are never dropped. `thread ls` is a
+order is kept. A put never replaces a queued rm: rm then put is a fresh
+thread with an empty feed, not the old one re-headed. Plain notify records
+and opens are never dropped (two opens are two tabs). `thread ls` is a
 control request instead (below).
 
 ## Control verbs (`ctl.rs`)

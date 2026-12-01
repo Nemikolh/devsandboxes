@@ -6,7 +6,6 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// `line` (one line, no `\n`) as its plain text and its styled [`Line`].
 pub fn parse_line(line: &str) -> (String, Line<'static>) {
     let mut plain = String::new();
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -40,7 +39,6 @@ pub fn parse_line(line: &str) -> (String, Line<'static>) {
                     style = next;
                 }
             }
-            // OSC and the other string sequences: up to BEL or `ESC \`.
             Some(']' | 'P' | 'X' | '^' | '_') => {
                 while let Some(c) = chars.next() {
                     if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
@@ -48,7 +46,6 @@ pub fn parse_line(line: &str) -> (String, Line<'static>) {
                     }
                 }
             }
-            // An intermediate takes one more char (`ESC ( B`).
             Some('\x20'..='\x2f') => {
                 chars.next();
             }
@@ -62,7 +59,6 @@ pub fn parse_line(line: &str) -> (String, Line<'static>) {
     (plain, Line::from(spans))
 }
 
-/// `style` after SGR `params` (`;`- or `:`-separated; empty = reset).
 fn sgr(mut style: Style, params: &str) -> Style {
     let mut codes = params.split([';', ':']).map(|p| if p.is_empty() { Some(0) } else { p.parse::<u16>().ok() });
     while let Some(code) = codes.next() {
@@ -109,7 +105,6 @@ fn sgr(mut style: Style, params: &str) -> Style {
     style
 }
 
-/// Palette colour `n`, the first 16 by name (the terminal's own).
 fn indexed(n: u8) -> Color {
     const NAMED: [Color; 16] = [
         Color::Black,
@@ -154,7 +149,6 @@ mod tests {
                 ("d".into(), Style::default()),
             ]
         );
-        // Non-SGR escapes and controls go, styles don't change.
         let (plain, line) = parse_line("x\x1b[1A\x1b[?25ly\x1b]0;t\x07z\x1b]8;;u\x1b\\w\x1b(Bv\x07");
         assert_eq!(plain, "xyzwv");
         assert_eq!(spans(&line), [("xyzwv".into(), Style::default())]);

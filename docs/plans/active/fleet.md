@@ -862,7 +862,7 @@ can't see them; both invest in what is being removed.
 
     As built: `membership.controlPlane {name}` answers `{"type": "signed"|
     "proposed", …}` (`changes::ControlPlaneMove`) over the pure `changes::plan_control_plane`,
-    which reuses `RotatePlan`; naming the control plane, an introduced or an unknown
+    which reuses `SignOrPropose`; naming the control plane, an introduced or an unknown
     name is `invalid`, a capped asker `denied`. Every authority-signed
     change now goes `changes::sign`, push, `changes::follow` (control plane, then a
     rotated key). A `fleet.sync` that moved this host's control plane (read from

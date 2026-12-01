@@ -1,16 +1,14 @@
 //! The fleet's membership log (docs/architecture/daemon/fleet.md,
-//! *Membership log*; fleet plan step 10a, decisions 45, 46, 50, 51): a hash
-//! chain of entries the authority signs, each one [`Op`] (`genesis`, `add`,
-//! `revoke`, `rotate`, `control_plane`, `config`, `build`), that [`apply`] verifies into a
-//! [`Membership`]: the members and their keys, the control plane, the revoked keys,
-//! each config root's signed version, the fleet's pinned build and the [`Head`]. [`compare`] says how a peer's head stands to ours.
+//! *Membership log*): a hash chain of entries the authority signs, each one
+//! [`Op`], that [`apply`] verifies into a [`Membership`]; [`compare`] says
+//! how a peer's head stands to ours.
 //!
-//! Introductions (decision 50) sit outside the chain: a member's signed word
-//! for a key the authority hasn't added yet, checked against the log
+//! Introductions sit outside the chain: a member's signed word for a key the
+//! authority hasn't added yet, checked against the log
 //! ([`check_introduction`]) and held until the log settles it.
 //!
 //! `membership.json`, next to `member.toml` ([`path`]), holds both
-//! ([`Stored`]); written by the daemon only, through [`update`], and only
+//! ([`Stored`]); only the daemon writes it, through [`update`], and only
 //! state that verifies is loaded or saved. The `membership.*` calls over it
 //! are `super::membership_api`'s.
 
@@ -25,16 +23,10 @@ use sha2::{Digest, Sha256};
 use crate::serve::fleet::identity::{PublicKey, Signature, Signer, Statement, hex32};
 use crate::serve::fleet::member::{self, check_member_name};
 
-/// A log entry's [`Statement::kind`].
 pub const KIND: &str = "membership";
-/// An introduction's [`Statement::kind`].
 pub const INTRODUCTION_KIND: &str = "introduction";
-/// The domain of a `rotate`'s countersignature by the old key
-/// ([`countersign_rotate`]).
 pub const ROTATE_DOMAIN: &str = "devsandbox/membership-rotate/v1";
 
-/// A config root's name in the log: its directory's name, one path
-/// component (not `.` or `..`), no control characters.
 pub fn check_root_name(name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.chars().any(char::is_control) {
         bail!("`{}` isn't a directory name", name.escape_debug());
@@ -42,11 +34,8 @@ pub fn check_root_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The `prev` of the genesis entry, and an empty log's head hash.
 const ZERO: [u8; 32] = [0; 32];
 
-/// `field` length-prefixed (u32 big-endian) onto `out`, so no two field
-/// lists encode alike.
 fn put(out: &mut Vec<u8>, field: &[u8]) {
     let len = u32::try_from(field.len()).expect("a membership field under 4 GiB");
     out.extend_from_slice(&len.to_be_bytes());
@@ -127,8 +116,6 @@ pub enum Pin {
 }
 
 impl Pin {
-    /// Its words are one each: non-empty, no whitespace or control
-    /// characters (what a `Hello` could say).
     fn check(&self) -> Result<()> {
         let words: &[(&str, &str)] = match self {
             Pin::Dev { semver, git, platform, .. } => &[("semver", semver), ("git", git), ("platform", platform)],
@@ -153,20 +140,16 @@ impl fmt::Display for Pin {
 }
 
 impl Op {
-    /// A new fleet's genesis, its `id` from the OS RNG.
     pub fn genesis(authority: &str, key: PublicKey, control_plane: &str) -> Result<Op> {
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).map_err(|e| anyhow::anyhow!("cannot read the OS random source: {e}"))?;
         Ok(Op::genesis_with_id(id, authority, key, control_plane))
     }
 
-    /// [`Op::genesis`] with a given `id` (tests: a deterministic fleet).
     pub fn genesis_with_id(id: [u8; 16], authority: &str, key: PublicKey, control_plane: &str) -> Op {
         Op::Genesis { id, authority: authority.to_string(), key, control_plane: control_plane.to_string() }
     }
 
-    /// What the entry's payload encodes after `prev`: a tag, then each
-    /// field, length-prefixed, keys and signatures raw.
     fn encode_into(&self, out: &mut Vec<u8>) {
         match self {
             Op::Genesis { id, authority, key, control_plane } => {
@@ -232,7 +215,6 @@ impl fmt::Display for Op {
     }
 }
 
-/// An entry's payload: `prev` then `op`, length-prefixed.
 fn encode(prev: &[u8; 32], op: &Op) -> Vec<u8> {
     let mut out = Vec::new();
     put(&mut out, prev);
@@ -240,9 +222,6 @@ fn encode(prev: &[u8; 32], op: &Op) -> Vec<u8> {
     out
 }
 
-/// What a `rotate`'s `by_old` signs, in [`ROTATE_DOMAIN`]: the fleet's
-/// genesis hash, the name and the new key, length-prefixed. The genesis
-/// binds it to one fleet.
 fn rotate_message(genesis: &[u8; 32], name: &str, new: &PublicKey) -> Vec<u8> {
     let mut out = Vec::new();
     for f in [&genesis[..], name.as_bytes(), new.as_bytes()] {
@@ -251,8 +230,6 @@ fn rotate_message(genesis: &[u8; 32], name: &str, new: &PublicKey) -> Vec<u8> {
     out
 }
 
-/// `old`'s countersignature of `name` moving to `new` in the fleet of
-/// genesis hash `genesis` ([`Membership::genesis`]): a `rotate`'s `by_old`.
 pub fn countersign_rotate(genesis: &[u8; 32], name: &str, new: &PublicKey, old: &impl Signer) -> Signature {
     old.sign(ROTATE_DOMAIN, &rotate_message(genesis, name, new))
 }
@@ -273,8 +250,6 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Entry `seq` after the one hashing to `prev`, signed by `key` as
-    /// `authority`. Unchecked: [`Log::append`] checks it applies.
     pub fn sign(seq: u64, prev: [u8; 32], op: Op, authority: &str, key: &impl Signer) -> Entry {
         let statement = Statement::sign(authority, key, KIND, &encode(&prev, &op), seq);
         Entry { op, prev, statement }
@@ -284,8 +259,6 @@ impl Entry {
         self.statement.version
     }
 
-    /// sha256 of the statement's signed bytes and its signature: covers
-    /// the op and `prev` (through the payload hash) and who signed.
     pub fn hash(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(self.statement.signed_bytes());
@@ -317,7 +290,6 @@ impl fmt::Display for Head {
     }
 }
 
-/// `[u8; 16]` as 32 lowercase hex digits.
 mod hex16 {
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -336,24 +308,15 @@ mod hex16 {
     }
 }
 
-/// What a verified log says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Membership {
-    /// The authority's name and current key (a `rotate` of it changes the
-    /// key that signs later entries).
     pub authority: (String, PublicKey),
-    /// The control plane's member name.
     pub control_plane: String,
     pub members: BTreeMap<String, PublicKey>,
-    /// Keys revoked or rotated away: never a member's again.
     pub revoked: BTreeSet<PublicKey>,
     pub head: Head,
-    /// The genesis entry's hash: which fleet this is. Introductions and
-    /// rotations are bound to it.
     pub genesis: [u8; 32],
-    /// Each config root's latest [`Op::Config`]: its version and hash.
     pub config: BTreeMap<String, (u64, [u8; 32])>,
-    /// The latest [`Op::Build`]: its version and pin.
     pub build: Option<(u64, Pin)>,
 }
 
@@ -370,7 +333,6 @@ impl Membership {
         self.name_of(key).is_some()
     }
 
-    /// The control plane's key; `None` while genesis's control plane isn't added yet.
     pub fn control_plane_key(&self) -> Option<PublicKey> {
         self.key_of(&self.control_plane)
     }
@@ -379,10 +341,6 @@ impl Membership {
         self.authority.1 == *key
     }
 
-    /// Whether the log has settled `i`, so it's no longer held: its name or
-    /// key is in the log (a member's or revoked; added, or decided
-    /// otherwise), or its introducer is no longer a member with the key
-    /// that signed it (revoked, or rotated away).
     pub fn settles(&self, i: &Introduction) -> bool {
         self.members.contains_key(&i.name)
             || self.revoked.contains(&i.key)
@@ -390,18 +348,14 @@ impl Membership {
             || self.key_of(&i.introducer) != Some(i.statement.key)
     }
 
-    /// `intros` without those the log has settled ([`Membership::settles`]).
     pub fn drop_settled(&self, intros: &mut Vec<Introduction>) {
         intros.retain(|i| !self.settles(i));
     }
 
-    /// Whether `op` would apply as the next entry (the rules but the
-    /// entry's signature): what a proposal is checked by.
     pub fn check_op(&self, op: &Op) -> Result<()> {
         self.clone().apply_op(op)
     }
 
-    /// `op` applied (the rules but the signature's).
     fn apply_op(&mut self, op: &Op) -> Result<()> {
         match op {
             Op::Genesis { .. } => bail!("a second genesis"),
@@ -478,8 +432,6 @@ impl Membership {
     }
 }
 
-/// The membership after `entry`, given the one `before` it (`None`: the
-/// log is empty, `entry` must be its genesis).
 fn next(before: Option<&Membership>, entry: &Entry) -> Result<Membership> {
     let (seq, prev) = before.map_or((0, ZERO), |m| (m.head.len, m.head.hash));
     let s = &entry.statement;
@@ -528,9 +480,6 @@ fn next(before: Option<&Membership>, entry: &Entry) -> Result<Membership> {
     Ok(m)
 }
 
-/// Every entry verified in order into the membership: numbered from 0,
-/// each following the one before, signed by the authority as of that
-/// entry, its op allowed ([`Op`]'s rules).
 pub fn apply(entries: &[Entry]) -> Result<Membership> {
     let mut m: Option<Membership> = None;
     for entry in entries {
@@ -539,8 +488,6 @@ pub fn apply(entries: &[Entry]) -> Result<Membership> {
     m.context("an empty membership log (no genesis)")
 }
 
-/// A verified log: its entries and what they say. Changed only through
-/// [`Log::append`] and [`Log::extend`], which keep it verified.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Log {
     entries: Vec<Entry>,
@@ -548,18 +495,15 @@ pub struct Log {
 }
 
 impl Log {
-    /// `entries` verified ([`apply`]); none is the empty log.
     pub fn new(entries: Vec<Entry>) -> Result<Log> {
         let membership = if entries.is_empty() { None } else { Some(apply(&entries)?) };
         Ok(Log { entries, membership })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // the link's head comparison (10a.4)
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
 
-    /// `None` for the empty log (in no fleet's log).
     pub fn membership(&self) -> Option<&Membership> {
         self.membership.as_ref()
     }
@@ -568,8 +512,6 @@ impl Log {
         self.membership.as_ref().map_or(Head::EMPTY, |m| m.head)
     }
 
-    /// `op` as the next entry, signed by `key` as `authority`; refused (and
-    /// the log unchanged) unless it applies.
     pub fn append(&mut self, op: Op, authority: &str, key: &impl Signer) -> Result<Entry> {
         let head = self.head();
         let entry = Entry::sign(head.len, head.hash, op, authority, key);
@@ -579,11 +521,6 @@ impl Log {
         Ok(entry)
     }
 
-    /// A peer's entries continuing ours (a leading run we already have is
-    /// skipped), verified; on any error the log is unchanged. Entries that
-    /// branch off ours are a fork (another fleet's log when they differ at
-    /// the genesis; past it, [`compare`] on the peer's head tells which);
-    /// ones that start past our end leave a gap.
     pub fn extend(&mut self, newer: Vec<Entry>) -> Result<()> {
         let len = self.entries.len() as u64;
         let mut newer = newer.into_iter().peekable();
@@ -609,14 +546,11 @@ impl Log {
         Ok(())
     }
 
-    /// Our entries from `len` on: what a peer whose log has `len` lacks.
     pub fn entries_after(&self, len: u64) -> &[Entry] {
         let from = usize::try_from(len).unwrap_or(usize::MAX).min(self.entries.len());
         &self.entries[from..]
     }
 
-    /// Whether member `name` was revoked and isn't a member again: what a
-    /// removal (`fleet.rm`, `fleet.forget`) follows.
     pub fn revoked_name(&self, name: &str) -> bool {
         self.membership.as_ref().is_some_and(|m| !m.members.contains_key(name))
             && self.entries.iter().any(|e| matches!(&e.op, Op::Revoke { name: n, .. } if n == name))
@@ -631,18 +565,11 @@ fn fork_at(seq: u64) -> String {
     }
 }
 
-/// How a peer's log stands to ours ([`compare`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compare {
     Same,
-    /// Theirs is longer: we lack its later entries ([`Log::extend`] when
-    /// they arrive confirms they continue ours).
     Behind,
-    /// Ours continues theirs: they lack our later entries
-    /// ([`Log::entries_after`]).
     Ahead,
-    /// The logs differ: `another_fleet` when their genesis isn't ours,
-    /// else one authority signed two histories.
     Fork { another_fleet: bool },
 }
 
@@ -658,12 +585,6 @@ impl fmt::Display for Compare {
     }
 }
 
-/// `theirs` against our log, on heads alone: equal is [`Compare::Same`];
-/// two non-empty logs with different genesis hashes are another fleet's
-/// ([`Compare::Fork`] with `another_fleet`); otherwise longer is
-/// [`Compare::Behind`], shorter is [`Compare::Ahead`] when our entry at
-/// its end hashes as its head (an empty log is behind every log), and the
-/// rest is a fork.
 pub fn compare(ours: &Log, theirs: Head) -> Compare {
     const FORK: Compare = Compare::Fork { another_fleet: false };
     let our = ours.head();
@@ -688,7 +609,7 @@ pub fn compare(ours: &Log, theirs: Head) -> Compare {
     }
 }
 
-/// A member's word for a key the authority hasn't added (decision 46):
+/// A member's word for a key the authority hasn't added:
 /// `introducer` says `name` is `key`, in the fleet of one genesis. Its
 /// [`Statement`] (kind [`INTRODUCTION_KIND`], by the introducer's key)
 /// signs the genesis hash, the name and the key, length-prefixed; its
@@ -711,18 +632,12 @@ impl Introduction {
         out
     }
 
-    /// `introducer`, with `signer`, introducing `name` as `key` in the
-    /// fleet of genesis hash `genesis`. Unchecked: [`check_introduction`] is.
     pub fn sign(genesis: &[u8; 32], name: &str, key: PublicKey, introducer: &str, signer: &impl Signer) -> Introduction {
         let statement = Statement::sign(introducer, signer, INTRODUCTION_KIND, &Introduction::payload(genesis, name, &key), 0);
         Introduction { name: name.to_string(), key, introducer: introducer.to_string(), statement }
     }
 }
 
-/// `i` holds in `m`: signed (as an introduction, for this fleet) by its
-/// introducer's key in the log, the introducer a member of the log (an
-/// introduced member is capped and introduces no one, decision 51), and
-/// neither its name nor its key in the log already.
 pub fn check_introduction(m: &Membership, i: &Introduction) -> Result<()> {
     let s = &i.statement;
     if s.kind != INTRODUCTION_KIND || s.signer != i.introducer {
@@ -748,15 +663,10 @@ pub fn check_introduction(m: &Membership, i: &Introduction) -> Result<()> {
         .context("not signed for this fleet (another fleet's introduction, or tampered)")
 }
 
-/// This host's `control_plane` in `member.toml`, from the log's (`own`: this host's
-/// member name).
 pub fn control_plane_for(m: &Membership, own: &str) -> member::ControlPlane {
     if m.control_plane == own { member::ControlPlane::This } else { member::ControlPlane::Other(m.control_plane.clone()) }
 }
 
-/// `membership.json`'s contents, verified: the log and the introductions
-/// held next to it, each one checking against the log, one per name and
-/// per key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stored {
     pub log: Log,
@@ -774,8 +684,6 @@ pub struct Wire {
 }
 
 impl Stored {
-    /// `wire` verified: a log that doesn't [`apply`] or an introduction
-    /// that doesn't check refuses the whole of it.
     pub fn from_wire(wire: Wire) -> Result<Stored> {
         let stored = Stored { log: Log::new(wire.entries)?, introductions: wire.introductions };
         stored.check()?;
@@ -786,8 +694,6 @@ impl Stored {
         Wire { entries: self.log.entries.clone(), introductions: self.introductions.clone() }
     }
 
-    /// `i` held (once), if it checks against the log and no other held
-    /// one names its name or key; refused, nothing changes.
     pub fn introduce(&mut self, i: Introduction) -> Result<()> {
         let m = self.log.membership().context("in no fleet's membership log: nothing to introduce into")?;
         check_introduction(m, &i)?;
@@ -802,14 +708,12 @@ impl Stored {
         Ok(())
     }
 
-    /// The introductions the log has settled dropped.
     fn settle(&mut self) {
         if let Some(m) = &self.log.membership {
             m.drop_settled(&mut self.introductions);
         }
     }
 
-    /// Every introduction checks against the log, one per name and key.
     fn check(&self) -> Result<()> {
         if self.introductions.is_empty() {
             return Ok(());
@@ -826,26 +730,19 @@ impl Stored {
     }
 }
 
-/// `membership.json` next to the `member.toml` at `member_toml` (both next
-/// to `state.toml`), as `member::key_path` is: a test daemon's member file
-/// carries its fleet identity with it.
 pub fn path(member_toml: &Path) -> PathBuf {
     member_toml.with_file_name("membership.json")
 }
 
-/// `text` as [`Stored`], verified ([`Stored::from_wire`]).
 pub fn parse(text: &str) -> Result<Stored> {
     Stored::from_wire(serde_json::from_str(text)?)
 }
 
-/// `stored` as the file's JSON; refused unless it verifies.
 pub fn serialize(stored: &Stored) -> Result<String> {
     stored.check()?;
     Ok(serde_json::to_string_pretty(&stored.to_wire()).context("cannot serialize membership.json")? + "\n")
 }
 
-/// The file at `path`; missing is `None` (in no fleet's log). A file that
-/// doesn't verify is an error, never dropped.
 pub fn load(path: &Path) -> Result<Option<Stored>> {
     match std::fs::read_to_string(path) {
         Ok(text) => parse(&text).map(Some).with_context(|| format!("invalid {}", path.display())),
@@ -854,11 +751,6 @@ pub fn load(path: &Path) -> Result<Option<Stored>> {
     }
 }
 
-/// Read-modify-write of the file at `path` under its lock
-/// (`serve::locked_file`; a missing file is the empty log): `f` changes it,
-/// the introductions the log has settled are dropped, and it's saved only
-/// if it changed and verifies. A file that doesn't verify fails the update
-/// rather than being overwritten.
 pub fn update<T>(path: &Path, f: impl FnOnce(&mut Stored) -> T) -> Result<T> {
     crate::serve::locked_file::update(path, |p| Ok(load(p)?.unwrap_or_default()), serialize, |s| {
         let out = f(s);
@@ -888,13 +780,10 @@ mod tests {
         dir
     }
 
-    /// A genesis by `lap` (key 1) with control plane `control_plane`, fleet id `[id; 16]`.
     fn genesis(id: u8, control_plane: &str) -> Op {
         Op::genesis_with_id([id; 16], "lap", pk(1), control_plane)
     }
 
-    /// `lap` (key 1) the authority, `box` (key 2) the control plane, `pi` (key 3);
-    /// fleet id `[1; 16]`.
     fn fleet() -> Log {
         let mut log = Log::default();
         log.append(genesis(1, "box"), "lap", &key(1)).unwrap();
@@ -934,11 +823,9 @@ mod tests {
         assert_eq!((m.control_plane.as_str(), m.key_of("box"), m.head.len), ("pi", None, 5));
         assert!(m.revoked.contains(&pk(2)));
         assert!(log.revoked_name("box") && !log.revoked_name("pi") && !log.revoked_name("nope"));
-        // A revoked name may come back with a new key.
         log.append(Op::Add { name: "box".into(), key: pk(4) }, "lap", &key(1)).unwrap();
         assert_eq!(log.membership().unwrap().key_of("box"), Some(pk(4)));
         assert!(!log.revoked_name("box"), "a member again");
-        // Genesis's control plane need not be added yet: no control-plane key until it is.
         let mut early = Log::default();
         early.append(genesis(1, "box"), "lap", &key(1)).unwrap();
         assert_eq!(early.membership().unwrap().control_plane_key(), None);
@@ -975,14 +862,12 @@ mod tests {
             assert!(e.contains(want), "{op}: {e}");
             assert!(e.contains(&format!("membership entry {}", l.head().len)), "{e}");
         }
-        // A key rotated away is revoked: never anyone's again.
         let mut rotated = log.clone();
         rotated.append(Op::Rotate { name: "pi".into(), old: pk(3), new: pk(9), by_old: countersign_rotate(&g, "pi", &pk(9), &key(3)) }, "lap", &key(1)).unwrap();
         assert!(refused(&rotated, add("new", 3)).contains("revoked"));
         let back = Op::Rotate { name: "pi".into(), old: pk(9), new: pk(3), by_old: countersign_rotate(&g, "pi", &pk(3), &key(9)) };
         assert!(refused(&rotated, back).contains("revoked"));
 
-        // The first entry: genesis only, signed by the key and name it names.
         let empty = Log::default();
         assert!(refused(&empty, add("box", 2)).contains("must be `genesis`"));
         let mut l = Log::default();
@@ -1052,7 +937,6 @@ mod tests {
                 assert!(apply(&t).is_err(), "entry {i}: {what}");
             }
         }
-        // Any character of the file: it either doesn't parse or doesn't verify.
         let text = serialize(&Stored { log, introductions: vec![] }).unwrap();
         let bytes = text.as_bytes();
         let mut tried = 0;
@@ -1089,7 +973,6 @@ mod tests {
             assert!(refused(&log, config(bad, 9, 9)).contains("isn't a directory name"), "{bad:?}");
         }
         assert_eq!(apply(log.entries()).unwrap().config, latest);
-        // Another root has its own versions.
         let mut two = log.clone();
         two.append(config("other", 1, 5), "lap", &key(1)).unwrap();
         assert_eq!(two.membership().unwrap().config.get("other"), Some(&(1, [5; 32])));
@@ -1099,7 +982,6 @@ mod tests {
         let mut l = log.clone();
         assert!(format!("{:#}", l.extend(vec![by_box]).unwrap_err()).contains("not the authority `lap`"));
         assert_eq!(l, log);
-        // Behind takes the later entries, the version with them.
         let mut behind = fleet();
         behind.extend(log.entries_after(3).to_vec()).unwrap();
         assert_eq!(behind.membership().unwrap().config, latest);
@@ -1126,7 +1008,6 @@ mod tests {
         for v in [1, 2, 4] {
             assert!(refused(&log, build(v, dev_pin(2))).contains("each is the one before + 1"), "v{v}");
         }
-        // A downgrade is only a newer entry.
         log.append(build(3, dev_pin(1)), "lap", &key(1)).unwrap();
         assert_eq!(apply(log.entries()).unwrap().build, Some((3, dev_pin(1))));
         for (bad, what) in [("", "semver"), ("a b", "semver"), ("a\nb", "semver")] {
@@ -1136,7 +1017,6 @@ mod tests {
         let Pin::Dev { semver, git, sha256, .. } = dev_pin(1) else { unreachable!() };
         let no_platform = Pin::Dev { semver, git, platform: String::new(), sha256 };
         assert!(refused(&log, build(4, no_platform)).contains("build platform `` isn't one word"));
-        // Signed by anyone but the authority: refused.
         let h = log.head();
         let by_box = Entry::sign(h.len, h.hash, build(4, dev_pin(5)), "box", &key(2));
         let mut l = log.clone();
@@ -1156,7 +1036,6 @@ mod tests {
         assert!(msg(vec![e[0].clone(), e[1].clone(), e[3].clone()]).contains("numbered 3, expected 2"));
         assert!(msg(e[1..].to_vec()).contains("numbered 1, expected 0"));
         assert!(msg(vec![e[0].clone(), e[0].clone()]).contains("numbered 0, expected 1"));
-        // Renumbered to fit: the signature (and the chain) give it away.
         let mut skipped = e[2].clone();
         skipped.statement.version = 1;
         assert!(apply(&[e[0].clone(), skipped]).is_err());
@@ -1210,8 +1089,6 @@ mod tests {
         assert_eq!(compare(&log, Head { hash: [1; 32], ..Head::EMPTY }), fork);
         assert!(fork.to_string().contains("two histories"));
 
-        // The same authority, key and control plane, made again: another fleet id,
-        // another genesis, another fleet, whatever the lengths.
         let mut again = Log::default();
         again.append(genesis(2, "box"), "lap", &key(1)).unwrap();
         assert_ne!(again.head().genesis, log.head().genesis);
@@ -1222,7 +1099,6 @@ mod tests {
         again.append(Op::Add { name: "pi".into(), key: pk(3) }, "lap", &key(1)).unwrap();
         assert_eq!(compare(&log, again.head()), other_fleet, "same length, same ops");
         assert!(other_fleet.to_string().contains("another fleet"));
-        // An empty log has no fleet yet: it's behind any.
         assert_eq!(compare(&Log::default(), again.head()), Compare::Behind);
     }
 
@@ -1247,7 +1123,6 @@ mod tests {
         let mut behind = fleet();
         behind.extend(ahead.entries_after(behind.head().len).to_vec()).unwrap();
         assert_eq!(behind, ahead);
-        // From scratch, with what we have already, or nothing new.
         let mut fresh = Log::default();
         fresh.extend(ahead.entries_after(0).to_vec()).unwrap();
         assert_eq!(fresh, ahead);
@@ -1259,7 +1134,6 @@ mod tests {
         assert_eq!(overlap, ahead);
         assert!(ahead.entries_after(99).is_empty());
 
-        // A gap, a fork, another fleet: refused, the log unchanged.
         let mut l = fleet();
         let e = format!("{:#}", l.extend(ahead.entries_after(4).to_vec()).unwrap_err());
         assert!(e.contains("missing"), "{e}");
@@ -1274,20 +1148,17 @@ mod tests {
         assert!(e.contains("fork at entry 3"), "an entry we have differs: {e}");
         let e = format!("{:#}", l.extend(fork.entries_after(4).to_vec()).unwrap_err());
         assert!(e.contains("fork at entry 4"), "doesn't follow our head: {e}");
-        // The same authority and control plane made again: another fleet's entries.
         let mut two = Log::default();
         two.append(genesis(2, "box"), "lap", &key(1)).unwrap();
         two.append(Op::Add { name: "box".into(), key: pk(2) }, "lap", &key(1)).unwrap();
         let e = format!("{:#}", l.extend(two.entries().to_vec()).unwrap_err());
         assert!(e.contains("another fleet's") && e.contains("another genesis"), "{e}");
-        // An entry that continues ours but doesn't verify.
         let h = l.head();
         let bad = Entry::sign(h.len, h.hash, Op::ControlPlane { name: "nope".into() }, "lap", &key(1));
         assert!(l.extend(vec![bad]).is_err());
         assert_eq!(l, before);
     }
 
-    /// `fleet()` with `box` introducing `new` (key 5).
     fn introduced() -> (Log, Introduction) {
         let log = fleet();
         let g = log.membership().unwrap().genesis;
@@ -1302,13 +1173,10 @@ mod tests {
         let g = m.genesis;
         let err = |i: &Introduction| format!("{:#}", check_introduction(m, i).unwrap_err());
         assert!(err(&Introduction::sign(&g, "new", pk(5), "stranger", &key(8))).contains("not a member of the log"));
-        // An introduced member is capped: it introduces no one.
         assert!(err(&Introduction::sign(&g, "other", pk(6), "new", &key(5))).contains("not a member of the log"));
         assert!(err(&Introduction::sign(&g, "new", pk(5), "box", &key(3))).contains("not `box`'s key"));
         assert!(err(&Introduction::sign(&g, "pi", pk(5), "box", &key(2))).contains("already a member"));
         assert!(err(&Introduction::sign(&g, "new", pk(3), "box", &key(2))).contains("already `pi`'s key"));
-        // Replayed into another fleet: the same authority, key and control plane made
-        // again, only the fleet id differs.
         let mut two = Log::default();
         two.append(genesis(2, "box"), "lap", &key(1)).unwrap();
         two.append(Op::Add { name: "box".into(), key: pk(2) }, "lap", &key(1)).unwrap();
@@ -1337,18 +1205,15 @@ mod tests {
         let mut held = vec![i.clone(), by_pi.clone()];
         log.membership().unwrap().drop_settled(&mut held);
         assert_eq!(held.len(), 2, "nothing settled yet");
-        // Added (same name and key): dropped.
         let mut added = log.clone();
         added.append(Op::Add { name: "new".into(), key: pk(5) }, "lap", &key(1)).unwrap();
         added.membership().unwrap().drop_settled(&mut held);
         assert_eq!(held, [by_pi.clone()]);
-        // The introducer revoked: dropped.
         let mut held = vec![i.clone(), by_pi.clone()];
         let mut l = log.clone();
         l.append(Op::Revoke { name: "pi".into(), key: pk(3) }, "lap", &key(1)).unwrap();
         l.membership().unwrap().drop_settled(&mut held);
         assert_eq!(held, [i.clone()]);
-        // The introducer's key rotated away, or the name added with another key.
         let mut l = log.clone();
         let by_old = countersign_rotate(&g, "box", &pk(9), &key(2));
         l.append(Op::Rotate { name: "box".into(), old: pk(2), new: pk(9), by_old }, "lap", &key(1)).unwrap();
@@ -1395,7 +1260,6 @@ mod tests {
         let op = Op::Build { version: 2, pin: Pin::Published { semver: "0.9.0".into(), sums_sha256: [0xab; 32] } };
         assert_eq!(serde_json::to_value(&op).unwrap(), published);
         assert_eq!(serde_json::from_value::<Op>(published.clone()).unwrap(), op);
-        // Flattened into an entry, as `membership.json` holds it.
         let mut l = fleet();
         l.append(op, "lap", &key(1)).unwrap_err();
         l.append(Op::Build { version: 1, pin: dev_pin(1) }, "lap", &key(1)).unwrap();
@@ -1421,7 +1285,6 @@ mod tests {
         let dir = scratch("store");
         let path = dir.join("membership.json");
         assert!(load(&path).unwrap().is_none(), "missing: in no fleet's log");
-        // Introductions need a log.
         let (log, i) = introduced();
         let e = update(&path, |s| s.introduce(i.clone())).unwrap().unwrap_err();
         assert!(format!("{e:#}").contains("no fleet"), "{e:#}");
@@ -1440,7 +1303,6 @@ mod tests {
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["entries", "introductions"]);
 
-        // A conflicting introduction is refused; the file stays as it was.
         let g = log.membership().unwrap().genesis;
         let dup = Introduction::sign(&g, "new", pk(6), "pi", &key(3));
         let e = update(&path, |s| s.introduce(dup)).unwrap().unwrap_err();
@@ -1448,7 +1310,6 @@ mod tests {
         assert_eq!(load(&path).unwrap().unwrap().introductions, [i.clone()]);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 
-        // Once the log adds it, a save drops the introduction.
         update(&path, |s| {
             s.log.append(Op::Add { name: "new".into(), key: pk(5) }, "lap", &key(1)).unwrap();
         })
@@ -1457,7 +1318,6 @@ mod tests {
         assert!(stored.introductions.is_empty());
         assert_eq!(stored.log.membership().unwrap().key_of("new"), Some(pk(5)));
 
-        // A tampered file is refused, not dropped, and never overwritten.
         let text = std::fs::read_to_string(&path).unwrap();
         let tampered = text.replacen("\"pi\"", "\"px\"", 1);
         assert_ne!(tampered, text);
@@ -1466,7 +1326,6 @@ mod tests {
         assert!(e.contains("invalid") && e.contains("membership.json"), "{e}");
         assert!(update(&path, |s| s.introductions.clear()).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), tampered);
-        // So is a held introduction that doesn't check.
         let mut v: Value = serde_json::from_str(&text).unwrap();
         v["introductions"] = json!([serde_json::to_value(Introduction::sign(&g, "z", pk(8), "nobody", &key(8))).unwrap()]);
         std::fs::write(&path, v.to_string()).unwrap();

@@ -1,37 +1,38 @@
 //! Kitty keyboard protocol emulation for the integrated terminal.
 //!
 //! vt100 ignores the protocol's sequences, so an inner app (zidane, helix, …)
-//! asking for it would never get an answer and would fall back to legacy
-//! encoding, where e.g. ctrl+m and Enter are the same `\r`. [`KittyState`]
-//! plugs into the parser as its [`vt100::Callbacks`]: vt100 hands every CSI it
-//! doesn't implement to `unhandled_csi` together with the live screen, which is
-//! exactly the hook needed to track the app's flag stacks (one per screen, as
-//! the spec requires) and to queue the replies to its `CSI ? u` queries (plus
-//! XTVERSION, which some apps require before they trust that reply).
+//! asking for it would fall back to legacy encoding, where e.g. ctrl+m and
+//! Enter are the same `\r`. [`KittyState`] is the parser's
+//! [`vt100::Callbacks`]: vt100 hands every CSI it doesn't implement to
+//! `unhandled_csi` with the live screen, which tracks the app's flag stacks
+//! (one per screen, bounded, evicting the oldest, as the spec asks) and queues
+//! the replies to `CSI ? u` and XTVERSION (OpenTUI apps trust the `? u` reply
+//! only after it) for the reader to write once `Parser::process` releases the
+//! lock. Only [`DISAMBIGUATE`] is implemented: the other levels need input the
+//! dashboard never receives, so they are masked off and queries report what is
+//! really in effect.
 //!
 //! Only honored when the outer terminal speaks the protocol too (probed by the
 //! dashboard at startup): otherwise devsandbox itself receives legacy bytes and
 //! could not produce the disambiguated encodings it would advertise.
+//! [`encode_key`] changes only the keys legacy encoding conflates; unmodified
+//! Enter/Tab/Backspace stay legacy, so typing `reset` works after a crashed app
+//! left the mode on.
 //!
 //! Spec: <https://sw.kovidgoyal.net/kitty/keyboard-protocol/>.
 //!
-//! Being the parser's only callbacks, [`KittyState`] also carries the OSC 52
-//! clipboard relay (see `copy_to_clipboard` below), which is not a kitty
-//! feature and works whether or not the emulation is on.
+//! Being the parser's only callbacks, [`KittyState`] also queues the child's
+//! OSC 52 copies (newest wins, still base64), whether or not the emulation is
+//! on. A copy over the dashboard's cap is dropped whole, since cut base64 can
+//! decode to broken UTF-8; OSC 52 reads go unanswered, since an app in a
+//! container must not read the host clipboard.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// "Disambiguate escape codes": the only enhancement we implement. The others
-/// need input the dashboard doesn't receive (release/repeat events, the
-/// shifted and base-layout keys, associated text), so they are masked off and
-/// queries report what is really in effect, as the spec asks.
 pub const DISAMBIGUATE: u8 = 0b1;
 
-/// Stack depth cap. The spec asks terminals to bound the stack and evict the
-/// oldest entry on overflow so a misbehaving app can't grow it forever.
 const MAX_DEPTH: usize = 16;
 
-/// One screen's flag stack. The top is the flags in effect; empty means none.
 #[derive(Debug, Default)]
 struct FlagStack(Vec<u8>);
 
@@ -40,7 +41,6 @@ impl FlagStack {
         self.0.last().copied().unwrap_or(0)
     }
 
-    /// `CSI > flags u`.
     fn push(&mut self, flags: u8) {
         if self.0.len() == MAX_DEPTH {
             self.0.remove(0);
@@ -48,14 +48,10 @@ impl FlagStack {
         self.0.push(flags & DISAMBIGUATE);
     }
 
-    /// `CSI < n u`: popping past the bottom just empties it (all flags reset).
     fn pop(&mut self, n: usize) {
         self.0.truncate(self.0.len().saturating_sub(n));
     }
 
-    /// `CSI = flags ; mode u`: 1 replaces, 2 sets bits, 3 clears bits of the
-    /// current entry. With nothing pushed it creates the entry, so the change
-    /// sticks the way it does on a real terminal's base entry.
     fn set(&mut self, flags: u8, mode: u16) {
         let flags = flags & DISAMBIGUATE;
         if self.0.is_empty() {
@@ -70,23 +66,12 @@ impl FlagStack {
     }
 }
 
-/// Per-session protocol state, owned by the session's `vt100::Parser`. Also
-/// queues the child's OSC 52 clipboard writes for the event loop to relay.
 #[derive(Debug, Default)]
 pub struct KittyState {
-    /// Whether to emulate at all (the outer terminal speaks the protocol).
-    /// When false every sequence is ignored and queries go unanswered, which
-    /// is what apps see from a terminal without support.
     enabled: bool,
     main: FlagStack,
     alt: FlagStack,
-    /// Replies to the child's queries, queued here because the callback runs
-    /// inside `Parser::process` under the parser lock; the reader thread takes
-    /// them afterwards and writes them to the PTY.
     replies: Vec<u8>,
-    /// The child's latest OSC 52 copy, still base64, waiting for the event
-    /// loop to relay it to the outer terminal. One slot: a newer copy
-    /// replaces an unrelayed one, as it would on the clipboard anyway.
     clipboard: Option<Vec<u8>>,
 }
 
@@ -95,7 +80,6 @@ impl KittyState {
         KittyState { enabled, ..KittyState::default() }
     }
 
-    /// Flags in effect for the main or the alternate screen.
     pub fn flags(&self, alternate_screen: bool) -> u8 {
         if alternate_screen {
             self.alt.current()
@@ -104,32 +88,19 @@ impl KittyState {
         }
     }
 
-    /// Drain the queued query replies.
     pub fn take_replies(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.replies)
     }
 
-    /// Take the queued clipboard copy (base64), if any.
     pub fn take_clipboard(&mut self) -> Option<Vec<u8>> {
         self.clipboard.take()
     }
 
-    /// Forget the alternate screen's stack. Called by the reader whenever the
-    /// child is back on the main screen: apps usually leave the alternate
-    /// screen without popping (a real terminal drops that stack with the
-    /// screen), and a stale entry must not leak into the next app to enter it.
     pub fn reset_alt(&mut self) {
         self.alt = FlagStack::default();
     }
 }
 
-/// Encode `key` for a child that enabled `flags`, or `None` when the legacy
-/// encoding ([`super::term::encode_key`]) is what the protocol mandates.
-/// Disambiguation only changes the keys legacy encoding conflates: Esc, and
-/// ctrl/alt/super chords of text keys (ctrl+m vs Enter, ctrl+[ vs Esc, ctrl+i
-/// vs Tab) become `CSI code;mods u`. Enter/Tab/Backspace stay legacy unless
-/// modified, per spec, so typing `reset` still works after a crashed app left
-/// the mode on; shift alone on a text key is just the shifted text.
 pub fn encode_key(key: KeyEvent, flags: u8) -> Option<Vec<u8>> {
     if flags & DISAMBIGUATE == 0 {
         return None;
@@ -141,7 +112,6 @@ pub fn encode_key(key: KeyEvent, flags: u8) -> Option<Vec<u8>> {
         KeyCode::Enter => 13,
         KeyCode::Tab => 9,
         KeyCode::Backspace => 127,
-        // crossterm folds shift+tab into BackTab; kitty reports it as tab+shift.
         KeyCode::BackTab => {
             mods |= SHIFT;
             9
@@ -150,7 +120,6 @@ pub fn encode_key(key: KeyEvent, flags: u8) -> Option<Vec<u8>> {
             if mods & !SHIFT == 0 {
                 return None;
             }
-            // The protocol reports the unshifted key plus the shift bit.
             if mods & SHIFT != 0 {
                 c.to_ascii_lowercase() as u32
             } else {
@@ -169,7 +138,6 @@ pub fn encode_key(key: KeyEvent, flags: u8) -> Option<Vec<u8>> {
 
 const SHIFT: u8 = 1;
 
-/// The spec's modifier bitfield (sent as value + 1).
 fn modifier_bits(m: KeyModifiers) -> u8 {
     [
         (KeyModifiers::SHIFT, SHIFT),
@@ -197,11 +165,6 @@ impl vt100::Callbacks for KittyState {
             return;
         }
         let param = |i: usize| params.get(i).and_then(|p| p.first()).copied();
-        // XTVERSION (`CSI > 0 q`). OpenTUI apps (zidane) only act on the
-        // `CSI ? u` reply once a terminal has identified itself this way, and
-        // real terminals answer it before `? u` because it is asked first. Only
-        // answered while emulating, so behind a legacy outer terminal the child
-        // sees exactly what it did before.
         if c == 'q' && i1 == Some(b'>') && param(0).unwrap_or(0) == 0 {
             let reply = format!("\x1bP>|devsandbox({})\x1b\\", env!("CARGO_PKG_VERSION"));
             self.replies.extend_from_slice(reply.as_bytes());
@@ -217,7 +180,6 @@ impl vt100::Callbacks for KittyState {
         };
         match i1 {
             Some(b'>') => stack.push(param(0).unwrap_or(0) as u8),
-            // `CSI < u` pops one; a 0 count means the default too.
             Some(b'<') => stack.pop(param(0).filter(|&n| n > 0).unwrap_or(1) as usize),
             Some(b'=') => stack.set(param(0).unwrap_or(0) as u8, param(1).unwrap_or(1)),
             Some(b'?') => {
@@ -228,15 +190,6 @@ impl vt100::Callbacks for KittyState {
         }
     }
 
-    /// OSC 52 write. vt100 has already checked `data` is base64, so it is
-    /// queued as is and relayed without decoding. Not gated by `enabled`:
-    /// that flag is about the outer terminal's keyboard protocol, which has
-    /// nothing to do with whether it accepts OSC 52. Ignored: the selector
-    /// `ty` (the relay always targets `c`), an empty payload (a "clear" with
-    /// nothing to report), and a payload over the dashboard's own copy cap,
-    /// dropped whole rather than cut since cut base64 can decode to broken
-    /// UTF-8. `paste_from_clipboard` (OSC 52 reads) is deliberately left
-    /// unanswered: an app in a container must not read the host clipboard.
     fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
         if data.is_empty() || data.len() > super::clipboard::MAX_COPY_BASE64 {
             return;
@@ -267,16 +220,17 @@ mod tests {
         assert_eq!(p.callbacks_mut().take_replies(), b"\x1b[?1u");
         p.process(b"\x1b[<u");
         assert_eq!(flags(&p), 0);
-        // Popping past the bottom is harmless.
+        p.process(b"\x1b[>1u\x1b[<0u");
+        assert_eq!(flags(&p), 0, "a 0 count pops one");
         p.process(b"\x1b[<5u");
-        assert_eq!(flags(&p), 0);
+        assert_eq!(flags(&p), 0, "popping past the bottom is harmless");
     }
 
     #[test]
     fn unsupported_flags_are_masked_off() {
         let mut p = parser(true);
-        // disambiguate | event types | alternate keys | all keys as escapes
-        p.process(b"\x1b[>15u\x1b[?u");
+        let disambiguate_event_types_alternate_keys_all_keys_as_escapes = b"\x1b[>15u\x1b[?u";
+        p.process(disambiguate_event_types_alternate_keys_all_keys_as_escapes);
         assert_eq!(flags(&p), DISAMBIGUATE);
         assert_eq!(p.callbacks_mut().take_replies(), b"\x1b[?1u");
         p.process(b"\x1b[>2u");
@@ -301,9 +255,8 @@ mod tests {
         let mut p = parser(true);
         p.process(b"\x1b[?1049h\x1b[>1u");
         assert_eq!(flags(&p), DISAMBIGUATE);
-        // Leaving without popping: the main screen never saw the push.
         p.process(b"\x1b[?1049l");
-        assert_eq!(flags(&p), 0);
+        assert_eq!(flags(&p), 0, "leaving without popping: the main screen never saw the push");
         p.callbacks_mut().reset_alt();
         p.process(b"\x1b[?1049h");
         assert_eq!(flags(&p), 0, "a stale alt stack must not leak into the next app");
@@ -319,9 +272,19 @@ mod tests {
     }
 
     #[test]
+    fn stack_overflow_evicts_the_oldest_entry() {
+        let mut p = parser(true);
+        p.process(b"\x1b[>1u");
+        for _ in 0..MAX_DEPTH {
+            p.process(b"\x1b[>0u");
+        }
+        p.process(format!("\x1b[<{}u", MAX_DEPTH - 1).as_bytes());
+        assert_eq!(flags(&p), 0, "the first push was evicted, not the newest");
+    }
+
+    #[test]
     fn xtversion_is_answered_before_the_flags_query() {
         let mut p = parser(true);
-        // OpenTUI's startup order: XTVERSION first, then the flags query.
         p.process(b"\x1b[>0q\x1b[?u");
         let want = format!("\x1bP>|devsandbox({})\x1b\\\x1b[?0u", env!("CARGO_PKG_VERSION"));
         assert_eq!(p.callbacks_mut().take_replies(), want.as_bytes());

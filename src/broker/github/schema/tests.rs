@@ -31,9 +31,6 @@ fn every_reachable_object_type_is_classified_once() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
-/// The object types an `Owned` type's path ends on: the object, or the
-/// possible types of the interface or union, `Denied` ones aside (they
-/// prune, so the owned object does).
 fn owners(ty: &'static str, path: &[&str]) -> Result<Vec<&'static str>, String> {
     let mut cur = ty;
     for f in path {
@@ -81,7 +78,6 @@ fn every_owned_path_resolves_to_a_repository_without_cycles() {
             }
         }
     }
-    // Every chain of owners ends on a `Repository`.
     fn visit<'a>(
         ty: &'a str,
         edges: &BTreeMap<&'a str, Vec<&'a str>>,
@@ -110,10 +106,6 @@ fn every_owned_path_resolves_to_a_repository_without_cycles() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
-/// Whether a `Free` type's own fields carry repository data can't be read
-/// off the schema. What can: the types listed as `CONTAINED` (repository
-/// data with no owner path) are only ever under an object placed
-/// otherwise, so a new path to one from a `Free` parent fails here.
 #[test]
 fn contained_types_are_reached_only_under_a_placed_owner() {
     let mut problems = Vec::new();
@@ -195,7 +187,6 @@ fn abstract_and_composite() {
     assert!(!is_list("Issue", "repository"));
 }
 
-/// The graph holds what the fence's own `node(id:)` lookup selects.
 #[test]
 fn the_graph_holds_the_node_query_fields() {
     assert_eq!(field_type("Query", "node"), Some("Node"));

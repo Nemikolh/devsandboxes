@@ -3,9 +3,9 @@
 //! row formatting live here as pure functions so they unit-test without
 //! docker; the listing and its parse are the daemon's (`instances.procs`,
 //! `runtime::procs`), asked for by `tui::poll` on the event loop's schedule.
+//! [`AGENT_NAMES`] are basenames, kept distinctive so an ordinary argument
+//! value never counts as an agent.
 
-/// One rendered process row, forest-ordered. `depth` drives the `\_ ` indent at
-/// render time; `pid` sits in the TREE gutter and `args` spans the rest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcRow {
     pub pid: String,
@@ -13,21 +13,12 @@ pub struct ProcRow {
     pub args: String,
 }
 
-/// Per-instance process state stored on [`App`](super::app::App). `Rows` is the
-/// forest for a running container; `Message` is a single dim placeholder row
-/// (not fetched yet, container not running, or a fetch error). `signalable` is
-/// true when the rows' pids are container-namespace (from `exec ps`), so the
-/// SIGTERM/SIGKILL shortcuts can target them; false for a host-side `top`
-/// fallback (see [`ProcList`](super::super::runtime::ProcList)). `sessions`:
-/// the helper's session count, `None` when it didn't answer a list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcState {
     Rows { rows: Vec<ProcRow>, signalable: bool, sessions: Option<SessionCount> },
     Message(String),
 }
 
-/// How many of an instance's helper sessions are running, and how many of
-/// those have no client attached: the Detail line and the tree badge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionCount {
     pub running: usize,
@@ -41,15 +32,8 @@ impl SessionCount {
     }
 }
 
-/// The `row` payload of a [`Node::Proc`](super::data::Node::Proc) that stands for
-/// a [`ProcState::Message`] placeholder rather than an index into a `Rows` vec.
 pub const MESSAGE_ROW: usize = usize::MAX;
 
-/// Known coding-agent command names. Matched against the basename of each
-/// whitespace-separated token in a process's args, so a bare `codex`, a
-/// `/usr/local/bin/codex`, and a `node …/claude` wrapper all count. Entries are
-/// basenames only (no paths, no extensions); keep them distinctive to avoid
-/// matching ordinary argument values.
 pub const AGENT_NAMES: &[&str] = &[
     "zidane",
     "claude",
@@ -68,10 +52,6 @@ pub const AGENT_NAMES: &[&str] = &[
     "copilot",
 ];
 
-/// True when a process's args name a known coding agent. Each whitespace token is
-/// reduced to its path basename (`/usr/local/bin/codex` → `codex`) and compared
-/// case-insensitively against [`AGENT_NAMES`]. Flag tokens (`-…`) are skipped so a
-/// value that happens to match can't false-positive off a flag.
 pub fn is_agent(args: &str) -> bool {
     args.split_whitespace()
         .filter(|tok| !tok.starts_with('-'))
@@ -81,13 +61,6 @@ pub fn is_agent(args: &str) -> bool {
         })
 }
 
-/// Build the process forest from parsed `(pid, ppid, args)` rows.
-///
-/// Roots are procs whose ppid is not itself a pid in the set (orphan ppids —
-/// e.g. the host init — become roots). Traversal is depth-first; a node's
-/// children are ordered by numeric pid when both parse, falling back to string
-/// order. `depth` is the tree depth (roots at 0). A visited set guards against
-/// cycles so a malformed ppid loop can't recurse forever.
 pub fn build_forest(rows: Vec<(String, String, String)>) -> Vec<ProcRow> {
     use std::collections::{BTreeSet, HashMap};
 
@@ -122,7 +95,7 @@ pub fn build_forest(rows: Vec<(String, String, String)>) -> Vec<ProcRow> {
     let mut stack: Vec<(&str, usize)> = roots.into_iter().rev().map(|pid| (pid, 0)).collect();
     while let Some((pid, depth)) = stack.pop() {
         if !visited.insert(pid) {
-            continue; // cycle guard
+            continue;
         }
         out.push(ProcRow {
             pid: pid.to_string(),
@@ -136,8 +109,6 @@ pub fn build_forest(rows: Vec<(String, String, String)>) -> Vec<ProcRow> {
         }
     }
 
-    // Any pid never reached (a pure ppid cycle with no external root) is emitted
-    // as a depth-0 node so no process silently vanishes.
     for (pid, _, arg) in &rows {
         if visited.insert(pid.as_str()) {
             out.push(ProcRow { pid: pid.clone(), depth: 0, args: arg.clone() });
@@ -146,27 +117,16 @@ pub fn build_forest(rows: Vec<(String, String, String)>) -> Vec<ProcRow> {
     out
 }
 
-/// The gutter label of a run row (docs/architecture/dashboard/tabs-and-actions.md, "Process layer"): not a pid,
-/// so the signal shortcuts and the agent count skip it.
 pub const RUN_PID: &str = "run";
 
-/// The gutter label of a session row: not a pid either; `a`/`enter`
-/// attach it, `K` ends it ([`session_id`]).
 pub const SESSION_PID: &str = "session";
 
-/// Runs shown under an instance's processes, newest kept.
 pub const MAX_RUN_ROWS: usize = 5;
 
-/// Rows for the last [`MAX_RUN_ROWS`] of `runs` (oldest first, as
-/// `instances.procs` answers them), after the process forest: `run` in the
-/// gutter, the run minus its start time as args.
 pub fn run_rows(runs: &[crate::runtime::procs::Run]) -> Vec<ProcRow> {
     runs[runs.len().saturating_sub(MAX_RUN_ROWS)..].iter().map(run_row).collect()
 }
 
-/// One instance's `instances.procs` entry as the tree shows it: the process
-/// forest then its runs (docs/architecture/dashboard/tabs-and-actions.md, "Process layer"), or why there's none
-/// as a placeholder row.
 pub fn proc_state(entry: crate::serve::api::InstanceProcs) -> ProcState {
     use crate::serve::api::InstanceProcs;
     match entry {
@@ -184,9 +144,6 @@ pub fn proc_state(entry: crate::serve::api::InstanceProcs) -> ProcState {
     }
 }
 
-/// Rows for the running `sessions` (attached or not), after the runs:
-/// `session` in the gutter, `<id> attached|detached <argv>` as args. Ended
-/// and `lost` ones can't be attached, so aren't rows.
 pub fn session_rows(sessions: &[crate::runtime::procs::Session]) -> Vec<ProcRow> {
     sessions
         .iter()
@@ -202,13 +159,10 @@ pub fn session_rows(sessions: &[crate::runtime::procs::Session]) -> Vec<ProcRow>
         .collect()
 }
 
-/// The session id of a [`session_rows`] row (its args' first word), `None`
-/// for any other row.
 pub fn session_id(row: &ProcRow) -> Option<&str> {
     (row.pid == SESSION_PID).then(|| row.args.split(' ').next()).flatten().filter(|id| !id.is_empty())
 }
 
-/// `<id> <state> <argv…>`: the line as the helper printed it, start time left out.
 fn run_row(run: &crate::runtime::procs::Run) -> ProcRow {
     let mut args = [run.id.as_str(), run.state.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
     if !run.argv.is_empty() {
@@ -249,8 +203,6 @@ mod tests {
         assert!(run_rows(&[]).is_empty());
     }
 
-    /// A wire entry becomes the forest plus its run rows, or the error as the
-    /// placeholder the tree showed before the daemon fetched them.
     #[test]
     fn wire_entries_become_proc_states() {
         use crate::serve::api::{InstanceProcs, Process, ProcsListing};
@@ -305,8 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn build_forest_nests_children_under_parents() {
-        // ppid 0 is not in the set, so pid 1 is the only root.
+    fn build_forest_nests_children_under_parents_in_numeric_pid_order() {
         let rows = vec![
             row("1", "0", "init"),
             row("10", "1", "b"),
@@ -318,7 +269,6 @@ mod tests {
             forest,
             vec![
                 ProcRow { pid: "1".into(), depth: 0, args: "init".into() },
-                // children of 1 ordered by numeric pid: 5 before 10.
                 ProcRow { pid: "5".into(), depth: 1, args: "a".into() },
                 ProcRow { pid: "11".into(), depth: 2, args: "a-child".into() },
                 ProcRow { pid: "10".into(), depth: 1, args: "b".into() },
@@ -328,24 +278,21 @@ mod tests {
 
     #[test]
     fn build_forest_multiple_orphan_ppids_are_roots() {
-        // Neither ppid (0, 99) is a known pid, so both procs are roots.
         let rows = vec![row("7", "99", "g"), row("3", "0", "a")];
         let forest = build_forest(rows);
         let pids: Vec<&str> = forest.iter().map(|r| r.pid.as_str()).collect();
-        assert_eq!(pids, vec!["3", "7"]); // numeric root order
+        assert_eq!(pids, vec!["3", "7"], "numeric root order");
         assert!(forest.iter().all(|r| r.depth == 0));
     }
 
     #[test]
     fn build_forest_survives_a_cycle() {
-        // 1→2→1 is a cycle with no external root; the visited set stops it and
-        // both nodes still appear exactly once.
         let rows = vec![row("1", "2", "a"), row("2", "1", "b")];
         let forest = build_forest(rows);
         assert_eq!(forest.len(), 2);
         let pids: std::collections::BTreeSet<&str> =
             forest.iter().map(|r| r.pid.as_str()).collect();
-        assert_eq!(pids, ["1", "2"].into_iter().collect());
+        assert_eq!(pids, ["1", "2"].into_iter().collect(), "each node of a rootless cycle appears once");
     }
 
     #[test]
@@ -357,9 +304,8 @@ mod tests {
     fn is_agent_matches_bare_name_and_path_and_wrapper() {
         assert!(is_agent("codex"));
         assert!(is_agent("/usr/local/bin/codex --resume"));
-        // node/python wrappers: the script token is what matches.
         assert!(is_agent("node /opt/claude-code/dist/claude"));
-        assert!(is_agent("CLAUDE")); // case-insensitive
+        assert!(is_agent("CLAUDE"), "case-insensitive");
         assert!(is_agent("codex exec"));
     }
 
@@ -368,10 +314,8 @@ mod tests {
         assert!(!is_agent(""));
         assert!(!is_agent("/sbin/init"));
         assert!(!is_agent("node server.js"));
-        // A basename must equal an agent name, not merely contain it.
-        assert!(!is_agent("claudette"));
+        assert!(!is_agent("claudette"), "a basename must equal an agent name, not merely contain it");
         assert!(!is_agent("/opt/gemini-tools/run"));
-        // A flag token that spells an agent name is not the process.
-        assert!(!is_agent("mytool --amp"));
+        assert!(!is_agent("mytool --amp"), "a flag token that spells an agent name is not the process");
     }
 }

@@ -16,8 +16,6 @@ fn repo(id: u64, full_name: &str, private: bool) -> Value {
     json!({ "id": id, "full_name": full_name, "private": private })
 }
 
-/// `o/r` is the pinned 42, `cli/cli` public, `x/y` private; anything else
-/// unresolved.
 fn lookup(asked: &RefCell<Vec<Vec<String>>>) -> impl Fn(&[String]) -> BTreeMap<String, Visible> + '_ {
     move |repos: &[String]| {
         asked.borrow_mut().push(repos.to_vec());

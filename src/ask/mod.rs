@@ -1,6 +1,10 @@
 //! Interactive questions on stderr: a select list, a checklist and a
 //! review (a fold tree above a select), redrawn in place in raw mode, with a plain
 //! line-read fallback off a terminal. See docs/architecture/cli-prompts.md.
+//!
+//! Every prompt leaves one summary line on stderr; a review keeps its tree's
+//! roots collapsed above it. `Raw` restores the terminal on drop, `?` errors
+//! and panics included, and an answered widget is erased before returning.
 
 pub mod fold;
 pub mod multi;
@@ -22,8 +26,6 @@ pub use review::Review;
 pub use select::{Choice, Outcome, Select};
 pub use style::Style;
 
-/// The widgets' input, so their state machines are tested without
-/// crossterm events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Up,
@@ -44,8 +46,6 @@ pub enum Answer {
     Cancelled,
 }
 
-/// What a widget draws: `body` scrolls to keep `focus` in view when the
-/// terminal is short, `foot` (the question and choices) always shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub body: Vec<String>,
@@ -55,7 +55,6 @@ pub struct Frame {
 
 trait Widget {
     type Outcome;
-    /// `None` while the question is still open.
     fn key(&mut self, key: Key) -> Option<Self::Outcome>;
     fn frame(&self, style: Style) -> Frame;
 }
@@ -104,8 +103,6 @@ impl Widget for Multi {
     }
 }
 
-/// Ask `question` with `choices`, `default` preselected. Leaves one
-/// summary line on stderr.
 pub fn select(question: &str, choices: &[Choice], default: usize) -> Result<Answer> {
     let style = Style::detect();
     let mut widget = Select::new(question, choices.to_vec(), default);
@@ -118,8 +115,6 @@ pub fn select(question: &str, choices: &[Choice], default: usize) -> Result<Answ
     }
 }
 
-/// Show `tree` above the question. Once answered, scrollback keeps the
-/// tree's roots collapsed (one line each) and the summary line.
 pub fn review(tree: Vec<Node>, question: &str, choices: &[Choice], default: usize) -> Result<Answer> {
     let style = Style::detect();
     let mut widget = Review::new(tree, Select::new(question, choices.to_vec(), default));
@@ -140,9 +135,6 @@ pub fn review(tree: Vec<Node>, question: &str, choices: &[Choice], default: usiz
     }
 }
 
-/// Ask `question` with `choices` to check, `checked` checked at first;
-/// the checked indexes, ascending, or `None` on a cancel. Leaves one
-/// summary line on stderr.
 pub fn multi(question: &str, choices: &[Choice], checked: &[bool]) -> Result<Option<Vec<usize>>> {
     let style = Style::detect();
     let mut widget = Multi::new(question, choices.to_vec(), checked);
@@ -156,7 +148,6 @@ pub fn multi(question: &str, choices: &[Choice], checked: &[bool]) -> Result<Opt
     Ok(picked)
 }
 
-/// `a, b`, or `none` for an empty answer.
 fn checked_labels(choices: &[Choice], picked: &[usize]) -> String {
     if picked.is_empty() {
         return "none".to_string();
@@ -178,7 +169,6 @@ fn picked_label(choices: &[Choice], outcome: Outcome) -> Option<&str> {
     }
 }
 
-/// `? question › answer`; a cancel is the whole line dimmed.
 fn summary(question: &str, picked: Option<&str>, style: Style) -> String {
     match picked {
         Some(label) => format!("{} {} › {}", style.accent("?"), style.heading(question), style.accent(label)),
@@ -186,9 +176,6 @@ fn summary(question: &str, picked: Option<&str>, style: Style) -> String {
     }
 }
 
-/// Raw mode, hidden cursor and no autowrap (so a long line is clipped and
-/// the redraw's line count stays true) until dropped, `?` and panics
-/// included.
 struct Raw;
 
 impl Raw {
@@ -211,9 +198,6 @@ impl Drop for Raw {
     }
 }
 
-/// Run `widget` in place; `None` when this isn't an interactive terminal
-/// (the caller falls back to the plain prompt). The widget is erased
-/// before returning.
 fn interactive<W: Widget>(widget: &mut W, style: Style) -> Result<Option<W::Outcome>> {
     let dumb = std::env::var("TERM").is_ok_and(|t| t == "dumb");
     if dumb || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
@@ -224,11 +208,7 @@ fn interactive<W: Widget>(widget: &mut W, style: Style) -> Result<Option<W::Outc
     let mut drawn = 0;
     let mut top = 0;
     let outcome = loop {
-        // A pty nobody sized reports 0 rows: draw unclamped.
-        let height = match terminal::size() {
-            Ok((_, rows)) if rows > 0 => usize::from(rows),
-            _ => usize::MAX,
-        };
+        let height = drawable_rows(terminal::size());
         let frame = widget.frame(style);
         let (lines, next_top) = visible(&frame, height, top);
         top = next_top;
@@ -257,8 +237,13 @@ fn interactive<W: Widget>(widget: &mut W, style: Style) -> Result<Option<W::Outc
     Ok(Some(outcome))
 }
 
-/// Back to the first drawn line and clear down. Guarded: `MoveUp(0)` is
-/// `CSI 0 A`, which terminals read as one line up.
+fn drawable_rows(size: std::io::Result<(u16, u16)>) -> usize {
+    match size {
+        Ok((_, rows)) if rows > 0 => usize::from(rows),
+        _ => usize::MAX,
+    }
+}
+
 fn erase(err: &mut impl Write, drawn: usize) -> Result<()> {
     if drawn == 0 {
         return Ok(());
@@ -271,8 +256,6 @@ fn erase(err: &mut impl Write, drawn: usize) -> Result<()> {
     Ok(())
 }
 
-/// The lines that fit in `height`: the whole foot, and a window of the
-/// body kept around its focus; returns the window's new top.
 fn visible(frame: &Frame, height: usize, top: usize) -> (Vec<String>, usize) {
     let room = height.saturating_sub(frame.foot.len());
     let top = window(frame.body.len(), room, frame.focus, top);
@@ -281,8 +264,6 @@ fn visible(frame: &Frame, height: usize, top: usize) -> (Vec<String>, usize) {
     (lines, top)
 }
 
-/// Scrolls only as far as needed to show `focus`; with no focus the
-/// window stays put.
 fn window(len: usize, room: usize, focus: Option<usize>, top: usize) -> usize {
     if len <= room {
         return 0;
@@ -325,17 +306,19 @@ fn plain_select(select: &Select, style: Style) -> Result<Answer> {
     std::io::stderr().flush()?;
     let mut line = String::new();
     let read = std::io::stdin().lock().read_line(&mut line)?;
-    // A terminal echoed the newline; piped input didn't.
-    if read == 0 || !std::io::stdin().is_terminal() {
-        eprintln!();
-    }
+    end_unechoed_line(read);
     if read == 0 {
         return Ok(Answer::Cancelled);
     }
     parse_plain(&line, choices, select.cursor()).map(Answer::Picked)
 }
 
-/// Asks again after an invalid answer: a typo shouldn't end the command.
+fn end_unechoed_line(read: usize) {
+    if read == 0 || !std::io::stdin().is_terminal() {
+        eprintln!();
+    }
+}
+
 fn plain_multi(multi: &Multi, style: Style) -> Result<Option<Vec<usize>>> {
     for line in plain_multi_lines(multi, style) {
         eprintln!("{line}");
@@ -345,10 +328,7 @@ fn plain_multi(multi: &Multi, style: Style) -> Result<Option<Vec<usize>>> {
         std::io::stderr().flush()?;
         let mut line = String::new();
         let read = std::io::stdin().lock().read_line(&mut line)?;
-        // A terminal echoed the newline; piped input didn't.
-        if read == 0 || !std::io::stdin().is_terminal() {
-            eprintln!();
-        }
+        end_unechoed_line(read);
         if read == 0 {
             return Ok(None);
         }
@@ -368,9 +348,6 @@ fn plain_multi_lines(multi: &Multi, style: Style) -> Vec<String> {
     lines
 }
 
-/// Empty keeps `checked`; else exactly the listed set, each item a
-/// 1-based number or a label (case-insensitive), split on commas and
-/// whitespace.
 fn parse_plain_multi(input: &str, choices: &[Choice], checked: &[bool]) -> Result<Vec<usize>> {
     let items: Vec<&str> = input.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
     if items.is_empty() {
@@ -401,7 +378,6 @@ fn plain_lines(select: &Select, style: Style) -> Vec<String> {
     lines
 }
 
-/// Empty is the default; else a 1-based number or a hotkey.
 fn parse_plain(input: &str, choices: &[Choice], default: usize) -> Result<usize> {
     let input = input.trim();
     if input.is_empty() {
@@ -507,6 +483,26 @@ mod tests {
         assert_eq!(visible(&frame, 5, 0), (vec!["3".into(), "4".into(), "5".into(), "q".into(), "c".into()], 3));
         let frame = Frame { focus: None, ..frame };
         assert_eq!(visible(&frame, 5, 1).0[0], "1");
+    }
+
+    #[test]
+    fn an_unsized_pty_draws_unclamped() {
+        assert_eq!(drawable_rows(Ok((80, 0))), usize::MAX);
+        assert_eq!(drawable_rows(Err(std::io::Error::other("no tty"))), usize::MAX);
+        assert_eq!(drawable_rows(Ok((80, 24))), 24);
+    }
+
+    #[test]
+    fn erase_never_emits_a_zero_line_move_up() {
+        let erased = |drawn| {
+            let mut out = Vec::new();
+            erase(&mut out, drawn).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(erased(0), "");
+        assert!(!erased(1).contains('A'));
+        assert!(erased(3).contains("\x1b[2A"));
+        assert!(!erased(3).contains("\x1b[0A"));
     }
 
     #[test]

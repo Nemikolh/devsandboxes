@@ -29,7 +29,6 @@ use crate::serve::proto::Response;
 
 pub(super) const QUESTION: &str = "Update these to work under identity = \"host\"?";
 
-/// [`QUESTION`]'s answers, in [`CHOICES`]' order.
 pub(super) fn choices() -> Vec<ask::Choice> {
     vec![
         ask::Choice::new("Update").hotkey('u'),
@@ -40,34 +39,23 @@ pub(super) fn choices() -> Vec<ask::Choice> {
 
 const CHOICES: [Choice; 3] = [Choice::Update, Choice::Keep, Choice::Skip];
 
-/// Skip, preselected and a cancel's answer: nothing written.
 const SKIP: usize = 2;
 
-/// One config root to ask about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Ask {
     pub root: PathBuf,
-    /// Where `root` is (`None`: here); the calls go there.
     pub machine: Option<String>,
     pub scope: Scope,
 }
 
-/// Which of a root's findings count (un-acked ones only, always).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Scope {
-    /// Those applying to one of these sandboxes.
     Sandboxes(Vec<String>),
-    /// Those applying to any sandbox (`--all`; an unused template's aren't
-    /// a verb's business).
     Used,
-    /// Every one, an unused template's included: the dashboard's offer.
     All,
-    /// These ids: what the dashboard's verb modal showed (a sandbox row's
-    /// notes), so an answer never touches a finding it didn't list.
     Ids(Vec<String>),
 }
 
-/// `config.findings`' answer, as far as the prompt reads it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Findings {
@@ -90,11 +78,10 @@ struct Finding {
 }
 
 impl Finding {
-    /// As the dashboard's Detail reads it (`snapshot::identity_notes`).
     fn line(&self) -> String {
         match &self.edit {
             Some(edit) => edit.clone(),
-            None => format!("{}: {} = \"{}\" is under /root (fix by hand)", self.table, self.key, self.value),
+            None => crate::config_identity::by_hand_line(&self.table, &self.key, &self.value),
         }
     }
 
@@ -109,8 +96,6 @@ impl Finding {
     }
 }
 
-/// One root's findings to ask about: plain data, so the dashboard's modal
-/// can hold it until answered.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Group {
     root: PathBuf,
@@ -122,7 +107,6 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    /// The file as messages name it: a machine's as `m:<path>`.
     fn label(&self) -> String {
         match &self.machine {
             Some(m) => format!("{m}:{}", self.file.display()),
@@ -130,8 +114,6 @@ impl Group {
         }
     }
 
-    /// A TOML group here, `(id, edit line)` per finding: the dashboard's
-    /// tests.
     #[cfg(test)]
     pub(crate) fn sample(root: &str, findings: &[(&str, &str)]) -> Group {
         let findings = findings
@@ -172,8 +154,6 @@ fn choice(answer: ask::Answer) -> Choice {
     }
 }
 
-/// Ask about `asks`' findings, on a TTY only, and do what was answered.
-/// `Err` only for a file changed while asking: the user re-runs.
 pub(super) fn prompt(asks: Vec<Ask>, call: &mut Call, ui: &mut Ui) -> Result<()> {
     if !ui.tty {
         return Ok(());
@@ -187,9 +167,6 @@ pub(super) fn prompt(asks: Vec<Ask>, call: &mut Call, ui: &mut Ui) -> Result<()>
     answer(&groups, choice, call, &mut *ui.say)
 }
 
-/// Do what was answered for each group, saying what came of it. `Err` only
-/// for a file changed since its findings were read (`conflict`): nothing
-/// more is written and the verb that asked isn't sent.
 pub(crate) fn answer(groups: &[Group], choice: Choice, call: &mut Call, say: &mut dyn FnMut(&str)) -> Result<()> {
     for group in groups {
         match choice {
@@ -201,8 +178,6 @@ pub(crate) fn answer(groups: &[Group], choice: Choice, call: &mut Call, say: &mu
     Ok(())
 }
 
-/// Each root's un-acked findings in scope; a root whose findings can't be
-/// had (an older daemon, a bad config, an unreachable machine) is left out.
 pub(crate) fn gather(asks: Vec<Ask>, call: &mut Call) -> Vec<Group> {
     let mut groups = Vec::new();
     for ask in asks {
@@ -225,8 +200,6 @@ pub(crate) fn gather(asks: Vec<Ask>, call: &mut Call) -> Vec<Group> {
     groups
 }
 
-/// What the prompt shows above [`QUESTION`], a line each: per group, the
-/// file (in bold), then its findings indented.
 pub(crate) fn listing(groups: &[Group], style: Style) -> Vec<String> {
     let mut out = Vec::new();
     for g in groups {
@@ -241,7 +214,6 @@ pub(crate) fn listing(groups: &[Group], style: Style) -> Vec<String> {
     out
 }
 
-/// `u`: every finding with an edit, rewritten.
 fn update(g: &Group, call: &mut Call, say: &mut dyn FnMut(&str)) -> Result<()> {
     let ids: Vec<&str> = g.findings.iter().filter(|f| f.edit.is_some()).map(|f| f.id.as_str()).collect();
     if ids.is_empty() {
@@ -251,9 +223,6 @@ fn update(g: &Group, call: &mut Call, say: &mut dyn FnMut(&str)) -> Result<()> {
     migrate(g, json!({ "ids": ids, "fileHash": g.file_hash }), call, say)
 }
 
-/// `c`: acked, but a root user in TOML, which is kept in the file
-/// (`identity = "image"`, the finding gone for good). YAML isn't rewritten:
-/// its root user is acked too.
 fn keep(g: &Group, call: &mut Call, say: &mut dyn FnMut(&str)) -> Result<()> {
     let (users, others): (Vec<&Finding>, Vec<&Finding>) =
         g.findings.iter().partition(|f| f.kind == "root-user" && !g.yaml);
@@ -277,7 +246,6 @@ fn keep(g: &Group, call: &mut Call, say: &mut dyn FnMut(&str)) -> Result<()> {
     Ok(())
 }
 
-/// `config.migrate` and its report.
 fn migrate(g: &Group, params: Value, call: &mut Call, say: &mut dyn FnMut(&str)) -> Result<()> {
     let warn = |why: &str| format!("warning: could not update {}: {why}", g.label());
     match call("config.migrate", g.params(params)).map(reply) {
@@ -290,7 +258,6 @@ fn migrate(g: &Group, params: Value, call: &mut Call, say: &mut dyn FnMut(&str))
         Ok(Reply::Err(e)) if e.code == "conflict" => {
             bail!("{} changed while you were asked; nothing written, run the command again", g.label())
         }
-        // YAML: the message is the edits to make by hand.
         Ok(Reply::Err(e)) if e.code == "unsupported" => say(&format!("{}: {}", g.label(), e.message)),
         Ok(Reply::Err(e)) => say(&warn(&e.message)),
         Ok(Reply::Old(why)) => say(&warn(&why)),
@@ -299,8 +266,6 @@ fn migrate(g: &Group, params: Value, call: &mut Call, say: &mut dyn FnMut(&str))
     Ok(())
 }
 
-/// `updated devsandboxes.toml (5 edits); now drifted: web, web-2 →
-/// devsandbox rebuild <name>`; a machine's instances qualified.
 fn updated(file: &Path, edits: u64, drifted: &[String], machine: Option<&str>) -> String {
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
     let edits = if edits == 1 { "1 edit".to_string() } else { format!("{edits} edits") };
@@ -318,9 +283,6 @@ fn updated(file: &Path, edits: u64, drifted: &[String], machine: Option<&str>) -
     line
 }
 
-/// The calls the prompt makes, answered in this process by the API's own
-/// method table (`serve::api::call`, `state.toml` at `State::path`): what
-/// [`prompt`] goes through when no daemon is reachable.
 pub(super) fn local_call(method: &str, params: Value) -> Result<Response> {
     if !matches!(method, "config.findings" | "config.migrate" | "config.ack" | "instances.resolve") {
         bail!("`{method}` needs devsandbox serve");
@@ -332,11 +294,6 @@ pub(super) fn local_call(method: &str, params: Value) -> Result<Response> {
     })
 }
 
-/// What to ask about before `verb` runs in-process, from what's known
-/// before its own prompts: `run`'s sandbox when named (with none, the
-/// in-process pick comes later and `run`'s warning covers it), the sandboxes
-/// an instance name can mean (`instances.resolve` over the local state), the
-/// whole root for `--all`. `run --json` asks nothing.
 pub(super) fn local_asks(verb: &CliVerb, root: &Path, fed: &Fed, call: &mut Call) -> Result<Vec<Ask>> {
     let here = |scope| vec![Ask { root: root.to_path_buf(), machine: None, scope }];
     let bare = |name: &str| -> Result<String> { Ok(if fed.machines { parse_name(name)?.1 } else { name.to_string() }) };
@@ -371,6 +328,53 @@ mod tests {
         assert_eq!(choice(ask::Answer::Picked(1)), Choice::Keep);
         assert_eq!(choice(ask::Answer::Picked(SKIP)), Choice::Skip);
         assert_eq!(choice(ask::Answer::Cancelled), Choice::Skip);
+    }
+
+    fn finding(id: &str, sandboxes: &[&str], acked: bool) -> Finding {
+        Finding {
+            id: id.into(),
+            table: "sandbox.web".into(),
+            kind: "root-target".into(),
+            key: "mounts".into(),
+            value: "/root/x".into(),
+            edit: None,
+            sandboxes: sandboxes.iter().map(|s| s.to_string()).collect(),
+            acked,
+        }
+    }
+
+    #[test]
+    fn scopes_decide_which_unacked_findings_count() {
+        let used = finding("a", &["web"], false);
+        let unused_template = finding("b", &[], false);
+        let acked = finding("c", &["web"], true);
+        let sandboxes = Scope::Sandboxes(vec!["web".into()]);
+        let other_sandbox = Scope::Sandboxes(vec!["api".into()]);
+        let only_the_unused_template = Scope::Ids(vec!["b".into()]);
+        for (scope, want) in [
+            (&sandboxes, [true, false, false]),
+            (&other_sandbox, [false, false, false]),
+            (&Scope::Used, [true, false, false]),
+            (&Scope::All, [true, true, false]),
+            (&only_the_unused_template, [false, true, false]),
+        ] {
+            let got = [used.counts(scope), unused_template.counts(scope), acked.counts(scope)];
+            assert_eq!(got, want, "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_finding_without_an_edit_is_left_to_fix_by_hand() {
+        let mut f = finding("a", &["web"], false);
+        assert_eq!(f.line(), "sandbox.web: mounts = \"/root/x\" is under /root (fix by hand)");
+        f.edit = Some("sandbox.web: mounts /root/x → /home/x".into());
+        assert_eq!(f.line(), "sandbox.web: mounts /root/x → /home/x");
+    }
+
+    #[test]
+    fn the_local_call_answers_only_the_prompts_methods() {
+        let err = local_call("instances.list", json!({})).unwrap_err().to_string();
+        assert!(err.contains("needs devsandbox serve"), "{err}");
     }
 
     #[test]

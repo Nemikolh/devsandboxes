@@ -3,25 +3,30 @@
 //! `#[test_utils::helper_test]` / `#[test_utils::host_test]`, which expand to
 //! a call to [`gated`].
 //!
-//! "Docker" tests run against the runtime `DEVSANDBOX_RUNTIME` selects
-//! (`runtime::backend()`), so CI runs the same tests under podman too; they
-//! drive it through [`runtime_cmd`], never a hardcoded `docker`. A test about
-//! a docker-only mechanism says so (`#[docker_test(docker_only)]`) and is not
-//! applicable elsewhere.
+//! "Docker" tests run against the runtime `DEVSANDBOX_RUNTIME` selects, so CI
+//! runs the same tests under podman too; they drive it through
+//! [`runtime_cmd`], never a hardcoded `docker`. A docker-only mechanism is
+//! out of scope elsewhere, so under another runtime it passes instead of
+//! being skipped or failing.
+//!
+//! An unmet need skips the test locally but fails it on CI (keyed on the `CI`
+//! env var, which runners set by themselves): a skip there would silently hide
+//! the only end-to-end coverage, and no workflow edit can turn it into a no-op.
+//!
+//! [`share_runtime_dirs`] links a child's own `XDG_*` dirs to the runtime's
+//! state, because rootless podman keeps its storage and pause process there:
+//! a fresh pair means an empty store owned by subuids the test's cleanup can't
+//! delete. The user bus (`$XDG_RUNTIME_DIR/bus`) is linked too when present:
+//! podman's systemd cgroup manager talks to it. Removing the child's dirs
+//! removes only the links.
 
 use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::process::Command;
 
-/// An environment requirement a gated test declares.
 pub enum Need {
-    /// `<runtime> info` succeeds for the selected runtime.
     Runtime,
-    /// The selected runtime is docker. Checked before the other needs: under
-    /// another runtime the test is out of scope, not skipped, so it passes on
-    /// CI's podman job instead of failing it.
     DockerOnly,
-    /// A devsbd helper for the host arch is embedded (`scripts/build-devsbd.sh`).
     Helper,
 }
 
@@ -32,7 +37,6 @@ impl Need {
                 let up = matches!(runtime_cmd().arg("info").output(), Ok(o) if o.status.success());
                 (!up).then_some("container runtime unavailable")
             }
-            // Handled by `gated` before anything else.
             Need::DockerOnly => None,
             Need::Helper => {
                 use crate::devsbd::{Arch, hash};
@@ -42,8 +46,6 @@ impl Need {
     }
 }
 
-/// Run a gated test: skip (see [`skip`]) on the first unmet need, else run
-/// `body` and treat its `Err(why)` the same way.
 pub fn gated<E: Display>(test: &str, needs: &[Need], body: impl FnOnce() -> Result<(), E>) {
     let runtime = crate::runtime::backend().name();
     if needs.iter().any(|n| matches!(n, Need::DockerOnly)) && runtime != "docker" {
@@ -57,21 +59,10 @@ pub fn gated<E: Display>(test: &str, needs: &[Need], body: impl FnOnce() -> Resu
     }
 }
 
-/// A command for the selected runtime's CLI (`docker`, `podman`, …), what
-/// gated tests drive containers with.
 pub fn runtime_cmd() -> Command {
     Command::new(crate::runtime::backend().bin())
 }
 
-/// Give a test child that runs with its own `XDG_DATA_HOME` (`data`) and
-/// `XDG_RUNTIME_DIR` (`runtime`) the runtime's own state back. Rootless
-/// podman keeps its storage and its pause process under those dirs, so a
-/// fresh pair would mean an empty store owned by subuids (that the test's
-/// cleanup can't delete) and a second user namespace. Under podman this
-/// links `data/containers` and `runtime/{containers,libpod}` to the
-/// parent's, plus the user bus (`$XDG_RUNTIME_DIR/bus`) when there is one:
-/// podman's systemd cgroup manager talks to it. Docker needs nothing.
-/// Removing the child's dirs removes only the links.
 #[cfg(unix)]
 pub fn share_runtime_dirs(data: &std::path::Path, runtime: &std::path::Path) {
     use std::os::unix::fs::{DirBuilderExt, symlink};
@@ -85,7 +76,6 @@ pub fn share_runtime_dirs(data: &std::path::Path, runtime: &std::path::Path) {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let mut lines = text.lines().map(std::path::Path::new);
     let (Some(graph), Some(run)) = (lines.next(), lines.next()) else { panic!("podman info: {text}") };
-    // `<data>/containers/storage` and `<run dir>/containers` by default.
     let (Some(store), Some(run_dir)) = (graph.parent(), run.parent()) else { panic!("podman info: {text}") };
     symlink(store, data.join("containers")).unwrap();
     for name in ["containers", "libpod"] {
@@ -96,22 +86,12 @@ pub fn share_runtime_dirs(data: &std::path::Path, runtime: &std::path::Path) {
     }
 }
 
-/// Run `body`, then `cleanup` even if `body` panicked, then re-raise the panic
-/// or return `body`'s value. Container tests use it to always remove what they
-/// started. `body` comes last so it reads as a trailing block.
 pub fn with_cleanup<T>(cleanup: impl FnOnce(), body: impl FnOnce() -> T) -> T {
     let result = catch_unwind(AssertUnwindSafe(body));
     cleanup();
     result.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
-/// Skip an environment-gated test locally, but fail it on CI.
-///
-/// Docker/helper-gated tests skip on dev machines that lack docker, network or
-/// a built helper. On CI a skip would silently hide the only real end-to-end
-/// coverage, so there it panics instead. Keyed on the `CI` env var, which
-/// GitHub Actions (and most other CI systems) sets on every runner by itself,
-/// so no edit to the workflow file can quietly turn these tests into no-ops.
 fn skip(test: &str, why: &str) {
     if on_ci() {
         panic!("{test}: {why}; environment-gated tests must never skip on CI (`CI` is set)");
@@ -120,5 +100,32 @@ fn skip(test: &str, why: &str) {
 }
 
 fn on_ci() -> bool {
-    std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+    ci_flag(std::env::var("CI").ok().as_deref())
+}
+
+fn ci_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ci_flag_treats_unset_empty_zero_and_false_as_not_ci() {
+        for off in [None, Some(""), Some("0"), Some("false"), Some("FALSE")] {
+            assert!(!ci_flag(off), "{off:?}");
+        }
+        for on in ["1", "true", "yes"] {
+            assert!(ci_flag(Some(on)), "{on}");
+        }
+    }
+
+    #[test]
+    fn with_cleanup_runs_cleanup_when_body_panics() {
+        let ran = std::cell::Cell::new(false);
+        let outcome = catch_unwind(AssertUnwindSafe(|| with_cleanup(|| ran.set(true), || panic!("body"))));
+        assert!(outcome.is_err());
+        assert!(ran.get());
+    }
 }

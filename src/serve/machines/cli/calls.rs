@@ -1,14 +1,18 @@
 //! CLI re-runs on a machine (docs/architecture/daemon/machines.md, *The
-//! CLI*; fleet plan decision 15): API calls through this host's daemon with
-//! `machine` set (the quick calls, `machines::forward::QUICK`), which go
-//! over the machine's link and its trust table, never a `devsandbox …` run
-//! there; printed by the local commands' own render fns so the output reads
-//! as theirs. What has no such call yet is refused ([`refusal`]).
+//! CLI*): API calls through this host's daemon with `machine` set (the quick
+//! calls, `machines::forward::QUICK`), which go over the machine's link and
+//! its trust table, never a `devsandbox …` run there; printed by the local
+//! commands' own render fns so the output reads as theirs. What has no such
+//! call yet is refused ([`refusal`]).
 //!
-//! [`use_of`] is the pure choice; [`named`], [`per_root`] and [`listing`] make the calls
-//! through an injected [`Call`] and write to injected streams, so the tests
-//! feed them fixture answers ([`follow_build_log`] sleeps through an
-//! injected fn too, [`follow_next`] its pure step).
+//! [`use_of`] is the pure choice; [`named`], [`per_root`] and [`listing`] make
+//! the calls through an injected [`Call`] and write to injected streams, so the
+//! tests feed them fixture answers ([`follow_build_log`] sleeps through an
+//! injected fn too, [`follow_next`] its pure step). A listing lists every
+//! instance the machine's trust admits, whatever its `dir`, so any root there
+//! finds an instance's row and rows outside a root are other roots'. An error
+//! answer names the machine only when it is the machine's trust refusing
+//! (`denied`): its advice is about that machine.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,49 +27,28 @@ use crate::serve::proto::Response;
 use crate::snapshot::{InstanceRow, SandboxRow};
 use crate::{Command, ServiceCommand};
 
-/// One daemon request: method, params → its response.
 pub(crate) type Call<'a> = dyn FnMut(&str, Value) -> Result<Response> + 'a;
 
-/// What a command does on a machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Use {
-    /// `logs` (no `--build`): `containers.logs` of the instance's container.
     Logs { lines: usize },
-    /// `logs --build`: `instances.buildLog`; `--follow`, its pages
-    /// ([`follow_build_log`]).
     BuildLog { follow: bool },
-    /// `inspect`: `containers.inspect`.
     Inspect { json: bool },
-    /// `done` (`true`) / `undone`: `instances.done`.
     Done(bool),
-    /// `rename`: `instances.rename` to this name.
     Rename(String),
-    /// `profile`: `instances.setProfile` to this profile; without one, the
-    /// instance's row (`instances.list`), which carries its profile and the
-    /// not-allowed flag but not its sandbox's allowed set.
     Profile(Option<String>),
-    /// `--machine m ls`: `instances.list` per config root, its sandboxes.
     Ls { json: bool },
-    /// `--machine m service ls`: `instances.list` per config root, its services.
     ServiceLs { json: bool },
-    /// `--machine m ps`: one `instances.list`.
     Ps { all: bool, json: bool },
-    /// Not an API call made here: what goes over the link's streams
-    /// (`exec`, its sessions, `port`) and the verbs (`gc` among them, sent
-    /// by `verbs_client`).
     Link,
     Refused(Refused),
 }
 
-/// What a machine refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refused {
     Vscode,
 }
 
-/// [`Use`] of `command` on a machine. Every `exec` is [`Use::Link`] here:
-/// whether it gets a tty, so a session `PTY` dial or a piped one, is the
-/// caller's to tell (`cli::reconnect_session`, `cli::pipe_mode`).
 pub(crate) fn use_of(command: &Command) -> Use {
     match command {
         Command::Logs { build: true, follow, .. } => Use::BuildLog { follow: *follow },
@@ -83,7 +66,6 @@ pub(crate) fn use_of(command: &Command) -> Use {
     }
 }
 
-/// Why machine `m` refuses `what`.
 pub(crate) fn refusal(m: &str, what: Refused) -> anyhow::Error {
     let what = match what {
         Refused::Vscode => "`devsandbox vscode`",
@@ -91,9 +73,6 @@ pub(crate) fn refusal(m: &str, what: Refused) -> anyhow::Error {
     anyhow::anyhow!("machine `{m}`: {what} isn't available over its link yet")
 }
 
-/// An error answer of machine `m` as ours: its message, naming `m` when
-/// it's the machine's trust refusing (`denied`), whose advice (`devsandbox
-/// machine trust full` there, `machine roots add`) is about that machine.
 fn answer_error(m: &str, e: crate::serve::proto::ErrorBody) -> anyhow::Error {
     match e.code.as_str() {
         "denied" => anyhow::anyhow!("machine `{m}`: {}", e.message),
@@ -101,8 +80,6 @@ fn answer_error(m: &str, e: crate::serve::proto::ErrorBody) -> anyhow::Error {
     }
 }
 
-/// `method` with `params` (plus `machine: m`) through `call`: its result, or
-/// its error as ours ([`answer_error`]).
 fn call_on<T: DeserializeOwned>(call: &mut Call, m: &str, method: &str, mut params: Value) -> Result<T> {
     params["machine"] = json!(m);
     let r = call(method, params)?;
@@ -120,17 +97,10 @@ fn list(call: &mut Call, m: &str, dir: &Path, depth: Option<&str>) -> Result<Ins
     call_on(call, m, "instances.list", params)
 }
 
-/// Instance `name`'s row on `m`, from a listing at `root` (any root there:
-/// a snapshot lists every instance the machine's trust admits, whatever its
-/// `dir`).
 fn row_of(call: &mut Call, m: &str, root: &Path, name: &str) -> Result<Option<InstanceRow>> {
     Ok(list(call, m, root, Some("disk"))?.snapshot.instances.into_iter().find(|r| r.name == name))
 }
 
-/// The profiles `row`'s sandbox allows, from the same listing's sandbox
-/// row (`SandboxRow::profiles`; the one of the instance's own root when
-/// several roots define it, else the first), or why that can't be told:
-/// `devsandbox profile`'s `allowed:` line, as the local form prints it.
 fn allowed_of(row: &InstanceRow, sandboxes: &[SandboxRow]) -> Result<Vec<String>, String> {
     let named: Vec<&SandboxRow> = sandboxes.iter().filter(|s| s.name == row.sandbox).collect();
     let own = named.iter().find(|s| row.root.is_some() && s.root == row.root).or(named.first());
@@ -140,9 +110,6 @@ fn allowed_of(row: &InstanceRow, sandboxes: &[SandboxRow]) -> Result<Vec<String>
     }
 }
 
-/// The container of `name`: its row's (a rename keeps the container), else
-/// `name` taken as a container name, as `commands::resolve_container`
-/// matches one (with or without the prefix).
 fn container_of(row: Option<&InstanceRow>, name: &str) -> String {
     match row {
         Some(row) => row.container.clone(),
@@ -151,10 +118,6 @@ fn container_of(row: Option<&InstanceRow>, name: &str) -> String {
     }
 }
 
-/// Run named `u` (not [`Use::Ls`] / `Ps` / `Link` / `Refused`) on
-/// instance or container `name` of machine `m`, `root` its config
-/// root there (or the machine's root). `tty`: stdout is a terminal (a pty
-/// build log keeps its colours). The exit code.
 pub(crate) fn named(call: &mut Call, u: &Use, m: &str, name: &str, root: &Path, tty: bool, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     match u {
         Use::Logs { lines } => {
@@ -163,12 +126,10 @@ pub(crate) fn named(call: &mut Call, u: &Use, m: &str, name: &str, root: &Path, 
             writeln!(out, "{}", crate::commands::logs::render_logs(&logs.text))?;
         }
         Use::BuildLog { follow: true } => {
-            // By id: a rename while it's followed doesn't lose it.
             let id = row_of(call, m, root, name)?.map_or_else(|| name.to_string(), |r| r.instance_id);
             follow_build_log(call, m, name, &id, tty, out, &mut std::thread::sleep)?;
         }
         Use::BuildLog { follow: false } => {
-            // The whole log, as `logs --build` prints it, up to the API's cap.
             let tail: Option<crate::build_log::Tail> =
                 call_on(call, m, "instances.buildLog", json!({ "instance": name, "lines": MAX_LINES, "ansi": tty }))?;
             let Some(tail) = tail else { bail!("`{m}/{name}` has no build log") };
@@ -186,10 +147,8 @@ pub(crate) fn named(call: &mut Call, u: &Use, m: &str, name: &str, root: &Path, 
             writeln!(out, "{}", crate::commands::inspect::render(&doc.to_string(), *json))?;
         }
         Use::Done(done) => {
-            // The line says whether it changed: the flag as the rows had it.
             let was = row_of(call, m, root, name)?.map(|r| r.done).unwrap_or(!*done);
             let set: crate::serve::api::DoneSet = call_on(call, m, "instances.done", json!({ "instance": name, "done": done }))?;
-            // A placed instance whose fetch-back (this host's daemon's) failed.
             if let Some(warning) = &set.warning {
                 writeln!(err, "warning: {warning}")?;
             }
@@ -204,7 +163,6 @@ pub(crate) fn named(call: &mut Call, u: &Use, m: &str, name: &str, root: &Path, 
             writeln!(out, "{}", crate::commands::profile::profile_line(name, Some(&r.profile), false))?;
         }
         Use::Profile(None) => {
-            // Exact name, as the local form and `instances.setProfile` take it.
             let snapshot = list(call, m, root, Some("disk"))?.snapshot;
             let Some(row) = snapshot.instances.iter().find(|r| r.name == *name) else {
                 bail!("no instance named `{name}` on machine `{m}` (see `devsandbox ps -a`)");
@@ -221,18 +179,13 @@ pub(crate) fn named(call: &mut Call, u: &Use, m: &str, name: &str, root: &Path, 
     Ok(0)
 }
 
-/// What [`follow_build_log`] does after a page read at `offset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Follow {
-    /// Ask for the next page now: this one brought something.
     Fetch,
-    /// Nothing new yet: ask again after `FOLLOW_POLL`.
     Wait,
-    /// The log is whole and printed.
     Done,
 }
 
-/// [`Follow`] after `page`, asked for at `offset`.
 pub(crate) fn follow_next(page: &crate::build_log::Page, offset: u64) -> Follow {
     if page.complete {
         Follow::Done
@@ -243,12 +196,6 @@ pub(crate) fn follow_next(page: &crate::build_log::Page, offset: u64) -> Follow 
     }
 }
 
-/// `logs --build --follow` of instance `name` (`id`: its `instance_id`, or
-/// the name) on machine `m`: `instances.buildLog` pages from the
-/// log's start until one is complete, printed as `commands::logs::build_log`
-/// follows a local one (as they are on a terminal, `tty`; a pty log's
-/// escapes stripped as they come elsewhere, `build_log::Strip`). The record
-/// gone meanwhile (`not-found`, no log) ends it, as locally.
 pub(crate) fn follow_build_log(
     call: &mut Call,
     m: &str,
@@ -290,10 +237,6 @@ pub(crate) fn follow_build_log(
     }
 }
 
-/// `--machine m ps` (`u`) on machine `m`: one `instances.list` at `root`
-/// (any of its roots: a snapshot lists every instance the machine's trust
-/// admits, whatever its `dir`), printed by the local command's render. The
-/// exit code.
 pub(crate) fn listing(call: &mut Call, u: &Use, m: &str, root: &Path, out: &mut dyn Write) -> Result<i32> {
     let Use::Ps { all, json } = u else { bail!("not a listing re-run") };
     let snapshot = list(call, m, root, None)?.snapshot;
@@ -301,13 +244,6 @@ pub(crate) fn listing(call: &mut Call, u: &Use, m: &str, root: &Path, out: &mut 
     Ok(0)
 }
 
-/// The config roots a machine root `at` stands for, from a listing of it:
-/// `at` itself when it is one (a root the machine lists of its own), and the
-/// config roots under it its instance rows name (a fleet root's, one per
-/// placed config; a listing lists every admitted instance, so rows outside
-/// `at` are other roots'). A root without a config of its own (the
-/// listing's `config: ` error) stands only for those under it, when it has
-/// any.
 pub(crate) fn config_roots(at: &Path, list: &InstancesList) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = list
         .snapshot
@@ -325,10 +261,6 @@ pub(crate) fn config_roots(at: &Path, list: &InstancesList) -> Vec<PathBuf> {
     roots
 }
 
-/// `--machine m ls|service ls` (`u`) on machine `m` with listed
-/// `roots`: one `instances.list` per config root ([`config_roots`]), each
-/// after its banner on `err` (`cli::root_banners`' rules: `--json` with
-/// several roots is an error). The exit code.
 pub(crate) fn per_root(call: &mut Call, u: &Use, m: &str, roots: &[PathBuf], out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     let json = match u {
         Use::Ls { json } | Use::ServiceLs { json } => *json,
@@ -345,14 +277,11 @@ pub(crate) fn per_root(call: &mut Call, u: &Use, m: &str, roots: &[PathBuf], out
         writeln!(err, "{banner}")?;
         match u {
             Use::ServiceLs { json } => {
-                // A listing for the statuses; `used_by` already cut to what the trust admits.
                 let snapshot = list(call, m, root, Some("listing"))?.snapshot;
                 if let Some(e) = snapshot.error {
                     if snapshot.services.is_empty() && e.contains("config: ") {
-                        // Where the local `service ls` fails loading the config.
                         bail!("{m}:{}: {e}", root.display());
                     }
-                    // The runtime's and the resolve failures, as the local one's stderr.
                     writeln!(err, "{e}")?;
                 }
                 let config = root.join(crate::config::CONFIG_FILE);
@@ -366,7 +295,6 @@ pub(crate) fn per_root(call: &mut Call, u: &Use, m: &str, roots: &[PathBuf], out
                     let lines: Vec<_> = snapshot.sandboxes.iter().map(crate::commands::ls::Line::of_row).collect();
                     write!(out, "{}", crate::commands::ls::table(&lines))?;
                 } else if let Some(e) = snapshot.error.filter(|e| e.contains("config: ")) {
-                    // Where the local `ls` fails loading the config.
                     bail!("{m}:{}: {e}", root.display());
                 } else {
                     writeln!(out, "{}", crate::commands::ls::none_defined(root))?;
@@ -407,8 +335,7 @@ mod tests {
         assert_eq!(u(&["ls", "--json"]), Use::Ls { json: true });
         assert_eq!(u(&["ps", "-a"]), Use::Ps { all: true, json: false });
         assert_eq!(u(&["ps", "--json"]), Use::Ps { all: false, json: true });
-        // `gc` is a verb: `verbs_client` sends it.
-        assert_eq!(u(&["gc", "--force"]), Use::Link);
+        assert_eq!(u(&["gc", "--force"]), Use::Link, "`gc` is a verb: `verbs_client` sends it");
         assert_eq!(u(&["service", "ls"]), Use::ServiceLs { json: false });
         assert_eq!(u(&["service", "ls", "--json"]), Use::ServiceLs { json: true });
         assert_eq!(u(&["vscode", "lap/web"]), Use::Refused(Refused::Vscode));
@@ -440,7 +367,6 @@ mod tests {
             "runtime_version": null, "error": error})
     }
 
-    /// A fake daemon: each call recorded, answered by `answer`.
     struct Fake<F> {
         calls: Vec<(String, Value)>,
         answer: F,
@@ -470,8 +396,6 @@ mod tests {
         (r, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap(), f.calls)
     }
 
-    /// The renamed instance keeps its container: logs and inspect ask for
-    /// the row's, and print what the local commands print.
     #[test]
     fn logs_and_inspect_print_as_the_local_commands() {
         let rows = || listing(vec![row("web", "devsandbox-old", "/f/cfg", false)], vec![], None);
@@ -481,7 +405,11 @@ mod tests {
         assert_eq!(r.unwrap(), 0);
         assert_eq!(out, format!("{}\n", crate::commands::logs::render_logs("a\nb")));
         assert_eq!(calls[0], ("instances.list".into(), json!({"dir": "/f/cfg", "depth": "disk", "machine": "lap"})));
-        assert_eq!(calls[1], ("containers.logs".into(), json!({"container": "devsandbox-old", "lines": 7, "machine": "lap"})));
+        assert_eq!(
+            calls[1],
+            ("containers.logs".into(), json!({"container": "devsandbox-old", "lines": 7, "machine": "lap"})),
+            "the renamed instance keeps its container: logs and inspect ask for the row's"
+        );
 
         let (_, out, ..) = run_named(Use::Logs { lines: 50 }, "web", |m, _| Ok(if m == "instances.list" { rows() } else { json!({"text": " \n"}) }));
         assert_eq!(out, "(no log output)\n");
@@ -493,9 +421,8 @@ mod tests {
             assert_eq!(out, format!("{}\n", crate::commands::inspect::render(&doc.to_string(), json)));
             assert_eq!(calls[1].1, json!({"container": "devsandbox-old", "machine": "lap"}));
         }
-        // A container name, not an instance: as typed, prefixed if need be.
         let (_, _, _, calls) = run_named(Use::Inspect { json: true }, "x", |m, _| Ok(if m == "instances.list" { rows() } else { json!({}) }));
-        assert_eq!(calls[1].1["container"], "devsandbox-x");
+        assert_eq!(calls[1].1["container"], "devsandbox-x", "a container name, not an instance: as typed, prefixed if need be");
     }
 
     #[test]
@@ -522,8 +449,6 @@ mod tests {
         assert_eq!(follow_next(&page("", 6, false, true), 6), Follow::Done);
     }
 
-    /// `answers` in order (the last one again once they run out): what the
-    /// follow printed, its calls' params, its sleeps and its result.
     fn run_follow(tty: bool, answers: Vec<Result<Value, (&'static str, String)>>) -> (Result<()>, String, Vec<Value>, usize) {
         let mut answers = answers.into_iter();
         let mut last = None;
@@ -564,26 +489,23 @@ mod tests {
         assert_eq!(offsets, [0, 6, 6, 19]);
         assert_eq!(params[0], json!({"instance": "id-web", "offset": 0, "machine": "lap"}));
 
-        // A pty log: as it is on a terminal, its escapes stripped elsewhere.
         let pty = || vec![v(page("\x1b[32mok\x1b[0m\r\n", 13, true, false)), v(page("50%\r100%\r\n", 24, true, true))];
-        assert_eq!(run_follow(true, pty()).1, "\x1b[32mok\x1b[0m\r\n50%\r100%\r\n");
+        assert_eq!(run_follow(true, pty()).1, "\x1b[32mok\x1b[0m\r\n50%\r100%\r\n", "a pty log as it is on a terminal");
         let mut strip = crate::build_log::Strip::default();
         let want = [strip.feed(b"\x1b[32mok\x1b[0m\r\n"), strip.feed(b"50%\r100%\r\n")].concat();
-        assert_eq!(run_follow(false, pty()).1, String::from_utf8(want).unwrap());
+        assert_eq!(run_follow(false, pty()).1, String::from_utf8(want).unwrap(), "a pty log's escapes are stripped elsewhere");
 
-        // No log at first is an error; the record gone later ends it.
-        assert_eq!(run_follow(false, vec![Ok(Value::Null)]).0.unwrap_err().to_string(), "`lap/web` has no build log");
+        assert_eq!(run_follow(false, vec![Ok(Value::Null)]).0.unwrap_err().to_string(), "`lap/web` has no build log", "no log at first is an error");
         let gone = || Err(("not-found", "no instance `id-web`".to_string()));
         assert_eq!(run_follow(false, vec![gone()]).0.unwrap_err().to_string(), "no instance `id-web`");
         let (r, out, ..) = run_follow(false, vec![v(page("a", 1, false, false)), gone()]);
-        assert_eq!((r.is_ok(), out.as_str()), (true, "a"));
+        assert_eq!((r.is_ok(), out.as_str()), (true, "a"), "the record gone later ends it");
         let (r, ..) = run_follow(false, vec![v(page("a", 1, false, false)), Ok(Value::Null)]);
         assert!(r.is_ok());
     }
 
-    /// The follow asks by the row's `instance_id`, so a rename doesn't lose it.
     #[test]
-    fn a_named_follow_asks_by_instance_id() {
+    fn a_named_follow_asks_by_instance_id_so_a_rename_doesnt_lose_it() {
         let (r, out, _, calls) = run_named(Use::BuildLog { follow: true }, "web", |m, _| {
             Ok(if m == "instances.list" {
                 listing(vec![row("web", "c", "/f/cfg", false)], vec![], None)
@@ -595,8 +517,6 @@ mod tests {
         assert_eq!(calls[1], ("instances.buildLog".into(), json!({"instance": "id", "offset": 0, "machine": "lap"})));
     }
 
-    /// `done` words its line from the flag the rows had, as the local one
-    /// from the state; `rename` prints the trimmed name the daemon answers.
     #[test]
     fn done_and_rename_print_as_the_local_commands() {
         for (done, was) in [(true, false), (true, true), (false, true), (false, false)] {
@@ -617,15 +537,12 @@ mod tests {
         assert_eq!(r.unwrap(), 0);
         assert_eq!((out, err.as_str()), (format!("{}\n", crate::commands::done::status_line("web", true, false)), "warning: cannot fetch lap/web back: no link\n"));
         let (_, out, _, calls) = run_named(Use::Rename(" api ".into()), "web", |_, _| Ok(json!({"instance": "api"})));
-        assert_eq!(out, "renamed web -> api\n");
+        assert_eq!(out, "renamed web -> api\n", "rename prints the trimmed name the daemon answers");
         assert_eq!(calls, [("instances.rename".into(), json!({"instance": "web", "newName": " api ", "machine": "lap"}))]);
         let (r, ..) = run_named(Use::Rename("x".into()), "web", |_, _| Err(("invalid", "`x` is taken".into())));
         assert_eq!(r.unwrap_err().to_string(), "`x` is taken");
     }
 
-    /// `profile` sets through `instances.setProfile` and prints the local
-    /// line; without a profile it reads the row: the profile and its flag,
-    /// and the allowed set from the same listing's sandbox row.
     #[test]
     fn profile_prints_as_the_local_command() {
         let (r, out, _, calls) = run_named(Use::Profile(Some("work".into())), "web", |_, _| Ok(json!({"instance": "web", "profile": "work"})));
@@ -659,20 +576,24 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
 
-    /// A fleet root (no config of its own) stands for the config roots its
-    /// rows name under it; an ssh machine's config root for itself, never
-    /// for the machine's other roots its listing's rows name.
     #[test]
     fn a_root_stands_for_itself_or_the_config_roots_under_it() {
         let p = |s: &[&str]| s.iter().map(PathBuf::from).collect::<Vec<_>>();
         let rows = || vec![row("a", "c", "/f/b", false), row("b", "c", "/f/a", false), row("c", "c", "/f/a", false), row("d", "c", "/r", false)];
         let configless = Some("config: no devsandboxes.toml");
-        assert_eq!(config_roots(Path::new("/f"), &list_of(listing(rows(), vec![], configless))), p(&["/f/a", "/f/b"]));
+        assert_eq!(config_roots(Path::new("/f"), &list_of(listing(rows(), vec![], configless))), p(&["/f/a", "/f/b"]), "a fleet root with no config of its own stands for the config roots its rows name under it");
         assert_eq!(config_roots(Path::new("/f"), &list_of(listing(vec![], vec![], configless))), p(&["/f"]));
-        assert_eq!(config_roots(Path::new("/r"), &list_of(listing(rows(), vec![], None))), p(&["/r"]));
+        assert_eq!(
+            config_roots(Path::new("/r"), &list_of(listing(rows(), vec![], None))),
+            p(&["/r"]),
+            "an ssh machine's config root stands for itself, never for the machine's other roots its rows name"
+        );
         assert_eq!(config_roots(Path::new("/s"), &list_of(listing(rows(), vec![], None))), p(&["/s"]), "no instances there yet");
-        // A config root with others nested in it: itself and those.
-        assert_eq!(config_roots(Path::new("/f"), &list_of(listing(rows(), vec![], None))), p(&["/f", "/f/a", "/f/b"]));
+        assert_eq!(
+            config_roots(Path::new("/f"), &list_of(listing(rows(), vec![], None))),
+            p(&["/f", "/f/a", "/f/b"]),
+            "a config root with others nested in it stands for itself and those"
+        );
     }
 
     fn run_per_root(u: Use, answer: impl FnMut(&str, &Value) -> Result<Value, (&'static str, String)>) -> (Result<i32>, String, String) {
@@ -714,8 +635,6 @@ mod tests {
         assert_eq!(out, format!("{}\n", crate::commands::ls::render_json(&rows).unwrap()));
     }
 
-    /// `--machine m ps` prints what the local `ps` prints for the machine's
-    /// snapshot, from one full `instances.list`.
     #[test]
     fn ps_prints_as_the_local_command() {
         let mut done = row("a", "c", "/f/cfg", true);
@@ -739,15 +658,12 @@ mod tests {
         let (_, out, _) = run(false, false);
         assert!(out.contains("running (done)") && out.contains("work (not allowed)") && !out.contains("exited"), "{out}");
 
-        // A trust refusal is the error, naming the machine it's about.
         let denied = "`/x` isn't one of this member's roots (`devsandbox machine roots add <path>` there adds one)";
         let mut f = fake(|_: &str, _: &Value| Err(("denied", denied.into())));
         let r = super::listing(&mut |m, p| f.call(m, p), &Use::Ps { all: false, json: false }, "lap", Path::new("/x"), &mut Vec::new());
-        assert_eq!(r.unwrap_err().to_string(), format!("machine `lap`: {denied}"));
+        assert_eq!(r.unwrap_err().to_string(), format!("machine `lap`: {denied}"), "a trust refusal is the error, naming the machine it's about");
     }
 
-    /// `service ls` prints the listing's service rows as the local one
-    /// prints its own, the snapshot's error on stderr.
     #[test]
     fn service_ls_prints_as_the_local_command_per_config_root() {
         let services = json!([
@@ -762,7 +678,6 @@ mod tests {
             let depths = &depths;
             move |_: &str, p: &Value| {
                 depths.borrow_mut().push((p["dir"].clone(), p["depth"].clone()));
-                // The fleet root has no config of its own.
                 let error = if p["dir"] == "/f" { Some("config: no devsandboxes.toml") } else { error };
                 let mut l = listing(vec![row("w", "c", "/f/cfg", false)], vec![], error);
                 l["services"] = services.clone();
@@ -788,9 +703,8 @@ mod tests {
 
     #[test]
     fn ls_without_sandboxes_or_with_several_roots() {
-        // Nothing placed: the fleet root itself, which has no config.
         let (r, ..) = run_per_root(Use::Ls { json: false }, |_, _| Ok(listing(vec![], vec![], Some("config: no devsandboxes.toml"))));
-        assert_eq!(r.unwrap_err().to_string(), "lap:/f: config: no devsandboxes.toml");
+        assert_eq!(r.unwrap_err().to_string(), "lap:/f: config: no devsandboxes.toml", "nothing placed: the fleet root itself, which has no config");
         let (_, out, _) = run_per_root(Use::Ls { json: false }, |_, _| Ok(listing(vec![], vec![], None)));
         assert_eq!(out, "no sandboxes defined in /f\n");
         let two = |_: &str, p: &Value| {
