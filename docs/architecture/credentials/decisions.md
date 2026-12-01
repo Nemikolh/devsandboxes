@@ -1,0 +1,61 @@
+# Credentials decisions
+
+The rules that shape the GitHub credential: how a broad token is granted
+and how the broker fences what any GitHub credential can read, each with
+why and what was rejected.
+
+## Broad tokens
+
+A GitHub credential reaches every repo the account can only when the
+claim offers a broad login and the user opts in with `devsandbox login
+--broad`. The claim's `tokens.broad` lists the prefixes accepted only
+from such a credential (disjoint from `accept`), and a `broad` login
+carries its own `scope` and gh's public client id; devsandbox ships no
+client id of its own. Broadness is the credential's, fixed at its first
+login: `--broad` on an existing narrow credential, or a plain login on a
+broad one, is refused, so changing it is a file edit like `profiles` or
+`orgs`. Narrow logins (a fine-grained PAT, an app user token) stay the
+default, and `--broad` on a TTY confirms the reach first.
+
+- Why: in orgs that forbid installing a GitHub App, gh's OAuth login is
+  the only credential a user can get, and its `gho_` token is account-wide
+  by nature; making that reach an explicit, named opt-in keeps the narrow
+  paths from silently widening.
+- Rejected: accepting a broad token on any login: the account-wide reach
+  would be invisible; a per-feature broad flag: a feature can't be allowed
+  to widen what the home accepts, so the claim declares and the home opts
+  in; baking gh's client id into devsandbox: it is the feature's, so it
+  lives in the claim.
+- Code: `credentials::claim::Tokens::broad`, `credentials::tokens::check_accepted`,
+  `credentials::home::Entry::broad`, `commands::login::choose`
+
+## Fenced GitHub reads
+
+No object of a non-public repository outside an instance's fence reaches
+the sandbox, whatever the credential; the broker enforces this on the
+answer, not on the request. A query can enter at any repo and traverse
+anywhere, so where a request enters can't bound it. GraphQL answers are
+pruned against the fence's pinned repository ids; REST lists and every
+REST answer are scrubbed the same way, a pruned object becoming `null`
+with no `errors` entry so cross-repo tools keep working. A search, whose
+counts and pages would still count pruned items, goes with the credential
+only when every `repo:` names a fence entry (a plain conjunction, nothing
+the broker can't tokenize as GitHub does); any other issue, repository or
+commit search goes with the credential and `is:public` appended; a code
+search goes credentialed only when every repo is a fence entry or public;
+anything else goes without the credential, and an unscoped GraphQL
+`search` is refused.
+
+- Why: a broad credential (or a fine-grained PAT reaching past the fence)
+  otherwise lets a sandbox read, and even just count, every private repo
+  the account can; fine-grained PATs and the home's own GitHub App aren't
+  available in every org, so the broker fences reads itself.
+- Rejected: fencing on the request's entry point: a traversal reaches
+  other repos regardless, so only the answer can be bounded; zeroing
+  search counts: it can't hide the `Link` header nor the 422 that reveals
+  a named private repo, so a scoped search keeps its counts and the rest
+  loses the credential; anonymous public search for everything: it throws
+  away the credential's own public rate limit and its fence repos
+  needlessly.
+- Code: `broker::github::Fence::pinned_ids`, `broker::github::prune::prune`,
+  `broker::github::scrub::scrub`, `broker::github::search::decide`
