@@ -80,12 +80,18 @@ Per-module detail lives in `docs/architecture/<area>/` and in each module's
   `plans/archive/` unless asked about history. Names are topics, no
   `plan-` prefix or `-plan` suffix. `docs_links` (`tests/docs_links.rs`)
   checks every `docs/…` path cited in code and every relative link in docs.
-- Doc comments explain _why_; keep them current when moving logic.
 - User-facing messages never cite plans, steps, ADRs or docs paths; an
   unbuilt feature says `<feature>: not supported yet! open an issue in
   https://github.com/Nemikolh/devsandboxes` (`NOT_SUPPORTED_YET`).
-- Comments say why or state a contract, never what the code does. Before
-  committing a change that adds or edits comments, run the
+- Comments only at boundaries: doc comments on wire types (`src/serve/`,
+  `npm/devsandboxes/index.d.ts`), the helper protocol (files shared with
+  `devsbd/` via `#[path]`), the config schema (`src/config.rs`) and
+  `test-utils`' macros; module headers (`//!`, a script's or TS file's
+  top comment) trimmed to the module's contract and why; functional ones
+  (clap `///` help text, tool directives). Nothing else: a why or a
+  contract is a test, a name, the module header, or the area's
+  `decisions.md`. `#[allow(…)]` carries `reason = "…"`, not a comment.
+  Before committing a change that adds or edits comments, run the
   `simplify-comments` skill (`.agents/skills/simplify-comments/SKILL.md`)
   over it.
 - Tests live in `#[cfg(test)]` modules per file; most logic is factored to be

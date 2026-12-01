@@ -42,7 +42,8 @@ you code.
 - Update the docs your change makes untrue, as the plan's step names them:
   the area doc in `docs/architecture/` / `docs/reference/` (present tense,
   code cited by path + symbol, no line numbers) and `docs/status.md` for a
-  limitation you add or fix. Doc comments you touch stay current.
+  limitation you add or fix. Comments follow AGENTS.md (boundaries
+  only): a why goes into a test, a name or the area's `decisions.md`.
 - Run `cargo build` and `cargo test --workspace` (plain `cargo test` skips
   the `devsbd/` crate); report REAL outcomes, failures included.
 - Report: files changed (with one line each on what/why), check outcomes,

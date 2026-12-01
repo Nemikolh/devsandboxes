@@ -1,16 +1,13 @@
 ---
 name: simplify-comments
-description: Check the comments in a change and delete the ones that only say what the code does, keeping the ones that say why. Use before committing any change that adds or edits comments, when reviewing a diff, or when the user runs /simplify-comments [paths].
+description: Cut the comments in a change, or under given paths, down to the boundaries this repo allows, moving any why or contract they carried into a test, a name, the module header or the area's decisions.md. Use before committing any change that adds or edits comments, when reviewing a diff, or when the user runs /simplify-comments [paths].
 ---
 
 # Simplify comments
 
-A comment earns its place by telling the reader something the code can't:
-why it is this way, or a contract the name and type don't carry. Everything
-else restates the code, goes stale, and buries the comments that matter.
-
-Only comments change. Never edit code, strings or markup in this pass, and
-don't reword surviving comments for style.
+Comments go stale, restate the code, and stand in for a missing test or a
+better name. Code says what it does through names, types and tests;
+comments stay only where a reader outside the module needs them.
 
 ## Steps
 
@@ -18,52 +15,65 @@ don't reword surviving comments for style.
    `git diff -U0 HEAD` (plus staged), lines starting with `+` that are
    comments. With paths (`/simplify-comments src/tui`), every comment under
    them.
-2. Read each comment with the code right after it (and, in tests, the
-   assertion it sits on). Decide with the rules below. When unsure, keep it.
-3. Delete or trim. A trim keeps the original words of the why part and must
-   still read as a sentence: capital first letter, final period, no dangling
-   pronoun. If nothing but a restatement would be left, delete it.
-4. Run the checks that cover the files (`cargo test --workspace`; for `site/`,
-   `cd site && pnpm check`), then commit with the change, or on its own as
-   `chore(comments): …` for a path sweep.
+2. For each comment, decide with the rules below. A comment not on the
+   *Keep* list goes.
+3. Before deleting one that carried a why or a contract, move what it said
+   to the first of these that fits:
+   1. A test that fails when the invariant breaks, if none exists. Its
+      name states the why.
+   2. A clearer name, type or small structure: a rename, a named
+      constant, an extracted function. Local and behavior-preserving;
+      anything bigger is reported, not done.
+   3. A line in the module header, if it is the module's contract.
+   4. An entry or line in the area's `decisions.md` or architecture doc,
+      if it is a design reason.
+4. Run the checks that cover the files (`cargo test --workspace`,
+   `cargo clippy --workspace --all-targets` adding no warnings; for
+   `site/` and `npm/`, `pnpm check`; for shell, `bash -n`), then commit
+   with the change, or on its own as `chore(comments): …` for a path
+   sweep.
 
-## Delete
-
-- Narration of the next line or block: `// Remove the old container` above
-  `remove_force(&container)`, `// Lock the screen to render it`.
-- Test captions the assertion already says: `// Nothing went to the shell.`
-  above `assert!(written.is_empty())`, step labels like `// onto inst0`,
-  `// Port 0.`, `// drift: false`.
-- Doc comments that only restate the name, type or signature:
-  `/// A listener failed.` on `ListenerFailed`, `/// The API call for
-  [`Cmd::Done`].` on `fn done_call`, `/// Service command, if set.` on
-  `command: Option<String>`.
-- Section banners and dividers (`// ---- wire ----`, `/* ---- Drill */`). If
-  a banner carries real prose, keep the prose and drop the dashes.
-- Change history, including the quiet kind: `used to`, `previously`,
-  `as before`, `as ever`, `as today`, `the old parser`, `step-2 rewire`. The
-  commit message holds history; a comment says what holds now.
+Behavior never changes in this pass.
 
 ## Keep
 
-- Why: platform, runtime or vendor quirks, protocol rules, races and
-  orderings, trade-offs, why something is NOT done.
-- Contracts the name and type don't give: units, what `None`/empty means,
-  errors, side effects, blocking, who calls it, invariants. One-word-looking
-  docs can still be contracts: `/// The socket dir.` on a `dir: PathBuf`
-  that could be the data dir, `/// Open connections.` (current, not a total).
-- Fixture explanations in tests: why an argument is `Some("main")`, which
-  container in a list is which, why a repeated call is there
-  (`// And once more, with everything already gone.`), magic coordinates.
-- The scenario or bug a test guards, when the test name doesn't say it.
-- `SAFETY:` comments, `docs/…` citations, RFC/spec/vendor links, the reason
-  after `#[allow(...)] //`, module docs (`//!`).
+- **Doc comments on boundary items**, the types that cross a process or
+  file boundary and what's on them:
+  - the daemon API's wire types in `src/serve/` (those
+    `npm/devsandboxes/index.d.ts` mirrors), and the doc comments in
+    `index.d.ts`, which the site renders as the API reference;
+  - the helper protocol: the files `src/devsbd/` shares with `devsbd/`
+    through `#[path]`;
+  - the config schema types in `src/config.rs`;
+  - `test-utils`' public macros;
+  - the exported API of `npm/devsandboxes`.
+
+  Even there, a doc that only restates the name or type goes.
+- **Module headers**: `//!`, a TS file's top comment, a shell script's
+  header. Trimmed to the module's contract and why: no narration, no
+  history, no tour of its functions.
+- **Functional comments**:
+  - `///` on clap derive items (`Parser`, `Subcommand`, `Args`,
+    `ValueEnum`), which are the CLI's `--help` text;
+  - tool directives: `// eslint-disable…`, `// @ts-…`, `// biome-ignore`,
+    `/// <reference …>`, `# shellcheck …`, shebangs.
+
+## Remove
+
+Everything else:
+
+- doc comments on non-boundary items, whether private, `pub(crate)` or
+  `pub`;
+- inline `//` and `#` comments, `// SAFETY:` included;
+- test comments: a fixture's meaning goes into variable and test names;
+- banners, history (`used to`, `previously`, `the old …`).
+
+A `#[allow(...)] // reason` becomes `#[allow(..., reason = "...")]` when
+the reason still holds, and is dropped otherwise.
 
 ## Never touch
 
-- `///` on clap derive items in `src/main.rs` (`Parser`, `Subcommand`,
-  `Args`, `ValueEnum`): they are the CLI's `--help` text.
-- Doc comments in `npm/devsandboxes/index.d.ts`: the site renders them as the
-  API reference.
-- Text inside string literals and fixtures that looks like a comment (e.g.
-  the banners in `site/src/lib/dts.test.ts`'s sample).
+- Text inside string literals and fixtures that looks like a comment
+  (`tests/fixtures/`, the banners in `site/src/lib/dts.test.ts`'s
+  sample).
+- Markdown and MDX content: those are docs, not comments.
