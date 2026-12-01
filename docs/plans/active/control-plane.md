@@ -1,13 +1,13 @@
 # Control plane: Kubernetes terms, and an authority that isn't a single point of failure
 
 Status: planned. Step 1 (hub → control plane,
-[ADR 0051](../../decisions/0051-fleet-terms-follow-kubernetes.md)) has
+[Kubernetes terms](../../architecture/daemon/decisions.md#kubernetes-terms)) has
 shipped; the rest is design.
 
 The fleet's roles map onto Kubernetes' ([kubernetes](../../reference/kubernetes.md)):
 the control plane federates and places; the authority is the cluster CA's
 analog, and pins the build members follow
-([ADR 0053](../../decisions/0053-the-authority-pins-the-fleets-build.md)). The authority is also the fleet's
+([Pinned fleet build](../../architecture/daemon/decisions.md#pinned-fleet-build)). The authority is also the fleet's
 one hard single point of failure, which this plan removes.
 
 ## Problem
@@ -15,8 +15,8 @@ one hard single point of failure, which this plan removes.
 One member's ed25519 key, the authority's, signs every
 [membership log](../../architecture/daemon/fleet.md#membership-log)
 entry: genesis, `add`, `revoke`, `rotate`, `control_plane` and `config`
-(`fleet::membership::Op`, [ADR 0044](../../decisions/0044-one-fleet-authority-signs-membership.md),
-[ADR 0049](../../decisions/0049-the-authority-signs-a-config-every-member-runs.md)).
+(`fleet::membership::Op`, [Fleet authority](../../architecture/daemon/decisions.md#fleet-authority),
+[Signed configs](../../architecture/daemon/decisions.md#signed-configs)).
 The authority is usually the laptop that ran the fleet's first `machine
 add`, kept off the always-on control plane on purpose (0044: the most
 exposed machine shouldn't hold the root).
@@ -65,12 +65,12 @@ Standard PKI's shape: an offline root, an online intermediate.
     `revoke`.
   - `configs`: `config` entries, i.e. new versions of a signed root,
     so config changes. It's the strongest grant (config is the security
-    boundary, [ADR 0002](../../decisions/0002-config-is-the-security-boundary.md):
+    boundary, [Config is the security boundary](../../architecture/decisions.md#config-is-the-security-boundary):
     a compromised delegate could push a host-path mount everywhere), so
     it's a scope of its own.
   - Never delegated: genesis, `recover`, the authority's own `rotate`,
     `control_plane` moves, `delegate`/`undelegate`, `build` pins
-    ([ADR 0053](../../decisions/0053-the-authority-pins-the-fleets-build.md)).
+    ([Pinned fleet build](../../architecture/daemon/decisions.md#pinned-fleet-build)).
 - **Rules** (`membership::apply`, pure): an entry the delegate signs
   applies when a live delegation names its key, the op is in its scopes,
   and the entry's signed time is before `until`. A `control_plane` move
@@ -102,7 +102,7 @@ Kubernetes' behavior with its control plane down.
 ## Rollout
 
 1. **Rename hub → control plane** (code, wire, `member.toml`, CLI, docs;
-   ADR 0051). No compatibility: fleets are made again.
+   [kubernetes terms](../../architecture/daemon/decisions.md#kubernetes-terms)). No compatibility: fleets are made again.
 2. **Recovery key**: `Genesis.recovery`, `Op::Recover`, `recovery.key`
    with `key_guard`, `devsandbox machine recover --key <file> <member>`.
 3. **Delegation in the log** (pure): `Op::Delegate`/`Undelegate`, signed

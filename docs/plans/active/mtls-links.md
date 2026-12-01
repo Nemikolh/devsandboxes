@@ -11,7 +11,7 @@ mux, [key proof](../../architecture/daemon/fleet.md#key-proof) and
 channels run over that process's stdio
 ([transport](../../architecture/daemon/fleet.md#transport),
 [peer links](../../architecture/daemon/fleet.md#peer-links);
-[ADR 0020](../../decisions/0020-machines-over-plain-ssh-with-protocol-match.md)).
+[Links over plain ssh](../../architecture/daemon/decisions.md#links-over-plain-ssh)).
 That costs:
 
 - **A shell per dialer.** A member that dials another holds a login
@@ -24,7 +24,7 @@ That costs:
 - **Two authentications.** ssh authenticates the hop, the key proof the
   member; the proof isn't bound to the pipe, which is why a `Transport`
   owes an authenticated far end.
-- **Custom crypto for routed streams.** ADR 0046's SIGMA over x25519,
+- **Custom crypto for routed streams.** [Routed streams](../../architecture/daemon/decisions.md#routed-streams)' SIGMA over x25519,
   HKDF and ChaCha20-Poly1305 records (`src/serve/fleet/session.rs`,
   `route::origin_side` / `route::dest_side`): correct by review, but ours
   to maintain.
@@ -110,14 +110,14 @@ Past its header (`route::Header`, kept: relays need it in the clear, and
 `ROUTE` stream runs a TLS 1.3 handshake between origin (client) and
 destination (server), each side's verifier as on a link, with the
 expected names from the header. Relays splice it unread
-(`route::splice`), as they carry ADR 0046's records now.
+(`route::splice`), as they carry [routed streams](../../architecture/daemon/decisions.md#routed-streams)' records now.
 
 This retires `src/serve/fleet/session.rs` (`Ephemeral`, `Keys::derive`,
 `Sealer`, `Opener`, `pump`) and the DH half of `route::origin_side` /
 `route::dest_side`, and with them the `x25519-dalek`, `hkdf` and
 `chacha20poly1305` dependencies. What changes in behavior: TLS's
 `close_notify` closes one direction authenticated, so a routed stream
-can half-close like a direct one (ADR 0046 tears both down at any end).
+can half-close like a direct one ([routed streams](../../architecture/daemon/decisions.md#routed-streams) tear both down at any end).
 The transcript's binding to the fleet (the genesis hash in
 `route::transcript`) moves to the verifier: a key resolves only in this
 fleet's log.
@@ -141,7 +141,7 @@ A new ADR supersedes 0046's mechanism and 0020's transport.
   member learns where to dial from the graph; `machines.toml` entries
   gain `addr` beside the ssh target.
 - **Version handoff**: the successor daemon must take the listener over
-  ([ADR 0015](../../decisions/0015-newest-binary-wins-version-handoff.md)).
+  ([Newest binary wins](../../architecture/daemon/decisions.md#newest-binary-wins)).
   Today the dialed ends are `fleet-link` processes that outlive a
   handoff; in-process TLS links end with the old daemon and redial (1 s
   backoff). Either accept that, or pass the listening socket to the
@@ -175,7 +175,7 @@ shell out to `curl` (`fleet::update::curl_argv`). Options:
 Proposed: `ring`, `default-features = false`, TLS 1.3 only, one cipher
 suite list, measured against the release binary before and after (the
 dropped crates offset part of it). The helper (`devsbd/`, no dependencies
-by [ADR 0022](../../decisions/0022-helper-has-no-dependencies.md)) is
+by [Dependency-free helper](../../architecture/helper/decisions.md#dependency-free-helper)) is
 untouched: TLS is host to host only.
 
 ## Rollout

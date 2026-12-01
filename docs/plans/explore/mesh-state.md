@@ -18,8 +18,8 @@ quorum that survives the server.
 
 | kind | what | today | needs consensus? |
 |---|---|---|---|
-| **Identity, membership** | who is in, with which key; who is the control plane | the membership log, `membership.json`: a hash chain only the authority signs, verified entry by entry, carried by any member (`fleet::membership`, [ADR 0044](../../decisions/0044-one-fleet-authority-signs-membership.md)) | no: single writer, forks detected (`membership::compare`) |
-| **Desired state, signed** | which config version every member runs | `config` ops in the same log, bundles in `mesh/tree/` ([ADR 0049](../../decisions/0049-the-authority-signs-a-config-every-member-runs.md)) | no, same writer |
+| **Identity, membership** | who is in, with which key; who is the control plane | the membership log, `membership.json`: a hash chain only the authority signs, verified entry by entry, carried by any member (`fleet::membership`, [Fleet authority](../../architecture/daemon/decisions.md#fleet-authority)) | no: single writer, forks detected (`membership::compare`) |
+| **Desired state, signed** | which config version every member runs | `config` ops in the same log, bundles in `mesh/tree/` ([Signed configs](../../architecture/daemon/decisions.md#signed-configs)) | no, same writer |
 | **Desired state, unsigned** | placements, where a [mesh service](../active/mesh-services.md) lives | `placements.json` per placing host (`fleet::placements`), a home not recorded yet | single writer if the control plane owns it; contested if any member may write |
 | **Per-member settings** | trust, agent grants, allowances, listen address | `member.toml`, each member its own | no, by design (a member's own setting) |
 | **Observed** | instance rows, capacity, the link graph | snapshots (`remotes.json` saved on the control plane), capacity reports, signed link reports flooded and held in memory (`fleet::graph`, `fleet::reports`) | no: re-derived from the members themselves; newest signed report wins (`Seen`) |

@@ -689,7 +689,8 @@ pub fn sign_config(ctx: &Ctx, root: &Path) -> Option<ConfigSigned> {
 /// [`sign_config`] of each of `roots`, in order, keeping what's worth
 /// saying: no `None` (no fleet, no config file) and no `NotAuthority` (a
 /// `machine add` on a member that isn't the authority signs nothing, and
-/// says nothing of it). `machine add` on the authority (ADR 0050).
+/// says nothing of it). `machine add` on the authority
+/// (docs/architecture/daemon/decisions.md#signed-configs).
 pub fn sign_configs(ctx: &Ctx, roots: &[PathBuf]) -> Vec<ConfigSigned> {
     roots
         .iter()

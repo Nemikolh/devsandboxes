@@ -124,7 +124,7 @@ fn parse_thread_args(args: &[String]) -> Result<ThreadVerb, String> {
 }
 
 /// The record to queue for `verb`. The body is only syntax-checked here and
-/// travels opaque (docs/decisions/0022-helper-has-no-dependencies.md); the key (and a
+/// travels opaque (docs/architecture/helper/decisions.md#dependency-free-helper); the key (and a
 /// message's thread and id) are pulled out so the outbox can coalesce and the
 /// host can report a rejected body against the right thread.
 fn thread_message(verb: ThreadVerb, at: u64) -> Result<Message, String> {

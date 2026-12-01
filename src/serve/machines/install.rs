@@ -261,7 +261,8 @@ pub fn decide_upgrade(remote: &Remote, ours: &str, our_sha256: &str) -> Upgrade 
 
 /// POSIX sh, one line. `$1`: the devsandbox just installed. Its `machine ls`
 /// is a client of the daemon there whose hello carries the new binary's
-/// build stamp, so a daemon on an older build hands off to it (ADR 0015),
+/// build stamp, so a daemon on an older build hands off to it
+/// (docs/architecture/daemon/decisions.md#newest-binary-wins),
 /// and the client waits for the successor to answer.
 pub const HANDOFF: &str = "\"$1\" machine ls --json </dev/null >/dev/null";
 

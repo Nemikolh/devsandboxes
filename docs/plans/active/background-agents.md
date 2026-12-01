@@ -10,7 +10,7 @@ agent with a headless server after. Running an agent in the sandbox needs
 [agent-credentials](../explore/agent-credentials.md) (an agent in the
 sandbox has no model key); endpoints need [helper-rpc](helper-rpc.md)'s
 host-opened channels and the fleet's routed streams ([fleet](fleet.md),
-[ADR 0046](../../decisions/0046-routed-streams-are-end-to-end-sessions.md)).
+[Routed streams](../../architecture/daemon/decisions.md#routed-streams)).
 
 ## Goal
 
@@ -53,7 +53,7 @@ instance's profile and isn't the agent, which is devsandbox's daemon.
 
 A feature (the zidane feature's next major) runs zidane's headless server
 in the instance, under `devsbd`'s supervision like a helper session
-([ADR 0054](../../decisions/0054-interactive-execs-are-helper-sessions-ended-only-on-purpose.md)).
+([Exec sessions](../../architecture/helper/decisions.md#exec-sessions)).
 It listens on nothing a network can reach: `devsbd` is its only peer, over
 a socket only `devsbd` and it can open. It authenticates no one: whatever
 reaches it came through devsandbox's checks. Its sessions, transcripts and
@@ -76,7 +76,7 @@ member identity and trust, the instance's profile, the sandbox's config.
 
 ### End to end between the two hosts
 
-An endpoint stream is a routed stream, so ADR 0046's session already
+An endpoint stream is a routed stream, so [routed streams](../../architecture/daemon/decisions.md#routed-streams)' session already
 seals it between the client's daemon and the instance's host
 (`Shared::serve_routed`, `Shared::serve_route`; with
 [mtls-links](mtls-links.md), the inner TLS session that plan
@@ -98,7 +98,7 @@ The daemon decides before it splices, from what it knows itself:
 
 1. The caller is the user: a local client of the daemon, or a member at
    `full` trust whose user attached to the instance (the same notion as
-   [ADR 0048](../../decisions/0048-a-profile-is-the-users-choice-and-only-its-name-crosses-machines.md)'s
+   [Profile choice](../../architecture/instances/decisions.md#profile-choice)'s
    attaches).
 2. Or the caller is another instance (an agent reading sessions, below).
    Its identity is the helper bridge it came in on, never anything it
@@ -158,7 +158,7 @@ connects through the endpoint instead of through its own pairing.
    `state::Instance` at `run` and kept by `rebuild`; `InstanceRow::endpoints`
    (names only) in the snapshot and the npm typings.
 2. **The helper's `ENDPOINT` channel.** A host-opened flowing channel and
-   cap bit (additive, ADR 0023); its header is the socket path from the
+   cap bit (additive, [additive protocol](../../architecture/helper/decisions.md#additive-protocol)); its header is the socket path from the
    host's record; `devsbd` dials it and splices, or answers a refusal.
 3. **`endpoint.open { instance, name }`** on the daemon API: local
    clients of the daemon's own user, the connection handed off to the

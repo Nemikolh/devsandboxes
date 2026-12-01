@@ -1,8 +1,8 @@
 > Archived 2026-11-17. Historical, may be wrong; do not use as a reference.
 > Current: [architecture/runtimes.md#gpus](../../architecture/runtimes.md#gpus),
 > [architecture/daemon/fleet.md#placement](../../architecture/daemon/fleet.md#placement),
-> [ADR 0055](../../decisions/0055-gpus-follow-the-devcontainer-spec-and-a-required-one-refuses.md),
-> [ADR 0056](../../decisions/0056-a-gpu-is-placed-where-a-worker-lends-one.md)
+> [GPU requirements](../../architecture/instances/decisions.md#gpu-requirements),
+> [GPU placement](../../architecture/daemon/decisions.md#gpu-placement)
 
 # GPUs
 
@@ -30,7 +30,7 @@ has a GPU and lends it.
    parse and are warned as not enforced). `hostRequirements.cpus`,
    `memory`, `storage` keep the "ignored" warning. No devsandbox key, no
    `runArgs` pass-through: GPUs go through the backend capability model
-   ([ADR 0012](../../decisions/0012-runtime-differences-are-backend-capabilities.md)).
+   ([Backend capabilities](../../architecture/decisions.md#backend-capabilities)).
 2. Required and no usable GPU: `run` refuses, naming why (stricter than
    the devcontainers CLI, which warns and runs). `"optional"`: a warning,
    the container runs without one.

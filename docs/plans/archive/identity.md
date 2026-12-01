@@ -1,8 +1,8 @@
 > Archived 2026-10-27. Historical, may be wrong; do not use as a reference.
 > Current: [architecture/instances/identity.md](../../architecture/instances/identity.md),
-> decisions [0038](../../decisions/0038-sandboxes-run-as-the-host-user-planned-per-runtime-mode.md),
-> [0039](../../decisions/0039-browser-sandbox-kept-where-it-can-work.md),
-> [0040](../../decisions/0040-root-configs-migrate-in-place-asked-per-verb.md)
+> decisions [Host user identity](../../architecture/instances/decisions.md#host-user-identity),
+> [Browser sandbox](../../architecture/instances/decisions.md#browser-sandbox),
+> [Root config migration](../../architecture/decisions.md#root-config-migration)
 
 # Identity: one user model across runtimes
 

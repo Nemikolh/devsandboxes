@@ -1,12 +1,11 @@
 # Fleet: machines as one pool of capacity
 
 Status: planned (step 13 on, waiting on the orchestrator interface). Steps 1-12 shipped
-([fleet](../../architecture/daemon/fleet.md), ADRs
-[0042](../../decisions/0042-fleet-workers-follow-their-hubs-version.md),
-[0043](../../decisions/0043-every-machine-is-a-fleet-member.md),
-[0044](../../decisions/0044-one-fleet-authority-signs-membership.md),
-[0045](../../decisions/0045-a-routed-stream-proves-its-origin-per-stream.md),
-[0046](../../decisions/0046-routed-streams-are-end-to-end-sessions.md)):
+([fleet](../../architecture/daemon/fleet.md),
+[Pinned fleet build](../../architecture/daemon/decisions.md#pinned-fleet-build),
+[One fleet](../../architecture/daemon/decisions.md#one-fleet),
+[Fleet authority](../../architecture/daemon/decisions.md#fleet-authority),
+[Routed streams](../../architecture/daemon/decisions.md#routed-streams)):
 steps 1-6 on two kinds of machine (ssh machines and lending workers),
 steps 7-8 down to one: every machine one peer link per pair, reached
 only over its channels, a laptop joining with `machine add <control-plane>`;
@@ -81,7 +80,7 @@ A's daemon holds `ssh -T -o BatchMode=yes X devsandbox fleet-link`,
 always while both are up, retried with the links' backoff. That's the
 only way a link forms, whichever end is (or later becomes) the control plane. ssh
 stays the transport
-([ADR 0020](../../decisions/0020-machines-over-plain-ssh-with-protocol-match.md)).
+([Links over plain ssh](../../architecture/daemon/decisions.md#links-over-plain-ssh)).
 Each host's `machines.toml` lists the links it dials (name, target).
 
 **The transport is a seam.** A link is one byte pipe from a `Transport`
@@ -131,7 +130,7 @@ sandboxes and instances (a member's daemon watches the control plane with
 cycles), and can run a member's config on that member, or elsewhere as
 [Trust](#trust-worker-or-full) allows. Config authority for a member's
 own roots stays with that member
-([ADR 0002](../../decisions/0002-config-is-the-security-boundary.md));
+([Config is the security boundary](../../architecture/decisions.md#config-is-the-security-boundary));
 a config placed elsewhere runs as its home member resolved it.
 
 ### Joining and leaving
@@ -253,7 +252,7 @@ git remote, when there is one, is only a shortcut for the bulk.
   non-ignored files, written through a temporary index (`write-tree`,
   `commit-tree`), never touching the user's index, branch or stash, and
   through `host_git`
-  ([ADR 0003](../../decisions/0003-host-git-never-runs-repo-controlled-code.md)).
+  ([Host git](../../architecture/instances/decisions.md#host-git)).
   Ignored files the worktree wants (`.worktreeinclude`,
   `worktree-include`) go alongside as a tar.
 - **Wire**: the receiver sends the commits it has for that repo identity;
@@ -291,7 +290,7 @@ its callers: the plan keeps the seam, the git implementation is v1.
 
 ### Versions
 
-Replaced by [ADR 0053](../../decisions/0053-the-authority-pins-the-fleets-build.md)
+Replaced by [Pinned fleet build](../../architecture/daemon/decisions.md#pinned-fleet-build)
 ([fleet: Versions](../../architecture/daemon/fleet.md#versions)): the
 authority pins the build, members follow the pin. What follows is the
 earlier, control-plane-led scheme.
@@ -299,7 +298,7 @@ earlier, control-plane-led scheme.
 Every member runs the control plane's exact build, and updates itself: it learns
 the control plane's version from the link hellos, and when it differs fetches that
 version, installs it and lets its own version handoff restart its daemon
-([ADR 0015](../../decisions/0015-newest-binary-wins-version-handoff.md)):
+([Newest binary wins](../../architecture/daemon/decisions.md#newest-binary-wins)):
 
 - **Published version**: the release asset for its own platform from
   GitHub (`devsandbox-<v>-<target>.tar.gz`, as
@@ -673,8 +672,9 @@ can't see them; both invest in what is being removed.
       for the stream's origin; requesters try paths in order (direct,
       then fewest hops, preferring hops that stay up) and fail over
       (decision 21). `machine trust worker`'s ssh warning comes from the
-      graph, shown in `machine ls` and the Machines tab. ADR 0043
-      accepted (0041 removed); `machines.md` and `fleet.md`
+      graph, shown in `machine ls` and the Machines tab.
+      [One fleet](../../architecture/daemon/decisions.md#one-fleet)
+      recorded; `machines.md` and `fleet.md`
       (architecture) rewritten. Until 10c a relay still sees and can
       alter a routed stream's bytes after its opening.
 
@@ -733,8 +733,9 @@ can't see them; both invest in what is being removed.
         point, each with its chain. `member.get`'s `exposed_by`, `machine
         trust worker`'s warning naming it, `machine ls` and the Machines
         tab ([What `worker` protects](#trust-worker-or-full)).
-      - **10b.9 Docs close.** ADR 0045 (a routed stream's origin proof),
-        ADR 0043 accepted and 0041 removed (links to it fixed),
+      - **10b.9 Docs close.** [Routed streams](../../architecture/daemon/decisions.md#routed-streams)
+        (a routed stream's origin proof) and
+        [one fleet](../../architecture/daemon/decisions.md#one-fleet) recorded,
         `machines.md` and `fleet.md` rewritten, `docs/status.md`, this
         step's as-built note.
 
@@ -777,8 +778,9 @@ can't see them; both invest in what is being removed.
       - **10c.2 Encrypted routed streams.** The opening carries both
         ephemeral keys (decision 61) and yields the session;
         `Shared::serve_routed` and `Shared::serve_route` pump through it
-        (decision 64). Tampering-relay tests in `route.rs`. ADR 0046
-        (supersedes 0045's "a relay sees and can alter bytes").
+        (decision 64). Tampering-relay tests in `route.rs`.
+        [Routed streams](../../architecture/daemon/decisions.md#routed-streams)
+        (a relay no longer sees or can alter bytes).
       - **10c.3 The agent grant** (decisions 65, 67). `member.toml`'s
         grants, `agent_for` by proven key, `machines.toml`'s `agent`
         flag gone, `machines.set {agent}` on any machine, the grantees in
@@ -898,7 +900,7 @@ can't see them; both invest in what is being removed.
       untracked files come back as uncommitted). Bundles of given refs
       `--not` a list of haves (unknown ones dropped, none new: no
       bundle), the tips a repo has (capped). All through the `host_git`
-      family (ADR 0003).
+      family ([host git](../../architecture/instances/decisions.md#host-git)).
     - **12b Repo caches and haves on the receiver.** A worker keeps one
       bare cache per repo identity and sender, `<fleet root>/repos/<repo
       id>.git` (`host_git_bare`); a `bundle` transfer names its repo
@@ -979,7 +981,7 @@ can't see them; both invest in what is being removed.
     Ships with the Inbox's removal). As first written: instances carry
     `origin_host` and repo identity; `ls`/the dashboard show where they
     run. The dispatcher (on the control plane) keeps authorizing on its host
-    ([ADR 0030](../../decisions/0030-dispatcher-control-is-authorized-on-the-host.md));
+    ([Dispatcher control on the host](../../architecture/automations/decisions.md#dispatcher-control-on-the-host));
     `dispatch::Executor`'s subprocess becomes a placed, forwarded verb;
     the control plane's `state.toml` records child → machine; `exec`/`run-*` ops go
     through forwarded calls; `branches` reads the control plane's repo cache.
@@ -1051,7 +1053,7 @@ step 12 does.
     follows the control plane's exact version (a downgrade is a forced handoff);
     installs in place at `exe::devsandbox()`. Verified by a signed
     `SHA256SUMS` against the embedded release key, then `fleet-hello`
-    ([ADR 0047](../../decisions/0047-release-downloads-are-verified-by-signed-checksums.md)).
+    ([Signed release checksums](../../architecture/daemon/decisions.md#signed-release-checksums)).
 11. Placement runs in the daemon.
 12. Step 3's code: the control plane clones `origin` with its own credentials and
     sends a bundle over `TRANSFER`; a placed member never needs
@@ -1103,7 +1105,7 @@ step 12 does.
     the end that isn't the control plane follows a control-plane peer, whichever end dialed
     (an ssh machine of a control plane self-updates too; a dev build only with
     `dev-builds` or `full`); two non-control-planes need a protocol match.
-    Superseded by [ADR 0053](../../decisions/0053-the-authority-pins-the-fleets-build.md).
+    Superseded by [Pinned fleet build](../../architecture/daemon/decisions.md#pinned-fleet-build).
 26. `lend.toml` goes with lending (step 8); `[serve] control_plane` stays the control plane
     flag until step 9 puts `control_plane` in `member.toml`.
 27. A link `API` stream carries no relay sentinel: inside a mux stream
@@ -1169,7 +1171,7 @@ step 12 does.
     config lives: it reads its home member's config from the mesh. While
     the home member is up, an edit there reaches it at once; while it is
     down, the last copy the mesh holds is the current config
-    ([ADR 0030](../../decisions/0030-dispatcher-control-is-authorized-on-the-host.md)'s
+    ([Dispatcher control on the host](../../architecture/automations/decisions.md#dispatcher-control-on-the-host)'s
     check runs against it). When the member running a dispatcher goes
     down, a per-dispatcher setting says what the control plane does: move it to
     another member, or notify that it is down.
@@ -1422,7 +1424,7 @@ step 12 does.
     (`[allow] gpus = true`, or `trust = "full"`), a required GPU is
     placed only there, and it stops being a tie. Nothing in it needs a
     host path, so 41's open question doesn't block it
-    ([ADR 0056](../../decisions/0056-a-gpu-is-placed-where-a-worker-lends-one.md)).
+    ([GPU placement](../../architecture/daemon/decisions.md#gpu-placement)).
 
 ## Open questions
 

@@ -22,7 +22,8 @@
 //! membership (`membership.adopt`, or `membership.sign` of this host),
 //! this host's registry entry, and this host's membership, whose adopt
 //! writes its `control_plane`; on the authority, from a local client, this host's
-//! configs signed (`changes::sign_configs`, ADR 0050) before the links
+//! configs signed (`changes::sign_configs`,
+//! docs/architecture/daemon/decisions.md#signed-configs) before the links
 //! reload; then the proposal of whichever end's introduction
 //! the add made, the machine's over the still-open probe
 //! (`membership.propose`).
@@ -118,7 +119,7 @@ pub struct Ctx {
 /// Run `method` if it's a `machines.*` one; `None` otherwise. `local`: from
 /// a local client, not a peer (a `full` one reaches `machines.*`): only
 /// then does an `add` on the authority sign this host's configs, as only a
-/// local client's verbs do (ADR 0049, 0050).
+/// local client's verbs do (docs/architecture/daemon/decisions.md#signed-configs).
 pub fn call(method: &str, params: Value, ctx: &Ctx, local: bool) -> Option<Answer> {
     let answer = match method {
         "machines.probe" => parse(params).and_then(|p| probe(p, ctx)),

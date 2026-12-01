@@ -1,5 +1,5 @@
 > Archived 2026-11-20. Historical, may be wrong; do not use as a reference.
-> Current: [mounts-and-state.md](../../architecture/instances/mounts-and-state.md#host-git), [ADR 0057](../../decisions/0057-host-git-never-follows-what-a-sandbox-can-write.md)
+> Current: [mounts-and-state.md](../../architecture/instances/mounts-and-state.md#host-git), [Host git](../../architecture/instances/decisions.md#host-git)
 
 # Host-side hardening
 
@@ -8,7 +8,7 @@ Status: shipped.
 Fixes for bugs the credential plans' review found in today's code (the
 reviews are not in the repo; each bug is restated here with its
 evidence). All share one cause: the host trusts files a container can
-write. [ADR 0003](../../decisions/0003-host-git-never-runs-repo-controlled-code.md)
+write. [Host git](../../architecture/instances/decisions.md#host-git)
 stops host git from *running* repo-controlled code; these stop it from being
 *pointed* elsewhere, and stop host file copies and per-instance dirs from
 leaking across instances.

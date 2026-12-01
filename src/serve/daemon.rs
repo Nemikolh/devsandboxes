@@ -3103,7 +3103,7 @@ fn config_notes(signed: &machines::changes::ConfigSigned, key: &str, told: &mut 
 /// can pass. From a linked or routed `peer` (`Table::Peer`), also a root
 /// named like a signed config but not its copy, outside the peer's fleet
 /// root (`fleet::mesh::check_peer_root_in`); a local client's own roots
-/// stay unchecked (ADR 0002).
+/// stay unchecked (docs/architecture/decisions.md#config-is-the-security-boundary).
 fn check_mesh_copy(params: &Value, shared: &Shared, peer: Option<&lent::Peer>) -> Result<(), String> {
     let (Some(member), Some(data)) = (shared.member.as_deref(), shared.data_dir()) else { return Ok(()) };
     let Some(root) = params["root"].as_str().map(Path::new).filter(|r| r.is_absolute()) else { return Ok(()) };
@@ -3908,7 +3908,7 @@ fn hello(id: Option<u64>, params: Value, shared: &Shared, conn: &mut ConnState) 
     // A fleet control plane's hello never hands this daemon off: only a local client's
     // newer binary replaces it, or any binary of this user's that forces it
     // (a fleet worker following its control plane's version, a downgrade included:
-    // ADR 0042).
+    // docs/architecture/daemon/decisions.md#pinned-fleet-build).
     let local = matches!(conn.table, Table::Full);
     let forced = params.force && local && conn.own_user;
     if params.force && !forced {
@@ -4447,7 +4447,8 @@ pub(crate) mod tests {
     }
 
     /// A peer's build from a root named like a signed config but not its
-    /// copy is refused; a local client's isn't looked at (ADR 0002).
+    /// copy is refused; a local client's isn't looked at
+    /// (docs/architecture/decisions.md#config-is-the-security-boundary).
     #[test]
     fn a_peer_cant_build_a_non_copy_named_like_a_signed_config() {
         use crate::serve::fleet::identity::{Signer, SigningKey};

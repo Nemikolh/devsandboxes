@@ -1,13 +1,13 @@
 > Archived 2026-11-11. Historical, may be wrong; do not use as a reference.
-> Current: [architecture/daemon/fleet.md](../../architecture/daemon/fleet.md), [ADR 0050](../../decisions/0050-machine-add-on-the-authority-signs-its-configs.md)
+> Current: [architecture/daemon/fleet.md](../../architecture/daemon/fleet.md), [Signed configs](../../architecture/daemon/decisions.md#signed-configs)
 
 # Fleet driver: a server runs it, a laptop drives it
 
 Status: shipped. Built on [fleet](../active/fleet.md) steps 1-12
 ([fleet](../../architecture/daemon/fleet.md),
 [machines](../../architecture/daemon/machines.md), ADRs
-[0044](../../decisions/0044-one-fleet-authority-signs-membership.md),
-[0049](../../decisions/0049-the-authority-signs-a-config-every-member-runs.md)).
+[Fleet authority](../../architecture/daemon/decisions.md#fleet-authority),
+[Signed configs](../../architecture/daemon/decisions.md#signed-configs)).
 
 ## Goal
 
@@ -87,7 +87,7 @@ me`); the authority doesn't even hold it until its link redials.
 - Docs: `fleet.md` join section ("H joins X's fleet" ~:85), Proposals
   (~:1897), `membership.*` list; `machines.md` `machine add` paragraph
   (~:789); `docs/reference/api.md` (new method); drop the status.md
-  entry; ADR 0044 is unchanged in substance (no new ADR).
+  entry; [fleet authority](../../architecture/daemon/decisions.md#fleet-authority) is unchanged in substance.
 
 ## Step 2: `machine add` on the authority signs its configs
 
@@ -111,9 +111,9 @@ me`); the authority doesn't even hold it until its link redials.
   member over a real link (modelled on `a_member_installs_each_signed_version`,
   `changes.rs` ~:1283) if the harness allows.
 - Docs: `fleet.md` Config versions (who signs: verbs *and* `machine
-  add`), `machines.md` `machine add`, `api.md` `machines.add`, ADR 0049's
-  "its own verbs only" (a new short ADR superseding that sentence, or
-  amend per `docs/README.md` rules: new ADR), site doc if it states the
+  add`), `machines.md` `machine add`, `api.md` `machines.add`,
+  [signed configs](../../architecture/daemon/decisions.md#signed-configs)'s
+  "its own verbs only" (amend the entry), site doc if it states the
   "run a verb first" step (`site/`, grep).
 
 ## Step 3: a run from the authority brings the repos

@@ -64,7 +64,7 @@ Reading the file in pure Rust rather than with `git config
 --get-regexp` in a one-off container (the plan's first idea) needs no git
 in the image, works before any image is built, and is deterministic; it
 runs no git on the host either (decision
-[0057](../../decisions/0057-host-git-never-follows-what-a-sandbox-can-write.md)).
+[Host git](../instances/decisions.md#host-git)).
 
 The run that records a git folder prints one line: the folder's GitHub
 fence, or that it has none, or the warning.

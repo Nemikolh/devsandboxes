@@ -106,15 +106,14 @@ is frozen: no new work on it.
   versions: a `run`/`rebuild`/`start` typed on the authority signs its
   config root's hash as the root's next `config` version when it
   changed (a `machine add` there signs `~/.devsandboxes` and
-  `member.toml`'s `roots` the same way, [ADR
-  0050](decisions/0050-machine-add-on-the-authority-signs-its-configs.md)),
+  `member.toml`'s `roots` the same way, [Signed configs](architecture/daemon/decisions.md#signed-configs)),
   and every other member installs that version's files from a bundle
   it stored, else pulls them from the peer that gave it the log, as its own copy under
   `mesh/tree/<name>/`, kept while the authority is offline; that copy
   is one of the member's roots, and a `run`/`rebuild`/`start`/`services
   rebuild` there runs only while it is the signed head (a copy changed in
   place is reinstalled from its stored bundle), from the daemon, a dispatcher's child ops, autostart or the
-  CLI alike ([ADR 0049](decisions/0049-the-authority-signs-a-config-every-member-runs.md)). Transfer v1
+  CLI alike ([Signed configs](architecture/daemon/decisions.md#signed-configs)). Transfer v1
   (step 12): a placed run's folders move from their own checkouts with
   a WIP snapshot, no remote needed, into per-repo caches on the worker
   (repeat sends carry only the delta) and on the control plane, and `devsandbox
@@ -122,7 +121,7 @@ is frozen: no new work on it.
   the work back as hidden refs. Next: step 13, re-scoped to an
   external orchestrator's children and waiting on its interface (see
   the order above).
-  → [plan](plans/active/fleet.md); [fleet](architecture/daemon/fleet.md#routed-streams), [ADR 0044](decisions/0044-one-fleet-authority-signs-membership.md), [ADR 0045](decisions/0045-a-routed-stream-proves-its-origin-per-stream.md), [ADR 0046](decisions/0046-routed-streams-are-end-to-end-sessions.md)
+  → [plan](plans/active/fleet.md); [fleet](architecture/daemon/fleet.md#routed-streams), [Fleet authority](architecture/daemon/decisions.md#fleet-authority), [Routed streams](architecture/daemon/decisions.md#routed-streams)
 - **daemon**: Windows as a remote-only client of a machine.
   → [plan](plans/active/windows-support.md)
 - **helper**: drop the host-side `lsof` fallback for a forward's listening
@@ -156,25 +155,25 @@ is frozen: no new work on it.
   `git fetch <sha>`) reaches a private fork outside the fence: a fork
   network shares one object store, and no GitHub API says whether a SHA
   is reachable from a repository's refs, so fencing it needs a ref walk
-  per SHA. → [ADR 0063](decisions/0063-github-reads-are-fenced-on-the-response.md); `broker::policy`
+  per SHA. → [Fenced GitHub reads](architecture/credentials/decisions.md#fenced-github-reads); `broker::policy`
 - **runtimes**: GPU CI: a job on a self-hosted GPU runner running a
   sandbox and a service with `hostRequirements.gpu` on docker, rootless
   docker and podman, behind a test gate of its own (the `CI` rule would
-  fail every other job). → [ADR 0055](decisions/0055-gpus-follow-the-devcontainer-spec-and-a-required-one-refuses.md)
+  fail every other job). → [GPU requirements](architecture/instances/decisions.md#gpu-requirements)
 - **runtimes**: GPU device selection (some GPUs, not every one), other
   vendors, and GPUs under gVisor (`runsc --nvproxy`,
   [isolation](plans/active/isolation.md)).
 - **machines**: `machine add` asking what this host lends too when it
   joins the target's fleet or starts one with it (today it only prints a
   `devsandbox machine allow` hint); `machine add`'s `--allow` flags name
-  the target's allowances. → [ADR 0056](decisions/0056-a-gpu-is-placed-where-a-worker-lends-one.md);
+  the target's allowances. → [GPU placement](architecture/daemon/decisions.md#gpu-placement);
   `commands::machine::own_allow_hint`
 - **machines**: compacting superseded `Op::Build` entries out of the
   membership log; keeping the previous binary and rolling back when a
   pinned build can't link within some minutes; pinning a build made on
   another platform (`devsandbox machine build sign <path>`), for a
   mixed-platform dev fleet.
-  → [ADR 0053](decisions/0053-the-authority-pins-the-fleets-build.md)
+  → [Pinned fleet build](architecture/daemon/decisions.md#pinned-fleet-build)
 - **helper**: opening files (`xdg-open report.pdf`): to the VS Code window
   attached to the instance, or the host's opener for a path in a
   bind-mounted workspace. Refused today (exit 3).
@@ -193,7 +192,7 @@ is frozen: no new work on it.
   attach (output only, no takeover), a bounded replay of what a session
   printed while detached, an opt-in idle timeout, and printing the
   `exec --attach` line when a client is displaced.
-  → [ADR 0054](decisions/0054-interactive-execs-are-helper-sessions-ended-only-on-purpose.md); `devsbd` `sessions.rs`
+  → [Exec sessions](architecture/helper/decisions.md#exec-sessions); `devsbd` `sessions.rs`
 
 - **instances**: repeat-instance worktrees in a container volume instead
   of a host bind (ownership stops mattering, faster I/O on VM-backed

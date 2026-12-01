@@ -1,10 +1,10 @@
 > Archived 2026-11-26. Historical, may be wrong; do not use as a reference.
 > Current: [architecture/daemon/package-cache.md](../../architecture/daemon/package-cache.md),
-> decision [0062](../../decisions/0062-only-the-daemon-writes-the-shared-package-store.md)
+> decision [Daemon-written package store](../../architecture/daemon/decisions.md#daemon-written-package-store)
 
 # Package cache: the daemon keeps what it downloads
 
-[ADR 0061](../../decisions/0061-package-caches-are-per-instance-unless-shared-explicitly.md)
+[Per-instance caches](../../architecture/instances/decisions.md#per-instance-caches)
 gave every instance its own package cache, so every new instance
 downloads cold. This plan brings back warm starts without one sandbox
 writing anything another trusts. Only the daemon writes the shared

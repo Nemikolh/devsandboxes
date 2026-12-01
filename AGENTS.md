@@ -43,7 +43,7 @@ Per-module detail lives in `docs/architecture/<area>/` and in each module's
 - The host runs git only through the `host_git*` constructors
   (`src/commands/run/git.rs`), and fetches `origin` only through
   `fetch_trusted_origin` (`run/origin.rs`, pinned URL). See
-  `docs/decisions/0003-host-git-never-runs-repo-controlled-code.md`.
+  `docs/architecture/instances/decisions.md#host-git`.
 - `src/key_guard.rs` refuses any container bind or build path covering the
   member key or credential files: every new runtime `run`/`build` spawn
   runs the key guard's `check_argv` on its final argv.

@@ -539,7 +539,7 @@ fn no_ssh(name: &str, kind: MachineKind) -> String {
 }
 
 /// A downgrade by semver: the daemon there doesn't hand off to an older
-/// semver (ADR 0015), so it keeps its build until restarted.
+/// semver (docs/architecture/daemon/decisions.md#newest-binary-wins), so it keeps its build until restarted.
 fn older_note(name: &str, from: &str, ours: &str) -> Option<String> {
     let semver = |hello: &str| crate::serve::proto::semver_triple(hello.split_whitespace().next().unwrap_or(""));
     (semver(ours) < semver(from)).then(|| {

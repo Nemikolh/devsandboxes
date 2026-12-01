@@ -2,7 +2,7 @@
 > Current: [daemon/updates.md](../../architecture/daemon/updates.md),
 > [update CLI](../../reference/update-cli.md),
 > [images and features](../../architecture/instances/images-and-features.md),
-> [ADR 0059](../../decisions/0059-feature-updates-run-in-the-features-image.md)
+> [Feature updates](../../architecture/instances/decisions.md#feature-updates)
 
 # Feature updates
 

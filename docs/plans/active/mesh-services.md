@@ -17,7 +17,7 @@ instance's `global` service is refused under the worker policy anyway
 ## Goal
 
 A `global` service of an authority-signed config root
-([ADR 0049](../../decisions/0049-the-authority-signs-a-config-every-member-runs.md))
+([Signed configs](../../architecture/daemon/decisions.md#signed-configs))
 runs once in the fleet, and every instance whose config links it reaches
 it as `<name>:<port>` on whatever member it runs, the bytes between
 members encrypted because they ride the peer links (or routed streams).
@@ -34,7 +34,7 @@ goes) and global services of host-local roots (unchanged, per host).
 | Service + ClusterIP, DNS `db.ns.svc` | the service name, resolved in the container to a loopback address its helper listens on |
 | kube-proxy on each node (iptables/IPVS: ClusterIP → endpoint pod IPs) | the member's daemon: an in-container listener's connections → the service's home member |
 | flat pod network, routed by the CNI | no shared network across hosts: peer links and routed streams |
-| pod-to-pod traffic in the clear unless a CNI with WireGuard/IPsec or a mesh's mTLS is opted into | every cross-member byte inside a link (ssh today, [mtls-links](mtls-links.md) next) or an end-to-end routed session ([ADR 0046](../../decisions/0046-routed-streams-are-end-to-end-sessions.md)); no opt-in |
+| pod-to-pod traffic in the clear unless a CNI with WireGuard/IPsec or a mesh's mTLS is opted into | every cross-member byte inside a link (ssh today, [mtls-links](mtls-links.md) next) or an end-to-end routed session ([Routed streams](../../architecture/daemon/decisions.md#routed-streams)); no opt-in |
 | NetworkPolicy, opt-in | only instances whose config links the service get a listener; the home checks the caller member |
 | Endpoints: many replicas | one backend (a stateful service is the case that matters) |
 
@@ -69,7 +69,7 @@ The home creates the container as today (`ensure_service`, its `ports`
 published on loopback, `loopback_publish`), on a per-root network named
 from the root name rather than `project_id` so a member's restart or a
 moved copy finds it again. The worker policy doesn't apply: a signed
-root is already outside it (ADR 0049); `key_guard` still runs.
+root is already outside it ([signed configs](../../architecture/daemon/decisions.md#signed-configs)); `key_guard` still runs.
 
 ### The local endpoint in each container
 
@@ -86,7 +86,7 @@ container.
 - **Listener: the helper** (proposed). `devsbd daemon` binds
   `<addr>:<port>` for each of the service's ports, told by the host over
   `RPC` (a `listen.set` method, additive per
-  [ADR 0023](../../decisions/0023-helper-protocol-grows-additively.md)).
+  [Additive protocol](../../architecture/helper/decisions.md#additive-protocol)).
   Each accepted connection becomes a daemon-opened stream toward the host
   on a new flowing channel `SERVICE`, its first line naming `(service,
   port)`, as `SSH_AGENT` streams are opened today
@@ -140,7 +140,7 @@ heals without touching the instances.
   refused), the root signed and declaring the service `global`, the port
   one of the service's. The trust table admits it under `worker` too,
   for this form only: serving a signed root's service is what the
-  signature consented to (ADR 0049); today's `{root, …}` form keeps its
+  signature consented to ([signed configs](../../architecture/daemon/decisions.md#signed-configs)); today's `{root, …}` form keeps its
   `tunnel::confine` gate.
 - Nothing about the instance crosses: the home trusts the member's word
   about which of its instances asked. Finer grants (members allowed per
@@ -149,7 +149,7 @@ heals without touching the instances.
 ### Lifetime
 
 References are derived, never stored
-([ADR 0010](../../decisions/0010-services-isolated-by-default-refcounts-derived.md)),
+([Service scope](../../architecture/instances/decisions.md#service-scope)),
 but a fleet's are spread over members that sleep:
 
 - The home keeps the service while the head of its root's signed config

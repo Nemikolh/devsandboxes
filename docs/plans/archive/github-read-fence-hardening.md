@@ -1,9 +1,9 @@
 > Archived 2026-11-26. Historical, may be wrong; do not use as a reference.
-> Current: [architecture/credentials/broker.md](../../architecture/credentials/broker.md), [ADR 0063](../../decisions/0063-github-reads-are-fenced-on-the-response.md), [ADR 0064](../../decisions/0064-github-search-goes-public-only-outside-the-fence.md)
+> Current: [architecture/credentials/broker.md](../../architecture/credentials/broker.md), [Fenced GitHub reads](../../architecture/credentials/decisions.md#fenced-github-reads), [Fenced GitHub reads](../../architecture/credentials/decisions.md#fenced-github-reads)
 
 # GitHub read fence: hardening
 
-The read fence ([ADR 0063](../../decisions/0063-github-reads-are-fenced-on-the-response.md),
+The read fence ([Fenced GitHub reads](../../architecture/credentials/decisions.md#fenced-github-reads),
 [broker](../../architecture/credentials/broker.md#graphql)) runs live.
 A second adversarial pass, probing the live broker read-only, found four
 more ways past it:

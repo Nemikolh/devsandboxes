@@ -4,7 +4,7 @@
 //! made through a temp index so the user's index, branches, stash and
 //! working tree stay as they are; and the other way, [`apply_wip`], a
 //! snapshot's tree put back into a checkout as uncommitted changes. All
-//! through `host_git` (docs/decisions/0003-host-git-never-runs-repo-controlled-code.md),
+//! through `host_git` (docs/architecture/instances/decisions.md#host-git),
 //! every child bounded as [`super::repo`]'s are.
 
 use std::path::Path;

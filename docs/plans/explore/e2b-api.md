@@ -44,8 +44,8 @@ E2B calls into the API methods the dashboard and CLI already use
 
 | E2B | devsandbox |
 |---|---|
-| template (`templateID`) | a sandbox config, `[sandbox.<name>]` of the root the listener serves; template builds refused (config is written, not uploaded: [ADR 0002](../../decisions/0002-config-is-the-security-boundary.md)) |
-| sandbox (`sandboxID`) | an instance, by its persistent id ([ADR 0006](../../decisions/0006-persistent-instance-id-separate-from-name.md)) |
+| template (`templateID`) | a sandbox config, `[sandbox.<name>]` of the root the listener serves; template builds refused (config is written, not uploaded: [Config is the security boundary](../../architecture/decisions.md#config-is-the-security-boundary)) |
+| sandbox (`sandboxID`) | an instance, by its persistent id ([Instance id](../../architecture/instances/decisions.md#instance-id)) |
 | `POST /v2/sandboxes` | the `run` verb, detached, answered once the instance is up; with `--place` semantics on a control plane, so the API fronts the fleet |
 | `GET /sandboxes`, `GET /sandboxes/{id}` | `instances.list` rows, `metadata` stored with the instance |
 | `DELETE /sandboxes/{id}` | `rm` |
@@ -68,7 +68,7 @@ and maps each call onto the instance's helper over `RPC` streams
   `stdin-eof` records.
 - `Filesystem.*` and `/files` → nothing exists: a new helper `fs.*` RPC
   family (stat, list, read, write, move, remove, watch). The helper has
-  no dependencies and no libc ([ADR 0022](../../decisions/0022-helper-has-no-dependencies.md)),
+  no dependencies and no libc ([Dependency-free helper](../../architecture/helper/decisions.md#dependency-free-helper)),
   so `WatchDir` means raw inotify syscalls, or polling.
 - A sandbox's other ports (`getHost(port)`) → the forward engine's
   `Connect` streams into the instance

@@ -6,7 +6,7 @@
 //! and cuts a checkout with no remote from it ([`land_from`]), never
 //! needing credentials. All git runs through
 //! `commands::run`'s `host_git` family
-//! (docs/decisions/0003-host-git-never-runs-repo-controlled-code.md):
+//! (docs/architecture/instances/decisions.md#host-git):
 //! hooks and fsmonitor off, the repo's config checked first. Every git child
 //! is bounded ([`run`], [`optional`]: `runtime::bounded`, a timeout and a
 //! stdout cap).

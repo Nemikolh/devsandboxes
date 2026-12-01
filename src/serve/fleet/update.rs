@@ -9,7 +9,8 @@
 //! and installed over this daemon's binary, which then takes over by a
 //! forced handoff ([`update`] over [`Steps`]); the release's `SHA256SUMS`
 //! must hash to the pin's and carry a signature by [`RELEASE_KEY`], and the
-//! archive's sha256 must be its line (ADR 0047). A dev pin comes over a
+//! archive's sha256 must be its line
+//! (docs/architecture/daemon/decisions.md#signed-release-checksums). A dev pin comes over a
 //! link instead, from a peer that has it ([`pushes`], [`push`]), and a
 //! host taking dev builds on the pin's platform installs it once its
 //! sha256 is the pin's ([`install_received`]); a host that can't or won't

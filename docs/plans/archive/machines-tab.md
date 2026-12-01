@@ -8,7 +8,7 @@ Status: shipped
 
 Each machine has an `agent` flag (`machines.toml`, off by default; see
 [machines](../../architecture/daemon/machines.md) *Agent* and ADR
-[0036](../../decisions/0036-machines-get-the-agent-over-our-relay-never-ssh-a.md)).
+[Machine agent relay](../../architecture/daemon/decisions.md#machine-agent-relay)).
 Today only the CLI flips it (`devsandbox machine set <name> --agent on|off`,
 API `machines.set {name, agent}`, `src/serve/machines/api.rs` `set`). The
 dashboard never calls a `machines.*` method and its tabs are fixed.

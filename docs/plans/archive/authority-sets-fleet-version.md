@@ -1,6 +1,6 @@
 > Archived 2026-11-17. Historical, may be wrong; do not use as a reference.
 > Current: [architecture/daemon/fleet.md#versions](../../architecture/daemon/fleet.md#versions),
-> [ADR 0053](../../decisions/0053-the-authority-pins-the-fleets-build.md)
+> [Pinned fleet build](../../architecture/daemon/decisions.md#pinned-fleet-build)
 
 # The authority sets the fleet's version
 
@@ -32,7 +32,7 @@ laptop the user develops on, upgrading the laptop first breaks it:
 
 The authority can already move the control plane and then revoke it
 (`membership::apply` refuses revoking the control plane until another is
-named), and can make every member run any config (ADR 0049). Taking code
+named), and can make every member run any config ([signed configs](../../architecture/daemon/decisions.md#signed-configs)). Taking code
 from it adds no trust the fleet doesn't already give it.
 
 Second gap: a member accepts any binary its control plane pushes.
@@ -48,7 +48,7 @@ builds on its platform, at check time already.
 membership log.**
 
 1. **`Op::Build` in the log.** The pin is a membership log entry, like
-   `Op::Config` ([ADR 0049](../../decisions/0049-the-authority-signs-a-config-every-member-runs.md)),
+   `Op::Config` ([Signed configs](../../architecture/daemon/decisions.md#signed-configs)),
    not a standalone `identity::Statement`: `identity::Seen` is in memory
    only (`graph::Graph`) and keyed per signing key, so a restart (which
    every update's handoff is) or a `rotate` would reopen replay. The log
@@ -99,7 +99,7 @@ membership log.**
    stop deciding by who is the control plane.
    - published pin: download the release for this platform, verify it
      against `SHA256SUMS.sig`
-     ([ADR 0047](../../decisions/0047-release-downloads-are-verified-by-signed-checksums.md))
+     ([Signed release checksums](../../architecture/daemon/decisions.md#signed-release-checksums))
      and the pin's `SHA256SUMS` hash, install, hand off;
    - dev pin: taken only on the pin's platform and with `dev-builds`
      (or trust `full`), as today. With pins automatic, `dev-builds` is
@@ -131,14 +131,14 @@ membership log.**
 
 - Every new binary the authority's daemon starts on is pinned fleet-wide
   (any `target/debug/devsandbox` run hands the daemon off,
-  [ADR 0015](../../decisions/0015-newest-binary-wins-version-handoff.md)).
+  [Newest binary wins](../../architecture/daemon/decisions.md#newest-binary-wins)).
   Members with `dev-builds` on its platform hand off with it, their
   links cycle and remote terminals over them drop; a pinned build whose
   update path is broken strands them until fixed by hand. Installing an
   older build on the authority pins it, a fleet downgrade.
 - A compromised authority key is code execution on every member's host,
   outside containers. That was already true through signed configs
-  (ADR 0049); the superseding ADR says so.
+  ([signed configs](../../architecture/daemon/decisions.md#signed-configs)); the superseding ADR says so.
 - A peer can withhold a newer `Op::Build` (freeze); any other direct
   peer's sync delivers it. Not closed further.
 - Mixed-platform dev fleets stay behind on dev pins: they run published

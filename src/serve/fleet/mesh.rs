@@ -627,7 +627,8 @@ pub fn check_root_in(data: &Path, member_toml: &Path, root: &Path) -> Result<()>
 /// `~/.devsandboxes`, `fleet::lent::own_roots`) is unsigned, maybe stale,
 /// and nobody else checks it. A root in the peer's own `fleet_root`
 /// (`lent::Peer::fleet_root`: code it moved here, a placed run's) isn't
-/// this host's, so not refused. Local clients never come here (ADR 0002).
+/// this host's, so not refused. Local clients never come here
+/// (docs/architecture/decisions.md#config-is-the-security-boundary).
 pub fn check_peer_root_in(data: &Path, member_toml: &Path, root: &Path, fleet_root: Option<&Path>) -> Result<()> {
     check_root_in(data, member_toml, root)?;
     if copy_of(data, root).is_some() {
@@ -1595,7 +1596,8 @@ build = { dockerfile = "dockerfiles/db/Dockerfile" }
         let link = base.join("home/other");
         std::os::unix::fs::symlink(&own, &link).unwrap();
         assert!(format!("{:#}", check_peer_root_in(&data, &member, &link, None).unwrap_err()).contains("signed config `cfg`"));
-        // A local client's check doesn't look at names (ADR 0002).
+        // A local client's check doesn't look at names
+        // (docs/architecture/decisions.md#config-is-the-security-boundary).
         check_root_in(&data, &member, &own).unwrap();
         // The copy itself, and a root of another name, pass.
         check_peer_root_in(&data, &member, &tree, None).unwrap();

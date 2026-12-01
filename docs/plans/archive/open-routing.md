@@ -3,7 +3,7 @@
 > [daemon/fleet.md](../../architecture/daemon/fleet.md#opening-urls),
 > [daemon/forwards.md](../../architecture/daemon/forwards.md#open-forwards),
 > [instances/profiles.md](../../architecture/instances/profiles.md),
-> [ADR 0048](../../decisions/0048-a-profile-is-the-users-choice-and-only-its-name-crosses-machines.md)
+> [Profile choice](../../architecture/instances/decisions.md#profile-choice)
 
 # Open routing: a container's `xdg-open` opens on the user's desktop
 
@@ -170,7 +170,7 @@ open = ["firefox"]
   queued, exit 0. Anything else (a path, no argument) → `xdg-open`'s exit
   codes: 1 for usage, 3 for "devsbd: opening files isn't supported; open
   URLs only". The shim checks syntax and length only (no dependencies,
-  [ADR 0022](../../decisions/0022-helper-has-no-dependencies.md)); the
+  [Dependency-free helper](../../architecture/helper/decisions.md#dependency-free-helper)); the
   host decides what's allowed.
 - **Record**: a new `kind open` in `src/devsbd/notify.rs` (`at`, `url`)
   queued through the outbox and poked like `devsbd notify`. The outbox
@@ -199,7 +199,7 @@ open = ["firefox"]
   member that opened the latest user attach: a local `exec` / dashboard
   terminal tab / `devsandbox vscode` = this host; a `PTY` stream over a
   link or route = its proven origin (`serve::fleet::pty`,
-  [ADR 0045](../../decisions/0045-a-routed-stream-proves-its-origin-per-stream.md)).
+  [Routed streams](../../architecture/daemon/decisions.md#routed-streams)).
   The record goes there. Nothing attached yet, or the latest attach was
   local → open here if this host has a display; otherwise refused and
   logged (`no attached client to open <url> on`).

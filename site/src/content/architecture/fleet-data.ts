@@ -35,13 +35,13 @@ const L = {
   plan: (rev?: string): SourceLink => ({ label: rev ? 'Fleet plan (design only)' : 'Fleet plan', path: 'docs/plans/active/fleet.md', rev }),
   machinesDoc: (rev?: string): SourceLink => ({ label: 'Machines', path: 'docs/architecture/daemon/machines.md', rev }),
   status: { label: 'Status', path: 'docs/status.md' } as SourceLink,
-  adr36: (rev?: string): SourceLink => ({ label: 'ADR 0036', path: 'docs/decisions/0036-machines-get-the-agent-over-our-relay-never-ssh-a.md', rev }),
-  adr43: { label: 'ADR 0043', path: 'docs/decisions/0043-every-machine-is-a-fleet-member.md' } as SourceLink,
-  adr44: { label: 'ADR 0044', path: 'docs/decisions/0044-one-fleet-authority-signs-membership.md' } as SourceLink,
-  adr46: { label: 'ADR 0046', path: 'docs/decisions/0046-routed-streams-are-end-to-end-sessions.md' } as SourceLink,
-  adr49: { label: 'ADR 0049', path: 'docs/decisions/0049-the-authority-signs-a-config-every-member-runs.md' } as SourceLink,
-  adr53: { label: 'ADR 0053', path: 'docs/decisions/0053-the-authority-pins-the-fleets-build.md' } as SourceLink,
-  adr56: { label: 'ADR 0056', path: 'docs/decisions/0056-a-gpu-is-placed-where-a-worker-lends-one.md' } as SourceLink,
+  adr36: (rev?: string): SourceLink => ({ label: 'Machine agent relay', path: 'docs/architecture/daemon/decisions.md#machine-agent-relay', rev }),
+  adr43: { label: 'One fleet', path: 'docs/architecture/daemon/decisions.md#one-fleet' } as SourceLink,
+  adr44: { label: 'Fleet authority', path: 'docs/architecture/daemon/decisions.md#fleet-authority' } as SourceLink,
+  adr46: { label: 'Routed streams', path: 'docs/architecture/daemon/decisions.md#routed-streams' } as SourceLink,
+  adr49: { label: 'Signed configs', path: 'docs/architecture/daemon/decisions.md#signed-configs' } as SourceLink,
+  adr53: { label: 'Pinned fleet build', path: 'docs/architecture/daemon/decisions.md#pinned-fleet-build' } as SourceLink,
+  adr56: { label: 'GPU placement', path: 'docs/architecture/daemon/decisions.md#gpu-placement' } as SourceLink,
   src: (label: string, path: string, rev?: string): SourceLink => ({ label, path, rev }),
 };
 
@@ -122,7 +122,7 @@ export const why: Card[] = [
     title: 'A sandbox only ran where its config and code were',
     summary: md('Running `web` on another box meant copying its config and checkout there by hand.', '**Now devsandbox moves both.**'),
     layers: howLayer(
-      "A placed run sends the config folder as an archive and each folder's branch plus a snapshot of its uncommitted work, straight from its checkout: no remote, no credentials on the worker. Repeat sends carry only the delta, and `devsandbox fetch <machine>/<instance>` brings the work back as hidden refs. Separately, a config the authority runs is signed, and every member installs that version (ADR 0049).",
+      "A placed run sends the config folder as an archive and each folder's branch plus a snapshot of its uncommitted work, straight from its checkout: no remote, no credentials on the worker. Repeat sends carry only the delta, and `devsandbox fetch <machine>/<instance>` brings the work back as hidden refs. Separately, a config the authority runs is signed, and every member installs that version (signed configs).",
     ),
     links: [L.src('Code transfer', 'src/serve/fleet/code/mod.rs'), L.src('Fetch-back', 'src/serve/fleet/code/fetch.rs'), L.adr49, L.status],
   },
@@ -135,7 +135,7 @@ export const why: Card[] = [
       "**Now members follow the build the fleet's authority pinned, downgrades included.**",
     ),
     layers: howLayer(
-      "The authority pins its own build in the membership log whenever its daemon starts on a new one. Every other member, the control plane included, compares itself with the pin on each link: a published release is downloaded and checked against its signed checksums; a dev build is copied from any peer that has it, and taken only with `dev-builds = true` or `full` trust on the same OS and CPU. A member that can't follow stays linked, shown `behind: <why>`. ADR 0053.",
+      "The authority pins its own build in the membership log whenever its daemon starts on a new one. Every other member, the control plane included, compares itself with the pin on each link: a published release is downloaded and checked against its signed checksums; a dev build is copied from any peer that has it, and taken only with `dev-builds = true` or `full` trust on the same OS and CPU. A member that can't follow stays linked, shown `behind: <why>`. Pinned fleet build.",
     ),
     links: [L.adr53, L.src('Update decision', 'src/serve/fleet/update.rs'), L.status],
   },
@@ -313,7 +313,7 @@ export const commands: CommandRow[] = [
         {
           label: 'Today',
           body: md(
-            "`update::decide` against the log's latest `Op::Build` pin: download a published release (checked against signed `SHA256SUMS`), receive a dev build from a peer that has it (same sha256 and platform, `dev-builds` or `full`), or stay `behind` with the link served anyway. ADR 0053.",
+            "`update::decide` against the log's latest `Op::Build` pin: download a published release (checked against signed `SHA256SUMS`), receive a dev build from a peer that has it (same sha256 and platform, `dev-builds` or `full`), or stay `behind` with the link served anyway. Pinned fleet build.",
           ),
         },
       ],
@@ -538,7 +538,7 @@ export const machines: MachinesState[] = [
       { from: 'fleet-link', to: 'K serve', label: '(2) attach', detail: md("Each stream goes to K's daemon with `link.attach` (peer, proven key, channel), served under K's trust for L, fleet root `fleet/L/`.") },
       { from: 'fleet-link', to: 'K serve', label: '(3) announce', detail: md("`links.inbound` for the link's life: K's `Machines` then holds L over `fleet-L.sock`, and L is a placement candidate.") },
       { from: 'K', to: 'B', label: '(4) peer link', detail: md("The same as (1) with K the dialer. B binds `agent-link-K.sock` while K serves AGENT to it.") },
-      { from: 'L', to: 'B', label: 'routed stream', detail: md("With no link to B, L binds `route-B.sock` from the link graph. Each stream opens on `ROUTE` naming L, B and the path; K checks its next hop and splices; B proves L's key (ADR 0045) and serves it under B's trust for L. Both ends seal every record (ADR 0046).") },
+      { from: 'L', to: 'B', label: 'routed stream', detail: md("With no link to B, L binds `route-B.sock` from the link graph. Each stream opens on `ROUTE` naming L, B and the path; K checks its next hop and splices; B proves L's key (routed streams) and serves it under B's trust for L. Both ends seal every record (routed streams).") },
       { from: 'B', to: 'L', label: 'agent grant', detail: md("If L ran `machine set B --agent on`, B probes L over the route and binds `agent-route-L.sock` while L serves. K never sees the agent's bytes.") },
       { from: 'L', to: 'K', label: 'run --place', detail: md("L asks K's `fleet.place`; K asks each candidate both reach for capacity and answers. If B wins, L sends the root and bundles over `route-B.sock` into B's `fleet/L/`, then forwards the verb. K unreachable: it runs on L with a note.") },
     ],

@@ -385,7 +385,7 @@ doesn't resolve).
 Every instance, sandbox and service row carries `root`, the config root
 it's from (`null` for an instance older than that record), and
 `mesh_root`, the name the membership log signs that root under
-([ADR 0049](../decisions/0049-the-authority-signs-a-config-every-member-runs.md)):
+([Signed configs](../architecture/daemon/decisions.md#signed-configs)):
 on the authority the name `mesh/roots.toml` binds to it, on a member the
 signed copy the root is exactly (`fleet::mesh::root_id`). Absent for an
 unsigned root, and in a local `ps --json` (the daemon tags rows,

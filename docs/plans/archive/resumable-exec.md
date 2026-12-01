@@ -2,7 +2,7 @@
 > Current: [architecture/helper/in-container.md#sessions…](../../architecture/helper/in-container.md#sessions-devsbd-session-newattachlsrmprune),
 > [architecture/daemon/fleet.md#pty](../../architecture/daemon/fleet.md#pty),
 > [architecture/dashboard/terminal.md](../../architecture/dashboard/terminal.md),
-> [ADR 0054](../../decisions/0054-interactive-execs-are-helper-sessions-ended-only-on-purpose.md)
+> [Exec sessions](../../architecture/helper/decisions.md#exec-sessions)
 
 # Resumable exec: interactive sessions that outlive their connection
 
@@ -385,8 +385,8 @@ parked until someone misses it.
 - Tests: flag parsing and conflicts (`src/main.rs`
   `exec_session_flags_parse`), the argv, `session_exec`'s routing.
 - Docs: `docs/architecture/helper/in-container.md` (*Sessions*: how one
-  ends), the CLI reference where `exec`'s flags are listed, an ADR in
-  `docs/decisions/` for the policy at the plan's close.
+  ends), the CLI reference where `exec`'s flags are listed, an entry in
+  `architecture/helper/decisions.md` for the policy at the plan's close.
 
 ## Step 5: link terminals resumable when the helper isn't root
 

@@ -11,13 +11,13 @@ runtime.
 
 | Kubernetes | devsandbox | Where |
 |---|---|---|
-| Cluster | the fleet: every machine is a member ([ADR 0043](../decisions/0043-every-machine-is-a-fleet-member.md)) | [fleet.md](../architecture/daemon/fleet.md) |
+| Cluster | the fleet: every machine is a member ([One fleet](../architecture/daemon/decisions.md#one-fleet)) | [fleet.md](../architecture/daemon/fleet.md) |
 | Node | a machine, a fleet member: `machines.toml` (the machines this host links to), `member.toml` (this host's own name, `control_plane`, `trust`, `[allow]`, `[caps]`) | `serve::machines` (`Entry`), `serve::fleet::member` |
 | Node status, allocatable | the capacity report each daemon's snapshots carry; `member.toml`'s `[caps]` are soft caps | `serve::capacity`; [Capacity](../architecture/daemon/fleet.md#capacity) |
 | kubelet | the per-host daemon `devsandbox serve`: runs the verbs, polls the runtime, holds the bridges to every instance's helper | `src/serve/`; [role.md](../architecture/daemon/role.md) |
 | kube-apiserver | each daemon's API (one unix socket per user and host), and the control plane's federated view of every member's instances | `serve::api`, `serve::snapshots::merge`; [api.md](api.md) |
 | kube-scheduler | placement on the control plane: scores members' capacity, image and repo locality; `run --place` from a member asks it with `fleet.place` | `serve::fleet::place::place`; [Placement](../architecture/daemon/fleet.md#placement) |
-| etcd | files are the truth on each host ([ADR 0001](../decisions/0001-files-are-the-truth-the-daemon-is-replaceable.md)): `state.toml`, the membership log `membership.json` (replicated by `fleet.sync`), authority-signed config versions under `mesh/tree/` ([ADR 0049](../decisions/0049-the-authority-signs-a-config-every-member-runs.md)), the control plane's saved rows `remotes.json` | `src/state.rs`, `serve::fleet::membership`, `serve::fleet::mesh`, `serve::machines::saved` |
+| etcd | files are the truth on each host ([Files are the truth](../architecture/decisions.md#files-are-the-truth)): `state.toml`, the membership log `membership.json` (replicated by `fleet.sync`), authority-signed config versions under `mesh/tree/` ([Signed configs](../architecture/daemon/decisions.md#signed-configs)), the control plane's saved rows `remotes.json` | `src/state.rs`, `serve::fleet::membership`, `serve::fleet::mesh`, `serve::machines::saved` |
 | Cluster CA, kubeadm PKI | the fleet's authority signs the membership log; each member has an ed25519 key (`member.key`) every peer link proves | `serve::fleet::identity` (`FileKeyStore`), `serve::fleet::membership`, `serve::fleet::proof`; [Member identity](../architecture/daemon/fleet.md#member-identity) |
 | `kubeadm join`, TLS bootstrapping, CSR approval | `machine add` (the target's key fingerprint confirmed, the authority signs its `add`, another member signs a capped introduction); `machine pending\|approve\|deny` on the authority | `serve::machines::join`, `serve::fleet::proposals`, `serve::machines::changes`; [Approvals and pushes](../architecture/daemon/fleet.md#approvals-and-pushes) |
 | Node authorizer, RBAC | the trust table for every remote caller (`trust = "worker"\|"full"`), the worker policy over placed work's run and build argvs with `member.toml`'s `[allow]`, and exposure over the link graph | `serve::daemon::Table`, `serve::fleet::lent`, `worker_policy::Policy`, `serve::fleet::graph::exposure`; [Trust](../architecture/daemon/fleet.md#trust) |
@@ -36,9 +36,9 @@ runtime.
 | Container image | the base image or build plus a derived image with devcontainer features | `commands::run::image`; [images-and-features.md](../architecture/instances/images-and-features.md) |
 | Labels | container labels: `config_hash` and `build_hash` (drift), `devsandbox.sandbox` | `commands::drift_decision`; [rebuild-and-drift.md](../architecture/instances/rebuild-and-drift.md) |
 | `restartPolicy` | `autostart = "runtime"` (the runtime's restart policy where the backend has one) or `true` (the daemon's once-per-boot pass) | `commands::autostart`, `Backend::set_restart_policy` |
-| CRI, containerd | the `Backend` trait over docker, podman and Apple `container`; differences are capabilities ([ADR 0012](../decisions/0012-runtime-differences-are-backend-capabilities.md)) | `runtime::Backend`; [runtimes.md](../architecture/runtimes.md) |
+| CRI, containerd | the `Backend` trait over docker, podman and Apple `container`; differences are capabilities ([Backend capabilities](../architecture/decisions.md#backend-capabilities)) | `runtime::Backend`; [runtimes.md](../architecture/runtimes.md) |
 | RuntimeClass | none ([isolation](../plans/active/isolation.md)) | |
-| Device plugins, extended resources | GPUs only: `hostRequirements.gpu`, a worker's capacity report says whether it lends one, placement filters on it | `runtime::gpu`, `place::gpu_check`; [ADR 0056](../decisions/0056-a-gpu-is-placed-where-a-worker-lends-one.md) |
+| Device plugins, extended resources | GPUs only: `hostRequirements.gpu`, a worker's capacity report says whether it lends one, placement filters on it | `runtime::gpu`, `place::gpu_check`; [GPU placement](../architecture/daemon/decisions.md#gpu-placement) |
 | CNI | per-instance (or per-root, `global`) networks on one host | `commands::services`, `commands::subnet`; [Networks](../architecture/instances/services.md#networks) |
 | Service, kube-proxy | none across machines ([mesh services](../plans/active/mesh-services.md)); on one host a service is reached by its network alias | [Reaching a service](../architecture/instances/services.md#reaching-a-service) |
 | `kubectl port-forward` | the daemon's forwards (ad-hoc and `forwardPorts`) and `devsandbox port`, tunnelled through the helper, over `TUNNEL` streams to another machine | `serve::forwards`, `commands::port`, `commands::tunnel`; [forwards.md](../architecture/daemon/forwards.md) |
@@ -70,4 +70,4 @@ link rides its transport's security (ssh: encryption and the host key,
 [Transport](../architecture/daemon/fleet.md#transport)), and a routed
 stream is sealed end to end between origin and destination, so relays
 see only ciphertext
-([ADR 0046](../decisions/0046-routed-streams-are-end-to-end-sessions.md)).
+([Routed streams](../architecture/daemon/decisions.md#routed-streams)).

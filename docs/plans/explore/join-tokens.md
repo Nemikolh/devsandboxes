@@ -55,7 +55,7 @@ never in the log: a token isn't membership.
 `join` runs on a host that already has the binary. Getting it there
 without ssh: the release download members already make when they follow
 the control plane's version, verified against the embedded release key
-([ADR 0047](../../decisions/0047-release-downloads-are-verified-by-signed-checksums.md),
+([Signed release checksums](../../architecture/daemon/decisions.md#signed-release-checksums),
 `fleet::update::fetch_verified`). A one-liner install script would carry
 the same check, or be the weak link; a dev build has no such path (it
 comes over `TRANSFER` once linked).

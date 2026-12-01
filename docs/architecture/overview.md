@@ -4,7 +4,7 @@ What devsandbox is made of and how the parts fit. Read this first, then
 follow the link for the area you're touching. Each section is a summary;
 the linked docs are the reference. What doesn't work yet is in
 [status.md](../status.md), and why things are the way they are is in
-[decisions/](../decisions/).
+[decisions.md](decisions.md) and each area's `decisions.md`.
 
 devsandbox is a Rust CLI that runs devcontainer-style sandboxes on docker,
 podman or Apple `container`. A config root's `devsandboxes.toml` declares
@@ -28,9 +28,9 @@ worktree.
 - [Config is the security boundary](decisions.md#config-is-the-security-boundary):
   mount sources come only from config.
 - Host git never runs repo-controlled code.
-  [0003](../decisions/0003-host-git-never-runs-repo-controlled-code.md)
+  [Host git](instances/decisions.md#host-git)
 - Two instances never share a working tree.
-  [0004](../decisions/0004-two-instances-never-share-a-working-tree.md)
+  [One working tree per instance](instances/decisions.md#one-working-tree-per-instance)
 
 ## Config
 

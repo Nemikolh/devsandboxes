@@ -1006,7 +1006,7 @@ is forwarded (a hang-up meanwhile is seen once the forward starts).
   dashboard shows as its status line. `undone` doesn't fetch.
 
 All of it is host git through `run::git`'s family
-([ADR 0003](../../decisions/0003-host-git-never-runs-repo-controlled-code.md)):
+([host git](../instances/decisions.md#host-git)):
 `host_git` on checkouts, `host_git_bare` on the cache, `host_git_new`
 for `git init`; hooks and fsmonitor off, repo config checked. Branch
 names are `repo::check_branch`'s (plain characters, no `..`, no

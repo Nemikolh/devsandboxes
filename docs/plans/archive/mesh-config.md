@@ -1,6 +1,6 @@
 > Archived 2026-11-11. Historical, may be wrong; do not use as a reference.
 > Current: [daemon/fleet.md](../../architecture/daemon/fleet.md#approvals-and-pushes) (*Config versions*),
-> [ADR 0049](../../decisions/0049-the-authority-signs-a-config-every-member-runs.md)
+> [Signed configs](../../architecture/daemon/decisions.md#signed-configs)
 
 # Mesh config: a signed config every member runs
 
@@ -29,7 +29,7 @@ fork detection, `changes::sync` / `flood` and "the end behind takes the
 later entries" already carry any `Op` to every member without its
 signer. Replaces, for mesh roots, the fleet plan's "config authority for
 a member's own roots stays with that member"
-([fleet](fleet.md#members-links-and-the-hub), ADR 0002); an ADR records
+([fleet](fleet.md#members-links-and-the-hub), [config is the security boundary](../../architecture/decisions.md#config-is-the-security-boundary)); an ADR records
 it when this plan closes.
 
 ## Decisions

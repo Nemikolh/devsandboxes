@@ -28,7 +28,7 @@ it refuses the `run`, never falls back silently.
 - **Apple `container`** already runs a VM per container; `gvisor` there is
   refused, not treated as satisfied (open question below).
 - **A probe, a `Backend` capability**
-  ([ADR 0012](../../decisions/0012-runtime-differences-are-backend-capabilities.md)):
+  ([Backend capabilities](../../architecture/decisions.md#backend-capabilities)):
   whether the runtime has `runsc` registered (docker: `docker info`'s
   runtimes; podman: a `runsc` it can find). Callers branch on the
   capability, never on the runtime name; the `run` argv gains the

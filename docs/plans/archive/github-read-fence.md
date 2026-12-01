@@ -1,5 +1,5 @@
 > Archived 2026-11-26. Historical, may be wrong; do not use as a reference.
-> Current: [architecture/credentials/broker.md](../../architecture/credentials/broker.md), [ADR 0063](../../decisions/0063-github-reads-are-fenced-on-the-response.md)
+> Current: [architecture/credentials/broker.md](../../architecture/credentials/broker.md), [Fenced GitHub reads](../../architecture/credentials/decisions.md#fenced-github-reads)
 
 # GitHub read fence
 
@@ -7,7 +7,7 @@ The repo fence ([fence](../../architecture/credentials/fence.md)) keeps
 writes, git and REST `/repos/…` reads inside an instance's repos, but
 GraphQL queries and REST's repo-less reads (`/search/*`, `/notifications`,
 received events) go out credentialed and come back whole. Under a broad
-credential ([ADR 0058](../../decisions/0058-a-broad-token-is-the-homes-opt-in.md))
+credential ([Broad tokens](../../architecture/credentials/decisions.md#broad-tokens))
 that's every private repo the account can see: checked live, a sandbox
 read the tree and a file of a private repo outside its fence over
 GraphQL, listed all 114 private repos, and `search/issues?q=is:private`

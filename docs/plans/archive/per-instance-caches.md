@@ -1,6 +1,6 @@
 > Archived 2026-11-25. Historical, may be wrong; do not use as a reference.
 > Current: [architecture/instances/mounts-and-state.md](../../architecture/instances/mounts-and-state.md),
-> decision [0061](../../decisions/0061-package-caches-are-per-instance-unless-shared-explicitly.md)
+> decision [Per-instance caches](../../architecture/instances/decisions.md#per-instance-caches)
 
 # Per-instance caches
 

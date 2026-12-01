@@ -1,7 +1,7 @@
 > Archived 2026-10-17. Historical, may be wrong; do not use as a reference.
 > Current: [architecture/daemon/machines.md](../../architecture/daemon/machines.md#agent),
 > [architecture/helper/ssh-agent.md](../../architecture/helper/ssh-agent.md),
-> [decisions/0036](../../decisions/0036-machines-get-the-agent-over-our-relay-never-ssh-a.md)
+> [Machine agent relay](../../architecture/daemon/decisions.md#machine-agent-relay)
 
 # Machines: noisy login shells, opt-in agent forwarding
 
@@ -223,7 +223,7 @@ default per machine, carried over our own frame protocol instead of
 ## Close
 
 Per the orchestrator workflow: machines.md / ssh-agent.md / api.md checked
-against the code, an ADR for "agent forwarding over our own relay, never
-`ssh -A`" in `docs/decisions/`, `docs/status.md` limitations (e.g. several
+against the code, an entry for "agent forwarding over our own relay, never
+`ssh -A`" in `architecture/daemon/decisions.md`, `docs/status.md` limitations (e.g. several
 laptops on one machine: the newest relay socket wins), this plan archived,
 machines-next.md items 1–2 dropped.

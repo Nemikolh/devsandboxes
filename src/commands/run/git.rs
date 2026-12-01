@@ -463,7 +463,7 @@ impl Entry {
 }
 
 /// Why `e` makes the repo unsafe for host git, or `None` when it is on the
-/// allowlist (docs/decisions/0003-host-git-never-runs-repo-controlled-code.md).
+/// allowlist (docs/architecture/instances/decisions.md#host-git).
 /// Anything unknown is refused.
 fn refusal(e: &Entry) -> Option<String> {
     let key = e.key.as_str();

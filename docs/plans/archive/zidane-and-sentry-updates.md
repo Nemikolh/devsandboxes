@@ -1,6 +1,6 @@
 > Archived 2026-11-22. Historical, may be wrong; do not use as a reference.
 > Current: [daemon/updates.md](../../architecture/daemon/updates.md),
-> [ADR 0059](../../decisions/0059-feature-updates-run-in-the-features-image.md),
+> [Feature updates](../../architecture/instances/decisions.md#feature-updates),
 > github.com/devsandboxes/features (`src/zidane`, `src/sentry`)
 
 # zidane and sentry updates
@@ -10,7 +10,7 @@ Status: agreed; building.
 ## Goal
 
 The zidane and sentry features update like gh
-([ADR 0059](../../decisions/0059-feature-updates-run-in-the-features-image.md)):
+([Feature updates](../../architecture/instances/decisions.md#feature-updates)):
 the feature declares a read-only `${sharedVolumes}` bin dir and an update
 command baked in its image; devsandbox's daemon runs it on schedule in a
 throwaway container; no sandbox can write the binary the others run.

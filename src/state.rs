@@ -414,7 +414,7 @@ impl Instance {
 }
 
 /// Host-side runtime state, stored in the user data dir. This file, not the
-/// daemon, is the truth (docs/decisions/0001-*): docker is the source of
+/// daemon, is the truth (docs/architecture/decisions.md#files-are-the-truth): docker is the source of
 /// truth for liveness, this only maps names to containers.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct State {

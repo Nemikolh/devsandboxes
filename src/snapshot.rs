@@ -147,7 +147,7 @@ pub struct InstanceRow {
     pub root: Option<String>,
     /// The name the membership log signs `root` under (the authority's
     /// binding, or a member's exact copy: `serve::fleet::mesh::root_id`,
-    /// docs/decisions/0049-the-authority-signs-a-config-every-member-runs.md);
+    /// docs/architecture/daemon/decisions.md#signed-configs);
     /// set by the row's own host (`serve::api::InstancesList::of`), `None`
     /// for an unsigned root.
     #[serde(default, skip_serializing_if = "Option::is_none")]

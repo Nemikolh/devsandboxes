@@ -23,7 +23,7 @@
 //! msg PR 123\nneeds you    notify only, required
 //! body {"key":"pr-123",…}  thread-put|thread-send only, required: the JSON
 //!                          body. The helper only syntax-checks it
-//!                          (docs/decisions/0022-helper-has-no-dependencies.md); the host
+//!                          (docs/architecture/helper/decisions.md#dependency-free-helper); the host
 //!                          owns the schema.
 //! url https://…            open only, required: the URL to open on the host
 //!                          (the host checks the scheme, see `src/open.rs`)

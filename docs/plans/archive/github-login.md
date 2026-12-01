@@ -2,7 +2,7 @@
 > Current: [credentials/login.md](../../architecture/credentials/login.md),
 > [credentials/gh.md](../../architecture/credentials/gh.md),
 > [credentials CLI](../../reference/credentials-cli.md),
-> [ADR 0058](../../decisions/0058-a-broad-token-is-the-homes-opt-in.md)
+> [Broad tokens](../../architecture/credentials/decisions.md#broad-tokens)
 
 # GitHub login
 

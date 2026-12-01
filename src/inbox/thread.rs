@@ -1,5 +1,5 @@
 //! The `devsbd thread put` body: the schema the host checks, and nothing the
-//! helper knows about (docs/decisions/0022-helper-has-no-dependencies.md: the helper only
+//! helper knows about (docs/architecture/helper/decisions.md#dependency-free-helper: the helper only
 //! checks JSON syntax, so everything here runs on the host).
 //!
 //! The body comes from inside a container and ends up driving dashboard

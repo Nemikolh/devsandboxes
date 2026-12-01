@@ -22,7 +22,6 @@ User-facing docs live in `site/` (and the config reference in
 | `architecture/` | how each area works | true now; changes in the same commit as the code |
 | `reference/` | exhaustive specs | true now; same commit as the code |
 | `architecture/**/decisions.md` | the rules that shape an area, each with why and what was rejected | edited in place: a changed rule is rewritten, one that stops holding is deleted |
-| `decisions/` | old ADRs, being moved into the `decisions.md` files | not added to |
 | `status.md` | in progress, planned, parked, known limitations | the only place for state |
 | `plans/explore/` | ideas being explored, direction not agreed | one per topic; moves to `active/` once agreed, deleted if dropped |
 | `plans/active/` | work agreed, not done yet | one per topic; once shipped, its decisions go to the area's `decisions.md` and it moves to `archive/` |

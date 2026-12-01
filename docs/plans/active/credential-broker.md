@@ -16,10 +16,10 @@ routing to the newest capable bridge
 ([ssh-agent](../../architecture/helper/ssh-agent.md)), `AGENT` streams and
 `[[agent]]` grants by member key over links and routes
 ([fleet](../../architecture/daemon/fleet.md)), profiles and
-[ADR 0048](../../decisions/0048-a-profile-is-the-users-choice-and-only-its-name-crosses-machines.md)
+[Profile choice](../../architecture/instances/decisions.md#profile-choice)
 (only a profile's name crosses machines; what it does is the host's own
 file), signed configs
-([ADR 0049](../../decisions/0049-the-authority-signs-a-config-every-member-runs.md)).
+([Signed configs](../../architecture/daemon/decisions.md#signed-configs)).
 
 ## Goal
 
@@ -100,7 +100,7 @@ the guarantee; `devsandbox vscode` warns, git-gateway).
   as `worker_policy` does for worker trust. A sandbox that needs the config
   gets its files read-only, one bind each (agent-credentials); an edit it
   wants to the live config is a host-side confirm (the diff shown as a
-  permission request, step 4b), with ADR 0049 signing on top from step 6.
+  permission request, step 4b), with [signed configs](../../architecture/daemon/decisions.md#signed-configs) signing on top from step 6.
   The config refusal holds without claims (an edit could hand a sibling or the next
   `rebuild` claims), so a config inside its own `folder` (`folder = "."`)
   stops running: move it beside the repo.

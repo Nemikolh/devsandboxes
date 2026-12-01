@@ -1,5 +1,5 @@
 > Archived 2026-11-16. Historical, may be wrong; do not use as a reference.
-> Current: [decisions/0052-rows-name-their-signed-config-root.md](../../decisions/0052-rows-name-their-signed-config-root.md), [architecture/dashboard/tabs-and-actions.md](../../architecture/dashboard/tabs-and-actions.md)
+> Current: [Rows name their config root](../../architecture/daemon/decisions.md#rows-name-their-config-root), [architecture/dashboard/tabs-and-actions.md](../../architecture/dashboard/tabs-and-actions.md)
 
 # Mesh root groups
 
@@ -7,7 +7,7 @@ The dashboard's Instances tree groups by (machine, sandbox name), so a
 fleet whose members all run one signed config shows every sandbox once
 per host (`s`, then `box/s`, …). The mesh has one config, made of
 signed config roots (`devsandboxes.toml` dirs on `<machine>/<path>`,
-signed by the authority: [ADR 0049](../../decisions/0049-the-authority-signs-a-config-every-member-runs.md)),
+signed by the authority: [Signed configs](../../architecture/daemon/decisions.md#signed-configs)),
 and every instance came from one of them. What got lost is the root's
 identity: rows carry only `root`, a path on their own host, so nothing
 says the authority's `~/.devsandboxes` and a member's
