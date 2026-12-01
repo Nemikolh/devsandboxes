@@ -23,11 +23,10 @@ worktree.
 
 ## Principles
 
-- Files are the truth, the daemon is replaceable: liveness comes from the
-  runtime, host state is files, stopping the daemon loses nothing.
-  [0001](../decisions/0001-files-are-the-truth-the-daemon-is-replaceable.md)
-- Config is the security boundary: mount sources come only from config.
-  [0002](../decisions/0002-config-is-the-security-boundary.md)
+- [Files are the truth](decisions.md#files-are-the-truth), the daemon is
+  replaceable: liveness comes from the runtime, host state is files.
+- [Config is the security boundary](decisions.md#config-is-the-security-boundary):
+  mount sources come only from config.
 - Host git never runs repo-controlled code.
   [0003](../decisions/0003-host-git-never-runs-repo-controlled-code.md)
 - Two instances never share a working tree.

@@ -1,0 +1,122 @@
+# Cross-cutting decisions
+
+The rules that shape the whole tool — state, security, config merging,
+runtimes and machine-readable output — each with why and what was rejected.
+
+## Files are the truth
+
+The container runtime is the source of liveness; host-side state lives in
+files next to `state.toml` in the data dir (`state.toml`, `inbox.json`,
+`forwards.toml`, `machines.toml`, `dashboard.toml`). The daemon holds only
+what can't be a file (connections, running forwards, subscribers, in-flight
+verbs); stopping it loses nothing, and its successor rebuilds from the files
+and the runtime. Every command works without it: verbs fall back to running
+in-process, `inbox` reads and mutates the store directly, and the daemon
+starts lazily. Everything is named `devsandbox-…`, so it shows up in plain
+`docker ps`. Mechanism: [overview](overview.md).
+
+- Why: a daemon that owned state would make every crash, upgrade handoff or
+  `kill` a data-loss event, and the CLI useless whenever it isn't running.
+- Rejected: a daemon-owned database or in-memory registry as the single
+  source of truth (that loss). The cost: two writers (daemon and CLI
+  fallback) touch each file, so every store needs locked read-modify-write
+  and atomic rename.
+- Code: `serve::verbs_client::in_process`, `serve::client::connect`,
+  `inbox::wire`
+
+## Config is the security boundary
+
+Host mount sources come only from the config file the user wrote (`caches`,
+shell history, declared `mounts`), expanded from a fixed set of `${…}`
+variables. No CLI flag, API parameter or control op adds a mount: `run`'s
+per-invocation extras (`RunExtras`) are env and dispatcher ownership only,
+the dispatcher's `--env` names are filtered, and control requests are
+re-authorized against the config as it is now.
+
+- Why: agents drive devsandbox from the host CLI and from inside containers;
+  if any path could name a host path to mount, an agent could mount `~/.ssh`
+  or `/` into a sandbox and the sandbox would protect nothing.
+- Rejected: a flag or API parameter that adds a host path (reviewing the
+  config would no longer be reviewing the attack surface). An agent with CLI
+  access gets start/exec/stop, not arbitrary host access; a new host path in
+  a container must go through a config field, and an ad-hoc mount means
+  editing the config (which drifts the instance, see
+  [drift by hash labels](instances/decisions.md#drift-by-hash-labels)).
+- Code: `commands::run::RunExtras`, `devsbd::control::denied_env`
+
+## Extends merge
+
+`extends = "a"` or `["a", "b"]` merges left to right with cycles detected:
+tables recurse, **arrays concatenate**, scalars override. Mounts then
+collapse to one per target, last entry wins, so a downstream table overrides
+an inherited mount by re-mounting its target. Unknown keys are hard errors
+(`deny_unknown_fields`). Mechanism: [config](config.md#extends-and-deep_merge).
+
+- Why: a sandbox extending a template usually wants to add to its lists
+  (mounts, extensions, services), not restate them; this is how a shared
+  `template.base`'s services reach every sandbox that extends it.
+- Rejected: JSON-merge "arrays replace" (forces every sandbox to copy a
+  template's mounts to add one). The cost: nothing removes an inherited
+  array entry, and a diamond (one template reached twice) duplicates
+  entries. The merged table is what gets hashed for
+  [drift](instances/decisions.md#drift-by-hash-labels).
+- Code: `config::deep_merge`, `config::resolve_extends`
+
+## Backend capabilities
+
+Runtime differences are capability methods on one `Backend` trait, never
+`if runtime == …` checks: docker and podman share `Dockerlike`, Apple has
+`AppleContainer`. Commands ask a `supports_*` capability or call a
+per-backend operation (`wire_service_dns`, stats parsing) and degrade (skip,
+warn, fall back). Mechanism: [runtimes](runtimes.md).
+
+- Why: the runtimes differ in real ways (Apple has no restart policy, no
+  `--privileged`, no file binds, no `--cache-from`); adding a runtime should
+  be implementing `Backend`, not editing every command.
+- Rejected: scattering runtime-name checks through the commands (each new
+  runtime or upgrade becomes a hunt). A few name checks remain where the
+  difference is outside the runtime's API (VS Code specifics for
+  `"container"`, a podman warning in `autostart::restart_decision`); keep
+  them rare.
+- Code: `runtime::Backend`, `runtime::Backend::supports_file_binds`,
+  `runtime::Dockerlike`, `runtime::AppleContainer`
+
+## JSON output
+
+Every `--json` payload devsandbox defines is wrapped as
+`{"schema": 1, "data": …}` (`commands::SCHEMA`), bumped only on breaking
+changes; two print someone else's document verbatim (`inspect --json` the
+runtime's, `machine ls --json` the daemon's). Payloads reuse the structs the
+dashboard and API use, so parity holds by construction. For a verb that
+spawns children (today `run --json`), the process's own stdout is redirected
+to stderr up front (`JsonStdout::capture`) and the document written to a
+saved handle, so every child and stray `println!` lands on stderr.
+
+- Why: external UIs and scripts need a stable shape and a stdout holding
+  nothing but the document, yet `run` spawns children (image builds,
+  `docker run -d`, hooks, git) that write to stdout.
+- Rejected: threading a "stdout to stderr" flag through every spawn site
+  (misses the next one added). `capture` must run before any child is
+  spawned.
+- Code: `commands::Envelope`, `commands::SCHEMA`, `json_stdout::JsonStdout::capture`
+
+## Root config migration
+
+Configs written for root-in-container are migrated in place, asked per verb
+— an exception to the pre-1.0 no-migrations rule, at the user's request.
+`${containerEnv:NAME}` resolves at create time (sandbox `containerEnv`, image
+env, and for `HOME` the adopted account's home) and is allowed in mounts and
+substituted in `containerEnv`/`remoteEnv`, beyond the devcontainer spec.
+Findings name the table that defines each `/root` entry or root user, so a
+shared template is fixed once; the fix is a layout-preserving `toml_edit`
+rewrite guarded by a file hash. The choice is asked before
+`run`/`start`/`rebuild`; off a terminal, `run` prints one warning line.
+
+- Why: under `identity = "host"`, `target=/root/...` mounts land in a 0700
+  dir the dev user can't reach and `remoteUser = "root"` defeats the model.
+- Rejected: an automatic rewrite without asking (the per-verb prompt is the
+  preferred, visible surface); rewriting YAML configs (edits are printed
+  instead); leaving configs as-is (pre-1.0 forbids migrations, but the user
+  asked for this one). A rewrite changes `config_hash`, so affected
+  instances show drift and are named with the `rebuild` that fixes them.
+- Code: `config_identity::identity_findings`, `config_identity::ops::migrate`
