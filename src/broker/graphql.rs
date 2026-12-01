@@ -104,6 +104,7 @@ pub fn parse(body: &[u8]) -> Result<Operation, Bad> {
     operation(&doc, req.operation_name.as_deref(), &req.variables).map_err(bad)
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct MarkedBody {
     pub body: Vec<u8>,
@@ -111,6 +112,7 @@ pub struct MarkedBody {
     pub searches: Vec<String>,
 }
 
+#[cfg(unix)]
 pub fn mark_body(body: &[u8]) -> Result<MarkedBody, Bad> {
     let bad = |why: String| Bad::new(400, why);
     let Json::Object(mut obj) = strict_json(body).map_err(|e| bad(format!("a GraphQL body that isn't strict JSON: {e}")))?
@@ -878,6 +880,7 @@ pub fn json_inputs(body: &Json, path: &str) -> Result<Vec<Leaf>, String> {
     inputs(&field, path)
 }
 
+#[cfg(unix)]
 pub mod mark;
 
 #[cfg(test)]
