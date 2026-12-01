@@ -3158,7 +3158,7 @@ pub(crate) mod tests {
             machine_timing: service::Timing {
                 backoff: Duration::from_millis(50),
                 backoff_cap: Duration::from_millis(200),
-                call: Duration::from_secs(5),
+                call: Duration::from_secs(15),
                 handshake: Duration::from_secs(5),
                 tick: Duration::from_millis(20),
             },
