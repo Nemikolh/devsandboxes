@@ -1,5 +1,113 @@
 # Changelog
 
+## Unreleased
+
+Package caches are now per instance by default, so no sandbox can plant code in another's installs, and the daemon keeps a package store of its own so new instances still install npm and crates.io packages warm, placed instances included. GitHub reads are fenced too: under a gh claim, GraphQL and REST answers come back with private repos outside the sandbox's fence removed. Features can declare endpoints that a client reaches with `devsandbox endpoint`, the first step toward background agents. Instances that relied on a shared cache need `scope = "global"` to share it again.
+
+### Added
+
+- **Endpoints: reach an agent inside an instance by name.** A feature declares the in-container unix sockets it serves in `customizations.devsandbox.endpoints`, and `devsandbox endpoint <instance> <endpoint>` pipes stdin and stdout to one, like `ssh -W`, so a client such as zidane can spawn it as its transport. Stdout carries only the endpoint's bytes and errors go to stderr. A stopped instance is started first, and the endpoint opens once its helper is up. `--no-start` fails instead. The endpoint's first line always comes from devsandbox (`{"caller":"user"}`), never the client, so the agent can trust it. `ps --json` lists each instance's endpoints. Local instances only, on unix.
+
+  ```json
+  "customizations": { "devsandbox": { "endpoints": { "agent": { "socket": "/run/agent.sock" } } } }
+  ```
+
+  ```bash
+  devsandbox endpoint web agent
+  ```
+
+- **A package cache only the daemon writes.** A sandbox listing an `npm`, `pnpm`, `yarn` or `cargo` cache, at any scope and with or without credential claims, now downloads from the public registries (`registry.npmjs.org`, `registry.yarnpkg.com`, crates.io) through the daemon. The daemon keeps every tarball it fetched itself, so a second instance installs from that store, and no sandbox can write anything to it. npm's and cargo's own integrity checks still apply. Private registries, `go` and `pip` still download directly. With no daemon reachable, installs go direct and uncached instead of failing. The store is capped at 20 GiB by default, least recently used first out:
+
+  ```toml
+  # <data-dir>/devsandbox/daemon.config.toml
+  [packages]
+  max-gib = 40
+  ```
+
+- **Placed instances keep a warm cache.** An instance the fleet places on another machine uses that machine's package cache. A miss there asks the member that placed it before going upstream, so the downloads you already have follow the sandbox.
+
+### Changed
+
+- **Package caches are per instance by default.** A shared writable cache let any sandbox plant code that all the others ran, so `caches = ["npm"]` now gives each instance its own cache in `shared-volumes/caches/<instance id>/`. It survives `rebuild`, `rm` deletes it, and `gc` removes one left behind. To share a cache across the config root's sandboxes again, list it with `scope = "global"`. `run` warns about every shared cache each time. An existing instance gets its own, empty cache at its next `rebuild`, and the old shared dirs under `shared-volumes/` stay on disk until you delete them. A sandbox can change the scope of a cache it inherits through `extends`.
+
+  ```toml
+  caches = ["cargo", { name = "npm", scope = "global" }]
+  ```
+
+- **GitHub reads stay inside the repo fence.** Under a gh claim, GraphQL answers come back with every private repo outside the instance's fence (and everything in it) as `null`. REST search, notifications and received events keep only the fence's and public repos' items, and any other REST answer has other private repos' objects nulled, such as a private fork's pull request head. A `login --broad` credential can no longer read every repo the account can. A search scoped to the fence (`gh search issues --repo o/r`) still uses your token. Other issue, repo and commit searches use it public-only (`gh search issues --owner cli` finds public results), and a search that can't be limited that way runs anonymously, under GitHub's anonymous rate limit. A GraphQL search not scoped to the fence is refused. Counts such as `totalCount` still include what the fence hides, and a secret gist can still be read by its id. Issue types are kept, since an org's issue type names aren't repository data.
+
+- **`gh repo fork` works in a fenced sandbox**, into your own account: the fork lands outside the fence, so writes to it stay refused. Forking into an organization is still refused.
+
+- **`machine add` asks what the machine lends from a checklist.** Placed-work allowances are checked or unchecked in one list that starts from what the machine lends now, so unchecking an allowance turns it off, which typing names could never do. Cancelling stops the add with nothing changed. The `--allow*` flags still only add. A machine add's `note:` and `warning:` lines are colored, so its caveats stand out from its progress.
+
+- **gh's merge queue and `gh stack` work with the gh feature 1.3.3.** `pr.merge` covers `enqueuePullRequest` / `dequeuePullRequest` and stack merges, and `pr.write` covers stack writes, so they are placed on their repo instead of refused.
+
+### Fixed
+
+- **The GitHub repo fence closes more side doors.** Under a gh claim the broker now refuses a compare against another fork (`main...alice:main`, over REST or GraphQL), a pull request whose head is a fork outside the fence, `updatePullRequestBranch` when its head repo is outside the fence, `merge-upstream` from a private parent outside the fence, a mutation that names none of the inputs the fence checks, and `addSubIssue` by URL. All of these could reach a repo past the fence through one inside it. It also refuses JSONP answers, GraphQL sent to any host but `api.github.com` or with a URL query, and an encoded `/` in a path outside `/repos/…`.
+
+<details><summary>Commits</summary>
+
+- 9dd2457 docs(status): say which rest bodies the broker reads, since pull request and fork creation bodies are placed now
+- 118c453 docs(broker): close the read fence hardening plan, with an adr so searches outside the fence stay public-only and the judged-low gaps stay on record
+- 5014960 chore(comments): drop work-step history from the read fence's comments
+- c4e37fd feat(broker): let a fenced sandbox fork an in-fence repo into the user's own account, since the fork lands outside the fence where writes stay refused
+- 3a4189e feat(broker): keep an issue's type in graphql answers, since an org's issue type names are metadata the read fence needn't hide
+- 05f6cdb feat(broker): send a search outside the repo fence credentialed but public-only, and code search with public repos credentialed, so search keeps working without the anonymous limit
+- 3d2bd7e fix(broker): refuse a fenced mutation that sets none of its fence inputs and addSubIssue by url, since a side-door input skipped placement
+- e7713bf fix(broker): refuse merge-upstream from a private parent outside the repo fence, since it pulls that parent's branch into an in-fence fork by name
+- f8a61d0 fix(broker): place updatePullRequestBranch by its pull request's head repository, since it pushes to a head fork that may be outside the fence
+- 18284a6 docs(broker): record the third read fence pass and the judged fixes and relaxations
+- 6181b2f fix(broker): keep a received event by its repository's current visibility, since an event's public flag is the repo's visibility when it happened
+- c59d499 fix(broker): refuse a pull request whose head names a fork outside the repo fence, since github would pull that fork's private branch into an in-fence repo
+- 4467353 fix(broker): send a search with the credential only when its query is scoped to the repo fence, since counts and pagination told whether a word appears in a private repo outside it
+- 65397d6 fix(broker): refuse jsonp and non-raw, non-json rest answers under the read fence, since github's callback wrapper got json past the scrub
+- 69afdf1 docs(broker): plan the read fence's hardening, since jsonp, search counts and pull request heads still reach private repos outside the fence
+- 26d2cb7 docs(broker): close the github read fence plan, with an adr so reads stay fenced on the answer and the parked fork-network gap stays on record
+- 8e2a214 fix(broker): null other private repositories' objects in a fenced github claim's json rest answers, since an in-fence route still embeds cross-referencing issues and private forks
+- f937f32 fix(broker): refuse a compare against another fork over rest and graphql, since github resolves user:branch to a fork outside the fence through an in-fence repo
+- 30ca9b8 fix(broker): refuse an encoded slash in a route variable outside a repo's path and look up every search issue's repository, so a decoded path or a taken-over name can't reach past the fence
+- 9d7d19f fix(broker): serve a fenced github claim's graphql and repo-less routes on api.github.com only, with no url query and a json body, since route matching ignores the host and github may read a second document
+- c7b92f2 feat(broker): cut github's repo-less rest lists (search, notifications, received events) to the repo fence, so private repos outside it don't reach a sandbox through them
+- d1cf5a0 feat(broker): prune github graphql answers to the repo fence, so a broad credential can't read private repos outside an instance's fence over graphql
+- e3bb2ed feat(broker): mark every graphql selection set with its type and owning repository, so a response can be pruned to the repo fence
+- 0820d51 feat(broker): embed github's graphql type graph with every object type placed against the repo fence, so the read fence can tell which repository a response object belongs to
+- b0d3f5e docs(broker): plan a response-side github read fence, since a broad credential's graphql and search reads reach every private repo the account can
+- 182cc6d docs(caches): close the package cache plan, with an ADR so the store stays daemon-written
+- 129e2c9 fix(caches): no package cache wiring in a build without the helper, since HTTPS_PROXY would name a dead port and break every install
+- 01d4667 feat(fleet): a worker fills a placed instance's package misses from the member that placed it, so a sandbox's warm cache follows it to another machine
+- 6f306b2 feat(caches): placed instances use their worker's package cache, and an instance with cache hosts keeps its daemon up, so installs don't silently go uncached
+- 5db80e6 feat(devsbd): a package cache host with no route is tunneled directly, so a missing daemon leaves installs uncached instead of broken
+- a2c6740 feat(caches): npm and crates.io downloads of a sandbox listing the cache go through the daemon's store, claims or not, so a second instance installs from it
+- 4bffb45 feat(broker): a package store only the daemon writes, filled from its own upstream fetches, so instances can later share downloads without trusting each other
+- d33f118 docs(caches): agree the daemon-owned package cache, so per-instance caches start warm without trusting any sandbox's writes
+- 553d151 docs(caches): close the per-instance caches plan, with an ADR so the default isn't relaxed back to sharing
+- dd80702 docs(site): the caches example teaches per-instance caches and states the risk of a shared one, so readers don't opt into it blind
+- 4f1a127 feat(caches): per-instance caches by default, scope = "global" a warned opt-in, so one sandbox can't plant code in the others' package caches
+- 5614acf docs(caches): explore a daemon-observed package cache, so per-instance caches can get warm starts back without trusting a sandbox's writes
+- 07b59ca docs(caches): agree per-instance caches, since a shared writable cache lets one sandbox plant code in all the others
+- 237197f docs(agents): phase 1 of background agents shipped, with the limits its wake and splice leave
+- b92b087 chore(comments): drop endpoint comments that only restated their names
+- 7b4bb81 feat(serve): endpoint.open starts a stopped instance and waits for its helper, so a client reaching a background agent needn't start it first
+- baafded feat(endpoint): devsandbox endpoint pipes stdio to an instance endpoint, so a client like zidane can spawn it as its transport
+- c499fe5 feat(serve): endpoint.open turns a local client's connection into an instance endpoint's stream, with devsandbox writing the caller line so the agent never trusts the client for it
+- 9463bc7 feat(devsbd): an ENDPOINT channel the host opens to an in-container unix socket, so the daemon can stream to a feature's agent without a port forward
+- ea31387 feat(features): record the endpoints a feature declares on each instance, so the daemon can later open streams to an in-container agent by name
+- a87abd3 docs(agents): agree background agents with a rollout, since recon showed no idle stop to hold off and endpoints can carry agent-to-agent reads
+- 7076920 test(gh): mirror features/gh 1.3.3, whose claim places the stacks api and async merges on their repo so gh stack stops being refused as scope other
+- 4daf0c3 docs(agents): same-profile session reads are opt-in per sandbox config
+- df0bff1 docs(agents): end background agents' endpoint streams at the instance's host, since it can read the container anyway and only relays must be blind
+- d810413 docs(agents): explore background agents in their instance, driven from zidane's gui through endpoints sealed into the helper
+- 69de480 test(gh): mirror features/gh 1.3.2, whose pr.merge takes the merge queue so an agent's enqueuePullRequest is placed on its repo instead of refused unasked
+- 9c3b1e3 docs(machine): close the machine add prompts plan, its content now lives in cli-prompts and machines
+- 0f69a27 feat(machine): color the note and warning prefixes on stderr like login's, so a machine add's caveats stand out from its progress
+- 07706d3 feat(machine): tick what a new machine lends placed work from a checklist, its current allowances checked, since typing nine names from a list was error-prone and could only add
+- 27c4154 feat(ask): a checklist prompt, so a question with several answers is ticked from a list instead of typed
+- 90fa44a docs(agents): replace the per-file module map with a directory layout and the cross-file rules, since the map went stale with every new module and cost 22 KB of context per session
+- b278426 docs(machine): plan the allowance checkbox list and styled notes for machine add
+
+</details>
+
 ## 0.11.1
 
 A call a sandbox's config marks as asked now waits for your answer instead of failing, and tags, releases and ref deletions always ask. Sentry credentials reach only the orgs they name, `devsandbox ps` lists instances like the dashboard, and terminal questions are answered from a list. Existing `sentry` credentials need their orgs, with the sentry feature 1.3.0.
