@@ -19,9 +19,8 @@ Code: `src/serve/verbs.rs` (`is_verb`, `*Params`, `parse`, `argv`,
 The daemon turns typed params into an argv (`argv`: `--in-process -C
 <root> <verb> --flag=value … -- <target>`; the target always goes in, so
 no pick prompt can come up) and spawns this binary, re-resolved per spawn
-(`exe::devsandbox`) so verbs run an upgraded binary. A verb that panics or
-hangs takes down one request, not the daemon, and a handoff doesn't wait
-for a build. `--in-process` makes the child take `main`'s local arms and
+(`exe::devsandbox`) so verbs run an upgraded binary
+([why a subprocess](decisions.md#verbs-as-subprocesses)). `--in-process` makes the child take `main`'s local arms and
 never lazy-start a daemon (`client::set_in_process`) or route to a machine.
 
 The child gets:
@@ -31,7 +30,7 @@ The child gets:
 - its own process group (a cancel reaches docker and git under it), null
   stdin, `GIT_TERMINAL_PROMPT=0`;
 - stdout/stderr to spool files `<data-dir>/devsandbox/logs/verbs/<pid>.out|.err`
-  (0600), not pipes: a daemon exiting mid-verb would EPIPE a pipe;
+  (0600), not pipes;
 - for `run`/`rebuild`/`start`, an optional `tty` size its build log tees
   through (coloured output, docker's TTY progress).
 

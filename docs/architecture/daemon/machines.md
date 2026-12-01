@@ -248,7 +248,7 @@ line, past whatever the login shell printed first.
 - `HANDOFF` (`handoff`): `$1` is the devsandbox just installed; it runs
   its `machine ls --json`, a client of the daemon there whose hello
   carries the copy's newer build stamp, so a daemon on an older build
-  hands off to it ([ADR 0015](../../decisions/0015-newest-binary-wins-version-handoff.md))
+  hands off to it ([newest binary wins](decisions.md#newest-binary-wins))
   and the client waits for the successor. A daemon on a newer semver
   doesn't hand off: it runs the copy once restarted.
 

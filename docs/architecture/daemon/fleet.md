@@ -22,10 +22,8 @@ with, and the [approvals and pushes](#approvals-and-pushes) that carry
 membership changes; and routing: the [link graph](#link-graph) of the
 members' signed link reports, the [routed streams](#routed-streams)
 that reach a member with no link here through others, each proving its
-origin to its destination
-([ADR 0045](../../decisions/0045-a-routed-stream-proves-its-origin-per-stream.md))
-and sealed end to end between them
-([ADR 0046](../../decisions/0046-routed-streams-are-end-to-end-sessions.md)),
+origin to its destination and sealed end to end between them
+([routed streams](decisions.md#routed-streams)),
 and the [exposure](#exposure) the graph shows.
 
 **How a machine joins** (decisions 28 and 30 of the plan): on a laptop
@@ -1692,7 +1690,7 @@ can take it from; the authority follows no one:
   --proto-redir =https --tlsv1.2`, a stall of 30 s gives up, and so does
   a download still running after `DOWNLOAD_MAX_TIME`, 600 s,
   `--max-time`), verified, and unpacked with `tar` (`Steps::unpack`).
-  The verification ([ADR 0047](../../decisions/0047-release-downloads-are-verified-by-signed-checksums.md);
+  The verification ([signed release checksums](decisions.md#signed-release-checksums);
   `update::fetch_verified`): the release's `SHA256SUMS` and
   `SHA256SUMS.sig` (`SUMS`, `SUMS_SIG`, by `release_url`) are
   downloaded first, the signature (raw ed25519, 64 bytes, over the
@@ -2208,7 +2206,7 @@ it never signs on a remote request alone (decision 49;
   nothing is said or logged, else ``note: config `<name>` v<N>
   re-sent`` then the same per-machine line for each one missed again,
   and one `serve.log` line naming them. A `machine add` from a local client on the authority signs
-  too ([ADR 0050](../../decisions/0050-machine-add-on-the-authority-signs-its-configs.md)),
+  too ([signed configs](decisions.md#signed-configs)),
   so a new member gets the configs with no verb typed first: after this
   host's adopt and `control_plane_changed`, before the links reload
   (`machines::api::add`), `changes::sign_configs` runs `sign_config` over
@@ -2261,7 +2259,7 @@ it never signs on a remote request alone (decision 49;
   `<data>/devsandbox/mesh/tree/<name>/` (`mesh::tree_path`), outside
   `fleet/`, so no [worker policy](#worker-policy) covers it, `worker`
   trust or not: the authority's signature is the consent
-  ([ADR 0049](../../decisions/0049-the-authority-signs-a-config-every-member-runs.md)),
+  ([signed configs](decisions.md#signed-configs)),
   and the authority's key is worth root on every member (a privileged
   sandbox with the runtime socket on the authority can read it:
   `key_guard` covers binds and builds only, and runs on copies as
@@ -2526,9 +2524,7 @@ it never signs on a remote request alone (decision 49;
 ### Routing
 
 A member reaches another it has no link to through members that have
-one (decision 21,
-[ADR 0045](../../decisions/0045-a-routed-stream-proves-its-origin-per-stream.md),
-[ADR 0046](../../decisions/0046-routed-streams-are-end-to-end-sessions.md)).
+one (decision 21, [routed streams](decisions.md#routed-streams)).
 Every member signs a report of its own links and the members flood
 them, so each holds the fleet's [link graph](#link-graph); a client
 connects to the daemon's `route-<member>.sock`, and the daemon opens a

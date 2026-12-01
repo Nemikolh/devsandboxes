@@ -1,0 +1,348 @@
+# Daemon decisions
+
+The rules that shape the host daemon, its machines and the fleet, each
+with why and what was rejected.
+
+## One daemon per user
+
+One `devsandbox serve` per user, started lazily or by the service
+manager, listening only on a unix socket (0700 dir, 0600 socket) whose
+path carries no config root. Others reach it through the `api --stdio`
+relay. Unix-only; elsewhere verbs run in-process.
+
+- Why: file permissions are the access control, like `docker.sock`; no
+  tokens, no ports; remote access is ssh to the relay.
+- Rejected: a TCP listener: its own auth and an exposed port; a daemon
+  per config root: the root in the socket path, which macOS caps near
+  104 bytes; daemons reaching each other directly: remotes go through
+  the local daemon.
+- Code: `serve::endpoint`, `serve::client::connect`,
+  `serve::relay::stdio`
+
+## Newest binary wins
+
+A client whose `hello` is newer (semver, then its own binary's build
+stamp) makes the daemon drain and exit for it. Spawns re-resolve the
+binary path; a process's stamp stays its own. Machine links say `0.0.0`.
+The one exception is a forced hello, honored only from a local client of
+the daemon's uid, sent after installing the [pinned fleet
+build](#pinned-fleet-build). The user service restarts on failure only.
+
+- Why: users upgrade while a daemon runs; the upgrade takes effect at
+  the next command, no stale semantics, no manual restart.
+- Rejected: restarting by hand: error-prone; semver only: a rebuilt dev
+  binary never takes over; a local daemon handing off a remote one: the
+  remote isn't the caller's to restart; `Restart=always`: a handoff
+  exits 0 and would respawn the stale binary.
+- Code: `exe::own_build_stamp`, `exe::devsandbox`,
+  `serve::proto::Version`, `serve::install`
+
+## Verbs as subprocesses
+
+Each verb request spawns `devsandbox --in-process <verb> …`, its argv
+built from typed params, in its own process group, with the caller's
+whole env, null stdin and output spooled to files; a successor daemon
+adopts live verbs. Prompts happen client-side first. `--in-process`
+never lazy-starts a daemon nor fans out; with no daemon the CLI runs the
+verb itself.
+
+- Why: a panic or hang costs one request, a handoff never waits for a
+  build, and `${localEnv:…}`, `SSH_AUTH_SOCK`, `GIT_*` are the caller's.
+- Rejected: daemon threads: a crash kills the daemon and the env is the
+  daemon's; an env allowlist: only the caller's whole env is right;
+  output pipes: a daemon exiting mid-verb EPIPEs them; an env var for
+  in-process: it leaks to host commands; raw argv requests and prompts
+  in the daemon: the daemon owns the argv and a verb never reads stdin;
+  a user-facing job concept: one connection per request is enough; lazy
+  start from `--in-process`: it races a draining daemon's successor.
+- Code: `serve::verbs::argv`, `serve::verbs::InFlight::adopt`,
+  `serve::verbs_client`, `serve::client::set_in_process`
+
+## Hang-up cancels
+
+Closing a verb's connection SIGINTs its process group and the verb rolls
+back; a second SIGINT kills. CLI Ctrl-C sends `instances.cancel` first
+and streams the rollback. `detach: true` waives the cancel; the
+dashboard always detaches. A drain or slow reader isn't a hang-up: a
+local verb runs on and is adopted; a non-detached forwarded one is
+cancelled.
+
+- Why: crashed CLIs orphan no half-done verbs, and the dashboard's
+  `stop` or `rm` outlives a quit.
+- Rejected: running on after a hang-up: Ctrl-C stops meaning cancel;
+  always cancelling: the dashboard can't quit mid-action; a drain as a
+  hang-up: an upgrade would cancel every build.
+- Code: `serve::verbs::serve`, `serve::verbs::detach_at`,
+  `commands::run::cancel`
+
+## Shared host poll
+
+One loop lists every devsandbox container once per pass and feeds
+bridges, forwards, holders and watched roots' snapshots. Container
+events wake it at once; it sleeps 2 s while a root is watched, 60 s
+while events are live and bridges settled, else 5 s. Watchers get
+coalesced pushes, stats at most every 7 s; a slow client is cut off.
+`instances.list` stays per request.
+
+- Why: runtime load is independent of the number of dashboards, and an
+  idle daemon costs one blocked `events` child.
+- Rejected: each dashboard polling: N listings and N `docker stats`,
+  each up to a second; a fixed 5 s poll: mostly learns nothing changed;
+  events with no timer: missed events and a new host agent announce
+  nothing; waking on `exec` events: the bridges' own `exec`s loop it;
+  buffering slow clients: unbounded memory.
+- Code: `serve::host::tick`, `serve::events::EventWatcher`,
+  `runtime::Backend::events_argv`, `serve::snapshots`
+
+## Forwards through the helper
+
+A forward binds a host listener and tunnels each connection over the
+helper's frame channel to `127.0.0.1:<port>`, or to a service through an
+instance referencing it (the helper injected into the service when none
+does), re-resolving the route on every reconnect. The daemon owns
+configured and Ports-tab forwards and saves their ports; the foreground
+`devsandbox port` is the exception.
+
+- Why: works on every runtime, on running containers, for dev servers
+  bound to `127.0.0.1`, and heals across restarts and a successor
+  daemon.
+- Rejected: `-p`: can't be added to a running container, and recreating
+  loses state; a socat sidecar: reaches only `0.0.0.0` binds; CLI-owned
+  forwards: they die with the CLI.
+- Code: `devsbd::forward::Forward`, `serve::forwards::Registry`,
+  `serve::forward_store`
+
+## Links over plain ssh
+
+A machine's link is the user's own `ssh` to `fleet-link --peer` through
+the login shell: no ControlMaster of ours, no `-A`, `~/.ssh/config`
+decides; ssh is only the link's transport and the add-time path.
+`PROTOCOL` must match; semvers only warn. Links are held from the start;
+quick calls share it, each verb gets its own `API` stream. Only the
+daemon writes `machines.toml`.
+
+- Why: no network service or credential store of ours: auth, jump hosts
+  and multiplexing are the user's ssh config.
+- Rejected: our own ControlMaster: users set it in `~/.ssh/config`; a
+  non-login ssh: too thin an env; equal semvers: only the protocol
+  matters; verbs on the shared call path: a build would hold up the
+  link; fanning out every `instances.list`: snapshots are pushed and
+  merged.
+- Code: `serve::machines::ssh`, `fleet::transport::Transport::ssh`,
+  `serve::machines::link::handshake`
+
+## Machine agent relay
+
+No ssh to a machine passes `-A`. This host's agent reaches a member only
+while `member.toml` grants it by member key (`[[agent]]`, none by
+default): the member opens `AGENT` streams over its link or a routed
+stream, and this host serves each only while the proven key is granted.
+On the member, `agent-*.sock` files are found by liveness, not
+registered ([machines](machines.md#agent)).
+
+- Why: forwarding keys is an explicit, per-member, revocable choice; a
+  withdrawal refuses the next stream, and a key grant follows rotations
+  and ends at revocation.
+- Rejected: `ssh -A`: root on the machine signs with your keys while any
+  link is up, unrevocable mid-session; an `agent` flag per
+  `machines.toml` entry: names hosts, not keys, and misses inbound and
+  routed members; inheriting a relay's grant: consent is per
+  destination; registering the socket: needs an instance to report
+  through.
+- Code: `fleet::agent::serve`, `fleet::agent::answer`,
+  `fleet::grants::granted`, `fleet::agent_routes`
+
+## Pinned fleet build
+
+The authority pins its own build as `Op::Build` in the membership log (a
+dev pin by sha256 and platform, a published one by its signed
+`SHA256SUMS`) at daemon start and at its control-plane link-up. Every
+other member follows it, older or newer: a dev build received hop by hop
+from a linked peer (`dev-builds` or trust `full`), a release
+[verified](#signed-release-checksums), each checked against the pin
+before it runs, then a forced hello. A host that can't follow stays
+linked as `behind`, so the update path stays compatible across versions.
+
+- Why: the authority already makes members run [signed
+  configs](#signed-configs), so its code adds no trust; upgrading it
+  first never locks it out or reverts it.
+- Rejected: following the control plane's `Hello`: upgrading the laptop
+  first cut it off or reverted it, and a control plane could push any
+  binary; newest wins fleet-wide: newer semantics than the rest; a
+  standalone signed statement: replay checks in memory, per key; pushing
+  over routes: waiting members deadlock it; refusing behind hosts: they
+  leave the fleet; delegated pinning: arbitrary code again.
+- Code: `fleet::update::decide`, `machines::changes::sign_build`,
+  `fleet::update::install_received`, `fleet::update::pushes`
+
+## One fleet
+
+Every machine is a member of one user's fleet; the control plane is a
+role (member list, link graph, placement), movable with `machine
+control-plane`. `machine add` joins either end to the other's fleet or
+makes one of two, and refuses two control planes. A link is an ssh pair
+held by the adder, carrying streams both ways. Trust is the member's own
+setting: `worker` (default) runs its own configs as they say and placed
+work under the worker policy; `full` is the whole API.
+
+- Why: one way to add, configs on any machine seen by all, a swappable
+  control plane; a laptop joins without accepting ssh.
+- Rejected: ssh machines plus workers joining a hub: two ways to add,
+  workers' configs invisible; trust carried by a link: a peer could
+  claim more than the member gave; ssh as the trust boundary: a linked
+  machine already has a shell, which the tool says; fleets shared
+  between users: out of scope.
+- Code: `machines::join::plan`, `fleet::member::Trust`, `fleet::lent`,
+  `worker_policy::Policy::detect`
+
+## Fleet authority
+
+Every member holds an ed25519 `member.key`, never reachable from a
+container nor loaded into an agent. The member that made the fleet is
+its authority: its key alone signs the hash-chained membership log every
+member verifies. Changes typed elsewhere are proposed and wait for
+`machine approve` there; a non-authority add signs a capped
+introduction. Every peer link proves both keys against the log, no
+fallback.
+
+- Why: ssh vouches for one hop, so membership needs keys every member
+  agrees on; the control plane can withhold the log but not rewrite it.
+- Rejected: the control plane as authority: the most exposed machine
+  could hand the fleet to anyone; announced names: any relay could claim
+  another member; free adds: introductions are capped; signing on a
+  remote request: only the user there approves; migrating keyless
+  fleets: pre-1.0, made again.
+- Code: `fleet::identity::FileKeyStore`, `fleet::membership::apply`,
+  `fleet::membership::check_introduction`, `fleet::proof::prove`,
+  `lent::admit_fleet`
+
+## Routed streams
+
+A member reaches one it has no link to over `ROUTE`: spliced hop by hop
+along a path the origin names in a bounded header, each hop checking it;
+the requester tries paths in turn. The ends run SIGMA over the opening
+(ephemeral x25519 keys signed with member keys, per-direction
+ChaCha20-Poly1305 keys, authenticated end records), and the destination
+serves the origin as a direct peer. Relaying isn't access; direct links
+carry no session.
+
+- Why: the destination judges the stream's opener, never a relay, and a
+  relay can't read, change, inject, replay or reflect it.
+- Rejected: per-hop proofs only: the relay's trust gets served; proving
+  only the opening: a relay drives the origin's calls; widening
+  `Frame::Open`: a channel of its own; relays picking paths: source
+  routing lets each hop check; a Noise crate or static DH key: member
+  keys sign the ephemerals, no extra round trip; one key both ways:
+  reflection; bare EOF: truncation; sessions on direct links: ssh
+  secures them.
+- Code: `fleet::route::Header::check`, `fleet::route::origin_side`,
+  `fleet::route::dest_side`, `fleet::session::Keys::derive`,
+  `fleet::routes::first_open`
+
+## Signed release checksums
+
+Releases carry a `SHA256SUMS` signed with an ed25519 key whose public
+half, `release-signing.pub`, is compiled in. A member verifies the
+signature, then the archive's sha256 by its exact asset line, before
+unpacking; unsigned releases have no path.
+
+- Why: proof that the project's release process built the archive must
+  come from something the member already holds.
+- Rejected: TLS plus the version check: TLS says GitHub, the hello what
+  the binary claims; an unsigned checksum file: replaceable with the
+  asset; a key fetched at runtime: same trust root; an unsigned
+  fallback: a downgrade path.
+- Code: `fleet::update::RELEASE_KEY`, `fleet::update::verify_sums`,
+  `fleet::update::fetch_verified`
+
+## Signed configs
+
+For a root the authority signs (`Op::Config` in the membership log),
+every member builds only the latest signed version, from its copy under
+`mesh/tree/` while it hashes to the log's head, authority online or not.
+The authority signs on its own local verbs and a local `machine add`
+(`~/.devsandboxes`, `member.toml`'s `roots`), never on a remote request;
+the first sign binds a name to a path for good. No worker policy covers
+the copy: the signature is the consent; `key_guard` still runs.
+
+- Why: a server runs a desktop's sandboxes while the desktop is off, and
+  a new member has the configs once added.
+- Rejected: each host's own config only: no writer offline; hashing
+  config text: formatting would change it; signing remote requests,
+  `full` ones too: the key is worth root on every member; signing every
+  `state.toml` dir on add: bindings are permanent; a worker policy over
+  copies: it refuses what the authority meant to run.
+- Code: `machines::changes::sign_config`,
+  `machines::changes::sign_configs`, `fleet::mesh::install`,
+  `fleet::mesh::check_root`, `fleet::mesh::bind`,
+  `daemon::follow_configs`
+
+## Kubernetes terms
+
+Fleet roles take Kubernetes names: the coordinating role is the control
+plane, its placement its scheduler function; the authority keeps its
+name, the cluster CA's analog. New fleet concepts default to Kubernetes
+terms.
+
+- Why: Kubernetes users don't learn a second vocabulary for the same
+  shapes.
+- Rejected: `scheduler`: kube-scheduler only binds pods, ours federates
+  views, saves rows and never idles out; keeping `hub`: a vocabulary of
+  our own; renaming the authority: its own role, maybe elsewhere;
+  reading old names: fleets are made again.
+- Code: `fleet::member::ControlPlane`, `commands::machine`
+
+## Rows name their config root
+
+Each host tags its rows with `mesh_root`, the name the log signs their
+root under (none for unsigned); federation passes it through. The
+dashboard groups by it: a signed root's sandbox is one group across
+hosts, an unsigned one its host's (machine, path); rows with no recorded
+root are backfilled at display time.
+
+- Why: a fleet running one config shows each sandbox once, not once per
+  host.
+- Rejected: grouping by (machine, sandbox): repeats per host; by root
+  path: differs per host; ids computed by the dashboard or control
+  plane: only the owning host knows its bindings; rewriting old records:
+  backfill leaves disk alone.
+- Code: `fleet::mesh::root_id`, `serve::api::InstancesList::of`,
+  `tui::data::group_key`
+
+## GPU placement
+
+A worker's capacity report says whether it has a usable GPU and lends it
+(`[allow] gpus = true` or trust `full`). A run requiring one goes only
+to a lender or stays on the requester; an optional one scores a bonus.
+Allowances are set only on the worker (`member.set {allow}` is local;
+`machine add` applies them over its ssh), and the worker policy still
+enforces them.
+
+- Why: a GPU needs no host path, so placement can reason about it per
+  worker.
+- Rejected: a required GPU as a tie keeping runs home: wastes lenders;
+  waiting for named host resources: blocked on config design, and can
+  fold it in; peers setting allowances: lending is the worker's consent;
+  enforcing in placement only: the worker checks its own runs.
+- Code: `serve::capacity::GpuReport`, `fleet::place::gpu_check`,
+  `fleet::placed::gpu_need`
+
+## Daemon-written package store
+
+A sandbox's npm and crates.io traffic for its `caches` goes through the
+daemon by intercepting registry hosts, no tool config or lockfile
+touched. Only the daemon writes the store, from its own TLS fetch of a
+credential-less `GET` `200` on an immutable tarball URL; the rest passes
+through, and clients' integrity checks are the second line. No route to
+the daemon: the helper tunnels direct. A placed instance's store fills
+from its placer first ([package cache](package-cache.md)).
+
+- Why: warm installs for new instances without any sandbox writing
+  something another trusts.
+- Rejected: sharing or copying an instance's cache: whatever it writes,
+  it can poison; per-tool registry config: rewrites user config; parsing
+  metadata or caching everything: more surface, private packages in the
+  store; failing without the daemon: the cache never breaks an install.
+- Code: `config::cache_hosts`, `broker::packages::Cache`,
+  `broker::packages::tarball::is_tarball`, `serve::fleet::packages`
+

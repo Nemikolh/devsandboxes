@@ -59,8 +59,8 @@ hash.
 | `serve.log` | state dir: `$XDG_STATE_HOME/devsandbox/`, else `~/.local/state/devsandbox/` |
 
 Empty or relative XDG values are ignored. The socket dir is created (or
-reset) 0700. The path carries no config root (macOS caps socket paths at
-104 bytes): one daemon per user, config roots are request params. **Access
+reset) 0700. The path carries no config root: one daemon per user
+([why](decisions.md#one-daemon-per-user)), config roots are request params. **Access
 control is the file permissions**: whoever can connect can exec into every
 container, like `docker.sock`. No TCP listener.
 
@@ -112,7 +112,7 @@ connection whose peer runs as the daemon's uid
 (`endpoint::peer_is_own_user`), never on a fleet control plane's `Worker` one. A
 fleet member sends it after installing the fleet's pinned build, older or newer
 ([fleet](fleet.md#versions),
-[ADR 0053](../../decisions/0053-the-authority-pins-the-fleets-build.md)).
+[pinned fleet build](decisions.md#pinned-fleet-build)).
 
 ## Holders and idle exit
 
@@ -184,8 +184,7 @@ manager's env when it opens (`open::open_here`,
 `install`: write the unit; if a daemon answers, send it `shutdown` and wait
 up to `STOP_WAIT` (10 s); the manager calls; wait up to `START_WAIT` (5 s)
 for an answer. Restart policy `Restart=on-failure` / `KeepAlive
-{SuccessfulExit false}`: a handoff exits 0 and must not respawn the stale
-binary.
+{SuccessfulExit false}` ([newest binary wins](decisions.md#newest-binary-wins)).
 
 With a unit installed, every lazy start goes through `install::plan`: a
 handoff always rewrites the unit from the client's binary and env (newest
