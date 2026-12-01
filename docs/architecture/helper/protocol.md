@@ -13,7 +13,7 @@ Code: `src/devsbd/proto.rs` (`Frame`, `VERSION`, `caps`, `channel`,
 `devsbd/src/endpoint_server.rs`,
 `src/devsbd/{bootfile,notify,control,escape}.rs`, `devsbd/src/json.rs`.
 All shared files are included by the helper via `#[path]`; they are std-only
-because `devsbd` has no dependencies.
+because `devsbd` has no dependencies ([why](decisions.md#dependency-free-helper)).
 
 ## Transport path
 
@@ -61,8 +61,8 @@ error, not a huge allocation). Stream 0 carries control frames.
 
 **Frozen across versions:** the header, `Hello`'s leading `u32` version, and
 `Quit`. Unknown kinds are skipped, so frames are added without bumping
-`VERSION` (currently 1). `Hello`'s `hash` is informational; only `version`
-must match.
+`VERSION` (currently 1, [why](decisions.md#additive-protocol)). `Hello`'s
+`hash` is informational; only `version` must match.
 
 ### Channels (`Open`)
 

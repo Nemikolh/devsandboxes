@@ -18,7 +18,8 @@ Code: `src/commands/run/mod.rs` (`relay_first`), `src/commands/run/ssh_agent.rs`
 
 ## Mode is decided at `run`
 
-`relay_first = cfg!(unix) && devsbd::embedded()`.
+`relay_first = cfg!(unix) && devsbd::embedded()`
+([why](decisions.md#ssh-agent-relay)).
 
 - **Relay** (unix host, helper embedded): no mount. `Instance::ssh_auth_sock`
   stays `None`; `relay_mode(info)` is true once the helper is installed

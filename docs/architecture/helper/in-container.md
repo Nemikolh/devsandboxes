@@ -41,7 +41,8 @@ session's processes don't: it reads `lost`).
 
 ## `devsbd daemon`
 
-One per container per build, started by the host (`exec -d -u root …
+One per container per build ([why](decisions.md#one-helper-daemon-per-container)),
+started by the host (`exec -d -u root …
 devsbd daemon` on install), by `devsbd boot`, or by a `devsbd bridge` that
 finds no daemon listening. A second daemon of the same build exits 0; one of
 a different build sends `Quit` to the running one and takes over
@@ -407,11 +408,10 @@ A session ends three ways: its program exits; `session rm` ends it,
 reached from the host by `devsandbox exec <instance> --end <id>`, the
 API's `sessions.rm` (`session.rm` over RPC) and the dashboard's `K` on a
 session row; or its container stops (its processes go, `ls` then reads it
-`lost`). Nothing ends one for being idle: an idle session can't be told
-from one working unwatched (an agent left running, a shell over a
-weekend), and that unwatched one is the one a session exists to keep. An
-abandoned one shows instead, in `exec --sessions`, the dashboard's
-session rows and `instances.procs`' count.
+`lost`). Nothing ends one for being idle
+([why](decisions.md#exec-sessions)). An abandoned one shows instead, in
+`exec --sessions`, the dashboard's session rows and `instances.procs`'
+count.
 
 ### Sessions over RPC
 

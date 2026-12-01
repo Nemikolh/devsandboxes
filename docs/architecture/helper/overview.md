@@ -71,7 +71,8 @@ archives and the npm package carry the helper.
 
 `install(container, recorded)` writes the blob through `exec -i -u root …
 /bin/sh -c INSTALL_SCRIPT` stdin (no `docker cp`, no file binds: works on
-every runtime, Apple `container` included), to a temp file renamed to
+every runtime, Apple `container` included;
+[why](decisions.md#embedded-helper)), to a temp file renamed to
 `BIN` = `/run/devsandbox/bin/devsbd` so a concurrent `version` never sees half
 a binary. The script also creates `/var/lib/devsandbox/outbox`,
 `/var/lib/devsandbox/runs` and `/var/lib/devsandbox/sessions` (mode 1777: the
