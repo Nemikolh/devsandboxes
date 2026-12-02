@@ -20,6 +20,10 @@ limitation means editing this file in the same commit.
 - **instances** (caches): the package cache for `go` (proxy.golang.org)
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
+- **helper** (broker): a burst of registry connections, such as a cold
+  `pnpm install`, overruns the bridge's broker stream cap, and the
+  refused connections end in an EOF inside the client's TLS handshake.
+  → [plan](plans/active/broker-stream-capacity.md)
 
 ## Planned
 
@@ -518,7 +522,7 @@ is frozen: no new work on it.
   (credential-broker step 4b, with git-gateway step 2). Requests live in
   the daemon's memory, so a drain or restart drops the open ones with
   their held calls, and the late answers `devsbd access wait` would read
-  (it then says `unknown`). A held call keeps one of its bridge's 48
+  (it then says `unknown`). A held call keeps one of its bridge's 128
   broker handler slots and an `access wait` one of its 8 notify/control
   handler slots for as long as it waits. The GitHub
   repo fence is enforced on a fenced claim's `{repo}` and

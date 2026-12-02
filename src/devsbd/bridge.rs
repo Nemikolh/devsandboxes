@@ -255,7 +255,7 @@ impl Services {
 
 const MAX_HANDLERS: usize = 8;
 
-const MAX_BROKER_HANDLERS: usize = 48;
+const MAX_BROKER_HANDLERS: usize = 128;
 
 struct HandlerSlot(Arc<AtomicUsize>);
 
@@ -365,9 +365,11 @@ fn open_stream(
     let slot = HandlerSlot::acquire(slots, max)?;
     let to = services?.clone();
     let (ours, theirs) = UnixStream::pair().ok()?;
+    let held = ours.try_clone().ok()?;
     std::thread::spawn(move || {
-        let _slot = slot;
-        handler(ours, &to)
+        handler(ours, &to);
+        drop(slot);
+        drop(held);
     });
     Some(theirs.into())
 }
@@ -1517,6 +1519,26 @@ mod tests {
         assert!(open_stream(proto::channel::NOTIFY, none.as_ref(), None, Some(&to)).is_some());
         drop(held);
         assert!(open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to)).is_some());
+    }
+
+    #[test]
+    fn broker_slot_is_free_before_its_stream_closes() {
+        struct Served;
+        impl Broker for Served {
+            fn serve(&self, _: &Caller, _: proto::ProxyHeader, _: UnixStream) {}
+        }
+        let (to, _rx) = services("web-1", no_control());
+        let to = Services { broker: Some(Arc::new(Served)), ..to };
+        let none: Option<fn() -> Option<PathBuf>> = None;
+        let Some(Conn::Unix(mut far)) = open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to)) else {
+            panic!("proxy stream refused");
+        };
+        far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let header = proto::ProxyHeader::BaseUrl { upstream: "sentry.io".into(), listener: 41001 };
+        far.write_all(&header.encode()).unwrap();
+        let mut rest = Vec::new();
+        far.read_to_end(&mut rest).unwrap();
+        assert_eq!(to.brokered.load(Ordering::Acquire), 0);
     }
 
     fn services_with(

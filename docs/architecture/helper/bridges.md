@@ -320,9 +320,12 @@ calls `Broker::serve` with the `Caller` (this bridge's instance key and
 `instance_id`: the bridge is the identity, nothing the container sends
 changes it), the header, and the stream for as long as the connection
 lasts. A bad header closes the stream before the broker sees it. At most
-48 broker handler threads per bridge, apart from `MAX_HANDLERS`
-(`MAX_BROKER_HANDLERS`, under `mux::MAX_STREAMS` so agent streams keep
-room).
+128 broker handler threads per bridge, apart from `MAX_HANDLERS`
+(`MAX_BROKER_HANDLERS`, under the 160 of `mux::MAX_STREAMS` so agent,
+notify and control streams keep room). A handler's slot is released before its
+stream closes: `open_stream` holds a clone of the handler's socket until
+the slot is dropped, and the broker closes a connection by dropping it,
+never `shutdown`.
 
 ## Host → container requests
 

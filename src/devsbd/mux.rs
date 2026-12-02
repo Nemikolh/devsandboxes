@@ -57,7 +57,7 @@ fn is_dead(since_last_inbound: Duration, timeout: Duration) -> bool {
     since_last_inbound >= timeout
 }
 
-const MAX_STREAMS: usize = 64;
+const MAX_STREAMS: usize = 160;
 
 const MAX_HOST_STREAMS: usize = 256;
 

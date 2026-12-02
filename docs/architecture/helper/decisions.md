@@ -207,10 +207,25 @@ can make it run. Mechanism: [bridges](bridges.md#lifecycle-of-one-bridge).
   `MAX_BROKER_HANDLERS`) because the container controls its end of the mux and
   a peer `Close` frees the mux entry while our handler keeps going, so
   `mux::MAX_STREAMS` alone doesn't bound them; broker connections last
-  (keep-alive, SSE) and must not starve notify and control. A control stream
+  (keep-alive, SSE) and must not starve notify and control. The numbers
+  (`MAX_BROKER_HANDLERS` 128, `mux::MAX_STREAMS` 160) fit a package
+  manager: it keeps up to 64 requests in flight plus its keep-alive pool,
+  each a broker connection for its life, and every package cache host
+  connection is an `HTTP_PROXY` stream; 32 streams stay for agent, notify
+  and control. Their cost bound: a container that opens every stream can
+  make the host buffer at most `MAX_STREAMS` × `proto::INITIAL_WINDOW`
+  (256 KiB), 40 MiB per bridge. A control stream
   whose request doesn't end within its timeout is dropped, a wedged
   `events-follow` writer is cut well past `control::FOLLOW_PING`, so a healthy
   idle follower never is.
+- Why a broker slot is released before its stream closes: the helper
+  reopens as soon as it sees a stream end, and a slot still held then
+  would refuse it. `open_stream` keeps a clone of the handler's socket
+  past the slot's drop; a `shutdown` would close the socket under that
+  clone, so the broker (`broker::serve::Service`) closes by dropping its
+  handles (TLS `close_notify` first). Rejected: passing the slot into
+  `Broker::serve`, which would make every exit path in the broker release
+  it.
 - Why control ops are serialized: each state-writing op is a `devsandbox`
   subprocess loading and saving `state.toml`; two at once would lose a write.
   Reads (`ls`, every run op) and non-dispatchers skip the lock so they never

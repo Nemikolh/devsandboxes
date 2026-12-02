@@ -152,16 +152,11 @@ impl Write for Wire {
 }
 
 impl Wire {
-    fn close(&mut self) {
-        let sock = match self {
-            Wire::Plain(s) => s,
-            Wire::Tls(s) => {
-                s.conn.send_close_notify();
-                let _ = s.flush();
-                &mut s.sock
-            }
-        };
-        let _ = sock.shutdown(std::net::Shutdown::Both);
+    fn close(self) {
+        if let Wire::Tls(mut s) = self {
+            s.conn.send_close_notify();
+            let _ = s.flush();
+        }
     }
 }
 
@@ -309,7 +304,6 @@ impl Service {
             line.verdict = verdict.into();
             line.reason = Some(reason);
             self.audit.write(line);
-            let _ = stream.shutdown(std::net::Shutdown::Both);
         };
         let (kind, cache) = match admitted {
             Ok(admitted) => admitted,
@@ -333,7 +327,6 @@ impl Service {
                 if e.kind() == io::ErrorKind::InvalidData {
                     closed(&mut line, "refused", format!("TLS handshake for `{host}`: {e}"));
                 }
-                let _ = stream.shutdown(std::net::Shutdown::Both);
                 return None;
             }
         }
@@ -357,7 +350,7 @@ impl Service {
             }
         }
         let _ = conn.get_mut().flush();
-        conn.get_mut().close();
+        conn.into_inner().close();
     }
 
     fn log_exchange(&self, caller: &Caller, x: &Exchange, why: Option<&str>) {
@@ -1249,7 +1242,7 @@ impl Broker for Service {
                 break;
             }
         }
-        conn.get_mut().close();
+        conn.into_inner().close();
     }
 }
 
