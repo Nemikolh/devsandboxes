@@ -140,6 +140,25 @@ with a note. Mechanism: [forwards](forwards.md#the-engine-forward).
   mux's and the supervisor's liveness poll suffice).
 - Code: `forward::Forward`, `forward::supervise`, `forward::accept_loop`
 
+## Endpoint caller line
+
+An endpoint stream starts with a line the daemon writes,
+`{"caller":"user"}`, before any of the client's bytes, so the agent
+behind it serves the caller devsandbox authorized, never one the client
+claims. An endpoint whose server owns the first bytes (Codex's
+app-server expects a WebSocket upgrade) declares `"caller": "none"` and
+gets no line.
+
+- Why: the daemon is the only party that knows who opened the stream;
+  the agent authenticates no one.
+- Cost: a `none` endpoint can't tell callers apart, so only the user may
+  open one.
+- Rejected: the line for every endpoint: it breaks servers whose
+  protocol starts with a handshake; the caller in a header of each
+  agent's protocol: devsandbox would speak every agent's protocol.
+- Code: `endpoints::Caller::line`, `endpoints::CallerLine`,
+  `serve::daemon::open_endpoint`
+
 ## Links over plain ssh
 
 A machine's link is the user's own `ssh` to `fleet-link --peer` through

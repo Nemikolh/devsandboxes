@@ -2208,9 +2208,11 @@ fn open_endpoint(
     let mut wake = OpenWake { id, target: &target, client, shared, conn, what, left: Cell::new(false) };
     let opened = endpoint_open::open_waking(&target, &mut wake, endpoint_open::BRIDGE_WAIT, endpoint_open::RETRY)?;
     let Some(mut endpoint) = opened else { return Ok(None) };
-    endpoint
-        .write_all(caller.line().as_bytes())
-        .map_err(|e| endpoint_open::refusal(&target, &helper::EndpointError::Io(e)))?;
+    if target.endpoint.caller == crate::endpoints::CallerLine::Line {
+        endpoint
+            .write_all(caller.line().as_bytes())
+            .map_err(|e| endpoint_open::refusal(&target, &helper::EndpointError::Io(e)))?;
+    }
     Ok(Some(endpoint))
 }
 
@@ -4190,7 +4192,8 @@ pub(crate) mod tests {
             format!(
                 "[instance.{name}]\nsandbox = \"web\"\ncontainer = \"devsandbox-eo-{name}\"\nfolder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n\
                  [[instance.{name}.endpoints]]\nname = \"echo\"\nsocket = \"/run/echo.sock\"\n\
-                 [[instance.{name}.endpoints]]\nname = \"gone\"\nsocket = \"/run/gone.sock\"\n"
+                 [[instance.{name}.endpoints]]\nname = \"gone\"\nsocket = \"/run/gone.sock\"\n\
+                 [[instance.{name}.endpoints]]\nname = \"bare\"\nsocket = \"/run/echo.sock\"\ncaller = \"none\"\n"
             )
         };
         std::fs::write(&state, instance("web") + &instance("old") + &instance("down")).unwrap();
@@ -4232,6 +4235,16 @@ pub(crate) mod tests {
         let mut echoed = String::new();
         c.read_to_string(&mut echoed).unwrap();
         assert_eq!(echoed, "{\"caller\":\"user\"}\n{\"caller\":\"instance:spoof\"}\n", "ours first, theirs only after");
+        drop(c);
+
+        let (stream, _) = hello_at(&dir, &v(1));
+        let mut c = BufReader::new(stream);
+        assert_eq!(ask(&mut c, "endpoint.open", json!({"instance": "web", "name": "bare"})).0["result"], json!({"ok": true}));
+        c.get_ref().write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        c.get_ref().shutdown(Shutdown::Write).unwrap();
+        let mut echoed = String::new();
+        c.read_to_string(&mut echoed).unwrap();
+        assert_eq!(echoed, "GET / HTTP/1.1\r\n", "a `caller = none` endpoint reads the client's bytes first");
         drop(c);
 
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);

@@ -936,7 +936,9 @@ endpoint reads is devsandbox's, never the client's:
 {"caller":"user"}
 ```
 
-so the endpoint's server can trust it; the client's bytes follow. Send
+so the endpoint's server can trust it; the client's bytes follow. An
+endpoint declared with `"caller": "none"` gets no such line: the
+client's bytes are the first it reads. Send
 nothing after the request line until its answer is read: bytes the daemon
 already holds past it refuse the open. Either side's EOF reaches the
 other as a half-close (`shutdown(SHUT_WR)`); a side that is gone (a read

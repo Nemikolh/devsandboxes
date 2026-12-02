@@ -4,7 +4,9 @@
 //! (docs/architecture/instances/images-and-features.md).
 //!
 //! devsandbox writes [`Caller::line`] before any of the client's bytes, so
-//! the endpoint's server can trust who the stream is for. Names are
+//! the endpoint's server can trust who the stream is for, unless the
+//! endpoint declares `"caller": "none"` ([`CallerLine::None`], for a server
+//! whose protocol owns the first bytes, e.g. a WebSocket upgrade). Names are
 //! `[a-z0-9][a-z0-9-]*`, at most 63 bytes; sockets are absolute without
 //! `..`. Two features declaring one name is an error naming both.
 
@@ -18,12 +20,30 @@ const MAX_NAME: usize = 63;
 pub struct Endpoint {
     pub name: String,
     pub socket: String,
+    #[serde(default, skip_serializing_if = "CallerLine::is_line")]
+    pub caller: CallerLine,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallerLine {
+    #[default]
+    Line,
+    None,
+}
+
+impl CallerLine {
+    fn is_line(&self) -> bool {
+        *self == CallerLine::Line
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEndpoint {
     socket: String,
+    #[serde(default)]
+    caller: CallerLine,
 }
 
 #[cfg_attr(not(unix), allow(dead_code, reason = "only the daemon (unix) opens endpoints"))]
@@ -85,7 +105,7 @@ fn parse(name: &str, value: &Value) -> Result<Endpoint> {
     check_name(name)?;
     let raw: RawEndpoint = serde_json::from_value(value.clone())?;
     check_socket(&raw.socket)?;
-    Ok(Endpoint { name: name.to_string(), socket: raw.socket })
+    Ok(Endpoint { name: name.to_string(), socket: raw.socket, caller: raw.caller })
 }
 
 pub fn collect<'a>(features: impl IntoIterator<Item = (&'a str, &'a [Endpoint])>) -> Result<Vec<Endpoint>> {
@@ -113,7 +133,7 @@ mod tests {
     }
 
     fn ep(name: &str, socket: &str) -> Endpoint {
-        Endpoint { name: name.into(), socket: socket.into() }
+        Endpoint { name: name.into(), socket: socket.into(), caller: CallerLine::Line }
     }
 
     #[test]
@@ -124,6 +144,17 @@ mod tests {
         }}}))
         .unwrap();
         assert_eq!(got, vec![ep("a-1", "/tmp/a.sock"), ep("zidane", "/run/zidane/agent.sock")]);
+    }
+
+    #[test]
+    fn the_caller_line_is_on_unless_declared_none() {
+        let got = parse_json(json!({"devsandbox": {"endpoints": {
+            "codex": {"socket": "/run/codex.sock", "caller": "none"},
+            "zidane": {"socket": "/run/zidane.sock", "caller": "line"},
+        }}}))
+        .unwrap();
+        let codex = Endpoint { caller: CallerLine::None, ..ep("codex", "/run/codex.sock") };
+        assert_eq!(got, vec![codex, ep("zidane", "/run/zidane.sock")]);
     }
 
     #[test]
@@ -150,6 +181,9 @@ mod tests {
         assert!(err(json!({"a": {"socket": "/run/a\u{0}.sock"}})).contains("absolute"));
         assert!(err(json!({"a": {"socket": "/s", "port": 1}})).contains("unknown field `port`"));
         assert!(err(json!({"a": {}})).contains("missing field `socket`"));
+        assert!(err(json!({"a": {"socket": "/s", "caller": "user"}})).contains("unknown variant `user`"));
+        assert!(err(json!({"a": {"socket": "/s", "caller": false}})).contains("invalid type"));
+        assert!(err(json!({"a": {"socket": "/s", "caller": null}})).contains("invalid type"));
         assert!(err(json!(["a"])).contains("must be an object"));
     }
 

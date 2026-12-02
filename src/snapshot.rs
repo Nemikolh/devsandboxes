@@ -1047,7 +1047,11 @@ extends = "does-not-exist"
         let row = instance_row("a", &state.instances["a"], None, &ps, &stats, &resolved, 0);
         assert!(row.endpoints.is_empty());
         assert!(serde_json::to_value(&row).unwrap().get("endpoints").is_none());
-        let endpoint = |name: &str| crate::endpoints::Endpoint { name: name.into(), socket: format!("/run/{name}.sock") };
+        let endpoint = |name: &str| crate::endpoints::Endpoint {
+            name: name.into(),
+            socket: format!("/run/{name}.sock"),
+            caller: crate::endpoints::CallerLine::Line,
+        };
         state.instances.get_mut("a").unwrap().endpoints = vec![endpoint("logs"), endpoint("zidane")];
         let row = instance_row("a", &state.instances["a"], None, &ps, &stats, &resolved, 0);
         assert_eq!(serde_json::to_value(&row).unwrap()["endpoints"], serde_json::json!(["logs", "zidane"]));

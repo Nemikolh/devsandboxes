@@ -79,8 +79,10 @@ it comes on into that socket's byte stream
   `unsupported`.
 - Before the answer goes out the daemon writes the caller line
   (`endpoints::Caller::line`, `{"caller":"user"}`) into the stream: the
-  first line the endpoint's server reads is always devsandbox's, so it
-  can trust it. Then `ok`, and the connection loop ends with a
+  first line the endpoint's server reads is devsandbox's, so it can
+  trust it. An endpoint declared `caller: none`
+  (`endpoints::CallerLine::None`) gets no line: the client's bytes come
+  first. Then `ok`, and the connection loop ends with a
   `Takeover::Endpoint` handoff: out of the connections the drain cuts,
   the stream goes to `endpoint_open::splice` on a thread counted as a
   channel (a holder, like a link's `PTY` stream).

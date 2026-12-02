@@ -445,7 +445,18 @@ mod tests {
                     }],
                     git_hosts: Vec::new(),
                 }],
-                endpoints: vec![crate::endpoints::Endpoint { name: "zidane".into(), socket: "/run/zidane.sock".into() }],
+                endpoints: vec![
+                    crate::endpoints::Endpoint {
+                        name: "codex".into(),
+                        socket: "/run/codex.sock".into(),
+                        caller: crate::endpoints::CallerLine::None,
+                    },
+                    crate::endpoints::Endpoint {
+                        name: "zidane".into(),
+                        socket: "/run/zidane.sock".into(),
+                        caller: crate::endpoints::CallerLine::Line,
+                    },
+                ],
                 intercept: Some(crate::credentials::instance::Intercept {
                     port: 29001,
                     hosts: vec!["api.github.com".into()],
@@ -478,6 +489,8 @@ mod tests {
         };
         state.folder_remotes.insert("/home/u/repository-1".into(), remotes.clone());
         let text = toml::to_string_pretty(&state).unwrap();
+        assert_eq!(text.matches("caller = ").count(), 1, "only a non-default caller is written: {text}");
+        assert!(text.contains("caller = \"none\""), "{text}");
         let back: State = toml::from_str(&text).unwrap();
         assert_eq!(back.identity_probes["podman:host=unix:///run/user/1000/podman/podman.sock"], probe);
         assert_eq!(back.instances["repo-abc1"].sandbox, "repository-1");

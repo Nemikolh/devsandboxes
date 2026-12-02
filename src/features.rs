@@ -1116,16 +1116,22 @@ mod tests {
     #[test]
     fn metadata_reads_endpoints() {
         let json = r#"{"id": "zidane", "customizations": {"devsandbox": {"endpoints": {
-            "zidane": {"socket": "/run/zidane/agent.sock"}
+            "zidane": {"socket": "/run/zidane/agent.sock"},
+            "codex": {"socket": "/run/codex.sock", "caller": "none"}
         }}}}"#;
         let md = FeatureMetadata::parse(json).unwrap();
-        assert_eq!(md.endpoints.len(), 1);
-        assert_eq!((md.endpoints[0].name.as_str(), md.endpoints[0].socket.as_str()), ("zidane", "/run/zidane/agent.sock"));
+        assert_eq!(md.endpoints.len(), 2);
+        assert_eq!((md.endpoints[0].name.as_str(), md.endpoints[0].caller), ("codex", endpoints::CallerLine::None));
+        assert_eq!((md.endpoints[1].name.as_str(), md.endpoints[1].socket.as_str()), ("zidane", "/run/zidane/agent.sock"));
+        assert_eq!(md.endpoints[1].caller, endpoints::CallerLine::Line);
         assert!(FeatureMetadata::parse(r#"{"id": "node"}"#).unwrap().endpoints.is_empty());
 
         let bad = r#"{"id": "zidane", "customizations": {"devsandbox": {"endpoints": {"z": {"socket": "z.sock"}}}}}"#;
         let e = format!("{:#}", FeatureMetadata::parse(bad).unwrap_err());
         assert!(e.contains("feature `zidane`: endpoint `z`: `socket`"), "{e}");
+        let bad = r#"{"id": "zidane", "customizations": {"devsandbox": {"endpoints": {"z": {"socket": "/z.sock", "caller": 1}}}}}"#;
+        let e = format!("{:#}", FeatureMetadata::parse(bad).unwrap_err());
+        assert!(e.contains("feature `zidane`: endpoint `z`: invalid type"), "{e}");
     }
 
     #[test]

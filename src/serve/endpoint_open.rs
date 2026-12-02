@@ -182,6 +182,7 @@ fn cut(client: &Stream, endpoint: &Conn) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::endpoints::CallerLine;
     use serde_json::json;
     use std::io::{Read, Write};
 
@@ -206,7 +207,7 @@ mod tests {
         let want = Target {
             instance: "web".into(),
             container: "devsandbox-web".into(),
-            endpoint: Endpoint { name: "zidane".into(), socket: "/run/zidane.sock".into() },
+            endpoint: Endpoint { name: "zidane".into(), socket: "/run/zidane.sock".into(), caller: CallerLine::Line },
             root: Some("/cfg".into()),
             start: true,
         };

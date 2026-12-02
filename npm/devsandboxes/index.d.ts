@@ -2220,7 +2220,8 @@ export interface ApiMethods {
   'access.decide': { params: { request: string; answer: AccessAnswer }; result: AccessDecided };
   /**
    * Local clients only. After the `ok` the connection is the endpoint socket's raw byte stream (its
-   * first line `{"caller":"user"}`, written by devsandbox), so open it on a connection of its own.
+   * first line `{"caller":"user"}`, written by devsandbox, unless the endpoint declares
+   * `"caller": "none"`: then the client's bytes come first), so open it on a connection of its own.
    * `no-endpoint` lists the declared names. A stopped instance is started first (the request held, up to
    * the start plus 60 s for its helper) unless `start: false`; `not-running` without a live bridge then.
    */
