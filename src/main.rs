@@ -407,11 +407,17 @@ enum Command {
     /// Stdout carries only the endpoint's bytes; errors go to stderr. Exits 0
     /// when the endpoint ends its side or stdout closes. A stopped instance
     /// is started first, and the endpoint opened once its helper is up.
+    /// With `--listen <path>`, serves it on a unix socket instead, one
+    /// endpoint stream per connection, until SIGINT/SIGTERM.
     /// Needs devsandbox serve (started if needed).
     Endpoint {
         /// Fail on a stopped instance instead of starting it
         #[arg(long)]
         no_start: bool,
+        /// Listen on a unix socket at this path and open the endpoint for
+        /// each connection, instead of piping stdin/stdout (removed on exit)
+        #[arg(long, value_name = "PATH")]
+        listen: Option<std::path::PathBuf>,
         /// Instance name, sandbox config name, or repository folder name
         /// (`@/<name>`: this host's)
         instance: String,
@@ -1158,14 +1164,14 @@ fn main() -> Result<()> {
                 anyhow::bail!("`devsandbox fetch` needs devsandbox serve, which is unix-only for now")
             }
         }
-        Command::Endpoint { no_start, instance, name } => {
+        Command::Endpoint { no_start, listen, instance, name } => {
             #[cfg(unix)]
             {
-                commands::endpoint::endpoint(&instance, &name, !no_start)
+                commands::endpoint::endpoint(&instance, &name, !no_start, listen.as_deref())
             }
             #[cfg(not(unix))]
             {
-                let _ = (no_start, instance, name);
+                let _ = (no_start, listen, instance, name);
                 anyhow::bail!("endpoints off unix: {NOT_SUPPORTED_YET}")
             }
         }

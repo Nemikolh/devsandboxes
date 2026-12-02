@@ -88,13 +88,7 @@ pub fn resolve(params: Value, state: &State, host_agent: bool) -> Result<Target,
     let Some((key, instance)) = found else {
         return Err(ApiError::not_found(format!("no instance `{}`", p.instance)));
     };
-    let Some(endpoint) = instance.endpoints.iter().find(|e| e.name == p.name) else {
-        let declared = match instance.endpoints.as_slice() {
-            [] => "it declares none".to_string(),
-            all => format!("it declares {}", all.iter().map(|e| format!("`{}`", e.name)).collect::<Vec<_>>().join(", ")),
-        };
-        return Err(ApiError::no_endpoint(format!("`{key}` has no endpoint `{}`: {declared}", p.name.escape_debug())));
-    };
+    let endpoint = crate::endpoints::find(&instance.endpoints, key, &p.name).map_err(ApiError::no_endpoint)?;
     let exec = crate::commands::exec::exec_context(instance, host_agent);
     Ok(Target {
         instance: key.clone(),

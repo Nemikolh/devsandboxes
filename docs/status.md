@@ -15,8 +15,8 @@ limitation means editing this file in the same commit.
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
   (phase 1: feature-declared, `endpoint.open`, `devsandbox endpoint`,
-  wake on open; `caller: none` endpoints; command endpoints). Next:
-  `endpoint --listen`, endpoints over the fleet, then agent-to-agent
+  wake on open; `caller: none` endpoints; command endpoints; `endpoint
+  --listen`). Next: endpoints over the fleet, then agent-to-agent
   reads. → [plan](plans/active/background-agents.md)
 - **instances** (caches): the package cache for `go` (proxy.golang.org)
   and `pip` (files.pythonhosted.org), so those caches start warm too.

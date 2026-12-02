@@ -913,7 +913,9 @@ one over the instance's bridge
 ([client-server.md](../architecture/daemon/client-server.md#endpoint-streams)).
 A client that can only spawn a process uses `devsandbox endpoint
 <instance> <name>` instead: it makes the open and pipes its stdin and
-stdout to the stream.
+stdout to the stream. A client that can only connect to a unix socket
+uses `devsandbox endpoint --listen <path> <instance> <name>`: it listens
+at `<path>` and makes one open per accepted connection.
 
 ### `endpoint.open`
 

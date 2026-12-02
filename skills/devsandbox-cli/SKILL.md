@@ -247,15 +247,25 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
      (docs/reference/update-cli.md).
    - **`fetch <machine>/<instance>`** — bring a placed instance's work back
      as hidden refs (`refs/devsandbox/<machine>/<instance>/…`).
-   - **`endpoint [--no-start] <name> <endpoint>`** — pipe stdin/stdout to an endpoint of
+   - **`endpoint [--no-start] [--listen <path>] <name> <endpoint>`** — pipe stdin/stdout to an endpoint of
      the instance (an in-container unix socket, or a command run per
      stream, one of its features declares; `ps --json` lists them), like `ssh -W`: a transport to spawn.
      Raw bytes both ways; stdout carries only the endpoint's, errors go to
      stderr (exit 1). Exits 0 when the endpoint ends its side or stdout
      closes; stdin's EOF is passed on as a half-close. A stopped instance
      is started first and the endpoint opened once its helper is up (no
-     output while it waits); `--no-start` fails instead. Needs `devsandbox
-     serve` (started if needed); this host's instances only.
+     output while it waits); `--no-start` fails instead. `--listen <path>`
+     serves the endpoint on a unix socket at `<path>` instead (for clients
+     that connect, e.g. `codex --remote unix://<path>`): one endpoint
+     stream per connection (at most 64 at once), half-closes passed on; a
+     failed open is printed to stderr and closes that connection only. It
+     prints `listening on <path> for <instance>/<endpoint>` to stderr, runs
+     until SIGINT/SIGTERM and removes the socket on exit; an existing
+     socket someone listens on, or any other file at `<path>`, is refused,
+     and so is an endpoint the instance doesn't declare (before
+     listening).
+     Needs `devsandbox serve` (started if needed); this host's instances
+     only.
    - **`serve [--keep-alive]`**, **`serve install|uninstall`**, **`api
      --stdio`** — the host daemon in the foreground, from login, and its API
      relayed over stdin/stdout (plumbing).

@@ -110,6 +110,28 @@ into that socket's (or command's stdio) byte stream
   stdin to the stream (stdin's EOF a half-close) and the stream to stdout,
   flushed per read, until the stream ends; a closed stdout ends it quietly.
   Stdout carries the endpoint's bytes only.
+- `devsandbox endpoint --listen <path>` checks the endpoint's name
+  against the instance's record (`endpoints::find`, the message
+  `no-endpoint` gives) and connects once up front, so a wrong name or a
+  daemon that can't be reached fails before anything is bound. Then
+  `commands::endpoint::bind` places the socket with the fleet link's
+  `fleet::link::Socket::place` (a temp file, 0600, removed on exit only
+  while the path is still its own), refusing a path that holds a
+  non-socket, a socket that accepts, or one too long for a socket address
+  (`fleet::link::max_socket_path`, temp name included). A stale socket is
+  replaced (`Existing::Replace`, a rename); an absent path is hard-linked
+  into place (`Existing::Refuse`), so a file or a second `--listen` that
+  appears meanwhile is refused, not replaced.
+  `commands::endpoint::serve` accepts until SIGINT/SIGTERM
+  (`run::cancel`), a failed accept logged to stderr and retried after a
+  pause, each connection on its own thread with its own daemon
+  connection and `endpoint.open`, at most
+  `commands::endpoint::MAX_CONNECTIONS` at once (over it, the new one is
+  closed; a connection's slot is freed when its thread ends, a panic
+  included). `commands::endpoint::splice` writes the bytes read past the
+  answer line, then copies both ways, each EOF a half-close, until both
+  directions end. A refused open is printed to stderr and closes that
+  connection only.
 
 ## `--in-process`
 

@@ -1,7 +1,7 @@
 # Background agents
 
-Status: agreed; phase 1 (local endpoints) shipped, phase 1b next, then
-phase 2. Phase 1
+Status: agreed; phases 1 (local endpoints) and 1b (any agent) shipped,
+phase 2 next. Phase 1
 lives in [client-server](../../architecture/daemon/client-server.md)
 (*Endpoint streams*), the API reference's *Endpoints*, the helper's
 [protocol](../../architecture/helper/protocol.md) (*Endpoints*) and
@@ -174,44 +174,13 @@ connects through the endpoint instead of through its own pairing.
 
 ### Phase 1b: endpoints for any agent
 
-Codex's socket expects an HTTP upgrade as its first bytes, so a caller
-line breaks it; Claude Code has no socket; Codex's client connects to a
-`unix://PATH`, not to a spawned process. Each step one commit.
-
-1. **A socket endpoint without the caller line.** `"caller": "line"`
-   (default) or `"none"` on the declaration (`endpoints::RawEndpoint`,
-   `Endpoint`, `src/endpoints.rs`; `features.rs` `metadata_reads_endpoints`),
-   recorded on `state::Instance::endpoints`. The line is written in
-   `serve/daemon.rs` `OpenWake::open` (`endpoint.write_all(caller.line()…)`),
-   reached through `endpoint_open::resolve`'s `Target.endpoint`: skip it
-   for `none`. Host only, no protocol change. A `none` endpoint can't
-   tell callers apart, so phase 3 refuses any caller but `user` there.
-   Docs: `images-and-features.md`, `client-server.md` *Endpoint streams*,
-   api.md *Endpoints*, `npm/devsandboxes/index.d.ts` (`endpoint.open`'s
-   doc).
-2. **Command endpoints.** `{ "command": ["/abs/bin", …] }`, exclusive
-   with `socket`: `devsbd` spawns the command per open as the instance's
-   `remote_user` (`state::Instance::remote_user`), stdin and stdout the
-   stream, the caller in `DEVSANDBOX_CALLER` instead of a line; the child
-   gets EOF on its stdin at the stream's half-close and is killed (TERM,
-   then KILL after a grace) when the stream ends. The `ENDPOINT` request
-   (`src/devsbd/endpoint.rs` `Request`) gains `command`, `user`, `caller`
-   behind a new cap bit (`caps::ENDPOINT_COMMAND`, in `DAEMON_CAPS` and
-   `OWN_CAPS`, checked beside `caps::ENDPOINT` in
-   `HelperClient::open_endpoint`): [additive protocol](../../architecture/helper/decisions.md#additive-protocol).
-   Spawning reuses `rpc_runs` `lookup` / `switch_user` / `reap` and its
-   env (`HOME`, `USER`); a helper not running as root runs it only as its
-   own user, else refuses (as `broker.rs` does). Opens count against the
-   bridge's handler cap. Docs: protocol.md *Endpoints*, in-container.md
-   *Endpoints*, helper `decisions.md` (the new cap), images-and-features,
-   api.md.
-3. **`devsandbox endpoint --listen <path>`.** A local unix socket on the
-   client's host, one `endpoint.open` per accepted connection, spliced
-   like `commands::endpoint::pipe`; bound the way `fleet::link::Socket`
-   binds (temp file then rename, 0600, removed on exit only while still
-   its own); a cap on concurrent connections. Then `codex --remote
-   unix://<path>` works unchanged. Docs: `skills/devsandbox-cli/SKILL.md`,
-   the api reference's *Endpoints* paragraph on `devsandbox endpoint`.
+Shipped: `"caller": "none"` socket endpoints, command endpoints (a stdio
+agent spawned per stream as the instance's user with `exec`'s env, behind
+`caps::ENDPOINT_COMMAND`) and `devsandbox endpoint --listen <path>`. They
+live in images-and-features, client-server (*Endpoint streams*), the
+helper's protocol and in-container docs, the API reference's *Endpoints*,
+and the decisions *Endpoint caller line* (daemon) and *Command endpoints*
+(helper).
 
 Outside this repo, after 1b: the `codex` feature (`codex app-server
 --listen unix:///run/codex/app.sock`, `caller: none`), a `claude-code`

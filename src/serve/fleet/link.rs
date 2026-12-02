@@ -49,7 +49,11 @@
 //! `ROUTE` by both ends, `fleet::route`).
 //!
 //! The newest end binding a socket wins: it binds a short temp name (it must
-//! fit a socket address too) and renames it over the path. An end unlinks
+//! fit a socket address too) and renames it over the path
+//! ([`Existing::Replace`]; `devsandbox endpoint --listen` links it into
+//! place instead, [`Existing::Refuse`], so what appeared there stays). A
+//! path too long for a socket address, temp name included, is refused
+//! naming the path. An end unlinks
 //! its socket, if it is still its own, when the link ends: the opener when
 //! its reader ends, its writer fails, or the keepalive hears nothing for
 //! `mux::KEEPALIVE_TIMEOUT`; the answerer when its reader ends (`on_dead`
@@ -521,24 +525,53 @@ pub(crate) struct Socket {
     id: (u64, u64),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Existing {
+    Replace,
+    Refuse,
+}
+
+pub(crate) fn max_socket_path() -> usize {
+    let addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_path.len() - 1
+}
+
 impl Socket {
     pub(crate) fn bind(path: &Path) -> Result<Socket> {
+        Socket::place(path, Existing::Replace)
+    }
+
+    pub(crate) fn place(path: &Path, existing: Existing) -> Result<Socket> {
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let dir = path.parent().unwrap_or(Path::new("."));
         let tmp = dir.join(format!(".link-{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let needs = path.as_os_str().len().max(tmp.as_os_str().len());
+        if needs > max_socket_path() {
+            let max = max_socket_path();
+            bail!("{} is too long for a unix socket: binding it takes {needs} bytes, at most {max}", path.display());
+        }
         let _ = std::fs::remove_file(&tmp);
         let listener = UnixListener::bind(&tmp).with_context(|| format!("cannot bind {}", tmp.display()))?;
         let placed = (|| {
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
             let meta = std::fs::symlink_metadata(&tmp)?;
             listener.set_nonblocking(true)?;
-            std::fs::rename(&tmp, path)?;
+            match existing {
+                Existing::Replace => std::fs::rename(&tmp, path)?,
+                Existing::Refuse => {
+                    std::fs::hard_link(&tmp, path)?;
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
             Ok::<_, io::Error>((meta.dev(), meta.ino()))
         })();
         match placed {
             Ok(id) => Ok(Socket { listener, path: path.to_path_buf(), id }),
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    bail!("{} already exists", path.display());
+                }
                 Err(e).with_context(|| format!("cannot set up {}", path.display()))
             }
         }

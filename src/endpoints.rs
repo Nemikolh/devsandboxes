@@ -148,6 +148,18 @@ fn parse(name: &str, value: &Value) -> Result<Endpoint> {
     Ok(Endpoint { name: name.to_string(), via, caller: raw.caller.unwrap_or_default() })
 }
 
+#[cfg_attr(not(unix), allow(dead_code, reason = "endpoints are opened on unix only"))]
+pub fn find<'a>(endpoints: &'a [Endpoint], instance: &str, name: &str) -> std::result::Result<&'a Endpoint, String> {
+    if let Some(found) = endpoints.iter().find(|e| e.name == name) {
+        return Ok(found);
+    }
+    let declared = match endpoints {
+        [] => "it declares none".to_string(),
+        all => format!("it declares {}", all.iter().map(|e| format!("`{}`", e.name)).collect::<Vec<_>>().join(", ")),
+    };
+    Err(format!("`{instance}` has no endpoint `{}`: {declared}", name.escape_debug()))
+}
+
 pub fn collect<'a>(features: impl IntoIterator<Item = (&'a str, &'a [Endpoint])>) -> Result<Vec<Endpoint>> {
     let mut seen: Vec<(&str, &Endpoint)> = Vec::new();
     for (feature, endpoints) in features {

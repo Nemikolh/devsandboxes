@@ -3012,8 +3012,8 @@ mod tests {
     }
 
     #[test_utils::docker_test(helper)]
-    fn the_endpoint_verb_pipes_stdio_to_the_containers_socket_with_docker() -> Result<(), &'static str> {
-        use crate::commands::endpoint::{open, pipe};
+    fn the_endpoint_verb_pipes_stdio_and_listens_for_the_containers_socket_with_docker() -> Result<(), &'static str> {
+        use crate::commands::endpoint::{bind, open, pipe, serve};
         use crate::serve::client::{START_TIMEOUT, connect_with};
         use crate::serve::daemon::tests::{opts, scratch, spawn_daemon, v};
         use crate::serve::daemon::{Exit, Options};
@@ -3081,6 +3081,33 @@ mod tests {
             (&stdout_far).read_to_string(&mut echoed).unwrap();
             assert_eq!(echoed, "{\"caller\":\"user\"}\nping\n");
             piped.join().unwrap().unwrap();
+
+            let listen = dir.join("echo.sock");
+            let socket = bind(&listen).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (stopped, daemon_dir) = (stop.clone(), dir.clone());
+            let opener = move || {
+                let conn = connect_with(&daemon_dir, "cli", &v(1), START_TIMEOUT, &|_, _| Ok(()))?;
+                open(conn, "web", "echo", true)
+            };
+            let served = std::thread::spawn(move || {
+                serve(&socket, "web/echo", 2, opener, || stopped.load(std::sync::atomic::Ordering::SeqCst))
+            });
+            let a = Stream::connect(&listen).unwrap();
+            let b = Stream::connect(&listen).unwrap();
+            for (c, word) in [(&a, "a"), (&b, "b")] {
+                c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                (&*c).write_all(format!("from {word}\n").as_bytes()).unwrap();
+                c.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            for (c, word) in [(&a, "a"), (&b, "b")] {
+                let mut echoed = String::new();
+                (&*c).read_to_string(&mut echoed).unwrap();
+                assert_eq!(echoed, format!("{{\"caller\":\"user\"}}\nfrom {word}\n"));
+            }
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            served.join().unwrap().unwrap();
+            assert!(!listen.exists());
             assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
             Ok(())
         })
