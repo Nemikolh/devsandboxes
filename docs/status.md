@@ -323,6 +323,11 @@ is frozen: no new work on it.
   unix, nor while no daemon is reachable: downloads go direct, uncached.
   → [package cache](architecture/daemon/package-cache.md); `claims::wire`,
   `devsbd::proxy::handle`
+- Past 128 open broker connections on one bridge, a new one waits up to
+  5 s for a slot, then a package cache host's goes direct, uncached, and
+  any other gets a `503`.
+  → [in-container](architecture/helper/in-container.md#proxy-ports);
+  `devsbd::broker::open`, `bridge::MAX_BROKER_HANDLERS`
 - A package cache hit answers a whole `200`, ignoring `Range` and
   conditional headers. A blob filled from a peer is served as
   `application/octet-stream`.
