@@ -311,7 +311,7 @@ pub fn opener_with(
     let reading = Arc::clone(&mux);
     let read = move |done: mpsc::Sender<Ending>| {
         std::thread::spawn(move || {
-            reading.serve(reader, |_, _| None);
+            reading.serve(reader, |_, _| Err(""));
             let _ = done.send(Ending::Closed);
         });
     };
@@ -394,7 +394,7 @@ pub fn answerer_with(
     let mux = Mux::new(writer);
     let serves = &endpoint.serves;
     let read = |done: mpsc::Sender<Ending>| {
-        mux.serve(reader, |_, ch| serves.answer(ch));
+        mux.serve(reader, |_, ch| serves.answer(ch).ok_or(""));
         let _ = done.send(Ending::Closed);
     };
     let (_, dead) = run(&mux, Role::Answerer, peer.caps, bound, endpoint.outlet, (tx, ended), on_dead, read);
@@ -654,7 +654,7 @@ mod tests {
                     assert_eq!(bytes, b"yo");
                     break;
                 }
-                Some(Frame::Window { .. } | Frame::Ping(_) | Frame::Pong(_)) => {}
+                Some(Frame::Accept { stream: 3 } | Frame::Window { .. } | Frame::Ping(_) | Frame::Pong(_)) => {}
                 other => panic!("{other:?}"),
             }
         }
@@ -873,6 +873,7 @@ mod tests {
             match proto::read_frame(&mut a_r).unwrap() {
                 Some(Frame::Data { stream, bytes }) if stream == high | 4 => got.extend(bytes),
                 Some(Frame::Window { .. } | Frame::Ping(_) | Frame::Pong(_)) => {}
+                Some(Frame::Accept { stream }) if stream == high | 4 => {}
                 other => panic!("{other:?}"),
             }
         }

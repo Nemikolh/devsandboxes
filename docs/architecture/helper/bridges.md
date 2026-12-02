@@ -113,6 +113,10 @@ Wire details: [protocol.md](protocol.md).
 ## What a bridge serves
 
 `open_stream` maps each daemon `Open` by channel; anything else is refused.
+A stream refused because its handler slots are full (`HandlerSlot::acquire`)
+is refused with `proto::REFUSED_BUSY`, which the helper's `HTTP_PROXY`
+opens retry ([in-container](in-container.md#broker-listeners)); every other
+refusal has no reason.
 
 ### ssh-agent
 

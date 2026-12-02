@@ -345,32 +345,35 @@ fn open_stream(
     agent: Option<&impl Fn() -> Option<PathBuf>>,
     gate: Option<&Arc<Gate>>,
     services: Option<&Services>,
-) -> Option<Conn> {
+) -> Result<Conn, &'static str> {
+    if channel == proto::channel::SSH_AGENT {
+        return open_agent(agent, gate).ok_or("");
+    }
+    let Some(to) = services else { return Err("") };
     let (handler, slots, max): (fn(UnixStream, &Services), _, _) = match channel {
-        proto::channel::SSH_AGENT => {
-            let host = UnixStream::connect(agent?()?).ok()?;
-            let Some(gate) = gate else { return Some(host.into()) };
-            let (ours, theirs) = UnixStream::pair().ok()?;
-            let gate = Arc::clone(gate);
-            std::thread::spawn(move || gate.serve(ours, host));
-            return Some(theirs.into());
-        }
-        proto::channel::NOTIFY => (handle_notify, &services?.handlers, MAX_HANDLERS),
-        proto::channel::CONTROL => (handle_control, &services?.handlers, MAX_HANDLERS),
-        proto::channel::HTTP_PROXY if services?.broker.is_some() => {
-            (handle_proxy, &services?.brokered, MAX_BROKER_HANDLERS)
-        }
-        _ => return None,
+        proto::channel::NOTIFY => (handle_notify, &to.handlers, MAX_HANDLERS),
+        proto::channel::CONTROL => (handle_control, &to.handlers, MAX_HANDLERS),
+        proto::channel::HTTP_PROXY if to.broker.is_some() => (handle_proxy, &to.brokered, MAX_BROKER_HANDLERS),
+        _ => return Err(""),
     };
-    let slot = HandlerSlot::acquire(slots, max)?;
-    let to = services?.clone();
-    let (ours, theirs) = UnixStream::pair().ok()?;
-    let held = ours.try_clone().ok()?;
+    let slot = HandlerSlot::acquire(slots, max).ok_or(proto::REFUSED_BUSY)?;
+    let (ours, theirs) = UnixStream::pair().map_err(|_| "")?;
+    let held = ours.try_clone().map_err(|_| "")?;
+    let to = to.clone();
     std::thread::spawn(move || {
         handler(ours, &to);
         drop(slot);
         drop(held);
     });
+    Ok(theirs.into())
+}
+
+fn open_agent(agent: Option<&impl Fn() -> Option<PathBuf>>, gate: Option<&Arc<Gate>>) -> Option<Conn> {
+    let host = UnixStream::connect(agent?()?).ok()?;
+    let Some(gate) = gate else { return Some(host.into()) };
+    let (ours, theirs) = UnixStream::pair().ok()?;
+    let gate = Arc::clone(gate);
+    std::thread::spawn(move || gate.serve(ours, host));
     Some(theirs.into())
 }
 
@@ -1460,7 +1463,7 @@ mod tests {
     fn send_proxied(daemon: &Arc<Mux>, stream: u32, header: &proto::ProxyHeader, bytes: &[u8]) -> Vec<u8> {
         let (mut ours, theirs) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        daemon.attach_with_header(stream, theirs, proto::channel::HTTP_PROXY, &header.encode()).unwrap();
+        daemon.open_flow(stream, theirs, proto::channel::HTTP_PROXY, &header.encode(), b"", Duration::from_secs(10)).unwrap();
         ours.write_all(bytes).unwrap();
         ours.shutdown(std::net::Shutdown::Write).unwrap();
         let mut reply = Vec::new();
@@ -1483,27 +1486,41 @@ mod tests {
     }
 
     #[test]
-    fn proxy_stream_is_refused_without_a_broker_or_with_a_bad_header() {
-        fn refused(daemon: &Arc<Mux>, header: &[u8]) -> Vec<u8> {
-            let (mut ours, theirs) = UnixStream::pair().unwrap();
-            ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            daemon.attach_with_header(1, theirs, proto::channel::HTTP_PROXY, header).unwrap();
-            let _ = ours.shutdown(std::net::Shutdown::Write);
-            let mut reply = Vec::new();
-            ours.read_to_end(&mut reply).unwrap();
-            reply
-        }
-
+    fn proxy_stream_is_refused_without_a_broker_and_a_bad_header_is_dropped() {
         let (to, _rx) = services("web-1", no_control());
         let daemon = pair_with(to);
         let header = proto::ProxyHeader::BaseUrl { upstream: "sentry.io".into(), listener: 41001 };
-        assert!(refused(&daemon, &header.encode()).is_empty());
+        let (_ours, theirs) = UnixStream::pair().unwrap();
+        let opened = daemon.open_flow(1, theirs, proto::channel::HTTP_PROXY, &header.encode(), b"", Duration::from_secs(10));
+        assert_eq!(opened.unwrap_err().reason, "", "refused, not busy");
 
         let (broker, calls) = echo_broker();
         let (to, _rx) = services("web-1", no_control());
         let daemon = pair_with(Services { broker: Some(broker), ..to });
-        assert!(refused(&daemon, b"socks5 sentry.io 1\n").is_empty());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        daemon.open_flow(1, theirs, proto::channel::HTTP_PROXY, b"socks5 sentry.io 1\n", b"", Duration::from_secs(10)).unwrap();
+        let _ = ours.shutdown(std::net::Shutdown::Write);
+        let mut reply = Vec::new();
+        ours.read_to_end(&mut reply).unwrap();
+        assert!(reply.is_empty());
         assert!(calls.try_recv().is_err(), "the broker never sees a bad header");
+    }
+
+    #[test]
+    fn a_proxy_open_past_the_broker_slots_is_refused_busy() {
+        let (broker, _calls) = echo_broker();
+        let (to, _rx) = services("web-1", no_control());
+        let to = Services { broker: Some(broker), ..to };
+        let held: Vec<_> = (0..MAX_BROKER_HANDLERS)
+            .map(|_| HandlerSlot::acquire(&to.brokered, MAX_BROKER_HANDLERS).unwrap())
+            .collect();
+        let daemon = pair_with(to);
+        let header = proto::ProxyHeader::BaseUrl { upstream: "sentry.io".into(), listener: 41001 };
+        let (_ours, theirs) = UnixStream::pair().unwrap();
+        let opened = daemon.open_flow(1, theirs, proto::channel::HTTP_PROXY, &header.encode(), b"", Duration::from_secs(10));
+        assert_eq!(opened.unwrap_err().reason, proto::REFUSED_BUSY);
+        drop(held);
     }
 
     #[test]
@@ -1515,10 +1532,10 @@ mod tests {
         let held: Vec<_> = (0..MAX_BROKER_HANDLERS)
             .map(|_| HandlerSlot::acquire(&to.brokered, MAX_BROKER_HANDLERS).unwrap())
             .collect();
-        assert!(open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to)).is_none());
-        assert!(open_stream(proto::channel::NOTIFY, none.as_ref(), None, Some(&to)).is_some());
+        assert_eq!(open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to)).err(), Some(proto::REFUSED_BUSY));
+        assert!(open_stream(proto::channel::NOTIFY, none.as_ref(), None, Some(&to)).is_ok());
         drop(held);
-        assert!(open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to)).is_some());
+        assert!(open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to)).is_ok());
     }
 
     #[test]
@@ -1530,7 +1547,7 @@ mod tests {
         let (to, _rx) = services("web-1", no_control());
         let to = Services { broker: Some(Arc::new(Served)), ..to };
         let none: Option<fn() -> Option<PathBuf>> = None;
-        let Some(Conn::Unix(mut far)) = open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to)) else {
+        let Ok(Conn::Unix(mut far)) = open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to)) else {
             panic!("proxy stream refused");
         };
         far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1603,7 +1620,7 @@ mod tests {
         let daemon = Mux::new(d_w);
         let host = Mux::new(h_w);
         let d = Arc::clone(&daemon);
-        std::thread::spawn(move || d.serve(d_r, |_, _| None));
+        std::thread::spawn(move || d.serve(d_r, |_, _| Err("")));
         std::thread::spawn(move || {
             let none: Option<fn() -> Option<PathBuf>> = None;
             host.serve(h_r, move |_, ch| open_stream(ch, none.as_ref(), None, Some(&to)))
@@ -1832,10 +1849,10 @@ mod tests {
     #[test]
     fn sink_less_refuses_notify_and_control() {
         let none: Option<fn() -> Option<PathBuf>> = None;
-        assert!(open_stream(proto::channel::NOTIFY, none.as_ref(), None, None).is_none());
-        assert!(open_stream(proto::channel::CONTROL, none.as_ref(), None, None).is_none());
-        assert!(open_stream(proto::channel::SSH_AGENT, none.as_ref(), None, None).is_none());
-        assert!(open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, None).is_none());
+        assert_eq!(open_stream(proto::channel::NOTIFY, none.as_ref(), None, None).err(), Some(""));
+        assert_eq!(open_stream(proto::channel::CONTROL, none.as_ref(), None, None).err(), Some(""));
+        assert_eq!(open_stream(proto::channel::SSH_AGENT, none.as_ref(), None, None).err(), Some(""));
+        assert_eq!(open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, None).err(), Some(""));
     }
 
     #[test]
@@ -1843,13 +1860,13 @@ mod tests {
         let (to, _rx) = services("web-1", no_control());
         let held: Vec<_> = (0..MAX_HANDLERS).map(|_| HandlerSlot::acquire(&to.handlers, MAX_HANDLERS).unwrap()).collect();
         let none: Option<fn() -> Option<PathBuf>> = None;
-        assert!(open_stream(proto::channel::NOTIFY, none.as_ref(), None, Some(&to)).is_none());
-        assert!(open_stream(proto::channel::CONTROL, none.as_ref(), None, Some(&to)).is_none());
+        assert_eq!(open_stream(proto::channel::NOTIFY, none.as_ref(), None, Some(&to)).err(), Some(proto::REFUSED_BUSY));
+        assert_eq!(open_stream(proto::channel::CONTROL, none.as_ref(), None, Some(&to)).err(), Some(proto::REFUSED_BUSY));
         assert_eq!(to.handlers.load(Ordering::Acquire), MAX_HANDLERS);
         drop(held);
         assert_eq!(to.handlers.load(Ordering::Acquire), 0);
         let conn = open_stream(proto::channel::NOTIFY, none.as_ref(), None, Some(&to));
-        assert!(conn.is_some());
+        assert!(conn.is_ok());
         drop(conn);
         let mut freed = false;
         for _ in 0..100 {
@@ -2397,7 +2414,7 @@ mod tests {
             let _ = write!(out, "status ok\nbody \n{key} {}\n", req.key.as_deref().unwrap_or("-"));
         });
         let d = Arc::clone(&daemon);
-        std::thread::spawn(move || d.serve(d_r, |_, _| None));
+        std::thread::spawn(move || d.serve(d_r, |_, _| Err("")));
         std::thread::spawn(move || {
             let none: Option<fn() -> Option<PathBuf>> = None;
             host.serve(h_r, move |_, ch| open_stream(ch, none.as_ref(), None, Some(&to)))

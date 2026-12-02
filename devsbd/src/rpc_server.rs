@@ -323,9 +323,9 @@ pub(crate) mod tests {
         let host = Mux::new(h_w);
         let hook: HostOpen = Arc::new(move |_, ch| accept_with(ch, make()));
         daemon.on_host_open(hook);
-        std::thread::spawn(move || daemon.serve(d_r, |_, _| None));
+        std::thread::spawn(move || daemon.serve(d_r, |_, _| Err("")));
         let h = Arc::clone(&host);
-        std::thread::spawn(move || h.serve(h_r, |_, _| None));
+        std::thread::spawn(move || h.serve(h_r, |_, _| Err("")));
         host
     }
 

@@ -50,9 +50,10 @@ nothing is cached. The helper's broker file lists the port and its hosts
 (`instance::broker_spec`, written for an intercept side even without
 claims), the cache hosts again as the port's `proxy-fallback`, so the
 helper answers their `CONNECT`s and hands them to the daemon. With no
-route to it (no bridge, no daemon), the helper tunnels a cache host's
-`CONNECT` directly instead of answering `503`: the install works,
-uncached ([proxy ports](../helper/in-container.md#proxy-ports)).
+route to it (no bridge, no daemon), or when the host refuses the stream
+(after retrying a busy one for up to 5 s) or doesn't answer it, the helper
+tunnels a cache host's `CONNECT` directly instead of answering `503`: the
+install works, uncached ([proxy ports](../helper/in-container.md#proxy-ports)).
 
 The container gets `HTTPS_PROXY`, `NO_PROXY` and the CA variables as for
 an intercept claim (`instance::intercept_env`), plus `CARGO_HTTP_CAINFO`

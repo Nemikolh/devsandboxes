@@ -240,6 +240,40 @@ can make it run. Mechanism: [bridges](bridges.md#lifecycle-of-one-bridge).
 - Code: `bridge::attach_with`, `bridge::BridgeBoard`, `bridge::own_caps`,
   `bridge::dispatch_control`
 
+## The helper answers its client only after `Accept`
+
+The receiver of a flowing `Open` answers it: `Accept` once attached, or
+`Close` with `proto::REFUSED_BUSY` when a cap refused it. The helper's
+`HTTP_PROXY` opens (`Mux::open_flow`, `broker::open`) wait for that answer
+before the proxy port's `200` or before relaying a listener's client; a busy
+refusal is retried with backoff for up to `BUSY_WAIT`, then any refusal or no
+answer within `ACCEPT_TIMEOUT` sends a package cache host (`fallback`)
+direct, uncached, and anything else gets a `503` saying why. No host-side
+log line marks a refusal. Mechanism: [protocol](protocol.md#mux),
+[in-container](in-container.md#proxy-ports).
+
+- Why: without an answer, a refused stream reached the client as an EOF
+  inside its TLS handshake (the `200` had already gone out), with no log on
+  either side; a package manager's burst of connections hit exactly that.
+  Now the client gets an HTTP status it reports, or is served direct.
+- Why retry busy before falling back: under a burst, a direct tunnel at once
+  would leave the burst's tarballs out of the package cache; slots free
+  within milliseconds as connections end, so a short retry keeps them
+  cached. It also covers a stream that ended a moment ago still counted
+  against `MAX_STREAMS` until both `Eof`s and the drain.
+- Why `Accept` comes from the stream's pump thread: it is written ahead of
+  the stream's first `Data` without the frame reader writing inline. Bytes
+  the peer sends after it wait in the opener's stream queue until the relay
+  starts, so none is lost.
+- Why no log line per refusal: the client now sees the failure, and a line
+  per refusal would flood `serve.log` under exactly the load that causes
+  them.
+- Rejected: a direct tunnel on the first refusal (simpler, but skips the
+  store under a burst); writing the `200` before `Open` and relying on the
+  stream (the silent EOF above).
+- Code: `mux::Mux::open_flow`, `mux::admit_open`, `proto::REFUSED_BUSY`,
+  `broker::open`, `bridge::open_stream`
+
 ## Daemon routes by the host's caps
 
 The daemon sends a stream to the newest attached bridge whose host serves its

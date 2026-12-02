@@ -319,7 +319,7 @@ fn serve_bridge(mut conn: UnixStream, bridges: Arc<Bridges>, hash: &str) {
             let _ = dead.shutdown(std::net::Shutdown::Both);
         });
     }
-    mux.serve_with(conn, |_, _| None, |_, host, port, reply| {
+    mux.serve_with(conn, |_, _| Err(""), |_, host, port, reply| {
         std::thread::spawn(move || reply.finish(dial(&host, port)));
     });
     bridges.list.lock().unwrap().retain(|a| !Arc::ptr_eq(&a.mux, &mux));
@@ -637,7 +637,7 @@ mod tests {
         let mux = Mux::new(io::sink());
         Bridges::attach(bridges, &mux, caps::TCP_FORWARD);
         let m = Arc::clone(&mux);
-        std::thread::spawn(move || m.serve_with(r, |_, _| None, |_, _, _, _reply| {}));
+        std::thread::spawn(move || m.serve_with(r, |_, _| Err(""), |_, _, _, _reply| {}));
         (mux, w)
     }
 
@@ -787,13 +787,13 @@ mod tests {
         let daemon = Mux::new(d_w);
         let host = Mux::new(h_w);
         Bridges::attach(bridges, &daemon, caps::TCP_FORWARD);
-        std::thread::spawn(move || daemon.serve_with(d_r, |_, _| None, |_, _, _, _reply| {}));
+        std::thread::spawn(move || daemon.serve_with(d_r, |_, _| Err(""), |_, _, _, _reply| {}));
         let (tx, rx) = std::sync::mpsc::channel();
         let h = Arc::clone(&host);
         std::thread::spawn(move || {
             h.serve(h_r, move |_, ch| {
                 if ch != channel::NOTIFY {
-                    return None;
+                    return Err("");
                 }
                 let (ours, mut handler) = UnixStream::pair().unwrap();
                 let tx = tx.clone();
@@ -807,7 +807,7 @@ mod tests {
                         std::thread::sleep(Duration::from_secs(5));
                     }
                 });
-                Some(ours.into())
+                Ok(ours.into())
             })
         });
         host.send(&Frame::Caps(host_caps)).unwrap();
@@ -820,13 +820,13 @@ mod tests {
         let daemon = Mux::new(d_w);
         let host = Mux::new(h_w);
         Bridges::attach(bridges, &daemon, caps::TCP_FORWARD);
-        std::thread::spawn(move || daemon.serve_with(d_r, |_, _| None, |_, _, _, _reply| {}));
+        std::thread::spawn(move || daemon.serve_with(d_r, |_, _| Err(""), |_, _, _, _reply| {}));
         let (tx, rx) = std::sync::mpsc::channel();
         let h = Arc::clone(&host);
         std::thread::spawn(move || {
             h.serve(h_r, move |_, ch| {
                 if ch != channel::HTTP_PROXY {
-                    return None;
+                    return Err("");
                 }
                 let (ours, mut handler) = UnixStream::pair().unwrap();
                 let tx = tx.clone();
@@ -836,7 +836,7 @@ mod tests {
                     handler.read_to_end(&mut body).unwrap();
                     handler.write_all(&body.to_ascii_uppercase()).unwrap();
                 });
-                Some(ours.into())
+                Ok(ours.into())
             })
         });
         host.send(&Frame::Caps(host_caps)).unwrap();
@@ -1000,13 +1000,13 @@ mod tests {
         let daemon = Mux::new(d_w);
         let host_mux = Mux::new(h_w);
         Bridges::attach(bridges, &daemon, caps::TCP_FORWARD);
-        std::thread::spawn(move || daemon.serve_with(d_r, |_, _| None, |_, _, _, _reply| {}));
+        std::thread::spawn(move || daemon.serve_with(d_r, |_, _| Err(""), |_, _, _, _reply| {}));
         let (tx, rx) = std::sync::mpsc::channel();
         let h = Arc::clone(&host_mux);
         std::thread::spawn(move || {
             h.serve(h_r, move |_, ch| {
                 if ch != channel::CONTROL {
-                    return None;
+                    return Err("");
                 }
                 let (ours, mut handler) = UnixStream::pair().unwrap();
                 let tx = tx.clone();
@@ -1031,7 +1031,7 @@ mod tests {
                         }
                     }
                 });
-                Some(ours.into())
+                Ok(ours.into())
             })
         });
         host_mux.send(&Frame::Caps(host_caps)).unwrap();
@@ -1156,7 +1156,7 @@ mod tests {
         let daemon = Mux::new(d_w);
         let host = Mux::new(h_w);
         Bridges::attach(&bridges, &daemon, caps::TCP_FORWARD);
-        std::thread::spawn(move || daemon.serve_with(d_r, |_, _| None, |_, _, _, _reply| {}));
+        std::thread::spawn(move || daemon.serve_with(d_r, |_, _| Err(""), |_, _, _, _reply| {}));
         let h = Arc::clone(&host);
         std::thread::spawn(move || {
             h.serve(h_r, move |_, _| {
@@ -1172,7 +1172,7 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                 });
-                Some(ours.into())
+                Ok(ours.into())
             })
         });
         host.send(&Frame::Caps(caps::CONTROL)).unwrap();

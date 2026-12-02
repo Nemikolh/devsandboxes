@@ -684,9 +684,9 @@ pub(crate) mod tests {
                 std::thread::spawn(move || serve(theirs));
                 Some(ours.into())
             }));
-            std::thread::spawn(move || daemon.serve(d_r, |_, _| None));
+            std::thread::spawn(move || daemon.serve(d_r, |_, _| Err("")));
             let h = Arc::clone(&host);
-            std::thread::spawn(move || h.serve(h_r, |_, _| None));
+            std::thread::spawn(move || h.serve(h_r, |_, _| Err("")));
             self.0.lock().unwrap().insert(container.to_string(), Link { mux: host, caps, attach });
         }
     }

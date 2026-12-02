@@ -58,6 +58,7 @@ error, not a huge allocation). Stream 0 carries control frames.
 | 10 | `Caps` | `u32` host capabilities, sent once right after the handshake |
 | 11 | `PortQuery` | `u32 id \| u16 port`; host asks who listens on a TCP port in the container |
 | 12 | `PortInfo` | `u32 id`, then per process `u32 pid \| u8 comm_len \| comm`; the daemon's answer |
+| 13 | `Accept` | no payload; the receiver of a flowing `Open` attached the stream ([Mux](#mux)) |
 
 **Frozen across versions:** the header, `Hello`'s leading `u32` version, and
 `Quit`. Unknown kinds are skipped, so frames are added without bumping
@@ -73,8 +74,9 @@ one connection to a broker listener ([in-container](in-container.md#broker-liste
 its first bytes are a `proto::ProxyHeader` line, `base-url <upstream>
 <listener port>` or `intercept <host> <port>` (single spaces, decimal
 ports, `\n`-terminated, at most `MAX_PROXY_HEADER` bytes; anything else
-ends the stream), sent with the `Open` by `Mux::attach_with_header` and
-charged to the window; the client's bytes follow. `RPC` = 5: opened by the
+ends the stream), sent with the `Open` by `Mux::open_flow` and
+charged to the window; the client's bytes follow once the host sends
+`Accept`. `RPC` = 5: opened by the
 host, only toward a daemon advertising `caps::RPC`; `ENDPOINT` = 12
 likewise, toward a daemon advertising `caps::ENDPOINT`
 ([Endpoints](#endpoints)). `API` = 6: never on a
@@ -186,9 +188,24 @@ allocates with the high bit set (`Connect`, `Open(RPC)`,
 never reusing a just-closed id at once (the peer may not have processed the last frame for it yet). Each side refuses ids from the wrong
 space: the host every high-bit `Open`; the daemon a low-bit `Connect`, and a
 high-bit `Open` unless it registered `Mux::on_host_open` (it does, and that
-hook accepts `RPC` and `ENDPOINT` only). Caps: 64 live daemon-opened streams, 256 live
-host-opened streams (`Connect` and `Open` together, `connect_allowed`) per
-bridge.
+hook accepts `RPC` and `ENDPOINT` only). Caps: 160 live daemon-opened
+streams (`MAX_STREAMS`), 256 live host-opened streams (`Connect` and `Open`
+together, `MAX_HOST_STREAMS`) per bridge.
+
+The receiver answers every flowing `Open`: `Accept` once it attached the
+stream, sent by the stream's own pump thread ahead of any `Data`, or
+`Close`. A refusal for capacity (a stream cap above, `admit_open`, or an
+`on_open` callback out of handler slots answering
+`Err(proto::REFUSED_BUSY)`) carries the reason `proto::REFUSED_BUSY`, so
+the opener may retry; any other refusal an empty one. Legacy `Open`s get
+no `Accept`. `Mux::open_flow` is the opener that waits for the answer: it
+registers the stream, sends `Open` and a header `Data`, and only on
+`Accept` writes the caller's reply bytes to its socket and starts relaying
+it (peer bytes arriving meanwhile wait in the stream's queue); on `Close`,
+the connection ending, or no answer within its timeout (the peer then gets
+`Close` with `mux::NO_ACCEPT`), it hands the socket back unused in
+`mux::Refused` with the reason. Other openers (`Mux::attach`,
+`Mux::open_host`) relay at once and ignore `Accept`.
 
 Two stream kinds share a connection:
 
@@ -199,7 +216,8 @@ Two stream kinds share a connection:
 - **Flow-controlled** (`Connect`: forwarded TCP; `Open` on a flowing
   channel: `RPC`, `ENDPOINT`, `API`, `TRANSFER`, `PTY`, `TUNNEL`, `AGENT`). Both ends register the stream as flowing: the opener in
   `Mux::connect` / `Mux::open_host` (the host's `Open`, handing the caller
-  one end of a socket pair), the acceptor when it admits the `Open`. Per-direction credit
+  one end of a socket pair) / `Mux::open_flow` (the helper's
+  `HTTP_PROXY`), the acceptor when it admits the `Open`. Per-direction credit
   starting at `INITIAL_WINDOW` (256 KiB), `Window` granted once half is
   consumed, a per-stream write queue drained by its own thread (a slow reader
   never blocks the frame reader or the keepalive), half-close via `Eof` on

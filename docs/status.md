@@ -20,10 +20,6 @@ limitation means editing this file in the same commit.
 - **instances** (caches): the package cache for `go` (proxy.golang.org)
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
-- **helper** (broker): a burst of registry connections, such as a cold
-  `pnpm install`, overruns the bridge's broker stream cap, and the
-  refused connections end in an EOF inside the client's TLS handshake.
-  → [plan](plans/active/broker-stream-capacity.md)
 
 ## Planned
 

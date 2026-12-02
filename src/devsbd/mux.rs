@@ -23,6 +23,9 @@
 //!
 //! `Open`s come from the daemon (low ids) toward the host, and from the host
 //! (high ids, `HOST_ID_BIT`) toward a daemon that registered `on_host_open`.
+//! The receiver answers a flowing `Open` with `Accept` once attached, or
+//! `Close` (reason `proto::REFUSED_BUSY` when a cap refused it); `open_flow`
+//! is the opener that waits for that answer before relaying.
 //!
 //! Besides streams, one request/answer on stream 0: the host's `PortQuery`
 //! (who listens on a port), answered with `PortInfo` by a daemon that
@@ -92,6 +95,17 @@ fn check_data(len: usize, recv_credit: u32, eof_received: bool) -> Result<(), &'
 
 fn teardown_ready(eof_sent: bool, eof_received: bool, drained: bool) -> bool {
     eof_sent && eof_received && drained
+}
+
+fn admit_open(stream: u32, live: bool, same_side_streams: usize) -> Result<(), &'static str> {
+    let cap = if stream & HOST_ID_BIT == 0 { MAX_STREAMS } else { MAX_HOST_STREAMS };
+    if live {
+        Err("")
+    } else if same_side_streams >= cap {
+        Err(proto::REFUSED_BUSY)
+    } else {
+        Ok(())
+    }
 }
 
 fn connect_allowed(stream: u32, live: bool, live_host_streams: usize) -> bool {
@@ -233,7 +247,9 @@ struct FlowState {
     eof_sent: bool,
     eof_received: bool,
     drained: bool,
+    accepted: bool,
     closed: bool,
+    close_reason: String,
     on_close: Option<OnClose>,
 }
 
@@ -249,7 +265,9 @@ impl Flow {
                 eof_sent: false,
                 eof_received: false,
                 drained: false,
+                accepted: false,
                 closed: false,
+                close_reason: String::new(),
                 on_close,
             }),
             cv: Condvar::new(),
@@ -264,6 +282,7 @@ impl Flow {
             }
             st.closed = true;
             st.queue.clear();
+            st.close_reason.clone_from(&reason);
             (st.conn.clone(), st.on_close.take())
         };
         self.cv.notify_all();
@@ -300,6 +319,21 @@ impl Drop for ConnectReply {
         }
     }
 }
+
+/// An [`open_flow`](Mux::open_flow) the peer didn't take: the caller's
+/// `conn`, unused, and why: the peer's `Close` reason (`proto::REFUSED_BUSY`
+/// when a cap refused it, so a retry may succeed), [`NO_ACCEPT`] when no
+/// answer came in time, or a local error.
+#[derive(Debug)]
+#[allow(dead_code, reason = "read by the helper (devsbd/src/broker.rs)")]
+pub struct Refused {
+    pub conn: Conn,
+    pub reason: String,
+}
+
+/// [`Refused::reason`] when the peer neither accepted nor closed the stream
+/// in time; also the `Close` reason the peer then gets.
+pub const NO_ACCEPT: &str = "no answer to the open";
 
 struct Ctl {
     queue: VecDeque<Frame>,
@@ -499,7 +533,7 @@ impl Mux {
     pub fn attach(self: &Arc<Self>, stream: u32, conn: impl Into<Conn>, open: Option<u8>) -> io::Result<()> {
         let conn = conn.into();
         if open.is_some_and(proto::channel::flows) {
-            return self.attach_flow(stream, conn, open, &[]);
+            return self.attach_flow(stream, conn, open);
         }
         let reader = conn.try_clone()?;
         self.streams.lock().unwrap().insert(stream, Entry::Legacy(Arc::new(conn)));
@@ -514,49 +548,93 @@ impl Mux {
         Ok(())
     }
 
-    /// [`attach`](Self::attach) on flowing `channel`, with `header` sent as
-    /// the stream's first `Data`, ahead of anything read from `conn`: a
-    /// stream whose far end must learn what it carries before the local
-    /// client's bytes (the helper's `HTTP_PROXY` connections). `header` is
-    /// charged to the send window like any other `Data`.
-    #[allow(dead_code, reason = "helper side (devsbd/src/broker.rs)")]
-    pub fn attach_with_header(
+    /// Open flowing `stream` on `channel`, `header` its first `Data` (charged
+    /// to the send window): a stream whose far end must learn what it carries
+    /// before the local client's bytes (the helper's `HTTP_PROXY`
+    /// connections). Waits up to `timeout` for the peer's `Accept`, then
+    /// writes `reply` to `conn` (the proxy port's `200`) and relays `conn`;
+    /// whatever the peer sends after its `Accept` waits for the relay. When
+    /// the peer closes the stream instead, the connection ends, or `timeout`
+    /// passes (the peer then gets `Close`), the stream is unregistered and
+    /// `conn` comes back in [`Refused`].
+    #[allow(dead_code, reason = "helper side (devsbd/src/proxy.rs, broker.rs)")]
+    pub fn open_flow(
         self: &Arc<Self>,
         stream: u32,
         conn: impl Into<Conn>,
         channel: u8,
         header: &[u8],
-    ) -> io::Result<()> {
+        reply: &[u8],
+        timeout: Duration,
+    ) -> Result<(), Refused> {
+        let conn = conn.into();
+        let refused = |conn, reason: String| Err(Refused { conn, reason });
         if !proto::channel::flows(channel) || header.len() > CHUNK {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("no header on channel {channel}")));
+            return refused(conn, format!("no header on channel {channel}"));
         }
-        self.attach_flow(stream, conn.into(), Some(channel), header)
+        let reader = match conn.try_clone() {
+            Ok(reader) => reader,
+            Err(e) => return refused(conn, format!("clone socket: {e}")),
+        };
+        let flow = Flow::new(None, None);
+        flow.state.lock().unwrap().send_credit -= header.len() as u32;
+        self.streams.lock().unwrap().insert(stream, Entry::Flow(Arc::clone(&flow)));
+        if self.ended.load(Ordering::Relaxed) && self.unregister(stream, &flow) {
+            return refused(conn, "bridge closed".into());
+        }
+        let sent = self.send(&Frame::Open { stream, channel }).and_then(|()| {
+            if header.is_empty() {
+                return Ok(());
+            }
+            self.send(&Frame::Data { stream, bytes: header.to_vec() })
+        });
+        if let Err(e) = sent {
+            self.unregister(stream, &flow);
+            return refused(conn, e.to_string());
+        }
+        let deadline = Instant::now() + timeout;
+        let mut st = flow.state.lock().unwrap();
+        while !st.accepted && !st.closed {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            st = flow.cv.wait_timeout(st, left).unwrap().0;
+        }
+        let (accepted, closed, reason) = (st.accepted, st.closed, st.close_reason.clone());
+        drop(st);
+        if closed {
+            return refused(conn, reason);
+        }
+        if !accepted {
+            self.close_flow(stream, &flow, NO_ACCEPT.into());
+            return refused(conn, NO_ACCEPT.into());
+        }
+        if let Err(e) = (&conn).write_all(reply) {
+            self.close_flow(stream, &flow, format!("write: {e}"));
+            return Ok(());
+        }
+        self.start_flow(stream, &flow, conn, reader, false);
+        Ok(())
     }
 
-    fn attach_flow(self: &Arc<Self>, stream: u32, conn: Conn, open: Option<u8>, header: &[u8]) -> io::Result<()> {
+    fn attach_flow(self: &Arc<Self>, stream: u32, conn: Conn, open: Option<u8>) -> io::Result<()> {
         let reader = conn.try_clone()?;
         let flow = Flow::new(None, None);
         self.streams.lock().unwrap().insert(stream, Entry::Flow(Arc::clone(&flow)));
-        if let Some(channel) = open {
-            let sent = self.send(&Frame::Open { stream, channel }).and_then(|()| {
-                if header.is_empty() {
-                    return Ok(());
-                }
-                flow.state.lock().unwrap().send_credit -= header.len() as u32;
-                self.send(&Frame::Data { stream, bytes: header.to_vec() })
-            });
-            if let Err(e) = sent {
-                self.unregister(stream, &flow);
-                return Err(e);
-            }
+        if let Some(channel) = open
+            && let Err(e) = self.send(&Frame::Open { stream, channel })
+        {
+            self.unregister(stream, &flow);
+            return Err(e);
         }
-        self.start_flow(stream, &flow, conn, reader);
+        self.start_flow(stream, &flow, conn, reader, open.is_none());
         Ok(())
     }
 
     fn accept_open(self: &Arc<Self>, stream: u32, channel: u8, conn: Conn) -> bool {
         if proto::channel::flows(channel) {
-            self.attach_flow(stream, conn, None, &[]).is_ok()
+            self.attach_flow(stream, conn, None).is_ok()
         } else {
             self.attach(stream, conn, None).is_ok()
         }
@@ -618,7 +696,7 @@ impl Mux {
             self.unregister(stream, &flow);
             return Err(e);
         }
-        self.start_flow(stream, &flow, conn, reader);
+        self.start_flow(stream, &flow, conn, reader, false);
         Ok(stream)
     }
 
@@ -665,7 +743,7 @@ impl Mux {
                 return Err(e);
             }
         }
-        self.start_flow(stream, &flow, conn, reader);
+        self.start_flow(stream, &flow, conn, reader, false);
         Ok((stream, Conn::from(theirs)))
     }
 
@@ -690,12 +768,12 @@ impl Mux {
             let reader = conn.try_clone().map_err(|e| format!("clone socket: {e}"))?;
             Ok((conn, reader))
         }) {
-            Ok((conn, reader)) => self.start_flow(stream, flow, conn, reader),
+            Ok((conn, reader)) => self.start_flow(stream, flow, conn, reader, false),
             Err(reason) => self.close_flow(stream, flow, reason),
         }
     }
 
-    fn start_flow(self: &Arc<Self>, stream: u32, flow: &Arc<Flow>, conn: Conn, reader: Conn) {
+    fn start_flow(self: &Arc<Self>, stream: u32, flow: &Arc<Flow>, conn: Conn, reader: Conn, accept: bool) {
         let conn = Arc::new(conn);
         {
             let mut st = flow.state.lock().unwrap();
@@ -707,10 +785,13 @@ impl Mux {
         let (mux, f) = (Arc::clone(self), Arc::clone(flow));
         spawn_stream_thread(move || mux.flow_writer(stream, f, conn));
         let (mux, f) = (Arc::clone(self), Arc::clone(flow));
-        spawn_stream_thread(move || mux.flow_pump(stream, f, reader));
+        spawn_stream_thread(move || mux.flow_pump(stream, f, reader, accept));
     }
 
-    fn flow_pump(self: Arc<Self>, stream: u32, flow: Arc<Flow>, mut conn: Conn) {
+    fn flow_pump(self: Arc<Self>, stream: u32, flow: Arc<Flow>, mut conn: Conn, accept: bool) {
+        if accept && (flow.state.lock().unwrap().closed || self.send(&Frame::Accept { stream }).is_err()) {
+            return;
+        }
         let mut buf = vec![0u8; CHUNK];
         loop {
             let want = {
@@ -846,7 +927,7 @@ impl Mux {
     /// `serve_with` for a peer that never accepts `Connect` (the host side):
     /// each one is refused with `Close`.
     #[allow(dead_code, reason = "devsbd only uses serve_with")]
-    pub fn serve(self: &Arc<Self>, reader: impl Read, on_open: impl Fn(u32, u8) -> Option<Conn>) {
+    pub fn serve(self: &Arc<Self>, reader: impl Read, on_open: impl Fn(u32, u8) -> Result<Conn, &'static str>) {
         self.serve_with(reader, on_open, |_, _, _, reply: ConnectReply| {
             reply.finish(Err("port forwarding not accepted by this peer".into()))
         });
@@ -854,8 +935,10 @@ impl Mux {
 
     /// Route frames from `reader` until it ends: `Data` to its stream,
     /// `Close` shuts it, `Ping` gets a `Pong`, and `Open` asks `on_open` for a
-    /// local connection (`None` refuses the stream with `Close`), or the
-    /// `on_host_open` handler for a host-allocated id. `Connect`
+    /// local connection (`Err(reason)` refuses the stream with `Close {
+    /// reason }`, `proto::REFUSED_BUSY` when out of capacity), or the
+    /// `on_host_open` handler for a host-allocated id; a flowing `Open` that
+    /// attaches is answered `Accept` ahead of any `Data`. `Connect`
     /// registers a pending flow stream (so `Data` racing the dial is queued,
     /// bounded by credit) and hands a [`ConnectReply`] to `on_connect`, which
     /// must return at once and dial elsewhere. This thread never blocks on a
@@ -867,7 +950,7 @@ impl Mux {
     pub fn serve_with(
         self: &Arc<Self>,
         mut reader: impl Read,
-        on_open: impl Fn(u32, u8) -> Option<Conn>,
+        on_open: impl Fn(u32, u8) -> Result<Conn, &'static str>,
         on_connect: impl Fn(u32, String, u16, ConnectReply),
     ) {
         while let Ok(Some(frame)) = proto::read_frame(&mut reader) {
@@ -921,25 +1004,30 @@ impl Mux {
                 Frame::Ping(payload) => self.send_ctl(Frame::Pong(payload)),
                 Frame::Open { stream, channel } => {
                     let host_open = self.host_open.lock().unwrap().clone();
-                    let attached = {
+                    let from_host = stream & HOST_ID_BIT != 0;
+                    let admitted = if from_host && host_open.is_none() {
+                        Err("")
+                    } else {
                         let live = self.streams.lock().unwrap();
-                        let allowed = if stream & HOST_ID_BIT == 0 {
-                            let peer_streams = live.keys().filter(|&&id| id & HOST_ID_BIT == 0).count();
-                            !live.contains_key(&stream) && peer_streams < MAX_STREAMS
-                        } else {
-                            let host_streams = live.keys().filter(|&&id| id & HOST_ID_BIT != 0).count();
-                            host_open.is_some() && connect_allowed(stream, live.contains_key(&stream), host_streams)
-                        };
-                        drop(live);
-                        let conn = match &host_open {
-                            _ if !allowed => None,
-                            Some(accept) if stream & HOST_ID_BIT != 0 => accept(stream, channel),
-                            _ => on_open(stream, channel),
-                        };
-                        conn.is_some_and(|conn| self.accept_open(stream, channel, conn))
+                        let same_side = live.keys().filter(|&&id| (id & HOST_ID_BIT != 0) == from_host).count();
+                        admit_open(stream, live.contains_key(&stream), same_side)
                     };
-                    if !attached {
-                        self.send_ctl(Frame::Close { stream, reason: String::new() });
+                    let conn = admitted.and_then(|()| match &host_open {
+                        Some(accept) if from_host => accept(stream, channel).ok_or(""),
+                        _ => on_open(stream, channel),
+                    });
+                    let refused = match conn {
+                        Ok(conn) => (!self.accept_open(stream, channel, conn)).then_some(""),
+                        Err(reason) => Some(reason),
+                    };
+                    if let Some(reason) = refused {
+                        self.send_ctl(Frame::Close { stream, reason: reason.into() });
+                    }
+                }
+                Frame::Accept { stream } => {
+                    if let Some(flow) = self.flow(stream) {
+                        flow.state.lock().unwrap().accepted = true;
+                        flow.cv.notify_all();
                     }
                 }
                 Frame::Connect { stream, host, port } => {
@@ -1035,14 +1123,14 @@ mod tests {
         let daemon = Mux::new(d_w);
         let host = Mux::new(h_w);
         let d = Arc::clone(&daemon);
-        std::thread::spawn(move || d.serve(d_r, |_, _| None));
+        std::thread::spawn(move || d.serve(d_r, |_, _| Err("")));
         std::thread::spawn(move || {
             host.serve(h_r, |_, ch| {
                 (ch == channel::SSH_AGENT).then(|| {
                     let (ours, agent) = UnixStream::pair().unwrap();
                     echo_agent(agent);
                     ours.into()
-                })
+                }).ok_or("")
             })
         });
         daemon
@@ -1096,8 +1184,8 @@ mod tests {
         let daemon = Mux::new(d_w);
         let host = Mux::new(h_w);
         let d = Arc::clone(&daemon);
-        std::thread::spawn(move || d.serve(d_r, |_, _| None));
-        std::thread::spawn(move || host.serve(h_r, |_, _| TcpStream::connect(echo_addr).ok().map(Into::into)));
+        std::thread::spawn(move || d.serve(d_r, |_, _| Err("")));
+        std::thread::spawn(move || host.serve(h_r, |_, _| TcpStream::connect(echo_addr).map(Into::into).map_err(|_| "")));
 
         let front = TcpListener::bind("127.0.0.1:0").unwrap();
         let ours = TcpStream::connect(front.local_addr().unwrap()).unwrap();
@@ -1143,7 +1231,7 @@ mod tests {
         let daemon = Mux::new(d_w);
         let host = Mux::new(h_w);
         let d = Arc::clone(&daemon);
-        std::thread::spawn(move || d.serve(d_r, |_, _| None));
+        std::thread::spawn(move || d.serve(d_r, |_, _| Err("")));
         std::thread::spawn(move || {
             host.serve(h_r, |_, _| {
                 let (ours, mut handler) = UnixStream::pair().unwrap();
@@ -1152,7 +1240,7 @@ mod tests {
                     handler.read_to_end(&mut req).unwrap();
                     handler.write_all(format!("got {}", req.len()).as_bytes()).unwrap();
                 });
-                Some(ours.into())
+                Ok(ours.into())
             })
         });
         let (mut ours, theirs) = UnixStream::pair().unwrap();
@@ -1172,7 +1260,7 @@ mod tests {
         let daemon = Mux::new(d_w);
         let mut c = client(&daemon, 1, channel::SSH_AGENT);
         drop(h_w);
-        daemon.serve(d_r, |_, _| None);
+        daemon.serve(d_r, |_, _| Err(""));
         let mut buf = String::new();
         assert_eq!(c.read_line(&mut buf).unwrap(), 0);
     }
@@ -1202,7 +1290,7 @@ mod tests {
         }
     }
 
-    fn refused_opens(opens: &[u32]) -> Vec<u32> {
+    fn refused_opens(opens: &[u32]) -> Vec<(u32, String)> {
         let mut wire = Vec::new();
         for &stream in opens {
             proto::write_frame(&mut wire, &Frame::Open { stream, channel: channel::SSH_AGENT }).unwrap();
@@ -1213,14 +1301,15 @@ mod tests {
         mux.serve(io::Cursor::new(wire), |_, _| {
             let (ours, theirs) = UnixStream::pair().unwrap();
             peers.lock().unwrap().push(theirs);
-            Some(ours.into())
+            Ok(ours.into())
         });
         wait_ctl_drained(&mux);
         let mut r = io::Cursor::new(std::mem::take(&mut *out.lock().unwrap()));
         let mut closed = Vec::new();
         while let Ok(Some(frame)) = proto::read_frame(&mut r) {
-            if let Frame::Close { stream, .. } = frame {
-                closed.push(stream);
+            assert!(!matches!(frame, Frame::Accept { .. }), "no Accept for a legacy channel");
+            if let Frame::Close { stream, reason } = frame {
+                closed.push((stream, reason));
             }
         }
         closed
@@ -1276,7 +1365,7 @@ mod tests {
             let _ = tx.send(());
         });
         let m = Arc::clone(&mux);
-        std::thread::spawn(move || m.serve(mux_r, |_, _| None));
+        std::thread::spawn(move || m.serve(mux_r, |_, _| Err("")));
         rx.recv_timeout(Duration::from_secs(2)).expect("on_dead fired");
         drop(peer_w);
     }
@@ -1292,26 +1381,136 @@ mod tests {
             f.store(true, Ordering::Relaxed);
         });
         drop(peer_w);
-        mux.serve(mux_r, |_, _| None);
+        mux.serve(mux_r, |_, _| Err(""));
         std::thread::sleep(Duration::from_millis(40));
         assert!(!fired.load(Ordering::Relaxed), "on_dead must not fire after serve ended");
     }
 
     #[test]
     fn open_with_high_bit_is_refused() {
-        assert_eq!(refused_opens(&[HOST_ID_BIT, HOST_ID_BIT | 5]), vec![HOST_ID_BIT, HOST_ID_BIT | 5]);
+        let refused = vec![(HOST_ID_BIT, String::new()), (HOST_ID_BIT | 5, String::new())];
+        assert_eq!(refused_opens(&[HOST_ID_BIT, HOST_ID_BIT | 5]), refused);
     }
 
     #[test]
     fn duplicate_open_id_is_refused() {
-        assert_eq!(refused_opens(&[1, 1]), vec![1]);
+        assert_eq!(refused_opens(&[1, 1]), vec![(1, String::new())]);
     }
 
     #[test]
     fn opens_past_the_stream_cap_are_refused() {
         let opens: Vec<u32> = (1..=(MAX_STREAMS as u32 + 2)).collect();
-        let over = vec![MAX_STREAMS as u32 + 1, MAX_STREAMS as u32 + 2];
+        let busy = |stream| (stream, proto::REFUSED_BUSY.to_string());
+        let over = vec![busy(MAX_STREAMS as u32 + 1), busy(MAX_STREAMS as u32 + 2)];
         assert_eq!(refused_opens(&opens), over);
+    }
+
+    #[test]
+    fn open_admission_rule() {
+        let h = |n: u32| HOST_ID_BIT | n;
+        assert_eq!(admit_open(1, false, MAX_STREAMS - 1), Ok(()));
+        assert_eq!(admit_open(1, false, MAX_STREAMS), Err(proto::REFUSED_BUSY));
+        assert_eq!(admit_open(1, true, 0), Err(""));
+        assert_eq!(admit_open(h(1), false, MAX_STREAMS), Ok(()));
+        assert_eq!(admit_open(h(1), false, MAX_HOST_STREAMS), Err(proto::REFUSED_BUSY));
+    }
+
+    fn frames_in(out: &Mutex<Vec<u8>>) -> Vec<Frame> {
+        let mut r = io::Cursor::new(out.lock().unwrap().clone());
+        let mut frames = Vec::new();
+        while let Ok(Some(frame)) = proto::read_frame(&mut r) {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    #[test]
+    fn an_accepted_flowing_open_is_answered_accept_ahead_of_its_data() {
+        let (r, mut w) = std::io::pipe().unwrap();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mux = Mux::new(Sink(Arc::clone(&out)));
+        let (tx, peers) = mpsc::channel();
+        let m = Arc::clone(&mux);
+        std::thread::spawn(move || {
+            m.serve(r, move |_, _| {
+                let (ours, mut theirs) = UnixStream::pair().unwrap();
+                theirs.write_all(b"first").unwrap();
+                tx.send(theirs).unwrap();
+                Ok(ours.into())
+            })
+        });
+        proto::write_frame(&mut w, &Frame::Open { stream: 1, channel: channel::HTTP_PROXY }).unwrap();
+        let _peer = peers.recv_timeout(Duration::from_secs(10)).unwrap();
+        wait_until("the stream's data", || frames_in(&out).iter().any(|f| matches!(f, Frame::Data { .. })));
+        let frames = frames_in(&out);
+        assert_eq!(frames[..2], [Frame::Accept { stream: 1 }, Frame::Data { stream: 1, bytes: b"first".to_vec() }]);
+    }
+
+    #[test]
+    fn open_flow_relays_after_accept_without_losing_the_peers_first_bytes() {
+        let (d_r, h_w) = std::io::pipe().unwrap();
+        let (h_r, d_w) = std::io::pipe().unwrap();
+        let daemon = Mux::new(d_w);
+        let host = Mux::new(h_w);
+        let d = Arc::clone(&daemon);
+        std::thread::spawn(move || d.serve(d_r, |_, _| Err("")));
+        std::thread::spawn(move || {
+            host.serve(h_r, |_, _| {
+                let (ours, mut theirs) = UnixStream::pair().unwrap();
+                std::thread::spawn(move || {
+                    let mut header = [0u8; 4];
+                    theirs.read_exact(&mut header).unwrap();
+                    theirs.write_all(b"hello ").unwrap();
+                    let mut rest = Vec::new();
+                    theirs.read_to_end(&mut rest).unwrap();
+                    theirs.write_all(&[&header[..], &rest].concat().to_ascii_uppercase()).unwrap();
+                });
+                Ok(ours.into())
+            })
+        });
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        daemon.open_flow(1, theirs, channel::HTTP_PROXY, b"head", b"ok ", Duration::from_secs(10)).unwrap();
+        ours.write_all(b" body").unwrap();
+        ours.shutdown(Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        ours.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"ok hello HEAD BODY");
+    }
+
+    #[test]
+    fn open_flow_hands_the_conn_back_when_the_peer_closes_it() {
+        let daemon = pair();
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let refused = daemon.open_flow(1, theirs, channel::HTTP_PROXY, b"head", b"ok", Duration::from_secs(10)).unwrap_err();
+        assert_eq!(refused.reason, "");
+        assert!(daemon.streams.lock().unwrap().is_empty());
+        let Conn::Unix(back) = refused.conn else { panic!("not the unix socket") };
+        (&back).write_all(b"still ours").unwrap();
+        let mut got = [0u8; 10];
+        ours.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"still ours");
+    }
+
+    #[test]
+    fn open_flow_times_out_and_closes_the_stream_on_the_peer() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mux = Mux::new(Sink(Arc::clone(&out)));
+        let (_ours, theirs) = UnixStream::pair().unwrap();
+        let start = Instant::now();
+        let refused = mux.open_flow(7, theirs, channel::HTTP_PROXY, b"head", b"", Duration::from_millis(100)).unwrap_err();
+        assert!(start.elapsed() >= Duration::from_millis(100));
+        assert_eq!(refused.reason, NO_ACCEPT);
+        assert!(mux.streams.lock().unwrap().is_empty());
+        wait_until("the Close", || frames_in(&out).len() == 3);
+        assert_eq!(
+            frames_in(&out),
+            [
+                Frame::Open { stream: 7, channel: channel::HTTP_PROXY },
+                Frame::Data { stream: 7, bytes: b"head".to_vec() },
+                Frame::Close { stream: 7, reason: NO_ACCEPT.into() },
+            ]
+        );
     }
 
     use std::sync::mpsc;
@@ -1383,9 +1582,9 @@ mod tests {
         let daemon = Mux::new(d_w);
         let host = Mux::new(h_w);
         let d = Arc::clone(&daemon);
-        std::thread::spawn(move || d.serve_with(d_r, |_, _| None, move |_, h, p, reply| reply.finish(dial(&h, p))));
+        std::thread::spawn(move || d.serve_with(d_r, |_, _| Err(""), move |_, h, p, reply| reply.finish(dial(&h, p))));
         let h = Arc::clone(&host);
-        std::thread::spawn(move || h.serve(h_r, |_, _| None));
+        std::thread::spawn(move || h.serve(h_r, |_, _| Err("")));
         (host, daemon)
     }
 
@@ -1622,8 +1821,8 @@ mod tests {
         let (h_r, d_w) = std::io::pipe().unwrap();
         let (a, b) = (Mux::new(d_w), Mux::new(h_w));
         let a2 = Arc::clone(&a);
-        std::thread::spawn(move || a2.serve(d_r, |_, _| None));
-        std::thread::spawn(move || b.serve(h_r, |_, _| None));
+        std::thread::spawn(move || a2.serve(d_r, |_, _| Err("")));
+        std::thread::spawn(move || b.serve(h_r, |_, _| Err("")));
         let (_client, theirs) = UnixStream::pair().unwrap();
         let (tx, rx) = mpsc::channel();
         a.connect(theirs, "svc", 80, move |reason| {
@@ -1639,7 +1838,7 @@ mod tests {
         let mux = Mux::new(Sink(Arc::clone(&out)));
         let (tx, replies) = mpsc::channel();
         let m = Arc::clone(&mux);
-        std::thread::spawn(move || m.serve_with(r, |_, _| None, move |_, _, _, reply| tx.send(reply).unwrap()));
+        std::thread::spawn(move || m.serve_with(r, |_, _| Err(""), move |_, _, _, reply| tx.send(reply).unwrap()));
         (mux, out, w, replies)
     }
 
@@ -1683,7 +1882,7 @@ mod tests {
         let mux = Mux::new(Sink(Arc::clone(&out)));
         let peers = Mutex::new(Vec::new());
         let pending = Mutex::new(Vec::new());
-        mux.serve_with(io::Cursor::new(wire), |_, _| None, |_, _, _, reply| {
+        mux.serve_with(io::Cursor::new(wire), |_, _| Err(""), |_, _, _, reply| {
             if dial {
                 let (ours, theirs) = UnixStream::pair().unwrap();
                 peers.lock().unwrap().push(theirs);
@@ -1764,7 +1963,7 @@ mod tests {
         let mux = Mux::new(Sink(Arc::clone(&out)));
         let (tx, _peers) = mpsc::channel();
         mux.on_host_open(rpc_only(tx));
-        mux.serve_with(io::Cursor::new(wire), |_, _| None, |_, _, _, reply: ConnectReply| reply.finish(Err("no".into())));
+        mux.serve_with(io::Cursor::new(wire), |_, _| Err(""), |_, _, _, reply: ConnectReply| reply.finish(Err("no".into())));
         wait_ctl_drained(&mux);
         let mut r = io::Cursor::new(std::mem::take(&mut *out.lock().unwrap()));
         let mut frames = Vec::new();
@@ -1853,7 +2052,7 @@ mod tests {
         let (tx, servers) = mpsc::channel();
         daemon.on_host_open(rpc_only(tx));
         let d = Arc::clone(&daemon);
-        std::thread::spawn(move || d.serve(d_r, |_, _| None));
+        std::thread::spawn(move || d.serve(d_r, |_, _| Err("")));
         let h = Arc::clone(&host);
         std::thread::spawn(move || {
             h.serve(h_r, |_, ch| {
@@ -1861,7 +2060,7 @@ mod tests {
                     let (ours, agent) = UnixStream::pair().unwrap();
                     echo_agent(agent);
                     ours.into()
-                })
+                }).ok_or("")
             })
         });
 
@@ -1914,9 +2113,9 @@ mod tests {
             })
         }));
         let d = Arc::clone(&daemon);
-        std::thread::spawn(move || d.serve(d_r, |_, _| None));
+        std::thread::spawn(move || d.serve(d_r, |_, _| Err("")));
         let h = Arc::clone(&host);
-        std::thread::spawn(move || h.serve(h_r, |_, _| None));
+        std::thread::spawn(move || h.serve(h_r, |_, _| Err("")));
         (host, daemon)
     }
 
@@ -1989,7 +2188,7 @@ mod tests {
         let mux = Mux::new(io::sink());
         let err = mux.open_host(channel::CONTROL, |_| {}).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        mux.serve(io::empty(), |_, _| None);
+        mux.serve(io::empty(), |_, _| Err(""));
         let err = mux.open_host(channel::RPC, |_| panic!("not reported")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert!(mux.streams.lock().unwrap().is_empty());
@@ -2003,9 +2202,9 @@ mod tests {
             daemon.on_port_query(lookup);
         }
         let host = Mux::new(h_w);
-        std::thread::spawn(move || daemon.serve(d_r, |_, _| None));
+        std::thread::spawn(move || daemon.serve(d_r, |_, _| Err("")));
         let h = Arc::clone(&host);
-        std::thread::spawn(move || h.serve(h_r, |_, _| None));
+        std::thread::spawn(move || h.serve(h_r, |_, _| Err("")));
         host
     }
 
@@ -2041,7 +2240,7 @@ mod tests {
         let (_d_r, h_w) = std::io::pipe().unwrap();
         let host = Mux::new(h_w);
         let h = Arc::clone(&host);
-        let served = std::thread::spawn(move || h.serve(h_r, |_, _| None));
+        let served = std::thread::spawn(move || h.serve(h_r, |_, _| Err("")));
         let waiter = {
             let host = Arc::clone(&host);
             std::thread::spawn(move || host.port_query(80, Duration::from_secs(30)))

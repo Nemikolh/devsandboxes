@@ -11,9 +11,16 @@
 //! non-root daemon writes only its own user's files. A file not already
 //! holding the phantom, and any link, dir or other non-file, is left alone.
 //! Every failure skips only its own entry: the daemon's other sockets matter
-//! more. Each client gets a thread, as routing may hold it. A client no host can take gets a 503 (valid for a request and a
-//! `CONNECT` alike) and is drained briefly before the close: unread bytes
-//! would make the kernel reset the connection and discard the answer.
+//! more. Each client gets a thread, as routing may hold it.
+//!
+//! A client's stream is relayed only once the host sends `Accept` ([`open`]);
+//! a host refusing it for capacity (`proto::REFUSED_BUSY`) is retried with a
+//! new stream id, backing off from [`BUSY_BACKOFF`] to [`MAX_BUSY_BACKOFF`],
+//! for up to [`BUSY_WAIT`]. A client no host takes (no route, a refusal, no
+//! answer within [`ACCEPT_TIMEOUT`], still busy) gets a 503 saying why (valid
+//! for a request and a `CONNECT` alike), drained briefly before the close:
+//! unread bytes would make the kernel reset the connection and discard the
+//! answer.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -23,11 +30,11 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::brokerfile::{self, BrokerSpec, Mode, PhantomFile};
-use crate::mux::Mux;
-use crate::proto::{channel, ProxyHeader};
+use crate::mux::{Conn, Mux, Refused};
+use crate::proto::{self, channel, ProxyHeader};
 use crate::proxy::{self, ProxyPort, Upstreams};
 
 pub const WRITE_VERB: &str = "phantom-write";
@@ -40,7 +47,15 @@ const REFUSE_LINGER: Duration = Duration::from_millis(500);
 
 pub type Route = Arc<dyn Fn() -> Option<Arc<Mux>> + Send + Sync>;
 
-const NO_HOST_BODY: &str = "no devsandbox host connected\n";
+pub(crate) const NO_HOST_BODY: &str = "no devsandbox host connected\n";
+
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const BUSY_WAIT: Duration = Duration::from_secs(5);
+
+const BUSY_BACKOFF: Duration = Duration::from_millis(25);
+
+const MAX_BUSY_BACKOFF: Duration = Duration::from_millis(250);
 
 pub fn start(path: &Path, route: Route, ids: Arc<AtomicU32>) {
     let spec = match fs::read_to_string(path).map(|t| brokerfile::parse(&t)) {
@@ -98,9 +113,45 @@ pub(crate) fn serve(listener: TcpListener, header: &ProxyHeader, route: &Route, 
         std::thread::spawn(move || {
             let _ = conn.set_nodelay(true);
             let Some(mux) = route() else { return refuse(conn) };
-            let stream = crate::daemon::next_stream_id(&ids);
-            let _ = mux.attach_with_header(stream, conn, channel::HTTP_PROXY, &header);
+            if let Err((conn, body)) = open(&mux, &ids, conn, &header, b"") {
+                respond(conn, "503 Service Unavailable", &body);
+            }
         });
+    }
+}
+
+pub(crate) fn open(
+    mux: &Arc<Mux>,
+    ids: &AtomicU32,
+    mut conn: TcpStream,
+    header: &[u8],
+    reply: &[u8],
+) -> Result<(), (TcpStream, String)> {
+    let start = Instant::now();
+    let mut backoff = BUSY_BACKOFF;
+    loop {
+        let stream = crate::daemon::next_stream_id(ids);
+        let Refused { conn: back, reason } =
+            match mux.open_flow(stream, conn, channel::HTTP_PROXY, header, reply, ACCEPT_TIMEOUT) {
+                Ok(()) => return Ok(()),
+                Err(refused) => refused,
+            };
+        let Conn::Tcp(back) = back else { unreachable!("opened with a TCP socket") };
+        if reason != proto::REFUSED_BUSY || start.elapsed() + backoff > BUSY_WAIT {
+            return Err((back, refused_body(&reason)));
+        }
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(MAX_BUSY_BACKOFF);
+        conn = back;
+    }
+}
+
+fn refused_body(reason: &str) -> String {
+    match reason {
+        "" => "the devsandbox host refused the connection\n".into(),
+        proto::REFUSED_BUSY => "the devsandbox host is busy, try again\n".into(),
+        crate::mux::NO_ACCEPT => "no answer from the devsandbox host\n".into(),
+        why => format!("the devsandbox host refused the connection: {why}\n"),
     }
 }
 
@@ -298,5 +349,26 @@ mod tests {
         client.read_to_string(&mut answer).unwrap();
         assert!(answer.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{answer}");
         assert!(answer.ends_with(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n{NO_HOST_BODY}", NO_HOST_BODY.len())));
+    }
+
+    #[test]
+    fn a_client_the_host_refuses_gets_a_503_saying_why() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (route, _headers) = crate::proxy::tests::host_route(&["no claim"], false);
+        let header = ProxyHeader::BaseUrl { upstream: "sentry.io".into(), listener: port };
+        std::thread::spawn(move || serve(listener, &header, &route, &Arc::new(AtomicU32::new(1))));
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        client.write_all(b"GET /api/0/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{answer}");
+        assert!(answer.ends_with("\r\n\r\nthe devsandbox host refused the connection: no claim\n"), "{answer}");
+    }
+
+    #[test]
+    fn refusal_bodies_say_why() {
+        assert_eq!(refused_body(proto::REFUSED_BUSY), "the devsandbox host is busy, try again\n");
+        assert_eq!(refused_body(crate::mux::NO_ACCEPT), "no answer from the devsandbox host\n");
     }
 }

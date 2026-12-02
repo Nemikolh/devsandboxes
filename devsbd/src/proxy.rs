@@ -4,8 +4,10 @@
 //! stream to the broker (intercept); every other target is dialed from the
 //! container, directly or through the proxy it had (the broker file's
 //! `proxy` entries), so the route never widens what the container reaches.
-//! A bound host with no route gets a 503, except a fallback host (the
-//! package cache's), which is dialed like an unbound one.
+//! The intercept's `200` is written only once the host accepts the stream
+//! (`broker::open`). A bound host with no route, or one the host doesn't
+//! accept, gets a 503 saying why, except a fallback host (the package
+//! cache's), which is dialed like an unbound one.
 //!
 //! Only the request head is read, with [`HEAD_TIMEOUT`]; after it the
 //! connection is a byte relay with no idle timeout (git fetches and SSE
@@ -13,10 +15,10 @@
 //! follows stays in the socket for the relay, and parsed strictly: ASCII,
 //! CRLF line ends, a single-space request line, `HTTP/1.0|1.1`, token header
 //! names, no folded lines. The `200` for an intercepted `CONNECT` is written
-//! before `Open`, so it precedes anything the broker sends. `MAX_HEAD` bounds
-//! a client's head and an upstream proxy's answer; `DIAL_TIMEOUT` applies per
-//! address a name resolves to. Each client gets a thread: routing may hold it
-//! and a relay lasts as long as its connection.
+//! before the relay starts, so it precedes anything the broker sends.
+//! `MAX_HEAD` bounds a client's head and an upstream proxy's answer;
+//! `DIAL_TIMEOUT` applies per address a name resolves to. Each client gets a
+//! thread: routing may hold it and a relay lasts as long as its connection.
 //!
 //! Proxy variables follow curl: lowercase beats uppercase, an empty value is
 //! unset, a name set twice takes the later. One that can't be used (an
@@ -38,8 +40,8 @@ use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::broker::{respond, Route};
-use crate::proto::{channel, ProxyHeader};
+use crate::broker::{respond, Route, NO_HOST_BODY};
+use crate::proto::ProxyHeader;
 
 pub const MAX_HEAD: usize = 8 * 1024;
 
@@ -78,18 +80,20 @@ fn handle(mut conn: TcpStream, port: &ProxyPort, route: &Route, ids: &AtomicU32)
     let _ = conn.set_read_timeout(None);
     match request {
         Request::Connect { host, port: 443 } if port.hosts.contains(&host) => {
-            let Some(mux) = route() else {
-                if port.fallback.contains(&host) {
-                    return tunnel(conn, &port.upstreams, &host, 443);
+            let (conn, body) = match route() {
+                None => (conn, NO_HOST_BODY.to_string()),
+                Some(mux) => {
+                    let header = ProxyHeader::Intercept { host: host.clone(), port: 443 }.encode();
+                    match crate::broker::open(&mux, ids, conn, &header, ESTABLISHED) {
+                        Ok(()) => return,
+                        Err(refused) => refused,
+                    }
                 }
-                return crate::broker::refuse(conn);
             };
-            if conn.write_all(ESTABLISHED).is_err() {
-                return;
+            if port.fallback.contains(&host) {
+                return tunnel(conn, &port.upstreams, &host, 443);
             }
-            let header = ProxyHeader::Intercept { host, port: 443 }.encode();
-            let stream = crate::daemon::next_stream_id(ids);
-            let _ = mux.attach_with_header(stream, conn, channel::HTTP_PROXY, &header);
+            respond(conn, "503 Service Unavailable", &body);
         }
         Request::Connect { host, port: target } => tunnel(conn, &port.upstreams, &host, target),
         Request::Forward(fwd) => match open_forward(&port.upstreams, &fwd) {
@@ -874,5 +878,67 @@ pub(crate) mod tests {
         let answer = exchange(port, "CONNECT github.com:443 HTTP/1.1\r\n\r\n", b"");
         assert!(answer.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{answer}");
         assert!(heads.try_recv().is_err(), "a claim host never goes direct");
+    }
+
+    pub(crate) fn host_route(refusals: &[&'static str], then_accept: bool) -> (Route, mpsc::Receiver<ProxyHeader>) {
+        use crate::mux::Mux;
+        use std::collections::VecDeque;
+        use std::os::unix::net::UnixStream;
+        let (d_r, h_w) = std::io::pipe().unwrap();
+        let (h_r, d_w) = std::io::pipe().unwrap();
+        let (daemon, host) = (Mux::new(d_w), Mux::new(h_w));
+        let d = Arc::clone(&daemon);
+        std::thread::spawn(move || d.serve(d_r, |_, _| Err("")));
+        let script = std::sync::Mutex::new(refusals.iter().copied().collect::<VecDeque<_>>());
+        let (tx, headers) = mpsc::channel();
+        std::thread::spawn(move || {
+            host.serve(h_r, move |_, _| {
+                if let Some(reason) = script.lock().unwrap().pop_front() {
+                    return Err(reason);
+                }
+                if !then_accept {
+                    return Err("");
+                }
+                let (ours, mut handler) = UnixStream::pair().unwrap();
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(ProxyHeader::read(&mut handler).unwrap());
+                    let mut body = Vec::new();
+                    handler.read_to_end(&mut body).unwrap();
+                    handler.write_all(&body.to_ascii_uppercase()).unwrap();
+                });
+                Ok(ours.into())
+            })
+        });
+        (Arc::new(move || Some(Arc::clone(&daemon))), headers)
+    }
+
+    #[test]
+    fn a_refused_intercept_gets_a_503_saying_why_and_no_200() {
+        let (route, _headers) = host_route(&[], false);
+        let port = proxy_port(&["github.com"], &[], route);
+        let answer = exchange(port, "CONNECT github.com:443 HTTP/1.1\r\n\r\n", b"");
+        assert!(answer.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{answer}");
+        assert!(answer.ends_with("\r\n\r\nthe devsandbox host refused the connection\n"), "{answer}");
+    }
+
+    #[test]
+    fn a_refused_fallback_host_is_tunneled_directly() {
+        let (containers_proxy_as_registry, heads) = head_server(b"HTTP/1.1 200 OK\r\n\r\n");
+        let env = env(&[("HTTPS_PROXY", &format!("http://127.0.0.1:{containers_proxy_as_registry}"))]);
+        let (route, _headers) = host_route(&[], false);
+        let port = proxy_port_with(&["registry.npmjs.org"], &["registry.npmjs.org"], &env, route);
+        assert_eq!(exchange(port, "CONNECT registry.npmjs.org:443 HTTP/1.1\r\n\r\n", b"tls"), "TLS");
+        let head = heads.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(head.starts_with("CONNECT registry.npmjs.org:443 HTTP/1.1\r\n"), "{head}");
+    }
+
+    #[test]
+    fn a_busy_host_is_retried_until_it_accepts() {
+        let busy = crate::proto::REFUSED_BUSY;
+        let (route, headers) = host_route(&[busy, busy, busy], true);
+        let port = proxy_port(&["github.com"], &[], route);
+        assert_eq!(exchange(port, "CONNECT github.com:443 HTTP/1.1\r\n\r\n", b"tls"), "TLS");
+        assert_eq!(headers.recv_timeout(Duration::from_secs(5)).unwrap(), ProxyHeader::Intercept { host: "github.com".into(), port: 443 });
     }
 }

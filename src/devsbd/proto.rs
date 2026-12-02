@@ -10,8 +10,9 @@
 //!
 //! Kinds: 0 `Hello` · 1 `Open` · 2 `Data` · 3 `Close` · 4 `Ping` · 5 `Pong` ·
 //! 6 `Quit` · 7 `Connect` · 8 `Window` · 9 `Eof` · 10 `Caps` · 11 `PortQuery` ·
-//! 12 `PortInfo`. 7–12 are the additive port-forwarding frames (see
-//! docs/architecture/daemon/forwards.md); older peers skip them as unknown kinds.
+//! 12 `PortInfo` · 13 `Accept`. 7–12 are the additive port-forwarding frames
+//! (see docs/architecture/daemon/forwards.md); older peers skip them as unknown
+//! kinds.
 //!
 //! **Frozen across versions:** the header layout, `Hello`'s leading `u32`
 //! version, and `Quit`. An outdated daemon must still understand the `Quit` a
@@ -121,6 +122,7 @@ const KIND_EOF: u8 = 9;
 const KIND_CAPS: u8 = 10;
 const KIND_PORT_QUERY: u8 = 11;
 const KIND_PORT_INFO: u8 = 12;
+const KIND_ACCEPT: u8 = 13;
 
 const HEADER_LEN: usize = 9;
 
@@ -260,6 +262,11 @@ pub const MAX_PORT_PROCS: usize = 64;
 /// single stalled reader can't starve the mux yet bulk transfers stay full.
 pub const INITIAL_WINDOW: u32 = 256 * 1024;
 
+/// The `Close` reason for an `Open` refused by a capacity cap (the mux's
+/// stream caps, or a receiver out of handler slots): the opener may retry
+/// the same `Open` shortly, unlike any other refusal.
+pub const REFUSED_BUSY: &str = "busy";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     /// First frame each way. `hash` is the sender's build hash (informational;
@@ -270,6 +277,10 @@ pub enum Frame {
     Hello { version: u32, hash: String, caps: u32 },
     /// A new stream on `channel`, e.g. an ssh client connected to the agent socket.
     Open { stream: u32, channel: u8 },
+    /// The receiver of a flowing `Open` (`channel::flows`) attached `stream`,
+    /// ahead of any `Data` on it; a refused one gets `Close` instead. Never
+    /// sent for legacy channels. No payload.
+    Accept { stream: u32 },
     Data { stream: u32, bytes: Vec<u8> },
     /// Either side is done with `stream`; the peer drops its end. `reason` is an
     /// optional UTF-8 diagnostic (empty = none) the host surfaces, e.g.
@@ -320,6 +331,7 @@ impl Frame {
                 (0, KIND_HELLO, p)
             }
             Frame::Open { stream, channel } => (*stream, KIND_OPEN, vec![*channel]),
+            Frame::Accept { stream } => (*stream, KIND_ACCEPT, Vec::new()),
             Frame::Data { stream, bytes } => (*stream, KIND_DATA, bytes.clone()),
             Frame::Close { stream, reason } => (*stream, KIND_CLOSE, reason.clone().into_bytes()),
             Frame::Connect { stream, host, port } => {
@@ -384,6 +396,7 @@ impl Frame {
                 [channel] => Frame::Open { stream, channel },
                 _ => return Err(invalid("Open payload must be one channel byte")),
             },
+            KIND_ACCEPT => Frame::Accept { stream },
             KIND_DATA => Frame::Data { stream, bytes: payload },
             KIND_CLOSE => Frame::Close {
                 stream,
@@ -568,6 +581,7 @@ mod tests {
             Frame::Connect { stream: 0x8000_0001, host: "postgres".into(), port: 5432 },
             Frame::Window { stream: 7, credit: INITIAL_WINDOW },
             Frame::Eof { stream: 7 },
+            Frame::Accept { stream: 7 },
             Frame::Caps(caps::TCP_FORWARD | caps::SSH_AGENT | caps::NOTIFY | caps::CONTROL | caps::PORT_INFO),
             Frame::PortQuery { id: 1, port: 8080 },
             Frame::PortInfo { id: 1, procs: Vec::new() },

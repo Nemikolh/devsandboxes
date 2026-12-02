@@ -130,8 +130,14 @@ file: nothing to do. A file that doesn't parse is logged and ignored.
   to `HOLD` (1 s) for a bridge whose host serves `HTTP_PROXY`, like agent
   clients, then becomes an `Open(HTTP_PROXY)` on it with the listener's
   `ProxyHeader` (`base-url <upstream> <port>`) as the stream's first bytes
-  (`Mux::attach_with_header`), the client's bytes after it, flow-controlled.
-  No such bridge → a fixed `503 Service Unavailable` (`broker::refuse`).
+  (`broker::open`, over `Mux::open_flow`), the client's bytes relayed
+  after it, flow-controlled, once the host sends `Accept`. A host refusing
+  for capacity (`proto::REFUSED_BUSY`) is retried on a new stream id,
+  backing off 25 ms doubling to 250 ms (`BUSY_BACKOFF`,
+  `MAX_BUSY_BACKOFF`), for up to `BUSY_WAIT` (5 s). No such bridge → a
+  fixed `503 Service Unavailable` (`broker::refuse`); any other refusal, no
+  answer within `ACCEPT_TIMEOUT` (10 s), or still busy after `BUSY_WAIT` →
+  a `503` whose body says which (`broker::refused_body`).
   The one `listen <port> lfs` line (an instance whose claim pins `lfs`)
   is the LFS transfers' listener, served the same way with `lfs <port>`
   as its header: the broker maps each request's path to a transfer it
@@ -150,8 +156,8 @@ and git's own, whose set holds the hosts a claim's `git` field names and
 which only git's URL-scoped `http.proxy` points at
 ([git](../credentials/git.md#gits-proxy-port)). A `proxy-fallback <port>
 <host>…` line names, of that port's bound hosts, the ones dialed instead
-of refused when no bridge takes them (`ProxyPort::fallback`): the package
-cache's hosts ([package cache](../daemon/package-cache.md#wiring)), so a
+of refused when no bridge takes them or the host doesn't accept the
+stream (`ProxyPort::fallback`): the package cache's hosts ([package cache](../daemon/package-cache.md#wiring)), so a
 missing daemon leaves an install uncached rather than broken; a claim's
 host is never dialed past its broker. Each connection gets a
 thread that reads the request head (`proxy::read_head`: one byte at a
@@ -163,14 +169,15 @@ dropped before matching; IPv6 literals keep their brackets.
 
 | request | answer |
 |---|---|
-| `CONNECT <bound host>:443` | after a bridge serving `HTTP_PROXY` is found (`HOLD`, as listeners): `200 Connection Established`, then `Open(HTTP_PROXY)` with `ProxyHeader::Intercept { host, port }` first and the client's bytes after it (`Mux::attach_with_header`); no bridge → `503` (`broker::refuse`), or for a fallback host the direct dial of the next row |
+| `CONNECT <bound host>:443` | after a bridge serving `HTTP_PROXY` is found (`HOLD`, as listeners): `Open(HTTP_PROXY)` with `ProxyHeader::Intercept { host, port }` first (`broker::open`, busy retried as listeners); on the host's `Accept`, `200 Connection Established` and the client's bytes after it; no bridge, a refusal, no answer, or still busy → `503` saying why, or for a fallback host the direct dial of the next row |
 | `CONNECT <other host or port>` | dialed from the container (its resolver, each address with a 10 s connect timeout), or through the container's proxy with `CONNECT` (and `Proxy-Authorization: Basic` from its userinfo); `200` and a byte relay; any failure, or the proxy answering non-2xx → `502` |
 | `<METHOD> http://host[:port]/…` | never to the broker (bound upstreams are https): dialed as above with the target rewritten to origin-form, or sent to the container's proxy as is; `Proxy-*` and `Keep-Alive` dropped, the container proxy's credentials added, and `Connection: close` unless the client asks to upgrade (the relay carries one destination, so a kept-alive client's next request must come on a new connection); dial failure → `502` |
 | anything else (origin-form, `https://` targets, malformed, oversize) | `400` and close |
 
-The `200` to a bound `CONNECT` goes out before the `Open`, so it precedes
-anything the broker sends. After the head, a connection is a byte relay
-with no idle timeout: git transfers and SSE streams sit quiet for minutes;
+The `200` to a bound `CONNECT` goes out once the host accepted the stream
+(`Mux::open_flow` writes it before relaying), so a refused stream still
+gets an HTTP answer and the `200` precedes anything the broker sends.
+After the head, a connection is a byte relay with no idle timeout: git transfers and SSE streams sit quiet for minutes;
 half-closes are passed on.
 
 The container's proxy is the broker file's `proxy` entries
