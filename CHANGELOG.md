@@ -46,8 +46,39 @@ Package caches are now per instance by default, so no sandbox can plant code in 
 
 - **The GitHub repo fence closes more side doors.** Under a gh claim the broker now refuses a compare against another fork (`main...alice:main`, over REST or GraphQL), a pull request whose head is a fork outside the fence, `updatePullRequestBranch` when its head repo is outside the fence, `merge-upstream` from a private parent outside the fence, a mutation that names none of the inputs the fence checks, and `addSubIssue` by URL. All of these could reach a repo past the fence through one inside it. It also refuses JSONP answers, GraphQL sent to any host but `api.github.com` or with a URL query, and an encoded `/` in a path outside `/repos/…`.
 
+- **Busy installs no longer fail with TLS handshake errors.** A sandbox's bridge now holds up to 128 brokered connections at once instead of 48, and frees each slot as soon as its request is served. A cold `pnpm install` used to go past the old limit, and the connections it refused ended in a TLS handshake EOF. Past the limit, a new connection waits up to 5 s for a free slot. If none frees up, a package cache download goes direct and uncached, and any other request gets a `503`.
+
 <details><summary>Commits</summary>
 
+- 9cbbf9e docs(status): close the broker stream capacity plan, its decisions now in helper/decisions.md, and note what a connection past the cap gets
+- 5509c99 fix(devsbd): answer a proxied connection only once the host accepts its stream, retrying a busy host, so a refusal reaches the client as a 503 or a direct tunnel instead of a tls handshake eof
+- 118d3c3 docs(agents): orchestrator reads and edits decisions.md per step, runs simplify-comments and a reviewer loop, since the why left the code and the implementer can't run git
+- ef4a359 fix(bridge): room for 128 broker connections per bridge, released before their stream closes, since a cold pnpm install overran 48 and its refused connections ended in a tls handshake eof
+- 050ba92 docs(plans): point active plans at decisions.md entries, since the adrs they cite are gone
+- e864e56 docs(plans): delete shipped plans instead of archiving them, since the archive went stale and showed up in every agent's grep while git already keeps the history
+- 5bdd63a docs(status): sentry org fence shipped, local dashboard clipboard fallback built
+- e0b4b79 docs(status): drop limitations fixed since: release signing ran, stalled pin transfers time out, host clipboard copy
+- 535b4ce test(serve): give test daemons the production 15 s call timeout, since 5 s routed calls over two hops timed out on a loaded ci runner
+- 52faf4f test(mux): give the stalled-stream keepalive test a 3 s timeout, since a 1 s one tripped on a starved ci runner while still proving pings pass a stalled stream
+- e4d50ac fix(site): spell out the sentry org slug in the credentials prompt, since a <slug> placeholder can't be pasted as is
+- 24fc11c test(run): give the intercept and placed package cache tests distinct images, since under podman one's rmi -f removed the image the other was building from
+- 4d7cb20 fix(broker): build graphql marking on unix only, since it reads the unix-only github type graph and broke the windows build
+- 9626118 docs(caches): plan the package cache for go and pip, so those caches start warm like npm and crates.io
+- 8248acc chore(ci): point the release signing comment at its decisions.md entry, since the adr it cited is gone
+- 6cb651c docs(decisions): close the decisions and comments plan, with entries so living decisions and boundary-only comments stay the rule
+- a0d5cab chore(comments): comments only at boundaries, so the why lives in tests, names, module headers and decisions.md instead of going stale next to the code
+- f2834c1 docs(agents): comments only at boundaries, since internal comments go stale and stand in for tests and better names
+- 3485871 docs(decisions): point every adr citation at its decisions.md entry and delete docs/decisions, so no reader lands on a superseded record
+- 7fdc305 docs(decisions): move the cross-cutting adrs into architecture/decisions.md, so the rules every area shares read in one place
+- 83ec717 docs(instances): move the area's adrs into a living decisions.md, so its current rules and rejected alternatives read in one place
+- 58f6f73 docs(inbox): move the area's adrs into a living decisions.md, so its current rules and rejected alternatives read in one place
+- 0d04c05 docs(helper): move the area's adrs into a living decisions.md, so its current rules and rejected alternatives read in one place
+- 72c10de docs(dashboard): move the area's adrs into a living decisions.md, so its current rules and rejected alternatives read in one place
+- dbc551c docs(daemon): move the area's adrs into a living decisions.md, so its current rules and rejected alternatives read in one place
+- 714161b docs(credentials): move the area's adrs into a living decisions.md, so its current rules and rejected alternatives read in one place
+- c49ca49 docs(automations): move the area's adrs into a living decisions.md, so its current rules and rejected alternatives read in one place
+- fb40bac docs(decisions): plan living per-area decisions files and boundary-only comments, since append-only adrs grew into supersede chains nobody can read as current rules
+- b9b4e94 docs(changelog): unreleased notes for everything since 0.11.1, so the next release has its body ready
 - 9dd2457 docs(status): say which rest bodies the broker reads, since pull request and fork creation bodies are placed now
 - 118c453 docs(broker): close the read fence hardening plan, with an adr so searches outside the fence stay public-only and the judged-low gaps stay on record
 - 5014960 chore(comments): drop work-step history from the read fence's comments
