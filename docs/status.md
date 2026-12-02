@@ -22,6 +22,11 @@ limitation means editing this file in the same commit.
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
 
+- **daemon** (handoff): upgrades and restarts keep open streams: asks
+  persisted across daemons, a draining daemon's bridges kept for their
+  open streams, the helper's listeners passed to its successor.
+  → [plan](plans/active/drain-handoff.md)
+
 ## Planned
 
 Order: the orchestrator interface (to plan), helper-rpc
