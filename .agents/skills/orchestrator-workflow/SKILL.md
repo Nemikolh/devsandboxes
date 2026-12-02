@@ -61,8 +61,7 @@ You orchestrate; subagents implement. You never let a subagent touch git.
      it changes, delete one it ends;
    - `docs/status.md`: drop the *In progress* line; add remaining work
      (*Planned* / *Parked*) and known limitations, one verified line each;
-   - move the plan to `docs/plans/archive/` with the banner (see an
-     existing archived plan); nothing outside the archive may link to it.
+   - delete the plan file and every link to it (git keeps its history).
 
    Then summarize: what landed, review fixes you made on top, known
    limitations.

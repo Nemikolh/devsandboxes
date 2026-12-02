@@ -75,9 +75,8 @@ Per-module detail lives in `docs/architecture/<area>/` and in each module's
   `architecture/decisions.md`), edited in place: a changed rule is
   rewritten, one that stops holding is deleted. Ideas not agreed yet live in
   `plans/explore/<topic>.md` and move to `plans/active/<topic>.md` once
-  agreed (deleted if dropped); once shipped, an active plan's content moves into the living docs, its decisions into its area's `decisions.md`, and the plan goes to
-  `plans/archive/` (banner on top), deleted once outdated. Skip
-  `plans/archive/` unless asked about history. Names are topics, no
+  agreed (deleted if dropped); once shipped, an active plan's content moves into the living docs, its decisions into its area's `decisions.md`, and the plan is
+  deleted (git keeps its history). Names are topics, no
   `plan-` prefix or `-plan` suffix. `docs_links` (`tests/docs_links.rs`)
   checks every `docs/…` path cited in code and every relative link in docs.
 - User-facing messages never cite plans, steps, ADRs or docs paths; an

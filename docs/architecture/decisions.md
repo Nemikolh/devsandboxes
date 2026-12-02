@@ -145,7 +145,7 @@ name, the module header, or an entry here.
 The rules that shape an area live in its `decisions.md`, each entry the
 rule as it holds today with why and what was rejected, edited in place: a
 changed rule is rewritten, one that stops holding is deleted. History is
-in git and `plans/archive/`.
+in git.
 
 - Why: a reader needs the current rule in one place, next to the docs of
   the code it shapes, and the rejected alternatives so they aren't
@@ -156,3 +156,17 @@ in git and `plans/archive/`.
   decisions section inside each area doc: it mixes why with how and
   grows the largest docs further.
 - Code: `docs/README.md`, `tests/docs_links.rs`
+
+## Shipped plans are deleted
+
+A plan lives in `plans/explore/` or `plans/active/` while it is an idea
+or work in progress. Once shipped, its content moves into the living docs
+and its decisions into the area's `decisions.md`, and the plan file is
+deleted.
+
+- Why: a shipped plan goes stale as the code moves on, and every grep
+  over `docs/` still finds it, so agents read outdated designs as
+  current; git keeps it for whoever needs the history.
+- Rejected: a `plans/archive/` folder skipped by convention: greps don't
+  follow the convention, and it grew to about forty outdated plans.
+- Code: `docs/README.md`, `AGENTS.md`

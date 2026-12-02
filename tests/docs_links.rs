@@ -1,9 +1,7 @@
 //! Docs stay navigable after files move: every relative link in `docs/`
-//! resolves (anchors included), nothing outside the archive links into
-//! `docs/plans/archive/`, and every `docs/….md` path cited from code, the
-//! READMEs, the skills and the site exists. Archived plans are history, so
-//! their own links go unchecked; this file's fixtures cite made-up paths, so
-//! it is skipped.
+//! resolves (anchors included), and every `docs/….md` path cited from code,
+//! the READMEs, the skills and the site exists. This file's fixtures cite
+//! made-up paths, so it is skipped.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -89,15 +87,11 @@ fn links(markdown: &str) -> Vec<String> {
 #[test]
 fn docs_relative_links_resolve() {
     let docs = root().join("docs");
-    let archive = docs.join("plans/archive");
     let mut files = Vec::new();
     walk(&docs, &|p| p.extension().is_some_and(|e| e == "md"), &mut files);
 
     let mut bad = Vec::new();
     for file in &files {
-        if file.starts_with(&archive) {
-            continue;
-        }
         let text = fs::read_to_string(file).unwrap();
         let rel = file.strip_prefix(root()).unwrap().display().to_string();
         for link in links(&text) {
@@ -116,9 +110,6 @@ fn docs_relative_links_resolve() {
             if !target.exists() {
                 bad.push(format!("{rel}: {link} (no such file)"));
                 continue;
-            }
-            if target.starts_with(&archive) {
-                bad.push(format!("{rel}: {link} (links into plans/archive/)"));
             }
             if let Some(anchor) = anchor
                 && target.extension().is_some_and(|e| e == "md")
@@ -177,9 +168,7 @@ fn docs_cited_from_code_exist() {
         let Ok(text) = fs::read_to_string(file) else { continue };
         let rel = file.strip_prefix(&root).unwrap().display().to_string();
         for cited in cited_docs(&text) {
-            if cited.starts_with("docs/plans/archive/") {
-                bad.push(format!("{rel}: {cited} (cites an archived plan)"));
-            } else if !root.join(&cited).exists() {
+            if !root.join(&cited).exists() {
                 bad.push(format!("{rel}: {cited} (no such file)"));
             }
         }

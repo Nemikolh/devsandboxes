@@ -24,8 +24,7 @@ User-facing docs live in `site/` (and the config reference in
 | `architecture/**/decisions.md` | the rules that shape an area, each with why and what was rejected | edited in place: a changed rule is rewritten, one that stops holding is deleted |
 | `status.md` | in progress, planned, parked, known limitations | the only place for state |
 | `plans/explore/` | ideas being explored, direction not agreed | one per topic; moves to `active/` once agreed, deleted if dropped |
-| `plans/active/` | work agreed, not done yet | one per topic; once shipped, its decisions go to the area's `decisions.md` and it moves to `archive/` |
-| `plans/archive/` | shipped plans kept for history | may be wrong; skip unless asked about history; deleted once outdated |
+| `plans/active/` | work agreed, not done yet | one per topic; once shipped, its decisions go to the area's `decisions.md` and it is deleted (git keeps it) |
 
 ## Map
 
