@@ -1,12 +1,14 @@
 # Background agents
 
-Status: agreed; phase 1 (local endpoints) shipped, phase 2 next. Phase 1
+Status: agreed; phase 1 (local endpoints) shipped, phase 1b next, then
+phase 2. Phase 1
 lives in [client-server](../../architecture/daemon/client-server.md)
 (*Endpoint streams*), the API reference's *Endpoints*, the helper's
 [protocol](../../architecture/helper/protocol.md) (*Endpoints*) and
 [images-and-features](../../architecture/instances/images-and-features.md).
-zidane first, any
-agent with a headless server after. Running an agent in the sandbox needs
+Any agent: zidane (a socket server of its own), Codex (`codex app-server
+--listen unix://PATH`, WebSocket over the socket), Claude Code (stdio
+only, `claude -p` stream-json), hence phase 1b. Running an agent in the sandbox needs
 [agent-credentials](../explore/agent-credentials.md) (an agent in the
 sandbox has no model key); endpoints need [helper-rpc](helper-rpc.md)'s
 host-opened channels and the fleet's routed streams ([fleet](fleet.md),
@@ -170,6 +172,51 @@ connects through the endpoint instead of through its own pairing.
 5. **Wake on open**: a stopped instance is started first, unless the
    caller asks not to.
 
+### Phase 1b: endpoints for any agent
+
+Codex's socket expects an HTTP upgrade as its first bytes, so a caller
+line breaks it; Claude Code has no socket; Codex's client connects to a
+`unix://PATH`, not to a spawned process. Each step one commit.
+
+1. **A socket endpoint without the caller line.** `"caller": "line"`
+   (default) or `"none"` on the declaration (`endpoints::RawEndpoint`,
+   `Endpoint`, `src/endpoints.rs`; `features.rs` `metadata_reads_endpoints`),
+   recorded on `state::Instance::endpoints`. The line is written in
+   `serve/daemon.rs` `OpenWake::open` (`endpoint.write_all(caller.line()…)`),
+   reached through `endpoint_open::resolve`'s `Target.endpoint`: skip it
+   for `none`. Host only, no protocol change. A `none` endpoint can't
+   tell callers apart, so phase 3 refuses any caller but `user` there.
+   Docs: `images-and-features.md`, `client-server.md` *Endpoint streams*,
+   api.md *Endpoints*, `npm/devsandboxes/index.d.ts` (`endpoint.open`'s
+   doc).
+2. **Command endpoints.** `{ "command": ["/abs/bin", …] }`, exclusive
+   with `socket`: `devsbd` spawns the command per open as the instance's
+   `remote_user` (`state::Instance::remote_user`), stdin and stdout the
+   stream, the caller in `DEVSANDBOX_CALLER` instead of a line; the child
+   gets EOF on its stdin at the stream's half-close and is killed (TERM,
+   then KILL after a grace) when the stream ends. The `ENDPOINT` request
+   (`src/devsbd/endpoint.rs` `Request`) gains `command`, `user`, `caller`
+   behind a new cap bit (`caps::ENDPOINT_COMMAND`, in `DAEMON_CAPS` and
+   `OWN_CAPS`, checked beside `caps::ENDPOINT` in
+   `HelperClient::open_endpoint`): [additive protocol](../../architecture/helper/decisions.md#additive-protocol).
+   Spawning reuses `rpc_runs` `lookup` / `switch_user` / `reap` and its
+   env (`HOME`, `USER`); a helper not running as root runs it only as its
+   own user, else refuses (as `broker.rs` does). Opens count against the
+   bridge's handler cap. Docs: protocol.md *Endpoints*, in-container.md
+   *Endpoints*, helper `decisions.md` (the new cap), images-and-features,
+   api.md.
+3. **`devsandbox endpoint --listen <path>`.** A local unix socket on the
+   client's host, one `endpoint.open` per accepted connection, spliced
+   like `commands::endpoint::pipe`; bound the way `fleet::link::Socket`
+   binds (temp file then rename, 0600, removed on exit only while still
+   its own); a cap on concurrent connections. Then `codex --remote
+   unix://<path>` works unchanged. Docs: `skills/devsandbox-cli/SKILL.md`,
+   the api reference's *Endpoints* paragraph on `devsandbox endpoint`.
+
+Outside this repo, after 1b: the `codex` feature (`codex app-server
+--listen unix:///run/codex/app.sock`, `caller: none`), a `claude-code`
+feature (a command endpoint), zidane's endpoint once its server exists.
+
 ### Phase 2: endpoints over the fleet
 
 `ENDPOINT` as a routed stream's inner channel (`lent::Channel`,
@@ -192,3 +239,9 @@ caller `instance:<A>`; B on another member after phase 2.
 - **One endpoint channel or many.** zidane's protocol multiplexes its own
   streams; whether endpoints are one byte stream each or carry
   sub-streams is the endpoint's business, or the mux's.
+- **Background work for stdio-only agents.** A command endpoint's child
+  lives as long as its stream, so Claude Code's agent stops when the
+  client goes: a turn in flight is cut, sessions resume from disk
+  (`--resume`). Keeping it running needs a supervised process under
+  `devsbd` that a stream attaches to, which a single-client stdio
+  protocol can't share between two clients.
