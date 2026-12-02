@@ -356,3 +356,49 @@ first whose `devsbd version` reports its hash. Mechanism:
   visible); resolving the shell or tools through the container's `PATH`.
 - Code: `devsbd::install`, `devsbd::sync_boot`, `devsbd::sync_broker`,
   `devsbd::ensure_recorded`, `INSTALL_SCRIPT`
+
+## Command endpoints
+
+An `ENDPOINT` stream's request may name a command instead of a socket;
+the daemon spawns it for that stream alone, its stdin and stdout the
+stream, and kills its process group when the stream ends or it exits.
+The form is gated on its own cap, `caps::ENDPOINT_COMMAND`, so a helper
+from before it answers `unsupported` on the host instead of a parse error
+([additive protocol](#additive-protocol)). Mechanism:
+[in-container](in-container.md#devsbd-daemon),
+[protocol](protocol.md#endpoints).
+
+- Why: agents like Claude Code serve only stdio
+  (`claude -p --input-format stream-json --output-format stream-json`),
+  no socket; a command endpoint makes them reachable like any endpoint.
+  The child's lifetime is the stream's: one stdio protocol has one client,
+  and the stream is that client. It runs as `devsandbox exec` runs a
+  command: the instance's `remote_user`, its workspace, and the env
+  `commands::exec::exec_context` builds (remoteEnv, git's env, home, the
+  ssh agent socket), computed by the host and sent in the request, since
+  agents need remoteEnv and git's env. A non-root helper runs it only as
+  itself, since it can't switch users. Its caller travels in the request
+  and reaches it as `DEVSANDBOX_CALLER`, set last so the env can't
+  override it: a stdio protocol owns its first bytes, so no caller line.
+- Why not `io::copy` into its stdin: on Linux it splices a socket into
+  the pipe, holding the pipe's lock while waiting on the socket, so the
+  command couldn't exit until the host sent more.
+- Why the hang-up check stops once stdout is done: a unix socket reports
+  a hang-up once both halves are shut, with the host's last bytes still
+  queued; ending then would cut stdin short. Cost: once stdout is done, a
+  host that sent `Eof` and one that left look alike, so a hang-up seen
+  while stdin's pipe is full ends the host's input there (a command that
+  never reads would otherwise outlive its host).
+- Why kill the group, after a grace, unreaped until then: an agent's
+  tools are its descendants and must die with it; `SIGTERM` lets it save
+  a session, `SIGKILL` bounds one that won't go; seeing its exit with
+  `WNOWAIT` and reaping only after the kill keeps its pid, the group's
+  id, from being reused by an unrelated group meanwhile.
+- Rejected: a long-lived supervised process shared between streams
+  (a turn in flight would survive the client), since a single-client
+  stdio protocol can't be shared between two clients; folding the form
+  into `caps::ENDPOINT` (a helper from before it would refuse the request
+  as malformed, not as missing a feature).
+- Code: `endpoint::Request`, `endpoint::check_command`, `endpoint::check_env`,
+  `endpoint_server::spawn`, `endpoint_server::run_command`,
+  `proto::caps::ENDPOINT_COMMAND`

@@ -2201,14 +2201,15 @@ fn open_endpoint(
         return Err(api::ApiError::invalid("a subscribed connection can't become an endpoint stream"));
     }
     let state = crate::state::State::load_at(&shared.state).map_err(api::ApiError::internal)?;
-    let target = endpoint_open::resolve(params, &state)?;
+    let target = endpoint_open::resolve(params, &state, (shared.host_agent)().is_some())?;
     let Some(client) = shared.helper.get() else {
         return Err(api::ApiError::internal(anyhow::anyhow!("this daemon runs no bridges")));
     };
-    let mut wake = OpenWake { id, target: &target, client, shared, conn, what, left: Cell::new(false) };
+    let request = target.request(caller);
+    let mut wake = OpenWake { id, target: &target, request: &request, client, shared, conn, what, left: Cell::new(false) };
     let opened = endpoint_open::open_waking(&target, &mut wake, endpoint_open::BRIDGE_WAIT, endpoint_open::RETRY)?;
     let Some(mut endpoint) = opened else { return Ok(None) };
-    if target.endpoint.caller == crate::endpoints::CallerLine::Line {
+    if target.endpoint.writes_caller_line() {
         endpoint
             .write_all(caller.line().as_bytes())
             .map_err(|e| endpoint_open::refusal(&target, &helper::EndpointError::Io(e)))?;
@@ -2219,6 +2220,7 @@ fn open_endpoint(
 struct OpenWake<'a> {
     id: Option<u64>,
     target: &'a endpoint_open::Target,
+    request: &'a crate::devsbd::endpoint::Request,
     client: &'a helper::HelperClient,
     shared: &'a Shared,
     conn: &'a ConnState,
@@ -2230,7 +2232,7 @@ impl endpoint_open::Wake for OpenWake<'_> {
     type Opened = crate::devsbd::mux::Conn;
 
     fn open(&mut self) -> Result<Self::Opened, helper::EndpointError> {
-        self.client.open_endpoint(&self.target.container, &self.target.endpoint.socket)
+        self.client.open_endpoint(&self.target.container, self.request)
     }
 
     fn ensure_started(&mut self) -> Result<endpoint_open::Woke, String> {
@@ -4193,13 +4195,15 @@ pub(crate) mod tests {
                 "[instance.{name}]\nsandbox = \"web\"\ncontainer = \"devsandbox-eo-{name}\"\nfolder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n\
                  [[instance.{name}.endpoints]]\nname = \"echo\"\nsocket = \"/run/echo.sock\"\n\
                  [[instance.{name}.endpoints]]\nname = \"gone\"\nsocket = \"/run/gone.sock\"\n\
-                 [[instance.{name}.endpoints]]\nname = \"bare\"\nsocket = \"/run/echo.sock\"\ncaller = \"none\"\n"
+                 [[instance.{name}.endpoints]]\nname = \"bare\"\nsocket = \"/run/echo.sock\"\ncaller = \"none\"\n\
+                 [[instance.{name}.endpoints]]\nname = \"agent\"\ncommand = [\"/bin/cat\"]\n"
             )
         };
-        std::fs::write(&state, instance("web") + &instance("old") + &instance("down")).unwrap();
+        std::fs::write(&state, instance("web") + &instance("old") + &instance("down") + &instance("socky")).unwrap();
         let fake = Fake::default();
-        fake.add("devsandbox-eo-web", caps::RPC | caps::ENDPOINT, 1, respond);
+        fake.add("devsandbox-eo-web", caps::RPC | caps::ENDPOINT | caps::ENDPOINT_COMMAND, 1, respond);
         fake.add("devsandbox-eo-old", caps::RPC, 1, respond);
+        fake.add("devsandbox-eo-socky", caps::RPC | caps::ENDPOINT, 1, respond);
         let client = helper::HelperClient::new(fake, crate::serve::helper::tests::log);
         let daemon = spawn_daemon(&dir, Options { helper: Some(client), state: Some(state), ..opts(1, 200) });
 
@@ -4213,6 +4217,7 @@ pub(crate) mod tests {
         assert_eq!(code_of(json!({"instance": "down", "name": "echo", "start": false})), "not-running");
         assert_eq!(code_of(json!({"instance": "old", "name": "echo"})), "unsupported");
         assert_eq!(code_of(json!({"instance": "web", "name": "gone"})), "failed");
+        assert_eq!(code_of(json!({"instance": "socky", "name": "agent"})), "unsupported", "no ENDPOINT_COMMAND");
         assert_eq!(ask(&mut c, "subscribe", json!({"topics": ["instances"]})).0["result"], json!({"ok": true}));
         assert_eq!(code(&mut c, json!({"instance": "web", "name": "echo"})), "invalid", "subscribed");
         drop(c);
@@ -4245,6 +4250,16 @@ pub(crate) mod tests {
         let mut echoed = String::new();
         c.read_to_string(&mut echoed).unwrap();
         assert_eq!(echoed, "GET / HTTP/1.1\r\n", "a `caller = none` endpoint reads the client's bytes first");
+        drop(c);
+
+        let (stream, _) = hello_at(&dir, &v(1));
+        let mut c = BufReader::new(stream);
+        assert_eq!(ask(&mut c, "endpoint.open", json!({"instance": "web", "name": "agent"})).0["result"], json!({"ok": true}));
+        c.get_ref().write_all(b"ping\n").unwrap();
+        c.get_ref().shutdown(Shutdown::Write).unwrap();
+        let mut echoed = String::new();
+        c.read_to_string(&mut echoed).unwrap();
+        assert_eq!(echoed, "/w - [] user\nping\n", "a command endpoint gets its caller in the request, no caller line");
         drop(c);
 
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);

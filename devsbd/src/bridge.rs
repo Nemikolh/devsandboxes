@@ -19,7 +19,7 @@ use std::process::{Command, Stdio};
 use crate::daemon::CTL;
 use crate::proto::{self, caps};
 
-const OWN_CAPS: u32 = caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC | caps::ENDPOINT;
+const OWN_CAPS: u32 = caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC | caps::ENDPOINT | caps::ENDPOINT_COMMAND;
 
 pub fn run(hash: &str) -> io::Result<()> {
     let ctl = connect_ctl()
@@ -107,5 +107,6 @@ mod tests {
         assert_eq!(OWN_CAPS & crate::daemon::DAEMON_CAPS, crate::daemon::DAEMON_CAPS);
         assert_ne!(OWN_CAPS & caps::RPC, 0);
         assert_ne!(OWN_CAPS & caps::ENDPOINT, 0);
+        assert_ne!(OWN_CAPS & caps::ENDPOINT_COMMAND, 0);
     }
 }

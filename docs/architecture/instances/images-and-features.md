@@ -155,16 +155,27 @@ Order (install order) and the lack of arguments are the same.
   parse. [Running an update](#running-an-update) below.
 - `customizations.devsandbox.endpoints`: the feature's endpoints
   (`FeatureMetadata::endpoints`, `endpoints::from_customizations`), an
-  object `{ "<name>": { "socket": "/abs/path" } }`: a
-  name a client asks for and the in-container socket it reaches. `name` is
-  `[a-z0-9][a-z0-9-]*`, at most 63 bytes (`endpoints::check_name`);
-  `socket` an absolute path without `..` or NUL; `caller`
-  (`endpoints::CallerLine`, optional) `line` (the default: devsandbox
-  writes the caller line first) or `none` (no caller line: the client's
-  bytes are the first the socket reads, for a server whose protocol owns
-  them, e.g. a WebSocket upgrade). Unknown fields or a bad entry, a
-  `caller` other than those two strings included, fail the feature's
-  parse. `feature_container_opts` gathers every
+  object `{ "<name>": { "socket": "/abs/path" } }` or
+  `{ "<name>": { "command": ["/abs/program", "arg", …] } }`: a name a
+  client asks for and the in-container socket it reaches, or the command
+  spawned for each stream (`endpoints::Via`), its stdin and stdout the
+  stream. `name` is `[a-z0-9][a-z0-9-]*`, at most 63 bytes
+  (`endpoints::check_name`); exactly one of `socket` and `command`;
+  `socket` an absolute path without `..` or NUL; `command` 1 to 64
+  strings of at most 4 KiB, 32 KiB in all, the program an absolute path,
+  no NUL (`devsbd::endpoint::check_command`). A command runs in the
+  instance's workspace as its `remoteUser` (without one, as the helper's
+  own user: root when the container runs as root, as `_REMOTE_USER`
+  falls back to `root`), with `devsandbox exec`'s env (remoteEnv, git's
+  env, its home, the ssh agent socket) and `DEVSANDBOX_CALLER` the caller
+  (`user`), and is killed when its stream ends
+  ([helper](../helper/in-container.md#devsbd-daemon)). `caller`
+  (`endpoints::CallerLine`, optional, socket endpoints only) is `line`
+  (the default: devsandbox writes the caller line first) or `none` (no
+  caller line: the client's bytes are the first the socket reads, for a
+  server whose protocol owns them, e.g. a WebSocket upgrade). Unknown
+  fields or a bad entry, a `caller` other than those two strings or on a
+  command endpoint included, fail the feature's parse. `feature_container_opts` gathers every
   enabled feature's (`endpoints::collect`): one name declared by two
   features fails `run`, naming both. The result, in name order, is
   recorded as `state::Instance::endpoints` and replaced by each

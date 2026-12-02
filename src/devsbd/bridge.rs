@@ -2683,8 +2683,8 @@ mod tests {
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
             assert_eq!(
                 bridge.peer_caps(),
-                Some(caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC | caps::ENDPOINT),
-                "daemon advertises TCP_FORWARD, PORT_INFO, RPC and ENDPOINT"
+                Some(caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC | caps::ENDPOINT | caps::ENDPOINT_COMMAND),
+                "daemon advertises TCP_FORWARD, PORT_INFO, RPC, ENDPOINT and ENDPOINT_COMMAND"
             );
 
             let mut round_tripped = false;
@@ -2806,7 +2806,7 @@ mod tests {
 
             let deadline = Instant::now() + Duration::from_secs(20);
             let mut conn = loop {
-                match client.open_endpoint(&name, "/run/echo.sock") {
+                match client.open_endpoint(&name, &crate::devsbd::endpoint::Request::Socket("/run/echo.sock".into())) {
                     Ok(conn) => break conn,
                     Err(EndpointError::Refused(_)) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
                     Err(e) => panic!("open_endpoint: {e}"),
@@ -2823,7 +2823,8 @@ mod tests {
             conn.read_to_end(&mut rest).unwrap();
             assert!(rest.is_empty(), "the server closed on our Eof: {rest:?}");
 
-            let Err(EndpointError::Refused(why)) = client.open_endpoint(&name, "/run/nope.sock") else {
+            let nope = crate::devsbd::endpoint::Request::Socket("/run/nope.sock".into());
+            let Err(EndpointError::Refused(why)) = client.open_endpoint(&name, &nope) else {
                 panic!("a missing socket was not refused")
             };
             assert_eq!(why, "no such socket (/run/nope.sock)");
@@ -3080,6 +3081,85 @@ mod tests {
             (&stdout_far).read_to_string(&mut echoed).unwrap();
             assert_eq!(echoed, "{\"caller\":\"user\"}\nping\n");
             piped.join().unwrap().unwrap();
+            assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
+            Ok(())
+        })
+    }
+
+    #[test_utils::docker_test(helper)]
+    fn the_endpoint_verb_pipes_stdio_to_a_command_endpoint_with_docker() -> Result<(), &'static str> {
+        use crate::commands::endpoint::{open, pipe};
+        use crate::serve::client::{START_TIMEOUT, connect_with};
+        use crate::serve::daemon::tests::{opts, scratch, spawn_daemon, v};
+        use crate::serve::daemon::{Exit, Options};
+        use crate::serve::endpoint::Stream;
+        use crate::serve::helper::HelperClient;
+        use std::io::{Read, Write};
+
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let name = format!("devsandbox-endpoint-command-test-{stamp}");
+        let dir = scratch("endpoint-command-docker");
+        let state_dir = scratch("endpoint-command-docker-state");
+        let cleanup = || {
+            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&state_dir);
+        };
+        crate::test_support::with_cleanup(cleanup, || {
+            assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
+            let arch = install(&name, None).unwrap();
+            start_daemon(&name);
+            let board = BridgeBoard::default();
+            let none: Option<fn() -> Option<PathBuf>> = None;
+            let bridge = spawn_observed(&name, hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
+            assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
+
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let state = state_dir.join("state.toml");
+            let record = format!(
+                "[instance.web]\nsandbox = \"web\"\ncontainer = \"{name}\"\nfolder = \"/w\"\nworkspace = \"/tmp\"\ncreated_unix = 1\n\
+                 remote_user = \"nobody\"\nhome = \"/home/agent\"\n\
+                 [instance.web.remote_env]\nAGENT_MODE = \"stdio\"\nDEVSANDBOX_CALLER = \"spoof\"\n\
+                 [[instance.web.endpoints]]\nname = \"agent\"\n\
+                 command = ['/bin/sh', '-c', 'echo \"$DEVSANDBOX_CALLER $USER $(id -u) $(pwd) $HOME $AGENT_MODE\"; exec cat']\n\
+                 [[instance.web.endpoints]]\nname = \"missing\"\ncommand = ['/usr/local/bin/no-such-agent']\n\
+                 [instance.locked]\nsandbox = \"web\"\ncontainer = \"{name}\"\nfolder = \"/w\"\nworkspace = \"/root\"\ncreated_unix = 1\n\
+                 remote_user = \"nobody\"\n\
+                 [[instance.locked.endpoints]]\nname = \"agent\"\ncommand = ['/bin/true']\n"
+            );
+            std::fs::write(&state, record).unwrap();
+            let client = HelperClient::new(board.clone(), |_| {});
+            let daemon = spawn_daemon(&dir, Options { helper: Some(client), state: Some(state), ..opts(1, 200) });
+            let conn = || connect_with(&dir, "cli", &v(1), START_TIMEOUT, &|_, _| Ok(())).unwrap();
+
+            let refused = open(conn(), "web", "missing", true).unwrap_err().to_string();
+            assert!(refused.contains("cannot run `/usr/local/bin/no-such-agent`: no such file or directory"), "{refused}");
+
+            let refused = open(conn(), "locked", "agent", true).unwrap_err().to_string();
+            assert!(refused.contains("cannot run `/bin/true`: permission denied entering /root"), "{refused}");
+
+            let (stream, early) = open(conn(), "web", "agent", true).unwrap();
+            let (stdin, stdin_far) = Stream::pair().unwrap();
+            let (stdout, stdout_far) = Stream::pair().unwrap();
+            stdout_far.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let piped = std::thread::spawn(move || pipe(stdin, stdout, stream, &early));
+            (&stdin_far).write_all(b"ping\n").unwrap();
+            stdin_far.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut echoed = String::new();
+            (&stdout_far).read_to_string(&mut echoed).unwrap();
+            assert_eq!(echoed, "user nobody 65534 /tmp /home/agent stdio\nping\n", "as the remote user, in the workspace, with exec's env, no caller line");
+            piped.join().unwrap().unwrap();
+
+            let stats = || {
+                let script = "for f in /proc/[0-9]*/stat; do read -r l < $f && echo \"$l\"; done 2>/dev/null";
+                let out = crate::test_support::runtime_cmd().args(["exec", &name, "sh", "-c", script]).output().unwrap();
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while stats().contains(" (cat) ") {
+                assert!(Instant::now() < deadline, "the command was neither ended nor reaped: {}", stats());
+                std::thread::sleep(Duration::from_millis(200));
+            }
             assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
             Ok(())
         })

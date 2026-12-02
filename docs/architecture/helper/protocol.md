@@ -119,7 +119,9 @@ host-to-host only), `TRANSFER` (the peer receives `channel::TRANSFER`;
 both ends of a fleet link, host-to-host only), `PTY`, `TUNNEL`, `AGENT`,
 `ROUTE` (bits 8–11: the peer serves that channel; host-to-host only),
 `HTTP_PROXY` (bit 12: host serves `channel::HTTP_PROXY`), `ENDPOINT` (bit
-13: daemon accepts host `Open(ENDPOINT)`; sent by every daemon). A link end
+13: daemon accepts host `Open(ENDPOINT)`; sent by every daemon),
+`ENDPOINT_COMMAND` (bit 14: that stream's request may name a command;
+sent by every daemon). A link end
 advertises the caps of the channels it serves
 (`serve::fleet::link::cap_of`). The host sends
 `Caps` after the handshake (`SSH_AGENT` only when it has a live agent;
@@ -276,25 +278,43 @@ their records: [in-container.md](in-container.md#runs-over-rpc); the
 
 ## Endpoints
 
-One connection to an in-container unix socket (an instance endpoint's) per
-`Open(ENDPOINT)` stream (the daemon's side:
-[in-container.md](in-container.md#devsbd-daemon); the host's:
+One connection to an in-container unix socket (an instance endpoint's), or
+one spawned command's stdio, per `Open(ENDPOINT)` stream (the daemon's
+side: [in-container.md](in-container.md#devsbd-daemon); the host's:
 [bridges.md](bridges.md#host--container-requests)). The stream starts
-with two JSON lines, each `\n`-terminated and at most `MAX_LINE` (4 KiB),
-encoded with `rpc.rs`'s JSON subset (`src/devsbd/endpoint.rs`:
-`Request`, `encode_answer`, `parse_answer`):
+with two JSON lines, each `\n`-terminated, encoded with `rpc.rs`'s JSON
+subset (`src/devsbd/endpoint.rs`: `Request`, `encode_answer`,
+`parse_answer`):
 
-- the host's request `{"socket":"/abs/path"}`; the daemon refuses a path
-  that isn't absolute, has a `..` segment or a NUL (`check_socket`, the
-  same rule a feature's declaration passes);
-- the daemon's answer, `{"ok":true}` once it has connected the socket, or
-  `{"error":"<why>"}`.
+- the host's request, at most `MAX_REQUEST` (64 KiB), one of
+  - `{"socket":"/abs/path"}`; the daemon refuses a path that isn't
+    absolute, has a `..` segment or a NUL (`check_socket`, the same rule a
+    feature's declaration passes);
+  - `{"command":["/abs/program", …],"cwd":"/abs","user":"<name>","env":{"<NAME>":"<value>", …},"caller":"<word>"}`,
+    sent only to a daemon advertising `caps::ENDPOINT_COMMAND` (the host
+    answers `unsupported` without one): `user` is absent for the daemon's
+    own user, `env` (absent when empty) is what `devsandbox exec` gives a
+    command (`commands::exec::exec_context`), `caller` is the word the
+    command gets in `DEVSANDBOX_CALLER` (`user`). The command passes
+    `check_command` (1 to `MAX_ARGS` (64) arguments of at most `MAX_ARG`
+    (4 KiB), at most `MAX_COMMAND` (32 KiB) encoded, the program absolute,
+    no NUL), again the declaration's rule; `env` passes `check_env` (at
+    most `MAX_ENV` (256) variables, names non-empty without `=` or NUL,
+    values without NUL), its size bounded by the line's; `cwd` is
+    absolute, `user` and `caller` non-empty, none with a NUL. A request
+    with both `socket` and `command`, or neither, is refused, and the
+    host never sends one over `MAX_REQUEST`;
+- the daemon's answer, at most `MAX_LINE` (4 KiB): `{"ok":true}` once it
+  has connected the socket or spawned the command, or `{"error":"<why>"}`.
 
 Both sides read their line a byte at a time, so nothing past it is
-consumed. After `ok` the stream is the socket's bytes both ways, each
-direction's EOF passed on as a half-close (the host's `Eof` becomes
-`shutdown(Write)` on the socket, the socket's EOF the daemon's `Eof`); a
-failed copy, such as a `Close`, shuts both sockets. After an error the
+consumed. After `ok` the stream is the socket's bytes (or the command's
+stdin and stdout) both ways, each direction's EOF passed on as a
+half-close (the host's `Eof` becomes `shutdown(Write)` on the socket or
+the command's stdin closing, the socket's or stdout's EOF the daemon's
+`Eof`); a failed copy, such as a `Close`, shuts both sockets. A command's
+stream also ends when the command exits, and ending it kills the command
+([in-container.md](in-container.md#devsbd-daemon)). After an error the
 daemon half-closes and drains the host's input until its `Eof`, like an
 `RPC` stream.
 

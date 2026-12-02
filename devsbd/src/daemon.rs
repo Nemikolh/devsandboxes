@@ -304,7 +304,8 @@ fn accept_bridges(ctl: UnixListener, bridges: Arc<Bridges>, hash: &str) {
     }
 }
 
-pub(crate) const DAEMON_CAPS: u32 = caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC | caps::ENDPOINT;
+pub(crate) const DAEMON_CAPS: u32 =
+    caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC | caps::ENDPOINT | caps::ENDPOINT_COMMAND;
 
 fn serve_bridge(mut conn: UnixStream, bridges: Arc<Bridges>, hash: &str) {
     let hello_caps = match proto::read_frame(&mut conn) {
@@ -609,7 +610,7 @@ mod tests {
 
     #[test]
     fn daemon_advertises_forwarding_port_info_rpc_and_endpoints() {
-        assert_eq!(DAEMON_CAPS, caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC | caps::ENDPOINT);
+        assert_eq!(DAEMON_CAPS, caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC | caps::ENDPOINT | caps::ENDPOINT_COMMAND);
     }
 
     #[test]

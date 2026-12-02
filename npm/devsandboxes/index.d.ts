@@ -2221,7 +2221,8 @@ export interface ApiMethods {
   /**
    * Local clients only. After the `ok` the connection is the endpoint socket's raw byte stream (its
    * first line `{"caller":"user"}`, written by devsandbox, unless the endpoint declares
-   * `"caller": "none"`: then the client's bytes come first), so open it on a connection of its own.
+   * `"caller": "none"`: then the client's bytes come first), or a command endpoint's stdin and stdout
+   * (no caller line: the command has it in `DEVSANDBOX_CALLER`), so open it on a connection of its own.
    * `no-endpoint` lists the declared names. A stopped instance is started first (the request held, up to
    * the start plus 60 s for its helper) unless `start: false`; `not-running` without a live bridge then.
    */

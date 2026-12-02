@@ -905,8 +905,9 @@ side).
 
 ## Endpoints
 
-An instance's endpoints are the in-container unix sockets its features
-declare (`customizations.devsandbox.endpoints`), each by name;
+An instance's endpoints are the in-container unix sockets, or the
+commands spawned per stream, its features declare
+(`customizations.devsandbox.endpoints`), each by name;
 `instances.list` rows list the names (`endpoints`). The daemon reaches
 one over the instance's bridge
 ([client-server.md](../architecture/daemon/client-server.md#endpoint-streams)).
@@ -938,7 +939,11 @@ endpoint reads is devsandbox's, never the client's:
 
 so the endpoint's server can trust it; the client's bytes follow. An
 endpoint declared with `"caller": "none"` gets no such line: the
-client's bytes are the first it reads. Send
+client's bytes are the first it reads. A command endpoint gets none
+either: its bytes are the command's stdin and stdout, the caller in its
+`DEVSANDBOX_CALLER` env (`user`), its other env what `devsandbox exec`
+gives a command; the client's EOF closes its stdin, and
+the stream ends when the command exits. Send
 nothing after the request line until its answer is read: bytes the daemon
 already holds past it refuse the open. Either side's EOF reaches the
 other as a half-close (`shutdown(SHUT_WR)`); a side that is gone (a read
@@ -949,14 +954,15 @@ are logged in `serve.log` (instance, endpoint, caller).
 Errors: `denied` (a link peer, or another user), `invalid` (bad or
 missing params; bytes past the request line already sent, or a
 subscribed connection), `unsupported` (a `machine`: endpoints on machines
-are not supported yet; or the instance's helper has no endpoints: restart
-the instance), `not-found` (no such instance), `no-endpoint` (the
+are not supported yet; or the instance's helper has no endpoints, or no
+command endpoints for a command endpoint: restart the instance), `not-found` (no such instance), `no-endpoint` (the
 instance declares no endpoint `name`: the message lists the ones it
 declares), `not-running` (no live bridge to the instance: with `start:
 false`, not running, no helper, or its handshake isn't done; woken, its
 helper didn't come up within 60 s), `failed` (the wake's start failed, its
 message given; or the helper couldn't reach the socket, nobody listening
-on it included, or the stream failed to open: the message says why), `internal` (`state.toml` doesn't read, or a
+on it included, or couldn't spawn the command, or the stream failed to
+open: the message says why), `internal` (`state.toml` doesn't read, or a
 daemon without a host side).
 
 ## Forwards

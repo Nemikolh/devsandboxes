@@ -447,13 +447,18 @@ mod tests {
                 }],
                 endpoints: vec![
                     crate::endpoints::Endpoint {
+                        name: "agent".into(),
+                        via: crate::endpoints::Via::Command(vec!["/usr/local/bin/claude".into(), "-p".into()]),
+                        caller: crate::endpoints::CallerLine::Line,
+                    },
+                    crate::endpoints::Endpoint {
                         name: "codex".into(),
-                        socket: "/run/codex.sock".into(),
+                        via: crate::endpoints::Via::Socket("/run/codex.sock".into()),
                         caller: crate::endpoints::CallerLine::None,
                     },
                     crate::endpoints::Endpoint {
                         name: "zidane".into(),
-                        socket: "/run/zidane.sock".into(),
+                        via: crate::endpoints::Via::Socket("/run/zidane.sock".into()),
                         caller: crate::endpoints::CallerLine::Line,
                     },
                 ],
@@ -491,6 +496,7 @@ mod tests {
         let text = toml::to_string_pretty(&state).unwrap();
         assert_eq!(text.matches("caller = ").count(), 1, "only a non-default caller is written: {text}");
         assert!(text.contains("caller = \"none\""), "{text}");
+        assert!(text.contains("command = [\n    \"/usr/local/bin/claude\",\n    \"-p\",\n]"), "{text}");
         let back: State = toml::from_str(&text).unwrap();
         assert_eq!(back.identity_probes["podman:host=unix:///run/user/1000/podman/podman.sock"], probe);
         assert_eq!(back.instances["repo-abc1"].sandbox, "repository-1");

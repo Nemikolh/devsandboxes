@@ -147,7 +147,9 @@ An endpoint stream starts with a line the daemon writes,
 behind it serves the caller devsandbox authorized, never one the client
 claims. An endpoint whose server owns the first bytes (Codex's
 app-server expects a WebSocket upgrade) declares `"caller": "none"` and
-gets no line.
+gets no line. A command endpoint gets no line either: the daemon sends
+the caller in the helper's request, which spawns the command with it in
+`DEVSANDBOX_CALLER`, out of the stdio protocol's way.
 
 - Why: the daemon is the only party that knows who opened the stream;
   the agent authenticates no one.
@@ -156,7 +158,8 @@ gets no line.
 - Rejected: the line for every endpoint: it breaks servers whose
   protocol starts with a handshake; the caller in a header of each
   agent's protocol: devsandbox would speak every agent's protocol.
-- Code: `endpoints::Caller::line`, `endpoints::CallerLine`,
+- Code: `endpoints::Caller::line`, `endpoints::Caller::word`,
+  `endpoints::CallerLine`, `endpoints::Endpoint::writes_caller_line`,
   `serve::daemon::open_endpoint`
 
 ## Links over plain ssh

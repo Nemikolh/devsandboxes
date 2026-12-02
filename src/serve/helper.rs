@@ -21,8 +21,9 @@
 //! wake a caller that isn't next and leave the head to its `TICK` timeout.
 //!
 //! Endpoint streams ([`HelperClient::open_endpoint`]) take the same link but
-//! no lane: each is one connection to an in-container socket, held as long
-//! as its client, not a call.
+//! no lane: each is one connection to an in-container socket (or one spawned
+//! command, on a helper with `caps::ENDPOINT_COMMAND`), held as long as its
+//! client, not a call.
 //!
 //! Also the internal `helper.call` API method ([`parse`], [`serve`]): a held
 //! request like a verb, the call's records relayed as `helper.record`
@@ -113,7 +114,7 @@ impl CallError {
 #[derive(Debug)]
 pub enum EndpointError {
     NoBridge(String),
-    Unsupported(String),
+    Unsupported(String, &'static str),
     Refused(String),
     Io(io::Error),
 }
@@ -122,7 +123,7 @@ impl fmt::Display for EndpointError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             EndpointError::NoBridge(c) => fmt::Display::fmt(&CallError::NoBridge(c.clone()), f),
-            EndpointError::Unsupported(c) => write!(f, "the helper in {c} has no endpoints: restart the instance"),
+            EndpointError::Unsupported(c, what) => write!(f, "the helper in {c} has no {what}: restart the instance"),
             EndpointError::Refused(why) => write!(f, "{why}"),
             EndpointError::Io(e) => write!(f, "{e}"),
         }
@@ -285,10 +286,18 @@ impl HelperClient {
         }
     }
 
-    pub fn open_endpoint(&self, container: &str, socket: &str) -> Result<Conn, EndpointError> {
+    pub fn open_endpoint(&self, container: &str, request: &endpoint::Request) -> Result<Conn, EndpointError> {
         let link = self.inner.links.link(container).ok_or_else(|| EndpointError::NoBridge(container.to_string()))?;
         if link.caps & caps::ENDPOINT == 0 {
-            return Err(EndpointError::Unsupported(container.to_string()));
+            return Err(EndpointError::Unsupported(container.to_string(), "endpoints"));
+        }
+        if matches!(request, endpoint::Request::Command { .. }) && link.caps & caps::ENDPOINT_COMMAND == 0 {
+            return Err(EndpointError::Unsupported(container.to_string(), "command endpoints"));
+        }
+        let line = request.encode();
+        if line.len() > endpoint::MAX_REQUEST {
+            let why = format!("endpoint request longer than {} bytes", endpoint::MAX_REQUEST);
+            return Err(EndpointError::Io(io::Error::new(io::ErrorKind::InvalidInput, why)));
         }
         let (tx, closed) = mpsc::channel();
         let (stream, conn) = link
@@ -301,7 +310,7 @@ impl HelperClient {
         let answered = s
             .set_read_timeout(Some(ENDPOINT_ANSWER))
             .map_err(EndpointError::Io)
-            .and_then(|()| endpoint_handshake(&mut &conn, socket))
+            .and_then(|()| endpoint_handshake(&mut &conn, &line))
             .and_then(|()| s.set_read_timeout(None).map_err(EndpointError::Io));
         match answered {
             Ok(()) => Ok(conn),
@@ -359,9 +368,9 @@ impl HelperClient {
     }
 }
 
-fn endpoint_handshake(conn: &mut (impl io::Read + io::Write), socket: &str) -> Result<(), EndpointError> {
-    conn.write_all(&endpoint::Request { socket: socket.to_string() }.encode()).map_err(EndpointError::Io)?;
-    let line = endpoint::read_line(conn).map_err(EndpointError::Io)?;
+fn endpoint_handshake(conn: &mut (impl io::Read + io::Write), request: &[u8]) -> Result<(), EndpointError> {
+    conn.write_all(request).map_err(EndpointError::Io)?;
+    let line = endpoint::read_line(conn, endpoint::MAX_LINE).map_err(EndpointError::Io)?;
     match endpoint::parse_answer(&line) {
         Ok(answer) => answer.map_err(EndpointError::Refused),
         Err(e) => Err(EndpointError::Io(io::Error::new(io::ErrorKind::InvalidData, e))),
@@ -741,10 +750,22 @@ pub(crate) mod tests {
     }
 
     fn fake_endpoint(s: UnixStream) {
-        let Ok(line) = endpoint::read_line(&mut &s) else { return };
+        let Ok(line) = endpoint::read_line(&mut &s, endpoint::MAX_REQUEST) else { return };
         let answer = match endpoint::Request::parse(&line) {
-            Ok(req) if req.socket == "/run/echo.sock" => Ok(()),
-            Ok(req) => Err(format!("no such socket ({})", req.socket)),
+            Ok(endpoint::Request::Socket(socket)) if socket == "/run/echo.sock" => Ok(()),
+            Ok(endpoint::Request::Socket(socket)) => Err(format!("no such socket ({socket})")),
+            Ok(endpoint::Request::Command { command, cwd, user, env, caller }) if command == ["/bin/cat"] => {
+                let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let said = format!("{cwd} {} [{}] {caller}\n", user.as_deref().unwrap_or("-"), env.join(","));
+                let _ = std::io::Write::write_all(&mut &s, &endpoint::encode_answer(&Ok(())));
+                let _ = std::io::Write::write_all(&mut &s, said.as_bytes());
+                let _ = std::io::copy(&mut &s, &mut &s);
+                let _ = s.shutdown(Shutdown::Write);
+                return;
+            }
+            Ok(endpoint::Request::Command { command, .. }) => {
+                Err(format!("cannot run `{}`: no such file or directory", command[0]))
+            }
             Err(e) => Err(e),
         };
         let _ = std::io::Write::write_all(&mut &s, &endpoint::encode_answer(&answer));
@@ -853,18 +874,65 @@ pub(crate) mod tests {
         let (c, fake) = client(4);
         fake.add("old", caps::RPC, 1, respond);
         fake.add("c1", caps::RPC | caps::ENDPOINT, 1, respond);
-        assert!(matches!(c.open_endpoint("none", "/run/echo.sock"), Err(EndpointError::NoBridge(_))));
-        assert!(matches!(c.open_endpoint("old", "/run/echo.sock"), Err(EndpointError::Unsupported(_))));
+        let echo = socket("/run/echo.sock");
+        assert!(matches!(c.open_endpoint("none", &echo), Err(EndpointError::NoBridge(_))));
+        assert!(matches!(c.open_endpoint("old", &echo), Err(EndpointError::Unsupported(_, "endpoints"))));
 
-        let mut conn = c.open_endpoint("c1", "/run/echo.sock").unwrap();
+        let mut conn = c.open_endpoint("c1", &echo).unwrap();
         conn.write_all(b"ping").unwrap();
         conn.shutdown(Shutdown::Write).unwrap();
         let mut back = Vec::new();
         conn.read_to_end(&mut back).unwrap();
         assert_eq!(back, b"ping", "only the socket's bytes after the answer");
 
-        let Err(EndpointError::Refused(why)) = c.open_endpoint("c1", "/run/nope.sock") else { panic!("not refused") };
+        let Err(EndpointError::Refused(why)) = c.open_endpoint("c1", &socket("/run/nope.sock")) else { panic!("not refused") };
         assert_eq!(why, "no such socket (/run/nope.sock)");
+    }
+
+    fn socket(path: &str) -> endpoint::Request {
+        endpoint::Request::Socket(path.into())
+    }
+
+    fn command(program: &str, user: Option<&str>) -> endpoint::Request {
+        endpoint::Request::Command {
+            command: vec![program.into()],
+            cwd: "/w".into(),
+            user: user.map(str::to_string),
+            env: vec![("EDITOR".into(), "vi".into())],
+            caller: "user".into(),
+        }
+    }
+
+    #[test]
+    fn a_command_endpoint_opens_on_a_helper_with_the_cap_or_says_why_not() {
+        use std::io::{Read, Write};
+        let (c, fake) = client(4);
+        fake.add("sockets-only", caps::RPC | caps::ENDPOINT, 1, respond);
+        fake.add("c1", caps::RPC | caps::ENDPOINT | caps::ENDPOINT_COMMAND, 1, respond);
+        let Err(e) = c.open_endpoint("sockets-only", &command("/bin/cat", None)) else { panic!("opened") };
+        assert!(matches!(e, EndpointError::Unsupported(_, _)));
+        assert_eq!(e.to_string(), "the helper in sockets-only has no command endpoints: restart the instance");
+        assert!(c.open_endpoint("sockets-only", &socket("/run/echo.sock")).is_ok(), "its sockets still open");
+
+        let mut conn = c.open_endpoint("c1", &command("/bin/cat", Some("vscode"))).unwrap();
+        conn.write_all(b"ping").unwrap();
+        conn.shutdown(Shutdown::Write).unwrap();
+        let mut back = String::new();
+        conn.read_to_string(&mut back).unwrap();
+        assert_eq!(back, "/w vscode [EDITOR=vi] user\nping", "the request carried cwd, user, env and caller; no caller line");
+
+        let Err(EndpointError::Refused(why)) = c.open_endpoint("c1", &command("/bin/nope", None)) else { panic!("not refused") };
+        assert_eq!(why, "cannot run `/bin/nope`: no such file or directory");
+
+        let huge = endpoint::Request::Command {
+            command: vec!["/bin/cat".into()],
+            cwd: "/w".into(),
+            user: None,
+            env: vec![("BIG".into(), "x".repeat(endpoint::MAX_REQUEST))],
+            caller: "user".into(),
+        };
+        let Err(EndpointError::Io(e)) = c.open_endpoint("c1", &huge) else { panic!("sent") };
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -872,10 +940,10 @@ pub(crate) mod tests {
         let answer = |reply: &'static [u8]| {
             let (mut host, helper) = UnixStream::pair().unwrap();
             std::thread::spawn(move || {
-                let _ = endpoint::read_line(&mut &helper);
+                let _ = endpoint::read_line(&mut &helper, endpoint::MAX_REQUEST);
                 let _ = std::io::Write::write_all(&mut &helper, reply);
             });
-            endpoint_handshake(&mut host, "/run/a.sock")
+            endpoint_handshake(&mut host, &socket("/run/a.sock").encode())
         };
         assert!(matches!(answer(b"{\"ok\":true}\n"), Ok(())));
         let Err(EndpointError::Refused(why)) = answer(b"{\"error\":\"connection refused (/run/a.sock)\"}\n") else { panic!() };

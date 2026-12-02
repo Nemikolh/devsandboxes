@@ -248,8 +248,8 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
    - **`fetch <machine>/<instance>`** — bring a placed instance's work back
      as hidden refs (`refs/devsandbox/<machine>/<instance>/…`).
    - **`endpoint [--no-start] <name> <endpoint>`** — pipe stdin/stdout to an endpoint of
-     the instance (an in-container unix socket one of its features
-     declares; `ps --json` lists them), like `ssh -W`: a transport to spawn.
+     the instance (an in-container unix socket, or a command run per
+     stream, one of its features declares; `ps --json` lists them), like `ssh -W`: a transport to spawn.
      Raw bytes both ways; stdout carries only the endpoint's, errors go to
      stderr (exit 1). Exits 0 when the endpoint ends its side or stdout
      closes; stdin's EOF is passed on as a half-close. A stopped instance

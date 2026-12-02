@@ -21,8 +21,9 @@ use serde_json::Value;
 use super::api::{self, ApiError};
 use super::endpoint::Stream;
 use super::helper::EndpointError;
+use crate::devsbd::endpoint::Request;
 use crate::devsbd::mux::Conn;
-use crate::endpoints::Endpoint;
+use crate::endpoints::{Caller, Endpoint, Via};
 use crate::state::State;
 
 #[derive(serde::Deserialize)]
@@ -45,8 +46,26 @@ pub struct Target {
     pub instance: String,
     pub container: String,
     pub endpoint: Endpoint,
+    pub workspace: String,
+    pub user: Option<String>,
+    pub env: Vec<(String, String)>,
     pub root: Option<PathBuf>,
     pub start: bool,
+}
+
+impl Target {
+    pub fn request(&self, caller: Caller) -> Request {
+        match &self.endpoint.via {
+            Via::Socket(socket) => Request::Socket(socket.clone()),
+            Via::Command(command) => Request::Command {
+                command: command.clone(),
+                cwd: self.workspace.clone(),
+                user: self.user.clone(),
+                env: self.env.clone(),
+                caller: caller.word().to_string(),
+            },
+        }
+    }
 }
 
 pub fn describe(params: &Value) -> String {
@@ -54,7 +73,7 @@ pub fn describe(params: &Value) -> String {
     format!("{} of {}", field("name"), field("instance"))
 }
 
-pub fn resolve(params: Value, state: &State) -> Result<Target, ApiError> {
+pub fn resolve(params: Value, state: &State, host_agent: bool) -> Result<Target, ApiError> {
     let p: Params = api::parse(params)?;
     if p.machine.is_some() {
         return Err(ApiError::unsupported(format!("endpoints on a machine: {}", crate::NOT_SUPPORTED_YET)));
@@ -76,10 +95,14 @@ pub fn resolve(params: Value, state: &State) -> Result<Target, ApiError> {
         };
         return Err(ApiError::no_endpoint(format!("`{key}` has no endpoint `{}`: {declared}", p.name.escape_debug())));
     };
+    let exec = crate::commands::exec::exec_context(instance, host_agent);
     Ok(Target {
         instance: key.clone(),
         container: instance.container.clone(),
         endpoint: endpoint.clone(),
+        workspace: exec.cwd.to_string(),
+        user: exec.user.map(str::to_string),
+        env: exec.env,
         root: instance.config_dir.clone(),
         start: p.start,
     })
@@ -88,7 +111,7 @@ pub fn resolve(params: Value, state: &State) -> Result<Target, ApiError> {
 pub fn refusal(target: &Target, e: &EndpointError) -> ApiError {
     match e {
         EndpointError::NoBridge(_) => ApiError::not_running(format!("`{}` isn't running: {e}", target.instance)),
-        EndpointError::Unsupported(_) => ApiError::unsupported(e.to_string()),
+        EndpointError::Unsupported(..) => ApiError::unsupported(e.to_string()),
         EndpointError::Refused(_) | EndpointError::Io(_) => {
             ApiError::failed(format!("endpoint `{}` of `{}`: {e}", target.endpoint.name, target.instance))
         }
@@ -182,7 +205,7 @@ fn cut(client: &Stream, endpoint: &Conn) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::endpoints::CallerLine;
+    use crate::endpoints::{CallerLine, Via};
     use serde_json::json;
     use std::io::{Read, Write};
 
@@ -192,14 +215,19 @@ mod tests {
              created_unix = 1\ninstance_id = \"id-web\"\nconfig_dir = \"/cfg\"\n\
              [[instance.web.endpoints]]\nname = \"other\"\nsocket = \"/run/other.sock\"\n\
              [[instance.web.endpoints]]\nname = \"zidane\"\nsocket = \"/run/zidane.sock\"\n\
+             [[instance.web.endpoints]]\nname = \"agent\"\ncommand = [\"/bin/agent\", \"--stdio\"]\n\
              [instance.bare]\nsandbox = \"web\"\ncontainer = \"devsandbox-bare\"\nfolder = \"/w\"\nworkspace = \"/w\"\n\
-             created_unix = 1\n",
+             created_unix = 1\n\
+             [instance.vs]\nsandbox = \"web\"\ncontainer = \"devsandbox-vs\"\nfolder = \"/w\"\nworkspace = \"/workspaces/vs\"\n\
+             created_unix = 1\nremote_user = \"vscode\"\nhome = \"/home/vscode\"\nssh_auth_sock = \"/run/agent.sock\"\n\
+             [instance.vs.remote_env]\nEDITOR = \"vi\"\n\
+             [[instance.vs.endpoints]]\nname = \"agent\"\ncommand = [\"/bin/agent\", \"--stdio\"]\n",
         )
         .unwrap()
     }
 
     fn code(params: Value) -> &'static str {
-        resolve(params, &state()).unwrap_err().code
+        resolve(params, &state(), false).unwrap_err().code
     }
 
     #[test]
@@ -207,14 +235,41 @@ mod tests {
         let want = Target {
             instance: "web".into(),
             container: "devsandbox-web".into(),
-            endpoint: Endpoint { name: "zidane".into(), socket: "/run/zidane.sock".into(), caller: CallerLine::Line },
+            endpoint: Endpoint { name: "zidane".into(), via: Via::Socket("/run/zidane.sock".into()), caller: CallerLine::Line },
+            workspace: "/w".into(),
+            user: None,
+            env: Vec::new(),
             root: Some("/cfg".into()),
             start: true,
         };
-        assert_eq!(resolve(json!({"instance": "web", "name": "zidane"}), &state()).unwrap(), want);
-        assert_eq!(resolve(json!({"instance": "id-web", "name": "zidane"}), &state()).unwrap(), want);
-        let quiet = resolve(json!({"instance": "web", "name": "zidane", "start": false}), &state()).unwrap();
+        assert_eq!(resolve(json!({"instance": "web", "name": "zidane"}), &state(), false).unwrap(), want);
+        assert_eq!(resolve(json!({"instance": "id-web", "name": "zidane"}), &state(), false).unwrap(), want);
+        let quiet = resolve(json!({"instance": "web", "name": "zidane", "start": false}), &state(), false).unwrap();
         assert!(!quiet.start);
+        assert_eq!(want.request(Caller::User), Request::Socket("/run/zidane.sock".into()));
+    }
+
+    #[test]
+    fn a_command_endpoint_runs_in_the_workspace_as_the_remote_user() {
+        let agent = resolve(json!({"instance": "web", "name": "agent"}), &state(), false).unwrap();
+        let want = Request::Command {
+            command: vec!["/bin/agent".into(), "--stdio".into()],
+            cwd: "/w".into(),
+            user: None,
+            env: Vec::new(),
+            caller: "user".into(),
+        };
+        assert_eq!(agent.request(Caller::User), want);
+        let vs = resolve(json!({"instance": "vs", "name": "agent"}), &state(), false).unwrap();
+        let Request::Command { command, caller, .. } = want else { unreachable!() };
+        let env: Vec<(String, String)> = [("EDITOR", "vi"), ("HOME", "/home/vscode"), ("SSH_AUTH_SOCK", "/run/agent.sock")]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .to_vec();
+        let want = Request::Command { command, cwd: "/workspaces/vs".into(), user: Some("vscode".into()), env, caller };
+        assert_eq!(vs.request(Caller::User), want, "devsandbox exec's env, its agent socket included");
+        let recorded = state();
+        let exec = crate::commands::exec::exec_context(&recorded.instances["vs"], true);
+        assert_eq!(resolve(json!({"instance": "vs", "name": "agent"}), &state(), true).unwrap().env, exec.env);
     }
 
     #[test]
@@ -222,7 +277,7 @@ mod tests {
         use crate::serve::dts::{assert_matches, prop_type};
         let params = json!({"instance": "web", "name": "zidane", "start": false});
         assert_matches("EndpointOpenParams", &params);
-        assert!(resolve(params, &state()).is_ok());
+        assert!(resolve(params, &state(), false).is_ok());
         let ty = prop_type("ApiMethods", "endpoint.open").expect("ApiMethods lacks `endpoint.open`");
         assert!(ty.contains("EndpointOpenParams") && ty.contains("OkResult"), "{ty}");
     }
@@ -234,23 +289,23 @@ mod tests {
         assert_eq!(code(json!({"instance": "", "name": "zidane"})), "invalid");
         assert_eq!(code(json!({"instance": "web", "name": ""})), "invalid");
         assert_eq!(code(json!({"instance": "web", "name": "zidane", "extra": 1})), "invalid");
-        let on_machine = resolve(json!({"instance": "web", "name": "zidane", "machine": "box"}), &state()).unwrap_err();
+        let on_machine = resolve(json!({"instance": "web", "name": "zidane", "machine": "box"}), &state(), false).unwrap_err();
         assert_eq!(on_machine.code, "unsupported");
         assert!(on_machine.message.contains(crate::NOT_SUPPORTED_YET), "{}", on_machine.message);
 
-        let missing = resolve(json!({"instance": "web", "name": "nope"}), &state()).unwrap_err();
+        let missing = resolve(json!({"instance": "web", "name": "nope"}), &state(), false).unwrap_err();
         assert_eq!(missing.code, "no-endpoint");
-        assert!(missing.message.contains("it declares `other`, `zidane`"), "{}", missing.message);
-        let none = resolve(json!({"instance": "bare", "name": "zidane"}), &state()).unwrap_err();
+        assert!(missing.message.contains("it declares `other`, `zidane`, `agent`"), "{}", missing.message);
+        let none = resolve(json!({"instance": "bare", "name": "zidane"}), &state(), false).unwrap_err();
         assert_eq!((none.code, none.message.contains("it declares none")), ("no-endpoint", true), "{}", none.message);
     }
 
     #[test]
     fn helper_failures_map_to_codes() {
-        let target = resolve(json!({"instance": "web", "name": "zidane"}), &state()).unwrap();
+        let target = resolve(json!({"instance": "web", "name": "zidane"}), &state(), false).unwrap();
         let of = |e: EndpointError| refusal(&target, &e).code;
         assert_eq!(of(EndpointError::NoBridge("devsandbox-web".into())), "not-running");
-        assert_eq!(of(EndpointError::Unsupported("devsandbox-web".into())), "unsupported");
+        assert_eq!(of(EndpointError::Unsupported("devsandbox-web".into(), "endpoints")), "unsupported");
         assert_eq!(of(EndpointError::Refused("no such socket".into())), "failed");
         assert_eq!(of(EndpointError::Io(io::Error::other("x"))), "failed");
         let why = refusal(&target, &EndpointError::Refused("no such socket (/run/zidane.sock)".into())).message;
@@ -276,7 +331,7 @@ mod tests {
             let next = if self.opens.len() > 1 { self.opens.remove(0) } else { self.opens[0] };
             next.map_err(|e| match e {
                 "no-bridge" => EndpointError::NoBridge("devsandbox-web".into()),
-                "unsupported" => EndpointError::Unsupported("devsandbox-web".into()),
+                "unsupported" => EndpointError::Unsupported("devsandbox-web".into(), "endpoints"),
                 why => EndpointError::Refused(why.into()),
             })
         }
@@ -294,7 +349,7 @@ mod tests {
     }
 
     fn target(start: bool) -> Target {
-        let mut t = resolve(json!({"instance": "web", "name": "zidane"}), &state()).unwrap();
+        let mut t = resolve(json!({"instance": "web", "name": "zidane"}), &state(), false).unwrap();
         t.start = start;
         t
     }

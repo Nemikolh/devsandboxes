@@ -377,9 +377,12 @@ is the one way in:
 - `offers(container, method)`: whether the daemon lists `method` in
   `rpc.methods` (a bare name matches any version), asked once per bridge
   attach and cached; `false` for a helper without `RPC`.
-- `open_endpoint(container, socket)`: one `ENDPOINT` stream to an
-  in-container unix socket ([protocol.md](protocol.md#endpoints)). No
-  link → `NoBridge`; a daemon without `caps::ENDPOINT` → `Unsupported`.
+- `open_endpoint(container, request)`: one `ENDPOINT` stream to an
+  in-container unix socket or a command spawned for it
+  ([protocol.md](protocol.md#endpoints)). No link → `NoBridge`; a daemon
+  without `caps::ENDPOINT`, or without `caps::ENDPOINT_COMMAND` for a
+  command → `Unsupported`; a request over `MAX_REQUEST` is an `Io` error,
+  never sent.
   Not queued behind `MAX_CALLS` and not logged here (`endpoint.open`
   logs each open): it is a connection, held as long as its client. `Mux::open_host` on `ENDPOINT`, the request
   line, then the helper's answer (waited for up to 10 s): its refusal is

@@ -40,10 +40,11 @@ Two ways in:
 
 ## Endpoint streams
 
-An instance's endpoints (a name and an in-container unix socket, declared
-by its features, recorded as `state::Instance::endpoints`) are reached
-through the daemon: `endpoint.open {instance, name, start}` turns the connection
-it comes on into that socket's byte stream
+An instance's endpoints (a name and an in-container unix socket, or a
+command spawned per stream, declared by its features, recorded as
+`state::Instance::endpoints`) are reached through the daemon:
+`endpoint.open {instance, name, start}` turns the connection it comes on
+into that socket's (or command's stdio) byte stream
 ([api.md](../../reference/api.md#endpoints)).
 
 - Only this user's local clients (`Table::Full` and the peer's uid the
@@ -52,8 +53,13 @@ it comes on into that socket's byte stream
   connection, refuse it (`invalid`) rather than lose bytes or interleave
   a notification.
 - `endpoint_open::resolve` finds the instance (exact name or instance id
-  in `state.toml`) and the endpoint by name; `HelperClient::open_endpoint`
-  opens one `ENDPOINT` stream over the instance's bridge
+  in `state.toml`) and the endpoint by name; `Target::request` makes the
+  helper's request (a command's carries what `devsandbox exec` would give
+  it, `commands::exec::exec_context`: the instance's `workspace` as its
+  cwd, its `remote_user` and env, the ssh agent socket by the daemon's
+  `Shared::host_agent`, and the caller's word, `endpoints::Caller::word`);
+  `HelperClient::open_endpoint` opens one `ENDPOINT` stream over the
+  instance's bridge
   ([helper/bridges.md](../helper/bridges.md#host--container-requests)),
   its failures mapped by `endpoint_open::refusal` (no bridge is
   `not-running`).
@@ -75,14 +81,15 @@ it comes on into that socket's byte stream
   (`Bridging::reconcile_now` / `wait_ready`, as `bridges.ensure`), retried
   `endpoint_open::RETRY` apart until `endpoint_open::BRIDGE_WAIT`, and the
   endpoint opened over it. The start failing is `failed`; no bridge by
-  the deadline is `not-running`; a bridge without `ENDPOINT` is
-  `unsupported`.
+  the deadline is `not-running`; a bridge without `ENDPOINT`, or without
+  `ENDPOINT_COMMAND` for a command endpoint, is `unsupported`.
 - Before the answer goes out the daemon writes the caller line
   (`endpoints::Caller::line`, `{"caller":"user"}`) into the stream: the
   first line the endpoint's server reads is devsandbox's, so it can
   trust it. An endpoint declared `caller: none`
   (`endpoints::CallerLine::None`) gets no line: the client's bytes come
-  first. Then `ok`, and the connection loop ends with a
+  first; nor does a command endpoint, which has the caller in its
+  `DEVSANDBOX_CALLER` (`Endpoint::writes_caller_line`). Then `ok`, and the connection loop ends with a
   `Takeover::Endpoint` handoff: out of the connections the drain cuts,
   the stream goes to `endpoint_open::splice` on a thread counted as a
   channel (a holder, like a link's `PTY` stream).

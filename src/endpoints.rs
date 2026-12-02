@@ -1,14 +1,17 @@
 //! Instance endpoints: a feature's `customizations.devsandbox.endpoints`
-//! (a name and the in-container socket a client reaches through the
-//! daemon), recorded per instance at `run`
+//! (a name and the in-container socket, or the command spawned per stream,
+//! a client reaches through the daemon), recorded per instance at `run`
 //! (docs/architecture/instances/images-and-features.md).
 //!
-//! devsandbox writes [`Caller::line`] before any of the client's bytes, so
-//! the endpoint's server can trust who the stream is for, unless the
-//! endpoint declares `"caller": "none"` ([`CallerLine::None`], for a server
-//! whose protocol owns the first bytes, e.g. a WebSocket upgrade). Names are
-//! `[a-z0-9][a-z0-9-]*`, at most 63 bytes; sockets are absolute without
-//! `..`. Two features declaring one name is an error naming both.
+//! On a socket endpoint devsandbox writes [`Caller::line`] before any of the
+//! client's bytes, so the endpoint's server can trust who the stream is for,
+//! unless the endpoint declares `"caller": "none"` ([`CallerLine::None`], for
+//! a server whose protocol owns the first bytes, e.g. a WebSocket upgrade).
+//! A command endpoint gets [`Caller::word`] in its `DEVSANDBOX_CALLER`
+//! instead, so it takes no `caller` key. Names are `[a-z0-9][a-z0-9-]*`, at
+//! most 63 bytes; sockets are absolute without `..`; commands follow
+//! `devsbd::endpoint::check_command`. Two features declaring one name is an
+//! error naming both.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -19,9 +22,24 @@ const MAX_NAME: usize = 63;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub name: String,
-    pub socket: String,
+    #[serde(flatten)]
+    pub via: Via,
     #[serde(default, skip_serializing_if = "CallerLine::is_line")]
     pub caller: CallerLine,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Via {
+    Socket(String),
+    Command(Vec<String>),
+}
+
+impl Endpoint {
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the unix daemon writes the caller line"))]
+    pub fn writes_caller_line(&self) -> bool {
+        matches!(self.via, Via::Socket(_)) && self.caller == CallerLine::Line
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,9 +59,14 @@ impl CallerLine {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEndpoint {
-    socket: String,
-    #[serde(default)]
-    caller: CallerLine,
+    socket: Option<String>,
+    command: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    caller: Option<CallerLine>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<CallerLine>, D::Error> {
+    CallerLine::deserialize(d).map(Some)
 }
 
 #[cfg_attr(not(unix), allow(dead_code, reason = "only the daemon (unix) opens endpoints"))]
@@ -54,11 +77,14 @@ pub enum Caller {
 
 #[cfg_attr(not(unix), allow(dead_code, reason = "only the unix daemon writes the caller line"))]
 impl Caller {
-    pub fn line(self) -> String {
-        let caller = match self {
+    pub fn word(self) -> &'static str {
+        match self {
             Caller::User => "user",
-        };
-        format!("{}\n", serde_json::json!({ "caller": caller }))
+        }
+    }
+
+    pub fn line(self) -> String {
+        format!("{}\n", serde_json::json!({ "caller": self.word() }))
     }
 }
 
@@ -104,8 +130,22 @@ pub fn from_customizations(feature: &str, customizations: Option<&Value>) -> Res
 fn parse(name: &str, value: &Value) -> Result<Endpoint> {
     check_name(name)?;
     let raw: RawEndpoint = serde_json::from_value(value.clone())?;
-    check_socket(&raw.socket)?;
-    Ok(Endpoint { name: name.to_string(), socket: raw.socket, caller: raw.caller })
+    let via = match (raw.socket, raw.command) {
+        (Some(_), Some(_)) => bail!("`socket` and `command` are exclusive: declare one"),
+        (None, None) => bail!("needs a `socket` or a `command`"),
+        (Some(socket), None) => {
+            check_socket(&socket)?;
+            Via::Socket(socket)
+        }
+        (None, Some(command)) => {
+            if raw.caller.is_some() {
+                bail!("`caller` is for socket endpoints: a command gets its caller in `DEVSANDBOX_CALLER`");
+            }
+            crate::devsbd::endpoint::check_command(&command).map_err(anyhow::Error::msg)?;
+            Via::Command(command)
+        }
+    };
+    Ok(Endpoint { name: name.to_string(), via, caller: raw.caller.unwrap_or_default() })
 }
 
 pub fn collect<'a>(features: impl IntoIterator<Item = (&'a str, &'a [Endpoint])>) -> Result<Vec<Endpoint>> {
@@ -133,7 +173,7 @@ mod tests {
     }
 
     fn ep(name: &str, socket: &str) -> Endpoint {
-        Endpoint { name: name.into(), socket: socket.into(), caller: CallerLine::Line }
+        Endpoint { name: name.into(), via: Via::Socket(socket.into()), caller: CallerLine::Line }
     }
 
     #[test]
@@ -155,6 +195,38 @@ mod tests {
         .unwrap();
         let codex = Endpoint { caller: CallerLine::None, ..ep("codex", "/run/codex.sock") };
         assert_eq!(got, vec![codex, ep("zidane", "/run/zidane.sock")]);
+    }
+
+    #[test]
+    fn a_command_endpoint_parses_and_writes_no_caller_line() {
+        let got = parse_json(json!({"devsandbox": {"endpoints": {
+            "agent": {"command": ["/usr/local/bin/claude", "-p", "--input-format", "stream-json"]},
+        }}}))
+        .unwrap();
+        let argv = ["/usr/local/bin/claude", "-p", "--input-format", "stream-json"].map(String::from).to_vec();
+        assert_eq!(got, vec![Endpoint { name: "agent".into(), via: Via::Command(argv), caller: CallerLine::Line }]);
+        assert!(!got[0].writes_caller_line());
+        assert!(ep("z", "/z.sock").writes_caller_line());
+        assert!(!Endpoint { caller: CallerLine::None, ..ep("z", "/z.sock") }.writes_caller_line());
+    }
+
+    #[test]
+    fn bad_command_endpoints_are_refused() {
+        let err = |endpoint: Value| {
+            format!("{:#}", parse_json(json!({"devsandbox": {"endpoints": {"a": endpoint}}})).unwrap_err())
+        };
+        assert!(err(json!({"socket": "/s", "command": ["/b"]})).contains("exclusive"));
+        assert!(err(json!({})).contains("needs a `socket` or a `command`"));
+        assert!(err(json!({"command": []})).contains("empty"));
+        assert!(err(json!({"command": ["claude", "-p"]})).contains("absolute"));
+        assert!(err(json!({"command": ["/b", "a\u{0}b"]})).contains("NUL"));
+        assert!(err(json!({"command": "/b"})).contains("invalid type"));
+        assert!(err(json!({"command": ["/b", 1]})).contains("invalid type"));
+        assert!(err(json!({"command": ["/b"], "caller": "none"})).contains("`DEVSANDBOX_CALLER`"));
+        assert!(err(json!({"command": ["/b"], "caller": "line"})).contains("`caller` is for socket endpoints"));
+        let many: Vec<String> = std::iter::repeat_n("/b".to_string(), 65).collect();
+        assert!(err(json!({"command": many})).contains("at most 64"));
+        assert!(err(json!({"command": ["/b", "x".repeat(4097)]})).contains("longer than 4096"));
     }
 
     #[test]
@@ -180,7 +252,7 @@ mod tests {
         assert!(err(json!({"a": {"socket": "/run/../etc/a.sock"}})).contains("without `..`"));
         assert!(err(json!({"a": {"socket": "/run/a\u{0}.sock"}})).contains("absolute"));
         assert!(err(json!({"a": {"socket": "/s", "port": 1}})).contains("unknown field `port`"));
-        assert!(err(json!({"a": {}})).contains("missing field `socket`"));
+        assert!(err(json!({"a": {}})).contains("needs a `socket`"));
         assert!(err(json!({"a": {"socket": "/s", "caller": "user"}})).contains("unknown variant `user`"));
         assert!(err(json!({"a": {"socket": "/s", "caller": false}})).contains("invalid type"));
         assert!(err(json!({"a": {"socket": "/s", "caller": null}})).contains("invalid type"));

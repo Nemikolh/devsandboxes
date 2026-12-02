@@ -81,12 +81,48 @@ streams and everything else as usual.
   (`DAEMON_CAPS`).
 - **Endpoints**: each host-opened `Open(ENDPOINT)` stream gets a thread of
   its own (`endpoint_server::accept`): it reads the host's request line
-  (within 10 s), checks the socket path again (absolute, no `..`, no NUL),
-  `connect`s it as the daemon's user, answers `ok` or why not (`no such
-  socket (<path>)`, `connection refused (<path>)`, …), then splices the
-  stream and the socket until both directions end
-  ([protocol.md](protocol.md#endpoints)). The daemon always advertises
-  `caps::ENDPOINT`.
+  (within 10 s) and checks it again ([protocol.md](protocol.md#endpoints)).
+  A socket request `connect`s the socket as the daemon's user, answers `ok`
+  or why not (`no such socket (<path>)`, `connection refused (<path>)`, …),
+  then splices the stream and the socket until both directions end. A
+  command request spawns the command (`endpoint_server::spawn`) in a
+  process group of its own, as the request's `user` (`rpc_runs::lookup` /
+  `switch_user`, the groups `docker exec -u` would give), entering the
+  request's `cwd` after the switch (`enter_after_switch`), so a dir that
+  user can't enter refuses it as `docker exec -u` would. Without a `user` (the instance has no `remote_user`) it runs as
+  the daemon's own user, root when `devsbd boot` started it as root, as
+  `_REMOTE_USER` falls back to `root`. A daemon not running as root runs
+  it only when that user is its own, else refuses (`the helper runs as uid
+  <n>, not as `<user>``), as the broker's file writer does. Its env is the
+  daemon's, then the request's `env` (`devsandbox exec`'s), then the
+  user's `USER` and `LOGNAME` from passwd, and `HOME` from passwd unless
+  the request set one (the instance's `home`), then `DEVSANDBOX_CALLER`
+  (the request's `caller`), last so no other source overrides it; stdin
+  and stdout are the stream, stderr is null. The answer is `ok` once it
+  spawned, or why not (`no user `<name>` in this container`, `cannot run
+  `<program>`: no such directory <cwd>`, `…: permission denied entering
+  <cwd>`, `cannot run `<program>`: no such file or directory`, `…:
+  permission denied`, …; the cwd's failures reach the parent as reserved
+  errnos, `CWD_MISSING` / `CWD_DENIED`, since a `pre_exec` error is only
+  an errno). The host's `Eof`
+  closes the command's stdin, its stdout's EOF is the daemon's `Eof`; a
+  command that closes its stdin gets nothing more, the host's further bytes
+  dropped. The stream ends when the command exits (seen by
+  `waitid(WNOWAIT)`, so it stays unreaped and its group's id can't be
+  reused before the kill), when the host is gone (a failed read, or a
+  hang-up while stdout still flows), or when both directions are done,
+  which gives the command `endpoint_server::GRACE` (3 s) to exit on its
+  own first. Then its group gets `SIGTERM`, and `SIGKILL` once that grace
+  passes with a member still alive (`/proc/<pid>/stat`, zombies aside);
+  stdout's remaining bytes go to the host for at most that grace again,
+  and the command is reaped. Writes to its stdin wait for room a tick at a
+  time and stop at the kill, or when the host hangs up meanwhile (its
+  input ends: stdin closes, then the usual grace and kill), and stdout
+  stops once idle after it, so a process that left the group holding
+  either pipe holds nothing. One open
+  is one command and three threads beside its own, bounded by the
+  bridge's host-opened stream cap like any endpoint. The daemon always
+  advertises `caps::ENDPOINT` and `caps::ENDPOINT_COMMAND`.
 - **Outbox flusher**: sends queued records oldest first, one `Open(NOTIFY)`
   each, deleting a file only after the host's `ok` and stopping at the first
   failure so order holds. Woken by a poke on `api.sock`, a bridge attaching
