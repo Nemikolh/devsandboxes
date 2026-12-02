@@ -891,14 +891,10 @@ is frozen: no new work on it.
   end's on the dialer get the daemon's own); fix: capture a login env
   once at the daemon's start.
   → [fleet](architecture/daemon/fleet.md#the-trust-table); `fleet::lent::admit`
-- A member's download of a published pinned build has not yet run against
-  a release built with `DEVSANDBOX_PUBLISHED=1` (the first is the next
-  tag), nor has the release workflow's checksum signing run with the
-  real `RELEASE_SIGNING_KEY`. A member verifies against the release key
-  its binary embeds: a new key reaches members only with a new binary,
-  so after a rotation members on an older one refuse every newer
-  release until updated by hand. A member with
-  no release asset for its platform (an Intel Mac, a source build
+- A member verifies against the release key its binary embeds: a new key
+  reaches members only with a new binary, so after a rotation members on
+  an older one refuse every newer release until updated by hand. A member
+  with no release asset for its platform (an Intel Mac, a source build
   elsewhere) stays behind a published pin. A dev pin (from source,
   `cargo install` included) is taken only with `dev-builds = true` in
   `member.toml` (or trust `full`) and the pin's OS/arch, else the member
@@ -907,10 +903,6 @@ is frozen: no new work on it.
   with none (the authority unreachable, no member on it yet) it stays on
   its build.
   → [fleet](architecture/daemon/fleet.md#versions); `build.rs` `stamp_build`, `fleet::update::decide`, `fleet::update::update`
-- A member waiting for the pinned binary gives up only when the transfer
-  hasn't started within 60 s (`PUSH_WAIT`) or fails; one that started and
-  stalls while the link stays up waits until the link ends.
-  → [fleet](architecture/daemon/fleet.md#versions); `fleet::follow` `Incoming::watch`
 - The authority pins every new binary its daemon starts on (each
   `cargo build` run once), so members taking dev builds hand off with
   each, and each pin adds a log entry (synced within `proof::SYNC_LIMIT`);
@@ -1185,6 +1177,6 @@ is frozen: no new work on it.
   → [tabs](architecture/dashboard/tabs-and-actions.md); `tui::data::GroupKey`
 - Kitty keyboard emulation implements only "disambiguate".
   → [terminal](architecture/dashboard/terminal.md); `kitty::DISAMBIGUATE`
-- OSC 52 is the only clipboard path: copies are cut at 1 MiB, and terminal
-  app copies over the base64 bound are dropped silently.
+- Copies are cut at 1 MiB, and terminal app copies over the base64 bound
+  are dropped silently.
   → [selection](architecture/dashboard/selection.md); `clipboard::MAX_COPY`
