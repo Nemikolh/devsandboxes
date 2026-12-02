@@ -17,6 +17,9 @@ you code.
   the brief carries a sub-step of a bigger rollout step, that sub-step and
   the plan sections it names); the brief's code landmarks (file:line) are
   your entry points.
+- Read the `decisions.md` entries the brief names, and the area's
+  `decisions.md` before changing code that looks deliberate: comments are
+  boundary-only, so the why lives there, not next to the code.
 - Do exactly the step's scope. Adjacent steps are listed in the plan — do NOT
   implement them early. Flag adjacent bugs in your report instead of fixing.
 - Match the surrounding style: error handling, naming, test framework, module
@@ -42,8 +45,11 @@ you code.
 - Update the docs your change makes untrue, as the plan's step names them:
   the area doc in `docs/architecture/` / `docs/reference/` (present tense,
   code cited by path + symbol, no line numbers) and `docs/status.md` for a
-  limitation you add or fix. Comments follow AGENTS.md (boundaries
-  only): a why goes into a test, a name or the area's `decisions.md`.
+  limitation you add or fix. A rule your change rewrites, ends or adds
+  gets its `decisions.md` entry rewritten, deleted or added now.
+- Add no comment outside the *Keep* list in
+  `.agents/skills/simplify-comments/SKILL.md`: a why goes into a test, a
+  name, the module header or the area's `decisions.md`.
 - Run `cargo build` and `cargo test --workspace` (plain `cargo test` skips
   the `devsbd/` crate); report REAL outcomes, failures included.
 - Report: files changed (with one line each on what/why), check outcomes,
