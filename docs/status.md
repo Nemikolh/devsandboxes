@@ -44,9 +44,10 @@ is frozen: no new work on it.
   → [plan](plans/active/isolation.md)
 - **credentials**: no secret in any sandbox: a broker in `serve` swaps
   per-instance phantoms for credentials kept at their home member, under
-  per-sandbox policy. Built locally: sentry, gh and git, and permission
-  requests for asked scopes and `presence` calls (credential-broker steps
-  1-4, github-and-sentry-access steps 1-2, git-gateway step 1). Next:
+  per-sandbox policy. Built locally: sentry (with its org fence), gh and
+  git, and permission requests for asked scopes and `presence` calls
+  (credential-broker steps 1-4, github-and-sentry-access steps 1-2b,
+  git-gateway step 1). Next:
   `CRED` over the fleet (then the live config drops its gh and sentry
   mounts), presence on git pushes and approvers answering from another
   host (credential-broker step 4b), signed policy, delegation, git push
@@ -228,8 +229,8 @@ is frozen: no new work on it.
   declarative `[automation.*]`; webhook sources; a "was held" branch mark.
 - **helper**: `devsandbox agent <instance>` foreground relay; `O_NOFOLLOW`
   hardening of the outbox/runs shared dirs.
-- **dashboard**: double-click/triple-click and keyboard selection; clipboard
-  fallbacks without OSC 52; copying a selection's markdown source; `--all`
+- **dashboard**: double-click/triple-click and keyboard selection; a
+  clipboard fallback over ssh without OSC 52; copying a selection's markdown source; `--all`
   for `:stop`/`:start`/`:rebuild`; `:logs`/`:inspect`; progress for
   `services.rebuild`.
 - **json**: raw-number cpu/mem (schema v2).
