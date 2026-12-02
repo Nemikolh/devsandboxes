@@ -122,7 +122,8 @@ The transcript's binding to the fleet (the genesis hash in
 `route::transcript`) moves to the verifier: a key resolves only in this
 fleet's log.
 
-A new ADR supersedes 0046's mechanism and 0020's transport.
+This rewrites the mechanism in [Routed streams](../../architecture/daemon/decisions.md#routed-streams) and
+the transport in [Links over plain ssh](../../architecture/daemon/decisions.md#links-over-plain-ssh).
 
 ### Listening
 
@@ -190,7 +191,7 @@ untouched: TLS is host to host only.
    addresses in link reports, `machines.toml` `addr`; the dialer prefers
    TLS when the peer listens.
 4. **Routed streams over inner TLS**; `session.rs` and its crates
-   removed; the ADR.
+   removed; the `decisions.md` rewrites.
 5. **`machine add`** exchanging addresses on the probe; ssh links remain
    for members that don't listen.
 6. **Docs**: [fleet](../../architecture/daemon/fleet.md) (*Transport*,

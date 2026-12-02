@@ -18,8 +18,9 @@ entry: genesis, `add`, `revoke`, `rotate`, `control_plane` and `config`
 (`fleet::membership::Op`, [Fleet authority](../../architecture/daemon/decisions.md#fleet-authority),
 [Signed configs](../../architecture/daemon/decisions.md#signed-configs)).
 The authority is usually the laptop that ran the fleet's first `machine
-add`, kept off the always-on control plane on purpose (0044: the most
-exposed machine shouldn't hold the root).
+add`, kept off the always-on control plane on purpose
+([Fleet authority](../../architecture/daemon/decisions.md#fleet-authority): the most exposed machine
+shouldn't hold the root).
 
 1. **Authority asleep**: no member joins or is revoked, no config gets a
    new version, a control plane that is down can't be replaced
@@ -111,8 +112,9 @@ Kubernetes' behavior with its control plane down.
    approvals on the delegate, `configs` on the control plane's verbs.
 5. **Fork resolution**: the authority syncs before signing; authority
    wins; the delegate re-signs.
-6. **Docs and ADR** superseding 0044's "one authority" and 0049's
-   "authority's own verbs only" for delegated scopes.
+6. **Docs and decisions**: rewrite *Fleet authority*'s "one authority"
+   and *Signed configs*' "authority's own verbs only" in
+   `architecture/daemon/decisions.md` for delegated scopes.
 7. **Machine → node**: `devsandbox node …`, `nodes.toml`, `nodes.*` API,
    docs; `m/x` addressing unchanged.
 

@@ -640,7 +640,7 @@ can't see them; both invest in what is being removed.
         refused on every host (mount assembly, not the worker policy);
         the key is never loaded into an ssh-agent; OS keychains behind
         `KeyStore` are parked (decision 52).
-      - **10a.8 Docs close.** An ADR for decision 45; `fleet.md`
+      - **10a.8 Docs close.** Decision 45 into the daemon's `decisions.md`; `fleet.md`
         (architecture), `docs/status.md`, this step's as-built note.
 
       As built: there is no `fleet.membership` call; the entries an end

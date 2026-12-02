@@ -112,7 +112,7 @@ database for Go, the lockfile hashes or `--require-hashes` for pip).
 
 ## Step 3: close
 
-ADR only if a decision above outlives this plan (decision 1, binding
-only artifact hosts, is the candidate; it would supersede nothing).
-`docs/status.md`: drop *In progress*, park the `uv` cache name. Archive
-this plan.
+Decisions that outlive this plan go into
+`docs/architecture/daemon/decisions.md` (decision 1, binding only
+artifact hosts, is the candidate). `docs/status.md`: drop *In progress*,
+park the `uv` cache name. Delete this plan.

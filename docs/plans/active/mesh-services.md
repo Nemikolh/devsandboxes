@@ -206,7 +206,7 @@ the daemon idled out.
    home.
 6. **Surfaces.** `service ls` and the dashboard's Services view across
    members; `devsandbox port` to a mesh service (it already takes
-   `service`); docs and an ADR.
+   `service`); docs and the area's `decisions.md` entries.
 
 ## Open questions
 
