@@ -48,6 +48,8 @@ pub const NAME_PREFIX: &str = "devsandbox-";
 
 pub const SH: &str = "/bin/sh";
 
+pub const EXEC_UMASK: [&str; 4] = [SH, "-c", "umask 022 && exec \"$@\"", "sh"];
+
 pub const FIXED_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
 pub fn fixed_path(script: &str) -> String {
@@ -394,6 +396,17 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_umask_resets_a_zero_umask_and_keeps_the_argv() {
+        let out = Command::new(SH)
+            .args(["-c", "umask 000; exec \"$@\"", "sh"])
+            .args(EXEC_UMASK)
+            .args(["sh", "-c", "umask; printf '%s\\n' \"$@\"", "x", "a b", "$HOME"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "0022\na b\n$HOME\n");
+    }
 
     #[test]
     fn default_backend_prefers_env_then_os() {

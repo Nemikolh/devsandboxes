@@ -66,6 +66,7 @@ fn lifecycle_argv(
         args.push(format!("SSH_AUTH_SOCK={sock}"));
     }
     args.push(container.into());
+    args.extend(crate::runtime::EXEC_UMASK.map(String::from));
     args.extend(argv);
     args
 }
@@ -102,6 +103,10 @@ mod tests {
                 "-e",
                 "SSH_AUTH_SOCK=/run/devsandbox/ssh-agent.sock",
                 "devsandbox-repo-abc1",
+                crate::runtime::SH,
+                "-c",
+                "umask 022 && exec \"$@\"",
+                "sh",
                 "sh",
                 "-c",
                 "echo hi",
@@ -121,7 +126,7 @@ mod tests {
         );
         assert_eq!(
             argv,
-            vec!["exec", "-w", "/workspaces/repository-1", "devsandbox-repo-abc1", "true"]
+            [&["exec", "-w", "/workspaces/repository-1", "devsandbox-repo-abc1"][..], &crate::runtime::EXEC_UMASK, &["true"]].concat()
         );
     }
 }

@@ -48,8 +48,9 @@ finds no daemon listening. A second daemon of the same build exits 0; one of
 a different build sends `Quit` to the running one and takes over
 (see [protocol.md](protocol.md#daemon-takeover)).
 
-It binds `devsbd.ctl`, `ssh-agent.sock` and `api.sock` (removing stale
-socket files first). Binding the agent socket fails in mount mode, where the
+It sets umask 022 ([why](../decisions.md#exec-umask)), then binds
+`devsbd.ctl`, `ssh-agent.sock` and `api.sock` (removing stale socket files
+first). Binding the agent socket fails in mount mode, where the
 host agent is bind-mounted at that path; the daemon then serves no agent
 streams and everything else as usual.
 

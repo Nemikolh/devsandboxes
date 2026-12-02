@@ -116,6 +116,15 @@ A container's env and `PATH` are untrusted and these execs often run as
 root, so scripts run with `SH` (`/bin/sh` by absolute path) and
 `fixed_path` (`PATH` pinned to `FIXED_PATH`).
 
+## Exec umask
+
+Instance execs run their command under `EXEC_UMASK` (`/bin/sh -c 'umask
+022 && exec "$@"'`): `commands::exec::exec_argv_with` (the CLI, the
+dashboard terminal, fleet `PTY` sessions, `run`'s probes) and
+`commands::run::lifecycle` both put it between the container and the
+command. `devsbd daemon` sets the same umask itself at start
+([why](decisions.md#exec-umask)).
+
 ## bounded
 
 `runtime::bounded::run`: a child with stdout capped (past the cap it is

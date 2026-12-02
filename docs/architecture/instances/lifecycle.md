@@ -171,8 +171,8 @@ passed the `run` boundary's checks when first given and aren't re-checked.
    `onCreateCommand`, `updateContentCommand`, `postCreateCommand`,
    `postStartCommand`, `postAttachCommand`, each via `exec` with the
    workspace as workdir, the recorded exec user (`remote_user`),
-   `exec_env` (the tool env and the plan's `HOME`, `remoteEnv`, `extra_env`) and the
-   ssh-agent socket. Then `progress` is cleared.
+   `exec_env` (the tool env and the plan's `HOME`, `remoteEnv`, `extra_env`), the
+   ssh-agent socket and umask 022 ([exec umask](../runtimes.md#exec-umask)). Then `progress` is cleared.
 
 ## GPUs
 

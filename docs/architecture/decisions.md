@@ -81,6 +81,26 @@ warn, fall back). Mechanism: [runtimes](runtimes.md).
 - Code: `runtime::Backend`, `runtime::Backend::supports_file_binds`,
   `runtime::Dockerlike`, `runtime::AppleContainer`
 
+## Exec umask
+
+Every exec devsandbox starts in an instance runs its command with umask
+022, and `devsbd daemon` sets 022 at start. Mechanism:
+[runtimes](runtimes.md#exec-umask).
+
+- Why: dockerd sets its own umask to 0, and `runc exec` only sets one when
+  the OCI spec carries it, which docker never does. When dockerd spawns
+  containerd itself (rootless docker), every exec inherits 0 while the
+  container's first process gets runc's 022, so files created in a shell,
+  by a lifecycle command or by an agent came out `0666`/`0777`, even on
+  the bind-mounted host side.
+- Rejected: `umask` in shell rc files (misses non-shell commands and
+  `sh -c` probes); host daemon configuration (out of devsandbox's reach);
+  keeping the inherited umask when it isn't 0 (the exec never chose it).
+  Service-container execs keep the runtime's umask, since a service image
+  may have no `/bin/sh`.
+- Code: `runtime::EXEC_UMASK`, `commands::exec::exec_argv_with`,
+  `commands::run::lifecycle`
+
 ## JSON output
 
 Every `--json` payload devsandbox defines is wrapped as

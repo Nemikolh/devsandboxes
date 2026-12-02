@@ -189,11 +189,23 @@ impl Bridges {
     }
 }
 
+fn set_umask(mask: u16) {
+    #[cfg(target_os = "linux")]
+    type ModeT = u32;
+    #[cfg(not(target_os = "linux"))]
+    type ModeT = u16;
+    unsafe extern "C" {
+        fn umask(mask: ModeT) -> ModeT;
+    }
+    unsafe { umask(mask.into()) };
+}
+
 fn caps_of(list: &[Attached]) -> Vec<(u32, Option<u32>)> {
     list.iter().map(|a| (a.hello_caps, a.mux.peer_caps())).collect()
 }
 
 pub fn run(hash: &str) -> io::Result<()> {
+    set_umask(0o022);
     fs::create_dir_all(DIR)?;
     let Some(_lock) = take_over(hash)? else {
         return Ok(());

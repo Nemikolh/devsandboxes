@@ -627,6 +627,11 @@ is frozen: no new work on it.
 - GPU count in the capacity report: unknown (`gpu.count` `null`) on any
   engine that isn't native Linux (a VM's or a remote engine's devices
   aren't seen here). `capacity::HostFacts::read`
+- Exec umask: execs devsandbox doesn't start (VS Code's own `docker exec`
+  and its servers, a plain `docker exec`) and service-container execs keep
+  the runtime's umask, 0 under rootless docker, so files they create are
+  world-writable. → [decisions](architecture/decisions.md#exec-umask);
+  `runtime::EXEC_UMASK`
 - Podman: `autostart = "runtime"` restarts at boot only with
   `podman-restart.service`, which devsandbox never installs.
   → [runtimes](architecture/runtimes.md); `autostart::restart_decision`

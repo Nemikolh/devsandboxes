@@ -416,6 +416,7 @@ pub(crate) fn exec_argv_with(
         args.push(format!("{key}={value}"));
     }
     args.push(instance.container.clone());
+    args.extend(crate::runtime::EXEC_UMASK.map(String::from));
     args.extend(command.iter().cloned());
     args
 }
@@ -478,6 +479,13 @@ mod tests {
         assert_eq!(service_exec_argv("c", &["psql".into()]), ["exec", "-i", "-t", "c", "psql"]);
     }
 
+    fn unwrapped(mut argv: Vec<String>) -> Vec<String> {
+        let at = argv.iter().position(|a| a == "devsandbox-repo-abc1").unwrap() + 1;
+        assert_eq!(argv[at..at + 4], crate::runtime::EXEC_UMASK);
+        argv.drain(at..at + 4);
+        argv
+    }
+
     #[test]
     fn argv_minimal() {
         let inst = instance();
@@ -488,6 +496,10 @@ mod tests {
                 "-w",
                 "/workspaces/repository-1",
                 "devsandbox-repo-abc1",
+                crate::runtime::SH,
+                "-c",
+                "umask 022 && exec \"$@\"",
+                "sh",
                 "ls",
             ]
         );
@@ -500,7 +512,7 @@ mod tests {
         inst.remote_env.insert("FOO".into(), "bar".into());
         inst.remote_env.insert("BAZ".into(), "qux".into());
         assert_eq!(
-            exec_argv_with(&inst, true, true, &["bash".into(), "-l".into()], false),
+            unwrapped(exec_argv_with(&inst, true, true, &["bash".into(), "-l".into()], false)),
             vec![
                 "exec",
                 "-i",
@@ -528,7 +540,7 @@ mod tests {
         inst.extra_env.insert("FOO".into(), "extra".into());
         inst.extra_env.insert("PR".into(), "42".into());
         assert_eq!(
-            exec_argv_with(&inst, false, false, &["ls".into()], false),
+            unwrapped(exec_argv_with(&inst, false, false, &["ls".into()], false)),
             vec![
                 "exec",
                 "-w",
@@ -551,7 +563,7 @@ mod tests {
         inst.remote_env.insert("FOO".into(), "bar".into());
         inst.ssh_auth_sock = Some("/run/devsandbox/ssh-agent.sock".into());
         assert_eq!(
-            exec_argv_with(&inst, false, false, &["ls".into()], false),
+            unwrapped(exec_argv_with(&inst, false, false, &["ls".into()], false)),
             vec![
                 "exec",
                 "-w",
@@ -572,7 +584,7 @@ mod tests {
         let mut inst = instance();
         inst.devsbd_arch = Some(crate::devsbd::Arch::X86_64);
         assert_eq!(
-            exec_argv_with(&inst, false, false, &["ls".into()], true),
+            unwrapped(exec_argv_with(&inst, false, false, &["ls".into()], true)),
             vec![
                 "exec",
                 "-w",
@@ -584,7 +596,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            exec_argv_with(&inst, false, false, &["ls".into()], false),
+            unwrapped(exec_argv_with(&inst, false, false, &["ls".into()], false)),
             vec!["exec", "-w", "/workspaces/repository-1", "devsandbox-repo-abc1", "ls"]
         );
     }
@@ -622,7 +634,7 @@ mod tests {
         let (i, t) = shell_flags(false, false, true);
         let shell: Vec<String> = SHELL_FALLBACK_CMD.iter().map(|s| s.to_string()).collect();
         let id = session_for(true, t, None, || ID.to_string()).unwrap();
-        let argv = exec_argv_with(&inst, i, t, &session_new_command(&id, &shell), false);
+        let argv = unwrapped(exec_argv_with(&inst, i, t, &session_new_command(&id, &shell), false));
         let mut want: Vec<String> = [
             "exec", "-i", "-t", "-w", "/workspaces/repository-1", "-u", "vscode", "-e", "FOO=bar",
             "devsandbox-repo-abc1", crate::devsbd::BIN, "session", "new", "--id", ID, "--",
@@ -634,8 +646,8 @@ mod tests {
         assert_eq!(argv, want);
         assert_eq!(session_attach_command(ID), [crate::devsbd::BIN, "session", "attach", ID]);
         let plain = ["exec", "-w", "/workspaces/repository-1", "-u", "vscode", "-e", "FOO=bar", "devsandbox-repo-abc1", crate::devsbd::BIN, "session"];
-        assert_eq!(session_argv(&inst, &["ls"]), [&plain[..], &["ls"][..]].concat());
-        assert_eq!(session_argv(&inst, &["rm", ID]), [&plain[..], &["rm", ID][..]].concat());
+        assert_eq!(unwrapped(session_argv(&inst, &["ls"])), [&plain[..], &["ls"][..]].concat());
+        assert_eq!(unwrapped(session_argv(&inst, &["rm", ID])), [&plain[..], &["rm", ID][..]].concat());
     }
 
     #[test]
