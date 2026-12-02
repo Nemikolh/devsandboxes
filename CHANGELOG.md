@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0
 
 Package caches are now per instance by default, so no sandbox can plant code in another's installs, and the daemon keeps a package store of its own so new instances still install npm and crates.io packages warm, placed instances included. GitHub reads are fenced too: under a gh claim, GraphQL and REST answers come back with private repos outside the sandbox's fence removed. Features can declare endpoints that a client reaches with `devsandbox endpoint`, the first step toward background agents. Instances that relied on a shared cache need `scope = "global"` to share it again.
 
