@@ -26,22 +26,32 @@ not even the login's front channel touches the sandbox.
 
 ## The agents
 
-Seen in public docs and client code; each is a spike item before its
-claim is written.
+Spiked against Claude Code 2.1.336 (run offline against a fake proxy)
+and Codex `rust-v0.173.0` (its source); zidane's column is from its own
+code, not spiked.
 
 | | Claude Code | Codex | zidane |
 |---|---|---|---|
-| model upstream | `api.anthropic.com` | `chatgpt.com/backend-api/codex` (ChatGPT login), `api.openai.com` (key) | both, per provider |
-| login | browser OAuth, code pasted back; `setup-token` (long-lived, no refresh) | browser OAuth (callback on `localhost:1455`) or `--device-auth` | browser OAuth per provider |
-| token endpoints | `platform.claude.com/v1/oauth/token` (moved from `console.anthropic.com`; `auth.claude.com` documented) | `auth.openai.com/oauth/token`, rotating refresh tokens | Anthropic's and OpenAI's |
-| where it keeps tokens | `$CLAUDE_CONFIG_DIR/.credentials.json`, or `CLAUDE_CODE_OAUTH_TOKEN` | `$CODEX_HOME/auth.json` (`id_token`, `access_token`, `refresh_token`, `account_id`) | `credentials.json` in its config dir |
-| decodes its tokens | no | `chatgpt_account_id` from the JWT, `ChatGPT-Account-Id` header | ChatGPT's, as Codex |
-| routes that mint a real secret | `api/oauth/claude_cli/create_api_key` | the token exchange for an API key (`requested_token=openai-api-key`) | none seen |
-| transport | SSE | a WebSocket per response, HTTP fallback | SSE |
+| model upstream | `api.anthropic.com` (a turn needs only `POST /v1/messages`) | `chatgpt.com/backend-api/codex` (ChatGPT login), `api.openai.com` (key) | both, per provider |
+| login | browser OAuth: opens a URL redirecting to `localhost:<random>/callback`, prints a paste one (`platform.claude.com/oauth/code/callback`, pasted back as `code#state`), both with one challenge and `state`; `setup-token` (`user:inference`, 1 year, no refresh) | browser OAuth (callback on `127.0.0.1:1455`, falling back to 1457, `state` checked) or `--device-auth` (`device_auth_id` and `user_code`; the poll returns a code and a server-generated `code_verifier`) | browser OAuth per provider |
+| authorize endpoints | `claude.com/cai/oauth/authorize`, `platform.claude.com/oauth/authorize`, `claude.ai/oauth/authorize` behind a flag | `auth.openai.com/oauth/authorize` | Anthropic's and OpenAI's |
+| token endpoints | `platform.claude.com/v1/oauth/token`, JSON bodies; revoke at `platform.claude.com/v1/oauth/token/revoke` | `auth.openai.com/oauth/token` (code exchange form, refresh JSON), rotating refresh tokens; revoke at `auth.openai.com/oauth/revoke` | Anthropic's and OpenAI's |
+| where it keeps tokens | `.credentials.json` (key `claudeAiOauth`, `mcpOAuth` beside it) in `CLAUDE_SECURESTORAGE_CONFIG_DIR` > `CLAUDE_CONFIG_DIR` > `~/.claude`, or `CLAUDE_CODE_OAUTH_TOKEN` | `$CODEX_HOME/auth.json` (`tokens.{id_token, access_token, refresh_token, account_id, oauth_provenance}`, `OPENAI_API_KEY`, `last_refresh`) | `credentials.json` in its config dir |
+| decodes its tokens | no (only the `sk-ant-oat` prefix) | both JWTs, unsigned: `exp` and the `https://api.openai.com/auth` claims (an unparsable `id_token` fails `auth.json`); `chatgpt-account-id` header from `account_id` | ChatGPT's, as Codex |
+| routes that mint a real secret | `api.anthropic.com/api/oauth/claude_cli/create_api_key` (Console logins only) | the token exchange for an API key (`requested_token=openai-api-key`, browser login, kept as `OPENAI_API_KEY`); `chatgpt.com/backend-api/accounts/switch-workspace-token` (a real access token); the device poll's `code_verifier` | none seen |
+| transport | SSE | one WebSocket per session, SSE only after a `426` on the upgrade; zstd request bodies | SSE |
+| proxy and CA | `HTTPS_PROXY` and `https_proxy` (lowercase wins), `NODE_EXTRA_CA_CERTS`; no pinning | the `HTTPS_PROXY` family (HTTP and WebSocket), `CODEX_CA_CERTIFICATE` (else `SSL_CERT_FILE`); no pinning | not spiked |
 
-Base-URL mode (`ANTHROPIC_BASE_URL`) turns off Claude Code's first-party
-features (Remote Control among them), so every agent's model provider is
-claimed in intercept mode: the destination stays the provider's host.
+Unverified: Anthropic's server-side token prefixes (`sk-ant-oat01-`,
+`sk-ant-ort01-`) and lifetimes, so leak detection matches `sk-ant-`;
+Codex's TLS backend without a CA env.
+
+Base-URL mode (`ANTHROPIC_BASE_URL` on any host but `api.anthropic.com`)
+turns off Claude Code's first-party features (Remote Control among
+them), and its OAuth URLs can't be pointed outside Anthropic's own
+(`CLAUDE_CODE_CUSTOM_OAUTH_URL` takes an allowlist), so every agent's
+model provider is claimed in intercept mode: the destination stays the
+provider's host.
 
 ## Brokered login
 
@@ -49,22 +59,30 @@ The tool runs its own login. devsandbox holds the parts that make it
 redeemable.
 
 1. **The front channel goes through the host.** The tool opens the
-   authorize URL with `xdg-open` (the helper's opener, `open::decide`,
-   to the host, `serve::opens::route`). For a URL on a provider claim's
-   authorize endpoint, the host records the instance, the sandbox's
-   `code_challenge` and `state`, makes a verifier of its own and opens
-   the URL with its challenge in place of the sandbox's. The code the
-   provider issues is bound to the host's verifier: whoever reads it in
-   the sandbox (a pasted code, a callback) can't redeem it.
+   authorize URL with `$BROWSER` or `xdg-open` (the helper's opener,
+   `open::decide`, to the host, `serve::opens::route`). For a URL on a
+   provider claim's authorize endpoint, the host records the instance,
+   the sandbox's `code_challenge` and `state`, makes a verifier of its
+   own and opens the URL with its challenge in place of the sandbox's.
+   The code the provider issues is bound to the host's verifier: whoever
+   reads it in the sandbox (a pasted code, a callback) can't redeem it.
+   Claude Code's opened URL redirects to `localhost:<random>/callback`,
+   which the host's browser can't reach, so the rewrite also replaces
+   its `redirect_uri` with the paste callback
+   (`platform.claude.com/oauth/code/callback`); with no callback, Claude
+   Code falls back to the paste flow and exchanges with that one.
 2. **The exchange goes through the broker.** The tool posts the code and
    its own verifier to the token endpoint, intercepted. The broker finds
    the flow by `S256(verifier)` among the instance's recorded challenges
    (another instance's flow reads as none), swaps in the host's verifier,
    and forwards. A code exchange matching no recorded flow is refused: a
    code from the attacker's own browser, its own PKCE pair, never reaches
-   the store. So is a URL opened outside the opener (copied by hand): the
-   refusal says to open it through the tool's link, or to use `devsandbox
-   login`.
+   the store. A URL opened outside the opener (copied by hand) isn't
+   caught that way: Claude Code's printed URL carries the same challenge
+   as the opened one, so its exchange matches the recorded flow and the
+   provider answers the swapped verifier with `invalid_grant`. A refusal
+   saying to open it through the tool's link, or to use `devsandbox
+   login`, needs another signal (*Open questions*).
 3. **The home confirms before it stores.** The tokens are held, not
    stored, until the user confirms on the home (or an approver, step 4b):
    a permission request of its own kind showing the instance, the target
@@ -78,10 +96,14 @@ redeemable.
    token response rewritten: `access_token`, `refresh_token` and
    `id_token` become phantoms of the instance (*Phantoms*), `expires_in`
    kept. The tool writes them where it always does.
-5. **Device flow** is the same with the device code: the broker rewrites
-   the device authorization response so `device_code` is a phantom, the
-   user code shown as is, and swaps it back on each poll. The sandbox
-   never holds a device code it could poll with.
+5. **Device flow**: OpenAI's has no `device_code`. The broker rewrites
+   the user-code response so `device_auth_id` is a phantom, the user
+   code shown as is, and swaps it back on each poll. A successful poll
+   returns an authorization code and a server-generated `code_verifier`;
+   the broker rewrites both to phantoms and swaps them back on the
+   exchange. The host can't hold a verifier of its own there. The
+   sandbox never holds a handle it could poll with, nor a code and
+   verifier it could redeem.
 6. **Refresh** is answered by the broker, never forwarded: a refresh
    grant carrying the instance's phantom refresh token gets fresh
    phantoms (a JWT phantom with a fresh `iat`/`exp`), and the home
@@ -90,14 +112,15 @@ redeemable.
    holder: the home.
 
 What the sandbox holds at every point: its `code_challenge` and
-verifier (useless without the host's), a code or device code it can't
+verifier (useless without the host's), a code or device handle it can't
 redeem, then phantoms.
 
 **Fail closed.** A provider claim lists its auth hosts (authorize, token,
 device, registration, revoke, as hosts, not paths). An instance with
 that provider granted gets every connection to them intercepted; a
 request there that the claim doesn't name (an endpoint that moved, a new
-grant type) is refused rather than forwarded. A token-shaped value (the
+grant type) is refused rather than forwarded, in OAuth's
+`{error, error_description}` shape. A token-shaped value (the
 provider's prefixes, its issuer's JWTs) in a response the broker didn't
 rewrite, or in a tool's token file `devsbd` watches, is a leak: logged,
 the credential flagged, the instance told. A client that ignores the
@@ -107,26 +130,37 @@ redeemable secret is in the sandbox to send, not that nothing leaves.
 **Deny by default.** A provider claim's scope table allows the model
 routes, the token endpoint's brokered grants, and the reads its client
 needs to start (account, usage, models); everything else on its hosts is
-denied. Routes that mint a credential (`create_api_key`, the API-key
-token exchange) or revoke one (a revoke endpoint the broker would sign
-with the real token) are `never`: a logout revokes the instance's
-phantoms locally.
+denied. Routes that mint a credential (`create_api_key` on the model
+host, the API-key token exchange, `switch-workspace-token`) or revoke
+one (a revoke endpoint the broker would sign with the real token) are
+`never`: a logout revokes the instance's phantoms locally. A call to a
+model host carrying no phantom stays uninjected: a user's own key
+passes.
 
 ## Provider claims belong to devsandbox
 
 Two agents in one sandbox (Claude Code and zidane) would both claim
 `api.anthropic.com` in intercept mode, which `run` refuses. So the
 provider claims (`anthropic`, `chatgpt`, `mcp:<server>`) ship in
-devsandbox, and an agent feature names the one it uses with its own
-wiring: the env var or token file the phantoms go to, its format, the
-phantom prefix. Several agent features share one provider claim, one
-wiring each; "one feature per instance claims a credential"
+devsandbox, and an agent feature wires the one it uses through
+`customizations.devsandbox.credentials.<builtin-kind>`, with
+wiring-only fields: the env var or token file the phantoms go to, the
+CA env. A pinned field there is refused, and so is a feature's own
+claim on a built-in's kind or host, at parse. The built-in claim owns
+the phantom prefix: one phantom per credential per instance, so
+wirings can't each pick one. Several agent features share one provider
+claim, one wiring each; "one feature per instance claims a credential"
 (credential-broker, `credentials.toml`) becomes one claim, many wirings.
+The claim contract's living doc is
+`docs/architecture/credentials/providers.md`.
 
 - A built-in claim is the home's own code, so its version (still the
-  hash of its pinned part, `Claim::version`) needs no separate approval;
-  a release that changes it changes the version, and instances pin the
-  one they ran with, as today.
+  hash of its pinned part, `Claim::version`) is recorded approved in
+  `credentials.toml` at `run` and `login`, with no prompt; a release
+  that changes it changes the version, and instances pin the one they
+  ran with, as today.
+- `anthropic` is OAuth only (`setup-token` or a login, sent as
+  `Bearer`): no `sk-ant-api` keys.
 - A provider is opt-in per credential at the home: a credential is
   granted to profiles, and an `anthropic` credential from a consumer plan
   carries a note at `devsandbox login` and at the confirmation that its
@@ -135,12 +169,15 @@ wiring each; "one feature per instance claims a credential"
 - `devsandbox login` on a provider claim runs the same claim data on the
   host (`Login::Browser`, `Login::Device`) for the strict path, or takes a
   paste (Claude Code's `setup-token`, a static credential with no
-  refresh).
+  refresh). OpenAI's logins (a fixed-port browser callback, a non-RFC
+  device flow) get a dedicated `Login` variant: an accepted exception
+  to "a provider is claim data".
 
 ## Phantoms
 
 Tokens arrive mid-life, so phantoms do too: per instance, per credential,
-one phantom per token kind (access, refresh, id, device code), minted at
+one phantom per token kind (access, refresh, id, device handle, device
+code and verifier), minted at
 the exchange, kept on the instance with the rest (credential-broker,
 *Phantoms*) and dropped at `rm`, a re-login replacing them. A JWT-shaped
 phantom copies the real token's non-secret claims (the account id, plan,
@@ -148,20 +185,22 @@ phantom copies the real token's non-secret claims (the account id, plan,
 table like any phantom. Each instance's agent config dir is its own (a
 `${devcontainerId}` volume), so no instance reads another's phantoms:
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, zidane's config and state dirs.
+Phantom files may be written under those per-instance mounts.
 
 ## Streams and transports
 
 - Responses (SSE) pass through unbuffered; a hop home adds to the first
   byte only. A stream cut mid-response ends with an error event in the
   provider's shape and its transient type (Anthropic's
-  `overloaded_error`), never a hang. A home upgrade cuts every in-flight
-  turn until the broker keeps open streams across a handoff
-  (credential-broker, *Open questions*): that handoff comes before model
-  traffic is brokered by default.
-- Codex streams each response over a WebSocket and falls back to HTTP
-  when the upgrade is refused; some refusal shapes make it retry first.
-  The broker refuses `Upgrade` today: the spike decides between a fast
-  `426` and brokering the WebSocket.
+  `overloaded_error`), never a hang. A home upgrade keeps in-flight turns
+  through the drain handoff's lame duck, but under a managed daemon
+  ([status](../../status.md)).
+- Codex opens one WebSocket per session (prewarmed at start, reused
+  across turns); a `426` on the upgrade switches it to SSE for the rest
+  of the session. A refused connection makes a turn retry forever;
+  other failures fall back after about five retries. Its request bodies
+  are zstd-compressed. The broker refuses `Upgrade` today: the choice is
+  a `426` or brokering the WebSocket (permessage-deflate offered).
 
 ## Metering
 
@@ -247,7 +286,7 @@ read it as a crash.
 |---|---|
 | `devsandbox login` on the home only, the sandbox's own logins refused (the previous design) | kept as the strict path; as the only path it needs a login per tool in devsandbox and a host step users don't expect |
 | capture the tokens of a login the tool runs, as is | no: the sandbox holds a redeemable code and verifier and has direct egress, so it can redeem first at any time it triggers a login (a refresh token for good), or plant its own account at the home for every instance of the profile |
-| brokered login: the host's PKCE verifier, a phantom device code, the home's confirmation | chosen: nothing redeemable in the sandbox, no per-tool login code |
+| brokered login: the host's PKCE verifier, a phantom device handle, the home's confirmation | chosen: nothing redeemable in the sandbox, no per-tool login code |
 | `devsandbox login` running the tool's OAuth client on the host | the strict path only: for Claude Code it presents Claude Code's client from another program |
 | pasted long-lived tokens (`setup-token`) | kept for `devsandbox login`: no refresh, so a static credential |
 | agent features own their provider claims | no: two agents in one sandbox collide on one intercepted upstream |
@@ -259,20 +298,26 @@ read it as a crash.
 
 Broker steps in brackets.
 
-1. **Built-in provider claims.** `anthropic` and `chatgpt` in devsandbox
-   (auth hosts, model routes, deny by default, `never` routes), agent
-   features naming one with their wiring, one claim many wirings at
-   `run`; per-instance agent config dirs in the claude-code, codex and
-   zidane features; `devsandbox login` on them: a pasted `setup-token`
-   for `anthropic`, the browser and device logins for `chatgpt`. Fail closed on
-   the auth hosts, every brokered grant refused for now.
-2. **Brokered login.** The opener's PKCE swap and recorded flows, the
-   exchange with the host's verifier, the login confirmation (a new
-   permission request kind), the store from the exchange, phantoms minted
-   mid-life and the token response rewritten; the device flow's phantom
-   device code.
-3. **Phantom refresh and JWT phantoms.** Refresh grants answered by the
-   broker; JWT-shaped phantoms for `chatgpt`; Codex's WebSocket spike.
+1. **Built-in `anthropic`.** The built-in claim registry and the
+   `anthropic` claim (auth hosts fail closed, model routes, deny by
+   default, `never` routes), agent features wiring it, one claim many
+   wirings at `run`, phantom files on per-instance mounts; `devsandbox
+   login` with the pasted `setup-token`; per-instance agent config dirs
+   in the claude-code and zidane features (outside this repo). Every
+   brokered grant refused for now.
+2. **Brokered login**, for `anthropic` first. The opener's PKCE swap,
+   `redirect_uri` rewrite and recorded flows, the exchange with the
+   host's verifier, the login confirmation (a new permission request
+   kind), the store from the exchange, phantoms minted mid-life and the
+   token response rewritten.
+3. **`chatgpt`, JWT phantoms and phantom refresh.** The `chatgpt` claim
+   and the codex feature's per-instance config dir; its browser and
+   device logins with their `Login` variant, the device flow's phantom
+   `device_auth_id` and rewritten poll; JWT-shaped phantoms; refresh
+   grants answered by the broker; the WebSocket decision. Together,
+   since Codex can't use a `chatgpt` credential before JWT phantoms: a
+   plain phantom `id_token` doesn't parse, `auth.json` needs
+   `account_id`, and its refresh is refused by fail closed.
 4. **Leak detection.** Token shapes in unrewritten responses and in the
    tools' token files.
 5. **Structured refusals in the agents**, `devsbd access wait`, the
@@ -284,16 +329,12 @@ Broker steps in brackets.
 8. **The live config**: the old shared tokens revoked and deleted from
    `shared-volumes` on every host.
 
-Before 2 lands for model traffic: the broker's drain handoff
-(credential-broker, *Open questions*).
-
 ## Open questions
 
-- Claude Code's paste flow: does its pasted code carry `state` it checks
-  against the URL it made (the host's rewrite leaves `state` alone, so it
-  should pass)? Verified in the spike, per client.
-- Codex's browser login redirects to `localhost:1455` in the host's
-  browser, which isn't the container: device flow only, or a host-side
-  callback forwarded into the instance?
+- A Claude Code URL opened by hand carries the recorded challenge: what
+  signal tells its exchange apart, for a clear refusal?
+- Codex's brokered browser login redirects to the sandbox's
+  `127.0.0.1:1455` from the host's browser: forward that callback into
+  the instance, or broker the device flow only?
 - Per-instance settings drift from each other: should agents read their
   settings from a read-only host file apart from their writable state?
