@@ -940,9 +940,11 @@ name or id there; this host's `state.toml` is not read): the daemon opens
 an `ENDPOINT` stream to it over its link, direct else routed
 ([fleet.md](../architecture/daemon/fleet.md#endpoint)), and the member
 answers it if it lends the instance to this host, as for a `PTY`. The
-member writes the caller line. A stopped instance there answers
-`not-running` whatever `start` says. A client hanging up while the
-member's answer is pending drops the open. Its refusals come back with
+member writes the caller line. A stopped instance there is woken as a
+local one is (by the member, with its own env, unless `start: false`),
+the answer held meanwhile. A client hanging up while the member's answer
+is pending drops the open (the member's wake drops it too; a start runs
+to its end). Its refusals come back with
 their codes, the message prefixed `<machine>: `.
 
 Result: `{"ok": true}`, and from then on the connection is no longer JSON

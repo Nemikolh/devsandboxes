@@ -64,7 +64,11 @@ into that socket's (or command's stdio) byte stream
   its failures mapped by `endpoint_open::refusal` (no bridge is
   `not-running`).
 - No bridge and `start` (the default): `endpoint_open::open_waking` wakes
-  the instance, through `daemon::OpenWake`. Under a per-instance lock
+  the instance, through `daemon::open_woken` and its `daemon::OpenWake`,
+  the one wake both a local open and a fleet `ENDPOINT` stream use
+  (`daemon::Wakes` gives each its request id, verb label, log prefix and
+  hang-up probe: the client's connection here, the origin's stream
+  there). Under a per-instance lock
   (`Shared::waking`, so two racing opens start it once) it asks the
   runtime whether the container runs (`endpoint_open::needs_start`); a
   running one is only waited for, never started again (that would rerun
@@ -72,12 +76,15 @@ into that socket's (or command's stdio) byte stream
   client's (`verbs::parse` + `verbs::serve`: its subprocess, spool files
   and `serve.log` lines), from the instance's `config_dir`, with the
   daemon's env (`Shared::peer_env`: an endpoint client sends none).
-  `daemon::WakePeer` stands for the connection: it sends no `output` or
+  `daemon::WakePeer` stands for the opener: it sends no `output` or
   `progress` (nothing may precede the answer on what becomes a byte
   stream), and a hang-up doesn't cancel the start, it only drops the
   open. Once the peer left, `WakePeer::hung_up` sleeps its tick per check
   (the peer's EOF would answer at once, a spin), and a drain still reads
-  as a hang-up, so the verb goes to the successor like any other. Then the host poll is asked to reconcile the container's bridge
+  as a hang-up, so the verb goes to the successor like any other: both
+  `WakePeer::hung_up` and `OpenWake::gone` check `Shared::draining`
+  before the probe, since a fleet stream isn't one of the connections a
+  drain shuts. Then the host poll is asked to reconcile the container's bridge
   (`Bridging::reconcile_now` / `wait_ready`, as `bridges.ensure`), retried
   `endpoint_open::RETRY` apart until `endpoint_open::BRIDGE_WAIT`, and the
   endpoint opened over it. The start failing is `failed`; no bridge by
@@ -102,7 +109,8 @@ into that socket's (or command's stdio) byte stream
   (`fleet::endpoint::read_answer`, never past its newline: the endpoint's
   bytes follow it), polling the client's connection for a hang-up between
   ticks (a hang-up drops the open, answering nothing). The member gates
-  it, writes the caller line and splices its end
+  it, wakes a stopped instance as above unless `start` is false (its own
+  start, with its own env), writes the caller line and splices its end
   ([fleet.md](fleet.md#endpoint)); its refusal is relayed with its code
   (`fleet::endpoint::relayed`); no link or route up is `failed`
   (`<machine>: unreachable: …`); the stream closed before any answer

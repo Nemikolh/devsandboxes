@@ -1,7 +1,7 @@
 # Background agents
 
-Status: agreed; phases 1 (local endpoints) and 1b (any agent) shipped,
-phase 2 next. Phase 1
+Status: agreed; phases 1 (local endpoints), 1b (any agent) and 2
+(endpoints over the fleet) shipped, phase 3 next. Phase 1
 lives in [client-server](../../architecture/daemon/client-server.md)
 (*Endpoint streams*), the API reference's *Endpoints*, the helper's
 [protocol](../../architecture/helper/protocol.md) (*Endpoints*) and
@@ -187,10 +187,17 @@ feature (a command endpoint), zidane's endpoint once its server exists.
 
 ### Phase 2: endpoints over the fleet
 
-`ENDPOINT` as a routed stream's inner channel (`lent::Channel`,
-`route::channel_byte` / `channel_of`, `Header::check`, a
-`Shared::serve_channel` arm, link caps), gated like `PTY`
-(`fleet::pty::gate`); `devsandbox endpoint <machine>/<instance> <name>`.
+Shipped: `ENDPOINT` as a fleet link channel and a routed stream's inner
+channel, served by the instance's host (gated like a `PTY`, the caller
+line its own, a stopped instance woken), opened by the user's daemon on
+`endpoint.open {machine}` and by `devsandbox endpoint
+<machine>/<instance> <name>`. It lives in fleet
+([ENDPOINT](../../architecture/daemon/fleet.md#endpoint)),
+client-server (*Endpoint streams*), the API reference's *Endpoints*, and
+the daemon decisions
+[Endpoints over the fleet](../../architecture/daemon/decisions.md#endpoints-over-the-fleet)
+and *Endpoint caller line*. Parked: a machine endpoint's stream ends
+when a drain stops the link it rides ([status](../../status.md)).
 
 ### Phase 3: agent to agent
 

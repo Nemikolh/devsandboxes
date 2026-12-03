@@ -856,10 +856,10 @@ export interface EndpointOpenParams {
    * fleet link (direct, else routed) when the member lends it; its refusals come back with their codes,
    * no link or route up is `failed` (`<machine>: unreachable: …`), so is a stream closed unanswered (a
    * member that doesn't serve endpoints, or its link or daemon gone), and a stopped instance there is
-   * `not-running` (no start).
+   * started by the member, as a local one is here.
    */
   machine?: string;
-  /** Start a stopped instance first and wait for its helper (default `true`); `false` answers `not-running`. Ignored with `machine`. */
+  /** Start a stopped instance first and wait for its helper (default `true`); `false` answers `not-running`. With `machine`, the member starts it, with its own env. */
   start?: boolean;
 }
 
@@ -2234,7 +2234,7 @@ export interface ApiMethods {
    * `no-endpoint` lists the declared names. A stopped instance is started first (the request held, up to
    * the start plus 60 s for its helper) unless `start: false`; `not-running` without a live bridge then.
    * With `machine`, the member's instance over the fleet: the member writes the caller line and answers
-   * with the same codes; a stopped instance on a machine answers `not-running`; a member that
+   * with the same codes; a stopped instance on a machine is started there unless `start: false`; a member that
    * doesn't serve endpoints, or a link or daemon gone before answering, is `failed`.
    */
   'endpoint.open': { params: EndpointOpenParams; result: OkResult };

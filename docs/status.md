@@ -16,8 +16,10 @@ limitation means editing this file in the same commit.
   from zidane's GUI through instance endpoints. Built: local endpoints
   (phase 1: feature-declared, `endpoint.open`, `devsandbox endpoint`,
   wake on open; `caller: none` endpoints; command endpoints; `endpoint
-  --listen`). Next: endpoints over the fleet, then agent-to-agent
-  reads. → [plan](plans/active/background-agents.md)
+  --listen`) and endpoints over the fleet (phase 2: `devsandbox endpoint
+  <machine>/<instance>`, `endpoint.open {machine}`, woken there too).
+  Next: agent-to-agent reads (phase 3).
+  → [plan](plans/active/background-agents.md)
 - **instances** (caches): the package cache for `go` (proxy.golang.org)
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
@@ -736,12 +738,23 @@ is frozen: no new work on it.
 - Unix-only: the daemon and everything that needs it (dashboard, `api`,
   `machine`, `port`, `-d`, `--machine`, the ssh-agent relay). Off unix,
   verbs run in the CLI process. → [platform support](architecture/daemon/platform-support.md)
-- An `endpoint.open` that wakes a stopped instance runs its `start` with
-  the daemon's env, not the client's (an endpoint client sends none), and
-  never signs a changed config on the authority; the client sees no
+- An `endpoint.open` that wakes a stopped instance, local or on a
+  machine (there the member's daemon starts it for the fleet stream),
+  runs its `start` with that daemon's env, not the client's (an endpoint
+  client sends none), and never signs a changed config on the authority; the client sees no
   progress while it waits, and a running instance whose helper never
   comes up answers `not-running` only after `endpoint_open::BRIDGE_WAIT`.
   → [client-server](architecture/daemon/client-server.md); `OpenWake::ensure_started`
+- A machine endpoint's stream rides a fleet link, so it ends when a
+  drain on either host stops that link (each daemon drops the links it
+  dials at a drain; one the other end dials outlives it), unlike a local
+  one, which its bridge's hold keeps through the lame duck. Parked with
+  the fleet links kept at a drain, above.
+  → [client-server](architecture/daemon/client-server.md#endpoint-streams); `machines::service::Machines`
+- An `ENDPOINT` stream closed before any answer byte is `failed` with a
+  hedged message: a member too old to advertise `caps::ENDPOINT` and a
+  link or daemon gone mid-open look the same to the origin.
+  → `fleet::endpoint::unanswered`
 - An endpoint stream ends when both directions do: a client that closes
   while the endpoint server ignores EOF and stays silent leaves the
   splice waiting until the server writes or closes.

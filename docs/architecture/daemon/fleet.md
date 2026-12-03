@@ -3434,6 +3434,20 @@ origin learns why; the origin's own route socket answers the same way,
   helper's request then come from `endpoint_open::target`, the local
   `endpoint.open`'s resolution (`no-endpoint`, the exec context of a
   command endpoint).
+- **The wake**: `endpoint::serve` opens through the `open` the daemon
+  injects (`Shared::serve_channel`: `daemon::open_woken`, the local
+  `endpoint.open`'s), so a stopped instance (no bridge) is woken as a
+  local one is ([client-server.md](client-server.md#endpoint-streams)):
+  started with this host's env (`Shared::peer_env`) from its recorded
+  root unless the request's `start` is false (then `not-running`), the
+  answer held until its bridge is up within `endpoint_open::BRIDGE_WAIT`.
+  The start is this host's own whatever the peer's trust: the gate
+  already found the instance lent. The origin's hang-up (its stream
+  readable at EOF, `daemon::hung_up`: it sends nothing before the answer)
+  ends the wait: no answer, the stream closed, `fleet: endpoint <name> of
+  <instance> for <peer>: the origin left before its answer` logged. A
+  drain on this host ends a pending wake the same way (`Shared::draining`,
+  checked before the probe), the start left to the successor.
 - **The caller** is `Caller::User`, written by this daemon: a socket
   endpoint that takes the line gets `caller.line()` before any of the
   origin's bytes (`Endpoint::writes_caller_line`), a command endpoint
@@ -3446,8 +3460,7 @@ origin learns why; the origin's own route socket answers the same way,
   `internal`; the helper's refusals mapped by `endpoint_open::refusal`). After `ok` the
   stream is spliced to the endpoint (`endpoint_open::splice`) until both
   directions end; after an error it closes, so the origin sends nothing
-  past its request before reading the answer. A stopped instance (no
-  bridge) answers `not-running`, whatever `start` says. The open logs
+  past its request before reading the answer. The open logs
   `fleet: endpoint <name> of <instance> for <peer>, caller user`, a
   refusal `fleet: refused endpoint <name> of <instance> for <peer>: <why>`.
 - **The origin** is the user's daemon, on a local client's

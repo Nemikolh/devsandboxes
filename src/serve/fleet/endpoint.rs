@@ -12,8 +12,12 @@
 //! so the origin sends nothing past its request before the answer (bytes
 //! left unread reset the stream, the answer with it).
 //! The caller is this daemon's (`Caller::User`, its line written here when
-//! the endpoint takes one), never anything the origin sent. A stopped
-//! instance answers `not-running`. Everything but [`serve`] is pure.
+//! the endpoint takes one), never anything the origin sent. [`serve`]'s
+//! `open` (the daemon's: `endpoint_open::open_waking`, as for a local
+//! open) wakes a stopped instance unless the request's `start` is false;
+//! the origin hanging up meanwhile (its stream readable at EOF: it sends
+//! nothing before the answer) drops the open, unanswered. Everything but
+//! [`serve`] is pure.
 //!
 //! [`refuse`] answers a stream nothing here can open (no bridges, no route
 //! to its destination) the same way, its request read first.
@@ -36,7 +40,7 @@ use crate::endpoints::Caller;
 use crate::serve::api::ApiError;
 use crate::serve::endpoint::Stream;
 use crate::serve::endpoint_open::{self, Target};
-use crate::serve::helper::{EndpointError, HelperClient};
+use crate::serve::helper::EndpointError;
 use crate::state::State;
 
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
@@ -192,13 +196,31 @@ pub fn refuse(link: Stream, e: &ApiError) {
     let _ = link.shutdown(Shutdown::Both);
 }
 
-pub fn serve(link: Stream, helper: &HelperClient, files: &Files, peer: &Peer, host_agent: bool, log: fn(&str)) {
+pub type Gone<'a> = &'a dyn Fn(Duration) -> bool;
+
+pub fn serve(
+    link: Stream,
+    files: &Files,
+    peer: &Peer,
+    host_agent: bool,
+    open: impl FnOnce(&Target, Caller, Gone) -> Result<Option<Conn>, ApiError>,
+    log: fn(&str),
+) {
     let request = awaited_request(&link);
     let what = match &request {
         Ok(req) => format!("{} of {}", req.name.escape_debug(), req.instance.escape_debug()),
         Err(_) => "? of ?".into(),
     };
-    let opened = request.map_err(ApiError::invalid).and_then(|req| open(&req, helper, files, peer, host_agent, log));
+    let opened = request.map_err(ApiError::invalid).and_then(|req| open_gated(&req, &link, files, peer, host_agent, open, log));
+    let opened = match opened {
+        Ok(None) => {
+            log(&format!("fleet: endpoint {what} for {}: the origin left before its answer", peer.name));
+            let _ = link.shutdown(Shutdown::Both);
+            return;
+        }
+        Ok(Some(endpoint)) => Ok(endpoint),
+        Err(e) => Err(e),
+    };
     let answer = opened.as_ref().map(|_| ()).map_err(Clone::clone);
     match &answer {
         Ok(()) => log(&format!("fleet: endpoint {what} for {}, caller user", peer.name)),
@@ -215,7 +237,15 @@ pub fn serve(link: Stream, helper: &HelperClient, files: &Files, peer: &Peer, ho
     }
 }
 
-fn open(req: &Request, helper: &HelperClient, files: &Files, peer: &Peer, host_agent: bool, log: fn(&str)) -> Result<Conn, ApiError> {
+fn open_gated(
+    req: &Request,
+    link: &Stream,
+    files: &Files,
+    peer: &Peer,
+    host_agent: bool,
+    open: impl FnOnce(&Target, Caller, Gone) -> Result<Option<Conn>, ApiError>,
+    log: fn(&str),
+) -> Result<Option<Conn>, ApiError> {
     let state = State::load_at(&files.state).map_err(|e| ApiError::failed(format!("{e:#}")))?;
     let (reach, warning) = Reach::load(files, peer.fleet_root.as_deref());
     if let Some(w) = warning {
@@ -223,20 +253,24 @@ fn open(req: &Request, helper: &HelperClient, files: &Files, peer: &Peer, host_a
     }
     let target = gate(req, &state, &reach, host_agent)?;
     let caller = Caller::User;
-    let mut endpoint = helper.open_endpoint(&target.container, &target.request(caller)).map_err(|e| endpoint_open::refusal(&target, &e))?;
+    let gone = |tick: Duration| crate::serve::daemon::hung_up(link, tick);
+    let Some(mut endpoint) = open(&target, caller, &gone)? else { return Ok(None) };
     if target.endpoint.writes_caller_line() {
         endpoint
             .write_all(caller.line().as_bytes())
             .map_err(|e| endpoint_open::refusal(&target, &EndpointError::Io(e)))?;
     }
-    Ok(endpoint)
+    Ok(Some(endpoint))
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::serve::helper::HelperClient;
     use crate::devsbd::proto::caps;
     use crate::serve::helper::tests::{Fake, log, logged, respond};
     use crate::worker_policy::Trust;
@@ -406,14 +440,68 @@ mod tests {
         World { dir, root, state }
     }
 
+    const ALL: u32 = caps::RPC | caps::ENDPOINT | caps::ENDPOINT_COMMAND;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Bridge {
+        Comes,
+        Never,
+    }
+
+    struct Waking<'a> {
+        fake: &'a Fake,
+        helper: &'a HelperClient,
+        target: &'a Target,
+        request: crate::devsbd::endpoint::Request,
+        bridge: Bridge,
+        gone: Gone<'a>,
+        starts: &'a AtomicUsize,
+    }
+
+    impl endpoint_open::Wake for Waking<'_> {
+        type Opened = Conn;
+        fn open(&mut self) -> Result<Conn, EndpointError> {
+            self.helper.open_endpoint(&self.target.container, &self.request)
+        }
+        fn ensure_started(&mut self) -> Result<endpoint_open::Woke, String> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            if self.bridge == Bridge::Comes {
+                self.fake.add(&self.target.container, ALL, 1, respond);
+            }
+            Ok(endpoint_open::Woke::Started)
+        }
+        fn wait_bridge(&mut self, _: Duration) -> Result<(), String> {
+            match self.bridge {
+                Bridge::Comes => Ok(()),
+                Bridge::Never => Err("the helper isn't up yet".into()),
+            }
+        }
+        fn gone(&mut self) -> bool {
+            (self.gone)(Duration::ZERO)
+        }
+    }
+
     fn served(w: &World, request: &str, bytes: &[u8]) -> String {
+        served_waking(w, request, bytes, Bridge::Comes).0
+    }
+
+    fn served_waking(w: &World, request: &str, bytes: &[u8], bridge: Bridge) -> (String, usize) {
         let fake = Fake::default();
-        fake.add("devsandbox-fe-web", caps::RPC | caps::ENDPOINT | caps::ENDPOINT_COMMAND, 1, respond);
-        let helper = HelperClient::new(fake, log);
+        fake.add("devsandbox-fe-web", ALL, 1, respond);
+        let helper = HelperClient::new(fake.clone(), log);
+        let starts = Arc::new(AtomicUsize::new(0));
         let (origin, ours) = Stream::pair().unwrap();
         let peer = Peer { name: "me@control_plane".into(), fleet_root: Some(w.root.clone()), env: None, agent: None, key: None, introduced_by: None };
         let files = Files { state: w.state.clone(), member: None, home: None };
-        let t = std::thread::spawn(move || serve(ours, &helper, &files, &peer, false, log));
+        let started = Arc::clone(&starts);
+        let t = std::thread::spawn(move || {
+            let open = |target: &Target, caller: Caller, gone: Gone| {
+                let request = target.request(caller);
+                let mut wake = Waking { fake: &fake, helper: &helper, target, request, bridge, gone, starts: &started };
+                endpoint_open::open_waking(target, &mut wake, Duration::from_secs(5), Duration::from_millis(10))
+            };
+            serve(ours, &files, &peer, false, open, log)
+        });
         (&origin).write_all(request.as_bytes()).unwrap();
         (&origin).write_all(bytes).unwrap();
         origin.shutdown(Shutdown::Write).unwrap();
@@ -421,7 +509,7 @@ mod tests {
         let mut out = String::new();
         (&origin).read_to_string(&mut out).unwrap();
         t.join().unwrap();
-        out
+        (out, starts.load(Ordering::SeqCst))
     }
 
     fn line(instance: &str, name: &str) -> String {
@@ -459,10 +547,32 @@ mod tests {
         assert_eq!((unlent.code.as_str(), unlent.message.as_str()), ("not-found", "no instance `unlent`"));
         assert_eq!(refused(&line("nope", "echo")).code, "not-found");
         assert_eq!(refused(&line("web", "nope")).code, "no-endpoint");
-        assert_eq!(refused(&line("down", "echo")).code, "not-running", "no wake: `start` defaults to true");
-        assert_eq!(refused(&Request { start: false, ..req("down", "echo") }.line()).code, "not-running");
         assert_eq!(refused("{\"instance\":\"web\",\"name\":\"echo\",\"root\":\"/\"}\n").code, "invalid");
         assert!(logged("fleet: refused endpoint echo of unlent for me@control_plane: no instance `unlent`"));
+        let _ = std::fs::remove_dir_all(&w.dir);
+    }
+
+    #[test]
+    fn a_stopped_instance_is_woken_unless_start_is_false() {
+        let w = world("wake");
+        let quiet = Request { start: false, ..req("down", "echo") }.line();
+        let (out, starts) = served_waking(&w, &quiet, b"", Bridge::Comes);
+        let (answer, _) = out.split_once('\n').unwrap();
+        assert_eq!(parse_answer(answer.as_bytes()).unwrap().unwrap_err().code, "not-running");
+        assert_eq!(starts, 0, "`start: false`: nothing started");
+
+        let (out, starts) = served_waking(&w, &line("down", "echo"), b"ping\n", Bridge::Comes);
+        assert_eq!(out, "{\"ok\":true}\n{\"caller\":\"user\"}\nping\n", "started, then opened with this host's caller line");
+        assert_eq!(starts, 1, "`start` defaults to true");
+        let _ = std::fs::remove_dir_all(&w.dir);
+    }
+
+    #[test]
+    fn an_origin_gone_during_the_wake_gets_no_answer() {
+        let w = world("wake-gone");
+        let (out, starts) = served_waking(&w, &line("down", "echo"), b"", Bridge::Never);
+        assert_eq!((out.as_str(), starts), ("", 1), "started, then dropped unanswered once the origin's EOF shows");
+        assert!(logged("fleet: endpoint echo of down for me@control_plane: the origin left before its answer"));
         let _ = std::fs::remove_dir_all(&w.dir);
     }
 }

@@ -1048,11 +1048,19 @@ impl Shared {
                 self.spawn_channel("serve-route", move || shared.serve_route(&peer, stream))
             }
             lent::Channel::Endpoint => {
-                let Some(helper) = self.helper.get().cloned() else {
+                if self.helper.get().is_none() {
                     return self.spawn_channel("serve-endpoint", move || fleet::endpoint::refuse(stream, &no_bridges()));
-                };
-                let (files, host_agent) = (self.reach_files(), Arc::clone(&self.host_agent));
-                self.spawn_channel("serve-endpoint", move || fleet::endpoint::serve(stream, &helper, &files, &peer, host_agent().is_some(), log))
+                }
+                let (files, host_agent, shared) = (self.reach_files(), Arc::clone(&self.host_agent), Arc::clone(self));
+                self.spawn_channel("serve-endpoint", move || {
+                    let label = format!("fleet {}", peer.name);
+                    let open = |target: &endpoint_open::Target, caller, gone: fleet::endpoint::Gone| {
+                        let opening = format!("fleet: endpoint {} of {} for {}", target.endpoint.name, target.instance, peer.name);
+                        let wakes = Wakes { id: None, label: &label, opening: &opening, hung_up: gone };
+                        open_woken(&shared, target, caller, &wakes)
+                    };
+                    fleet::endpoint::serve(stream, &files, &peer, host_agent().is_some(), open, log);
+                })
             }
         }
     }
@@ -2274,17 +2282,34 @@ fn open_endpoint(
         endpoint_open::Open::Local(target) => target,
         endpoint_open::Open::Remote { machine, request } => return open_remote(&machine, &request, shared, conn),
     };
-    let Some(client) = shared.helper.get() else { return Err(no_bridges()) };
-    let request = target.request(caller);
-    let mut wake = OpenWake { id, target: &target, request: &request, client, shared, conn, what, left: Cell::new(false) };
-    let opened = endpoint_open::open_waking(&target, &mut wake, endpoint_open::BRIDGE_WAIT, endpoint_open::RETRY)?;
-    let Some(mut endpoint) = opened else { return Ok(None) };
+    let label = conn.label();
+    let wake = Wakes { id, label: &label, opening: &format!("{label}: endpoint.open {what}"), hung_up: &|tick| hung_up(&conn.out.ctl, tick) };
+    let Some(mut endpoint) = open_woken(shared, &target, caller, &wake)? else { return Ok(None) };
     if target.endpoint.writes_caller_line() {
         endpoint
             .write_all(caller.line().as_bytes())
             .map_err(|e| endpoint_open::refusal(&target, &helper::EndpointError::Io(e)))?;
     }
     Ok(Some(endpoint))
+}
+
+struct Wakes<'a> {
+    id: Option<u64>,
+    label: &'a str,
+    opening: &'a str,
+    hung_up: &'a dyn Fn(Duration) -> bool,
+}
+
+fn open_woken(
+    shared: &Shared,
+    target: &endpoint_open::Target,
+    caller: crate::endpoints::Caller,
+    wakes: &Wakes,
+) -> Result<Option<crate::devsbd::mux::Conn>, api::ApiError> {
+    let Some(client) = shared.helper.get() else { return Err(no_bridges()) };
+    let request = target.request(caller);
+    let mut wake = OpenWake { target, request: &request, client, shared, wakes, left: Cell::new(false) };
+    endpoint_open::open_waking(target, &mut wake, endpoint_open::BRIDGE_WAIT, endpoint_open::RETRY)
 }
 
 fn no_bridges() -> api::ApiError {
@@ -2316,13 +2341,11 @@ fn open_remote(
 }
 
 struct OpenWake<'a> {
-    id: Option<u64>,
     target: &'a endpoint_open::Target,
     request: &'a crate::devsbd::endpoint::Request,
     client: &'a helper::HelperClient,
     shared: &'a Shared,
-    conn: &'a ConnState,
-    what: &'a str,
+    wakes: &'a Wakes<'a>,
     left: Cell<bool>,
 }
 
@@ -2348,10 +2371,9 @@ impl endpoint_open::Wake for OpenWake<'_> {
         let params = json!({ "root": root, "env": self.shared.peer_env, "instance": self.target.instance });
         check_mesh_copy(&params, self.shared, None)?;
         let req = verbs::parse("start", params).map_err(|e| e.message)?;
-        let label = self.conn.label();
-        log(&format!("{label}: endpoint.open {}: starting `{}` for it", self.what, self.target.instance));
-        let peer = WakePeer { conn: ConnPeer { out: &self.conn.out, shared: self.shared }, left: &self.left };
-        match verbs::serve(&req, self.id, runner, &self.shared.verbs, &peer, &label, log) {
+        log(&format!("{}: starting `{}` for it", self.wakes.opening, self.target.instance));
+        let peer = WakePeer { hung_up: self.wakes.hung_up, shared: self.shared, left: &self.left };
+        match verbs::serve(&req, self.wakes.id, runner, &self.shared.verbs, &peer, self.wakes.label, log) {
             verbs::Outcome::Answer(Ok(_)) if self.left.get() => Ok(Woke::Gone),
             verbs::Outcome::Answer(Ok(_)) => Ok(Woke::Started),
             verbs::Outcome::Answer(Err(f)) => Err(f.message),
@@ -2368,12 +2390,13 @@ impl endpoint_open::Wake for OpenWake<'_> {
     }
 
     fn gone(&mut self) -> bool {
-        self.left.get() || verbs::Peer::hung_up(&ConnPeer { out: &self.conn.out, shared: self.shared }, Duration::ZERO)
+        self.left.get() || self.shared.draining.load(Ordering::SeqCst) || (self.wakes.hung_up)(Duration::ZERO)
     }
 }
 
 struct WakePeer<'a> {
-    conn: ConnPeer<'a>,
+    hung_up: &'a dyn Fn(Duration) -> bool,
+    shared: &'a Shared,
     left: &'a Cell<bool>,
 }
 
@@ -2383,11 +2406,14 @@ impl verbs::Peer for WakePeer<'_> {
     }
 
     fn hung_up(&self, tick: Duration) -> bool {
+        if self.draining() {
+            return true;
+        }
         if self.left.get() {
             std::thread::sleep(tick);
             return self.draining();
         }
-        if verbs::Peer::hung_up(&self.conn, tick) {
+        if (self.hung_up)(tick) {
             if self.draining() {
                 return true;
             }
@@ -2397,7 +2423,7 @@ impl verbs::Peer for WakePeer<'_> {
     }
 
     fn draining(&self) -> bool {
-        verbs::Peer::draining(&self.conn)
+        self.shared.draining.load(Ordering::SeqCst)
     }
 }
 
@@ -3755,6 +3781,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_drain_ends_a_wake_whatever_its_probe_says() {
+        let shared = bare_shared("wake-drain");
+        let never = |_: Duration| false;
+        let left = Cell::new(false);
+        let peer = WakePeer { hung_up: &never, shared: &shared, left: &left };
+        assert!(!verbs::Peer::hung_up(&peer, Duration::ZERO), "no drain, no hang-up");
+        let target = endpoint_open::Target {
+            instance: "web".into(),
+            container: "devsandbox-web".into(),
+            endpoint: crate::endpoints::Endpoint {
+                name: "echo".into(),
+                via: crate::endpoints::Via::Socket("/run/echo.sock".into()),
+                caller: crate::endpoints::CallerLine::Line,
+            },
+            workspace: "/w".into(),
+            user: None,
+            env: Vec::new(),
+            root: None,
+            start: true,
+        };
+        let request = target.request(crate::endpoints::Caller::User);
+        let client = helper::HelperClient::new(crate::serve::helper::tests::Fake::default(), crate::serve::helper::tests::log);
+        let wakes = Wakes { id: None, label: "fleet p", opening: "fleet: endpoint echo of web for p", hung_up: &never };
+        let mut wake = OpenWake { target: &target, request: &request, client: &client, shared: &shared, wakes: &wakes, left: Cell::new(false) };
+        assert!(!endpoint_open::Wake::gone(&mut wake));
+
+        shared.draining.store(true, Ordering::SeqCst);
+        assert!(verbs::Peer::hung_up(&peer, Duration::ZERO), "a fleet stream isn't the drain's: the drain itself ends the wait");
+        assert!(!left.get(), "not taken for the opener leaving");
+        assert!(endpoint_open::Wake::gone(&mut wake));
+    }
+
+    #[test]
     fn a_peer_cant_build_a_non_copy_named_like_a_signed_config() {
         use crate::serve::fleet::identity::{Signer, SigningKey};
         use crate::serve::fleet::{membership, mesh};
@@ -4796,7 +4855,8 @@ pub(crate) mod tests {
         let state = data.join("state.toml");
         let instance = "[instance.w]\ninstance_id = \"id-w\"\nsandbox = \"web\"\ncontainer = \"devsandbox-w\"\n\
                         folder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n";
-        std::fs::write(&state, format!("{instance}config_dir = {:?}\n", own.to_str().unwrap())).unwrap();
+        let endpoint = "[[instance.w.endpoints]]\nname = \"echo\"\nsocket = \"/run/echo.sock\"\n";
+        std::fs::write(&state, format!("{instance}config_dir = {:?}\n{endpoint}", own.to_str().unwrap())).unwrap();
         (state, own, other)
     }
 
@@ -4918,6 +4978,15 @@ pub(crate) mod tests {
         let refused = crate::serve::fleet::endpoint::parse_answer(reply.as_bytes()).unwrap().unwrap_err();
         assert_eq!(refused.code, "no-endpoint", "lent (an own root), resolved, no such endpoint: {reply}");
         drop(stream);
+
+        let endpoint_answer = |start: bool| {
+            let (stream, _) = attach_raw(&dir, json!({"peer": "control_plane", "channel": "endpoint", "key": attach_key()}), b"");
+            (&stream).write_all(format!("{}\n", json!({"instance": "w", "name": "echo", "start": start})).as_bytes()).unwrap();
+            let mut reply = String::new();
+            BufReader::new(&stream).read_line(&mut reply).unwrap();
+            crate::serve::fleet::endpoint::parse_answer(reply.as_bytes()).unwrap().unwrap_err()
+        };
+        assert_eq!(endpoint_answer(false).code, "not-running", "stopped, `start: false`: no wake");
 
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
         let _ = std::fs::remove_dir_all(&dir);

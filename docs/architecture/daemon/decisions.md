@@ -200,7 +200,8 @@ endpoint of an instance lent to that peer (`lent::lent_instances`, under
 or id, without a root. The instance's host writes the caller, never the
 origin. The origin's end is the user's daemon (`endpoint.open
 {machine}`), so a GUI reaches a remote agent with the call it uses for a
-local one.
+local one. A remote open wakes a stopped instance as a local one does,
+the start being the host's own (its env, its wake: `daemon::open_woken`).
 
 - Why: an endpoint gives no more than a `PTY` into the same instance
   does; names and ids are unique in the host's `state.toml` and
@@ -212,7 +213,8 @@ local one.
   dialing the link socket itself, as `pty_client` does: only the CLI
   could use it.
 - Code: `serve::fleet::endpoint::gate`, `serve::fleet::endpoint::serve`,
-  `serve::endpoint_open::target`, `serve::daemon::open_remote`
+  `serve::endpoint_open::target`, `serve::daemon::open_remote`,
+  `serve::daemon::open_woken`
 
 ## Links over plain ssh
 

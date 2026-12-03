@@ -410,7 +410,8 @@ enum Command {
     /// With `--listen <path>`, serves it on a unix socket instead, one
     /// endpoint stream per connection, until SIGINT/SIGTERM.
     /// `<machine>/<instance>` opens a fleet member's instance (exact name or
-    /// id there) over the fleet link; a stopped one answers `not-running`.
+    /// id there) over the fleet link; a stopped one is started there first,
+    /// as a local one is.
     /// Needs devsandbox serve (started if needed).
     Endpoint {
         /// Fail on a stopped instance instead of starting it

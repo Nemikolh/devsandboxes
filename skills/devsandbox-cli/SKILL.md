@@ -266,7 +266,7 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
      (before listening). `<machine>/<instance>` opens an instance of that
      fleet member (exact name or id there) over the fleet link, through
      this host's daemon; the member must lend it (as for a terminal), a
-     stopped one answers `not-running` (no start), and its endpoint is
+     stopped one is started there first unless `--no-start`, and its endpoint is
      checked only when each stream opens. The global `--machine` is
      refused. Needs `devsandbox serve` (started if needed).
    - **`serve [--keep-alive]`**, **`serve install|uninstall`**, **`api
