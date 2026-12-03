@@ -603,10 +603,16 @@ impl Service {
             self.raise(ask, &id);
         }
         let answer = self.asks.wait(ticket);
-        line.decided = Some(answer.map_or("timeout", asks::Answer::marker));
+        let released = answer.is_none() && self.asks.draining();
+        line.decided = Some(match answer {
+            Some(a) => a.marker(),
+            None if released => "drain",
+            None => "timeout",
+        });
         match answer {
             Some(a) if a.allows() => Ok(()),
             Some(_) => Err(named(asks::denied(&id))),
+            None if released => Err(named(asks::released(&id, waiting(&id, &ask.key)))),
             None => Err(named(asks::pending(&id, waiting(&id, &ask.key)))),
         }
     }

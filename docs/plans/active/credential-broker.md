@@ -629,9 +629,9 @@ All clients negotiated HTTP/2 with the proxy (*Open questions*).
    path and body targets and GraphQL inputs, a release id and a ref's node
    id resolved by the home, a release asked only when it publishes, one
    open presence request per instance. A held call takes a broker handler
-   slot of its bridge, an `access wait` a control one. Deferred, each a
-   [status](../../status.md#credentials) limitation: requests surviving a
-   drain; presence on pushes (4b).
+   slot of its bridge, an `access wait` a control one. Requests surviving a
+   drain: built ([drain-handoff](drain-handoff.md) step 1). Deferred, a
+   [status](../../status.md#credentials) limitation: presence on pushes (4b).
 4b. `presence` on git pushes (the receive-pack commands, with
    git-gateway step 2's parsing), `approvers` (a headless home's asks
    answered from a laptop, with step 5's links), a sandbox's config edit

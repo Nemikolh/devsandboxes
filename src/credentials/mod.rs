@@ -1,6 +1,7 @@
-//! Platform-neutral, but for the home's files ([`home`], [`store`], [`ca`], [`answers`]), which
-//! take `serve::locked_file`'s unix write discipline, and the logins that
-//! fill them ([`oauth`]), which open URLs as `open` does.
+//! Platform-neutral, but for the home's files ([`home`], [`store`],
+//! [`ca`], [`answers`], [`open_asks`]), which take `serve::locked_file`'s
+//! unix write discipline, and the logins that fill them ([`oauth`]), which
+//! open URLs as `open` does.
 
 #[cfg(unix)]
 pub mod answers;
@@ -14,6 +15,8 @@ pub mod home;
 pub mod instance;
 #[cfg(unix)]
 pub mod oauth;
+#[cfg(unix)]
+pub mod open_asks;
 pub mod review;
 #[cfg(unix)]
 pub mod store;

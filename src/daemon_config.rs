@@ -85,12 +85,13 @@ pub fn member_key_files(key: &Path) -> [PathBuf; 3] {
 pub const CREDENTIALS: &str = "credentials.toml";
 pub const CREDENTIAL_STORE: &str = "credentials-store.toml";
 pub const ACCESS: &str = "access.json";
+pub const ASKS: &str = "asks.json";
 pub const MEMBER_CA_KEY: &str = "member-ca.key";
 pub const MEMBER_CA_CERT: &str = "member-ca.toml";
 
 pub fn credential_files(data: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for name in [CREDENTIALS, CREDENTIAL_STORE, ACCESS, MEMBER_CA_KEY, MEMBER_CA_CERT] {
+    for name in [CREDENTIALS, CREDENTIAL_STORE, ACCESS, ASKS, MEMBER_CA_KEY, MEMBER_CA_CERT] {
         let file = data.join(name);
         let lock = file.with_extension("lock");
         files.push(file);
@@ -157,6 +158,8 @@ mod tests {
                 "credentials-store.lock",
                 "access.json",
                 "access.lock",
+                "asks.json",
+                "asks.lock",
                 "member-ca.key",
                 "member-ca.lock",
                 "member-ca.toml"

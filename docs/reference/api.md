@@ -1056,8 +1056,9 @@ Errors: `not-found` (no forward `id`; another client may have stopped it).
 Permission requests ([broker.md](../architecture/credentials/broker.md#permission-requests)):
 a sandbox's credential call that policy asks about is held while a
 request waits here for an answer. Local clients only (*Remote callers*).
-Requests live in the daemon's memory; the answers they leave live in
-`access.json` and `credentials.toml`.
+Open requests are kept in `asks.json`, so a restarted daemon still
+lists and answers them; the answers they leave live in `access.json`
+and `credentials.toml`.
 
 ### Access request
 

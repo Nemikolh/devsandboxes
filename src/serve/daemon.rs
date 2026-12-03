@@ -330,6 +330,8 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     let shared = Arc::new(shared);
     let _ = hooked.set(Arc::downgrade(&shared));
     publish_access(&shared);
+    shared.asks.log_to(log);
+    shared.asks.load();
     if opts.pin_builds {
         Shared::start_pinning(&shared);
         shared.pin_build(None);
@@ -1338,6 +1340,7 @@ impl Shared {
 
     fn drain(&self, timeout: Duration) {
         self.draining.store(true, Ordering::SeqCst);
+        self.asks.drain();
         for conn in self.conns.lock().unwrap().values() {
             let _ = conn.stream.shutdown(Shutdown::Read);
         }
@@ -3881,6 +3884,14 @@ pub(crate) mod tests {
         other.get_ref().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
         let mut line = String::new();
         assert!(other.read_line(&mut line).is_err() || line.is_empty(), "{line}");
+    }
+
+    #[test]
+    fn a_drain_drains_the_permission_requests() {
+        let shared = bare_shared("access-drain");
+        assert!(!shared.asks.draining());
+        shared.drain(DRAIN_TIMEOUT);
+        assert!(shared.asks.draining());
     }
 
     #[test]

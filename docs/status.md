@@ -526,10 +526,10 @@ is frozen: no new work on it.
   `credentials::instance::plan`, `commands::run::claims::wire`
 - Permission requests: a push's `presence` ref forms (`refs/tags/*`,
   branch deletions) pass unasked, as receive-pack's commands aren't read
-  (credential-broker step 4b, with git-gateway step 2). Requests live in
-  the daemon's memory, so a drain or restart drops the open ones with
-  their held calls, and the late answers `devsbd access wait` would read
-  (it then says `unknown`). A held call keeps one of its bridge's 128
+  (credential-broker step 4b, with git-gateway step 2). An answer is
+  kept for `devsbd access wait` in the daemon's memory only, so a wait
+  started on the successor after the request was answered says
+  `unknown` (the retried call still gets its grant). A held call keeps one of its bridge's 128
   broker handler slots and an `access wait` one of its 8 notify/control
   handler slots for as long as it waits. The GitHub
   repo fence is enforced on a fenced claim's `{repo}` and

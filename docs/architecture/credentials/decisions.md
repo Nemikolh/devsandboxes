@@ -1,8 +1,9 @@
 # Credentials decisions
 
 The rules that shape the GitHub credential: how a broad token is granted
-and how the broker fences what any GitHub credential can read, each with
-why and what was rejected.
+and how the broker fences what any GitHub credential can read, and how
+permission requests outlive their daemon, each with why and what was
+rejected.
 
 ## Broad tokens
 
@@ -84,3 +85,42 @@ re-login doesn't ask again. The paste login's token page makes a narrow token;
 a broad paste is a token at hand (`gh auth token`), so it opens no page.
 
 - Code: `commands::login`
+
+## Asks outlive their daemon
+
+An open permission request and a late `once` grant are state, not
+memory: the registry writes each to `asks.json` when it opens, is joined
+or is granted, removes it when answered, taken or expired, and a
+starting daemon loads them with their ids. A held call never moves
+between processes: a draining daemon releases every held call with the
+claim-shaped `pending` refusal and `Retry-After`, and every `access
+wait` with `pending`; the client's retry opens a new connection, which
+reaches the successor, which joins it to the request it loaded. Two
+daemons share the file during a handoff, so the file decides, memory
+caches: a late grant is taken only while it is still in the file, and a
+draining registry opens no request, raises no popup and writes no join
+(a join is released
+against the id it holds, any other call refused `pending` with no id).
+The file is written under the registry's lock, one fsync per open, join,
+answer or grant, never per call that policy lets through: the writes
+reach the file in the order the registry made them, which a snapshot
+written after the lock would need a generation to keep. A failed write
+is logged and the call goes on, leaving the file stale: a successor
+misses an unsaved request (the retry opens a new one, with a new id),
+lists an answered one again until it is answered again or expires, or
+misses a grant (the retry is held and asks again); a grant whose
+removal failed is not given.
+
+- Why: upgrades and restarts drain the daemon while agents wait on
+  requests; an id the user was shown, and the answer they give it, must
+  still mean something to the successor, and one round trip on a retry
+  is cheap.
+- Rejected: moving held calls to the successor: a blocked handler thread
+  and its bridge stream are the old process's, not something a socket
+  hand-off carries; keeping requests in memory only: every drain cut the
+  open ones, `access wait` read `unknown`, and an approval given after
+  the restart had nothing to land on; refusing a call whose write
+  failed: the request and its answer still work on this daemon, only a
+  restart loses them.
+- Code: `broker::asks::Registry::load`, `broker::asks::Registry::drain`,
+  `credentials::open_asks`, `broker::serve::Service::hold`

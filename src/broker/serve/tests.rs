@@ -615,6 +615,54 @@ fn an_unanswered_hold_is_pending_and_a_late_answer_grants_the_next_call() {
 }
 
 #[test]
+fn a_drain_releases_a_held_call_pending_with_retry_after() {
+    let (port, seen) = upstream_server(echo);
+    let rig = asking("ask-drain", port, 30);
+    let service = rig.service.clone();
+    let drainer = thread::spawn(move || {
+        let id = first_pending(service.asks()).id;
+        service.asks().drain();
+        id
+    });
+    let started = std::time::Instant::now();
+    let a = rig.connect("sentry.io").call("GET", "/api/0/issues/1/", &bearer(OWN), b"");
+    let id = drainer.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert_eq!(a.status, 403, "{a:?}");
+    assert_eq!(a.header("retry-after"), Some(asks::DRAIN_RETRY_AFTER_SECS.to_string().as_str()));
+    let v = a.json();
+    assert_eq!((v["devsandbox"]["verdict"].as_str(), v["devsandbox"]["request"].as_str()), (Some("pending"), Some(id.as_str())));
+    assert_eq!(v["devsandbox"]["scope"], "issues.read");
+    assert_eq!(v["devsandbox"]["do"], format!("devsandbox access approve {id}"));
+    assert!(v["detail"].as_str().unwrap().contains(&format!("request {id} is pending")), "{v}");
+    let log = rig.log(1);
+    assert_eq!((log[0]["verdict"].as_str(), log[0]["decided"].as_str()), (Some("pending"), Some("drain")));
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_draining_broker_raises_no_request_and_no_popup() {
+    let (port, _) = upstream_server(echo);
+    let mut claim = private(sentry());
+    claim.pinned.hold = Some(30);
+    let shown = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let sink = shown.clone();
+    let rig = Rig::with_service("ask-draining", port, state_with(claim.clone()), home_with(&claim), "sentry-work", &claim, |s| {
+        s.with_notify(move |subject, body| sink.lock().unwrap().push((subject.to_string(), body.to_string())))
+    });
+    rig.config("[sandbox.web]\nfolder = \".\"\n[sandbox.web.access.sentry]\nask = [\"issues.read\"]\n");
+    rig.service.asks().drain();
+    let a = rig.connect("sentry.io").call("GET", "/api/0/issues/1/", &bearer(OWN), b"");
+    assert_eq!(a.status, 403, "{a:?}");
+    assert_eq!(a.header("retry-after"), Some(asks::DRAIN_RETRY_AFTER_SECS.to_string().as_str()));
+    let v = a.json();
+    assert_eq!((v["devsandbox"]["verdict"].as_str(), &v["devsandbox"]["request"]), (Some("pending"), &Value::Null));
+    assert!(rig.service.asks().pending().is_empty());
+    assert!(shown.lock().unwrap().is_empty(), "no popup");
+    assert!(!rig.dir.join("data").join("asks.json").exists(), "nothing written");
+}
+
+#[test]
 fn a_new_request_pops_up_once_and_a_join_doesnt() {
     let (port, _) = upstream_server(echo);
     let mut claim = private(sentry());

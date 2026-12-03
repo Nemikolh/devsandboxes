@@ -149,7 +149,10 @@ at each pass of the loop).
 
 Idle exit, handoff and `shutdown` share one exit path (`daemon::run`):
 listener and socket go, subscribers get `closing` (`reason`: `handoff`,
-`shutdown`, `idle`), connections drain up to `DRAIN_TIMEOUT` (5 s), then the
+`shutdown`, `idle`), `Shared::drain` drains the permission requests first
+(held calls and `access wait` answered `pending`,
+[broker](../credentials/broker.md#permission-requests)), connections drain up
+to `DRAIN_TIMEOUT` (5 s), then the
 machine links stop (ssh killed), then the bridges (`Host` dropped), then
 the forwards, and the start lock last, so a successor never overlaps
 bridges or forward ports. Attach-only connections are cut and never

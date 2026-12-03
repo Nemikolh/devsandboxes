@@ -14,12 +14,24 @@
 //! the credential in `credentials.toml` ([`home::Rule`]), before the
 //! waiters wake. In the container, `devsbd access wait` waits on its
 //! instance's request without holding a call ([`serve_wait`]).
+//!
+//! Open requests and late grants outlive the daemon: every change is
+//! written to `asks.json` ([`open_asks`]) under the registry's lock, and a
+//! starting daemon reads them back with their ids ([`Registry::load`]).
+//! Held calls stay in their process: [`Registry::drain`] releases each,
+//! `pending` with [`DRAIN_RETRY_AFTER_SECS`], and every `access wait`,
+//! `pending`. A draining registry then opens no request, raises no popup and
+//! writes no join: a call
+//! matching a request it holds is released against that id, any other is
+//! refused ([`restarting`]), so the retries reach the successor. A late
+//! grant is taken only while it is still in the file, which two live
+//! daemons share.
 
 use std::cell::RefCell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -27,19 +39,24 @@ use serde::{Deserialize, Serialize};
 use super::refusal::Refusal;
 use crate::credentials::answers::{self, Kind, Remembered};
 use crate::credentials::home::{self, Rule};
+use crate::credentials::open_asks::{self, LateGrant, OpenAsks, OpenRequest};
 use crate::devsbd::control::{self, CROCKFORD, Op, Response, Status};
 
 pub const DEFAULT_HOLD: Duration = Duration::from_secs(120);
 pub const LATE_GRANT: Duration = Duration::from_secs(300);
 pub const MAX_OPEN_SCOPE_ASKS: usize = 3;
 pub const MAX_OPEN_PRESENCE_ASKS: usize = 1;
+pub const DRAIN_RETRY_AFTER_SECS: u16 = 2;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AskKey {
     pub instance_id: String,
     pub credential: String,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence: Option<PresenceAt>,
 }
 
@@ -149,11 +166,77 @@ struct Decided {
     until: Instant,
 }
 
+struct Late {
+    id: String,
+    key: AskKey,
+    until: Instant,
+}
+
 #[derive(Default)]
 struct Inner {
     entries: Vec<Entry>,
-    late: Vec<(AskKey, Instant)>,
+    late: Vec<Late>,
     decided: Vec<Decided>,
+    draining: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Wall {
+    now: Instant,
+    unix_ms: u64,
+}
+
+impl Wall {
+    fn at(now: Instant) -> Wall {
+        let unix_ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        Wall { now, unix_ms }
+    }
+
+    fn ms(self, at: Instant) -> u64 {
+        if at >= self.now {
+            self.unix_ms.saturating_add((at - self.now).as_millis() as u64)
+        } else {
+            self.unix_ms.saturating_sub((self.now - at).as_millis() as u64)
+        }
+    }
+
+    fn instant(self, ms: u64) -> Instant {
+        if ms >= self.unix_ms {
+            self.now + Duration::from_millis(ms - self.unix_ms)
+        } else {
+            self.now.checked_sub(Duration::from_millis(self.unix_ms - ms)).unwrap_or(self.now)
+        }
+    }
+
+    fn saved(self, r: &Request) -> OpenRequest {
+        OpenRequest {
+            id: r.id.clone(),
+            instance: r.instance.clone(),
+            sandbox: r.sandbox.clone(),
+            key: r.key.clone(),
+            kind: r.kind.clone(),
+            method: r.method.clone(),
+            route: r.route.clone(),
+            opened: r.opened_unix,
+            held_until_ms: self.ms(r.held_until),
+        }
+    }
+
+    fn restored(self, r: OpenRequest) -> Request {
+        Request {
+            opened_at: self.instant(r.opened.saturating_mul(1000)),
+            held_until: self.instant(r.held_until_ms),
+            id: r.id,
+            instance: r.instance,
+            sandbox: r.sandbox,
+            key: r.key,
+            kind: r.kind,
+            method: r.method,
+            route: r.route,
+            opened_unix: r.opened,
+            waiting: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +253,7 @@ pub struct Registry {
     answered: Condvar,
     clock: Box<dyn Fn() -> Instant + Send + Sync>,
     on_change: RwLock<Hook>,
+    log: RwLock<fn(&str)>,
     data: PathBuf,
 }
 
@@ -179,7 +263,68 @@ impl Registry {
     }
 
     pub fn with_clock(data: PathBuf, clock: Box<dyn Fn() -> Instant + Send + Sync>) -> Registry {
-        Registry { inner: Mutex::default(), answered: Condvar::new(), clock, on_change: RwLock::new(Box::new(|| {})), data }
+        Registry {
+            inner: Mutex::default(),
+            answered: Condvar::new(),
+            clock,
+            on_change: RwLock::new(Box::new(|| {})),
+            log: RwLock::new(|_| {}),
+            data,
+        }
+    }
+
+    pub fn log_to(&self, log: fn(&str)) {
+        *self.log.write().unwrap_or_else(|e| e.into_inner()) = log;
+    }
+
+    fn log(&self, line: &str) {
+        (self.log.read().unwrap_or_else(|e| e.into_inner()))(line);
+    }
+
+    pub fn load(&self) {
+        let path = open_asks::path(&self.data);
+        let saved = match open_asks::load(&path) {
+            Ok(saved) => saved,
+            Err(e) => {
+                self.log(&format!("broker: {e:#}: starting with no open permission requests"));
+                return;
+            }
+        };
+        let now = (self.clock)();
+        let wall = Wall::at(now);
+        let (mut g, _) = self.lock(now);
+        for r in saved.requests {
+            let entry = Entry { request: wall.restored(r), answer: None };
+            if entry.live(now) && !g.entries.iter().any(|e| e.request.id == entry.request.id) {
+                g.entries.push(entry);
+            }
+        }
+        for grant in saved.grants {
+            let until = wall.instant(grant.until_ms);
+            if now < until && !g.late.iter().any(|l| l.id == grant.id) {
+                g.late.push(Late { id: grant.id, key: grant.key, until });
+            }
+        }
+        drop(g);
+        self.changed();
+    }
+
+    pub fn drain(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.draining = true;
+        self.answered.notify_all();
+    }
+
+    pub fn draining(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).draining
+    }
+
+    fn save<T>(&self, wall: Wall, f: impl FnOnce(&mut OpenAsks) -> T) -> Option<T> {
+        let saved = open_asks::update(&open_asks::path(&self.data), |o| {
+            o.prune(wall.unix_ms);
+            f(o)
+        });
+        saved.map_err(|e| self.log(&format!("broker: open permission requests not saved: {e:#}"))).ok()
     }
 
     pub fn on_change(&self, hook: Hook) {
@@ -194,7 +339,7 @@ impl Registry {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let listed = g.entries.len();
         g.entries.retain(|e| e.live(now));
-        g.late.retain(|(_, until)| now < *until);
+        g.late.retain(|l| now < l.until);
         g.decided.retain(|d| now < d.until);
         let dropped = g.entries.len() < listed;
         (g, dropped)
@@ -214,12 +359,28 @@ impl Registry {
 
     pub fn ask(&self, ask: &Ask) -> Result<Ticket, Refusal> {
         let now = (self.clock)();
-        let deadline = now + ask.hold;
+        let wall = Wall::at(now);
         let (mut g, dropped) = self.lock(now);
+        if g.draining {
+            let found = g.entries.iter_mut().find(|e| e.answer.is_none() && e.request.key == ask.key);
+            let joined = found.map(|e| {
+                e.request.waiting += 1;
+                e.request.id.clone()
+            });
+            drop(g);
+            self.changed_if(dropped);
+            return match joined {
+                Some(id) => Ok(Ticket { id, deadline: now, opened: false }),
+                None => Err(restarting()),
+            };
+        }
+        let deadline = now + ask.hold;
         if let Some(e) = g.entries.iter_mut().find(|e| e.answer.is_none() && e.request.key == ask.key) {
             e.request.waiting += 1;
             e.request.held_until = e.request.held_until.max(deadline);
             let id = e.request.id.clone();
+            let saved = wall.saved(&e.request);
+            self.save(wall, |o| o.put_request(saved));
             drop(g);
             self.changed();
             return Ok(Ticket { id, deadline, opened: false });
@@ -264,6 +425,8 @@ impl Registry {
             },
             answer: None,
         });
+        let saved = wall.saved(&g.entries[g.entries.len() - 1].request);
+        self.save(wall, |o| o.put_request(saved));
         drop(g);
         self.changed();
         Ok(Ticket { id, deadline, opened: true })
@@ -277,7 +440,7 @@ impl Registry {
                 break Some(a);
             }
             let now = (self.clock)();
-            if now >= ticket.deadline {
+            if now >= ticket.deadline || g.draining {
                 break None;
             }
             g = self.answered.wait_timeout(g, ticket.deadline - now).unwrap_or_else(|e| e.into_inner()).0;
@@ -324,14 +487,24 @@ impl Registry {
             until: now + LATE_GRANT,
         });
         self.answered.notify_all();
+        let wall = Wall::at(now);
+        let mut grant = None;
         if request.waiting > 0 {
             g.entries[i].answer = Some(answer);
         } else {
             g.entries.remove(i);
             if answer == Answer::Once {
-                g.late.push((request.key.clone(), now + LATE_GRANT));
+                let until = now + LATE_GRANT;
+                grant = Some(LateGrant { id: request.id.clone(), key: request.key.clone(), until_ms: wall.ms(until) });
+                g.late.push(Late { id: request.id.clone(), key: request.key.clone(), until });
             }
         }
+        self.save(wall, |o| {
+            o.remove_request(id);
+            if let Some(grant) = grant {
+                o.put_grant(grant);
+            }
+        });
         drop(g);
         self.changed();
         Ok(Some(request))
@@ -348,7 +521,7 @@ impl Registry {
             match found.filter(|e| e.live(now)) {
                 None => break Outcome::Unknown,
                 Some(Entry { answer: Some(a), .. }) => break Outcome::Answered(*a),
-                Some(_) if now >= deadline => break Outcome::Pending,
+                Some(_) if now >= deadline || g.draining => break Outcome::Pending,
                 Some(_) => {}
             }
             g = self.answered.wait_timeout(g, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
@@ -363,8 +536,16 @@ impl Registry {
     }
 
     pub fn granted(&self, key: &AskKey) -> bool {
-        let (mut g, dropped) = self.lock((self.clock)());
-        let taken = g.late.iter().position(|(k, _)| k == key).map(|i| g.late.remove(i)).is_some();
+        let now = (self.clock)();
+        let (mut g, dropped) = self.lock(now);
+        let late = g.late.iter().position(|l| l.key == *key).map(|i| g.late.remove(i));
+        let taken = late.is_some_and(|late| {
+            self.save(Wall::at(now), |o| {
+                let held = o.grants.iter().any(|g| g.id == late.id);
+                o.remove_grant(&late.id);
+                held
+            }) == Some(true)
+        });
         drop(g);
         self.changed_if(dropped);
         taken
@@ -449,6 +630,17 @@ pub fn pending(id: &str, reason: String) -> Refusal {
         .todo(format!("devsandbox access approve {id}"))
 }
 
+pub fn released(id: &str, reason: String) -> Refusal {
+    Refusal { retry_after_secs: Some(DRAIN_RETRY_AFTER_SECS), ..pending(id, reason) }
+}
+
+pub fn restarting() -> Refusal {
+    Refusal {
+        retry_after_secs: Some(DRAIN_RETRY_AFTER_SECS),
+        ..Refusal::new(403, "pending", "devsandbox's daemon is restarting: retry this call")
+    }
+}
+
 pub fn serve_wait(asks: Option<&Registry>, instance_id: &str, req: &control::Request, out: &mut dyn Write, ping: Duration) {
     let resp = match wait_params(req) {
         Err(why) => Response::new(Status::Usage, why),
@@ -460,7 +652,7 @@ pub fn serve_wait(asks: Option<&Registry>, instance_id: &str, req: &control::Req
                     loop {
                         let step = deadline.min(asks.now() + ping);
                         match asks.wait_answer(id, instance_id, step) {
-                            Outcome::Pending if step < deadline => {
+                            Outcome::Pending if step < deadline && !asks.draining() => {
                                 let line = format!("{}\n", control::FOLLOW_PING_LINE);
                                 if out.write_all(line.as_bytes()).and_then(|()| out.flush()).is_err() {
                                     return;

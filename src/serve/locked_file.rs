@@ -5,7 +5,8 @@
 //! which the write replaces), written to a temp file and renamed. The pid in
 //! the temp name keeps a killed writer's stale temp from being reused by the
 //! other daemon. `write_atomic_mode` creates the temp fresh with its final
-//! mode, so the file never has wider permissions. `member.key` is created once
+//! mode, so the file never has wider permissions; [`update_private`] writes
+//! 0600 that way (`asks.json`). `member.key` is created once
 //! with the same pieces ([`lock_at`], [`write_atomic_mode`]; see
 //! `fleet::identity::FileKeyStore`).
 
@@ -20,6 +21,25 @@ pub fn update<V: Clone + PartialEq, T>(
     serialize: impl FnOnce(&V) -> Result<String>,
     f: impl FnOnce(&mut V) -> T,
 ) -> Result<T> {
+    update_in(path, None, load, serialize, f)
+}
+
+pub fn update_private<V: Clone + PartialEq, T>(
+    path: &Path,
+    load: impl FnOnce(&Path) -> Result<V>,
+    serialize: impl FnOnce(&V) -> Result<String>,
+    f: impl FnOnce(&mut V) -> T,
+) -> Result<T> {
+    update_in(path, Some(0o600), load, serialize, f)
+}
+
+fn update_in<V: Clone + PartialEq, T>(
+    path: &Path,
+    mode: Option<u32>,
+    load: impl FnOnce(&Path) -> Result<V>,
+    serialize: impl FnOnce(&V) -> Result<String>,
+    f: impl FnOnce(&mut V) -> T,
+) -> Result<T> {
     let dir = path.parent().with_context(|| format!("{} has no parent", path.display()))?;
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let _lock = lock(path)?;
@@ -27,7 +47,10 @@ pub fn update<V: Clone + PartialEq, T>(
     let before = value.clone();
     let out = f(&mut value);
     if value != before {
-        write_atomic(path, &serialize(&value)?)?;
+        match mode {
+            Some(mode) => write_atomic_mode(path, &serialize(&value)?, mode)?,
+            None => write_atomic(path, &serialize(&value)?)?,
+        }
     }
     Ok(out)
 }
@@ -117,6 +140,18 @@ mod tests {
         std::fs::write(&path, "!x").unwrap();
         assert!(update(&path, load, save, |v| v.clear()).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "!x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_private_writes_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dsv-locked-file-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("things.json");
+        update_private(&path, load, save, |v| v.push("a".into())).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

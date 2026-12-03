@@ -946,8 +946,8 @@ hands it through `Host::start` to `Service::from_host`):
   (`Registry::answer`), so a wait started after the answer still reads
   it. The wait lasts up to `MAX_WAIT` (300 s, the default), pinging
   every 30 s, and prints `once`, `instance`, `always` (exit 0), `deny`
-  (3), `pending` (4: the timeout passed) or `unknown` (5: no such
-  request for this instance, or it expired).
+  (3), `pending` (4: the timeout passed, or the daemon is draining) or
+  `unknown` (5: no such request for this instance, or it expired).
 - **Changes**: `Registry::on_change` sets the hook every open, join,
   answer and waiter leaving calls, outside the registry's lock, and a
   request dropped past its late window: by whichever call locks the
@@ -977,8 +977,34 @@ hands it through `Host::start` to `Service::from_host`):
   `access.*`, `credentials.*` and a `subscribe` to `access` to every
   peer, under either trust.
 
-Requests live in memory: a daemon exiting drops them with their held
-calls. Kept answers live in the files: `serve::Files::remembered` reads
+Requests outlive their daemon (`credentials::open_asks`): every open
+or join writes the request (id, instance and sandbox, its `AskKey`,
+what the call chose, method, route, when it opened, the end of its
+hold) to `asks.json` beside `access.json`, an answer removes it, a late
+`once` grant is written with its end and taken only while it is still
+in the file (`Registry::granted`: of two daemons sharing the file, one
+takes it), and each write drops what expired (`OpenAsks::prune`); the writes run under the
+registry's lock, each a read-modify-write under `asks.lock`, as two
+daemons overlap during a handoff. `daemon::run` loads the file into the
+registry at startup (`Registry::log_to`, then `Registry::load`), ids
+unchanged, expired entries left out; a file that doesn't parse is logged
+and the registry starts empty (the next write replaces it). A failed
+write is logged and leaves the file stale. So a retry of the same call joins
+the request, and `access pending`, `approve`, `deny` and `access wait`
+reach it, whichever daemon opened it. A held call never moves between
+processes: `Shared::drain` first drains the registry (`Registry::drain`,
+before the bridges go), which releases every held call with the
+`pending` refusal in its claim's shape plus `Retry-After:
+<DRAIN_RETRY_AFTER_SECS>` (2; `asks::released`, `decided` `drain`) and
+every `access wait` with `pending`. A draining registry then opens,
+raises and writes nothing: a call matching a request it holds is
+released against that id at once, any other is refused `403` `pending`
+with no request, "devsandbox's daemon is restarting: retry this call",
+and the same `Retry-After` (`asks::restarting`), so a request the
+successor answered is never written back. The retry opens a new
+connection, which reaches the successor.
+
+Kept answers live in the files: `serve::Files::remembered` reads
 `access.json` per call, as the rules are read with `credentials.toml`.
 They end with `rm` (`answers::forget_instance`: every answer kept for
 the instance) or `devsandbox access revoke <id>` (the answer, or the
@@ -1012,7 +1038,7 @@ take it past 10 MiB (`MAX_BYTES`). Fields: `time` (RFC 3339 UTC),
 request, `hit`, `stored`, `peer`, `missed`, `passed`), `reason`, `status`, `phantom` (`own`, `other-claim`,
 `foreign`), `refreshed: true` when the call renewed the token, and for a
 held call `request` (its id) and `decided` (`once`, `instance`,
-`always`, `deny`, `timeout`). An intercepted connection closed before any
+`always`, `deny`, `timeout`, `drain`). An intercepted connection closed before any
 request (not intercepted, no TLS, a failed handshake) leaves a line
 without `method` or `route`, `status` 0. Never a token or a phantom.
 Format reference: [credentials CLI](../../reference/credentials-cli.md#accesslog).

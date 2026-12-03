@@ -3,7 +3,8 @@
 //! `member.key` (nor its pending `member.key.next` or its `member.key.lock`),
 //! nor the credential broker's files beside it
 //! (`daemon_config::credential_files`: `credentials.toml`, the file store,
-//! `access.json`, `member-ca.key`, `member-ca.toml`, and their locks), nor
+//! `access.json`, `asks.json`, `member-ca.key`, `member-ca.toml`, and
+//! their locks), nor
 //! the package cache's store (`daemon_config::package_store`), which every
 //! instance's installs trust. Unlike the worker policy (`worker_policy`), this holds on every host,
 //! for every config and trust level, and no allowance lifts it: a bind whose
@@ -385,6 +386,8 @@ mod tests {
             "credentials-store.toml",
             "credentials-store.lock",
             "access.json",
+            "asks.json",
+            "asks.lock",
             "member-ca.key",
             "member-ca.toml",
         ];

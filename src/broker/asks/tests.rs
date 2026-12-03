@@ -476,3 +476,188 @@ fn a_second_answer_to_the_same_request_finds_it_answered_and_writes_nothing() {
     assert!(r.answer(&t.id, Answer::Instance).unwrap().is_none());
     assert!(!kept.exists());
 }
+
+fn reloaded(from: &Registry) -> Registry {
+    let r = Registry::new(from.data.clone());
+    r.load();
+    r
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+#[test]
+fn a_request_opened_by_one_registry_is_listed_answered_and_waited_on_through_the_next() {
+    let first = registry("reload");
+    let t = first.ask(&ask("pr.write", Some("o/r"), Duration::from_millis(10))).unwrap();
+    let id = t.id.clone();
+    assert_eq!(first.wait(t), None);
+    let saved = open_asks::load(&open_asks::path(&first.data)).unwrap();
+    assert_eq!(saved.requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [id.as_str()]);
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(open_asks::path(&first.data)).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600);
+
+    let next = Arc::new(reloaded(&first));
+    let listed = next.pending();
+    assert_eq!(listed.len(), 1);
+    let p = &listed[0];
+    assert_eq!((p.id.as_str(), p.instance.as_str(), p.sandbox.as_str(), p.waiting), (id.as_str(), "web-1", "web", 0));
+    assert_eq!((p.method.as_str(), p.route.as_str(), p.kind.as_str()), ("POST", "/repos/o/r/pulls", "github"));
+    assert_eq!(p.key, ask("pr.write", Some("o/r"), LONG).key);
+    assert_eq!(p.opened_unix, first.pending()[0].opened_unix);
+    let retry = next.ask(&ask("pr.write", Some("o/r"), LONG)).unwrap();
+    assert_eq!((retry.id(), retry.opened()), (id.as_str(), false), "a retry joins the loaded request");
+    let waiter = {
+        let (r, id) = (Arc::clone(&next), id.clone());
+        thread::spawn(move || r.wait_answer(&id, "web-1-id", r.now() + LONG))
+    };
+    let held = {
+        let r = Arc::clone(&next);
+        thread::spawn(move || r.wait(retry))
+    };
+    thread::sleep(Duration::from_millis(50));
+    next.answer(&id, Answer::Deny).unwrap().unwrap();
+    assert_eq!(waiter.join().unwrap(), Outcome::Answered(Answer::Deny));
+    assert_eq!(held.join().unwrap(), Some(Answer::Deny));
+    assert!(open_asks::load(&open_asks::path(&first.data)).unwrap().requests.is_empty(), "answered: gone from the file");
+    assert!(reloaded(&first).pending().is_empty());
+}
+
+#[test]
+fn a_late_once_grant_survives_the_reload_and_is_taken_once() {
+    let first = registry("reload-grant");
+    let key = ask("pr.write", None, LONG).key;
+    let t = first.ask(&ask("pr.write", None, Duration::from_millis(10))).unwrap();
+    let id = t.id.clone();
+    first.wait(t);
+    first.answer(&id, Answer::Once).unwrap().unwrap();
+    let saved = open_asks::load(&open_asks::path(&first.data)).unwrap();
+    assert!(saved.requests.is_empty());
+    assert_eq!(saved.grants.iter().map(|g| (g.id.as_str(), &g.key)).collect::<Vec<_>>(), [(id.as_str(), &key)]);
+    let next = reloaded(&first);
+    assert!(next.pending().is_empty());
+    assert!(next.granted(&key));
+    assert!(!next.granted(&key), "one call only");
+    assert!(!reloaded(&first).granted(&key), "taken from the file too");
+}
+
+#[test]
+fn expired_entries_are_dropped_on_load_and_pruned_on_write() {
+    let r = registry("reload-expired");
+    let path = open_asks::path(&r.data);
+    let now = unix_ms();
+    let late = LATE_GRANT.as_millis() as u64;
+    let saved = |id: &str, scope: &str, held_until_ms: u64| OpenRequest {
+        id: id.into(),
+        instance: "web-1".into(),
+        sandbox: "web".into(),
+        key: ask(scope, None, LONG).key,
+        kind: "github".into(),
+        method: "POST".into(),
+        route: "/x".into(),
+        opened: now / 1000,
+        held_until_ms,
+    };
+    open_asks::update(&path, |o| {
+        o.put_request(saved("R-AAAAAAAAAAAA", "old", now - late - 1));
+        o.put_request(saved("R-BBBBBBBBBBBB", "live", now - 1000));
+        o.put_grant(LateGrant { id: "R-CCCCCCCCCCCC".into(), key: ask("gone", None, LONG).key, until_ms: now - 1 });
+    })
+    .unwrap();
+    r.load();
+    assert_eq!(r.pending().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["R-BBBBBBBBBBBB"]);
+    assert!(!r.granted(&ask("gone", None, LONG).key));
+    let t = r.ask(&ask("new", None, LONG)).unwrap();
+    let left = open_asks::load(&path).unwrap();
+    assert_eq!(left.requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["R-BBBBBBBBBBBB", t.id()]);
+    assert!(left.grants.is_empty());
+}
+
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[test]
+fn a_corrupt_file_starts_empty_with_a_log_line_and_is_replaced() {
+    let r = registry("reload-corrupt");
+    let path = open_asks::path(&r.data);
+    std::fs::create_dir_all(&r.data).unwrap();
+    std::fs::write(&path, "{ not json").unwrap();
+    r.log_to(|line| LOGGED.lock().unwrap().push(line.to_string()));
+    r.load();
+    let logged = LOGGED.lock().unwrap().clone();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("invalid") && logged[0].ends_with("starting with no open permission requests"), "{}", logged[0]);
+    assert!(r.pending().is_empty());
+    let t = r.ask(&ask("pr.write", None, LONG)).unwrap();
+    assert_eq!(open_asks::load(&path).unwrap().requests[0].id, t.id);
+}
+
+#[test]
+fn a_drain_releases_every_hold_and_wait_and_holds_nothing_after() {
+    let r = Arc::new(registry("drain"));
+    let t = r.ask(&ask("pr.write", None, LONG)).unwrap();
+    let id = t.id.clone();
+    let held = {
+        let r = Arc::clone(&r);
+        thread::spawn(move || r.wait(t))
+    };
+    let waited = {
+        let (r, id) = (Arc::clone(&r), id.clone());
+        thread::spawn(move || served(Some(&r), "web-1-id", &wait_request(&id, Some(30)), Duration::from_secs(10)))
+    };
+    thread::sleep(Duration::from_millis(50));
+    let started = Instant::now();
+    assert!(!r.draining());
+    r.drain();
+    assert_eq!(held.join().unwrap(), None);
+    assert_eq!(waited.join().unwrap(), "status ok\nbody pending\n");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(r.draining());
+    assert_eq!(r.pending()[0].id, id, "still open, for the successor");
+
+    let file = std::fs::read_to_string(open_asks::path(&r.data)).unwrap();
+    let started = Instant::now();
+    let retry = r.ask(&ask("pr.write", None, LONG)).unwrap();
+    assert_eq!((retry.id(), retry.opened()), (id.as_str(), false), "a retry is released against its request");
+    assert_eq!(r.wait(retry), None);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(r.wait_answer(&id, "web-1-id", r.now() + LONG), Outcome::Pending);
+    let e = r.ask(&ask("other", None, LONG)).unwrap_err();
+    assert_eq!((e.status, e.verdict, e.request.as_deref()), (403, "pending", None));
+    assert_eq!(e.retry_after_secs, Some(DRAIN_RETRY_AFTER_SECS));
+    assert_eq!(r.pending().len(), 1, "nothing opened");
+    assert_eq!(std::fs::read_to_string(open_asks::path(&r.data)).unwrap(), file, "nothing written");
+    let refusal = released(&id, "why".into());
+    assert_eq!((refusal.status, refusal.verdict, refusal.request.as_deref()), (403, "pending", Some(id.as_str())));
+    assert_eq!(refusal.retry_after_secs, Some(DRAIN_RETRY_AFTER_SECS));
+}
+
+#[test]
+fn two_live_registries_on_one_file_take_a_grant_once_and_a_draining_one_resurrects_nothing() {
+    let old = registry("two-live");
+    let key = ask("pr.write", None, LONG).key;
+    let t = old.ask(&ask("pr.write", None, Duration::from_millis(10))).unwrap();
+    let granted = t.id.clone();
+    old.wait(t);
+    old.answer(&granted, Answer::Once).unwrap().unwrap();
+    let t = old.ask(&ask("other", None, Duration::from_millis(10))).unwrap();
+    let open = t.id.clone();
+    old.wait(t);
+    let new = reloaded(&old);
+    assert!(new.granted(&key));
+    assert!(!old.granted(&key), "the file had it no more");
+    assert!(!new.granted(&key) && !reloaded(&old).granted(&key), "taken once in all");
+
+    old.drain();
+    new.answer(&open, Answer::Once).unwrap().unwrap();
+    let retry = old.ask(&ask("other", None, LONG)).unwrap();
+    assert_eq!((retry.id(), retry.opened()), (open.as_str(), false));
+    assert_eq!(old.wait(retry), None);
+    assert!(old.ask(&ask("third", None, LONG)).unwrap_err().request.is_none(), "no request raised");
+    let saved = open_asks::load(&open_asks::path(&old.data)).unwrap();
+    assert!(saved.requests.is_empty(), "answered on the successor, not resurrected: {saved:?}");
+    assert_eq!(saved.grants.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), [open.as_str()]);
+    assert_eq!(old.pending().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), [open.as_str()], "only the stale cache");
+    assert!(new.granted(&ask("other", None, LONG).key), "the successor's grant is intact");
+}

@@ -632,7 +632,49 @@ scope; `presence` only for a presence request's, `{"route": "DELETE
 /repos/o/r/git/refs/tags/v1", "target": "refs/tags/v1"}` (`asks::PresenceAt`);
 `instance` is the name when answered, for display; `at` RFC 3339 UTC. Another `version` fails the file, as do unknown keys.
 
-Both credential files, their locks, `access.json` and the member CA's
+## `asks.json`
+
+Next to `access.json` (`open_asks::path`, `daemon_config::ASKS`),
+0600, written under `asks.lock` (`open_asks::update`, a temp file
+created 0600 and renamed): the permission requests still open and the
+late `once` grants not yet taken, so a daemon's restart or upgrade keeps
+them. Written by the daemon's `asks::Registry` on every open, join,
+answer and grant, each write dropping what expired (a grant is taken
+only while it is still in the file); read once, when the daemon starts. After a restart the request keeps its id: `access
+pending` lists it, `access approve|deny <request>` answers it, a retry
+of the call joins it, and `devsbd access wait <request>` (which a
+draining daemon answers `pending`, exit 4) waits on it again.
+
+```json
+{
+  "version": 1,
+  "requests": [
+    {
+      "id": "R-3JX8W1PZ6N2C",
+      "instance": "web-1",
+      "sandbox": "web",
+      "key": { "instance_id": "…", "credential": "github-work", "scope": "pr.write", "repo": "o/r" },
+      "kind": "github",
+      "method": "POST",
+      "route": "/repos/o/r/pulls",
+      "opened": 1795000000,
+      "held_until_ms": 1795000120000
+    }
+  ],
+  "grants": [
+    { "id": "R-7QK2M9V4T1BD", "key": { "instance_id": "…", "credential": "github-work", "scope": "issues.write" }, "until_ms": 1795000420000 }
+  ]
+}
+```
+
+`key` is the request's `AskKey` (`repo` and `presence` as in
+`access.json`); `opened` is unix seconds, `held_until_ms` and
+`until_ms` unix milliseconds. A request is dropped `LATE_GRANT` (5 min)
+past `held_until_ms`, a grant at `until_ms`. Another `version` or an
+unknown key fails the file: the daemon logs it and starts with no open
+requests, and its next write replaces the file.
+
+Both credential files, their locks, `access.json`, `asks.json` and the member CA's
 `member-ca.key` and `member-ca.toml` ([member CA](../architecture/credentials/ca.md)) are refused as bind and build sources in every container,
 like `member.key` (`key_guard`, `daemon_config::credential_files`;
 [fleet](../architecture/daemon/fleet.md), *Key at rest*).
@@ -664,6 +706,6 @@ take the file past 10 MiB. Never a token or a phantom.
 | `phantom` | whose phantom the call carried: `own`, `other-claim`, `foreign`; `null` for none |
 | `refreshed` | `true` when the call renewed the credential's token; absent otherwise |
 | `request` | the permission request (`R-…`) the call was held on, or the one a refusal names (past the cap, a kept deny); absent otherwise |
-| `decided` | how the call's last hold ended: `once`, `instance`, `always`, `deny`, `timeout`; absent for a call never held |
+| `decided` | how the call's last hold ended: `once`, `instance`, `always`, `deny`, `timeout`, `drain` (released by a draining daemon); absent for a call never held |
 
 How calls are decided: [broker](../architecture/credentials/broker.md).
