@@ -1,7 +1,8 @@
 # Credentials decisions
 
 The rules that shape the GitHub credential: how a broad token is granted
-and how the broker fences what any GitHub credential can read, and how
+and how the broker fences what any GitHub credential can read, how a
+claim's auth hosts and unscoped routes are refused, and how
 permission requests outlive their daemon, each with why and what was
 rejected.
 
@@ -60,6 +61,64 @@ anything else goes without the credential, and an unscoped GraphQL
   needlessly.
 - Code: `broker::github::Fence::pinned_ids`, `broker::github::prune::prune`,
   `broker::github::scrub::scrub`, `broker::github::search::decide`
+
+## Auth hosts fail closed
+
+A claim's upstream marked `auth` (only on an `intercept` claim, never
+one of its `git.hosts`) is intercepted like its other upstreams and
+refused every request, phantom or not: no body is read, and policy
+refuses before the strict path and the phantom's slot, checking only
+for another claim's or instance's phantom (a `leak`, still refused the
+same way). The refusal is a `400` in OAuth's error shape,
+`unauthorized_client` with the reason in `error_description`, whatever
+the claim's `refusal` (the serve loop's own refusals there too), and
+names `devsandbox login <kind>`: logging in happens on the home. The
+marker is pinned, so dropping it is a new version to approve, and an
+upstream marker a build doesn't know fails the claim's canonical form
+rather than being dropped.
+
+- Why: a token exchange carries no phantom in an inject slot, so before
+  this it went upstream uninjected, and a code redeemed there put a real
+  token in the sandbox. Refusing the host, not a list of its routes,
+  holds when an endpoint moves or a new grant type appears. `400` with
+  an error code is what RFC 6749 §5.2 has a token endpoint answer, so an
+  OAuth client prints `error_description` instead of failing on a body
+  it can't read; `unauthorized_client` says the grant isn't open to this
+  client rather than that its code or credentials were bad.
+- Rejected: forwarding phantom-less auth requests as uninjected ones are
+  (the sandbox would hold redeemable tokens); refusing in the claim's own
+  shape (an Anthropic or JSON error from a token endpoint is one no OAuth
+  client reads); `403` (§5.2 answers `400`, or `401` for a client that
+  failed to authenticate, never `403`); an `auth` marker on `base-url`
+  claims (their listeners stand for one API each; a login host there is
+  a mode the claim doesn't have); an `auth` git host (git's proxy port
+  intercepts only git, so the host's other requests would be tunnelled
+  past the refusal).
+- Code: `credentials::claim::Upstream::auth`, `broker::policy::steps`,
+  `broker::policy::is_auth_host`, `broker::serve::Service::request`,
+  `broker::refusal::Refusal::body`
+
+## Deny by default
+
+A claim's pinned `other` decides a route in none of its scopes: `ask`
+(the default, and what an absent field means, so existing versions keep
+their hash) asks for it as scope `other`; `deny` refuses it in the
+claim's shape, HTTP routes and GraphQL operations alike. A repo-fenced
+claim refuses such routes either way. A call with no phantom in an
+inject slot is decided before scopes and still goes upstream
+uninjected: a user's own key passes.
+
+- Why: a provider's API holds routes no agent should reach with a
+  brokered credential (minting keys, switching workspaces), and new ones
+  appear without notice; asking for each puts that call on the user, so
+  a provider claim names what its client needs and denies the rest.
+- Rejected: denying by default for every claim (the sentry and github
+  claims rely on asking for routes their tables don't list yet);
+  listing the rest in `never` (it can't name routes that don't exist
+  yet); refusing phantom-less calls too (it would block the user's own
+  key on a host they share with the broker).
+- Code: `credentials::claim::Other`, `broker::policy::steps`,
+  `broker::policy::graphql_scopes`
 
 ## Revoking
 

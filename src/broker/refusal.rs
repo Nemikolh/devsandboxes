@@ -68,6 +68,11 @@ impl Refusal {
                 "error": { "code": -32001, "message": message },
                 "devsandbox": self.devsandbox(),
             }),
+            Some(Shape::Oauth {}) => json!({
+                "error": if self.status >= 500 { "server_error" } else { "unauthorized_client" },
+                "error_description": message,
+                "devsandbox": self.devsandbox(),
+            }),
             Some(Shape::Git {}) => return ("text/plain; charset=utf-8", format!("{message}\n").into_bytes()),
         };
         ("application/json", serde_json::to_vec(&doc).expect("a JSON value serializes"))
@@ -171,6 +176,12 @@ mod tests {
         assert_eq!((body["type"].as_str(), body["error"]["type"].as_str()), (Some("error"), Some("permission_error")));
         let (_, body) = parse(&r.response(Some(&Shape::Mcp {}), false));
         assert_eq!(body["error"]["code"], -32001);
+        let (head, body) = parse(&r.response(Some(&Shape::Oauth {}), false));
+        assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"), "{head}");
+        assert_eq!((body["error"].as_str(), body["error_description"].as_str()), (Some("unauthorized_client"), Some("devsandbox: bad  request")));
+        assert_eq!(body["devsandbox"]["verdict"], "refused");
+        let (_, body) = parse(&Refusal::new(503, "error", "x").response(Some(&Shape::Oauth {}), false));
+        assert_eq!(body["error"], "server_error");
         let (head, body) = parse(&r.response(Some(&Shape::Git {}), false));
         assert!(head.contains("text/plain"), "{head}");
         assert_eq!(body, Value::String("devsandbox: bad  request\n".into()));

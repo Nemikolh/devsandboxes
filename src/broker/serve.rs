@@ -13,7 +13,7 @@
 //! token is renewed ahead of expiry, and on an upstream 401 renewed and the
 //! call replayed when its body was held; any other injected call's 401 is
 //! turned into a refusal naming `devsandbox login`. An LFS batch's body is
-//! read before policy (its `operation` makes it a read or a write), and an
+//! read before policy, except on an auth host (its `operation` makes it a read or a write), and an
 //! injected batch's response has its transfers put behind handles on the
 //! instance's LFS listener ([`super::lfs`]), whose connections this serves
 //! too: each request's handle forwarded to its stored `href` with its
@@ -441,7 +441,12 @@ impl Service {
     fn request(&self, caller: &Caller, header: &ProxyHeader, conn: &mut Conn) -> io::Result<bool> {
         let read = self.read_head(conn);
         let state = State::load_at(&self.state);
-        let shape = state.as_ref().ok().and_then(|s| claim_shape(s, caller, header));
+        let own = state.as_ref().ok().and_then(|s| instance_claim(s, caller, header));
+        let auth = own.as_ref().is_some_and(|c| policy::is_auth_host(c, header));
+        let shape = match auth {
+            true => Some(Shape::Oauth {}),
+            false => own.as_ref().and_then(|c| c.refusal.clone()),
+        };
         let mut line = self.line(caller);
         let head = match read {
             Ok(Some(h)) => h,
@@ -478,7 +483,7 @@ impl Service {
         };
 
         let mut batch = None;
-        if route::lfs_batch(&head.method, head.target.path()) {
+        if !auth && route::lfs_batch(&head.method, head.target.path()) {
             match batch_body(&head, conn)? {
                 Ok(read) => batch = Some(read),
                 Err((r, close)) => {
@@ -490,7 +495,7 @@ impl Service {
         let mut gql = None;
         let mut marked = None;
         let mut json = None;
-        let own = instance_claim(&state, caller, header);
+        let own = own.filter(|_| !auth);
         let path = head.target.path();
         if route::graphql(&head.method, path) && own.as_ref().is_some_and(|c| c.graphql()) {
             let to_api = match header {
@@ -1352,10 +1357,6 @@ impl Fetch for Dial<'_> {
         };
         upstream.send(Request { method: req.method, url: &url, headers: req.headers, body, private })
     }
-}
-
-fn claim_shape(state: &State, caller: &Caller, header: &ProxyHeader) -> Option<Shape> {
-    instance_claim(state, caller, header)?.refusal
 }
 
 fn instance_claim(state: &State, caller: &Caller, header: &ProxyHeader) -> Option<claim::Pinned> {

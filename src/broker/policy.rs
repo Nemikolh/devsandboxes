@@ -9,7 +9,9 @@
 //!    stands for the upstream the helper's header names; intercept: the
 //!    `CONNECT` target is port 443 of an upstream of one of its
 //!    intercept-mode claims ([`intercept_claim`]) (that claim is "the
-//!    claim" below);
+//!    claim" below); every request to an upstream the claim marks `auth`
+//!    is refused, phantom or not, in OAuth's error shape, a phantom of
+//!    another claim or instance in a slot marked a leak;
 //! 3. the path is strict ([`route::check_path`]), whatever comes next, so
 //!    nothing an upstream would resolve differently is ever forwarded;
 //! 4. the phantom, looked for only in inject slots: any other claim's
@@ -25,7 +27,8 @@
 //! 7. the upstream and the phantom's slot are in that copy;
 //! 8. the route: `never` routes refused; a route in no scope is `other`,
 //!    asked for a claim without a repo fence, refused for a fenced one
-//!    (an answer couldn't name a repo); a path past `{repo}` that decodes
+//!    (an answer couldn't name a repo) or one pinning `other: deny`, GraphQL
+//!    operations included; a path past `{repo}` that decodes
 //!    badly refused;
 //!    `POST /graphql` to a claim with GraphQL routes is its operation's
 //!    instead ([`graphql_scopes`]): a query's `graphql query` route,
@@ -115,6 +118,7 @@ use crate::devsbd::proto::ProxyHeader;
 use crate::state::{Instance, State};
 
 const FENCED_OTHER: &str = "and a repo-fenced claim never asks for one";
+const DENIED_OTHER: &str = "and the claim denies every route it doesn't name";
 
 pub trait Sources {
     fn home(&self) -> Result<Home>;
@@ -332,6 +336,19 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     {
         return Err(no_listener(listener, upstream));
     }
+    if is_auth_host(&own_claim, call.header) {
+        cx.shape = Some(Shape::Oauth {});
+        if let Err(leak) = leaked(call.head, inst, own, &own_claim, state, &to, cx) {
+            return Err(Refusal { status: 400, ..leak });
+        }
+        let kind = &own.kind;
+        return Err(Refusal::new(
+            400,
+            "refused",
+            format!("`{upstream}` is an auth host of the `{kind}` claim: no login or token exchange from the sandbox goes through, log in on the home"),
+        )
+        .todo(format!("devsandbox login {kind}")));
+    }
 
     let head = call.head;
     let path = head.target.path();
@@ -439,6 +456,11 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
             Scoped::Other if approved.fenced() => {
                 return Err(Refusal::refused(format!(
                     "`{call_route}` is in no scope of the `{kind}` claim (scope `other`), {FENCED_OTHER}"
+                )));
+            }
+            Scoped::Other if approved.other == claim::Other::Deny => {
+                return Err(Refusal::refused(format!(
+                    "`{call_route}` is in no scope of the `{kind}` claim (scope `other`), {DENIED_OTHER}"
                 )));
             }
             Scoped::Other => (claim::OTHER_SCOPE.to_string(), true),
@@ -754,6 +776,12 @@ fn graphql_scopes(
                 cx.scope = Some(claim::OTHER_SCOPE.to_string());
                 Err(Refusal::refused(format!(
                     "`{route}` is in no scope of the `{kind}` claim (scope `other`), {FENCED_OTHER}"
+                )))
+            }
+            None if claim.other == claim::Other::Deny => {
+                cx.scope = Some(claim::OTHER_SCOPE.to_string());
+                Err(Refusal::refused(format!(
+                    "`{route}` is in no scope of the `{kind}` claim (scope `other`), {DENIED_OTHER}"
                 )))
             }
             None => {
@@ -1099,6 +1127,38 @@ fn phantom_slot(
     to: &str,
     cx: &mut Context,
 ) -> Result<Option<Slot>, Refusal> {
+    leaked(head, inst, own, own_claim, state, to, cx)?;
+    let mut filled = Vec::new();
+    for s in &own_claim.inject {
+        if slot_count(head, s) > 1 {
+            return Err(Refusal::new(400, "refused", format!("{} is sent more than once", slot_name(s))));
+        }
+        if let Some(v) = slot_values(head, s).into_iter().next() {
+            filled.push((s.clone(), v));
+        }
+    }
+    if filled.len() > 1 {
+        return Err(Refusal::new(400, "refused", format!("both inject slots of the `{}` claim are filled", own.kind)));
+    }
+    Ok(filled.into_iter().find(|(_, v)| *v == own.phantom).map(|(s, _)| {
+        cx.phantom = Some(Phantom::Own);
+        s
+    }))
+}
+
+pub fn is_auth_host(claim: &Pinned, header: &ProxyHeader) -> bool {
+    matches!(header, ProxyHeader::Intercept { host, .. } if claim.upstreams.iter().any(|u| u.host == *host && u.auth))
+}
+
+fn leaked(
+    head: &RequestHead,
+    inst: &Instance,
+    own: &InstanceClaim,
+    own_claim: &Pinned,
+    state: &State,
+    to: &str,
+    cx: &mut Context,
+) -> Result<(), Refusal> {
     let mut seen: Vec<String> = Vec::new();
     for c in &inst.claims {
         let slots = if c.phantom == own.phantom {
@@ -1132,23 +1192,7 @@ fn phantom_slot(
             return Err(Refusal::new(403, "leak", "another instance's phantom was sent from this one"));
         }
     }
-
-    let mut filled = Vec::new();
-    for s in &own_claim.inject {
-        if slot_count(head, s) > 1 {
-            return Err(Refusal::new(400, "refused", format!("{} is sent more than once", slot_name(s))));
-        }
-        if let Some(v) = slot_values(head, s).into_iter().next() {
-            filled.push((s.clone(), v));
-        }
-    }
-    if filled.len() > 1 {
-        return Err(Refusal::new(400, "refused", format!("both inject slots of the `{}` claim are filled", own.kind)));
-    }
-    Ok(filled.into_iter().find(|(_, v)| *v == own.phantom).map(|(s, _)| {
-        cx.phantom = Some(Phantom::Own);
-        s
-    }))
+    Ok(())
 }
 
 fn slot_name(s: &Slot) -> String {

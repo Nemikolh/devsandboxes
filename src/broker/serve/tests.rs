@@ -18,7 +18,7 @@ use serde_json::Value;
 use super::*;
 use crate::broker::policy::tests::{
     FOREIGN, GH, LFS_PORT, OWN, caller, git_basic, github, home_with, intercept_home, intercept_state, sentry, state_with,
-    with_lfs,
+    with_auth_host, with_lfs,
 };
 use crate::broker::upstream::Timeouts;
 use crate::credentials::oauth::tests::{GITHUB_TOKEN, field, form, json, path};
@@ -964,6 +964,42 @@ fn intercept_refusals_close_the_stream() {
     assert_eq!(count("`api.github.com:8443` is no intercepted upstream"), 1, "{lines:?}");
     assert_eq!(count("TLS handshake for `api.github.com`"), 3, "{lines:?}");
     assert_eq!(count("\"allow\""), 1, "{lines:?}");
+}
+
+#[test]
+fn an_auth_host_request_never_reaches_the_upstream() {
+    let (port, seen) = upstream_server(echo);
+    let claim = with_auth_host(private(github()), "github.com");
+    let mut state = intercept_state(claim.clone());
+    for c in state.instances.values_mut().flat_map(|i| &mut i.claims).filter(|c| c.kind == "github") {
+        c.listeners.clear();
+    }
+    let rig = Rig::with("intercept-auth", port, state, intercept_home(&claim), "github-work", &claim);
+    covered(&rig);
+    rig.service.leaf("github.com").unwrap();
+    for extra in ["".to_string(), format!("Authorization: token {GH}\r\n")] {
+        let mut c = rig.intercept_to("github.com", 443, Some("github.com"), &[b"http/1.1"]).unwrap();
+        let a = c.call("POST", "/v1/oauth/token", &extra, b"grant_type=authorization_code&code=c");
+        assert_eq!(a.status, 400, "{a:?}");
+        let body = a.json();
+        assert_eq!(body["error"], "unauthorized_client", "{body}");
+        assert!(body["error_description"].as_str().unwrap().contains("devsandbox login github"), "{body}");
+    }
+    let mut c = rig.intercept_to("github.com", 443, Some("github.com"), &[b"http/1.1"]).unwrap();
+    c.host = "evil.example".into();
+    let a = c.call("GET", "/login/oauth/authorize", "", b"");
+    let body = a.json();
+    assert!(body["error_description"].as_str().unwrap().contains("Host"), "a refusal before policy is OAuth's too: {body}");
+    assert_eq!(body["error"], "unauthorized_client", "{body}");
+    let mut c = rig.intercept_to("github.com", 443, Some("github.com"), &[b"http/1.1"]).unwrap();
+    let a = c.call("POST", "/o/r.git/info/lfs/objects/batch", "Content-Type: application/vnd.git-lfs+json\r\n", b"not json");
+    assert_eq!(a.status, 400, "{a:?}");
+    assert!(a.json()["error_description"].as_str().unwrap().contains("is an auth host"), "no body read first: {a:?}");
+    assert!(seen.lock().unwrap().is_empty(), "nothing was dialed");
+
+    let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
+    assert_eq!(c.call("GET", "/user", &format!("Authorization: token {GH}\r\n"), b"").status, 200);
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 #[test]

@@ -127,6 +127,16 @@ only for a call carrying the phantom). First refusal answers:
    `CONNECT` host among its upstreams, port 443 only; listeners play no
    part. That claim is "the claim" below, so a phantom of another claim
    (a base-URL claim's included) sent to it is a `leak` at step 4.
+   **Auth host**: every request to an upstream the claim marks `auth`
+   (`Upstream::auth`, intercept claims only; `policy::is_auth_host`) is
+   refused here, phantom or not, before the strict path and the
+   phantom's slot are checked: a `400` in OAuth's shape (`oauth`,
+   [Refusals](#refusals)) naming `devsandbox login <kind>`. Another
+   claim's or instance's phantom in a slot is still a `leak` (marked in
+   the log, the same `400`). The serve loop reads no body for an auth
+   host before policy, and every refusal it answers there itself (a
+   malformed head, the browser and `Host` guards) takes OAuth's shape
+   too, whatever the claim's `refusal`. Nothing reaches an auth host.
 3. **Strict path** (`route::check_path`): a dot-segment (`.`, `..`), an
    encoded dot (`%2e` in any case, anywhere) or an empty segment (`//`)
    anywhere in the path is a `400`, for every call, phantom or not, so no
@@ -155,8 +165,9 @@ only for a call carrying the phantom). First refusal answers:
 8. **Route** (`route::scope_of` on the copy, [Route matching](#route-matching)):
    a `never` route is refused always; a route in no scope is `other`:
    asked on a claim without a repo fence, refused on a fenced one (an
-   answer couldn't name a repo); a path past `{repo}` that decodes badly
-   is a `400`.
+   answer couldn't name a repo) or one pinning `other: deny`
+   (`Pinned::other`, GraphQL operations included); a path past `{repo}`
+   that decodes badly is a `400`.
    `POST /graphql` to a claim with GraphQL routes is decided by its
    operation instead, its mutation inputs placed in the fence here too
    ([GraphQL](#graphql)), each scope it needs then taking step 11; a
@@ -200,7 +211,8 @@ ask (`asks::Ask`: its key, the instance and its sandbox, method and route, the c
 log context: kind, credential, scope, whose phantom, the instance's
 listeners (none in intercept mode), the outside repo and the refusal
 shape (the approved copy's once read, else the instance's; git's for any
-git smart-HTTP request, `route::git_service`, so git prints the reason).
+git smart-HTTP request, `route::git_service`, so git prints the reason;
+OAuth's for an auth host's).
 
 ### Route matching
 
@@ -814,6 +826,13 @@ matched by host, injection, redaction, and the upstream call to
 `Location` passes as is and `rewrite` isn't applied. The connection
 closes with a TLS `close_notify`.
 
+An auth host (an upstream marked `auth`: a provider's authorize, token,
+device, registration or revoke host) is an upstream like any other here:
+on the proxy port, in the member CA's name constraints, admitted and
+terminated. Policy then refuses each of its requests
+([Policy](#policy), step 2), so a sandbox's login or token exchange
+never reaches the provider through the broker.
+
 ### Cache hosts
 
 A cache host is a registry host the instance's `caches` binds
@@ -1033,9 +1052,12 @@ one-line reason at the claim's field (`detail` for sentry; a dotted field
 nests) beside a `devsandbox` object (`verdict`, `credential`, `scope`,
 `request`: the permission request of a `pending` or `denied` verdict,
 `do`); `anthropic` is Anthropic's error object; `mcp` a JSON-RPC error;
-`git` the reason as a text body. No shape: `json` with `message`. `403`
+`git` the reason as a text body; `oauth` OAuth's error object
+(`error`: `unauthorized_client`, `server_error` for a `5xx`;
+`error_description` the reason), the shape every auth host refusal
+takes. No shape: `json` with `message`. `403`
 for policy refusals, held calls' refusals and leaks, `400` for
-malformed requests and strict paths, `503` when a file can't be read, `502` for a failed upstream.
+malformed requests, strict paths and auth hosts (a leak there too), `503` when a file can't be read, `502` for a failed upstream.
 Never `WWW-Authenticate`.
 
 ## `access.log`

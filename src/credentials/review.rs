@@ -38,9 +38,13 @@ impl View {
             .iter()
             .map(|u| {
                 let host = u.get("host").and_then(Value::as_str).context("an upstream without `host`")?;
-                Ok(match u.get("private").and_then(Value::as_bool) {
-                    Some(true) => format!("{host} (private)"),
-                    _ => host.to_string(),
+                let marks: Vec<&str> = ["private", "auth"]
+                    .into_iter()
+                    .filter(|m| u.get(*m).and_then(Value::as_bool) == Some(true))
+                    .collect();
+                Ok(match marks.is_empty() {
+                    true => host.to_string(),
+                    false => format!("{host} ({})", marks.join(", ")),
                 })
             })
             .collect::<Result<_>>()?;
@@ -340,6 +344,14 @@ mod tests {
         let d = diff(&old, &view(&private));
         assert_eq!(d.upstreams.added, ["us.sentry.io (private)"]);
         assert_eq!(d.upstreams.removed, ["us.sentry.io"]);
+        let mut auth = old_json.clone();
+        auth["upstreams"] = json!(["sentry.io", "us.sentry.io", { "host": "de.sentry.io", "private": true, "auth": true }]);
+        let d = diff(&old, &view(&auth));
+        assert_eq!((d.upstreams.added, d.upstreams.removed), (vec!["de.sentry.io (private, auth)".to_string()], vec!["de.sentry.io".to_string()]));
+        let mut deny = old_json.clone();
+        deny["other"] = json!("deny");
+        assert_eq!(view(&deny).rest["other"], "deny");
+        assert_eq!(diff(&old, &view(&deny)).changed, ["other"]);
 
         let cli = fixture_json("sentry-cli");
         let mut unrewritten = cli.clone();

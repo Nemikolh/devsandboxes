@@ -132,7 +132,8 @@ login is a paste with `create`.
 
 A claim version is approved after its review, the version as a tree
 (`View::fold`): ``claim `<kind>` (<mode>)`` with its short version, the
-upstreams (inline when one, else listed), `scopes` with each scope's route count, its routes under it,
+upstreams (inline when one, else listed; each marked `(private)`,
+`(auth)` or `(private, auth)` as pinned), `scopes` with each scope's route count, its routes under it,
 and `never` (red) with every route no ask or rule opens. `scopes` and
 `never` start folded, showing their first two lines and `… N more`. On
 a terminal the question is a pick (docs/architecture/cli-prompts.md):
@@ -263,7 +264,7 @@ as a unique prefix, else the only one; none or several refused), shown
 red, routes added and removed per scope, `(new)` and `(dropped)` scopes
 folded and edited ones open, `never` routes `+`/`-`, open, and `also
 changed:` naming every other pinned field that differs, `mode`, `inject`,
-`login`, `checkShows`, `refusal`, `tokens`, a kept scope's `permissions` and a login's `create`
+`login`, `checkShows`, `refusal`, `other`, `tokens`, a kept scope's `permissions` and a login's `create`
 page or `scope`, `login.<method>.create` and `login.<method>.scope`
 (a broad login's method read `<method>.broad`), among them), or its
 review as `login` shows it when none is approved. Same question as

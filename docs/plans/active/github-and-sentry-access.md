@@ -39,7 +39,7 @@ phantoms. One feature per instance claims a given credential
 
 | field | says |
 |---|---|
-| `upstreams` | hosts the credential is for, one marked `private` if it's on the LAN (credential-broker, *The broker*) |
+| `upstreams` | hosts the credential is for, one marked `private` if it's on the LAN (credential-broker, *The broker*); on an `intercept` claim, any marked `auth` (a provider's login and token hosts; never a `git` host) are refused every request |
 | `mode` | `base-url` or `intercept` |
 | `inject` | where the token goes: a header and its format, basic auth, a query parameter; two slots where clients differ (Anthropic's `x-api-key` and `Authorization: Bearer`), the one holding the phantom taken |
 | `phantom` | env vars, and files from a template (`hosts.yml` is YAML, `.sentryclirc` INI) in the remote user's home; a prefix, if the client reads its mode from it |
@@ -52,6 +52,7 @@ phantoms. One feature per instance claims a given credential
 | `tokens` | what the secret may be: the token kinds it can act as (`as`, `user` / `app`: *Whose token*), the prefixes `login` accepts (`accept`: `github_pat_`, `ghu_`), the response header reporting a pasted token's expiry (`expiry`) |
 | `scopes` | named scopes over routes and GraphQL mutations, with the app permissions each needs: `pr.write = ["POST /repos/{repo}/pulls", "graphql mutation createPullRequest", …]` |
 | `never` | routes no ask or rule opens |
+| `other` | what a route in no scope gets: `ask` (the default) or `deny` |
 | `presence` | routes and ref forms that always ask a human, with the field naming each one's target (credential-broker, *`presence`*) |
 | `hold` | how long an `ask` holds the call (credential-broker, *Permission requests*) |
 | `refusal` | the upstream's error shape refusals take (credential-broker, *Refusals*) |

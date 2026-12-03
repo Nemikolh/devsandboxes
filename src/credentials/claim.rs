@@ -40,8 +40,8 @@ pub const GRAPHQL_PATH: &str = "/graphql";
 
 const FIELDS: &[&str] = &[
     "upstreams", "mode", "inject", "phantom", "git", "baseUrl", "rewrite", "login", "check",
-    "checkShows", "mint", "scopes", "never", "presence", "hold", "refusal", "fence", "ca", "lfs", "tokens",
-    "orgs",
+    "checkShows", "mint", "scopes", "never", "other", "presence", "hold", "refusal", "fence", "ca", "lfs",
+    "tokens", "orgs",
 ];
 
 const MAX_ACCEPT: usize = 8;
@@ -94,6 +94,8 @@ pub struct Pinned {
     pub mint: Option<Mint>,
     pub scopes: BTreeMap<String, Scope>,
     pub never: Vec<Route>,
+    #[serde(default, skip_serializing_if = "Other::is_ask")]
+    pub other: Other,
     pub presence: Vec<Presence>,
     pub hold: Option<u32>,
     pub refusal: Option<Refusal>,
@@ -171,9 +173,26 @@ impl Pinned {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Upstream {
     pub host: String,
     pub private: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auth: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Other {
+    #[default]
+    Ask,
+    Deny,
+}
+
+impl Other {
+    fn is_ask(&self) -> bool {
+        *self == Other::Ask
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +320,7 @@ pub enum Refusal {
     Anthropic {},
     Git {},
     Mcp {},
+    Oauth {},
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -483,9 +503,8 @@ pub fn parse(kind: &str, value: &Value) -> Result<Claim> {
 
     let mode: Mode = required(obj, "mode")?;
     let raw_upstreams: Vec<RawUpstream> = required(obj, "upstreams")?;
-    let upstreams = upstreams(raw_upstreams)?;
+    let upstreams = upstreams(raw_upstreams, mode)?;
     let first_upstream = upstreams[0].host.clone();
-    let hosts: BTreeSet<&str> = upstreams.iter().map(|u| u.host.as_str()).collect();
 
     let inject = inject(field(obj, "inject")?.unwrap_or_default())?;
 
@@ -493,7 +512,7 @@ pub fn parse(kind: &str, value: &Value) -> Result<Claim> {
     let base_url = base_url(field(obj, "baseUrl")?, mode, first_upstream, &mut env_names)?;
     let phantom = phantom(field(obj, "phantom")?, mode, &inject, &mut env_names)?;
     let ca = ca(field(obj, "ca")?, mode, &mut env_names)?;
-    let git = git(field(obj, "git")?, mode, &hosts)?;
+    let git = git(field(obj, "git")?, mode, &upstreams)?;
 
     let rewrite = rewrite(field(obj, "rewrite")?.unwrap_or_default(), mode)?;
     let tokens = tokens(field(obj, "tokens")?, &inject)?;
@@ -514,6 +533,7 @@ pub fn parse(kind: &str, value: &Value) -> Result<Claim> {
     let mint: Option<Mint> = field(obj, "mint")?;
     let scopes = scopes(field(obj, "scopes")?.unwrap_or_default())?;
     let never = never(field(obj, "never")?.unwrap_or_default(), &scopes)?;
+    let other: Other = field(obj, "other")?.unwrap_or_default();
     check_graphql_path(&scopes, &never)?;
     let presence = presence(field(obj, "presence")?.unwrap_or_default())?;
     let hold: Option<u32> = field(obj, "hold")?;
@@ -543,6 +563,7 @@ pub fn parse(kind: &str, value: &Value) -> Result<Claim> {
             mint,
             scopes,
             never,
+            other,
             presence,
             hold,
             refusal,
@@ -578,23 +599,28 @@ struct RawUpstreamEntry {
     host: String,
     #[serde(default)]
     private: bool,
+    #[serde(default)]
+    auth: bool,
 }
 
-fn upstreams(raw: Vec<RawUpstream>) -> Result<Vec<Upstream>> {
+fn upstreams(raw: Vec<RawUpstream>, mode: Mode) -> Result<Vec<Upstream>> {
     if raw.is_empty() {
         bail!("`upstreams` must name at least one host");
     }
     let mut out: Vec<Upstream> = Vec::new();
     for (i, entry) in raw.into_iter().enumerate() {
-        let (host, private) = match entry {
-            RawUpstream::Host(host) => (host, false),
-            RawUpstream::Entry(e) => (e.host, e.private),
+        let (host, private, auth) = match entry {
+            RawUpstream::Host(host) => (host, false, false),
+            RawUpstream::Entry(e) => (e.host, e.private, e.auth),
         };
         check_host(&host).with_context(|| format!("`upstreams[{i}]`"))?;
         if out.iter().any(|u| u.host == host) {
             bail!("`upstreams[{i}]`: `{host}` is listed twice");
         }
-        out.push(Upstream { host, private });
+        if auth && mode != Mode::Intercept {
+            bail!("`upstreams[{i}]`: `auth` is only for `intercept` mode: an auth host is refused on its own connections");
+        }
+        out.push(Upstream { host, private, auth });
     }
     if out.iter().filter(|u| u.private).count() > 1 {
         bail!("`upstreams`: at most one upstream is `private`");
@@ -762,7 +788,7 @@ struct RawGit {
     hosts: Vec<String>,
 }
 
-fn git(raw: Option<RawGit>, mode: Mode, upstreams: &BTreeSet<&str>) -> Result<Option<Git>> {
+fn git(raw: Option<RawGit>, mode: Mode, upstreams: &[Upstream]) -> Result<Option<Git>> {
     let Some(raw) = raw else { return Ok(None) };
     if mode != Mode::Intercept {
         bail!("`git` is only for `intercept` mode");
@@ -771,8 +797,12 @@ fn git(raw: Option<RawGit>, mode: Mode, upstreams: &BTreeSet<&str>) -> Result<Op
         bail!("`git.hosts` must name at least one host");
     }
     for (i, host) in raw.hosts.iter().enumerate() {
-        if !upstreams.contains(host.as_str()) {
-            bail!("`git.hosts[{i}]`: `{host}` isn't one of the claim's `upstreams`");
+        match upstreams.iter().find(|u| u.host == *host) {
+            None => bail!("`git.hosts[{i}]`: `{host}` isn't one of the claim's `upstreams`"),
+            Some(u) if u.auth => {
+                bail!("`git.hosts[{i}]`: `{host}` is an `auth` upstream: git's proxy port would carry its other requests past the refusal")
+            }
+            Some(_) => {}
         }
         if raw.hosts[..i].contains(host) {
             bail!("`git.hosts[{i}]`: `{host}` is listed twice");
@@ -1555,6 +1585,11 @@ mod tests {
                 "at most one upstream is `private`",
             ),
             (json!([{ "host": "a.lan", "lan": true }]), "`upstreams`"),
+            (
+                json!(["sentry.io", { "host": "auth.sentry.io", "auth": true }]),
+                "`upstreams[1]`: `auth` is only for `intercept` mode",
+            ),
+            (json!([{ "host": "auth.sentry.io", "auth": "yes" }]), "`upstreams`"),
         ] {
             assert_err(cli_with("upstreams", upstreams), &[want]);
         }
@@ -1958,10 +1993,70 @@ mod tests {
         assert_err(cli_with("lfs", json!({ "hosts": ["sentry.io"], "upload": "uploads" })), &["`lfs` is only for `intercept` mode"]);
     }
 
+    fn with_auth_host() -> Value {
+        json!({
+            "upstreams": ["api.example.com", { "host": "auth.example.com", "auth": true }],
+            "mode": "intercept",
+            "inject": [{ "header": "Authorization", "format": "Bearer {token}" }],
+            "phantom": { "env": ["EXAMPLE_TOKEN"] },
+            "login": [{ "method": "paste" }],
+        })
+    }
+
+    #[test]
+    fn auth_hosts_are_pinned_on_intercept_claims() {
+        let c = parse("example", &with_auth_host()).unwrap();
+        let marked: Vec<(&str, bool)> = c.pinned.upstreams.iter().map(|u| (u.host.as_str(), u.auth)).collect();
+        assert_eq!(marked, [("api.example.com", false), ("auth.example.com", true)]);
+        assert!(c.canonical().contains(r#"{"host":"auth.example.com","private":false,"auth":true}"#), "{}", c.canonical());
+        assert!(c.canonical().contains(r#"{"host":"api.example.com","private":false}"#), "unmarked stays without it");
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
+
+        let mut unmarked = with_auth_host();
+        unmarked["upstreams"][1] = json!("auth.example.com");
+        let unmarked = parse("example", &unmarked).unwrap();
+        assert!(unmarked.pinned.upstreams.iter().all(|u| !u.auth));
+        assert_ne!(unmarked.version(), c.version(), "auth is pinned");
+
+        let mut git = with_auth_host();
+        git["git"] = json!({ "hosts": ["auth.example.com"] });
+        assert_err_of("example", git.clone(), "`git.hosts[0]`: `auth.example.com` is an `auth` upstream");
+        git["git"] = json!({ "hosts": ["api.example.com"] });
+        assert!(parse("example", &git).is_ok(), "a git host beside an auth host is fine");
+        git["git"] = json!({ "hosts": ["auth.example.com"] });
+        git["lfs"] = json!({ "hosts": ["auth.example.com"], "upload": "x" });
+        assert_err_of("example", git, "is an `auth` upstream");
+
+        let marker = c.canonical().replace(r#""auth":true"#, r#""auth":true,"later":true"#);
+        let e = format!("{:#}", from_canonical(&marker).unwrap_err());
+        assert!(e.contains("unknown field `later`"), "an upstream marker this build doesn't know fails closed: {e}");
+    }
+
+    #[track_caller]
+    fn assert_err_of(kind: &str, claim: Value, want: &str) {
+        let e = format!("{:#}", parse(kind, &claim).unwrap_err());
+        assert!(e.contains(want), "{want:?} not in {e:?}");
+    }
+
+    #[test]
+    fn other_is_pinned_and_asks_by_default() {
+        assert_eq!(cli().pinned.other, Other::Ask);
+        assert!(!cli().canonical().contains("\"other\""), "absent: the canonical form doesn't change");
+        assert_eq!(version_of(cli_with("other", json!("ask"))), cli().version(), "`ask` is the default");
+        let c = parse("sentry", &cli_with("other", json!("deny"))).unwrap();
+        assert_eq!(c.pinned.other, Other::Deny);
+        assert!(c.canonical().contains(r#""other":"deny""#), "{}", c.canonical());
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
+        assert_err(cli_with("other", json!("allow")), &["`other`: unknown variant `allow`"]);
+        assert_err(cli_with("other", json!(true)), &["`other`"]);
+    }
+
     #[test]
     fn canonical_reads_back() {
         let mut c = cli();
         c.pinned.upstreams[0].private = true;
+        c.pinned.upstreams[1].auth = true;
+        c.pinned.other = Other::Deny;
         c.pinned.inject.push(Slot::Basic { username: "u".into() });
         c.pinned.inject.push(Slot::Query { param: "key".into() });
         c.pinned.presence.push(Presence::Ref { pattern: "refs/tags/*".into(), on: vec![RefOp::Create] });
@@ -2050,6 +2145,8 @@ mod tests {
         changed(cli_with("hold", json!(30)), "hold");
         changed(cli_with("mint", json!("oauth-refresh")), "mint");
         changed(cli_with("refusal", json!({ "shape": "json", "field": "message" })), "refusal");
+        changed(cli_with("refusal", json!({ "shape": "oauth" })), "refusal shape");
+        changed(cli_with("other", json!("deny")), "other");
         changed(cli_with("login", json!([{ "method": "paste" }])), "login hint");
         changed(cli_with("rewrite", json!([{ "route": "GET /api/0/organizations/{org}/chunk-upload/", "fields": ["url"] }])), "rewrite dropped");
         changed(cli_with("presence", json!([{ "ref": "refs/tags/*" }])), "presence");

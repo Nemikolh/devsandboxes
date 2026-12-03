@@ -461,6 +461,85 @@ fn intercept_leaks_and_mode_mismatches() {
     refused(&o, &format!("port {listener} is no broker listener for `api.github.com`"));
 }
 
+fn post_to(state: &State, src: &Src, host: &str, path: &str, extra: &str) -> Outcome {
+    let head = parse_head(format!("POST {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).unwrap();
+    let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, state, src)
+}
+
+pub(crate) fn with_auth_host(mut claim: claim::Claim, host: &str) -> claim::Claim {
+    claim.pinned.upstreams.iter_mut().find(|u| u.host == host).unwrap().auth = true;
+    claim
+}
+
+#[test]
+fn auth_hosts_refuse_every_request_in_the_oauth_shape() {
+    let gh = with_auth_host(github(), "github.com");
+    let state = intercept_state(gh.clone());
+    let src = Src { home: intercept_home(&gh), access: None };
+    for extra in ["".to_string(), format!("Authorization: token {GH}\r\n"), format!("Authorization: Bearer {GH}\r\n")] {
+        let o = post_to(&state, &src, "github.com", "/v1/oauth/token", &extra);
+        let r = refused(&o, "`github.com` is an auth host of the `github` claim");
+        assert_eq!((r.status, r.todo.as_deref()), (400, Some("devsandbox login github")), "{extra}");
+        assert_eq!(o.context.shape, Some(Shape::Oauth {}), "{extra}");
+        assert_eq!((o.context.phantom, o.context.credential.as_deref()), (None, None), "{extra}");
+        let (_, body) = r.body(o.context.shape.as_ref());
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "unauthorized_client");
+        assert!(body["error_description"].as_str().unwrap().contains("(devsandbox login github)"), "{body}");
+    }
+    for (extra, marker) in [
+        (format!("Authorization: token {FOREIGN}\r\n"), Phantom::Foreign),
+        (bearer(OWN), Phantom::OtherClaim),
+    ] {
+        let o = post_to(&state, &src, "github.com", "/v1/oauth/token", &extra);
+        let r = refused(&o, "phantom");
+        assert_eq!((r.status, r.verdict), (400, "leak"), "{extra}");
+        assert_eq!((o.context.phantom, o.context.shape.clone()), (Some(marker), Some(Shape::Oauth {})), "{extra}");
+    }
+    let o = through(&state, &src, "github.com", 443, "/o/r/info/refs?service=git-upload-pack", "");
+    assert_eq!(o.context.shape, Some(Shape::Oauth {}), "an auth host's refusal is OAuth's, git's request too");
+    refused(&through(&state, &src, "github.com", 443, "/a/../b", ""), "an auth host");
+
+    assert!(matches!(through(&state, &src, "api.github.com", 443, "/user", "").action, Action::Uninjected { private: false }));
+    injected(&through(&state, &src, "api.github.com", 443, "/user", &format!("Authorization: token {GH}\r\n")));
+}
+
+#[test]
+fn other_deny_refuses_unscoped_routes_in_the_claims_shape() {
+    let mut deny = sentry();
+    deny.pinned.other = claim::Other::Deny;
+    let mut c = Case::new();
+    c.state = state_with(deny.clone());
+    c.src.home = home_with(&deny);
+    let o = c.get("/api/0/unknown/", &bearer(OWN));
+    let r = refused(
+        &o,
+        "`GET /api/0/unknown/` is in no scope of the `sentry` claim (scope `other`), and the claim denies every route it doesn't name",
+    );
+    assert_eq!((r.status, r.credential.as_deref()), (403, Some("sentry-work")));
+    assert_eq!(o.context.shape, Some(Shape::Json { field: "detail".into() }));
+    assert_eq!(o.context.scope.as_deref(), Some("other"));
+    injected(&c.get("/api/0/", &bearer(OWN)));
+    assert!(matches!(c.get("/api/0/unknown/", "").action, Action::Uninjected { private: false }), "no phantom: uninjected");
+    asked(&Case::new().get("/api/0/unknown/", &bearer(OWN)), "other", None);
+
+    let mut c = Case::new();
+    c.src.home.get_mut("sentry-work").unwrap().approved[0].claim = deny.canonical();
+    refused(&c.get("/api/0/unknown/", &bearer(OWN)), "denies every route it doesn't name");
+
+    let state = fenced_state();
+    let delete = serde_json::json!({ "query": "mutation { deleteRepository(input: {}) { a } }" });
+    let mut open = crate::credentials::home::tests::github();
+    open.pinned.fence.clear();
+    open.pinned.other = claim::Other::Deny;
+    let mut src = gql_src(None);
+    src.src.home.get_mut("github-work").unwrap().approved[0].claim = open.canonical();
+    let o = gql(&state, &src, delete);
+    refused(&o, "`graphql mutation deleteRepository` is in no scope of the `github` claim (scope `other`), and the claim denies");
+    assert_eq!(o.context.scope.as_deref(), Some("other"));
+}
+
 pub(crate) fn fenced_state() -> State {
     let mut state = intercept_state(crate::credentials::home::tests::github());
     state.instances.get_mut("web-1").unwrap().github_repos = vec!["o/r".into()];
