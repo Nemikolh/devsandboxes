@@ -170,10 +170,12 @@ with a note. Mechanism: [forwards](forwards.md#the-engine-forward).
 
 ## Endpoint caller line
 
-An endpoint stream starts with a line the daemon writes,
+An endpoint stream starts with a line the instance's host daemon writes,
 `{"caller":"user"}`, before any of the client's bytes, so the agent
 behind it serves the caller devsandbox authorized, never one the client
-claims. An endpoint whose server owns the first bytes (Codex's
+claims. The host writes it whether the open is a local client's
+`endpoint.open` or a fleet `ENDPOINT` stream; the origin of a fleet
+stream never does. An endpoint whose server owns the first bytes (Codex's
 app-server expects a WebSocket upgrade) declares `"caller": "none"` and
 gets no line. A command endpoint gets no line either: the daemon sends
 the caller in the helper's request, which spawns the command with it in
@@ -188,7 +190,25 @@ the caller in the helper's request, which spawns the command with it in
   agent's protocol: devsandbox would speak every agent's protocol.
 - Code: `endpoints::Caller::line`, `endpoints::Caller::word`,
   `endpoints::CallerLine`, `endpoints::Endpoint::writes_caller_line`,
-  `serve::daemon::open_endpoint`
+  `serve::daemon::open_endpoint`, `serve::fleet::endpoint::serve`
+
+## Endpoints over the fleet
+
+An `ENDPOINT` stream from a link peer is gated like a `PTY`: it opens an
+endpoint of an instance lent to that peer (`lent::lent_instances`, under
+`worker` and `full` alike). Its request names the instance by exact name
+or id, without a root. The instance's host writes the caller, never the
+origin.
+
+- Why: an endpoint gives no more than a `PTY` into the same instance
+  does; names and ids are unique in the host's `state.toml` and
+  `lent_instances` already confines by root, so a client holding only an
+  instance's row can open it.
+- Rejected: `full`-only: it refuses what a `PTY` allows; a `root` in the
+  request: it adds nothing the lent set doesn't check; the origin writing
+  the caller line: the destination judges who opened the stream.
+- Code: `serve::fleet::endpoint::gate`, `serve::fleet::endpoint::serve`,
+  `serve::endpoint_open::target`
 
 ## Links over plain ssh
 

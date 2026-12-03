@@ -98,10 +98,9 @@ or, later, the GUI itself with a client key of its own.
 
 The daemon decides before it splices, from what it knows itself:
 
-1. The caller is the user: a local client of the daemon, or a member at
-   `full` trust whose user attached to the instance (the same notion as
-   [Profile choice](../../architecture/instances/decisions.md#profile-choice)'s
-   attaches).
+1. The caller is the user: a local client of the daemon, or a member
+   whose reach lends the instance, as for a `PTY`
+   ([Endpoints over the fleet](../../architecture/daemon/decisions.md#endpoints-over-the-fleet)).
 2. Or the caller is another instance (an agent reading sessions, below).
    Its identity is the helper bridge it came in on, never anything it
    says about itself.

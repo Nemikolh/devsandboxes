@@ -13,6 +13,7 @@ pub mod agent;
 pub mod agent_routes;
 pub mod code;
 pub mod dialer;
+pub mod endpoint;
 pub mod follow;
 pub mod grants;
 pub mod graph;

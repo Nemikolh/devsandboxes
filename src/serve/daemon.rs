@@ -1047,6 +1047,11 @@ impl Shared {
                 let shared = Arc::clone(self);
                 self.spawn_channel("serve-route", move || shared.serve_route(&peer, stream))
             }
+            lent::Channel::Endpoint => {
+                let Some(helper) = self.helper.get().cloned() else { return false };
+                let (files, host_agent) = (self.reach_files(), Arc::clone(&self.host_agent));
+                self.spawn_channel("serve-endpoint", move || fleet::endpoint::serve(stream, &helper, &files, &peer, host_agent().is_some(), log))
+            }
         }
     }
 
@@ -4741,13 +4746,21 @@ pub(crate) mod tests {
         assert_eq!(subscribed.call("member.get", json!({})).unwrap().error, None, "still a local client");
         drop(subscribed);
 
+        let (stream, answer) = attach_raw(&dir, json!({"peer": "control_plane", "channel": "endpoint", "key": attach_key()}), b"");
+        assert_eq!(answer["result"]["ok"], true, "{answer}");
+        let _ = (&stream).write_all(format!("{}\n", json!({"instance": "w", "name": "zidane"})).as_bytes());
+        let mut rest = Vec::new();
+        let _ = (&stream).read_to_end(&mut rest);
+        assert!(rest.is_empty(), "no helper client: the stream closes unanswered: {rest:?}");
+        drop(stream);
+
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
-    fn pty_and_tunnel_channels_are_confined_to_the_peers_reach() {
+    fn pty_tunnel_and_endpoint_channels_are_confined_to_the_peers_reach() {
         use crate::devsbd::rpc::{self, Call, Obj, Record};
         let dir = scratch("attach-pty");
         let data = scratch("attach-pty-data");
@@ -4775,6 +4788,15 @@ pub(crate) mod tests {
         let mut reply = String::new();
         BufReader::new(&stream).read_line(&mut reply).unwrap();
         assert!(reply.contains("error") && reply.contains(other), "{reply}");
+        drop(stream);
+
+        let (stream, answer) = attach_raw(&dir, json!({"peer": "control_plane", "channel": "endpoint", "key": attach_key()}), b"");
+        assert_eq!(answer["result"]["ok"], true, "{answer}");
+        (&stream).write_all(format!("{}\n", json!({"instance": "w", "name": "zidane"})).as_bytes()).unwrap();
+        let mut reply = String::new();
+        BufReader::new(&stream).read_line(&mut reply).unwrap();
+        let refused = crate::serve::fleet::endpoint::parse_answer(reply.as_bytes()).unwrap().unwrap_err();
+        assert_eq!(refused.code, "no-endpoint", "lent (an own root), resolved, no such endpoint: {reply}");
         drop(stream);
 
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);

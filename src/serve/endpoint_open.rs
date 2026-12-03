@@ -1,6 +1,7 @@
 //! `endpoint.open {instance, name, start}` (docs/reference/api.md,
 //! *Endpoints*; docs/architecture/daemon/client-server.md, *Endpoint
-//! streams*): the instance and endpoint a local client asks for, the API
+//! streams*): the instance and endpoint a local client asks for ([`target`],
+//! which a fleet `ENDPOINT` stream's request resolves through too), the API
 //! error of each refusal, the wake of a stopped instance ([`open_waking`]),
 //! and the splice its connection becomes once answered.
 //!
@@ -78,27 +79,31 @@ pub fn resolve(params: Value, state: &State, host_agent: bool) -> Result<Target,
     if p.machine.is_some() {
         return Err(ApiError::unsupported(format!("endpoints on a machine: {}", crate::NOT_SUPPORTED_YET)));
     }
-    if p.instance.is_empty() {
+    target(state, &p.instance, &p.name, p.start, host_agent, |_| true)
+}
+
+pub fn target(state: &State, instance: &str, name: &str, start: bool, host_agent: bool, admits: impl Fn(&str) -> bool) -> Result<Target, ApiError> {
+    if instance.is_empty() {
         return Err(ApiError::invalid("`instance` is empty"));
     }
-    if p.name.is_empty() {
+    if name.is_empty() {
         return Err(ApiError::invalid("`name` is empty"));
     }
-    let found = state.instances.get_key_value(&p.instance).or_else(|| state.instances.iter().find(|(_, i)| i.instance_id == p.instance));
-    let Some((key, instance)) = found else {
-        return Err(ApiError::not_found(format!("no instance `{}`", p.instance)));
+    let found = state.instances.get_key_value(instance).or_else(|| state.instances.iter().find(|(_, i)| i.instance_id == instance));
+    let Some((key, recorded)) = found.filter(|(key, _)| admits(key)) else {
+        return Err(ApiError::not_found(format!("no instance `{instance}`")));
     };
-    let endpoint = crate::endpoints::find(&instance.endpoints, key, &p.name).map_err(ApiError::no_endpoint)?;
-    let exec = crate::commands::exec::exec_context(instance, host_agent);
+    let endpoint = crate::endpoints::find(&recorded.endpoints, key, name).map_err(ApiError::no_endpoint)?;
+    let exec = crate::commands::exec::exec_context(recorded, host_agent);
     Ok(Target {
         instance: key.clone(),
-        container: instance.container.clone(),
+        container: recorded.container.clone(),
         endpoint: endpoint.clone(),
         workspace: exec.cwd.to_string(),
         user: exec.user.map(str::to_string),
         env: exec.env,
-        root: instance.config_dir.clone(),
-        start: p.start,
+        root: recorded.config_dir.clone(),
+        start,
     })
 }
 

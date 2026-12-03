@@ -12,11 +12,13 @@
 //! siblings in the socket dir, each accept one stream to the machine, so
 //! the entry's link ([`dial`]) and every other local client reach the
 //! machine as they reach an inbound one. IN: each stream the machine
-//! opens (`API`, `PTY`, `TUNNEL`, `TRANSFER`, `AGENT`, `ROUTE`) goes to this daemon
-//! in-process ([`Open`]: `Shared::open_lent` with the entry's name as the
-//! peer, the key and introducer it proved, its fleet root
-//! `fleet/<entry>/`), under this host's trust table for it; `AGENT` is answered with this host's agent while
-//! `member.toml` grants it to the key the machine proved (`daemon::agent_for`).
+//! opens (`API`, `PTY`, `TUNNEL`, `TRANSFER`, `AGENT`, `ROUTE`,
+//! `ENDPOINT`) goes to this daemon in-process ([`Open`]:
+//! `Shared::open_lent` with the entry's name as the peer, the key and
+//! introducer it proved, its fleet root `fleet/<entry>/`), under this
+//! host's trust table for it; `AGENT` is answered with this host's agent
+//! while `member.toml` grants it to the key the machine proved
+//! (`daemon::agent_for`).
 //! [`dial`] reaches a machine only through its `fleet-<entry>.sock`, never a
 //! route socket: that connection is the machine's link state, which this
 //! host's link report says as a direct link.
@@ -198,6 +200,7 @@ impl Dialer {
             .with(channel::TUNNEL, served(Channel::Tunnel))
             .with(channel::AGENT, served(Channel::Agent))
             .with(channel::ROUTE, served(Channel::Route))
+            .with(channel::ENDPOINT, served(Channel::Endpoint))
             .with(channel::TRANSFER, transfers);
         let ours = (self.hello)();
         let spec = link::Spec { hello: ours, ..LINK };

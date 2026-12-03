@@ -101,6 +101,7 @@ pub enum Channel {
     Transfer,
     Agent,
     Route,
+    Endpoint,
 }
 
 impl Channel {
@@ -112,6 +113,7 @@ impl Channel {
             "transfer" => Channel::Transfer,
             "agent" => Channel::Agent,
             "route" => Channel::Route,
+            "endpoint" => Channel::Endpoint,
             _ => return None,
         })
     }
@@ -124,6 +126,7 @@ impl Channel {
             Channel::Transfer => "transfer",
             Channel::Agent => "agent",
             Channel::Route => "route",
+            Channel::Endpoint => "endpoint",
         }
     }
 }
@@ -141,7 +144,7 @@ pub fn attach_params(params: &Value) -> Result<Attach, ApiError> {
     let channel = match params.get("channel") {
         None | Some(Value::Null) => return Err(ApiError::invalid("`link.attach` needs `channel`")),
         Some(Value::String(s)) => Channel::parse(s)
-            .ok_or_else(|| ApiError::invalid(format!("no channel `{s}` (api, pty, tunnel, transfer, agent or route)")))?,
+            .ok_or_else(|| ApiError::invalid(format!("no channel `{s}` (api, pty, tunnel, transfer, agent, route or endpoint)")))?,
         Some(_) => return Err(ApiError::invalid("`channel` must be a string")),
     };
     crate::serve::machines::check_name(&name).map_err(|e| ApiError::invalid(format!("`peer`: {e:#}")))?;
@@ -792,9 +795,10 @@ mod tests {
     #[test]
     fn an_attach_names_a_channel_a_machine_name_and_its_key() {
         let key = pk(1);
-        for c in ["api", "pty", "tunnel", "transfer", "agent", "route"] {
+        for c in ["api", "pty", "tunnel", "transfer", "agent", "route", "endpoint"] {
             let a = attach_params(&json!({"peer": "lap.local", "channel": c, "key": key.to_string()})).unwrap();
             assert_eq!(a, Attach { name: "lap.local".into(), channel: Channel::parse(c).unwrap(), key, introduced_by: None });
+            assert_eq!(Channel::parse(c).unwrap().as_str(), c);
         }
         let a = attach_params(&json!({"peer": "pi", "channel": "api", "key": key.to_string(), "introduced_by": "lap"})).unwrap();
         assert_eq!(a.introduced_by.as_deref(), Some("lap"));

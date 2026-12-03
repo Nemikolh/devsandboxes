@@ -315,7 +315,7 @@ code opens streams through; IN, a table of the channels it serves
 (`link::Serves`: channel → `Handler`, a callback handing back the local
 end of a stream the peer opens, `None` to refuse it). Its `Hello`
 advertises the table's caps (`link::cap_of`: `SSH_AGENT`, `API`,
-`TRANSFER`, `PTY`, `TUNNEL`, `AGENT`, `ROUTE`). An `Open` on a channel missing
+`TRANSFER`, `PTY`, `TUNNEL`, `AGENT`, `ROUTE`, `ENDPOINT`). An `Open` on a channel missing
 from the table is refused with `Close` and the link stays up. Either end
 opens streams on a channel the other advertised, and only those. The
 socket is bound at a temp name next to its path (0600) and renamed over
@@ -449,8 +449,8 @@ sentinel), saying `update::hello_for` this host's `control_plane` and member nam
 (below, *Versions*), read from `member.toml` once at its start (each
 dial is a process of its own).
 
-- **IN.** Each stream L opens on `API`, `PTY`, `TUNNEL`, `TRANSFER` or
-  `ROUTE` ([routed streams](#routed-streams)) is answered by
+- **IN.** Each stream L opens on `API`, `PTY`, `TUNNEL`, `TRANSFER`,
+  `ENDPOINT` or `ROUTE` ([routed streams](#routed-streams)) is answered by
   `attach_stream`: a socket pair whose far end a thread takes,
   connecting K's daemon socket and sending `link.attach {peer: L,
   channel, key, introduced_by}` (the key and introducer L proved on this
@@ -513,7 +513,7 @@ read at each dial), with the sentinel, the `Hello`s and the
   with it); each accepted connection a stream to K. Every client here
   reaches K through it ([over a link](#over-a-link)).
 - **IN.** Each stream K opens on `API`, `PTY`, `TUNNEL`, `TRANSFER`,
-  `AGENT` or `ROUTE` goes to L's daemon in-process (`dialer::Open`, given the link's
+  `AGENT`, `ENDPOINT` or `ROUTE` goes to L's daemon in-process (`dialer::Open`, given the link's
   `Proven`: `Shared::open_lent` with peer `{name: K, fleet_root:
   fleet/K/, env: the daemon's, key and introduced_by: what K proved}`,
   `Shared::fleet_peer`), the
@@ -1513,7 +1513,7 @@ there only through the trust table.
   (`lent::peer_fleet_root`, `<peer>` the link peer's machine name),
   created when the peer's first stream is served. What the peer places
   here goes under it ([moving code](#moving-code)).
-- **Each `API`, `PTY`, `TUNNEL`, `TRANSFER` and `AGENT` stream** a peer
+- **Each `API`, `PTY`, `TUNNEL`, `TRANSFER`, `AGENT` and `ENDPOINT` stream** a peer
   opens reaches `Shared::serve_channel`, the one server of a peer's
   channel streams: through a `link.attach {channel}` connection on the
   dialed end, through `Shared::open_lent` (a socket pair whose daemon end
@@ -1523,7 +1523,9 @@ there only through the trust table.
   table; its connection id comes from the same counter as the
   listener's. A `PTY` end is `fleet::pty::serve`'s on a `serve-pty`
   thread ([PTY](#pty)), refused without a host side (no helper client);
-  a `TUNNEL` end `fleet::tunnel::serve`'s ([TUNNEL](#tunnel)). All are
+  a `TUNNEL` end `fleet::tunnel::serve`'s ([TUNNEL](#tunnel)); an
+  `ENDPOINT` end `fleet::endpoint::serve`'s on a `serve-endpoint` thread
+  ([ENDPOINT](#endpoint)), refused without a helper client too. All are
   refused once the daemon stops.
 
 ### Versions
@@ -2644,7 +2646,7 @@ origin reads which hop refused and why.
   destination) and a TTL, each field length-prefixed. `Header::new` sets
   the TTL to `graph::MAX_HOPS` (4). Every hop that reads it
   (`route::read_header`) checks it (`Header::check`): the channel is
-  `API`, `PTY`, `TUNNEL`, `TRANSFER` or `AGENT` (answered by the
+  `API`, `PTY`, `TUNNEL`, `TRANSFER`, `ENDPOINT` or `AGENT` (answered by the
   destination's agent grant for the origin's key, never a relay's:
   [AGENT](#agent); a route carries no route), the TTL is 1 to 4, the path is 1 to 4 hops
   and ends in the destination, every name is a member name, and neither
@@ -2830,9 +2832,10 @@ the env its verbs get (this host's own, the daemon's
 as sent), the member key its link proved (`Peer::key`, from
 `proof::Proven`; `None` only in tests) and its introducer while it's held
 as an introduction (`Peer::introduced_by`: capped). The
-`PTY` and `TUNNEL` streams have no table: `fleet::pty::serve` and
-`fleet::tunnel::serve` read the same `Reach` for their `Peer` and gate
-the root and instance against it ([PTY](#pty), [TUNNEL](#tunnel)). For each request on a `Peer` connection the daemon reads
+`PTY`, `TUNNEL` and `ENDPOINT` streams have no table: `fleet::pty::serve`,
+`fleet::tunnel::serve` and `fleet::endpoint::serve` read the same `Reach`
+for their `Peer` and gate the instance (and the root, for the first two)
+against it ([PTY](#pty), [TUNNEL](#tunnel), [ENDPOINT](#endpoint)). For each request on a `Peer` connection the daemon reads
 a `lent::Reach` from this host's files (`Reach::load` over
 `Shared::reach_files`: `member.toml` and `state.toml`, the home):
 
@@ -2974,8 +2977,8 @@ stream it hands its daemon ([peer links](#peer-links)). The daemon
 user (`endpoint::peer_is_own_user`); `lent::attach_params` wants `peer`
 (at most 255 bytes, no control characters, and a machine name,
 `machines::check_name`, since it names a directory) and `channel`, one
-of `api`, `pty`, `tunnel`, `transfer`, `agent` (`lent::Channel`;
-required), `key`, the member key the link proved (required: no fallback)
+of `api`, `pty`, `tunnel`, `transfer`, `agent`, `route`, `endpoint`
+(`lent::Channel`; required), `key`, the member key the link proved (required: no fallback)
 and `introduced_by`, its introducer when held as an introduction
 (`lent::Attach`). The peer is `Peer { name: peer, fleet_root:
 Some(<data>/fleet/<peer>/), env: Some(<the daemon's env>), agent:
@@ -2991,7 +2994,8 @@ with nothing read past the line and its write timeout cleared, goes to
 `Shared::serve_channel`:
 
 - `pty` → `fleet::pty::serve`, `tunnel` → `fleet::tunnel::serve`, each
-  gating the root and instance on the peer's reach;
+  gating the root and instance on the peer's reach; `endpoint` →
+  `fleet::endpoint::serve`, gating the instance on it;
 - `transfer` → one `fleet::transfer::Receivers::receive` over
   `fleet::code::receivers` of the peer's fleet root;
 - `agent` → `fleet::agent::answer` with `Options::host_agent`'s agent
@@ -3400,6 +3404,47 @@ stream that ends is a bridge that's done, as a dead child is), so the
 engine's self-healing re-opens a new stream as it respawns any bridge. Each
 TCP connection is then a `Connect` on that bridge's mux, inside the
 `TUNNEL` stream.
+
+### ENDPOINT
+
+One [endpoint](client-server.md#endpoint-streams) of an instance this
+host runs, opened over the link: each `ENDPOINT` stream (12,
+`caps::ENDPOINT`, the bit the helper's bridge uses for the same channel)
+a link peer opens, on a link or as a routed stream's inner channel, is
+served by `fleet::endpoint::serve` on a `serve-endpoint` thread of its own
+(`Shared::serve_channel`; refused when the daemon has no helper client).
+
+- **The request** is the origin's first line (within 30 s, at most
+  64 KiB, read byte by byte so the endpoint's bytes that follow stay
+  unread: `endpoint::read_request`), `endpoint::Request` as JSON:
+  `{"instance": <exact name or id>, "name": <endpoint>, "start"?: <bool,
+  default true>}`, unknown fields refused (`invalid`).
+- **The gate** (`endpoint::gate`) finds the instance by exact name, else
+  by `instance_id`, among `lent::lent_instances` of the link's
+  `lent::Reach` (read per stream: under `worker` the fleet root's and the
+  own roots' instances, any under `full`), as a [PTY](#pty)'s; there is no
+  root in the request, since names and ids are unique in this host's
+  `state.toml` and the lent set already confines by root. An instance
+  absent or not lent is the same `not-found`. The endpoint and the
+  helper's request then come from `endpoint_open::target`, the local
+  `endpoint.open`'s resolution (`no-endpoint`, the exec context of a
+  command endpoint).
+- **The caller** is `Caller::User`, written by this daemon: a socket
+  endpoint that takes the line gets `caller.line()` before any of the
+  origin's bytes (`Endpoint::writes_caller_line`), a command endpoint
+  gets `user` in its request; nothing the origin sends is taken as the
+  caller.
+- **The answer** is one line, `{"ok":true}` or `{"error":{"code",
+  "message"}}` (`endpoint::answer_line`, read back by
+  `endpoint::parse_answer`) with `endpoint.open`'s codes (`invalid`,
+  `not-found`, `no-endpoint`, `not-running`, `unsupported`, `failed`; the
+  helper's refusals mapped by `endpoint_open::refusal`). After `ok` the
+  stream is spliced to the endpoint (`endpoint_open::splice`) until both
+  directions end; after an error it closes, so the origin sends nothing
+  past its request before reading the answer. A stopped instance (no
+  bridge) answers `not-running`, whatever `start` says. The open logs
+  `fleet: endpoint <name> of <instance> for <peer>, caller user`, a
+  refusal `fleet: refused endpoint <name> of <instance> for <peer>: <why>`.
 
 ### AGENT
 

@@ -5,12 +5,12 @@
 //! any byte pipe on [`proof`]'s framing.
 //!
 //! - **The header** ([`Header`]): its destination, origin, inner channel
-//!   (`API`, `PTY`, `TUNNEL`, `TRANSFER` or `AGENT`; a route carries no
-//!   route), the path (the hops after the origin, ending in the destination)
-//!   and a TTL, at most [`HEADER_LIMIT`] bytes. The origin sets the TTL to
-//!   [`MAX_HOPS`]; each relay checks it ([`relay_header`]) and forwards it
-//!   one lower, then splices the rest unread, so the TTL stays out of the
-//!   signed [`transcript`].
+//!   (`API`, `PTY`, `TUNNEL`, `TRANSFER`, `AGENT` or `ENDPOINT`; a route
+//!   carries no route), the path (the hops after the origin, ending in the
+//!   destination) and a TTL, at most [`HEADER_LIMIT`] bytes. The origin
+//!   sets the TTL to [`MAX_HOPS`]; each relay checks it ([`relay_header`])
+//!   and forwards it one lower, then splices the rest unread, so the TTL
+//!   stays out of the signed [`transcript`].
 //! - **The session** (SIGMA-style, no round trip beyond the proof's): the
 //!   destination's challenge is a fresh ephemeral x25519 key; the origin
 //!   answers with its own, its key and its signature over the [`transcript`]
@@ -86,6 +86,7 @@ fn channel_byte(c: Channel) -> u8 {
         Channel::Transfer => channel::TRANSFER,
         Channel::Agent => channel::AGENT,
         Channel::Route => channel::ROUTE,
+        Channel::Endpoint => channel::ENDPOINT,
     }
 }
 
@@ -97,6 +98,7 @@ pub(crate) fn channel_of(b: u8) -> Option<Channel> {
         channel::TRANSFER => Channel::Transfer,
         channel::AGENT => Channel::Agent,
         channel::ROUTE => Channel::Route,
+        channel::ENDPOINT => Channel::Endpoint,
         _ => return None,
     })
 }
@@ -693,9 +695,21 @@ mod tests {
             assert!(e.contains(want) && e.starts_with("the routed stream with `b` is refused: "), "{e}");
         }
         h(4, Channel::Agent, &["k", "b"]).check().unwrap();
+        h(4, Channel::Endpoint, &["k", "b"]).check().unwrap();
         let e = raw(vec![0; HEADER_LIMIT + 1], false);
         assert!(e.contains("`b`: `lap` sent a routed stream header of 4098 bytes (at most 4097)"), "{e}");
         assert!(raw(b"junk".to_vec(), true).contains("`k`: `lap` sent a malformed routed stream header"));
+    }
+
+    #[test]
+    fn every_inner_channel_has_its_byte() {
+        let all = [Channel::Api, Channel::Pty, Channel::Tunnel, Channel::Transfer, Channel::Agent, Channel::Route, Channel::Endpoint];
+        for c in all {
+            assert_eq!(channel_of(channel_byte(c)), Some(c), "{c:?}");
+        }
+        assert_eq!(channel_byte(Channel::Endpoint), channel::ENDPOINT);
+        let h = Header::new("lap", Channel::Endpoint, path(&["k", "b"]));
+        assert_eq!(Header::decode(&h.encode()).unwrap(), h);
     }
 
     #[test]

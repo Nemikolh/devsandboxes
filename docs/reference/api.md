@@ -173,7 +173,7 @@ connection is a remote caller's (*Remote callers*); there is no way back.
 
 | params | result | errors |
 |---|---|---|
-| `{"peer": name, "channel": "api" \| "pty" \| "tunnel" \| "transfer" \| "agent" \| "route", "key": "ed25519:<hex>", "introduced_by"?: name}`: `peer` 1 to 255 bytes, a machine name (letters, digits, `.`, `_`, `-`, not starting with `.` or `-`), logged; `channel` required; `key` required, the member key the link proved for the peer; `introduced_by` its introducer when it's held as an introduction (capped), else absent or `null` | `{"ok": true, "trust": "worker" \| "full"}`, this member's trust at the time | `denied` (a remote caller's connection already, a second attach included, or a connection of another uid), `invalid` (a bad `peer`, a missing or bad `channel` or `key`, a bad `introduced_by`; bytes past the attach line already sent, or a subscribed connection, for a channel other than `api`), `failed` (no data dir for the fleet root) |
+| `{"peer": name, "channel": "api" \| "pty" \| "tunnel" \| "transfer" \| "agent" \| "route" \| "endpoint", "key": "ed25519:<hex>", "introduced_by"?: name}`: `peer` 1 to 255 bytes, a machine name (letters, digits, `.`, `_`, `-`, not starting with `.` or `-`), logged; `channel` required; `key` required, the member key the link proved for the peer; `introduced_by` its introducer when it's held as an introduction (capped), else absent or `null` | `{"ok": true, "trust": "worker" \| "full"}`, this member's trust at the time | `denied` (a remote caller's connection already, a second attach included, or a connection of another uid), `invalid` (a bad `peer`, a missing or bad `channel` or `key`, a bad `introduced_by`; bytes past the attach line already sent, or a subscribed connection, for a channel other than `api`), `failed` (no data dir for the fleet root) |
 
 The caller is link peer `peer`, which proved `key`: its fleet root is
 `fleet/<peer>/` in the data dir (created by the attach), its `fleet.*`
@@ -184,7 +184,7 @@ relayed agent (`agent-link-<peer>.sock`) while that answers.
 - `api`: the connection goes on as an API connection, the trust table's,
   its first byte after the answer the client's (no sentinel on a link
   stream).
-- `pty`, `tunnel`, `transfer`, `agent`: once the answer is out the
+- `pty`, `tunnel`, `transfer`, `agent`, `endpoint`: once the answer is out the
   connection stops being JSON lines; its bytes are that channel's stream,
   as on a fleet link ([fleet.md](../architecture/daemon/fleet.md)):
   `pty` a session attach or exec (needs the host side's helper client,
@@ -193,7 +193,11 @@ relayed agent (`agent-link-<peer>.sock`) while that answers.
   root; `agent` this host's ssh agent (a `1` byte, then the relay) while
   this host's `member.toml` grants it to `peer` at `key` (its `[[agent]]`
   grant for `peer`, followed through the membership log's rotations, and
-  `key` `peer`'s current key there), else a `0` byte and the close.
+  `key` `peer`'s current key there), else a `0` byte and the close;
+  `endpoint` one endpoint of an instance the trust table lends
+  (`fleet::endpoint::serve`, gating the instance on the peer's reach;
+  needs the host side's helper client, else the stream closes;
+  [fleet.md](../architecture/daemon/fleet.md#endpoint)).
 - `route`: once the answer is out the bytes are a routed stream from
   `peer` ([fleet.md](../architecture/daemon/fleet.md#routed-streams)),
   relayed toward its next hop or, for this host, served on its inner

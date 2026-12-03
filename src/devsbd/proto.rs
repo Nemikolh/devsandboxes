@@ -98,7 +98,11 @@ pub mod channel {
     /// (or, with `caps::ENDPOINT_COMMAND`, one spawned command's stdio),
     /// opened by the host (high-bit id) toward a daemon that advertised
     /// `caps::ENDPOINT`: the `endpoint.rs` handshake lines, then the
-    /// endpoint's bytes both ways.
+    /// endpoint's bytes both ways. Also between two hosts'
+    /// `serve::fleet::link` ends: one endpoint of an instance the answering
+    /// host runs, its request and answer lines (`serve::fleet::endpoint`)
+    /// in the stream's first bytes, opened toward a peer that advertised
+    /// `caps::ENDPOINT`.
     pub const ENDPOINT: u8 = 12;
 
     /// Whether `Open` on `channel` makes a flow-controlled stream (window
@@ -167,7 +171,8 @@ pub mod caps {
     /// Host serves `channel::HTTP_PROXY` streams for this bridge (a daemon
     /// bridge with a broker).
     pub const HTTP_PROXY: u32 = 1 << 12;
-    /// Daemon accepts host-opened `channel::ENDPOINT` streams.
+    /// Daemon accepts host-opened `channel::ENDPOINT` streams; on a fleet
+    /// link, the peer answers them.
     pub const ENDPOINT: u32 = 1 << 13;
     /// Daemon accepts a command (not only a socket) in an `ENDPOINT`
     /// stream's request and spawns it per stream.
