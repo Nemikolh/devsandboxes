@@ -124,6 +124,11 @@ is frozen: no new work on it.
   external orchestrator's children and waiting on its interface (see
   the order above).
   → [plan](plans/active/fleet.md); [fleet](architecture/daemon/fleet.md#routed-streams), [Fleet authority](architecture/daemon/decisions.md#fleet-authority), [Routed streams](architecture/daemon/decisions.md#routed-streams)
+- **credentials** (agents): any agent's model and MCP logins through the
+  broker, by brokered login: the tool logs in as it always does, the host
+  holds the PKCE verifier and confirms the account, the sandbox gets
+  phantoms; provider claims (`anthropic`, `chatgpt`, `mcp`) built into
+  devsandbox. → [plan](plans/active/agent-credentials.md)
 - **daemon**: Windows as a remote-only client of a machine.
   → [plan](plans/active/windows-support.md)
 - **helper**: drop the host-side `lsof` fallback for a forward's listening
@@ -206,8 +211,6 @@ is frozen: no new work on it.
 - **instances**: repeat-instance worktrees in a container volume instead
   of a host bind (ownership stops mattering, faster I/O on VM-backed
   runtimes; the host reaches them through `host_git` and the helper).
-- **credentials** (agents): zidane's and other agents' credentials through
-  the broker. → [explore](plans/explore/agent-credentials.md)
 - **instances**: auto-mount a shared `.agents/skills` folder read-only into
   every instance. → [plan](plans/explore/agents-skills.md)
 - **daemon**: `rename`, `profile`, `done`/`undone`, a local `gc`, `service ls` as daemon verbs

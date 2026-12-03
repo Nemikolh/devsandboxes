@@ -3,7 +3,7 @@
 Status: agreed; steps 1-4 built (with github-and-sentry-access steps
 1-2 and git-gateway step 1), step 4b and steps 5-7 after. The core the other credential plans build on:
 [github-and-sentry-access](github-and-sentry-access.md),
-[git-gateway](git-gateway.md), [agent-credentials](../explore/agent-credentials.md).
+[git-gateway](git-gateway.md), [agent-credentials](agent-credentials.md).
 The whole design, with diagrams, is the site's
 [Credentials and access](../../../site/src/content/architecture/secrets.mdx)
 page (`/architecture/secrets`). Supersedes the parked CLI-shim plan
@@ -339,7 +339,7 @@ the guarantee; `devsandbox vscode` warns, git-gateway).
   for a remote instance; hand-written ones may match `profile`, `sandbox`
   or member), deny (remembered; its
   refusal says so and names `access revoke`, so an agent stops retrying);
-  `presence` and budget asks ([agent-credentials](../explore/agent-credentials.md))
+  `presence` and budget asks ([agent-credentials](agent-credentials.md))
   take fewer. Asks dedupe per instance, credential, scope and, for
   repo-attributed scopes, repo (`presence`:
   method, route and target), a retry of a pending call joins it, and an

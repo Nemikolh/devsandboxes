@@ -1,10 +1,10 @@
 # Agent credentials
 
-Status: explored, not agreed. Any coding agent: Claude Code, Codex and
+Status: agreed, not started. Any coding agent: Claude Code, Codex and
 zidane first, MCP clients through the same mechanism. Needs
-[credential-broker](../active/credential-broker.md) (intercept mode,
+[credential-broker](credential-broker.md) (intercept mode,
 permission requests, `CRED` over the fleet); its GitHub side is
-[github-and-sentry-access](../active/github-and-sentry-access.md). Design
+[github-and-sentry-access](github-and-sentry-access.md). Design
 and diagrams: [Credentials and access](../../../site/src/content/architecture/secrets.mdx),
 *zidane and other agents* (to be rewritten with this plan).
 
@@ -201,7 +201,7 @@ cap, never by "always", a rule or signed policy.
   ([dispatchers](../../architecture/automations/dispatchers.md)).
 - **`presence` routes** ask a human even where the scope allows them,
   git pushes to a `presence` ref form too
-  ([git-gateway](../active/git-gateway.md)).
+  ([git-gateway](git-gateway.md)).
 - **MCP servers over HTTP**: one generic `mcp` claim per server the config
   grants (`access."mcp:linear"`), its URL bound by the config, never by
   the sandbox. The home resolves the server's OAuth metadata itself from

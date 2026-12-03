@@ -9,7 +9,7 @@ lives in [client-server](../../architecture/daemon/client-server.md)
 Any agent: zidane (a socket server of its own), Codex (`codex app-server
 --listen unix://PATH`, WebSocket over the socket), Claude Code (stdio
 only, `claude -p` stream-json), hence phase 1b. Running an agent in the sandbox needs
-[agent-credentials](../explore/agent-credentials.md) (an agent in the
+[agent-credentials](agent-credentials.md) (an agent in the
 sandbox has no model key); endpoints need [helper-rpc](helper-rpc.md)'s
 host-opened channels and the fleet's routed streams ([fleet](fleet.md),
 [Routed streams](../../architecture/daemon/decisions.md#routed-streams)).
@@ -137,7 +137,7 @@ opening an endpoint on a stopped instance starts it (the daemon's
 
 ## Primitives devsandbox needs
 
-1. Model credentials through the broker ([agent-credentials](../explore/agent-credentials.md)
+1. Model credentials through the broker ([agent-credentials](agent-credentials.md)
    step 1): an agent in the sandbox has nothing else to log in with.
 2. Instance endpoints, declared by features, served by the daemon locally
    and over routed streams, authorized per stream.

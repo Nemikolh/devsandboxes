@@ -172,7 +172,7 @@ drops the official feature, or two gh binaries race on `PATH`.
   lives on its host and travels in the signed claim (the member is trusted
   for it as for the instance's identity); a placed run takes the placing
   instance's. A dispatcher reaches its children's fences too
-  ([agent-credentials](../explore/agent-credentials.md)).
+  ([agent-credentials](agent-credentials.md)).
 - **Matching**: owner and repo compare case-insensitively, with `.git`
   and `.wiki.git` reduced to the repo. Owner, repo and
   `/repositories/{id}` are strict: an encoded character, a dot-segment or
