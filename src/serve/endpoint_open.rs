@@ -1,8 +1,9 @@
-//! `endpoint.open {instance, name, start}` (docs/reference/api.md,
+//! `endpoint.open {instance, name, machine, start}` (docs/reference/api.md,
 //! *Endpoints*; docs/architecture/daemon/client-server.md, *Endpoint
 //! streams*): the instance and endpoint a local client asks for ([`target`],
-//! which a fleet `ENDPOINT` stream's request resolves through too), the API
-//! error of each refusal, the wake of a stopped instance ([`open_waking`]),
+//! which a fleet `ENDPOINT` stream's request resolves through too), or the
+//! fleet request a `machine` makes of it ([`Open::Remote`]), the API error
+//! of each refusal, the wake of a stopped instance ([`open_waking`]),
 //! and the splice its connection becomes once answered.
 //!
 //! A woken instance's bridge gets [`BRIDGE_WAIT`] from the end of its start
@@ -71,24 +72,39 @@ impl Target {
 
 pub fn describe(params: &Value) -> String {
     let field = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or("?").escape_debug().to_string();
-    format!("{} of {}", field("name"), field("instance"))
+    let on = params.get("machine").and_then(Value::as_str).map(|m| format!(" on {}", m.escape_debug())).unwrap_or_default();
+    format!("{} of {}{on}", field("name"), field("instance"))
 }
 
-pub fn resolve(params: Value, state: &State, host_agent: bool) -> Result<Target, ApiError> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum Open {
+    Local(Target),
+    Remote { machine: String, request: crate::serve::fleet::endpoint::Request },
+}
+
+pub fn resolve(params: Value, state: impl FnOnce() -> Result<State, ApiError>, host_agent: bool) -> Result<Open, ApiError> {
     let p: Params = api::parse(params)?;
-    if p.machine.is_some() {
-        return Err(ApiError::unsupported(format!("endpoints on a machine: {}", crate::NOT_SUPPORTED_YET)));
-    }
-    target(state, &p.instance, &p.name, p.start, host_agent, |_| true)
+    let Some(machine) = p.machine else {
+        return target(&state()?, &p.instance, &p.name, p.start, host_agent, |_| true).map(Open::Local);
+    };
+    check_names(&p.instance, &p.name)?;
+    crate::serve::machines::check_name(&machine).map_err(|e| ApiError::invalid(format!("`machine`: {e:#}")))?;
+    let request = crate::serve::fleet::endpoint::Request { instance: p.instance, name: p.name, start: p.start };
+    Ok(Open::Remote { machine, request })
 }
 
-pub fn target(state: &State, instance: &str, name: &str, start: bool, host_agent: bool, admits: impl Fn(&str) -> bool) -> Result<Target, ApiError> {
+fn check_names(instance: &str, name: &str) -> Result<(), ApiError> {
     if instance.is_empty() {
         return Err(ApiError::invalid("`instance` is empty"));
     }
     if name.is_empty() {
         return Err(ApiError::invalid("`name` is empty"));
     }
+    Ok(())
+}
+
+pub fn target(state: &State, instance: &str, name: &str, start: bool, host_agent: bool, admits: impl Fn(&str) -> bool) -> Result<Target, ApiError> {
+    check_names(instance, name)?;
     let found = state.instances.get_key_value(instance).or_else(|| state.instances.iter().find(|(_, i)| i.instance_id == instance));
     let Some((key, recorded)) = found.filter(|(key, _)| admits(key)) else {
         return Err(ApiError::not_found(format!("no instance `{instance}`")));
@@ -225,8 +241,15 @@ mod tests {
         .unwrap()
     }
 
+    fn local(params: Value, host_agent: bool) -> Result<Target, ApiError> {
+        match resolve(params, || Ok(state()), host_agent)? {
+            Open::Local(target) => Ok(target),
+            remote => panic!("{remote:?}"),
+        }
+    }
+
     fn code(params: Value) -> &'static str {
-        resolve(params, &state(), false).unwrap_err().code
+        local(params, false).unwrap_err().code
     }
 
     #[test]
@@ -241,16 +264,16 @@ mod tests {
             root: Some("/cfg".into()),
             start: true,
         };
-        assert_eq!(resolve(json!({"instance": "web", "name": "zidane"}), &state(), false).unwrap(), want);
-        assert_eq!(resolve(json!({"instance": "id-web", "name": "zidane"}), &state(), false).unwrap(), want);
-        let quiet = resolve(json!({"instance": "web", "name": "zidane", "start": false}), &state(), false).unwrap();
+        assert_eq!(local(json!({"instance": "web", "name": "zidane"}), false).unwrap(), want);
+        assert_eq!(local(json!({"instance": "id-web", "name": "zidane"}), false).unwrap(), want);
+        let quiet = local(json!({"instance": "web", "name": "zidane", "start": false}), false).unwrap();
         assert!(!quiet.start);
         assert_eq!(want.request(Caller::User), Request::Socket("/run/zidane.sock".into()));
     }
 
     #[test]
     fn a_command_endpoint_runs_in_the_workspace_as_the_remote_user() {
-        let agent = resolve(json!({"instance": "web", "name": "agent"}), &state(), false).unwrap();
+        let agent = local(json!({"instance": "web", "name": "agent"}), false).unwrap();
         let want = Request::Command {
             command: vec!["/bin/agent".into(), "--stdio".into()],
             cwd: "/w".into(),
@@ -259,7 +282,7 @@ mod tests {
             caller: "user".into(),
         };
         assert_eq!(agent.request(Caller::User), want);
-        let vs = resolve(json!({"instance": "vs", "name": "agent"}), &state(), false).unwrap();
+        let vs = local(json!({"instance": "vs", "name": "agent"}), false).unwrap();
         let Request::Command { command, caller, .. } = want else { unreachable!() };
         let env: Vec<(String, String)> = [("EDITOR", "vi"), ("HOME", "/home/vscode"), ("SSH_AUTH_SOCK", "/run/agent.sock")]
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -268,7 +291,7 @@ mod tests {
         assert_eq!(vs.request(Caller::User), want, "devsandbox exec's env, its agent socket included");
         let recorded = state();
         let exec = crate::commands::exec::exec_context(&recorded.instances["vs"], true);
-        assert_eq!(resolve(json!({"instance": "vs", "name": "agent"}), &state(), true).unwrap().env, exec.env);
+        assert_eq!(local(json!({"instance": "vs", "name": "agent"}), true).unwrap().env, exec.env);
     }
 
     #[test]
@@ -276,7 +299,10 @@ mod tests {
         use crate::serve::dts::{assert_matches, prop_type};
         let params = json!({"instance": "web", "name": "zidane", "start": false});
         assert_matches("EndpointOpenParams", &params);
-        assert!(resolve(params, &state(), false).is_ok());
+        assert!(local(params, false).is_ok());
+        let remote = json!({"instance": "web", "name": "zidane", "machine": "box", "start": false});
+        assert_matches("EndpointOpenParams", &remote);
+        assert!(matches!(resolve(remote, || Ok(state()), false), Ok(Open::Remote { .. })));
         let ty = prop_type("ApiMethods", "endpoint.open").expect("ApiMethods lacks `endpoint.open`");
         assert!(ty.contains("EndpointOpenParams") && ty.contains("OkResult"), "{ty}");
     }
@@ -288,20 +314,37 @@ mod tests {
         assert_eq!(code(json!({"instance": "", "name": "zidane"})), "invalid");
         assert_eq!(code(json!({"instance": "web", "name": ""})), "invalid");
         assert_eq!(code(json!({"instance": "web", "name": "zidane", "extra": 1})), "invalid");
-        let on_machine = resolve(json!({"instance": "web", "name": "zidane", "machine": "box"}), &state(), false).unwrap_err();
-        assert_eq!(on_machine.code, "unsupported");
-        assert!(on_machine.message.contains(crate::NOT_SUPPORTED_YET), "{}", on_machine.message);
 
-        let missing = resolve(json!({"instance": "web", "name": "nope"}), &state(), false).unwrap_err();
+        let missing = local(json!({"instance": "web", "name": "nope"}), false).unwrap_err();
         assert_eq!(missing.code, "no-endpoint");
         assert!(missing.message.contains("it declares `other`, `zidane`, `agent`"), "{}", missing.message);
-        let none = resolve(json!({"instance": "bare", "name": "zidane"}), &state(), false).unwrap_err();
+        let none = local(json!({"instance": "bare", "name": "zidane"}), false).unwrap_err();
         assert_eq!((none.code, none.message.contains("it declares none")), ("no-endpoint", true), "{}", none.message);
     }
 
     #[test]
+    fn a_machine_makes_a_fleet_request_without_reading_this_hosts_state() {
+        let unread = || -> Result<State, ApiError> { panic!("read this host's state") };
+        let remote = |params: Value| resolve(params, unread, false);
+        let want = |start: bool| Open::Remote {
+            machine: "box".into(),
+            request: crate::serve::fleet::endpoint::Request { instance: "id-far".into(), name: "zidane".into(), start },
+        };
+        assert_eq!(remote(json!({"instance": "id-far", "name": "zidane", "machine": "box"})).unwrap(), want(true));
+        assert_eq!(remote(json!({"instance": "id-far", "name": "zidane", "machine": "box", "start": false})).unwrap(), want(false));
+        let code = |params: Value| remote(params).unwrap_err().code;
+        assert_eq!(code(json!({"instance": "web", "name": "zidane", "machine": "a/b"})), "invalid");
+        assert_eq!(code(json!({"instance": "web", "name": "zidane", "machine": ""})), "invalid");
+        assert_eq!(code(json!({"instance": "", "name": "zidane", "machine": "box"})), "invalid");
+        assert_eq!(code(json!({"instance": "web", "name": "", "machine": "box"})), "invalid");
+        assert_eq!(code(json!({"instance": "web", "name": "zidane", "machine": 3})), "invalid");
+        let e = remote(json!({"instance": "web", "name": "zidane", "machine": ".."})).unwrap_err();
+        assert!(e.message.starts_with("`machine`: "), "{}", e.message);
+    }
+
+    #[test]
     fn helper_failures_map_to_codes() {
-        let target = resolve(json!({"instance": "web", "name": "zidane"}), &state(), false).unwrap();
+        let target = local(json!({"instance": "web", "name": "zidane"}), false).unwrap();
         let of = |e: EndpointError| refusal(&target, &e).code;
         assert_eq!(of(EndpointError::NoBridge("devsandbox-web".into())), "not-running");
         assert_eq!(of(EndpointError::Unsupported("devsandbox-web".into(), "endpoints")), "unsupported");
@@ -348,7 +391,7 @@ mod tests {
     }
 
     fn target(start: bool) -> Target {
-        let mut t = resolve(json!({"instance": "web", "name": "zidane"}), &state(), false).unwrap();
+        let mut t = local(json!({"instance": "web", "name": "zidane"}), false).unwrap();
         t.start = start;
         t
     }
@@ -443,6 +486,7 @@ mod tests {
         assert_eq!(describe(&json!({"instance": "web", "name": "zidane"})), "zidane of web");
         assert_eq!(describe(&json!({"instance": 3})), "? of ?");
         assert_eq!(describe(&json!({"instance": "a\nb", "name": "z"})), "z of a\\nb");
+        assert_eq!(describe(&json!({"instance": "web", "name": "z", "machine": "box"})), "z of web on box");
     }
 
     #[test]

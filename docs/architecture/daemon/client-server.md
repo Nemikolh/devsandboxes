@@ -43,7 +43,7 @@ Two ways in:
 An instance's endpoints (a name and an in-container unix socket, or a
 command spawned per stream, declared by its features, recorded as
 `state::Instance::endpoints`) are reached through the daemon:
-`endpoint.open {instance, name, start}` turns the connection it comes on
+`endpoint.open {instance, name, machine, start}` turns the connection it comes on
 into that socket's (or command's stdio) byte stream
 ([api.md](../../reference/api.md#endpoints)).
 
@@ -52,8 +52,8 @@ into that socket's (or command's stdio) byte stream
   bytes already buffered past the request line, or a subscribed
   connection, refuse it (`invalid`) rather than lose bytes or interleave
   a notification.
-- `endpoint_open::resolve` finds the instance (exact name or instance id
-  in `state.toml`) and the endpoint by name; `Target::request` makes the
+- Without `machine`, `endpoint_open::resolve` finds the instance (exact
+  name or instance id in `state.toml`, `endpoint_open::target`) and the endpoint by name; `Target::request` makes the
   helper's request (a command's carries what `devsandbox exec` would give
   it, `commands::exec::exec_context`: the instance's `workspace` as its
   cwd, its `remote_user` and env, the ssh agent socket by the daemon's
@@ -93,26 +93,57 @@ into that socket's (or command's stdio) byte stream
   `Takeover::Endpoint` handoff: out of the connections the drain cuts,
   the stream goes to `endpoint_open::splice` on a thread counted as a
   channel (a holder, like a link's `PTY` stream).
+- With `machine` (`endpoint_open::Open::Remote`: the name checked by
+  `machines::check_name`, this host's `state.toml` not read) the instance
+  is that fleet member's: `daemon::open_remote` connects
+  `fleet::route::connect` for `ENDPOINT` (the member's direct link socket,
+  else its route socket), writes the `fleet::endpoint::Request` line and
+  nothing more, and reads the answer byte by byte
+  (`fleet::endpoint::read_answer`, never past its newline: the endpoint's
+  bytes follow it), polling the client's connection for a hang-up between
+  ticks (a hang-up drops the open, answering nothing). The member gates
+  it, writes the caller line and splices its end
+  ([fleet.md](fleet.md#endpoint)); its refusal is relayed with its code
+  (`fleet::endpoint::relayed`); no link or route up is `failed`
+  (`<machine>: unreachable: …`); the stream closed before any answer
+  byte is `failed` (`fleet::endpoint::unanswered`), its message hedged:
+  a link end that doesn't advertise `caps::ENDPOINT` drops the stream
+  unopened, but so does a link or daemon going down before answering,
+  and the origin can't tell them apart. A member without a helper client,
+  and this host's route socket with no path to the member
+  (`Shared::serve_routed`), answer a refusal instead
+  (`fleet::endpoint::refuse`). Text from the
+  member is escaped where logged, a malformed answer quoted at most
+  200 bytes. On `ok` the fleet stream is the
+  `Takeover::Endpoint`, spliced to the client as a local endpoint's.
 - The splice copies both ways: each side's EOF reaches the other as a
   half-close, a failed read or write (a side gone) shuts both, and the
-  stream ends once both directions have. The stream holds its bridge's
-  `Link` (`Link::hold`), so a drain keeps that bridge and the splice for
-  the daemon's lame duck ([Drain](role.md#drain)): the stream outlives a
-  handoff, up to `LAME_DUCK_MAX`.
+  stream ends once both directions have. A local endpoint's stream holds
+  its bridge's `Link` (`Link::hold`), so a drain keeps that bridge and the
+  splice for the daemon's lame duck ([Drain](role.md#drain)): the stream
+  outlives a handoff, up to `LAME_DUCK_MAX`. A machine endpoint's stream
+  has no bridge: it is a stream of the fleet link it rides and lasts as
+  long as that link, so one on a link this daemon dials ends with the
+  drain, which stops those links (`machines::service::Machines`' drop).
+  A drain while a machine open waits for its answer shuts the client's
+  connection for reading (`Shared::drain`), which reads as the client
+  hanging up: no answer, the log saying the client left.
 - One `serve.log` line per open and per refusal: `<connection>:
-  endpoint.open <name> of <instance>, caller user`, or `refused …: <why>`;
-  a wake adds `…: starting <instance> for it` (and the verb's own lines),
-  or `…: the client left during the wake`.
-- The CLI client is `devsandbox endpoint <instance> <name>`
-  (`commands::endpoint`): it resolves the name with
-  `commands::resolve_instance` and sends the exact key, connects with the
+  endpoint.open <name> of <instance>[ on <machine>], caller user`, or
+  `refused …: <why>`; a wake adds `…: starting <instance> for it` (and the
+  verb's own lines); a client gone first, `…: the client left before its
+  answer`.
+- The CLI client is `devsandbox endpoint [<machine>/]<instance> <name>`
+  (`commands::endpoint`): a local name it resolves with
+  `commands::resolve_instance` and sends the exact key; a machine's it
+  sends as given, with `machine`. It connects with the
   lazy start (refused under `--in-process`), and once answered takes the
   socket back from the API connection with `Conn::into_stream`, bytes read
   past the answer line included. `commands::endpoint::pipe` then copies
   stdin to the stream (stdin's EOF a half-close) and the stream to stdout,
   flushed per read, until the stream ends; a closed stdout ends it quietly.
   Stdout carries the endpoint's bytes only.
-- `devsandbox endpoint --listen <path>` checks the endpoint's name
+- `devsandbox endpoint --listen <path>` checks a local endpoint's name
   against the instance's record (`endpoints::find`, the message
   `no-endpoint` gives) and connects once up front, so a wrong name or a
   daemon that can't be reached fails before anything is bound. Then

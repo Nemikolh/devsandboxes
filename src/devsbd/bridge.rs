@@ -3654,12 +3654,12 @@ pub(crate) mod tests {
             let daemon = spawn_daemon(&dir, Options { helper: Some(client), state: Some(state), ..opts(1, 200) });
             let conn = || connect_with(&dir, "cli", &v(1), START_TIMEOUT, &|_, _| Ok(())).unwrap();
 
-            let refused = open(conn(), "web", "nope", true).unwrap_err().to_string();
+            let refused = open(conn(), None, "web", "nope", true).unwrap_err().to_string();
             assert!(refused.contains("has no endpoint `nope`"), "{refused}");
 
             let deadline = Instant::now() + Duration::from_secs(20);
             let (stream, early) = loop {
-                match open(conn(), "web", "echo", true) {
+                match open(conn(), None, "web", "echo", true) {
                     Ok(opened) => break opened,
                     Err(e) => assert!(Instant::now() < deadline, "the echo server never listened: {e:#}"),
                 }
@@ -3682,7 +3682,7 @@ pub(crate) mod tests {
             let (stopped, daemon_dir) = (stop.clone(), dir.clone());
             let opener = move || {
                 let conn = connect_with(&daemon_dir, "cli", &v(1), START_TIMEOUT, &|_, _| Ok(()))?;
-                open(conn, "web", "echo", true)
+                open(conn, None, "web", "echo", true)
             };
             let served = std::thread::spawn(move || {
                 serve(&socket, "web/echo", 2, opener, || stopped.load(std::sync::atomic::Ordering::SeqCst))
@@ -3753,13 +3753,13 @@ pub(crate) mod tests {
             let daemon = spawn_daemon(&dir, Options { helper: Some(client), state: Some(state), ..opts(1, 200) });
             let conn = || connect_with(&dir, "cli", &v(1), START_TIMEOUT, &|_, _| Ok(())).unwrap();
 
-            let refused = open(conn(), "web", "missing", true).unwrap_err().to_string();
+            let refused = open(conn(), None, "web", "missing", true).unwrap_err().to_string();
             assert!(refused.contains("cannot run `/usr/local/bin/no-such-agent`: no such file or directory"), "{refused}");
 
-            let refused = open(conn(), "locked", "agent", true).unwrap_err().to_string();
+            let refused = open(conn(), None, "locked", "agent", true).unwrap_err().to_string();
             assert!(refused.contains("cannot run `/bin/true`: permission denied entering /root"), "{refused}");
 
-            let (stream, early) = open(conn(), "web", "agent", true).unwrap();
+            let (stream, early) = open(conn(), None, "web", "agent", true).unwrap();
             let (stdin, stdin_far) = Stream::pair().unwrap();
             let (stdout, stdout_far) = Stream::pair().unwrap();
             stdout_far.set_read_timeout(Some(Duration::from_secs(10))).unwrap();

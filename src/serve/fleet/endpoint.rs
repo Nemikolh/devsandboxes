@@ -14,6 +14,14 @@
 //! The caller is this daemon's (`Caller::User`, its line written here when
 //! the endpoint takes one), never anything the origin sent. A stopped
 //! instance answers `not-running`. Everything but [`serve`] is pure.
+//!
+//! [`refuse`] answers a stream nothing here can open (no bridges, no route
+//! to its destination) the same way, its request read first.
+//!
+//! The origin's end is the user's daemon (`endpoint.open {machine}`): it
+//! writes the request, reads the answer byte by byte ([`read_answer`]; the
+//! endpoint's bytes may follow it at once) and relays a refusal with its
+//! code ([`relayed`]).
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -49,7 +57,6 @@ fn yes() -> bool {
 }
 
 impl Request {
-    #[cfg_attr(not(test), allow(dead_code, reason = "the origin's side writes it"))]
     pub fn line(&self) -> String {
         let json = serde_json::to_string(self).expect("a request serializes");
         format!("{json}\n")
@@ -95,11 +102,10 @@ pub fn answer_line(answer: &Result<(), ApiError>) -> String {
     format!("{json}\n")
 }
 
-#[cfg_attr(not(test), allow(dead_code, reason = "the origin's side reads it"))]
 pub fn parse_answer(line: &[u8]) -> Result<Result<(), Refused>, String> {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let bad = || format!("bad endpoint answer: {}", String::from_utf8_lossy(line));
+    let bad = || format!("bad endpoint answer: {}", quoted(line));
     let answer: Value = serde_json::from_slice(line).map_err(|_| bad())?;
     if answer == json!({ "ok": true }) {
         return Ok(Ok(()));
@@ -117,6 +123,73 @@ fn awaited_request(link: &Stream) -> Result<Request, String> {
     let request = read_request(&mut &*link);
     let _ = link.set_read_timeout(None);
     request
+}
+
+const QUOTED: usize = 200;
+
+fn quoted(line: &[u8]) -> String {
+    let more = if line.len() > QUOTED { "…" } else { "" };
+    format!("{}{more}", String::from_utf8_lossy(&line[..line.len().min(QUOTED)]).escape_debug())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unanswered {
+    Closed,
+    Bad(String),
+}
+
+pub fn read_answer(r: &mut impl Read, gone: impl Fn() -> bool) -> Result<Option<Result<(), Refused>>, Unanswered> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match r.read(&mut byte) {
+            Ok(0) if line.is_empty() => return Err(Unanswered::Closed),
+            Ok(0) => return Err(Unanswered::Bad("the stream ended inside the endpoint answer".into())),
+            Ok(_) if byte[0] == b'\n' => return parse_answer(&line).map(Some).map_err(Unanswered::Bad),
+            Ok(_) if line.len() >= REQUEST_LIMIT => {
+                return Err(Unanswered::Bad(format!("no endpoint answer in the first {REQUEST_LIMIT} bytes")));
+            }
+            Ok(_) => line.push(byte[0]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if gone() {
+                    return Ok(None);
+                }
+            }
+            Err(e) => return Err(Unanswered::Bad(format!("reading the endpoint answer: {e}"))),
+        }
+    }
+}
+
+pub fn unanswered(machine: &str, why: Unanswered) -> ApiError {
+    match why {
+        Unanswered::Closed => ApiError::failed(format!(
+            "`{machine}` closed the endpoint stream unanswered: it doesn't serve endpoints (an older devsandbox there), \
+             or its link or daemon went down before answering"
+        )),
+        Unanswered::Bad(why) => ApiError::failed(format!("{machine}: {why}")),
+    }
+}
+
+pub fn relayed(machine: &str, refused: Refused) -> ApiError {
+    let message = format!("{machine}: {}", refused.message);
+    match refused.code.as_str() {
+        "invalid" => ApiError::invalid(message),
+        "not-found" => ApiError::not_found(message),
+        "no-endpoint" => ApiError::no_endpoint(message),
+        "not-running" => ApiError::not_running(message),
+        "unsupported" => ApiError::unsupported(message),
+        "denied" => ApiError::denied(message),
+        "failed" => ApiError::failed(message),
+        "internal" => ApiError::internal(anyhow::anyhow!(message)),
+        other => ApiError::failed(format!("{message} ({other})")),
+    }
+}
+
+pub fn refuse(link: Stream, e: &ApiError) {
+    let _ = awaited_request(&link);
+    let _ = (&link).write_all(answer_line(&Err(e.clone())).as_bytes());
+    let _ = link.shutdown(Shutdown::Both);
 }
 
 pub fn serve(link: Stream, helper: &HelperClient, files: &Files, peer: &Peer, host_agent: bool, log: fn(&str)) {
@@ -258,6 +331,63 @@ mod tests {
         for bad in ["nope", "{\"ok\":false}", "{\"error\":{\"code\":\"x\"}}", "{\"ok\":true,\"error\":{\"code\":\"x\",\"message\":\"y\"}}"] {
             assert!(parse_answer(bad.as_bytes()).unwrap_err().starts_with("bad endpoint answer"), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_answer_is_read_up_to_its_newline_and_gives_up_once_the_client_left() {
+        let wire = answer_line(&Ok(())) + "ENDPOINT";
+        let mut r = wire.as_bytes();
+        assert_eq!(read_answer(&mut r, || false), Ok(Some(Ok(()))));
+        assert_eq!(r, b"ENDPOINT", "the endpoint's bytes stay unread");
+        assert_eq!(read_answer(&mut &b""[..], || false), Err(Unanswered::Closed), "closed unanswered");
+        let bad = |wire: &[u8]| match read_answer(&mut &*wire, || false) {
+            Err(Unanswered::Bad(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(bad(b"{\"ok\""), "the stream ended inside the endpoint answer");
+        assert_eq!(bad(b"junk\x07\n"), "bad endpoint answer: junk\\u{7}", "escaped");
+        let long = bad(format!("{}\n", "x".repeat(1000)).as_bytes());
+        assert_eq!(long, format!("bad endpoint answer: {}…", "x".repeat(QUOTED)), "capped");
+
+        let e = unanswered("box", Unanswered::Closed);
+        assert_eq!(e.code, "failed", "ambiguous: an older member, or a link or daemon gone");
+        assert!(e.message.contains("`box` closed the endpoint stream unanswered") && e.message.contains("went down"), "{}", e.message);
+        let e = unanswered("box", Unanswered::Bad("why".into()));
+        assert_eq!((e.code, e.message.as_str()), ("failed", "box: why"));
+
+        let (origin, far) = Stream::pair().unwrap();
+        origin.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let ticks = std::cell::Cell::new(0);
+        let gone = || {
+            ticks.set(ticks.get() + 1);
+            ticks.get() == 3
+        };
+        assert_eq!(read_answer(&mut &origin, gone), Ok(None));
+        assert_eq!(ticks.get(), 3, "the client is checked between ticks");
+        drop(far);
+    }
+
+    #[test]
+    fn a_refusal_is_relayed_with_its_code() {
+        let refused = |code: &str| relayed("box", Refused { code: code.into(), message: "why".into() });
+        for code in ["invalid", "not-found", "no-endpoint", "not-running", "unsupported", "denied", "failed", "internal"] {
+            let e = refused(code);
+            assert_eq!((e.code, e.message.as_str()), (code, "box: why"));
+        }
+        let e = refused("brand-new");
+        assert_eq!((e.code, e.message.as_str()), ("failed", "box: why (brand-new)"));
+    }
+
+    #[test]
+    fn a_refusal_reads_the_request_then_answers() {
+        let (origin, ours) = Stream::pair().unwrap();
+        (&origin).write_all(req("web", "echo").line().as_bytes()).unwrap();
+        let t = std::thread::spawn(move || refuse(ours, &ApiError::failed("no path to `b` in this host's link graph")));
+        let mut got = String::new();
+        (&origin).read_to_string(&mut got).unwrap();
+        t.join().unwrap();
+        let refused = Refused { code: "failed".into(), message: "no path to `b` in this host's link graph".into() };
+        assert_eq!(parse_answer(got.as_bytes()), Ok(Err(refused)), "one answer line, not a reset: {got:?}");
     }
 
     struct World {

@@ -34,7 +34,7 @@ checks the typings against the wire structs).
 | containers, config | `containers.logs\|inspect\|list\|stats`, `sandboxes.list\|get`, `services.get`, `config.findings\|migrate\|ack` | yes |
 | | `roots.list` | no |
 | bridges, forwards | `bridges.ensure`, `helper.call`, `forwards.list\|add\|rm` | no |
-| endpoints | `endpoint.open` (local only) | refused (not supported yet) |
+| endpoints | `endpoint.open` (local clients only) | its own (a fleet `ENDPOINT` stream, never forwarded) |
 | access | `access.pending\|decide` (local only) | no |
 | verbs | `run`, `rebuild`, `start`, `stop`, `rm`, `services.rebuild`, `gc` | yes (own `API` stream) |
 | machines | `machines.probe\|add\|list\|get\|rm`, `member.get\|set`, `membership.get\|adopt\|sign\|propose\|pending\|approve\|deny\|rotate\|controlPlane`, `graph.get`, `capacity.get`, `code.haves`, `instances.fetch` and `open.deliver` (peers only), `mesh.folders`, `placements.fetch` (local only) | no (`placements.fetch` names the machine it fetches from) |
@@ -196,8 +196,8 @@ relayed agent (`agent-link-<peer>.sock`) while that answers.
   `key` `peer`'s current key there), else a `0` byte and the close;
   `endpoint` one endpoint of an instance the trust table lends
   (`fleet::endpoint::serve`, gating the instance on the peer's reach;
-  needs the host side's helper client, else the stream closes;
-  [fleet.md](../architecture/daemon/fleet.md#endpoint)).
+  without the host side's helper client it answers `internal`, this
+  daemon runs no bridges; [fleet.md](../architecture/daemon/fleet.md#endpoint)).
 - `route`: once the answer is out the bytes are a routed stream from
   `peer` ([fleet.md](../architecture/daemon/fleet.md#routed-streams)),
   relayed toward its next hop or, for this host, served on its inner
@@ -916,7 +916,7 @@ commands spawned per stream, its features declare
 one over the instance's bridge
 ([client-server.md](../architecture/daemon/client-server.md#endpoint-streams)).
 A client that can only spawn a process uses `devsandbox endpoint
-<instance> <name>` instead: it makes the open and pipes its stdin and
+[<machine>/]<instance> <name>` instead: it makes the open and pipes its stdin and
 stdout to the stream. A client that can only connect to a unix socket
 uses `devsandbox endpoint --listen <path> <instance> <name>`: it listens
 at `<path>` and makes one open per accepted connection.
@@ -934,6 +934,16 @@ meanwhile, with no notifications: the start's output stays in its build
 log and `serve.log`. A client hanging up during the wake drops the open;
 the start runs to its end. `start: false` answers `not-running` instead.
 For this user's local clients only.
+
+With `"machine": "<member>"` the instance is that fleet member's (exact
+name or id there; this host's `state.toml` is not read): the daemon opens
+an `ENDPOINT` stream to it over its link, direct else routed
+([fleet.md](../architecture/daemon/fleet.md#endpoint)), and the member
+answers it if it lends the instance to this host, as for a `PTY`. The
+member writes the caller line. A stopped instance there answers
+`not-running` whatever `start` says. A client hanging up while the
+member's answer is pending drops the open. Its refusals come back with
+their codes, the message prefixed `<machine>: `.
 
 Result: `{"ok": true}`, and from then on the connection is no longer JSON
 lines: its bytes are the endpoint socket's, both ways. The first line the
@@ -958,18 +968,25 @@ failed open leaves the connection an API one. The open and each refusal
 are logged in `serve.log` (instance, endpoint, caller).
 
 Errors: `denied` (a link peer, or another user), `invalid` (bad or
-missing params; bytes past the request line already sent, or a
-subscribed connection), `unsupported` (a `machine`: endpoints on machines
-are not supported yet; or the instance's helper has no endpoints, or no
-command endpoints for a command endpoint: restart the instance), `not-found` (no such instance), `no-endpoint` (the
+missing params, `machine` not a machine name; bytes past the request
+line already sent, or a subscribed connection), `unsupported` (the
+instance's helper has no endpoints, or no command endpoints for a
+command endpoint: restart the instance), `not-found` (no such instance,
+or with `machine` none the member lends), `no-endpoint` (the
 instance declares no endpoint `name`: the message lists the ones it
 declares), `not-running` (no live bridge to the instance: with `start:
 false`, not running, no helper, or its handshake isn't done; woken, its
 helper didn't come up within 60 s), `failed` (the wake's start failed, its
 message given; or the helper couldn't reach the socket, nobody listening
 on it included, or couldn't spawn the command, or the stream failed to
-open: the message says why), `internal` (`state.toml` doesn't read, or a
-daemon without a host side).
+open: the message says why; with `machine`, `<machine>: unreachable:
+…` when no link or route to it is up, `<machine>: …` when the member's
+answer is missing or malformed, and `` `<machine>` closed the endpoint
+stream unanswered: … `` when the stream closes before any answer byte (a
+member whose devsandbox doesn't serve endpoints, or its link or daemon
+gone before answering); a code this daemon doesn't know, as `failed` with the code
+in the message), `internal` (`state.toml` doesn't read, or a daemon
+without a host side).
 
 ## Forwards
 

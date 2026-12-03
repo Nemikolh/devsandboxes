@@ -409,6 +409,8 @@ enum Command {
     /// is started first, and the endpoint opened once its helper is up.
     /// With `--listen <path>`, serves it on a unix socket instead, one
     /// endpoint stream per connection, until SIGINT/SIGTERM.
+    /// `<machine>/<instance>` opens a fleet member's instance (exact name or
+    /// id there) over the fleet link; a stopped one answers `not-running`.
     /// Needs devsandbox serve (started if needed).
     Endpoint {
         /// Fail on a stopped instance instead of starting it
@@ -419,7 +421,8 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         listen: Option<std::path::PathBuf>,
         /// Instance name, sandbox config name, or repository folder name
-        /// (`@/<name>`: this host's)
+        /// (`@/<name>`: this host's; `<machine>/<instance>`: that fleet
+        /// member's, exact name or id)
         instance: String,
         /// The endpoint's name, as the instance's features declare it
         name: String,

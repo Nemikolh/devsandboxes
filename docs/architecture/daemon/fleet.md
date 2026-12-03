@@ -1525,8 +1525,8 @@ there only through the trust table.
   thread ([PTY](#pty)), refused without a host side (no helper client);
   a `TUNNEL` end `fleet::tunnel::serve`'s ([TUNNEL](#tunnel)); an
   `ENDPOINT` end `fleet::endpoint::serve`'s on a `serve-endpoint` thread
-  ([ENDPOINT](#endpoint)), refused without a helper client too. All are
-  refused once the daemon stops.
+  ([ENDPOINT](#endpoint)), answered `internal` without a helper client
+  (`endpoint::refuse`). All are refused once the daemon stops.
 
 ### Versions
 
@@ -3412,7 +3412,12 @@ host runs, opened over the link: each `ENDPOINT` stream (12,
 `caps::ENDPOINT`, the bit the helper's bridge uses for the same channel)
 a link peer opens, on a link or as a routed stream's inner channel, is
 served by `fleet::endpoint::serve` on a `serve-endpoint` thread of its own
-(`Shared::serve_channel`; refused when the daemon has no helper client).
+(`Shared::serve_channel`). Without a helper client the stream gets
+`endpoint::refuse` instead: its request read, then one `internal` answer
+(`this daemon runs no bridges`, the local `endpoint.open`'s), so the
+origin learns why; the origin's own route socket answers the same way,
+`failed` with why, when no path to the member opens
+(`Shared::serve_routed`).
 
 - **The request** is the origin's first line (within 30 s, at most
   64 KiB, read byte by byte so the endpoint's bytes that follow stay
@@ -3437,14 +3442,26 @@ served by `fleet::endpoint::serve` on a `serve-endpoint` thread of its own
 - **The answer** is one line, `{"ok":true}` or `{"error":{"code",
   "message"}}` (`endpoint::answer_line`, read back by
   `endpoint::parse_answer`) with `endpoint.open`'s codes (`invalid`,
-  `not-found`, `no-endpoint`, `not-running`, `unsupported`, `failed`; the
-  helper's refusals mapped by `endpoint_open::refusal`). After `ok` the
+  `not-found`, `no-endpoint`, `not-running`, `unsupported`, `failed`,
+  `internal`; the helper's refusals mapped by `endpoint_open::refusal`). After `ok` the
   stream is spliced to the endpoint (`endpoint_open::splice`) until both
   directions end; after an error it closes, so the origin sends nothing
   past its request before reading the answer. A stopped instance (no
   bridge) answers `not-running`, whatever `start` says. The open logs
   `fleet: endpoint <name> of <instance> for <peer>, caller user`, a
   refusal `fleet: refused endpoint <name> of <instance> for <peer>: <why>`.
+- **The origin** is the user's daemon, on a local client's
+  `endpoint.open {machine}` (`daemon::open_remote`,
+  [client-server.md](client-server.md#endpoint-streams)): it dials
+  `fleet::route::connect` for `ENDPOINT` (the member's link socket, else
+  its route socket), writes the request and nothing more until the answer
+  (`endpoint::read_answer`, byte by byte, a hang-up of its client checked
+  between ticks), relays a refusal with its code (`endpoint::relayed`;
+  a stream closed before any answer byte is `failed`,
+  `endpoint::unanswered`, saying the member may not serve `ENDPOINT` or
+  its link or daemon went down: an un-advertised channel and a dying
+  link look the same from here) and on `ok` splices the stream to its
+  client.
 
 ### AGENT
 

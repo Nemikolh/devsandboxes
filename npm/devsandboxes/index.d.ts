@@ -847,11 +847,19 @@ export interface ForwardAddParams {
 
 /** `endpoint.open` params. */
 export interface EndpointOpenParams {
-  /** Exact instance name or instance id, this host's. */
+  /** Exact instance name or instance id: this host's, or `machine`'s with one. */
   instance: string;
   /** One of the instance's `endpoints` (its row's names). */
   name: string;
-  /** Start a stopped instance first and wait for its helper (default `true`); `false` answers `not-running`. */
+  /**
+   * A fleet member's machine name: the instance is that machine's (exact name or id), opened over the
+   * fleet link (direct, else routed) when the member lends it; its refusals come back with their codes,
+   * no link or route up is `failed` (`<machine>: unreachable: …`), so is a stream closed unanswered (a
+   * member that doesn't serve endpoints, or its link or daemon gone), and a stopped instance there is
+   * `not-running` (no start).
+   */
+  machine?: string;
+  /** Start a stopped instance first and wait for its helper (default `true`); `false` answers `not-running`. Ignored with `machine`. */
   start?: boolean;
 }
 
@@ -2225,6 +2233,9 @@ export interface ApiMethods {
    * (no caller line: the command has it in `DEVSANDBOX_CALLER`), so open it on a connection of its own.
    * `no-endpoint` lists the declared names. A stopped instance is started first (the request held, up to
    * the start plus 60 s for its helper) unless `start: false`; `not-running` without a live bridge then.
+   * With `machine`, the member's instance over the fleet: the member writes the caller line and answers
+   * with the same codes; a stopped instance on a machine answers `not-running`; a member that
+   * doesn't serve endpoints, or a link or daemon gone before answering, is `failed`.
    */
   'endpoint.open': { params: EndpointOpenParams; result: OkResult };
   /** Verbs hold the connection until they exit (or a `detach` answer); hanging up cancels. */

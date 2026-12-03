@@ -1,7 +1,9 @@
-//! `devsandbox endpoint <instance> <name>`: this process's stdin and stdout
-//! piped to an instance's endpoint, through the daemon's `endpoint.open`
-//! (docs/reference/api.md, *Endpoints*), like `ssh -W`: a transport any
-//! client can spawn. Stdout carries the endpoint's bytes and nothing else;
+//! `devsandbox endpoint [<machine>/]<instance> <name>`: this process's stdin
+//! and stdout piped to an instance's endpoint, through the daemon's
+//! `endpoint.open` (docs/reference/api.md, *Endpoints*), like `ssh -W`: a
+//! transport any client can spawn. With a machine the instance is that
+//! member's (exact name or id), opened by the daemon over the fleet; nothing
+//! of it is read here. Stdout carries the endpoint's bytes and nothing else;
 //! errors and warnings go to stderr. The daemon wakes a stopped instance
 //! first unless `--no-start`; its start's output stays in the daemon
 //! (`serve.log`, the build log), so nothing reaches stdout before the
@@ -14,9 +16,9 @@
 //! connection, on its own daemon connection, and [`splice`]s the two until
 //! both directions end. A refused open closes that connection only; at most
 //! [`MAX_CONNECTIONS`] are spliced at once; a failed accept is logged and
-//! retried. The endpoint's name is checked against the instance's record and
-//! the daemon reached once up front, so a setup that can't work fails before
-//! listening. [`bind`] refuses a path that holds anything but a stale socket,
+//! retried. The endpoint's name is checked against a local instance's record
+//! and the daemon reached once up front, so a setup that can't work fails
+//! before listening. [`bind`] refuses a path that holds anything but a stale socket,
 //! and one that appears while it binds; the socket is the fleet link's
 //! ([`Socket`]), removed on exit while still its own. SIGINT and SIGTERM end
 //! it (`run::cancel`).
@@ -49,27 +51,35 @@ pub fn endpoint(instance: &str, name: &str, start: bool, listen: Option<&Path>) 
     if client::in_process() {
         bail!("`devsandbox endpoint` needs devsandbox serve, not --in-process");
     }
-    let instance = local_name(instance)?;
-    let state = State::load()?;
-    let key = resolve_instance(&state, &instance)?;
-    if listen.is_some() {
-        declared(&state, &key, name)?;
-    }
+    let (machine, key) = match target_name(instance)? {
+        (Some(machine), instance) => (Some(machine), instance),
+        (None, instance) => {
+            let state = State::load()?;
+            let key = resolve_instance(&state, &instance)?;
+            if listen.is_some() {
+                declared(&state, &key, name)?;
+            }
+            (None, key)
+        }
+    };
     let dir = crate::serve::endpoint::socket_dir()?;
     let conn = client::connect(&dir, "cli").context("`devsandbox endpoint` needs devsandbox serve")?;
     let Some(path) = listen else {
-        let (stream, early) = open(conn, &key, name, start)?;
+        let (stream, early) = open(conn, machine.as_deref(), &key, name, start)?;
         return pipe(io::stdin(), io::stdout().lock(), stream, &early);
     };
     drop(conn);
     let guard = cancel::catch();
     let socket = bind(path)?;
-    eprintln!("listening on {} for {key}/{name}", path.display());
-    let label = format!("{key}/{name}");
+    let label = match &machine {
+        Some(machine) => format!("{machine}/{key}/{name}"),
+        None => format!("{key}/{name}"),
+    };
+    eprintln!("listening on {} for {label}", path.display());
     let name = name.to_string();
     let opener = move || {
         let conn = client::connect(&dir, "cli").context("cannot reach devsandbox serve")?;
-        open(conn, &key, &name, start)
+        open(conn, machine.as_deref(), &key, &name, start)
     };
     let served = serve(&socket, &label, MAX_CONNECTIONS, opener, cancel::requested);
     drop(socket);
@@ -84,15 +94,19 @@ fn declared(state: &State, key: &str, name: &str) -> Result<()> {
     }
 }
 
-fn local_name(arg: &str) -> Result<String> {
-    match parse_name(arg)? {
-        (Where::Machine(_), _) => bail!("endpoints on a machine: {}", crate::NOT_SUPPORTED_YET),
-        (_, name) => Ok(name),
-    }
+fn target_name(arg: &str) -> Result<(Option<String>, String)> {
+    Ok(match parse_name(arg)? {
+        (Where::Machine(machine), name) => (Some(machine), name),
+        (_, name) => (None, name),
+    })
 }
 
-pub(crate) fn open(mut conn: Conn, instance: &str, name: &str, start: bool) -> Result<(Stream, Vec<u8>)> {
-    let r = conn.call("endpoint.open", json!({ "instance": instance, "name": name, "start": start }))?;
+pub(crate) fn open(mut conn: Conn, machine: Option<&str>, instance: &str, name: &str, start: bool) -> Result<(Stream, Vec<u8>)> {
+    let mut params = json!({ "instance": instance, "name": name, "start": start });
+    if let Some(machine) = machine {
+        params["machine"] = json!(machine);
+    }
+    let r = conn.call("endpoint.open", params)?;
     if let Some(e) = r.error {
         bail!("{}", e.message);
     }
@@ -234,12 +248,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_machines_instance_is_refused() {
-        let e = local_name("box/web").unwrap_err().to_string();
-        assert!(e.contains("endpoints on a machine") && e.contains(crate::NOT_SUPPORTED_YET), "{e}");
-        assert_eq!(local_name("web").unwrap(), "web");
-        assert_eq!(local_name("@/web").unwrap(), "web");
-        assert!(local_name("box/").is_err());
+    fn a_machine_prefix_names_the_remote_instance() {
+        assert_eq!(target_name("box/web").unwrap(), (Some("box".into()), "web".into()));
+        assert_eq!(target_name("box/id-123").unwrap(), (Some("box".into()), "id-123".into()));
+        assert_eq!(target_name("web").unwrap(), (None, "web".into()));
+        assert_eq!(target_name("@/web").unwrap(), (None, "web".into()), "this host");
+        assert!(target_name("box/").is_err());
     }
 
     #[test]

@@ -1048,7 +1048,9 @@ impl Shared {
                 self.spawn_channel("serve-route", move || shared.serve_route(&peer, stream))
             }
             lent::Channel::Endpoint => {
-                let Some(helper) = self.helper.get().cloned() else { return false };
+                let Some(helper) = self.helper.get().cloned() else {
+                    return self.spawn_channel("serve-endpoint", move || fleet::endpoint::refuse(stream, &no_bridges()));
+                };
                 let (files, host_agent) = (self.reach_files(), Arc::clone(&self.host_agent));
                 self.spawn_channel("serve-endpoint", move || fleet::endpoint::serve(stream, &helper, &files, &peer, host_agent().is_some(), log))
             }
@@ -1186,6 +1188,9 @@ impl Shared {
                 }
                 if byte == crate::devsbd::proto::channel::API {
                     fleet::routes::refuse_api(&client, &why);
+                }
+                if byte == crate::devsbd::proto::channel::ENDPOINT {
+                    fleet::endpoint::refuse(client, &api::ApiError::failed(why));
                 }
             }
         }
@@ -2237,11 +2242,11 @@ fn endpoint_open(id: Option<u64>, params: Value, shared: &Shared, conn: &mut Con
             Some(Response::ok(id, json!({ "ok": true })))
         }
         Ok(None) => {
-            log(&format!("{}: endpoint.open {what}: the client left during the wake", conn.label()));
+            log(&format!("{}: endpoint.open {what}: the client left before its answer", conn.label()));
             None
         }
         Err(e) => {
-            log(&format!("{}: refused endpoint.open {what}, caller user: {}", conn.label(), e.message));
+            log(&format!("{}: refused endpoint.open {what}, caller user: {}", conn.label(), e.message.escape_debug()));
             Some(Response::err(id, e.code, e.message))
         }
     }
@@ -2264,11 +2269,12 @@ fn open_endpoint(
     if conn.notifier.is_some() {
         return Err(api::ApiError::invalid("a subscribed connection can't become an endpoint stream"));
     }
-    let state = crate::state::State::load_at(&shared.state).map_err(api::ApiError::internal)?;
-    let target = endpoint_open::resolve(params, &state, (shared.host_agent)().is_some())?;
-    let Some(client) = shared.helper.get() else {
-        return Err(api::ApiError::internal(anyhow::anyhow!("this daemon runs no bridges")));
+    let state = || crate::state::State::load_at(&shared.state).map_err(api::ApiError::internal);
+    let target = match endpoint_open::resolve(params, state, (shared.host_agent)().is_some())? {
+        endpoint_open::Open::Local(target) => target,
+        endpoint_open::Open::Remote { machine, request } => return open_remote(&machine, &request, shared, conn),
     };
+    let Some(client) = shared.helper.get() else { return Err(no_bridges()) };
     let request = target.request(caller);
     let mut wake = OpenWake { id, target: &target, request: &request, client, shared, conn, what, left: Cell::new(false) };
     let opened = endpoint_open::open_waking(&target, &mut wake, endpoint_open::BRIDGE_WAIT, endpoint_open::RETRY)?;
@@ -2279,6 +2285,34 @@ fn open_endpoint(
             .map_err(|e| endpoint_open::refusal(&target, &helper::EndpointError::Io(e)))?;
     }
     Ok(Some(endpoint))
+}
+
+fn no_bridges() -> api::ApiError {
+    api::ApiError::internal(anyhow::anyhow!("this daemon runs no bridges"))
+}
+
+const REMOTE_ANSWER_TICK: Duration = Duration::from_millis(200);
+
+fn open_remote(
+    machine: &str,
+    request: &fleet::endpoint::Request,
+    shared: &Shared,
+    conn: &ConnState,
+) -> Result<Option<crate::devsbd::mux::Conn>, api::ApiError> {
+    let down = |why: String| api::ApiError::failed(format!("{machine}: unreachable: {why}"));
+    let stream = fleet::route::connect(&shared.socket_dir, machine, crate::devsbd::proto::channel::ENDPOINT).map_err(|e| down(e.to_string()))?;
+    (&stream).write_all(request.line().as_bytes()).map_err(|e| down(format!("cannot send the endpoint request: {e}")))?;
+    stream.set_read_timeout(Some(REMOTE_ANSWER_TICK)).map_err(|e| down(e.to_string()))?;
+    let peer = ConnPeer { out: &conn.out, shared };
+    let answer = fleet::endpoint::read_answer(&mut &stream, || verbs::Peer::hung_up(&peer, Duration::ZERO));
+    match answer.map_err(|why| fleet::endpoint::unanswered(machine, why))? {
+        None => Ok(None),
+        Some(Err(refused)) => Err(fleet::endpoint::relayed(machine, refused)),
+        Some(Ok(())) => {
+            stream.set_read_timeout(None).map_err(|e| down(e.to_string()))?;
+            Ok(Some(stream.into()))
+        }
+    }
 }
 
 struct OpenWake<'a> {
@@ -4410,7 +4444,7 @@ pub(crate) mod tests {
         let mut code_of = |params: Value| code(&mut c, params);
         assert_eq!(code_of(json!({"instance": "nope", "name": "echo"})), "not-found");
         assert_eq!(code_of(json!({"instance": "web", "name": "nope"})), "no-endpoint");
-        assert_eq!(code_of(json!({"instance": "web", "name": "echo", "machine": "box"})), "unsupported");
+        assert_eq!(code_of(json!({"instance": "web", "name": "echo", "machine": "box"})), "failed", "no link to `box`");
         assert_eq!(code_of(json!({"instance": "down", "name": "echo", "start": false})), "not-running");
         assert_eq!(code_of(json!({"instance": "old", "name": "echo"})), "unsupported");
         assert_eq!(code_of(json!({"instance": "web", "name": "gone"})), "failed");
@@ -4462,6 +4496,91 @@ pub(crate) mod tests {
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn endpoint_open_on_a_machine_opens_its_fleet_stream() {
+        use crate::serve::fleet::endpoint::{Request, answer_line, read_request};
+        let dir = scratch("endpoint-remote");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(endpoint::fleet_socket(&dir, "box")).unwrap();
+        let (seen, saw) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for member in listener.incoming().flatten() {
+                let mut channel = [0u8; 1];
+                (&member).read_exact(&mut channel).unwrap();
+                let request = read_request(&mut &member).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+                member.set_nonblocking(true).unwrap();
+                let early = (&member).read(&mut [0u8; 1]).map_err(|e| e.kind());
+                member.set_nonblocking(false).unwrap();
+                let instance = request.instance.clone();
+                seen.send((channel[0], request, early)).unwrap();
+                match instance.as_str() {
+                    "far" => {
+                        (&member).write_all((answer_line(&Ok(())) + "hello\n").as_bytes()).unwrap();
+                        std::thread::sleep(REMOTE_ANSWER_TICK + Duration::from_millis(300));
+                        (&member).write_all(b"late\n").unwrap();
+                        let _ = std::io::copy(&mut &member, &mut &member);
+                        let _ = member.shutdown(Shutdown::Write);
+                    }
+                    "old" => {}
+                    "hang" => {
+                        let mut rest = Vec::new();
+                        let _ = (&member).read_to_end(&mut rest);
+                        seen.send((0, Request { instance: "closed".into(), name: String::new(), start: false }, Ok(rest.len()))).unwrap();
+                    }
+                    _ => {
+                        let refused = api::ApiError::not_found(format!("no instance `{instance}`"));
+                        (&member).write_all(answer_line(&Err(refused)).as_bytes()).unwrap();
+                    }
+                }
+            }
+        });
+        let daemon = spawn_daemon(&dir, opts(1, 200));
+        let open = |instance: &str, machine: &str| json!({"instance": instance, "name": "zidane", "machine": machine});
+
+        let (stream, _) = hello_at(&dir, &v(1));
+        let mut c = BufReader::new(stream);
+        assert_eq!(ask(&mut c, "endpoint.open", open("far", "box")).0["result"], json!({"ok": true}));
+        let (channel, request, early) = saw.recv().unwrap();
+        assert_eq!(channel, crate::devsbd::proto::channel::ENDPOINT);
+        assert_eq!(request, Request { instance: "far".into(), name: "zidane".into(), start: true });
+        assert_eq!(early, Err(std::io::ErrorKind::WouldBlock), "nothing sent past the request before the answer");
+        c.get_ref().write_all(b"ping\n").unwrap();
+        c.get_ref().shutdown(Shutdown::Write).unwrap();
+        let mut echoed = String::new();
+        c.read_to_string(&mut echoed).unwrap();
+        assert_eq!(
+            echoed, "hello\nlate\nping\n",
+            "the member's bytes sent with its answer (none read with it), one past the answer's read tick, then ours both ways"
+        );
+        drop(c);
+
+        let (stream, _) = hello_at(&dir, &v(1));
+        let mut c = BufReader::new(stream);
+        let (refused, _) = ask(&mut c, "endpoint.open", open("nope", "box"));
+        assert_eq!(refused["error"], json!({"code": "not-found", "message": "box: no instance `nope`"}), "relayed with its code");
+        let _ = saw.recv().unwrap();
+        let (old, _) = ask(&mut c, "endpoint.open", open("old", "box"));
+        assert_eq!(old["error"]["code"], "failed", "closed unanswered: an older member, or a link or daemon gone");
+        assert!(old["error"]["message"].as_str().unwrap().contains("closed the endpoint stream unanswered"), "{old}");
+        let _ = saw.recv().unwrap();
+        let (down, _) = ask(&mut c, "endpoint.open", open("far", "gone"));
+        assert_eq!(down["error"]["code"], "failed");
+        assert!(down["error"]["message"].as_str().unwrap().starts_with("gone: unreachable: "), "{down}");
+        assert_eq!(ask(&mut c, "endpoint.open", open("far", "a/b")).0["error"]["code"], "invalid");
+        drop(c);
+
+        let (stream, _) = hello_at(&dir, &v(1));
+        writeln!(&stream, "{}", json!({"id": 1, "method": "endpoint.open", "params": open("hang", "box")})).unwrap();
+        assert_eq!(saw.recv().unwrap().1.instance, "hang");
+        drop(stream);
+        let (_, closed, sent) = saw.recv_timeout(Duration::from_secs(5)).expect("the member's stream stayed open");
+        assert_eq!((closed.instance.as_str(), sent), ("closed", Ok(0)), "the client's hang-up drops the open");
+
+        assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4748,10 +4867,11 @@ pub(crate) mod tests {
 
         let (stream, answer) = attach_raw(&dir, json!({"peer": "control_plane", "channel": "endpoint", "key": attach_key()}), b"");
         assert_eq!(answer["result"]["ok"], true, "{answer}");
-        let _ = (&stream).write_all(format!("{}\n", json!({"instance": "w", "name": "zidane"})).as_bytes());
-        let mut rest = Vec::new();
-        let _ = (&stream).read_to_end(&mut rest);
-        assert!(rest.is_empty(), "no helper client: the stream closes unanswered: {rest:?}");
+        (&stream).write_all(format!("{}\n", json!({"instance": "w", "name": "zidane"})).as_bytes()).unwrap();
+        let mut rest = String::new();
+        (&stream).read_to_string(&mut rest).unwrap();
+        let refused = crate::serve::fleet::endpoint::parse_answer(rest.as_bytes()).unwrap().unwrap_err();
+        assert_eq!((refused.code.as_str(), refused.message.as_str()), ("internal", "this daemon runs no bridges"), "no helper client: {rest:?}");
         drop(stream);
 
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);

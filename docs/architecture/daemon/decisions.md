@@ -198,7 +198,9 @@ An `ENDPOINT` stream from a link peer is gated like a `PTY`: it opens an
 endpoint of an instance lent to that peer (`lent::lent_instances`, under
 `worker` and `full` alike). Its request names the instance by exact name
 or id, without a root. The instance's host writes the caller, never the
-origin.
+origin. The origin's end is the user's daemon (`endpoint.open
+{machine}`), so a GUI reaches a remote agent with the call it uses for a
+local one.
 
 - Why: an endpoint gives no more than a `PTY` into the same instance
   does; names and ids are unique in the host's `state.toml` and
@@ -206,9 +208,11 @@ origin.
   instance's row can open it.
 - Rejected: `full`-only: it refuses what a `PTY` allows; a `root` in the
   request: it adds nothing the lent set doesn't check; the origin writing
-  the caller line: the destination judges who opened the stream.
+  the caller line: the destination judges who opened the stream; the CLI
+  dialing the link socket itself, as `pty_client` does: only the CLI
+  could use it.
 - Code: `serve::fleet::endpoint::gate`, `serve::fleet::endpoint::serve`,
-  `serve::endpoint_open::target`
+  `serve::endpoint_open::target`, `serve::daemon::open_remote`
 
 ## Links over plain ssh
 
