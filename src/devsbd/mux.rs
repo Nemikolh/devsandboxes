@@ -446,6 +446,13 @@ impl Mux {
         *self.peer_caps.lock().unwrap()
     }
 
+    /// How many streams are registered, in any state: a lame-duck daemon
+    /// keeps a bridge only while this is non-zero.
+    #[allow(dead_code, reason = "used by the daemon (devsbd crate) only")]
+    pub fn open_streams(&self) -> usize {
+        self.streams.lock().unwrap().len()
+    }
+
     /// Register a callback run once with the peer's caps when its `Caps` frame
     /// arrives during `serve_with`. The daemon uses it to wake agent clients
     /// held while no agent-capable bridge existed.
@@ -1059,7 +1066,7 @@ impl Mux {
                         let _ = tx.try_send(procs);
                     }
                 }
-                Frame::Hello { .. } | Frame::Pong(_) | Frame::Quit => {}
+                Frame::Hello { .. } | Frame::Pong(_) | Frame::Quit | Frame::Handoff(_) => {}
             }
         }
         self.ended.store(true, Ordering::Relaxed);

@@ -95,9 +95,11 @@ instead of `Quit`; an old helper that answers nothing within a short
 wait gets `Quit`, as today. The old helper passes its listening sockets
 to the new one over `devsbd.ctl` (`SCM_RIGHTS`: the ctl socket itself,
 `api.sock`, the proxy and broker ports, agent sockets), stops accepting,
-releases the pidfile lock, and becomes a lame duck: its open
-connections and their bridge streams run on (its mux sessions stay up)
-until they end or `LAME_DUCK_MAX` passes, then it exits. The same
+releases the pidfile lock, and becomes a lame duck: it keeps only the
+bridges whose host already drained (`Caps(0)`) and still carry streams,
+which run on until they end or `LAME_DUCK_MAX` passes, then it exits;
+every other bridge is ended at once, since a host attaches a new bridge
+(to the new helper) only when its current one ends. The same
 listening socket moves, so no connection queued on it is lost. Raw
 `sendmsg`/`recvmsg` FFI, as the helper takes no dependencies
 ([Dependency-free helper](../../architecture/helper/decisions.md#dependency-free-helper)).

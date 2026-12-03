@@ -10,7 +10,7 @@
 //!
 //! Kinds: 0 `Hello` · 1 `Open` · 2 `Data` · 3 `Close` · 4 `Ping` · 5 `Pong` ·
 //! 6 `Quit` · 7 `Connect` · 8 `Window` · 9 `Eof` · 10 `Caps` · 11 `PortQuery` ·
-//! 12 `PortInfo` · 13 `Accept`. 7–12 are the additive port-forwarding frames
+//! 12 `PortInfo` · 13 `Accept` · 14 `Handoff`. 7–12 are the additive port-forwarding frames
 //! (see docs/architecture/daemon/forwards.md); older peers skip them as unknown
 //! kinds.
 //!
@@ -124,6 +124,7 @@ const KIND_CAPS: u8 = 10;
 const KIND_PORT_QUERY: u8 = 11;
 const KIND_PORT_INFO: u8 = 12;
 const KIND_ACCEPT: u8 = 13;
+const KIND_HANDOFF: u8 = 14;
 
 const HEADER_LEN: usize = 9;
 
@@ -320,6 +321,14 @@ pub enum Frame {
     /// different build taking over: the running daemon exits. Frozen (see the
     /// module doc).
     Quit,
+    /// The first frame on the daemon's control socket from a daemon of a
+    /// different build taking over, with an empty manifest: the running
+    /// daemon answers `Handoff` with its listening sockets attached
+    /// (`SCM_RIGHTS`) and the manifest naming them, one line per fd
+    /// (`devsbd/src/handoff.rs`); the newcomer confirms with an empty
+    /// `Handoff` once it adopted them, or sends `Quit`. A daemon from before
+    /// it skips the unknown kind and gets the `Quit` that follows.
+    Handoff(String),
 }
 
 impl Frame {
@@ -365,6 +374,7 @@ impl Frame {
             Frame::Ping(p) => (0, KIND_PING, p.clone()),
             Frame::Pong(p) => (0, KIND_PONG, p.clone()),
             Frame::Quit => (0, KIND_QUIT, Vec::new()),
+            Frame::Handoff(manifest) => (0, KIND_HANDOFF, manifest.clone().into_bytes()),
         };
         let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
         out.extend_from_slice(&stream.to_le_bytes());
@@ -467,6 +477,9 @@ impl Frame {
             KIND_PING => Frame::Ping(payload),
             KIND_PONG => Frame::Pong(payload),
             KIND_QUIT => Frame::Quit,
+            KIND_HANDOFF => {
+                Frame::Handoff(String::from_utf8(payload).map_err(|_| invalid("Handoff manifest is not utf-8"))?)
+            }
             _ => return Ok(None),
         }))
     }
@@ -593,6 +606,8 @@ mod tests {
             Frame::Ping(b"t".to_vec()),
             Frame::Pong(Vec::new()),
             Frame::Quit,
+            Frame::Handoff(String::new()),
+            Frame::Handoff("ctl\ntcp 41001\n".into()),
         ]
     }
 
@@ -621,6 +636,18 @@ mod tests {
         let hello = Frame::Hello { version: 1, hash: "h".into(), caps: 0 }.encode();
         assert_eq!(hello[..HEADER_LEN + 4], [0, 0, 0, 0, 0, 10, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(hello[HEADER_LEN + 4..], [1, b'h', 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn handoff_byte_layout_and_an_old_reader_skips_it_for_the_quit_that_follows() {
+        let wire = Frame::Handoff("ctl\n".into()).encode();
+        assert_eq!(wire, [0, 0, 0, 0, KIND_HANDOFF, 4, 0, 0, 0, b'c', b't', b'l', b'\n']);
+        let mut stream = Frame::Handoff(String::new()).encode();
+        stream[4] = UNKNOWN_KIND;
+        stream.extend(Frame::Quit.encode());
+        assert_eq!(read_frame(&mut Cursor::new(stream)).unwrap(), Some(Frame::Quit));
+        let bad = vec![0, 0, 0, 0, KIND_HANDOFF, 1, 0, 0, 0, 0xff];
+        assert_eq!(read_frame(&mut Cursor::new(bad)).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

@@ -59,6 +59,7 @@ error, not a huge allocation). Stream 0 carries control frames.
 | 11 | `PortQuery` | `u32 id \| u16 port`; host asks who listens on a TCP port in the container |
 | 12 | `PortInfo` | `u32 id`, then per process `u32 pid \| u8 comm_len \| comm`; the daemon's answer |
 | 13 | `Accept` | no payload; the receiver of a flowing `Open` attached the stream ([Mux](#mux)) |
+| 14 | `Handoff` | UTF-8 manifest; on `devsbd.ctl` between two daemons, with listening sockets attached ([Daemon takeover](#daemon-takeover)) |
 
 **Frozen across versions:** the header, `Hello`'s leading `u32` version, and
 `Quit`. Unknown kinds are skipped, so frames are added without bumping
@@ -173,10 +174,32 @@ list.
 
 ### Daemon takeover
 
-One daemon per container per build: `/run/devsandbox/devsbd.pid` holds a
-flock plus `<pid> <hash>`. A daemon of a different build sends `Quit` on
-`devsbd.ctl`, waits up to 3 s for the lock, and takes over; a second daemon
-of the same build exits 0.
+One active daemon per container per build: `/run/devsandbox/devsbd.pid`
+holds a flock plus `<pid> <hash>`; a second daemon of the same build exits
+0. A daemon of a different build takes over on one `devsbd.ctl`
+connection ([in-container](in-container.md#takeover)):
+
+1. It sends `Handoff` with an empty manifest as its first frame.
+2. The running daemon answers `Handoff` whose payload, the manifest, has
+   one `\n`-terminated line per listening socket attached to the frame's
+   bytes (`SCM_RIGHTS`, at most `handoff::MAX_FDS`, 64), in the same
+   order: `ctl`, `api`, `agent`, or `tcp <port>` (a broker listener or
+   proxy port on `127.0.0.1`).
+   A requester that is neither root nor the daemon's own uid
+   (`SO_PEERCRED`), or one asking after another took over, gets
+   `Handoff` with the manifest `refused` and no fds, and the `Quit` it
+   sends next is ignored.
+3. The newcomer adopts them and confirms with an empty `Handoff`; the old
+   daemon releases the lock. Any failure on the newcomer's side (no answer
+   within `HANDOFF_WAIT`, 1 s; a manifest line it doesn't know; fds and
+   lines that don't pair up; an fd that isn't a listening socket bound as
+   its line says) is `Quit` instead, and the old daemon exits.
+
+A daemon from before `Handoff` skips it as an unknown kind and exits on
+the `Quit` that follows. Either way the newcomer waits up to 3 s
+(`TAKEOVER`) for the lock. A refused newcomer doesn't send `Quit` and
+doesn't take the lock: it waits for the pidfile to name a new owner and
+exits if that one is of its build, or starts over with it.
 
 ## Mux
 

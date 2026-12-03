@@ -4,10 +4,12 @@ What `devsbd` does once installed: the long-lived `devsbd daemon`, the boot
 hook, and the verbs scripts and dispatchers call. Read when changing
 helper-side behavior or debugging a sandbox from the inside.
 
-Code: `devsbd/src/daemon.rs` (`run`, `take_over`, `Bridges::route`,
-`flush`, `control_exchange`, `control_follow`), `devsbd/src/bridge.rs`,
+Code: `devsbd/src/daemon.rs` (`run`, `take_over`, `hand_off`,
+`Bridges::route`, `flush`, `control_exchange`, `control_follow`),
+`devsbd/src/handoff.rs`, `devsbd/src/bridge.rs`,
 `devsbd/src/boot.rs`, `devsbd/src/outbox.rs`, `devsbd/src/ctl.rs`,
-`devsbd/src/runs.rs`, `devsbd/src/sessions.rs`, `devsbd/src/vscode.rs`, `devsbd/src/json.rs`,
+`devsbd/src/runs.rs`, `devsbd/src/sessions.rs`, `devsbd/src/vscode.rs`,
+`devsbd/src/json.rs`,
 `devsbd/src/identity.rs`, `devsbd/src/userns.rs`, `devsbd/src/browser.rs`,
 `devsbd/src/open.rs`, `devsbd/src/broker.rs`, `devsbd/src/proxy.rs`,
 `devsbd/src/credential.rs`, `devsbd/src/gitcheck.rs`,
@@ -41,16 +43,16 @@ session's processes don't: it reads `lost`).
 
 ## `devsbd daemon`
 
-One per container per build ([why](decisions.md#one-helper-daemon-per-container)),
+One active per container per build ([why](decisions.md#one-helper-daemon-per-container)),
 started by the host (`exec -d -u root …
 devsbd daemon` on install), by `devsbd boot`, or by a `devsbd bridge` that
 finds no daemon listening. A second daemon of the same build exits 0; one of
-a different build sends `Quit` to the running one and takes over
-(see [protocol.md](protocol.md#daemon-takeover)).
+a different build takes the running one's listening sockets over and
+leaves it a lame duck ([Takeover](#takeover)).
 
 It sets umask 022 ([why](../decisions.md#exec-umask)), then binds
 `devsbd.ctl`, `ssh-agent.sock` and `api.sock` (removing stale socket files
-first). Binding the agent socket fails in mount mode, where the
+first), except those its predecessor handed over. Binding the agent socket fails in mount mode, where the
 host agent is bind-mounted at that path; the daemon then serves no agent
 streams and everything else as usual.
 
@@ -136,6 +138,72 @@ streams and everything else as usual.
   side closes or 90 s of silence (`FOLLOW_SILENCE`).
 - **Broker listeners** and **proxy ports**: set up once at start from the
   broker file ([below](#broker-listeners)).
+
+Every accept loop (`handoff::incoming`) sleeps in `poll` on its listener,
+nonblocking, and on the registry's stop pipe, and ends as soon as the
+daemon turns lame duck, dropping its copy of the socket.
+
+### Takeover
+
+A daemon of another build finding the pidfile locked connects to
+`devsbd.ctl` and sends `Handoff` (`take_over`, `handoff::request`;
+[protocol](protocol.md#daemon-takeover)). The running daemon answers with
+every listening socket it registered (`handoff::hold`): `devsbd.ctl`,
+`api.sock`, `ssh-agent.sock` when it bound it, and each broker listener
+and proxy port by its TCP port (`Registry::serve_request`, `hand_off`).
+Only a requester running as root or as the daemon's own user
+(`SO_PEERCRED`) gets them; any other, or one asking once the daemon
+handed off already, is refused, and the `Quit` it sends next is ignored.
+The registry's lock is held from that check through the answer to the
+stop, so two concurrent requesters can't both be answered. A refused
+requester (or one whose fallback `Quit` drew a refusal, or no answer and
+no close within `TAKEOVER`) never competes
+for the lock the lame duck frees: it waits up to `TAKEOVER` for the
+pidfile to name a new owner, then exits 0 if that owner is its own build
+or asks the new owner in turn (`take_over`, `ask`, at most
+`MAX_REFUSALS`, 2, refusals). The one answered blocks on the lock
+(`lock_within`) rather than polling it. A first-frame `Quit` is obeyed
+only from root or the daemon's own user, like a `Handoff`. The
+newcomer checks each is a listening socket bound where the manifest says
+(`handoff::adopt`), confirms, and serves on them: the socket files are
+never unlinked, so a connection queued on any of them is accepted by the
+newcomer. The broker file it reads at start says what each port serves; a
+port handed over that the file no longer names is closed, one it names
+that wasn't handed over is bound. Both daemons accept on the shared
+sockets until the old one has stopped, so a connection racing the
+takeover reaches one of them, never neither.
+
+Once confirmed, the old daemon stops accepting, releases the pidfile lock
+(the newcomer waits up to `TAKEOVER`, 3 s, for it, then writes its own pid
+and hash) and turns lame duck: it flushes no outbox, and every
+`LAME_DUCK_TICK` (100 ms) it ends each bridge but those whose host drained
+(`Caps(0)`) and still carries a stream (`kept_by_lame_duck`,
+`Mux::open_streams`, `Bridges::shed`). An ended bridge's host attaches a
+new one, which reaches the newcomer; a kept one's streams (a broker
+connection's SSE, a push, an endpoint stream, a session attach over RPC)
+run to their end. The old daemon exits when its last bridge is gone, or
+when `LAME_DUCK_MAX` (10 min) passes, cutting what is left.
+
+An old daemon that answers nothing within `HANDOFF_WAIT` (1 s; one from
+before `Handoff` skips the unknown frame), an answer the newcomer can't
+use (an fd missing, misnamed or not listening), or a failed fd pass (more
+than `MAX_FDS`, a `sendmsg` error: the old daemon logs it and still reads
+the next frame) is logged, and the newcomer sends `Quit` on that same
+connection: the old daemon exits at once, and the newcomer binds every
+socket afresh.
+
+An outbox record the old daemon was sending at the takeover may be sent
+again by the newcomer (it is deleted only after the host's `ok`). Thread
+records are idempotent on the host (an identical `put` changes nothing, a
+`send` with a known id edits in place); a plain notify record or an
+`open` is delivered twice.
+
+Sessions and runs aren't the daemon's: each has its own supervisor
+process, and their dirs under `/var/lib/devsandbox` are read and written
+by whichever daemon serves a call, so a `session new` or `attach` after
+the takeover reaches the newcomer (over the new bridge, or by `devsbd
+session` directly), and a session attached through the old daemon's kept
+bridge stays attached until that stream ends.
 
 ## Broker listeners
 

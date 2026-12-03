@@ -22,19 +22,31 @@
 //! no longer does (a draining host's `Caps(0)`) waits up to `GAP_HOLD` for
 //! the successor's bridge, not `HOLD`.
 //!
-//! One daemon per container, per build: the pidfile records the owner's build
-//! hash, and a daemon of a different build (the host rewrote the binary, e.g.
-//! `start` on a running container after a CLI upgrade) makes the running one
-//! exit and takes over (`docs/architecture/helper/decisions.md`, *One helper
-//! daemon per container* and *Daemon routes by the host's caps*).
+//! One active daemon per container, per build: the pidfile records the
+//! owner's build hash, and a daemon of a different build (the host rewrote
+//! the binary, e.g. `start` on a running container after a CLI upgrade)
+//! takes over: it asks the running one for its listening sockets
+//! (`Frame::Handoff`, `handoff.rs`) and adopts them, or, from a daemon that
+//! doesn't answer or sockets it can't use, makes it `Quit` and binds afresh
+//! (`docs/architecture/helper/decisions.md`, *One helper daemon per
+//! container* and *Daemon routes by the host's caps*). The old daemon, once
+//! the newcomer confirms, stops accepting, releases the pidfile lock and
+//! turns lame duck: it ends every bridge but those of a drained host
+//! (`Caps(0)`) still carrying streams, and exits when the last one ends or
+//! `LAME_DUCK_MAX` passes. It flushes no outbox meanwhile, since the
+//! successor does.
 //!
-//! The pidfile lock is held for the daemon's lifetime (the kernel drops it
-//! with the process, so a stale pidfile never blocks); a holder with no hash
-//! yet is mid-startup, and only a daemon proven to be another build is asked
-//! to `Quit`, never one of ours racing us. The agent socket path is the one
-//! the bind-mount design uses, so `SSH_AUTH_SOCK` is identical in both modes;
-//! it fails to bind when the host agent is mounted there, and the control
-//! socket still serves with no agent streams. The API socket (mode 0666, like
+//! The pidfile lock is held for the active daemon's lifetime (the kernel
+//! drops it with the process, so a stale pidfile never blocks); a holder with
+//! no hash yet is mid-startup, and only a daemon proven to be another build
+//! is asked to hand off, never one of ours racing us. A refused requester
+//! never takes the lock a lame duck frees (the newcomer it lost to does):
+//! it waits for the pidfile to name the new owner, then steps aside if
+//! that is its build or asks the new owner.
+//! The agent socket path is the one the bind-mount design uses, so
+//! `SSH_AUTH_SOCK` is identical in both modes; it fails to bind when the
+//! host agent is mounted there, and the control socket still serves with no
+//! agent streams. The API socket (mode 0666, like
 //! the agent socket) takes a first byte selecting `API_POKE` ("the outbox has
 //! new records": wakes the flusher, no reply) or `API_CONTROL` (the encoded
 //! `control::Request`, then the client shuts its write side, and the daemon
@@ -87,6 +99,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::control::{self, Response, Status};
+use crate::handoff::{self, Adopted, Outcome, Role, Sockets};
 use crate::mux::{self, Conn, Mux};
 use crate::notify;
 use crate::outbox;
@@ -120,6 +133,12 @@ const GAP_HOLD: Duration = Duration::from_secs(5);
 
 const TAKEOVER: Duration = Duration::from_secs(3);
 
+const HANDOFF_WAIT: Duration = Duration::from_secs(1);
+
+const LAME_DUCK_MAX: Duration = Duration::from_secs(10 * 60);
+
+const LAME_DUCK_TICK: Duration = Duration::from_millis(100);
+
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn known_host_caps(bridge_caps: u32, host_caps: Option<u32>) -> Option<u32> {
@@ -140,6 +159,10 @@ fn route_index(cap: u32, bridges: &[(u32, Option<u32>)]) -> Option<usize> {
 
 fn in_gap(cap: u32, bridges: &[(u32, Option<u32>)], served: &[u32]) -> bool {
     bridges.iter().zip(served).any(|(&(b, h), &s)| s & cap != 0 && !capable(cap, b, h))
+}
+
+fn kept_by_lame_duck(host_caps: Option<u32>, open_streams: usize) -> bool {
+    host_caps == Some(0) && open_streams > 0
 }
 
 #[derive(Default)]
@@ -165,6 +188,7 @@ struct Attached {
     mux: Arc<Mux>,
     hello_caps: u32,
     served: Arc<AtomicU32>,
+    conn: Option<UnixStream>,
 }
 
 #[derive(Default)]
@@ -197,7 +221,12 @@ impl Bridges {
         }
     }
 
+    #[cfg(test)]
     fn attach(this: &Arc<Bridges>, mux: &Arc<Mux>, hello_caps: u32) {
+        Bridges::attach_conn(this, mux, hello_caps, None);
+    }
+
+    fn attach_conn(this: &Arc<Bridges>, mux: &Arc<Mux>, hello_caps: u32, conn: Option<UnixStream>) {
         let b = Arc::clone(this);
         let served = Arc::new(AtomicU32::new(0));
         let seen = Arc::clone(&served);
@@ -205,7 +234,7 @@ impl Bridges {
             seen.fetch_or(c, Ordering::Relaxed);
             b.wake();
         });
-        this.list.lock().unwrap().push(Attached { mux: Arc::clone(mux), hello_caps, served });
+        this.list.lock().unwrap().push(Attached { mux: Arc::clone(mux), hello_caps, served, conn });
         this.arrived.notify_all();
         this.flush.fire();
     }
@@ -214,6 +243,16 @@ impl Bridges {
         drop(self.list.lock().unwrap());
         self.arrived.notify_all();
         self.flush.fire();
+    }
+
+    fn shed(&self) -> usize {
+        let list = self.list.lock().unwrap();
+        for a in list.iter().filter(|a| !kept_by_lame_duck(a.mux.peer_caps(), a.mux.open_streams())) {
+            if let Some(conn) = &a.conn {
+                let _ = conn.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        list.len()
     }
 }
 
@@ -232,23 +271,44 @@ fn caps_of(list: &[Attached]) -> Vec<(u32, Option<u32>)> {
     list.iter().map(|a| (a.hello_caps, a.mux.peer_caps())).collect()
 }
 
+struct Paths<'a> {
+    pidfile: &'a Path,
+    sockets: Sockets<'a>,
+}
+
+fn paths() -> Paths<'static> {
+    Paths {
+        pidfile: Path::new(PIDFILE),
+        sockets: Sockets { ctl: Path::new(CTL), api: Path::new(API_SOCK), agent: Path::new(AGENT_SOCK) },
+    }
+}
+
+type PidLock = Arc<Mutex<Option<File>>>;
+
 pub fn run(hash: &str) -> io::Result<()> {
     set_umask(0o022);
     fs::create_dir_all(DIR)?;
-    let Some(_lock) = take_over(hash)? else {
+    let Some((lock, mut adopted)) = take_over(&paths(), hash, HANDOFF_WAIT)? else {
         return Ok(());
     };
-    let ctl = listen(CTL, 0o600)?;
-    let agent = match listen(AGENT_SOCK, 0o666) {
-        Ok(l) => Some(l),
+    let ctl = adopt_or_listen(adopted.ctl.take(), CTL, 0o600)?;
+    handoff::hold(Role::Ctl, &ctl);
+    let agent = match adopt_or_listen(adopted.agent.take(), AGENT_SOCK, 0o666) {
+        Ok(l) => {
+            handoff::hold(Role::Agent, &l);
+            Some(l)
+        }
         Err(e) => {
             eprintln!("devsbd: agent socket {AGENT_SOCK}: {e}");
             None
         }
     };
 
-    let api = match listen(API_SOCK, 0o666) {
-        Ok(l) => Some(l),
+    let api = match adopt_or_listen(adopted.api.take(), API_SOCK, 0o666) {
+        Ok(l) => {
+            handoff::hold(Role::Api, &l);
+            Some(l)
+        }
         Err(e) => {
             eprintln!("devsbd: api socket {API_SOCK}: {e}");
             None
@@ -260,48 +320,127 @@ pub fn run(hash: &str) -> io::Result<()> {
     let ids = Arc::new(AtomicU32::new(1));
     let b = Arc::clone(&bridges);
     let hash = hash.to_string();
-    std::thread::spawn(move || accept_bridges(ctl, b, &hash));
+    let lock: PidLock = Arc::new(Mutex::new(Some(lock)));
+    std::thread::spawn(move || accept_bridges(ctl, b, &hash, &lock));
     let (b, i) = (Arc::clone(&bridges), Arc::clone(&ids));
     std::thread::spawn(move || flush_loop(Path::new(notify::OUTBOX), &b, &i));
     let b = Arc::clone(&bridges);
     let route: crate::broker::Route = Arc::new(move || b.route_held(caps::HTTP_PROXY, HOLD, GAP_HOLD));
-    crate::broker::start(Path::new(crate::brokerfile::PATH), route, Arc::clone(&ids));
+    crate::broker::start(Path::new(crate::brokerfile::PATH), route, Arc::clone(&ids), &mut adopted.tcp);
+    drop(adopted);
     if let Some(api) = api {
         let (b, i) = (Arc::clone(&bridges), Arc::clone(&ids));
         std::thread::spawn(move || accept_api_clients(api, b, i));
     }
-    match agent {
-        Some(agent) => accept_agent_clients(agent, bridges, ids),
-        None => loop {
-            std::thread::park();
-        },
+    if let Some(agent) = agent {
+        std::thread::spawn(move || accept_agent_clients(agent, bridges, ids));
     }
-    Ok(())
+    loop {
+        std::thread::park();
+    }
 }
 
-fn take_over(hash: &str) -> io::Result<Option<File>> {
-    let mut f = OpenOptions::new().create(true).truncate(false).write(true).open(PIDFILE)?;
-    if !try_lock(&f)? {
-        let owner = fs::read_to_string(PIDFILE).unwrap_or_default();
+fn adopt_or_listen(adopted: Option<UnixListener>, path: &str, mode: u32) -> io::Result<UnixListener> {
+    match adopted {
+        Some(l) => Ok(l),
+        None => listen(path, mode),
+    }
+}
+
+fn take_over(paths: &Paths, hash: &str, wait: Duration) -> io::Result<Option<(File, Adopted)>> {
+    let mut f = OpenOptions::new().create(true).truncate(false).write(true).open(paths.pidfile)?;
+    let mut adopted = Adopted::default();
+    let mut refusals = 0;
+    while !try_lock(&f)? {
+        let owner = fs::read_to_string(paths.pidfile).unwrap_or_default();
         if owner.split_whitespace().nth(1).is_none_or(|h| h == hash) {
             return Ok(None);
         }
-        if let Ok(mut ctl) = UnixStream::connect(CTL) {
-            let _ = proto::write_frame(&mut ctl, &Frame::Quit);
-        }
-        let step = Duration::from_millis(50);
-        let mut waited = Duration::ZERO;
-        while !try_lock(&f)? {
-            if waited >= TAKEOVER {
-                return Err(io::Error::other(format!("outdated daemon ({}) did not exit", owner.trim())));
+        match ask(paths, wait, &owner) {
+            Asked::Refused if refusals < MAX_REFUSALS => {
+                refusals += 1;
+                wait_for_new_owner(paths.pidfile, &owner, TAKEOVER)?;
+                continue;
             }
-            std::thread::sleep(step);
-            waited += step;
+            Asked::Refused => return Err(io::Error::other(format!("daemon ({}) refused the handoff", owner.trim()))),
+            Asked::Adopted(got) => adopted = got,
+            Asked::Quit => {}
         }
+        if !lock_within(&f, TAKEOVER)? {
+            return Err(io::Error::other(format!("outdated daemon ({}) did not exit", owner.trim())));
+        }
+        break;
     }
     f.set_len(0)?;
     writeln!(f, "{} {hash}", std::process::id())?;
-    Ok(Some(f))
+    Ok(Some((f, adopted)))
+}
+
+const MAX_REFUSALS: usize = 2;
+
+enum Asked {
+    Adopted(Adopted),
+    Quit,
+    Refused,
+}
+
+fn ask(paths: &Paths, wait: Duration, owner: &str) -> Asked {
+    let Ok(mut ctl) = UnixStream::connect(paths.sockets.ctl) else { return Asked::Quit };
+    let confirmed = handoff::request(&mut ctl, &paths.sockets, wait).and_then(|got| {
+        proto::write_frame(&mut ctl, &Frame::Handoff(String::new())).map(|()| got).map_err(|e| format!("confirming: {e}"))
+    });
+    match confirmed {
+        Ok(got) => Asked::Adopted(got),
+        Err(why) if why == handoff::REFUSED_WHY => Asked::Refused,
+        Err(why) => {
+            eprintln!("devsbd: handoff from the daemon ({}): {why}; asking it to quit", owner.trim());
+            let _ = proto::write_frame(&mut ctl, &Frame::Quit);
+            if handoff::refused_after_quit(&mut ctl, TAKEOVER) { Asked::Refused } else { Asked::Quit }
+        }
+    }
+}
+
+fn wait_for_new_owner(pidfile: &Path, old: &str, bound: Duration) -> io::Result<()> {
+    let start = Instant::now();
+    loop {
+        let now = fs::read_to_string(pidfile).unwrap_or_default();
+        if now != old && now.split_whitespace().nth(1).is_some() {
+            return Ok(());
+        }
+        if start.elapsed() >= bound {
+            return Err(io::Error::other(format!("no new daemon replaced ({}) after its refusal", old.trim())));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn lock_within(f: &File, bound: Duration) -> io::Result<bool> {
+    let held = f.try_clone()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(held.lock());
+    });
+    match rx.recv_timeout(bound) {
+        Ok(locked) => locked.map(|()| true),
+        Err(_) => Ok(false),
+    }
+}
+
+fn hand_off(mut conn: UnixStream, bridges: &Bridges, lock: &PidLock) {
+    match handoff::global().serve_request(&mut conn, TAKEOVER) {
+        Outcome::Quit => std::process::exit(0),
+        Outcome::Lame => {}
+        Outcome::ServeOn | Outcome::Refused => return,
+    }
+    drop(lock.lock().unwrap().take());
+    let start = Instant::now();
+    while start.elapsed() < LAME_DUCK_MAX {
+        std::thread::sleep(LAME_DUCK_TICK);
+        if bridges.shed() == 0 {
+            break;
+        }
+    }
+    std::process::exit(0)
 }
 
 fn try_lock(f: &File) -> io::Result<bool> {
@@ -323,21 +462,21 @@ fn listen(path: &str, mode: u32) -> io::Result<UnixListener> {
     Ok(l)
 }
 
-fn accept_bridges(ctl: UnixListener, bridges: Arc<Bridges>, hash: &str) {
-    for conn in ctl.incoming() {
-        let Ok(conn) = conn else { continue };
-        let bridges = Arc::clone(&bridges);
+fn accept_bridges(ctl: UnixListener, bridges: Arc<Bridges>, hash: &str, lock: &PidLock) {
+    for conn in handoff::incoming(&ctl) {
+        let (bridges, lock) = (Arc::clone(&bridges), Arc::clone(lock));
         let hash = hash.to_string();
-        std::thread::spawn(move || serve_bridge(conn, bridges, &hash));
+        std::thread::spawn(move || serve_bridge(conn, bridges, &hash, &lock));
     }
 }
 
 pub(crate) const DAEMON_CAPS: u32 =
     caps::TCP_FORWARD | caps::PORT_INFO | caps::RPC | caps::ENDPOINT | caps::ENDPOINT_COMMAND;
 
-fn serve_bridge(mut conn: UnixStream, bridges: Arc<Bridges>, hash: &str) {
+fn serve_bridge(mut conn: UnixStream, bridges: Arc<Bridges>, hash: &str, lock: &PidLock) {
     let hello_caps = match proto::read_frame(&mut conn) {
-        Ok(Some(Frame::Quit)) => std::process::exit(0),
+        Ok(Some(Frame::Quit)) if handoff::peer_allowed(&conn) => std::process::exit(0),
+        Ok(Some(Frame::Handoff(_))) => return hand_off(conn, &bridges, lock),
         Ok(Some(Frame::Hello { version, caps: bridge_caps, .. })) => {
             let ours = Frame::Hello { version: proto::VERSION, hash: hash.to_string(), caps: DAEMON_CAPS };
             if proto::write_frame(&mut conn, &ours).is_err() || version != proto::VERSION {
@@ -354,7 +493,7 @@ fn serve_bridge(mut conn: UnixStream, bridges: Arc<Bridges>, hash: &str) {
         channel::ENDPOINT => crate::endpoint_server::accept(),
         _ => crate::rpc_server::accept(channel),
     }));
-    Bridges::attach(&bridges, &mux, hello_caps);
+    Bridges::attach_conn(&bridges, &mux, hello_caps, conn.try_clone().ok());
     if let Ok(dead) = conn.try_clone() {
         mux.keepalive(mux::KEEPALIVE_INTERVAL, mux::KEEPALIVE_TIMEOUT, move || {
             let _ = dead.shutdown(std::net::Shutdown::Both);
@@ -413,8 +552,7 @@ fn dial_error(addr: &str, e: &io::Error) -> String {
 }
 
 fn accept_agent_clients(agent: UnixListener, bridges: Arc<Bridges>, next: Arc<AtomicU32>) {
-    for conn in agent.incoming() {
-        let Ok(conn) = conn else { continue };
+    for conn in handoff::incoming(&agent) {
         let bridges = Arc::clone(&bridges);
         let next = Arc::clone(&next);
         std::thread::spawn(move || {
@@ -426,8 +564,7 @@ fn accept_agent_clients(agent: UnixListener, bridges: Arc<Bridges>, next: Arc<At
 }
 
 fn accept_api_clients(api: UnixListener, bridges: Arc<Bridges>, ids: Arc<AtomicU32>) {
-    for conn in api.incoming() {
-        let Ok(mut conn) = conn else { continue };
+    for mut conn in handoff::incoming(&api) {
         let bridges = Arc::clone(&bridges);
         let ids = Arc::clone(&ids);
         std::thread::spawn(move || {
@@ -560,7 +697,7 @@ fn control_exchange(bridges: &Bridges, ids: &AtomicU32, request: &[u8], timeout:
 }
 
 fn flush_loop(dir: &Path, bridges: &Bridges, ids: &AtomicU32) {
-    loop {
+    while !handoff::stopped() {
         flush(dir, bridges, ids, NOTIFY_REPLY_TIMEOUT);
         bridges.flush.wait(FLUSH_RETRY);
     }
@@ -570,6 +707,9 @@ fn flush(dir: &Path, bridges: &Bridges, ids: &AtomicU32, timeout: Duration) -> u
     let Ok(queue) = outbox::pending(dir) else { return 0 };
     let mut sent = 0;
     for path in queue {
+        if handoff::stopped() {
+            break;
+        }
         let Some(mux) = bridges.route(caps::NOTIFY, Duration::ZERO) else { break };
         let record = match outbox::load(&path) {
             Ok(Ok(record)) => record,
@@ -1355,5 +1495,265 @@ mod tests {
         }
         assert!(!a.exists(), "delivered after attach, not at the {FLUSH_RETRY:?} retry");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lame_duck_keeps_only_a_drained_hosts_bridge_with_streams() {
+        assert!(kept_by_lame_duck(Some(0), 1));
+        assert!(!kept_by_lame_duck(Some(0), 0), "idle: its host attaches to the successor once it ends");
+        assert!(!kept_by_lame_duck(Some(caps::HTTP_PROXY), 3), "a serving host only reattaches when its bridge ends");
+        assert!(!kept_by_lame_duck(None, 1), "pending");
+    }
+
+    fn linked_host(bridges: &Arc<Bridges>, host_caps: u32) -> (Arc<Mux>, Arc<Mux>) {
+        let (d, h) = UnixStream::pair().unwrap();
+        let daemon = Mux::new(d.try_clone().unwrap());
+        Bridges::attach_conn(bridges, &daemon, caps::TCP_FORWARD, Some(d.try_clone().unwrap()));
+        let (b, m) = (Arc::clone(bridges), Arc::clone(&daemon));
+        std::thread::spawn(move || {
+            m.serve_with(d, |_, _| Err(""), |_, _, _, _reply| {});
+            b.list.lock().unwrap().retain(|a| !Arc::ptr_eq(&a.mux, &m));
+        });
+        let host = Mux::new(h.try_clone().unwrap());
+        let hm = Arc::clone(&host);
+        std::thread::spawn(move || {
+            hm.serve(h, |_, _| {
+                let (ours, mut handler) = UnixStream::pair().unwrap();
+                std::thread::spawn(move || {
+                    proto::ProxyHeader::read(&mut handler).unwrap();
+                    let mut body = Vec::new();
+                    handler.read_to_end(&mut body).unwrap();
+                    handler.write_all(&body.to_ascii_uppercase()).unwrap();
+                });
+                Ok(ours.into())
+            })
+        });
+        host.send(&Frame::Caps(host_caps)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.peer_caps() != Some(host_caps) {
+            assert!(Instant::now() < deadline, "caps never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (daemon, host)
+    }
+
+    fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn shedding_ends_every_bridge_but_a_drained_one_with_a_stream_until_that_stream_ends() {
+        let bridges = Arc::new(Bridges::default());
+        let (_live, _live_host) = linked_host(&bridges, caps::HTTP_PROXY);
+        let (busy, busy_host) = linked_host(&bridges, caps::HTTP_PROXY);
+        let port = broker_listener(&bridges, HOLD);
+        let mut open = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        open.write_all(b"first ").unwrap();
+        until("the stream never opened on the newest bridge", || busy.open_streams() == 1);
+        busy_host.send(&Frame::Caps(0)).unwrap();
+        until("the drain never arrived", || busy.peer_caps() == Some(0));
+        let (_idle, idle_host) = linked_host(&bridges, caps::HTTP_PROXY);
+        idle_host.send(&Frame::Caps(0)).unwrap();
+
+        until("the live and the idle bridges were not ended", || bridges.shed() == 1);
+        assert!(Arc::ptr_eq(&bridges.list.lock().unwrap()[0].mux, &busy));
+        open.write_all(b"still").unwrap();
+        open.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = Vec::new();
+        open.read_to_end(&mut answer).unwrap();
+        assert_eq!(answer, b"FIRST STILL", "the kept stream ran on");
+        until("the bridge outlived its last stream", || bridges.shed() == 0);
+    }
+
+    fn takeover_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("devsbd-takeover-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn held_pidfile(dir: &Path, owner: &str) -> File {
+        let pidfile = dir.join("pid");
+        let lock = File::create(&pidfile).unwrap();
+        assert!(try_lock(&lock).unwrap());
+        fs::write(&pidfile, owner).unwrap();
+        lock
+    }
+
+    fn takeover_paths(dir: &Path) -> (std::path::PathBuf, [std::path::PathBuf; 3]) {
+        (dir.join("pid"), [dir.join("ctl"), dir.join("api"), dir.join("agent")])
+    }
+
+    #[test]
+    fn a_takeover_adopts_the_old_daemons_listeners_and_the_connection_queued_on_one() {
+        use std::os::fd::AsRawFd;
+        let dir = takeover_dir("adopt");
+        let lock = held_pidfile(&dir, "1 old\n");
+        let (pidfile, [ctl_path, api_path, agent_path]) = takeover_paths(&dir);
+        let ctl = UnixListener::bind(&ctl_path).unwrap();
+        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let mut queued = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        queued.write_all(b"queued").unwrap();
+
+        let old = std::thread::spawn(move || {
+            let (mut conn, _) = ctl.accept().unwrap();
+            assert_eq!(proto::read_frame(&mut conn).unwrap(), Some(Frame::Handoff(String::new())));
+            handoff::answer(&conn, &[(Role::Ctl, ctl.as_raw_fd()), (Role::Tcp(port), tcp.as_raw_fd())]).unwrap();
+            assert_eq!(proto::read_frame(&mut conn).unwrap(), Some(Frame::Handoff(String::new())), "confirmed");
+            drop((ctl, tcp, lock));
+        });
+        let paths = Paths { pidfile: &pidfile, sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+        let (_lock, mut adopted) = take_over(&paths, "new", Duration::from_secs(5)).unwrap().expect("took over");
+        old.join().unwrap();
+        assert_eq!(fs::read_to_string(&pidfile).unwrap(), format!("{} new\n", std::process::id()));
+
+        let tcp = adopted.tcp.remove(&port).expect("the port was handed over");
+        let (mut conn, _) = tcp.accept().unwrap();
+        let mut got = [0u8; 6];
+        conn.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"queued", "the connection queued before the handoff reached the successor");
+        let ctl = adopted.ctl.expect("ctl handed over");
+        let _bridge = UnixStream::connect(&ctl_path).expect("the same socket file, never unlinked");
+        ctl.accept().unwrap();
+        assert!(adopted.api.is_none() && adopted.agent.is_none(), "only what was passed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_daemon_that_ignores_the_handoff_gets_quit_within_the_bound() {
+        let dir = takeover_dir("quit");
+        let lock = held_pidfile(&dir, "1 old\n");
+        let (pidfile, [ctl_path, api_path, agent_path]) = takeover_paths(&dir);
+        let ctl = UnixListener::bind(&ctl_path).unwrap();
+        let old = std::thread::spawn(move || {
+            let (mut conn, _) = ctl.accept().unwrap();
+            let skipped_as_an_unknown_kind = proto::read_frame(&mut conn).unwrap();
+            assert_eq!(skipped_as_an_unknown_kind, Some(Frame::Handoff(String::new())));
+            assert_eq!(proto::read_frame(&mut conn).unwrap(), Some(Frame::Quit));
+            drop(lock);
+        });
+        let paths = Paths { pidfile: &pidfile, sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+        let wait = Duration::from_millis(300);
+        let t = Instant::now();
+        let (_lock, adopted) = take_over(&paths, "new", wait).unwrap().expect("took over");
+        old.join().unwrap();
+        assert!(t.elapsed() < wait + TAKEOVER, "{:?}", t.elapsed());
+        assert!(adopted.ctl.is_none() && adopted.tcp.is_empty(), "nothing adopted: everything is bound afresh");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_daemon_whose_answer_failed_gets_quit_on_that_connection_and_exits() {
+        let dir = takeover_dir("failed");
+        let lock = held_pidfile(&dir, "1 old\n");
+        let (pidfile, [ctl_path, api_path, agent_path]) = takeover_paths(&dir);
+        let ctl = UnixListener::bind(&ctl_path).unwrap();
+        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let old = std::thread::spawn(move || {
+            let reg = handoff::Registry::new();
+            for _ in 0..=handoff::MAX_FDS {
+                reg.hold(Role::Tcp(1), &tcp);
+            }
+            let (mut conn, _) = ctl.accept().unwrap();
+            assert_eq!(proto::read_frame(&mut conn).unwrap(), Some(Frame::Handoff(String::new())));
+            let outcome = reg.serve_request(&mut conn, TAKEOVER);
+            drop(lock);
+            outcome
+        });
+        let paths = Paths { pidfile: &pidfile, sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+        let wait = Duration::from_millis(300);
+        let t = Instant::now();
+        let (_lock, adopted) = take_over(&paths, "new", wait).unwrap().expect("took over");
+        assert_eq!(old.join().unwrap(), Outcome::Quit, "the old daemon would exit");
+        assert!(t.elapsed() < wait + TAKEOVER, "{:?}", t.elapsed());
+        assert!(adopted.ctl.is_none() && adopted.tcp.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_requester_refused_because_another_took_over_of_its_build_steps_aside() {
+        let dir = takeover_dir("refused");
+        let lock = held_pidfile(&dir, "1 old\n");
+        let (pidfile, [ctl_path, api_path, agent_path]) = takeover_paths(&dir);
+        let ctl = UnixListener::bind(&ctl_path).unwrap();
+        let p = pidfile.clone();
+        let old = std::thread::spawn(move || {
+            let (mut conn, _) = ctl.accept().unwrap();
+            assert_eq!(proto::read_frame(&mut conn).unwrap(), Some(Frame::Handoff(String::new())));
+            proto::write_frame(&mut conn, &Frame::Handoff(handoff::REFUSED.into())).unwrap();
+            assert_eq!(proto::read_frame(&mut conn).unwrap(), None, "a refused requester sends no Quit");
+            fs::write(&p, "2 new\n").unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            drop(lock);
+        });
+        let paths = Paths { pidfile: &pidfile, sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+        assert!(take_over(&paths, "new", Duration::from_secs(1)).unwrap().is_none(), "a daemon of its build is active");
+        old.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_newcomers_racing_one_old_daemon_end_with_one_owner_holding_the_ports() {
+        let dir = takeover_dir("race");
+        let lock: PidLock = Arc::new(Mutex::new(Some(held_pidfile(&dir, "1 old\n"))));
+        let (pidfile, [ctl_path, api_path, agent_path]) = takeover_paths(&dir);
+        let ctl = UnixListener::bind(&ctl_path).unwrap();
+        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let reg: &'static handoff::Registry = Box::leak(Box::new(handoff::Registry::new()));
+        reg.hold(Role::Ctl, &ctl);
+        reg.hold(Role::Tcp(port), &tcp);
+
+        let take = || {
+            let (pidfile, ctl_path, api_path, agent_path) = (pidfile.clone(), ctl_path.clone(), api_path.clone(), agent_path.clone());
+            std::thread::spawn(move || {
+                let paths = Paths { pidfile: &pidfile, sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+                take_over(&paths, "new", Duration::from_secs(1)).unwrap()
+            })
+        };
+        let (a, b) = (take(), take());
+        let conns = [ctl.accept().unwrap().0, ctl.accept().unwrap().0];
+        let served: Vec<_> = conns
+            .into_iter()
+            .map(|mut conn| {
+                let lock = Arc::clone(&lock);
+                std::thread::spawn(move || {
+                    assert_eq!(proto::read_frame(&mut conn).unwrap(), Some(Frame::Handoff(String::new())));
+                    let outcome = reg.serve_request(&mut conn, TAKEOVER);
+                    if outcome == Outcome::Lame {
+                        drop(lock.lock().unwrap().take());
+                    }
+                    outcome
+                })
+            })
+            .collect();
+        let mut outcomes: Vec<Outcome> = served.into_iter().map(|t| t.join().unwrap()).collect();
+        let owners: Vec<_> = [a.join().unwrap(), b.join().unwrap()].into_iter().flatten().collect();
+        drop((ctl, tcp));
+
+        outcomes.sort_by_key(|o| format!("{o:?}"));
+        assert_eq!(outcomes, [Outcome::Lame, Outcome::Refused], "one answered, the other refused, nobody quit");
+        assert_eq!(owners.len(), 1, "exactly one newcomer owns the pidfile");
+        let (_lock, adopted) = &owners[0];
+        assert!(adopted.tcp.contains_key(&port) && adopted.ctl.is_some(), "the owner holds the ports");
+        assert_eq!(fs::read_to_string(&pidfile).unwrap(), format!("{} new\n", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_daemon_of_the_same_build_or_one_mid_startup_is_left_alone() {
+        for owner in ["1 new\n", "1\n"] {
+            let dir = takeover_dir("same");
+            let _lock = held_pidfile(&dir, owner);
+            let (pidfile, [ctl_path, api_path, agent_path]) = takeover_paths(&dir);
+            let paths = Paths { pidfile: &pidfile, sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+            assert!(take_over(&paths, "new", Duration::from_millis(100)).unwrap().is_none(), "{owner:?}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

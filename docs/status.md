@@ -24,8 +24,9 @@ limitation means editing this file in the same commit.
 
 - **daemon** (handoff): upgrades and restarts keep open streams. Built:
   asks persisted across daemons, a draining daemon's bridges kept for
-  their open streams (its lame duck). Next: the helper's listeners passed
-  to its successor.
+  their open streams (its lame duck), the helper's listening sockets
+  passed to its successor (the old helper a lame duck too). Open: the
+  service manager's restart, fleet links' routed streams.
   → [plan](plans/active/drain-handoff.md)
 
 ## Planned
@@ -415,10 +416,23 @@ is frozen: no new work on it.
   handshake), an `Upgrade` (WebSockets, `h2c`) is refused, and upstreams
   are called over HTTP/1.1.
   → [broker](architecture/credentials/broker.md); `broker::intercept::ALPN`, `broker::head::HttpError::Upgrade`
-- An upgrade's helper takeover (a new `devsbd daemon` making the old one
-  quit) drops every proxied connection, so open broker streams (a model's
-  SSE, a long push or upload) are cut and the tool has to retry.
-  → [plan](plans/active/drain-handoff.md)
+- At a helper takeover, a client the old helper accepted in its last
+  moment, or one held in `route_held` waiting for a bridge, sees only the
+  old helper's bridges, which it sheds within `LAME_DUCK_TICK` (100 ms)
+  unless a drained host's stream keeps them: such a client may get a
+  `503` (or no agent). A third helper started in the instant between the
+  lame duck releasing the pidfile lock and the adopter taking it binds
+  afresh while the adopter holds the broker ports, and runs without them.
+  → [in-container](architecture/helper/in-container.md#takeover); `devsbd::daemon::Bridges::shed`
+- An outbox record in flight at a helper takeover may be sent by both
+  helpers: thread records are idempotent on the host, but a plain
+  notify record shows twice and an `open` opens twice.
+  → [in-container](architecture/helper/in-container.md#takeover); `inbox::Inbox::push`
+- A helper takeover restarts the gap's hold: the new helper never saw
+  the drained host's bridge, so its agent and broker clients wait `HOLD`
+  (1 s), not `GAP_HOLD`, for the successor host's bridge, and get a
+  `503` (or no agent) if it attaches later.
+  → [in-container](architecture/helper/in-container.md#takeover); `devsbd::daemon::Bridges::route_held`
 - A daemon run by the service manager (`serve install`) gets no lame duck:
   a handoff restarts the unit (`systemctl --user restart`, launchd
   `bootout`), which kills the draining daemon with its kept streams.
@@ -1126,9 +1140,12 @@ is frozen: no new work on it.
 - Images with a tmpfs `/run` lose the helper and boot file on a runtime
   restart: `postStartCommand` doesn't rerun until a host `start`.
   → [in-container](architecture/helper/in-container.md)
-- Two CLI builds used on the same containers evict each other's
-  in-container daemon on every install, cutting live agent streams.
-  → [protocol](architecture/helper/protocol.md); `devsbd` `take_over`
+- Two CLI builds used on the same containers take each other's
+  in-container daemon over on every install, with no host handoff
+  first: the old daemon keeps only drained hosts' bridges (`Caps(0)`), so
+  a serving host's bridge is ended with its live agent, broker and
+  forward streams.
+  → [in-container](architecture/helper/in-container.md#takeover); `devsbd::daemon::kept_by_lame_duck`
 - An older CLI exec'ing a newer helper sends no `Caps`, so that bridge
   never carries agent streams. → [protocol](architecture/helper/protocol.md); `known_host_caps`
 - A record the host can't decode (helper newer than the daemon) stalls the

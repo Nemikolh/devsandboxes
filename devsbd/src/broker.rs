@@ -11,7 +11,9 @@
 //! non-root daemon writes only its own user's files. A file not already
 //! holding the phantom, and any link, dir or other non-file, is left alone.
 //! Every failure skips only its own entry: the daemon's other sockets matter
-//! more. Each client gets a thread, as routing may hold it.
+//! more. Each client gets a thread, as routing may hold it. A port whose
+//! listener a predecessor handed over (`handoff.rs`) is served on that
+//! socket rather than bound again.
 //!
 //! A client's stream is relayed only once the host sends `Accept` ([`open`]);
 //! a host refusing it for capacity (`proto::REFUSED_BUSY`, also a draining
@@ -23,6 +25,7 @@
 //! unread bytes would make the kernel reset the connection and discard the
 //! answer.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
@@ -34,6 +37,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::brokerfile::{self, BrokerSpec, Mode, PhantomFile};
+use crate::handoff::{self, Role};
 use crate::mux::{Conn, Mux, Refused};
 use crate::proto::{self, channel, ProxyHeader};
 use crate::proxy::{self, ProxyPort, Upstreams};
@@ -58,7 +62,16 @@ const BUSY_BACKOFF: Duration = Duration::from_millis(25);
 
 const MAX_BUSY_BACKOFF: Duration = Duration::from_millis(250);
 
-pub fn start(path: &Path, route: Route, ids: Arc<AtomicU32>) {
+fn adopt_or_bind(adopted: &mut HashMap<u16, TcpListener>, port: u16) -> io::Result<TcpListener> {
+    let listener = match adopted.remove(&port) {
+        Some(l) => l,
+        None => TcpListener::bind((Ipv4Addr::LOCALHOST, port))?,
+    };
+    handoff::hold(Role::Tcp(port), &listener);
+    Ok(listener)
+}
+
+pub fn start(path: &Path, route: Route, ids: Arc<AtomicU32>, adopted: &mut HashMap<u16, TcpListener>) {
     let spec = match fs::read_to_string(path).map(|t| brokerfile::parse(&t)) {
         Ok(Ok(spec)) => spec,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return,
@@ -72,7 +85,7 @@ pub fn start(path: &Path, route: Route, ids: Arc<AtomicU32>) {
         }
     }
     for l in listeners {
-        let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, l.port)) {
+        let listener = match adopt_or_bind(adopted, l.port) {
             Ok(listener) => listener,
             Err(e) => {
                 eprintln!("devsbd: broker listener 127.0.0.1:{}: {e}", l.port);
@@ -93,7 +106,7 @@ pub fn start(path: &Path, route: Route, ids: Arc<AtomicU32>) {
         }
     }
     for l in proxy_listeners {
-        let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, l.port)) {
+        let listener = match adopt_or_bind(adopted, l.port) {
             Ok(listener) => listener,
             Err(e) => {
                 eprintln!("devsbd: proxy port 127.0.0.1:{}: {e}", l.port);
@@ -108,8 +121,7 @@ pub fn start(path: &Path, route: Route, ids: Arc<AtomicU32>) {
 
 pub(crate) fn serve(listener: TcpListener, header: &ProxyHeader, route: &Route, ids: &Arc<AtomicU32>) {
     let header = header.encode();
-    for conn in listener.incoming() {
-        let Ok(conn) = conn else { continue };
+    for conn in handoff::incoming(&listener) {
         let (header, route, ids) = (header.clone(), Arc::clone(route), Arc::clone(ids));
         std::thread::spawn(move || {
             let _ = conn.set_nodelay(true);

@@ -147,7 +147,10 @@ calls with input (a fleet `PTY` channel's terminal session). Follow and
 for the daemon's lame duck and go when it exits. Meanwhile the successor's
 poll attaches its own bridge to each container beside them: the helper
 keeps every attached bridge, and nothing on a daemon's `BridgeBoard` is
-shared with another daemon.
+shared with another daemon. When the successor also installs a new helper,
+the kept bridges stay with the old helper, itself a lame duck for them,
+and the successor's bridges attach to the new one
+([in-container](in-container.md#takeover)).
 
 ## What a bridge serves
 

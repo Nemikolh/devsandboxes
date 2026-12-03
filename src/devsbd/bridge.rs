@@ -3024,6 +3024,132 @@ pub(crate) mod tests {
         })
     }
 
+    struct TaggedEchoBroker;
+
+    impl Broker for TaggedEchoBroker {
+        fn serve(&self, caller: &Caller, _header: proto::ProxyHeader, mut stream: UnixStream) {
+            let mut buf = [0u8; 256];
+            while let Ok(n @ 1..) = stream.read(&mut buf) {
+                let line = format!("{} {}", caller.instance, String::from_utf8_lossy(&buf[..n]));
+                if stream.write_all(line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test_utils::docker_test(helper)]
+    fn a_proxied_connection_outlives_a_helper_takeover_with_docker() -> Result<(), &'static str> {
+        use super::super::brokerfile::{BrokerSpec, Listener, Mode};
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, ChildStdin, ChildStdout};
+
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let name = format!("devsandbox-helper-handoff-test-{stamp}");
+        let cleanup = || {
+            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
+        };
+        let sh = |script: &str| {
+            let out = crate::test_support::runtime_cmd().args(["exec", &name, "sh", "-c", script]).output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        struct Client(Child, ChildStdin, BufReader<ChildStdout>, String);
+        let connect = || {
+            let script = "echo \x24\x24; exec nc 127.0.0.1 41002";
+            let mut child = crate::test_support::runtime_cmd()
+                .args(["exec", "-i", &name, "sh", "-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (stdin, mut stdout) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+            let mut pid = String::new();
+            stdout.read_line(&mut pid).unwrap();
+            Client(child, stdin, stdout, pid.trim().to_string())
+        };
+        let say = |c: &mut Client, line: &str| {
+            c.1.write_all(line.as_bytes()).unwrap();
+            let mut back = String::new();
+            c.2.read_line(&mut back).unwrap();
+            back
+        };
+        let served = |instance: &str, line: &str| {
+            for _ in 0..30 {
+                let mut c = connect();
+                if say(&mut c, line) == format!("{instance} {line}") {
+                    return c;
+                }
+                let _ = sh(&format!("kill {}", c.3));
+                let _ = c.0.wait();
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            panic!("never served by {instance}");
+        };
+        let brokered = |instance: &str| {
+            let broker: Arc<dyn Broker> = Arc::new(TaggedEchoBroker);
+            Some(Services { broker: Some(broker), ..services(instance, no_control()).0 })
+        };
+        let pidfile = || sh("cat /run/devsandbox/devsbd.pid").1;
+        crate::test_support::with_cleanup(cleanup, || {
+            assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
+            let arch = install(&name, None).unwrap();
+            let spec = BrokerSpec {
+                listeners: vec![Listener { port: 41002, mode: Mode::BaseUrl { upstream: "sentry.io".into() } }],
+                proxy_listeners: Vec::new(),
+                files: Vec::new(),
+                proxy_env: Vec::new(),
+                credentials: Vec::new(),
+            };
+            super::super::sync_broker(&name, Some(&spec)).unwrap();
+            start_daemon(&name);
+            let none: Option<fn() -> Option<PathBuf>> = None;
+            let bridge_a = spawn_with(&name, hash(arch).unwrap(), none, brokered("a")).unwrap();
+            assert_eq!(bridge_a.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge to helper A");
+            let mut through_a = served("a", "one\n");
+
+            bridge_a.quiesce();
+            let old = pidfile();
+            let old_pid = old.split_whitespace().next().unwrap().to_string();
+            let outdated = format!("printf '{old_pid} outdated\\n' > /run/devsandbox/devsbd.pid");
+            assert!(sh(&outdated).0);
+            start_daemon(&name);
+            let mut replaced = false;
+            for _ in 0..50 {
+                let now = pidfile();
+                if !now.is_empty() && !now.starts_with(&format!("{old_pid} ")) {
+                    replaced = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(replaced, "helper B took over");
+
+            let bridge_b = spawn_with(&name, hash(arch).unwrap(), none, brokered("b")).unwrap();
+            assert_eq!(bridge_b.outcome(Duration::from_secs(10)), Some(Ok(())), "a new bridge reaches helper B");
+            let mut through_b = served("b", "two\n");
+            assert_eq!(say(&mut through_a, "still\n"), "a still\n", "the connection opened through A survived the takeover");
+            assert!(!bridge_a.is_done(), "the lame duck keeps the drained host's bridge while it carries a stream");
+            let alive = format!("[ -d /proc/{old_pid} ] && ! grep -q '^State:.*Z' /proc/{old_pid}/status");
+            assert!(sh(&alive).0, "helper A runs on as a lame duck");
+
+            assert!(sh(&format!("kill {}", through_a.3)).0);
+            let _ = through_a.0.wait();
+            let mut ended = false;
+            for _ in 0..50 {
+                if bridge_a.is_done() && !sh(&alive).0 {
+                    ended = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(ended, "helper A ended its bridge and exited after its last stream");
+            assert_eq!(say(&mut through_b, "three\n"), "b three\n", "helper B serves on");
+            let _ = sh(&format!("kill {}", through_b.3));
+            let _ = through_b.0.wait();
+            Ok(())
+        })
+    }
+
     #[test_utils::docker_test(helper)]
     fn forwards_a_connect_to_a_loopback_server_with_docker() -> Result<(), &'static str> {
         use std::io::{Read, Write};

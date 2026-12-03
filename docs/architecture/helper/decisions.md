@@ -57,24 +57,42 @@ the link's `caps`. Mechanism: [protocol](protocol.md#frames).
 
 ## One helper daemon per container
 
-One `devsbd daemon` runs per container, holding a pidfile lock; a starting
-daemon of a different build hash asks the holder to quit and takes over
-("last start wins", disk always matches the running daemon — the test is
-hash *inequality*, not newer, so a downgrade takes over too). The serve
-daemon owns the one long-lived host-side bridge per running container;
-callers that need it ask with `bridges.ensure` instead of spawning their
-own. Mechanism: [in-container](in-container.md#devsbd-daemon),
+One active `devsbd daemon` runs per container, holding a pidfile lock; a
+starting daemon of a different build hash takes over ("last start wins",
+disk always matches the active daemon — the test is hash *inequality*, not
+newer, so a downgrade takes over too). It takes the holder's listening
+sockets over `devsbd.ctl` (`Handoff`, `SCM_RIGHTS`), and the old daemon
+stays on as a lame duck for the bridges of drained hosts still carrying
+streams, bounded by `LAME_DUCK_MAX` (10 min); an old daemon that doesn't
+answer, or sockets the newcomer can't use, get `Quit` and a fresh bind.
+The serve daemon owns the one long-lived host-side bridge per running
+container; callers that need it ask with `bridges.ensure` instead of
+spawning their own. Mechanism: [in-container](in-container.md#takeover),
 [protocol](protocol.md#daemon-takeover).
 
 - Why: a container is reached by host binaries of different builds over its
-  life; two daemons would fight over the agent and API sockets, and refusing
-  the newcomer would leave a daemon serving a binary that no longer matches
-  the one on disk.
-- Rejected: refusing a different-build newcomer (stale daemon); "newest
-  wins" by version compare (a reinstalled older build on disk wouldn't take
-  over, leaving a mismatch); per-caller bridges (notify, control and agent
+  life; two daemons accepting would fight over the agent and API sockets,
+  and refusing the newcomer would leave a daemon serving a binary that no
+  longer matches the one on disk. Moving the same sockets means a
+  connection queued on one is accepted by the newcomer; the lame duck means
+  an upgrade no longer cuts a model's stream or a push, which the host's
+  own handoff keeps on its drained bridges. Only drained hosts' bridges are
+  kept: a host attaches a new bridge only when its bridge ends, so a
+  serving host's bridge kept on the lame duck would leave the newcomer
+  without that host for as long as it carried a stream. The bound keeps an
+  old binary from lingering.
+- Rejected: `Quit` alone (every listener closes with the old daemon: open
+  proxied connections cut, new ones refused until the newcomer binds);
+  `SO_REUSEPORT` on the proxy ports (connections queued on the old listener
+  are reset when it closes, and unix sockets can't use it); keeping every
+  bridge with streams (the newcomer starved of a serving host, above);
+  refusing a different-build newcomer (stale daemon); "newest wins" by
+  version compare (a reinstalled older build on disk wouldn't take over,
+  leaving a mismatch); per-caller bridges (notify, control and agent
   reports would have no single place to go).
-- Code: `devsbd::daemon::take_over`, `serve::host`, `bridges.ensure`
+- Code: `devsbd::daemon::take_over`, `devsbd::daemon::hand_off`,
+  `devsbd::daemon::kept_by_lame_duck`, `devsbd::handoff`, `serve::host`,
+  `bridges.ensure`
 
 ## SSH agent relay
 

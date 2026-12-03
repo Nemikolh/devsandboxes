@@ -58,8 +58,7 @@ pub struct ProxyPort {
 }
 
 pub fn serve(listener: TcpListener, port: &Arc<ProxyPort>, route: &Route, ids: &Arc<AtomicU32>) {
-    for conn in listener.incoming() {
-        let Ok(conn) = conn else { continue };
+    for conn in crate::handoff::incoming(&listener) {
         let (port, route, ids) = (Arc::clone(port), Arc::clone(route), Arc::clone(ids));
         std::thread::spawn(move || handle(conn, &port, &route, &ids));
     }

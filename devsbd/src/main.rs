@@ -26,6 +26,7 @@ mod ctl;
 mod daemon;
 mod endpoint_server;
 mod gitcheck;
+mod handoff;
 mod identity;
 mod json;
 mod listeners;
