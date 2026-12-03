@@ -181,6 +181,9 @@ fn rest_and_graphql_answers() {
     assert_eq!(parse_node(repo_node), (Fetched::Found(repo(42, "o/r")), true));
     let issue = br#"{"data":{"node":{"__typename":"Issue","repository":{"databaseId":42,"id":"R_42","nameWithOwner":"o/r"}}}}"#;
     assert_eq!(parse_node(issue), (Fetched::Found(repo(42, "o/r")), false));
+    let thread = br#"{"data":{"node":{"__typename":"PullRequestReviewThread","repository":{"databaseId":42,"id":"R_42","nameWithOwner":"o/r"}}}}"#;
+    assert_eq!(parse_node(thread), (Fetched::Found(repo(42, "o/r")), false));
+    assert!(NODE_QUERY.contains("...on PullRequestReviewThread{repository{"), "a review thread is no `RepositoryNode`");
     let user = br#"{"data":{"node":{"__typename":"User"}}}"#;
     assert_eq!(parse_node(user), (Fetched::Missing, false));
     let none = br#"{"data":{"node":null},"errors":[{"type":"NOT_FOUND"}]}"#;

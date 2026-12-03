@@ -532,6 +532,25 @@ fn outside_the_fence_reads_go_stripped_and_writes_are_refused() {
 }
 
 #[test]
+fn review_comment_replies_and_edits_are_pr_writes_in_the_fence() {
+    let src = fenced_src(None);
+    let token = format!("Authorization: token {GH}\r\n");
+    for (method, path) in [
+        ("POST", "/pulls/12/comments/34/replies"),
+        ("PATCH", "/pulls/comments/34"),
+        ("DELETE", "/pulls/comments/34"),
+    ] {
+        let o = fenced(&src, method, "api.github.com", &format!("/repos/o/r{path}"), &token);
+        assert_eq!(o.context.scope.as_deref(), Some("pr.write"), "{method} {path}");
+        injected(&o);
+        refused(
+            &fenced(&src, method, "api.github.com", &format!("/repos/x/y{path}"), &token),
+            "`x/y` is outside the instance's repo fence: no credential writes to it",
+        );
+    }
+}
+
+#[test]
 fn config_repos_widen_the_fence() {
     let src = fenced_src(Some(Access { repos: vec!["X/Y.git".into(), "https://github.com/a/b".into(), "junk".into()], ..Access::default() }));
     injected(&fenced(&src, "POST", "github.com", "/x/y.git/git-receive-pack", &git_basic(GH)));
@@ -1013,6 +1032,28 @@ fn graphql_mutations_are_placed_by_their_fence_inputs() {
     let mut nsrc = gql_src(None);
     nsrc.src.home.get_mut("github-work").unwrap().approved[0].claim = never.canonical();
     refused(&gql(&state, &nsrc, serde_json::json!({ "query": "mutation { addDeployKey(input: {}) { a } }" })), "a `never` route");
+}
+
+#[test]
+fn review_thread_mutations_are_placed_by_their_thread_or_comment() {
+    let state = fenced_state();
+    let mut src = gql_src(None);
+    src.fake.nodes.insert("PRRT_in".into(), github::tests::repo(42, "o/r"));
+    src.fake.nodes.insert("PRRT_out".into(), github::tests::repo(7, "x/y"));
+    let call = |m: &str, input: &str| serde_json::json!({ "query": format!("mutation {{ {m}(input: {{{input}}}) {{ clientMutationId }} }}") });
+    for (m, input) in [
+        ("addPullRequestReviewThreadReply", "pullRequestReviewThreadId: \"PRRT_in\", body: \"b\""),
+        ("resolveReviewThread", "threadId: \"PRRT_in\""),
+        ("unresolveReviewThread", "threadId: \"PRRT_in\""),
+        ("updatePullRequestReviewComment", "pullRequestReviewCommentId: \"I_in\", body: \"b\""),
+        ("deletePullRequestReviewComment", "id: \"I_in\""),
+    ] {
+        let o = gql(&state, &src, call(m, input));
+        assert_eq!(o.context.scope.as_deref(), Some("pr.write"), "{m}");
+        injected(&o);
+        let out = input.replace("_in", "_out");
+        refused(&gql(&state, &src, call(m, &out)), "names `x/y`, outside");
+    }
 }
 
 #[test]

@@ -74,7 +74,7 @@ Scopes, each with the app permissions it needs:
 | `repo.read` | git fetch and LFS downloads, `/repositories/{id}`, REST reads under `/repos/{repo}/…` (contents, refs, tags, trees, issues, pulls, stacks, comments, releases and assets, labels, milestones, collaborators, rulesets, attestations) |
 | `actions.read` | runs, jobs, logs, artifacts, workflows, caches, check runs, statuses |
 | `actions.write` | rerun, cancel, delete runs; dispatch, enable, disable workflows; delete caches |
-| `pr.write` | REST and GraphQL pull request writes, reviews and review requests, stack writes (create, add, unstack) |
+| `pr.write` | REST and GraphQL pull request writes, reviews and review requests, review comment replies, edits and deletes, review threads resolved and unresolved, stack writes (create, add, unstack) |
 | `pr.merge` | `PUT …/merge`, `…/merge-async` (stack merges), `mergePullRequest`, auto-merge, the merge queue (`enqueuePullRequest`, `dequeuePullRequest`) |
 | `issues.write` | issue, comment, label and assignee writes (shared with PRs: those are issues too) |
 | `discussions.write` | discussion mutations |

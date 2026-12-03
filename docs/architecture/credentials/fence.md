@@ -216,8 +216,8 @@ among its upstreams, the lookup with the call's credential
 - A node id (`Fence::place_node`, for GraphQL mutation inputs): in when
   an entry is pinned to that repository node id, with no call; else
   GitHub's `node(id:)` (`fetch_node`: a repository, or the `repository`
-  of a `RepositoryNode`, `Ref`, `Release`, `Milestone`, `Label` or
-  `Commit`) and placed by that repository's id.
+  of a `RepositoryNode`, `PullRequestReviewThread`, `Ref`, `Release`,
+  `Milestone`, `Label` or `Commit`) and placed by that repository's id.
 - A pull request's head repository (`Fence::pull_head`, for
   `updatePullRequestBranch`): `node(id:)`'s `PullRequest.headRepository`
   `databaseId` (`fetch_pull_head`), placed as a repository id; `null`

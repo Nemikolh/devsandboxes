@@ -44,6 +44,7 @@ const MAX_BODY: u64 = 1024 * 1024;
 const NODE_QUERY: &str = "query($id:ID!){node(id:$id){__typename \
     ...on Repository{databaseId id nameWithOwner} \
     ...on RepositoryNode{repository{databaseId id nameWithOwner}} \
+    ...on PullRequestReviewThread{repository{databaseId id nameWithOwner}} \
     ...on Ref{repository{databaseId id nameWithOwner}} \
     ...on Release{repository{databaseId id nameWithOwner}} \
     ...on Milestone{repository{databaseId id nameWithOwner}} \

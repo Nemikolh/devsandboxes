@@ -31,6 +31,12 @@
    "pullRequestId": "ID!",
    "threads": "[DraftPullRequestReviewThread]"
   },
+  "AddPullRequestReviewThreadReplyInput": {
+   "body": "String!",
+   "clientMutationId": "String",
+   "pullRequestReviewId": "ID",
+   "pullRequestReviewThreadId": "ID!"
+  },
   "AddSubIssueInput": {
    "clientMutationId": "String",
    "issueId": "ID!",
@@ -142,6 +148,10 @@
   "DeleteIssueInput": {
    "clientMutationId": "String",
    "issueId": "ID!"
+  },
+  "DeletePullRequestReviewCommentInput": {
+   "clientMutationId": "String",
+   "id": "ID!"
   },
   "DeleteRefInput": {
    "clientMutationId": "String",
@@ -302,6 +312,11 @@
    "union": "Boolean",
    "userIds": "[ID!]"
   },
+  "ResolveReviewThreadInput": {
+   "clientMutationId": "String",
+   "resolutionReason": "PullRequestReviewThreadResolutionReason",
+   "threadId": "ID!"
+  },
   "RevertPullRequestInput": {
    "body": "String",
    "clientMutationId": "String",
@@ -322,6 +337,10 @@
   "UnpinIssueInput": {
    "clientMutationId": "String",
    "issueId": "ID!"
+  },
+  "UnresolveReviewThreadInput": {
+   "clientMutationId": "String",
+   "threadId": "ID!"
   },
   "UpdateDiscussionCommentInput": {
    "body": "String!",
@@ -383,6 +402,11 @@
    "state": "PullRequestUpdateState",
    "title": "String"
   },
+  "UpdatePullRequestReviewCommentInput": {
+   "body": "String!",
+   "clientMutationId": "String",
+   "pullRequestReviewCommentId": "ID!"
+  },
   "UpdateRefInput": {
    "clientMutationId": "String",
    "force": "Boolean",
@@ -406,6 +430,9 @@
   },
   "addPullRequestReview": {
    "input": "AddPullRequestReviewInput!"
+  },
+  "addPullRequestReviewThreadReply": {
+   "input": "AddPullRequestReviewThreadReplyInput!"
   },
   "addSubIssue": {
    "input": "AddSubIssueInput!"
@@ -445,6 +472,9 @@
   },
   "deleteIssueComment": {
    "input": "DeleteIssueCommentInput!"
+  },
+  "deletePullRequestReviewComment": {
+   "input": "DeletePullRequestReviewCommentInput!"
   },
   "deleteRef": {
    "input": "DeleteRefInput!"
@@ -497,6 +527,9 @@
   "requestReviewsByLogin": {
    "input": "RequestReviewsByLoginInput!"
   },
+  "resolveReviewThread": {
+   "input": "ResolveReviewThreadInput!"
+  },
   "revertPullRequest": {
    "input": "RevertPullRequestInput!"
   },
@@ -508,6 +541,9 @@
   },
   "unpinIssue": {
    "input": "UnpinIssueInput!"
+  },
+  "unresolveReviewThread": {
+   "input": "UnresolveReviewThreadInput!"
   },
   "updateDiscussion": {
    "input": "UpdateDiscussionInput!"
@@ -529,6 +565,9 @@
   },
   "updatePullRequestBranch": {
    "input": "UpdatePullRequestBranchInput!"
+  },
+  "updatePullRequestReviewComment": {
+   "input": "UpdatePullRequestReviewCommentInput!"
   },
   "updateRef": {
    "input": "UpdateRefInput!"

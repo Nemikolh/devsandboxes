@@ -289,6 +289,9 @@
                 "DELETE /repos/{repo}/pulls/{number}/requested_reviewers",
                 "POST /repos/{repo}/pulls/{number}/reviews",
                 "POST /repos/{repo}/pulls/{number}/comments",
+                "POST /repos/{repo}/pulls/{number}/comments/{comment_id}/replies",
+                "PATCH /repos/{repo}/pulls/comments/{comment_id}",
+                "DELETE /repos/{repo}/pulls/comments/{comment_id}",
                 "POST /repos/{repo}/stacks",
                 "POST /repos/{repo}/stacks/{stack_number}/add",
                 "POST /repos/{repo}/stacks/{stack_number}/unstack",
@@ -299,6 +302,11 @@
                 "graphql mutation markPullRequestReadyForReview",
                 "graphql mutation convertPullRequestToDraft",
                 "graphql mutation addPullRequestReview",
+                "graphql mutation addPullRequestReviewThreadReply",
+                "graphql mutation resolveReviewThread",
+                "graphql mutation unresolveReviewThread",
+                "graphql mutation updatePullRequestReviewComment",
+                "graphql mutation deletePullRequestReviewComment",
                 "graphql mutation requestReviews",
                 "graphql mutation requestReviewsByLogin",
                 "graphql mutation revertPullRequest"
@@ -533,6 +541,22 @@
             ],
             "graphql mutation addPullRequestReview": [
               "input.pullRequestId"
+            ],
+            "graphql mutation addPullRequestReviewThreadReply": [
+              "input.pullRequestReviewThreadId",
+              "input.pullRequestReviewId"
+            ],
+            "graphql mutation resolveReviewThread": [
+              "input.threadId"
+            ],
+            "graphql mutation unresolveReviewThread": [
+              "input.threadId"
+            ],
+            "graphql mutation updatePullRequestReviewComment": [
+              "input.pullRequestReviewCommentId"
+            ],
+            "graphql mutation deletePullRequestReviewComment": [
+              "input.id"
             ],
             "graphql mutation requestReviews": [
               "input.pullRequestId"
