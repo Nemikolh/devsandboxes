@@ -110,11 +110,50 @@ daemon holder. `ensure_bridge` lazy-starts the daemon unless `--in-process`.
 
 Wire details: [protocol.md](protocol.md).
 
+## A draining daemon's bridges
+
+A drain ([daemon role](../daemon/role.md#drain)) stops the poll and takes
+the worker's bridges back (`Host::quiesce`, `BridgeWorker::stop`).
+`Bridges::quiesce` sends every bridge a second `Caps`, `0`: the helper
+routes each new stream by the host's latest caps
+([Daemon routes by the host's caps](decisions.md#daemon-routes-by-the-hosts-caps)),
+so it opens none (agent, notify, control, broker) on that bridge and takes
+a newer capable one, holding the client up to `GAP_HOLD` until one
+attaches ([in-container](in-container.md#broker-listeners)); its open
+streams carry on. An open that arrives anyway is refused with
+`proto::REFUSED_BUSY`, whose retry the helper routes again, and a bridge
+whose handshake ends after the quiesce advertises `0` from the start
+(`Bridge::quiesce`). The broker drains with
+them (`Broker::drain`, [broker](../credentials/broker.md#per-connection)).
+
+Once the serve.sock connections drained, the daemon waits for every
+state-writing control op in flight (`ensure`, `stop`, `rm`, `done`;
+`Bridges::settle_writes`). Every `CONTROL` stream counts from its accept
+(`open_stream`, under the same lock as the quiesce's refusal, so none is
+accepted unseen), a read-only one, follow or `access wait` only until its
+request is parsed, a state-writing one until its reply is written to the
+stream's socket (`handle_control`). Then each bridge that ran one is
+flushed (`Bridge::flush_writes`, within the settle's deadline): a
+`PortQuery` round trip, which the helper answers only after the frames
+ahead of it, so a reply the mux already framed has reached the helper; one
+the mux's reader hasn't framed yet when the query goes out isn't covered.
+Only then `Bridges::shed` drops every bridge carrying
+no stream the user would lose (`Bridge::open_streams`): `HTTP_PROXY`
+connections still in their broker handler (the bridge's broker slots),
+`SSH_AGENT` relay streams (a signing in flight), and the host-opened
+streams holding its `Link` (`Link::hold`): `ENDPOINT` streams and `RPC`
+calls with input (a fleet `PTY` channel's terminal session). Follow and
+`access wait` control streams aren't kept. The kept ones serve their open streams
+for the daemon's lame duck and go when it exits. Meanwhile the successor's
+poll attaches its own bridge to each container beside them: the helper
+keeps every attached bridge, and nothing on a daemon's `BridgeBoard` is
+shared with another daemon.
+
 ## What a bridge serves
 
 `open_stream` maps each daemon `Open` by channel; anything else is refused.
-A stream refused because its handler slots are full (`HandlerSlot::acquire`)
-is refused with `proto::REFUSED_BUSY`, which the helper's `HTTP_PROXY`
+A stream refused because its handler slots are full (`HandlerSlot::acquire`),
+or because its bridge is quiesced, is refused with `proto::REFUSED_BUSY`, which the helper's `HTTP_PROXY`
 opens retry ([in-container](in-container.md#broker-listeners)); every other
 refusal has no reason.
 

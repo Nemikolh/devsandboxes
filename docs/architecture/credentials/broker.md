@@ -93,6 +93,18 @@ request had none. `Expect: 100-continue` is answered only once policy let
 the call through; a refused one gets the refusal instead, and the body is
 never read.
 
+A drain (`Broker::drain`, the daemon's lame duck:
+[daemon role](../daemon/role.md#drain)) ends keep-alive. A connection
+waiting for its next request (`Service::next_request`, which registers
+the socket while it waits) has its read side shut and closes; a request
+in flight is answered with `Connection: close` (its head marked by
+`Service::read_head`, its upstream answer's `Respond::keep` dropped)
+unless the answer is already out, and is its connection's last. A
+stream's body (SSE, a long upload or download) runs to its end. Package
+cache connections ([Cache hosts](#cache-hosts)) drain the same way
+through their `packages::Turns` (`Lull`): asked before each request after
+the first, and whether the one in flight closes.
+
 Nothing is cached but the ids the fences resolve ([fence](fence.md#ids),
 [The org fence](#the-org-fence)): `state.toml` per request, and for a call carrying the
 phantom `credentials.toml`, the file store and the instance's config

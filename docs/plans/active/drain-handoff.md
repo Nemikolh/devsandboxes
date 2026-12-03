@@ -69,9 +69,9 @@ would lose, and stops everything else:
    links as today, and drops every bridge with no open `HTTP_PROXY`,
    `ENDPOINT`, `PTY` or `TUNNEL` stream. The successor starts, its host
    poll attaches a new bridge to every container, and new streams go
-   there (until then the helper's busy wait,
-   [The helper answers its client only after Accept](../../architecture/helper/decisions.md#the-helper-answers-its-client-only-after-accept),
-   covers the gap).
+   there (until then the helper holds an agent or broker client up to
+   `GAP_HOLD` for a capable bridge, and a quiesced bridge refuses a late
+   open busy, so the retry is routed again).
 3. On a kept bridge, a broker connection finishes the request in flight
    and answers it with `Connection: close`, so a keep-alive client's next
    request reconnects to the successor; a stream (SSE, a push) runs to
@@ -145,6 +145,14 @@ listening socket moves, so no connection queued on it is lost. Raw
    drain limitation removed.
 
 ## Open questions
+
+- A daemon under a service manager (`serve install`) gets no lame duck:
+  the handoff restarts the unit (`serve::install::manager_start`:
+  `systemctl --user restart`, launchd `bootout` + `bootstrap`), which
+  kills the draining daemon with its kept streams. Let the successor run
+  as the unit's new main process while the lame duck leaves the unit's
+  cgroup first (`systemd-run --user --scope`), or hand off without a
+  restart?
 
 - `LAME_DUCK_MAX`: long enough for a model turn and a large push (10
   minutes?), short enough that an old binary doesn't linger.

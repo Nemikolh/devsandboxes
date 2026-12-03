@@ -21,7 +21,10 @@
 //! the daemon while it runs ([`Host::autostarting`]): killing it mid-`run`
 //! would leave a half-made instance. Dropping [`Host`] stops the poll and
 //! joins the threads; a running update is killed and its claim kept, retried
-//! after `updates::RETRY`.
+//! after `updates::RETRY`. [`Host::quiesce`] stops only the poll and hands
+//! back the live bridges, quiesced (`Bridges::quiesce`), for a draining
+//! daemon's lame duck (docs/architecture/daemon/role.md, *Drain*); the
+//! autostart and update threads are joined when the [`Host`] drops.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -36,7 +39,7 @@ use super::capacity::{HostCapacity, InstalledFn};
 use super::events::{EVENTS_RETRY, EventWatcher};
 use super::capacity::Own;
 use super::snapshots::{self, Join, Snapshots};
-use crate::devsbd::bridge::{self, BridgeBoard, Bridges, Readiness, SinkHooks};
+use crate::devsbd::bridge::{self, BridgeBoard, BridgeWorker, Bridges, Readiness, SinkHooks};
 use crate::runtime::{ContainerRow, NAME_PREFIX};
 use crate::snapshot::RuntimeView;
 use crate::state::State;
@@ -114,6 +117,7 @@ pub struct Host {
     autostarting: Arc<AtomicUsize>,
     updating: Arc<AtomicUsize>,
     changes: Arc<AtomicU64>,
+    poll: Option<JoinHandle<BridgeWorker>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -141,10 +145,7 @@ impl Host {
                 .name("serve-poll".into())
                 .spawn(move || poll(&stop, &live, &changes, log, sink, on_running, &observers, board, asks, peers))
         };
-        match spawned {
-            Ok(t) => threads.push(t),
-            Err(e) => log(&format!("cannot start the bridge thread: {e}")),
-        }
+        let poll = spawned.map_err(|e| log(&format!("cannot start the bridge thread: {e}"))).ok();
         let spawned = {
             let autostarting = Arc::clone(&autostarting);
             std::thread::Builder::new().name("serve-autostart".into()).spawn(move || {
@@ -170,7 +171,36 @@ impl Host {
                 log(&format!("cannot start the updates thread: {e}"));
             }
         }
-        Host { stop, board, live, autostarting, updating, changes, threads }
+        Host { stop, board, live, autostarting, updating, changes, poll, threads }
+    }
+
+    pub fn quiesce(&mut self) -> Option<Bridges> {
+        let bridges = self.stop_poll()?.stop()?;
+        bridges.quiesce();
+        Some(bridges)
+    }
+
+    fn stop_poll(&mut self) -> Option<BridgeWorker> {
+        let (lock, cvar) = &*self.stop;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+        cvar.notify_all();
+        self.poll.take()?.join().ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holding(bridges: Bridges) -> Host {
+        let stop: Shared = Arc::default();
+        let poll = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let (lock, cvar) = &*stop;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                drop(cvar.wait_while(guard, |s| !s.stop));
+                BridgeWorker::holding(bridges)
+            })
+        };
+        let zero = || Arc::new(AtomicUsize::new(0));
+        Host { stop, board: BridgeBoard::default(), live: zero(), autostarting: zero(), updating: zero(), changes: Arc::default(), poll: Some(poll), threads: Vec::new() }
     }
 
     pub fn waker(&self) -> Waker {
@@ -204,12 +234,11 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.stop;
-        lock.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
-        cvar.notify_all();
+        let worker = self.stop_poll();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        drop(worker);
     }
 }
 
@@ -225,7 +254,7 @@ fn poll(
     board: BridgeBoard,
     asks: Arc<crate::broker::asks::Registry>,
     peers: Option<crate::broker::packages::Peers>,
-) {
+) -> BridgeWorker {
     let broker: Option<Arc<dyn bridge::Broker>> = match crate::broker::serve::Service::from_host(log, Arc::clone(&asks)) {
         Ok(service) => Some(Arc::new(match peers {
             Some(peers) => service.with_peers(peers),
@@ -320,7 +349,7 @@ fn poll(
             .wait_timeout_while(guard, sleep, |s| !s.stop && s.urgent.is_empty() && !s.refresh)
             .unwrap_or_else(|e| e.into_inner());
         if guard.stop {
-            break;
+            break worker;
         }
         guard.refresh = false;
         urgent.append(&mut guard.urgent);

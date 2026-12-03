@@ -119,8 +119,61 @@ fn serve(cache: &Cache, fetch: &dyn Fetch, client: Client) -> (Vec<Exchange>, St
 fn serve_with(cache: &Cache, fetch: &dyn Fetch, peer: Option<&Arc<dyn Peer>>, client: Client) -> (Vec<Exchange>, String) {
     let mut conn = BufReader::new(client);
     let mut log = Vec::new();
-    cache.serve(fetch, peer, NPM, &mut conn, &mut |x| log.push(x.clone()));
+    cache.serve(fetch, peer, NPM, &mut conn, &Undrained, &mut |x| log.push(x.clone()));
     (log, String::from_utf8_lossy(&conn.into_inner().output).into_owned())
+}
+
+struct Undrained;
+
+impl Turns for Undrained {
+    fn next(&self, _: &mut dyn BufRead) -> bool {
+        true
+    }
+
+    fn closing(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Default)]
+struct Draining(std::sync::atomic::AtomicBool);
+
+impl Turns for Draining {
+    fn next(&self, _: &mut dyn BufRead) -> bool {
+        !self.closing()
+    }
+
+    fn closing(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn a_drain_answers_the_request_in_flight_with_connection_close_and_reads_no_next() {
+    let d = dir("drain");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let drain = std::sync::Arc::new(Draining::default());
+    let during = std::sync::Arc::clone(&drain);
+    let reg = Registry::new(move |_| {
+        during.0.store(true, Ordering::SeqCst);
+        ok(b"the tarball")
+    });
+    let mut conn = BufReader::new(Client::new(&(get(TARBALL, "") + &get(TARBALL, ""))));
+    let mut log = Vec::new();
+    cache.serve(&reg, None, NPM, &mut conn, &*drain, &mut |x| log.push(x.clone()));
+    let out = String::from_utf8_lossy(&conn.into_inner().output).into_owned();
+    assert_eq!(log.len(), 1, "the next request isn't read: {log:?}");
+    assert!(!log[0].keep);
+    assert!(out.contains("Connection: close\r\n"), "{out}");
+    assert!(out.ends_with("the tarball"), "{out}");
+
+    let mut conn = BufReader::new(Client::new(&(get(TARBALL, "") + &get(TARBALL, ""))));
+    let mut passed = Vec::new();
+    pass_through(&reg, NPM, &mut conn, &*drain, &mut |x| passed.push(x.clone()));
+    let out = String::from_utf8_lossy(&conn.into_inner().output).into_owned();
+    assert_eq!(passed.len(), 1, "{passed:?}");
+    assert!(out.contains("Connection: close\r\n"), "{out}");
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 struct FakePeer {

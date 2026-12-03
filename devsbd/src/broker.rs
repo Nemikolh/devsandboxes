@@ -14,9 +14,10 @@
 //! more. Each client gets a thread, as routing may hold it.
 //!
 //! A client's stream is relayed only once the host sends `Accept` ([`open`]);
-//! a host refusing it for capacity (`proto::REFUSED_BUSY`) is retried with a
-//! new stream id, backing off from [`BUSY_BACKOFF`] to [`MAX_BUSY_BACKOFF`],
-//! for up to [`BUSY_WAIT`]. A client no host takes (no route, a refusal, no
+//! a host refusing it for capacity (`proto::REFUSED_BUSY`, also a draining
+//! host's answer) is retried with a new stream id on the bridge routed again,
+//! backing off from [`BUSY_BACKOFF`] to [`MAX_BUSY_BACKOFF`], for up to
+//! [`BUSY_WAIT`]. A client no host takes (no route, a refusal, no
 //! answer within [`ACCEPT_TIMEOUT`], still busy) gets a 503 saying why (valid
 //! for a request and a `CONNECT` alike), drained briefly before the close:
 //! unread bytes would make the kernel reset the connection and discard the
@@ -112,8 +113,7 @@ pub(crate) fn serve(listener: TcpListener, header: &ProxyHeader, route: &Route, 
         let (header, route, ids) = (header.clone(), Arc::clone(route), Arc::clone(ids));
         std::thread::spawn(move || {
             let _ = conn.set_nodelay(true);
-            let Some(mux) = route() else { return refuse(conn) };
-            if let Err((conn, body)) = open(&mux, &ids, conn, &header, b"") {
+            if let Err((conn, body)) = open(&route, &ids, conn, &header, b"") {
                 respond(conn, "503 Service Unavailable", &body);
             }
         });
@@ -121,7 +121,7 @@ pub(crate) fn serve(listener: TcpListener, header: &ProxyHeader, route: &Route, 
 }
 
 pub(crate) fn open(
-    mux: &Arc<Mux>,
+    route: &Route,
     ids: &AtomicU32,
     mut conn: TcpStream,
     header: &[u8],
@@ -130,6 +130,7 @@ pub(crate) fn open(
     let start = Instant::now();
     let mut backoff = BUSY_BACKOFF;
     loop {
+        let Some(mux) = route() else { return Err((conn, NO_HOST_BODY.to_string())) };
         let stream = crate::daemon::next_stream_id(ids);
         let Refused { conn: back, reason } =
             match mux.open_flow(stream, conn, channel::HTTP_PROXY, header, reply, ACCEPT_TIMEOUT) {
@@ -153,10 +154,6 @@ fn refused_body(reason: &str) -> String {
         crate::mux::NO_ACCEPT => "no answer from the devsandbox host\n".into(),
         why => format!("the devsandbox host refused the connection: {why}\n"),
     }
-}
-
-pub(crate) fn refuse(conn: TcpStream) {
-    respond(conn, "503 Service Unavailable", NO_HOST_BODY);
 }
 
 pub(crate) fn respond(mut conn: TcpStream, status: &str, body: &str) {

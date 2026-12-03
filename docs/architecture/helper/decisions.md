@@ -281,8 +281,12 @@ channel, and keeps every attached bridge so one ending falls back to the
 next. A bridge counts as capable by `daemon::known_host_caps`: a bridge whose
 own `Hello` carries no caps is a pre-forwarding one whose host never sends
 `Caps` (agent only); one with caps whose host `Caps` hasn't arrived yet is
-pending, capable of nothing; once `Caps` arrives, exactly those. Held agent and
-broker clients wait for a capable bridge, not merely a non-empty list.
+pending, capable of nothing; once `Caps` arrives, exactly those, and a later
+`Caps` replaces them (a draining host sends `Caps(0)` to take no new stream
+while its open ones run on). Held agent and broker clients wait for a capable
+bridge, not merely a non-empty list: `HOLD`, or `GAP_HOLD` while a bridge's
+host has stopped serving the channel (a handoff's gap until the successor's
+bridge attaches).
 Mechanism: [protocol](protocol.md#frames).
 
 - Why: the daemon registers a bridge right after the bridge↔daemon handshake,
@@ -295,6 +299,10 @@ Mechanism: [protocol](protocol.md#frames).
   check and its wait. A client arriving with no bridge waits `HOLD`: the host
   starts a CLI `exec`'s bridge concurrently with the command, so a command
   using the agent at once can beat it.
+- Why `GAP_HOLD` only in the gap: a handoff's successor attaches its bridge
+  seconds after the old host's `Caps(0)`, which `HOLD` would answer with
+  `503`s, while holding every client 5 s would slow each failure in a
+  container no host serves.
 - Why the keepalive: a wedged bridge stops reading, so it also stops sending;
   inbound silence is what catches it, `on_dead` shuts the control connection
   so `serve` returns and the bridge leaves the list. Without it a wedged

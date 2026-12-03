@@ -350,6 +350,41 @@ fn echo(head: &str, _: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn a_drain_closes_a_keep_alive_connection_waiting_for_its_next_request() {
+    let (port, seen) = upstream_server(echo);
+    let rig = Rig::new("drain-idle", port);
+    let mut c = rig.connect("sentry.io");
+    let a = c.call("GET", "/api/0/", &bearer(OWN), b"");
+    assert_eq!(a.status, 200, "{a:?}");
+    assert!(!a.head.contains("Connection: close"), "{}", a.head);
+    rig.service.drain();
+    assert!(c.closed(), "the next request isn't read");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_request_in_flight_at_a_drain_is_answered_with_connection_close_and_is_the_last() {
+    let (arrived, upstream_arrived) = std::sync::mpsc::channel();
+    let (go, answer_now) = std::sync::mpsc::channel::<()>();
+    let (arrived, answer_now) = (Mutex::new(arrived), Mutex::new(answer_now));
+    let (port, _) = upstream_server(move |head, body| {
+        let _ = arrived.lock().unwrap().send(());
+        let _ = answer_now.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        echo(head, body)
+    });
+    let rig = Rig::new("drain-in-flight", port);
+    let mut c = rig.connect("sentry.io");
+    c.send("GET", "/api/0/", &bearer(OWN), b"");
+    upstream_arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+    rig.service.drain();
+    go.send(()).unwrap();
+    let a = c.read();
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(a.header("connection"), Some("close"), "{}", a.head);
+    assert!(c.closed());
+}
+
+#[test]
 fn injects_only_the_slot_redacts_echoes_and_keeps_alive() {
     let (port, seen) = upstream_server(echo);
     let rig = Rig::new("inject", port);

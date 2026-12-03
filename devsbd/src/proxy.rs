@@ -40,7 +40,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::broker::{respond, Route, NO_HOST_BODY};
+use crate::broker::{respond, Route};
 use crate::proto::ProxyHeader;
 
 pub const MAX_HEAD: usize = 8 * 1024;
@@ -80,15 +80,10 @@ fn handle(mut conn: TcpStream, port: &ProxyPort, route: &Route, ids: &AtomicU32)
     let _ = conn.set_read_timeout(None);
     match request {
         Request::Connect { host, port: 443 } if port.hosts.contains(&host) => {
-            let (conn, body) = match route() {
-                None => (conn, NO_HOST_BODY.to_string()),
-                Some(mux) => {
-                    let header = ProxyHeader::Intercept { host: host.clone(), port: 443 }.encode();
-                    match crate::broker::open(&mux, ids, conn, &header, ESTABLISHED) {
-                        Ok(()) => return,
-                        Err(refused) => refused,
-                    }
-                }
+            let header = ProxyHeader::Intercept { host: host.clone(), port: 443 }.encode();
+            let (conn, body) = match crate::broker::open(route, ids, conn, &header, ESTABLISHED) {
+                Ok(()) => return,
+                Err(refused) => refused,
             };
             if port.fallback.contains(&host) {
                 return tunnel(conn, &port.upstreams, &host, 443);

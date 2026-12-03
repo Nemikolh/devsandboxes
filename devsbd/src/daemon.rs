@@ -17,7 +17,10 @@
 //!
 //! At start it sets up the broker file's phantom files and loopback
 //! listeners (`broker.rs`), whose connections are routed like agent clients
-//! to the newest bridge whose host serves `HTTP_PROXY`.
+//! to the newest bridge whose host serves `HTTP_PROXY`. An agent or broker
+//! client finding no capable bridge while one whose host served its channel
+//! no longer does (a draining host's `Caps(0)`) waits up to `GAP_HOLD` for
+//! the successor's bridge, not `HOLD`.
 //!
 //! One daemon per container, per build: the pidfile records the owner's build
 //! hash, and a daemon of a different build (the host rewrote the binary, e.g.
@@ -113,6 +116,8 @@ const NOTIFY_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 const HOLD: Duration = Duration::from_secs(1);
 
+const GAP_HOLD: Duration = Duration::from_secs(5);
+
 const TAKEOVER: Duration = Duration::from_secs(3);
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -131,6 +136,10 @@ fn capable(cap: u32, bridge_caps: u32, host_caps: Option<u32>) -> bool {
 
 fn route_index(cap: u32, bridges: &[(u32, Option<u32>)]) -> Option<usize> {
     bridges.iter().rposition(|&(b, h)| capable(cap, b, h))
+}
+
+fn in_gap(cap: u32, bridges: &[(u32, Option<u32>)], served: &[u32]) -> bool {
+    bridges.iter().zip(served).any(|(&(b, h), &s)| s & cap != 0 && !capable(cap, b, h))
 }
 
 #[derive(Default)]
@@ -155,6 +164,7 @@ impl Trigger {
 struct Attached {
     mux: Arc<Mux>,
     hello_caps: u32,
+    served: Arc<AtomicU32>,
 }
 
 #[derive(Default)]
@@ -166,18 +176,36 @@ struct Bridges {
 
 impl Bridges {
     fn route(&self, cap: u32, hold: Duration) -> Option<Arc<Mux>> {
-        let list = self.list.lock().unwrap();
-        let (list, _) = self
-            .arrived
-            .wait_timeout_while(list, hold, |l| route_index(cap, &caps_of(l)).is_none())
-            .unwrap();
-        route_index(cap, &caps_of(&list)).map(|i| Arc::clone(&list[i].mux))
+        self.route_held(cap, hold, hold)
+    }
+
+    fn route_held(&self, cap: u32, hold: Duration, gap: Duration) -> Option<Arc<Mux>> {
+        let start = Instant::now();
+        let mut list = self.list.lock().unwrap();
+        loop {
+            let caps = caps_of(&list);
+            if let Some(i) = route_index(cap, &caps) {
+                return Some(Arc::clone(&list[i].mux));
+            }
+            let served: Vec<u32> = list.iter().map(|a| a.served.load(Ordering::Relaxed)).collect();
+            let until = if in_gap(cap, &caps, &served) { gap.max(hold) } else { hold };
+            let left = until.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return None;
+            }
+            list = self.arrived.wait_timeout(list, left).unwrap().0;
+        }
     }
 
     fn attach(this: &Arc<Bridges>, mux: &Arc<Mux>, hello_caps: u32) {
         let b = Arc::clone(this);
-        mux.on_caps(move |_| b.wake());
-        this.list.lock().unwrap().push(Attached { mux: Arc::clone(mux), hello_caps });
+        let served = Arc::new(AtomicU32::new(0));
+        let seen = Arc::clone(&served);
+        mux.on_caps(move |c| {
+            seen.fetch_or(c, Ordering::Relaxed);
+            b.wake();
+        });
+        this.list.lock().unwrap().push(Attached { mux: Arc::clone(mux), hello_caps, served });
         this.arrived.notify_all();
         this.flush.fire();
     }
@@ -236,7 +264,7 @@ pub fn run(hash: &str) -> io::Result<()> {
     let (b, i) = (Arc::clone(&bridges), Arc::clone(&ids));
     std::thread::spawn(move || flush_loop(Path::new(notify::OUTBOX), &b, &i));
     let b = Arc::clone(&bridges);
-    let route: crate::broker::Route = Arc::new(move || b.route(caps::HTTP_PROXY, HOLD));
+    let route: crate::broker::Route = Arc::new(move || b.route_held(caps::HTTP_PROXY, HOLD, GAP_HOLD));
     crate::broker::start(Path::new(crate::brokerfile::PATH), route, Arc::clone(&ids));
     if let Some(api) = api {
         let (b, i) = (Arc::clone(&bridges), Arc::clone(&ids));
@@ -390,7 +418,7 @@ fn accept_agent_clients(agent: UnixListener, bridges: Arc<Bridges>, next: Arc<At
         let bridges = Arc::clone(&bridges);
         let next = Arc::clone(&next);
         std::thread::spawn(move || {
-            let Some(mux) = bridges.route(caps::SSH_AGENT, HOLD) else { return };
+            let Some(mux) = bridges.route_held(caps::SSH_AGENT, HOLD, GAP_HOLD) else { return };
             let stream = next_stream_id(&next);
             let _ = mux.attach(stream, conn, Some(channel::SSH_AGENT));
         });
@@ -828,6 +856,10 @@ mod tests {
     }
 
     fn proxy_host_bridge(bridges: &Arc<Bridges>, host_caps: u32) -> std::sync::mpsc::Receiver<proto::ProxyHeader> {
+        proxy_host(bridges, host_caps).1
+    }
+
+    fn proxy_host(bridges: &Arc<Bridges>, host_caps: u32) -> (Arc<Mux>, std::sync::mpsc::Receiver<proto::ProxyHeader>) {
         let (d_r, h_w) = std::io::pipe().unwrap();
         let (h_r, d_w) = std::io::pipe().unwrap();
         let daemon = Mux::new(d_w);
@@ -853,7 +885,108 @@ mod tests {
             })
         });
         host.send(&Frame::Caps(host_caps)).unwrap();
-        rx
+        (host, rx)
+    }
+
+    #[test]
+    fn the_gap_is_a_bridge_whose_host_stopped_serving_the_channel() {
+        const BP: u32 = caps::HTTP_PROXY;
+        const TF: u32 = caps::TCP_FORWARD;
+        assert!(!in_gap(BP, &[], &[]));
+        assert!(!in_gap(BP, &[(TF, None)], &[0]), "pending, never served");
+        assert!(!in_gap(BP, &[(TF, Some(caps::NOTIFY))], &[caps::NOTIFY]), "never served it");
+        assert!(in_gap(BP, &[(TF, Some(0))], &[BP | caps::NOTIFY]), "drained");
+        assert!(in_gap(BP, &[(TF, Some(0)), (TF, None)], &[BP, 0]), "drained, its successor pending");
+    }
+
+    #[test]
+    fn a_client_routed_in_the_gap_waits_past_hold_for_the_successor() {
+        let bridges = Arc::new(Bridges::default());
+        let (draining, _old) = proxy_host(&bridges, caps::HTTP_PROXY);
+        wait_routable(&bridges, caps::HTTP_PROXY);
+        draining.send(&Frame::Caps(0)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while bridges.route(caps::HTTP_PROXY, Duration::ZERO).is_some() {
+            assert!(std::time::Instant::now() < deadline, "the drained host stayed routable");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let hold = Duration::from_millis(100);
+        let b = Arc::clone(&bridges);
+        let routed = std::thread::spawn(move || b.route_held(caps::HTTP_PROXY, hold, Duration::from_secs(5)));
+        std::thread::sleep(hold * 3);
+        let (successor, _new) = proxy_host(&bridges, caps::HTTP_PROXY);
+        let mux = routed.join().unwrap().expect("held through the gap");
+        assert!(Arc::ptr_eq(&mux, &bridges.list.lock().unwrap()[1].mux), "the successor's bridge");
+        drop(successor);
+
+        let alone = Arc::new(Bridges::default());
+        let t = std::time::Instant::now();
+        assert!(alone.route_held(caps::HTTP_PROXY, hold, Duration::from_secs(5)).is_none());
+        assert!(t.elapsed() < Duration::from_secs(2), "no drained host, no gap: HOLD only");
+    }
+
+    #[test]
+    fn a_busy_refusal_routes_the_retry_again_so_a_draining_hosts_late_refusal_reaches_another() {
+        let bridges = Arc::new(Bridges::default());
+        let (_other, served) = proxy_host(&bridges, caps::HTTP_PROXY);
+        let (d_r, h_w) = std::io::pipe().unwrap();
+        let (h_r, d_w) = std::io::pipe().unwrap();
+        let (daemon, draining) = (Mux::new(d_w), Mux::new(h_w));
+        Bridges::attach(&bridges, &daemon, caps::TCP_FORWARD);
+        std::thread::spawn(move || daemon.serve_with(d_r, |_, _| Err(""), |_, _, _, _reply| {}));
+        let h = Arc::clone(&draining);
+        std::thread::spawn(move || h.serve(h_r, |_, _| Err(proto::REFUSED_BUSY)));
+        draining.send(&Frame::Caps(caps::HTTP_PROXY)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !Arc::ptr_eq(&bridges.route(caps::HTTP_PROXY, Duration::ZERO).unwrap(), &bridges.list.lock().unwrap()[1].mux) {
+            assert!(std::time::Instant::now() < deadline, "the refusing host never became the route");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let port = broker_listener(&bridges, HOLD);
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        client.write_all(b"late").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        draining.send(&Frame::Caps(0)).unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).unwrap();
+        assert_eq!(answer, b"LATE");
+        served.recv_timeout(Duration::from_secs(5)).expect("retried on the other host");
+    }
+
+    #[test]
+    fn a_drained_hosts_open_stream_runs_on_while_new_ones_route_to_its_successor() {
+        let bridges = Arc::new(Bridges::default());
+        let (draining, old) = proxy_host(&bridges, caps::HTTP_PROXY);
+        wait_routable(&bridges, caps::HTTP_PROXY);
+        let port = broker_listener(&bridges, HOLD);
+        let mut open = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        open.write_all(b"first ").unwrap();
+        old.recv_timeout(Duration::from_secs(5)).expect("the open stream reached the old host");
+
+        draining.send(&Frame::Caps(0)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while bridges.route(caps::HTTP_PROXY, Duration::ZERO).is_some() {
+            assert!(std::time::Instant::now() < deadline, "the drained host stayed routable");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (_successor, new) = proxy_host(&bridges, caps::HTTP_PROXY);
+        wait_routable(&bridges, caps::HTTP_PROXY);
+
+        let mut next = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        next.write_all(b"second").unwrap();
+        next.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = Vec::new();
+        next.read_to_end(&mut answer).unwrap();
+        assert_eq!(answer, b"SECOND");
+        new.recv_timeout(Duration::from_secs(5)).expect("the new stream reached the successor");
+        assert!(old.try_recv().is_err(), "no new stream reached the drained host");
+
+        open.write_all(b"still").unwrap();
+        open.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = Vec::new();
+        open.read_to_end(&mut answer).unwrap();
+        assert_eq!(answer, b"FIRST STILL");
     }
 
     fn broker_listener(bridges: &Arc<Bridges>, hold: Duration) -> u16 {

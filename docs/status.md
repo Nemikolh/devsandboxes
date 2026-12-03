@@ -22,9 +22,10 @@ limitation means editing this file in the same commit.
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
 
-- **daemon** (handoff): upgrades and restarts keep open streams: asks
-  persisted across daemons, a draining daemon's bridges kept for their
-  open streams, the helper's listeners passed to its successor.
+- **daemon** (handoff): upgrades and restarts keep open streams. Built:
+  asks persisted across daemons, a draining daemon's bridges kept for
+  their open streams (its lame duck). Next: the helper's listeners passed
+  to its successor.
   → [plan](plans/active/drain-handoff.md)
 
 ## Planned
@@ -414,11 +415,35 @@ is frozen: no new work on it.
   handshake), an `Upgrade` (WebSockets, `h2c`) is refused, and upstreams
   are called over HTTP/1.1.
   → [broker](architecture/credentials/broker.md); `broker::intercept::ALPN`, `broker::head::HttpError::Upgrade`
-- A daemon drain (an upgrade's handoff, a restart) drops the bridges
-  within 5 s and an upgrade's helper takeover drops every proxied
-  connection, so open broker streams (a model's SSE, a long push or
-  upload) are cut and the tool has to retry.
-  → [plan](plans/active/credential-broker.md#open-questions)
+- An upgrade's helper takeover (a new `devsbd daemon` making the old one
+  quit) drops every proxied connection, so open broker streams (a model's
+  SSE, a long push or upload) are cut and the tool has to retry.
+  → [plan](plans/active/drain-handoff.md)
+- A daemon run by the service manager (`serve install`) gets no lame duck:
+  a handoff restarts the unit (`systemctl --user restart`, launchd
+  `bootout`), which kills the draining daemon with its kept streams.
+  → [daemon role](architecture/daemon/role.md#drain); `serve::install::manager_start`
+- A state-writing control op (`ensure`, `stop`, `rm`, `done`) still
+  running `SETTLE_TIMEOUT` (4 s) after a drain's connections drained (an
+  `ensure` building an image or making a worktree) makes that drain exit at
+  once with no lame duck: every open stream is cut as before handoffs kept
+  them. A container can cause the same on purpose: a `CONTROL` stream
+  counts as writing from its accept until its request is parsed, and the
+  request read waits up to `CONTROL_READ_TIMEOUT` (30 s), longer than the
+  settle. Fix idea: refuse a write op parsed on a quiesced bridge instead
+  of counting unparsed streams.
+  → [daemon role](architecture/daemon/role.md#drain); `devsbd::bridge::Bridges::settle_writes`
+- After a `shutdown` or an idle exit that leaves a lame duck there is no
+  successor, so for up to `LAME_DUCK_MAX` (10 min) the container's agent
+  and broker clients wait `GAP_HOLD` (5 s) for a bridge before failing,
+  not `HOLD` (1 s).
+  → [in-container](architecture/helper/in-container.md#broker-listeners); `devsbd::daemon::Bridges::route_held`
+- During a handoff an agent or broker client finding no capable bridge
+  waits up to `GAP_HOLD` (5 s) for the successor's; a drain that takes
+  its whole `DRAIN_TIMEOUT` (5 s, serve.sock connections that hold) plus
+  the successor's start and first poll outlasts it, and those clients get
+  a `503` (or no agent).
+  → [in-container](architecture/helper/in-container.md#broker-listeners); `devsbd::daemon::Bridges::route_held`
 - `github-app-manifest` logins are refused
   (github-and-sentry-access step 3). `credentials.toml`'s `members`,
   `approvers` and `delegate` parse and `access ls` lists them, but

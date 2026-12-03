@@ -69,6 +69,11 @@ pub struct Bridge {
     handshake: mpsc::Receiver<Result<(), String>>,
     forward: Arc<OnceLock<Forward>>,
     label: String,
+    brokered: Option<Arc<AtomicUsize>>,
+    writing: Option<Arc<AtomicUsize>>,
+    wrote: Option<Arc<AtomicBool>>,
+    held: Arc<AtomicUsize>,
+    quiet: Arc<Mutex<bool>>,
 }
 
 struct Forward {
@@ -130,6 +135,31 @@ impl Bridge {
             return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "helper has no port lookup"));
         }
         forward.mux.port_query(port, timeout)
+    }
+
+    pub fn quiesce(&self) {
+        let mut quiet = self.quiet.lock().unwrap_or_else(|e| e.into_inner());
+        *quiet = true;
+        if let Some(forward) = self.forward.get() {
+            let _ = forward.mux.send(&proto::Frame::Caps(0));
+        }
+    }
+
+    pub fn open_streams(&self) -> usize {
+        if self.is_done() {
+            return 0;
+        }
+        self.brokered.as_ref().map_or(0, |b| b.load(Ordering::Acquire)) + self.held.load(Ordering::Acquire)
+    }
+
+    pub fn writing(&self) -> usize {
+        self.writing.as_ref().map_or(0, |w| w.load(Ordering::Acquire))
+    }
+
+    pub fn flush_writes(&self, timeout: Duration) {
+        if self.wrote.as_ref().is_some_and(|w| w.swap(false, Ordering::AcqRel)) {
+            let _ = self.listening(0, timeout);
+        }
     }
 }
 
@@ -221,6 +251,8 @@ pub struct Caller {
 
 pub trait Broker: Send + Sync {
     fn serve(&self, caller: &Caller, header: proto::ProxyHeader, stream: UnixStream);
+
+    fn drain(&self) {}
 }
 
 #[derive(Clone)]
@@ -234,6 +266,8 @@ struct Services {
     handlers: Arc<AtomicUsize>,
     broker: Option<Arc<dyn Broker>>,
     brokered: Arc<AtomicUsize>,
+    writing: Arc<AtomicUsize>,
+    wrote: Arc<AtomicBool>,
 }
 
 impl Services {
@@ -249,6 +283,8 @@ impl Services {
             handlers: Arc::default(),
             broker: None,
             brokered: Arc::default(),
+            writing: Arc::default(),
+            wrote: Arc::default(),
         }
     }
 }
@@ -345,59 +381,83 @@ fn open_stream(
     agent: Option<&impl Fn() -> Option<PathBuf>>,
     gate: Option<&Arc<Gate>>,
     services: Option<&Services>,
+    held: &Arc<AtomicUsize>,
 ) -> Result<Conn, &'static str> {
     if channel == proto::channel::SSH_AGENT {
-        return open_agent(agent, gate).ok_or("");
+        return open_agent(agent, gate, held).ok_or("");
     }
     let Some(to) = services else { return Err("") };
-    let (handler, slots, max): (fn(UnixStream, &Services), _, _) = match channel {
-        proto::channel::NOTIFY => (handle_notify, &to.handlers, MAX_HANDLERS),
-        proto::channel::CONTROL => (handle_control, &to.handlers, MAX_HANDLERS),
-        proto::channel::HTTP_PROXY if to.broker.is_some() => (handle_proxy, &to.brokered, MAX_BROKER_HANDLERS),
+    let (slots, max) = match channel {
+        proto::channel::NOTIFY | proto::channel::CONTROL => (&to.handlers, MAX_HANDLERS),
+        proto::channel::HTTP_PROXY if to.broker.is_some() => (&to.brokered, MAX_BROKER_HANDLERS),
         _ => return Err(""),
     };
     let slot = HandlerSlot::acquire(slots, max).ok_or(proto::REFUSED_BUSY)?;
     let (ours, theirs) = UnixStream::pair().map_err(|_| "")?;
     let held = ours.try_clone().map_err(|_| "")?;
+    let writing = (channel == proto::channel::CONTROL).then(|| Held::enter(&to.writing));
     let to = to.clone();
     std::thread::spawn(move || {
-        handler(ours, &to);
+        match (channel, writing) {
+            (_, Some(writing)) => handle_control(ours, &to, writing),
+            (proto::channel::NOTIFY, None) => handle_notify(ours, &to),
+            _ => handle_proxy(ours, &to),
+        }
         drop(slot);
         drop(held);
     });
     Ok(theirs.into())
 }
 
-fn open_agent(agent: Option<&impl Fn() -> Option<PathBuf>>, gate: Option<&Arc<Gate>>) -> Option<Conn> {
+fn open_agent(agent: Option<&impl Fn() -> Option<PathBuf>>, gate: Option<&Arc<Gate>>, held: &Arc<AtomicUsize>) -> Option<Conn> {
     let host = UnixStream::connect(agent?()?).ok()?;
-    let Some(gate) = gate else { return Some(host.into()) };
     let (ours, theirs) = UnixStream::pair().ok()?;
-    let gate = Arc::clone(gate);
-    std::thread::spawn(move || gate.serve(ours, host));
+    let (gate, held) = (gate.cloned(), Held::enter(held));
+    std::thread::spawn(move || {
+        match gate {
+            Some(gate) => gate.serve(ours, host),
+            None => crate::serve::fleet::route::splice(ours, host),
+        }
+        drop(held);
+    });
     Some(theirs.into())
 }
 
-fn handle_control(mut conn: UnixStream, to: &Services) {
+fn handle_control(mut conn: UnixStream, to: &Services, writing: Held) {
     let _ = conn.set_read_timeout(Some(CONTROL_READ_TIMEOUT));
     let mut buf = Vec::new();
     if (&conn).take(control::MAX_REQUEST as u64 + 1).read_to_end(&mut buf).is_err() {
         return;
     }
-    let resp = if buf.len() > control::MAX_REQUEST {
-        Response::new(Status::Usage, format!("request longer than {} bytes", control::MAX_REQUEST))
-    } else {
-        match std::str::from_utf8(&buf).map_err(|e| e.to_string()).and_then(control::decode_request) {
-            Ok(req) if req.op == control::Op::Subscribe => {
-                let _ = conn.set_write_timeout(Some(FOLLOW_WRITE_TIMEOUT));
-                return (to.follow)(&to.instance, &req, &mut conn);
+    let decoded = match buf.len() > control::MAX_REQUEST {
+        true => Err(format!("request longer than {} bytes", control::MAX_REQUEST)),
+        false => std::str::from_utf8(&buf).map_err(|e| e.to_string()).and_then(control::decode_request).map_err(|e| format!("bad request: {e}")),
+    };
+    let req = match decoded {
+        Ok(req) if writes_state(req.op) => {
+            let resp = (to.control)(&to.instance, &req);
+            if conn.write_all(control::encode_response(&resp).as_bytes()).is_ok() && conn.shutdown(std::net::Shutdown::Write).is_ok() {
+                let _ = (&conn).read_to_end(&mut Vec::new());
             }
-            Ok(req) if req.op == control::Op::AccessWait => {
-                let _ = conn.set_write_timeout(Some(FOLLOW_WRITE_TIMEOUT));
-                return (to.access)(&to.instance_id, &req, &mut conn);
-            }
-            Ok(req) => (to.control)(&to.instance, &req),
-            Err(e) => Response::new(Status::Usage, format!("bad request: {e}")),
+            to.wrote.store(true, Ordering::Release);
+            return drop(writing);
         }
+        other => {
+            drop(writing);
+            other
+        }
+    };
+    let resp = match req {
+        Ok(req) if req.op == control::Op::Subscribe => {
+            let _ = conn.set_write_timeout(Some(FOLLOW_WRITE_TIMEOUT));
+            return (to.follow)(&to.instance, &req, &mut conn);
+        }
+        Ok(req) if req.op == control::Op::AccessWait => {
+            let _ = conn.set_write_timeout(Some(FOLLOW_WRITE_TIMEOUT));
+            return (to.access)(&to.instance_id, &req, &mut conn);
+        }
+        Ok(req) => (to.control)(&to.instance, &req),
+        Err(why) => Response::new(Status::Usage, why),
     };
     let _ = conn.write_all(control::encode_response(&resp).as_bytes());
 }
@@ -509,9 +569,11 @@ fn spawn_with(
     spawn_observed(container, hash, agent, None, notify, None)
 }
 
+type OnLink = Box<dyn Fn(&Arc<Mux>, u32, &Arc<AtomicUsize>) + Send>;
+
 struct Observer {
     on_status: Box<dyn Fn(BridgeStatus) + Send>,
-    on_link: Box<dyn Fn(&Arc<Mux>, u32) + Send>,
+    on_link: OnLink,
 }
 
 impl Observer {
@@ -519,8 +581,8 @@ impl Observer {
         (self.on_status)(status)
     }
 
-    fn link(&self, mux: &Arc<Mux>, caps: u32) {
-        (self.on_link)(mux, caps)
+    fn link(&self, mux: &Arc<Mux>, caps: u32, held: &Arc<AtomicUsize>) {
+        (self.on_link)(mux, caps, held)
     }
 }
 
@@ -529,9 +591,29 @@ pub struct Link {
     pub mux: Arc<Mux>,
     pub caps: u32,
     pub attach: u64,
+    pub held: Arc<AtomicUsize>,
+}
+
+pub struct Held(Arc<AtomicUsize>);
+
+impl Held {
+    fn enter(count: &Arc<AtomicUsize>) -> Held {
+        count.fetch_add(1, Ordering::AcqRel);
+        Held(Arc::clone(count))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Link {
+    pub fn hold(&self) -> Held {
+        Held::enter(&self.held)
+    }
+
     pub fn open_rpc(&self, on_close: impl FnOnce(String) + Send + 'static) -> std::io::Result<(u32, Conn)> {
         if self.caps & caps::RPC == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "helper has no RPC: restart the instance"));
@@ -593,7 +675,13 @@ fn attach_with(
     notify: Option<Services>,
     observe: Option<Observer>,
 ) -> Bridge {
-    let observe = observe.unwrap_or_else(|| Observer { on_status: Box::new(|_| {}), on_link: Box::new(|_, _| {}) });
+    let observe = observe.unwrap_or_else(|| Observer { on_status: Box::new(|_| {}), on_link: Box::new(|_, _, _| {}) });
+    let brokered = notify.as_ref().map(|s| Arc::clone(&s.brokered));
+    let writing = notify.as_ref().map(|s| Arc::clone(&s.writing));
+    let wrote = notify.as_ref().map(|s| Arc::clone(&s.wrote));
+    let held: Arc<AtomicUsize> = Arc::default();
+    let quiet: Arc<Mutex<bool>> = Arc::default();
+    let (hs_held, hs_quiet) = (Arc::clone(&held), Arc::clone(&quiet));
     let child = Arc::new(Mutex::new(child));
     let done = Arc::new(AtomicBool::new(false));
     let mismatch = Arc::new(AtomicBool::new(false));
@@ -656,21 +744,31 @@ fn attach_with(
             let mux = Mux::new(stdin);
             let has_agent = agent.as_ref().and_then(|a| a()).is_some();
             let has_broker = notify.as_ref().is_some_and(|s| s.broker.is_some());
-            let _ = mux.send(&proto::Frame::Caps(own_caps(has_agent, notify.is_some(), has_broker)));
-            let _ = hs_forward.set(Forward { mux: Arc::clone(&mux), peer_caps: daemon_caps });
-            observe.link(&mux, daemon_caps);
+            {
+                let quiet = hs_quiet.lock().unwrap_or_else(|e| e.into_inner());
+                let ours = if *quiet { 0 } else { own_caps(has_agent, notify.is_some(), has_broker) };
+                let _ = mux.send(&proto::Frame::Caps(ours));
+                let _ = hs_forward.set(Forward { mux: Arc::clone(&mux), peer_caps: daemon_caps });
+            }
+            observe.link(&mux, daemon_caps, &hs_held);
             observe.status(BridgeStatus::Ready);
             let _ = tx.send(result);
             let dead_child = Arc::clone(&hs_child);
             mux.keepalive(mux::KEEPALIVE_INTERVAL, mux::KEEPALIVE_TIMEOUT, move || {
                 dead_child.lock().unwrap().kill();
             });
-            mux.serve(stdout, move |_, channel| open_stream(channel, agent.as_ref(), gate.as_ref(), notify.as_ref()));
+            mux.serve(stdout, move |_, channel| {
+                let quiet = hs_quiet.lock().unwrap_or_else(|e| e.into_inner());
+                if *quiet {
+                    return Err(proto::REFUSED_BUSY);
+                }
+                open_stream(channel, agent.as_ref(), gate.as_ref(), notify.as_ref(), &hs_held)
+            });
         }
         finished.store(true, Ordering::Relaxed);
         observe.status(BridgeStatus::Failed("the bridge ended (container stopped or helper gone)".into()));
     });
-    Bridge { child, done, mismatch, handshake, forward, label: bridge_label }
+    Bridge { child, done, mismatch, handshake, forward, label: bridge_label, brokered, writing, wrote, held, quiet }
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -801,10 +899,10 @@ impl BridgeBoard {
             board.notify(failed && applied);
         });
         let (board, name) = (self.clone(), container.to_string());
-        let on_link = Box::new(move |mux: &Arc<Mux>, caps: u32| {
+        let on_link = Box::new(move |mux: &Arc<Mux>, caps: u32, held: &Arc<AtomicUsize>| {
             board.update(|b| {
                 if b.bridges.get(&name).is_some_and(|(at, _)| *at == id) {
-                    b.links.insert(name.clone(), Link { mux: Arc::clone(mux), caps, attach: id });
+                    b.links.insert(name.clone(), Link { mux: Arc::clone(mux), caps, attach: id, held: Arc::clone(held) });
                 }
             });
         });
@@ -1030,6 +1128,51 @@ impl Bridges {
         }
     }
 
+    pub fn quiesce(&self) {
+        for (bridge, ..) in self.live.values() {
+            bridge.quiesce();
+        }
+        if let Some(broker) = &self.broker {
+            broker.drain();
+        }
+    }
+
+    pub fn shed(&mut self) -> usize {
+        self.live.retain(|_, (bridge, ..)| bridge.open_streams() > 0);
+        self.live.len()
+    }
+
+    pub fn open_streams(&self) -> usize {
+        self.live.values().map(|(bridge, ..)| bridge.open_streams()).sum()
+    }
+
+    pub fn writing(&self) -> usize {
+        self.live.values().map(|(bridge, ..)| bridge.writing()).sum()
+    }
+
+    pub fn settle_writes(&self, deadline: Instant) -> bool {
+        while self.writing() > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for (bridge, ..) in self.live.values() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            bridge.flush_writes(left);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holding(bridges: Vec<(String, Bridge)>, broker: Option<Arc<dyn Broker>>) -> Bridges {
+        let live = bridges.into_iter().map(|(name, b)| (name, (b, Instant::now(), false))).collect();
+        Bridges { live, broker, ..Bridges::default() }
+    }
+
     pub fn spawn_worker(
         sink: Option<SinkHooks>,
         broker: Option<Arc<dyn Broker>>,
@@ -1053,6 +1196,7 @@ impl Bridges {
                     bridges.board.handled(ticket);
                 }
             }
+            bridges
         });
         BridgeWorker { tx: Some(tx), handle: Some(handle) }
     }
@@ -1143,7 +1287,7 @@ fn apply_message(n: Notification) -> Result<Option<(String, crate::inbox::Shown)
 
 pub struct BridgeWorker {
     tx: Option<mpsc::Sender<(Vec<String>, Vec<(String, u64)>)>>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Option<std::thread::JoinHandle<Bridges>>,
 }
 
 impl BridgeWorker {
@@ -1151,6 +1295,21 @@ impl BridgeWorker {
         if let Some(tx) = &self.tx {
             let _ = tx.send((running, urgent));
         }
+    }
+
+    pub fn stop(mut self) -> Option<Bridges> {
+        self.tx.take();
+        self.handle.take()?.join().ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holding(bridges: Bridges) -> BridgeWorker {
+        let (tx, rx) = mpsc::channel::<(Vec<String>, Vec<(String, u64)>)>();
+        let handle = std::thread::spawn(move || {
+            while rx.recv().is_ok() {}
+            bridges
+        });
+        BridgeWorker { tx: Some(tx), handle: Some(handle) }
     }
 }
 
@@ -1164,7 +1323,7 @@ impl Drop for BridgeWorker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::devsbd::{hash, install, start_daemon};
     use std::process::Command;
@@ -1311,9 +1470,10 @@ mod tests {
     fn board_publishes_a_link_from_handshake_to_end() {
         let board = BridgeBoard::default();
         let mux = Mux::new(std::io::sink());
+        let held = Arc::default();
         let a = board.spawning("c");
         assert!(board.link("c").is_none(), "pending");
-        a.link(&mux, caps::RPC);
+        a.link(&mux, caps::RPC, &held);
         a.status(BridgeStatus::Ready);
         let link = board.link("c").unwrap();
         assert!(Arc::ptr_eq(&link.mux, &mux));
@@ -1322,19 +1482,19 @@ mod tests {
         assert!(board.link("c").is_none(), "ended");
 
         let b = board.spawning("c");
-        b.link(&mux, caps::RPC);
+        b.link(&mux, caps::RPC, &held);
         let first = board.link("c").unwrap().attach;
         let fresh = board.spawning("c");
         assert!(board.link("c").is_none(), "the replaced bridge's link went with it");
-        b.link(&mux, caps::RPC);
+        b.link(&mux, caps::RPC, &held);
         assert!(board.link("c").is_none(), "a late link from the replaced bridge");
-        fresh.link(&mux, caps::RPC);
+        fresh.link(&mux, caps::RPC, &held);
         assert_ne!(board.link("c").unwrap().attach, first, "a new attach");
         b.status(BridgeStatus::Failed("late".into()));
         assert!(board.link("c").is_some(), "a late failure from the replaced bridge");
 
         let other = board.spawning("d");
-        other.link(&mux, 0);
+        other.link(&mux, 0, &held);
         board.set("d", BridgeStatus::Failed("cannot run exec".into()));
         assert!(board.link("d").is_none());
         board.retain(&[]);
@@ -1343,7 +1503,7 @@ mod tests {
 
     #[test]
     fn a_link_without_the_rpc_cap_is_unsupported() {
-        let link = Link { mux: Mux::new(std::io::sink()), caps: caps::TCP_FORWARD, attach: 1 };
+        let link = Link { mux: Mux::new(std::io::sink()), caps: caps::TCP_FORWARD, attach: 1, held: Arc::default() };
         let err = link.open_rpc(|_| {}).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
     }
@@ -1532,10 +1692,10 @@ mod tests {
         let held: Vec<_> = (0..MAX_BROKER_HANDLERS)
             .map(|_| HandlerSlot::acquire(&to.brokered, MAX_BROKER_HANDLERS).unwrap())
             .collect();
-        assert_eq!(open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to)).err(), Some(proto::REFUSED_BUSY));
-        assert!(open_stream(proto::channel::NOTIFY, none.as_ref(), None, Some(&to)).is_ok());
+        assert_eq!(open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to), &Arc::default()).err(), Some(proto::REFUSED_BUSY));
+        assert!(open_stream(proto::channel::NOTIFY, none.as_ref(), None, Some(&to), &Arc::default()).is_ok());
         drop(held);
-        assert!(open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to)).is_ok());
+        assert!(open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to), &Arc::default()).is_ok());
     }
 
     #[test]
@@ -1547,7 +1707,7 @@ mod tests {
         let (to, _rx) = services("web-1", no_control());
         let to = Services { broker: Some(Arc::new(Served)), ..to };
         let none: Option<fn() -> Option<PathBuf>> = None;
-        let Ok(Conn::Unix(mut far)) = open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to)) else {
+        let Ok(Conn::Unix(mut far)) = open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, Some(&to), &Arc::default()) else {
             panic!("proxy stream refused");
         };
         far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1556,6 +1716,208 @@ mod tests {
         let mut rest = Vec::new();
         far.read_to_end(&mut rest).unwrap();
         assert_eq!(to.brokered.load(Ordering::Acquire), 0);
+    }
+
+    #[derive(Default)]
+    struct DrainedBroker(AtomicBool);
+
+    impl Broker for DrainedBroker {
+        fn serve(&self, _: &Caller, _: proto::ProxyHeader, mut stream: UnixStream) {
+            let mut body = Vec::new();
+            if stream.read_to_end(&mut body).is_ok() {
+                let _ = stream.write_all(&body.to_ascii_uppercase());
+            }
+        }
+
+        fn drain(&self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) struct HelperEnd {
+        pub(crate) mux: Arc<Mux>,
+        pub(crate) caps: mpsc::Receiver<u32>,
+        pub(crate) ended: mpsc::Receiver<()>,
+        pub(crate) queries: mpsc::Receiver<u16>,
+    }
+
+    pub(crate) fn proxied_bridge() -> (Bridge, HelperEnd) {
+        let broker: Arc<dyn Broker> = Arc::new(DrainedBroker::default());
+        helper_end(Services { broker: Some(broker), ..services("web-1", no_control()).0 }, None)
+    }
+
+    pub(crate) fn controlled_bridge(control: ControlHandler) -> (Bridge, HelperEnd) {
+        helper_end(services("web-1", control).0, None)
+    }
+
+    pub(crate) fn open_proxied(end: &HelperEnd, stream: u32) -> UnixStream {
+        let header = proto::ProxyHeader::BaseUrl { upstream: "sentry.io".into(), listener: 41001 };
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        end.mux.open_flow(stream, theirs, proto::channel::HTTP_PROXY, &header.encode(), b"", Duration::from_secs(10)).unwrap();
+        ours
+    }
+
+    pub(crate) fn send_control(end: &HelperEnd, stream: u32, req: &Request) -> UnixStream {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        end.mux.attach(stream, theirs, Some(proto::channel::CONTROL)).unwrap();
+        end.mux.send(&proto::Frame::Data { stream, bytes: control::encode_request(req).into_bytes() }).unwrap();
+        end.mux.send(&proto::Frame::Eof { stream }).unwrap();
+        ours
+    }
+
+    fn helper_end(services: Services, agent: Option<PathBuf>) -> (Bridge, HelperEnd) {
+        let (host, daemon) = UnixStream::pair().unwrap();
+        let (stdin, stdout) = (host.try_clone().unwrap(), host.try_clone().unwrap());
+        let agent = Some(move || agent.clone());
+        let bridge = attach_with(host.into(), stdin, stdout, std::io::empty(), "", "c", None, agent, None, Some(services), None);
+        let (mut r, mut w) = (daemon.try_clone().unwrap(), daemon);
+        proto::handshake(&mut r, &mut w, "", caps::TCP_FORWARD | caps::PORT_INFO).unwrap();
+        let mux = Mux::new(w);
+        let (asked, queries) = mpsc::channel();
+        let asked = Mutex::new(asked);
+        mux.on_port_query(Arc::new(move |port| {
+            let _ = asked.lock().unwrap().send(port);
+            Vec::new()
+        }));
+        let (tx, caps) = mpsc::channel();
+        mux.on_caps(move |c| {
+            let _ = tx.send(c);
+        });
+        let (done, ended) = mpsc::channel();
+        let m = Arc::clone(&mux);
+        std::thread::spawn(move || {
+            m.serve(r, |_, _| Err(""));
+            let _ = done.send(());
+        });
+        assert_eq!(bridge.outcome(Duration::from_secs(5)), Some(Ok(())));
+        (bridge, HelperEnd { mux, caps, ended, queries })
+    }
+
+    fn wait_for(what: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_quiesced_bridge_serves_nothing_new_keeps_its_open_stream_and_the_idle_one_is_shed() {
+        let broker = Arc::new(DrainedBroker::default());
+        let brokered = |instance: &str| Services { broker: Some(broker.clone() as Arc<dyn Broker>), ..services(instance, no_control()).0 };
+        let (busy, busy_end) = helper_end(brokered("busy"), None);
+        let (idle, idle_end) = helper_end(brokered("idle"), None);
+        let served = caps::NOTIFY | caps::CONTROL | caps::HTTP_PROXY;
+        for end in [&busy_end, &idle_end] {
+            assert_eq!(end.caps.recv_timeout(Duration::from_secs(5)), Ok(served));
+        }
+        let header = proto::ProxyHeader::BaseUrl { upstream: "sentry.io".into(), listener: 41001 };
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        busy_end.mux.open_flow(1, theirs, proto::channel::HTTP_PROXY, &header.encode(), b"", Duration::from_secs(10)).unwrap();
+        ours.write_all(b"first ").unwrap();
+        wait_for("the proxied stream never counted", || busy.open_streams() == 1);
+        assert_eq!(idle.open_streams(), 0);
+
+        let mut bridges = Bridges { broker: Some(broker.clone() as Arc<dyn Broker>), ..Bridges::default() };
+        bridges.live.insert("busy".into(), (busy, Instant::now(), false));
+        bridges.live.insert("idle".into(), (idle, Instant::now(), false));
+        bridges.quiesce();
+        for end in [&busy_end, &idle_end] {
+            assert_eq!(end.caps.recv_timeout(Duration::from_secs(5)), Ok(0), "nothing served to new streams");
+        }
+        assert!(broker.0.load(Ordering::SeqCst), "the broker drains");
+        let (_late, theirs) = UnixStream::pair().unwrap();
+        let late = busy_end.mux.open_flow(3, theirs, proto::channel::HTTP_PROXY, &header.encode(), b"", Duration::from_secs(10));
+        assert_eq!(late.unwrap_err().reason, proto::REFUSED_BUSY, "an open that arrives anyway is refused busy, so the helper routes it again");
+
+        assert_eq!(bridges.shed(), 1);
+        idle_end.ended.recv_timeout(Duration::from_secs(5)).expect("the idle bridge is dropped");
+        assert_eq!(bridges.open_streams(), 1);
+        ours.write_all(b"still").unwrap();
+        ours.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reply = Vec::new();
+        ours.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"FIRST STILL");
+        wait_for("the ended stream still counts", || bridges.open_streams() == 0);
+        drop(bridges);
+        busy_end.ended.recv_timeout(Duration::from_secs(5)).expect("dropped once its stream ended");
+    }
+
+    #[test]
+    fn an_agent_stream_is_kept_and_a_subscribe_is_not() {
+        let dir = std::env::temp_dir().join(format!("dsv-bridge-kept-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(conn) = conn else { return };
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut &conn, &mut &conn);
+                });
+            }
+        });
+        let (mut to, _rx) = services("web-1", no_control());
+        to.follow = Arc::new(|_: &str, _: &Request, out: &mut dyn Write| {
+            let _ = out.write_all(b"event\n");
+            let _ = out.flush();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let (bridge, end) = helper_end(to, Some(path));
+        let (mut agent, theirs) = UnixStream::pair().unwrap();
+        agent.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        end.mux.attach(1, theirs, Some(proto::channel::SSH_AGENT)).unwrap();
+        agent.write_all(b"sign").unwrap();
+        let mut back = [0u8; 4];
+        agent.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"sign");
+        assert_eq!(bridge.open_streams(), 1, "a signing in flight");
+
+        let mut follow = send_control(&end, 3, &Request::new(control::Op::Subscribe));
+        let mut event = [0u8; 6];
+        follow.read_exact(&mut event).unwrap();
+        assert_eq!(&event, b"event\n");
+        assert_eq!(bridge.open_streams(), 1, "a subscribe isn't kept");
+        assert_eq!(bridge.writing(), 0, "nor waited for once parsed");
+        drop(agent);
+        wait_for("the closed agent stream still counts", || bridge.open_streams() == 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_state_writing_control_op_is_waited_for_until_its_reply_is_out() {
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let control: ControlHandler = Arc::new(move |_: &str, req: &Request| {
+            if req.op == control::Op::Ensure {
+                let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            }
+            Response::new(Status::Ok, "done")
+        });
+        let (bridge, end) = controlled_bridge(control);
+        let (mut ls, theirs) = UnixStream::pair().unwrap();
+        ls.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        end.mux.attach(1, theirs, Some(proto::channel::CONTROL)).unwrap();
+        wait_for("a control stream counts from its accept, before its request is read", || bridge.writing() == 1);
+        end.mux.send(&proto::Frame::Data { stream: 1, bytes: control::encode_request(&Request::new(control::Op::Ls)).into_bytes() }).unwrap();
+        end.mux.send(&proto::Frame::Eof { stream: 1 }).unwrap();
+        ls.read_to_end(&mut Vec::new()).unwrap();
+        wait_for("a read-only op isn't waited for once parsed", || bridge.writing() == 0);
+        let mut ensure = send_control(&end, 3, &Request { key: Some("pr-1".into()), ..Request::new(control::Op::Ensure) });
+        let bridges = Bridges::holding(vec![("c".into(), bridge)], None);
+        wait_for("the ensure never counted", || bridges.writing() == 1);
+        assert!(!bridges.settle_writes(Instant::now() + Duration::from_millis(100)), "still writing at the bound");
+        assert!(end.queries.try_recv().is_err());
+        release.send(()).unwrap();
+        assert!(bridges.settle_writes(Instant::now() + Duration::from_secs(5)));
+        assert_eq!(end.queries.try_recv(), Ok(0), "settled once a round trip behind the reply came back");
+        let mut reply = Vec::new();
+        ensure.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"status ok\nbody done\n");
     }
 
     fn services_with(
@@ -1623,7 +1985,7 @@ mod tests {
         std::thread::spawn(move || d.serve(d_r, |_, _| Err("")));
         std::thread::spawn(move || {
             let none: Option<fn() -> Option<PathBuf>> = None;
-            host.serve(h_r, move |_, ch| open_stream(ch, none.as_ref(), None, Some(&to)))
+            host.serve(h_r, move |_, ch| open_stream(ch, none.as_ref(), None, Some(&to), &Arc::default()))
         });
         daemon
     }
@@ -1849,10 +2211,10 @@ mod tests {
     #[test]
     fn sink_less_refuses_notify_and_control() {
         let none: Option<fn() -> Option<PathBuf>> = None;
-        assert_eq!(open_stream(proto::channel::NOTIFY, none.as_ref(), None, None).err(), Some(""));
-        assert_eq!(open_stream(proto::channel::CONTROL, none.as_ref(), None, None).err(), Some(""));
-        assert_eq!(open_stream(proto::channel::SSH_AGENT, none.as_ref(), None, None).err(), Some(""));
-        assert_eq!(open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, None).err(), Some(""));
+        assert_eq!(open_stream(proto::channel::NOTIFY, none.as_ref(), None, None, &Arc::default()).err(), Some(""));
+        assert_eq!(open_stream(proto::channel::CONTROL, none.as_ref(), None, None, &Arc::default()).err(), Some(""));
+        assert_eq!(open_stream(proto::channel::SSH_AGENT, none.as_ref(), None, None, &Arc::default()).err(), Some(""));
+        assert_eq!(open_stream(proto::channel::HTTP_PROXY, none.as_ref(), None, None, &Arc::default()).err(), Some(""));
     }
 
     #[test]
@@ -1860,12 +2222,12 @@ mod tests {
         let (to, _rx) = services("web-1", no_control());
         let held: Vec<_> = (0..MAX_HANDLERS).map(|_| HandlerSlot::acquire(&to.handlers, MAX_HANDLERS).unwrap()).collect();
         let none: Option<fn() -> Option<PathBuf>> = None;
-        assert_eq!(open_stream(proto::channel::NOTIFY, none.as_ref(), None, Some(&to)).err(), Some(proto::REFUSED_BUSY));
-        assert_eq!(open_stream(proto::channel::CONTROL, none.as_ref(), None, Some(&to)).err(), Some(proto::REFUSED_BUSY));
+        assert_eq!(open_stream(proto::channel::NOTIFY, none.as_ref(), None, Some(&to), &Arc::default()).err(), Some(proto::REFUSED_BUSY));
+        assert_eq!(open_stream(proto::channel::CONTROL, none.as_ref(), None, Some(&to), &Arc::default()).err(), Some(proto::REFUSED_BUSY));
         assert_eq!(to.handlers.load(Ordering::Acquire), MAX_HANDLERS);
         drop(held);
         assert_eq!(to.handlers.load(Ordering::Acquire), 0);
-        let conn = open_stream(proto::channel::NOTIFY, none.as_ref(), None, Some(&to));
+        let conn = open_stream(proto::channel::NOTIFY, none.as_ref(), None, Some(&to), &Arc::default());
         assert!(conn.is_ok());
         drop(conn);
         let mut freed = false;
@@ -2417,7 +2779,7 @@ mod tests {
         std::thread::spawn(move || d.serve(d_r, |_, _| Err("")));
         std::thread::spawn(move || {
             let none: Option<fn() -> Option<PathBuf>> = None;
-            host.serve(h_r, move |_, ch| open_stream(ch, none.as_ref(), None, Some(&to)))
+            host.serve(h_r, move |_, ch| open_stream(ch, none.as_ref(), None, Some(&to), &Arc::default()))
         });
         let reply = send_on(&daemon, 1, proto::channel::CONTROL, b"op events-follow\nkey pr-1\n");
         assert_eq!(reply, b"status ok\nbody \nweb-1 pr-1\n");
@@ -2901,6 +3263,112 @@ mod tests {
             assert_eq!(echoed, "{\"caller\":\"user\"}\nping\n");
             drop(conn);
             assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
+            Ok(())
+        })
+    }
+
+    #[test_utils::docker_test(helper)]
+    fn an_endpoint_stream_outlives_a_daemon_handoff_with_docker() -> Result<(), &'static str> {
+        use crate::serve::client::Hello;
+        use crate::serve::daemon::tests::{hello_at, opts, scratch, spawn_daemon, v};
+        use crate::serve::daemon::{Exit, Options};
+        use crate::serve::helper::HelperClient;
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        const ECHO: &str = "import socket, threading\n\
+            s = socket.socket(socket.AF_UNIX)\n\
+            s.bind('/run/echo.sock')\n\
+            s.listen()\n\
+            def echo(c):\n    \
+                while (b := c.recv(4096)):\n        \
+                    c.sendall(b)\n    \
+                c.close()\n\
+            while True:\n    \
+                c, _ = s.accept()\n    \
+                threading.Thread(target=echo, args=(c,)).start()\n";
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let name = format!("devsandbox-endpoint-handoff-test-{stamp}");
+        let dir = scratch("endpoint-handoff-docker");
+        let state_dir = scratch("endpoint-handoff-docker-state");
+        let cleanup = || {
+            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&state_dir);
+        };
+        crate::test_support::with_cleanup(cleanup, || {
+            let run = ["run", "-d", "--name", &name, "python:3.13-alpine", "python3", "-c", ECHO];
+            assert!(ok(crate::test_support::runtime_cmd().args(run)));
+            let arch = install(&name, None).unwrap();
+            start_daemon(&name);
+            let bridge = |board: &BridgeBoard| {
+                let none: Option<fn() -> Option<PathBuf>> = None;
+                let bridge = spawn_observed(&name, hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
+                assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
+                bridge
+            };
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let state = state_dir.join("state.toml");
+            let record = format!(
+                "[instance.web]\nsandbox = \"web\"\ncontainer = \"{name}\"\nfolder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n\
+                 [[instance.web.endpoints]]\nname = \"echo\"\nsocket = \"/run/echo.sock\"\n"
+            );
+            std::fs::write(&state, record).unwrap();
+            let open = |build: u64| {
+                let req = format!("{}\n", serde_json::json!({"id": 1, "method": "endpoint.open", "params": {"instance": "web", "name": "echo"}}));
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let mut conn = loop {
+                    let (stream, _) = hello_at(&dir, &v(build));
+                    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    let mut conn = BufReader::new(stream);
+                    conn.get_ref().write_all(req.as_bytes()).unwrap();
+                    let mut line = String::new();
+                    conn.read_line(&mut line).unwrap();
+                    let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    if answer["result"]["ok"] == true {
+                        break conn;
+                    }
+                    assert_eq!(answer["error"]["code"], "failed", "{answer}");
+                    assert!(Instant::now() < deadline, "the echo server never listened: {answer}");
+                    std::thread::sleep(Duration::from_millis(200));
+                };
+                let mut caller = String::new();
+                conn.read_line(&mut caller).unwrap();
+                conn
+            };
+            let echo = |conn: &mut BufReader<UnixStream>, line: &str| {
+                conn.get_ref().write_all(line.as_bytes()).unwrap();
+                let mut back = String::new();
+                conn.read_line(&mut back).unwrap();
+                back
+            };
+
+            let (board_a, board_b) = (BridgeBoard::default(), BridgeBoard::default());
+            let bridge_a = bridge(&board_a);
+            let held_a = board_a.link(&name).unwrap().held;
+            let host_seam = crate::serve::daemon::tests::hosting(vec![(name.clone(), bridge_a)]);
+            let client_a = HelperClient::new(board_a.clone(), |_| {});
+            let old = spawn_daemon(&dir, Options { helper: Some(client_a), state: Some(state.clone()), host_seam, ..opts(1, 60_000) });
+            let mut through_old = open(1);
+            assert_eq!(echo(&mut through_old, "one\n"), "one\n");
+
+            let (_newer, newer) = hello_at(&dir, &v(2));
+            assert!(matches!(newer, Hello::Handoff), "{newer:?}");
+            let _bridge_b = bridge(&board_b);
+            let client_b = HelperClient::new(board_b.clone(), |_| {});
+            let successor = spawn_daemon(&dir, Options { helper: Some(client_b), state: Some(state), ..opts(2, 300) });
+            let mut through_new = open(2);
+            assert_eq!(echo(&mut through_new, "two\n"), "two\n");
+            assert_eq!(board_b.link(&name).unwrap().held.load(Ordering::SeqCst), 1, "the new stream went through the successor");
+            assert_eq!(held_a.load(Ordering::SeqCst), 1, "and not through the lame duck");
+
+            assert_eq!(echo(&mut through_old, "still\n"), "still\n", "the old stream survived the handoff");
+            assert!(!old.is_finished(), "the lame duck waits for its stream");
+            through_old.get_ref().shutdown(std::net::Shutdown::Write).unwrap();
+            through_old.read_to_end(&mut Vec::new()).unwrap();
+            drop(through_old);
+            assert_eq!(old.join().unwrap().unwrap(), Exit::Handoff);
+            drop(through_new);
+            assert_eq!(successor.join().unwrap().unwrap(), Exit::Idle);
             Ok(())
         })
     }

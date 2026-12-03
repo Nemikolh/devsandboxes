@@ -23,6 +23,10 @@
 //!
 //! Without a store (it can't be opened) [`pass_through`] answers every
 //! request as one that isn't kept.
+//!
+//! A connection's [`Turns`] is the broker's drain: asked before each
+//! request after the first whether to read it, and whether the request in
+//! flight is answered with `Connection: close` as the connection's last.
 
 pub mod store;
 pub mod tarball;
@@ -31,7 +35,7 @@ pub mod tarball;
 mod tests;
 
 use std::collections::HashMap;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
@@ -97,6 +101,12 @@ pub struct Exchange {
     pub keep: bool,
 }
 
+pub trait Turns {
+    fn next(&self, conn: &mut dyn BufRead) -> bool;
+
+    fn closing(&self) -> bool;
+}
+
 pub struct Cache {
     store: Store,
     flights: Flights,
@@ -114,9 +124,10 @@ impl Cache {
         peer: Option<&Arc<dyn Peer>>,
         host: &str,
         conn: &mut BufReader<S>,
+        turns: &dyn Turns,
         log: &mut dyn FnMut(&Exchange),
     ) {
-        serve_each(conn, log, |head, conn| self.request(fetch, peer, host, head, conn));
+        serve_each(conn, turns, log, |head, conn| self.request(fetch, peer, host, head, conn, turns));
     }
 
     pub fn request<S: Read + Write>(
@@ -126,6 +137,7 @@ impl Cache {
         host: &str,
         head: &RequestHead,
         conn: &mut BufReader<S>,
+        turns: &dyn Turns,
     ) -> Exchange {
         let path = head.target.path().to_string();
         let url = format!("https://{host}{path}");
@@ -138,8 +150,8 @@ impl Cache {
             keep: false,
         };
         let answered = match keepable(host, head) {
-            true => self.tarball(fetch, peer, &url, head, conn.get_mut(), &mut x),
-            false => pass(fetch, &url, head, conn, &mut x),
+            true => self.tarball(fetch, peer, &url, head, conn.get_mut(), turns, &mut x),
+            false => pass(fetch, &url, head, conn, turns, &mut x),
         };
         match answered {
             Ok(keep) => x.keep = keep,
@@ -151,6 +163,7 @@ impl Cache {
         x
     }
 
+    #[allow(clippy::too_many_arguments, reason = "one tarball request: the fetcher, its peer, the request, writer, drain and exchange log")]
     fn tarball(
         &self,
         fetch: &dyn Fetch,
@@ -158,34 +171,35 @@ impl Cache {
         url: &str,
         head: &RequestHead,
         w: &mut dyn Write,
+        turns: &dyn Turns,
         x: &mut Exchange,
     ) -> io::Result<bool> {
-        let keep = head.keep_alive();
+        let keep = || head.keep_alive() && !turns.closing();
         if let Some(hit) = self.store.lookup(url) {
-            return answer_hit(hit, head, keep, w, x);
+            return answer_hit(hit, head, keep(), w, x);
         }
         let lead = match self.flights.join(url) {
             Role::Lead(lead) => lead,
             Role::Wait(flight) => {
                 flight.wait();
                 if let Some(hit) = self.store.lookup(url) {
-                    return answer_hit(hit, head, keep, w, x);
+                    return answer_hit(hit, head, keep(), w, x);
                 }
-                return self.fetch(fetch, url, head, keep, w, None, x);
+                return self.fetch(fetch, url, head, turns, w, None, x);
             }
         };
         if let Some(hit) = self.store.lookup(url) {
-            return answer_hit(hit, head, keep, w, x);
+            return answer_hit(hit, head, keep(), w, x);
         }
         if let Some(peer) = peer
             && self.peer_fill(peer, url).is_ok()
             && let Some(hit) = self.store.lookup(url)
         {
-            let answered = answer_hit(hit, head, keep, w, x);
+            let answered = answer_hit(hit, head, keep(), w, x);
             x.served = Served::Peer;
             return answered;
         }
-        self.fetch(fetch, url, head, keep, w, Some(&lead), x)
+        self.fetch(fetch, url, head, turns, w, Some(&lead), x)
     }
 
     fn peer_fill(&self, peer: &Arc<dyn Peer>, url: &str) -> Result<(), String> {
@@ -231,13 +245,13 @@ impl Cache {
         committed
     }
 
-    #[allow(clippy::too_many_arguments, reason = "one upstream fetch: the fetcher, request, keep-alive, writer, flight lead and exchange log")]
+    #[allow(clippy::too_many_arguments, reason = "one upstream fetch: the fetcher, request, drain, writer, flight lead and exchange log")]
     fn fetch(
         &self,
         fetch: &dyn Fetch,
         url: &str,
         head: &RequestHead,
-        keep: bool,
+        turns: &dyn Turns,
         w: &mut dyn Write,
         lead: Option<&Lead<'_>>,
         x: &mut Exchange,
@@ -245,6 +259,7 @@ impl Cache {
         x.served = Served::Missed;
         let headers = upstream_headers(&head.headers);
         let sent = fetch.send(Request { method: &head.method, url, headers: &headers, body: Body::Empty, private: false });
+        let keep = head.keep_alive() && !turns.closing();
         let mut resp = match sent {
             Ok(resp) => resp,
             Err(e) => return failed(url, &e, keep, w, x),
@@ -303,12 +318,12 @@ fn hash_file(path: &Path) -> io::Result<(u64, String)> {
     }
 }
 
-pub fn pass_through<S: Read + Write>(fetch: &dyn Fetch, host: &str, conn: &mut BufReader<S>, log: &mut dyn FnMut(&Exchange)) {
-    serve_each(conn, log, |head, conn| {
+pub fn pass_through<S: Read + Write>(fetch: &dyn Fetch, host: &str, conn: &mut BufReader<S>, turns: &dyn Turns, log: &mut dyn FnMut(&Exchange)) {
+    serve_each(conn, turns, log, |head, conn| {
         let path = head.target.path().to_string();
         let url = format!("https://{host}{path}");
         let mut x = Exchange { method: head.method.clone(), path, status: 0, served: Served::Passed, reason: None, keep: false };
-        match pass(fetch, &url, head, conn, &mut x) {
+        match pass(fetch, &url, head, conn, turns, &mut x) {
             Ok(keep) => x.keep = keep,
             Err(e) => {
                 x.reason.get_or_insert_with(|| e.to_string());
@@ -320,11 +335,16 @@ pub fn pass_through<S: Read + Write>(fetch: &dyn Fetch, host: &str, conn: &mut B
 
 fn serve_each<S: Read + Write>(
     conn: &mut BufReader<S>,
+    turns: &dyn Turns,
     log: &mut dyn FnMut(&Exchange),
     mut one: impl FnMut(&RequestHead, &mut BufReader<S>) -> Exchange,
 ) {
+    let mut first = true;
     loop {
-        let head = match head::read_head(conn) {
+        if !std::mem::take(&mut first) && !turns.next(conn) {
+            return;
+        }
+        let mut head = match head::read_head(conn) {
             Ok(Some(head)) => head,
             Ok(None) => return,
             Err(e) => {
@@ -344,9 +364,12 @@ fn serve_each<S: Read + Write>(
                 return;
             }
         };
+        if turns.closing() {
+            head.headers.push(Header { name: "Connection".into(), value: b"close".to_vec() });
+        }
         let x = one(&head, conn);
         log(&x);
-        if !x.keep || conn.get_mut().flush().is_err() {
+        if !x.keep || conn.get_mut().flush().is_err() || turns.closing() {
             return;
         }
     }
@@ -370,7 +393,14 @@ fn fillable(resp: &Response, max: u64) -> bool {
         }
 }
 
-fn pass<S: Read + Write>(fetch: &dyn Fetch, url: &str, head: &RequestHead, conn: &mut BufReader<S>, x: &mut Exchange) -> io::Result<bool> {
+fn pass<S: Read + Write>(
+    fetch: &dyn Fetch,
+    url: &str,
+    head: &RequestHead,
+    conn: &mut BufReader<S>,
+    turns: &dyn Turns,
+    x: &mut Exchange,
+) -> io::Result<bool> {
     if head.expect_continue {
         conn.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         conn.get_mut().flush()?;
@@ -383,7 +413,7 @@ fn pass<S: Read + Write>(fetch: &dyn Fetch, url: &str, head: &RequestHead, conn:
         Framing::Chunked => Body::Chunked(&mut body),
     };
     let sent = fetch.send(Request { method: &head.method, url, headers: &headers, body: req_body, private: false });
-    let keep = head.keep_alive() && body.is_done();
+    let keep = head.keep_alive() && body.is_done() && !turns.closing();
     let w = conn.get_mut();
     match sent {
         Ok(resp) => {

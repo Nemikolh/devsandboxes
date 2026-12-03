@@ -28,14 +28,42 @@ The one exception is a forced hello, honored only from a local client of
 the daemon's uid, sent after installing the [pinned fleet
 build](#pinned-fleet-build). The user service restarts on failure only.
 
+The two daemons overlap only on streams already open. The old one gives
+up its start lock, socket, forward ports, links, host poll and
+publisher before any open stream ends, so the successor starts at once
+and takes every new one; what it keeps (a lame duck) is the bridges
+carrying an open broker connection, endpoint stream or terminal session,
+told `Caps(0)` so the helper opens nothing new on them, and its channels,
+until they end or `LAME_DUCK_MAX` (10 min) passes. A state-writing
+control op in flight (`ensure`, `stop`, `rm`, `done`) finishes before the
+start lock goes, its reply flushed to the helper, within
+`SETTLE_TIMEOUT` (4 s, its own budget after the drain); one that outlasts
+it keeps the lock until the process, exiting at once, ends.
+
 - Why: users upgrade while a daemon runs; the upgrade takes effect at
-  the next command, no stale semantics, no manual restart.
+  the next command, no stale semantics, no manual restart. An upgrade
+  mustn't cut a model's streamed answer, a long push or an agent's
+  endpoint session, and the helper already keeps several bridges and
+  routes each new stream by the host's caps, so the overlap stays inside
+  open streams: forward ports, links, the poll and notify (`inbox.json`)
+  keep one owner, and so does the control lock (`dispatch_control`'s, one
+  per process), as no state-writing op runs once the successor can start.
 - Rejected: restarting by hand: error-prone; semver only: a rebuilt dev
   binary never takes over; a local daemon handing off a remote one: the
   remote isn't the caller's to restart; `Restart=always`: a handoff
-  exits 0 and would respawn the stale binary.
+  exits 0 and would respawn the stale binary; cutting open streams at the
+  drain (the old rule, no overlap at all): every upgrade broke what was
+  in flight and the tools had to retry; the successor adopting the old
+  bridges' streams: they are mux state in the old process, not fds; a
+  lame duck without a bound: an old binary lingering for good; releasing
+  the lock with a state-writing op still running: its CLI's retry reaches
+  the successor, whose control lock is free, and two `ensure`s of one
+  instance run at once; waiting it out with no bound: an `ensure` may
+  build an image while every client's start waits on the lock.
 - Code: `exe::own_build_stamp`, `exe::devsandbox`,
-  `serve::proto::Version`, `serve::install`
+  `serve::proto::Version`, `serve::install`, `serve::daemon::lame_duck`,
+  `serve::host::Host::quiesce`, `devsbd::bridge::Bridges::shed`,
+  `devsbd::bridge::Bridges::settle_writes`
 
 ## Verbs as subprocesses
 

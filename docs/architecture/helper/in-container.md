@@ -165,14 +165,18 @@ file: nothing to do. A file that doesn't parse is logged and ignored.
 - **Listeners**: each `listen` binds `127.0.0.1:<port>` (a failure is
   logged and skips that port). Each connection gets a thread: it waits up
   to `HOLD` (1 s) for a bridge whose host serves `HTTP_PROXY`, like agent
-  clients, then becomes an `Open(HTTP_PROXY)` on it with the listener's
+  clients, or up to `GAP_HOLD` (5 s) while an attached bridge's host
+  served it and no longer does (a draining host's `Caps(0)`, its successor
+  not attached yet: `Bridges::route_held`, `daemon::in_gap`), then becomes
+  an `Open(HTTP_PROXY)` on it with the listener's
   `ProxyHeader` (`base-url <upstream> <port>`) as the stream's first bytes
   (`broker::open`, over `Mux::open_flow`), the client's bytes relayed
   after it, flow-controlled, once the host sends `Accept`. A host refusing
-  for capacity (`proto::REFUSED_BUSY`) is retried on a new stream id,
+  busy (`proto::REFUSED_BUSY`: its capacity, or a draining host's late
+  open) is retried on a new stream id on the bridge routed again,
   backing off 25 ms doubling to 250 ms (`BUSY_BACKOFF`,
   `MAX_BUSY_BACKOFF`), for up to `BUSY_WAIT` (5 s). No such bridge → a
-  fixed `503 Service Unavailable` (`broker::refuse`); any other refusal, no
+  fixed `503 Service Unavailable` (`broker::NO_HOST_BODY`); any other refusal, no
   answer within `ACCEPT_TIMEOUT` (10 s), or still busy after `BUSY_WAIT` →
   a `503` whose body says which (`broker::refused_body`).
   The one `listen <port> lfs` line (an instance whose claim pins `lfs`)

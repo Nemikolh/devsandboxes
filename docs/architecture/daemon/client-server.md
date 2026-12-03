@@ -95,8 +95,10 @@ into that socket's (or command's stdio) byte stream
   channel (a holder, like a link's `PTY` stream).
 - The splice copies both ways: each side's EOF reaches the other as a
   half-close, a failed read or write (a side gone) shuts both, and the
-  stream ends once both directions have. A daemon exit drops the
-  bridges, which ends it too.
+  stream ends once both directions have. The stream holds its bridge's
+  `Link` (`Link::hold`), so a drain keeps that bridge and the splice for
+  the daemon's lame duck ([Drain](role.md#drain)): the stream outlives a
+  handoff, up to `LAME_DUCK_MAX`.
 - One `serve.log` line per open and per refusal: `<connection>:
   endpoint.open <name> of <instance>, caller user`, or `refused …: <why>`;
   a wake adds `…: starting <instance> for it` (and the verb's own lines),

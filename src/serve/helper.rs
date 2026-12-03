@@ -23,7 +23,9 @@
 //! Endpoint streams ([`HelperClient::open_endpoint`]) take the same link but
 //! no lane: each is one connection to an in-container socket (or one spawned
 //! command, on a helper with `caps::ENDPOINT_COMMAND`), held as long as its
-//! client, not a call.
+//! client, not a call. Each endpoint stream and each call with input (a
+//! terminal session) holds its link (`Link::hold`) while open, so a draining
+//! daemon keeps that bridge for it.
 //!
 //! Also the internal `helper.call` API method ([`parse`], [`serve`]): a held
 //! request like a verb, the call's records relayed as `helper.record`
@@ -219,8 +221,10 @@ impl HelperClient {
         let slot = self.acquire(container, abandoned).map_err(logged)?;
         let link = self.usable(container).map_err(logged)?;
         let (tx, closed) = mpsc::channel();
+        let held = input.then(|| link.hold());
         let (stream, mut conn) = link
             .open_rpc(move |reason| {
+                drop(held);
                 let _ = tx.send(reason);
             })
             .map_err(|e| logged(CallError::Io(e)))?;
@@ -300,9 +304,11 @@ impl HelperClient {
             return Err(EndpointError::Io(io::Error::new(io::ErrorKind::InvalidInput, why)));
         }
         let (tx, closed) = mpsc::channel();
+        let held = link.hold();
         let (stream, conn) = link
             .mux
             .open_host(channel::ENDPOINT, move |reason| {
+                drop(held);
                 let _ = tx.send(reason);
             })
             .map_err(EndpointError::Io)?;
@@ -696,7 +702,7 @@ pub(crate) mod tests {
             std::thread::spawn(move || daemon.serve(d_r, |_, _| Err("")));
             let h = Arc::clone(&host);
             std::thread::spawn(move || h.serve(h_r, |_, _| Err("")));
-            self.0.lock().unwrap().insert(container.to_string(), Link { mux: host, caps, attach });
+            self.0.lock().unwrap().insert(container.to_string(), Link { mux: host, caps, attach, held: Arc::default() });
         }
     }
 
@@ -887,6 +893,37 @@ pub(crate) mod tests {
 
         let Err(EndpointError::Refused(why)) = c.open_endpoint("c1", &socket("/run/nope.sock")) else { panic!("not refused") };
         assert_eq!(why, "no such socket (/run/nope.sock)");
+    }
+
+    #[test]
+    fn endpoint_streams_and_calls_with_input_hold_their_link_while_open() {
+        use std::io::{Read, Write};
+        let (c, fake) = client(4);
+        fake.add("c1", caps::RPC | caps::ENDPOINT, 1, respond);
+        let held = fake.link("c1").unwrap().held;
+        let count = || held.load(Ordering::SeqCst);
+        let settled = |n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while count() != n {
+                assert!(Instant::now() < deadline, "held {} streams, not {n}", count());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let mut conn = c.open_endpoint("c1", &socket("/run/echo.sock")).unwrap();
+        assert_eq!(count(), 1);
+        assert!(matches!(c.open_endpoint("c1", &socket("/run/nope.sock")), Err(EndpointError::Refused(_))));
+        settled(1);
+        let (call, input) = c.call_with_input("c1", "cat", no(), no(), "control_plane", &|| false).unwrap();
+        assert_eq!(count(), 2);
+        let mut plain = c.call("c1", "echo", no(), no(), "cli", &|| false).unwrap();
+        assert_eq!(count(), 2, "a call without input isn't held");
+        while plain.next().unwrap().is_some() {}
+        drop((input, call));
+        settled(1);
+        conn.write_all(b"ping").unwrap();
+        conn.shutdown(Shutdown::Write).unwrap();
+        conn.read_to_end(&mut Vec::new()).unwrap();
+        settled(0);
     }
 
     fn socket(path: &str) -> endpoint::Request {

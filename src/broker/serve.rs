@@ -19,6 +19,12 @@
 //! too: each request's handle forwarded to its stored `href` with its
 //! stored header. Every request leaves one `access.log` line.
 //!
+//! A drain ([`Broker::drain`], the daemon's lame duck) closes every
+//! connection waiting between requests; a request in flight is answered
+//! with `Connection: close` (unless its answer is already out) and is its
+//! connection's last, package cache connections included (their
+//! `packages::Turns`).
+//!
 //! An intercepted connection to a package cache host the instance binds and
 //! no claim takes (`policy::admit_connect`) is handed, over the same TLS,
 //! to the package cache ([`super::packages`]) instead: no policy, no
@@ -54,7 +60,7 @@
 //! never makes a store; a failed load or open is retried.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -119,6 +125,29 @@ pub struct Service {
     notify: Notify,
     popups: Mutex<crate::devsbd::desktop::RateLimit>,
     asks: Arc<Registry>,
+    lulls: Mutex<Lulls>,
+}
+
+struct Lull<'a> {
+    service: &'a Service,
+    socket: Option<&'a Arc<UnixStream>>,
+}
+
+impl packages::Turns for Lull<'_> {
+    fn next(&self, conn: &mut dyn BufRead) -> bool {
+        self.service.next_request(conn, self.socket)
+    }
+
+    fn closing(&self) -> bool {
+        self.service.draining()
+    }
+}
+
+#[derive(Default)]
+struct Lulls {
+    draining: bool,
+    idle: HashMap<u64, Arc<UnixStream>>,
+    next: u64,
 }
 
 enum Wire {
@@ -195,6 +224,7 @@ impl Service {
                 crate::devsbd::desktop::notify_desktop(subject, &popup);
             }),
             popups: Mutex::default(),
+            lulls: Mutex::default(),
         })
     }
 
@@ -333,8 +363,9 @@ impl Service {
         Some((Wire::Tls(Box::new(tls)), cache))
     }
 
-    fn serve_packages(&self, caller: &Caller, host: &str, wire: Wire) {
+    fn serve_packages(&self, caller: &Caller, host: &str, wire: Wire, socket: Option<&Arc<UnixStream>>) {
         let mut conn = BufReader::new(wire);
+        let lull = Lull { service: self, socket };
         let fetch = Dial { upstream: &self.upstream, authorities: &self.authorities, private_hosts: &self.private_hosts };
         match self.packages() {
             Ok(cache) => {
@@ -342,11 +373,11 @@ impl Service {
                     let state = State::load_at(&self.state).ok()?;
                     peers(state.instances.get(&caller.instance).filter(|i| i.instance_id == caller.instance_id)?)
                 });
-                cache.serve(&fetch, peer.as_ref(), host, &mut conn, &mut |x| self.log_exchange(caller, x, None))
+                cache.serve(&fetch, peer.as_ref(), host, &mut conn, &lull, &mut |x| self.log_exchange(caller, x, None))
             }
             Err(why) => {
                 let why = format!("uncached, no package store: {why}");
-                packages::pass_through(&fetch, host, &mut conn, &mut |x| self.log_exchange(caller, x, Some(&why)))
+                packages::pass_through(&fetch, host, &mut conn, &lull, &mut |x| self.log_exchange(caller, x, Some(&why)))
             }
         }
         let _ = conn.get_mut().flush();
@@ -375,8 +406,40 @@ impl Service {
         }
     }
 
+    fn draining(&self) -> bool {
+        self.lulls.lock().unwrap_or_else(|e| e.into_inner()).draining
+    }
+
+    fn read_head(&self, conn: &mut Conn) -> io::Result<Option<RequestHead>> {
+        let mut read = head::read_head(conn);
+        if self.draining()
+            && let Ok(Some(head)) = &mut read
+        {
+            head.headers.push(Header { name: "Connection".into(), value: b"close".to_vec() });
+        }
+        read
+    }
+
+    fn next_request(&self, conn: &mut dyn BufRead, socket: Option<&Arc<UnixStream>>) -> bool {
+        let id = {
+            let mut lulls = self.lulls.lock().unwrap_or_else(|e| e.into_inner());
+            if lulls.draining {
+                return false;
+            }
+            lulls.next += 1;
+            let id = lulls.next;
+            if let Some(socket) = socket {
+                lulls.idle.insert(id, Arc::clone(socket));
+            }
+            id
+        };
+        let more = conn.fill_buf().is_ok_and(|b| !b.is_empty());
+        self.lulls.lock().unwrap_or_else(|e| e.into_inner()).idle.remove(&id);
+        more
+    }
+
     fn request(&self, caller: &Caller, header: &ProxyHeader, conn: &mut Conn) -> io::Result<bool> {
-        let read = head::read_head(conn);
+        let read = self.read_head(conn);
         let state = State::load_at(&self.state);
         let shape = state.as_ref().ok().and_then(|s| claim_shape(s, caller, header));
         let mut line = self.line(caller);
@@ -906,7 +969,7 @@ impl Service {
         line.status = resp.status;
         let respond = Respond {
             http10: head.version == Version::Http10,
-            keep,
+            keep: keep && !self.draining(),
             outside: strip.is_some(),
             secrets: secrets.as_ref(),
             listeners: &cx.listeners,
@@ -987,7 +1050,7 @@ impl Service {
 
 impl Service {
     fn lfs_request(&self, caller: &Caller, listener: u16, conn: &mut Conn) -> io::Result<bool> {
-        let read = head::read_head(conn);
+        let read = self.read_head(conn);
         let mut line = Line { route: "lfs".into(), ..self.line(caller) };
         let head = match read {
             Ok(Some(h)) => h,
@@ -1115,7 +1178,7 @@ impl Service {
         let secrets = transfer_secrets(e);
         let respond = Respond {
             http10: head.version == Version::Http10,
-            keep,
+            keep: keep && !self.draining(),
             outside: false,
             secrets: Some(&secrets),
             listeners: &[],
@@ -1227,28 +1290,38 @@ impl Target<'_> {
 
 impl Broker for Service {
     fn serve(&self, caller: &Caller, header: ProxyHeader, stream: UnixStream) {
+        let socket = stream.try_clone().ok().map(Arc::new);
         let (header, wire) = match header {
             ProxyHeader::Intercept { host, port } => {
                 let host = intercept::fold(&host);
                 let Some((wire, cache)) = self.open_intercept(caller, &host, port, stream) else { return };
                 if cache {
-                    return self.serve_packages(caller, &host, wire);
+                    return self.serve_packages(caller, &host, wire, socket.as_ref());
                 }
                 (ProxyHeader::Intercept { host, port }, wire)
             }
             base => (base, Wire::Plain(stream)),
         };
         let mut conn = BufReader::new(wire);
-        loop {
+        let mut first = true;
+        while std::mem::take(&mut first) || self.next_request(&mut conn, socket.as_ref()) {
             let keep = match header {
                 ProxyHeader::Lfs { listener } => self.lfs_request(caller, listener, &mut conn),
                 _ => self.request(caller, &header, &mut conn),
             };
-            if conn.get_mut().flush().is_err() || !matches!(keep, Ok(true)) {
+            if conn.get_mut().flush().is_err() || !matches!(keep, Ok(true)) || self.draining() {
                 break;
             }
         }
         conn.into_inner().close();
+    }
+
+    fn drain(&self) {
+        let mut lulls = self.lulls.lock().unwrap_or_else(|e| e.into_inner());
+        lulls.draining = true;
+        for socket in lulls.idle.values() {
+            let _ = socket.shutdown(std::net::Shutdown::Read);
+        }
     }
 }
 

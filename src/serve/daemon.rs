@@ -8,12 +8,19 @@
 //!   replaces; `None` is the production default.
 //! - Exit (idle, handoff, `shutdown`) goes in this order: listener closed
 //!   and socket removed (so a handoff or shutdown reply is only read once
-//!   nothing answers), `closing` to subscribers, read side of every
-//!   connection shut down and up to [`DRAIN_TIMEOUT`] waited; then each part
-//!   stops before what it calls through (agent routes, routes, publisher,
-//!   machine links), then the [`Host`] bridges and the forward [`Registry`];
-//!   the start lock goes last, so a successor never binds or bridges while
-//!   this one drains.
+//!   nothing answers), `closing` to subscribers, held asks released, the
+//!   [`Host`] poll stopped and its bridges quiesced (no new stream reaches
+//!   them), read side of every connection shut down and up to
+//!   [`DRAIN_TIMEOUT`] waited; then each part stops before what it calls
+//!   through (agent routes, routes, publisher, machine links), then the
+//!   forward [`Registry`]. State-writing control ops in flight get their
+//!   own [`SETTLE_TIMEOUT`]: one still running then returns at once
+//!   and leaks the start lock to the process's end, so no successor writes
+//!   beside it. Then the bridges with no open stream go, the [`Host`]'s
+//!   other threads are joined, and the start lock goes, so a successor
+//!   binds only once this one holds nothing but open streams. A lame duck
+//!   carries those (the kept bridges', its channels) until they end or
+//!   [`Options::lame_duck_max`] passes.
 //! - A drain sets `draining` first, so a verb's connection ending is not a
 //!   hang-up: the verb keeps running and the successor adopts it by its spool
 //!   files. A verb forwarded to a machine has no spool here and is cut.
@@ -49,6 +56,7 @@ use super::endpoint::{self, Listener, Stream};
 use super::fleet::{self, lent};
 use super::forwards::{self, Registry};
 use super::host::{Host, Observers, Waker};
+use crate::devsbd::bridge::Bridges;
 use super::idle::{self, Decision, Holders};
 use super::machines::{self, forward as fwd, link, service, ssh::{self, Dial}};
 use super::endpoint_open;
@@ -61,6 +69,8 @@ use crate::inbox::ops;
 
 const TICK: Duration = Duration::from_millis(100);
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub const LAME_DUCK_MAX: Duration = Duration::from_secs(10 * 60);
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(4);
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 const LOCK_POLL: Duration = Duration::from_millis(50);
 const WATCH: Duration = Duration::from_millis(500);
@@ -93,7 +103,12 @@ pub struct Options {
     pub open_here: Option<opens::OpenHere>,
     pub pin_builds: bool,
     pub packages: Option<PathBuf>,
+    pub lame_duck_max: Duration,
+    pub settle_timeout: Duration,
+    pub host_seam: Option<HostSeam>,
 }
+
+pub type HostSeam = Arc<Mutex<Option<Host>>>;
 
 pub type HostAgent = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
@@ -136,6 +151,9 @@ impl Options {
             open_here: None,
             pin_builds: true,
             packages: None,
+            lame_duck_max: LAME_DUCK_MAX,
+            settle_timeout: SETTLE_TIMEOUT,
+            host_seam: None,
         }
     }
 }
@@ -173,7 +191,7 @@ pub fn serve(socket_dir: Option<PathBuf>, keep_alive: bool) -> Result<()> {
 
 pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     endpoint::ensure_private_dir(dir)?;
-    let Some(_lock) = acquire_lock(dir)? else {
+    let Some(lock) = acquire_lock(dir)? else {
         return Ok(Exit::AlreadyRunning);
     };
     let inbox = match &opts.inbox {
@@ -398,7 +416,8 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         opens::open_here(opens::forwarder(registry.as_ref().map(Registry::handle)), log, Arc::clone(&on_open_done))
     });
     let _ = shared.open_here.set(Arc::clone(&open_here));
-    let host = opts.host.then(|| {
+    let seamed = opts.host_seam.as_ref().and_then(|h| h.lock().unwrap_or_else(|e| e.into_inner()).take());
+    let mut host = opts.host.then(|| {
         let shared = Arc::clone(&shared);
         let asks = Arc::clone(&shared.asks);
         let sync = registry.as_ref().map(Registry::handle);
@@ -449,7 +468,8 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             asks,
             peers,
         )
-    });
+    })
+    .or(seamed);
     if let Some(host) = &host {
         let _ = shared.bridges.set(host.waker());
     }
@@ -492,15 +512,51 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         Exit::Shutdown => "shutdown",
         _ => "idle",
     });
+    shared.asks.drain();
+    let mut bridges = host.as_mut().and_then(Host::quiesce);
     shared.drain(DRAIN_TIMEOUT);
     drop(watcher);
     drop(agent_routes);
     drop(routes);
     drop(publisher);
     drop(links);
-    drop(host);
     drop(registry);
+    let settle_by = Instant::now() + opts.settle_timeout;
+    if !bridges.as_ref().is_none_or(|b| b.settle_writes(settle_by)) {
+        let writing = bridges.as_ref().map_or(0, Bridges::writing);
+        log(&format!("drain: {writing} state-writing control op(s) still running; exiting now, the start lock held until the process ends"));
+        std::mem::forget(lock);
+        return Ok(exit);
+    }
+    let kept = bridges.as_mut().map_or(0, |b| b.shed());
+    drop(host);
+    drop(lock);
+    let open = || (bridges.as_ref().map_or(0, |b| b.open_streams()), shared.channels.load(Ordering::SeqCst));
+    lame_duck(open, kept, opts.lame_duck_max);
+    drop(bridges);
     Ok(exit)
+}
+
+fn lame_duck(open: impl Fn() -> (usize, usize), bridges: usize, max: Duration) {
+    let (streams, channels) = open();
+    if streams + channels == 0 {
+        return;
+    }
+    log(&format!(
+        "lame duck: {bridges} bridge(s) kept for {streams} open stream(s), {channels} channel(s) open; exiting when they end, at most in {}s",
+        max.as_secs()
+    ));
+    let deadline = Instant::now() + max;
+    loop {
+        let (streams, channels) = open();
+        if streams + channels == 0 {
+            return log("lame duck: the last kept stream ended");
+        }
+        if Instant::now() >= deadline {
+            return log(&format!("lame duck: {}s passed, cutting {streams} bridge stream(s) and {channels} channel(s)", max.as_secs()));
+        }
+        std::thread::sleep(TICK);
+    }
 }
 
 fn lock_control_plane(control_plane: &Mutex<fleet::member::ControlPlane>) -> std::sync::MutexGuard<'_, fleet::member::ControlPlane> {
@@ -3181,6 +3237,9 @@ pub(crate) mod tests {
             open_here: Some(Arc::new(|_| {})),
             pin_builds: false,
             packages: Some(std::env::temp_dir().join(format!("dsv-packages-{}", std::process::id()))),
+            lame_duck_max: LAME_DUCK_MAX,
+            settle_timeout: SETTLE_TIMEOUT,
+            host_seam: None,
         }
     }
 
@@ -3260,6 +3319,128 @@ pub(crate) mod tests {
         let mut buf = [0u8; 1];
         assert_eq!(idle_client.read(&mut buf).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    pub(crate) fn hosting(bridges: Vec<(String, crate::devsbd::bridge::Bridge)>) -> Option<HostSeam> {
+        Some(Arc::new(Mutex::new(Some(Host::holding(Bridges::holding(bridges, None))))))
+    }
+
+    fn settle(what: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_lame_duck_keeps_the_bridge_carrying_a_broker_stream_and_exits_after_it() {
+        use crate::devsbd::bridge::tests::{open_proxied, proxied_bridge};
+        let dir = scratch("lame-bridge");
+        let (busy, busy_end) = proxied_bridge();
+        let (idle, idle_end) = proxied_bridge();
+        let mut stream = open_proxied(&busy_end, 1);
+        stream.write_all(b"first ").unwrap();
+        settle("the proxied stream never counted", || busy.open_streams() == 1);
+        let old = spawn_daemon(&dir, Options { host_seam: hosting(vec![("busy".into(), busy), ("idle".into(), idle)]), ..opts(1, 60_000) });
+        let (_newer, newer) = hello_at(&dir, &v(2));
+        assert!(matches!(newer, Hello::Handoff), "{newer:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while busy_end.caps.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("no Caps(0) at the drain") != 0 {}
+        idle_end.ended.recv_timeout(Duration::from_secs(10)).expect("the bridge with no open stream is dropped");
+
+        let successor = spawn_daemon(&dir, opts(2, 300));
+        let (conn, hello) = hello_at(&dir, &v(2));
+        assert!(matches!(&hello, Hello::Ready(r) if r.build == 2), "{hello:?}");
+        assert!(!old.is_finished(), "the lame duck waits for the broker stream");
+        stream.write_all(b"still").unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"FIRST STILL");
+        assert_eq!(old.join().unwrap().unwrap(), Exit::Handoff);
+        busy_end.ended.recv_timeout(Duration::from_secs(5)).expect("dropped once the lame duck exits");
+        drop(conn);
+        assert_eq!(successor.join().unwrap().unwrap(), Exit::Idle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_state_writing_control_op_keeps_the_start_lock_until_its_reply_is_out() {
+        use crate::devsbd::bridge::tests::{controlled_bridge, send_control};
+        use crate::devsbd::control::{Op, Request, Response, Status};
+        let dir = scratch("lame-control");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let control: crate::devsbd::bridge::ControlHandler = Arc::new(move |_: &str, _: &Request| {
+            let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            Response::new(Status::Ok, "ensured")
+        });
+        let (bridge, end) = controlled_bridge(control);
+        let mut ensure = send_control(&end, 1, &Request { key: Some("pr-1".into()), ..Request::new(Op::Ensure) });
+        settle("the ensure never counted", || bridge.writing() == 1);
+        let old = spawn_daemon(&dir, Options { host_seam: hosting(vec![("c".into(), bridge)]), ..opts(1, 60_000) });
+        let (_newer, newer) = hello_at(&dir, &v(2));
+        assert!(matches!(newer, Hello::Handoff), "{newer:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        let locked = || File::open(endpoint::lock_path(&dir)).unwrap().try_lock().is_err();
+        assert!(locked(), "the start lock is held while the ensure runs");
+        release.send(()).unwrap();
+        let mut reply = Vec::new();
+        ensure.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"status ok\nbody ensured\n");
+        assert_eq!(old.join().unwrap().unwrap(), Exit::Handoff);
+        assert!(!locked());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lame_duck_cuts_its_streams_at_its_bound() {
+        use crate::devsbd::bridge::tests::{open_proxied, proxied_bridge};
+        let dir = scratch("lame-bound");
+        let max = Duration::from_millis(300);
+        let (busy, busy_end) = proxied_bridge();
+        let _stream = open_proxied(&busy_end, 1);
+        settle("the proxied stream never counted", || busy.open_streams() == 1);
+        let old = spawn_daemon(&dir, Options { host_seam: hosting(vec![("busy".into(), busy)]), lame_duck_max: max, ..opts(1, 60_000) });
+        drop(hello_at(&dir, &v(1)));
+        let started = Instant::now();
+        let (_newer_conn, newer) = hello_at(&dir, &v(2));
+        assert!(matches!(newer, Hello::Handoff), "{newer:?}");
+        assert_eq!(old.join().unwrap().unwrap(), Exit::Handoff);
+        assert!(started.elapsed() >= max, "lingered for the bound");
+        busy_end.ended.recv_timeout(Duration::from_secs(5)).expect("its stream cut at the bound");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_control_op_outlasting_the_settle_exits_at_once_and_keeps_the_start_lock() {
+        use crate::devsbd::bridge::tests::{controlled_bridge, open_proxied, proxied_bridge, send_control};
+        use crate::devsbd::control::{Op, Request, Response, Status};
+        let dir = scratch("lame-forget");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let control: crate::devsbd::bridge::ControlHandler = Arc::new(move |_: &str, _: &Request| {
+            let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            Response::new(Status::Ok, "late")
+        });
+        let (writer, end) = controlled_bridge(control);
+        let _ensure = send_control(&end, 1, &Request { key: Some("pr-1".into()), ..Request::new(Op::Ensure) });
+        settle("the ensure never counted", || writer.writing() == 1);
+        let (busy, busy_end) = proxied_bridge();
+        let _stream = open_proxied(&busy_end, 1);
+        settle("the proxied stream never counted", || busy.open_streams() == 1);
+        let settle_timeout = Duration::from_millis(200);
+        let host_seam = hosting(vec![("c".into(), writer), ("busy".into(), busy)]);
+        let old = spawn_daemon(&dir, Options { host_seam, settle_timeout, ..opts(1, 60_000) });
+        let (_newer, newer) = hello_at(&dir, &v(2));
+        assert!(matches!(newer, Hello::Handoff), "{newer:?}");
+        let started = Instant::now();
+        assert_eq!(old.join().unwrap().unwrap(), Exit::Handoff);
+        assert!(started.elapsed() < Duration::from_secs(3), "no lame duck for the open broker stream");
+        busy_end.ended.recv_timeout(Duration::from_secs(5)).expect("its stream is cut");
+        assert!(File::open(endpoint::lock_path(&dir)).unwrap().try_lock().is_err(), "the start lock stays with the process");
+        release.send(()).unwrap();
     }
 
     #[test]
@@ -4740,6 +4921,7 @@ pub(crate) mod tests {
     #[test]
     fn a_starting_daemon_waits_out_a_draining_one() {
         assert!(LOCK_WAIT > DRAIN_TIMEOUT);
+        assert!(LOCK_WAIT > DRAIN_TIMEOUT + SETTLE_TIMEOUT, "a successor outwaits the drain and the control ops' settle");
     }
 
     #[test]

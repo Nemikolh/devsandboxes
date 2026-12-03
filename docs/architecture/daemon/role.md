@@ -149,14 +149,39 @@ at each pass of the loop).
 
 Idle exit, handoff and `shutdown` share one exit path (`daemon::run`):
 listener and socket go, subscribers get `closing` (`reason`: `handoff`,
-`shutdown`, `idle`), `Shared::drain` drains the permission requests first
-(held calls and `access wait` answered `pending`,
-[broker](../credentials/broker.md#permission-requests)), connections drain up
-to `DRAIN_TIMEOUT` (5 s), then the
-machine links stop (ssh killed), then the bridges (`Host` dropped), then
-the forwards, and the start lock last, so a successor never overlaps
-bridges or forward ports. Attach-only connections are cut and never
-waited on. Local verbs in flight don't hold the drain and aren't
+`shutdown`, `idle`), the permission requests drain (`Registry::drain`:
+held calls and `access wait` answered `pending`,
+[broker](../credentials/broker.md#permission-requests)), the host poll
+stops and every bridge is quiesced (`Host::quiesce`: `Caps(0)`, so the
+helper opens no new stream on it, and the broker drained;
+[bridges](../helper/bridges.md#a-draining-daemons-bridges)), connections
+drain up to `DRAIN_TIMEOUT` (5 s, `Shared::drain`), then the machine
+links stop (ssh killed), then the forwards. State-writing control ops in
+flight are waited for, up to `SETTLE_TIMEOUT` (4 s, so the drain and the
+settle stay under a successor's `LOCK_WAIT`; `Bridges::settle_writes`); one
+still running then makes the process exit at once, cutting everything,
+with the start lock held until it has, so no successor runs a control op
+beside it (`drain: <n> state-writing control op(s) still running …` in
+`serve.log`). Otherwise the bridges carrying no open stream go
+(`Bridges::shed`), the autostart and update threads are joined (`Host`
+dropped), then the start lock: a successor can start now, and never
+overlaps this one's forward ports, links, poll, publisher or control
+writes. Attach-only connections are cut and never waited on.
+
+What's left is a lame duck: the kept bridges' open streams (broker
+connections, endpoint streams, terminal sessions) and this process's
+channels (`Shared::spawn_channel`: endpoint splices, `PTY`, `TUNNEL` and
+other fleet channels taken over from serve.sock) run to their end. The
+process exits when the last one ends or `LAME_DUCK_MAX` (10 min) passes,
+cutting the rest, whichever is first (`daemon::lame_duck`), and only then
+drops the kept bridges. `serve.log` says `lame duck: <n> bridge(s) kept
+for <streams> open stream(s), <channels> channel(s) open; …` at its start
+and `the last kept stream ended` or `<secs>s passed, cutting …` at its
+end; nothing kept, no lame duck. Every exit goes through it, `shutdown`
+and the idle exit as well as a handoff, each bounded by `LAME_DUCK_MAX`
+(an idle exit rarely keeps anything: a running claim's instance is a
+holder). Each lame duck has its own bound, so a second handoff while one
+lingers adds a second, as bounded. Local verbs in flight don't hold the drain and aren't
 cancelled; the successor adopts them ([verbs.md](verbs.md)). A
 non-`detach` verb forwarded to a machine is the exception: killing its ssh
 cancels it on the remote ([machines.md](machines.md)). Ad-hoc forwards
