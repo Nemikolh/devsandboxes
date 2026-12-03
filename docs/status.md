@@ -22,12 +22,6 @@ limitation means editing this file in the same commit.
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
 
-- **daemon** (handoff): upgrades and restarts keep open streams. Built:
-  asks persisted across daemons, a draining daemon's bridges kept for
-  their open streams (its lame duck), the helper's listening sockets
-  passed to its successor (the old helper a lame duck too). Open: the
-  service manager's restart, fleet links' routed streams.
-  → [plan](plans/active/drain-handoff.md)
 
 ## Planned
 
@@ -141,6 +135,13 @@ is frozen: no new work on it.
   (built, never tested there).
 
 ## Parked
+
+- **daemon** (handoff): a managed daemon's lame duck (`serve install`:
+  the successor as the unit's new main process while the lame duck leaves
+  its cgroup, `systemd-run --user --scope`, or a handoff without a
+  restart); fleet links kept for their open routed streams at a drain
+  (endpoints over the fleet, `CRED`), as bridges are.
+  → [daemon role](architecture/daemon/role.md#drain); `serve::install::manager_start`
 
 - **instances** (caches): pnpm hardlinks. The store and `node_modules` sit
   on different mounts, so pnpm copies every package into `node_modules`.

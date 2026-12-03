@@ -630,7 +630,7 @@ All clients negotiated HTTP/2 with the proxy (*Open questions*).
    id resolved by the home, a release asked only when it publishes, one
    open presence request per instance. A held call takes a broker handler
    slot of its bridge, an `access wait` a control one. Requests surviving a
-   drain: built ([drain-handoff](drain-handoff.md) step 1). Deferred, a
+   drain: built ([broker](../../architecture/credentials/broker.md#permission-requests)). Deferred, a
    [status](../../status.md#credentials) limitation: presence on pushes (4b).
 4b. `presence` on git pushes (the receive-pack commands, with
    git-gateway step 2's parsing), `approvers` (a headless home's asks
@@ -645,16 +645,6 @@ All clients negotiated HTTP/2 with the proxy (*Open questions*).
 
 ## Open questions
 
-- Handoff and restart: a drain drops the bridges within `DRAIN_TIMEOUT`
-  (5 s) so a successor never overlaps them, which cuts open broker
-  streams (a model's SSE, a long push, a held ask). Let a draining daemon
-  keep its bridges for open broker streams (bounded) while new ones go to
-  the successor's, newest bridge first, and re-attach pending asks from
-  `access.json`? In the container, an upgrade's helper takeover (`Quit`,
-  up to 3 s) drops every proxied connection, claimed or not, and refuses
-  new ones meanwhile: hand the listeners to the successor over
-  `devsbd.ctl` (`SCM_RIGHTS`) and let the old daemon finish open
-  connections, bounded, or run the proxy as its own process?
 - HTTP/2 upstream (gRPC-ish APIs) and WebSockets through intercept mode.
   The tools that offer h2 fall back to the broker's `http/1.1`-only ALPN
   (gh end to end, a client offering both in the broker's
