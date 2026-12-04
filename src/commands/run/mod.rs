@@ -678,9 +678,9 @@ pub(crate) fn materialize(
     for warning in warnings {
         notes::warn(warning);
     }
-    let volumes: Vec<String> =
+    let run_volumes: Vec<String> =
         std::iter::once(format!("{}:{workspace}", source.display())).chain(extra_mounts.iter().cloned()).collect();
-    let all_binds = binds::binds_of(&volumes, &mounts);
+    let all_binds = binds::binds_of(&run_volumes, &mounts);
     let has_claims = !feature.claims.is_empty();
     for (name, source) in &caches.global {
         notes::warn(global_cache_warning(instance, name, source, has_claims));
