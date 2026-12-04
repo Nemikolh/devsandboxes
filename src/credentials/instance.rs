@@ -285,6 +285,17 @@ pub fn mint_phantom(claim: &Claim) -> Result<String> {
     Ok(format!("{}{}", phantom_head(claim), random_base62(PHANTOM_RANDOM)?))
 }
 
+pub fn looks_like_phantom(value: &str, heads: &[String], known: &[String]) -> bool {
+    let minted = |head: &str| {
+        value.strip_prefix(head).is_some_and(|random| random.len() == PHANTOM_RANDOM && random.bytes().all(|b| BASE62.contains(&b)))
+    };
+    let builtin = super::builtin::all().iter().filter_map(|c| c.pinned.prefix.as_deref()).any(|p| value.starts_with(p));
+    let default = value.strip_prefix("dsbx_").and_then(|rest| rest.rsplit_once('_')).is_some_and(|(kind, _)| {
+        claim::check_kind(kind).is_ok() && minted(&format!("dsbx_{kind}_"))
+    });
+    builtin || default || known.iter().any(|k| k == value) || heads.iter().any(|h| !h.is_empty() && minted(h))
+}
+
 pub fn mint_incarnation() -> Result<String> {
     random_base62(PHANTOM_RANDOM)
 }

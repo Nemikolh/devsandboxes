@@ -232,17 +232,41 @@ or rule without asking: the calls it covered are asked again, nothing is lost.
 
 ## Login order
 
-`devsandbox login` approves the claim first, then asks for the login method
-(a refused claim never asks; `--yes` approves, it doesn't pick the method),
-checks the token and each `--org` slug against the claim's routes (a slug the
-token can't reach would only ever be refused upstream, and a home may be
-offline: an unreachable check warns and stores unchecked), and stores the
-secret before the claim's approval is recorded: a claim approved without a
-secret serves nothing. A broad entry's reach is agreed when it is made, so a
-re-login doesn't ask again. The paste login's token page makes a narrow token;
-a broad paste is a token at hand (`gh auth token`), so it opens no page.
+`devsandbox login` picks the claim first: a feature's (`--feature`), else
+the built-in one `--kind` or the credential's name is, else the version
+pending for the credential. It approves a feature's claim next, then asks
+for the login method (a refused claim never asks; `--yes` approves, it
+doesn't pick the method); a built-in claim has no approval step, no
+review and no question, its version recorded approved with the secret
+(`home::record_builtin`); the built-in is the one this devsandbox ships,
+picked by `--kind`, else the existing credential's kind, else the name,
+so a re-login after an upgrade records the shipped version. It then
+checks the token and each `--org` slug
+against the claim's routes (a slug the token can't reach would only ever
+be refused upstream, and a home may be offline: an unreachable check
+warns and stores unchecked), a pasted phantom refused first (a
+built-in's distinctive prefix, an exact phantom of `state.toml`, or
+exactly a minted phantom's shape: never a feature's prefix alone, which
+mimics the real token's), and stores
+the secret before the claim's approval is recorded: a claim approved
+without a secret serves nothing. A broad entry's reach is agreed when it
+is made, so a re-login doesn't ask again. The paste login's token page
+makes a narrow token; a broad paste is a token at hand (`gh auth token`),
+so it opens no page.
 
-- Code: `commands::login`
+- Why: a built-in is devsandbox's own code, so a review of it would ask
+  the user to approve devsandbox itself; what the user should know about
+  the provider (how long its tokens last, what its terms allow) is the
+  claim's `note`, shown before the paste.
+- Rejected: asking to approve a built-in like a feature's claim (a
+  question with one honest answer); the note as code per provider (it is
+  the provider's data, kept in the claim's file); the note in the
+  claim's version (a wording edit would move every instance's pinned
+  version and force rebuilds, for text the broker never enforces);
+  refusing a paste by a feature's phantom prefix or a stored phantom's
+  head (a feature picks its prefix to look like the real token, so real
+  Sentry `sntrys_` org tokens would be refused).
+- Code: `commands::login::login_at`, `credentials::instance::looks_like_phantom`
 
 ## Asks outlive their daemon
 

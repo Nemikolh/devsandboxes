@@ -23,6 +23,13 @@ limitation means editing this file in the same commit.
 - **instances** (caches): the package cache for `go` (proxy.golang.org)
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
+- **credentials** (agents): any agent's model and MCP logins through the
+  broker. Built: the `anthropic` provider claim (step 1: auth hosts
+  refused, deny by default, a feature can wire it, `devsandbox login
+  anthropic` with a pasted `setup-token`); the claude-code and zidane
+  features wiring it are still to do, outside this repo. Next: the
+  brokered login (step 2), the tool's own login going through the host.
+  → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
 
 
 ## Planned
@@ -126,11 +133,6 @@ is frozen: no new work on it.
   external orchestrator's children and waiting on its interface (see
   the order above).
   → [plan](plans/active/fleet.md); [fleet](architecture/daemon/fleet.md#routed-streams), [Fleet authority](architecture/daemon/decisions.md#fleet-authority), [Routed streams](architecture/daemon/decisions.md#routed-streams)
-- **credentials** (agents): any agent's model and MCP logins through the
-  broker, by brokered login: the tool logs in as it always does, the host
-  holds the PKCE verifier and confirms the account, the sandbox gets
-  phantoms; provider claims (`anthropic`, `chatgpt`, `mcp`) built into
-  devsandbox. → [plan](plans/active/agent-credentials.md)
 - **daemon**: Windows as a remote-only client of a machine.
   → [plan](plans/active/windows-support.md)
 - **helper**: drop the host-side `lsof` fallback for a forward's listening

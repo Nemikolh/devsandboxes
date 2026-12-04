@@ -592,9 +592,18 @@ pub(crate) fn login_at(
         ),
         _ => {}
     }
-    let candidate = match claims {
-        Some(claims) => Some(Version::of(&pick(claims, name, args.kind.as_deref())?)),
-        None => pending_one(name, existing.as_ref(), &path)?,
+    let builtin_kind = args.kind.as_deref().or(existing.as_ref().map(|e| e.kind.as_str())).unwrap_or(name);
+    let mut heads = Vec::new();
+    let (candidate, builtin) = match claims {
+        Some(claims) => {
+            let claim = pick(claims, name, args.kind.as_deref())?;
+            heads.extend(claim.wiring.phantom.prefix.clone());
+            (Some(Version::of(&claim)), crate::credentials::builtin::is_builtin(&claim.kind))
+        }
+        None => match crate::credentials::builtin::by_kind(builtin_kind).filter(|b| existing.as_ref().is_none_or(|e| e.kind == b.kind)) {
+            Some(b) => (Some(Version::of(b)), true),
+            None => (pending_one(name, existing.as_ref(), &path)?, false),
+        },
     };
     let kind = match (&candidate, &existing) {
         (Some(c), _) => c.view()?.kind,
@@ -653,7 +662,7 @@ pub(crate) fn login_at(
     let approving = candidate
         .as_ref()
         .filter(|c| existing.as_ref().and_then(|e| e.approved_claim(&c.version)).is_none());
-    if let Some(c) = approving {
+    if let Some(c) = approving.filter(|_| !builtin) {
         approve_or_refuse(term, args.yes, shown.fold(c.short()), &format!("Approve this claim for `{name}`?"))?;
     }
     if args.broad && existing.is_none() {
@@ -672,8 +681,17 @@ pub(crate) fn login_at(
         _ => login,
     };
     let page = page_of(login);
+    let note = crate::credentials::builtin::by_kind(&kind).filter(|_| builtin).and_then(|b| b.pinned.note.as_ref());
+    if let Some(note) = note {
+        term.show(&format!("note: {}\n", crate::open::printable(note)));
+    }
 
     let record = obtain(login, name, page.as_deref(), args, term, flows)?;
+    let state = crate::state::State::load_at(&data.join("state.toml")).unwrap_or_default();
+    let known: Vec<String> = state.instances.values().flat_map(|i| &i.claims).map(|c| c.phantom.clone()).collect();
+    if crate::credentials::instance::looks_like_phantom(record.access_token().expose(), &heads, &known) {
+        bail!("that's a sandbox's placeholder (a phantom), not a token: paste the real one; nothing changed");
+    }
     crate::credentials::tokens::check_accepted(pinned.tokens.as_ref(), record.access_token().expose(), &kind, args.broad)?;
     let host = pinned.upstreams.first().map_or("", |u| u.host.as_str());
     let (whose, expires_at) = match check_token(&pinned, record.access_token().expose(), flows) {
@@ -708,13 +726,21 @@ pub(crate) fn login_at(
         }
         entry.broken = None;
         entry.expires_at = expires_at.map(crate::inbox::rfc3339);
-        Ok(approving.cloned().map(|c| entry.approve(c)).unwrap_or(false))
+        let approved = match approving {
+            Some(c) if !builtin => entry.approve(c.clone()),
+            _ => false,
+        };
+        match approving.filter(|_| builtin) {
+            Some(c) => home::record_builtin(h, name, &c.claim),
+            None => Ok(approved),
+        }
     })?;
     if existing.as_ref().is_none_or(|e| e.orgs.is_empty()) && orgs.is_empty() && pinned.orgs.is_some() {
         term.show(&format!("note: {}\n", no_orgs_note(name, &path)));
     }
     let whose = whose.map(|w| format!(" as {}", crate::open::printable(&w))).unwrap_or_default();
     Ok(match (approved, approving) {
+        (true, Some(c)) if builtin => format!("logged in `{name}` ({kind}){whose}; built-in claim version {} recorded", c.short()),
         (true, Some(c)) => format!("logged in `{name}` ({kind}){whose}; claim version {} approved", c.short()),
         _ => format!("logged in `{name}` ({kind}){whose}: secret replaced"),
     })
@@ -929,6 +955,138 @@ pub(crate) mod tests {
         assert_eq!(home::load(&home::path(&data)).unwrap(), h, "the entry untouched");
         let err = login_at(&data, &a, None, &mut Script::new(false, &[], Some("x"))).unwrap_err().to_string();
         assert!(err.contains("its profiles are `profiles` in"), "{err}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    const OAT: &str = "sk-ant-oat01-real-token";
+
+    fn anthropic() -> &'static Claim {
+        crate::credentials::builtin::by_kind("anthropic").unwrap()
+    }
+
+    #[track_caller]
+    fn logged_in_builtin(data: &Path, name: &str, term: &Script) {
+        assert!(!term.shown.contains("claim `anthropic`") && !term.shown.contains("Approve"), "no review, no question: {}", term.shown);
+        assert!(term.shown.contains("note: only the token `claude setup-token` prints lasts (a year, inference only)"), "{}", term.shown);
+        assert!(term.shown.contains("terms allow it only in Claude Code"), "{}", term.shown);
+        let e = &home::load(&home::path(data)).unwrap()[name];
+        assert_eq!(e.kind, "anthropic");
+        assert_eq!(e.approved_claim(&anthropic().version()), Some(anthropic().canonical().as_str()));
+        assert!(e.pending.is_empty());
+        assert_eq!(Store::in_data(data).token_now(name).unwrap().unwrap().expose(), OAT);
+    }
+
+    #[test]
+    fn a_builtin_is_logged_in_by_its_kind_without_an_approval() {
+        let data = temp("builtin");
+        let mut term = Script::new(false, &[], Some(OAT));
+        let done = login_at(&data, &args("anthropic"), None, &mut term).unwrap();
+        assert!(done.contains("logged in `anthropic` (anthropic); built-in claim version") && done.ends_with("recorded"), "{done}");
+        logged_in_builtin(&data, "anthropic", &term);
+        let mut term = Script::new(true, &[], Some(OAT));
+        assert!(login_at(&data, &args("anthropic"), None, &mut term).unwrap().ends_with("secret replaced"));
+
+        let mut work = args("anthropic-work");
+        work.kind = Some("anthropic".into());
+        let mut term = Script::new(true, &[], Some(OAT));
+        login_at(&data, &work, None, &mut term).unwrap();
+        logged_in_builtin(&data, "anthropic-work", &term);
+        let mut term = Script::new(false, &[], Some(OAT));
+        login_at(&data, &args("anthropic-work"), None, &mut term).unwrap();
+        assert!(!term.shown.contains("Approve"), "{}", term.shown);
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/features/claude-code");
+        let claims = feature_claims(fixture.to_str().unwrap()).unwrap();
+        let mut term = Script::new(false, &[], Some(OAT));
+        login_at(&data, &args("claude"), Some(claims), &mut term).unwrap();
+        logged_in_builtin(&data, "claude", &term);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_builtin_paste_takes_only_an_oauth_token_and_never_a_phantom() {
+        let data = temp("builtin-paste");
+        let phantom = crate::credentials::instance::mint_phantom(anthropic()).unwrap();
+        let default = crate::credentials::instance::mint_phantom(&sentry()).unwrap();
+        for (paste, want) in [
+            ("sk-ant-api03-abc", "sk-ant-oat"),
+            (phantom.as_str(), "that's a sandbox's placeholder (a phantom), not a token"),
+            ("sk-ant-oat01-dsbx_anything", "a sandbox's placeholder"),
+            (default.as_str(), "a sandbox's placeholder"),
+        ] {
+            let err = login_at(&data, &args("anthropic"), None, &mut Script::new(false, &[], Some(paste))).unwrap_err().to_string();
+            assert!(err.contains(want), "{paste}: {err}");
+        }
+        assert!(!home::path(&data).exists() && !Store::in_data(&data).path().exists(), "nothing changed");
+        let mut sentry_like = sentry();
+        sentry_like.pinned.tokens = None;
+        let mut term = Script::new(false, &[], Some("dsbx_sentry_short"));
+        let mut yes = args("sentry-work");
+        yes.yes = true;
+        login_at(&data, &yes, Some(vec![sentry_like]), &mut term).unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_builtin_credential_under_another_name_logs_in_to_the_shipped_claim() {
+        let data = temp("builtin-renamed");
+        let mut older = anthropic().clone();
+        older.pinned.scopes.remove("client.read");
+        let mut entry = Entry::new("anthropic", None);
+        entry.approve(Version::of(&older));
+        home::update(&home::path(&data), |h: &mut Home| Ok(h.insert("claude".into(), entry))).unwrap();
+        let mut term = Script::new(false, &[], Some(OAT));
+        let done = login_at(&data, &args("claude"), None, &mut term).unwrap();
+        assert!(done.contains("built-in claim version") && done.ends_with("recorded"), "{done}");
+        logged_in_builtin(&data, "claude", &term);
+        let e = &home::load(&home::path(&data)).unwrap()["claude"];
+        assert_eq!(e.approved.len(), 2, "the older version stays for the instances pinned to it");
+        assert_eq!(e.latest_approved().unwrap().version, anthropic().version());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_phantom_is_refused_by_its_minted_shape_or_exactly_and_a_real_token_with_its_prefix_isnt() {
+        let data = temp("own-phantom");
+        let mut yes = args("sentry-cli");
+        yes.yes = true;
+        let cli = crate::credentials::home::tests::sentry_cli();
+        assert_eq!(cli.wiring.phantom.prefix.as_deref(), Some("sntrys_"));
+        let login = |a: &Args, claims: Option<Vec<Claim>>, paste: &str| {
+            login_at(&data, a, claims, &mut Script::new(false, &[], Some(paste))).map_err(|e| e.to_string())
+        };
+        let minted = crate::credentials::instance::mint_phantom(&cli).unwrap();
+        assert!(login(&yes, Some(vec![cli.clone()]), &minted).unwrap_err().contains("a sandbox's placeholder"), "{minted}");
+        let org_token = "sntrys_eyJpYXQiOjE3NjQ3MjAwMDAuMTIzNDU2LCJ1cmwiOiJodHRwczovL3NlbnRyeS5pbyIsInJlZ2lvbl91cmwiOiJodHRwczovL3VzLnNlbnRyeS5pbyIsIm9yZyI6ImFjbWUifQ==_Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MGFiY2RlZmdoaWprbG1ub3A";
+        login(&yes, Some(vec![cli.clone()]), org_token).expect("a real org token, with the prefix the phantom mimics");
+        assert_eq!(Store::in_data(&data).token_now("sentry-cli").unwrap().unwrap().expose(), org_token);
+        login(&yes, Some(vec![cli.clone()]), "sntrys_0123456789ABCDEFGHIJKLMN_").expect("not the minted shape: one character more");
+
+        let stored = "ghtok_0123456789ABCDEFGHIJKLMN";
+        std::fs::write(
+            data.join("state.toml"),
+            format!(
+                "[instance.web]\nsandbox = \"web\"\ninstance_id = \"web-id\"\ncontainer = \"devsandbox-web\"\nfolder = \"/src/web\"\n\
+                 workspace = \"/workspaces/web\"\ncreated_unix = 1\n\n[[instance.web.claims]]\nkind = \"github\"\n\
+                 features = [\"./gh\"]\nversion = \"v\"\nclaim = \"{{}}\"\nphantom = \"{stored}\"\n"
+            ),
+        )
+        .unwrap();
+        let err = login(&args("sentry-cli"), None, stored).unwrap_err();
+        assert!(err.contains("a sandbox's placeholder"), "another kind's stored phantom, exactly: {err}");
+        login(&args("sentry-cli"), None, "ghtok_0123456789ABCDEFGHIJKLMNO").expect("only an exact match");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_name_like_a_builtin_kind_keeps_its_own_kind() {
+        let data = temp("builtin-name");
+        let mut yes = args("anthropic");
+        yes.yes = true;
+        login_at(&data, &yes, Some(vec![sentry()]), &mut Script::new(false, &[], Some("tok"))).unwrap();
+        let mut term = Script::new(false, &[], Some("tok-2"));
+        assert!(login_at(&data, &args("anthropic"), None, &mut term).unwrap().ends_with("secret replaced"));
+        assert_eq!(home::load(&home::path(&data)).unwrap()["anthropic"].kind, "sentry");
         let _ = std::fs::remove_dir_all(&data);
     }
 

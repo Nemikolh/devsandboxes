@@ -45,7 +45,11 @@ A credential has a name (`sentry-work`, `check_name`:
 (`sentry`, `claim::check_kind`). A feature's claim and a config's
 `access.<kind>` name the kind; `credentials.toml` and
 `access.<kind>.credential` name the credential, so one host can hold one
-credential per Sentry org, each granted to its own profiles.
+credential per Sentry org, each granted to its own profiles. A built-in
+claim's kind (`anthropic`, [providers](../architecture/credentials/providers.md))
+may be the credential's name too: `devsandbox login anthropic` logs in to
+that claim, `devsandbox login anthropic-work --kind anthropic` to the
+same claim under another name.
 
 ## `login`
 
@@ -56,8 +60,13 @@ The claim to approve (`login_at`):
   writes one, `./…`, `../…`, `/…`, resolved against the current dir).
   `pick` takes the claim of `--kind`, else the feature's only one, else
   the one whose kind is the credential's name; else it refuses, listing
-  the kinds.
-- Without it (`pending_one`): the credential's one pending version.
+  the kinds. A feature wiring a built-in claim gives the built-in.
+- Without it, `--kind`, else the existing credential's kind, else the
+  credential's name, naming a built-in claim (`builtin::by_kind`) gives
+  the built-in this devsandbox ships (so a re-login of `claude`, an
+  `anthropic` credential, records the shipped version after an upgrade),
+  unless the credential exists with another kind.
+- Else (`pending_one`): the credential's one pending version.
   Several pending: refused, naming `--feature` and `access approve
   --version`. None pending but one approved: no claim to approve (a
   re-login). No such credential, or one with no version at all: refused,
@@ -69,7 +78,22 @@ is `--broad` on one that isn't broad, or a login without `--broad` on
 one that is (edit `broad` in the file), and `--org` (edit `orgs` in the
 file). A
 claim version already approved for the credential is not asked about
-again.
+again. A built-in claim is never asked about, and no review is shown: it
+is devsandbox's own, so its version is recorded approved with the
+secret (`home::record_builtin`), on or off a terminal, `--yes` or not.
+
+Before reading the secret, a built-in claim's `note` is shown
+(`anthropic`: only `claude setup-token`'s token lasts, a year, inference
+only, and a `claude /login` access token expires within hours with no
+refresh here; a Claude subscription token's terms allow it only in
+Claude Code; not part of the claim's version). A pasted value shaped like
+a phantom (`instance::looks_like_phantom`: a built-in's phantom prefix;
+exactly a phantom some instance holds in `state.toml`; or exactly a
+minted shape, the `--feature` claim's `phantom.prefix` or `dsbx_<kind>_`
+then 24 base62 characters; a real token sharing a feature's prefix, as
+Sentry's `sntrys_` org tokens do, passes) is refused as a sandbox's placeholder,
+before the claim's `tokens.accept` check (`anthropic`: `sk-ant-oat`, so
+an `sk-ant-api…` key is refused).
 
 `--broad` makes a broad credential: one whose token may be of the
 claim's `tokens.broad` prefixes (the github claim's `gho_`, gh's own

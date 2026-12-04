@@ -41,8 +41,10 @@ pub const GRAPHQL_PATH: &str = "/graphql";
 const FIELDS: &[&str] = &[
     "upstreams", "mode", "inject", "phantom", "git", "baseUrl", "rewrite", "login", "check",
     "checkShows", "mint", "scopes", "never", "other", "presence", "hold", "refusal", "fence", "ca", "lfs",
-    "tokens", "orgs",
+    "tokens", "orgs", "note",
 ];
+
+const MAX_NOTE: usize = 1024;
 
 const MAX_ACCEPT: usize = 8;
 
@@ -108,6 +110,8 @@ pub struct Pinned {
     pub tokens: Option<Tokens>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
+    #[serde(skip)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,6 +561,9 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     if let Some(unknown) = obj.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         bail!("unknown field `{unknown}`");
     }
+    if !builtin && obj.contains_key("note") {
+        bail!("`note` is for a built-in claim: what `devsandbox login` says about its provider");
+    }
     if builtin && let Some(w) = WIRING_FIELDS.iter().find(|f| **f != "phantom" && obj.contains_key(**f)) {
         bail!("a built-in claim holds no wiring: `{w}` is a feature's");
     }
@@ -605,6 +612,12 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     {
         bail!("`hold`: {secs} isn't between 1 and {MAX_HOLD_SECS} seconds");
     }
+    let note: Option<String> = field(obj, "note")?;
+    if let Some(n) = &note
+        && (n.trim().is_empty() || n.len() > MAX_NOTE || n.chars().any(char::is_control))
+    {
+        bail!("`note`: one line of up to {MAX_NOTE} bytes, no control characters");
+    }
     let refusal: Option<Refusal> = field(obj, "refusal")?;
     if let Some(Refusal::Json { field }) = &refusal {
         check_field_path(field).context("`refusal.field`")?;
@@ -635,6 +648,7 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
             lfs,
             tokens,
             prefix,
+            note,
         },
         wiring: Wiring { phantom, base_url, ca, git },
     })
@@ -2229,6 +2243,24 @@ mod tests {
         v["phantom"] = json!({ "prefix": "ex_" });
         v["ca"] = json!({ "env": "X" });
         assert!(err(v).contains("a built-in claim holds no wiring: `ca` is a feature's"));
+        let mut bare = with_auth_host();
+        bare.as_object_mut().unwrap().remove("phantom");
+        let mut noted = bare.clone();
+        noted["note"] = json!("what login says");
+        assert_eq!(parse_builtin("example", &noted).unwrap().pinned.note.as_deref(), Some("what login says"));
+        let with_note = parse_builtin("example", &noted).unwrap();
+        assert_eq!(with_note.version(), parse_builtin("example", &bare).unwrap().version(), "a note-only edit keeps the version");
+        assert!(!with_note.canonical().contains("what login says"), "{}", with_note.canonical());
+        assert_eq!(from_canonical(&with_note.canonical()).unwrap().1.note, None);
+        let mut feature = with_auth_host();
+        feature["note"] = json!("x");
+        assert_err_of("example", feature, "`note` is for a built-in claim");
+        noted["note"] = json!("two\nlines");
+        assert!(err(noted.clone()).contains("`note`: one line"));
+        noted["note"] = json!(" ");
+        assert!(err(noted).contains("`note`: one line"));
+        let wiring = json!({ "phantom": { "env": ["T"] }, "note": "x" });
+        assert!(format!("{:#}", parse("anthropic", &wiring).unwrap_err()).contains("`note` isn't a feature's to set"));
         let mut no_phantom = with_auth_host();
         no_phantom.as_object_mut().unwrap().remove("phantom");
         assert_eq!(parse_builtin("example", &no_phantom).unwrap().pinned.prefix, None);

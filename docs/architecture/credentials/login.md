@@ -2,9 +2,11 @@
 
 How `devsandbox login` gets a token from a provider when the claim's
 `login` lists `device` or `browser`, and what it keeps. Read this before
-touching either flow or the token record. The command around them (claim
-pick, approval, method choice, `--client-id`) and the store's format:
-[credentials CLI](../../reference/credentials-cli.md). The design is
+touching either flow or the token record. A paste login (a built-in
+claim's, `anthropic`'s, among them) reads the secret only; its checks
+are below. The command around them (claim pick, approval, a built-in
+claim's login without one, method choice, `--client-id`) and the
+store's format: [credentials CLI](../../reference/credentials-cli.md). The design is
 [credential-broker](../../plans/active/credential-broker.md) (*Shape*:
 "`devsandbox login <credential>`", "Lifetimes") and
 [github-and-sentry-access](../../plans/active/github-and-sentry-access.md)
@@ -83,6 +85,22 @@ Not OAuth, but the same opener: a paste login whose claim names a
 it, pure, with `form_encode`: the token's name, description, owner and,
 with `permissions`, the granted scopes' permissions at their highest
 level ([credentials CLI](../../reference/credentials-cli.md#login)).
+
+Before the secret is read, a built-in claim's `note` (`Pinned::note`,
+what its provider's tokens last and allow; read from the shipped claim,
+never part of its version) is shown. The pasted value is then refused if
+it looks like a phantom (`instance::looks_like_phantom`): it starts with
+a built-in's phantom prefix (`sk-ant-oat01-dsbx_`, which no real token
+has), it equals a phantom any instance holds in `state.toml` (any kind),
+or it is exactly a minted phantom's shape, the `--feature` claim's
+`phantom.prefix` or the default `dsbx_<kind>_` followed by 24 base62
+characters and nothing else. A feature's prefix alone never refuses a
+value: it mimics the real token's prefix on purpose (sentry-cli's
+`sntrys_` is Sentry's org token's), so a
+sandbox's placeholder pasted back is never stored as a secret, and must
+have one of the claim's `tokens.accept` prefixes
+(`tokens::check_accepted`). The `anthropic` claim has no `check` route,
+so its token is stored unchecked.
 
 ## Where pages open
 

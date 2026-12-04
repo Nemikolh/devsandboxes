@@ -1,6 +1,6 @@
 # Agent credentials
 
-Status: agreed, not started. Any coding agent: Claude Code, Codex and
+Status: agreed, step 1 shipped (*Rollout*). Any coding agent: Claude Code, Codex and
 zidane first, MCP clients through the same mechanism. Needs
 [credential-broker](credential-broker.md) (intercept mode,
 permission requests, `CRED` over the fleet); its GitHub side is
@@ -298,13 +298,19 @@ read it as a crash.
 
 Broker steps in brackets.
 
-1. **Built-in `anthropic`.** The built-in claim registry and the
-   `anthropic` claim (auth hosts fail closed, model routes, deny by
-   default, `never` routes), agent features wiring it, one claim many
-   wirings at `run`, phantom files on per-instance mounts; `devsandbox
-   login` with the pasted `setup-token`; per-instance agent config dirs
-   in the claude-code and zidane features (outside this repo). Every
-   brokered grant refused for now.
+1. **Built-in `anthropic`.** Shipped: the built-in claim registry and
+   the `anthropic` claim (auth hosts fail closed, `pass` probes, model
+   routes, deny by default, `never` routes), agent features wiring it,
+   one claim many wirings at `run`, built-in versions recorded without
+   a prompt, phantom files on per-instance mounts, `devsandbox login
+   anthropic` with the pasted `setup-token`; every brokered grant
+   refused. They live in credentials' providers, broker (*Policy*,
+   *Intercept mode*) and login docs, images-and-features *Credential
+   claims*, the credentials CLI reference, and the credentials
+   decisions *Auth hosts fail closed*, *Deny by default*, *Built-in
+   provider claims*, *Phantom files on per-instance mounts* and *Login
+   order*. Still to do, outside this repo: the claude-code and zidane
+   features wiring it, with per-instance agent config dirs.
 2. **Brokered login**, for `anthropic` first. The opener's PKCE swap,
    `redirect_uri` rewrite and recorded flows, the exchange with the
    host's verifier, the login confirmation (a new permission request

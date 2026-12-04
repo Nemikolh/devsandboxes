@@ -494,14 +494,18 @@ enum Command {
     /// (`login sentry-work < token`).
     #[cfg(unix)]
     Login {
-        /// The credential's name in credentials.toml (`sentry-work`)
+        /// The credential's name in credentials.toml (`sentry-work`); a
+        /// built-in claim's kind (`anthropic`) logs in to that claim
         credential: String,
         /// The feature whose claim to approve: an OCI ref, or a local folder
-        /// (`./…`, `../…`, `/…`, from the current dir). Without it: the claim
-        /// version pending for the credential, else the secret only
+        /// (`./…`, `../…`, `/…`, from the current dir); one wiring a built-in
+        /// claim logs in to the built-in. Without it: the built-in claim
+        /// --kind or the name is, else the claim version pending for the
+        /// credential, else the secret only
         #[arg(long, value_name = "REF")]
         feature: Option<String>,
-        /// The claim's kind, when the feature claims several
+        /// The claim's kind, when the feature claims several; a built-in's
+        /// (`anthropic`) picks that claim
         #[arg(long)]
         kind: Option<String>,
         /// A profile a new credential is granted to (repeatable; none: every
@@ -509,7 +513,7 @@ enum Command {
         #[arg(long = "profile", value_name = "PROFILE")]
         profiles: Vec<String>,
         /// Approve the claim, and with --broad a broad credential, without
-        /// asking (required off a terminal)
+        /// asking (required off a terminal; a built-in claim is never asked)
         #[arg(long)]
         yes: bool,
         /// A new broad credential: it takes the claim's broad tokens (gh's

@@ -109,8 +109,21 @@ Claude Code's provider (`src/credentials/builtin/anthropic.json`).
   its `sk-ant-oat` prefix, so a phantom looks like a real token and a
   token-shape scan must exclude the phantom table
   ([decisions](decisions.md#built-in-provider-claims)).
-- **Login**: a paste of the token `claude setup-token` prints
-  (`user:inference`, a year, no refresh).
+- **Login**: `devsandbox login anthropic` (or another name with `--kind
+  anthropic`, or `--feature` of a feature wiring it) on the home: a paste
+  of the token `claude setup-token` prints (`user:inference`, a year, no
+  refresh), with no approval question, the claim's version recorded
+  approved. The claim's `note`, shown before the paste, says so: only
+  that token lasts, a `claude /login` access token expires within hours
+  and isn't refreshed here, and a Claude subscription token's terms allow
+  it only in Claude Code (using it from another agent is the user's call;
+  Team and Enterprise plans are under commercial terms). The paste must
+  start with `sk-ant-oat`; a phantom pasted back (its `sk-ant-oat01-dsbx_`
+  prefix) is refused as a sandbox's placeholder. No `check` route: the
+  token is stored unchecked.
+- **Note** (`Pinned::note`, built-ins only): what `devsandbox login` says
+  about the provider's tokens. Not pinned: it stays out of the canonical
+  form, so a wording edit keeps the version.
 - **Refusal**: `anthropic`, Anthropic's error object.
 - **Scopes** (all on `api.anthropic.com`):
   - `model`: `POST /v1/messages` (a turn needs only this one),
