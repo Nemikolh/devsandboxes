@@ -27,12 +27,12 @@ limitation means editing this file in the same commit.
   broker. Built: the `anthropic` provider claim (step 1: auth hosts
   refused, deny by default, a feature can wire it, `devsandbox login
   anthropic` with a pasted `setup-token`); the claude-code and zidane
-  features wiring it are still to do, outside this repo. Brokered login
-  (step 2) in progress: the opener's rewrite and recorded flows, the
-  login request, and the token exchange through the broker (the host's
-  verifier, confirmed on the home, stored, answered with the phantom and
-  a refresh phantom kept on the instance) are built. Next: the home's
-  renewal posting in the claim's body encoding.
+  features wiring it are still to do, outside this repo. Also built: the
+  brokered login for `anthropic` (step 2: the opener's rewrite and recorded flows,
+  the login request, the exchange with the host's verifier, confirmed on
+  the home, stored and renewed in the claim's encoding, answered with
+  phantoms). Next: `chatgpt`, JWT phantoms and refresh grants answered by
+  the broker (step 3).
   → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
 
 

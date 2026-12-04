@@ -83,9 +83,10 @@ is devsandbox's own, so its version is recorded approved with the
 secret (`home::record_builtin`), on or off a terminal, `--yes` or not.
 
 Before reading the secret, a built-in claim's `note` is shown
-(`anthropic`: only `claude setup-token`'s token lasts, a year, inference
-only, and a `claude /login` access token expires within hours with no
-refresh here; a Claude subscription token's terms allow it only in
+(`anthropic`: pasted, only `claude setup-token`'s token lasts, a year,
+inference only, and a `claude /login` access token expires within hours;
+a login Claude Code runs in a sandbox is brokered and renewed by the
+home; a Claude subscription token's terms allow it only in
 Claude Code; not part of the claim's version). A pasted value shaped like
 a phantom (`instance::looks_like_phantom`: a built-in's phantom prefix;
 exactly a phantom some instance holds in `state.toml`, a minted refresh
@@ -639,6 +640,7 @@ refresh_expires_at = 1810000000
 scope = "…"
 token_url = "https://github.com/login/oauth/access_token"
 client_id = "Iv1.…"           # the claim's, or `--client-id`'s
+body = "json"                 # optional: the refresh's encoding, a form when absent (a brokered login stores its claim's)
 ```
 
 The broker injects the static token, or the access token, renewed with

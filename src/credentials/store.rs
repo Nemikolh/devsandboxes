@@ -7,7 +7,7 @@
 //! Each credential's [`Record`] is a pasted token or the token set an OAuth
 //! login got, with what refreshing it takes (its token URL and the client
 //! id it was issued to, which may be the home's own rather than the
-//! claim's: `login --client-id`).
+//! claim's: `login --client-id`; the encoding its refresh is posted in).
 //!
 //! Written as `member.key` is: under the sibling lock, to a temp file
 //! created 0600 and renamed (`serve::locked_file::write_atomic_mode`), so
@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+use crate::credentials::claim::Body;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -70,6 +72,8 @@ pub struct OAuthToken {
     pub client_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Body::is_form")]
+    pub body: Body,
 }
 
 impl Record {
@@ -258,6 +262,7 @@ mod tests {
             token_url: "https://github.com/login/oauth/access_token".into(),
             client_id: "Iv1.abc".into(),
             scope: None,
+            body: Default::default(),
         }
     }
 
@@ -274,6 +279,13 @@ mod tests {
         assert_eq!(store.get("gh").unwrap(), Some(Record::OAuth(oauth())));
         assert_eq!(store.token_now("gh").unwrap().unwrap().expose(), "ghu_access");
         assert_eq!(mode(store.path()), 0o600);
+        assert!(!text.contains("body"), "a form, the default, isn't written: {text}");
+
+        let json = OAuthToken { body: Body::Json, ..oauth() };
+        store.put("claude", &Record::OAuth(json.clone())).unwrap();
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(text.contains("body = \"json\"\n"), "{text}");
+        assert_eq!(store.get("claude").unwrap(), Some(Record::OAuth(json)));
 
         std::fs::write(store.path(), text.replace("type = \"oauth\"", "type = \"oauth\"\nbogus = 1")).unwrap();
         assert!(store.get("gh").is_err(), "unknown fields refused");

@@ -130,14 +130,19 @@ pub struct Brokered {
     pub hold: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Body {
     Json,
+    #[default]
     Form,
 }
 
 impl Body {
+    pub fn is_form(&self) -> bool {
+        *self == Body::Form
+    }
+
     pub fn media_type(self) -> &'static str {
         match self {
             Body::Json => "application/json",

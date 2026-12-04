@@ -876,7 +876,7 @@ impl Service {
         let refreshes = set.refresh_token.as_ref().is_some_and(|t| !t.expose().is_empty());
         let tokens: Vec<String> =
             [Some(&set.access_token), set.refresh_token.as_ref()].into_iter().flatten().map(|t| t.expose().to_string()).collect();
-        let record = Record::OAuth(set.into_record(&b.token, &b.client_id, Instance::now()));
+        let record = Record::OAuth(OAuthToken { body: b.body, ..set.into_record(&b.token, &b.client_id, Instance::now()) });
         let login = home::Login {
             kind,
             fresh: home::Entry::new(kind, x.profiles.clone()),

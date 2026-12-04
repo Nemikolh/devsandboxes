@@ -164,6 +164,7 @@ impl Rig {
             token_url: format!("https://127.0.0.1:{port}/token"),
             client_id: "Iv1.c".into(),
             scope: None,
+            body: Default::default(),
         };
         Store::in_data(&self.dir.join("data")).put("sentry-work", &Record::OAuth(rec)).unwrap();
     }
@@ -1131,6 +1132,7 @@ fn a_brokered_login_is_exchanged_with_the_hosts_verifier_confirmed_stored_and_an
     let Some(Record::OAuth(t)) = Store::in_data(&data).get("claude").unwrap() else { panic!("no OAuth record") };
     assert_eq!((t.access_token.expose(), t.refresh_token.as_ref().map(Secret::expose)), (REAL_ACCESS, Some(REAL_REFRESH)));
     assert_eq!((t.token_url.as_str(), t.client_id.as_str()), ("https://platform.claude.com/v1/oauth/token", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"));
+    assert_eq!(t.body, crate::credentials::claim::Body::Json, "renewed in the claim's encoding");
     let entry = &home::load(&home::path(&data)).unwrap()["claude"];
     let shipped = crate::credentials::builtin::by_kind("anthropic").unwrap();
     assert_eq!(entry.approved.iter().map(|v| v.version.as_str()).collect::<Vec<_>>(), [shipped.version().as_str()]);

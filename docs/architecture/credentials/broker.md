@@ -1048,9 +1048,10 @@ token, code, verifier or phantom.
 An OAuth record with a refresh token is renewable: `Renewer` (one per
 `Service`, shared by every connection thread) renews it behind the
 phantom with RFC 6749 §6's `refresh_token` grant (`refresh`: `grant_type`,
-`refresh_token` and `client_id` posted to the record's `token_url` over
-`oauth::Http`, the public-address check on), so the tool never sees the
-token change:
+`refresh_token` and `client_id` posted to the record's `token_url` in
+the record's `body` encoding over `oauth::Http`, the public-address
+check on; a form unless a brokered login stored its claim's,
+`Http::token_encoded`), so the tool never sees the token change:
 
 - **Ahead of expiry** (`Renewer::token`): within `MARGIN` (10 minutes,
   longer than the upstream client's 5-minute idle bound, so no call
@@ -1069,7 +1070,7 @@ spending a refresh token GitHub rotates. Under both, the record is re-read
 and renewed only if still wanted. The new record (`refresh::renewed`)
 replaces the old in one atomic write: the new access token and expiry,
 and the new refresh token with its expiry, or the old ones when the
-provider sent none.
+provider sent none; the `body` encoding is kept.
 
 A renewal that fails answers the call:
 

@@ -960,7 +960,7 @@ pub(crate) mod tests {
     #[track_caller]
     fn logged_in_builtin(data: &Path, name: &str, term: &Script) {
         assert!(!term.shown.contains("claim `anthropic`") && !term.shown.contains("Approve"), "no review, no question: {}", term.shown);
-        assert!(term.shown.contains("note: only the token `claude setup-token` prints lasts (a year, inference only)"), "{}", term.shown);
+        assert!(term.shown.contains("note: pasted, only the token `claude setup-token` prints lasts (a year, inference only)"), "{}", term.shown);
         assert!(term.shown.contains("terms allow it only in Claude Code"), "{}", term.shown);
         let e = &home::load(&home::path(data)).unwrap()[name];
         assert_eq!(e.kind, "anthropic");

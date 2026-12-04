@@ -163,7 +163,8 @@ tokens, `expires_at` and `refresh_expires_at` made absolute in unix
 seconds, the scope granted, and what a refresh needs: `token_url` and the
 `client_id` used (`--client-id`'s, else the claim's; a claim may name
 none, leaving the app to the home, and then `login` requires
-`--client-id`). `login` stores it as
+`--client-id`), and the `body` encoding its refresh is posted in (`form`,
+the default and not written, for `login`'s records). `login` stores it as
 `Record::OAuth`, replacing the credential's record whole, and clears the
 entry's `broken` mark and `expires_at` (the record carries its own).
 
@@ -181,7 +182,8 @@ token's checked expiry, else none), and the claim version recorded
 (`Approve`: a feature's approved, a built-in's through
 `home::record_builtin`). A refused entry leaves the store as it was. A
 brokered login's record is the provider's token set with the claim's
-`brokered.token` and `clientId`, the real refresh token included; the
+`brokered.token`, `clientId` and `body` (`json` for `anthropic`), the
+real refresh token included; the
 sandbox's tool gets the instance's phantom and no refresh token. The broker renews the token with the refresh token
 ahead of expiry and after a 401, storing a rotated refresh token with it
 ([broker](broker.md#renewal), `oauth::refresh`).

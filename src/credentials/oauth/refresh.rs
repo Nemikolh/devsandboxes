@@ -41,8 +41,8 @@ pub fn refresh(http: &Http, t: &OAuthToken, now: u64) -> Refreshed {
     let Some(rt) = &t.refresh_token else {
         return Refreshed::Refused("no refresh token was issued".into());
     };
-    let form = [("grant_type", "refresh_token"), ("refresh_token", rt.expose()), ("client_id", t.client_id.as_str())];
-    match http.token(&t.token_url, &form) {
+    let fields = [("grant_type", "refresh_token"), ("refresh_token", rt.expose()), ("client_id", t.client_id.as_str())];
+    match http.token_encoded(&t.token_url, t.body, &fields) {
         Ok(Reply::Token(set)) => Refreshed::Token(renewed(t, set, now)),
         Ok(Reply::Error(e)) if transient(&e) => Refreshed::Unavailable(format!("the token endpoint answered {e}")),
         Ok(Reply::Error(e)) => Refreshed::Refused(e.to_string()),
@@ -59,6 +59,7 @@ pub fn renewed(old: &OAuthToken, set: TokenSet, now: u64) -> OAuthToken {
         new.refresh_expires_at = old.refresh_expires_at;
     }
     new.scope = scope;
+    new.body = old.body;
     new
 }
 
@@ -194,6 +195,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::credentials::claim::Body;
     use crate::credentials::home::{Entry, Home};
     use crate::credentials::oauth::parse_token_reply;
     use crate::credentials::oauth::tests::{GITHUB_TOKEN, UNIX, field, form, http, json, path};
@@ -207,6 +209,7 @@ mod tests {
             token_url: token_url.into(),
             client_id: "Iv1.c".into(),
             scope: Some("repo".into()),
+            body: Body::Form,
         }
     }
 
@@ -279,6 +282,35 @@ mod tests {
         };
         assert!(why.contains("cannot reach"), "{why}");
         assert!(matches!(refresh(&http, &token("a", None, None, &url), UNIX), Refreshed::Refused(_)));
+    }
+
+    #[test]
+    fn a_record_renews_in_its_encoding() {
+        let (port, seen) = crate::broker::serve::tests::upstream_server(|_, _| json(200, GITHUB_TOKEN));
+        let url = format!("https://127.0.0.1:{port}/token");
+        let http = http();
+        let mut t = token("a", Some("sk-ant-ort01-old"), Some(UNIX), &url);
+        t.body = Body::Json;
+        let Refreshed::Token(new) = refresh(&http, &t, UNIX) else { panic!() };
+        assert_eq!(new.body, Body::Json, "kept for the next renewal");
+        t.body = Body::Form;
+        let Refreshed::Token(new) = refresh(&http, &t, UNIX) else { panic!() };
+        assert_eq!(new.body, Body::Form);
+
+        let seen = seen.lock().unwrap();
+        let content_type = |head: &str| head.to_ascii_lowercase().lines().find_map(|l| l.strip_prefix("content-type: ").map(str::to_owned));
+        assert_eq!(content_type(&seen[0].0).as_deref(), Some("application/json"));
+        let sent: serde_json::Value = serde_json::from_slice(&seen[0].1).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({"grant_type": "refresh_token", "refresh_token": "sk-ant-ort01-old", "client_id": "Iv1.c"})
+        );
+        assert_eq!(content_type(&seen[1].0).as_deref(), Some("application/x-www-form-urlencoded"));
+        let f = form(&seen[1].1);
+        assert_eq!(
+            (field(&f, "grant_type"), field(&f, "refresh_token"), field(&f, "client_id")),
+            (Some("refresh_token"), Some("sk-ant-ort01-old"), Some("Iv1.c"))
+        );
     }
 
     struct Rig {

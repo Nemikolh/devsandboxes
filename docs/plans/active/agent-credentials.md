@@ -1,6 +1,6 @@
 # Agent credentials
 
-Status: agreed, step 1 shipped (*Rollout*). Any coding agent: Claude Code, Codex and
+Status: agreed, steps 1 and 2 shipped (*Rollout*). Any coding agent: Claude Code, Codex and
 zidane first, MCP clients through the same mechanism. Needs
 [credential-broker](credential-broker.md) (intercept mode,
 permission requests, `CRED` over the fleet); its GitHub side is
@@ -57,9 +57,7 @@ beats `.credentials.json`, so an env-wired Claude Code never refreshes.
 
 Unverified: Anthropic's server-side token prefixes (`sk-ant-oat01-`,
 `sk-ant-ort01-`) and lifetimes, so leak detection matches `sk-ant-`;
-whether its token endpoint takes a form-encoded refresh (the home's
-renewal posts the claim's encoding, JSON); Codex's TLS backend without a
-CA env.
+Codex's TLS backend without a CA env.
 
 Base-URL mode (`ANTHROPIC_BASE_URL` on any host but `api.anthropic.com`)
 turns off Claude Code's first-party features (Remote Control among
@@ -110,8 +108,8 @@ redeemable.
    stored, until the user confirms on the home (or an approver, step 4b):
    a permission request of its own kind showing the instance, the target
    credential and the account the tokens belong to (read from the
-   token response's account fields or the `id_token`, both the
-   provider's answer to the home). An existing
+   token response's account fields, the provider's answer to the home;
+   reading the `id_token`'s comes with JWT phantoms, step 3). An existing
    entry is never overwritten without this; a new credential's name is
    picked there (`access.<kind>.credential`, else the kind, by default).
    Answered only by "once", never by a rule, signed policy
@@ -122,9 +120,10 @@ redeemable.
    again. The held tokens are memory only: a login request is never
    written to `asks.json`, and a drain releases it, tokens dropped.
 4. **The tool gets phantoms.** The broker answers the exchange with the
-   token response rewritten: `access_token`, `refresh_token` and
-   `id_token` become phantoms of the instance (*Phantoms*), `expires_in`
-   kept. The tool writes them where it always does.
+   token response rewritten: `access_token` and `refresh_token` become
+   phantoms of the instance (*Phantoms*), `expires_in` kept; `id_token`
+   is dropped until JWT phantoms (step 3). The tool writes them where it
+   always does.
 5. **Device flow**: OpenAI's has no `device_code`. The broker rewrites
    the user-code response so `device_auth_id` is a phantom, the user
    code shown as is, and swaps it back on each poll. A successful poll
@@ -340,11 +339,15 @@ Broker steps in brackets.
    provider claims*, *Phantom files on per-instance mounts* and *Login
    order*. Still to do, outside this repo: the claude-code and zidane
    features wiring it, with per-instance agent config dirs.
-2. **Brokered login**, for `anthropic` first. The opener's PKCE swap,
-   `redirect_uri` rewrite and recorded flows, the exchange with the
-   host's verifier, the login confirmation (a new permission request
-   kind), the store from the exchange, phantoms minted mid-life and the
-   token response rewritten.
+2. **Brokered login**, for `anthropic`. Shipped: the opener's PKCE
+   swap, `redirect_uri` rewrite and recorded flows, the exchange with
+   the host's verifier, the login confirmation (a permission request
+   kind of its own), the store from the exchange with the home's
+   renewal in the claim's body encoding, phantoms minted mid-life and
+   the token response rewritten. They live in the broker docs
+   (*Brokered login*, *Permission requests*), credentials' providers
+   and login docs, and the credentials decisions *Brokered login*,
+   *Login requests* and *Auth hosts fail closed*.
 3. **`chatgpt`, JWT phantoms and phantom refresh.** The `chatgpt` claim
    and the codex feature's per-instance config dir; its browser and
    device logins with their `Login` variant, the device flow's phantom

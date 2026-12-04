@@ -82,6 +82,7 @@ impl TokenSet {
             token_url: token_url.to_string(),
             client_id: client_id.to_string(),
             scope: self.scope,
+            body: claim::Body::Form,
         }
     }
 }
@@ -223,7 +224,11 @@ impl Http {
     }
 
     pub fn token(&self, url: &str, form: &[(&str, &str)]) -> Result<Reply> {
-        let (status, ct, body) = self.post(url, form)?;
+        self.token_encoded(url, claim::Body::Form, form)
+    }
+
+    pub fn token_encoded(&self, url: &str, encoding: claim::Body, fields: &[(&str, &str)]) -> Result<Reply> {
+        let (status, ct, body) = self.post_encoded(url, encoding, &encode(encoding, fields))?;
         parse_token_reply(status, ct.as_deref(), &body).with_context(|| format!("calling {url}"))
     }
 }
@@ -237,6 +242,16 @@ fn bounded(url: &str, body: impl Read) -> Result<Vec<u8>> {
         bail!("{url} answered over {MAX_REPLY} bytes");
     }
     Ok(out)
+}
+
+pub fn encode(encoding: claim::Body, fields: &[(&str, &str)]) -> Vec<u8> {
+    match encoding {
+        claim::Body::Form => form_encode(fields).into_bytes(),
+        claim::Body::Json => {
+            let map: Map<String, Value> = fields.iter().map(|(k, v)| (k.to_string(), Value::String(v.to_string()))).collect();
+            serde_json::to_vec(&map).expect("a JSON object serializes")
+        }
+    }
 }
 
 pub fn form_encode(fields: &[(&str, &str)]) -> String {

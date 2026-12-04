@@ -272,6 +272,7 @@ mod tests {
                 token_url: "https://github.com/login/oauth/access_token".into(),
                 client_id: "Iv1.c".into(),
                 scope: None,
+                body: Default::default(),
             })
         };
         assert_eq!(ends_at(Some(&oauth(true)), Some(9)), Some(5000));
