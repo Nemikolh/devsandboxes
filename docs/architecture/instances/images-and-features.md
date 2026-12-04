@@ -145,8 +145,9 @@ Order (install order) and the lack of arguments are the same.
   table and the CLI use, so one namespace across a sandbox's features
   (an image whose label lists a name twice runs neither). `mount` is the target of one of the feature's
   own `mounts`, which must be a bind of a dir under `${sharedVolumes}/`
-  (no `..`, no `${instance}` or `${devcontainerId}`): the one dir the
-  update writes. Every sandbox mounts it
+  (no `..`, no `${instance}` or `${devcontainerId}`, no
+  `sourceKind = "file"`; created as a dir whatever its name): the one dir
+  the update writes. Every sandbox mounts it
   read-only whatever the mount says (`feature_container_opts`): the
   feature schema's mounts have no `readonly`. `command` is an argv run in the feature's image,
   `command[0]` an absolute path. `every` is `<n>h`, `<n>d` or `<n>w`

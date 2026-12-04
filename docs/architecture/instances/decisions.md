@@ -251,6 +251,21 @@ global cache every time. Mechanism:
 - Code: `commands::run::mounts::resolve_caches`,
   `commands::run::mounts::global_cache_warning`
 
+## Bind source kind
+
+A missing bind source is a file or a dir by its source as written, every
+`${…}` read as a dot-free name, unless the mount's `sourceKind` says.
+Mechanism: [mounts and state](mounts-and-state.md#what-run-mounts).
+
+- Why: a substituted name isn't the config's to choose: an instance named
+  `web.2` turned `${sharedVolumes}/claude/${instance}` into a file mounted
+  over a config dir. The override covers what a name can't say (a dotted
+  dir, an extensionless file).
+- Rejected: guessing from the substituted path (the `web.2` file); refusing
+  dots in instance names (names come from `--name`, the folder and quoted
+  sandbox keys, and a dotted variable value would still break it).
+- Code: `config::Mount::resolve`, `commands::run::mounts::ensure_bind_source`
+
 ## Build log tee
 
 `run`, `rebuild` and `start` tee fds 1 and 2 into the instance's build log

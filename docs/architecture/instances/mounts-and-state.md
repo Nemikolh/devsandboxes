@@ -43,9 +43,18 @@ In `materialize` / `run_container`:
   more downstream table replaces an inherited mount by re-mounting its target
   instead of the runtime rejecting a duplicate mount point; it runs before any
   source is created, so an overridden mount leaves no stub behind). Missing
-  bind sources are created: a basename with a dot after any leading dots is a
-  file, else a directory. A volume named with `${instance}` /
-  `${devcontainerId}` is per-instance: recorded in `Instance.volumes`
+  bind sources are created: a file when the source template's basename, each
+  `${…}` (a `${localEnv:NAME:default}`'s default included) read as a dot-free
+  name, has a dot after any leading dots, else a directory; a trailing `/`
+  makes it a directory (`Mount::resolve` sets
+  `ResolvedMount::source_is_file`). So `${sharedVolumes}/claude/${instance}`
+  is a dir even for an instance named `web.2`, and `${devcontainerId}.json` a
+  file. A bind's `sourceKind` (`"file"` / `"dir"`; shorthand
+  `source-kind=file|dir`) overrides the guess, e.g. for a dotted dir `foo.d`;
+  it is refused on other mount types and never reaches the runtime's argv. A
+  feature update's mount is always a dir. An existing source is left as it
+  is. A volume named with `${instance}` / `${devcontainerId}` is
+  per-instance: recorded in `Instance.volumes`
   (accumulated across rebuilds) and deleted by `rm`. So is a bind source
   named with one that `run` created itself (`provision_bind_source`, for
   config and feature mounts alike; one that already existed, or with a `..`

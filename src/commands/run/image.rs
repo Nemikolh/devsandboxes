@@ -84,11 +84,12 @@ pub(super) fn feature_container_opts(
             let mut resolved = mount.resolve(ctx)?;
             if feature.metadata.updates.iter().any(|u| u.mount == resolved.target) {
                 resolved.readonly = true;
+                resolved.source_is_file = false;
             }
             if let Some(source) = resolved.source.as_deref() {
                 if creatable_feature_source(&resolved.kind, source, ctx.shared_volumes) {
                     guard_create(policy, Path::new(source))?;
-                    opts.bind_dirs.extend(provision_bind_source(source, resolved.instance_source)?);
+                    opts.bind_dirs.extend(provision_bind_source(source, resolved.instance_source, resolved.source_is_file)?);
                 }
             }
             let probe = |source: &str| std::fs::metadata(source).ok().map(|m| !m.is_dir());
@@ -849,6 +850,60 @@ chmod +x ./devcontainer-features-install.sh && \
                 format!("type=bind,source={shared}/upd-rw,target=/opt/rw"),
             ]
         );
+    }
+
+    #[test]
+    fn feature_mount_sources_are_created_by_source_kind_and_an_update_mount_as_a_dir() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("devsandbox-feature-kind-{stamp}"));
+        let feat = dir.join("cfg/features/kinds");
+        std::fs::create_dir_all(&feat).unwrap();
+        std::fs::write(
+            feat.join("devcontainer-feature.json"),
+            r#"{"id": "kinds",
+            "mounts": [
+                {"source": "${sharedVolumes}/upd.v2", "target": "/opt/upd"},
+                {"source": "${sharedVolumes}/conf.d", "target": "/opt/conf", "sourceKind": "dir"},
+                "source=${sharedVolumes}/token,target=/opt/token,source-kind=file"
+            ],
+            "customizations": {"devsandbox": {"updates": [
+                {"name": "upd", "mount": "/opt/upd", "command": ["/bin/up"]}
+            ]}}}"#,
+        )
+        .unwrap();
+        let config_dir = dir.join("cfg");
+        let shared = dir.join("shared");
+        let ctx = MountContext {
+            config_dir: config_dir.to_str().unwrap(),
+            workspace_folder: "/host/app",
+            workspace_folder_basename: "app",
+            shared_volumes: shared.to_str().unwrap(),
+            instance: "app",
+            container_env: None,
+        };
+        let props = SandboxProperties {
+            features: Some(BTreeMap::from([(
+                "./features/kinds".to_string(),
+                FeatureOptions::Options(BTreeMap::new()),
+            )])),
+            ..Default::default()
+        };
+        let opts = feature_container_opts(&props, &ctx, &[], "/workspaces/app", None);
+        let kinds = [shared.join("upd.v2").is_dir(), shared.join("conf.d").is_dir(), shared.join("token").is_file()];
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kinds, [true, true, true]);
+        let shared = shared.to_str().unwrap();
+        let mut want = vec![
+            format!("type=bind,source={shared}/upd.v2,target=/opt/upd,readonly"),
+            format!("type=bind,source={shared}/conf.d,target=/opt/conf"),
+        ];
+        if backend().supports_file_binds() {
+            want.push(format!("type=bind,source={shared}/token,target=/opt/token"));
+        }
+        assert_eq!(opts.unwrap().mounts, want);
     }
 
     #[test_utils::docker_test]

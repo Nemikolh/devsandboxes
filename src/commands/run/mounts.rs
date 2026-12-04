@@ -52,7 +52,7 @@ pub(super) fn resolve_mounts(
     for resolved in resolved {
         if resolved.kind == "bind" {
             if let Some(source) = &resolved.source {
-                out.bind_dirs.extend(provision_bind_source(source, resolved.instance_source)?);
+                out.bind_dirs.extend(provision_bind_source(source, resolved.instance_source, resolved.source_is_file)?);
             }
         }
         if resolved.per_instance {
@@ -396,8 +396,8 @@ pub(crate) fn creatable_feature_source(kind: &str, source: &str, shared_volumes:
         && source != Path::new(shared_volumes)
 }
 
-pub(crate) fn provision_bind_source(source: &str, instance_source: bool) -> Result<Option<PathBuf>> {
-    let created = ensure_bind_source(Path::new(source))?;
+pub(crate) fn provision_bind_source(source: &str, instance_source: bool, is_file: bool) -> Result<Option<PathBuf>> {
+    let created = ensure_bind_source(Path::new(source), is_file)?;
     if !records_bind_dir(source, instance_source, created) {
         return Ok(None);
     }
@@ -410,15 +410,10 @@ pub(super) fn records_bind_dir(source: &str, instance_source: bool, created: boo
         && !Path::new(source).components().any(|c| c == std::path::Component::ParentDir)
 }
 
-pub(super) fn ensure_bind_source(path: &Path) -> Result<bool> {
+pub(super) fn ensure_bind_source(path: &Path, is_file: bool) -> Result<bool> {
     if path.exists() {
         return Ok(false);
     }
-    let is_file = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| n.trim_start_matches('.').contains('.'))
-        .unwrap_or(false);
     if is_file {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -655,6 +650,7 @@ mod tests {
             readonly: false,
             per_instance: false,
             instance_source: false,
+            source_is_file: false,
         }
     }
 
@@ -814,6 +810,51 @@ mod tests {
         let rebuild = resolve_mounts(&cfg, &cfg, "app", "web", &sandbox, None, &Fence::default()).unwrap();
         assert!(rebuild.bind_dirs.is_empty(), "nothing created this time");
         assert_eq!(merge_volumes(&first.bind_dirs, rebuild.bind_dirs), first.bind_dirs);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_mounts_creates_what_the_template_or_source_kind_names() {
+        let base = std::env::temp_dir().join(format!("devsandbox-bindkind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = base.canonicalize().unwrap();
+        let mounts = [
+            "source=${sharedVolumes}/claude/${instance},target=/a",
+            "source=${sharedVolumes}/${devcontainerId}.json,target=/b.json",
+            "source=${sharedVolumes}/foo.d,target=/c,source-kind=dir",
+            "source=${sharedVolumes}/token,target=/d,source-kind=file",
+        ];
+        let sandbox = ResolvedSandbox {
+            name: "s".into(),
+            properties: SandboxProperties {
+                mounts: Some(mounts.iter().map(|m| crate::config::Mount::Shorthand(m.to_string())).collect()),
+                ..Default::default()
+            },
+            config_hash: "h".into(),
+        };
+        let resolved = resolve_mounts(&cfg, &cfg, "app", "web.2", &sandbox, None, &Fence::default()).unwrap();
+        let sv = cfg.join("shared-volumes");
+        assert!(sv.join("claude/web.2").is_dir());
+        assert!(sv.join("web.2.json").is_file());
+        assert!(sv.join("foo.d").is_dir());
+        assert!(sv.join("token").is_file());
+        assert!(resolved.args.iter().all(|arg| !arg.contains("source-kind")), "{:?}", resolved.args);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ensure_bind_source_leaves_an_existing_source_as_it_is() {
+        let base = std::env::temp_dir().join(format!("devsandbox-bindexist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("dir.d")).unwrap();
+        std::fs::write(base.join("file"), "x").unwrap();
+        assert!(!ensure_bind_source(&base.join("dir.d"), true).unwrap());
+        assert!(!ensure_bind_source(&base.join("file"), false).unwrap());
+        assert!(base.join("dir.d").is_dir());
+        assert_eq!(std::fs::read_to_string(base.join("file")).unwrap(), "x");
+        assert!(ensure_bind_source(&base.join("new/nested"), true).unwrap());
+        assert!(base.join("new/nested").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{parse_shorthand, Mount, INSTANCE_VARS};
+use crate::config::{parse_shorthand, parse_shorthand_with_source_kind, Mount, INSTANCE_VARS};
 
 pub const LABEL: &str = "devsandbox.updates";
 
@@ -161,19 +161,23 @@ fn mount_source(target: &str, mounts: &[Mount]) -> Option<String> {
 
 fn check_mount(target: &str, mounts: &[Mount]) -> Result<()> {
     let found = mounts.iter().find_map(|m| {
-        let (kind, source, t) = match m {
-            Mount::Shorthand(s) => parse_shorthand(s).map(|(kind, source, t, _)| (kind, source, t)).ok()?,
-            Mount::Object(o) => (o.kind.clone(), o.source.clone(), o.target.clone()),
+        let (kind, source, t, file) = match m {
+            Mount::Shorthand(s) => parse_shorthand_with_source_kind(s)
+                .map(|((kind, source, t, _), source_kind)| (kind, source, t, source_kind == Some(true)))
+                .ok()?,
+            Mount::Object(o) => {
+                (o.kind.clone(), o.source.clone(), o.target.clone(), o.source_kind.as_deref() == Some("file"))
+            }
         };
-        (t == target).then_some((kind, source))
+        (t == target).then_some((kind, source, file))
     });
-    let Some((kind, source)) = found else {
+    let Some((kind, source, file)) = found else {
         bail!("`{}` isn't the target of one of the feature's `mounts`", target.escape_debug());
     };
     let shared = source
         .as_deref()
         .is_some_and(|s| under_shared_volumes(s) && !INSTANCE_VARS.iter().any(|v| s.contains(v)));
-    if kind.as_deref().unwrap_or("bind") != "bind" || !shared {
+    if kind.as_deref().unwrap_or("bind") != "bind" || !shared || file {
         bail!("`{}` must be a bind of a dir under `${{sharedVolumes}}` every instance shares", target.escape_debug());
     }
     Ok(())
@@ -272,6 +276,9 @@ mod tests {
             {"type": "volume", "source": "${sharedVolumes}/v", "target": "/vol"},
             {"type": "bind", "source": "${sharedVolumes}/../x", "target": "/up"},
             {"type": "bind", "source": "${sharedVolumes}/x/${instance}", "target": "/each"},
+            {"source": "${sharedVolumes}/f", "target": "/file", "sourceKind": "file"},
+            "source=${sharedVolumes}/g,target=/file2,source-kind=file",
+            "source=${sharedVolumes}/tool.d,target=/dotted,source-kind=dir",
         ]))
         .unwrap()
     }
@@ -371,6 +378,8 @@ mod tests {
             (ok(json!({"mount": "/vol"})), "must be a bind of a dir under `${sharedVolumes}`"),
             (ok(json!({"mount": "/up"})), "must be a bind of a dir under `${sharedVolumes}`"),
             (ok(json!({"mount": "/each"})), "every instance shares"),
+            (ok(json!({"mount": "/file"})), "must be a bind of a dir under `${sharedVolumes}`"),
+            (ok(json!({"mount": "/file2"})), "must be a bind of a dir under `${sharedVolumes}`"),
         ];
         for (update, want) in cases {
             let e = err(update.clone());
@@ -384,6 +393,7 @@ mod tests {
         ]);
         let e = format!("{:#}", from_customizations("gh", Some(&custom(twice)), &mounts()).unwrap_err());
         assert!(e.contains("update `gh` is declared twice"), "{e}");
+        parse_one(json!({"name": "gh", "mount": "/dotted", "command": ["/bin/up"]})).unwrap();
     }
 
     #[test]

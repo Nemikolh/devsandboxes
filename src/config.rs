@@ -836,6 +836,10 @@ pub struct MountObject {
     pub source: Option<String>,
     pub target: String,
     pub readonly: Option<bool>,
+    /// `"file"` or `"dir"`: what `run` creates for a missing bind source,
+    /// instead of guessing from the source template's basename. Bind mounts
+    /// only; never passed to the runtime. Shorthand: `source-kind=file|dir`.
+    pub source_kind: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -897,22 +901,26 @@ pub struct ResolvedMount {
     pub readonly: bool,
     pub per_instance: bool,
     pub instance_source: bool,
+    pub source_is_file: bool,
 }
 
 pub(crate) const INSTANCE_VARS: [&str; 2] = ["${instance}", "${devcontainerId}"];
 
 impl Mount {
     pub fn resolve(&self, ctx: &MountContext) -> Result<ResolvedMount> {
-        let (kind, source, target, readonly) = match self {
-            Mount::Shorthand(s) => parse_shorthand(s)?,
+        let ((kind, source, target, readonly), source_kind) = match self {
+            Mount::Shorthand(s) => parse_shorthand_with_source_kind(s)?,
             Mount::Object(o) => (
-                o.kind.clone(),
-                o.source.clone(),
-                o.target.clone(),
-                o.readonly.unwrap_or(false),
+                (o.kind.clone(), o.source.clone(), o.target.clone(), o.readonly.unwrap_or(false)),
+                o.source_kind.as_deref().map(parse_source_kind).transpose()?,
             ),
         };
         let kind = kind.unwrap_or_else(|| "bind".to_string());
+        if source_kind.is_some() && kind != "bind" {
+            bail!("mount to `{target}`: a source kind applies to bind mounts only, not `{kind}`");
+        }
+        let source_is_file =
+            source_kind.unwrap_or_else(|| source.as_deref().is_some_and(template_names_file));
         let instance_source = source
             .as_deref()
             .is_some_and(|s| INSTANCE_VARS.iter().any(|v| s.contains(v)));
@@ -929,8 +937,43 @@ impl Mount {
             readonly,
             per_instance,
             instance_source,
+            source_is_file,
         })
     }
+}
+
+fn parse_source_kind(value: &str) -> Result<bool> {
+    match value {
+        "file" => Ok(true),
+        "dir" => Ok(false),
+        other => bail!("unknown mount source kind `{other}`; expected `file` or `dir`"),
+    }
+}
+
+fn template_names_file(template: &str) -> bool {
+    let mut literal = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("${") {
+        literal.push_str(&rest[..start]);
+        match rest[start..].find('}') {
+            Some(end) => {
+                literal.push('v');
+                rest = &rest[start + end + 1..];
+            }
+            None => {
+                literal.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    literal.push_str(rest);
+    if literal.ends_with('/') {
+        return false;
+    }
+    Path::new(&literal)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.trim_start_matches('.').contains('.'))
 }
 
 impl ResolvedMount {
@@ -950,7 +993,11 @@ impl ResolvedMount {
 pub(crate) type MountParts = (Option<String>, Option<String>, String, bool);
 
 pub(crate) fn parse_shorthand(spec: &str) -> Result<MountParts> {
-    let (mut kind, mut source, mut target, mut readonly) = (None, None, None, false);
+    parse_shorthand_with_source_kind(spec).map(|(parts, _)| parts)
+}
+
+pub(crate) fn parse_shorthand_with_source_kind(spec: &str) -> Result<(MountParts, Option<bool>)> {
+    let (mut kind, mut source, mut target, mut readonly, mut source_kind) = (None, None, None, false, None);
     for part in spec.split(',') {
         let part = part.trim();
         if part.is_empty() {
@@ -965,12 +1012,16 @@ pub(crate) fn parse_shorthand(spec: &str) -> Result<MountParts> {
             "source" | "src" => source = value,
             "target" | "destination" | "dst" => target = value,
             "readonly" | "ro" => readonly = value.as_deref() != Some("false"),
+            "source-kind" => {
+                let value = value.with_context(|| format!("mount `{spec}`: `source-kind` needs a value"))?;
+                source_kind = Some(parse_source_kind(&value)?);
+            }
             "consistency" | "bind-propagation" => {}
             other => bail!("unknown mount field `{other}` in `{spec}`"),
         }
     }
     let target = target.with_context(|| format!("mount `{spec}` is missing a target"))?;
-    Ok((kind, source, target, readonly))
+    Ok(((kind, source, target, readonly), source_kind))
 }
 
 pub const SUPPORTED_CACHES: &[&str] = &["pnpm", "cargo", "npm", "yarn", "go", "pip"];
@@ -2732,12 +2783,93 @@ onCreateCommand = { b = "make", a = ["cargo", "build"] }
     }
 
     #[test]
+    fn a_bind_source_is_a_file_by_its_template_not_the_substituted_name() {
+        let dotted = MountContext { instance: "web.2", shared_volumes: "/cfg/shared.volumes", ..ctx() };
+        let is_file = |source: &str| {
+            let m = Mount::Shorthand(format!("source={source},target=/t"));
+            m.resolve(&dotted).unwrap().source_is_file
+        };
+        assert!(!is_file("${sharedVolumes}/claude/${instance}"), "web.2 stays a dir");
+        assert!(!is_file("${sharedVolumes}/${devcontainerId}"));
+        assert!(!is_file("${sharedVolumes}"));
+        assert!(is_file("${sharedVolumes}/${devcontainerId}.json"));
+        assert!(is_file("${sharedVolumes}/creds.json"));
+        assert!(is_file("/abs/a.b/state.toml"));
+        assert!(!is_file("/abs/a.b/state"));
+        assert!(!is_file("${sharedVolumes}/.zshrc"), "leading dots don't count");
+        assert!(is_file("${sharedVolumes}/.env.local"));
+        assert!(!is_file("${sharedVolumes}/claude/"));
+        assert!(!is_file("${sharedVolumes}/creds.json/"), "a trailing slash names a dir");
+        assert!(!is_file("${sharedVolumes}/${devcontainerId}.d/"));
+        assert!(!is_file("${sharedVolumes}/${localEnv:NAME:x.json}"), "a default is part of its variable");
+    }
+
+    #[test]
+    fn a_source_kind_overrides_the_guess_both_ways_and_never_reaches_the_runtime() {
+        let shorthand = |spec: &str| Mount::Shorthand(spec.into()).resolve(&ctx());
+        let dir = shorthand("source=/s/foo.d,target=/t,source-kind=dir").unwrap();
+        assert!(!dir.source_is_file);
+        assert_eq!(dir.to_arg(), "type=bind,source=/s/foo.d,target=/t");
+        let file = shorthand("type=bind,source-kind=file,source=/s/token,target=/t,ro").unwrap();
+        assert!(file.source_is_file);
+        assert_eq!(file.to_arg(), "type=bind,source=/s/token,target=/t,readonly");
+        let object = |kind: &str, source: &str| {
+            Mount::Object(MountObject {
+                kind: None,
+                source: Some(source.into()),
+                target: "/t".into(),
+                readonly: None,
+                source_kind: Some(kind.into()),
+            })
+            .resolve(&ctx())
+        };
+        assert!(!object("dir", "/s/foo.d").unwrap().source_is_file);
+        assert!(object("file", "/s/token").unwrap().source_is_file);
+        assert_eq!(object("file", "/s/token").unwrap().to_arg(), "type=bind,source=/s/token,target=/t");
+
+        let err = |r: Result<ResolvedMount>| r.unwrap_err().to_string();
+        let volume = err(shorthand("type=volume,source=v,target=/t,source-kind=dir"));
+        assert!(volume.contains("bind mounts only, not `volume`"), "{volume}");
+        let tmpfs = Mount::Object(MountObject {
+            kind: Some("tmpfs".into()),
+            source: None,
+            target: "/t".into(),
+            readonly: None,
+            source_kind: Some("file".into()),
+        });
+        assert!(err(tmpfs.resolve(&ctx())).contains("bind mounts only"));
+        let bad = err(shorthand("source=/s/x,target=/t,source-kind=socket"));
+        assert!(bad.contains("unknown mount source kind `socket`"), "{bad}");
+        assert!(err(object("File", "/s/x")).contains("unknown mount source kind `File`"));
+        assert!(err(shorthand("source=/s/x,target=/t,source-kind")).contains("needs a value"));
+    }
+
+    #[test]
+    fn a_source_kind_parses_from_toml_in_both_forms() {
+        let config = Config::parse(
+            r#"
+[sandbox.s]
+image = "alpine"
+mounts = [
+  { source = "/s/foo.d", target = "/a", sourceKind = "dir" },
+  "source=/s/token,target=/b,source-kind=file",
+]
+"#,
+        )
+        .unwrap();
+        let mounts = config.resolve_sandbox("s").unwrap().properties.mounts.unwrap();
+        let resolved: Vec<_> = mounts.iter().map(|m| m.resolve(&ctx()).unwrap().source_is_file).collect();
+        assert_eq!(resolved, [false, true]);
+    }
+
+    #[test]
     fn devcontainer_id_is_the_instance_and_marks_volume_per_instance_but_a_shared_named_volume_is_not_its_to_delete() {
         let m = Mount::Object(MountObject {
             kind: Some("volume".into()),
             source: Some("dind-var-lib-docker-${devcontainerId}".into()),
             target: "/var/lib/docker".into(),
             readonly: None,
+            source_kind: None,
         });
         let resolved = m.resolve(&ctx()).unwrap();
         assert_eq!(resolved.source.as_deref(), Some("dind-var-lib-docker-repo-2"));

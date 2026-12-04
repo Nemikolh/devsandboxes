@@ -214,6 +214,7 @@ fn host_dir(dir: &Path, baked: &Baked) -> Result<String> {
         source: Some(baked.source.clone()),
         target: update.mount.clone(),
         readonly: Some(false),
+        source_kind: None,
     });
     let mount = mount.resolve(&ctx)?;
     if mount.instance_source {
@@ -225,7 +226,7 @@ fn host_dir(dir: &Path, baked: &Baked) -> Result<String> {
     }
     let policy = crate::worker_policy::Policy::for_dir(dir)?;
     run::guard_create(policy.as_ref(), Path::new(&source))?;
-    run::provision_bind_source(&source, false)?;
+    run::provision_bind_source(&source, false, false)?;
     Ok(mount.to_arg())
 }
 
@@ -346,6 +347,29 @@ mod tests {
         assert_eq!(found["upd"].update.every, std::time::Duration::from_secs(86400));
         assert_eq!(found["tool"].sandboxes, ["b"]);
         assert_eq!(skipped.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["d"]);
+    }
+
+    #[test]
+    fn host_dir_creates_a_dir_whatever_its_name() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let cfg = std::env::temp_dir().join(format!("devsandbox-update-dir-{stamp}"));
+        std::fs::create_dir_all(&cfg).unwrap();
+        let baked = Baked {
+            feature: "f".into(),
+            update: Update {
+                name: "upd".into(),
+                mount: "/opt/upd".into(),
+                command: vec!["/bin/up".into()],
+                every: std::time::Duration::from_secs(60),
+            },
+            source: "${sharedVolumes}/upd.v2".into(),
+        };
+        let arg = host_dir(&cfg, &baked);
+        let source = cfg.canonicalize().unwrap().join("shared-volumes/upd.v2");
+        let created = source.is_dir();
+        let _ = std::fs::remove_dir_all(&cfg);
+        assert_eq!(arg.unwrap(), format!("type=bind,source={},target=/opt/upd", source.display()));
+        assert!(created);
     }
 
     const CHILD_ROOT: &str = "DEVSANDBOX_UPDATE_TEST_ROOT";
