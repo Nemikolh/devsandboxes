@@ -15,13 +15,15 @@ use crate::features::{self, FeatureMetadata};
 use crate::runtime::{backend, NAME_PREFIX};
 
 use super::mounts::{
-    creatable_feature_source, feature_mount_decision, guard_create, provision_bind_source, MountDecision,
+    creatable_feature_source, feature_mount_decision, guard_create, provision_bind_source, MountDecision, Provisioned,
 };
 
 pub(super) struct FeatureContainerOpts {
     pub(super) mounts: Vec<String>,
     pub(super) volumes: Vec<String>,
     pub(super) bind_dirs: Vec<std::path::PathBuf>,
+    pub(super) instance_binds: Vec<String>,
+    pub(super) preexisting: Vec<(String, std::path::PathBuf)>,
     pub(super) privileged_by: Vec<String>,
     pub(super) claims: Vec<(String, crate::credentials::claim::Claim)>,
     pub(super) endpoints: Vec<crate::endpoints::Endpoint>,
@@ -53,6 +55,8 @@ pub(super) fn feature_container_opts(
         mounts: Vec::new(),
         volumes: Vec::new(),
         bind_dirs: Vec::new(),
+        instance_binds: Vec::new(),
+        preexisting: Vec::new(),
         privileged_by: Vec::new(),
         claims: Vec::new(),
         endpoints: Vec::new(),
@@ -81,10 +85,15 @@ pub(super) fn feature_container_opts(
                 resolved.readonly = true;
                 resolved.source_is_file = false;
             }
+            let mut preexisting = None;
             if let Some(source) = resolved.source.as_deref() {
                 if creatable_feature_source(&resolved.kind, source, ctx.shared_volumes) {
                     guard_create(policy, Path::new(source))?;
-                    opts.bind_dirs.extend(provision_bind_source(source, resolved.instance_source, resolved.source_is_file)?);
+                    match provision_bind_source(source, resolved.instance_source, resolved.source_is_file)? {
+                        Provisioned::Recorded(dir) => opts.bind_dirs.push(dir),
+                        Provisioned::Preexisting(canonical) => preexisting = Some((source.to_string(), canonical)),
+                        Provisioned::Untracked => {}
+                    }
                 }
             }
             let probe = |source: &str| std::fs::metadata(source).ok().map(|m| !m.is_dir());
@@ -97,6 +106,10 @@ pub(super) fn feature_container_opts(
                 MountDecision::Apply => {
                     taken.insert(resolved.target.clone());
                     opts.mounts.push(resolved.to_arg());
+                    if resolved.kind == "bind" && resolved.instance_source {
+                        opts.instance_binds.push(resolved.target.clone());
+                    }
+                    opts.preexisting.extend(preexisting);
                     if resolved.per_instance {
                         opts.volumes.extend(resolved.source.clone());
                     }

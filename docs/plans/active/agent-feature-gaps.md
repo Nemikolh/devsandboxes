@@ -151,7 +151,7 @@ requests*, credentials CLI and API references, dashboard doc.
   not write it (a volume or `identity = "host"` does). No chown: on the
   host the dir would become subuid-owned and `rm` fail.
 - An id-named bind source that already exists and isn't recorded
-  (`records_bind_dir`): `run` warns that phantom files there are skipped
+  (`mounts::bind_fate`): `run` and `rebuild` warn that phantom files there are skipped
   and `rm` keeps it.
 - Docs: `docs/architecture/instances/identity.md`,
   `mounts-and-state.md`; `instances/decisions.md` notes caches adopt an

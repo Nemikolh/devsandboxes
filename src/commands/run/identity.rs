@@ -181,6 +181,24 @@ pub(super) fn volume_targets(mounts: &[String]) -> Vec<String> {
         .collect()
 }
 
+pub(super) fn instance_bind_warning(plan: &Plan, user: &str, targets: &[String]) -> Option<String> {
+    let runtime = match plan.mode {
+        Mode::RootlessDocker => "docker",
+        Mode::RootlessPodman => "podman",
+        _ => return None,
+    };
+    let name = user.split(':').next().unwrap_or(user);
+    if plan.identity != Identity::Image || targets.is_empty() || name == "root" || name == "0" {
+        return None;
+    }
+    let listed = targets.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ");
+    let what = if targets.len() == 1 { "a per-instance bind dir" } else { "per-instance bind dirs" };
+    Some(format!(
+        "{listed}: {what} the image user may not be able to write under `identity = \"image\"` on rootless {runtime}; \
+         use a volume or `identity = \"host\"`"
+    ))
+}
+
 pub(super) fn socket_gid(mode: Mode, mounts: &[String]) -> Option<u32> {
     let docker_host = std::env::var("DOCKER_HOST").ok();
     let source = docker_socket_source(mode, mounts, docker_host.as_deref())?;
@@ -441,6 +459,29 @@ mod tests {
 
     fn host_plan(mode: Mode, selinux: bool) -> Plan {
         identity::plan(Probe { mode, selinux }, Identity::Host, vscode(), HOST)
+    }
+
+    #[test]
+    fn instance_bind_warning_only_for_a_literal_non_root_user_on_rootless() {
+        let image = |mode| identity::plan(Probe { mode, selinux: false }, Identity::Image, vscode(), HOST);
+        let one = ["/home/vscode/.agent".to_string()];
+        let warning = instance_bind_warning(&image(Mode::RootlessDocker), "vscode", &one).unwrap();
+        assert_eq!(
+            warning,
+            "`/home/vscode/.agent`: a per-instance bind dir the image user may not be able to write under \
+             `identity = \"image\"` on rootless docker; use a volume or `identity = \"host\"`"
+        );
+        let two = ["/a".to_string(), "/b".to_string()];
+        let warning = instance_bind_warning(&image(Mode::RootlessPodman), "1000:1000", &two).unwrap();
+        assert!(warning.starts_with("`/a`, `/b`: per-instance bind dirs") && warning.contains("rootless podman"), "{warning}");
+        for user in ["root", "0", "0:0", "root:root"] {
+            assert_eq!(instance_bind_warning(&image(Mode::RootlessDocker), user, &one), None, "{user} maps to the host user");
+        }
+        for mode in [Mode::Rootful, Mode::VmBacked, Mode::Unknown] {
+            assert_eq!(instance_bind_warning(&image(mode), "vscode", &one), None, "{mode:?}");
+        }
+        assert_eq!(instance_bind_warning(&host_plan(Mode::RootlessPodman, false), "vscode", &one), None, "keep-id maps it");
+        assert_eq!(instance_bind_warning(&image(Mode::RootlessDocker), "vscode", &[]), None);
     }
 
     #[test]

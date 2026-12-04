@@ -67,6 +67,18 @@ store, an ssh-agent bind) gets `z`; a `--mount` bind gets `relabel=shared`
 on podman. docker's `--mount` has no relabel option, so docker binds given
 as `--mount` are named in one warning instead.
 
+The per-instance dirs bound in from the host (a bind mount, config or
+feature, whose source names `${instance}` / `${devcontainerId}`; a
+per-instance cache; the shell history dir) are created by `run` as the
+host user and never chowned: chowned to a subuid, the host user's `rm`
+couldn't delete them. Every `identity = "host"` row execs as a user that
+maps to the host uid, so it can write there; `identity = "image"` on
+rootless docker or podman execs a non-root image user as a subuid that
+can't. `run` names those targets in one warning then
+(`commands::run::identity::instance_bind_warning`), pointing at a volume
+or `identity = "host"`; root, which both rootless runtimes map to the
+host user, gets none.
+
 ### Assumed ids
 
 `U:G` are `A`'s real ids (`Accounts::ids`), found in the built image's

@@ -51,8 +51,15 @@ pub(super) fn resolve_mounts(
     let mut out = ResolvedMounts::default();
     for resolved in resolved {
         if resolved.kind == "bind" {
+            if resolved.instance_source {
+                out.instance_binds.push(resolved.target.clone());
+            }
             if let Some(source) = &resolved.source {
-                out.bind_dirs.extend(provision_bind_source(source, resolved.instance_source, resolved.source_is_file)?);
+                match provision_bind_source(source, resolved.instance_source, resolved.source_is_file)? {
+                    Provisioned::Recorded(dir) => out.bind_dirs.push(dir),
+                    Provisioned::Preexisting(canonical) => out.preexisting.push((source.clone(), canonical)),
+                    Provisioned::Untracked => {}
+                }
             }
         }
         if resolved.per_instance {
@@ -68,6 +75,8 @@ pub(super) struct ResolvedMounts {
     pub(super) args: Vec<String>,
     pub(super) volumes: Vec<String>,
     pub(super) bind_dirs: Vec<PathBuf>,
+    pub(super) instance_binds: Vec<String>,
+    pub(super) preexisting: Vec<(String, PathBuf)>,
 }
 
 fn last_wins_by_target(mounts: Vec<ResolvedMount>) -> Vec<ResolvedMount> {
@@ -199,6 +208,7 @@ pub(super) struct ResolvedCaches {
     pub mounts: Vec<String>,
     pub env: Vec<(String, String)>,
     pub bind_dir: Option<PathBuf>,
+    pub instance_targets: Vec<String>,
     pub global: Vec<(String, PathBuf)>,
 }
 
@@ -230,7 +240,10 @@ pub(super) fn resolve_caches(
             out.env.push((var.to_string(), target.to_string()));
         }
         match scope {
-            CacheScope::Instance => out.bind_dir = Some(instance_dir.clone()),
+            CacheScope::Instance => {
+                out.bind_dir = Some(instance_dir.clone());
+                out.instance_targets.push(target.to_string());
+            }
             CacheScope::Global => out.global.push((name.to_string(), source)),
         }
     }
@@ -249,7 +262,7 @@ pub(super) fn global_cache_warning(instance: &str, name: &str, source: &Path, ha
     line
 }
 
-const HISTORY_TARGET: &str = "/commandhistory";
+pub(super) const HISTORY_TARGET: &str = "/commandhistory";
 
 pub(super) fn provision_shell_history(
     dir: &Path,
@@ -396,18 +409,56 @@ pub(crate) fn creatable_feature_source(kind: &str, source: &str, shared_volumes:
         && source != Path::new(shared_volumes)
 }
 
-pub(crate) fn provision_bind_source(source: &str, instance_source: bool, is_file: bool) -> Result<Option<PathBuf>> {
-    let created = ensure_bind_source(Path::new(source), is_file)?;
-    if !records_bind_dir(source, instance_source, created) {
-        return Ok(None);
-    }
-    Ok(Path::new(source).canonicalize().ok())
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Provisioned {
+    Recorded(PathBuf),
+    Preexisting(PathBuf),
+    Untracked,
 }
 
-pub(super) fn records_bind_dir(source: &str, instance_source: bool, created: bool) -> bool {
-    created
-        && instance_source
-        && !Path::new(source).components().any(|c| c == std::path::Component::ParentDir)
+pub(crate) fn provision_bind_source(source: &str, instance_source: bool, is_file: bool) -> Result<Provisioned> {
+    let created = ensure_bind_source(Path::new(source), is_file)?;
+    Ok(match bind_fate(source, instance_source, created) {
+        BindFate::Record => Path::new(source).canonicalize().map_or(Provisioned::Untracked, Provisioned::Recorded),
+        BindFate::Preexisting => {
+            Provisioned::Preexisting(Path::new(source).canonicalize().unwrap_or_else(|_| PathBuf::from(source)))
+        }
+        BindFate::Untracked => Provisioned::Untracked,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BindFate {
+    Record,
+    Preexisting,
+    Untracked,
+}
+
+pub(super) fn bind_fate(source: &str, instance_source: bool, created: bool) -> BindFate {
+    if !instance_source || Path::new(source).components().any(|c| c == std::path::Component::ParentDir) {
+        BindFate::Untracked
+    } else if created {
+        BindFate::Record
+    } else {
+        BindFate::Preexisting
+    }
+}
+
+pub(super) fn instance_bind_warnings(
+    plan: &crate::runtime::identity::Plan,
+    user: &str,
+    instance: &str,
+    targets: &[String],
+    preexisting: &[(String, PathBuf)],
+    recorded: &[PathBuf],
+) -> Vec<String> {
+    let unowned = preexisting.iter().filter(|(_, canonical)| !recorded.contains(canonical)).map(|(source, _)| {
+        format!(
+            "`{source}` already exists and isn't this instance's: phantom files aren't written there and `rm` \
+             keeps it (remove it, then `devsandbox rebuild {instance}` makes a fresh one)"
+        )
+    });
+    super::identity::instance_bind_warning(plan, user, targets).into_iter().chain(unowned).collect()
 }
 
 pub(super) fn ensure_bind_source(path: &Path, is_file: bool) -> Result<bool> {
@@ -434,6 +485,7 @@ pub(super) fn ensure_bind_source(path: &Path, is_file: bool) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::config::{CacheEntry, CacheTable, FolderEntry, FolderTable};
+    use crate::runtime::identity::{Accounts, Identity, Ids, Mode, Plan, Probe};
 
     fn ctx() -> MountContext<'static> {
         MountContext {
@@ -529,6 +581,7 @@ mod tests {
             ]
         );
         assert_eq!(caches.bind_dir, Some(instance_dir));
+        assert_eq!(caches.instance_targets, ["/var/cache/devsandbox/pnpm-store"], "only the per-instance cache");
         assert_eq!(caches.global, [("cargo".to_string(), cargo.clone())]);
         let props = SandboxProperties { caches: Some(vec![global("cargo")]), ..Default::default() };
         assert_eq!(resolve_caches(&dir, "id2", &props, None).unwrap().bind_dir, None);
@@ -772,11 +825,35 @@ mod tests {
     }
 
     #[test]
-    fn records_bind_dir_only_created_per_instance_sources() {
-        assert!(records_bind_dir("/cfg/shared-volumes/z/web", true, true));
-        assert!(!records_bind_dir("/cfg/shared-volumes/z/web", true, false), "existed before");
-        assert!(!records_bind_dir("/cfg/shared-volumes/z", false, true), "shared by every instance");
-        assert!(!records_bind_dir("/cfg/web/../dockerfiles", true, true));
+    fn bind_fate_records_only_created_per_instance_sources() {
+        assert_eq!(bind_fate("/cfg/shared-volumes/z/web", true, true), BindFate::Record);
+        assert_eq!(bind_fate("/cfg/shared-volumes/z/web", true, false), BindFate::Preexisting, "existed before");
+        assert_eq!(bind_fate("/cfg/shared-volumes/z", false, true), BindFate::Untracked, "shared by every instance");
+        assert_eq!(bind_fate("/cfg/shared-volumes/z", false, false), BindFate::Untracked);
+        assert_eq!(bind_fate("/cfg/web/../dockerfiles", true, true), BindFate::Untracked);
+        assert_eq!(bind_fate("/cfg/web/../dockerfiles", true, false), BindFate::Untracked, "`rm` never could delete it");
+    }
+
+    fn image_plan(mode: Mode) -> Plan {
+        let accounts = Accounts { remote_user: Some("vscode"), ..Default::default() };
+        crate::runtime::identity::plan(Probe { mode, selinux: false }, Identity::Image, accounts, Ids { uid: 501, gid: 20 })
+    }
+
+    #[test]
+    fn instance_bind_warnings_name_each_unrecorded_source_every_run() {
+        let plan = image_plan(Mode::Rootful);
+        let source = |s: &str| (s.to_string(), PathBuf::from(s));
+        let preexisting = [source("/cfg/shared-volumes/agent/web"), source("/cfg/shared-volumes/mine/web")];
+        let recorded = [PathBuf::from("/cfg/shared-volumes/mine/web")];
+        let warnings = instance_bind_warnings(&plan, "vscode", "web", &["/a".into()], &preexisting, &recorded);
+        assert_eq!(
+            warnings,
+            ["`/cfg/shared-volumes/agent/web` already exists and isn't this instance's: phantom files aren't written \
+              there and `rm` keeps it (remove it, then `devsandbox rebuild web` makes a fresh one)"]
+        );
+        let warnings = instance_bind_warnings(&image_plan(Mode::RootlessDocker), "vscode", "web", &["/a".into()], &preexisting, &recorded);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].starts_with("`/a`: a per-instance bind dir"), "{}", warnings[0]);
     }
 
     #[test]
@@ -806,10 +883,17 @@ mod tests {
         assert_eq!(first.bind_dirs, vec![sv.join("agent/web"), sv.join("web.json")]);
         assert!(sv.join("agent/web").is_dir() && sv.join("web.json").is_file() && sv.join("shared").is_dir());
         assert_eq!(first.volumes, ["vol-web"]);
+        assert_eq!(first.instance_binds, ["/a", "/b.json", "/d"]);
+        let pre = cfg.join("pre-web");
+        assert_eq!(first.preexisting, [(pre.display().to_string(), pre.clone())]);
 
         let rebuild = resolve_mounts(&cfg, &cfg, "app", "web", &sandbox, None, &Fence::default()).unwrap();
         assert!(rebuild.bind_dirs.is_empty(), "nothing created this time");
-        assert_eq!(merge_volumes(&first.bind_dirs, rebuild.bind_dirs), first.bind_dirs);
+        let recorded = merge_volumes(&first.bind_dirs, rebuild.bind_dirs);
+        assert_eq!(recorded, first.bind_dirs);
+        let plan = image_plan(Mode::Rootful);
+        let warnings = instance_bind_warnings(&plan, "vscode", "web", &[], &rebuild.preexisting, &recorded);
+        assert!(warnings.len() == 1 && warnings[0].starts_with(&format!("`{}` already exists", pre.display())), "{warnings:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

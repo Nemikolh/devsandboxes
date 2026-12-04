@@ -61,6 +61,12 @@ In `materialize` / `run_container`:
   in it, is never recorded): its canonical path goes in
   `Instance.bind_dirs` (accumulated across rebuilds) and `rm` deletes it,
   so a later instance reusing the id starts without the old one's files.
+  One that already existed (left by a failed `rm`, a lost `state.toml`,
+  made by hand) is left unrecorded, never adopted
+  ([decisions](decisions.md#per-instance-bind-dirs)): every `run` and
+  `rebuild` warns, while its canonical path isn't among the instance's
+  `bind_dirs`, that phantom files skip it and `rm` keeps it
+  (`commands::run::mounts::instance_bind_warnings`).
   These per-instance volumes and bind dirs, and only these (by exact
   volume name or bind source), are where a credential claim's phantom
   files may be written ([images and features](images-and-features.md#credential-claims),

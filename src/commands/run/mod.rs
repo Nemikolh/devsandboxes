@@ -61,8 +61,9 @@ pub(crate) use ssh_agent::{
 use image::{feature_container_opts, image_for, privileged_decision};
 use lifecycle::run_host_commands;
 use mounts::{
-    global_cache_warning, merge_volumes, provision_shell_history, resolve_caches, resolve_folders, resolve_mounts,
-    resolve_shell_rc, shell_rc_wiring, sort_parents_first, write_workspace_file, ResolvedMounts,
+    global_cache_warning, instance_bind_warnings, merge_volumes, provision_shell_history, resolve_caches,
+    resolve_folders, resolve_mounts, resolve_shell_rc, shell_rc_wiring, sort_parents_first, write_workspace_file,
+    ResolvedMounts,
 };
 pub(crate) use progress::{OnFailure, Tracker};
 pub(crate) use tool_env::BrowserSandbox;
@@ -634,8 +635,13 @@ pub(crate) fn materialize(
     let container_env =
         ContainerEnv::resolve(props.container_env.as_ref(), facts.env.clone(), facts::home(props, &facts), &var_ctx);
     let var_ctx = MountContext { container_env: Some(&container_env), ..var_ctx };
-    let ResolvedMounts { args: mut mounts, volumes: mut instance_volumes, bind_dirs: mut created_dirs } =
-        resolve_mounts(dir, folder, &basename, instance_id, sandbox, Some(&container_env), &fence)?;
+    let ResolvedMounts {
+        args: mut mounts,
+        volumes: mut instance_volumes,
+        bind_dirs: mut created_dirs,
+        instance_binds: mut instance_bind_targets,
+        preexisting: mut preexisting_binds,
+    } = resolve_mounts(dir, folder, &basename, instance_id, sandbox, Some(&container_env), &fence)?;
     for fm in &folder_mounts {
         mounts.push(format!(
             "type=bind,source={},target={}",
@@ -646,11 +652,13 @@ pub(crate) fn materialize(
     let caches = resolve_caches(&config_dir, instance_id, props, policy.as_ref())?;
     mounts.extend(caches.mounts);
     created_dirs.extend(caches.bind_dir);
+    instance_bind_targets.extend(caches.instance_targets);
     let mut extra_env = caches.env;
     let shell_history = if props.persist_shell_history == Some(true) {
         let (path, mount, env) = provision_shell_history(dir, instance_id, policy.as_ref())?;
         mounts.push(mount);
         extra_env.push(env);
+        instance_bind_targets.push(mounts::HISTORY_TARGET.to_string());
         Some(path)
     } else {
         None
@@ -662,6 +670,8 @@ pub(crate) fn materialize(
     mounts.extend(feature.mounts);
     instance_volumes.extend(feature.volumes);
     created_dirs.extend(feature.bind_dirs);
+    instance_bind_targets.extend(feature.instance_binds);
+    preexisting_binds.extend(feature.preexisting);
     let previous = state.instances.get(instance);
     let volumes = merge_volumes(previous.map(|i| i.volumes.as_slice()).unwrap_or_default(), instance_volumes);
     let bind_dirs = merge_volumes(previous.map(|i| i.bind_dirs.as_slice()).unwrap_or_default(), created_dirs);
@@ -701,6 +711,9 @@ pub(crate) fn materialize(
     let (plan, seccomp) = identity::plan_for(&image, facts::accounts(props, &facts), props, extras.reprobe, privileged);
     let root_plan = tool_env::root_plan(plan.exec_user.as_deref());
     let owner = plan.exec_user.as_deref().or(plan.create_user.as_deref()).or(facts.user.as_deref()).unwrap_or("root");
+    for warning in instance_bind_warnings(&plan, owner, instance, &instance_bind_targets, &preexisting_binds, &own_dirs) {
+        notes::warn(warning);
+    }
     let layers = facts.env.iter().map(|(k, v)| (k, v)).chain(&container_env.sandbox).chain(&run_env);
     let proxying = claims::Proxying {
         image: &image,

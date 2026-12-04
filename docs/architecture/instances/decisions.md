@@ -178,7 +178,10 @@ runtime mode into a plan, applied at create in the container layer by
 - Rejected: literal users by default (kept as `"image"`); a build-time
   `usermod` layer (bakes the host uid in, breaks the cache); idmapped mounts
   (best effort instead: the image's `/etc/passwd`, else 1000:1000); adding
-  `common-utils` implicitly (the config owns the image: root plus a warning).
+  `common-utils` implicitly (the config owns the image: root plus a warning);
+  chowning a per-instance bind dir to the image user under `"image"` on a
+  rootless runtime (a subuid-owned host dir the host user's `rm` can't
+  delete: a warning instead).
 - Code: `runtime::identity::plan`, `commands::run::identity::plan_for`,
   `commands::run::identity::probe`, `commands::run::facts::image_facts`
 
@@ -273,6 +276,27 @@ global cache every time. Mechanism:
   daemon's [package store](../daemon/package-cache.md)).
 - Code: `commands::run::mounts::resolve_caches`,
   `commands::run::mounts::global_cache_warning`
+
+## Per-instance bind dirs
+
+A per-instance bind source is the instance's (recorded in
+`Instance.bind_dirs`, open to phantom files, deleted by `rm`) only when
+this instance's `run` created it; one that already existed is left alone,
+with a warning on every `run` and `rebuild`. A per-instance cache, by
+contrast, is recorded whether or not its dir existed. Mechanism:
+[mounts and state](mounts-and-state.md#what-run-mounts).
+
+- Why: a cache holds only re-downloadable data, so adopting and later
+  deleting a leftover one loses nothing; a bind dir may hold the user's
+  own files, which `rm` would then delete.
+- Why every run: build notes are replaced per run, so a warning given once
+  drops out of sight while the dir still isn't the instance's.
+- Rejected: adopting an existing bind dir; warning on the first run only
+  (misses a failed first run, a mount added later, and a dir a failed run
+  left behind).
+- Code: `commands::run::mounts::bind_fate`,
+  `commands::run::mounts::instance_bind_warnings`,
+  `commands::run::mounts::resolve_caches`
 
 ## Bind source kind
 
