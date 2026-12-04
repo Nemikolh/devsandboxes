@@ -410,15 +410,27 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     };
     cx.credential = Some(name.to_string());
 
-    let Some(approved) = entry.approved_claim(&own.version) else {
-        let short = &own.version[..own.version.len().min(12)];
-        return Err(Refusal::refused(format!(
-            "the `{kind}` claim of feature `{}` (version {short}) isn't approved for credential `{name}`",
-            own.feature
-        ))
-        .todo(format!("devsandbox access approve {name}")));
+    let builtin = own.builtin.then(|| crate::credentials::builtin::by_kind(kind)).flatten().filter(|b| b.version() == own.version);
+    let approved = match (entry.approved_claim(&own.version), builtin) {
+        (Some(approved), _) => claim::from_canonical(approved).map_err(|e| internal(format!("{e:#}")))?.1,
+        (None, Some(current)) => current.pinned.clone(),
+        (None, None) if own.builtin => {
+            let short = &own.version[..own.version.len().min(12)];
+            return Err(Refusal::refused(format!(
+                "instance `{key}` runs version {short} of the built-in `{kind}` claim, which this devsandbox doesn't ship \
+                 and credential `{name}` never recorded"
+            ))
+            .todo(format!("devsandbox rebuild {key}")));
+        }
+        (None, None) => {
+            let short = &own.version[..own.version.len().min(12)];
+            return Err(Refusal::refused(format!(
+                "the `{kind}` claim of feature `{}` (version {short}) isn't approved for credential `{name}`",
+                own.features.join("`, `")
+            ))
+            .todo(format!("devsandbox access approve {name}")));
+        }
     };
-    let (_, approved) = claim::from_canonical(approved).map_err(|e| internal(format!("{e:#}")))?;
     if approved.refusal.is_some() && !git {
         cx.shape = approved.refusal.clone();
     }

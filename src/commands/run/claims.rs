@@ -30,8 +30,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::config::{parse_shorthand, SandboxProperties};
-use crate::credentials::claim::Claim;
-use crate::credentials::instance::{self, Intercept, InstanceClaim};
+use crate::credentials::instance::{self, Intercept, InstanceClaim, Selected};
 use crate::runtime::backend;
 use crate::state::Instance;
 
@@ -162,9 +161,9 @@ pub(super) fn wire(
         instance::mint_phantom,
     )?;
     let mut claims = planned.claims;
-    for ((_, claim), record) in kept.iter().zip(claims.iter_mut()) {
-        wired.env.extend(instance::env(claim, record));
-        let (files, warnings) = instance::render_files(claim, record, home, owner, targets);
+    for (selected, record) in kept.iter().zip(claims.iter_mut()) {
+        wired.env.extend(instance::env(selected, record));
+        let (files, warnings) = instance::render_files(selected, record, home, owner, targets);
         for w in warnings {
             super::notes::noted!("warning: {w}");
         }
@@ -201,9 +200,9 @@ pub(super) fn wire(
     Ok(wired)
 }
 
-fn side_env(intercept: &Intercept, kept: &[(String, Claim)], aliases: &[String]) -> Vec<(String, String)> {
+fn side_env(intercept: &Intercept, kept: &[Selected], aliases: &[String]) -> Vec<(String, String)> {
     let mut env = instance::intercept_env(intercept, aliases);
-    let knobs = kept.iter().filter_map(|(_, c)| c.wiring.ca.as_ref()).map(|ca| ca.env.clone());
+    let knobs = kept.iter().flat_map(Selected::ca_envs).map(str::to_string);
     let cargo = crate::config::cache_hosts("cargo").iter().any(|h| intercept.caches.iter().any(|c| c == h));
     let cargo = cargo.then(|| "CARGO_HTTP_CAINFO".to_string());
     env.extend(knobs.chain(cargo).map(|var| (var, intercept.bundle.clone())));
@@ -377,7 +376,7 @@ pub(crate) fn git_check(_: &Instance, _: bool) -> Vec<String> {
     Vec::new()
 }
 
-fn brokered_here(dir: &Path, kept: instance::Found) -> Result<Option<instance::Found>> {
+fn brokered_here(dir: &Path, kept: Vec<Selected>) -> Result<Option<Vec<Selected>>> {
     let why = if cfg!(unix) {
         let data = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))?;
         crate::worker_policy::fleet_root_of(&data, dir)?
@@ -386,8 +385,8 @@ fn brokered_here(dir: &Path, kept: instance::Found) -> Result<Option<instance::F
         Some("needs the host daemon, which is unix-only".to_string())
     };
     let Some(why) = why else { return Ok(Some(kept)) };
-    for (feature, claim) in &kept {
-        super::notes::noted!("warning: feature `{feature}`: the `{}` claim {why}: skipped", claim.kind);
+    for s in &kept {
+        super::notes::noted!("warning: {}: the `{}` claim {why}: skipped", features_label(&s.features()), s.claim.kind);
     }
     Ok(None)
 }
@@ -396,7 +395,7 @@ fn brokered_here(dir: &Path, kept: instance::Found) -> Result<Option<instance::F
 fn check_credentials(
     props: &SandboxProperties,
     profile: Option<&str>,
-    kept: &[(String, Claim)],
+    kept: &[Selected],
     unapproved: Unapproved,
     rebuilt: Option<&str>,
 ) -> Result<()> {
@@ -410,7 +409,7 @@ fn check_credentials_at(
     path: &Path,
     props: &SandboxProperties,
     profile: Option<&str>,
-    kept: &[(String, Claim)],
+    kept: &[Selected],
     mode: Unapproved,
     rebuilt: Option<&str>,
     term: &mut dyn crate::commands::login::Term,
@@ -418,7 +417,8 @@ fn check_credentials_at(
     use crate::credentials::home;
     let creds = home::load(path)?;
     use crate::credentials::{claim::TokenKind, tokens};
-    for (feature, claim) in kept {
+    for s in kept {
+        let (claim, label) = (&s.claim, features_label(&s.features()));
         let kind = claim.kind.as_str();
         let access = props.access.as_ref().and_then(|a| a.get(kind));
         let named = access.and_then(|a| a.credential.as_deref());
@@ -427,17 +427,19 @@ fn check_credentials_at(
             let any = [TokenKind::App, TokenKind::User];
             tokens::pick(claim.pinned.tokens.as_ref(), &any, wanted, kind, named.unwrap_or(kind))?;
             super::notes::noted!(
-                "warning: feature `{feature}`: no `{kind}` credential here: `devsandbox login {}` stores one; \
+                "warning: {label}: no `{kind}` credential here: `devsandbox login {}` stores one; \
                  the sandbox is wired for it, no rebuild needed",
                 named.unwrap_or(kind)
             );
             continue;
         };
         let version = claim.version();
-        if entry.approved_claim(&version).is_none() {
+        if s.builtin && entry.approved_claim(&version).is_none() {
+            home::update(path, |h| home::record_builtin(h, name, &claim.canonical()))?;
+        } else if entry.approved_claim(&version).is_none() {
             let canonical = claim.canonical();
             home::update(path, |h| home::record_pending(h, name, &canonical))?;
-            let what = unapproved(name, feature, kind, &version);
+            let what = unapproved(name, &s.wirings[0].0, kind, &version);
             match mode {
                 Unapproved::FailOnAsk => return Err(NeedsApproval(what).into()),
                 Unapproved::Ask if term.tty() => {
@@ -457,11 +459,18 @@ fn check_credentials_at(
 fn check_credentials(
     _: &SandboxProperties,
     _: Option<&str>,
-    _: &[(String, Claim)],
+    _: &[Selected],
     _: Unapproved,
     _: Option<&str>,
 ) -> Result<()> {
     Ok(())
+}
+
+fn features_label(features: &[String]) -> String {
+    match features {
+        [one] => format!("feature `{one}`"),
+        many => format!("features {}", many.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")),
+    }
 }
 
 pub(super) fn mount_targets(workspace: &str, volumes: &[String], mounts: &[String]) -> Vec<String> {
@@ -490,6 +499,7 @@ pub(super) fn warn_foreign_files(container: &str, claims: &[InstanceClaim]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::instance::sel;
 
     #[test]
     fn mount_targets_cover_workspace_volumes_and_mounts() {
@@ -541,7 +551,7 @@ mod tests {
         claim.wiring.ca = Some(crate::credentials::claim::Ca { env: "SENTRY_CA".into() });
         let kept = vec![("./s".to_string(), claim)];
         let cargo = vec!["index.crates.io".to_string(), "static.crates.io".to_string()];
-        let planned = instance::plan(&kept, &[], None, None, None, &cargo, |_| Ok("p".into())).unwrap();
+        let planned = instance::plan(&sel(&kept), &[], None, None, None, &cargo, |_| Ok("p".into())).unwrap();
         let shared = planned.proxy.unwrap();
         assert_eq!(shared.hosts, ["de.sentry.io", "index.crates.io", "sentry.io", "static.crates.io", "us.sentry.io"]);
         let i = Intercept {
@@ -554,7 +564,7 @@ mod tests {
             bundle: "/b".into(),
             installed: None,
         };
-        let env = side_env(&i, &kept, &[]);
+        let env = side_env(&i, &sel(&kept), &[]);
         assert!(env.contains(&("SENTRY_CA".into(), "/b".into())), "{env:?}");
         assert!(env.contains(&("CARGO_HTTP_CAINFO".into(), "/b".into())), "{env:?}");
     }
@@ -572,14 +582,14 @@ mod tests {
             let config = crate::config::Config::parse(&format!("[sandbox.s]\nimage = \"x\"\n{toml}")).unwrap();
             config.resolve_sandbox("s").unwrap().properties
         };
-        check_credentials_at(&path, &props(""), None, &kept, Unapproved::Refuse, None, &mut no_term()).unwrap();
+        check_credentials_at(&path, &props(""), None, &sel(&kept), Unapproved::Refuse, None, &mut no_term()).unwrap();
 
         home::update(&path, |h: &mut Home| Ok(h.insert("sentry-work".into(), Entry::new("sentry", None)))).unwrap();
-        let err = check_credentials_at(&path, &props(""), None, &kept, Unapproved::Refuse, None, &mut no_term()).unwrap_err();
+        let err = check_credentials_at(&path, &props(""), None, &sel(&kept), Unapproved::Refuse, None, &mut no_term()).unwrap_err();
         assert!(unapproved_stop(&err), "{err}");
         assert!(err.to_string().ends_with("run `devsandbox access approve sentry-work`, then try again"), "{err}");
         assert_eq!(home::load(&path).unwrap()["sentry-work"].pending[0].version, claim.version());
-        let err = check_credentials_at(&path, &props(""), None, &kept, Unapproved::Refuse, Some("web"), &mut no_term()).unwrap_err();
+        let err = check_credentials_at(&path, &props(""), None, &sel(&kept), Unapproved::Refuse, Some("web"), &mut no_term()).unwrap_err();
         assert!(unapproved_stop(&err), "{err}");
         assert!(err.to_string().ends_with("run `devsandbox access approve sentry-work`, then `devsandbox rebuild web`"), "{err}");
 
@@ -589,9 +599,9 @@ mod tests {
             Ok(e.approve(v))
         })
         .unwrap();
-        check_credentials_at(&path, &props(""), None, &kept, Unapproved::Refuse, None, &mut no_term()).unwrap();
+        check_credentials_at(&path, &props(""), None, &sel(&kept), Unapproved::Refuse, None, &mut no_term()).unwrap();
         home::update(&path, |h: &mut Home| Ok(h.insert("gh".into(), Entry::new("github", None)))).unwrap();
-        let err = check_credentials_at(&path, &props("[sandbox.s.access.sentry]\ncredential = \"gh\"\n"), None, &kept, Unapproved::Refuse, None, &mut no_term())
+        let err = check_credentials_at(&path, &props("[sandbox.s.access.sentry]\ncredential = \"gh\"\n"), None, &sel(&kept), Unapproved::Refuse, None, &mut no_term())
             .unwrap_err()
             .to_string();
         assert!(err.contains("a `github` credential"), "{err}");
@@ -611,7 +621,7 @@ mod tests {
             let config = crate::config::Config::parse(&format!("[sandbox.s]\nimage = \"x\"\n{toml}")).unwrap();
             config.resolve_sandbox("s").unwrap().properties
         };
-        let check = |toml: &str| check_credentials_at(&path, &props(toml), None, &kept, Unapproved::Refuse, None, &mut no_term()).map_err(|e| e.to_string());
+        let check = |toml: &str| check_credentials_at(&path, &props(toml), None, &sel(&kept), Unapproved::Refuse, None, &mut no_term()).map_err(|e| e.to_string());
         let app = "[sandbox.s.access.github]\nas = \"app\"\n";
         let user = "[sandbox.s.access.github]\nas = \"user\"\n";
         check("").unwrap();
@@ -633,10 +643,33 @@ mod tests {
         assert!(check(user).unwrap_err().contains("offers `as = [\"app\"]`, not `user`"));
 
         let sentry = vec![("./s".to_string(), crate::credentials::home::tests::sentry())];
-        let err = check_credentials_at(&path, &props("[sandbox.s.access.sentry]\nas = \"user\"\n"), None, &sentry, Unapproved::Refuse, None, &mut no_term())
+        let err = check_credentials_at(&path, &props("[sandbox.s.access.sentry]\nas = \"user\"\n"), None, &sel(&sentry), Unapproved::Refuse, None, &mut no_term())
             .unwrap_err()
             .to_string();
         assert!(err.contains("the `sentry` claim declares no token kinds"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_builtin_version_is_recorded_approved_without_asking() {
+        use crate::credentials::home::{self, Entry, Home};
+        let dir = std::env::temp_dir().join(format!("dsv-run-claims-builtin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = home::path(&dir);
+        let wiring = serde_json::json!({ "phantom": { "env": ["CLAUDE_CODE_OAUTH_TOKEN"] } });
+        let claim = crate::credentials::claim::parse("anthropic", &wiring).unwrap();
+        let other = crate::credentials::claim::parse("anthropic", &serde_json::json!({ "phantom": { "env": ["Z"] } })).unwrap();
+        let kept = instance::select(vec![("./cc".into(), claim.clone()), ("./z".into(), other)]).unwrap();
+        let props = crate::config::Config::parse("[sandbox.s]\nimage = \"x\"\n").unwrap().resolve_sandbox("s").unwrap().properties;
+        home::update(&path, |h: &mut Home| Ok(h.insert("claude".into(), Entry::new("anthropic", None)))).unwrap();
+        for mode in [Unapproved::Refuse, Unapproved::FailOnAsk, Unapproved::Ask] {
+            check_credentials_at(&path, &props, None, &kept, mode, None, &mut no_term()).unwrap();
+        }
+        let entry = home::load(&path).unwrap()["claude"].clone();
+        assert_eq!(entry.approved.len(), 1, "recorded once");
+        assert_eq!(entry.approved_claim(&claim.version()), Some(claim.canonical().as_str()));
+        assert!(entry.pending.is_empty(), "never pending");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -662,7 +695,7 @@ mod tests {
         entry.approve(Version::of(&old));
         home::update(&path, |h: &mut Home| Ok(h.insert("sentry-work".into(), entry))).unwrap();
         let approved = || home::load(&path).unwrap()["sentry-work"].approved_claim(&new.version()).is_some();
-        let check = |mode, term: &mut Script| check_credentials_at(&path, &props, None, &kept, mode, None, term);
+        let check = |mode, term: &mut Script| check_credentials_at(&path, &props, None, &sel(&kept), mode, None, term);
 
         let err = check(Unapproved::FailOnAsk, &mut Script::new(true, &[], None)).unwrap_err();
         let message = err.downcast_ref::<NeedsApproval>().expect("NeedsApproval").0.clone();

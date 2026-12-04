@@ -1360,7 +1360,8 @@ forwardPorts = ["redis:6379"]
         let api = state.instances.get_mut("api").unwrap();
         api.claims = vec![crate::credentials::instance::InstanceClaim {
             kind: "sentry".into(),
-            feature: "./s".into(),
+            features: vec!["./s".into()],
+            builtin: false,
             version: "v".into(),
             claim: "{}".into(),
             phantom: "p".into(),

@@ -2,11 +2,11 @@
 //! for model access (docs/architecture/credentials/providers.md). Each is
 //! a JSON file under `builtin/` in exactly the format of a feature's
 //! `customizations.devsandbox.credentials.<kind>`, parsed once by
-//! [`claim::parse`], so it obeys every rule a feature's claim does. A
+//! `claim::parse_builtin`, so it obeys every rule a feature's claim does,
+//! but holds no wiring: its `phantom` names only the prefix, which is
+//! pinned. A feature naming the kind wires it (`claim::parse`). A
 //! built-in that fails to parse is absent (`by_kind` answers `None`), never
 //! a panic: `tests::every_builtin_parses` keeps that from shipping.
-
-#![allow(dead_code, reason = "`run` and `login` read the registry from the next rollout step on")]
 
 use std::sync::LazyLock;
 
@@ -23,7 +23,7 @@ fn parsed() -> Vec<Result<Claim>> {
         .iter()
         .map(|(kind, src)| {
             let value: serde_json::Value = serde_json::from_str(src).with_context(|| format!("built-in `{kind}` isn't JSON"))?;
-            claim::parse(kind, &value).with_context(|| format!("built-in claim `{kind}`"))
+            claim::parse_builtin(kind, &value).with_context(|| format!("built-in claim `{kind}`"))
         })
         .collect()
 }
@@ -79,6 +79,7 @@ mod tests {
         let passes: Vec<(&str, String)> =
             p.upstreams.iter().flat_map(|u| u.pass.iter().map(move |r| (u.host.as_str(), r.to_string()))).collect();
         assert_eq!(passes, [("platform.claude.com", "GET /v1/oauth/hello".to_string())], "only the first-start probe");
-        assert!(c.wiring.phantom.prefix.as_deref().is_some_and(|x| x.starts_with("sk-ant-oat")), "Claude Code reads OAuth mode from it");
+        assert!(p.prefix.as_deref().is_some_and(|x| x.starts_with("sk-ant-oat")), "Claude Code reads OAuth mode from it");
+        assert_eq!(c.wiring, claim::Wiring::default(), "a built-in holds no wiring");
     }
 }

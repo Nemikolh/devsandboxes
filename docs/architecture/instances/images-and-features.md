@@ -218,10 +218,16 @@ What a feature's claim (`credentials::claim`; the contract is
 turns into on the instance, in `materialize` once the identity plan is
 known (`claims::wire`, the pure parts in `credentials::instance`):
 
-- **Which apply** (`instance::select`): a second feature claiming a kind
-  another feature claims is refused, naming both, and so is a second
-  `intercept` claim of an upstream another intercept claim has (the broker
-  picks a connection's claim by its host), naming both features. On an
+- **Which apply** (`instance::select`, into `instance::Selected`): a
+  second feature claiming a kind another feature claims is refused,
+  naming both, and so is a second `intercept` claim of an upstream
+  another intercept claim has (the broker picks a connection's claim by
+  its host), naming both features. A built-in claim's kind
+  ([providers](../credentials/providers.md)) is the exception: every
+  feature naming it adds its wiring to the one claim (`Selected::wirings`,
+  `InstanceClaim::features`, `InstanceClaim::builtin`), and two wirings
+  setting one env var (`phantom.env` or `ca.env`) or writing one phantom
+  file are refused, naming both features. On an
   instance placed here by another member
   (its config root under the fleet dir, `worker_policy::fleet_root_of`)
   every claim is skipped with a warning, and off unix too (no daemon).
@@ -229,7 +235,9 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   `access.<kind>.credential` names, else the one of that kind granted to
   the instance's profile; several granted is refused, naming them. None
   is a warning naming `devsandbox login`: the claim is wired anyway, so a
-  later login needs no rebuild. One that hasn't approved the claim's
+  later login needs no rebuild. A built-in claim's version is recorded
+  approved for it on its own (`home::record_builtin`): never pending, never
+  asked. One that hasn't approved a feature's claim's
   version gets it recorded pending (`home::record_pending`), then
   (`claims::Unapproved`) on a TTY `run` shows its review and asks
   (`access::ask_approve`): a yes approves it in place and the run goes on.
@@ -243,8 +251,9 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   keeps its instance as `failed`, and its refusal (`claims::refusal`)
   names `devsandbox rebuild <instance>`. Which
   credential serves a claim isn't kept: the broker resolves it per call.
-- **Phantoms and ports** (`instance::plan`): per claim a phantom, the
-  claim's `phantom.prefix` (else `dsbx_<kind>_`) and 24 random base62
+- **Phantoms and ports** (`instance::plan`): per claim a phantom, however
+  many features wire it: a built-in's pinned prefix (`Pinned::prefix`),
+  else the feature claim's `phantom.prefix`, else `dsbx_<kind>_`, and 24 random base62
   characters (`mint_phantom`), and container-loopback ports from
   `instance::PORTS` (29000-29999: below the ephemeral range and
   Kubernetes' NodePorts, above dev-server defaults; per container, so
@@ -263,7 +272,9 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   `proxy-listen` and each git host's phantom as `credential`
   (`instance::broker_spec`). The instance's `incarnation`
   (`mint_incarnation`) is minted at create and kept by `rebuild`.
-- **Env** (`instance::env`, `-e` on the container): each `phantom.env`
+- **Env** (`instance::env`, `-e` on the container; phantom files by
+  `instance::render_files`, a skipped one's warning naming its feature),
+  over every wiring of a claim: each `phantom.env`
   variable is the phantom, `baseUrl`'s is
   `http://127.0.0.1:<the first upstream's port>`. With a shared proxy port
   (`instance::intercept_env`):

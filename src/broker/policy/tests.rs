@@ -1,7 +1,7 @@
 use super::*;
 use crate::broker::head::parse_head;
 use crate::credentials::home::{Entry, Version};
-use crate::credentials::instance::plan;
+use crate::credentials::instance::{plan, sel};
 
 pub(crate) const OWN: &str = "sntrys_own";
 pub(crate) const FOREIGN: &str = "sntrys_foreign";
@@ -14,7 +14,7 @@ pub(crate) fn sentry() -> claim::Claim {
 
 fn anth() -> claim::Claim {
     let v = serde_json::json!({
-        "upstreams": ["api.anthropic.com"],
+        "upstreams": ["api.llm.test"],
         "mode": "base-url",
         "baseUrl": "ANTHROPIC_BASE_URL",
         "inject": [{ "header": "x-api-key", "format": "{token}" }],
@@ -66,7 +66,7 @@ pub(crate) fn instance(key: &str, claims: Vec<InstanceClaim>) -> Instance {
 pub(crate) fn claims(selected: &[claim::Claim], phantoms: &[&str]) -> Vec<InstanceClaim> {
     let selected: Vec<(String, claim::Claim)> = selected.iter().map(|c| (format!("./{}", c.kind), c.clone())).collect();
     let mut next = phantoms.iter();
-    plan(&selected, &[], None, None, None, &[], |_| Ok(next.next().unwrap().to_string())).unwrap().claims
+    plan(&sel(&selected), &[], None, None, None, &[], |_| Ok(next.next().unwrap().to_string())).unwrap().claims
 }
 
 pub(crate) fn state_with(claim: claim::Claim) -> State {

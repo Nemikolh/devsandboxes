@@ -249,6 +249,17 @@ pub fn record_pending(home: &mut Home, name: &str, claim: &str) -> Result<bool> 
     Ok(true)
 }
 
+pub fn record_builtin(home: &mut Home, name: &str, claim: &str) -> Result<bool> {
+    let entry = home.get_mut(name).with_context(|| format!("no credential `{name}`"))?;
+    let version = Version::from_canonical(claim);
+    version.check(&entry.kind)?;
+    let shipped = super::builtin::by_kind(&entry.kind).map(Claim::version);
+    if shipped.as_deref() != Some(version.version.as_str()) {
+        bail!("version {} isn't the built-in `{}` claim this devsandbox ships", version.short(), entry.kind);
+    }
+    Ok(entry.approve(version))
+}
+
 pub fn resolve<'a>(
     home: &'a Home,
     kind: &str,
@@ -460,6 +471,25 @@ pub(crate) mod tests {
         assert!(entry.approve(v));
         assert!(entry.pending.is_empty());
         assert!(!record_pending(&mut home, "s", &canonical).unwrap(), "already approved");
+    }
+
+    #[test]
+    fn only_the_shipped_builtin_version_is_recorded_approved() {
+        let shipped = crate::credentials::builtin::by_kind("anthropic").unwrap().clone();
+        let mut home = Home::from([
+            ("claude".to_string(), Entry::new("anthropic", None)),
+            ("s".to_string(), Entry::new("sentry", None)),
+        ]);
+        assert!(record_builtin(&mut home, "claude", &shipped.canonical()).unwrap());
+        assert!(!record_builtin(&mut home, "claude", &shipped.canonical()).unwrap(), "once");
+        let mut other = shipped.clone();
+        other.pinned.other = crate::credentials::claim::Other::Ask;
+        let err = record_builtin(&mut home, "claude", &other.canonical()).unwrap_err().to_string();
+        assert!(err.contains("isn't the built-in `anthropic` claim this devsandbox ships"), "{err}");
+        assert!(record_builtin(&mut home, "s", &sentry().canonical()).is_err(), "a feature's claim is no built-in");
+        assert!(record_builtin(&mut home, "nope", &shipped.canonical()).is_err());
+        assert_eq!(home["claude"].approved.len(), 1);
+        assert!(home["s"].approved.is_empty());
     }
 
     #[test]

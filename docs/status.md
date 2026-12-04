@@ -414,6 +414,16 @@ is frozen: no new work on it.
   memory, never pinned: an org renamed upstream stops matching until its
   new slug is edited into `credentials.toml` by hand.
   → [broker](architecture/credentials/broker.md#the-org-fence); `broker::orgs::Cache`
+- An upgrade that changes a built-in claim (`anthropic`) reaches an
+  instance only at its rebuild, with no prompt or warning: until then the
+  broker serves the version it was pinned to at `run`, from the copy
+  `credentials.toml` recorded then.
+  → [providers](architecture/credentials/providers.md#how-a-feature-wires-a-built-in); `broker::policy::steps`
+- Two claims of different kinds (a built-in's wiring and another feature's
+  claim, or two feature claims) setting the same env var or phantom file
+  aren't refused: both are applied and the last one wins. Only wirings of
+  one built-in are checked against each other.
+  → [images and features](architecture/instances/images-and-features.md#credential-claims); `commands::run::claims::wire`
 - `login --org` names the orgs of a new credential only: an existing
   one's `orgs` is edited by hand in `credentials.toml`.
   → [credentials CLI](reference/credentials-cli.md#credentialstoml); `commands::login::login_at`

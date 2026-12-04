@@ -278,6 +278,10 @@ untouched.
 
 ### At `run`
 
+A built-in claim's version (`credentials::builtin`, [providers](../architecture/credentials/providers.md))
+is devsandbox's own: `run` records it approved for its credential on
+its own (`home::record_builtin`), never pending, and never asks.
+
 A `run` whose feature brings a claim version its credential hasn't
 approved records it pending, then on a TTY shows the same review and
 asks "Approve this claim for `<credential>`?" (`ask_approve`, the same
@@ -521,9 +525,13 @@ version is re-hashed and must match its `version`, and its claim's kind
 must be the entry's: a hand edit to a claim can't approve content nobody
 was shown. `record_pending` takes canonical JSON (re-hashed here) for an
 existing credential, and skips a version already approved or pending;
-`run` calls it for a claim whose credential hasn't approved its version,
-then refuses
+`run` calls it for a feature's claim whose credential hasn't approved its
+version, then refuses
 ([images and features](../architecture/instances/images-and-features.md#credential-claims)).
+A built-in claim's version goes straight to `approved` instead
+(`home::record_builtin`, through `Entry::approve`, a no-op when it is
+there already), so the list keeps every built-in version an instance
+ran with.
 `home::resolve` picks the credential a claim takes: the one
 `access.<kind>.credential` names, else the one of that kind whose
 `profiles` grant the instance's profile.

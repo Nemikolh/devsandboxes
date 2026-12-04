@@ -169,7 +169,12 @@ only for a call carrying the phantom). First refusal answers:
    instance's profile; none names `devsandbox login <kind>`.
 6. **Approved version**: the claim's version must be one the credential
    approved (`Entry::approved_claim`), else a refusal naming
-   `devsandbox access approve <credential>`. From here on the home's copy
+   `devsandbox access approve <credential>`. A built-in claim
+   (`InstanceClaim::builtin`, however many features wire it,
+   [providers](providers.md)) needs no approval: its copy is the recorded
+   one, else the built-in this devsandbox ships when its version is the
+   instance's; neither is a refusal naming `devsandbox rebuild
+   <instance>`, and names no feature. From here on the home's copy
    (`claim::from_canonical`) rules; the instance's only selected it.
 7. **Upstream and slot** in that copy.
 8. **Route** (`route::scope_of` on the copy, [Route matching](#route-matching)):

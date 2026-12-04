@@ -133,6 +133,32 @@ fn every_claude_code_call_is_decided_as_the_claim_means() {
 }
 
 #[test]
+fn a_builtin_is_its_own_approved_copy_and_an_older_one_needs_its_record() {
+    let wired = claim::parse("anthropic", &serde_json::json!({ "phantom": { "env": ["CLAUDE_CODE_OAUTH_TOKEN"] } })).unwrap();
+    let mut state = State::default();
+    state.instances.insert("web-1".into(), instance("web-1", claims(std::slice::from_ref(&wired), &[PHANTOM])));
+    assert!(state.instances["web-1"].claims[0].builtin);
+    let unrecorded = Src(Home::from([("claude".to_string(), Entry::new("anthropic", Some(vec!["work".into()])))]));
+    let call = Captured { host: "api.anthropic.com".into(), call: "POST /v1/messages".into(), needed: true, want: "scope".into() };
+    assert!(matches!(decide(&state, &unrecorded, &call, true).action, Action::Inject(_)), "the shipped version needs no record");
+
+    let mut older = wired.clone();
+    older.pinned.scopes.remove("client.read");
+    let rec = &mut state.instances.get_mut("web-1").unwrap().claims[0];
+    (rec.version, rec.claim) = (older.version(), older.canonical());
+    let o = decide(&state, &unrecorded, &call, true);
+    let Action::Refuse(r) = &o.action else { panic!("{:?}", o.action) };
+    assert!(r.reason.contains("runs version") && r.reason.contains("of the built-in `anthropic` claim"), "{}", r.reason);
+    assert!(!r.reason.contains("feature"), "a built-in's refusal names no feature: {}", r.reason);
+    assert_eq!(r.todo.as_deref(), Some("devsandbox rebuild web-1"));
+
+    let mut entry = Entry::new("anthropic", Some(vec!["work".into()]));
+    entry.approve(Version::of(&older));
+    let recorded = Src(Home::from([("claude".to_string(), entry)]));
+    assert!(matches!(decide(&state, &recorded, &call, true).action, Action::Inject(_)), "an older version runs on the copy recorded when it ran");
+}
+
+#[test]
 fn every_scoped_route_matches_itself_and_never_is_unreachable() {
     let p = anthropic().pinned;
     let instance = |path: &str| -> String {

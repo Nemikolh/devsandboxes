@@ -1,0 +1,15 @@
+{
+  "id": "claude-code",
+  "version": "1.0.0",
+  "name": "Claude Code's wiring of the built-in anthropic claim (test fixture)",
+  "description": "Test fixture mirroring the claude-code feature: it wires the built-in `anthropic` claim with wiring-only fields. Claude Code reads a setup-token from CLAUDE_CODE_OAUTH_TOKEN; its CA (NODE_EXTRA_CA_CERTS) and proxy (HTTPS_PROXY and https_proxy) are set by devsandbox for every intercepting instance, so the wiring names neither. Its install.sh installs nothing.",
+  "customizations": {
+    "devsandbox": {
+      "credentials": {
+        "anthropic": {
+          "phantom": { "env": ["CLAUDE_CODE_OAUTH_TOKEN"] }
+        }
+      }
+    }
+  }
+}

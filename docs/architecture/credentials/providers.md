@@ -18,9 +18,11 @@ Code: `src/credentials/builtin.rs` (`all`, `by_kind`, `is_builtin`),
 Each built-in claim is a JSON file under `src/credentials/builtin/`,
 embedded with `include_str!`, in exactly the format of a feature's
 `customizations.devsandbox.credentials.<kind>`. `builtin::all` parses
-every file once (a `LazyLock`) through `claim::parse`, so a built-in
-obeys every rule a feature's claim does; its version is
-`Claim::version` like any claim's. A file that doesn't parse leaves its
+every file once (a `LazyLock`) through `claim::parse_builtin`, so a
+built-in obeys every rule a feature's claim does, but holds no wiring:
+its `phantom` names only the prefix, pinned (`Pinned::prefix`), and
+`ca`, `git` and `baseUrl` are refused. Its version is `Claim::version`
+like any claim's. A file that doesn't parse leaves its
 kind absent (`by_kind` answers `None`, `all` skips it) rather than
 panicking; `builtin::tests::every_builtin_parses` fails on it, so one
 never ships. `is_builtin` answers from the file list, parsed or not.
@@ -42,8 +44,38 @@ never ships. `is_builtin` answers from the file list, parsed or not.
 - `scopes`: the model routes and the reads the client makes to start;
   `never`: routes that mint a credential; `other: deny`: every route
   the table doesn't name is refused, never asked.
-- `phantom`: the prefix the client reads the token's mode from, and the
-  env var the file carries for the claim to parse as a feature's would.
+- `phantom.prefix`: the prefix the client reads the token's mode from,
+  pinned: every feature wiring the claim shares its one phantom.
+
+## How a feature wires a built-in
+
+A feature names a built-in's kind under
+`customizations.devsandbox.credentials` with wiring fields only
+(`claim::parse` takes the built-in's pinned part and the feature's
+wiring): `phantom.env` and `phantom.files` (no `prefix`) and `ca`.
+Any other field there is refused, naming the built-in: the pinned ones,
+and `git` and `baseUrl` too (a git host leaves the shared proxy port, for
+every wiring of the claim; a built-in that needs one names it in its
+pinned part). So is a feature's own claim on one of a built-in's hosts. At `run`, every feature wiring
+the same built-in adds to its one claim (`instance::select`): one
+phantom, minted once and kept across rebuilds, every wiring's env vars
+and files, a duplicate env var or file refused naming both features
+([images and features](../instances/images-and-features.md#credential-claims)).
+Its version is recorded approved for the credential without a prompt
+(`home::record_builtin`, which takes only the version this devsandbox
+ships); the broker takes the built-in itself as the
+approved copy of the version this devsandbox ships, and the recorded
+copy of an older one.
+
+The example is Claude Code's (`tests/fixtures/features/claude-code/`):
+
+```json
+"credentials": { "anthropic": { "phantom": { "env": ["CLAUDE_CODE_OAUTH_TOKEN"] } } }
+```
+
+Its CA (`NODE_EXTRA_CA_CERTS`) and proxy (`HTTPS_PROXY` and
+`https_proxy`) are set for every intercepting instance
+(`instance::intercept_env`), so the wiring names neither.
 
 ## `anthropic`
 

@@ -433,7 +433,8 @@ mod tests {
                 incarnation: Some("Zx9".into()),
                 claims: vec![crate::credentials::instance::InstanceClaim {
                     kind: "sentry".into(),
-                    feature: "./features/sentry".into(),
+                    features: vec!["./features/sentry".into()],
+                    builtin: false,
                     version: "ab12".into(),
                     claim: "{\"kind\":\"sentry\"}".into(),
                     phantom: "sntrys_x".into(),

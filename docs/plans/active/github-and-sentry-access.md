@@ -35,14 +35,19 @@ plain feature elsewhere. Parsed with the rest of a feature's metadata at
 [images-and-features](../../architecture/instances/images-and-features.md));
 the claim is kept on the `Instance` in `state.toml` beside its
 phantoms. One feature per instance claims a given credential
-(credential-broker, *`credentials.toml`*).
+(credential-broker, *`credentials.toml`*), but for a built-in claim
+(`anthropic`): any number of features wire it, naming only the wiring
+fields `phantom` (no `prefix`, the built-in's) and `ca`, and
+they share its one claim and phantom
+([providers](../../architecture/credentials/providers.md)); a feature's
+own claim on a built-in's kind or one of its hosts is refused.
 
 | field | says |
 |---|---|
 | `upstreams` | hosts the credential is for, one marked `private` if it's on the LAN (credential-broker, *The broker*); on an `intercept` claim, any marked `auth` (a provider's login and token hosts; never a `git` host) are refused every request but the `GET`/`HEAD` routes their `pass` lists, forwarded uninjected (a client's connectivity probe) |
 | `mode` | `base-url` or `intercept` |
 | `inject` | where the token goes: a header and its format, basic auth, a query parameter; two slots where clients differ (Anthropic's `x-api-key` and `Authorization: Bearer`), the one holding the phantom taken |
-| `phantom` | env vars, and files from a template (`hosts.yml` is YAML, `.sentryclirc` INI) in the remote user's home; a prefix, if the client reads its mode from it |
+| `phantom` | env vars, and files from a template (`hosts.yml` is YAML, `.sentryclirc` INI) in the remote user's home; a prefix, if the client reads its mode from it (a built-in's prefix is pinned, its only `phantom` field) |
 | `git` | gitconfig devsandbox writes in the container (ssh forms to https, the credential helper; *git* below) |
 | `baseUrl` | for `base-url`: the env var that takes the loopback URL |
 | `rewrite` | response fields holding an absolute upstream URL, replaced with the loopback (sentry's chunk-upload `url`, its regions list's `regions[].url`) |

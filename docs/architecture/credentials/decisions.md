@@ -136,15 +136,33 @@ uninjected: a user's own key passes.
 
 The claims for model access (`anthropic` first) ship in devsandbox, one
 per provider, as data in the feature-claim format
-(`credentials::builtin`), parsed by the same `claim::parse` a feature's
-claim takes. Each is an intercept claim on the provider's own hosts,
-OAuth only, its auth hosts refused and every route its scope table
-doesn't name denied.
+(`credentials::builtin`), parsed by the same rules a feature's claim
+takes (`claim::parse_builtin`) but with no wiring. Each is an intercept
+claim on the provider's own hosts, OAuth only, its auth hosts refused
+and every route its scope table doesn't name denied. Agent features
+wire it: `credentials.<builtin-kind>` with wiring fields only
+(`phantom.env`, `phantom.files`, `ca`); any other field there is
+refused, `git` and `baseUrl` included, and so is a feature's own claim
+on a built-in's kind or host.
+At `run` every wiring of one built-in joins its one claim: one claim,
+many wirings, one phantom, a duplicate env var or file between wirings
+refused naming both features. The phantom's prefix is pinned in the
+built-in. Its version, only the one this devsandbox ships, is recorded
+approved for the credential at `run` without a prompt; an instance pins the version it ran with. The broker
+takes the home's recorded copy of that version, else the built-in this
+devsandbox ships when the versions match; an instance pinned to a
+version that is neither (it ran on an older devsandbox, no credential
+resolved then) is refused, naming `devsandbox rebuild <instance>`,
+which pins and records the shipped version.
 
 - Why: two agents in one sandbox (Claude Code and zidane) would both
   claim the provider's model host in intercept mode, which `run` refuses
   (one intercept claim per upstream); one claim per provider, owned by
-  devsandbox, is the one both use. The phantom's prefix is the claim's,
+  devsandbox, is the one both use. A built-in is the home's own code, so
+  asking the user to approve it would be approving devsandbox itself.
+  The recorded copy keeps an instance on what it ran with after an
+  upgrade, as for any claim, without an approval nobody could refuse.
+  The phantom's prefix is the claim's,
   so it can't differ between agents. `anthropic`'s, `sk-ant-oat01-dsbx_`,
   starts like a real OAuth access token on purpose: Claude Code takes a
   token as OAuth by its `sk-ant-oat` prefix. So a scan for token-shaped
@@ -156,8 +174,21 @@ doesn't name denied.
   `api.anthropic.com` turns off Claude Code's first-party features,
   Remote Control among them, and its OAuth URLs can't be pointed
   elsewhere); a provider's login as code per tool (a claim is data, so a
-  release changing it changes its version).
+  release changing it changes its version); a phantom per wiring (one
+  credential would have several phantoms in one instance, and the prefix
+  each tool needs would be the wiring's to pick); pinned fields in a
+  wiring (a feature could then change what the home enforces); `git`
+  in a wiring (its hosts leave the shared proxy port for every wiring of
+  the claim, so one feature would tunnel another's traffic past the
+  broker and have the git helper hand out the phantom; a built-in that
+  needs git hosts names them in its pinned part);
+  re-resolving an older pinned version to the shipped one (the instance
+  would run on rules it wasn't created with); treating a built-in
+  version drift as config drift (`commands::drift_decision` compares
+  config and build hashes; a rebuild is the one path that re-pins).
 - Code: `credentials::builtin::by_kind`, `src/credentials/builtin/anthropic.json`,
+  `credentials::claim::parse`, `credentials::instance::select`,
+  `credentials::home::record_builtin`, `broker::policy::steps`,
   `broker::anthropic_claim`
 
 ## Revoking

@@ -18,7 +18,7 @@ use std::ops::RangeInclusive;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::claim::{self, Claim, Mode};
+use super::claim::{self, Claim, Mode, Wiring};
 use crate::devsbd::brokerfile::{self, BrokerSpec};
 
 pub const PORTS: RangeInclusive<u16> = 29000..=29999;
@@ -33,7 +33,9 @@ const BASE62_UNBIASED_BELOW: u8 = (256 / BASE62.len() * BASE62.len()) as u8;
 #[serde(deny_unknown_fields)]
 pub struct InstanceClaim {
     pub kind: String,
-    pub feature: String,
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builtin: bool,
     pub version: String,
     pub claim: String,
     pub phantom: String,
@@ -186,34 +188,94 @@ pub fn broker_spec(claims: &[InstanceClaim], intercept: Option<&Intercept>) -> O
     Some(BrokerSpec { listeners, proxy_listeners, files, proxy_env, credentials })
 }
 
-pub fn select(found: Found) -> Result<Found> {
-    let mut seen: Vec<(String, String)> = Vec::new();
-    let mut intercepted: BTreeMap<String, String> = BTreeMap::new();
-    for (feature, claim) in &found {
-        if let Some((_, first)) = seen.iter().find(|(kind, _)| *kind == claim.kind) {
-            bail!(
-                "features `{first}` and `{feature}` both claim the `{}` credential: one feature per sandbox may",
-                claim.kind
-            );
-        }
-        seen.push((claim.kind.clone(), feature.clone()));
-        if claim.pinned.mode != Mode::Intercept {
-            continue;
-        }
-        for u in &claim.pinned.upstreams {
-            if let Some(first) = intercepted.insert(u.host.clone(), feature.clone()) {
-                bail!(
-                    "features `{first}` and `{feature}` both intercept `{}`: one intercept claim per upstream in a sandbox",
-                    u.host
-                );
+#[derive(Debug, Clone, PartialEq)]
+pub struct Selected {
+    pub claim: Claim,
+    pub builtin: bool,
+    pub wirings: Vec<(String, Wiring)>,
+}
+
+impl Selected {
+    pub fn of(feature: &str, claim: Claim) -> Selected {
+        let builtin = super::builtin::is_builtin(&claim.kind);
+        let wiring = claim.wiring.clone();
+        Selected { claim, builtin, wirings: vec![(feature.to_string(), wiring)] }
+    }
+
+    pub fn features(&self) -> Vec<String> {
+        self.wirings.iter().map(|(f, _)| f.clone()).collect()
+    }
+
+    pub fn git_hosts(&self) -> Vec<String> {
+        let mut hosts: Vec<String> = Vec::new();
+        for h in self.wirings.iter().flat_map(|(_, w)| w.git.iter().flat_map(|g| &g.hosts)) {
+            if !hosts.contains(h) {
+                hosts.push(h.clone());
             }
         }
+        hosts
     }
-    Ok(found)
+
+    pub fn ca_envs(&self) -> impl Iterator<Item = &str> {
+        self.wirings.iter().filter_map(|(_, w)| w.ca.as_ref()).map(|ca| ca.env.as_str())
+    }
+
+    fn join(&mut self, feature: &str, wiring: Wiring) -> Result<()> {
+        let kind = &self.claim.kind;
+        for (first, w) in &self.wirings {
+            let names = |w: &Wiring| -> Vec<String> {
+                let ca = w.ca.iter().map(|c| c.env.clone());
+                w.phantom.env.iter().cloned().chain(ca).collect()
+            };
+            if let Some(name) = names(&wiring).into_iter().find(|n| names(w).contains(n)) {
+                bail!("features `{first}` and `{feature}` both wire `{name}` for the `{kind}` claim: one sets it");
+            }
+            if let Some(f) = wiring.phantom.files.iter().find(|f| w.phantom.files.iter().any(|o| o.path == f.path)) {
+                bail!("features `{first}` and `{feature}` both write `{}` for the `{kind}` claim: one writes it", f.path);
+            }
+        }
+        self.wirings.push((feature.to_string(), wiring));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sel(found: &[(String, Claim)]) -> Vec<Selected> {
+    found.iter().map(|(f, c)| Selected::of(f, c.clone())).collect()
+}
+
+pub fn select(found: Found) -> Result<Vec<Selected>> {
+    let mut out: Vec<Selected> = Vec::new();
+    let mut intercepted: BTreeMap<String, String> = BTreeMap::new();
+    for (feature, claim) in found {
+        if let Some(same) = out.iter_mut().find(|s| s.claim.kind == claim.kind) {
+            if !same.builtin {
+                let first = &same.wirings[0].0;
+                bail!(
+                    "features `{first}` and `{feature}` both claim the `{}` credential: one feature per sandbox may",
+                    claim.kind
+                );
+            }
+            same.join(&feature, claim.wiring)?;
+            continue;
+        }
+        if claim.pinned.mode == Mode::Intercept {
+            for u in &claim.pinned.upstreams {
+                if let Some(first) = intercepted.insert(u.host.clone(), feature.clone()) {
+                    bail!(
+                        "features `{first}` and `{feature}` both intercept `{}`: one intercept claim per upstream in a sandbox",
+                        u.host
+                    );
+                }
+            }
+        }
+        out.push(Selected::of(&feature, claim));
+    }
+    Ok(out)
 }
 
 fn phantom_head(claim: &Claim) -> String {
-    match &claim.wiring.phantom.prefix {
+    match claim.pinned.prefix.as_ref().or(claim.wiring.phantom.prefix.as_ref()) {
         Some(prefix) => prefix.clone(),
         None => format!("dsbx_{}_", claim.kind),
     }
@@ -243,7 +305,7 @@ pub(crate) fn random_base62(len: usize) -> Result<String> {
 }
 
 pub fn plan(
-    selected: &[(String, Claim)],
+    selected: &[Selected],
     prior: &[InstanceClaim],
     prior_port: Option<u16>,
     prior_git_port: Option<u16>,
@@ -253,7 +315,8 @@ pub fn plan(
 ) -> Result<Planned> {
     let mut taken: BTreeSet<u16> = BTreeSet::new();
     let mut out = Vec::new();
-    for (feature, claim) in selected {
+    for s in selected {
+        let claim = &s.claim;
         let before = prior.iter().find(|p| p.kind == claim.kind);
         let phantom = match before.filter(|p| p.phantom.starts_with(&phantom_head(claim))) {
             Some(p) => p.phantom.clone(),
@@ -270,33 +333,32 @@ pub fn plan(
             .collect();
         out.push(InstanceClaim {
             kind: claim.kind.clone(),
-            feature: feature.clone(),
+            features: s.features(),
+            builtin: s.builtin,
             version: claim.version(),
             claim: claim.canonical(),
             phantom,
             listeners,
             files: Vec::new(),
-            git_hosts: claim.wiring.git.as_ref().map(|g| g.hosts.clone()).unwrap_or_default(),
+            git_hosts: s.git_hosts(),
         });
     }
-    let intercepting: Vec<&Claim> =
-        selected.iter().map(|(_, c)| c).filter(|c| c.pinned.mode == Mode::Intercept).collect();
-    let git_of = |c: &Claim| c.wiring.git.as_ref().map(|g| g.hosts.clone()).unwrap_or_default();
+    let intercepting: Vec<&Selected> = selected.iter().filter(|s| s.claim.pinned.mode == Mode::Intercept).collect();
     let mut hosts: BTreeSet<String> = intercepting
         .iter()
-        .flat_map(|c| {
-            let git = git_of(c);
-            c.pinned.upstreams.iter().filter(move |u| !git.contains(&u.host)).map(|u| u.host.clone())
+        .flat_map(|s| {
+            let git = s.git_hosts();
+            s.claim.pinned.upstreams.iter().filter(move |u| !git.contains(&u.host)).map(|u| u.host.clone())
         })
         .collect();
-    let git_hosts: BTreeSet<String> = intercepting.iter().flat_map(|c| git_of(c)).collect();
-    let claimed = |h: &String| intercepting.iter().any(|c| c.pinned.upstreams.iter().any(|u| u.host == *h));
+    let git_hosts: BTreeSet<String> = intercepting.iter().flat_map(|s| s.git_hosts()).collect();
+    let claimed = |h: &String| intercepting.iter().any(|s| s.claim.pinned.upstreams.iter().any(|u| u.host == *h));
     let caches: BTreeSet<String> = cache_hosts.iter().filter(|h| !claimed(h)).cloned().collect();
     hosts.extend(caches.iter().cloned());
     let shared = !intercepting.is_empty() || !caches.is_empty();
     let kept_port = prior_port.filter(|p| shared && PORTS.contains(p) && taken.insert(*p));
     let kept_git = prior_git_port.filter(|p| !git_hosts.is_empty() && PORTS.contains(p) && taken.insert(*p));
-    let lfs_wanted = intercepting.iter().any(|c| c.pinned.lfs.is_some());
+    let lfs_wanted = intercepting.iter().any(|s| s.claim.pinned.lfs.is_some());
     let kept_lfs = prior_lfs_port.filter(|p| lfs_wanted && PORTS.contains(p) && taken.insert(*p));
     let mut free = || -> Result<u16> {
         let port = PORTS.clone().find(|p| !taken.contains(p)).context("out of credential broker ports")?;
@@ -385,50 +447,54 @@ pub fn proxy_overrides<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'
     keys.into_iter().map(String::as_str).filter(|k| routed.contains(k)).collect()
 }
 
-pub fn base_url(claim: &Claim, record: &InstanceClaim) -> Option<String> {
-    let wanted = &claim.wiring.base_url.as_ref()?.upstream;
+fn base_url(wiring: &Wiring, record: &InstanceClaim) -> Option<String> {
+    let wanted = &wiring.base_url.as_ref()?.upstream;
     let l = record.listeners.iter().find(|l| l.upstream == *wanted)?;
     Some(format!("http://127.0.0.1:{}", l.port))
 }
 
-pub fn env(claim: &Claim, record: &InstanceClaim) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> =
-        claim.wiring.phantom.env.iter().map(|name| (name.clone(), record.phantom.clone())).collect();
-    if let (Some(b), Some(url)) = (&claim.wiring.base_url, base_url(claim, record)) {
-        out.push((b.env.clone(), url));
+pub fn env(selected: &Selected, record: &InstanceClaim) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (_, w) in &selected.wirings {
+        out.extend(w.phantom.env.iter().map(|name| (name.clone(), record.phantom.clone())));
+        if let (Some(b), Some(url)) = (&w.base_url, base_url(w, record)) {
+            out.push((b.env.clone(), url));
+        }
     }
     out
 }
 
 pub fn render_files(
-    claim: &Claim,
+    selected: &Selected,
     record: &InstanceClaim,
     home: &str,
     owner: &str,
     targets: &[String],
 ) -> (Vec<File>, Vec<String>) {
-    let base_url = base_url(claim, record).unwrap_or_default();
     let mut files = Vec::new();
     let mut warnings = Vec::new();
-    for f in &claim.wiring.phantom.files {
-        let path = format!("{}/{}", home.trim_end_matches('/'), f.path);
-        if let Some(target) = targets.iter().find(|t| covers(t, &path)) {
-            let env = match claim.wiring.phantom.env.as_slice() {
-                [] => String::new(),
-                vars => format!(
-                    "; {} still holds the phantom, so a tool reading it first goes through the broker anyway",
-                    vars.iter().map(|v| format!("`{v}`")).collect::<Vec<_>>().join(", ")
-                ),
-            };
-            warnings.push(format!(
-                "feature `{}`: `{path}` is under mount `{target}`, which keeps its own: the `{}` phantom file is \
-                 skipped{env}",
-                record.feature, claim.kind
-            ));
-            continue;
+    for (feature, w) in &selected.wirings {
+        let base_url = base_url(w, record).unwrap_or_default();
+        for f in &w.phantom.files {
+            let path = format!("{}/{}", home.trim_end_matches('/'), f.path);
+            if let Some(target) = targets.iter().find(|t| covers(t, &path)) {
+                let env = match w.phantom.env.as_slice() {
+                    [] => String::new(),
+                    vars => format!(
+                        "; {} still holds the phantom, so a tool reading it first goes through the broker anyway",
+                        vars.iter().map(|v| format!("`{v}`")).collect::<Vec<_>>().join(", ")
+                    ),
+                };
+                warnings.push(format!(
+                    "feature `{feature}`: `{path}` is under mount `{target}`, which keeps its own: the `{}` phantom file is \
+                     skipped{env}",
+                    record.kind
+                ));
+                continue;
+            }
+            let content = f.template.replace(claim::BASE_URL, &base_url).replace(claim::PHANTOM, &record.phantom);
+            files.push(File { path, owner: owner.to_string(), content });
         }
-        let content = f.template.replace(claim::BASE_URL, &base_url).replace(claim::PHANTOM, &record.phantom);
-        files.push(File { path, owner: owner.to_string(), content });
     }
     (files, warnings)
 }
@@ -441,6 +507,10 @@ fn covers(target: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn one_of(claim: &Claim, rec: &InstanceClaim) -> Selected {
+        Selected::of(&rec.features[0], claim.clone())
+    }
     use crate::credentials::home::tests::{sentry, sentry_cli};
 
 
@@ -474,6 +544,80 @@ mod tests {
         }
     }
 
+    fn claude_code() -> Claim {
+        let path = format!("{}/tests/fixtures/features/claude-code/devcontainer-feature.json", env!("CARGO_MANIFEST_DIR"));
+        let feature: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        claim::from_customizations("./claude-code", feature.get("customizations")).unwrap().remove(0)
+    }
+
+    fn wires(v: serde_json::Value) -> Claim {
+        claim::parse("anthropic", &v).unwrap()
+    }
+
+    #[test]
+    fn features_wiring_a_builtin_share_one_claim_and_one_phantom() {
+        let zidane = wires(serde_json::json!({
+            "phantom": { "env": ["ZIDANE_TOKEN"], "files": [{ "path": ".config/zidane/token", "template": "{phantom}\n" }] },
+            "ca": { "env": "ZIDANE_CA" },
+        }));
+        let found = vec![("./claude-code".to_string(), claude_code()), ("./zidane".into(), zidane), ("./s".into(), sentry())];
+        let selected = select(found).unwrap();
+        assert_eq!(selected.len(), 2, "one claim for both wirings");
+        let anthropic = &selected[0];
+        assert!(anthropic.builtin && !selected[1].builtin);
+        assert_eq!(anthropic.features(), ["./claude-code", "./zidane"]);
+        assert_eq!(anthropic.claim.pinned, crate::credentials::builtin::by_kind("anthropic").unwrap().pinned);
+        assert_eq!(anthropic.ca_envs().collect::<Vec<_>>(), ["ZIDANE_CA"]);
+
+        let mut minted = 0;
+        let planned = plan(&selected, &[], None, None, None, &[], |c| {
+            minted += 1;
+            mint_phantom(c)
+        })
+        .unwrap();
+        assert_eq!(minted, 2, "one phantom per claim");
+        let rec = &planned.claims[0];
+        assert_eq!((rec.kind.as_str(), rec.builtin, rec.features.clone()), ("anthropic", true, vec!["./claude-code".to_string(), "./zidane".into()]));
+        assert!(rec.phantom.starts_with("sk-ant-oat01-dsbx_"), "the built-in's prefix: {}", rec.phantom);
+        assert_eq!(rec.version, crate::credentials::builtin::by_kind("anthropic").unwrap().version());
+        let proxied = planned.proxy.as_ref().unwrap();
+        assert!(["api.anthropic.com", "platform.claude.com", "claude.com", "claude.ai"].iter().all(|h| proxied.hosts.contains(&h.to_string())));
+        let env = env(anthropic, rec);
+        assert_eq!(env, [("CLAUDE_CODE_OAUTH_TOKEN".to_string(), rec.phantom.clone()), ("ZIDANE_TOKEN".into(), rec.phantom.clone())]);
+        let (files, warnings) = render_files(anthropic, rec, "/home/dev", "dev", &["/home/dev/.config/zidane".into()]);
+        assert!(files.is_empty());
+        assert!(warnings[0].starts_with("feature `./zidane`: `/home/dev/.config/zidane/token` is under mount"), "{warnings:?}");
+        let (files, _) = render_files(anthropic, rec, "/home/dev", "dev", &[]);
+        assert_eq!(files[0].content, format!("{}\n", rec.phantom));
+
+        #[derive(Serialize, Deserialize)]
+        struct Saved {
+            claims: Vec<InstanceClaim>,
+        }
+        let text = toml::to_string(&Saved { claims: planned.claims.clone() }).unwrap();
+        assert!(text.contains("features = [\"./claude-code\", \"./zidane\"]") && text.contains("builtin = true"), "{text}");
+        assert!(!text.contains("builtin = false"), "a feature's own claim leaves it out: {text}");
+        assert_eq!(toml::from_str::<Saved>(&text).unwrap().claims, planned.claims, "features and builtin round-trip through state.toml");
+
+        let again = plan(&selected, &planned.claims, None, None, None, &[], |_| panic!("kept")).unwrap();
+        assert_eq!(again.claims[0].phantom, rec.phantom, "a rebuild keeps the phantom");
+    }
+
+    #[test]
+    fn two_wirings_setting_one_env_or_file_are_refused_naming_both() {
+        let one = |v: serde_json::Value| ("./other".to_string(), wires(v));
+        let err = select(vec![("./claude-code".into(), claude_code()), one(serde_json::json!({ "phantom": { "env": ["CLAUDE_CODE_OAUTH_TOKEN"] } }))])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("features `./claude-code` and `./other` both wire `CLAUDE_CODE_OAUTH_TOKEN` for the `anthropic` claim"), "{err}");
+        let file = |env: &str| serde_json::json!({ "phantom": { "env": [env], "files": [{ "path": ".t", "template": "{phantom}" }] } });
+        let err = select(vec![("./a".into(), wires(file("A"))), ("./b".into(), wires(file("B")))]).unwrap_err().to_string();
+        assert!(err.contains("features `./a` and `./b` both write `.t` for the `anthropic` claim"), "{err}");
+        let ca = |env: &str, ca: &str| serde_json::json!({ "phantom": { "env": [env] }, "ca": { "env": ca } });
+        let err = select(vec![("./a".into(), wires(ca("A", "X"))), ("./b".into(), wires(ca("B", "X")))]).unwrap_err().to_string();
+        assert!(err.contains("both wire `X`"), "{err}");
+    }
+
     #[test]
     fn select_refuses_a_second_claim_and_a_shared_intercepted_upstream() {
         let found = vec![("./a".to_string(), sentry_cli()), ("./b".to_string(), sentry_cli())];
@@ -481,7 +625,7 @@ mod tests {
         assert!(err.contains("features `./a` and `./b` both claim the `sentry` credential"), "{err}");
 
         let kept = select(vec![("./s".into(), sentry_cli()), ("./gh".into(), intercept("github"))]).unwrap();
-        assert_eq!(kept.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), ["./s", "./gh"]);
+        assert_eq!(kept.iter().flat_map(Selected::features).collect::<Vec<_>>(), ["./s", "./gh"]);
 
         let other = intercept_of("ghe", serde_json::json!(["example.com", "api.github.com"]), None);
         let err = select(vec![("./gh".into(), intercept("github")), ("./ghe".into(), other)]).unwrap_err().to_string();
@@ -494,7 +638,7 @@ mod tests {
     #[test]
     fn plan_allocates_ports_and_rebuild_keeps_phantoms_and_ports() {
         let selected = vec![("./s".to_string(), sentry_cli())];
-        let planned = plan(&selected, &[], None, None, None, &[], counter()).unwrap();
+        let planned = plan(&sel(&selected), &[], None, None, None, &[], counter()).unwrap();
         assert_eq!(planned.proxy, None);
         let first = planned.claims;
         let c = &first[0];
@@ -503,19 +647,19 @@ mod tests {
         let got: Vec<(u16, &str)> = c.listeners.iter().map(|l| (l.port, l.upstream.as_str())).collect();
         assert_eq!(got, [(29000, "sentry.io"), (29001, "us.sentry.io"), (29002, "de.sentry.io")]);
 
-        let again = plan(&selected, &first, None, None, None, &[], |_| panic!("kept")).unwrap().claims;
+        let again = plan(&sel(&selected), &first, None, None, None, &[], |_| panic!("kept")).unwrap().claims;
         assert_eq!(again, first);
 
         let mut prior = first.clone();
         prior[0].listeners.retain(|l| l.upstream != "us.sentry.io");
-        let next = plan(&selected, &prior, None, None, None, &[], counter()).unwrap().claims;
+        let next = plan(&sel(&selected), &prior, None, None, None, &[], counter()).unwrap().claims;
         let got: Vec<(u16, &str)> = next[0].listeners.iter().map(|l| (l.port, l.upstream.as_str())).collect();
         assert_eq!(got, [(29000, "sentry.io"), (29001, "us.sentry.io"), (29002, "de.sentry.io")]);
         assert_eq!(next[0].phantom, "sntrys_1");
 
         let mut odd = first.clone();
         odd[0].phantom = "other_x".into();
-        assert_eq!(plan(&selected, &odd, None, None, None, &[], counter()).unwrap().claims[0].phantom, "sntrys_1");
+        assert_eq!(plan(&sel(&selected), &odd, None, None, None, &[], counter()).unwrap().claims[0].phantom, "sntrys_1");
     }
 
     #[test]
@@ -527,7 +671,7 @@ mod tests {
         );
         let other = intercept_of("x", serde_json::json!(["api.x.io"]), None);
         let selected = vec![("./s".to_string(), sentry_cli()), ("./gh".to_string(), gh.clone()), ("./x".to_string(), other)];
-        let first = plan(&selected, &[], None, None, None, &[], counter()).unwrap();
+        let first = plan(&sel(&selected), &[], None, None, None, &[], counter()).unwrap();
         assert!(first.claims[1].listeners.is_empty() && first.claims[2].listeners.is_empty());
         assert_eq!(git_hosts(&first.claims), ["github.com"]);
         assert!(first.claims[0].git_hosts.is_empty());
@@ -542,23 +686,23 @@ mod tests {
 
         let mut prior = first.claims.clone();
         prior[0].listeners.retain(|l| l.upstream != "de.sentry.io");
-        let next = plan(&selected, &prior, Some(29002), Some(29004), None, &[], counter()).unwrap();
+        let next = plan(&sel(&selected), &prior, Some(29002), Some(29004), None, &[], counter()).unwrap();
         assert_eq!(next.proxy.as_ref().map(|p| p.port), Some(29002));
         assert_eq!(next.git.as_ref().map(|p| p.port), Some(29004));
         let added = next.claims[0].listeners.iter().find(|l| l.upstream == "de.sentry.io").unwrap();
         assert_eq!(added.port, 29003);
-        let again = plan(&selected, &first.claims, Some(29003), Some(29004), None, &[], counter()).unwrap();
+        let again = plan(&sel(&selected), &first.claims, Some(29003), Some(29004), None, &[], counter()).unwrap();
         assert_eq!((again.proxy, again.git), (first.proxy.clone(), first.git.clone()));
-        let upgraded = plan(&selected, &first.claims, Some(29003), None, None, &[], counter()).unwrap();
+        let upgraded = plan(&sel(&selected), &first.claims, Some(29003), None, None, &[], counter()).unwrap();
         assert_eq!(upgraded.git.map(|g| g.port), Some(29004));
-        let moved = plan(&selected, &first.claims, Some(29003), Some(80), None, &[], counter()).unwrap();
+        let moved = plan(&sel(&selected), &first.claims, Some(29003), Some(80), None, &[], counter()).unwrap();
         assert_eq!(moved.git.map(|g| g.port), Some(29004));
 
         let git_only = intercept_of("g", serde_json::json!(["github.com"]), Some(serde_json::json!({ "hosts": ["github.com"] })));
-        let planned = plan(&[("./g".into(), git_only)], &[], Some(29000), Some(29001), None, &[], counter()).unwrap();
+        let planned = plan(&sel(&[("./g".into(), git_only)]), &[], Some(29000), Some(29001), None, &[], counter()).unwrap();
         assert_eq!(planned.proxy, Some(ProxyPort { port: 29000, hosts: vec![] }));
         assert_eq!(planned.git, Some(ProxyPort { port: 29001, hosts: vec!["github.com".into()] }));
-        assert_eq!(plan(&selected[2..], &[], None, Some(29001), None, &[], counter()).unwrap().git, None);
+        assert_eq!(plan(&sel(&selected[2..]), &[], None, Some(29001), None, &[], counter()).unwrap().git, None);
     }
 
     #[test]
@@ -633,15 +777,15 @@ mod tests {
     #[test]
     fn env_and_files_render_and_mount_targets_skip() {
         let claim = sentry_cli();
-        let rec = plan(&[("./s".into(), claim.clone())], &[], None, None, None, &[], counter()).unwrap().claims.remove(0);
+        let rec = plan(&sel(&[("./s".into(), claim.clone())]), &[], None, None, None, &[], counter()).unwrap().claims.remove(0);
         assert_eq!(
-            env(&claim, &rec),
+            env(&one_of(&claim, &rec), &rec),
             [
                 ("SENTRY_AUTH_TOKEN".to_string(), "sntrys_1".to_string()),
                 ("SENTRY_URL".to_string(), "http://127.0.0.1:29000".to_string())
             ]
         );
-        let (files, warnings) = render_files(&claim, &rec, "/home/dev/", "dev", &["/workspaces/x".into()]);
+        let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev/", "dev", &["/workspaces/x".into()]);
         assert!(warnings.is_empty());
         assert_eq!(
             files,
@@ -652,19 +796,19 @@ mod tests {
             }]
         );
         for target in ["/home/dev", "/home/dev/", "/", "/home/dev/.sentryclirc"] {
-            let (files, warnings) = render_files(&claim, &rec, "/home/dev", "dev", &[target.into()]);
+            let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[target.into()]);
             assert!(files.is_empty(), "{target}");
             assert!(warnings[0].contains("phantom file is skipped"), "{warnings:?}");
         }
-        let (files, _) = render_files(&claim, &rec, "/home/dev", "dev", &["/home/devx".into()]);
+        let (files, _) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &["/home/devx".into()]);
         assert_eq!(files.len(), 1);
 
         let claim = sentry();
-        let planned = plan(&[("./s".into(), claim.clone())], &[], None, None, None, &[], counter()).unwrap();
+        let planned = plan(&sel(&[("./s".into(), claim.clone())]), &[], None, None, None, &[], counter()).unwrap();
         let rec = &planned.claims[0];
         assert!(rec.listeners.is_empty());
-        assert_eq!(env(&claim, rec), [("SENTRY_AUTH_TOKEN".to_string(), "dsbx_sentry_1".to_string())]);
-        assert!(render_files(&claim, rec, "/home/dev", "dev", &[]).0.is_empty());
+        assert_eq!(env(&one_of(&claim, rec), rec), [("SENTRY_AUTH_TOKEN".to_string(), "dsbx_sentry_1".to_string())]);
+        assert!(render_files(&one_of(&claim, rec), rec, "/home/dev", "dev", &[]).0.is_empty());
         let hosts = planned.proxy.unwrap().hosts;
         assert_eq!(hosts, ["de.sentry.io", "sentry.io", "us.sentry.io"]);
     }
@@ -673,9 +817,9 @@ mod tests {
     #[test]
     fn gh_hosts_yml_renders_unless_mounted() {
         let claim = crate::credentials::home::tests::github();
-        let rec = plan(&[("./gh".into(), claim.clone())], &[], None, None, None, &[], counter()).unwrap().claims.remove(0);
-        assert_eq!(env(&claim, &rec), [("GH_TOKEN".to_string(), "dsbx_github_1".to_string())]);
-        let (files, warnings) = render_files(&claim, &rec, "/home/dev", "dev", &["/workspaces/x".into()]);
+        let rec = plan(&sel(&[("./gh".into(), claim.clone())]), &[], None, None, None, &[], counter()).unwrap().claims.remove(0);
+        assert_eq!(env(&one_of(&claim, &rec), &rec), [("GH_TOKEN".to_string(), "dsbx_github_1".to_string())]);
+        let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &["/workspaces/x".into()]);
         assert!(warnings.is_empty());
         assert_eq!(
             files,
@@ -687,7 +831,7 @@ mod tests {
                     .into(),
             }]
         );
-        let (files, warnings) = render_files(&claim, &rec, "/home/dev", "dev", &["/home/dev/.config/gh".into()]);
+        let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &["/home/dev/.config/gh".into()]);
         assert!(files.is_empty());
         assert_eq!(
             warnings,
@@ -700,9 +844,9 @@ mod tests {
     #[test]
     fn lookups_and_broker_spec() {
         let selected = vec![("./s".to_string(), sentry_cli()), ("./gh".to_string(), intercept("github"))];
-        let planned = plan(&selected, &[], None, None, None, &[], counter()).unwrap();
+        let planned = plan(&sel(&selected), &[], None, None, None, &[], counter()).unwrap();
         let mut rec = planned.claims;
-        let (files, _) = render_files(&sentry_cli(), &rec[0], "/home/dev", "dev", &[]);
+        let (files, _) = render_files(&one_of(&sentry_cli(), &rec[0]), &rec[0], "/home/dev", "dev", &[]);
         rec[0].files = files;
         assert_eq!(by_phantom(&rec, "sntrys_1").map(|c| c.kind.as_str()), Some("sentry"));
         assert!(by_phantom(&rec, "sntrys_2").is_none());
@@ -747,7 +891,7 @@ mod tests {
             serde_json::json!(["api.github.com", "github.com"]),
             Some(serde_json::json!({ "hosts": ["github.com"] })),
         );
-        let planned = plan(&[("./gh".into(), gh)], &[], None, None, None, &[], counter()).unwrap();
+        let planned = plan(&sel(&[("./gh".into(), gh)]), &[], None, None, None, &[], counter()).unwrap();
         let (shared, git) = (planned.proxy.unwrap(), planned.git.unwrap());
         let i = Intercept {
             port: shared.port,
@@ -779,14 +923,14 @@ mod tests {
         );
         gh.pinned.lfs = Some(claim::Lfs { hosts: vec!["github.com".into()], upload: "git.push".into() });
         let selected = [("./gh".to_string(), gh.clone())];
-        let planned = plan(&selected, &[], None, None, None, &[], counter()).unwrap();
+        let planned = plan(&sel(&selected), &[], None, None, None, &[], counter()).unwrap();
         let ports_of = |p: &Planned| (p.proxy.as_ref().map(|p| p.port), p.git.as_ref().map(|g| g.port), p.lfs);
         assert_eq!(ports_of(&planned), (Some(29000), Some(29001), Some(29002)));
-        let again = plan(&selected, &planned.claims, Some(29001), Some(29000), Some(29002), &[], counter()).unwrap();
+        let again = plan(&sel(&selected), &planned.claims, Some(29001), Some(29000), Some(29002), &[], counter()).unwrap();
         assert_eq!(ports_of(&again), (Some(29001), Some(29000), Some(29002)));
-        assert_eq!(plan(&selected, &planned.claims, Some(29000), Some(29001), Some(80), &[], counter()).unwrap().lfs, Some(29002));
+        assert_eq!(plan(&sel(&selected), &planned.claims, Some(29000), Some(29001), Some(80), &[], counter()).unwrap().lfs, Some(29002));
         gh.pinned.lfs = None;
-        assert_eq!(plan(&[("./gh".into(), gh)], &[], None, None, Some(29002), &[], counter()).unwrap().lfs, None);
+        assert_eq!(plan(&sel(&[("./gh".into(), gh)]), &[], None, None, Some(29002), &[], counter()).unwrap().lfs, None);
 
         let (shared, git) = (planned.proxy.unwrap(), planned.git.unwrap());
         let i = Intercept {
@@ -808,8 +952,8 @@ mod tests {
 
     #[test]
     fn records_round_trip_through_toml() {
-        let mut rec = plan(&[("./s".into(), sentry_cli())], &[], None, None, None, &[], counter()).unwrap().claims;
-        rec[0].files = render_files(&sentry_cli(), &rec[0], "/home/dev", "dev", &[]).0;
+        let mut rec = plan(&sel(&[("./s".into(), sentry_cli())]), &[], None, None, None, &[], counter()).unwrap().claims;
+        rec[0].files = render_files(&one_of(&sentry_cli(), &rec[0]), &rec[0], "/home/dev", "dev", &[]).0;
         #[derive(Serialize, Deserialize, PartialEq, Debug)]
         struct Wrap {
             claims: Vec<InstanceClaim>,
@@ -851,7 +995,7 @@ mod tests {
         assert_eq!((none.proxy, none.caches), (None, Vec::new()));
 
         let selected = vec![("./s".to_string(), sentry_cli())];
-        let planned = plan(&selected, &[], None, None, None, &npm_and_cargo(), counter()).unwrap();
+        let planned = plan(&sel(&selected), &[], None, None, None, &npm_and_cargo(), counter()).unwrap();
         assert_eq!(planned.proxy.map(|p| (p.port, p.hosts)), Some((29003, npm_and_cargo())));
 
         let i = Intercept {
@@ -892,7 +1036,7 @@ mod tests {
             Some(serde_json::json!({ "hosts": ["static.crates.io"] })),
         );
         let selected = vec![("./npm".to_string(), npm)];
-        let planned = plan(&selected, &[], None, None, None, &npm_and_cargo(), counter()).unwrap();
+        let planned = plan(&sel(&selected), &[], None, None, None, &npm_and_cargo(), counter()).unwrap();
         assert_eq!(planned.proxy.unwrap().hosts, ["index.crates.io", "registry.npmjs.org"]);
         assert_eq!(planned.git.unwrap().hosts, ["static.crates.io"]);
         assert_eq!(planned.caches, ["index.crates.io"]);

@@ -106,6 +106,8 @@ pub struct Pinned {
     pub lfs: Option<Lfs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<Tokens>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -495,12 +497,68 @@ pub fn check_kind(kind: &str) -> Result<()> {
 }
 
 pub fn parse(kind: &str, value: &Value) -> Result<Claim> {
+    if let Some(builtin) = super::builtin::by_kind(kind) {
+        return wire_builtin(builtin, value);
+    }
+    if super::builtin::is_builtin(kind) {
+        bail!("`{kind}` is a built-in claim this build can't read");
+    }
+    let claim = parse_claim(kind, value, false)?;
+    for u in &claim.pinned.upstreams {
+        let owner = super::builtin::all().iter().find(|b| b.pinned.upstreams.iter().any(|bu| bu.host == u.host));
+        if let Some(b) = owner {
+            bail!(
+                "`upstreams`: `{}` is the built-in `{}` claim's: wire it through `credentials.{}` instead",
+                u.host,
+                b.kind,
+                b.kind
+            );
+        }
+    }
+    Ok(claim)
+}
+
+pub(super) fn parse_builtin(kind: &str, value: &Value) -> Result<Claim> {
+    parse_claim(kind, value, true)
+}
+
+const WIRING_FIELDS: &[&str] = &["phantom", "ca", "git", "baseUrl"];
+const BUILTIN_WIRING: &[&str] = &["phantom", "ca"];
+
+fn wire_builtin(builtin: &Claim, value: &Value) -> Result<Claim> {
+    let kind = &builtin.kind;
+    let Some(obj) = value.as_object() else {
+        bail!("must be an object");
+    };
+    if let Some(k) = obj.keys().find(|k| !BUILTIN_WIRING.contains(&k.as_str())) {
+        if FIELDS.contains(&k.as_str()) {
+            bail!(
+                "`{k}` isn't a feature's to set on the built-in `{kind}` claim: a feature wires it with `phantom` (env vars and files, no `prefix`) and `ca` only"
+            );
+        }
+        bail!("unknown field `{k}`");
+    }
+    let p = &builtin.pinned;
+    let raw: Option<RawPhantom> = field(obj, "phantom")?;
+    if raw.as_ref().is_some_and(|r| r.prefix.is_some()) {
+        bail!("`phantom.prefix` is the built-in `{kind}` claim's own: every wiring shares its one phantom");
+    }
+    let mut env_names = BTreeSet::new();
+    let phantom = phantom(raw, p.mode, &p.inject, &mut env_names)?;
+    let ca = ca(field(obj, "ca")?, p.mode, &mut env_names)?;
+    Ok(Claim { kind: kind.clone(), pinned: p.clone(), wiring: Wiring { phantom, base_url: None, ca, git: None } })
+}
+
+fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     check_kind(kind)?;
     let Some(obj) = value.as_object() else {
         bail!("must be an object");
     };
     if let Some(unknown) = obj.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         bail!("unknown field `{unknown}`");
+    }
+    if builtin && let Some(w) = WIRING_FIELDS.iter().find(|f| **f != "phantom" && obj.contains_key(**f)) {
+        bail!("a built-in claim holds no wiring: `{w}` is a feature's");
     }
 
     let mode: Mode = required(obj, "mode")?;
@@ -512,7 +570,10 @@ pub fn parse(kind: &str, value: &Value) -> Result<Claim> {
 
     let mut env_names = BTreeSet::new();
     let base_url = base_url(field(obj, "baseUrl")?, mode, first_upstream, &mut env_names)?;
-    let phantom = phantom(field(obj, "phantom")?, mode, &inject, &mut env_names)?;
+    let (phantom, prefix) = match builtin {
+        false => (phantom(field(obj, "phantom")?, mode, &inject, &mut env_names)?, None),
+        true => (Phantom::default(), builtin_prefix(field(obj, "phantom")?, &inject)?),
+    };
     let ca = ca(field(obj, "ca")?, mode, &mut env_names)?;
     let git = git(field(obj, "git")?, mode, &upstreams)?;
 
@@ -573,9 +634,34 @@ pub fn parse(kind: &str, value: &Value) -> Result<Claim> {
             orgs,
             lfs,
             tokens,
+            prefix,
         },
         wiring: Wiring { phantom, base_url, ca, git },
     })
+}
+
+fn builtin_prefix(raw: Option<RawPhantom>, inject: &[Slot]) -> Result<Option<String>> {
+    let Some(raw) = raw else { return Ok(None) };
+    if inject.is_empty() {
+        bail!("`phantom` without an `inject` slot: nothing would replace it");
+    }
+    if !raw.env.is_empty() || !raw.files.is_empty() {
+        bail!("a built-in claim's `phantom` names only its `prefix`: the features wiring it name the env vars and files");
+    }
+    if let Some(prefix) = &raw.prefix {
+        check_prefix(prefix)?;
+    }
+    Ok(raw.prefix)
+}
+
+fn check_prefix(prefix: &str) -> Result<()> {
+    if prefix.is_empty()
+        || prefix.len() > MAX_PREFIX
+        || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        bail!("`phantom.prefix`: up to {MAX_PREFIX} letters, digits, `_` and `-`");
+    }
+    Ok(())
 }
 
 fn field<T: DeserializeOwned>(obj: &Map<String, Value>, name: &str) -> Result<Option<T>> {
@@ -750,12 +836,8 @@ fn phantom(
     if raw.env.is_empty() && raw.files.is_empty() {
         bail!("`phantom` must name an env var or a file: every injected call carries the phantom");
     }
-    if let Some(prefix) = &raw.prefix
-        && (prefix.is_empty()
-            || prefix.len() > MAX_PREFIX
-            || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
-    {
-        bail!("`phantom.prefix`: up to {MAX_PREFIX} letters, digits, `_` and `-`");
+    if let Some(prefix) = &raw.prefix {
+        check_prefix(prefix)?;
     }
     for (i, name) in raw.env.iter().enumerate() {
         add_env(name, env_names).with_context(|| format!("`phantom.env[{i}]`"))?;
@@ -2086,6 +2168,70 @@ mod tests {
     fn assert_err_of(kind: &str, claim: Value, want: &str) {
         let e = format!("{:#}", parse(kind, &claim).unwrap_err());
         assert!(e.contains(want), "{want:?} not in {e:?}");
+    }
+
+    #[test]
+    fn a_feature_wires_a_builtin_with_wiring_only_fields() {
+        let builtin = crate::credentials::builtin::by_kind("anthropic").unwrap();
+        let wiring = json!({
+            "phantom": { "env": ["CLAUDE_CODE_OAUTH_TOKEN"], "files": [{ "path": ".claude/token", "template": "{phantom}" }] },
+            "ca": { "env": "CLAUDE_CA" },
+        });
+        let c = parse("anthropic", &wiring).unwrap();
+        assert_eq!((&c.kind, &c.pinned), (&builtin.kind, &builtin.pinned), "the built-in's pinned part, whatever the feature");
+        assert_eq!(c.version(), builtin.version());
+        assert_eq!(c.wiring.phantom.env, ["CLAUDE_CODE_OAUTH_TOKEN"]);
+        assert_eq!(c.wiring.phantom.files[0].path, ".claude/token");
+        assert_eq!(c.wiring.phantom.prefix, None);
+        assert_eq!(c.wiring.ca, Some(Ca { env: "CLAUDE_CA".into() }));
+
+        let refused = |v: Value, want: &str| {
+            let e = format!("{:#}", parse_all("cc", &json!({ "anthropic": v })).unwrap_err());
+            assert!(e.contains("feature `cc`: credential `anthropic`: ") && e.contains(want), "{want:?} not in {e:?}");
+        };
+        for pinned in ["upstreams", "scopes", "other", "refusal", "login", "inject", "tokens", "git", "baseUrl"] {
+            refused(
+                json!({ "phantom": { "env": ["T"] }, pinned: [] }),
+                &format!("`{pinned}` isn't a feature's to set on the built-in `anthropic` claim: a feature wires it with `phantom` (env vars and files, no `prefix`) and `ca` only"),
+            );
+        }
+        refused(json!({ "phantom": { "env": ["T"] }, "git": { "hosts": ["api.anthropic.com"] } }), "`git` isn't a feature's to set");
+        refused(json!({ "phantom": { "env": ["T"], "prefix": "x_" } }), "`phantom.prefix` is the built-in `anthropic` claim's own");
+        refused(json!({ "phantom": { "env": ["T"] }, "wires": 1 }), "unknown field `wires`");
+        refused(json!({}), "`phantom` must name an env var or a file");
+        refused(json!({ "phantom": { "env": ["T", "T"] } }), "`T` is already set");
+        refused(json!([]), "must be an object");
+
+        let mut own = cli_value();
+        own["upstreams"] = json!(["sentry.io", "api.anthropic.com"]);
+        assert_err(own, &["`upstreams`: `api.anthropic.com` is the built-in `anthropic` claim's: wire it through `credentials.anthropic` instead"]);
+        let mut auth = with_auth_host();
+        auth["upstreams"][1] = json!({ "host": "claude.ai", "auth": true });
+        assert_err_of("example", auth, "`claude.ai` is the built-in `anthropic` claim's");
+    }
+
+    #[test]
+    fn a_builtin_claim_holds_no_wiring_but_its_prefix() {
+        let mut v = with_auth_host();
+        v["phantom"] = json!({ "prefix": "ex_" });
+        let c = parse_builtin("example", &v).unwrap();
+        assert_eq!((c.pinned.prefix.as_deref(), &c.wiring), (Some("ex_"), &Wiring::default()));
+        assert!(c.canonical().contains(r#""prefix":"ex_""#), "the prefix is pinned: {}", c.canonical());
+        assert_ne!(c.version(), { v["phantom"] = json!({ "prefix": "ey_" }); parse_builtin("example", &v).unwrap().version() });
+        let feature = parse("example", &with_auth_host()).unwrap();
+        assert_eq!(feature.pinned.prefix, None, "a feature's own claim keeps its prefix in the wiring");
+
+        let err = |v: Value| format!("{:#}", parse_builtin("example", &v).unwrap_err());
+        v["phantom"] = json!({ "prefix": "ex_", "env": ["T"] });
+        assert!(err(v.clone()).contains("a built-in claim's `phantom` names only its `prefix`"));
+        v["phantom"] = json!({ "prefix": "e x" });
+        assert!(err(v.clone()).contains("`phantom.prefix`: up to 32"));
+        v["phantom"] = json!({ "prefix": "ex_" });
+        v["ca"] = json!({ "env": "X" });
+        assert!(err(v).contains("a built-in claim holds no wiring: `ca` is a feature's"));
+        let mut no_phantom = with_auth_host();
+        no_phantom.as_object_mut().unwrap().remove("phantom");
+        assert_eq!(parse_builtin("example", &no_phantom).unwrap().pinned.prefix, None);
     }
 
     #[test]

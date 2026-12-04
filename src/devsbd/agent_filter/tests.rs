@@ -385,7 +385,8 @@ fn a_gate_applies_only_under_a_git_host_claim_and_reads_ssh_keys_per_connection(
     assert!(Gate::for_instance(&info, Arc::clone(&report)).is_none(), "no claim: the agent passes as is");
     info.claims = vec![crate::credentials::instance::InstanceClaim {
         kind: "github".into(),
-        feature: "./gh".into(),
+        features: vec!["./gh".into()],
+        builtin: false,
         version: "v".into(),
         claim: "{}".into(),
         phantom: "p".into(),

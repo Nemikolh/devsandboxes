@@ -487,7 +487,7 @@ mod tests {
     #[test]
     fn an_instance_with_a_claim_holds_the_host() {
         let s = state(&format!(
-            "{STATE}\n[[instance.old.claims]]\nkind = \"sentry\"\nfeature = \"./s\"\nversion = \"v\"\nclaim = \"{{}}\"\nphantom = \"p\"\n"
+            "{STATE}\n[[instance.old.claims]]\nkind = \"sentry\"\nfeatures = [\"./s\"]\nversion = \"v\"\nclaim = \"{{}}\"\nphantom = \"p\"\n"
         ));
         assert!(expects_host(&s, "old"));
         assert_eq!(live_instances(&["devsandbox-old".to_string()], &s, |k| expects_host(&s, k)), 1);

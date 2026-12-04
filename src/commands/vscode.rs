@@ -465,7 +465,8 @@ mod tests {
         assert_eq!(leak_refusal("repo", &[], false, Safety::Unverified), None);
         let claims = vec![InstanceClaim {
             kind: "github".into(),
-            feature: "./gh".into(),
+            features: vec!["./gh".into()],
+            builtin: false,
             version: "v".into(),
             claim: "{}".into(),
             phantom: "p".into(),
