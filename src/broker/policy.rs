@@ -123,6 +123,7 @@ use crate::credentials::claim::{self, Brokered, Mode, Pinned, Refusal as Shape, 
 use crate::credentials::fence;
 use crate::credentials::home::{self, Home};
 use crate::credentials::instance::{self, InstanceClaim};
+use crate::credentials::store::Record;
 use crate::devsbd::bridge::Caller;
 use crate::devsbd::proto::ProxyHeader;
 use crate::state::{Instance, State};
@@ -143,6 +144,9 @@ pub trait Sources {
         false
     }
     fn remembered(&self, _key: &AskKey) -> Result<Option<Remembered>> {
+        Ok(None)
+    }
+    fn secret(&self, _name: &str) -> Result<Option<Record>> {
         Ok(None)
     }
 }
@@ -207,6 +211,8 @@ pub struct Exchange {
     pub note: Option<String>,
     pub phantom: String,
     pub prefix: Option<String>,
+    pub replaces: Option<String>,
+    pub read_at: u64,
     pub sandbox: String,
 }
 
@@ -810,6 +816,11 @@ fn exchange(
         return Err(Refusal::new(400, "refused", format!("`{token_url}` is no token endpoint the approved `{kind}` claim brokers")));
     };
     let note = own.builtin.then(|| crate::credentials::builtin::by_kind(kind)).flatten().and_then(|b| b.pinned.note.clone());
+    let read_at = Instance::now();
+    let replaces = entry.map(|e| match sources.secret(&name) {
+        Ok(record) => crate::credentials::tokens::replaced(record.as_ref(), e, read_at),
+        Err(err) => format!("unknown (cannot read the store: {err:#})"),
+    });
     Ok(Action::Exchange(Box::new(Exchange {
         credential: name,
         new: entry.is_none(),
@@ -819,6 +830,8 @@ fn exchange(
         note,
         phantom: own.phantom.clone(),
         prefix: approved.prefix.clone(),
+        replaces,
+        read_at,
         sandbox: inst.sandbox.clone(),
     })))
 }

@@ -473,7 +473,7 @@ fn login_ask(instance_id: &str, credential: &str, new: bool, hold: Duration) -> 
     a.key.credential = credential.into();
     a.kind = "anthropic".into();
     a.route = "/v1/oauth/token".into();
-    a.login = Some(LoginAsk { account: "alice@example.com (Acme)".into(), new, note: Some("consumer plan".into()) });
+    a.login = Some(LoginAsk { account: "alice@example.com (Acme)".into(), new, note: Some("consumer plan".into()), replaces: (!new).then(|| "a pasted token".into()) });
     a
 }
 

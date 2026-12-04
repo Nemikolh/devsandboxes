@@ -289,10 +289,17 @@ pub struct Login<'a> {
     pub expect: Expect,
     pub expires_at: Option<u64>,
     pub approve: Approve<'a>,
+    pub confirmed: Option<Confirmed<'a>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Confirmed<'a> {
+    pub replaces: &'a str,
+    pub read_at: u64,
 }
 
 pub fn store_login(data: &Path, name: &str, record: &Record, login: Login<'_>) -> Result<bool> {
-    let Login { kind, fresh, expect, expires_at, approve } = login;
+    let Login { kind, fresh, expect, expires_at, approve, confirmed } = login;
     super::check_name(name)?;
     if fresh.kind != kind {
         bail!("a new `{kind}` credential's entry is a `{}` one", fresh.kind);
@@ -317,7 +324,23 @@ pub fn store_login(data: &Path, name: &str, record: &Record, login: Login<'_>) -
             (_, Some(e)) if e.kind != kind => bail!("credential `{name}` is a `{}` credential, not `{kind}`", e.kind),
             _ => {}
         }
-        Store::in_data(data).put(name, record)?;
+        let store = Store::in_data(data);
+        match (confirmed, h.get(name)) {
+            (Some(c), Some(entry)) => {
+                let stored = store.renew(name, |old| {
+                    let now = super::tokens::replaced(old, entry, c.read_at);
+                    if now == c.replaces { (Some(record.clone()), None) } else { (None, Some(now)) }
+                })?;
+                if let Some(now) = stored {
+                    bail!(
+                        "credential `{name}` changed while the login request was pending (it held {}, now {now}): \
+                         nothing stored, log in again",
+                        c.replaces
+                    );
+                }
+            }
+            _ => store.put(name, record)?,
+        }
         let entry = h.entry(name.to_string()).or_insert(fresh);
         entry.broken = None;
         entry.expires_at = expires_at.map(crate::inbox::rfc3339);
@@ -618,6 +641,7 @@ pub(crate) mod tests {
             expect,
             expires_at: None,
             approve: Approve::Builtin(&canonical),
+            confirmed: None,
         };
 
         let err = store_login(&dir, "claude", &record("t0"), builtin(Expect::Replace)).unwrap_err().to_string();
@@ -656,6 +680,35 @@ pub(crate) mod tests {
         }
         assert_eq!((secret("claude").as_deref(), secret("fresh")), (Some("t3"), None), "the store untouched");
         assert!(!load(&path(&dir)).unwrap().contains_key("fresh"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_replace_stores_only_over_what_was_confirmed() {
+        let dir = std::env::temp_dir().join(format!("dsv-cred-home-confirmed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let record = |t: &str| Record::token(super::super::store::Secret::new(t.into()));
+        let secret = || Store::in_data(&dir).token_now("claude").unwrap().map(|s| s.expose().to_string());
+        let replace = |replaces| Login {
+            kind: "anthropic",
+            fresh: Entry::new("anthropic", None),
+            expect: Expect::Replace,
+            expires_at: None,
+            approve: Approve::Nothing,
+            confirmed: Some(Confirmed { replaces, read_at: 1_800_000_000 }),
+        };
+        update(&path(&dir), |h| Ok(h.insert("claude".into(), Entry::new("anthropic", None)))).unwrap();
+        let err = store_login(&dir, "claude", &record("t1"), replace("a pasted token")).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "credential `claude` changed while the login request was pending (it held a pasted token, now nothing stored): \
+             nothing stored, log in again"
+        );
+        assert_eq!(secret(), None);
+        assert!(!store_login(&dir, "claude", &record("t1"), replace("nothing stored")).unwrap());
+        assert_eq!(secret().as_deref(), Some("t1"));
+        assert!(!store_login(&dir, "claude", &record("t2"), replace("a pasted token")).unwrap());
+        assert_eq!(secret().as_deref(), Some("t2"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

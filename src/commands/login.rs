@@ -724,7 +724,7 @@ pub(crate) fn login_at(
     };
     let fresh = Entry { broad: args.broad, orgs: orgs.clone(), ..Entry::new(&kind, profiles) };
     let expect = if existing.is_some() { home::Expect::Replace } else { home::Expect::New };
-    let login = home::Login { kind: &kind, fresh, expect, expires_at, approve };
+    let login = home::Login { kind: &kind, fresh, expect, expires_at, approve, confirmed: None };
     let approved = home::store_login(data, name, &record, login)?;
     if existing.as_ref().is_none_or(|e| e.orgs.is_empty()) && orgs.is_empty() && pinned.orgs.is_some() {
         term.show(&format!("note: {}\n", no_orgs_note(name, &path)));

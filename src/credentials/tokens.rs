@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use anyhow::{Result, bail};
 
 use super::claim::{TokenKind, Tokens};
+use super::home::Entry;
 use super::store::Record;
 
 pub const WARN_DAYS: u64 = 14;
@@ -119,6 +120,29 @@ pub fn ends_at(record: Option<&Record>, recorded: Option<u64>) -> Option<u64> {
         Record::OAuth(t) if t.refresh_token.is_some() => t.refresh_expires_at,
         Record::OAuth(_) => None,
         Record::Static { .. } => recorded,
+    }
+}
+
+pub const NOTHING_STORED: &str = "nothing stored";
+
+pub fn replacing(replaces: &str) -> String {
+    if replaces == NOTHING_STORED { "fills an empty credential".into() } else { format!("replaces {replaces}") }
+}
+
+pub fn replaced(record: Option<&Record>, entry: &Entry, now: u64) -> String {
+    let at = |what: &str, past: &str, t: u64| format!("{} {}", if t <= now { past } else { what }, crate::inbox::rfc3339(t));
+    match record {
+        None => NOTHING_STORED.into(),
+        Some(Record::Static { .. }) => match entry.expires() {
+            Some(t) => format!("a pasted token, {}", at("expires", "expired", t)),
+            None => "a pasted token".into(),
+        },
+        Some(Record::OAuth(t)) => match (&t.refresh_token, t.refresh_expires_at, t.expires_at) {
+            (Some(_), Some(end), _) => format!("a login, {}", at("renewable until", "its refresh token expired", end)),
+            (Some(_), None, _) => "a login, renewable".into(),
+            (None, _, Some(end)) => format!("a login, {}", at("expires", "expired", end)),
+            (None, _, None) => "a login, no expiry".into(),
+        },
     }
 }
 
@@ -279,6 +303,42 @@ mod tests {
         assert_eq!(ends_at(Some(&oauth(false)), Some(9)), None);
         assert_eq!(ends_at(Some(&Record::token(Secret::new("github_pat_x".into()))), Some(9)), Some(9));
         assert_eq!(ends_at(None, Some(9)), None);
+    }
+
+    #[test]
+    fn a_replace_names_what_is_stored_and_when_it_ends() {
+        let now = 1_800_000_000;
+        let (later, earlier) = (now + 86_400, now - 86_400);
+        let (later_at, earlier_at) = (crate::inbox::rfc3339(later), crate::inbox::rfc3339(earlier));
+        let oauth = |refresh: bool, expires_at, refresh_expires_at| {
+            Record::OAuth(OAuthToken {
+                access_token: Secret::new("sk-ant-oat01-a".into()),
+                refresh_token: refresh.then(|| Secret::new("sk-ant-ort01-a".into())),
+                expires_at,
+                refresh_expires_at,
+                token_url: "https://platform.claude.com/v1/oauth/token".into(),
+                client_id: "c".into(),
+                scope: None,
+                body: Default::default(),
+            })
+        };
+        let bare = Entry::new("anthropic", None);
+        let dated = |t: u64| Entry { expires_at: Some(crate::inbox::rfc3339(t)), ..bare.clone() };
+        let pasted = Record::token(Secret::new("sk-ant-oat01-p".into()));
+        for (record, entry, says) in [
+            (None, &bare, "nothing stored".to_string()),
+            (Some(&pasted), &bare, "a pasted token".to_string()),
+            (Some(&pasted), &dated(later), format!("a pasted token, expires {later_at}")),
+            (Some(&pasted), &dated(earlier), format!("a pasted token, expired {earlier_at}")),
+            (Some(&oauth(true, Some(earlier), Some(later))), &dated(earlier), format!("a login, renewable until {later_at}")),
+            (Some(&oauth(true, None, Some(earlier))), &bare, format!("a login, its refresh token expired {earlier_at}")),
+            (Some(&oauth(true, Some(later), None)), &bare, "a login, renewable".to_string()),
+            (Some(&oauth(false, Some(later), Some(later))), &bare, format!("a login, expires {later_at}")),
+            (Some(&oauth(false, Some(earlier), None)), &bare, format!("a login, expired {earlier_at}")),
+            (Some(&oauth(false, None, None)), &bare, "a login, no expiry".to_string()),
+        ] {
+            assert_eq!(replaced(record, entry, now), says);
+        }
     }
 
     #[test]

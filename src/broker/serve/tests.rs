@@ -1094,12 +1094,14 @@ fn a_brokered_login_is_exchanged_with_the_hosts_verifier_confirmed_stored_and_an
     let mut home = Home::new();
     home.insert("claude".into(), home::Entry::new("anthropic", Some(vec!["work".into()])));
     let (rig, shown) = login_rig("login-once", port, home);
+    Store::in_data(&rig.dir.join("data")).put("claude", &Record::token(Secret::new("sk-ant-oat01-pasted".into()))).unwrap();
     opened_flow(&rig);
     let service = rig.service.clone();
     let approver = thread::spawn(move || {
         let r = first_pending(service.asks());
         let login = r.login.clone().expect("a login request");
         assert_eq!((login.account.as_str(), login.new), ("me@example.com, Acme", false));
+        assert_eq!(login.replaces.as_deref(), Some("a pasted token"), "read from the home's store");
         assert!(login.note.is_some_and(|n| n.contains("only in Claude Code")));
         assert_eq!((r.key.credential.as_str(), r.key.scope.as_str(), r.route.as_str()), ("claude", "login", TOKEN_PATH));
         service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
@@ -1136,7 +1138,7 @@ fn a_brokered_login_is_exchanged_with_the_hosts_verifier_confirmed_stored_and_an
     let entry = &home::load(&home::path(&data)).unwrap()["claude"];
     let shipped = crate::credentials::builtin::by_kind("anthropic").unwrap();
     assert_eq!(entry.approved.iter().map(|v| v.version.as_str()).collect::<Vec<_>>(), [shipped.version().as_str()]);
-    assert_eq!(*shown.lock().unwrap(), [("login request".to_string(), format!("web-1 logs in claude as me@example.com, Acme: devsandbox access approve {id}"))]);
+    assert_eq!(*shown.lock().unwrap(), [("login request".to_string(), format!("web-1 logs in claude as me@example.com, Acme (replaces a pasted token): devsandbox access approve {id}"))]);
 
     let log = rig.log(1);
     no_secrets_in(&serde_json::to_string(&log).unwrap());
@@ -1152,6 +1154,8 @@ fn a_brokered_login_is_exchanged_with_the_hosts_verifier_confirmed_stored_and_an
     let service = rig.service.clone();
     let approver = thread::spawn(move || {
         let r = first_pending(service.asks());
+        let replaces = r.login.and_then(|l| l.replaces).unwrap_or_default();
+        assert!(replaces.starts_with("a login, renewable"), "{replaces}");
         service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
     });
     let again = exchange_call(&rig, "the-code").json();
@@ -1159,6 +1163,22 @@ fn a_brokered_login_is_exchanged_with_the_hosts_verifier_confirmed_stored_and_an
     let next = again["refresh_token"].as_str().unwrap().to_string();
     assert_ne!(next, refresh);
     assert_eq!(minted(&rig), BTreeMap::from([("refresh_token".to_string(), next)]), "a re-login replaces the refresh phantom");
+
+    opened_flow(&rig);
+    let service = rig.service.clone();
+    let store = Store::in_data(&data);
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        store.put("claude", &Record::token(Secret::new("sk-ant-oat01-host".into()))).unwrap();
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+    });
+    let a = exchange_call(&rig, "the-code");
+    approver.join().unwrap();
+    assert_ne!(a.status, 200, "{a:?}");
+    let why = a.json()["error_description"].as_str().unwrap_or_default().to_string();
+    assert!(why.contains("credential `claude` changed while the login request was pending") && why.contains("log in again"), "{why}");
+    assert!(why.contains("now a pasted token"), "{why}");
+    assert_eq!(Store::in_data(&data).token_now("claude").unwrap().unwrap().expose(), "sk-ant-oat01-host", "never overwritten");
 }
 
 fn minted(rig: &Rig) -> BTreeMap<String, String> {

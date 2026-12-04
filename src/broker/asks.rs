@@ -75,6 +75,7 @@ pub struct LoginAsk {
     pub account: String,
     pub new: bool,
     pub note: Option<String>,
+    pub replaces: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

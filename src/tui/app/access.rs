@@ -18,10 +18,14 @@ pub const ANSWER_GUARD: std::time::Duration = std::time::Duration::from_millis(4
 
 fn modal_text(r: &AccessRequest) -> (String, Vec<String>) {
     if let Some(login) = &r.login {
-        let new = if login.new { "new" } else { "replaces its token" };
         let question = format!(
-            "`{}` (sandbox {}) logs in credential `{}` ({}, {new}) as {}",
-            r.instance, r.sandbox, r.credential, r.kind, login.account
+            "`{}` (sandbox {}) logs in credential `{}` ({}, {}) as {}",
+            r.instance,
+            r.sandbox,
+            r.credential,
+            r.kind,
+            crate::commands::access::replacing(login),
+            login.account
         );
         let mut body: Vec<String> = login.note.iter().map(|n| format!("  note     {n}")).collect();
         body.push(format!("  request  {}", r.id));
@@ -217,12 +221,17 @@ mod tests {
             kind: "anthropic".into(),
             scope: "login".into(),
             repo: None,
-            login: Some(AccessLogin { account: "alice@example.com (Acme)".into(), new, note: note.map(String::from) }),
+            login: Some(AccessLogin {
+                account: "alice@example.com (Acme)".into(),
+                new,
+                note: note.map(String::from),
+                replaces: (!new).then(|| "a login, renewable".into()),
+            }),
             ..request("R-1")
         };
         app.set_access(vec![login(false, Some("consumer plan: Claude Code only"))]);
         let Modal::Confirm(m) = &app.modal else { unreachable!() };
-        assert_eq!(m.question, "`web-1` (sandbox web) logs in credential `claude` (anthropic, replaces its token) as alice@example.com (Acme)");
+        assert_eq!(m.question, "`web-1` (sandbox web) logs in credential `claude` (anthropic, replaces a login, renewable) as alice@example.com (Acme)");
         assert_eq!(m.body, ["  note     consumer plan: Claude Code only", "  request  R-1"]);
         assert_eq!(m.choices(), "[o] confirm (store the tokens)  [d] deny  [esc] later");
         assert_eq!(m.keys_hint(), "o confirm · d deny · esc later");

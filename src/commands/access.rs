@@ -33,7 +33,7 @@ use crate::credentials::home::{self, Broken, Entry, Home, Rule, Version};
 use crate::credentials::review;
 use crate::credentials::tokens;
 use crate::credentials::store::{Record, Store};
-use crate::serve::api::AccessRequest;
+use crate::serve::api::{AccessLogin, AccessRequest};
 use crate::serve::client::{self, Conn};
 use crate::serve::endpoint;
 use crate::serve::proto::Response;
@@ -825,7 +825,7 @@ fn pending_text(list: &[AccessRequest], now: u64, utc_offset: i64) -> String {
 
 fn call_text(r: &AccessRequest) -> String {
     if let Some(login) = &r.login {
-        return format!("login as {} ({})", login.account, if login.new { "new" } else { "replaces its token" });
+        return format!("login as {} ({})", login.account, replacing(login));
     }
     match &r.presence {
         Some(target) => format!("{} {} (presence: {target})", r.method, r.route),
@@ -880,12 +880,24 @@ fn decide_with(id: &str, answer: Answer, name: Option<&str>, call: &mut Call, sh
     Ok(decided_line(&decided.request, answer, name))
 }
 
+pub(crate) fn replacing(login: &AccessLogin) -> String {
+    match &login.replaces {
+        _ if login.new => "new".into(),
+        Some(what) => tokens::replacing(what),
+        None => "replaces its token".into(),
+    }
+}
+
 fn what(r: &AccessRequest) -> String {
     if let Some(login) = &r.login {
-        let new = if login.new { "new" } else { "replaces its token" };
         return format!(
-            "`{}` (sandbox {}) logs in credential `{}` ({}, {new}) as {}",
-            r.instance, r.sandbox, r.credential, r.kind, login.account
+            "`{}` (sandbox {}) logs in credential `{}` ({}, {}) as {}",
+            r.instance,
+            r.sandbox,
+            r.credential,
+            r.kind,
+            replacing(login),
+            login.account
         );
     }
     format!(
@@ -905,7 +917,13 @@ pub(crate) fn decided_line(r: &AccessRequest, answer: Answer, name: Option<&str>
         return match answer {
             Answer::Deny => format!("denied login {id}: `{}` as {}, nothing stored", r.instance, login.account),
             _ if login.new => format!("confirmed login {id}: `{}` creates credential `{credential}` as {}", r.instance, login.account),
-            _ => format!("confirmed login {id}: `{}` replaces credential `{credential}`'s token, as {}", r.instance, login.account),
+            _ if login.replaces.as_deref() == Some(tokens::NOTHING_STORED) => {
+                format!("confirmed login {id}: `{}` fills credential `{credential}`, which held no token, as {}", r.instance, login.account)
+            }
+            _ => {
+                let was = login.replaces.as_deref().map(|w| format!(" ({w})")).unwrap_or_default();
+                format!("confirmed login {id}: `{}` replaces credential `{credential}`'s token{was}, as {}", r.instance, login.account)
+            }
         };
     }
     let mut scope = on_repo(&r.scope, r.repo.as_deref());
@@ -1606,7 +1624,7 @@ mod tests {
         let text = pending_text(&[login_request(true), login_request(false)], 1_000, 0);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[1].contains(" login ") && lines[1].contains("login as alice@example.com (Acme) (new)"), "{text}");
-        assert!(lines[2].contains("login as alice@example.com (Acme) (replaces its token)"), "{text}");
+        assert!(lines[2].contains("login as alice@example.com (Acme) (replaces a pasted token, expires 2027-06-01T00:00:00Z)"), "{text}");
     }
 
     fn login_request(new: bool) -> AccessRequest {
@@ -1615,7 +1633,12 @@ mod tests {
             kind: "anthropic".into(),
             scope: "login".into(),
             route: "/v1/oauth/token".into(),
-            login: Some(crate::serve::api::AccessLogin { account: "alice@example.com (Acme)".into(), new, note: Some("consumer plan".into()) }),
+            login: Some(AccessLogin {
+                account: "alice@example.com (Acme)".into(),
+                new,
+                note: Some("consumer plan".into()),
+                replaces: (!new).then(|| "a pasted token, expires 2027-06-01T00:00:00Z".into()),
+            }),
             ..request(None, 1)
         }
     }
@@ -1654,9 +1677,30 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("isn't a login request"), "{err}");
         assert!(sent.is_empty(), "never sent");
+        let mut shown = Vec::new();
+        decide_with(RID, Answer::Once, None, &mut daemon(vec![clone(&replace)], answered(clone(&replace)), &mut sent), &mut |l| {
+            shown.push(l.to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            shown[0],
+            "request R-7Q2M9XK4TB0D: `web-1` (sandbox web) logs in credential `claude` \
+             (anthropic, replaces a pasted token, expires 2027-06-01T00:00:00Z) as alice@example.com (Acme)"
+        );
         let line = |answer| decided_line(&replace, answer, None);
-        assert_eq!(line(Answer::Once), "confirmed login R-7Q2M9XK4TB0D: `web-1` replaces credential `claude`'s token, as alice@example.com (Acme)");
+        assert_eq!(
+            line(Answer::Once),
+            "confirmed login R-7Q2M9XK4TB0D: `web-1` replaces credential `claude`'s token \
+             (a pasted token, expires 2027-06-01T00:00:00Z), as alice@example.com (Acme)"
+        );
         assert_eq!(line(Answer::Deny), "denied login R-7Q2M9XK4TB0D: `web-1` as alice@example.com (Acme), nothing stored");
+        let mut empty = login_request(false);
+        empty.login.as_mut().unwrap().replaces = Some("nothing stored".into());
+        assert_eq!(
+            decided_line(&empty, Answer::Once, None),
+            "confirmed login R-7Q2M9XK4TB0D: `web-1` fills credential `claude`, which held no token, as alice@example.com (Acme)"
+        );
+        assert!(what(&empty).contains("(anthropic, fills an empty credential) as"), "{}", what(&empty));
     }
 
     fn tag_request() -> AccessRequest {

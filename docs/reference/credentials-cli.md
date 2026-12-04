@@ -340,8 +340,15 @@ R-3JX8W1PZ6N2C  api       sentry      issues.read  -     GET /api/0/issues/     
 `REPO` is `-` for a scope with no repo fence; a presence request's
 `CALL` ends with its target, `DELETE /repos/o/r/git/refs/tags/v1
 (presence: refs/tags/v1)`; a login request's `SCOPE` is `login` and its
-`CALL` names the account and whether the credential is new, `login as
-alice@example.com (Acme) (new)` or `(replaces its token)`; `HELD` says
+`CALL` names the account and whether the credential is new or what its
+stored secret is, as the home read it, `login as alice@example.com
+(Acme) (new)` or `(replaces a pasted token, expires
+2027-06-01T00:00:00Z)`. What it replaces is one of `a pasted token`,
+`a pasted token, expires|expired <at>`, `a login, renewable`, `a login,
+renewable until <at>`, `a login, its refresh token expired <at>`, `a
+login, expires|expired <at>`, `a login, no expiry` or `unknown (cannot
+read the store: <why>)` (`<at>` RFC 3339 UTC); a credential with no
+secret stored reads `(fills an empty credential)`; `HELD` says
 whether a call waits on it now (`yes (N calls)` for several); `no`: its hold ended, and
 only a late answer is left. `--json` prints `{"schema", "data":
 {"requests": [request…]}}`, each request as the API's.
@@ -378,11 +385,20 @@ always: a rule on `gh` lets sandbox web's pr.write on o/r through
 pr.write on o/r, kept until `devsandbox access revoke R-…`". A presence
 request's scope reads `git.push on o/r for refs/tags/v1`. A login
 request shows as "request R-…: `web-1` (sandbox web) logs in credential
-`claude` (anthropic, new) as alice@example.com (Acme)", then its note
-("note: …") if the claim has one; confirmed, "confirmed login R-…:
-`web-1` creates credential `claude-work` as alice@example.com (Acme)"
-(or "replaces credential `claude`'s token, as …"), denied, "denied
-login R-…: `web-1` as alice@example.com (Acme), nothing stored". A
+`claude` (anthropic, new) as alice@example.com (Acme)" (or "(anthropic,
+replaces a pasted token, expires …)"), then its note ("note: …") if the
+claim has one; confirmed, "confirmed login R-…: `web-1` creates
+credential `claude-work` as alice@example.com (Acme)" (or "replaces
+credential `claude`'s token (a pasted token, expires …), as …": the
+stored record is overwritten and the old token isn't revoked; "fills
+credential `claude`, which held no token, as …" for one with no secret).
+A confirmed login whose credential changed while the request was
+pending (a host `login`, a refresh) still prints the confirmed line, but
+the daemon stores nothing and refuses the sandbox's login: "the login
+wasn't stored, its tokens dropped: credential `claude` changed while the
+login request was pending (it held …, now …): nothing stored, log in
+again". Denied,
+"denied login R-…: `web-1` as alice@example.com (Acme), nothing stored". A
 request not listed, or answered between the listing and the answer
 (`not-found`): "no pending request `R-…` (answered already, or
 expired)".

@@ -1093,7 +1093,7 @@ and `credentials.toml`.
 | `repo` | the repo the call names (lowercase `owner/name`) for a repo-fenced scope, else `null` |
 | `method`, `route` | the call's HTTP method and path (query dropped) |
 | `presence` | a presence request's target (the tag or ref the call acts on, an id resolved by the home), else `null`: answered `once`, `instance` or `deny` only |
-| `login` | a login request's `{"account", "new", "note"}` (whose tokens they are, as the provider names them; no credential by that name yet; the claim's terms note or `null`), else `null`: `scope` is `login`, answered `once` or `deny` only, and gone when its hold ends |
+| `login` | a login request's `{"account", "new", "note", "replaces"}` (whose tokens they are, as the provider names them; no credential by that name yet; the claim's terms note or `null`; what confirming it overwrites, as the home's store and `credentials.toml` describe it, `<at>` RFC 3339 UTC: `a pasted token`, `a pasted token, expires\|expired <at>`, `a login, renewable`, `a login, renewable until <at>`, `a login, its refresh token expired <at>`, `a login, expires\|expired <at>`, `a login, no expiry`, `nothing stored` or `unknown (cannot read the store: <why>)`, `null` when `new`; a confirmed login whose credential reads otherwise by then is refused, nothing stored), else `null`: `scope` is `login`, answered `once` or `deny` only, and gone when its hold ends |
 | `opened_at` | unix seconds |
 | `held` | a call waits on it now; `false`: its hold ended, and it waits only for a late answer (5 min) |
 | `waiting` | calls held on it now (a retry joins the request) |
@@ -1101,7 +1101,7 @@ and `credentials.toml`.
 `repo`, `method`, `route` and `presence` come from the sandbox's call,
 `login`'s `account` from the provider's answer to it: their control
 characters and whitespace but a space are escaped (`\n`, `\u{1b}`), and
-`login`'s `note` too.
+`login`'s `note` and `replaces` too.
 
 ### `access.pending`
 

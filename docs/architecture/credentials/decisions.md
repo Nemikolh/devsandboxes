@@ -413,3 +413,27 @@ any instance, is refused at once, naming it.
   store the other).
 - Code: `broker::asks::LoginAsk`, `broker::asks::Registry::decide`,
   `broker::asks::Registry::wait_login`
+
+## A login says what it replaces
+
+A brokered login on an existing credential may replace whatever it
+stores, a pasted year-long `setup-token` included, once the request
+says what that is: `a pasted token, expires …`, `a login, renewable
+until …`, `nothing stored`. It is read on the home from the store and
+`credentials.toml`, never from the sandbox; a store that can't be read
+says `unknown (…)` and the login still asks. The confirmed login is
+stored only if the credential still reads the same, rechecked under the
+store's lock; otherwise it is refused and nothing stored.
+
+- Why: confirming overwrites the record wholesale and revokes nothing,
+  so the person trades a long-lived token for a renewable login with
+  eyes open; the sandbox can't word the description. A host `login` or
+  a refresh during the hold would otherwise be overwritten unseen.
+- Rejected: refusing a login over a pasted token (the user may want the
+  login); refusing on an unreadable store (the store error isn't the
+  login's fault, and the person still confirms); rechecking in
+  `Service::redeem` before `store_login` (a refresh could still land in
+  between); rewording at the store time's clock (an expiry passing
+  during the hold would refuse a login nothing changed).
+- Code: `credentials::tokens::replaced`, `broker::policy::Sources::secret`,
+  `credentials::home::Confirmed`

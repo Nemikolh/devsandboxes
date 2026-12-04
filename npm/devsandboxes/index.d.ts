@@ -1697,6 +1697,15 @@ export interface AccessLogin {
   new: boolean;
   /** The claim's terms note. Control characters escaped. */
   note: string | null;
+  /**
+   * What the login overwrites on an existing credential, as the home's store and `credentials.toml` describe
+   * it (`<at>` RFC 3339 UTC): `a pasted token`, `a pasted token, expires|expired <at>`, `a login, renewable`,
+   * `a login, renewable until <at>`, `a login, its refresh token expired <at>`, `a login, expires|expired <at>`,
+   * `a login, no expiry`, `nothing stored`, or `unknown (cannot read the store: <why>)`; `null` when `new`.
+   * A confirmed login is refused, nothing stored, when the credential reads otherwise by then.
+   * Control characters escaped.
+   */
+  replaces: string | null;
 }
 
 /** `access.pending`'s answer: unanswered requests, oldest first. */

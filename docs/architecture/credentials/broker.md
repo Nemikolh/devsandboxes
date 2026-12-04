@@ -1010,8 +1010,28 @@ The token exchange is the claim's `brokered.token`, intercepted
    claim's `brokered.account` fields name in the token response
    (`exchange::account`: dotted paths, the strings found joined `, `,
    escaped; none found reads "an account the provider didn't name"),
-   whether the credential is new, the built-in's terms note, and the
-   claim's `brokered.hold` as its hold. A refusal to open one (another
+   whether the credential is new, the built-in's terms note, what it
+   replaces, and the claim's `brokered.hold` as its hold. What it
+   replaces is read on the home when policy decides the exchange
+   (`policy::exchange`, through `Sources::secret`: the file store's
+   record and the `credentials.toml` entry, never the sandbox), worded by
+   `tokens::replaced` (`<at>` RFC 3339 UTC, the time the policy read it
+   deciding the tense):
+   - a `static` record: `a pasted token`, or with the entry's
+     `expires_at` `a pasted token, expires <at>` / `a pasted token,
+     expired <at>`;
+   - an `oauth` record with a refresh token: `a login, renewable`, or
+     with its `refresh_expires_at` `a login, renewable until <at>` / `a
+     login, its refresh token expired <at>`;
+   - an `oauth` record without one: `a login, expires <at>` / `a login,
+     expired <at>` (its `expires_at`), else `a login, no expiry`;
+   - no secret stored: `nothing stored`, shown as `fills an empty
+     credential` (`tokens::replacing`);
+   - a store that can't be read: `unknown (cannot read the store:
+     <why>)`, and the login request still opens.
+
+   A new credential has none.
+   A refusal to open one (another
    login pending for the credential) is answered, the tokens dropped.
    The exchange waits for the answer (`Registry::wait_login`):
    - `once`: the tokens are stored before anything is answered
@@ -1019,7 +1039,18 @@ The token exchange is the claim's `brokered.token`, intercepted
      and client id, under the name the answer gave or the target; the
      entry made with the instance's profile, or kept, `broken` and
      `expires_at` cleared, the built-in's version recorded when it is the
-     shipped one). A new credential whose name exists by then, or a
+     shipped one). A replace overwrites the whole record, whatever the
+     request said it held (a pasted `setup-token` becomes the login's
+     `oauth` record), and revokes nothing: the old token stays valid at
+     the provider until it expires. A replace is stored only over what
+     the person confirmed: under the home's lock and the store's
+     (`Store::renew`), `home::store_login` rewords the stored record and
+     the entry at the policy's time (`home::Confirmed`), and when that
+     differs from the request's (a host `login` or a refresh during the
+     hold) it stores nothing and the login is refused, the tokens
+     dropped: "credential `<credential>` changed while the login request
+     was pending (it held <was>, now <is>): nothing stored, log in
+     again". A new credential whose name exists by then, or a
      replaced one that is gone or changed kind, is refused and nothing
      is stored. A token response with a `refresh_token` then gets the
      instance a refresh phantom for the claim, minted with the claim's
@@ -1170,8 +1201,9 @@ hands it through `Host::start` to `Service::from_host`):
   call with that key within `LATE_GRANT` takes it (`Registry::granted`)
   and goes through unheld; the other answers are kept as above.
 - **Login requests** (`Ask::login`, an `asks::LoginAsk`: the account
-  the tokens belong to, whether the credential is new or has its token
-  replaced, the claim's terms note) stand for tokens a sandbox's login
+  the tokens belong to, whether the credential is new, the claim's terms
+  note, and for an existing credential what its token replaces,
+  [Brokered login](#brokered-login) step 6) stand for tokens a sandbox's login
   brought back, held in memory by the brokered exchange that opens it
   ([Brokered login](#brokered-login)). Its key's credential is the target credential, its
   scope `login`. It is answered only `once` or `deny`
@@ -1222,8 +1254,8 @@ hands it through `Host::start` to `Service::from_host`):
   "<instance> asks <credential> <scope>[ on <repo>][, for <target>]:
   devsandbox access approve <id>", escaped by `open::printable`. A
   login request's is titled `devsandbox: login request`: "<instance>
-  logs in <credential> as <account>: devsandbox access approve <id>"
-  (`exchange::login_popup`). Each instance's popups go
+  logs in <credential> as <account> (new|replaces <what>|fills an empty credential): devsandbox
+  access approve <id>" (`exchange::login_popup`). Each instance's popups go
   through a `desktop::RateLimit`, as the cap bounds a burst of asks but
   not ones answered one after another.
 - **Who answers**: the API, local clients only: `access.pending` lists

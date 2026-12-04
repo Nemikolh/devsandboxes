@@ -609,7 +609,7 @@ fn claude(profiles: Option<Vec<String>>) -> Entry {
     Entry::new("anthropic", profiles)
 }
 
-fn exchange_at(state: &State, src: &Logins, method: &str, host: &str, path: &str, extra: &str) -> Outcome {
+fn exchange_at(state: &State, src: &dyn Sources, method: &str, host: &str, path: &str, extra: &str) -> Outcome {
     let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
     decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, state, src)
@@ -663,6 +663,40 @@ fn a_brokered_claims_token_endpoint_is_the_exchange_with_its_target_resolved() {
     assert_eq!(o.context.shape, Some(Shape::Oauth {}));
     let named_other = Logins(Home::from([("gh".to_string(), Entry::new("github", None))]), Some(Access { credential: Some("gh".into()), ..Access::default() }));
     refused(&token(&named_other), "a `github` credential");
+}
+
+struct Stored(Logins, Result<Option<Record>, String>);
+
+impl Sources for Stored {
+    fn home(&self) -> Result<Home> {
+        self.0.home()
+    }
+    fn access(&self, inst: &Instance, kind: &str) -> Result<Option<Access>> {
+        self.0.access(inst, kind)
+    }
+    fn secret(&self, name: &str) -> Result<Option<Record>> {
+        assert_eq!(name, "claude");
+        self.1.clone().map_err(|e| anyhow::anyhow!(e))
+    }
+}
+
+#[test]
+fn an_exchange_onto_a_credential_says_what_its_store_holds() {
+    let state = anthropic_state();
+    let replaces = |src: &Stored| {
+        exchanged(&exchange_at(&state, src, "POST", "platform.claude.com", "/v1/oauth/token", "")).replaces.clone()
+    };
+    let at = Instance::now() + 365 * 86_400;
+    let entry = Entry { expires_at: Some(crate::inbox::rfc3339(at)), ..claude(None) };
+    let existing = || Logins(Home::from([("claude".to_string(), entry.clone())]), None);
+    let pasted = Record::token(crate::credentials::store::Secret::new("sk-ant-oat01-x".into()));
+    let says = format!("a pasted token, expires {}", crate::inbox::rfc3339(at));
+    assert_eq!(replaces(&Stored(existing(), Ok(Some(pasted)))), Some(says));
+    assert_eq!(replaces(&Stored(existing(), Ok(None))).as_deref(), Some("nothing stored"));
+    let unread = replaces(&Stored(existing(), Err("mode 0644".into())));
+    assert_eq!(unread.as_deref(), Some("unknown (cannot read the store: mode 0644)"));
+    let o = exchange_at(&state, &Stored(Logins(Home::new(), None), Ok(None)), "POST", "platform.claude.com", "/v1/oauth/token", "");
+    assert_eq!(exchanged(&o).replaces, None, "a new credential replaces nothing");
 }
 
 #[test]

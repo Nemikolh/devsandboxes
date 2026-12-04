@@ -1157,8 +1157,8 @@ pub struct AccessRequest {
     pub waiting: usize,
 }
 
-/// What a login request would store under its credential, the account
-/// and note with control characters escaped.
+/// What a login request would store under its credential, the account,
+/// note and what it replaces with control characters escaped.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccessLogin {
     /// Whose tokens they are, as the provider's token response names them.
@@ -1167,6 +1167,16 @@ pub struct AccessLogin {
     pub new: bool,
     /// The claim's terms note.
     pub note: Option<String>,
+    /// An existing credential's stored secret the login overwrites, as the
+    /// home's store and `credentials.toml` describe it (`<at>` RFC 3339
+    /// UTC): `a pasted token`, `a pasted token, expires|expired <at>`,
+    /// `a login, renewable`, `a login, renewable until <at>`, `a login,
+    /// its refresh token expired <at>`, `a login, expires|expired <at>`,
+    /// `a login, no expiry`, `nothing stored`, or `unknown (cannot read
+    /// the store: <why>)`. A confirmed login is refused, nothing stored,
+    /// when the credential reads otherwise by then. None for a new
+    /// credential.
+    pub replaces: Option<String>,
 }
 
 impl AccessRequest {
@@ -1188,6 +1198,7 @@ impl AccessRequest {
                 account: printable(&l.account),
                 new: l.new,
                 note: l.note.as_deref().map(printable),
+                replaces: l.replaces.as_deref().map(printable),
             }),
             opened_at: r.opened_unix,
             held: r.waiting > 0,
@@ -2730,11 +2741,12 @@ mod tests {
 
         let mut login = held_ask("login", "/v1/oauth/token");
         (login.key.repo, login.key.credential, login.kind) = (None, "anthropic".into(), "anthropic".into());
-        login.login = Some(asks::LoginAsk { account: "alice@example.com\u{1b}[2J".into(), new: true, note: Some("terms".into()) });
+        login.login =
+            Some(asks::LoginAsk { account: "alice@example.com\u{1b}[2J".into(), new: true, note: Some("terms".into()), replaces: None });
         let id = registry.ask(&login).unwrap().id().to_string();
         let listed = access("access.pending", json!({})).unwrap();
         let row = &listed["requests"][0];
-        assert_eq!(row["login"], json!({"account": "alice@example.com\\u{1b}[2J", "new": true, "note": "terms"}));
+        assert_eq!(row["login"], json!({"account": "alice@example.com\\u{1b}[2J", "new": true, "note": "terms", "replaces": null}));
         crate::serve::dts::assert_matches("AccessRequest", row);
         crate::serve::dts::assert_matches("AccessLogin", &row["login"]);
         assert_eq!(listed, json!({"requests": [row.clone()]}));
@@ -2749,6 +2761,18 @@ mod tests {
         }
         let decided = access("access.decide", json!({"request": id, "answer": "once", "name": "claude-work"})).unwrap();
         assert_eq!(decided["request"]["login"]["new"], true);
+        login.key.credential = "claude".into();
+        login.login = Some(asks::LoginAsk {
+            account: "bob".into(),
+            new: false,
+            note: None,
+            replaces: Some("a pasted token\u{1b}[2J".into()),
+        });
+        let id = registry.ask(&login).unwrap().id().to_string();
+        let listed = access("access.pending", json!({})).unwrap();
+        let row = listed["requests"].as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).unwrap().clone();
+        assert_eq!(row["login"]["replaces"], "a pasted token\\u{1b}[2J");
+        crate::serve::dts::assert_matches("AccessLogin", &row["login"]);
         let scope = registry.ask(&held_ask("pr.read", "/")).unwrap().id().to_string();
         let e = access("access.decide", json!({"request": scope, "answer": "once", "name": "x"})).unwrap_err();
         assert_eq!(e.code, "invalid");

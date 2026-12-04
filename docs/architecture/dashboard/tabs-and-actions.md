@@ -335,7 +335,10 @@ through the daemon worker: it subscribes to `access` and fetches
   (answered elsewhere, or expired) closes its modal with a status line.
 - **Login requests** (`AccessRequest::login`) read `` `<instance>`
   (sandbox <sandbox>) logs in credential `<credential>` (<kind>,
-  new|replaces its token) as <account> ``, then the claim's note and the
+  new|replaces <what>|fills an empty credential) as <account> ``
+  (`<what>` the stored secret as the home described it,
+  `AccessLogin::replaces`, through `commands::access::replacing`), then
+  the claim's note and the
   id; only `o` (confirm: `once`, no name, so a new credential takes its
   default name) and `d` deny answer it, `i` and `a` do nothing
   (`AccessKind::Login`). Picking another name is `devsandbox access

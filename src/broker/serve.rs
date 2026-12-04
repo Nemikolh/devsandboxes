@@ -93,7 +93,7 @@ use crate::credentials::instance;
 use crate::credentials::oauth::{self, Http};
 use crate::credentials::oauth::refresh::{self, Failure, Fresh, Refreshed, Renewer};
 use crate::credentials::tokens::{self, Notices};
-use crate::credentials::store::{OAuthToken, Record};
+use crate::credentials::store::{OAuthToken, Record, Store};
 use crate::devsbd::bridge::{Broker, Caller};
 use crate::devsbd::proto::ProxyHeader;
 use crate::state::{Instance, State};
@@ -827,7 +827,7 @@ impl Service {
             method: head.method.clone(),
             route: route::path_only(head.target.path()).to_string(),
             hold: std::time::Duration::from_secs(b.hold.into()),
-            login: Some(LoginAsk { account: account.clone(), new: x.new, note: x.note.clone() }),
+            login: Some(LoginAsk { account: account.clone(), new: x.new, note: x.note.clone(), replaces: x.replaces.clone() }),
         };
         let ticket = self.asks.ask(&ask)?;
         let id = ticket.id().to_string();
@@ -835,7 +835,7 @@ impl Service {
         if ticket.opened() {
             let now = std::time::Instant::now();
             if self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&caller.instance_id, None, now) {
-                (self.notify)("login request", &exchange::login_popup(&caller.instance, &x.credential, &account, &id));
+                (self.notify)("login request", &exchange::login_popup(&caller.instance, &x.credential, &account, x.replaces.as_deref(), &id));
             }
         }
         let answer = self.asks.wait_login(ticket);
@@ -879,6 +879,7 @@ impl Service {
             expect: if x.new { home::Expect::New } else { home::Expect::Replace },
             expires_at: None,
             approve: x.builtin.as_deref().map_or(home::Approve::Nothing, home::Approve::Builtin),
+            confirmed: x.replaces.as_deref().map(|replaces| home::Confirmed { replaces, read_at: x.read_at }),
         };
         if let Err(e) = home::store_login(&self.data, &name, &record, login) {
             return Err(requested(Refusal {
@@ -2172,6 +2173,10 @@ impl Sources for Files<'_> {
     fn remembered(&self, key: &AskKey) -> Result<Option<answers::Remembered>> {
         let kept = answers::load(&answers::path(self.data))?;
         Ok(answers::lookup(&kept, key).cloned())
+    }
+
+    fn secret(&self, name: &str) -> Result<Option<Record>> {
+        Store::in_data(self.data).get(name)
     }
 }
 

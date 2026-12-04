@@ -229,8 +229,9 @@ pub fn provider_error(status: u16, e: &OAuthError, kind: &str, verifier: &str) -
     (status, body)
 }
 
-pub fn login_popup(instance: &str, credential: &str, account: &str, id: &str) -> String {
-    format!("{} logs in {} as {account}: devsandbox access approve {id}", printable(instance), printable(credential))
+pub fn login_popup(instance: &str, credential: &str, account: &str, replaces: Option<&str>, id: &str) -> String {
+    let what = replaces.map_or("new".to_string(), |r| crate::credentials::tokens::replacing(&printable(r)));
+    format!("{} logs in {} as {account} ({what}): devsandbox access approve {id}", printable(instance), printable(credential))
 }
 
 #[cfg(test)]
@@ -431,8 +432,16 @@ mod tests {
     #[test]
     fn the_login_popup_escapes() {
         assert_eq!(
-            login_popup("web-1\u{1b}", "claude", "me@example.com", "R-1"),
-            "web-1\\u{1b} logs in claude as me@example.com: devsandbox access approve R-1"
+            login_popup("web-1\u{1b}", "claude", "me@example.com", None, "R-1"),
+            "web-1\\u{1b} logs in claude as me@example.com (new): devsandbox access approve R-1"
+        );
+        assert_eq!(
+            login_popup("web-1", "claude", "me@example.com", Some("a pasted token\u{7}"), "R-1"),
+            "web-1 logs in claude as me@example.com (replaces a pasted token\\u{7}): devsandbox access approve R-1"
+        );
+        assert_eq!(
+            login_popup("web-1", "claude", "me@example.com", Some("nothing stored"), "R-1"),
+            "web-1 logs in claude as me@example.com (fills an empty credential): devsandbox access approve R-1"
         );
     }
 }
