@@ -28,7 +28,8 @@
 //! unknown fields and only an option's `default` is acted on. A feature's
 //! `mounts` apply at `run`, where a sandbox mount with the same target wins;
 //! one `privileged` feature makes the whole container privileged, as in the
-//! official CLI.
+//! official CLI. A feature's lifecycle commands run before the sandbox's own of
+//! the same hook, in install order (`commands/run/lifecycle.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -37,7 +38,7 @@ use std::process::Command;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
-use crate::config::Mount;
+use crate::config::{LifecycleCommand, Mount};
 use crate::credentials::claim::{self, Claim};
 use crate::endpoints::{self, Endpoint};
 use crate::updates::{self, Update};
@@ -276,6 +277,16 @@ pub struct FeatureMetadata {
     pub mounts: Vec<Mount>,
     #[serde(default)]
     pub privileged: Option<bool>,
+    #[serde(default)]
+    pub on_create_command: Option<LifecycleCommand>,
+    #[serde(default)]
+    pub update_content_command: Option<LifecycleCommand>,
+    #[serde(default)]
+    pub post_create_command: Option<LifecycleCommand>,
+    #[serde(default)]
+    pub post_start_command: Option<LifecycleCommand>,
+    #[serde(default)]
+    pub post_attach_command: Option<LifecycleCommand>,
     #[serde(default, rename = "documentationURL")]
     pub documentation_url: Option<String>,
     #[serde(default)]
@@ -342,8 +353,20 @@ impl ResolvedFeature {
 }
 
 pub fn resolve(source: &FeatureSource, config_dir: &Path) -> Result<ResolvedFeature> {
+    resolve_with(source, config_dir, fetch)
+}
+
+pub fn resolve_cached(source: &FeatureSource, config_dir: &Path) -> Result<ResolvedFeature> {
+    resolve_with(source, config_dir, |reference| cached_in(reference, &cache_root()?))
+}
+
+fn resolve_with(
+    source: &FeatureSource,
+    config_dir: &Path,
+    oci: impl FnOnce(&FeatureRef) -> Result<ResolvedFeature>,
+) -> Result<ResolvedFeature> {
     match source {
-        FeatureSource::Oci(reference) => fetch(reference),
+        FeatureSource::Oci(reference) => oci(reference),
         FeatureSource::Local(path) => {
             let dir = source.local_dir(config_dir).expect("local source");
             let shown = path.display();
@@ -365,17 +388,25 @@ pub fn fetch(reference: &FeatureRef) -> Result<ResolvedFeature> {
     fetch_into(reference, &cache_root()?)
 }
 
+fn cache_dir(reference: &FeatureRef, cache_root: &Path) -> PathBuf {
+    cache_root.join(&reference.registry).join(&reference.path).join(&reference.tag)
+}
+
 pub fn fetch_into(reference: &FeatureRef, cache_root: &Path) -> Result<ResolvedFeature> {
-    let dir = cache_root
-        .join(&reference.registry)
-        .join(&reference.path)
-        .join(&reference.tag);
-    let metadata_path = dir.join("devcontainer-feature.json");
-    if !metadata_path.exists() {
+    let dir = cache_dir(reference, cache_root);
+    if !dir.join("devcontainer-feature.json").exists() {
         download_and_extract(reference, &dir)
             .with_context(|| format!("fetching feature `{}`", reference.full()))?;
     }
+    cached_in(reference, cache_root)
+}
 
+fn cached_in(reference: &FeatureRef, cache_root: &Path) -> Result<ResolvedFeature> {
+    let dir = cache_dir(reference, cache_root);
+    let metadata_path = dir.join("devcontainer-feature.json");
+    if !metadata_path.exists() {
+        bail!("feature `{}`: not in the feature cache ({})", reference.full(), dir.display());
+    }
     let metadata = FeatureMetadata::read(&metadata_path)?;
     Ok(ResolvedFeature {
         source: FeatureSource::Oci(reference.clone()),
@@ -1143,6 +1174,44 @@ mod tests {
         assert_eq!(md.privileged, Some(true));
         let md = FeatureMetadata::parse(r#"{"id": "node"}"#).unwrap();
         assert_eq!(md.privileged, None);
+    }
+
+    #[test]
+    fn resolve_cached_reads_a_cached_feature_and_refuses_a_missing_one_without_fetching() {
+        let root = std::env::temp_dir().join(format!("devsandbox-cached-{}", std::process::id()));
+        let reference = FeatureRef::parse("ghcr.io/x/features/agent:1").unwrap();
+        let e = format!("{:#}", cached_in(&reference, &root).unwrap_err());
+        assert!(e.starts_with("feature `ghcr.io/x/features/agent:1`: not in the feature cache"), "{e}");
+        let dir = cache_dir(&reference, &root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("devcontainer-feature.json"), r#"{"id": "agent", "postStartCommand": "up"}"#).unwrap();
+        let feature = cached_in(&reference, &root).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!((feature.id(), feature.dir), ("agent".to_string(), dir));
+        assert!(feature.metadata.post_start_command.is_some());
+    }
+
+    #[test]
+    fn metadata_parses_lifecycle_commands_in_all_three_shapes() {
+        let json = r#"{
+            "id": "agent",
+            "onCreateCommand": "echo create",
+            "updateContentCommand": ["make", "deps"],
+            "postCreateCommand": {"b": "echo b", "a": ["echo", "a"]},
+            "postStartCommand": "agent-init",
+            "postAttachCommand": ["true"]
+        }"#;
+        let md = FeatureMetadata::parse(json).unwrap();
+        let argvs = |c: &Option<LifecycleCommand>| c.as_ref().unwrap().commands();
+        let sh = |s: &str| vec!["sh".to_string(), "-c".into(), s.into()];
+        assert_eq!(argvs(&md.on_create_command), vec![sh("echo create")]);
+        assert_eq!(argvs(&md.update_content_command), vec![vec!["make".to_string(), "deps".into()]]);
+        assert_eq!(argvs(&md.post_create_command), vec![vec!["echo".to_string(), "a".into()], sh("echo b")]);
+        assert_eq!(argvs(&md.post_start_command), vec![sh("agent-init")]);
+        assert_eq!(argvs(&md.post_attach_command), vec![vec!["true".to_string()]]);
+
+        let md = FeatureMetadata::parse(r#"{"id": "node"}"#).unwrap();
+        assert!(md.on_create_command.is_none() && md.post_start_command.is_none());
     }
 
     #[test]

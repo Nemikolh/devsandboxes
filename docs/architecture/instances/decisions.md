@@ -140,6 +140,29 @@ their entrypoints are chained at build time, ending with the image's own
   `ENTRYPOINT`). The cost: no `dependsOn`, cached tags never refresh.
 - Code: `features::download_and_extract`, `commands::run::image::entrypoint_wrapper`
 
+## Feature lifecycle commands
+
+Per hook, each feature's lifecycle command runs before the sandbox's own,
+features in install order, each its own step stopping the chain on
+failure; `start` and the boot hook run `postStartCommand`s the same way.
+`start` takes them from the config's features as they resolve then, from
+the feature cache only; one that doesn't resolve is warned and skipped,
+the rest and the sandbox's own still run. Mechanism:
+[lifecycle](lifecycle.md#materialize).
+
+- Why: the devcontainer spec's order, so a feature's setup is there when
+  the sandbox's command runs. Resolving on `start` matches how it reads the
+  sandbox's own command from the config; cache-only keeps `start` off the
+  network, and a feature that can't be read must not cost the sandbox its
+  own `postStartCommand` nor fail a container already started.
+- Rejected: recording the features' commands on the instance at `run` (a
+  second source of truth beside the config, a state format to carry);
+  fetching on `start` (network on every restart of a cleared cache);
+  failing `start` on an unresolved feature; running the sandbox's first
+  (a feature's setup missing when it runs).
+- Code: `commands::run::lifecycle::hook_steps`, `commands::run::enabled_features`,
+  `features::resolve_cached`, `commands::start::post_start_features`
+
 ## Host user identity
 
 `identity = "host"` (the default) runs you inside with the host's uid/gid

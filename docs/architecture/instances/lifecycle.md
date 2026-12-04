@@ -169,8 +169,13 @@ passed the `run` boundary's checks when first given and aren't re-checked.
    the hook can't have run before the helper was installed).
 7. Lifecycle (phase = step name): `shell-rc` wiring if any, then
    `onCreateCommand`, `updateContentCommand`, `postCreateCommand`,
-   `postStartCommand`, `postAttachCommand`, each via `exec` with the
-   workspace as workdir, the recorded exec user (`remote_user`),
+   `postStartCommand`, `postAttachCommand`. Per hook, as in the
+   devcontainer spec, each feature's command of that hook runs first, in
+   install order, then the sandbox's (`lifecycle::hook_steps` over the
+   features `feature_container_opts` resolved and ordered); a feature's
+   step is named `<hook> (<feature id>)`, in the phase and in a failure's
+   `<step> failed`, the sandbox's just `<hook>`. Each runs via `exec` with
+   the workspace as workdir, the recorded exec user (`remote_user`),
    `exec_env` (the tool env and the plan's `HOME`, `remoteEnv`, `extra_env`), the
    ssh-agent socket and umask 022 ([exec umask](../runtimes.md#exec-umask)). Then `progress` is cleared.
 
@@ -255,8 +260,11 @@ The dashboard's Detail panel shows them
   its daemon starts), the exec cgroup check, reinstall the member CA when
   the one installed isn't current (`run::refresh_trust`),
   `ensure_services` +
-  `wire_service_dns`, sync the boot file, then exec `postStartCommand` itself
-  unless the in-container boot hook already runs it (`autostart = "runtime"`
+  `wire_service_dns`, sync the boot file, then exec the `postStartCommand`
+  steps itself (each feature's then the sandbox's, as in `run`; the
+  config's enabled features resolved again from the feature cache only,
+  `features::resolve_cached`: one that doesn't resolve is a warning and
+  its command skipped, `start::post_start_features`) unless the in-container boot hook already runs them (`autostart = "runtime"`
   on a runtime with restart policies; a container predating the hook warns
   to `rebuild --force`). Otherwise it bare-starts the
   container and its labelled isolated services, then ensures the helper

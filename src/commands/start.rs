@@ -16,7 +16,8 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 use super::{autostart, resolve_instance, run, services, stop};
-use crate::config::{Config, ResolvedSandbox};
+use crate::config::{Config, ResolvedSandbox, SandboxProperties};
+use crate::features::{FeatureSource, ResolvedFeature};
 use crate::runtime::backend;
 use crate::state::{Instance, State};
 
@@ -104,10 +105,17 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
             let ssh_auth_sock = crate::commands::exec::ssh_auth_sock_env(&with_arch, host_agent);
             let props = &sandbox.properties;
             let exec_env = info.exec_env();
+            let (features, warnings) =
+                post_start_features(props, |_, source| crate::features::resolve_cached(source, dir));
+            for warning in warnings {
+                run::notes::warn(warning);
+            }
+            let steps = run::hook_steps(run::Hook::PostStart, &features, props);
+            let cmds: Vec<_> = steps.iter().map(|s| s.cmd).collect();
             let boot = run::boot_spec_for(
                 props.autostart,
                 established_arch.is_some(),
-                props.post_start_command.as_ref(),
+                &cmds,
                 &info.workspace,
                 Some(&exec_env),
                 info.remote_user.as_deref(),
@@ -115,37 +123,36 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
             );
             crate::devsbd::sync_boot(&info.container, boot.as_ref(), false);
             let runtime = autostart::runtime_restarts(props.autostart, backend().supports_restart_policy());
-            let post_start = match &props.post_start_command {
-                None => None,
-                Some(cmd) => {
-                    let hooked = runtime
-                        && backend().label(&info.container, run::BOOT_HOOK_LABEL)?.is_some();
-                    match post_start_runner(runtime, hooked) {
-                        PostStart::Hook => None,
-                        PostStart::HostPredatesHook => {
-                            run::notes::warn(format_args!(
-                                "{key} predates the runtime boot hook; recreate with \
-                                 `devsandbox rebuild --force {key}`"
-                            ));
-                            Some(cmd)
-                        }
-                        PostStart::Host => Some(cmd),
+            let on_host = !steps.is_empty() && {
+                let hooked = runtime
+                    && backend().label(&info.container, run::BOOT_HOOK_LABEL)?.is_some();
+                match post_start_runner(runtime, hooked) {
+                    PostStart::Hook => false,
+                    PostStart::HostPredatesHook => {
+                        run::notes::warn(format_args!(
+                            "{key} predates the runtime boot hook; recreate with \
+                             `devsandbox rebuild --force {key}`"
+                        ));
+                        true
                     }
+                    PostStart::Host => true,
                 }
             };
-            if let Some(cmd) = post_start {
+            if on_host {
                 #[cfg(unix)]
                 let _agent_relay = (crate::devsbd::relay_mode(&with_arch) && host_agent)
                     .then(|| crate::commands::exec::AgentRelay::ready(key, &info.container));
-                run::exec_lifecycle(
-                    &info.container,
-                    &info.workspace,
-                    Some(&exec_env),
-                    info.remote_user.as_deref(),
-                    ssh_auth_sock,
-                    cmd,
-                )
-                .context("postStartCommand failed")?;
+                for step in &steps {
+                    run::exec_lifecycle(
+                        &info.container,
+                        &info.workspace,
+                        Some(&exec_env),
+                        info.remote_user.as_deref(),
+                        ssh_auth_sock,
+                        step.cmd,
+                    )
+                    .with_context(|| format!("{} failed", step.label))?;
+                }
             }
         }
         None => {
@@ -186,6 +193,27 @@ fn post_start_runner(runtime_restarts: bool, boot_hook_labelled: bool) -> PostSt
     }
 }
 
+fn post_start_features(
+    props: &SandboxProperties,
+    resolve: impl FnMut(&str, &FeatureSource) -> Result<ResolvedFeature>,
+) -> (Vec<ResolvedFeature>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut resolved = Vec::new();
+    for (_, feature) in run::enabled_features(props, resolve) {
+        match feature {
+            Ok(feature) => resolved.push(feature),
+            Err(e) => warnings.push(format!("{e:#} (its postStartCommand, if any, is skipped)")),
+        }
+    }
+    match crate::features::install_order(resolved) {
+        Ok(ordered) => (ordered, warnings),
+        Err(e) => {
+            warnings.push(format!("{e:#} (the features' postStartCommands are skipped)"));
+            (Vec::new(), warnings)
+        }
+    }
+}
+
 fn resolved_sandbox(dir: &Path, info: &Instance) -> Option<(Config, ResolvedSandbox)> {
     let config = Config::load(dir).ok()?;
     let project = services::project_id(dir).ok()?;
@@ -214,5 +242,63 @@ mod tests {
         assert_eq!(post_start_runner(false, true), PostStart::Host);
         assert_eq!(post_start_runner(true, true), PostStart::Hook);
         assert_eq!(post_start_runner(true, false), PostStart::HostPredatesHook);
+    }
+
+    fn fake_resolve(reference: &str, source: &FeatureSource) -> Result<ResolvedFeature> {
+        let json = match reference {
+            "ghcr.io/x/f/a:1" => r#"{"id": "a", "installsAfter": ["ghcr.io/x/f/b"], "postStartCommand": "a-up"}"#,
+            "ghcr.io/x/f/b:1" => r#"{"id": "b", "postStartCommand": ["b-up"]}"#,
+            "ghcr.io/x/f/quiet:1" => r#"{"id": "quiet"}"#,
+            "ghcr.io/x/f/gone:1" => bail!("feature `{reference}`: not in the feature cache"),
+            other => panic!("`{other}` resolved"),
+        };
+        Ok(ResolvedFeature { source: source.clone(), dir: Default::default(), metadata: serde_json::from_str(json).unwrap() })
+    }
+
+    #[test]
+    fn post_start_features_skip_disabled_ones_warn_on_unresolved_ones_and_keep_install_order() {
+        let props: SandboxProperties = toml::from_str(
+            r#"features = { "ghcr.io/x/f/a:1" = true, "ghcr.io/x/f/b:1" = {}, "ghcr.io/x/f/off:1" = false, "ghcr.io/x/f/gone:1" = true, "ghcr.io/x/f/quiet:1" = "2" }"#,
+        )
+        .unwrap();
+        let (features, warnings) = post_start_features(&props, fake_resolve);
+        assert_eq!(
+            warnings,
+            ["feature `ghcr.io/x/f/gone:1`: not in the feature cache (its postStartCommand, if any, is skipped)"]
+        );
+        let steps = run::hook_steps(run::Hook::PostStart, &features, &props);
+        let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["postStartCommand (b)", "postStartCommand (a)"]);
+
+        let cmds: Vec<_> = steps.iter().map(|s| s.cmd).collect();
+        let boot = run::boot_spec_for(Some(crate::config::Autostart::Runtime), true, &cmds, "/w", None, None, None);
+        if backend().supports_restart_policy() {
+            let argvs = boot.expect("features' commands alone write a boot file").cmds;
+            assert_eq!(argvs, [vec!["b-up".to_string()], vec!["sh".into(), "-c".into(), "a-up".into()]]);
+        } else {
+            assert!(boot.is_none());
+        }
+        assert!(run::boot_spec_for(Some(crate::config::Autostart::Runtime), true, &[], "/w", None, None, None).is_none());
+        assert!(run::boot_spec_for(Some(crate::config::Autostart::Runtime), false, &cmds, "/w", None, None, None).is_none());
+    }
+
+    #[test]
+    fn post_start_features_an_install_order_cycle_warns_and_keeps_only_the_sandboxs() {
+        let props: SandboxProperties = toml::from_str(
+            "postStartCommand = \"own\"\nfeatures = { \"ghcr.io/x/f/a:1\" = true, \"ghcr.io/x/f/b:1\" = true }",
+        )
+        .unwrap();
+        let (features, warnings) = post_start_features(&props, |reference, source| {
+            let mut feature = fake_resolve(reference, source)?;
+            if reference == "ghcr.io/x/f/b:1" {
+                feature.metadata.installs_after = vec!["ghcr.io/x/f/a".into()];
+            }
+            Ok(feature)
+        });
+        assert!(features.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].ends_with("(the features' postStartCommands are skipped)"), "{warnings:?}");
+        let steps = run::hook_steps(run::Hook::PostStart, &features, &props);
+        assert_eq!(steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["postStartCommand"]);
     }
 }

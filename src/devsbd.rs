@@ -173,7 +173,7 @@ fn as_strs(args: &[String]) -> Vec<&str> {
 }
 
 pub fn boot_spec(
-    cmd: &LifecycleCommand,
+    cmds: &[&LifecycleCommand],
     workspace: &str,
     exec_env: Option<&BTreeMap<String, String>>,
     remote_user: Option<&str>,
@@ -188,7 +188,7 @@ pub fn boot_spec(
         user: remote_user.map(str::to_string),
         cwd: Some(workspace.to_string()),
         env,
-        cmds: cmd.commands().into_iter().filter(|argv| !argv.is_empty()).collect(),
+        cmds: cmds.iter().flat_map(|cmd| cmd.commands()).filter(|argv| !argv.is_empty()).collect(),
     }
 }
 
@@ -699,14 +699,15 @@ mod tests {
     }
 
     #[test]
-    fn boot_spec_mirrors_the_lifecycle_execs_env_order_and_dropped_empty_argvs_and_round_trips() {
+    fn boot_spec_keeps_the_commands_order_and_mirrors_the_lifecycle_execs_env_order_and_dropped_empty_argvs_and_round_trips() {
         #[derive(Deserialize)]
         struct W {
             c: LifecycleCommand,
         }
         let w: W = toml::from_str("c = { b = [\"make\", \"up\"], a = \"echo hi\", z = [] }").unwrap();
+        let feature: W = toml::from_str("c = [\"feature-up\"]").unwrap();
         let env = BTreeMap::from([("FOO".to_string(), "bar".to_string())]);
-        let spec = boot_spec(&w.c, "/workspaces/repo", Some(&env), Some("vscode"), Some("/run/sock"));
+        let spec = boot_spec(&[&feature.c, &w.c], "/workspaces/repo", Some(&env), Some("vscode"), Some("/run/sock"));
         assert_eq!(
             spec,
             bootfile::BootSpec {
@@ -714,12 +715,13 @@ mod tests {
                 cwd: Some("/workspaces/repo".into()),
                 env: vec![("FOO".into(), "bar".into()), ("SSH_AUTH_SOCK".into(), "/run/sock".into())],
                 cmds: vec![
+                    vec!["feature-up".into()],
                     vec!["sh".into(), "-c".into(), "echo hi".into()],
                     vec!["make".into(), "up".into()],
                 ],
             }
         );
-        let bare = boot_spec(&w.c, "/w", None, None, None);
+        let bare = boot_spec(&[&w.c], "/w", None, None, None);
         assert_eq!((bare.user, bare.env), (None, vec![]));
         assert_eq!(bootfile::parse(&bootfile::serialize(&spec)), Ok(spec));
     }

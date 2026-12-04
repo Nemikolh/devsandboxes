@@ -104,9 +104,11 @@ The runtime restarts only the container; nothing devsandbox `exec`s comes
 back. So when `runtime_restarts` (mode `Runtime` and backend support) and
 the helper is installed, `boot_spec_for` yields a boot file that
 `sync_boot` writes on `run`/`start`/`rebuild`; the container command's
-`devsbd boot` restarts the helper daemon and runs `postStartCommand` from it
-on every container start ([in-container](../helper/in-container.md#devsbd-boot)).
-On `start`, `post_start_runner` then skips the host's own `postStartCommand`
+`devsbd boot` restarts the helper daemon and runs the `postStartCommand`s it
+records on every container start ([in-container](../helper/in-container.md#devsbd-boot)):
+each feature's, in install order, then the sandbox's, flattened into one
+list of argvs (`devsbd::boot_spec`), so no boot file is written when none
+of them has one. On `start`, `post_start_runner` then skips the host's own `postStartCommand`s
 (`Hook`); a container without `BOOT_HOOK_LABEL` (created before the hook)
 runs it from the host with a warning to `rebuild --force`
 (`HostPredatesHook`). Host-side bridges, forwards and control resume only

@@ -25,6 +25,7 @@ pub(super) struct FeatureContainerOpts {
     pub(super) privileged_by: Vec<String>,
     pub(super) claims: Vec<(String, crate::credentials::claim::Claim)>,
     pub(super) endpoints: Vec<crate::endpoints::Endpoint>,
+    pub(super) ordered: Vec<features::ResolvedFeature>,
 }
 
 pub(super) fn privileged_decision(sandbox: bool, features: &[String], supported: bool) -> (bool, Vec<String>) {
@@ -55,9 +56,7 @@ pub(super) fn feature_container_opts(
         privileged_by: Vec::new(),
         claims: Vec::new(),
         endpoints: Vec::new(),
-    };
-    let Some(features) = &props.features else {
-        return Ok(opts);
+        ordered: Vec::new(),
     };
     let mut taken: BTreeSet<String> = existing
         .iter()
@@ -65,16 +64,12 @@ pub(super) fn feature_container_opts(
         .collect();
     taken.insert(workspace.to_string());
     let mut endpoints: Vec<(String, Vec<crate::endpoints::Endpoint>)> = Vec::new();
-    for (reference, options) in features {
-        if feature_option_values(options)
-            .with_context(|| format!("feature `{reference}`: invalid options"))?
-            .is_none()
-        {
-            continue;
-        }
-        let source = features::FeatureSource::parse(reference)?;
-        let feature = features::resolve(&source, Path::new(ctx.config_dir))
-            .with_context(|| format!("fetching feature `{reference}`"))?;
+    let mut resolved = Vec::new();
+    let enabled = enabled_features(props, |reference, source| {
+        features::resolve(source, Path::new(ctx.config_dir)).with_context(|| format!("fetching feature `{reference}`"))
+    });
+    for (reference, feature) in enabled {
+        let feature = feature?;
         if feature.metadata.privileged == Some(true) {
             opts.privileged_by.push(reference.clone());
         }
@@ -112,9 +107,27 @@ pub(super) fn feature_container_opts(
                 }
             }
         }
+        resolved.push(feature);
     }
     opts.endpoints = crate::endpoints::collect(endpoints.iter().map(|(r, e)| (r.as_str(), e.as_slice())))?;
+    opts.ordered = features::install_order(resolved)?;
     Ok(opts)
+}
+
+pub(crate) fn enabled_features(
+    props: &SandboxProperties,
+    mut resolve: impl FnMut(&str, &features::FeatureSource) -> Result<features::ResolvedFeature>,
+) -> Vec<(String, Result<features::ResolvedFeature>)> {
+    let mut out = Vec::new();
+    for (reference, options) in props.features.iter().flatten() {
+        let feature = match feature_option_values(options) {
+            Ok(None) => continue,
+            Ok(Some(_)) => features::FeatureSource::parse(reference).and_then(|source| resolve(reference, &source)),
+            Err(e) => Err(e.context(format!("feature `{reference}`: invalid options"))),
+        };
+        out.push((reference.clone(), feature));
+    }
+    out
 }
 
 pub(super) fn sandbox_image(project: &str, sandbox: &str) -> String {

@@ -320,8 +320,10 @@ the hook is a no-op). When the runtime restarts the container by itself,
 `boot` starts a detached daemon, then, if `/run/devsandbox/boot` exists, runs
 its `cmd`s in order (`cwd`, `env`, and `user` when running as root), stopping
 at the first failure like the host's lifecycle chain, appending output to
-`boot.log`. The host writes the boot file only for `autostart = "runtime"`
-on a backend with restart policies ([bridges.md](bridges.md#boot-hook-host-role)).
+`boot.log`. The `cmd`s are every feature's `postStartCommand` in install
+order, then the sandbox's (`devsbd::boot_spec`). The host writes the boot
+file only for `autostart = "runtime"` on a backend with restart policies
+and at least one `postStartCommand` ([bridges.md](bridges.md#boot-hook-host-role)).
 In that mode `start` leaves `postStartCommand` to the hook; a container
 without the label (created before it) gets it from the host, with a warning
 to `rebuild --force`.

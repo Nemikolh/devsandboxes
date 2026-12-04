@@ -185,6 +185,20 @@ Order (install order) and the lack of arguments are the same.
   features fails `run`, naming both. The result, in name order, is
   recorded as `state::Instance::endpoints` and replaced by each
   `rebuild`; the snapshot carries the names (`InstanceRow::endpoints`).
+- `onCreateCommand`, `updateContentCommand`, `postCreateCommand`,
+  `postStartCommand`, `postAttachCommand`: parsed as the sandbox's
+  (`config::LifecycleCommand`: a string, an argv array, or an object of
+  named commands). `feature_container_opts` hands `run` the enabled
+  features in install order (`FeatureContainerOpts::ordered`); per hook,
+  each feature's command runs before the sandbox's own, named after the
+  feature ([lifecycle](lifecycle.md#materialize)). `postStartCommand`
+  runs the same way on `start` and in the boot hook, `start` reading it
+  from the features as they resolve then from the cache, with no network
+  (`features::resolve_cached`), as it reads the sandbox's from the config.
+  A new tag in the config or a changed local folder drifts
+  ([rebuild and drift](rebuild-and-drift.md)); a mutable OCI tag
+  re-pulled into a cleared cache doesn't, and `start` then runs the
+  re-pulled feature's commands.
 
 Other metadata (`capAdd`, `init`, `dependsOn`, …) is not applied.
 

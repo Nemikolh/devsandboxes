@@ -53,7 +53,7 @@ pub(crate) use editor::write_vscode_name_config;
 pub(crate) use git::{check_repo, host_git, host_git_bare, host_git_new, read_origin};
 pub(crate) use origin::{fetch_trusted_origin, trust_key, Fetched, Refs};
 pub(crate) use gpu::gpu_decision;
-pub(crate) use lifecycle::exec_lifecycle;
+pub(crate) use lifecycle::{exec_lifecycle, hook_steps, Hook};
 pub(crate) use profile::choose_profile;
 pub(crate) use ssh_agent::{
     ssh_agent_dir, ssh_agent_link_path, ssh_agent_refresh, SSH_AGENT_TARGET,
@@ -74,7 +74,7 @@ pub(crate) use worktree::{instance_at, lock_instance_worktrees, parse_worktree_l
 pub(crate) use binds::check_argv as check_bind_argv;
 pub(crate) use facts::{accounts, image_facts};
 pub(crate) use identity::{create_args, plan_for};
-pub(crate) use image::{feature_option_values, features_image};
+pub(crate) use image::{feature_option_values, enabled_features, features_image};
 pub(crate) use mounts::{creatable_feature_source, guard_create, provision_bind_source};
 
 pub const DEFAULT_WORKTREE_BRANCH: &str = "sandbox/${instance}";
@@ -902,10 +902,12 @@ pub(crate) fn materialize(
     let exec_env = inst.exec_env();
     let host_agent = crate::commands::exec::has_host_agent();
     let ssh_auth_sock = crate::commands::exec::ssh_auth_sock_env(inst, host_agent);
+    let steps = lifecycle::lifecycle_steps(&feature.ordered, props);
+    let post_start: Vec<_> = hook_steps(Hook::PostStart, &feature.ordered, props).into_iter().map(|s| s.cmd).collect();
     let boot = boot_spec_for(
         props.autostart,
         devsbd_arch.is_some(),
-        props.post_start_command.as_ref(),
+        &post_start,
         &workspace,
         Some(&exec_env),
         exec_user,
@@ -917,17 +919,7 @@ pub(crate) fn materialize(
     for w in &git_warnings {
         notes::warn(w);
     }
-    let lifecycle = !shell_rc.is_empty()
-        || persist_history
-        || [
-            &props.on_create_command,
-            &props.update_content_command,
-            &props.post_create_command,
-            &props.post_start_command,
-            &props.post_attach_command,
-        ]
-        .iter()
-        .any(|c| c.is_some());
+    let lifecycle = !shell_rc.is_empty() || persist_history || !steps.is_empty();
     #[cfg(unix)]
     let _relay = (lifecycle && crate::devsbd::relay_mode(inst) && host_agent)
         .then(|| crate::commands::exec::AgentRelay::ready(instance, &container));
@@ -948,25 +940,10 @@ pub(crate) fn materialize(
         .context("shell-rc wiring failed")?;
     }
 
-    for (name, cmd) in [
-        ("onCreateCommand", &props.on_create_command),
-        ("updateContentCommand", &props.update_content_command),
-        ("postCreateCommand", &props.post_create_command),
-        ("postStartCommand", &props.post_start_command),
-        ("postAttachCommand", &props.post_attach_command),
-    ] {
-        if let Some(cmd) = cmd {
-            tracker.enter(Phase::Lifecycle(name.into()))?;
-            exec_lifecycle(
-                &container,
-                &workspace,
-                Some(&exec_env),
-                exec_user,
-                ssh_auth_sock,
-                cmd,
-            )
-            .with_context(|| format!("{name} failed"))?;
-        }
+    for step in &steps {
+        tracker.enter(Phase::Lifecycle(step.label.clone()))?;
+        exec_lifecycle(&container, &workspace, Some(&exec_env), exec_user, ssh_auth_sock, step.cmd)
+            .with_context(|| format!("{} failed", step.label))?;
     }
     if lifecycle {
         for w in claims::git_check(inst, no_signing_key).iter().filter(|w| !git_warnings.contains(w)) {
@@ -992,7 +969,7 @@ pub(crate) fn kept_hint(instance: &str) -> String {
 pub(crate) fn boot_spec_for(
     autostart: Option<crate::config::Autostart>,
     helper: bool,
-    post_start: Option<&crate::config::LifecycleCommand>,
+    post_start: &[&crate::config::LifecycleCommand],
     workspace: &str,
     env: Option<&std::collections::BTreeMap<String, String>>,
     remote_user: Option<&str>,
@@ -1002,8 +979,10 @@ pub(crate) fn boot_spec_for(
         autostart,
         backend().supports_restart_policy(),
     );
-    let cmd = post_start.filter(|_| runtime && helper)?;
-    Some(crate::devsbd::boot_spec(cmd, workspace, env, remote_user, ssh_auth_sock))
+    if post_start.is_empty() || !runtime || !helper {
+        return None;
+    }
+    Some(crate::devsbd::boot_spec(post_start, workspace, env, remote_user, ssh_auth_sock))
 }
 
 fn link_store(config_dir: &Path, folder: &Path, basename: &str) -> PathBuf {
@@ -1704,6 +1683,43 @@ mod tests {
             assert_eq!(progress.pid, std::process::id());
             assert_eq!(info.workspace, "/workspaces/repo");
             assert!(backend().is_running(&container).unwrap().is_some(), "container kept");
+        });
+    }
+
+    #[test_utils::docker_test]
+    fn feature_lifecycle_commands_run_before_the_sandboxs_and_a_failure_names_the_feature_with_docker() -> Result<(), String> {
+        isolated("feature_lifecycle_child")
+    }
+
+    #[test]
+    fn feature_lifecycle_child() {
+        let Some(root) = isolated_root("feature_lifecycle_child") else { return };
+        let (cfg, _repo) = phase_fixture(
+            &root,
+            "onCreateCommand = 'echo sandbox >> /tmp/order'\n[sandbox.t.features.\"./features/f\"]\n",
+        );
+        let feature = cfg.join("features/f");
+        std::fs::create_dir_all(&feature).unwrap();
+        std::fs::write(
+            feature.join("devcontainer-feature.json"),
+            r#"{"id": "f", "onCreateCommand": "echo feature >> /tmp/order", "postCreateCommand": "false"}"#,
+        )
+        .unwrap();
+        std::fs::write(feature.join("install.sh"), "#!/bin/sh\n").unwrap();
+        let name = format!("featlc-{}", std::process::id());
+        let project = services::project_id(&cfg).unwrap();
+        let container = format!("{NAME_PREFIX}{name}");
+        let cleanup = || crate::commands::rm::remove_container(&container, &project, &name);
+        crate::test_support::with_cleanup(cleanup, || {
+            let err = run(&cfg, Some("t".into()), Some(name.clone()), None, None, RunExtras::default())
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("postCreateCommand (f) failed"), "{msg}");
+            let state = State::load().unwrap();
+            let progress = state.instances.get(&name).and_then(|i| i.progress.clone()).expect("progress kept");
+            assert_eq!(progress.phase, Phase::Failed { at: "postCreateCommand (f)".into() });
+            let out = crate::test_support::runtime_cmd().args(["exec", &container, "cat", "/tmp/order"]).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "feature\nsandbox\n");
         });
     }
 

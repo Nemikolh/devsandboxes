@@ -21,8 +21,8 @@ limitation means editing this file in the same commit.
   Next: agent-to-agent reads (phase 3).
   → [plan](plans/active/background-agents.md)
 - **instances** (agent features): what the `claude-code` feature showed
-  missing. Built: a bind source's file-or-dir from its template. Next:
-  feature lifecycle commands, a brokered login without the opener,
+  missing. Built: a bind source's file-or-dir from its template, feature
+  lifecycle commands. Next: a brokered login without the opener,
   command endpoint failures, what a login replaces, per-instance bind
   warnings and their `gc`.
   → [plan](plans/active/agent-feature-gaps.md)
@@ -341,6 +341,10 @@ is frozen: no new work on it.
   `features::install_order`
 - Feature entrypoints race lifecycle commands (nothing waits for e.g.
   dockerd after `run_container`). → [images](architecture/instances/images-and-features.md); `materialize`
+- `start` reads features' `postStartCommand`s from the feature cache only:
+  a feature gone from it (or a moved local folder, a broken metadata file)
+  is warned and its command skipped until a `rebuild` fetches it again.
+  → [lifecycle](architecture/instances/lifecycle.md); `start::post_start_features`
 - The package cache serves npm (`npm`, `pnpm`, `yarn`) and crates.io only:
   `go` and `pip` caches download direct, per instance, as do private
   registries. → [package cache](architecture/daemon/package-cache.md);
