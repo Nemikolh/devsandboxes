@@ -226,7 +226,10 @@ The production opener, `serve::opens::opener`, runs on its own thread.
 First it decides which host opens: `open::prepare` finds the instance in
 `state.toml` by `instance_id` and picks the profile to send
 (`open::profile_to_send`: the instance's `profile`, none when the config no
-longer allows it), then the instance's last attach routes it: this host's
+longer allows it); an authorize URL of a brokered claim the instance holds
+is rewritten there, or refused and never opened, before routing and any
+loopback forward ([brokered login](../credentials/broker.md#brokered-login)).
+Then the instance's last attach routes it: this host's
 own (or none yet) opens here, a fleet member's goes to that member as
 `open.deliver`, with no local fallback
 ([fleet.md](../daemon/fleet.md#opening-urls)). The opening host

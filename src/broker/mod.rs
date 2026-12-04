@@ -19,10 +19,11 @@
 //!   instance's LFS listener.
 //! - [`presence`]: the `presence` routes a call is and the targets they
 //!   name.
-//! - [`policy`], [`github`], [`orgs`], [`asks`], [`audit`], [`intercept`],
-//!   [`serve`] (unix, with `serve`): the decision per call, the repo fence
-//!   resolved to GitHub's ids, org slugs resolved to their ids, the
-//!   permission requests held calls wait on, `access.log`, intercept
+//! - [`policy`], [`github`], [`orgs`], [`asks`], [`logins`], [`audit`],
+//!   [`intercept`], [`serve`] (unix, with `serve`): the decision per call,
+//!   the repo fence resolved to GitHub's ids, org slugs resolved to their
+//!   ids, the permission requests held calls wait on, brokered logins'
+//!   rewritten authorize URLs and recorded flows, `access.log`, intercept
 //!   mode's TLS, and the
 //!   [`Broker`](crate::devsbd::bridge::Broker) the daemon's bridges hand
 //!   connections to.
@@ -57,6 +58,8 @@ pub mod head;
 #[cfg(unix)]
 pub mod intercept;
 pub mod lfs;
+#[cfg(unix)]
+pub mod logins;
 #[cfg(unix)]
 pub mod orgs;
 #[cfg(unix)]

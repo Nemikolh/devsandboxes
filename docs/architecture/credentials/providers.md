@@ -140,7 +140,9 @@ Claude Code's provider (`src/credentials/builtin/anthropic.json`).
   `https://platform.claude.com/oauth/code/callback`; `token`
   `https://platform.claude.com/v1/oauth/token`, a `json` body;
   `account` `account.email_address` and `organization.name`; `hold`
-  300.
+  300. The open path rewrites a URL on its `authorize` endpoints to the
+  host's challenge and the paste `redirectUri`, or refuses it
+  ([brokered login](broker.md#brokered-login)).
 - **Scopes** (all on `api.anthropic.com`):
   - `model`: `POST /v1/messages` (a turn needs only this one),
     `POST /v1/messages/count_tokens`;

@@ -3293,7 +3293,10 @@ host:
 1. **Prepares** it (`open::prepare`): the instance found in `state.toml`
    by id, the profile to send (`open::profile_to_send`: the instance's,
    none when the config no longer allows it, with the drift warning), its
-   state key and config root.
+   state key and config root. An authorize URL of a brokered claim the
+   instance holds is rewritten here, or refused: never routed, one
+   `serve.log` line and a refused `opens.done`
+   ([brokered login](../credentials/broker.md#brokered-login)).
 2. **Routes** it (`opens::route` over `Attaches::latest`): nothing
    attached yet (or a member's attach that ended the window ago or more),
    or this host's own attach last → opened here (`open::open_here`); a
@@ -3310,7 +3313,8 @@ host:
 **`open.deliver {instance, root, url, profile}`**
 ([api](../../reference/api.md#opendeliver)) carries the instance by its
 current name and its config root on the sending host, the URL as the
-container gave it (not rewritten) and the profile *name* (or `null`). The
+container gave it (no loopback forward applied; a brokered login's
+already rewritten) and the profile *name* (or `null`). The
 receiver (`daemon::open_deliver`, `opens::receive`) takes it from a fleet
 peer only (a local client is `denied`), under `worker` and `full` alike
 (`lent::Gate::Open`; [the trust table](#the-trust-table)), and checks, in

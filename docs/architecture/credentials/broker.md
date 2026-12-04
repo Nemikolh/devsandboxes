@@ -26,6 +26,8 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 `Live`, `Cache`, `Https`), `src/broker/graphql.rs` (`decode`, `parse`,
 `Operation`, `inputs`), `src/broker/intercept.rs`
 (`server_config`, `fold`, `ALPN`), `src/credentials/ca.rs` (`MemberCa`),
+`src/broker/logins.rs` (`Logins`, `Flow`, `rewrite`, `Rewrite`,
+`brokered`, `FLOW_TTL`, `MAX_FLOWS_PER_INSTANCE`),
 `src/broker/route.rs` (`check_path`, `matches`, `Match`, `scope_of`,
 `Matched`, `var_value`, `git_service`, `is_write`), `src/broker/rewrite.rs`
 (`loopback_url`, `location`, `json_fields`, `org_list`, `MAX_REWRITE`),
@@ -869,6 +871,62 @@ uncached, each line's `reason` naming why. Each request leaves one
 placed instance's misses ask the member that placed it first
 (`Service::with_peers`, the daemon's `packages::Peers`;
 [package cache](../daemon/package-cache.md#fleet)).
+
+## Brokered login
+
+A claim with a pinned `brokered` section (`claim::Brokered`; `anthropic`,
+[providers](providers.md#anthropic)) has its login's front channel go
+through the host. The instance's host prepares every URL the container
+opens (`open::prepare`, [bridges](../helper/bridges.md#opening-urls-kind-open)):
+before routing and before any loopback forward, the instance's claims in
+`state.toml` (each one's pinned copy, `claim::from_canonical`) that carry
+`brokered` are matched (`logins::brokered`) and the URL is checked
+against them (`logins::rewrite`, pure, the host's verifier passed in from
+`oauth::random`):
+
+- The URL is on an authorize endpoint when its host (percent-decoded,
+  folded as `intercept::fold` does) and its path (percent-decoded) equal
+  those of one of the claim's `authorize` URLs; the authority is read
+  after any run of `/` and `\` following the scheme, as a browser reads
+  it. Any other URL passes unchanged, as does every URL of an instance
+  holding no brokered claim. A URL on one of those hosts whose path a
+  browser would rewrite (a backslash, a `.` or `..` segment), or that
+  equals an authorize path only once case is folded, `//` collapsed, a
+  trailing `/` and `;…` segment suffixes dropped, is refused.
+- On an authorize endpoint, a URL the client wouldn't make is refused:
+  not `https` on its default port, userinfo, a fragment, any parameter
+  given twice (keys compared percent-decoded), a missing `client_id`,
+  `code_challenge`, `code_challenge_method` or `redirect_uri`, another
+  of `open::CALLBACK_KEYS` (`redirect_url`, `callback`), a `client_id`
+  other than the claim's, a method other than `S256`, a challenge that
+  isn't 43 base64url characters.
+- Otherwise the URL opened is the same one with `code_challenge` replaced
+  by the host's (`oauth::pkce_challenge`) and `redirect_uri` by the
+  claim's `redirectUri`, percent-encoded (`policy::percent_encode`);
+  every other byte is kept. With no localhost callback left, nothing is
+  forwarded into the container, and Claude Code takes the pasted code.
+  `serve.log` gets `<instance>: brokering the `<kind>` login:
+  code_challenge and redirect_uri replaced`.
+
+A refused URL is never opened: `serve::opens::send` logs `<instance>:
+not opening <url>: <why>` and ends it in a `refused` `opens.done`.
+
+This guards the client's own login, not a hostile one: a sandbox that
+opens a redirector or a look-alike host ending on the provider's
+authorize page, or prints such a URL, gets a code bound to its own
+challenge. `devsandbox login <kind>` keeps the front channel off the
+sandbox.
+
+Each rewrite records a `logins::Flow` (the instance id, the claim kind,
+the sandbox's challenge, the host's verifier) in the daemon's one
+`logins::Logins`, made in `serve::daemon` and shared with the `Service`
+(`Service::from_host`). A flow lives `FLOW_TTL` (10 minutes), at most
+`MAX_FLOWS_PER_INSTANCE` (4) per instance (the oldest dropped, the same
+challenge opened again replacing its flow), is taken once
+(`Logins::take`, by instance, kind and challenge; another instance's
+flow is never returned) and is kept in memory only. Nothing takes flows
+yet: the token exchange is still an auth host request, refused like any
+other ([Intercept mode](#intercept-mode)).
 
 ## Renewal
 

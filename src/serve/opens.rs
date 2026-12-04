@@ -7,6 +7,8 @@
 //!   and a failed `opens.done`, never a local open: the user is at that
 //!   member, not here.
 //! - Every open ends in one `opens.done`, from the host that knows.
+//! - A job `prepare` refuses (a brokered login's malformed authorize URL)
+//!   is never routed: a `refused` `opens.done` here.
 //! - [`receive`] takes only a fleet peer's call, for an instance this host
 //!   attached to itself on that peer within `open::OPEN_ATTACH_WINDOW`, so no
 //!   member can drive this desktop by naming an instance it was never asked
@@ -26,6 +28,8 @@ use crate::devsbd::bridge::Opener;
 use crate::open::{self, ForwardTarget, Forwarder, Loopback, OnDone, OpenDone, OpenJob, Outcome};
 
 pub type OpenHere = Arc<dyn Fn(OpenJob) + Send + Sync>;
+
+pub type Prepare = Arc<dyn Fn(&str, &str, &str) -> Result<OpenJob, String> + Send + Sync>;
 
 pub type CallMember = Arc<dyn Fn(&str, &str, Value) -> Result<Value, String> + Send + Sync>;
 
@@ -53,7 +57,7 @@ pub fn route(latest: Option<Origin>) -> Route {
 
 #[derive(Clone)]
 pub struct Sender {
-    pub prepare: Arc<dyn Fn(&str, &str, &str) -> OpenJob + Send + Sync>,
+    pub prepare: Prepare,
     pub latest: Arc<dyn Fn(&str) -> Option<Origin> + Send + Sync>,
     pub call_member: CallMember,
     pub open_here: OpenHere,
@@ -104,7 +108,14 @@ pub fn opener(sender: Sender) -> Opener {
 }
 
 pub fn send(s: &Sender, instance: &str, instance_id: &str, url: &str) {
-    let job = (s.prepare)(instance, instance_id, url);
+    let job = match (s.prepare)(instance, instance_id, url) {
+        Ok(job) => job,
+        Err(why) => {
+            (s.log)(&format!("{instance}: not opening {url}: {why}"));
+            let outcome = Outcome::Refused(why);
+            return (s.done)(OpenDone { instance: instance.to_string(), url: url.to_string(), profile: None, outcome });
+        }
+    };
     match route((s.latest)(instance_id)) {
         Route::Here => (s.open_here)(job),
         Route::Member(m) => {
@@ -252,7 +263,10 @@ mod tests {
         let (calls, opened, dones): (Calls, Arc<Mutex<Vec<OpenJob>>>, Dones) = Default::default();
         let (c, o, d) = (Arc::clone(&calls), Arc::clone(&opened), Arc::clone(&dones));
         let s = Sender {
-            prepare: Arc::new(move |_, _, _| job(target.clone())),
+            prepare: Arc::new(move |_, _, url| match url {
+                "https://refused.example/" => Err("an authorize URL for `anthropic` with a fragment".into()),
+                _ => Ok(job(target.clone())),
+            }),
             latest: Arc::new(move |id| {
                 assert_eq!(id, "id-1");
                 latest.clone()
@@ -427,6 +441,20 @@ mod tests {
         assert_eq!(refusal_to_report(false, bind_failed()).as_deref(), Some("port 3001: address in use"));
         let other = ApiError { code: "invalid", message: "no".into() };
         assert_eq!(refusal_to_report(true, other).as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn a_refused_prepare_is_never_routed_and_ends_in_one_refusal() {
+        for latest in [None, Some(Origin::Member("lap".into()))] {
+            let (s, calls, opened, dones) = sender(Ok(local()), latest, Ok(json!({"ok": true})));
+            send(&s, "web-1", "id-1", "https://refused.example/");
+            assert!(logged("web-1: not opening https://refused.example/: an authorize URL for `anthropic` with a fragment"));
+            assert!(calls.lock().unwrap().is_empty() && opened.lock().unwrap().is_empty());
+            let told = dones.lock().unwrap().clone();
+            assert_eq!(told.len(), 1);
+            assert_eq!(told[0].line(), "web-1: open refused: an authorize URL for `anthropic` with a fragment");
+            assert_eq!(told[0].url, "https://refused.example/");
+        }
     }
 
     #[test]

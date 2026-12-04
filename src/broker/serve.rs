@@ -69,6 +69,7 @@ use anyhow::{Context as _, Result, bail};
 use rustls::{ServerConnection, StreamOwned};
 
 use super::asks::{self, Ask, AskKey, Grants, Registry};
+use super::logins::Logins;
 use super::audit::{Audit, Line};
 use super::body::{BodyReader, ChunkedWriter};
 use super::head::{self, Framing, Header, RequestHead, Version};
@@ -125,6 +126,8 @@ pub struct Service {
     notify: Notify,
     popups: Mutex<crate::devsbd::desktop::RateLimit>,
     asks: Arc<Registry>,
+    #[allow(dead_code, reason = "the brokered token exchange takes its flows, not built yet")]
+    logins: Arc<Logins>,
     lulls: Mutex<Lulls>,
 }
 
@@ -201,6 +204,7 @@ impl Service {
             audit: Audit::in_data(&data),
             renewer: Renewer::new(data.clone()),
             asks: Arc::new(Registry::new(data.clone())),
+            logins: Arc::default(),
             state,
             data,
             upstream,
@@ -228,13 +232,13 @@ impl Service {
         })
     }
 
-    pub fn from_host(log: fn(&str), asks: Arc<Registry>) -> Result<Service> {
+    pub fn from_host(log: fn(&str), asks: Arc<Registry>, logins: Arc<Logins>) -> Result<Service> {
         let upstream = Upstream::from_host().map_err(|e| {
             let why = format!("{e:#}");
             log(&format!("broker: {why}: brokered calls answer 502"));
             why
         });
-        Ok(Service { log, asks, ..Service::new(State::path()?, upstream)? })
+        Ok(Service { log, asks, logins, ..Service::new(State::path()?, upstream)? })
     }
 
     pub fn with_peers(mut self, peers: Peers) -> Service {

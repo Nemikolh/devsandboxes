@@ -6,8 +6,10 @@
 //! carries ([`profile_to_send`], [`local_job`]); on the opening host, which
 //! may be another fleet member (docs/architecture/daemon/fleet.md, *Opening
 //! URLs*), the command that name maps to in its own `profiles.toml`
-//! ([`open_argv`]). Only [`prepare`] (reads `state.toml`) and [`open_here`]
-//! (the display, `profiles.toml`, the spawn) touch the environment.
+//! ([`open_argv`]). Only [`prepare`] (reads `state.toml`; a brokered
+//! login's authorize URL is rewritten or refused there, before routing,
+//! `crate::broker::logins`) and [`open_here`] (the display,
+//! `profiles.toml`, the spawn) touch the environment.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -20,6 +22,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::broker::logins::{self, Logins, Rewrite};
+use crate::credentials::instance::InstanceClaim;
 use crate::state::{Instance, State};
 
 pub const OPEN_TTL: Duration = Duration::from_secs(30);
@@ -266,7 +270,7 @@ pub struct Loopback {
     pub callback: bool,
 }
 
-const CALLBACK_KEYS: [&str; 3] = ["redirect_uri", "redirect_url", "callback"];
+pub const CALLBACK_KEYS: [&str; 3] = ["redirect_uri", "redirect_url", "callback"];
 
 struct Parts<'a> {
     scheme: &'a str,
@@ -344,7 +348,7 @@ fn loopback_port(url: &str) -> Option<u16> {
     }
 }
 
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -485,18 +489,44 @@ fn display_env(os: &str) -> Option<Vec<(String, String)>> {
     has_display(os, lookup).then_some(env)
 }
 
-pub fn prepare(instance: &str, instance_id: &str, url: &str, log: fn(&str)) -> OpenJob {
+pub fn prepare(instance: &str, instance_id: &str, url: &str, logins: &Logins, log: fn(&str)) -> Result<OpenJob, String> {
     let state = State::load().unwrap_or_else(|e| {
         log(&format!("{instance}: {e:#}; opening {url} with the default opener"));
         State::default()
     });
     let found = state.instances.iter().find(|(_, i)| i.instance_id == instance_id).map(|(k, i)| (k.as_str(), i));
+    let claims = found.map_or(&[][..], |(_, i)| &i.claims[..]);
+    let url = broker_login(instance, instance_id, url, claims, logins, log)?;
     let allowed = |i: &Instance| crate::snapshot::allowed_now(&mut BTreeMap::new(), i);
-    let (job, warning) = local_job(instance, url, found, allowed);
+    let (job, warning) = local_job(instance, &url, found, allowed);
     if let Some(warning) = &warning {
         log(warning);
     }
-    job
+    Ok(job)
+}
+
+fn broker_login(
+    instance: &str,
+    instance_id: &str,
+    url: &str,
+    claims: &[InstanceClaim],
+    logins: &Logins,
+    log: fn(&str),
+) -> Result<String, String> {
+    let brokered = logins::brokered(claims);
+    if brokered.is_empty() {
+        return Ok(url.to_string());
+    }
+    let verifier = crate::credentials::oauth::random(32).map_err(|e| format!("{e:#}"))?;
+    match logins::rewrite(url, instance_id, &brokered, &verifier, logins.now()) {
+        Rewrite::Unchanged => Ok(url.to_string()),
+        Rewrite::Brokered { url, flow } => {
+            log(&format!("{instance}: brokering the `{}` login: code_challenge and redirect_uri replaced", flow.kind));
+            logins.record(flow);
+            Ok(url)
+        }
+        Rewrite::Refused(why) => Err(why),
+    }
 }
 
 pub fn open_here(job: OpenJob, forward: &Forwarder, log: fn(&str), done: &OnDone) {
@@ -1068,5 +1098,47 @@ mod tests {
         );
         assert!(session_display_env("HOME=/home/u\nPATH=/usr/bin\n").is_empty());
         assert!(session_display_env("DISPLAY=\nXAUTHORITY=$'/tmp/a b'\n").is_empty());
+    }
+
+    static BROKER_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    fn broker_log(line: &str) {
+        BROKER_LINES.lock().unwrap().push(line.to_string());
+    }
+
+    #[test]
+    fn a_brokered_claims_authorize_url_is_rewritten_and_its_flow_recorded_or_refused() {
+        let c = crate::credentials::builtin::by_kind("anthropic").unwrap();
+        let claims = vec![InstanceClaim {
+            kind: c.kind.clone(),
+            features: vec![],
+            builtin: true,
+            version: c.version(),
+            claim: c.canonical(),
+            phantom: "sk-ant-phantom".into(),
+            listeners: vec![],
+            files: vec![],
+            git_hosts: vec![],
+        }];
+        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        let url = format!(
+            "https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code\
+             &redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge={challenge}&code_challenge_method=S256&state=s"
+        );
+        let logins = Logins::new();
+        let opened = broker_login("web", "id-1", &url, &claims, &logins, broker_log).unwrap();
+        assert!(opened.contains("redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"), "{opened}");
+        assert!(loopback_ports(&opened).is_empty());
+        let flow = logins.take("id-1", "anthropic", challenge).expect("recorded");
+        assert!(opened.contains(&format!("code_challenge={}&", crate::credentials::oauth::pkce_challenge(&flow.verifier))));
+        assert!(BROKER_LINES.lock().unwrap().iter().any(|l| l
+            == "web: brokering the `anthropic` login: code_challenge and redirect_uri replaced"));
+
+        let plain = "https://claude.ai/new";
+        assert_eq!(broker_login("web", "id-1", plain, &claims, &logins, broker_log).as_deref(), Ok(plain));
+        assert_eq!(broker_login("web", "id-1", &url, &[], &logins, broker_log).as_deref(), Ok(url.as_str()));
+        let why = broker_login("web", "id-1", &format!("{url}#x"), &claims, &logins, broker_log).unwrap_err();
+        assert_eq!(why, "an authorize URL for `anthropic` with a fragment");
+        assert_eq!(logins.take("id-1", "anthropic", challenge), None, "a refusal records nothing");
     }
 }

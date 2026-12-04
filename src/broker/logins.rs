@@ -1,0 +1,493 @@
+//! Brokered login's front channel (docs/architecture/credentials/broker.md,
+//! *Brokered login*): an authorize URL an instance opens on the endpoint of
+//! a brokered claim it holds is [`rewrite`]n to carry the host's PKCE
+//! challenge and the claim's paste `redirectUri`, or refused, never opened
+//! as is: opened as is, its localhost callback would be forwarded into the
+//! container, which holds the verifier for the code. Anything off such an
+//! endpoint is left alone; on one, every doubt refuses.
+//!
+//! The daemon's one [`Logins`] keeps each rewritten flow (instance, claim
+//! kind, the sandbox's challenge, the host's verifier) for [`FLOW_TTL`], at
+//! most [`MAX_FLOWS_PER_INSTANCE`] per instance, for the token exchange to
+//! [`Logins::take`] once. In memory only: the verifier is a secret, and a
+//! flow lost to a restart is one more login.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use super::intercept::fold;
+use super::policy::percent_encode;
+use crate::credentials::claim::{self, Brokered};
+use crate::credentials::instance::InstanceClaim;
+use crate::credentials::oauth;
+use crate::open::{CALLBACK_KEYS, percent_decode};
+
+pub const FLOW_TTL: Duration = Duration::from_secs(10 * 60);
+
+pub const MAX_FLOWS_PER_INSTANCE: usize = 4;
+
+const CHALLENGE_LEN: usize = 43;
+
+const REQUIRED: [&str; 4] = ["client_id", "code_challenge", "code_challenge_method", "redirect_uri"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flow {
+    pub instance_id: String,
+    pub kind: String,
+    pub challenge: String,
+    pub verifier: String,
+    pub recorded_at: Instant,
+}
+
+impl Flow {
+    fn live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.recorded_at) < FLOW_TTL
+    }
+}
+
+pub struct Logins {
+    flows: Mutex<Vec<Flow>>,
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
+}
+
+impl Default for Logins {
+    fn default() -> Logins {
+        Logins::with_clock(Box::new(Instant::now))
+    }
+}
+
+impl Logins {
+    pub fn new() -> Logins {
+        Logins::default()
+    }
+
+    pub fn with_clock(clock: Box<dyn Fn() -> Instant + Send + Sync>) -> Logins {
+        Logins { flows: Mutex::default(), clock }
+    }
+
+    pub fn now(&self) -> Instant {
+        (self.clock)()
+    }
+
+    pub fn record(&self, flow: Flow) {
+        let now = self.now();
+        let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        flows.retain(|f| f.live(now));
+        flows.retain(|f| (&f.instance_id, &f.kind, &f.challenge) != (&flow.instance_id, &flow.kind, &flow.challenge));
+        let mine = || flows.iter().enumerate().filter(|(_, f)| f.instance_id == flow.instance_id);
+        if mine().count() >= MAX_FLOWS_PER_INSTANCE
+            && let Some(oldest) = mine().min_by_key(|(_, f)| f.recorded_at).map(|(i, _)| i)
+        {
+            flows.remove(oldest);
+        }
+        flows.push(flow);
+    }
+
+    #[allow(dead_code, reason = "the brokered token exchange is its consumer, not built yet")]
+    pub fn take(&self, instance_id: &str, kind: &str, challenge: &str) -> Option<Flow> {
+        let now = self.now();
+        let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        flows.retain(|f| f.live(now));
+        let at = flows.iter().position(|f| f.instance_id == instance_id && f.kind == kind && f.challenge == challenge)?;
+        Some(flows.remove(at))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rewrite {
+    Unchanged,
+    Brokered { url: String, flow: Flow },
+    Refused(String),
+}
+
+pub fn brokered(claims: &[InstanceClaim]) -> Vec<(String, Brokered)> {
+    claims
+        .iter()
+        .filter_map(|c| Some((c.kind.clone(), claim::from_canonical(&c.claim).ok()?.1.brokered?)))
+        .collect()
+}
+
+struct Target<'a> {
+    https: bool,
+    userinfo: bool,
+    host: String,
+    default_port: bool,
+    path: &'a str,
+    query_at: usize,
+    query: &'a str,
+    fragment: bool,
+}
+
+fn target(url: &str) -> Option<Target<'_>> {
+    let (scheme, rest) = url.split_once(':')?;
+    let https = scheme.eq_ignore_ascii_case("https");
+    if !https && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let rest = rest.trim_start_matches(['/', '\\']);
+    let authority_at = url.len() - rest.len();
+    let authority = &rest[..rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len())];
+    let (userinfo, host_port) = match authority.rfind('@') {
+        Some(at) => (true, &authority[at + 1..]),
+        None => (false, authority),
+    };
+    let (host, port) = host_port.rsplit_once(':').map_or((host_port, None), |(h, p)| (h, Some(p)));
+    if host.is_empty() {
+        return None;
+    }
+    let default_port = match port {
+        None | Some("") => true,
+        Some(p) => p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u32>().ok() == Some(if https { 443 } else { 80 }),
+    };
+    let path_at = authority_at + authority.len();
+    let after = &url[path_at..];
+    let path_len = after.find(['?', '#']).unwrap_or(after.len());
+    let query_at = path_at + path_len + usize::from(after[path_len..].starts_with('?'));
+    let query = &url[query_at..];
+    let fragment = query.contains('#');
+    let query = &query[..query.find('#').unwrap_or(query.len())];
+    Some(Target {
+        https,
+        userinfo,
+        host: fold(&percent_decode(host)),
+        default_port,
+        path: &after[..path_len],
+        query_at,
+        query,
+        fragment,
+    })
+}
+
+fn rewritten_path(path: &str) -> bool {
+    path.contains('\\')
+        || path.split('/').any(|s| matches!(s.to_ascii_lowercase().replace("%2e", ".").as_str(), "." | ".."))
+}
+
+fn near(path: &str) -> String {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).map(|s| s.split(';').next().unwrap_or(s)).collect();
+    format!("/{}", segments.join("/")).to_ascii_lowercase()
+}
+
+fn plausible_challenge(v: &str) -> bool {
+    v.len() == CHALLENGE_LEN && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn rewrite(url: &str, instance_id: &str, claims: &[(String, Brokered)], verifier: &str, now: Instant) -> Rewrite {
+    let Some(t) = target(url) else { return Rewrite::Unchanged };
+    let endpoints = claims.iter().flat_map(|(kind, b)| b.authorize.iter().filter_map(move |a| Some((kind, b, target(a)?))));
+    let on_host: Vec<_> = endpoints.filter(|(_, _, a)| a.host == t.host).collect();
+    if on_host.is_empty() {
+        return Rewrite::Unchanged;
+    }
+    let path = percent_decode(t.path);
+    let Some(&(kind, b, _)) = on_host.iter().find(|(_, _, a)| a.path == path) else {
+        let kind = on_host[0].0;
+        if rewritten_path(t.path) {
+            return Rewrite::Refused(format!("a path a browser rewrites on a `{kind}` login host"));
+        }
+        if on_host.iter().any(|(_, _, a)| near(a.path) == near(&path)) {
+            return Rewrite::Refused(format!("a near-match of an authorize path on a `{kind}` login host"));
+        }
+        return Rewrite::Unchanged;
+    };
+    let refused = |why: String| Rewrite::Refused(format!("an authorize URL for `{kind}` {why}"));
+    if !t.https || !t.default_port {
+        return refused("not on https's default port".into());
+    }
+    if t.userinfo {
+        return refused("with userinfo".into());
+    }
+    if t.fragment {
+        return refused("with a fragment".into());
+    }
+    let pairs: Vec<(String, &str, &str)> = t
+        .query
+        .split('&')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let (k, v) = s.split_once('=').unwrap_or((s, ""));
+            (percent_decode(k), k, v)
+        })
+        .collect();
+    for (i, (key, _, _)) in pairs.iter().enumerate() {
+        if pairs[..i].iter().any(|(k, _, _)| k == key) {
+            return refused(format!("with `{key}` given twice"));
+        }
+    }
+    let value = |key: &str| pairs.iter().find(|(k, _, _)| k == key).map(|(_, _, v)| percent_decode(v));
+    if let Some(missing) = REQUIRED.iter().find(|k| value(k).is_none()) {
+        return refused(format!("without `{missing}`"));
+    }
+    if let Some(key) = CALLBACK_KEYS.iter().find(|k| **k != "redirect_uri" && value(k).is_some()) {
+        return refused(format!("with a `{key}`"));
+    }
+    if value("client_id").as_deref() != Some(b.client_id.as_str()) {
+        return refused("for another `client_id`".into());
+    }
+    if value("code_challenge_method").as_deref() != Some("S256") {
+        return refused("whose `code_challenge_method` isn't `S256`".into());
+    }
+    let challenge = value("code_challenge").unwrap_or_default();
+    if !plausible_challenge(&challenge) {
+        return refused("whose `code_challenge` isn't a base64url SHA-256".into());
+    }
+    let ours = oauth::pkce_challenge(verifier);
+    let redirect = percent_encode(&b.redirect_uri);
+    let segments: Vec<String> = t
+        .query
+        .split('&')
+        .map(|s| {
+            let (k, _) = s.split_once('=').unwrap_or((s, ""));
+            match percent_decode(k).as_str() {
+                "code_challenge" => format!("{k}={ours}"),
+                "redirect_uri" => format!("{k}={redirect}"),
+                _ => s.to_string(),
+            }
+        })
+        .collect();
+    let flow = Flow {
+        instance_id: instance_id.to_string(),
+        kind: kind.clone(),
+        challenge,
+        verifier: verifier.to_string(),
+        recorded_at: now,
+    };
+    Rewrite::Brokered { url: format!("{}{}", &url[..t.query_at], segments.join("&")), flow }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::credentials::builtin;
+    use crate::open::loopback_ports;
+
+    const CLIENT: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+    const SANDBOX_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    const STATE: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const VERIFIER: &str = "host-verifier-0123456789abcdefghijklmnopqrstu";
+
+    fn flow(instance_id: &str, challenge: &str, at: Instant) -> Flow {
+        Flow {
+            instance_id: instance_id.into(),
+            kind: "anthropic".into(),
+            challenge: challenge.into(),
+            verifier: format!("v-{challenge}"),
+            recorded_at: at,
+        }
+    }
+
+    fn clocked() -> (Logins, Arc<Mutex<Instant>>, Instant) {
+        let start = Instant::now();
+        let now = Arc::new(Mutex::new(start));
+        let read = Arc::clone(&now);
+        (Logins::with_clock(Box::new(move || *read.lock().unwrap())), now, start)
+    }
+
+    #[test]
+    fn a_flow_is_taken_once_by_its_instance_and_kind() {
+        let (logins, _, at) = clocked();
+        logins.record(flow("id-1", "c1", at));
+        assert_eq!(logins.take("id-2", "anthropic", "c1"), None, "another instance's flow");
+        assert_eq!(logins.take("id-1", "chatgpt", "c1"), None, "another kind");
+        assert_eq!(logins.take("id-1", "anthropic", "c2"), None, "another challenge");
+        assert_eq!(logins.take("id-1", "anthropic", "c1"), Some(flow("id-1", "c1", at)));
+        assert_eq!(logins.take("id-1", "anthropic", "c1"), None, "used once");
+    }
+
+    #[test]
+    fn an_expired_flow_is_never_taken_and_is_pruned_on_record() {
+        let (logins, now, at) = clocked();
+        logins.record(flow("id-1", "c1", at));
+        logins.record(flow("id-1", "c2", at));
+        *now.lock().unwrap() = at + FLOW_TTL - Duration::from_secs(1);
+        assert!(logins.take("id-1", "anthropic", "c1").is_some(), "still live");
+        *now.lock().unwrap() = at + FLOW_TTL;
+        assert_eq!(logins.take("id-1", "anthropic", "c2"), None);
+
+        let (logins, now, at) = clocked();
+        logins.record(flow("id-1", "c1", at));
+        logins.record(flow("id-2", "c2", at));
+        *now.lock().unwrap() = at + FLOW_TTL;
+        logins.record(flow("id-3", "c3", at + FLOW_TTL));
+        assert_eq!(*logins.flows.lock().unwrap(), vec![flow("id-3", "c3", at + FLOW_TTL)], "pruned by `record` alone");
+    }
+
+    #[test]
+    fn an_instance_keeps_its_newest_flows_only() {
+        let (logins, _, at) = clocked();
+        logins.record(flow("id-2", "other", at));
+        for i in 0..=MAX_FLOWS_PER_INSTANCE {
+            logins.record(flow("id-1", &format!("c{i}"), at + Duration::from_secs(i as u64)));
+        }
+        assert_eq!(logins.take("id-1", "anthropic", "c0"), None, "the oldest is dropped");
+        for i in 1..=MAX_FLOWS_PER_INSTANCE {
+            assert!(logins.take("id-1", "anthropic", &format!("c{i}")).is_some(), "c{i}");
+        }
+        assert!(logins.take("id-2", "anthropic", "other").is_some(), "another instance's cap is its own");
+    }
+
+    #[test]
+    fn a_challenge_opened_again_replaces_its_flow() {
+        let (logins, _, at) = clocked();
+        logins.record(flow("id-1", "c1", at));
+        let again = Flow { verifier: "newer".into(), ..flow("id-1", "c1", at) };
+        logins.record(again.clone());
+        assert_eq!(logins.take("id-1", "anthropic", "c1"), Some(again));
+        assert_eq!(logins.take("id-1", "anthropic", "c1"), None);
+    }
+
+    fn anthropic() -> Vec<InstanceClaim> {
+        let c = builtin::by_kind("anthropic").unwrap();
+        vec![InstanceClaim {
+            kind: c.kind.clone(),
+            features: vec![],
+            builtin: true,
+            version: c.version(),
+            claim: c.canonical(),
+            phantom: "sk-ant-phantom".into(),
+            listeners: vec![],
+            files: vec![],
+            git_hosts: vec![],
+        }]
+    }
+
+    fn params() -> String {
+        format!(
+            "code=true&client_id={CLIENT}&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback\
+             &scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference&code_challenge={SANDBOX_CHALLENGE}\
+             &code_challenge_method=S256&state={STATE}"
+        )
+    }
+
+    fn run(url: &str) -> Rewrite {
+        rewrite(url, "id-1", &brokered(&anthropic()), VERIFIER, Instant::now())
+    }
+
+    fn refused(url: &str) -> String {
+        match run(url) {
+            Rewrite::Refused(why) => why,
+            other => panic!("{url}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn claude_codes_authorize_urls_are_rewritten_on_every_endpoint() {
+        let ours = oauth::pkce_challenge(VERIFIER);
+        let paste = "https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback";
+        for endpoint in
+            ["https://claude.com/cai/oauth/authorize", "https://platform.claude.com/oauth/authorize", "https://claude.ai/oauth/authorize"]
+        {
+            let url = format!("{endpoint}?{}", params());
+            assert!(!loopback_ports(&url).is_empty(), "as opened, its callback would be forwarded");
+            let Rewrite::Brokered { url: got, flow } = run(&url) else { panic!("{url}: not brokered") };
+            let want = format!(
+                "{endpoint}?code=true&client_id={CLIENT}&response_type=code&redirect_uri={paste}\
+                 &scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference&code_challenge={ours}\
+                 &code_challenge_method=S256&state={STATE}"
+            );
+            assert_eq!(got, want);
+            assert!(loopback_ports(&got).is_empty(), "{got}");
+            assert_eq!(
+                (flow.instance_id.as_str(), flow.kind.as_str(), flow.challenge.as_str(), flow.verifier.as_str()),
+                ("id-1", "anthropic", SANDBOX_CHALLENGE, VERIFIER)
+            );
+        }
+    }
+
+    #[test]
+    fn a_folded_host_or_an_explicit_default_port_still_matches() {
+        for base in [
+            "https://CLAUDE.COM/cai/oauth/authorize",
+            "HTTPS://claude.com:443/cai/oauth/authorize",
+            "https://claude.com./cai/oauth/authorize",
+            "https://claude%2Ecom/cai/oauth/authorize",
+            "https://claude.com/cai/oauth/%61uthorize",
+            "https:///claude.com/cai/oauth/authorize",
+            "https://\\claude.com/cai/oauth/authorize",
+            "https:/\\/claude.com/cai/oauth/authorize",
+        ] {
+            let url = format!("{base}?{}", params());
+            let Rewrite::Brokered { url: got, .. } = run(&url) else { panic!("{url}: not brokered") };
+            assert!(got.starts_with(&format!("{base}?code=true&")), "{got}");
+            assert!(loopback_ports(&got).is_empty(), "{got}");
+        }
+        assert!(refused(&format!("https:///claude.com/cai/oauth/authorize?{}#x", params())).contains("fragment"));
+    }
+
+    #[test]
+    fn off_an_authorize_endpoint_or_without_a_brokered_claim_nothing_changes() {
+        for url in [
+            format!("https://claude.com/cai/oauth/other?{}", params()),
+            format!("https://claude.com/?{}", params()),
+            "https://claude.ai/new".into(),
+            format!("https://example.com/cai/oauth/authorize?{}", params()),
+            "http://localhost:3000/".into(),
+            "mailto:a@b.c".into(),
+            format!("https:///?{}", params()),
+            format!("https://\\\\/cai/oauth/authorize?{}", params()),
+            format!("https://u@:443/cai/oauth/authorize?{}", params()),
+        ] {
+            assert_eq!(run(&url), Rewrite::Unchanged, "{url}");
+        }
+        let url = format!("https://claude.com/cai/oauth/authorize?{}", params());
+        assert_eq!(rewrite(&url, "id-1", &[], VERIFIER, Instant::now()), Rewrite::Unchanged);
+        let mut unbrokered = anthropic();
+        let (kind, mut pinned) = claim::from_canonical(&unbrokered[0].claim).unwrap();
+        pinned.brokered = None;
+        unbrokered[0].claim = serde_json::json!({"kind": kind, "claim": pinned}).to_string();
+        assert!(brokered(&unbrokered).is_empty());
+        assert_eq!(brokered(&anthropic()).len(), 1);
+    }
+
+    #[test]
+    fn every_doubt_on_an_authorize_endpoint_refuses() {
+        let at = |q: &str| format!("https://claude.com/cai/oauth/authorize?{q}");
+        let without = |key: &str| {
+            let q: Vec<String> = params().split('&').filter(|s| !s.starts_with(&format!("{key}="))).map(String::from).collect();
+            at(&q.join("&"))
+        };
+        let with = |key: &str, v: &str| {
+            let q: Vec<String> = params()
+                .split('&')
+                .map(|s| if s.starts_with(&format!("{key}=")) { format!("{key}={v}") } else { s.to_string() })
+                .collect();
+            at(&q.join("&"))
+        };
+        assert!(refused(&format!("{}#x", at(&params()))).contains("fragment"));
+        for key in REQUIRED {
+            assert_eq!(refused(&without(key)), format!("an authorize URL for `anthropic` without `{key}`"));
+        }
+        assert!(refused(&with("client_id", "someone-else")).contains("`client_id`"));
+        assert!(refused(&with("code_challenge_method", "plain")).contains("`S256`"));
+        for bad in ["short", &format!("{SANDBOX_CHALLENGE}A"), &format!("{}%2B", &SANDBOX_CHALLENGE[..42])] {
+            assert!(refused(&with("code_challenge", bad)).contains("`code_challenge`"), "{bad}");
+        }
+        for twice in ["state=x", "code_challenge=x", "redirect%5Furi=x", "client_id=x"] {
+            assert!(refused(&at(&format!("{}&{twice}", params()))).contains("given twice"), "{twice}");
+        }
+        assert!(refused(&format!("http://claude.com/cai/oauth/authorize?{}", params())).contains("https"));
+        for port in ["80", "8443"] {
+            assert!(refused(&format!("https://claude.com:{port}/cai/oauth/authorize?{}", params())).contains("https"), "{port}");
+        }
+        assert!(refused(&format!("https://u@claude.com/cai/oauth/authorize?{}", params())).contains("userinfo"));
+        for path in ["/cai/x/../oauth/authorize", "/cai/oauth/./authorize", "/cai/%2E%2e/cai/oauth/authorize", "\\cai/oauth/authorize"] {
+            let url = format!("https://claude.com{path}?{}", params());
+            assert_eq!(refused(&url), "a path a browser rewrites on a `anthropic` login host", "{url}");
+        }
+        for path in ["/cai/oauth/authorize/", "//cai/oauth/authorize", "/cai/oauth/authorize;x", "/cai/oauth/AUTHORIZE", "/cai;v=1/oauth//authorize"] {
+            let url = format!("https://claude.com{path}?{}", params());
+            assert_eq!(refused(&url), "a near-match of an authorize path on a `anthropic` login host", "{url}");
+        }
+    }
+
+    #[test]
+    fn another_callback_key_on_an_authorize_endpoint_refuses() {
+        for extra in ["redirect_url=http%3A%2F%2Flocalhost%3A5555%2Fcb", "callback=http://localhost:5555/", "call%62ack=x", "redirect%5Furl=x"] {
+            let url = format!("https://claude.ai/oauth/authorize?{}&{extra}", params());
+            let why = refused(&url);
+            assert!(why.starts_with("an authorize URL for `anthropic` with a `"), "{extra}: {why}");
+        }
+    }
+}

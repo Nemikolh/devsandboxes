@@ -426,6 +426,16 @@ is frozen: no new work on it.
   aren't refused: both are applied and the last one wins. Only wirings of
   one built-in are checked against each other.
   → [images and features](architecture/instances/images-and-features.md#credential-claims); `commands::run::claims::wire`
+- Recorded login flows are memory only (`broker::logins::Logins`): a
+  daemon restart or upgrade between the open and the exchange loses the
+  flow, and that login's exchange is refused; log in again.
+  → [broker](architecture/credentials/broker.md#brokered-login)
+- A sandbox can still phish a login: a URL it opens through a redirector
+  or a look-alike host, or prints, reaches the provider's authorize page
+  with its own challenge, and a code the user completes there is the
+  sandbox's to redeem; only `devsandbox login <kind>` keeps the front
+  channel off the sandbox.
+  → [broker](architecture/credentials/broker.md#brokered-login); `broker::logins::rewrite`
 - `login --org` names the orgs of a new credential only: an existing
   one's `orgs` is edited by hand in `credentials.toml`.
   → [credentials CLI](reference/credentials-cli.md#credentialstoml); `commands::login::login_at`

@@ -436,8 +436,10 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         let attaches = shared.attaches.clone();
         let peers = shared.data_dir().map(|data| fleet::packages::peers(data.to_path_buf(), dir.to_path_buf()));
         let members = links.handle();
+        let logins = Arc::new(crate::broker::logins::Logins::new());
+        let preparing = Arc::clone(&logins);
         let opener = opens::opener(opens::Sender {
-            prepare: Arc::new(move |instance: &str, id: &str, url: &str| crate::open::prepare(instance, id, url, log)),
+            prepare: Arc::new(move |instance: &str, id: &str, url: &str| crate::open::prepare(instance, id, url, &preparing, log)),
             latest: Arc::new(move |id: &str| attaches.latest(id, Instant::now())),
             call_member: Arc::new(move |m: &str, method: &str, params: Value| {
                 let r = members.call_member(m, method, params)?;
@@ -466,6 +468,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             }),
             observers,
             asks,
+            logins,
             peers,
         )
     })

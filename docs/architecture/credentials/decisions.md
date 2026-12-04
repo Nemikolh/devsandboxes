@@ -306,3 +306,42 @@ removal failed is not given.
   restart loses them.
 - Code: `broker::asks::Registry::load`, `broker::asks::Registry::drain`,
   `credentials::open_asks`, `broker::serve::Service::hold`
+
+## Brokered login
+
+An authorize URL on a brokered claim's endpoint, opened by an instance
+holding that claim, is rewritten (the host's `code_challenge`, the
+claim's paste `redirectUri`) or refused, never opened as is. The rule
+guards the client's own login: an authorize URL that isn't one the
+client would make (a duplicate or missing parameter, another
+`client_id`, a method other than `S256`, an implausible challenge, a
+second callback key, a fragment, userinfo, plain `http`; on its host, a
+path a browser would rewrite or a near-match of the authorize path) is
+refused, never opened as is. It doesn't stop a sandbox that wants to
+phish: `devsandbox login <kind>` stays the strict path. The flow (instance, kind, the sandbox's challenge, the host's
+verifier) is kept in memory for 10 minutes, at most 4 per instance,
+and used once.
+
+- Why: opened as is, its localhost callback was forwarded into the
+  container, which then held a code and the verifier to redeem it
+  directly; the code is now bound to a verifier only the host holds.
+  The paste callback, because the host's browser can't reach the
+  sandbox's localhost and Claude Code takes a paste beside its callback.
+  It guards the client's own flow, not a hostile one: a redirector or a
+  look-alike host reaches the provider's authorize page with the
+  sandbox's challenge, and a printed URL needs no opener.
+- Rejected: forwarding the callback (the sandbox gets a redeemable
+  code); filtering every opened URL for a hidden authorize page (a
+  redirector or a look-alike host reaches it anyway, and a printed URL
+  needs no opener); refusing callback forwards for instances holding a
+  brokered claim (other tools' loopback logins would break, and the
+  paste path needs no forward); rewriting `state` as the signal for a hand-opened link (Claude
+  Code ignores a pasted `state` and sends its own in the exchange, so
+  nothing tells them apart before the provider's `invalid_grant`);
+  persisting flows (the verifier is a secret, a login spans minutes, and
+  a flow a restart loses is one more login); opening a malformed
+  authorize URL as is (it would carry the sandbox's challenge).
+- Code: `broker::logins::rewrite`, `broker::logins::Logins`,
+  `broker::logins::Flow`, `broker::logins::FLOW_TTL`,
+  `broker::logins::MAX_FLOWS_PER_INSTANCE`, `open::prepare`,
+  `serve::opens::send`
