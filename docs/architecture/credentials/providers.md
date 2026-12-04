@@ -77,6 +77,15 @@ Its CA (`NODE_EXTRA_CA_CERTS`) and proxy (`HTTPS_PROXY` and
 `https_proxy`) are set for every intercepting instance
 (`instance::intercept_env`), so the wiring names neither.
 
+A token-file wiring (zidane's `credentials.json` in its config dir) is
+written only where the file is the instance's own: outside any mount, or
+under a per-instance mount, a volume or bind dir named with
+`${devcontainerId}` or `${instance}`. A tool keeping its config dir on a
+mount shared between instances gets no phantom file there (skipped with
+a warning), so the feature mounting it keys that mount per instance
+([images and features](../instances/images-and-features.md#credential-claims),
+*Phantom files*).
+
 ## `anthropic`
 
 Claude Code's provider (`src/credentials/builtin/anthropic.json`).

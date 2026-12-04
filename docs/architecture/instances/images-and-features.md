@@ -321,16 +321,26 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   ([git](../credentials/git.md)).
 - **Phantom files** (`instance::render_files`): each template with
   `{phantom}` and `{baseUrl}` filled, at its path under the remote user's
-  home (`facts::home`), owned by the exec user. One on or under a mount or
-  volume target (`claims::mount_targets`: the workspace, the volumes, the
-  `--mount`s) is skipped with a warning: a login shared through a mount
-  would be overwritten. After the daemon starts, `claims::warn_foreign_files`
+  home (`facts::home`), owned by the exec user, mode `0600`. One on or
+  under a mount or volume target (`claims::mount_targets`: the workspace,
+  the volumes, the `--mount`s, each an `instance::Mount`) goes by the
+  innermost mount covering it, targets and paths compared normalized
+  (`//` and `.` dropped): a per-instance one (a volume among the
+  instance's own volumes, or a bind whose canonical source is one of its
+  bind dirs: [per-instance mounts](mounts-and-state.md#what-run-mounts))
+  takes the file; any other is skipped with a warning naming the feature,
+  and so is one under what can't be placed (a target or path with `..`,
+  a mount spec that doesn't parse: by the target it names, else as `/`):
+  a mount shared beyond the instance would hand its phantom to other
+  instances or overwrite a real login there. A rebuild writes the same
+  file again over the volume's copy, the phantom being kept: devsbd
+  replaces a file only while it holds the phantom. After the daemon starts, `claims::warn_foreign_files`
   warns of each one devsbd leaves alone because something else is at its
   path, checked as the file's owner (the daemon's own writes are atomic, so
   a check racing one never misfires).
 
-The records (`credentials::instance::InstanceClaim`: kind, feature,
-`version`, the canonical pinned `claim`, `phantom`, `listeners`,
+The records (`credentials::instance::InstanceClaim`: kind, features,
+`builtin`, `version`, the canonical pinned `claim`, `phantom`, `listeners`,
 `files`) go on `Instance::claims`; `instance::broker_spec` turns them
 into the helper's broker file, written after the helper's install and
 before its daemon starts (`devsbd::prepare`, then `devsbd::start_daemon`

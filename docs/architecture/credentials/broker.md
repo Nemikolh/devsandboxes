@@ -1114,5 +1114,6 @@ of the two the mock lists. The mocks see only the real token, as
 `Bearer`, and `access.log` neither token nor phantom.
 `commands::run::tests::gh_through_the_broker_end_to_end_with_docker` does
 the same for gh and its repo fence; base-URL mode's listeners, env and
-phantom file are `claims_wire_env_files_and_listeners_with_docker`'s,
-over the sentry-cli fixture.
+phantom files are `claims_wire_env_files_and_listeners_with_docker`'s,
+over the sentry-cli fixture, one of them under a `${devcontainerId}`
+volume.

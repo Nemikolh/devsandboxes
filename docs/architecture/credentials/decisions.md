@@ -191,6 +191,34 @@ which pins and records the shipped version.
   `credentials::home::record_builtin`, `broker::policy::steps`,
   `broker::anthropic_claim`
 
+## Phantom files on per-instance mounts
+
+A claim's phantom file is written outside every mount, or under a
+mount that is the instance's own: a volume among `Instance.volumes`, or
+a bind whose canonical source is one of `Instance.bind_dirs` (recorded
+canonical; both named with `${devcontainerId}` / `${instance}`, made by
+`run` for this instance, deleted by `rm`, and refused to every other
+instance's mounts by the bind fence, `commands::run::binds::Fence`). The
+innermost mount covering the path decides, targets and paths compared
+normalized (`//` and `.` dropped); under any other mount the file is
+skipped with a warning. What can't be placed counts as shared: a mount
+spec that doesn't parse (by the target it names, else covering `/`), a
+target or path with `..`.
+
+- Why: the skip guarded logins shared through a mount; a per-instance
+  mount holds only this instance's state, so its phantom there reaches
+  no other instance and overwrites no real login (devsbd still leaves a
+  file it didn't write alone). Agents keep their config dir on such a
+  mount so a rebuild keeps their state.
+- Rejected: env-only wiring (Codex and zidane read their tokens from
+  files); writing under any mount (a shared one hands the phantom to
+  every instance mounting it, and clobbers a real login there); matching
+  a bind source by prefix (a per-instance dir's parent is shared) or by
+  the path as given (a recorded dir swapped for a symlink would be
+  trusted).
+- Code: `credentials::instance::render_files`, `credentials::instance::Mount`,
+  `commands::run::claims::mount_targets`
+
 ## Revoking
 
 `devsandbox access revoke <credential>` removes the secret from the store

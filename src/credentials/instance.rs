@@ -469,7 +469,7 @@ pub fn render_files(
     record: &InstanceClaim,
     home: &str,
     owner: &str,
-    targets: &[String],
+    targets: &[Mount],
 ) -> (Vec<File>, Vec<String>) {
     let mut files = Vec::new();
     let mut warnings = Vec::new();
@@ -477,7 +477,7 @@ pub fn render_files(
         let base_url = base_url(w, record).unwrap_or_default();
         for f in &w.phantom.files {
             let path = format!("{}/{}", home.trim_end_matches('/'), f.path);
-            if let Some(target) = targets.iter().find(|t| covers(t, &path)) {
+            if let Some(target) = shared_cover(targets, &path) {
                 let env = match w.phantom.env.as_slice() {
                     [] => String::new(),
                     vars => format!(
@@ -486,8 +486,8 @@ pub fn render_files(
                     ),
                 };
                 warnings.push(format!(
-                    "feature `{feature}`: `{path}` is under mount `{target}`, which keeps its own: the `{}` phantom file is \
-                     skipped{env}",
+                    "feature `{feature}`: `{path}` is under mount `{target}`, which isn't this instance's own: the `{}` \
+                     phantom file is skipped{env}",
                     record.kind
                 ));
                 continue;
@@ -499,14 +499,47 @@ pub fn render_files(
     (files, warnings)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    pub target: String,
+    pub per_instance: bool,
+}
+
+fn shared_cover(mounts: &[Mount], path: &str) -> Option<String> {
+    let Some(path) = normalize(path) else { return Some(path.to_string()) };
+    let mut innermost: Option<(usize, &Mount)> = None;
+    for m in mounts {
+        let Some(target) = normalize(&m.target) else { return Some(m.target.clone()) };
+        if covers(&target, &path) && innermost.is_none_or(|(len, _)| target.len() >= len) {
+            innermost = Some((target.len(), m));
+        }
+    }
+    innermost.filter(|(_, m)| !m.per_instance).map(|(_, m)| m.target.clone())
+}
+
+fn normalize(path: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => return None,
+            seg => parts.push(seg),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
 fn covers(target: &str, path: &str) -> bool {
-    let t = target.trim_end_matches('/');
-    path == t || path.strip_prefix(t).is_some_and(|rest| rest.starts_with('/'))
+    target == "/" || path == target || path.strip_prefix(target).is_some_and(|rest| rest.starts_with('/'))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shared(target: &str) -> Mount {
+        Mount { target: target.into(), per_instance: false }
+    }
 
     fn one_of(claim: &Claim, rec: &InstanceClaim) -> Selected {
         Selected::of(&rec.features[0], claim.clone())
@@ -584,7 +617,7 @@ mod tests {
         assert!(["api.anthropic.com", "platform.claude.com", "claude.com", "claude.ai"].iter().all(|h| proxied.hosts.contains(&h.to_string())));
         let env = env(anthropic, rec);
         assert_eq!(env, [("CLAUDE_CODE_OAUTH_TOKEN".to_string(), rec.phantom.clone()), ("ZIDANE_TOKEN".into(), rec.phantom.clone())]);
-        let (files, warnings) = render_files(anthropic, rec, "/home/dev", "dev", &["/home/dev/.config/zidane".into()]);
+        let (files, warnings) = render_files(anthropic, rec, "/home/dev", "dev", &[shared("/home/dev/.config/zidane")]);
         assert!(files.is_empty());
         assert!(warnings[0].starts_with("feature `./zidane`: `/home/dev/.config/zidane/token` is under mount"), "{warnings:?}");
         let (files, _) = render_files(anthropic, rec, "/home/dev", "dev", &[]);
@@ -601,6 +634,56 @@ mod tests {
 
         let again = plan(&selected, &planned.claims, None, None, None, &[], |_| panic!("kept")).unwrap();
         assert_eq!(again.claims[0].phantom, rec.phantom, "a rebuild keeps the phantom");
+    }
+
+    #[test]
+    fn a_phantom_file_is_written_under_a_per_instance_mount_and_the_innermost_mount_decides() {
+        let zidane = wires(serde_json::json!({
+            "phantom": { "files": [
+                { "path": ".config/zidane/credentials.json", "template": "{\"token\":\"{phantom}\"}" },
+                { "path": ".config/zidane/shared/token", "template": "{phantom}" },
+            ] },
+        }));
+        let selected = select(vec![("./zidane".into(), zidane)]).unwrap();
+        let rec = plan(&selected, &[], None, None, None, &[], counter()).unwrap().claims.remove(0);
+        let own = |target: &str| Mount { target: target.into(), per_instance: true };
+        let render = |mounts: &[Mount]| {
+            let (files, warnings) = render_files(&selected[0], &rec, "/home/dev", "dev", mounts);
+            (files.into_iter().map(|f| f.path).collect::<Vec<_>>(), warnings)
+        };
+        let both = ["/home/dev/.config/zidane/credentials.json", "/home/dev/.config/zidane/shared/token"];
+
+        let (files, warnings) = render(&[own("/home/dev/.config/zidane")]);
+        assert_eq!((files, warnings.len()), (both.map(String::from).to_vec(), 0), "a per-instance mount takes its phantom files");
+        assert_eq!(render_files(&selected[0], &rec, "/home/dev", "dev", &[own("/home/dev")]).0[0].content, format!("{{\"token\":\"{}\"}}", rec.phantom));
+
+        let (files, warnings) = render(&[own("/home/dev/.config/zidane"), shared("/home/dev/.config/zidane/shared")]);
+        assert_eq!(files, [both[0]], "a shared mount inside a per-instance one");
+        assert!(warnings[0].contains("`/home/dev/.config/zidane/shared/token` is under mount `/home/dev/.config/zidane/shared`, which isn't this instance's own"), "{warnings:?}");
+
+        let (files, warnings) = render(&[shared("/home/dev/.config/zidane/"), own("/home/dev/.config/zidane/shared")]);
+        assert_eq!(files, [both[1]], "a per-instance mount inside a shared one");
+        assert!(warnings[0].contains("credentials.json` is under mount `/home/dev/.config/zidane/`"), "{warnings:?}");
+
+        let (files, warnings) = render(&[shared("/home/dev/.config/zid"), shared("/workspaces/x")]);
+        assert_eq!((files, warnings.len()), (both.map(String::from).to_vec(), 0), "a sibling with a common prefix covers nothing");
+    }
+
+    #[test]
+    fn mount_targets_and_paths_match_normalized_and_an_unplaceable_one_skips() {
+        let own = |target: &str| Mount { target: target.into(), per_instance: true };
+        let path = "/home/dev/.claude/.credentials.json";
+        for target in ["/home/dev//.claude", "/home/dev/./.claude/", "//home/dev/.claude"] {
+            assert_eq!(shared_cover(&[shared(target)], path), Some(target.to_string()), "{target}");
+            assert_eq!(shared_cover(&[shared("/home"), own(target)], path), None, "{target} is the innermost");
+        }
+        assert_eq!(shared_cover(&[shared("/home/dev/.claude")], "/home/dev//./.claude/.credentials.json"), Some("/home/dev/.claude".into()));
+        assert_eq!(shared_cover(&[shared("/home/dev/.cla")], path), None);
+        assert_eq!(shared_cover(&[own("/home/dev/.claude"), shared("/home/x/../dev")], path), Some("/home/x/../dev".into()), "a target with `..` can't be placed: skipped");
+        assert_eq!(shared_cover(&[own("/home/dev")], "/home/dev/../root/x"), Some("/home/dev/../root/x".into()));
+        assert_eq!(shared_cover(&[own("/home/dev"), shared("/")], path), None, "`/` covers, the deeper mount decides");
+        assert_eq!(shared_cover(&[shared("/"), own("/")], path), None, "the same target twice: the last one listed decides");
+        assert_eq!(shared_cover(&[], path), None);
     }
 
     #[test]
@@ -785,7 +868,7 @@ mod tests {
                 ("SENTRY_URL".to_string(), "http://127.0.0.1:29000".to_string())
             ]
         );
-        let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev/", "dev", &["/workspaces/x".into()]);
+        let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev/", "dev", &[shared("/workspaces/x")]);
         assert!(warnings.is_empty());
         assert_eq!(
             files,
@@ -796,11 +879,11 @@ mod tests {
             }]
         );
         for target in ["/home/dev", "/home/dev/", "/", "/home/dev/.sentryclirc"] {
-            let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[target.into()]);
+            let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[shared(target)]);
             assert!(files.is_empty(), "{target}");
             assert!(warnings[0].contains("phantom file is skipped"), "{warnings:?}");
         }
-        let (files, _) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &["/home/devx".into()]);
+        let (files, _) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[shared("/home/devx")]);
         assert_eq!(files.len(), 1);
 
         let claim = sentry();
@@ -819,7 +902,7 @@ mod tests {
         let claim = crate::credentials::home::tests::github();
         let rec = plan(&sel(&[("./gh".into(), claim.clone())]), &[], None, None, None, &[], counter()).unwrap().claims.remove(0);
         assert_eq!(env(&one_of(&claim, &rec), &rec), [("GH_TOKEN".to_string(), "dsbx_github_1".to_string())]);
-        let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &["/workspaces/x".into()]);
+        let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[shared("/workspaces/x")]);
         assert!(warnings.is_empty());
         assert_eq!(
             files,
@@ -831,13 +914,13 @@ mod tests {
                     .into(),
             }]
         );
-        let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &["/home/dev/.config/gh".into()]);
+        let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[shared("/home/dev/.config/gh")]);
         assert!(files.is_empty());
         assert_eq!(
             warnings,
-            ["feature `./gh`: `/home/dev/.config/gh/hosts.yml` is under mount `/home/dev/.config/gh`, which keeps its \
-              own: the `github` phantom file is skipped; `GH_TOKEN` still holds the phantom, so a tool reading it \
-              first goes through the broker anyway"]
+            ["feature `./gh`: `/home/dev/.config/gh/hosts.yml` is under mount `/home/dev/.config/gh`, which isn't this \
+              instance's own: the `github` phantom file is skipped; `GH_TOKEN` still holds the phantom, so a tool \
+              reading it first goes through the broker anyway"]
         );
     }
 

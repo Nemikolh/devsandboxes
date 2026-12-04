@@ -52,6 +52,10 @@ In `materialize` / `run_container`:
   in it, is never recorded): its canonical path goes in
   `Instance.bind_dirs` (accumulated across rebuilds) and `rm` deletes it,
   so a later instance reusing the id starts without the old one's files.
+  These per-instance volumes and bind dirs, and only these (by exact
+  volume name or bind source), are where a credential claim's phantom
+  files may be written ([images and features](images-and-features.md#credential-claims),
+  *Phantom files*).
 - **`folders`**: each entry (or its detached worktree) at its container path.
 - **`caches`**: one entry per name, the last one winning
   (`SandboxProperties::caches`), bind-mounted at

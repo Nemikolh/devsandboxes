@@ -669,6 +669,7 @@ pub(crate) fn materialize(
         i.volumes = volumes.clone();
         i.bind_dirs = bind_dirs.clone();
     })?;
+    let (own_volumes, own_dirs) = (volumes.clone(), bind_dirs.clone());
     sort_parents_first(&mut mounts);
     let (privileged, warnings) = privileged_decision(
         props.privileged == Some(true),
@@ -718,7 +719,7 @@ pub(crate) fn materialize(
         feature.claims,
         &facts::home(props, &facts),
         owner,
-        &claims::mount_targets(&workspace, &extra_mounts, &mounts),
+        &claims::mount_targets(&workspace, &extra_mounts, &mounts, &own_volumes, &own_dirs),
         proxying,
         extras.unapproved,
     )?;
@@ -1887,11 +1888,21 @@ mod tests {
         let feature = cfg.join("features/sentry-cli");
         std::fs::create_dir_all(&feature).unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/features/sentry-cli");
-        for file in ["devcontainer-feature.json", "install.sh"] {
-            std::fs::copy(fixture.join(file), feature.join(file)).unwrap();
-        }
+        std::fs::copy(fixture.join("install.sh"), feature.join("install.sh")).unwrap();
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.join("devcontainer-feature.json")).unwrap()).unwrap();
+        metadata["mounts"] = serde_json::json!([
+            { "type": "volume", "source": "sentry-own-${devcontainerId}", "target": "/home/dev/.config/sentry" },
+        ]);
+        let sentry = &mut metadata["customizations"]["devsandbox"]["credentials"]["sentry"];
+        sentry["phantom"]["files"].as_array_mut().unwrap().push(serde_json::json!({ "path": ".config/sentry/token", "template": "{phantom}\n" }));
+        std::fs::write(feature.join("devcontainer-feature.json"), metadata.to_string()).unwrap();
         let name = format!("claims-{}", std::process::id());
-        std::fs::write(cfg.join("Dockerfile"), "FROM alpine:3.20\nRUN adduser -D -u 1000 dev\n").unwrap();
+        std::fs::write(
+            cfg.join("Dockerfile"),
+            "FROM alpine:3.20\nRUN adduser -D -u 1000 dev && mkdir -p /home/dev/.config/sentry && chown -R dev /home/dev/.config\n",
+        )
+        .unwrap();
         std::fs::write(
             cfg.join(CONFIG_FILE),
             format!(
@@ -1905,16 +1916,29 @@ mod tests {
         let image = image::sandbox_image(&project, &name);
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
+            let mut volumes =
+                State::load().ok().and_then(|s| s.instances.get(&name).map(|i| i.volumes.clone())).unwrap_or_default();
+            let mounted = backend().output_quiet(&["inspect", "-f", "{{range .Mounts}}{{.Name}} {{end}}", &container]);
+            volumes.extend(mounted.unwrap_or_default().split_whitespace().map(str::to_string));
             crate::commands::rm::remove_container(&container, &project, &name);
             let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+            for v in volumes.iter().filter(|v| v.starts_with("sentry-own-")) {
+                let _ = backend().output_quiet(&["volume", "rm", "-f", v]);
+            }
         };
         crate::test_support::with_cleanup(cleanup, || {
             run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
             let state = State::load().unwrap();
             let info = state.instances.get(&name).expect("instance recorded");
             assert!(info.incarnation.is_some());
+            assert!(
+                info.volumes.iter().any(|v| v.starts_with("sentry-own-")),
+                "the per-instance volume is the instance's, so `rm` deletes it: {:?}",
+                info.volumes
+            );
             let [claim] = &info.claims[..] else { panic!("one claim: {:?}", info.claims) };
             assert!(claim.phantom.starts_with("sntrys_"), "{}", claim.phantom);
+            assert!(claim.files.iter().any(|f| f.path == "/home/dev/.config/sentry/token"), "written under the per-instance volume: {:?}", claim.files);
             let port = claim.listeners.iter().find(|l| l.upstream == "sentry.io").expect("sentry.io listener").port;
 
             let roots = rustls::RootCertStore::empty();
@@ -1928,7 +1952,8 @@ mod tests {
                  for i in $(seq 50); do r=$(printf 'GET /api/0/../x HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n' \
                  | nc 127.0.0.1 {port} 2>/dev/null); case \"$r\" in 'HTTP/1.1 400'*) break;; esac; sleep 0.1; done; \
                  echo \"$r\" | head -n1; echo \"$r\" | tail -n1; echo; \
-                 cat \"$HOME/.sentryclirc\""
+                 cat \"$HOME/.sentryclirc\"; echo; \
+                 printf 'own:'; cat \"$HOME/.config/sentry/token\"; stat -c '%U %a' \"$HOME/.config/sentry/token\""
             );
             let argv = crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), probe], false);
             let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
@@ -1940,6 +1965,8 @@ mod tests {
             assert_eq!(refusal["devsandbox"]["verdict"], "refused");
             assert!(out.contains(&format!("url = http://127.0.0.1:{port}\n")), "{out}");
             assert!(out.contains(&format!("token = {}", claim.phantom)), "{out}");
+            let owner = &claim.files.iter().find(|f| f.path.ends_with("/.config/sentry/token")).unwrap().owner;
+            assert!(out.contains(&format!("own:{}\n{owner} 600", claim.phantom)), "the phantom file on the per-instance volume, its owner's, 0600: {out}");
         });
     }
 

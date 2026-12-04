@@ -30,7 +30,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::config::{parse_shorthand, SandboxProperties};
-use crate::credentials::instance::{self, Intercept, InstanceClaim, Selected};
+use crate::credentials::instance::{self, Intercept, InstanceClaim, Mount, Selected};
 use crate::runtime::backend;
 use crate::state::Instance;
 
@@ -123,7 +123,7 @@ pub(super) fn wire(
     found: instance::Found,
     home: &str,
     owner: &str,
-    targets: &[String],
+    targets: &[Mount],
     proxying: Proxying,
     unapproved: Unapproved,
 ) -> Result<Wired> {
@@ -473,10 +473,32 @@ fn features_label(features: &[String]) -> String {
     }
 }
 
-pub(super) fn mount_targets(workspace: &str, volumes: &[String], mounts: &[String]) -> Vec<String> {
-    let volume_targets = volumes.iter().filter_map(|v| v.split(':').nth(1).map(str::to_string));
-    let mount_targets = mounts.iter().filter_map(|m| parse_shorthand(m).ok().map(|(_, _, target, _)| target));
-    std::iter::once(workspace.to_string()).chain(volume_targets).chain(mount_targets).collect()
+pub(super) fn mount_targets(
+    workspace: &str,
+    volumes: &[String],
+    mounts: &[String],
+    own_volumes: &[String],
+    own_dirs: &[std::path::PathBuf],
+) -> Vec<Mount> {
+    let shared = |target: String| Mount { target, per_instance: false };
+    let volume_targets = volumes.iter().map(|v| shared(v.split(':').nth(1).unwrap_or("/").to_string()));
+    let own = |kind: Option<&str>, source: Option<&str>| match (kind, source) {
+        (Some("volume"), Some(name)) => own_volumes.iter().any(|v| v == name),
+        (Some("bind"), Some(source)) => Path::new(source).canonicalize().is_ok_and(|c| own_dirs.contains(&c)),
+        _ => false,
+    };
+    let mount_targets = mounts.iter().map(|m| match parse_shorthand(m) {
+        Ok((kind, source, target, _)) => Mount { per_instance: own(kind.as_deref(), source.as_deref()), target },
+        Err(_) => shared(unparsed_target(m).unwrap_or("/").to_string()),
+    });
+    std::iter::once(shared(workspace.to_string())).chain(volume_targets).chain(mount_targets).collect()
+}
+
+fn unparsed_target(spec: &str) -> Option<&str> {
+    spec.split(',').find_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        ["target", "destination", "dst"].contains(&key.trim()).then(|| value.trim()).filter(|v| !v.is_empty())
+    })
 }
 
 pub(super) fn warn_foreign_files(container: &str, claims: &[InstanceClaim]) {
@@ -507,8 +529,69 @@ mod tests {
             "/workspaces/repo",
             &["/host/.git:/host/.git".into()],
             &["type=volume,source=v,target=/home/dev/.cache".into(), "type=bind,source=/a,target=/b".into()],
+            &[],
+            &[],
         );
-        assert_eq!(got, ["/workspaces/repo", "/host/.git", "/home/dev/.cache", "/b"]);
+        let targets: Vec<&str> = got.iter().map(|m| m.target.as_str()).collect();
+        assert_eq!(targets, ["/workspaces/repo", "/host/.git", "/home/dev/.cache", "/b"]);
+        assert!(got.iter().all(|m| !m.per_instance));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mount_is_per_instance_when_its_exact_source_is_the_instances_own() {
+        let dir = std::env::temp_dir().join(format!("dsv-run-claims-own-{}", std::process::id()));
+        let own_dir = dir.join("shared-volumes/zidane/web-1");
+        std::fs::create_dir_all(&own_dir).unwrap();
+        let own_dir = own_dir.canonicalize().unwrap();
+        let mounts = [
+            "type=volume,source=zidane-abc123,target=/home/dev/.config/zidane".to_string(),
+            "type=volume,source=zidane-abc123-old,target=/v2".into(),
+            "source=zidane-abc123,target=/v3".into(),
+            format!("type=bind,source={},target=/b1", own_dir.display()),
+            format!("type=bind,source={}/../web-1,target=/b2", own_dir.display()),
+            format!("type=bind,source={},target=/b3", own_dir.parent().unwrap().display()),
+            format!("type=bind,source={}/sub,target=/b4", own_dir.display()),
+            "type=tmpfs,target=/t".into(),
+        ];
+        let got = mount_targets("/w", &["zidane-abc123:/v4".into()], &mounts, &["zidane-abc123".into()], std::slice::from_ref(&own_dir));
+        let own: Vec<&str> = got.iter().filter(|m| m.per_instance).map(|m| m.target.as_str()).collect();
+        assert_eq!(own, ["/home/dev/.config/zidane", "/b1", "/b2"], "the exact source, never its parent, a child or an untyped mount");
+
+        let swapped = dir.join("shared-volumes/zidane/web-2");
+        std::fs::create_dir_all(&swapped).unwrap();
+        let recorded = swapped.canonicalize().unwrap();
+        std::fs::remove_dir(&swapped).unwrap();
+        std::os::unix::fs::symlink(dir.join("shared-volumes"), &swapped).unwrap();
+        let link = std::fs::canonicalize(dir.join("shared-volumes/zidane")).unwrap().join("web-1-link");
+        std::os::unix::fs::symlink(&own_dir, &link).unwrap();
+        let mounts = [
+            format!("type=bind,source={},target=/s1", recorded.display()),
+            format!("type=bind,source={},target=/s2", link.display()),
+            format!("type=bind,source={},target=/s3", dir.join("gone").display()),
+        ];
+        let got = mount_targets("/w", &[], &mounts, &[], &[recorded.clone(), own_dir.clone(), dir.join("gone")]);
+        let own: Vec<&str> = got.iter().filter(|m| m.per_instance).map(|m| m.target.as_str()).collect();
+        assert_eq!(own, ["/s2"], "by canonical source only: a recorded dir swapped for a symlink elsewhere, or gone, isn't trusted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unparseable_mount_counts_as_shared_and_one_without_a_target_covers_everything() {
+        let mounts = [
+            "type=volume,source=zidane-abc123,target=/home/dev/.config/zidane,volume-nocopy".to_string(),
+            "type=volume,source=zidane-abc123,volume-subpath=x".into(),
+        ];
+        let got = mount_targets("/w", &["no-colon".into()], &mounts, &["zidane-abc123".into()], &[]);
+        assert_eq!(
+            got,
+            [
+                Mount { target: "/w".into(), per_instance: false },
+                Mount { target: "/".into(), per_instance: false },
+                Mount { target: "/home/dev/.config/zidane".into(), per_instance: false },
+                Mount { target: "/".into(), per_instance: false },
+            ]
+        );
     }
 
     fn cache_side(caches: &str) -> Intercept {
