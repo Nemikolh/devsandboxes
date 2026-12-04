@@ -545,6 +545,7 @@ pub fn gc(dir: &Path, force: bool) -> Result<()> {
 
     gc_shell_history(dir, &state, force)?;
     gc_caches(dir, &state, force)?;
+    gc_bind_dirs(dir, &state, force)?;
     gc_agent_links(&state)?;
     Ok(())
 }
@@ -870,6 +871,62 @@ fn gc_caches(dir: &Path, state: &State, force: bool) -> Result<()> {
         println!("removed caches {}", path.display());
     }
     Ok(())
+}
+
+fn gc_bind_dirs(dir: &Path, state: &State, force: bool) -> Result<()> {
+    gc_bind_dirs_at(&crate::bind_dirs::Record::path()?, dir, state, force, super::confirm, State::load)
+}
+
+fn gc_bind_dirs_at(
+    record: &Path,
+    dir: &Path,
+    state: &State,
+    force: bool,
+    confirm: impl Fn(&str) -> Result<bool>,
+    reload: impl Fn() -> Result<State>,
+) -> Result<()> {
+    use super::rm::{inspect_bind_dir, remove_bind_dir, BindDir};
+    let root = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let (mut gone, mut refused) = (Vec::new(), Vec::new());
+    for entry in crate::bind_dirs::Record::load_at(record)?.entries {
+        if !crate::bind_dirs::orphaned(&entry, state) {
+            continue;
+        }
+        let entry_root = entry.root.canonicalize().ok();
+        let path = &entry.path;
+        match inspect_bind_dir(path, Some(&root)) {
+            BindDir::Gone if entry_root.is_some() => {
+                gone.push(entry.path);
+                continue;
+            }
+            _ if entry_root.as_ref() != Some(&root) => continue,
+            BindDir::Gone => continue,
+            BindDir::Unreadable(e) => {
+                eprintln!("warning: not reaping bind dir `{}`: {e}", path.display());
+                continue;
+            }
+            BindDir::Refused(why) => {
+                eprintln!("warning: not reaping bind dir `{}`: {}", path.display(), why.why());
+                if why.permanent() {
+                    refused.push(entry.path);
+                }
+                continue;
+            }
+            BindDir::Removable { .. } => {}
+        }
+        let prompt = format!("delete bind dir `{}` (instance `{}`)?", path.display(), entry.instance);
+        if !force && !confirm(&prompt)? {
+            continue;
+        }
+        if !crate::bind_dirs::orphaned(&entry, &reload()?) {
+            continue;
+        }
+        if remove_bind_dir(path, Some(&root), |_| println!("removed bind dir {}", path.display())) {
+            gone.push(entry.path);
+        }
+    }
+    crate::bind_dirs::drop_at(record, &refused)?;
+    crate::bind_dirs::forget_at(record, &gone)
 }
 
 fn gc_agent_links(state: &State) -> Result<()> {
@@ -1294,6 +1351,85 @@ image = "node"
         assert!(caches.join("app-1/cargo").is_dir(), "held by an instance");
         assert!(caches.join("linked").symlink_metadata().is_ok());
         assert!(outside.join("victim").is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_bind_dirs_reaps_orphans_of_this_root_asking_each_and_never_follows_symlinks() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("dsv-gc-binds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (cfg, other, outside) = (base.join("cfg"), base.join("other"), base.join("outside"));
+        for d in [cfg.join("shared-volumes/claude"), other.join("shared-volumes/claude"), outside.join("victim")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (cfg, other, outside) =
+            (cfg.canonicalize().unwrap(), other.canonicalize().unwrap(), outside.canonicalize().unwrap());
+        let claude = cfg.join("shared-volumes/claude");
+        for id in ["orphan", "declined", "held", "rerun", "renamed", "raced", "foreign", "swapped/inner"] {
+            std::fs::create_dir_all(claude.join(id)).unwrap();
+            std::fs::write(claude.join(id).join("tok"), "x").unwrap();
+        }
+        std::fs::remove_dir_all(claude.join("swapped")).unwrap();
+        symlink(&outside, claude.join("swapped")).unwrap();
+        std::fs::create_dir_all(outside.join("inner")).unwrap();
+        symlink(outside.join("victim"), claude.join("linked")).unwrap();
+        std::fs::create_dir_all(other.join("shared-volumes/claude/elsewhere")).unwrap();
+        let record = base.join("data/bind-dirs.toml");
+        let add = |root: &Path, key: &str, id: &str, path: std::path::PathBuf| {
+            crate::bind_dirs::add_at(&record, root, key, id, &[path]).unwrap()
+        };
+        for id in ["orphan", "declined", "held", "rerun", "raced", "linked", "swapped/inner", "gone"] {
+            add(&cfg, id, id, claude.join(id));
+        }
+        add(&cfg, "renamed", "renamed-id", claude.join("renamed"));
+        add(&other, "elsewhere", "elsewhere", other.join("shared-volumes/claude/elsewhere"));
+        add(&other, "foreign", "foreign", claude.join("foreign"));
+        let moved = base.join("moved");
+        add(&moved, "moved", "moved", moved.join("shared-volumes/claude/moved"));
+        let state_with = |raced: bool| {
+            let mut state = State::default();
+            let mut holder = instance("web", "holder");
+            holder.bind_dirs = vec![claude.join("held")];
+            state.instances.insert("holder".into(), holder);
+            state.instances.insert("rerun".into(), instance("web", "rerun-2"));
+            state.instances.insert("new-name".into(), instance("web", "renamed-id"));
+            if raced {
+                state.instances.insert("raced".into(), instance("web", "raced-2"));
+            }
+            state
+        };
+        let state = state_with(false);
+        let reload = || Ok(state_with(true));
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let confirm = |q: &str| {
+            asked.borrow_mut().push(q.to_string());
+            Ok(!q.contains("declined"))
+        };
+        gc_bind_dirs_at(&record, &cfg, &state, false, confirm, reload).unwrap();
+        assert_eq!(asked.borrow().len(), 3, "{:?}", asked.borrow());
+        assert!(!claude.join("orphan").exists());
+        for kept in ["declined", "held", "rerun", "renamed", "raced", "foreign"] {
+            assert!(claude.join(kept).join("tok").is_file(), "{kept}");
+        }
+        assert!(claude.join("linked").symlink_metadata().is_ok() && outside.join("victim").is_dir());
+        assert!(outside.join("inner").is_dir(), "never through a swapped-in symlink");
+        assert!(other.join("shared-volumes/claude/elsewhere").is_dir(), "another root's gc reaps it");
+        let left = |record: &Path| -> Vec<String> {
+            let entries = crate::bind_dirs::Record::load_at(record).unwrap().entries;
+            entries.into_iter().map(|e| e.instance).collect()
+        };
+        assert_eq!(
+            left(&record),
+            ["declined", "held", "rerun", "raced", "renamed", "elsewhere", "foreign", "moved"],
+            "the reaped, the gone under a root that resolves, and the never reapable leave the record"
+        );
+
+        gc_bind_dirs_at(&record, &cfg, &state, true, |_| panic!("--force asks nothing"), reload).unwrap();
+        assert!(!claude.join("declined").exists());
+        assert!(claude.join("held").is_dir() && outside.join("victim").is_dir() && outside.join("inner").is_dir());
+        assert!(claude.join("raced/tok").is_file() && claude.join("foreign/tok").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

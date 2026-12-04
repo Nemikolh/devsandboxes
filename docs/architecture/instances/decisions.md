@@ -298,6 +298,36 @@ contrast, is recorded whether or not its dir existed. Mechanism:
   `commands::run::mounts::instance_bind_warnings`,
   `commands::run::mounts::resolve_caches`
 
+An instance that leaves `state.toml` without `rm` deleting its dirs (a
+lost or reset `state.toml`, a failed delete) is covered by a host-side
+record beside `state.toml` (`bind-dirs.toml`):
+`run` adds each dir it records, `rm` and the rollback drop one only once
+it is gone, and `gc` reaps a recorded dir no instance could still mount:
+none has its path in `bind_dirs`, its state key or its `instance_id`,
+checked again against a fresh `state.toml` right before the delete. The
+delete passes `rm`'s checks and never goes through a symlink. A missing
+dir's entry goes only while its root still resolves: a moved or unmounted
+root's dirs stay recorded and aren't reaped. An entry whose path became a
+symlink or stopped resolving to itself is dropped after its warning.
+
+- Why keep a missing dir under a gone root: an unmounted root comes back
+  with its dirs, and dropping the entry would lose them for good.
+- Why drop a symlinked or re-resolving entry: nothing behind it is safe
+  to delete, so it would only warn on every `gc`.
+
+- Why a host record: the container can't write it, so it can't point
+  `gc` at a dir of its choosing, and it knows which dirs `run` made
+  without trusting templates to find them.
+- Why the key and id count: an instance re-created under the same id
+  mounts the leftover dir as preexisting, unrecorded, and may hold its
+  files.
+- Rejected: deriving the dirs from the mount templates (a changed
+  template loses track, and a `claude/${instance}` template makes every
+  `claude/*` entry look per-instance, user data included); a marker file in
+  the dir (the container can write it).
+- Code: `bind_dirs::Record`, `bind_dirs::orphaned`,
+  `commands::services::gc_bind_dirs`, `commands::rm::remove_bind_dirs`
+
 ## Bind source kind
 
 A missing bind source is a file or a dir by its source as written, every

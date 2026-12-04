@@ -222,8 +222,9 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
    Scripts that need a local-only branch gone must pass `--delete-branch`.
 
 10. **`gc [--force]`** — reap shared services no live instance references, orphaned
-   networks, orphaned shell-history files (`--force` skips the per-file
-   confirm) and agent links. Housekeeping, not part of a normal task loop.
+   networks, orphaned shell-history files, per-instance caches and
+   per-instance bind dirs (`--force` skips the per-entry confirm) and agent
+   links. Housekeeping, not part of a normal task loop.
 
 11. Less common:
    - **`profile <name> [<profile>]`** — show an instance's profile and what

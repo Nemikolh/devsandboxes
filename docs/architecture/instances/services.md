@@ -140,7 +140,25 @@ config and whose container is running, or that are mid-`run` (in flight).
   `--force`, ids matched on the persistent id across every config root, and
   neither following a symlink, as a container that can write `shared-volumes/`
   could otherwise point one at any host dir and have its contents deleted)
-  and dangling `<data-dir>/devsandbox/agent/<id>.sock` links (left by an `rm`
+  and per-instance bind dirs from the host's bind-dir record
+  (`gc_bind_dirs`, [mounts and state](mounts-and-state.md#what-run-mounts)).
+  An entry is orphaned when no instance in `state.toml` has its path in
+  `bind_dirs`, its state key, or its `instance_id` (`bind_dirs::orphaned`:
+  an instance re-created under that id mounts the leftover dir without
+  recording it). An orphan of this config root is deleted with `rm`'s
+  checks (`commands::rm::inspect_bind_dir`: inside the config dir,
+  resolving to the recorded path, not a symlink; a refusal is a warning),
+  confirmed per entry unless `--force`, and checked against a freshly
+  read `state.toml` right before the delete. Its entry goes once the dir
+  is gone; the record keeps an entry whose path exists again by then (a
+  `run` re-created it). An orphan whose dir is missing is dropped
+  silently, whatever its root, if its root still resolves; under a root
+  that no longer resolves (moved, unmounted) the entry is kept and its
+  dirs aren't reaped. An entry refused because its path is a symlink or no
+  longer resolves to itself is dropped after the warning (nothing behind
+  it can be reaped safely, `Refusal::permanent`); one refused otherwise,
+  or whose delete failed, is kept with a warning. Also reaps
+  dangling `<data-dir>/devsandbox/agent/<id>.sock` links (left by an `rm`
   that crashed midway; no prompt, as a dangling symlink carries no data).
   `rm` keeps history so it survives rebuilds; this is the explicit reaping
   path.

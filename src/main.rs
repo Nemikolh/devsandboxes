@@ -12,6 +12,7 @@
 //! boot done. The dashboard and `serve` are unix-only.
 
 mod ask;
+mod bind_dirs;
 mod broker;
 mod build_log;
 mod commands;

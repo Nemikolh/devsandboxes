@@ -61,6 +61,12 @@ In `materialize` / `run_container`:
   in it, is never recorded): its canonical path goes in
   `Instance.bind_dirs` (accumulated across rebuilds) and `rm` deletes it,
   so a later instance reusing the id starts without the old one's files.
+  `run` also adds it to the host's bind-dir record
+  (`<data-dir>/devsandbox/bind-dirs.toml`, `bind_dirs::Record`: config
+  root, state key, `instance_id`, canonical path; a write failure is a
+  warning), from which `rm` and a rolled-back `run` drop an entry only once
+  its dir is gone, and `gc` reaps a dir whose instance left `state.toml`
+  another way ([services](services.md#gc)).
   One that already existed (left by a failed `rm`, a lost `state.toml`,
   made by hand) is left unrecorded, never adopted
   ([decisions](decisions.md#per-instance-bind-dirs)): every `run` and
@@ -182,6 +188,7 @@ link; `gc` sweeps leftovers.
 | path | what |
 |---|---|
 | `<data-dir>/devsandbox/state.toml` (+ `state.lock`) | every instance, all config roots ([lifecycle](lifecycle.md#statetoml)); `$XDG_DATA_HOME`, else `~/.local/share` |
+| `<data-dir>/devsandbox/bind-dirs.toml` (+ `bind-dirs.lock`) | every per-instance bind dir `run` created, all config roots, for `gc` |
 | `<data-dir>/devsandbox/logs/<instance_id>/build.log` | per-instance build log |
 | `<data-dir>/devsandbox/agent/` | ssh-agent links (mount fallback) |
 | `<cache>/devsandbox/features/` | feature cache and build contexts |

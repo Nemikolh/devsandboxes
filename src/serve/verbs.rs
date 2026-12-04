@@ -205,8 +205,8 @@ pub struct ServicesRebuildParams {
 
 /// `gc` params: the config root whose unused services and networks go
 /// (`commands::services::gc`; its agent-link sweep is host-wide). Without
-/// `force` the orphaned shell-history files are kept: their confirm prompt
-/// has no TTY in the subprocess, so it answers no. `detach` as on
+/// `force` the orphaned shell history, per-instance caches and bind dirs are
+/// kept: their confirm prompt has no TTY in the subprocess, so it answers no. `detach` as on
 /// [`ServicesRebuildParams`].
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

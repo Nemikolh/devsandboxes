@@ -679,6 +679,12 @@ pub(crate) fn materialize(
         i.volumes = volumes.clone();
         i.bind_dirs = bind_dirs.clone();
     })?;
+    let recorded = crate::bind_dirs::Record::path().and_then(|path| {
+        crate::bind_dirs::add_at(&path, prior_config_dir.as_deref().unwrap_or(&config_dir), instance, instance_id, &bind_dirs)
+    });
+    if let Err(e) = recorded {
+        notes::warn(format_args!("{e:#}"));
+    }
     let (own_volumes, own_dirs) = (volumes.clone(), bind_dirs.clone());
     sort_parents_first(&mut mounts);
     let (privileged, warnings) = privileged_decision(

@@ -72,7 +72,6 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
     }
     remove_bind_dirs(&bind_dirs, config_dir.as_deref(), |m| println!("{m}"));
 
-
     if let Some(link) = crate::commands::run::ssh_agent_link_path(&instance_id) {
         let _ = std::fs::remove_file(link);
     }
@@ -121,27 +120,84 @@ pub(crate) fn remove_container(container: &str, project: &str, instance_id: &str
 }
 
 pub(crate) fn remove_bind_dirs(dirs: &[PathBuf], config_dir: Option<&Path>, say: impl Fn(String)) {
+    remove_recorded_bind_dirs(crate::bind_dirs::Record::path(), dirs, config_dir, say);
+}
+
+fn remove_recorded_bind_dirs(record: Result<PathBuf>, dirs: &[PathBuf], config_dir: Option<&Path>, say: impl Fn(String)) {
     let config_dir = config_dir.and_then(|d| d.canonicalize().ok());
-    for dir in dirs {
-        let meta = match std::fs::symlink_metadata(dir) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                eprintln!("warning: cannot remove `{}`: {e}", dir.display());
-                continue;
-            }
-        };
-        let canonical = dir.canonicalize().ok();
-        let refusal =
-            bind_dir_refusal(dir, canonical.as_deref(), config_dir.as_deref(), meta.file_type().is_symlink());
-        if let Some(why) = refusal {
-            eprintln!("warning: not removing `{}`: {why}", dir.display());
-            continue;
+    let gone: Vec<PathBuf> =
+        dirs.iter().filter(|dir| remove_bind_dir(dir, config_dir.as_deref(), &say)).cloned().collect();
+    if let Err(e) = record.and_then(|path| crate::bind_dirs::forget_at(&path, &gone)) {
+        eprintln!("warning: {e:#}");
+    }
+}
+
+pub(crate) enum BindDir {
+    Gone,
+    Unreadable(std::io::Error),
+    Refused(Refusal),
+    Removable { is_dir: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    NoConfigDir,
+    Symlink,
+    Moved,
+    Outside,
+}
+
+impl Refusal {
+    pub(crate) fn why(self) -> &'static str {
+        match self {
+            Refusal::NoConfigDir => "the instance's config dir is unknown",
+            Refusal::Symlink => "it is a symlink",
+            Refusal::Moved => "it no longer resolves to the recorded path",
+            Refusal::Outside => "it is not inside the config dir",
         }
-        let removed = if meta.is_dir() { std::fs::remove_dir_all(dir) } else { std::fs::remove_file(dir) };
-        match removed {
-            Ok(()) => say(format!("removed {}", dir.display())),
-            Err(e) => eprintln!("warning: cannot remove `{}`: {e}", dir.display()),
+    }
+
+    pub(crate) fn permanent(self) -> bool {
+        matches!(self, Refusal::Symlink | Refusal::Moved)
+    }
+}
+
+pub(crate) fn inspect_bind_dir(dir: &Path, config_dir: Option<&Path>) -> BindDir {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BindDir::Gone,
+        Err(e) => return BindDir::Unreadable(e),
+    };
+    let canonical = dir.canonicalize().ok();
+    match bind_dir_refusal(dir, canonical.as_deref(), config_dir, meta.file_type().is_symlink()) {
+        Some(why) => BindDir::Refused(why),
+        None => BindDir::Removable { is_dir: meta.is_dir() },
+    }
+}
+
+pub(crate) fn remove_bind_dir(dir: &Path, config_dir: Option<&Path>, say: impl Fn(String)) -> bool {
+    match inspect_bind_dir(dir, config_dir) {
+        BindDir::Gone => true,
+        BindDir::Unreadable(e) => {
+            eprintln!("warning: cannot remove `{}`: {e}", dir.display());
+            false
+        }
+        BindDir::Refused(why) => {
+            eprintln!("warning: not removing `{}`: {}", dir.display(), why.why());
+            false
+        }
+        BindDir::Removable { is_dir } => {
+            let removed = if is_dir { std::fs::remove_dir_all(dir) } else { std::fs::remove_file(dir) };
+            match removed {
+                Ok(()) => {
+                    say(format!("removed {}", dir.display()));
+                    true
+                }
+                Err(e) => {
+                    eprintln!("warning: cannot remove `{}`: {e}", dir.display());
+                    false
+                }
+            }
         }
     }
 }
@@ -151,18 +207,18 @@ fn bind_dir_refusal(
     canonical: Option<&Path>,
     config_dir: Option<&Path>,
     is_symlink: bool,
-) -> Option<&'static str> {
+) -> Option<Refusal> {
     let Some(config_dir) = config_dir else {
-        return Some("the instance's config dir is unknown");
+        return Some(Refusal::NoConfigDir);
     };
     if is_symlink {
-        return Some("it is a symlink");
+        return Some(Refusal::Symlink);
     }
     if canonical != Some(recorded) {
-        return Some("it no longer resolves to the recorded path");
+        return Some(Refusal::Moved);
     }
     if !recorded.starts_with(config_dir) || recorded == config_dir || recorded == config_dir.join("shared-volumes") {
-        return Some("it is not inside the config dir");
+        return Some(Refusal::Outside);
     }
     None
 }
@@ -493,13 +549,21 @@ mod tests {
             sv.clone(),
             sv.join("gone"),
         ];
+        let record = base.join("data/bind-dirs.toml");
+        let mut tracked = dirs.clone();
+        tracked.push(sv.join("other-instance"));
+        crate::bind_dirs::add_at(&record, &cfg, "web", "web", &tracked).unwrap();
         let said = std::cell::RefCell::new(Vec::new());
-        remove_bind_dirs(&dirs, Some(&cfg), |m| said.borrow_mut().push(m));
+        remove_recorded_bind_dirs(Ok(record.clone()), &dirs, Some(&cfg), |m| said.borrow_mut().push(m));
         assert!(!sv.join("z/web").exists() && !sv.join("web.json").exists());
         assert!(sv.join("z").is_dir(), "only the recorded path goes");
         assert!(outside.join("keep").is_file() && outside.join("inner").is_dir());
         assert!(std::fs::symlink_metadata(sv.join("link")).is_ok());
         assert_eq!(said.into_inner().len(), 2);
+        let kept: Vec<PathBuf> =
+            crate::bind_dirs::Record::load_at(&record).unwrap().entries.into_iter().map(|e| e.path).collect();
+        let refused = [sv.join("link"), sv.join("swapped-parent/inner"), outside.clone(), sv.clone()];
+        assert_eq!(kept, [&refused[..], &[sv.join("other-instance")]].concat(), "only what is gone leaves the record");
         let _ = std::fs::remove_dir_all(&base);
     }
 

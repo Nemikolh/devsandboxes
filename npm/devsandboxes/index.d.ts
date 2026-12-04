@@ -469,7 +469,7 @@ export declare function rm(
     force?: boolean;
   },
 ): Promise<void>;
-/** Remove unreferenced services (`force`: also orphaned shell-history files). */
+/** Remove unreferenced services (`force`: also orphaned shell history, per-instance caches and bind dirs). */
 export declare function gc(opts?: CommonOptions & { force?: boolean }): Promise<void>;
 
 /** Last `lines` (default 50) lines of a container's merged stdout/stderr. */
@@ -1867,9 +1867,9 @@ export interface ServicesRebuildParams extends VerbParams {
   detach?: boolean;
 }
 
-/** `gc` params: the config root's unused services and networks, orphaned shell history (with `force` only: no prompt can answer) and the host's dangling agent links. */
+/** `gc` params: the config root's unused services and networks, orphaned shell history, per-instance caches and bind dirs (with `force` only: no prompt can answer) and the host's dangling agent links. */
 export interface GcParams extends VerbParams {
-  /** Delete orphaned shell-history files; without it they are kept. */
+  /** Delete orphaned shell history, per-instance caches and bind dirs; without it they are kept. */
   force?: boolean;
   /** A hang-up before the answer leaves it running instead of cancelling it; the answer still comes at the exit. */
   detach?: boolean;

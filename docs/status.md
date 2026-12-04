@@ -339,6 +339,10 @@ is frozen: no new work on it.
   `_REMOTE_USER` falls back to `root` without reading the image user; no
   BuildKit build contexts. → [images](architecture/instances/images-and-features.md);
   `features::install_order`
+- `gc` reaps only per-instance bind dirs in the host's bind-dir record:
+  dirs created before the record existed, and dirs under a config root
+  that was moved or no longer resolves, aren't reaped.
+  → [services](architecture/instances/services.md); `bind_dirs::orphaned`
 - Feature entrypoints race lifecycle commands (nothing waits for e.g.
   dockerd after `run_container`). → [images](architecture/instances/images-and-features.md); `materialize`
 - `start` reads features' `postStartCommand`s from the feature cache only:
