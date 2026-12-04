@@ -969,12 +969,18 @@ fn intercept_refusals_close_the_stream() {
 #[test]
 fn an_auth_host_request_never_reaches_the_upstream() {
     let (port, seen) = upstream_server(echo);
-    let claim = with_auth_host(private(github()), "github.com");
+    let mut claim = with_auth_host(private(github()), "github.com");
+    let auth = claim.pinned.upstreams.iter_mut().find(|u| u.host == "github.com").unwrap();
+    auth.pass = vec![claim::Route::parse("GET /v1/oauth/hello").unwrap()];
+    auth.private = false;
     let mut state = intercept_state(claim.clone());
     for c in state.instances.values_mut().flat_map(|i| &mut i.claims).filter(|c| c.kind == "github") {
         c.listeners.clear();
     }
-    let rig = Rig::with("intercept-auth", port, state, intercept_home(&claim), "github-work", &claim);
+    let authority = format!("localhost:{port}");
+    let rig = Rig::with_service("intercept-auth", port, state, intercept_home(&claim), "github-work", &claim, |s| {
+        s.with_private_host("github.com", &authority)
+    });
     covered(&rig);
     rig.service.leaf("github.com").unwrap();
     for extra in ["".to_string(), format!("Authorization: token {GH}\r\n")] {
@@ -997,9 +1003,18 @@ fn an_auth_host_request_never_reaches_the_upstream() {
     assert!(a.json()["error_description"].as_str().unwrap().contains("is an auth host"), "no body read first: {a:?}");
     assert!(seen.lock().unwrap().is_empty(), "nothing was dialed");
 
+    let mut c = rig.intercept_to("github.com", 443, Some("github.com"), &[b"http/1.1"]).unwrap();
+    assert_eq!(c.call("GET", "/v1/oauth/hello", "", b"").status, 200, "a pass-through route goes upstream");
+    assert_eq!(c.call("POST", "/v1/oauth/token", "", b"").status, 400, "the token endpoint still doesn't");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("GET /v1/oauth/hello HTTP/1.1\r\n") && !seen[0].0.contains("Authorization"), "{}", seen[0].0);
+    }
+
     let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
     assert_eq!(c.call("GET", "/user", &format!("Authorization: token {GH}\r\n"), b"").status, 200);
-    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
 #[test]

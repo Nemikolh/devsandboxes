@@ -39,7 +39,7 @@ phantoms. One feature per instance claims a given credential
 
 | field | says |
 |---|---|
-| `upstreams` | hosts the credential is for, one marked `private` if it's on the LAN (credential-broker, *The broker*); on an `intercept` claim, any marked `auth` (a provider's login and token hosts; never a `git` host) are refused every request |
+| `upstreams` | hosts the credential is for, one marked `private` if it's on the LAN (credential-broker, *The broker*); on an `intercept` claim, any marked `auth` (a provider's login and token hosts; never a `git` host) are refused every request but the `GET`/`HEAD` routes their `pass` lists, forwarded uninjected (a client's connectivity probe) |
 | `mode` | `base-url` or `intercept` |
 | `inject` | where the token goes: a header and its format, basic auth, a query parameter; two slots where clients differ (Anthropic's `x-api-key` and `Authorization: Bearer`), the one holding the phantom taken |
 | `phantom` | env vars, and files from a template (`hosts.yml` is YAML, `.sentryclirc` INI) in the remote user's home; a prefix, if the client reads its mode from it |

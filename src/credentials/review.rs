@@ -42,9 +42,15 @@ impl View {
                     .into_iter()
                     .filter(|m| u.get(*m).and_then(Value::as_bool) == Some(true))
                     .collect();
-                Ok(match marks.is_empty() {
+                let pass: Vec<String> = strings(u.get("pass"))?.into_iter().collect();
+                let pass = if pass.is_empty() { String::new() } else { format!("pass {}", pass.join(", ")) };
+                let parts: Vec<String> = [marks.join(", "), pass]
+                    .into_iter()
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                Ok(match parts.is_empty() {
                     true => host.to_string(),
-                    false => format!("{host} ({})", marks.join(", ")),
+                    false => format!("{host} ({})", parts.join("; ")),
                 })
             })
             .collect::<Result<_>>()?;
@@ -348,6 +354,17 @@ mod tests {
         auth["upstreams"] = json!(["sentry.io", "us.sentry.io", { "host": "de.sentry.io", "private": true, "auth": true }]);
         let d = diff(&old, &view(&auth));
         assert_eq!((d.upstreams.added, d.upstreams.removed), (vec!["de.sentry.io (private, auth)".to_string()], vec!["de.sentry.io".to_string()]));
+        let mut passing = auth.clone();
+        passing["upstreams"][2]["pass"] = json!(["GET /v1/oauth/hello", "HEAD /ping"]);
+        let d = diff(&view(&auth), &view(&passing));
+        assert_eq!(
+            (d.upstreams.added, d.upstreams.removed),
+            (
+                vec!["de.sentry.io (private, auth; pass GET /v1/oauth/hello, HEAD /ping)".to_string()],
+                vec!["de.sentry.io (private, auth)".to_string()]
+            ),
+            "a pass route is a change to its upstream"
+        );
         let mut deny = old_json.clone();
         deny["other"] = json!("deny");
         assert_eq!(view(&deny).rest["other"], "deny");

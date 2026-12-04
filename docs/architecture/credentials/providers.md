@@ -1,0 +1,115 @@
+# Provider claims
+
+The credential claims devsandbox ships for model access, one per
+provider, and what each one lets an agent reach. The generic claim
+schema, and how the broker decides a call against it, are in
+[broker](broker.md) (*Policy*, *Intercept mode*, *Refusals*) and the claim
+contract ([github-and-sentry-access](../../plans/active/github-and-sentry-access.md#the-claim-contract)).
+Why these ship in devsandbox and not in agent features:
+[decisions](decisions.md#built-in-provider-claims).
+
+Code: `src/credentials/builtin.rs` (`all`, `by_kind`, `is_builtin`),
+`src/credentials/builtin/` (one JSON file per claim),
+`src/broker/anthropic_claim.rs` (the route check, test-only),
+`tests/fixtures/agents/claude-code-calls.json`.
+
+## The registry
+
+Each built-in claim is a JSON file under `src/credentials/builtin/`,
+embedded with `include_str!`, in exactly the format of a feature's
+`customizations.devsandbox.credentials.<kind>`. `builtin::all` parses
+every file once (a `LazyLock`) through `claim::parse`, so a built-in
+obeys every rule a feature's claim does; its version is
+`Claim::version` like any claim's. A file that doesn't parse leaves its
+kind absent (`by_kind` answers `None`, `all` skips it) rather than
+panicking; `builtin::tests::every_builtin_parses` fails on it, so one
+never ships. `is_builtin` answers from the file list, parsed or not.
+
+## The fields a built-in uses
+
+- `mode: intercept`: the destination stays the provider's host, so
+  the agent's first-party features keep working.
+- `upstreams`: the model host, then the provider's auth hosts marked
+  `auth` (authorize, token, revoke, device, registration hosts), each
+  refused every request ([broker](broker.md#policy), step 2) but the
+  probes its `pass` lists, forwarded uninjected when sent with no query
+  and no body.
+- `inject`: the one slot the provider's OAuth access token goes in.
+- `tokens.accept`: the prefixes a pasted token must have.
+- `login`: how `devsandbox login` gets the token.
+- `refusal`: the provider's API error shape, so the agent prints the
+  reason as it prints the provider's errors.
+- `scopes`: the model routes and the reads the client makes to start;
+  `never`: routes that mint a credential; `other: deny`: every route
+  the table doesn't name is refused, never asked.
+- `phantom`: the prefix the client reads the token's mode from, and the
+  env var the file carries for the claim to parse as a feature's would.
+
+## `anthropic`
+
+Claude Code's provider (`src/credentials/builtin/anthropic.json`).
+
+- **Hosts**: `api.anthropic.com`, the model host; `platform.claude.com`
+  (token, revoke, the Console authorize page, the paste callback),
+  `claude.com` (the claude.ai login's authorize page) and `claude.ai`
+  (a flagged authorize page, the client metadata), all `auth`. A login
+  or token refresh from the sandbox is refused there in OAuth's shape,
+  naming `devsandbox login anthropic`. The revoke endpoint is on
+  `platform.claude.com`, so it is refused as an auth host and needs no
+  `never` row.
+- **Pass**: `GET platform.claude.com/v1/oauth/hello`, forwarded
+  uninjected. Claude Code's interactive first start probes it and
+  `api.anthropic.com/api/hello` (scoped in `client.read`) and exits
+  with "Unable to connect to Anthropic services" unless both answer
+  `200`.
+- **Slot and tokens**: `Authorization: Bearer {token}`, OAuth only: no
+  `x-api-key` slot, and `tokens.accept` is `sk-ant-oat`. The phantom's
+  prefix is `sk-ant-oat01-dsbx_`: Claude Code takes a token as OAuth by
+  its `sk-ant-oat` prefix, so a phantom looks like a real token and a
+  token-shape scan must exclude the phantom table
+  ([decisions](decisions.md#built-in-provider-claims)).
+- **Login**: a paste of the token `claude setup-token` prints
+  (`user:inference`, a year, no refresh).
+- **Refusal**: `anthropic`, Anthropic's error object.
+- **Scopes** (all on `api.anthropic.com`):
+  - `model`: `POST /v1/messages` (a turn needs only this one),
+    `POST /v1/messages/count_tokens`;
+  - `models.read`: `GET /v1/models`, `GET /v1/models/{model}`;
+  - `account.read`: `GET /api/oauth/profile`,
+    `/api/oauth/claude_cli/roles`, `/api/oauth/account`,
+    `/api/oauth/account/settings`, `/api/oauth/usage`;
+  - `client.read`: `GET /api/hello`, `/api/claude_cli/bootstrap`,
+    `/api/claude_code/settings`, `/api/claude_code/policy_limits`,
+    `/api/claude_code_penguin_mode`.
+  Every scoped route is one the client was seen to call or names in its
+  binary.
+- **Never**: `POST /api/oauth/claude_cli/create_api_key`, which returns
+  a real API key for a Console login and is on the model host.
+- **Other: deny**. Everything else on `api.anthropic.com` is refused in
+  Anthropic's shape: the feature-flag and telemetry posts
+  (`/api/eval/{key}`, `/api/event_logging/v2/batch`,
+  `/api/claude_code/metrics`), the MCP connector directory
+  (`/v1/mcp_servers`, `/api/directory/*`, `/api/artifacts/mcp`), the
+  voice WebSocket (`/api/ws/speech_to_text/voice_stream`) and the
+  Remote Control, bridge and cloud session families (`/v1/code/*`,
+  `/v1/environments/*`, `/v1/sessions*`). Run offline against a proxy
+  answering only `POST /v1/messages`, `POST /v1/oauth/token` and every
+  `/hello` with `200`, and every other route with a `404`
+  (`not_found_error`), Claude Code completes a turn in `-p` and the TUI.
+  `other: deny` answers `403` (`permission_error`) instead, which no run
+  exercised; a read of its code found no `403` handling that would
+  break on these routes.
+- **Not the claim's**: `downloads.claude.ai` (updates, plugins, the
+  model catalog), `mcp-proxy.anthropic.com`, the Datadog intakes,
+  `raw.githubusercontent.com` and `api.github.com` go out as any other
+  egress of the sandbox.
+
+`broker::anthropic_claim` holds the claim to the calls Claude Code makes
+(the fixture lists those an offline run captured and those found only
+in its binary, each with the verdict it must get): every scoped one is
+injected, every unnamed one refused under `other: deny`,
+`create_api_key` refused as `never`, every auth host call refused in
+OAuth's shape, the hello probe forwarded uninjected without the phantom
+and refused as a leak with it, a call a turn needs is scoped or passed,
+every scoped or passed route is one some fixture call needs, and no
+scoped route is shadowed by another scope's.

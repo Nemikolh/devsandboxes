@@ -11,7 +11,10 @@
 //!    intercept-mode claims ([`intercept_claim`]) (that claim is "the
 //!    claim" below); every request to an upstream the claim marks `auth`
 //!    is refused, phantom or not, in OAuth's error shape, a phantom of
-//!    another claim or instance in a slot marked a leak;
+//!    another claim or instance in a slot marked a leak; but a route its
+//!    `pass` names (a `GET` or `HEAD`), which goes upstream uninjected when
+//!    it has no query and no body, its path is strict and no slot holds
+//!    the claim's own phantom (one that does is a leak);
 //! 3. the path is strict ([`route::check_path`]), whatever comes next, so
 //!    nothing an upstream would resolve differently is ever forwarded;
 //! 4. the phantom, looked for only in inject slots: any other claim's
@@ -101,7 +104,7 @@ use anyhow::Result;
 use super::asks::{self, Ask, AskKey, PresenceAt};
 use super::github::{self, Place};
 use super::graphql;
-use super::head::{RequestHead, header_indices};
+use super::head::{Framing, RequestHead, header_indices};
 use super::orgs;
 use super::presence;
 use super::redact;
@@ -340,6 +343,25 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         cx.shape = Some(Shape::Oauth {});
         if let Err(leak) = leaked(call.head, inst, own, &own_claim, state, &to, cx) {
             return Err(Refusal { status: 400, ..leak });
+        }
+        let up = own_claim.upstreams.iter().find(|u| u.host == upstream);
+        let head = call.head;
+        let path = head.target.path();
+        let passes = |r: &claim::Route| {
+            matches!(r, claim::Route::Http { method, path: p } if method.as_str() == head.method && p == route::path_only(path))
+        };
+        let bare = !path.contains('?') && matches!(head.framing, Framing::Empty | Framing::Length(0));
+        if let Some(up) = up.filter(|u| bare && u.pass.iter().any(passes)) {
+            route::check_path(path).map_err(|why| Refusal::new(400, "refused", why))?;
+            if own_claim.inject.iter().any(|s| slot_values(head, s).contains(&own.phantom)) {
+                cx.phantom = Some(Phantom::Own);
+                return Err(Refusal::new(
+                    400,
+                    "leak",
+                    format!("the `{}` claim's phantom was sent to `{upstream}`, an auth host: its pass-through routes go without one", own.kind),
+                ));
+            }
+            return Ok(Action::Uninjected { private: up.private });
         }
         let kind = &own.kind;
         return Err(Refusal::new(

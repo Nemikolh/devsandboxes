@@ -5,6 +5,7 @@
 
 #[cfg(unix)]
 pub mod answers;
+pub mod builtin;
 #[cfg(unix)]
 pub mod ca;
 pub mod claim;

@@ -506,6 +506,48 @@ fn auth_hosts_refuse_every_request_in_the_oauth_shape() {
 }
 
 #[test]
+fn an_auth_hosts_pass_routes_go_uninjected_and_only_without_the_phantom() {
+    let mut gh = with_auth_host(github(), "github.com");
+    gh.pinned.upstreams.iter_mut().find(|u| u.host == "github.com").unwrap().pass =
+        vec![claim::Route::parse("GET /v1/oauth/hello").unwrap()];
+    let state = intercept_state(gh.clone());
+    let src = Src { home: intercept_home(&gh), access: None };
+    for extra in ["", "Authorization: Bearer sk-ant-users-own\r\n"] {
+        let o = through(&state, &src, "github.com", 443, "/v1/oauth/hello", extra);
+        assert!(matches!(o.action, Action::Uninjected { private: false }), "{extra}: {:?}", o.action);
+        assert_eq!((o.context.phantom, o.context.credential.as_deref()), (None, None));
+    }
+    assert!(matches!(through(&state, &src, "github.com", 443, "/v1/oauth/hello", "Content-Length: 0\r\n").action, Action::Uninjected { .. }));
+    for (path, extra) in [
+        ("/v1/oauth/hello?code=c", ""),
+        ("/v1/oauth/hello?", ""),
+        ("/v1/oauth/hello", "Content-Length: 5\r\n"),
+        ("/v1/oauth/hello", "Transfer-Encoding: chunked\r\n"),
+    ] {
+        let o = through(&state, &src, "github.com", 443, path, extra);
+        let r = refused(&o, "is an auth host");
+        assert_eq!((r.status, o.context.shape.clone()), (400, Some(Shape::Oauth {})), "{path} {extra}");
+    }
+
+    let o = through(&state, &src, "github.com", 443, "/v1/oauth/hello", &format!("Authorization: token {GH}\r\n"));
+    let r = refused(&o, "phantom was sent to `github.com`, an auth host");
+    assert_eq!((r.status, r.verdict, o.context.phantom), (400, "leak", Some(Phantom::Own)));
+    assert_eq!(o.context.shape, Some(Shape::Oauth {}));
+    let o = through(&state, &src, "github.com", 443, "/v1/oauth/hello", &format!("Authorization: token {FOREIGN}\r\n"));
+    assert_eq!((refused(&o, "phantom").verdict, o.context.phantom), ("leak", Some(Phantom::Foreign)));
+
+    for (method, path) in [("POST", "/v1/oauth/hello"), ("GET", "/v1/oauth/hello/x"), ("GET", "/v1/oauth/token")] {
+        let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: github.com\r\n\r\n").as_bytes()).unwrap();
+        let header = ProxyHeader::Intercept { host: "github.com".into(), port: 443 };
+        let o = decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, &state, &src);
+        refused(&o, "is an auth host");
+    }
+    let o = through(&state, &src, "github.com", 443, "/v1/oauth/../oauth/hello", "");
+    assert_eq!(refused(&o, "").status, 400);
+    assert!(!matches!(o.action, Action::Uninjected { .. }));
+}
+
+#[test]
 fn other_deny_refuses_unscoped_routes_in_the_claims_shape() {
     let mut deny = sentry();
     deny.pinned.other = claim::Other::Deny;

@@ -1,0 +1,51 @@
+{
+  "source": "Claude Code 2.1.336 (npm @anthropic-ai/claude-code-linux-x64, GIT_SHA ad4c1fe6f953ed0356b642591e054354ae63a035), run offline in -p and TUI modes through a MITM that answered POST /v1/messages (a canned SSE reply), POST /v1/oauth/token (fake tokens) and every */hello with 200, every other route with a 404 not_found_error; captured is what it saw, in_the_binary what only the binary names. want is the verdict the claim must give: scope (injected), other (refused, other: deny), never, auth (refused as an auth host), pass (forwarded uninjected from an auth host)",
+  "captured": [
+    { "host": "api.anthropic.com", "call": "POST /v1/messages?beta=true", "seen": "-p, TUI", "needed": true, "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /api/oauth/profile", "seen": "-p (file creds), TUI", "needed": false, "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /api/claude_cli/bootstrap?entrypoint=cli", "seen": "all", "needed": false, "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /api/claude_code/settings", "seen": "-p", "needed": false, "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /api/claude_code/policy_limits", "seen": "-p", "needed": false, "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /api/claude_code_penguin_mode", "seen": "-p, TUI", "needed": false, "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /api/hello", "seen": "TUI, first start", "needed": true, "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /api/directory/server-urls", "seen": "all", "needed": false, "want": "other" },
+    { "host": "api.anthropic.com", "call": "GET /api/directory/plugins?limit=100", "seen": "TUI", "needed": false, "want": "other" },
+    { "host": "api.anthropic.com", "call": "GET /v1/mcp_servers?limit=1000", "seen": "-p, TUI", "needed": false, "want": "other" },
+    { "host": "api.anthropic.com", "call": "POST /api/artifacts/mcp", "seen": "TUI", "needed": false, "want": "other" },
+    { "host": "api.anthropic.com", "call": "POST /api/eval/sdk-zAZezfDKGoZuXXKe", "seen": "all", "needed": false, "want": "other" },
+    { "host": "api.anthropic.com", "call": "POST /api/event_logging/v2/batch", "seen": "all", "needed": false, "want": "other" },
+    { "host": "platform.claude.com", "call": "GET /v1/oauth/hello", "seen": "TUI, first start", "needed": true, "want": "pass" },
+    { "host": "platform.claude.com", "call": "POST /v1/oauth/token", "seen": "-p (expired file creds: refresh)", "needed": false, "want": "auth" }
+  ],
+  "in_the_binary": [
+    { "host": "api.anthropic.com", "call": "POST /v1/messages/count_tokens?beta=true", "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /v1/models", "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /v1/models/claude-opus-4", "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /api/oauth/claude_cli/roles", "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /api/oauth/usage?skip_spend=1", "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /api/oauth/account", "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /api/oauth/account/settings", "want": "scope" },
+    { "host": "api.anthropic.com", "call": "GET /api/claude_code/organizations/metrics_enabled", "want": "other" },
+    { "host": "api.anthropic.com", "call": "POST /api/claude_code/metrics", "want": "other" },
+    { "host": "api.anthropic.com", "call": "GET /api/organization/claude_code_first_token_date", "want": "other" },
+    { "host": "api.anthropic.com", "call": "POST /v1/code/auth/refresh", "want": "other" },
+    { "host": "api.anthropic.com", "call": "POST /v1/code/github/import-token", "want": "other" },
+    { "host": "api.anthropic.com", "call": "GET /v1/environments", "want": "other" },
+    { "host": "api.anthropic.com", "call": "GET /v1/sessions", "want": "other" },
+    { "host": "api.anthropic.com", "call": "GET /api/ws/speech_to_text/voice_stream", "want": "other" },
+    { "host": "api.anthropic.com", "call": "POST /api/oauth/claude_cli/create_api_key", "want": "never" },
+    { "host": "platform.claude.com", "call": "POST /v1/oauth/token/revoke", "want": "auth" },
+    { "host": "platform.claude.com", "call": "GET /oauth/authorize?code=true", "want": "auth" },
+    { "host": "platform.claude.com", "call": "GET /oauth/code/callback", "want": "auth" },
+    { "host": "claude.com", "call": "GET /cai/oauth/authorize?code=true", "want": "auth" },
+    { "host": "claude.ai", "call": "GET /oauth/authorize?code=true", "want": "auth" },
+    { "host": "claude.ai", "call": "GET /oauth/claude-code-client-metadata", "want": "auth" }
+  ],
+  "elsewhere": [
+    "downloads.claude.ai",
+    "raw.githubusercontent.com",
+    "api.github.com",
+    "mcp-proxy.anthropic.com",
+    "http-intake.logs.us5.datadoghq.com"
+  ]
+}

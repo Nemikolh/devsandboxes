@@ -179,6 +179,8 @@ pub struct Upstream {
     pub private: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auth: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass: Vec<Route>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -601,6 +603,8 @@ struct RawUpstreamEntry {
     private: bool,
     #[serde(default)]
     auth: bool,
+    #[serde(default)]
+    pass: Vec<String>,
 }
 
 fn upstreams(raw: Vec<RawUpstream>, mode: Mode) -> Result<Vec<Upstream>> {
@@ -609,9 +613,9 @@ fn upstreams(raw: Vec<RawUpstream>, mode: Mode) -> Result<Vec<Upstream>> {
     }
     let mut out: Vec<Upstream> = Vec::new();
     for (i, entry) in raw.into_iter().enumerate() {
-        let (host, private, auth) = match entry {
-            RawUpstream::Host(host) => (host, false, false),
-            RawUpstream::Entry(e) => (e.host, e.private, e.auth),
+        let (host, private, auth, raw_pass) = match entry {
+            RawUpstream::Host(host) => (host, false, false, Vec::new()),
+            RawUpstream::Entry(e) => (e.host, e.private, e.auth, e.pass),
         };
         check_host(&host).with_context(|| format!("`upstreams[{i}]`"))?;
         if out.iter().any(|u| u.host == host) {
@@ -620,11 +624,32 @@ fn upstreams(raw: Vec<RawUpstream>, mode: Mode) -> Result<Vec<Upstream>> {
         if auth && mode != Mode::Intercept {
             bail!("`upstreams[{i}]`: `auth` is only for `intercept` mode: an auth host is refused on its own connections");
         }
-        out.push(Upstream { host, private, auth });
+        if !auth && !raw_pass.is_empty() {
+            bail!("`upstreams[{i}].pass`: only an `auth` upstream names pass-through routes; the others go by `scopes`");
+        }
+        let pass = pass(&raw_pass).with_context(|| format!("`upstreams[{i}].pass`"))?;
+        out.push(Upstream { host, private, auth, pass });
     }
     if out.iter().filter(|u| u.private).count() > 1 {
         bail!("`upstreams`: at most one upstream is `private`");
     }
+    Ok(out)
+}
+
+fn pass(raw: &[String]) -> Result<Vec<Route>> {
+    let mut out = Vec::new();
+    for s in raw {
+        let route = Route::parse(s)?;
+        match &route {
+            Route::Http { method: Method::Get | Method::Head, path } if route.vars().is_empty() && !path.contains('?') => {}
+            _ => bail!("`{route}`: a pass-through route is a `GET` or `HEAD` of one literal path, no `{{var}}` or query"),
+        }
+        if out.contains(&route) {
+            bail!("`{route}` is listed twice");
+        }
+        out.push(route);
+    }
+    out.sort();
     Ok(out)
 }
 
@@ -2017,6 +2042,31 @@ mod tests {
         let unmarked = parse("example", &unmarked).unwrap();
         assert!(unmarked.pinned.upstreams.iter().all(|u| !u.auth));
         assert_ne!(unmarked.version(), c.version(), "auth is pinned");
+
+        let mut passing = with_auth_host();
+        passing["upstreams"][1]["pass"] = json!(["GET /v1/oauth/hello", "HEAD /ping"]);
+        let p = parse("example", &passing).unwrap();
+        assert_eq!(p.pinned.upstreams[1].pass, [Route::parse("GET /v1/oauth/hello").unwrap(), Route::parse("HEAD /ping").unwrap()]);
+        assert_ne!(p.version(), c.version(), "pass is pinned");
+        assert!(!c.canonical().contains("\"pass\""), "absent: the canonical form doesn't change");
+        assert_eq!(from_canonical(&p.canonical()).unwrap().1, p.pinned);
+        let pass_err = |upstream: usize, pass: Value, want: &str| {
+            let mut v = with_auth_host();
+            v["upstreams"][upstream] = match upstream {
+                0 => json!({ "host": "api.example.com", "pass": pass }),
+                _ => json!({ "host": "auth.example.com", "auth": true, "pass": pass }),
+            };
+            assert_err_of("example", v, want);
+        };
+        pass_err(0, json!(["GET /v1/oauth/hello"]), "`upstreams[0].pass`: only an `auth` upstream names pass-through routes");
+        pass_err(1, json!(["POST /v1/oauth/token"]), "`upstreams[1].pass`: `POST /v1/oauth/token`: a pass-through route is a `GET` or `HEAD`");
+        pass_err(1, json!(["GET /a/{x}"]), "a pass-through route is");
+        pass_err(1, json!(["GET /a?x=1"]), "a pass-through route is");
+        pass_err(1, json!(["GET /a", "GET /a"]), "`GET /a` is listed twice");
+        pass_err(1, json!(["GET a"]), "`upstreams[1].pass`");
+        let mut base_url = cli_value();
+        base_url["upstreams"] = json!([{ "host": "sentry.io", "pass": ["GET /x"] }]);
+        assert_err(base_url, &["`upstreams[0].pass`: only an `auth` upstream"]);
 
         let mut git = with_auth_host();
         git["git"] = json!({ "hosts": ["auth.example.com"] });

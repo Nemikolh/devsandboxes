@@ -133,7 +133,10 @@ login is a paste with `create`.
 A claim version is approved after its review, the version as a tree
 (`View::fold`): ``claim `<kind>` (<mode>)`` with its short version, the
 upstreams (inline when one, else listed; each marked `(private)`,
-`(auth)` or `(private, auth)` as pinned), `scopes` with each scope's route count, its routes under it,
+`(auth)` or `(private, auth)` as pinned, an auth upstream's `pass`
+routes after a `;`: `platform.claude.com (auth; pass GET /v1/oauth/hello)`;
+the diff shows a changed mark or `pass` as the upstream's old line
+removed and its new one added), `scopes` with each scope's route count, its routes under it,
 and `never` (red) with every route no ask or rule opens. `scopes` and
 `never` start folded, showing their first two lines and `… N more`. On
 a terminal the question is a pick (docs/architecture/cli-prompts.md):

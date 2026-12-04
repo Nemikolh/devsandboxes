@@ -40,6 +40,8 @@
 #![cfg_attr(not(unix), allow(dead_code, reason = "off unix nothing serves the broker"))]
 #![allow(clippy::result_large_err, reason = "a `Refusal` is the slow path's value; boxing it would touch every `?`")]
 
+#[cfg(test)]
+mod anthropic_claim;
 #[cfg(unix)]
 pub mod asks;
 #[cfg(unix)]

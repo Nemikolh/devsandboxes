@@ -11,7 +11,8 @@ a call is refused. The design it implements is
 [github-and-sentry-access](../../plans/active/github-and-sentry-access.md)
 (*The claim contract*, *gh*'s *The repo fence*, *Matching*, *Outside the
 fence*, *sentry*, *Sentry's org fence*) and [git-gateway](../../plans/active/git-gateway.md)
-(*The gateway*, "The broker"). What isn't built yet:
+(*The gateway*, "The broker"). The provider claims devsandbox ships
+(`anthropic`) are in [providers](providers.md). What isn't built yet:
 [status](../../status.md#credentials).
 
 Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
@@ -133,10 +134,19 @@ only for a call carrying the phantom). First refusal answers:
    phantom's slot are checked: a `400` in OAuth's shape (`oauth`,
    [Refusals](#refusals)) naming `devsandbox login <kind>`. Another
    claim's or instance's phantom in a slot is still a `leak` (marked in
-   the log, the same `400`). The serve loop reads no body for an auth
-   host before policy, and every refusal it answers there itself (a
-   malformed head, the browser and `Host` guards) takes OAuth's shape
-   too, whatever the claim's `refusal`. Nothing reaches an auth host.
+   the log, the same `400`). The one exception is a route the upstream's
+   `pass` names (`Upstream::pass`: a `GET` or `HEAD` of a literal path,
+   matched by method and path): sent with no query (not even a bare
+   `?`) and no body (no `Transfer-Encoding`, no `Content-Length` but
+   `0`, read from the head), with a strict path and none of the claim's
+   slots holding its own phantom, it goes upstream **uninjected**, as it
+   came; with the phantom it is a `leak`, never injected; with a query or
+   a body it is refused like any other request there. The serve loop
+   reads no body for an auth host before policy, and every refusal it
+   answers there itself (a malformed head, the browser and `Host`
+   guards) takes OAuth's shape too, whatever the claim's `refusal`. Only
+   those bare `pass` requests reach an auth host, never with a
+   credential.
 3. **Strict path** (`route::check_path`): a dot-segment (`.`, `..`), an
    encoded dot (`%2e` in any case, anywhere) or an empty segment (`//`)
    anywhere in the path is a `400`, for every call, phantom or not, so no
@@ -830,8 +840,9 @@ An auth host (an upstream marked `auth`: a provider's authorize, token,
 device, registration or revoke host) is an upstream like any other here:
 on the proxy port, in the member CA's name constraints, admitted and
 terminated. Policy then refuses each of its requests
-([Policy](#policy), step 2), so a sandbox's login or token exchange
-never reaches the provider through the broker.
+([Policy](#policy), step 2) but its `pass` routes (a client's
+connectivity probe), forwarded uninjected, so a sandbox's login or
+token exchange never reaches the provider through the broker.
 
 ### Cache hosts
 

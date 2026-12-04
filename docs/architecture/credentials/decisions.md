@@ -2,7 +2,8 @@
 
 The rules that shape the GitHub credential: how a broad token is granted
 and how the broker fences what any GitHub credential can read, how a
-claim's auth hosts and unscoped routes are refused, and how
+claim's auth hosts and unscoped routes are refused, why provider claims
+ship in devsandbox, and how
 permission requests outlive their daemon, each with why and what was
 rejected.
 
@@ -75,7 +76,11 @@ the claim's `refusal` (the serve loop's own refusals there too), and
 names `devsandbox login <kind>`: logging in happens on the home. The
 marker is pinned, so dropping it is a new version to approve, and an
 upstream marker a build doesn't know fails the claim's canonical form
-rather than being dropped.
+rather than being dropped. The one exception is the routes an auth
+upstream's pinned `pass` names, each a `GET` or `HEAD` of one literal
+path: a request to one with no query and no body is forwarded
+uninjected when no slot holds the claim's phantom, a `leak` when one
+does; with a query or a body it is refused like the rest.
 
 - Why: a token exchange carries no phantom in an inject slot, so before
   this it went upstream uninjected, and a code redeemed there put a real
@@ -84,7 +89,10 @@ rather than being dropped.
   an error code is what RFC 6749 §5.2 has a token endpoint answer, so an
   OAuth client prints `error_description` instead of failing on a body
   it can't read; `unauthorized_client` says the grant isn't open to this
-  client rather than that its code or credentials were bad.
+  client rather than that its code or credentials were bad. `pass`
+  exists for a client's connectivity probe: Claude Code's first start
+  needs a `200` from `platform.claude.com/v1/oauth/hello` or exits; a
+  bodiless read of a fixed path carries no grant.
 - Rejected: forwarding phantom-less auth requests as uninjected ones are
   (the sandbox would hold redeemable tokens); refusing in the claim's own
   shape (an Anthropic or JSON error from a token endpoint is one no OAuth
@@ -93,8 +101,12 @@ rather than being dropped.
   claims (their listeners stand for one API each; a login host there is
   a mode the claim doesn't have); an `auth` git host (git's proxy port
   intercepts only git, so the host's other requests would be tunnelled
-  past the refusal).
-- Code: `credentials::claim::Upstream::auth`, `broker::policy::steps`,
+  past the refusal); for the probe, a synthetic `200` from the broker
+  (it would hide a real outage from the client) or pre-seeding the
+  client's onboarding state so it skips the probe (fragile: a release
+  moves the state); `pass` routes with a `{var}`, a query, a body or a
+  phantom (each could carry a grant).
+- Code: `credentials::claim::Upstream::auth`, `credentials::claim::Upstream::pass`, `broker::policy::steps`,
   `broker::policy::is_auth_host`, `broker::serve::Service::request`,
   `broker::refusal::Refusal::body`
 
@@ -119,6 +131,34 @@ uninjected: a user's own key passes.
   key on a host they share with the broker).
 - Code: `credentials::claim::Other`, `broker::policy::steps`,
   `broker::policy::graphql_scopes`
+
+## Built-in provider claims
+
+The claims for model access (`anthropic` first) ship in devsandbox, one
+per provider, as data in the feature-claim format
+(`credentials::builtin`), parsed by the same `claim::parse` a feature's
+claim takes. Each is an intercept claim on the provider's own hosts,
+OAuth only, its auth hosts refused and every route its scope table
+doesn't name denied.
+
+- Why: two agents in one sandbox (Claude Code and zidane) would both
+  claim the provider's model host in intercept mode, which `run` refuses
+  (one intercept claim per upstream); one claim per provider, owned by
+  devsandbox, is the one both use. The phantom's prefix is the claim's,
+  so it can't differ between agents. `anthropic`'s, `sk-ant-oat01-dsbx_`,
+  starts like a real OAuth access token on purpose: Claude Code takes a
+  token as OAuth by its `sk-ant-oat` prefix. So a scan for token-shaped
+  values (a leak detector, a pasted token's check) must exclude the
+  phantom table first, or it flags every phantom.
+- Rejected: agent features owning provider claims (each would claim the
+  same host, and each feature's copy would be one more version to
+  approve); base-URL mode (any `ANTHROPIC_BASE_URL` off
+  `api.anthropic.com` turns off Claude Code's first-party features,
+  Remote Control among them, and its OAuth URLs can't be pointed
+  elsewhere); a provider's login as code per tool (a claim is data, so a
+  release changing it changes its version).
+- Code: `credentials::builtin::by_kind`, `src/credentials/builtin/anthropic.json`,
+  `broker::anthropic_claim`
 
 ## Revoking
 
