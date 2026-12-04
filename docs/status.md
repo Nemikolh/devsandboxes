@@ -333,6 +333,9 @@ is frozen: no new work on it.
   `_REMOTE_USER` falls back to `root` without reading the image user; no
   BuildKit build contexts. → [images](architecture/instances/images-and-features.md);
   `features::install_order`
+- A command endpoint that closes stdout and fails more than 500 ms later
+  (`EXIT_WAIT`) isn't reported, and its stdout EOF reaches the host up to
+  500 ms late. → [in-container](architecture/helper/in-container.md); `endpoint_server::run_command`
 - `gc` reaps only per-instance bind dirs in the host's bind-dir record:
   dirs created before the record existed, and dirs under a config root
   that was moved or no longer resolves, aren't reaped.
