@@ -17,8 +17,7 @@ use std::time::{Duration, Instant};
 
 use super::intercept::fold;
 use super::policy::percent_encode;
-use crate::credentials::claim::{self, Brokered};
-use crate::credentials::instance::InstanceClaim;
+use crate::credentials::claim::Brokered;
 use crate::credentials::oauth;
 use crate::open::{CALLBACK_KEYS, percent_decode};
 
@@ -97,13 +96,6 @@ pub enum Rewrite {
     Unchanged,
     Brokered { url: String, flow: Flow },
     Refused(String),
-}
-
-pub fn brokered(claims: &[InstanceClaim]) -> Vec<(String, Brokered)> {
-    claims
-        .iter()
-        .filter_map(|c| Some((c.kind.clone(), claim::from_canonical(&c.claim).ok()?.1.brokered?)))
-        .collect()
 }
 
 struct Target<'a> {
@@ -260,6 +252,8 @@ mod tests {
 
     use super::*;
     use crate::credentials::builtin;
+    use crate::credentials::claim;
+    use crate::credentials::instance::{InstanceClaim, brokered};
     use crate::open::loopback_ports;
 
     const CLIENT: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";

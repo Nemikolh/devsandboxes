@@ -116,6 +116,25 @@ pub(super) fn tool_env(
     env.into_iter().filter(|(k, _)| !user_keys.contains(k)).map(|(k, v)| (k.to_string(), v)).collect()
 }
 
+pub(super) fn sandbox_browser<'a>(
+    remote_env: &'a BTreeMap<String, String>,
+    container_env: &'a BTreeMap<String, String>,
+) -> Option<&'a str> {
+    remote_env.get("BROWSER").or_else(|| container_env.get("BROWSER")).map(String::as_str)
+}
+
+pub(super) fn unbrokered_login(brokered: &BTreeSet<&str>, sandbox_browser: Option<&str>) -> Option<String> {
+    if brokered.is_empty() || sandbox_browser.is_none_or(|b| b == crate::devsbd::OPENER) {
+        return None;
+    }
+    let kinds = brokered.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(" or ");
+    Some(format!(
+        "`BROWSER` is set by the sandbox: the {kinds} login an agent opens can't be brokered \
+         (unset it, or set it to {})",
+        crate::devsbd::OPENER
+    ))
+}
+
 pub(crate) fn summary(root_plan: bool, sandbox: Option<&BrowserSandbox>) -> String {
     match sandbox {
         Some(on @ BrowserSandbox::On) => format!("browser sandbox: {}", label(root_plan, on)),
@@ -317,6 +336,49 @@ mod tests {
         );
         assert_eq!(label(false, &BrowserSandbox::On), "on");
         assert_eq!(label(true, &BrowserSandbox::Off("seccomp".into())), "off (seccomp)");
+    }
+
+    #[test]
+    fn a_brokered_login_is_warned_of_only_when_browser_bypasses_the_opener() {
+        let anthropic = BTreeSet::from(["anthropic"]);
+        assert_eq!(unbrokered_login(&anthropic, Some(OPENER)), None);
+        assert_eq!(unbrokered_login(&anthropic, None), None);
+        assert_eq!(
+            unbrokered_login(&anthropic, Some("/usr/bin/firefox")).as_deref(),
+            Some(
+                "`BROWSER` is set by the sandbox: the `anthropic` login an agent opens can't be brokered \
+                 (unset it, or set it to /run/devsandbox/bin/xdg-open)"
+            )
+        );
+        assert_eq!(unbrokered_login(&BTreeSet::new(), Some("/usr/bin/firefox")), None, "no brokered claim");
+        let two = unbrokered_login(&BTreeSet::from(["b", "a"]), Some("")).unwrap();
+        assert!(two.contains("the `a` or `b` login"), "{two}");
+    }
+
+    #[test]
+    fn the_sandboxes_browser_is_its_substituted_value_remote_env_first() {
+        use crate::config::{ContainerEnv, MountContext, substitute};
+        let ctx = MountContext {
+            config_dir: "/cfg",
+            workspace_folder: "/w",
+            workspace_folder_basename: "w",
+            shared_volumes: "/s",
+            instance: "i",
+            container_env: None,
+        };
+        let image = vec![("DSB_BIN".to_string(), "/run/devsandbox/bin".to_string())];
+        let template = BTreeMap::from([("BROWSER".to_string(), "${containerEnv:DSB_BIN}/xdg-open".to_string())]);
+        let container_env = ContainerEnv::resolve(Some(&template), image, "/root".into(), &ctx);
+        let none = BTreeMap::new();
+        assert_eq!(sandbox_browser(&none, &container_env.sandbox), Some(OPENER));
+        assert_eq!(unbrokered_login(&BTreeSet::from(["anthropic"]), sandbox_browser(&none, &container_env.sandbox)), None);
+        let ctx = MountContext { container_env: Some(&container_env), ..ctx };
+        let remote: BTreeMap<String, String> = [("BROWSER", "${containerEnv:DSB_BIN}/other")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), substitute(v, &ctx)))
+            .collect();
+        assert_eq!(sandbox_browser(&remote, &container_env.sandbox), Some("/run/devsandbox/bin/other"));
+        assert_eq!(sandbox_browser(&none, &none), None);
     }
 
     #[test]

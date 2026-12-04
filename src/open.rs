@@ -513,7 +513,7 @@ fn broker_login(
     logins: &Logins,
     log: fn(&str),
 ) -> Result<String, String> {
-    let brokered = logins::brokered(claims);
+    let brokered = crate::credentials::instance::brokered(claims);
     if brokered.is_empty() {
         return Ok(url.to_string());
     }

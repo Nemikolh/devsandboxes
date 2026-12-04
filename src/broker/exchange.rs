@@ -26,6 +26,8 @@ pub const LOGIN_SCOPE: &str = "login";
 
 pub const INVALID_GRANT: &str = "invalid_grant";
 
+pub const NO_FLOW: &str = "no_flow";
+
 const AUTHORIZATION_CODE: &str = "authorization_code";
 
 const FIELDS: [&str; 7] = ["grant_type", "code", "redirect_uri", "client_id", "code_verifier", "state", "expires_in"];
@@ -192,6 +194,15 @@ fn replace<'a>(v: &mut Value, tokens: &[&str], swap: &impl Fn(&str) -> &'a str) 
         Value::Object(map) => map.values_mut().for_each(|v| replace(v, tokens, swap)),
         _ => {}
     }
+}
+
+pub fn no_flow(kind: &str) -> String {
+    format!(
+        "this login wasn't opened through devsandbox's opener (a link copied by hand, or a sandbox `BROWSER` \
+         that bypasses it), or its login expired ({} minutes), the daemon restarted, or the exchange was \
+         already sent; log in again from the page the tool opens, or `devsandbox login {kind}`",
+        super::logins::FLOW_TTL.as_secs() / 60
+    )
 }
 
 pub fn invalid_grant(kind: &str) -> String {

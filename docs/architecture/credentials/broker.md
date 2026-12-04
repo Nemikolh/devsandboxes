@@ -27,9 +27,10 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 `Operation`, `inputs`), `src/broker/intercept.rs`
 (`server_config`, `fold`, `ALPN`), `src/credentials/ca.rs` (`MemberCa`),
 `src/broker/logins.rs` (`Logins`, `Flow`, `rewrite`, `Rewrite`,
-`brokered`, `FLOW_TTL`, `MAX_FLOWS_PER_INSTANCE`),
+`FLOW_TTL`, `MAX_FLOWS_PER_INSTANCE`), `src/credentials/instance.rs`
+(`brokered`),
 `src/broker/exchange.rs` (`check`, `Grant`, `typed`, `account`,
-`answer`, `provider_error`, `invalid_grant`, `MAX_BODY`),
+`answer`, `provider_error`, `invalid_grant`, `no_flow`, `MAX_BODY`),
 `src/broker/route.rs` (`check_path`, `matches`, `Match`, `scope_of`,
 `Matched`, `var_value`, `git_service`, `is_write`), `src/broker/rewrite.rs`
 (`loopback_url`, `location`, `json_fields`, `org_list`, `MAX_REWRITE`),
@@ -901,7 +902,10 @@ A claim with a pinned `brokered` section (`claim::Brokered`; `anthropic`,
 through the host, when the client opens its URL through the helper's
 opener: Claude Code does so through `BROWSER`, which `run` sets to the
 opener when the helper is installed (`commands::run::tool_env`) unless
-the sandbox sets its own.
+the sandbox sets its own; `run` and `rebuild` warn when the helper is
+installed, the instance holds a brokered claim and the sandbox's
+`BROWSER` (substituted) isn't the opener (`tool_env::unbrokered_login`,
+[identity](../instances/identity.md#tool-environment)).
 Without `BROWSER` and a display it opens nothing and only prints the
 URL, whose exchange then has no recorded flow and is refused.
 
@@ -909,7 +913,7 @@ The instance's host prepares every URL the container
 opens (`open::prepare`, [bridges](../helper/bridges.md#opening-urls-kind-open)):
 before routing and before any loopback forward, the instance's claims in
 `state.toml` (each one's pinned copy, `claim::from_canonical`) that carry
-`brokered` are matched (`logins::brokered`) and the URL is checked
+`brokered` are matched (`credentials::instance::brokered`) and the URL is checked
 against them (`logins::rewrite`, pure, the host's verifier passed in from
 `oauth::random`):
 
@@ -975,9 +979,14 @@ The token exchange is the claim's `brokered.token`, intercepted
    `client_id` the claim's, `state` a string, `expires_in` a number of
    seconds. Each failure is a `400` naming the field.
 3. **The flow**: `Logins::take` with the instance's id, the claim's kind
-   and `S256(code_verifier)`. None is a `400` ("this login wasn't opened
-   through devsandbox …: open the link the tool opens, or `devsandbox
-   login <kind>`"), and nothing is sent to the provider.
+   and `S256(code_verifier)`. None is a `400` (`exchange::no_flow`: the
+   login wasn't opened through devsandbox's opener, a link copied by hand
+   or a sandbox `BROWSER` that bypasses it, or its flow expired
+   (`FLOW_TTL`), was lost to a daemon restart or was taken by an exchange
+   already sent; log in again from the page the tool opens, or
+   `devsandbox login <kind>`), and nothing is sent to the provider. Claude Code prints no `error_description`, so the daemon
+   raises the same desktop notice as `invalid_grant` (step 5), coalesced
+   per instance under its own key.
 4. **The swap**: the body is sent to `brokered.token` in the claim's
    encoding with the flow's verifier for `code_verifier`, every other
    field as sent (`Grant::swapped`; JSON re-serialized, a form
@@ -994,8 +1003,8 @@ The token exchange is the claim's `brokered.token`, intercepted
    devsandbox opened (a link copied by hand can't be brokered) or it
    expired; log in again from the page the tool opens, or `devsandbox
    login <kind>`. The `access.log` line's `reason` says the same, and the
-   daemon raises a desktop notice (`credentials`) through the popups'
-   rate limit, coalesced per instance.
+   daemon raises a desktop notice (`credentials`, `Service::notice_login`)
+   through the popups' rate limit, coalesced per instance.
 6. **Tokens** open a login request ([Permission requests](#permission-requests)):
    the key's credential the target, scope `login`, the account the
    claim's `brokered.account` fields name in the token response

@@ -825,6 +825,12 @@ pub(crate) fn materialize(
     );
     notes::line(tool_env::summary(root_plan, browser_sandbox.as_ref()));
     if devsbd_arch.is_some() {
+        let brokered = crate::credentials::instance::brokered(&wired.claims);
+        let kinds = brokered.iter().map(|(kind, _)| kind.as_str()).collect();
+        let browser = tool_env::sandbox_browser(&remote_env, &container_env.sandbox);
+        if let Some(why) = tool_env::unbrokered_login(&kinds, browser) {
+            notes::warn(why);
+        }
         cgroup::warn_if_outside(&container);
     }
     let workspace_file = write_workspace_file(

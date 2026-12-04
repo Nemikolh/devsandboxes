@@ -66,6 +66,13 @@ pub fn git_hosts(claims: &[InstanceClaim]) -> Vec<String> {
     claims.iter().flat_map(|c| c.git_hosts.iter().cloned()).collect()
 }
 
+pub fn brokered(claims: &[InstanceClaim]) -> Vec<(String, claim::Brokered)> {
+    claims
+        .iter()
+        .filter_map(|c| Some((c.kind.clone(), claim::from_canonical(&c.claim).ok()?.1.brokered?)))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Listener {

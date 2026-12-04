@@ -15,7 +15,8 @@ Code: `src/runtime/identity.rs` (`Identity`, `Accounts`, `plan`, `Plan`,
 `src/config.rs` (`SandboxProperties::identity`, `SandboxProperties::userns`),
 `src/runtime/seccomp.rs` (`profile`, `ensure_file`),
 `src/commands/run/tool_env.rs` (`check_argv`, `root_plan`,
-`browser_sandbox`, `tool_env`, `summary`), `src/commands/run/facts.rs`
+`browser_sandbox`, `tool_env`, `summary`, `sandbox_browser`,
+`unbrokered_login`), `src/commands/run/facts.rs`
 (`image_facts`, `accounts`, `home`), `src/devsbd.rs` (`BROWSER_WRAPPER`),
 `src/commands/inspect.rs` (`browser_line`), `devsbd/src/identity.rs`,
 `devsbd/src/userns.rs`, `devsbd/src/browser.rs`.
@@ -170,6 +171,16 @@ on`, `browser sandbox: on (through /run/devsandbox/bin/chrome)` on a root
 plan, `browser sandbox: off (<why>); sandbox-off knobs set`, or, when
 the verdict is unknown, `browser sandbox: off (unknown: the userns check
 didn't run); sandbox-off knobs set`.
+
+A brokered login's front channel goes through the host only when the
+client opens it through the opener
+([broker](../credentials/broker.md#brokered-login)), so when the helper
+is installed, the instance holds a brokered claim
+(`credentials::instance::brokered`) and the sandbox's own `BROWSER`
+(`tool_env::sandbox_browser`: the substituted `remoteEnv` value, else
+the `containerEnv` one) is anything but `devsbd::OPENER`, `run` and
+`rebuild` warn that its login can't be brokered
+(`tool_env::unbrokered_login`): unset `BROWSER`, or set it to the opener.
 
 ### The browser wrapper
 

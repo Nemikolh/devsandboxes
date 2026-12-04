@@ -784,14 +784,9 @@ impl Service {
         let grant = exchange::check(body, b.body, b, kind)?;
         let challenge = oauth::pkce_challenge(grant.verifier());
         let Some(flow) = self.logins.take(&caller.instance_id, kind, &challenge) else {
-            return Err(Refusal::new(
-                400,
-                "refused",
-                format!(
-                    "this login wasn't opened through devsandbox (no recorded flow for its `code_verifier`): \
-                     open the link the tool opens, or `devsandbox login {kind}`"
-                ),
-            ));
+            let why = exchange::no_flow(kind);
+            self.notice_login(caller, exchange::NO_FLOW, &why);
+            return Err(Refusal::new(400, "refused", why));
         };
         let http = self.tokens.as_ref().map_err(|why| Refusal::new(502, "error", why.clone()))?;
         let unavailable = |why: String| Refusal { retry_after_secs: Some(TOKEN_ENDPOINT_RETRY_AFTER_SECS), ..Refusal::new(503, "error", why) };
@@ -806,8 +801,9 @@ impl Service {
                 line.verdict = "refused".into();
                 line.reason = Some(match e.code.as_str() {
                     exchange::INVALID_GRANT => {
-                        self.notice_invalid_grant(caller, kind);
-                        exchange::invalid_grant(kind)
+                        let why = exchange::invalid_grant(kind);
+                        self.notice_login(caller, exchange::INVALID_GRANT, &why);
+                        why
                     }
                     code => format!("the `{kind}` token endpoint answered `{}`", crate::open::printable(code)),
                 });
@@ -930,12 +926,12 @@ impl Service {
         Ok(phantom)
     }
 
-    fn notice_invalid_grant(&self, caller: &Caller, kind: &str) {
+    fn notice_login(&self, caller: &Caller, key: &str, why: &str) {
         let now = std::time::Instant::now();
-        let shown = self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&caller.instance_id, Some(exchange::INVALID_GRANT), now);
+        let shown = self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&caller.instance_id, Some(key), now);
         if shown {
             let instance = crate::open::printable(&caller.instance);
-            (self.notify)("credentials", &format!("{instance}: {}", exchange::invalid_grant(kind)));
+            (self.notify)("credentials", &format!("{instance}: {why}"));
         }
     }
 

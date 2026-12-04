@@ -1242,14 +1242,26 @@ fn a_new_brokered_login_is_named_on_the_home_or_denied_with_nothing_stored() {
 #[test]
 fn an_exchange_with_no_recorded_flow_is_refused_and_never_forwarded() {
     let (port, seen) = upstream_server(token_endpoint);
-    let (rig, _) = login_rig("login-no-flow", port, Home::new());
+    let (rig, shown) = login_rig("login-no-flow", port, Home::new());
     let a = exchange_call(&rig, "the-code");
     assert_eq!(a.status, 400, "{a:?}");
     let v = a.json();
     assert_eq!(v["error"], "unauthorized_client");
     let d = v["error_description"].as_str().unwrap();
     assert!(d.contains("this login wasn't opened through devsandbox") && d.contains("devsandbox login anthropic"), "{d}");
+    {
+        let shown = shown.lock().unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].0, "credentials");
+        let body = &shown[0].1;
+        assert!(body.starts_with("web-1: this login wasn't opened through devsandbox's opener"), "{body}");
+        assert!(body.contains("a sandbox `BROWSER` that bypasses it") && body.contains("expired (10 minutes)"), "{body}");
+        assert!(body.contains("devsandbox login anthropic") && !body.contains("code_verifier"), "{body}");
+    }
     let mut c = rig.intercept_to("platform.claude.com", 443, Some("platform.claude.com"), &[b"http/1.1"]).unwrap();
+    let again = c.call("POST", TOKEN_PATH, "Content-Type: application/json\r\n", &code_exchange("the-code"));
+    assert_eq!(again.status, 400, "{again:?}");
+    assert_eq!(shown.lock().unwrap().len(), 1, "coalesced per instance");
     let refresh = br#"{"grant_type":"refresh_token","refresh_token":"sk-ant-ort01-x","client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e"}"#;
     let a = c.call("POST", TOKEN_PATH, "Content-Type: application/json\r\n", refresh);
     assert!(a.json()["error_description"].as_str().unwrap().contains("a `refresh_token` grant"), "{a:?}");
@@ -1257,7 +1269,8 @@ fn an_exchange_with_no_recorded_flow_is_refused_and_never_forwarded() {
     assert!(a.json()["error_description"].as_str().unwrap().contains("isn't `application/json`"), "{a:?}");
     assert!(seen.lock().unwrap().is_empty(), "the token endpoint is never called");
     assert!(rig.service.asks().pending().is_empty());
-    let log = rig.log(3);
+    assert_eq!(shown.lock().unwrap().len(), 1, "a malformed exchange raises no notice");
+    let log = rig.log(4);
     assert!(log.iter().all(|l| l["verdict"] == "refused" && l["scope"] == "login"), "{log:?}");
 }
 
@@ -1283,6 +1296,25 @@ fn a_providers_invalid_grant_is_explained_and_noticed() {
     no_secrets_in(&serde_json::to_string(&log).unwrap());
     assert_eq!((log[0]["verdict"].as_str(), log[0]["status"].as_u64()), (Some("refused"), Some(400)));
     assert!(log[0]["reason"].as_str().unwrap().contains("a link copied by hand can't be brokered"), "{}", log[0]);
+}
+
+#[test]
+fn an_invalid_grant_notice_doesnt_swallow_a_no_flow_one_and_the_instance_is_escaped() {
+    let (port, _) = upstream_server(token_endpoint);
+    let (rig, shown) = login_rig("login-notices", port, Home::new());
+    opened_flow(&rig);
+    assert_eq!(exchange_call(&rig, "expired").json()["error"], "invalid_grant");
+    assert_eq!(exchange_call(&rig, "expired").json()["error"], "unauthorized_client", "its flow was taken");
+    {
+        let shown = shown.lock().unwrap();
+        let bodies: Vec<&str> = shown.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        assert!(bodies[0].starts_with("web-1: the provider refused the login's code"), "{bodies:?}");
+        assert!(bodies[1].starts_with("web-1: this login wasn't opened through devsandbox's opener"), "{bodies:?}");
+    }
+    let caller = Caller { instance: "web\u{1b}[2J-2".into(), instance_id: "web-2-id".into() };
+    rig.service.notice_login(&caller, exchange::NO_FLOW, "why");
+    assert_eq!(shown.lock().unwrap().last().unwrap().1, "web\\u{1b}[2J-2: why");
 }
 
 #[test]

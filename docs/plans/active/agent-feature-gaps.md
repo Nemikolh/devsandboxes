@@ -98,8 +98,8 @@ of the same hook, features in install order.
 ## Step 4: a brokered login without the opener
 
 - `run` warns when the instance's wired claims include a brokered one
-  (`broker::logins::brokered`) and the sandbox sets `BROWSER` to anything
-  but `devsbd::OPENER` (near `commands/run/mod.rs` ~:813-826,
+  (`credentials::instance::brokered`), the helper is installed and the
+  sandbox's substituted `BROWSER` is anything but `devsbd::OPENER` (near `commands/run/mod.rs` ~:813-826,
   `notes::warn`): its login can't be brokered; unset it or point it at
   the opener.
 - The exchange's no-flow refusal (`Service::redeem`,
