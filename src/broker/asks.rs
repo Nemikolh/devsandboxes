@@ -77,7 +77,6 @@ pub struct LoginAsk {
     pub note: Option<String>,
 }
 
-#[allow(dead_code, reason = "the brokered token exchange waits on a login request")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginAnswer {
     Once { name: Option<String> },
@@ -492,7 +491,6 @@ impl Registry {
         self.wait_named(ticket).map(|(a, _)| a)
     }
 
-    #[allow(dead_code, reason = "the brokered token exchange waits on a login request")]
     pub fn wait_login(&self, ticket: Ticket) -> Option<LoginAnswer> {
         self.wait_named(ticket).map(|(a, name)| match a {
             Answer::Once => LoginAnswer::Once { name },

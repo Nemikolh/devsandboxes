@@ -27,8 +27,12 @@ limitation means editing this file in the same commit.
   broker. Built: the `anthropic` provider claim (step 1: auth hosts
   refused, deny by default, a feature can wire it, `devsandbox login
   anthropic` with a pasted `setup-token`); the claude-code and zidane
-  features wiring it are still to do, outside this repo. Next: the
-  brokered login (step 2), the tool's own login going through the host.
+  features wiring it are still to do, outside this repo. Brokered login
+  (step 2) in progress: the opener's rewrite and recorded flows, the
+  login request, and the token exchange through the broker (the host's
+  verifier, confirmed on the home, stored, answered with the phantom)
+  are built. Next: a phantom refresh token returned at the exchange, and
+  the home's renewal posting in the claim's body encoding.
   → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
 
 
@@ -436,6 +440,16 @@ is frozen: no new work on it.
   sandbox's to redeem; only `devsandbox login <kind>` keeps the front
   channel off the sandbox.
   → [broker](architecture/credentials/broker.md#brokered-login); `broker::logins::rewrite`
+- Until refresh grants are brokered, a brokered login's answer carries
+  no `refresh_token`: a client keeping its tokens in a file (Claude
+  Code's `.credentials.json`, not `CLAUDE_CODE_OAUTH_TOKEN`) must log in
+  again when its access token expires, while the home keeps renewing the
+  real token behind the phantom.
+  → [broker](architecture/credentials/broker.md#brokered-login); `broker::exchange::answer`
+- A Console login brokered from Claude Code isn't usable: its API key
+  comes from `create_api_key`, a `never` route of the `anthropic` claim;
+  only a claude.ai login is.
+  → [providers](architecture/credentials/providers.md#anthropic)
 - `login --org` names the orgs of a new credential only: an existing
   one's `orgs` is edited by hand in `credentials.toml`.
   → [credentials CLI](reference/credentials-cli.md#credentialstoml); `commands::login::login_at`

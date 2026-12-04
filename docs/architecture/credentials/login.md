@@ -20,7 +20,8 @@ Code: `src/credentials/oauth/mod.rs` (`Http`, `parse_token_reply`,
 `src/credentials/store.rs` (`Record`, `OAuthToken`, `Store::renew`),
 `src/commands/login.rs` (`obtain`, `create_url`, `check_request`,
 `credentialed`, `read_check`, `check_token`, `org_slugs`, `check_org`,
-`read_org`, `Flows`, `login_profile`).
+`read_org`, `Flows`, `login_profile`), `src/credentials/home.rs`
+(`store_login`, `Login`, `Expect`, `Approve`).
 
 ## The endpoints
 
@@ -163,7 +164,24 @@ seconds, the scope granted, and what a refresh needs: `token_url` and the
 none, leaving the app to the home, and then `login` requires
 `--client-id`). `login` stores it as
 `Record::OAuth`, replacing the credential's record whole, and clears the
-entry's `broken` mark and `expires_at` (the record carries its own). The broker renews the token with the refresh token
+entry's `broken` mark and `expires_at` (the record carries its own).
+
+Every login, `login`'s and a sandbox's brokered one
+([broker](broker.md#brokered-login)), is stored by `home::store_login`:
+the version to record checked first (a built-in's must be the shipped
+one), then under `credentials.toml`'s lock the entry (`Expect`: a new
+credential, as the login found it, must still be absent, a replaced
+one still there, else nothing is stored and the login is to be run
+again; an existing entry of another kind refuses), then the record is
+put in the store, then the entry made
+(`login`'s `--profile`, `--broad` and `--org`; a brokered one's
+instance profile) or kept, `broken` cleared, `expires_at` set (a pasted
+token's checked expiry, else none), and the claim version recorded
+(`Approve`: a feature's approved, a built-in's through
+`home::record_builtin`). A refused entry leaves the store as it was. A
+brokered login's record is the provider's token set with the claim's
+`brokered.token` and `clientId`, the real refresh token included; the
+sandbox's tool gets the instance's phantom and no refresh token. The broker renews the token with the refresh token
 ahead of expiry and after a 401, storing a rotated refresh token with it
 ([broker](broker.md#renewal), `oauth::refresh`).
 

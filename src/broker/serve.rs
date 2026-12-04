@@ -17,7 +17,11 @@
 //! injected batch's response has its transfers put behind handles on the
 //! instance's LFS listener ([`super::lfs`]), whose connections this serves
 //! too: each request's handle forwarded to its stored `href` with its
-//! stored header. Every request leaves one `access.log` line.
+//! stored header. A brokered claim's token exchange ([`Action::Exchange`])
+//! is the broker's own call ([`super::exchange`]): its body read after
+//! policy, checked, sent with the recorded flow's verifier, the tokens held
+//! for a login request and stored before the tool gets the phantom. Every
+//! request leaves one `access.log` line.
 //!
 //! A drain ([`Broker::drain`], the daemon's lame duck) closes every
 //! connection waiting between requests; a request in flight is answered
@@ -68,7 +72,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use anyhow::{Context as _, Result, bail};
 use rustls::{ServerConnection, StreamOwned};
 
-use super::asks::{self, Ask, AskKey, Grants, Registry};
+use super::asks::{self, Ask, AskKey, Grants, LoginAnswer, LoginAsk, Registry};
+use super::exchange;
 use super::logins::Logins;
 use super::audit::{Audit, Line};
 use super::body::{BodyReader, ChunkedWriter};
@@ -85,10 +90,10 @@ use crate::credentials::ca::{Leaf, MemberCa};
 use crate::credentials::claim::{self, Refusal as Shape, Slot};
 use crate::credentials::home::{self, Home};
 use crate::credentials::instance;
-use crate::credentials::oauth::Http;
+use crate::credentials::oauth::{self, Http};
 use crate::credentials::oauth::refresh::{self, Failure, Fresh, Refreshed, Renewer};
 use crate::credentials::tokens::{self, Notices};
-use crate::credentials::store::OAuthToken;
+use crate::credentials::store::{OAuthToken, Record};
 use crate::devsbd::bridge::{Broker, Caller};
 use crate::devsbd::proto::ProxyHeader;
 use crate::state::{Instance, State};
@@ -126,7 +131,6 @@ pub struct Service {
     notify: Notify,
     popups: Mutex<crate::devsbd::desktop::RateLimit>,
     asks: Arc<Registry>,
-    #[allow(dead_code, reason = "the brokered token exchange takes its flows, not built yet")]
     logins: Arc<Logins>,
     lulls: Mutex<Lulls>,
 }
@@ -613,6 +617,7 @@ impl Service {
                 self.forward(&head, header, Via::Stripped(&slot, private), &cx, pre, conn, &mut line)
             }
             Action::Ask(_) => unreachable!("a held call is decided again until it isn't an ask"),
+            Action::Exchange(x) => self.exchange(caller, &head, &x, &cx, conn, &mut line),
             Action::Inject(inj) => {
                 let (pre, introspection) = match (&inj.read_fence, marked) {
                     (None, _) => (pre, None),
@@ -694,6 +699,218 @@ impl Service {
         let shown = self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&ask.key.instance_id, None, now);
         if shown {
             (self.notify)("permission request", &request_popup(ask, id));
+        }
+    }
+
+    fn exchange(
+        &self,
+        caller: &Caller,
+        head: &RequestHead,
+        x: &policy::Exchange,
+        cx: &Context,
+        conn: &mut Conn,
+        line: &mut Line,
+    ) -> io::Result<bool> {
+        let shape = cx.shape.as_ref();
+        let named = |r: Refusal| Refusal { credential: cx.credential.clone(), scope: cx.scope.clone(), ..r };
+        let encoding = x.brokered.body;
+        let unread = if head::header(&head.headers, "content-encoding").is_some() {
+            Some("a token exchange with a `Content-Encoding`".to_string())
+        } else if !exchange::typed(head::header(&head.headers, "content-type"), encoding) {
+            Some(format!("a token exchange that isn't `{}`", encoding.media_type()))
+        } else if matches!(head.framing, Framing::Length(n) if n > exchange::MAX_BODY) {
+            Some(format!("a token exchange body over {} bytes", exchange::MAX_BODY))
+        } else {
+            None
+        };
+        if let Some(why) = unread {
+            self.refuse(conn.get_mut(), &named(Refusal::new(400, "refused", why)), shape, true, line)?;
+            return Ok(false);
+        }
+        if head.expect_continue {
+            conn.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            conn.get_mut().flush()?;
+        }
+        let mut body = Vec::new();
+        let mut reader = BodyReader::new(&mut *conn, head.framing);
+        if let Err(e) = (&mut reader).take(exchange::MAX_BODY + 1).read_to_end(&mut body) {
+            let Some(why) = super::refusal(&e) else { return Err(e) };
+            self.refuse(conn.get_mut(), &named(Refusal::new(why.status(), "refused", why.to_string())), shape, true, line)?;
+            return Ok(false);
+        }
+        if body.len() as u64 > exchange::MAX_BODY {
+            let r = Refusal::new(400, "refused", format!("a token exchange body over {} bytes", exchange::MAX_BODY));
+            self.refuse(conn.get_mut(), &named(r), shape, true, line)?;
+            return Ok(false);
+        }
+        let redeemed = self.redeem(caller, head, x, cx, &body, line);
+        let keep = head.keep_alive() && !self.draining();
+        let w = conn.get_mut();
+        let (status, out) = match redeemed {
+            Ok(Redeemed::Tokens(out)) => (200, out),
+            Ok(Redeemed::Provider(status, out)) => (status, out),
+            Err(r) => {
+                let r = Refusal { credential: r.credential.or_else(|| cx.credential.clone()), scope: cx.scope.clone(), ..r };
+                if line.request.is_none() {
+                    line.request = r.request.clone();
+                }
+                self.refuse(w, &r, shape, !keep, line)?;
+                return Ok(keep);
+            }
+        };
+        line.status = status;
+        self.audit.write(line);
+        let headers = [
+            Header { name: "Content-Type".into(), value: b"application/json".to_vec() },
+            Header { name: "Cache-Control".into(), value: b"no-store".to_vec() },
+            Header { name: "Content-Length".into(), value: out.len().to_string().into_bytes() },
+        ];
+        w.write_all(&status_head(status, b"", &headers, keep, head.version == Version::Http10))?;
+        w.write_all(&out)?;
+        Ok(keep)
+    }
+
+    fn redeem(
+        &self,
+        caller: &Caller,
+        head: &RequestHead,
+        x: &policy::Exchange,
+        cx: &Context,
+        body: &[u8],
+        line: &mut Line,
+    ) -> Result<Redeemed, Refusal> {
+        let kind = cx.kind.as_deref().unwrap_or_default();
+        let b = &x.brokered;
+        let grant = exchange::check(body, b.body, b, kind)?;
+        let challenge = oauth::pkce_challenge(grant.verifier());
+        let Some(flow) = self.logins.take(&caller.instance_id, kind, &challenge) else {
+            return Err(Refusal::new(
+                400,
+                "refused",
+                format!(
+                    "this login wasn't opened through devsandbox (no recorded flow for its `code_verifier`): \
+                     open the link the tool opens, or `devsandbox login {kind}`"
+                ),
+            ));
+        };
+        let http = self.tokens.as_ref().map_err(|why| Refusal::new(502, "error", why.clone()))?;
+        let unavailable = |why: String| Refusal { retry_after_secs: Some(TOKEN_ENDPOINT_RETRY_AFTER_SECS), ..Refusal::new(503, "error", why) };
+        let url = self.via_authority(&b.token);
+        let (status, content_type, reply) = http
+            .post_encoded(&url, b.body, &grant.swapped(&flow.verifier))
+            .map_err(|e| unavailable(format!("cannot exchange the `{kind}` login's code: {e:#}")))?;
+        let set = match oauth::parse_token_reply(status, content_type.as_deref(), &reply) {
+            Err(e) => return Err(Refusal::new(502, "error", format!("the `{kind}` login's code exchange: {e:#}"))),
+            Ok(oauth::Reply::Error(e)) => {
+                let (status, out) = exchange::provider_error(status, &e, kind, &flow.verifier);
+                line.verdict = "refused".into();
+                line.reason = Some(match e.code.as_str() {
+                    exchange::INVALID_GRANT => {
+                        self.notice_invalid_grant(caller, kind);
+                        exchange::invalid_grant(kind)
+                    }
+                    code => format!("the `{kind}` token endpoint answered `{}`", crate::open::printable(code)),
+                });
+                return Ok(Redeemed::Provider(status, out));
+            }
+            Ok(oauth::Reply::Token(set)) => set,
+        };
+        let fields = oauth::fields(content_type.as_deref(), &reply).unwrap_or_default();
+        let account = exchange::account(&fields, &b.account);
+        let ask = Ask {
+            key: AskKey {
+                instance_id: caller.instance_id.clone(),
+                credential: x.credential.clone(),
+                scope: exchange::LOGIN_SCOPE.to_string(),
+                repo: None,
+                presence: None,
+            },
+            instance: caller.instance.clone(),
+            sandbox: x.sandbox.clone(),
+            kind: kind.to_string(),
+            method: head.method.clone(),
+            route: route::path_only(head.target.path()).to_string(),
+            hold: std::time::Duration::from_secs(b.hold.into()),
+            login: Some(LoginAsk { account: account.clone(), new: x.new, note: x.note.clone() }),
+        };
+        let ticket = self.asks.ask(&ask)?;
+        let id = ticket.id().to_string();
+        line.request = Some(id.clone());
+        if ticket.opened() {
+            let now = std::time::Instant::now();
+            if self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&caller.instance_id, None, now) {
+                (self.notify)("login request", &exchange::login_popup(&caller.instance, &x.credential, &account, &id));
+            }
+        }
+        let answer = self.asks.wait_login(ticket);
+        let released = answer.is_none() && self.asks.draining();
+        line.decided = Some(match &answer {
+            Some(LoginAnswer::Once { .. }) => "once",
+            Some(LoginAnswer::Deny) => "deny",
+            None if released => "drain",
+            None => "timeout",
+        });
+        let requested = |r: Refusal| Refusal { request: Some(id.clone()), ..r };
+        let name = match answer {
+            Some(LoginAnswer::Once { name }) => name.unwrap_or_else(|| x.credential.clone()),
+            Some(LoginAnswer::Deny) => {
+                return Err(requested(Refusal {
+                    oauth_error: Some("access_denied"),
+                    ..Refusal::new(400, "denied", format!("denied on the home (request {id})"))
+                }));
+            }
+            None if released => {
+                return Err(asks::released(
+                    &id,
+                    format!("the login wasn't confirmed before devsandbox's daemon restarted (request {id}): log in again"),
+                ));
+            }
+            None => {
+                return Err(requested(Refusal::new(
+                    400,
+                    "pending",
+                    format!("the login wasn't confirmed within {} s (request {id}): log in again", b.hold),
+                )));
+            }
+        };
+        let tokens: Vec<String> =
+            [Some(&set.access_token), set.refresh_token.as_ref()].into_iter().flatten().map(|t| t.expose().to_string()).collect();
+        let record = Record::OAuth(set.into_record(&b.token, &b.client_id, Instance::now()));
+        let login = home::Login {
+            kind,
+            fresh: home::Entry::new(kind, x.profiles.clone()),
+            expect: if x.new { home::Expect::New } else { home::Expect::Replace },
+            expires_at: None,
+            approve: x.builtin.as_deref().map_or(home::Approve::Nothing, home::Approve::Builtin),
+        };
+        if let Err(e) = home::store_login(&self.data, &name, &record, login) {
+            return Err(requested(Refusal {
+                credential: Some(name),
+                ..Refusal::refused(format!("the login wasn't stored, its tokens dropped: {e:#}"))
+            }));
+        }
+        line.credential = Some(name.clone());
+        line.verdict = "allow".into();
+        line.reason = Some(format!("stored as credential `{name}`"));
+        let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        Ok(Redeemed::Tokens(exchange::answer(fields, &x.phantom, &tokens, &flow.verifier)))
+    }
+
+    fn notice_invalid_grant(&self, caller: &Caller, kind: &str) {
+        let now = std::time::Instant::now();
+        let shown = self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&caller.instance_id, Some(exchange::INVALID_GRANT), now);
+        if shown {
+            let instance = crate::open::printable(&caller.instance);
+            (self.notify)("credentials", &format!("{instance}: {}", exchange::invalid_grant(kind)));
+        }
+    }
+
+    fn via_authority(&self, url: &str) -> String {
+        let rest = url.strip_prefix("https://").unwrap_or(url);
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        match self.authorities.get(host) {
+            Some(authority) => format!("https://{authority}{path}"),
+            None => url.to_string(),
         }
     }
 
@@ -1223,6 +1440,11 @@ fn transfer_secrets(e: &lfs::Entry) -> Secrets {
     let values = e.headers.iter().filter(|(name, _)| !PLAIN_FIELDS.iter().any(|p| name.eq_ignore_ascii_case(p)));
     let query = e.href.split_once('?').map(|(_, q)| q.as_bytes().to_vec());
     Secrets::new(values.map(|(_, v)| v.as_bytes().to_vec()).chain(query))
+}
+
+enum Redeemed {
+    Tokens(Vec<u8>),
+    Provider(u16, Vec<u8>),
 }
 
 enum Via<'a> {

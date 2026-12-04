@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::broker::head::{self, Header};
 use crate::broker::upstream::{Body, Request, Upstream};
+use crate::credentials::claim;
 use crate::credentials::store::{OAuthToken, Secret};
 
 const MAX_REPLY: u64 = 64 * 1024;
@@ -107,7 +108,7 @@ pub enum Reply {
     Error(OAuthError),
 }
 
-fn fields(content_type: Option<&str>, body: &[u8]) -> Result<Map<String, Value>> {
+pub fn fields(content_type: Option<&str>, body: &[u8]) -> Result<Map<String, Value>> {
     let ct = content_type.unwrap_or_default().to_ascii_lowercase();
     if ct.starts_with("application/x-www-form-urlencoded") {
         let text = std::str::from_utf8(body).context("a form reply isn't UTF-8")?;
@@ -185,13 +186,16 @@ impl Http {
     }
 
     fn post(&self, url: &str, form: &[(&str, &str)]) -> Result<(u16, Option<String>, Vec<u8>)> {
-        let body = form_encode(form);
+        self.post_encoded(url, claim::Body::Form, form_encode(form).as_bytes())
+    }
+
+    pub fn post_encoded(&self, url: &str, encoding: claim::Body, body: &[u8]) -> Result<(u16, Option<String>, Vec<u8>)> {
         let headers = [
             Header { name: "Accept".into(), value: b"application/json".to_vec() },
-            Header { name: "Content-Type".into(), value: b"application/x-www-form-urlencoded".to_vec() },
+            Header { name: "Content-Type".into(), value: encoding.media_type().into() },
             Header { name: "User-Agent".into(), value: USER_AGENT.into() },
         ];
-        let mut reader = body.as_bytes();
+        let mut reader = body;
         let resp = self
             .upstream
             .send(Request {

@@ -5,7 +5,8 @@
 //! Every `scope` call is injected, every `other` one refused under
 //! `other: deny`, every `never` one refused as `never`, every `auth` one
 //! refused as an auth host, every `pass` one forwarded uninjected without
-//! the phantom and refused with it; a call the turn needs must be a
+//! the phantom and refused with it, every `exchange` one (the claim's
+//! `brokered.token`) brokered as a login's token exchange; a call the turn needs must be a
 //! `scope` or `pass` one, every scoped route is some `scope` call's (the
 //! table names nothing the client wasn't seen to call), and no scoped
 //! route may be shadowed by another scope's.
@@ -91,6 +92,9 @@ fn every_claude_code_call_is_decided_as_the_claim_means() {
             ("never", Action::Refuse(r)) => r.reason.contains("is a `never` route"),
             ("auth", Action::Refuse(r)) => {
                 r.status == 400 && o.context.shape == Some(claim::Refusal::Oauth {}) && r.reason.contains("is an auth host")
+            }
+            ("exchange", Action::Exchange(x)) => {
+                x.credential == "claude" && !x.new && x.brokered.token == format!("https://{}{}", c.host, c.call.split_once(' ').unwrap().1)
             }
             ("pass", Action::Refuse(r)) => {
                 r.verdict == "leak"

@@ -14,7 +14,13 @@
 //!    another claim or instance in a slot marked a leak; but a route its
 //!    `pass` names (a `GET` or `HEAD`), which goes upstream uninjected when
 //!    it has no query and no body, its path is strict and no slot holds
-//!    the claim's own phantom (one that does is a leak);
+//!    the claim's own phantom (one that does is a leak); and a `POST`
+//!    without a query to its `brokered.token`, which is
+//!    [`Action::Exchange`] (`super::exchange`): the target credential
+//!    resolved as in step 5, none naming a new one (`access.<kind>.credential`,
+//!    else the kind; refused when that name is taken), the approved copy as
+//!    in step 6 (a new one's: the built-in this devsandbox ships), whose
+//!    `brokered` rules from there;
 //! 3. the path is strict ([`route::check_path`]), whatever comes next, so
 //!    nothing an upstream would resolve differently is ever forwarded;
 //! 4. the phantom, looked for only in inject slots: any other claim's
@@ -112,7 +118,8 @@ use super::refusal::Refusal;
 use super::route::{self, Scoped};
 use crate::config::Access;
 use crate::credentials::answers::{Kind, Remembered};
-use crate::credentials::claim::{self, Mode, Pinned, Refusal as Shape, Slot};
+use super::exchange;
+use crate::credentials::claim::{self, Brokered, Mode, Pinned, Refusal as Shape, Slot};
 use crate::credentials::fence;
 use crate::credentials::home::{self, Home};
 use crate::credentials::instance::{self, InstanceClaim};
@@ -187,6 +194,19 @@ pub enum Action {
     Inject(Box<Injection>),
     Outside { slot: Slot, private: bool },
     Ask(Box<Ask>),
+    Exchange(Box<Exchange>),
+}
+
+#[derive(Debug)]
+pub struct Exchange {
+    pub credential: String,
+    pub new: bool,
+    pub profiles: Option<Vec<String>>,
+    pub brokered: Brokered,
+    pub builtin: Option<String>,
+    pub note: Option<String>,
+    pub phantom: String,
+    pub sandbox: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,13 +383,12 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
             }
             return Ok(Action::Uninjected { private: up.private });
         }
-        let kind = &own.kind;
-        return Err(Refusal::new(
-            400,
-            "refused",
-            format!("`{upstream}` is an auth host of the `{kind}` claim: no login or token exchange from the sandbox goes through, log in on the home"),
-        )
-        .todo(format!("devsandbox login {kind}")));
+        let token_url = format!("https://{upstream}{path}");
+        let exchanges = |b: &Brokered| head.method == "POST" && !path.contains('?') && b.token == token_url;
+        if own_claim.brokered.as_ref().is_some_and(exchanges) {
+            return exchange(inst, key, own, &token_url, sources, cx);
+        }
+        return Err(auth_host_refusal(upstream, &own.kind));
     }
 
     let head = call.head;
@@ -389,15 +408,10 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     };
 
     let kind = own.kind.as_str();
-    let access = sources
-        .access(inst, kind)
-        .map_err(|e| Refusal::new(503, "error", format!("cannot read the instance's config: {e:#}")))?
-        .unwrap_or_default();
-    let home = sources.home().map_err(|e| Refusal::new(503, "error", format!("{e:#}")))?;
+    let (access, home) = read_sources(sources, inst, kind)?;
     let profile = inst.profile.as_deref();
-    let (name, entry) = match home::resolve(&home, kind, access.credential.as_deref(), profile) {
-        Err(e) => return Err(Refusal::refused(format!("{e:#}"))),
-        Ok(None) => {
+    let (name, entry) = match resolved(&home, kind, &access, profile)? {
+        None => {
             let to = match (&access.credential, profile) {
                 (Some(named), _) => format!("named `{named}` (`access.{kind}.credential`)"),
                 (None, Some(p)) => format!("granted to profile `{p}`"),
@@ -406,31 +420,11 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
             return Err(Refusal::refused(format!("no `{kind}` credential {to} on this host"))
                 .todo(format!("devsandbox login {kind}")));
         }
-        Ok(Some(found)) => found,
+        Some(found) => found,
     };
     cx.credential = Some(name.to_string());
 
-    let builtin = own.builtin.then(|| crate::credentials::builtin::by_kind(kind)).flatten().filter(|b| b.version() == own.version);
-    let approved = match (entry.approved_claim(&own.version), builtin) {
-        (Some(approved), _) => claim::from_canonical(approved).map_err(|e| internal(format!("{e:#}")))?.1,
-        (None, Some(current)) => current.pinned.clone(),
-        (None, None) if own.builtin => {
-            let short = &own.version[..own.version.len().min(12)];
-            return Err(Refusal::refused(format!(
-                "instance `{key}` runs version {short} of the built-in `{kind}` claim, which this devsandbox doesn't ship \
-                 and credential `{name}` never recorded"
-            ))
-            .todo(format!("devsandbox rebuild {key}")));
-        }
-        (None, None) => {
-            let short = &own.version[..own.version.len().min(12)];
-            return Err(Refusal::refused(format!(
-                "the `{kind}` claim of feature `{}` (version {short}) isn't approved for credential `{name}`",
-                own.features.join("`, `")
-            ))
-            .todo(format!("devsandbox access approve {name}")));
-        }
-    };
+    let approved = approved_copy(own, Some(entry), name, key)?;
     if approved.refusal.is_some() && !git {
         cx.shape = approved.refusal.clone();
     }
@@ -725,6 +719,105 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         fence_names,
         repo_list,
         scrub,
+    })))
+}
+
+fn auth_host_refusal(upstream: &str, kind: &str) -> Refusal {
+    Refusal::new(
+        400,
+        "refused",
+        format!("`{upstream}` is an auth host of the `{kind}` claim: no login or token exchange from the sandbox goes through, log in on the home"),
+    )
+    .todo(format!("devsandbox login {kind}"))
+}
+
+fn read_sources(sources: &dyn Sources, inst: &Instance, kind: &str) -> Result<(Access, Home), Refusal> {
+    let access = sources
+        .access(inst, kind)
+        .map_err(|e| Refusal::new(503, "error", format!("cannot read the instance's config: {e:#}")))?
+        .unwrap_or_default();
+    let home = sources.home().map_err(|e| Refusal::new(503, "error", format!("{e:#}")))?;
+    Ok((access, home))
+}
+
+fn resolved<'h>(home: &'h Home, kind: &str, access: &Access, profile: Option<&str>) -> Result<Option<(&'h str, &'h home::Entry)>, Refusal> {
+    home::resolve(home, kind, access.credential.as_deref(), profile).map_err(|e| Refusal::refused(format!("{e:#}")))
+}
+
+fn shipped(own: &InstanceClaim) -> Option<&'static claim::Claim> {
+    own.builtin.then(|| crate::credentials::builtin::by_kind(&own.kind)).flatten().filter(|b| b.version() == own.version)
+}
+
+fn approved_copy(own: &InstanceClaim, entry: Option<&home::Entry>, name: &str, key: &str) -> Result<Pinned, Refusal> {
+    let kind = &own.kind;
+    let short = &own.version[..own.version.len().min(12)];
+    match (entry.and_then(|e| e.approved_claim(&own.version)), shipped(own)) {
+        (Some(approved), _) => Ok(claim::from_canonical(approved).map_err(|e| internal(format!("{e:#}")))?.1),
+        (None, Some(current)) => Ok(current.pinned.clone()),
+        (None, None) if own.builtin => Err(Refusal::refused(format!(
+            "instance `{key}` runs version {short} of the built-in `{kind}` claim, which this devsandbox doesn't ship \
+             and credential `{name}` never recorded"
+        ))
+        .todo(format!("devsandbox rebuild {key}"))),
+        (None, None) => Err(Refusal::refused(format!(
+            "the `{kind}` claim of feature `{}` (version {short}) isn't approved for credential `{name}`",
+            own.features.join("`, `")
+        ))
+        .todo(format!("devsandbox access approve {name}"))),
+    }
+}
+
+fn exchange(
+    inst: &Instance,
+    key: &str,
+    own: &InstanceClaim,
+    token_url: &str,
+    sources: &dyn Sources,
+    cx: &mut Context,
+) -> Result<Action, Refusal> {
+    let kind = own.kind.as_str();
+    cx.scope = Some(exchange::LOGIN_SCOPE.to_string());
+    let (access, home) = read_sources(sources, inst, kind)?;
+    let profile = inst.profile.as_deref();
+    let (name, entry) = match resolved(&home, kind, &access, profile)? {
+        Some((name, entry)) => (name.to_string(), Some(entry)),
+        None => {
+            let name = access.credential.clone().unwrap_or_else(|| kind.to_string());
+            cx.credential = Some(name.clone());
+            let instead = format!("or name another in `access.{kind}.credential`");
+            match home.get(&name) {
+                Some(e) if e.kind != kind => {
+                    return Err(Refusal::refused(format!(
+                        "a `{kind}` login from the sandbox would make credential `{name}`, which is a `{}` credential: {instead}",
+                        e.kind
+                    )));
+                }
+                Some(_) => {
+                    let to = profile.map_or("instances without a profile".to_string(), |p| format!("profile `{p}`"));
+                    return Err(Refusal::refused(format!(
+                        "a `{kind}` login from the sandbox would make credential `{name}`, which exists and isn't granted to {to}: \
+                         grant it (`profiles` of [{name}] in credentials.toml) {instead}"
+                    )));
+                }
+                None => (name, None),
+            }
+        }
+    };
+    cx.credential = Some(name.clone());
+    let approved = approved_copy(own, entry, &name, key)?;
+    let Some(brokered) = approved.brokered.clone().filter(|b| b.token == token_url) else {
+        return Err(Refusal::new(400, "refused", format!("`{token_url}` is no token endpoint the approved `{kind}` claim brokers")));
+    };
+    let note = own.builtin.then(|| crate::credentials::builtin::by_kind(kind)).flatten().and_then(|b| b.pinned.note.clone());
+    Ok(Action::Exchange(Box::new(Exchange {
+        credential: name,
+        new: entry.is_none(),
+        profiles: entry.is_none().then(|| profile.map(|p| vec![p.to_string()])).flatten(),
+        brokered,
+        builtin: shipped(own).map(claim::Claim::canonical),
+        note,
+        phantom: own.phantom.clone(),
+        sandbox: inst.sandbox.clone(),
     })))
 }
 

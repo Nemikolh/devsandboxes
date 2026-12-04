@@ -547,6 +547,135 @@ fn an_auth_hosts_pass_routes_go_uninjected_and_only_without_the_phantom() {
     assert!(!matches!(o.action, Action::Uninjected { .. }));
 }
 
+const CLAUDE_PHANTOM: &str = "sk-ant-oat01-dsbx_own";
+
+struct Logins(Home, Option<Access>);
+
+impl Sources for Logins {
+    fn home(&self) -> Result<Home> {
+        Ok(self.0.clone())
+    }
+    fn access(&self, _: &Instance, kind: &str) -> Result<Option<Access>> {
+        assert_eq!(kind, "anthropic");
+        Ok(self.1.clone())
+    }
+}
+
+fn anthropic_state() -> State {
+    let claim = crate::credentials::builtin::by_kind("anthropic").unwrap().clone();
+    let mut state = State::default();
+    state.instances.insert("web-1".into(), instance("web-1", claims(&[claim], &[CLAUDE_PHANTOM])));
+    state
+}
+
+fn claude(profiles: Option<Vec<String>>) -> Entry {
+    Entry::new("anthropic", profiles)
+}
+
+fn exchange_at(state: &State, src: &Logins, method: &str, host: &str, path: &str, extra: &str) -> Outcome {
+    let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).unwrap();
+    let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, state, src)
+}
+
+#[track_caller]
+fn exchanged(o: &Outcome) -> &Exchange {
+    match &o.action {
+        Action::Exchange(x) => x,
+        other => panic!("want the exchange, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_brokered_claims_token_endpoint_is_the_exchange_with_its_target_resolved() {
+    let state = anthropic_state();
+    let shipped = crate::credentials::builtin::by_kind("anthropic").unwrap();
+    let token = |src: &Logins| exchange_at(&state, src, "POST", "platform.claude.com", "/v1/oauth/token", "Content-Length: 2\r\n");
+
+    let existing = Logins(Home::from([("claude".to_string(), claude(Some(vec!["work".into()])))]), None);
+    let o = token(&existing);
+    let x = exchanged(&o);
+    assert_eq!((x.credential.as_str(), x.new, &x.profiles), ("claude", false, &None));
+    assert_eq!(x.brokered, shipped.pinned.brokered.clone().unwrap());
+    assert_eq!(x.builtin.as_deref(), Some(shipped.canonical().as_str()));
+    assert_eq!((x.phantom.as_str(), x.sandbox.as_str()), (CLAUDE_PHANTOM, "web"));
+    assert!(x.note.as_deref().is_some_and(|n| n.contains("only in Claude Code")), "{:?}", x.note);
+    assert_eq!((o.context.credential.as_deref(), o.context.scope.as_deref()), (Some("claude"), Some("login")));
+    assert_eq!(o.context.shape, Some(Shape::Oauth {}));
+
+    let new = Logins(Home::new(), None);
+    let o = token(&new);
+    let x = exchanged(&o);
+    assert_eq!((x.credential.as_str(), x.new, &x.profiles), ("anthropic", true, &Some(vec!["work".to_string()])));
+    let named = Logins(Home::new(), Some(Access { credential: Some("claude-work".into()), ..Access::default() }));
+    assert_eq!(exchanged(&token(&named)).credential, "claude-work");
+    let mut no_profile = anthropic_state();
+    no_profile.instances.get_mut("web-1").unwrap().profile = None;
+    let o = exchange_at(&no_profile, &new, "POST", "platform.claude.com", "/v1/oauth/token", "");
+    assert_eq!(exchanged(&o).profiles, None);
+
+    let other_kind = Logins(Home::from([("anthropic".to_string(), Entry::new("sentry", None))]), None);
+    let o = token(&other_kind);
+    let r = refused(&o, "would make credential `anthropic`, which is a `sentry` credential: or name another in `access.anthropic.credential`");
+    assert_eq!((r.credential.as_deref(), o.context.shape.clone()), (Some("anthropic"), Some(Shape::Oauth {})));
+    let ungranted = Logins(Home::from([("anthropic".to_string(), claude(Some(vec!["personal".into()])))]), None);
+    refused(&token(&ungranted), "exists and isn't granted to profile `work`: grant it (`profiles` of [anthropic] in credentials.toml)");
+    let both = Logins(Home::from([("a".to_string(), claude(None)), ("b".to_string(), claude(None))]), None);
+    let o = token(&both);
+    refused(&o, "name one in `access.anthropic.credential`");
+    assert_eq!(o.context.shape, Some(Shape::Oauth {}));
+    let named_other = Logins(Home::from([("gh".to_string(), Entry::new("github", None))]), Some(Access { credential: Some("gh".into()), ..Access::default() }));
+    refused(&token(&named_other), "a `github` credential");
+}
+
+#[test]
+fn an_exchange_runs_on_the_approved_copy_and_an_unshipped_version_needs_its_record() {
+    let mut state = anthropic_state();
+    let mut older = crate::credentials::builtin::by_kind("anthropic").unwrap().clone();
+    older.pinned.scopes.remove("client.read");
+    let rec = &mut state.instances.get_mut("web-1").unwrap().claims[0];
+    (rec.version, rec.claim) = (older.version(), older.canonical());
+    let token = |src: &Logins| exchange_at(&state, src, "POST", "platform.claude.com", "/v1/oauth/token", "");
+    let o = token(&Logins(Home::new(), None));
+    let r = refused(&o, "runs version");
+    assert_eq!((r.todo.as_deref(), o.context.shape.clone()), (Some("devsandbox rebuild web-1"), Some(Shape::Oauth {})));
+
+    let mut entry = claude(None);
+    entry.approve(Version::of(&older));
+    let x = exchanged(&token(&Logins(Home::from([("claude".to_string(), entry.clone())]), None))).builtin.clone();
+    assert_eq!(x, None, "an older built-in's copy is recorded already; nothing new to record");
+
+    let mut moved = older.clone();
+    moved.pinned.brokered.as_mut().unwrap().token = "https://platform.claude.com/v2/oauth/token".into();
+    entry.approved[0].claim = moved.canonical();
+    refused(&token(&Logins(Home::from([("claude".to_string(), entry)]), None)), "no token endpoint the approved `anthropic` claim brokers");
+}
+
+#[test]
+fn everything_else_on_a_brokered_claims_auth_hosts_is_still_refused() {
+    let state = anthropic_state();
+    let src = Logins(Home::from([("claude".to_string(), claude(None))]), None);
+    for (method, host, path) in [
+        ("GET", "platform.claude.com", "/v1/oauth/token"),
+        ("POST", "platform.claude.com", "/v1/oauth/token?x=1"),
+        ("POST", "platform.claude.com", "/v1/oauth/token?"),
+        ("POST", "platform.claude.com", "/v1/oauth/token/"),
+        ("POST", "platform.claude.com", "/v1/oauth/token/revoke"),
+        ("POST", "platform.claude.com", "/v1/oauth//token"),
+        ("POST", "claude.ai", "/v1/oauth/token"),
+        ("POST", "claude.com", "/v1/oauth/token"),
+    ] {
+        let o = exchange_at(&state, &src, method, host, path, "");
+        let r = refused(&o, "is an auth host of the `anthropic` claim");
+        assert_eq!((r.status, o.context.shape.clone()), (400, Some(Shape::Oauth {})), "{method} {host}{path}");
+    }
+    let foreign = format!("Authorization: Bearer {FOREIGN}\r\n");
+    let mut with_other = anthropic_state();
+    with_other.instances.insert("other".into(), instance("other", claims(&[sentry()], &[FOREIGN])));
+    let o = exchange_at(&with_other, &src, "POST", "platform.claude.com", "/v1/oauth/token", &foreign);
+    assert_eq!(refused(&o, "phantom").verdict, "leak", "the leak check comes first");
+}
+
 #[test]
 fn other_deny_refuses_unscoped_routes_in_the_claims_shape() {
     let mut deny = sentry();

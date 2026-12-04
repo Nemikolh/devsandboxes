@@ -3,7 +3,7 @@
 The rules that shape the GitHub credential: how a broad token is granted
 and how the broker fences what any GitHub credential can read, how a
 claim's auth hosts and unscoped routes are refused, why provider claims
-ship in devsandbox, and how
+ship in devsandbox, how a sandbox's own login is brokered, and how
 permission requests outlive their daemon, each with why and what was
 rejected.
 
@@ -76,11 +76,16 @@ the claim's `refusal` (the serve loop's own refusals there too), and
 names `devsandbox login <kind>`: logging in happens on the home. The
 marker is pinned, so dropping it is a new version to approve, and an
 upstream marker a build doesn't know fails the claim's canonical form
-rather than being dropped. The one exception is the routes an auth
+rather than being dropped. Two exceptions. The routes an auth
 upstream's pinned `pass` names, each a `GET` or `HEAD` of one literal
 path: a request to one with no query and no body is forwarded
 uninjected when no slot holds the claim's phantom, a `leak` when one
-does; with a query or a body it is refused like the rest.
+does; with a query or a body it is refused like the rest. And the one
+brokered route: a `POST` with no query to the claim's pinned
+`brokered.token`, which the broker exchanges itself, only as an
+`authorization_code` grant whose verifier names a flow the host
+recorded ([Brokered login](#brokered-login)); any other grant there,
+`refresh_token` included, is refused the same way.
 
 - Why: a token exchange carries no phantom in an inject slot, so before
   this it went upstream uninjected, and a code redeemed there put a real
@@ -92,7 +97,11 @@ does; with a query or a body it is refused like the rest.
   client rather than that its code or credentials were bad. `pass`
   exists for a client's connectivity probe: Claude Code's first start
   needs a `200` from `platform.claude.com/v1/oauth/hello` or exits; a
-  bodiless read of a fixed path carries no grant.
+  bodiless read of a fixed path carries no grant. The exchange is the
+  one grant the broker can make safe: the code is bound to the host's
+  verifier and the tokens come back to the home, not the sandbox; a
+  refresh, a device poll or a revoke from the sandbox has no such pair
+  and stays closed, as does whatever a provider adds.
 - Rejected: forwarding phantom-less auth requests as uninjected ones are
   (the sandbox would hold redeemable tokens); refusing in the claim's own
   shape (an Anthropic or JSON error from a token endpoint is one no OAuth
@@ -107,7 +116,8 @@ does; with a query or a body it is refused like the rest.
   moves the state); `pass` routes with a `{var}`, a query, a body or a
   phantom (each could carry a grant).
 - Code: `credentials::claim::Upstream::auth`, `credentials::claim::Upstream::pass`, `broker::policy::steps`,
-  `broker::policy::is_auth_host`, `broker::serve::Service::request`,
+  `broker::policy::is_auth_host`, `broker::policy::Action::Exchange`,
+  `broker::serve::Service::request`, `broker::exchange::check`,
   `broker::refusal::Refusal::body`
 
 ## Deny by default
@@ -139,7 +149,7 @@ per provider, as data in the feature-claim format
 (`credentials::builtin`), parsed by the same rules a feature's claim
 takes (`claim::parse_builtin`) but with no wiring. Each is an intercept
 claim on the provider's own hosts, OAuth only, its auth hosts refused
-and every route its scope table doesn't name denied. Agent features
+but a brokered login's code exchange, and every route its scope table doesn't name denied. Agent features
 wire it: `credentials.<builtin-kind>` with wiring fields only
 (`phantom.env`, `phantom.files`, `ca`); any other field there is
 refused, `git` and `baseUrl` included, and so is a feature's own claim
@@ -327,6 +337,17 @@ phish: `devsandbox login <kind>` stays the strict path. The flow (instance, kind
 verifier) is kept in memory for 10 minutes, at most 4 per instance,
 and used once.
 
+The exchange goes through the broker: a code exchange whose
+`S256(code_verifier)` matches no flow of the instance is refused, never
+forwarded; one that matches is sent with the host's verifier in place
+of the sandbox's, every other field as sent. The tokens are held until
+the home confirms the login (a login request showing the account the
+provider named), stored before the tool is answered, and the tool gets
+the token response with the instance's phantom for the access token and
+no refresh or id token. A provider's error is rebuilt, its
+`invalid_grant` on a recorded flow explained (a link copied by hand, or
+an expired code) in the answer, the log and a desktop notice.
+
 - Why: opened as is, its localhost callback was forwarded into the
   container, which then held a code and the verifier to redeem it
   directly; the code is now bound to a verifier only the host holds.
@@ -334,8 +355,22 @@ and used once.
   sandbox's localhost and Claude Code takes a paste beside its callback.
   It guards the client's own flow, not a hostile one: a redirector or a
   look-alike host reaches the provider's authorize page with the
-  sandbox's challenge, and a printed URL needs no opener.
-- Rejected: forwarding the callback (the sandbox gets a redeemable
+  sandbox's challenge, and a printed URL needs no opener. No flow, no
+  exchange: a code from the attacker's own browser with its own PKCE
+  pair is the one a sandbox could get stored. Confirmation before
+  store, because the tokens decide whose account every instance of the
+  profile uses. Store before answering, so a `once` given after the
+  client gave up (Claude Code waits 30 s) still logs the agent in. The
+  answer is rebuilt from the provider's JSON so a field the broker
+  doesn't know passes, but no real token does. A hand-copied link
+  carries the recorded challenge too, so `invalid_grant` is the first
+  point the two differ, and Claude Code prints no `error_description`:
+  the home has to say it.
+- Rejected: storing before confirmation (a sandbox could plant its own
+  account for the profile); forwarding with the sandbox's verifier when
+  no flow matches (that is an attacker's own PKCE pair, redeemable);
+  answering the provider's raw body (it holds the real tokens);
+  forwarding the callback (the sandbox gets a redeemable
   code); filtering every opened URL for a hidden authorize page (a
   redirector or a look-alike host reaches it anyway, and a printed URL
   needs no opener); refusing callback forwards for instances holding a
@@ -349,7 +384,8 @@ and used once.
 - Code: `broker::logins::rewrite`, `broker::logins::Logins`,
   `broker::logins::Flow`, `broker::logins::FLOW_TTL`,
   `broker::logins::MAX_FLOWS_PER_INSTANCE`, `open::prepare`,
-  `serve::opens::send`
+  `serve::opens::send`, `broker::exchange`, `broker::serve::Service::redeem`,
+  `credentials::home::store_login`
 
 ## Login requests
 

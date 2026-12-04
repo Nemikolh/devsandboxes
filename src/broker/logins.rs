@@ -83,7 +83,6 @@ impl Logins {
         flows.push(flow);
     }
 
-    #[allow(dead_code, reason = "the brokered token exchange is its consumer, not built yet")]
     pub fn take(&self, instance_id: &str, kind: &str, challenge: &str) -> Option<Flow> {
         let now = self.now();
         let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());

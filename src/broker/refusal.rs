@@ -18,11 +18,12 @@ pub struct Refusal {
     pub request: Option<String>,
     pub todo: Option<String>,
     pub retry_after_secs: Option<u16>,
+    pub oauth_error: Option<&'static str>,
 }
 
 impl Refusal {
     pub fn new(status: u16, verdict: &'static str, reason: impl Into<String>) -> Refusal {
-        Refusal { status, verdict, reason: reason.into(), credential: None, scope: None, request: None, todo: None, retry_after_secs: None }
+        Refusal { status, verdict, reason: reason.into(), credential: None, scope: None, request: None, todo: None, retry_after_secs: None, oauth_error: None }
     }
 
     pub fn refused(reason: impl Into<String>) -> Refusal {
@@ -69,7 +70,11 @@ impl Refusal {
                 "devsandbox": self.devsandbox(),
             }),
             Some(Shape::Oauth {}) => json!({
-                "error": if self.status >= 500 { "server_error" } else { "unauthorized_client" },
+                "error": match self.oauth_error {
+                    Some(code) => code,
+                    None if self.status >= 500 => "server_error",
+                    None => "unauthorized_client",
+                },
                 "error_description": message,
                 "devsandbox": self.devsandbox(),
             }),
@@ -182,6 +187,8 @@ mod tests {
         assert_eq!(body["devsandbox"]["verdict"], "refused");
         let (_, body) = parse(&Refusal::new(503, "error", "x").response(Some(&Shape::Oauth {}), false));
         assert_eq!(body["error"], "server_error");
+        let denied = Refusal { oauth_error: Some("access_denied"), ..Refusal::new(400, "denied", "x") };
+        assert_eq!(parse(&denied.response(Some(&Shape::Oauth {}), false)).1["error"], "access_denied");
         let (head, body) = parse(&r.response(Some(&Shape::Git {}), false));
         assert!(head.contains("text/plain"), "{head}");
         assert_eq!(body, Value::String("devsandbox: bad  request\n".into()));

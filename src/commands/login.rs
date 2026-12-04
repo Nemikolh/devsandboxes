@@ -16,9 +16,9 @@ use anyhow::{Context, Result, bail};
 use crate::ask::{Answer, Choice, Node, Style};
 use crate::broker::head::Header;
 use crate::credentials::claim::{self, Claim, Create, Level, Login, Pinned, Route, Scope, Slot};
-use crate::credentials::home::{self, Entry, Home, Version};
+use crate::credentials::home::{self, Entry, Version};
 use crate::credentials::oauth::{self, Clock, Http, browser, device};
-use crate::credentials::store::{Record, Secret, Store};
+use crate::credentials::store::{Record, Secret};
 
 pub struct Args {
     pub credential: String,
@@ -716,25 +716,16 @@ pub(crate) fn login_at(
             }
         }
     }
-    Store::in_data(data).put(name, &record)?;
     let profiles = (!args.profiles.is_empty()).then(|| args.profiles.clone());
-    let approved = home::update(&path, |h: &mut Home| {
-        let entry =
-            h.entry(name.to_string()).or_insert_with(|| Entry { broad: args.broad, orgs: orgs.clone(), ..Entry::new(&kind, profiles) });
-        if entry.kind != kind {
-            bail!("credential `{name}` is a `{}` credential, not `{kind}`", entry.kind);
-        }
-        entry.broken = None;
-        entry.expires_at = expires_at.map(crate::inbox::rfc3339);
-        let approved = match approving {
-            Some(c) if !builtin => entry.approve(c.clone()),
-            _ => false,
-        };
-        match approving.filter(|_| builtin) {
-            Some(c) => home::record_builtin(h, name, &c.claim),
-            None => Ok(approved),
-        }
-    })?;
+    let approve = match approving {
+        Some(c) if builtin => home::Approve::Builtin(&c.claim),
+        Some(c) => home::Approve::Version(c),
+        None => home::Approve::Nothing,
+    };
+    let fresh = Entry { broad: args.broad, orgs: orgs.clone(), ..Entry::new(&kind, profiles) };
+    let expect = if existing.is_some() { home::Expect::Replace } else { home::Expect::New };
+    let login = home::Login { kind: &kind, fresh, expect, expires_at, approve };
+    let approved = home::store_login(data, name, &record, login)?;
     if existing.as_ref().is_none_or(|e| e.orgs.is_empty()) && orgs.is_empty() && pinned.orgs.is_some() {
         term.show(&format!("note: {}\n", no_orgs_note(name, &path)));
     }
@@ -802,7 +793,9 @@ pub(crate) fn approved(term: &mut dyn Term, tree: Vec<Node>, question: &str) -> 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::credentials::home::Home;
     use crate::credentials::home::tests::sentry;
+    use crate::credentials::store::Store;
     use std::path::PathBuf;
 
     pub(crate) const ESC: &str = "<esc>";

@@ -102,8 +102,12 @@ Claude Code's provider (`src/credentials/builtin/anthropic.json`).
   (token, revoke, the Console authorize page, the paste callback),
   `claude.com` (the claude.ai login's authorize page) and `claude.ai`
   (a flagged authorize page, the client metadata), all `auth`. A login
-  or token refresh from the sandbox is refused there in OAuth's shape,
-  naming `devsandbox login anthropic`. The revoke endpoint is on
+  from the sandbox is brokered: its code exchange to
+  `platform.claude.com/v1/oauth/token` goes through the broker with the
+  host's verifier and the home's confirmation
+  ([brokered login](broker.md#brokered-login)). A token refresh, and
+  every other request there, is refused in OAuth's shape, naming
+  `devsandbox login anthropic`. The revoke endpoint is on
   `platform.claude.com`, so it is refused as an auth host and needs no
   `never` row.
 - **Pass**: `GET platform.claude.com/v1/oauth/hello`, forwarded
@@ -141,8 +145,12 @@ Claude Code's provider (`src/credentials/builtin/anthropic.json`).
   `https://platform.claude.com/v1/oauth/token`, a `json` body;
   `account` `account.email_address` and `organization.name`; `hold`
   300. The open path rewrites a URL on its `authorize` endpoints to the
-  host's challenge and the paste `redirectUri`, or refuses it
-  ([brokered login](broker.md#brokered-login)).
+  host's challenge and the paste `redirectUri`, or refuses it, and the
+  broker makes the code exchange with the host's verifier, holding the
+  tokens up to 5 minutes for the home's confirmation, then answers
+  Claude Code with the instance's phantom and no `refresh_token`
+  ([brokered login](broker.md#brokered-login)). The confirmation shows
+  the login's email and organization name as its account.
 - **Scopes** (all on `api.anthropic.com`):
   - `model`: `POST /v1/messages` (a turn needs only this one),
     `POST /v1/messages/count_tokens`;
@@ -181,7 +189,9 @@ Claude Code's provider (`src/credentials/builtin/anthropic.json`).
 in its binary, each with the verdict it must get): every scoped one is
 injected, every unnamed one refused under `other: deny`,
 `create_api_key` refused as `never`, every auth host call refused in
-OAuth's shape, the hello probe forwarded uninjected without the phantom
+OAuth's shape but the token endpoint, brokered as the login's exchange
+(a refresh grant to it is refused by the exchange's body check), the
+hello probe forwarded uninjected without the phantom
 and refused as a leak with it, a call a turn needs is scoped or passed,
 every scoped or passed route is one some fixture call needs, and no
 scoped route is shadowed by another scope's.

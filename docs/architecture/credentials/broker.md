@@ -28,6 +28,8 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 (`server_config`, `fold`, `ALPN`), `src/credentials/ca.rs` (`MemberCa`),
 `src/broker/logins.rs` (`Logins`, `Flow`, `rewrite`, `Rewrite`,
 `brokered`, `FLOW_TTL`, `MAX_FLOWS_PER_INSTANCE`),
+`src/broker/exchange.rs` (`check`, `Grant`, `typed`, `account`,
+`answer`, `provider_error`, `invalid_grant`, `MAX_BODY`),
 `src/broker/route.rs` (`check_path`, `matches`, `Match`, `scope_of`,
 `Matched`, `var_value`, `git_service`, `is_write`), `src/broker/rewrite.rs`
 (`loopback_url`, `location`, `json_fields`, `org_list`, `MAX_REWRITE`),
@@ -38,8 +40,9 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 `src/credentials/claim.rs` (`from_canonical`, `Pinned::fenced`),
 `src/credentials/fence.rs` (`normalize`, `repo_arg`),
 `src/credentials/oauth/refresh.rs` (`Renewer`, `refresh`, `due`,
-`MARGIN`, `RECENT`), `src/credentials/home.rs` (`Broken`,
-`mark_broken`).
+`MARGIN`, `RECENT`), `src/credentials/oauth/mod.rs` (`Http::post_encoded`,
+`parse_token_reply`), `src/credentials/home.rs` (`Broken`,
+`mark_broken`, `store_login`).
 
 ## Where connections come from
 
@@ -136,7 +139,7 @@ only for a call carrying the phantom). First refusal answers:
    phantom's slot are checked: a `400` in OAuth's shape (`oauth`,
    [Refusals](#refusals)) naming `devsandbox login <kind>`. Another
    claim's or instance's phantom in a slot is still a `leak` (marked in
-   the log, the same `400`). The one exception is a route the upstream's
+   the log, the same `400`). One exception is a route the upstream's
    `pass` names (`Upstream::pass`: a `GET` or `HEAD` of a literal path,
    matched by method and path): sent with no query (not even a bare
    `?`) and no body (no `Transfer-Encoding`, no `Content-Length` but
@@ -146,9 +149,22 @@ only for a call carrying the phantom). First refusal answers:
    a body it is refused like any other request there. The serve loop
    reads no body for an auth host before policy, and every refusal it
    answers there itself (a malformed head, the browser and `Host`
-   guards) takes OAuth's shape too, whatever the claim's `refusal`. Only
-   those bare `pass` requests reach an auth host, never with a
-   credential.
+   guards) takes OAuth's shape too, whatever the claim's `refusal`. The
+   other is a brokered claim's token endpoint: a `POST` with no query
+   whose host and path are the claim's `brokered.token` is
+   `Action::Exchange` ([Brokered login](#brokered-login)), its target
+   credential and approved copy resolved here (`policy::exchange`). The
+   target is step 5's: `access.<kind>.credential`, else the one granted
+   to the profile; none names a new credential, `access.<kind>.credential`
+   or else the kind, refused when `credentials.toml` already has that
+   name (another kind's, or not granted to the instance's profile),
+   naming `profiles` and `access.<kind>.credential`; several granted
+   refuse as at step 5. The approved copy is step 6's, a new
+   credential's the built-in this devsandbox ships when its version is
+   the instance's (else the same `devsandbox rebuild` refusal), and its
+   `brokered` must name the same endpoint. These refusals take OAuth's
+   shape. Only those bare `pass` requests and the exchange reach an auth
+   host, never with a credential.
 3. **Strict path** (`route::check_path`): a dot-segment (`.`, `..`), an
    encoded dot (`%2e` in any case, anywhere) or an empty segment (`//`)
    anywhere in the path is a `400`, for every call, phantom or not, so no
@@ -848,8 +864,10 @@ device, registration or revoke host) is an upstream like any other here:
 on the proxy port, in the member CA's name constraints, admitted and
 terminated. Policy then refuses each of its requests
 ([Policy](#policy), step 2) but its `pass` routes (a client's
-connectivity probe), forwarded uninjected, so a sandbox's login or
-token exchange never reaches the provider through the broker.
+connectivity probe), forwarded uninjected, and a brokered claim's code
+exchange, which the broker makes itself with the host's verifier
+([Brokered login](#brokered-login)), so no other login, refresh or
+revoke from a sandbox reaches the provider through the broker.
 
 ### Cache hosts
 
@@ -924,9 +942,90 @@ the sandbox's challenge, the host's verifier) in the daemon's one
 `MAX_FLOWS_PER_INSTANCE` (4) per instance (the oldest dropped, the same
 challenge opened again replacing its flow), is taken once
 (`Logins::take`, by instance, kind and challenge; another instance's
-flow is never returned) and is kept in memory only. Nothing takes flows
-yet: the token exchange is still an auth host request, refused like any
-other ([Intercept mode](#intercept-mode)).
+flow is never returned) and is kept in memory only.
+
+The token exchange is the claim's `brokered.token`, intercepted
+(`Action::Exchange`, [Policy](#policy) step 2), served by
+`Service::exchange` and `Service::redeem` over `broker::exchange`:
+
+1. **The body**, read whole after the `100 Continue` it asked for, at
+   most `exchange::MAX_BODY` (64 KiB); over it, a `Content-Encoding`, or
+   a `Content-Type` that isn't the claim's `body` encoding
+   (`application/json` for `json`, `application/x-www-form-urlencoded`
+   for `form`, parameters allowed; `exchange::typed`) is a `400` and
+   closes the connection.
+2. **Checked strictly** (`exchange::check`): a strict JSON object (or a
+   UTF-8 form) holding only `grant_type`, `code`, `redirect_uri`,
+   `client_id`, `code_verifier`, `state` and `expires_in`, each once;
+   `grant_type` `authorization_code` (any other grant, `refresh_token`
+   included, is refused like the auth host, naming `devsandbox login
+   <kind>`: no other grant is brokered), `code` and `code_verifier`
+   non-empty strings, `redirect_uri` the claim's `redirectUri`,
+   `client_id` the claim's, `state` a string, `expires_in` a number of
+   seconds. Each failure is a `400` naming the field.
+3. **The flow**: `Logins::take` with the instance's id, the claim's kind
+   and `S256(code_verifier)`. None is a `400` ("this login wasn't opened
+   through devsandbox …: open the link the tool opens, or `devsandbox
+   login <kind>`"), and nothing is sent to the provider.
+4. **The swap**: the body is sent to `brokered.token` in the claim's
+   encoding with the flow's verifier for `code_verifier`, every other
+   field as sent (`Grant::swapped`; JSON re-serialized, a form
+   re-encoded), over the service's `oauth::Http` (`Http::post_encoded`:
+   its reply bound, `Accept`, `User-Agent`, the public-address check),
+   and the reply parsed by `oauth::parse_token_reply`. An unreachable
+   endpoint is a `503` with `Retry-After: 30`, an answer that is neither
+   a token nor an OAuth error a `502`, both `server_error`.
+5. **A provider error** is answered with the provider's status (a `4xx`
+   or `5xx`, else `400`) and a rebuilt `{error, error_description}`
+   (`exchange::provider_error`), never the provider's body; the host's
+   verifier is masked in it. On `invalid_grant` the description says why
+   it is likely (`exchange::invalid_grant`): the code wasn't from the page
+   devsandbox opened (a link copied by hand can't be brokered) or it
+   expired; log in again from the page the tool opens, or `devsandbox
+   login <kind>`. The `access.log` line's `reason` says the same, and the
+   daemon raises a desktop notice (`credentials`) through the popups'
+   rate limit, coalesced per instance.
+6. **Tokens** open a login request ([Permission requests](#permission-requests)):
+   the key's credential the target, scope `login`, the account the
+   claim's `brokered.account` fields name in the token response
+   (`exchange::account`: dotted paths, the strings found joined `, `,
+   escaped; none found reads "an account the provider didn't name"),
+   whether the credential is new, the built-in's terms note, and the
+   claim's `brokered.hold` as its hold. A refusal to open one (another
+   login pending for the credential) is answered, the tokens dropped.
+   The exchange waits for the answer (`Registry::wait_login`):
+   - `once`: the tokens are stored before anything is answered
+     (`home::store_login`: an `oauth` record with the claim's token URL
+     and client id, under the name the answer gave or the target; the
+     entry made with the instance's profile, or kept, `broken` and
+     `expires_at` cleared, the built-in's version recorded when it is the
+     shipped one). A new credential whose name exists by then, or a
+     replaced one that is gone or changed kind, is refused and nothing
+     is stored. Then the tool gets `200` `application/json`: the
+     provider's JSON object with `access_token` the instance's phantom
+     for the claim, `refresh_token` and `id_token` removed, every other
+     field kept, any other copy of the real access, refresh or id token
+     replaced or masked, and the host's verifier masked
+     (`exchange::answer`). A name picked at the answer (`access approve
+     --name`) is used only by instances that resolve it: one whose
+     `access.<kind>.credential` names another credential keeps being
+     refused until its config names the new one.
+   - `deny`: `400` `access_denied`, "denied on the home (request <id>)".
+   - none while draining: the release refusal with `Retry-After`
+     (`asks::released`); none else: `400`, "the login wasn't confirmed
+     within <hold> s (request <id>): log in again". The tokens are
+     dropped either way.
+
+   The hold outlasts the client's own timeout (Claude Code's 30 s): a
+   later `once` still stores, so a tool wired to the credential's
+   phantom works without logging in again; the answer to a connection
+   the client closed is lost.
+
+Each exchange leaves one `access.log` line (`scope` `login`): `allow`
+(stored, its `credential` the stored name), `denied`, `pending`
+(timeout or drain), `refused` (the body, the flow, a provider error) or
+`error`, with `request` and `decided` once a request was opened. Never a
+token, code, verifier or phantom.
 
 ## Renewal
 
@@ -1040,8 +1139,8 @@ hands it through `Host::start` to `Service::from_host`):
 - **Login requests** (`Ask::login`, an `asks::LoginAsk`: the account
   the tokens belong to, whether the credential is new or has its token
   replaced, the claim's terms note) stand for tokens a sandbox's login
-  brought back, held in memory by the opener of the request; no call
-  opens one yet. Its key's credential is the target credential, its
+  brought back, held in memory by the brokered exchange that opens it
+  ([Brokered login](#brokered-login)). Its key's credential is the target credential, its
   scope `login`. It is answered only `once` or `deny`
   (`instance` and `always` refuse with `asks::BadAnswer`, left
   unanswered), and `once` on a new credential may carry the name of the
@@ -1088,7 +1187,10 @@ hands it through `Host::start` to `Service::from_host`):
   join) raises a desktop notification (`Service::raise`, through
   `desktop::notify_desktop`), titled `devsandbox: permission request`:
   "<instance> asks <credential> <scope>[ on <repo>][, for <target>]:
-  devsandbox access approve <id>", escaped by `open::printable`. Each instance's popups go
+  devsandbox access approve <id>", escaped by `open::printable`. A
+  login request's is titled `devsandbox: login request`: "<instance>
+  logs in <credential> as <account>: devsandbox access approve <id>"
+  (`exchange::login_popup`). Each instance's popups go
   through a `desktop::RateLimit`, as the cap bounds a burst of asks but
   not ones answered one after another.
 - **Who answers**: the API, local clients only: `access.pending` lists
@@ -1153,11 +1255,15 @@ nests) beside a `devsandbox` object (`verdict`, `credential`, `scope`,
 `request`: the permission request of a `pending` or `denied` verdict,
 `do`); `anthropic` is Anthropic's error object; `mcp` a JSON-RPC error;
 `git` the reason as a text body; `oauth` OAuth's error object
-(`error`: `unauthorized_client`, `server_error` for a `5xx`;
+(`error`: `unauthorized_client`, `server_error` for a `5xx`, or the
+refusal's own `oauth_error`, `access_denied` for a denied login;
 `error_description` the reason), the shape every auth host refusal
 takes. No shape: `json` with `message`. `403`
 for policy refusals, held calls' refusals and leaks, `400` for
-malformed requests, strict paths and auth hosts (a leak there too), `503` when a file can't be read, `502` for a failed upstream.
+malformed requests, strict paths and auth hosts (a leak there too, and
+a brokered exchange's refusals but a drained login's `403`), `503` when a file
+can't be read or a token endpoint can't be reached, `502` for a failed
+upstream.
 Never `WWW-Authenticate`.
 
 ## `access.log`

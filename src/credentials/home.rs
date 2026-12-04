@@ -11,9 +11,13 @@
 //! claim without its version fails the file instead of approving content
 //! nobody saw. `approved` is in approval order: the last is the latest.
 //!
-//! Written by `login` and `access approve` (and `run` recording a pending
-//! version) under the sibling lock, temp file and rename
-//! (`serve::locked_file`). Kept out of every container by `key_guard`.
+//! Written by `login`, a brokered login's exchange and `access approve`
+//! (and `run` recording a pending version) under the sibling lock, temp
+//! file and rename (`serve::locked_file`). A login's secret and its entry
+//! are written together by [`store_login`], the store under this file's
+//! lock, every check (the entry, the version to record) before the secret
+//! is replaced. Kept out of
+//! every container by `key_guard`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,6 +28,7 @@ use sha2::{Digest, Sha256};
 
 use super::claim::Claim;
 use super::review::View;
+use super::store::{Record, Store};
 
 pub type Home = BTreeMap<String, Entry>;
 
@@ -251,13 +256,73 @@ pub fn record_pending(home: &mut Home, name: &str, claim: &str) -> Result<bool> 
 
 pub fn record_builtin(home: &mut Home, name: &str, claim: &str) -> Result<bool> {
     let entry = home.get_mut(name).with_context(|| format!("no credential `{name}`"))?;
-    let version = Version::from_canonical(claim);
-    version.check(&entry.kind)?;
-    let shipped = super::builtin::by_kind(&entry.kind).map(Claim::version);
-    if shipped.as_deref() != Some(version.version.as_str()) {
-        bail!("version {} isn't the built-in `{}` claim this devsandbox ships", version.short(), entry.kind);
-    }
+    let version = shipped_version(&entry.kind, claim)?;
     Ok(entry.approve(version))
+}
+
+fn shipped_version(kind: &str, claim: &str) -> Result<Version> {
+    let version = Version::from_canonical(claim);
+    version.check(kind)?;
+    let shipped = super::builtin::by_kind(kind).map(Claim::version);
+    if shipped.as_deref() != Some(version.version.as_str()) {
+        bail!("version {} isn't the built-in `{kind}` claim this devsandbox ships", version.short());
+    }
+    Ok(version)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    New,
+    Replace,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Approve<'a> {
+    Nothing,
+    Version(&'a Version),
+    Builtin(&'a str),
+}
+
+pub struct Login<'a> {
+    pub kind: &'a str,
+    pub fresh: Entry,
+    pub expect: Expect,
+    pub expires_at: Option<u64>,
+    pub approve: Approve<'a>,
+}
+
+pub fn store_login(data: &Path, name: &str, record: &Record, login: Login<'_>) -> Result<bool> {
+    let Login { kind, fresh, expect, expires_at, approve } = login;
+    super::check_name(name)?;
+    if fresh.kind != kind {
+        bail!("a new `{kind}` credential's entry is a `{}` one", fresh.kind);
+    }
+    let version = match approve {
+        Approve::Nothing => None,
+        Approve::Version(v) => {
+            v.check(kind)?;
+            Some(v.clone())
+        }
+        Approve::Builtin(claim) => Some(shipped_version(kind, claim)?),
+    };
+    update(&path(data), |h| {
+        match (expect, h.get(name)) {
+            (Expect::New, Some(_)) => bail!(
+                "credential `{name}` was made while this login ran, and a new login never overwrites it: nothing stored, \
+                 run the login again"
+            ),
+            (Expect::Replace, None) => {
+                bail!("credential `{name}` was removed while this login ran: nothing stored, run the login again")
+            }
+            (_, Some(e)) if e.kind != kind => bail!("credential `{name}` is a `{}` credential, not `{kind}`", e.kind),
+            _ => {}
+        }
+        Store::in_data(data).put(name, record)?;
+        let entry = h.entry(name.to_string()).or_insert(fresh);
+        entry.broken = None;
+        entry.expires_at = expires_at.map(crate::inbox::rfc3339);
+        Ok(version.is_some_and(|v| entry.approve(v)))
+    })
 }
 
 pub fn resolve<'a>(
@@ -536,6 +601,61 @@ pub(crate) mod tests {
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("expires_at = \"2027-01-15T08:00:00Z\""), "{text}");
         assert_eq!(load(&p).unwrap()["s"].expires(), Some(1_800_000_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_login_is_stored_with_its_entry_and_refused_before_the_secret_when_the_entry_doesnt_fit() {
+        let dir = std::env::temp_dir().join(format!("dsv-cred-home-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shipped = crate::credentials::builtin::by_kind("anthropic").unwrap();
+        let record = |t: &str| Record::token(super::super::store::Secret::new(t.into()));
+        let secret = |name: &str| Store::in_data(&dir).token_now(name).unwrap().map(|s| s.expose().to_string());
+        let canonical = shipped.canonical();
+        let builtin = |expect: Expect| Login {
+            kind: "anthropic",
+            fresh: Entry::new("anthropic", Some(vec!["work".into()])),
+            expect,
+            expires_at: None,
+            approve: Approve::Builtin(&canonical),
+        };
+
+        let err = store_login(&dir, "claude", &record("t0"), builtin(Expect::Replace)).unwrap_err().to_string();
+        assert!(err.contains("credential `claude` was removed while this login ran"), "{err}");
+        assert_eq!(secret("claude"), None);
+        assert!(store_login(&dir, "claude", &record("t1"), builtin(Expect::New)).unwrap(), "the built-in recorded");
+        let home = load(&path(&dir)).unwrap();
+        assert_eq!(home["claude"].profiles, Some(vec!["work".to_string()]));
+        assert_eq!(home["claude"].approved[0].version, shipped.version());
+        assert_eq!(secret("claude").as_deref(), Some("t1"));
+
+        let err = store_login(&dir, "claude", &record("t2"), builtin(Expect::New)).unwrap_err().to_string();
+        assert!(err.contains("was made while this login ran") && err.contains("run the login again"), "{err}");
+        assert_eq!(secret("claude").as_deref(), Some("t1"), "never overwritten unconfirmed");
+        update(&path(&dir), |h| {
+            h.get_mut("claude").unwrap().broken = Some(Broken { at: "2026-11-21T10:00:00Z".into(), reason: "x".into() });
+            Ok(())
+        })
+        .unwrap();
+        assert!(!store_login(&dir, "claude", &record("t3"), builtin(Expect::Replace)).unwrap(), "recorded once");
+        assert_eq!((secret("claude").as_deref(), load(&path(&dir)).unwrap()["claude"].broken.clone()), (Some("t3"), None));
+
+        update(&path(&dir), |h| Ok(h.insert("s".into(), Entry::new("sentry", None)))).unwrap();
+        let err = store_login(&dir, "s", &record("t4"), builtin(Expect::Replace)).unwrap_err().to_string();
+        assert!(err.contains("a `sentry` credential, not `anthropic`"), "{err}");
+        assert_eq!(secret("s"), None);
+        assert!(store_login(&dir, "Bad Name", &record("t5"), builtin(Expect::New)).is_err());
+
+        let mut older = shipped.clone();
+        older.pinned.other = crate::credentials::claim::Other::Ask;
+        let older = older.canonical();
+        for (name, expect) in [("claude", Expect::Replace), ("fresh", Expect::New)] {
+            let unshipped = Login { approve: Approve::Builtin(&older), ..builtin(expect) };
+            let err = store_login(&dir, name, &record("t6"), unshipped).unwrap_err().to_string();
+            assert!(err.contains("isn't the built-in `anthropic` claim this devsandbox ships"), "{err}");
+        }
+        assert_eq!((secret("claude").as_deref(), secret("fresh")), (Some("t3"), None), "the store untouched");
+        assert!(!load(&path(&dir)).unwrap().contains_key("fresh"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

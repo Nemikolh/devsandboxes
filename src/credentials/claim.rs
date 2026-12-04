@@ -137,6 +137,15 @@ pub enum Body {
     Form,
 }
 
+impl Body {
+    pub fn media_type(self) -> &'static str {
+        match self {
+            Body::Json => "application/json",
+            Body::Form => "application/x-www-form-urlencoded",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tokens {
