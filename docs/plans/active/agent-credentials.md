@@ -42,9 +42,24 @@ code, not spiked.
 | transport | SSE | one WebSocket per session, SSE only after a `426` on the upgrade; zstd request bodies | SSE |
 | proxy and CA | `HTTPS_PROXY` and `https_proxy` (lowercase wins), `NODE_EXTRA_CA_CERTS`; no pinning | the `HTTPS_PROXY` family (HTTP and WebSocket), `CODEX_CA_CERTIFICATE` (else `SSL_CERT_FILE`); no pinning | not spiked |
 
+Claude Code's login, re-spiked offline (2.1.336): the opened URL
+(through `$BROWSER`) and the printed one (a short link,
+`claude.ai/oauth/authorize?z-<challenge>`) carry one challenge and
+`state`; it always takes a paste beside the callback, and never checks a
+pasted `state`. The exchange is a JSON `POST /v1/oauth/token`
+(`grant_type`, `code`, `redirect_uri` (the paste callback for a pasted
+code), `client_id`, `code_verifier`, its own `state`, and `expires_in`
+for `setup-token`), given up after 30 s; it prints none of an error's
+`error_description`. The token response names the account
+(`account.email_address`, `organization.name`). A refresh is a JSON
+`refresh_token` grant 5 minutes before expiry; `CLAUDE_CODE_OAUTH_TOKEN`
+beats `.credentials.json`, so an env-wired Claude Code never refreshes.
+
 Unverified: Anthropic's server-side token prefixes (`sk-ant-oat01-`,
 `sk-ant-ort01-`) and lifetimes, so leak detection matches `sk-ant-`;
-Codex's TLS backend without a CA env.
+whether its token endpoint takes a form-encoded refresh (the home's
+renewal posts the claim's encoding, JSON); Codex's TLS backend without a
+CA env.
 
 Base-URL mode (`ANTHROPIC_BASE_URL` on any host but `api.anthropic.com`)
 turns off Claude Code's first-party features (Remote Control among
@@ -80,18 +95,32 @@ redeemable.
    the store. A URL opened outside the opener (copied by hand) isn't
    caught that way: Claude Code's printed URL carries the same challenge
    as the opened one, so its exchange matches the recorded flow and the
-   provider answers the swapped verifier with `invalid_grant`. A refusal
-   saying to open it through the tool's link, or to use `devsandbox
-   login`, needs another signal (*Open questions*).
+   provider answers the swapped verifier with `invalid_grant`. Nothing
+   before the exchange tells the two apart (same challenge, and Claude
+   Code sends its own `state`), so that `invalid_grant` on a recorded
+   flow is the signal: the home says why (a desktop notice and the
+   `access.log` reason: a link copied by hand can't be brokered, or the
+   code expired; log in from the page devsandbox opens, or `devsandbox
+   login`), and so does `error_description`, since Claude Code prints
+   none of it. Until this step the host opened Claude Code's URL as is
+   and forwarded its localhost callback, so the sandbox held a code and
+   verifier it could redeem directly: an authorize URL on a claim's
+   endpoint is now rewritten or refused, never opened as is.
 3. **The home confirms before it stores.** The tokens are held, not
    stored, until the user confirms on the home (or an approver, step 4b):
    a permission request of its own kind showing the instance, the target
    credential and the account the tokens belong to (read from the
-   `id_token`, or a profile call the home makes itself). An existing
+   token response's account fields or the `id_token`, both the
+   provider's answer to the home). An existing
    entry is never overwritten without this; a new credential's name is
-   picked there. Answered only by "once", never by a rule, signed policy
-   or a container. One pending login per credential: a second instance's
-   joins it or waits.
+   picked there (`access.<kind>.credential`, else the kind, by default).
+   Answered only by "once", never by a rule, signed policy
+   or a container. One pending login per credential: a second one is
+   refused, naming it. The exchange is held up to the claim's login
+   hold, past the client's own timeout (Claude Code's 30 s): a later
+   "once" still stores, so an env-wired agent works without logging in
+   again. The held tokens are memory only: a login request is never
+   written to `asks.json`, and a drain releases it, tokens dropped.
 4. **The tool gets phantoms.** The broker answers the exchange with the
    token response rewritten: `access_token`, `refresh_token` and
    `id_token` become phantoms of the instance (*Phantoms*), `expires_in`
@@ -337,8 +366,6 @@ Broker steps in brackets.
 
 ## Open questions
 
-- A Claude Code URL opened by hand carries the recorded challenge: what
-  signal tells its exchange apart, for a clear refusal?
 - Codex's brokered browser login redirects to the sandbox's
   `127.0.0.1:1455` from the host's browser: forward that callback into
   the instance, or broker the device flow only?
