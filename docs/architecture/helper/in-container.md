@@ -88,7 +88,10 @@ streams and everything else as usual.
   or why not (`no such socket (<path>)`, `connection refused (<path>)`, …),
   then splices the stream and the socket until both directions end. A
   command request spawns the command (`endpoint_server::spawn`) in a
-  process group of its own, as the request's `user` (`rpc_runs::lookup` /
+  process group of its own, as the request's `user` (the instance's
+  `remote_user`, the identity plan's exec user `devsandbox exec` runs as,
+  which may differ from the config's `remoteUser`:
+  [identity](../instances/identity.md#the-plan); `rpc_runs::lookup` /
   `switch_user`, the groups `docker exec -u` would give), entering the
   request's `cwd` after the switch (`enter_after_switch`), so a dir that
   user can't enter refuses it as `docker exec -u` would. Without a `user` (the instance has no `remote_user`) it runs as

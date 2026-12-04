@@ -113,7 +113,9 @@ recorded ([Brokered login](#brokered-login)); any other grant there,
   past the refusal); for the probe, a synthetic `200` from the broker
   (it would hide a real outage from the client) or pre-seeding the
   client's onboarding state so it skips the probe (fragile: a release
-  moves the state); `pass` routes with a `{var}`, a query, a body or a
+  moves the state; devsandbox seeds no client's state, though an agent
+  feature owning its client may, the risk then the feature's); `pass`
+  routes with a `{var}`, a query, a body or a
   phantom (each could carry a grant).
 - Code: `credentials::claim::Upstream::auth`, `credentials::claim::Upstream::pass`, `broker::policy::steps`,
   `broker::policy::is_auth_host`, `broker::policy::Action::Exchange`,

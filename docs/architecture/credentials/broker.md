@@ -898,7 +898,14 @@ placed instance's misses ask the member that placed it first
 
 A claim with a pinned `brokered` section (`claim::Brokered`; `anthropic`,
 [providers](providers.md#anthropic)) has its login's front channel go
-through the host. The instance's host prepares every URL the container
+through the host, when the client opens its URL through the helper's
+opener: Claude Code does so through `BROWSER`, which `run` sets to the
+opener when the helper is installed (`commands::run::tool_env`) unless
+the sandbox sets its own.
+Without `BROWSER` and a display it opens nothing and only prints the
+URL, whose exchange then has no recorded flow and is refused.
+
+The instance's host prepares every URL the container
 opens (`open::prepare`, [bridges](../helper/bridges.md#opening-urls-kind-open)):
 before routing and before any loopback forward, the instance's claims in
 `state.toml` (each one's pinned copy, `claim::from_canonical`) that carry

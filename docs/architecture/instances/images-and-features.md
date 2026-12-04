@@ -163,10 +163,14 @@ Order (install order) and the lack of arguments are the same.
   (`endpoints::check_name`); exactly one of `socket` and `command`;
   `socket` an absolute path without `..` or NUL; `command` 1 to 64
   strings of at most 4 KiB, 32 KiB in all, the program an absolute path,
-  no NUL (`devsbd::endpoint::check_command`). A command runs in the
-  instance's workspace as its `remoteUser` (without one, as the helper's
-  own user: root when the container runs as root, as `_REMOTE_USER`
-  falls back to `root`), with `devsandbox exec`'s env (remoteEnv, git's
+  no NUL (`devsbd::endpoint::check_command`). A command runs as
+  `devsandbox exec` runs one: in the instance's workspace as the identity
+  plan's exec user (`state::Instance::remote_user`,
+  [identity](identity.md#the-plan); under `identity = "host"`, root on
+  rootless docker, where root is the host user), which may differ from
+  the config's `remoteUser`; with none
+  recorded, as the helper's own user (root when the container runs as
+  root, as `_REMOTE_USER` falls back to `root`); with `devsandbox exec`'s env (remoteEnv, git's
   env, its home, the ssh agent socket) and `DEVSANDBOX_CALLER` the caller
   (`user`), and is killed when its stream ends
   ([helper](../helper/in-container.md#devsbd-daemon)). `caller`

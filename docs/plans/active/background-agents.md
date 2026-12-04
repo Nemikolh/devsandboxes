@@ -8,7 +8,8 @@ lives in [client-server](../../architecture/daemon/client-server.md)
 [images-and-features](../../architecture/instances/images-and-features.md).
 Any agent: zidane (a socket server of its own), Codex (`codex app-server
 --listen unix://PATH`, WebSocket over the socket), Claude Code (stdio
-only, `claude -p` stream-json), hence phase 1b. Running an agent in the sandbox needs
+only, `claude -p --input-format stream-json --output-format stream-json
+--verbose`; without `--verbose` it exits 1), hence phase 1b. Running an agent in the sandbox needs
 [agent-credentials](agent-credentials.md) (an agent in the
 sandbox has no model key); endpoints need [helper-rpc](helper-rpc.md)'s
 host-opened channels and the fleet's routed streams ([fleet](fleet.md),

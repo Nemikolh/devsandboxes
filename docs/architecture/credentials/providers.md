@@ -114,7 +114,8 @@ Claude Code's provider (`src/credentials/builtin/anthropic.json`).
   uninjected. Claude Code's interactive first start probes it and
   `api.anthropic.com/api/hello` (scoped in `client.read`) and exits
   with "Unable to connect to Anthropic services" unless both answer
-  `200`.
+  `200`. Once its onboarding state is saved (`hasCompletedOnboarding` in
+  `<CLAUDE_CONFIG_DIR>/.claude.json`), it skips the probe.
 - **Slot and tokens**: `Authorization: Bearer {token}`, OAuth only: no
   `x-api-key` slot, and `tokens.accept` is `sk-ant-oat`. The phantom's
   prefix is `sk-ant-oat01-dsbx_`: Claude Code takes a token as OAuth by
@@ -177,10 +178,18 @@ Claude Code's provider (`src/credentials/builtin/anthropic.json`).
   `/v1/environments/*`, `/v1/sessions*`). Run offline against a proxy
   answering only `POST /v1/messages`, `POST /v1/oauth/token` and every
   `/hello` with `200`, and every other route with a `404`
-  (`not_found_error`), Claude Code completes a turn in `-p` and the TUI.
-  `other: deny` answers `403` (`permission_error`) instead, which no run
-  exercised; a read of its code found no `403` handling that would
-  break on these routes.
+  (`not_found_error`), Claude Code completes a turn in `-p` and the TUI;
+  that run had file credentials (the fixture's `seen`). A pasted token
+  alone covers `-p` and any config dir that finished onboarding: on a
+  fresh config dir the TUI shows its theme picker and "Select login
+  method" even with `CLAUDE_CODE_OAUTH_TOKEN` set, so it needs a
+  brokered `/login` or a feature seeding its onboarding state
+  (`hasCompletedOnboarding` in `<CLAUDE_CONFIG_DIR>/.claude.json`, which
+  also skips the `/hello` probes). A second run, against a broker
+  refusing under `other: deny` (`403` `permission_error`) with Claude
+  Code's traffic-reducing env vars unset, had `/api/eval/*`,
+  `/api/event_logging/v2/batch` and `/api/directory/*` refused, and a
+  turn completed in `-p` and the TUI.
 - **Not the claim's**: `downloads.claude.ai` (updates, plugins, the
   model catalog), `mcp-proxy.anthropic.com`, the Datadog intakes,
   `raw.githubusercontent.com` and `api.github.com` go out as any other

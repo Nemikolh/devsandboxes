@@ -395,11 +395,13 @@ from before it answers `unsupported` on the host instead of a parse error
 [protocol](protocol.md#endpoints).
 
 - Why: agents like Claude Code serve only stdio
-  (`claude -p --input-format stream-json --output-format stream-json`),
+  (`claude -p --input-format stream-json --output-format stream-json
+  --verbose`),
   no socket; a command endpoint makes them reachable like any endpoint.
   The child's lifetime is the stream's: one stdio protocol has one client,
   and the stream is that client. It runs as `devsandbox exec` runs a
-  command: the instance's `remote_user`, its workspace, and the env
+  command: the instance's `remote_user` (the identity plan's exec user,
+  which may differ from the config's `remoteUser`), its workspace, and the env
   `commands::exec::exec_context` builds (remoteEnv, git's env, home, the
   ssh agent socket), computed by the host and sent in the request, since
   agents need remoteEnv and git's env. A non-root helper runs it only as
