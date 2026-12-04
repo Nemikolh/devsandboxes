@@ -14,7 +14,15 @@
 //! we can't switch otherwise), over our env, then the request's, then the
 //! user's `USER`/`LOGNAME` (and `HOME` unless the request set it), then
 //! `DEVSANDBOX_CALLER`, last so nothing overrides it; stdin and stdout are
-//! the stream, stderr null. It ends when the command exits, the host is
+//! the stream, stderr a pipe drained into its last [`TAIL`] bytes, so a
+//! chatty stderr never blocks the command, and read for at most
+//! [`EXIT_WAIT`] past the kill. Exiting nonzero or by a signal
+//! on its own (not by our kill) is a failure, told through `tell` as
+//! `exited <n>: <tail>` / `killed by signal <n>: <tail>` (control characters
+//! escaped, at most [`MAX_REASON`] bytes) before stdout's EOF goes out: the
+//! daemon makes it that EOF's `Eof` reason. Stdout's EOF waits up to
+//! [`EXIT_WAIT`] for the exit, so a failure later than that goes untold.
+//! It ends when the command exits, the host is
 //! gone, or both directions are done (after [`GRACE`] for the command to
 //! exit on its own): the group gets `SIGTERM`, then `SIGKILL` once
 //! [`GRACE`] passes with a member alive, the command unreaped until then
@@ -30,12 +38,12 @@ use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::boot::Account;
-use crate::endpoint::{self, Request};
+use crate::endpoint::{self, Request, MAX_REASON};
 use crate::mux::Conn;
 use crate::runs::{signal_group, SIGKILL};
 
@@ -49,12 +57,16 @@ const TICK: Duration = Duration::from_millis(50);
 
 const SIGTERM: i32 = 15;
 
-pub fn accept() -> Option<Conn> {
+const EXIT_WAIT: Duration = Duration::from_millis(500);
+
+const TAIL: usize = 2048;
+
+pub fn accept(tell: impl FnOnce(&str) + Send + 'static) -> Option<Conn> {
     let (ours, theirs) = UnixStream::pair().ok()?;
     std::thread::Builder::new()
         .name("endpoint".into())
         .stack_size(STACK)
-        .spawn(move || serve(theirs, |path| UnixStream::connect(path), GRACE))
+        .spawn(move || serve(theirs, |path| UnixStream::connect(path), GRACE, tell))
         .ok()?;
     Some(ours.into())
 }
@@ -64,7 +76,12 @@ enum Opened {
     Command(Child),
 }
 
-fn serve(stream: UnixStream, dial: impl Fn(&str) -> io::Result<UnixStream>, grace: Duration) {
+fn serve(
+    stream: UnixStream,
+    dial: impl Fn(&str) -> io::Result<UnixStream>,
+    grace: Duration,
+    tell: impl FnOnce(&str) + Send + 'static,
+) {
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     let opened = endpoint::read_line(&mut &stream, endpoint::MAX_REQUEST)
         .map_err(|e| format!("endpoint request: {e}"))
@@ -86,7 +103,7 @@ fn serve(stream: UnixStream, dial: impl Fn(&str) -> io::Result<UnixStream>, grac
     let _ = stream.set_read_timeout(None);
     match opened {
         Ok(Opened::Socket(target)) => splice(stream, target),
-        Ok(Opened::Command(child)) => run_command(stream, child, grace),
+        Ok(Opened::Command(child)) => run_command(stream, child, grace, tell),
         Err(_) => {
             let _ = stream.shutdown(Shutdown::Write);
             let _ = io::copy(&mut &stream, &mut io::sink());
@@ -163,7 +180,7 @@ fn spawn(
     let (program, args) = command.split_first().ok_or("`command` is empty")?;
     let cwd = std::ffi::CString::new(how.cwd).map_err(|_| format!("cannot run `{program}`: no such directory {}", how.cwd))?;
     let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     cmd.envs(how.env.iter().map(|(k, v)| (k, v)));
     if let Some(a) = &account {
         if !how.env.iter().any(|(k, _)| k == "HOME") {
@@ -229,6 +246,9 @@ struct Flags {
     drained: bool,
     gone: bool,
     exited: bool,
+    own_exit: Option<Exit>,
+    ending: bool,
+    errs_done: bool,
     killed: bool,
 }
 
@@ -250,14 +270,15 @@ impl Ends {
     }
 }
 
-fn run_command(stream: UnixStream, mut child: Child, grace: Duration) {
-    let (Some(mut stdin), Some(stdout), Ok(from_host), Ok(to_host)) =
-        (child.stdin.take(), child.stdout.take(), stream.try_clone(), stream.try_clone())
+fn run_command(stream: UnixStream, mut child: Child, grace: Duration, tell: impl FnOnce(&str) + Send + 'static) {
+    let (Some(mut stdin), Some(stdout), Some(stderr), Ok(from_host), Ok(to_host)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take(), stream.try_clone(), stream.try_clone())
     else {
         return end_command(child, grace);
     };
     let pid = child.id();
     let ends = Arc::new(Ends::default());
+    let tail = Arc::new(Mutex::new(Tail::default()));
     let thread = |name: &str, stack: usize, body: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new().name(name.into()).stack_size(stack).spawn(body).ok()
     };
@@ -274,12 +295,30 @@ fn run_command(stream: UnixStream, mut child: Child, grace: Duration) {
             }
         }),
     );
+    let (e, t) = (Arc::clone(&ends), Arc::clone(&tail));
+    let errs = thread(
+        "endpoint-err",
+        STACK,
+        Box::new(move || {
+            let keep = |bytes: &[u8]| {
+                t.lock().unwrap_or_else(|e| e.into_inner()).push(bytes);
+                Ok(())
+            };
+            let _ = drain(stderr, keep, &e, EXIT_WAIT);
+            e.set(|f| f.errs_done = true);
+        }),
+    );
     let e = Arc::clone(&ends);
     let down = thread(
         "endpoint-down",
         STACK,
         Box::new(move || {
-            let drained = drain(stdout, &to_host, &e);
+            let drained = drain(stdout, |bytes| (&to_host).write_all(bytes), &e, grace);
+            if drained.is_ok()
+                && let Some(why) = failure_seen(&e, &tail)
+            {
+                tell(&why);
+            }
             e.set(|f| {
                 f.drained = true;
                 if drained.is_ok() {
@@ -296,28 +335,88 @@ fn run_command(stream: UnixStream, mut child: Child, grace: Duration) {
         "endpoint-wait",
         32 * 1024,
         Box::new(move || {
-            wait_exit(pid);
-            e.set(|f| f.exited = true);
+            let exit = wait_exit(pid);
+            e.set(|f| {
+                f.exited = true;
+                if !f.ending {
+                    f.own_exit = exit;
+                }
+            });
         }),
     );
-    if up.is_none() || down.is_none() || waiter.is_none() {
+    if up.is_none() || down.is_none() || errs.is_none() || waiter.is_none() {
         ends.set(|f| f.gone = true);
     }
     ends.wait(|f| f.gone || f.exited || (f.up && f.down) || (!f.drained && crate::rpc_server::hung_up(&stream)), None);
     if ends.get(|f| f.up && f.down && !f.gone) {
         ends.wait(|f| f.exited, Some(Instant::now() + grace));
     }
+    ends.set(|f| f.ending = true);
     kill_group(pid, grace);
     ends.set(|f| f.killed = true);
     ends.wait(|f| f.drained, Some(Instant::now() + grace));
     let _ = stream.shutdown(Shutdown::Both);
-    for t in [down, up].into_iter().flatten() {
+    for t in [down, up, errs].into_iter().flatten() {
         let _ = t.join();
     }
     let _ = child.wait();
     if let Some(t) = waiter {
         let _ = t.join();
     }
+}
+
+fn failure_seen(ends: &Ends, tail: &Mutex<Tail>) -> Option<String> {
+    ends.wait(|f| f.exited || f.ending || f.gone, Some(Instant::now() + EXIT_WAIT));
+    let exit = ends.get(|f| f.own_exit)?;
+    if exit == Exit::Code(0) {
+        return None;
+    }
+    ends.wait(|f| f.errs_done, Some(Instant::now() + EXIT_WAIT));
+    failure(exit, &tail.lock().unwrap_or_else(|e| e.into_inner()).0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exit {
+    Code(i32),
+    Signal(i32),
+}
+
+#[derive(Default)]
+struct Tail(Vec<u8>);
+
+impl Tail {
+    fn push(&mut self, bytes: &[u8]) {
+        let bytes = &bytes[bytes.len().saturating_sub(TAIL)..];
+        let over = (self.0.len() + bytes.len()).saturating_sub(TAIL);
+        self.0.drain(..over);
+        self.0.extend_from_slice(bytes);
+    }
+}
+
+fn failure(exit: Exit, tail: &[u8]) -> Option<String> {
+    let head = match exit {
+        Exit::Code(0) => return None,
+        Exit::Code(n) => format!("exited {n}"),
+        Exit::Signal(n) => format!("killed by signal {n}"),
+    };
+    let start = tail.iter().position(|b| b & 0xc0 != 0x80).unwrap_or(tail.len());
+    let text = String::from_utf8_lossy(&tail[start..]);
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(head);
+    }
+    let mut room = MAX_REASON - head.len() - ": …".len();
+    let mut cut = text.len();
+    for (at, c) in text.char_indices().rev() {
+        let len = if crate::escape::hidden(c) { c.escape_default().len() } else { c.len_utf8() };
+        if len > room {
+            break;
+        }
+        room -= len;
+        cut = at;
+    }
+    let more = if cut > 0 { "…" } else { "" };
+    Some(format!("{head}: {more}{}", crate::escape::escape_controls(&text[cut..])))
 }
 
 fn end_command(mut child: Child, grace: Duration) {
@@ -366,18 +465,28 @@ fn feed(from: &UnixStream, stdin: &mut std::process::ChildStdin, ends: &Ends) ->
     }
 }
 
-fn drain(mut stdout: ChildStdout, to: &UnixStream, ends: &Ends) -> io::Result<()> {
+fn drain(
+    mut from: impl Read + AsRawFd,
+    mut to: impl FnMut(&[u8]) -> io::Result<()>,
+    ends: &Ends,
+    linger: Duration,
+) -> io::Result<()> {
     let mut buf = vec![0u8; 16 * 1024];
+    let mut killed_at = None;
     loop {
-        if !ready(stdout.as_raw_fd(), POLLIN, TICK) {
-            if ends.get(|f| f.killed) {
+        let killed = ends.get(|f| f.killed);
+        if killed && killed_at.get_or_insert_with(Instant::now).elapsed() >= linger {
+            return Ok(());
+        }
+        if !ready(from.as_raw_fd(), POLLIN, TICK) {
+            if killed {
                 return Ok(());
             }
             continue;
         }
-        match stdout.read(&mut buf) {
+        match from.read(&mut buf) {
             Ok(0) => return Ok(()),
-            Ok(n) => (&*to).write_all(&buf[..n])?,
+            Ok(n) => to(&buf[..n])?,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
@@ -409,7 +518,7 @@ fn ready(fd: RawFd, events: i16, timeout: Duration) -> bool {
     n > 0 && fd.revents != 0
 }
 
-fn wait_exit(pid: u32) {
+fn wait_exit(pid: u32) -> Option<Exit> {
     unsafe extern "C" {
         fn waitid(idtype: i32, id: u32, info: *mut u64, options: i32) -> i32;
     }
@@ -421,8 +530,26 @@ fn wait_exit(pid: u32) {
     let mut info = [0u64; 16];
     while unsafe { waitid(p_pid, pid, info.as_mut_ptr(), options) } != 0 {
         if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return;
+            return None;
         }
+    }
+    let words: [i32; 32] = unsafe { std::mem::transmute(info) };
+    exit_of(&words)
+}
+
+fn exit_of(siginfo: &[i32; 32]) -> Option<Exit> {
+    const SI_CODE: usize = 2;
+    #[cfg(target_os = "linux")]
+    const SI_STATUS: usize = 6;
+    #[cfg(not(target_os = "linux"))]
+    const SI_STATUS: usize = 5;
+    const CLD_EXITED: i32 = 1;
+    const CLD_KILLED: i32 = 2;
+    const CLD_DUMPED: i32 = 3;
+    match siginfo[SI_CODE] {
+        CLD_EXITED => Some(Exit::Code(siginfo[SI_STATUS])),
+        CLD_KILLED | CLD_DUMPED => Some(Exit::Signal(siginfo[SI_STATUS])),
+        _ => None,
     }
 }
 
@@ -453,10 +580,22 @@ mod tests {
         dir
     }
 
-    fn open_with(dial: impl Fn(&str) -> io::Result<UnixStream> + Send + 'static, grace: Duration) -> (UnixStream, std::thread::JoinHandle<()>) {
+    type Told = Arc<Mutex<Option<String>>>;
+
+    fn open_told(
+        dial: impl Fn(&str) -> io::Result<UnixStream> + Send + 'static,
+        grace: Duration,
+    ) -> (UnixStream, std::thread::JoinHandle<()>, Told) {
         let (host, theirs) = UnixStream::pair().unwrap();
         host.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let served = std::thread::spawn(move || serve(theirs, dial, grace));
+        let told = Told::default();
+        let t = Arc::clone(&told);
+        let served = std::thread::spawn(move || serve(theirs, dial, grace, move |why| *t.lock().unwrap() = Some(why.into())));
+        (host, served, told)
+    }
+
+    fn open_with(dial: impl Fn(&str) -> io::Result<UnixStream> + Send + 'static, grace: Duration) -> (UnixStream, std::thread::JoinHandle<()>) {
+        let (host, served, _) = open_told(dial, grace);
         (host, served)
     }
 
@@ -654,7 +793,7 @@ mod tests {
         let (mut host, theirs) = UnixStream::pair().unwrap();
         host.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         small_send_buffer(&theirs);
-        let served = std::thread::spawn(move || serve(theirs, |_| panic!("dialed"), GRACE));
+        let served = std::thread::spawn(move || serve(theirs, |_| panic!("dialed"), GRACE, |_| {}));
         host.write_all(&sh("echo $$; head -c 40000 /dev/zero | tr '\\0' x; exec 0<&-; sleep 0.3; exit 0", "/tmp").encode()).unwrap();
         assert_eq!(answer(&mut host), Ok(()));
         let writer = host.try_clone().unwrap();
@@ -712,6 +851,106 @@ mod tests {
         assert_eq!(ended, Ok(true), "the stream ended once the host was gone");
         assert!(gone(pid), "the command was killed and reaped");
         writing.join().unwrap();
+    }
+
+    fn told(script: &str, input: &[u8]) -> (String, Option<String>) {
+        let (mut host, served, told) = open_told(|_| panic!("dialed"), GRACE);
+        host.write_all(&sh(script, "/tmp").encode()).unwrap();
+        assert_eq!(answer(&mut host), Ok(()));
+        host.write_all(input).unwrap();
+        host.shutdown(Shutdown::Write).unwrap();
+        let mut out = String::new();
+        host.read_to_string(&mut out).unwrap();
+        let why = told.lock().unwrap().clone();
+        served.join().unwrap();
+        assert_eq!(*told.lock().unwrap(), why, "told before stdout's EOF");
+        (out, why)
+    }
+
+    #[test]
+    fn a_failed_command_tells_its_exit_and_stderr_tail_before_stdouts_eof() {
+        let (out, why) = told("echo partial; echo 'error: --verbose is required' >&2; exit 1", b"");
+        assert_eq!(out, "partial\n", "stdout untouched");
+        assert_eq!(why.as_deref(), Some("exited 1: error: --verbose is required"));
+        assert_eq!(told("exit 4", b"").1.as_deref(), Some("exited 4"), "no stderr, no tail");
+        let (_, why) = told("echo dying >&2; kill -KILL $$", b"");
+        assert_eq!(why.as_deref(), Some("killed by signal 9: dying"));
+        let (_, why) = told("printf 'bad\\033[31m\\r\\tx\\nnext\\n' >&2; exit 2", b"");
+        assert_eq!(why.as_deref(), Some("exited 2: bad\\u{1b}[31m\\r\\tx\\nnext"), "control characters escaped");
+    }
+
+    #[test]
+    fn a_clean_exit_tells_nothing() {
+        assert_eq!(told("echo noise >&2; cat", b"hi"), ("hi".to_string(), None));
+    }
+
+    #[test]
+    fn a_chatty_stderr_never_blocks_and_only_its_tail_is_told() {
+        let script = "head -c 1000000 /dev/zero | tr '\\0' e >&2; read -r l; echo \"got $l\"; echo last words >&2; exit 3";
+        let (out, why) = told(script, b"ping\n");
+        assert_eq!(out, "got ping\n", "it ran past a full stderr pipe");
+        let why = why.unwrap();
+        assert!(why.starts_with("exited 3: …eee") && why.ends_with("eeelast words"), "{why}");
+        assert!(why.len() <= MAX_REASON, "{}", why.len());
+    }
+
+    #[test]
+    fn a_command_killed_because_its_stream_ended_tells_nothing() {
+        let (mut host, served, told) = open_told(|_| panic!("dialed"), Duration::from_millis(200));
+        host.write_all(&sh("echo bye >&2; exec sleep 30", "/tmp").encode()).unwrap();
+        assert_eq!(answer(&mut host), Ok(()));
+        host.shutdown(Shutdown::Both).unwrap();
+        served.join().unwrap();
+        assert_eq!(*told.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn a_writer_outside_the_group_flooding_stderr_doesnt_hold_the_stream() {
+        let script = "setsid yes spam >&2 & p=$!; \
+            until [ \"$(cut -d' ' -f6 /proc/$p/stat)\" = $p ]; do sleep 0.05; done; echo $p; exit 1";
+        let (mut host, served, _) = open_told(|_| panic!("dialed"), Duration::from_millis(200));
+        host.write_all(&sh(script, "/tmp").encode()).unwrap();
+        assert_eq!(answer(&mut host), Ok(()));
+        let mut out = String::new();
+        host.read_to_string(&mut out).unwrap();
+        let escaped = pid_of(&out);
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(served.join().is_ok()));
+        let ended = ended.recv_timeout(Duration::from_secs(5));
+        let _ = Command::new("kill").args(["-9", &escaped.to_string()]).status();
+        assert_eq!(ended, Ok(true), "the stream ended though its stderr never goes idle");
+    }
+
+    #[test]
+    fn a_reason_is_bounded_whatever_the_tail_escapes_to() {
+        let tail = vec![0x1bu8; TAIL];
+        let why = failure(Exit::Code(1), &tail).unwrap();
+        assert!(why.len() <= MAX_REASON && why.starts_with("exited 1: …\\u{1b}") && why.ends_with("\\u{1b}"), "{why}");
+        let why = failure(Exit::Code(1), "\u{202e}".repeat(TAIL / 3).as_bytes()).unwrap();
+        assert!(why.len() <= MAX_REASON && why.ends_with("\\u{202e}"), "bidi controls count as escaped: {}", why.len());
+        assert_eq!(failure(Exit::Code(0), b"warning"), None);
+        assert_eq!(failure(Exit::Code(1), &"é x".as_bytes()[1..]), Some("exited 1: x".into()), "a char cut by the tail is dropped");
+        let mut t = Tail::default();
+        t.push(&[b'a'; 3000]);
+        t.push(b"bc");
+        assert_eq!((t.0.len(), &t.0[TAIL - 2..]), (TAIL, &b"bc"[..]));
+    }
+
+    #[test]
+    fn the_exit_is_read_from_siginfo() {
+        #[cfg(target_os = "linux")]
+        const STATUS: usize = 6;
+        #[cfg(not(target_os = "linux"))]
+        const STATUS: usize = 5;
+        let info = |code: i32, status: i32| {
+            let mut w = [0i32; 32];
+            (w[2], w[STATUS]) = (code, status);
+            exit_of(&w)
+        };
+        assert_eq!(info(1, 3), Some(Exit::Code(3)));
+        assert_eq!(info(2, 15), Some(Exit::Signal(15)));
+        assert_eq!(info(3, 11), Some(Exit::Signal(11)), "dumped core");
+        assert_eq!(info(5, 0), None, "stopped isn't an exit");
     }
 
     #[test]

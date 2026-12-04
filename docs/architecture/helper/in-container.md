@@ -103,14 +103,27 @@ streams and everything else as usual.
   user's `USER` and `LOGNAME` from passwd, and `HOME` from passwd unless
   the request set one (the instance's `home`), then `DEVSANDBOX_CALLER`
   (the request's `caller`), last so no other source overrides it; stdin
-  and stdout are the stream, stderr is null. The answer is `ok` once it
+  and stdout are the stream, stderr a pipe drained on a thread of its
+  own into its last `endpoint_server::TAIL` (2 KiB) bytes, so a chatty
+  stderr never blocks the command, and read for at most
+  `endpoint_server::EXIT_WAIT` past the kill, so a writer that left the
+  group can't hold the stream. The answer is `ok` once it
   spawned, or why not (`no user `<name>` in this container`, `cannot run
   `<program>`: no such directory <cwd>`, `…: permission denied entering
   <cwd>`, `cannot run `<program>`: no such file or directory`, `…:
   permission denied`, …; the cwd's failures reach the parent as reserved
   errnos, `CWD_MISSING` / `CWD_DENIED`, since a `pre_exec` error is only
   an errno). The host's `Eof`
-  closes the command's stdin, its stdout's EOF is the daemon's `Eof`; a
+  closes the command's stdin, its stdout's EOF is the daemon's `Eof`,
+  sent once the command exited or `endpoint_server::EXIT_WAIT` (500 ms)
+  passed: a command that exits nonzero or by a signal on its own (seen by
+  `waitid` before the daemon's kill, `endpoint_server::failure_seen`) has
+  that `Eof` carry `exited <code>: <tail>` or `killed by signal <n>:
+  <tail>` (`endpoint_server::failure`: the tail trimmed, control
+  characters escaped (`escape::escape_controls`), cut from the front to
+  `endpoint::MAX_REASON` (1 KiB)), handed
+  to the mux by the `tell` that `accept` gets (`Mux::set_eof_reason`),
+  which the host logs ([bridges.md](bridges.md#host--container-requests)); a
   command that closes its stdin gets nothing more, the host's further bytes
   dropped. The stream ends when the command exits (seen by
   `waitid(WNOWAIT)`, so it stays unreaped and its group's id can't be
@@ -125,7 +138,7 @@ streams and everything else as usual.
   input ends: stdin closes, then the usual grace and kill), and stdout
   stops once idle after it, so a process that left the group holding
   either pipe holds nothing. One open
-  is one command and three threads beside its own, bounded by the
+  is one command and four threads beside its own, bounded by the
   bridge's host-opened stream cap like any endpoint. The daemon always
   advertises `caps::ENDPOINT` and `caps::ENDPOINT_COMMAND`.
 - **Outbox flusher**: sends queued records oldest first, one `Open(NOTIFY)`

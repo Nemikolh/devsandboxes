@@ -2356,7 +2356,8 @@ impl endpoint_open::Wake for OpenWake<'_> {
     type Opened = crate::devsbd::mux::Conn;
 
     fn open(&mut self) -> Result<Self::Opened, helper::EndpointError> {
-        self.client.open_endpoint(&self.target.container, self.request)
+        let what = format!("{} of {}", self.target.endpoint.name.escape_debug(), self.target.instance.escape_debug());
+        self.client.open_endpoint(&self.target.container, &what, self.request)
     }
 
     fn ensure_started(&mut self) -> Result<endpoint_open::Woke, String> {

@@ -489,8 +489,16 @@ fn serve_bridge(mut conn: UnixStream, bridges: Arc<Bridges>, hash: &str, lock: &
     let Ok(out) = conn.try_clone() else { return };
     let mux = Mux::new(out);
     mux.on_port_query(Arc::new(crate::listeners::lookup));
-    mux.on_host_open(Arc::new(|_, channel| match channel {
-        channel::ENDPOINT => crate::endpoint_server::accept(),
+    let weak = Arc::downgrade(&mux);
+    mux.on_host_open(Arc::new(move |stream, channel| match channel {
+        channel::ENDPOINT => {
+            let mux = weak.clone();
+            crate::endpoint_server::accept(move |reason| {
+                if let Some(mux) = mux.upgrade() {
+                    mux.set_eof_reason(stream, reason);
+                }
+            })
+        }
         _ => crate::rpc_server::accept(channel),
     }));
     Bridges::attach_conn(&bridges, &mux, hello_caps, conn.try_clone().ok());
@@ -612,7 +620,7 @@ fn control_follow(bridges: &Bridges, ids: &AtomicU32, request: &[u8], conn: Unix
     let Ok((ours, theirs)) = UnixStream::pair() else { return };
     let sent = mux.attach(stream, theirs, Some(channel::CONTROL)).and_then(|()| {
         mux.send(&Frame::Data { stream, bytes: request.to_vec() })?;
-        mux.send(&Frame::Eof { stream })
+        mux.send(&Frame::Eof { stream, reason: String::new() })
     });
     if sent.is_err() {
         return;
@@ -666,7 +674,7 @@ fn control_exchange(bridges: &Bridges, ids: &AtomicU32, request: &[u8], timeout:
     let Ok((mut ours, theirs)) = UnixStream::pair() else { return disconnected() };
     let sent = mux.attach(stream, theirs, Some(channel::CONTROL)).and_then(|()| {
         mux.send(&Frame::Data { stream, bytes: request.to_vec() })?;
-        mux.send(&Frame::Eof { stream })
+        mux.send(&Frame::Eof { stream, reason: String::new() })
     });
     if sent.is_err() {
         return disconnected();
@@ -737,7 +745,7 @@ fn send_record(mux: &Arc<Mux>, stream: u32, record: &[u8], timeout: Duration) ->
     let (mut ours, theirs) = UnixStream::pair()?;
     mux.attach(stream, theirs, Some(channel::NOTIFY))?;
     mux.send(&Frame::Data { stream, bytes: record.to_vec() })?;
-    mux.send(&Frame::Eof { stream })?;
+    mux.send(&Frame::Eof { stream, reason: String::new() })?;
     let deadline = Instant::now() + timeout;
     let mut reply = Vec::new();
     let mut buf = [0u8; 16];

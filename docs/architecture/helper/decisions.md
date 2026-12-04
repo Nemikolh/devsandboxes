@@ -422,6 +422,18 @@ from before it answers `unsupported` on the host instead of a parse error
   a session, `SIGKILL` bounds one that won't go; seeing its exit with
   `WNOWAIT` and reaping only after the kill keeps its pid, the group's
   id, from being reused by an unrelated group meanwhile.
+- Why a failure rides the stdout's `Eof` as its reason: after `ok` the
+  stream is the command's bytes, and a client like `claude -p` exiting 1
+  over a missing flag otherwise only sees EOF. The stderr tail (bounded,
+  drained while it runs: a full pipe would block it) says why, the host
+  logs it; a kill on the stream's end isn't the command failing, so it
+  says nothing. Not a `Close` reason: the receiver drops data it hasn't
+  written out yet, and after the host's own `Eof` the daemon's ends the
+  stream before a `Close` lands. Stdout's EOF waits `EXIT_WAIT` for the
+  exit status, which a command closing stdout early pays once.
+- Rejected: interleaving stderr into stdout (corrupts a stream-json
+  protocol); the helper's own stderr (unbounded, nowhere visible); an
+  in-band error frame after `ok` (the stream is the command's bytes).
 - Rejected: a long-lived supervised process shared between streams
   (a turn in flight would survive the client), since a single-client
   stdio protocol can't be shared between two clients; folding the form
@@ -429,4 +441,5 @@ from before it answers `unsupported` on the host instead of a parse error
   as malformed, not as missing a feature).
 - Code: `endpoint::Request`, `endpoint::check_command`, `endpoint::check_env`,
   `endpoint_server::spawn`, `endpoint_server::run_command`,
+  `endpoint_server::failure`, `Mux::set_eof_reason`, `Mux::open_host_told`,
   `proto::caps::ENDPOINT_COMMAND`

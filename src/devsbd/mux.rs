@@ -212,10 +212,11 @@ impl Write for Conn {
 
 /// Called once when a host-initiated stream ends, with the reason: the peer's
 /// `Close` reason (e.g. `connection refused`), our own local error, `"bridge
-/// closed"` when the connection went away, or empty for a clean close. Runs on
-/// a mux thread, possibly the frame reader: keep it quick (e.g. send on a
+/// closed"` when the connection went away, or empty for a clean close; then
+/// the reason the peer's `Eof` carried (empty when none). Runs on a mux
+/// thread, possibly the frame reader: keep it quick (e.g. send on a
 /// channel), or every stream on the connection waits.
-pub type OnClose = Box<dyn FnOnce(String) + Send>;
+type OnClose = Box<dyn FnOnce(String, String) + Send>;
 
 enum Entry {
     Legacy(Arc<Conn>),
@@ -246,6 +247,8 @@ struct FlowState {
     ungranted: u32,
     eof_sent: bool,
     eof_received: bool,
+    eof_reason: String,
+    peer_eof_reason: String,
     drained: bool,
     accepted: bool,
     closed: bool,
@@ -264,6 +267,8 @@ impl Flow {
                 ungranted: 0,
                 eof_sent: false,
                 eof_received: false,
+                eof_reason: String::new(),
+                peer_eof_reason: String::new(),
                 drained: false,
                 accepted: false,
                 closed: false,
@@ -283,14 +288,15 @@ impl Flow {
             st.closed = true;
             st.queue.clear();
             st.close_reason.clone_from(&reason);
-            (st.conn.clone(), st.on_close.take())
+            let told = std::mem::take(&mut st.peer_eof_reason);
+            (st.conn.clone(), st.on_close.take().map(|f| (f, told)))
         };
         self.cv.notify_all();
         if let Some(conn) = conn {
             let _ = conn.shutdown(Shutdown::Both);
         }
-        if let Some(f) = on_close {
-            f(reason);
+        if let Some((f, told)) = on_close {
+            f(reason, told);
         }
     }
 }
@@ -690,7 +696,7 @@ impl Mux {
         validate_connect_target(host, port)?;
         let conn = conn.into();
         let reader = conn.try_clone()?;
-        let flow = Flow::new(None, Some(Box::new(on_close)));
+        let flow = Flow::new(None, Some(Box::new(move |reason, _| on_close(reason))));
         let stream = {
             let mut live = self.streams.lock().unwrap();
             let mut next = self.next_host.load(Ordering::Relaxed);
@@ -715,13 +721,26 @@ impl Mux {
     /// receive, `shutdown(Write)` to send `Eof`. `on_close` runs once when the
     /// stream ends (both `Eof`s: empty reason; else the peer's `Close`
     /// reason, ours from [`close_stream`](Self::close_stream), or `"bridge
-    /// closed"`); it isn't called when this returns `Err`, which it does for a
-    /// legacy channel or a connection already gone.
+    /// closed"`); it isn't called when this returns `Err`, which it does for
+    /// a legacy channel or a connection already gone.
     #[allow(dead_code, reason = "host side (serve::helper)")]
     pub fn open_host(
         self: &Arc<Self>,
         channel: u8,
         on_close: impl FnOnce(String) + Send + 'static,
+    ) -> io::Result<(u32, Conn)> {
+        self.open_host_told(channel, move |reason, _| on_close(reason))
+    }
+
+    /// [`open_host`](Self::open_host) whose `on_close` also gets the reason
+    /// the peer's `Eof` carried (empty when none, see
+    /// [`set_eof_reason`](Self::set_eof_reason)), the peer's own account of
+    /// its end, kept apart from how the stream ended here.
+    #[allow(dead_code, reason = "host side (serve::helper)")]
+    pub fn open_host_told(
+        self: &Arc<Self>,
+        channel: u8,
+        on_close: impl FnOnce(String, String) + Send + 'static,
     ) -> io::Result<(u32, Conn)> {
         if !proto::channel::flows(channel) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("channel {channel} is not a flowing channel")));
@@ -770,6 +789,22 @@ impl Mux {
         live
     }
 
+    /// Have the `Eof` this side sends on flow-controlled `stream`, once its
+    /// local socket's read side ends, carry `reason` (the peer's
+    /// [`open_host_told`](Self::open_host_told) `on_close` gets it). Set before that end: the daemon's command endpoints tell a
+    /// failed command this way, behind all its stdout. `false` when the
+    /// stream is gone (or is legacy).
+    #[allow(dead_code, reason = "used by the daemon (devsbd crate) only")]
+    pub fn set_eof_reason(&self, stream: u32, reason: &str) -> bool {
+        let Some(flow) = self.flow(stream) else { return false };
+        let mut st = flow.state.lock().unwrap();
+        if st.closed || st.eof_sent {
+            return false;
+        }
+        st.eof_reason = reason.to_string();
+        true
+    }
+
     fn complete_connect(self: &Arc<Self>, stream: u32, flow: &Arc<Flow>, result: Result<Conn, String>) {
         match result.and_then(|conn| {
             let reader = conn.try_clone().map_err(|e| format!("clone socket: {e}"))?;
@@ -815,7 +850,14 @@ impl Mux {
             };
             match conn.read(&mut buf[..want]) {
                 Ok(0) => {
-                    if flow.state.lock().unwrap().closed || self.send(&Frame::Eof { stream }).is_err() {
+                    let reason = {
+                        let mut st = flow.state.lock().unwrap();
+                        if st.closed {
+                            return;
+                        }
+                        std::mem::take(&mut st.eof_reason)
+                    };
+                    if self.send(&Frame::Eof { stream, reason }).is_err() {
                         return;
                     }
                     let ready = {
@@ -986,7 +1028,7 @@ impl Mux {
                         flow.cv.notify_all();
                     }
                 }
-                Frame::Eof { stream } => {
+                Frame::Eof { stream, reason } => {
                     let entry = match self.streams.lock().unwrap().get(&stream) {
                         Some(Entry::Legacy(conn)) => Ok(Arc::clone(conn)),
                         Some(Entry::Flow(flow)) => Err(Arc::clone(flow)),
@@ -997,7 +1039,10 @@ impl Mux {
                             let _ = conn.shutdown(Shutdown::Write);
                         }
                         Err(flow) => {
-                            flow.state.lock().unwrap().eof_received = true;
+                            let mut st = flow.state.lock().unwrap();
+                            st.eof_received = true;
+                            st.peer_eof_reason = reason;
+                            drop(st);
                             flow.cv.notify_all();
                         }
                     }
@@ -1254,7 +1299,7 @@ mod tests {
         ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         daemon.attach(1, theirs, Some(channel::NOTIFY)).unwrap();
         daemon.send(&Frame::Data { stream: 1, bytes: b"hello".to_vec() }).unwrap();
-        daemon.send(&Frame::Eof { stream: 1 }).unwrap();
+        daemon.send(&Frame::Eof { stream: 1, reason: String::new() }).unwrap();
         let mut reply = String::new();
         ours.read_to_string(&mut reply).unwrap();
         assert_eq!(reply, "got 5");
@@ -1855,7 +1900,7 @@ mod tests {
         let id = HOST_ID_BIT | 1;
         proto::write_frame(&mut w, &Frame::Connect { stream: id, host: "svc".into(), port: 80 }).unwrap();
         proto::write_frame(&mut w, &Frame::Data { stream: id, bytes: b"early".to_vec() }).unwrap();
-        proto::write_frame(&mut w, &Frame::Eof { stream: id }).unwrap();
+        proto::write_frame(&mut w, &Frame::Eof { stream: id, reason: String::new() }).unwrap();
         let reply = replies.recv_timeout(Duration::from_secs(10)).unwrap();
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         theirs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -2172,6 +2217,47 @@ mod tests {
         });
         let (next, _conn, _closed) = rpc_call(&host, "x");
         assert!(next > id, "monotonic: {next:#x} after {id:#x}");
+    }
+
+    #[test]
+    fn an_eof_reason_reaches_on_close_behind_all_the_data_even_after_our_own_eof() {
+        let (d_r, h_w) = std::io::pipe().unwrap();
+        let (h_r, d_w) = std::io::pipe().unwrap();
+        let daemon = Mux::new(d_w);
+        let host = Mux::new(h_w);
+        let weak = Arc::downgrade(&daemon);
+        daemon.on_host_open(Arc::new(move |stream, ch| {
+            (ch == channel::ENDPOINT).then(|| {
+                let (ours, theirs) = UnixStream::pair().unwrap();
+                let mux = weak.clone();
+                std::thread::spawn(move || {
+                    let _ = io::copy(&mut &theirs, &mut io::sink());
+                    let _ = (&theirs).write_all(&vec![b'x'; 2 * INITIAL_WINDOW as usize]);
+                    if mux.upgrade().is_some_and(|m| m.set_eof_reason(stream, "exited 1: no")) {
+                        let _ = theirs.shutdown(Shutdown::Write);
+                    }
+                });
+                ours.into()
+            })
+        }));
+        let d = Arc::clone(&daemon);
+        std::thread::spawn(move || d.serve(d_r, |_, _| Err("")));
+        let h = Arc::clone(&host);
+        std::thread::spawn(move || h.serve(h_r, |_, _| Err("")));
+        let (tx, closed) = mpsc::channel();
+        let (_, mut conn) = host
+            .open_host_told(channel::ENDPOINT, move |reason, told| {
+                let _ = tx.send((reason, told));
+            })
+            .unwrap();
+        let Conn::Unix(s) = &conn else { unreachable!() };
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        conn.shutdown(Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        conn.read_to_end(&mut got).unwrap();
+        assert_eq!(got.len(), 2 * INITIAL_WINDOW as usize, "nothing dropped ahead of the reason");
+        let ended = closed.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(ended, (String::new(), "exited 1: no".to_string()), "a clean end here, the peer's own account apart");
     }
 
     #[test]

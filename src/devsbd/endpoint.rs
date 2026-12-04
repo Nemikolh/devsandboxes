@@ -30,6 +30,10 @@ pub const MAX_ARG: usize = 4096;
 /// As encoded on the wire (its JSON array), in bytes.
 pub const MAX_COMMAND: usize = 32 * 1024;
 
+/// Upper bound, in bytes, on the `Eof` reason a failed command's stream
+/// ends with (`exited <code>: <stderr tail>`); the host cuts a longer one.
+pub const MAX_REASON: usize = 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     /// `{"socket"}`: the in-container unix socket to dial.

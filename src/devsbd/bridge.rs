@@ -1763,7 +1763,7 @@ pub(crate) mod tests {
         ours.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         end.mux.attach(stream, theirs, Some(proto::channel::CONTROL)).unwrap();
         end.mux.send(&proto::Frame::Data { stream, bytes: control::encode_request(req).into_bytes() }).unwrap();
-        end.mux.send(&proto::Frame::Eof { stream }).unwrap();
+        end.mux.send(&proto::Frame::Eof { stream, reason: String::new() }).unwrap();
         ours
     }
 
@@ -1904,7 +1904,7 @@ pub(crate) mod tests {
         end.mux.attach(1, theirs, Some(proto::channel::CONTROL)).unwrap();
         wait_for("a control stream counts from its accept, before its request is read", || bridge.writing() == 1);
         end.mux.send(&proto::Frame::Data { stream: 1, bytes: control::encode_request(&Request::new(control::Op::Ls)).into_bytes() }).unwrap();
-        end.mux.send(&proto::Frame::Eof { stream: 1 }).unwrap();
+        end.mux.send(&proto::Frame::Eof { stream: 1, reason: String::new() }).unwrap();
         ls.read_to_end(&mut Vec::new()).unwrap();
         wait_for("a read-only op isn't waited for once parsed", || bridge.writing() == 0);
         let mut ensure = send_control(&end, 3, &Request { key: Some("pr-1".into()), ..Request::new(control::Op::Ensure) });
@@ -1999,7 +1999,7 @@ pub(crate) mod tests {
         ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         daemon.attach(stream, theirs, Some(channel)).unwrap();
         daemon.send(&proto::Frame::Data { stream, bytes: bytes.to_vec() }).unwrap();
-        daemon.send(&proto::Frame::Eof { stream }).unwrap();
+        daemon.send(&proto::Frame::Eof { stream, reason: String::new() }).unwrap();
         let mut reply = Vec::new();
         ours.read_to_end(&mut reply).unwrap();
         reply
@@ -3295,7 +3295,7 @@ pub(crate) mod tests {
 
             let deadline = Instant::now() + Duration::from_secs(20);
             let mut conn = loop {
-                match client.open_endpoint(&name, &crate::devsbd::endpoint::Request::Socket("/run/echo.sock".into())) {
+                match client.open_endpoint(&name, "e of i", &crate::devsbd::endpoint::Request::Socket("/run/echo.sock".into())) {
                     Ok(conn) => break conn,
                     Err(EndpointError::Refused(_)) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
                     Err(e) => panic!("open_endpoint: {e}"),
@@ -3313,7 +3313,7 @@ pub(crate) mod tests {
             assert!(rest.is_empty(), "the server closed on our Eof: {rest:?}");
 
             let nope = crate::devsbd::endpoint::Request::Socket("/run/nope.sock".into());
-            let Err(EndpointError::Refused(why)) = client.open_endpoint(&name, &nope) else {
+            let Err(EndpointError::Refused(why)) = client.open_endpoint(&name, "e of i", &nope) else {
                 panic!("a missing socket was not refused")
             };
             assert_eq!(why, "no such socket (/run/nope.sock)");

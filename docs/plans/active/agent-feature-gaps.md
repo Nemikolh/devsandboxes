@@ -117,18 +117,19 @@ drops its exit status; the stream carries only stdio after `ok`, so the
 client sees EOF.
 
 - Drain stderr while the child runs (a full pipe blocks it), keep a
-  bounded tail (~2 KiB), and on a nonzero exit or a signal close the
-  stream with the mux `Close` reason `exited <code|signal>: <tail>`
+  bounded tail (~2 KiB), and on a nonzero exit or a signal end the
+  stream with a reason `exited <code|signal>: <tail>` on the mux `Eof`
+  (not `Close`: it drops unflushed data and races a half-close)
   (control characters escaped with the shared `escape`, ≤ 1 KiB); exit 0
   keeps an empty reason. `devsbd/src/daemon.rs` ~:492 hands `accept`
-  what it needs to close with a reason.
-- The host logs a non-empty post-`ok` reason (`src/serve/helper.rs`
-  `open_endpoint` ~:310, `on_close`): one `serve.log` line naming the
-  instance and endpoint.
+  what it needs to set the reason.
+- The host logs the helper's `Eof` reason (`src/serve/helper.rs`
+  `open_endpoint`), cut and escaped: one `serve.log` line naming the
+  instance and endpoint; local ends aren't logged.
 - Tests: an `sh` command writing to stderr and exiting 1 gives that
   reason; exit 0 none; a chatty stderr doesn't block.
 - Docs: `docs/architecture/helper/in-container.md`, `protocol.md`
-  (*Endpoints*: the `Close` reason), helper `decisions.md` *Command
+  (*Endpoints*: the `Eof` reason), helper `decisions.md` *Command
   endpoints* (rule; rejected: stderr into stdout, the helper's own
   stderr). Rerun `scripts/build-devsbd.sh` before tests.
 

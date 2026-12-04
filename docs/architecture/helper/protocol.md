@@ -54,7 +54,7 @@ error, not a huge allocation). Stream 0 carries control frames.
 | 6 | `Quit` | first frame on `devsbd.ctl` from a daemon of another build taking over |
 | 7 | `Connect` | host asks the daemon to dial `host:port` in the container (port forwards) |
 | 8 | `Window` | `u32` credit grant on a flow-controlled stream |
-| 9 | `Eof` | half-close |
+| 9 | `Eof` | half-close; optional UTF-8 reason, why the sender's side ended (a failed command endpoint's); empty = no payload |
 | 10 | `Caps` | `u32` host capabilities, sent once right after the handshake |
 | 11 | `PortQuery` | `u32 id \| u16 port`; host asks who listens on a TCP port in the container |
 | 12 | `PortInfo` | `u32 id`, then per process `u32 pid \| u8 comm_len \| comm`; the daemon's answer |
@@ -246,7 +246,10 @@ Two stream kinds share a connection:
   starting at `INITIAL_WINDOW` (256 KiB), `Window` granted once half is
   consumed, a per-stream write queue drained by its own thread (a slow reader
   never blocks the frame reader or the keepalive), half-close via `Eof` on
-  both sides with no `Close`. Overrunning credit or data after `Eof` closes
+  both sides with no `Close`. A reason on an `Eof` (`Mux::set_eof_reason`
+  before the local end) trails all the sender's data; the receiver hands it
+  to the stream's `on_close` apart from how the stream ended
+  (`Mux::open_host_told`). Overrunning credit or data after `Eof` closes
   the stream with a reason. The daemon dials each `Connect` on its own thread
   (5 s per address, loopback falls back to the other IP family). The engine on
   top: [../daemon/forwards.md](../daemon/forwards.md).
@@ -337,7 +340,12 @@ half-close (the host's `Eof` becomes `shutdown(Write)` on the socket or
 the command's stdin closing, the socket's or stdout's EOF the daemon's
 `Eof`); a failed copy, such as a `Close`, shuts both sockets. A command's
 stream also ends when the command exits, and ending it kills the command
-([in-container.md](in-container.md#devsbd-daemon)). After an error the
+([in-container.md](in-container.md#devsbd-daemon)). A command that fails
+on its own (nonzero exit or a signal, not the kill) has its stdout's `Eof`
+carry `exited <code>: <stderr tail>` or `killed by signal <n>: <stderr
+tail>` (control, separator and bidi characters escaped, at most
+`endpoint::MAX_REASON`, 1 KiB): out of band, so the
+stream stays the command's bytes; an exit 0 gives no reason. After an error the
 daemon half-closes and drains the host's input until its `Eof`, like an
 `RPC` stream.
 

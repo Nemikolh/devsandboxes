@@ -306,7 +306,12 @@ pub enum Frame {
     Window { stream: u32, credit: u32 },
     /// Half-close: the sender's local side hit EOF on `stream`; the peer
     /// `shutdown(Write)`s its local socket but keeps the other direction open.
-    Eof { stream: u32 },
+    /// `reason` is an optional UTF-8 note on why the sender's side ended
+    /// (empty = none, encoded as no payload like the original `Eof`), e.g. a
+    /// command endpoint's failure; on a flowing stream the receiver hands it
+    /// to the stream's `on_close`. Unlike a `Close` reason it trails all the
+    /// sender's data, none of it dropped.
+    Eof { stream: u32, reason: String },
     /// Host capabilities, sent once on stream 0 right after the handshake. Lets
     /// the daemon route by what this host supports; passes through the bridge
     /// verbatim. An old daemon skips this unknown kind.
@@ -359,7 +364,7 @@ impl Frame {
                 (*stream, KIND_CONNECT, p)
             }
             Frame::Window { stream, credit } => (*stream, KIND_WINDOW, credit.to_le_bytes().to_vec()),
-            Frame::Eof { stream } => (*stream, KIND_EOF, Vec::new()),
+            Frame::Eof { stream, reason } => (*stream, KIND_EOF, reason.clone().into_bytes()),
             Frame::Caps(c) => (0, KIND_CAPS, c.to_le_bytes().to_vec()),
             Frame::PortQuery { id, port } => {
                 let mut p = id.to_le_bytes().to_vec();
@@ -444,7 +449,7 @@ impl Frame {
                 Ok(b) => Frame::Window { stream, credit: u32::from_le_bytes(b) },
                 Err(_) => return Err(invalid("Window payload must be four bytes")),
             },
-            KIND_EOF => Frame::Eof { stream },
+            KIND_EOF => Frame::Eof { stream, reason: String::from_utf8_lossy(&payload).into_owned() },
             KIND_CAPS => match payload[..].try_into() {
                 Ok(b) => Frame::Caps(u32::from_le_bytes(b)),
                 Err(_) => return Err(invalid("Caps payload must be four bytes")),
@@ -602,7 +607,8 @@ mod tests {
             Frame::Close { stream: 8, reason: "connection refused".into() },
             Frame::Connect { stream: 0x8000_0001, host: "postgres".into(), port: 5432 },
             Frame::Window { stream: 7, credit: INITIAL_WINDOW },
-            Frame::Eof { stream: 7 },
+            Frame::Eof { stream: 7, reason: String::new() },
+            Frame::Eof { stream: 7, reason: "exited 1: no".into() },
             Frame::Accept { stream: 7 },
             Frame::Caps(caps::TCP_FORWARD | caps::SSH_AGENT | caps::NOTIFY | caps::CONTROL | caps::PORT_INFO),
             Frame::PortQuery { id: 1, port: 8080 },
@@ -742,6 +748,7 @@ mod tests {
             read_frame(&mut Cursor::new(bare)).unwrap(),
             Some(Frame::Close { stream: 4, reason: String::new() })
         );
+        assert_eq!(Frame::Eof { stream: 4, reason: String::new() }.encode(), [4, 0, 0, 0, KIND_EOF, 0, 0, 0, 0], "Eof too");
     }
 
     #[test]

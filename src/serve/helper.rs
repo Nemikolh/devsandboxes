@@ -23,7 +23,8 @@
 //! Endpoint streams ([`HelperClient::open_endpoint`]) take the same link but
 //! no lane: each is one connection to an in-container socket (or one spawned
 //! command, on a helper with `caps::ENDPOINT_COMMAND`), held as long as its
-//! client, not a call. Each endpoint stream and each call with input (a
+//! client, not a call, logged only for the reason the helper's `Eof` carries
+//! after the answer (a failed command's), cut to `endpoint::MAX_REASON`. Each endpoint stream and each call with input (a
 //! terminal session) holds its link (`Link::hold`) while open, so a draining
 //! daemon keeps that bridge for it.
 //!
@@ -290,7 +291,7 @@ impl HelperClient {
         }
     }
 
-    pub fn open_endpoint(&self, container: &str, request: &endpoint::Request) -> Result<Conn, EndpointError> {
+    pub fn open_endpoint(&self, container: &str, what: &str, request: &endpoint::Request) -> Result<Conn, EndpointError> {
         let link = self.inner.links.link(container).ok_or_else(|| EndpointError::NoBridge(container.to_string()))?;
         if link.caps & caps::ENDPOINT == 0 {
             return Err(EndpointError::Unsupported(container.to_string(), "endpoints"));
@@ -305,11 +306,19 @@ impl HelperClient {
         }
         let (tx, closed) = mpsc::channel();
         let held = link.hold();
+        let log = self.inner.log;
+        let opened: Arc<Mutex<Option<String>>> = Arc::default();
+        let o = Arc::clone(&opened);
         let (stream, conn) = link
             .mux
-            .open_host(channel::ENDPOINT, move |reason| {
+            .open_host_told(channel::ENDPOINT, move |reason, told| {
                 drop(held);
-                let _ = tx.send(reason);
+                match o.lock().unwrap().as_deref() {
+                    Some(said) => log_endpoint_end(log, said, &told),
+                    None => {
+                        let _ = tx.send((reason, told));
+                    }
+                }
             })
             .map_err(EndpointError::Io)?;
         let Conn::Unix(s) = &conn else { unreachable!("open_host hands out a socket pair") };
@@ -319,11 +328,23 @@ impl HelperClient {
             .and_then(|()| endpoint_handshake(&mut &conn, &line))
             .and_then(|()| s.set_read_timeout(None).map_err(EndpointError::Io));
         match answered {
-            Ok(()) => Ok(conn),
+            Ok(()) => {
+                let from = match request {
+                    endpoint::Request::Command { caller, .. } => format!(" from {caller}"),
+                    endpoint::Request::Socket(_) => String::new(),
+                };
+                let said = format!("helper {container}: endpoint {what}{from}");
+                let mut opened = opened.lock().unwrap();
+                if let Ok((_, told)) = closed.try_recv() {
+                    log_endpoint_end(log, &said, &told);
+                }
+                *opened = Some(said);
+                Ok(conn)
+            }
             Err(e @ EndpointError::Refused(_)) => Err(e),
             Err(EndpointError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 let why = match closed.recv_timeout(REASON_WAIT) {
-                    Ok(reason) if !reason.is_empty() => format!("endpoint stream ended: {reason}"),
+                    Ok((reason, _)) if !reason.is_empty() => format!("endpoint stream ended: {reason}"),
                     _ => "endpoint stream ended without an answer".to_string(),
                 };
                 Err(EndpointError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, why)))
@@ -524,6 +545,17 @@ fn last_outcome(rec: &Record) -> Option<String> {
     }
 }
 
+fn log_endpoint_end(log: fn(&str), said: &str, told: &str) {
+    if told.is_empty() {
+        return;
+    }
+    let mut end = told.len().min(endpoint::MAX_REASON);
+    while !told.is_char_boundary(end) {
+        end -= 1;
+    }
+    log(&format!("{said}: {}", crate::devsbd::escape::escape_controls(&told[..end])));
+}
+
 fn log_call(log: fn(&str), container: &str, method: &str, caller: &str, outcome: &str, started: Instant) {
     log(&format!("helper {container}: {method} from {caller}: {outcome} ({} ms)", started.elapsed().as_millis()));
 }
@@ -689,14 +721,29 @@ pub(crate) mod tests {
             let (h_r, d_w) = std::io::pipe().unwrap();
             let daemon = Mux::new(d_w);
             let host = Mux::new(h_w);
-            daemon.on_host_open(Arc::new(move |_, ch| {
-                let serve: fn(UnixStream) = match ch {
-                    channel::RPC => respond,
-                    channel::ENDPOINT => fake_endpoint,
-                    _ => return None,
-                };
+            let weak = Arc::downgrade(&daemon);
+            daemon.on_host_open(Arc::new(move |stream, ch| {
                 let (ours, theirs) = UnixStream::pair().unwrap();
-                std::thread::spawn(move || serve(theirs));
+                match ch {
+                    channel::RPC => {
+                        std::thread::spawn(move || respond(theirs));
+                    }
+                    channel::ENDPOINT => {
+                        let (mux, mux2) = (weak.clone(), weak.clone());
+                        let tell = move |why: &str| {
+                            if let Some(m) = mux.upgrade() {
+                                m.set_eof_reason(stream, why);
+                            }
+                        };
+                        let close = move |why: &str| {
+                            if let Some(m) = mux2.upgrade() {
+                                m.close_stream(stream, why);
+                            }
+                        };
+                        std::thread::spawn(move || fake_endpoint(theirs, tell, close));
+                    }
+                    _ => return None,
+                }
                 Some(ours.into())
             }));
             std::thread::spawn(move || daemon.serve(d_r, |_, _| Err("")));
@@ -755,9 +802,26 @@ pub(crate) mod tests {
         let _ = std::io::copy(&mut r, &mut std::io::sink());
     }
 
-    fn fake_endpoint(s: UnixStream) {
+    fn fake_endpoint(s: UnixStream, tell: impl FnOnce(&str), close: impl FnOnce(&str)) {
         let Ok(line) = endpoint::read_line(&mut &s, endpoint::MAX_REQUEST) else { return };
         let answer = match endpoint::Request::parse(&line) {
+            Ok(endpoint::Request::Command { command, .. }) if command == ["/bin/fail"] || command == ["/bin/long"] => {
+                let _ = std::io::Write::write_all(&mut &s, &endpoint::encode_answer(&Ok(())));
+                let _ = std::io::Write::write_all(&mut &s, b"partial");
+                match command[0].as_str() {
+                    "/bin/fail" => tell("exited 1: no \u{1b}[31m--verbose"),
+                    _ => tell(&format!("x{}", "é".repeat(endpoint::MAX_REASON))),
+                }
+                let _ = s.shutdown(Shutdown::Write);
+                let _ = std::io::copy(&mut &s, &mut std::io::sink());
+                return;
+            }
+            Ok(endpoint::Request::Command { command, .. }) if command == ["/bin/abort"] => {
+                let _ = std::io::Write::write_all(&mut &s, &endpoint::encode_answer(&Ok(())));
+                std::thread::sleep(Duration::from_millis(100));
+                close("write: Broken pipe");
+                return;
+            }
             Ok(endpoint::Request::Socket(socket)) if socket == "/run/echo.sock" => Ok(()),
             Ok(endpoint::Request::Socket(socket)) => Err(format!("no such socket ({socket})")),
             Ok(endpoint::Request::Command { command, cwd, user, env, caller }) if command == ["/bin/cat"] => {
@@ -881,17 +945,17 @@ pub(crate) mod tests {
         fake.add("old", caps::RPC, 1, respond);
         fake.add("c1", caps::RPC | caps::ENDPOINT, 1, respond);
         let echo = socket("/run/echo.sock");
-        assert!(matches!(c.open_endpoint("none", &echo), Err(EndpointError::NoBridge(_))));
-        assert!(matches!(c.open_endpoint("old", &echo), Err(EndpointError::Unsupported(_, "endpoints"))));
+        assert!(matches!(c.open_endpoint("none", "e of i", &echo), Err(EndpointError::NoBridge(_))));
+        assert!(matches!(c.open_endpoint("old", "e of i", &echo), Err(EndpointError::Unsupported(_, "endpoints"))));
 
-        let mut conn = c.open_endpoint("c1", &echo).unwrap();
+        let mut conn = c.open_endpoint("c1", "e of i", &echo).unwrap();
         conn.write_all(b"ping").unwrap();
         conn.shutdown(Shutdown::Write).unwrap();
         let mut back = Vec::new();
         conn.read_to_end(&mut back).unwrap();
         assert_eq!(back, b"ping", "only the socket's bytes after the answer");
 
-        let Err(EndpointError::Refused(why)) = c.open_endpoint("c1", &socket("/run/nope.sock")) else { panic!("not refused") };
+        let Err(EndpointError::Refused(why)) = c.open_endpoint("c1", "e of i", &socket("/run/nope.sock")) else { panic!("not refused") };
         assert_eq!(why, "no such socket (/run/nope.sock)");
     }
 
@@ -909,9 +973,9 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
-        let mut conn = c.open_endpoint("c1", &socket("/run/echo.sock")).unwrap();
+        let mut conn = c.open_endpoint("c1", "e of i", &socket("/run/echo.sock")).unwrap();
         assert_eq!(count(), 1);
-        assert!(matches!(c.open_endpoint("c1", &socket("/run/nope.sock")), Err(EndpointError::Refused(_))));
+        assert!(matches!(c.open_endpoint("c1", "e of i", &socket("/run/nope.sock")), Err(EndpointError::Refused(_))));
         settled(1);
         let (call, input) = c.call_with_input("c1", "cat", no(), no(), "control_plane", &|| false).unwrap();
         assert_eq!(count(), 2);
@@ -946,19 +1010,19 @@ pub(crate) mod tests {
         let (c, fake) = client(4);
         fake.add("sockets-only", caps::RPC | caps::ENDPOINT, 1, respond);
         fake.add("c1", caps::RPC | caps::ENDPOINT | caps::ENDPOINT_COMMAND, 1, respond);
-        let Err(e) = c.open_endpoint("sockets-only", &command("/bin/cat", None)) else { panic!("opened") };
+        let Err(e) = c.open_endpoint("sockets-only", "e of i", &command("/bin/cat", None)) else { panic!("opened") };
         assert!(matches!(e, EndpointError::Unsupported(_, _)));
         assert_eq!(e.to_string(), "the helper in sockets-only has no command endpoints: restart the instance");
-        assert!(c.open_endpoint("sockets-only", &socket("/run/echo.sock")).is_ok(), "its sockets still open");
+        assert!(c.open_endpoint("sockets-only", "e of i", &socket("/run/echo.sock")).is_ok(), "its sockets still open");
 
-        let mut conn = c.open_endpoint("c1", &command("/bin/cat", Some("vscode"))).unwrap();
+        let mut conn = c.open_endpoint("c1", "e of i", &command("/bin/cat", Some("vscode"))).unwrap();
         conn.write_all(b"ping").unwrap();
         conn.shutdown(Shutdown::Write).unwrap();
         let mut back = String::new();
         conn.read_to_string(&mut back).unwrap();
         assert_eq!(back, "/w vscode [EDITOR=vi] user\nping", "the request carried cwd, user, env and caller; no caller line");
 
-        let Err(EndpointError::Refused(why)) = c.open_endpoint("c1", &command("/bin/nope", None)) else { panic!("not refused") };
+        let Err(EndpointError::Refused(why)) = c.open_endpoint("c1", "e of i", &command("/bin/nope", None)) else { panic!("not refused") };
         assert_eq!(why, "cannot run `/bin/nope`: no such file or directory");
 
         let huge = endpoint::Request::Command {
@@ -968,8 +1032,48 @@ pub(crate) mod tests {
             env: vec![("BIG".into(), "x".repeat(endpoint::MAX_REQUEST))],
             caller: "user".into(),
         };
-        let Err(EndpointError::Io(e)) = c.open_endpoint("c1", &huge) else { panic!("sent") };
+        let Err(EndpointError::Io(e)) = c.open_endpoint("c1", "e of i", &huge) else { panic!("sent") };
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_failed_command_endpoint_is_logged_once_its_stream_ends() {
+        use std::io::{Read, Write};
+        let (c, fake) = client(4);
+        fake.add("c7", caps::RPC | caps::ENDPOINT | caps::ENDPOINT_COMMAND, 1, respond);
+        let mut conn = c.open_endpoint("c7", "claude of web-1", &command("/bin/fail", None)).unwrap();
+        let mut back = String::new();
+        conn.read_to_string(&mut back).unwrap();
+        assert_eq!(back, "partial", "stdout untouched, the reason out of band");
+        conn.shutdown(Shutdown::Write).unwrap();
+        let line = "helper c7: endpoint claude of web-1 from user: exited 1: no \\u{1b}[31m--verbose";
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !logged(line) {
+            assert!(Instant::now() < deadline, "{:?}", LINES.lock().unwrap());
+            std::thread::sleep(TICK);
+        }
+        let mut conn = c.open_endpoint("c7", "cat of web-1", &command("/bin/cat", None)).unwrap();
+        conn.write_all(b"x").unwrap();
+        conn.shutdown(Shutdown::Write).unwrap();
+        conn.read_to_end(&mut Vec::new()).unwrap();
+        drop(conn);
+        let mut conn = c.open_endpoint("c7", "abort of web-1", &command("/bin/abort", None)).unwrap();
+        conn.read_to_end(&mut Vec::new()).unwrap();
+        drop(conn);
+        let mut conn = c.open_endpoint("c7", "long of web-1", &command("/bin/long", None)).unwrap();
+        conn.read_to_end(&mut Vec::new()).unwrap();
+        conn.shutdown(Shutdown::Write).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let long = || LINES.lock().unwrap().iter().find(|l| l.starts_with("helper c7: endpoint long of web-1")).cloned();
+        while long().is_none() {
+            assert!(Instant::now() < deadline, "{:?}", LINES.lock().unwrap());
+            std::thread::sleep(TICK);
+        }
+        let told = long().unwrap().split_once("from user: ").unwrap().1.to_string();
+        assert_eq!(told.len(), endpoint::MAX_REASON - 1, "cut to MAX_REASON at a char boundary: {told}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!logged("helper c7: endpoint cat of web-1"), "a clean end logs nothing");
+        assert!(!logged("helper c7: endpoint abort of web-1"), "nor a stream ended by a Close");
     }
 
     #[test]

@@ -422,7 +422,7 @@ is the one way in:
 - `offers(container, method)`: whether the daemon lists `method` in
   `rpc.methods` (a bare name matches any version), asked once per bridge
   attach and cached; `false` for a helper without `RPC`.
-- `open_endpoint(container, request)`: one `ENDPOINT` stream to an
+- `open_endpoint(container, what, request)`: one `ENDPOINT` stream to an
   in-container unix socket or a command spawned for it
   ([protocol.md](protocol.md#endpoints)). No link → `NoBridge`; a daemon
   without `caps::ENDPOINT`, or without `caps::ENDPOINT_COMMAND` for a
@@ -432,7 +432,15 @@ is the one way in:
   logs each open): it is a connection, held as long as its client. `Mux::open_host` on `ENDPOINT`, the request
   line, then the helper's answer (waited for up to 10 s): its refusal is
   `Refused(<why>)`, an `ok` hands back the stream's end, the socket's
-  bytes both ways from there.
+  bytes both ways from there. The reason the helper's `Eof` carries after
+  the `ok` (a failed command's, [protocol.md](protocol.md#endpoints);
+  `Mux::open_host_told`) is one `serve.log` line when the stream ends,
+  `helper <container>: endpoint <what> from <caller>: <reason>` (`what`
+  is `<endpoint> of <instance>`, `from` only for a command), cut to
+  `endpoint::MAX_REASON` and escaped (`escape::escape_controls`), since
+  the container is untrusted. How the stream ended here (`bridge closed`,
+  a `Close`, a local error on a client's hang-up) is normal and not
+  logged.
 
 The daemon also publishes its client process-wide (`helper::install`,
 `helper::shared`) for callers running inside it without a handle: the

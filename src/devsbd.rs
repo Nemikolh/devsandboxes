@@ -31,7 +31,7 @@ pub mod desktop;
     reason = "shared with the helper (its `endpoint_server`); the host's caller is `serve::helper`; each side uses its half of the handshake"
 )]
 pub mod endpoint;
-mod escape;
+pub mod escape;
 #[allow(
     dead_code,
     reason = "shared with the helper, which writes records; the host reads them (`bridge`'s notify handler); partly helper-only (`OUTBOX`, `encode`)"

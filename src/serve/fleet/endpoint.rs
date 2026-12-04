@@ -461,7 +461,7 @@ mod tests {
     impl endpoint_open::Wake for Waking<'_> {
         type Opened = Conn;
         fn open(&mut self) -> Result<Conn, EndpointError> {
-            self.helper.open_endpoint(&self.target.container, &self.request)
+            self.helper.open_endpoint(&self.target.container, "e of i", &self.request)
         }
         fn ensure_started(&mut self) -> Result<endpoint_open::Woke, String> {
             self.starts.fetch_add(1, Ordering::SeqCst);
