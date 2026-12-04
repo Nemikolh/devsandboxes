@@ -20,6 +20,11 @@ limitation means editing this file in the same commit.
   <machine>/<instance>`, `endpoint.open {machine}`, woken there too).
   Next: agent-to-agent reads (phase 3).
   → [plan](plans/active/background-agents.md)
+- **instances** (agent features): what the `claude-code` feature showed
+  missing: bind source file-or-dir, feature lifecycle commands, a
+  brokered login without the opener, command endpoint failures, what a
+  login replaces, per-instance bind warnings and their `gc`.
+  → [plan](plans/active/agent-feature-gaps.md)
 - **instances** (caches): the package cache for `go` (proxy.golang.org)
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
