@@ -1079,8 +1079,8 @@ Errors: `not-found` (no forward `id`; another client may have stopped it).
 Permission requests ([broker.md](../architecture/credentials/broker.md#permission-requests)):
 a sandbox's credential call that policy asks about is held while a
 request waits here for an answer. Local clients only (*Remote callers*).
-Open requests are kept in `asks.json`, so a restarted daemon still
-lists and answers them; the answers they leave live in `access.json`
+Open requests are kept in `asks.json` (login requests aside: memory
+only), so a restarted daemon still lists and answers them; the answers they leave live in `access.json`
 and `credentials.toml`.
 
 ### Access request
@@ -1093,12 +1093,15 @@ and `credentials.toml`.
 | `repo` | the repo the call names (lowercase `owner/name`) for a repo-fenced scope, else `null` |
 | `method`, `route` | the call's HTTP method and path (query dropped) |
 | `presence` | a presence request's target (the tag or ref the call acts on, an id resolved by the home), else `null`: answered `once`, `instance` or `deny` only |
+| `login` | a login request's `{"account", "new", "note"}` (whose tokens they are, as the provider names them; no credential by that name yet; the claim's terms note or `null`), else `null`: `scope` is `login`, answered `once` or `deny` only, and gone when its hold ends |
 | `opened_at` | unix seconds |
 | `held` | a call waits on it now; `false`: its hold ended, and it waits only for a late answer (5 min) |
 | `waiting` | calls held on it now (a retry joins the request) |
 
-`repo`, `method`, `route` and `presence` come from the sandbox's call: their control
-characters and whitespace but a space are escaped (`\n`, `\u{1b}`).
+`repo`, `method`, `route` and `presence` come from the sandbox's call,
+`login`'s `account` from the provider's answer to it: their control
+characters and whitespace but a space are escaped (`\n`, `\u{1b}`), and
+`login`'s `note` too.
 
 ### `access.pending`
 
@@ -1109,14 +1112,20 @@ their hold, those without.
 ### `access.decide`
 
 Params: `{"request": "R-…", "answer": "once" | "instance" | "always" |
-"deny"}`: once (the held calls, or with none the instance's next
+"deny", "name"?: "<credential>"}`: once (the held calls, or with none the instance's next
 matching call), this instance (until its `rm`), always (a rule on the
 credential for the sandbox; never for a presence request), deny (kept,
-until `devsandbox access revoke`). The answer is written before the held
+until `devsandbox access revoke`). A login request takes `once` or
+`deny` only, keeps neither, and `name` (a credential name, as `login`
+checks them) picks the credential to create with `once` when its
+`login.new` is set. The answer is written before the held
 calls wake. Result: `{"request": request}` as it stood when answered.
 
-Errors: `invalid` (an unknown `answer`, or `always` to a presence
-request: it stays pending), `not-found` (``no pending
+Errors: `invalid` (an unknown `answer`, `always` to a presence
+request, `instance` or `always` to a login request, or a `name` that
+isn't a valid credential name, is an existing credential or another open
+login request's target, can't be checked against `credentials.toml`, or
+goes with another answer or request: it stays pending), `not-found` (``no pending
 request `R-…` ``: answered meanwhile, past its late window, or never
 raised), `internal` (the answer couldn't be written: the request stays
 pending).

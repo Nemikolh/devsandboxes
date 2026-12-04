@@ -46,6 +46,7 @@ fn ask(scope: &str, repo: Option<&str>, hold: Duration) -> Ask {
         method: "POST".into(),
         route: "/repos/o/r/pulls".into(),
         hold,
+        login: None,
     }
 }
 
@@ -453,7 +454,7 @@ fn a_presence_request_takes_no_always_and_keeps_its_target() {
     home::update(&home::path(&r.data), |h| Ok(h.insert("github-work".into(), home::Entry::new("github", None)))).unwrap();
     let t = r.ask(&presence_ask("v1")).unwrap();
     let e = r.answer(t.id(), Answer::Always).unwrap_err();
-    let not = e.downcast_ref::<NotAlways>().expect("a NotAlways");
+    let not = e.downcast_ref::<BadAnswer>().expect("a BadAnswer");
     assert!(not.0.contains("never always"), "{not}");
     assert_eq!(r.pending().len(), 1, "still unanswered");
     assert!(home::load(&home::path(&r.data)).unwrap()["github-work"].rules.is_empty(), "no rule written");
@@ -464,6 +465,171 @@ fn a_presence_request_takes_no_always_and_keeps_its_target() {
     assert!(answers::lookup(&kept, &presence_ask("v2").key).is_none(), "another target");
     assert!(answers::lookup(&kept, &ask("git.push", Some("o/r"), LONG).key).is_none(), "nor the scope");
     let _ = std::fs::remove_dir_all(&r.data);
+}
+
+fn login_ask(instance_id: &str, credential: &str, new: bool, hold: Duration) -> Ask {
+    let mut a = ask("login", None, hold);
+    a.key.instance_id = instance_id.into();
+    a.key.credential = credential.into();
+    a.kind = "anthropic".into();
+    a.route = "/v1/oauth/token".into();
+    a.login = Some(LoginAsk { account: "alice@example.com (Acme)".into(), new, note: Some("consumer plan".into()) });
+    a
+}
+
+fn wait_login_on(r: &Arc<Registry>, t: Ticket) -> thread::JoinHandle<Option<LoginAnswer>> {
+    let r = Arc::clone(r);
+    thread::spawn(move || r.wait_login(t))
+}
+
+#[test]
+fn a_login_request_takes_once_or_deny_only_and_keeps_nothing() {
+    let r = Arc::new(registry("login-answers"));
+    home::update(&home::path(&r.data), |h| Ok(h.insert("claude".into(), home::Entry::new("anthropic", None)))).unwrap();
+    let changes = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&changes);
+    r.on_change(Box::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    let t = r.ask(&login_ask("web-1-id", "claude", false, LONG)).unwrap();
+    assert!(t.opened());
+    assert_eq!(changes.load(Ordering::SeqCst), 1, "an open is a change");
+    let id = t.id.clone();
+    let listed = r.pending();
+    assert_eq!(listed[0].login.as_ref().map(|l| (l.account.as_str(), l.new)), Some(("alice@example.com (Acme)", false)));
+    for a in [Answer::Instance, Answer::Always] {
+        let e = r.decide(&id, a, None).unwrap_err();
+        let bad = e.downcast_ref::<BadAnswer>().expect("a BadAnswer");
+        assert!(bad.0.contains("confirm it once or deny it"), "{bad}");
+    }
+    assert_eq!(r.pending().len(), 1, "still unanswered");
+    let waiter = wait_login_on(&r, t);
+    thread::sleep(Duration::from_millis(50));
+    r.decide(&id, Answer::Once, None).unwrap().unwrap();
+    assert_eq!(waiter.join().unwrap(), Some(LoginAnswer::Once { name: None }));
+    assert_eq!(r.wait_answer(&id, "web-1-id", r.now()), Outcome::Answered(Answer::Once), "access wait reads it");
+
+    let t = r.ask(&login_ask("web-1-id", "claude", false, LONG)).unwrap();
+    let id = t.id.clone();
+    let waiter = wait_login_on(&r, t);
+    thread::sleep(Duration::from_millis(50));
+    r.decide(&id, Answer::Deny, None).unwrap().unwrap();
+    assert_eq!(waiter.join().unwrap(), Some(LoginAnswer::Deny));
+    assert!(r.pending().is_empty());
+    assert!(!answers::path(&r.data).exists(), "a login's deny is never kept");
+    assert!(home::load(&home::path(&r.data)).unwrap()["claude"].rules.is_empty(), "no rule");
+    assert!(!r.granted(&login_ask("web-1-id", "claude", false, LONG).key), "no grant");
+    assert!(!open_asks::path(&r.data).exists(), "never in asks.json");
+}
+
+#[test]
+fn a_new_credential_login_takes_a_valid_name_and_nothing_else_does() {
+    let r = Arc::new(registry("login-name"));
+    let t = r.ask(&login_ask("web-1-id", "anthropic", true, LONG)).unwrap();
+    let id = t.id.clone();
+    let bad = |a, name| format!("{}", r.decide(&id, a, Some(name)).unwrap_err().downcast_ref::<BadAnswer>().expect("a BadAnswer"));
+    assert!(bad(Answer::Once, "Claude Work").contains("credential name `Claude Work`"));
+    assert!(bad(Answer::Deny, "claude-work").contains("a name goes with confirming it once"));
+    let home_path = home::path(&r.data);
+    home::update(&home_path, |h| Ok(h.insert("claude".into(), home::Entry::new("anthropic", None)))).unwrap();
+    assert!(bad(Answer::Once, "claude").contains("credential `claude` exists: pick a new name"));
+    let other = r.ask(&login_ask("web-2-id", "claude-2", true, LONG)).unwrap();
+    let said = bad(Answer::Once, "claude-2");
+    assert!(said.contains(&format!("login request {} is for credential `claude-2`", other.id)), "{said}");
+    let text = std::fs::read_to_string(&home_path).unwrap();
+    std::fs::write(&home_path, "not = [toml").unwrap();
+    assert!(bad(Answer::Once, "claude-work").contains("cannot check the name `claude-work`"));
+    std::fs::write(&home_path, text).unwrap();
+    let waiter = wait_login_on(&r, t);
+    thread::sleep(Duration::from_millis(50));
+    r.decide(&id, Answer::Once, Some("claude-work")).unwrap().unwrap();
+    assert_eq!(waiter.join().unwrap(), Some(LoginAnswer::Once { name: Some("claude-work".into()) }));
+
+    let t = r.ask(&login_ask("web-1-id", "claude-3", false, LONG)).unwrap();
+    let e = r.decide(t.id(), Answer::Once, Some("other")).unwrap_err();
+    assert!(e.to_string().contains("replaces the token of credential `claude-3`: it takes no name"), "{e}");
+    let t = r.ask(&ask("pr.write", None, LONG)).unwrap();
+    let e = r.decide(t.id(), Answer::Once, Some("other")).unwrap_err();
+    assert!(e.to_string().contains("isn't a login request"), "{e}");
+    assert_eq!(r.pending().len(), 3, "all still unanswered");
+}
+
+#[test]
+fn one_login_per_credential_never_joined_and_outside_the_caps() {
+    let (r, _) = manual("login-one");
+    let first = r.ask(&login_ask("web-1-id", "claude", false, LONG)).unwrap();
+    let e = r.ask(&login_ask("web-1-id", "claude", false, LONG)).unwrap_err();
+    assert_eq!((e.status, e.verdict, e.request.as_deref()), (403, "pending", Some(first.id())));
+    assert_eq!(e.reason, format!("another login pending for credential `claude`: {}", first.id));
+    let e = r.ask(&login_ask("web-2-id", "claude", false, LONG)).unwrap_err();
+    assert_eq!((e.status, e.verdict, e.request.as_deref(), e.todo.as_deref()), (403, "pending", None, None), "no id of another instance");
+    assert_eq!(e.reason, "another sandbox's login for credential `claude` is pending: retry once it's answered");
+    assert!(!e.reason.contains(first.id()));
+    r.ask(&login_ask("web-1-id", "claude-2", true, LONG)).unwrap();
+    let mut same_key = ask("login", None, LONG);
+    same_key.key.credential = "claude".into();
+    let scope = r.ask(&same_key).unwrap();
+    assert!(scope.opened() && scope.id != first.id, "a scope request never joins a login");
+    assert_eq!(r.ask(&same_key).unwrap().id, scope.id, "but joins its own");
+    for s in ["a", "b"] {
+        r.ask(&ask(s, None, LONG)).unwrap();
+    }
+    assert!(r.ask(&ask("c", None, LONG)).is_err(), "the scope cap counts scope requests only");
+    assert_eq!(r.pending().len(), 5);
+}
+
+#[test]
+fn a_login_answered_before_its_waiter_wakes_still_holds_its_credential() {
+    let (r, _) = manual("login-woken");
+    let t = r.ask(&login_ask("web-1-id", "claude", true, LONG)).unwrap();
+    r.decide(t.id(), Answer::Once, Some("claude-work")).unwrap().unwrap();
+    for credential in ["claude", "claude-work"] {
+        let e = r.ask(&login_ask("web-1-id", credential, false, LONG)).unwrap_err();
+        assert_eq!(e.request.as_deref(), Some(t.id()), "{credential}: the waiter hasn't woken");
+    }
+    assert_eq!(r.wait_login(t), Some(LoginAnswer::Once { name: Some("claude-work".into()) }));
+    r.ask(&login_ask("web-1-id", "claude", false, LONG)).unwrap();
+}
+
+#[test]
+fn a_login_never_joins_a_scope_request_with_its_key() {
+    let (r, _) = manual("login-no-join");
+    let scope = r.ask(&ask("login", None, LONG)).unwrap();
+    let login = r.ask(&login_ask("web-1-id", "github-work", false, LONG)).unwrap();
+    assert_eq!(login_ask("web-1-id", "github-work", false, LONG).key, ask("login", None, LONG).key);
+    assert!(login.opened() && login.id != scope.id);
+    assert_eq!(r.pending().len(), 2);
+}
+
+#[test]
+fn a_login_request_lives_in_memory_and_is_gone_when_its_hold_ends() {
+    let (r, clock) = manual("login-memory");
+    let t = r.ask(&login_ask("web-1-id", "claude", false, Duration::from_secs(1))).unwrap();
+    let id = t.id.clone();
+    assert!(!open_asks::path(&r.data).exists(), "never written");
+    assert!(reloaded(&r).pending().is_empty());
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(r.wait_login(t), None);
+    assert!(r.pending().is_empty(), "no late window");
+    assert!(r.decide(&id, Answer::Once, None).unwrap().is_none());
+    assert_eq!(r.wait_answer(&id, "web-1-id", r.now()), Outcome::Unknown);
+    r.ask(&login_ask("web-2-id", "claude", false, LONG)).unwrap();
+    r.ask(&ask("pr.write", None, LONG)).unwrap();
+    let saved = open_asks::load(&open_asks::path(&r.data)).unwrap();
+    assert_eq!(saved.requests.len(), 1, "only the scope request: {saved:?}");
+}
+
+#[test]
+fn a_drain_releases_a_login_and_opens_none_after() {
+    let r = Arc::new(registry("login-drain"));
+    let t = r.ask(&login_ask("web-1-id", "claude", false, LONG)).unwrap();
+    let waiter = wait_login_on(&r, t);
+    thread::sleep(Duration::from_millis(50));
+    r.drain();
+    assert_eq!(waiter.join().unwrap(), None);
+    assert!(r.pending().is_empty(), "nothing left for a successor");
+    let e = r.ask(&login_ask("web-1-id", "claude", false, LONG)).unwrap_err();
+    assert_eq!((e.verdict, e.request.as_deref(), e.retry_after_secs), ("pending", None, Some(DRAIN_RETRY_AFTER_SECS)));
 }
 
 #[test]

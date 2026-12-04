@@ -291,7 +291,9 @@ is logged and the call goes on, leaving the file stale: a successor
 misses an unsaved request (the retry opens a new one, with a new id),
 lists an answered one again until it is answered again or expires, or
 misses a grant (the retry is held and asks again); a grant whose
-removal failed is not given.
+removal failed is not given. A login request is the exception: memory
+only, never written, so a drain releases it and a successor never
+lists it.
 
 - Why: upgrades and restarts drain the daemon while agents wait on
   requests; an id the user was shown, and the answer they give it, must
@@ -303,7 +305,10 @@ removal failed is not given.
   open ones, `access wait` read `unknown`, and an approval given after
   the restart had nothing to land on; refusing a call whose write
   failed: the request and its answer still work on this daemon, only a
-  restart loses them.
+  restart loses them; writing login requests to the file too: a login
+  request stands for real tokens held in the opener's memory, which a
+  successor can't produce, and the file would hold what the request is
+  about.
 - Code: `broker::asks::Registry::load`, `broker::asks::Registry::drain`,
   `credentials::open_asks`, `broker::serve::Service::hold`
 
@@ -345,3 +350,21 @@ and used once.
   `broker::logins::Flow`, `broker::logins::FLOW_TTL`,
   `broker::logins::MAX_FLOWS_PER_INSTANCE`, `open::prepare`,
   `serve::opens::send`
+
+## Login requests
+
+A login request is answered only `once` (a new credential's name
+with it) or `deny`, by a person: neither answer is kept, no rule or kept
+answer applies to it, and it leaves no late grant. One per target
+credential: while one is unanswered, another for that credential, from
+any instance, is refused at once, naming it.
+
+- Why: a login decides whose account every instance of the profile
+  uses; a rule or a kept answer would let a sandbox plant an account
+  later without a person seeing it.
+- Rejected: `instance` and `always` (the same planting, on a timer);
+  joining a second login to the pending one (each carries its own
+  tokens, maybe another account's, so the person would confirm one and
+  store the other).
+- Code: `broker::asks::LoginAsk`, `broker::asks::Registry::decide`,
+  `broker::asks::Registry::wait_login`

@@ -1676,6 +1676,11 @@ export interface AccessRequest {
    * or `instance` only, `always` is `invalid`. Control characters escaped.
    */
   presence: string | null;
+  /**
+   * A login request's tokens (`scope` is `login`, the call is the token
+   * exchange): answered `once` or `deny` only, never kept.
+   */
+  login: AccessLogin | null;
   /** Unix seconds. */
   opened_at: number;
   /** A call waits on it now; else only a late answer is left (a `once` then grants the next matching call). */
@@ -1684,12 +1689,25 @@ export interface AccessRequest {
   waiting: number;
 }
 
+/** What a login request would store under its `credential`. */
+export interface AccessLogin {
+  /** Whose tokens they are, as the provider's token response names them. Control characters escaped. */
+  account: string;
+  /** No credential by that name yet: `once` may carry the `name` of the one to create; else it replaces that credential's token. */
+  new: boolean;
+  /** The claim's terms note. Control characters escaped. */
+  note: string | null;
+}
+
 /** `access.pending`'s answer: unanswered requests, oldest first. */
 export interface AccessPending {
   requests: AccessRequest[];
 }
 
-/** How `access.decide` answers: once, this instance (until its `rm`), always (a rule for its sandbox), deny (kept). */
+/**
+ * How `access.decide` answers: once, this instance (until its `rm`), always (a rule for its sandbox), deny (kept).
+ * A presence request takes no `always`; a login request only `once` or `deny`, kept by neither.
+ */
 export type AccessAnswer = 'once' | 'instance' | 'always' | 'deny';
 
 /** `access.decide`'s answer: the request as it was answered. */
@@ -2224,8 +2242,11 @@ export interface ApiMethods {
   'forwards.rm': { params: { id: number }; result: ForwardRemoved };
   /** Local clients only. */
   'access.pending': { params: {}; result: AccessPending };
-  /** `not-found` for a request answered meanwhile or gone past its late window. Local clients only. */
-  'access.decide': { params: { request: string; answer: AccessAnswer }; result: AccessDecided };
+  /**
+   * `not-found` for a request answered meanwhile or gone past its late window. `name`: the credential to
+   * create, with `once` on a login request whose `login.new` is set only (else `invalid`). Local clients only.
+   */
+  'access.decide': { params: { request: string; answer: AccessAnswer; name?: string }; result: AccessDecided };
   /**
    * Local clients only. After the `ok` the connection is the endpoint socket's raw byte stream (its
    * first line `{"caller":"user"}`, written by devsandbox, unless the endpoint declares

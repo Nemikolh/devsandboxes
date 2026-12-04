@@ -11,12 +11,22 @@
 use crate::broker::asks::Answer;
 use crate::serve::api::AccessRequest;
 
-use super::view::{ConfirmModal, Confirmed};
+use super::view::{AccessKind, ConfirmModal, Confirmed};
 use super::{App, Modal};
 
 pub const ANSWER_GUARD: std::time::Duration = std::time::Duration::from_millis(400);
 
 fn modal_text(r: &AccessRequest) -> (String, Vec<String>) {
+    if let Some(login) = &r.login {
+        let new = if login.new { "new" } else { "replaces its token" };
+        let question = format!(
+            "`{}` (sandbox {}) logs in credential `{}` ({}, {new}) as {}",
+            r.instance, r.sandbox, r.credential, r.kind, login.account
+        );
+        let mut body: Vec<String> = login.note.iter().map(|n| format!("  note     {n}")).collect();
+        body.push(format!("  request  {}", r.id));
+        return (question, body);
+    }
     let question = format!("`{}` (sandbox {}) asks for credential `{}` ({})", r.instance, r.sandbox, r.credential, r.kind);
     let scope = match &r.repo {
         Some(repo) => format!("{} on {repo}", r.scope),
@@ -81,7 +91,12 @@ impl App {
     fn show_access(&mut self, r: &AccessRequest) {
         self.access_guard = None;
         let (question, body) = modal_text(r);
-        let action = Confirmed::Access { id: r.id.clone(), presence: r.presence.is_some() };
+        let kind = match (&r.login, &r.presence) {
+            (Some(_), _) => AccessKind::Login,
+            (None, Some(_)) => AccessKind::Presence,
+            (None, None) => AccessKind::Scope,
+        };
+        let action = Confirmed::Access { id: r.id.clone(), kind };
         self.modal = Modal::Confirm(ConfirmModal::new(question, body, action));
     }
 
@@ -131,6 +146,7 @@ mod tests {
             method: "POST".into(),
             route: "/repos/o/r/pulls".into(),
             presence: None,
+            login: None,
             opened_at: 1,
             held: true,
             waiting: 1,
@@ -190,6 +206,41 @@ mod tests {
         assert_eq!(app.take_pending_decide(), None);
         app.on_key(key(KeyCode::Char('i')));
         assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), Answer::Instance)));
+    }
+
+    #[test]
+    fn a_login_request_shows_the_account_and_takes_confirm_or_deny_only() {
+        use crate::serve::api::AccessLogin;
+        let mut app = new_app();
+        let login = |new, note: Option<&str>| AccessRequest {
+            credential: "claude".into(),
+            kind: "anthropic".into(),
+            scope: "login".into(),
+            repo: None,
+            login: Some(AccessLogin { account: "alice@example.com (Acme)".into(), new, note: note.map(String::from) }),
+            ..request("R-1")
+        };
+        app.set_access(vec![login(false, Some("consumer plan: Claude Code only"))]);
+        let Modal::Confirm(m) = &app.modal else { unreachable!() };
+        assert_eq!(m.question, "`web-1` (sandbox web) logs in credential `claude` (anthropic, replaces its token) as alice@example.com (Acme)");
+        assert_eq!(m.body, ["  note     consumer plan: Claude Code only", "  request  R-1"]);
+        assert_eq!(m.choices(), "[o] confirm (store the tokens)  [d] deny  [esc] later");
+        assert_eq!(m.keys_hint(), "o confirm · d deny · esc later");
+        for c in ['i', 'a'] {
+            app.on_key(key(KeyCode::Char(c)));
+            assert_eq!(shown(&app), Some("R-1"), "`{c}` does nothing");
+            assert_eq!(app.take_pending_decide(), None);
+        }
+        app.on_key(key(KeyCode::Char('o')));
+        assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), Answer::Once)));
+
+        let mut app = new_app();
+        app.set_access(vec![login(true, None)]);
+        let Modal::Confirm(m) = &app.modal else { unreachable!() };
+        assert!(m.question.contains("(anthropic, new)"), "{}", m.question);
+        assert_eq!(m.body, ["  request  R-1"]);
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), Answer::Deny)));
     }
 
     #[test]

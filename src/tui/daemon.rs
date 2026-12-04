@@ -503,7 +503,7 @@ fn access_decide_status(request: &str, answer: asks::Answer, reply: Answer) -> S
     match reply {
         Answer::Refused(msg) => format!("{request}: {msg}"),
         reply => match reply.parse::<Decided>("access") {
-            Ok(d) => crate::commands::access::decided_line(&d.request, answer),
+            Ok(d) => crate::commands::access::decided_line(&d.request, answer, None),
             Err(line) => line,
         },
     }

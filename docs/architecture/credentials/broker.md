@@ -1005,10 +1005,10 @@ hands it through `Host::start` to `Service::from_host`):
   still in their hold, or `MAX_OPEN_PRESENCE_ASKS` (1) presence ones
   (counted apart), gets a new one of that kind refused at once, `403`
   `pending`, "another request pending for this instance: <id>" naming
-  the oldest, no request raised.
-- **Answers** (`Registry::answer`, `asks::Answer`): `once`, `instance`
+  the oldest, no request raised. Login requests count toward neither.
+- **Answers** (`Registry::decide`, `asks::Answer`): `once`, `instance`
   (this instance, until its `rm`), `always` (a rule), `deny`. A presence
-  request refuses `always` (`asks::NotAlways`, left unanswered); its
+  request refuses `always` (`asks::BadAnswer`, left unanswered); its
   `instance` and `deny` cover its route and target only. The
   answer is kept first (`asks::remember`, under the registry's lock):
   `instance` and `deny` as an entry in `access.json`
@@ -1037,6 +1037,30 @@ hands it through `Host::start` to `Service::from_host`):
   dropped. A `once` then becomes a one-shot grant: the instance's next
   call with that key within `LATE_GRANT` takes it (`Registry::granted`)
   and goes through unheld; the other answers are kept as above.
+- **Login requests** (`Ask::login`, an `asks::LoginAsk`: the account
+  the tokens belong to, whether the credential is new or has its token
+  replaced, the claim's terms note) stand for tokens a sandbox's login
+  brought back, held in memory by the opener of the request; no call
+  opens one yet. Its key's credential is the target credential, its
+  scope `login`. It is answered only `once` or `deny`
+  (`instance` and `always` refuse with `asks::BadAnswer`, left
+  unanswered), and `once` on a new credential may carry the name of the
+  one to create (`Registry::decide`, checked by
+  `credentials::check_name`, and refused when `credentials.toml` has it,
+  can't be read, or another open login request targets it; a name on any
+  other request or answer is a `BadAnswer`). The opener reads the answer
+  and the name through `Registry::wait_login` (`asks::LoginAnswer`).
+  Neither answer is kept (`asks::remember` writes nothing), so no rule,
+  kept answer or late grant ever answers one. It never joins nor is
+  joined: while one for a credential (as its target or the name it was
+  given) is unanswered, or answered with its waiter not yet woken,
+  another for that credential is refused at once, `403` `pending`:
+  from the same instance "another login pending for credential
+  `<credential>`: <id>", from another "another sandbox's login for
+  credential `<credential>` is pending: retry once it's answered", with
+  no id. It has no late window: when its hold ends unanswered it is gone
+  (its answer, like any, stays readable by `access wait` for
+  `LATE_GRANT`), and a drain releases it like any held call.
 - **Waiting in the container**: `devsbd access wait <request>
   [--timeout SECS]` (the `access-wait` control op,
   [protocol](../helper/protocol.md#control)) is how an agent refused
@@ -1048,7 +1072,7 @@ hands it through `Host::start` to `Service::from_host`):
   `unknown`, the same as none. The wait is no waiter of the request: a
   `once` answered while no call is held still leaves its one-shot grant
   for the retry. Every answer is kept for `LATE_GRANT` after it is given
-  (`Registry::answer`), so a wait started after the answer still reads
+  (`Registry::decide`), so a wait started after the answer still reads
   it. The wait lasts up to `MAX_WAIT` (300 s, the default), pinging
   every 30 s, and prints `once`, `instance`, `always` (exit 0), `deny`
   (3), `pending` (4: the timeout passed, or the daemon is draining) or
@@ -1069,12 +1093,12 @@ hands it through `Host::start` to `Service::from_host`):
   not ones answered one after another.
 - **Who answers**: the API, local clients only: `access.pending` lists
   the requests (`api::AccessRequest`: what the sandbox's call chose,
-  method, route, repo and a presence request's target, with control
-  characters escaped by
+  method, route, repo, a presence request's target and a login
+  request's account and note, with control characters escaped by
   `open::printable`), `access.decide` answers one
   ([API](../../reference/api.md#access)); the CLI's `devsandbox access
-  pending`, `access approve <request> [--for …]` and `access deny
-  <request>` are clients of them
+  pending`, `access approve <request> [--for …] [--name <credential>]`
+  and `access deny <request>` are clients of them
   ([credentials CLI](../../reference/credentials-cli.md#permission-requests)),
   and so is the dashboard's modal
   ([dashboard](../dashboard/tabs-and-actions.md#permission-requests)).
@@ -1082,7 +1106,9 @@ hands it through `Host::start` to `Service::from_host`):
   `access.*`, `credentials.*` and a `subscribe` to `access` to every
   peer, under either trust.
 
-Requests outlive their daemon (`credentials::open_asks`): every open
+Requests but login ones outlive their daemon (`credentials::open_asks`;
+a login request is never written, so `Registry::load` never yields
+one): every open
 or join writes the request (id, instance and sandbox, its `AskKey`,
 what the call chose, method, route, when it opened, the end of its
 hold) to `asks.json` beside `access.json`, an answer removes it, a late

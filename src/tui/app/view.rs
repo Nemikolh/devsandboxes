@@ -152,7 +152,8 @@ Command prompt (:)
   access      the oldest pending permission request (the header counts
               them): o once · i this instance · a always (not on a
               presence one) · d deny · esc later (it stays pending; a
-              new one opens by itself)
+              new one opens by itself); a login one takes o (confirm)
+              or d only
   tab         complete / cycle
   ↑ ↓         history
   ctrl-u      clear line       ctrl-w  delete word
@@ -284,8 +285,9 @@ impl ConfirmModal {
             Confirmed::IdentityOffer(_) => "u update · c continue as is · l/esc later",
             Confirmed::Profile { .. } => "↑↓ move · enter switch · esc cancel",
             Confirmed::Attach { .. } => "↑↓ move · enter attach · esc cancel",
-            Confirmed::Access { presence: false, .. } => "o once · i this instance · a always · d deny · esc later",
-            Confirmed::Access { presence: true, .. } => "o once · i this instance · d deny · esc later",
+            Confirmed::Access { kind: AccessKind::Scope, .. } => "o once · i this instance · a always · d deny · esc later",
+            Confirmed::Access { kind: AccessKind::Presence, .. } => "o once · i this instance · d deny · esc later",
+            Confirmed::Access { kind: AccessKind::Login, .. } => "o confirm · d deny · esc later",
         }
     }
 
@@ -296,8 +298,9 @@ impl ConfirmModal {
             Confirmed::IdentityOffer(_) => "[u] update  [c] continue as is  [l] later",
             Confirmed::Profile { .. } => "[enter] switch  [esc] cancel",
             Confirmed::Attach { .. } => "[enter] attach (an attached one is taken over)  [esc] cancel",
-            Confirmed::Access { presence: false, .. } => "[o] once  [i] this instance  [a] always  [d] deny  [esc] later",
-            Confirmed::Access { presence: true, .. } => "[o] once  [i] this instance (this target)  [d] deny  [esc] later",
+            Confirmed::Access { kind: AccessKind::Scope, .. } => "[o] once  [i] this instance  [a] always  [d] deny  [esc] later",
+            Confirmed::Access { kind: AccessKind::Presence, .. } => "[o] once  [i] this instance (this target)  [d] deny  [esc] later",
+            Confirmed::Access { kind: AccessKind::Login, .. } => "[o] confirm (store the tokens)  [d] deny  [esc] later",
         }
     }
 
@@ -321,8 +324,15 @@ pub(super) enum Confirmed {
     IdentityOffer(Vec<Group>),
     Profile { instance: String, profiles: Vec<String>, current: Option<String>, cursor: usize },
     Attach { instance: String, sessions: Vec<(String, String)>, cursor: usize },
-    Access { id: String, presence: bool },
+    Access { id: String, kind: AccessKind },
     CodeLeak { instance: String, goto: Option<Goto>, note: Option<String> },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AccessKind {
+    Scope,
+    Presence,
+    Login,
 }
 
 pub(super) fn session_lines(sessions: &[(String, String)], cursor: usize) -> Vec<String> {
@@ -569,12 +579,14 @@ impl App {
                 }
             }
             Modal::Confirm(view) if view.access_id().is_some() => {
+                let kind = match view.action {
+                    Confirmed::Access { kind, .. } => kind,
+                    _ => return,
+                };
                 let answer = match key.code {
                     KeyCode::Char('o') => Some(Answer::Once),
-                    KeyCode::Char('i') => Some(Answer::Instance),
-                    KeyCode::Char('a') if !matches!(view.action, Confirmed::Access { presence: true, .. }) => {
-                        Some(Answer::Always)
-                    }
+                    KeyCode::Char('i') if kind != AccessKind::Login => Some(Answer::Instance),
+                    KeyCode::Char('a') if kind == AccessKind::Scope => Some(Answer::Always),
                     KeyCode::Char('d') => Some(Answer::Deny),
                     KeyCode::Esc | KeyCode::Char('q') => None,
                     _ => return,

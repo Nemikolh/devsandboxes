@@ -320,12 +320,11 @@ through the daemon worker: it subscribes to `access` and fetches
   scope (and repo), `METHOD route`, a presence request's `target` (the
   tag or ref, `AccessRequest::presence`), whether a call is held on it
   and its id. `o` once, `i` this instance, `a` always (not offered, and
-  ignored, on a presence request: `Confirmed::Access`'s `presence`), `d`
-  deny queue
-  `pending_decide`, sent as `access.decide` (`Cmd::AccessDecide`), whose
-  answer is a status line worded as `devsandbox access approve|deny`'s
-  (`commands::access::decided_line`); `esc`/`q` put it off: it stays
-  pending and listed. A request arriving while another modal is up, the
+  ignored, on a presence request: `Confirmed::Access`'s `AccessKind`),
+  `d` deny queue `pending_decide`, sent as `access.decide`
+  (`Cmd::AccessDecide`), whose answer is a status line worded as
+  `devsandbox access approve|deny`'s (`commands::access::decided_line`);
+  `esc`/`q` put it off: it stays pending and listed. A request arriving while another modal is up, the
   prompt is open, or keys go to a terminal or a text input waits until
   they don't (`App::open_access`, run after every key and mouse event),
   so typing never lands on the modal. One that opens by itself ignores
@@ -334,6 +333,13 @@ through the daemon worker: it subscribes to `access` and fetches
   attach, `o` VS Code) would otherwise answer it; `esc`/`q` and an
   `:access`-opened modal aren't guarded. A request gone from the list
   (answered elsewhere, or expired) closes its modal with a status line.
+- **Login requests** (`AccessRequest::login`) read `` `<instance>`
+  (sandbox <sandbox>) logs in credential `<credential>` (<kind>,
+  new|replaces its token) as <account> ``, then the claim's note and the
+  id; only `o` (confirm: `once`, no name, so a new credential takes its
+  default name) and `d` deny answer it, `i` and `a` do nothing
+  (`AccessKind::Login`). Picking another name is `devsandbox access
+  approve <request> --name`'s.
 - **Count.** While any is pending, the tab bar's right side leads with
   `N permission request(s) (:access)` (`App::access_note`), alone when
   the totals don't fit beside it.

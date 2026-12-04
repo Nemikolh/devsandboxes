@@ -251,6 +251,13 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
      `--kind` (`devsandbox login anthropic`, a pasted `claude setup-token`
      token) logs in with no approval question; otherwise `--feature` names
      the feature whose claim it is for (docs/reference/credentials-cli.md).
+   - **`access pending`**, **`access approve <request> [--for
+     once|instance|always] [--name <credential>]`**, **`access deny
+     <request>`** — list and answer the permission requests sandboxes'
+     calls wait on (the user's to answer, never an agent's). A login request
+     (`SCOPE` `login`: a sandbox's login brought back an account's tokens)
+     takes only a plain `approve` (once) or `deny`; `--name` picks the
+     credential it creates when it is new.
    - **`fetch <machine>/<instance>`** — bring a placed instance's work back
      as hidden refs (`refs/devsandbox/<machine>/<instance>/…`).
    - **`endpoint [--no-start] [--listen <path>] [<machine>/]<name> <endpoint>`** — pipe stdin/stdout to an endpoint of

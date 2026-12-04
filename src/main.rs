@@ -591,6 +591,10 @@ enum AccessCommand {
         /// instance (until its `rm`), or always (a rule for the sandbox)
         #[arg(long = "for", value_name = "WHEN", value_parser = ["once", "instance", "always"])]
         for_: Option<String>,
+        /// The credential a login request on a new credential creates
+        /// (default: the one it names); only for such a request
+        #[arg(long, value_name = "CREDENTIAL")]
+        name: Option<String>,
     },
     /// List the permission requests waiting for an answer: which instance
     /// asks for which credential, scope and repo, the call, and whether a
@@ -600,7 +604,8 @@ enum AccessCommand {
         json: bool,
     },
     /// Deny a permission request: the instance's matching calls are refused
-    /// until `access revoke <request>`
+    /// until `access revoke <request>` (a login request's deny stores
+    /// nothing and is not kept)
     Deny {
         /// The request id (`R-…`, as `access pending` lists them)
         request: String,
@@ -1251,9 +1256,9 @@ fn main() -> Result<()> {
             commands::login::login(commands::login::Args { credential, feature, kind, profiles, yes, method, client_id, owner, broad, orgs })
         }
         #[cfg(unix)]
-        Command::Access { cmd: AccessCommand::Approve { credential, version, yes, for_ } } => {
-            match commands::access::approve_route(&credential, version.as_deref(), for_.as_deref())? {
-                Some(answer) => commands::access::decide(&credential, answer),
+        Command::Access { cmd: AccessCommand::Approve { credential, version, yes, for_, name } } => {
+            match commands::access::approve_route(&credential, version.as_deref(), for_.as_deref(), name.as_deref())? {
+                Some(answer) => commands::access::decide(&credential, answer, name.as_deref()),
                 None => commands::access::approve(&credential, version.as_deref(), yes),
             }
         }
@@ -1262,7 +1267,7 @@ fn main() -> Result<()> {
         #[cfg(unix)]
         Command::Access { cmd: AccessCommand::Deny { request } } => {
             commands::access::deny_route(&request)?;
-            commands::access::decide(&request, broker::asks::Answer::Deny)
+            commands::access::decide(&request, broker::asks::Answer::Deny, None)
         }
         #[cfg(unix)]
         Command::Access { cmd: AccessCommand::Ls { credential, json } } => {
@@ -1372,9 +1377,13 @@ mod tests {
         use super::AccessCommand;
         let parse = |args: &[&str]| Cli::try_parse_from(["devsandbox", "access"].into_iter().chain(args.iter().copied()));
         match parse(&["approve", "R-7Q2M9XK4TB0D", "--for", "instance"]).unwrap().command {
-            Some(Command::Access { cmd: AccessCommand::Approve { credential, for_, version: None, yes: false } }) => {
+            Some(Command::Access { cmd: AccessCommand::Approve { credential, for_, version: None, yes: false, name: None } }) => {
                 assert_eq!((credential.as_str(), for_.as_deref()), ("R-7Q2M9XK4TB0D", Some("instance")));
             }
+            _ => panic!("not access approve"),
+        }
+        match parse(&["approve", "R-7Q2M9XK4TB0D", "--name", "claude-work"]).unwrap().command {
+            Some(Command::Access { cmd: AccessCommand::Approve { name, for_: None, .. } }) => assert_eq!(name.as_deref(), Some("claude-work")),
             _ => panic!("not access approve"),
         }
         assert!(parse(&["approve", "R-7Q2M9XK4TB0D", "--for", "deny"]).is_err());

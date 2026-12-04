@@ -1148,11 +1148,25 @@ pub struct AccessRequest {
     /// A presence request's target (the ref or tag it acts on): answered
     /// once or for this instance only, never always.
     pub presence: Option<String>,
+    /// A login request's tokens: answered once or deny only.
+    pub login: Option<AccessLogin>,
     /// Unix seconds.
     pub opened_at: u64,
     /// A call waits on it now; else only a late answer is left.
     pub held: bool,
     pub waiting: usize,
+}
+
+/// What a login request would store under its credential, the account
+/// and note with control characters escaped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccessLogin {
+    /// Whose tokens they are, as the provider's token response names them.
+    pub account: String,
+    /// No credential by that name yet: `once` may name the one to create.
+    pub new: bool,
+    /// The claim's terms note.
+    pub note: Option<String>,
 }
 
 impl AccessRequest {
@@ -1170,6 +1184,11 @@ impl AccessRequest {
             method: printable(&r.method),
             route: printable(&r.route),
             presence: r.key.presence.as_ref().map(|p| printable(&p.target)),
+            login: r.login.as_ref().map(|l| AccessLogin {
+                account: printable(&l.account),
+                new: l.new,
+                note: l.note.as_deref().map(printable),
+            }),
             opened_at: r.opened_unix,
             held: r.waiting > 0,
             waiting: r.waiting,
@@ -1190,6 +1209,8 @@ fn access_pending(ctx: &Ctx) -> Answer {
 struct DecideParams {
     request: String,
     answer: String,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 fn access_decide(p: DecideParams, ctx: &Ctx) -> Answer {
@@ -1197,9 +1218,9 @@ fn access_decide(p: DecideParams, ctx: &Ctx) -> Answer {
     let answer = asks::Answer::parse(&p.answer)
         .ok_or_else(|| ApiError::invalid(format!("unknown answer `{}` (once, instance, always, deny)", p.answer)))?;
     let request = registry
-        .answer(&p.request, answer)
-        .map_err(|e| match e.downcast_ref::<asks::NotAlways>() {
-            Some(not) => ApiError::invalid(not.to_string()),
+        .decide(&p.request, answer, p.name.as_deref())
+        .map_err(|e| match e.downcast_ref::<asks::BadAnswer>() {
+            Some(bad) => ApiError::invalid(bad.to_string()),
             None => ApiError::internal(e),
         })?
         .ok_or_else(|| ApiError::not_found(format!("no pending request `{}`", crate::open::printable(&p.request))))?;
@@ -2637,6 +2658,7 @@ mod tests {
             method: "POST".into(),
             route: route.into(),
             hold: Duration::from_secs(30),
+            login: None,
         }
     }
 
@@ -2705,6 +2727,31 @@ mod tests {
         assert!(e.message.contains("once or for this instance, never always"), "{}", e.message);
         assert_eq!(access("access.pending", json!({})).unwrap()["requests"][0]["id"], id.as_str(), "still pending");
         access("access.decide", json!({"request": id, "answer": "instance"})).unwrap();
+
+        let mut login = held_ask("login", "/v1/oauth/token");
+        (login.key.repo, login.key.credential, login.kind) = (None, "anthropic".into(), "anthropic".into());
+        login.login = Some(asks::LoginAsk { account: "alice@example.com\u{1b}[2J".into(), new: true, note: Some("terms".into()) });
+        let id = registry.ask(&login).unwrap().id().to_string();
+        let listed = access("access.pending", json!({})).unwrap();
+        let row = &listed["requests"][0];
+        assert_eq!(row["login"], json!({"account": "alice@example.com\\u{1b}[2J", "new": true, "note": "terms"}));
+        crate::serve::dts::assert_matches("AccessRequest", row);
+        crate::serve::dts::assert_matches("AccessLogin", &row["login"]);
+        assert_eq!(listed, json!({"requests": [row.clone()]}));
+        for (answer, name, says) in [
+            ("instance", None, "confirm it once or deny it"),
+            ("always", None, "confirm it once or deny it"),
+            ("once", Some("Not A Name"), "credential name `Not A Name`"),
+        ] {
+            let e = access("access.decide", json!({"request": id, "answer": answer, "name": name})).unwrap_err();
+            assert_eq!(e.code, "invalid", "{answer}");
+            assert!(e.message.contains(says), "{}", e.message);
+        }
+        let decided = access("access.decide", json!({"request": id, "answer": "once", "name": "claude-work"})).unwrap();
+        assert_eq!(decided["request"]["login"]["new"], true);
+        let scope = registry.ask(&held_ask("pr.read", "/")).unwrap().id().to_string();
+        let e = access("access.decide", json!({"request": scope, "answer": "once", "name": "x"})).unwrap_err();
+        assert_eq!(e.code, "invalid");
 
         assert_eq!(code(run(&path, "access.pending", json!({}))), "internal");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

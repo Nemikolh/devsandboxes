@@ -726,12 +726,21 @@ fn pick_pending<'a>(name: &str, pending: &'a [Version], version: Option<&str>) -
     }
 }
 
-pub(crate) fn approve_route(arg: &str, version: Option<&str>, for_: Option<&str>) -> Result<Option<Answer>> {
+pub(crate) fn approve_route(arg: &str, version: Option<&str>, for_: Option<&str>, name: Option<&str>) -> Result<Option<Answer>> {
     if !asks::is_request_id(arg) {
         if for_.is_some() {
             bail!("`--for` answers a permission request (`R-…`), not a credential's claim version");
         }
+        if name.is_some() {
+            bail!("`--name` names the credential a login request (`R-…`) creates, not a claim version");
+        }
         return Ok(None);
+    }
+    if let Some(name) = name {
+        crate::credentials::check_name(name)?;
+        if for_.is_some_and(|f| f != "once") {
+            bail!("`--name` goes with a login request's `--for once`");
+        }
     }
     if version.is_some() {
         bail!("`--version` names a claim version of a credential, not of a request");
@@ -815,15 +824,18 @@ fn pending_text(list: &[AccessRequest], now: u64, utc_offset: i64) -> String {
 }
 
 fn call_text(r: &AccessRequest) -> String {
+    if let Some(login) = &r.login {
+        return format!("login as {} ({})", login.account, if login.new { "new" } else { "replaces its token" });
+    }
     match &r.presence {
         Some(target) => format!("{} {} (presence: {target})", r.method, r.route),
         None => format!("{} {}", r.method, r.route),
     }
 }
 
-pub fn decide(id: &str, answer: Answer) -> Result<()> {
+pub fn decide(id: &str, answer: Answer, name: Option<&str>) -> Result<()> {
     let mut conn = connect()?;
-    let done = decide_with(id, answer, &mut |m, p| conn.call(m, p), &mut |line| println!("{line}"))?;
+    let done = decide_with(id, answer, name, &mut |m, p| conn.call(m, p), &mut |line| println!("{line}"))?;
     println!("{done}");
     Ok(())
 }
@@ -832,14 +844,31 @@ fn not_found(id: &str) -> String {
     format!("no pending request `{id}` (answered already, or expired)")
 }
 
-fn decide_with(id: &str, answer: Answer, call: &mut Call, show: &mut dyn FnMut(&str)) -> Result<String> {
+fn decide_with(id: &str, answer: Answer, name: Option<&str>, call: &mut Call, show: &mut dyn FnMut(&str)) -> Result<String> {
     let listed = requests(call)?;
     let Some(request) = listed.iter().find(|r| r.id == id) else { bail!("{}", not_found(id)) };
     show(&format!("request {id}: {}", what(request)));
+    if let Some(note) = request.login.as_ref().and_then(|l| l.note.as_deref()) {
+        show(&format!("note: {note}"));
+    }
     if answer == Answer::Always && request.presence.is_some() {
         bail!("request {id} is a presence request: answer it `--for once` or `--for instance`, never always");
     }
-    let r = call("access.decide", json!({ "request": id, "answer": answer.marker() }))?;
+    match &request.login {
+        Some(_) if matches!(answer, Answer::Instance | Answer::Always) => {
+            bail!("request {id} is a login request: approve it once (no `--for`) or deny it, never for an instance or always")
+        }
+        Some(login) if name.is_some() && !login.new => {
+            bail!("request {id} replaces credential `{}`'s token: `--name` is only for a new credential", request.credential)
+        }
+        None if name.is_some() => bail!("request {id} isn't a login request: `--name` is only for a login on a new credential"),
+        _ => {}
+    }
+    let mut params = json!({ "request": id, "answer": answer.marker() });
+    if let Some(name) = name {
+        params["name"] = json!(name);
+    }
+    let r = call("access.decide", params)?;
     if r.error.as_ref().is_some_and(|e| e.code == "not-found") {
         bail!("{}", not_found(id));
     }
@@ -848,10 +877,17 @@ fn decide_with(id: &str, answer: Answer, call: &mut Call, show: &mut dyn FnMut(&
         request: AccessRequest,
     }
     let decided: Decided = result(r, "access.decide")?;
-    Ok(decided_line(&decided.request, answer))
+    Ok(decided_line(&decided.request, answer, name))
 }
 
 fn what(r: &AccessRequest) -> String {
+    if let Some(login) = &r.login {
+        let new = if login.new { "new" } else { "replaces its token" };
+        return format!(
+            "`{}` (sandbox {}) logs in credential `{}` ({}, {new}) as {}",
+            r.instance, r.sandbox, r.credential, r.kind, login.account
+        );
+    }
     format!(
         "`{}` (sandbox {}) asks `{}` {} for {}",
         r.instance,
@@ -862,8 +898,17 @@ fn what(r: &AccessRequest) -> String {
     )
 }
 
-pub(crate) fn decided_line(r: &AccessRequest, answer: Answer) -> String {
-    let (id, mut scope) = (&r.id, on_repo(&r.scope, r.repo.as_deref()));
+pub(crate) fn decided_line(r: &AccessRequest, answer: Answer, name: Option<&str>) -> String {
+    let id = &r.id;
+    if let Some(login) = &r.login {
+        let credential = name.unwrap_or(&r.credential);
+        return match answer {
+            Answer::Deny => format!("denied login {id}: `{}` as {}, nothing stored", r.instance, login.account),
+            _ if login.new => format!("confirmed login {id}: `{}` creates credential `{credential}` as {}", r.instance, login.account),
+            _ => format!("confirmed login {id}: `{}` replaces credential `{credential}`'s token, as {}", r.instance, login.account),
+        };
+    }
+    let mut scope = on_repo(&r.scope, r.repo.as_deref());
     if let Some(target) = &r.presence {
         scope.push_str(&format!(" for {target}"));
     }
@@ -1502,6 +1547,7 @@ mod tests {
             method: "POST".into(),
             route: "/repos/o/r/pulls".into(),
             presence: None,
+            login: None,
             opened_at: 1_000,
             held: waiting > 0,
             waiting,
@@ -1510,21 +1556,29 @@ mod tests {
 
     #[test]
     fn approve_routes_a_request_id_or_a_credential() {
-        assert_eq!(approve_route("gh", None, None).unwrap(), None);
-        assert_eq!(approve_route("gh", Some("3f2a"), None).unwrap(), None);
-        let err = approve_route("gh", None, Some("once")).unwrap_err().to_string();
+        assert_eq!(approve_route("gh", None, None, None).unwrap(), None);
+        assert_eq!(approve_route("gh", Some("3f2a"), None, None).unwrap(), None);
+        let err = approve_route("gh", None, Some("once"), None).unwrap_err().to_string();
         assert_eq!(err, "`--for` answers a permission request (`R-…`), not a credential's claim version");
 
-        assert_eq!(approve_route(RID, None, None).unwrap(), Some(Answer::Once));
+        assert_eq!(approve_route(RID, None, None, None).unwrap(), Some(Answer::Once));
         for (flag, answer) in [("once", Answer::Once), ("instance", Answer::Instance), ("always", Answer::Always)] {
-            assert_eq!(approve_route(RID, None, Some(flag)).unwrap(), Some(answer));
+            assert_eq!(approve_route(RID, None, Some(flag), None).unwrap(), Some(answer));
         }
         for bad in ["deny", "forever"] {
-            assert!(approve_route(RID, None, Some(bad)).unwrap_err().to_string().contains("once, instance or always"));
+            assert!(approve_route(RID, None, Some(bad), None).unwrap_err().to_string().contains("once, instance or always"));
         }
-        let err = approve_route(RID, Some("3f2a"), None).unwrap_err().to_string();
+        let err = approve_route(RID, Some("3f2a"), None, None).unwrap_err().to_string();
         assert_eq!(err, "`--version` names a claim version of a credential, not of a request");
-        assert_eq!(approve_route(&RID.to_lowercase(), None, None).unwrap(), None);
+        assert_eq!(approve_route(&RID.to_lowercase(), None, None, None).unwrap(), None);
+
+        assert_eq!(approve_route(RID, None, None, Some("claude-work")).unwrap(), Some(Answer::Once));
+        assert_eq!(approve_route(RID, None, Some("once"), Some("claude-work")).unwrap(), Some(Answer::Once));
+        let err = approve_route(RID, None, Some("instance"), Some("claude-work")).unwrap_err().to_string();
+        assert_eq!(err, "`--name` goes with a login request's `--for once`");
+        assert!(approve_route(RID, None, None, Some("Claude")).unwrap_err().to_string().contains("credential name `Claude`"));
+        let err = approve_route("gh", None, None, Some("claude-work")).unwrap_err().to_string();
+        assert_eq!(err, "`--name` names the credential a login request (`R-…`) creates, not a claim version");
 
         deny_route(RID).unwrap();
         let err = deny_route("gh").unwrap_err().to_string();
@@ -1547,6 +1601,61 @@ mod tests {
 
         let text = pending_text(&[tag_request()], 1_000, 0);
         assert!(text.contains("DELETE /repos/o/r/git/refs/tags/v1 (presence: v1)"), "{text}");
+
+        let text = pending_text(&[login_request(true), login_request(false)], 1_000, 0);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[1].contains(" login ") && lines[1].contains("login as alice@example.com (Acme) (new)"), "{text}");
+        assert!(lines[2].contains("login as alice@example.com (Acme) (replaces its token)"), "{text}");
+    }
+
+    fn login_request(new: bool) -> AccessRequest {
+        AccessRequest {
+            credential: "claude".into(),
+            kind: "anthropic".into(),
+            scope: "login".into(),
+            route: "/v1/oauth/token".into(),
+            login: Some(crate::serve::api::AccessLogin { account: "alice@example.com (Acme)".into(), new, note: Some("consumer plan".into()) }),
+            ..request(None, 1)
+        }
+    }
+
+    #[test]
+    fn a_login_request_is_confirmed_once_or_denied_and_named_only_when_new() {
+        let mut sent = Vec::new();
+        let mut shown = Vec::new();
+        let new = login_request(true);
+        let done = decide_with(RID, Answer::Once, Some("claude-work"), &mut daemon(vec![clone(&new)], answered(clone(&new)), &mut sent), &mut |l| {
+            shown.push(l.to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            shown,
+            [
+                "request R-7Q2M9XK4TB0D: `web-1` (sandbox web) logs in credential `claude` (anthropic, new) as alice@example.com (Acme)",
+                "note: consumer plan",
+            ]
+        );
+        assert_eq!(sent, [json!({"request": RID, "answer": "once", "name": "claude-work"})]);
+        assert_eq!(done, "confirmed login R-7Q2M9XK4TB0D: `web-1` creates credential `claude-work` as alice@example.com (Acme)");
+
+        let replace = login_request(false);
+        let mut sent = Vec::new();
+        for (answer, name, says) in [
+            (Answer::Instance, None, "approve it once (no `--for`) or deny it"),
+            (Answer::Always, None, "approve it once (no `--for`) or deny it"),
+            (Answer::Once, Some("x"), "replaces credential `claude`'s token: `--name` is only for a new credential"),
+        ] {
+            let err = decide_with(RID, answer, name, &mut daemon(vec![clone(&replace)], answered(clone(&replace)), &mut sent), &mut |_| {})
+                .unwrap_err();
+            assert!(err.to_string().contains(says), "{err}");
+        }
+        let err = decide_with(RID, Answer::Once, Some("x"), &mut daemon(vec![request(None, 1)], answered(request(None, 1)), &mut sent), &mut |_| {})
+            .unwrap_err();
+        assert!(err.to_string().contains("isn't a login request"), "{err}");
+        assert!(sent.is_empty(), "never sent");
+        let line = |answer| decided_line(&replace, answer, None);
+        assert_eq!(line(Answer::Once), "confirmed login R-7Q2M9XK4TB0D: `web-1` replaces credential `claude`'s token, as alice@example.com (Acme)");
+        assert_eq!(line(Answer::Deny), "denied login R-7Q2M9XK4TB0D: `web-1` as alice@example.com (Acme), nothing stored");
     }
 
     fn tag_request() -> AccessRequest {
@@ -1564,7 +1673,7 @@ mod tests {
     fn a_presence_request_is_never_answered_always() {
         let mut sent = Vec::new();
         let mut shown = Vec::new();
-        let err = decide_with(RID, Answer::Always, &mut daemon(vec![tag_request()], answered(tag_request()), &mut sent), &mut |l| {
+        let err = decide_with(RID, Answer::Always, None, &mut daemon(vec![tag_request()], answered(tag_request()), &mut sent), &mut |l| {
             shown.push(l.to_string())
         })
         .unwrap_err();
@@ -1574,7 +1683,7 @@ mod tests {
             shown,
             ["request R-7Q2M9XK4TB0D: `web-1` (sandbox web) asks `gh` git.push on o/r for DELETE /repos/o/r/git/refs/tags/v1 (presence: v1)"]
         );
-        let done = decide_with(RID, Answer::Instance, &mut daemon(vec![tag_request()], answered(tag_request()), &mut sent), &mut |_| {})
+        let done = decide_with(RID, Answer::Instance, None, &mut daemon(vec![tag_request()], answered(tag_request()), &mut sent), &mut |_| {})
             .unwrap();
         assert!(done.starts_with("approved R-7Q2M9XK4TB0D for this instance: `web-1` `gh` git.push on o/r for v1, until its `rm`"), "{done}");
     }
@@ -1606,6 +1715,7 @@ mod tests {
         let done = decide_with(
             RID,
             Answer::Instance,
+            None,
             &mut daemon(vec![request(Some("o/r"), 1)], answered(request(Some("o/r"), 1)), &mut sent),
             &mut |l| shown.push(l.to_string()),
         )
@@ -1618,7 +1728,7 @@ mod tests {
              (`devsandbox access revoke R-7Q2M9XK4TB0D` drops it)"
         );
 
-        let line = |answer, r: AccessRequest| decided_line(&r, answer);
+        let line = |answer, r: AccessRequest| decided_line(&r, answer, None);
         assert_eq!(line(Answer::Once, request(None, 1)), "approved R-7Q2M9XK4TB0D once: `web-1` `gh` pr.write");
         assert!(line(Answer::Once, request(None, 0)).ends_with("(no call waits on it: the instance's next matching call within 5 minutes takes it)"));
         assert_eq!(
@@ -1636,17 +1746,17 @@ mod tests {
     fn a_request_no_longer_pending_is_named_so() {
         let gone = "no pending request `R-7Q2M9XK4TB0D` (answered already, or expired)";
         let (mut sent, mut shown) = (Vec::new(), 0);
-        let err = decide_with(RID, Answer::Once, &mut daemon(vec![], answered(request(None, 1)), &mut sent), &mut |_| shown += 1)
+        let err = decide_with(RID, Answer::Once, None, &mut daemon(vec![], answered(request(None, 1)), &mut sent), &mut |_| shown += 1)
             .unwrap_err();
         assert_eq!(err.to_string(), gone);
         assert!(sent.is_empty() && shown == 0, "nothing decided or shown");
 
         let raced = Response::err(None, "not-found", "no pending request `R-7Q2M9XK4TB0D`");
-        let err = decide_with(RID, Answer::Deny, &mut daemon(vec![request(None, 1)], raced, &mut sent), &mut |_| {}).unwrap_err();
+        let err = decide_with(RID, Answer::Deny, None, &mut daemon(vec![request(None, 1)], raced, &mut sent), &mut |_| {}).unwrap_err();
         assert_eq!(err.to_string(), gone);
 
         let failed = Response::err(None, "internal", "cannot write access.json");
-        let err = decide_with(RID, Answer::Deny, &mut daemon(vec![request(None, 1)], failed, &mut sent), &mut |_| {}).unwrap_err();
+        let err = decide_with(RID, Answer::Deny, None, &mut daemon(vec![request(None, 1)], failed, &mut sent), &mut |_| {}).unwrap_err();
         assert_eq!(err.to_string(), "cannot write access.json");
     }
 }

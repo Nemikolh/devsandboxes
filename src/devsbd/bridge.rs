@@ -2798,6 +2798,7 @@ pub(crate) mod tests {
             method: "POST".into(),
             route: "/".into(),
             hold: Duration::ZERO,
+            login: None,
         };
         let ours = asks.ask(&ask("web-1-id")).unwrap();
         let theirs = asks.ask(&ask("web-2-id")).unwrap();

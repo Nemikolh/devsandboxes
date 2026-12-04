@@ -724,7 +724,7 @@ fn a_new_request_pops_up_once_and_a_join_doesnt() {
 #[test]
 fn request_popups_escape_and_name_the_repo() {
     let key = AskKey { instance_id: "i".into(), credential: "github-work".into(), scope: "pr.write".into(), repo: Some("o/r\u{1b}[2J".into()), presence: None };
-    let ask = Ask { key, instance: "web-1".into(), sandbox: "web".into(), kind: "github".into(), method: "POST".into(), route: "/x".into(), hold: Duration::from_secs(1) };
+    let ask = Ask { key, instance: "web-1".into(), sandbox: "web".into(), kind: "github".into(), method: "POST".into(), route: "/x".into(), hold: Duration::from_secs(1), login: None };
     assert_eq!(request_popup(&ask, "R-1"), "web-1 asks github-work pr.write on o/r\\u{1b}[2J: devsandbox access approve R-1");
     let mut tag = ask.clone();
     tag.key.repo = Some("o/r".into());

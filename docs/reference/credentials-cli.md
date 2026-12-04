@@ -337,8 +337,10 @@ R-3JX8W1PZ6N2C  api       sentry      issues.read  -     GET /api/0/issues/     
 
 `REPO` is `-` for a scope with no repo fence; a presence request's
 `CALL` ends with its target, `DELETE /repos/o/r/git/refs/tags/v1
-(presence: refs/tags/v1)`; `HELD` says whether a call
-waits on it now (`yes (N calls)` for several); `no`: its hold ended, and
+(presence: refs/tags/v1)`; a login request's `SCOPE` is `login` and its
+`CALL` names the account and whether the credential is new, `login as
+alice@example.com (Acme) (new)` or `(replaces its token)`; `HELD` says
+whether a call waits on it now (`yes (N calls)` for several); `no`: its hold ended, and
 only a late answer is left. `--json` prints `{"schema", "data":
 {"requests": [request…]}}`, each request as the API's.
 
@@ -346,13 +348,20 @@ only a late answer is left. `--json` prints `{"schema", "data":
 a request id (`asks::is_request_id`) as the positional makes `approve`
 answer that request (`approve_route`): `--for` once (the default),
 `instance` or `always`, as `access.decide` takes them; `--version` with a
-request is refused, and so is `--for` with a credential; `--yes` changes
+request is refused, and so is `--for` with a credential; `--name
+<credential>` names the credential a login request on a new credential
+creates (default: the one it lists), checked as `login` checks names
+(the daemon also refuses an existing credential's name, or another open
+login request's target), with `--for once` only, refused with a
+credential; `--yes` changes
 nothing for a request, which isn't asked about (the user named it). `deny`
 takes a request id only (`deny_route`), refusing anything else with a
 pointer to `access revoke <credential> --version`. Both first show the
 request as listed, then answer it; `--for always` on a presence request
 is refused there, unsent ("request R-… is a presence request: answer it
-`--for once` or `--for instance`, never always"):
+`--for once` or `--for instance`, never always"), and so are `--for
+instance|always` on a login request and `--name` on any request but a
+login on a new credential:
 
 ```
 request R-7Q2M9XK4TB0D: `web-1` (sandbox web) asks `gh` pr.write on o/r for POST /repos/o/r/pulls
@@ -365,8 +374,14 @@ matching call within 5 minutes takes it)" appended), "approved R-…
 always: a rule on `gh` lets sandbox web's pr.write on o/r through
 (`devsandbox access revoke R-…` drops it)", "denied R-…: `web-1` `gh`
 pr.write on o/r, kept until `devsandbox access revoke R-…`". A presence
-request's scope reads `git.push on o/r for refs/tags/v1`. A request
-not listed, or answered between the listing and the answer
+request's scope reads `git.push on o/r for refs/tags/v1`. A login
+request shows as "request R-…: `web-1` (sandbox web) logs in credential
+`claude` (anthropic, new) as alice@example.com (Acme)", then its note
+("note: …") if the claim has one; confirmed, "confirmed login R-…:
+`web-1` creates credential `claude-work` as alice@example.com (Acme)"
+(or "replaces credential `claude`'s token, as …"), denied, "denied
+login R-…: `web-1` as alice@example.com (Acme), nothing stored". A
+request not listed, or answered between the listing and the answer
 (`not-found`): "no pending request `R-…` (answered already, or
 expired)".
 
@@ -674,7 +689,7 @@ Next to `access.json` (`open_asks::path`, `daemon_config::ASKS`),
 0600, written under `asks.lock` (`open_asks::update`, a temp file
 created 0600 and renamed): the permission requests still open and the
 late `once` grants not yet taken, so a daemon's restart or upgrade keeps
-them. Written by the daemon's `asks::Registry` on every open, join,
+them; never a login request, which stays in the daemon's memory. Written by the daemon's `asks::Registry` on every open, join,
 answer and grant, each write dropping what expired (a grant is taken
 only while it is still in the file); read once, when the daemon starts. After a restart the request keeps its id: `access
 pending` lists it, `access approve|deny <request>` answers it, a retry

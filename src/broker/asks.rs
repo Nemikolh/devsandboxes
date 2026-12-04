@@ -6,26 +6,29 @@
 //! a second one. An instance with [`MAX_OPEN_SCOPE_ASKS`] scope requests
 //! (or [`MAX_OPEN_PRESENCE_ASKS`] presence ones) still held is refused at
 //! once, so volume can't wear an approver down. A presence request
-//! ([`AskKey::presence`]) is never answered *always*. A
-//! request no call waits on any more stays listed for [`LATE_GRANT`]: a
-//! `once` answer then becomes a one-shot grant for the instance's next
-//! matching call ([`Registry::granted`]). *This instance* and deny answers
-//! are kept in `access.json` ([`answers`]), *always* answers as a rule on
-//! the credential in `credentials.toml` ([`home::Rule`]), before the
-//! waiters wake. In the container, `devsbd access wait` waits on its
-//! instance's request without holding a call ([`serve_wait`]).
+//! ([`AskKey::presence`]) is never answered *always*. A login request
+//! ([`Ask::login`]) is answered only *once* (a new credential's name with
+//! it, [`Registry::decide`]) or *deny*, never kept, never joined, one per
+//! target credential, and is gone once its hold ends. A request no call
+//! waits on any more stays listed for [`LATE_GRANT`]: a `once` answer then
+//! becomes a one-shot grant for the instance's next matching call
+//! ([`Registry::granted`]). *This instance* and deny answers are kept in
+//! `access.json` ([`answers`]), *always* answers as a rule on the
+//! credential in `credentials.toml` ([`home::Rule`]), before the waiters
+//! wake. In the container, `devsbd access wait` waits on its instance's
+//! request without holding a call ([`serve_wait`]).
 //!
-//! Open requests and late grants outlive the daemon: every change is
-//! written to `asks.json` ([`open_asks`]) under the registry's lock, and a
-//! starting daemon reads them back with their ids ([`Registry::load`]).
-//! Held calls stay in their process: [`Registry::drain`] releases each,
-//! `pending` with [`DRAIN_RETRY_AFTER_SECS`], and every `access wait`,
-//! `pending`. A draining registry then opens no request, raises no popup and
-//! writes no join: a call
-//! matching a request it holds is released against that id, any other is
-//! refused ([`restarting`]), so the retries reach the successor. A late
-//! grant is taken only while it is still in the file, which two live
-//! daemons share.
+//! Open requests and late grants outlive the daemon, login requests aside
+//! (they stand for tokens held in memory): every change is written to
+//! `asks.json` ([`open_asks`]) under the registry's lock, and a starting
+//! daemon reads them back with their ids ([`Registry::load`]). Held calls
+//! stay in their process: [`Registry::drain`] releases each, `pending`
+//! with [`DRAIN_RETRY_AFTER_SECS`], and every `access wait`, `pending`. A
+//! draining registry then opens no request, raises no popup and writes no
+//! join: a call matching a request it holds is released against that id,
+//! any other is refused ([`restarting`]), so the retries reach the
+//! successor. A late grant is taken only while it is still in the file,
+//! which two live daemons share.
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -67,16 +70,30 @@ pub struct PresenceAt {
     pub target: String,
 }
 
-#[derive(Debug)]
-pub struct NotAlways(pub String);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginAsk {
+    pub account: String,
+    pub new: bool,
+    pub note: Option<String>,
+}
 
-impl std::fmt::Display for NotAlways {
+#[allow(dead_code, reason = "the brokered token exchange waits on a login request")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginAnswer {
+    Once { name: Option<String> },
+    Deny,
+}
+
+#[derive(Debug)]
+pub struct BadAnswer(pub String);
+
+impl std::fmt::Display for BadAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for NotAlways {}
+impl std::error::Error for BadAnswer {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ask {
@@ -87,6 +104,7 @@ pub struct Ask {
     pub method: String,
     pub route: String,
     pub hold: Duration,
+    pub login: Option<LoginAsk>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +147,7 @@ pub struct Request {
     pub opened_unix: u64,
     pub held_until: Instant,
     pub waiting: usize,
+    pub login: Option<LoginAsk>,
 }
 
 #[derive(Debug)]
@@ -151,11 +170,23 @@ impl Ticket {
 struct Entry {
     request: Request,
     answer: Option<Answer>,
+    name: Option<String>,
 }
 
 impl Entry {
     fn live(&self, now: Instant) -> bool {
-        self.answer.is_some() || self.request.waiting > 0 || now < self.request.held_until + LATE_GRANT
+        let late = self.request.login.is_none() && now < self.request.held_until + LATE_GRANT;
+        self.answer.is_some() || self.request.waiting > 0 || late
+    }
+
+    fn login_for(&self, credential: &str) -> bool {
+        let open = self.answer.is_none() || self.request.waiting > 0;
+        let target = self.request.key.credential == credential || self.name.as_deref() == Some(credential);
+        self.request.login.is_some() && open && target
+    }
+
+    fn joined_by(&self, ask: &Ask) -> bool {
+        self.answer.is_none() && self.request.login.is_none() && ask.login.is_none() && self.request.key == ask.key
     }
 }
 
@@ -235,6 +266,7 @@ impl Wall {
             route: r.route,
             opened_unix: r.opened,
             waiting: 0,
+            login: None,
         }
     }
 }
@@ -294,7 +326,7 @@ impl Registry {
         let wall = Wall::at(now);
         let (mut g, _) = self.lock(now);
         for r in saved.requests {
-            let entry = Entry { request: wall.restored(r), answer: None };
+            let entry = Entry { request: wall.restored(r), answer: None, name: None };
             if entry.live(now) && !g.entries.iter().any(|e| e.request.id == entry.request.id) {
                 g.entries.push(entry);
             }
@@ -362,7 +394,7 @@ impl Registry {
         let wall = Wall::at(now);
         let (mut g, dropped) = self.lock(now);
         if g.draining {
-            let found = g.entries.iter_mut().find(|e| e.answer.is_none() && e.request.key == ask.key);
+            let found = g.entries.iter_mut().find(|e| e.joined_by(ask));
             let joined = found.map(|e| {
                 e.request.waiting += 1;
                 e.request.id.clone()
@@ -375,7 +407,7 @@ impl Registry {
             };
         }
         let deadline = now + ask.hold;
-        if let Some(e) = g.entries.iter_mut().find(|e| e.answer.is_none() && e.request.key == ask.key) {
+        if let Some(e) = g.entries.iter_mut().find(|e| e.joined_by(ask)) {
             e.request.waiting += 1;
             e.request.held_until = e.request.held_until.max(deadline);
             let id = e.request.id.clone();
@@ -385,20 +417,40 @@ impl Registry {
             self.changed();
             return Ok(Ticket { id, deadline, opened: false });
         }
-        let presence = ask.key.presence.is_some();
-        let held: Vec<&Entry> = g
-            .entries
-            .iter()
-            .filter(|e| {
-                e.answer.is_none()
-                    && e.request.key.instance_id == ask.key.instance_id
-                    && e.request.key.presence.is_some() == presence
-                    && now < e.request.held_until
-            })
-            .collect();
-        let cap = if presence { MAX_OPEN_PRESENCE_ASKS } else { MAX_OPEN_SCOPE_ASKS };
-        if held.len() >= cap {
-            let refusal = pending(&held[0].request.id, format!("another request pending for this instance: {}", held[0].request.id));
+        let refusal = match &ask.login {
+            Some(_) => g.entries.iter().find(|e| e.login_for(&ask.key.credential)).map(|e| {
+                let (id, credential) = (&e.request.id, &ask.key.credential);
+                if e.request.key.instance_id == ask.key.instance_id {
+                    pending(id, format!("another login pending for credential `{credential}`: {id}"))
+                } else {
+                    Refusal::new(
+                        403,
+                        "pending",
+                        format!("another sandbox's login for credential `{credential}` is pending: retry once it's answered"),
+                    )
+                }
+            }),
+            None => {
+                let presence = ask.key.presence.is_some();
+                let held: Vec<&Entry> = g
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        e.answer.is_none()
+                            && e.request.login.is_none()
+                            && e.request.key.instance_id == ask.key.instance_id
+                            && e.request.key.presence.is_some() == presence
+                            && now < e.request.held_until
+                    })
+                    .collect();
+                let cap = if presence { MAX_OPEN_PRESENCE_ASKS } else { MAX_OPEN_SCOPE_ASKS };
+                held.first().filter(|_| held.len() >= cap).map(|e| {
+                    let id = &e.request.id;
+                    pending(id, format!("another request pending for this instance: {id}"))
+                })
+            }
+        };
+        if let Some(refusal) = refusal {
             drop(g);
             self.changed_if(dropped);
             return Err(refusal);
@@ -422,22 +474,38 @@ impl Registry {
                 opened_unix: crate::state::Instance::now(),
                 held_until: deadline,
                 waiting: 1,
+                login: ask.login.clone(),
             },
             answer: None,
+            name: None,
         });
-        let saved = wall.saved(&g.entries[g.entries.len() - 1].request);
-        self.save(wall, |o| o.put_request(saved));
+        if ask.login.is_none() {
+            let saved = wall.saved(&g.entries[g.entries.len() - 1].request);
+            self.save(wall, |o| o.put_request(saved));
+        }
         drop(g);
         self.changed();
         Ok(Ticket { id, deadline, opened: true })
     }
 
     pub fn wait(&self, ticket: Ticket) -> Option<Answer> {
+        self.wait_named(ticket).map(|(a, _)| a)
+    }
+
+    #[allow(dead_code, reason = "the brokered token exchange waits on a login request")]
+    pub fn wait_login(&self, ticket: Ticket) -> Option<LoginAnswer> {
+        self.wait_named(ticket).map(|(a, name)| match a {
+            Answer::Once => LoginAnswer::Once { name },
+            _ => LoginAnswer::Deny,
+        })
+    }
+
+    fn wait_named(&self, ticket: Ticket) -> Option<(Answer, Option<String>)> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let answer = loop {
             let e = g.entries.iter().find(|e| e.request.id == ticket.id)?;
             if let Some(a) = e.answer {
-                break Some(a);
+                break Some((a, e.name.clone()));
             }
             let now = (self.clock)();
             if now >= ticket.deadline || g.draining {
@@ -448,7 +516,7 @@ impl Registry {
         if let Some(i) = g.entries.iter().position(|e| e.request.id == ticket.id) {
             let e = &mut g.entries[i];
             e.request.waiting -= 1;
-            if e.answer.is_some() && e.request.waiting == 0 {
+            if (e.answer.is_some() || e.request.login.is_some()) && e.request.waiting == 0 {
                 g.entries.remove(i);
             }
         }
@@ -457,7 +525,12 @@ impl Registry {
         answer
     }
 
+    #[cfg(test)]
     pub fn answer(&self, id: &str, answer: Answer) -> Result<Option<Request>> {
+        self.decide(id, answer, None)
+    }
+
+    pub fn decide(&self, id: &str, answer: Answer, name: Option<&str>) -> Result<Option<Request>> {
         let now = (self.clock)();
         let (mut g, dropped) = self.lock(now);
         let Some(i) = g.entries.iter().position(|e| e.request.id == id && e.answer.is_none()) else {
@@ -466,14 +539,14 @@ impl Registry {
             return Ok(None);
         };
         let request = g.entries[i].request.clone();
-        if answer == Answer::Always && request.key.presence.is_some() {
+        let unused = || match name {
+            Some(name) => self.name_unused(&g.entries, id, name),
+            None => Ok(()),
+        };
+        if let Err(e) = answerable(&request, answer, name).and_then(|()| unused()) {
             drop(g);
             self.changed_if(dropped);
-            return Err(NotAlways(format!(
-                "request {id} is a presence request (a call the claim has a person approve on each target): \
-                 answer it once or for this instance, never always"
-            ))
-            .into());
+            return Err(e.into());
         }
         if let Err(e) = remember(&self.data, &request, answer) {
             drop(g);
@@ -491,23 +564,38 @@ impl Registry {
         let mut grant = None;
         if request.waiting > 0 {
             g.entries[i].answer = Some(answer);
+            g.entries[i].name = name.map(str::to_string);
         } else {
             g.entries.remove(i);
-            if answer == Answer::Once {
+            if answer == Answer::Once && request.login.is_none() {
                 let until = now + LATE_GRANT;
                 grant = Some(LateGrant { id: request.id.clone(), key: request.key.clone(), until_ms: wall.ms(until) });
                 g.late.push(Late { id: request.id.clone(), key: request.key.clone(), until });
             }
         }
-        self.save(wall, |o| {
-            o.remove_request(id);
-            if let Some(grant) = grant {
-                o.put_grant(grant);
-            }
-        });
+        if request.login.is_none() {
+            self.save(wall, |o| {
+                o.remove_request(id);
+                if let Some(grant) = grant {
+                    o.put_grant(grant);
+                }
+            });
+        }
         drop(g);
         self.changed();
         Ok(Some(request))
+    }
+
+    fn name_unused(&self, entries: &[Entry], id: &str, name: &str) -> Result<(), BadAnswer> {
+        let path = home::path(&self.data);
+        let home = home::load(&path).map_err(|e| BadAnswer(format!("request {id}: cannot check the name `{name}`: {e:#}")))?;
+        if home.contains_key(name) {
+            return Err(BadAnswer(format!("request {id}: credential `{name}` exists: pick a new name")));
+        }
+        match entries.iter().find(|e| e.request.id != id && e.login_for(name)) {
+            Some(e) => Err(BadAnswer(format!("request {id}: login request {} is for credential `{name}`: pick another name", e.request.id))),
+            None => Ok(()),
+        }
     }
 
     pub fn wait_answer(&self, id: &str, instance_id: &str, deadline: Instant) -> Outcome {
@@ -586,7 +674,40 @@ impl<'a> Grants<'a> {
     }
 }
 
+fn answerable(request: &Request, answer: Answer, name: Option<&str>) -> Result<(), BadAnswer> {
+    let id = &request.id;
+    let bad = |why: String| Err(BadAnswer(why));
+    match &request.login {
+        Some(_) if matches!(answer, Answer::Instance | Answer::Always) => {
+            return bad(format!(
+                "request {id} is a login request (a sandbox's login brought back tokens for credential `{}`): \
+                 confirm it once or deny it, never for this instance or always",
+                request.key.credential
+            ));
+        }
+        None if answer == Answer::Always && request.key.presence.is_some() => {
+            return bad(format!(
+                "request {id} is a presence request (a call the claim has a person approve on each target): \
+                 answer it once or for this instance, never always"
+            ));
+        }
+        _ => {}
+    }
+    let Some(name) = name else { return Ok(()) };
+    match &request.login {
+        None => bad(format!("request {id} isn't a login request: a name picks a new credential's name")),
+        Some(login) if !login.new => {
+            bad(format!("request {id} replaces the token of credential `{}`: it takes no name", request.key.credential))
+        }
+        Some(_) if answer != Answer::Once => bad(format!("request {id}: a name goes with confirming it once")),
+        Some(_) => crate::credentials::check_name(name).map_err(|e| BadAnswer(format!("request {id}: {e:#}"))),
+    }
+}
+
 fn remember(data: &Path, request: &Request, answer: Answer) -> Result<()> {
+    if request.login.is_some() {
+        return Ok(());
+    }
     let key = &request.key;
     let kind = match answer {
         Answer::Once => return Ok(()),
