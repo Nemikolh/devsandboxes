@@ -46,6 +46,14 @@ never ships. `is_builtin` answers from the file list, parsed or not.
   the table doesn't name is refused, never asked.
 - `phantom.prefix`: the prefix the client reads the token's mode from,
   pinned: every feature wiring the claim shares its one phantom.
+- `brokered` (`Pinned::brokered`, built-ins only, refused on a
+  feature's claim): the data the brokered login reads, the client's own
+  OAuth flow: its `clientId`, its `authorize` URLs, its `redirectUri`
+  (the paste callback), its `token` endpoint and that endpoint's `body`
+  encoding (`json` or `form`), the `account` fields of the token
+  response naming whose the tokens are, and the `hold` in seconds. Every
+  URL is https, with no query or fragment, on one of the claim's `auth`
+  upstreams.
 
 ## How a feature wires a built-in
 
@@ -125,6 +133,14 @@ Claude Code's provider (`src/credentials/builtin/anthropic.json`).
   about the provider's tokens. Not pinned: it stays out of the canonical
   form, so a wording edit keeps the version.
 - **Refusal**: `anthropic`, Anthropic's error object.
+- **Brokered**: Claude Code's production client id
+  `9d1c250a-e61b-44d9-88ed-5944d1962f5e`; `authorize` on `claude.com`
+  (`/cai/oauth/authorize`), `platform.claude.com` and `claude.ai`
+  (`/oauth/authorize`); `redirectUri`
+  `https://platform.claude.com/oauth/code/callback`; `token`
+  `https://platform.claude.com/v1/oauth/token`, a `json` body;
+  `account` `account.email_address` and `organization.name`; `hold`
+  300.
 - **Scopes** (all on `api.anthropic.com`):
   - `model`: `POST /v1/messages` (a turn needs only this one),
     `POST /v1/messages/count_tokens`;

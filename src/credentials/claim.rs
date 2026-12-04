@@ -41,12 +41,14 @@ pub const GRAPHQL_PATH: &str = "/graphql";
 const FIELDS: &[&str] = &[
     "upstreams", "mode", "inject", "phantom", "git", "baseUrl", "rewrite", "login", "check",
     "checkShows", "mint", "scopes", "never", "other", "presence", "hold", "refusal", "fence", "ca", "lfs",
-    "tokens", "orgs", "note",
+    "tokens", "orgs", "note", "brokered",
 ];
 
 const MAX_NOTE: usize = 1024;
 
 const MAX_ACCEPT: usize = 8;
+
+const MAX_ACCOUNT: usize = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Claim {
@@ -110,8 +112,29 @@ pub struct Pinned {
     pub tokens: Option<Tokens>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brokered: Option<Brokered>,
     #[serde(skip)]
     pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Brokered {
+    pub client_id: String,
+    pub authorize: Vec<String>,
+    pub redirect_uri: String,
+    pub token: String,
+    pub body: Body,
+    pub account: Vec<String>,
+    pub hold: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Body {
+    Json,
+    Form,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,6 +587,9 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     if !builtin && obj.contains_key("note") {
         bail!("`note` is for a built-in claim: what `devsandbox login` says about its provider");
     }
+    if !builtin && obj.contains_key("brokered") {
+        bail!("`brokered` is for a built-in claim: the provider login devsandbox brokers");
+    }
     if builtin && let Some(w) = WIRING_FIELDS.iter().find(|f| **f != "phantom" && obj.contains_key(**f)) {
         bail!("a built-in claim holds no wiring: `{w}` is a feature's");
     }
@@ -625,6 +651,7 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     let fence = fence(field(obj, "fence")?.unwrap_or_default())?;
     let lfs = lfs(field(obj, "lfs")?, mode, git.as_ref(), &scopes)?;
     let orgs = orgs(field(obj, "orgs")?, &scopes)?;
+    let brokered = brokered(field(obj, "brokered")?, &upstreams)?;
 
     Ok(Claim {
         kind: kind.to_string(),
@@ -648,6 +675,7 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
             lfs,
             tokens,
             prefix,
+            brokered,
             note,
         },
         wiring: Wiring { phantom, base_url, ca, git },
@@ -1005,6 +1033,52 @@ fn orgs(raw: Option<Orgs>, scopes: &BTreeMap<String, Scope>) -> Result<Option<Or
         fields.sort();
     }
     Ok(Some(raw))
+}
+
+fn brokered(raw: Option<Brokered>, upstreams: &[Upstream]) -> Result<Option<Brokered>> {
+    let Some(mut raw) = raw else { return Ok(None) };
+    check_client_id(&raw.client_id).context("`brokered`")?;
+    if raw.authorize.is_empty() {
+        bail!("`brokered.authorize` must name at least one URL");
+    }
+    for (i, url) in raw.authorize.iter().enumerate() {
+        check_auth_url(url, upstreams).with_context(|| format!("`brokered.authorize[{i}]`"))?;
+        if raw.authorize[..i].contains(url) {
+            bail!("`brokered.authorize[{i}]`: `{url}` is listed twice");
+        }
+    }
+    raw.authorize.sort();
+    check_auth_url(&raw.redirect_uri, upstreams).context("`brokered.redirectUri`")?;
+    check_auth_url(&raw.token, upstreams).context("`brokered.token`")?;
+    if raw.account.is_empty() || raw.account.len() > MAX_ACCOUNT {
+        bail!("`brokered.account`: 1 to {MAX_ACCOUNT} fields of the token response");
+    }
+    for (i, f) in raw.account.iter().enumerate() {
+        let segment = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !f.split('.').all(segment) {
+            bail!("`brokered.account[{i}]`: `{f}` isn't a dotted field name (`a.b`: letters, digits and `_`)");
+        }
+        if raw.account[..i].contains(f) {
+            bail!("`brokered.account[{i}]`: `{f}` is listed twice");
+        }
+    }
+    raw.account.sort();
+    if !(1..=MAX_HOLD_SECS).contains(&raw.hold) {
+        bail!("`brokered.hold`: {} isn't between 1 and {MAX_HOLD_SECS} seconds", raw.hold);
+    }
+    Ok(Some(raw))
+}
+
+fn check_auth_url(url: &str, upstreams: &[Upstream]) -> Result<()> {
+    check_https_url(url)?;
+    if url.contains(['?', '#']) {
+        bail!("`{url}` has a query or fragment");
+    }
+    let host = url.trim_start_matches("https://").split('/').next().unwrap_or_default();
+    if !upstreams.iter().any(|u| u.auth && u.host == host) {
+        bail!("`{url}`: `{host}` isn't one of the claim's `auth` upstreams (an `intercept` claim's)");
+    }
+    Ok(())
 }
 
 fn tokens(raw: Option<Tokens>, inject: &[Slot]) -> Result<Option<Tokens>> {
@@ -2264,6 +2338,138 @@ mod tests {
         let mut no_phantom = with_auth_host();
         no_phantom.as_object_mut().unwrap().remove("phantom");
         assert_eq!(parse_builtin("example", &no_phantom).unwrap().pinned.prefix, None);
+    }
+
+    fn brokered_value() -> Value {
+        json!({
+            "clientId": "client-1",
+            "authorize": ["https://auth.example.com/oauth/authorize"],
+            "redirectUri": "https://auth.example.com/oauth/callback",
+            "token": "https://auth.example.com/v1/oauth/token",
+            "body": "form",
+            "account": ["account.email"],
+            "hold": 60,
+        })
+    }
+
+    fn with_brokered(field: &str, value: Value) -> Value {
+        let mut v = with_auth_host();
+        v.as_object_mut().unwrap().remove("phantom");
+        let mut b = brokered_value();
+        if value.is_null() {
+            b.as_object_mut().unwrap().remove(field);
+        } else {
+            b[field] = value;
+        }
+        v["brokered"] = b;
+        v
+    }
+
+    #[test]
+    fn the_anthropic_builtin_pins_its_brokered_login() {
+        let b = crate::credentials::builtin::by_kind("anthropic").unwrap().pinned.brokered.clone().unwrap();
+        assert_eq!(
+            b,
+            Brokered {
+                client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e".into(),
+                authorize: vec![
+                    "https://claude.ai/oauth/authorize".into(),
+                    "https://claude.com/cai/oauth/authorize".into(),
+                    "https://platform.claude.com/oauth/authorize".into(),
+                ],
+                redirect_uri: "https://platform.claude.com/oauth/code/callback".into(),
+                token: "https://platform.claude.com/v1/oauth/token".into(),
+                body: Body::Json,
+                account: vec!["account.email_address".into(), "organization.name".into()],
+                hold: 300,
+            }
+        );
+    }
+
+    #[test]
+    fn brokered_is_a_pinned_builtin_field() {
+        let mut bare = with_auth_host();
+        bare.as_object_mut().unwrap().remove("phantom");
+        let without = parse_builtin("example", &bare).unwrap();
+        assert_eq!(without.pinned.brokered, None);
+        assert!(!without.canonical().contains("brokered"), "absent: the canonical form doesn't change");
+        assert_eq!(without.version(), parse("example", &with_auth_host()).unwrap().version());
+
+        let c = parse_builtin("example", &with_brokered("hold", json!(60))).unwrap();
+        let b = c.pinned.brokered.as_ref().unwrap();
+        assert_eq!((b.client_id.as_str(), b.body, b.hold), ("client-1", Body::Form, 60));
+        assert!(c.canonical().contains(r#""brokered":{"clientId":"client-1","#), "{}", c.canonical());
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
+        assert_ne!(c.version(), without.version(), "adding `brokered` moves the version");
+
+        let mut seen = BTreeSet::from([c.version()]);
+        for (field, value) in [
+            ("clientId", json!("client-2")),
+            ("authorize", json!(["https://auth.example.com/authorize"])),
+            ("redirectUri", json!("https://auth.example.com/cb")),
+            ("token", json!("https://auth.example.com/token")),
+            ("body", json!("json")),
+            ("account", json!(["account.name"])),
+            ("hold", json!(61)),
+        ] {
+            let v = parse_builtin("example", &with_brokered(field, value)).unwrap().version();
+            assert!(seen.insert(v), "{field}: version unchanged or same as another change");
+        }
+
+        let two = |a: &str, b: &str| {
+            let urls = json!([format!("https://auth.example.com/{a}"), format!("https://auth.example.com/{b}")]);
+            parse_builtin("example", &with_brokered("authorize", urls)).unwrap().version()
+        };
+        assert_eq!(two("a", "b"), two("b", "a"), "authorize order means nothing");
+        let accounts = |a: Value| parse_builtin("example", &with_brokered("account", a)).unwrap().version();
+        assert_eq!(accounts(json!(["a.b", "c"])), accounts(json!(["c", "a.b"])));
+
+        let mut feature = with_auth_host();
+        feature["brokered"] = brokered_value();
+        assert_err_of("example", feature, "`brokered` is for a built-in claim");
+        let wiring = json!({ "phantom": { "env": ["T"] }, "brokered": brokered_value() });
+        assert!(format!("{:#}", parse("anthropic", &wiring).unwrap_err()).contains("`brokered` isn't a feature's to set"));
+    }
+
+    #[test]
+    fn brokered_fields_are_checked() {
+        let err = |v: Value| format!("{:#}", parse_builtin("example", &v).unwrap_err());
+        for (field, value, want) in [
+            ("clientId", Value::Null, "`brokered`: missing field `clientId`"),
+            ("clientId", json!("a b"), "`brokered`: `clientId` must be non-empty, no whitespace"),
+            ("authorize", json!([]), "`brokered.authorize` must name at least one URL"),
+            ("authorize", json!(["http://auth.example.com/a"]), "`brokered.authorize[0]`: `http://auth.example.com/a` isn't an https URL"),
+            ("authorize", json!(["https://auth.example.com/a?x=1"]), "`brokered.authorize[0]`: `https://auth.example.com/a?x=1` has a query or fragment"),
+            ("authorize", json!(["https://auth.example.com/a#f"]), "has a query or fragment"),
+            ("authorize", json!(["https://api.example.com/a"]), "`brokered.authorize[0]`: `https://api.example.com/a`: `api.example.com` isn't one of the claim's `auth` upstreams"),
+            ("authorize", json!(["https://other.example.com/a"]), "`other.example.com` isn't one of the claim's `auth` upstreams"),
+            ("authorize", json!(["https://auth.example.com/a", "https://auth.example.com/a"]), "`brokered.authorize[1]`: `https://auth.example.com/a` is listed twice"),
+            ("redirectUri", Value::Null, "`brokered`: missing field `redirectUri`"),
+            ("redirectUri", json!("https://api.example.com/cb"), "`brokered.redirectUri`: `https://api.example.com/cb`: `api.example.com` isn't one of"),
+            ("redirectUri", json!("https://auth.example.com/cb?x=1"), "`brokered.redirectUri`: `https://auth.example.com/cb?x=1` has a query or fragment"),
+            ("token", json!("https://api.example.com/t"), "`brokered.token`: `https://api.example.com/t`: `api.example.com` isn't one of"),
+            ("token", json!("https://auth.example.com:443/t"), "`brokered.token`: `auth.example.com:443` isn't a hostname"),
+            ("token", json!("https://auth.example.com/t#x"), "`brokered.token`: `https://auth.example.com/t#x` has a query or fragment"),
+            ("body", json!("xml"), "`brokered`: unknown variant `xml`"),
+            ("body", Value::Null, "`brokered`: missing field `body`"),
+            ("account", json!([]), "`brokered.account`: 1 to 4 fields of the token response"),
+            ("account", json!(["a", "b", "c", "d", "e"]), "`brokered.account`: 1 to 4 fields"),
+            ("account", json!(["a..b"]), "`brokered.account[0]`: `a..b` isn't a dotted field name"),
+            ("account", json!(["a-b"]), "`a-b` isn't a dotted field name"),
+            ("account", json!(["a.b", "a.b"]), "`brokered.account[1]`: `a.b` is listed twice"),
+            ("hold", json!(0), "`brokered.hold`: 0 isn't between 1 and 3600 seconds"),
+            ("hold", json!(3601), "`brokered.hold`: 3601 isn't between 1 and 3600 seconds"),
+            ("hold", Value::Null, "`brokered`: missing field `hold`"),
+            ("later", json!(1), "`brokered`: unknown field `later`"),
+        ] {
+            let e = err(with_brokered(field, value));
+            assert!(e.contains(want), "{field}: {want:?} not in {e:?}");
+        }
+
+        let mut unmarked = with_brokered("hold", json!(60));
+        unmarked["upstreams"][1] = json!("auth.example.com");
+        let e = err(unmarked);
+        assert!(e.contains("`auth.example.com` isn't one of the claim's `auth` upstreams (an `intercept` claim's)"), "{e}");
     }
 
     #[test]
