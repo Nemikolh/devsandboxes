@@ -1,5 +1,6 @@
 //! What an instance carries for its credential claims (credential-broker,
-//! *Phantoms*, *In the container*): per claim its phantom, its loopback
+//! *Phantoms*, *In the container*): per claim its phantom and those the
+//! broker mints mid-life (`minted`, kept with the phantom), its loopback
 //! listeners (base-URL claims) and its phantom files, plus, with intercept
 //! claims or package cache hosts, the shared proxy port and git's own
 //! ([`Intercept`]), made at `run`, kept by
@@ -39,12 +40,26 @@ pub struct InstanceClaim {
     pub version: String,
     pub claim: String,
     pub phantom: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub minted: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<Listener>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<File>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_hosts: Vec<String>,
+}
+
+pub const REFRESH_TOKEN: &str = "refresh_token";
+
+impl InstanceClaim {
+    pub fn phantoms(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.phantom.as_str()).chain(self.minted.values().map(String::as_str))
+    }
+
+    pub fn minted_kind(&self, value: &str) -> Option<&str> {
+        self.minted.iter().find(|(_, v)| *v == value).map(|(k, _)| k.as_str())
+    }
 }
 
 pub fn git_hosts(claims: &[InstanceClaim]) -> Vec<String> {
@@ -108,7 +123,7 @@ pub struct File {
 }
 
 pub fn by_phantom<'a>(claims: &'a [InstanceClaim], phantom: &str) -> Option<&'a InstanceClaim> {
-    claims.iter().find(|c| c.phantom == phantom)
+    claims.iter().find(|c| c.phantoms().any(|p| p == phantom))
 }
 
 pub fn by_port(claims: &[InstanceClaim], port: u16) -> Option<(&InstanceClaim, &str)> {
@@ -275,14 +290,22 @@ pub fn select(found: Found) -> Result<Vec<Selected>> {
 }
 
 fn phantom_head(claim: &Claim) -> String {
-    match claim.pinned.prefix.as_ref().or(claim.wiring.phantom.prefix.as_ref()) {
+    head(claim.pinned.prefix.as_ref().or(claim.wiring.phantom.prefix.as_ref()), &claim.kind)
+}
+
+fn head(prefix: Option<&String>, kind: &str) -> String {
+    match prefix {
         Some(prefix) => prefix.clone(),
-        None => format!("dsbx_{}_", claim.kind),
+        None => format!("dsbx_{kind}_"),
     }
 }
 
 pub fn mint_phantom(claim: &Claim) -> Result<String> {
     Ok(format!("{}{}", phantom_head(claim), random_base62(PHANTOM_RANDOM)?))
+}
+
+pub fn mint_brokered(kind: &str, prefix: Option<&String>) -> Result<String> {
+    Ok(format!("{}{}", head(prefix, kind), random_base62(PHANTOM_RANDOM)?))
 }
 
 pub fn looks_like_phantom(value: &str, heads: &[String], known: &[String]) -> bool {
@@ -329,9 +352,13 @@ pub fn plan(
     for s in selected {
         let claim = &s.claim;
         let before = prior.iter().find(|p| p.kind == claim.kind);
-        let phantom = match before.filter(|p| p.phantom.starts_with(&phantom_head(claim))) {
-            Some(p) => p.phantom.clone(),
-            None => mint(claim)?,
+        let head = phantom_head(claim);
+        let (phantom, minted) = match before.filter(|p| p.phantom.starts_with(&head)) {
+            Some(p) => {
+                let minted = p.minted.iter().filter(|(_, v)| v.starts_with(&head)).map(|(k, v)| (k.clone(), v.clone()));
+                (p.phantom.clone(), minted.collect())
+            }
+            None => (mint(claim)?, BTreeMap::new()),
         };
         let listened = if claim.pinned.mode == Mode::BaseUrl { claim.pinned.upstreams.as_slice() } else { &[] };
         let listeners = listened
@@ -349,6 +376,7 @@ pub fn plan(
             version: claim.version(),
             claim: claim.canonical(),
             phantom,
+            minted,
             listeners,
             files: Vec::new(),
             git_hosts: s.git_hosts(),
@@ -395,6 +423,14 @@ pub fn plan(
         (true, None) => Some(free()?),
     };
     Ok(Planned { claims: out, proxy, caches: caches.into_iter().collect(), git, lfs })
+}
+
+pub fn keep_minted(claims: &mut [InstanceClaim], recorded: &[InstanceClaim]) {
+    for c in claims {
+        if let Some(r) = recorded.iter().find(|r| r.kind == c.kind && r.phantom == c.phantom) {
+            c.minted.extend(r.minted.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+    }
 }
 
 pub const PROXY_VARS: [&str; 8] =
@@ -757,6 +793,67 @@ mod tests {
     }
 
     #[test]
+    fn a_rebuild_keeps_the_minted_phantoms_with_the_claims_phantom() {
+        let selected = sel(&[("./s".to_string(), sentry_cli())]);
+        let mut first = plan(&selected, &[], None, None, None, &[], counter()).unwrap().claims;
+        first[0].minted.insert(REFRESH_TOKEN.into(), "sntrys_refresh".into());
+        let again = plan(&selected, &first, None, None, None, &[], |_| panic!("kept")).unwrap().claims;
+        assert_eq!(again[0].minted, first[0].minted);
+
+        let mut odd = first.clone();
+        odd[0].phantom = "other_x".into();
+        assert!(plan(&selected, &odd, None, None, None, &[], counter()).unwrap().claims[0].minted.is_empty(), "a new phantom, no minted ones");
+        let mut stray = first.clone();
+        stray[0].minted.insert(REFRESH_TOKEN.into(), "other_refresh".into());
+        assert!(plan(&selected, &stray, None, None, None, &[], counter()).unwrap().claims[0].minted.is_empty(), "not the claim's head");
+        let other = sel(&[("./gh".to_string(), intercept("github"))]);
+        assert!(plan(&other, &first, None, None, None, &[], counter()).unwrap().claims[0].minted.is_empty(), "another kind");
+    }
+
+    #[test]
+    fn a_phantom_minted_during_a_rebuild_is_kept_by_its_final_write() {
+        let selected = sel(&[("./s".to_string(), sentry_cli()), ("./gh".to_string(), intercept("github"))]);
+        let planned = plan(&selected, &[], None, None, None, &[], counter()).unwrap().claims;
+        let mut on_disk = planned.clone();
+        on_disk[0].minted.insert(REFRESH_TOKEN.into(), "sntrys_refresh".into());
+        on_disk[1].minted.insert(REFRESH_TOKEN.into(), "dsbx_github_refresh".into());
+        let mut written = planned.clone();
+        written[1].phantom = "dsbx_github_new".into();
+        keep_minted(&mut written, &on_disk);
+        assert_eq!(written[0].minted, on_disk[0].minted, "same kind and phantom: the broker's newer record kept");
+        assert!(written[1].minted.is_empty(), "a new phantom drops the old one's minted");
+
+        let mut renamed = on_disk.clone();
+        renamed[0].kind = "other".into();
+        let mut written = planned.clone();
+        keep_minted(&mut written, &renamed);
+        assert!(written[0].minted.is_empty(), "another kind");
+
+        let mut stale = planned;
+        stale[0].minted.insert(REFRESH_TOKEN.into(), "sntrys_old".into());
+        keep_minted(&mut stale, &on_disk);
+        assert_eq!(stale[0].minted[REFRESH_TOKEN], "sntrys_refresh", "a re-login's phantom replaces the one plan carried");
+    }
+
+    #[test]
+    fn minted_phantoms_have_the_claims_head_and_are_known() {
+        let anthropic = crate::credentials::builtin::by_kind("anthropic").unwrap();
+        let p = mint_brokered("anthropic", anthropic.pinned.prefix.as_ref()).unwrap();
+        assert!(p.starts_with(anthropic.pinned.prefix.as_deref().unwrap()) && looks_like_phantom(&p, &[], &[]), "{p}");
+        let p = mint_brokered("x", None).unwrap();
+        assert!(p.starts_with("dsbx_x_") && looks_like_phantom(&p, &[], &[]), "{p}");
+
+        let mut rec = plan(&sel(&[("./s".into(), sentry_cli())]), &[], None, None, None, &[], counter()).unwrap().claims;
+        rec[0].minted.insert(REFRESH_TOKEN.into(), "sntrys_refresh".into());
+        assert_eq!(rec[0].phantoms().collect::<Vec<_>>(), ["sntrys_1", "sntrys_refresh"]);
+        assert_eq!(rec[0].minted_kind("sntrys_refresh"), Some(REFRESH_TOKEN));
+        assert_eq!(rec[0].minted_kind("sntrys_1"), None);
+        assert_eq!(by_phantom(&rec, "sntrys_refresh").map(|c| c.kind.as_str()), Some("sentry"));
+        let known: Vec<String> = rec[0].phantoms().map(String::from).collect();
+        assert!(looks_like_phantom("sntrys_refresh", &[], &known));
+    }
+
+    #[test]
     fn intercept_claims_share_one_proxy_port_kept_across_rebuilds() {
         let gh = intercept_of(
             "github",
@@ -1065,6 +1162,12 @@ mod tests {
         };
         let w = Wrap { claims: rec, intercept: Some(intercept) };
         let text = toml::to_string(&w).unwrap();
+        assert!(!text.contains("minted"), "{text}");
+        assert_eq!(toml::from_str::<Wrap>(&text).unwrap(), w);
+        let mut w = w;
+        w.claims[0].minted.insert(REFRESH_TOKEN.into(), "sntrys_refresh".into());
+        let text = toml::to_string(&w).unwrap();
+        assert!(text.contains("refresh_token = \"sntrys_refresh\""), "{text}");
         assert_eq!(toml::from_str::<Wrap>(&text).unwrap(), w);
         let mut bare = w;
         bare.intercept.as_mut().unwrap().caches.clear();

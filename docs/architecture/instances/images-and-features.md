@@ -340,8 +340,10 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   a check racing one never misfires).
 
 The records (`credentials::instance::InstanceClaim`: kind, features,
-`builtin`, `version`, the canonical pinned `claim`, `phantom`, `listeners`,
-`files`) go on `Instance::claims`; `instance::broker_spec` turns them
+`builtin`, `version`, the canonical pinned `claim`, `phantom`, `minted`
+(the phantoms the broker mints mid-life, per token field: a brokered
+login's `refresh_token`; kept with `phantom` at a rebuild of the same
+claim and head), `listeners`, `files`) go on `Instance::claims`; `instance::broker_spec` turns them
 into the helper's broker file, written after the helper's install and
 before its daemon starts (`devsbd::prepare`, then `devsbd::start_daemon`
 after `devsbd identity apply`, so the files get the account's final ids;

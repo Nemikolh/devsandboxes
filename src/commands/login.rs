@@ -688,7 +688,7 @@ pub(crate) fn login_at(
 
     let record = obtain(login, name, page.as_deref(), args, term, flows)?;
     let state = crate::state::State::load_at(&data.join("state.toml")).unwrap_or_default();
-    let known: Vec<String> = state.instances.values().flat_map(|i| &i.claims).map(|c| c.phantom.clone()).collect();
+    let known: Vec<String> = state.instances.values().flat_map(|i| &i.claims).flat_map(|c| c.phantoms().map(String::from)).collect();
     if crate::credentials::instance::looks_like_phantom(record.access_token().expose(), &heads, &known) {
         bail!("that's a sandbox's placeholder (a phantom), not a token: paste the real one; nothing changed");
     }
@@ -1061,12 +1061,15 @@ pub(crate) mod tests {
             format!(
                 "[instance.web]\nsandbox = \"web\"\ninstance_id = \"web-id\"\ncontainer = \"devsandbox-web\"\nfolder = \"/src/web\"\n\
                  workspace = \"/workspaces/web\"\ncreated_unix = 1\n\n[[instance.web.claims]]\nkind = \"github\"\n\
-                 features = [\"./gh\"]\nversion = \"v\"\nclaim = \"{{}}\"\nphantom = \"{stored}\"\n"
+                 features = [\"./gh\"]\nversion = \"v\"\nclaim = \"{{}}\"\nphantom = \"{stored}\"\n\n\
+                 [instance.web.claims.minted]\nrefresh_token = \"ghref_0123456789ABCDEFGHIJKLMN\"\n"
             ),
         )
         .unwrap();
         let err = login(&args("sentry-cli"), None, stored).unwrap_err();
         assert!(err.contains("a sandbox's placeholder"), "another kind's stored phantom, exactly: {err}");
+        let err = login(&args("sentry-cli"), None, "ghref_0123456789ABCDEFGHIJKLMN").unwrap_err();
+        assert!(err.contains("a sandbox's placeholder"), "a stored refresh phantom, exactly: {err}");
         login(&args("sentry-cli"), None, "ghtok_0123456789ABCDEFGHIJKLMNO").expect("only an exact match");
         let _ = std::fs::remove_dir_all(&data);
     }

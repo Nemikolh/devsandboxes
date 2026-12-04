@@ -876,9 +876,13 @@ pub(crate) fn materialize(
         progress: Some(tracker.progress()),
         created_unix: Instance::now(),
     };
-    State::update(|fresh| {
+    let record = State::update(|fresh| {
+        let mut record = record;
+        if let Some(on_disk) = fresh.instances.get(instance).filter(|i| i.instance_id == record.instance_id) {
+            crate::credentials::instance::keep_minted(&mut record.claims, &on_disk.claims);
+        }
         fresh.instances.insert(instance.to_string(), record.clone());
-        Ok(())
+        Ok(record)
     })?;
     state.instances.insert(instance.to_string(), record);
     #[cfg(unix)]

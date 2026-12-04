@@ -88,7 +88,8 @@ only, and a `claude /login` access token expires within hours with no
 refresh here; a Claude subscription token's terms allow it only in
 Claude Code; not part of the claim's version). A pasted value shaped like
 a phantom (`instance::looks_like_phantom`: a built-in's phantom prefix;
-exactly a phantom some instance holds in `state.toml`; or exactly a
+exactly a phantom some instance holds in `state.toml`, a minted refresh
+phantom included; or exactly a
 minted shape, the `--feature` claim's `phantom.prefix` or `dsbx_<kind>_`
 then 24 base62 characters; a real token sharing a feature's prefix, as
 Sentry's `sntrys_` org tokens do, passes) is refused as a sandbox's placeholder,

@@ -30,9 +30,9 @@ limitation means editing this file in the same commit.
   features wiring it are still to do, outside this repo. Brokered login
   (step 2) in progress: the opener's rewrite and recorded flows, the
   login request, and the token exchange through the broker (the host's
-  verifier, confirmed on the home, stored, answered with the phantom)
-  are built. Next: a phantom refresh token returned at the exchange, and
-  the home's renewal posting in the claim's body encoding.
+  verifier, confirmed on the home, stored, answered with the phantom and
+  a refresh phantom kept on the instance) are built. Next: the home's
+  renewal posting in the claim's body encoding.
   → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
 
 
@@ -440,12 +440,13 @@ is frozen: no new work on it.
   sandbox's to redeem; only `devsandbox login <kind>` keeps the front
   channel off the sandbox.
   → [broker](architecture/credentials/broker.md#brokered-login); `broker::logins::rewrite`
-- Until refresh grants are brokered, a brokered login's answer carries
-  no `refresh_token`: a client keeping its tokens in a file (Claude
-  Code's `.credentials.json`, not `CLAUDE_CODE_OAUTH_TOKEN`) must log in
-  again when its access token expires, while the home keeps renewing the
-  real token behind the phantom.
-  → [broker](architecture/credentials/broker.md#brokered-login); `broker::exchange::answer`
+- A brokered login answers a refresh phantom, but refresh grants aren't
+  brokered yet (refused): a client keeping its tokens in a file (Claude
+  Code's `.credentials.json`) must log in again when its access token
+  expires (Claude Code wired by `CLAUDE_CODE_OAUTH_TOKEN` never
+  refreshes), while the home keeps the real refresh token and renews the
+  real access token behind the phantom.
+  → [broker](architecture/credentials/broker.md#brokered-login); `broker::exchange::check`
 - A Console login brokered from Claude Code isn't usable: its API key
   comes from `create_api_key`, a `never` route of the `anthropic` claim;
   only a claude.ai login is.

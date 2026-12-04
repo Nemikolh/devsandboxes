@@ -148,7 +148,7 @@ Claude Code's provider (`src/credentials/builtin/anthropic.json`).
   host's challenge and the paste `redirectUri`, or refuses it, and the
   broker makes the code exchange with the host's verifier, holding the
   tokens up to 5 minutes for the home's confirmation, then answers
-  Claude Code with the instance's phantom and no `refresh_token`
+  Claude Code with the instance's phantom and a refresh phantom
   ([brokered login](broker.md#brokered-login)). The confirmation shows
   the login's email and organization name as its account.
 - **Scopes** (all on `api.anthropic.com`):

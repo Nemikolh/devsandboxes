@@ -170,12 +170,16 @@ only for a call carrying the phantom). First refusal answers:
    anywhere in the path is a `400`, for every call, phantom or not, so no
    path an upstream would resolve differently is ever forwarded.
 4. **Phantom**, looked for only in inject slots, by the phantom table
-   (never by shape): a header slot's value in its `format` (the text
+   (never by shape): every claim's phantom and the phantoms minted for it
+   mid-life (`InstanceClaim::phantoms`: its `minted` ones, a brokered
+   login's refresh phantom). A header slot's value in its `format` (the text
    before `{token}`, an auth scheme, compares case-insensitively), a basic
    slot's password (any username), a query slot's raw value. Any other
    claim's phantom (this instance's other claim: `other-claim`, another
-   instance's: `foreign`) in any slot of this instance's claims is a
-   `leak`. A slot sent twice, or both slots of a two-slot claim filled, is
+   instance's: `foreign`), minted or not, in any slot of this instance's
+   claims is a `leak`; so is the claim's own minted phantom (`own`:
+   only its access phantom is ever injected, a refresh phantom never, nor
+   passed uninjected). A slot sent twice, or both slots of a two-slot claim filled, is
    a `400`. No phantom of the claim in one of its slots: the call goes
    upstream **uninjected**, as it came; a phantom anywhere else (another
    header, the URL, the body) goes as is, never swapped. An uninjected
@@ -1001,12 +1005,24 @@ The token exchange is the claim's `brokered.token`, intercepted
      `expires_at` cleared, the built-in's version recorded when it is the
      shipped one). A new credential whose name exists by then, or a
      replaced one that is gone or changed kind, is refused and nothing
-     is stored. Then the tool gets `200` `application/json`: the
+     is stored. A token response with a `refresh_token` then gets the
+     instance a refresh phantom for the claim, minted with the claim's
+     phantom head (`instance::mint_brokered`) and recorded in
+     `state.toml` under the claim's `minted` (`refresh_token`), replacing
+     the one an earlier login minted; `run` keeps it with the claim's
+     phantom at a rebuild (`instance::plan`, and `instance::keep_minted`
+     at its final write, so one recorded mid-rebuild stays) and `rm`
+     drops it with the record. Then the tool gets `200` `application/json`: the
      provider's JSON object with `access_token` the instance's phantom
-     for the claim, `refresh_token` and `id_token` removed, every other
-     field kept, any other copy of the real access, refresh or id token
-     replaced or masked, and the host's verifier masked
-     (`exchange::answer`). A name picked at the answer (`access approve
+     for the claim, `refresh_token` its refresh phantom, `id_token`
+     removed, every other field kept, any other copy of the real refresh
+     token replaced by the refresh phantom, of the real access or id
+     token by the access phantom, a partial copy masked, and the host's
+     verifier masked (`exchange::answer`). When the refresh phantom
+     can't be recorded (the instance's record or claim gone, `state.toml`
+     unwritable) the credential stays stored, the daemon's log says why,
+     the answer carries no `refresh_token` and the `access.log` reason
+     says so. A name picked at the answer (`access approve
      --name`) is used only by instances that resolve it: one whose
      `access.<kind>.credential` names another credential keeps being
      refused until its config names the new one.

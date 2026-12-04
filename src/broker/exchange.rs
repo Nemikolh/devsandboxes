@@ -6,9 +6,9 @@
 //! names the recorded flow; [`Grant::swapped`] puts the host's verifier in
 //! its place, the one the code was issued against. A provider's error is
 //! rebuilt ([`provider_error`]), never passed on raw, and its token
-//! response becomes [`answer`]: the instance's phantom in place of the
-//! access token, no refresh or id token, and any other copy of a real token
-//! masked, so the real tokens never reach the sandbox.
+//! response becomes [`answer`]: the instance's phantoms in place of the
+//! access and refresh tokens, no id token, and any other copy of a real
+//! token masked, so the real tokens never reach the sandbox.
 
 use serde_json::{Map, Value};
 
@@ -16,6 +16,7 @@ use super::graphql;
 use super::redact::Secrets;
 use super::refusal::Refusal;
 use crate::credentials::claim::{Body, Brokered};
+use crate::credentials::instance::REFRESH_TOKEN;
 use crate::credentials::oauth::{self, OAuthError};
 use crate::open::printable;
 
@@ -162,25 +163,33 @@ pub fn account(reply: &Map<String, Value>, fields: &[String]) -> String {
     }
 }
 
-pub fn answer(mut reply: Map<String, Value>, phantom: &str, tokens: &[&str], verifier: &str) -> Vec<u8> {
-    reply.remove("refresh_token");
+pub fn answer(mut reply: Map<String, Value>, phantom: &str, refresh: Option<&str>, tokens: &[&str], verifier: &str) -> Vec<u8> {
+    let real_refresh = reply.remove(REFRESH_TOKEN);
+    let real_refresh = real_refresh.as_ref().and_then(Value::as_str).filter(|t| !t.is_empty());
     let id_token = reply.remove("id_token");
     let mut tokens = tokens.to_vec();
     tokens.extend(id_token.as_ref().and_then(Value::as_str).filter(|t| !t.is_empty()));
+    let swap = |real: &str| match refresh {
+        Some(r) if real_refresh == Some(real) => r,
+        _ => phantom,
+    };
     for v in reply.values_mut() {
-        replace(v, phantom, &tokens);
+        replace(v, &tokens, &swap);
     }
     reply.insert("access_token".into(), Value::String(phantom.to_string()));
+    if let Some(r) = refresh {
+        reply.insert(REFRESH_TOKEN.into(), Value::String(r.to_string()));
+    }
     let mut out = serde_json::to_vec(&Value::Object(reply)).expect("a JSON object serializes");
     Secrets::new(tokens.iter().chain([&verifier]).map(|t| t.as_bytes().to_vec())).mask(&mut out);
     out
 }
 
-fn replace(v: &mut Value, phantom: &str, tokens: &[&str]) {
+fn replace<'a>(v: &mut Value, tokens: &[&str], swap: &impl Fn(&str) -> &'a str) {
     match v {
-        Value::String(s) if tokens.contains(&s.as_str()) => *s = phantom.to_string(),
-        Value::Array(items) => items.iter_mut().for_each(|v| replace(v, phantom, tokens)),
-        Value::Object(map) => map.values_mut().for_each(|v| replace(v, phantom, tokens)),
+        Value::String(s) if tokens.contains(&s.as_str()) => *s = swap(s).to_string(),
+        Value::Array(items) => items.iter_mut().for_each(|v| replace(v, tokens, swap)),
+        Value::Object(map) => map.values_mut().for_each(|v| replace(v, tokens, swap)),
         _ => {}
     }
 }
@@ -359,7 +368,7 @@ mod tests {
 
     #[test]
     fn the_answer_carries_the_phantom_and_no_real_token() {
-        let out = answer(reply(), "sk-ant-oat01-dsbx_phantom", &["sk-ant-oat01-REAL", "sk-ant-ort01-REAL"], "host-verifier-REAL");
+        let out = answer(reply(), "sk-ant-oat01-dsbx_phantom", None, &["sk-ant-oat01-REAL", "sk-ant-ort01-REAL"], "host-verifier-REAL");
         let text = String::from_utf8(out.clone()).unwrap();
         assert!(!text.contains("REAL"), "{text}");
         let v: Value = serde_json::from_slice(&out).unwrap();
@@ -372,6 +381,20 @@ mod tests {
         assert!(v["echo"][2].as_str().unwrap().starts_with("url?t=*"), "{v}");
         assert_eq!(v["echo"][3], "sk-ant-oat01-dsbx_phantom", "the id token's value too");
         assert_eq!(v["echo"][4], format!("v={}", "*".repeat("host-verifier-REAL".len())), "the host's verifier masked");
+    }
+
+    #[test]
+    fn a_refresh_phantom_takes_the_refresh_tokens_place_and_its_copies() {
+        let tokens = ["sk-ant-oat01-REAL", "sk-ant-ort01-REAL"];
+        let out = answer(reply(), "sk-ant-oat01-dsbx_access", Some("sk-ant-oat01-dsbx_refresh"), &tokens, "host-verifier-REAL");
+        let text = String::from_utf8(out.clone()).unwrap();
+        assert!(!text.contains("REAL"), "{text}");
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!((v["access_token"].as_str(), v["refresh_token"].as_str()), (Some("sk-ant-oat01-dsbx_access"), Some("sk-ant-oat01-dsbx_refresh")));
+        assert!(v.get("id_token").is_none(), "{v}");
+        assert_eq!(v["echo"][0], "sk-ant-oat01-dsbx_access");
+        assert_eq!(v["echo"][1]["nested"], "sk-ant-oat01-dsbx_refresh", "a copy of the real refresh token is its phantom");
+        assert_eq!(v["echo"][3], "sk-ant-oat01-dsbx_access");
     }
 
     #[test]

@@ -92,7 +92,8 @@ what its provider's tokens last and allow; read from the shipped claim,
 never part of its version) is shown. The pasted value is then refused if
 it looks like a phantom (`instance::looks_like_phantom`): it starts with
 a built-in's phantom prefix (`sk-ant-oat01-dsbx_`, which no real token
-has), it equals a phantom any instance holds in `state.toml` (any kind),
+has), it equals a phantom any instance holds in `state.toml` (any kind,
+minted ones included),
 or it is exactly a minted phantom's shape, the `--feature` claim's
 `phantom.prefix` or the default `dsbx_<kind>_` followed by 24 base62
 characters and nothing else. A feature's prefix alone never refuses a

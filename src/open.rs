@@ -1116,6 +1116,7 @@ mod tests {
             version: c.version(),
             claim: c.canonical(),
             phantom: "sk-ant-phantom".into(),
+            minted: Default::default(),
             listeners: vec![],
             files: vec![],
             git_hosts: vec![],

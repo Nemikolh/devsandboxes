@@ -470,6 +470,7 @@ mod tests {
             version: "v".into(),
             claim: "{}".into(),
             phantom: "p".into(),
+            minted: Default::default(),
             listeners: Vec::new(),
             files: Vec::new(),
             git_hosts: vec!["github.com".into()],

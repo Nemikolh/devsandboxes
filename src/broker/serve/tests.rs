@@ -3,6 +3,7 @@
 //! upstreams pointed at it ([`Service::with_authority`]) and marked private
 //! so the address check lets loopback through.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -1087,7 +1088,7 @@ fn no_secrets_in(text: &str) {
 }
 
 #[test]
-fn a_brokered_login_is_exchanged_with_the_hosts_verifier_confirmed_stored_and_answered_with_the_phantom() {
+fn a_brokered_login_is_exchanged_with_the_hosts_verifier_confirmed_stored_and_answered_with_phantoms() {
     let (port, seen) = upstream_server(token_endpoint);
     let mut home = Home::new();
     home.insert("claude".into(), home::Entry::new("anthropic", Some(vec!["work".into()])));
@@ -1111,7 +1112,9 @@ fn a_brokered_login_is_exchanged_with_the_hosts_verifier_confirmed_stored_and_an
     assert!(!text.contains("REAL"), "{text}");
     let v = a.json();
     assert_eq!(v["access_token"], CLAUDE_PHANTOM);
-    assert!(v.get("refresh_token").is_none(), "{v}");
+    let refresh = v["refresh_token"].as_str().expect("a refresh phantom").to_string();
+    assert!(refresh.starts_with("sk-ant-oat01-dsbx_") && refresh != CLAUDE_PHANTOM, "{refresh}");
+    assert_eq!(minted(&rig), BTreeMap::from([("refresh_token".to_string(), refresh.clone())]), "state.toml records it under the claim");
     assert_eq!((v["expires_in"].as_u64(), v["account"]["email_address"].as_str()), (Some(28800), Some("me@example.com")));
 
     {
@@ -1142,6 +1145,53 @@ fn a_brokered_login_is_exchanged_with_the_hosts_verifier_confirmed_stored_and_an
     assert_eq!(a.status, 400, "{a:?}");
     assert!(a.json()["error_description"].as_str().unwrap().contains("wasn't opened through devsandbox"), "a flow is taken once");
     assert_eq!(seen.lock().unwrap().len(), 1);
+
+    opened_flow(&rig);
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+    });
+    let again = exchange_call(&rig, "the-code").json();
+    approver.join().unwrap();
+    let next = again["refresh_token"].as_str().unwrap().to_string();
+    assert_ne!(next, refresh);
+    assert_eq!(minted(&rig), BTreeMap::from([("refresh_token".to_string(), next)]), "a re-login replaces the refresh phantom");
+}
+
+fn minted(rig: &Rig) -> BTreeMap<String, String> {
+    State::load_at(&rig.dir.join("data/state.toml")).unwrap().instances["web-1"].claims[0].minted.clone()
+}
+
+#[test]
+fn a_login_whose_refresh_phantom_cant_be_recorded_is_stored_and_answered_without_one() {
+    let (port, _) = upstream_server(token_endpoint);
+    let (rig, _) = login_rig("login-gone", port, Home::new());
+    opened_flow(&rig);
+    let service = rig.service.clone();
+    let state = rig.dir.join("data/state.toml");
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        State::update_at(&state, |s| {
+            s.instances.clear();
+            Ok(())
+        })
+        .unwrap();
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+    });
+    let a = exchange_call(&rig, "the-code");
+    approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+    let v = a.json();
+    assert_eq!(v["access_token"], CLAUDE_PHANTOM);
+    assert!(v.get("refresh_token").is_none(), "{v}");
+    assert!(!String::from_utf8_lossy(&a.body).contains("REAL"));
+    let Some(Record::OAuth(t)) = Store::in_data(&rig.dir.join("data")).get("anthropic").unwrap() else { panic!("stored") };
+    assert_eq!(t.refresh_token.as_ref().map(Secret::expose), Some(REAL_REFRESH), "the home keeps the real one");
+    let log = rig.log(1);
+    no_secrets_in(&serde_json::to_string(&log).unwrap());
+    let reason = log[0]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("stored as credential `anthropic`; answered without a refresh token"), "{reason}");
 }
 
 #[test]

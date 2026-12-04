@@ -266,6 +266,43 @@ fn leaks_are_refused_and_marked() {
     refused(&c.get("/api/0/", &bearer(OTHER_CLAIM)), "`anth` claim's phantom");
 }
 
+fn mint_refresh(state: &mut State, key: &str, claim: usize, phantom: &str) {
+    state.instances.get_mut(key).unwrap().claims[claim].minted.insert("refresh_token".into(), phantom.into());
+}
+
+#[test]
+fn minted_phantoms_are_in_the_phantom_table_and_the_own_refresh_phantom_is_never_injected() {
+    let mut c = Case::new();
+    mint_refresh(&mut c.state, "web-1", 0, "sntrys_ownrefresh");
+    mint_refresh(&mut c.state, "web-1", 1, "dsbx_anth_refresh");
+    mint_refresh(&mut c.state, "other", 0, "sntrys_foreignrefresh");
+    let o = c.get("/api/0/", &bearer("sntrys_ownrefresh"));
+    let r = refused(&o, "the `sentry` claim's `refresh_token` phantom was sent to a `sentry` listener: only its access phantom is injected");
+    assert_eq!((r.status, r.verdict, o.context.phantom), (403, "leak", Some(Phantom::Own)));
+    let o = c.get("/api/0/", "X-Api-Key: dsbx_anth_refresh\r\n");
+    assert_eq!((refused(&o, "the `anth` claim's phantom").verdict, o.context.phantom), ("leak", Some(Phantom::OtherClaim)));
+    let o = c.get("/api/0/", &bearer("sntrys_foreignrefresh"));
+    assert_eq!((refused(&o, "another instance's phantom").verdict, o.context.phantom), ("leak", Some(Phantom::Foreign)));
+    assert_eq!(injected(&c.get("/api/0/", &bearer(OWN))).credential, "sentry-work");
+
+    let gh = with_auth_host(github(), "github.com");
+    let mut gh_pass = gh.clone();
+    gh_pass.pinned.upstreams.iter_mut().find(|u| u.host == "github.com").unwrap().pass =
+        vec![claim::Route::parse("GET /v1/oauth/hello").unwrap()];
+    let mut state = intercept_state(gh_pass);
+    mint_refresh(&mut state, "web-1", 1, "dsbx_github_refresh");
+    let src = Src { home: intercept_home(&gh), access: None };
+    let o = through(&state, &src, "github.com", 443, "/v1/oauth/hello", "Authorization: token dsbx_github_refresh\r\n");
+    let r = refused(&o, "the `github` claim's `refresh_token` phantom was sent to");
+    assert_eq!((r.status, r.verdict, o.context.phantom), (400, "leak", Some(Phantom::Own)), "an auth host's pass route");
+
+    let mut state = anthropic_state();
+    mint_refresh(&mut state, "web-1", 0, "sk-ant-oat01-dsbx_refresh");
+    let src = Logins(Home::from([("claude".to_string(), claude(None))]), None);
+    let o = exchange_at(&state, &src, "POST", "platform.claude.com", "/v1/oauth/token", "Authorization: Bearer sk-ant-oat01-dsbx_refresh\r\n");
+    assert_eq!((refused(&o, "`refresh_token` phantom").status, o.context.phantom), (400, Some(Phantom::Own)), "the token endpoint");
+}
+
 #[test]
 fn repeated_or_doubly_filled_slots() {
     let c = Case::new();

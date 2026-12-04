@@ -873,6 +873,7 @@ impl Service {
                 )));
             }
         };
+        let refreshes = set.refresh_token.as_ref().is_some_and(|t| !t.expose().is_empty());
         let tokens: Vec<String> =
             [Some(&set.access_token), set.refresh_token.as_ref()].into_iter().flatten().map(|t| t.expose().to_string()).collect();
         let record = Record::OAuth(set.into_record(&b.token, &b.client_id, Instance::now()));
@@ -892,8 +893,41 @@ impl Service {
         line.credential = Some(name.clone());
         line.verdict = "allow".into();
         line.reason = Some(format!("stored as credential `{name}`"));
+        let refresh = match refreshes {
+            false => None,
+            true => match self.mint_refresh(caller, kind, x) {
+                Ok(phantom) => Some(phantom),
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    (self.log)(&format!("broker: cannot record `{}`'s `{kind}` refresh phantom: {why}", caller.instance));
+                    line.reason = Some(format!(
+                        "stored as credential `{name}`; answered without a refresh token, its phantom not recorded: {why}"
+                    ));
+                    None
+                }
+            },
+        };
         let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
-        Ok(Redeemed::Tokens(exchange::answer(fields, &x.phantom, &tokens, &flow.verifier)))
+        Ok(Redeemed::Tokens(exchange::answer(fields, &x.phantom, refresh.as_deref(), &tokens, &flow.verifier)))
+    }
+
+    fn mint_refresh(&self, caller: &Caller, kind: &str, x: &policy::Exchange) -> anyhow::Result<String> {
+        let phantom = instance::mint_brokered(kind, x.prefix.as_ref())?;
+        State::update_at(&self.state, |s| {
+            let inst = s
+                .instances
+                .get_mut(&caller.instance)
+                .filter(|i| i.instance_id == caller.instance_id)
+                .with_context(|| format!("instance `{}` has no record on this host", caller.instance))?;
+            let claim = inst
+                .claims
+                .iter_mut()
+                .find(|c| c.kind == kind && c.phantom == x.phantom)
+                .with_context(|| format!("instance `{}` no longer holds this `{kind}` claim", caller.instance))?;
+            claim.minted.insert(instance::REFRESH_TOKEN.to_string(), phantom.clone());
+            Ok(())
+        })?;
+        Ok(phantom)
     }
 
     fn notice_invalid_grant(&self, caller: &Caller, kind: &str) {

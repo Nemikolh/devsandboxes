@@ -343,8 +343,10 @@ forwarded; one that matches is sent with the host's verifier in place
 of the sandbox's, every other field as sent. The tokens are held until
 the home confirms the login (a login request showing the account the
 provider named), stored before the tool is answered, and the tool gets
-the token response with the instance's phantom for the access token and
-no refresh or id token. A provider's error is rebuilt, its
+the token response with the instance's phantom for the access token, a
+refresh phantom of its own for the refresh token (minted then, kept on
+the instance's claim, replaced at a re-login, never injected) and no id
+token. A provider's error is rebuilt, its
 `invalid_grant` on a recorded flow explained (a link copied by hand, or
 an expired code) in the answer, the log and a desktop notice.
 
@@ -362,7 +364,9 @@ an expired code) in the answer, the log and a desktop notice.
   profile uses. Store before answering, so a `once` given after the
   client gave up (Claude Code waits 30 s) still logs the agent in. The
   answer is rebuilt from the provider's JSON so a field the broker
-  doesn't know passes, but no real token does. A hand-copied link
+  doesn't know passes, but no real token does. A refresh token in the
+  tool's file must be a phantom: the real one rotates and has one
+  holder, the home. A hand-copied link
   carries the recorded challenge too, so `invalid_grant` is the first
   point the two differ, and Claude Code prints no `error_description`:
   the home has to say it.
@@ -370,6 +374,9 @@ an expired code) in the answer, the log and a desktop notice.
   account for the profile); forwarding with the sandbox's verifier when
   no flow matches (that is an attacker's own PKCE pair, redeemable);
   answering the provider's raw body (it holds the real tokens);
+  omitting `refresh_token` (a client may then never refresh, nor know
+  it should log in again); a refresh phantom equal to the access phantom
+  (a refresh grant couldn't be told apart from a leaked access token);
   forwarding the callback (the sandbox gets a redeemable
   code); filtering every opened URL for a hidden authorize page (a
   redirector or a look-alike host reaches it anyway, and a printed URL
@@ -385,7 +392,7 @@ an expired code) in the answer, the log and a desktop notice.
   `broker::logins::Flow`, `broker::logins::FLOW_TTL`,
   `broker::logins::MAX_FLOWS_PER_INSTANCE`, `open::prepare`,
   `serve::opens::send`, `broker::exchange`, `broker::serve::Service::redeem`,
-  `credentials::home::store_login`
+  `credentials::home::store_login`, `credentials::instance::InstanceClaim::minted`
 
 ## Login requests
 

@@ -206,6 +206,7 @@ pub struct Exchange {
     pub builtin: Option<String>,
     pub note: Option<String>,
     pub phantom: String,
+    pub prefix: Option<String>,
     pub sandbox: String,
 }
 
@@ -817,6 +818,7 @@ fn exchange(
         builtin: shipped(own).map(claim::Claim::canonical),
         note,
         phantom: own.phantom.clone(),
+        prefix: approved.prefix.clone(),
         sandbox: inst.sandbox.clone(),
     })))
 }
@@ -1302,6 +1304,14 @@ fn leaked(
         if *v == own.phantom {
             continue;
         }
+        if let Some(token) = own.minted_kind(v) {
+            cx.phantom = Some(Phantom::Own);
+            return Err(Refusal::new(
+                403,
+                "leak",
+                format!("the `{}` claim's `{token}` phantom was sent to {to}: only its access phantom is injected", own.kind),
+            ));
+        }
         if let Some(other) = instance::by_phantom(&inst.claims, v) {
             cx.phantom = Some(Phantom::OtherClaim);
             return Err(Refusal::new(
@@ -1314,7 +1324,7 @@ fn leaked(
             .instances
             .values()
             .filter(|i| i.instance_id != inst.instance_id)
-            .any(|i| i.claims.iter().any(|c| c.phantom == *v));
+            .any(|i| i.claims.iter().any(|c| c.phantoms().any(|p| p == v)));
         if foreign {
             cx.phantom = Some(Phantom::Foreign);
             return Err(Refusal::new(403, "leak", "another instance's phantom was sent from this one"));

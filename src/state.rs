@@ -438,6 +438,7 @@ mod tests {
                     version: "ab12".into(),
                     claim: "{\"kind\":\"sentry\"}".into(),
                     phantom: "sntrys_x".into(),
+                    minted: BTreeMap::from([("refresh_token".into(), "sntrys_y".into())]),
                     listeners: vec![crate::credentials::instance::Listener { port: 29000, upstream: "sentry.io".into() }],
                     files: vec![crate::credentials::instance::File {
                         path: "/home/vscode/.sentryclirc".into(),
