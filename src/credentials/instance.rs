@@ -20,6 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::claim::{self, Claim, Mode, Wiring};
+use super::jwt;
 use crate::devsbd::brokerfile::{self, BrokerSpec};
 
 pub const PORTS: RangeInclusive<u16> = 29000..=29999;
@@ -58,7 +59,8 @@ impl InstanceClaim {
     }
 
     pub fn minted_kind(&self, value: &str) -> Option<&str> {
-        self.minted.iter().find(|(_, v)| *v == value).map(|(k, _)| k.as_str())
+        let marker = jwt::marker(value);
+        self.minted.iter().find(|(_, v)| *v == marker).map(|(k, _)| k.as_str())
     }
 }
 
@@ -130,7 +132,8 @@ pub struct File {
 }
 
 pub fn by_phantom<'a>(claims: &'a [InstanceClaim], phantom: &str) -> Option<&'a InstanceClaim> {
-    claims.iter().find(|c| c.phantoms().any(|p| p == phantom))
+    let marker = jwt::marker(phantom);
+    claims.iter().find(|c| c.phantoms().any(|p| p == marker))
 }
 
 pub fn by_port(claims: &[InstanceClaim], port: u16) -> Option<(&InstanceClaim, &str)> {
@@ -316,6 +319,7 @@ pub fn mint_brokered(kind: &str, prefix: Option<&String>) -> Result<String> {
 }
 
 pub fn looks_like_phantom(value: &str, heads: &[String], known: &[String]) -> bool {
+    let value = jwt::marker(value);
     let minted = |head: &str| {
         value.strip_prefix(head).is_some_and(|random| random.len() == PHANTOM_RANDOM && random.bytes().all(|b| BASE62.contains(&b)))
     };
@@ -858,6 +862,16 @@ mod tests {
         assert_eq!(by_phantom(&rec, "sntrys_refresh").map(|c| c.kind.as_str()), Some("sentry"));
         let known: Vec<String> = rec[0].phantoms().map(String::from).collect();
         assert!(looks_like_phantom("sntrys_refresh", &[], &known));
+
+        let real = jwt::tests::token(serde_json::json!({ "sub": "user-1" }), "cmVhbHNpZ25hdHVyZQ");
+        let pasted = jwt::phantom(&real, &p, 1000, 3600).unwrap();
+        assert!(looks_like_phantom(&pasted, &[], &[]), "a pasted JWT phantom");
+        assert!(looks_like_phantom(&jwt::phantom(&real, "sntrys_refresh", 1, 1).unwrap(), &[], &known));
+        assert!(!looks_like_phantom(&real, &[], &known), "a real JWT");
+        let jwt_refresh = jwt::phantom(&real, "sntrys_refresh", 1, 1).unwrap();
+        assert_eq!(rec[0].minted_kind(&jwt_refresh), Some(REFRESH_TOKEN));
+        assert_eq!(by_phantom(&rec, &jwt_refresh).map(|c| c.kind.as_str()), Some("sentry"));
+        assert!(by_phantom(&rec, &real).is_none());
     }
 
     #[test]

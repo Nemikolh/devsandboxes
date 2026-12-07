@@ -353,14 +353,14 @@ the token response with the instance's phantom for the access token, a
 refresh phantom of its own for the refresh token (minted then, kept on
 the instance's claim, replaced at a re-login, never injected) and no id
 token. A refresh grant is answered by the broker, never forwarded: one
-carrying exactly the claim's refresh phantom in this instance's record
-gets the same two phantoms back with the real access token's remaining
-life, the home renewing the real token first when it is due; another
-claim's or instance's phantom is a `leak` as in an inject slot, and any
-other token, or a credential that no longer holds a login of the claim
-(a pasted token, removed, its renewal refused), is `invalid_grant`
-naming `devsandbox login` for the credential the instance resolves to
-(the kind when none does). A target a login would be refused for (not
+carrying the claim's refresh phantom in this instance's record (by its
+marker, [JWT phantoms](#jwt-phantoms)) gets the same two phantoms back
+with the real access token's remaining life, the home renewing the
+real token first when it is due; another claim's or instance's phantom
+is a `leak` as in an inject slot, and any other token, or a credential
+that no longer holds a login of the claim (a pasted token, removed, its
+renewal refused), is `invalid_grant` naming `devsandbox login` for the
+credential the instance resolves to (the kind when none does). A target a login would be refused for (not
 granted, another kind's) refuses the refresh the same way, before its
 body is read. A provider's error is rebuilt, its
 `invalid_grant` on a recorded flow explained (a link copied by hand, or
@@ -469,3 +469,41 @@ store's lock; otherwise it is refused and nothing stored.
   during the hold would refuse a login nothing changed).
 - Code: `credentials::tokens::replaced`, `broker::policy::Sources::secret`,
   `credentials::home::Confirmed`
+
+## JWT phantoms
+
+A phantom for a JWT is a JWT: the real token's header and claims as
+they are, but its own `iat` (now) and `exp` (now plus the lifetime its
+caller gives), `nbf` and `jti` dropped, unsigned, with the instance's
+plain phantom for that token as the signature segment. devsandbox never
+decodes that segment, so the plain phantom there need only be
+base64url's alphabet, not valid base64url data. The phantom table keeps
+the plain phantoms only, and every lookup of a presented value (an
+inject slot, a leak, a refresh's holder, a pasted login) goes by its
+marker: a value that parses as a compact JWT (exactly three unpadded
+base64url segments, header and payload JSON objects) is known by its
+signature segment, any other by itself. A real JWT is no phantom: its
+signature is the provider's.
+
+- Why: Codex decodes its JWTs unsigned (`exp`, the
+  `https://api.openai.com/auth` claims; an `id_token` that doesn't parse
+  fails its `auth.json`), so a plain phantom can't stand in for one; and
+  a JWT phantom's `exp` changes at each refresh, so exact equality
+  against the table would lose it. Codex needs three non-empty segments
+  and an unpadded base64url JSON payload, and never decodes or checks
+  the header or the signature. The claims aren't secret: anyone holding
+  a token reads them, and a token is redeemable only by the provider's
+  signature, which the phantom lacks. The signature segment is the part
+  no client parses, so the marker is never one a client reads, rewrites
+  or drops; and a phantom wrapped as a compact JWT is still caught as a
+  leak (any other wrapping is a value of its own, matching nothing).
+- Rejected: a table entry per minted JWT (it grows with every refresh,
+  each one a `state.toml` write, and a copy the tool kept is known only
+  while its entry is); a phantom signed with a home key (nothing
+  verifies it, and the provider never would); a `jti` marker (a client
+  may not echo it, and it's a claim the client reads, where the
+  signature segment is the one it never parses).
+- Code: `credentials::jwt::marker`, `credentials::jwt::phantom`,
+  `credentials::jwt::phantom_from`, `credentials::instance::by_phantom`,
+  `credentials::instance::looks_like_phantom`, `broker::policy::leaked`,
+  `broker::policy::refresh_holder`

@@ -333,6 +333,12 @@ fn only_the_claims_own_refresh_phantom_is_a_refresh_and_another_phantom_is_a_lea
     let r = refused("sk-ant-oat01-dsbx_foreign", Some(Phantom::Foreign), "leak", "another instance's phantom");
     assert_eq!(r.todo, None, "a leak names no login");
     refused("sk-ant-oat01-dsbx_foreignrefresh", Some(Phantom::Foreign), "leak", "another instance's phantom");
+    let real = jwt::tests::token(serde_json::json!({ "sub": "user-1" }), "cmVhbHNpZ25hdHVyZQ");
+    let wrapped = |marker: &str| jwt::phantom(&real, marker, 1000, 3600).unwrap();
+    refused(&wrapped(OWN), Some(Phantom::OtherClaim), "leak", "the `sentry` claim's phantom was sent to the `anthropic` claim's token endpoint");
+    refused(&wrapped("sntrys_ownrefresh"), Some(Phantom::OtherClaim), "leak", "the `sentry` claim's phantom");
+    refused(&wrapped("sk-ant-oat01-dsbx_foreign"), Some(Phantom::Foreign), "leak", "another instance's phantom");
+    refused(&wrapped("sk-ant-oat01-dsbx_foreignrefresh"), Some(Phantom::Foreign), "leak", "another instance's phantom");
     for unknown in ["sk-ant-ort01-REAL", "sk-ant-oat01-dsbx_made_up", "sk-ant-oat01-dsbx_refreshX", "sk-ant-oat01-dsbx_refres", ""] {
         let r = refused(unknown, None, "refused", "isn't this instance's `anthropic` refresh phantom");
         assert_eq!((r.oauth_error, r.todo.as_deref()), (Some(exchange::INVALID_GRANT), Some("devsandbox login claude")), "{unknown}");
@@ -343,6 +349,41 @@ fn only_the_claims_own_refresh_phantom_is_a_refresh_and_another_phantom_is_a_lea
     let gone = Caller { instance: "web-1".into(), instance_id: "a-later-web-1".into() };
     let (_, r) = refresh_holder(&state, &gone, "anthropic", CLAUDE_PHANTOM, "anthropic", "sk-ant-oat01-dsbx_refresh");
     assert!(r.unwrap_err().reason.contains("no longer holds"), "another incarnation's record");
+}
+
+#[test]
+fn a_jwt_phantom_is_known_by_its_signature_segment_whatever_its_claims() {
+    let real = jwt::tests::token(serde_json::json!({ "sub": "user-1", "exp": 4000 }), "cmVhbHNpZ25hdHVyZQ");
+    let mint = |marker: &str, now: u64| jwt::phantom(&real, marker, now, 3600).unwrap();
+    let c = Case::new();
+    let o = c.get("/api/0/", &bearer(&mint(OWN, 1000)));
+    let i = injected(&o);
+    assert_eq!((i.credential.as_str(), o.context.phantom), ("sentry-work", Some(Phantom::Own)));
+    let mut headers = parse_head(format!("GET / HTTP/1.1\r\n{}\r\n", bearer(&mint(OWN, 1000))).as_bytes()).unwrap().headers;
+    inject(&mut headers, &mut "/".to_string(), &i.slot, "real");
+    assert_eq!(headers[0].value, b"Bearer real");
+    assert_eq!(injected(&c.get("/api/0/", &bearer(&mint(OWN, 9000)))).credential, "sentry-work", "re-minted, another exp");
+
+    let o = c.get("/api/0/", &bearer(&mint(FOREIGN, 1000)));
+    assert_eq!((refused(&o, "another instance's phantom").verdict, o.context.phantom), ("leak", Some(Phantom::Foreign)));
+    let o = c.get("/api/0/", &format!("X-Api-Key: {}\r\n", mint(OTHER_CLAIM, 1000)));
+    assert_eq!((refused(&o, "the `anth` claim's phantom").verdict, o.context.phantom), ("leak", Some(Phantom::OtherClaim)));
+    let mut minted = Case::new();
+    mint_refresh(&mut minted.state, "web-1", 0, "sntrys_ownrefresh");
+    let o = minted.get("/api/0/", &bearer(&mint("sntrys_ownrefresh", 1000)));
+    assert_eq!((refused(&o, "`refresh_token` phantom").verdict, o.context.phantom), ("leak", Some(Phantom::Own)));
+
+    let o = c.get("/api/0/", &bearer(&real));
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "a real JWT: {:?}", o.action);
+    assert_eq!(o.context.phantom, None);
+
+    let mut state = anthropic_state();
+    mint_refresh(&mut state, "web-1", 0, "sk-ant-oat01-dsbx_refresh");
+    let holder = |token: &str| refresh_holder(&state, &caller(), "anthropic", CLAUDE_PHANTOM, "claude", token);
+    assert_eq!(holder(&mint("sk-ant-oat01-dsbx_refresh", 1000)), (Some(Phantom::Own), Ok(())));
+    assert_eq!(holder(&mint(CLAUDE_PHANTOM, 1000)).0, Some(Phantom::Own));
+    assert!(holder(&mint(CLAUDE_PHANTOM, 1000)).1.is_err(), "the access phantom is no refresh phantom");
+    assert_eq!(holder(&real).0, None);
 }
 
 #[test]
@@ -614,6 +655,15 @@ fn an_auth_hosts_pass_routes_go_uninjected_and_only_without_the_phantom() {
     assert_eq!(o.context.shape, Some(Shape::Oauth {}));
     let o = through(&state, &src, "github.com", 443, "/v1/oauth/hello", &format!("Authorization: token {FOREIGN}\r\n"));
     assert_eq!((refused(&o, "phantom").verdict, o.context.phantom), ("leak", Some(Phantom::Foreign)));
+    let real = jwt::tests::token(serde_json::json!({ "sub": "user-1" }), "cmVhbHNpZ25hdHVyZQ");
+    let wrapped = |marker: &str| format!("Authorization: token {}\r\n", jwt::phantom(&real, marker, 1000, 3600).unwrap());
+    let o = through(&state, &src, "github.com", 443, "/v1/oauth/hello", &wrapped(GH));
+    let r = refused(&o, "phantom was sent to `github.com`, an auth host");
+    assert_eq!((r.status, r.verdict, o.context.phantom), (400, "leak", Some(Phantom::Own)), "a JWT phantom");
+    let o = through(&state, &src, "github.com", 443, "/v1/oauth/hello", &wrapped(FOREIGN));
+    assert_eq!((refused(&o, "phantom").verdict, o.context.phantom), ("leak", Some(Phantom::Foreign)));
+    let o = through(&state, &src, "github.com", 443, "/v1/oauth/hello", &format!("Authorization: token {real}\r\n"));
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "a real JWT: {:?}", o.action);
 
     for (method, path) in [("POST", "/v1/oauth/hello"), ("GET", "/v1/oauth/hello/x"), ("GET", "/v1/oauth/token")] {
         let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: github.com\r\n\r\n").as_bytes()).unwrap();

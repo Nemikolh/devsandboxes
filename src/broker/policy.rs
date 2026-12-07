@@ -123,6 +123,7 @@ use crate::credentials::claim::{self, Brokered, Mode, Pinned, Refusal as Shape, 
 use crate::credentials::fence;
 use crate::credentials::home::{self, Home};
 use crate::credentials::instance::{self, InstanceClaim};
+use crate::credentials::jwt;
 use crate::credentials::store::Record;
 use crate::devsbd::bridge::Caller;
 use crate::devsbd::proto::ProxyHeader;
@@ -380,7 +381,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         let bare = !path.contains('?') && matches!(head.framing, Framing::Empty | Framing::Length(0));
         if let Some(up) = up.filter(|u| bare && u.pass.iter().any(passes)) {
             route::check_path(path).map_err(|why| Refusal::new(400, "refused", why))?;
-            if own_claim.inject.iter().any(|s| slot_values(head, s).contains(&own.phantom)) {
+            if own_claim.inject.iter().any(|s| slot_values(head, s).iter().any(|v| jwt::marker(v) == own.phantom)) {
                 cx.phantom = Some(Phantom::Own);
                 return Err(Refusal::new(
                     400,
@@ -1283,7 +1284,7 @@ fn phantom_slot(
     if filled.len() > 1 {
         return Err(Refusal::new(400, "refused", format!("both inject slots of the `{}` claim are filled", own.kind)));
     }
-    Ok(filled.into_iter().find(|(_, v)| *v == own.phantom).map(|(s, _)| {
+    Ok(filled.into_iter().find(|(_, v)| jwt::marker(v) == own.phantom).map(|(s, _)| {
         cx.phantom = Some(Phantom::Own);
         s
     }))
@@ -1313,8 +1314,8 @@ fn leaked(
             seen.extend(slot_values(head, s));
         }
     }
-    for v in &seen {
-        if *v == own.phantom {
+    for v in seen.iter().map(|v| jwt::marker(v)) {
+        if v == own.phantom {
             continue;
         }
         if let Some(token) = own.minted_kind(v) {
@@ -1342,6 +1343,7 @@ fn leaked(
 }
 
 fn foreign(state: &State, inst: &Instance, v: &str) -> bool {
+    let v = jwt::marker(v);
     state
         .instances
         .values()
@@ -1366,10 +1368,11 @@ pub fn refresh_holder(
     let Some((inst, own)) = inst.and_then(|i| Some((i, i.claims.iter().find(|c| c.kind == kind && c.phantom == phantom)?))) else {
         return (None, Err(exchange::refresh_refused(login, format!("a refresh for a `{kind}` claim this instance no longer holds"))));
     };
-    if own.minted.get(instance::REFRESH_TOKEN).is_some_and(|r| r == token) {
+    let marker = jwt::marker(token);
+    if own.minted.get(instance::REFRESH_TOKEN).is_some_and(|r| r == marker) {
         return (Some(Phantom::Own), Ok(()));
     }
-    if own.phantoms().any(|p| p == token) {
+    if own.phantoms().any(|p| p == marker) {
         let why = format!("a refresh with a `{kind}` phantom that isn't its refresh phantom");
         return (Some(Phantom::Own), Err(exchange::refresh_refused(login, why)));
     }

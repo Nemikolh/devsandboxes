@@ -88,7 +88,8 @@ inference only, and a `claude /login` access token expires within hours;
 a login Claude Code runs in a sandbox is brokered and renewed by the
 home; a Claude subscription token's terms allow it only in
 Claude Code; not part of the claim's version). A pasted value shaped like
-a phantom (`instance::looks_like_phantom`: a built-in's phantom prefix;
+a phantom (`instance::looks_like_phantom`, a JWT by its signature
+segment: a built-in's phantom prefix;
 exactly a phantom some instance holds in `state.toml`, a minted refresh
 phantom included; or exactly a
 minted shape, the `--feature` claim's `phantom.prefix` or `dsbx_<kind>_`

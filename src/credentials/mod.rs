@@ -14,6 +14,7 @@ pub mod git;
 #[cfg(unix)]
 pub mod home;
 pub mod instance;
+pub mod jwt;
 #[cfg(unix)]
 pub mod oauth;
 #[cfg(unix)]

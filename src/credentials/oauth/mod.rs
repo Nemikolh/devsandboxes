@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::broker::head::{self, Header};
 use crate::broker::upstream::{Body, Request, Upstream};
 use crate::credentials::claim;
+use crate::credentials::jwt::base64url;
 use crate::credentials::store::{OAuthToken, Secret};
 
 const MAX_REPLY: u64 = 64 * 1024;
@@ -309,18 +310,6 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-pub fn base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
-        for i in 0..=chunk.len() {
-            out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
-        }
-    }
-    out
 }
 
 pub fn random(n: usize) -> Result<String> {

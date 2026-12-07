@@ -171,19 +171,27 @@ only for a call carrying the phantom). First refusal answers:
    encoded dot (`%2e` in any case, anywhere) or an empty segment (`//`)
    anywhere in the path is a `400`, for every call, phantom or not, so no
    path an upstream would resolve differently is ever forwarded.
-4. **Phantom**, looked for only in inject slots, by the phantom table
-   (never by shape): every claim's phantom and the phantoms minted for it
-   mid-life (`InstanceClaim::phantoms`: its `minted` ones, a brokered
-   login's refresh phantom). A header slot's value in its `format` (the text
+4. **Phantom**, looked for only in inject slots, by the phantom table:
+   every claim's phantom and the phantoms minted for it mid-life
+   (`InstanceClaim::phantoms`: its `minted` ones, a brokered login's
+   refresh phantom). A phantom's own prefix or format never decides; the
+   table does, given the value's marker (`jwt::marker`): a compact JWT's
+   signature segment (exactly three unpadded base64url segments, header
+   and payload JSON objects, nothing verified), any other value itself.
+   A JWT phantom (`jwt::phantom`, `jwt::phantom_from`) is the real
+   token's header and claims, its own `iat` and `exp` (`nbf` and `jti`
+   dropped), and the phantom as the signature segment, so one re-minted
+   with another `exp` is the same phantom, and a real JWT, signed by its
+   provider, is none. A header slot's value in its `format` (the text
    before `{token}`, an auth scheme, compares case-insensitively), a basic
    slot's password (any username), a query slot's raw value. Any other
    claim's phantom (this instance's other claim: `other-claim`, another
    instance's: `foreign`), minted or not, in any slot of this instance's
    claims is a `leak`; so is the claim's own minted phantom (`own`:
    only its access phantom is ever injected, a refresh phantom never, nor
-   passed uninjected). A slot sent twice, or both slots of a two-slot claim filled, is
-   a `400`. No phantom of the claim in one of its slots: the call goes
-   upstream **uninjected**, as it came; a phantom anywhere else (another
+   passed uninjected). A slot sent twice, or both slots of a two-slot
+   claim filled, is a `400`. No phantom of the claim in one of its
+   slots: the call goes upstream **uninjected**, as it came; a phantom anywhere else (another
    header, the URL, the body) goes as is, never swapped. An uninjected
    call to an upstream the claim marks `private` gets a bare `401` from
    the broker and is never dialed; a git smart-HTTP call's carries
@@ -1110,12 +1118,13 @@ the client to log in again. Then:
    a string (Claude Code sends its scopes; the answer's are the
    record's). Each failure is a `400` naming the field.
 2. **The holder** (`policy::refresh_holder`, over the `state.toml` the
-   request was decided on): the `refresh_token` must be exactly the
-   claim's refresh phantom in this instance's record (its `minted`
-   `refresh_token`). The claim's access phantom, or another of its
-   minted ones, is refused (`own`); a phantom of this instance's other
-   claims (`other-claim`) or of another instance (`foreign`), minted or
-   not, is a `leak`, `400` `unauthorized_client`, as in an inject slot;
+   request was decided on): the `refresh_token`, by its marker as in an
+   inject slot, must be the claim's refresh phantom in this instance's
+   record (its `minted` `refresh_token`). The claim's access phantom, or
+   another of its minted ones, is refused (`own`); a phantom of this
+   instance's other claims (`other-claim`) or of another instance
+   (`foreign`), minted or not, is a `leak`, `400` `unauthorized_client`,
+   as in an inject slot;
    anything else (a real token, a phantom a later login replaced, none
    minted) is refused. A refused one is `400` `invalid_grant`
    (`exchange::refresh_refused`) naming `devsandbox login <credential>`,

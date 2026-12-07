@@ -32,8 +32,10 @@ limitation means editing this file in the same commit.
   the login request, the exchange with the host's verifier, confirmed on
   the home, stored and renewed in the claim's encoding, answered with
   phantoms), and its refresh grants answered by the broker with the
-  same phantoms (step 3, first part). Next: `chatgpt`, JWT phantoms and
-  `chatgpt`'s refresh (step 3).
+  same phantoms (step 3, first part), and JWT phantoms, known by their
+  signature segment (step 3, second part; nothing mints them yet). Next:
+  `chatgpt`, its device login, its refresh with fresh JWT phantoms and
+  the WebSocket decision (step 3).
   → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
 
 

@@ -90,7 +90,8 @@ level ([credentials CLI](../../reference/credentials-cli.md#login)).
 Before the secret is read, a built-in claim's `note` (`Pinned::note`,
 what its provider's tokens last and allow; read from the shipped claim,
 never part of its version) is shown. The pasted value is then refused if
-it looks like a phantom (`instance::looks_like_phantom`): it starts with
+it looks like a phantom (`instance::looks_like_phantom`, a JWT judged by
+its signature segment, `jwt::marker`): it starts with
 a built-in's phantom prefix (`sk-ant-oat01-dsbx_`, which no real token
 has), it equals a phantom any instance holds in `state.toml` (any kind,
 minted ones included),
