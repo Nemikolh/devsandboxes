@@ -1,5 +1,129 @@
 # Changelog
 
+## Unreleased
+
+Endpoints now serve any agent: a socket server that speaks first, a stdio agent spawned per stream, a client that connects to a socket, and instances on other machines. Claude Code gets model access through a built-in `anthropic` claim: log in by pasting a `claude setup-token` token on the host, or with Claude Code's own `/login` in the sandbox, and the real tokens stay on the host either way. An upgrade or a restart of the daemon or the helper no longer cuts model streams, pushes, endpoint sessions or open permission requests. Instances with a credential claim need a one-line edit to `state.toml` before this version can read it.
+
+### Added
+
+- **Endpoints for any agent.** A socket endpoint with `"caller": "none"` gets no caller line, so the client's bytes are the first the server reads, for a server whose protocol owns them, such as codex's app-server and its WebSocket upgrade. A `command` endpoint spawns its command for each stream, with the stream as its stdin and stdout, for an agent with no socket server such as Claude Code's `-p` stream-json mode. The command runs as `devsandbox exec` runs one: same user, same env, in the workspace. It is killed when the stream ends. `devsandbox endpoint --listen <path>` serves an endpoint on a local unix socket instead of stdio, one stream per connection, for clients that connect rather than spawn (`codex --remote unix://<path>`). It runs until interrupted and removes the socket on exit.
+
+  ```json
+  "endpoints": {
+    "codex": { "socket": "/run/codex.sock", "caller": "none" },
+    "claude": { "command": ["/usr/local/bin/claude", "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json"] }
+  }
+  ```
+
+  ```bash
+  devsandbox endpoint --listen /tmp/codex.sock web codex
+  ```
+
+- **Endpoints on other machines.** `devsandbox endpoint <machine>/<instance> <endpoint>` opens the endpoint of an instance that fleet member lends you (as it would lend a terminal) over the fleet link, through your own daemon, so a GUI reaches a remote agent with the same call it uses locally. A stopped instance is started there first unless you pass `--no-start`. `--listen` works the same way.
+
+  ```bash
+  devsandbox endpoint laptop/web claude
+  ```
+
+- **Model access for Claude Code: the built-in `anthropic` claim.** devsandbox now ships the claim, and a feature only wires it (an env var or a token file, and the CA), so model access is one credential on the host rather than a claim per agent feature. Several features in one sandbox (Claude Code and zidane, say) share its one credential and phantom. A built-in claim is never put to you for approval. The broker lets through the model routes and the reads Claude Code makes at start, and refuses everything else on `api.anthropic.com`, including the route that mints an API key. On Anthropic's login and token hosts it refuses every request in OAuth's error shape, apart from the login it brokers (below). `devsandbox login anthropic` takes a pasted `claude setup-token` token (it lasts a year) with no approval question. Before the paste it shows a note on the token's terms, and it refuses a phantom pasted back. The `claude-code` feature wires the claim, gives each instance its own config dir and declares a stream-json `claude` command endpoint.
+
+  ```toml
+  [sandbox.web.features]
+  "ghcr.io/devsandboxes/features/claude-code:1" = true
+  ```
+
+  ```bash
+  devsandbox login anthropic   # paste the token `claude setup-token` printed
+  ```
+
+- **Claude Code's own `/login` works in a sandbox, and the sandbox never gets the tokens.** When Claude Code opens the login page through devsandbox's opener, the host swaps in its own PKCE challenge and the paste callback, so the code you paste back is only usable with the host's secret. The broker redeems it on the host and opens a login permission request naming the account, and whether the credential is new or what confirming it overwrites (a pasted token, a login, its expiry). Confirm it with `devsandbox access approve R-…` (once only; `--name` picks a new credential's name), or `o` in the dashboard, while Claude Code waits. Deny it with `access deny` or `d`. The host stores the tokens and keeps them renewed, and Claude Code gets phantoms for both the access and the refresh token. If the credential changed while the request was pending, nothing is stored. A link opened by hand can't be brokered: it fails with `invalid_grant`, or a desktop notice says why. `run` warns when the sandbox's own `BROWSER` bypasses the opener. Two limits remain. Claude Code still has to log in again when its own access token expires, since refreshes from the sandbox aren't brokered yet. Only a claude.ai login works, not a Console one.
+
+  ```bash
+  devsandbox access pending
+  devsandbox access approve R-7Q2M9XK4TB0D --name claude-work
+  ```
+
+- **`gc` reaps per-instance bind dirs left behind.** `run` now records every per-instance bind dir it creates, so `gc` removes the ones whose instance left some other way than `rm`. That way a Claude Code or zidane config dir doesn't outlive its instance. Dirs created before this release aren't in the record.
+
+### Changed
+
+- **Upgrades and restarts keep open streams.** A draining daemon hands new connections to its successor and stays alive as a lame duck for the streams already open on it (model responses, long pushes and uploads, endpoint sessions, terminals) for up to 10 minutes. A new helper inside a container takes over the running one's listeners while the old one finishes its streams. Open permission requests are kept on disk, so after a restart `access pending` still lists them, `access approve|deny` answers them, a retried call joins them and `devsbd access wait` waits on them again. Login requests are the exception: they live in memory only. A daemon run by `serve install` still restarts without a lame duck, and an endpoint stream to another machine ends when either daemon drains.
+
+- **Phantom files reach per-instance mounts.** A credential claim's token file under one of the instance's own volumes or bind dirs (named with `${instance}` or `${devcontainerId}`) is now written, so an agent that reads its token from a per-instance config dir gets its phantom. Under a shared mount it is still skipped with a warning.
+
+- **Features' lifecycle commands run.** A feature's `onCreateCommand`, `postCreateCommand`, `postStartCommand` and the other hooks now run before the sandbox's own command for the same hook, features in install order, as the devcontainer spec has it. They run on `run`, `start` and the boot hook. A feature can now seed its tool's state, such as Claude Code's onboarding in a per-instance config dir.
+
+- **`run` warns about per-instance bind dirs that won't work.** One that may be unwritable under `identity = "image"` on a rootless runtime is flagged, and so is one that already existed and isn't this instance's: phantom files skip it, and `rm` keeps it.
+
+- **Replying to pull request review threads works with the gh feature 1.3.4.** `pr.write` now covers review comment replies, edits and deletes, and resolving and unresolving review threads, so a fenced sandbox's agent can answer review comments instead of being refused.
+
+- **An instance with a credential claim needs its `state.toml` edited.** A claim now records every feature wiring it, so a `state.toml` holding claims written by an earlier release fails to load, and every command, `rm` included, stops with ``invalid state file …: unknown field `feature` ``. Turn each claim's `feature = "<ref>"` into `features = ["<ref>"]` by hand. With the default data dir, that is:
+
+  ```bash
+  sed -i 's/^feature = \(".*"\)$/features = [\1]/' ~/.local/share/devsandbox/state.toml
+  ```
+
+  The files this release writes (`state.toml`, the credentials store) also have fields an older devsandbox can't read.
+
+### Fixed
+
+- **`rm` deletes per-instance volumes again.** Since 0.11.0, `state.toml` recorded an instance's bind specs instead of the volumes named with `${instance}` or `${devcontainerId}`. As a result, `rm` and a failed `run`'s rollback left those volumes behind, and the check that keeps other instances off them couldn't see them. An existing instance gets the right list at its next `rebuild`, so rebuild it before `rm`. Volumes that an earlier `rm` left behind stay until you remove them with `docker volume rm`.
+
+- **Files created in a sandbox are no longer world-writable under rootless docker.** dockerd's umask 0 reached every exec, so `devsandbox exec`, the dashboard's terminals, lifecycle commands and the helper now run with umask 022. VS Code's own execs and a plain `docker exec` keep the runtime's umask.
+
+- **A per-instance bind dir stays a dir whatever the instance's name.** Whether a missing bind source becomes a file or a dir was guessed from the substituted name, so `${sharedVolumes}/claude/${instance}` became a file for an instance named `web.2`. The guess now reads the source as written. `sourceKind` (`source-kind=` in the shorthand) sets it outright, for example for a dotted dir.
+
+  ```toml
+  mounts = [{ source = "${sharedVolumes}/conf.d", target = "/etc/app/conf.d", sourceKind = "dir" }]
+  ```
+
+- **A command endpoint that fails says why.** One that exits at start (a missing flag, say) used to look like a silent EOF. Its exit status and the tail of its stderr now go to the daemon's `serve.log`.
+
+<details><summary>Commits</summary>
+
+- 1cc88e2 docs(status): a command endpoint failing after it closed stdout goes unreported past EXIT_WAIT
+- a8abc5b docs(plans): close agent feature gaps, every step shipped with its rules in the instances, helper and credentials decisions and its limitations in status
+- 5bd2a15 feat(gc): a host-side record of the per-instance bind dirs run made lets gc reap the ones whose instance is gone, re-checked against state before each delete, so a claude or zidane config dir doesn't outlive an instance removed some other way than rm
+- c8f3a99 feat(run): warn when a per-instance bind dir may be unwritable under identity = image on rootless runtimes, or already existed and isn't this instance's, so a config dir that never persists or never gets phantoms is no longer silent
+- 15d9692 feat(access): a login request on an existing credential says what confirming it overwrites, a pasted setup-token or a login, and refuses to store if that changed during the hold, so replacing a credential is never a blind yes
+- 128a8de feat(endpoint): a failing command endpoint ends its stream with its exit and a bounded stderr tail, logged on the host, so a stream-json agent that exits at start is no longer a silent eof
+- 4c3d338 feat(run): warn when a sandbox's BROWSER bypasses the opener a brokered login needs, and tell a login with no recorded flow on the desktop, since claude code prints neither cause
+- a148383 feat(features): a feature's lifecycle commands run before the sandbox's own in install order, on run, start and the boot hook, so a feature like claude-code can seed its client's state in a per-instance config dir
+- 2337643 fix(run): a missing bind source is a file or a dir by its template, not its substituted name, with a sourceKind override, so ${sharedVolumes}/claude/${instance} stays a dir for an instance named web.2
+- 1cb22d2 docs(agents): what the claude-code feature showed the docs got wrong: a pasted token's tui needs onboarding seeded, other: deny ran, the brokered login needs the opener, command endpoints run as exec's user, claude's stream-json needs --verbose
+- b6821c0 docs(plans): agent feature gaps, what building the claude-code feature showed devsandbox missing, agreed with the user's picks
+- f8f9f70 feat(credentials): an oauth record keeps the encoding its refresh is posted in, json for a brokered anthropic login as claude code sends it, so the home renews the token behind the phantom the way the provider takes it; step 2 of agent credentials closed
+- db5bcb3 feat(broker): a confirmed brokered login answers a refresh phantom minted into the instance's claim, kept across rebuilds and known to every leak check, so a tool's token file never holds the real refresh token the home renews with
+- 8199fe7 feat(broker): a brokered claim's code exchange from the sandbox is redeemed with the host's verifier, confirmed on the home, stored, then answered with the instance's phantom, so claude code's own /login logs the home in without a real token reaching the sandbox
+- 67b9dc7 feat(access): a login permission request answered only once or deny, never kept, joined or persisted, one per credential, with a new credential's name picked at the answer, so a brokered login's tokens wait for a person to confirm whose account they are
+- d4c9c3b feat(broker): the instance's host rewrites a brokered claim's authorize url to its own pkce challenge and the paste callback, or refuses it, so claude code's login no longer hands the sandbox a code it can redeem through a forwarded localhost callback
+- b18bd05 feat(credentials): built-in claims pin the client's own oauth flow in a brokered section, anthropic's claude code login among them, so the opener and the broker read the login they broker as claim data
+- 6e13576 docs(plans): agent credentials' brokered login checked against claude code's real login, so a hand-opened link is told apart by the provider's invalid_grant and the confirmation's hold outlasts the client's 30 s
+- 0469a61 feat(login): devsandbox login takes the built-in anthropic claim by kind or name with no approval question, shows its terms note and refuses a pasted phantom, so a claude setup-token is the one step to a brokered anthropic credential
+- 1ca7e0d feat(credentials): phantom files are written under an instance's own volumes and bind dirs and still skipped under shared or unplaceable mounts, so an agent reading a token file from a per-instance config dir gets its phantom
+- 3953063 fix(run): record the instance's own volumes in state.toml, not its bind specs, so rm and a failed run's rollback delete them and the volume fence keeps other instances off them
+- 84a3aea feat(credentials): features wire a built-in claim with phantom and ca only, several wirings share one claim and phantom, and built-in versions are recorded approved without a prompt, so claude code and zidane can both use one anthropic credential in a sandbox
+- 1f46575 feat(credentials): a built-in anthropic claim checked against claude code's real calls, with bare pass routes on auth hosts for its connectivity probe, so model access is the home's claim rather than each agent feature's
+- 179fc96 feat(broker): a claim's auth hosts refuse every request in oauth's error shape and other: deny refuses unscoped routes, so a provider claim fails closed on token endpoints before any grant is brokered
+- 8e90d2d docs(plans): agent credentials corrected against the real clients, step 1 narrowed to anthropic and chatgpt moved beside jwt phantoms, since codex can't use a chatgpt credential before them
+- dd25193 feat(gh): map pr review thread replies into pr.write
+- ac1a248 feat(endpoint): a member wakes a stopped instance for a remote endpoint open through the local wake, and a drain ends a pending wake on either path, so a background agent on another machine starts on demand like a local one
+- 9db95d0 feat(endpoint): endpoint.open {machine} and `devsandbox endpoint <machine>/<instance>` open a member's endpoint through the user's own daemon, so a gui reaches a remote agent with the call it uses locally
+- cedeaf6 feat(fleet): a member serves ENDPOINT streams, direct or routed, for the instances it lends the peer, writing the caller line itself, so an agent can be driven from another member
+- 096d35b docs(plans): agent credentials agreed, moved to active
+- 508aa68 docs(plans): close the drain handoff plan, its rules now in the daemon, helper and credentials decisions and the managed-daemon and fleet-link cases parked
+- 5f12640 feat(devsbd): a new helper takes the running one's listeners over devsbd.ctl and the old one finishes its drained hosts' streams as a lame duck, so a helper upgrade no longer drops proxied connections
+- 873d429 feat(serve): a draining daemon keeps bridges with open streams as a lame duck while its successor takes new ones, so a handoff no longer cuts model streams, pushes or endpoint sessions
+- cb477d3 feat(broker): permission requests persist in asks.json and a drain releases held calls as pending, so an upgrade or restart no longer loses an open ask
+- 78a9f1f docs(plans): drain handoff, so upgrades stop cutting model streams, pushes, endpoint sessions and held asks
+- 2e83c4e feat(endpoint): --listen serves an endpoint on a local unix socket, one stream per connection, since codex's client connects to unix://PATH rather than spawning a transport
+- 3d4063e feat(endpoints): command endpoints spawn a stdio agent per stream as the instance's user with exec's env, since claude code has no socket server
+- e164e8f feat(endpoints): caller = none skips the caller line, since codex's app-server expects a websocket upgrade as its first bytes
+- 701afd2 docs(plans): endpoints for any agent and agent credentials by brokered login, since codex and claude code don't fit a caller line or per-tool logins, and a plain login capture let a sandbox redeem or plant tokens
+- b03fe0b fix(exec): run instance execs and the helper daemon with umask 022, since dockerd's umask 0 reaches execs under rootless docker and made created files world-writable
+
+</details>
+
 ## 0.12.0
 
 Package caches are now per instance by default, so no sandbox can plant code in another's installs, and the daemon keeps a package store of its own so new instances still install npm and crates.io packages warm, placed instances included. GitHub reads are fenced too: under a gh claim, GraphQL and REST answers come back with private repos outside the sandbox's fence removed. Features can declare endpoints that a client reaches with `devsandbox endpoint`, the first step toward background agents. Instances that relied on a shared cache need `scope = "global"` to share it again.
