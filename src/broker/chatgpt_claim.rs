@@ -6,7 +6,8 @@
 //! injected, every `other` one refused under `other: deny`, every `never`
 //! one refused as `never`, every `auth` one refused as an auth host naming
 //! the claim's `browserRefused.hint`, every `brokered` one decided as the
-//! brokered login's call for its endpoint; a call the start or a turn needs
+//! brokered login's call for its endpoint, its body (when the fixture
+//! gives one) passing the broker's check; a call the start or a turn needs
 //! must be a `scope` one, every scoped route is some `scope` call's, and no
 //! scoped route may be shadowed by another scope's. An `upgrade` call (the
 //! WebSocket handshake) is refused at head parse today, a 400 that fails
@@ -47,6 +48,10 @@ struct Captured {
     needed: bool,
     #[serde(default)]
     upgrade: bool,
+    #[serde(default, rename = "contentType")]
+    content_type: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
     want: String,
 }
 
@@ -122,7 +127,13 @@ fn every_codex_call_is_decided_as_the_claim_means() {
             ("other", Action::Refuse(r)) => r.reason.contains("the claim denies every route it doesn't name"),
             ("never", Action::Refuse(r)) => r.reason.contains("is a `never` route"),
             ("brokered", Action::Exchange(x)) => {
-                o.context.scope.as_deref() == Some("login")
+                let checked = match (&c.content_type, &c.body) {
+                    (Some(ct), Some(body)) => super::exchange::token_encoding(Some(ct.as_bytes()), &x.brokered)
+                        .is_some_and(|e| super::exchange::check(body.as_bytes(), e, &x.brokered, "chatgpt").is_ok()),
+                    _ => true,
+                };
+                checked
+                    && o.context.scope.as_deref() == Some("login")
                     && format!("https://{}{}", c.host, c.call.split_once(' ').unwrap().1) == x.brokered.url(x.endpoint)
             }
             ("auth", Action::Refuse(r)) => {

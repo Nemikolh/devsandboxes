@@ -994,11 +994,15 @@ The token exchange is the claim's `brokered.token`, intercepted
 
 1. **The body**, read whole after the `100 Continue` it asked for, at
    most `exchange::MAX_BODY` (64 KiB); over it, a `Content-Encoding`, or
-   a `Content-Type` that isn't the claim's `body` encoding
-   (`application/json` for `json`, `application/x-www-form-urlencoded`
-   for `form`, parameters allowed; `exchange::typed`) is a `400` and
-   closes the connection.
-2. **Checked strictly** (`exchange::check`): a strict JSON object (or a
+   a `Content-Type` that is neither the claim's `body` encoding nor its
+   refresh encoding (`application/json` for `json`,
+   `application/x-www-form-urlencoded` for `form`, parameters allowed;
+   `exchange::token_encoding`) is a `400` naming both and
+   closes the connection; the body is parsed in the encoding its
+   `Content-Type` names.
+2. **Checked strictly** (`exchange::check`): a code exchange in the
+   claim's `body` encoding (in the refresh one, when it differs, a `400`
+   naming the one it must be), a strict JSON object (or a
    UTF-8 form) holding only `grant_type`, `code`, `redirect_uri`,
    `client_id`, `code_verifier`, `state` and `expires_in`, each once;
    `grant_type` `authorization_code` (`refresh_token` is the
@@ -1077,8 +1081,9 @@ The token exchange is the claim's `brokered.token`, intercepted
      (`home::store_login`: an `oauth` record with the claim's token URL
      and client id, and an `id_token` that parses as a JWT kept as its
      header and claims in JSON text (`OAuthToken::id_claims`,
-     `exchange::id_claims`; no signature, enough to mint its phantom
-     again), under the name the answer gave or the target; the
+     `oauth::id_claims`; no signature, enough to mint its phantom
+     again), its `body` the claim's refresh encoding (the one the home
+     renews it in), under the name the answer gave or the target; the
      entry made with the instance's profile, or kept, `broken` and
      `expires_at` cleared, the built-in's version recorded when it is the
      shipped one). A replace overwrites the whole record, whatever the
@@ -1107,7 +1112,7 @@ The token exchange is the claim's `brokered.token`, intercepted
      inject slot it is a `leak`, as a refresh phantom is. Then the tool gets `200` `application/json`: the
      provider's JSON object with `access_token` the instance's phantom
      for the claim (a JWT phantom when the real token is a JWT,
-     `jwt::phantom_from`: the real header and claims, `iat` now and
+     `jwt::phantom`: the real header and claims, `iat` now and
      `exp` the real token's, else now plus `expires_in`, the phantom as
      its marker), `refresh_token` its refresh phantom, `id_token` a JWT
      phantom of the real one the same way with the id phantom as its
@@ -1214,25 +1219,31 @@ any other answer `refused` naming its status.
 
 ### Refresh
 
-A `refresh_token` grant to the same endpoint, in the claim's `body`
-encoding (the same body rules as step 1), is answered by the broker
-itself and never forwarded (`Service::refresh`). Policy decides it
-before the body is read, as any request to the endpoint
-(`policy::exchange`, [Policy](#policy) step 2), so its refusals answer a
-refresh as they answer a login, `403` `unauthorized_client` with no
-body read: a credential of the target's name that is another kind's or
-isn't granted to the instance's profile (`a <kind> login or refresh
-from the sandbox is for credential <name>, which …`, naming
+A `refresh_token` grant to the same endpoint, in the claim's refresh
+encoding (`brokered.refreshBody`, else its `body`: `chatgpt`'s code
+exchange is a form, Codex's refresh JSON; the same body rules as step
+1, a refresh in the other encoding a `400` naming the one it must be),
+is answered by the broker itself and never forwarded
+(`Service::refresh`). Policy decides it before the body is read, as any
+request to the endpoint (`policy::exchange`, [Policy](#policy) step 2),
+so its refusals answer a refresh as they answer a login, `403`
+`unauthorized_client` with no body read: a credential of the target's
+name that is another kind's or isn't granted to the instance's profile
+(`a <kind> login or refresh from the sandbox is for credential <name>,
+which …`, naming
 `access.<kind>.credential` and `profiles`), several granted, an
 `access.<kind>.credential` naming another kind's, an unapproved claim
 version. A login would be refused the same way, so none of them tells
 the client to log in again. Then:
 
 1. **Checked strictly** (`exchange::check`, `Checked::Refresh`): only
-   `grant_type`, `refresh_token`, `client_id` and `scope`, each once;
-   `refresh_token` a non-empty string, `client_id` the claim's, `scope`
-   a string (Claude Code sends its scopes; the answer's are the
-   record's). Each failure is a `400` naming the field.
+   `grant_type`, `refresh_token`, `client_id`, `scope` and
+   `refresh_reason`, each once; `refresh_token` a non-empty string,
+   `client_id` the claim's, `scope` a string (Claude Code sends its
+   scopes; the answer's are the record's), `refresh_reason` a string
+   (Codex's: `proactive_expiry`, `scheduled`, `unauthorized_recovery`
+   or `forced`), read for nothing. Each failure is a `400` naming the
+   field.
 2. **The holder** (`policy::refresh_holder`, over the `state.toml` the
    request was decided on): the `refresh_token`, by its marker as in an
    inject slot, must be the claim's refresh phantom in this instance's
@@ -1258,13 +1269,22 @@ the client to log in again. Then:
    <credential>`; an unreachable provider is the renewal's `503` with
    `Retry-After: 30`, an unusable store its `503`, neither naming a
    login.
-4. **The answer**: `200` `application/json`, `access_token` the
-   instance's phantom for the claim, `refresh_token` the same refresh
-   phantom, `token_type` `Bearer`, `expires_in` the real access token's
+4. **The answer** (`exchange::refreshed`, over the record
+   `Renewer::current` returned): `200` `application/json`,
+   `access_token` the instance's phantom for the claim (a JWT phantom
+   when the current real access token is a JWT, `jwt::phantom`: its
+   header and claims, `iat` now and `exp` its own, else now plus
+   `expires_in`, the phantom as its marker), `refresh_token` the same
+   refresh phantom, `id_token` (only when the record keeps `id_claims`
+   and the instance holds an id phantom for the claim) a JWT phantom
+   minted from those claims with the id phantom as its marker, `iat` now
+   and a life of the claims' own `exp` less `iat`, else the access
+   token's, `token_type` `Bearer`, `expires_in` the real access token's
    remaining life (its `expires_at` less now; omitted without one) and
-   `scope` the record's (`exchange::refreshed`). Phantoms are plain
-   values, so a refresh changes neither; nothing is written to
-   `state.toml`.
+   `scope` the record's. A plain phantom stays as it is (`anthropic`'s
+   answer is the two phantoms and the record's life and scope); a JWT
+   phantom is re-minted with fresh times and the same marker, so the
+   phantom table is unchanged and nothing is written to `state.toml`.
 
 The entry and the secret are the broker's own host's, as for an
 injected call: on a host holding no entry, none resolves (`invalid_grant`
@@ -1287,12 +1307,16 @@ An OAuth record with a refresh token is renewable: `Renewer` (one per
 phantom with RFC 6749 §6's `refresh_token` grant (`refresh`: `grant_type`,
 `refresh_token` and `client_id` posted to the record's `token_url` in
 the record's `body` encoding over `oauth::Http`, the public-address
-check on; a form unless a brokered login stored its claim's,
-`Http::token_encoded`), so the tool never sees the token change:
+check on; a form unless a brokered login stored its claim's refresh
+encoding, JSON for `chatgpt` as Codex posts it, `Http::token_encoded`),
+so the tool never sees the token change:
 
 - **Ahead of expiry** (`Renewer::token`): within `MARGIN` (10 minutes,
   longer than the upstream client's 5-minute idle bound, so no call
-  outlives its token) of `expires_at`. A record not due is read without a
+  outlives its token) of `expires_at` (for a JWT access token, the
+  earlier of its `exp` and `expires_in`, `TokenSet::into_record`, so the
+  record is due when the JWT phantom a client refreshes by nears its
+  end). A record not due is read without a
   lock.
 - **At a refresh grant** the broker answers ([Refresh](#refresh),
   `Renewer::current`): the same check as ahead of expiry, the whole
@@ -1310,9 +1334,14 @@ spending a refresh token GitHub rotates. Under both, the record is re-read
 and renewed only if still wanted. The new record (`refresh::renewed`)
 replaces the old in one atomic write: the new access token and expiry,
 and the new refresh token with its expiry, or the old ones when the
-provider sent none; the `body` encoding is kept.
+provider sent none; the `body` encoding is kept; and the `id_claims` of
+the answer's `id_token` when it is a JWT (`oauth::id_claims`, the token
+itself never stored), else the old ones. `chatgpt`'s refresh token
+rotates at every renewal: the lock is what keeps a second renewal from
+spending the one the first replaced.
 
-A renewal that fails answers the call:
+A renewal that fails answers the call, the provider's error text with
+the record's access and refresh tokens masked (`refresh::refresh`):
 
 | failure | answer | broken |
 |---|---|---|

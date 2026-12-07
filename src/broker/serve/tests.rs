@@ -1554,6 +1554,7 @@ const REAL_CODE: &str = "REALauthorizationcode";
 const REAL_SERVER_VERIFIER: &str = "REALserververifier-0123456789";
 const REAL_CHALLENGE: &str = "REALserverchallenge";
 const REAL_CODEX_REFRESH: &str = "REALcodexrefresh";
+const DEAD_CODEX_REFRESH: &str = "REALcodexdead";
 
 fn codex_auth() -> Value {
     serde_json::json!({ "chatgpt_account_id": "acct-1", "chatgpt_plan_type": "plus", "chatgpt_user_id": "user-1" })
@@ -1569,10 +1570,29 @@ fn codex_id() -> String {
     crate::credentials::jwt::tests::token(claims, "REALidsignature")
 }
 
+fn renewed_codex_access(n: usize) -> String {
+    let auth = serde_json::json!({ "chatgpt_account_id": "acct-1", "chatgpt_plan_type": "pro", "chatgpt_user_id": "user-1" });
+    let claims = serde_json::json!({ "https://api.openai.com/auth": auth, "exp": Instance::now() + 7200 });
+    crate::credentials::jwt::tests::token(claims, &format!("REALrenewedaccess{n}"))
+}
+
+fn renewed_codex_id() -> String {
+    let claims = serde_json::json!({ "email": "new@example.com", "https://api.openai.com/auth": codex_auth(), "iat": 1000, "exp": 1600 });
+    crate::credentials::jwt::tests::token(claims, "REALrenewedid")
+}
+
+fn rotated_codex_refresh(n: usize) -> String {
+    format!("REALcodexrotated{n}")
+}
+
 fn real_codex_values() -> Vec<String> {
     let mut real: Vec<String> =
-        [REAL_HANDLE, REAL_CODE, REAL_SERVER_VERIFIER, REAL_CHALLENGE, REAL_CODEX_REFRESH].into_iter().map(String::from).collect();
+        [REAL_HANDLE, REAL_CODE, REAL_SERVER_VERIFIER, REAL_CHALLENGE, REAL_CODEX_REFRESH, DEAD_CODEX_REFRESH].into_iter().map(String::from).collect();
     real.extend([codex_access(), codex_id(), "REALaccesssignature".into(), "REALidsignature".into()]);
+    real.extend([renewed_codex_id(), "REALrenewedid".into()]);
+    for n in 1..=2 {
+        real.extend([renewed_codex_access(n), format!("REALrenewedaccess{n}"), rotated_codex_refresh(n)]);
+    }
     real
 }
 
@@ -1593,6 +1613,27 @@ fn openai(pending_polls: usize) -> impl Fn(&str, &[u8]) -> Vec<u8> + Send + Sync
                 json(
                     200,
                     &format!(r#"{{"authorization_code":"{REAL_CODE}","code_challenge":"{REAL_CHALLENGE}","code_verifier":"{REAL_SERVER_VERIFIER}"}}"#),
+                )
+            }
+            "/oauth/token" if body.first() == Some(&b'{') => {
+                let sent: Value = serde_json::from_slice(body).unwrap();
+                let n = match sent["refresh_token"].as_str() {
+                    Some(REAL_CODEX_REFRESH) => 1,
+                    Some(t) if t == rotated_codex_refresh(1) => 2,
+                    Some(dead @ DEAD_CODEX_REFRESH) => {
+                        return json(400, &format!(r#"{{"error":"invalid_grant","error_description":"refresh token {dead} was revoked"}}"#));
+                    }
+                    _ => return json(400, r#"{"error":"refresh_token_reused","error_description":"Your refresh token has already been used"}"#),
+                };
+                let expires_in = if n == 1 { "" } else { r#","expires_in":100000000"# };
+                json(
+                    200,
+                    &format!(
+                        r#"{{"id_token":"{}","access_token":"{}","refresh_token":"{}"{expires_in}}}"#,
+                        renewed_codex_id(),
+                        renewed_codex_access(n),
+                        rotated_codex_refresh(n)
+                    ),
                 )
             }
             "/oauth/token" => {
@@ -1749,7 +1790,11 @@ fn a_brokered_device_login_leaves_the_sandbox_only_phantoms_and_stores_the_real_
     let data = rig.dir.join("data");
     let Some(Record::OAuth(t)) = Store::in_data(&data).get("chatgpt").unwrap() else { panic!("no OAuth record") };
     assert_eq!((t.access_token.expose(), t.refresh_token.as_ref().map(Secret::expose)), (codex_access().as_str(), Some(REAL_CODEX_REFRESH)));
-    assert_eq!((t.token_url.as_str(), t.client_id.as_str(), t.body), ("https://auth.openai.com/oauth/token", CODEX_CLIENT, claim::Body::Form));
+    assert_eq!(
+        (t.token_url.as_str(), t.client_id.as_str(), t.body),
+        ("https://auth.openai.com/oauth/token", CODEX_CLIENT, claim::Body::Json),
+        "renewed in the claim's refresh encoding, Codex's own"
+    );
     let stored = t.id_claims.expect("the id token's claims");
     assert!(stored.claims.contains("me@example.com") && !stored.claims.contains("REAL"), "{stored:?}");
 
@@ -1765,8 +1810,8 @@ fn a_brokered_device_login_leaves_the_sandbox_only_phantoms_and_stores_the_real_
     assert_eq!(seen.lock().unwrap().len(), 4);
 
     let id_phantom = v["id_token"].as_str().unwrap();
-    let as_refresh = format!("grant_type=refresh_token&refresh_token={id_phantom}&client_id={CODEX_CLIENT}");
-    let a = codex.post("/oauth/token", "application/x-www-form-urlencoded", as_refresh.as_bytes());
+    let as_refresh = serde_json::json!({ "grant_type": "refresh_token", "refresh_token": id_phantom, "client_id": CODEX_CLIENT });
+    let a = codex.post("/oauth/token", "application/json", &serde_json::to_vec(&as_refresh).unwrap());
     assert_eq!((a.status, a.json()["error"].as_str()), (400, Some("invalid_grant")), "{a:?}");
     assert!(a.json()["error_description"].as_str().unwrap().contains("isn't its refresh phantom"), "{a:?}");
     assert_eq!(seen.lock().unwrap().len(), 4, "never forwarded");
@@ -1783,6 +1828,132 @@ fn a_brokered_device_login_leaves_the_sandbox_only_phantoms_and_stores_the_real_
     assert_eq!(lines[2], ("allow", "a device login's poll, its code and verifier answered as phantoms"));
     assert_eq!(lines[3], ("allow", "stored as credential `chatgpt`"));
     assert!(log[..4].iter().all(|l| l["scope"] == "login" && l["kind"] == "chatgpt"), "{log:?}");
+}
+
+fn codex_record(rig: &Rig, edit: impl FnOnce(&mut OAuthToken)) -> OAuthToken {
+    let store = Store::in_data(&rig.dir.join("data"));
+    let Some(Record::OAuth(mut t)) = store.get("chatgpt").unwrap() else { panic!("no OAuth record") };
+    edit(&mut t);
+    store.put("chatgpt", &Record::OAuth(t.clone())).unwrap();
+    t
+}
+
+fn codex_refresh(codex: &mut Codex, token: &str, reason: &str) -> Value {
+    let body = serde_json::json!({ "client_id": CODEX_CLIENT, "grant_type": "refresh_token", "refresh_reason": reason, "refresh_token": token });
+    let a = codex.post("/oauth/token", "application/json", &serde_json::to_vec(&body).unwrap());
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!((a.header("content-type"), a.header("cache-control")), (Some("application/json"), Some("no-store")));
+    a.json()
+}
+
+#[test]
+fn codexs_json_refresh_gets_fresh_jwt_phantoms_and_the_home_renews_the_rotating_login_in_json() {
+    use crate::credentials::jwt;
+    let (port, seen) = upstream_server(openai(0));
+    let rig = codex_rig("codex-refresh", port, codex_home());
+    let mut codex = Codex { rig: &rig, caller: caller(), seen: Vec::new() };
+    let handle = codex.usercode();
+    let issued = codex.poll(&handle).json();
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+    });
+    let login = codex.exchange(issued["authorization_code"].as_str().unwrap(), issued["code_verifier"].as_str().unwrap()).json();
+    approver.join().unwrap();
+    let refresh = login["refresh_token"].as_str().unwrap().to_string();
+    let id_marker = jwt::marker(login["id_token"].as_str().unwrap()).to_string();
+    assert_eq!(seen.lock().unwrap().len(), 3, "the user code, the poll and the exchange");
+    let at_login = codex_record(&rig, |t| t.token_url = format!("https://127.0.0.1:{port}/oauth/token"));
+
+    let phantoms = |v: &Value, real: &OAuthToken, email: &str| {
+        let now = Instance::now();
+        let (a, i) = (jwt::parse(v["access_token"].as_str().unwrap()).unwrap(), jwt::parse(v["id_token"].as_str().unwrap()).unwrap());
+        assert_eq!((a.signature, i.signature), (CODEX_PHANTOM, id_marker.as_str()), "the instance's markers: {v}");
+        let r = jwt::parse(real.access_token.expose()).unwrap();
+        assert_eq!(a.claims["https://api.openai.com/auth"], r.claims["https://api.openai.com/auth"], "the current real token's claims");
+        assert_eq!(a.claims["exp"], r.claims["exp"], "the real token's own `exp`");
+        assert_eq!(real.expires_at, r.claims["exp"].as_u64(), "the record is due when the phantom Codex refreshes by nears its end");
+        let iat = |c: &serde_json::Map<String, Value>| c["iat"].as_u64().unwrap();
+        assert!((now - 5..=now).contains(&iat(&a.claims)) && (now - 5..=now).contains(&iat(&i.claims)), "fresh: {v}");
+        assert_eq!(i.claims["email"], email);
+        assert_eq!(v["refresh_token"], refresh.as_str(), "the same refresh phantom");
+        let life = v["expires_in"].as_u64().unwrap();
+        assert!(real.expires_at.unwrap() - life <= now && now - 5 <= real.expires_at.unwrap() - life, "the record's: {v}");
+        jwt::parse(v["id_token"].as_str().unwrap()).unwrap().claims
+    };
+
+    let v = codex_refresh(&mut codex, &refresh, "unauthorized_recovery");
+    phantoms(&v, &at_login, "me@example.com");
+    assert_eq!(seen.lock().unwrap().len(), 3, "a live real token: never forwarded, nothing renewed");
+
+    codex_record(&rig, |t| t.expires_at = Some(1));
+    let v = codex_refresh(&mut codex, &refresh, "proactive_expiry");
+    let renewed = codex_record(&rig, |_| {});
+    let id = phantoms(&v, &renewed, "new@example.com");
+    assert_eq!(id["exp"].as_u64().unwrap() - id["iat"].as_u64().unwrap(), 600, "the new id token's own life");
+    let pro = jwt::parse(v["access_token"].as_str().unwrap()).unwrap();
+    assert_eq!(pro.claims["https://api.openai.com/auth"]["chatgpt_plan_type"], "pro", "the renewed token's claims");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4, "exactly one renewal");
+        let (head, body) = &seen[3];
+        assert!(head.starts_with("POST /oauth/token HTTP/1.1\r\n") && head.contains("\r\nContent-Type: application/json\r\n"), "{head}");
+        let sent: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(sent, serde_json::json!({ "grant_type": "refresh_token", "refresh_token": REAL_CODEX_REFRESH, "client_id": CODEX_CLIENT }));
+    }
+    assert!(renewed.access_token.expose().ends_with(".REALrenewedaccess1"), "the renewed access token stored");
+    assert_eq!(renewed.refresh_token.as_ref().map(Secret::expose), Some(rotated_codex_refresh(1).as_str()), "the rotated refresh token stored");
+    let claims = renewed.id_claims.as_ref().unwrap();
+    assert!(claims.claims.contains("new@example.com") && !claims.claims.contains("REAL"), "the answer's id token's claims: {claims:?}");
+    assert_eq!(renewed.body, claim::Body::Json);
+
+    let v = codex_refresh(&mut codex, &refresh, "unauthorized_recovery");
+    phantoms(&v, &renewed, "new@example.com");
+    assert_eq!(seen.lock().unwrap().len(), 4, "renewed once: an answer with no `expires_in` is due by its token's `exp`");
+    codex_record(&rig, |t| t.expires_at = Some(1));
+    let v = codex_refresh(&mut codex, &refresh, "proactive_expiry");
+    phantoms(&v, &codex_record(&rig, |_| {}), "new@example.com");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        let sent: Value = serde_json::from_slice(&seen[4].1).unwrap();
+        assert_eq!(sent["refresh_token"], rotated_codex_refresh(1), "the rotated one, its one holder the home");
+    }
+    assert_eq!(codex_record(&rig, |_| {}).refresh_token.unwrap().expose(), rotated_codex_refresh(2));
+    codex_refresh(&mut codex, &refresh, "unauthorized_recovery");
+    assert_eq!(seen.lock().unwrap().len(), 5, "an `expires_in` past the token's life: due by its `exp`, not renewed yet");
+
+    let form = format!("grant_type=refresh_token&refresh_token={refresh}&client_id={CODEX_CLIENT}");
+    let a = codex.post("/oauth/token", "application/x-www-form-urlencoded", form.as_bytes());
+    assert_eq!(a.status, 400, "{a:?}");
+    assert!(a.json()["error_description"].as_str().unwrap().contains("a refresh to the `chatgpt` claim's token endpoint that isn't `application/json`"), "{a:?}");
+    let a = codex.post("/oauth/token", "text/plain", b"{}");
+    assert!(a.json()["error_description"].as_str().unwrap().contains("isn't `application/x-www-form-urlencoded` (a refresh `application/json`)"), "{a:?}");
+    assert_eq!(seen.lock().unwrap().len(), 5, "neither forwarded");
+
+    codex_record(&rig, |t| {
+        t.refresh_token = Some(Secret::new(DEAD_CODEX_REFRESH.into()));
+        t.expires_at = Some(1);
+    });
+    let body = serde_json::json!({ "client_id": CODEX_CLIENT, "grant_type": "refresh_token", "refresh_token": refresh });
+    let a = codex.post("/oauth/token", "application/json", &serde_json::to_vec(&body).unwrap());
+    assert_eq!((a.status, a.json()["error"].as_str()), (400, Some("invalid_grant")), "{a:?}");
+    let why = a.json()["error_description"].as_str().unwrap().to_string();
+    assert!(why.contains("was revoked") && !why.contains(DEAD_CODEX_REFRESH), "the provider's words, its echo of the real token masked: {why}");
+    assert_eq!(seen.lock().unwrap().len(), 6);
+
+    no_phantom_reached(&seen);
+    codex.nothing_real();
+    let log = rig.log(11);
+    let text = serde_json::to_string(&log).unwrap();
+    for real in real_codex_values().iter().map(String::as_str).chain([refresh.as_str()]) {
+        assert!(!text.contains(real), "`{real}` in {text}");
+    }
+    let renewals: Vec<(&str, bool)> =
+        log[3..8].iter().map(|l| (l["reason"].as_str().unwrap(), l["refreshed"].as_bool().unwrap_or(false))).collect();
+    let answered = "a refresh, answered with the instance's phantoms";
+    assert_eq!(renewals, [(answered, false), (answered, true), (answered, false), (answered, true), (answered, false)]);
 }
 
 #[test]

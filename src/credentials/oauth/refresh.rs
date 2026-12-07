@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{Http, OAuthError, Reply, TokenSet};
+use crate::broker::redact::Secrets;
 use crate::credentials::home::{self, Broken};
 use crate::credentials::store::{OAuthToken, Record, Secret, Store};
 
@@ -42,11 +43,16 @@ pub fn refresh(http: &Http, t: &OAuthToken, now: u64) -> Refreshed {
         return Refreshed::Refused("no refresh token was issued".into());
     };
     let fields = [("grant_type", "refresh_token"), ("refresh_token", rt.expose()), ("client_id", t.client_id.as_str())];
+    let masked = |text: String| {
+        let mut bytes = text.into_bytes();
+        Secrets::new([t.access_token.expose(), rt.expose()].map(|s| s.as_bytes().to_vec())).mask(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
     match http.token_encoded(&t.token_url, t.body, &fields) {
         Ok(Reply::Token(set)) => Refreshed::Token(renewed(t, set, now)),
-        Ok(Reply::Error(e)) if transient(&e) => Refreshed::Unavailable(format!("the token endpoint answered {e}")),
-        Ok(Reply::Error(e)) => Refreshed::Refused(e.to_string()),
-        Err(e) => Refreshed::Unavailable(format!("{e:#}")),
+        Ok(Reply::Error(e)) if transient(&e) => Refreshed::Unavailable(masked(format!("the token endpoint answered {e}"))),
+        Ok(Reply::Error(e)) => Refreshed::Refused(masked(e.to_string())),
+        Err(e) => Refreshed::Unavailable(masked(format!("{e:#}"))),
     }
 }
 
@@ -60,7 +66,7 @@ pub fn renewed(old: &OAuthToken, set: TokenSet, now: u64) -> OAuthToken {
     }
     new.scope = scope;
     new.body = old.body;
-    new.id_claims = old.id_claims.clone();
+    new.id_claims = new.id_claims.or_else(|| old.id_claims.clone());
     new
 }
 
@@ -249,6 +255,29 @@ mod tests {
         assert_eq!((new.refresh_expires_at, new.expires_at, new.scope.as_deref()), (old.refresh_expires_at, Some(UNIX + 60), Some("gist")));
     }
 
+    #[test]
+    fn renewed_takes_a_new_id_tokens_claims_never_the_token() {
+        let set = |body: String| match parse_token_reply(200, Some("application/json"), body.as_bytes()).unwrap() {
+            Reply::Token(t) => t,
+            Reply::Error(_) => unreachable!(),
+        };
+        let id = crate::credentials::jwt::tests::token(serde_json::json!({ "email": "new@example.com" }), "REALidsig");
+        let kept = crate::credentials::store::IdClaims { header: r#"{"alg":"RS256"}"#.into(), claims: r#"{"email":"old@example.com"}"#.into() };
+        let old = OAuthToken { id_claims: Some(kept.clone()), body: Body::Json, ..token("a", Some("rt_old"), Some(UNIX), "https://x/t") };
+
+        let new = renewed(&old, set(format!(r#"{{"access_token":"b","id_token":"{id}","refresh_token":"rt_new"}}"#)), UNIX);
+        let claims = new.id_claims.as_ref().unwrap();
+        assert!(claims.claims.contains("new@example.com") && !claims.claims.contains("REAL") && !claims.header.contains("REAL"), "{claims:?}");
+        assert_eq!((new.refresh_token.as_ref().unwrap().expose(), new.body), ("rt_new", Body::Json), "rotated, in the record's encoding");
+        let stored = toml::to_string(&new).unwrap();
+        assert!(!stored.contains(&id) && !stored.contains("REALidsig"), "{stored}");
+
+        let new = renewed(&old, set(r#"{"access_token":"b","id_token":"not-a-jwt"}"#.into()), UNIX);
+        assert_eq!(new.id_claims, Some(kept.clone()), "an id token that isn't a JWT keeps the old claims");
+        let new = renewed(&old, set(r#"{"access_token":"b"}"#.into()), UNIX);
+        assert_eq!(new.id_claims, Some(kept));
+    }
+
     fn provider() -> (u16, crate::broker::serve::tests::Seen) {
         crate::broker::serve::tests::upstream_server(|head, body| {
             let f = form(body);
@@ -268,25 +297,44 @@ mod tests {
         let (port, seen) = provider();
         let url = format!("https://127.0.0.1:{port}/token");
         let http = http();
-        let Refreshed::Token(t) = refresh(&http, &token("a", Some("ghr_old"), Some(UNIX), &url), UNIX) else { panic!() };
+        let Refreshed::Token(t) = refresh(&http, &token("ghu_old", Some("ghr_old"), Some(UNIX), &url), UNIX) else { panic!() };
         assert_eq!((t.access_token.expose(), t.refresh_token.unwrap().expose()), ("ghu_live", "ghr_live"));
         assert!(matches!(
-            refresh(&http, &token("a", Some("ghr_dead"), None, &url), UNIX),
+            refresh(&http, &token("ghu_old", Some("ghr_dead"), None, &url), UNIX),
             Refreshed::Refused(why) if why == "invalid_grant (The refresh token is bad)"
         ));
-        assert!(matches!(refresh(&http, &token("a", Some("ghr_busy"), None, &url), UNIX), Refreshed::Unavailable(_)));
-        let Refreshed::Unavailable(why) = refresh(&http, &token("a", Some("ghr_500"), None, &url), UNIX) else { panic!() };
+        assert!(matches!(refresh(&http, &token("ghu_old", Some("ghr_busy"), None, &url), UNIX), Refreshed::Unavailable(_)));
+        let Refreshed::Unavailable(why) = refresh(&http, &token("ghu_old", Some("ghr_500"), None, &url), UNIX) else { panic!() };
         assert!(why.contains("answered 500"), "{why}");
         assert_eq!(seen.lock().unwrap().len(), 4);
 
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let Refreshed::Unavailable(why) =
-            refresh(&http, &token("a", Some("ghr_old"), None, &format!("https://127.0.0.1:{closed}/token")), UNIX)
+            refresh(&http, &token("ghu_old", Some("ghr_old"), None, &format!("https://127.0.0.1:{closed}/token")), UNIX)
         else {
             panic!()
         };
         assert!(why.contains("cannot reach"), "{why}");
-        assert!(matches!(refresh(&http, &token("a", None, None, &url), UNIX), Refreshed::Refused(_)));
+        assert!(matches!(refresh(&http, &token("ghu_old", None, None, &url), UNIX), Refreshed::Refused(_)));
+    }
+
+    #[test]
+    fn a_providers_error_never_carries_the_records_tokens_on() {
+        let (port, _) = crate::broker::serve::tests::upstream_server(|_, body| {
+            let rt = field(&form(body), "refresh_token").unwrap_or_default().to_string();
+            let code = if rt.ends_with("busy") { "temporarily_unavailable" } else { "invalid_grant" };
+            json(400, &format!(r#"{{"error":"{code}","error_description":"{rt} for ghu_REALaccess is bad, see t={rt}"}}"#))
+        });
+        let url = format!("https://127.0.0.1:{port}/token");
+        let http = http();
+        for (rt, refused) in [("ghr_REALdead", true), ("ghr_REALbusy", false)] {
+            let why = match refresh(&http, &token("ghu_REALaccess", Some(rt), Some(UNIX), &url), UNIX) {
+                Refreshed::Refused(why) if refused => why,
+                Refreshed::Unavailable(why) if !refused => why,
+                other => panic!("{rt}: {other:?}"),
+            };
+            assert!(!why.contains("REAL") && why.contains("is bad"), "{why}");
+        }
     }
 
     #[test]

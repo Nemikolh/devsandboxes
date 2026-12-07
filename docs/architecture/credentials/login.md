@@ -161,7 +161,9 @@ broker refuses its org routes until `orgs` is set.
 
 Either flow ends in an `OAuthToken` (`TokenSet::into_record`): the
 tokens, `expires_at` and `refresh_expires_at` made absolute in unix
-seconds, the scope granted, and what a refresh needs: `token_url` and the
+seconds (`expires_at` the earlier of `expires_in` and, for a JWT access
+token, its `exp`), the scope granted, an `id_token`'s header and claims when it
+is a JWT (`id_claims`, below), and what a refresh needs: `token_url` and the
 `client_id` used (`--client-id`'s, else the claim's; a claim may name
 none, leaving the app to the home, and then `login` requires
 `--client-id`), and the `body` encoding its refresh is posted in (`form`,
@@ -183,10 +185,14 @@ token's checked expiry, else none), and the claim version recorded
 (`Approve`: a feature's approved, a built-in's through
 `home::record_builtin`). A refused entry leaves the store as it was. A
 brokered login's record is the provider's token set with the claim's
-`brokered.token`, `clientId` and `body` (`json` for `anthropic`, `form`
-for `chatgpt`), the real refresh token included, and an `id_token` that
+`brokered.token`, `clientId` and refresh encoding as its `body` (the
+encoding the home renews it in: `brokered.refreshBody`, else `body`;
+`json` for `anthropic` and for `chatgpt`, whose code exchange is a
+form), the real refresh token included, and an `id_token` that
 is a JWT kept only as its header and claims in JSON text (`id_claims`,
-TOML-safe whatever the claims hold, kept across a renewal); the
+`oauth::id_claims`, TOML-safe whatever the claims hold; a renewal
+whose answer carries a JWT `id_token` replaces them, one without keeps
+them; the token itself is never stored); the
 sandbox's tool gets the instance's phantom and a refresh phantom, whose
 refresh grants the broker answers ([broker](broker.md#refresh)). The
 broker renews the token with the refresh token ahead of expiry, after a

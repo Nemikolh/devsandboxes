@@ -55,10 +55,14 @@ never ships. `is_builtin` answers from the file list, parsed or not.
   (OpenAI's shape: its `usercode` and `poll` endpoints and the
   exchange's `redirectUri`, `claim::Device`); at least one of the two;
   its `token` endpoint and that endpoint's `body` encoding (`json` or
-  `form`), the `account` fields of the token response and the
-  `accountClaims` of its `id_token` (each a path of whole claim names,
-  so a name may hold `.`, `:` or `/`), 1 to 4 in all, naming whose the
-  tokens are, and the `hold` in seconds. Every URL is https, with no
+  `form`), and `refreshBody`, the encoding of the client's refresh there
+  when it isn't `body`'s (the sandbox's refresh is checked in it and the
+  home renews the stored login in it; absent, `body`, and naming
+  `body`'s own encoding is refused, so a claim has one spelling), the
+  `account` fields of the token response and the `accountClaims` of its
+  `id_token` (each a path of whole claim names, so a name may hold `.`,
+  `:` or `/`), 1 to 4 in all, naming whose the tokens are, and the
+  `hold` in seconds. Every URL is https, with no
   query or fragment, on one of the claim's `auth` upstreams, and the
   token, user-code and poll endpoints are three. A field left out leaves
   the canonical form as it was.
@@ -268,8 +272,10 @@ Its routes are read from Codex's source (`rust-v0.174.0`), not from a run.
   endpoint the browser login's code exchange is refused for its
   `redirect_uri` (not the device callback), its API-key token exchange
   (`requested_token=openai-api-key`, which mints a real key) as another
-  grant, and a refresh for its body (Codex's is JSON, the endpoint's
-  `form`). Codex revokes on
+  grant, and a refresh that isn't JSON. Codex's refresh (JSON, with its
+  `refresh_reason`, when its access token's `exp` is within 5 minutes,
+  after a 401, or forced) is answered by the broker
+  ([refresh](broker.md#refresh)). Codex revokes on
   `codex logout` and before every `codex login`, best-effort: a refused
   revoke is logged and the login goes on, so the revoke endpoint needs
   no `never` row and no answer of its own. Codex prints a code
@@ -290,7 +296,8 @@ Its routes are read from Codex's source (`rust-v0.174.0`), not from a run.
   `https://auth.openai.com/api/accounts/deviceauth/usercode`, `poll`
   `https://auth.openai.com/api/accounts/deviceauth/token` and
   `redirectUri` `https://auth.openai.com/deviceauth/callback`; `token`
-  `https://auth.openai.com/oauth/token`, a `form` body; no `account`
+  `https://auth.openai.com/oauth/token`, a `form` body, `refreshBody`
+  `json` (Codex's code exchange is a form, its refresh JSON); no `account`
   fields, `accountClaims` `email` and `https://api.openai.com/auth` →
   `chatgpt_account_id` (the confirmation shows the login's email and
   ChatGPT account); `hold` 300, past Codex's exchange, which sets no
@@ -300,7 +307,14 @@ Its routes are read from Codex's source (`rust-v0.174.0`), not from a run.
   markers are the instance's phantom and its id phantom) and a refresh
   phantom, and writes them to its `auth.json`
   ([brokered login](broker.md#brokered-login)). The record is stored
-  in the `form` encoding.
+  in the `json` encoding, renewed as Codex would renew it. Codex's
+  refresh with the refresh phantom gets fresh JWT phantoms of the
+  current real access token and of the kept id claims (updated from the
+  `id_token` of each renewal), the same refresh phantom and the real
+  token's remaining life: Codex refreshes again only when that real
+  token nears its end, which is when the home renews it. Codex reads
+  every field of a refresh answer as optional and keeps what it had for
+  one missing; an `id_token` there must parse, which a JWT phantom does.
 - **Browser login refused** (`browserRefused`): Codex's browser login
   (`codex login`) opens `https://auth.openai.com/oauth/authorize` with
   the sandbox's own challenge and a `redirect_uri` on its
@@ -352,7 +366,8 @@ verdict it must get): every scoped one is injected, every unnamed one
 refused under `other: deny`, every `never` one refused as `never`, every
 auth host call refused in OAuth's shape naming the hint but the device
 login's user code and poll and the token endpoint, each decided as the
-brokered login's call for its endpoint, a call the start
+brokered login's call for its endpoint (Codex's JSON refresh passing
+the broker's check of its body too), a call the start
 or a turn needs is scoped, the WebSocket handshake (an `upgrade` call)
 refused at head parse with a `400` as the one needed call not served,
 every scoped and `never` route is one some fixture call is, and no

@@ -721,14 +721,18 @@ impl Service {
     ) -> io::Result<bool> {
         let shape = cx.shape.as_ref();
         let named = |r: Refusal| Refusal { credential: cx.credential.clone(), scope: cx.scope.clone(), ..r };
-        let (encoding, what) = match x.endpoint {
-            Endpoint::Token => (x.brokered.body, "a token exchange"),
-            Endpoint::DeviceCode | Endpoint::DevicePoll => (claim::Body::Json, "a device login request"),
+        let content_type = head::header(&head.headers, "content-type");
+        let (encoding, media, what) = match x.endpoint {
+            Endpoint::Token => (exchange::token_encoding(content_type, &x.brokered), exchange::token_media(&x.brokered), "a token exchange"),
+            Endpoint::DeviceCode | Endpoint::DevicePoll => {
+                let json = claim::Body::Json;
+                (exchange::typed(content_type, json).then_some(json), format!("`{}`", json.media_type()), "a device login request")
+            }
         };
         let unread = if head::header(&head.headers, "content-encoding").is_some() {
             Some(format!("{what} with a `Content-Encoding`"))
-        } else if !exchange::typed(head::header(&head.headers, "content-type"), encoding) {
-            Some(format!("{what} that isn't `{}`", encoding.media_type()))
+        } else if encoding.is_none() {
+            Some(format!("{what} that isn't {media}"))
         } else if matches!(head.framing, Framing::Length(n) if n > exchange::MAX_BODY) {
             Some(format!("{what} body over {} bytes", exchange::MAX_BODY))
         } else {
@@ -754,7 +758,8 @@ impl Service {
             self.refuse(conn.get_mut(), &named(r), shape, true, line)?;
             return Ok(false);
         }
-        let redeemed = self.redeem(caller, head, x, state, cx, &body, line);
+        let encoding = encoding.expect("an unread body was refused above");
+        let redeemed = self.redeem(caller, head, x, state, cx, encoding, &body, line);
         let keep = head.keep_alive() && !self.draining();
         let w = conn.get_mut();
         let (status, out) = match redeemed {
@@ -781,7 +786,7 @@ impl Service {
         Ok(keep)
     }
 
-    #[allow(clippy::too_many_arguments, reason = "the request, its decision and the state it was decided on, and its body")]
+    #[allow(clippy::too_many_arguments, reason = "the request, its decision and the state it was decided on, and its body and encoding")]
     fn redeem(
         &self,
         caller: &Caller,
@@ -789,6 +794,7 @@ impl Service {
         x: &policy::Exchange,
         state: &State,
         cx: &Context,
+        encoding: claim::Body,
         body: &[u8],
         line: &mut Line,
     ) -> Result<Redeemed, Refusal> {
@@ -799,7 +805,7 @@ impl Service {
             Endpoint::DevicePoll => return self.device_poll(caller, x, kind, body, line),
             Endpoint::Token => {}
         }
-        let grant = match exchange::check(body, b.body, b, kind)? {
+        let grant = match exchange::check(body, encoding, b, kind)? {
             exchange::Checked::Code(grant) => grant,
             exchange::Checked::Refresh(token) => return self.refresh(caller, x, state, kind, &token, line),
         };
@@ -913,8 +919,7 @@ impl Service {
         let tokens: Vec<String> =
             [Some(&set.access_token), set.refresh_token.as_ref()].into_iter().flatten().map(|t| t.expose().to_string()).collect();
         let record = Record::OAuth(OAuthToken {
-            body: b.body,
-            id_claims: exchange::id_claims(&fields),
+            body: b.refresh_encoding(),
             ..set.into_record(&b.token, &b.client_id, Instance::now())
         });
         let login = home::Login {
@@ -1091,8 +1096,14 @@ impl Service {
         };
         line.verdict = "allow".into();
         line.reason = Some("a refresh, answered with the instance's phantoms".into());
-        let expires_in = t.expires_at.map(|at| at.saturating_sub(now));
-        Ok(Redeemed::Tokens(exchange::refreshed(&x.phantom, token, expires_in, t.scope.as_deref())))
+        let id = state
+            .instances
+            .get(&caller.instance)
+            .filter(|i| i.instance_id == caller.instance_id)
+            .and_then(|i| i.claims.iter().find(|c| c.kind == kind && c.phantom == x.phantom))
+            .and_then(|c| c.minted.get(instance::ID_TOKEN));
+        let minted = exchange::Minted { access: &x.phantom, refresh: Some(token), id: id.map(String::as_str) };
+        Ok(Redeemed::Tokens(exchange::refreshed(&t, &minted, now)))
     }
 
     fn mint_login(

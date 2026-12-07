@@ -114,6 +114,7 @@ mod tests {
         let b = p.brokered.as_ref().expect("Codex's device login is brokered");
         assert!(b.authorize.is_empty() && b.redirect_uri.is_none(), "its browser login isn't");
         assert_eq!((b.client_id.as_str(), b.body), ("app_EMoamEEZ73f0CkXaXp7hrann", claim::Body::Form));
+        assert_eq!(b.refresh_encoding(), claim::Body::Json, "Codex refreshes in JSON, renewed the same way");
         assert_eq!(b.token, "https://auth.openai.com/oauth/token");
         let d = b.device.as_ref().unwrap();
         assert_eq!(

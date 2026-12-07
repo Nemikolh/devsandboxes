@@ -141,6 +141,8 @@ pub struct Brokered {
     pub redirect_uri: Option<String>,
     pub token: String,
     pub body: Body,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_body: Option<Body>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -176,6 +178,10 @@ impl Brokered {
             u if u == d.poll => Some(Endpoint::DevicePoll),
             _ => None,
         }
+    }
+
+    pub fn refresh_encoding(&self) -> Body {
+        self.refresh_body.unwrap_or(self.body)
     }
 
     pub fn url(&self, endpoint: Endpoint) -> &str {
@@ -1134,6 +1140,9 @@ fn brokered(raw: Option<Brokered>, upstreams: &[Upstream]) -> Result<Option<Brok
         check_auth_url(uri, upstreams).context("`brokered.redirectUri`")?;
     }
     check_auth_url(&raw.token, upstreams).context("`brokered.token`")?;
+    if raw.refresh_body == Some(raw.body) {
+        bail!("`brokered.refreshBody` is `body` already: leave it out, a refresh is in `body` by default");
+    }
     if let Some(d) = &raw.device {
         check_auth_url(&d.usercode, upstreams).context("`brokered.device.usercode`")?;
         check_auth_url(&d.poll, upstreams).context("`brokered.device.poll`")?;
@@ -2520,6 +2529,7 @@ mod tests {
                 redirect_uri: Some("https://platform.claude.com/oauth/code/callback".into()),
                 token: "https://platform.claude.com/v1/oauth/token".into(),
                 body: Body::Json,
+                refresh_body: None,
                 account: vec!["account.email_address".into(), "organization.name".into()],
                 account_claims: vec![],
                 hold: 300,
@@ -2540,6 +2550,10 @@ mod tests {
         let c = parse_builtin("example", &with_brokered("hold", json!(60))).unwrap();
         let b = c.pinned.brokered.as_ref().unwrap();
         assert_eq!((b.client_id.as_str(), b.body, b.hold), ("client-1", Body::Form, 60));
+        assert_eq!((b.refresh_body, b.refresh_encoding()), (None, Body::Form), "a refresh is in `body` by default");
+        assert!(!c.canonical().contains("refreshBody"), "absent: the canonical form doesn't change");
+        let split = parse_builtin("example", &with_brokered("refreshBody", json!("json"))).unwrap();
+        assert_eq!(split.pinned.brokered.as_ref().unwrap().refresh_encoding(), Body::Json);
         assert!(c.canonical().contains(r#""brokered":{"clientId":"client-1","#), "{}", c.canonical());
         assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
         assert_ne!(c.version(), without.version(), "adding `brokered` moves the version");
@@ -2551,6 +2565,7 @@ mod tests {
             ("redirectUri", json!("https://auth.example.com/cb")),
             ("token", json!("https://auth.example.com/token")),
             ("body", json!("json")),
+            ("refreshBody", json!("json")),
             ("account", json!(["account.name"])),
             ("hold", json!(61)),
         ] {
@@ -2594,6 +2609,8 @@ mod tests {
             ("token", json!("https://auth.example.com/t#x"), "`brokered.token`: `https://auth.example.com/t#x` has a query or fragment"),
             ("body", json!("xml"), "`brokered`: unknown variant `xml`"),
             ("body", Value::Null, "`brokered`: missing field `body`"),
+            ("refreshBody", json!("xml"), "`brokered`: unknown variant `xml`"),
+            ("refreshBody", json!("form"), "`brokered.refreshBody` is `body` already: leave it out"),
             ("account", json!([]), "`brokered.account`: 1 to 4 fields of the token response"),
             ("account", json!(["a", "b", "c", "d", "e"]), "`brokered.account`: 1 to 4 fields"),
             ("account", json!(["a..b"]), "`brokered.account[0]`: `a..b` isn't a dotted field name"),

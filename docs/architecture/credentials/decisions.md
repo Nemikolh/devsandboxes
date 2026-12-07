@@ -385,19 +385,28 @@ kept in memory for 16 minutes, its clock restarted when its code is
 issued, at most 4 live per instance (a fifth refused before the
 provider is asked), and its code used once; a failed device call is
 answered with its status and at most the provider's plain `error`
-code, and a policy refusal there is a `400`. A refresh grant is answered by the broker, never forwarded: one
-carrying the claim's refresh phantom in this instance's record (by its
-marker, [JWT phantoms](#jwt-phantoms)) gets the same two phantoms back
-with the real access token's remaining life, the home renewing the
-real token first when it is due; another claim's or instance's phantom
-is a `leak` as in an inject slot, and any other token, or a credential
-that no longer holds a login of the claim (a pasted token, removed, its
+code, and a policy refusal there is a `400`. A refresh grant is
+answered by the broker, never forwarded: one in the claim's refresh
+encoding (`refreshBody`, else `body`; a grant in the other encoding is
+refused) carrying the claim's refresh phantom in this instance's record
+(by its marker, [JWT phantoms](#jwt-phantoms)) gets the same refresh
+phantom back, a plain access phantom as it is and a JWT one re-minted
+from the current real token, an id phantom re-minted from the kept id
+claims, and the real access token's remaining life, the home renewing
+the real token first when it is due. The stored login renews in that
+same refresh encoding, a renewal's JWT `id_token` replaces the kept
+claims, and a JWT access token's record expires at the earlier of its
+`exp` and `expires_in`. Another claim's or instance's phantom is a
+`leak` as in an inject slot, and any other token, or a credential that
+no longer holds a login of the claim (a pasted token, removed, its
 renewal refused), is `invalid_grant` naming `devsandbox login` for the
-credential the instance resolves to (the kind when none does). A target a login would be refused for (not
-granted, another kind's) refuses the refresh the same way, before its
-body is read. A provider's error is rebuilt, its
-`invalid_grant` on a recorded flow explained (a link copied by hand, or
-an expired code) in the answer, the log and a desktop notice.
+credential the instance resolves to (the kind when none does). A target
+a login would be refused for (not granted, another kind's) refuses the
+refresh the same way, before its body is read. A provider's error is
+rebuilt, its `invalid_grant` on a recorded flow explained (a link copied
+by hand, or an expired code) in the answer, the log and a desktop
+notice; a renewal's error reaches the sandbox with the record's real
+tokens masked.
 
 - Why: opened as is, its localhost callback was forwarded into the
   container, which then held a code and the verifier to redeem it
@@ -417,11 +426,22 @@ an expired code) in the answer, the log and a desktop notice.
   tool's file must be a phantom: the real one rotates and has one
   holder, the home. So the tool's refresh can't go upstream, and the
   broker answers it: a client keeping its tokens in a file then never
-  has to log in again while the home's login lives. The phantoms stay as
-  they are, since a plain phantom names the claim, not a token, and
-  `expires_in` is the real token's so the client refreshes when the
-  home would renew anyway. `invalid_grant` is what has a client log in
-  again; a lost login must lead there, and the advice names the
+  has to log in again while the home's login lives. A plain phantom
+  stays as it is, since it names the claim, not a token; a JWT phantom
+  is re-minted, since Codex reads its `exp` to decide when to refresh
+  and its claims (a plan) may change with a renewal, with the same
+  marker, so the table never changes. `expires_in` and the access
+  phantom's `exp` are the real token's, so the client refreshes when
+  the home would renew anyway (Codex 5 minutes ahead, inside the
+  home's 10). That holds only if the record is due when the phantom's
+  `exp` nears, so a JWT's record expires by its `exp` when
+  `expires_in` is missing or longer: else the client would refresh
+  again and again, each answer the same nearly spent phantom. The
+  refresh encoding is the client's: Codex's code exchange is a form and
+  its refresh JSON, and the home renews in the encoding OpenAI is known
+  to take from that client. A provider's error text may echo the token
+  it refused, so the record's tokens are masked out of it before it
+  names anything. `invalid_grant` is what has a client log in again; a lost login must lead there, and the advice names the
   credential a login would refill, as an injected call's does. A
   refusal a new login would meet too isn't `invalid_grant`: logging in
   again wouldn't help. A hand-copied link
@@ -452,9 +472,14 @@ an expired code) in the answer, the log and a desktop notice.
   provider's rotated tokens would have to be caught and stored in
   flight, racing the home's own renewal of the same one-holder token);
   minting fresh plain phantoms at each refresh (nothing gains, and every
-  other copy the tool keeps goes stale); answering a refresh without
-  renewing (`expires_in` would then promise a life the real token may
-  not have);
+  other copy the tool keeps goes stale); taking either encoding for
+  either grant (the endpoint takes what its client sends, nothing else);
+  renewing a `chatgpt` login in the code exchange's form (never what
+  Codex sends, so unchecked against OpenAI); a `refreshBody` naming
+  `body`'s own encoding (two spellings of one claim, two versions);
+  answering a refresh without renewing a token that is due
+  (`expires_in` would then promise a life the real token may not
+  have);
   forwarding the callback (the sandbox gets a redeemable
   code); filtering every opened URL for a hidden authorize page (a
   redirector or a look-alike host reaches it anyway, and a printed URL
@@ -484,6 +509,9 @@ an expired code) in the answer, the log and a desktop notice.
   `credentials::home::store_login`, `credentials::instance::InstanceClaim::minted`,
   `broker::device`, `broker::logins::DeviceFlow`, `broker::logins::DEVICE_TTL`,
   `broker::serve::Service::device_poll`, `broker::exchange::answer`,
+  `broker::exchange::refreshed`, `broker::exchange::token_encoding`,
+  `credentials::claim::Brokered::refresh_encoding`,
+  `credentials::oauth::refresh::renewed`,
   `credentials::store::OAuthToken::id_claims`
 
 ## Device login only from a sandbox
@@ -573,8 +601,12 @@ store's lock; otherwise it is refused and nothing stored.
 
 A phantom for a JWT is a JWT: the real token's header and claims as
 they are, but its own `iat` (now) and `exp` (now plus the lifetime its
-caller gives), `nbf` and `jti` dropped, unsigned, with the instance's
-plain phantom for that token as the signature segment. devsandbox never
+caller gives: the real token's remaining life, by its `exp`, else the
+token response's `expires_in`; an id phantom re-minted at a refresh
+from the kept claims, their `exp` less `iat`, else the access
+token's), `nbf` and `jti` dropped, unsigned, with the instance's plain
+phantom for that token as the signature segment. Every exchange and
+every refresh mints it again, with the same marker. devsandbox never
 decodes that segment, so the plain phantom there need only be
 base64url's alphabet, not valid base64url data. The phantom table keeps
 the plain phantoms only, and every lookup of a presented value (an
@@ -595,7 +627,9 @@ signature is the provider's.
   signature, which the phantom lacks. The signature segment is the part
   no client parses, so the marker is never one a client reads, rewrites
   or drops; and a phantom wrapped as a compact JWT is still caught as a
-  leak (any other wrapping is a value of its own, matching nothing).
+  leak (any other wrapping is a value of its own, matching nothing). An
+  id phantom minted from kept claims keeps the id token's span, not its
+  date: their `exp` passes while the login lives.
 - Rejected: a table entry per minted JWT (it grows with every refresh,
   each one a `state.toml` write, and a copy the tool kept is known only
   while its entry is); a phantom signed with a home key (nothing
@@ -605,4 +639,5 @@ signature is the provider's.
 - Code: `credentials::jwt::marker`, `credentials::jwt::phantom`,
   `credentials::jwt::phantom_from`, `credentials::instance::by_phantom`,
   `credentials::instance::looks_like_phantom`, `broker::policy::leaked`,
-  `broker::policy::refresh_holder`, `broker::exchange::answer`
+  `broker::policy::refresh_holder`, `broker::exchange::answer`,
+  `broker::exchange::refreshed`

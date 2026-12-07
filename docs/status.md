@@ -33,15 +33,16 @@ limitation means editing this file in the same commit.
   the home, stored and renewed in the claim's encoding, answered with
   phantoms), and its refresh grants answered by the broker with the
   same phantoms (step 3, first part), and JWT phantoms, known by their
-  signature segment (step 3, second part; nothing mints them yet), and
+  signature segment (step 3, second part), and
   the `chatgpt` provider claim (step 3, third part: Codex's routes, auth
   host refused, its browser login refused naming `codex login
   --device-auth`, `devsandbox login chatgpt` with a pasted access token),
   and Codex's brokered device login (step 3, fourth part: `codex login
   --device-auth` in a sandbox, its handle, code and verifier phantoms,
   confirmed on the home, answered with JWT phantoms of its access and id
-  tokens). Next: its refresh with fresh JWT phantoms, brokered
-  WebSockets, the device-login `Login` variant for `devsandbox login
+  tokens), and its refresh (step 3, fifth part: Codex's JSON refresh
+  answered with fresh JWT phantoms, the login stored and renewed in
+  JSON). Next: brokered WebSockets, the device-login `Login` variant for `devsandbox login
   chatgpt` on the home, and Codex's phantom `auth.json` (step 3).
   → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
 
@@ -456,12 +457,6 @@ is frozen: no new work on it.
   code) and the exchange loses the flow, and that login's poll or
   exchange is refused; log in again.
   → [broker](architecture/credentials/broker.md#brokered-login)
-- Codex's refresh is refused: it posts a JSON `refresh_token` grant to
-  a token endpoint the `chatgpt` claim brokers in `form`, so once its
-  access phantom's `exp` nears (the real token's), Codex can't renew and
-  has to log in again. The home renews a `chatgpt` login's record with
-  a form-encoded refresh, unchecked against OpenAI (Codex sends JSON).
-  → [providers](architecture/credentials/providers.md#chatgpt); `broker::exchange::check`
 - A sandbox can still phish a login: a URL it opens through a redirector
   or a look-alike host, or prints, reaches the provider's authorize page
   with its own challenge, and a code the user completes there is the

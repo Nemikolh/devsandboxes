@@ -127,6 +127,21 @@ fn github_token_replies() {
 }
 
 #[test]
+fn a_jwt_access_tokens_record_expires_at_the_earlier_of_its_exp_and_expires_in() {
+    let access = crate::credentials::jwt::tests::token(serde_json::json!({ "exp": UNIX + 3600 }), "sig");
+    let expires_at = |expires_in: &str| {
+        let body = format!(r#"{{"access_token":"{access}"{expires_in}}}"#);
+        reply(parse_token_reply(200, JSON, body.as_bytes())).ok().unwrap().into_record("https://x/t", "c", UNIX).expires_at
+    };
+    assert_eq!(expires_at(""), Some(UNIX + 3600), "no `expires_in`: the token's own `exp`");
+    assert_eq!(expires_at(r#","expires_in":864000"#), Some(UNIX + 3600), "an `expires_in` past the token's life");
+    assert_eq!(expires_at(r#","expires_in":600"#), Some(UNIX + 600), "a shorter `expires_in`");
+    let no_exp = crate::credentials::jwt::tests::token(serde_json::json!({ "sub": "x" }), "sig");
+    let body = format!(r#"{{"access_token":"{no_exp}"}}"#);
+    assert_eq!(reply(parse_token_reply(200, JSON, body.as_bytes())).ok().unwrap().into_record("https://x/t", "c", UNIX).expires_at, None);
+}
+
+#[test]
 fn rfc6749_replies_and_refusals() {
     let e = reply(parse_token_reply(400, JSON, br#"{"error":"invalid_grant","error_description":"bad\ncode"}"#));
     assert_eq!(e.err().unwrap().to_string(), "invalid_grant (bad\\ncode)", "control characters escaped");

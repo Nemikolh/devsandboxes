@@ -23,8 +23,8 @@ use sha2::{Digest, Sha256};
 use crate::broker::head::{self, Header};
 use crate::broker::upstream::{Body, Request, Upstream};
 use crate::credentials::claim;
-use crate::credentials::jwt::base64url;
-use crate::credentials::store::{OAuthToken, Secret};
+use crate::credentials::jwt::{self, base64url};
+use crate::credentials::store::{IdClaims, OAuthToken, Secret};
 
 const MAX_REPLY: u64 = 64 * 1024;
 
@@ -71,20 +71,23 @@ pub struct TokenSet {
     pub expires_in: Option<u64>,
     pub refresh_token_expires_in: Option<u64>,
     pub scope: Option<String>,
+    pub id_claims: Option<IdClaims>,
 }
 
 impl TokenSet {
     pub fn into_record(self, token_url: &str, client_id: &str, now: u64) -> OAuthToken {
+        let given = self.expires_in.map(|s| now.saturating_add(s));
+        let jwt_exp = jwt::parse(self.access_token.expose()).ok().and_then(|j| j.claims.get("exp")?.as_u64());
         OAuthToken {
+            expires_at: given.into_iter().chain(jwt_exp).min(),
             access_token: self.access_token,
             refresh_token: self.refresh_token,
-            expires_at: self.expires_in.map(|s| now.saturating_add(s)),
             refresh_expires_at: self.refresh_token_expires_in.map(|s| now.saturating_add(s)),
             token_url: token_url.to_string(),
             client_id: client_id.to_string(),
             scope: self.scope,
             body: claim::Body::Form,
-            id_claims: None,
+            id_claims: self.id_claims,
         }
     }
 }
@@ -146,6 +149,14 @@ fn error(map: &Map<String, Value>) -> Option<OAuthError> {
     })
 }
 
+pub fn id_claims(reply: &Map<String, Value>) -> Option<IdClaims> {
+    let jwt = jwt::parse(reply.get("id_token")?.as_str()?).ok()?;
+    Some(IdClaims {
+        header: serde_json::to_string(&jwt.header).ok()?,
+        claims: serde_json::to_string(&jwt.claims).ok()?,
+    })
+}
+
 pub fn parse_token_reply(status: u16, content_type: Option<&str>, body: &[u8]) -> Result<Reply> {
     let map = fields(content_type, body).with_context(|| format!("the token endpoint answered {status}"))?;
     if let Some(e) = error(&map) {
@@ -166,6 +177,7 @@ pub fn parse_token_reply(status: u16, content_type: Option<&str>, body: &[u8]) -
         expires_in: seconds(&map, "expires_in"),
         refresh_token_expires_in: seconds(&map, "refresh_token_expires_in"),
         scope: text(&map, "scope"),
+        id_claims: id_claims(&map),
     }))
 }
 
