@@ -1,7 +1,9 @@
 //! A brokered login's token exchange (docs/architecture/credentials/broker.md,
 //! *Brokered login*), the pure parts `serve` drives. The tool's code
 //! exchange is [`check`]ed strictly: one `authorization_code` grant for the
-//! claim's client and paste callback, nothing else, since a field the broker
+//! claim's client and paste callback, or one `refresh_token` grant for the
+//! claim's client ([`Checked::Refresh`], answered by the broker itself with
+//! [`refreshed`], never forwarded), nothing else, since a field the broker
 //! doesn't know could carry what the provider redeems. Its `code_verifier`
 //! names the recorded flow; [`Grant::swapped`] puts the host's verifier in
 //! its place, the one the code was issued against. A provider's error is
@@ -32,7 +34,17 @@ const AUTHORIZATION_CODE: &str = "authorization_code";
 
 const FIELDS: [&str; 7] = ["grant_type", "code", "redirect_uri", "client_id", "code_verifier", "state", "expires_in"];
 
+const REFRESH_FIELDS: [&str; 4] = ["grant_type", REFRESH_TOKEN, "client_id", "scope"];
+
+const TOKEN_TYPE: &str = "Bearer";
+
 const UNNAMED: &str = "an account the provider didn't name";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Checked {
+    Code(Grant),
+    Refresh(String),
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Grant {
@@ -78,14 +90,34 @@ fn bad(why: impl Into<String>) -> Refusal {
 
 pub fn grant_refused(grant: &str, kind: &str) -> Refusal {
     bad(format!(
-        "a `{}` grant to the `{kind}` claim's token endpoint: only a login's code exchange from the sandbox is brokered, \
-         log in on the home",
+        "a `{}` grant to the `{kind}` claim's token endpoint: only a login's code exchange and its refresh from the \
+         sandbox are brokered, log in on the home",
         printable(grant)
     ))
     .todo(format!("devsandbox login {kind}"))
 }
 
-pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, kind: &str) -> Result<Grant, Refusal> {
+pub fn refresh_refused(login: &str, why: impl Into<String>) -> Refusal {
+    Refusal { oauth_error: Some(INVALID_GRANT), ..bad(why).todo(format!("devsandbox login {login}")) }
+}
+
+fn known(fields: &[(String, Value)], allowed: &[&str]) -> Result<(), Refusal> {
+    for (i, (key, _)) in fields.iter().enumerate() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(bad(format!(
+                "a token exchange with field `{}`: only `{}`",
+                printable(key),
+                allowed.join("`, `")
+            )));
+        }
+        if fields[..i].iter().any(|(k, _)| k == key) {
+            return Err(bad(format!("a token exchange with `{key}` given twice")));
+        }
+    }
+    Ok(())
+}
+
+pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, kind: &str) -> Result<Checked, Refusal> {
     let fields: Vec<(String, Value)> = match encoding {
         Body::Json => match graphql::strict_json(body) {
             Ok(Value::Object(map)) => map.into_iter().collect(),
@@ -103,23 +135,25 @@ pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, kind: &str) -> Re
         Some(Value::String(s)) => Ok(Some(s.as_str())),
         Some(_) => Err(bad(format!("a token exchange whose `{key}` isn't a string"))),
     };
+    let client = |text: Option<&str>| match text == Some(brokered.client_id.as_str()) {
+        true => Ok(()),
+        false => Err(bad(format!("a token exchange whose `client_id` isn't the `{kind}` claim's"))),
+    };
     match text("grant_type")? {
         Some(AUTHORIZATION_CODE) => {}
+        Some(REFRESH_TOKEN) => {
+            known(&fields, &REFRESH_FIELDS)?;
+            let Some(token) = text(REFRESH_TOKEN)?.filter(|t| !t.is_empty()) else {
+                return Err(bad(format!("a token exchange without a `{REFRESH_TOKEN}`")));
+            };
+            client(text("client_id")?)?;
+            text("scope")?;
+            return Ok(Checked::Refresh(token.to_string()));
+        }
         Some(other) => return Err(grant_refused(other, kind)),
         None => return Err(bad("a token exchange without `grant_type`")),
     }
-    for (i, (key, _)) in fields.iter().enumerate() {
-        if !FIELDS.contains(&key.as_str()) {
-            return Err(bad(format!(
-                "a token exchange with field `{}`: only `{}`",
-                printable(key),
-                FIELDS.join("`, `")
-            )));
-        }
-        if fields[..i].iter().any(|(k, _)| k == key) {
-            return Err(bad(format!("a token exchange with `{key}` given twice")));
-        }
-    }
+    known(&fields, &FIELDS)?;
     for key in ["code", "code_verifier"] {
         if text(key)?.is_none_or(str::is_empty) {
             return Err(bad(format!("a token exchange without a `{key}`")));
@@ -131,9 +165,7 @@ pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, kind: &str) -> Re
             brokered.redirect_uri
         )));
     }
-    if text("client_id")? != Some(brokered.client_id.as_str()) {
-        return Err(bad(format!("a token exchange whose `client_id` isn't the `{kind}` claim's")));
-    }
+    client(text("client_id")?)?;
     text("state")?;
     let seconds = match get("expires_in") {
         None => true,
@@ -144,7 +176,21 @@ pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, kind: &str) -> Re
     if !seconds {
         return Err(bad("a token exchange whose `expires_in` isn't a number of seconds"));
     }
-    Ok(Grant { fields, encoding })
+    Ok(Checked::Code(Grant { fields, encoding }))
+}
+
+pub fn refreshed(phantom: &str, refresh: &str, expires_in: Option<u64>, scope: Option<&str>) -> Vec<u8> {
+    let mut reply = Map::new();
+    reply.insert("access_token".into(), Value::String(phantom.to_string()));
+    reply.insert(REFRESH_TOKEN.into(), Value::String(refresh.to_string()));
+    reply.insert("token_type".into(), Value::String(TOKEN_TYPE.to_string()));
+    if let Some(secs) = expires_in {
+        reply.insert("expires_in".into(), Value::from(secs));
+    }
+    if let Some(scope) = scope {
+        reply.insert("scope".into(), Value::String(scope.to_string()));
+    }
+    serde_json::to_vec(&Value::Object(reply)).expect("a JSON object serializes")
 }
 
 pub fn account(reply: &Map<String, Value>, fields: &[String]) -> String {
@@ -264,8 +310,16 @@ mod tests {
         v
     }
 
-    fn checked(v: &Value) -> Result<Grant, Refusal> {
+    fn checked(v: &Value) -> Result<Checked, Refusal> {
         check(&serde_json::to_vec(v).unwrap(), Body::Json, &brokered(), "anthropic")
+    }
+
+    #[track_caller]
+    fn code(checked: Result<Checked, Refusal>) -> Grant {
+        match checked {
+            Ok(Checked::Code(g)) => g,
+            other => panic!("want a code exchange, got {other:?}"),
+        }
     }
 
     #[track_caller]
@@ -277,9 +331,9 @@ mod tests {
 
     #[test]
     fn claude_codes_exchange_passes_with_setup_tokens_expires_in() {
-        let g = checked(&exchange(&[])).unwrap();
+        let g = code(checked(&exchange(&[])));
         assert_eq!(g.verifier(), "sandbox-verifier");
-        checked(&exchange(&[("expires_in", serde_json::json!(31536000))])).unwrap();
+        code(checked(&exchange(&[("expires_in", serde_json::json!(31536000))])));
     }
 
     #[test]
@@ -304,12 +358,79 @@ mod tests {
 
     #[test]
     fn any_other_grant_is_refused_like_the_auth_host() {
-        for grant in ["refresh_token", "urn:ietf:params:oauth:grant-type:device_code", "client_credentials"] {
+        for grant in ["urn:ietf:params:oauth:grant-type:device_code", "client_credentials", "password"] {
             let v = serde_json::json!({ "grant_type": grant, "refresh_token": "sk-ant-ort01-x", "client_id": CLIENT });
             let r = checked(&v).unwrap_err();
             assert!(r.reason.contains(&format!("a `{grant}` grant")), "{r:?}");
             assert_eq!(r.todo.as_deref(), Some("devsandbox login anthropic"));
         }
+    }
+
+    fn refresh(extra: &[(&str, Value)]) -> Value {
+        let mut v = serde_json::json!({
+            "grant_type": "refresh_token",
+            "refresh_token": "sk-ant-oat01-dsbx_refresh",
+            "client_id": CLIENT,
+        });
+        for (k, x) in extra {
+            match x {
+                Value::Null => v.as_object_mut().unwrap().remove(*k),
+                x => v.as_object_mut().unwrap().insert(k.to_string(), x.clone()),
+            };
+        }
+        v
+    }
+
+    #[test]
+    fn claude_codes_refresh_is_checked_and_names_its_token() {
+        let want = Checked::Refresh("sk-ant-oat01-dsbx_refresh".into());
+        assert_eq!(checked(&refresh(&[])).unwrap(), want);
+        let scoped = refresh(&[("scope", "user:profile user:inference".into())]);
+        assert_eq!(checked(&scoped).unwrap(), want, "Claude Code sends its scopes");
+
+        refused(&refresh(&[("refresh_token", Value::Null)]), "without a `refresh_token`");
+        refused(&refresh(&[("refresh_token", "".into())]), "without a `refresh_token`");
+        refused(&refresh(&[("refresh_token", serde_json::json!(7))]), "`refresh_token` isn't a string");
+        refused(&refresh(&[("client_id", "someone-else".into())]), "`client_id`");
+        refused(&refresh(&[("client_id", Value::Null)]), "`client_id`");
+        refused(&refresh(&[("scope", serde_json::json!(["user:inference"]))]), "`scope` isn't a string");
+        refused(&refresh(&[("code", "c".into())]), "field `code`");
+        refused(&refresh(&[("code_verifier", "v".into())]), "field `code_verifier`");
+        refused(&exchange(&[("refresh_token", "r".into())]), "field `refresh_token`");
+
+        let mut b = brokered();
+        b.body = Body::Form;
+        let form = format!("grant_type=refresh_token&refresh_token=r%2B1&client_id={CLIENT}");
+        assert_eq!(check(form.as_bytes(), Body::Form, &b, "x").unwrap(), Checked::Refresh("r+1".into()));
+        let twice = format!("{form}&refresh_token=r2");
+        assert!(check(twice.as_bytes(), Body::Form, &b, "x").unwrap_err().reason.contains("`refresh_token` given twice"));
+    }
+
+    #[test]
+    fn a_refresh_refusal_is_invalid_grant_naming_the_login() {
+        let r = refresh_refused("claude", "gone");
+        assert_eq!((r.status, r.verdict, r.oauth_error), (400, "refused", Some(INVALID_GRANT)));
+        assert_eq!(r.todo.as_deref(), Some("devsandbox login claude"));
+        let (_, body) = r.body(Some(&crate::credentials::claim::Refusal::Oauth {}));
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"], INVALID_GRANT);
+    }
+
+    #[test]
+    fn the_refresh_answer_is_the_phantoms_with_the_real_tokens_life() {
+        let v: Value = serde_json::from_slice(&refreshed("p-access", "p-refresh", Some(3600), Some("user:inference"))).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "access_token": "p-access",
+                "refresh_token": "p-refresh",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "user:inference",
+            })
+        );
+        let v: Value = serde_json::from_slice(&refreshed("p-access", "p-refresh", None, None)).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 3, "{v}");
     }
 
     #[test]
@@ -320,7 +441,7 @@ mod tests {
             "grant_type=authorization_code&code=c%2B1&redirect_uri={}&client_id={CLIENT}&code_verifier=v1&state=s",
             crate::broker::policy::percent_encode(PASTE)
         );
-        let g = check(form.as_bytes(), Body::Form, &b, "x").unwrap();
+        let g = code(check(form.as_bytes(), Body::Form, &b, "x"));
         let sent = oauth::form_decode(std::str::from_utf8(&g.swapped("host-v")).unwrap());
         let keys: Vec<&str> = sent.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["grant_type", "code", "redirect_uri", "client_id", "code_verifier", "state"], "order kept");
@@ -333,7 +454,7 @@ mod tests {
 
     #[test]
     fn the_swap_replaces_only_the_verifier() {
-        let g = checked(&exchange(&[("expires_in", serde_json::json!(60))])).unwrap();
+        let g = code(checked(&exchange(&[("expires_in", serde_json::json!(60))])));
         let sent: Value = serde_json::from_slice(&g.swapped("host-verifier")).unwrap();
         let mut want = exchange(&[("expires_in", serde_json::json!(60))]);
         want["code_verifier"] = "host-verifier".into();

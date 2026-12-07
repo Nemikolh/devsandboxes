@@ -105,9 +105,16 @@ Claude Code's provider (`src/credentials/builtin/anthropic.json`).
   from the sandbox is brokered: its code exchange to
   `platform.claude.com/v1/oauth/token` goes through the broker with the
   host's verifier and the home's confirmation
-  ([brokered login](broker.md#brokered-login)). A token refresh, and
-  every other request there, is refused in OAuth's shape, naming
-  `devsandbox login anthropic`. The revoke endpoint is on
+  ([brokered login](broker.md#brokered-login)). Claude Code's refresh
+  there with the instance's refresh phantom is answered by the broker
+  with the same phantoms, the home renewing the real token behind them
+  ([refresh](broker.md#refresh)). Any other refresh is refused as
+  `invalid_grant` naming `devsandbox login <credential>` (the credential
+  the instance resolves to, else `anthropic`), and another claim's or
+  instance's phantom as a `leak` naming nothing to do. Every other
+  request there, another grant included, is refused in OAuth's shape
+  naming `devsandbox login anthropic`; a malformed exchange or refresh
+  body names only the field. The revoke endpoint is on
   `platform.claude.com`, so it is refused as an auth host and needs no
   `never` row.
 - **Pass**: `GET platform.claude.com/v1/oauth/hello`, forwarded
@@ -151,7 +158,8 @@ Claude Code's provider (`src/credentials/builtin/anthropic.json`).
   host's challenge and the paste `redirectUri`, or refuses it, and the
   broker makes the code exchange with the host's verifier, holding the
   tokens up to 5 minutes for the home's confirmation, then answers
-  Claude Code with the instance's phantom and a refresh phantom
+  Claude Code with the instance's phantom and a refresh phantom, whose
+  refresh grants it answers itself
   ([brokered login](broker.md#brokered-login)). The confirmation shows
   the login's email and organization name as its account.
 - **Scopes** (all on `api.anthropic.com`):
@@ -201,7 +209,8 @@ in its binary, each with the verdict it must get): every scoped one is
 injected, every unnamed one refused under `other: deny`,
 `create_api_key` refused as `never`, every auth host call refused in
 OAuth's shape but the token endpoint, brokered as the login's exchange
-(a refresh grant to it is refused by the exchange's body check), the
+(a refresh grant to it is the broker's to answer, after the body is
+read), the
 hello probe forwarded uninjected without the phantom
 and refused as a leak with it, a call a turn needs is scoped or passed,
 every scoped or passed route is one some fixture call needs, and no

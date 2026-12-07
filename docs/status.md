@@ -31,8 +31,9 @@ limitation means editing this file in the same commit.
   brokered login for `anthropic` (step 2: the opener's rewrite and recorded flows,
   the login request, the exchange with the host's verifier, confirmed on
   the home, stored and renewed in the claim's encoding, answered with
-  phantoms). Next: `chatgpt`, JWT phantoms and refresh grants answered by
-  the broker (step 3).
+  phantoms), and its refresh grants answered by the broker with the
+  same phantoms (step 3, first part). Next: `chatgpt`, JWT phantoms and
+  `chatgpt`'s refresh (step 3).
   → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
 
 
@@ -451,13 +452,6 @@ is frozen: no new work on it.
   sandbox's to redeem; only `devsandbox login <kind>` keeps the front
   channel off the sandbox.
   → [broker](architecture/credentials/broker.md#brokered-login); `broker::logins::rewrite`
-- A brokered login answers a refresh phantom, but refresh grants aren't
-  brokered yet (refused): a client keeping its tokens in a file (Claude
-  Code's `.credentials.json`) must log in again when its access token
-  expires (Claude Code wired by `CLAUDE_CODE_OAUTH_TOKEN` never
-  refreshes), while the home keeps the real refresh token and renews the
-  real access token behind the phantom.
-  → [broker](architecture/credentials/broker.md#brokered-login); `broker::exchange::check`
 - A Console login brokered from Claude Code isn't usable: its API key
   comes from `create_api_key`, a `never` route of the `anthropic` claim;
   only a claude.ai login is.

@@ -82,10 +82,12 @@ path: a request to one with no query and no body is forwarded
 uninjected when no slot holds the claim's phantom, a `leak` when one
 does; with a query or a body it is refused like the rest. And the one
 brokered route: a `POST` with no query to the claim's pinned
-`brokered.token`, which the broker exchanges itself, only as an
+`brokered.token`, which the broker exchanges itself as an
 `authorization_code` grant whose verifier names a flow the host
-recorded ([Brokered login](#brokered-login)); any other grant there,
-`refresh_token` included, is refused the same way.
+recorded, or answers itself as a `refresh_token` grant carrying the
+instance's refresh phantom, never forwarded
+([Brokered login](#brokered-login)); any other grant there, or a
+refresh with any other token, is refused the same way.
 
 - Why: a token exchange carries no phantom in an inject slot, so before
   this it went upstream uninjected, and a code redeemed there put a real
@@ -98,10 +100,12 @@ recorded ([Brokered login](#brokered-login)); any other grant there,
   exists for a client's connectivity probe: Claude Code's first start
   needs a `200` from `platform.claude.com/v1/oauth/hello` or exits; a
   bodiless read of a fixed path carries no grant. The exchange is the
-  one grant the broker can make safe: the code is bound to the host's
-  verifier and the tokens come back to the home, not the sandbox; a
-  refresh, a device poll or a revoke from the sandbox has no such pair
-  and stays closed, as does whatever a provider adds.
+  one grant the broker can make safe by forwarding: the code is bound to
+  the host's verifier and the tokens come back to the home, not the
+  sandbox. A refresh is safe only unforwarded: the sandbox holds a
+  phantom, the home the real token. A device poll or a revoke from the
+  sandbox has no such pair and stays closed, as does whatever a provider
+  adds.
 - Rejected: forwarding phantom-less auth requests as uninjected ones are
   (the sandbox would hold redeemable tokens); refusing in the claim's own
   shape (an Anthropic or JSON error from a token endpoint is one no OAuth
@@ -348,7 +352,17 @@ provider named), stored before the tool is answered, and the tool gets
 the token response with the instance's phantom for the access token, a
 refresh phantom of its own for the refresh token (minted then, kept on
 the instance's claim, replaced at a re-login, never injected) and no id
-token. A provider's error is rebuilt, its
+token. A refresh grant is answered by the broker, never forwarded: one
+carrying exactly the claim's refresh phantom in this instance's record
+gets the same two phantoms back with the real access token's remaining
+life, the home renewing the real token first when it is due; another
+claim's or instance's phantom is a `leak` as in an inject slot, and any
+other token, or a credential that no longer holds a login of the claim
+(a pasted token, removed, its renewal refused), is `invalid_grant`
+naming `devsandbox login` for the credential the instance resolves to
+(the kind when none does). A target a login would be refused for (not
+granted, another kind's) refuses the refresh the same way, before its
+body is read. A provider's error is rebuilt, its
 `invalid_grant` on a recorded flow explained (a link copied by hand, or
 an expired code) in the answer, the log and a desktop notice.
 
@@ -368,7 +382,16 @@ an expired code) in the answer, the log and a desktop notice.
   answer is rebuilt from the provider's JSON so a field the broker
   doesn't know passes, but no real token does. A refresh token in the
   tool's file must be a phantom: the real one rotates and has one
-  holder, the home. A hand-copied link
+  holder, the home. So the tool's refresh can't go upstream, and the
+  broker answers it: a client keeping its tokens in a file then never
+  has to log in again while the home's login lives. The phantoms stay as
+  they are, since a plain phantom names the claim, not a token, and
+  `expires_in` is the real token's so the client refreshes when the
+  home would renew anyway. `invalid_grant` is what has a client log in
+  again; a lost login must lead there, and the advice names the
+  credential a login would refill, as an injected call's does. A
+  refusal a new login would meet too isn't `invalid_grant`: logging in
+  again wouldn't help. A hand-copied link
   carries the recorded challenge too, so `invalid_grant` is the first
   point the two differ, and Claude Code prints no `error_description`:
   the home has to say it.
@@ -379,6 +402,13 @@ an expired code) in the answer, the log and a desktop notice.
   omitting `refresh_token` (a client may then never refresh, nor know
   it should log in again); a refresh phantom equal to the access phantom
   (a refresh grant couldn't be told apart from a leaked access token);
+  forwarding a refresh with the real refresh token swapped in (the
+  provider's rotated tokens would have to be caught and stored in
+  flight, racing the home's own renewal of the same one-holder token);
+  minting fresh plain phantoms at each refresh (nothing gains, and every
+  other copy the tool keeps goes stale); answering a refresh without
+  renewing (`expires_in` would then promise a life the real token may
+  not have);
   forwarding the callback (the sandbox gets a redeemable
   code); filtering every opened URL for a hidden authorize page (a
   redirector or a look-alike host reaches it anyway, and a printed URL
@@ -394,6 +424,8 @@ an expired code) in the answer, the log and a desktop notice.
   `broker::logins::Flow`, `broker::logins::FLOW_TTL`,
   `broker::logins::MAX_FLOWS_PER_INSTANCE`, `open::prepare`,
   `serve::opens::send`, `broker::exchange`, `broker::serve::Service::redeem`,
+  `broker::serve::Service::refresh`, `broker::policy::refresh_holder`,
+  `credentials::oauth::refresh::Renewer::current`,
   `credentials::home::store_login`, `credentials::instance::InstanceClaim::minted`
 
 ## Login requests

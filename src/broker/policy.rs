@@ -795,14 +795,14 @@ fn exchange(
             match home.get(&name) {
                 Some(e) if e.kind != kind => {
                     return Err(Refusal::refused(format!(
-                        "a `{kind}` login from the sandbox would make credential `{name}`, which is a `{}` credential: {instead}",
+                        "a `{kind}` login or refresh from the sandbox is for credential `{name}`, which is a `{}` credential: {instead}",
                         e.kind
                     )));
                 }
                 Some(_) => {
                     let to = profile.map_or("instances without a profile".to_string(), |p| format!("profile `{p}`"));
                     return Err(Refusal::refused(format!(
-                        "a `{kind}` login from the sandbox would make credential `{name}`, which exists and isn't granted to {to}: \
+                        "a `{kind}` login or refresh from the sandbox is for credential `{name}`, which exists and isn't granted to {to}: \
                          grant it (`profiles` of [{name}] in credentials.toml) {instead}"
                     )));
                 }
@@ -1333,17 +1333,58 @@ fn leaked(
                 format!("the `{}` claim's phantom was sent to {to}", other.kind),
             ));
         }
-        let foreign = state
-            .instances
-            .values()
-            .filter(|i| i.instance_id != inst.instance_id)
-            .any(|i| i.claims.iter().any(|c| c.phantoms().any(|p| p == v)));
-        if foreign {
+        if foreign(state, inst, v) {
             cx.phantom = Some(Phantom::Foreign);
-            return Err(Refusal::new(403, "leak", "another instance's phantom was sent from this one"));
+            return Err(foreign_leak());
         }
     }
     Ok(())
+}
+
+fn foreign(state: &State, inst: &Instance, v: &str) -> bool {
+    state
+        .instances
+        .values()
+        .filter(|i| i.instance_id != inst.instance_id)
+        .any(|i| i.claims.iter().any(|c| c.phantoms().any(|p| p == v)))
+}
+
+fn foreign_leak() -> Refusal {
+    Refusal::new(403, "leak", "another instance's phantom was sent from this one")
+}
+
+pub fn refresh_holder(
+    state: &State,
+    caller: &Caller,
+    kind: &str,
+    phantom: &str,
+    login: &str,
+    token: &str,
+) -> (Option<Phantom>, Result<(), Refusal>) {
+    let to = format!("the `{kind}` claim's token endpoint");
+    let inst = state.instances.get(&caller.instance).filter(|i| i.instance_id == caller.instance_id);
+    let Some((inst, own)) = inst.and_then(|i| Some((i, i.claims.iter().find(|c| c.kind == kind && c.phantom == phantom)?))) else {
+        return (None, Err(exchange::refresh_refused(login, format!("a refresh for a `{kind}` claim this instance no longer holds"))));
+    };
+    if own.minted.get(instance::REFRESH_TOKEN).is_some_and(|r| r == token) {
+        return (Some(Phantom::Own), Ok(()));
+    }
+    if own.phantoms().any(|p| p == token) {
+        let why = format!("a refresh with a `{kind}` phantom that isn't its refresh phantom");
+        return (Some(Phantom::Own), Err(exchange::refresh_refused(login, why)));
+    }
+    if let Some(other) = instance::by_phantom(&inst.claims, token) {
+        let why = format!("the `{}` claim's phantom was sent to {to}", other.kind);
+        return (Some(Phantom::OtherClaim), Err(Refusal::new(400, "leak", why)));
+    }
+    if foreign(state, inst, token) {
+        return (Some(Phantom::Foreign), Err(Refusal { status: 400, ..foreign_leak() }));
+    }
+    let why = format!(
+        "a refresh token that isn't this instance's `{kind}` refresh phantom (none was minted, a later login replaced it, \
+         or it is a real token): log in again"
+    );
+    (None, Err(exchange::refresh_refused(login, why)))
 }
 
 fn slot_name(s: &Slot) -> String {

@@ -1216,6 +1216,208 @@ fn a_login_whose_refresh_phantom_cant_be_recorded_is_stored_and_answered_without
     assert!(reason.starts_with("stored as credential `anthropic`; answered without a refresh token"), "{reason}");
 }
 
+const CLAUDE_CLIENT: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const RENEWED_ACCESS: &str = "sk-ant-oat01-REALrenewed";
+const RENEWED_REFRESH: &str = "sk-ant-ort01-REALrenewed";
+
+fn renewing_endpoint(head: &str, body: &[u8]) -> Vec<u8> {
+    let sent: Value = serde_json::from_slice(body).unwrap();
+    if sent["grant_type"] != "refresh_token" {
+        return token_endpoint(head, body);
+    }
+    if sent["refresh_token"] != REAL_REFRESH {
+        return json(400, r#"{"error":"invalid_grant","error_description":"Refresh token not found or invalid"}"#);
+    }
+    json(
+        200,
+        &format!(r#"{{"access_token":"{RENEWED_ACCESS}","refresh_token":"{RENEWED_REFRESH}","expires_in":28800,"scope":"user:inference","token_type":"Bearer"}}"#),
+    )
+}
+
+fn refresh_call(rig: &Rig, token: &str) -> Answer {
+    let body = serde_json::json!({
+        "grant_type": "refresh_token",
+        "refresh_token": token,
+        "client_id": CLAUDE_CLIENT,
+        "scope": "user:profile user:inference",
+    });
+    let mut c = rig.intercept_to("platform.claude.com", 443, Some("platform.claude.com"), &[b"http/1.1"]).unwrap();
+    c.call("POST", TOKEN_PATH, "Content-Type: application/json\r\n", &serde_json::to_vec(&body).unwrap())
+}
+
+fn claude_home() -> Home {
+    Home::from([("claude".to_string(), home::Entry::new("anthropic", Some(vec!["work".into()])))])
+}
+
+fn login_record(rig: &Rig, port: u16, refresh: &str, expires_at: u64) {
+    let rec = OAuthToken {
+        access_token: Secret::new(REAL_ACCESS.into()),
+        refresh_token: Some(Secret::new(refresh.into())),
+        expires_at: Some(expires_at),
+        refresh_expires_at: None,
+        token_url: format!("https://127.0.0.1:{port}{TOKEN_PATH}"),
+        client_id: CLAUDE_CLIENT.into(),
+        scope: Some("user:inference".into()),
+        body: crate::credentials::claim::Body::Json,
+    };
+    Store::in_data(&rig.dir.join("data")).put("claude", &Record::OAuth(rec)).unwrap();
+}
+
+#[track_caller]
+fn no_phantom_reached(seen: &Seen) {
+    for (head, body) in seen.lock().unwrap().iter() {
+        let text = format!("{head}{}", String::from_utf8_lossy(body));
+        assert!(!text.contains("dsbx_"), "a phantom reached the token endpoint: {text}");
+    }
+}
+
+#[test]
+fn a_refresh_with_the_refresh_phantom_is_answered_by_the_broker_and_the_home_renews_behind_it() {
+    let (port, seen) = upstream_server(renewing_endpoint);
+    let (rig, _) = login_rig("refresh-answered", port, claude_home());
+    opened_flow(&rig);
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+    });
+    let login = exchange_call(&rig, "the-code").json();
+    approver.join().unwrap();
+    let refresh = login["refresh_token"].as_str().unwrap().to_string();
+    assert_eq!(seen.lock().unwrap().len(), 1, "the code exchange");
+
+    let phantoms = |v: &Value| {
+        assert_eq!((v["access_token"].as_str(), v["refresh_token"].as_str()), (Some(CLAUDE_PHANTOM), Some(refresh.as_str())), "{v}");
+        assert_eq!((v["token_type"].as_str(), v["scope"].as_str()), (Some("Bearer"), Some("user:inference")), "{v}");
+        let life = v["expires_in"].as_u64().unwrap();
+        assert!((28700..=28800).contains(&life), "the real token's remaining life: {v}");
+    };
+    let a = refresh_call(&rig, &refresh);
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!((a.header("content-type"), a.header("cache-control")), (Some("application/json"), Some("no-store")));
+    phantoms(&a.json());
+    assert_eq!(seen.lock().unwrap().len(), 1, "a live real token: nothing reaches the token endpoint");
+
+    login_record(&rig, port, REAL_REFRESH, 1);
+    let a = refresh_call(&rig, &refresh);
+    assert_eq!(a.status, 200, "{a:?}");
+    phantoms(&a.json());
+    assert!(!String::from_utf8_lossy(&a.body).contains("REAL"), "{a:?}");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "the home renewed the expired real token");
+        let (head, body) = &seen[1];
+        assert!(head.contains("\r\nContent-Type: application/json\r\n"), "in the record's encoding: {head}");
+        let sent: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(sent, serde_json::json!({"grant_type": "refresh_token", "refresh_token": REAL_REFRESH, "client_id": CLAUDE_CLIENT}));
+    }
+    no_phantom_reached(&seen);
+    let Some(Record::OAuth(t)) = Store::in_data(&rig.dir.join("data")).get("claude").unwrap() else { panic!("an OAuth record") };
+    assert_eq!((t.access_token.expose(), t.refresh_token.as_ref().map(Secret::expose)), (RENEWED_ACCESS, Some(RENEWED_REFRESH)));
+    assert_eq!(minted(&rig), BTreeMap::from([("refresh_token".to_string(), refresh.clone())]), "the phantoms stay");
+
+    let a = refresh_call(&rig, &refresh);
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(seen.lock().unwrap().len(), 2, "renewed once");
+
+    let log = rig.log(4);
+    let text = serde_json::to_string(&log).unwrap();
+    no_secrets_in(&text);
+    for s in [RENEWED_ACCESS, RENEWED_REFRESH, refresh.as_str()] {
+        assert!(!text.contains(s), "{s} in {text}");
+    }
+    let refreshes = &log[1..];
+    for l in refreshes {
+        assert_eq!((l["verdict"].as_str(), l["credential"].as_str(), l["scope"].as_str()), (Some("allow"), Some("claude"), Some("login")), "{l}");
+        assert_eq!((l["status"].as_u64(), l["phantom"].as_str()), (Some(200), Some("own")), "{l}");
+        assert!(l["reason"].as_str().unwrap().starts_with("a refresh"), "{l}");
+    }
+    let renewed: Vec<bool> = refreshes.iter().map(|l| l["refreshed"].as_bool().unwrap_or(false)).collect();
+    assert_eq!(renewed, [false, true, false]);
+}
+
+#[test]
+fn a_refresh_with_anything_but_the_refresh_phantom_or_a_lost_login_is_refused_and_never_forwarded() {
+    let (port, seen) = upstream_server(renewing_endpoint);
+    let (rig, _) = login_rig("refresh-refused", port, claude_home());
+    let claim = crate::credentials::builtin::by_kind("anthropic").unwrap().clone();
+    State::update_at(&rig.dir.join("data/state.toml"), |s| {
+        s.instances.get_mut("web-1").unwrap().claims[0].minted.insert("refresh_token".into(), "sk-ant-oat01-dsbx_refresh".into());
+        let mut other = crate::broker::policy::tests::claims(std::slice::from_ref(&claim), &["sk-ant-oat01-dsbx_foreign"]);
+        other[0].minted.insert("refresh_token".into(), "sk-ant-oat01-dsbx_foreignrefresh".into());
+        s.instances.insert("other".into(), crate::broker::policy::tests::instance("other", other));
+        Ok(())
+    })
+    .unwrap();
+    login_record(&rig, port, REAL_REFRESH, Instance::now() + 28800);
+
+    #[track_caller]
+    fn refused(a: &Answer, error: &str, wants: &str) {
+        assert_eq!(a.status, 400, "{a:?}");
+        let v = a.json();
+        assert_eq!(v["error"], error, "{v}");
+        let d = v["error_description"].as_str().unwrap();
+        assert!(d.contains(wants), "{wants:?} not in {d:?}");
+    }
+    let unknown = "isn't this instance's `anthropic` refresh phantom";
+    refused(&refresh_call(&rig, REAL_REFRESH), "invalid_grant", unknown);
+    refused(&refresh_call(&rig, "sk-ant-oat01-dsbx_made_up"), "invalid_grant", unknown);
+    let a = refresh_call(&rig, CLAUDE_PHANTOM);
+    refused(&a, "invalid_grant", "isn't its refresh phantom");
+    assert_eq!(a.json()["devsandbox"]["do"], "devsandbox login claude", "the credential the instance resolves to");
+    refused(&refresh_call(&rig, "sk-ant-oat01-dsbx_foreign"), "unauthorized_client", "another instance's phantom");
+    refused(&refresh_call(&rig, "sk-ant-oat01-dsbx_foreignrefresh"), "unauthorized_client", "another instance's phantom");
+    assert_eq!(refresh_call(&rig, "sk-ant-oat01-dsbx_refresh").status, 200, "the instance's own refresh phantom passes");
+    assert!(seen.lock().unwrap().is_empty(), "nothing reached the token endpoint");
+
+    login_record(&rig, port, "sk-ant-ort01-REALdead", 1);
+    refused(&refresh_call(&rig, "sk-ant-oat01-dsbx_refresh"), "invalid_grant", "renewing credential `claude`'s token was refused");
+    assert_eq!(seen.lock().unwrap().len(), 1, "the home's own renewal, with the real token");
+    no_phantom_reached(&seen);
+
+    let data = rig.dir.join("data");
+    let live_but = |edit: &dyn Fn(&mut OAuthToken)| {
+        login_record(&rig, port, REAL_REFRESH, Instance::now() + 28800);
+        let Some(Record::OAuth(mut t)) = Store::in_data(&data).get("claude").unwrap() else { unreachable!() };
+        edit(&mut t);
+        Store::in_data(&data).put("claude", &Record::OAuth(t)).unwrap();
+    };
+    live_but(&|t| t.client_id = "another-client".into());
+    refused(&refresh_call(&rig, "sk-ant-oat01-dsbx_refresh"), "invalid_grant", "no longer holds the `anthropic` login");
+    live_but(&|t| t.refresh_token = None);
+    refused(&refresh_call(&rig, "sk-ant-oat01-dsbx_refresh"), "invalid_grant", "no longer holds the `anthropic` login");
+    live_but(&|_| {});
+    assert_eq!(refresh_call(&rig, "sk-ant-oat01-dsbx_refresh").status, 200, "the same login unedited passes");
+
+    Store::in_data(&data).put("claude", &Record::token(Secret::new("sk-ant-oat01-pasted".into()))).unwrap();
+    refused(&refresh_call(&rig, "sk-ant-oat01-dsbx_refresh"), "invalid_grant", "no longer holds the `anthropic` login");
+    Store::in_data(&data).remove("claude").unwrap();
+    refused(&refresh_call(&rig, "sk-ant-oat01-dsbx_refresh"), "invalid_grant", "holds no secret any more");
+    let ungranted = Home::from([("anthropic".to_string(), home::Entry::new("anthropic", Some(vec!["personal".into()])))]);
+    std::fs::write(home::path(&data), home::serialize(&ungranted).unwrap()).unwrap();
+    let a = refresh_call(&rig, "sk-ant-oat01-dsbx_refresh");
+    assert_eq!((a.status, a.json()["error"].as_str()), (403, Some("unauthorized_client")), "refused as its login would be: {a:?}");
+    let d = a.json()["error_description"].as_str().unwrap().to_string();
+    assert!(d.contains("login or refresh from the sandbox is for credential `anthropic`, which exists and isn't granted to profile `work`"), "{d}");
+    std::fs::write(home::path(&data), home::serialize(&Home::new()).unwrap()).unwrap();
+    let a = refresh_call(&rig, "sk-ant-oat01-dsbx_refresh");
+    refused(&a, "invalid_grant", "no credential `anthropic` is on the home");
+    assert_eq!(a.json()["devsandbox"]["do"], "devsandbox login anthropic", "none resolves: the kind");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    let log = rig.log(14);
+    let text = serde_json::to_string(&log).unwrap();
+    no_secrets_in(&text);
+    assert!(!text.contains("dsbx_"), "{text}");
+    let phantoms: Vec<Option<&str>> = log.iter().map(|l| l["phantom"].as_str()).collect();
+    assert_eq!(
+        phantoms[..6],
+        [None, None, Some("own"), Some("foreign"), Some("foreign"), Some("own")],
+        "marked as in an inject slot"
+    );
+    assert_eq!(log[3]["verdict"], "leak");
+}
+
 #[test]
 fn a_new_brokered_login_is_named_on_the_home_or_denied_with_nothing_stored() {
     let (port, _) = upstream_server(token_endpoint);
@@ -1284,7 +1486,8 @@ fn an_exchange_with_no_recorded_flow_is_refused_and_never_forwarded() {
     assert_eq!(shown.lock().unwrap().len(), 1, "coalesced per instance");
     let refresh = br#"{"grant_type":"refresh_token","refresh_token":"sk-ant-ort01-x","client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e"}"#;
     let a = c.call("POST", TOKEN_PATH, "Content-Type: application/json\r\n", refresh);
-    assert!(a.json()["error_description"].as_str().unwrap().contains("a `refresh_token` grant"), "{a:?}");
+    assert_eq!(a.json()["error"], "invalid_grant", "{a:?}");
+    assert!(a.json()["error_description"].as_str().unwrap().contains("isn't this instance's `anthropic` refresh phantom"), "{a:?}");
     let a = c.call("POST", TOKEN_PATH, "Content-Type: text/plain\r\n", &code_exchange("the-code"));
     assert!(a.json()["error_description"].as_str().unwrap().contains("isn't `application/json`"), "{a:?}");
     assert!(seen.lock().unwrap().is_empty(), "the token endpoint is never called");

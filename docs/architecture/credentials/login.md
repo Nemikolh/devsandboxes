@@ -184,8 +184,10 @@ token's checked expiry, else none), and the claim version recorded
 brokered login's record is the provider's token set with the claim's
 `brokered.token`, `clientId` and `body` (`json` for `anthropic`), the
 real refresh token included; the
-sandbox's tool gets the instance's phantom and no refresh token. The broker renews the token with the refresh token
-ahead of expiry and after a 401, storing a rotated refresh token with it
+sandbox's tool gets the instance's phantom and a refresh phantom, whose
+refresh grants the broker answers ([broker](broker.md#refresh)). The
+broker renews the token with the refresh token ahead of expiry, after a
+401 and at such a refresh, storing a rotated refresh token with it
 ([broker](broker.md#renewal), `oauth::refresh`).
 
 A token with neither `expires_in` nor a refresh token (gh's own OAuth

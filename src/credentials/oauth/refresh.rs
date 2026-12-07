@@ -101,13 +101,17 @@ impl Renewer {
     }
 
     pub fn token(&self, name: &str, now: u64, refresh: &dyn Fn(&OAuthToken) -> Refreshed) -> Result<Fresh, Failure> {
+        self.current(name, now, refresh).map(|(rec, refreshed)| fresh(&rec, refreshed))
+    }
+
+    pub fn current(&self, name: &str, now: u64, refresh: &dyn Fn(&OAuthToken) -> Refreshed) -> Result<(Record, bool), Failure> {
         match Store::in_data(&self.data).get(name) {
             Err(e) => Err(self.store_failure(name, &e, now)),
             Ok(None) => Err(Failure::Missing),
             Ok(Some(Record::OAuth(t))) if due(&t, now) && t.refresh_token.is_some() => {
-                self.renew(name, now, refresh, None).and_then(|f| f.ok_or(Failure::Missing))
+                self.renew(name, now, refresh, None).and_then(|r| r.ok_or(Failure::Missing))
             }
-            Ok(Some(r)) => Ok(fresh(&r, false)),
+            Ok(Some(r)) => Ok((r, false)),
         }
     }
 
@@ -118,7 +122,7 @@ impl Renewer {
         now: u64,
         refresh: &dyn Fn(&OAuthToken) -> Refreshed,
     ) -> Result<Option<Fresh>, Failure> {
-        self.renew(name, now, refresh, Some(used))
+        Ok(self.renew(name, now, refresh, Some(used))?.map(|(rec, refreshed)| fresh(&rec, refreshed)))
     }
 
     fn renew(
@@ -127,30 +131,29 @@ impl Renewer {
         now: u64,
         refresh: &dyn Fn(&OAuthToken) -> Refreshed,
         after_401: Option<&Secret>,
-    ) -> Result<Option<Fresh>, Failure> {
+    ) -> Result<Option<(Record, bool)>, Failure> {
         let flight = self.flight(name);
         let mut last = flight.lock().unwrap_or_else(PoisonError::into_inner);
         let recent = last.is_some_and(|at| now < at.saturating_add(RECENT));
         let out = Store::in_data(&self.data).renew(name, |rec| {
             let Some(rec) = rec else { return (None, Err(Failure::Missing)) };
-            let current = fresh(rec, false);
-            let keep = |current: Fresh| (None, Ok(after_401.is_none().then_some(current)));
+            let keep = || (None, Ok(after_401.is_none().then(|| (rec.clone(), false))));
             let t = match rec {
                 Record::OAuth(t) if t.refresh_token.is_some() => t,
-                _ => return keep(current),
+                _ => return keep(),
             };
             let wanted = match after_401 {
                 None => due(t, now),
-                Some(used) if t.access_token != *used => return (None, Ok(Some(current))),
+                Some(used) if t.access_token != *used => return (None, Ok(Some((rec.clone(), false)))),
                 Some(_) => !recent,
             };
             if !wanted {
-                return keep(current);
+                return keep();
             }
             match refresh(t) {
                 Refreshed::Token(new) => {
                     let rec = Record::OAuth(new);
-                    (Some(rec.clone()), Ok(Some(fresh(&rec, true))))
+                    (Some(rec.clone()), Ok(Some((rec, true))))
                 }
                 Refreshed::Refused(why) => (None, Err(Failure::Refused(why))),
                 Refreshed::Unavailable(why) => (None, Err(Failure::Unavailable(why))),
@@ -158,10 +161,10 @@ impl Renewer {
         });
         match out {
             Err(e) => Err(self.store_failure(name, &e, now)),
-            Ok(Ok(Some(f))) if f.refreshed => {
+            Ok(Ok(Some((rec, true)))) => {
                 *last = Some(now);
                 let _ = home::clear_broken(&home::path(&self.data), name);
-                Ok(Some(f))
+                Ok(Some((rec, true)))
             }
             Ok(Err(Failure::Refused(why))) => {
                 self.mark_broken(name, format!("its refresh was refused: {why}"), now);
@@ -379,6 +382,8 @@ mod tests {
         assert_eq!((t.expires_at, t.refresh_expires_at), (Some(UNIX + 20 + 28800), Some(UNIX + 20 + 15897600)));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!rig.renewer.token("gh", UNIX + 30, &call).unwrap().refreshed);
+        let (Record::OAuth(current), false) = rig.renewer.current("gh", UNIX + 30, &call).unwrap() else { panic!("the stored login") };
+        assert_eq!((current.access_token.expose(), current.expires_at), ("ghu_live", Some(UNIX + 20 + 28800)), "the whole record");
         assert_eq!(rig.renewer.token("nope", UNIX, &call).unwrap_err(), Failure::Missing);
     }
 

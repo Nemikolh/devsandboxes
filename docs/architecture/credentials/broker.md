@@ -20,7 +20,7 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 `Intercepted`, `intercept_claim`,
 `Sources`, `Outcome`, `Action`, `Injection`, `Phantom`, `inject`,
 `strip`, `fence_of`, `fence_for`, `graphql_scopes`, `check_org`,
-`OrgList`, `secrets`), `src/broker/presence.rs` (`reads_body`, `http`,
+`OrgList`, `secrets`, `refresh_holder`), `src/broker/presence.rs` (`reads_body`, `http`,
 `mutation`, `Named`), `src/broker/github.rs`
 (`Fence`, `Live`, `Lookup::release_tag`, `Lookup::ref_name`, `Lookup::pull_head`, `Lookup::parent`), `src/broker/orgs.rs` (`place`, `allowed`, `Lookup`,
 `Live`, `Cache`, `Https`), `src/broker/graphql.rs` (`decode`, `parse`,
@@ -29,8 +29,9 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 `src/broker/logins.rs` (`Logins`, `Flow`, `rewrite`, `Rewrite`,
 `FLOW_TTL`, `MAX_FLOWS_PER_INSTANCE`), `src/credentials/instance.rs`
 (`brokered`),
-`src/broker/exchange.rs` (`check`, `Grant`, `typed`, `account`,
-`answer`, `provider_error`, `invalid_grant`, `no_flow`, `MAX_BODY`),
+`src/broker/exchange.rs` (`check`, `Checked`, `Grant`, `typed`, `account`,
+`answer`, `refreshed`, `refresh_refused`, `provider_error`, `invalid_grant`,
+`no_flow`, `MAX_BODY`),
 `src/broker/route.rs` (`check_path`, `matches`, `Match`, `scope_of`,
 `Matched`, `var_value`, `git_service`, `is_write`), `src/broker/rewrite.rs`
 (`loopback_url`, `location`, `json_fields`, `org_list`, `MAX_REWRITE`),
@@ -870,9 +871,11 @@ on the proxy port, in the member CA's name constraints, admitted and
 terminated. Policy then refuses each of its requests
 ([Policy](#policy), step 2) but its `pass` routes (a client's
 connectivity probe), forwarded uninjected, and a brokered claim's code
-exchange, which the broker makes itself with the host's verifier
-([Brokered login](#brokered-login)), so no other login, refresh or
-revoke from a sandbox reaches the provider through the broker.
+exchange, which the broker makes itself with the host's verifier, or
+its refresh with the instance's refresh phantom, which the broker
+answers itself ([Brokered login](#brokered-login)), so no other login,
+no refresh and no revoke from a sandbox reaches the provider through
+the broker.
 
 ### Cache hosts
 
@@ -972,12 +975,13 @@ The token exchange is the claim's `brokered.token`, intercepted
 2. **Checked strictly** (`exchange::check`): a strict JSON object (or a
    UTF-8 form) holding only `grant_type`, `code`, `redirect_uri`,
    `client_id`, `code_verifier`, `state` and `expires_in`, each once;
-   `grant_type` `authorization_code` (any other grant, `refresh_token`
-   included, is refused like the auth host, naming `devsandbox login
-   <kind>`: no other grant is brokered), `code` and `code_verifier`
-   non-empty strings, `redirect_uri` the claim's `redirectUri`,
-   `client_id` the claim's, `state` a string, `expires_in` a number of
-   seconds. Each failure is a `400` naming the field.
+   `grant_type` `authorization_code` (`refresh_token` is the
+   [refresh](#refresh) below; any other grant is refused like the auth
+   host, naming `devsandbox login <kind>`: no other grant is brokered),
+   `code` and `code_verifier` non-empty strings, `redirect_uri` the
+   claim's `redirectUri`, `client_id` the claim's, `state` a string,
+   `expires_in` a number of seconds. Each failure is a `400` naming the
+   field.
 3. **The flow**: `Logins::take` with the instance's id, the claim's kind
    and `S256(code_verifier)`. None is a `400` (`exchange::no_flow`: the
    login wasn't opened through devsandbox's opener, a link copied by hand
@@ -1084,9 +1088,70 @@ The token exchange is the claim's `brokered.token`, intercepted
    phantom works without logging in again; the answer to a connection
    the client closed is lost.
 
-Each exchange leaves one `access.log` line (`scope` `login`): `allow`
-(stored, its `credential` the stored name), `denied`, `pending`
-(timeout or drain), `refused` (the body, the flow, a provider error) or
+### Refresh
+
+A `refresh_token` grant to the same endpoint, in the claim's `body`
+encoding (the same body rules as step 1), is answered by the broker
+itself and never forwarded (`Service::refresh`). Policy decides it
+before the body is read, as any request to the endpoint
+(`policy::exchange`, [Policy](#policy) step 2), so its refusals answer a
+refresh as they answer a login, `403` `unauthorized_client` with no
+body read: a credential of the target's name that is another kind's or
+isn't granted to the instance's profile (`a <kind> login or refresh
+from the sandbox is for credential <name>, which …`, naming
+`access.<kind>.credential` and `profiles`), several granted, an
+`access.<kind>.credential` naming another kind's, an unapproved claim
+version. A login would be refused the same way, so none of them tells
+the client to log in again. Then:
+
+1. **Checked strictly** (`exchange::check`, `Checked::Refresh`): only
+   `grant_type`, `refresh_token`, `client_id` and `scope`, each once;
+   `refresh_token` a non-empty string, `client_id` the claim's, `scope`
+   a string (Claude Code sends its scopes; the answer's are the
+   record's). Each failure is a `400` naming the field.
+2. **The holder** (`policy::refresh_holder`, over the `state.toml` the
+   request was decided on): the `refresh_token` must be exactly the
+   claim's refresh phantom in this instance's record (its `minted`
+   `refresh_token`). The claim's access phantom, or another of its
+   minted ones, is refused (`own`); a phantom of this instance's other
+   claims (`other-claim`) or of another instance (`foreign`), minted or
+   not, is a `leak`, `400` `unauthorized_client`, as in an inject slot;
+   anything else (a real token, a phantom a later login replaced, none
+   minted) is refused. A refused one is `400` `invalid_grant`
+   (`exchange::refresh_refused`) naming `devsandbox login <credential>`,
+   the credential the instance resolves to, or `devsandbox login <kind>`
+   when none does; a `leak` names nothing to do. `invalid_grant` is what
+   has the client log in again.
+3. **The login behind it**: no credential resolving (policy's target is
+   a new one) is `400` `invalid_grant` naming `devsandbox login <kind>`.
+   The resolved one is read through the service's `Renewer`
+   (`Renewer::current`, [Renewal](#renewal)), which renews the real
+   token first when it is due. It must be an `oauth` record with a
+   refresh token and the claim's `clientId`: a pasted token in its place
+   (or any other record), a removed secret, or a renewal the provider
+   refused is `400` `invalid_grant` naming `devsandbox login
+   <credential>`; an unreachable provider is the renewal's `503` with
+   `Retry-After: 30`, an unusable store its `503`, neither naming a
+   login.
+4. **The answer**: `200` `application/json`, `access_token` the
+   instance's phantom for the claim, `refresh_token` the same refresh
+   phantom, `token_type` `Bearer`, `expires_in` the real access token's
+   remaining life (its `expires_at` less now; omitted without one) and
+   `scope` the record's (`exchange::refreshed`). Phantoms are plain
+   values, so a refresh changes neither; nothing is written to
+   `state.toml`.
+
+The entry and the secret are the broker's own host's, as for an
+injected call: on a host holding no entry, none resolves (`invalid_grant`
+naming `devsandbox login <kind>`); holding the entry but not the secret,
+the secret reads as removed (`invalid_grant` naming the credential).
+
+Each exchange or refresh leaves one `access.log` line (`scope`
+`login`): `allow` (stored, its `credential` the stored name; or a
+refresh answered, `reason` `a refresh, answered with the instance's
+phantoms`, `phantom` `own`, `refreshed` when the home renewed the real
+token), `denied`, `pending` (timeout or drain), `refused` (the body,
+the flow, a provider error, a refresh's token or login), `leak` or
 `error`, with `request` and `decided` once a request was opened. Never a
 token, code, verifier or phantom.
 
@@ -1104,6 +1169,9 @@ check on; a form unless a brokered login stored its claim's,
   longer than the upstream client's 5-minute idle bound, so no call
   outlives its token) of `expires_at`. A record not due is read without a
   lock.
+- **At a refresh grant** the broker answers ([Refresh](#refresh),
+  `Renewer::current`): the same check as ahead of expiry, the whole
+  record returned for the answer's lifetime and scope.
 - **After a 401** (`Renewer::after_401`), unless this process renewed it
   within `RECENT` (60 s): then the token is new and the 401 is about
   something else. If the stored token is no longer the one that got the

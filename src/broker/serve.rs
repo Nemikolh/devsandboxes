@@ -20,7 +20,9 @@
 //! stored header. A brokered claim's token exchange ([`Action::Exchange`])
 //! is the broker's own call ([`super::exchange`]): its body read after
 //! policy, checked, sent with the recorded flow's verifier, the tokens held
-//! for a login request and stored before the tool gets the phantom. Every
+//! for a login request and stored before the tool gets the phantom; a
+//! refresh grant with the instance's refresh phantom is answered here, the
+//! home renewing the real token behind it, and never forwarded. Every
 //! request leaves one `access.log` line.
 //!
 //! A drain ([`Broker::drain`], the daemon's lame duck) closes every
@@ -617,7 +619,7 @@ impl Service {
                 self.forward(&head, header, Via::Stripped(&slot, private), &cx, pre, conn, &mut line)
             }
             Action::Ask(_) => unreachable!("a held call is decided again until it isn't an ask"),
-            Action::Exchange(x) => self.exchange(caller, &head, &x, &cx, conn, &mut line),
+            Action::Exchange(x) => self.exchange(caller, &head, &x, &state, &cx, conn, &mut line),
             Action::Inject(inj) => {
                 let (pre, introspection) = match (&inj.read_fence, marked) {
                     (None, _) => (pre, None),
@@ -702,11 +704,13 @@ impl Service {
         }
     }
 
+    #[allow(clippy::too_many_arguments, reason = "the request, its decision and the state it was decided on, and the connection it answers on")]
     fn exchange(
         &self,
         caller: &Caller,
         head: &RequestHead,
         x: &policy::Exchange,
+        state: &State,
         cx: &Context,
         conn: &mut Conn,
         line: &mut Line,
@@ -743,7 +747,7 @@ impl Service {
             self.refuse(conn.get_mut(), &named(r), shape, true, line)?;
             return Ok(false);
         }
-        let redeemed = self.redeem(caller, head, x, cx, &body, line);
+        let redeemed = self.redeem(caller, head, x, state, cx, &body, line);
         let keep = head.keep_alive() && !self.draining();
         let w = conn.get_mut();
         let (status, out) = match redeemed {
@@ -770,18 +774,23 @@ impl Service {
         Ok(keep)
     }
 
+    #[allow(clippy::too_many_arguments, reason = "the request, its decision and the state it was decided on, and its body")]
     fn redeem(
         &self,
         caller: &Caller,
         head: &RequestHead,
         x: &policy::Exchange,
+        state: &State,
         cx: &Context,
         body: &[u8],
         line: &mut Line,
     ) -> Result<Redeemed, Refusal> {
         let kind = cx.kind.as_deref().unwrap_or_default();
         let b = &x.brokered;
-        let grant = exchange::check(body, b.body, b, kind)?;
+        let grant = match exchange::check(body, b.body, b, kind)? {
+            exchange::Checked::Code(grant) => grant,
+            exchange::Checked::Refresh(token) => return self.refresh(caller, x, state, kind, &token, line),
+        };
         let challenge = oauth::pkce_challenge(grant.verifier());
         let Some(flow) = self.logins.take(&caller.instance_id, kind, &challenge) else {
             let why = exchange::no_flow(kind);
@@ -906,6 +915,45 @@ impl Service {
         };
         let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
         Ok(Redeemed::Tokens(exchange::answer(fields, &x.phantom, refresh.as_deref(), &tokens, &flow.verifier)))
+    }
+
+    fn refresh(
+        &self,
+        caller: &Caller,
+        x: &policy::Exchange,
+        state: &State,
+        kind: &str,
+        token: &str,
+        line: &mut Line,
+    ) -> Result<Redeemed, Refusal> {
+        let name = &x.credential;
+        let login = if x.new { kind } else { name.as_str() };
+        let (phantom, held) = policy::refresh_holder(state, caller, kind, &x.phantom, login, token);
+        line.phantom = phantom.map(policy::Phantom::marker);
+        held?;
+        let lost = |why: String| exchange::refresh_refused(login, why);
+        if x.new {
+            return Err(lost(format!("no credential `{name}` is on the home any more: log in again")));
+        }
+        let now = Instance::now();
+        let (record, refreshed) = self.renewer.current(name, now, &self.refresher(now)).map_err(|f| match f {
+            Failure::Missing => lost(format!("credential `{name}` holds no secret any more: log in again")),
+            Failure::Refused(why) => lost(format!("renewing credential `{name}`'s token was refused: {why}; log in again")),
+            f => failure_refusal(f, name, None),
+        })?;
+        line.refreshed = refreshed;
+        let t = match record {
+            Record::OAuth(t) if t.refresh_token.is_some() && t.client_id == x.brokered.client_id => t,
+            _ => {
+                return Err(lost(format!(
+                    "credential `{name}` no longer holds the `{kind}` login this refresh phantom was minted for: log in again"
+                )));
+            }
+        };
+        line.verdict = "allow".into();
+        line.reason = Some("a refresh, answered with the instance's phantoms".into());
+        let expires_in = t.expires_at.map(|at| at.saturating_sub(now));
+        Ok(Redeemed::Tokens(exchange::refreshed(&x.phantom, token, expires_in, t.scope.as_deref())))
     }
 
     fn mint_refresh(&self, caller: &Caller, kind: &str, x: &policy::Exchange) -> anyhow::Result<String> {

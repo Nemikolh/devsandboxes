@@ -304,6 +304,48 @@ fn minted_phantoms_are_in_the_phantom_table_and_the_own_refresh_phantom_is_never
 }
 
 #[test]
+fn only_the_claims_own_refresh_phantom_is_a_refresh_and_another_phantom_is_a_leak_as_in_a_slot() {
+    let mut state = anthropic_state();
+    let claim = crate::credentials::builtin::by_kind("anthropic").unwrap().clone();
+    let more = claims(&[claim, sentry()], &["sk-ant-oat01-dsbx_foreign", OWN]);
+    let mut web = state.instances["web-1"].clone();
+    web.claims.push(more[1].clone());
+    state.instances.insert("web-1".into(), web);
+    state.instances.insert("other".into(), instance("other", vec![more[0].clone()]));
+    mint_refresh(&mut state, "web-1", 0, "sk-ant-oat01-dsbx_refresh");
+    mint_refresh(&mut state, "web-1", 1, "sntrys_ownrefresh");
+    mint_refresh(&mut state, "other", 0, "sk-ant-oat01-dsbx_foreignrefresh");
+    let holder = |token: &str| refresh_holder(&state, &caller(), "anthropic", CLAUDE_PHANTOM, "claude", token);
+
+    assert_eq!(holder("sk-ant-oat01-dsbx_refresh"), (Some(Phantom::Own), Ok(())));
+
+    let refused = |token: &str, phantom: Option<Phantom>, verdict: &str, wants: &str| {
+        let (seen, r) = holder(token);
+        let r = r.unwrap_err();
+        assert_eq!((seen, r.status, r.verdict), (phantom, 400, verdict), "{token}: {r:?}");
+        assert!(r.reason.contains(wants), "{wants:?} not in {:?}", r.reason);
+        r
+    };
+    let r = refused(CLAUDE_PHANTOM, Some(Phantom::Own), "refused", "isn't its refresh phantom");
+    assert_eq!((r.oauth_error, r.todo.as_deref()), (Some(exchange::INVALID_GRANT), Some("devsandbox login claude")));
+    refused(OWN, Some(Phantom::OtherClaim), "leak", "the `sentry` claim's phantom was sent to the `anthropic` claim's token endpoint");
+    refused("sntrys_ownrefresh", Some(Phantom::OtherClaim), "leak", "the `sentry` claim's phantom");
+    let r = refused("sk-ant-oat01-dsbx_foreign", Some(Phantom::Foreign), "leak", "another instance's phantom");
+    assert_eq!(r.todo, None, "a leak names no login");
+    refused("sk-ant-oat01-dsbx_foreignrefresh", Some(Phantom::Foreign), "leak", "another instance's phantom");
+    for unknown in ["sk-ant-ort01-REAL", "sk-ant-oat01-dsbx_made_up", "sk-ant-oat01-dsbx_refreshX", "sk-ant-oat01-dsbx_refres", ""] {
+        let r = refused(unknown, None, "refused", "isn't this instance's `anthropic` refresh phantom");
+        assert_eq!((r.oauth_error, r.todo.as_deref()), (Some(exchange::INVALID_GRANT), Some("devsandbox login claude")), "{unknown}");
+    }
+
+    let (_, r) = refresh_holder(&anthropic_state(), &caller(), "anthropic", CLAUDE_PHANTOM, "anthropic", "sk-ant-oat01-dsbx_refresh");
+    assert!(r.unwrap_err().reason.contains("isn't this instance's"), "no refresh phantom was minted");
+    let gone = Caller { instance: "web-1".into(), instance_id: "a-later-web-1".into() };
+    let (_, r) = refresh_holder(&state, &gone, "anthropic", CLAUDE_PHANTOM, "anthropic", "sk-ant-oat01-dsbx_refresh");
+    assert!(r.unwrap_err().reason.contains("no longer holds"), "another incarnation's record");
+}
+
+#[test]
 fn repeated_or_doubly_filled_slots() {
     let c = Case::new();
     let r = refused(&c.get("/api/0/", &format!("{}{}", bearer(OWN), bearer(OWN))), "sent more than once");
@@ -653,7 +695,7 @@ fn a_brokered_claims_token_endpoint_is_the_exchange_with_its_target_resolved() {
 
     let other_kind = Logins(Home::from([("anthropic".to_string(), Entry::new("sentry", None))]), None);
     let o = token(&other_kind);
-    let r = refused(&o, "would make credential `anthropic`, which is a `sentry` credential: or name another in `access.anthropic.credential`");
+    let r = refused(&o, "a `anthropic` login or refresh from the sandbox is for credential `anthropic`, which is a `sentry` credential: or name another in `access.anthropic.credential`");
     assert_eq!((r.credential.as_deref(), o.context.shape.clone()), (Some("anthropic"), Some(Shape::Oauth {})));
     let ungranted = Logins(Home::from([("anthropic".to_string(), claude(Some(vec!["personal".into()])))]), None);
     refused(&token(&ungranted), "exists and isn't granted to profile `work`: grant it (`profiles` of [anthropic] in credentials.toml)");
