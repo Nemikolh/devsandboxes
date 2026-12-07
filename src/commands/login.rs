@@ -1021,6 +1021,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn chatgpt_takes_a_pasted_access_token_and_never_a_jwt_phantom() {
+        let data = temp("builtin-chatgpt");
+        let chatgpt = crate::credentials::builtin::by_kind("chatgpt").unwrap();
+        let token = crate::credentials::jwt::tests::token(serde_json::json!({ "exp": 4000 }), "c2lnbmF0dXJl");
+        let phantom = crate::credentials::jwt::tests::token(serde_json::json!({ "exp": 4000 }), "dsbx_chatgpt_abc");
+        for (paste, want) in [("sk-proj-abc", "eyJ"), (phantom.as_str(), "a sandbox's placeholder")] {
+            let err = login_at(&data, &args("chatgpt"), None, &mut Script::new(false, &[], Some(paste))).unwrap_err().to_string();
+            assert!(err.contains(want), "{paste}: {err}");
+        }
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/features/codex");
+        let claims = feature_claims(fixture.to_str().unwrap()).unwrap();
+        let mut term = Script::new(false, &[], Some(token.as_str()));
+        let done = login_at(&data, &args("codex"), Some(claims), &mut term).unwrap();
+        assert!(done.contains("logged in `codex` (chatgpt); built-in claim version"), "{done}");
+        assert!(term.shown.contains("note: pasted, a ChatGPT access token lasts only until it expires"), "{}", term.shown);
+        let e = &home::load(&home::path(&data)).unwrap()["codex"];
+        assert_eq!((e.kind.as_str(), e.approved_claim(&chatgpt.version())), ("chatgpt", Some(chatgpt.canonical().as_str())));
+        assert_eq!(Store::in_data(&data).token_now("codex").unwrap().unwrap().expose(), token);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
     fn a_builtin_credential_under_another_name_logs_in_to_the_shipped_claim() {
         let data = temp("builtin-renamed");
         let mut older = anthropic().clone();

@@ -10,12 +10,14 @@ Why these ship in devsandbox and not in agent features:
 
 Code: `src/credentials/builtin.rs` (`all`, `by_kind`, `is_builtin`),
 `src/credentials/builtin/` (one JSON file per claim),
-`src/broker/anthropic_claim.rs` (the route check, test-only),
-`tests/fixtures/agents/claude-code-calls.json`.
+`src/broker/anthropic_claim.rs` and `src/broker/chatgpt_claim.rs` (the
+route checks, test-only), `tests/fixtures/agents/claude-code-calls.json`,
+`tests/fixtures/agents/codex-calls.json`.
 
 ## The registry
 
-Each built-in claim is a JSON file under `src/credentials/builtin/`,
+Two ship: `anthropic` (Claude Code's) and `chatgpt` (Codex's). Each
+built-in claim is a JSON file under `src/credentials/builtin/`,
 embedded with `include_str!`, in exactly the format of a feature's
 `customizations.devsandbox.credentials.<kind>`. `builtin::all` parses
 every file once (a `LazyLock`) through `claim::parse_builtin`, so a
@@ -54,13 +56,26 @@ never ships. `is_builtin` answers from the file list, parsed or not.
   response naming whose the tokens are, and the `hold` in seconds. Every
   URL is https, with no query or fragment, on one of the claim's `auth`
   upstreams.
+- `browserRefused` (`Pinned::browser_refused`, built-ins only, refused
+  on a feature's claim): the client's browser login that can't be
+  brokered from a sandbox, its `authorize` URLs (each as `brokered`'s,
+  and none of them a `brokered.authorize` one) and a `hint`, one line
+  naming the login that works instead. An instance holding the claim
+  that opens a URL on (or near, as for `brokered`) one of those
+  endpoints is refused, naming the hint (`broker::logins::refused_browser`,
+  from `open::prepare`), and the broker's refusals on the claim's auth
+  hosts name the hint instead of `devsandbox login <kind>`. Absent, it
+  leaves the canonical form, and so the version, as it was.
 
 ## How a feature wires a built-in
 
 A feature names a built-in's kind under
 `customizations.devsandbox.credentials` with wiring fields only
 (`claim::parse` takes the built-in's pinned part and the feature's
-wiring): `phantom.env` and `phantom.files` (no `prefix`) and `ca`.
+wiring): `phantom.env` and `phantom.files` (no `prefix`) and `ca`, each
+optional: a tool that writes its own token file after a brokered login
+(Codex's `auth.json`) needs no phantom wiring, though the instance still
+gets the claim's phantom.
 Any other field there is refused, naming the built-in: the pinned ones,
 and `git` and `baseUrl` too (a git host leaves the shared proxy port, for
 every wiring of the claim; a built-in that needs one names it in its
@@ -84,6 +99,18 @@ The example is Claude Code's (`tests/fixtures/features/claude-code/`):
 Its CA (`NODE_EXTRA_CA_CERTS`) and proxy (`HTTPS_PROXY` and
 `https_proxy`) are set for every intercepting instance
 (`instance::intercept_env`), so the wiring names neither.
+
+Codex's (`tests/fixtures/features/codex/`) wires no phantom and names
+its CA env, which gets the image's system bundle: `CODEX_CA_CERTIFICATE`
+adds to Codex's roots, where `SSL_CERT_FILE` would replace the platform
+store for its WebSocket client. Its `CODEX_HOME` (the default
+`~/.codex`) is a per-instance bind dir,
+`${sharedVolumes}/codex/${instance}`:
+
+```json
+"mounts": [{ "type": "bind", "source": "${sharedVolumes}/codex/${instance}", "target": "${containerEnv:HOME}/.codex" }],
+"customizations": { "devsandbox": { "credentials": { "chatgpt": { "ca": { "env": "CODEX_CA_CERTIFICATE" } } } } }
+```
 
 A token-file wiring (zidane's `credentials.json` in its config dir) is
 written only where the file is the instance's own: outside any mount, or
@@ -214,4 +241,87 @@ read), the
 hello probe forwarded uninjected without the phantom
 and refused as a leak with it, a call a turn needs is scoped or passed,
 every scoped or passed route is one some fixture call needs, and no
+scoped route is shadowed by another scope's.
+
+## `chatgpt`
+
+Codex's provider with a ChatGPT login (`src/credentials/builtin/chatgpt.json`).
+Its routes are read from Codex's source (`rust-v0.174.0`), not from a run.
+
+- **Hosts**: `chatgpt.com`, the model host (the model API under
+  `/backend-api/codex`, the account API under `/backend-api/wham`);
+  `auth.openai.com` (authorize, token, device, revoke), `auth`. No
+  login is brokered: every request there is refused in OAuth's shape,
+  phantom or not, naming the claim's `browserRefused.hint` (log in with
+  `codex login --device-auth`): the device and browser code
+  exchanges, the browser login's API-key token exchange
+  (`requested_token=openai-api-key`, which mints a real key), the device
+  user-code and poll, a refresh, and the revoke. Codex revokes on
+  `codex logout` and before every `codex login`, best-effort: a refused
+  revoke is logged and the login goes on, so the revoke endpoint needs
+  no `never` row and no answer of its own. Codex prints a code
+  exchange's `error_description`; it reads no body of a refused device
+  user-code or poll.
+- **Slot and tokens**: `Authorization: Bearer {token}`. Codex also sends
+  `chatgpt-account-id`, passed as sent. `tokens.accept` is `eyJ`: a
+  ChatGPT access token is a JWT. The phantom's prefix is
+  `dsbx_chatgpt_`, base64url's alphabet, so it can be a JWT phantom's
+  signature segment ([decisions](decisions.md#jwt-phantoms)); Codex never
+  decodes the signature, so its length doesn't matter.
+- **Login**: `devsandbox login chatgpt` on the home: a paste of a
+  ChatGPT access token (`tokens.access_token` of a Codex `auth.json`),
+  stored unchecked and never renewed, as the claim's `note` says.
+- **Browser login refused** (`browserRefused`): Codex's browser login
+  (`codex login`) opens `https://auth.openai.com/oauth/authorize` with
+  the sandbox's own challenge and a `redirect_uri` on its
+  `127.0.0.1:1455` (or `1457`); opened as is, the opener would forward
+  that callback into the instance, handing it a code it can redeem. The
+  opener refuses that URL, naming `codex login --device-auth`
+  ([decisions](decisions.md#device-login-only-from-a-sandbox)).
+- **Refusal**: `json` at `error.message`, which Codex prints for a
+  refused request (`unexpected status 403 Forbidden: <error.message>`).
+- **Scopes** (all on `chatgpt.com`):
+  - `model`: `POST /backend-api/codex/responses` (a turn over SSE),
+    `GET /backend-api/codex/responses` (the WebSocket handshake Codex
+    tries first, at start and every turn). The broker refuses the
+    handshake at head parse, a `400` (`HttpError::Upgrade`) before
+    policy, and Codex takes a `400` there as an invalid request: never
+    retried, no switch to SSE (only a `426` switches), so the turn
+    fails; the route is scoped for when WebSockets are brokered;
+  - `models.read`: `GET /backend-api/codex/models`;
+  - `account.read`: `GET /backend-api/wham/accounts/check` (Codex's
+    workspace routing: refused, the TUI exits at start and a turn never
+    reaches `/responses`), `/backend-api/wham/usage`,
+    `/backend-api/wham/rate-limit-reset-credits`;
+  - `client.read`: `GET /backend-api/wham/settings/user` (read every
+    turn).
+  Every scoped route is one a session calls.
+- **Never**: `POST /backend-api/accounts/switch-workspace-token` (a real
+  access token for another workspace), `POST
+  /backend-api/wham/remote/control/server/enroll` and `/refresh` (a
+  remote control token).
+- **Other: deny**. Everything else on `chatgpt.com` is refused: what a
+  session also calls, each best-effort in Codex (the analytics events,
+  the apps MCP server `/backend-api/ps/mcp`, the installed plugins, the
+  security setup notice, a plugin's entitlement check
+  `/backend-api/accounts/verified_access`); the image tool, on by
+  default for paid plans, whose `POST /backend-api/codex/images/generations`
+  and `/edits` the model calls; the business, edu and enterprise plans'
+  config bundle (`/backend-api/wham/config/bundle`), fetched at start;
+  and what only a user action or a non-default feature calls
+  (connectors, plugin installs, cloud tasks, voice, memories, the git
+  sites).
+- **Not the claim's**: `ab.chatgpt.com` (metrics), Sentry's intake
+  (feedback), `api.github.com` and `formulae.brew.sh` (the update check)
+  go out as any other egress of the sandbox.
+
+`broker::chatgpt_claim` holds the claim to the calls Codex makes (the
+fixture lists those a session, a login and a logout make, and those only
+a user action, a non-default feature or another plan does, each with the
+verdict it must get): every scoped one is injected, every unnamed one
+refused under `other: deny`, every `never` one refused as `never`, every
+auth host call refused in OAuth's shape naming the hint, a call the start
+or a turn needs is scoped, the WebSocket handshake (an `upgrade` call)
+refused at head parse with a `400` as the one needed call not served,
+every scoped and `never` route is one some fixture call is, and no
 scoped route is shadowed by another scope's.

@@ -927,6 +927,48 @@ chmod +x ./devcontainer-features-install.sh && \
     }
 
     #[test]
+    fn the_codex_feature_wires_chatgpt_with_a_per_instance_codex_home() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("devsandbox-feature-codex-{stamp}"));
+        let config_dir = dir.join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let shared = dir.join("shared");
+        let ctx = MountContext {
+            config_dir: config_dir.to_str().unwrap(),
+            workspace_folder: "/host/app",
+            workspace_folder_basename: "app",
+            shared_volumes: shared.to_str().unwrap(),
+            instance: "app-2",
+            container_env: None,
+        };
+        let container_env = crate::config::ContainerEnv::resolve(None, Vec::new(), "/home/dev".into(), &ctx);
+        let ctx = MountContext { container_env: Some(&container_env), ..ctx };
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/features/codex");
+        let props = SandboxProperties {
+            features: Some(BTreeMap::from([(fixture.to_string(), FeatureOptions::Options(BTreeMap::new()))])),
+            ..Default::default()
+        };
+        let opts = feature_container_opts(&props, &ctx, &[], "/workspaces/app", None);
+        let created = shared.join("codex/app-2").is_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = opts.unwrap();
+        assert!(created);
+        let source = format!("{}/codex/app-2", shared.to_str().unwrap());
+        assert_eq!(opts.mounts, [format!("type=bind,source={source},target=/home/dev/.codex")]);
+        assert_eq!(opts.instance_binds, ["/home/dev/.codex"], "a per-instance bind: phantom files may go under it");
+        assert_eq!(opts.bind_dirs.len(), 1, "made by `run` for this instance, deleted by `rm`");
+
+        let [(feature, claim)] = &opts.claims[..] else { panic!("{:?}", opts.claims) };
+        assert_eq!(feature, fixture);
+        assert_eq!(claim.pinned, crate::credentials::builtin::by_kind("chatgpt").unwrap().pinned);
+        assert_eq!(claim.wiring.ca, Some(crate::credentials::claim::Ca { env: "CODEX_CA_CERTIFICATE".into() }));
+        assert_eq!(claim.wiring.phantom, Default::default(), "Codex writes its own auth.json");
+    }
+
+    #[test]
     fn feature_mount_sources_are_created_by_source_kind_and_an_update_mount_as_a_dir() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

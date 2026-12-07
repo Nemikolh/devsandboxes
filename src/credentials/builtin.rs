@@ -1,4 +1,4 @@
-//! The provider claims devsandbox ships (`anthropic`), one per provider,
+//! The provider claims devsandbox ships (`anthropic`, `chatgpt`), one per provider,
 //! for model access (docs/architecture/credentials/providers.md). Each is
 //! a JSON file under `builtin/` in exactly the format of a feature's
 //! `customizations.devsandbox.credentials.<kind>`, parsed once by
@@ -14,7 +14,10 @@ use anyhow::{Context, Result};
 
 use super::claim::{self, Claim};
 
-const SOURCES: &[(&str, &str)] = &[("anthropic", include_str!("builtin/anthropic.json"))];
+const SOURCES: &[(&str, &str)] = &[
+    ("anthropic", include_str!("builtin/anthropic.json")),
+    ("chatgpt", include_str!("builtin/chatgpt.json")),
+];
 
 static CLAIMS: LazyLock<Vec<Claim>> = LazyLock::new(|| parsed().into_iter().filter_map(Result::ok).collect());
 
@@ -81,5 +84,37 @@ mod tests {
         assert_eq!(passes, [("platform.claude.com", "GET /v1/oauth/hello".to_string())], "only the first-start probe");
         assert!(p.prefix.as_deref().is_some_and(|x| x.starts_with("sk-ant-oat")), "Claude Code reads OAuth mode from it");
         assert_eq!(c.wiring, claim::Wiring::default(), "a built-in holds no wiring");
+    }
+
+    #[test]
+    fn anthropics_version_is_pinned() {
+        assert_eq!(
+            by_kind("anthropic").unwrap().version(),
+            "13d9fd5a19a273a5406f643e645dbbad30a57aa033e789d193a6f00274a3e9da",
+            "a change to anthropic.json or to the canonical form moves every instance's pinned version: \
+             update this only for a change meant to"
+        );
+    }
+
+    #[test]
+    fn chatgpt_is_an_oauth_intercept_claim_that_denies_by_default() {
+        let c = by_kind("chatgpt").unwrap();
+        let p = &c.pinned;
+        assert_eq!(p.mode, claim::Mode::Intercept);
+        let hosts: Vec<(&str, bool)> = p.upstreams.iter().map(|u| (u.host.as_str(), u.auth)).collect();
+        assert_eq!(hosts, [("chatgpt.com", false), ("auth.openai.com", true)]);
+        assert!(p.upstreams.iter().all(|u| !u.private && u.pass.is_empty()), "Codex makes no probe there");
+        assert_eq!(p.inject, [claim::Slot::Header { name: "authorization".into(), format: "Bearer {token}".into() }]);
+        assert_eq!(p.refusal, Some(claim::Refusal::Json { field: "error.message".into() }), "Codex prints `error.message`");
+        assert_eq!(p.other, claim::Other::Deny);
+        assert_eq!(p.tokens.as_ref().map(|t| t.accept.clone()), Some(vec!["eyJ".to_string()]), "a ChatGPT access token is a JWT");
+        assert!(matches!(&p.login[..], [claim::Login::Paste { hint: Some(h), create: None }] if h.contains("access_token")));
+        let never: Vec<String> = p.never.iter().map(ToString::to_string).collect();
+        assert!(never.contains(&"POST /backend-api/accounts/switch-workspace-token".to_string()), "{never:?}");
+        assert_eq!(p.brokered, None, "no login is brokered yet: every auth host request is refused");
+        assert!(p.browser_refused.as_ref().is_some_and(|r| r.hint.contains("codex login --device-auth")));
+        assert_eq!(p.prefix.as_deref(), Some("dsbx_chatgpt_"));
+        assert_eq!(c.wiring, claim::Wiring::default(), "a built-in holds no wiring");
+        assert_ne!(c.version(), by_kind("anthropic").unwrap().version());
     }
 }

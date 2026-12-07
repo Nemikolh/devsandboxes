@@ -139,7 +139,9 @@ only for a call carrying the phantom). First refusal answers:
    (`Upstream::auth`, intercept claims only; `policy::is_auth_host`) is
    refused here, phantom or not, before the strict path and the
    phantom's slot are checked: a `400` in OAuth's shape (`oauth`,
-   [Refusals](#refusals)) naming `devsandbox login <kind>`. Another
+   [Refusals](#refusals)) naming `devsandbox login <kind>`, or the
+   claim's `browserRefused.hint` when it pins one
+   (`policy::auth_host_refusal`, [providers](providers.md#chatgpt)). Another
    claim's or instance's phantom in a slot is still a `leak` (marked in
    the log, the same `400`). One exception is a route the upstream's
    `pass` names (`Upstream::pass`: a `GET` or `HEAD` of a literal path,
@@ -926,7 +928,11 @@ before routing and before any loopback forward, the instance's claims in
 `state.toml` (each one's pinned copy, `claim::from_canonical`) that carry
 `brokered` are matched (`credentials::instance::brokered`) and the URL is checked
 against them (`logins::rewrite`, pure, the host's verifier passed in from
-`oauth::random`):
+`oauth::random`). First, a claim pinning `browserRefused`
+(`credentials::instance::browser_refused`; `chatgpt`) has a URL on, or
+near, one of its `authorize` endpoints (matched as below) refused,
+naming its hint (`logins::refused_browser`): `` `<kind>`'s browser login
+can't be brokered from a sandbox: <hint> ``. Then:
 
 - The URL is on an authorize endpoint when its host (percent-decoded,
   folded as `intercept::fold` does) and its path (percent-decoded) equal

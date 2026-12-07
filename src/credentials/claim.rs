@@ -41,7 +41,7 @@ pub const GRAPHQL_PATH: &str = "/graphql";
 const FIELDS: &[&str] = &[
     "upstreams", "mode", "inject", "phantom", "git", "baseUrl", "rewrite", "login", "check",
     "checkShows", "mint", "scopes", "never", "other", "presence", "hold", "refusal", "fence", "ca", "lfs",
-    "tokens", "orgs", "note", "brokered",
+    "tokens", "orgs", "note", "brokered", "browserRefused",
 ];
 
 const MAX_NOTE: usize = 1024;
@@ -49,6 +49,8 @@ const MAX_NOTE: usize = 1024;
 const MAX_ACCEPT: usize = 8;
 
 const MAX_ACCOUNT: usize = 4;
+
+const MAX_HINT: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Claim {
@@ -114,8 +116,17 @@ pub struct Pinned {
     pub prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brokered: Option<Brokered>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_refused: Option<BrowserRefused>,
     #[serde(skip)]
     pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BrowserRefused {
+    pub authorize: Vec<String>,
+    pub hint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -585,7 +596,10 @@ fn wire_builtin(builtin: &Claim, value: &Value) -> Result<Claim> {
         bail!("`phantom.prefix` is the built-in `{kind}` claim's own: every wiring shares its one phantom");
     }
     let mut env_names = BTreeSet::new();
-    let phantom = phantom(raw, p.mode, &p.inject, &mut env_names)?;
+    let phantom = match raw {
+        None => Phantom::default(),
+        raw => phantom(raw, p.mode, &p.inject, &mut env_names)?,
+    };
     let ca = ca(field(obj, "ca")?, p.mode, &mut env_names)?;
     Ok(Claim { kind: kind.clone(), pinned: p.clone(), wiring: Wiring { phantom, base_url: None, ca, git: None } })
 }
@@ -603,6 +617,9 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     }
     if !builtin && obj.contains_key("brokered") {
         bail!("`brokered` is for a built-in claim: the provider login devsandbox brokers");
+    }
+    if !builtin && obj.contains_key("browserRefused") {
+        bail!("`browserRefused` is for a built-in claim: the provider's browser login devsandbox refuses from a sandbox");
     }
     if builtin && let Some(w) = WIRING_FIELDS.iter().find(|f| **f != "phantom" && obj.contains_key(**f)) {
         bail!("a built-in claim holds no wiring: `{w}` is a feature's");
@@ -666,6 +683,7 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     let lfs = lfs(field(obj, "lfs")?, mode, git.as_ref(), &scopes)?;
     let orgs = orgs(field(obj, "orgs")?, &scopes)?;
     let brokered = brokered(field(obj, "brokered")?, &upstreams)?;
+    let browser_refused = browser_refused(field(obj, "browserRefused")?, &upstreams, brokered.as_ref())?;
 
     Ok(Claim {
         kind: kind.to_string(),
@@ -690,6 +708,7 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
             tokens,
             prefix,
             brokered,
+            browser_refused,
             note,
         },
         wiring: Wiring { phantom, base_url, ca, git },
@@ -1079,6 +1098,33 @@ fn brokered(raw: Option<Brokered>, upstreams: &[Upstream]) -> Result<Option<Brok
     raw.account.sort();
     if !(1..=MAX_HOLD_SECS).contains(&raw.hold) {
         bail!("`brokered.hold`: {} isn't between 1 and {MAX_HOLD_SECS} seconds", raw.hold);
+    }
+    Ok(Some(raw))
+}
+
+fn browser_refused(
+    raw: Option<BrowserRefused>,
+    upstreams: &[Upstream],
+    brokered: Option<&Brokered>,
+) -> Result<Option<BrowserRefused>> {
+    let Some(mut raw) = raw else { return Ok(None) };
+    if raw.authorize.is_empty() {
+        bail!("`browserRefused.authorize` must name at least one URL");
+    }
+    for (i, url) in raw.authorize.iter().enumerate() {
+        let at = || format!("`browserRefused.authorize[{i}]`");
+        check_auth_url(url, upstreams).with_context(at)?;
+        if raw.authorize[..i].contains(url) {
+            bail!("{}: `{url}` is listed twice", at());
+        }
+        if brokered.is_some_and(|b| b.authorize.contains(url)) {
+            bail!("{}: `{url}` is a `brokered.authorize` URL too: an authorize URL is brokered or refused, not both", at());
+        }
+    }
+    raw.authorize.sort();
+    let hint = &raw.hint;
+    if hint.trim().is_empty() || hint.len() > MAX_HINT || hint.chars().any(char::is_control) {
+        bail!("`browserRefused.hint`: one line of up to {MAX_HINT} bytes, no control characters");
     }
     Ok(Some(raw))
 }
@@ -2300,7 +2346,11 @@ mod tests {
         refused(json!({ "phantom": { "env": ["T"] }, "git": { "hosts": ["api.anthropic.com"] } }), "`git` isn't a feature's to set");
         refused(json!({ "phantom": { "env": ["T"], "prefix": "x_" } }), "`phantom.prefix` is the built-in `anthropic` claim's own");
         refused(json!({ "phantom": { "env": ["T"] }, "wires": 1 }), "unknown field `wires`");
-        refused(json!({}), "`phantom` must name an env var or a file");
+        refused(json!({ "phantom": {} }), "`phantom` must name an env var or a file");
+        let bare = parse("anthropic", &json!({ "ca": { "env": "CLAUDE_CA" } })).unwrap();
+        assert_eq!(bare.wiring.phantom, Phantom::default(), "a tool that writes its own token file after a brokered login needs no phantom wiring");
+        assert_eq!((bare.version(), &bare.wiring.ca), (builtin.version(), &Some(Ca { env: "CLAUDE_CA".into() })));
+        assert_eq!(parse("anthropic", &json!({})).unwrap().wiring, Wiring::default());
         refused(json!({ "phantom": { "env": ["T", "T"] } }), "`T` is already set");
         refused(json!([]), "must be an object");
 
@@ -2484,6 +2534,87 @@ mod tests {
         unmarked["upstreams"][1] = json!("auth.example.com");
         let e = err(unmarked);
         assert!(e.contains("`auth.example.com` isn't one of the claim's `auth` upstreams (an `intercept` claim's)"), "{e}");
+    }
+
+    fn with_browser_refused(field: &str, value: Value) -> Value {
+        let mut v = with_auth_host();
+        v.as_object_mut().unwrap().remove("phantom");
+        let mut r = json!({ "authorize": ["https://auth.example.com/oauth/authorize"], "hint": "log in with `tool login --device`" });
+        if value.is_null() {
+            r.as_object_mut().unwrap().remove(field);
+        } else {
+            r[field] = value;
+        }
+        v["browserRefused"] = r;
+        v
+    }
+
+    #[test]
+    fn the_chatgpt_builtin_refuses_its_browser_login_and_anthropic_refuses_none() {
+        let chatgpt = crate::credentials::builtin::by_kind("chatgpt").unwrap();
+        assert_eq!(
+            chatgpt.pinned.browser_refused,
+            Some(BrowserRefused {
+                authorize: vec!["https://auth.openai.com/oauth/authorize".into()],
+                hint: "log in with `codex login --device-auth`".into(),
+            })
+        );
+        let anthropic = crate::credentials::builtin::by_kind("anthropic").unwrap();
+        assert_eq!(anthropic.pinned.browser_refused, None);
+        assert!(!anthropic.canonical().contains("browserRefused"), "absent: anthropic's version is unchanged");
+    }
+
+    #[test]
+    fn browser_refused_is_a_pinned_builtin_field() {
+        let mut bare = with_auth_host();
+        bare.as_object_mut().unwrap().remove("phantom");
+        let without = parse_builtin("example", &bare).unwrap();
+        assert!(!without.canonical().contains("browserRefused"), "absent: the canonical form doesn't change");
+        assert_eq!(without.version(), parse("example", &with_auth_host()).unwrap().version());
+
+        let c = parse_builtin("example", &with_browser_refused("hint", json!("log in with `tool login --device`"))).unwrap();
+        assert!(c.canonical().contains(r#""browserRefused":{"authorize":["https://auth.example.com/oauth/authorize"],"hint":"#), "{}", c.canonical());
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
+        let mut seen = BTreeSet::from([without.version(), c.version()]);
+        for (field, value) in [("authorize", json!(["https://auth.example.com/authorize"])), ("hint", json!("another hint"))] {
+            let v = parse_builtin("example", &with_browser_refused(field, value)).unwrap().version();
+            assert!(seen.insert(v), "{field}: version unchanged or same as another change");
+        }
+        let two = |a: &str, b: &str| {
+            let urls = json!([format!("https://auth.example.com/{a}"), format!("https://auth.example.com/{b}")]);
+            parse_builtin("example", &with_browser_refused("authorize", urls)).unwrap().version()
+        };
+        assert_eq!(two("a", "b"), two("b", "a"), "authorize order means nothing");
+
+        let mut feature = with_auth_host();
+        feature["browserRefused"] = with_browser_refused("hint", json!("x"))["browserRefused"].clone();
+        assert_err_of("example", feature.clone(), "`browserRefused` is for a built-in claim");
+        let wiring = json!({ "browserRefused": feature["browserRefused"] });
+        assert!(format!("{:#}", parse("chatgpt", &wiring).unwrap_err()).contains("`browserRefused` isn't a feature's to set"));
+    }
+
+    #[test]
+    fn browser_refused_fields_are_checked() {
+        let err = |v: Value| format!("{:#}", parse_builtin("example", &v).unwrap_err());
+        for (field, value, want) in [
+            ("authorize", json!([]), "`browserRefused.authorize` must name at least one URL"),
+            ("authorize", Value::Null, "`browserRefused`: missing field `authorize`"),
+            ("authorize", json!(["http://auth.example.com/a"]), "`browserRefused.authorize[0]`: `http://auth.example.com/a` isn't an https URL"),
+            ("authorize", json!(["https://auth.example.com/a?x=1"]), "has a query or fragment"),
+            ("authorize", json!(["https://api.example.com/a"]), "`api.example.com` isn't one of the claim's `auth` upstreams"),
+            ("authorize", json!(["https://auth.example.com/a", "https://auth.example.com/a"]), "`browserRefused.authorize[1]`: `https://auth.example.com/a` is listed twice"),
+            ("hint", Value::Null, "`browserRefused`: missing field `hint`"),
+            ("hint", json!(" "), "`browserRefused.hint`: one line of up to 256 bytes"),
+            ("hint", json!("two\nlines"), "`browserRefused.hint`: one line"),
+            ("hint", json!("x".repeat(257)), "`browserRefused.hint`: one line"),
+            ("later", json!(1), "`browserRefused`: unknown field `later`"),
+        ] {
+            let e = err(with_browser_refused(field, value));
+            assert!(e.contains(want), "{field}: {want:?} not in {e:?}");
+        }
+        let mut both = with_browser_refused("authorize", json!(["https://auth.example.com/oauth/authorize"]));
+        both["brokered"] = brokered_value();
+        assert!(err(both).contains("`browserRefused.authorize[0]`: `https://auth.example.com/oauth/authorize` is a `brokered.authorize` URL too"));
     }
 
     #[test]

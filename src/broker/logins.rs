@@ -4,7 +4,10 @@
 //! challenge and the claim's paste `redirectUri`, or refused, never opened
 //! as is: opened as is, its localhost callback would be forwarded into the
 //! container, which holds the verifier for the code. Anything off such an
-//! endpoint is left alone; on one, every doubt refuses.
+//! endpoint is left alone; on one, every doubt refuses. A URL on (or near)
+//! a claim's `browserRefused` endpoint is [`refused_browser`], naming the
+//! claim's hint: opened as is, its loopback callback would be forwarded
+//! into the container, which holds the verifier for the code.
 //!
 //! The daemon's one [`Logins`] keeps each rewritten flow (instance, claim
 //! kind, the sandbox's challenge, the host's verifier) for [`FLOW_TTL`], at
@@ -17,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use super::intercept::fold;
 use super::policy::percent_encode;
-use crate::credentials::claim::Brokered;
+use crate::credentials::claim::{Brokered, BrowserRefused};
 use crate::credentials::oauth;
 use crate::open::{CALLBACK_KEYS, percent_decode};
 
@@ -163,23 +166,51 @@ fn plausible_challenge(v: &str) -> bool {
     v.len() == CHALLENGE_LEN && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub fn rewrite(url: &str, instance_id: &str, claims: &[(String, Brokered)], verifier: &str, now: Instant) -> Rewrite {
-    let Some(t) = target(url) else { return Rewrite::Unchanged };
-    let endpoints = claims.iter().flat_map(|(kind, b)| b.authorize.iter().filter_map(move |a| Some((kind, b, target(a)?))));
-    let on_host: Vec<_> = endpoints.filter(|(_, _, a)| a.host == t.host).collect();
+enum Endpoint<'c, C> {
+    Off,
+    At(&'c str, C),
+    Doubt(&'c str, C, String),
+}
+
+fn on_endpoint<'c, C>(t: &Target<'_>, endpoints: impl Iterator<Item = (&'c str, C, &'c str)>) -> Endpoint<'c, C> {
+    let mut on_host: Vec<_> =
+        endpoints.filter_map(|(kind, c, url)| Some((kind, c, target(url)?))).filter(|(_, _, a)| a.host == t.host).collect();
     if on_host.is_empty() {
-        return Rewrite::Unchanged;
+        return Endpoint::Off;
     }
     let path = percent_decode(t.path);
-    let Some(&(kind, b, _)) = on_host.iter().find(|(_, _, a)| a.path == path) else {
-        let kind = on_host[0].0;
-        if rewritten_path(t.path) {
-            return Rewrite::Refused(format!("a path a browser rewrites on a `{kind}` login host"));
-        }
-        if on_host.iter().any(|(_, _, a)| near(a.path) == near(&path)) {
-            return Rewrite::Refused(format!("a near-match of an authorize path on a `{kind}` login host"));
-        }
-        return Rewrite::Unchanged;
+    if let Some(at) = on_host.iter().position(|(_, _, a)| a.path == path) {
+        let (kind, c, _) = on_host.swap_remove(at);
+        return Endpoint::At(kind, c);
+    }
+    let why = if rewritten_path(t.path) {
+        "a path a browser rewrites"
+    } else if on_host.iter().any(|(_, _, a)| near(a.path) == near(&path)) {
+        "a near-match of an authorize path"
+    } else {
+        return Endpoint::Off;
+    };
+    let (kind, c, _) = on_host.swap_remove(0);
+    Endpoint::Doubt(kind, c, format!("{why} on a `{kind}` login host"))
+}
+
+pub fn refused_browser(url: &str, claims: &[(String, BrowserRefused)]) -> Option<String> {
+    let t = target(url)?;
+    let endpoints = claims.iter().flat_map(|(kind, r)| r.authorize.iter().map(move |a| (kind.as_str(), r, a.as_str())));
+    let (kind, r) = match on_endpoint(&t, endpoints) {
+        Endpoint::Off => return None,
+        Endpoint::At(kind, r) | Endpoint::Doubt(kind, r, _) => (kind, r),
+    };
+    Some(format!("`{kind}`'s browser login can't be brokered from a sandbox: {}", r.hint))
+}
+
+pub fn rewrite(url: &str, instance_id: &str, claims: &[(String, Brokered)], verifier: &str, now: Instant) -> Rewrite {
+    let Some(t) = target(url) else { return Rewrite::Unchanged };
+    let endpoints = claims.iter().flat_map(|(kind, b)| b.authorize.iter().map(move |a| (kind.as_str(), b, a.as_str())));
+    let (kind, b) = match on_endpoint(&t, endpoints) {
+        Endpoint::Off => return Rewrite::Unchanged,
+        Endpoint::At(kind, b) => (kind, b),
+        Endpoint::Doubt(_, _, why) => return Rewrite::Refused(why),
     };
     let refused = |why: String| Rewrite::Refused(format!("an authorize URL for `{kind}` {why}"));
     if !t.https || !t.default_port {
@@ -238,7 +269,7 @@ pub fn rewrite(url: &str, instance_id: &str, claims: &[(String, Brokered)], veri
         .collect();
     let flow = Flow {
         instance_id: instance_id.to_string(),
-        kind: kind.clone(),
+        kind: kind.to_string(),
         challenge,
         verifier: verifier.to_string(),
         recorded_at: now,
@@ -474,6 +505,40 @@ mod tests {
             let url = format!("https://claude.com{path}?{}", params());
             assert_eq!(refused(&url), "a near-match of an authorize path on a `anthropic` login host", "{url}");
         }
+    }
+
+    fn chatgpt() -> Vec<InstanceClaim> {
+        let c = builtin::by_kind("chatgpt").unwrap();
+        vec![InstanceClaim { kind: c.kind.clone(), version: c.version(), claim: c.canonical(), phantom: "dsbx_chatgpt_x".into(), ..anthropic().remove(0) }]
+    }
+
+    const CODEX_AUTHORIZE: &str = "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann\
+        &redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM\
+        &code_challenge_method=S256&state=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk\
+        &scope=openid+profile+email+offline_access+api.connectors.read+api.connectors.invoke\
+        &id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=codex_cli_rs";
+
+    #[test]
+    fn codexs_browser_login_is_refused_naming_its_device_login() {
+        let refused = crate::credentials::instance::browser_refused(&chatgpt());
+        let want = "`chatgpt`'s browser login can't be brokered from a sandbox: log in with `codex login --device-auth`";
+        for url in [
+            CODEX_AUTHORIZE.to_string(),
+            CODEX_AUTHORIZE.replace(":1455", ":1457"),
+            "https://auth.openai.com/oauth/authorize".into(),
+            "https://AUTH.openai.com:443/oauth/%61uthorize?x=1".into(),
+            "https://auth.openai.com/oauth/authorize/".into(),
+            "https://auth.openai.com/oauth/x/../authorize?client_id=app_EMoamEEZ73f0CkXaXp7hrann".into(),
+            "http://auth.openai.com/oauth/authorize".into(),
+        ] {
+            assert_eq!(refused_browser(&url, &refused).as_deref(), Some(want), "{url}");
+        }
+        for url in ["https://auth.openai.com/codex/device", "https://chatgpt.com/oauth/authorize", "https://claude.ai/oauth/authorize", "mailto:a@b.c"] {
+            assert_eq!(refused_browser(url, &refused), None, "{url}");
+        }
+        assert_eq!(refused_browser(CODEX_AUTHORIZE, &[]), None, "an instance without the claim opens it as any URL");
+        assert!(crate::credentials::instance::browser_refused(&anthropic()).is_empty());
+        assert!(brokered(&chatgpt()).is_empty(), "chatgpt brokers no login yet");
     }
 
     #[test]

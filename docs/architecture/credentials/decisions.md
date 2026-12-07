@@ -73,7 +73,10 @@ for another claim's or instance's phantom (a `leak`, still refused the
 same way). The refusal is a `400` in OAuth's error shape,
 `unauthorized_client` with the reason in `error_description`, whatever
 the claim's `refusal` (the serve loop's own refusals there too), and
-names `devsandbox login <kind>`: logging in happens on the home. The
+names `devsandbox login <kind>`: logging in happens on the home; a
+claim pinning `browserRefused` names its hint instead, the login that
+works from the sandbox ([Device login only from a
+sandbox](#device-login-only-from-a-sandbox)). The
 marker is pinned, so dropping it is a new version to approve, and an
 upstream marker a build doesn't know fails the claim's canonical form
 rather than being dropped. Two exceptions. The routes an auth
@@ -122,7 +125,7 @@ refresh with any other token, is refused the same way.
   routes with a `{var}`, a query, a body or a
   phantom (each could carry a grant).
 - Code: `credentials::claim::Upstream::auth`, `credentials::claim::Upstream::pass`, `broker::policy::steps`,
-  `broker::policy::is_auth_host`, `broker::policy::Action::Exchange`,
+  `broker::policy::is_auth_host`, `broker::policy::auth_host_refusal`, `broker::policy::Action::Exchange`,
   `broker::serve::Service::request`, `broker::exchange::check`,
   `broker::refusal::Refusal::body`
 
@@ -134,7 +137,12 @@ their hash) asks for it as scope `other`; `deny` refuses it in the
 claim's shape, HTTP routes and GraphQL operations alike. A repo-fenced
 claim refuses such routes either way. A call with no phantom in an
 inject slot is decided before scopes and still goes upstream
-uninjected: a user's own key passes.
+uninjected: a user's own key passes. A provider claim's `never` names
+the routes on its model host that mint or hand out a credential
+(`anthropic`'s `create_api_key`; `chatgpt`'s `switch-workspace-token`
+and remote control enrollment): refused as `never` whatever the scope
+table or `other` say; a revoke or token endpoint on an auth host is
+refused there and needs no row.
 
 - Why: a provider's API holds routes no agent should reach with a
   brokered credential (minting keys, switching workspaces), and new ones
@@ -150,14 +158,15 @@ uninjected: a user's own key passes.
 
 ## Built-in provider claims
 
-The claims for model access (`anthropic` first) ship in devsandbox, one
+The claims for model access (`anthropic` and `chatgpt`) ship in devsandbox, one
 per provider, as data in the feature-claim format
 (`credentials::builtin`), parsed by the same rules a feature's claim
 takes (`claim::parse_builtin`) but with no wiring. Each is an intercept
 claim on the provider's own hosts, OAuth only, its auth hosts refused
 but a brokered login's code exchange, and every route its scope table doesn't name denied. Agent features
 wire it: `credentials.<builtin-kind>` with wiring fields only
-(`phantom.env`, `phantom.files`, `ca`); any other field there is
+(`phantom.env`, `phantom.files`, `ca`, each optional: a tool writing its
+own token file after a brokered login needs no phantom wiring); any other field there is
 refused, `git` and `baseUrl` included, and so is a feature's own claim
 on a built-in's kind or host.
 At `run` every wiring of one built-in joins its one claim: one claim,
@@ -183,7 +192,9 @@ which pins and records the shipped version.
   starts like a real OAuth access token on purpose: Claude Code takes a
   token as OAuth by its `sk-ant-oat` prefix. So a scan for token-shaped
   values (a leak detector, a pasted token's check) must exclude the
-  phantom table first, or it flags every phantom.
+  phantom table first, or it flags every phantom. `chatgpt`'s,
+  `dsbx_chatgpt_`, keeps to base64url's alphabet: a JWT phantom carries
+  the plain phantom as its signature segment.
 - Rejected: agent features owning provider claims (each would claim the
   same host, and each feature's copy would be one more version to
   approve); base-URL mode (any `ANTHROPIC_BASE_URL` off
@@ -203,9 +214,10 @@ which pins and records the shipped version.
   version drift as config drift (`commands::drift_decision` compares
   config and build hashes; a rebuild is the one path that re-pins).
 - Code: `credentials::builtin::by_kind`, `src/credentials/builtin/anthropic.json`,
+  `src/credentials/builtin/chatgpt.json`,
   `credentials::claim::parse`, `credentials::instance::select`,
   `credentials::home::record_builtin`, `broker::policy::steps`,
-  `broker::anthropic_claim`
+  `broker::anthropic_claim`, `broker::chatgpt_claim`
 
 ## Phantom files on per-instance mounts
 
@@ -427,6 +439,46 @@ an expired code) in the answer, the log and a desktop notice.
   `broker::serve::Service::refresh`, `broker::policy::refresh_holder`,
   `credentials::oauth::refresh::Renewer::current`,
   `credentials::home::store_login`, `credentials::instance::InstanceClaim::minted`
+
+## Device login only from a sandbox
+
+A provider whose client's browser login isn't brokered pins that
+login as refused (`browserRefused`: its authorize URLs and a hint), and
+its client logs in from a sandbox by its device flow only. `chatgpt` is
+the one: Codex's browser login (`codex login`) is refused, naming `codex
+login --device-auth`. An instance holding the claim that opens a URL on
+(or near) one of those endpoints is refused by the opener, never opened
+as is; the broker's every refusal on the claim's auth hosts names the
+same hint, so a code exchange that got there anyway (a URL opened by
+hand, a browser inside the sandbox) says what to run instead. The hint
+is pinned with the endpoints: it is the claim's data, not code per
+provider.
+
+- Why: opened as is, Codex's authorize URL carries the sandbox's own
+  challenge and a `redirect_uri` on its `127.0.0.1:1455` (or `1457`),
+  a loopback callback the opener forwards into the instance
+  (`open::loopback_ports`, `open::forward_loopbacks`): the sandbox would
+  receive a code bound to a verifier it holds, redeemable at
+  `auth.openai.com` by any client in it that ignores the proxy. The
+  device flow holds no callback and, brokered, leaves the sandbox
+  neither a handle it could poll with nor a code and verifier it could
+  redeem. Refused at the opener, the user learns the way that works
+  before signing in.
+- Rejected: brokering the browser flow as `anthropic`'s is (the host's
+  challenge in the authorize URL, the existing loopback forward carrying
+  the callback, the exchange swapping in the host's verifier): a second
+  brokered flow for one client when its device flow covers the login.
+  The browser login is also followed by the API-key token exchange
+  (`requested_token=openai-api-key`, a real key), which fail closed
+  refuses on the auth host; Codex makes that exchange best-effort
+  (`obtain_api_key(…).ok()` in its `login/src/server.rs`), so its
+  refusal would leave `OPENAI_API_KEY` null without failing the login. A plain
+  refusal without the hint (Codex prints a code exchange's
+  `error_description`, the one place to say what works); a hint per
+  call site in code (the next provider would need code too).
+- Code: `credentials::claim::BrowserRefused`, `broker::logins::refused_browser`,
+  `open::prepare`, `broker::policy::auth_host_refusal`,
+  `src/credentials/builtin/chatgpt.json`
 
 ## Login requests
 

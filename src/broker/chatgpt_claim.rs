@@ -1,0 +1,207 @@
+//! Test-only: the built-in `chatgpt` claim held to the calls Codex makes
+//! (`tests/fixtures/agents/codex-calls.json`: those a session, a login and
+//! a logout make, and the ones only a user action, a non-default feature
+//! or another plan does, read from Codex's source), each decided by
+//! [`policy::decide`] as a call carrying the phantom. Every `scope` call is
+//! injected, every `other` one refused under `other: deny`, every `never`
+//! one refused as `never`, every `auth` one refused as an auth host naming
+//! the claim's `browserRefused.hint`; a call the start or a turn needs
+//! must be a `scope` one, every scoped route is some `scope` call's, and no
+//! scoped route may be shadowed by another scope's. An `upgrade` call (the
+//! WebSocket handshake) is refused at head parse today, a 400 that fails
+//! Codex's turn: the one needed call not served, until WebSockets are
+//! brokered; its route's verdict is held for that.
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::HttpError;
+use super::head::parse_head;
+use super::policy::tests::{caller, claims, instance};
+use super::policy::{self, Action, Call, Sources};
+use super::route::{self, Scoped};
+use crate::config::Access;
+use crate::credentials::builtin;
+use crate::credentials::claim::{self, Claim, Route};
+use crate::credentials::home::{Entry, Home, Version};
+use crate::devsbd::proto::ProxyHeader;
+use crate::state::{Instance, State};
+
+const PHANTOM: &str = "dsbx_chatgpt_phantom";
+
+const DEVICE_LOGIN: &str = "log in with `codex login --device-auth`";
+
+#[derive(Deserialize)]
+struct Calls {
+    session: Vec<Captured>,
+    in_the_source: Vec<Captured>,
+    elsewhere: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Captured {
+    host: String,
+    call: String,
+    #[serde(default)]
+    needed: bool,
+    #[serde(default)]
+    upgrade: bool,
+    want: String,
+}
+
+fn calls() -> Calls {
+    serde_json::from_str(include_str!("../../tests/fixtures/agents/codex-calls.json")).unwrap()
+}
+
+fn chatgpt() -> Claim {
+    builtin::by_kind("chatgpt").unwrap().clone()
+}
+
+struct Src(Home);
+
+impl Sources for Src {
+    fn home(&self) -> anyhow::Result<Home> {
+        Ok(self.0.clone())
+    }
+    fn access(&self, _: &Instance, _: &str) -> anyhow::Result<Option<Access>> {
+        Ok(None)
+    }
+}
+
+fn setup() -> (State, Src) {
+    let claim = chatgpt();
+    let mut state = State::default();
+    state.instances.insert("web-1".into(), instance("web-1", claims(std::slice::from_ref(&claim), &[PHANTOM])));
+    let mut entry = Entry::new("chatgpt", Some(vec!["work".into()]));
+    entry.approve(Version::of(&claim));
+    (state, Src(Home::from([("chatgpt".to_string(), entry)])))
+}
+
+fn decide_raw(state: &State, src: &Src, host: &str, raw: &str) -> policy::Outcome {
+    let head = parse_head(raw.as_bytes()).unwrap();
+    let header = ProxyHeader::Intercept { host: host.to_string(), port: 443 };
+    policy::decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, state, src)
+}
+
+fn decide(state: &State, src: &Src, c: &Captured) -> policy::Outcome {
+    let (method, target) = c.call.split_once(' ').unwrap();
+    let raw = format!("{method} {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {PHANTOM}\r\nchatgpt-account-id: acct-1\r\n\r\n", c.host);
+    decide_raw(state, src, &c.host, &raw)
+}
+
+fn body(o: &policy::Outcome) -> Value {
+    let Action::Refuse(r) = &o.action else { panic!("{:?}", o.action) };
+    serde_json::from_slice(&r.body(o.context.shape.as_ref()).1).unwrap()
+}
+
+#[test]
+fn every_codex_call_is_decided_as_the_claim_means() {
+    let claim = chatgpt();
+    let (state, src) = setup();
+    let calls = calls();
+    let mut wrong = Vec::new();
+    let mut unserved = Vec::new();
+    for c in calls.session.iter().chain(&calls.in_the_source) {
+        if c.upgrade {
+            let (method, target) = c.call.split_once(' ').unwrap();
+            let raw = format!("{method} {target} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n", c.host);
+            let refused = parse_head(raw.as_bytes()).err();
+            assert_eq!(refused.as_ref().map(HttpError::status), Some(400), "`{}`: {refused:?}", c.call);
+            assert_eq!(refused, Some(HttpError::Upgrade));
+            if c.needed {
+                unserved.push(c.call.as_str());
+            }
+        }
+        let o = decide(&state, &src, c);
+        if c.needed && c.want != "scope" {
+            wrong.push(format!("`{} {}` is needed to start or run a turn, so it must be scoped", c.host, c.call));
+        }
+        let ok = match (c.want.as_str(), &o.action) {
+            ("scope", Action::Inject(_)) => true,
+            ("other", Action::Refuse(r)) => r.reason.contains("the claim denies every route it doesn't name"),
+            ("never", Action::Refuse(r)) => r.reason.contains("is a `never` route"),
+            ("auth", Action::Refuse(r)) => {
+                r.status == 400
+                    && o.context.shape == Some(claim::Refusal::Oauth {})
+                    && r.reason.contains("is an auth host")
+                    && r.todo.as_deref() == Some(DEVICE_LOGIN)
+            }
+            _ => false,
+        };
+        if !ok {
+            wrong.push(format!("`{} {}` wants {}, got {:?}", c.host, c.call, c.want, o.action));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(unserved, ["GET /backend-api/codex/responses"], "needed but refused at head parse until WebSockets are brokered");
+
+    let p = &claim.pinned;
+    let exercised: Vec<Route> = calls
+        .session
+        .iter()
+        .chain(&calls.in_the_source)
+        .filter(|c| c.want == "scope")
+        .filter_map(|c| {
+            let (m, path) = c.call.split_once(' ').unwrap();
+            route::scope_of(p, m, path).unwrap().route
+        })
+        .collect();
+    for r in p.scopes.values().flat_map(|s| &s.routes) {
+        assert!(exercised.contains(r), "`{r}` is scoped, but no call the client makes needs it");
+    }
+    for r in &p.never {
+        let named = calls.in_the_source.iter().any(|c| c.want == "never" && c.call == r.to_string());
+        assert!(named, "`{r}` is `never`, but no call the client makes is it");
+    }
+
+    for host in &calls.elsewhere {
+        assert!(claim.pinned.upstreams.iter().all(|u| u.host != *host), "`{host}` isn't the claim's: it goes out as any egress");
+    }
+}
+
+#[test]
+fn a_refusal_on_the_model_host_is_the_error_message_codex_prints() {
+    let (state, src) = setup();
+    let raw = format!("POST /backend-api/codex/analytics-events/events HTTP/1.1\r\nHost: chatgpt.com\r\nAuthorization: Bearer {PHANTOM}\r\n\r\n");
+    let doc = body(&decide_raw(&state, &src, "chatgpt.com", &raw));
+    let message = doc["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("devsandbox: ") && message.contains("denies every route it doesn't name"), "{doc}");
+    assert_eq!(doc["devsandbox"]["verdict"], "refused");
+}
+
+#[test]
+fn a_code_exchange_from_the_sandbox_is_refused_naming_the_device_login() {
+    let (state, src) = setup();
+    let form = "grant_type=authorization_code&code=c&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&client_id=app_EMoamEEZ73f0CkXaXp7hrann&code_verifier=v";
+    let raw = format!(
+        "POST /oauth/token HTTP/1.1\r\nHost: auth.openai.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n",
+        form.len()
+    );
+    let o = decide_raw(&state, &src, "auth.openai.com", &raw);
+    let Action::Refuse(r) = &o.action else { panic!("{:?}", o.action) };
+    assert_eq!(r.status, 400);
+    let doc = body(&o);
+    assert_eq!(doc["error"], "unauthorized_client");
+    let description = doc["error_description"].as_str().unwrap();
+    assert!(description.ends_with(&format!("({DEVICE_LOGIN})")), "Codex prints `error_description`: {description}");
+    assert!(description.contains("never its browser login"), "{description}");
+}
+
+#[test]
+fn every_scoped_route_matches_itself_and_never_is_unreachable() {
+    let p = chatgpt().pinned;
+    let instance = |path: &str| -> String {
+        path.split('/').map(|seg| if seg.starts_with('{') { "x1" } else { seg }).collect::<Vec<_>>().join("/")
+    };
+    for (name, s) in &p.scopes {
+        for r in &s.routes {
+            let Route::Http { method, path } = r else { panic!("`{r}`: the claim has no GraphQL") };
+            let got = route::scope_of(&p, method.as_str(), &instance(path)).unwrap().scoped;
+            assert_eq!(got, Scoped::Scope(name.clone()), "`{r}`: shadowed by another scope's route");
+        }
+    }
+    for r in &p.never {
+        let Route::Http { method, path } = r else { panic!("`{r}`") };
+        assert_eq!(route::scope_of(&p, method.as_str(), &instance(path)).unwrap().scoped, Scoped::Never, "{r}");
+    }
+}

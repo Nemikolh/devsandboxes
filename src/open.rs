@@ -513,6 +513,9 @@ fn broker_login(
     logins: &Logins,
     log: fn(&str),
 ) -> Result<String, String> {
+    if let Some(why) = logins::refused_browser(url, &crate::credentials::instance::browser_refused(claims)) {
+        return Err(why);
+    }
     let brokered = crate::credentials::instance::brokered(claims);
     if brokered.is_empty() {
         return Ok(url.to_string());
@@ -1141,5 +1144,14 @@ mod tests {
         let why = broker_login("web", "id-1", &format!("{url}#x"), &claims, &logins, broker_log).unwrap_err();
         assert_eq!(why, "an authorize URL for `anthropic` with a fragment");
         assert_eq!(logins.take("id-1", "anthropic", challenge), None, "a refusal records nothing");
+
+        let chatgpt = crate::credentials::builtin::by_kind("chatgpt").unwrap();
+        let both = [claims[0].clone(), InstanceClaim { kind: chatgpt.kind.clone(), version: chatgpt.version(), claim: chatgpt.canonical(), ..claims[0].clone() }];
+        let codex = "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann\
+                     &redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&state=s";
+        let why = broker_login("web", "id-1", codex, &both, &logins, broker_log).unwrap_err();
+        assert!(why.contains("log in with `codex login --device-auth`"), "{why}");
+        assert!(broker_login("web", "id-1", &url, &both, &logins, broker_log).unwrap().contains("platform.claude.com%2Foauth%2Fcode%2Fcallback"));
+        assert_eq!(broker_login("web", "id-1", codex, &claims, &logins, broker_log).as_deref(), Ok(codex), "not the instance's claim");
     }
 }

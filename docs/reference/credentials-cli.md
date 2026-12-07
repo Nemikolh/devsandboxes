@@ -46,7 +46,7 @@ A credential has a name (`sentry-work`, `check_name`:
 `access.<kind>` name the kind; `credentials.toml` and
 `access.<kind>.credential` name the credential, so one host can hold one
 credential per Sentry org, each granted to its own profiles. A built-in
-claim's kind (`anthropic`, [providers](../architecture/credentials/providers.md))
+claim's kind (`anthropic`, `chatgpt`, [providers](../architecture/credentials/providers.md))
 may be the credential's name too: `devsandbox login anthropic` logs in to
 that claim, `devsandbox login anthropic-work --kind anthropic` to the
 same claim under another name.
@@ -87,7 +87,8 @@ Before reading the secret, a built-in claim's `note` is shown
 inference only, and a `claude /login` access token expires within hours;
 a login Claude Code runs in a sandbox is brokered and renewed by the
 home; a Claude subscription token's terms allow it only in
-Claude Code; not part of the claim's version). A pasted value shaped like
+Claude Code; `chatgpt`: pasted, a ChatGPT access token lasts only until
+it expires, never renewed; not part of the claim's version). A pasted value shaped like
 a phantom (`instance::looks_like_phantom`, a JWT by its signature
 segment: a built-in's phantom prefix;
 exactly a phantom some instance holds in `state.toml`, a minted refresh
@@ -96,7 +97,7 @@ minted shape, the `--feature` claim's `phantom.prefix` or `dsbx_<kind>_`
 then 24 base62 characters; a real token sharing a feature's prefix, as
 Sentry's `sntrys_` org tokens do, passes) is refused as a sandbox's placeholder,
 before the claim's `tokens.accept` check (`anthropic`: `sk-ant-oat`, so
-an `sk-ant-api…` key is refused).
+an `sk-ant-api…` key is refused; `chatgpt`: `eyJ`, a JWT).
 
 `--broad` makes a broad credential: one whose token may be of the
 claim's `tokens.broad` prefixes (the github claim's `gho_`, gh's own

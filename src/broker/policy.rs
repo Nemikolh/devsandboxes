@@ -119,7 +119,7 @@ use super::route::{self, Scoped};
 use crate::config::Access;
 use crate::credentials::answers::{Kind, Remembered};
 use super::exchange;
-use crate::credentials::claim::{self, Brokered, Mode, Pinned, Refusal as Shape, Slot};
+use crate::credentials::claim::{self, Brokered, BrowserRefused, Mode, Pinned, Refusal as Shape, Slot};
 use crate::credentials::fence;
 use crate::credentials::home::{self, Home};
 use crate::credentials::instance::{self, InstanceClaim};
@@ -396,7 +396,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         if own_claim.brokered.as_ref().is_some_and(exchanges) {
             return exchange(inst, key, own, &token_url, sources, cx);
         }
-        return Err(auth_host_refusal(upstream, &own.kind));
+        return Err(auth_host_refusal(upstream, &own.kind, own_claim.browser_refused.as_ref()));
     }
 
     let head = call.head;
@@ -730,13 +730,21 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     })))
 }
 
-fn auth_host_refusal(upstream: &str, kind: &str) -> Refusal {
-    Refusal::new(
-        400,
-        "refused",
-        format!("`{upstream}` is an auth host of the `{kind}` claim: no login or token exchange from the sandbox goes through, log in on the home"),
-    )
-    .todo(format!("devsandbox login {kind}"))
+fn auth_host_refusal(upstream: &str, kind: &str, browser_refused: Option<&BrowserRefused>) -> Refusal {
+    match browser_refused {
+        None => Refusal::new(
+            400,
+            "refused",
+            format!("`{upstream}` is an auth host of the `{kind}` claim: no login or token exchange from the sandbox goes through, log in on the home"),
+        )
+        .todo(format!("devsandbox login {kind}")),
+        Some(r) => Refusal::new(
+            400,
+            "refused",
+            format!("`{upstream}` is an auth host of the `{kind}` claim: from the sandbox only the logins it brokers go through, never its browser login"),
+        )
+        .todo(r.hint.clone()),
+    }
 }
 
 fn read_sources(sources: &dyn Sources, inst: &Instance, kind: &str) -> Result<(Access, Home), Refusal> {

@@ -48,6 +48,8 @@ pub mod asks;
 #[cfg(unix)]
 pub mod audit;
 pub mod body;
+#[cfg(test)]
+mod chatgpt_claim;
 #[cfg(unix)]
 pub mod exchange;
 #[cfg(test)]

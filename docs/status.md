@@ -33,9 +33,15 @@ limitation means editing this file in the same commit.
   the home, stored and renewed in the claim's encoding, answered with
   phantoms), and its refresh grants answered by the broker with the
   same phantoms (step 3, first part), and JWT phantoms, known by their
-  signature segment (step 3, second part; nothing mints them yet). Next:
-  `chatgpt`, its device login, its refresh with fresh JWT phantoms and
-  the WebSocket decision (step 3).
+  signature segment (step 3, second part; nothing mints them yet), and
+  the `chatgpt` provider claim (step 3, third part: Codex's routes, auth
+  host refused, its browser login refused naming `codex login
+  --device-auth`, `devsandbox login chatgpt` with a pasted access token).
+  Next: the brokered device login for `chatgpt` (until then every
+  request to `auth.openai.com` is refused, so Codex can't log in from a
+  sandbox), its refresh with fresh JWT phantoms, brokered WebSockets,
+  the device-login `Login` variant for `devsandbox login chatgpt` on the
+  home, and Codex's phantom `auth.json` (step 3).
   → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
 
 
@@ -434,7 +440,7 @@ is frozen: no new work on it.
   memory, never pinned: an org renamed upstream stops matching until its
   new slug is edited into `credentials.toml` by hand.
   → [broker](architecture/credentials/broker.md#the-org-fence); `broker::orgs::Cache`
-- An upgrade that changes a built-in claim (`anthropic`) reaches an
+- An upgrade that changes a built-in claim (`anthropic`, `chatgpt`) reaches an
   instance only at its rebuild, with no prompt or warning: until then the
   broker serves the version it was pinned to at `run`, from the copy
   `credentials.toml` recorded then.
@@ -454,6 +460,34 @@ is frozen: no new work on it.
   sandbox's to redeem; only `devsandbox login <kind>` keeps the front
   channel off the sandbox.
   → [broker](architecture/credentials/broker.md#brokered-login); `broker::logins::rewrite`
+- Codex can't run a turn through the broker: its WebSocket handshake to
+  `chatgpt.com` is refused at head parse with a `400`
+  (`HttpError::Upgrade`), which Codex takes as an invalid request, never
+  retried and never switched to SSE (only a `426` switches it), until
+  WebSockets are brokered.
+  → [providers](architecture/credentials/providers.md#chatgpt); `broker::head::parse_head`
+- An account whose `wham/accounts/check` names a
+  `workspace_backend_origin` (`gov.chatgpt.com`, say) has Codex send its
+  model calls to that host (`apply_workspace_routing`, its
+  `model-provider/src/workspace_routing.rs`), which the `chatgpt` claim
+  doesn't intercept: they leave uninjected and fail.
+  → [providers](architecture/credentials/providers.md#chatgpt)
+- Codex on a business, edu or enterprise ChatGPT plan fetches its
+  workspace config bundle (`/backend-api/wham/config/bundle`) at start;
+  `chatgpt` denies it, Codex retries it 5 times and then fails to load
+  its managed requirements (its `cloud-config/src/service.rs`,
+  `config/src/loader/managed_requirements.rs`).
+  → [providers](architecture/credentials/providers.md#chatgpt)
+- Codex's image tool (feature `image_generation`, on by default for paid
+  plans) calls `/backend-api/codex/images/generations` and `/edits`,
+  which `chatgpt` denies: the model can't generate images.
+  → [providers](architecture/credentials/providers.md#chatgpt)
+- Codex's best-effort calls are denied by `chatgpt`, each failing
+  quietly: the apps MCP server (`/backend-api/ps/mcp`, so no connector
+  tools), the installed plugins sync, the analytics events, a plugin's
+  entitlement check (`/backend-api/accounts/verified_access`) and the
+  security setup notice.
+  → [providers](architecture/credentials/providers.md#chatgpt)
 - A Console login brokered from Claude Code isn't usable: its API key
   comes from `create_api_key`, a `never` route of the `anthropic` claim;
   only a claude.ai login is.

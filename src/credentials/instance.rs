@@ -75,6 +75,13 @@ pub fn brokered(claims: &[InstanceClaim]) -> Vec<(String, claim::Brokered)> {
         .collect()
 }
 
+pub fn browser_refused(claims: &[InstanceClaim]) -> Vec<(String, claim::BrowserRefused)> {
+    claims
+        .iter()
+        .filter_map(|c| Some((c.kind.clone(), claim::from_canonical(&c.claim).ok()?.1.browser_refused?)))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Listener {
@@ -692,6 +699,27 @@ mod tests {
 
         let again = plan(&selected, &planned.claims, None, None, None, &[], |_| panic!("kept")).unwrap();
         assert_eq!(again.claims[0].phantom, rec.phantom, "a rebuild keeps the phantom");
+    }
+
+    #[test]
+    fn a_builtin_wired_without_a_phantom_still_gets_one_and_sets_only_its_ca() {
+        let path = format!("{}/tests/fixtures/features/codex/devcontainer-feature.json", env!("CARGO_MANIFEST_DIR"));
+        let feature: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let codex = claim::from_customizations("./codex", feature.get("customizations")).unwrap().remove(0);
+        let selected = select(vec![("./codex".to_string(), codex), ("./claude-code".into(), claude_code())]).unwrap();
+        let chatgpt = selected.iter().find(|s| s.claim.kind == "chatgpt").unwrap();
+        assert!(chatgpt.builtin);
+        assert_eq!(chatgpt.ca_envs().collect::<Vec<_>>(), ["CODEX_CA_CERTIFICATE"]);
+
+        let planned = plan(&selected, &[], None, None, None, &[], mint_phantom).unwrap();
+        let rec = planned.claims.iter().find(|c| c.kind == "chatgpt").unwrap();
+        assert!(rec.phantom.starts_with("dsbx_chatgpt_") && looks_like_phantom(&rec.phantom, &[], &[]), "{}", rec.phantom);
+        assert_eq!(rec.version, crate::credentials::builtin::by_kind("chatgpt").unwrap().version());
+        let proxied = &planned.proxy.as_ref().unwrap().hosts;
+        assert!(["chatgpt.com", "auth.openai.com", "api.anthropic.com"].iter().all(|h| proxied.contains(&h.to_string())), "{proxied:?}");
+        assert!(env(chatgpt, rec).is_empty(), "no phantom env");
+        let (files, warnings) = render_files(chatgpt, rec, "/home/dev", "dev", &[]);
+        assert!(files.is_empty() && warnings.is_empty());
     }
 
     #[test]
