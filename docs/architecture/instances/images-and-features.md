@@ -131,7 +131,8 @@ Order (install order) and the lack of arguments are the same.
   variable, any other missing bind source (creating it would hand the
   container an empty stub instead of a clear signal), a file bind on a runtime without
   file binds. The target of one of the feature's own updates is mounted
-  read-only.
+  read-only, and so is each one `customizations.devsandbox.readonlyMounts`
+  lists.
 - `privileged`: OR-ed with the sandbox's `privileged` (`false` can't veto a
   feature). Skipped with a warning where the runtime has no `--privileged`.
 
@@ -154,6 +155,16 @@ Order (install order) and the lack of arguments are the same.
   (`updates::parse_duration`), default `7d` (`updates::DEFAULT_EVERY`).
   Unknown fields, a bad entry or a name declared twice fail the feature's
   parse. [Running an update](#running-an-update) below.
+- `customizations.devsandbox.readonlyMounts`: a list of targets of the
+  feature's own `mounts` (as written, before `${…}` substitution) mounted
+  read-only, as a config mount with `readonly = true`, unless a sandbox
+  mount on the same target overrides it
+  (`features::readonly_mounts` marks them in `FeatureMetadata::mounts` at
+  parse, so `feature_container_opts` renders `readonly`): the feature
+  schema's mounts have no `readonly`. A mount already read-only stays so;
+  an unlisted one is unchanged. A target that isn't one of the feature's
+  mounts, one listed twice, or a value that isn't a list of strings fails
+  the feature's parse.
 - `customizations.devsandbox.endpoints`: the feature's endpoints
   (`FeatureMetadata::endpoints`, `endpoints::from_customizations`), an
   object `{ "<name>": { "socket": "/abs/path" } }` or

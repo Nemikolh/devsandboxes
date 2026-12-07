@@ -879,6 +879,54 @@ chmod +x ./devcontainer-features-install.sh && \
     }
 
     #[test]
+    fn a_feature_mount_listed_in_readonly_mounts_is_read_only() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("devsandbox-feature-ro-{stamp}"));
+        let feat = dir.join("cfg/features/ro");
+        std::fs::create_dir_all(&feat).unwrap();
+        std::fs::write(
+            feat.join("devcontainer-feature.json"),
+            r#"{"id": "ro",
+            "mounts": [
+                {"type": "bind", "source": "${sharedVolumes}/ro-skills", "target": "/opt/skills"},
+                "type=bind,source=${sharedVolumes}/ro-rw,target=/opt/rw"
+            ],
+            "customizations": {"devsandbox": {"readonlyMounts": ["/opt/skills"]}}}"#,
+        )
+        .unwrap();
+        let config_dir = dir.join("cfg");
+        let shared = dir.join("shared");
+        let ctx = MountContext {
+            config_dir: config_dir.to_str().unwrap(),
+            workspace_folder: "/host/app",
+            workspace_folder_basename: "app",
+            shared_volumes: shared.to_str().unwrap(),
+            instance: "app",
+            container_env: None,
+        };
+        let props = SandboxProperties {
+            features: Some(BTreeMap::from([(
+                "./features/ro".to_string(),
+                FeatureOptions::Options(BTreeMap::new()),
+            )])),
+            ..Default::default()
+        };
+        let opts = feature_container_opts(&props, &ctx, &[], "/workspaces/app", None);
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = shared.to_str().unwrap();
+        assert_eq!(
+            opts.unwrap().mounts,
+            [
+                format!("type=bind,source={shared}/ro-skills,target=/opt/skills,readonly"),
+                format!("type=bind,source={shared}/ro-rw,target=/opt/rw"),
+            ]
+        );
+    }
+
+    #[test]
     fn feature_mount_sources_are_created_by_source_kind_and_an_update_mount_as_a_dir() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

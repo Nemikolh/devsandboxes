@@ -38,7 +38,7 @@ use std::process::Command;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
-use crate::config::{LifecycleCommand, Mount};
+use crate::config::{parse_shorthand, LifecycleCommand, Mount};
 use crate::credentials::claim::{self, Claim};
 use crate::endpoints::{self, Endpoint};
 use crate::updates::{self, Update};
@@ -314,6 +314,7 @@ impl FeatureMetadata {
         md.credentials = claim::from_customizations(&feature, customizations.as_ref())?;
         md.updates = updates::from_customizations(&feature, customizations.as_ref(), &md.mounts)?;
         md.endpoints = endpoints::from_customizations(&feature, customizations.as_ref())?;
+        readonly_mounts(&feature, customizations.as_ref(), &mut md.mounts)?;
         Ok(md)
     }
 
@@ -322,6 +323,42 @@ impl FeatureMetadata {
             .with_context(|| format!("cannot read {}", path.display()))?;
         Self::parse(&contents).with_context(|| format!("in {}", path.display()))
     }
+}
+
+fn readonly_mounts(feature: &str, customizations: Option<&serde_json::Value>, mounts: &mut [Mount]) -> Result<()> {
+    let field = "`customizations.devsandbox.readonlyMounts`";
+    let listed = match customizations.and_then(|c| c.pointer("/devsandbox/readonlyMounts")) {
+        None | Some(serde_json::Value::Null) => return Ok(()),
+        Some(listed) => listed,
+    };
+    let targets: Option<Vec<&str>> = listed.as_array().and_then(|l| l.iter().map(serde_json::Value::as_str).collect());
+    let Some(targets) = targets else {
+        bail!("feature `{feature}`: {field} must be a list of mount targets");
+    };
+    for (i, target) in targets.iter().enumerate() {
+        if targets[..i].contains(target) {
+            bail!("feature `{feature}`: {field}: `{}` is listed twice", target.escape_debug());
+        }
+        let mut found = false;
+        for mount in mounts.iter_mut() {
+            let own = match mount {
+                Mount::Shorthand(s) => parse_shorthand(s).is_ok_and(|(_, _, t, _)| t == *target),
+                Mount::Object(o) => o.target == *target,
+            };
+            if !own {
+                continue;
+            }
+            found = true;
+            match mount {
+                Mount::Shorthand(s) => s.push_str(",readonly"),
+                Mount::Object(o) => o.readonly = Some(true),
+            }
+        }
+        if !found {
+            bail!("feature `{feature}`: {field}: `{}` isn't the target of one of the feature's `mounts`", target.escape_debug());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -1166,6 +1203,71 @@ mod tests {
         let bad = r#"{"id": "zidane", "customizations": {"devsandbox": {"endpoints": {"z": {"socket": "/z.sock", "caller": 1}}}}}"#;
         let e = format!("{:#}", FeatureMetadata::parse(bad).unwrap_err());
         assert!(e.contains("feature `zidane`: endpoint `z`: invalid type"), "{e}");
+    }
+
+    #[test]
+    fn metadata_marks_the_listed_mounts_readonly() {
+        let json = r#"{"id": "zidane",
+            "mounts": [
+                {"source": "${sharedVolumes}/zidane-skills", "target": "/var/lib/zidane/skills"},
+                "source=${sharedVolumes}/zidane-extensions,target=/var/lib/zidane/extensions,readonly=false",
+                {"source": "${sharedVolumes}/settings.json", "target": "/etc/zidane/settings.json", "readonly": true},
+                {"source": "${sharedVolumes}/zidane-${instance}", "target": "/var/lib/zidane/state"},
+                {"source": "${sharedVolumes}/zidane-bin", "target": "/var/lib/zidane/${instance}/bin"}
+            ],
+            "customizations": {"devsandbox": {"readonlyMounts": [
+                "/var/lib/zidane/skills", "/var/lib/zidane/extensions", "/var/lib/zidane/${instance}/bin"
+            ]}}}"#;
+        let md = FeatureMetadata::parse(json).unwrap();
+        let ctx = crate::config::MountContext {
+            config_dir: "/cfg",
+            workspace_folder: "/w",
+            workspace_folder_basename: "w",
+            shared_volumes: "/sv",
+            instance: "i",
+            container_env: None,
+        };
+        let args: Vec<String> = md.mounts.iter().map(|m| m.resolve(&ctx).unwrap().to_arg()).collect();
+        assert_eq!(
+            args,
+            [
+                "type=bind,source=/sv/zidane-skills,target=/var/lib/zidane/skills,readonly",
+                "type=bind,source=/sv/zidane-extensions,target=/var/lib/zidane/extensions,readonly",
+                "type=bind,source=/sv/settings.json,target=/etc/zidane/settings.json,readonly",
+                "type=bind,source=/sv/zidane-i,target=/var/lib/zidane/state",
+                "type=bind,source=/sv/zidane-bin,target=/var/lib/zidane/i/bin,readonly",
+            ]
+        );
+
+        let unlisted = r#"{"id": "z", "mounts": [{"source": "/a", "target": "/a"}], "customizations": {"devsandbox": {"readonlyMounts": null}}}"#;
+        for json in [unlisted, r#"{"id": "z", "mounts": [{"source": "/a", "target": "/a"}]}"#] {
+            let md = FeatureMetadata::parse(json).unwrap();
+            assert!(!md.mounts[0].resolve(&ctx).unwrap().readonly, "{json}");
+        }
+    }
+
+    #[test]
+    fn metadata_refuses_a_bad_readonly_mounts_list() {
+        let parse = |list: &str| {
+            let json = format!(
+                r#"{{"id": "zidane", "mounts": [{{"source": "/a", "target": "/a"}}, "source=/b,target=/b"],
+                "customizations": {{"devsandbox": {{"readonlyMounts": {list}}}}}}}"#
+            );
+            FeatureMetadata::parse(&json).map(|_| ()).map_err(|e| format!("{e:#}"))
+        };
+        parse(r#"["/a", "/b"]"#).unwrap();
+        let cases = [
+            (r#"["/nope"]"#, "`/nope` isn't the target of one of the feature's `mounts`"),
+            (r#"["/a", "/b", "/a"]"#, "`/a` is listed twice"),
+            (r#""/a""#, "must be a list of mount targets"),
+            (r#"{"/a": true}"#, "must be a list of mount targets"),
+            (r#"["/a", 1]"#, "must be a list of mount targets"),
+        ];
+        for (list, want) in cases {
+            let e = parse(list).unwrap_err();
+            assert!(e.starts_with("feature `zidane`: `customizations.devsandbox.readonlyMounts`"), "{list}: {e}");
+            assert!(e.contains(want), "{list}: {e}");
+        }
     }
 
     #[test]

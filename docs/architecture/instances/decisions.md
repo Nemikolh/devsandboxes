@@ -343,6 +343,23 @@ Mechanism: [mounts and state](mounts-and-state.md#what-run-mounts).
   sandbox keys, and a dotted variable value would still break it).
 - Code: `config::Mount::resolve`, `commands::run::mounts::ensure_bind_source`
 
+## Read-only feature mounts
+
+A feature makes some of its own mounts read-only by listing their targets
+in `customizations.devsandbox.readonlyMounts`; each must be one of its
+mounts. Mechanism:
+[images and features](images-and-features.md#what-features-ask-of-the-container).
+
+- Why: the devcontainer feature schema forbids `readonly` on a feature's
+  mounts and feature repos validate against it, yet a feature sharing a
+  `${sharedVolumes}` dir its tool trusts (an agent's skills or settings)
+  needs it read-only in every sandbox, so one sandbox can't plant
+  something that steers the tool in the others.
+- Rejected: every shared bind read-only automatically (breaks features
+  that share a writable cache or state dir); relaxing the schema
+  (`readonly` on feature mounts fails the feature repos' CI).
+- Code: `features::readonly_mounts`, `commands::run::image::feature_container_opts`
+
 ## Build log tee
 
 `run`, `rebuild` and `start` tee fds 1 and 2 into the instance's build log
