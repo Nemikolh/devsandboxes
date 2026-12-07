@@ -1116,6 +1116,7 @@ mod tests {
             client_id: "Iv1.abc".into(),
             scope: None,
             body: Default::default(),
+            id_claims: None,
         })
     }
 

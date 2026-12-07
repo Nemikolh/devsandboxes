@@ -165,6 +165,7 @@ impl Rig {
             client_id: "Iv1.c".into(),
             scope: None,
             body: Default::default(),
+            id_claims: None,
         };
         Store::in_data(&self.dir.join("data")).put("sentry-work", &Record::OAuth(rec)).unwrap();
     }
@@ -1259,6 +1260,7 @@ fn login_record(rig: &Rig, port: u16, refresh: &str, expires_at: u64) {
         client_id: CLAUDE_CLIENT.into(),
         scope: Some("user:inference".into()),
         body: crate::credentials::claim::Body::Json,
+        id_claims: None,
     };
     Store::in_data(&rig.dir.join("data")).put("claude", &Record::OAuth(rec)).unwrap();
 }
@@ -1538,6 +1540,333 @@ fn an_invalid_grant_notice_doesnt_swallow_a_no_flow_one_and_the_instance_is_esca
     let caller = Caller { instance: "web\u{1b}[2J-2".into(), instance_id: "web-2-id".into() };
     rig.service.notice_login(&caller, exchange::NO_FLOW, "why");
     assert_eq!(shown.lock().unwrap().last().unwrap().1, "web\\u{1b}[2J-2: why");
+}
+
+const CODEX_PHANTOM: &str = "dsbx_chatgpt_own";
+const CODEX_FOREIGN: &str = "dsbx_chatgpt_foreign";
+const CODEX_CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const DEVICE_CALLBACK: &str = "https://auth.openai.com/deviceauth/callback";
+const USERCODE_PATH: &str = "/api/accounts/deviceauth/usercode";
+const POLL_PATH: &str = "/api/accounts/deviceauth/token";
+const USER_CODE: &str = "ABCD-1234";
+const REAL_HANDLE: &str = "REALdeviceauthid-0123";
+const REAL_CODE: &str = "REALauthorizationcode";
+const REAL_SERVER_VERIFIER: &str = "REALserververifier-0123456789";
+const REAL_CHALLENGE: &str = "REALserverchallenge";
+const REAL_CODEX_REFRESH: &str = "REALcodexrefresh";
+
+fn codex_auth() -> Value {
+    serde_json::json!({ "chatgpt_account_id": "acct-1", "chatgpt_plan_type": "plus", "chatgpt_user_id": "user-1" })
+}
+
+fn codex_access() -> String {
+    let claims = serde_json::json!({ "https://api.openai.com/auth": codex_auth(), "exp": Instance::now() + 3600 });
+    crate::credentials::jwt::tests::token(claims, "REALaccesssignature")
+}
+
+fn codex_id() -> String {
+    let claims = serde_json::json!({ "email": "me@example.com", "https://api.openai.com/auth": codex_auth(), "exp": Instance::now() + 3600 });
+    crate::credentials::jwt::tests::token(claims, "REALidsignature")
+}
+
+fn real_codex_values() -> Vec<String> {
+    let mut real: Vec<String> =
+        [REAL_HANDLE, REAL_CODE, REAL_SERVER_VERIFIER, REAL_CHALLENGE, REAL_CODEX_REFRESH].into_iter().map(String::from).collect();
+    real.extend([codex_access(), codex_id(), "REALaccesssignature".into(), "REALidsignature".into()]);
+    real
+}
+
+fn openai(pending_polls: usize) -> impl Fn(&str, &[u8]) -> Vec<u8> + Send + Sync + 'static {
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    move |head: &str, body: &[u8]| {
+        let path = head.split(' ').nth(1).unwrap_or_default();
+        match path {
+            USERCODE_PATH => json(200, &format!(r#"{{"device_auth_id":"{REAL_HANDLE}","user_code":"{USER_CODE}","interval":"0"}}"#)),
+            POLL_PATH => {
+                let sent: Value = serde_json::from_slice(body).unwrap();
+                if sent != serde_json::json!({ "device_auth_id": REAL_HANDLE, "user_code": USER_CODE }) {
+                    return json(404, "{}");
+                }
+                if polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < pending_polls {
+                    return json(403, &format!(r#"{{"error":{{"message":"pending for {REAL_HANDLE}","code":"deviceauth_authorization_unknown"}}}}"#));
+                }
+                json(
+                    200,
+                    &format!(r#"{{"authorization_code":"{REAL_CODE}","code_challenge":"{REAL_CHALLENGE}","code_verifier":"{REAL_SERVER_VERIFIER}"}}"#),
+                )
+            }
+            "/oauth/token" => {
+                let sent = form(body);
+                let real = field(&sent, "code") == Some(REAL_CODE) && field(&sent, "code_verifier") == Some(REAL_SERVER_VERIFIER);
+                if !real || field(&sent, "redirect_uri") != Some(DEVICE_CALLBACK) {
+                    return json(400, r#"{"error":"invalid_grant","error_description":"Invalid authorization code"}"#);
+                }
+                json(
+                    200,
+                    &format!(
+                        r#"{{"id_token":"{}","access_token":"{}","refresh_token":"{REAL_CODEX_REFRESH}","expires_in":3600,"token_type":"Bearer"}}"#,
+                        codex_id(),
+                        codex_access()
+                    ),
+                )
+            }
+            _ => json(500, "{}"),
+        }
+    }
+}
+
+fn codex_rig(tag: &str, port: u16, home: Home) -> Rig {
+    let claim = crate::credentials::builtin::by_kind("chatgpt").unwrap().clone();
+    let mut state = State::default();
+    let claims = |p: &str| crate::broker::policy::tests::claims(std::slice::from_ref(&claim), &[p]);
+    state.instances.insert("web-1".into(), crate::broker::policy::tests::instance("web-1", claims(CODEX_PHANTOM)));
+    state.instances.insert("other".into(), crate::broker::policy::tests::instance("other", claims(CODEX_FOREIGN)));
+    let rig = Rig::with_service(tag, port, state, home, "unused", &claim, |s| s.with_notify(|_, _| {}));
+    rig.service.leaf("auth.openai.com").unwrap();
+    rig.service.leaf("chatgpt.com").unwrap();
+    rig
+}
+
+fn codex_home() -> Home {
+    Home::from([("chatgpt".to_string(), home::Entry::new("chatgpt", Some(vec!["work".into()])))])
+}
+
+fn other() -> Caller {
+    Caller { instance: "other".into(), instance_id: "other-id".into() }
+}
+
+struct Codex<'a> {
+    rig: &'a Rig,
+    caller: Caller,
+    seen: Vec<Answer>,
+}
+
+impl Codex<'_> {
+    fn post(&mut self, path: &str, content_type: &str, body: &[u8]) -> &Answer {
+        let mut c = self.rig.intercept_as(self.caller.clone(), "auth.openai.com", 443, Some("auth.openai.com"), &[b"http/1.1"]).unwrap();
+        self.seen.push(c.call("POST", path, &format!("Content-Type: {content_type}\r\n"), body));
+        self.seen.last().unwrap()
+    }
+
+    fn usercode(&mut self) -> String {
+        let body = serde_json::to_vec(&serde_json::json!({ "client_id": CODEX_CLIENT })).unwrap();
+        let a = self.post(USERCODE_PATH, "application/json", &body);
+        assert_eq!(a.status, 200, "{a:?}");
+        a.json()["device_auth_id"].as_str().unwrap().to_string()
+    }
+
+    fn poll(&mut self, handle: &str) -> &Answer {
+        let body = serde_json::to_vec(&serde_json::json!({ "device_auth_id": handle, "user_code": USER_CODE })).unwrap();
+        self.post(POLL_PATH, "application/json", &body)
+    }
+
+    fn exchange(&mut self, code: &str, verifier: &str) -> &Answer {
+        let form = format!(
+            "grant_type=authorization_code&client_id={CODEX_CLIENT}&code={code}&redirect_uri={}&code_verifier={verifier}",
+            crate::broker::policy::percent_encode(DEVICE_CALLBACK)
+        );
+        self.post("/oauth/token", "application/x-www-form-urlencoded", form.as_bytes())
+    }
+
+    #[track_caller]
+    fn nothing_real(&self) {
+        for a in &self.seen {
+            let text = format!("{}{}", a.head, String::from_utf8_lossy(&a.body));
+            for real in real_codex_values() {
+                assert!(!text.contains(&real), "`{real}` reached the sandbox: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_brokered_device_login_leaves_the_sandbox_only_phantoms_and_stores_the_real_tokens_with_their_id_claims() {
+    let (port, seen) = upstream_server(openai(1));
+    let rig = codex_rig("device-login", port, codex_home());
+    let mut codex = Codex { rig: &rig, caller: caller(), seen: Vec::new() };
+
+    let handle = codex.usercode();
+    let v = codex.seen[0].json();
+    assert!(handle.starts_with("dsbx_chatgpt_") && handle != CODEX_PHANTOM, "{handle}");
+    assert_eq!((v["user_code"].as_str(), v["interval"].as_str()), (Some(USER_CODE), Some("0")), "shown and read as Codex expects");
+    {
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].0.starts_with(&format!("POST {USERCODE_PATH} HTTP/1.1\r\n")), "{}", seen[0].0);
+        assert_eq!(serde_json::from_slice::<Value>(&seen[0].1).unwrap(), serde_json::json!({ "client_id": CODEX_CLIENT }));
+    }
+
+    let pending = codex.poll(&handle);
+    assert_eq!(pending.status, 403, "Codex polls again on a 403: {pending:?}");
+    assert_eq!(pending.json(), serde_json::json!({ "error": "deviceauth_authorization_unknown" }), "rebuilt: only the provider's plain code");
+    let issued = codex.poll(&handle).json();
+    assert_eq!(codex.seen[2].status, 200);
+    let (code, verifier) = (issued["authorization_code"].as_str().unwrap().to_string(), issued["code_verifier"].as_str().unwrap().to_string());
+    assert!(code.starts_with("dsbx_chatgpt_") && verifier.starts_with("dsbx_chatgpt_") && code != verifier, "{issued}");
+    assert_eq!(issued["code_challenge"], oauth::pkce_challenge(&verifier));
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        for (_, body) in &seen[1..] {
+            assert_eq!(serde_json::from_slice::<Value>(body).unwrap()["device_auth_id"], REAL_HANDLE, "the real handle, never the phantom");
+        }
+    }
+
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        let login = r.login.clone().expect("a login request");
+        assert_eq!((login.account.as_str(), login.new), ("me@example.com, acct-1", false), "read from the id token");
+        assert_eq!(login.replaces.as_deref(), Some("nothing stored"));
+        assert_eq!((r.key.credential.as_str(), r.key.scope.as_str(), r.route.as_str()), ("chatgpt", "login", "/oauth/token"));
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+    });
+    let a = codex.exchange(&code, &verifier);
+    approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+    let v = a.json();
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        let sent = form(&seen[3].1);
+        assert_eq!((field(&sent, "code"), field(&sent, "code_verifier")), (Some(REAL_CODE), Some(REAL_SERVER_VERIFIER)));
+        assert_eq!((field(&sent, "redirect_uri"), field(&sent, "client_id")), (Some(DEVICE_CALLBACK), Some(CODEX_CLIENT)));
+    }
+    let jwt = |k: &str| crate::credentials::jwt::parse(v[k].as_str().unwrap()).map(|j| (j.claims, j.signature.to_string())).unwrap();
+    let (access, access_marker) = jwt("access_token");
+    let (id, id_marker) = jwt("id_token");
+    assert_eq!(access_marker, CODEX_PHANTOM, "the instance's phantom is the access token's marker");
+    assert_eq!(access["https://api.openai.com/auth"]["chatgpt_account_id"], "acct-1", "the real token's claims Codex reads");
+    assert_eq!((id["email"].as_str(), id["https://api.openai.com/auth"]["chatgpt_account_id"].as_str()), (Some("me@example.com"), Some("acct-1")));
+    let refresh = v["refresh_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        minted(&rig),
+        BTreeMap::from([("id_token".to_string(), id_marker.clone()), ("refresh_token".to_string(), refresh.clone())]),
+        "both recorded under the claim"
+    );
+    assert!(id_marker.starts_with("dsbx_chatgpt_") && ![CODEX_PHANTOM, refresh.as_str()].contains(&id_marker.as_str()));
+    assert_eq!(v["expires_in"], 3600);
+
+    let data = rig.dir.join("data");
+    let Some(Record::OAuth(t)) = Store::in_data(&data).get("chatgpt").unwrap() else { panic!("no OAuth record") };
+    assert_eq!((t.access_token.expose(), t.refresh_token.as_ref().map(Secret::expose)), (codex_access().as_str(), Some(REAL_CODEX_REFRESH)));
+    assert_eq!((t.token_url.as_str(), t.client_id.as_str(), t.body), ("https://auth.openai.com/oauth/token", CODEX_CLIENT, claim::Body::Form));
+    let stored = t.id_claims.expect("the id token's claims");
+    assert!(stored.claims.contains("me@example.com") && !stored.claims.contains("REAL"), "{stored:?}");
+
+    let again = codex.exchange(&code, &verifier);
+    assert_eq!(again.status, 400, "taken once: {again:?}");
+    assert!(again.json()["error_description"].as_str().unwrap().contains("no poll of this instance gave"), "{again:?}");
+    assert_eq!(seen.lock().unwrap().len(), 4);
+
+    let mut c = rig.intercept_to("chatgpt.com", 443, Some("chatgpt.com"), &[b"http/1.1"]).unwrap();
+    let leak = c.call("GET", "/backend-api/codex/models", &format!("Authorization: Bearer {}\r\n", v["id_token"].as_str().unwrap()), b"");
+    assert_eq!(leak.status, 403, "the id token's phantom is never injected: {leak:?}");
+    assert!(String::from_utf8_lossy(&leak.body).contains("`id_token` phantom"), "{leak:?}");
+    assert_eq!(seen.lock().unwrap().len(), 4);
+
+    let id_phantom = v["id_token"].as_str().unwrap();
+    let as_refresh = format!("grant_type=refresh_token&refresh_token={id_phantom}&client_id={CODEX_CLIENT}");
+    let a = codex.post("/oauth/token", "application/x-www-form-urlencoded", as_refresh.as_bytes());
+    assert_eq!((a.status, a.json()["error"].as_str()), (400, Some("invalid_grant")), "{a:?}");
+    assert!(a.json()["error_description"].as_str().unwrap().contains("isn't its refresh phantom"), "{a:?}");
+    assert_eq!(seen.lock().unwrap().len(), 4, "never forwarded");
+
+    codex.nothing_real();
+    let log = rig.log(7);
+    let text = serde_json::to_string(&log).unwrap();
+    for real in real_codex_values().iter().map(String::as_str).chain([handle.as_str(), code.as_str(), verifier.as_str(), refresh.as_str()]) {
+        assert!(!text.contains(real), "`{real}` in {text}");
+    }
+    let lines: Vec<(&str, &str)> = log.iter().map(|l| (l["verdict"].as_str().unwrap(), l["reason"].as_str().unwrap_or_default())).collect();
+    assert_eq!(lines[0], ("allow", "a device login's user code, answered with a phantom handle"));
+    assert_eq!(lines[1], ("allow", "a device login's poll, still pending (403)"));
+    assert_eq!(lines[2], ("allow", "a device login's poll, its code and verifier answered as phantoms"));
+    assert_eq!(lines[3], ("allow", "stored as credential `chatgpt`"));
+    assert!(log[..4].iter().all(|l| l["scope"] == "login" && l["kind"] == "chatgpt"), "{log:?}");
+}
+
+#[test]
+fn a_device_login_refuses_a_poll_with_another_user_code_and_a_new_login_past_the_instances_cap() {
+    let (port, seen) = upstream_server(openai(usize::MAX));
+    let rig = codex_rig("device-capped", port, codex_home());
+    let mut codex = Codex { rig: &rig, caller: caller(), seen: Vec::new() };
+    let handle = codex.usercode();
+    let body = serde_json::to_vec(&serde_json::json!({ "device_auth_id": handle, "user_code": "WXYZ-0000" })).unwrap();
+    let a = codex.post(POLL_PATH, "application/json", &body);
+    assert_eq!(a.status, 400, "{a:?}");
+    assert!(a.json()["error_description"].as_str().unwrap().contains("`user_code` isn't its login's"), "{a:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "never polled upstream");
+    assert_eq!(codex.poll(&handle).status, 403, "its own user code still polls");
+
+    for _ in 1..crate::broker::logins::MAX_FLOWS_PER_INSTANCE {
+        codex.usercode();
+    }
+    assert_eq!(seen.lock().unwrap().len(), 5);
+    let request = serde_json::to_vec(&serde_json::json!({ "client_id": CODEX_CLIENT })).unwrap();
+    let a = codex.post(USERCODE_PATH, "application/json", &request);
+    assert_eq!((a.status, a.json()["error"].as_str()), (400, Some("unauthorized_client")), "{a:?}");
+    let why = a.json()["error_description"].as_str().unwrap().to_string();
+    assert!(why.contains("already has 4 device logins pending") && why.contains("devsandbox login chatgpt"), "{why}");
+    assert_eq!(seen.lock().unwrap().len(), 5, "the provider isn't asked for a fifth");
+    assert_eq!(codex.poll(&handle).status, 403, "the oldest flow is kept");
+    codex.nothing_real();
+}
+
+#[test]
+fn a_device_login_refuses_another_instances_phantoms_a_real_handle_an_unknown_code_and_a_deny() {
+    let (port, seen) = upstream_server(openai(0));
+    let rig = codex_rig("device-refused", port, codex_home());
+    let mut codex = Codex { rig: &rig, caller: caller(), seen: Vec::new() };
+    let mut intruder = Codex { rig: &rig, caller: other(), seen: Vec::new() };
+
+    #[track_caller]
+    fn refused(a: &Answer, error: &str, wants: &str) {
+        assert_eq!(a.status, 400, "{a:?}");
+        let v = a.json();
+        assert_eq!(v["error"], error, "{v}");
+        assert!(v["error_description"].as_str().unwrap().contains(wants), "{wants:?} not in {v}");
+    }
+    refused(codex.poll(REAL_HANDLE), "unauthorized_client", "is no device login this instance started");
+    refused(codex.exchange(REAL_CODE, REAL_SERVER_VERIFIER), "unauthorized_client", "no poll of this instance gave");
+    refused(codex.exchange("dsbx_chatgpt_madeup", "dsbx_chatgpt_v"), "unauthorized_client", "no poll of this instance gave");
+    assert!(seen.lock().unwrap().is_empty(), "nothing forwarded");
+
+    let handle = codex.usercode();
+    refused(intruder.poll(&handle), "unauthorized_client", "another instance's device login phantom");
+    assert_eq!(seen.lock().unwrap().len(), 1, "the intruder's poll isn't forwarded");
+    let issued = codex.poll(&handle).json();
+    let (code, verifier) = (issued["authorization_code"].as_str().unwrap().to_string(), issued["code_verifier"].as_str().unwrap().to_string());
+    refused(intruder.exchange(&code, &verifier), "unauthorized_client", "another instance's device login phantom");
+    refused(codex.exchange(&code, "dsbx_chatgpt_wrong"), "unauthorized_client", "isn't the one its poll gave");
+    refused(codex.exchange(&code, &verifier), "unauthorized_client", "no poll of this instance gave");
+    assert_eq!(seen.lock().unwrap().len(), 2, "no exchange reached the provider");
+
+    let handle = codex.usercode();
+    let issued = codex.poll(&handle).json();
+    let service = rig.service.clone();
+    let denier = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        service.asks().decide(&r.id, asks::Answer::Deny, None).unwrap();
+    });
+    let a = codex.exchange(issued["authorization_code"].as_str().unwrap(), issued["code_verifier"].as_str().unwrap());
+    denier.join().unwrap();
+    assert_eq!((a.status, a.json()["error"].as_str()), (400, Some("access_denied")), "{a:?}");
+    assert_eq!(seen.lock().unwrap().len(), 5, "the user code, the poll and the exchange");
+    assert!(Store::in_data(&rig.dir.join("data")).get("chatgpt").unwrap().is_none(), "a denied login stores nothing");
+    assert!(minted(&rig).is_empty());
+
+    let r = codex.post(USERCODE_PATH, "application/json", br#"{"client_id":"someone-else"}"#);
+    refused(r, "unauthorized_client", "`client_id` isn't the `chatgpt` claim's");
+    let r = codex.post(POLL_PATH, "text/plain", b"{}");
+    refused(r, "unauthorized_client", "a device login request that isn't `application/json`");
+    assert_eq!(seen.lock().unwrap().len(), 5);
+
+    codex.nothing_real();
+    intruder.nothing_real();
+    let log = rig.log(14);
+    let phantoms: Vec<Option<&str>> = log.iter().map(|l| l["phantom"].as_str()).collect();
+    assert_eq!(phantoms.iter().filter(|p| **p == Some("foreign")).count(), 2, "{log:?}");
+    assert_eq!(log.iter().filter(|l| l["verdict"] == "leak").count(), 2, "{log:?}");
 }
 
 #[test]

@@ -297,6 +297,7 @@ mod tests {
                 client_id: "Iv1.c".into(),
                 scope: None,
                 body: Default::default(),
+                id_claims: None,
             })
         };
         assert_eq!(ends_at(Some(&oauth(true)), Some(9)), Some(5000));
@@ -320,6 +321,7 @@ mod tests {
                 client_id: "c".into(),
                 scope: None,
                 body: Default::default(),
+                id_claims: None,
             })
         };
         let bare = Entry::new("anthropic", None);

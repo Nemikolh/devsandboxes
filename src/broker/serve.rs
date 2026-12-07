@@ -22,7 +22,10 @@
 //! policy, checked, sent with the recorded flow's verifier, the tokens held
 //! for a login request and stored before the tool gets the phantom; a
 //! refresh grant with the instance's refresh phantom is answered here, the
-//! home renewing the real token behind it, and never forwarded. Every
+//! home renewing the real token behind it, and never forwarded. A device
+//! login's user code and poll ([`super::device`]) are sent by the broker
+//! with the real values behind the instance's phantoms, the answers
+//! rewritten to phantoms, the flow kept in [`Logins`]. Every
 //! request leaves one `access.log` line.
 //!
 //! A drain ([`Broker::drain`], the daemon's lame duck) closes every
@@ -75,8 +78,9 @@ use anyhow::{Context as _, Result, bail};
 use rustls::{ServerConnection, StreamOwned};
 
 use super::asks::{self, Ask, AskKey, Grants, LoginAnswer, LoginAsk, Registry};
+use super::device;
 use super::exchange;
-use super::logins::Logins;
+use super::logins::{DeviceFlow, Issued, Logins, Missing};
 use super::audit::{Audit, Line};
 use super::body::{BodyReader, ChunkedWriter};
 use super::head::{self, Framing, Header, RequestHead, Version};
@@ -89,7 +93,7 @@ use super::{github, graphql, guard, intercept, lfs, orgs, presence, rewrite, rou
 use crate::config::{Access, Config};
 use crate::credentials::answers;
 use crate::credentials::ca::{Leaf, MemberCa};
-use crate::credentials::claim::{self, Refusal as Shape, Slot};
+use crate::credentials::claim::{self, Endpoint, Refusal as Shape, Slot};
 use crate::credentials::home::{self, Home};
 use crate::credentials::instance;
 use crate::credentials::oauth::{self, Http};
@@ -717,13 +721,16 @@ impl Service {
     ) -> io::Result<bool> {
         let shape = cx.shape.as_ref();
         let named = |r: Refusal| Refusal { credential: cx.credential.clone(), scope: cx.scope.clone(), ..r };
-        let encoding = x.brokered.body;
+        let (encoding, what) = match x.endpoint {
+            Endpoint::Token => (x.brokered.body, "a token exchange"),
+            Endpoint::DeviceCode | Endpoint::DevicePoll => (claim::Body::Json, "a device login request"),
+        };
         let unread = if head::header(&head.headers, "content-encoding").is_some() {
-            Some("a token exchange with a `Content-Encoding`".to_string())
+            Some(format!("{what} with a `Content-Encoding`"))
         } else if !exchange::typed(head::header(&head.headers, "content-type"), encoding) {
-            Some(format!("a token exchange that isn't `{}`", encoding.media_type()))
+            Some(format!("{what} that isn't `{}`", encoding.media_type()))
         } else if matches!(head.framing, Framing::Length(n) if n > exchange::MAX_BODY) {
-            Some(format!("a token exchange body over {} bytes", exchange::MAX_BODY))
+            Some(format!("{what} body over {} bytes", exchange::MAX_BODY))
         } else {
             None
         };
@@ -743,7 +750,7 @@ impl Service {
             return Ok(false);
         }
         if body.len() as u64 > exchange::MAX_BODY {
-            let r = Refusal::new(400, "refused", format!("a token exchange body over {} bytes", exchange::MAX_BODY));
+            let r = Refusal::new(400, "refused", format!("{what} body over {} bytes", exchange::MAX_BODY));
             self.refuse(conn.get_mut(), &named(r), shape, true, line)?;
             return Ok(false);
         }
@@ -787,29 +794,52 @@ impl Service {
     ) -> Result<Redeemed, Refusal> {
         let kind = cx.kind.as_deref().unwrap_or_default();
         let b = &x.brokered;
+        match x.endpoint {
+            Endpoint::DeviceCode => return self.device_code(caller, x, kind, body, line),
+            Endpoint::DevicePoll => return self.device_poll(caller, x, kind, body, line),
+            Endpoint::Token => {}
+        }
         let grant = match exchange::check(body, b.body, b, kind)? {
             exchange::Checked::Code(grant) => grant,
             exchange::Checked::Refresh(token) => return self.refresh(caller, x, state, kind, &token, line),
         };
-        let challenge = oauth::pkce_challenge(grant.verifier());
-        let Some(flow) = self.logins.take(&caller.instance_id, kind, &challenge) else {
-            let why = exchange::no_flow(kind);
-            self.notice_login(caller, exchange::NO_FLOW, &why);
-            return Err(Refusal::new(400, "refused", why));
+        let by_device = b.device.as_ref().is_some_and(|d| grant.redirect_uri() == d.redirect_uri);
+        let (sent, secrets) = match by_device {
+            true => {
+                let flow = match self.logins.take_device(&caller.instance_id, kind, grant.code()) {
+                    Ok(flow) => flow,
+                    Err(missing) => return Err(self.unknown_device(missing, device::unknown_code(kind), line)),
+                };
+                let issued = flow.issued.expect("a device flow is taken by the code its poll issued");
+                if grant.verifier() != issued.verifier {
+                    return Err(Refusal::new(
+                        400,
+                        "refused",
+                        format!("a device login's code exchange whose `code_verifier` isn't the one its poll gave: log in again, or `devsandbox login {kind}`"),
+                    ));
+                }
+                let sent = grant.swapped_code(&issued.real_code, &issued.real_verifier);
+                (sent, vec![issued.real_code, issued.real_verifier, flow.real_handle])
+            }
+            false => {
+                let challenge = oauth::pkce_challenge(grant.verifier());
+                let Some(flow) = self.logins.take(&caller.instance_id, kind, &challenge) else {
+                    let why = exchange::no_flow(kind);
+                    self.notice_login(caller, exchange::NO_FLOW, &why);
+                    return Err(Refusal::new(400, "refused", why));
+                };
+                (grant.swapped(&flow.verifier), vec![flow.verifier])
+            }
         };
-        let http = self.tokens.as_ref().map_err(|why| Refusal::new(502, "error", why.clone()))?;
-        let unavailable = |why: String| Refusal { retry_after_secs: Some(TOKEN_ENDPOINT_RETRY_AFTER_SECS), ..Refusal::new(503, "error", why) };
-        let url = self.via_authority(&b.token);
-        let (status, content_type, reply) = http
-            .post_encoded(&url, b.body, &grant.swapped(&flow.verifier))
-            .map_err(|e| unavailable(format!("cannot exchange the `{kind}` login's code: {e:#}")))?;
+        let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let (status, content_type, reply) = self.post_auth(&b.token, b.body, &sent, &format!("exchange the `{kind}` login's code"))?;
         let set = match oauth::parse_token_reply(status, content_type.as_deref(), &reply) {
             Err(e) => return Err(Refusal::new(502, "error", format!("the `{kind}` login's code exchange: {e:#}"))),
             Ok(oauth::Reply::Error(e)) => {
-                let (status, out) = exchange::provider_error(status, &e, kind, &flow.verifier);
+                let (status, out) = exchange::provider_error(status, &e, kind, &secrets, !by_device);
                 line.verdict = "refused".into();
                 line.reason = Some(match e.code.as_str() {
-                    exchange::INVALID_GRANT => {
+                    exchange::INVALID_GRANT if !by_device => {
                         let why = exchange::invalid_grant(kind);
                         self.notice_login(caller, exchange::INVALID_GRANT, &why);
                         why
@@ -821,7 +851,7 @@ impl Service {
             Ok(oauth::Reply::Token(set)) => set,
         };
         let fields = oauth::fields(content_type.as_deref(), &reply).unwrap_or_default();
-        let account = exchange::account(&fields, &b.account);
+        let account = exchange::account(&fields, &b.account, &b.account_claims);
         let ask = Ask {
             key: AskKey {
                 instance_id: caller.instance_id.clone(),
@@ -879,9 +909,14 @@ impl Service {
             }
         };
         let refreshes = set.refresh_token.as_ref().is_some_and(|t| !t.expose().is_empty());
+        let ids = exchange::issues_id_token(&fields);
         let tokens: Vec<String> =
             [Some(&set.access_token), set.refresh_token.as_ref()].into_iter().flatten().map(|t| t.expose().to_string()).collect();
-        let record = Record::OAuth(OAuthToken { body: b.body, ..set.into_record(&b.token, &b.client_id, Instance::now()) });
+        let record = Record::OAuth(OAuthToken {
+            body: b.body,
+            id_claims: exchange::id_claims(&fields),
+            ..set.into_record(&b.token, &b.client_id, Instance::now())
+        });
         let login = home::Login {
             kind,
             fresh: home::Entry::new(kind, x.profiles.clone()),
@@ -899,22 +934,126 @@ impl Service {
         line.credential = Some(name.clone());
         line.verdict = "allow".into();
         line.reason = Some(format!("stored as credential `{name}`"));
-        let refresh = match refreshes {
-            false => None,
-            true => match self.mint_refresh(caller, kind, x) {
-                Ok(phantom) => Some(phantom),
-                Err(e) => {
-                    let why = format!("{e:#}");
-                    (self.log)(&format!("broker: cannot record `{}`'s `{kind}` refresh phantom: {why}", caller.instance));
-                    line.reason = Some(format!(
-                        "stored as credential `{name}`; answered without a refresh token, its phantom not recorded: {why}"
-                    ));
-                    None
-                }
-            },
+        let (refresh, id) = match self.mint_login(caller, kind, x, refreshes, ids) {
+            Ok(minted) => minted,
+            Err(e) => {
+                let why = format!("{e:#}");
+                let what = match (refreshes, ids) {
+                    (true, true) => "a refresh token or an id token, their phantoms",
+                    (false, true) => "an id token, its phantom",
+                    _ => "a refresh token, its phantom",
+                };
+                (self.log)(&format!("broker: cannot record `{}`'s `{kind}` login phantoms: {why}", caller.instance));
+                line.reason = Some(format!("stored as credential `{name}`; answered without {what} not recorded: {why}"));
+                (None, None)
+            }
         };
         let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
-        Ok(Redeemed::Tokens(exchange::answer(fields, &x.phantom, refresh.as_deref(), &tokens, &flow.verifier)))
+        let minted = exchange::Minted { access: &x.phantom, refresh: refresh.as_deref(), id: id.as_deref() };
+        Ok(Redeemed::Tokens(exchange::answer(fields, &minted, &tokens, &secrets, Instance::now())))
+    }
+
+    fn post_auth(&self, url: &str, encoding: claim::Body, body: &[u8], what: &str) -> Result<(u16, Option<String>, Vec<u8>), Refusal> {
+        let http = self.tokens.as_ref().map_err(|why| Refusal::new(502, "error", why.clone()))?;
+        let unavailable = |why: String| Refusal { retry_after_secs: Some(TOKEN_ENDPOINT_RETRY_AFTER_SECS), ..Refusal::new(503, "error", why) };
+        http.post_encoded(&self.via_authority(url), encoding, body).map_err(|e| unavailable(format!("cannot {what}: {e:#}")))
+    }
+
+    fn unknown_device(&self, missing: Missing, why: String, line: &mut Line) -> Refusal {
+        match missing {
+            Missing::Foreign => {
+                line.phantom = Some(policy::Phantom::Foreign.marker());
+                Refusal::new(400, "leak", "another instance's device login phantom was sent from this one")
+            }
+            Missing::OtherClaim(other) => {
+                line.phantom = Some(policy::Phantom::OtherClaim.marker());
+                Refusal::new(400, "leak", format!("the `{other}` claim's device login phantom was sent to another claim's login"))
+            }
+            Missing::None => Refusal::new(400, "refused", why),
+        }
+    }
+
+    fn device_code(&self, caller: &Caller, x: &policy::Exchange, kind: &str, body: &[u8], line: &mut Line) -> Result<Redeemed, Refusal> {
+        let b = &x.brokered;
+        let sent = device::check_code(body, &b.client_id, kind)?;
+        if let Some(wait) = self.logins.device_full(&caller.instance_id) {
+            return Err(Refusal::new(400, "refused", device::full(kind, wait)));
+        }
+        let url = b.url(Endpoint::DeviceCode);
+        let (status, content_type, reply) = self.post_auth(url, claim::Body::Json, &sent, &format!("request the `{kind}` login's device code"))?;
+        let handle = instance::mint_brokered(kind, x.prefix.as_ref()).map_err(|e| Refusal::new(500, "error", format!("{e:#}")))?;
+        match device::code_answer(status, content_type.as_deref(), &reply, &handle, kind)? {
+            device::Coded::Issued { real, user_code, out } => {
+                let flow = DeviceFlow {
+                    instance_id: caller.instance_id.clone(),
+                    kind: kind.to_string(),
+                    handle,
+                    real_handle: real,
+                    user_code,
+                    issued: None,
+                    recorded_at: self.logins.now(),
+                };
+                if !self.logins.record_device(flow) {
+                    let wait = self.logins.device_full(&caller.instance_id).unwrap_or_default();
+                    return Err(Refusal::new(400, "refused", device::full(kind, wait)));
+                }
+                line.verdict = "allow".into();
+                line.reason = Some("a device login's user code, answered with a phantom handle".into());
+                Ok(Redeemed::Provider(status, out))
+            }
+            device::Coded::Passed(status, out) => {
+                line.verdict = "refused".into();
+                line.reason = Some(format!("the `{kind}` device login's user-code request was answered {status}"));
+                Ok(Redeemed::Provider(status, out))
+            }
+        }
+    }
+
+    fn device_poll(&self, caller: &Caller, x: &policy::Exchange, kind: &str, body: &[u8], line: &mut Line) -> Result<Redeemed, Refusal> {
+        let b = &x.brokered;
+        let poll = device::check_poll(body)?;
+        let flow = match self.logins.device(&caller.instance_id, kind, &poll.handle) {
+            Ok(flow) => flow,
+            Err(missing) => return Err(self.unknown_device(missing, device::unknown_handle(kind), line)),
+        };
+        if flow.user_code != poll.user_code {
+            return Err(Refusal::new(400, "refused", "a device login poll whose `user_code` isn't its login's"));
+        }
+        let sent = device::poll_body(&flow.real_handle, &flow.user_code);
+        let url = b.url(Endpoint::DevicePoll);
+        let (status, content_type, reply) = self.post_auth(url, claim::Body::Json, &sent, &format!("poll the `{kind}` device login"))?;
+        let mint = || instance::mint_brokered(kind, x.prefix.as_ref()).map_err(|e| Refusal::new(500, "error", format!("{e:#}")));
+        let (code, verifier) = (mint()?, mint()?);
+        match device::poll_answer(status, content_type.as_deref(), &reply, &flow.real_handle, &code, &verifier, kind)? {
+            device::Polled::Issued { real_code, real_verifier, out } => {
+                let issued = Issued { code: code.clone(), verifier, real_code, real_verifier };
+                let Some(kept) = self.logins.issue(&caller.instance_id, &flow.handle, issued) else {
+                    return Err(Refusal::new(400, "refused", device::unknown_handle(kind)));
+                };
+                let out = match kept.code == code {
+                    true => out,
+                    false => {
+                        let again = device::poll_answer(status, content_type.as_deref(), &reply, &flow.real_handle, &kept.code, &kept.verifier, kind)?;
+                        let device::Polled::Issued { out, .. } = again else {
+                            return Err(Refusal::new(502, "error", format!("the `{kind}` device login's poll answer changed")));
+                        };
+                        out
+                    }
+                };
+                line.verdict = "allow".into();
+                line.reason = Some("a device login's poll, its code and verifier answered as phantoms".into());
+                Ok(Redeemed::Provider(status, out))
+            }
+            device::Polled::Passed(status, out) => {
+                let pending = matches!(status, 403 | 404);
+                line.verdict = if pending { "allow" } else { "refused" }.into();
+                line.reason = Some(match pending {
+                    true => format!("a device login's poll, still pending ({status})"),
+                    false => format!("the `{kind}` device login's poll was answered {status}"),
+                });
+                Ok(Redeemed::Provider(status, out))
+            }
+        }
     }
 
     fn refresh(
@@ -956,8 +1095,19 @@ impl Service {
         Ok(Redeemed::Tokens(exchange::refreshed(&x.phantom, token, expires_in, t.scope.as_deref())))
     }
 
-    fn mint_refresh(&self, caller: &Caller, kind: &str, x: &policy::Exchange) -> anyhow::Result<String> {
-        let phantom = instance::mint_brokered(kind, x.prefix.as_ref())?;
+    fn mint_login(
+        &self,
+        caller: &Caller,
+        kind: &str,
+        x: &policy::Exchange,
+        refresh: bool,
+        id: bool,
+    ) -> anyhow::Result<(Option<String>, Option<String>)> {
+        if !refresh && !id {
+            return Ok((None, None));
+        }
+        let mint = |wanted: bool| wanted.then(|| instance::mint_brokered(kind, x.prefix.as_ref())).transpose();
+        let (refresh, id) = (mint(refresh)?, mint(id)?);
         State::update_at(&self.state, |s| {
             let inst = s
                 .instances
@@ -969,10 +1119,14 @@ impl Service {
                 .iter_mut()
                 .find(|c| c.kind == kind && c.phantom == x.phantom)
                 .with_context(|| format!("instance `{}` no longer holds this `{kind}` claim", caller.instance))?;
-            claim.minted.insert(instance::REFRESH_TOKEN.to_string(), phantom.clone());
+            for (token, phantom) in [(instance::REFRESH_TOKEN, &refresh), (instance::ID_TOKEN, &id)] {
+                if let Some(p) = phantom {
+                    claim.minted.insert(token.to_string(), p.clone());
+                }
+            }
             Ok(())
         })?;
-        Ok(phantom)
+        Ok((refresh, id))
     }
 
     fn notice_login(&self, caller: &Caller, key: &str, why: &str) {

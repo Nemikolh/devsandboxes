@@ -83,14 +83,18 @@ rather than being dropped. Two exceptions. The routes an auth
 upstream's pinned `pass` names, each a `GET` or `HEAD` of one literal
 path: a request to one with no query and no body is forwarded
 uninjected when no slot holds the claim's phantom, a `leak` when one
-does; with a query or a body it is refused like the rest. And the one
-brokered route: a `POST` with no query to the claim's pinned
+does; with a query or a body it is refused like the rest. And the
+brokered routes: a `POST` with no query to the claim's pinned
 `brokered.token`, which the broker exchanges itself as an
 `authorization_code` grant whose verifier names a flow the host
-recorded, or answers itself as a `refresh_token` grant carrying the
-instance's refresh phantom, never forwarded
-([Brokered login](#brokered-login)); any other grant there, or a
-refresh with any other token, is refused the same way.
+recorded (a device login's: whose phantom code a poll issued), or
+answers itself as a `refresh_token` grant carrying the instance's
+refresh phantom, never forwarded; and one to its pinned
+`brokered.device` user-code or poll endpoint, which the broker makes
+itself with the real handle behind the instance's phantom one
+([Brokered login](#brokered-login)); any other grant there, a refresh
+with any other token, or a poll with any other handle, is refused the
+same way.
 
 - Why: a token exchange carries no phantom in an inject slot, so before
   this it went upstream uninjected, and a code redeemed there put a real
@@ -106,7 +110,9 @@ refresh with any other token, is refused the same way.
   one grant the broker can make safe by forwarding: the code is bound to
   the host's verifier and the tokens come back to the home, not the
   sandbox. A refresh is safe only unforwarded: the sandbox holds a
-  phantom, the home the real token. A device poll or a revoke from the
+  phantom, the home the real token. A device login's calls are safe
+  forwarded because the broker rewrites both ways: the sandbox only
+  ever holds phantom handles, codes and verifiers. A revoke from the
   sandbox has no such pair and stays closed, as does whatever a provider
   adds.
 - Rejected: forwarding phantom-less auth requests as uninjected ones are
@@ -126,7 +132,7 @@ refresh with any other token, is refused the same way.
   phantom (each could carry a grant).
 - Code: `credentials::claim::Upstream::auth`, `credentials::claim::Upstream::pass`, `broker::policy::steps`,
   `broker::policy::is_auth_host`, `broker::policy::auth_host_refusal`, `broker::policy::Action::Exchange`,
-  `broker::serve::Service::request`, `broker::exchange::check`,
+  `broker::serve::Service::request`, `broker::exchange::check`, `credentials::claim::Brokered::endpoint`,
   `broker::refusal::Refusal::body`
 
 ## Deny by default
@@ -362,9 +368,24 @@ of the sandbox's, every other field as sent. The tokens are held until
 the home confirms the login (a login request showing the account the
 provider named), stored before the tool is answered, and the tool gets
 the token response with the instance's phantom for the access token, a
-refresh phantom of its own for the refresh token (minted then, kept on
-the instance's claim, replaced at a re-login, never injected) and no id
-token. A refresh grant is answered by the broker, never forwarded: one
+refresh phantom of its own for the refresh token and, for an id token
+that is a JWT, an id phantom of its own (each minted then, kept on the
+instance's claim, replaced at a re-login, never injected); a token that
+is a JWT gets a JWT phantom ([JWT phantoms](#jwt-phantoms)) with the
+real token's claims and `exp`, an id token that isn't is dropped. The
+record keeps the id token's header and claims, not the token. A device
+login (OpenAI's: a handle the client polls with, then a code and a
+verifier the server makes) goes through the broker at each step: the
+user-code answer's handle becomes a phantom, a poll carrying it is sent
+with the real one, a successful poll's code and verifier become
+phantoms (its challenge the phantom verifier's), and the exchange
+carrying those is sent with the real ones; another instance's phantom
+is a `leak` and any other value is refused, neither sent. That flow is
+kept in memory for 16 minutes, its clock restarted when its code is
+issued, at most 4 live per instance (a fifth refused before the
+provider is asked), and its code used once; a failed device call is
+answered with its status and at most the provider's plain `error`
+code, and a policy refusal there is a `400`. A refresh grant is answered by the broker, never forwarded: one
 carrying the claim's refresh phantom in this instance's record (by its
 marker, [JWT phantoms](#jwt-phantoms)) gets the same two phantoms back
 with the real access token's remaining life, the home renewing the
@@ -406,7 +427,20 @@ an expired code) in the answer, the log and a desktop notice.
   again wouldn't help. A hand-copied link
   carries the recorded challenge too, so `invalid_grant` is the first
   point the two differ, and Claude Code prints no `error_description`:
-  the home has to say it.
+  the home has to say it. A device login's server makes the verifier,
+  so the host can't hold one of its own there: it keeps the real values
+  and the sandbox gets phantoms, and a handle that names no flow is
+  refused, since one the sandbox got some other way would let it poll
+  the code out itself. Codex reads no body of a failed device call, so
+  none the provider wrote is passed on; it reads a poll's `403` or `404`
+  as pending, so a refusal must be neither or Codex polls on silently.
+  16 minutes outlasts Codex's 15-minute poll loop (`poll_for_token`'s
+  `max_wait` in its `login/src/device_code_auth.rs`), and the restart
+  lets a code issued near its end be exchanged. A cap that refuses
+  keeps a sandbox looping on user codes from having the home ask the
+  provider at its pace. The id token's claims are what an id phantom is minted
+  from again; the token itself is a bearer (the browser login's API-key
+  exchange takes it as `subject_token`) the home never needs.
 - Rejected: storing before confirmation (a sandbox could plant its own
   account for the profile); forwarding with the sandbox's verifier when
   no flow matches (that is an attacker's own PKCE pair, redeemable);
@@ -431,27 +465,40 @@ an expired code) in the answer, the log and a desktop notice.
   nothing tells them apart before the provider's `invalid_grant`);
   persisting flows (the verifier is a secret, a login spans minutes, and
   a flow a restart loses is one more login); opening a malformed
-  authorize URL as is (it would carry the sandbox's challenge).
+  authorize URL as is (it would carry the sandbox's challenge); swapping
+  only a device login's handle (its poll's code and verifier would be
+  redeemable in the sandbox); passing the poll's real `code_challenge`
+  (it isn't the phantom verifier's); matching a device exchange by
+  `S256(code_verifier)` (no challenge of the host's exists: the phantom
+  code is the key, its verifier checked too); storing the real id token
+  (a bearer the home never needs); dropping the oldest device flow for
+  a new one (no bound on the provider calls); a second successful poll
+  replacing the first pair (the answer already given would stop
+  exchanging).
 - Code: `broker::logins::rewrite`, `broker::logins::Logins`,
   `broker::logins::Flow`, `broker::logins::FLOW_TTL`,
   `broker::logins::MAX_FLOWS_PER_INSTANCE`, `open::prepare`,
   `serve::opens::send`, `broker::exchange`, `broker::serve::Service::redeem`,
   `broker::serve::Service::refresh`, `broker::policy::refresh_holder`,
   `credentials::oauth::refresh::Renewer::current`,
-  `credentials::home::store_login`, `credentials::instance::InstanceClaim::minted`
+  `credentials::home::store_login`, `credentials::instance::InstanceClaim::minted`,
+  `broker::device`, `broker::logins::DeviceFlow`, `broker::logins::DEVICE_TTL`,
+  `broker::serve::Service::device_poll`, `broker::exchange::answer`,
+  `credentials::store::OAuthToken::id_claims`
 
 ## Device login only from a sandbox
 
 A provider whose client's browser login isn't brokered pins that
 login as refused (`browserRefused`: its authorize URLs and a hint), and
-its client logs in from a sandbox by its device flow only. `chatgpt` is
-the one: Codex's browser login (`codex login`) is refused, naming `codex
-login --device-auth`. An instance holding the claim that opens a URL on
-(or near) one of those endpoints is refused by the opener, never opened
-as is; the broker's every refusal on the claim's auth hosts names the
-same hint, so a code exchange that got there anyway (a URL opened by
-hand, a browser inside the sandbox) says what to run instead. The hint
-is pinned with the endpoints: it is the claim's data, not code per
+its client logs in from a sandbox by its brokered device flow only.
+`chatgpt` is the one: Codex's browser login (`codex login`) is refused,
+naming `codex login --device-auth`. An instance holding the claim that
+opens a URL on (or near) one of those endpoints is refused by the
+opener, never opened as is; the broker's refusals on the claim's auth
+hosts name the same hint, and a browser code exchange that got there
+anyway (a URL opened by hand, a browser inside the sandbox) is refused
+for its `redirect_uri`, naming the device callback, never sent. The
+hint is pinned with the endpoints: it is the claim's data, not code per
 provider.
 
 - Why: opened as is, Codex's authorize URL carries the sandbox's own
@@ -477,8 +524,8 @@ provider.
   `error_description`, the one place to say what works); a hint per
   call site in code (the next provider would need code too).
 - Code: `credentials::claim::BrowserRefused`, `broker::logins::refused_browser`,
-  `open::prepare`, `broker::policy::auth_host_refusal`,
-  `src/credentials/builtin/chatgpt.json`
+  `open::prepare`, `broker::policy::auth_host_refusal`, `broker::exchange::check`,
+  `credentials::claim::Device`, `src/credentials/builtin/chatgpt.json`
 
 ## Login requests
 
@@ -558,4 +605,4 @@ signature is the provider's.
 - Code: `credentials::jwt::marker`, `credentials::jwt::phantom`,
   `credentials::jwt::phantom_from`, `credentials::instance::by_phantom`,
   `credentials::instance::looks_like_phantom`, `broker::policy::leaked`,
-  `broker::policy::refresh_holder`
+  `broker::policy::refresh_holder`, `broker::exchange::answer`

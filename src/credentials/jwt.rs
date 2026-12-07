@@ -73,13 +73,12 @@ pub fn marker(value: &str) -> &str {
     parse(value).map_or(value, |jwt| jwt.signature)
 }
 
-#[allow(dead_code, reason = "minted by the chatgpt claim's logins and refresh, not wired yet")]
+#[allow(dead_code, reason = "minted by the chatgpt claim's refresh, not wired yet")]
 pub fn phantom(real: &str, marker: &str, now: u64, lifetime: u64) -> Result<String> {
     let jwt = parse(real).context("the real token")?;
     phantom_from(&jwt.header, &jwt.claims, marker, now, lifetime)
 }
 
-#[allow(dead_code, reason = "minted from stored claims for Codex's auth.json, not wired yet")]
 pub fn phantom_from(
     header: &Map<String, Value>,
     claims: &Map<String, Value>,

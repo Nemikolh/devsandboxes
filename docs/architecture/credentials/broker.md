@@ -27,7 +27,10 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 `Operation`, `inputs`), `src/broker/intercept.rs`
 (`server_config`, `fold`, `ALPN`), `src/credentials/ca.rs` (`MemberCa`),
 `src/broker/logins.rs` (`Logins`, `Flow`, `rewrite`, `Rewrite`,
-`FLOW_TTL`, `MAX_FLOWS_PER_INSTANCE`), `src/credentials/instance.rs`
+`FLOW_TTL`, `MAX_FLOWS_PER_INSTANCE`, `DeviceFlow`, `Issued`, `Missing`,
+`DEVICE_TTL`, `CODEX_POLL_LIMIT`), `src/broker/device.rs` (`check_code`,
+`check_poll`, `poll_body`, `code_answer`, `poll_answer`, `passed`,
+`unknown_handle`, `unknown_code`, `full`), `src/credentials/instance.rs`
 (`brokered`),
 `src/broker/exchange.rs` (`check`, `Checked`, `Grant`, `typed`, `account`,
 `answer`, `refreshed`, `refresh_refused`, `provider_error`, `invalid_grant`,
@@ -154,9 +157,11 @@ only for a call carrying the phantom). First refusal answers:
    reads no body for an auth host before policy, and every refusal it
    answers there itself (a malformed head, the browser and `Host`
    guards) takes OAuth's shape too, whatever the claim's `refusal`. The
-   other is a brokered claim's token endpoint: a `POST` with no query
-   whose host and path are the claim's `brokered.token` is
-   `Action::Exchange` ([Brokered login](#brokered-login)), its target
+   other is a brokered claim's login endpoints: a `POST` with no query
+   whose host and path are the claim's `brokered.token`, or its
+   `brokered.device` `usercode` or `poll` (`Brokered::endpoint`), is
+   `Action::Exchange` for that endpoint ([Brokered login](#brokered-login),
+   [Device login](#device-login)), its target
    credential and approved copy resolved here (`policy::exchange`). The
    target is step 5's: `access.<kind>.credential`, else the one granted
    to the profile; none names a new credential, `access.<kind>.credential`
@@ -881,7 +886,9 @@ on the proxy port, in the member CA's name constraints, admitted and
 terminated. Policy then refuses each of its requests
 ([Policy](#policy), step 2) but its `pass` routes (a client's
 connectivity probe), forwarded uninjected, and a brokered claim's code
-exchange, which the broker makes itself with the host's verifier, or
+exchange, which the broker makes itself with the host's verifier (or a
+device login's real code and verifier), its device login's user-code
+and poll calls, which the broker makes itself with the real handle, or
 its refresh with the instance's refresh phantom, which the broker
 answers itself ([Brokered login](#brokered-login)), so no other login,
 no refresh and no revoke from a sandbox reaches the provider through
@@ -910,15 +917,20 @@ placed instance's misses ask the member that placed it first
 
 ## Brokered login
 
-A claim with a pinned `brokered` section (`claim::Brokered`; `anthropic`,
+A claim whose pinned `brokered` section (`claim::Brokered`) names a
+browser login (`authorize` with its `redirectUri`; `anthropic`,
 [providers](providers.md#anthropic)) has its login's front channel go
 through the host, when the client opens its URL through the helper's
 opener: Claude Code does so through `BROWSER`, which `run` sets to the
 opener when the helper is installed (`commands::run::tool_env`) unless
 the sandbox sets its own; `run` and `rebuild` warn when the helper is
-installed, the instance holds a brokered claim and the sandbox's
-`BROWSER` (substituted) isn't the opener (`tool_env::unbrokered_login`,
-[identity](../instances/identity.md#tool-environment)).
+installed, the instance holds a claim brokering a browser login
+(`tool_env::opened_logins`) and the sandbox's `BROWSER` (substituted)
+isn't the opener (`tool_env::unbrokered_login`,
+[identity](../instances/identity.md#tool-environment)). One naming a
+`device` login (`chatgpt`) has the client's device flow brokered
+instead, which opens nothing ([Device login](#device-login)); a claim
+may name both.
 Without `BROWSER` and a display it opens nothing and only prints the
 URL, whose exchange then has no recorded flow and is refused.
 
@@ -993,7 +1005,9 @@ The token exchange is the claim's `brokered.token`, intercepted
    [refresh](#refresh) below; any other grant is refused like the auth
    host, naming `devsandbox login <kind>`: no other grant is brokered),
    `code` and `code_verifier` non-empty strings, `redirect_uri` the
-   claim's `redirectUri`, `client_id` the claim's, `state` a string,
+   claim's `redirectUri` (the paste callback) or its
+   `device.redirectUri` (the device callback: the exchange is then a
+   device login's, [below](#device-login)), `client_id` the claim's, `state` a string,
    `expires_in` a number of seconds. Each failure is a `400` naming the
    field.
 3. **The flow**: `Logins::take` with the instance's id, the claim's kind
@@ -1004,9 +1018,12 @@ The token exchange is the claim's `brokered.token`, intercepted
    already sent; log in again from the page the tool opens, or
    `devsandbox login <kind>`), and nothing is sent to the provider. Claude Code prints no `error_description`, so the daemon
    raises the same desktop notice as `invalid_grant` (step 5), coalesced
-   per instance under its own key.
+   per instance under its own key. A device login's exchange takes its
+   flow by its phantom `code` instead ([Device login](#device-login)).
 4. **The swap**: the body is sent to `brokered.token` in the claim's
-   encoding with the flow's verifier for `code_verifier`, every other
+   encoding with the flow's verifier for `code_verifier` (a device
+   login's: the real code and verifier for the phantoms,
+   `Grant::swapped_code`), every other
    field as sent (`Grant::swapped`; JSON re-serialized, a form
    re-encoded), over the service's `oauth::Http` (`Http::post_encoded`:
    its reply bound, `Accept`, `User-Agent`, the public-address check),
@@ -1016,7 +1033,8 @@ The token exchange is the claim's `brokered.token`, intercepted
 5. **A provider error** is answered with the provider's status (a `4xx`
    or `5xx`, else `400`) and a rebuilt `{error, error_description}`
    (`exchange::provider_error`), never the provider's body; the host's
-   verifier is masked in it. On `invalid_grant` the description says why
+   verifier (a device login's real code, verifier and handle) is masked
+   in it. On a browser login's `invalid_grant` the description says why
    it is likely (`exchange::invalid_grant`): the code wasn't from the page
    devsandbox opened (a link copied by hand can't be brokered) or it
    expired; log in again from the page the tool opens, or `devsandbox
@@ -1025,9 +1043,12 @@ The token exchange is the claim's `brokered.token`, intercepted
    through the popups' rate limit, coalesced per instance.
 6. **Tokens** open a login request ([Permission requests](#permission-requests)):
    the key's credential the target, scope `login`, the account the
-   claim's `brokered.account` fields name in the token response
-   (`exchange::account`: dotted paths, the strings found joined `, `,
-   escaped; none found reads "an account the provider didn't name"),
+   claim's `brokered.account` fields name in the token response, then
+   its `accountClaims` in the claims of the response's `id_token`
+   (`exchange::account`: dotted paths, or for a claim paths of whole
+   keys, the token parsed as `jwt::parse` does, never verified; the
+   strings found joined `, `, escaped; none found reads "an account the
+   provider didn't name"),
    whether the credential is new, the built-in's terms note, what it
    replaces, and the claim's `brokered.hold` as its hold. What it
    replaces is read on the home when policy decides the exchange
@@ -1054,7 +1075,10 @@ The token exchange is the claim's `brokered.token`, intercepted
    The exchange waits for the answer (`Registry::wait_login`):
    - `once`: the tokens are stored before anything is answered
      (`home::store_login`: an `oauth` record with the claim's token URL
-     and client id, under the name the answer gave or the target; the
+     and client id, and an `id_token` that parses as a JWT kept as its
+     header and claims in JSON text (`OAuthToken::id_claims`,
+     `exchange::id_claims`; no signature, enough to mint its phantom
+     again), under the name the answer gave or the target; the
      entry made with the instance's profile, or kept, `broken` and
      `expires_at` cleared, the built-in's version recorded when it is the
      shipped one). A replace overwrites the whole record, whatever the
@@ -1071,23 +1095,33 @@ The token exchange is the claim's `brokered.token`, intercepted
      again". A new credential whose name exists by then, or a
      replaced one that is gone or changed kind, is refused and nothing
      is stored. A token response with a `refresh_token` then gets the
-     instance a refresh phantom for the claim, minted with the claim's
-     phantom head (`instance::mint_brokered`) and recorded in
-     `state.toml` under the claim's `minted` (`refresh_token`), replacing
-     the one an earlier login minted; `run` keeps it with the claim's
+     instance a refresh phantom for the claim, and one with an
+     `id_token` that parses as a JWT an id phantom, each minted with the
+     claim's phantom head (`instance::mint_brokered`) and recorded in
+     one `state.toml` write under the claim's `minted` (`refresh_token`,
+     `id_token`; `Service::mint_login`), replacing the one an earlier
+     login minted; `run` keeps them with the claim's
      phantom at a rebuild (`instance::plan`, and `instance::keep_minted`
      at its final write, so one recorded mid-rebuild stays) and `rm`
-     drops it with the record. Then the tool gets `200` `application/json`: the
+     drops them with the record. An id phantom is never injected: in an
+     inject slot it is a `leak`, as a refresh phantom is. Then the tool gets `200` `application/json`: the
      provider's JSON object with `access_token` the instance's phantom
-     for the claim, `refresh_token` its refresh phantom, `id_token`
-     removed, every other field kept, any other copy of the real refresh
-     token replaced by the refresh phantom, of the real access or id
-     token by the access phantom, a partial copy masked, and the host's
-     verifier masked (`exchange::answer`). When the refresh phantom
+     for the claim (a JWT phantom when the real token is a JWT,
+     `jwt::phantom_from`: the real header and claims, `iat` now and
+     `exp` the real token's, else now plus `expires_in`, the phantom as
+     its marker), `refresh_token` its refresh phantom, `id_token` a JWT
+     phantom of the real one the same way with the id phantom as its
+     marker (removed when the real one isn't a JWT or no id phantom was
+     recorded), every other field kept, any other copy of the real refresh
+     token replaced by the refresh phantom, of the real id token by its
+     phantom, of the real access token (or an id token without one) by
+     the access phantom, a partial copy masked, and the host's
+     verifier (a device login's real code, verifier and handle) masked
+     (`exchange::answer`). When the login's phantoms
      can't be recorded (the instance's record or claim gone, `state.toml`
      unwritable) the credential stays stored, the daemon's log says why,
-     the answer carries no `refresh_token` and the `access.log` reason
-     says so. A name picked at the answer (`access approve
+     the answer carries no `refresh_token` and no `id_token`, and the
+     `access.log` reason says so. A name picked at the answer (`access approve
      --name`) is used only by instances that resolve it: one whose
      `access.<kind>.credential` names another credential keeps being
      refused until its config names the new one.
@@ -1097,10 +1131,86 @@ The token exchange is the claim's `brokered.token`, intercepted
      within <hold> s (request <id>): log in again". The tokens are
      dropped either way.
 
-   The hold outlasts the client's own timeout (Claude Code's 30 s): a
+   The hold outlasts the client's own timeout (Claude Code's 30 s;
+   Codex sets none on its exchange): a
    later `once` still stores, so a tool wired to the credential's
    phantom works without logging in again; the answer to a connection
    the client closed is lost.
+
+### Device login
+
+A claim's `brokered.device` names a device login in OpenAI's shape
+(`chatgpt`'s, Codex's `codex login --device-auth`: no RFC 8628
+`device_code`): its `usercode` and `poll` endpoints and the exchange's
+`redirectUri`. A `POST` without a query to either endpoint is
+`Action::Exchange` too, for that endpoint (`claim::Endpoint`, policy
+decided as for the exchange, but a refusal there that would be a `403`
+or `404`, a credential no longer granted say, is a `400`: Codex reads
+either from a poll as pending and would poll on silently), its body
+read as step 1 above but always `application/json`, then served by
+`Service::device_code` and
+`Service::device_poll` over `broker::device`. Every value the provider
+issues for the flow stays on the host; the sandbox gets a phantom for
+each, minted with the claim's phantom head and kept in memory only:
+
+1. **The user code**: the body must be a strict JSON object holding only
+   `client_id`, the claim's (`device::check_code`); the broker sends its
+   own `{"client_id": …}` to `device.usercode`, uninjected, unless the
+   instance already holds `MAX_FLOWS_PER_INSTANCE` live flows: then it
+   is a `400` naming when the oldest expires (`Logins::device_full`,
+   `device::full`), the provider not asked, and no flow is ever dropped
+   for a new one. A `2xx`
+   answer must name a `device_auth_id` and a `user_code` (or Codex's
+   `usercode`), else it is a `502`; the tool gets it with
+   `device_auth_id` a phantom handle, every other field (the user code,
+   a string `interval`) as sent and any copy of the real handle masked
+   (`device::code_answer`), and the flow is recorded
+   (`logins::DeviceFlow`: instance, kind, both handles, the user code).
+   Any other answer is rebuilt: its status (a `4xx` or `5xx`, else
+   `502`) and only the provider's `error` code when it is a plain one
+   (`error`, or `error.code`, up to 64 of `a-z`, `0-9` and `_`), else
+   `{}` (`device::passed`), so nothing else the provider wrote reaches
+   the sandbox; Codex reads no such body, and falls back to its browser login on a `404`,
+   which the opener then refuses. The user types the code on the
+   provider's page in any browser; nothing is opened or rewritten.
+2. **The poll**: a strict JSON object holding only `device_auth_id` and
+   `user_code` (`device::check_poll`). The handle must be a flow of this
+   instance and kind (`Logins::device`): another instance's is a `400`
+   `leak` (`foreign` in `access.log`), another claim's of this instance
+   too (`other-claim`), any other value (the provider's
+   own handle, an expired flow) a `400` naming the login to run
+   (`device::unknown_handle`), and neither is sent. Its `user_code`
+   must be the flow's. The broker sends the real handle and the user
+   code (`device::poll_body`). A `2xx` must name `authorization_code`
+   and `code_verifier` (else `502`): the tool gets both as phantoms,
+   `code_challenge` as the phantom verifier's S256, every other field
+   as sent, the real code, verifier and handle masked
+   (`device::poll_answer`), and the flow keeps the four
+   (`logins::Issued`, `Logins::issue`); a second successful poll is
+   answered with the first pair, the one kept. Any other answer is
+   rebuilt as in step 1, the real handle masked: Codex polls again on a
+   `403` or `404` and reads no body.
+3. **The exchange**, to `brokered.token` with `redirect_uri` the
+   device callback, is the exchange above but for its flow: taken once
+   by its phantom `code` (`Logins::take_device`), another instance's or
+   claim's being a `400` `leak` and none a `400` naming the login to run
+   (`device::unknown_code`), with nothing sent; its `code_verifier`
+   must be the flow's phantom verifier (the flow is used up either
+   way). The flow is used up before the exchange is sent, so an
+   unreachable provider, its error or a refused login request means a
+   new login. The real code and verifier are swapped in, and the provider's
+   `invalid_grant` passes with its own description, the real values
+   masked, and raises no notice: no link was opened.
+
+A flow lives `DEVICE_TTL` (16 minutes: Codex's 15-minute poll loop,
+`logins::CODEX_POLL_LIMIT`, and a minute's margin), its clock restarted
+when its code is issued so a code issued late can still be exchanged,
+at most `MAX_FLOWS_PER_INSTANCE` live per instance (step 1), in the
+daemon's one `logins::Logins` beside the browser flows: the instance's
+own host's, as its exchange is. Each call leaves one `access.log` line
+(`scope` `login`): the user code `allow`, a pending poll `allow` (`a
+device login's poll, still pending (<status>)`), an issued one `allow`,
+any other answer `refused` naming its status.
 
 ### Refresh
 

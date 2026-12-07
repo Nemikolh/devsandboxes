@@ -74,6 +74,15 @@ pub struct OAuthToken {
     pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Body::is_form")]
     pub body: Body,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_claims: Option<IdClaims>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdClaims {
+    pub header: String,
+    pub claims: String,
 }
 
 impl Record {
@@ -263,6 +272,7 @@ mod tests {
             client_id: "Iv1.abc".into(),
             scope: None,
             body: Default::default(),
+            id_claims: None,
         }
     }
 
@@ -286,6 +296,14 @@ mod tests {
         let text = std::fs::read_to_string(store.path()).unwrap();
         assert!(text.contains("body = \"json\"\n"), "{text}");
         assert_eq!(store.get("claude").unwrap(), Some(Record::OAuth(json)));
+        assert!(!text.contains("id_claims"), "absent, not written: {text}");
+
+        let claims = r#"{"email":"me@example.com","nothing":null,"list":[1,"a"]}"#;
+        let codex = OAuthToken { id_claims: Some(IdClaims { header: r#"{"alg":"RS256"}"#.into(), claims: claims.into() }), ..oauth() };
+        store.put("codex", &Record::OAuth(codex.clone())).unwrap();
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(text.contains("[secret.codex.id_claims]"), "{text}");
+        assert_eq!(store.get("codex").unwrap(), Some(Record::OAuth(codex)), "JSON text: a `null` claim stores in TOML");
 
         std::fs::write(store.path(), text.replace("type = \"oauth\"", "type = \"oauth\"\nbogus = 1")).unwrap();
         assert!(store.get("gh").is_err(), "unknown fields refused");

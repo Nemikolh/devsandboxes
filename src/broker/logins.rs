@@ -14,6 +14,16 @@
 //! most [`MAX_FLOWS_PER_INSTANCE`] per instance, for the token exchange to
 //! [`Logins::take`] once. In memory only: the verifier is a secret, and a
 //! flow lost to a restart is one more login.
+//!
+//! It keeps each brokered device login too ([`DeviceFlow`]: instance, claim
+//! kind, the phantom handle the sandbox polls with and the real
+//! `device_auth_id` behind it, the user code, then the first phantom code
+//! and verifier a successful poll issued and the real ones behind them)
+//! for [`DEVICE_TTL`], restarted when its code is issued, at most
+//! [`MAX_FLOWS_PER_INSTANCE`] live per instance (a new one refused, never
+//! an older one dropped), found only by its own instance and kind (another
+//! instance's or claim's reads as [`Missing`]), and taken once by the
+//! exchange of its phantom code.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -27,6 +37,10 @@ use crate::open::{CALLBACK_KEYS, percent_decode};
 pub const FLOW_TTL: Duration = Duration::from_secs(10 * 60);
 
 pub const MAX_FLOWS_PER_INSTANCE: usize = 4;
+
+pub const CODEX_POLL_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+pub const DEVICE_TTL: Duration = Duration::from_secs(CODEX_POLL_LIMIT.as_secs() + 60);
 
 const CHALLENGE_LEN: usize = 43;
 
@@ -47,8 +61,52 @@ impl Flow {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceFlow {
+    pub instance_id: String,
+    pub kind: String,
+    pub handle: String,
+    pub real_handle: String,
+    pub user_code: String,
+    pub issued: Option<Issued>,
+    pub recorded_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issued {
+    pub code: String,
+    pub verifier: String,
+    pub real_code: String,
+    pub real_verifier: String,
+}
+
+impl DeviceFlow {
+    fn live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.recorded_at) < DEVICE_TTL
+    }
+
+    fn owned(&self, instance_id: &str, kind: &str) -> bool {
+        self.instance_id == instance_id && self.kind == kind
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Missing {
+    None,
+    OtherClaim(String),
+    Foreign,
+}
+
+fn missing(d: &DeviceFlow, instance_id: &str) -> Missing {
+    match d.instance_id == instance_id {
+        true => Missing::OtherClaim(d.kind.clone()),
+        false => Missing::Foreign,
+    }
+}
+
 pub struct Logins {
     flows: Mutex<Vec<Flow>>,
+    devices: Mutex<Vec<DeviceFlow>>,
     clock: Box<dyn Fn() -> Instant + Send + Sync>,
 }
 
@@ -64,7 +122,7 @@ impl Logins {
     }
 
     pub fn with_clock(clock: Box<dyn Fn() -> Instant + Send + Sync>) -> Logins {
-        Logins { flows: Mutex::default(), clock }
+        Logins { flows: Mutex::default(), devices: Mutex::default(), clock }
     }
 
     pub fn now(&self) -> Instant {
@@ -91,6 +149,64 @@ impl Logins {
         flows.retain(|f| f.live(now));
         let at = flows.iter().position(|f| f.instance_id == instance_id && f.kind == kind && f.challenge == challenge)?;
         Some(flows.remove(at))
+    }
+
+    fn live_devices(&self) -> std::sync::MutexGuard<'_, Vec<DeviceFlow>> {
+        let now = self.now();
+        let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        devices.retain(|d| d.live(now));
+        devices
+    }
+
+    fn full_in(devices: &[DeviceFlow], instance_id: &str, now: Instant) -> Option<Duration> {
+        let mine: Vec<&DeviceFlow> = devices.iter().filter(|d| d.instance_id == instance_id).collect();
+        (mine.len() >= MAX_FLOWS_PER_INSTANCE)
+            .then(|| mine.iter().map(|d| DEVICE_TTL.saturating_sub(now.saturating_duration_since(d.recorded_at))).min())
+            .flatten()
+    }
+
+    pub fn device_full(&self, instance_id: &str) -> Option<Duration> {
+        let now = self.now();
+        Logins::full_in(&self.live_devices(), instance_id, now)
+    }
+
+    pub fn record_device(&self, flow: DeviceFlow) -> bool {
+        let now = self.now();
+        let mut devices = self.live_devices();
+        if Logins::full_in(&devices, &flow.instance_id, now).is_some() {
+            return false;
+        }
+        devices.push(flow);
+        true
+    }
+
+    pub fn device(&self, instance_id: &str, kind: &str, handle: &str) -> Result<DeviceFlow, Missing> {
+        let devices = self.live_devices();
+        match devices.iter().find(|d| d.handle == handle) {
+            Some(d) if d.owned(instance_id, kind) => Ok(d.clone()),
+            Some(d) => Err(missing(d, instance_id)),
+            None => Err(Missing::None),
+        }
+    }
+
+    pub fn issue(&self, instance_id: &str, handle: &str, issued: Issued) -> Option<Issued> {
+        let now = self.now();
+        let mut devices = self.live_devices();
+        let d = devices.iter_mut().find(|d| d.handle == handle && d.instance_id == instance_id)?;
+        if d.issued.is_none() {
+            d.issued = Some(issued);
+            d.recorded_at = now;
+        }
+        d.issued.clone()
+    }
+
+    pub fn take_device(&self, instance_id: &str, kind: &str, code: &str) -> Result<DeviceFlow, Missing> {
+        let mut devices = self.live_devices();
+        let at = devices.iter().position(|d| d.issued.as_ref().is_some_and(|i| i.code == code)).ok_or(Missing::None)?;
+        match devices[at].owned(instance_id, kind) {
+            true => Ok(devices.remove(at)),
+            false => Err(missing(&devices[at], instance_id)),
+        }
     }
 }
 
@@ -253,8 +369,11 @@ pub fn rewrite(url: &str, instance_id: &str, claims: &[(String, Brokered)], veri
     if !plausible_challenge(&challenge) {
         return refused("whose `code_challenge` isn't a base64url SHA-256".into());
     }
+    let Some(redirect) = b.redirect_uri.as_deref() else {
+        return refused("for a claim with no browser callback".into());
+    };
     let ours = oauth::pkce_challenge(verifier);
-    let redirect = percent_encode(&b.redirect_uri);
+    let redirect = percent_encode(redirect);
     let segments: Vec<String> = t
         .query
         .split('&')
@@ -360,6 +479,83 @@ mod tests {
         logins.record(again.clone());
         assert_eq!(logins.take("id-1", "anthropic", "c1"), Some(again));
         assert_eq!(logins.take("id-1", "anthropic", "c1"), None);
+    }
+
+    fn device(instance_id: &str, handle: &str, at: Instant) -> DeviceFlow {
+        DeviceFlow {
+            instance_id: instance_id.into(),
+            kind: "chatgpt".into(),
+            handle: handle.into(),
+            real_handle: format!("real-{handle}"),
+            user_code: "ABCD-1234".into(),
+            issued: None,
+            recorded_at: at,
+        }
+    }
+
+    fn issued(code: &str) -> Issued {
+        Issued { code: code.into(), verifier: format!("v-{code}"), real_code: format!("real-{code}"), real_verifier: "real-v".into() }
+    }
+
+    #[test]
+    fn a_device_flow_is_found_by_its_instance_only_and_taken_once_by_its_issued_code() {
+        let (logins, _, at) = clocked();
+        logins.record_device(device("id-1", "h1", at));
+        assert_eq!(logins.device("id-1", "chatgpt", "h1"), Ok(device("id-1", "h1", at)));
+        assert_eq!(logins.device("id-2", "chatgpt", "h1"), Err(Missing::Foreign), "another instance's handle");
+        assert_eq!(logins.device("id-1", "anthropic", "h1"), Err(Missing::OtherClaim("chatgpt".into())), "another claim's");
+        assert_eq!(logins.device("id-1", "chatgpt", "real-h1"), Err(Missing::None), "the real handle is no handle");
+        assert_eq!(logins.take_device("id-1", "chatgpt", "c1"), Err(Missing::None), "nothing issued yet");
+
+        assert_eq!(logins.issue("id-2", "h1", issued("c1")), None, "only its instance's poll issues");
+        assert_eq!(logins.issue("id-1", "h1", issued("c1")), Some(issued("c1")));
+        assert_eq!(logins.issue("id-1", "h1", issued("c2")), Some(issued("c1")), "a second successful poll keeps the first pair");
+        assert_eq!(logins.take_device("id-2", "chatgpt", "c1"), Err(Missing::Foreign));
+        assert_eq!(logins.take_device("id-1", "anthropic", "c1"), Err(Missing::OtherClaim("chatgpt".into())));
+        assert_eq!(logins.take_device("id-1", "chatgpt", "c2"), Err(Missing::None), "the second pair was never kept");
+        let taken = logins.take_device("id-1", "chatgpt", "c1").unwrap();
+        assert_eq!(taken.issued, Some(issued("c1")));
+        assert_eq!(logins.take_device("id-1", "chatgpt", "c1"), Err(Missing::None), "taken once");
+        assert_eq!(logins.device("id-1", "chatgpt", "h1"), Err(Missing::None), "the flow goes with it");
+        assert_eq!(logins.issue("id-1", "h1", issued("c2")), None);
+    }
+
+    #[test]
+    fn a_device_flow_outlives_codexs_fifteen_minute_poll_loop_and_its_code_gets_a_fresh_ttl() {
+        assert!(DEVICE_TTL > CODEX_POLL_LIMIT, "Codex's poll_for_token gives up after 15 minutes of polling");
+        let (logins, now, at) = clocked();
+        logins.record_device(device("id-1", "h1", at));
+        logins.record_device(device("id-1", "h2", at));
+        *now.lock().unwrap() = at + CODEX_POLL_LIMIT;
+        assert!(logins.device("id-1", "chatgpt", "h1").is_ok(), "Codex's last poll finds its flow");
+        let issued_at = at + CODEX_POLL_LIMIT;
+        assert!(logins.issue("id-1", "h1", issued("c1")).is_some());
+        *now.lock().unwrap() = at + DEVICE_TTL;
+        assert_eq!(logins.device("id-1", "chatgpt", "h2"), Err(Missing::None), "unissued, it expires");
+        *now.lock().unwrap() = issued_at + DEVICE_TTL - Duration::from_secs(1);
+        assert!(logins.device("id-1", "chatgpt", "h1").is_ok(), "its clock restarted at the issue");
+        *now.lock().unwrap() = issued_at + DEVICE_TTL;
+        assert_eq!(logins.take_device("id-1", "chatgpt", "c1"), Err(Missing::None), "an expired code is never taken");
+    }
+
+    #[test]
+    fn a_full_instance_gets_no_new_device_flow_and_keeps_its_old_ones() {
+        let (logins, now, at) = clocked();
+        logins.record_device(device("id-2", "other", at));
+        for i in 0..MAX_FLOWS_PER_INSTANCE {
+            assert_eq!(logins.device_full("id-1"), None);
+            assert!(logins.record_device(device("id-1", &format!("h{i}"), at + Duration::from_secs(i as u64))));
+        }
+        *now.lock().unwrap() = at + Duration::from_secs(60);
+        assert_eq!(logins.device_full("id-1"), Some(DEVICE_TTL - Duration::from_secs(60)), "until the oldest expires");
+        assert!(!logins.record_device(device("id-1", "h-new", at)), "refused");
+        assert_eq!(logins.device("id-1", "chatgpt", "h-new"), Err(Missing::None));
+        for i in 0..MAX_FLOWS_PER_INSTANCE {
+            assert!(logins.device("id-1", "chatgpt", &format!("h{i}")).is_ok(), "h{i} kept");
+        }
+        assert_eq!(logins.device_full("id-2"), None, "another instance's cap is its own");
+        *now.lock().unwrap() = at + DEVICE_TTL;
+        assert_eq!(logins.device_full("id-1"), None, "the oldest expired");
     }
 
     fn anthropic() -> Vec<InstanceClaim> {
@@ -538,7 +734,12 @@ mod tests {
         }
         assert_eq!(refused_browser(CODEX_AUTHORIZE, &[]), None, "an instance without the claim opens it as any URL");
         assert!(crate::credentials::instance::browser_refused(&anthropic()).is_empty());
-        assert!(brokered(&chatgpt()).is_empty(), "chatgpt brokers no login yet");
+        assert_eq!(brokered(&chatgpt()).len(), 1, "its device login is brokered");
+        assert_eq!(
+            rewrite("https://auth.openai.com/codex/device", "id-1", &brokered(&chatgpt()), VERIFIER, Instant::now()),
+            Rewrite::Unchanged,
+            "a device-only claim rewrites no URL: the user opens the device page anywhere"
+        );
     }
 
     #[test]

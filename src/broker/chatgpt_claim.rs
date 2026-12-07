@@ -5,7 +5,8 @@
 //! [`policy::decide`] as a call carrying the phantom. Every `scope` call is
 //! injected, every `other` one refused under `other: deny`, every `never`
 //! one refused as `never`, every `auth` one refused as an auth host naming
-//! the claim's `browserRefused.hint`; a call the start or a turn needs
+//! the claim's `browserRefused.hint`, every `brokered` one decided as the
+//! brokered login's call for its endpoint; a call the start or a turn needs
 //! must be a `scope` one, every scoped route is some `scope` call's, and no
 //! scoped route may be shadowed by another scope's. An `upgrade` call (the
 //! WebSocket handshake) is refused at head parse today, a 400 that fails
@@ -120,6 +121,10 @@ fn every_codex_call_is_decided_as_the_claim_means() {
             ("scope", Action::Inject(_)) => true,
             ("other", Action::Refuse(r)) => r.reason.contains("the claim denies every route it doesn't name"),
             ("never", Action::Refuse(r)) => r.reason.contains("is a `never` route"),
+            ("brokered", Action::Exchange(x)) => {
+                o.context.scope.as_deref() == Some("login")
+                    && format!("https://{}{}", c.host, c.call.split_once(' ').unwrap().1) == x.brokered.url(x.endpoint)
+            }
             ("auth", Action::Refuse(r)) => {
                 r.status == 400
                     && o.context.shape == Some(claim::Refusal::Oauth {})
@@ -170,7 +175,7 @@ fn a_refusal_on_the_model_host_is_the_error_message_codex_prints() {
 }
 
 #[test]
-fn a_code_exchange_from_the_sandbox_is_refused_naming_the_device_login() {
+fn a_browser_code_exchange_from_the_sandbox_is_refused_by_its_callback() {
     let (state, src) = setup();
     let form = "grant_type=authorization_code&code=c&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&client_id=app_EMoamEEZ73f0CkXaXp7hrann&code_verifier=v";
     let raw = format!(
@@ -178,13 +183,47 @@ fn a_code_exchange_from_the_sandbox_is_refused_naming_the_device_login() {
         form.len()
     );
     let o = decide_raw(&state, &src, "auth.openai.com", &raw);
-    let Action::Refuse(r) = &o.action else { panic!("{:?}", o.action) };
+    let Action::Exchange(x) = &o.action else { panic!("{:?}", o.action) };
+    let r = super::exchange::check(form.as_bytes(), x.brokered.body, &x.brokered, "chatgpt").unwrap_err();
     assert_eq!(r.status, 400);
-    let doc = body(&o);
-    assert_eq!(doc["error"], "unauthorized_client");
-    let description = doc["error_description"].as_str().unwrap();
-    assert!(description.ends_with(&format!("({DEVICE_LOGIN})")), "Codex prints `error_description`: {description}");
-    assert!(description.contains("never its browser login"), "{description}");
+    assert!(r.reason.contains("isn't the `chatgpt` claim's device callback"), "Codex prints `error_description`: {}", r.reason);
+}
+
+#[test]
+fn a_policy_refusal_on_a_device_endpoint_is_a_400_never_codexs_pending_403() {
+    let (state, _) = setup();
+    let mut entry = Entry::new("chatgpt", Some(vec!["personal".into()]));
+    entry.approve(Version::of(&chatgpt()));
+    let ungranted = Src(Home::from([("chatgpt".to_string(), entry)]));
+    let post = |path: &str| {
+        let raw = format!("POST {path} HTTP/1.1\r\nHost: auth.openai.com\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n");
+        decide_raw(&state, &ungranted, "auth.openai.com", &raw)
+    };
+    for path in ["/api/accounts/deviceauth/token", "/api/accounts/deviceauth/usercode"] {
+        let o = post(path);
+        let Action::Refuse(r) = &o.action else { panic!("{path}: {:?}", o.action) };
+        assert_eq!(r.status, 400, "{path}: Codex polls on a 403 or 404 until its 15 minutes run out");
+        assert!(r.reason.contains("isn't granted to profile `work`"), "{path}: {}", r.reason);
+        assert_eq!(body(&o)["error"], "unauthorized_client", "{path}");
+    }
+    let Action::Refuse(r) = &post("/oauth/token").action else { panic!() };
+    assert_eq!(r.status, 403, "the token endpoint's refusals are as they were");
+}
+
+#[test]
+fn only_a_bare_post_to_a_device_endpoint_is_brokered() {
+    let (state, src) = setup();
+    for raw in [
+        "GET /api/accounts/deviceauth/usercode HTTP/1.1\r\nHost: auth.openai.com\r\n\r\n",
+        "POST /api/accounts/deviceauth/token?x=1 HTTP/1.1\r\nHost: auth.openai.com\r\nContent-Length: 0\r\n\r\n",
+        "POST /api/accounts/deviceauth/token/ HTTP/1.1\r\nHost: auth.openai.com\r\nContent-Length: 0\r\n\r\n",
+        "POST /deviceauth/callback HTTP/1.1\r\nHost: auth.openai.com\r\nContent-Length: 0\r\n\r\n",
+    ] {
+        let o = decide_raw(&state, &src, "auth.openai.com", raw);
+        let Action::Refuse(r) = &o.action else { panic!("{raw}: {:?}", o.action) };
+        assert_eq!((r.status, r.todo.as_deref()), (400, Some(DEVICE_LOGIN)), "{raw}");
+        assert!(body(&o)["error_description"].as_str().unwrap().contains("is an auth host"), "{raw}");
+    }
 }
 
 #[test]

@@ -15,8 +15,10 @@
 //!    `pass` names (a `GET` or `HEAD`), which goes upstream uninjected when
 //!    it has no query and no body, its path is strict and no slot holds
 //!    the claim's own phantom (one that does is a leak); and a `POST`
-//!    without a query to its `brokered.token`, which is
-//!    [`Action::Exchange`] (`super::exchange`): the target credential
+//!    without a query to its `brokered.token`, or to a `brokered.device`
+//!    user-code or poll endpoint, which is [`Action::Exchange`]
+//!    (`super::exchange`, `super::device`; a `403` or `404` refusal for a
+//!    device endpoint is a `400`, since Codex reads those as pending): the target credential
 //!    resolved as in step 5, none naming a new one (`access.<kind>.credential`,
 //!    else the kind; refused when that name is taken), the approved copy as
 //!    in step 6 (a new one's: the built-in this devsandbox ships), whose
@@ -208,6 +210,7 @@ pub struct Exchange {
     pub new: bool,
     pub profiles: Option<Vec<String>>,
     pub brokered: Brokered,
+    pub endpoint: claim::Endpoint,
     pub builtin: Option<String>,
     pub note: Option<String>,
     pub phantom: String,
@@ -391,10 +394,14 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
             }
             return Ok(Action::Uninjected { private: up.private });
         }
-        let token_url = format!("https://{upstream}{path}");
-        let exchanges = |b: &Brokered| head.method == "POST" && !path.contains('?') && b.token == token_url;
-        if own_claim.brokered.as_ref().is_some_and(exchanges) {
-            return exchange(inst, key, own, &token_url, sources, cx);
+        let url = format!("https://{upstream}{path}");
+        let brokers = |b: &Brokered| head.method == "POST" && !path.contains('?') && b.endpoint(&url).is_some();
+        if own_claim.brokered.as_ref().is_some_and(brokers) {
+            let device = own_claim.brokered.as_ref().and_then(|b| b.endpoint(&url)).is_some_and(|e| e != claim::Endpoint::Token);
+            return exchange(inst, key, own, &url, sources, cx).map_err(|r| match device && matches!(r.status, 403 | 404) {
+                true => Refusal { status: 400, ..r },
+                false => r,
+            });
         }
         return Err(auth_host_refusal(upstream, &own.kind, own_claim.browser_refused.as_ref()));
     }
@@ -787,7 +794,7 @@ fn exchange(
     inst: &Instance,
     key: &str,
     own: &InstanceClaim,
-    token_url: &str,
+    url: &str,
     sources: &dyn Sources,
     cx: &mut Context,
 ) -> Result<Action, Refusal> {
@@ -821,8 +828,8 @@ fn exchange(
     };
     cx.credential = Some(name.clone());
     let approved = approved_copy(own, entry, &name, key)?;
-    let Some(brokered) = approved.brokered.clone().filter(|b| b.token == token_url) else {
-        return Err(Refusal::new(400, "refused", format!("`{token_url}` is no token endpoint the approved `{kind}` claim brokers")));
+    let Some((brokered, endpoint)) = approved.brokered.clone().and_then(|b| b.endpoint(url).map(|e| (b, e))) else {
+        return Err(Refusal::new(400, "refused", format!("`{url}` is no login endpoint the approved `{kind}` claim brokers")));
     };
     let note = own.builtin.then(|| crate::credentials::builtin::by_kind(kind)).flatten().and_then(|b| b.pinned.note.clone());
     let read_at = Instance::now();
@@ -835,6 +842,7 @@ fn exchange(
         new: entry.is_none(),
         profiles: entry.is_none().then(|| profile.map(|p| vec![p.to_string()])).flatten(),
         brokered,
+        endpoint,
         builtin: shipped(own).map(claim::Claim::canonical),
         note,
         phantom: own.phantom.clone(),

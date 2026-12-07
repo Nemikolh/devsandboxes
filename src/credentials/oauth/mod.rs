@@ -84,6 +84,7 @@ impl TokenSet {
             client_id: client_id.to_string(),
             scope: self.scope,
             body: claim::Body::Form,
+            id_claims: None,
         }
     }
 }

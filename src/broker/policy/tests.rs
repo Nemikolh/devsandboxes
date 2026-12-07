@@ -726,6 +726,7 @@ fn a_brokered_claims_token_endpoint_is_the_exchange_with_its_target_resolved() {
     let x = exchanged(&o);
     assert_eq!((x.credential.as_str(), x.new, &x.profiles), ("claude", false, &None));
     assert_eq!(x.brokered, shipped.pinned.brokered.clone().unwrap());
+    assert_eq!(x.endpoint, claim::Endpoint::Token);
     assert_eq!(x.builtin.as_deref(), Some(shipped.canonical().as_str()));
     assert_eq!((x.phantom.as_str(), x.sandbox.as_str()), (CLAUDE_PHANTOM, "web"));
     assert!(x.note.as_deref().is_some_and(|n| n.contains("only in Claude Code")), "{:?}", x.note);
@@ -811,7 +812,7 @@ fn an_exchange_runs_on_the_approved_copy_and_an_unshipped_version_needs_its_reco
     let mut moved = older.clone();
     moved.pinned.brokered.as_mut().unwrap().token = "https://platform.claude.com/v2/oauth/token".into();
     entry.approved[0].claim = moved.canonical();
-    refused(&token(&Logins(Home::from([("claude".to_string(), entry)]), None)), "no token endpoint the approved `anthropic` claim brokers");
+    refused(&token(&Logins(Home::from([("claude".to_string(), entry)]), None)), "no login endpoint the approved `anthropic` claim brokers");
 }
 
 #[test]

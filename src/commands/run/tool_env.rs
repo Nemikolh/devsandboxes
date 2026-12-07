@@ -123,6 +123,10 @@ pub(super) fn sandbox_browser<'a>(
     remote_env.get("BROWSER").or_else(|| container_env.get("BROWSER")).map(String::as_str)
 }
 
+pub(super) fn opened_logins(brokered: &[(String, crate::credentials::claim::Brokered)]) -> BTreeSet<&str> {
+    brokered.iter().filter(|(_, b)| !b.authorize.is_empty()).map(|(kind, _)| kind.as_str()).collect()
+}
+
 pub(super) fn unbrokered_login(brokered: &BTreeSet<&str>, sandbox_browser: Option<&str>) -> Option<String> {
     if brokered.is_empty() || sandbox_browser.is_none_or(|b| b == crate::devsbd::OPENER) {
         return None;
@@ -353,6 +357,16 @@ mod tests {
         assert_eq!(unbrokered_login(&BTreeSet::new(), Some("/usr/bin/firefox")), None, "no brokered claim");
         let two = unbrokered_login(&BTreeSet::from(["b", "a"]), Some("")).unwrap();
         assert!(two.contains("the `a` or `b` login"), "{two}");
+    }
+
+    #[test]
+    fn only_a_login_opened_in_a_browser_is_warned_of() {
+        let brokered: Vec<(String, crate::credentials::claim::Brokered)> = ["anthropic", "chatgpt"]
+            .into_iter()
+            .map(|k| (k.to_string(), crate::credentials::builtin::by_kind(k).unwrap().pinned.brokered.clone().unwrap()))
+            .collect();
+        assert_eq!(opened_logins(&brokered), BTreeSet::from(["anthropic"]), "chatgpt's device login opens nothing");
+        assert_eq!(unbrokered_login(&opened_logins(&brokered[1..]), Some("/usr/bin/firefox")), None);
     }
 
     #[test]

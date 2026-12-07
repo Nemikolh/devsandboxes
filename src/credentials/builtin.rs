@@ -111,7 +111,22 @@ mod tests {
         assert!(matches!(&p.login[..], [claim::Login::Paste { hint: Some(h), create: None }] if h.contains("access_token")));
         let never: Vec<String> = p.never.iter().map(ToString::to_string).collect();
         assert!(never.contains(&"POST /backend-api/accounts/switch-workspace-token".to_string()), "{never:?}");
-        assert_eq!(p.brokered, None, "no login is brokered yet: every auth host request is refused");
+        let b = p.brokered.as_ref().expect("Codex's device login is brokered");
+        assert!(b.authorize.is_empty() && b.redirect_uri.is_none(), "its browser login isn't");
+        assert_eq!((b.client_id.as_str(), b.body), ("app_EMoamEEZ73f0CkXaXp7hrann", claim::Body::Form));
+        assert_eq!(b.token, "https://auth.openai.com/oauth/token");
+        let d = b.device.as_ref().unwrap();
+        assert_eq!(
+            (d.usercode.as_str(), d.poll.as_str(), d.redirect_uri.as_str()),
+            (
+                "https://auth.openai.com/api/accounts/deviceauth/usercode",
+                "https://auth.openai.com/api/accounts/deviceauth/token",
+                "https://auth.openai.com/deviceauth/callback"
+            )
+        );
+        assert!(b.account.is_empty());
+        assert_eq!(b.account_claims, [vec!["email".to_string()], vec!["https://api.openai.com/auth".into(), "chatgpt_account_id".into()]]);
+        assert_eq!(b.hold, 300, "past Codex's exchange, which has no response timeout");
         assert!(p.browser_refused.as_ref().is_some_and(|r| r.hint.contains("codex login --device-auth")));
         assert_eq!(p.prefix.as_deref(), Some("dsbx_chatgpt_"));
         assert_eq!(c.wiring, claim::Wiring::default(), "a built-in holds no wiring");

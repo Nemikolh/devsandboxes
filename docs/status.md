@@ -36,12 +36,13 @@ limitation means editing this file in the same commit.
   signature segment (step 3, second part; nothing mints them yet), and
   the `chatgpt` provider claim (step 3, third part: Codex's routes, auth
   host refused, its browser login refused naming `codex login
-  --device-auth`, `devsandbox login chatgpt` with a pasted access token).
-  Next: the brokered device login for `chatgpt` (until then every
-  request to `auth.openai.com` is refused, so Codex can't log in from a
-  sandbox), its refresh with fresh JWT phantoms, brokered WebSockets,
-  the device-login `Login` variant for `devsandbox login chatgpt` on the
-  home, and Codex's phantom `auth.json` (step 3).
+  --device-auth`, `devsandbox login chatgpt` with a pasted access token),
+  and Codex's brokered device login (step 3, fourth part: `codex login
+  --device-auth` in a sandbox, its handle, code and verifier phantoms,
+  confirmed on the home, answered with JWT phantoms of its access and id
+  tokens). Next: its refresh with fresh JWT phantoms, brokered
+  WebSockets, the device-login `Login` variant for `devsandbox login
+  chatgpt` on the home, and Codex's phantom `auth.json` (step 3).
   → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
 
 
@@ -451,9 +452,16 @@ is frozen: no new work on it.
   one built-in are checked against each other.
   → [images and features](architecture/instances/images-and-features.md#credential-claims); `commands::run::claims::wire`
 - Recorded login flows are memory only (`broker::logins::Logins`): a
-  daemon restart or upgrade between the open and the exchange loses the
-  flow, and that login's exchange is refused; log in again.
+  daemon restart or upgrade between the open (or a device login's user
+  code) and the exchange loses the flow, and that login's poll or
+  exchange is refused; log in again.
   → [broker](architecture/credentials/broker.md#brokered-login)
+- Codex's refresh is refused: it posts a JSON `refresh_token` grant to
+  a token endpoint the `chatgpt` claim brokers in `form`, so once its
+  access phantom's `exp` nears (the real token's), Codex can't renew and
+  has to log in again. The home renews a `chatgpt` login's record with
+  a form-encoded refresh, unchecked against OpenAI (Codex sends JSON).
+  → [providers](architecture/credentials/providers.md#chatgpt); `broker::exchange::check`
 - A sandbox can still phish a login: a URL it opens through a redirector
   or a look-alike host, or prints, reaches the provider's authorize page
   with its own challenge, and a code the user completes there is the

@@ -183,8 +183,10 @@ token's checked expiry, else none), and the claim version recorded
 (`Approve`: a feature's approved, a built-in's through
 `home::record_builtin`). A refused entry leaves the store as it was. A
 brokered login's record is the provider's token set with the claim's
-`brokered.token`, `clientId` and `body` (`json` for `anthropic`), the
-real refresh token included; the
+`brokered.token`, `clientId` and `body` (`json` for `anthropic`, `form`
+for `chatgpt`), the real refresh token included, and an `id_token` that
+is a JWT kept only as its header and claims in JSON text (`id_claims`,
+TOML-safe whatever the claims hold, kept across a renewal); the
 sandbox's tool gets the instance's phantom and a refresh phantom, whose
 refresh grants the broker answers ([broker](broker.md#refresh)). The
 broker renews the token with the refresh token ahead of expiry, after a

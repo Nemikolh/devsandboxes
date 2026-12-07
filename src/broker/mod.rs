@@ -19,12 +19,13 @@
 //!   instance's LFS listener.
 //! - [`presence`]: the `presence` routes a call is and the targets they
 //!   name.
-//! - [`policy`], [`github`], [`orgs`], [`asks`], [`logins`], [`exchange`],
-//!   [`audit`], [`intercept`], [`serve`] (unix, with `serve`): the decision
-//!   per call, the repo fence resolved to GitHub's ids, org slugs resolved
-//!   to their ids, the permission requests held calls wait on, brokered
-//!   logins' rewritten authorize URLs and recorded flows, their token
-//!   exchange, `access.log`, intercept mode's TLS, and the
+//! - [`policy`], [`github`], [`orgs`], [`asks`], [`logins`], [`device`],
+//!   [`exchange`], [`audit`], [`intercept`], [`serve`] (unix, with `serve`):
+//!   the decision per call, the repo fence resolved to GitHub's ids, org
+//!   slugs resolved to their ids, the permission requests held calls wait
+//!   on, brokered logins' rewritten authorize URLs and recorded flows, a
+//!   device login's user code and poll, their token exchange,
+//!   `access.log`, intercept mode's TLS, and the
 //!   [`Broker`](crate::devsbd::bridge::Broker) the daemon's bridges hand
 //!   connections to.
 //! - [`packages`] (unix): the package cache, registry tarballs answered
@@ -50,6 +51,8 @@ pub mod audit;
 pub mod body;
 #[cfg(test)]
 mod chatgpt_claim;
+#[cfg(unix)]
+pub mod device;
 #[cfg(unix)]
 pub mod exchange;
 #[cfg(test)]

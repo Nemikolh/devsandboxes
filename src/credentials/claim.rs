@@ -52,6 +52,8 @@ const MAX_ACCOUNT: usize = 4;
 
 const MAX_HINT: usize = 256;
 
+const MAX_CLAIM_KEY: usize = 128;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Claim {
     pub kind: String,
@@ -133,12 +135,56 @@ pub struct BrowserRefused {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Brokered {
     pub client_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authorize: Vec<String>,
-    pub redirect_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
     pub token: String,
     pub body: Body,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_claims: Vec<Vec<String>>,
     pub hold: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<Device>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Device {
+    pub usercode: String,
+    pub poll: String,
+    pub redirect_uri: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endpoint {
+    Token,
+    DeviceCode,
+    DevicePoll,
+}
+
+impl Brokered {
+    pub fn endpoint(&self, url: &str) -> Option<Endpoint> {
+        if self.token == url {
+            return Some(Endpoint::Token);
+        }
+        let d = self.device.as_ref()?;
+        match url {
+            u if u == d.usercode => Some(Endpoint::DeviceCode),
+            u if u == d.poll => Some(Endpoint::DevicePoll),
+            _ => None,
+        }
+    }
+
+    pub fn url(&self, endpoint: Endpoint) -> &str {
+        match (endpoint, &self.device) {
+            (Endpoint::DeviceCode, Some(d)) => &d.usercode,
+            (Endpoint::DevicePoll, Some(d)) => &d.poll,
+            _ => &self.token,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1071,8 +1117,11 @@ fn orgs(raw: Option<Orgs>, scopes: &BTreeMap<String, Scope>) -> Result<Option<Or
 fn brokered(raw: Option<Brokered>, upstreams: &[Upstream]) -> Result<Option<Brokered>> {
     let Some(mut raw) = raw else { return Ok(None) };
     check_client_id(&raw.client_id).context("`brokered`")?;
-    if raw.authorize.is_empty() {
-        bail!("`brokered.authorize` must name at least one URL");
+    match (&raw.redirect_uri, raw.authorize.is_empty(), &raw.device) {
+        (Some(_), true, _) => bail!("`brokered.authorize` must name at least one URL"),
+        (None, false, _) => bail!("`brokered.redirectUri` is required with `authorize`: the browser login's callback"),
+        (None, true, None) => bail!("`brokered` names no login: `authorize` with `redirectUri` (a browser login), or `device`"),
+        _ => {}
     }
     for (i, url) in raw.authorize.iter().enumerate() {
         check_auth_url(url, upstreams).with_context(|| format!("`brokered.authorize[{i}]`"))?;
@@ -1081,11 +1130,38 @@ fn brokered(raw: Option<Brokered>, upstreams: &[Upstream]) -> Result<Option<Brok
         }
     }
     raw.authorize.sort();
-    check_auth_url(&raw.redirect_uri, upstreams).context("`brokered.redirectUri`")?;
-    check_auth_url(&raw.token, upstreams).context("`brokered.token`")?;
-    if raw.account.is_empty() || raw.account.len() > MAX_ACCOUNT {
-        bail!("`brokered.account`: 1 to {MAX_ACCOUNT} fields of the token response");
+    if let Some(uri) = &raw.redirect_uri {
+        check_auth_url(uri, upstreams).context("`brokered.redirectUri`")?;
     }
+    check_auth_url(&raw.token, upstreams).context("`brokered.token`")?;
+    if let Some(d) = &raw.device {
+        check_auth_url(&d.usercode, upstreams).context("`brokered.device.usercode`")?;
+        check_auth_url(&d.poll, upstreams).context("`brokered.device.poll`")?;
+        check_auth_url(&d.redirect_uri, upstreams).context("`brokered.device.redirectUri`")?;
+        let endpoints = [&raw.token, &d.usercode, &d.poll];
+        if endpoints.iter().enumerate().any(|(i, u)| endpoints[..i].contains(u)) {
+            bail!("`brokered.device`: `usercode`, `poll` and `token` are three endpoints");
+        }
+        if raw.redirect_uri.as_ref() == Some(&d.redirect_uri) {
+            bail!("`brokered.device.redirectUri` is the browser login's `redirectUri` too: an exchange's callback names its login");
+        }
+    }
+    let named = raw.account.len() + raw.account_claims.len();
+    if named == 0 || named > MAX_ACCOUNT {
+        bail!("`brokered.account`: 1 to {MAX_ACCOUNT} fields of the token response (with `accountClaims`, of its `id_token`)");
+    }
+    for (i, path) in raw.account_claims.iter().enumerate() {
+        let key = |k: &String| !k.is_empty() && k.len() <= MAX_CLAIM_KEY && !k.chars().any(char::is_control);
+        if path.is_empty() || path.len() > MAX_ACCOUNT || !path.iter().all(key) {
+            bail!(
+                "`brokered.accountClaims[{i}]`: 1 to {MAX_ACCOUNT} claim names, each up to {MAX_CLAIM_KEY} bytes with no control characters"
+            );
+        }
+        if raw.account_claims[..i].contains(path) {
+            bail!("`brokered.accountClaims[{i}]` is listed twice");
+        }
+    }
+    raw.account_claims.sort();
     for (i, f) in raw.account.iter().enumerate() {
         let segment = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
         if !f.split('.').all(segment) {
@@ -2441,11 +2517,13 @@ mod tests {
                     "https://claude.com/cai/oauth/authorize".into(),
                     "https://platform.claude.com/oauth/authorize".into(),
                 ],
-                redirect_uri: "https://platform.claude.com/oauth/code/callback".into(),
+                redirect_uri: Some("https://platform.claude.com/oauth/code/callback".into()),
                 token: "https://platform.claude.com/v1/oauth/token".into(),
                 body: Body::Json,
                 account: vec!["account.email_address".into(), "organization.name".into()],
+                account_claims: vec![],
                 hold: 300,
+                device: None,
             }
         );
     }
@@ -2508,7 +2586,7 @@ mod tests {
             ("authorize", json!(["https://api.example.com/a"]), "`brokered.authorize[0]`: `https://api.example.com/a`: `api.example.com` isn't one of the claim's `auth` upstreams"),
             ("authorize", json!(["https://other.example.com/a"]), "`other.example.com` isn't one of the claim's `auth` upstreams"),
             ("authorize", json!(["https://auth.example.com/a", "https://auth.example.com/a"]), "`brokered.authorize[1]`: `https://auth.example.com/a` is listed twice"),
-            ("redirectUri", Value::Null, "`brokered`: missing field `redirectUri`"),
+            ("redirectUri", Value::Null, "`brokered.redirectUri` is required with `authorize`"),
             ("redirectUri", json!("https://api.example.com/cb"), "`brokered.redirectUri`: `https://api.example.com/cb`: `api.example.com` isn't one of"),
             ("redirectUri", json!("https://auth.example.com/cb?x=1"), "`brokered.redirectUri`: `https://auth.example.com/cb?x=1` has a query or fragment"),
             ("token", json!("https://api.example.com/t"), "`brokered.token`: `https://api.example.com/t`: `api.example.com` isn't one of"),
@@ -2534,6 +2612,117 @@ mod tests {
         unmarked["upstreams"][1] = json!("auth.example.com");
         let e = err(unmarked);
         assert!(e.contains("`auth.example.com` isn't one of the claim's `auth` upstreams (an `intercept` claim's)"), "{e}");
+    }
+
+    fn device_value() -> Value {
+        json!({
+            "usercode": "https://auth.example.com/api/deviceauth/usercode",
+            "poll": "https://auth.example.com/api/deviceauth/token",
+            "redirectUri": "https://auth.example.com/deviceauth/callback",
+        })
+    }
+
+    fn device_only(edit: impl FnOnce(&mut Map<String, Value>)) -> Value {
+        let mut v = with_brokered("device", device_value());
+        let b = v["brokered"].as_object_mut().unwrap();
+        b.remove("authorize");
+        b.remove("redirectUri");
+        edit(b);
+        v
+    }
+
+    #[test]
+    fn a_device_login_is_pinned_and_leaves_the_browser_parts_optional() {
+        let c = parse_builtin("example", &device_only(|_| {})).unwrap();
+        let b = c.pinned.brokered.as_ref().unwrap();
+        assert!(b.authorize.is_empty() && b.redirect_uri.is_none());
+        let canonical = c.canonical();
+        assert!(!canonical.contains("authorize") && !canonical.contains(r#""redirectUri":"https://auth.example.com/oauth"#), "{canonical}");
+        assert!(canonical.contains(r#""device":{"usercode":"https://auth.example.com/api/deviceauth/usercode","poll":"#), "{canonical}");
+        assert_eq!(from_canonical(&canonical).unwrap().1, c.pinned);
+        assert_eq!(b.endpoint("https://auth.example.com/api/deviceauth/usercode"), Some(Endpoint::DeviceCode));
+        assert_eq!(b.endpoint("https://auth.example.com/api/deviceauth/token"), Some(Endpoint::DevicePoll));
+        assert_eq!(b.endpoint("https://auth.example.com/v1/oauth/token"), Some(Endpoint::Token));
+        assert_eq!(b.endpoint("https://auth.example.com/deviceauth/callback"), None, "a callback isn't an endpoint");
+        assert_eq!(b.url(Endpoint::DevicePoll), "https://auth.example.com/api/deviceauth/token");
+        let browser = parse_builtin("example", &with_brokered("hold", json!(60))).unwrap();
+        assert_eq!(browser.pinned.brokered.as_ref().unwrap().endpoint("https://auth.example.com/api/deviceauth/token"), None);
+
+        let both = parse_builtin("example", &with_brokered("device", device_value())).unwrap();
+        assert!(both.pinned.brokered.as_ref().unwrap().redirect_uri.is_some(), "a browser and a device login together");
+        let mut seen = BTreeSet::from([c.version(), both.version(), browser.version()]);
+        assert_eq!(seen.len(), 3);
+        for (field, value) in
+            [("usercode", "https://auth.example.com/uc"), ("poll", "https://auth.example.com/p"), ("redirectUri", "https://auth.example.com/cb2")]
+        {
+            let v = parse_builtin("example", &device_only(|b| b["device"][field] = json!(value))).unwrap().version();
+            assert!(seen.insert(v), "{field}: version unchanged or same as another change");
+        }
+    }
+
+    #[test]
+    fn device_fields_are_checked() {
+        let err = |v: Value| format!("{:#}", parse_builtin("example", &v).unwrap_err());
+        let e = err(device_only(|b| {
+            b.remove("device");
+        }));
+        assert!(e.contains("`brokered` names no login: `authorize` with `redirectUri` (a browser login), or `device`"), "{e}");
+        for (field, value, want) in [
+            ("usercode", json!("https://api.example.com/uc"), "`brokered.device.usercode`: `https://api.example.com/uc`: `api.example.com` isn't one of"),
+            ("poll", json!("https://auth.example.com/p?x=1"), "`brokered.device.poll`: `https://auth.example.com/p?x=1` has a query or fragment"),
+            ("redirectUri", json!("http://auth.example.com/cb"), "`brokered.device.redirectUri`: `http://auth.example.com/cb` isn't an https URL"),
+            ("poll", json!("https://auth.example.com/api/deviceauth/usercode"), "`brokered.device`: `usercode`, `poll` and `token` are three endpoints"),
+            ("usercode", json!("https://auth.example.com/v1/oauth/token"), "are three endpoints"),
+            ("poll", Value::Null, "missing field `poll`"),
+            ("later", json!(1), "unknown field `later`"),
+        ] {
+            let e = err(device_only(|b| {
+                let d = b["device"].as_object_mut().unwrap();
+                match value {
+                    Value::Null => d.remove(field),
+                    v => d.insert(field.into(), v),
+                };
+            }));
+            assert!(e.contains(want), "{field}: {want:?} not in {e:?}");
+        }
+        let mut shared = with_brokered("device", device_value());
+        shared["brokered"]["device"]["redirectUri"] = shared["brokered"]["redirectUri"].clone();
+        let e = err(shared);
+        assert!(e.contains("`brokered.device.redirectUri` is the browser login's `redirectUri` too"), "{e}");
+    }
+
+    #[test]
+    fn account_claims_name_the_id_tokens_claims_by_whole_keys() {
+        let with_claims = |a: Value| with_brokered("accountClaims", a);
+        let c = parse_builtin("example", &with_claims(json!([["https://api.openai.com/auth", "chatgpt_account_id"], ["email"]]))).unwrap();
+        let b = c.pinned.brokered.as_ref().unwrap();
+        let want: Vec<Vec<String>> = vec![vec!["email".into()], vec!["https://api.openai.com/auth".into(), "chatgpt_account_id".into()]];
+        assert_eq!(b.account_claims, want, "sorted, each key whole: `.`, `:` and `/` are a key's own");
+        assert!(c.canonical().contains(r#""accountClaims":[["email"],["https://api.openai.com/auth","chatgpt_account_id"]]"#), "{}", c.canonical());
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
+        let version = |a: Value| parse_builtin("example", &with_claims(a)).unwrap().version();
+        assert_eq!(version(json!([["a"], ["b", "c"]])), version(json!([["b", "c"], ["a"]])));
+        assert_ne!(version(json!([["a"]])), parse_builtin("example", &with_brokered("hold", json!(60))).unwrap().version());
+        let mut only = with_claims(json!([["email"]]));
+        only["brokered"].as_object_mut().unwrap().remove("account");
+        let only = parse_builtin("example", &only).unwrap();
+        assert!(only.pinned.brokered.as_ref().unwrap().account.is_empty());
+        assert!(!only.canonical().contains(r#""account":"#), "an empty `account` leaves the canonical form");
+
+        let err = |v: Value| format!("{:#}", parse_builtin("example", &v).unwrap_err());
+        for (value, want) in [
+            (json!([[]]), "`brokered.accountClaims[0]`: 1 to 4 claim names"),
+            (json!([[""]]), "`brokered.accountClaims[0]`: 1 to 4 claim names"),
+            (json!([["a\nb"]]), "no control characters"),
+            (json!([["x".repeat(129)]]), "each up to 128 bytes"),
+            (json!([["a", "b", "c", "d", "e"]]), "1 to 4 claim names"),
+            (json!([["a"], ["a"]]), "`brokered.accountClaims[1]` is listed twice"),
+            (json!([["a"], ["b"], ["c"], ["d"]]), "`brokered.account`: 1 to 4 fields of the token response"),
+            (json!(["email"]), "`brokered`"),
+        ] {
+            let e = err(with_claims(value.clone()));
+            assert!(e.contains(want), "{value}: {want:?} not in {e:?}");
+        }
     }
 
     fn with_browser_refused(field: &str, value: Value) -> Value {

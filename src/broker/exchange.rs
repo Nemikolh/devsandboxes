@@ -1,16 +1,18 @@
 //! A brokered login's token exchange (docs/architecture/credentials/broker.md,
 //! *Brokered login*), the pure parts `serve` drives. The tool's code
 //! exchange is [`check`]ed strictly: one `authorization_code` grant for the
-//! claim's client and paste callback, or one `refresh_token` grant for the
-//! claim's client ([`Checked::Refresh`], answered by the broker itself with
-//! [`refreshed`], never forwarded), nothing else, since a field the broker
-//! doesn't know could carry what the provider redeems. Its `code_verifier`
-//! names the recorded flow; [`Grant::swapped`] puts the host's verifier in
-//! its place, the one the code was issued against. A provider's error is
-//! rebuilt ([`provider_error`]), never passed on raw, and its token
-//! response becomes [`answer`]: the instance's phantoms in place of the
-//! access and refresh tokens, no id token, and any other copy of a real
-//! token masked, so the real tokens never reach the sandbox.
+//! claim's client and its paste or device callback, or one `refresh_token`
+//! grant for the claim's client ([`Checked::Refresh`], answered by the
+//! broker itself with [`refreshed`], never forwarded), nothing else, since a
+//! field the broker doesn't know could carry what the provider redeems. Its
+//! `code_verifier` names the recorded flow; [`Grant::swapped`] puts the
+//! host's verifier in its place, the one the code was issued against (a
+//! device login's phantom code names its flow, and [`Grant::swapped_code`]
+//! puts the real code and verifier in). A provider's error is rebuilt
+//! ([`provider_error`]), never passed on raw, and its token response
+//! becomes [`answer`]: the instance's phantoms in place of the access,
+//! refresh and id tokens (a JWT's phantom a JWT phantom), and any other
+//! copy of a real token masked, so the real tokens never reach the sandbox.
 
 use serde_json::{Map, Value};
 
@@ -18,8 +20,10 @@ use super::graphql;
 use super::redact::Secrets;
 use super::refusal::Refusal;
 use crate::credentials::claim::{Body, Brokered};
-use crate::credentials::instance::REFRESH_TOKEN;
+use crate::credentials::instance::{ID_TOKEN, REFRESH_TOKEN};
+use crate::credentials::jwt;
 use crate::credentials::oauth::{self, OAuthError};
+use crate::credentials::store::IdClaims;
 use crate::open::printable;
 
 pub const MAX_BODY: u64 = 64 * 1024;
@@ -53,14 +57,34 @@ pub struct Grant {
 }
 
 impl Grant {
+    fn text(&self, key: &str) -> &str {
+        self.fields.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.as_str()).unwrap_or_default()
+    }
+
     pub fn verifier(&self) -> &str {
-        self.fields.iter().find(|(k, _)| k == "code_verifier").and_then(|(_, v)| v.as_str()).unwrap_or_default()
+        self.text("code_verifier")
+    }
+
+    pub fn code(&self) -> &str {
+        self.text("code")
+    }
+
+    pub fn redirect_uri(&self) -> &str {
+        self.text("redirect_uri")
     }
 
     pub fn swapped(&self, verifier: &str) -> Vec<u8> {
-        let fields = self.fields.iter().map(|(k, v)| match k.as_str() {
-            "code_verifier" => (k.clone(), Value::String(verifier.to_string())),
-            _ => (k.clone(), v.clone()),
+        self.with(&[("code_verifier", verifier)])
+    }
+
+    pub fn swapped_code(&self, code: &str, verifier: &str) -> Vec<u8> {
+        self.with(&[("code", code), ("code_verifier", verifier)])
+    }
+
+    fn with(&self, swaps: &[(&str, &str)]) -> Vec<u8> {
+        let fields = self.fields.iter().map(|(k, v)| match swaps.iter().find(|(key, _)| key == k) {
+            Some((_, swapped)) => (k.clone(), Value::String(swapped.to_string())),
+            None => (k.clone(), v.clone()),
         });
         match self.encoding {
             Body::Json => serde_json::to_vec(&fields.collect::<Map<_, _>>()).expect("a JSON object serializes"),
@@ -159,11 +183,17 @@ pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, kind: &str) -> Re
             return Err(bad(format!("a token exchange without a `{key}`")));
         }
     }
-    if text("redirect_uri")? != Some(brokered.redirect_uri.as_str()) {
-        return Err(bad(format!(
-            "a token exchange whose `redirect_uri` isn't the `{kind}` claim's paste callback (`{}`)",
-            brokered.redirect_uri
-        )));
+    let callbacks: Vec<(&str, &str)> = [
+        brokered.redirect_uri.as_deref().map(|u| ("paste callback", u)),
+        brokered.device.as_ref().map(|d| ("device callback", d.redirect_uri.as_str())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let sent = text("redirect_uri")?;
+    if !callbacks.iter().any(|(_, u)| sent == Some(*u)) {
+        let named: Vec<String> = callbacks.iter().map(|(what, u)| format!("{what} (`{u}`)")).collect();
+        return Err(bad(format!("a token exchange whose `redirect_uri` isn't the `{kind}` claim's {}", named.join(" or "))));
     }
     client(text("client_id")?)?;
     text("state")?;
@@ -193,43 +223,87 @@ pub fn refreshed(phantom: &str, refresh: &str, expires_in: Option<u64>, scope: O
     serde_json::to_vec(&Value::Object(reply)).expect("a JSON object serializes")
 }
 
-pub fn account(reply: &Map<String, Value>, fields: &[String]) -> String {
-    let found: Vec<String> = fields
-        .iter()
-        .filter_map(|f| {
-            let mut parts = f.split('.');
-            let mut at = reply.get(parts.next()?)?;
-            for p in parts {
-                at = at.get(p)?;
-            }
-            at.as_str().filter(|s| !s.is_empty()).map(printable)
-        })
-        .collect();
+fn walk<'a>(root: &Map<String, Value>, mut keys: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut at = root.get(keys.next()?)?;
+    for k in keys {
+        at = at.get(k)?;
+    }
+    at.as_str().filter(|s| !s.is_empty()).map(printable)
+}
+
+fn id_jwt(reply: &Map<String, Value>) -> Option<jwt::Jwt<'_>> {
+    jwt::parse(reply.get(ID_TOKEN)?.as_str()?).ok()
+}
+
+pub fn account(reply: &Map<String, Value>, fields: &[String], claims: &[Vec<String>]) -> String {
+    let id = id_jwt(reply);
+    let from_id = claims.iter().filter_map(|path| walk(&id.as_ref()?.claims, path.iter().map(String::as_str)));
+    let found: Vec<String> = fields.iter().filter_map(|f| walk(reply, f.split('.'))).chain(from_id).collect();
     match found.is_empty() {
         true => UNNAMED.to_string(),
         false => found.join(", "),
     }
 }
 
-pub fn answer(mut reply: Map<String, Value>, phantom: &str, refresh: Option<&str>, tokens: &[&str], verifier: &str) -> Vec<u8> {
-    let real_refresh = reply.remove(REFRESH_TOKEN);
-    let real_refresh = real_refresh.as_ref().and_then(Value::as_str).filter(|t| !t.is_empty());
-    let id_token = reply.remove("id_token");
+pub fn id_claims(reply: &Map<String, Value>) -> Option<IdClaims> {
+    let jwt = id_jwt(reply)?;
+    Some(IdClaims {
+        header: serde_json::to_string(&jwt.header).ok()?,
+        claims: serde_json::to_string(&jwt.claims).ok()?,
+    })
+}
+
+pub fn issues_id_token(reply: &Map<String, Value>) -> bool {
+    id_jwt(reply).is_some()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Minted<'a> {
+    pub access: &'a str,
+    pub refresh: Option<&'a str>,
+    pub id: Option<&'a str>,
+}
+
+fn jwt_phantom(real: &str, marker: &str, now: u64, expires_in: Option<u64>) -> Option<String> {
+    let jwt = jwt::parse(real).ok()?;
+    let life = match jwt.claims.get("exp").and_then(Value::as_u64) {
+        Some(exp) => exp.saturating_sub(now),
+        None => expires_in.unwrap_or(0),
+    };
+    jwt::phantom_from(&jwt.header, &jwt.claims, marker, now, life).ok()
+}
+
+pub fn answer(mut reply: Map<String, Value>, minted: &Minted<'_>, tokens: &[&str], secrets: &[&str], now: u64) -> Vec<u8> {
+    let text = |v: &Option<Value>| v.as_ref().and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
+    let real_refresh = text(&reply.remove(REFRESH_TOKEN));
+    let real_id = text(&reply.remove(ID_TOKEN));
+    let real_access = text(&reply.get("access_token").cloned());
+    let expires_in = reply.get("expires_in").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+    let access = real_access
+        .as_deref()
+        .and_then(|real| jwt_phantom(real, minted.access, now, expires_in))
+        .unwrap_or_else(|| minted.access.to_string());
+    let id = real_id.as_deref().zip(minted.id).and_then(|(real, marker)| jwt_phantom(real, marker, now, expires_in));
     let mut tokens = tokens.to_vec();
-    tokens.extend(id_token.as_ref().and_then(Value::as_str).filter(|t| !t.is_empty()));
-    let swap = |real: &str| match refresh {
-        Some(r) if real_refresh == Some(real) => r,
-        _ => phantom,
+    tokens.extend(real_id.as_deref());
+    let (access_phantom, id_phantom) = (access.as_str(), id.as_deref());
+    let swap = |real: &str| match (minted.refresh, id_phantom) {
+        (Some(r), _) if real_refresh.as_deref() == Some(real) => r,
+        (_, Some(id)) if real_id.as_deref() == Some(real) => id,
+        _ => access_phantom,
     };
     for v in reply.values_mut() {
         replace(v, &tokens, &swap);
     }
-    reply.insert("access_token".into(), Value::String(phantom.to_string()));
-    if let Some(r) = refresh {
+    reply.insert("access_token".into(), Value::String(access.clone()));
+    if let Some(r) = minted.refresh {
         reply.insert(REFRESH_TOKEN.into(), Value::String(r.to_string()));
     }
+    if let Some(id) = &id {
+        reply.insert(ID_TOKEN.into(), Value::String(id.clone()));
+    }
     let mut out = serde_json::to_vec(&Value::Object(reply)).expect("a JSON object serializes");
-    Secrets::new(tokens.iter().chain([&verifier]).map(|t| t.as_bytes().to_vec())).mask(&mut out);
+    Secrets::new(tokens.iter().chain(secrets).map(|t| t.as_bytes().to_vec())).mask(&mut out);
     out
 }
 
@@ -259,10 +333,10 @@ pub fn invalid_grant(kind: &str) -> String {
     )
 }
 
-pub fn provider_error(status: u16, e: &OAuthError, kind: &str, verifier: &str) -> (u16, Vec<u8>) {
+pub fn provider_error(status: u16, e: &OAuthError, kind: &str, secrets: &[&str], browser: bool) -> (u16, Vec<u8>) {
     let status = if (400..600).contains(&status) { status } else { 400 };
     let description = match e.code.as_str() {
-        INVALID_GRANT => Some(format!("devsandbox: {}", invalid_grant(kind))),
+        INVALID_GRANT if browser => Some(format!("devsandbox: {}", invalid_grant(kind))),
         _ => e.description.as_deref().map(printable),
     };
     let mut doc = Map::new();
@@ -271,7 +345,7 @@ pub fn provider_error(status: u16, e: &OAuthError, kind: &str, verifier: &str) -
         doc.insert("error_description".into(), Value::String(d));
     }
     let mut body = serde_json::to_vec(&Value::Object(doc)).expect("a JSON object serializes");
-    Secrets::new([verifier.as_bytes().to_vec()]).mask(&mut body);
+    Secrets::new(secrets.iter().map(|s| s.as_bytes().to_vec())).mask(&mut body);
     (status, body)
 }
 
@@ -489,19 +563,20 @@ mod tests {
     #[test]
     fn the_account_is_the_named_fields_found_escaped() {
         let fields = brokered().account;
-        assert_eq!(account(&reply(), &fields), "me@example.com, Acme\\u{1b}[2J");
+        assert_eq!(account(&reply(), &fields, &[]), "me@example.com, Acme\\u{1b}[2J");
         let mut no_org = reply();
         no_org.remove("organization");
-        assert_eq!(account(&no_org, &fields), "me@example.com");
+        assert_eq!(account(&no_org, &fields, &[]), "me@example.com");
         let mut neither = reply();
         neither.remove("organization");
         neither.insert("account".into(), serde_json::json!({ "email_address": 7 }));
-        assert_eq!(account(&neither, &fields), UNNAMED);
+        assert_eq!(account(&neither, &fields, &[]), UNNAMED);
     }
 
     #[test]
     fn the_answer_carries_the_phantom_and_no_real_token() {
-        let out = answer(reply(), "sk-ant-oat01-dsbx_phantom", None, &["sk-ant-oat01-REAL", "sk-ant-ort01-REAL"], "host-verifier-REAL");
+        let minted = Minted { access: "sk-ant-oat01-dsbx_phantom", refresh: None, id: Some("sk-ant-oat01-dsbx_id") };
+        let out = answer(reply(), &minted, &["sk-ant-oat01-REAL", "sk-ant-ort01-REAL"], &["host-verifier-REAL"], 1000);
         let text = String::from_utf8(out.clone()).unwrap();
         assert!(!text.contains("REAL"), "{text}");
         let v: Value = serde_json::from_slice(&out).unwrap();
@@ -519,7 +594,8 @@ mod tests {
     #[test]
     fn a_refresh_phantom_takes_the_refresh_tokens_place_and_its_copies() {
         let tokens = ["sk-ant-oat01-REAL", "sk-ant-ort01-REAL"];
-        let out = answer(reply(), "sk-ant-oat01-dsbx_access", Some("sk-ant-oat01-dsbx_refresh"), &tokens, "host-verifier-REAL");
+        let minted = Minted { access: "sk-ant-oat01-dsbx_access", refresh: Some("sk-ant-oat01-dsbx_refresh"), id: None };
+        let out = answer(reply(), &minted, &tokens, &["host-verifier-REAL"], 1000);
         let text = String::from_utf8(out.clone()).unwrap();
         assert!(!text.contains("REAL"), "{text}");
         let v: Value = serde_json::from_slice(&out).unwrap();
@@ -530,23 +606,143 @@ mod tests {
         assert_eq!(v["echo"][3], "sk-ant-oat01-dsbx_access");
     }
 
+    fn chatgpt() -> Brokered {
+        builtin::by_kind("chatgpt").unwrap().pinned.brokered.clone().unwrap()
+    }
+
+    const CODEX_CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+
+    fn codex_exchange(redirect: &str) -> String {
+        format!(
+            "grant_type=authorization_code&client_id={CODEX_CLIENT}&code=dsbx_chatgpt_code&redirect_uri={}&code_verifier=dsbx_chatgpt_v",
+            crate::broker::policy::percent_encode(redirect)
+        )
+    }
+
+    #[test]
+    fn codexs_device_exchange_passes_on_the_device_callback_and_swaps_code_and_verifier() {
+        let form = codex_exchange("https://auth.openai.com/deviceauth/callback");
+        let g = code(check(form.as_bytes(), Body::Form, &chatgpt(), "chatgpt"));
+        assert_eq!((g.code(), g.verifier(), g.redirect_uri()), ("dsbx_chatgpt_code", "dsbx_chatgpt_v", "https://auth.openai.com/deviceauth/callback"));
+        let sent = oauth::form_decode(std::str::from_utf8(&g.swapped_code("real-code", "real-v")).unwrap());
+        let keys: Vec<&str> = sent.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["grant_type", "client_id", "code", "redirect_uri", "code_verifier"], "Codex's order kept");
+        assert_eq!((sent[2].1.as_str(), sent[4].1.as_str()), ("real-code", "real-v"));
+
+        let browser = codex_exchange("http://127.0.0.1:1455/auth/callback");
+        let r = check(browser.as_bytes(), Body::Form, &chatgpt(), "chatgpt").unwrap_err();
+        assert!(
+            r.reason.ends_with("isn't the `chatgpt` claim's device callback (`https://auth.openai.com/deviceauth/callback`)"),
+            "a device-only claim names its one callback: {r:?}"
+        );
+        let mut both = chatgpt();
+        both.redirect_uri = Some(PASTE.into());
+        let r = check(browser.as_bytes(), Body::Form, &both, "x").unwrap_err();
+        assert!(r.reason.contains("paste callback (`https://platform.claude.com/oauth/code/callback`) or device callback"), "{r:?}");
+        code(check(codex_exchange(PASTE).as_bytes(), Body::Form, &both, "x"));
+        let api_key = format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&client_id={CODEX_CLIENT}&requested_token=openai-api-key"
+        );
+        let r = check(api_key.as_bytes(), Body::Form, &chatgpt(), "chatgpt").unwrap_err();
+        assert!(r.reason.contains("a `urn:ietf:params:oauth:grant-type:token-exchange` grant"), "the API-key exchange stays refused: {r:?}");
+    }
+
+    const NOW: u64 = 1_000_000;
+
+    fn codex_reply() -> Map<String, Value> {
+        let auth = serde_json::json!({ "chatgpt_account_id": "acct-1", "chatgpt_plan_type": "plus", "chatgpt_user_id": "user-1" });
+        let access = jwt::tests::token(serde_json::json!({ "https://api.openai.com/auth": auth, "exp": NOW + 3600, "iat": NOW - 10 }), "REALaccesssig");
+        let id = jwt::tests::token(
+            serde_json::json!({ "email": "me@example.com", "https://api.openai.com/auth": auth, "exp": NOW + 600, "nothing": null }),
+            "REALidsig",
+        );
+        serde_json::from_value(serde_json::json!({
+            "access_token": access,
+            "id_token": id,
+            "refresh_token": "REALrefresh",
+            "expires_in": 3500,
+            "echo": [access, id, "REALrefresh"],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_jwt_tokens_phantoms_are_jwts_with_the_real_claims_and_the_instances_markers() {
+        let reply = codex_reply();
+        let real = |k: &str| reply[k].as_str().unwrap().to_string();
+        let (access, id) = (real("access_token"), real("id_token"));
+        let minted = Minted { access: "dsbx_chatgpt_access", refresh: Some("dsbx_chatgpt_refresh"), id: Some("dsbx_chatgpt_id") };
+        let out = answer(reply.clone(), &minted, &[&access, "REALrefresh"], &["REAL-code", "REAL-verifier"], NOW);
+        let text = String::from_utf8(out.clone()).unwrap();
+        assert!(!text.contains("REAL"), "{text}");
+        let v: Value = serde_json::from_slice(&out).unwrap();
+
+        let a = jwt::parse(v["access_token"].as_str().unwrap()).unwrap();
+        assert_eq!(a.signature, "dsbx_chatgpt_access");
+        assert_eq!(a.claims["https://api.openai.com/auth"]["chatgpt_account_id"], "acct-1", "Codex reads its account from it");
+        assert_eq!((a.claims["iat"].as_u64(), a.claims["exp"].as_u64()), (Some(NOW), Some(NOW + 3600)), "the real token's own `exp`");
+        let i = jwt::parse(v["id_token"].as_str().unwrap()).unwrap();
+        assert_eq!(i.signature, "dsbx_chatgpt_id");
+        assert_eq!((i.claims["email"].as_str(), i.claims["exp"].as_u64()), (Some("me@example.com"), Some(NOW + 600)));
+        assert_eq!(i.header, jwt::parse(&id).unwrap().header);
+        assert_eq!(v["refresh_token"], "dsbx_chatgpt_refresh");
+        assert_eq!(v["expires_in"], 3500);
+        assert_eq!(v["echo"][0], v["access_token"]);
+        assert_eq!(v["echo"][1], v["id_token"], "a copy of the real id token is its phantom");
+        assert_eq!(v["echo"][2], "dsbx_chatgpt_refresh");
+
+        let unminted = Minted { id: None, ..minted };
+        let v: Value = serde_json::from_slice(&answer(reply.clone(), &unminted, &[&access, "REALrefresh"], &[], NOW)).unwrap();
+        assert!(v.get("id_token").is_none(), "no id phantom recorded: no id token");
+        assert_eq!(v["echo"][1], v["access_token"]);
+
+        let mut no_exp = reply;
+        let bare = jwt::tests::token(serde_json::json!({ "sub": "x" }), "REALbare");
+        no_exp.insert("access_token".into(), bare.clone().into());
+        let v: Value = serde_json::from_slice(&answer(no_exp, &unminted, &[&bare], &[], NOW)).unwrap();
+        assert_eq!(jwt::parse(v["access_token"].as_str().unwrap()).unwrap().claims["exp"].as_u64(), Some(NOW + 3500), "else `expires_in`");
+    }
+
+    #[test]
+    fn the_account_and_the_stored_claims_come_from_the_id_token() {
+        let b = chatgpt();
+        assert_eq!(account(&codex_reply(), &b.account, &b.account_claims), "me@example.com, acct-1");
+        let mut plain = codex_reply();
+        plain.insert("id_token".into(), "not-a-jwt".into());
+        assert_eq!(account(&plain, &b.account, &b.account_claims), UNNAMED);
+        assert_eq!(id_claims(&plain), None);
+        assert!(!issues_id_token(&plain));
+
+        let stored = id_claims(&codex_reply()).unwrap();
+        let claims: Map<String, Value> = serde_json::from_str(&stored.claims).unwrap();
+        let header: Map<String, Value> = serde_json::from_str(&stored.header).unwrap();
+        assert_eq!((claims["email"].as_str(), header["alg"].as_str()), (Some("me@example.com"), Some("RS256")));
+        assert!(!stored.claims.contains("REAL") && !stored.header.contains("REAL"), "no signature kept: {stored:?}");
+        let again = jwt::phantom_from(&header, &claims, "dsbx_chatgpt_id", NOW, 60).unwrap();
+        assert_eq!(jwt::parse(&again).unwrap().claims["email"], "me@example.com", "enough to mint the id phantom again");
+    }
+
     #[test]
     fn a_provider_error_is_rebuilt_and_invalid_grant_explained() {
         let e = OAuthError { code: INVALID_GRANT.into(), description: Some("bad code".into()), interval: None };
-        let (status, body) = provider_error(400, &e, "anthropic", "host-verifier");
+        let (status, body) = provider_error(400, &e, "anthropic", &["host-verifier"], true);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!((status, v["error"].as_str()), (400, Some(INVALID_GRANT)));
         let d = v["error_description"].as_str().unwrap();
         assert!(d.contains("a link copied by hand can't be brokered") && d.contains("devsandbox login anthropic"), "{d}");
         assert_eq!(v.as_object().unwrap().len(), 2);
+        let e = OAuthError { code: INVALID_GRANT.into(), description: Some("code REAL-code expired".into()), interval: None };
+        let (_, body) = provider_error(400, &e, "chatgpt", &["REAL-code", "REAL-verifier"], false);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error_description"], format!("code {} expired", "*".repeat(9)), "a device login opened no link: the provider's words");
 
         let e = OAuthError { code: "invalid_request\u{7}".into(), description: Some("echo host-verifier".into()), interval: None };
-        let (status, body) = provider_error(200, &e, "anthropic", "host-verifier");
+        let (status, body) = provider_error(200, &e, "anthropic", &["host-verifier"], true);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!((status, v["error"].as_str()), (400, Some("invalid_request\\u{7}")));
         assert_eq!(v["error_description"], format!("echo {}", "*".repeat("host-verifier".len())));
         let e = OAuthError { code: "server_error".into(), description: None, interval: None };
-        let (status, body) = provider_error(503, &e, "anthropic", "host-verifier");
+        let (status, body) = provider_error(503, &e, "anthropic", &["host-verifier"], true);
         assert_eq!((status, serde_json::from_slice::<Value>(&body).unwrap()), (503, serde_json::json!({"error": "server_error"})));
     }
 

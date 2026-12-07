@@ -88,11 +88,12 @@ inference only, and a `claude /login` access token expires within hours;
 a login Claude Code runs in a sandbox is brokered and renewed by the
 home; a Claude subscription token's terms allow it only in
 Claude Code; `chatgpt`: pasted, a ChatGPT access token lasts only until
-it expires, never renewed; not part of the claim's version). A pasted value shaped like
+it expires, never renewed, and a login Codex runs in a sandbox
+(`codex login --device-auth`) is brokered; not part of the claim's version). A pasted value shaped like
 a phantom (`instance::looks_like_phantom`, a JWT by its signature
 segment: a built-in's phantom prefix;
 exactly a phantom some instance holds in `state.toml`, a minted refresh
-phantom included; or exactly a
+or id phantom included; or exactly a
 minted shape, the `--feature` claim's `phantom.prefix` or `dsbx_<kind>_`
 then 24 base62 characters; a real token sharing a feature's prefix, as
 Sentry's `sntrys_` org tokens do, passes) is refused as a sandbox's placeholder,

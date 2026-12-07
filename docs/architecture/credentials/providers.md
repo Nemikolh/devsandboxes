@@ -50,12 +50,18 @@ never ships. `is_builtin` answers from the file list, parsed or not.
   pinned: every feature wiring the claim shares its one phantom.
 - `brokered` (`Pinned::brokered`, built-ins only, refused on a
   feature's claim): the data the brokered login reads, the client's own
-  OAuth flow: its `clientId`, its `authorize` URLs, its `redirectUri`
-  (the paste callback), its `token` endpoint and that endpoint's `body`
-  encoding (`json` or `form`), the `account` fields of the token
-  response naming whose the tokens are, and the `hold` in seconds. Every
-  URL is https, with no query or fragment, on one of the claim's `auth`
-  upstreams.
+  OAuth flow: its `clientId`; a browser login's `authorize` URLs and
+  `redirectUri` (the paste callback), both or neither; a `device` login
+  (OpenAI's shape: its `usercode` and `poll` endpoints and the
+  exchange's `redirectUri`, `claim::Device`); at least one of the two;
+  its `token` endpoint and that endpoint's `body` encoding (`json` or
+  `form`), the `account` fields of the token response and the
+  `accountClaims` of its `id_token` (each a path of whole claim names,
+  so a name may hold `.`, `:` or `/`), 1 to 4 in all, naming whose the
+  tokens are, and the `hold` in seconds. Every URL is https, with no
+  query or fragment, on one of the claim's `auth` upstreams, and the
+  token, user-code and poll endpoints are three. A field left out leaves
+  the canonical form as it was.
 - `browserRefused` (`Pinned::browser_refused`, built-ins only, refused
   on a feature's claim): the client's browser login that can't be
   brokered from a sandbox, its `authorize` URLs (each as `brokered`'s,
@@ -250,13 +256,20 @@ Its routes are read from Codex's source (`rust-v0.174.0`), not from a run.
 
 - **Hosts**: `chatgpt.com`, the model host (the model API under
   `/backend-api/codex`, the account API under `/backend-api/wham`);
-  `auth.openai.com` (authorize, token, device, revoke), `auth`. No
-  login is brokered: every request there is refused in OAuth's shape,
-  phantom or not, naming the claim's `browserRefused.hint` (log in with
-  `codex login --device-auth`): the device and browser code
-  exchanges, the browser login's API-key token exchange
-  (`requested_token=openai-api-key`, which mints a real key), the device
-  user-code and poll, a refresh, and the revoke. Codex revokes on
+  `auth.openai.com` (authorize, token, device, revoke), `auth`. Codex's
+  device login (`codex login --device-auth`) is brokered: its user
+  code, its poll and its code exchange go through the broker, the
+  sandbox holding only phantoms of the handle, code and verifier, and
+  the login is confirmed on the home ([device
+  login](broker.md#device-login)). Every other request there is refused
+  in OAuth's shape, phantom or not, naming the claim's
+  `browserRefused.hint` (log in with `codex login --device-auth`): the
+  device sign-in page and callback, and the revoke. At the token
+  endpoint the browser login's code exchange is refused for its
+  `redirect_uri` (not the device callback), its API-key token exchange
+  (`requested_token=openai-api-key`, which mints a real key) as another
+  grant, and a refresh for its body (Codex's is JSON, the endpoint's
+  `form`). Codex revokes on
   `codex logout` and before every `codex login`, best-effort: a refused
   revoke is logged and the login goes on, so the revoke endpoint needs
   no `never` row and no answer of its own. Codex prints a code
@@ -270,7 +283,24 @@ Its routes are read from Codex's source (`rust-v0.174.0`), not from a run.
   decodes the signature, so its length doesn't matter.
 - **Login**: `devsandbox login chatgpt` on the home: a paste of a
   ChatGPT access token (`tokens.access_token` of a Codex `auth.json`),
-  stored unchecked and never renewed, as the claim's `note` says.
+  stored unchecked and never renewed, as the claim's `note` says; or
+  Codex's own device login in a sandbox, brokered.
+- **Brokered**: Codex's client id `app_EMoamEEZ73f0CkXaXp7hrann`; no
+  browser login; `device` with `usercode`
+  `https://auth.openai.com/api/accounts/deviceauth/usercode`, `poll`
+  `https://auth.openai.com/api/accounts/deviceauth/token` and
+  `redirectUri` `https://auth.openai.com/deviceauth/callback`; `token`
+  `https://auth.openai.com/oauth/token`, a `form` body; no `account`
+  fields, `accountClaims` `email` and `https://api.openai.com/auth` →
+  `chatgpt_account_id` (the confirmation shows the login's email and
+  ChatGPT account); `hold` 300, past Codex's exchange, which sets no
+  response timeout. The login request holds the tokens; confirmed,
+  Codex gets JWT phantoms of its access and id tokens (their claims,
+  `exp` and `https://api.openai.com/auth`, are the real ones'; the
+  markers are the instance's phantom and its id phantom) and a refresh
+  phantom, and writes them to its `auth.json`
+  ([brokered login](broker.md#brokered-login)). The record is stored
+  in the `form` encoding.
 - **Browser login refused** (`browserRefused`): Codex's browser login
   (`codex login`) opens `https://auth.openai.com/oauth/authorize` with
   the sandbox's own challenge and a `redirect_uri` on its
@@ -320,7 +350,9 @@ fixture lists those a session, a login and a logout make, and those only
 a user action, a non-default feature or another plan does, each with the
 verdict it must get): every scoped one is injected, every unnamed one
 refused under `other: deny`, every `never` one refused as `never`, every
-auth host call refused in OAuth's shape naming the hint, a call the start
+auth host call refused in OAuth's shape naming the hint but the device
+login's user code and poll and the token endpoint, each decided as the
+brokered login's call for its endpoint, a call the start
 or a turn needs is scoped, the WebSocket handshake (an `upgrade` call)
 refused at head parse with a `400` as the one needed call not served,
 every scoped and `never` route is one some fixture call is, and no

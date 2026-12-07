@@ -60,6 +60,7 @@ pub fn renewed(old: &OAuthToken, set: TokenSet, now: u64) -> OAuthToken {
     }
     new.scope = scope;
     new.body = old.body;
+    new.id_claims = old.id_claims.clone();
     new
 }
 
@@ -213,6 +214,7 @@ mod tests {
             client_id: "Iv1.c".into(),
             scope: Some("repo".into()),
             body: Body::Form,
+            id_claims: None,
         }
     }
 
