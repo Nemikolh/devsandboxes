@@ -169,7 +169,8 @@ overlaps this one's forward ports, links, poll, publisher or control
 writes. Attach-only connections are cut and never waited on.
 
 What's left is a lame duck: the kept bridges' open streams (broker
-connections, endpoint streams, terminal sessions) and this process's
+connections, a brokered WebSocket's included, endpoint streams, terminal
+sessions) and this process's
 channels (`Shared::spawn_channel`: endpoint splices, `PTY`, `TUNNEL` and
 other fleet channels taken over from serve.sock) run to their end. The
 process exits when the last one ends or `LAME_DUCK_MAX` (10 min) passes,

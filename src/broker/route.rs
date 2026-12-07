@@ -349,6 +349,11 @@ pub fn scope_of(claim: &Pinned, m: &str, path: &str) -> Result<Matched, &'static
     Ok(Matched { scoped: Scoped::Other, route: None, repo: None })
 }
 
+pub fn upgrades(claim: &Pinned, m: &str, path: &str) -> bool {
+    let matched = scope_of(claim, m, path).ok().and_then(|m| m.route.filter(|_| matches!(m.scoped, Scoped::Scope(_))));
+    matched.is_some_and(|r| claim.websocket.contains(&r))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

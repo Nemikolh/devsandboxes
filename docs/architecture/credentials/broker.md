@@ -25,7 +25,8 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 (`Fence`, `Live`, `Lookup::release_tag`, `Lookup::ref_name`, `Lookup::pull_head`, `Lookup::parent`), `src/broker/orgs.rs` (`place`, `allowed`, `Lookup`,
 `Live`, `Cache`, `Https`), `src/broker/graphql.rs` (`decode`, `parse`,
 `Operation`, `inputs`), `src/broker/intercept.rs`
-(`server_config`, `fold`, `ALPN`), `src/credentials/ca.rs` (`MemberCa`),
+(`server_config`, `fold`, `ALPN`), `src/broker/websocket.rs` (`pump`,
+`Tls`, `Side`, `End`), `src/credentials/ca.rs` (`MemberCa`),
 `src/broker/logins.rs` (`Logins`, `Flow`, `rewrite`, `Rewrite`,
 `FLOW_TTL`, `MAX_FLOWS_PER_INSTANCE`, `DeviceFlow`, `Issued`, `Missing`,
 `DEVICE_TTL`, `CODEX_POLL_LIMIT`), `src/broker/device.rs` (`check_code`,
@@ -36,11 +37,11 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 `answer`, `refreshed`, `refresh_refused`, `provider_error`, `invalid_grant`,
 `no_flow`, `MAX_BODY`),
 `src/broker/route.rs` (`check_path`, `matches`, `Match`, `scope_of`,
-`Matched`, `var_value`, `git_service`, `is_write`), `src/broker/rewrite.rs`
+`Matched`, `upgrades`, `var_value`, `git_service`, `is_write`), `src/broker/rewrite.rs`
 (`loopback_url`, `location`, `json_fields`, `org_list`, `MAX_REWRITE`),
 `src/broker/refusal.rs` (`Refusal`), `src/broker/audit.rs` (`Audit`,
 `Line`), `src/broker/head.rs`, `src/broker/body.rs`, `src/broker/guard.rs`,
-`src/broker/redact.rs`, `src/broker/upstream/` (`Upstream`),
+`src/broker/redact.rs`, `src/broker/upstream/` (`Upstream`, `Upgraded`),
 `src/serve/host.rs` (`poll`, where the broker is built),
 `src/credentials/claim.rs` (`from_canonical`, `Pinned::fenced`),
 `src/credentials/fence.rs` (`normalize`, `repo_arg`),
@@ -81,7 +82,8 @@ LFS transfers, not calls: `Service::lfs_request` serves them
 
 1. `head::read_head`: strict framing; a malformed head gets a refusal
    with `HttpError::status` (400, 431, 505, 417) and the connection
-   closes.
+   closes. In intercept mode `head::read_upgradable_head`, which also
+   takes a WebSocket handshake ([WebSockets](#websockets)).
 2. `guard::refuse_browser` (any `Origin` or `Sec-Fetch-Site`) and
    `guard::check_host` (`Host` must be `127.0.0.1:<listener>`, or in
    intercept mode the `CONNECT` target, port 443 by default): `403`.
@@ -102,7 +104,8 @@ the request asked for it and its body was read to its end. A refusal
 leaves an unread body behind, so it closes the connection unless the
 request had none. `Expect: 100-continue` is answered only once policy let
 the call through; a refused one gets the refusal instead, and the body is
-never read.
+never read. A WebSocket handshake's connection is never kept: it is
+switched or closed.
 
 A drain (`Broker::drain`, the daemon's lame duck:
 [daemon role](../daemon/role.md#drain)) ends keep-alive. A connection
@@ -111,7 +114,8 @@ the socket while it waits) has its read side shut and closes; a request
 in flight is answered with `Connection: close` (its head marked by
 `Service::read_head`, its upstream answer's `Respond::keep` dropped)
 unless the answer is already out, and is its connection's last. A
-stream's body (SSE, a long upload or download) runs to its end. Package
+stream's body (SSE, a long upload or download) runs to its end, and so
+does a switched WebSocket ([WebSockets](#websockets)). Package
 cache connections ([Cache hosts](#cache-hosts)) drain the same way
 through their `packages::Turns` (`Lull`): asked before each request after
 the first, and whether the one in flight closes.
@@ -778,7 +782,8 @@ streams from the tool to the upstream as it arrives (`BodyReader` into
 `upstream::Body`, its length or chunked as sent), except a renewable
 call's (below), which is read whole first when it has a length up to
 `MAX_REPLAY` (1 MiB), so a 401 can replay it. One upstream connection per
-request.
+request. A WebSocket handshake goes with `Upstream::upgrade` instead
+([WebSockets](#websockets)).
 
 The answer (`Respond::write`): status and fields as received, minus
 hop-by-hop ones and those the response's `Connection` names (and
@@ -877,8 +882,10 @@ Then the same request loop as base-URL mode runs over the TLS stream
 (`Wire::Tls`): `Host` checked against the host, policy with the claim
 matched by host, injection, redaction, and the upstream call to
 `https://<host><path>` over the host's own TLS, as in base-URL mode.
-`Location` passes as is and `rewrite` isn't applied. The connection
-closes with a TLS `close_notify`.
+`Location` passes as is and `rewrite` isn't applied. A WebSocket
+handshake to a route the claim's `websocket` lists is switched
+([WebSockets](#websockets)). The connection closes with a TLS
+`close_notify`.
 
 An auth host (an upstream marked `auth`: a provider's authorize, token,
 device, registration or revoke host) is an upstream like any other here:
@@ -893,6 +900,61 @@ its refresh with the instance's refresh phantom, which the broker
 answers itself ([Brokered login](#brokered-login)), so no other login,
 no refresh and no revoke from a sandbox reaches the provider through
 the broker.
+
+### WebSockets
+
+A claim opts routes into WebSockets with `websocket`
+(`Pinned::websocket`: `GET` routes of its scopes, intercept mode only;
+`chatgpt`'s `GET /backend-api/codex/responses`). `head::read_upgradable_head`
+takes a WebSocket handshake (`RequestHead::websocket`: an HTTP/1.1 `GET`
+with no body and no `Expect`, one `Upgrade` naming only `websocket`,
+`upgrade` among its `Connection` tokens, one `Sec-WebSocket-Key` and
+one `Sec-WebSocket-Version`) and refuses any other upgrade, as
+`head::read_head` refuses every one everywhere else (base-URL mode, the
+LFS listener, cache hosts): a `400` `protocol upgrades are not brokered`
+(`HttpError::Upgrade`), the connection closed. A handshake to an auth
+host, or whose route isn't one the claim's `websocket` lists
+(`route::upgrades`: the scope route `route::scope_of` matched), gets
+that same refusal before policy.
+
+Any other handshake is a call like any: the guards, `policy::decide`
+(scope, ask, injection; a phantom where it shouldn't be is a leak), the
+token renewed when due and the real value in the slot. `Service::forward`
+sends it with `Upstream::upgrade`: the tool's fields as for any call (so
+every `Sec-WebSocket-*` field as sent, a `permessage-deflate` offer
+included), `Connection: Upgrade` and `Upgrade: websocket` written by the
+upstream client, no body. A `401` is renewed and replayed as any call's.
+An answer other than `101` is relayed as any call's (`Respond::write`,
+masked) and closes the connection; a `101` naming a protocol other than
+`websocket` is a bad response, a `502`. A `101` is answered
+(`switching_head`) with its status and fields as received, masked as
+any answer's, minus hop-by-hop ones, those the response's `Connection`
+names and `Content-Length`, plus `Connection: Upgrade` and `Upgrade:
+websocket`. `Service::switched` then writes the call's `access.log`
+line (status `101`) and hands both TLS connections to `websocket::pump`.
+
+`websocket::pump` relays bytes, never frames: nothing is parsed,
+decompressed, masked or scoped per message. One thread polls both
+sockets, nonblocking, and drives each TLS by hand (`websocket::Tls`). A
+side is read only once what it sent last was handed to the other's TLS,
+so a side that stops reading stops the other being read, and nothing is
+held past one 16 KiB chunk per direction and rustls' bounded buffers.
+Bytes the broker read past a head (the client's after its handshake,
+the upstream's after its `101`) go first. Either side closing
+(`close_notify`, an EOF, an error) ends both once what it sent is handed
+on. So does the upstream's idle bound (`upstream::Timeouts::idle`, 5
+min, a call's bound on one read) passing with no byte either way (a
+session where only one side talks stays up), and `websocket::MAX_SESSION`
+(1 h) from the switch, however busy the session: policy is decided at
+the handshake only, so a change to the claim's grants, an ask, the
+instance's `access` or the credential applies at the next handshake, at
+most that long later. At the end each live side gets a `close_notify`,
+its write side shut, then is read and discarded until it closes, all
+within `websocket::CLOSE_GRACE` (5 s), so closing with unread bytes
+doesn't reset the tail away. At a drain a session is an
+open stream like any other: it runs on, its bridge kept, until it ends
+or the lame duck's `LAME_DUCK_MAX` (10 min) cuts it
+([daemon role](../daemon/role.md#drain)).
 
 ### Cache hosts
 
@@ -1565,7 +1627,9 @@ take it past 10 MiB (`MAX_BYTES`). Fields: `time` (RFC 3339 UTC),
 request, `hit`, `stored`, `peer`, `missed`, `passed`), `reason`, `status`, `phantom` (`own`, `other-claim`,
 `foreign`), `refreshed: true` when the call renewed the token, and for a
 held call `request` (its id) and `decided` (`once`, `instance`,
-`always`, `deny`, `timeout`, `drain`). An intercepted connection closed before any
+`always`, `deny`, `timeout`, `drain`). A switched WebSocket's line is
+written when it opens (status `101`), nothing at its close. An
+intercepted connection closed before any
 request (not intercepted, no TLS, a failed handshake) leaves a line
 without `method` or `route`, `status` 0. Never a token or a phantom.
 Format reference: [credentials CLI](../../reference/credentials-cli.md#accesslog).

@@ -5,7 +5,11 @@
 //! It owns the transport and nothing else: no redirects followed (a 3xx
 //! comes back as is), no headers of its own beyond `Host`, the body's
 //! framing, `Accept-Encoding: identity` and `Connection: close`, and every
-//! address dialed passes [`addr::allowed`] first. The idle timeout bounds one
+//! address dialed passes [`addr::allowed`] first. [`Upstream::upgrade`]
+//! sends a WebSocket handshake instead (`Connection: Upgrade`, `Upgrade:
+//! websocket`, no body): its `101` (one naming any other protocol is a bad
+//! response) comes back with the connection itself ([`Upgraded`]), the
+//! bytes read past the head included. The idle timeout bounds one
 //! read or write, never the call (a streamed response may run for hours);
 //! its default is 5 min, as a non-streamed model call may think that long
 //! before its first byte.
@@ -91,6 +95,13 @@ pub struct Response {
     pub length: Length,
     pub decoded: Option<Encoding>,
     pub body: Box<dyn Read + Send>,
+    pub upgraded: Option<Upgraded>,
+}
+
+pub struct Upgraded {
+    pub tls: StreamOwned<ClientConnection, TcpStream>,
+    pub early: Vec<u8>,
+    pub idle: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,8 +196,19 @@ impl Upstream {
     }
 
     pub fn send(&self, req: Request<'_>) -> io::Result<Response> {
+        self.call(req, false)
+    }
+
+    pub fn upgrade(&self, req: Request<'_>) -> io::Result<Response> {
+        self.call(req, true)
+    }
+
+    fn call(&self, req: Request<'_>, upgrade: bool) -> io::Result<Response> {
         let target = Target::parse(req.url)?;
-        let head = request_head(req.method, &target, req.headers, &req.body)?;
+        if upgrade && !matches!(req.body, Body::Empty) {
+            return Err(UpstreamError::Invalid("a WebSocket handshake with a body".into()).into());
+        }
+        let head = request_head(req.method, &target, req.headers, &req.body, upgrade)?;
         let addrs = addr::checked((target.host.as_str(), target.port).to_socket_addrs()?.collect(), req.private)?;
         let tcp = match &self.proxy {
             Some(proxy) if !proxy.bypass(&target.host) => first_ok(&addrs, |a| proxy.tunnel(*a, &self.timeouts))?,
@@ -214,7 +236,20 @@ impl Upstream {
         tls.flush()?;
 
         let mut conn = BufReader::new(tls);
-        let head = response::read_head(&mut conn, req.method.eq_ignore_ascii_case("HEAD"))?;
+        let head = response::read_head(&mut conn, req.method.eq_ignore_ascii_case("HEAD"), upgrade)?;
+        if head.status == 101 {
+            let early = conn.buffer().to_vec();
+            let upgraded = Upgraded { tls: conn.into_inner(), early, idle: self.timeouts.idle };
+            return Ok(Response {
+                status: head.status,
+                reason: head.reason,
+                headers: head.headers,
+                length: Length::Empty,
+                decoded: None,
+                body: Box::new(io::empty()),
+                upgraded: Some(upgraded),
+            });
+        }
         let encoding = match head.framing {
             Some(Framing::Empty) => None,
             _ => response::content_encoding(&head.headers)?,
@@ -227,6 +262,7 @@ impl Upstream {
             length,
             decoded,
             body,
+            upgraded: None,
         })
     }
 }
@@ -251,7 +287,7 @@ fn send_chunked(body: &mut dyn Read, out: &mut impl Write) -> io::Result<()> {
     out.write_all(b"0\r\n\r\n")
 }
 
-fn request_head(method: &str, target: &Target, headers: &[Header], body: &Body<'_>) -> Result<Vec<u8>, UpstreamError> {
+fn request_head(method: &str, target: &Target, headers: &[Header], body: &Body<'_>, upgrade: bool) -> Result<Vec<u8>, UpstreamError> {
     if method.is_empty() || !method.bytes().all(is_tchar) || method.eq_ignore_ascii_case("CONNECT") {
         return Err(UpstreamError::Invalid(format!("method {method:?}")));
     }
@@ -279,7 +315,10 @@ fn request_head(method: &str, target: &Target, headers: &[Header], body: &Body<'
         Body::Length(n, _) => out.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes()),
         Body::Chunked(_) => out.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out.extend_from_slice(match upgrade {
+        true => &b"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"[..],
+        false => &b"Connection: close\r\n\r\n"[..],
+    });
     Ok(out)
 }
 

@@ -42,8 +42,10 @@ limitation means editing this file in the same commit.
   confirmed on the home, answered with JWT phantoms of its access and id
   tokens), and its refresh (step 3, fifth part: Codex's JSON refresh
   answered with fresh JWT phantoms, the login stored and renewed in
-  JSON). Next: brokered WebSockets, the device-login `Login` variant for `devsandbox login
-  chatgpt` on the home, and Codex's phantom `auth.json` (step 3).
+  JSON), and brokered WebSockets (step 3, sixth part: Codex's handshake
+  injected like any call, the session relayed as opaque bytes). Next:
+  the device-login `Login` variant for `devsandbox login chatgpt` on the
+  home, and Codex's phantom `auth.json` (step 3).
   → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
 
 
@@ -463,12 +465,19 @@ is frozen: no new work on it.
   sandbox's to redeem; only `devsandbox login <kind>` keeps the front
   channel off the sandbox.
   → [broker](architecture/credentials/broker.md#brokered-login); `broker::logins::rewrite`
-- Codex can't run a turn through the broker: its WebSocket handshake to
-  `chatgpt.com` is refused at head parse with a `400`
-  (`HttpError::Upgrade`), which Codex takes as an invalid request, never
-  retried and never switched to SSE (only a `426` switches it), until
-  WebSockets are brokered.
-  → [providers](architecture/credentials/providers.md#chatgpt); `broker::head::parse_head`
+- A brokered WebSocket's frames are neither masked nor scoped: an
+  upstream echoing the injected token in a frame would reach the
+  sandbox, and a session is one call however many turns it carries
+  (per-message scope waits for metering). Its policy is the
+  handshake's: a revoked scope, a new ask or a removed credential
+  applies at the next handshake, at most `MAX_SESSION` (1 h) later, when
+  the broker closes the session.
+  → [broker](architecture/credentials/broker.md#websockets); `broker::websocket::pump`
+- A brokered WebSocket still open at a daemon's drain runs in the lame
+  duck and is cut when `LAME_DUCK_MAX` (10 min) passes, with no close
+  frame: Codex sees its socket close mid-turn (a stream error it
+  retries) or connects again at its next turn.
+  → [daemon role](architecture/daemon/role.md#drain); `serve::daemon::lame_duck`
 - An account whose `wham/accounts/check` names a
   `workspace_backend_origin` (`gov.chatgpt.com`, say) has Codex send its
   model calls to that host (`apply_workspace_routing`, its
@@ -500,7 +509,8 @@ is frozen: no new work on it.
   → [credentials CLI](reference/credentials-cli.md#credentialstoml); `commands::login::login_at`
 - The broker speaks HTTP/1.1 only: intercept mode's ALPN offers only
   `http/1.1` (a client offering only `h2`, as gRPC does, fails the
-  handshake), an `Upgrade` (WebSockets, `h2c`) is refused, and upstreams
+  handshake), an `Upgrade` is refused (`h2c`, and a WebSocket but one to a
+  route its claim's `websocket` lists in intercept mode), and upstreams
   are called over HTTP/1.1.
   → [broker](architecture/credentials/broker.md); `broker::intercept::ALPN`, `broker::head::HttpError::Upgrade`
 - At a helper takeover, a client the old helper accepted in its last

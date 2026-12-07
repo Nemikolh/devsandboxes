@@ -33,17 +33,21 @@ fn fixture(name: &str) -> PathBuf {
 
 pub(crate) type Seen = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
-pub(crate) fn upstream_server(answer: impl Fn(&str, &[u8]) -> Vec<u8> + Send + Sync + 'static) -> (u16, Seen) {
+fn upstream_tls() -> Arc<ServerConfig> {
     let chain = CertificateDer::pem_file_iter(fixture("localhost.pem")).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
     let key = PrivateKeyDer::from_pem_file(fixture("localhost.key")).unwrap();
-    let config = Arc::new(
+    Arc::new(
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(chain, key)
             .unwrap(),
-    );
+    )
+}
+
+pub(crate) fn upstream_server(answer: impl Fn(&str, &[u8]) -> Vec<u8> + Send + Sync + 'static) -> (u16, Seen) {
+    let config = upstream_tls();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen: Seen = Arc::default();
@@ -118,10 +122,24 @@ impl Rig {
     fn with_service(
         tag: &str,
         upstream_port: u16,
+        state: State,
+        home: Home,
+        credential: &str,
+        claim: &claim::Claim,
+        extra: impl FnOnce(Service) -> Service,
+    ) -> Rig {
+        Rig::with_idle(tag, upstream_port, state, home, credential, claim, Duration::from_secs(10), extra)
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "with_service's rig and the upstream's idle bound")]
+    fn with_idle(
+        tag: &str,
+        upstream_port: u16,
         mut state: State,
         home: Home,
         credential: &str,
         claim: &claim::Claim,
+        idle: Duration,
         extra: impl FnOnce(Service) -> Service,
     ) -> Rig {
         let dir = std::env::temp_dir().join(format!("dsv-broker-serve-{tag}-{}", std::process::id()));
@@ -141,7 +159,7 @@ impl Rig {
 
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from_pem_file(fixture("ca.pem")).unwrap()).unwrap();
-        let timeouts = Timeouts { connect: Duration::from_secs(5), idle: Duration::from_secs(10) };
+        let timeouts = Timeouts { connect: Duration::from_secs(5), idle };
         let upstream = Upstream::new(roots, None, timeouts).unwrap();
         let mut service =
             Service::new(data.join("state.toml"), Ok(upstream)).unwrap().with_tokens(crate::credentials::oauth::tests::http());
@@ -204,6 +222,18 @@ impl Rig {
     }
 
     fn intercept_as(&self, caller: Caller, host: &str, port: u16, sni: Option<&str>, alpn: &[&[u8]]) -> Result<Client, String> {
+        let tls = self.tls_as(caller, host, port, sni, alpn)?;
+        Ok(Client { host: host.to_string(), reader: BufReader::new(Box::new(tls)) })
+    }
+
+    fn tls_as(
+        &self,
+        caller: Caller,
+        host: &str,
+        port: u16,
+        sni: Option<&str>,
+        alpn: &[&[u8]],
+    ) -> Result<StreamOwned<ClientConnection, UnixStream>, String> {
         let (ours, theirs) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let header = ProxyHeader::Intercept { host: host.into(), port };
@@ -225,7 +255,7 @@ impl Rig {
         if let Some(p) = tls.conn.alpn_protocol() {
             assert_eq!(p, b"http/1.1");
         }
-        Ok(Client { host: host.to_string(), reader: BufReader::new(Box::new(tls)) })
+        Ok(tls)
     }
 
     fn connect(&self, upstream: &str) -> Client {
@@ -3213,6 +3243,7 @@ fn response(length: Length, headers: &[(&str, &str)], body: &'static [u8]) -> Re
         length,
         decoded: None,
         body: Box::new(body),
+        upgraded: None,
     }
 }
 
@@ -3358,4 +3389,409 @@ fn an_org_list_reaches_the_tool_cut_to_the_fence() {
     let a = c.call("GET", "/api/0/organizations/", &format!("{}X-Fail: 1\r\n", bearer(OWN)), b"");
     assert_eq!(a.status, 500, "{a:?}");
     assert_eq!(a.json().as_array().unwrap().len(), 2, "an error passes as it came");
+}
+
+const WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+const WS_PATH: &str = "/backend-api/codex/responses";
+
+fn ws_accept(key: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
+    String::from_utf8(crate::broker::redact::base64(digest.as_ref())).unwrap()
+}
+
+fn read_head_from(r: &mut impl Read) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(r.read(&mut byte).unwrap(), 1, "closed inside a head: {}", String::from_utf8_lossy(&head));
+        head.push(byte[0]);
+    }
+    String::from_utf8(head).unwrap()
+}
+
+fn field_of<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|l| {
+        let (n, v) = l.split_once(": ")?;
+        n.eq_ignore_ascii_case(name).then_some(v)
+    })
+}
+
+enum Ws {
+    Answer(&'static str),
+    Echo,
+    Push(usize),
+    Close(&'static [u8]),
+    Greet(&'static [u8]),
+    Silent,
+}
+
+struct WsUpstream {
+    port: u16,
+    heads: Arc<Mutex<Vec<String>>>,
+    ended: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+fn ws_upstream(mode: Ws) -> WsUpstream {
+    use crate::broker::websocket::tests::{bridge, pattern};
+    let config = upstream_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (tx, ended) = std::sync::mpsc::channel();
+    let (log, mode) = (heads.clone(), Arc::new(mode));
+    thread::spawn(move || {
+        for tcp in listener.incoming() {
+            let Ok(tcp) = tcp else { return };
+            let (config, log, tx, mode) = (config.clone(), log.clone(), tx.clone(), mode.clone());
+            thread::spawn(move || {
+                tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), tcp);
+                let head = read_head_from(&mut tls);
+                log.lock().unwrap().push(head.clone());
+                if let Ws::Answer(answer) = *mode {
+                    tls.write_all(answer.as_bytes()).unwrap();
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                    return;
+                }
+                let key = field_of(&head, "sec-websocket-key").unwrap_or_default();
+                let auth = field_of(&head, "authorization").unwrap_or_default();
+                let switched = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nSec-WebSocket-Extensions: permessage-deflate\r\nX-Echo: {auth}\r\n\r\n",
+                    ws_accept(key)
+                );
+                let greeting = match *mode {
+                    Ws::Greet(bytes) => bytes,
+                    _ => b"",
+                };
+                tls.write_all(&[switched.as_bytes(), greeting].concat()).unwrap();
+                tls.flush().unwrap();
+                let StreamOwned { conn, sock } = tls;
+                let (app, pumped) = bridge(conn, sock, Vec::new());
+                app.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                let mut got = Vec::new();
+                match &*mode {
+                    Ws::Echo | Ws::Greet(_) => {
+                        let _ = io::copy(&mut &app, &mut &app);
+                    }
+                    Ws::Push(n) => {
+                        let mut w = app.try_clone().unwrap();
+                        let push = pattern(2, *n);
+                        let pushing = thread::spawn(move || w.write_all(&push));
+                        let _ = (&app).read_to_end(&mut got);
+                        let _ = pushing.join();
+                    }
+                    Ws::Close(bytes) => {
+                        (&app).write_all(bytes).unwrap();
+                        app.shutdown(std::net::Shutdown::Write).unwrap();
+                        let _ = (&app).read_to_end(&mut got);
+                    }
+                    Ws::Silent => {
+                        let _ = (&app).read_to_end(&mut got);
+                    }
+                    Ws::Answer(_) => unreachable!(),
+                }
+                drop(app);
+                let _ = pumped.join();
+                let _ = tx.send(got);
+            });
+        }
+    });
+    WsUpstream { port, heads, ended }
+}
+
+fn ws_rig(tag: &str, port: u16, idle: Duration) -> Rig {
+    ws_rig_aged(tag, port, idle, crate::broker::websocket::MAX_SESSION)
+}
+
+fn ws_rig_aged(tag: &str, port: u16, idle: Duration, max: Duration) -> Rig {
+    let claim = crate::credentials::builtin::by_kind("chatgpt").unwrap().clone();
+    let mut state = State::default();
+    let claims = |p: &str| crate::broker::policy::tests::claims(std::slice::from_ref(&claim), &[p]);
+    state.instances.insert("web-1".into(), crate::broker::policy::tests::instance("web-1", claims(CODEX_PHANTOM)));
+    state.instances.insert("other".into(), crate::broker::policy::tests::instance("other", claims(CODEX_FOREIGN)));
+    let mut entry = home::Entry::new("chatgpt", Some(vec!["work".into()]));
+    entry.approve(home::Version::of(&claim));
+    let home = Home::from([("chatgpt".to_string(), entry)]);
+    let authority = format!("localhost:{port}");
+    let rig = Rig::with_idle(tag, port, state, home, "chatgpt", &claim, idle, |s| {
+        s.with_private_host("chatgpt.com", &authority).with_notify(|_, _| {}).with_max_session(max)
+    });
+    rig.service.leaf("chatgpt.com").unwrap();
+    rig.service.leaf("auth.openai.com").unwrap();
+    rig
+}
+
+fn handshake(phantom: &str) -> String {
+    format!(
+        "Authorization: Bearer {phantom}\r\nchatgpt-account-id: acct-1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: {WS_KEY}\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\nOpenAI-Beta: responses_websockets=2026-02-06\r\n"
+    )
+}
+
+type WsTls = StreamOwned<ClientConnection, UnixStream>;
+
+fn ws_tls(rig: &Rig, host: &str) -> WsTls {
+    rig.tls_as(caller(), host, 443, Some(host), &[b"http/1.1"]).unwrap()
+}
+
+fn ws_send(tls: &mut WsTls, host: &str, method: &str, path: &str, fields: &str, body: &[u8]) {
+    let head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{fields}\r\n");
+    tls.write_all(&[head.as_bytes(), body].concat()).unwrap();
+    tls.flush().unwrap();
+}
+
+fn ws_answer(tls: &mut WsTls) -> Answer {
+    let head = read_head_from(tls);
+    let status = head[9..12].parse().unwrap();
+    let mut a = Answer { status, head, body: Vec::new() };
+    a.body.resize(a.header("content-length").map_or(0, |n| n.parse().unwrap()), 0);
+    tls.read_exact(&mut a.body).unwrap();
+    a
+}
+
+fn ws_closed(tls: &mut WsTls) -> bool {
+    matches!(tls.read(&mut [0u8; 1]), Ok(0))
+}
+
+fn ws_open(rig: &Rig, phantom: &str) -> (String, UnixStream) {
+    ws_open_with(rig, phantom, b"")
+}
+
+fn ws_open_with(rig: &Rig, phantom: &str, first: &[u8]) -> (String, UnixStream) {
+    let mut tls = ws_tls(rig, "chatgpt.com");
+    ws_send(&mut tls, "chatgpt.com", "GET", WS_PATH, &handshake(phantom), first);
+    let head = read_head_from(&mut tls);
+    assert!(head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"), "{head}");
+    let StreamOwned { conn, sock } = tls;
+    let (app, _) = crate::broker::websocket::tests::bridge(conn, sock, Vec::new());
+    app.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    (head, app)
+}
+
+#[test]
+fn a_websocket_handshake_goes_upstream_with_the_real_token_and_is_relayed_both_ways_at_once() {
+    use crate::broker::websocket::tests::pattern;
+    assert_eq!(ws_accept(WS_KEY), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455's example");
+    let down = 8 << 20;
+    let up = ws_upstream(Ws::Push(down));
+    let rig = ws_rig("ws-switch", up.port, Duration::from_secs(10));
+    let (head, app) = ws_open(&rig, CODEX_PHANTOM);
+    assert_eq!(field_of(&head, "sec-websocket-accept"), Some(ws_accept(WS_KEY).as_str()), "{head}");
+    assert_eq!((field_of(&head, "upgrade"), field_of(&head, "connection")), (Some("websocket"), Some("Upgrade")), "{head}");
+    assert_eq!(field_of(&head, "sec-websocket-extensions"), Some("permessage-deflate"), "{head}");
+    let masked = format!("Bearer {}", "*".repeat(TOKEN.len()));
+    assert_eq!(field_of(&head, "x-echo"), Some(masked.as_str()), "the 101's fields are masked as any answer's");
+
+    let sent = pattern(1, 8 << 20);
+    let mut w = app.try_clone().unwrap();
+    let sending = sent.clone();
+    let writer = thread::spawn(move || w.write_all(&sending).unwrap());
+    let mut got = vec![0u8; down];
+    (&app).read_exact(&mut got).unwrap();
+    writer.join().unwrap();
+    assert!(got == pattern(2, down), "the upstream's bytes, all of them in order, while the client's went up");
+    app.shutdown(std::net::Shutdown::Write).unwrap();
+    let received = up.ended.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(received == sent, "the client's bytes, all of them in order: {} of {}", received.len(), sent.len());
+
+    let heads = up.heads.lock().unwrap();
+    assert_eq!(heads.len(), 1);
+    let h = &heads[0];
+    assert!(h.starts_with(&format!("GET {WS_PATH} HTTP/1.1\r\n")), "{h}");
+    for field in [
+        format!("Authorization: Bearer {TOKEN}"),
+        "chatgpt-account-id: acct-1".into(),
+        format!("Sec-WebSocket-Key: {WS_KEY}"),
+        "Sec-WebSocket-Version: 13".into(),
+        "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits".into(),
+        "OpenAI-Beta: responses_websockets=2026-02-06".into(),
+        "Connection: Upgrade".into(),
+        "Upgrade: websocket".into(),
+    ] {
+        assert!(h.contains(&format!("\r\n{field}\r\n")), "`{field}` not in {h}");
+    }
+    assert!(!h.contains(CODEX_PHANTOM) && !h.contains("Connection: close"), "{h}");
+
+    let log = rig.log(1);
+    assert_eq!(log.len(), 1, "one line, at the open: {log:?}");
+    let l = &log[0];
+    assert_eq!((l["verdict"].as_str(), l["status"].as_u64(), l["scope"].as_str(), l["phantom"].as_str()), (Some("allow"), Some(101), Some("model"), Some("own")));
+    assert_eq!((l["method"].as_str(), l["route"].as_str(), l["kind"].as_str(), l["credential"].as_str()), (Some("GET"), Some(WS_PATH), Some("chatgpt"), Some("chatgpt")));
+}
+
+#[test]
+fn a_websocket_echoes_and_either_side_closing_ends_the_other() {
+    use crate::broker::websocket::tests::{pattern, read_all};
+    let up = ws_upstream(Ws::Echo);
+    let rig = ws_rig("ws-echo", up.port, Duration::from_secs(10));
+    let (_, app) = ws_open(&rig, CODEX_PHANTOM);
+    let sent = pattern(3, 4 << 20);
+    let mut w = app.try_clone().unwrap();
+    let sending = sent.clone();
+    let writer = thread::spawn(move || w.write_all(&sending).unwrap());
+    let mut got = vec![0u8; sent.len()];
+    (&app).read_exact(&mut got).unwrap();
+    writer.join().unwrap();
+    assert!(got == sent, "echoed whole and in order");
+    app.shutdown(std::net::Shutdown::Write).unwrap();
+    up.ended.recv_timeout(Duration::from_secs(30)).expect("the client's close ends the upstream's side");
+    assert!(read_all(app).join().unwrap().is_empty());
+
+    let up = ws_upstream(Ws::Close(b"bye"));
+    let rig = ws_rig("ws-upstream-closes", up.port, Duration::from_secs(10));
+    let (_, app) = ws_open(&rig, CODEX_PHANTOM);
+    assert_eq!(read_all(app).join().unwrap(), b"bye", "what the upstream sent, then the end");
+    up.ended.recv_timeout(Duration::from_secs(30)).unwrap();
+}
+
+#[test]
+fn a_websocket_where_no_byte_moves_for_the_idle_bound_is_closed() {
+    use crate::broker::websocket::tests::read_all;
+    let up = ws_upstream(Ws::Silent);
+    let rig = ws_rig("ws-idle", up.port, Duration::from_millis(500));
+    let started = std::time::Instant::now();
+    let (_, app) = ws_open(&rig, CODEX_PHANTOM);
+    assert!(read_all(app).join().unwrap().is_empty());
+    up.ended.recv_timeout(Duration::from_secs(10)).expect("the upstream's side is closed too");
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(500) && took < Duration::from_secs(10), "{took:?}");
+}
+
+#[test]
+fn any_other_upgrade_is_refused_at_its_head_as_before_and_never_dialed() {
+    let up = ws_upstream(Ws::Echo);
+    let rig = ws_rig("ws-refused", up.port, Duration::from_secs(10));
+    let refused = |a: &Answer, what: &str| {
+        assert_eq!(a.status, 400, "{what}: {a:?}");
+        assert!(String::from_utf8_lossy(&a.body).contains("protocol upgrades are not brokered"), "{what}: {a:?}");
+        assert_eq!(a.header("connection"), Some("close"), "{what}: {a:?}");
+    };
+    let ws = handshake(CODEX_PHANTOM);
+    for (what, host, method, path, fields, body) in [
+        ("a route not in the claim's `websocket`", "chatgpt.com", "GET", "/backend-api/codex/models", ws.clone(), &b""[..]),
+        ("a POST", "chatgpt.com", "POST", WS_PATH, ws.clone(), b""),
+        ("a body", "chatgpt.com", "GET", WS_PATH, format!("{ws}Content-Length: 2\r\n"), b"hi"),
+        ("h2c", "chatgpt.com", "GET", WS_PATH, ws.replace("Upgrade: websocket", "Upgrade: h2c"), b""),
+        ("an auth host", "auth.openai.com", "GET", WS_PATH, ws.clone(), b""),
+    ] {
+        let mut tls = ws_tls(&rig, host);
+        ws_send(&mut tls, host, method, path, &fields, body);
+        refused(&ws_answer(&mut tls), what);
+        assert!(ws_closed(&mut tls), "{what}");
+    }
+
+    let base = Rig::new("ws-base-url", up.port);
+    let mut c = base.connect("sentry.io");
+    let a = c.call("GET", "/api/0/", &format!("{}{}", bearer(OWN), handshake(OWN).split_once("\r\n").unwrap().1), b"");
+    refused(&a, "base-URL mode");
+    assert!(c.closed());
+    assert!(up.heads.lock().unwrap().is_empty(), "none dialed");
+}
+
+#[test]
+fn an_upstream_answer_other_than_101_is_relayed_and_the_connection_closes() {
+    let up = ws_upstream(Ws::Answer("HTTP/1.1 426 Upgrade Required\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nnope!"));
+    let rig = ws_rig("ws-426", up.port, Duration::from_secs(10));
+    let mut tls = ws_tls(&rig, "chatgpt.com");
+    ws_send(&mut tls, "chatgpt.com", "GET", WS_PATH, &handshake(CODEX_PHANTOM), b"");
+    let a = ws_answer(&mut tls);
+    assert_eq!((a.status, a.body.as_slice(), a.header("connection")), (426, &b"nope!"[..], Some("close")), "{a:?}");
+    assert!(a.header("upgrade").is_none(), "{a:?}");
+    assert!(ws_closed(&mut tls));
+    assert_eq!(up.heads.lock().unwrap().len(), 1);
+    let log = rig.log(1);
+    assert_eq!((log[0]["verdict"].as_str(), log[0]["status"].as_u64()), (Some("allow"), Some(426)));
+}
+
+#[test]
+fn a_websocket_handshake_is_decided_like_any_call() {
+    use crate::broker::websocket::tests::read_all;
+    let up = ws_upstream(Ws::Echo);
+    let rig = ws_rig("ws-policy", up.port, Duration::from_secs(10));
+    let mut tls = ws_tls(&rig, "chatgpt.com");
+    ws_send(&mut tls, "chatgpt.com", "GET", WS_PATH, &handshake(CODEX_FOREIGN), b"");
+    let a = ws_answer(&mut tls);
+    assert_eq!((a.status, a.json()["devsandbox"]["verdict"].as_str()), (403, Some("leak")), "{a:?}");
+    assert!(ws_closed(&mut tls));
+
+    rig.config("[sandbox.web]\nfolder = \".\"\n[sandbox.web.access.chatgpt]\nask = [\"model\"]\n");
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || {
+        let first = first_pending(service.asks());
+        assert_eq!((first.key.scope.as_str(), first.method.as_str(), first.route.as_str()), ("model", "GET", WS_PATH));
+        service.asks().answer(&first.id, asks::Answer::Once).unwrap();
+        let second = first_pending(service.asks());
+        service.asks().answer(&second.id, asks::Answer::Deny).unwrap();
+    });
+    let (_, app) = ws_open(&rig, CODEX_PHANTOM);
+    (&app).write_all(b"held, then through").unwrap();
+    let mut got = [0u8; 18];
+    (&app).read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"held, then through");
+    app.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(read_all(app).join().unwrap().is_empty());
+
+    let mut tls = ws_tls(&rig, "chatgpt.com");
+    ws_send(&mut tls, "chatgpt.com", "GET", WS_PATH, &handshake(CODEX_PHANTOM), b"");
+    let a = ws_answer(&mut tls);
+    approver.join().unwrap();
+    assert_eq!((a.status, a.json()["devsandbox"]["verdict"].as_str()), (403, Some("denied")), "{a:?}");
+    assert!(ws_closed(&mut tls));
+    assert_eq!(up.heads.lock().unwrap().len(), 1, "only the approved handshake went upstream");
+}
+
+#[test]
+fn bytes_sent_right_behind_a_head_go_first_both_ways() {
+    use crate::broker::websocket::tests::read_all;
+    let up = ws_upstream(Ws::Greet(b"greeting in the 101's own write;"));
+    let rig = ws_rig("ws-early", up.port, Duration::from_secs(10));
+    let (head, app) = ws_open_with(&rig, CODEX_PHANTOM, b"first frame in the handshake's own write;");
+    assert!(!head.contains("greeting"), "{head}");
+    (&app).write_all(b" then more").unwrap();
+    let want = b"greeting in the 101's own write;first frame in the handshake's own write; then more";
+    let mut got = vec![0u8; want.len()];
+    (&app).read_exact(&mut got).unwrap();
+    assert_eq!(String::from_utf8_lossy(&got), String::from_utf8_lossy(want), "the upstream's greeting, then the client's bytes echoed in order");
+    app.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(read_all(app).join().unwrap().is_empty());
+    up.ended.recv_timeout(Duration::from_secs(30)).unwrap();
+}
+
+#[test]
+fn a_busy_websocket_is_closed_at_its_maximum_age() {
+    use crate::broker::websocket::tests::read_all;
+    let up = ws_upstream(Ws::Echo);
+    let max = Duration::from_millis(700);
+    let rig = ws_rig_aged("ws-aged", up.port, Duration::from_secs(10), max);
+    let started = std::time::Instant::now();
+    let (_, app) = ws_open(&rig, CODEX_PHANTOM);
+    let mut w = app.try_clone().unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let ticking = thread::spawn(move || {
+        while !stopped.load(std::sync::atomic::Ordering::SeqCst) && w.write_all(b".").is_ok() {
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let echoed = read_all(app).join().unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    ticking.join().unwrap();
+    let took = started.elapsed();
+    assert!(!echoed.is_empty() && took >= max && took < Duration::from_secs(10), "{} bytes echoed, {took:?}", echoed.len());
+    up.ended.recv_timeout(Duration::from_secs(10)).expect("the upstream's side is closed too");
+}
+
+#[test]
+fn a_handshake_when_state_toml_cant_be_read_gets_the_503_any_call_gets() {
+    let up = ws_upstream(Ws::Echo);
+    let rig = ws_rig("ws-no-state", up.port, Duration::from_secs(10));
+    let mut tls = ws_tls(&rig, "chatgpt.com");
+    std::fs::write(rig.dir.join("data/state.toml"), "not = [toml").unwrap();
+    ws_send(&mut tls, "chatgpt.com", "GET", WS_PATH, &handshake(CODEX_PHANTOM), b"");
+    let a = ws_answer(&mut tls);
+    assert_eq!((a.status, a.header("connection")), (503, Some("close")), "{a:?}");
+    assert!(ws_closed(&mut tls));
+    assert!(up.heads.lock().unwrap().is_empty());
 }

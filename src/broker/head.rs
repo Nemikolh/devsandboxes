@@ -14,7 +14,13 @@
 //! downstream can read a different one: `Content-Length` together with
 //! `Transfer-Encoding`, `Content-Length`s that differ, a
 //! `Transfer-Encoding` other than exactly one `chunked` (or any on
-//! HTTP/1.0) are refused, as are `Upgrade` and `Connection: upgrade`.
+//! HTTP/1.0) are refused, as are `Upgrade` and `Connection: upgrade`, but
+//! for [`read_upgradable_head`]'s WebSocket handshake: an HTTP/1.1 `GET`
+//! with no body and no `Expect`, one `Upgrade` naming only `websocket`,
+//! `upgrade` among its `Connection` tokens, one `Sec-WebSocket-Key` and one
+//! `Sec-WebSocket-Version` ([`RequestHead::websocket`]; any other upgrade is
+//! refused there too). A handshake's connection is never kept alive: it is
+//! switched or closed.
 //!
 //! `read_head` is `None` when a keep-alive connection ends cleanly before a
 //! request starts; `read_raw_head` has the same bounds and CRLF rule and also
@@ -101,10 +107,14 @@ pub struct RequestHead {
     pub headers: Vec<Header>,
     pub framing: Framing,
     pub expect_continue: bool,
+    pub websocket: bool,
 }
 
 impl RequestHead {
     pub fn keep_alive(&self) -> bool {
+        if self.websocket {
+            return false;
+        }
         let mut tokens = list_elements(&self.headers, "connection");
         match self.version {
             Version::Http11 => !tokens.any(|t| t.eq_ignore_ascii_case(b"close")),
@@ -120,6 +130,13 @@ impl RequestHead {
 pub fn read_head<R: BufRead>(r: &mut R) -> io::Result<Option<RequestHead>> {
     match read_raw_head(r)? {
         Some(head) => Ok(Some(parse_head(&head)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn read_upgradable_head<R: BufRead>(r: &mut R) -> io::Result<Option<RequestHead>> {
+    match read_raw_head(r)? {
+        Some(head) => Ok(Some(parse(&head, true)?)),
         None => Ok(None),
     }
 }
@@ -165,6 +182,10 @@ pub fn read_raw_head<R: BufRead>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
 }
 
 pub fn parse_head(buf: &[u8]) -> Result<RequestHead, HttpError> {
+    parse(buf, false)
+}
+
+fn parse(buf: &[u8], upgradable: bool) -> Result<RequestHead, HttpError> {
     let mut slots = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut req = httparse::Request::new(&mut slots);
     match req.parse(buf) {
@@ -193,9 +214,10 @@ pub fn parse_head(buf: &[u8]) -> Result<RequestHead, HttpError> {
         })
         .collect();
 
-    if header_count(&headers, "upgrade") > 0
-        || list_elements(&headers, "connection").any(|t| t.eq_ignore_ascii_case(b"upgrade"))
-    {
+    let upgrade = header_count(&headers, "upgrade") > 0
+        || list_elements(&headers, "connection").any(|t| t.eq_ignore_ascii_case(b"upgrade"));
+    let websocket = upgrade && upgradable && websocket_handshake(version, &method, &headers);
+    if upgrade && !websocket {
         return Err(HttpError::Upgrade);
     }
     let framing = framing(version, &headers)?;
@@ -215,7 +237,19 @@ pub fn parse_head(buf: &[u8]) -> Result<RequestHead, HttpError> {
         headers,
         framing,
         expect_continue,
+        websocket,
     })
+}
+
+fn websocket_handshake(version: Version, method: &str, headers: &[Header]) -> bool {
+    let upgrade: Vec<&[u8]> = list_elements(headers, "upgrade").collect();
+    version == Version::Http11
+        && method == "GET"
+        && header_count(headers, "upgrade") == 1
+        && matches!(upgrade[..], [u] if u.eq_ignore_ascii_case(b"websocket"))
+        && list_elements(headers, "connection").any(|t| t.eq_ignore_ascii_case(b"upgrade"))
+        && ["content-length", "transfer-encoding", "expect"].iter().all(|h| header_count(headers, h) == 0)
+        && ["sec-websocket-key", "sec-websocket-version"].iter().all(|h| header_count(headers, h) == 1)
 }
 
 fn framing(version: Version, headers: &[Header]) -> Result<Framing, HttpError> {
@@ -473,6 +507,53 @@ mod tests {
                 Err(HttpError::Upgrade),
                 "{h}"
             );
+        }
+    }
+
+    const HANDSHAKE: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: a2V5\r\nSec-WebSocket-Version: 13\r\n";
+
+    fn upgradable(s: &str) -> Result<Option<RequestHead>, HttpError> {
+        read_upgradable_head(&mut s.as_bytes()).map_err(|e| refusal(&e).cloned().expect("a refusal"))
+    }
+
+    #[test]
+    fn only_an_upgradable_read_takes_a_websocket_handshake_and_never_keeps_it_alive() {
+        let raw = format!("GET /ws HTTP/1.1\r\nHost: h\r\n{HANDSHAKE}Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n");
+        assert_eq!(parse(&raw), Err(HttpError::Upgrade), "a plain read refuses it as before");
+        assert_eq!(read(raw.as_bytes()), Err(HttpError::Upgrade));
+        let h = upgradable(&raw).unwrap().unwrap();
+        assert!(h.websocket && !h.keep_alive());
+        assert_eq!((h.framing, h.expect_continue), (Framing::Empty, false));
+        assert_eq!(header(&h.headers, "sec-websocket-extensions"), Some(&b"permessage-deflate"[..]), "every field kept");
+        let h = upgradable("GET /x HTTP/1.1\r\nHost: h\r\n\r\n").unwrap().unwrap();
+        assert!(!h.websocket && h.keep_alive());
+        let h = upgradable(&format!("GET /ws HTTP/1.1\r\n{}\r\n", HANDSHAKE.replace("Upgrade\r\n", "keep-alive, UPGRADE\r\n").replace("websocket", "WebSocket")))
+            .unwrap()
+            .unwrap();
+        assert!(h.websocket, "tokens compare case-insensitively");
+    }
+
+    #[test]
+    fn any_other_upgrade_is_refused_by_an_upgradable_read_too() {
+        let swap = |from: &str, to: &str| format!("GET /ws HTTP/1.1\r\n{}\r\n", HANDSHAKE.replace(from, to));
+        for raw in [
+            format!("POST /ws HTTP/1.1\r\n{HANDSHAKE}\r\n"),
+            format!("get /ws HTTP/1.1\r\n{HANDSHAKE}\r\n"),
+            format!("GET /ws HTTP/1.0\r\n{HANDSHAKE}\r\n"),
+            format!("GET /ws HTTP/1.1\r\n{HANDSHAKE}Content-Length: 2\r\n\r\nhi"),
+            format!("GET /ws HTTP/1.1\r\n{HANDSHAKE}Content-Length: 0\r\n\r\n"),
+            format!("GET /ws HTTP/1.1\r\n{HANDSHAKE}Transfer-Encoding: chunked\r\n\r\n"),
+            format!("GET /ws HTTP/1.1\r\n{HANDSHAKE}Expect: 100-continue\r\n\r\n"),
+            format!("GET /ws HTTP/1.1\r\n{HANDSHAKE}Upgrade: websocket\r\n\r\n"),
+            format!("GET /ws HTTP/1.1\r\n{HANDSHAKE}Sec-WebSocket-Key: b3RoZXI=\r\n\r\n"),
+            swap("websocket", "h2c"),
+            swap("websocket", "websocket, h2c"),
+            swap("Connection: Upgrade", "Connection: keep-alive"),
+            swap("Sec-WebSocket-Key: a2V5\r\n", ""),
+            swap("Sec-WebSocket-Version: 13\r\n", ""),
+            "GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nSec-WebSocket-Key: a2V5\r\nSec-WebSocket-Version: 13\r\n\r\n".into(),
+        ] {
+            assert_eq!(upgradable(&raw), Err(HttpError::Upgrade), "{raw:?}");
         }
     }
 

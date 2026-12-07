@@ -42,14 +42,26 @@ pub(super) struct Head {
     pub framing: Option<Framing>,
 }
 
-pub(super) fn read_head<R: BufRead>(r: &mut R, head_request: bool) -> io::Result<Head> {
+pub(super) fn read_head<R: BufRead>(r: &mut R, head_request: bool, websocket: bool) -> io::Result<Head> {
     for _ in 0..=MAX_INTERIM {
         let raw = head::read_raw_head(r)
             .map_err(|e| bad_response(e, "response head"))?
             .ok_or_else(|| io::Error::from(UpstreamError::BadResponse("upstream closed before answering".into())))?;
         let head = parse_head(&raw, head_request)?;
         match head.status {
-            101 => return Err(UpstreamError::BadResponse("101 Switching Protocols to a request without Upgrade".into()).into()),
+            101 if !websocket => {
+                return Err(UpstreamError::BadResponse("101 Switching Protocols to a request without Upgrade".into()).into());
+            }
+            101 => {
+                let upgrade: Vec<&[u8]> = head::list_elements(&head.headers, "upgrade").collect();
+                if !matches!(upgrade[..], [u] if u.eq_ignore_ascii_case(b"websocket")) {
+                    return Err(UpstreamError::BadResponse("101 Switching Protocols to something other than `websocket`".into()).into());
+                }
+                if !head::list_elements(&head.headers, "connection").any(|t| t.eq_ignore_ascii_case(b"upgrade")) {
+                    return Err(UpstreamError::BadResponse("101 Switching Protocols without `Connection: upgrade`".into()).into());
+                }
+                return Ok(head);
+            }
             100..=199 => continue,
             _ => return Ok(head),
         }
@@ -232,22 +244,44 @@ mod tests {
     fn interim_responses_skipped() {
         let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi";
         let mut r = &raw[..];
-        let h = read_head(&mut r, false).unwrap();
+        let h = read_head(&mut r, false, false).unwrap();
         assert_eq!((h.status, h.framing), (200, Some(Framing::Length(2))));
         assert_eq!(r, b"hi");
 
         let mut r = &b"HTTP/1.1 101 Switching Protocols\r\n\r\n"[..];
-        let e = read_head(&mut r, false).unwrap_err();
+        let e = read_head(&mut r, false, false).unwrap_err();
         assert!(matches!(super::super::upstream_error(&e), Some(UpstreamError::BadResponse(_))));
 
         let endless = "HTTP/1.1 103 Early Hints\r\n\r\n".repeat(MAX_INTERIM + 1);
-        let e = read_head(&mut endless.as_bytes(), false).unwrap_err();
+        let e = read_head(&mut endless.as_bytes(), false, false).unwrap_err();
         assert!(matches!(super::super::upstream_error(&e), Some(UpstreamError::BadResponse(_))));
 
-        let e = read_head(&mut &b"HTTP/1.1 200 OK\r\n"[..], false).unwrap_err();
+        let e = read_head(&mut &b"HTTP/1.1 200 OK\r\n"[..], false, false).unwrap_err();
         assert!(matches!(super::super::upstream_error(&e), Some(UpstreamError::BadResponse(_))));
-        let e = read_head(&mut &b"HTTP/1.1 200 OK\nX: y\n\n"[..], false).unwrap_err();
+        let e = read_head(&mut &b"HTTP/1.1 200 OK\nX: y\n\n"[..], false, false).unwrap_err();
         assert!(matches!(super::super::upstream_error(&e), Some(UpstreamError::BadResponse(_))));
+    }
+
+    #[test]
+    fn only_a_websocket_handshake_takes_a_101_and_only_to_websocket() {
+        let raw = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\nframes";
+        let mut r = &raw[..];
+        let h = read_head(&mut r, false, true).unwrap();
+        assert_eq!((h.status, h.framing, r), (101, Some(Framing::Empty), &b"frames"[..]), "the bytes past the head are left");
+        let mut r = &b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\n\r\n"[..];
+        assert_eq!(read_head(&mut r, false, true).unwrap().status, 426, "any other answer reads as before");
+        for fields in [
+            "Connection: Upgrade\r\n",
+            "Upgrade: h2c\r\nConnection: Upgrade\r\n",
+            "Upgrade: websocket, h2c\r\nConnection: Upgrade\r\n",
+            "Upgrade: websocket\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
+            "Upgrade: websocket\r\n",
+            "Upgrade: websocket\r\nConnection: keep-alive\r\n",
+        ] {
+            let raw = format!("HTTP/1.1 101 Switching Protocols\r\n{fields}\r\n");
+            let e = read_head(&mut raw.as_bytes(), false, true).unwrap_err();
+            assert!(matches!(super::super::upstream_error(&e), Some(UpstreamError::BadResponse(_))), "{fields:?}");
+        }
     }
 
     fn headers(ce: &[&str]) -> Vec<Header> {

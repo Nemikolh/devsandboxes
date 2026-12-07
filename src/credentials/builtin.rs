@@ -78,6 +78,7 @@ mod tests {
         assert_eq!(p.tokens.as_ref().map(|t| t.accept.clone()), Some(vec!["sk-ant-oat".to_string()]));
         assert!(matches!(&p.login[..], [claim::Login::Paste { hint: Some(h), create: None }] if h.contains("claude setup-token")));
         assert_eq!(p.never, [claim::Route::parse("POST /api/oauth/claude_cli/create_api_key").unwrap()]);
+        assert!(p.websocket.is_empty(), "Claude Code streams over SSE");
         assert!(p.upstreams.iter().all(|u| !u.private));
         let passes: Vec<(&str, String)> =
             p.upstreams.iter().flat_map(|u| u.pass.iter().map(move |r| (u.host.as_str(), r.to_string()))).collect();
@@ -111,6 +112,7 @@ mod tests {
         assert!(matches!(&p.login[..], [claim::Login::Paste { hint: Some(h), create: None }] if h.contains("access_token")));
         let never: Vec<String> = p.never.iter().map(ToString::to_string).collect();
         assert!(never.contains(&"POST /backend-api/accounts/switch-workspace-token".to_string()), "{never:?}");
+        assert_eq!(p.websocket, [claim::Route::parse("GET /backend-api/codex/responses").unwrap()], "Codex's turns go over its WebSocket");
         let b = p.brokered.as_ref().expect("Codex's device login is brokered");
         assert!(b.authorize.is_empty() && b.redirect_uri.is_none(), "its browser login isn't");
         assert_eq!((b.client_id.as_str(), b.body), ("app_EMoamEEZ73f0CkXaXp7hrann", claim::Body::Form));

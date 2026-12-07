@@ -76,6 +76,12 @@ never ships. `is_builtin` answers from the file list, parsed or not.
   from `open::prepare`), and the broker's refusals on the claim's auth
   hosts name the hint instead of `devsandbox login <kind>`. Absent, it
   leaves the canonical form, and so the version, as it was.
+- `websocket` (`Pinned::websocket`): the routes a client may switch to a
+  WebSocket, each a `GET` route of one of the claim's scopes, intercept
+  mode only; its handshake is decided and injected as its route's call
+  and the session relayed, and a handshake to any other route is refused
+  as every upgrade is ([broker](broker.md#websockets)). Absent, it leaves
+  the canonical form as it was.
 
 ## How a feature wires a built-in
 
@@ -325,13 +331,9 @@ Its routes are read from Codex's source (`rust-v0.174.0`), not from a run.
 - **Refusal**: `json` at `error.message`, which Codex prints for a
   refused request (`unexpected status 403 Forbidden: <error.message>`).
 - **Scopes** (all on `chatgpt.com`):
-  - `model`: `POST /backend-api/codex/responses` (a turn over SSE),
-    `GET /backend-api/codex/responses` (the WebSocket handshake Codex
-    tries first, at start and every turn). The broker refuses the
-    handshake at head parse, a `400` (`HttpError::Upgrade`) before
-    policy, and Codex takes a `400` there as an invalid request: never
-    retried, no switch to SSE (only a `426` switches), so the turn
-    fails; the route is scoped for when WebSockets are brokered;
+  - `model`: `POST /backend-api/codex/responses` (a turn over SSE,
+    once the WebSocket fell back), `GET /backend-api/codex/responses`
+    (the WebSocket handshake), the claim's one `websocket` route;
   - `models.read`: `GET /backend-api/codex/models`;
   - `account.read`: `GET /backend-api/wham/accounts/check` (Codex's
     workspace routing: refused, the TUI exits at start and a turn never
@@ -340,6 +342,19 @@ Its routes are read from Codex's source (`rust-v0.174.0`), not from a run.
   - `client.read`: `GET /backend-api/wham/settings/user` (read every
     turn).
   Every scoped route is one a session calls.
+- **WebSocket**: Codex opens `wss://chatgpt.com/backend-api/codex/responses`
+  at start (a prewarm) and keeps it across turns, offering
+  `permessage-deflate`, with `OpenAI-Beta: responses_websockets=2026-02-06`,
+  the `Authorization` phantom and `chatgpt-account-id`. The broker injects
+  the handshake and relays the session ([broker](broker.md#websockets)):
+  Codex's frames are JSON text and carry no credential. A `401` on the
+  handshake makes Codex refresh and connect again, a `426` switches it to
+  SSE for the session, and any other refusal fails the turn. It sends no
+  ping of its own (it answers the server's), fails a turn whose stream
+  is silent for 5 minutes, and connects again at its next turn when its
+  socket closed between turns, so the broker's 5-minute idle bound costs
+  it one handshake, and its 1-hour session bound one too, or a retried
+  model response when it falls mid-turn.
 - **Never**: `POST /backend-api/accounts/switch-workspace-token` (a real
   access token for another workspace), `POST
   /backend-api/wham/remote/control/server/enroll` and `/refresh` (a
@@ -369,6 +384,6 @@ login's user code and poll and the token endpoint, each decided as the
 brokered login's call for its endpoint (Codex's JSON refresh passing
 the broker's check of its body too), a call the start
 or a turn needs is scoped, the WebSocket handshake (an `upgrade` call)
-refused at head parse with a `400` as the one needed call not served,
-every scoped and `never` route is one some fixture call is, and no
-scoped route is shadowed by another scope's.
+read only by an upgradable head read, on a `websocket` route and
+injected, every scoped, `never` and `websocket` route one some fixture
+call is, and no scoped route shadowed by another scope's.

@@ -25,14 +25,18 @@
 //! home renewing the real token behind it, and never forwarded. A device
 //! login's user code and poll ([`super::device`]) are sent by the broker
 //! with the real values behind the instance's phantoms, the answers
-//! rewritten to phantoms, the flow kept in [`Logins`]. Every
-//! request leaves one `access.log` line.
+//! rewritten to phantoms, the flow kept in [`Logins`]. In intercept mode a
+//! WebSocket handshake to a route the claim's `websocket` lists is decided
+//! and sent like any call; its `101` hands both TLS connections to
+//! [`websocket::pump`] ([`Service::switched`]), any other upgrade is
+//! refused at its head. Every request leaves one `access.log` line, a
+//! switched WebSocket's at its open.
 //!
 //! A drain ([`Broker::drain`], the daemon's lame duck) closes every
 //! connection waiting between requests; a request in flight is answered
 //! with `Connection: close` (unless its answer is already out) and is its
 //! connection's last, package cache connections included (their
-//! `packages::Turns`).
+//! `packages::Turns`); a switched WebSocket runs on to its end.
 //!
 //! An intercepted connection to a package cache host the instance binds and
 //! no claim takes (`policy::admit_connect`) is handed, over the same TLS,
@@ -89,7 +93,7 @@ use super::redact::Secrets;
 use super::refusal::{Refusal, reason_phrase};
 use super::upstream::{self, Body, Length, Request, Response, Upstream, UpstreamError};
 use super::packages::{self, Cache, Exchange, Fetch, Peers};
-use super::{github, graphql, guard, intercept, lfs, orgs, presence, rewrite, route};
+use super::{github, graphql, guard, intercept, lfs, orgs, presence, rewrite, route, websocket};
 use crate::config::{Access, Config};
 use crate::credentials::answers;
 use crate::credentials::ca::{Leaf, MemberCa};
@@ -139,6 +143,7 @@ pub struct Service {
     asks: Arc<Registry>,
     logins: Arc<Logins>,
     lulls: Mutex<Lulls>,
+    max_session: std::time::Duration,
 }
 
 struct Lull<'a> {
@@ -194,6 +199,13 @@ impl Write for Wire {
 }
 
 impl Wire {
+    fn tls(&mut self) -> Option<(&mut ServerConnection, &mut UnixStream)> {
+        match self {
+            Wire::Plain(_) => None,
+            Wire::Tls(s) => Some((&mut s.conn, &mut s.sock)),
+        }
+    }
+
     fn close(self) {
         if let Wire::Tls(mut s) = self {
             s.conn.send_close_notify();
@@ -239,6 +251,7 @@ impl Service {
             }),
             popups: Mutex::default(),
             lulls: Mutex::default(),
+            max_session: websocket::MAX_SESSION,
         })
     }
 
@@ -282,6 +295,12 @@ impl Service {
     #[cfg(test)]
     pub fn with_notify(mut self, notify: impl Fn(&str, &str) + Send + Sync + 'static) -> Service {
         self.notify = Box::new(notify);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_max_session(mut self, max: std::time::Duration) -> Service {
+        self.max_session = max;
         self
     }
 
@@ -424,8 +443,11 @@ impl Service {
         self.lulls.lock().unwrap_or_else(|e| e.into_inner()).draining
     }
 
-    fn read_head(&self, conn: &mut Conn) -> io::Result<Option<RequestHead>> {
-        let mut read = head::read_head(conn);
+    fn read_head(&self, conn: &mut Conn, upgradable: bool) -> io::Result<Option<RequestHead>> {
+        let mut read = match upgradable {
+            true => head::read_upgradable_head(conn),
+            false => head::read_head(conn),
+        };
         if self.draining()
             && let Ok(Some(head)) = &mut read
         {
@@ -453,7 +475,7 @@ impl Service {
     }
 
     fn request(&self, caller: &Caller, header: &ProxyHeader, conn: &mut Conn) -> io::Result<bool> {
-        let read = self.read_head(conn);
+        let read = self.read_head(conn, matches!(header, ProxyHeader::Intercept { .. }));
         let state = State::load_at(&self.state);
         let own = state.as_ref().ok().and_then(|s| instance_claim(s, caller, header));
         let auth = own.as_ref().is_some_and(|c| policy::is_auth_host(c, header));
@@ -474,6 +496,13 @@ impl Service {
         };
         line.method = head.method.clone();
         line.route = route::path_only(head.target.path()).to_string();
+        let upgrades = |c: &claim::Pinned| !auth && route::upgrades(c, &head.method, head.target.path());
+        if head.websocket && state.is_ok() && !own.as_ref().is_some_and(upgrades) {
+            let why = super::HttpError::Upgrade;
+            let r = Refusal::new(why.status(), "refused", why.to_string());
+            self.refuse(conn.get_mut(), &r, shape.as_ref(), true, &mut line)?;
+            return Ok(false);
+        }
         let empty_body = matches!(head.framing, Framing::Empty | Framing::Length(0));
         let close_after_refusal = !empty_body || !head.keep_alive();
 
@@ -1315,6 +1344,11 @@ impl Service {
             self.track_expiry(inj, fresh, &resp.headers);
         }
         let secrets = inj.zip(token.as_ref()).map(|(inj, token)| policy::secrets(&inj.claim, token.expose()));
+        if let Some(up) = resp.upgraded.take() {
+            line.status = resp.status;
+            return self.switched(&resp, up, secrets.as_ref(), conn, line);
+        }
+        let w = conn.get_mut();
         let fields = inj.filter(|_| matches!(header, ProxyHeader::BaseUrl { .. })).and_then(|inj| {
             inj.claim.rewrite.iter().find(|r| route::is(&r.route, &head.method, &path)).map(|r| r.fields.clone())
         });
@@ -1456,6 +1490,28 @@ impl Service {
         result
     }
 
+    fn switched(
+        &self,
+        resp: &Response,
+        mut up: upstream::Upgraded,
+        secrets: Option<&Secrets>,
+        conn: &mut Conn,
+        line: &mut Line,
+    ) -> io::Result<bool> {
+        self.audit.write(line);
+        let w = conn.get_mut();
+        w.write_all(&switching_head(resp, secrets))?;
+        w.flush()?;
+        let early = conn.buffer().to_vec();
+        conn.consume(early.len());
+        let Some((tls, sock)) = conn.get_mut().tls() else { return Ok(false) };
+        let client = websocket::Side { tls: &mut **tls, sock, early };
+        let early = std::mem::take(&mut up.early);
+        let upstream = websocket::Side { tls: &mut *up.tls.conn, sock: &mut up.tls.sock, early };
+        let _ = websocket::pump(client, upstream, websocket::Bounds { idle: up.idle, max: self.max_session });
+        Ok(false)
+    }
+
     fn track_expiry(&self, inj: &Injection, fresh: &Fresh, headers: &[Header]) {
         let mut end = if fresh.pasted { inj.expires_at } else { fresh.ends };
         if fresh.pasted {
@@ -1520,7 +1576,7 @@ impl Service {
 
 impl Service {
     fn lfs_request(&self, caller: &Caller, listener: u16, conn: &mut Conn) -> io::Result<bool> {
-        let read = self.read_head(conn);
+        let read = self.read_head(conn, false);
         let mut line = Line { route: "lfs".into(), ..self.line(caller) };
         let head = match read {
             Ok(Some(h)) => h,
@@ -1738,7 +1794,11 @@ impl Target<'_> {
             (None, Framing::Chunked) => Body::Chunked(body),
         };
         let private = self.private || inject.is_some_and(|(i, _)| i.private) || self.strip.is_some_and(|(_, p)| p);
-        let sent = self.upstream.send(Request { method: &head.method, url: &url, headers: &headers, body: req_body, private });
+        let req = Request { method: &head.method, url: &url, headers: &headers, body: req_body, private };
+        let sent = match head.websocket {
+            true => self.upstream.upgrade(req),
+            false => self.upstream.send(req),
+        };
         (sent, path)
     }
 
@@ -2294,6 +2354,30 @@ impl Respond<'_> {
         }
         Ok(keep)
     }
+}
+
+fn switching_head(resp: &Response, secrets: Option<&Secrets>) -> Vec<u8> {
+    let named: Vec<String> =
+        head::list_elements(&resp.headers, "connection").map(|t| String::from_utf8_lossy(t).to_ascii_lowercase()).collect();
+    let mut headers = Vec::new();
+    for h in &resp.headers {
+        let name = h.name.to_ascii_lowercase();
+        if HOP_BY_HOP.contains(&name.as_str()) || named.contains(&name) || name == "content-length" || name == FENCE_HEADER {
+            continue;
+        }
+        let mut value = h.value.clone();
+        if let Some(s) = secrets {
+            s.mask(&mut value);
+        }
+        headers.push(Header { name: h.name.clone(), value });
+    }
+    headers.push(Header { name: "Connection".into(), value: b"Upgrade".to_vec() });
+    headers.push(Header { name: "Upgrade".into(), value: b"websocket".to_vec() });
+    let mut reason = resp.reason.clone().into_bytes();
+    if let Some(s) = secrets {
+        s.mask(&mut reason);
+    }
+    status_head(resp.status, &reason, &headers, true, false)
 }
 
 fn status_head(status: u16, reason: &[u8], headers: &[Header], keep: bool, http10: bool) -> Vec<u8> {

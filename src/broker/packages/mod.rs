@@ -439,6 +439,7 @@ fn answer_hit(hit: Hit, head: &RequestHead, keep: bool, w: &mut dyn Write, x: &m
         length: Length::Exact(size),
         decoded: None,
         body: Box::new(hit.file.take(size)),
+        upgraded: None,
     };
     respond(resp, head.version == Version::Http10, keep, w)
 }

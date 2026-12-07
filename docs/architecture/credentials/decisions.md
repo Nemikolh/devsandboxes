@@ -3,9 +3,9 @@
 The rules that shape the GitHub credential: how a broad token is granted
 and how the broker fences what any GitHub credential can read, how a
 claim's auth hosts and unscoped routes are refused, why provider claims
-ship in devsandbox, how a sandbox's own login is brokered, and how
-permission requests outlive their daemon, each with why and what was
-rejected.
+ship in devsandbox, how a sandbox's own login is brokered, how
+permission requests outlive their daemon, and which WebSockets the
+broker switches, each with why and what was rejected.
 
 ## Broad tokens
 
@@ -641,3 +641,48 @@ signature is the provider's.
   `credentials::instance::looks_like_phantom`, `broker::policy::leaked`,
   `broker::policy::refresh_holder`, `broker::exchange::answer`,
   `broker::exchange::refreshed`
+
+## Brokered WebSockets
+
+A route a claim lists in `websocket` is switched to a WebSocket in
+intercept mode: its handshake decided and injected like any call, then
+the session relayed as opaque bytes both ways until either side ends, no
+byte moves either way for the upstream's idle bound (5 min), or the
+session is an hour old (`MAX_SESSION`). Frames
+are never parsed, decompressed, masked or scoped per message. Every
+other upgrade (`h2c`, a WebSocket to a route no claim lists, one in
+base-URL mode) is refused at its head as before.
+
+- Why: Codex opens its WebSocket first, at start and for every turn, and
+  switches to SSE only on a `426`; any other refusal fails the turn.
+  Brokering keeps it on its own transport, its prewarm and its socket
+  reused across turns. The injected value goes upstream in the handshake
+  only: Codex sends no credential in a frame, and the provider is the one
+  party already holding the token, so the upstream's frames go back
+  unmasked (and a `permessage-deflate` frame would hide a token from a
+  byte mask anyway). Opting in per pinned route keeps a WebSocket to a
+  route nobody reviewed out, and the claim's version moves with the
+  list. The idle bound is a call's bound on one read: Codex sends no
+  ping of its own (it answers the server's), fails a turn whose stream
+  is silent that long, and connects again at its next turn when its
+  socket closed between turns, so a cut costs it one handshake. The
+  session's policy is its handshake's, and Codex answers the server's
+  pings, so a session may never idle out: the age bound makes a revoked
+  scope or credential apply within an hour. An hour because a cut
+  between turns costs one handshake, and one mid-turn costs that turn's
+  in-flight response (Codex retries a stream error with backoff over a
+  new socket, the partial answer regenerated), so it happens at most
+  once an hour per session. A session's end shuts each side's write
+  and reads it to its close, within 5 s, so closing a socket with
+  unread bytes doesn't send a reset that discards the tail just sent.
+- Rejected: answering the handshake `426` so Codex falls back to SSE (no
+  new code path, but the user chose brokering: Codex's default transport
+  kept); parsing frames to scope or meter per message (metering's, a
+  later step); buffering whole messages (a message may be large, held in
+  memory); a thread per direction over blocking rustls streams (one TLS
+  connection's state can't be read and written from two threads without
+  a lock a blocked write would hold).
+- Code: `credentials::claim::Pinned::websocket`,
+  `broker::head::read_upgradable_head`, `broker::route::upgrades`,
+  `broker::upstream::Upstream::upgrade`, `broker::serve::Service::switched`,
+  `broker::websocket::pump`, `broker::websocket::MAX_SESSION`

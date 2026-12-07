@@ -30,6 +30,8 @@
 //!   connections to.
 //! - [`packages`] (unix): the package cache, registry tarballs answered
 //!   from and kept in a per-machine store.
+//! - [`websocket`] (unix): a switched WebSocket's two TLS connections
+//!   relayed as opaque bytes.
 //!
 //! A refusal reaches the caller as an `io::Error` of kind `InvalidData`
 //! carrying an [`HttpError`] ([`refusal`]), so one `?` covers transport
@@ -37,7 +39,8 @@
 //! the latter with a status.
 //! Any other `io::Error` is a transport failure: the connection drops with no
 //! answer. `CONNECT` inside a brokered connection is refused (devsbd opens
-//! tunnels), and `Upgrade` until it is designed.
+//! tunnels), and so is `Upgrade`, but a WebSocket handshake in intercept
+//! mode to a route its claim's `websocket` lists.
 
 #![cfg_attr(not(unix), allow(dead_code, reason = "off unix nothing serves the broker"))]
 #![allow(clippy::result_large_err, reason = "a `Refusal` is the slow path's value; boxing it would touch every `?`")]
@@ -81,6 +84,8 @@ pub mod route;
 #[cfg(unix)]
 pub mod serve;
 pub mod upstream;
+#[cfg(unix)]
+pub mod websocket;
 
 use std::fmt;
 use std::io;

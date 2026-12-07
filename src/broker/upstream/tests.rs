@@ -476,3 +476,38 @@ fn no_proxy_goes_direct() {
     server.finish();
     assert_no_connection(&proxy_listener);
 }
+
+#[test]
+fn a_websocket_handshake_asks_to_upgrade_and_keeps_the_bytes_past_its_101() {
+    let server = Server::start(|conn| {
+        let raw = head::read_raw_head(conn).unwrap().unwrap();
+        let text = String::from_utf8(raw.clone()).unwrap();
+        assert!(head::read_upgradable_head(&mut &raw[..]).unwrap().unwrap().websocket, "{text}");
+        assert!(text.ends_with("\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n") && !text.contains("close"), "{text}");
+        respond(conn, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nfirst frame");
+    });
+    let url = server.url("localhost", "/ws");
+    let headers = [hdr("Sec-WebSocket-Key", "a2V5"), hdr("Sec-WebSocket-Version", "13")];
+    let resp = client(None).upgrade(get(&url, &headers, true)).unwrap();
+    assert_eq!((resp.status, resp.length), (101, Length::Empty));
+    let mut up = resp.upgraded.expect("the switched connection");
+    assert_eq!((up.early.as_slice(), up.idle), (&b"first frame"[..], timeouts().idle), "read with the head, kept");
+    let mut rest = Vec::new();
+    up.tls.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty(), "nothing else came: {rest:?}");
+    server.finish();
+
+    let server = Server::start(|conn| {
+        head::read_raw_head(conn).unwrap().unwrap();
+        respond(conn, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    });
+    let url = server.url("localhost", "/ws");
+    let resp = client(None).upgrade(get(&url, &headers, true)).unwrap();
+    assert!(resp.status == 200 && resp.upgraded.is_none(), "any other answer reads as any call's");
+    server.finish();
+
+    let mut body: &[u8] = b"x";
+    let req = Request { method: "GET", url: &url, headers: &headers, body: Body::Length(1, &mut body), private: true };
+    let e = expect_err(client(None).upgrade(req));
+    assert!(matches!(upstream_error(&e), Some(UpstreamError::Invalid(_))), "{e}");
+}

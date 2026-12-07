@@ -10,15 +10,15 @@
 //! gives one) passing the broker's check; a call the start or a turn needs
 //! must be a `scope` one, every scoped route is some `scope` call's, and no
 //! scoped route may be shadowed by another scope's. An `upgrade` call (the
-//! WebSocket handshake) is refused at head parse today, a 400 that fails
-//! Codex's turn: the one needed call not served, until WebSockets are
-//! brokered; its route's verdict is held for that.
+//! WebSocket handshake) is read only by an upgradable head read, its route
+//! is one the claim's `websocket` lists, and it is decided as its route's
+//! call; every `websocket` route is some `upgrade` call's.
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::HttpError;
-use super::head::parse_head;
+use super::head::{parse_head, read_upgradable_head};
 use super::policy::tests::{caller, claims, instance};
 use super::policy::{self, Action, Call, Sources};
 use super::route::{self, Scoped};
@@ -106,16 +106,23 @@ fn every_codex_call_is_decided_as_the_claim_means() {
     let (state, src) = setup();
     let calls = calls();
     let mut wrong = Vec::new();
-    let mut unserved = Vec::new();
     for c in calls.session.iter().chain(&calls.in_the_source) {
         if c.upgrade {
             let (method, target) = c.call.split_once(' ').unwrap();
-            let raw = format!("{method} {target} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n", c.host);
-            let refused = parse_head(raw.as_bytes()).err();
-            assert_eq!(refused.as_ref().map(HttpError::status), Some(400), "`{}`: {refused:?}", c.call);
-            assert_eq!(refused, Some(HttpError::Upgrade));
-            if c.needed {
-                unserved.push(c.call.as_str());
+            let raw = format!(
+                "{method} {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {PHANTOM}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Key: a2V5\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n",
+                c.host
+            );
+            assert_eq!(parse_head(raw.as_bytes()).err(), Some(HttpError::Upgrade), "`{}`: only an upgradable read takes it", c.call);
+            let head = read_upgradable_head(&mut raw.as_bytes()).unwrap().unwrap();
+            assert!(head.websocket, "`{}`", c.call);
+            assert!(route::upgrades(&claim.pinned, method, target), "`{}` isn't a `websocket` route of the claim", c.call);
+            let header = ProxyHeader::Intercept { host: c.host.clone(), port: 443 };
+            let call = Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None };
+            let o = policy::decide(&call, &state, &src);
+            if c.want != "scope" || !matches!(o.action, Action::Inject(_)) {
+                wrong.push(format!("`{} {}`'s handshake wants {}, got {:?}", c.host, c.call, c.want, o.action));
             }
         }
         let o = decide(&state, &src, c);
@@ -149,9 +156,13 @@ fn every_codex_call_is_decided_as_the_claim_means() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert_eq!(unserved, ["GET /backend-api/codex/responses"], "needed but refused at head parse until WebSockets are brokered");
 
     let p = &claim.pinned;
+    for r in &p.websocket {
+        let named = calls.session.iter().chain(&calls.in_the_source).any(|c| c.upgrade && c.call == r.to_string());
+        assert!(named, "`{r}` is a `websocket` route, but no handshake the client makes is to it");
+    }
+    assert!(!p.websocket.is_empty());
     let exercised: Vec<Route> = calls
         .session
         .iter()

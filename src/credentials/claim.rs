@@ -41,7 +41,7 @@ pub const GRAPHQL_PATH: &str = "/graphql";
 const FIELDS: &[&str] = &[
     "upstreams", "mode", "inject", "phantom", "git", "baseUrl", "rewrite", "login", "check",
     "checkShows", "mint", "scopes", "never", "other", "presence", "hold", "refusal", "fence", "ca", "lfs",
-    "tokens", "orgs", "note", "brokered", "browserRefused",
+    "tokens", "orgs", "note", "brokered", "browserRefused", "websocket",
 ];
 
 const MAX_NOTE: usize = 1024;
@@ -120,6 +120,8 @@ pub struct Pinned {
     pub brokered: Option<Brokered>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_refused: Option<BrowserRefused>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub websocket: Vec<Route>,
     #[serde(skip)]
     pub note: Option<String>,
 }
@@ -712,6 +714,7 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     let mint: Option<Mint> = field(obj, "mint")?;
     let scopes = scopes(field(obj, "scopes")?.unwrap_or_default())?;
     let never = never(field(obj, "never")?.unwrap_or_default(), &scopes)?;
+    let websocket = websocket(field(obj, "websocket")?.unwrap_or_default(), mode, &scopes)?;
     let other: Other = field(obj, "other")?.unwrap_or_default();
     check_graphql_path(&scopes, &never)?;
     let presence = presence(field(obj, "presence")?.unwrap_or_default())?;
@@ -761,6 +764,7 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
             prefix,
             brokered,
             browser_refused,
+            websocket,
             note,
         },
         wiring: Wiring { phantom, base_url, ca, git },
@@ -1434,6 +1438,29 @@ fn never(raw: Vec<String>, scopes: &BTreeMap<String, Scope>) -> Result<Vec<Route
         }
         if let Some((name, _)) = scopes.iter().find(|(_, s)| s.routes.contains(&route)) {
             bail!("{}: `{route}` is in scope `{name}` too: a route is scoped or `never`, not both", at());
+        }
+        out.push(route);
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn websocket(raw: Vec<String>, mode: Mode, scopes: &BTreeMap<String, Scope>) -> Result<Vec<Route>> {
+    if !raw.is_empty() && mode != Mode::Intercept {
+        bail!("`websocket` is only for `intercept` mode: a WebSocket is brokered inside the TLS the broker terminates");
+    }
+    let mut out = Vec::new();
+    for (i, raw) in raw.iter().enumerate() {
+        let at = || format!("`websocket[{i}]`");
+        let route = Route::parse(raw).with_context(at)?;
+        if !matches!(route, Route::Http { method: Method::Get, .. }) {
+            bail!("{}: `{route}` isn't a `GET`: a WebSocket handshake is one", at());
+        }
+        if out.contains(&route) {
+            bail!("{}: `{route}` is listed twice", at());
+        }
+        if !scopes.values().any(|s| s.routes.contains(&route)) {
+            bail!("{}: `{route}` is in no scope: a handshake is decided like any call to its route", at());
         }
         out.push(route);
     }
@@ -2821,6 +2848,35 @@ mod tests {
         let mut both = with_browser_refused("authorize", json!(["https://auth.example.com/oauth/authorize"]));
         both["brokered"] = brokered_value();
         assert!(err(both).contains("`browserRefused.authorize[0]`: `https://auth.example.com/oauth/authorize` is a `brokered.authorize` URL too"));
+    }
+
+    #[test]
+    fn websocket_routes_are_pinned_get_routes_of_a_scope_in_intercept_mode() {
+        let with_ws = |ws: Value| {
+            let mut v = with_auth_host();
+            v["scopes"] = json!({ "model": ["GET /v1/ws", "POST /v1/ws"] });
+            if !ws.is_null() {
+                v["websocket"] = ws;
+            }
+            v
+        };
+        let without = parse("example", &with_ws(Value::Null)).unwrap();
+        assert!(without.pinned.websocket.is_empty() && !without.canonical().contains("websocket"), "absent: the canonical form doesn't change");
+        let c = parse("example", &with_ws(json!(["GET /v1/ws"]))).unwrap();
+        assert_eq!(c.pinned.websocket, [Route::parse("GET /v1/ws").unwrap()]);
+        assert!(c.canonical().contains(r#""websocket":["GET /v1/ws"]"#), "{}", c.canonical());
+        assert_ne!(c.version(), without.version());
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
+        for (ws, want) in [
+            (json!(["POST /v1/ws"]), "`websocket[0]`: `POST /v1/ws` isn't a `GET`"),
+            (json!(["graphql query"]), "`websocket[0]`: `graphql query` isn't a `GET`"),
+            (json!(["GET /v1/other"]), "`websocket[0]`: `GET /v1/other` is in no scope"),
+            (json!(["GET /v1/ws", "GET /v1/ws"]), "`websocket[1]`: `GET /v1/ws` is listed twice"),
+            (json!("GET /v1/ws"), "`websocket`"),
+        ] {
+            assert_err_of("example", with_ws(ws.clone()), want);
+        }
+        assert_err(cli_with("websocket", json!(["GET /api/0/"])), &["`websocket` is only for `intercept` mode"]);
     }
 
     #[test]

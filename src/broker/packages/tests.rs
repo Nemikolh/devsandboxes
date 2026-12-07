@@ -91,6 +91,7 @@ fn ok(body: &'static [u8]) -> io::Result<Response> {
         length: Length::Exact(body.len() as u64),
         decoded: None,
         body: Box::new(body),
+        upgraded: None,
     })
 }
 
