@@ -1,9 +1,8 @@
 ---
 // `mobile` renders the drawer's copy: its own class, and a distinct label so
-// the two navs are distinguishable.
-import { getCollection } from 'astro:content';
+// the two navs are distinguishable. A link's `sub` heads the run of links
+// sharing it, indented under the group.
 import { ChevronRight } from '@lucide/astro';
-import { sortExamples } from '../lib/examples';
 import { normalizePath, sidebarGroups } from '../lib/nav';
 
 interface Props {
@@ -12,11 +11,7 @@ interface Props {
 
 const { mobile = false } = Astro.props;
 const current = normalizePath(Astro.url.pathname);
-const examples = sortExamples(await getCollection('examples')).map((e) => ({
-  href: `/examples/${e.id}`,
-  label: e.data.title,
-}));
-const groups = sidebarGroups(examples);
+const groups = sidebarGroups();
 const total = groups.reduce((n, g) => n + g.links.length, 0);
 const pad = (n: number) => String(n).padStart(2, '0');
 ---
@@ -31,9 +26,10 @@ const pad = (n: number) => String(n).padStart(2, '0');
       <div class="nav-group">
         <p class="nav-group-label">{group.label}</p>
         <ul>
-          {group.links.map((link) => (
+          {group.links.map((link, i) => (
             <li>
-              <a class="side-link" href={link.href} aria-current={current === link.href ? 'page' : undefined}>
+              {link.sub && link.sub !== group.links[i - 1]?.sub && <p class="nav-sub-label">{link.sub}</p>}
+              <a class:list={['side-link', { 'side-link-sub': link.sub }]} href={link.href} aria-current={current === link.href ? 'page' : undefined}>
                 {link.label}
                 <ChevronRight size={14} aria-hidden="true" />
               </a>

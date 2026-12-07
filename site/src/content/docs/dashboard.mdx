@@ -38,7 +38,7 @@ Each sandbox is listed with its instances under it. Repeat instances show their 
 
 ## Run, stop, start
 
-`r` on a sandbox row prefills `:run web`. The row shows the build step, `b` follows the build log, and `d` offers to cancel it. `s` stops or starts an instance and `l` shows its log. On an instance row, `r` renames it and `P` switches its [profile](/docs/going-further#links-open-on-your-desktop).
+`r` on a sandbox row prefills `:run web`. The row shows the build step, `b` follows the build log, and `d` offers to cancel it. `s` stops or starts an instance and `l` shows its log. On an instance row, `r` renames it and `P` switches its [profile](/docs/profiles).
 
 <Try>`enter` to run `web-4`, then `↓` to it and `b` for its build log.</Try>
 
@@ -68,7 +68,7 @@ Each sandbox is listed with its instances under it. Repeat instances show their 
 
 ## VS Code
 
-`o` or `devsandbox vscode web-2` opens VS Code attached to the instance, with the sandbox's extensions. It needs the Dev Containers extension and `code` on your `PATH`. VS Code's attach hands a container your host's git logins and whole ssh-agent, so for an instance with a credential claim devsandbox launches `code` with the agent and git's credential helpers switched off. That only reaches windows VS Code opens afterwards: on Linux, if a VS Code window is already running without them, the instance doesn't open (elsewhere it never opens unasked, since that can't be checked). Close VS Code first, answer `y` to the dashboard's question, or pass `--allow-credential-leak` (`devsandbox vscode --allow-credential-leak web-2`, `:code web-2 --allow-credential-leak`). Not covered: a window already open on the same folder (reused as it is), windows VS Code restores itself, the Docker credential helper, gpg, or a copied gitconfig. If VS Code wasn't running, it starts with the agent and git helpers off, so your other local windows lack them until you restart VS Code.
+`o` or `devsandbox vscode web-2` opens VS Code attached to the instance, with the sandbox's extensions. It needs the Dev Containers extension and `code` on your `PATH`. For an instance with a credential claim, VS Code starts with your ssh-agent and git logins kept out, and the dashboard asks first when another window may still leak them ([VS Code and credentials](/docs/security/github#vs-code)).
 
 <Try>`↓` `o` to open it on `web-2`.</Try>
 
@@ -98,7 +98,7 @@ Each sandbox is listed with its instances under it. Repeat instances show their 
 
 ## Other machines <Experimental />
 
-[Machines](/docs/machines)' instances show too, and every key but `o` works on them. The Machines tab (`5`) lists each machine, and `a` there turns its agent relay on or off.
+[Machines](/docs/multiple-devices)' instances show too, and every key but `o` works on them. The Machines tab (`5`) lists each machine, and `a` there turns its agent relay on or off.
 
 ## Keys
 

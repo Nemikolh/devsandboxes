@@ -42,8 +42,9 @@ Pages → Run workflow, pick the branch or tag to deploy).
     the language; copy button). Applies to `.md`, `.mdx` and `CodeBlock.astro`.
   - `heading-anchors.ts` — Sätteri (Astro's Markdown pipeline) plugins for
     heading ids + `#` permalinks and scrollable table wrappers.
-  - `nav.ts` — header nav, sidebar groups, and the reading order behind
-    every prev/next pager (docs → references → examples index → examples).
+  - `nav.ts` — header nav, sidebar groups (`GUIDES` is the ADVANCED group,
+    a link's `sub` its sub-heading), and the reading order behind every
+    prev/next pager (docs and guides by `order` → references → changelog).
   - `pagefind-integration.ts` — builds the Pagefind index over `dist/` after
     `astro build`; `pnpm dev` serves the last build's `dist/pagefind/`, so
     search in dev needs one `pnpm build` first.
@@ -60,7 +61,8 @@ Pages → Run workflow, pick the branch or tag to deploy).
 
 Hand-written docs pages are MDX in the `docs` content collection
 (`src/content/docs/<slug>.mdx` → `/docs/<slug>`, frontmatter `title`,
-`description`, `eyebrow`, `order`; schema in `src/content.config.ts`). Two pages are generated at build time
+`description`, `eyebrow`, `order`; schema in `src/content.config.ts`). A
+guide, under `/docs/` too, is also listed in `GUIDES` in `nav.ts`. Two pages are generated at build time
 from files elsewhere in the repo, so edit those, not the site:
 
 - `/docs/config` — rendered from `../skills/config-toml-spec/SKILL.md`.

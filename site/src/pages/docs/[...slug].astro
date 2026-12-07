@@ -2,6 +2,7 @@
 import type { GetStaticPaths } from 'astro';
 import { getCollection, render, type CollectionEntry } from 'astro:content';
 import Docs from '../../layouts/Docs.astro';
+import { GUIDES, isGuide } from '../../lib/nav';
 
 export const getStaticPaths = (async () => {
   const docs = await getCollection('docs');
@@ -14,6 +15,7 @@ interface Props {
 
 const { entry } = Astro.props;
 const { Content, headings } = await render(entry);
+const section = isGuide(`/docs/${entry.id}`) ? { label: 'Guides', href: GUIDES[0].href } : undefined;
 ---
 
 <Docs
@@ -22,6 +24,7 @@ const { Content, headings } = await render(entry);
   eyebrow={entry.data.eyebrow}
   headings={headings}
   source={{ path: `site/${entry.filePath}`, action: 'edit' }}
+  section={section}
 >
   <Content />
 </Docs>

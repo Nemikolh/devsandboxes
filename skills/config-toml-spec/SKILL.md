@@ -51,11 +51,11 @@ Devcontainer keys are camelCase; devsandbox extras are kebab-case. **Unknown key
 ### Environment
 
 - **`services`** ([string]): names from `[services.*]` to start and attach.
-- **`caches`** ([string | `{ name, scope }`]): persistent package caches, any of `pnpm`, `cargo`, `npm`, `yarn`, `go`, `pip` (other names and unknown table keys error). Each mounts a host dir at `/var/cache/devsandbox/<name>` and points the tool at it. `scope`: `"instance"` (the default, and a bare name) keeps the cache in `shared-volumes/caches/<instance id>/`: it survives `rebuild`, `rm` deletes it, `gc` reaps an orphaned one. `"global"` shares one `shared-volumes/` dir with every sandbox of the config root that lists it globally, any of which can plant code the others run, so `run` warns on each one. `cargo` sets `CARGO_HOME`, so `cargo install` lands in the cache's `bin/`, not on `PATH`. Whatever the scope, `npm`, `pnpm`, `yarn` and `cargo` downloads from their public registries go through the daemon's shared package store, which only the daemon writes. See [Package caches](https://devsandboxes.com/examples/caches).
+- **`caches`** ([string | `{ name, scope }`]): persistent package caches, any of `pnpm`, `cargo`, `npm`, `yarn`, `go`, `pip` (other names and unknown table keys error). Each mounts a host dir at `/var/cache/devsandbox/<name>` and points the tool at it. `scope`: `"instance"` (the default, and a bare name) keeps the cache in `shared-volumes/caches/<instance id>/`: it survives `rebuild`, `rm` deletes it, `gc` reaps an orphaned one. `"global"` shares one `shared-volumes/` dir with every sandbox of the config root that lists it globally, any of which can plant code the others run, so `run` warns on each one. `cargo` sets `CARGO_HOME`, so `cargo install` lands in the cache's `bin/`, not on `PATH`. Whatever the scope, `npm`, `pnpm`, `yarn` and `cargo` downloads from their public registries go through the daemon's shared package store, which only the daemon writes. See [Services & caches](https://devsandboxes.com/docs/services-and-caches#caches).
 - **`persist-shell-history`** (bool): per-instance shell history in `shared-volumes/history/<id>/`, mounted at `/commandhistory` with `HISTFILE` set. Kept on `rm`.
 - **`shell-rc`** ([string]): host shell snippets sourced by `~/.zshrc` and `~/.bashrc`; must be existing files. Each one's parent dir is mounted read-only, so a snippet can't sit directly in the config dir: use a subdir.
 - **`identity`** (`"host"` | `"image"`): `"host"` (default) gives the account `remoteUser` names (else `containerUser`, else the image's `USER`) the host's uid/gid, keeping its name, home and shell; with no account to adopt the sandbox runs as root, with a warning. `"image"`: users as written, no remapping. Unset with `updateRemoteUserUID = false` means `"image"`. `run`, `start` and `rebuild` offer to fix entries assuming root (`/root` paths). See [Who you are inside](https://devsandboxes.com/docs/going-further#who-you-are-inside).
-- **`userns`** (bool): default `true`, which lets unprivileged processes create user namespaces, as a browser's own sandbox (Chromium, Electron) needs: a seccomp profile on docker, podman's default, nothing on Apple `container`. `run` checks the browser sandbox works and sets `DEVSANDBOX_BROWSER_SANDBOX=1`, else the tools' sandbox-off knobs. `false`: docker's default profile, less kernel attack surface. See [Browsers with their sandbox](https://devsandboxes.com/examples/browsers).
+- **`userns`** (bool): default `true`, which lets unprivileged processes create user namespaces, as a browser's own sandbox (Chromium, Electron) needs: a seccomp profile on docker, podman's default, nothing on Apple `container`. `run` checks the browser sandbox works and sets `DEVSANDBOX_BROWSER_SANDBOX=1`, else the tools' sandbox-off knobs. `false`: docker's default profile, less kernel attack surface. See [Browsers](https://devsandboxes.com/docs/going-further#browsers).
 - **`placement`** (`"home"`): experimental (fleet). `run --place` never moves this sandbox to another machine; it runs on the host whose config names it. The only value.
 
 ### Automations
@@ -67,7 +67,7 @@ Devcontainer keys are camelCase; devsandbox extras are kebab-case. **Unknown key
 ### Credentials and keys
 
 - **`profiles`** ([string]): the `[profiles.*]` this sandbox's instances may be in, preferred first. Unset: every declared profile, in name order. An undeclared name errors; repeats are dropped.
-- **`access`** ({kind = table}): what the sandbox takes of this host's credential for a feature's claim kind (`[sandbox.web.access.sentry]`; kinds are lowercase letters, digits and `-`). All keys optional, unknown ones error. See [gh and sentry without a token](https://devsandboxes.com/examples/credentials).
+- **`access`** ({kind = table}): what the sandbox takes of this host's credential for a feature's claim kind (`[sandbox.web.access.sentry]`; kinds are lowercase letters, digits and `-`). All keys optional, unknown ones error. See [Features](https://devsandboxes.com/docs/features#credential-claims) and [GitHub & Git](https://devsandboxes.com/docs/security/github).
   - `scopes` ([string]): the claim's scopes calls may use; unset or empty: all of them, within the credential's grant.
   - `ask` ([string]): scopes whose calls are held for a permission request (answered in the dashboard, the desktop popup or `devsandbox access approve|deny`), within the claim's `hold`; on a repo-fenced claim only routes naming a repo can be asked.
   - `credential` (string): a credential from `credentials.toml` (`"sentry-work"`) to take instead of the profile's.
@@ -96,7 +96,7 @@ Devcontainer keys are camelCase; devsandbox extras are kebab-case. **Unknown key
 - **`initializeCommand`**: runs on the **host**, in the config dir, before anything is created.
 - **`onCreateCommand`**, **`updateContentCommand`**, **`postCreateCommand`**, **`postStartCommand`**, **`postAttachCommand`**: run in that order in the container after create, as the exec user, in `workspaceFolder`, with `remoteEnv`. A feature's command of the same hook runs first, features in install order. `start` re-runs only `postStartCommand`.
 - **`customizations.vscode.extensions`** ([string]): installed via VS Code (as workspace recommendations on Apple `container`).
-- **`forwardPorts`** ([int | string]): forwarded to `127.0.0.1` on the host by the host daemon while an instance runs. `3000` is the instance's port, `"db:5432"` a port of a service in `services`; `"8080:3000"` and `"15432:db:5432"` pick the host port to start from (a leading number is always the host port). A taken port moves to the next free one, remembered per instance. Duplicates are dropped; other forms error. See [Port forwarding](https://devsandboxes.com/examples/port-forwarding).
+- **`forwardPorts`** ([int | string]): forwarded to `127.0.0.1` on the host by the host daemon while an instance runs. `3000` is the instance's port, `"db:5432"` a port of a service in `services`; `"8080:3000"` and `"15432:db:5432"` pick the host port to start from (a leading number is always the host port). A taken port moves to the next free one, remembered per instance. Duplicates are dropped; other forms error. See [Port forwarding](https://devsandboxes.com/docs/profiles#port-forwarding).
 
 Lifecycle commands take `"shell string"` (run with `sh -c`), `["argv", "..."]`, or a table `{ name = "cmd" | [argv] }`, whose entries run **one after another**, in key order, not in parallel.
 
@@ -124,7 +124,7 @@ Substituted in `mounts` (source and target), `workspaceFolder`, `worktree-branch
 
 ## Services (`[services.<name>]`)
 
-Unknown keys error. Services take no `extends`. See [Private or shared services](https://devsandboxes.com/examples/services).
+Unknown keys error. Services take no `extends`. See [Services & caches](https://devsandboxes.com/docs/services-and-caches#services).
 
 | key | type | meaning |
 |---|---|---|

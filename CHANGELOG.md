@@ -65,6 +65,8 @@ Endpoints now serve any agent: a socket server that speaks first, a stdio agent 
 
   The files this release writes (`state.toml`, the credentials store) also have fields an older devsandbox can't read.
 
+- **The docs site trades its examples for a short Advanced section.** It has GitHub & Git, Agent secrets (Claude Code with its login on the host), Features (claims, updates, endpoints), Profiles, links & ports, Services & caches, Port a devcontainer.json, and Multiple devices (formerly Other machines). Old `/examples/…` and `/docs/machines` links redirect to their new pages.
+
 ### Fixed
 
 - **`rm` deletes per-instance volumes again.** Since 0.11.0, `state.toml` recorded an instance's bind specs instead of the volumes named with `${instance}` or `${devcontainerId}`. As a result, `rm` and a failed `run`'s rollback left those volumes behind, and the check that keeps other instances off them couldn't see them. An existing instance gets the right list at its next `rebuild`, so rebuild it before `rm`. Volumes that an earlier `rm` left behind stay until you remove them with `docker volume rm`.

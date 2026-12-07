@@ -1,6 +1,6 @@
 ---
 title: Going further
-description: Builds, sessions, who you are inside, links and profiles, credentials, tool updates, GPUs and the host daemon.
+description: Builds, sessions, who you are inside, browsers, GPUs and the host daemon.
 eyebrow: GETTING STARTED
 order: 2
 ---
@@ -24,48 +24,30 @@ devsandbox exec web --end 1790000000-a1b2     # end one
 
 You are the config's `remoteUser` (else `containerUser`, else the image's `USER`) with your host uid/gid, so workspace files stay yours. Mount into that user's home with `${containerEnv:HOME}`. [`identity = "image"`](/docs/config#environment) takes the image's users as written. A config that mounts into `/root` gets a prompt before `run` that offers to rewrite it.
 
-## Links open on your desktop
+## Links, profiles and ports
 
-`xdg-open`, `$BROWSER` and CLI logins in a sandbox open `http(s)` links in your host's browser. A `localhost` URL or an OAuth callback gets a port forward first, so a CLI's browser login works. Scripts call `devsbd open <url>`.
+Links a sandbox opens land in your host's browser, in the browser of the instance's [profile](/docs/profiles). `devsandbox port` forwards a port on demand.
 
-[Profiles](/docs/config#profiles-profilesname) pick the browser:
+## Credentials and tool updates
 
-```toml title="devsandboxes.toml"
-[profiles.work]
-[profiles.personal]
+A [feature](/docs/features) can keep its credential on your host, with a phantom in the sandbox, and keep its tool current without a rebuild. Start with [GitHub & Git](/docs/security/github) and [Agent secrets](/docs/security/agent-secrets).
 
-[sandbox.web]
-folder = "../web"
-image = "node:22"
-profiles = ["work", "personal"]
+## Browsers
+
+Chromium's own sandbox needs user namespaces, which docker's default seccomp profile blocks. devsandbox allows them where it can, checks each new container, and tells the tools which case they're in. `run` and `devsandbox inspect web` print `browser sandbox: on` when it works, and every `exec` then gets `DEVSANDBOX_BROWSER_SANDBOX=1`. Where it doesn't, the tools' own sandbox-off variables are set instead. Playwright turns the sandbox off by default, so launch it like this:
+
+```js title="playwright"
+const browser = await chromium.launch({
+  chromiumSandbox: !!process.env.DEVSANDBOX_BROWSER_SANDBOX,
+  executablePath: process.env.DEVSANDBOX_CHROME,
+});
 ```
 
-```toml title="~/.local/share/devsandbox/profiles.toml"
-[work]
-open = ["google-chrome", "--profile-directory=Profile 2"]
-```
-
-```bash
-devsandbox run web --profile personal
-devsandbox profile web work             # switch, nothing restarts (P in the dashboard)
-```
-
-## Credentials
-
-A feature that claims a credential, like `ghcr.io/devsandboxes/features/gh` or `/sentry`, gives the sandbox a phantom token. The host daemon swaps in the real one, kept on your host, on each call the claim and the sandbox's [`access`](/docs/config#credentials-and-keys) allow. `devsandbox login <credential>` stores it, `devsandbox access ls` lists what is stored, and `run` asks you to approve a feature release that changes its claim. Walkthrough: [gh and sentry without a token](/examples/credentials).
-
-## Tools that stay current
-
-A feature can install its tool in a shared directory that its sandboxes mount read-only, with an update that refreshes it (gh and sentry do). The host daemon runs each update once its interval has passed, weekly unless the feature says otherwise, with no rebuild. [`[updates]`](/docs/config#updates-updates) changes an interval or turns one off with `"never"`.
-
-```bash
-devsandbox update gh            # now
-devsandbox update gh 2.60.0     # pin a version, or roll back
-```
+`DEVSANDBOX_CHROME` points at a wrapper that starts the browser as a non-root user when execs run as root. [`userns = false`](/docs/config#environment) keeps docker's default profile, with the browser sandbox off.
 
 ## GPUs
 
-`hostRequirements.gpu = true` on a sandbox or a service gives its container every NVIDIA GPU. `run` stops before building when none is usable. `"optional"` runs without one. On a fleet, `run --place` sends it to a [machine](/docs/machines) that lends a GPU.
+`hostRequirements.gpu = true` on a sandbox or a service gives its container every NVIDIA GPU. `run` stops before building when none is usable. `"optional"` runs without one. On a fleet, `run --place` sends it to a [machine](/docs/multiple-devices) that lends a GPU.
 
 ## The host daemon
 

@@ -26,7 +26,19 @@ const ASTRO_HEAD_INJECT_MARKER = '"use astro:head-inject"';
 
 export default defineConfig({
   site: 'https://devsandboxes.com',
-  redirects: { '/docs/host-daemon': '/docs/machines', '/examples/ssh-and-git-push': '/examples/credentials' },
+  redirects: {
+    '/docs/host-daemon': '/docs/multiple-devices',
+    '/docs/machines': '/docs/multiple-devices',
+    '/examples': '/docs/security/github',
+    '/examples/credentials': '/docs/security/github',
+    '/examples/ssh-and-git-push': '/docs/security/github',
+    '/examples/parallel-agents': '/docs/quick-start',
+    '/examples/services': '/docs/services-and-caches',
+    '/examples/caches': '/docs/services-and-caches',
+    '/examples/port-forwarding': '/docs/profiles',
+    '/examples/port-a-devcontainer': '/docs/port-a-devcontainer',
+    '/examples/browsers': '/docs/going-further',
+  },
   integrations: [mdx(), sitemap({ filter: (page) => !new URL(page).pathname.startsWith(CONTRIBUTOR_PAGES) }), pagefind(), watchConfigDeps(localImports)],
   markdown: {
     processor: satteri({ hastPlugins: [dropSourceTitle(), headingAnchors(), tableKeyWeight(), tableScroll()] }),

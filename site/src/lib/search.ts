@@ -3,14 +3,14 @@
 // import, so vitest loads it and the client script stays thin. Pagefind ships
 // no client types, so the slice of its result shape used here is declared here.
 
-import { normalizePath, REFERENCE_PAGES } from './nav';
+import { isGuide, normalizePath, REFERENCE_PAGES } from './nav';
 
-export type SearchSection = 'HOME' | 'DOCS' | 'REFERENCE' | 'EXAMPLES';
+export type SearchSection = 'HOME' | 'DOCS' | 'GUIDES' | 'REFERENCE';
 
 export function searchSection(path: string): SearchSection {
   const p = normalizePath(path);
   if (p === '/') return 'HOME';
-  if (p === '/examples' || p.startsWith('/examples/')) return 'EXAMPLES';
+  if (isGuide(p)) return 'GUIDES';
   if (REFERENCE_PAGES.some((r) => r.href === p)) return 'REFERENCE';
   return 'DOCS';
 }
@@ -26,14 +26,11 @@ export interface BrowseGroup {
   items: BrowseItem[];
 }
 
-export function browseGroups(docs: BrowseItem[], examples: BrowseItem[]): BrowseGroup[] {
+export function browseGroups(docs: BrowseItem[]): BrowseGroup[] {
   return [
-    { label: 'DOCS', items: docs },
+    { label: 'DOCS', items: docs.filter((d) => !isGuide(d.href)) },
+    { label: 'GUIDES', items: docs.filter((d) => isGuide(d.href)) },
     { label: 'REFERENCE', items: REFERENCE_PAGES },
-    {
-      label: 'EXAMPLES',
-      items: [{ href: '/examples', title: 'All examples', description: 'Every recipe on one page.' }, ...examples],
-    },
   ];
 }
 
@@ -90,7 +87,7 @@ export interface SearchHit {
   section: SearchSection;
 }
 
-const SECTIONS: SearchSection[] = ['HOME', 'DOCS', 'REFERENCE', 'EXAMPLES'];
+const SECTIONS: SearchSection[] = ['HOME', 'DOCS', 'GUIDES', 'REFERENCE'];
 
 export function siteHref(url: string): string {
   const [path = '', hash] = url.split('#');

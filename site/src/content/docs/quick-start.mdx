@@ -68,4 +68,6 @@ devsandbox rm web-2                    # container, worktree, state entry
 devsandbox -C ~/code/sandboxes ps      # from any directory
 ```
 
+The first instance of a sandbox mounts the repo itself. Every further one gets its own git worktree in `.worktrees/<name>` next to `devsandboxes.toml`, on its own branch and in its own container, so parallel agents never share a checkout. [`worktree-link`](/docs/config#project-and-worktrees) links one shared copy of a gitignored file, like `.env`, into each worktree.
+
 A name can be an instance, a sandbox or the repo folder's basename. Run `devsandbox` with no arguments for the [dashboard](/docs/dashboard).

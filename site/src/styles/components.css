@@ -1177,6 +1177,19 @@ html[data-agent='codex'] [data-agent-only]:not([data-agent-only='codex']) {
     color 0.2s;
 }
 
+.nav-sub-label {
+  font-size: 12px;
+  color: #9fb3b0;
+  padding: 7px 11px;
+  margin: 0;
+}
+
+.side-link-sub {
+  margin-left: 12px;
+  border-left: 1px solid #2c393b;
+  border-radius: 0 4px 4px 0;
+}
+
 .side-link svg {
   opacity: 0;
   transition: opacity 0.2s;

@@ -1,7 +1,30 @@
 // Every page's agent prompt, by id (`<AgentPrompt prompt="…" />`). Kept here,
 // not in the MDX, so a test can check them all. No `<placeholders>` but
 // `<agent>` (filled on copy): the agent works out the specifics itself.
-import type { AgentPromptSpec } from './examples';
+// Every prompt is framed by the same shared items (read the skills, work out
+// the specifics, validate, ask before destructive actions), so all prompts
+// stay consistent.
+
+export const SKILLS_URL = 'https://github.com/Nemikolh/devsandboxes/tree/main/skills';
+
+export interface AgentPromptSpec {
+  summary: string;
+  goal: string;
+  steps: string[];
+  verify: string[];
+}
+
+export function buildAgentPrompt({ goal, steps, verify }: AgentPromptSpec): string {
+  const items = [
+    `Read the devsandbox-cli and config-toml-spec skills first (load them if they are installed, otherwise read them from ${SKILLS_URL}). Follow them over your own assumptions: unknown config keys are hard errors.`,
+    "Work out the specifics yourself: the repo is the one you are running in; my devsandbox config dir is the folder holding devsandboxes.toml (devsandbox runs in it, or takes it with `-C`), usually the one whose sandboxes' `folder` points at this repo; `devsandbox ls` there lists its sandboxes, `devsandbox ps -a` the instances that exist and `devsandbox service ls` the services. Pick names that fit the ones already there. Ask me only for what you cannot determine.",
+    ...steps,
+    'Validate with `devsandbox ls` in the config dir and fix every error it reports before going on.',
+    ...verify,
+    'Ask me before anything destructive: devsandbox rm, gc, rebuild --force, service rebuild, deleting files or branches.',
+  ];
+  return [goal, '', ...items.map((s, i) => `${i + 1}. ${s}`)].join('\n');
+}
 
 export const AGENT_PROMPTS = {
   'quick-start': {
@@ -14,48 +37,15 @@ export const AGENT_PROMPTS = {
     ],
     verify: ["Start an instance with `devsandbox run`, run the repo's tests in it with `devsandbox exec`, and report what happened."],
   },
-  'parallel-agents': {
-    summary: 'One sandbox instance per agent session, each on its own worktree.',
-    goal: 'Set up devsandbox so several <agent> sessions can work on the repo you are in, in parallel, each in its own sandbox instance on its own git worktree and branch.',
+  'services-and-caches': {
+    summary: 'A shared Postgres, a private Redis per instance, and package caches.',
+    goal: 'Give my devsandbox sandboxes the services the repo you are in needs, and package caches so rebuilds stop re-downloading dependencies.',
     steps: [
-      "Add a sandbox for the repo to my devsandboxes.toml, or reuse the one whose `folder` already points at it, with an `image` that has the repo's toolchain. Install <agent> in `postCreateCommand` and mount its host config dir into the container.",
-      'Put gitignored files every instance needs, like .env, in `worktree-link`.',
+      'Add each service the repo uses as a `[services.*]` entry, listed in `services` of a template every sandbox `extends`: `scope = "global"` for one shared dev database, no `scope` for one per instance. Point the env vars the repo reads at the service names as hosts with `containerEnv`.',
+      'Find which package managers the sandboxes use and add them to `caches` in that template. Keep each cache per instance (a bare name). Ask me before adding `scope = "global"`: a shared cache lets any sandbox using it put code in the others.',
     ],
     verify: [
-      'Ask me which tasks to start, then start one instance per task with `devsandbox run --name` and a short name for the task, and check `git status` in each shows its own branch.',
-    ],
-  },
-  services: {
-    summary: 'One shared Postgres, and a private Redis per instance.',
-    goal: 'Give my devsandbox sandboxes one shared Postgres, and every instance its own private Redis.',
-    steps: [
-      'Add `[services.postgres]` with the Postgres version the repo targets, `scope = "global"` and `POSTGRES_PASSWORD` in `env`. Add `[services.redis]` without a `scope`.',
-      'List both in `services` of a template every sandbox extends, with `containerEnv` pointing the variables the repo reads at hosts `postgres` and `redis`.',
-    ],
-    verify: [
-      "Start two instances of the repo's sandbox with `devsandbox run --name`, and check `devsandbox service ls` shows one postgres and a redis per instance.",
-    ],
-  },
-  caches: {
-    summary: 'Package caches that survive rebuilds.',
-    goal: 'Keep package caches in my devsandbox sandboxes so rebuilds stop re-downloading dependencies.',
-    steps: [
-      'Find which package managers my sandboxes use and add them to `caches`, in a template every sandbox `extends` if there is one.',
-      'Keep each cache per instance (a bare name). Ask me before adding `scope = "global"`: a shared cache lets any sandbox using it put code in the others.',
-    ],
-    verify: [
-      'Existing instances now drift: list them with `devsandbox ps -a` and ask me before running `devsandbox rebuild` on each.',
-    ],
-  },
-  browsers: {
-    summary: "Browser tests that keep Chromium's sandbox.",
-    goal: "Make the browser tests of the repo you are in keep Chromium's sandbox wherever its devsandbox sandbox supports it.",
-    steps: [
-      'Find where the repo launches a browser. For Playwright, pass `chromiumSandbox: !!process.env.DEVSANDBOX_BROWSER_SANDBOX` and `executablePath: process.env.DEVSANDBOX_CHROME`.',
-      "Remove any hand-added `--no-sandbox` flag. Do not change the sandbox's `userns`.",
-    ],
-    verify: [
-      'Start an instance with `devsandbox run`, report its `browser sandbox:` line, then run the browser tests in the instance and report what happened.',
+      'Existing instances now drift: list them with `devsandbox ps -a` and ask me before running `devsandbox rebuild` on each. Then start an instance with `devsandbox run` and check `devsandbox service ls`.',
     ],
   },
   'port-a-devcontainer': {
@@ -68,15 +58,26 @@ export const AGENT_PROMPTS = {
     ],
     verify: ['Start an instance with `devsandbox run` and report any `warning:` lines.'],
   },
-  credentials: {
-    summary: 'gh, git push and sentry in a sandbox, tokens kept on the host.',
-    goal: 'Give the devsandbox sandbox of the repo you are in gh, git push and sentry, with the tokens kept on my host.',
+  github: {
+    summary: 'gh and git push in a sandbox, the token kept on the host.',
+    goal: 'Give the devsandbox sandbox of the repo you are in gh and git push, with the GitHub token kept on my host.',
     steps: [
-      'Add the features `ghcr.io/devsandboxes/features/gh:1` and `ghcr.io/devsandboxes/features/sentry:1` to that sandbox. Add no token, env var or mount for them.',
-      'Do not run `devsandbox login` yourself: ask me to run `devsandbox login github --feature ghcr.io/devsandboxes/features/gh:1` and `devsandbox login sentry --feature ghcr.io/devsandboxes/features/sentry:1 --org` followed by the Sentry org slug the repo uses (else ask me for it) on the host, adding `--profile` with the sandbox\'s profile if it has `profiles`, and wait until I have.',
+      'Add the feature `ghcr.io/devsandboxes/features/gh:1` to that sandbox, replacing `ghcr.io/devcontainers/features/github-cli` if it has it. Add no token, env var or mount for it. If the repo works across other repos of mine, ask me which before listing them in `access.github.repos`.',
+      "Do not run `devsandbox login` yourself: ask me to run `devsandbox login github --feature ghcr.io/devsandboxes/features/gh:1` on the host, adding `--profile` with the sandbox's profile if it has `profiles`, and wait until I have.",
     ],
     verify: [
-      'Start an instance with `devsandbox run`; if it asks to approve a claim, let me answer. Check `gh pr list` and `sentry issue list` work in it through `devsandbox exec`. Push only when I ask.',
+      'Start an instance with `devsandbox run`; if it asks to approve a claim, let me answer. Check `gh pr list` works in it through `devsandbox exec`. Push only when I ask.',
+    ],
+  },
+  'agent-secrets': {
+    summary: 'Claude Code in a sandbox, its login kept on the host.',
+    goal: 'Run Claude Code in the devsandbox sandbox of the repo you are in, with its login kept on my host.',
+    steps: [
+      'Add the feature `ghcr.io/devsandboxes/features/claude-code:1` to that sandbox. Remove any mount of a host `~/.claude`, any Claude Code install in its lifecycle commands, and any `BROWSER` it sets in `containerEnv`.',
+      'Do not log in yourself: tell me to either run `claude setup-token` then `devsandbox login anthropic` on the host, or run `/login` in Claude Code in the instance and confirm it on the host, and wait until I have.',
+    ],
+    verify: [
+      'Existing instances now drift: list them with `devsandbox ps -a` and ask me before running `devsandbox rebuild` on each. Then start an instance with `devsandbox run` and check `claude -p "say hi"` answers in it through `devsandbox exec`.',
     ],
   },
 } satisfies Record<string, AgentPromptSpec>;

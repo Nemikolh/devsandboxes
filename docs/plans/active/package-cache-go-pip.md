@@ -84,7 +84,7 @@ database for Go, the lockfile hashes or `--require-hashes` for pip).
 - Docs: `docs/architecture/daemon/package-cache.md` (the Wiring table,
   *What's kept*), `skills/config-toml-spec/SKILL.md` (the `caches`
   sentence listing what goes through the store),
-  `site/src/content/examples/caches.mdx` (the store bullet).
+  `site/src/content/docs/services-and-caches.mdx` (the store bullet).
   `docs/status.md`: the limitation line "The package cache serves npm …
   only" no longer names `go`.
 

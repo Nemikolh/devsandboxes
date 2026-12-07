@@ -1,0 +1,98 @@
+---
+title: GitHub & Git
+description: gh, git push and your ssh keys in a sandbox, with the token and keys kept on your host and writes fenced to the sandbox's own repos.
+eyebrow: SECURITY
+order: 4
+---
+
+import AgentPrompt from '../../../components/AgentPrompt.astro';
+import AgentPromptLink from '../../../components/AgentPromptLink.astro';
+
+An agent needs `gh` to open its PR, but a token in the container works for everything that runs there, on every repo it reaches. With the `gh` feature the sandbox holds a phantom token, and devsandbox, on your host, swaps in the real one on each call it allows.
+
+<AgentPromptLink />
+
+## Set up gh
+
+```toml title="devsandboxes.toml"
+[sandbox.web]
+folder = "../web"
+image = "node:22"
+features = { "ghcr.io/devsandboxes/features/gh:1" = {} }
+```
+
+Log in once, on the host:
+
+```bash
+devsandbox login github --feature ghcr.io/devsandboxes/features/gh:1
+```
+
+It opens GitHub's fine-grained token page with the permissions gh needs filled in. Pick the repos, create the token and paste it back. Before storing it, devsandbox shows what the feature may do with it and whose account it is. `--profile work` grants it to that [profile](/docs/profiles)'s instances only. Classic `ghp_` tokens are refused.
+
+```bash
+devsandbox run web --name fix-login
+devsandbox exec fix-login sh -c 'echo $GH_TOKEN'   # a phantom, not your token
+devsandbox exec fix-login gh pr list
+devsandbox exec fix-login git push                 # ssh remotes go over https too
+```
+
+## The repo fence
+
+gh writes only to the sandbox's own repos: its folders' git remotes, recorded at the first `run`, plus any in [`access.github.repos`](/docs/config#credentials-and-keys). A remote the sandbox adds later doesn't widen it.
+
+- Outside the fence, reads go without your token, so only public data comes back, and writes are refused.
+- Deploy keys, ssh and GPG keys, webhooks, invitations, runner tokens and secrets are refused whatever the scopes.
+- Moving a tag, deleting a branch or publishing a release through the API waits for you to approve it, in the dashboard, the desktop popup or with `devsandbox access approve <request>`.
+
+`access` narrows one sandbox further. Edits apply without a rebuild.
+
+```toml title="devsandboxes.toml"
+[sandbox.web.access.github]
+repos = ["acme/shared-lib"]                     # writable too
+scopes = ["repo.read", "pr.write", "git.push"]  # unset: all
+ask = ["pr.merge"]                              # waits for you each time
+```
+
+The fence stops the token, not the code: a push to a fenced repo still runs that repo's CI with its secrets.
+
+## git push
+
+- `git@github.com:` and `ssh://git@github.com/` remotes are rewritten to https and pushed with the phantom through devsandbox, Git LFS included.
+- Your host's git credential helpers don't reach the sandbox.
+- `run` and `start` warn about settings that would bypass devsandbox, like a `NO_PROXY` covering GitHub or a non-https remote.
+- An ssh host alias like `git@github-work:` isn't rewritten. Use the real host name.
+
+## Your ssh-agent
+
+The sandbox reaches your host's ssh-agent through a relay. Your keys never enter the container.
+
+Without the gh feature, the sandbox can use every key in the agent. With it, the sandbox gets no keys unless [`ssh-keys`](/docs/config#credentials-and-keys) names them, since a key could push over ssh past the fence:
+
+```toml title="devsandboxes.toml"
+[sandbox.web]
+folder = "../web"
+image = "node:22"
+features = { "ghcr.io/devsandboxes/features/gh:1" = {} }
+
+[[sandbox.web.ssh-keys]]
+key = "SHA256:2ZyzRs2gWx4/0yUFkO2pTWgXb7q3qZfxx1pR3QpHwEw"   # as `ssh-add -l` prints it
+destinations = ["git.corp.example"]
+
+[[sandbox.web.ssh-keys]]
+key = "SHA256:Hf6n1aGvbm0k8VZ2xqk7vC0kqNQ4tqz1dK5S3eWm9Yo"
+signing-only = true
+```
+
+- `destinations`: the key signs logins only to these hosts, checked against your host's `known_hosts`. A key with no `destinations`, or listing `github.com`, can push past the fence.
+- `signing-only`: the key signs git commits and nothing else.
+- A refused key shows as "agent refused operation" in the sandbox, with the reason in the dashboard's Inbox.
+
+gpg isn't forwarded: sign commits with an ssh key.
+
+## VS Code
+
+VS Code's attach hands a container your host's git logins and whole ssh-agent. For an instance with a credential claim, `devsandbox vscode` and the dashboard's `o` launch `code` with both switched off. That only reaches windows VS Code opens afterwards. When another VS Code window may still hold your logins (always assumed off Linux), the dashboard asks first and `devsandbox vscode` refuses until you close VS Code or pass `--allow-credential-leak`. A window already open on the same folder is reused as it is.
+
+## Agent instructions
+
+<AgentPrompt prompt="github" />

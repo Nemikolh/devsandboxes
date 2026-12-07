@@ -4,19 +4,13 @@
 // rendered client-side by `scripts/search.ts` from the templates below.
 import { getCollection } from 'astro:content';
 import { ArrowRight, BookOpen, Boxes, Braces, House, Search, X } from '@lucide/astro';
-import { sortExamples } from '../lib/examples';
 import { browseGroups, type SearchSection } from '../lib/search';
 
 const docs = (await getCollection('docs'))
   .sort((a, b) => a.data.order - b.data.order)
   .map((d) => ({ href: `/docs/${d.id}`, title: d.data.title, description: d.data.description }));
-const examples = sortExamples(await getCollection('examples')).map((e) => ({
-  href: `/examples/${e.id}`,
-  title: e.data.title,
-  description: e.data.description,
-}));
-const groups = browseGroups(docs, examples);
-const icons = { HOME: House, DOCS: BookOpen, REFERENCE: Braces, EXAMPLES: Boxes } satisfies Record<SearchSection, unknown>;
+const groups = browseGroups(docs);
+const icons = { HOME: House, DOCS: BookOpen, GUIDES: Boxes, REFERENCE: Braces } satisfies Record<SearchSection, unknown>;
 const sections = Object.keys(icons) as SearchSection[];
 let n = 0;
 ---

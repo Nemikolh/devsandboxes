@@ -1,0 +1,85 @@
+---
+title: Profiles, links & ports
+description: Keep work and personal apart across your sandboxes, and reach a sandbox from your desktop. Links open in the right browser, and ports forward when you ask.
+eyebrow: ADVANCED
+order: 7
+---
+
+## What profiles are for
+
+A profile is a side of your life a sandbox works for, like `work` and `personal`. Every instance is in one, and on your host its profile decides two things:
+
+- the browser a link from the sandbox opens in, so a work login lands in your work browser;
+- the credentials the instance gets, so a side project never holds your work GitHub token.
+
+Only you pick an instance's profile. The container doesn't know it and can't change it.
+
+```toml title="devsandboxes.toml"
+[profiles.work]
+[profiles.personal]
+
+[template.work]
+profiles = ["work"]
+
+[sandbox.api]
+extends = "work"
+folder = "../api"
+image = "node:22"
+
+[sandbox.blog]
+folder = "../blog"
+image = "node:22"
+profiles = ["personal", "work"]   # preferred first
+```
+
+A sandbox without `profiles` can be in any profile.
+
+```bash
+devsandbox run blog                  # personal: the last one picked, else the first
+devsandbox run blog --profile work
+devsandbox profile blog personal     # switch, nothing restarts (P in the dashboard)
+```
+
+### Browsers
+
+Each host maps a profile to the command that opens a URL in it, in `profiles.toml` next to devsandbox's state (`~/.local/share/devsandbox/` on Linux). A profile it doesn't list uses the system opener. Edits apply on the next link.
+
+```toml title="profiles.toml"
+[work]
+open = ["google-chrome", "--profile-directory=Profile 2"]
+
+[personal]
+open = ["firefox"]
+```
+
+### Credentials
+
+`--profile` on [`devsandbox login`](/docs/features#credential-claims) grants a credential to that profile's instances only. Without it, every profile gets it. One credential per profile:
+
+```bash
+devsandbox login github --feature ghcr.io/devsandboxes/features/gh:1 --profile work
+devsandbox login github-personal --feature ghcr.io/devsandboxes/features/gh:1 --profile personal
+```
+
+[`access.<kind>.credential`](/docs/config#credentials-and-keys) pins a sandbox to one credential, whatever its profile.
+
+## Links open on your desktop
+
+`xdg-open`, `$BROWSER` and CLI logins in a sandbox open `http(s)` links in your host's browser, in the instance's profile. A `localhost` URL or an OAuth callback gets a port forward first, so a CLI's browser login works. Scripts call `devsbd open <url>`.
+
+## Port forwarding
+
+An agent started a dev server on port 3000 in instance `api`, and you want it in your browser. `devsandbox port` forwards it on demand, with nothing published and nothing restarted:
+
+```bash
+devsandbox port api 3000                        # http://localhost:3000
+devsandbox port api 8080:3000                   # host :8080 to api's :3000
+devsandbox port api --service postgres 5432     # a service api uses
+devsandbox port my-server/web 3000              # an instance on another machine
+```
+
+- `devsandbox port` forwards until Ctrl-C. In the dashboard, `p` adds a forward that lasts until you stop it.
+- [`forwardPorts`](/docs/config#implemented-devcontainer-properties) `= [3000]` forwards a port whenever the instance runs.
+- A server listening on the container's `127.0.0.1` is reachable too.
+- A host port already taken moves to the next free one, and the printed line says which.
+- Unix hosts, TCP only.

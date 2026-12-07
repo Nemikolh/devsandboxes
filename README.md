@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="https://devsandboxes.com/docs/quick-start"><img src="https://img.shields.io/badge/Get_started-devsandboxes.com-a9f36d?style=for-the-badge&labelColor=112014" alt="Get started at devsandboxes.com"></a>
-  <a href="https://devsandboxes.com/examples"><img src="https://img.shields.io/badge/Examples-browse-91e6e8?style=for-the-badge&labelColor=112014" alt="Examples"></a>
+  <a href="https://devsandboxes.com/docs/security/github"><img src="https://img.shields.io/badge/Guides-browse-91e6e8?style=for-the-badge&labelColor=112014" alt="Guides"></a>
   <a href="https://www.npmjs.com/package/devsandboxes"><img src="https://img.shields.io/npm/v/devsandboxes?style=for-the-badge&labelColor=112014&color=a9f36d" alt="npm version"></a>
 </p>
 
@@ -69,7 +69,7 @@ devsandbox login github --feature ghcr.io/devsandboxes/features/gh:1
 devsandbox exec web gh pr list     # works, with no token in the container
 ```
 
-Walkthrough: [gh and sentry without a token](https://devsandboxes.com/examples/credentials). Commands and files: [`docs/reference/credentials-cli.md`](docs/reference/credentials-cli.md).
+Walkthrough: [GitHub & Git](https://devsandboxes.com/docs/security/github). Commands and files: [`docs/reference/credentials-cli.md`](docs/reference/credentials-cli.md).
 
 ## Automations
 

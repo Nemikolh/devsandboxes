@@ -3,8 +3,7 @@
 // (only in `data-copy-text`, which Pagefind doesn't index): readers paste it,
 // they don't edit it, since the prompt has the agent work out the specifics.
 import { Bot, BookOpen, ArrowUpRight } from '@lucide/astro';
-import { AGENT_PROMPTS, type AgentPromptId } from '../lib/agent-prompts';
-import { buildAgentPrompt, SKILLS_URL } from '../lib/examples';
+import { AGENT_PROMPTS, buildAgentPrompt, SKILLS_URL, type AgentPromptId } from '../lib/agent-prompts';
 
 interface Props {
   prompt: AgentPromptId;

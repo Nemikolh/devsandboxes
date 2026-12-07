@@ -1,0 +1,115 @@
+---
+title: Features
+description: devcontainer Features that do more under devsandbox. They can hold a credential on your host, keep their tool current without a rebuild, and open an endpoint to the host.
+eyebrow: ADVANCED
+order: 6
+---
+
+`features` takes any devcontainer Feature, as in a `devcontainer.json`. devsandbox also reads a `customizations.devsandbox` block that other tools ignore. In it, a feature can claim a credential, declare an update for its tool, and declare endpoints.
+
+## Ours
+
+Published from [devsandboxes/features](https://github.com/devsandboxes/features) as `ghcr.io/devsandboxes/features/<id>`:
+
+| Feature | What it gives | Credential | Updated |
+| --- | --- | --- | --- |
+| `gh:1` | GitHub CLI, writes fenced to the sandbox's repos ([GitHub & Git](/docs/security/github)) | `github` | weekly |
+| `sentry:1` | Sentry's CLI, limited to the orgs you allow | `sentry` | weekly |
+| `claude-code:1` | Claude Code, one config dir per instance ([Agent secrets](/docs/security/agent-secrets)) | `anthropic` | baked in the image |
+| `zidane:2` | the zidane agent TUI, its config and state kept across instances | none | weekly |
+
+```toml title="devsandboxes.toml"
+[sandbox.web]
+folder = "../web"
+image = "node:22"
+
+[sandbox.web.features]
+"ghcr.io/devsandboxes/features/gh:1" = {}
+"ghcr.io/devsandboxes/features/sentry:1" = {}
+"ghcr.io/devsandboxes/features/claude-code:1" = { version = "stable" }
+```
+
+## Credential claims
+
+A claim names the hosts the feature's tool talks to, where its token goes in a request, and which calls each scope covers. The sandbox gets a phantom token. The host daemon swaps in the real credential, kept on your host, on each call the claim and the sandbox's [`access`](/docs/config#credentials-and-keys) allow.
+
+```bash
+devsandbox login sentry --feature ghcr.io/devsandboxes/features/sentry:1 --org my-org
+devsandbox access ls              # credentials, approved claim versions, instances using them
+devsandbox access revoke sentry   # drop it from your host
+```
+
+- `login` stores the credential on your host and approves the feature's claim. `sentry` opens Sentry's own login page and waits for you to approve it there. `--org`, repeatable, names the orgs sandboxes may reach, and calls naming another one are refused.
+- With no credential stored, `run` warns and wires the claim anyway, so you can log in later without a rebuild.
+- A new feature release that changes its claim shows the change on `run` and asks you to approve it. Off a terminal (`-d`, `--json`, the dashboard, `rebuild`) the run is refused and names `devsandbox access approve <credential>`. A release that leaves the claim alone doesn't ask, and instances on an older approved version keep working.
+- Built-in claims, like `anthropic`, ship with devsandbox and never ask.
+
+`access` narrows one sandbox without a rebuild:
+
+```toml title="devsandboxes.toml"
+[sandbox.web.access.sentry]
+orgs = ["my-org"]
+credential = "sentry-work"   # a stored credential other than the profile's
+```
+
+## Updates
+
+A feature can install its tool in a shared directory that every sandbox mounts read-only, and declare an update that refreshes it. The host daemon runs each update once its interval has passed, weekly unless the feature says otherwise, in a throwaway container. One update reaches every sandbox without a rebuild, and no sandbox can swap the tool the others run.
+
+```bash
+devsandbox update gh            # now
+devsandbox update gh 2.60.0     # pin a version, or roll back
+```
+
+[`[updates]`](/docs/config#updates-updates) changes an interval for the whole config dir. `"never"` stops the schedule, and `devsandbox update` still works.
+
+```toml title="devsandboxes.toml"
+[updates]
+gh = "1d"
+zidane = "never"
+```
+
+A failed update is retried after 6 hours, and the first failure in a row lands in the dashboard's Inbox. `devsandbox update` doesn't run on Apple `container`.
+
+## Endpoints
+
+A feature can declare an endpoint: a socket in the container, or a command run per connection. `devsandbox endpoint` pipes your stdin and stdout to it, like `ssh -W`, so an editor or a script on the host can drive the tool. claude-code's `claude` endpoint runs `claude -p` with stream-json in and out:
+
+```bash
+devsandbox endpoint fix-login claude
+devsandbox endpoint --listen /tmp/claude.sock fix-login claude   # serve it on a unix socket instead
+```
+
+## Order and mounts
+
+- On each lifecycle hook, every feature's command runs before the sandbox's own, features in install order.
+- `${instance}` in a feature's mount source gives each instance its own directory, which `rm` deletes. A missing source under `${sharedVolumes}` is created.
+- A sandbox mount on the same target replaces the feature's.
+
+## Writing one
+
+The `customizations.devsandbox` block takes `credentials`, `updates` and `endpoints`. An update names a mount of the feature under `${sharedVolumes}` and the command, run in the feature's image, that refreshes it:
+
+```json title="devcontainer-feature.json"
+{
+  "id": "mytool",
+  "version": "1.0.0",
+  "mounts": [
+    { "type": "bind", "source": "${sharedVolumes}/mytool-bin", "target": "/var/lib/devsandbox/mytool/bin" }
+  ],
+  "customizations": {
+    "devsandbox": {
+      "updates": [
+        {
+          "name": "mytool",
+          "mount": "/var/lib/devsandbox/mytool/bin",
+          "command": ["/usr/local/lib/mytool/update", "/var/lib/devsandbox/mytool/bin"],
+          "every": "1d"
+        }
+      ]
+    }
+  }
+}
+```
+
+A claim is data only and can't run anything on your host. The [gh](https://github.com/devsandboxes/features/tree/main/src/gh) and [sentry](https://github.com/devsandboxes/features/tree/main/src/sentry) features are complete examples.

@@ -1,0 +1,69 @@
+---
+title: Services & caches
+description: Give each instance its own Redis and every sandbox one shared Postgres, and stop rebuilds from downloading the same packages again.
+eyebrow: ADVANCED
+order: 8
+---
+
+import AgentPrompt from '../../components/AgentPrompt.astro';
+import AgentPromptLink from '../../components/AgentPromptLink.astro';
+
+Parallel agents on one database step on each other. Some services should belong to one instance and be free to wreck, others are one shared dev database. And each new container starts with an empty package cache.
+
+<AgentPromptLink />
+
+## Config
+
+```toml title="devsandboxes.toml"
+[services.postgres]
+image = "postgres:16"
+scope = "global"                       # one for the whole config root
+env = { POSTGRES_PASSWORD = "postgres" }
+ports = ["127.0.0.1:5432:5432"]        # optional: reach it from the host
+
+[services.redis]
+image = "redis:7"                      # no scope: one per instance
+
+[template.base]
+image = "node:22"
+services = ["postgres", "redis"]
+caches = ["npm"]                       # each instance keeps its own npm cache
+containerEnv = { DATABASE_URL = "postgres://postgres:postgres@postgres:5432/postgres", REDIS_URL = "redis://redis:6379" }
+postCreateCommand = "npm install"
+
+[sandbox.api]
+extends = "base"
+folder = "../api"
+
+[sandbox.web]
+extends = "base"
+folder = "../web"
+```
+
+```bash
+devsandbox run api                     # starts postgres, then api with its own redis
+devsandbox run api --name fix-login    # its own redis, the same postgres
+devsandbox service ls
+devsandbox rebuild api                 # npm install, served from the cache
+```
+
+## Services
+
+A service without `scope` is isolated: one container per instance, on a network of its own. `scope = "global"` makes one container shared by every sandbox that lists it. Both answer to the service's name.
+
+- Isolated services follow their instance through `stop`, `start` and `rm`. Give them no host `ports`, since a second instance would collide. Use [`devsandbox port`](/docs/profiles#port-forwarding) instead.
+- A global service keeps running for the others. `devsandbox gc` removes it once no instance uses it.
+- `devsandbox service rebuild postgres` applies config changes and rewires running sandboxes in place. The data lives in the container, so keep a way to re-seed.
+
+## Caches
+
+Each name in `caches` gives every instance its own cache directory, kept across `rebuild` and deleted on `rm`.
+
+- Valid names are `pnpm`, `cargo`, `npm`, `yarn`, `go` and `pip`. Each sets the tool's env vars to its mount.
+- With `pnpm`, `npm`, `yarn` or `cargo`, downloads also go through a store on your machine that only devsandbox writes, so a new instance installs packages another one already fetched without downloading them again.
+- `{ name = "npm", scope = "global" }` shares one cache with every sandbox of the config dir that lists it the same way, so a new instance starts warm. Any of them can also put code in it that runs in all the others, which is why `run` warns each time. Share one only between sandboxes you trust equally.
+- A shared cache is a directory in `shared-volumes/`. `rm` and `gc` leave it alone: delete it to start over.
+
+## Agent instructions
+
+<AgentPrompt prompt="services-and-caches" />

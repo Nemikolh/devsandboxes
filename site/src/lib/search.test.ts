@@ -16,17 +16,21 @@ describe('searchSection', () => {
     expect(searchSection('/docs/quick-start/')).toBe('DOCS');
     expect(searchSection('/docs/config')).toBe('REFERENCE');
     expect(searchSection('/docs/node-api/')).toBe('REFERENCE');
-    expect(searchSection('/examples')).toBe('EXAMPLES');
-    expect(searchSection('/examples/caches/')).toBe('EXAMPLES');
+    expect(searchSection('/docs/features')).toBe('GUIDES');
+    expect(searchSection('/docs/security/github/')).toBe('GUIDES');
   });
 });
 
 describe('browseGroups', () => {
-  it('groups docs, reference and examples in sidebar order', () => {
-    const groups = browseGroups([{ href: '/docs/a', title: 'A', description: '' }], [{ href: '/examples/x', title: 'X', description: '' }]);
-    expect(groups.map((g) => g.label)).toEqual(['DOCS', 'REFERENCE', 'EXAMPLES']);
-    expect(groups[1]?.items.map((i) => i.href)).toEqual(['/docs/config', '/docs/node-api']);
-    expect(groups[2]?.items.map((i) => i.href)).toEqual(['/examples', '/examples/x']);
+  it('splits docs from guides, then the references, in sidebar order', () => {
+    const groups = browseGroups([
+      { href: '/docs/a', title: 'A', description: '' },
+      { href: '/docs/features', title: 'Features', description: '' },
+    ]);
+    expect(groups.map((g) => g.label)).toEqual(['DOCS', 'GUIDES', 'REFERENCE']);
+    expect(groups[0]?.items.map((i) => i.href)).toEqual(['/docs/a']);
+    expect(groups[1]?.items.map((i) => i.href)).toEqual(['/docs/features']);
+    expect(groups[2]?.items.map((i) => i.href)).toEqual(['/docs/config', '/docs/node-api']);
   });
 });
 
@@ -67,7 +71,7 @@ describe('isApplePlatform', () => {
 describe('siteHref', () => {
   it('drops the directory slash, keeps the anchor', () => {
     expect(siteHref('/docs/config/#worktree-link')).toBe('/docs/config#worktree-link');
-    expect(siteHref('/examples/')).toBe('/examples');
+    expect(siteHref('/docs/features/')).toBe('/docs/features');
     expect(siteHref('/')).toBe('/');
   });
 });
@@ -93,7 +97,7 @@ describe('toHit', () => {
     });
   });
   it('falls back to the page and a path-derived section', () => {
-    const hit = toHit({ url: '/examples/caches/', excerpt: 'x', meta: { title: 'Caches' } });
-    expect(hit).toEqual({ href: '/examples/caches', title: 'Caches', excerpt: 'x', section: 'EXAMPLES' });
+    const hit = toHit({ url: '/docs/services-and-caches/', excerpt: 'x', meta: { title: 'Caches' } });
+    expect(hit).toEqual({ href: '/docs/services-and-caches', title: 'Caches', excerpt: 'x', section: 'GUIDES' });
   });
 });

@@ -1,21 +1,14 @@
 ---
 // Prev/next cards for the current page, from the one reading order in
-// `nav.ts` (docs → references → examples index → examples → changelog).
+// `nav.ts` (docs and guides → references → changelog).
 import { getCollection } from 'astro:content';
 import { ArrowLeft, ArrowRight } from '@lucide/astro';
-import { sortExamples } from '../lib/examples';
-import { pagerKicker, readingNeighbors, readingOrder } from '../lib/nav';
+import { readingNeighbors, readingOrder } from '../lib/nav';
 
 const docs = (await getCollection('docs'))
   .sort((a, b) => a.data.order - b.data.order)
-  .map((e) => ({ href: `/docs/${e.id}`, title: e.data.title, description: e.data.description, kind: 'docs' as const }));
-const examples = sortExamples(await getCollection('examples')).map((e) => ({
-  href: `/examples/${e.id}`,
-  title: e.data.title,
-  description: e.data.description,
-  kind: 'example' as const,
-}));
-const { prev, next } = readingNeighbors(readingOrder(docs, examples), Astro.url.pathname);
+  .map((e) => ({ href: `/docs/${e.id}`, title: e.data.title, description: e.data.description }));
+const { prev, next } = readingNeighbors(readingOrder(docs), Astro.url.pathname);
 ---
 
 {
@@ -24,7 +17,7 @@ const { prev, next } = readingNeighbors(readingOrder(docs, examples), Astro.url.
       {prev && (
         <a class="next-page pager-prev" href={prev.href} rel="prev">
           <span>
-            <ArrowLeft size={13} aria-hidden="true" /> {pagerKicker(prev, 'prev')}
+            <ArrowLeft size={13} aria-hidden="true" /> PREVIOUS
           </span>
           <strong>{prev.title}</strong>
           <small>{prev.description}</small>
@@ -33,7 +26,7 @@ const { prev, next } = readingNeighbors(readingOrder(docs, examples), Astro.url.
       {next && (
         <a class="next-page pager-next" href={next.href} rel="next">
           <span>
-            {pagerKicker(next, 'next')} <ArrowRight size={13} aria-hidden="true" />
+            UP NEXT <ArrowRight size={13} aria-hidden="true" />
           </span>
           <strong>{next.title}</strong>
           <small>{next.description}</small>

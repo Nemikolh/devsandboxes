@@ -1,16 +1,12 @@
 ---
 title: Port a devcontainer.json
 description: Turn an existing devcontainer.json into a devsandbox config.
-order: 7
-icon: file-code
-tags: [devcontainers, migration]
-related: [services, caches, parallel-agents]
+eyebrow: ADVANCED
+order: 9
 ---
 
 import AgentPrompt from '../../components/AgentPrompt.astro';
 import AgentPromptLink from '../../components/AgentPromptLink.astro';
-
-## The problem
 
 Your repo already has a `.devcontainer/devcontainer.json`. `devsandboxes.toml` uses the same property names in TOML, so most of it moves over line by line. `folder` says which repo the sandbox is for, and compose services become `[services.*]`.
 
@@ -71,7 +67,7 @@ devsandbox never reads the `devcontainer.json`. `ls` errors on unknown keys and 
 | `runArgs`, `capAdd`, `securityOpt` | none | ignored |
 | `dockerComposeFile`, `service` | `[services.*]` + `services` | error |
 
-Other properties carry over as they are. The full list is in the [config reference](/docs/config#implemented-devcontainer-properties). Compose services become [services](/examples/services) the sandbox reaches by name.
+Other properties carry over as they are. The full list is in the [config reference](/docs/config#implemented-devcontainer-properties). Compose services become [services](/docs/services-and-caches#services) the sandbox reaches by name.
 
 ## Agent instructions
 
