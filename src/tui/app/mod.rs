@@ -117,6 +117,7 @@ pub struct App {
     pub dir: PathBuf,
     pub tab: Tab,
     selected: [usize; 5],
+    table_offsets: [Cell<usize>; 5],
     collapsed: BTreeSet<String>,
     expanded_procs: BTreeSet<String>,
     pub procs: BTreeMap<String, ProcState>,
@@ -184,6 +185,7 @@ impl App {
             dir,
             tab: Tab::Instances,
             selected: [0; 5],
+            table_offsets: Default::default(),
             collapsed: BTreeSet::new(),
             expanded_procs: BTreeSet::new(),
             procs: BTreeMap::new(),
@@ -285,6 +287,14 @@ impl App {
 
     pub fn selected(&self) -> usize {
         self.selected[self.tab.index()]
+    }
+
+    pub fn table_offset(&self) -> usize {
+        self.table_offsets[self.tab.index()].get()
+    }
+
+    pub fn set_table_offset(&self, offset: usize) {
+        self.table_offsets[self.tab.index()].set(offset);
     }
 
     fn row_count(&self) -> usize {

@@ -388,8 +388,7 @@ fn draw_services_table(
         .column_spacing(1)
         .row_highlight_style(Style::default().fg(SELECTION).add_modifier(Modifier::BOLD));
 
-    let mut state = TableState::default().with_selected(Some(app.selected()));
-    frame.render_stateful_widget(table, area, &mut state);
+    render_table(frame, app, table, rows.len(), area, dash_border_style(term_focused));
 }
 
 fn service_row(r: &ServiceRow) -> Row<'_> {
@@ -595,8 +594,7 @@ fn draw_ports_table(
         .column_spacing(1)
         .row_highlight_style(Style::default().fg(SELECTION).add_modifier(Modifier::BOLD));
 
-    let mut state = TableState::default().with_selected(Some(app.selected()));
-    frame.render_stateful_widget(table, area, &mut state);
+    render_table(frame, app, table, rows.len(), area, dash_border_style(term_focused));
 }
 
 fn port_row(r: &PortRow, show_machine: bool) -> Row<'_> {
@@ -672,6 +670,7 @@ fn draw_machines_table(frame: &mut Frame, app: &App, area: Rect, term_focused: b
     ];
     let header = Row::new(["NAME", "TARGET", "STATE", "AGENT", "VERSION", "CAPACITY"].map(Cell::from))
         .style(Style::default().add_modifier(Modifier::DIM));
+    let len = app.machines.len();
     let rows: Vec<Row> = app.machines.iter().map(machine_row).collect();
     let block = Block::default()
         .borders(Borders::ALL)
@@ -682,8 +681,26 @@ fn draw_machines_table(frame: &mut Frame, app: &App, area: Rect, term_focused: b
         .block(block)
         .column_spacing(1)
         .row_highlight_style(Style::default().fg(SELECTION).add_modifier(Modifier::BOLD));
-    let mut state = TableState::default().with_selected(Some(app.selected()));
+    render_table(frame, app, table, len, area, dash_border_style(term_focused));
+}
+
+fn render_table(frame: &mut Frame, app: &App, table: Table, len: usize, area: Rect, border: Style) {
+    let body = Block::bordered().inner(area);
+    let fit = usize::from(body.height.saturating_sub(1)).max(1);
+    let offset = scroll_offset(app.table_offset(), app.selected(), len, fit);
+    app.set_table_offset(offset);
+    let mut state = TableState::default().with_offset(offset).with_selected(Some(app.selected()));
     frame.render_stateful_widget(table, area, &mut state);
+    if body.height < 3 {
+        return;
+    }
+    let x = area.right() - 1;
+    if offset > 0 {
+        frame.buffer_mut().set_string(x, body.y + 1, "▲", border);
+    }
+    if offset + fit < len {
+        frame.buffer_mut().set_string(x, body.bottom() - 1, "▼", border);
+    }
 }
 
 fn capacity_text(c: Option<&crate::serve::capacity::Capacity>) -> String {
@@ -908,7 +925,10 @@ fn card_lines(t: &Thread, width: usize, selected: bool, focused: bool, now: u64,
 }
 
 fn card_offset(prev: usize, selected: usize, len: usize, height: usize) -> usize {
-    let fit = ((height + 1) / CARD_ROWS).max(1);
+    scroll_offset(prev, selected, len, ((height + 1) / CARD_ROWS).max(1))
+}
+
+fn scroll_offset(prev: usize, selected: usize, len: usize, fit: usize) -> usize {
     let mut off = prev.min(len.saturating_sub(fit));
     if selected < off {
         off = selected;
@@ -1664,8 +1684,7 @@ fn draw_tree(
             Style::default().fg(SELECTION).add_modifier(Modifier::BOLD),
         );
 
-    let mut state = TableState::default().with_selected(Some(app.selected()));
-    frame.render_stateful_widget(table, area, &mut state);
+    render_table(frame, app, table, nodes.len(), area, dash_border_style(term_focused));
 }
 
 fn node_machine(snapshot: &Snapshot, node: Node) -> Option<String> {
@@ -2872,6 +2891,37 @@ mod tests {
             no_runtime: false,
         });
         app
+    }
+
+    #[test]
+    fn the_table_scrolls_back_only_at_its_top_edge_and_marks_hidden_rows() {
+        let names: Vec<String> = (0..40).map(|i| format!("i{i}")).collect();
+        let mut app = phase_app(names.iter().map(|n| (n.as_str(), running(), None)).collect());
+        let screen = render(&app, 140, 30);
+        assert!(!screen.contains('▲') && screen.contains('▼'), "{screen}");
+        while app.table_offset() == 0 {
+            app.on_key(KeyEvent::from(KeyCode::Down));
+            render(&app, 140, 30);
+        }
+        let offset = app.table_offset();
+        app.on_key(KeyEvent::from(KeyCode::Up));
+        let screen = render(&app, 140, 30);
+        assert_eq!(app.table_offset(), offset, "one step up stays put");
+        assert!(screen.contains('▲') && screen.contains('▼'), "{screen}");
+        for _ in 0..app.selected() - offset {
+            app.on_key(KeyEvent::from(KeyCode::Up));
+            render(&app, 140, 30);
+        }
+        assert_eq!(app.table_offset(), offset);
+        app.on_key(KeyEvent::from(KeyCode::Up));
+        render(&app, 140, 30);
+        assert_eq!(app.table_offset(), offset - 1, "scrolls once past the top row");
+        for _ in 0..names.len() {
+            app.on_key(KeyEvent::from(KeyCode::Down));
+            render(&app, 140, 30);
+        }
+        let screen = render(&app, 140, 30);
+        assert!(screen.contains('▲') && !screen.contains('▼'), "{screen}");
     }
 
     #[test]

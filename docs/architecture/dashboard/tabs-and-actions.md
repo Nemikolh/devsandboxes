@@ -112,6 +112,11 @@ says nothing about the runtime), then
 counting the rows (a machine's included) with an un-acked identity note.
 `U` opens the offer ([Identity modals](#identity-modals)).
 
+The Instances, Services, Ports and Machines tables keep a scroll offset
+per tab (`App::table_offset`), moved only when the selection leaves the
+visible rows (`ui.rs` `render_table`, `scroll_offset`), and mark rows
+hidden above or below with `▲`/`▼` on the right border.
+
 ## Process layer
 
 `→`/`space` on an instance expands its processes. `poll.rs` asks the
