@@ -361,6 +361,9 @@ pub enum Login {
         broad: bool,
     },
     GithubAppManifest {},
+    OpenaiDevice {
+        page: String,
+    },
 }
 
 impl Login {
@@ -697,7 +700,9 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
 
     let rewrite = rewrite(field(obj, "rewrite")?.unwrap_or_default(), mode)?;
     let tokens = tokens(field(obj, "tokens")?, &inject)?;
-    let login = login(field(obj, "login")?, &inject, tokens.as_ref())?;
+    let brokered = brokered(field(obj, "brokered")?, &upstreams)?;
+    let parts = Parts { builtin, brokered: brokered.as_ref(), upstreams: &upstreams };
+    let login = login(field(obj, "login")?, &inject, tokens.as_ref(), &parts)?;
     let check = match field::<String>(obj, "check")? {
         None => None,
         Some(raw) => Some(check_route(&raw).context("`check`")?),
@@ -737,7 +742,6 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     let fence = fence(field(obj, "fence")?.unwrap_or_default())?;
     let lfs = lfs(field(obj, "lfs")?, mode, git.as_ref(), &scopes)?;
     let orgs = orgs(field(obj, "orgs")?, &scopes)?;
-    let brokered = brokered(field(obj, "brokered")?, &upstreams)?;
     let browser_refused = browser_refused(field(obj, "browserRefused")?, &upstreams, brokered.as_ref())?;
 
     Ok(Claim {
@@ -1307,7 +1311,13 @@ fn rewrite(raw: Vec<RawRewrite>, mode: Mode) -> Result<Vec<Rewrite>> {
     Ok(out)
 }
 
-fn login(raw: Option<Vec<Login>>, inject: &[Slot], tokens: Option<&Tokens>) -> Result<Vec<Login>> {
+struct Parts<'a> {
+    builtin: bool,
+    brokered: Option<&'a Brokered>,
+    upstreams: &'a [Upstream],
+}
+
+fn login(raw: Option<Vec<Login>>, inject: &[Slot], tokens: Option<&Tokens>, parts: &Parts<'_>) -> Result<Vec<Login>> {
     let mut raw = match (raw, inject.is_empty()) {
         (None, true) => return Ok(Vec::new()),
         (Some(_), true) => bail!("`login` without an `inject` slot: there is no secret to get"),
@@ -1350,6 +1360,18 @@ fn login(raw: Option<Vec<Login>>, inject: &[Slot], tokens: Option<&Tokens>) -> R
                 check_https_url(token_url).with_context(|| format!("{}: `tokenUrl`", at()))?;
             }
             Login::GithubAppManifest {} => {}
+            Login::OpenaiDevice { page } => {
+                if !parts.builtin {
+                    bail!("{}: `openai-device` is for a built-in claim: OpenAI's device login, run on the home", at());
+                }
+                if parts.brokered.is_none_or(|b| b.device.is_none()) {
+                    bail!("{}: `openai-device` runs the claim's `brokered.device` login: the claim has none", at());
+                }
+                if raw.iter().any(|o| matches!(o, Login::Device { broad: false, .. })) {
+                    bail!("{}: `openai-device` and a `device` login are both `--method device`: list one", at());
+                }
+                check_auth_url(page, parts.upstreams).with_context(|| format!("{}: `page`", at()))?;
+            }
         }
     }
     raw.sort();
@@ -2733,6 +2755,61 @@ mod tests {
         shared["brokered"]["device"]["redirectUri"] = shared["brokered"]["redirectUri"].clone();
         let e = err(shared);
         assert!(e.contains("`brokered.device.redirectUri` is the browser login's `redirectUri` too"), "{e}");
+    }
+
+    fn openai_device(page: &str) -> Value {
+        json!({ "method": "openai-device", "page": page })
+    }
+
+    #[test]
+    fn an_openai_device_login_runs_the_brokered_device_login_and_names_its_page() {
+        let mut v = device_only(|_| {});
+        v["login"] = json!([openai_device("https://auth.example.com/codex/device")]);
+        let c = parse_builtin("example", &v).unwrap();
+        assert_eq!(c.pinned.login, [Login::OpenaiDevice { page: "https://auth.example.com/codex/device".into() }]);
+        assert!(c.canonical().contains(r#""login":[{"method":"openai-device","page":"https://auth.example.com/codex/device"}]"#), "{}", c.canonical());
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
+        let paste = parse_builtin("example", &device_only(|_| {})).unwrap();
+        assert_ne!(c.version(), paste.version(), "the login is pinned");
+        let mut other_page = v.clone();
+        other_page["login"] = json!([openai_device("https://auth.example.com/device")]);
+        assert_ne!(parse_builtin("example", &other_page).unwrap().version(), c.version(), "and so is its page");
+        let mut both = v.clone();
+        both["login"] = json!([{ "method": "paste" }, openai_device("https://auth.example.com/codex/device")]);
+        assert_eq!(parse_builtin("example", &both).unwrap().pinned.login.len(), 2);
+    }
+
+    #[test]
+    fn an_openai_device_login_is_a_builtins_with_a_brokered_device_and_a_page_on_an_auth_host() {
+        let err = |v: Value| format!("{:#}", parse_builtin("example", &v).unwrap_err());
+        let with_login = |mut v: Value, login: Value| {
+            v["login"] = login;
+            v
+        };
+        let page = || openai_device("https://auth.example.com/codex/device");
+        let mut feature = with_auth_host();
+        feature["login"] = json!([page()]);
+        assert_err_of("example", feature, "`login[0]`: `openai-device` is for a built-in claim");
+        let browser_only = with_login(with_brokered("hold", json!(60)), json!([page()]));
+        assert!(err(browser_only).contains("`login[0]`: `openai-device` runs the claim's `brokered.device` login: the claim has none"));
+        let mut unbrokered = with_auth_host();
+        unbrokered.as_object_mut().unwrap().remove("phantom");
+        assert!(err(with_login(unbrokered, json!([page()]))).contains("the claim has none"));
+        let device = json!({ "method": "device", "clientId": "c", "deviceUrl": "https://auth.example.com/d", "tokenUrl": "https://auth.example.com/t" });
+        let e = err(with_login(device_only(|_| {}), json!([device, page()])));
+        assert!(e.contains("`login[1]`: `openai-device` and a `device` login are both `--method device`"), "{e}");
+        let e = err(with_login(device_only(|_| {}), json!([page(), page()])));
+        assert!(e.contains("`login[1]`: the same method twice"), "{e}");
+        for (bad, want) in [
+            ("http://auth.example.com/codex/device", "isn't an https URL"),
+            ("https://api.example.com/codex/device", "`api.example.com` isn't one of the claim's `auth` upstreams"),
+            ("https://auth.example.com/codex/device?x=1", "has a query or fragment"),
+        ] {
+            let e = err(with_login(device_only(|_| {}), json!([openai_device(bad)])));
+            assert!(e.contains("`login[0]`: `page`") && e.contains(want), "{bad}: {e}");
+        }
+        let e = err(with_login(device_only(|_| {}), json!([{ "method": "openai-device" }])));
+        assert!(e.contains("missing field `page`"), "{e}");
     }
 
     #[test]

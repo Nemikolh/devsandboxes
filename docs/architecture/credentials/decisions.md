@@ -185,6 +185,11 @@ devsandbox ships when the versions match; an instance pinned to a
 version that is neither (it ran on an older devsandbox, no credential
 resolved then) is refused, naming `devsandbox rebuild <instance>`,
 which pins and records the shipped version.
+One login is code per provider: `openai-device` (`chatgpt`'s), OpenAI's
+device login on the home, a built-in's only. It names only its sign-in
+page; it runs the claim's `brokered.device`, `clientId`, `token` and
+encodings, so the home and a sandbox's brokered login call the same
+endpoints from one copy.
 
 - Why: two agents in one sandbox (Claude Code and zidane) would both
   claim the provider's model host in intercept mode, which `run` refuses
@@ -200,14 +205,22 @@ which pins and records the shipped version.
   values (a leak detector, a pasted token's check) must exclude the
   phantom table first, or it flags every phantom. `chatgpt`'s,
   `dsbx_chatgpt_`, keeps to base64url's alphabet: a JWT phantom carries
-  the plain phantom as its signature segment.
+  the plain phantom as its signature segment. OpenAI's device login
+  isn't RFC 8628 (a handle polled in JSON, pending as a 403 or 404, a
+  code and verifier the provider makes, exchanged with a fixed callback),
+  so `device` can't describe it.
 - Rejected: agent features owning provider claims (each would claim the
   same host, and each feature's copy would be one more version to
   approve); base-URL mode (any `ANTHROPIC_BASE_URL` off
   `api.anthropic.com` turns off Claude Code's first-party features,
   Remote Control among them, and its OAuth URLs can't be pointed
-  elsewhere); a provider's login as code per tool (a claim is data, so a
-  release changing it changes its version); a phantom per wiring (one
+  elsewhere); a provider's login as code per tool beyond OpenAI's device
+  login (a claim is data, so a release changing it changes its version);
+  `openai-device` carrying its own endpoints and client id (a second
+  copy of the brokered ones, free to drift from what the broker checks);
+  OpenAI's browser login on the home (a fixed loopback port, not wanted
+  while the device login covers it); pasting its access token on the
+  home (it lasts hours and nothing renews it); a phantom per wiring (one
   credential would have several phantoms in one instance, and the prefix
   each tool needs would be the wiring's to pick); pinned fields in a
   wiring (a feature could then change what the home enforces); `git`
@@ -220,7 +233,7 @@ which pins and records the shipped version.
   version drift as config drift (`commands::drift_decision` compares
   config and build hashes; a rebuild is the one path that re-pins).
 - Code: `credentials::builtin::by_kind`, `src/credentials/builtin/anthropic.json`,
-  `src/credentials/builtin/chatgpt.json`,
+  `src/credentials/builtin/chatgpt.json`, `credentials::oauth::openai_device`,
   `credentials::claim::parse`, `credentials::instance::select`,
   `credentials::home::record_builtin`, `broker::policy::steps`,
   `broker::anthropic_claim`, `broker::chatgpt_claim`
@@ -291,7 +304,7 @@ so it opens no page.
 - Why: a built-in is devsandbox's own code, so a review of it would ask
   the user to approve devsandbox itself; what the user should know about
   the provider (how long its tokens last, what its terms allow) is the
-  claim's `note`, shown before the paste.
+  claim's `note`, shown before the paste or the device login.
 - Rejected: asking to approve a built-in like a feature's claim (a
   question with one honest answer); the note as code per provider (it is
   the provider's data, kept in the claim's file); the note in the

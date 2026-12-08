@@ -1,7 +1,8 @@
 //! OAuth logins for `devsandbox login` (docs/architecture/credentials/login.md):
-//! the device flow ([`device`], RFC 8628) and the browser's authorization
-//! code with PKCE ([`browser`], RFC 7636 / 8252), for a claim whose `login`
-//! lists them. Both end in an [`OAuthToken`] for the store.
+//! the device flow ([`device`], RFC 8628), the browser's authorization
+//! code with PKCE ([`browser`], RFC 7636 / 8252) and OpenAI's device login
+//! ([`openai_device`]), for a claim whose `login` lists them. Each ends in
+//! an [`OAuthToken`] for the store.
 //!
 //! The provider's endpoints are called over the broker's upstream client
 //! ([`Http`]), so they pass its public-address check like any upstream: a
@@ -11,6 +12,7 @@
 
 pub mod browser;
 pub mod device;
+pub mod openai_device;
 pub mod refresh;
 
 use std::io::Read;
@@ -136,7 +138,7 @@ fn text(map: &Map<String, Value>, key: &str) -> Option<String> {
 fn seconds(map: &Map<String, Value>, key: &str) -> Option<u64> {
     match map.get(key)? {
         Value::Number(n) => n.as_u64(),
-        Value::String(s) => s.parse().ok(),
+        Value::String(s) => s.trim().parse().ok(),
         _ => None,
     }
 }

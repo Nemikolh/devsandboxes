@@ -87,9 +87,9 @@ Before reading the secret, a built-in claim's `note` is shown
 inference only, and a `claude /login` access token expires within hours;
 a login Claude Code runs in a sandbox is brokered and renewed by the
 home; a Claude subscription token's terms allow it only in
-Claude Code; `chatgpt`: pasted, a ChatGPT access token lasts only until
-it expires, never renewed, and a login Codex runs in a sandbox
-(`codex login --device-auth`) is brokered; not part of the claim's version). A pasted value shaped like
+Claude Code; `chatgpt`: the login is ChatGPT's device code sign-in, the
+one `codex login --device-auth` makes, a login Codex runs in a sandbox
+is brokered, and either is renewed by the home; not part of the claim's version). A pasted value shaped like
 a phantom (`instance::looks_like_phantom`, a JWT by its signature
 segment: a built-in's phantom prefix;
 exactly a phantom some instance holds in `state.toml`, a minted refresh
@@ -98,7 +98,7 @@ minted shape, the `--feature` claim's `phantom.prefix` or `dsbx_<kind>_`
 then 24 base62 characters; a real token sharing a feature's prefix, as
 Sentry's `sntrys_` org tokens do, passes) is refused as a sandbox's placeholder,
 before the claim's `tokens.accept` check (`anthropic`: `sk-ant-oat`, so
-an `sk-ant-api…` key is refused; `chatgpt`: `eyJ`, a JWT).
+an `sk-ant-api…` key is refused).
 
 `--broad` makes a broad credential: one whose token may be of the
 claim's `tokens.broad` prefixes (the github claim's `gho_`, gh's own
@@ -128,19 +128,23 @@ the claim lists, else the first the claim lists of, on a terminal,
 `open::has_display`, `open::open_argv`), since its redirect lands on
 this host's loopback, and a `device` or `browser` login whose claim has
 no `clientId` only with `--client-id` (`needs_client_id`; named by
-`--method` without it, refused). A claim's own order isn't kept: its version sorts
+`--method` without it, refused), while `--client-id` skips the logins
+that take none (`takes_no_client_id`: `paste`, `openai-device`), picked
+only when no other is usable, or named by `--method`, then refused. A claim's own order isn't kept: its version sorts
 the list. A claim's `device` or `browser` login marked `broad` yields a
 broad token: only `--broad` uses it, and `--broad` takes no other
 method but `paste` (so `gh auth token | devsandbox login gh --broad
 --method paste --yes` works); a claim may list a method twice, broad
 and not. A login's `scope` (OAuth scopes, space-separated) is sent as
-the device code request's or the authorize page's `scope`. `github-app-manifest` is refused as not yet, and a claim with
+the device code request's or the authorize page's `scope`. A built-in's
+`openai-device` login (`chatgpt`'s) is `--method device` too, and takes
+no `--client-id` (refused: it logs in as the claim's client). `github-app-manifest` is refused as not yet, and a claim with
 no `login` (no `inject` slot) has no secret to log in. All of this is
 checked before anything is asked.
 
 On a terminal with no `--method`, when more than one method works here
-(`offered`: those rules, less `paste` with `--client-id` and all but a
-paste with a token page with `--owner`), the user picks it
+(`offered`: those rules, less all but a paste with a token page with
+`--owner`), the user picks it
 (`pick_method`): ``Log in `<name>` by``, a pick of `device` (`d`, "enter
 a code on the provider's page"), `browser` (`b`, "sign in in this host's
 browser") and `paste` (`p`, `paste <hint>` with the claim's paste
@@ -211,7 +215,14 @@ method question, so a refused claim is never asked it; the secret
   page can show the org yet create the token under the user).
 - `device`: the device flow; it prints the provider's page and code (and
   opens the page where a browser opens) and waits until the code is
-  entered and approved, denied, or expired.
+  entered and approved, denied, or expired. `chatgpt`'s is OpenAI's
+  device login: ``Open https://auth.openai.com/codex/device and enter
+  the code <code> (it expires in 15 min); waiting…``, then a record
+  renewed in JSON, as Codex's own login
+  ([login](../architecture/credentials/login.md#openais-device-login)).
+  A wait past 15 minutes ends the login (`the login wasn't approved
+  within 15 minutes`), and Ctrl-C ends it too; either way nothing is
+  written.
 - `browser`: the authorization code with PKCE; it prints and opens the
   provider's authorize page and waits up to 5 minutes for the redirect.
 
@@ -243,7 +254,11 @@ The claim's `tokens` and `login` fields `login` reads (validated by
 - `login[]`: `{"method": "paste", "hint"?, "create"?}`,
   `{"method": "device", "clientId"?, "deviceUrl", "tokenUrl", "scope"?,
   "broad"?}`, `{"method": "browser", "clientId"?, "authorizeUrl",
-  "tokenUrl", "scope"?, "broad"?}`, `{"method": "github-app-manifest"}`.
+  "tokenUrl", "scope"?, "broad"?}`, `{"method": "github-app-manifest"}`,
+  and, a built-in's only, `{"method": "openai-device", "page"}`: it needs
+  the claim's `brokered.device`, its `page` (the sign-in page shown) is
+  https on one of the claim's `auth` upstreams with no query or fragment,
+  and it isn't listed with a narrow `device` login.
   A method once, or twice as a broad and a narrow one; a `broad` login
   needs `tokens.broad`; `scope` is RFC 6749 scope tokens separated by
   single spaces.
@@ -659,7 +674,7 @@ refresh_expires_at = 1810000000
 scope = "…"
 token_url = "https://github.com/login/oauth/access_token"
 client_id = "Iv1.…"           # the claim's, or `--client-id`'s
-body = "json"                 # optional: the refresh's encoding, a form when absent (a brokered login stores its claim's)
+body = "json"                 # optional: the refresh's encoding, a form when absent (a brokered login and an `openai-device` one store their claim's)
 ```
 
 The broker injects the static token, or the access token, renewed with

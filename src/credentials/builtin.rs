@@ -108,8 +108,8 @@ mod tests {
         assert_eq!(p.inject, [claim::Slot::Header { name: "authorization".into(), format: "Bearer {token}".into() }]);
         assert_eq!(p.refusal, Some(claim::Refusal::Json { field: "error.message".into() }), "Codex prints `error.message`");
         assert_eq!(p.other, claim::Other::Deny);
-        assert_eq!(p.tokens.as_ref().map(|t| t.accept.clone()), Some(vec!["eyJ".to_string()]), "a ChatGPT access token is a JWT");
-        assert!(matches!(&p.login[..], [claim::Login::Paste { hint: Some(h), create: None }] if h.contains("access_token")));
+        assert_eq!(p.tokens, None, "nothing is pasted");
+        assert_eq!(p.login, [claim::Login::OpenaiDevice { page: "https://auth.openai.com/codex/device".into() }], "the page Codex prints");
         let never: Vec<String> = p.never.iter().map(ToString::to_string).collect();
         assert!(never.contains(&"POST /backend-api/accounts/switch-workspace-token".to_string()), "{never:?}");
         assert_eq!(p.websocket, [claim::Route::parse("GET /backend-api/codex/responses").unwrap()], "Codex's turns go over its WebSocket");

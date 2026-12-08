@@ -248,9 +248,12 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
      (docs/reference/update-cli.md).
    - **`login <credential> [--feature <ref>] [--kind <kind>]`** — store a
      credential on this host for sandboxes' brokered calls (the user's to
-     run: it asks for the secret). A built-in claim's kind as the name or
+     run: it asks for the secret, or for a code entered on the provider's
+     page). A built-in claim's kind as the name or
      `--kind` (`devsandbox login anthropic`, a pasted `claude setup-token`
-     token) logs in with no approval question; otherwise `--feature` names
+     token; `devsandbox login chatgpt`, a code entered at
+     `https://auth.openai.com/codex/device`) logs in with no approval
+     question; otherwise `--feature` names
      the feature whose claim it is for (docs/reference/credentials-cli.md).
    - **`access pending`**, **`access approve <request> [--for
      once|instance|always] [--name <credential>]`**, **`access deny

@@ -40,7 +40,12 @@ never ships. `is_builtin` answers from the file list, parsed or not.
   and no body.
 - `inject`: the one slot the provider's OAuth access token goes in.
 - `tokens.accept`: the prefixes a pasted token must have.
-- `login`: how `devsandbox login` gets the token.
+- `login`: how `devsandbox login` gets the token: a `paste`, or
+  `openai-device` (built-ins only), OpenAI's device login run on the
+  home with the claim's `brokered.device`, `clientId`, `token` and
+  encodings, naming only the sign-in `page` it shows
+  ([login](login.md#openais-device-login),
+  [decisions](decisions.md#built-in-provider-claims)).
 - `refusal`: the provider's API error shape, so the agent prints the
   reason as it prints the provider's errors.
 - `scopes`: the model routes and the reads the client makes to start;
@@ -288,15 +293,23 @@ Its routes are read from Codex's source (`rust-v0.174.0`), not from a run.
   exchange's `error_description`; it reads no body of a refused device
   user-code or poll.
 - **Slot and tokens**: `Authorization: Bearer {token}`. Codex also sends
-  `chatgpt-account-id`, passed as sent. `tokens.accept` is `eyJ`: a
-  ChatGPT access token is a JWT. The phantom's prefix is
+  `chatgpt-account-id`, passed as sent. No `tokens`: nothing is
+  pasted. The phantom's prefix is
   `dsbx_chatgpt_`, base64url's alphabet, so it can be a JWT phantom's
   signature segment ([decisions](decisions.md#jwt-phantoms)); Codex never
   decodes the signature, so its length doesn't matter.
-- **Login**: `devsandbox login chatgpt` on the home: a paste of a
-  ChatGPT access token (`tokens.access_token` of a Codex `auth.json`),
-  stored unchecked and never renewed, as the claim's `note` says; or
-  Codex's own device login in a sandbox, brokered.
+- **Login**: `devsandbox login chatgpt` (or another name with `--kind
+  chatgpt`, or `--feature` of a feature wiring it) on the home: the
+  claim's one login, `openai-device` with `page`
+  `https://auth.openai.com/codex/device` (the page Codex prints), is
+  OpenAI's device login as `codex login --device-auth` runs it, against
+  the claim's `brokered` endpoints ([login](login.md#openais-device-login)),
+  stored as a brokered login's record is: `json`, its id token's claims
+  kept, renewed by the home. No approval question, the claim's version
+  recorded approved; the claim's `note` says the login is that device
+  sign-in and a login Codex runs in a sandbox is brokered. Or Codex's own
+  device login in a sandbox, brokered. No `check` route: the token is
+  stored unchecked.
 - **Brokered**: Codex's client id `app_EMoamEEZ73f0CkXaXp7hrann`; no
   browser login; `device` with `usercode`
   `https://auth.openai.com/api/accounts/deviceauth/usercode`, `poll`

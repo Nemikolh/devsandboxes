@@ -36,16 +36,17 @@ limitation means editing this file in the same commit.
   signature segment (step 3, second part), and
   the `chatgpt` provider claim (step 3, third part: Codex's routes, auth
   host refused, its browser login refused naming `codex login
-  --device-auth`, `devsandbox login chatgpt` with a pasted access token),
+  --device-auth`),
   and Codex's brokered device login (step 3, fourth part: `codex login
   --device-auth` in a sandbox, its handle, code and verifier phantoms,
   confirmed on the home, answered with JWT phantoms of its access and id
   tokens), and its refresh (step 3, fifth part: Codex's JSON refresh
   answered with fresh JWT phantoms, the login stored and renewed in
   JSON), and brokered WebSockets (step 3, sixth part: Codex's handshake
-  injected like any call, the session relayed as opaque bytes). Next:
-  the device-login `Login` variant for `devsandbox login chatgpt` on the
-  home, and Codex's phantom `auth.json` (step 3).
+  injected like any call, the session relayed as opaque bytes), and
+  `devsandbox login chatgpt` on the home by OpenAI's device login (step
+  3, seventh part: the `openai-device` login, stored and renewed as the
+  brokered one). Next: Codex's phantom `auth.json` (step 3).
   → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
 
 

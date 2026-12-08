@@ -10,6 +10,7 @@ use rustls::pki_types::pem::PemObject;
 
 use super::browser::{self, Callback, callback};
 use super::device::{self, Authorization, Poller};
+use super::openai_device;
 use super::*;
 use crate::broker::upstream::Timeouts;
 
@@ -275,6 +276,73 @@ fn the_device_poll_waits_slows_down_and_ends() {
     let mut p = Poller::new(&auth(10, Some(0)), Duration::from_secs(7));
     assert_eq!(p, Poller { interval: Duration::from_secs(1), deadline: Duration::from_secs(17) }, "at least 1 s");
     assert!(matches!(p.next(err("authorization_pending", None)).unwrap(), device::Step::Again));
+}
+
+#[test]
+fn openais_user_code_takes_its_string_interval_or_a_number() {
+    let parse = |body: &str| openai_device::parse_user_code(200, JSON, body.as_bytes());
+    let interval = |body: &str| parse(body).unwrap().interval.as_secs();
+    let c = parse(r#"{"device_auth_id":"h","user_code":"ABCD-1234","interval":"5"}"#).unwrap();
+    assert_eq!((c.handle.expose(), c.user_code.as_str(), c.interval), ("h", "ABCD-1234", Duration::from_secs(5)));
+    assert_eq!(parse(r#"{"device_auth_id":"h","usercode":"WXYZ"}"#).unwrap().user_code, "WXYZ", "Codex's alias");
+    assert_eq!(interval(r#"{"device_auth_id":"h","user_code":"u","interval":7}"#), 7, "a number too");
+    assert_eq!(interval(r#"{"device_auth_id":"h","user_code":"u","interval":" 10 "}"#), 10, "trimmed, as Codex reads it");
+    assert_eq!(interval(r#"{"device_auth_id":"h","user_code":"u"}"#), 5, "none: 5 s");
+    assert_eq!(interval(r#"{"device_auth_id":"h","user_code":"u","interval":"0"}"#), 1, "at least 1 s");
+    assert_eq!(interval(r#"{"device_auth_id":"h","user_code":"u","interval":"soon"}"#), 5);
+
+    for (status, body, wants) in [
+        (404, &b"{}"[..], "answered 404: device code login isn't enabled there"),
+        (500, br#"{"device_auth_id":"sekrit"}"#, "answered 500"),
+        (200, br#"{"device_auth_id":"sekrit"}"#, "no `user_code`"),
+        (200, br#"{"user_code":"u"}"#, "no `device_auth_id`"),
+        (200, b"sekrit", "neither a JSON object nor a form"),
+    ] {
+        let err = format!("{:#}", openai_device::parse_user_code(status, JSON, body).err().unwrap());
+        assert!(err.contains(wants) && !err.contains("sekrit"), "{err}");
+    }
+}
+
+#[test]
+fn openais_poll_is_pending_on_403_and_404_and_issues_the_code_and_verifier() {
+    let issued = br#"{"authorization_code":"c","code_challenge":"ch","code_verifier":"v"}"#;
+    let openai_device::Polled::Issued { code, verifier } = openai_device::parse_poll(200, JSON, issued).unwrap() else { panic!() };
+    assert_eq!((code.expose(), verifier.expose()), ("c", "v"));
+    for status in [403, 404] {
+        assert!(matches!(openai_device::parse_poll(status, JSON, b"sekrit").unwrap(), openai_device::Polled::Pending));
+    }
+    for (status, body, wants) in [
+        (400, &br#"{"error":"sekrit"}"#[..], "the poll endpoint answered 400"),
+        (401, b"", "answered 401"),
+        (200, br#"{"authorization_code":"sekrit"}"#, "no `code_verifier`"),
+    ] {
+        let err = format!("{:#}", openai_device::parse_poll(status, JSON, body).err().unwrap());
+        assert!(err.contains(wants) && !err.contains("sekrit"), "{err}");
+    }
+}
+
+#[test]
+fn openais_poll_gives_up_after_15_minutes() {
+    let pending = || Ok(openai_device::Polled::Pending);
+    let mut clock = FakeClock::new();
+    let err = openai_device::poll(Duration::from_secs(5), &mut clock, pending).err().unwrap().to_string();
+    assert_eq!(err, "the login wasn't approved within 15 minutes: run `devsandbox login` again");
+    assert_eq!(clock.now, openai_device::TIMEOUT, "the last sleep cut to the deadline");
+    let mut clock = FakeClock::new();
+    openai_device::poll(Duration::from_secs(7 * 60), &mut clock, pending).unwrap_err();
+    assert_eq!(clock.slept.iter().map(Duration::as_secs).collect::<Vec<_>>(), [420, 420, 60]);
+
+    let mut asked = 0;
+    let mut clock = FakeClock::new();
+    let (code, _) = openai_device::poll(Duration::from_secs(5), &mut clock, || {
+        asked += 1;
+        Ok(match asked {
+            1 => openai_device::Polled::Pending,
+            _ => openai_device::Polled::Issued { code: Secret::new("c".into()), verifier: Secret::new("v".into()) },
+        })
+    })
+    .unwrap();
+    assert_eq!((code.expose(), clock.slept.as_slice()), ("c", &[Duration::from_secs(5)][..]), "asked at once, then each interval");
 }
 
 struct Seen {

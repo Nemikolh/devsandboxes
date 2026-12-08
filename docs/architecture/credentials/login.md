@@ -1,8 +1,8 @@
 # OAuth logins
 
 How `devsandbox login` gets a token from a provider when the claim's
-`login` lists `device` or `browser`, and what it keeps. Read this before
-touching either flow or the token record. A paste login (a built-in
+`login` lists `device`, `browser` or (a built-in's) `openai-device`, and
+what it keeps. Read this before touching a flow or the token record. A paste login (a built-in
 claim's, `anthropic`'s, among them) reads the secret only; its checks
 are below. The command around them (claim pick, approval, a built-in
 claim's login without one, method choice, `--client-id`) and the
@@ -17,8 +17,10 @@ Code: `src/credentials/oauth/mod.rs` (`Http`, `parse_token_reply`,
 `pkce_challenge`, `random`), `src/credentials/oauth/device.rs` (`login`,
 `parse_authorization`, `Poller`, `poll`), `src/credentials/oauth/browser.rs`
 (`login`, `authorize_url`, `callback`, `TIMEOUT`),
+`src/credentials/oauth/openai_device.rs` (`login`, `Endpoints`,
+`parse_user_code`, `parse_poll`, `poll`, `TIMEOUT`),
 `src/credentials/store.rs` (`Record`, `OAuthToken`, `Store::renew`),
-`src/commands/login.rs` (`obtain`, `create_url`, `check_request`,
+`src/commands/login.rs` (`obtain`, `dial`, `create_url`, `check_request`,
 `credentialed`, `read_check`, `check_token`, `org_slugs`, `check_org`,
 `read_org`, `Flows`, `login_profile`), `src/credentials/home.rs`
 (`store_login`, `Login`, `Expect`, `Approve`).
@@ -29,9 +31,11 @@ Every call to a provider goes through `Http`, the broker's upstream client
 (`broker::upstream::Upstream::from_host`: the host's roots and proxy env)
 with the private override off, so each address dialed passes the public
 address check: a claim's `deviceUrl` or `tokenUrl` can't reach the home's
-LAN or loopback. Requests are form posts with `Accept: application/json`
-(GitHub answers a form otherwise; both are parsed) and a `User-Agent`;
-replies past 64 KiB are refused. `Http::fetch` is the one other call:
+LAN or loopback. Requests are posts with `Accept: application/json`
+(GitHub answers a form otherwise; both are parsed) and a `User-Agent`,
+their bodies forms, but for OpenAI's device login's user-code and poll
+calls, which are JSON (its code exchange is a form, as Codex's). Replies
+past 64 KiB are refused. `Http::fetch` is the one other call:
 the check of a logged-in token (below), the only one whose address check
 may let a private address through, for a claim's `private` upstream.
 
@@ -60,6 +64,32 @@ GitHub sends one), `access_denied`, `expired_token` and any other error
 end the login, and so does reaching `expires_in` without asking again.
 The state between polls is `Poller`, pure; the clock and the sleep are
 `Clock`'s, so tests poll without waiting.
+
+## OpenAI's device login
+
+Not RFC 8628, so a login of its own, `openai-device`, built-ins only
+(`chatgpt`'s), run exactly as Codex's `codex login --device-auth` (its
+`login/src/device_code_auth.rs`). It names only the sign-in `page`; the
+endpoints, client id and encodings are the claim's `brokered` ones
+(`brokered.device` and `brokered.token`), so the home calls what a
+sandbox's brokered login calls. `openai_device::login` posts
+`{"client_id"}` as JSON to `brokered.device.usercode`
+(`parse_user_code`: `device_auth_id`, `user_code` or its alias
+`usercode`, and `interval`, which OpenAI sends as a JSON string and a
+number is taken too; 5 s when absent or unreadable, at least 1 s; a 404
+is "device code login isn't enabled there"), shows the page and the
+code, and opens the page where a browser opens. `poll` posts
+`{"device_auth_id", "user_code"}` as JSON to `brokered.device.poll` at
+once, then every interval (`parse_poll`): a 403 or 404 is pending, a 2xx
+carries the `authorization_code` and the `code_verifier` the provider
+made, any other status ends the login (its body unread, as Codex does).
+No answer within `TIMEOUT` (15 minutes, the life Codex shows; OpenAI
+sends none) ends it. The code is then exchanged at `brokered.token` in
+`brokered.body` (a form: `grant_type=authorization_code`, `client_id`,
+`code`, `redirect_uri` the `brokered.device.redirectUri`,
+`code_verifier`); a refusal names the provider's error code and
+description. `Flows.authority` maps each host dialed (`dial`: the host
+itself; a local server in tests), so tests run the shipped claim.
 
 ## Browser
 
@@ -159,7 +189,7 @@ broker refuses its org routes until `orgs` is set.
 
 ## The record
 
-Either flow ends in an `OAuthToken` (`TokenSet::into_record`): the
+Every flow ends in an `OAuthToken` (`TokenSet::into_record`): the
 tokens, `expires_at` and `refresh_expires_at` made absolute in unix
 seconds (`expires_at` the earlier of `expires_in` and, for a JWT access
 token, its `exp`), the scope granted, an `id_token`'s header and claims when it
@@ -167,7 +197,10 @@ is a JWT (`id_claims`, below), and what a refresh needs: `token_url` and the
 `client_id` used (`--client-id`'s, else the claim's; a claim may name
 none, leaving the app to the home, and then `login` requires
 `--client-id`), and the `body` encoding its refresh is posted in (`form`,
-the default and not written, for `login`'s records). `login` stores it as
+the default and not written, for the device and browser logins'
+records; an `openai-device` login's is a brokered one's: `brokered.token`,
+`clientId` and refresh encoding, `json` for `chatgpt`, so the home
+renews it as Codex refreshes). `login` stores it as
 `Record::OAuth`, replacing the credential's record whole, and clears the
 entry's `broken` mark and `expires_at` (the record carries its own).
 

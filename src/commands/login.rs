@@ -2,8 +2,8 @@
 //! a credential's secret in the home's file store and approve the claim it
 //! is for (credential-broker, *`credentials.toml`*; github-and-sentry-access,
 //! *The claim contract*). Local only: this host is its credentials' home.
-//! The secret comes by paste, the device flow or the browser's OAuth login,
-//! per the claim's `login` (docs/architecture/credentials/login.md). The order
+//! The secret comes by paste, the device flow, the browser's OAuth login or
+//! OpenAI's device login, per the claim's `login` (docs/architecture/credentials/login.md). The order
 //! of the steps is in docs/architecture/credentials/decisions.md, *Login order*.
 
 use std::collections::BTreeMap;
@@ -17,7 +17,7 @@ use crate::ask::{Answer, Choice, Node, Style};
 use crate::broker::head::Header;
 use crate::credentials::claim::{self, Claim, Create, Level, Login, Pinned, Route, Scope, Slot};
 use crate::credentials::home::{self, Entry, Version};
-use crate::credentials::oauth::{self, Clock, Http, browser, device};
+use crate::credentials::oauth::{self, Clock, Http, browser, device, openai_device};
 use crate::credentials::store::{Record, Secret};
 
 pub struct Args {
@@ -238,7 +238,7 @@ fn pick(claims: Vec<Claim>, name: &str, kind: Option<&str>) -> Result<Claim> {
 fn method_name(login: &Login) -> &'static str {
     match login {
         Login::Paste { .. } => "paste",
-        Login::Device { .. } => "device",
+        Login::Device { .. } | Login::OpenaiDevice { .. } => "device",
         Login::Browser { .. } => "browser",
         Login::GithubAppManifest {} => "github-app-manifest",
     }
@@ -266,9 +266,15 @@ fn usable<'a>(logins: &'a [Login], order: &[&str], client_id: bool, broad: bool,
     order
         .iter()
         .filter(|m| browser || **m != "browser")
-        .filter_map(|m| logins.iter().find(|l| fits(l, broad) && method_name(l) == *m))
-        .filter(|l| client_id || !needs_client_id(l))
+        .filter_map(|m| logins.iter().find(|l| fits(l, broad) && method_name(l) == *m && takes(l, client_id)))
         .collect()
+}
+
+fn takes(login: &Login, client_id: bool) -> bool {
+    match client_id {
+        true => !takes_no_client_id(login),
+        false => !needs_client_id(login),
+    }
 }
 
 fn choose<'a>(
@@ -314,6 +320,9 @@ fn choose<'a>(
     if find("browser").is_some() {
         bail!("the `{kind}` claim logs in by {}: no browser opens here (pass --method browser to try anyway)", listed());
     }
+    if let Some(l) = order.iter().filter_map(|m| find(m)).find(|l| client_id && takes_no_client_id(l)) {
+        return Ok(l);
+    }
     if broad {
         bail!("the `{kind}` claim has no broad login");
     }
@@ -326,13 +335,13 @@ fn choose<'a>(
 fn offered(logins: &[Login], client_id: bool, broad: bool, browser: bool, owner: bool) -> Vec<&Login> {
     let page = |l: &Login| matches!(l, Login::Paste { create: Some(_), .. }) && !broad;
     let mut offered = usable(logins, &TTY_ORDER, client_id, broad, browser);
-    offered.retain(|l| !(client_id && matches!(l, Login::Paste { .. })) && (!owner || page(l)));
+    offered.retain(|l| !owner || page(l));
     offered
 }
 
 fn method_choice(login: &Login) -> Choice {
     let hint = match login {
-        Login::Device { .. } => "enter a code on the provider's page".to_string(),
+        Login::Device { .. } | Login::OpenaiDevice { .. } => "enter a code on the provider's page".to_string(),
         Login::Browser { .. } => "sign in in this host's browser".to_string(),
         Login::Paste { hint: Some(hint), .. } => format!("paste {hint}"),
         Login::Paste { hint: None, .. } => "paste a token".to_string(),
@@ -352,6 +361,10 @@ fn pick_method<'a>(term: &mut dyn Term, name: &str, offered: &[&'a Login], picke
         Answer::Picked(i) => Ok(offered[i]),
         Answer::Cancelled => bail!("no login method picked: nothing changed"),
     }
+}
+
+fn takes_no_client_id(login: &Login) -> bool {
+    matches!(login, Login::Paste { .. } | Login::OpenaiDevice { .. })
 }
 
 fn check_client_id(id: &str) -> Result<()> {
@@ -416,8 +429,16 @@ fn create_url(
     format!("{}?{}", create.url, oauth::form_encode(&params))
 }
 
+fn dial(url: &str, authority: &dyn Fn(&str) -> String) -> String {
+    match url.strip_prefix("https://").and_then(|rest| rest.split_once('/')) {
+        Some((host, path)) => format!("https://{}/{path}", authority(host)),
+        None => url.to_string(),
+    }
+}
+
 fn obtain(
     login: &Login,
+    pinned: &Pinned,
     name: &str,
     page: Option<&str>,
     args: &Args,
@@ -466,6 +487,18 @@ fn obtain(
             let at = browser::Endpoints { client_id: &client_id, authorize_url, token_url, scope: scope.as_deref() };
             let mut ui = TermUi { term, open: &mut *flows.open };
             Ok(Record::OAuth(browser::login(&http, &at, flows.browser_timeout, &mut *flows.clock, &mut ui)?))
+        }
+        Login::OpenaiDevice { page } => {
+            let (brokered, device) = pinned
+                .brokered
+                .as_ref()
+                .and_then(|b| Some((b, b.device.as_ref()?)))
+                .context("the claim's `openai-device` login has no `brokered.device` to run")?;
+            let at = openai_device::Endpoints { brokered, device, page };
+            let http = (flows.http)()?;
+            let authority = &*flows.authority;
+            let mut ui = TermUi { term, open: &mut *flows.open };
+            Ok(Record::OAuth(openai_device::login(&http, &at, &|url| dial(url, authority), &mut *flows.clock, &mut ui)?))
         }
         Login::GithubAppManifest {} => unreachable!("choose never picks it"),
     }
@@ -637,8 +670,12 @@ pub(crate) fn login_at(
     let login =
         choose(&pinned.login, args.method.as_deref(), args.client_id.is_some(), args.broad, term.tty(), flows.browser, &kind)?;
     if let Some(id) = &args.client_id {
-        if matches!(login, Login::Paste { .. }) {
-            bail!("--client-id is for the device and browser logins, not paste");
+        match login {
+            Login::Paste { .. } => bail!("--client-id is for the device and browser logins, not paste"),
+            Login::OpenaiDevice { .. } => {
+                bail!("--client-id is for the device and browser logins naming no app: the `{kind}` claim's device login is OpenAI's, with the claim's client")
+            }
+            _ => {}
         }
         check_client_id(id)?;
     }
@@ -686,11 +723,11 @@ pub(crate) fn login_at(
         term.show(&format!("note: {}\n", crate::open::printable(note)));
     }
 
-    let record = obtain(login, name, page.as_deref(), args, term, flows)?;
+    let record = obtain(login, &pinned, name, page.as_deref(), args, term, flows)?;
     let state = crate::state::State::load_at(&data.join("state.toml")).unwrap_or_default();
     let known: Vec<String> = state.instances.values().flat_map(|i| &i.claims).flat_map(|c| c.phantoms().map(String::from)).collect();
     if crate::credentials::instance::looks_like_phantom(record.access_token().expose(), &heads, &known) {
-        bail!("that's a sandbox's placeholder (a phantom), not a token: paste the real one; nothing changed");
+        bail!("that's a sandbox's placeholder (a phantom), not a token: log in with the real one; nothing changed");
     }
     crate::credentials::tokens::check_accepted(pinned.tokens.as_ref(), record.access_token().expose(), &kind, args.broad)?;
     let host = pinned.upstreams.first().map_or("", |u| u.host.as_str());
@@ -1020,26 +1057,192 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    #[test]
-    fn chatgpt_takes_a_pasted_access_token_and_never_a_jwt_phantom() {
-        let data = temp("builtin-chatgpt");
-        let chatgpt = crate::credentials::builtin::by_kind("chatgpt").unwrap();
-        let token = crate::credentials::jwt::tests::token(serde_json::json!({ "exp": 4000 }), "c2lnbmF0dXJl");
-        let phantom = crate::credentials::jwt::tests::token(serde_json::json!({ "exp": 4000 }), "dsbx_chatgpt_abc");
-        for (paste, want) in [("sk-proj-abc", "eyJ"), (phantom.as_str(), "a sandbox's placeholder")] {
-            let err = login_at(&data, &args("chatgpt"), None, &mut Script::new(false, &[], Some(paste))).unwrap_err().to_string();
-            assert!(err.contains(want), "{paste}: {err}");
+    const CODEX: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+
+    struct OpenAi {
+        user_code: (u16, &'static str),
+        pending: usize,
+        poll: (u16, &'static str),
+        exchange: (u16, String),
+    }
+
+    fn openai_access(exp: u64) -> String {
+        crate::credentials::jwt::tests::token(serde_json::json!({ "exp": exp, "https://api.openai.com/auth": { "chatgpt_plan_type": "plus" } }), "c2lnbmF0dXJl")
+    }
+
+    fn openai_tokens(access: &str, refresh: &str) -> String {
+        let id = crate::credentials::jwt::tests::token(
+            serde_json::json!({ "email": "alice@example.com", "https://api.openai.com/auth": { "chatgpt_account_id": "acct-1" } }),
+            "aWRzaWc",
+        );
+        serde_json::json!({ "id_token": id, "access_token": access, "refresh_token": refresh, "expires_in": 864000 }).to_string()
+    }
+
+    fn signed_in() -> OpenAi {
+        OpenAi {
+            user_code: (200, r#"{"device_auth_id":"REAL-handle","user_code":"ABCD-1234","interval":"5"}"#),
+            pending: 1,
+            poll: (200, r#"{"authorization_code":"REAL-code","code_challenge":"REAL-challenge","code_verifier":"REAL-verifier"}"#),
+            exchange: (200, openai_tokens(&openai_access(crate::credentials::oauth::tests::UNIX + 3600), "REAL-refresh")),
         }
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/features/codex");
-        let claims = feature_claims(fixture.to_str().unwrap()).unwrap();
-        let mut term = Script::new(false, &[], Some(token.as_str()));
-        let done = login_at(&data, &args("codex"), Some(claims), &mut term).unwrap();
-        assert!(done.contains("logged in `codex` (chatgpt); built-in claim version"), "{done}");
-        assert!(term.shown.contains("note: pasted, a ChatGPT access token lasts only until it expires"), "{}", term.shown);
-        let e = &home::load(&home::path(&data)).unwrap()["codex"];
+    }
+
+    fn openai_provider(answers: OpenAi) -> (u16, crate::broker::serve::tests::Seen) {
+        use crate::credentials::oauth::tests::{form, json, path};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let polls = AtomicUsize::new(0);
+        crate::broker::serve::tests::upstream_server(move |head, body| {
+            let sent = || serde_json::from_slice::<serde_json::Value>(body).unwrap();
+            match path(head) {
+                "/api/accounts/deviceauth/usercode" => {
+                    assert_eq!(sent(), serde_json::json!({ "client_id": CODEX }));
+                    json(answers.user_code.0, answers.user_code.1)
+                }
+                "/api/accounts/deviceauth/token" => {
+                    assert_eq!(sent(), serde_json::json!({ "device_auth_id": "REAL-handle", "user_code": "ABCD-1234" }));
+                    match polls.fetch_add(1, Ordering::SeqCst) < answers.pending {
+                        true => json(403, r#"{"error":{"message":"pending for REAL-handle","code":"deviceauth_authorization_unknown"}}"#),
+                        false => json(answers.poll.0, answers.poll.1),
+                    }
+                }
+                "/oauth/token" if body.starts_with(b"{") => {
+                    assert_eq!(sent(), serde_json::json!({ "grant_type": "refresh_token", "refresh_token": "REAL-refresh", "client_id": CODEX }));
+                    json(200, &openai_tokens(&openai_access(crate::credentials::oauth::tests::UNIX + 7200), "REAL-refresh-2"))
+                }
+                "/oauth/token" => {
+                    let f = form(body);
+                    let want = [
+                        ("grant_type", "authorization_code"),
+                        ("client_id", CODEX),
+                        ("code", "REAL-code"),
+                        ("redirect_uri", "https://auth.openai.com/deviceauth/callback"),
+                        ("code_verifier", "REAL-verifier"),
+                    ];
+                    assert_eq!(f.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), want, "Codex's exchange");
+                    json(answers.exchange.0, &answers.exchange.1)
+                }
+                _ => json(404, "{}"),
+            }
+        })
+    }
+
+    fn openai_flows(port: u16) -> (Flows, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        let mut f = flows(move |url| seen.borrow_mut().push(url.to_string()), Box::new(crate::credentials::oauth::tests::FakeClock::new()));
+        f.authority = Box::new(move |host| {
+            assert_eq!(host, "auth.openai.com");
+            format!("127.0.0.1:{port}")
+        });
+        (f, opened)
+    }
+
+    fn content_type(head: &str) -> Option<String> {
+        head.to_ascii_lowercase().lines().find_map(|l| l.strip_prefix("content-type: ").map(str::to_owned))
+    }
+
+    #[test]
+    fn chatgpt_logs_in_on_the_home_by_openais_device_login_and_renews_in_json() {
+        use crate::credentials::oauth::refresh::{self, Refreshed, Renewer};
+        use crate::credentials::oauth::tests::UNIX;
+        let (port, seen) = openai_provider(signed_in());
+        let data = temp("chatgpt-device");
+        let chatgpt = crate::credentials::builtin::by_kind("chatgpt").unwrap();
+        let (mut f, opened) = openai_flows(port);
+        let mut term = Script::new(true, &[], None);
+        let done = super::login_at(&data, &args("chatgpt"), None, &mut term, &mut f).unwrap();
+        assert_eq!(done, format!("logged in `chatgpt` (chatgpt); built-in claim version {} recorded", Version::of(chatgpt).short()));
+        let note = chatgpt.pinned.note.as_deref().unwrap();
+        assert_eq!(
+            term.shown,
+            format!("note: {note}\nOpen https://auth.openai.com/codex/device and enter the code ABCD-1234 (it expires in 15 min); waiting…\n")
+        );
+        assert!(term.asked.is_empty(), "one method: nothing asked");
+        assert_eq!(*opened.borrow(), ["https://auth.openai.com/codex/device"]);
+
+        let Some(Record::OAuth(rec)) = Store::in_data(&data).get("chatgpt").unwrap() else { panic!("an OAuth record") };
+        assert_eq!(rec.access_token.expose(), openai_access(UNIX + 3600));
+        assert_eq!(rec.refresh_token.as_ref().map(Secret::expose), Some("REAL-refresh"));
+        assert_eq!((rec.expires_at, rec.refresh_expires_at), (Some(UNIX + 3600), None), "the access token's `exp`, before `expires_in`");
+        assert_eq!((rec.token_url.as_str(), rec.client_id.as_str()), ("https://auth.openai.com/oauth/token", CODEX));
+        assert_eq!(rec.body, claim::Body::Json, "renewed as Codex refreshes");
+        let id = rec.id_claims.as_ref().expect("the id token's claims");
+        assert!(id.claims.contains("acct-1") && id.claims.contains("alice@example.com"), "{id:?}");
+        let e = &home::load(&home::path(&data)).unwrap()["chatgpt"];
         assert_eq!((e.kind.as_str(), e.approved_claim(&chatgpt.version())), ("chatgpt", Some(chatgpt.canonical().as_str())));
-        assert_eq!(Store::in_data(&data).token_now("codex").unwrap().unwrap().expose(), token);
+
+        let heads: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| h.clone()).collect();
+        let paths: Vec<&str> = heads.iter().map(|h| crate::credentials::oauth::tests::path(h)).collect();
+        assert_eq!(
+            paths,
+            ["/api/accounts/deviceauth/usercode", "/api/accounts/deviceauth/token", "/api/accounts/deviceauth/token", "/oauth/token"]
+        );
+        let types: Vec<Option<String>> = heads.iter().map(|h| content_type(h)).collect();
+        let (json, form) = (Some("application/json".to_string()), Some("application/x-www-form-urlencoded".to_string()));
+        assert_eq!(types, [json.clone(), json.clone(), json.clone(), form], "JSON calls, a form exchange");
+
+        let local = format!("https://127.0.0.1:{port}/oauth/token");
+        let http = crate::credentials::oauth::tests::http();
+        let renew = |t: &crate::credentials::store::OAuthToken| {
+            let via = crate::credentials::store::OAuthToken { token_url: local.clone(), ..t.clone() };
+            match refresh::refresh(&http, &via, UNIX + 3600) {
+                Refreshed::Token(new) => Refreshed::Token(crate::credentials::store::OAuthToken { token_url: t.token_url.clone(), ..new }),
+                other => other,
+            }
+        };
+        let fresh = Renewer::new(data.clone()).token("chatgpt", UNIX + 3600, &renew).unwrap();
+        assert!(fresh.refreshed && fresh.token.expose() == openai_access(UNIX + 7200), "renewed when due");
+        let (head, _) = seen.lock().unwrap().last().unwrap().clone();
+        assert_eq!(content_type(&head), json, "the refresh is JSON");
+        let Some(Record::OAuth(renewed)) = Store::in_data(&data).get("chatgpt").unwrap() else { panic!() };
+        assert_eq!((renewed.refresh_token.as_ref().map(Secret::expose), renewed.body), (Some("REAL-refresh-2"), claim::Body::Json));
+
+        let (port, _) = openai_provider(signed_in());
+        let (mut f, _) = openai_flows(port);
+        let done = super::login_at(&data, &args("chatgpt"), None, &mut Script::new(false, &[], None), &mut f).unwrap();
+        assert!(done.ends_with("secret replaced"), "{done}");
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_failed_openai_device_login_stores_nothing() {
+        let data = temp("chatgpt-device-fails");
+        let nothing = |data: &Path| !home::path(data).exists() && !Store::in_data(data).path().exists();
+        let login = |answers: OpenAi| {
+            let (port, seen) = openai_provider(answers);
+            let (mut f, _) = openai_flows(port);
+            let mut term = Script::new(false, &[], None);
+            let err = format!("{:#}", super::login_at(&data, &args("chatgpt"), None, &mut term, &mut f).unwrap_err());
+            let access = openai_access(crate::credentials::oauth::tests::UNIX + 3600);
+            for text in [&err, &term.shown] {
+                assert!(!text.contains("REAL") && !text.contains(&access), "no real handle, code, verifier or token: {text}");
+            }
+            assert!(nothing(&data));
+            (err, seen.lock().unwrap().len())
+        };
+        let (err, calls) = login(OpenAi { user_code: (200, r#"{"device_auth_id":"REAL-handle","user_code":"ABCD-1234","interval":"60"}"#), pending: usize::MAX, ..signed_in() });
+        assert!(err.ends_with("the login wasn't approved within 15 minutes: run `devsandbox login` again"), "{err}");
+        assert_eq!(calls, 1 + 16, "a poll at once, then each minute up to the 15th");
+
+        let (err, calls) = login(OpenAi { user_code: (404, r#"{"device_auth_id":"REAL-handle"}"#), ..signed_in() });
+        assert!(err.contains("calling https://auth.openai.com/api/accounts/deviceauth/usercode: the user-code endpoint answered 404"), "{err}");
+        assert_eq!(calls, 1);
+        let (err, _) = login(OpenAi { user_code: (200, r#"{"device_auth_id":"REAL-handle"}"#), ..signed_in() });
+        assert!(err.contains("no `user_code`"), "{err}");
+
+        let (err, calls) = login(OpenAi { poll: (503, r#"{"error":"REAL-handle is busy"}"#), ..signed_in() });
+        assert!(err.ends_with("calling https://auth.openai.com/api/accounts/deviceauth/token: the poll endpoint answered 503"), "{err}");
+        assert_eq!(calls, 1 + 2, "pending, then the 503 ends it");
+
+        let refused = r#"{"error":"invalid_grant","error_description":"REAL-code with REAL-verifier for REAL-handle is invalid"}"#;
+        let (err, calls) = login(OpenAi { exchange: (400, refused.into()), ..signed_in() });
+        assert_eq!(err, "the token endpoint refused the code: invalid_grant (********* with ************* for *********** is invalid)");
+        assert_eq!(calls, 4);
+
+        let mine = Args { client_id: Some("app_mine".into()), ..args("chatgpt") };
+        let err = login_at(&data, &mine, None, &mut Script::new(false, &[], None)).unwrap_err().to_string();
+        assert!(err.contains("--client-id is for the device and browser logins naming no app: the `chatgpt` claim's device login is OpenAI's"), "{err}");
+        assert!(nothing(&data));
     }
 
     #[test]
@@ -1159,9 +1362,13 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("logs in by device, not paste"), "{err}");
         let err = login_at(&data, &yes, Some(vec![device]), &mut Script::new(false, &[], None)).unwrap_err();
         assert!(err.to_string().contains("no network in this test"), "picked device off a terminal: {err}");
-        let client = Args { client_id: Some("mine".into()), ..args("s") };
+        let client = Args { client_id: Some("mine".into()), yes: true, ..args("s") };
         let err = login_at(&data, &client, Some(vec![sentry()]), &mut Script::new(false, &[], None)).unwrap_err();
-        assert!(err.to_string().contains("--client-id is for the device and browser logins"), "{err}");
+        assert!(err.to_string().contains("no network in this test"), "--client-id picks the device login over paste: {err}");
+        let mut pasted = sentry();
+        pasted.pinned.login.retain(|l| matches!(l, Login::Paste { .. }));
+        let err = login_at(&data, &client, Some(vec![pasted]), &mut Script::new(false, &[], None)).unwrap_err();
+        assert!(err.to_string().contains("--client-id is for the device and browser logins, not paste"), "{err}");
         assert!(!home::path(&data).exists() && !Store::in_data(&data).path().exists());
 
         login_at(&data, &yes, Some(vec![sentry()]), &mut Script::new(false, &[], Some("t"))).unwrap();
@@ -1294,6 +1501,24 @@ pub(crate) mod tests {
         assert_eq!(err, "the `k` claim has no broad login");
         let err = choose(&[broad_device(1)], None, false, false, true, true, "k").unwrap_err().to_string();
         assert!(err.starts_with("the `k` claim's only logins are broad") && err.ends_with("pass --broad"), "{err}");
+    }
+
+    #[test]
+    fn a_client_id_picks_a_login_that_takes_one_as_the_terminal_offers() {
+        let openai = Login::OpenaiDevice { page: "https://auth.example.com/codex/device".into() };
+        let paste = Login::Paste { hint: None, create: None };
+        let logins = [paste.clone(), openai.clone(), browser(1)];
+        for tty in [true, false] {
+            assert_eq!(choose(&logins, None, true, false, tty, true, "k").unwrap(), &browser(1), "tty {tty}");
+            assert_eq!(choose(&logins, None, false, false, tty, true, "k").unwrap(), if tty { &openai } else { &paste });
+        }
+        assert_eq!(offered(&logins, true, false, true, false), [&browser(1)], "what choose picks, the one offered");
+        assert_eq!(offered(&logins, false, false, true, false), [&openai, &browser(1), &paste]);
+        let err = choose(&logins, None, true, false, true, false, "k").unwrap_err().to_string();
+        assert!(err.contains("no browser opens here"), "{err}");
+        assert_eq!(choose(&[paste.clone(), openai.clone()], None, true, false, true, true, "k").unwrap(), &openai, "none takes one: refused at login");
+        assert_eq!(choose(std::slice::from_ref(&paste), None, true, false, false, true, "k").unwrap(), &paste);
+        assert_eq!(choose(&logins, Some("device"), true, false, true, true, "k").unwrap(), &openai, "named, it is refused at login");
     }
 
     #[test]
