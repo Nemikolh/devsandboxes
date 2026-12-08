@@ -265,7 +265,9 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   `access.<kind>.credential` names, else the one of that kind granted to
   the instance's profile; several granted is refused, naming them. None
   is a warning naming `devsandbox login`: the claim is wired anyway, so a
-  later login needs no rebuild. A built-in claim's version is recorded
+  later login needs no rebuild, but for a phantom file filled from the
+  login (*Phantom files*), which the warning says the next rebuild writes
+  while the tool can log in itself now (`claims::no_credential`). A built-in claim's version is recorded
   approved for it on its own (`home::record_builtin`): never pending, never
   asked. One that hasn't approved a feature's claim's
   version gets it recorded pending (`home::record_pending`), then
@@ -351,7 +353,31 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   ([git](../credentials/git.md)).
 - **Phantom files** (`instance::render_files`): each template with
   `{phantom}` and `{baseUrl}` filled, at its path under the remote user's
-  home (`facts::home`), owned by the exec user, mode `0600`. One on or
+  home (`facts::home`), owned by the exec user, mode `0600`. A template
+  naming the login variables (`claim::JSON_VARS`: `{accessToken}`,
+  `{idToken}`, `{refreshToken}`, `{accountId}`, `{now}`) is filled from
+  the record of the credential the claim resolves to on this host
+  (`claims::held`, the store read only for such a file): the access
+  token's JWT phantom (`jwt::access_phantom`, the instance's phantom as
+  its marker, the real token's remaining life), the id token's from the
+  kept id claims (`jwt::id_phantom`, the id phantom as its marker), the
+  refresh phantom, the id claim at the claim's `brokered.accountId`, and
+  the render time in RFC 3339, each JSON-escaped into the JSON string
+  the template holds it in. Before rendering, `run` mints the claim's
+  `refresh_token` and `id_token` phantoms a file that will be written
+  names (outside any shared mount, every variable fillable from the
+  record) when the claim has none (`instance::mint_file_phantoms`,
+  recorded with the instance), so a rebuild keeps them. With no
+  credential the file is skipped silently (the run's warning already
+  says so); with one that can't fill it (a pasted token, no secret, an
+  access token that isn't a JWT, no id token, no refresh token, no
+  account id) it is skipped with a note naming why; either way the
+  tool's own login writes it. Such a file is recorded `from_login`: a
+  brokered login in the sandbox drops it from the claim's record
+  (`InstanceClaim::drop_login_files`, in the broker's `mint_login`, and
+  in `instance::keep_minted` for a login during the run), as the tool
+  wrote its own, so `start` never writes back the earlier login's
+  account; the next rebuild renders it from the new record. One on or
   under a mount or volume target (`claims::mount_targets`: the workspace,
   the volumes, the `--mount`s, each an `instance::Mount`) goes by the
   innermost mount covering it, targets and paths compared normalized
@@ -371,8 +397,9 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
 
 The records (`credentials::instance::InstanceClaim`: kind, features,
 `builtin`, `version`, the canonical pinned `claim`, `phantom`, `minted`
-(the phantoms the broker mints mid-life, per token field: a brokered
-login's `refresh_token`; kept with `phantom` at a rebuild of the same
+(the phantoms minted for the claim's other tokens, per token field: a
+brokered login's `refresh_token` and `id_token`, or `run`'s for a
+phantom file naming them; kept with `phantom` at a rebuild of the same
 claim and head), `listeners`, `files`) go on `Instance::claims`; `instance::broker_spec` turns them
 into the helper's broker file, written after the helper's install and
 before its daemon starts (`devsbd::prepare`, then `devsbd::start_daemon`

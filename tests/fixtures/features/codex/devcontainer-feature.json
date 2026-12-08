@@ -2,7 +2,7 @@
   "id": "codex",
   "version": "1.0.0",
   "name": "Codex's wiring of the built-in chatgpt claim (test fixture)",
-  "description": "Test fixture mirroring the codex feature: it wires the built-in `chatgpt` claim with wiring-only fields. Codex trusts the broker's CA through CODEX_CA_CERTIFICATE (added to its roots, where SSL_CERT_FILE would replace the platform store for its WebSocket client); its proxy (HTTPS_PROXY and https_proxy, http:// URLs, which its WebSocket client takes) is set by devsandbox for every intercepting instance. No phantom wiring: Codex writes its own auth.json in CODEX_HOME after a login, and CODEX_HOME (its default, ~/.codex) is a per-instance bind dir, so no instance reads another's tokens. Its install.sh installs nothing.",
+  "description": "Test fixture mirroring the codex feature: it wires the built-in `chatgpt` claim with wiring-only fields. Codex trusts the broker's CA through CODEX_CA_CERTIFICATE (added to its roots, where SSL_CERT_FILE would replace the platform store for its WebSocket client); its proxy (HTTPS_PROXY and https_proxy, http:// URLs, which its WebSocket client takes) is set by devsandbox for every intercepting instance. Its phantom file is Codex's auth.json in CODEX_HOME (its default, ~/.codex), a per-instance bind dir, so no instance reads another's tokens: written when the home holds a ChatGPT login, so a new instance starts logged in; without one, Codex logs in itself and writes it. Its install.sh installs nothing.",
   "mounts": [
     { "type": "bind", "source": "${sharedVolumes}/codex/${instance}", "target": "${containerEnv:HOME}/.codex" }
   ],
@@ -10,6 +10,14 @@
     "devsandbox": {
       "credentials": {
         "chatgpt": {
+          "phantom": {
+            "files": [
+              {
+                "path": ".codex/auth.json",
+                "template": "{\n  \"auth_mode\": \"chatgpt\",\n  \"OPENAI_API_KEY\": null,\n  \"tokens\": {\n    \"id_token\": \"{idToken}\",\n    \"access_token\": \"{accessToken}\",\n    \"refresh_token\": \"{refreshToken}\",\n    \"account_id\": \"{accountId}\"\n  },\n  \"last_refresh\": \"{now}\"\n}\n"
+              }
+            ]
+          },
           "ca": { "env": "CODEX_CA_CERTIFICATE" }
         }
       }

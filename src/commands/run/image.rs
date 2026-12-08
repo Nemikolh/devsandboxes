@@ -965,7 +965,8 @@ chmod +x ./devcontainer-features-install.sh && \
         assert_eq!(feature, fixture);
         assert_eq!(claim.pinned, crate::credentials::builtin::by_kind("chatgpt").unwrap().pinned);
         assert_eq!(claim.wiring.ca, Some(crate::credentials::claim::Ca { env: "CODEX_CA_CERTIFICATE".into() }));
-        assert_eq!(claim.wiring.phantom, Default::default(), "Codex writes its own auth.json");
+        let files: Vec<&str> = claim.wiring.phantom.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!((claim.wiring.phantom.env.len(), files), (0, vec![".codex/auth.json"]), "its auth.json, under that bind");
     }
 
     #[test]

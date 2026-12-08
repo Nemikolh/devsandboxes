@@ -1167,7 +1167,11 @@ The token exchange is the claim's `brokered.token`, intercepted
      claim's phantom head (`instance::mint_brokered`) and recorded in
      one `state.toml` write under the claim's `minted` (`refresh_token`,
      `id_token`; `Service::mint_login`), replacing the one an earlier
-     login minted; `run` keeps them with the claim's
+     login (or `run`, for a phantom file: [images and
+     features](../instances/images-and-features.md#credential-claims))
+     minted, and drops the claim's recorded phantom files filled from
+     a login (`InstanceClaim::drop_login_files`): the tool wrote its
+     own; `run` keeps them with the claim's
      phantom at a rebuild (`instance::plan`, and `instance::keep_minted`
      at its final write, so one recorded mid-rebuild stays) and `rm`
      drops them with the record. An id phantom is never injected: in an
@@ -1657,4 +1661,7 @@ of the two the mock lists. The mocks see only the real token, as
 the same for gh and its repo fence; base-URL mode's listeners, env and
 phantom files are `claims_wire_env_files_and_listeners_with_docker`'s,
 over the sentry-cli fixture, one of them under a `${devcontainerId}`
-volume.
+volume; a phantom file filled from the home's login is
+`a_codex_instance_starts_logged_in_from_the_homes_chatgpt_login_with_docker`'s,
+over the codex fixture: an `auth.json` Codex's parse accepts, owned by
+the exec user, holding only phantoms.

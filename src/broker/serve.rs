@@ -1164,6 +1164,7 @@ impl Service {
                     claim.minted.insert(token.to_string(), p.clone());
                 }
             }
+            claim.drop_login_files();
             Ok(())
         })?;
         Ok((refresh, id))

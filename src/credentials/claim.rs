@@ -29,6 +29,12 @@ use sha2::{Digest, Sha256};
 pub const TOKEN: &str = "{token}";
 pub const PHANTOM: &str = "{phantom}";
 pub const BASE_URL: &str = "{baseUrl}";
+pub const ACCESS_JWT: &str = "{accessToken}";
+pub const ID_JWT: &str = "{idToken}";
+pub const REFRESH_PHANTOM: &str = "{refreshToken}";
+pub const ACCOUNT_ID: &str = "{accountId}";
+pub const NOW: &str = "{now}";
+pub const JSON_VARS: [&str; 5] = [ACCESS_JWT, ID_JWT, REFRESH_PHANTOM, ACCOUNT_ID, NOW];
 
 const MAX_INJECT: usize = 2;
 const MAX_HOLD_SECS: u32 = 3600;
@@ -149,6 +155,8 @@ pub struct Brokered {
     pub account: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_claims: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<Vec<String>>,
     pub hold: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<Device>,
@@ -655,7 +663,7 @@ fn wire_builtin(builtin: &Claim, value: &Value) -> Result<Claim> {
     let mut env_names = BTreeSet::new();
     let phantom = match raw {
         None => Phantom::default(),
-        raw => phantom(raw, p.mode, &p.inject, &mut env_names)?,
+        raw => phantom(raw, p.mode, &p.inject, p.brokered.as_ref(), &mut env_names)?,
     };
     let ca = ca(field(obj, "ca")?, p.mode, &mut env_names)?;
     Ok(Claim { kind: kind.clone(), pinned: p.clone(), wiring: Wiring { phantom, base_url: None, ca, git: None } })
@@ -692,7 +700,7 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     let mut env_names = BTreeSet::new();
     let base_url = base_url(field(obj, "baseUrl")?, mode, first_upstream, &mut env_names)?;
     let (phantom, prefix) = match builtin {
-        false => (phantom(field(obj, "phantom")?, mode, &inject, &mut env_names)?, None),
+        false => (phantom(field(obj, "phantom")?, mode, &inject, None, &mut env_names)?, None),
         true => (Phantom::default(), builtin_prefix(field(obj, "phantom")?, &inject)?),
     };
     let ca = ca(field(obj, "ca")?, mode, &mut env_names)?;
@@ -961,6 +969,7 @@ fn phantom(
     raw: Option<RawPhantom>,
     mode: Mode,
     inject: &[Slot],
+    brokered: Option<&Brokered>,
     env_names: &mut BTreeSet<String>,
 ) -> Result<Phantom> {
     let raw = match (raw, inject.is_empty()) {
@@ -987,15 +996,48 @@ fn phantom(
         if file.template.len() > MAX_TEMPLATE {
             bail!("{}: the template is over {MAX_TEMPLATE} bytes", at());
         }
-        if !file.template.contains(PHANTOM) {
-            bail!("{}: the template must hold `{PHANTOM}`", at());
+        let holds = |var: &str| file.template.contains(var);
+        if !holds(PHANTOM) && !holds(ACCESS_JWT) {
+            bail!("{}: the template must hold `{PHANTOM}` or `{ACCESS_JWT}`", at());
         }
-        if mode == Mode::Intercept && file.template.contains(BASE_URL) {
+        if mode == Mode::Intercept && holds(BASE_URL) {
             bail!("{}: `{BASE_URL}` is only for `base-url` mode", at());
+        }
+        if JSON_VARS.iter().any(|v| holds(v)) {
+            check_json_template(&file.template).with_context(at)?;
+        }
+        if let Some(var) = [ACCESS_JWT, ID_JWT, REFRESH_PHANTOM, ACCOUNT_ID].into_iter().find(|v| holds(v) && brokered.is_none()) {
+            bail!("{}: `{var}` is only for a built-in claim's brokered login", at());
+        }
+        if holds(ACCOUNT_ID) && brokered.is_some_and(|b| b.account_id.is_none()) {
+            bail!("{}: `{ACCOUNT_ID}` needs the claim's `brokered.accountId`", at());
         }
         files.push(PhantomFile { path: file.path, template: file.template });
     }
     Ok(Phantom { prefix: raw.prefix, env: raw.env, files })
+}
+
+fn check_json_template(template: &str) -> Result<()> {
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, c) in template.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ if !quoted => {
+                if let Some(var) = JSON_VARS.iter().find(|v| template[i..].starts_with(**v)) {
+                    bail!("`{var}` must be inside a JSON string: its value is JSON-escaped");
+                }
+            }
+            _ => {}
+        }
+    }
+    let sample = [PHANTOM, BASE_URL].iter().chain(&JSON_VARS).fold(template.to_string(), |t, var| t.replace(var, "x"));
+    serde_json::from_str::<Value>(&sample).with_context(|| format!("a template with {} must be JSON", JSON_VARS.map(|v| format!("`{v}`")).join(", ")))?;
+    Ok(())
 }
 
 fn base_url(
@@ -1167,8 +1209,13 @@ fn brokered(raw: Option<Brokered>, upstreams: &[Upstream]) -> Result<Option<Brok
     if named == 0 || named > MAX_ACCOUNT {
         bail!("`brokered.account`: 1 to {MAX_ACCOUNT} fields of the token response (with `accountClaims`, of its `id_token`)");
     }
+    let key = |k: &String| !k.is_empty() && k.len() <= MAX_CLAIM_KEY && !k.chars().any(char::is_control);
+    if let Some(path) = &raw.account_id
+        && (path.is_empty() || path.len() > MAX_ACCOUNT || !path.iter().all(key))
+    {
+        bail!("`brokered.accountId`: 1 to {MAX_ACCOUNT} claim names, each up to {MAX_CLAIM_KEY} bytes with no control characters");
+    }
     for (i, path) in raw.account_claims.iter().enumerate() {
-        let key = |k: &String| !k.is_empty() && k.len() <= MAX_CLAIM_KEY && !k.chars().any(char::is_control);
         if path.is_empty() || path.len() > MAX_ACCOUNT || !path.iter().all(key) {
             bail!(
                 "`brokered.accountClaims[{i}]`: 1 to {MAX_ACCOUNT} claim names, each up to {MAX_CLAIM_KEY} bytes with no control characters"
@@ -2497,6 +2544,61 @@ mod tests {
     }
 
     #[test]
+    fn login_variables_sit_in_json_strings_of_a_json_template_and_need_what_they_read() {
+        let file = |template: &str| json!({ "phantom": { "files": [{ "path": ".codex/auth.json", "template": template }] } });
+        let chatgpt = |template: &str| parse("chatgpt", &file(template)).map_err(|e| format!("{e:#}"));
+        let b = crate::credentials::builtin::by_kind("chatgpt").unwrap().pinned.brokered.clone().unwrap();
+        assert_eq!(b.account_id, Some(vec!["https://api.openai.com/auth".to_string(), "chatgpt_account_id".into()]));
+        for ok in [
+            r#"{"a":"{accessToken}","i":"{idToken}","r":"{refreshToken}","n":"{accountId}","t":"{now}"}"#,
+            r#"{"a":"Bearer {accessToken} \"{now}\\","p":"{phantom}"}"#,
+            r#"["{phantom}","{now}"]"#,
+        ] {
+            chatgpt(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for (bad, want) in [
+            (r#"{"a":{accessToken}}"#, "`{accessToken}` must be inside a JSON string"),
+            (r#"{"a":"{phantom}"}{now}"#, "`{now}` must be inside a JSON string"),
+            (r#"{"a":"\"{accessToken}""#, "must be JSON"),
+            (r#"{"a":"\{accessToken}"}"#, "must be JSON"),
+            ("token={accessToken}\n", "`{accessToken}` must be inside a JSON string"),
+            (r#"{"a":"{now}"}"#, "the template must hold `{phantom}` or `{accessToken}`"),
+        ] {
+            let e = chatgpt(bad).unwrap_err();
+            assert!(e.contains(want), "{bad}: {want:?} not in {e:?}");
+        }
+        let e = format!("{:#}", parse("anthropic", &file(r#"{"a":"{accessToken}","n":"{accountId}"}"#)).unwrap_err());
+        assert!(e.contains("`{accountId}` needs the claim's `brokered.accountId`"), "{e}");
+        parse("anthropic", &file(r#"{"a":"{accessToken}","r":"{refreshToken}","i":"{idToken}"}"#)).unwrap();
+
+        let own = |template: &str| {
+            let v = json!({
+                "upstreams": ["api.example.com"],
+                "mode": "intercept",
+                "inject": [{ "header": "Authorization", "format": "Bearer {token}" }],
+                "phantom": { "files": [{ "path": ".example/auth.json", "template": template }] },
+                "login": [{ "method": "paste" }],
+            });
+            parse("example", &v).map_err(|e| format!("{e:#}"))
+        };
+        own(r#"{"p":"{phantom}","t":"{now}"}"#).unwrap();
+        for var in ["{accessToken}", "{refreshToken}", "{idToken}", "{accountId}"] {
+            let e = own(&format!(r#"{{"p":"{{phantom}}","x":"{var}"}}"#)).unwrap_err();
+            assert!(e.contains(&format!("`{var}` is only for a built-in claim's brokered login")), "{e}");
+        }
+        let e = own(r#"{"a":"{accessToken}"}"#).unwrap_err();
+        assert!(e.contains("`{accessToken}` is only for a built-in claim's brokered login"), "a feature's own wiring copies no token's claims: {e}");
+
+        let c = parse_builtin("example", &with_brokered("accountId", json!(["https://x/auth", "id"]))).unwrap();
+        assert!(c.canonical().contains(r#""accountId":["https://x/auth","id"]"#), "{}", c.canonical());
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
+        for path in [json!([]), json!([""]), json!(["a\nb"]), json!(["a", "b", "c", "d", "e"])] {
+            let e = format!("{:#}", parse_builtin("example", &with_brokered("accountId", path.clone())).unwrap_err());
+            assert!(e.contains("`brokered.accountId`: 1 to 4 claim names"), "{path}: {e}");
+        }
+    }
+
+    #[test]
     fn a_builtin_claim_holds_no_wiring_but_its_prefix() {
         let mut v = with_auth_host();
         v["phantom"] = json!({ "prefix": "ex_" });
@@ -2581,6 +2683,7 @@ mod tests {
                 refresh_body: None,
                 account: vec!["account.email_address".into(), "organization.name".into()],
                 account_claims: vec![],
+                account_id: None,
                 hold: 300,
                 device: None,
             }

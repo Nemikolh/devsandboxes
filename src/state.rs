@@ -444,6 +444,7 @@ mod tests {
                         path: "/home/vscode/.sentryclirc".into(),
                         owner: "vscode".into(),
                         content: "[auth]\ntoken = sntrys_x\n".into(),
+                        from_login: false,
                     }],
                     git_hosts: Vec::new(),
                 }],

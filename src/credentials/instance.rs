@@ -1,6 +1,7 @@
 //! What an instance carries for its credential claims (credential-broker,
-//! *Phantoms*, *In the container*): per claim its phantom and those the
-//! broker mints mid-life (`minted`, kept with the phantom), its loopback
+//! *Phantoms*, *In the container*): per claim its phantom and those minted
+//! for its other tokens (`minted`: a brokered login's, or `run`'s for a
+//! phantom file naming them; kept with the phantom), its loopback
 //! listeners (base-URL claims) and its phantom files, plus, with intercept
 //! claims or package cache hosts, the shared proxy port and git's own
 //! ([`Intercept`]), made at `run`, kept by
@@ -63,6 +64,10 @@ impl InstanceClaim {
     pub fn minted_kind(&self, value: &str) -> Option<&str> {
         let marker = jwt::marker(value);
         self.minted.iter().find(|(_, v)| *v == marker).map(|(k, _)| k.as_str())
+    }
+
+    pub fn drop_login_files(&mut self) {
+        self.files.retain(|f| !f.from_login);
     }
 }
 
@@ -138,6 +143,8 @@ pub struct File {
     pub path: String,
     pub owner: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_login: bool,
 }
 
 pub fn by_phantom<'a>(claims: &'a [InstanceClaim], phantom: &str) -> Option<&'a InstanceClaim> {
@@ -448,7 +455,13 @@ pub fn plan(
 pub fn keep_minted(claims: &mut [InstanceClaim], recorded: &[InstanceClaim]) {
     for c in claims {
         if let Some(r) = recorded.iter().find(|r| r.kind == c.kind && r.phantom == c.phantom) {
-            c.minted.extend(r.minted.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let mut relogged = false;
+            for (k, v) in &r.minted {
+                relogged |= c.minted.insert(k.clone(), v.clone()).as_ref() != Some(v);
+            }
+            if relogged {
+                c.drop_login_files();
+            }
         }
     }
 }
@@ -531,19 +544,165 @@ pub fn env(selected: &Selected, record: &InstanceClaim) -> Vec<(String, String)>
     out
 }
 
+#[derive(Clone)]
+pub struct Login {
+    pub credential: String,
+    pub access: String,
+    pub expires_at: Option<u64>,
+    pub refresh: bool,
+    pub id: Option<(String, String)>,
+}
+
+pub enum Held {
+    Nothing,
+    Unusable(String),
+    Login(Login),
+}
+
+#[derive(Debug, Default)]
+pub struct Rendered {
+    pub files: Vec<File>,
+    pub warnings: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+pub fn needs_login(selected: &Selected) -> bool {
+    selected.wirings.iter().flat_map(|(_, w)| &w.phantom.files).any(uses_login)
+}
+
+fn uses_login(f: &claim::PhantomFile) -> bool {
+    claim::JSON_VARS.iter().any(|v| f.template.contains(v))
+}
+
+fn file_path(home: &str, f: &claim::PhantomFile) -> String {
+    format!("{}/{}", home.trim_end_matches('/'), f.path)
+}
+
+pub fn mint_file_phantoms(
+    selected: &Selected,
+    record: &mut InstanceClaim,
+    login: &Login,
+    home: &str,
+    targets: &[Mount],
+    mut mint: impl FnMut(&Claim) -> Result<String>,
+) -> Result<()> {
+    let written = selected.wirings.iter().flat_map(|(_, w)| &w.phantom.files).filter(|f| {
+        uses_login(f)
+            && shared_cover(targets, &file_path(home, f)).is_none()
+            && unfillable(&selected.claim, login, &f.template).is_none()
+    });
+    let wanted: BTreeSet<&str> = written
+        .flat_map(|f| [(REFRESH_TOKEN, claim::REFRESH_PHANTOM), (ID_TOKEN, claim::ID_JWT)].into_iter().filter(|(_, var)| f.template.contains(var)))
+        .map(|(kind, _)| kind)
+        .collect();
+    for kind in wanted {
+        if !record.minted.contains_key(kind) {
+            record.minted.insert(kind.to_string(), mint(&selected.claim)?);
+        }
+    }
+    Ok(())
+}
+
+fn unfillable(claim: &Claim, login: &Login, template: &str) -> Option<String> {
+    let name = &login.credential;
+    let holds = |var: &str| template.contains(var);
+    let id_parses = login.id.as_ref().is_some_and(|(header, claims)| jwt::id_phantom(header, claims, "x", 0, 0).is_some());
+    if holds(claim::ACCESS_JWT) && jwt::parse(&login.access).is_err() {
+        Some(format!("credential `{name}`'s access token isn't a JWT"))
+    } else if holds(claim::ID_JWT) && !id_parses {
+        Some(format!("credential `{name}` holds no id token"))
+    } else if holds(claim::REFRESH_PHANTOM) && !login.refresh {
+        Some(format!("credential `{name}` holds no refresh token"))
+    } else if holds(claim::ACCOUNT_ID) && account_id(claim, login).is_none() {
+        Some(format!("credential `{name}`'s id token names no account"))
+    } else {
+        None
+    }
+}
+
+fn json_escaped(value: &str) -> String {
+    let quoted = serde_json::Value::String(value.to_string()).to_string();
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+fn login_vars(
+    claim: &Claim,
+    record: &InstanceClaim,
+    login: &Login,
+    template: &str,
+    now: u64,
+) -> Result<Vec<(&'static str, String)>, String> {
+    if let Some(why) = unfillable(claim, login, template) {
+        return Err(why);
+    }
+    let unminted = |kind: &str| format!("the instance has no `{kind}` phantom");
+    let expires_in = login.expires_at.map(|at| at.saturating_sub(now));
+    let mut out = Vec::new();
+    for var in claim::JSON_VARS.into_iter().filter(|v| template.contains(v)) {
+        let value = match var {
+            claim::ACCESS_JWT => {
+                jwt::access_phantom(&login.access, &record.phantom, now, expires_in).ok_or_else(|| unminted("access"))?
+            }
+            claim::ID_JWT => {
+                let life = jwt::access_life(&login.access, now, expires_in);
+                login
+                    .id
+                    .as_ref()
+                    .zip(record.minted.get(ID_TOKEN))
+                    .and_then(|((header, claims), marker)| jwt::id_phantom(header, claims, marker, now, life))
+                    .ok_or_else(|| unminted(ID_TOKEN))?
+            }
+            claim::REFRESH_PHANTOM => record.minted.get(REFRESH_TOKEN).cloned().ok_or_else(|| unminted(REFRESH_TOKEN))?,
+            claim::ACCOUNT_ID => account_id(claim, login).unwrap_or_default(),
+            _ => crate::inbox::rfc3339(now),
+        };
+        out.push((var, json_escaped(&value)));
+    }
+    Ok(out)
+}
+
+fn account_id(claim: &Claim, login: &Login) -> Option<String> {
+    let path = claim.pinned.brokered.as_ref()?.account_id.as_ref()?;
+    let claims: serde_json::Value = serde_json::from_str(&login.id.as_ref()?.1).ok()?;
+    let at = path.iter().try_fold(&claims, |at, key| at.get(key))?;
+    at.as_str().filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn substitute(template: &str, vars: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        match vars.iter().find(|(name, _)| rest.starts_with(name)) {
+            Some((name, value)) => {
+                out.push_str(value);
+                rest = &rest[name.len()..];
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn render_files(
     selected: &Selected,
     record: &InstanceClaim,
     home: &str,
     owner: &str,
     targets: &[Mount],
-) -> (Vec<File>, Vec<String>) {
-    let mut files = Vec::new();
-    let mut warnings = Vec::new();
+    held: &Held,
+    now: u64,
+) -> Rendered {
+    let mut out = Rendered::default();
     for (feature, w) in &selected.wirings {
         let base_url = base_url(w, record).unwrap_or_default();
         for f in &w.phantom.files {
-            let path = format!("{}/{}", home.trim_end_matches('/'), f.path);
+            let path = file_path(home, f);
             if let Some(target) = shared_cover(targets, &path) {
                 let env = match w.phantom.env.as_slice() {
                     [] => String::new(),
@@ -552,18 +711,33 @@ pub fn render_files(
                         vars.iter().map(|v| format!("`{v}`")).collect::<Vec<_>>().join(", ")
                     ),
                 };
-                warnings.push(format!(
+                out.warnings.push(format!(
                     "feature `{feature}`: `{path}` is under mount `{target}`, which isn't this instance's own: the `{}` \
                      phantom file is skipped{env}",
                     record.kind
                 ));
                 continue;
             }
-            let content = f.template.replace(claim::BASE_URL, &base_url).replace(claim::PHANTOM, &record.phantom);
-            files.push(File { path, owner: owner.to_string(), content });
+            let mut vars = vec![(claim::BASE_URL, base_url.clone()), (claim::PHANTOM, record.phantom.clone())];
+            let from_login = uses_login(f);
+            if from_login {
+                let filled = match held {
+                    Held::Login(login) => login_vars(&selected.claim, record, login, &f.template, now),
+                    Held::Unusable(why) => Err(why.clone()),
+                    Held::Nothing => continue,
+                };
+                match filled {
+                    Ok(more) => vars.extend(more),
+                    Err(why) => {
+                        out.notes.push(format!("feature `{feature}`: `{path}` isn't written, so its tool logs in itself: {why}"));
+                        continue;
+                    }
+                }
+            }
+            out.files.push(File { path, owner: owner.to_string(), content: substitute(&f.template, &vars), from_login });
         }
     }
-    (files, warnings)
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -601,11 +775,17 @@ fn covers(target: &str, path: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn shared(target: &str) -> Mount {
         Mount { target: target.into(), per_instance: false }
+    }
+
+    fn plain_files(selected: &Selected, record: &InstanceClaim, home: &str, owner: &str, targets: &[Mount]) -> (Vec<File>, Vec<String>) {
+        let out = render_files(selected, record, home, owner, targets, &Held::Nothing, 0);
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+        (out.files, out.warnings)
     }
 
     fn one_of(claim: &Claim, rec: &InstanceClaim) -> Selected {
@@ -684,10 +864,10 @@ mod tests {
         assert!(["api.anthropic.com", "platform.claude.com", "claude.com", "claude.ai"].iter().all(|h| proxied.hosts.contains(&h.to_string())));
         let env = env(anthropic, rec);
         assert_eq!(env, [("CLAUDE_CODE_OAUTH_TOKEN".to_string(), rec.phantom.clone()), ("ZIDANE_TOKEN".into(), rec.phantom.clone())]);
-        let (files, warnings) = render_files(anthropic, rec, "/home/dev", "dev", &[shared("/home/dev/.config/zidane")]);
+        let (files, warnings) = plain_files(anthropic, rec, "/home/dev", "dev", &[shared("/home/dev/.config/zidane")]);
         assert!(files.is_empty());
         assert!(warnings[0].starts_with("feature `./zidane`: `/home/dev/.config/zidane/token` is under mount"), "{warnings:?}");
-        let (files, _) = render_files(anthropic, rec, "/home/dev", "dev", &[]);
+        let (files, _) = plain_files(anthropic, rec, "/home/dev", "dev", &[]);
         assert_eq!(files[0].content, format!("{}\n", rec.phantom));
 
         #[derive(Serialize, Deserialize)]
@@ -720,7 +900,7 @@ mod tests {
         let proxied = &planned.proxy.as_ref().unwrap().hosts;
         assert!(["chatgpt.com", "auth.openai.com", "api.anthropic.com"].iter().all(|h| proxied.contains(&h.to_string())), "{proxied:?}");
         assert!(env(chatgpt, rec).is_empty(), "no phantom env");
-        let (files, warnings) = render_files(chatgpt, rec, "/home/dev", "dev", &[]);
+        let (files, warnings) = plain_files(chatgpt, rec, "/home/dev", "dev", &[]);
         assert!(files.is_empty() && warnings.is_empty());
     }
 
@@ -736,14 +916,14 @@ mod tests {
         let rec = plan(&selected, &[], None, None, None, &[], counter()).unwrap().claims.remove(0);
         let own = |target: &str| Mount { target: target.into(), per_instance: true };
         let render = |mounts: &[Mount]| {
-            let (files, warnings) = render_files(&selected[0], &rec, "/home/dev", "dev", mounts);
+            let (files, warnings) = plain_files(&selected[0], &rec, "/home/dev", "dev", mounts);
             (files.into_iter().map(|f| f.path).collect::<Vec<_>>(), warnings)
         };
         let both = ["/home/dev/.config/zidane/credentials.json", "/home/dev/.config/zidane/shared/token"];
 
         let (files, warnings) = render(&[own("/home/dev/.config/zidane")]);
         assert_eq!((files, warnings.len()), (both.map(String::from).to_vec(), 0), "a per-instance mount takes its phantom files");
-        assert_eq!(render_files(&selected[0], &rec, "/home/dev", "dev", &[own("/home/dev")]).0[0].content, format!("{{\"token\":\"{}\"}}", rec.phantom));
+        assert_eq!(plain_files(&selected[0], &rec, "/home/dev", "dev", &[own("/home/dev")]).0[0].content, format!("{{\"token\":\"{}\"}}", rec.phantom));
 
         let (files, warnings) = render(&[own("/home/dev/.config/zidane"), shared("/home/dev/.config/zidane/shared")]);
         assert_eq!(files, [both[0]], "a shared mount inside a per-instance one");
@@ -1027,7 +1207,7 @@ mod tests {
                 ("SENTRY_URL".to_string(), "http://127.0.0.1:29000".to_string())
             ]
         );
-        let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev/", "dev", &[shared("/workspaces/x")]);
+        let (files, warnings) = plain_files(&one_of(&claim, &rec), &rec, "/home/dev/", "dev", &[shared("/workspaces/x")]);
         assert!(warnings.is_empty());
         assert_eq!(
             files,
@@ -1035,14 +1215,15 @@ mod tests {
                 path: "/home/dev/.sentryclirc".into(),
                 owner: "dev".into(),
                 content: "[defaults]\nurl = http://127.0.0.1:29000\n\n[auth]\ntoken = sntrys_1\n".into(),
+                from_login: false,
             }]
         );
         for target in ["/home/dev", "/home/dev/", "/", "/home/dev/.sentryclirc"] {
-            let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[shared(target)]);
+            let (files, warnings) = plain_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[shared(target)]);
             assert!(files.is_empty(), "{target}");
             assert!(warnings[0].contains("phantom file is skipped"), "{warnings:?}");
         }
-        let (files, _) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[shared("/home/devx")]);
+        let (files, _) = plain_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[shared("/home/devx")]);
         assert_eq!(files.len(), 1);
 
         let claim = sentry();
@@ -1050,7 +1231,7 @@ mod tests {
         let rec = &planned.claims[0];
         assert!(rec.listeners.is_empty());
         assert_eq!(env(&one_of(&claim, rec), rec), [("SENTRY_AUTH_TOKEN".to_string(), "dsbx_sentry_1".to_string())]);
-        assert!(render_files(&one_of(&claim, rec), rec, "/home/dev", "dev", &[]).0.is_empty());
+        assert!(plain_files(&one_of(&claim, rec), rec, "/home/dev", "dev", &[]).0.is_empty());
         let hosts = planned.proxy.unwrap().hosts;
         assert_eq!(hosts, ["de.sentry.io", "sentry.io", "us.sentry.io"]);
     }
@@ -1061,7 +1242,7 @@ mod tests {
         let claim = crate::credentials::home::tests::github();
         let rec = plan(&sel(&[("./gh".into(), claim.clone())]), &[], None, None, None, &[], counter()).unwrap().claims.remove(0);
         assert_eq!(env(&one_of(&claim, &rec), &rec), [("GH_TOKEN".to_string(), "dsbx_github_1".to_string())]);
-        let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[shared("/workspaces/x")]);
+        let (files, warnings) = plain_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[shared("/workspaces/x")]);
         assert!(warnings.is_empty());
         assert_eq!(
             files,
@@ -1071,9 +1252,10 @@ mod tests {
                 content: "github.com:\n    users:\n        x-access-token:\n            oauth_token: dsbx_github_1\n    \
                           oauth_token: dsbx_github_1\n    user: x-access-token\n    git_protocol: https\n"
                     .into(),
+                from_login: false,
             }]
         );
-        let (files, warnings) = render_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[shared("/home/dev/.config/gh")]);
+        let (files, warnings) = plain_files(&one_of(&claim, &rec), &rec, "/home/dev", "dev", &[shared("/home/dev/.config/gh")]);
         assert!(files.is_empty());
         assert_eq!(
             warnings,
@@ -1088,7 +1270,7 @@ mod tests {
         let selected = vec![("./s".to_string(), sentry_cli()), ("./gh".to_string(), intercept("github"))];
         let planned = plan(&sel(&selected), &[], None, None, None, &[], counter()).unwrap();
         let mut rec = planned.claims;
-        let (files, _) = render_files(&one_of(&sentry_cli(), &rec[0]), &rec[0], "/home/dev", "dev", &[]);
+        let (files, _) = plain_files(&one_of(&sentry_cli(), &rec[0]), &rec[0], "/home/dev", "dev", &[]);
         rec[0].files = files;
         assert_eq!(by_phantom(&rec, "sntrys_1").map(|c| c.kind.as_str()), Some("sentry"));
         assert!(by_phantom(&rec, "sntrys_2").is_none());
@@ -1195,7 +1377,7 @@ mod tests {
     #[test]
     fn records_round_trip_through_toml() {
         let mut rec = plan(&sel(&[("./s".into(), sentry_cli())]), &[], None, None, None, &[], counter()).unwrap().claims;
-        rec[0].files = render_files(&one_of(&sentry_cli(), &rec[0]), &rec[0], "/home/dev", "dev", &[]).0;
+        rec[0].files = plain_files(&one_of(&sentry_cli(), &rec[0]), &rec[0], "/home/dev", "dev", &[]).0;
         #[derive(Serialize, Deserialize, PartialEq, Debug)]
         struct Wrap {
             claims: Vec<InstanceClaim>,
@@ -1288,5 +1470,241 @@ mod tests {
         assert_eq!(planned.proxy.unwrap().hosts, ["index.crates.io", "registry.npmjs.org"]);
         assert_eq!(planned.git.unwrap().hosts, ["static.crates.io"]);
         assert_eq!(planned.caches, ["index.crates.io"]);
+    }
+
+    pub(crate) const NOW: u64 = 1_800_000_000;
+
+    const REAL_ACCESS_SIGNATURE: &str = "UkVBTC1hY2Nlc3Mtc2lnbmF0dXJl";
+
+    pub(crate) fn codex() -> Claim {
+        let path = format!("{}/tests/fixtures/features/codex/devcontainer-feature.json", env!("CARGO_MANIFEST_DIR"));
+        let feature: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        claim::from_customizations("./codex", feature.get("customizations")).unwrap().remove(0)
+    }
+
+    fn id_claims(account: serde_json::Value) -> (String, String) {
+        let header = serde_json::json!({ "alg": "RS256", "typ": "JWT", "kid": "k1" });
+        let mut claims = serde_json::json!({ "email": "me@example.com", "iat": NOW - 100, "exp": NOW + 3500 });
+        if !account.is_null() {
+            claims["https://api.openai.com/auth"] = serde_json::json!({ "chatgpt_account_id": account, "chatgpt_plan_type": "plus" });
+        }
+        (header.to_string(), claims.to_string())
+    }
+
+    pub(crate) fn chatgpt_login(account: &str) -> Login {
+        let access = jwt::tests::token(
+            serde_json::json!({
+                "iss": "https://auth.openai.com",
+                "iat": NOW - 100,
+                "exp": NOW + 3600,
+                "jti": "real-jti",
+                "https://api.openai.com/auth": { "chatgpt_account_id": account, "chatgpt_plan_type": "plus" },
+            }),
+            REAL_ACCESS_SIGNATURE,
+        );
+        Login {
+            credential: "chatgpt".into(),
+            access,
+            expires_at: Some(NOW + 3600),
+            refresh: true,
+            id: Some(id_claims(account.into())),
+        }
+    }
+
+    fn codex_render(prior: &[InstanceClaim], held: &Held, now: u64, mint: impl FnMut(&Claim) -> Result<String>) -> (InstanceClaim, Rendered) {
+        let own = Mount { target: "/home/dev/.codex".into(), per_instance: true };
+        codex_render_under(&[shared("/workspaces/x"), own], prior, held, now, mint)
+    }
+
+    fn codex_render_under(
+        targets: &[Mount],
+        prior: &[InstanceClaim],
+        held: &Held,
+        now: u64,
+        mut mint: impl FnMut(&Claim) -> Result<String>,
+    ) -> (InstanceClaim, Rendered) {
+        let selected = select(vec![("./codex".to_string(), codex())]).unwrap();
+        let mut rec = plan(&selected, prior, None, None, None, &[], &mut mint).unwrap().claims.remove(0);
+        if let Held::Login(login) = held {
+            mint_file_phantoms(&selected[0], &mut rec, login, "/home/dev", targets, &mut mint).unwrap();
+        }
+        let rendered = render_files(&selected[0], &rec, "/home/dev", "dev", targets, held, now);
+        rec.files = rendered.files.clone();
+        (rec, rendered)
+    }
+
+    pub(crate) fn codex_auth_json(login: &Login, prior: &[InstanceClaim], now: u64, mint: impl FnMut(&Claim) -> Result<String>) -> (InstanceClaim, String) {
+        let (rec, rendered) = codex_render(prior, &Held::Login(login.clone()), now, mint);
+        assert!(rendered.warnings.is_empty() && rendered.notes.is_empty(), "{rendered:?}");
+        let [file] = &rec.files[..] else { panic!("one file: {:?}", rec.files) };
+        assert_eq!((file.path.as_str(), file.owner.as_str()), ("/home/dev/.codex/auth.json", "dev"));
+        let content = file.content.clone();
+        (rec, content)
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct CodexAuth {
+        pub access: String,
+        pub id: String,
+        pub refresh: String,
+        pub account: Option<String>,
+        pub last_refresh: u64,
+    }
+
+    pub(crate) fn codex_accepts(text: &str) -> Result<CodexAuth, String> {
+        let doc: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("`AuthDotJson` isn't JSON: {e}"))?;
+        let string = |v: &serde_json::Value, what: &str| v.as_str().map(str::to_string).ok_or(format!("`{what}` isn't a string"));
+        let api_key = doc.get("OPENAI_API_KEY").unwrap_or(&serde_json::Value::Null);
+        if !api_key.is_null() && !api_key.is_string() {
+            return Err("`OPENAI_API_KEY` is an `Option<String>`".into());
+        }
+        match doc.get("auth_mode") {
+            Some(mode) if mode != "chatgpt" => return Err(format!("`resolved_mode` is `{mode}`, not `AuthMode::Chatgpt`")),
+            None if !api_key.is_null() => return Err("`resolved_mode` is `AuthMode::ApiKey`: `OPENAI_API_KEY` isn't null".into()),
+            _ => {}
+        }
+        let tokens = doc.get("tokens").ok_or("`get_token_data`: no `tokens`")?;
+        let last_refresh = doc.get("last_refresh").ok_or("`get_token_data`: no `last_refresh`")?;
+        let last_refresh =
+            last_refresh.as_str().and_then(crate::broker::lfs::parse_rfc3339).ok_or("`last_refresh` isn't a `DateTime<Utc>`")?;
+        let decode_jwt_payload = |jwt: &str| -> Result<serde_json::Value, String> {
+            let mut parts = jwt.split('.');
+            let (Some(h), Some(p), Some(s)) = (parts.next(), parts.next(), parts.next()) else { return Err("`InvalidFormat`".into()) };
+            if h.is_empty() || p.is_empty() || s.is_empty() {
+                return Err("`InvalidFormat`".into());
+            }
+            let payload = jwt::base64url_decode(p).ok_or("the payload isn't `URL_SAFE_NO_PAD`")?;
+            serde_json::from_slice(&payload).map_err(|e| format!("the payload isn't JSON: {e}"))
+        };
+        let id = string(&tokens["id_token"], "id_token")?;
+        decode_jwt_payload(&id).map_err(|e| format!("`parse_chatgpt_jwt_claims`: {e}"))?;
+        let account = match &tokens["account_id"] {
+            serde_json::Value::Null => None,
+            v => Some(string(v, "account_id")?),
+        };
+        Ok(CodexAuth {
+            access: string(&tokens["access_token"], "access_token")?,
+            id,
+            refresh: string(&tokens["refresh_token"], "refresh_token")?,
+            account,
+            last_refresh,
+        })
+    }
+
+    #[test]
+    fn a_codex_instance_starts_logged_in_from_the_homes_chatgpt_login_with_phantoms_only() {
+        let login = chatgpt_login("acct-1");
+        let mut minted = 0;
+        let (rec, text) = codex_auth_json(&login, &[], NOW, |c| {
+            minted += 1;
+            mint_phantom(c)
+        });
+        assert_eq!(minted, 3, "the claim's phantom, then the refresh and id phantoms at run");
+        for kind in [REFRESH_TOKEN, ID_TOKEN] {
+            assert!(rec.minted[kind].starts_with("dsbx_chatgpt_") && rec.minted[kind] != rec.phantom, "{:?}", rec.minted);
+        }
+        let auth = codex_accepts(&text).unwrap();
+        assert_eq!((auth.account.as_deref(), auth.last_refresh), (Some("acct-1"), NOW));
+        assert_eq!(auth.refresh, rec.minted[REFRESH_TOKEN]);
+        let real = jwt::parse(&login.access).unwrap();
+        let access = jwt::parse(&auth.access).unwrap();
+        assert_eq!((access.signature, &access.header), (rec.phantom.as_str(), &real.header), "the instance's phantom is its marker");
+        assert_eq!((access.claims["iat"].as_u64(), access.claims["exp"].as_u64()), (Some(NOW), Some(NOW + 3600)), "the real token's remaining life");
+        assert_eq!(access.claims["https://api.openai.com/auth"], real.claims["https://api.openai.com/auth"]);
+        assert!(access.claims.get("jti").is_none());
+        let id = jwt::parse(&auth.id).unwrap();
+        assert_eq!(id.signature, rec.minted[ID_TOKEN]);
+        assert_eq!((id.claims["email"].as_str(), id.claims["exp"].as_u64()), (Some("me@example.com"), Some(NOW + 3600)), "its own span");
+        assert_eq!(by_phantom(std::slice::from_ref(&rec), &auth.access).map(|c| c.kind.as_str()), Some("chatgpt"));
+        assert_eq!(rec.minted_kind(&auth.refresh), Some(REFRESH_TOKEN));
+        assert_eq!(rec.minted_kind(&auth.id), Some(ID_TOKEN));
+        assert!(!text.contains(&login.access) && !text.contains(REAL_ACCESS_SIGNATURE), "nothing real: {text}");
+
+        let spec = broker_spec(std::slice::from_ref(&rec), None).unwrap();
+        assert_eq!(brokerfile::parse(&brokerfile::serialize(&spec)), Ok(spec), "the content holds the phantom the helper checks for");
+
+        let (again, text) = codex_auth_json(&login, std::slice::from_ref(&rec), NOW + 50, |_| panic!("minted once"));
+        assert_eq!((&again.phantom, &again.minted), (&rec.phantom, &rec.minted), "a rebuild keeps every marker");
+        let later = codex_accepts(&text).unwrap();
+        assert_eq!((later.refresh, jwt::parse(&later.id).unwrap().signature), (auth.refresh, rec.minted[ID_TOKEN].as_str()));
+        assert_eq!((jwt::parse(&later.access).unwrap().claims["iat"].as_u64(), later.last_refresh), (Some(NOW + 50), NOW + 50), "fresh JWT phantoms");
+    }
+
+    #[test]
+    fn the_login_variables_are_json_escaped_so_no_value_leaves_its_string() {
+        for account in ["a\",\"OPENAI_API_KEY\":\"sk-proj-REAL\"},\"x\":{\"y\":\"", "back\\slash\n\u{0}\u{7f}", "{now}{phantom}{accessToken}", "é\u{2028}"] {
+            let mut login = chatgpt_login("acct-1");
+            login.id = Some(id_claims(account.into()));
+            let (_, text) = codex_auth_json(&login, &[], NOW, mint_phantom);
+            let auth = codex_accepts(&text).unwrap_or_else(|e| panic!("{account:?}: {e}: {text}"));
+            assert_eq!(auth.account.as_deref(), Some(account), "verbatim, nothing substituted inside it");
+            let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!((doc["OPENAI_API_KEY"].is_null(), doc.as_object().unwrap().len()), (true, 4), "{text}");
+        }
+        assert_eq!(substitute("{a}{{b}}{", &[("{a}", "{b}".into()), ("{b}", "x".into())]), "{b}{x}{");
+    }
+
+    #[test]
+    fn without_a_usable_login_on_the_home_auth_json_is_left_to_codex() {
+        let (rec, rendered) = codex_render(&[], &Held::Nothing, NOW, mint_phantom);
+        assert!(rendered.files.is_empty() && rendered.notes.is_empty() && rendered.warnings.is_empty(), "no credential: silent");
+        assert!(rec.minted.is_empty());
+
+        let pasted = Held::Unusable("credential `chatgpt` holds a pasted token, not a login".into());
+        let (_, rendered) = codex_render(&[], &pasted, NOW, mint_phantom);
+        assert!(rendered.files.is_empty(), "{rendered:?}");
+        assert_eq!(
+            rendered.notes,
+            ["feature `./codex`: `/home/dev/.codex/auth.json` isn't written, so its tool logs in itself: credential `chatgpt` holds a pasted token, not a login"]
+        );
+
+        type Spoil = fn(&mut Login);
+        let cases: [(Spoil, &str); 5] = [
+            (|l| l.access = "not-a-jwt".into(), "credential `chatgpt`'s access token isn't a JWT"),
+            (|l| l.id = None, "credential `chatgpt` holds no id token"),
+            (|l| l.id = Some(("not json".into(), "{}".into())), "credential `chatgpt` holds no id token"),
+            (|l| l.refresh = false, "credential `chatgpt` holds no refresh token"),
+            (|l| l.id = Some(id_claims(serde_json::Value::Null)), "credential `chatgpt`'s id token names no account"),
+        ];
+        for (spoil, why) in cases {
+            let mut login = chatgpt_login("acct-1");
+            spoil(&mut login);
+            let (rec, rendered) = codex_render(&[], &Held::Login(login), NOW, mint_phantom);
+            assert!(rendered.files.is_empty() && rendered.warnings.is_empty(), "{why}: {rendered:?}");
+            assert!(rendered.notes[0].ends_with(&format!("logs in itself: {why}")), "{:?}", rendered.notes);
+            assert!(rec.minted.is_empty(), "{why}: nothing minted for a file that isn't written: {:?}", rec.minted);
+        }
+
+        let (rec, rendered) =
+            codex_render_under(&[shared("/home/dev/.codex")], &[], &Held::Login(chatgpt_login("acct-1")), NOW, mint_phantom);
+        assert!(rendered.files.is_empty() && rendered.warnings[0].contains("isn't this instance's own"), "{rendered:?}");
+        assert!(rec.minted.is_empty(), "nothing minted for a file under a shared mount: {:?}", rec.minted);
+    }
+
+    #[test]
+    fn a_login_during_the_run_drops_the_login_files_it_rendered_and_keeps_the_others() {
+        let (mut rec, _) = codex_auth_json(&chatgpt_login("acct-1"), &[], NOW, mint_phantom);
+        assert!(rec.files[0].from_login);
+        let plain = File { path: "/home/dev/.other/token".into(), owner: "dev".into(), content: rec.phantom.clone(), from_login: false };
+        rec.files.push(plain.clone());
+
+        let mut written = vec![rec.clone()];
+        keep_minted(&mut written, std::slice::from_ref(&rec));
+        assert_eq!(written[0], rec, "the same markers: no login happened");
+
+        let mut on_disk = rec.clone();
+        on_disk.minted.insert(ID_TOKEN.into(), "dsbx_chatgpt_idlogin".into());
+        let mut written = vec![rec.clone()];
+        keep_minted(&mut written, &[on_disk]);
+        assert_eq!(written[0].minted[ID_TOKEN], "dsbx_chatgpt_idlogin");
+        assert_eq!(written[0].files, [plain], "the tool wrote its own after that login");
+
+        #[derive(Serialize, Deserialize)]
+        struct Saved {
+            files: Vec<File>,
+        }
+        let text = toml::to_string(&Saved { files: rec.files.clone() }).unwrap();
+        assert_eq!(text.matches("from_login").count(), 1, "left out when false: {text}");
+        assert_eq!(toml::from_str::<Saved>(&text).unwrap().files, rec.files);
     }
 }

@@ -97,6 +97,29 @@ pub fn phantom_from(
     Ok(format!("{}.{}.{marker}", encode(header)?, encode(&claims)?))
 }
 
+pub fn lifetime(claims: &Map<String, Value>, now: u64, expires_in: Option<u64>) -> u64 {
+    match claims.get("exp").and_then(Value::as_u64) {
+        Some(exp) => exp.saturating_sub(now),
+        None => expires_in.unwrap_or(0),
+    }
+}
+
+pub fn access_life(real: &str, now: u64, expires_in: Option<u64>) -> u64 {
+    parse(real).map_or(expires_in.unwrap_or(0), |j| lifetime(&j.claims, now, expires_in))
+}
+
+pub fn access_phantom(real: &str, marker: &str, now: u64, expires_in: Option<u64>) -> Option<String> {
+    phantom(real, marker, now, access_life(real, now, expires_in)).ok()
+}
+
+pub fn id_phantom(header: &str, claims: &str, marker: &str, now: u64, access_life: u64) -> Option<String> {
+    let header: Map<String, Value> = serde_json::from_str(header).ok()?;
+    let claims: Map<String, Value> = serde_json::from_str(claims).ok()?;
+    let seconds = |name: &str| claims.get(name).and_then(Value::as_u64);
+    let own = seconds("exp").zip(seconds("iat")).and_then(|(exp, iat)| exp.checked_sub(iat)).filter(|life| *life > 0);
+    phantom_from(&header, &claims, marker, now, own.unwrap_or(access_life)).ok()
+}
+
 fn is_segment(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }

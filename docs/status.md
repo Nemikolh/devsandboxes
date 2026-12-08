@@ -46,7 +46,9 @@ limitation means editing this file in the same commit.
   injected like any call, the session relayed as opaque bytes), and
   `devsandbox login chatgpt` on the home by OpenAI's device login (step
   3, seventh part: the `openai-device` login, stored and renewed as the
-  brokered one). Next: Codex's phantom `auth.json` (step 3).
+  brokered one), and Codex's phantom `auth.json` (step 3, eighth part: a
+  new Codex instance starts logged in when the home holds a `chatgpt`
+  login, with JWT phantoms and a refresh phantom minted at `run`).
   → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
 
 
@@ -450,6 +452,15 @@ is frozen: no new work on it.
   broker serves the version it was pinned to at `run`, from the copy
   `credentials.toml` recorded then.
   → [providers](architecture/credentials/providers.md#how-a-feature-wires-a-built-in); `broker::policy::steps`
+- A phantom file filled from the home's login (Codex's `auth.json`) is
+  rendered at `run` and `rebuild` only: a `devsandbox login chatgpt`
+  after `run` reaches it at the next rebuild (until then Codex logs in
+  itself, the brokered login replacing the stored one), and `start`
+  writes the recorded copy again, its JWT phantoms' `exp` from `run`
+  (Codex refreshes once that passes, and the broker answers). After a
+  brokered login in the sandbox, the record drops it: Codex keeps its
+  own until the next rebuild renders it from the new login.
+  → [images and features](architecture/instances/images-and-features.md#credential-claims); `credentials::instance::render_files`
 - Two claims of different kinds (a built-in's wiring and another feature's
   claim, or two feature claims) setting the same env var or phantom file
   aren't refused: both are applied and the last one wins. Only wirings of

@@ -66,8 +66,10 @@ never ships. `is_builtin` answers from the file list, parsed or not.
   `body`'s own encoding is refused, so a claim has one spelling), the
   `account` fields of the token response and the `accountClaims` of its
   `id_token` (each a path of whole claim names, so a name may hold `.`,
-  `:` or `/`), 1 to 4 in all, naming whose the tokens are, and the
-  `hold` in seconds. Every URL is https, with no
+  `:` or `/`), 1 to 4 in all, naming whose the tokens are, `accountId`,
+  one such path, the id claim a phantom file's `{accountId}` reads
+  (absent, it leaves the canonical form as it was), and the `hold` in
+  seconds. Every URL is https, with no
   query or fragment, on one of the claim's `auth` upstreams, and the
   token, user-code and poll endpoints are three. A field left out leaves
   the canonical form as it was.
@@ -95,8 +97,8 @@ A feature names a built-in's kind under
 (`claim::parse` takes the built-in's pinned part and the feature's
 wiring): `phantom.env` and `phantom.files` (no `prefix`) and `ca`, each
 optional: a tool that writes its own token file after a brokered login
-(Codex's `auth.json`) needs no phantom wiring, though the instance still
-gets the claim's phantom.
+needs no phantom wiring, though the instance still gets the claim's
+phantom.
 Any other field there is refused, naming the built-in: the pinned ones,
 and `git` and `baseUrl` too (a git host leaves the shared proxy port, for
 every wiring of the claim; a built-in that needs one names it in its
@@ -121,17 +123,51 @@ Its CA (`NODE_EXTRA_CA_CERTS`) and proxy (`HTTPS_PROXY` and
 `https_proxy`) are set for every intercepting instance
 (`instance::intercept_env`), so the wiring names neither.
 
-Codex's (`tests/fixtures/features/codex/`) wires no phantom and names
-its CA env, which gets the image's system bundle: `CODEX_CA_CERTIFICATE`
-adds to Codex's roots, where `SSL_CERT_FILE` would replace the platform
-store for its WebSocket client. Its `CODEX_HOME` (the default
-`~/.codex`) is a per-instance bind dir,
+A phantom file's template holds `{phantom}` (the plain phantom) or
+`{accessToken}`, and may hold the login variables
+(`claim::JSON_VARS`), filled at `run` from the home's record of the
+credential the claim resolves to: `{accessToken}` (a JWT phantom of the
+real access token, the instance's phantom as its marker), `{idToken}` (a
+JWT phantom of the kept id claims, the instance's id phantom as its
+marker), `{refreshToken}` (the instance's refresh phantom), `{accountId}`
+(the id claim at the claim's pinned `brokered.accountId`) and `{now}`
+(the render time, RFC 3339). Each value is JSON-escaped, so a template
+naming one is JSON with each of them inside a string
+(`claim::check_json_template`, at parse): no value, a provider's claim
+included, can leave its string. `{accessToken}`, `{idToken}`,
+`{refreshToken}` and `{accountId}` are for a built-in's brokered login
+only (a feature's own claim's wiring isn't approved, so it copies no
+token's claims), `{accountId}` where it names `brokered.accountId`. A record that can't fill one (no
+credential, a pasted token, no JWT, no id or refresh token, no account
+id) leaves the file unwritten, so the tool's own login writes it
+([images and
+features](../instances/images-and-features.md#credential-claims),
+*Phantom files*).
+
+Codex's (`tests/fixtures/features/codex/`) writes its `auth.json` and
+names its CA env, which gets the image's system bundle:
+`CODEX_CA_CERTIFICATE` adds to Codex's roots, where `SSL_CERT_FILE`
+would replace the platform store for its WebSocket client. Its
+`CODEX_HOME` (the default `~/.codex`) is a per-instance bind dir,
 `${sharedVolumes}/codex/${instance}`:
 
 ```json
 "mounts": [{ "type": "bind", "source": "${sharedVolumes}/codex/${instance}", "target": "${containerEnv:HOME}/.codex" }],
-"customizations": { "devsandbox": { "credentials": { "chatgpt": { "ca": { "env": "CODEX_CA_CERTIFICATE" } } } } }
+"customizations": { "devsandbox": { "credentials": { "chatgpt": {
+  "phantom": { "files": [{ "path": ".codex/auth.json", "template": "{\"auth_mode\": \"chatgpt\", \"OPENAI_API_KEY\": null, \"tokens\": {\"id_token\": \"{idToken}\", \"access_token\": \"{accessToken}\", \"refresh_token\": \"{refreshToken}\", \"account_id\": \"{accountId}\"}, \"last_refresh\": \"{now}\"}" }] },
+  "ca": { "env": "CODEX_CA_CERTIFICATE" }
+} } } }
 ```
+
+That is the smallest `auth.json` Codex `rust-v0.174.0` takes as a
+ChatGPT login (`AuthDotJson`, `TokenData`): `auth_mode` `chatgpt` (or
+none, with `OPENAI_API_KEY` null), an `id_token` whose payload is
+unpadded base64url JSON, `access_token` and `refresh_token` strings,
+`last_refresh` (without it the tokens go unused); `account_id` is
+optional, and Codex sends it as `chatgpt-account-id`. Its refresh goes to
+the default token endpoint and client id, as no `oauth_provenance` is
+written. Codex replaces the file after its own refresh and refuses to
+when it is read-only; it is the exec user's, `0600`.
 
 A token-file wiring (zidane's `credentials.json` in its config dir) is
 written only where the file is the instance's own: outside any mount, or
@@ -309,7 +345,10 @@ Its routes are read from Codex's source (`rust-v0.174.0`), not from a run.
   recorded approved; the claim's `note` says the login is that device
   sign-in and a login Codex runs in a sandbox is brokered. Or Codex's own
   device login in a sandbox, brokered. No `check` route: the token is
-  stored unchecked.
+  stored unchecked. With that login on the home, a Codex instance `run`
+  afterwards starts logged in: the codex feature's `auth.json` phantom
+  file is filled from it (*How a feature wires a built-in*), so Codex
+  neither logs in again nor asks the home to replace the login.
 - **Brokered**: Codex's client id `app_EMoamEEZ73f0CkXaXp7hrann`; no
   browser login; `device` with `usercode`
   `https://auth.openai.com/api/accounts/deviceauth/usercode`, `poll`
@@ -319,7 +358,8 @@ Its routes are read from Codex's source (`rust-v0.174.0`), not from a run.
   `json` (Codex's code exchange is a form, its refresh JSON); no `account`
   fields, `accountClaims` `email` and `https://api.openai.com/auth` →
   `chatgpt_account_id` (the confirmation shows the login's email and
-  ChatGPT account); `hold` 300, past Codex's exchange, which sets no
+  ChatGPT account); `accountId` that same `chatgpt_account_id` path, the
+  `{accountId}` of a phantom file; `hold` 300, past Codex's exchange, which sets no
   response timeout. The login request holds the tokens; confirmed,
   Codex gets JWT phantoms of its access and id tokens (their claims,
   `exp` and `https://api.openai.com/auth`, are the real ones'; the

@@ -2017,6 +2017,99 @@ mod tests {
 
     #[cfg(unix)]
     #[test_utils::docker_test(helper)]
+    fn a_codex_instance_starts_logged_in_from_the_homes_chatgpt_login_with_docker() -> Result<(), String> {
+        isolated("codex_child")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_child() {
+        use crate::credentials::store::{IdClaims, OAuthToken, Record, Secret, Store};
+        let Some(root) = isolated_root("codex_child") else { return };
+        let (repo, cfg) = (root.join("repo"), root.join("cfg"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let feature = cfg.join("features/codex");
+        std::fs::create_dir_all(&feature).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/features/codex");
+        std::fs::copy(fixture.join("install.sh"), feature.join("install.sh")).unwrap();
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.join("devcontainer-feature.json")).unwrap()).unwrap();
+        metadata["mounts"] = serde_json::json!([
+            { "type": "volume", "source": "codex-own-${devcontainerId}", "target": "/home/dev/.codex" },
+        ]);
+        std::fs::write(feature.join("devcontainer-feature.json"), metadata.to_string()).unwrap();
+        let name = format!("codex-{}", std::process::id());
+        std::fs::write(
+            cfg.join("Dockerfile"),
+            "FROM alpine:3.20\nRUN adduser -D -u 1000 dev && mkdir -p /home/dev/.codex && chown -R dev /home/dev/.codex\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cfg.join(CONFIG_FILE),
+            format!(
+                "[sandbox.{name}]\nfolder = \"../repo\"\nbuild.dockerfile = \"Dockerfile\"\nremoteUser = \"dev\"\n\
+                 features = {{ \"./features/codex\" = {{}} }}\n"
+            ),
+        )
+        .unwrap();
+        let data = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let path = crate::credentials::home::path(&data);
+        crate::credentials::home::update(&path, |h| Ok(h.insert("chatgpt".into(), crate::credentials::home::Entry::new("chatgpt", None)))).unwrap();
+        let login = crate::credentials::instance::tests::chatgpt_login("acct-1");
+        let (header, claims) = login.id.clone().unwrap();
+        let record = OAuthToken {
+            access_token: Secret::new(login.access.clone()),
+            refresh_token: Some(Secret::new("rt_REAL".into())),
+            expires_at: login.expires_at,
+            refresh_expires_at: None,
+            token_url: "https://auth.openai.com/oauth/token".into(),
+            client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
+            scope: None,
+            body: crate::credentials::claim::Body::Json,
+            id_claims: Some(IdClaims { header, claims }),
+        };
+        Store::in_data(&data).put("chatgpt", &Record::OAuth(record)).unwrap();
+        let project = services::project_id(&cfg).unwrap();
+        let container = format!("{NAME_PREFIX}{name}");
+        let image = image::sandbox_image(&project, &name);
+        let features_image = image::features_image(&project, &name);
+        let cleanup = || {
+            let mut volumes =
+                State::load().ok().and_then(|s| s.instances.get(&name).map(|i| i.volumes.clone())).unwrap_or_default();
+            let mounted = backend().output_quiet(&["inspect", "-f", "{{range .Mounts}}{{.Name}} {{end}}", &container]);
+            volumes.extend(mounted.unwrap_or_default().split_whitespace().map(str::to_string));
+            crate::commands::rm::remove_container(&container, &project, &name);
+            let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+            for v in volumes.iter().filter(|v| v.starts_with("codex-own-")) {
+                let _ = backend().output_quiet(&["volume", "rm", "-f", v]);
+            }
+        };
+        crate::test_support::with_cleanup(cleanup, || {
+            run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
+            let state = State::load().unwrap();
+            let info = state.instances.get(&name).expect("instance recorded");
+            let [claim] = &info.claims[..] else { panic!("one claim: {:?}", info.claims) };
+            assert_eq!(claim.kind, "chatgpt");
+            let minted = |kind: &str| claim.minted.get(kind).cloned().unwrap_or_else(|| panic!("{kind} minted at run: {:?}", claim.minted));
+            let (refresh, id) = (minted(crate::credentials::instance::REFRESH_TOKEN), minted(crate::credentials::instance::ID_TOKEN));
+            let probe = "f=\"$HOME/.codex/auth.json\"; for i in $(seq 100); do [ -s \"$f\" ] && break; sleep 0.1; done; \
+                         echo \"$(id -un) $(stat -c '%U %a' \"$f\")\"; cat \"$f\"";
+            let argv = crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), probe.into()], false);
+            let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+            let (stat, text) = out.split_once('\n').unwrap_or_else(|| panic!("{out}"));
+            let owner = &claim.files.iter().find(|f| f.path == "/home/dev/.codex/auth.json").expect("auth.json recorded").owner;
+            assert_eq!(stat, format!("{owner} {owner} 600"), "the exec user's own, so Codex rewrites it after a refresh: {out}");
+            assert!(!text.contains("rt_REAL") && !text.contains(&login.access), "nothing real: {text}");
+            let auth = crate::credentials::instance::tests::codex_accepts(text).unwrap_or_else(|e| panic!("{e}: {text}"));
+            assert_eq!(crate::credentials::jwt::parse(&auth.access).unwrap().signature, claim.phantom);
+            assert_eq!(crate::credentials::jwt::parse(&auth.id).unwrap().signature, id);
+            assert_eq!((auth.refresh, auth.account.as_deref()), (refresh, Some("acct-1")));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test_utils::docker_test(helper)]
     fn unapproved_claim_rolls_back_a_run_and_keeps_a_rebuild_with_docker() -> Result<(), String> {
         isolated("unapproved_child")
     }

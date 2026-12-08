@@ -251,20 +251,60 @@ normalized (`//` and `.` dropped); under any other mount the file is
 skipped with a warning. What can't be placed counts as shared: a mount
 spec that doesn't parse (by the target it names, else covering `/`), a
 target or path with `..`.
+A template may name the login variables (`{accessToken}`, `{idToken}`,
+`{refreshToken}`, `{accountId}`, `{now}`), filled at `run` from the
+home's record of the claim's credential with phantoms only: JWT
+phantoms of the access token and of the kept id claims, the refresh
+phantom, the id claim the claim's `brokered.accountId` names. Each is
+JSON-escaped, so such a template must be JSON with each of them inside
+a string. All but `{now}` are for a built-in claim's brokered login
+only. `run` mints the refresh and id phantoms a file it will write
+needs when the claim has none, recorded with the instance; a record
+that can't fill the file leaves it unwritten. A brokered login in the
+sandbox drops the claim's recorded files filled from a login.
 
 - Why: the skip guarded logins shared through a mount; a per-instance
   mount holds only this instance's state, so its phantom there reaches
   no other instance and overwrites no real login (devsbd still leaves a
   file it didn't write alone). Agents keep their config dir on such a
-  mount so a rebuild keeps their state.
+  mount so a rebuild keeps their state. The login variables let a new
+  instance start logged in (Codex's `auth.json` needs an id token, an
+  account id and a refresh token, none of which the plain phantom is)
+  instead of the tool logging in again and the home confirming a
+  replace of the login it already holds. A refresh is answered only for
+  the refresh phantom the instance records, so whoever hands the
+  sandbox one records it first: `run` for the file it writes, the
+  broker for a login's answer; kept across rebuilds, the file's refresh
+  phantom is the one the broker answers. Minting only for a file that
+  will be written leaves no phantom recorded that nothing holds.
+  JSON-escaping inside a string, checked at parse, keeps a provider's
+  claim value (an account id) from adding fields to the file. A
+  feature's own claim gets no token variable: its wiring isn't
+  approved, so it must not copy a token's header and claims into the
+  container. After a login in the sandbox the tool holds its own file,
+  of that login's account, and Codex's refresh never rewrites
+  `account_id`; `start`, which writes the recorded file again, would
+  put back the earlier account, so the record drops it and the next
+  rebuild renders it from the new login.
 - Rejected: env-only wiring (Codex and zidane read their tokens from
   files); writing under any mount (a shared one hands the phantom to
   every instance mounting it, and clobbers a real login there); matching
   a bind source by prefix (a per-instance dir's parent is shared) or by
   the path as given (a recorded dir swapped for a symlink would be
-  trusted).
+  trusted); a per-file `format` field for escaping (one more field, and
+  a raw value outside a string would still be possible: requiring the
+  string is the rule); hard-coding Codex's account claim (a provider is
+  claim data, so `brokered.accountId` names it); writing the file with
+  no usable login (no real token's claims to copy, and Codex offers its
+  own login only while it has no `auth.json`); re-rendering at
+  `start` (it would read the store at every start, heal and forward,
+  and the JWT phantoms' `exp` from `run` costs Codex one refresh at
+  most); swapping a re-login's markers into the recorded file (its
+  account id and claims would still be the earlier login's).
 - Code: `credentials::instance::render_files`, `credentials::instance::Mount`,
-  `commands::run::claims::mount_targets`
+  `commands::run::claims::mount_targets`, `credentials::instance::mint_file_phantoms`,
+  `credentials::instance::InstanceClaim::drop_login_files`, `credentials::claim::JSON_VARS`,
+  `commands::run::claims::held`
 
 ## Revoking
 
@@ -650,7 +690,8 @@ signature is the provider's.
   may not echo it, and it's a claim the client reads, where the
   signature segment is the one it never parses).
 - Code: `credentials::jwt::marker`, `credentials::jwt::phantom`,
-  `credentials::jwt::phantom_from`, `credentials::instance::by_phantom`,
+  `credentials::jwt::phantom_from`, `credentials::jwt::lifetime`,
+  `credentials::jwt::id_phantom`, `credentials::instance::by_phantom`,
   `credentials::instance::looks_like_phantom`, `broker::policy::leaked`,
   `broker::policy::refresh_holder`, `broker::exchange::answer`,
   `broker::exchange::refreshed`

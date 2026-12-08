@@ -386,6 +386,35 @@ fn a_jwt_phantom_is_known_by_its_signature_segment_whatever_its_claims() {
     assert_eq!(holder(&real).0, None);
 }
 
+struct ChatgptHome;
+
+impl Sources for ChatgptHome {
+    fn home(&self) -> Result<Home> {
+        Ok(Home::from([("chatgpt".to_string(), Entry::new("chatgpt", None))]))
+    }
+    fn access(&self, _: &Instance, kind: &str) -> Result<Option<Access>> {
+        assert_eq!(kind, "chatgpt");
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_rendered_codex_auth_json_injects_its_access_token_and_refreshes_with_its_refresh_token() {
+    use crate::credentials::instance::{mint_phantom, tests::{NOW, chatgpt_login, codex_accepts, codex_auth_json}};
+    let (rec, text) = codex_auth_json(&chatgpt_login("acct-1"), &[], NOW, mint_phantom);
+    let auth = codex_accepts(&text).unwrap();
+    let mut state = State::default();
+    state.instances.insert("web-1".into(), instance("web-1", vec![rec.clone()]));
+
+    let o = exchange_at(&state, &ChatgptHome, "POST", "chatgpt.com", "/backend-api/codex/responses", &bearer(&auth.access));
+    let i = injected(&o);
+    assert_eq!((i.credential.as_str(), o.context.phantom), ("chatgpt", Some(Phantom::Own)));
+    assert_eq!(o.context.scope.as_deref(), Some("model"));
+    assert_eq!(refresh_holder(&state, &caller(), "chatgpt", &rec.phantom, "chatgpt", &auth.refresh), (Some(Phantom::Own), Ok(())));
+    let o = exchange_at(&state, &ChatgptHome, "POST", "chatgpt.com", "/backend-api/codex/responses", &bearer(&auth.id));
+    assert_eq!((refused(&o, "`id_token` phantom").verdict, o.context.phantom), ("leak", Some(Phantom::Own)));
+}
+
 #[test]
 fn repeated_or_doubly_filled_slots() {
     let c = Case::new();

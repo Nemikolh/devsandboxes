@@ -18,7 +18,9 @@
 //! failed, so retrying means rebuilding it; a refused `run` left nothing.
 //!
 //! A claim with no credential here is wired anyway, so a later `login` works
-//! without a rebuild. The package cache's hosts are wired outside
+//! without a rebuild, but for a phantom file filled from the login, which
+//! the next rebuild writes (until then the tool logs in itself). The
+//! package cache's hosts are wired outside
 //! `brokered_here` (the cache holds no credential) but only on unix with the
 //! helper embedded: without it nothing listens on the port `HTTPS_PROXY`
 //! would name and every install would fail. `brokered_here` skips, with a
@@ -144,9 +146,10 @@ pub(super) fn wire(
     if kept.is_empty() && cache_hosts.is_empty() {
         return Ok(wired);
     }
-    if !kept.is_empty() {
-        check_credentials(props, profile, &kept, unapproved, prior.map(|_| instance))?;
-    }
+    let credentials = match kept.is_empty() {
+        true => Vec::new(),
+        false => check_credentials(props, profile, &kept, unapproved, prior.map(|_| instance))?,
+    };
     let prior_claims = prior.map(|i| i.claims.as_slice()).unwrap_or_default();
     let prior_port = prior.and_then(|i| i.intercept.as_ref()).map(|i| i.port);
     let prior_git_port = prior.and_then(|i| i.intercept.as_ref()).and_then(|i| i.git.as_ref()).map(|g| g.port);
@@ -161,13 +164,21 @@ pub(super) fn wire(
         instance::mint_phantom,
     )?;
     let mut claims = planned.claims;
-    for (selected, record) in kept.iter().zip(claims.iter_mut()) {
+    let now = Instance::now();
+    for ((selected, record), credential) in kept.iter().zip(claims.iter_mut()).zip(&credentials) {
         wired.env.extend(instance::env(selected, record));
-        let (files, warnings) = instance::render_files(selected, record, home, owner, targets);
-        for w in warnings {
+        let held = held(selected, credential.as_deref());
+        if let instance::Held::Login(login) = &held {
+            instance::mint_file_phantoms(selected, record, login, home, targets, instance::mint_phantom)?;
+        }
+        let rendered = instance::render_files(selected, record, home, owner, targets, &held, now);
+        for w in rendered.warnings {
             super::notes::noted!("warning: {w}");
         }
-        record.files = files;
+        for n in rendered.notes {
+            super::notes::noted!("note: {n}");
+        }
+        record.files = rendered.files;
     }
     wired.claims = claims;
     if let Some(shared) = planned.proxy {
@@ -392,13 +403,47 @@ fn brokered_here(dir: &Path, kept: Vec<Selected>) -> Result<Option<Vec<Selected>
 }
 
 #[cfg(unix)]
+fn held(selected: &Selected, credential: Option<&str>) -> instance::Held {
+    match (instance::needs_login(selected), credential) {
+        (true, Some(name)) => match data_dir() {
+            Ok(data) => held_in(&data, name),
+            Err(e) => instance::Held::Unusable(format!("the credential store can't be found: {e:#}")),
+        },
+        _ => instance::Held::Nothing,
+    }
+}
+
+#[cfg(not(unix))]
+fn held(_: &Selected, _: Option<&str>) -> instance::Held {
+    instance::Held::Nothing
+}
+
+#[cfg(unix)]
+fn held_in(data: &Path, name: &str) -> instance::Held {
+    use crate::credentials::store::{Record, Store};
+    use instance::Held;
+    match Store::in_data(data).get(name) {
+        Ok(Some(Record::OAuth(t))) => Held::Login(instance::Login {
+            credential: name.to_string(),
+            access: t.access_token.expose().to_string(),
+            expires_at: t.expires_at,
+            refresh: t.refresh_token.is_some(),
+            id: t.id_claims.map(|c| (c.header, c.claims)),
+        }),
+        Ok(Some(Record::Static { .. })) => Held::Unusable(format!("credential `{name}` holds a pasted token, not a login")),
+        Ok(None) => Held::Unusable(format!("credential `{name}` holds no secret")),
+        Err(e) => Held::Unusable(format!("credential `{name}`'s secret can't be read: {e:#}")),
+    }
+}
+
+#[cfg(unix)]
 fn check_credentials(
     props: &SandboxProperties,
     profile: Option<&str>,
     kept: &[Selected],
     unapproved: Unapproved,
     rebuilt: Option<&str>,
-) -> Result<()> {
+) -> Result<Vec<Option<String>>> {
     let data = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))?;
     let path = crate::credentials::home::path(&data);
     check_credentials_at(&path, props, profile, kept, unapproved, rebuilt, &mut crate::commands::login::Stdio)
@@ -413,10 +458,11 @@ fn check_credentials_at(
     mode: Unapproved,
     rebuilt: Option<&str>,
     term: &mut dyn crate::commands::login::Term,
-) -> Result<()> {
+) -> Result<Vec<Option<String>>> {
     use crate::credentials::home;
     let creds = home::load(path)?;
     use crate::credentials::{claim::TokenKind, tokens};
+    let mut resolved = Vec::new();
     for s in kept {
         let (claim, label) = (&s.claim, features_label(&s.features()));
         let kind = claim.kind.as_str();
@@ -426,11 +472,8 @@ fn check_credentials_at(
         let Some((name, entry)) = home::resolve(&creds, kind, named, profile)? else {
             let any = [TokenKind::App, TokenKind::User];
             tokens::pick(claim.pinned.tokens.as_ref(), &any, wanted, kind, named.unwrap_or(kind))?;
-            super::notes::noted!(
-                "warning: {label}: no `{kind}` credential here: `devsandbox login {}` stores one; \
-                 the sandbox is wired for it, no rebuild needed",
-                named.unwrap_or(kind)
-            );
+            super::notes::noted!("warning: {label}: no `{kind}` credential here: {}", no_credential(s, named.unwrap_or(kind)));
+            resolved.push(None);
             continue;
         };
         let version = claim.version();
@@ -451,19 +494,31 @@ fn check_credentials_at(
             }
         }
         tokens::pick(claim.pinned.tokens.as_ref(), &tokens::offered(&entry.as_)?, wanted, kind, name)?;
+        resolved.push(Some(name.to_string()));
     }
-    Ok(())
+    Ok(resolved)
 }
 
 #[cfg(not(unix))]
 fn check_credentials(
     _: &SandboxProperties,
     _: Option<&str>,
-    _: &[Selected],
+    kept: &[Selected],
     _: Unapproved,
     _: Option<&str>,
-) -> Result<()> {
-    Ok(())
+) -> Result<Vec<Option<String>>> {
+    Ok(vec![None; kept.len()])
+}
+
+#[cfg(unix)]
+fn no_credential(selected: &Selected, name: &str) -> String {
+    match instance::needs_login(selected) {
+        true => format!(
+            "the sandbox is wired for it, so its tool can log in itself now, or `devsandbox login {name}` stores one \
+             and the next rebuild writes the phantom file filled from it"
+        ),
+        false => format!("`devsandbox login {name}` stores one; the sandbox is wired for it, no rebuild needed"),
+    }
 }
 
 fn features_label(features: &[String]) -> String {
@@ -753,6 +808,52 @@ mod tests {
         assert_eq!(entry.approved.len(), 1, "recorded once");
         assert_eq!(entry.approved_claim(&claim.version()), Some(claim.canonical().as_str()));
         assert!(entry.pending.is_empty(), "never pending");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_credential_a_claim_resolves_to_gives_its_login_for_the_phantom_files() {
+        use crate::credentials::home::{self, Entry, Home};
+        use crate::credentials::store::{IdClaims, OAuthToken, Record, Secret, Store};
+        let dir = std::env::temp_dir().join(format!("dsv-run-claims-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = home::path(&dir);
+        let kept = instance::select(vec![("./codex".into(), instance::tests::codex()), ("./claude-code".into(), crate::credentials::claim::parse("anthropic", &serde_json::json!({ "phantom": { "env": ["T"] } })).unwrap())]).unwrap();
+        assert_eq!(kept.iter().map(instance::needs_login).collect::<Vec<_>>(), [true, false], "only a file with login variables reads the store");
+        assert!(no_credential(&kept[0], "chatgpt").ends_with("its tool can log in itself now, or `devsandbox login chatgpt` stores one and the next rebuild writes the phantom file filled from it"));
+        assert!(no_credential(&kept[1], "claude").ends_with("no rebuild needed"));
+        let props = crate::config::Config::parse("[sandbox.s]\nimage = \"x\"\n").unwrap().resolve_sandbox("s").unwrap().properties;
+        let check = || check_credentials_at(&path, &props, None, &kept, Unapproved::Refuse, None, &mut no_term()).unwrap();
+        assert_eq!(check(), [None, None]);
+        home::update(&path, |h: &mut Home| Ok(h.insert("chatgpt".into(), Entry::new("chatgpt", None)))).unwrap();
+        assert_eq!(check(), [Some("chatgpt".to_string()), None]);
+
+        let login = instance::tests::chatgpt_login("acct-1");
+        let (header, claims) = login.id.clone().unwrap();
+        let record = OAuthToken {
+            access_token: Secret::new(login.access.clone()),
+            refresh_token: Some(Secret::new("rt_REAL".into())),
+            expires_at: login.expires_at,
+            refresh_expires_at: None,
+            token_url: "https://auth.openai.com/oauth/token".into(),
+            client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
+            scope: None,
+            body: crate::credentials::claim::Body::Json,
+            id_claims: Some(IdClaims { header, claims }),
+        };
+        let store = Store::in_data(&dir);
+        store.put("chatgpt", &Record::OAuth(record)).unwrap();
+        store.put("pasted", &Record::token(Secret::new("sk-x".into()))).unwrap();
+        let instance::Held::Login(held) = held_in(&dir, "chatgpt") else { panic!("a login") };
+        assert_eq!((held.access, held.expires_at, held.refresh, held.id), (login.access, login.expires_at, true, login.id));
+        let why = |name: &str| match held_in(&dir, name) {
+            instance::Held::Unusable(why) => why,
+            _ => panic!("{name}: unusable"),
+        };
+        assert_eq!(why("pasted"), "credential `pasted` holds a pasted token, not a login");
+        assert_eq!(why("gone"), "credential `gone` holds no secret");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1712,6 +1712,43 @@ struct Codex<'a> {
     seen: Vec<Answer>,
 }
 
+#[test]
+fn a_brokered_login_drops_the_phantom_files_run_filled_from_the_homes_login() {
+    use crate::credentials::instance::tests::{NOW, chatgpt_login, codex_auth_json};
+    let (port, _) = upstream_server(openai(1));
+    let rig = codex_rig("relogin-files", port, codex_home());
+    let mut markers = [CODEX_PHANTOM, "dsbx_chatgpt_runid", "dsbx_chatgpt_runrefresh"].into_iter();
+    let (mut rendered, _) = codex_auth_json(&chatgpt_login("acct-old"), &[], NOW, |_| Ok(markers.next().unwrap().to_string()));
+    let plain = instance::File { path: "/home/dev/.other/token".into(), owner: "dev".into(), content: CODEX_PHANTOM.into(), from_login: false };
+    assert_eq!(rendered.minted["id_token"], "dsbx_chatgpt_runid");
+    rendered.files.push(plain.clone());
+    let state = rig.dir.join("data/state.toml");
+    State::update_at(&state, |s| {
+        s.instances.get_mut("web-1").unwrap().claims[0] = rendered.clone();
+        Ok(())
+    })
+    .unwrap();
+
+    let mut codex = Codex { rig: &rig, caller: caller(), seen: Vec::new() };
+    let handle = codex.usercode();
+    assert_eq!(codex.poll(&handle).status, 403);
+    let issued = codex.poll(&handle).json();
+    let (code, verifier) = (issued["authorization_code"].as_str().unwrap().to_string(), issued["code_verifier"].as_str().unwrap().to_string());
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+    });
+    let a = codex.exchange(&code, &verifier);
+    approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+
+    let claim = State::load_at(&state).unwrap().instances["web-1"].claims[0].clone();
+    assert_eq!(claim.files, [plain], "Codex wrote its own auth.json: `start` no longer writes back the run's account");
+    assert_eq!(claim.minted["refresh_token"], a.json()["refresh_token"].as_str().unwrap());
+    assert_ne!(claim.minted["id_token"], "dsbx_chatgpt_runid");
+}
+
 impl Codex<'_> {
     fn post(&mut self, path: &str, content_type: &str, body: &[u8]) -> &Answer {
         let mut c = self.rig.intercept_as(self.caller.clone(), "auth.openai.com", 443, Some("auth.openai.com"), &[b"http/1.1"]).unwrap();

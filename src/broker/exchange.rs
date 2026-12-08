@@ -24,7 +24,7 @@ use crate::credentials::claim::{Body, Brokered};
 use crate::credentials::instance::{ID_TOKEN, REFRESH_TOKEN};
 use crate::credentials::jwt;
 use crate::credentials::oauth::{self, OAuthError};
-use crate::credentials::store::{IdClaims, OAuthToken};
+use crate::credentials::store::OAuthToken;
 use crate::open::printable;
 
 pub const MAX_BODY: u64 = 64 * 1024;
@@ -232,9 +232,14 @@ pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, kind: &str) -> Re
 
 pub fn refreshed(real: &OAuthToken, minted: &Minted<'_>, now: u64) -> Vec<u8> {
     let expires_in = real.expires_at.map(|at| at.saturating_sub(now));
-    let access_life = jwt::parse(real.access_token.expose()).map_or(expires_in.unwrap_or(0), |j| life(&j.claims, now, expires_in));
-    let access = jwt_phantom(real.access_token.expose(), minted.access, now, expires_in).unwrap_or_else(|| minted.access.to_string());
-    let id = real.id_claims.as_ref().zip(minted.id).and_then(|(claims, marker)| id_phantom(claims, marker, now, access_life));
+    let access_life = jwt::access_life(real.access_token.expose(), now, expires_in);
+    let access =
+        jwt::access_phantom(real.access_token.expose(), minted.access, now, expires_in).unwrap_or_else(|| minted.access.to_string());
+    let id = real
+        .id_claims
+        .as_ref()
+        .zip(minted.id)
+        .and_then(|(stored, marker)| jwt::id_phantom(&stored.header, &stored.claims, marker, now, access_life));
     let mut reply = Map::new();
     reply.insert("access_token".into(), Value::String(access));
     if let Some(refresh) = minted.refresh {
@@ -251,14 +256,6 @@ pub fn refreshed(real: &OAuthToken, minted: &Minted<'_>, now: u64) -> Vec<u8> {
         reply.insert("scope".into(), Value::String(scope.clone()));
     }
     serde_json::to_vec(&Value::Object(reply)).expect("a JSON object serializes")
-}
-
-fn id_phantom(stored: &IdClaims, marker: &str, now: u64, access_life: u64) -> Option<String> {
-    let header: Map<String, Value> = serde_json::from_str(&stored.header).ok()?;
-    let claims: Map<String, Value> = serde_json::from_str(&stored.claims).ok()?;
-    let seconds = |name: &str| claims.get(name).and_then(Value::as_u64);
-    let own = seconds("exp").zip(seconds("iat")).and_then(|(exp, iat)| exp.checked_sub(iat)).filter(|life| *life > 0);
-    jwt::phantom_from(&header, &claims, marker, now, own.unwrap_or(access_life)).ok()
 }
 
 fn walk<'a>(root: &Map<String, Value>, mut keys: impl Iterator<Item = &'a str>) -> Option<String> {
@@ -294,18 +291,6 @@ pub struct Minted<'a> {
     pub id: Option<&'a str>,
 }
 
-fn life(claims: &Map<String, Value>, now: u64, expires_in: Option<u64>) -> u64 {
-    match claims.get("exp").and_then(Value::as_u64) {
-        Some(exp) => exp.saturating_sub(now),
-        None => expires_in.unwrap_or(0),
-    }
-}
-
-fn jwt_phantom(real: &str, marker: &str, now: u64, expires_in: Option<u64>) -> Option<String> {
-    let life = life(&jwt::parse(real).ok()?.claims, now, expires_in);
-    jwt::phantom(real, marker, now, life).ok()
-}
-
 pub fn answer(mut reply: Map<String, Value>, minted: &Minted<'_>, tokens: &[&str], secrets: &[&str], now: u64) -> Vec<u8> {
     let text = |v: &Option<Value>| v.as_ref().and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
     let real_refresh = text(&reply.remove(REFRESH_TOKEN));
@@ -314,9 +299,9 @@ pub fn answer(mut reply: Map<String, Value>, minted: &Minted<'_>, tokens: &[&str
     let expires_in = reply.get("expires_in").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
     let access = real_access
         .as_deref()
-        .and_then(|real| jwt_phantom(real, minted.access, now, expires_in))
+        .and_then(|real| jwt::access_phantom(real, minted.access, now, expires_in))
         .unwrap_or_else(|| minted.access.to_string());
-    let id = real_id.as_deref().zip(minted.id).and_then(|(real, marker)| jwt_phantom(real, marker, now, expires_in));
+    let id = real_id.as_deref().zip(minted.id).and_then(|(real, marker)| jwt::access_phantom(real, marker, now, expires_in));
     let mut tokens = tokens.to_vec();
     tokens.extend(real_id.as_deref());
     let (access_phantom, id_phantom) = (access.as_str(), id.as_deref());
@@ -391,6 +376,7 @@ pub fn login_popup(instance: &str, credential: &str, account: &str, replaces: Op
 mod tests {
     use super::*;
     use crate::credentials::builtin;
+    use crate::credentials::store::IdClaims;
 
     const CLIENT: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
     const PASTE: &str = "https://platform.claude.com/oauth/code/callback";
