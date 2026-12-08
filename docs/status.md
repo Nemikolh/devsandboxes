@@ -24,31 +24,18 @@ limitation means editing this file in the same commit.
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
 - **credentials** (agents): any agent's model and MCP logins through the
-  broker. Built: the `anthropic` provider claim (step 1: auth hosts
-  refused, deny by default, a feature can wire it, `devsandbox login
-  anthropic` with a pasted `setup-token`); the claude-code and zidane
-  features wiring it are still to do, outside this repo. Also built: the
-  brokered login for `anthropic` (step 2: the opener's rewrite and recorded flows,
-  the login request, the exchange with the host's verifier, confirmed on
-  the home, stored and renewed in the claim's encoding, answered with
-  phantoms), and its refresh grants answered by the broker with the
-  same phantoms (step 3, first part), and JWT phantoms, known by their
-  signature segment (step 3, second part), and
-  the `chatgpt` provider claim (step 3, third part: Codex's routes, auth
-  host refused, its browser login refused naming `codex login
-  --device-auth`),
-  and Codex's brokered device login (step 3, fourth part: `codex login
-  --device-auth` in a sandbox, its handle, code and verifier phantoms,
-  confirmed on the home, answered with JWT phantoms of its access and id
-  tokens), and its refresh (step 3, fifth part: Codex's JSON refresh
-  answered with fresh JWT phantoms, the login stored and renewed in
-  JSON), and brokered WebSockets (step 3, sixth part: Codex's handshake
-  injected like any call, the session relayed as opaque bytes), and
-  `devsandbox login chatgpt` on the home by OpenAI's device login (step
-  3, seventh part: the `openai-device` login, stored and renewed as the
-  brokered one), and Codex's phantom `auth.json` (step 3, eighth part: a
-  new Codex instance starts logged in when the home holds a `chatgpt`
-  login, with JWT phantoms and a refresh phantom minted at `run`).
+  broker. Built: steps 1-3, the `anthropic` and `chatgpt` provider
+  claims (auth hosts refused, deny by default, wired by features),
+  Claude Code's `/login` and Codex's `codex login --device-auth`
+  brokered from a sandbox (Codex's browser login refused), `devsandbox
+  login anthropic` (a pasted `setup-token`) and `devsandbox login
+  chatgpt` (OpenAI's device login), refresh grants answered by the
+  broker, JWT phantoms, brokered WebSockets, and Codex's `auth.json`
+  filled at `run`. Outside this repo, the claude-code feature shipped;
+  the zidane 3.0 and codex features wiring these claims are still to
+  do. Next: leak detection (step 4). Scoped bodies (a model call's
+  `model` read by a streaming scan as it is forwarded, MCP's
+  `tools/call`) come with MCP and metering (steps 6 and 7).
   → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
 
 

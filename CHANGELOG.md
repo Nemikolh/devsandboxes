@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Endpoints now serve any agent: a socket server that speaks first, a stdio agent spawned per stream, a client that connects to a socket, and instances on other machines. Claude Code gets model access through a built-in `anthropic` claim: log in by pasting a `claude setup-token` token on the host, or with Claude Code's own `/login` in the sandbox, and the real tokens stay on the host either way. An upgrade or a restart of the daemon or the helper no longer cuts model streams, pushes, endpoint sessions or open permission requests. Instances with a credential claim need a one-line edit to `state.toml` before this version can read it.
+Endpoints now serve any agent: a socket server that speaks first, a stdio agent spawned per stream, a client that connects to a socket, and instances on other machines. Claude Code and Codex get model access through built-in `anthropic` and `chatgpt` claims: log in on the host (a pasted `claude setup-token` token, or `devsandbox login chatgpt`), or with the agent's own login in the sandbox (`/login`, `codex login --device-auth`), and the real tokens stay on the host either way, renewed there, so the agent stays logged in. An upgrade or a restart of the daemon or the helper no longer cuts model streams, pushes, endpoint sessions or open permission requests. Instances with a credential claim need a one-line edit to `state.toml` before this version can read it.
 
 ### Added
 
@@ -36,11 +36,28 @@ Endpoints now serve any agent: a socket server that speaks first, a stdio agent 
   devsandbox login anthropic   # paste the token `claude setup-token` printed
   ```
 
-- **Claude Code's own `/login` works in a sandbox, and the sandbox never gets the tokens.** When Claude Code opens the login page through devsandbox's opener, the host swaps in its own PKCE challenge and the paste callback, so the code you paste back is only usable with the host's secret. The broker redeems it on the host and opens a login permission request naming the account, and whether the credential is new or what confirming it overwrites (a pasted token, a login, its expiry). Confirm it with `devsandbox access approve R-…` (once only; `--name` picks a new credential's name), or `o` in the dashboard, while Claude Code waits. Deny it with `access deny` or `d`. The host stores the tokens and keeps them renewed, and Claude Code gets phantoms for both the access and the refresh token. If the credential changed while the request was pending, nothing is stored. A link opened by hand can't be brokered: it fails with `invalid_grant`, or a desktop notice says why. `run` warns when the sandbox's own `BROWSER` bypasses the opener. Two limits remain. Claude Code still has to log in again when its own access token expires, since refreshes from the sandbox aren't brokered yet. Only a claude.ai login works, not a Console one.
+- **Claude Code's own `/login` works in a sandbox, and the sandbox never gets the tokens.** When Claude Code opens the login page through devsandbox's opener, the host swaps in its own PKCE challenge and the paste callback, so the code you paste back is only usable with the host's secret. The broker redeems it on the host and opens a login permission request naming the account, and whether the credential is new or what confirming it overwrites (a pasted token, a login, its expiry). Confirm it with `devsandbox access approve R-…` (once only; `--name` picks a new credential's name), or `o` in the dashboard, while Claude Code waits. Deny it with `access deny` or `d`. The host stores the tokens and keeps them renewed, and Claude Code gets phantoms for both the access and the refresh token. If the credential changed while the request was pending, nothing is stored. A link opened by hand can't be brokered: it fails with `invalid_grant`, or a desktop notice says why. `run` warns when the sandbox's own `BROWSER` bypasses the opener. Only a claude.ai login works, not a Console one.
 
   ```bash
   devsandbox access pending
   devsandbox access approve R-7Q2M9XK4TB0D --name claude-work
+  ```
+
+- **Model access for Codex: the built-in `chatgpt` claim.** Codex with a ChatGPT login gets what Claude Code has. The broker lets through the model routes and the account reads a session makes, and refuses everything else on `chatgpt.com`, including the routes that mint a real token, so image generation, connector apps and plugins are refused too. Codex's WebSocket goes through the broker as well, so its turns run over its own transport. A session is closed after 5 idle minutes or an hour, and Codex connects again at its next turn. `devsandbox login chatgpt` runs ChatGPT's device code sign-in on the host: enter the code it prints at `https://auth.openai.com/codex/device`, and the host keeps the login renewed. A Codex instance created after that starts logged in, its `auth.json` written at `run` with phantoms only. The `codex` feature that wires Codex to the claim isn't published yet.
+
+  ```bash
+  devsandbox login chatgpt
+  ```
+
+- **Codex's own `codex login --device-auth` works in a sandbox, and the sandbox never gets the tokens.** The broker swaps each value of the device login for a phantom (the handle Codex polls with, then the code and verifier it gets back), so nothing the sandbox holds can be redeemed. Enter the code on OpenAI's page in any browser, then confirm the login request on the host as for Claude Code. Codex gets phantoms that carry the real tokens' claims, since it reads its plan and expiry from them, and a refresh phantom. Plain `codex login` is refused, since its browser login would hand the sandbox a code it could redeem, and the refusal names `--device-auth`.
+
+- **Brokered agents stay logged in.** The broker answers a refresh from the sandbox itself: Claude Code and Codex get their phantoms back with the real token's remaining life, while the host renews the real token behind them. Neither has to log in again when its access token expires.
+
+- **Features can make their own mounts read-only.** The feature schema has no `readonly` on mounts, so `customizations.devsandbox.readonlyMounts` lists the targets of the feature's mounts to mount read-only. A shared dir an agent trusts can then not be changed from one sandbox for the others. A sandbox mount on the same target still replaces it.
+
+  ```json
+  "mounts": [{ "type": "bind", "source": "${sharedVolumes}/zidane-skills", "target": "/var/lib/zidane/skills" }],
+  "customizations": { "devsandbox": { "readonlyMounts": ["/var/lib/zidane/skills"] } }
   ```
 
 - **`gc` reaps per-instance bind dirs left behind.** `run` now records every per-instance bind dir it creates, so `gc` removes the ones whose instance left some other way than `rm`. That way a Claude Code or zidane config dir doesn't outlive its instance. Dirs created before this release aren't in the record.
@@ -81,8 +98,22 @@ Endpoints now serve any agent: a socket server that speaks first, a stdio agent 
 
 - **A command endpoint that fails says why.** One that exits at start (a missing flag, say) used to look like a silent EOF. Its exit status and the tail of its stderr now go to the daemon's `serve.log`.
 
+- **The dashboard's tables no longer snap back when you scroll up.** Each table keeps its scroll offset, so moving back up scrolls only at the top edge, and ▲/▼ on the border mark rows out of view.
+
 <details><summary>Commits</summary>
 
+- b786872 feat(instance): fill a phantom file from the home's login at run, so a new codex instance starts logged in with jwt phantoms in its auth.json instead of logging in again and re-confirming a replace
+- 102c51e feat(login): devsandbox login chatgpt runs openai's device login on the home through the claim's own device endpoints, replacing the pasted access token that nothing renewed
+- f0be8f6 feat(broker): broker codex's websocket on the routes a claim opts in, the handshake decided and injected like any call and the session relayed opaquely by a poll-driven pump with idle, age and backpressure bounds, so codex runs turns over its native transport
+- 865d976 feat(broker): answer codex's json refresh with fresh jwt phantoms and renew chatgpt in json with the record expiring at the access token's own exp, so a brokered codex stays logged in without a refresh loop or a real token in the sandbox
+- 3fee6f4 feat(broker): broker codex's device login with phantom device handle, code and verifier swapped back on the poll and the exchange, confirmed at the home and answered with jwt phantoms, so codex logs in from a sandbox that never holds anything redeemable
+- 55c848c feat(builtin): ship a chatgpt claim scoped to codex's session calls, with its browser login refused toward --device-auth, so codex gets the same fail-closed, deny-by-default model access claude code has
+- 484a2c7 feat(credentials): jwt phantoms carry the real token's claims with their own iat and exp and the instance's phantom as signature, known by that segment, so codex can decode its tokens and a re-minted phantom stays the same phantom
+- 04b9260 fix(tui): keep each table's scroll offset across frames so moving back up scrolls only at the top edge instead of snapping back, and mark hidden rows with ▲/▼ on the border
+- 578621a feat(broker): answer a refresh grant carrying the instance's own refresh phantom with its phantoms while the home renews the real token, so a brokered claude code keeps working past its access token's expiry without logging in again
+- 14b0ddb feat(features): customizations.devsandbox.readonlyMounts makes a feature's own mounts read-only, since the feature schema forbids readonly on mounts and a shared dir an agent trusts must not be writable from one sandbox for the others
+- 9b83f51 docs(site): replace the examples with a short advanced section (security, features, profiles, services and caches, devcontainer porting, multiple devices), so readers find each topic in one place instead of skimming recipes
+- 8b0ff19 docs(changelog): write the unreleased section for everything since v0.12.0, so the next release body is ready and the state.toml claim edit is spelled out for upgraders
 - 1cc88e2 docs(status): a command endpoint failing after it closed stdout goes unreported past EXIT_WAIT
 - a8abc5b docs(plans): close agent feature gaps, every step shipped with its rules in the instances, helper and credentials decisions and its limitations in status
 - 5bd2a15 feat(gc): a host-side record of the per-instance bind dirs run made lets gc reap the ones whose instance is gone, re-checked against state before each delete, so a claude or zidane config dir doesn't outlive an instance removed some other way than rm

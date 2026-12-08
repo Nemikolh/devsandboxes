@@ -42,7 +42,7 @@ devsandbox access revoke sentry   # drop it from your host
 - `login` stores the credential on your host and approves the feature's claim. `sentry` opens Sentry's own login page and waits for you to approve it there. `--org`, repeatable, names the orgs sandboxes may reach, and calls naming another one are refused.
 - With no credential stored, `run` warns and wires the claim anyway, so you can log in later without a rebuild.
 - A new feature release that changes its claim shows the change on `run` and asks you to approve it. Off a terminal (`-d`, `--json`, the dashboard, `rebuild`) the run is refused and names `devsandbox access approve <credential>`. A release that leaves the claim alone doesn't ask, and instances on an older approved version keep working.
-- Built-in claims, like `anthropic`, ship with devsandbox and never ask.
+- Built-in claims, `anthropic` (Claude Code) and `chatgpt` (Codex), ship with devsandbox and never ask.
 
 `access` narrows one sandbox without a rebuild:
 
@@ -85,10 +85,11 @@ devsandbox endpoint --listen /tmp/claude.sock fix-login claude   # serve it on a
 - On each lifecycle hook, every feature's command runs before the sandbox's own, features in install order.
 - `${instance}` in a feature's mount source gives each instance its own directory, which `rm` deletes. A missing source under `${sharedVolumes}` is created.
 - A sandbox mount on the same target replaces the feature's.
+- `readonlyMounts` in `customizations.devsandbox` lists targets of the feature's own mounts to mount read-only, since a feature's mounts can't say `readonly` themselves. A shared dir an agent trusts, like its skills, then can't be changed from one sandbox for the others.
 
 ## Writing one
 
-The `customizations.devsandbox` block takes `credentials`, `updates` and `endpoints`. An update names a mount of the feature under `${sharedVolumes}` and the command, run in the feature's image, that refreshes it:
+The `customizations.devsandbox` block takes `credentials`, `updates`, `endpoints` and `readonlyMounts`. An update names a mount of the feature under `${sharedVolumes}` and the command, run in the feature's image, that refreshes it:
 
 ```json title="devcontainer-feature.json"
 {

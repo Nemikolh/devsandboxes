@@ -1,6 +1,6 @@
 # Agent credentials
 
-Status: agreed, steps 1 and 2 shipped (*Rollout*). Any coding agent: Claude Code, Codex and
+Status: agreed, steps 1, 2 and 3 shipped (*Rollout*). Any coding agent: Claude Code, Codex and
 zidane first, MCP clients through the same mechanism. Needs
 [credential-broker](credential-broker.md) (intercept mode,
 permission requests, `CRED` over the fleet); its GitHub side is
@@ -108,8 +108,8 @@ redeemable.
    stored, until the user confirms on the home (or an approver, step 4b):
    a permission request of its own kind showing the instance, the target
    credential and the account the tokens belong to (read from the
-   token response's account fields, the provider's answer to the home;
-   reading the `id_token`'s comes with JWT phantoms, step 3). An existing
+   token response's account fields or its `id_token`'s claims, the
+   provider's answer to the home). An existing
    entry is never overwritten without this; a new credential's name is
    picked there (`access.<kind>.credential`, else the kind, by default).
    Answered only by "once", never by a rule, signed policy
@@ -121,9 +121,9 @@ redeemable.
    written to `asks.json`, and a drain releases it, tokens dropped.
 4. **The tool gets phantoms.** The broker answers the exchange with the
    token response rewritten: `access_token` and `refresh_token` become
-   phantoms of the instance (*Phantoms*), `expires_in` kept; `id_token`
-   is dropped until JWT phantoms (step 3). The tool writes them where it
-   always does.
+   phantoms of the instance (*Phantoms*), `expires_in` kept; a JWT
+   `id_token` becomes a JWT phantom, any other is dropped. The tool
+   writes them where it always does.
 5. **Device flow**: OpenAI's has no `device_code`. The broker rewrites
    the user-code response so `device_auth_id` is a phantom, the user
    code shown as is, and swaps it back on each poll. A successful poll
@@ -197,9 +197,9 @@ The claim contract's living doc is
 - `devsandbox login` on a provider claim runs the same claim data on the
   host (`Login::Browser`, `Login::Device`) for the strict path, or takes a
   paste (Claude Code's `setup-token`, a static credential with no
-  refresh). OpenAI's logins (a fixed-port browser callback, a non-RFC
-  device flow) get a dedicated `Login` variant: an accepted exception
-  to "a provider is claim data".
+  refresh). OpenAI's device login (a non-RFC device flow) gets a
+  dedicated `Login` variant (`openai-device`): an accepted exception to
+  "a provider is claim data".
 
 ## Phantoms
 
@@ -208,10 +208,10 @@ one phantom per token kind (access, refresh, id, device handle, device
 code and verifier), minted at
 the exchange, kept on the instance with the rest (credential-broker,
 *Phantoms*) and dropped at `rm`, a re-login replacing them. A JWT-shaped
-phantom copies the real token's non-secret claims (the account id, plan,
-`iss`, `aud`) unsigned, with its own `iat`/`exp`, and is known by the
-table like any phantom. Each instance's agent config dir is its own (a
-`${devcontainerId}` volume), so no instance reads another's phantoms:
+phantom copies the real token's header and claims unsigned, with its
+own `iat`/`exp`, and is known by its signature segment, the instance's
+plain phantom. Each instance's agent config dir is its own (a
+per-instance volume or bind dir), so no instance reads another's phantoms:
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, zidane's config and state dirs.
 Phantom files may be written under those per-instance mounts.
 
@@ -227,8 +227,8 @@ Phantom files may be written under those per-instance mounts.
   across turns); a `426` on the upgrade switches it to SSE for the rest
   of the session. A refused connection makes a turn retry forever;
   other failures fall back after about five retries. Its request bodies
-  are zstd-compressed. The broker refuses `Upgrade` today: the choice is
-  a `426` or brokering the WebSocket (permessage-deflate offered).
+  are zstd-compressed. The broker takes the WebSocket on the routes a
+  claim opts in (credentials decisions *Brokered WebSockets*).
 
 ## Metering
 
@@ -337,8 +337,8 @@ Broker steps in brackets.
    claims*, the credentials CLI reference, and the credentials
    decisions *Auth hosts fail closed*, *Deny by default*, *Built-in
    provider claims*, *Phantom files on per-instance mounts* and *Login
-   order*. Still to do, outside this repo: the claude-code and zidane
-   features wiring it, with per-instance agent config dirs.
+   order*. Still to do, outside this repo: the zidane feature wiring
+   it, with per-instance config and state dirs.
 2. **Brokered login**, for `anthropic`. Shipped: the opener's PKCE
    swap, `redirect_uri` rewrite and recorded flows, the exchange with
    the host's verifier, the login confirmation (a permission request
@@ -348,14 +348,28 @@ Broker steps in brackets.
    (*Brokered login*, *Permission requests*), credentials' providers
    and login docs, and the credentials decisions *Brokered login*,
    *Login requests* and *Auth hosts fail closed*.
-3. **`chatgpt`, JWT phantoms and phantom refresh.** The `chatgpt` claim
-   and the codex feature's per-instance config dir; its browser and
-   device logins with their `Login` variant, the device flow's phantom
-   `device_auth_id` and rewritten poll; JWT-shaped phantoms; refresh
-   grants answered by the broker; the WebSocket decision. Together,
-   since Codex can't use a `chatgpt` credential before JWT phantoms: a
-   plain phantom `id_token` doesn't parse, `auth.json` needs
-   `account_id`, and its refresh is refused by fail closed.
+3. **`chatgpt`, JWT phantoms and phantom refresh.** Shipped: refresh
+   grants answered by the broker for `anthropic` and `chatgpt`, the home
+   renewing the real token in the client's refresh encoding; JWT
+   phantoms, the real token's claims with their own `iat`/`exp`, known
+   by their signature segment; the `chatgpt` claim (Codex's routes, deny
+   by default), whose client logs in from a sandbox by its device login
+   only, the browser login refused toward `codex login --device-auth`;
+   that device login brokered (phantom handle, code and verifier,
+   confirmed on the home, answered with JWT phantoms); WebSockets
+   brokered on the routes a claim opts in, relayed opaquely with idle
+   and age bounds; `devsandbox login chatgpt` by OpenAI's device login
+   (`openai-device`); Codex's `auth.json` filled from the home's login at
+   `run`, so a new instance starts logged in. They live in the broker
+   docs (*WebSockets*, *Brokered login*, *Device login*, *Refresh*),
+   credentials' providers (*How a feature wires a built-in*,
+   *`chatgpt`*) and login (*OpenAI's device login*) docs,
+   images-and-features *Credential claims*, the credentials CLI
+   reference, and the credentials decisions *Brokered login*, *Device
+   login only from a sandbox*, *JWT phantoms*, *Brokered WebSockets*,
+   *Built-in provider claims* and *Phantom files on per-instance
+   mounts*. Still to do, outside this repo: the codex feature wiring
+   `chatgpt`, with its per-instance `CODEX_HOME`.
 4. **Leak detection.** Token shapes in unrewritten responses and in the
    tools' token files.
 5. **Structured refusals in the agents**, `devsbd access wait`, the
@@ -369,8 +383,5 @@ Broker steps in brackets.
 
 ## Open questions
 
-- Codex's brokered browser login redirects to the sandbox's
-  `127.0.0.1:1455` from the host's browser: forward that callback into
-  the instance, or broker the device flow only?
 - Per-instance settings drift from each other: should agents read their
   settings from a read-only host file apart from their writable state?
