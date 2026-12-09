@@ -31,10 +31,11 @@ limitation means editing this file in the same commit.
   login anthropic` (a pasted `setup-token`) and `devsandbox login
   chatgpt` (OpenAI's device login), refresh grants answered by the
   broker, JWT phantoms, brokered WebSockets, and Codex's `auth.json`
-  filled at `run`. Outside this repo, the claude-code feature shipped;
-  the zidane 3.0 and codex features wiring these claims are still to
-  do. Next: agents waiting on asks (credentials step 3); MCP servers
-  keep their own logins in the sandbox (not planned).
+  filled at `run`, and a pending refusal naming `devsbd access wait`, so
+  an agent waits on an ask. Outside this repo, the claude-code feature
+  shipped; the zidane 3.0 and codex features wiring these claims are
+  still to do. MCP servers keep their own logins in the sandbox (not
+  planned).
   → [plan](plans/active/credentials.md); [providers](architecture/credentials/providers.md)
 
 

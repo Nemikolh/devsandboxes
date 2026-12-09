@@ -72,6 +72,8 @@ Endpoints now serve any agent: a socket server that speaks first, a stdio agent 
 
 - **`run` warns about per-instance bind dirs that won't work.** One that may be unwritable under `identity = "image"` on a rootless runtime is flagged, and so is one that already existed and isn't this instance's: phantom files skip it, and `rm` keeps it.
 
+- **A pending permission request tells an agent to wait.** A call refused because its request is still unanswered now says what to do as `devsbd access wait <request>, then retry; on the host: devsandbox access approve <request>`, so an agent blocks until you answer instead of reading the refusal as a failure and giving up.
+
 - **Replying to pull request review threads works with the gh feature 1.3.4.** `pr.write` now covers review comment replies, edits and deletes, and resolving and unresolving review threads, so a fenced sandbox's agent can answer review comments instead of being refused.
 
 - **An instance with a credential claim needs its `state.toml` edited.** A claim now records every feature wiring it, so a `state.toml` holding claims written by an earlier release fails to load, and every command, `rm` included, stops with ``invalid state file …: unknown field `feature` ``. Turn each claim's `feature = "<ref>"` into `features = ["<ref>"]` by hand. With the default data dir, that is:

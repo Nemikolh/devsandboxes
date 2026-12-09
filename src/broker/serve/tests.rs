@@ -664,10 +664,10 @@ fn an_unanswered_hold_is_pending_and_a_late_answer_grants_the_next_call() {
     let id = v["devsandbox"]["request"].as_str().unwrap().to_string();
     assert!(id.starts_with("R-"), "{v}");
     assert_eq!(v["devsandbox"]["verdict"], "pending");
-    assert_eq!(v["devsandbox"]["do"], format!("devsandbox access approve {id}"));
+    assert_eq!(v["devsandbox"]["do"], format!("devsbd access wait {id}, then retry; on the host: devsandbox access approve {id}"));
     assert_eq!(
         v["detail"],
-        format!("devsandbox: scope `issues.read` of credential `sentry-work` needs permission: request {id} is pending (devsandbox access approve {id})")
+        format!("devsandbox: scope `issues.read` of credential `sentry-work` needs permission: request {id} is pending (devsbd access wait {id}, then retry; on the host: devsandbox access approve {id})")
     );
     let log = rig.log(1);
     assert_eq!((log[0]["verdict"].as_str(), log[0]["decided"].as_str()), (Some("pending"), Some("timeout")));
@@ -701,7 +701,7 @@ fn a_drain_releases_a_held_call_pending_with_retry_after() {
     let v = a.json();
     assert_eq!((v["devsandbox"]["verdict"].as_str(), v["devsandbox"]["request"].as_str()), (Some("pending"), Some(id.as_str())));
     assert_eq!(v["devsandbox"]["scope"], "issues.read");
-    assert_eq!(v["devsandbox"]["do"], format!("devsandbox access approve {id}"));
+    assert_eq!(v["devsandbox"]["do"], format!("devsbd access wait {id}, then retry; on the host: devsandbox access approve {id}"));
     assert!(v["detail"].as_str().unwrap().contains(&format!("request {id} is pending")), "{v}");
     let log = rig.log(1);
     assert_eq!((log[0]["verdict"].as_str(), log[0]["decided"].as_str()), (Some("pending"), Some("drain")));

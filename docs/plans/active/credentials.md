@@ -1,8 +1,8 @@
 # Credentials
 
-Status: planned, nothing built (*Rollout*). What is left of
-the credential work once the broker, gh, sentry, git's pass-through and
-the agents' logins shipped; it replaces the credential-broker,
+Status: planned, nothing of it built (*Rollout*). What is left of
+the credential work once the broker, gh, sentry, git's pass-through,
+the agents' logins and the agents' waits on asks shipped; it replaces the credential-broker,
 github-and-sentry-access, git-gateway and agent-credentials plans (git
 history keeps them). [npm-registry](npm-registry.md) builds on step 1
 for placed instances.
@@ -180,13 +180,6 @@ them:
   end hung up". One refused ref refuses the push. Refusals at
   `info/refs` (a scope or fence) stay a `403` with the reason as text.
 
-## Agents waiting on asks
-
-An agent that meets a pending ask reads it as a failure and retries or
-gives up, and a user tired of that turns the ask off. A pending refusal's
-`do` (`asks::pending`) names `devsbd access wait <request>` then a retry,
-beside `devsandbox access approve <request>` for the user on the host.
-
 ## Ideas weighed
 
 Each line is an item of the four old plans this one dropped, or an
@@ -251,11 +244,6 @@ option weighed for a step, and why.
    (*Presence*: receive-pack's ref forms, `report-status` refusals),
    [gh](../../architecture/credentials/gh.md#the-claim) (its push
    note), `status.md`'s push-presence limit dropped.
-3. **Agents waiting on asks** (*Agents waiting on asks*). Enables the
-   asks of steps 1 and 2 and npm-registry's asked publishes to stay on:
-   an agent waits instead of failing. Docs:
-   [broker](../../architecture/credentials/broker.md#permission-requests)
-   (*Permission requests*: a pending refusal's `do`).
 
 ## Open questions
 

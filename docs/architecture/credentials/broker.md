@@ -1490,11 +1490,13 @@ hands it through `Host::start` to `Service::from_host`):
   refuses the instance's later matching calls the same way at once, so
   an agent stops retrying. A hold ending unanswered refuses
   `403` `pending`, "scope `<scope>`[ on `<repo>`] of credential
-  `<credential>` needs permission: request <id> is pending", naming
-  `devsandbox access approve <id>`; a presence one, "`<METHOD path>` on
-  `<target>` (scope `<scope>`[ on `<repo>`] of credential
-  `<credential>`) needs a person's permission each time: request <id> is
-  pending".
+  `<credential>` needs permission: request <id> is pending"; a presence
+  one, "`<METHOD path>` on `<target>` (scope `<scope>`[ on `<repo>`] of
+  credential `<credential>`) needs a person's permission each time:
+  request <id> is pending". Every `pending` refusal naming a request
+  (`asks::pending`) has the `do` "devsbd access wait <id>, then retry; on
+  the host: devsandbox access approve <id>", so an agent waits for the
+  answer (*Waiting in the container*) instead of reading a failure.
 - **Late answers**: a request no call waits on stays listed
   (`Registry::pending`) for `LATE_GRANT` (5 min) past its hold, then is
   dropped. A `once` then becomes a one-shot grant: the instance's next

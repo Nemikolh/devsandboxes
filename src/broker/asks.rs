@@ -748,7 +748,7 @@ pub fn denied(id: &str) -> Refusal {
 
 pub fn pending(id: &str, reason: String) -> Refusal {
     Refusal { request: Some(id.to_string()), ..Refusal::new(403, "pending", reason) }
-        .todo(format!("devsandbox access approve {id}"))
+        .todo(format!("devsbd access wait {id}, then retry; on the host: devsandbox access approve {id}"))
 }
 
 pub fn released(id: &str, reason: String) -> Refusal {

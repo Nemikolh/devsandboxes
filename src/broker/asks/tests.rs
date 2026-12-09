@@ -91,7 +91,7 @@ fn past_the_cap_a_new_request_is_refused_at_once() {
     assert_eq!((e.status, e.verdict), (403, "pending"));
     assert_eq!(e.reason, format!("another request pending for this instance: {}", first.id));
     assert_eq!(e.request.as_deref(), Some(first.id()));
-    assert_eq!(e.todo, Some(format!("devsandbox access approve {}", first.id)));
+    assert_eq!(e.todo, Some(format!("devsbd access wait {0}, then retry; on the host: devsandbox access approve {0}", first.id)));
     assert_eq!(r.pending().len(), 3, "no new request");
     assert_eq!(r.ask(&ask("a", None, LONG)).unwrap().id, first.id);
     let mut other = ask("d", None, LONG);
