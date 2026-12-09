@@ -232,8 +232,9 @@ whole `.git`), so every host git call on a sandbox's repo goes through
 `run::git::host_git` ([why](decisions.md#host-git)):
 
 - `-c core.hooksPath=/dev/null -c core.fsmonitor=false`, stdin closed,
-  `GIT_TERMINAL_PROMPT=0`, `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE`
-  removed.
+  `GIT_TERMINAL_PROMPT=0`, `GIT_NO_LAZY_FETCH=1` (no fetch from a
+  promisor remote behind a read; git 2.44 and later),
+  `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE` removed.
 - No filter driver runs: a sandbox-written `.gitattributes` can name any
   filter the user's global or system config defines (`filter=lfs` plus an
   `.lfsconfig` URL would have host git-lfs fetch with the user's
@@ -250,14 +251,23 @@ whole `.git`), so every host git call on a sandbox's repo goes through
   (never `git config`, which follows includes) and every key checked against
   an allowlist of keys that can't run commands (it includes
   `branch.*.vscode-merge-base` and `branch.*.github-pr-*`, which VS Code's
-  git and GitHub Pull Requests extensions write; git-lfs's
+  git and GitHub Pull Requests extensions write, gh's
+  `remote.*.gh-resolved`, `remote.*.github-pr-remote` and
+  `branch.*.gh-merge-base`, and the sparse-checkout, `index.sparse`,
+  `submodule.*.branch` and `maintenance.auto|strategy` keys git writes;
+  `extensions.partialclone` refuses, as an older git without
+  `GIT_NO_LAZY_FETCH` lazy-fetches through the promisor remote; git-lfs's
   `customtransfer`, `extension` and `standalonetransferagent` keys run
   commands, so they refuse); `ext::` URLs (remote, push,
   `insteadOf`, submodule) refuse too, as does any
   `objects/info/alternates`. A refusal names the file and key for the user
-  to review; nothing is auto-fixed.
+  to review; nothing is auto-fixed. Config files are read without
+  following a symlink or blocking, at most `MAX_CONFIG` bytes.
+  `run::git::dir_findings` lists, as `run::git::Finding`s, every such key,
+  alternates, and the git dirs' `commondir` and symlinks below, carrying on
+  past a dir it can't list; `check_repo` refuses on the first.
 - `check_repo` also refuses a repo whose git dirs point host git elsewhere
-  (`git_dirs`, `check_dirs`, `symlink_refusal`): a `.git` symlink; a
+  (`git_dirs`, `dir_findings`, `symlinks`): a `.git` symlink; a
   `gitdir:` file other than git's own linked worktree (it must name
   `<common>/worktrees/<name>`, whose `gitdir` back-pointer names this
   checkout's `.git` and whose `commondir` names `<common>`, paths compared

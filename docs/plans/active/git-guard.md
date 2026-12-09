@@ -56,7 +56,7 @@ includes.
    yours: 2 doesn't follow it.
 3. Each `worktrees/<n>/`: a plain dir whose `commondir` names the common
    dir, its files checked as `check_dirs` checks an admin dir
-   (`symlink_refusal`, `config.worktree`); when its `gitdir` resolves on
+   (`symlinks`, `config.worktree`); when its `gitdir` resolves on
    the host, that is a worktree's `.git` gitfile naming the admin dir back
    (`git_dirs`' `resolves_to` checks, lifted to
    `commands::run::git::resolves_to`; the `commondir` check alone passes a

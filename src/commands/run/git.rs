@@ -18,7 +18,9 @@
 //! a linked worktree git itself made (`<common>/worktrees/<name>` whose
 //! `gitdir` back-pointer names this checkout), `commondir` only in such an
 //! admin dir, and no symlink may sit in the git dirs where git looks
-//! ([`symlink_refusal`]).
+//! ([`symlinks`]). [`dir_findings`] lists every refused key and every
+//! pointer in the git dirs [`git_dirs`] resolved: the one definition of
+//! dangerous, which [`host_git`] refuses on.
 //!
 //! A sandbox also writes the checkout's `.gitattributes`: `filter=<name>`
 //! there makes a host checkout (`worktree add`, `reset --hard`, …) run a
@@ -77,6 +79,7 @@ fn safe_env(mut cmd: Command) -> Command {
     cmd.stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .envs(FILTER_VALUES);
     for var in ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"] {
         cmd.env_remove(var);
@@ -222,52 +225,83 @@ fn origin_url(entries: &[Entry]) -> Option<String> {
         .and_then(|e| e.value.clone())
 }
 
-fn check_dirs(repo: &Path, gitdir: &Path, common: &Path) -> Result<()> {
-    let refuse = |what: String| -> anyhow::Error {
-        anyhow::anyhow!("refusing to run git on {}: {what}", repo.display())
-    };
-    let shown = |p: &Path| p.strip_prefix(repo).unwrap_or(p).display().to_string();
-    let commondir = gitdir.join("commondir");
-    if gitdir == common && commondir.symlink_metadata().is_ok() {
-        return Err(refuse(format!(
-            "{} exists in a main git dir, which points host git at another repo; a sandbox may \
-             have written it — review and remove it",
-            shown(&commondir)
-        )));
-    }
-    if let Some(link) = symlink_refusal(gitdir, common).map_err(|e| refuse(format!("{e:#}")))? {
-        return Err(refuse(format!(
-            "{} is a symlink, which points host git at files outside the repo; a sandbox may \
-             have written it — review and remove it",
-            shown(&link)
-        )));
-    }
-    let alternates = common.join("objects/info/alternates");
-    if alternates.symlink_metadata().is_ok() {
-        return Err(refuse(format!(
-            "{} exists, which points host git at another object store; a sandbox may have \
-             written it — review and remove it",
-            shown(&alternates)
-        )));
-    }
-    for file in config_files(gitdir, common).map_err(|e| refuse(format!("{e:#}")))? {
-        let bytes = match std::fs::read(&file) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(refuse(format!("cannot read {}: {e}", shown(&file)))),
-        };
-        let entries = parse_config(&String::from_utf8_lossy(&bytes)).map_err(|why| {
-            refuse(format!("cannot parse {} ({why}); review and fix it by hand", shown(&file)))
-        })?;
-        if let Some(what) = entries.iter().find_map(refusal) {
-            return Err(refuse(format!(
-                "{} sets {what}, which can run commands on the host; a sandbox may have \
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Finding {
+    Commondir(PathBuf),
+    Symlink(PathBuf),
+    Alternates(PathBuf),
+    Unlisted(PathBuf, String),
+    Unreadable(PathBuf, String),
+    Unparsable(PathBuf, String),
+    Key { file: PathBuf, key: String },
+}
+
+impl Finding {
+    fn refusal(&self, repo: &Path) -> String {
+        let shown = |p: &Path| p.strip_prefix(repo).unwrap_or(p).display().to_string();
+        match self {
+            Finding::Commondir(p) => format!(
+                "{} exists in a main git dir, which points host git at another repo; a sandbox may \
+                 have written it — review and remove it",
+                shown(p)
+            ),
+            Finding::Symlink(p) => format!(
+                "{} is a symlink, which points host git at files outside the repo; a sandbox may \
+                 have written it — review and remove it",
+                shown(p)
+            ),
+            Finding::Alternates(p) => format!(
+                "{} exists, which points host git at another object store; a sandbox may have \
                  written it — review and remove it",
-                shown(&file)
-            )));
+                shown(p)
+            ),
+            Finding::Unlisted(_, why) => why.clone(),
+            Finding::Unreadable(p, why) => format!("cannot read {}: {why}", shown(p)),
+            Finding::Unparsable(p, why) => format!("cannot parse {} ({why}); review and fix it by hand", shown(p)),
+            Finding::Key { file, key } => format!(
+                "{} sets {key}, which can run commands on the host; a sandbox may have \
+                 written it — review and remove it",
+                shown(file)
+            ),
         }
     }
-    Ok(())
+}
+
+fn check_dirs(repo: &Path, gitdir: &Path, common: &Path) -> Result<()> {
+    match dir_findings(gitdir, common).first() {
+        Some(f) => bail!("refusing to run git on {}: {}", repo.display(), f.refusal(repo)),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn dir_findings(gitdir: &Path, common: &Path) -> Vec<Finding> {
+    let mut found = Vec::new();
+    let commondir = gitdir.join("commondir");
+    if gitdir == common && commondir.symlink_metadata().is_ok() {
+        found.push(Finding::Commondir(commondir));
+    }
+    symlinks(gitdir, common, &mut found);
+    let alternates = common.join("objects/info/alternates");
+    if alternates.symlink_metadata().is_ok() {
+        found.push(Finding::Alternates(alternates));
+    }
+    for file in config_files(gitdir, common, &mut found) {
+        let bytes = match read_regular(&file) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                found.push(Finding::Unreadable(file, e.to_string()));
+                continue;
+            }
+        };
+        match parse_config(&String::from_utf8_lossy(&bytes)) {
+            Err(why) => found.push(Finding::Unparsable(file, why)),
+            Ok(entries) => found.extend(entries.iter().filter_map(|e| {
+                refusal(e).map(|key| Finding::Key { file: file.clone(), key })
+            })),
+        }
+    }
+    found
 }
 
 fn git_dirs(repo: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -303,23 +337,29 @@ fn git_dirs(repo: &Path) -> Result<(PathBuf, PathBuf)> {
     }
     .ok_or_else(|| unlinked("which is not a linked worktree's `<repo>/worktrees/<name>` dir"))?
     .to_path_buf();
-    let resolves_to = |file: &str, want: &Path| -> bool {
-        std::fs::read_to_string(gitdir.join(file))
-            .ok()
-            .and_then(|text| gitdir.join(text.trim()).canonicalize().ok())
-            .is_some_and(|p| p == want)
-    };
     let this = dotgit.canonicalize().with_context(|| format!("cannot resolve {}", dotgit.display()))?;
-    if !resolves_to("gitdir", &this) {
+    if !resolves_to(&gitdir, "gitdir", &this) {
         return Err(unlinked("whose `gitdir` back-pointer does not name this checkout"));
     }
-    if !resolves_to("commondir", &common) {
+    if !resolves_to(&gitdir, "commondir", &common) {
         return Err(unlinked(&format!("whose `commondir` does not name {}", common.display())));
     }
     Ok((gitdir, common))
 }
 
-fn symlink_refusal(gitdir: &Path, common: &Path) -> Result<Option<PathBuf>> {
+pub(crate) fn resolves_to(dir: &Path, file: &str, want: &Path) -> bool {
+    std::fs::read_to_string(dir.join(file))
+        .ok()
+        .and_then(|text| dir.join(text.trim()).canonicalize().ok())
+        .is_some_and(|p| p == want)
+}
+
+fn unlisted(path: PathBuf, verb: &str, e: std::io::Error) -> Finding {
+    let why = format!("cannot {verb} {}: {e}", path.display());
+    Finding::Unlisted(path, why)
+}
+
+fn symlinks(gitdir: &Path, common: &Path, found: &mut Vec<Finding>) {
     let mut dirs = std::collections::VecDeque::from([(gitdir.to_path_buf(), false)]);
     if common != gitdir {
         dirs.push_back((common.to_path_buf(), false));
@@ -337,23 +377,30 @@ fn symlink_refusal(gitdir: &Path, common: &Path) -> Result<Option<PathBuf>> {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("cannot list {}", dir.display())),
+            Err(e) => {
+                found.push(unlisted(dir, "list", e));
+                continue;
+            }
         };
         for entry in entries {
-            let entry = entry.with_context(|| format!("cannot list {}", dir.display()))?;
-            let kind = entry.file_type().with_context(|| format!("cannot stat {}", entry.path().display()))?;
-            if kind.is_symlink() {
-                return Ok(Some(entry.path()));
-            }
-            if recurse && kind.is_dir() {
-                dirs.push_back((entry.path(), true));
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    found.push(unlisted(dir.clone(), "list", e));
+                    break;
+                }
+            };
+            match entry.file_type() {
+                Err(e) => found.push(unlisted(entry.path(), "stat", e)),
+                Ok(kind) if kind.is_symlink() => found.push(Finding::Symlink(entry.path())),
+                Ok(kind) if recurse && kind.is_dir() => dirs.push_back((entry.path(), true)),
+                Ok(_) => {}
             }
         }
     }
-    Ok(None)
 }
 
-fn config_files(gitdir: &Path, common: &Path) -> Result<Vec<PathBuf>> {
+fn config_files(gitdir: &Path, common: &Path, found: &mut Vec<Finding>) -> Vec<PathBuf> {
     let mut files = std::collections::BTreeSet::new();
     files.insert(common.join("config"));
     files.insert(common.join("config.worktree"));
@@ -362,14 +409,19 @@ fn config_files(gitdir: &Path, common: &Path) -> Result<Vec<PathBuf>> {
     match std::fs::read_dir(&worktrees) {
         Ok(dir) => {
             for entry in dir {
-                let entry = entry.with_context(|| format!("cannot list {}", worktrees.display()))?;
-                files.insert(entry.path().join("config.worktree"));
+                match entry {
+                    Ok(entry) => files.insert(entry.path().join("config.worktree")),
+                    Err(e) => {
+                        found.push(unlisted(worktrees.clone(), "list", e));
+                        break;
+                    }
+                };
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("cannot list {}", worktrees.display())),
+        Err(e) => found.push(unlisted(worktrees, "list", e)),
     }
-    Ok(files.into_iter().collect())
+    files.into_iter().collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -406,17 +458,22 @@ fn refusal(e: &Entry) -> Option<String> {
                 | "autocrlf"
                 | "eol"
                 | "safecrlf"
+                | "sparsecheckout"
+                | "sparsecheckoutcone"
         ),
-        ("extensions" | "worktree" | "rerere" | "color" | "advice", _) => true,
+        ("extensions", _) => key != "partialclone",
+        ("worktree" | "rerere" | "color" | "advice", _) => true,
+        ("index", None) => key == "sparse",
+        ("maintenance", None) => matches!(key, "auto" | "strategy"),
         ("remote", Some(_)) => match key {
             "url" | "pushurl" if ext_url() => return Some(format!("{} to an ext:: URL", e.name())),
-            "url" | "pushurl" | "fetch" | "tagopt" | "prune" | "mirror" => true,
+            "url" | "pushurl" | "fetch" | "tagopt" | "prune" | "mirror" | "gh-resolved" | "github-pr-remote" => true,
             _ => false,
         },
         ("branch", Some(_)) => {
             matches!(
                 key,
-                "remote" | "merge" | "rebase" | "pushremote" | "description" | "vscode-merge-base"
+                "remote" | "merge" | "rebase" | "pushremote" | "description" | "vscode-merge-base" | "gh-merge-base"
             ) || key.starts_with("github-pr-")
         }
         ("user", None) => matches!(key, "name" | "email"),
@@ -436,7 +493,7 @@ fn refusal(e: &Entry) -> Option<String> {
             "update" if value.starts_with('!') => {
                 return Some(format!("{} to a `!command`", e.name()))
             }
-            "url" | "active" | "update" => true,
+            "url" | "active" | "update" | "branch" => true,
             _ => false,
         },
         _ => false,
@@ -689,6 +746,12 @@ mod tests {
             ("[lfs]\nrepositoryformatversion = 0\n[lfs \"https://h/r.git/info/lfs\"]\naccess = basic", None),
             ("[submodule \"s\"]\nurl = ../s.git\nactive = true\nupdate = rebase", None),
             ("[worktree]\nguessRemote = true\n[rerere]\nenabled = true\n[color]\nui = auto\n[advice]\ndetachedHead = false", None),
+            ("[remote \"origin\"]\ngh-resolved = base\ngithub-pr-remote = true\n[branch \"b\"]\ngh-merge-base = main", None),
+            ("[core]\nsparseCheckout = true\nsparseCheckoutCone = true\n[index]\nsparse = true", None),
+            ("[submodule \"s\"]\nbranch = main\n[maintenance]\nauto = false\nstrategy = incremental", None),
+            ("[extensions]\npartialClone = origin", Some("extensions.partialclone")),
+            ("[index]\nthreads = 4", Some("index.threads")),
+            ("[maintenance \"gc\"]\nenabled = true", Some("maintenance.gc.enabled")),
             ("[core]\nfsmonitor = /tmp/x", Some("core.fsmonitor")),
             ("[CORE]\nFsMonitor = true", Some("core.fsmonitor")),
             ("[core]\nsshCommand = sh", Some("core.sshcommand")),
@@ -757,6 +820,7 @@ mod tests {
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.contains(&("GIT_TERMINAL_PROMPT".as_ref(), Some("0".as_ref()))));
         assert!(envs.contains(&("GIT_LFS_SKIP_SMUDGE".as_ref(), Some("1".as_ref()))));
+        assert!(envs.contains(&("GIT_NO_LAZY_FETCH".as_ref(), Some("1".as_ref()))));
         assert!(envs.contains(&("DEVSANDBOX_GIT_EMPTY".as_ref(), Some("".as_ref()))));
         assert!(envs.contains(&("GIT_DIR".as_ref(), None)));
     }
@@ -1037,6 +1101,49 @@ mod tests {
         std::fs::write(root.join(".git/objects/info/alternates"), "/elsewhere\n").unwrap();
         let err = check_repo(&root).unwrap_err().to_string();
         assert!(err.contains(".git/objects/info/alternates exists"), "{err}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn findings_list_every_pointer_and_key_in_order() {
+        let root = temp("findings");
+        git_in(&root, &["init", "-q", "-b", "main"]);
+        let git = root.join(".git");
+        assert_eq!(dir_findings(&git, &git), []);
+        std::fs::write(git.join("commondir"), "/elsewhere\n").unwrap();
+        std::os::unix::fs::symlink("/elsewhere", git.join("refs/heads/a")).unwrap();
+        std::os::unix::fs::symlink("/elsewhere", git.join("refs/tags/b")).unwrap();
+        std::fs::write(git.join("objects/info/alternates"), "/elsewhere\n").unwrap();
+        std::fs::write(git.join("config"), "[core]\n\tfsmonitor = x\n\tsshCommand = y\n").unwrap();
+        std::fs::write(git.join("config.worktree"), "[core\n").unwrap();
+        let mut got = dir_findings(&git, &git);
+        got[1..3].sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        assert_eq!(
+            got,
+            [
+                Finding::Commondir(git.join("commondir")),
+                Finding::Symlink(git.join("refs/heads/a")),
+                Finding::Symlink(git.join("refs/tags/b")),
+                Finding::Alternates(git.join("objects/info/alternates")),
+                Finding::Key { file: git.join("config"), key: "core.fsmonitor".into() },
+                Finding::Key { file: git.join("config"), key: "core.sshcommand".into() },
+                Finding::Unparsable(git.join("config.worktree"), "line 1: malformed section header".into()),
+            ]
+        );
+        let err = refusal_of(&root);
+        assert!(err.contains(".git/commondir exists in a main git dir"), "the first finding refuses: {err}");
+
+        let fifo = root.join("fifo");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        std::fs::remove_file(git.join("config.worktree")).unwrap();
+        std::os::unix::fs::symlink(&fifo, git.join("config.worktree")).unwrap();
+        let got = dir_findings(&git, &git);
+        assert!(got.contains(&Finding::Symlink(git.join("config.worktree"))), "{got:?}");
+        assert!(
+            got.iter().any(|f| matches!(f, Finding::Unreadable(p, _) if *p == git.join("config.worktree"))),
+            "a symlinked config is never followed: {got:?}"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
