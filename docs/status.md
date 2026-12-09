@@ -72,6 +72,15 @@ is frozen: no new work on it.
   hooks it sets in the sandbox (step 1), then opt-in
   clones (`checkout = "clone"`, step 2), the only full protection and
   the intended default. → [plan](plans/active/git-guard.md)
+- **credentials**: npm's registry with no feature. Wired in every
+  sandbox with JS tooling, created by this release or later, unless the
+  sandbox sets a proxy, CA, npm config or token that the wiring would
+  override, or the host can't reach the registry the way the broker
+  dials it. Wiring adds the broker's proxy env and member CA, and the
+  registry is dialed from the host. `devsandbox login npm`, at any time
+  with no rebuild, turns on private installs and fenced, asked
+  publishes. Tarballs fetched without the credential (unscoped ones,
+  scopes outside the read fence) are still cached. → [plan](plans/active/npm-registry.md)
 
 - **helper**: daemon-owned runs (registry, run-state events, a `queued`
   state) with a restart policy, worktree stand-ins, container → host
