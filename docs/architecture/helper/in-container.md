@@ -496,7 +496,12 @@ daemon then being the session's client.
   `HELLO_WAIT` (2 s); none of them displaces the attached client
   (`hello_verdict`, `Supervisor::serve_pending`). A client's first size is applied one row
   off, then as is, so the program gets `SIGWINCH` and redraws (there is no
-  output log). When the command exits: `sock` removed, `ended` + `exit` /
+  output log). A redraw doesn't repeat the DEC private modes the program
+  set once, so the supervisor tracks the ones a terminal needs back
+  (`Modes`, `REPLAYED_MODES`: alternate screen, mouse tracking and
+  encodings, focus events, bracketed paste, application cursor) across
+  all pty output, client or not, and `take_over` sends those still on as
+  the new client's first `data` record. When the command exits: `sock` removed, `ended` + `exit` /
   `signal` appended to `meta`, `exit` sent to the client, supervisor gone.
 - The client (`terminal`, `relay`) puts its stdin terminal raw (restored on
   return and by a panic hook), sends its size at once and whenever a

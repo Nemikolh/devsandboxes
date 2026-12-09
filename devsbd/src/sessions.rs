@@ -17,7 +17,10 @@
 //! attach takes over and the old one gets a `detached` record. There is no
 //! output log (a session may live forever; so would its log): a reattach
 //! sees what comes next, plus the redraw the program does on the `SIGWINCH`
-//! an attach causes.
+//! an attach causes. A redraw doesn't repeat the terminal modes the program
+//! set once (alternate screen, mouse tracking, bracketed paste), so the
+//! supervisor tracks those across all pty output ([`Modes`]) and a new client's
+//! first `data` record turns the ones still on back on.
 //!
 //! Socket wire (helper-only, both ends are this binary): records
 //! `u8 tag | u32 len (BE) | payload`, see [`Record`]. Versioned
@@ -539,6 +542,69 @@ impl Out {
     }
 }
 
+const REPLAYED_MODES: &[u16] = &[1, 9, 47, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1047, 1049, 2004];
+
+const MAX_MODE_PARAMS: usize = 32;
+
+#[derive(Default)]
+enum Scan {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    Private(Vec<u8>),
+    Skip,
+}
+
+#[derive(Default)]
+struct Modes {
+    on: Vec<u16>,
+    scan: Scan,
+}
+
+impl Modes {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.scan = match (std::mem::take(&mut self.scan), b) {
+                (_, 0x1b) => Scan::Esc,
+                (_, 0x18 | 0x1a) => Scan::Ground,
+                (Scan::Ground, _) => Scan::Ground,
+                (Scan::Esc, b'[') => Scan::Csi,
+                (Scan::Esc, _) => Scan::Ground,
+                (Scan::Csi, b'?') => Scan::Private(Vec::new()),
+                (Scan::Csi | Scan::Skip, 0x40..=0x7e) => Scan::Ground,
+                (Scan::Csi | Scan::Skip, _) => Scan::Skip,
+                (Scan::Private(mut p), b'0'..=b'9' | b';') if p.len() < MAX_MODE_PARAMS => {
+                    p.push(b);
+                    Scan::Private(p)
+                }
+                (Scan::Private(p), b @ (b'h' | b'l')) => {
+                    self.apply(&p, b == b'h');
+                    Scan::Ground
+                }
+                (Scan::Private(_), 0x40..=0x7e) => Scan::Ground,
+                (Scan::Private(_), _) => Scan::Skip,
+            };
+        }
+    }
+
+    fn apply(&mut self, params: &[u8], set: bool) {
+        for mode in params.split(|&b| b == b';').filter_map(|p| std::str::from_utf8(p).ok()?.parse::<u16>().ok()) {
+            if !REPLAYED_MODES.contains(&mode) {
+                continue;
+            }
+            self.on.retain(|&m| m != mode);
+            if set {
+                self.on.push(mode);
+            }
+        }
+    }
+
+    fn replay(&self) -> Option<Vec<u8>> {
+        (!self.on.is_empty()).then(|| self.on.iter().flat_map(|m| format!("\x1b[?{m}h").into_bytes()).collect())
+    }
+}
+
 struct Client {
     sock: UnixStream,
     inbuf: Vec<u8>,
@@ -578,6 +644,7 @@ struct Supervisor {
     client: Option<Client>,
     pending: Vec<Pending>,
     hello_seen: bool,
+    modes: Modes,
 }
 
 fn supervise(root: &Path, id: &str) -> io::Result<()> {
@@ -601,6 +668,7 @@ fn supervise(root: &Path, id: &str) -> io::Result<()> {
         client: None,
         pending: Vec::new(),
         hello_seen: false,
+        modes: Modes::default(),
     };
     sup.await_creator(CREATOR_WAIT);
     let spawned = spawn_on(&slave, program, rest);
@@ -801,6 +869,9 @@ impl Supervisor {
         let _ = File::create(self.dir.join("client"));
         let mut out = Out::default();
         out.push_always(encode(&Record::Hello(WIRE_VERSION)));
+        if let Some(replay) = self.modes.replay() {
+            out.push_always(frame(TAG_DATA, &replay));
+        }
         self.client = Some(Client { sock: p.sock, inbuf: p.inbuf, out, sized: false });
         self.client_records();
         self.flush_client();
@@ -815,6 +886,7 @@ impl Supervisor {
         match (&self.master).read(buf) {
             Ok(0) => self.master_open = false,
             Ok(n) => {
+                self.modes.feed(&buf[..n]);
                 if let Some(c) = &mut self.client {
                     c.out.push(frame(TAG_DATA, &buf[..n]));
                     self.flush_client();
@@ -1667,6 +1739,36 @@ pub(crate) mod tests {
         assert!(t.elapsed() < Duration::from_secs(10), "took {:?}", t.elapsed());
         b.send("\n");
         assert_eq!(b.wait().code, 6);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn modes_track_set_and_reset_across_split_reads_and_replay_in_order() {
+        let mut m = Modes::default();
+        assert_eq!(m.replay(), None);
+        m.feed(b"plain\x1b[?10");
+        m.feed(b"49h\x1b[31mred\x1b[?1000;1006h\x1b[?25l\x1b[?2004h\x1b[?2004l");
+        assert_eq!(m.replay().unwrap(), b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        m.feed(b"\x1b[?1000l\x1b[?1002h\x1b[?\x1b[?1049l\x1b[?1;");
+        m.feed(b"999999h");
+        assert_eq!(m.replay().unwrap(), b"\x1b[?1006h\x1b[?1002h\x1b[?1h", "untracked or bad params ignored, an aborted CSI dropped");
+        m.feed(&[&b"\x1b[?"[..], &[b'1'; 64], b"hx"].concat());
+        assert_eq!(m.replay().unwrap(), b"\x1b[?1006h\x1b[?1002h\x1b[?1h", "overlong params skipped to the final byte");
+    }
+
+    #[test]
+    fn a_reattach_gets_the_modes_still_on_first() {
+        let root = short_temp_root_for_sun_path_limit("modes");
+        let id = "1790000000-0001";
+        let script = "printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033[?1000l'; echo set; read l; exit 4";
+        let a = client(&root, id, Some(start(&root, id, script)), None);
+        a.wait_output("set");
+        let mut b = client(&root, id, None, None);
+        assert_eq!(a.wait().code, DETACHED_EXIT);
+        b.wait_output("\x1b[?1049h\x1b[?1006h");
+        b.send("\n");
+        assert_eq!(b.wait().code, 4);
+        assert!(b.output.text().starts_with("\x1b[?1049h\x1b[?1006h"), "{:?}", b.output.text());
         let _ = fs::remove_dir_all(&root);
     }
 
