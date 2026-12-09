@@ -1,8 +1,8 @@
 //! `credentials.toml`, next to `state.toml`: the home's credentials
-//! (credential-broker, *`credentials.toml`*). One table per credential,
-//! named as `devsandbox login <credential>` named it (`sentry-work`), holding
-//! its kind, where its secret is (`source`), its grant, and the claim
-//! versions approved for it and pending approval.
+//! (docs/reference/credentials-cli.md, *`credentials.toml`*). One table
+//! per credential, named as `devsandbox login <credential>` named it
+//! (`sentry-work`), holding its kind, where its secret is (`source`), its
+//! grant, and the claim versions approved for it and pending approval.
 //!
 //! An approved version keeps the canonical pinned claim
 //! ([`Claim::canonical`]) under its hash ([`Claim::version`]): the broker

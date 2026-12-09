@@ -1,5 +1,5 @@
-//! The org fence's ids, learned at the home (github-and-sentry-access,
-//! *Sentry's org fence*; docs/architecture/credentials/broker.md#the-org-fence).
+//! The org fence's ids, learned at the home
+//! (docs/architecture/credentials/broker.md#the-org-fence).
 //!
 //! A fenced org is named by slug in `credentials.toml` and the config, but a
 //! tool may name it by its numeric id (the `sentry` CLI reads one from a

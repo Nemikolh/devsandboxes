@@ -1,8 +1,9 @@
 //! The broker's own answers, in the upstream's error shape the claim
-//! declares (credential-broker, *Refusals*), so a tool shows the reason the
-//! way it shows the upstream's errors. Never `WWW-Authenticate`: that starts
-//! a client's own login. The git shape is a `text/plain` body: git prints a
-//! failed request's text body as the error.
+//! declares (docs/architecture/credentials/broker.md, *Refusals*), so a
+//! tool shows the reason the way it shows the upstream's errors. Never
+//! `WWW-Authenticate`: that starts a client's own login. The git shape is
+//! a `text/plain` body: git prints a failed request's text body as the
+//! error.
 
 use serde_json::{Map, Value, json};
 

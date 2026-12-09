@@ -5,13 +5,13 @@ its broker listeners, or a `CONNECT` to a host it intercepts: decide, swap
 the phantom for the real credential, call the upstream, and send the
 answer back with the credential masked.
 Read this before touching the broker, its policy, or what a tool sees when
-a call is refused. The design it implements is
-[credential-broker](../../plans/active/credential-broker.md) (*Shape*:
-"The broker", "Phantoms", "Policy", "Refusals", "Audit") and
-[github-and-sentry-access](../../plans/active/github-and-sentry-access.md)
-(*The claim contract*, *gh*'s *The repo fence*, *Matching*, *Outside the
-fence*, *sentry*, *Sentry's org fence*) and [git-gateway](../../plans/active/git-gateway.md)
-(*The gateway*, "The broker"). The provider claims devsandbox ships
+a call is refused. The claims it decides against are
+[claims](claims.md); why the bridge is the caller and TLS ends here:
+[decisions](decisions.md#the-bridge-is-the-identity). Each host is the
+home of its own credentials: its broker serves the instances on it, and
+an instance placed by another member gets no claims
+([images and features](../instances/images-and-features.md#credential-claims)).
+The provider claims devsandbox ships
 (`anthropic`) are in [providers](providers.md). What isn't built yet:
 [status](../../status.md#credentials).
 
@@ -785,13 +785,25 @@ call's (below), which is read whole first when it has a length up to
 request. A WebSocket handshake goes with `Upstream::upgrade` instead
 ([WebSockets](#websockets)).
 
+The upstream client (`broker::upstream`) follows no redirect and asks
+`Accept-Encoding: identity`, so the answer can be masked as plain bytes;
+a `gzip` or `deflate` answer sent anyway is decoded as it streams and
+re-framed chunked (`upstream::response`), and `br` or `zstd` is refused.
+It dials through the host's proxy env, the proxy as configured (exempt
+from the address check: it's the host's own), the target resolved and
+checked on the host and the tunnel opened to the checked address, SNI by
+name (`upstream::proxy`). The address check (`upstream::addr`) runs on
+the addresses dialed, never on a name, so a name resolving public at
+policy time and private at dial time gets nothing.
+
 The answer (`Respond::write`): status and fields as received, minus
 hop-by-hop ones and those the response's `Connection` names (and
 `Content-Encoding` when the client decoded the body). The injected value
 is masked (`policy::secrets`: the token, its query form, and its basic
 forms for the claim's basic slots) in the reason, every field value and
 the body as it streams (`redact::Redactor`, same length, so a passed
-`Content-Length` holds). In base-URL mode a `Location` to
+`Content-Length` holds; a stream holds back only a tail that could be
+the start of a value, so an SSE event isn't kept for the next). In base-URL mode a `Location` to
 `https://<upstream>[:443]` whose host has a listener on the instance is
 rewritten to `http://127.0.0.1:<port>` with path and query kept
 (`rewrite::location`); any other passes as is, as every one does in

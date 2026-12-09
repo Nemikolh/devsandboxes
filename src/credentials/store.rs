@@ -1,8 +1,9 @@
-//! The file store (credential-broker, *`credentials.toml`*: `source =
-//! "file"`): every secret of the home's credentials, by credential name, in
-//! one 0600 file beside `member.key` (`daemon_config::CREDENTIAL_STORE`).
-//! The default on Linux, where a headless box or a user unit started before
-//! a desktop session has no unlocked keyring.
+//! The file store (docs/reference/credentials-cli.md, *The file store*:
+//! `source = "file"`): every secret of the home's credentials, by
+//! credential name, in one 0600 file beside `member.key`
+//! (`daemon_config::CREDENTIAL_STORE`). The default on Linux, where a
+//! headless box or a user unit started before a desktop session has no
+//! unlocked keyring.
 //!
 //! Each credential's [`Record`] is a pasted token or the token set an OAuth
 //! login got, with what refreshing it takes (its token URL and the client

@@ -25,9 +25,10 @@
 //! [`Goto`] path is relative to the workspace folder, normalized, never
 //! absolute or `..`, so joining it can't leave the workspace.
 //!
-//! An instance with a credential claim (git-gateway, *Other ways around the
-//! gateway*) is refused with [`LeakRefused`] (which the dashboard tells from
-//! other errors to offer the open anyway; `exposed` is a running extension
+//! An instance with a credential claim
+//! (docs/architecture/helper/ssh-agent.md, *Key filtering*) is refused
+//! with [`LeakRefused`] (which the dashboard tells from other errors to
+//! offer the open anyway; `exposed` is a running extension
 //! host lacking [`leak_overrides`], else unverified) unless the running
 //! extension hosts check safe or `allow_credential_leak`. Dev Containers
 //! hands an attached container the local extension host's agent

@@ -2,7 +2,7 @@
   "id": "gh",
   "version": "1.3.3",
   "name": "gh, brokered and repo-fenced (test fixture)",
-  "description": "Test fixture mirroring github.com/devsandboxes/features' src/gh: the same metadata and claim (docs/plans/active/github-and-sentry-access.md, gh), keep them in step. Its install.sh installs nothing.",
+  "description": "Test fixture mirroring github.com/devsandboxes/features' src/gh: the same metadata and claim (docs/architecture/credentials/gh.md), keep them in step. Its install.sh installs nothing.",
   "options": {
     "version": {
       "type": "string",

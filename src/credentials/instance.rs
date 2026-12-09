@@ -1,5 +1,6 @@
-//! What an instance carries for its credential claims (credential-broker,
-//! *Phantoms*, *In the container*): per claim its phantom and those minted
+//! What an instance carries for its credential claims
+//! (docs/architecture/instances/images-and-features.md, *Credential
+//! claims*): per claim its phantom and those minted
 //! for its other tokens (`minted`: a brokered login's, or `run`'s for a
 //! phantom file naming them; kept with the phantom), its loopback
 //! listeners (base-URL claims) and its phantom files, plus, with intercept

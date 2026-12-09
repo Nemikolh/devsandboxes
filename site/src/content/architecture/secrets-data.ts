@@ -81,8 +81,8 @@ export const placement: MachinesState[] = [
             {
               name: 'devsandbox serve',
               serve: true,
-              sub: 'broker: grants · policy · minting',
-              body: ['credentials.toml says who gets what', { sockets: [{ name: 'github', note: 'app key' }, { name: 'sentry-work', note: 'token' }, { name: 'anthropic', note: 'API key' }] }],
+              sub: 'broker: grants · policy',
+              body: ['credentials.toml says who gets what', { sockets: [{ name: 'github', note: 'token' }, { name: 'sentry-work', note: 'token' }, { name: 'anthropic', note: 'login' }] }],
             },
             { hop: [{ n: 3, label: 'real token, upstream TLS' }], tone: 'agent' },
             { name: 'api.github.com · sentry.io · api.anthropic.com', icon: 'cable' },
@@ -90,7 +90,7 @@ export const placement: MachinesState[] = [
         },
         {
           id: 'B',
-          role: 'box · runs web-2',
+          role: 'box · runs web-2, placed by L',
           items: [
             { name: 'sandbox web-2', icon: 'terminal', body: ['GH_TOKEN, SENTRY_AUTH_TOKEN: phantoms', 'HTTPS_PROXY, base URLs: 127.0.0.1 (devsbd)'] },
             { hop: [{ n: 1, label: 'Open(HTTP_PROXY) through the bridge' }], tone: 'helper' },
@@ -103,7 +103,7 @@ export const placement: MachinesState[] = [
           dialer: 'L',
           dialed: 'B',
           links: [
-            { n: 2, label: 'CRED streams', held: true, tone: 'agent', carries: ['B opens: signed claim + request', 'L answers: the response'] },
+            { n: 2, label: 'CRED streams', held: true, tone: 'agent', carries: ['B opens: placement id + request', 'L answers: the response'] },
             { label: 'API PTY TUNNEL AGENT', held: true },
           ],
         },
@@ -112,41 +112,10 @@ export const placement: MachinesState[] = [
     },
     arrows: [
       { from: 'web-2', to: 'B serve', label: '(1) a request', detail: md("gh talks HTTPS to the helper's loopback proxy; the stream arrives on web-2's bridge, so the instance is known without asking the sandbox.") },
-      { from: 'B', to: 'L', label: '(2) to the home', detail: md('B forwards the decrypted request with a claim it signs with its member key: instance, sandbox, profile, linked repos, the access request from its config. L trusts B for its own instances, as far as L granted B.') },
-      { from: 'L', to: 'upstream', label: '(3) the real call', detail: md('L checks the policy, swaps the phantom for a token (minted and downscoped when the provider can) and makes the call itself.') },
+      { from: 'B', to: 'L', label: '(2) to the home', detail: md("B forwards the decrypted request with the placement id L minted when it placed web-2. L finds its placement by B's proven member key and that id, and trusts nothing else B says: the profile, the config, the fence and the grants are L's own.") },
+      { from: 'L', to: 'upstream', label: '(3) the real call', detail: md('L checks the policy, swaps the phantom for the token and makes the call itself.') },
     ],
-    note: md('Works the same for a sandbox on L: (2) is a local call. L offline means B holds the call briefly, then answers `503`, like the agent today: log in on an always-on member for credentials remote sandboxes use. Every credential can be brokered this way, minted or not.'),
-  },
-  {
-    id: 'delegated',
-    label: 'Delegated',
-    diagram: {
-      hosts: [
-        {
-          id: 'L',
-          role: 'laptop · credential home',
-          items: [{ name: 'devsandbox serve', serve: true, sub: 'credential home', body: ['keeps the GitHub App key', 'mints for B on demand, revokes on withdraw or rm'] }],
-        },
-        {
-          id: 'B',
-          role: 'box · always on',
-          items: [
-            { name: 'sandbox web-2', icon: 'terminal', body: ['phantoms, as before'] },
-            { hop: [{ label: 'Open(HTTP_PROXY)' }], tone: 'helper' },
-            { name: 'devsandbox serve', serve: true, sub: 'delegate', body: ['a minted token per instance', 'expired: one extra hop to L, the request waits, never fails'] },
-            { hop: [{ n: 2, label: 'upstream TLS' }], tone: 'agent' },
-            { name: 'api.github.com', icon: 'cable' },
-          ],
-        },
-      ],
-      gaps: [{ dialer: 'L', dialed: 'B', links: [{ n: 1, label: 'CRED mint', held: true, tone: 'agent', carries: ['B asks: (github, web-2, [acme/web])', 'L answers: a token, exp 1 h · revocations'] }] }],
-      caption: 'Only for mintable credentials (GitHub first); static ones are always brokered.',
-    },
-    arrows: [
-      { from: 'L', to: 'B', label: '(1) mint', detail: md('`delegate = ["B"]` on a mintable credential: B asks L for a token narrowed to one instance (its repos, its permissions) when it has none or the last one expired, and holds the request meanwhile. L never sends the app key or a refresh token.') },
-      { from: 'B', to: 'upstream', label: '(2) direct', detail: md('B injects and calls upstream itself. A compromised B leaks at most its own instances\' scopes, for at most the tokens\' life.') },
-    ],
-    note: md('The Kubernetes NodeRestriction rule, applied to tokens: a member only ever holds what its own instances may use. A static credential (a Sentry token, an API key) can\'t be narrowed, so delegating it would mean copying it: it stays brokered from L.'),
+    note: md('Works the same for a sandbox on L: (2) is a local call. A call that needs no credential (a public npm install, an anonymous read) B makes itself, through its own package cache. A login in the sandbox runs on L too. L asleep means a call that needs the credential, or a login, answers `503`, with `Retry-After`.'),
   },
 ];
 
@@ -166,12 +135,12 @@ const ghSteps: Step[] = [
   { kind: 'act', at: 'b', label: 'terminate TLS', sub: "a leaf for api.github.com from B's CA; the CA key never enters a container" },
   { kind: 'act', at: 'b', label: 'POST /repos/acme/web/pulls', sub: 'phantom → credential github · instance web-2 · profile work' },
   { kind: 'phase', label: 'at the credential home' },
-  { from: 'b', to: 'l', label: 'CRED: signed claim + request', sub: 'over the held link, like AGENT streams', tone: 'agent' },
-  { kind: 'act', at: 'l', label: 'grant ∩ access ∩ fence ∩ scope → allow', sub: 'github granted to B for work · acme/web in the fence · pr.write' },
-  { kind: 'act', at: 'l', label: 'swap the phantom', sub: 'installation token for [acme/web], pull_requests:write, cached ≤ 1 h', tone: 'agent' },
-  { from: 'l', to: 'up', label: 'POST /repos/acme/web/pulls', sub: 'Authorization: token ghs_…', tone: 'agent' },
+  { from: 'b', to: 'l', label: 'CRED: placement id + request', sub: 'over the held link, like AGENT streams', tone: 'agent' },
+  { kind: 'act', at: 'l', label: 'grant ∩ access ∩ fence ∩ scope → allow', sub: 'github granted to profile work · acme/web in the fence · pr.write' },
+  { kind: 'act', at: 'l', label: 'swap the phantom', sub: 'your fine-grained token, from the file store', tone: 'agent' },
+  { from: 'l', to: 'up', label: 'POST /repos/acme/web/pulls', sub: 'Authorization: token github_pat_…', tone: 'agent' },
   { from: 'up', to: 'l', label: '201 Created', tone: 'runtime' },
-  { from: 'l', to: 'b', label: 'response', sub: 'token-shaped headers scrubbed' },
+  { from: 'l', to: 'b', label: 'response', sub: 'the token masked wherever it comes back' },
   { from: 'b', to: 'gh', label: '201, re-encrypted to the leaf' },
   { kind: 'act', at: 'l', label: 'audit line', sub: 'who · credential · route · verdict', tone: 'notify' },
 ];
@@ -180,12 +149,12 @@ const askLanes: Lane[] = [
   { id: 'agent', label: 'zidane', sub: 'agent in web-2', tone: 'client' },
   { id: 'b', label: 'devsandbox serve', sub: 'B · broker', tone: 'serve' },
   { id: 'l', label: 'devsandbox serve', sub: 'L · credential home', tone: 'serve' },
-  { id: 'you', label: 'you', sub: 'dashboard modal · popup · CLI, on L or an approver', tone: 'notify' },
+  { id: 'you', label: 'you', sub: 'dashboard modal · popup · CLI, on L', tone: 'notify' },
 ];
 
 const askSteps: Step[] = [
   { from: 'agent', to: 'b', label: 'POST /repos/acme/web/issues', sub: 'gh issue create, through the helper' },
-  { from: 'b', to: 'l', label: 'CRED: claim + request', tone: 'agent' },
+  { from: 'b', to: 'l', label: 'CRED: placement id + request', tone: 'agent' },
   { kind: 'act', at: 'l', label: 'policy → ask', sub: 'issues.write is an ask scope for this sandbox · the repo is linked' },
   { from: 'l', to: 'you', label: 'request: web-2 wants issues.write on acme/web', sub: 'modal: once · this instance · always (a rule) · deny', tone: 'notify' },
   { kind: 'act', at: 'l', label: 'request held', sub: "for the claim's hold (120 s default), then a 403 in GitHub's error shape naming the request" },
@@ -199,7 +168,7 @@ const askSteps: Step[] = [
 
 const gitLanes: Lane[] = [
   { id: 'git', label: 'git push', sub: 'sandbox web-2', tone: 'client' },
-  { id: 'broker', label: 'devsandbox serve', sub: 'broker (home or delegate)', tone: 'serve' },
+  { id: 'broker', label: 'devsandbox serve', sub: 'broker', tone: 'serve' },
   { id: 'up', label: 'github.com', sub: 'smart HTTP', tone: 'runtime' },
 ];
 
@@ -209,33 +178,15 @@ const gitSteps: Step[] = [
   { kind: 'act', at: 'broker', label: 'receive-pack on acme/web', sub: 'without git.push this sandbox would get 403 here, before any pack' },
   { from: 'broker', to: 'up', label: 'info/refs, with the token', tone: 'agent' },
   { from: 'up', to: 'git', label: 'ref advertisement', tone: 'runtime' },
-  { from: 'git', to: 'broker', label: 'POST git-receive-pack', sub: 'pkt-lines first: refs/heads/joan/web-2 · refs/heads/main' },
-  { kind: 'act', at: 'broker', label: 'refs/heads/main ∉ branches', sub: 'opt-in: this sandbox set access.github.branches = ["joan/*"]', tone: 'fail' },
-  { from: 'broker', to: 'git', label: 'report-status: ng refs/heads/main', sub: 'refused whole, nothing sent upstream; git prints a rejected ref with the reason', tone: 'fail' },
+  { from: 'git', to: 'broker', label: 'POST git-receive-pack', sub: 'pkt-lines first: refs/heads/joan/web-2 · refs/tags/v1.2' },
+  { kind: 'act', at: 'broker', label: 'refs/tags/v1.2: a presence ref form', sub: "the push held before anything goes upstream, the pack waiting; you're asked", tone: 'notify' },
+  { kind: 'phase', label: 'you deny, or no answer within the hold' },
+  { from: 'broker', to: 'git', label: 'report-status: ng refs/tags/v1.2', sub: 'refused whole, nothing sent upstream; git prints a rejected ref with the reason', tone: 'fail' },
   { kind: 'phase', label: 'pushing joan/web-2 alone' },
   { from: 'git', to: 'up', label: 'the pack, streamed through unchanged', sub: 'the broker read the commands, not the objects', tone: 'agent' },
 ];
 
-const expiryLanes: Lane[] = [
-  { id: 'agent', label: 'zidane → gh', sub: 'web-2 on B, mid-task', tone: 'client' },
-  { id: 'b', label: 'devsandbox serve', sub: 'B · delegate', tone: 'serve' },
-  { id: 'l', label: 'devsandbox serve', sub: 'L · credential home', tone: 'serve' },
-  { id: 'up', label: 'api.github.com', sub: 'upstream', tone: 'runtime' },
-];
-
-const expirySteps: Step[] = [
-  { from: 'agent', to: 'b', label: 'GET /repos/acme/web/pulls/42', sub: 'the same phantom as hours ago: it lives until rm' },
-  { kind: 'act', at: 'b', label: "web-2's token expired", sub: 'or expires within a minute: treated the same' },
-  { from: 'b', to: 'l', label: 'CRED mint (github, web-2)', sub: 'the request is held, not failed', tone: 'agent' },
-  { kind: 'act', at: 'l', label: 'policy again, then mint', sub: 'a grant withdrawn since is caught here' },
-  { from: 'l', to: 'b', label: 'token, exp 1 h', tone: 'agent' },
-  { from: 'b', to: 'up', label: 'GET /repos/acme/web/pulls/42', tone: 'agent' },
-  { from: 'up', to: 'agent', label: '200, a few ms later than usual', tone: 'runtime' },
-  { kind: 'phase', label: 'L unreachable' },
-  { from: 'b', to: 'agent', label: '503 devsandbox: home L unreachable', sub: 'Retry-After set · a credential that is only brokered fails the same way, from the first call', tone: 'fail' },
-];
-
-export const sequences = { ghLanes, ghSteps, askLanes, askSteps, gitLanes, gitSteps, expiryLanes, expirySteps };
+export const sequences = { ghLanes, ghSteps, askLanes, askSteps, gitLanes, gitSteps };
 
 export const decision: State[] = [
   {
@@ -267,7 +218,7 @@ export const decision: State[] = [
     name: 'granted?',
     sub: 'home: credentials.toml',
     tone: 'agent',
-    notes: ["The credential's home grants it per profile and per member, and caps the scopes.", 'Only the home widens a grant; no config, member, authority or container can.'],
+    notes: ["The credential's home grants it per profile and caps the scopes.", 'Only the home widens a grant; no config, member, authority or container can.'],
     side: ['not granted → 403 "github is not granted to profile personal"'],
     next: 'granted',
   },
@@ -275,7 +226,7 @@ export const decision: State[] = [
     name: 'asked for?',
     sub: 'config: access.<credential>',
     tone: 'cli',
-    notes: ['Scopes and optional branch rules come from `access`. The effective set is request ∩ grant, checked at `run` as well.'],
+    notes: ['Scopes and asks come from `access`. The effective set is request ∩ grant.'],
     side: ['not asked for → 403 with the reason'],
     next: 'within the request',
   },
@@ -303,16 +254,16 @@ export const decision: State[] = [
   },
   {
     name: 'inject',
-    sub: 'mint or attach',
+    sub: 'attach',
     tone: 'agent',
-    notes: ['Mint a token narrowed to the instance (GitHub App: its repos, its permissions) when the provider can; else attach the stored one. Expiry is refreshed here, never seen by the tool.', 'The response goes back with token-shaped headers removed.'],
+    notes: ["Attach the stored token; a login's is renewed here, its expiry never seen by the tool.", 'The response goes back with the token masked wherever it comes back.'],
     next: 'done',
   },
   {
     name: 'record',
     sub: 'audit',
     tone: 'notify',
-    notes: ['One line per call: instance, credential, route, verdict, who decided.', 'Shown per instance in the dashboard, next to its pending and answered requests.'],
+    notes: ['One line per call in `access.log` on the home: instance, credential, route, verdict, who decided.'],
   },
 ];
 
@@ -343,15 +294,15 @@ export const ownership: State[] = [
     tone: 'serve',
     notes: [
       'Instance identity, the per-member CA and its trust in every container (system bundle, the common env vars), the loopback proxy, the broker, the policy engine, permission requests, the audit log.',
-      'Login (`devsandbox login github`), storage, minting adapters (GitHub App, OAuth refresh, cloud STS), routing and delegation over the fleet.',
+      "Login (`devsandbox login github`), storage, renewal, and routing a placed instance's calls to the member that placed it.",
     ],
     side: ['never: knowledge of one tool'],
     next: 'a store',
   },
   {
     name: 'the host',
-    sub: 'file store · keyring · 1Password',
+    sub: 'file store',
     tone: 'runtime',
-    notes: ['Where secrets rest, on the home only: a 0600 file beside `member.key` by default on Linux (a headless box has no unlocked keyring), the OS keyring on macOS, an external store through a source (`op://…`), like External Secrets in Kubernetes.'],
+    notes: ['Where secrets rest, on the home only: a 0600 file beside `member.key`, never in a container.'],
   },
 ];

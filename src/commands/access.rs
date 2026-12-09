@@ -1,7 +1,7 @@
 //! `devsandbox access ls|approve|revoke|pending|deny` (docs/reference/credentials-cli.md):
 //! this home's credentials as `credentials.toml`, the store and `state.toml`
 //! hold them; approving a pending claim version after its diff against the
-//! latest approved one (github-and-sentry-access, *The claim contract*);
+//! latest approved one (docs/architecture/credentials/claims.md, *Versions*);
 //! dropping a credential or one of its versions, or the rule or kept
 //! answer a permission request left (`access.json`); the folders' GitHub repo
 //! fences, and `forget` narrowing one (docs/architecture/credentials/fence.md).

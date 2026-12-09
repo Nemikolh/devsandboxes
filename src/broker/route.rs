@@ -1,7 +1,7 @@
 //! A request's path against a claim's routes: the strict path check every
 //! call passes before policy reads anything else, and the match that maps a
 //! method and path to a scope, a `never` route or `other`
-//! (docs/plans/active/github-and-sentry-access.md, *Matching*).
+//! (docs/architecture/credentials/broker.md, *Route matching*).
 //!
 //! The query string takes part only where a route constrains it
 //! (`?service=git-receive-pack`: that parameter, once, with that raw

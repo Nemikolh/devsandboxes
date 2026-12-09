@@ -1,4 +1,5 @@
-//! The broker's decision per request (credential-broker, *Policy*), pure
+//! The broker's decision per request
+//! (docs/architecture/credentials/broker.md, *Policy*), pure
 //! over the instance records, the parsed head and two sources read on
 //! demand (the home's `credentials.toml`, the instance's config `access`),
 //! so a config or grant edit applies to the next call. First refusal

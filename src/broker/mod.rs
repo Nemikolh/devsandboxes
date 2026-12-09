@@ -1,5 +1,5 @@
-//! The credential broker's HTTP core (docs/plans/active/credential-broker.md,
-//! *Shape*, "The broker"): what `serve` runs over every request an
+//! The credential broker's HTTP core (docs/architecture/credentials/broker.md,
+//! *Per connection*): what `serve` runs over every request an
 //! instance's `HTTP_PROXY` stream carries, before policy and injection.
 //! All of it but [`upstream`] is pure over `BufRead` / `Write` / byte
 //! slices, so it runs on any platform and tests need no sockets.

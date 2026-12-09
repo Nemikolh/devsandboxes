@@ -1,4 +1,4 @@
-//! The member CA (credential-broker, *The member CA*): the CA a container
+//! The member CA (docs/architecture/credentials/ca.md): the CA a container
 //! trusts for the hosts the broker intercepts, and the per-host leaves the
 //! broker's TLS presents. ECDSA P-256 rather than the member's ed25519
 //! identity: browsers and other verifiers refuse Ed25519 certificates.

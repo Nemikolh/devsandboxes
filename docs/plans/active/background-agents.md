@@ -10,7 +10,8 @@ Any agent: zidane (a socket server of its own), Codex (`codex app-server
 --listen unix://PATH`, WebSocket over the socket), Claude Code (stdio
 only, `claude -p --input-format stream-json --output-format stream-json
 --verbose`; without `--verbose` it exits 1), hence phase 1b. Running an agent in the sandbox needs
-[agent-credentials](agent-credentials.md) (an agent in the
+the broker's provider claims
+([providers](../../architecture/credentials/providers.md): an agent in the
 sandbox has no model key); endpoints need [helper-rpc](helper-rpc.md)'s
 host-opened channels and the fleet's routed streams ([fleet](fleet.md),
 [Routed streams](../../architecture/daemon/decisions.md#routed-streams)).
@@ -137,8 +138,8 @@ opening an endpoint on a stopped instance starts it (the daemon's
 
 ## Primitives devsandbox needs
 
-1. Model credentials through the broker ([agent-credentials](agent-credentials.md)
-   step 1): an agent in the sandbox has nothing else to log in with.
+1. Model credentials through the broker
+   ([providers](../../architecture/credentials/providers.md)): an agent in the sandbox has nothing else to log in with.
 2. Instance endpoints, declared by features, served by the daemon locally
    and over routed streams, authorized per stream.
 3. Caller identity for in-sandbox requests (the bridge's instance) as an

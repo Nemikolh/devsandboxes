@@ -1,4 +1,5 @@
-//! Intercept mode's TLS (credential-broker, *Shape*, "The broker"): the
+//! Intercept mode's TLS (docs/architecture/credentials/broker.md,
+//! *Intercept mode*): the
 //! broker's side of a tool's TLS to a bound upstream, which devsbd's proxy
 //! port already answered `200` for. The leaf is the member CA's for the
 //! `CONNECT` target (`credentials::ca`); a ClientHello naming no host, or

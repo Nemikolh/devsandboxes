@@ -1,7 +1,7 @@
 //! What an approver reads before approving a claim version: its summary
 //! (`devsandbox login`) and its diff against the latest approved one
-//! (`devsandbox access approve`; github-and-sentry-access, *The claim
-//! contract*). Both read the canonical pinned JSON
+//! (`devsandbox access approve`; docs/architecture/credentials/claims.md,
+//! *Versions*). Both read the canonical pinned JSON
 //! ([`super::claim::Claim::canonical`]), the form the home keeps and a
 //! remote host sends, so a version reads the same whichever way it arrived.
 

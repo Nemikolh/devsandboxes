@@ -1,11 +1,96 @@
 # Credentials decisions
 
-The rules that shape the GitHub credential: how a broad token is granted
+The rules that shape the credentials: how a sandbox reaches the broker
+and who it is there, what it doesn't guard, why claims ship in feature metadata, why git keeps
+its remotes' URLs; how a broad GitHub token is granted
 and how the broker fences what any GitHub credential can read, how a
 claim's auth hosts and unscoped routes are refused, why provider claims
 ship in devsandbox, how a sandbox's own login is brokered, how
 permission requests outlive their daemon, and which WebSockets the
 broker switches, each with why and what was rejected.
+
+## The bridge is the identity
+
+A sandbox reaches the broker only over its instance's bridge, as
+`HTTP_PROXY` streams from the helper's loopback listeners (a port per
+upstream in base-URL mode, a proxy port in intercept mode), and the
+bridge that carried a stream is the caller: nothing the container sends
+changes it. TLS ends on the instance's host, under that member's CA,
+whose key never leaves it.
+
+- Why: the bridge can't be forged from inside the container and works on
+  every runtime, so nothing in the sandbox is worth stealing for
+  identity. A port per upstream needs nothing from the tool, which sends
+  the loopback's host and may drop a base URL's path.
+- Rejected: ending TLS in the container (the helper would hold a CA
+  key); on the credential's home when it's another member (every
+  handshake would cross the fleet); a container → host `RPC` (a new
+  transport for byte streams the mux already carries); a `tools`
+  service container (identity by network membership: any container on
+  the network is anyone); a client certificate per instance (its key in
+  the sandbox); identity by IP (spoofable, gone with host networking);
+  routing base-URL calls by a path prefix (tools drop a base URL's path)
+  or by `Host` (tools send the loopback's).
+- Code: `broker::serve::Service`, `devsbd::broker`,
+  `credentials::ca::MemberCa`, `credentials::instance::PORTS`
+
+## Credentials, not the network
+
+The broker keeps credentials out of sandboxes; it doesn't isolate them.
+A tool that ignores the proxy env, or a `CONNECT` to a host no claim
+binds, reaches the network from the container directly
+([in-container](../helper/in-container.md#proxy-ports)), with nothing
+redeemable to send. A sandbox that is the host is outside the guarantee:
+one with the runtime socket bound or running `privileged` can read the
+host's files and use any instance's bridge, and one with the host's
+display or session sockets bound (`/tmp/.X11-unix`, Wayland, the D-Bus
+session bus, `$XDG_RUNTIME_DIR`) can drive the desktop and answer any
+instance's asks; `run` warns when such a sandbox runs on a host that
+brokers a credential
+([mounts and state](../instances/mounts-and-state.md#what-no-bind-may-reach)).
+
+- Why: making egress lists binding needs an internal network, which
+  breaks every tool that expects the internet; the credential is what a
+  supply-chain attack would take and keep, so that is what never enters.
+- Rejected: refusing claims in a host-class sandbox (docker-in-docker
+  and desktop sandboxes are the user's call, so a warning); counting a
+  bypass of the proxy as a refusal (the broker never sees it).
+- Code: `commands::run::binds::warnings`, `devsbd::broker`
+
+## Claims in feature metadata
+
+What a tool needs from a credential is the claim its feature ships
+([claims](claims.md)), data devsandbox interprets; devsandbox owns the
+mechanism and ships only the built-in claims
+([Built-in provider claims](#built-in-provider-claims)). The home binds
+the secret to a claim's pinned part, versioned by that part's hash.
+
+- Why: a feature ships with its tool, so a new tool needs no devsandbox
+  release, and the home approving a copy keeps a feature's later tag from
+  pointing the token elsewhere. The hash, because a local feature has no
+  digest, the feature cache keeps none, and a tool release that leaves
+  the claim alone must not ask again.
+- Rejected: devsandbox's own table of known tools (every tool a
+  devsandbox release); a CLI shim with an argv policy (misses git, SDKs
+  and `gh api`); the feature artifact's digest as the version.
+- Code: `credentials::claim::parse`, `credentials::claim::Claim::version`,
+  `features::FeatureMetadata::credentials`
+
+## Remotes keep their URLs
+
+Under a git-host claim git reaches `github.com` through the broker's
+intercept on a proxy port of its own ([git](git.md#gits-proxy-port)); the
+claim's `git` field rewrites only the ssh forms to `https://github.com/`,
+so a remote's URL stays a `github.com` one.
+
+- Why: gh finds its repo in `git remote -v`, which applies `insteadOf`,
+  and drops remotes on hosts it doesn't know, so a loopback URL would
+  break every gh command that reads its repo from the working directory.
+  `github.com` stays off the shared proxy port, so release downloads and
+  browsers never meet the member CA.
+- Rejected: `insteadOf` to the broker's loopback (`git remote -v` shows
+  it, gh finds no repo).
+- Code: `credentials::git::entries`, `credentials::instance::Intercept::git`
 
 ## Broad tokens
 

@@ -1,8 +1,9 @@
 //! `access.json`, next to `state.toml`: the permission requests' answers
-//! kept per instance (credential-broker, *Permission requests*): *this
-//! instance* and deny, each for one [`AskKey`] until the instance's `rm`
-//! or an `access revoke <request>`. *Always* answers are rules on the
-//! credential in `credentials.toml` instead ([`super::home::Rule`]).
+//! kept per instance (docs/reference/credentials-cli.md,
+//! *`access.json`*): *this instance* and deny, each for one [`AskKey`]
+//! until the instance's `rm` or an `access revoke <request>`. *Always*
+//! answers are rules on the credential in `credentials.toml` instead
+//! ([`super::home::Rule`]).
 //!
 //! Written by the daemon's [`Registry`](crate::broker::asks::Registry),
 //! `rm` and `access revoke` under the sibling `access.lock`, temp file and

@@ -1,7 +1,5 @@
 //! The GitHub repo fence resolved to repository ids and node ids at the home
-//! (github-and-sentry-access, *Matching* and *Routes the broker can
-//! attribute*; git-gateway, *The gateway*, "The broker";
-//! docs/architecture/credentials/fence.md#ids).
+//! (docs/architecture/credentials/fence.md#ids).
 //!
 //! Each fence entry is pinned to the repository it named the first time
 //! the home resolved it (`State::github_ids`): `GET /repos/{owner}/{repo}`

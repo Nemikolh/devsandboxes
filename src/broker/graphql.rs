@@ -1,8 +1,8 @@
-//! `POST /graphql` read strictly before policy (github-and-sentry-access,
-//! *Routes the broker can attribute*; credential-broker, *Shape*, "The
-//! broker"): what the operation is, and for a mutation each top-level
-//! field with its arguments resolved, so policy maps the field to its scope
-//! and reads the `fence` inputs from it.
+//! `POST /graphql` read strictly before policy
+//! (docs/architecture/credentials/broker.md, *GraphQL*): what the
+//! operation is, and for a mutation each top-level field with its arguments
+//! resolved, so policy maps the field to its scope and reads the `fence`
+//! inputs from it.
 //!
 //! Strict where the upstream might read the request differently from us:
 //! one JSON object (an array is a batch), no duplicate keys anywhere, only

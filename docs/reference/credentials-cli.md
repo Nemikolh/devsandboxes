@@ -2,11 +2,8 @@
 
 Store a credential's secret on this host, list, approve and revoke the
 claim versions it serves, and the two files that keep them. Read when changing these
-commands or the home's files; the design they implement is
-[credential-broker](../plans/active/credential-broker.md) (*Shape*,
-"`credentials.toml`") and
-[github-and-sentry-access](../plans/active/github-and-sentry-access.md)
-(*The claim contract*). Unix only (the files take `serve::locked_file`'s
+commands or the home's files; what a claim and its version are is
+[claims](../architecture/credentials/claims.md). Unix only (the files take `serve::locked_file`'s
 write discipline). Local only: both run on the host whose credentials
 they are, never on a machine (`--machine` refuses them); in-process, but
 for permission requests, which are the local daemon's (*Permission

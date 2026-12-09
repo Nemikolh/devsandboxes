@@ -103,6 +103,10 @@ clears its flag. A new child inherits the dispatcher's recorded
 `ensure` is `denied`, never a fallback, so a personal dispatcher can't
 create a work instance. No request field names a profile; existing
 children keep their own ([profiles](../instances/profiles.md#per-instance)).
+A child's brokered credentials are its own: its sandbox's `access.*` and
+its own repo fence, under the inherited profile's grants
+([broker](../credentials/broker.md#policy)), so a dispatcher reaches
+through its children what its `spawn` list's sandboxes are granted.
 After a run/start/rebuild, `wait_bridge` waits (bounded)
 for the child's ssh-agent relay when execs there would use it. Answer:
 `{"name","key","sandbox","state":"running","created","started","note"?}`.

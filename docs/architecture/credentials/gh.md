@@ -3,9 +3,7 @@
 What `features/gh` claims and how devsandbox checks that claim against the
 gh it installs and against GitHub's GraphQL schema. Read this before
 changing the claim's scope table, `fence` or `never` list, or moving to
-another gh release. The design is
-[github-and-sentry-access](../../plans/active/github-and-sentry-access.md)
-(*The claim contract*, *gh*, *The installer itself*); how the broker
+another gh release. The contract it follows is [claims](claims.md); how the broker
 applies a claim is [broker](broker.md), the fence it checks is
 [fence](fence.md), git's side is [git](git.md). What isn't built yet:
 [status](../../status.md#credentials).
@@ -31,7 +29,9 @@ phantom the plan never named. `tokens` takes `github_pat_` and `ghu_`,
 and `gho_` from a broad credential only (`tokens.broad`), acting as
 `user` or `app`; `check` is `GET /user`, whose `login`
 (`checkShows`) `devsandbox login` prints as the account logged in; refusals are GitHub's
-JSON `message`. `login` is paste, whose `create` page is GitHub's
+JSON `message`. The feature sets `GH_TELEMETRY=false` beside the
+phantom: gh posts command names and flags to `cafe.github.com`, no
+claim's host, egress no one asked for. `login` is paste, whose `create` page is GitHub's
 fine-grained PAT form (`settings/personal-access-tokens/new`) prefilled
 with the granted scopes' permissions (`login --owner` prefills the
 resource owner; [credentials CLI](../../reference/credentials-cli.md#login)),

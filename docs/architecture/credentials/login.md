@@ -6,11 +6,8 @@ what it keeps. Read this before touching a flow or the token record. A paste log
 claim's, `anthropic`'s, among them) reads the secret only; its checks
 are below. The command around them (claim pick, approval, a built-in
 claim's login without one, method choice, `--client-id`) and the
-store's format: [credentials CLI](../../reference/credentials-cli.md). The design is
-[credential-broker](../../plans/active/credential-broker.md) (*Shape*:
-"`devsandbox login <credential>`", "Lifetimes") and
-[github-and-sentry-access](../../plans/active/github-and-sentry-access.md)
-(*Whose token*: app user tokens by an existing app's device flow).
+store's format: [credentials CLI](../../reference/credentials-cli.md). How the
+broker renews what a login stores: [broker](broker.md#renewal).
 
 Code: `src/credentials/oauth/mod.rs` (`Http`, `parse_token_reply`,
 `TokenSet`, `OAuthError`, `Ui`, `Clock`, `openable`, `form_encode`,

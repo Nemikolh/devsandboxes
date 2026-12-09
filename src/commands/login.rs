@@ -1,7 +1,7 @@
 //! `devsandbox login <credential>` (docs/reference/credentials-cli.md): store
 //! a credential's secret in the home's file store and approve the claim it
-//! is for (credential-broker, *`credentials.toml`*; github-and-sentry-access,
-//! *The claim contract*). Local only: this host is its credentials' home.
+//! is for (docs/architecture/credentials/claims.md, *Versions*). Local
+//! only: this host is its credentials' home.
 //! The secret comes by paste, the device flow, the browser's OAuth login or
 //! OpenAI's device login, per the claim's `login` (docs/architecture/credentials/login.md). The order
 //! of the steps is in docs/architecture/credentials/decisions.md, *Login order*.

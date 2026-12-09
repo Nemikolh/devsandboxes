@@ -245,7 +245,7 @@ pub struct SandboxProperties {
     /// excluded from `config_hash`.
     pub profiles: Option<Vec<String>>,
     /// `access.<kind>`: what this sandbox asks of the home's credential of
-    /// that claim kind (docs/plans/active/credential-broker.md, *Policy*).
+    /// that claim kind (docs/architecture/credentials/broker.md, *Policy*).
     /// Policy the broker reads per call from the host's config, baked into
     /// nothing, so excluded from `config_hash`.
     pub access: Option<BTreeMap<String, Access>>,

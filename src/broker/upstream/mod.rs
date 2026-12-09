@@ -1,5 +1,5 @@
-//! The broker's upstream client (docs/plans/active/credential-broker.md,
-//! *Shape*, "The broker"): one HTTPS request per connection, over rustls
+//! The broker's upstream client (docs/architecture/credentials/broker.md,
+//! *The call*): one HTTPS request per connection, over rustls
 //! with the host's native roots, through the host's proxy env.
 //!
 //! It owns the transport and nothing else: no redirects followed (a 3xx

@@ -1,8 +1,8 @@
 //! `access.log`, next to `state.toml`: one JSON line per brokered call
-//! (credential-broker, *Audit*), rotated by size to `access.log.1`. Never a
-//! token or a phantom: a phantom shows as whose it was (`phantom`), the
-//! route as its path before injection with the query dropped (a query slot
-//! holds the phantom).
+//! (docs/architecture/credentials/broker.md, *`access.log`*), rotated by
+//! size to `access.log.1`. Never a token or a phantom: a phantom shows as
+//! whose it was (`phantom`), the route as its path before injection with
+//! the query dropped (a query slot holds the phantom).
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

@@ -244,7 +244,7 @@ update on schedule ([daemon/updates.md](../daemon/updates.md)).
 ## Credential claims
 
 What a feature's claim (`credentials::claim`; the contract is
-[github-and-sentry-access](../../plans/active/github-and-sentry-access.md#the-claim-contract))
+[claims](../credentials/claims.md))
 turns into on the instance, in `materialize` once the identity plan is
 known (`claims::wire`, the pure parts in `credentials::instance`):
 

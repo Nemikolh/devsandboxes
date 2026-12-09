@@ -1,5 +1,5 @@
-//! The member CA's trust in a container (credential-broker, *The member
-//! CA*; docs/architecture/credentials/ca.md, *Trust in containers*): which
+//! The member CA's trust in a container
+//! (docs/architecture/credentials/ca.md, *Trust in containers*): which
 //! system bundle the CA variables name, and the root script that puts the
 //! CA into that bundle. Pure but for the scripts' text; `run`
 //! (`commands::run::claims`) execs them.

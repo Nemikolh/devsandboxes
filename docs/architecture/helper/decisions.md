@@ -443,3 +443,25 @@ from before it answers `unsupported` on the host instead of a parse error
   `endpoint_server::spawn`, `endpoint_server::run_command`,
   `endpoint_server::failure`, `Mux::set_eof_reason`, `Mux::open_host_told`,
   `proto::caps::ENDPOINT_COMMAND`
+
+## Agent keys by allowlist
+
+Under a git-host claim the relay offers and signs with only the keys the
+config names (`ssh-keys`, none by default), and a named key with
+destinations signs only a login bound by `session-bind@openssh.com` to
+one of those hosts' keys, read from the host's own `known_hosts`.
+Mechanism: [ssh-agent](ssh-agent.md#key-filtering).
+
+- Why: ssh to the git host through the relay would go past the repo fence
+  with the user's key. Refusing sessions bound to the git host's keys
+  can't stop that: the sandbox's own client can bind to a host key it
+  made up, then have a plain `publickey` request signed, which names no
+  host key. A forger can't bind the git host's session to a key it
+  doesn't hold, so an allowlist holds where that denylist can't.
+- Rejected: a denylist of the git host's keys (above); requiring
+  session-bind for every key (Go's x/crypto/ssh, libgit2 and OpenSSH
+  before 8.9 would break; without it a client loses named keys only);
+  destinations' host keys from the container's `known_hosts` (the sandbox
+  could plant its own key under the destination's name).
+- Code: `devsbd::agent_filter::Filter`, `devsbd::agent_filter::Gate::for_instance`,
+  `devsbd::agent_filter::SshKeygen`

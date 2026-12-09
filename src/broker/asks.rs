@@ -1,4 +1,5 @@
-//! Permission requests (credential-broker, *Permission requests*): a call
+//! Permission requests (docs/architecture/credentials/broker.md,
+//! *Permission requests*): a call
 //! policy answers with [`Action::Ask`](super::policy::Action::Ask) is held
 //! on its connection's thread while a request waits in the daemon's one
 //! [`Registry`] for an answer. Requests are keyed by [`AskKey`]: a call

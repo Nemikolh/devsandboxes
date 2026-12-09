@@ -23,8 +23,8 @@ limitation means editing this file in the same commit.
 - **instances** (caches): the package cache for `go` (proxy.golang.org)
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
-- **credentials** (agents): any agent's model and MCP logins through the
-  broker. Built: steps 1-3, the `anthropic` and `chatgpt` provider
+- **credentials** (agents): any agent's model logins through the
+  broker. Built: the `anthropic` and `chatgpt` provider
   claims (auth hosts refused, deny by default, wired by features),
   Claude Code's `/login` and Codex's `codex login --device-auth`
   brokered from a sandbox (Codex's browser login refused), `devsandbox
@@ -33,10 +33,9 @@ limitation means editing this file in the same commit.
   broker, JWT phantoms, brokered WebSockets, and Codex's `auth.json`
   filled at `run`. Outside this repo, the claude-code feature shipped;
   the zidane 3.0 and codex features wiring these claims are still to
-  do. Next: leak detection (step 4). Scoped bodies (a model call's
-  `model` read by a streaming scan as it is forwarded, MCP's
-  `tools/call`) come with MCP and metering (steps 6 and 7).
-  → [plan](plans/active/agent-credentials.md); [providers](architecture/credentials/providers.md)
+  do. Next: agents waiting on asks (credentials step 3); MCP servers
+  keep their own logins in the sandbox (not planned).
+  → [plan](plans/active/credentials.md); [providers](architecture/credentials/providers.md)
 
 
 ## Planned
@@ -61,18 +60,18 @@ is frozen: no new work on it.
   docker/podman, refused where the host can't), Kata after.
   → [plan](plans/active/isolation.md)
 - **credentials**: no secret in any sandbox: a broker in `serve` swaps
-  per-instance phantoms for credentials kept at their home member, under
-  per-sandbox policy. Built locally: sentry (with its org fence), gh and
-  git, and permission requests for asked scopes and `presence` calls
-  (credential-broker steps 1-4, github-and-sentry-access steps 1-2b,
-  git-gateway step 1). Next:
-  `CRED` over the fleet (then the live config drops its gh and sentry
-  mounts), presence on git pushes and approvers answering from another
-  host (credential-broker step 4b), signed policy, delegation, git push
-  rules and clones.
-  → [plan](plans/active/credential-broker.md); per tool:
-  [gh and sentry](plans/active/github-and-sentry-access.md),
-  [git over smart HTTP, clones replacing worktrees](plans/active/git-gateway.md)
+  per-instance phantoms for credentials kept on the host (a placed
+  instance's: on the member that placed it), under per-sandbox policy.
+  Built locally: sentry (with its org fence), gh and git, and permission
+  requests for asked scopes and `presence` calls. Next: `CRED` for
+  placed instances (step 1; then the live config drops its gh and sentry
+  mounts), presence on git pushes (step 2).
+  → [plan](plans/active/credentials.md)
+- **instances**: your checkout's git: a best-effort guard setting aside
+  the known paths a sandbox can plant into your own git, and keeping the
+  hooks it sets in the sandbox (step 1), then opt-in
+  clones (`checkout = "clone"`, step 2), the only full protection and
+  the intended default. → [plan](plans/active/git-guard.md)
 
 - **helper**: daemon-owned runs (registry, run-state events, a `queued`
   state) with a restart policy, worktree stand-ins, container → host
@@ -166,11 +165,11 @@ is frozen: no new work on it.
   prompts' (`ask::style`); `render.rs` colors tables on stdout today.
   → [cli prompts](architecture/cli-prompts.md)
 - **credentials**: GitHub App installation tokens (`as = "app"`,
-  `login github --app`; github-and-sentry-access steps 3-4): most users
+  `login github --app`, delegated to workers): most users
   work in orgs where they can't install an app, so a narrow fine-grained
   PAT stays the way to keep gh's reach small. `as = "app"` and
   `github-app-manifest` logins parse and are refused.
-  → [plan](plans/active/github-and-sentry-access.md); `credentials::tokens`
+  → [credentials](plans/active/credentials.md#ideas-weighed); `credentials::tokens`
 - **credentials** (github): `GET /gists/{gist_id}` reads a secret gist by
   its id under any credential that can, a broad one's included: a gist is
   in no repository, so the repo fence doesn't reach it.
@@ -385,15 +384,34 @@ is frozen: no new work on it.
   `lock_worktree`, `gc_keeps_worktrees_env`
 - Host git checks a repo's git dirs and config, then runs: a container
   running at the same time can swap a file (a symlink, `gitdir:`,
-  `commondir`, config) in between. Fixed by clones replacing worktrees
-  ([git-gateway](plans/active/git-gateway.md)).
+  `commondir`, config) in between. Clones replacing worktrees would fix
+  it; not planned ([git-guard](plans/active/git-guard.md#ideas-weighed)).
   → [mounts](architecture/instances/mounts-and-state.md#host-git); `run::git::check_repo`
 - Repeat instances and `folders` worktrees bind-mount the base repo's
   `.git` read-write, so one sandbox can rewrite another's branches and
   shared config, or plant code (`core.fsmonitor`, a `build.rs`) that runs
-  in another sandbox on the same checkout. Fixed by clones replacing
-  worktrees ([git-gateway](plans/active/git-gateway.md)).
+  in another sandbox on the same checkout (and in your own git on the
+  host, below). Clones per instance would fix it; not planned
+  ([git-guard](plans/active/git-guard.md#ideas-weighed)).
   → [worktrees](architecture/instances/worktrees.md); `run::worktree::git_companion_mount`
+- A sandbox's first instance binds your checkout read-write, `.git`
+  included, so code in it can plant what your own git or editor on the
+  host then runs as you (`core.fsmonitor`, hooks, `filter.*`, `.envrc`,
+  project extensions), or point your git at another repo. The git guard
+  ([git-guard](plans/active/git-guard.md) step 1) is best effort:
+  it will close the paths that plan lists, moments after the write
+  while the daemon runs (with it down, and off unix, at the next
+  devsandbox command; a nested git dir at the next devsandbox command
+  or index change), and a newly found one is one more check. Hooks the
+  sandbox sets will stay in it (a manager's `.git/hooks` shims in the
+  instance's own hooks dir bound over `.git/hooks`, husky's
+  `core.hooksPath` moved into the instance's own git config), so your
+  host git doesn't run them; hooks you had before the first `run` stay, and
+  what they run from the work tree, drivers your own config defines,
+  `.envrc`, editor settings and build scripts stay code the sandbox can
+  write and you run. Only a clone (step 2, opt-in, the intended default)
+  keeps your `.git` out of the sandbox.
+  → [worktrees](architecture/instances/worktrees.md)
 - The origin URL is trusted on first use: a repo whose `remote.origin.url`
   a sandbox rewrote before its first host fetch gets the rewritten URL
   pinned.
@@ -418,10 +436,10 @@ is frozen: no new work on it.
   `SandboxProperties::ignored`
 - `extends` can't remove an inherited array entry; a diamond duplicates
   entries. → [config](architecture/config.md); `config::deep_merge`
-- A sandbox's `access`: `branches` parses but nothing reads it
-  (git-gateway step 2, push rules), and `run` doesn't warn
+- A sandbox's `access`: `branches` parses but nothing reads it (branch
+  rules aren't planned), and `run` doesn't warn
   about `scopes` or `ask` a claim doesn't have.
-  → [plan](plans/active/credential-broker.md); `config::Access`
+  → [credentials](plans/active/credentials.md#ideas-weighed); `config::Access`
 
 ### credentials
 
@@ -554,12 +572,13 @@ is frozen: no new work on it.
   the successor's start and first poll outlasts it, and those clients get
   a `503` (or no agent).
   → [in-container](architecture/helper/in-container.md#broker-listeners); `devsbd::daemon::Bridges::route_held`
-- `github-app-manifest` logins are refused
-  (github-and-sentry-access step 3). `credentials.toml`'s `members`,
+- `github-app-manifest` logins are refused (GitHub App tokens are
+  parked). `credentials.toml`'s `members`,
   `approvers` and `delegate` parse and `access ls` lists them, but
-  nothing acts on them yet (approvers: credential-broker step 4b); of
+  nothing acts on them (not planned); a claim's `mint` parses and
+  nothing reads it; of
   `as`'s kinds only `user` works, `app`
-  (installation tokens) refusing the run until step 3.
+  (installation tokens) refusing the run.
   → [login](architecture/credentials/login.md); `commands::login::choose`
 - A pasted token's expiry comes from `login`'s `check` response, else
   only once a brokered call's response reports it (a claim with no
@@ -645,7 +664,9 @@ is frozen: no new work on it.
   another sysconfdir, nix's or conda's, see only the env); when
   `remoteEnv` or `--env` sets git's `GIT_CONFIG_*`, every exec drops
   `gc.worktreePruneExpire`, and an `ensure` replacing the saved `--env`
-  leaves `Instance::git_env` as `run` computed it. LFS is tested against
+  leaves `Instance::git_env` as `run` computed it. git clients that skip
+  git's URL-scoped proxy (JGit, go-git, dulwich) send the phantom
+  straight to GitHub, which refuses it. LFS is tested against
   the broker only, not end to end from a container.
   → [git](architecture/credentials/git.md); `credentials::git::entries`
 - The CA variables point at
@@ -655,13 +676,13 @@ is frozen: no new work on it.
   covers on demand, `member-ca.toml` removed since the run) reaches a
   running container only at its next `start`. Claims on an
   instance placed by another member are skipped with a warning until
-  credential-broker step 5 (`CRED`).
+  `CRED` ([credentials](plans/active/credentials.md) step 1).
   → [images and features](architecture/instances/images-and-features.md#credential-claims),
   [ca](architecture/credentials/ca.md#trust-in-containers);
   `credentials::instance::plan`, `commands::run::claims::wire`
 - Permission requests: a push's `presence` ref forms (`refs/tags/*`,
   branch deletions) pass unasked, as receive-pack's commands aren't read
-  (credential-broker step 4b, with git-gateway step 2). An answer is
+  ([credentials](plans/active/credentials.md) step 2). An answer is
   kept for `devsbd access wait` in the daemon's memory only, so a wait
   started on the successor after the request was answered says
   `unknown` (the retried call still gets its grant). A held call keeps one of its bridge's 128
@@ -679,17 +700,19 @@ is frozen: no new work on it.
   is never dropped, not even by `access forget`: a repo deleted and
   re-created under its name stays outside its entry. A pinned repo
   renamed again is called by its previous name until the cached answer
-  expires (1 h). A placed or remote instance's
-  fence doesn't travel with it. Pushes in the fence get no branch or tag
-  rules and a refused one is a plain `403` at `info/refs`, not a
-  `report-status` (git-gateway step 2). LFS transfer handles live in the
+  expires (1 h). A placed instance gets no
+  fence, as it gets no claims (step 1). Pushes in the fence get no branch
+  or tag rules (not planned: GitHub's branch protection binds every
+  client), and a push refused for its scope or fence is a `403` at
+  `info/refs` with the reason as text, never a per-ref `report-status`.
+  LFS transfer handles live in the
   daemon's memory: a daemon restart between a batch and its transfers
   answers them 404, and git-lfs must be run again; an injected batch
   response that isn't JSON or is over the rewrite bound passes with its
   actions' headers (only the injected token masked); transfer adapters
   other than `basic` (tus, ssh) aren't rewritten. No token and registration
   endpoints a claim could mark (no claim field). A credential marked
-  broken notifies no approver (credential-broker step 4b). Policy reads no
+  broken notifies no approver (approvers aren't planned). Policy reads no
   request body beyond an LFS batch's `operation`, a GraphQL request's
   document, a presence route's target or `draft`, and a pull request's
   or fork's creation body, and token-shaped response headers aren't stripped: only the injected value is masked. One
@@ -705,8 +728,8 @@ is frozen: no new work on it.
   mirrors the features repo's metadata and claim by hand.
   → [gh](architecture/credentials/gh.md)
 - The agent relay's key filter under a git-host claim signs a named
-  key's login with no confirmation (confirm-on-sign, a permission
-  request, is git-gateway step 5). A destination key's forwarding hops
+  key's login with no confirmation (confirm-on-sign isn't planned). A
+  destination key's forwarding hops
   aren't checked, only the login's own bind; an agent certificate isn't
   matched by its underlying key; ecdsa nistp521, `ssh-rsa` (SHA-1),
   certificate and security-key host keys can't bind.
@@ -725,18 +748,22 @@ is frozen: no new work on it.
 - `access.pending` and `access.decide` take local clients only, and
   `login` and `access approve <credential>|ls|revoke` are local commands
   with no `credentials.*` API methods, so no approver answers from
-  another host (credential-broker step 4b).
-  → [plan](plans/active/credential-broker.md)
+  another host (approvers aren't planned).
+  → [credentials](plans/active/credentials.md#ideas-weighed)
 - `access revoke` of an OAuth credential leaves its token valid at the
   provider until it expires (no claim field names a revocation
   endpoint), and `access ls` shows no approval time (`credentials.toml`
   records none). → [credentials CLI](reference/credentials-cli.md#access-revoke);
   `commands::access::revoke_at`
+- A credential's secret lives only in the file store: `source =
+  "keyring"` and external stores (`op://…`) are refused (not planned).
+  → [credentials CLI](reference/credentials-cli.md#the-file-store);
+  `credentials::home::Source`
 - `run`'s host-class warning fires only on a host that brokers a
-  credential, not yet on one that is a credential's approver (step 4b), and
-  `access ls` marks neither it nor a shared writable bind (left out of
-  step 2, deferred again by git-gateway step 1); the
-  `runArgs` refusals wait for `runArgs` to reach the runtime. In a build
+  credential, and `access ls` marks neither it nor a shared writable
+  bind; the `runArgs` refusals (another instance's namespaces or
+  volumes, `--network=host` under a claim) wait for `runArgs` to reach
+  the runtime. In a build
   without the helper, an ssh-agent fallback mount whose agent lives in
   `$XDG_RUNTIME_DIR` reads as a session socket.
   → [mounts](architecture/instances/mounts-and-state.md#what-no-bind-may-reach);

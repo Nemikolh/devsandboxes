@@ -511,7 +511,7 @@
       ]
     },
     "gist": {
-      "why": "a gist is no repo: writes are `other` (github-and-sentry-access, Routes it can't)",
+      "why": "a gist is no repo: writes are `other` (docs/architecture/credentials/gh.md, The claim)",
       "calls": [
         "POST /gists",
         "PATCH /gists/abc",

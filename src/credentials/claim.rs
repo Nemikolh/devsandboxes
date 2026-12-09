@@ -2,7 +2,7 @@
 //! in its `devcontainer-feature.json`, an object keyed by credential kind
 //! (`sentry`, `github`), the kind a config's `access.<credential>` and the
 //! home's credentials name. The contract is
-//! docs/plans/active/github-and-sentry-access.md, *The claim contract*.
+//! docs/architecture/credentials/claims.md.
 //! Data only: parsed and validated here, acted on elsewhere.
 //!
 //! A claim splits in two. [`Pinned`] is what the home approves and binds

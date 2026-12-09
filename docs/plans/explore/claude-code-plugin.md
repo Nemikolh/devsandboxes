@@ -243,7 +243,7 @@ shell's.
   hook and MCP server does: they're the trusted base, so both are the
   `devsandbox` binary, not scripts.
 - Credentials in containers stay a config matter
-  ([credential-broker](../active/credential-broker.md)).
+  ([broker](../../architecture/credentials/broker.md)).
 
 ## Packaging
 

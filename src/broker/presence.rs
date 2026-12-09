@@ -1,5 +1,5 @@
-//! `presence` on REST routes and GraphQL mutations (credential-broker,
-//! *Shape*, "`presence`"; github-and-sentry-access, *gh*'s "presence"):
+//! `presence` on REST routes and GraphQL mutations
+//! (docs/architecture/credentials/broker.md, *Presence*):
 //! which of a claim's `presence` routes a call is, and the target each
 //! names, pure over the request and its body. An id target is named as the
 //! call holds it ([`Named::Release`], [`Named::RefNode`]) and resolved by

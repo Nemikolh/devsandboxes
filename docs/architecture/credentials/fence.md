@@ -3,10 +3,8 @@
 Which GitHub repos an instance's credential may reach on top of its
 config's `access.github.repos`: the remotes its folders held when each
 was first run, recorded once and never re-read. Read this before
-touching how remotes are read, recorded or narrowed. The design is
-[git-gateway](../../plans/active/git-gateway.md) (*The folder's remotes*)
-and [github-and-sentry-access](../../plans/active/github-and-sentry-access.md)
-(*The repo fence*, *Matching*). What isn't built yet:
+touching how remotes are read, recorded or narrowed. How a route's repo
+is matched: [broker](broker.md#route-matching). What isn't built yet:
 [status](../../status.md#credentials).
 
 Code: `src/credentials/fence.rs` (`parse`, `github_repo`, `normalize`,

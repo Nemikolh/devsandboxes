@@ -1,7 +1,7 @@
 //! A credential's token: the kind an instance takes it as, which secrets
 //! `login` takes, and when it stops working (docs/reference/credentials-cli.md,
-//! *`login`*, *`access ls`*, *`credentials.toml`*; github-and-sentry-access,
-//! *Whose token*). Pure: `run`, `login`, `access ls` and the broker do the I/O.
+//! *`login`*, *`access ls`*, *`credentials.toml`*). Pure: `run`, `login`,
+//! `access ls` and the broker do the I/O.
 
 use std::collections::HashMap;
 

@@ -4,10 +4,8 @@ How git in a sandbox reaches a claim's git hosts (`git.hosts`, e.g.
 `github.com`) through the credential broker: its own proxy port, the
 member CA, a credential helper handing out the phantom, and the ssh
 forms rewritten to `https://`. Read this before touching git's settings,
-the helper or the boot check. The design is
-[git-gateway](../../plans/active/git-gateway.md) (*The gateway*, "In the
-container") and [github-and-sentry-access](../../plans/active/github-and-sentry-access.md)
-(*gh*, "git"); what the broker then checks per request is
+the helper or the boot check. Why remotes keep their URLs:
+[decisions](decisions.md#remotes-keep-their-urls); what the broker then checks per request is
 [broker](broker.md#the-repo-fence). What isn't built yet:
 [status](../../status.md#credentials).
 

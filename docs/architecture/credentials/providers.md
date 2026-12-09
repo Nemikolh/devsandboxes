@@ -4,7 +4,7 @@ The credential claims devsandbox ships for model access, one per
 provider, and what each one lets an agent reach. The generic claim
 schema, and how the broker decides a call against it, are in
 [broker](broker.md) (*Policy*, *Intercept mode*, *Refusals*) and the claim
-contract ([github-and-sentry-access](../../plans/active/github-and-sentry-access.md#the-claim-contract)).
+contract ([claims](claims.md)).
 Why these ship in devsandbox and not in agent features:
 [decisions](decisions.md#built-in-provider-claims).
 

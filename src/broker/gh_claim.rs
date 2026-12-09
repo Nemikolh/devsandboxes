@@ -10,7 +10,7 @@
 //!   arguments and the input objects they reach, trimmed from GitHub's
 //!   public schema by `scripts/gh-schema-extract.py`. Every input that can
 //!   name a repo or an object in one must be in the mutation's `fence`
-//!   (github-and-sentry-access, *Routes the broker can attribute*), one
+//!   (docs/architecture/credentials/broker.md, *GraphQL*), one
 //!   naming it by URL there or in `policy::BY_URL`, and every `fence` or
 //!   `BY_URL` input must exist.
 //!   An input names a repo when it is an `ID`, a `…RepositoryId` / `ownerId`

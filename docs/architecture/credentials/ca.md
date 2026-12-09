@@ -3,9 +3,8 @@
 The certificate authority a container trusts for the hosts the broker
 intercepts, and the per-host leaves the broker's TLS presents for them.
 Read this before touching the CA's files, its name constraints or leaf
-lifetimes. The design is
-[credential-broker](../../plans/active/credential-broker.md) (*Shape*:
-"The member CA", "In the container"). What isn't built yet:
+lifetimes. Why TLS ends on the instance's host:
+[decisions](decisions.md#the-bridge-is-the-identity). What isn't built yet:
 [status](../../status.md#credentials).
 
 Code: `src/credentials/ca.rs` (`MemberCa`, `Leaf`, `check_host`,
