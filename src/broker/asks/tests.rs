@@ -60,7 +60,7 @@ fn ids_are_r_and_twelve_crockford_characters() {
     assert_eq!(rest.len(), 12, "{id}");
     assert!(rest.bytes().all(|b| CROCKFORD.contains(&b)), "{id}");
     assert!(is_request_id(&id));
-    assert_ne!(fresh_id().unwrap(), fresh_id().unwrap());
+    assert_ne!(fresh_id("R-").unwrap(), fresh_id("R-").unwrap());
     for not in ["github-work", "R-", "R-0123456789A", "R-0123456789ABC", "R-0123456789AI", "r-0123456789AB"] {
         assert!(!is_request_id(not), "{not}");
     }

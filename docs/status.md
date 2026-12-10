@@ -37,6 +37,18 @@ limitation means editing this file in the same commit.
   still to do. MCP servers keep their own logins in the sandbox (not
   planned).
   → [plan](plans/active/credentials.md); [providers](architecture/credentials/providers.md)
+- **instances** (git guard): your checkout's git: a best-effort guard
+  setting aside the known paths a sandbox can plant into your own git,
+  and keeping the hooks it sets in the sandbox (step 1), then opt-in
+  clones (`checkout = "clone"`, step 2), the only full protection and
+  the intended default. Built: the record of a folder's first `run`, and
+  checks 1-4 and 7 (`host_git`'s refusals, hooks, worktree pointers,
+  submodule git dirs, included files) set aside at `run`, `start`, `stop`
+  and `rm`, last good copies put back, told in their output; a
+  `core.hooksPath` and hook files are set aside, not yet moved into the
+  sandbox. Next: `guard ls|keep` and `git-guard = false`, the index read
+  (checks 5, 8, 9), URLs (check 6), the hooks bind, the daemon's watch.
+  → [plan](plans/active/git-guard.md); [mounts](architecture/instances/mounts-and-state.md#git-guard)
 
 
 ## Planned
@@ -68,11 +80,6 @@ is frozen: no new work on it.
   placed instances (step 1; then the live config drops its gh and sentry
   mounts), presence on git pushes (step 2).
   → [plan](plans/active/credentials.md)
-- **instances**: your checkout's git: a best-effort guard setting aside
-  the known paths a sandbox can plant into your own git, and keeping the
-  hooks it sets in the sandbox (step 1), then opt-in
-  clones (`checkout = "clone"`, step 2), the only full protection and
-  the intended default. → [plan](plans/active/git-guard.md)
 - **credentials**: npm's registry with no feature. Wired in every
   sandbox with JS tooling, created by this release or later, unless the
   sandbox sets a proxy, CA, npm config or token that the wiring would
@@ -409,19 +416,28 @@ is frozen: no new work on it.
   host then runs as you (`core.fsmonitor`, hooks, `filter.*`, `.envrc`,
   project extensions), or point your git at another repo. The git guard
   ([git-guard](plans/active/git-guard.md) step 1) is best effort:
-  it will close the paths that plan lists, moments after the write
-  while the daemon runs (with it down, and off unix, at the next
-  devsandbox command; a nested git dir at the next devsandbox command
-  or index change), and a newly found one is one more check. Hooks the
-  sandbox sets will stay in it (a manager's `.git/hooks` shims in the
-  instance's own hooks dir bound over `.git/hooks`, husky's
-  `core.hooksPath` moved into the instance's own git config), so your
-  host git doesn't run them; hooks you had before the first `run` stay, and
-  what they run from the work tree, drivers your own config defines,
-  `.envrc`, editor settings and build scripts stay code the sandbox can
-  write and you run. Only a clone (step 2, opt-in, the intended default)
-  keeps your `.git` out of the sandbox.
-  → [worktrees](architecture/instances/worktrees.md)
+  so far it sets aside what `host_git` refuses, hooks, worktree and
+  submodule pointers and changed included files only at `run`, `start`,
+  `stop` and `rm`, so a planted path stays live for your git until the
+  next of those; a `.git` dir swapped for another dir (`mv .git .git-x
+  && git init`) isn't seen until the daemon's watch; a checkout bound
+  before the guard existed is recorded, whatever a sandbox wrote there,
+  at its next `run` or `rebuild`, and
+  left alone until then, and so is one whose first record failed (a
+  warning at that `run`). A swapped root `.git` dir is set aside but the
+  moved git dir isn't put back: you move it back by hand, until the
+  daemon's watch holds it open. It will also act moments after the write while
+  the daemon runs, check URLs and nested git dirs, and a newly found path
+  is one more check. Hooks the sandbox sets are set aside for now, and
+  will stay in it (a manager's `.git/hooks` shims in the instance's own
+  hooks dir bound over `.git/hooks`, husky's `core.hooksPath` moved into
+  the instance's own git config), so your host git doesn't run them;
+  hooks you had before the first `run` stay, and what they run from the
+  work tree, drivers your own config defines, `.envrc`, editor settings
+  and build scripts stay code the sandbox can write and you run. Only a
+  clone (step 2, opt-in, the intended default) keeps your `.git` out of
+  the sandbox.
+  → [mounts](architecture/instances/mounts-and-state.md#git-guard)
 - The origin URL is trusted on first use: a repo whose `remote.origin.url`
   a sandbox rewrote before its first host fetch gets the rewritten URL
   pinned.

@@ -457,7 +457,7 @@ impl Registry {
             return Err(refusal);
         }
         let id = loop {
-            let id = fresh_id().map_err(|why| Refusal::new(500, "error", why))?;
+            let id = fresh_id("R-").map_err(|why| Refusal::new(500, "error", why))?;
             if !g.entries.iter().any(|e| e.request.id == id) {
                 break id;
             }
@@ -812,12 +812,12 @@ pub fn is_request_id(s: &str) -> bool {
     control::valid_request_id(s)
 }
 
-fn fresh_id() -> Result<String, String> {
+pub(crate) fn fresh_id(prefix: &str) -> Result<String, String> {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_err(|e| format!("cannot read the OS random source: {e}"))?;
     let bits = u64::from_le_bytes(bytes);
     let chars: String = (0..12).map(|i| CROCKFORD[((bits >> (i * 5)) & 31) as usize] as char).collect();
-    Ok(format!("R-{chars}"))
+    Ok(format!("{prefix}{chars}"))
 }
 
 #[cfg(test)]

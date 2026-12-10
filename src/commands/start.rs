@@ -82,6 +82,7 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
     run::ssh_agent_refresh(info);
     run::lock_instance_worktrees(info);
     run::remotes::refresh(key);
+    crate::git_guard::guard_instance(key, info);
     match resolved_sandbox(dir, info) {
         Some((config, sandbox)) => {
             run::warn_on_drift(dir, &info.container, &sandbox)?;

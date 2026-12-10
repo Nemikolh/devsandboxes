@@ -113,11 +113,12 @@ pub(crate) fn rollback(instance_id: &str, branch_start: Option<&str>) {
         eprintln!("warning: rollback: cannot read state; `{instance_id}`'s resources are left");
         return;
     };
-    let Some(info) = state.instances.values().find(|i| i.instance_id == instance_id).cloned() else {
+    let Some((key, info)) = state.instances.iter().find(|(_, i)| i.instance_id == instance_id).map(|(k, i)| (k.clone(), i.clone())) else {
         return;
     };
     let warn = |what: &str, e: anyhow::Error| eprintln!("warning: rollback: {what}: {e:#}");
     crate::commands::rm::remove_container(&info.container, &info.project, &info.instance_id);
+    crate::git_guard::guard_instance(&key, &info);
     for volume in &info.volumes {
         if let Err(e) = backend().remove_volume(volume) {
             warn(&format!("volume `{volume}`"), e);

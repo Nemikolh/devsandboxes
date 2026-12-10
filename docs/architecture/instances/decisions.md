@@ -22,6 +22,75 @@ instance. Mechanism: [mounts and state](mounts-and-state.md#host-git).
 - Code: `commands::run::git::host_git`, `commands::run::git::check_repo`,
   `commands::run::origin::fetch_trusted_origin`, `Instance::bind_dirs`
 
+## Git guard
+
+What a sandbox plants in a bound checkout's `.git` for the user's own git
+(a key `host_git` refuses, a hook, a pointer, a changed included file) is
+set aside at `run`, `start`, `stop` and `rm`, never deleted unless too big
+to copy, and the last good copy put back where one is kept; what the record of the folder's
+first `run` holds stays. Best effort: an error warns and never fails or
+blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard).
+
+- Why set aside, not refuse: refusing the next `run` or `start`, as
+  `host_git` refuses, leaves the sandbox broken until a hand fix; setting
+  aside keeps both sides working, and the item stays for the user to
+  review.
+- Why the record is the hatch: the guard can't tell the user's writes
+  from the sandbox's, so what was there before any sandbox is the user's.
+- Why the whole file and its last good copy: one act covers config,
+  hooks and pointers alike, where removing a planted entry's span would
+  need one per kind; only an included file under the work tree (tracked,
+  so a pull rewrites it) loses its include entry instead, so the tree
+  stays clean.
+- Why one check: the guard reuses `host_git`'s findings
+  (`run::git::dir_findings`' parts) and extends them only where the
+  user's git goes and `host_git` never does (hooks, submodule git dirs,
+  worktree back-pointers, includes): two lists drift, and two holes found
+  were ones `host_git` already closed.
+- Why the record goes by base: the sandbox writes the root `.git`, so a
+  common dir taken from it can be one with no record (recorded then as
+  the user's) or another repo's; the base's path is the user's, the
+  common dir it named at the first `run` is the truth.
+- Why reads never follow a symlink: a symlinked `modules/` would make
+  another repo's config a "last good copy", put back where the sandbox
+  reads it.
+- Why caps: reads, hashes and cross-filesystem copies are of data the
+  sandbox writes, so an uncapped one could fill the data dir's disk or
+  memory, or a deep tree the stack. Each copy is bounded as it runs (the
+  open file's own size, then `take` of what's left), not by a size
+  measured before; a tree past `MAX_ITEM`, `MAX_DEPTH` or `MAX_ENTRIES`
+  is removed without a copy, and the removal is iterative. Per checkout
+  per pass, a `PASS_BUDGET` bounds reads and a separate `COPY_BUDGET`
+  copies. The budget never causes a set-aside or a removal: a read it
+  refuses is no finding (the path stays and the pass is told incomplete),
+  a copy it refuses leaves the item in place, told. Only what needs no
+  read is found past it (a hook the record doesn't name, found by name
+  and never hashed, a symlink, a new pointer file), so a sandbox can't
+  spend the budget on its own files and have the user's set aside.
+  Rejected: a budget-refused read as a finding (a flood first made every
+  later recorded file a finding, set aside and, across filesystems,
+  removed); one budget for reads and copies (reads spent the copies'
+  share, so set-aside items were removed uncopied).
+- Why hold by identity: an error's text is the same for any file that
+  fails the same way, so a record holding it would hold the sandbox's
+  swap too; what can't be read is held by its `lstat` identity, a
+  symlink by its target. The identity has ctime to the nanosecond: dev,
+  inode, mode, size and mtime all survive an in-place rewrite with
+  `utimensat`, ctime is set by the kernel only.
+- Why a symlinked include is hashed too when it lands under a bound path:
+  the sandbox can rewrite the file the link names without touching the
+  link; one landing outside every bound path is the user's (dotfiles),
+  held by its text.
+- Rejected: a warning alone (the next `git status` acts before it is
+  read); read-only binds of `.git/config` (git renames its config into
+  place, which fails over a mount point); telling writers apart
+  (fanotify's pid needs root, a host git wrapper misses editors); a guard
+  claimed complete (each review found one more path: clones are the full
+  protection).
+- Code: `git_guard::guard`, `git_guard::first_root`,
+  `git_guard::checks::pass`, `git_guard::acts::apply`,
+  `git_guard::record::Checkout`, `git_guard::fs::Tree`
+
 ## One working tree per instance
 
 A `run` on a folder another instance mounts directly, and every dispatcher

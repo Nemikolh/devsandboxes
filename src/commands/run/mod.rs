@@ -29,7 +29,7 @@ mod claims;
 mod editor;
 mod facts;
 mod folders;
-mod git;
+pub(crate) mod git;
 mod gpu;
 mod identity;
 mod image;
@@ -590,6 +590,10 @@ pub(crate) fn materialize(
     let fenced_folders: Vec<&Path> =
         std::iter::once(folder).chain(extra_folders.iter().map(|f| f.host.as_path())).collect();
     let github_repos = remotes::record(&fenced_folders)?;
+    let guarded: Vec<_> = std::iter::once(crate::git_guard::Bind { base: folder, worktree: worktree.as_deref() })
+        .chain(folder_mounts.iter().map(|fm| crate::git_guard::Bind { base: &fm.base, worktree: fm.worktree.as_deref() }))
+        .collect();
+    crate::git_guard::record(&guarded);
     if let Some(wt) = &worktree {
         lock_worktree(folder, wt);
     }
@@ -763,6 +767,7 @@ pub(crate) fn materialize(
         extra_mounts.retain(|m| !m.ends_with(&format!(":{SSH_AGENT_TARGET}")));
         ssh_auth_sock = None;
     }
+    crate::git_guard::guard(instance, &guarded);
     tracker.enter(Phase::Creating)?;
     run_container(
         dir,
@@ -784,6 +789,7 @@ pub(crate) fn materialize(
         &plan,
         seccomp.as_deref(),
     )?;
+    let after_lifecycle = crate::git_guard::After::new(instance, &guarded);
     let container = container_name.clone();
     backend().connect_networks(&container, &networks)?;
     backend().wire_service_dns(&container, &endpoints)?;
@@ -975,6 +981,7 @@ pub(crate) fn materialize(
             notes::warn(w);
         }
     }
+    drop(after_lifecycle);
 
     tracker.finish()?;
     if let Some(i) = state.instances.get_mut(instance) {

@@ -25,7 +25,10 @@ run code, and repos whose git dirs point it elsewhere: a `.git` symlink, a
 worktree made here is git's own link, so it passes. It also runs no filter
 driver, the user's global ones (git-lfs) included: a worktree's files are
 the blobs as committed, so LFS files are pointers until `git lfs pull` in
-the sandbox. See [mounts and state](mounts-and-state.md#host-git).
+the sandbox. See [mounts and state](mounts-and-state.md#host-git). The
+user's own git on the shared `.git` is covered, best effort, by the
+[git guard](mounts-and-state.md#git-guard), which checks each bound
+worktree's `.git` and the common dir's `worktrees/<n>` admin dirs.
 
 ## When an instance gets a worktree
 

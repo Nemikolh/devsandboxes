@@ -62,6 +62,7 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
     }
 
     remove_container(&container, &project, &instance_id);
+    crate::git_guard::guard_instance(&key, info);
 
     for volume in &volumes {
         match backend().remove_volume(volume) {

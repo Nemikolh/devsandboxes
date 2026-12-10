@@ -24,9 +24,12 @@ mod devsbd;
 mod endpoints;
 mod exe;
 mod features;
+mod git_guard;
 mod inbox;
 mod json_stdout;
 mod key_guard;
+#[cfg(unix)]
+mod nofollow;
 #[cfg(unix)]
 mod open;
 mod render;

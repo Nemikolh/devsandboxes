@@ -155,7 +155,7 @@ pub(crate) fn read_origin(repo: &Path) -> Result<Origin> {
     Ok(Origin { common, url })
 }
 
-const MAX_CONFIG: u64 = 1 << 20;
+pub(crate) const MAX_CONFIG: u64 = 1 << 20;
 
 pub(crate) fn read_remotes(repo: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<crate::state::FolderRemote>> {
     let (_, common) = git_dirs(repo)?;
@@ -170,7 +170,7 @@ pub(crate) fn read_remotes(repo: &Path, keep: impl Fn(&str) -> bool) -> Result<V
     Ok(remotes_of(&entries, keep))
 }
 
-fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind, Read};
     let mut options = std::fs::File::options();
     options.read(true);
@@ -233,7 +233,7 @@ pub(crate) enum Finding {
     Unlisted(PathBuf, String),
     Unreadable(PathBuf, String),
     Unparsable(PathBuf, String),
-    Key { file: PathBuf, key: String },
+    Key { file: PathBuf, key: String, value: Option<String> },
 }
 
 impl Finding {
@@ -258,7 +258,7 @@ impl Finding {
             Finding::Unlisted(_, why) => why.clone(),
             Finding::Unreadable(p, why) => format!("cannot read {}: {why}", shown(p)),
             Finding::Unparsable(p, why) => format!("cannot parse {} ({why}); review and fix it by hand", shown(p)),
-            Finding::Key { file, key } => format!(
+            Finding::Key { file, key, .. } => format!(
                 "{} sets {key}, which can run commands on the host; a sandbox may have \
                  written it — review and remove it",
                 shown(file)
@@ -275,6 +275,18 @@ fn check_dirs(repo: &Path, gitdir: &Path, common: &Path) -> Result<()> {
 }
 
 pub(crate) fn dir_findings(gitdir: &Path, common: &Path) -> Vec<Finding> {
+    let mut found = pointer_findings(gitdir, common);
+    for file in config_files(gitdir, common, &mut found) {
+        match read_regular(&file) {
+            Ok(bytes) => found.extend(file_findings(&file, &bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => found.push(Finding::Unreadable(file, e.to_string())),
+        }
+    }
+    found
+}
+
+pub(crate) fn pointer_findings(gitdir: &Path, common: &Path) -> Vec<Finding> {
     let mut found = Vec::new();
     let commondir = gitdir.join("commondir");
     if gitdir == common && commondir.symlink_metadata().is_ok() {
@@ -285,23 +297,17 @@ pub(crate) fn dir_findings(gitdir: &Path, common: &Path) -> Vec<Finding> {
     if alternates.symlink_metadata().is_ok() {
         found.push(Finding::Alternates(alternates));
     }
-    for file in config_files(gitdir, common, &mut found) {
-        let bytes = match read_regular(&file) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                found.push(Finding::Unreadable(file, e.to_string()));
-                continue;
-            }
-        };
-        match parse_config(&String::from_utf8_lossy(&bytes)) {
-            Err(why) => found.push(Finding::Unparsable(file, why)),
-            Ok(entries) => found.extend(entries.iter().filter_map(|e| {
-                refusal(e).map(|key| Finding::Key { file: file.clone(), key })
-            })),
-        }
-    }
     found
+}
+
+pub(crate) fn file_findings(file: &Path, bytes: &[u8]) -> Vec<Finding> {
+    match parse_config(&String::from_utf8_lossy(bytes)) {
+        Err(why) => vec![Finding::Unparsable(file.to_path_buf(), why)],
+        Ok(entries) => entries
+            .iter()
+            .filter_map(|e| refusal(e).map(|key| Finding::Key { file: file.to_path_buf(), key, value: e.value.clone() }))
+            .collect(),
+    }
 }
 
 fn git_dirs(repo: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -348,9 +354,9 @@ fn git_dirs(repo: &Path) -> Result<(PathBuf, PathBuf)> {
 }
 
 pub(crate) fn resolves_to(dir: &Path, file: &str, want: &Path) -> bool {
-    std::fs::read_to_string(dir.join(file))
+    read_regular(&dir.join(file))
         .ok()
-        .and_then(|text| dir.join(text.trim()).canonicalize().ok())
+        .and_then(|bytes| dir.join(String::from_utf8_lossy(&bytes).trim()).canonicalize().ok())
         .is_some_and(|p| p == want)
 }
 
@@ -359,7 +365,140 @@ fn unlisted(path: PathBuf, verb: &str, e: std::io::Error) -> Finding {
     Finding::Unlisted(path, why)
 }
 
+pub(crate) const MAX_WALK_ENTRIES: usize = 200_000;
+pub(crate) const MAX_WALK_DEPTH: usize = 400;
+
 fn symlinks(gitdir: &Path, common: &Path, found: &mut Vec<Finding>) {
+    symlinks_within(gitdir, common, found, MAX_WALK_ENTRIES)
+}
+
+fn too_many(dir: &Path, cap: usize) -> Finding {
+    let why = format!("cannot list {}: more than {cap} entries under the git dir's refs, logs and objects", dir.display());
+    Finding::Unlisted(dir.to_path_buf(), why)
+}
+
+#[cfg(unix)]
+fn symlinks_within(gitdir: &Path, common: &Path, found: &mut Vec<Finding>, cap: usize) {
+    use crate::nofollow::Dir;
+    let mut walk = Walk { found, left: cap, cap };
+    let mut roots = vec![gitdir];
+    if common != gitdir {
+        roots.push(common);
+    }
+    let mut opened = Vec::new();
+    for root in roots {
+        match Dir::open(root) {
+            Ok(dir) => {
+                if walk.list(&dir, root).is_none() {
+                    return;
+                }
+                opened.push((root, dir));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => walk.found.push(unlisted(root.to_path_buf(), "list", e)),
+        }
+    }
+    if let Some((_, dir)) = opened.iter().find(|(root, _)| *root == common) {
+        for sub in ["objects", "objects/info", "objects/pack"] {
+            if !walk.under(dir, common, sub, false) {
+                return;
+            }
+        }
+    }
+    for sub in ["refs", "logs"] {
+        for (root, dir) in &opened {
+            if !walk.under(dir, root, sub, true) {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct Walk<'a> {
+    found: &'a mut Vec<Finding>,
+    left: usize,
+    cap: usize,
+}
+
+#[cfg(unix)]
+impl Walk<'_> {
+    fn list(&mut self, dir: &crate::nofollow::Dir, path: &Path) -> Option<Vec<std::ffi::OsString>> {
+        match dir.entries(self.left) {
+            Ok(Some(entries)) => {
+                self.left -= entries.len();
+                let mut subdirs = Vec::new();
+                for (name, mode) in entries {
+                    match mode {
+                        Some(libc::S_IFLNK) => self.found.push(Finding::Symlink(path.join(&name))),
+                        Some(libc::S_IFDIR) => subdirs.push(name),
+                        _ => {}
+                    }
+                }
+                Some(subdirs)
+            }
+            Ok(None) => {
+                self.found.push(too_many(path, self.cap));
+                self.left = 0;
+                None
+            }
+            Err(e) => {
+                self.found.push(unlisted(path.to_path_buf(), "list", e));
+                Some(Vec::new())
+            }
+        }
+    }
+
+    fn under(&mut self, root: &crate::nofollow::Dir, root_path: &Path, sub: &str, recurse: bool) -> bool {
+        let mut path = root_path.to_path_buf();
+        let mut dir = None;
+        for part in sub.split('/') {
+            path.push(part);
+            let from = dir.as_ref().unwrap_or(root);
+            match from.sub(std::ffi::OsStr::new(part)) {
+                Ok(Some(next)) => dir = Some(next),
+                Ok(None) => return true,
+                Err(e) => {
+                    self.found.push(unlisted(path, "open", e));
+                    return true;
+                }
+            }
+        }
+        let Some(dir) = dir else { return true };
+        if recurse { self.tree(dir, path) } else { self.list(&dir, &path).is_some() }
+    }
+
+    fn tree(&mut self, top: crate::nofollow::Dir, path: PathBuf) -> bool {
+        let Some(subdirs) = self.list(&top, &path) else { return false };
+        let mut stack = vec![(top, path, subdirs)];
+        while let Some((dir, path, subdirs)) = stack.last_mut() {
+            let Some(name) = subdirs.pop() else {
+                stack.pop();
+                continue;
+            };
+            let child_path = path.join(&name);
+            let child = dir.sub(&name);
+            match child {
+                Ok(Some(child)) => {
+                    if stack.len() >= MAX_WALK_DEPTH {
+                        let why = format!("cannot list {}: deeper than {MAX_WALK_DEPTH} levels", child_path.display());
+                        self.found.push(Finding::Unlisted(child_path, why));
+                        return false;
+                    }
+                    let Some(subdirs) = self.list(&child, &child_path) else { return false };
+                    stack.push((child, child_path, subdirs));
+                }
+                Ok(None) => {}
+                Err(e) => self.found.push(unlisted(child_path, "open", e)),
+            }
+        }
+        true
+    }
+}
+
+#[cfg(not(unix))]
+fn symlinks_within(gitdir: &Path, common: &Path, found: &mut Vec<Finding>, cap: usize) {
+    let mut left = cap;
     let mut dirs = std::collections::VecDeque::from([(gitdir.to_path_buf(), false)]);
     if common != gitdir {
         dirs.push_back((common.to_path_buf(), false));
@@ -374,15 +513,22 @@ fn symlinks(gitdir: &Path, common: &Path, found: &mut Vec<Finding>) {
         }
     }
     while let Some((dir, recurse)) = dirs.pop_front() {
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
                 found.push(unlisted(dir, "list", e));
                 continue;
             }
         };
         for entry in entries {
+            if left == 0 {
+                found.push(too_many(&dir, cap));
+                return;
+            }
+            left -= 1;
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => {
@@ -425,15 +571,15 @@ fn config_files(gitdir: &Path, common: &Path, found: &mut Vec<Finding>) -> Vec<P
 }
 
 #[derive(Debug, PartialEq)]
-struct Entry {
-    section: String,
-    subsection: Option<String>,
-    key: String,
-    value: Option<String>,
+pub(crate) struct Entry {
+    pub section: String,
+    pub subsection: Option<String>,
+    pub key: String,
+    pub value: Option<String>,
 }
 
 impl Entry {
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         match &self.subsection {
             Some(sub) => format!("{}.{sub}.{}", self.section, self.key),
             None => format!("{}.{}", self.section, self.key),
@@ -441,7 +587,7 @@ impl Entry {
     }
 }
 
-fn refusal(e: &Entry) -> Option<String> {
+pub(crate) fn refusal(e: &Entry) -> Option<String> {
     let key = e.key.as_str();
     let value = e.value.as_deref().unwrap_or("").trim_start();
     let ext_url = || value.to_ascii_lowercase().starts_with("ext::");
@@ -501,9 +647,21 @@ fn refusal(e: &Entry) -> Option<String> {
     (!allowed).then(|| e.name())
 }
 
-fn parse_config(text: &str) -> std::result::Result<Vec<Entry>, String> {
+pub(crate) fn parse_config(text: &str) -> std::result::Result<Vec<Entry>, String> {
     let s: Vec<char> = text.strip_prefix('\u{feff}').unwrap_or(text).chars().collect();
-    let mut p = Parser { s: &s, i: 0, line: 1 };
+    Ok(parse_spans(&s)?.into_iter().map(|(e, _)| e).collect())
+}
+
+pub(crate) fn without_entries(text: &str, drop: impl Fn(&Entry) -> bool) -> std::result::Result<String, String> {
+    let bom = text.starts_with('\u{feff}');
+    let s: Vec<char> = text.strip_prefix('\u{feff}').unwrap_or(text).chars().collect();
+    let spans: Vec<_> = parse_spans(&s)?.into_iter().filter(|(e, _)| drop(e)).map(|(_, span)| span).collect();
+    let kept = s.iter().enumerate().filter(|(i, _)| !spans.iter().any(|span| span.contains(i))).map(|(_, c)| c);
+    Ok(bom.then_some('\u{feff}').into_iter().chain(kept.copied()).collect())
+}
+
+fn parse_spans(s: &[char]) -> std::result::Result<Vec<(Entry, std::ops::Range<usize>)>, String> {
+    let mut p = Parser { s, i: 0, line: 1 };
     let mut section: Option<(String, Option<String>)> = None;
     let mut entries = Vec::new();
     while let Some(c) = p.peek() {
@@ -518,6 +676,7 @@ fn parse_config(text: &str) -> std::result::Result<Vec<Entry>, String> {
                 let Some((sec, sub)) = &section else {
                     return Err(p.err("key before any [section]"));
                 };
+                let start = p.i;
                 let key = p.key();
                 p.skip_blanks();
                 let value = match p.peek() {
@@ -528,7 +687,7 @@ fn parse_config(text: &str) -> std::result::Result<Vec<Entry>, String> {
                     None | Some('\n' | '\r' | '#' | ';') => None,
                     Some(c) => return Err(p.err(&format!("unexpected `{c}` after key `{key}`"))),
                 };
-                entries.push(Entry { section: sec.clone(), subsection: sub.clone(), key, value });
+                entries.push((Entry { section: sec.clone(), subsection: sub.clone(), key, value }, start..p.i));
             }
             c => return Err(p.err(&format!("unexpected `{c}`"))),
         }
@@ -672,7 +831,7 @@ impl Parser<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn entry(section: &str, sub: Option<&str>, key: &str, value: Option<&str>) -> Entry {
@@ -712,6 +871,16 @@ mod tests {
                 entry("user", None, "email", Some("x\t@y")),
             ]
         );
+    }
+
+    #[test]
+    fn without_entries_drops_only_their_spans() {
+        let text = "\u{feff}[include] path = a ; why\n[core]\n\tbare = false\n\tpath = \"b\\\n c\"\n[includeIf \"gitdir:x\"]\n\tpath = a\n";
+        let out = without_entries(text, |e| e.key == "path" && e.value.as_deref() == Some("a")).unwrap();
+        assert_eq!(out, "\u{feff}[include] \n[core]\n\tbare = false\n\tpath = \"b\\\n c\"\n[includeIf \"gitdir:x\"]\n\t\n");
+        let names: Vec<_> = parse_config(&out).unwrap().iter().map(Entry::name).collect();
+        assert_eq!(names, ["core.bare", "core.path"]);
+        assert!(without_entries("[core\n", |_| true).is_err());
     }
 
     #[test]
@@ -917,14 +1086,14 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    fn temp(tag: &str) -> PathBuf {
+    pub(crate) fn temp(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("devsandbox-git-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
     }
 
-    fn git_in(dir: &Path, args: &[&str]) {
+    pub(crate) fn git_in(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .arg("-C")
@@ -936,7 +1105,7 @@ mod tests {
         assert!(ok, "git {args:?}");
     }
 
-    fn base_and_worktree(root: &Path) -> (PathBuf, PathBuf) {
+    pub(crate) fn base_and_worktree(root: &Path) -> (PathBuf, PathBuf) {
         let (base, wt) = (root.join("base"), root.join("wt"));
         std::fs::create_dir_all(&base).unwrap();
         git_in(&base, &["init", "-q", "-b", "main"]);
@@ -1126,8 +1295,8 @@ mod tests {
                 Finding::Symlink(git.join("refs/heads/a")),
                 Finding::Symlink(git.join("refs/tags/b")),
                 Finding::Alternates(git.join("objects/info/alternates")),
-                Finding::Key { file: git.join("config"), key: "core.fsmonitor".into() },
-                Finding::Key { file: git.join("config"), key: "core.sshcommand".into() },
+                Finding::Key { file: git.join("config"), key: "core.fsmonitor".into(), value: Some("x".into()) },
+                Finding::Key { file: git.join("config"), key: "core.sshcommand".into(), value: Some("y".into()) },
                 Finding::Unparsable(git.join("config.worktree"), "line 1: malformed section header".into()),
             ]
         );
@@ -1144,6 +1313,68 @@ mod tests {
             got.iter().any(|f| matches!(f, Finding::Unreadable(p, _) if *p == git.join("config.worktree"))),
             "a symlinked config is never followed: {got:?}"
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_refs_logs_or_objects_dir_is_a_finding_and_never_listed() {
+        use std::os::unix::fs::symlink;
+        let root = temp("linked-refs");
+        git_in(&root, &["init", "-q", "-b", "main"]);
+        let git = root.join(".git");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("heads")).unwrap();
+        std::fs::create_dir_all(elsewhere.join("info")).unwrap();
+        symlink("/", elsewhere.join("heads/planted")).unwrap();
+        symlink("/", elsewhere.join("info/planted")).unwrap();
+        symlink("/", elsewhere.join("top")).unwrap();
+        for dir in ["refs", "logs", "objects"] {
+            let _ = std::fs::remove_dir_all(git.join(dir));
+            symlink(&elsewhere, git.join(dir)).unwrap();
+        }
+        let got = dir_findings(&git, &git);
+        let mut links: Vec<_> = got
+            .iter()
+            .filter_map(|f| match f {
+                Finding::Symlink(p) => Some(p.strip_prefix(&git).unwrap().to_path_buf()),
+                _ => None,
+            })
+            .collect();
+        links.sort();
+        assert_eq!(links, [PathBuf::from("logs"), PathBuf::from("objects"), PathBuf::from("refs")]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deep_refs_chain_is_walked_by_handles_and_a_huge_one_capped() {
+        let root = temp("deeprefs");
+        git_in(&root, &["init", "-q", "-b", "main"]);
+        let git = root.join(".git");
+        let deep: PathBuf = std::iter::once("refs").chain(std::iter::repeat_n("d", 300)).collect();
+        std::fs::create_dir_all(git.join(&deep)).unwrap();
+        std::os::unix::fs::symlink("/elsewhere", git.join(&deep).join("x")).unwrap();
+        let started = std::time::Instant::now();
+        let found = dir_findings(&git, &git);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(found, [Finding::Symlink(git.join(&deep).join("x"))]);
+
+        let mut found = Vec::new();
+        symlinks_within(&git, &git, &mut found, 50);
+        match found.as_slice() {
+            [Finding::Unlisted(_, why)] => assert!(why.contains("more than 50 entries"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let err = refusal_of(&root);
+        assert!(!err.contains("more than"), "the real cap passes this repo: {err}");
+
+        std::fs::remove_file(git.join(&deep).join("x")).unwrap();
+        check_repo(&root).unwrap();
+        let deeper: PathBuf = std::iter::once("refs").chain(std::iter::repeat_n("d", MAX_WALK_DEPTH + 1)).collect();
+        std::fs::create_dir_all(git.join(&deeper)).unwrap();
+        let err = refusal_of(&root);
+        assert!(err.contains(&format!("deeper than {MAX_WALK_DEPTH} levels")), "{err}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

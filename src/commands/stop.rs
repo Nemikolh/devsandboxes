@@ -18,6 +18,7 @@ pub fn stop(name: Option<String>, all: bool) -> Result<()> {
             }
             let services = service_containers(&info.project, &info.instance_id);
             stop_containers(&info.container, &services);
+            crate::git_guard::guard_instance(key, info);
             println!("stopped {key}");
             stopped += 1;
         }
@@ -36,6 +37,7 @@ pub fn stop(name: Option<String>, all: bool) -> Result<()> {
 
     let services = service_containers(&info.project, &info.instance_id);
     stop_containers(&info.container, &services);
+    crate::git_guard::guard_instance(&key, info);
 
     println!("stopped {key}");
     Ok(())

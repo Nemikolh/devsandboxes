@@ -6,13 +6,16 @@
 //! `access.json`, `asks.json`, `member-ca.key`, `member-ca.toml`, and
 //! their locks), nor
 //! the package cache's store (`daemon_config::package_store`), which every
-//! instance's installs trust. Unlike the worker policy (`worker_policy`), this holds on every host,
+//! instance's installs trust, nor the git guard's record and its tree of
+//! last good copies and set-aside items (`git_guard::guarded`), which
+//! decide what the user's checkout gets back. Unlike the worker policy (`worker_policy`), this holds on every host,
 //! for every config and trust level, and no allowance lifts it: a bind whose
 //! source is one of those files or a dir above them (`$HOME`, the data dir,
 //! `/`) is refused, and so is a build whose context, dockerfile,
 //! `--build-context`, `--secret` or `--ssh` path covers them (the runtime
-//! reads all of it). For the store, a path inside it is refused too: a
-//! writable bind of `blobs/` would be as good as the whole.
+//! reads all of it). For the store and the git guard's tree, a path inside
+//! it is refused too: a writable bind of `blobs/` would be as good as the
+//! whole.
 //!
 //! Checked over the final runtime argv right before it runs ([`check_argv`]),
 //! like the worker policy's authority, and over a config's `mounts` before
@@ -66,6 +69,7 @@ impl std::error::Error for Exposure {}
 const MEMBER_KEY: &str = "this member's private key (fleet identity)";
 const CREDENTIALS: &str = "this host's credentials (credential broker)";
 const PACKAGES: &str = "the package cache's store";
+const GIT_GUARD: &str = "the git guard's record and set-aside items";
 
 #[derive(Debug, Clone, Default)]
 pub struct Guard {
@@ -90,22 +94,28 @@ impl Guard {
     pub fn for_data(data: &Path, home: Option<PathBuf>) -> Guard {
         let data = lexical(data);
         let key = crate::daemon_config::member_key(&data);
+        let (git_guard_files, git_guard_tree) = crate::git_guard::guarded(&data);
         let keys = crate::daemon_config::member_key_files(&key)
             .into_iter()
             .map(|k| (k, MEMBER_KEY))
             .chain(crate::daemon_config::credential_files(&data).into_iter().map(|k| (k, CREDENTIALS)))
+            .chain(git_guard_files.into_iter().map(|k| (k, GIT_GUARD)))
             .map(|(k, guards)| {
                 let resolved = worker_policy::resolve(&k).unwrap_or_else(|| k.clone());
                 (k, resolved, guards)
             })
             .collect();
-        Guard { keys, trees: Vec::new(), home }
+        Guard { keys, trees: Vec::new(), home }.with_tree(&git_guard_tree, GIT_GUARD)
     }
 
-    pub fn with_package_store(mut self, store: &Path) -> Guard {
-        let store = lexical(store);
-        let resolved = worker_policy::resolve(&store).unwrap_or_else(|| store.clone());
-        self.trees.push((store, resolved, PACKAGES));
+    pub fn with_package_store(self, store: &Path) -> Guard {
+        self.with_tree(store, PACKAGES)
+    }
+
+    fn with_tree(mut self, dir: &Path, guards: &'static str) -> Guard {
+        let dir = lexical(dir);
+        let resolved = worker_policy::resolve(&dir).unwrap_or_else(|| dir.clone());
+        self.trees.push((dir, resolved, guards));
         self
     }
 
@@ -466,6 +476,29 @@ mod tests {
         let g = Guard::for_data(&data, Some(home.clone()));
         assert!(g.check_argv(&run(&["-v", &format!("{}:/h", home.display())])).is_err());
         assert!(g.check_mount(&format!("type=bind,source={},target=/h", data.display())).is_err());
+    }
+
+    #[test]
+    fn the_git_guard_record_and_tree_are_refused_covered_or_inside() {
+        let (_, home, data) = fixture("git-guard");
+        let g = Guard::for_data(&data, Some(home.clone()));
+        let s = |p: &Path| p.display().to_string();
+        for source in [
+            s(&data.join("git-guard.toml")),
+            s(&data.join("git-guard.lock")),
+            s(&data.join("git-guard")),
+            s(&data.join("git-guard/repo-0123abcd/last")),
+            s(&data.join("git-guard/repo-0123abcd/G-0123456789AB/item")),
+        ] {
+            let err = g.check_argv(&run(&["-v", &format!("{source}:/g")])).unwrap_err();
+            assert!(err.to_string().contains("the git guard's record and set-aside items"), "{source}: {err}");
+            let err = g.check_argv(&argv(&["build", "-t", "t", &source])).unwrap_err();
+            assert_eq!(err.what, "build context", "{source}");
+        }
+        for ok in ["git-guard.toml.bak", "git-guard-old", "git-hooks"] {
+            let path = data.join(ok).display().to_string();
+            assert_eq!(g.check_argv(&run(&["-v", &format!("{path}:/g")])), Ok(()), "{ok}");
+        }
     }
 
     #[test]

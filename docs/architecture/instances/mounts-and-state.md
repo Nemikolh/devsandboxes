@@ -265,7 +265,9 @@ whole `.git`), so every host git call on a sandbox's repo goes through
   following a symlink or blocking, at most `MAX_CONFIG` bytes.
   `run::git::dir_findings` lists, as `run::git::Finding`s, every such key,
   alternates, and the git dirs' `commondir` and symlinks below, carrying on
-  past a dir it can't list; `check_repo` refuses on the first.
+  past a dir it can't list; `check_repo` refuses on the first. The
+  symlinks walk goes by dir handles (`nofollow::Dir`) and stops with a
+  finding past `MAX_WALK_ENTRIES` entries or `MAX_WALK_DEPTH` levels.
 - `check_repo` also refuses a repo whose git dirs point host git elsewhere
   (`git_dirs`, `dir_findings`, `symlinks`): a `.git` symlink; a
   `gitdir:` file other than git's own linked worktree (it must name
@@ -308,5 +310,146 @@ origin (`run`'s start point, `rm`'s prune) is `fetch_trusted_origin`
   `devsandbox trust-origin <folder>` (`commands::trust_origin`), which
   re-pins to the URL the config holds now, after printing it. It is
   local-only (`--machine` refuses it).
+
+### Git guard
+
+`host_git` protects devsandbox's own git; the user's git on the host reads
+the same `.git`. The git guard (`src/git_guard/`, [why](decisions.md#git-guard))
+sets aside what a sandbox planted there that the user's git would run or
+follow, best effort: an error is a warning, never a failed command.
+
+- **When**: `git_guard::guard` runs over every checkout an instance binds
+  (`git_guard::binds`: its `base_folder` with its `worktree`, and each
+  `folders` entry's `base` with its `worktree`) in `run` and `rebuild`
+  (`materialize`: before create, and after the lifecycle commands through
+  `git_guard::After`, which also runs when anything fails once the
+  container exists, and again in `run::progress::rollback` after a
+  rolled-back run's container is removed), `start` (before the container
+  starts), `stop` (after it stops) and `rm` (after the container is
+  removed).
+- **Record** (`git_guard::record::Record`): `<data-dir>/devsandbox/git-guard.toml`,
+  one checkout per canonical common dir, written by `git_guard::record`
+  beside the remotes record. A bound base no checkout holds is recorded at
+  its `run` (`git_guard::first_root`): a `.git` dir, a linked worktree's
+  gitfile naming `<common>/worktrees/<n>` whose `commondir` names the
+  common dir and whose `gitdir` names it back, or a `--separate-git-dir`
+  gitfile naming a git dir; a `.git` symlink or any other gitfile is
+  refused with a warning. The checkout keeps each base and what its `.git`
+  was (`record::Base`), and `checks::first_record` holds everything the
+  checks flag then (hooks and other files by hash, symlinks by target,
+  keys with their value, what can't be read or hashed by its `lstat`
+  identity (`nofollow::identity`: dev, inode, mode, size, mtime and
+  ctime, each to the nanosecond; ctime is the kernel's, which no process
+  can set, so an in-place rewrite with its mtime reset still differs),
+  never by the error, linked worktrees' `gitdir`s), passing again until
+  included files are hashed too. Recording hashes every hook and reads
+  past the budget's end as nothing else does: what it can't read in
+  budget is held by identity. A base of
+  an already recorded common dir only joins its bases.
+- **Scope** (`git_guard::scopes`): a bind's common dir is always the one
+  its base was recorded with, never what its `.git` names now. The roots
+  are the bases, the bound worktrees and that common dir. A base with a
+  `.git` but no record is warned about and not checked.
+- **Root `.git`**: a base's `.git` that isn't what was recorded (a
+  symlink, a gitfile where a dir was, another gitfile, a dir where a
+  gitfile was, missing) is a finding. A recorded gitfile goes back; a
+  recorded dir can't be, and the tell says to move it back by hand. While
+  the common dir under that base is lost, nothing else in it is checked.
+- **Checked git dirs** (`checks::pass`): the common dir, each
+  `worktrees/<n>` admin dir and each submodule git dir under `modules/`
+  (walked, names may hold `/`, nested `modules/` included) of the common
+  dir and of each linked worktree whose `gitdir` resolves on the host.
+  The configs, hooks, included files and pointer files below a root, and
+  the listings of `worktrees/`, `modules/` and `hooks/`, go through
+  `git_guard::fs::Tree`: dir handles that never follow a symlink
+  (`nofollow::list`, `nofollow::read`), so nothing is read through a
+  symlinked dir. A path behind one is told apart from a missing one
+  (`nofollow::Mode::Blocked`, `fs::Kind::Blocked`): a symlinked
+  `modules`, `worktrees` or `hooks` is itself a finding, and a recorded
+  include behind one is one too (*Checks*). `run::git::pointer_findings`
+  lists `refs/`, `logs/` and `objects/` for symlinks only, reading no
+  content, by dir handles too (`nofollow::Dir`: each subdir opened from
+  its parent's handle, never following a symlink), with at most
+  `run::git::MAX_WALK_ENTRIES` entries and `run::git::MAX_WALK_DEPTH`
+  levels; past either it is a `run::git::Finding::Unlisted`, which
+  `host_git` refuses on as on any listing error (off unix, a plain
+  `symlink_metadata` walk with the same entry cap). One path doesn't use
+  handles: resolving a pointer (a worktree's `gitdir`, a submodule's
+  `core.worktree`) canonicalizes its path and reads the gitfile it names
+  with `run::git::read_regular`, whose leaf isn't followed: a check, then
+  a use.
+- **Checks**: in each checked git dir, what `host_git` refuses
+  (`run::git::pointer_findings` and `run::git::file_findings` over its
+  config files; `core.hooksPath` included), but a submodule's
+  `core.worktree` naming a work tree whose `.git` names that git dir back;
+  each `hooks/` file but `*.sample` (a `hooks` symlink isn't followed): one
+  the record doesn't name is a finding by its name, never read; a
+  recorded one is hashed, or, held by identity, compared by its `lstat`
+  identity;
+  each `worktrees/<n>`: a plain dir whose `commondir` names the common dir
+  and whose `gitdir`, when it resolves on the host, names a gitfile naming
+  the admin dir back (one that doesn't is a worktree made in the container,
+  skipped); each bound worktree's `.git`: a gitfile naming its admin dir
+  under the common dir's `worktrees/`, named back. Each included file
+  (`include.path`, `includeIf.*.path` the record holds, every condition
+  taken as met, relative to the includer, `~/` expanded, 10 deep) under
+  the common dir or a bound work tree must match its recorded hash; one
+  elsewhere is left alone. An include reached through symlinks (the file
+  itself, or a dir on the way) is resolved by their link text, lexically
+  against each link's dir, up to 8 links (`checks::Collect::resolve`):
+  the links' text is recorded and compared, and when the end is under a
+  bound path, read through `fs::Tree`, its hash too; an end outside every
+  bound path (your dotfiles) is held by the links' text alone. What the
+  record holds is no finding (`record::Checkout::holds`).
+- **Budget** (`git_guard::fs::Budget`): per checkout per pass, a
+  `PASS_BUDGET` for reads (`Tree::read`, pointer reads) and a separate
+  `COPY_BUDGET` for cross-filesystem copies, so a rename spends nothing
+  and reads never eat the copies' share. A read the budget refuses
+  (`fs::spent`) is no finding: the path is left in place and the pass
+  tells, once per checkout, that it checked the checkout only in part.
+  What needs no read is still found and set aside: a hook the record
+  doesn't name, a symlink, a new `commondir` or alternates. A copy that
+  doesn't fit the copy budget leaves the item in place, told; only an
+  item over the per-item limits is removed without a copy (*Acts*).
+- **Acts** (`acts::apply`): each flagged path moves to
+  `git-guard/<checkout>/<id>/item` (`<checkout>` is the common dir's repo
+  name and a hash, `<id>` `G-` and 12 Crockford characters,
+  `broker::asks::fresh_id`), beside a `manifest.toml` (`acts::Manifest`:
+  id, instance, checkout, path, time, what was put back, whether it was
+  removed, every finding). A config file, a recorded hook, an included
+  file under the common dir, a worktree's `commondir` or `gitdir` and a
+  bound worktree's `.git` get their last good copy back
+  (`git-guard/<checkout>/last/`, refreshed, mode included, with the bytes
+  a pass read and found clean); a root `.git` gitfile gets the recorded
+  one; new hooks, symlinks, a main git dir's `commondir` and alternates
+  get nothing. A changed included file under a work tree is never written:
+  whatever goes back has the include entries naming it dropped
+  (`run::git::without_entries`), and when nothing else is wrong, its own
+  config goes back that way. Moves and put-backs walk from the bound root
+  by dir handles that never follow a symlink (`nofollow::set_aside`,
+  `nofollow::put_back`), and a put-back never replaces a path that exists
+  again. Reads are capped (`run::git::MAX_CONFIG` for configs and
+  pointers, `git_guard::fs::MAX_ITEM` for hooks); an item on another
+  filesystem is copied over (`nofollow::set_aside`: each file `fstat`ed
+  once open and copied through `take` of what's left), or removed without
+  a copy when it goes over `MAX_ITEM`, deeper than
+  `nofollow::MAX_DEPTH`, more than `nofollow::MAX_ENTRIES` entries, or
+  not a file, directory or symlink; the partial copy is dropped. One that
+  fits those but not what's left of the copy budget is left in place,
+  told, with its partial copy dropped (`nofollow::Moved::Left`). The
+  removal never recurses: subdirs are lifted into the item's top dir and
+  emptied there (`nofollow::empty_dir`, up to `nofollow::MAX_REMOVE`
+  entries). A recorded root `.git` that is missing has nothing to set
+  aside: it is told (a recorded gitfile goes back), with no set-aside dir.
+- Off unix, `git_guard::fs` has no dir handles: each path is checked
+  component by component with `symlink_metadata`, then used, so a swap in
+  between is followed. No-follow reads and moves are unix only.
+- **Tells**: each act is a `warning:` line in the command's output (in
+  `run`, `rebuild` and `start` also the build notes), with the path, id,
+  instance, time, every finding (`key = value`, `` hook `name` ``, a
+  symlink's target), what was put back and where the item is kept, or why
+  it was removed or left in place.
+- The record, its lock and the `git-guard/` tree are in `key_guard`'s list
+  (`git_guard::guarded`), so no container reaches them.
 
 Limitations: [status.md](../../status.md#instances)
