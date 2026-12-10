@@ -124,7 +124,7 @@ impl Case {
             parse_head(format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{extra}\r\n", self.port).as_bytes())
                 .unwrap();
         let header = ProxyHeader::BaseUrl { upstream: self.upstream.clone(), listener: self.port };
-        decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, &self.state, &self.src)
+        decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, &self.state, &self.src)
     }
 
     fn get(&self, path: &str, extra: &str) -> Outcome {
@@ -606,7 +606,7 @@ fn scopes_never_other_ask_and_defaults() {
     let head = parse_head(format!("GET /api/0/issues/1/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}\r\n", c.port, bearer(OWN)).as_bytes())
         .unwrap();
     let header = ProxyHeader::BaseUrl { upstream: "sentry.io".into(), listener: c.port };
-    let call = Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None };
+    let call = Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None };
     injected(&decide(&call, &c.state, &Granted(&c.src, vec![key.clone()])));
     let wrong = AskKey { scope: "org.read".into(), ..key };
     asked(&decide(&call, &c.state, &Granted(&c.src, vec![wrong])), "issues.read", None);
@@ -633,7 +633,7 @@ fn scopes_never_other_ask_and_defaults() {
 fn through(state: &State, src: &dyn Sources, host: &str, port: u16, path: &str, extra: &str) -> Outcome {
     let head = parse_head(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, state, src)
 }
 
 #[test]
@@ -677,14 +677,14 @@ fn intercept_leaks_and_mode_mismatches() {
     let head = parse_head(format!("GET /user HTTP/1.1\r\nHost: 127.0.0.1:{listener}\r\nAuthorization: token {GH}\r\n\r\n").as_bytes())
         .unwrap();
     let header = ProxyHeader::BaseUrl { upstream: "api.github.com".into(), listener };
-    let o = decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, &state, &src);
+    let o = decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, &state, &src);
     refused(&o, &format!("port {listener} is no broker listener for `api.github.com`"));
 }
 
 fn post_to(state: &State, src: &Src, host: &str, path: &str, extra: &str) -> Outcome {
     let head = parse_head(format!("POST {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, state, src)
 }
 
 pub(crate) fn with_auth_host(mut claim: claim::Claim, host: &str) -> claim::Claim {
@@ -768,7 +768,7 @@ fn an_auth_hosts_pass_routes_go_uninjected_and_only_without_the_phantom() {
     for (method, path) in [("POST", "/v1/oauth/hello"), ("GET", "/v1/oauth/hello/x"), ("GET", "/v1/oauth/token")] {
         let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: github.com\r\n\r\n").as_bytes()).unwrap();
         let header = ProxyHeader::Intercept { host: "github.com".into(), port: 443 };
-        let o = decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, &state, &src);
+        let o = decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, &state, &src);
         refused(&o, "is an auth host");
     }
     let o = through(&state, &src, "github.com", 443, "/v1/oauth/../oauth/hello", "");
@@ -804,7 +804,7 @@ fn claude(profiles: Option<Vec<String>>) -> Entry {
 fn exchange_at(state: &State, src: &dyn Sources, method: &str, host: &str, path: &str, extra: &str) -> Outcome {
     let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, state, src)
 }
 
 #[track_caller]
@@ -994,7 +994,8 @@ fn fenced(src: &Src, method: &str, host: &str, path: &str, extra: &str) -> Outco
     let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
     let body = pull_body(method, path);
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref() }, &fenced_state(), src)
+    let push = (method == "POST" && path.ends_with("/git-receive-pack")).then_some(&[][..]);
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref(), push }, &fenced_state(), src)
 }
 
 fn pull_body(method: &str, path: &str) -> Option<serde_json::Value> {
@@ -1105,7 +1106,7 @@ fn batch(state: &State, src: &Src, path: &str, op: Option<route::LfsOp>) -> Outc
     let head = parse_head(format!("POST {path} HTTP/1.1\r\nHost: github.com\r\n{}Content-Length: 2\r\n\r\n", git_basic(GH)).as_bytes())
         .unwrap();
     let header = ProxyHeader::Intercept { host: "github.com".into(), port: 443 };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: op, graphql: None, body: None }, state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: op, graphql: None, body: None, push: None }, state, src)
 }
 
 #[test]
@@ -1352,7 +1353,7 @@ fn resolving(state: &State, src: &Resolving, method: &str, host: &str, path: &st
     let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{auth}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
     let body = pull_body(method, path);
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref() }, state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref(), push: None }, state, src)
 }
 
 #[test]
@@ -1389,6 +1390,7 @@ fn repository_ids_are_placed_by_the_fences_pins() {
             lfs: None,
             graphql: None,
             body: None,
+            push: None,
         },
         &pinned,
         &fenced_src(None),
@@ -1460,7 +1462,7 @@ fn gql_to(state: &State, src: &dyn Sources, host: &str, target: &str, body: serd
     )
     .unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: Some(&op), body: None }, state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: Some(&op), body: None, push: None }, state, src)
 }
 
 fn gql_src(access: Option<Access>) -> Resolving {
@@ -1499,7 +1501,7 @@ fn graphql_queries_are_repo_less_reads() {
     let head = parse_head(format!("POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token {GH}\r\n\r\n").as_bytes())
         .unwrap();
     let header = ProxyHeader::Intercept { host: "api.github.com".into(), port: 443 };
-    let o = decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, &state, &gql_src(None));
+    let o = decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, &state, &gql_src(None));
     assert_eq!(refused(&o, "its document unread").status, 500);
 }
 
@@ -2014,7 +2016,7 @@ fn org_call(src: &dyn Sources, method: &str, path: &str) -> Outcome {
     let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}\r\n", bearer(OWN)).as_bytes())
         .unwrap();
     let header = ProxyHeader::BaseUrl { upstream: "us.sentry.io".into(), listener: port };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, &state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, &state, src)
 }
 
 #[test]
@@ -2144,7 +2146,7 @@ fn rules_and_kept_answers_let_asked_calls_through_and_a_kept_deny_refuses() {
     let call = |src: &dyn Sources| {
         let head = parse_head(format!("GET /repos/O/R HTTP/1.1\r\nHost: api.github.com\r\n{token}\r\n").as_bytes()).unwrap();
         let header = ProxyHeader::Intercept { host: "api.github.com".into(), port: 443 };
-        decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, &fenced_state(), src)
+        decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, &fenced_state(), src)
     };
     let key = asked(&call(&ask()), "repo.read", Some("o/r")).key.clone();
     assert_eq!(asked(&call(&ask()), "repo.read", Some("o/r")).sandbox, "web");
@@ -2205,7 +2207,7 @@ fn rest(src: &dyn Sources, method: &str, path: &str, body: Option<serde_json::Va
     let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token {GH}\r\n\r\n").as_bytes())
         .unwrap();
     let header = ProxyHeader::Intercept { host: "api.github.com".into(), port: 443 };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref() }, &fenced_state(), src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref(), push: None }, &fenced_state(), src)
 }
 
 #[track_caller]
@@ -2319,4 +2321,29 @@ fn ref_targets_are_asked_only_for_tags_and_deletions() {
     let o = rest(&src, "DELETE", "/repos/o/r/git/refs/heads/a/x", None);
     presence_asked(&o, "git.push", "DELETE /repos/o/r/git/refs/heads/a/x", "refs/heads/a/x");
     injected(&rest(&src, "PATCH", "/repos/o/r/git/refs/heads/a/x", None));
+}
+
+fn pushed(src: &dyn Sources, commands: Option<&[receive_pack::Command]>) -> Outcome {
+    let head = format!("POST /o/r.git/git-receive-pack HTTP/1.1\r\nHost: github.com\r\n{}Content-Length: 4\r\n\r\n", git_basic(GH));
+    let head = parse_head(head.as_bytes()).unwrap();
+    let header = ProxyHeader::Intercept { host: "github.com".into(), port: 443 };
+    let call = Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: commands };
+    decide(&call, &fenced_state(), src)
+}
+
+#[test]
+fn a_pushs_tags_and_deletions_are_asked_each_by_its_ref() {
+    let src = presence_src(None);
+    let (zero, one) = ("0".repeat(40), "1".repeat(40));
+    let command = |old: &str, new: &str, name: &str| receive_pack::Command { old: old.into(), new: new.into(), name: name.into() };
+    let route = "POST /o/r.git/git-receive-pack";
+    injected(&pushed(&src, Some(&[command(&one, &one, "refs/heads/main"), command(&zero, &one, "refs/heads/new")])));
+    injected(&pushed(&src, Some(&[])));
+
+    let moved = [command(&zero, &one, "refs/tags/v1"), command(&one, &one, "refs/heads/main"), command(&one, &zero, "refs/heads/gone")];
+    let tag = presence_asked(&pushed(&src, Some(&moved)), "git.push", route, "refs/tags/v1");
+    let deletion = presence_asked(&pushed(&Granted(&src, vec![tag.clone()]), Some(&moved)), "git.push", route, "refs/heads/gone");
+    injected(&pushed(&Granted(&src, vec![tag.clone(), deletion]), Some(&moved)));
+    refused(&pushed(&Kept(&src, vec![kept(DENIED, &tag, Kind::Deny)]), Some(&moved)), "denied for this instance");
+    assert_eq!(refused(&pushed(&src, None), "its commands unread").status, 500);
 }

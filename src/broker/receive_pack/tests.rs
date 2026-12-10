@@ -17,7 +17,7 @@ const A256: &str = "e586a16f96505eb6a31c6190c857347339b540f3999b539ed7a401212358
 const Z256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const CAPS: &str = " report-status-v2 side-band-64k quiet object-format=sha1 agent=git/2.56.1-Linux";
 
-const SIGNED_PUSH: &[u8] = b"005dpush-cert\0 report-status-v2 side-band-64k quiet object-format=sha1 agent=git/2.56.1-Linux\
+pub(crate) const SIGNED_PUSH: &[u8] = b"005dpush-cert\0 report-status-v2 side-band-64k quiet object-format=sha1 agent=git/2.56.1-Linux\
 001ccertificate version 0.1\n004fpusher SHA256:XZtnUnWvW6YsrPVhlZxHPQPNbPayh723Ltmn9yglAnk 1796918474 +0000\n\
 0029pushee http://127.0.0.1:18731/r.git/\n003enonce 1796918474-436fddb4dd96eaa2f4c50af7d8845af54516f963\n0005\n\
 00680000000000000000000000000000000000000000 85cb967a1e305cc7f7e56f8aba884c0fd82aa1e1 refs/heads/signed\n\
@@ -26,7 +26,7 @@ const SIGNED_PUSH: &[u8] = b"005dpush-cert\0 report-status-v2 side-band-64k quie
 004bAAAAQBRXIk4XnReLTHzAsHRRIlwuLiEDpmwn0LfitGxOg2x3FRHzx1w7GONxDam8rGjD0M\n001bogkpADNn7Khq5pTxmAAwc=\n\
 0020-----END SSH SIGNATURE-----\n0012push-cert-end\n0000PACK";
 
-fn pkt(data: impl AsRef<[u8]>) -> Vec<u8> {
+pub(crate) fn pkt(data: impl AsRef<[u8]>) -> Vec<u8> {
     let data = data.as_ref();
     let mut out = format!("{:04x}", data.len() + 4).into_bytes();
     out.extend_from_slice(data);
@@ -288,46 +288,60 @@ fn report_status_v1_and_v2() {
     let cmds = [command(A, B, "refs/heads/main"), command(Z, A, "refs/tags/v1")];
     let want = status(&["unpack ok", &format!("ng refs/heads/main {OTHER_REFUSED}"), "ng refs/tags/v1 tag pushes are asked"]);
     let v1 = Capabilities { report_status: true, ..Capabilities::default() };
-    assert_eq!(report(&v1, &cmds, Some("refs/tags/v1"), "tag pushes are asked").unwrap(), want);
+    assert_eq!(report(&v1, &cmds, Some("refs/tags/v1"), "tag pushes are asked", None).unwrap(), want);
     let v2 = Capabilities { report_status_v2: true, ..Capabilities::default() };
-    assert_eq!(report(&v2, &cmds, Some("refs/tags/v1"), "tag pushes are asked").unwrap(), want);
+    assert_eq!(report(&v2, &cmds, Some("refs/tags/v1"), "tag pushes are asked", None).unwrap(), want);
     assert_eq!(
-        report(&v1, &cmds, None, "a push-cert").unwrap(),
+        report(&v1, &cmds, None, "a push-cert", None).unwrap(),
         status(&["unpack ok", "ng refs/heads/main a push-cert", "ng refs/tags/v1 a push-cert"])
     );
-    assert_eq!(report(&Capabilities::default(), &cmds, None, "x"), None, "no report negotiated");
-    assert_eq!(report(&v1, &[], None, "x"), None, "nothing to report on");
+    assert_eq!(report(&Capabilities::default(), &cmds, None, "x", None), None, "no report negotiated");
+    assert_eq!(report(&v1, &[], None, "x", None), None, "nothing to report on");
 }
 
 #[test]
 fn report_in_side_bands() {
     let cmds = [command(A, B, "refs/heads/main"), command(Z, A, "refs/tags/v1")];
-    let plain = report(&Capabilities { report_status: true, ..Capabilities::default() }, &cmds, None, "why").unwrap();
+    let plain = report(&Capabilities { report_status: true, ..Capabilities::default() }, &cmds, None, "why", None).unwrap();
     let caps = Capabilities { report_status_v2: true, side_band_64k: true, ..Capabilities::default() };
     let mut want = pkt(b"\x02devsandbox: why\n");
     want.extend(pkt([&b"\x01"[..], &plain].concat()));
     want.extend_from_slice(b"0000");
-    assert_eq!(report(&caps, &cmds, None, "why").unwrap(), want);
+    assert_eq!(report(&caps, &cmds, None, "why", None).unwrap(), want);
 
     let many: Vec<Command> = (0..40).map(|i| command(Z, A, &format!("refs/tags/v{i}"))).collect();
     let long = "é".repeat(MAX_REASON);
     let caps = Capabilities { report_status: true, side_band: true, ..Capabilities::default() };
-    let (one, two, longest) = bands(&report(&caps, &many, None, &long).unwrap());
+    let (one, two, longest) = bands(&report(&caps, &many, None, &long, None).unwrap());
     assert!(longest <= 1000, "{longest}");
-    let plain = report(&Capabilities { report_status: true, ..Capabilities::default() }, &many, None, &long).unwrap();
+    let plain = report(&Capabilities { report_status: true, ..Capabilities::default() }, &many, None, &long, None).unwrap();
     assert!(plain.len() > 1000);
     assert_eq!(one, plain);
     let progress = String::from_utf8(two).unwrap();
-    assert!(progress.starts_with("devsandbox: é") && progress.ends_with("é\n"));
-    assert!(progress.len() <= "devsandbox: \n".len() + MAX_REASON);
+    assert_eq!(progress, format!("devsandbox: {long}\n"), "channel 2 uncut");
 }
 
 #[test]
-fn reasons_are_one_line() {
-    assert_eq!(one_line("a\r\nb\x1b[31m\tc\u{85}"), "a  b [31m c");
-    assert_eq!(one_line(" \n\x07 "), "refused");
-    let long = one_line(&"é".repeat(MAX_REASON));
+fn reasons_are_one_line_and_cut_before_their_do() {
+    let ng = |reason: &str, todo: Option<&str>| ng_reason(reason, todo).1;
+    assert_eq!(ng("a\r\nb\x1b[31m\tc\u{85}", None), "a  b [31m c");
+    assert_eq!(ng(" \n\x07 ", None), "refused");
+    assert_eq!(ng("why", Some("do\nthis")), "why (do this)");
+    let long = ng(&"é".repeat(MAX_REASON), None);
     assert!(long.len() <= MAX_REASON && long.len() >= MAX_REASON - 1 && long.chars().all(|c| c == 'é'));
+
+    let todo = "devsbd access wait R-AAAAAAAAAAAA, then retry; on the host: devsandbox access approve R-AAAAAAAAAAAA";
+    let (full, short) = ng_reason(&format!("ref `refs/tags/{}` needs it", "x".repeat(500)), Some(todo));
+    assert!(short.len() <= MAX_REASON, "{}", short.len());
+    assert!(short.starts_with("ref `refs/tags/xxx") && short.ends_with(&format!("xxx… ({todo})")), "{short}");
+    assert_eq!(full, format!("ref `refs/tags/{}` needs it ({todo})", "x".repeat(500)));
+    let (_, short) = ng_reason("why", Some(&"y".repeat(MAX_REASON)));
+    assert_eq!(short.len(), MAX_REASON, "a `do` too long to fit is cut last");
+
+    let caps = Capabilities { report_status: true, side_band_64k: true, ..Capabilities::default() };
+    let (one, two, _) = bands(&report(&caps, &[command(Z, A, "refs/tags/v1")], None, &"r".repeat(500), Some(todo)).unwrap());
+    assert!(String::from_utf8(one).unwrap().contains(&format!("… ({todo})\n")));
+    assert_eq!(String::from_utf8(two).unwrap(), format!("devsandbox: {} ({todo})\n", "r".repeat(500)));
 }
 
 #[test]
@@ -341,7 +355,7 @@ fn the_response_head() {
     assert!(!String::from_utf8(response(b"", false)).unwrap().contains("Connection"));
 }
 
-fn temp(tag: &str) -> PathBuf {
+pub(crate) fn temp(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dsv-receive-pack-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -364,13 +378,13 @@ fn git(dir: &Path, args: &[&str]) -> Output {
     cmd.output().unwrap()
 }
 
-fn ok(dir: &Path, args: &[&str]) -> String {
+pub(crate) fn ok(dir: &Path, args: &[&str]) -> String {
     let out = git(dir, args);
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-fn pseudo_random(n: usize) -> Vec<u8> {
+pub(crate) fn pseudo_random(n: usize) -> Vec<u8> {
     let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
     (0..n)
         .map(|_| {
@@ -423,7 +437,7 @@ fn exchange(conn: TcpStream, root: &Path, answer: &Answer, seen: &Mutex<Vec<Seen
         seen.lock().unwrap().push(Seen { framing: head.framing, body: body.clone() });
         match (answer, parse(&mut &body[..])) {
             (Answer::Refuse { refused, reason, .. }, Ok(Request::Push(p))) => {
-                response(&report(&p.caps, &p.commands, refused.as_deref(), reason).unwrap(), true)
+                response(&report(&p.caps, &p.commands, refused.as_deref(), reason, None).unwrap(), true)
             }
             _ => backend(root, &head, &body, &[]),
         }
@@ -437,7 +451,7 @@ fn exchange(conn: TcpStream, root: &Path, answer: &Answer, seen: &Mutex<Vec<Seen
     w.write_all(&reply).unwrap();
 }
 
-fn backend(root: &Path, head: &head::RequestHead, body: &[u8], drop_caps: &[&str]) -> Vec<u8> {
+pub(crate) fn backend(root: &Path, head: &head::RequestHead, body: &[u8], drop_caps: &[&str]) -> Vec<u8> {
     let target = head.target.path();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let mut cgi = Process::new("git");
@@ -509,7 +523,7 @@ fn pushes(seen: &Mutex<Vec<Seen>>) -> Vec<Seen> {
     std::mem::take(&mut *seen.lock().unwrap())
 }
 
-fn bare(root: &Path, name: &str, format: &str) {
+pub(crate) fn bare(root: &Path, name: &str, format: &str) {
     ok(root, &["init", "-q", "--bare", &format!("--object-format={format}"), name]);
     ok(&root.join(name), &["config", "http.receivepack", "true"]);
 }

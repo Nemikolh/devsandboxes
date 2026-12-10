@@ -83,7 +83,6 @@ pub mod placed;
 #[cfg(unix)]
 pub mod policy;
 pub mod presence;
-#[cfg_attr(not(test), allow(dead_code, reason = "not wired into the broker's git-receive-pack path yet"))]
 pub mod receive_pack;
 pub mod redact;
 pub mod refusal;

@@ -1,17 +1,21 @@
-//! `presence` on REST routes and GraphQL mutations
+//! `presence` on REST routes, GraphQL mutations and pushes
 //! (docs/architecture/credentials/broker.md, *Presence*):
 //! which of a claim's `presence` routes a call is, and the target each
-//! names, pure over the request and its body. An id target is named as the
+//! names, pure over the request and its body; a push's targets are the
+//! refs its receive-pack commands move ([`push`]). An id target is named as the
 //! call holds it ([`Named::Release`], [`Named::RefNode`]) and resolved by
 //! the home with the credential (`policy`, over [`super::github::Lookup`]),
 //! never taken from the sandbox. A ref target (a `git/refs` route's, a
 //! `createRef`/`updateRef`/`deleteRef` input) is presence only when the
 //! claim's `ref` entries name its full ref for its operation
-//! ([`ref_asked`]): tags and ref deletions, whichever route moves them.
+//! ([`ref_asked`]): tags and ref deletions, whichever route or push moves
+//! them. A push's commands are read only on a claim with `ref` entries
+//! ([`reads_push`]).
 
 use serde_json::Value as Json;
 
 use super::graphql::{self, Leaf};
+use super::receive_pack::Command;
 use super::route;
 use crate::credentials::claim::{self, Method, Pinned, Presence, RefOp, Route};
 
@@ -100,6 +104,21 @@ fn release(route: &Route) -> Option<Method> {
 
 pub fn reads_body(claim: &Pinned, method: &str, path: &str) -> bool {
     http_routes(claim, method, path).any(|(r, t)| body_field(t) || release(r).is_some())
+}
+
+const RECEIVE_PACK: &str = "git-receive-pack";
+
+pub const PUSH_FIELD: &str = "commands";
+
+pub fn reads_push(claim: &Pinned, method: &str, path: &str) -> bool {
+    method == "POST"
+        && route::git_service(method, path) == Some(RECEIVE_PACK)
+        && claim.presence.iter().any(|p| matches!(p, Presence::Ref { .. }))
+}
+
+pub fn push(commands: &[Command]) -> Vec<Found> {
+    let found = |c: &Command| Found { field: PUSH_FIELD.into(), named: Named::Target(c.name.clone()), ref_op: Some(c.op()) };
+    commands.iter().map(found).collect()
 }
 
 fn draft_exempt(route: &Route, body: Option<&Json>) -> bool {

@@ -2223,7 +2223,7 @@ fn a_placed_push_streams_its_body_through_the_placer_in_either_framing_and_after
     let (port, seen) = upstream_server(echo);
     let (placer, placing) = github_placer("placer-push", port);
     let rig = github_worker("worker-push", port, instance::ClaimState::Granted, Some(in_process(placer.service.clone(), placing)));
-    let pack: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let pack = receive_pack_body(&[(ID_A, ID_B, "refs/heads/main")], &big());
     let path = "/o/r.git/git-receive-pack";
     let fields = format!("{}Content-Type: application/x-git-receive-pack-request\r\n", git_basic(GH));
 
@@ -2258,13 +2258,16 @@ fn a_placed_push_streams_its_body_through_the_placer_in_either_framing_and_after
 
     let mut c = git_client(&rig);
     c.write(expecting("x/y").as_bytes());
+    assert_eq!(c.read().status, 100, "the placer reads a push's command list before policy");
+    c.write(&pack);
     let a = c.read();
-    assert_eq!(a.status, 403, "refused before any body: {a:?}");
+    assert_eq!(a.status, 200, "refused in report-status, the pack drained: {a:?}");
+    assert!(reported(&a).contains("ng refs/heads/main `x/y` is outside the instance's repo fence"), "{}", reported(&a));
     assert!(c.closed());
     assert_eq!(tool_calls(&seen).len(), 3);
     let worker_log = rig.log(4);
     assert!(worker_log.iter().all(|l| l["verdict"] == "relayed"), "{worker_log:?}");
-    assert_eq!(worker_log[3]["status"], 403);
+    assert_eq!(worker_log[3]["status"], 200);
 }
 
 #[test]
@@ -5011,4 +5014,565 @@ fn a_placed_websocket_is_injected_on_the_placer_and_relayed_both_ways_through_bo
     assert_eq!((l["verdict"].as_str(), l["status"].as_u64(), l["instance"].as_str()), (Some("allow"), Some(101), Some("box/web-2")), "{l}");
     let l = &rig.log(1)[0];
     assert_eq!((l["verdict"].as_str(), l["status"].as_u64()), (Some("relayed"), Some(101)), "{l}");
+}
+
+const ID_A: &str = "85cb967a1e305cc7f7e56f8aba884c0fd82aa1e1";
+const ID_B: &str = "4ce1a9accd8f46eba39ed239be12d0fb2fd7d22d";
+const ID_ZERO: &str = "0000000000000000000000000000000000000000";
+const PUSH_CAPS: &str = "report-status-v2 side-band-64k quiet object-format=sha1 agent=git/2.56.1-Linux";
+const RECEIVE_PACK: &str = "/o/r.git/git-receive-pack";
+
+fn receive_pack_body(commands: &[(&str, &str, &str)], pack: &[u8]) -> Vec<u8> {
+    receive_pack_with(commands, PUSH_CAPS, pack)
+}
+
+fn receive_pack_with(commands: &[(&str, &str, &str)], caps: &str, pack: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, (old, new, name)) in commands.iter().enumerate() {
+        let caps = if i == 0 { format!("\0{caps}") } else { String::new() };
+        out.extend(receive_pack::tests::pkt(format!("{old} {new} {name}{caps}\n")));
+    }
+    out.extend_from_slice(b"0000");
+    out.extend_from_slice(pack);
+    out
+}
+
+fn reported(a: &Answer) -> String {
+    String::from_utf8_lossy(&a.body).into_owned()
+}
+
+fn pushing(tag: &str, port: u16, hold: Option<u32>) -> Rig {
+    pushing_with(tag, port, hold, |s| s)
+}
+
+fn pushing_with(tag: &str, port: u16, hold: Option<u32>, extra: impl FnOnce(Service) -> Service) -> Rig {
+    let mut claim = private(crate::credentials::home::tests::github());
+    claim.pinned.hold = hold;
+    let mut state = intercept_state(claim.clone());
+    state.instances.get_mut("web-1").unwrap().github_repos = vec!["o/r".into()];
+    Rig::with_service(tag, port, state, intercept_home(&claim), "github-work", &claim, |s| extra(s.with_notify(|_, _| {})))
+}
+
+fn push_fields() -> String {
+    format!("{}Content-Type: application/x-git-receive-pack-request\r\n", git_basic(GH))
+}
+
+fn push_to(c: &mut Client, path: &str, body: &[u8]) -> Answer {
+    c.call("POST", path, &push_fields(), body)
+}
+
+fn answer_next(service: &Arc<Service>, answer: asks::Answer) -> asks::Request {
+    let r = first_pending(service.asks());
+    service.asks().answer(&r.id, answer).unwrap();
+    r
+}
+
+#[test]
+fn a_tag_push_holds_before_anything_goes_upstream_and_once_answered_goes_as_sent() {
+    let (port, seen) = upstream_server(echo);
+    let rig = pushing("push-tag", port, None);
+    let body = receive_pack_body(&[(ID_A, ID_B, "refs/heads/main"), (ID_ZERO, ID_A, "refs/tags/v1")], &big());
+    let (service, upstream) = (rig.service.clone(), seen.clone());
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        assert!(tool_calls(&upstream).is_empty(), "nothing upstream while held");
+        let p = r.key.presence.clone().unwrap();
+        assert_eq!((p.route.as_str(), p.target.as_str()), ("POST /o/r.git/git-receive-pack", "refs/tags/v1"));
+        assert_eq!((r.key.scope.as_str(), r.key.repo.as_deref()), ("git.push", Some("o/r")));
+        service.asks().answer(&r.id, asks::Answer::Once).unwrap();
+    });
+    let mut c = git_client(&rig);
+    let a = push_to(&mut c, RECEIVE_PACK, &body);
+    approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+    let calls = tool_calls(&seen);
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].1 == body, "the command list and the pack as sent: {} bytes of {}", calls[0].1.len(), body.len());
+    assert!(calls[0].0.contains("\r\nContent-Length: "), "{}", calls[0].0);
+
+    let plain = receive_pack_body(&[(ID_A, ID_B, "refs/heads/main"), (ID_ZERO, ID_A, "refs/heads/new")], b"PACK-plain");
+    assert_eq!(push_to(&mut c, RECEIVE_PACK, &plain).status, 200, "kept alive, a branch push isn't asked");
+    assert!(rig.service.asks().pending().is_empty());
+    assert!(tool_calls(&seen)[1].1 == plain);
+
+    let log = rig.log(2);
+    assert_eq!((log[0]["verdict"].as_str(), log[0]["decided"].as_str()), (Some("allow"), Some("once")), "{}", log[0]);
+    assert_eq!(log[0]["refs"], serde_json::json!(["refs/tags/v1"]));
+    assert!(log[1].get("refs").is_none() && log[1].get("request").is_none(), "{}", log[1]);
+}
+
+#[test]
+fn a_denied_tag_push_is_refused_in_report_status_and_never_sent() {
+    let (port, seen) = upstream_server(echo);
+    let rig = pushing("push-deny", port, None);
+    let body = receive_pack_body(&[(ID_A, ID_B, "refs/heads/main"), (ID_ZERO, ID_A, "refs/tags/v1")], &big());
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || answer_next(&service, asks::Answer::Deny).id);
+    let mut c = git_client(&rig);
+    let a = push_to(&mut c, RECEIVE_PACK, &body);
+    let id = approver.join().unwrap();
+    assert_eq!((a.status, a.header("content-type")), (200, Some(receive_pack::RESULT_TYPE)), "{a:?}");
+    assert!(a.header("connection").is_none(), "the pack drained, kept alive: {}", a.head);
+    let text = reported(&a);
+    let denied = format!("denied for this instance (request {id}) (devsandbox access revoke {id})");
+    assert!(text.contains(&format!("devsandbox: {denied}\n")), "the reason on side-band 2: {text}");
+    assert!(text.contains(&format!("ng refs/tags/v1 {denied}\n")), "{text}");
+    assert!(text.contains(&format!("ng refs/heads/main {}\n", receive_pack::OTHER_REFUSED)), "{text}");
+
+    let a = push_to(&mut c, RECEIVE_PACK, &body);
+    assert!(reported(&a).contains(&format!("ng refs/heads/main {denied}\n")), "a kept deny names no ref: {}", reported(&a));
+    assert!(tool_calls(&seen).is_empty(), "the upstream got nothing");
+    let log = rig.log(2);
+    assert_eq!((log[0]["verdict"].as_str(), log[0]["decided"].as_str(), log[0]["status"].as_u64()), (Some("denied"), Some("deny"), Some(200)));
+    assert_eq!(log[0]["refs"], serde_json::json!(["refs/tags/v1"]));
+    assert_eq!((log[1]["verdict"].as_str(), log[1]["request"].as_str()), (Some("denied"), Some(id.as_str())));
+}
+
+#[test]
+fn an_unanswered_tag_push_is_refused_pending() {
+    let (port, seen) = upstream_server(echo);
+    let rig = pushing("push-timeout", port, Some(1));
+    let body = receive_pack_body(&[(ID_ZERO, ID_A, "refs/tags/v1")], b"PACK-tag");
+    let a = push_to(&mut git_client(&rig), RECEIVE_PACK, &body);
+    assert_eq!(a.status, 200, "{a:?}");
+    let id = first_pending(rig.service.asks()).id;
+    let text = reported(&a);
+    assert!(
+        text.contains(&format!("ng refs/tags/v1 `POST /o/r.git/git-receive-pack` on `refs/tags/v1` (scope `git.push` on `o/r` of credential `github-work`) needs a person's permission each time: request {id} is pending")),
+        "{text}"
+    );
+    assert!(tool_calls(&seen).is_empty());
+    let log = rig.log(1);
+    assert_eq!((log[0]["verdict"].as_str(), log[0]["decided"].as_str()), (Some("pending"), Some("timeout")));
+}
+
+#[test]
+fn a_branch_deletion_asks_and_several_asked_refs_are_asked_in_turn() {
+    let (port, seen) = upstream_server(echo);
+    let rig = pushing("push-delete", port, None);
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || answer_next(&service, asks::Answer::Once).key.presence.unwrap().target);
+    let gone = receive_pack_body(&[(ID_A, ID_ZERO, "refs/heads/gone")], b"");
+    let mut c = git_client(&rig);
+    assert_eq!(push_to(&mut c, RECEIVE_PACK, &gone).status, 200);
+    assert_eq!(approver.join().unwrap(), "refs/heads/gone");
+    assert!(tool_calls(&seen)[0].1 == gone);
+
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || {
+        let first = answer_next(&service, asks::Answer::Once);
+        let second = answer_next(&service, asks::Answer::Once);
+        [first, second].map(|r| r.key.presence.unwrap().target)
+    });
+    let both = receive_pack_body(&[(ID_ZERO, ID_A, "refs/tags/v2"), (ID_B, ID_ZERO, "refs/heads/old")], b"PACK-both");
+    assert_eq!(push_to(&mut c, RECEIVE_PACK, &both).status, 200);
+    assert_eq!(approver.join().unwrap(), ["refs/tags/v2", "refs/heads/old"]);
+    assert!(tool_calls(&seen)[1].1 == both);
+    assert_eq!(rig.log(2)[1]["refs"], serde_json::json!(["refs/tags/v2", "refs/heads/old"]));
+}
+
+#[test]
+fn a_signed_or_unreadable_push_is_refused_before_policy() {
+    let (port, seen) = upstream_server(echo);
+    let rig = pushing("push-unread", port, None);
+    let a = push_to(&mut git_client(&rig), RECEIVE_PACK, receive_pack::tests::SIGNED_PUSH);
+    assert_eq!(a.status, 200, "{a:?}");
+    assert!(reported(&a).contains("ng refs/heads/signed a signed push (`push-cert`) doesn't go through the broker"), "{}", reported(&a));
+
+    let mut broken = receive_pack_body(&[(ID_A, ID_B, "refs/heads/main")], b"");
+    broken.truncate(broken.len() - 4);
+    broken.extend(receive_pack::tests::pkt("nonsense\n"));
+    broken.extend_from_slice(b"0000PACK");
+    let a = push_to(&mut git_client(&rig), RECEIVE_PACK, &broken);
+    assert_eq!(a.status, 200, "{a:?}");
+    assert!(reported(&a).contains("ng refs/heads/main a push whose command list doesn't parse: `nonsense` isn't"), "{}", reported(&a));
+
+    let mut c = git_client(&rig);
+    let a = push_to(&mut c, RECEIVE_PACK, b"0009junk\n0000PACK");
+    assert_eq!((a.status, a.header("content-type")), (400, Some("text/plain; charset=utf-8")), "no report-status negotiated: {a:?}");
+    assert!(reported(&a).contains("a push whose command list doesn't parse"), "{}", reported(&a));
+    assert!(c.closed());
+
+    let a = git_client(&rig).call("POST", RECEIVE_PACK, &format!("{}Content-Encoding: br\r\n", push_fields()), b"0000");
+    assert_eq!(a.status, 400, "{a:?}");
+    assert!(seen.lock().unwrap().iter().all(|(h, _)| !h.contains("receive-pack")), "nothing reached the upstream");
+    assert!(rig.service.asks().pending().is_empty());
+}
+
+#[test]
+fn a_probe_and_a_gzip_push_go_as_sent_and_a_refusal_without_report_status_is_text() {
+    let (port, seen) = upstream_server(echo);
+    let rig = pushing("push-probe", port, None);
+    let mut c = git_client(&rig);
+    assert_eq!(push_to(&mut c, RECEIVE_PACK, b"0000").status, 200);
+    assert_eq!(tool_calls(&seen)[0].1, b"0000");
+
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&receive_pack_body(&[(ID_A, ID_B, "refs/heads/main")], &big())).unwrap();
+    let gzipped = gz.finish().unwrap();
+    let a = c.call("POST", RECEIVE_PACK, &format!("{}Content-Encoding: gzip\r\n", push_fields()), &gzipped);
+    assert_eq!(a.status, 200, "{a:?}");
+    let sent = &tool_calls(&seen)[1];
+    assert!(sent.1 == gzipped && sent.0.contains("\r\nContent-Encoding: gzip\r\n"), "the original bytes, still gzip");
+
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&receive_pack_body(&[(ID_ZERO, ID_A, "refs/tags/v1")], b"PACK")).unwrap();
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || answer_next(&service, asks::Answer::Deny));
+    let a = c.call("POST", RECEIVE_PACK, &format!("{}Content-Encoding: gzip\r\n", push_fields()), &gz.finish().unwrap());
+    approver.join().unwrap();
+    assert!(reported(&a).contains("ng refs/tags/v1 denied for this instance"), "read under gzip: {}", reported(&a));
+
+    let a = push_to(&mut git_client(&rig), "/x/y.git/git-receive-pack", &receive_pack_with(&[(ID_A, ID_B, "refs/heads/main")], "agent=x", b"PACK"));
+    assert_eq!((a.status, a.header("content-type")), (403, Some("text/plain; charset=utf-8")), "{a:?}");
+    assert!(reported(&a).contains("`x/y` is outside the instance's repo fence"), "{}", reported(&a));
+    assert_eq!(tool_calls(&seen).len(), 2);
+}
+
+#[test]
+fn a_refused_push_whose_pack_runs_past_the_drain_bound_is_a_403_and_closes() {
+    let (port, seen) = upstream_server(echo);
+    let rig = pushing_with("push-drain", port, None, |s| s.with_max_push_drain(1024));
+    let mut c = git_client(&rig);
+    let small = receive_pack_body(&[(ID_A, ID_B, "refs/heads/main")], &[b'P'; 1024]);
+    let a = push_to(&mut c, "/x/y.git/git-receive-pack", &small);
+    assert_eq!(a.status, 200, "within the bound: {a:?}");
+    let body = receive_pack_body(&[(ID_A, ID_B, "refs/heads/main")], &big());
+    let head = format!("POST /x/y.git/git-receive-pack HTTP/1.1\r\nHost: github.com\r\n{}Content-Length: {}\r\n\r\n", push_fields(), body.len());
+    c.write(head.as_bytes());
+    c.write(&body[..64 * 1024]);
+    let a = c.read();
+    assert_eq!((a.status, a.header("connection")), (403, Some("close")), "{a:?}");
+    assert!(reported(&a).contains("`x/y` is outside the instance's repo fence"), "{}", reported(&a));
+    assert!(tool_calls(&seen).is_empty());
+}
+
+fn slow_upstream(signal_at: usize) -> (u16, Arc<Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>) {
+    let config = upstream_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let got: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let record = got.clone();
+    thread::spawn(move || {
+        for tcp in listener.incoming() {
+            let Ok(tcp) = tcp else { return };
+            tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut conn = BufReader::new(StreamOwned::new(ServerConnection::new(config.clone()).unwrap(), tcp));
+            let Ok(Some(raw)) = head::read_raw_head(&mut conn) else { continue };
+            let parsed = head::parse_head(&raw).unwrap();
+            let raw = String::from_utf8(raw).unwrap();
+            let mut body = BodyReader::new(&mut conn, parsed.framing);
+            let reply = if raw.contains("git-receive-pack") {
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    let n = body.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    let mut got = record.lock().unwrap();
+                    let before = got.len();
+                    got.extend_from_slice(&buf[..n]);
+                    if before < signal_at && got.len() >= signal_at {
+                        let _ = tx.send(());
+                    }
+                    drop(got);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()
+            } else {
+                let mut rest = Vec::new();
+                body.read_to_end(&mut rest).unwrap();
+                github_api(&raw, &rest)
+            };
+            let tls = conn.get_mut();
+            tls.write_all(&reply).unwrap();
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+        }
+    });
+    (port, got, rx)
+}
+
+#[test]
+fn a_pushs_pack_streams_to_a_slow_upstream_once_its_command_list_is_decided() {
+    let body = receive_pack_body(&[(ID_A, ID_B, "refs/heads/main")], &big());
+    let first = 256 * 1024;
+    let (port, got, early) = slow_upstream(first);
+    let rig = pushing("push-stream", port, None);
+    let mut c = git_client(&rig);
+    c.write(format!("POST {RECEIVE_PACK} HTTP/1.1\r\nHost: github.com\r\n{}Transfer-Encoding: chunked\r\n\r\n", push_fields()).as_bytes());
+    let chunk = |c: &mut Client, part: &[u8]| {
+        c.write(format!("{:x}\r\n", part.len()).as_bytes());
+        c.write(part);
+        c.write(b"\r\n");
+    };
+    chunk(&mut c, &body[..first]);
+    early.recv_timeout(Duration::from_secs(10)).expect("the upstream reads the pack before the tool has sent it all");
+    for part in body[first..].chunks(100_000) {
+        chunk(&mut c, part);
+    }
+    c.write(b"0\r\n\r\n");
+    let a = c.read();
+    assert_eq!((a.status, a.body.as_slice()), (200, &b"ok"[..]), "{a:?}");
+    assert!(*got.lock().unwrap() == body, "{} bytes of {}", got.lock().unwrap().len(), body.len());
+}
+
+#[test]
+fn a_placed_push_is_asked_on_its_placer_and_its_body_relayed_after_the_placers_100_continue() {
+    let (port, seen) = upstream_server(echo);
+    let (placer, placing) = github_placer("placer-push-ask", port);
+    let rig = github_worker("worker-push-ask", port, instance::ClaimState::Granted, Some(in_process(placer.service.clone(), placing)));
+    let body = receive_pack_body(&[(ID_ZERO, ID_A, "refs/tags/v1")], &big());
+    let expecting = format!(
+        "POST {RECEIVE_PACK} HTTP/1.1\r\nHost: github.com\r\n{}Content-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+        push_fields(),
+        body.len()
+    );
+    let (service, worker) = (placer.service.clone(), rig.service.clone());
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        assert!(worker.asks().pending().is_empty(), "the worker never asks");
+        assert_eq!((r.instance.as_str(), r.key.instance_id.as_str()), ("box/web-2", PLACEMENT));
+        assert_eq!(r.key.presence.as_ref().unwrap().target, "refs/tags/v1");
+        service.asks().answer(&r.id, asks::Answer::Once).unwrap();
+    });
+    let mut c = git_client(&rig);
+    c.write(expecting.as_bytes());
+    assert_eq!(c.read().status, 100, "the placer's, before it reads the command list");
+    c.write(&body);
+    let a = c.read();
+    approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+    assert!(tool_calls(&seen)[0].1 == body, "sent intact from the placer");
+
+    let service = placer.service.clone();
+    let approver = thread::spawn(move || answer_next(&service, asks::Answer::Deny));
+    let mut c = git_client(&rig);
+    c.write(expecting.as_bytes());
+    assert_eq!(c.read().status, 100);
+    c.write(&body);
+    let a = c.read();
+    approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+    assert!(reported(&a).contains("ng refs/tags/v1 denied for this instance"), "{}", reported(&a));
+    assert_eq!(tool_calls(&seen).len(), 1);
+
+    let placer_log = placer.log(2);
+    assert_eq!(placer_log[0]["refs"], serde_json::json!(["refs/tags/v1"]));
+    assert_eq!((placer_log[1]["verdict"].as_str(), placer_log[1]["decided"].as_str()), (Some("denied"), Some("deny")));
+    let worker_log = rig.log(2);
+    assert!(worker_log.iter().all(|l| l["verdict"] == "relayed" && l.get("refs").is_none()), "{worker_log:?}");
+}
+
+fn git_upstream(root: PathBuf) -> u16 {
+    let config = upstream_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for tcp in listener.incoming() {
+            let Ok(tcp) = tcp else { return };
+            let (config, root) = (config.clone(), root.clone());
+            thread::spawn(move || {
+                tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                let mut conn = BufReader::new(StreamOwned::new(ServerConnection::new(config).unwrap(), tcp));
+                let Ok(Some(raw)) = head::read_raw_head(&mut conn) else { return };
+                let parsed = head::parse_head(&raw).unwrap();
+                if parsed.expect_continue {
+                    conn.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                }
+                let mut body = Vec::new();
+                BodyReader::new(&mut conn, parsed.framing).read_to_end(&mut body).unwrap();
+                let reply = match parsed.target.path().contains(".git/") {
+                    true => receive_pack::tests::backend(&root, &parsed, &body, &[]),
+                    false => github_api(&String::from_utf8(raw).unwrap(), &body),
+                };
+                let tls = conn.get_mut();
+                tls.write_all(&reply).unwrap();
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            });
+        }
+    });
+    port
+}
+
+fn connect_proxy(service: Arc<Service>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for tcp in listener.incoming() {
+            let Ok(tcp) = tcp else { return };
+            let service = service.clone();
+            thread::spawn(move || {
+                let mut from_git = BufReader::new(tcp.try_clone().unwrap());
+                let mut line = String::new();
+                while from_git.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    line.clear();
+                }
+                (&tcp).write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+                let (ours, theirs) = UnixStream::pair().unwrap();
+                thread::spawn(move || service.serve(&caller(), ProxyHeader::Intercept { host: "github.com".into(), port: 443 }, theirs));
+                let mut to_broker = ours.try_clone().unwrap();
+                let up = thread::spawn(move || {
+                    let _ = std::io::copy(&mut from_git, &mut to_broker);
+                    let _ = to_broker.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut &ours, &mut &tcp);
+                let _ = tcp.shutdown(std::net::Shutdown::Write);
+                let _ = up.join();
+            });
+        }
+    });
+    port
+}
+
+fn git_via(work: &std::path::Path, proxy: u16, ca: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(work)
+        .args(["-c", &format!("http.proxy=http://127.0.0.1:{proxy}"), "-c", &format!("http.sslCAInfo={}", ca.display())])
+        .args(["-c", "http.version=HTTP/1.1", "-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for v in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] {
+        cmd.env_remove(v);
+    }
+    for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_SSL_NO_VERIFY", "GIT_SSL_CAINFO", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_ASKPASS", "SSH_ASKPASS"] {
+        cmd.env_remove(v);
+    }
+    cmd.output().unwrap()
+}
+
+struct RealGit {
+    root: PathBuf,
+    work: PathBuf,
+    rig: Rig,
+    proxy: u16,
+    ca: PathBuf,
+    url: String,
+}
+
+impl RealGit {
+    fn new(tag: &str, hold: Option<u32>) -> RealGit {
+        use crate::broker::receive_pack::tests::{bare, ok, pseudo_random, temp};
+        let root = temp(tag);
+        std::fs::create_dir_all(root.join("o")).unwrap();
+        bare(&root.join("o"), "r.git", "sha1");
+        let work = root.join("work");
+        ok(&root, &["init", "-q", "work"]);
+        std::fs::write(work.join("big"), pseudo_random(8000)).unwrap();
+        ok(&work, &["add", "big"]);
+        ok(&work, &["commit", "-q", "-m", "a"]);
+
+        let rig = pushing(tag, git_upstream(root.clone()), hold);
+        let mut ca = MemberCa::load_or_create(&rig.dir.join("data")).unwrap();
+        ca.ensure_hosts(&BTreeSet::from(["github.com".to_string()])).unwrap();
+        let ca_file = root.join("ca.pem");
+        std::fs::write(&ca_file, ca.cert_pem().unwrap()).unwrap();
+        let proxy = connect_proxy(rig.service.clone());
+        let url = format!("https://x-access-token:{GH}@github.com/o/r.git");
+        RealGit { root, work, rig, proxy, ca: ca_file, url }
+    }
+
+    fn push(&self, args: &[&str]) -> std::process::Output {
+        git_via(&self.work, self.proxy, &self.ca, &[&["push"], args].concat())
+    }
+
+    fn refs(&self) -> String {
+        crate::broker::receive_pack::tests::ok(&self.root.join("o/r.git"), &["for-each-ref", "--format=%(refname)"])
+    }
+}
+
+impl Drop for RealGit {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn real_git_pushes_a_tag_once_approved_and_prints_a_refused_ones_reason() {
+    let git = RealGit::new("push-real-git", None);
+    let RealGit { work, rig, url, .. } = &git;
+    let ok = crate::broker::receive_pack::tests::ok;
+    ok(work, &["tag", "v1"]);
+    ok(work, &["tag", "v2"]);
+
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || answer_next(&service, asks::Answer::Once).key.presence.unwrap().target);
+    let out = git_via(work, git.proxy, &git.ca, &["-c", "http.postBuffer=1024", "push", url, "HEAD:refs/heads/main", "v1"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(approver.join().unwrap(), "refs/tags/v1");
+    assert_eq!(git.refs(), "refs/heads/main\nrefs/tags/v1");
+
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || answer_next(&service, asks::Answer::Deny).id);
+    let out = git.push(&[url, "v2"]);
+    let id = approver.join().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains(&format!(" ! [remote rejected] v2 -> v2 (denied for this instance (request {id})")), "{stderr}");
+    assert!(stderr.contains("remote: devsandbox: denied for this instance"), "{stderr}");
+    assert_eq!(git.refs(), "refs/heads/main\nrefs/tags/v1", "nothing of the refused push reached the repo");
+}
+
+#[test]
+fn real_git_prints_a_long_refs_pending_refusal_with_its_do_in_full() {
+    let git = RealGit::new("push-real-long", Some(1));
+    let tag = (0..8).map(|i| format!("part{i}-{}", "x".repeat(40))).collect::<Vec<_>>().join("/");
+    crate::broker::receive_pack::tests::ok(&git.work, &["tag", &tag]);
+    let out = git.push(&[&git.url, &tag]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    let id = first_pending(git.rig.service.asks()).id;
+    let todo = format!("(devsbd access wait {id}, then retry; on the host: devsandbox access approve {id})");
+    let rejected = stderr.lines().find(|l| l.contains("[remote rejected]")).unwrap_or_else(|| panic!("{stderr}"));
+    assert!(rejected.ends_with(&format!("{todo})")) && rejected.contains("…"), "the reason cut, its `do` whole: {rejected}");
+    let remote = stderr.lines().find(|l| l.starts_with("remote: devsandbox: ")).unwrap_or_else(|| panic!("{stderr}"));
+    assert!(remote.contains(&format!("on `refs/tags/{tag}`")) && remote.trim_end().ends_with(&todo), "channel 2 whole: {remote}");
+    assert_eq!(git.refs(), "");
+}
+
+#[test]
+fn a_decided_refusal_whose_pack_cant_be_drained_still_leaves_its_access_log_line() {
+    let (port, seen) = upstream_server(echo);
+    let rig = pushing("push-hangup", port, None);
+    let body = receive_pack_body(&[(ID_ZERO, ID_A, "refs/tags/v1")], &big());
+    let mut c = git_client(&rig);
+    c.write(format!("POST {RECEIVE_PACK} HTTP/1.1\r\nHost: github.com\r\n{}Content-Length: {}\r\n\r\n", push_fields(), body.len()).as_bytes());
+    c.write(&body[..64 * 1024]);
+    let held = first_pending(rig.service.asks());
+    drop(c);
+    rig.service.asks().answer(&held.id, asks::Answer::Deny).unwrap();
+    let log = rig.log(1);
+    let l = &log[0];
+    assert_eq!((l["verdict"].as_str(), l["decided"].as_str(), l["status"].as_u64()), (Some("denied"), Some("deny"), Some(0)), "{l}");
+    assert!(l["reason"].as_str().unwrap().contains("unanswered, its pack's drain failed"), "{l}");
+    assert_eq!(l["refs"], serde_json::json!(["refs/tags/v1"]));
+    assert!(tool_calls(&seen).is_empty());
+}
+
+#[test]
+fn a_placed_push_held_on_several_asks_outlasts_the_workers_answer_wait() {
+    let (port, seen) = upstream_server(echo);
+    let (placer, placing) = github_placer("placer-push-slow", port);
+    let relay = in_process(placer.service.clone(), placing);
+    let wait = Duration::from_secs(1);
+    let rig = github_worker_with("worker-push-slow", port, instance::ClaimState::Granted, Some(relay), |s| s.with_answer_wait(wait));
+    let body = receive_pack_body(&[(ID_ZERO, ID_A, "refs/tags/v1"), (ID_B, ID_ZERO, "refs/heads/old")], &big());
+    let service = placer.service.clone();
+    let approver = thread::spawn(move || {
+        for _ in 0..2 {
+            let r = first_pending(service.asks());
+            thread::sleep(Duration::from_millis(800));
+            service.asks().answer(&r.id, asks::Answer::Once).unwrap();
+        }
+    });
+    let started = std::time::Instant::now();
+    let a = push_to(&mut git_client(&rig), RECEIVE_PACK, &body);
+    approver.join().unwrap();
+    assert!(started.elapsed() > wait, "{:?}", started.elapsed());
+    assert_eq!(a.status, 200, "the worker's write and read wait on the placer's holds untimed: {a:?}");
+    assert!(tool_calls(&seen)[0].1 == body);
 }

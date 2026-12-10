@@ -782,9 +782,19 @@ is frozen: no new work on it.
   → [images and features](architecture/instances/images-and-features.md#credential-claims),
   [ca](architecture/credentials/ca.md#trust-in-containers);
   `credentials::instance::plan`, `commands::run::claims::wire`
-- Permission requests: a push's `presence` ref forms (`refs/tags/*`,
-  branch deletions) pass unasked, as receive-pack's commands aren't read
-  ([credentials](plans/active/credentials.md) step 1). An answer is
+- Permission requests: on a claim with `presence` ref forms (gh's), a
+  signed push (`git push --signed`, a `push-cert`) is refused, so is a
+  push of more than 10,000 refs or a command list over 4 MiB (a large
+  `git push --mirror` or `--tags`), and a push refused once its command
+  list is read whose pack runs past 128 MiB gets the refusal as git's
+  text with its own status (`403`, `400` for a command list that
+  doesn't parse), not a per-ref reason. A push held for its asks keeps
+  its command list (git's is about 100 bytes a ref, at most 4 MiB) in
+  memory while it waits; an instance holds at most as many calls as its
+  bridge's 128 broker handler slots. A placed instance's worker waits on
+  its placer's answer with no timeout of its own until the answer
+  starts (a push asking for several refs is held for each in turn):
+  only the placer's holds and the link's end bound it. An answer is
   kept for `devsbd access wait` in the daemon's memory only, so a wait
   started on the successor after the request was answered says
   `unknown` (the retried call still gets its grant). A held call keeps one of its bridge's 128
@@ -804,8 +814,10 @@ is frozen: no new work on it.
   renamed again is called by its previous name until the cached answer
   expires (1 h). Pushes in the fence get no branch
   or tag rules (not planned: GitHub's branch protection binds every
-  client), and a push refused for its scope or fence is a `403` at
-  `info/refs` with the reason as text, never a per-ref `report-status`.
+  client), and a push refused for its scope or fence at `info/refs`
+  is a `403` with the reason as text; only on a claim with `presence`
+  ref forms is one refused at its `git-receive-pack` request a per-ref
+  `report-status`.
   LFS transfer handles live in the
   daemon's memory (a placed instance's in its placer's): a daemon restart
   between a batch and its transfers answers them 404, and git-lfs must
@@ -816,8 +828,8 @@ is frozen: no new work on it.
   endpoints a claim could mark (no claim field). A credential marked
   broken notifies no approver (approvers aren't planned). Policy reads no
   request body beyond an LFS batch's `operation`, a GraphQL request's
-  document, a presence route's target or `draft`, and a pull request's
-  or fork's creation body, and token-shaped response headers aren't stripped: only the injected value is masked. One
+  document, a presence route's target or `draft`, a push's command list,
+  and a pull request's or fork's creation body, and token-shaped response headers aren't stripped: only the injected value is masked. One
   upstream connection per call, no pooling. `access.log` shows nowhere
   (no dashboard view, nor in `access ls`).
   → [broker](architecture/credentials/broker.md); `broker::policy::decide`,

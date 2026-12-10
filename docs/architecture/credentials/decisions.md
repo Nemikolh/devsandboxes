@@ -8,8 +8,9 @@ claim's auth hosts and unscoped routes are refused, why provider claims
 ship in devsandbox, how a sandbox's own login is brokered, why a placed
 sandbox's home is the member that placed it, where its logins run,
 which of its calls that member decides, how
-permission requests outlive their daemon, and which WebSockets the
-broker switches, each with why and what was rejected.
+permission requests outlive their daemon, which WebSockets the
+broker switches, and how a push's refs are asked and refused, each
+with why and what was rejected.
 
 ## The bridge is the identity
 
@@ -760,7 +761,9 @@ body's total reading time.
   body streams over `CRED` instead of being read whole, since a push or
   an upload has no bound the worker could hold, and the tool's `Expect:
   100-continue` reaches the placer, whose policy decides whether a body
-  is wanted, so a refused push is never sent. A stream relayed for a
+  is wanted, so a push refused at its head is never sent (one read to
+  its command list first is the placer's to read:
+  [Pushes read to their command list](#pushes-read-to-their-command-list)). A stream relayed for a
   sandbox is a link's, shared with every other placed instance, so a
   sandbox gets a cap of them and a slow body a total deadline (counting
   reading time only, as an ask's hold may be long); a command in a
@@ -771,8 +774,9 @@ body's total reading time.
   placer up to be said); deciding the fences on the worker (the repo
   fence's ids and the org fence's slugs resolve with the credential, which
   only the placer holds); reading a GraphQL or presence body on the
-  worker for policy (the placer reads it again, and a placed claim's
-  call is the placer's whatever it holds).
+  worker for policy, a push's command list included (the placer reads
+  it again, and a placed claim's call is the placer's whatever it
+  holds).
 - Code: `broker::policy::on_placer`, `broker::policy::read_sources`,
   `broker::serve::Service::request`, `broker::serve::Service::relay`,
   `broker::placed::send_body`, `serve::fleet::cred_call::claim_upstream`
@@ -1002,3 +1006,49 @@ base-URL mode) is refused at its head as before.
   `broker::upstream::Upstream::upgrade`, `broker::serve::Service::switched`,
   `broker::websocket::pump`, `broker::websocket::MAX_SESSION`,
   `broker::websocket::Plain`, `broker::serve::Service::relay`
+
+## Pushes read to their command list
+
+On a claim with `presence` ref forms, a push's receive-pack request is
+read before policy through its command list and no further: each
+command's ref is a presence target, asked as the REST ref writers'
+targets are, and the pack waits unread on the connection while the push
+is held. Once let through, the upstream gets the bytes read as they came
+and the rest of the body streamed behind them, in the request's own
+framing and encoding: a gzip body is decoded only to read it, never
+re-encoded. A push refused once its command list is read is answered in
+`report-status` when it negotiated it, after its pack is read and
+dropped up to a bound (128 MiB); past the bound, or without
+`report-status`, it is refused as before, git's text with its own
+status, the connection closed unless the body was read to its end. One refused ref refuses the whole push, every other
+ref marked so. A signed push is refused there, and so is a request
+that doesn't parse to receive-pack's grammar.
+
+- Why: git moves tags and deletes branches by push as often as by gh's
+  API, and a presence rule that only the API path honored would be
+  skipped by a plain `git push --tags`. The commands come before the
+  pack, so reading them costs a few bytes and holds nothing large; a
+  pack held whole would be memory a sandbox chooses, and git's push
+  needs no replay. Keeping the bytes as they came sends upstream
+  exactly what git sent. `report-status` is git's own way to refuse a
+  ref: git prints the reason on each ref and its push fails cleanly,
+  where an early `403` mid-upload reads as "the remote end hung up"; it
+  needs the request read to its end, so the drain is bounded, a larger
+  push costing the nicer message only. Letting the other refs through
+  would mean rewriting the command list git sent, and a partial push
+  surprises more than a refused one. A signed push's certificate signs the
+  commands: the broker can't change what reaches the upstream under it,
+  and a push the broker reads differently from receive-pack could slip
+  a ref by.
+- Rejected: reading the whole body (a pack has no bound the broker
+  could hold); asking once per push for all its refs (a presence answer
+  covers one target, as on the API); answering a refusal `403` before
+  the pack (git hides the reason behind a hung-up connection); deciding
+  a push's head before reading its commands to refuse a fence or scope
+  without the body (two decisions per push, and those refusals come at
+  `info/refs` before git sends a push anyway); re-encoding a decoded
+  gzip body (git never gzips a push, and sending the bytes as they came
+  needs no second encoder).
+- Code: `broker::presence::reads_push`, `broker::presence::push`,
+  `broker::serve::push_body`, `broker::serve::Service::refuse_push`,
+  `broker::receive_pack::parse`, `broker::receive_pack::report`

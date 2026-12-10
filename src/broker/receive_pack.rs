@@ -25,7 +25,9 @@
 //! [`report`] answers every command `ng`, as one refused ref refuses the
 //! push: `unpack ok`, an `ng <ref> <reason>` per command, a flush; inside
 //! side-band channel 1 when negotiated, after the reason on channel 2,
-//! which git prints as `remote: …`. `ng` lines read the same under
+//! which git prints as `remote: …`. An `ng` reason is one line of at most
+//! [`MAX_REASON`] bytes, the reason cut before its `do`; channel 2 carries
+//! both uncut. `ng` lines read the same under
 //! `report-status-v2`, which only adds options to `ok` lines.
 
 use std::fmt;
@@ -350,11 +352,17 @@ fn printable(bytes: &[u8]) -> String {
     if bytes.len() > SHOWN { format!("{s}…") } else { s }
 }
 
-pub fn report(caps: &Capabilities, commands: &[Command], refused: Option<&str>, reason: &str) -> Option<Vec<u8>> {
+pub fn report(
+    caps: &Capabilities,
+    commands: &[Command],
+    refused: Option<&str>,
+    reason: &str,
+    todo: Option<&str>,
+) -> Option<Vec<u8>> {
     if !(caps.report_status || caps.report_status_v2) || commands.is_empty() {
         return None;
     }
-    let reason = one_line(reason);
+    let (full, reason) = ng_reason(reason, todo);
     let mut status = Vec::new();
     pkt_line(&mut status, b"unpack ok\n");
     for c in commands {
@@ -367,7 +375,7 @@ pub fn report(caps: &Capabilities, commands: &[Command], refused: Option<&str>, 
     status.extend_from_slice(FLUSH);
     let Some(max) = caps.band_max() else { return Some(status) };
     let mut out = Vec::new();
-    band(&mut out, 2, format!("devsandbox: {reason}\n").as_bytes(), max);
+    band(&mut out, 2, format!("devsandbox: {full}\n").as_bytes(), max);
     band(&mut out, 1, &status, max);
     out.extend_from_slice(FLUSH);
     Some(out)
@@ -387,17 +395,36 @@ pub fn response(report: &[u8], close: bool) -> Vec<u8> {
     out
 }
 
-fn one_line(reason: &str) -> String {
-    let flat: String = reason.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let flat = flat.trim();
-    let mut end = flat.len().min(MAX_REASON);
-    while !flat.is_char_boundary(end) {
+const CUT: &str = "…";
+
+fn ng_reason(reason: &str, todo: Option<&str>) -> (String, String) {
+    let reason = match flat(reason) {
+        r if r.is_empty() => "refused".to_string(),
+        r => r,
+    };
+    let tail = todo.map(flat).filter(|t| !t.is_empty()).map(|t| format!(" ({t})")).unwrap_or_default();
+    let full = format!("{reason}{tail}");
+    let short = match full.len() <= MAX_REASON {
+        true => full.clone(),
+        false if !tail.is_empty() && tail.len() + CUT.len() < MAX_REASON => {
+            format!("{}{CUT}{tail}", cut(&reason, MAX_REASON - tail.len() - CUT.len()))
+        }
+        false => cut(&full, MAX_REASON).to_string(),
+    };
+    (full, short)
+}
+
+fn flat(s: &str) -> String {
+    let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    flat.trim().to_string()
+}
+
+fn cut(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
         end -= 1;
     }
-    match flat[..end].trim_end() {
-        "" => "refused".to_string(),
-        s => s.to_string(),
-    }
+    s[..end].trim_end()
 }
 
 fn band(out: &mut Vec<u8>, channel: u8, data: &[u8], max: usize) {
@@ -416,4 +443,4 @@ fn pkt_line(out: &mut Vec<u8>, data: &[u8]) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

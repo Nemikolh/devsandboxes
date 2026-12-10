@@ -1,5 +1,7 @@
 //! Body framing both ways: [`BodyReader`] yields a request body as its
-//! head's [`Framing`] delimits it, leaving the reader at the next request;
+//! head's [`Framing`] delimits it, leaving the reader at the next request,
+//! or stops mid-body ([`BodyReader::rest`]) to go on later
+//! ([`BodyReader::resume`]: a push's pack after its command list);
 //! [`ChunkedWriter`] frames a body chunked: a response's whose length
 //! changes on the way (decoded, rewritten), a chunked request's relayed to
 //! the member that placed its instance (`super::placed`).
@@ -32,6 +34,15 @@ pub struct BodyReader<R> {
     state: State,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rest(State);
+
+impl Rest {
+    pub fn is_done(self) -> bool {
+        self.0 == State::Done
+    }
+}
+
 impl<R: BufRead> BodyReader<R> {
     pub fn new(inner: R, framing: Framing) -> Self {
         let state = match framing {
@@ -40,6 +51,14 @@ impl<R: BufRead> BodyReader<R> {
             Framing::Chunked => State::ChunkSize,
         };
         BodyReader { inner, state }
+    }
+
+    pub fn resume(inner: R, rest: Rest) -> Self {
+        BodyReader { inner, state: rest.0 }
+    }
+
+    pub fn rest(&self) -> Rest {
+        Rest(self.state)
     }
 
     pub fn is_done(&self) -> bool {
@@ -208,6 +227,25 @@ mod tests {
     fn refused(raw: &[u8]) -> HttpError {
         let e = body(raw, Framing::Chunked).unwrap_err();
         refusal(&e).cloned().unwrap_or_else(|| panic!("{raw:?}: {e}"))
+    }
+
+    #[test]
+    fn a_reader_stopped_mid_chunk_resumes_where_it_stopped() {
+        let raw: &[u8] = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\nGET";
+        let mut conn = io::BufReader::with_capacity(MID_BUFFER_BOUNDARIES, raw);
+        let mut r = BodyReader::new(&mut conn, Framing::Chunked);
+        let mut first = [0u8; 7];
+        r.read_exact(&mut first).unwrap();
+        let rest = r.rest();
+        assert!(!rest.is_done());
+        let mut out = first.to_vec();
+        let mut r = BodyReader::resume(&mut conn, rest);
+        r.read_to_end(&mut out).unwrap();
+        assert!(r.rest().is_done());
+        assert_eq!(out, b"hello world");
+        let mut next = Vec::new();
+        conn.read_to_end(&mut next).unwrap();
+        assert_eq!(next, b"GET");
     }
 
     #[test]

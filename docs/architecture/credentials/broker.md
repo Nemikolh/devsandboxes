@@ -26,7 +26,7 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 `Sources`, `Outcome`, `Action`, `Injection`, `Phantom`, `inject`,
 `strip`, `fence_of`, `fence_for`, `graphql_scopes`, `check_org`,
 `OrgList`, `secrets`, `refresh_holder`), `src/broker/presence.rs` (`reads_body`, `http`,
-`mutation`, `Named`), `src/broker/receive_pack.rs` (`parse`, `Push`,
+`mutation`, `reads_push`, `push`, `Named`), `src/broker/receive_pack.rs` (`parse`, `Push`,
 `Command::op`, `report`, `response`), `src/broker/github.rs`
 (`Fence`, `Live`, `Lookup::release_tag`, `Lookup::ref_name`, `Lookup::pull_head`, `Lookup::parent`), `src/broker/orgs.rs` (`place`, `allowed`, `Lookup`,
 `Live`, `Cache`, `Https`), `src/broker/graphql.rs` (`decode`, `parse`,
@@ -109,7 +109,9 @@ LFS transfers, not calls: `Service::lfs_request` serves them
    [GraphQL](#graphql)), a presence route's that names its target in
    its body (`presence_body`, [Presence](#presence)) and a fenced
    claim's pull request or fork creation (`policy::reads_placed_body`,
-   read the same way: [The repo fence](#the-repo-fence)), then
+   read the same way: [The repo fence](#the-repo-fence)); a push's
+   receive-pack request is read through its command list only, its pack
+   left unread (`push_body`, [Presence](#presence)); then
    `policy::decide`.
 4. A refusal is answered; an uninjected, injected or outside call is
    forwarded (below), a relayed one sent to the member that placed the
@@ -118,9 +120,10 @@ LFS transfers, not calls: `Service::lfs_request` serves them
 Keep-alive holds both ways per request: the connection stays open when
 the request asked for it and its body was read to its end. A refusal
 leaves an unread body behind, so it closes the connection unless the
-request had none. `Expect: 100-continue` is answered only once policy let
-the call through; a refused one gets the refusal instead, and the body is
-never read. A WebSocket handshake's connection is never kept: it is
+request had none, or it was a push refused in `report-status`, its pack
+drained ([Presence](#presence)). `Expect: 100-continue` is answered only
+once policy let the call through, or before a body read for policy; a
+refused one gets the refusal instead, and the body is never read. A WebSocket handshake's connection is never kept: it is
 switched or closed.
 
 A drain (`Broker::drain`, the daemon's lame duck:
@@ -790,6 +793,48 @@ target is one `AskKey` with `presence` (`asks::PresenceAt`: the call's
 call's scope and repo, asked after the call's scope asks; a mutation
 naming several repos asks per repo.
 
+A push moves refs too: on a claim with `ref` entries
+(`presence::reads_push`), a `POST …/git-receive-pack`'s body is read
+before policy through its command list only (`serve::push_body`,
+`receive_pack::parse`: after the `100 Continue` it asked for, chunked
+framing undone, a `gzip` body decoded on the way, any other
+`Content-Encoding` a `400`), the bytes read kept as they came. Each
+command is a ref target (`presence::push`: its ref, its operation by
+`Command::op`, create, update or delete), asked as a `git/refs` route's
+is, under the route `POST <path>`: a tag push and a branch deletion ask,
+a branch push doesn't, and a push moving several asked refs asks for each
+in turn. Nothing goes upstream while it's held; the pack waits unread on
+the connection. Once let through, the upstream gets the bytes kept and
+then the rest of the body as it streams in, in the request's own framing
+and `Content-Encoding`. The probe git sends before a chunked push (a
+lone flush) has no command and passes as any push. The worker of a placed
+instance never reads it: the placer does, as its own instance's call
+([Placed instances](#placed-instances)).
+
+A push refused once its command list is read (a presence ask denied, run
+out or released, a kept deny, a `push-cert`, which is refused, a command
+list that doesn't parse, or any refusal policy makes on the request: its
+scope, its fence) is answered in `report-status` when the push
+negotiated `report-status` or `report-status-v2`
+(`serve::Service::refuse_push`): the rest of its body is read and
+dropped, at most `serve::MAX_PUSH_DRAIN` (128 MiB), then a `200` of
+`application/x-git-receive-pack-result` (`receive_pack::response`) says
+`unpack ok` and `ng <ref> <reason>` for every command, the refused ref's
+with the refusal's reason and `do` in at most `receive_pack::MAX_REASON`
+(400) bytes, the reason cut before the `do`, the others' "another ref
+of this push was refused" (`receive_pack::report`; under side-band the
+reason and `do` whole on channel 2 first, which git prints as
+`remote: devsandbox: …`). git prints
+`! [remote rejected] <ref> (<reason>)` per ref. One refused ref refuses
+the push; a refusal no ask names (a kept deny, a scope) gives every ref
+the reason. Past the drain bound, or with no `report-status` negotiated,
+the refusal is git's text with its own status (`403`, `400` for a
+request that doesn't parse) and the connection closes unless the body
+was read to its end. A decided refusal whose pack can't be drained (the tool
+hung up, its body cut) answers nothing and still leaves its
+`access.log` line, `status` 0. Refusals at `info/refs` (a scope or fence
+before git sends anything) stay a `403` with the reason as text.
+
 ## The call
 
 `Service::forward` builds the upstream request: `https://<upstream><path>`
@@ -1452,7 +1497,8 @@ handles and their `access.log`. Its worker's broker keeps none of it
   browser and `Host` guards and the listener check
   (`Service::lfs_request`, [git](git.md#lfs)). For a
   placed instance's claim no body is read before policy (a GraphQL
-  document, an LFS batch, a presence or fork body alike): the worker runs
+  document, an LFS batch, a presence or fork body, a push's command
+  list alike): the worker runs
   policy's steps to the phantom on the head alone, the same steps a local
   instance's call runs, so the leak checks hold there and a call with its
   phantom in an inject slot is never sent upstream from the worker. A
@@ -1494,10 +1540,15 @@ handles and their `access.log`. Its worker's broker keeps none of it
   refused on the worker and the stream reset; a placer that stops
   reading it is answered from what it sent. Then the worker half-closes
   the stream and the placer's answer is streamed to the tool as it
-  comes, each read and write within `placed::ANSWER_WAIT`
-  (`claim::MAX_HOLD_SECS` and the upstream's idle bound,
-  `upstream::IDLE`: an ask's or a login request's hold, then the
-  upstream's wait); the connection closes after it.
+  comes. Until the placer's final answer starts the worker writes the
+  body and reads (a `100 Continue` included) with no timeout of its
+  own: the placer may hold the call for several asks in turn, and
+  a held push's pack isn't read until it decides, so the worker's write
+  waits on it; the placer's holds and the stream's end with its link
+  bound that. The relayed head's write and each read once the answer
+  has started are within `placed::ANSWER_WAIT` (`claim::MAX_HOLD_SECS`
+  and the upstream's idle bound, `upstream::IDLE`); the connection
+  closes after it.
 - **The placer down**: one it can't reach (no link nor route, a stream cut
   before its answer, nothing answered), or whose broker isn't up yet (its
   `ok: false` marked `retry`), is a `503` with `Retry-After: 30`
@@ -1858,7 +1909,8 @@ call sent to its placer ([Placed instances](#placed-instances)); for kind `packa
 request, `hit`, `stored`, `peer`, `missed`, `passed`), `reason`, `status`, `phantom` (`own`, `other-claim`,
 `foreign`), `refreshed: true` when the call renewed the token, and for a
 held call `request` (its id) and `decided` (`once`, `instance`,
-`always`, `deny`, `timeout`, `drain`). A switched WebSocket's line is
+`always`, `deny`, `timeout`, `drain`), and for a push `refs`: the refs
+its presence asks named. A switched WebSocket's line is
 written when it opens (status `101`), nothing at its close. An
 intercepted connection closed before any
 request (not intercepted, no TLS, a failed handshake) leaves a line

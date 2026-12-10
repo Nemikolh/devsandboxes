@@ -36,6 +36,8 @@ pub struct Line {
     pub request: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decided: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
 }
 
 pub struct Audit {

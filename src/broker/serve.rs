@@ -17,7 +17,11 @@
 //! injected batch's response has its transfers put behind handles on the
 //! instance's LFS listener ([`super::lfs`]), whose connections this serves
 //! too: each request's handle forwarded to its stored `href` with its
-//! stored header. A brokered claim's token exchange ([`Action::Exchange`])
+//! stored header. A push to a claim with `presence` ref forms is read
+//! through its command list before policy ([`super::receive_pack`]), the
+//! bytes read sent ahead of the pack streamed after the decision; a
+//! refusal past that read answers `report-status` once the pack is
+//! drained, up to [`MAX_PUSH_DRAIN`]. A brokered claim's token exchange ([`Action::Exchange`])
 //! is the broker's own call ([`super::exchange`]): its body read after
 //! policy, checked, sent with the recorded flow's verifier, the tokens held
 //! for a login request and stored before the tool gets the phantom; a
@@ -99,7 +103,7 @@ use super::device;
 use super::exchange;
 use super::logins::{DeviceFlow, Issued, Logins, Missing};
 use super::audit::{Audit, Line};
-use super::body::{BodyReader, ChunkedWriter};
+use super::body::{BodyReader, ChunkedWriter, Rest};
 use super::head::{self, Framing, Header, RequestHead, Version};
 use super::policy::{self, Action, Call, Context, Injection, Sources};
 use super::redact::Secrets;
@@ -107,7 +111,7 @@ use super::refusal::{Refusal, reason_phrase};
 use super::upstream::{self, Body, Length, Request, Response, Upstream, UpstreamError};
 use super::packages::{self, Cache, Exchange, Fetch, Peers};
 use super::placed::{self, Placement, Relay, Unrelayed};
-use super::{github, graphql, guard, intercept, lfs, orgs, presence, rewrite, route, websocket};
+use super::{github, graphql, guard, intercept, lfs, orgs, presence, receive_pack, rewrite, route, websocket};
 use crate::config::{Access, Config};
 use crate::credentials::answers;
 use crate::credentials::ca::{Leaf, MemberCa};
@@ -134,6 +138,10 @@ const PUBLIC_ONLY: &str = "search made public-only (`is:public` appended)";
 const TOKEN_ENDPOINT_RETRY_AFTER_SECS: u16 = 30;
 
 const PACKAGES_KIND: &str = "packages";
+
+const MAX_PUSH_PREFIX: u64 = receive_pack::MAX_COMMAND_LIST + 64 * 1024;
+
+const MAX_PUSH_DRAIN: u64 = 128 * 1024 * 1024;
 
 pub struct Service {
     state: PathBuf,
@@ -163,6 +171,8 @@ pub struct Service {
     max_relays: usize,
     lfs_body: BodyBounds,
     waits: placed::Slots,
+    max_push_drain: u64,
+    answer_wait: std::time::Duration,
 }
 
 struct Lull<'a> {
@@ -290,6 +300,8 @@ impl Service {
             max_relays: placed::MAX_RELAYS_PER_INSTANCE,
             lfs_body: BodyBounds { deadline: placed::LFS_BODY_DEADLINE, idle: Some(placed::PLACER_WAIT) },
             waits: placed::Slots::default(),
+            max_push_drain: MAX_PUSH_DRAIN,
+            answer_wait: placed::ANSWER_WAIT,
         })
     }
 
@@ -371,6 +383,18 @@ impl Service {
     #[cfg(test)]
     pub fn with_lfs_body(mut self, deadline: std::time::Duration, idle: std::time::Duration) -> Service {
         self.lfs_body = BodyBounds { deadline, idle: Some(idle) };
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_answer_wait(mut self, wait: std::time::Duration) -> Service {
+        self.answer_wait = wait;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_max_push_drain(mut self, max: u64) -> Service {
+        self.max_push_drain = max;
         self
     }
 
@@ -641,6 +665,7 @@ impl Service {
         let mut gql = None;
         let mut marked = None;
         let mut json = None;
+        let mut pushed = None;
         let own = own.filter(|_| !auth && !placed_claim);
         let path = head.target.path();
         if route::graphql(&head.method, path) && own.as_ref().is_some_and(|c| c.graphql()) {
@@ -672,6 +697,15 @@ impl Service {
                     return Ok(!close);
                 }
             }
+        } else if own.as_ref().is_some_and(|c| presence::reads_push(c, &head.method, path)) {
+            match push_body(&head, conn)? {
+                Ok(read) => pushed = Some(read),
+                Err((r, Some(read))) => return self.refuse_push(conn, &head, &r, &read, None, &mut line),
+                Err((r, None)) => {
+                    self.refuse(conn.get_mut(), &r, Some(&Shape::Git {}), true, &mut line)?;
+                    return Ok(false);
+                }
+            }
         }
         let call = Call {
             caller,
@@ -680,6 +714,7 @@ impl Service {
             lfs: batch.as_ref().map(|(_, op)| *op),
             graphql: gql.as_ref().map(|(_, op)| op),
             body: json.as_ref().map(|(_, v)| v),
+            push: pushed.as_ref().map(|p: &Pushed| p.push.commands.as_slice()),
         };
         let token = |credential: &str| {
             let now = Instance::now();
@@ -701,8 +736,11 @@ impl Service {
         let grants = Grants::new(&self.asks);
         let files = Files { data: &self.data, github: live, orgs: org_live, grants: &grants, placement: matches!(at, At::Placed(_)) };
         let mut outcome = policy::decide(&call, &state, &files);
+        let mut refused_ref = None;
         while let Action::Ask(ask) = &outcome.action {
             let ask = ask.clone();
+            let asked_ref = ask.key.presence.as_ref().filter(|_| pushed.is_some()).map(|p| p.target.clone());
+            line.refs.extend(asked_ref.clone());
             let held = self
                 .hold(&ask, &mut line)
                 .and_then(|()| self.load(at).map_err(|e| Refusal::new(503, "error", format!("{e:#}"))));
@@ -712,12 +750,14 @@ impl Service {
                     policy::decide(&call, &state, &files)
                 }
                 Err(r) => {
+                    refused_ref = asked_ref;
                     let on_placer = outcome.context.on_placer;
                     policy::Outcome { action: Action::Refuse(policy::on_placer_todo(r, on_placer)), context: outcome.context }
                 }
             };
         }
-        let pre = batch.map(|(body, _)| body).or(gql.map(|(body, _)| body)).or(json.map(|(body, _)| body));
+        let whole = batch.map(|(body, _)| body).or(gql.map(|(body, _)| body)).or(json.map(|(body, _)| body));
+        let pre = whole.map(Pre::Whole).or(pushed.map(Pre::Push));
         let cx = outcome.context;
         line.incarnation = cx.incarnation.clone();
         line.kind = cx.kind.clone();
@@ -728,6 +768,9 @@ impl Service {
             Action::Refuse(r) => {
                 if line.request.is_none() {
                     line.request = r.request.clone();
+                }
+                if let Some(Pre::Push(p)) = &pre {
+                    return self.refuse_push(conn, &head, &r, p, refused_ref.as_deref(), &mut line);
                 }
                 self.refuse(conn.get_mut(), &r, cx.shape.as_ref(), close_after_refusal, &mut line)?;
                 Ok(!close_after_refusal)
@@ -782,7 +825,7 @@ impl Service {
                             self.refuse(conn.get_mut(), &r, cx.shape.as_ref(), close_after_refusal, &mut line)?;
                             return Ok(!close_after_refusal);
                         }
-                        (Some(m.body), Some(m.introspection))
+                        (Some(Pre::Whole(m.body)), Some(m.introspection))
                     }
                     (Some(_), None) => {
                         let r = Refusal {
@@ -807,6 +850,9 @@ impl Service {
                     }
                     Err(f) => {
                         let r = policy::on_placer_todo(failure_refusal(f, &inj.credential, cx.scope.clone()), cx.on_placer);
+                        if let Some(Pre::Push(p)) = &pre {
+                            return self.refuse_push(conn, &head, &r, p, None, &mut line);
+                        }
                         self.refuse(conn.get_mut(), &r, cx.shape.as_ref(), close_after_refusal, &mut line)?;
                         Ok(!close_after_refusal)
                     }
@@ -1335,6 +1381,49 @@ impl Service {
         w.write_all(&r.response(shape, close))
     }
 
+    fn refuse_push(
+        &self,
+        conn: &mut Conn,
+        head: &RequestHead,
+        r: &Refusal,
+        pushed: &Pushed,
+        refused: Option<&str>,
+        line: &mut Line,
+    ) -> io::Result<bool> {
+        let git = Some(&Shape::Git {});
+        let push = &pushed.push;
+        let Some(report) = receive_pack::report(&push.caps, &push.commands, refused, &r.reason, r.todo.as_deref()) else {
+            let close = !pushed.rest.is_done() || !head.keep_alive();
+            self.refuse(conn.get_mut(), r, git, close, line)?;
+            return Ok(!close);
+        };
+        let mut body = BodyReader::resume(&mut *conn, pushed.rest);
+        let drained = io::copy(&mut (&mut body).take(self.max_push_drain), &mut io::sink());
+        let done = body.is_done();
+        if let Err(e) = drained {
+            let Some(why) = super::refusal(&e) else {
+                line.verdict = r.verdict.to_string();
+                line.reason = Some(format!("{}; unanswered, its pack's drain failed: {e}", r.reason));
+                line.status = 0;
+                self.audit.write(line);
+                return Err(e);
+            };
+            self.refuse(conn.get_mut(), &Refusal::new(why.status(), "refused", why.to_string()), git, true, line)?;
+            return Ok(false);
+        }
+        if !done {
+            self.refuse(conn.get_mut(), r, git, true, line)?;
+            return Ok(false);
+        }
+        let close = !head.keep_alive() || self.draining();
+        line.verdict = r.verdict.to_string();
+        line.reason = Some(r.reason.clone());
+        line.status = 200;
+        self.audit.write(line);
+        conn.get_mut().write_all(&receive_pack::response(&report, close))?;
+        Ok(!close)
+    }
+
     #[allow(clippy::too_many_arguments, reason = "the request, its route and context, a body already read for policy, and the connection it answers on")]
     fn forward(
         &self,
@@ -1342,7 +1431,7 @@ impl Service {
         header: &ProxyHeader,
         via: Via<'_>,
         cx: &Context,
-        body_read_before_policy: Option<Vec<u8>>,
+        pre: Option<Pre>,
         conn: &mut Conn,
         line: &mut Line,
     ) -> io::Result<bool> {
@@ -1367,20 +1456,28 @@ impl Service {
             }
         };
         let authority = self.authorities.get(upstream_host).map_or(upstream_host, String::as_str);
-        let read_ahead = body_read_before_policy.is_some();
-        if head.expect_continue && !read_ahead {
+        if head.expect_continue && pre.is_none() {
             conn.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             conn.get_mut().flush()?;
         }
+        let (whole, mut prefix, rest) = match pre {
+            Some(Pre::Whole(body)) => (Some(body), Vec::new(), None),
+            Some(Pre::Push(p)) => (None, p.prefix, Some(p.rest)),
+            None => (None, Vec::new(), None),
+        };
+        let read_ahead = whole.is_some();
 
-        let mut body = BodyReader::new(&mut *conn, head.framing);
+        let mut body = match rest {
+            Some(rest) => BodyReader::resume(&mut *conn, rest),
+            None => BodyReader::new(&mut *conn, head.framing),
+        };
         let replayable = inject.as_ref().is_some_and(|(_, f)| f.renewable && !f.refreshed);
         let held = match head.framing {
-            _ if read_ahead => body_read_before_policy,
+            _ if read_ahead => whole,
             _ if !replayable => None,
             Framing::Empty => Some(Vec::new()),
             Framing::Length(n) if n <= MAX_REPLAY => {
-                let mut buf = Vec::new();
+                let mut buf = std::mem::take(&mut prefix);
                 if let Err(e) = body.read_to_end(&mut buf) {
                     return self.failed(conn.get_mut(), upstream_host, &e, cx, false, line);
                 }
@@ -1392,7 +1489,10 @@ impl Service {
         let mut token = inject.as_ref().map(|(_, f)| f.token.clone());
         let private = self.private_hosts.contains(upstream_host);
         let to = Target { upstream, authority, head, strip, private, marked: introspection.is_some() };
-        let (sent, mut path) = to.send(inj.zip(token.as_ref().map(|t| t.expose())), held.as_deref(), &mut body);
+        let (sent, mut path) = {
+            let mut streamed = (&prefix[..]).chain(&mut body);
+            to.send(inj.zip(token.as_ref().map(|t| t.expose())), held.as_deref(), &mut streamed)
+        };
         let keep = keep && (read_ahead || body.is_done());
         let w = conn.get_mut();
         let mut resp = match sent {
@@ -1750,9 +1850,8 @@ impl Service {
                 return Ok(!close);
             }
         };
-        let _ = stream.set_read_timeout(Some(placed::ANSWER_WAIT));
-        let _ = stream.set_write_timeout(Some(placed::ANSWER_WAIT));
-        match relayed_call(head, &relayed, &stream, conn, bounds) {
+        let _ = stream.set_write_timeout(Some(self.answer_wait));
+        match relayed_call(head, &relayed, &stream, conn, bounds, self.answer_wait) {
             Relayed::Switched { answer, early } => {
                 line.verdict = "relayed".into();
                 line.status = 101;
@@ -1976,11 +2075,20 @@ struct BodyBounds {
     idle: Option<std::time::Duration>,
 }
 
-fn relayed_call(head: &RequestHead, relayed: &[u8], stream: &UnixStream, conn: &mut Conn, bounds: BodyBounds) -> Relayed {
+fn relayed_call(
+    head: &RequestHead,
+    relayed: &[u8],
+    stream: &UnixStream,
+    conn: &mut Conn,
+    bounds: BodyBounds,
+    wait: std::time::Duration,
+) -> Relayed {
     let mut answer = BufReader::new(stream);
     if let Err(e) = (&*stream).write_all(relayed) {
         return Relayed::Unanswered(format!("the member that placed this sandbox didn't take the call: {e}"));
     }
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(None);
     let body = placed::has_body(head.framing);
     let mut first = Vec::new();
     if head.websocket {
@@ -2041,6 +2149,10 @@ fn relayed_call(head: &RequestHead, relayed: &[u8], stream: &UnixStream, conn: &
         false => conn.get_mut().write_all(&first),
     };
     let mut buf = vec![0u8; 16 * 1024];
+    let mut answering = !first.is_empty();
+    if answering {
+        let _ = stream.set_read_timeout(Some(wait));
+    }
     while copied.is_ok() {
         let n = match answer.read(&mut buf) {
             Ok(0) => break,
@@ -2051,6 +2163,9 @@ fn relayed_call(head: &RequestHead, relayed: &[u8], stream: &UnixStream, conn: &
                 break;
             }
         };
+        if !std::mem::replace(&mut answering, true) {
+            let _ = stream.set_read_timeout(Some(wait));
+        }
         if status.len() < 12 {
             status.extend_from_slice(&buf[..n.min(12 - status.len())]);
         }
@@ -2326,6 +2441,86 @@ fn graphql_body(head: &RequestHead, conn: &mut Conn, mark: bool) -> io::Result<G
         Ok((op, marked)) => Ok(Ok((body, op, marked))),
         Err(bad) => Ok(Err((Refusal::new(bad.status, "refused", bad.why), close))),
     }
+}
+
+enum Pre {
+    Whole(Vec<u8>),
+    Push(Pushed),
+}
+
+struct Pushed {
+    prefix: Vec<u8>,
+    rest: Rest,
+    push: receive_pack::Push,
+}
+
+struct Kept<'a, R> {
+    inner: R,
+    into: &'a mut Vec<u8>,
+    over: bool,
+}
+
+impl<R: Read> Read for Kept<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if (self.into.len() + n) as u64 > MAX_PUSH_PREFIX {
+            self.over = true;
+            return Err(io::Error::other("over the push prefix bound"));
+        }
+        self.into.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+}
+
+type PushBody = Result<Pushed, (Refusal, Option<Pushed>)>;
+
+fn push_body(head: &RequestHead, conn: &mut Conn) -> io::Result<PushBody> {
+    let encoding = head::header(&head.headers, "content-encoding").map(|e| String::from_utf8_lossy(e).trim().to_ascii_lowercase());
+    let gzip = match encoding.as_deref() {
+        None | Some("identity") => false,
+        Some("gzip" | "x-gzip") => true,
+        Some(other) => {
+            let why = format!("a push body in `Content-Encoding: {}`: only gzip", crate::open::printable(other));
+            return Ok(Err((Refusal::new(400, "refused", why), None)));
+        }
+    };
+    if head.expect_continue {
+        conn.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        conn.get_mut().flush()?;
+    }
+    let mut prefix = Vec::new();
+    let mut reader = BodyReader::new(&mut *conn, head.framing);
+    let mut kept = Kept { inner: &mut reader, into: &mut prefix, over: false };
+    let parsed = match gzip {
+        true => receive_pack::parse(&mut flate2::read::GzDecoder::new(&mut kept)),
+        false => receive_pack::parse(&mut kept),
+    };
+    let over = kept.over;
+    let rest = reader.rest();
+    let (r, push) = match parsed {
+        Ok(receive_pack::Request::Probe) => return Ok(Ok(Pushed { prefix, rest, push: receive_pack::Push::default() })),
+        Ok(receive_pack::Request::Push(push)) if push.push_cert => {
+            (Refusal::refused("a signed push (`push-cert`) doesn't go through the broker: push without `--signed`"), push)
+        }
+        Ok(receive_pack::Request::Push(push)) => return Ok(Ok(Pushed { prefix, rest, push })),
+        Err(receive_pack::Error::Malformed { why, seen }) => {
+            (Refusal::new(400, "refused", format!("a push whose command list doesn't parse: {why}")), seen)
+        }
+        Err(receive_pack::Error::Io(_)) if over => {
+            return Ok(Err((Refusal::new(413, "refused", format!("a push whose command list takes over {MAX_PUSH_PREFIX} bytes")), None)));
+        }
+        Err(receive_pack::Error::Io(e)) => {
+            let r = match super::refusal(&e) {
+                Some(why) => Refusal::new(why.status(), "refused", why.to_string()),
+                None if gzip && matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData) => {
+                    Refusal::new(400, "refused", "a push body that doesn't decode as gzip")
+                }
+                None => return Err(e),
+            };
+            return Ok(Err((r, None)));
+        }
+    };
+    Ok(Err((r, Some(Pushed { prefix, rest, push }))))
 }
 
 type PresenceBody = Result<(Vec<u8>, serde_json::Value), (Refusal, bool)>;

@@ -104,6 +104,33 @@ fn a_release_is_presence_when_it_publishes() {
     assert!(!reads_body(&c, "POST", "/repos/o/r/releases/generate-notes"));
 }
 
+#[test]
+fn a_push_is_read_only_on_a_claim_with_ref_entries_and_names_each_commands_ref() {
+    let c = claim();
+    assert!(reads_push(&c, "POST", "/o/r.git/git-receive-pack"));
+    assert!(reads_push(&c, "POST", "/o/r/git-receive-pack"));
+    assert!(!reads_push(&c, "POST", "/o/r.git/git-upload-pack"));
+    assert!(!reads_push(&c, "GET", "/o/r.git/info/refs?service=git-receive-pack"));
+    let mut routes_only = c.clone();
+    routes_only.presence.retain(|p| matches!(p, Presence::Route { .. }));
+    assert!(!reads_push(&routes_only, "POST", "/o/r.git/git-receive-pack"));
+
+    let zero = "0".repeat(40);
+    let one = "1".repeat(40);
+    let command = |old: &str, new: &str, name: &str| Command { old: old.into(), new: new.into(), name: name.into() };
+    let found = push(&[
+        command(&zero, &one, "refs/tags/v1"),
+        command(&one, &one, "refs/heads/main"),
+        command(&one, &zero, "refs/heads/gone"),
+    ]);
+    let want = |name: &str, op| Found { field: PUSH_FIELD.into(), named: Named::Target(name.into()), ref_op: Some(op) };
+    assert_eq!(
+        found,
+        [want("refs/tags/v1", RefOp::Create), want("refs/heads/main", RefOp::Update), want("refs/heads/gone", RefOp::Delete)]
+    );
+    assert_eq!(push(&[]), []);
+}
+
 fn field(query: &str, variables: Json) -> graphql::Field {
     let body = json!({ "query": query, "variables": variables }).to_string();
     match graphql::parse(body.as_bytes()).unwrap() {

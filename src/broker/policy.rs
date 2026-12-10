@@ -101,8 +101,9 @@
 //!     [`Action::Ask`]: the caller holds the call for an answer and
 //!     decides again ([`super::asks`]). An `upload` LFS batch needs the
 //!     claim's `lfs.upload` scope instead of its route's. After the scope
-//!     asks, each target of a `presence` route or mutation the call is
-//!     ([`presence`]; an id resolved by the home, else refused) is asked
+//!     asks, each target of a `presence` route or mutation the call is,
+//!     and each ref a push's commands move ([`Call::push`]), ([`presence`];
+//!     an id resolved by the home, else refused) is asked
 //!     the same way, keyed by route and target too, whatever its scope
 //!     allows, and no rule answers it.
 //!
@@ -126,6 +127,7 @@ use super::graphql;
 use super::head::{Framing, RequestHead, header_indices};
 use super::orgs;
 use super::presence;
+use super::receive_pack;
 use super::redact;
 use super::refusal::Refusal;
 use super::route::{self, Scoped};
@@ -175,6 +177,7 @@ pub struct Call<'a> {
     pub lfs: Option<route::LfsOp>,
     pub graphql: Option<&'a graphql::Operation>,
     pub body: Option<&'a serde_json::Value>,
+    pub push: Option<&'a [receive_pack::Command]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -518,6 +521,9 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         if call.body.is_none() && reads_placed_body(&approved, &head.method, path) {
             return Err(internal("a pull request's or fork's creation reached policy with its body unread"));
         }
+        if call.push.is_none() && presence::reads_push(&approved, &head.method, path) {
+            return Err(internal("a push reached policy with its commands unread"));
+        }
         let matched = route::scope_of(&approved, &head.method, path).map_err(|why| Refusal::new(400, "refused", why))?;
         cx.scope = Some(matched.scoped.name().to_string());
         let lfs_upload = approved.lfs.as_ref().filter(|_| call.lfs == Some(route::LfsOp::Upload));
@@ -661,7 +667,8 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                 }
             }
         }
-        let found = presence::http(&approved, &head.method, path, call.body).map_err(|u| unnamed(&call_route, u))?;
+        let mut found = presence::http(&approved, &head.method, path, call.body).map_err(|u| unnamed(&call_route, u))?;
+        found.extend(call.push.map(presence::push).unwrap_or_default());
         presence_needs.extend(found.into_iter().map(|found| PresenceNeed {
             scope: scope.clone(),
             repo: repo.clone(),

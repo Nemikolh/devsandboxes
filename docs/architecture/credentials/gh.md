@@ -122,8 +122,10 @@ ref the home resolves `input.refId` to; a branch created or updated
 through them isn't asked. A release is asked when published at create,
 by its `tag_name` (a draft isn't asked), or by `PATCH` (`"draft":
 false`), by the `tag_name` the home reads for its id. A push's
-receive-pack commands aren't read against the `ref` entries, so a push
-takes its `git.push` scope only.
+receive-pack commands are read against the `ref` entries too: a tag
+pushed, moved or deleted and a branch deleted are asked per ref, a
+branch pushed isn't, and a refused push gets its reason on each ref in
+git's `report-status` ([broker](broker.md#presence)).
 
 `fence`: every mapped mutation lists each input naming a repository or
 an object in one (`input.repositoryId`, `input.pullRequestId`,
