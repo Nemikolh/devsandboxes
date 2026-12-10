@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use super::acts::{Manifest, ITEM, LAST, MANIFEST};
 use super::checks::{hash, Back, ConfigFile, Flag, Item};
 use super::fs::{content_of, restore_item, Budget, Content, Kind, Tree, MAX_ITEM};
-use super::record::{key, Record};
+use super::record::Record;
 
 pub(crate) struct Listed {
     pub dir: PathBuf,
@@ -95,8 +95,7 @@ pub(super) fn keep_at(record: &Path, dir: &Path, id: &str) -> Result<Kept> {
     let present = item.symlink_metadata().is_ok();
     let (restored, held, unheld) = Record::update_at(record, |r| -> Result<(bool, Vec<Flag>, Vec<Flag>)> {
         let checkout = r
-            .checkouts
-            .get_mut(&key(&manifest.checkout))
+            .held_mut(&manifest.checkout)
             .with_context(|| format!("the git guard has no record of {}", manifest.checkout.display()))?;
         let content = match &manifest.item_hash {
             Some(want) if present => Some(verified(&item, want, manifest.item_mode)?),
@@ -174,6 +173,7 @@ fn kept(flags: &[Flag], item: Option<&[u8]>, stat: Option<String>) -> Vec<Flag> 
             },
             Flag::Unreadable { why, .. } => Flag::Unreadable { why: why.clone(), stat: stat.clone() },
             Flag::Odd { why, .. } => Flag::Odd { why: why.clone(), stat: stat.clone() },
+            Flag::Index { why, .. } => Flag::Index { why: why.clone(), stat: stat.clone() },
             f => f.clone(),
         })
         .collect()

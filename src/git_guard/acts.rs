@@ -72,11 +72,11 @@ fn act(ctx: &Ctx, scope: &Scope, item: &Item) -> Result<Option<String>> {
             return Err(e);
         }
     };
-    if moved == Moved::Left {
+    if let Moved::Left(why) = &moved {
         let _ = std::fs::remove_dir(&dir);
         let findings: Vec<String> = item.flags.iter().map(ToString::to_string).collect();
         return Ok(Some(format!(
-            "git guard left `{}` in place (instance `{}`, {}): {}; copying it to the data dir's filesystem would pass the pass's copy budget",
+            "git guard: `{}` (instance `{}`, {}): {}; left in place: {why}",
             item.path.display(),
             ctx.instance,
             crate::inbox::rfc3339(ctx.now),

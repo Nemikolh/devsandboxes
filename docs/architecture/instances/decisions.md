@@ -34,8 +34,8 @@ instance. Mechanism: [mounts and state](mounts-and-state.md#host-git).
 
 What a sandbox plants in a bound checkout's `.git` for the user's own git
 (a key `host_git` refuses, a hook, a pointer, a changed included file) is
-set aside at `run`, `start`, `stop` and `rm`, never deleted unless too big
-to copy, and the last good copy put back where one is kept; what the record of the folder's
+set aside at `run`, `start`, `stop` and `rm`, never deleted (left in place,
+told, when too big to copy), and the last good copy put back where one is kept; what the record of the folder's
 first `run` holds stays. Best effort: an error warns and never fails or
 blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard).
 
@@ -48,7 +48,51 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   and `guard keep` adds what the user says is theirs since.
 - Why a base with no `.git` at its first run is recorded absent: a
   `.git` there later is the sandbox's, and a first record of it would
-  hold the sandbox's writes as the user's.
+  hold the sandbox's writes as the user's; so it is set aside, and what
+  the enclosing repo tracks under the base is checked for nested git
+  dirs and gitlinks as a checkout's tracked dirs are, its gitlinks
+  against that repo's `modules/`.
+- Why the index is read at all, and only by `ls-files --sparse --stage`
+  under `host_git_index`: gitlinks and the tracked dirs nested git dirs
+  hide in are only known from the index, which the sandbox writes; the
+  read takes no key that runs a command there, and a sparse index (while
+  `index.sparse` and a cone-mode sparse checkout are on) isn't expanded
+  (an expanding read dies on a missing tree). Rejected: a walk of the
+  work tree (a `.git` under no tracked path, `node_modules/x/.git`,
+  stays unfound: only a git started there reads it).
+- Why the read waits only on what makes it unsafe: it reads the git
+  dir's config, what that includes and the pointers `host_git_index`
+  checks, so a finding there (a key, an include, a config it can't parse
+  or read, a pointer), its work tree's `.git`, a linked worktree's
+  `commondir` or `gitdir`, or a spent read budget (configs went unread)
+  holds it back until set aside. A hook or a listing error (`ls-files`
+  reads no refs) doesn't. Rejected: waiting on any finding of the dir (a
+  permanent warning-only state, too many refs, blinded the read for
+  good).
+- Why a failed index read sets the index aside, and only git's own:
+  told alone, a planted gitlink stays live for the user's next `git
+  status`; set aside, the user's git runs nothing in a gitlink and `git
+  reset` rebuilds the index from `HEAD`. Only a git that ran and exited
+  non-zero on it, and a control read without the index succeeds, counts
+  (a config git refuses, a `core.repositoryformatversion = 1` with an
+  unknown extension or another object format, or git's dubious-ownership
+  check fails both: told, the index left); so does an index that isn't a regular file or
+  lists a path with a `.git`, `.` or `..` component, which git refuses to
+  check out and no user's index holds (the sandbox writes the index, and
+  git doesn't verify its paths on read). Kept by `guard keep`, it is held
+  by its `lstat` identity, so a host git too old to read the user's
+  index doesn't set it aside at every pass. Rejected: a failed read only
+  told.
+- Why everything else about the read is told and skipped, never a
+  set-aside: a git that can't be spawned or is killed, `INDEX_TIMEOUT`,
+  `MAX_INDEX_LISTING` bytes of output and a `host_git_index` refusal all
+  say nothing is wrong with the index, and setting it aside would cost
+  the user their staged work (a big monorepo's index, a slow disk, git
+  missing). A refusal means the config or a pointer changed between the
+  checks and the read: that change is found at the next pass. This parts
+  from the plan's "or that `host_git_index` refuses". The read passes a
+  pointer finding only when the record holds its flag as the pass
+  derives it, never by its path alone.
 - Why the findings are of what was taken, read once: a sandbox can write
   the file between the check and the move, and still after a
   same-filesystem rename (a hardlink it made, an open fd, a cwd inside a
@@ -89,8 +133,12 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   sandbox writes, so an uncapped one could fill the data dir's disk or
   memory, or a deep tree the stack. Each copy is bounded as it runs (the
   open file's own size, then `take` of what's left), not by a size
-  measured before; a tree past `MAX_ITEM`, `MAX_DEPTH` or `MAX_ENTRIES`
-  is removed without a copy, and the removal is iterative. Per checkout
+  measured before; an item past `MAX_ITEM`, `MAX_DEPTH`, `MAX_ENTRIES`
+  or the copy budget is left in place, told at each pass, never removed:
+  it may be the user's data (an index, a nested git dir), and a big file
+  the sandbox planted that stays, told, costs less than deleting the
+  user's. Only a special file (a FIFO, socket or device) is removed, as it
+  holds no data, and a removal after a copy is iterative. Per checkout
   per pass, a `PASS_BUDGET` bounds reads and a separate `COPY_BUDGET`
   copies. The budget never causes a set-aside or a removal: a read it
   refuses is no finding (the path stays and the pass is told incomplete),
@@ -101,7 +149,9 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   Rejected: a budget-refused read as a finding (a flood first made every
   later recorded file a finding, set aside and, across filesystems,
   removed); one budget for reads and copies (reads spent the copies'
-  share, so set-aside items were removed uncopied).
+  share, so set-aside items were removed uncopied); removing an item
+  over the per-item limits without a copy (an index or nested git dir
+  across filesystems was lost).
 - Why hold by identity: an error's text is the same for any file that
   fails the same way, so a record holding it would hold the sandbox's
   swap too; what can't be read is held by its `lstat` identity, a
@@ -119,7 +169,8 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   claimed complete (each review found one more path: clones are the full
   protection).
 - Code: `git_guard::guard`, `git_guard::first_root`,
-  `git_guard::checks::pass`, `git_guard::acts::apply`,
+  `git_guard::checks::pass`, `git_guard::checks::index`,
+  `commands::run::git::host_git_index`, `git_guard::acts::apply`,
   `git_guard::record::Checkout`, `git_guard::fs::Tree`,
   `git_guard::keep::keep`, `git_guard::off`, `commands::run::git::recordable`
 

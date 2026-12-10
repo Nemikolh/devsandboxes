@@ -9,8 +9,8 @@ use super::checks::{Flag, Item};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Record {
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub absent: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub absent: BTreeMap<String, Checkout>,
     #[serde(default, rename = "checkout")]
     pub checkouts: BTreeMap<String, Checkout>,
 }
@@ -33,6 +33,10 @@ pub(crate) struct Checkout {
     pub worktrees: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gitfiles: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub embedded: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub nested: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,9 +66,13 @@ impl Checkout {
             }
             Flag::Symlink { target } => self.links.get(&at) == Some(target),
             Flag::File { hash, .. } => self.files.get(&at) == Some(hash),
-            Flag::Unreadable { stat, .. } | Flag::Odd { stat, .. } => stat.is_some() && self.unread.get(&at) == stat.as_ref(),
+            Flag::Unreadable { stat, .. } | Flag::Odd { stat, .. } | Flag::Index { stat, .. } => {
+                stat.is_some() && self.unread.get(&at) == stat.as_ref()
+            }
             Flag::Gitdir { value } => path.parent().is_some_and(|admin| self.worktrees.get(&key(admin)) == Some(value)),
             Flag::Gitfile { content, .. } => self.gitfiles.get(&at) == Some(content),
+            Flag::Embedded { .. } => self.embedded.contains(&at),
+            Flag::Nested { .. } => self.nested.contains(&at),
             Flag::Include { file, hash, link, stat, .. } => {
                 let at = key(file);
                 let held = |kept: &BTreeMap<String, String>, got: &Option<String>| {
@@ -101,7 +109,9 @@ impl Checkout {
                     Flag::File { hash, .. } => {
                         self.files.insert(at.clone(), hash.clone());
                     }
-                    Flag::Unreadable { stat: Some(stat), .. } | Flag::Odd { stat: Some(stat), .. } => {
+                    Flag::Unreadable { stat: Some(stat), .. }
+                    | Flag::Odd { stat: Some(stat), .. }
+                    | Flag::Index { stat: Some(stat), .. } => {
                         self.unread.insert(at.clone(), stat.clone());
                     }
                     Flag::Gitdir { value } => match item.path.parent() {
@@ -113,6 +123,12 @@ impl Checkout {
                     Flag::Gitfile { content, .. } => {
                         self.gitfiles.insert(at.clone(), content.clone());
                     }
+                    Flag::Embedded { .. } => {
+                        self.embedded.insert(at.clone());
+                    }
+                    Flag::Nested { .. } => {
+                        self.nested.insert(at.clone());
+                    }
                     Flag::Include { file, hash, link, stat, .. } if hash.is_some() || link.is_some() || stat.is_some() => {
                         let at = key(file);
                         for (kept, got) in [(&mut self.files, hash), (&mut self.links, link), (&mut self.unread, stat)] {
@@ -121,7 +137,10 @@ impl Checkout {
                             }
                         }
                     }
-                    Flag::Unreadable { stat: None, .. } | Flag::Odd { stat: None, .. } | Flag::Include { .. } => continue,
+                    Flag::Unreadable { stat: None, .. }
+                    | Flag::Odd { stat: None, .. }
+                    | Flag::Index { stat: None, .. }
+                    | Flag::Include { .. } => continue,
                     Flag::Missing { .. } | Flag::New { .. } => continue,
                 }
                 grew = true;
@@ -135,6 +154,18 @@ impl Record {
     pub(crate) fn holder(&self, base: &Path) -> Option<&str> {
         let base = key(base);
         self.checkouts.iter().find(|(_, c)| c.bases.contains_key(&base)).map(|(common, _)| common.as_str())
+    }
+
+    pub(crate) fn keyed(&self, base: &Path) -> Option<PathBuf> {
+        match self.holder(base) {
+            Some(common) => Some(PathBuf::from(common)),
+            None => self.absent.contains_key(&key(base)).then(|| base.to_path_buf()),
+        }
+    }
+
+    pub(crate) fn held_mut(&mut self, at: &Path) -> Option<&mut Checkout> {
+        let at = key(at);
+        if self.checkouts.contains_key(&at) { self.checkouts.get_mut(&at) } else { self.absent.get_mut(&at) }
     }
 
     pub(crate) fn load_at(path: &Path) -> Result<Self> {

@@ -57,6 +57,204 @@ pub(crate) fn host_git_bare(dir: &Path) -> Result<Command> {
     Ok(safe_env(cmd))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum IndexAt<'a> {
+    Tree { tree: &'a Path, gitfile: Option<&'a str> },
+    GitDir(&'a Path),
+}
+
+pub(crate) fn host_git_index(at: IndexAt, passes: &dyn Fn(&Finding) -> bool) -> Result<Command> {
+    let (shown, gitdir, common) = match at {
+        IndexAt::Tree { tree, gitfile } => {
+            let (gitdir, common) = match git_dirs(tree) {
+                Ok(dirs) => dirs,
+                Err(e) => held_gitfile(tree, gitfile).ok_or(e)?,
+            };
+            (tree, gitdir, common)
+        }
+        IndexAt::GitDir(dir) => (dir, dir.to_path_buf(), dir.to_path_buf()),
+    };
+    let refused = dir_findings(&gitdir, &common)
+        .into_iter()
+        .find(|f| !matches!(f, Finding::Key { .. } | Finding::Unlisted(..)) && !passes(f));
+    if let Some(f) = refused {
+        bail!("refusing to read the index of {}: {}", shown.display(), f.refusal(shown));
+    }
+    let mut cmd = Command::new(index_git());
+    cmd.args(SAFE_ARGS).args(filter_args());
+    match at {
+        IndexAt::Tree { tree, .. } => cmd.arg("-C").arg(tree),
+        IndexAt::GitDir(dir) => cmd.arg("--git-dir").arg(dir).current_dir("/"),
+    };
+    cmd.arg("ls-files");
+    if sparse_listing() {
+        cmd.arg("--sparse");
+    }
+    cmd.args(["--stage", "-z"]);
+    let mut cmd = safe_env(cmd);
+    cmd.env_remove("GIT_INDEX_FILE");
+    Ok(cmd)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INDEX_GIT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn index_git() -> PathBuf {
+    #[cfg(test)]
+    if let Some(program) = INDEX_GIT.with(|g| g.borrow().clone()) {
+        return program;
+    }
+    PathBuf::from("git")
+}
+
+fn held_gitfile(tree: &Path, held: Option<&str>) -> Option<(PathBuf, PathBuf)> {
+    let dotgit = tree.join(".git");
+    let bytes = read_regular(&dotgit).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    if text.trim() != held?.trim() {
+        return None;
+    }
+    let dir = tree.join(text.strip_prefix("gitdir:")?.trim()).canonicalize().ok()?;
+    Some((dir.clone(), dir))
+}
+
+fn sparse_listing() -> bool {
+    static SPARSE: OnceLock<bool> = OnceLock::new();
+    *SPARSE.get_or_init(|| {
+        let out = safe_env(Command::new("git")).arg("--version").current_dir("/").stderr(Stdio::null()).output();
+        let version = out.ok().and_then(|o| parse_version(&String::from_utf8_lossy(&o.stdout)));
+        version.is_none_or(|v| v >= SPARSE_SINCE)
+    })
+}
+
+const SPARSE_SINCE: (u32, u32) = (2, 35);
+
+fn parse_version(out: &str) -> Option<(u32, u32)> {
+    let mut parts = out.trim().strip_prefix("git version ")?.split(['.', ' ']);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+pub(crate) const INDEX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const MAX_INDEX_LISTING: usize = 128 << 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndexEntry {
+    pub mode: u32,
+    pub path: PathBuf,
+}
+
+pub(crate) const GITLINK: u32 = 0o160000;
+pub(crate) const SPARSE_DIR: u32 = 0o040000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IndexError {
+    Unreadable(String),
+    Skipped(String),
+}
+
+pub(crate) fn read_index(at: IndexAt, passes: &dyn Fn(&Finding) -> bool) -> std::result::Result<Vec<IndexEntry>, IndexError> {
+    read_index_within(at, passes, MAX_INDEX_LISTING, INDEX_TIMEOUT)
+}
+
+pub(crate) fn read_index_within(
+    at: IndexAt,
+    passes: &dyn Fn(&Finding) -> bool,
+    cap: usize,
+    timeout: std::time::Duration,
+) -> std::result::Result<Vec<IndexEntry>, IndexError> {
+    let mut cmd = host_git_index(at, passes).map_err(|e| IndexError::Skipped(format!("{e:#}")))?;
+    let out = run_listing(&mut cmd, cap, timeout).map_err(IndexError::Skipped)?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(match control_read(&cmd, cap, timeout) {
+            Ok(()) => IndexError::Unreadable(format!("git failed: {why}")),
+            Err(control) => IndexError::Skipped(format!("git fails without the index too: {control}")),
+        });
+    }
+    parse_stage(&out.stdout).map_err(IndexError::Skipped)
+}
+
+fn run_listing(cmd: &mut Command, cap: usize, timeout: std::time::Duration) -> std::result::Result<crate::runtime::bounded::Output, String> {
+    use crate::runtime::bounded;
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let out = bounded::run(cmd, cap, timeout).map_err(|e| match e {
+        bounded::Error::TimedOut(d) => format!("git timed out after {}", bounded::human(d)),
+        bounded::Error::Io(e) => format!("cannot run git: {e}"),
+    })?;
+    if out.truncated {
+        return Err(format!("git listed more than {cap} bytes"));
+    }
+    if out.status.code().is_none() {
+        return Err(format!("git was killed: {}", out.status));
+    }
+    Ok(out)
+}
+
+fn control_read(cmd: &Command, cap: usize, timeout: std::time::Duration) -> std::result::Result<(), String> {
+    let dir = fresh_dir().map_err(|e| format!("cannot make a dir for a read without the index: {e}"))?;
+    let mut control = Command::new(cmd.get_program());
+    control.args(cmd.get_args()).stdin(Stdio::null());
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => control.env(key, value),
+            None => control.env_remove(key),
+        };
+    }
+    if let Some(at) = cmd.get_current_dir() {
+        control.current_dir(at);
+    }
+    control.env("GIT_INDEX_FILE", dir.join("index"));
+    let out = run_listing(&mut control, cap, timeout);
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = out?;
+    match out.status.success() {
+        true => Ok(()),
+        false => Err(String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("").trim().to_string()),
+    }
+}
+
+fn fresh_dir() -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("devsandbox-index-{}-{n}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir)?;
+    Ok(dir)
+}
+
+pub(crate) fn parse_stage(out: &[u8]) -> std::result::Result<Vec<IndexEntry>, String> {
+    let mut entries = Vec::new();
+    for record in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let bad = || format!("unexpected ls-files output `{}`", String::from_utf8_lossy(record));
+        let tab = record.iter().position(|b| *b == b'\t').ok_or_else(bad)?;
+        let (head, path) = (&record[..tab], &record[tab + 1..]);
+        let mode = head.split(|b| *b == b' ').next().and_then(|m| std::str::from_utf8(m).ok()).ok_or_else(bad)?;
+        let mode = u32::from_str_radix(mode, 8).map_err(|_| bad())?;
+        let path = path.strip_suffix(b"/").unwrap_or(path);
+        if path.is_empty() {
+            return Err(bad());
+        }
+        entries.push(IndexEntry { mode, path: path_of(path) });
+    }
+    Ok(entries)
+}
+
+#[cfg(unix)]
+fn path_of(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_of(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
 pub(crate) fn host_git_new(dir: &Path) -> Result<Command> {
     if !dir.is_dir() {
         bail!("refusing to run git in {}: not a directory", dir.display());
@@ -289,6 +487,18 @@ pub(crate) enum Finding {
 }
 
 impl Finding {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Finding::Commondir(p)
+            | Finding::Symlink(p)
+            | Finding::Alternates(p)
+            | Finding::Unlisted(p, _)
+            | Finding::Unreadable(p, _)
+            | Finding::Unparsable(p, _) => p,
+            Finding::Key { file, .. } => file,
+        }
+    }
+
     fn refusal(&self, repo: &Path) -> String {
         let shown = |p: &Path| p.strip_prefix(repo).unwrap_or(p).display().to_string();
         match self {
@@ -362,7 +572,7 @@ pub(crate) fn file_findings(file: &Path, bytes: &[u8]) -> Vec<Finding> {
     }
 }
 
-fn git_dirs(repo: &Path) -> Result<(PathBuf, PathBuf)> {
+pub(crate) fn git_dirs(repo: &Path) -> Result<(PathBuf, PathBuf)> {
     let refuse = |what: String| anyhow::anyhow!("refusing to run git on {}: {what}", repo.display());
     let dotgit = repo.join(".git");
     let meta = std::fs::symlink_metadata(&dotgit).map_err(|_| refuse("no .git found".into()))?;
@@ -1370,6 +1580,113 @@ pub(crate) mod tests {
         std::fs::write(cache.join("commondir"), "/elsewhere\n").unwrap();
         let err = format!("{:#}", host_git_bare(&cache).unwrap_err());
         assert!(err.contains("commondir exists in a main git dir"), "{err}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stage_output_parses_into_modes_and_paths() {
+        let out = b"100644 587be6b4c3f93f93c489c0111bba5596147a26cb 0\ta/f\0\
+            160000 3590e7f9eb3d08e5405560998831497e544c9701 0\tsub\0\
+            040000 983cffd4ddbf8aaba853c6ca754c30dbd08ff89b 0\tb/\0\
+            100644 587be6b4c3f93f93c489c0111bba5596147a26cb 2\ttab\there\0";
+        let got = parse_stage(out).unwrap();
+        let want = [(0o100644, "a/f"), (GITLINK, "sub"), (SPARSE_DIR, "b"), (0o100644, "tab\there")];
+        assert_eq!(got, want.map(|(mode, path)| IndexEntry { mode, path: path.into() }));
+        assert_eq!(parse_stage(b"").unwrap(), []);
+        for bad in [&b"100644 x 0 a\0"[..], b"10064z x 0\ta\0", b"040000 x 0\t/\0"] {
+            assert!(parse_stage(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn versions_parse_and_sparse_listing_needs_2_35() {
+        assert_eq!(parse_version("git version 2.56.1\n"), Some((2, 56)));
+        assert_eq!(parse_version("git version 2.39.5 (Apple Git-154)"), Some((2, 39)));
+        assert_eq!(parse_version("git version 3.0"), Some((3, 0)));
+        assert_eq!(parse_version("hub version 2.14"), None);
+        assert!((2, 34) < SPARSE_SINCE && (2, 35) >= SPARSE_SINCE && (3, 0) > SPARSE_SINCE);
+    }
+
+    fn index_args(cmd: &Command) -> Vec<String> {
+        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).skip(SAFE_ARGS.len() + filter_args().len()).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_index_read_runs_only_ls_files_and_takes_host_gits_pointer_checks_but_its_keys() {
+        let root = temp("index-read");
+        let (base, wt) = base_and_worktree(&root);
+        let git = base.join(".git");
+        git_in(&base, &["config", "core.fsmonitor", "/tmp/pwn"]);
+        let none = |_: &Finding| false;
+        let cmd = host_git_index(IndexAt::Tree { tree: &base, gitfile: None }, &none).unwrap();
+        let ls = if sparse_listing() { vec!["ls-files", "--sparse"] } else { vec!["ls-files"] };
+        let want: Vec<String> = ["-C", base.to_str().unwrap()].into_iter().chain(ls.clone()).chain(["--stage", "-z"]).map(Into::into).collect();
+        assert_eq!(index_args(&cmd), want);
+        assert!(cmd.get_envs().any(|(k, v)| k == "GIT_INDEX_FILE" && v.is_none()));
+        assert!(cmd.get_envs().any(|(k, v)| k == "GIT_NO_LAZY_FETCH" && v == Some("1".as_ref())));
+        let cmd = host_git_index(IndexAt::GitDir(&git), &none).unwrap();
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/")), "no prefix narrows the listing");
+        assert_eq!(index_args(&cmd)[..2], ["--git-dir".to_string(), git.display().to_string()]);
+        let entries = read_index(IndexAt::Tree { tree: &wt, gitfile: None }, &none).unwrap();
+        assert_eq!(entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), [PathBuf::from("f")]);
+        INDEX_GIT.with(|g| *g.borrow_mut() = Some(root.join("no-git")));
+        let got = read_index(IndexAt::Tree { tree: &wt, gitfile: None }, &none);
+        INDEX_GIT.with(|g| *g.borrow_mut() = None);
+        assert!(matches!(&got, Err(IndexError::Skipped(why)) if why.contains("cannot run git")), "{got:?}");
+        let index = git.join("worktrees/wt/index");
+        let good = std::fs::read(&index).unwrap();
+        std::fs::write(&index, "DIRC garbage").unwrap();
+        let got = read_index(IndexAt::Tree { tree: &wt, gitfile: None }, &none);
+        assert!(matches!(&got, Err(IndexError::Unreadable(why)) if why.starts_with("git failed")), "{got:?}");
+        std::fs::write(&index, good).unwrap();
+        let config = git.join("config");
+        let plain = std::fs::read_to_string(&config).unwrap();
+        let unknown = plain.replace("repositoryformatversion = 0", "repositoryformatversion = 1") + "[extensions]\n\tzzz = true\n";
+        std::fs::write(&config, unknown).unwrap();
+        let got = read_index(IndexAt::Tree { tree: &wt, gitfile: None }, &none);
+        assert_eq!(got, Err(IndexError::Skipped("git fails without the index too: fatal: unknown repository extension found:".into())));
+        std::fs::write(&config, plain).unwrap();
+
+        let hooks = root.join("shared-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::remove_dir_all(git.join("hooks")).unwrap();
+        std::os::unix::fs::symlink(&hooks, git.join("hooks")).unwrap();
+        let err = format!("{:#}", host_git_index(IndexAt::Tree { tree: &base, gitfile: None }, &none).unwrap_err());
+        assert!(err.contains("refusing to read the index of") && err.contains("hooks is a symlink"), "{err}");
+        let got = read_index(IndexAt::Tree { tree: &base, gitfile: None }, &none);
+        assert!(matches!(&got, Err(IndexError::Skipped(why)) if why.contains("refusing")), "a refusal is no unreadable index: {got:?}");
+        let held = |f: &Finding| f.path() == git.join("hooks");
+        host_git_index(IndexAt::Tree { tree: &base, gitfile: None }, &held).unwrap();
+
+        let separate = root.join("separate");
+        std::fs::create_dir_all(&separate).unwrap();
+        git_in(&separate, &["init", "-q", "--separate-git-dir", root.join("sep.git").to_str().unwrap()]);
+        let gitfile = std::fs::read_to_string(separate.join(".git")).unwrap();
+        assert!(host_git_index(IndexAt::Tree { tree: &separate, gitfile: None }, &none).is_err(), "git_dirs refuses it");
+        read_index(IndexAt::Tree { tree: &separate, gitfile: Some(&gitfile) }, &none).unwrap();
+        assert!(host_git_index(IndexAt::Tree { tree: &separate, gitfile: Some("gitdir: /elsewhere") }, &none).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_include_hangs_no_index_read_and_a_long_listing_is_bounded() {
+        let root = temp("index-fifo");
+        let (base, _) = base_and_worktree(&root);
+        let none = |_: &Finding| false;
+        let at = IndexAt::Tree { tree: &base, gitfile: None };
+        assert!(matches!(read_index_within(at, &none, 8, INDEX_TIMEOUT), Err(IndexError::Skipped(why)) if why.contains("more than 8 bytes")));
+        let fifo = root.join("fifo");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let config = base.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!("[include]\n\tpath = {}\n", fifo.display()));
+        std::fs::write(&config, text).unwrap();
+        let started = std::time::Instant::now();
+        let got = read_index_within(at, &none, MAX_INDEX_LISTING, std::time::Duration::from_secs(1));
+        assert!(matches!(&got, Err(IndexError::Skipped(why)) if why.contains("timed out")), "{got:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

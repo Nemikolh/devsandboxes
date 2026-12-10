@@ -46,6 +46,17 @@ pub(crate) enum Flag {
     New {
         what: String,
     },
+    Embedded {
+        why: String,
+    },
+    Nested {
+        why: String,
+    },
+    Index {
+        why: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stat: Option<String>,
+    },
     Include {
         key: String,
         value: String,
@@ -73,6 +84,8 @@ impl fmt::Display for Flag {
             Flag::Odd { why, .. } => write!(f, "{why}"),
             Flag::Missing { what } => write!(f, "{what} is missing"),
             Flag::New { what } => write!(f, "{what} (not in the record)"),
+            Flag::Embedded { why } | Flag::Nested { why } => write!(f, "{why}"),
+            Flag::Index { why, .. } => write!(f, "{why}"),
             Flag::Include { key, value, why, .. } => write!(f, "{key} = {value}: {why}"),
         }
     }
@@ -107,6 +120,11 @@ const UNPARSABLE: &str = "cannot parse it";
 
 pub(crate) const MOVE_BACK: &str = "the recorded .git directory can't be put back: move it back by hand";
 
+pub(crate) const WAITS: &str = "its git dir has findings that make reading it unsafe, so it is read once those are set aside";
+
+pub(crate) const INDEX_HINT: &str = "until `git reset` rebuilds it from HEAD your git shows every file deleted and untracked, \
+     and what was staged is only in the set-aside copy";
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Scope {
     pub common: PathBuf,
@@ -114,6 +132,7 @@ pub(crate) struct Scope {
     pub trees: Vec<PathBuf>,
     pub gitfiles: Vec<PathBuf>,
     pub bases: Vec<PathBuf>,
+    pub absent: bool,
 }
 
 impl Scope {
@@ -160,17 +179,22 @@ pub(crate) fn pass(scope: &Scope, record: &Checkout) -> Pass {
 }
 
 pub(crate) fn pass_within(scope: &Scope, record: &Checkout, budget: &Budget) -> Pass {
-    run(scope, record, budget, false)
+    match scope.absent {
+        true => run_absent(scope, record, budget, false),
+        false => run(scope, record, budget, false),
+    }
 }
 
 fn run(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool) -> Pass {
     let mut c = Collect::new(scope, record, budget, recording);
     if !c.roots() {
         let common = &scope.common;
+        c.gitdirs.insert(common.clone());
         c.git_dir(common, common);
         let mut dirs = Vec::new();
         let mut module_roots = vec![common.clone()];
         for admin in c.worktrees() {
+            c.gitdirs.insert(admin.clone());
             dirs.push((admin.clone(), common.clone()));
             if c.worktree(&admin) {
                 module_roots.push(admin);
@@ -178,6 +202,11 @@ fn run(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool) -> Pa
         }
         for gitfile in &scope.gitfiles {
             c.gitfile(gitfile);
+        }
+        for embedded in c.embedded() {
+            c.submodules.insert(embedded.clone());
+            dirs.push((embedded.clone(), embedded.clone()));
+            module_roots.push(embedded);
         }
         for root in module_roots {
             let mut found = Vec::new();
@@ -188,25 +217,39 @@ fn run(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool) -> Pa
             }
         }
         for (gitdir, common) in &dirs {
+            c.gitdirs.insert(gitdir.clone());
             c.git_dir(gitdir, common);
         }
+        c.indexes();
     }
-    let Collect { mut items, seen, mut warnings, incomplete, configs, submodules, .. } = c;
-    for item in items.values_mut() {
-        item.config = match configs.contains(&item.path) {
-            false => ConfigFile::Not,
-            true if item.path.parent().is_some_and(|sub| submodules.contains(sub)) => ConfigFile::Submodule,
-            true => ConfigFile::Repo,
-        };
+    c.finish()
+}
+
+fn run_absent(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool) -> Pass {
+    let mut c = Collect::new(scope, record, budget, recording);
+    c.absent_root(&scope.common);
+    c.finish()
+}
+
+impl Collect<'_> {
+    fn finish(self) -> Pass {
+        let Collect { scope, mut items, seen, mut warnings, incomplete, configs, submodules, .. } = self;
+        for item in items.values_mut() {
+            item.config = match configs.contains(&item.path) {
+                false => ConfigFile::Not,
+                true if item.path.parent().is_some_and(|sub| submodules.contains(sub)) => ConfigFile::Submodule,
+                true => ConfigFile::Repo,
+            };
+        }
+        if incomplete.get() {
+            warnings.push(format!(
+                "checked `{}` only in part: {SPENT}, so what it couldn't read is left in place",
+                scope.common.display()
+            ));
+        }
+        let clean = seen.into_iter().filter(|(path, ..)| !items.contains_key(path)).collect();
+        Pass { items: items.into_values().collect(), clean, warnings }
     }
-    if incomplete.get() {
-        warnings.push(format!(
-            "checked `{}` only in part: {SPENT}, so what it couldn't read is left in place",
-            scope.common.display()
-        ));
-    }
-    let clean = seen.into_iter().filter(|(path, ..)| !items.contains_key(path)).collect();
-    Pass { items: items.into_values().collect(), clean, warnings }
 }
 
 pub(crate) fn rederive(scope: &Scope, record: &Checkout, item: &Item, bytes: &[u8]) -> Item {
@@ -236,11 +279,17 @@ pub(crate) fn rederive(scope: &Scope, record: &Checkout, item: &Item, bytes: &[u
 
 pub(crate) fn first_record(scope: &Scope, bases: BTreeMap<String, Base>, now: u64) -> Checkout {
     let mut record = Checkout { recorded_at: now, bases, ..Checkout::default() };
-    for _ in 0..=MAX_INCLUDE_DEPTH + 1 {
+    for _ in 0..=MAX_INCLUDE_DEPTH + MAX_MODULES_DEPTH + 1 {
         if !record.hold(&run(scope, &record, &Budget::new(PASS_BUDGET), true).items) {
             break;
         }
     }
+    record
+}
+
+pub(crate) fn first_absent(scope: &Scope, now: u64) -> Checkout {
+    let mut record = Checkout { recorded_at: now, ..Checkout::default() };
+    record.hold(&run_absent(scope, &record, &Budget::new(PASS_BUDGET), true).items);
     record
 }
 
@@ -256,6 +305,9 @@ struct Collect<'a> {
     read: BTreeSet<PathBuf>,
     submodules: BTreeSet<PathBuf>,
     configs: BTreeSet<PathBuf>,
+    gitdirs: BTreeSet<PathBuf>,
+    pointers: BTreeSet<PathBuf>,
+    linked: Vec<(PathBuf, PathBuf)>,
 }
 
 impl<'a> Collect<'a> {
@@ -272,6 +324,9 @@ impl<'a> Collect<'a> {
             read: BTreeSet::new(),
             submodules: BTreeSet::new(),
             configs: BTreeSet::new(),
+            gitdirs: BTreeSet::new(),
+            pointers: BTreeSet::new(),
+            linked: Vec::new(),
         }
     }
 
@@ -349,18 +404,11 @@ impl<'a> Collect<'a> {
 
     fn finding(&mut self, f: Finding) {
         match f {
-            Finding::Commondir(p) => {
-                if let Some(flag) = self.file_flag(&p, "a commondir in a main git dir", MAX_CONFIG) {
-                    self.flag(&p, flag, Back::Nothing)
-                }
-            }
-            Finding::Symlink(p) => {
-                let flag = self.symlink_flag(&p);
-                self.flag(&p, flag, Back::Nothing)
-            }
-            Finding::Alternates(p) => {
-                if let Some(flag) = self.file_flag(&p, "alternates", MAX_CONFIG) {
-                    self.flag(&p, flag, Back::Nothing)
+            Finding::Commondir(_) | Finding::Symlink(_) | Finding::Alternates(_) => {
+                let path = f.path().to_path_buf();
+                self.pointers.insert(path.clone());
+                if let Some(flag) = self.pointer_flag(&f) {
+                    self.flag(&path, flag, Back::Nothing)
                 }
             }
             Finding::Unlisted(_, why) => self.warnings.push(why),
@@ -387,6 +435,15 @@ impl<'a> Collect<'a> {
                     Some(false) => self.flag(&file, Flag::Key { key, value }, Back::LastCopy),
                 }
             }
+        }
+    }
+
+    fn pointer_flag(&self, f: &Finding) -> Option<Flag> {
+        match f {
+            Finding::Commondir(p) => self.file_flag(p, "a commondir in a main git dir", MAX_CONFIG),
+            Finding::Alternates(p) => self.file_flag(p, "alternates", MAX_CONFIG),
+            Finding::Symlink(p) => Some(self.symlink_flag(p)),
+            _ => None,
         }
     }
 
@@ -445,6 +502,9 @@ impl<'a> Collect<'a> {
         };
         if named_back {
             self.seen(&gitdir, bytes, mode);
+            if let Some(tree) = target.parent() {
+                self.linked.push((tree.to_path_buf(), admin.to_path_buf()));
+            }
         } else {
             self.flag(&gitdir, Flag::Gitdir { value }, Back::LastCopy);
         }
@@ -479,7 +539,12 @@ impl<'a> Collect<'a> {
             None => false,
         };
         match admin {
-            Some(_) if named_back => self.seen(path, bytes, mode),
+            Some(admin) if named_back => {
+                self.seen(path, bytes, mode);
+                if let Some(tree) = path.parent() {
+                    self.linked.push((tree.to_path_buf(), admin));
+                }
+            }
             Some(_) => {
                 let why = "its worktree admin dir's gitdir doesn't name it back".into();
                 self.flag(path, Flag::Gitfile { content, why }, Back::LastCopy)
@@ -489,6 +554,11 @@ impl<'a> Collect<'a> {
                 self.flag(path, Flag::Gitfile { content, why }, Back::LastCopy)
             }
         }
+    }
+
+    fn embedded(&self) -> Vec<PathBuf> {
+        let held = self.record.embedded.iter().map(PathBuf::from);
+        held.filter(|dir| self.tree.kind(dir) == Kind::Dir).collect()
     }
 
     fn modules(&mut self, dir: &Path, found: &mut Vec<PathBuf>, depth: usize) {
@@ -811,6 +881,8 @@ pub(crate) fn hash(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
+
+mod index;
 
 #[cfg(test)]
 mod tests;

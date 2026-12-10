@@ -304,6 +304,31 @@ dir is the git dir, its `config`, alternates, `commondir` and symlinks
 checked as `check_repo` checks a checkout's main git dir) and `host_git_new` for a dir with no `.git` yet (`git
 init`; refused once one is there).
 
+A third, `host_git_index`, is the git guard's index read
+([Git guard](#git-guard)): `-C <work tree>` or `--git-dir <dir>` (run
+from `/`, so no prefix narrows the listing) through
+`run::git::IndexAt`, the same flags and env with `GIT_INDEX_FILE`
+removed, and only `ls-files --sparse --stage -z` (`--sparse` dropped on
+a git before 2.35, `git --version` read once per process), so a sparse
+index (`index.sparse` with a cone-mode sparse checkout) is listed as
+it is, never expanded. It takes `check_repo`'s pointer checks
+(`git_dirs`, `dir_findings`) but neither its key refusal nor a listing
+error (`Finding::Unlisted`: `ls-files` reads no refs), and a predicate
+the guard passes lets through the findings the record holds; a
+`--separate-git-dir` gitfile `git_dirs` refuses passes when it is the
+recorded one. `run::git::read_index` runs it as `runtime::bounded`
+does, under `INDEX_TIMEOUT`, its output capped at `MAX_INDEX_LISTING`
+bytes, and parses the output (`run::git::parse_stage`) into
+`run::git::IndexEntry`s (mode and path; `GITLINK`, `SPARSE_DIR`). A git
+that ran and exited non-zero gets one control read
+(`run::git::control_read`): the same command, under the same timeout
+and cap, with `GIT_INDEX_FILE` naming a missing file in a fresh `0700`
+dir under the temp dir, removed after. Only when the control succeeds is
+the index `IndexError::Unreadable`; a control that fails too is
+`IndexError::Skipped`, told with the first line of its stderr, as are a
+refusal, a git that can't be spawned, one killed by a signal, the
+timeout, the cap and output it can't parse.
+
 ### Trusted origin
 
 A container can also rewrite `remote.origin.url`, so every host fetch of
@@ -351,8 +376,10 @@ follow, best effort: an error is a warning, never a failed command.
   `worker_policy` and `binds::Fence::check_folders` passed the main
   folder and each `folders` entry, before `mount_folders` (with
   `git-guard = false` too). A bound base with no `.git` then is recorded
-  absent (`Record::absent`) and never gets a first record later: a `.git`
-  there afterwards is the sandbox's. A bound base no checkout holds is
+  absent (`Record::absent`, keyed by the base, its own
+  `record::Checkout` from `checks::first_absent`) and never gets a first
+  record of a checkout later: a `.git` there afterwards is the sandbox's
+  (check 9, *Bound folders inside a repo*). A bound base no checkout holds is
   recorded at its `run` (`git_guard::first_root`): a `.git` dir, a linked worktree's
   gitfile naming `<common>/worktrees/<n>` whose `commondir` names the
   common dir and whose `gitdir` names it back, or a `--separate-git-dir`
@@ -364,8 +391,10 @@ follow, best effort: an error is a warning, never a failed command.
   identity (`nofollow::identity`: dev, inode, mode, size, mtime and
   ctime, each to the nanosecond; ctime is the kernel's, which no process
   can set, so an in-place rewrite with its mtime reset still differs),
-  never by the error, linked worktrees' `gitdir`s), passing again until
-  included files are hashed too. Recording hashes every hook and reads
+  never by the error, linked worktrees' `gitdir`s, a gitlink's embedded
+  git dir (`Checkout::embedded`), nested `.git`s and bare `HEAD`s by path
+  (`Checkout::nested`), held whatever they later hold), passing again
+  until included files are hashed and embedded git dirs checked too. Recording hashes every hook and reads
   past the budget's end as nothing else does: what it can't read in
   budget is held by identity. A base of
   an already recorded common dir only joins its bases.
@@ -373,7 +402,9 @@ follow, best effort: an error is a warning, never a failed command.
   its base was recorded with, never what its `.git` names now. The roots
   are the bases, the bound worktrees and that common dir. A base with a
   `.git` but no record is warned about and not checked; one recorded
-  absent is told at each check that its `.git` isn't checked.
+  absent is a scope of its own (`checks::Scope::absent`), rooted at the
+  base, checked by `checks::pass_within` as *Bound folders inside a
+  repo* says.
 - **Root `.git`**: a base's `.git` that isn't what was recorded (a
   symlink, a gitfile where a dir was, another gitfile, a dir where a
   gitfile was, missing) is a finding. A recorded gitfile goes back; a
@@ -424,7 +455,56 @@ follow, best effort: an error is a warning, never a failed command.
   the links' text is recorded and compared, and when the end is under a
   bound path, read through `fs::Tree`, its hash too; an end outside every
   bound path (your dotfiles) is held by the links' text alone. What the
-  record holds is no finding (`record::Checkout::holds`).
+  record holds is no finding (`record::Checkout::holds`). A gitlink's
+  embedded git dir the record holds is checked as a submodule git dir.
+- **Index read** (`git_guard::checks::index`, `Collect::indexes`), after the
+  checks above: the index of each recorded base (`-C` the base, its
+  recorded gitfile passed), of each linked worktree whose `gitdir`
+  resolves on the host and names it back, bound or not (`-C` the
+  worktree), and of each submodule git dir and embedded git dir a
+  gitlink led to (`--git-dir`, up to the `modules/` walk's depth), each
+  read once per pass through `run::git::read_index`, a pointer finding
+  passing when the record holds its flag as the pass derives it
+  (`Collect::passes`). It waits, told, until those findings are set
+  aside, when the pass found what makes reading it unsafe
+  (`Collect::blocks`): in its git dir (or, for a linked worktree, the
+  common dir), as the longest checked git dir holding it, a finding in
+  a config file or a file one includes (a key, an include, one
+  unparsable or unreadable) or a pointer finding `host_git_index`
+  refuses; its work tree's `.git`; a linked worktree's `commondir` or
+  `gitdir`. A hook or a listing error holds no read back. It also waits
+  when the pass's read budget is spent, as configs went unread. An index
+  that isn't a regular file, that git ran on and failed to read, or that
+  lists a path git refuses to check out (`index::refused_path`: a `.git`
+  component in any case, `.`, `..` or an empty one, which no user's
+  index holds) is itself a finding (`Flag::Index`, held by its `lstat`
+  identity once `guard keep` puts it back, so a kept index stays until
+  it changes); a skipped read is told and the index left. Entries with
+  such paths are never checked. The first record reads every index
+  whatever the pass found, and a failed read there is no finding. Then,
+  over each index read:
+  - **Gitlinks** (check 5, `Collect::gitlink`): each mode `160000`
+    entry's `<path>/.git` (`fs::Tree`, so behind a symlinked dir it
+    counts as absent) is absent, a gitfile naming a checked submodule
+    git dir whose `core.worktree` names that path back, or a git dir the
+    record holds as embedded; anything else is a finding.
+  - **Nested git dirs** (check 8, `Collect::nested`): each ancestor dir
+    of the index's paths and each sparse-directory entry
+    (`index::tracked_dirs`), but the work tree's root and a gitlink's
+    path: a `.git` of any kind, or a `HEAD` beside `objects` and `refs`
+    or beside a `commondir` (a bare git dir), a few `lstat`s per dir.
+- **Bound folders inside a repo** (check 9, `Collect::absent_root`): a
+  base recorded absent has a `.git`, or a `HEAD` as check 8 says, at
+  its root as a finding (a sandbox's `git init`); and when git's own
+  upward search from it finds an enclosing repo (`index::enclosing`:
+  `lstat`s of each parent's `.git` up to a bare git dir, a
+  `GIT_CEILING_DIRECTORIES` entry or a filesystem boundary, as git
+  stops, unless `GIT_DISCOVERY_ACROSS_FILESYSTEM`), checks 5 and 8 run
+  over that repo's index paths under the base, read through
+  `run::git::read_index` with nothing held: a gitlink's `.git` there
+  must name a submodule git dir under that repo's `modules/` whose
+  `core.worktree` names it back. A failed or skipped read is told and
+  skipped.
 - **Budget** (`git_guard::fs::Budget`): per checkout per pass, a
   `PASS_BUDGET` for reads (`Tree::read`, pointer reads) and a separate
   `COPY_BUDGET` for cross-filesystem copies, so a rename spends nothing
@@ -433,15 +513,15 @@ follow, best effort: an error is a warning, never a failed command.
   tells, once per checkout, that it checked the checkout only in part.
   What needs no read is still found and set aside: a hook the record
   doesn't name, a symlink, a new `commondir` or alternates. A copy that
-  doesn't fit the copy budget leaves the item in place, told; only an
-  item over the per-item limits is removed without a copy (*Acts*).
+  doesn't fit the copy budget or the per-item limits leaves the item in
+  place, told (*Acts*).
 - **Acts** (`acts::apply`): each flagged path moves to
   `git-guard/<checkout>/<id>/item` (`<checkout>` is the common dir's repo
   name and a hash, `<id>` `G-` and 12 Crockford characters,
   `broker::asks::fresh_id`), beside a `manifest.toml` (`acts::Manifest`:
   id, instance, checkout, the bound root it was moved from, path, time,
   what was put back and its hash, the item's hash, whether it was
-  removed, every finding). The findings are of what was taken, not of the
+  removed (a special file), every finding). The findings are of what was taken, not of the
   pass's earlier read: once moved, the item is read from the data dir
   (`acts::read_item`, at most `MAX_ITEM`) and hashed (`acts::item_hash`;
   a symlink by its target), a file finding's hash is the item's, and a
@@ -453,8 +533,10 @@ follow, best effort: an error is a warning, never a failed command.
   bound worktree's `.git` get their last good copy back
   (`git-guard/<checkout>/last/`, refreshed, mode included, with the bytes
   a pass read and found clean); a root `.git` gitfile gets the recorded
-  one; new hooks, symlinks, a main git dir's `commondir` and alternates
-  get nothing. A changed included file under a work tree is never written:
+  one; new hooks, symlinks, a main git dir's `commondir`, alternates, a
+  gitlink's `.git`, a nested `.git` or bare `HEAD`, and an index that
+  fails its read get nothing (an index's tell says `git reset` rebuilds
+  it from `HEAD`, `checks::INDEX_HINT`). A changed included file under a work tree is never written:
   whatever goes back has the include entries naming it dropped
   (`run::git::without_entries`), and when nothing else is wrong, its own
   config goes back that way. Moves and put-backs walk from the bound root
@@ -463,15 +545,16 @@ follow, best effort: an error is a warning, never a failed command.
   again. Reads are capped (`run::git::MAX_CONFIG` for configs and
   pointers, `git_guard::fs::MAX_ITEM` for hooks); an item on another
   filesystem is copied over (`nofollow::set_aside`: each file `fstat`ed
-  once open and copied through `take` of what's left), or removed without
-  a copy when it goes over `MAX_ITEM`, deeper than
-  `nofollow::MAX_DEPTH`, more than `nofollow::MAX_ENTRIES` entries, or
-  not a file, directory or symlink; the partial copy is dropped. One that
-  fits those but not what's left of the copy budget is left in place,
-  told, with its partial copy dropped (`nofollow::Moved::Left`). The
-  removal never recurses: subdirs are lifted into the item's top dir and
-  emptied there (`nofollow::empty_dir`, up to `nofollow::MAX_REMOVE`
-  entries). A recorded root `.git` that is missing has nothing to set
+  once open and copied through `take` of what's left). One over
+  `MAX_ITEM`, deeper than `nofollow::MAX_DEPTH`, with more than
+  `nofollow::MAX_ENTRIES` entries, or past what's left of the copy
+  budget is left in place, its partial copy dropped, and told at each
+  pass with why (`nofollow::Moved::Left`: "too big to copy across
+  filesystems"); never removed. Only a special file (a FIFO, socket or
+  device: no data) is removed without a copy. The original's removal
+  after a copy never recurses: subdirs are lifted into the item's top
+  dir and emptied there (`nofollow::empty_dir`, up to
+  `nofollow::MAX_REMOVE` entries). A recorded root `.git` that is missing has nothing to set
   aside: it is told (a recorded gitfile goes back), with no set-aside dir.
 - Off unix, `git_guard::fs` has no dir handles: each path is checked
   component by component with `symlink_metadata`, then used, so a swap in
@@ -480,7 +563,7 @@ follow, best effort: an error is a warning, never a failed command.
   `run`, `rebuild` and `start` also the build notes), with the path, id,
   instance, time, every finding (`key = value`, `` hook `name` ``, a
   symlink's target), what was put back and where the item is kept, or why
-  it was removed or left in place; a set-aside item's tell ends with the
+  it was removed or left in place (ending `left in place: <why>`); a set-aside item's tell ends with the
   `devsandbox guard keep <id>` that puts it back (for an item with no
   hash: records it, the item moved back by hand).
 - **Hatches**:

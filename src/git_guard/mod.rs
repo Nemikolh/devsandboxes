@@ -13,9 +13,9 @@
 //! named, and the guard never takes a common dir from the current `.git`,
 //! which the sandbox can rewrite. Every file it reads or moves under a bound
 //! path goes through handles that never follow a symlink ([`fs`]). Set-aside
-//! items are never deleted unless too big to copy. The record, the last
-//! good copies and the set-aside items live in the data dir, which
-//! `key_guard` keeps out of every container.
+//! items are never deleted: one too big to copy is left in place. The
+//! record, the last good copies and the set-aside items live in the data
+//! dir, which `key_guard` keeps out of every container.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -183,13 +183,13 @@ fn record_at(path: &Path, binds: &[Bind], now: u64) -> Result<Vec<String>> {
         let mut fresh: BTreeMap<PathBuf, (Scope, BTreeMap<String, Base>)> = BTreeMap::new();
         for bind in binds {
             let Ok(base) = bind.base.canonicalize() else { continue };
-            if record.holder(&base).is_some() || record.absent.contains(&key(&base)) {
+            if record.keyed(&base).is_some() {
                 continue;
             }
             let (common, root) = match first_root(&base) {
                 Ok(Some(found)) => found,
                 Ok(None) => {
-                    record.absent.insert(key(&base));
+                    record.absent.insert(key(&base), checks::first_absent(&absent_scope(&base), now));
                     continue;
                 }
                 Err(why) => {
@@ -248,6 +248,11 @@ fn new_scope(common: &Path) -> Scope {
     Scope { common: common.to_path_buf(), roots: vec![common.to_path_buf()], ..Scope::default() }
 }
 
+fn absent_scope(base: &Path) -> Scope {
+    let at = vec![base.to_path_buf()];
+    Scope { common: base.to_path_buf(), roots: at.clone(), trees: at, absent: true, ..Scope::default() }
+}
+
 fn add_bind(scope: &mut Scope, base: &Path, worktree: Option<&Path>) {
     let add = |list: &mut Vec<PathBuf>, path: PathBuf| {
         if !list.contains(&path) {
@@ -291,7 +296,8 @@ fn guard_within(
             if *off && others_off(record, &scope.common, others) {
                 continue;
             }
-            let Some(held) = record.checkouts.get(&key(&scope.common)) else { continue };
+            let held = if scope.absent { &record.absent } else { &record.checkouts };
+            let Some(held) = held.get(&key(&scope.common)) else { continue };
             let pass = checks::pass_within(scope, held, &fs::Budget::new(reads));
             let copies = fs::Budget::new(fs::COPY_BUDGET);
             let ctx = acts::Ctx { record: held, dir: &dir.join(checkout_name(&scope.common)), instance, now, budget: &copies };
@@ -311,7 +317,7 @@ fn checkout_name(common: &Path) -> String {
 
 fn others_off(record: &Record, common: &Path, others: Option<&[(PathBuf, bool)]>) -> bool {
     let Some(others) = others else { return false };
-    let binding = |base: &PathBuf| base.canonicalize().ok().is_some_and(|b| record.holder(&b).map(Path::new) == Some(common));
+    let binding = |base: &PathBuf| base.canonicalize().ok().is_some_and(|b| record.keyed(&b).as_deref() == Some(common));
     others.iter().filter(|(base, _)| binding(base)).all(|(_, off)| *off)
 }
 
@@ -320,13 +326,14 @@ fn scopes(binds: &[Bind], record: &Record) -> (Vec<(Scope, bool)>, Vec<String>) 
     let mut warnings = Vec::new();
     for bind in binds {
         let Ok(base) = bind.base.canonicalize() else { continue };
+        if record.absent.contains_key(&key(&base)) {
+            let (_, off) = scopes.entry(base.clone()).or_insert_with(|| (absent_scope(&base), true));
+            *off &= bind.off;
+            continue;
+        }
         let Some(common) = record.holder(&base).map(PathBuf::from) else {
             if base.join(".git").symlink_metadata().is_ok() {
-                warnings.push(if record.absent.contains(&key(&base)) {
-                    format!("git guard: `{}` had no git at its first run; a .git there now isn't checked", base.display())
-                } else {
-                    format!("git guard: `{}` has no record yet, so it isn't checked", base.display())
-                });
+                warnings.push(format!("git guard: `{}` has no record yet, so it isn't checked", base.display()));
             }
             continue;
         };

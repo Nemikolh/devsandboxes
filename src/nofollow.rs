@@ -176,7 +176,7 @@ pub(crate) enum Moved {
     Kept,
     Copied(u64),
     Removed(String),
-    Left,
+    Left(String),
 }
 
 pub(crate) const MAX_DEPTH: usize = 64;
@@ -203,19 +203,25 @@ pub(crate) fn set_aside(root: &Path, rel: &str, dest: &Path, name: &str, cap: u6
         Moved::Removed("not a file, directory or symlink".into())
     } else {
         let mut limits = Limits { item: cap, budget, copied: 0, entries: 0 };
-        match copy_tree(dir.as_raw_fd(), leaf, &st, to.as_raw_fd(), &name, 0, &mut limits)? {
-            None => Moved::Copied(limits.copied),
-            Some(stop) => {
-                drop_partial(&dest.join(name.to_string_lossy().as_ref()))?;
-                match stop {
-                    Stop::Item(why) => Moved::Removed(why),
-                    Stop::Budget => return Ok(Moved::Left),
-                }
-            }
+        let stop = copy_tree(dir.as_raw_fd(), leaf, &st, to.as_raw_fd(), &name, 0, &mut limits)?;
+        if stop.is_some() {
+            drop_partial(&dest.join(name.to_string_lossy().as_ref()))?;
+        }
+        match after_copy(stop, limits.copied) {
+            Moved::Left(why) => return Ok(Moved::Left(why)),
+            moved => moved,
         }
     };
     remove_tree(dir.as_raw_fd(), leaf, &st)?;
     Ok(moved)
+}
+
+fn after_copy(stop: Option<Stop>, copied: u64) -> Moved {
+    match stop {
+        None => Moved::Copied(copied),
+        Some(Stop::Item(why)) => Moved::Left(format!("too big to copy across filesystems ({why})")),
+        Some(Stop::Budget) => Moved::Left("copying it across filesystems would pass the pass's copy budget".into()),
+    }
 }
 
 fn drop_partial(copy: &Path) -> io::Result<()> {
@@ -816,6 +822,32 @@ mod tests {
         }
         let mut limits = Limits { item: 1 << 20, budget: 1 << 20, copied: 0, entries: 0 };
         assert_eq!(copy_of(&r, &dest, "many", &mut limits), Some(Stop::Item(format!("more than {MAX_ENTRIES} entries"))));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_item_over_a_copy_limit_is_left_in_place_never_removed() {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(after_copy(None, 7), Moved::Copied(7));
+        let left = after_copy(Some(Stop::Item("bigger than 8 MiB".into())), 0);
+        assert_eq!(left, Moved::Left("too big to copy across filesystems (bigger than 8 MiB)".into()));
+        assert!(matches!(after_copy(Some(Stop::Budget), 0), Moved::Left(why) if why.contains("copy budget")));
+
+        let root = temp("crossfs");
+        let shm = PathBuf::from("/dev/shm").join(format!("devsandbox-nofollow-crossfs-{}", std::process::id()));
+        let other_fs = std::fs::create_dir_all(&shm).is_ok()
+            && std::fs::metadata(&shm).unwrap().dev() != std::fs::metadata(&root).unwrap().dev();
+        if other_fs {
+            let r = root.join("r");
+            std::fs::write(r.join("a/big"), vec![0u8; 100]).unwrap();
+            let got = set_aside(&r, "a/big", &shm, "item", 10, u64::MAX).unwrap();
+            assert!(matches!(&got, Moved::Left(why) if why.starts_with("too big to copy across filesystems")), "{got:?}");
+            assert_eq!(std::fs::read(r.join("a/big")).unwrap().len(), 100, "left in place");
+            assert!(!shm.join("item").exists(), "no partial copy");
+            assert_eq!(set_aside(&r, "a/big", &shm, "item", 1000, u64::MAX).unwrap(), Moved::Copied(100));
+            assert!(!r.join("a/big").exists());
+        }
+        let _ = std::fs::remove_dir_all(&shm);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -126,7 +126,7 @@ mod plain {
         Kept,
         Copied(u64),
         Removed(String),
-        Left,
+        Left(String),
     }
 
     fn walk(root: &Path, rel: &str) -> Result<PathBuf, Kind> {
@@ -207,9 +207,9 @@ mod plain {
         let moved = if !meta.is_file() {
             Moved::Removed("not a file".into())
         } else if meta.len() > cap {
-            Moved::Removed(format!("bigger than {cap} bytes"))
+            return Ok(Moved::Left(format!("too big to copy across filesystems (bigger than {cap} bytes)")));
         } else if meta.len() > budget {
-            return Ok(Moved::Left);
+            return Ok(Moved::Left("copying it across filesystems would pass the pass's copy budget".into()));
         } else {
             Moved::Copied(std::fs::copy(&path, &to)?)
         };

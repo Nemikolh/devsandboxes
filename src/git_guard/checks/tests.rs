@@ -177,6 +177,83 @@ fn submodule_git_dirs_are_walked_and_their_worktree_key_must_name_back() {
 }
 
 #[test]
+fn a_gitlinks_gitfile_must_name_its_submodule_git_dir_whose_worktree_names_it_back() {
+    let root = temp("guard-gitlinkfile");
+    let up = root.join("up");
+    init(&up);
+    std::fs::write(up.join("f"), "x\n").unwrap();
+    git_in(&up, &["add", "f"]);
+    git_in(&up, &["commit", "-q", "-m", "x"]);
+    let base = root.join("base");
+    let git = init(&base);
+    git_files(&base, &["submodule", "add", "-q", up.to_str().unwrap(), "a/b"]);
+    git_in(&base, &["commit", "-q", "-m", "s"]);
+    let scope = scope_of(&base, None);
+    let record = first(&scope);
+    assert!(record.embedded.is_empty() && record.nested.is_empty() && record.gitfiles.is_empty(), "{record:?}");
+    let clean = pass(&scope, &record);
+    assert!(clean.items.is_empty() && clean.warnings.is_empty(), "{clean:?}");
+
+    let dotgit = base.join("a/b/.git").canonicalize().unwrap();
+    let other = init(&root.join("other"));
+    std::fs::write(&dotgit, format!("gitdir: {}\n", other.display())).unwrap();
+    let found = pass(&scope, &record);
+    let config = git.join("modules/a/b/config");
+    assert_eq!(item_paths(&found), [config.as_path(), dotgit.as_path()], "check 4 no longer finds it named back either");
+    assert!(flags_at(&found, &dotgit)[0].contains("a gitlink's .git not naming a submodule git dir"), "{:?}", found.items);
+    assert_eq!(back_of(&found, &dotgit), Some(Back::Nothing));
+
+    std::fs::write(&dotgit, "gitdir: ../../.git/modules/a/b\n").unwrap();
+    git_files(&base, &["config", "--file", git.join("modules/a/b/config").to_str().unwrap(), "core.worktree", "../../../../other"]);
+    let found = pass(&scope, &record);
+    assert!(item_paths(&found).contains(&dotgit.as_path()), "core.worktree no longer names it back: {:?}", found.items);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_index_read_passes_a_held_pointer_by_its_flag_not_by_its_path() {
+    use std::os::unix::fs::symlink;
+    let root = temp("guard-heldflag");
+    let git = init(&root.join("base"));
+    let shared = root.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::remove_dir_all(git.join("hooks")).unwrap();
+    symlink(&shared, git.join("hooks")).unwrap();
+    let scope = scope_of(&root.join("base"), None);
+    let record = first(&scope);
+    let budget = Budget::new(PASS_BUDGET);
+    let c = Collect::new(&scope, &record, &budget, false);
+    let hooks = Finding::Symlink(git.join("hooks"));
+    assert!(c.passes(&hooks), "the recorded link");
+    std::fs::remove_file(git.join("hooks")).unwrap();
+    symlink(&root, git.join("hooks")).unwrap();
+    assert!(!c.passes(&hooks), "the same path, another target");
+    assert!(!c.passes(&Finding::Alternates(git.join("objects/info/alternates"))));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn index_paths_git_refuses_to_check_out_are_dropped() {
+    for path in [".git/x", "a/.GIT/x", "a/.Git", "a/../b", "./a", "a//b", "/a"] {
+        assert!(index::refused_path(Path::new(path)), "{path}");
+    }
+    for path in ["a/.gitx", ".github/x", "a/b.git/HEAD", "..a/b", ".gitignore"] {
+        assert!(!index::refused_path(Path::new(path)), "{path}");
+    }
+}
+
+#[test]
+fn tracked_dirs_are_every_ancestor_and_each_sparse_directory() {
+    use crate::commands::run::git::{IndexEntry, GITLINK, SPARSE_DIR};
+    let e = |mode, path: &str| IndexEntry { mode, path: path.into() };
+    let entries = [e(0o100644, "top"), e(0o100644, "a/b/c/f"), e(0o100644, "a/b/g"), e(GITLINK, "s/sub"), e(SPARSE_DIR, "x/y")];
+    let dirs: Vec<_> = index::tracked_dirs(&entries).into_iter().collect();
+    let want = ["a", "a/b", "a/b/c", "s", "x", "x/y"].map(PathBuf::from);
+    assert_eq!(dirs, want);
+}
+
+#[test]
 fn includes_under_bound_paths_are_checked_by_hash_and_others_left_alone() {
     let root = temp("guard-includes");
     let base = root.join("base");
@@ -398,8 +475,10 @@ fn past_the_read_budget_nothing_recorded_is_a_finding_and_the_pass_says_so() {
     let found = pass_within(&scope, &record, &Budget::new(config + 2 * 403 + 5));
     assert_eq!(item_paths(&found), [git.join("hooks/post-checkout")], "a new hook needs no read");
     assert_eq!(flags_at(&found, &git.join("hooks/post-checkout")), ["hook `post-checkout` (not in the record)"]);
-    assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
-    assert!(found.warnings[0].contains(&format!("checked `{}` only in part", git.display())), "{:?}", found.warnings);
+    assert_eq!(found.warnings.len(), 2, "{:?}", found.warnings);
+    let waits = format!("did not read `{}` this pass: {SPENT}, so its config may be unread", git.join("index").display());
+    assert_eq!(found.warnings[0], waits);
+    assert!(found.warnings[1].contains(&format!("checked `{}` only in part", git.display())), "{:?}", found.warnings);
     assert!(!is_clean(&found, &git.join("hooks/pre-push")), "unread, so no fresh last copy");
     std::fs::remove_dir_all(&root).unwrap();
 }
