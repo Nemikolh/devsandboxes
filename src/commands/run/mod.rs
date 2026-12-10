@@ -1362,6 +1362,7 @@ mod tests {
         let sent = crate::serve::fleet::cred_state::StateRequest {
             claims: [("chatgpt".to_string(), ClaimState::Granted)].into(),
             access: table.clone(),
+            minted: Default::default(),
         };
         crate::serve::fleet::cred_state::apply(fresh.instances.get_mut("web-2").unwrap(), &sent);
         let saved = save_record(&mut fresh, "web-2", placed(ClaimState::None));

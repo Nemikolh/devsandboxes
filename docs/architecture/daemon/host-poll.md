@@ -36,7 +36,8 @@ A `serve-poll` thread. Each pass lists every devsandbox container once
 4. hands it to the git guard watch ([below](#the-git-guard-watch));
 5. hands it, with urgent containers, to the bridge worker
    (`Bridges::spawn_worker`, its own thread owning every bridge, given
-   the credential broker built once at the poll's start:
+   the credential broker `daemon::run` built once before `Host::start`,
+   the one `CRED`'s `call` and `open` serve with too:
    [broker](../credentials/broker.md));
 6. while any root is watched, collects snapshots (below).
 

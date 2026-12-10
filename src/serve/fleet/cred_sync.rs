@@ -518,7 +518,15 @@ mod tests {
             moved: None,
             remotes: Default::default(),
             github: Vec::new(),
-            claims: vec![PlacedClaim { kind: "sentry".into(), version, phantom: "sntrys_x".into(), minted: BTreeMap::new() }],
+            claims: vec![PlacedClaim {
+                kind: "sentry".into(),
+                features: Vec::new(),
+                builtin: false,
+                version,
+                claim: String::new(),
+                phantom: "sntrys_x".into(),
+                minted: BTreeMap::new(),
+            }],
             lfs: None,
             sent: None,
         }
@@ -617,6 +625,18 @@ mod tests {
         let sent = states(&seen);
         assert_eq!(sent.len(), 3, "an `access` edit");
         assert_eq!(sent[2].access["sentry"].scopes, ["project:read", "org:read"]);
+        assert_eq!(sent[2].minted["sentry"], BTreeMap::new());
+
+        placements::update(&io.data.join("placements.json"), |all| {
+            all[0].claims[0].minted.insert("refresh_token".into(), "sntrys_r".into());
+        })
+        .unwrap();
+        push(&io, &ctl, &mut memo, false, Instant::now());
+        let sent = states(&seen);
+        assert_eq!(sent.len(), 4, "a brokered login on the placer minted a phantom");
+        assert_eq!(sent[3].minted["sentry"], BTreeMap::from([("refresh_token".to_string(), "sntrys_r".to_string())]));
+        push(&io, &ctl, &mut memo, false, Instant::now());
+        assert_eq!(states(&seen).len(), 4);
         let _ = std::fs::remove_dir_all(&base);
     }
 

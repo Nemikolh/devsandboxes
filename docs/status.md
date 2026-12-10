@@ -64,9 +64,11 @@ is frozen: no new work on it.
   per-instance phantoms for credentials kept on the host (a placed
   instance's: on the member that placed it), under per-sandbox policy.
   Built locally: sentry (with its org fence), gh and git, and permission
-  requests for asked scopes and `presence` calls. Next: `CRED` for
-  placed instances (step 1; then the live config drops its gh and sentry
-  mounts), presence on git pushes (step 2).
+  requests for asked scopes and `presence` calls; a placed instance's
+  claims wired and its logins served by the member that placed it. Next:
+  the rest of `CRED` for placed instances, its credentialed calls (step
+  1; then the live config drops its gh and sentry mounts), presence on
+  git pushes (step 2).
   → [plan](plans/active/credentials.md)
 - **credentials**: npm's registry with no feature. Wired in every
   sandbox with JS tooling, created by this release or later, unless the
@@ -762,11 +764,11 @@ is frozen: no new work on it.
   covers on demand, `member-ca.toml` removed since the run) reaches a
   running container only at its next `start`. On an instance placed by
   another member, claims are wired and checked by the member that placed
-  it over `CRED` (each `granted` or `none`), but calls aren't relayed
-  there yet: the worker's broker refuses every call needing the
-  credential and every brokered login (a tool's own login there is
-  refused until they are), whatever state the placer last sent. A
-  wiring sent again from the worker's daemon that the placer refuses
+  it over `CRED` (each `granted` or `none`), and its brokered logins
+  (exchanges, refreshes, device logins, authorize opens) are served
+  there, but calls needing the credential aren't relayed yet: the
+  worker's broker refuses them whatever state the placer last sent
+  ([credentials](plans/active/credentials.md) step 1). A wiring sent again from the worker's daemon that the placer refuses
   (an unapproved version) leaves every claim `none` until a `rebuild`,
   even once approved there. Its base-URL claims, and
   every claim of one whose run carries no placement id, are skipped with
@@ -795,7 +797,7 @@ is frozen: no new work on it.
   re-created under its name stays outside its entry. A pinned repo
   renamed again is called by its previous name until the cached answer
   expires (1 h). A placed instance gets no
-  fence, as its calls aren't relayed to the member that placed it (step 1). Pushes in the fence get no branch
+  fence, as its credentialed calls aren't relayed to the member that placed it (step 1). Pushes in the fence get no branch
   or tag rules (not planned: GitHub's branch protection binds every
   client), and a push refused for its scope or fence is a `403` at
   `info/refs` with the reason as text, never a per-ref `report-status`.

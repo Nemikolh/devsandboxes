@@ -230,7 +230,8 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
    - **`profile <name> [<profile>]`** — show an instance's profile and what
      its sandbox allows, or switch it (no restart). Exact instance name.
    - **`rename <name> <new>`** — rename an instance (state only; the
-     container keeps its name). Exact instance name.
+     container keeps its name). Exact instance name; the new one has no
+     spaces and no `/`.
    - **`done <name>`** / **`undone <name>`** — mark an instance done (kept
      as is, shown dimmed) / clear the mark.
    - **`port <name> [--service <s>] [--address <ip>] <port|host:port>…`** —

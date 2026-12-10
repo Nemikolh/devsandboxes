@@ -12,7 +12,9 @@ home of its own credentials: its broker serves the instances on it. An
 instance placed by another member has its claims wired and checked by
 that member over `CRED`, each `granted` or `none`
 ([images and features](../instances/images-and-features.md#credential-claims)),
-but its worker's broker never injects into them.
+and its logins go to that member, whose broker serves them
+([Placed instances](#placed-instances)); its worker's broker never
+injects into its claims.
 The provider claims devsandbox ships
 (`anthropic`) are in [providers](providers.md). What isn't built yet:
 [status](../../status.md#credentials).
@@ -44,7 +46,10 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 `src/broker/refusal.rs` (`Refusal`), `src/broker/audit.rs` (`Audit`,
 `Line`), `src/broker/head.rs`, `src/broker/body.rs`, `src/broker/guard.rs`,
 `src/broker/redact.rs`, `src/broker/upstream/` (`Upstream`, `Upgraded`),
-`src/serve/host.rs` (`poll`, where the broker is built),
+`src/broker/placed.rs` (`request`, `Relay`, `Unrelayed`, `Placement`,
+`status_of`), `src/serve/fleet/cred_call.rs` (`Placed`, `record`,
+`relay`, `open_on_placer`),
+`src/serve/daemon.rs` (`run`, where the broker is built),
 `src/credentials/claim.rs` (`from_canonical`, `Pinned::fenced`),
 `src/credentials/fence.rs` (`normalize`, `repo_arg`),
 `src/credentials/oauth/refresh.rs` (`Renewer`, `refresh`, `due`,
@@ -58,9 +63,12 @@ Each claimed instance's helper listens on `127.0.0.1:<port>` per upstream
 of its claims ([in-container](../helper/in-container.md#broker-listeners))
 and carries each connection to the host as an `HTTP_PROXY` stream on its
 bridge, with a `ProxyHeader` naming the upstream and the listener port.
-`serve::host::poll` builds one `broker::serve::Service` at start
-(`Service::from_host`: the user's `state.toml`, the host's native TLS
-roots and proxy env, built once) and hands it to `Bridges::spawn_worker`,
+The daemon builds one `broker::serve::Service` at start
+(`serve::daemon::run`, `Service::from_host`: the user's `state.toml`, the
+host's native TLS roots and proxy env, built once; `with_peers` and
+`with_relay` given the data dir and socket dir), keeps it for `CRED`'s
+`call` and `open` ([Placed instances](#placed-instances)) and hands it
+through `serve::host::poll` to `Bridges::spawn_worker`,
 so every daemon bridge advertises `caps::HTTP_PROXY` and passes each
 stream to `Broker::serve` with its `Caller`, the instance key and
 `instance_id` of the bridge that carried it
@@ -89,7 +97,9 @@ LFS transfers, not calls: `Service::lfs_request` serves them
 2. `guard::refuse_browser` (any `Origin` or `Sec-Fetch-Site`) and
    `guard::check_host` (`Host` must be `127.0.0.1:<listener>`, or in
    intercept mode the `CONNECT` target, port 443 by default): `403`.
-3. `state.toml` is read (`State::load_at`); an LFS batch's body is read
+3. `state.toml` is read (`State::load_at`); a placed instance's request
+   to a claim's auth upstream but a `pass` probe goes to the member that
+   placed it from here ([Placed instances](#placed-instances)); an LFS batch's body is read
    whole (`batch_body`, at most `route::MAX_LFS_BATCH`, after the `100
    Continue` it asked for; [git](git.md#lfs)), and so is a GraphQL
    request's to a claim with GraphQL routes (`graphql_body`,
@@ -217,8 +227,9 @@ only for a call carrying the phantom). First refusal answers:
    instance's profile; none names `devsandbox login <kind>`. A placed
    instance's claim (`InstanceClaim::state` set) never reads this host's
    home, which isn't its home: the call is refused (`policy::read_sources`,
-   the same for a brokered login's exchange), `granted` or `none`
-   alike.
+   which the exchange's path keeps too, though a placed instance's logins
+   never reach policy here: [Placed instances](#placed-instances)),
+   `granted` or `none` alike.
 6. **Approved version**: the claim's version must be one the credential
    approved (`Entry::approved_claim`), else a refusal naming
    `devsandbox access approve <credential>`. A built-in claim
@@ -1055,6 +1066,9 @@ can't be brokered from a sandbox: <hint> ``. Then:
 
 A refused URL is never opened: `serve::opens::send` logs `<instance>:
 not opening <url>: <why>` and ends it in a `refused` `opens.done`.
+A placed instance's URL on one of its claims' authorize endpoints, or
+near one, is rewritten or refused by the member that placed it instead
+([Placed instances](#placed-instances)).
 
 This guards the client's own login, not a hostile one: a sandbox that
 opens a redirector or a look-alike host ending on the provider's
@@ -1387,6 +1401,80 @@ the flow, a provider error, a refresh's token or login), `leak` or
 `error`, with `request` and `decided` once a request was opened. Never a
 token, code, verifier or phantom.
 
+### Placed instances
+
+A placed instance's logins live on the member that placed it, its
+placer, where the user and its store are: the flow the opener records,
+the exchange that needs it, the login request, the stored tokens, the
+refresh grants answered from them. Its worker's broker keeps none of it
+(the decision: [decisions](decisions.md#placed-logins-on-the-placer)).
+
+- **Calls**: on the worker, `Service::request` sends every request of an
+  instance whose record carries a placement id (`Instance::placement`)
+  to one of its claims' auth upstreams but a `pass` probe
+  (`policy::pass_route`), whatever the claim's state, to the placer, after
+  the head is read, the WebSocket, browser and `Host` guards passed and
+  `state.toml` read, and before any body is read for policy
+  (`Service::relay`). Its body is read whole first, at most
+  `exchange::MAX_BODY` (64 KiB, else a `413`), after the `100 Continue` it
+  asked for; the request goes as `placed::request` writes it: the head
+  as read, without its framing, `Expect` and connection fields, the body
+  under `Content-Length` and `Connection: close`. `CRED`'s `call`
+  carries it (`fleet::cred_call::relay`,
+  [fleet](../daemon/fleet.md#cred)) to the member whose fleet root holds
+  the instance's config (`fleet::packages::placer`), and the placer's
+  answer is streamed to the tool as it comes, each read within
+  `placed::ANSWER_WAIT` (`claim::MAX_HOLD_SECS` and two minutes: a login
+  request's hold); the connection closes after it. A pass probe goes
+  from the worker as any instance's.
+- **The placer down**: one it can't reach (no link nor route, a stream cut
+  before its answer, nothing answered), or whose broker isn't up yet (its
+  `ok: false` marked `retry`), is a `503` `server_error` with
+  `Retry-After: 30` (`placed::RETRY_AFTER_SECS`), the reason and
+  `a login goes through the member that placed this sandbox` in its
+  description; any other `ok: false` a `403` naming its why. Both in
+  OAuth's shape. The worker's `access.log` has one line per call:
+  `relayed` with the placer's status, or the refusal.
+- **On the placer**: `Service::serve_placed` serves the one request on
+  the `CRED` stream as `Service::request` does an intercepted one, its
+  host the call's upstream, its caller the placement (`<machine>/<instance>`,
+  the placement id as `instance_id`), and its records
+  `state.toml`'s plus one per settled placement with claims, but one
+  whose key names an instance of this host, which isn't served and is
+  logged (`Service::load`; `rename` refuses a `/`)
+  (`placed::Placement::records`, `fleet::cred_call::record`: the claims
+  the placement keeps, its profile, its repos as the fence, its root as
+  the config root, the id as incarnation; no `placer_access`, so the
+  placer's own config's `access` reads). Everything above then runs
+  there: the guards again, policy (so a phantom of another placement or
+  of its own instances is a `leak`), the exchange with the placer's
+  flow, its login request, its store, the refresh grants and device
+  polls, and a login's minted phantoms are recorded on the placement
+  (`Placement::mint`, `placements::PlacedClaim::minted`), never in
+  `state.toml`; `CRED`'s `state` pushes them to the worker, which adopts
+  them into its record (`cred_state::apply`), so its own leak check knows
+  them and a `rebuild` sends them again. A request that isn't to one of the claim's auth hosts,
+  or is a pass probe, is a `400` there. The stream's reads and writes
+  are bounded by `placed::PLACER_WAIT` (30 s) but the login request's
+  hold, the head and body caps are the broker's own, and what the worker
+  sent past what was read is drained (up to `placed::DRAIN_LIMIT`)
+  before the close. Its `access.log` lines name the placement.
+- **Opens**: `open::prepare` on the worker sends a URL on (or near) an
+  authorize endpoint of one of a placed instance's claims, brokered or
+  `browserRefused` (`logins::on_authorize`), to the placer over
+  `CRED`'s `open` (`fleet::cred_call::open_on_placer`) instead of
+  rewriting it. The placer refuses one off its claims' authorize
+  endpoints (`logins::on_authorize` over the placement's claims), else
+  rewrites or refuses it (`open::broker_login`), recording the flow under
+  the placement id, and answers the URL. The worker refuses an answer on
+  one of its claims' authorize endpoints that is the URL it sent, or
+  still carries a loopback callback (`open::loopback_ports`), and routes
+  any other as any open:
+  `open.deliver` to the member the user last attached from, usually the
+  placer ([fleet](../daemon/fleet.md#opening-urls)). A refusal, or a
+  placer the worker can't reach, refuses the open with why. Any other URL
+  is prepared on the worker as a local instance's.
+
 ## Renewal
 
 An OAuth record with a refresh token is renewable: `Renewer` (one per
@@ -1465,7 +1553,8 @@ An `Action::Ask` holds the call on its connection's thread (each
 bridged connection has its own, so only that connection waits) while a
 request waits in `asks::Registry`, the daemon's one (`Shared::new`
 makes it over `state.toml`'s dir, the broker's data dir; `daemon::run`
-hands it through `Host::start` to `Service::from_host`):
+hands it to `Service::from_host` and, for the bridges' worker, to
+`Host::start`):
 
 - **Ids**: `R-` and 12 Crockford base32 characters, 60 bits from the OS
   random source (`asks::fresh_id`): unguessable to another instance,
@@ -1650,7 +1739,8 @@ take it past 10 MiB (`MAX_BYTES`). Fields: `time` (RFC 3339 UTC),
 `instance`, `instance_id`, `incarnation`, `kind`, `credential`, `method`,
 `route` (the path before injection, query dropped), `scope`, `verdict`
 (`allow`, `uninjected`, `outside`, `refused`, `pending`, `denied`,
-`leak`, `error`; for kind `packages`, a [cache host](#cache-hosts)'s
+`leak`, `error`, `relayed` for a placed instance's login sent to its
+placer ([Placed instances](#placed-instances)); for kind `packages`, a [cache host](#cache-hosts)'s
 request, `hit`, `stored`, `peer`, `missed`, `passed`), `reason`, `status`, `phantom` (`own`, `other-claim`,
 `foreign`), `refreshed: true` when the call renewed the token, and for a
 held call `request` (its id) and `decided` (`once`, `instance`,

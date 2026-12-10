@@ -30,6 +30,8 @@
 //!   connections to.
 //! - [`packages`] (unix): the package cache, registry tarballs answered
 //!   from and kept in a per-machine store.
+//! - [`placed`] (unix): a placed instance's logins, relayed from its
+//!   worker's broker to the member that placed it.
 //! - [`websocket`] (unix): a switched WebSocket's two TLS connections
 //!   relayed as opaque bytes.
 //!
@@ -74,6 +76,8 @@ pub mod logins;
 pub mod orgs;
 #[cfg(unix)]
 pub mod packages;
+#[cfg(unix)]
+pub mod placed;
 #[cfg(unix)]
 pub mod policy;
 pub mod presence;

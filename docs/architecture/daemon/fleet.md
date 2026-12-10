@@ -288,7 +288,10 @@ link: `src/serve/fleet/pty_client.rs` (`Request`, `header`, `End`,
 `Op`, `Handlers`, `dispatch`, `read_line`, `serve`, `refuse`, `refused`, `open`,
 `request`, `LINE_LIMIT`, `DRAIN_LIMIT`), `src/serve/fleet/wiring.rs`
 (`WireRequest`, `WireClaim`, `Template`, `WireAnswer`, `ClaimAnswer`,
-`Filled`, `Refusal`, `authorize`, `matched`, `answer`, `serve`, `ask`, `ANSWER_WAIT`, `MINTED_KINDS`), `src/serve/fleet/agent_routes.rs` (`wanted`,
+`Filled`, `Refusal`, `authorize`, `matched`, `answer`, `serve`, `ask`, `ANSWER_WAIT`, `MINTED_KINDS`),
+`src/serve/fleet/cred_call.rs` (`CallFields`, `OpenFields`, `OpenAnswer`,
+`authorize`, `auth_upstream`, `record`, `Placed`, `call`, `serve_call`,
+`open`, `serve_open`, `relay`, `open_on_placer`), `src/serve/fleet/agent_routes.rs` (`wanted`,
 `AgentRoutes`, `Io`), `Options::agent_probe` and
 `Shared::agent_routed_members` in `src/serve/daemon.rs`,
 `src/serve/fleet/pty.rs` (`METHOD`, `code`, `Header`, `parse_header`,
@@ -3372,7 +3375,9 @@ host:
    state key and config root. An authorize URL of a brokered claim the
    instance holds is rewritten here, or refused: never routed, one
    `serve.log` line and a refused `opens.done`
-   ([brokered login](../credentials/broker.md#brokered-login)).
+   ([brokered login](../credentials/broker.md#brokered-login)); a placed
+   instance's is rewritten or refused by the member that placed it, over
+   [`CRED`](#cred)'s `open`, then routed here.
 2. **Routes** it (`opens::route` over `Attaches::latest`): nothing
    attached yet (or a member's attach that ended the window ago or more),
    or this host's own attach last → opened here (`open::open_here`); a
@@ -3656,7 +3661,10 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   the placer minted>, …}`, the op's own fields beside those two
   (`Request::fields`).
 - **The answer** is one line, `cred::Answer`: `{"ok": true}`, then the
-  op's own bytes, or `{"ok": false, "why": <reason>}`, then the close.
+  op's own bytes, or `{"ok": false, "why": <reason>}`, then the close; a
+  refusal for a passing state of the answering end (`call` and `open`
+  before its broker is up) adds `"retry": true` (`Answer::retryable`), so
+  the opener may send it again.
   Each line is at most `cred::LINE_LIMIT` (64 KiB, newline included),
   read byte by byte (`cred::read_line`) so the bytes after it stay
   unread. A refusal drains what the opener sent past its request (up to
@@ -3672,8 +3680,8 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   `state`, `call`, `open`, `lfs`, `wait`: `unknown op`) and an op
   without a handler in the `cred::Handlers` it serves with (`not
   served`); each refusal is logged (`fleet: refused a CRED <op> from
-  <peer>: <why>`). The daemon's `Handlers` serves `wire` and `state`
-  (below); every other op is `not served`.
+  <peer>: <why>`). The daemon's `Handlers` serves `wire`, `state`,
+  `call` and `open` (below); every other op is `not served`.
 - **The opener**: `cred::open` reaches the member through
   `fleet::route::connect` for `CRED` (its link socket, else its route
   socket), `cred::request` writes the request (refusing one over the cap
@@ -3723,7 +3731,8 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
     written" (`instance::Rendered::unwritten`), naming no login the
     sandbox could do itself.
   - **The answer**: it keeps every accepted claim on the entry
-    (`Entry::claims`, `Entry::lfs`) and answers, after `{"ok": true}`, one
+    (`Entry::claims`: kind, features, built-in or not, version, the
+    canonical claim it parsed, phantoms; `Entry::lfs`) and answers, after `{"ok": true}`, one
     `wiring::WireAnswer` line: per claim (`ClaimAnswer`) `granted` when a
     credential resolves for the profile, else `none`, its minted
     phantoms, and for a granted one its files filled from the login it
@@ -3767,7 +3776,8 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   keeps the prior record's phantoms, which `wire` sends.
 - **`state`** (`fleet::cred_state`): the placer's daemon sends each
   placement it settled (an entry with claims and an instance name)
-  `cred_state::StateRequest`: each kept claim, `granted` while
+  `cred_state::StateRequest`: each kept claim's minted phantoms
+  (`Entry::claims`' `minted`, a brokered login there adding its own), each kept claim `granted` while
   `home::resolve` finds a credential for the entry's profile (and
   `access.<kind>.credential`) whose approved versions hold the claim's
   (`cred_state::claim_states`), else `none`, and the sandbox's `access`
@@ -3779,13 +3789,15 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   state's digest (`cred_state::digest`, SHA-256 of its JSON) isn't the
   entry's `sent`, and records it there once taken
   (`cred_state::mark_sent`): so after each `wire`, and after a `devsandbox
-  login`, an `access revoke` or approve, or an edit of the
+  login`, a brokered login relayed there, an `access revoke` or approve, or an edit of the
   sandbox's `access` that moves a state or the table. The worker
   (`cred_state::take`) refuses a request that doesn't parse, an id no
   instance here carries (`Instance::placement`) and a key that isn't, in
   the membership log, the member the instance's fleet root names
   (`packages::placer`); else it sets each claim's `InstanceClaim::state`
-  (a kind the request leaves out is `none`) and
+  (a kind the request leaves out is `none`), adopts each named claim's
+  minted phantoms (`MINTED_KINDS` only; changed ones drop the claim's
+  files filled from a login, as a local login does) and
   `Instance::placer_access`, which the broker reads in place of its
   copy's `access` ([broker](../credentials/broker.md)), and answers
   `{"ok": true}`. Until one arrives the record's states and its copy's
@@ -3794,6 +3806,46 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   `instance::keep_placer_state`), so one landing mid-rebuild isn't lost;
   one from before the rebuild's `wire` gives way to the push that
   follows every `wire`.
+- **`call`** (`fleet::cred_call`): one request of a placed instance to
+  an auth upstream of its claims, a brokered login's
+  ([broker](../credentials/broker.md#placed-instances)). The worker's
+  broker (`cred_call::relay`, the member by `packages::placer`) sends
+  `cred_call::CallFields` (the upstream) on the request line, then the
+  request itself (`cred::request_with`: its head and its whole body,
+  `broker::placed::request`) and half-closes its end once answered
+  `{"ok": true}`; the HTTP answer follows on the stream until the placer
+  closes it. The placer (`cred_call::serve_call`, `cred_call::call`)
+  refuses, with `ok: false`, a request that doesn't parse, an entry
+  `wiring::authorize` refuses (the stream's proven key must be the
+  entry's `machine`'s, the id one it minted) or that isn't settled yet
+  (`cred_call::authorize`: no instance name), an upstream that isn't an
+  auth upstream of a claim the entry keeps (`cred_call::auth_upstream`),
+  and, retryable (`cred_call::NO_BROKER`), a daemon whose broker isn't up
+  (the CRED stream came before the daemon built it, or it builds none);
+  the worker answers a retryable one as a placer down, `503` with
+  `Retry-After`. Else it answers `{"ok": true}` and its
+  broker serves the request (`Service::serve_placed`) against the
+  placement (`cred_call::Placed`: the caller `<machine>/<instance>` with
+  the id as `instance_id`, records of every settled placement with
+  claims, `cred_call::record`, and a login's minted phantoms written to
+  the entry's claim, `Placed::mint`). The worker reads no more than one
+  answer per stream.
+- **`open`** (`fleet::cred_call`): a placed instance's URL on one of its
+  claims' authorize endpoints, from the worker's opener
+  (`cred_call::open_on_placer`, through `open::prepare`), as
+  `cred_call::OpenFields` (the URL). The placer (`cred_call::serve_open`)
+  refuses what `call` refuses (but the upstream), a URL over the open
+  record's cap or with a control character, a URL on no authorize
+  endpoint of the entry's claims (`logins::on_authorize`), and a URL its
+  brokered login refuses (`open::broker_login` over the entry's claims: a malformed
+  authorize URL, a `browserRefused` endpoint), the reason as `why`; else
+  the flow is recorded in its broker's `Logins` under the placement id
+  and it answers, after `{"ok": true}`, one `cred_call::OpenAnswer` line:
+  the URL to open. The worker refuses one still on an authorize
+  endpoint of its claims that is the URL it sent or keeps a loopback
+  callback (`open::login_url`), and routes any other as any open
+  ([Opening URLs](#opening-urls)); an `ok: false` or a placer it can't
+  reach refuses the open with why.
 - **The `serve-cred-sync` thread** (`cred_sync::CredSync`, in every
   daemon with a `member.toml`) runs both: a pass at start, every
   `cred_sync::EVERY` (5 s) and on a poke from the link graph moving (a

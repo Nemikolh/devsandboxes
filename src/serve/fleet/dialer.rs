@@ -842,7 +842,9 @@ pub(crate) mod tests {
         let wire = ask(&pair.k_dir, "lap", "wire");
         assert!(!wire.ok && wire.why.as_deref().is_some_and(|w| w.starts_with("bad wire request: missing field `claims`")), "{wire:?}");
         assert_eq!(ask(&pair.k_dir, "lap", "frob"), Answer::refused("unknown op"));
-        assert_eq!(ask(&pair.l_dir, "box", "call"), Answer::refused("not served"), "the dialer's end serves it too");
+        assert_eq!(ask(&pair.l_dir, "box", "lfs"), Answer::refused("not served"), "the dialer's end serves it too");
+        let call = ask(&pair.l_dir, "box", "call");
+        assert_eq!(call, Answer::retryable(crate::serve::fleet::cred_call::NO_BROKER), "served, by a daemon without a broker");
 
         let stream = cred::open(&pair.k_dir, "lap").unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();

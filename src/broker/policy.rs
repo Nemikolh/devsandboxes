@@ -376,14 +376,9 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         if let Err(leak) = leaked(call.head, inst, own, &own_claim, state, &to, cx) {
             return Err(Refusal { status: 400, ..leak });
         }
-        let up = own_claim.upstreams.iter().find(|u| u.host == upstream);
         let head = call.head;
         let path = head.target.path();
-        let passes = |r: &claim::Route| {
-            matches!(r, claim::Route::Http { method, path: p } if method.as_str() == head.method && p == route::path_only(path))
-        };
-        let bare = !path.contains('?') && matches!(head.framing, Framing::Empty | Framing::Length(0));
-        if let Some(up) = up.filter(|u| bare && u.pass.iter().any(passes)) {
+        if let Some(up) = pass_route(&own_claim, upstream, head) {
             route::check_path(path).map_err(|why| Refusal::new(400, "refused", why))?;
             if own_claim.inject.iter().any(|s| slot_values(head, s).iter().any(|v| jwt::marker(v) == own.phantom)) {
                 cx.phantom = Some(Phantom::Own);
@@ -1312,6 +1307,15 @@ fn phantom_slot(
         cx.phantom = Some(Phantom::Own);
         s
     }))
+}
+
+pub fn pass_route<'c>(claim: &'c Pinned, upstream: &str, head: &RequestHead) -> Option<&'c claim::Upstream> {
+    let path = head.target.path();
+    let passes = |r: &claim::Route| {
+        matches!(r, claim::Route::Http { method, path: p } if method.as_str() == head.method && p == route::path_only(path))
+    };
+    let bare = !path.contains('?') && matches!(head.framing, Framing::Empty | Framing::Length(0));
+    claim.upstreams.iter().find(|u| u.host == upstream).filter(|u| bare && u.pass.iter().any(passes))
 }
 
 pub fn is_auth_host(claim: &Pinned, header: &ProxyHeader) -> bool {

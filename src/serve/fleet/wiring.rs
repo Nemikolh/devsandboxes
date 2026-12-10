@@ -334,7 +334,15 @@ pub fn answer(
             ClaimState::None => Vec::new(),
         };
         answers[*i] = Some(ClaimAnswer { kind: record.kind.clone(), state, why: None, minted: record.minted.clone(), files });
-        kept.push(PlacedClaim { kind: record.kind, version: record.version, phantom: record.phantom, minted: record.minted });
+        kept.push(PlacedClaim {
+            kind: record.kind,
+            features: record.features,
+            builtin: record.builtin,
+            version: record.version,
+            claim: record.claim,
+            phantom: record.phantom,
+            minted: record.minted,
+        });
     }
     placements::update(at.placements, |all| {
         if let Some(e) = all.iter_mut().find(|e| e.id == placement) {
@@ -689,7 +697,15 @@ mod tests {
 
         let elsewhere = placements::fresh_id().unwrap();
         let mut theirs = entry(&elsewhere, p.data.join("root"));
-        theirs.claims = vec![PlacedClaim { kind: "chatgpt".into(), version: "v".into(), phantom: base.claims[0].phantom.clone(), minted: BTreeMap::new() }];
+        theirs.claims = vec![PlacedClaim {
+            kind: "chatgpt".into(),
+            features: Vec::new(),
+            builtin: false,
+            version: "v".into(),
+            claim: String::new(),
+            phantom: base.claims[0].phantom.clone(),
+            minted: BTreeMap::new(),
+        }];
         placements::update(&p.placements, |all| placements::record(all, theirs)).unwrap();
         assert_eq!(why(&base), "the `chatgpt` claim's phantom is another claim's", "another placement's");
         placements::update(&p.placements, |all| all.retain(|e| e.id != elsewhere)).unwrap();

@@ -1,8 +1,11 @@
 //! `CRED`'s `state` op (docs/architecture/daemon/fleet.md, *CRED*): the
 //! placer sends a placed instance's worker each claim the placement keeps,
-//! `granted` or `none` as it resolves now ([`claim_states`]), with the
+//! `granted` or `none` as it resolves now ([`claim_states`]), with its
+//! minted phantoms (a brokered login on the placer mints new ones) and the
 //! sandbox's `access` table from its own config, which the worker's broker
-//! reads in place of its copy's (`Instance::placer_access`).
+//! reads in place of its copy's (`Instance::placer_access`). The worker
+//! adopts the minted phantoms into its record ([`apply`]), so a `rebuild`
+//! sends them again and its broker knows them.
 //!
 //! The request line carries only the [`StateLength`]; the
 //! [`StateRequest`] follows as that many bytes of JSON (at most
@@ -50,6 +53,9 @@ pub struct StateRequest {
     /// The sandbox's `access` table in the placer's config, by claim kind.
     #[serde(default)]
     pub access: BTreeMap<String, Access>,
+    /// Each kept claim's minted phantoms by token kind (`refresh_token`, `id_token`), by claim kind.
+    #[serde(default)]
+    pub minted: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Debug)]
@@ -114,7 +120,8 @@ pub fn claim_states(
 pub fn current(home: &Home, entry: &Entry) -> Result<StateRequest> {
     let resolved = crate::config::Config::load(&entry.root)?.resolve_sandbox(&entry.sandbox)?;
     let access = resolved.properties.access.unwrap_or_default();
-    Ok(StateRequest { claims: claim_states(home, &access, entry.profile.as_deref(), &entry.claims), access })
+    let minted = entry.claims.iter().map(|c| (c.kind.clone(), c.minted.clone())).collect();
+    Ok(StateRequest { claims: claim_states(home, &access, entry.profile.as_deref(), &entry.claims), access, minted })
 }
 
 pub fn settled_with_claims(entries: &[Entry]) -> impl Iterator<Item = &Entry> {
@@ -162,6 +169,13 @@ pub fn authorize(
 pub fn apply(inst: &mut Instance, state: &StateRequest) {
     for c in &mut inst.claims {
         c.state = Some(state.claims.get(&c.kind).copied().unwrap_or(ClaimState::None));
+        let Some(minted) = state.minted.get(&c.kind) else { continue };
+        let minted: BTreeMap<String, String> =
+            minted.iter().filter(|(k, _)| super::wiring::MINTED_KINDS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if minted != c.minted {
+            c.minted = minted;
+            c.drop_login_files();
+        }
     }
     inst.placer_access = Some(state.access.clone());
 }
@@ -213,7 +227,15 @@ mod tests {
     use crate::serve::fleet::cred::tests::key;
 
     fn kept(version: &str) -> Vec<PlacedClaim> {
-        vec![PlacedClaim { kind: "sentry".into(), version: version.into(), phantom: "sntrys_x".into(), minted: BTreeMap::new() }]
+        vec![PlacedClaim {
+            kind: "sentry".into(),
+            features: Vec::new(),
+            builtin: false,
+            version: version.into(),
+            claim: String::new(),
+            phantom: "sntrys_x".into(),
+            minted: BTreeMap::new(),
+        }]
     }
 
     fn approved(profiles: Option<Vec<String>>) -> home::Entry {
@@ -229,13 +251,15 @@ mod tests {
 
     #[test]
     fn the_state_follows_the_request_line_as_its_length_in_bytes() {
-        let state = StateRequest { claims: BTreeMap::from([("sentry".into(), ClaimState::Granted)]), access: access(Some("sentry-work")) };
+        let minted = BTreeMap::from([("sentry".to_string(), BTreeMap::from([("refresh_token".to_string(), "sntrys_r".to_string())]))]);
+        let state = StateRequest { claims: BTreeMap::from([("sentry".into(), ClaimState::Granted)]), access: access(Some("sentry-work")), minted };
         let (request, bytes) = state.encode("P-0123456789AB").unwrap();
         assert_eq!((request.op.as_str(), request.placement.as_str()), ("state", "P-0123456789AB"));
         let line = request.line();
         assert_eq!(line, format!("{{\"op\":\"state\",\"placement\":\"P-0123456789AB\",\"length\":{}}}\n", bytes.len()));
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(text.contains("\"claims\":{\"sentry\":\"granted\"}") && text.contains("\"as\":null"), "{text}");
+        assert!(text.contains("\"minted\":{\"sentry\":{\"refresh_token\":\"sntrys_r\"}}"), "{text}");
         let back = Request::parse(line.trim_end().as_bytes()).unwrap();
         let mut wire = [&bytes[..], b"NEXT"].concat();
         let mut rest = &wire[..];
@@ -250,7 +274,7 @@ mod tests {
     #[test]
     fn a_state_over_the_limit_is_never_sent_nor_read() {
         let huge = Access { repos: (0..400_000).map(|n| format!("o/repo-{n}")).collect(), ..Access::default() };
-        let state = StateRequest { claims: BTreeMap::new(), access: BTreeMap::from([("github".to_string(), huge)]) };
+        let state = StateRequest { access: BTreeMap::from([("github".to_string(), huge)]), ..StateRequest::default() };
         let TooLarge(length) = state.encode("P-0123456789AB").unwrap_err();
         assert!(length > BYTES_LIMIT);
         let mut over = crate::serve::fleet::cred::tests::req("state");
@@ -259,14 +283,16 @@ mod tests {
     }
 
     #[test]
-    fn the_digest_moves_with_a_claims_state_or_the_access_table_only() {
-        let granted = StateRequest { claims: BTreeMap::from([("sentry".into(), ClaimState::Granted)]), access: access(None) };
+    fn the_digest_moves_with_a_claims_state_its_minted_phantoms_or_the_access_table_only() {
+        let granted = StateRequest { claims: BTreeMap::from([("sentry".into(), ClaimState::Granted)]), access: access(None), ..StateRequest::default() };
         assert_eq!(digest(&granted), digest(&granted.clone()));
         assert_eq!(digest(&granted).len(), 64);
         let none = StateRequest { claims: BTreeMap::from([("sentry".into(), ClaimState::None)]), ..granted.clone() };
         let edited = StateRequest { access: access(Some("sentry-work")), ..granted.clone() };
+        let logged_in = StateRequest { minted: BTreeMap::from([("sentry".into(), BTreeMap::from([("refresh_token".into(), "sntrys_r".into())]))]), ..granted.clone() };
         assert_ne!(digest(&granted), digest(&none));
         assert_ne!(digest(&granted), digest(&edited));
+        assert_ne!(digest(&granted), digest(&logged_in), "a login's minted phantoms");
     }
 
     #[test]
@@ -339,7 +365,7 @@ mod tests {
     #[test]
     fn the_worker_takes_a_state_only_from_its_instances_placer_for_its_placement() {
         let w = Worker::new("authorize");
-        let state = StateRequest { claims: BTreeMap::from([("sentry".into(), ClaimState::Granted)]), access: access(None) };
+        let state = StateRequest { claims: BTreeMap::from([("sentry".into(), ClaimState::Granted)]), access: access(None), ..StateRequest::default() };
         assert_eq!(w.take(&key(3), &w.id, &state).unwrap_err(), format!("`{}` wasn't placed here by the member asking", w.id));
         assert_eq!(w.take(&key(2), "P-0000000000ZZ", &state).unwrap_err(), "no instance here is placement `P-0000000000ZZ`");
         assert_eq!(w.take(&key(2), "../x", &state).unwrap_err(), "bad placement id");
@@ -350,6 +376,35 @@ mod tests {
         let states: Vec<(&str, Option<ClaimState>)> = inst.claims.iter().map(|c| (c.kind.as_str(), c.state)).collect();
         assert_eq!(states, [("sentry", Some(ClaimState::Granted)), ("github", Some(ClaimState::None))], "a claim the state doesn't name is none");
         assert_eq!(inst.placer_access, Some(access(None)));
+    }
+
+    #[test]
+    fn the_worker_adopts_the_minted_phantoms_its_placer_sends_and_drops_files_filled_from_the_old_login() {
+        use crate::credentials::instance::File;
+        let w = Worker::new("minted");
+        let file = |path: &str, from_login| File { path: path.into(), owner: "dev".into(), content: "x".into(), from_login };
+        State::update_at(&w.state, |s| {
+            let sentry = &mut s.instances.get_mut("web-2").unwrap().claims[0];
+            sentry.minted.insert("refresh_token".into(), "sntrys_old".into());
+            sentry.files = vec![file("/home/dev/login.json", true), file("/home/dev/own.json", false)];
+            Ok(())
+        })
+        .unwrap();
+        let sent = BTreeMap::from([("refresh_token".to_string(), "sntrys_new".to_string()), ("access_token".to_string(), "sntrys_x".to_string())]);
+        let state = StateRequest { minted: BTreeMap::from([("sentry".to_string(), sent)]), ..StateRequest::default() };
+        w.take(&key(2), &w.id, &state).unwrap();
+        let inst = w.inst();
+        assert_eq!(inst.claims[0].minted, BTreeMap::from([("refresh_token".to_string(), "sntrys_new".to_string())]), "only minted kinds");
+        assert_eq!(inst.claims[0].files, [file("/home/dev/own.json", false)], "the tool keeps its own after a login");
+        assert!(inst.claims[1].minted.is_empty(), "a claim the state names no minted phantoms of keeps its own");
+
+        State::update_at(&w.state, |s| {
+            s.instances.get_mut("web-2").unwrap().claims[0].files.push(file("/home/dev/login.json", true));
+            Ok(())
+        })
+        .unwrap();
+        w.take(&key(2), &w.id, &state).unwrap();
+        assert_eq!(w.inst().claims[0].files.len(), 2, "the same phantoms again: nothing dropped");
     }
 
     #[test]

@@ -132,8 +132,7 @@ impl Host {
         on_running: OnRunning,
         observers: Observers,
         asks: Arc<crate::broker::asks::Registry>,
-        logins: Arc<crate::broker::logins::Logins>,
-        peers: Option<crate::broker::packages::Peers>,
+        broker: Option<Arc<crate::broker::serve::Service>>,
     ) -> Host {
         let stop: Shared = Arc::default();
         let board = BridgeBoard::default();
@@ -150,7 +149,7 @@ impl Host {
             let feed = guard.as_ref().map(GuardWorker::feed);
             std::thread::Builder::new()
                 .name("serve-poll".into())
-                .spawn(move || poll(&stop, &live, &changes, log, sink, on_running, &observers, board, asks, logins, peers, feed))
+                .spawn(move || poll(&stop, &live, &changes, log, sink, on_running, &observers, board, asks, broker, feed))
         };
         let poll = spawned.map_err(|e| log(&format!("cannot start the bridge thread: {e}"))).ok();
         let spawned = {
@@ -265,20 +264,10 @@ fn poll(
     observers: &Observers,
     board: BridgeBoard,
     asks: Arc<crate::broker::asks::Registry>,
-    logins: Arc<crate::broker::logins::Logins>,
-    peers: Option<crate::broker::packages::Peers>,
+    broker: Option<Arc<crate::broker::serve::Service>>,
     guard: Option<Feed>,
 ) -> BridgeWorker {
-    let broker: Option<Arc<dyn bridge::Broker>> = match crate::broker::serve::Service::from_host(log, Arc::clone(&asks), logins) {
-        Ok(service) => Some(Arc::new(match peers {
-            Some(peers) => service.with_peers(peers),
-            None => service,
-        })),
-        Err(e) => {
-            log(&format!("broker: {e:#}: no credential is brokered"));
-            None
-        }
-    };
+    let broker = broker.map(|b| b as Arc<dyn bridge::Broker>);
     let worker = Bridges::spawn_worker(Some(sink), broker, Some(Arc::clone(&asks)), board.clone());
     let rt = crate::runtime::backend();
     let mut events: Option<EventWatcher> = None;
@@ -621,7 +610,7 @@ mod tests {
         let sink = SinkHooks { on_shown: None, opener: Arc::new(|_, _, _| {}), on_open_done: None, log: logged };
         let thread = {
             let stop = Arc::clone(&stop);
-            std::thread::spawn(move || poll(&stop, &live, &changes, logged, sink, on_running, &observers, BridgeBoard::default(), Arc::new(crate::broker::asks::Registry::new(std::env::temp_dir())), Arc::default(), None, None))
+            std::thread::spawn(move || poll(&stop, &live, &changes, logged, sink, on_running, &observers, BridgeBoard::default(), Arc::new(crate::broker::asks::Registry::new(std::env::temp_dir())), None, None))
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while pushed.lock().unwrap().len() < 2 && Instant::now() < deadline {

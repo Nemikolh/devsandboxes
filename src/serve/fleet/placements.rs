@@ -12,7 +12,9 @@
 //! carries its id), and `remote_rm` drops it once an `rm` of that instance
 //! typed here is answered `ok`. The worker's `CRED` `wire` sets its
 //! `claims` (`fleet::wiring::answer`), clearing `sent`, the digest of the
-//! last `state` the worker took (`fleet::cred_state::digest`). Every write is a read-modify-write under an
+//! last `state` the worker took (`fleet::cred_state::digest`), and a
+//! brokered login relayed over `CRED` `call` adds a claim's minted phantoms
+//! (`fleet::cred_call::Placed`). Every write is a read-modify-write under an
 //! exclusive lock (`serve::locked_file`), as two daemons can overlap during
 //! a handoff. A file of another version is never rewritten: placing refuses
 //! until it is deleted, while `rm` and `done` read it as empty
@@ -60,7 +62,11 @@ pub struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacedClaim {
     pub kind: String,
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builtin: bool,
     pub version: String,
+    pub claim: String,
     pub phantom: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub minted: BTreeMap<String, String>,
@@ -229,7 +235,10 @@ mod tests {
             github: vec!["o/web".into()],
             claims: vec![PlacedClaim {
                 kind: "sentry".into(),
+                features: vec!["./sentry".into()],
+                builtin: false,
                 version: "ab12".into(),
+                claim: "{}".into(),
                 phantom: "sntrys_x".into(),
                 minted: BTreeMap::from([("refresh_token".to_string(), "sntrys_y".to_string())]),
             }],

@@ -1450,6 +1450,262 @@ fn a_refresh_with_anything_but_the_refresh_phantom_or_a_lost_login_is_refused_an
     assert_eq!(log[3]["verdict"], "leak");
 }
 
+const PLACEMENT: &str = "P-0123456789AB";
+
+struct Placing {
+    caller: Caller,
+    records: Mutex<Vec<(String, Instance)>>,
+}
+
+impl Placing {
+    fn new(root: &std::path::Path) -> Arc<Placing> {
+        let claim = crate::credentials::builtin::by_kind("anthropic").unwrap().clone();
+        let claims = crate::broker::policy::tests::claims(std::slice::from_ref(&claim), &[CLAUDE_PHANTOM]);
+        let mut inst = crate::broker::policy::tests::instance("box-web-2", claims);
+        inst.instance_id = PLACEMENT.into();
+        inst.incarnation = Some(PLACEMENT.into());
+        inst.config_dir = Some(root.to_path_buf());
+        let caller = Caller { instance: "box/web-2".into(), instance_id: PLACEMENT.into() };
+        Arc::new(Placing { caller, records: Mutex::new(vec![("box/web-2".into(), inst)]) })
+    }
+
+    fn minted(&self) -> BTreeMap<String, String> {
+        self.records.lock().unwrap()[0].1.claims[0].minted.clone()
+    }
+}
+
+impl placed::Placement for Placing {
+    fn caller(&self) -> &Caller {
+        &self.caller
+    }
+
+    fn records(&self) -> Result<Vec<(String, Instance)>> {
+        Ok(self.records.lock().unwrap().clone())
+    }
+
+    fn mint(&self, kind: &str, phantom: &str, minted: &[(&str, &str)]) -> Result<()> {
+        let mut records = self.records.lock().unwrap();
+        let held = records.iter_mut().flat_map(|(_, i)| &mut i.claims).find(|c| c.kind == kind && c.phantom == phantom);
+        let held = held.context("no such claim")?;
+        for (token, value) in minted {
+            held.minted.insert(token.to_string(), value.to_string());
+        }
+        Ok(())
+    }
+}
+
+fn placed_worker(tag: &str, port: u16, relay: Option<placed::Relay>) -> Rig {
+    let claim = crate::credentials::builtin::by_kind("anthropic").unwrap().clone();
+    let mut claims = crate::broker::policy::tests::claims(std::slice::from_ref(&claim), &[CLAUDE_PHANTOM]);
+    claims[0].state = Some(instance::ClaimState::None);
+    let mut inst = crate::broker::policy::tests::instance("web-1", claims);
+    inst.placement = Some(PLACEMENT.into());
+    let mut state = State::default();
+    state.instances.insert("web-1".into(), inst);
+    let authority = format!("localhost:{port}");
+    let rig = Rig::with_service(tag, port, state, Home::new(), "unused", &claim, |s| {
+        let s = s.with_private_host("platform.claude.com", &authority);
+        match relay {
+            Some(relay) => s.with_relay(relay),
+            None => s,
+        }
+    });
+    rig.service.leaf("platform.claude.com").unwrap();
+    rig.service.leaf("claude.ai").unwrap();
+    rig
+}
+
+fn placer(tag: &str, port: u16) -> (Rig, Arc<Placing>) {
+    let claim = crate::credentials::builtin::by_kind("anthropic").unwrap().clone();
+    let rig = Rig::with_service(tag, port, State::default(), claude_home(), "unused", &claim, |s| s);
+    let placing = Placing::new(&rig.dir.join("cfg"));
+    (rig, placing)
+}
+
+fn in_process(placer: Arc<Service>, placing: Arc<Placing>) -> placed::Relay {
+    Arc::new(move |_, upstream, bytes| {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        (&ours).write_all(bytes).unwrap();
+        ours.shutdown(std::net::Shutdown::Write).unwrap();
+        let (service, placing, upstream) = (placer.clone(), placing.clone(), upstream.to_string());
+        thread::spawn(move || service.serve_placed(&*placing, &upstream, theirs));
+        Ok(ours)
+    })
+}
+
+fn served_placed(placer: &Rig, placing: &Arc<Placing>, upstream: &str, request: &[u8]) -> Answer {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    ours.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    (&ours).write_all(request).unwrap();
+    ours.shutdown(std::net::Shutdown::Write).unwrap();
+    let (service, placing, upstream) = (placer.service.clone(), placing.clone(), upstream.to_string());
+    thread::spawn(move || service.serve_placed(&*placing, &upstream, theirs));
+    Client { host: String::new(), reader: BufReader::new(Box::new(ours)) }.read()
+}
+
+type Relayed = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
+
+#[test]
+fn a_placed_instances_auth_host_request_goes_to_its_placer_whole_and_never_upstream() {
+    let (port, seen) = upstream_server(echo);
+    let sent: Relayed = Arc::default();
+    let into = sent.clone();
+    let relay: placed::Relay = Arc::new(move |inst, upstream, bytes| {
+        into.lock().unwrap().push((inst.placement.clone().unwrap(), upstream.to_string(), bytes.to_vec()));
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        (&theirs).write_all(b"HTTP/1.1 418 I'm a teapot\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi").unwrap();
+        Ok(ours)
+    });
+    let rig = placed_worker("placed-relay", port, Some(relay));
+    let mut c = rig.intercept_to("platform.claude.com", 443, Some("platform.claude.com"), &[b"http/1.1"]).unwrap();
+    c.write(b"POST /v1/oauth/token HTTP/1.1\r\nHost: platform.claude.com\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    let a = c.read();
+    assert_eq!((a.status, a.body.as_slice()), (418, &b"hi"[..]), "the placer's answer as it sent it");
+    assert!(c.closed(), "a relayed call is its connection's last");
+    {
+        let sent = sent.lock().unwrap();
+        let (placement, upstream, bytes) = &sent[0];
+        assert_eq!((placement.as_str(), upstream.as_str()), (PLACEMENT, "platform.claude.com"));
+        let want = "POST /v1/oauth/token HTTP/1.1\r\nHost: platform.claude.com\r\nContent-Type: application/json\r\n\
+                    Content-Length: 5\r\nConnection: close\r\n\r\nhello";
+        assert_eq!(String::from_utf8_lossy(bytes), want, "the body whole, under its length");
+    }
+    let mut c = rig.intercept_to("claude.ai", 443, Some("claude.ai"), &[b"http/1.1"]).unwrap();
+    assert_eq!(c.call("GET", "/oauth/authorize", "", b"").status, 418, "every request to an auth host but a pass probe");
+    assert_eq!(sent.lock().unwrap().len(), 2);
+    assert!(seen.lock().unwrap().is_empty(), "nothing reached an upstream from the worker");
+
+    let mut c = rig.intercept_to("platform.claude.com", 443, Some("platform.claude.com"), &[b"http/1.1"]).unwrap();
+    assert_eq!(c.call("GET", "/v1/oauth/hello", "", b"").status, 200, "a pass probe goes from the worker");
+    assert_eq!((sent.lock().unwrap().len(), seen.lock().unwrap().len()), (2, 1));
+    let big = vec![b'x'; exchange::MAX_BODY as usize + 1];
+    let a = c.call("POST", TOKEN_PATH, "Content-Type: application/json\r\n", &big);
+    assert_eq!(a.status, 413, "{a:?}");
+    assert_eq!(a.json()["error"], "unauthorized_client", "in OAuth's shape");
+    assert_eq!(sent.lock().unwrap().len(), 2, "never sent");
+
+    let log = rig.log(4);
+    let relayed: Vec<(&str, &str, u64)> = log
+        .iter()
+        .filter(|l| l["verdict"] == "relayed")
+        .map(|l| (l["route"].as_str().unwrap(), l["kind"].as_str().unwrap(), l["status"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(relayed, [(TOKEN_PATH, "anthropic", 418), ("/oauth/authorize", "anthropic", 418)]);
+}
+
+#[test]
+fn a_placed_login_with_its_placer_down_is_a_503_with_retry_after_and_a_refused_one_says_why() {
+    let (port, seen) = upstream_server(echo);
+    let down: placed::Relay = Arc::new(|_, _, _| Err(placed::Unrelayed::Unreachable("cannot reach the member `lap`: no link".into())));
+    let rig = placed_worker("placed-down", port, Some(down));
+    let mut c = rig.intercept_to("platform.claude.com", 443, Some("platform.claude.com"), &[b"http/1.1"]).unwrap();
+    for _ in 0..2 {
+        let a = c.call("POST", TOKEN_PATH, "Content-Type: application/json\r\n", &code_exchange("c"));
+        assert_eq!((a.status, a.header("retry-after")), (503, Some("30")), "{a:?}");
+        let v = a.json();
+        assert_eq!(v["error"], "server_error", "{v}");
+        let why = v["error_description"].as_str().unwrap();
+        assert!(why.contains("cannot reach the member `lap`: no link: a login goes through the member that placed this sandbox"), "{why}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
+
+    let refused: placed::Relay = Arc::new(|_, _, _| Err(placed::Unrelayed::Refused("this member placed no `P-0123456789AB`".into())));
+    let rig = placed_worker("placed-refused", port, Some(refused));
+    let a = exchange_call(&rig, "c");
+    assert_eq!(a.status, 403, "{a:?}");
+    let why = a.json()["error_description"].as_str().unwrap().to_string();
+    assert!(why.contains("the member that placed this sandbox refused the call: this member placed no `P-0123456789AB`"), "{why}");
+
+    let rig = placed_worker("placed-unlinked", port, None);
+    let a = exchange_call(&rig, "c");
+    assert_eq!(a.status, 503, "{a:?}");
+    assert!(a.json()["error_description"].as_str().unwrap().contains("this daemon reaches no fleet member"));
+}
+
+#[test]
+fn a_placed_login_is_exchanged_on_its_placer_with_its_flow_stored_there_and_refreshed_there() {
+    let (port, seen) = upstream_server(renewing_endpoint);
+    let (placer, placing) = placer("placed-placer", port);
+    let rig = placed_worker("placed-login", port, Some(in_process(placer.service.clone(), placing.clone())));
+    placer.service.logins.record(crate::broker::logins::Flow {
+        instance_id: PLACEMENT.into(),
+        kind: "anthropic".into(),
+        challenge: oauth::pkce_challenge(SANDBOX_VERIFIER),
+        verifier: HOST_VERIFIER.into(),
+        recorded_at: std::time::Instant::now(),
+    });
+    let service = placer.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        assert_eq!((r.instance.as_str(), r.key.instance_id.as_str(), r.key.credential.as_str()), ("box/web-2", PLACEMENT, "claude"));
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+    });
+    let a = exchange_call(&rig, "the-code");
+    approver.join().unwrap();
+    assert_eq!((a.status, a.header("connection")), (200, Some("close")), "{a:?}");
+    assert!(!String::from_utf8_lossy(&a.body).contains("REAL"), "{a:?}");
+    let v = a.json();
+    assert_eq!(v["access_token"], CLAUDE_PHANTOM);
+    let refresh = v["refresh_token"].as_str().expect("a refresh phantom").to_string();
+    assert_eq!(placing.minted(), BTreeMap::from([("refresh_token".to_string(), refresh.clone())]), "minted on the placement");
+    assert!(minted(&rig).is_empty(), "the worker's record isn't written by the placer's login");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let sent: Value = serde_json::from_slice(&seen[0].1).unwrap();
+        assert_eq!(sent["code_verifier"], HOST_VERIFIER, "the placer's flow");
+    }
+    let Some(Record::OAuth(t)) = Store::in_data(&placer.dir.join("data")).get("claude").unwrap() else { panic!("stored on the placer") };
+    assert_eq!(t.access_token.expose(), REAL_ACCESS);
+    assert_eq!(Store::in_data(&rig.dir.join("data")).get("claude").unwrap(), None, "nothing on the worker");
+
+    let a = refresh_call(&rig, &refresh);
+    assert_eq!(a.status, 200, "{a:?}");
+    let v = a.json();
+    assert_eq!((v["access_token"].as_str(), v["refresh_token"].as_str()), (Some(CLAUDE_PHANTOM), Some(refresh.as_str())), "{v}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "a live token: nothing reaches the token endpoint");
+    let a = refresh_call(&rig, "sk-ant-oat01-dsbx_made_up");
+    assert_eq!((a.status, a.json()["error"].as_str()), (400, Some("invalid_grant")), "decided on the placer: {a:?}");
+
+    let worker_log = rig.log(3);
+    no_secrets_in(&serde_json::to_string(&worker_log).unwrap());
+    assert!(worker_log.iter().all(|l| l["verdict"] == "relayed" && l["instance"] == "web-1"), "{worker_log:?}");
+    let placer_log = placer.log(3);
+    no_secrets_in(&serde_json::to_string(&placer_log).unwrap());
+    for l in &placer_log {
+        assert_eq!((l["instance"].as_str(), l["instance_id"].as_str(), l["incarnation"].as_str()), (Some("box/web-2"), Some(PLACEMENT), Some(PLACEMENT)), "{l}");
+    }
+    let verdicts: Vec<&str> = placer_log.iter().map(|l| l["verdict"].as_str().unwrap()).collect();
+    assert_eq!(verdicts, ["allow", "allow", "refused"]);
+}
+
+#[test]
+fn the_placer_serves_only_requests_to_the_claims_auth_hosts_that_arent_pass_probes() {
+    let (port, seen) = upstream_server(echo);
+    let (placer, placing) = placer("placer-only", port);
+    let probe = b"GET /v1/oauth/hello HTTP/1.1\r\nHost: platform.claude.com\r\nConnection: close\r\n\r\n";
+    let a = served_placed(&placer, &placing, "platform.claude.com", probe);
+    assert_eq!(a.status, 400, "{a:?}");
+    assert!(a.json()["error_description"].as_str().unwrap().contains("only a placed instance's requests to its claims' auth hosts"));
+    let api = b"GET /v1/models HTTP/1.1\r\nHost: api.anthropic.com\r\nConnection: close\r\n\r\n";
+    assert_eq!(served_placed(&placer, &placing, "api.anthropic.com", api).status, 400);
+    let foreign = b"GET /oauth/authorize HTTP/1.1\r\nHost: claude.ai\r\nConnection: close\r\n\r\n";
+    let a = served_placed(&placer, &placing, "platform.claude.com", foreign);
+    assert_eq!(a.status, 403, "its own `Host` guard: {a:?}");
+    assert!(seen.lock().unwrap().is_empty());
+    let log = placer.log(3);
+    assert!(log.iter().all(|l| l["instance"] == "box/web-2"), "{log:?}");
+
+    let local = crate::broker::policy::tests::instance("local", Vec::new());
+    State::update_at(&placer.dir.join("data/state.toml"), |s| {
+        s.instances.insert("box/web-2".into(), local);
+        Ok(())
+    })
+    .unwrap();
+    let state = placer.service.load(At::Placed(&*placing)).unwrap();
+    assert_eq!(state.instances["box/web-2"].instance_id, "local-id", "a placement never replaces a local instance's record");
+}
+
 #[test]
 fn a_new_brokered_login_is_named_on_the_home_or_denied_with_nothing_stored() {
     let (port, _) = upstream_server(token_endpoint);

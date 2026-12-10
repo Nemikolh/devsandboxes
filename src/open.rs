@@ -8,7 +8,8 @@
 //! URLs*), the command that name maps to in its own `profiles.toml`
 //! ([`open_argv`]). Only [`prepare`] (reads `state.toml`; a brokered
 //! login's authorize URL is rewritten or refused there, before routing,
-//! `crate::broker::logins`) and [`open_here`] (the display,
+//! `crate::broker::logins`, a placed instance's by the member that placed
+//! it, [`OnPlacer`]) and [`open_here`] (the display,
 //! `profiles.toml`, the spawn) touch the environment.
 
 use std::collections::BTreeMap;
@@ -489,14 +490,15 @@ fn display_env(os: &str) -> Option<Vec<(String, String)>> {
     has_display(os, lookup).then_some(env)
 }
 
-pub fn prepare(instance: &str, instance_id: &str, url: &str, logins: &Logins, log: fn(&str)) -> Result<OpenJob, String> {
+pub type OnPlacer<'a> = &'a dyn Fn(&Instance, &str) -> Result<String, String>;
+
+pub fn prepare(instance: &str, instance_id: &str, url: &str, logins: &Logins, on_placer: OnPlacer, log: fn(&str)) -> Result<OpenJob, String> {
     let state = State::load().unwrap_or_else(|e| {
         log(&format!("{instance}: {e:#}; opening {url} with the default opener"));
         State::default()
     });
     let found = state.instances.iter().find(|(_, i)| i.instance_id == instance_id).map(|(k, i)| (k.as_str(), i));
-    let claims = found.map_or(&[][..], |(_, i)| &i.claims[..]);
-    let url = broker_login(instance, instance_id, url, claims, logins, log)?;
+    let url = login_url(instance, instance_id, url, found.map(|(_, i)| i), logins, on_placer, log)?;
     let allowed = |i: &Instance| crate::snapshot::allowed_now(&mut BTreeMap::new(), i);
     let (job, warning) = local_job(instance, &url, found, allowed);
     if let Some(warning) = &warning {
@@ -505,7 +507,35 @@ pub fn prepare(instance: &str, instance_id: &str, url: &str, logins: &Logins, lo
     Ok(job)
 }
 
-fn broker_login(
+fn login_url(
+    instance: &str,
+    instance_id: &str,
+    url: &str,
+    found: Option<&Instance>,
+    logins: &Logins,
+    on_placer: OnPlacer,
+    log: fn(&str),
+) -> Result<String, String> {
+    let claims = found.map_or(&[][..], |i| &i.claims[..]);
+    let brokered = crate::credentials::instance::brokered(claims);
+    let refused = crate::credentials::instance::browser_refused(claims);
+    match found {
+        Some(inst) if inst.placement.is_some() && logins::on_authorize(url, &brokered, &refused) => {
+            let opened = on_placer(inst, url)?;
+            let unrewritten = opened == url || !loopback_ports(&opened).is_empty();
+            if unrewritten && logins::on_authorize(&opened, &brokered, &refused) {
+                return Err("the member that placed this sandbox answered its login's authorize URL unrewritten: not opened".into());
+            }
+            if opened != url {
+                log(&format!("{instance}: brokering a login on the member that placed it: code_challenge and redirect_uri replaced"));
+            }
+            Ok(opened)
+        }
+        _ => broker_login(instance, instance_id, url, claims, logins, log),
+    }
+}
+
+pub(crate) fn broker_login(
     instance: &str,
     instance_id: &str,
     url: &str,
@@ -784,6 +814,61 @@ mod tests {
         let bare = instance(None);
         assert_eq!(local_job("web", "https://x", Some(("web-1", &bare)), |_| None).0.target, Err("no config root in state.toml".into()));
         assert_eq!(local_job("web", "https://x", None, |_| None).0.target, Err("not in state.toml".into()));
+    }
+
+    #[test]
+    fn a_placed_instances_authorize_url_goes_to_its_placer_and_any_other_url_is_prepared_here() {
+        let c = crate::credentials::builtin::by_kind("anthropic").unwrap();
+        let claim = InstanceClaim {
+            kind: c.kind.clone(),
+            features: vec!["./claude".into()],
+            builtin: true,
+            version: c.version(),
+            claim: c.canonical(),
+            phantom: "sk-ant-oat01-dsbx_x".into(),
+            minted: BTreeMap::new(),
+            listeners: vec![],
+            files: vec![],
+            git_hosts: vec![],
+            state: Some(crate::credentials::instance::ClaimState::None),
+        };
+        let placed = Instance { placement: Some("P-0123456789AB".into()), claims: vec![claim], ..instance(None) };
+        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        let authorize = format!(
+            "https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code\
+             &redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge={challenge}&code_challenge_method=S256&state=s"
+        );
+        let asked = std::cell::RefCell::new(Vec::new());
+        let on_placer = |i: &Instance, url: &str| {
+            asked.borrow_mut().push((i.placement.clone().unwrap(), url.to_string()));
+            Ok("https://claude.ai/oauth/authorize?brokered".to_string())
+        };
+        let logins = Logins::new();
+        let url = |u: &str, inst: &Instance| login_url("web", "id-1", u, Some(inst), &logins, &on_placer, |_| {});
+        assert_eq!(url(&authorize, &placed).as_deref(), Ok("https://claude.ai/oauth/authorize?brokered"));
+        assert_eq!(url("https://claude.ai/oauth/authorize/", &placed).as_deref(), Ok("https://claude.ai/oauth/authorize?brokered"), "a doubt is the placer's too");
+        assert_eq!(url("https://claude.ai/new", &placed).as_deref(), Ok("https://claude.ai/new"), "off an authorize endpoint: here");
+        let sent: Vec<String> = asked.borrow().iter().map(|(p, u)| format!("{p} {u}")).collect();
+        assert_eq!(sent, [format!("P-0123456789AB {authorize}"), "P-0123456789AB https://claude.ai/oauth/authorize/".to_string()]);
+        assert_eq!(logins.take("id-1", "anthropic", challenge), None, "no flow recorded here for a placed instance");
+
+        let down = |_: &Instance, _: &str| Err("cannot reach `lap`, which placed this sandbox".to_string());
+        let refused = login_url("web", "id-1", &authorize, Some(&placed), &logins, &down, |_| {});
+        assert_eq!(refused, Err("cannot reach `lap`, which placed this sandbox".to_string()), "never opened as is");
+        let unrewritten = "the member that placed this sandbox answered its login's authorize URL unrewritten: not opened";
+        let echoed = |_: &Instance, url: &str| Ok(url.to_string());
+        assert_eq!(login_url("web", "id-1", &authorize, Some(&placed), &logins, &echoed, |_| {}), Err(unrewritten.to_string()));
+        let looped = |_: &Instance, url: &str| Ok(url.replace("state=s", "state=t"));
+        let still_local = login_url("web", "id-1", &authorize, Some(&placed), &logins, &looped, |_| {});
+        assert_eq!(still_local, Err(unrewritten.to_string()), "its localhost callback kept");
+        let off = |_: &Instance, _: &str| Ok("https://claude.ai/new".to_string());
+        assert_eq!(login_url("web", "id-1", &authorize, Some(&placed), &logins, &off, |_| {}).as_deref(), Ok("https://claude.ai/new"));
+
+        let local = Instance { placement: None, ..placed.clone() };
+        let unasked = |_: &Instance, _: &str| -> Result<String, String> { panic!("not placed") };
+        let here = login_url("web", "id-1", &authorize, Some(&local), &logins, &unasked, |_| {}).unwrap();
+        assert!(here.contains("redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"), "{here}");
+        assert!(logins.take("id-1", "anthropic", challenge).is_some(), "a local instance's flow is recorded here");
     }
 
     fn direct(port: u16) -> Loopback {

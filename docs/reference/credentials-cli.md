@@ -792,11 +792,11 @@ take the file past 10 MiB. Never a token or a phantom.
 | field | holds |
 |---|---|
 | `time` | RFC 3339, UTC, seconds |
-| `instance`, `instance_id` | the bridge's instance (state key, persistent id) |
+| `instance`, `instance_id` | the bridge's instance (state key, persistent id); on the member that placed an instance, for its relayed logins, `<machine>/<instance>` and the placement id |
 | `incarnation` | the instance's, when its record has one |
 | `kind`, `credential`, `scope` | as far as policy got (`null` before) |
 | `method`, `route` | the request's, the path before injection, query dropped; empty for an intercepted connection closed before any request |
-| `verdict` | `allow` (injected), `uninjected`, `outside` (sent stripped, outside the repo fence), `refused`, `pending` (held, unanswered, or past the instance's cap of open requests), `denied`, `leak`, `error` |
+| `verdict` | `allow` (injected), `uninjected`, `outside` (sent stripped, outside the repo fence), `refused`, `pending` (held, unanswered, or past the instance's cap of open requests), `denied`, `leak`, `error`, `relayed` (a placed instance's login, answered by the member that placed it) |
 | `reason` | a refusal's or failure's one line; a skipped `rewrite` |
 | `status` | what the tool got (the upstream's, or the broker's own); `0` when an intercepted connection was closed unanswered (not intercepted, no TLS, a failed handshake); `101` for a switched WebSocket, written when it opens |
 | `phantom` | whose phantom the call carried: `own`, `other-claim`, `foreign`; `null` for none |

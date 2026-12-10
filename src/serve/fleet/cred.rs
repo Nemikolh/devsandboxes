@@ -70,15 +70,22 @@ pub struct Answer {
     /// Why not, with `ok: false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// With `ok: false`: refused for a passing state of this end (its broker not up yet); worth sending again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
 }
 
 impl Answer {
     pub fn ok() -> Answer {
-        Answer { ok: true, why: None }
+        Answer { ok: true, why: None, retry: false }
     }
 
     pub fn refused(why: impl Into<String>) -> Answer {
-        Answer { ok: false, why: Some(why.into()) }
+        Answer { ok: false, why: Some(why.into()), retry: false }
+    }
+
+    pub fn retryable(why: impl Into<String>) -> Answer {
+        Answer { retry: true, ..Answer::refused(why) }
     }
 
     pub fn line(&self) -> String {
@@ -180,7 +187,11 @@ pub fn write_answer(stream: &Stream, answer: &Answer) -> std::io::Result<()> {
 }
 
 pub fn refused(stream: Stream, why: &str) {
-    let _ = write_answer(&stream, &Answer::refused(why));
+    refused_with(stream, &Answer::refused(why));
+}
+
+pub fn refused_with(stream: Stream, answer: &Answer) {
+    let _ = write_answer(&stream, answer);
     let _ = stream.shutdown(Shutdown::Write);
     let _ = stream.set_read_timeout(Some(WAIT));
     let _ = std::io::copy(&mut (&stream).take(DRAIN_LIMIT), &mut std::io::sink());
@@ -262,7 +273,8 @@ pub(crate) mod tests {
     fn the_answer_round_trips() {
         assert_eq!(Answer::ok().line(), "{\"ok\":true}\n");
         assert_eq!(Answer::refused("not served").line(), "{\"ok\":false,\"why\":\"not served\"}\n");
-        for a in [Answer::ok(), Answer::refused("why")] {
+        assert_eq!(Answer::retryable("later").line(), "{\"ok\":false,\"why\":\"later\",\"retry\":true}\n");
+        for a in [Answer::ok(), Answer::refused("why"), Answer::retryable("later")] {
             assert_eq!(Answer::parse(a.line().trim_end().as_bytes()).unwrap(), a);
         }
         assert!(Answer::parse(b"{\"why\":\"x\"}").unwrap_err().starts_with("bad CRED answer"));

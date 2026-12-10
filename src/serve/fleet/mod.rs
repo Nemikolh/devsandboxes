@@ -13,6 +13,7 @@ pub mod agent;
 pub mod agent_routes;
 pub mod code;
 pub mod cred;
+pub mod cred_call;
 pub mod cred_state;
 pub mod cred_sync;
 pub mod dialer;

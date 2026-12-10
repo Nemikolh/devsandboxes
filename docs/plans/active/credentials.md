@@ -107,8 +107,9 @@ home, and a worker never holds a credential.
     every `open` of a URL on a claim's brokered or refused authorize
     endpoint, which the worker sends to the placer instead of preparing
     it (`opens::Sender::prepare`): the placer records the flow
-    (`logins::Flow`, a device login's `DeviceFlow`), opens the page where
-    the user is (`opens::route`), and answers the exchange, the poll and
+    (`logins::Flow`, a device login's `DeviceFlow`) and returns the
+    rewritten URL, which the worker routes where the user is
+    (`opens::route`), and the placer answers the exchange, the poll and
     the refresh grants, so a brokered login's flow, its exchange and the
     store all live on the placer, whatever the claim's state;
   - under a **granted** claim, a call that needs the credential or a

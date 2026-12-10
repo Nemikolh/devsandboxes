@@ -320,6 +320,13 @@ pub fn refused_browser(url: &str, claims: &[(String, BrowserRefused)]) -> Option
     Some(format!("`{kind}`'s browser login can't be brokered from a sandbox: {}", r.hint))
 }
 
+pub fn on_authorize(url: &str, brokered: &[(String, Brokered)], refused: &[(String, BrowserRefused)]) -> bool {
+    let Some(t) = target(url) else { return false };
+    let brokered = brokered.iter().flat_map(|(kind, b)| b.authorize.iter().map(move |a| (kind.as_str(), (), a.as_str())));
+    let refused = refused.iter().flat_map(|(kind, r)| r.authorize.iter().map(move |a| (kind.as_str(), (), a.as_str())));
+    !matches!(on_endpoint(&t, brokered.chain(refused)), Endpoint::Off)
+}
+
 pub fn rewrite(url: &str, instance_id: &str, claims: &[(String, Brokered)], verifier: &str, now: Instant) -> Rewrite {
     let Some(t) = target(url) else { return Rewrite::Unchanged };
     let endpoints = claims.iter().flat_map(|(kind, b)| b.authorize.iter().map(move |a| (kind.as_str(), b, a.as_str())));
@@ -741,6 +748,28 @@ mod tests {
             Rewrite::Unchanged,
             "a device-only claim rewrites no URL: the user opens the device page anywhere"
         );
+    }
+
+    #[test]
+    fn a_url_is_on_an_authorize_endpoint_when_a_rewrite_or_a_browser_refusal_would_take_it() {
+        let claims = [anthropic(), chatgpt()].concat();
+        let (b, r) = (brokered(&claims), crate::credentials::instance::browser_refused(&claims));
+        let on = |url: &str| on_authorize(url, &b, &r);
+        for url in [
+            format!("https://claude.ai/oauth/authorize?{}", params()),
+            "https://claude.com/cai/oauth/authorize/".into(),
+            "https://claude.com/cai/x/../oauth/authorize".into(),
+            CODEX_AUTHORIZE.into(),
+            "http://auth.openai.com/oauth/authorize".into(),
+        ] {
+            assert!(on(&url), "{url}");
+            let rewritten = !matches!(rewrite(&url, "id-1", &b, VERIFIER, Instant::now()), Rewrite::Unchanged);
+            assert!(rewritten || refused_browser(&url, &r).is_some(), "{url}: taken by one of them");
+        }
+        for url in ["https://claude.ai/new", "https://auth.openai.com/codex/device", "http://localhost:3000/", "mailto:a@b.c"] {
+            assert!(!on(url), "{url}");
+        }
+        assert!(!on_authorize(CODEX_AUTHORIZE, &[], &[]), "an instance without the claims");
     }
 
     #[test]

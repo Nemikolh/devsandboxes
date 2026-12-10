@@ -605,7 +605,7 @@ worktree and instance id keep theirs. Result: `{"instance": "<new name>"}`,
 trimmed.
 
 Errors: `not-found` (no such instance), `invalid` (an empty new name, one
-with spaces, the same name, one already taken, or the instance is still
+with spaces or a `/` (the `<machine>/<instance>` form), the same name, one already taken, or the instance is still
 being built by a `run`/`rebuild`), each with the CLI's message;
 `internal` (`state.toml` doesn't read or write).
 

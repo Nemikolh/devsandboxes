@@ -5,7 +5,8 @@ and who it is there, what it doesn't guard, why claims ship in feature metadata,
 its remotes' URLs; how a broad GitHub token is granted
 and how the broker fences what any GitHub credential can read, how a
 claim's auth hosts and unscoped routes are refused, why provider claims
-ship in devsandbox, how a sandbox's own login is brokered, how
+ship in devsandbox, how a sandbox's own login is brokered (a placed
+one's on the member that placed it), how
 permission requests outlive their daemon, and which WebSockets the
 broker switches, each with why and what was rejected.
 
@@ -651,6 +652,43 @@ tokens masked.
   `credentials::claim::Brokered::refresh_encoding`,
   `credentials::oauth::refresh::renewed`,
   `credentials::store::OAuthToken::id_claims`
+
+## Placed logins on the placer
+
+A placed instance's brokered login runs on the member that placed it:
+its worker's broker sends every request to a claim's auth upstream but
+a `pass` probe over `CRED`'s `call`, whatever the claim's state, and
+every URL its claims' authorize endpoints take (brokered or
+`browserRefused`) over `CRED`'s `open`. The placer serves them as its
+own instance's, against a record built from the placement, and the
+worker routes the URL the placer answers as any open, unless it is
+still on an authorize endpoint unrewritten; the placer answers no URL
+off its claims' authorize endpoints. A worker that can't reach its
+placer, or whose placer's broker isn't up yet, answers a login `503`
+with `Retry-After`, and refuses such an open. The login's minted
+phantoms go back to the worker in `CRED`'s `state`.
+
+- Why: the exchange needs the flow the opener recorded and the store the
+  tokens go to, and the user who confirms the login: all three are the
+  placer's, the home of the placed instance's credentials. A relayed
+  call is the head as read and its body whole (an exchange's is at most
+  64 KiB), one per `CRED` stream, so the placer runs the broker's own
+  per-call path unchanged, with its guards and bounds; the worker never
+  holds a flow, a verifier or a real token, and sees only what the
+  sandbox gets. The worker routes the rewritten URL, since only the
+  instance's host knows where the user last attached, and the URL holds
+  no secret (the host's challenge, the paste callback).
+- Rejected: running the login on the worker (no flow there, no store,
+  and its home isn't the user's); ending the sandbox's TLS on the placer
+  (the worker's `run` would install another member's CA, and the worker
+  sees nothing the sandbox doesn't);
+  the placer opening the page itself (it can't tell where the user last
+  attached, and a delivery from it would fail the receiver's own-attach
+  check); keeping the worker's connection open after a relayed call (its
+  answer's framing would have to be read on the worker for a rare call).
+- Code: `broker::placed`, `broker::serve::Service::relay`,
+  `broker::serve::Service::serve_placed`, `serve::fleet::cred_call`,
+  `open::prepare`, `broker::logins::on_authorize`
 
 ## Device login only from a sandbox
 

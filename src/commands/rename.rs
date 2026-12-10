@@ -64,6 +64,9 @@ fn rename_in_state(state: &mut State, key: &str, new_name: &str) -> Result<Strin
     if new_name.chars().any(char::is_whitespace) {
         return invalid(format!("new instance name `{new_name}` must not contain spaces"));
     }
+    if new_name.contains('/') {
+        return invalid(format!("new instance name `{new_name}` must not contain `/`: `<machine>/<instance>` names another machine's"));
+    }
     if new_name == key {
         return invalid(format!("instance is already named `{new_name}`"));
     }
@@ -140,12 +143,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_whitespace_and_collision() {
+    fn rejects_empty_whitespace_a_slash_and_collision() {
         let mut state = State::default();
         insert(&mut state, "old");
         insert(&mut state, "taken");
         assert!(rename_in_state(&mut state, "old", "   ").is_err());
         assert!(rename_in_state(&mut state, "old", "a b").is_err());
+        assert!(matches!(rename_in_state(&mut state, "old", "box/web-2"), Err(Refused::Invalid(m)) if m.contains("must not contain `/`")));
         assert!(rename_in_state(&mut state, "old", "old").is_err());
         assert!(rename_in_state(&mut state, "old", "taken").is_err());
         assert!(state.instances.contains_key("old"));

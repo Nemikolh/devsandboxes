@@ -107,6 +107,7 @@ pub struct Options {
     pub lame_duck_max: Duration,
     pub settle_timeout: Duration,
     pub host_seam: Option<HostSeam>,
+    pub broker: Option<Arc<crate::broker::serve::Service>>,
 }
 
 pub type HostSeam = Arc<Mutex<Option<Host>>>;
@@ -155,6 +156,7 @@ impl Options {
             lame_duck_max: LAME_DUCK_MAX,
             settle_timeout: SETTLE_TIMEOUT,
             host_seam: None,
+            broker: None,
         }
     }
 }
@@ -348,6 +350,9 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     });
     let shared = Arc::new(shared);
     let _ = hooked.set(Arc::downgrade(&shared));
+    if let Some(broker) = &opts.broker {
+        let _ = shared.broker.set(Arc::clone(broker));
+    }
     publish_access(&shared);
     shared.asks.log_to(log);
     shared.asks.load();
@@ -449,12 +454,36 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             }
         };
         let attaches = shared.attaches.clone();
-        let peers = shared.data_dir().map(|data| fleet::packages::peers(data.to_path_buf(), dir.to_path_buf()));
+        let data = shared.data_dir().map(Path::to_path_buf);
         let members = links.handle();
         let logins = Arc::new(crate::broker::logins::Logins::new());
+        let broker = match crate::broker::serve::Service::from_host(log, Arc::clone(&asks), Arc::clone(&logins)) {
+            Ok(service) => {
+                let service = match &data {
+                    Some(data) => service
+                        .with_peers(fleet::packages::peers(data.clone(), dir.to_path_buf()))
+                        .with_relay(fleet::cred_call::relay(data.clone(), dir.to_path_buf())),
+                    None => service,
+                };
+                let service = Arc::new(service);
+                let _ = shared.broker.set(Arc::clone(&service));
+                Some(service)
+            }
+            Err(e) => {
+                log(&format!("broker: {e:#}: no credential is brokered"));
+                None
+            }
+        };
+        let on_placer = data.map(|data| fleet::cred_call::opener(data, dir.to_path_buf()));
         let preparing = Arc::clone(&logins);
         let opener = opens::opener(opens::Sender {
-            prepare: Arc::new(move |instance: &str, id: &str, url: &str| crate::open::prepare(instance, id, url, &preparing, log)),
+            prepare: Arc::new(move |instance: &str, id: &str, url: &str| {
+                let on_placer = |inst: &crate::state::Instance, url: &str| match &on_placer {
+                    Some(open) => open(inst, url),
+                    None => Err("this daemon has no data dir to find the member that placed it in".to_string()),
+                };
+                crate::open::prepare(instance, id, url, &preparing, &on_placer, log)
+            }),
             latest: Arc::new(move |id: &str| attaches.latest(id, Instant::now())),
             call_member: Arc::new(move |m: &str, method: &str, params: Value| {
                 let r = members.call_member(m, method, params)?;
@@ -483,8 +512,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             }),
             observers,
             asks,
-            logins,
-            peers,
+            broker,
         )
     })
     .or(seamed);
@@ -756,6 +784,7 @@ struct Shared {
     pin: OnceLock<Mutex<std::sync::mpsc::Sender<PinTrigger>>>,
     pin_skipped: Mutex<Option<String>>,
     asks: Arc<crate::broker::asks::Registry>,
+    broker: OnceLock<Arc<crate::broker::serve::Service>>,
 }
 
 type PinTrigger = Option<(String, String)>;
@@ -812,6 +841,7 @@ impl Shared {
             pin: OnceLock::new(),
             pin_skipped: Mutex::default(),
             asks: Arc::new(crate::broker::asks::Registry::new(data)),
+            broker: OnceLock::new(),
         }
     }
 
@@ -1085,6 +1115,7 @@ impl Shared {
                 let (data, member, state) = (self.data_dir().map(Path::to_path_buf), self.member.clone(), self.state.clone());
                 let placements = fleet::placements::path_next_to(&self.state);
                 let me = self.fleet_log().map(|(_, me)| me);
+                let broker = self.broker.get().cloned();
                 self.spawn_channel("serve-cred", move || {
                     let handlers = fleet::cred::Handlers::default()
                         .with(fleet::cred::Op::Wire, |peer, key, request, stream| {
@@ -1100,6 +1131,15 @@ impl Shared {
                             };
                             let at = fleet::cred_state::Worker { data, state: &state, member: member.as_deref() };
                             fleet::cred_state::serve(&at, peer, key, request, stream, log);
+                        })
+                        .with(fleet::cred::Op::Call, |peer, key, request, stream| {
+                            let at = fleet::cred_call::Placer { placements: &placements, member: member.as_deref() };
+                            fleet::cred_call::serve_call(&at, broker.as_deref(), peer, key, request, stream, log);
+                        })
+                        .with(fleet::cred::Op::Open, |peer, key, request, stream| {
+                            let at = fleet::cred_call::Placer { placements: &placements, member: member.as_deref() };
+                            let logins = broker.as_deref().map(crate::broker::serve::Service::logins);
+                            fleet::cred_call::serve_open(&at, logins, peer, key, request, stream, log);
                         });
                     fleet::cred::serve(&peer, stream, &handlers, log)
                 })
@@ -3455,6 +3495,7 @@ pub(crate) mod tests {
             lame_duck_max: LAME_DUCK_MAX,
             settle_timeout: SETTLE_TIMEOUT,
             host_seam: None,
+            broker: None,
         }
     }
 

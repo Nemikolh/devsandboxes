@@ -1,0 +1,367 @@
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use super::*;
+use crate::credentials::home;
+use crate::credentials::store::{OAuthToken, Record, Secret, Store};
+use crate::serve::fleet::cred::tests::{key, peer};
+use crate::serve::fleet::placements::PlacedClaim;
+
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+const PHANTOM: &str = "sk-ant-oat01-dsbx_placed";
+const REFRESH: &str = "sk-ant-oat01-dsbx_placedrefresh";
+const CLIENT: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+
+fn scratch(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("dsv-cred-call-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn builtin(kind: &str, phantom: &str, minted: &[(&str, &str)]) -> PlacedClaim {
+    let c = crate::credentials::builtin::by_kind(kind).unwrap();
+    PlacedClaim {
+        kind: c.kind.clone(),
+        features: vec![format!("./{kind}")],
+        builtin: true,
+        version: c.version(),
+        claim: c.canonical(),
+        phantom: phantom.into(),
+        minted: minted.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+    }
+}
+
+fn entry(id: &str, instance: &str, root: &Path, claims: Vec<PlacedClaim>) -> Entry {
+    Entry {
+        id: id.into(),
+        machine: "box".into(),
+        instance: instance.into(),
+        sandbox: "web".into(),
+        root: root.to_path_buf(),
+        profile: Some("work".into()),
+        moved: None,
+        remotes: Default::default(),
+        github: vec!["o/web".into()],
+        claims,
+        lfs: None,
+        sent: None,
+    }
+}
+
+fn box_key(name: &str) -> Option<PublicKey> {
+    (name == "box").then(|| key(3))
+}
+
+struct Lap {
+    dir: PathBuf,
+    placements: PathBuf,
+    id: String,
+    pending: String,
+}
+
+impl Lap {
+    fn new(tag: &str) -> Lap {
+        let dir = scratch(tag);
+        let placements = dir.join("placements.json");
+        let (id, pending) = (placements::fresh_id().unwrap(), placements::fresh_id().unwrap());
+        let root = dir.join("root");
+        placements::update(&placements, |all| {
+            placements::record(all, entry(&id, "web-2", &root, vec![builtin("anthropic", PHANTOM, &[])]));
+            placements::record(all, entry(&pending, "", &root, vec![builtin("anthropic", "sk-ant-oat01-dsbx_pending", &[])]));
+        })
+        .unwrap();
+        Lap { dir, placements, id, pending }
+    }
+
+    fn at(&self) -> Placer<'_> {
+        Placer { placements: &self.placements, member: None }
+    }
+
+    fn entries(&self) -> Vec<Entry> {
+        placements::load(&self.placements).unwrap()
+    }
+}
+
+impl Drop for Lap {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn call_of(id: &str, upstream: &str) -> Request {
+    CallFields { upstream: upstream.into() }.request(id)
+}
+
+#[test]
+fn a_call_is_taken_only_from_the_placements_machine_once_settled_and_for_a_claims_auth_upstream() {
+    let lap = Lap::new("authorize");
+    let why = |asking: PublicKey, req: &Request| call(&lap.at(), &asking, box_key, req).err().unwrap();
+    let (placed, upstream) = call(&lap.at(), &key(3), box_key, &call_of(&lap.id, "platform.claude.com")).unwrap();
+    assert_eq!(upstream, "platform.claude.com");
+    assert_eq!((placed.caller().instance.as_str(), placed.caller().instance_id.as_str()), ("box/web-2", lap.id.as_str()));
+    assert_eq!(why(key(4), &call_of(&lap.id, "platform.claude.com")), format!("`{}` isn't placed on the member asking", lap.id));
+    assert_eq!(why(key(3), &call_of("P-0000000000ZZ", "platform.claude.com")), "this member placed no `P-0000000000ZZ`");
+    assert_eq!(why(key(3), &call_of("nope", "platform.claude.com")), "bad placement id");
+    assert_eq!(
+        why(key(3), &call_of(&lap.pending, "platform.claude.com")),
+        format!("`{}` isn't settled: its run hasn't named its instance yet", lap.pending)
+    );
+    for not_auth in ["api.anthropic.com", "auth.openai.com", "evil.example"] {
+        assert_eq!(why(key(3), &call_of(&lap.id, not_auth)), format!("`{not_auth}` is no auth upstream of the claims `{}` keeps", lap.id));
+    }
+    let bare = Request { op: "call".into(), placement: lap.id.clone(), fields: Default::default() };
+    assert_eq!(why(key(3), &bare), "bad call request: missing field `upstream`");
+    for host in ["platform.claude.com", "claude.com", "claude.ai"] {
+        assert!(auth_upstream(&lap.entries()[0], host), "{host}");
+    }
+}
+
+#[test]
+fn the_record_is_the_placements_claims_profile_fence_and_root_under_its_id() {
+    let lap = Lap::new("record");
+    let e = &lap.entries()[0];
+    let r = record(e);
+    assert_eq!((r.instance_id.as_str(), r.incarnation.as_deref(), r.sandbox.as_str()), (lap.id.as_str(), Some(lap.id.as_str()), "web"));
+    assert_eq!((r.config_dir.as_deref(), r.profile.as_deref(), r.github_repos.as_slice()), (Some(e.root.as_path()), Some("work"), &["o/web".to_string()][..]));
+    assert_eq!(r.placement, None, "served here, never relayed again");
+    assert_eq!(r.placer_access, None, "the config here is read");
+    let [c] = &r.claims[..] else { panic!("{:?}", r.claims) };
+    assert_eq!((c.kind.as_str(), c.phantom.as_str(), c.builtin, c.state), ("anthropic", PHANTOM, true, None));
+    assert_eq!(c.claim, crate::credentials::builtin::by_kind("anthropic").unwrap().canonical());
+}
+
+#[test]
+fn placed_records_every_settled_placement_and_mints_on_its_own_claim_only() {
+    let lap = Lap::new("mint");
+    let e = lap.entries()[0].clone();
+    let placed = Placed::new(&lap.placements, &e);
+    let keys: Vec<(String, String)> = placed.records().unwrap().into_iter().map(|(k, i)| (k, i.instance_id)).collect();
+    assert_eq!(keys, [("box/web-2".to_string(), lap.id.clone())], "the pending one isn't served");
+    placed.mint("anthropic", PHANTOM, &[("refresh_token", REFRESH)]).unwrap();
+    assert_eq!(lap.entries()[0].claims[0].minted, BTreeMap::from([("refresh_token".to_string(), REFRESH.to_string())]));
+    assert!(lap.entries()[1].claims[0].minted.is_empty());
+    let e = format!("{:#}", placed.mint("anthropic", "sk-ant-oat01-dsbx_other", &[("refresh_token", "x")]).unwrap_err());
+    assert_eq!(e, format!("placement `{}` no longer holds this `anthropic` claim", lap.id));
+}
+
+fn authorize_url() -> String {
+    format!(
+        "https://claude.ai/oauth/authorize?code=true&client_id={CLIENT}&response_type=code\
+         &redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge={CHALLENGE}&code_challenge_method=S256&state=s"
+    )
+}
+
+fn open_of(id: &str, url: &str) -> Request {
+    OpenFields { url: url.into() }.request(id)
+}
+
+#[test]
+fn an_open_records_the_flow_under_the_placement_and_answers_the_rewritten_url() {
+    let lap = Lap::new("open");
+    let logins = Logins::new();
+    let log: fn(&str) = |_| {};
+    let opened = open(&lap.at(), &key(3), box_key, &open_of(&lap.id, &authorize_url()), &logins, log).unwrap();
+    assert!(opened.starts_with("https://claude.ai/oauth/authorize?code=true&"), "{opened}");
+    assert!(opened.contains("&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&"), "{opened}");
+    assert!(!opened.contains(CHALLENGE), "the placer's challenge: {opened}");
+    assert_eq!(logins.take("box/web-2", "anthropic", CHALLENGE), None);
+    assert!(logins.take(&lap.id, "anthropic", CHALLENGE).is_some(), "recorded under the placement's id");
+
+    let refuse = |asking: PublicKey, id: &str, url: &str| open(&lap.at(), &asking, box_key, &open_of(id, url), &logins, log).unwrap_err();
+    assert_eq!(refuse(key(4), &lap.id, &authorize_url()), format!("`{}` isn't placed on the member asking", lap.id));
+    assert!(refuse(key(3), &lap.pending, &authorize_url()).contains("isn't settled"));
+    assert_eq!(refuse(key(3), &lap.id, "https://claude.ai/\n"), "not a URL an instance opens");
+    let off = format!("no authorize endpoint of the claims `{}` keeps takes this URL", lap.id);
+    for url in ["https://claude.ai/new", "https://auth.openai.com/oauth/authorize"] {
+        assert_eq!(refuse(key(3), &lap.id, url), off, "{url}: never answered as is");
+    }
+    let doubt = refuse(key(3), &lap.id, "https://claude.ai/oauth/authorize?client_id=x");
+    assert!(doubt.starts_with("an authorize URL for `anthropic`"), "{doubt}");
+    assert_eq!(logins.take(&lap.id, "anthropic", CHALLENGE), None, "nothing more recorded");
+
+    placements::update(&lap.placements, |all| all[0].claims = vec![builtin("chatgpt", "dsbx_chatgpt_x", &[])]).unwrap();
+    let why = refuse(key(3), &lap.id, "https://auth.openai.com/oauth/authorize");
+    assert_eq!(why, "`chatgpt`'s browser login can't be brokered from a sandbox: log in with `codex login --device-auth`");
+}
+
+fn served(handler: impl FnOnce(Stream) + Send + 'static, req: &Request) -> cred::Answer {
+    let (origin, ours) = Stream::pair().unwrap();
+    let t = std::thread::spawn(move || handler(ours));
+    let answer = cred::request(&origin, req).unwrap();
+    drop(origin);
+    t.join().unwrap();
+    answer
+}
+
+fn member_of(lap: &Lap) -> PathBuf {
+    use crate::serve::fleet::identity::SigningKey;
+    use crate::serve::fleet::membership_api::test_support::{fleet, write};
+    let member = lap.dir.join("member.toml");
+    write(&member, &fleet("lap", &SigningKey::from_seed([2; 32]), "lap", &[("box", key(3))]));
+    member
+}
+
+#[test]
+fn a_call_for_another_upstream_or_from_another_member_is_refused_through_the_membership_log() {
+    let lap = Lap::new("serve");
+    let member = member_of(&lap);
+    let log: fn(&str) = |_| {};
+    let broker = Arc::new(Service::new(lap.dir.join("state.toml"), Err("none".into())).unwrap());
+    let ask = |asking: PublicKey, req: Request| {
+        let (p, m, b, sent) = (lap.placements.clone(), member.clone(), Arc::clone(&broker), req.clone());
+        served(
+            move |s| serve_call(&Placer { placements: &p, member: Some(&m) }, Some(&b), &peer(Some(asking)), asking, sent, s, log),
+            &req,
+        )
+    };
+    let id = &lap.id;
+    assert_eq!(ask(key(3), call_of(id, "api.anthropic.com")), cred::Answer::refused(format!("`api.anthropic.com` is no auth upstream of the claims `{id}` keeps")));
+    assert_eq!(ask(key(4), call_of(id, "platform.claude.com")), cred::Answer::refused(format!("`{id}` isn't placed on the member asking")));
+    assert!(!ask(key(3), call_of(&lap.pending, "platform.claude.com")).retry, "only a broker not up is retryable");
+}
+
+#[test]
+fn a_call_or_an_open_before_the_broker_is_up_is_a_retryable_refusal() {
+    let lap = Lap::new("serve-early");
+    let member = member_of(&lap);
+    let log: fn(&str) = |_| {};
+    let (p, m) = (lap.placements.clone(), member.clone());
+    let req = call_of(&lap.id, "platform.claude.com");
+    let sent = req.clone();
+    let answer = served(move |s| serve_call(&Placer { placements: &p, member: Some(&m) }, None, &peer(Some(key(3))), key(3), sent, s, log), &req);
+    assert_eq!(answer, cred::Answer::retryable(NO_BROKER));
+    let (p, m) = (lap.placements.clone(), member);
+    let req = open_of(&lap.id, &authorize_url());
+    let sent = req.clone();
+    let answer = served(move |s| serve_open(&Placer { placements: &p, member: Some(&m) }, None, &peer(Some(key(3))), key(3), sent, s, log), &req);
+    assert_eq!(answer, cred::Answer::retryable(NO_BROKER));
+}
+
+#[test]
+fn the_worker_cant_relay_or_open_without_its_placer() {
+    let d = scratch("worker");
+    let data = d.join("data");
+    let lap = Lap::new("worker-lap");
+    let mut inst = record(&lap.entries()[0]);
+    inst.placement = Some(lap.id.clone());
+    let own = d.join("own");
+    std::fs::create_dir_all(&own).unwrap();
+    inst.config_dir = Some(own);
+    let relayed = relay(data.clone(), d.join("sockets"));
+    let unreachable = |inst: &Instance| match relayed(inst, "platform.claude.com", b"GET / HTTP/1.1\r\n\r\n") {
+        Err(Unrelayed::Unreachable(why)) => why,
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("relayed"),
+    };
+    assert_eq!(unreachable(&inst), "its config isn't in the fleet root of the member that placed it");
+    let cfg = data.join("fleet/lap/roots/0123456789abcdef/cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    inst.config_dir = Some(cfg);
+    assert!(unreachable(&inst).starts_with("cannot reach the member `lap`"), "{}", unreachable(&inst));
+    let e = open_on_placer(&data, &d.join("sockets"), &inst, &authorize_url()).unwrap_err();
+    assert!(e.starts_with("cannot reach the member `lap`"), "{e}");
+
+    let sockets = d.join("sockets");
+    std::fs::create_dir_all(&sockets).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(crate::serve::endpoint::fleet_socket(&sockets, "lap")).unwrap();
+    std::thread::spawn(move || {
+        for (stream, answer) in listener.incoming().zip([cred::Answer::retryable(NO_BROKER), cred::Answer::refused("no")]) {
+            let mut stream = stream.unwrap();
+            let mut channel = [0u8; 1];
+            stream.read_exact(&mut channel).unwrap();
+            cred::read_line(&mut stream, "CRED request").unwrap();
+            cred::refused_with(stream, &answer);
+        }
+    });
+    assert_eq!(unreachable(&inst), format!("the member `lap`: {NO_BROKER}"), "a broker not up yet: retried as a placer down");
+    match relayed(&inst, "platform.claude.com", b"GET / HTTP/1.1\r\n\r\n") {
+        Err(Unrelayed::Refused(why)) => assert_eq!(why, "no"),
+        other => panic!("{:?}", other.err()),
+    }
+    inst.placement = None;
+    assert_eq!(unreachable(&inst), "the instance carries no placement id");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_relayed_refresh_and_an_authorize_open_cross_a_real_link_to_the_placer() {
+    use crate::serve::fleet::dialer::tests::{Pair, connected, wait_for};
+    let slot: Arc<Mutex<Option<Arc<Service>>>> = Arc::default();
+    let into = Arc::clone(&slot);
+    let pair = Pair::build(
+        "cred-call-link",
+        Vec::new(),
+        |_| {},
+        move |l| {
+            let service = Arc::new(Service::new(l.state.clone().unwrap(), Err("no upstream in this test".into())).unwrap());
+            *into.lock().unwrap() = Some(Arc::clone(&service));
+            l.broker = Some(service);
+        },
+        |k, l| {
+            crate::serve::fleet::membership_api::test_support::fleet_of("box", &[("lap", l), ("box", k)]);
+        },
+    );
+    let broker = slot.lock().unwrap().clone().unwrap();
+    pair.wait_box("box connected", connected);
+    let lap = crate::serve::endpoint::fleet_socket(&pair.k_dir, "lap");
+    wait_for("lap's link socket on K", Duration::from_secs(10), || lap.exists());
+
+    let l_data = pair.base.join("l-data");
+    let root = pair.base.join("l-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("devsandboxes.toml"), "[sandbox.web]\nimage = \"x\"\n").unwrap();
+    let id = placements::fresh_id().unwrap();
+    let placed = Entry { profile: None, ..entry(&id, "web-2", &root, vec![builtin("anthropic", PHANTOM, &[("refresh_token", REFRESH)])]) };
+    placements::update(&l_data.join("placements.json"), |all| placements::record(all, placed.clone())).unwrap();
+    let home = home::Home::from([("claude".to_string(), home::Entry::new("anthropic", None))]);
+    std::fs::write(home::path(&l_data), home::serialize(&home).unwrap()).unwrap();
+    let login = OAuthToken {
+        access_token: Secret::new("sk-ant-oat01-REALaccess".into()),
+        refresh_token: Some(Secret::new("sk-ant-ort01-REALrefresh".into())),
+        expires_at: Some(crate::state::Instance::now() + 28800),
+        refresh_expires_at: None,
+        token_url: "https://platform.claude.com/v1/oauth/token".into(),
+        client_id: CLIENT.into(),
+        scope: Some("user:inference".into()),
+        body: crate::credentials::claim::Body::Json,
+        id_claims: None,
+    };
+    Store::in_data(&l_data).put("claude", &Record::OAuth(login)).unwrap();
+
+    let k_data = pair.base.join("k-data");
+    let cfg = k_data.join("fleet/lap/roots/0123456789abcdef/cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let inst = Instance { placement: Some(id.clone()), config_dir: Some(cfg), ..record(&placed) };
+    let body = serde_json::json!({"grant_type": "refresh_token", "refresh_token": REFRESH, "client_id": CLIENT}).to_string();
+    let request = format!(
+        "POST /v1/oauth/token HTTP/1.1\r\nHost: platform.claude.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let relayed = relay(k_data.clone(), pair.k_dir.clone());
+    let stream = relayed(&inst, "platform.claude.com", request.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut answer = String::new();
+    (&stream).read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    assert!(!answer.contains("REAL"), "{answer}");
+    let tokens: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!((tokens["access_token"].as_str(), tokens["refresh_token"].as_str()), (Some(PHANTOM), Some(REFRESH)), "{tokens}");
+    let logged = std::fs::read_to_string(l_data.join("access.log")).unwrap();
+    assert!(logged.contains("\"instance\":\"box/web-2\"") && logged.contains(&format!("\"instance_id\":\"{id}\"")), "{logged}");
+
+    let other = Instance { placement: Some("P-0000000000ZZ".into()), ..inst.clone() };
+    match relayed(&other, "platform.claude.com", request.as_bytes()) {
+        Err(Unrelayed::Refused(why)) => assert_eq!(why, "this member placed no `P-0000000000ZZ`"),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("relayed"),
+    }
+
+    let opened = open_on_placer(&k_data, &pair.k_dir, &inst, &authorize_url()).unwrap();
+    assert!(opened.contains("redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"), "{opened}");
+    assert!(broker.logins().take(&id, "anthropic", CHALLENGE).is_some(), "the flow is the placer's");
+    pair.finish();
+}

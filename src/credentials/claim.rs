@@ -37,7 +37,7 @@ pub const NOW: &str = "{now}";
 pub const JSON_VARS: [&str; 5] = [ACCESS_JWT, ID_JWT, REFRESH_PHANTOM, ACCOUNT_ID, NOW];
 
 const MAX_INJECT: usize = 2;
-const MAX_HOLD_SECS: u32 = 3600;
+pub const MAX_HOLD_SECS: u32 = 3600;
 const MAX_TEMPLATE: usize = 64 * 1024;
 const MAX_KIND: usize = 32;
 const MAX_PREFIX: usize = 32;
