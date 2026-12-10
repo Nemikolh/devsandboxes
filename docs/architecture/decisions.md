@@ -42,6 +42,9 @@ re-authorized against the config as it is now.
   a container must go through a config field, and an ad-hoc mount means
   editing the config (which drifts the instance, see
   [drift by hash labels](instances/decisions.md#drift-by-hash-labels)).
+  A sandbox's edit to the live config confirmed on the host, signed on
+  top: niche (a sandbox working on devsandbox itself); the config's
+  files bind read-only, edits happen on the host.
 - Code: `commands::run::RunExtras`, `devsbd::control::denied_env`
 
 ## Extends merge

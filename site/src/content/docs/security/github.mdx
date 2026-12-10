@@ -42,7 +42,7 @@ gh writes only to the sandbox's own repos: its folders' git remotes, recorded at
 
 - Outside the fence, reads go without your token, so only public data comes back, and writes are refused.
 - Deploy keys, ssh and GPG keys, webhooks, invitations, runner tokens and secrets are refused whatever the scopes.
-- Moving a tag, deleting a branch or publishing a release through the API waits for you to approve it, in the dashboard, the desktop popup or with `devsandbox access approve <request>`.
+- Pushing or moving a tag, deleting a branch or publishing a release, through the API or `git push`, waits for you to approve it, in the dashboard, the desktop popup or with `devsandbox access approve <request>`.
 
 `access` narrows one sandbox further. Edits apply without a rebuild.
 
@@ -58,6 +58,7 @@ The fence stops the token, not the code: a push to a fenced repo still runs that
 ## git push
 
 - `git@github.com:` and `ssh://git@github.com/` remotes are rewritten to https and pushed with the phantom through devsandbox, Git LFS included.
+- A push of a tag or a branch deletion waits for your approval; pushing a branch doesn't. A refused push prints the reason on the ref (`! [remote rejected] v1 (…)`). Signed pushes (`--signed`) are refused.
 - Your host's git credential helpers don't reach the sandbox.
 - `run` and `start` warn about settings that would bypass devsandbox, like a `NO_PROXY` covering GitHub or a non-https remote.
 - An ssh host alias like `git@github-work:` isn't rewritten. Use the real host name.

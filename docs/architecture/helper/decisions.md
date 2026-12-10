@@ -462,6 +462,10 @@ Mechanism: [ssh-agent](ssh-agent.md#key-filtering).
   session-bind for every key (Go's x/crypto/ssh, libgit2 and OpenSSH
   before 8.9 would break; without it a client loses named keys only);
   destinations' host keys from the container's `known_hosts` (the sandbox
-  could plant its own key under the destination's name).
+  could plant its own key under the destination's name); confirm-on-sign
+  (a named key is the user's explicit choice, and a sign carries no repo
+  to show: an ask per fetch would be noise); VS Code attach without
+  leaks (a socket reaper, a bridge-less attach): `devsandbox vscode`
+  refuses on a claim, `--allow-credential-leak` the escape hatch.
 - Code: `devsbd::agent_filter::Filter`, `devsbd::agent_filter::Gate::for_instance`,
   `devsbd::agent_filter::SshKeygen`

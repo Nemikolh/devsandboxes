@@ -8,9 +8,18 @@ claim's auth hosts and unscoped routes are refused, why provider claims
 ship in devsandbox, how a sandbox's own login is brokered, why a placed
 sandbox's home is the member that placed it, where its logins run,
 which of its calls that member decides, how
-permission requests outlive their daemon, which WebSockets the
-broker switches, and how a push's refs are asked and refused, each
-with why and what was rejected.
+permission requests outlive their daemon, where a secret is stored,
+which WebSockets the broker switches, and how a push's refs are asked
+and refused, each with why and what was rejected.
+
+The aim: for a developer working locally, a supply-chain attack in a
+sandbox can't destroy them. Some leakage and bounded damage are
+accepted: a public read out of the fence, a push to a branch in it, a
+client that ignores the proxy env reaching the internet with nothing
+redeemable. DX comes first: every restriction has an escape hatch (a
+config grant, `ask`, an `always` answer, the user's own key passing
+uninjected, a feature left out), and a warning beats a refusal where
+the damage is bounded.
 
 ## The bridge is the identity
 
@@ -75,7 +84,25 @@ the secret to a claim's pinned part, versioned by that part's hash.
   the claim alone must not ask again.
 - Rejected: devsandbox's own table of known tools (every tool a
   devsandbox release); a CLI shim with an argv policy (misses git, SDKs
-  and `gh api`); the feature artifact's digest as the version.
+  and `gh api`); the feature artifact's digest as the version; gh
+  extensions, `gh copilot` and `gh codespace` under gh's claim (other
+  upstreams, outside it); MCP servers' tokens at home (a login on the
+  home, `devsandbox login mcp:<name> --url`, a phantom bearer, the
+  server's host intercepted; a brokered MCP login from the sandbox;
+  per-tool scopes): a credential name or kind can't hold `:`
+  (`credentials::check_name`, `claim::check_kind`), one claim per kind
+  allows one server per instance, and a claim whose upstreams come from
+  a login, not its pinned JSON, is a rework of the claim contract; a
+  leaked MCP token is that server's account, leakage the user accepts;
+  the agents' side in devsandbox (client code reading the refusal
+  object, a skill teaching it, never asking for a secret): the
+  refusal's reason and `do`, in the tool's own error shape, already say
+  what to do, and agent features ship their own skills.
+- Parked: GitHub Enterprise, self-hosted Sentry and non-GitHub git
+  hosts (a home-side `upstreams` override, a claim per host), with
+  config-supplied upstreams
+  ([npm-registry](../../plans/active/npm-registry.md) step 11;
+  [status](../../status.md#parked)).
 - Code: `credentials::claim::parse`, `credentials::claim::Claim::version`,
   `features::FeatureMetadata::credentials`
 
@@ -116,7 +143,16 @@ default, and `--broad` on a TTY confirms the reach first.
   would be invisible; a per-feature broad flag: a feature can't be allowed
   to widen what the home accepts, so the claim declares and the home opts
   in; baking gh's client id into devsandbox: it is the feature's, so it
-  lives in the claim.
+  lives in the claim; `git.push.workflows` (installation tokens minted
+  without `workflows`): it binds only under the parked installation
+  tokens, and under a PAT GitHub's own permission decides; lending the
+  fence's installation token to out-of-fence reads, with them.
+- Parked ([status](../../status.md#parked)): GitHub App installation
+  tokens and `login github --app` (`repository_ids` and `permissions`
+  narrowed per instance, two installations, the manifest flow), and
+  with them delegation, a minted token handed to a worker: most users
+  can't install an app in their orgs, and a fine-grained PAT plus the
+  broker's fence keeps gh small.
 - Code: `credentials::claim::Tokens::broad`, `credentials::tokens::check_accepted`,
   `credentials::home::Entry::broad`, `commands::login::choose`
 
@@ -147,7 +183,9 @@ anything else goes without the credential, and an unscoped GraphQL
   a named private repo, so a scoped search keeps its counts and the rest
   loses the credential; anonymous public search for everything: it throws
   away the credential's own public rate limit and its fence repos
-  needlessly.
+  needlessly; a dispatcher reaching its children's fences: the config
+  names the repos (`access.github.repos`), and an automatic union would
+  widen silently.
 - Code: `broker::github::Fence::pinned_ids`, `broker::github::prune::prune`,
   `broker::github::scrub::scrub`, `broker::github::search::decide`
 
@@ -246,7 +284,11 @@ refused there and needs no row.
   claims rely on asking for routes their tables don't list yet);
   listing the rest in `never` (it can't name routes that don't exist
   yet); refusing phantom-less calls too (it would block the user's own
-  key on a host they share with the broker).
+  key on a host they share with the broker); leak detection, token
+  shapes looked for in answers the broker didn't rewrite and in the
+  tools' token files (auth hosts fail closed, and `never` and deny by
+  default keep minting routes shut; a scan of every answer costs every
+  call for a backstop).
 - Code: `credentials::claim::Other`, `broker::policy::steps`,
   `broker::policy::graphql_scopes`
 
@@ -319,7 +361,16 @@ endpoints from one copy.
   re-resolving an older pinned version to the shipped one (the instance
   would run on rules it wasn't created with); treating a built-in
   version drift as config drift (`commands::drift_decision` compares
-  config and build hashes; a rebuild is the one path that re-pins).
+  config and build hashes; a rebuild is the one path that re-pins);
+  metering (budgets, a model allowlist per profile, over-budget asks,
+  and with them the model routes' retryable `529` and a streaming scan
+  of a model call's `model`): the damage is money, bounded by the
+  provider's own limits and dashboard; ending a stream cut mid-answer
+  with the provider's transient error event (a client already retries a
+  cut stream).
+- Parked ([status](../../status.md#parked)): devsandbox as an OIDC
+  issuer, Anthropic's workload identity federation, an agent identity
+  per process: no static secret at home, but nothing needs them yet.
 - Code: `credentials::builtin::by_kind`, `src/credentials/builtin/anthropic.json`,
   `src/credentials/builtin/chatgpt.json`, `credentials::oauth::openai_device`,
   `credentials::claim::parse`, `credentials::instance::select`,
@@ -388,11 +439,27 @@ sandbox drops the claim's recorded files filled from a login.
   `start` (it would read the store at every start, heal and forward,
   and the JWT phantoms' `exp` from `run` costs Codex one refresh at
   most); swapping a re-login's markers into the recorded file (its
-  account id and claims would still be the earlier login's).
+  account id and claims would still be the earlier login's);
+  per-instance agent settings read from a read-only host file (agent
+  features' call).
 - Code: `credentials::instance::render_files`, `credentials::instance::Mount`,
   `commands::run::claims::mount_targets`, `credentials::instance::mint_file_phantoms`,
   `credentials::instance::InstanceClaim::drop_login_files`, `credentials::claim::JSON_VARS`,
   `commands::run::claims::held`
+
+## Secrets in the file store
+
+A credential's secret lives only in the home's file store, one 0600
+file beside `member.key`, written as it is. `source` takes only `file`.
+
+- Why: the store is on the host, beside `member.key`, which already
+  holds the member's identity: that is the host's bar, and a store
+  beside it meets it.
+- Rejected: `source = "keyring"` (the macOS keyring) and external
+  stores (`op://…`), refused at parse; sealing the file store
+  (`systemd-creds`, a TPM): it's on the host, beside `member.key`, at
+  the same bar.
+- Code: `credentials::store::Store`, `credentials::home::Source`
 
 ## Revoking
 
@@ -403,6 +470,8 @@ token stays valid at the provider until it expires: no claim declares a
 revocation endpoint to call. `access revoke <request id>` drops a kept answer
 or rule without asking: the calls it covered are asked again, nothing is lost.
 
+- Rejected: a logout revoking the instance's phantoms locally (`rm`
+  drops them).
 - Code: `commands::access::revoke_credential`
 
 ## Login order
@@ -440,7 +509,9 @@ so it opens no page.
   version and force rebuilds, for text the broker never enforces);
   refusing a paste by a feature's phantom prefix or a stored phantom's
   head (a feature picks its prefix to look like the real token, so real
-  Sentry `sntrys_` org tokens would be refused).
+  Sentry `sntrys_` org tokens would be refused); `devsandbox login`
+  running a provider's browser login on the home (the brokered login
+  and a pasted token cover it).
 - Code: `commands::login::login_at`, `credentials::instance::looks_like_phantom`
 
 ## Asks outlive their daemon
@@ -686,8 +757,10 @@ host's own, and so are its credentials.
   once an always-on box serves many members; `approvers` answering a
   headless home's asks and logins from a laptop, with a host-class
   warning on an approver's host (with the placer as home, asks are
-  raised where the user is); wiring only `granted` claims, a later
-  login taking a rebuild; base-URL claims on placed instances, for now.
+  raised where the user is); signed policy, authority-signed rules
+  members install (`credentials.toml` rules on the one home cover a
+  developer); wiring only `granted` claims, a later login taking a
+  rebuild; base-URL claims on placed instances, for now.
 - Code: `commands::run::claims::brokered_here`,
   `commands::run::claims::wire_placed`, `serve::fleet::wiring::matched`,
   `serve::fleet::cred_state::claim_states`
@@ -994,8 +1067,8 @@ base-URL mode) is refused at its head as before.
   the instance's relay cap.
 - Rejected: answering the handshake `426` so Codex falls back to SSE (no
   new code path, but the user chose brokering: Codex's default transport
-  kept); parsing frames to scope or meter per message (metering's, a
-  later step); buffering whole messages (a message may be large, held in
+  kept); parsing frames to scope or meter per message (no metering:
+  [Built-in provider claims](#built-in-provider-claims)); buffering whole messages (a message may be large, held in
   memory); a thread per direction over blocking rustls streams (one TLS
   connection's state can't be read and written from two threads without
   a lock a blocked write would hold); a placed session on a link
@@ -1048,7 +1121,15 @@ that doesn't parse to receive-pack's grammar.
   without the body (two decisions per push, and those refusals come at
   `info/refs` before git sends a push anyway); re-encoding a decoded
   gzip body (git never gzips a push, and sending the bytes as they came
-  needs no second encoder).
+  needs no second encoder); branch and tag rules on every ref writer
+  (`access.<kind>.branches`, `tags`, creation and deletion rules, every
+  REST and GraphQL ref writer marked): binding them means a ref-writer
+  mark on every route gh can call, and GitHub's branch protection does
+  it server-side for every client; `access.<kind>.branches` stays
+  parsed and unread, and `ask = ["git.push"]` asks every push;
+  force-push detection, and acting on push options or `--atomic`
+  beyond the parser (force needs the repo's ancestry, which the broker
+  doesn't hold; branch protection again).
 - Code: `broker::presence::reads_push`, `broker::presence::push`,
   `broker::serve::push_body`, `broker::serve::Service::refuse_push`,
   `broker::receive_pack::parse`, `broker::receive_pack::report`

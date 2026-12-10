@@ -67,8 +67,8 @@ is frozen: no new work on it.
   for asked scopes and `presence` calls, and `CRED` for placed
   instances (a placed instance's claims wired, its logins, credentialed
   calls, WebSockets, LFS transfers and `devsbd access wait`s served by
-  the member that placed it). Next: presence on git pushes (step 1).
-  → [plan](plans/active/credentials.md)
+  the member that placed it), and presence on git pushes: the plan is
+  built. → [plan](plans/active/credentials.md)
 - **credentials**: npm's registry with no feature. Wired in every
   sandbox with JS tooling, created by this release or later, unless the
   sandbox sets a proxy, CA, npm config or token that the wiring would
@@ -182,7 +182,16 @@ is frozen: no new work on it.
   work in orgs where they can't install an app, so a narrow fine-grained
   PAT stays the way to keep gh's reach small. `as = "app"` and
   `github-app-manifest` logins parse and are refused.
-  → [credentials](plans/active/credentials.md#ideas-weighed); `credentials::tokens`
+  → [Broad tokens](architecture/credentials/decisions.md#broad-tokens); `credentials::tokens`
+- **credentials**: GitHub Enterprise, self-hosted Sentry and non-GitHub
+  git hosts (a home-side `upstreams` override, a claim per host), with
+  config-supplied upstreams ([npm-registry](plans/active/npm-registry.md)
+  step 11).
+  → [Claims in feature metadata](architecture/credentials/decisions.md#claims-in-feature-metadata)
+- **credentials**: devsandbox as an OIDC issuer, Anthropic's workload
+  identity federation, an agent identity per process: no static secret
+  at home, but nothing needs them yet.
+  → [Built-in provider claims](architecture/credentials/decisions.md#built-in-provider-claims)
 - **credentials** (github): `GET /gists/{gist_id}` reads a secret gist by
   its id under any credential that can, a broad one's included: a gist is
   in no repository, so the repo fence doesn't reach it.
@@ -526,7 +535,7 @@ is frozen: no new work on it.
 - A sandbox's `access`: `branches` parses but nothing reads it (branch
   rules aren't planned), and `run` doesn't warn
   about `scopes` or `ask` a claim doesn't have.
-  → [credentials](plans/active/credentials.md#ideas-weighed); `config::Access`
+  → [Pushes read to their command list](architecture/credentials/decisions.md#pushes-read-to-their-command-list); `config::Access`
 
 ### credentials
 
@@ -572,7 +581,7 @@ is frozen: no new work on it.
 - A brokered WebSocket's frames are neither masked nor scoped: an
   upstream echoing the injected token in a frame would reach the
   sandbox, and a session is one call however many turns it carries
-  (per-message scope waits for metering). Its policy is the
+  (per-message scope would need metering, which isn't planned). Its policy is the
   handshake's: a revoked scope, a new ask or a removed credential
   applies at the next handshake, at most `MAX_SESSION` (1 h) later, when
   the broker closes the session.

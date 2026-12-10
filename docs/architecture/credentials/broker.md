@@ -798,7 +798,15 @@ A push moves refs too: on a claim with `ref` entries
 before policy through its command list only (`serve::push_body`,
 `receive_pack::parse`: after the `100 Continue` it asked for, chunked
 framing undone, a `gzip` body decoded on the way, any other
-`Content-Encoding` a `400`), the bytes read kept as they came. Each
+`Content-Encoding` a `400`), the bytes read kept as they came. `parse`
+reads `gitprotocol-pack(5)`'s `*shallow (command-list | push-cert)`
+through its flush and no further, stricter than receive-pack wherever
+the two could read a request differently: shallow lines before the
+first command, capabilities on it only, object ids of the negotiated
+`object-format` (40 hex digits, 64 under `sha256`), full ref names, at
+most `receive_pack::MAX_COMMANDS` (10,000) commands and
+`receive_pack::MAX_COMMAND_LIST` (4 MiB); a command list read past
+`serve::MAX_PUSH_PREFIX` is a `413`. Each
 command is a ref target (`presence::push`: its ref, its operation by
 `Command::op`, create, update or delete), asked as a `git/refs` route's
 is, under the route `POST <path>`: a tag push and a branch deletion ask,
