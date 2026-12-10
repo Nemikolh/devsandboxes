@@ -134,6 +134,12 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
    - Never reuses an instance: a taken name is an error (`start <name>` restarts
      a stopped instance, `rebuild <name>` recreates a drifted one).
 
+   - An instance name (`--name`, or the default from the sandbox key) is a
+     letter or digit, then letters, digits, `_`, `.` and `-`, at most 200
+     bytes, with no `..` and not ending in `.` or `.lock`; anything else is
+     refused before the run starts. `/` is never part of a name:
+     `<machine>/<name>` addresses another machine's instance.
+
    - A **second `run` against a folder already live** creates a git **worktree**
      under `.worktrees/<instance>` on a fresh `sandbox/<instance>` branch, and a
      `<sandbox>-<n>` instance name — the two containers never share a checkout.
@@ -234,8 +240,8 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
    - **`profile <name> [<profile>]`** — show an instance's profile and what
      its sandbox allows, or switch it (no restart). Exact instance name.
    - **`rename <name> <new>`** — rename an instance (state only; the
-     container keeps its name). Exact instance name; the new one has no
-     spaces and no `/`.
+     container keeps its name). Exact instance name; the new one follows
+     `run --name`'s rule.
    - **`done <name>`** / **`undone <name>`** — mark an instance done (kept
      as is, shown dimmed) / clear the mark.
    - **`port <name> [--service <s>] [--address <ip>] <port|host:port>…`** —

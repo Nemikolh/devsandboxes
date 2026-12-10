@@ -18,7 +18,14 @@ Code: `src/commands/run/mod.rs` (`run`, `claim_name`, `prepare_worktree`,
 
 - **Instance name** (the `state.toml` key, what every `<name>` argument
   takes): `--name`, else the sandbox name if free, else the first free
-  `<sandbox>-<n>` (n ≥ 2).
+  `<sandbox>-<n>` (n ≥ 2). `run` (clap's `--name` parser, then the
+  default name, before anything is recorded), a placed `run` on the placer
+  (`serve::daemon::placed_run`, before any code moves) and `rename` take
+  only what `commands::check_instance_name` passes:
+  `[A-Za-z0-9][A-Za-z0-9_.-]*`, at most `MAX_INSTANCE_NAME` (200) bytes,
+  no `..`, not ending in `.` or `.lock`
+  ([why](decisions.md#instance-names)). A default name from a sandbox
+  key that fails it is refused, naming `--name`.
 - **`instance_id`**: the name at creation, kept forever (`rename` moves only
   the key). If a rename left the id taken, the new one gets `<name>-<i>`
   (`unique_instance_id`). The container (`devsandbox-<instance_id>`),

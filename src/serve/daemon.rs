@@ -2950,6 +2950,9 @@ fn placed_run(id: Option<u64>, params: &Value, shared: &Shared, conn: &ConnState
     if !matches!(conn.table, Table::Full) {
         return Some(Some(Response::err(id, "denied", "a run is placed only by this member's own user")));
     }
+    if let Some(Err(why)) = str_of("name").map(crate::commands::check_instance_name) {
+        return Some(Some(Response::err(id, "invalid", &why)));
+    }
     let control_plane = lock_control_plane(&shared.control_plane).clone();
     if control_plane == ControlPlane::None {
         return None;

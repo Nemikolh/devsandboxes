@@ -144,9 +144,7 @@ pub(crate) const MAX_INSTANCE: usize = 256;
 const MAX_PROFILE: usize = 64;
 
 pub(crate) fn valid_instance(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && chars.all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+    crate::commands::instance_name_chars(name)
 }
 
 pub fn receive(

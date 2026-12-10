@@ -501,6 +501,24 @@ Mechanism: [lifecycle](lifecycle.md#names-and-ids).
 - Code: `commands::run::unique_instance_id`, `commands::rename::rename_exact`,
   `commands::resolve_instance`
 
+## Instance names
+
+An instance name is `[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 200 bytes, no
+`..`, not ending in `.` or `.lock`, checked by `run` and `rename` alike
+before anything is recorded. Mechanism: [lifecycle](lifecycle.md#names-and-ids).
+
+- Why: the name becomes the instance id, which must be what a container
+  name (`devsandbox-<id>`), a path segment (`.worktrees/<id>.folders`)
+  and git's default branch (`sandbox/<id>`) take; a `/` would read as
+  `<machine>/<instance>`. A name the runtime or git refused failed only
+  after the provisional record, leaving a failed instance to `rm`.
+- Why 200: room for `unique_instance_id`'s `-<i>` and the `.folders`
+  suffix under a 255-byte file name.
+- Rejected: sanitizing a bad name into a valid one (the user's name would
+  silently differ from the instance's); each command its own rule (`run`
+  and `rename` drifted: `run` checked nothing).
+- Code: `commands::check_instance_name`, `commands::parse_instance_name`
+
 ## Record first, roll back on cancel
 
 `run` records a provisional instance with a phase before any work. A

@@ -118,6 +118,8 @@ Endpoints now serve any agent: a socket server that speaks first, a stdio agent 
 
 ### Fixed
 
+- **An instance name the runtime can't take is refused up front.** `run --name` (and a default name taken from a sandbox key) accepted any text, so a name with a space, a `/` or another character a container name can't hold failed only at the container's creation, leaving a failed instance to `rm`. `run` (a placed one included, before any code moves) and `rename` now share one rule, checked before anything is recorded: a letter or digit first, then letters, digits, `_`, `.` and `-`, at most 200 bytes, with no `..` and not ending in `.` or `.lock`, since git takes the name in the default branch. A `/` is refused with a reminder that `<machine>/<instance>` names another machine's instance.
+
 - **`rm` deletes per-instance volumes again.** Since 0.11.0, `state.toml` recorded an instance's bind specs instead of the volumes named with `${instance}` or `${devcontainerId}`. As a result, `rm` and a failed `run`'s rollback left those volumes behind, and the check that keeps other instances off them couldn't see them. An existing instance gets the right list at its next `rebuild`, so rebuild it before `rm`. Volumes that an earlier `rm` left behind stay until you remove them with `docker volume rm`.
 
 - **Files created in a sandbox are no longer world-writable under rootless docker.** dockerd's umask 0 reached every exec, so `devsandbox exec`, the dashboard's terminals, lifecycle commands and the helper now run with umask 022. VS Code's own execs and a plain `docker exec` keep the runtime's umask.

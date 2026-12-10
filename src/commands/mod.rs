@@ -162,6 +162,44 @@ fn resolve_instance_with(state: &State, name: &str, interactive: bool) -> Result
     }
 }
 
+pub(crate) const MAX_INSTANCE_NAME: usize = 200;
+
+pub(crate) fn instance_name_chars(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+
+pub(crate) fn check_instance_name(name: &str) -> Result<(), String> {
+    let shown = name.escape_debug();
+    if name.is_empty() {
+        return Err("an instance name can't be empty".into());
+    }
+    if name.contains('/') {
+        return Err(format!(
+            "instance name `{shown}` must not contain `/`: `<machine>/<instance>` names another machine's"
+        ));
+    }
+    if !instance_name_chars(name) {
+        return Err(format!(
+            "instance name `{shown}` must start with a letter or digit and hold only letters, digits, `_`, `.` and `-`"
+        ));
+    }
+    if name.ends_with('.') || name.contains("..") || name.ends_with(".lock") {
+        return Err(format!(
+            "instance name `{shown}` must not end with `.` or `.lock` nor hold `..`: git takes it in a branch name"
+        ));
+    }
+    if name.len() > MAX_INSTANCE_NAME {
+        return Err(format!("instance name `{shown}` is longer than {MAX_INSTANCE_NAME} bytes"));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_instance_name(name: &str) -> Result<String, String> {
+    check_instance_name(name).map(|()| name.to_string())
+}
+
 pub(crate) fn no_instance_matches(name: &str) -> String {
     format!("no sandbox instance matches `{name}` (see `devsandbox ps -a`)")
 }
@@ -263,6 +301,18 @@ pub(crate) fn choose(question: &str, choices: &[(&str, char)], default: usize) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn instance_names_are_what_a_container_name_and_a_path_segment_take() {
+        for ok in ["web", "web-2", "Web_2.x", "9", &"a".repeat(super::MAX_INSTANCE_NAME)] {
+            assert_eq!(super::check_instance_name(ok), Ok(()), "{ok}");
+        }
+        for bad in ["", "-web", ".web", "_web", "a b", "a\nb", "box/web", "web/", "é", "a:b", "web.", "a..b", "x.lock", &"a".repeat(super::MAX_INSTANCE_NAME + 1)] {
+            assert!(super::check_instance_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(super::check_instance_name("box/web").unwrap_err().contains("must not contain `/`"));
+        assert!(super::check_instance_name("a\nb").unwrap_err().contains("a\\nb"), "control characters are escaped in the message");
+    }
+
     use std::collections::BTreeMap;
 
     use crate::state::{Instance, State};

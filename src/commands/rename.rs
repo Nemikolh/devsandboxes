@@ -58,14 +58,8 @@ pub fn rename_exact_at(state: &Path, name: &str, new_name: &str) -> Result<Strin
 fn rename_in_state(state: &mut State, key: &str, new_name: &str) -> Result<String, Refused> {
     let new_name = new_name.trim();
     let invalid = |m: String| Err(Refused::Invalid(m));
-    if new_name.is_empty() {
-        return invalid("new instance name is empty".into());
-    }
-    if new_name.chars().any(char::is_whitespace) {
-        return invalid(format!("new instance name `{new_name}` must not contain spaces"));
-    }
-    if new_name.contains('/') {
-        return invalid(format!("new instance name `{new_name}` must not contain `/`: `<machine>/<instance>` names another machine's"));
+    if let Err(why) = super::check_instance_name(new_name) {
+        return invalid(why);
     }
     if new_name == key {
         return invalid(format!("instance is already named `{new_name}`"));
@@ -150,6 +144,7 @@ mod tests {
         insert(&mut state, "taken");
         assert!(rename_in_state(&mut state, "old", "   ").is_err());
         assert!(rename_in_state(&mut state, "old", "a b").is_err());
+        assert!(rename_in_state(&mut state, "old", "-x").is_err(), "the same rule as run --name");
         assert!(matches!(rename_in_state(&mut state, "old", "box/web-2"), Err(Refused::Invalid(m)) if m.contains("must not contain `/`")));
         assert!(rename_in_state(&mut state, "old", "old").is_err());
         assert!(rename_in_state(&mut state, "old", "taken").is_err());

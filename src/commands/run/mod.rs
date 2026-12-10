@@ -184,8 +184,17 @@ pub fn run(
     let remember = extras.profile.is_some() && extras.dispatcher.is_none() && !placed;
     let extras = RunExtras { profile: profile.clone(), ..extras };
     let instance = match instance_name {
-        Some(name) => name,
-        None => default_instance_name(&state, &sandbox_name),
+        Some(name) => {
+            super::check_instance_name(&name).map_err(anyhow::Error::msg)?;
+            name
+        }
+        None => {
+            let name = default_instance_name(&state, &sandbox_name);
+            super::check_instance_name(&name).map_err(|why| {
+                anyhow::anyhow!("{why}: it comes from sandbox `{}`; `--name` picks another", sandbox_name.escape_debug())
+            })?;
+            name
+        }
     };
 
     if state.instances.contains_key(&instance) {

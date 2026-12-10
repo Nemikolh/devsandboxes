@@ -103,7 +103,7 @@ enum Command {
         /// omitted
         sandbox: Option<String>,
         /// Instance name; generated (and printed) when omitted
-        #[arg(long)]
+        #[arg(long, value_parser = commands::parse_instance_name)]
         name: Option<String>,
         /// Branch for a worktree instance; overrides the sandbox's
         /// `worktree-branch` (supports `${instance}`). An existing branch is
@@ -1441,6 +1441,15 @@ mod tests {
             _ => panic!("not guard keep"),
         }
         assert!(parse(&["keep"]).is_err(), "an id is required");
+    }
+
+    #[test]
+    fn run_name_is_checked_before_the_run_starts() {
+        let parse = |name: &str| Cli::try_parse_from(["devsandbox", "run", "web", "--name", name]);
+        assert!(parse("web-2").is_ok());
+        for bad in ["a b", "box/web", "web.", "-x"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[cfg(unix)]

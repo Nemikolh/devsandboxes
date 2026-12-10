@@ -604,8 +604,10 @@ name. Moves its `state.toml` key, as `devsandbox rename`: the container,
 worktree and instance id keep theirs. Result: `{"instance": "<new name>"}`,
 trimmed.
 
-Errors: `not-found` (no such instance), `invalid` (an empty new name, one
-with spaces or a `/` (the `<machine>/<instance>` form), the same name, one already taken, or the instance is still
+Errors: `not-found` (no such instance), `invalid` (a new name `commands::check_instance_name`
+refuses, as `run --name` does: empty, longer than 200 bytes, not
+`[A-Za-z0-9][A-Za-z0-9_.-]*`, holding `..` or ending in `.` or
+`.lock`; a `/` is refused as the `<machine>/<instance>` form; the same name, one already taken, or the instance is still
 being built by a `run`/`rebuild`), each with the CLI's message;
 `internal` (`state.toml` doesn't read or write).
 
