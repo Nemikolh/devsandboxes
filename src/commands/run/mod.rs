@@ -50,6 +50,7 @@ pub(crate) use claims::refresh_trust;
 pub(crate) use claims::{git_check, signs_git};
 pub use claims::{NeedsApproval, Unapproved};
 pub(crate) use claims::{parse_unapproved, refusal};
+pub(crate) use clone::refresh as refresh_clone;
 pub(crate) use editor::write_vscode_name_config;
 pub(crate) use git::{check_repo, host_git, host_git_bare, host_git_new, read_origin};
 pub(crate) use origin::{fetch_trusted_origin, trust_key, Fetched, Refs};
@@ -223,13 +224,6 @@ pub fn run(
     };
 
     let use_worktree = base_in_use(&state, &folder) || extras.dispatcher.is_some();
-    if let (Some(checkout), true) = (&checkout, use_worktree) {
-        bail!(
-            "`checkout = \"clone\"` for a dispatcher's child or a second instance on `{}`: {}",
-            checkout.display(),
-            crate::NOT_SUPPORTED_YET
-        );
-    }
     let planned_worktree = config_dir.join(".worktrees").join(&instance_id);
 
     let provisional = Instance {
@@ -300,6 +294,7 @@ pub fn run(
         crate::git_guard::record(&[crate::git_guard::Bind { base: bound, worktree: None, off: false }]);
         if let Some(checkout) = &checkout {
             clone::ensure_at(&folder, checkout)?;
+            clone::refresh(&folder, checkout);
         }
         let (source, worktree, branch, branch_created) =
             prepare_worktree(&folder, use_worktree, &planned_worktree, branch_override, base_override, &extras, props, &var_ctx, &state)?;
@@ -611,6 +606,7 @@ pub(crate) fn materialize(
     for f in extra_folders.iter_mut() {
         if let Some(checkout) = &f.checkout {
             f.host = clone::ensure(&config_dir, checkout)?;
+            clone::refresh(&f.host, checkout);
             notes::note(clone::note(instance, checkout, &f.host));
         }
     }

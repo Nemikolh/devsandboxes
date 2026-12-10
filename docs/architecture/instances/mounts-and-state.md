@@ -36,8 +36,8 @@ In `materialize` / `run_container`:
   `checkout = "clone"` its clone, never the checkout: [worktrees](worktrees.md#clones))
   at `workspaceFolder` (default `/workspaces/<basename>`), also the workdir.
 - **Git companion** (worktree instances, and each `folders` worktree's base):
-  `<base>/.git` read-write at the identical path
-  ([worktrees](worktrees.md)).
+  `<base>/.git` read-write at the identical path, the clone's for a
+  worktree of a clone ([worktrees](worktrees.md)).
 - **The sandbox's own hooks** (every instance whose bound checkout or
   companion has a `.git` dir, the git guard on or off; none under a worker
   policy): `<data-dir>/devsandbox/git-hooks/<instance_id>/include/`

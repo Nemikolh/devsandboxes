@@ -208,7 +208,7 @@ pub fn copy_checkout(checkout: &Path, at: &Path) -> Result<()> {
     std::fs::create_dir(at).with_context(|| format!("cannot create {}", at.display()))?;
     run(host_git_new(at)?.args(["init", "-q"]), QUICK)?;
     let refspecs = ["+refs/heads/*:refs/heads/*".to_string(), "+refs/tags/*:refs/tags/*".to_string(), format!("+{wip}:{wip}")];
-    run(host_git(at)?.args(["fetch", "-q", "--no-tags", "--update-head-ok"]).arg(&bundle.0).args(&refspecs), WHOLE)
+    run(host_git(at)?.args(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--update-head-ok"]).arg(&bundle.0).args(&refspecs), WHOLE)
         .with_context(|| format!("cannot fetch the bundle of {} into {}", checkout.display(), at.display()))?;
     match &snap.branch {
         Some(branch) => {

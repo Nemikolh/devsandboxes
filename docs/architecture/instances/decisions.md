@@ -400,6 +400,30 @@ the user deletes it. Mechanism: [worktrees](worktrees.md#clones).
   it, so a `mounts` entry of it or its `.git` would bring the `.git` back.
   Rejected: the variable naming the clone (a config's mounts would change
   meaning with `checkout`).
+- Why the checkout's branches land in `refs/remotes/checkout/*`, fetched
+  at `run` and `rebuild`: the clone's own branches hold the sandbox's
+  work, so a fetch into them would move them under it (or refuse on the
+  checked-out one); a remote namespace of its own is what git does for
+  any other source. `--no-tags` keeps tags the sandbox made from being
+  clobbered; `--prune` mirrors branches the user deleted;
+  `--no-write-fetch-head` keeps origin's freshness mark
+  (`worktree::fetch_origin` reads `FETCH_HEAD`'s mtime) true. `start`
+  doesn't: it restarts a container and does no git. Rejected: a bundle
+  per fetch, like the seed (the same `pack-objects` in the checkout,
+  for more moving parts).
+- Why the checkout passes `check_repo` before that fetch: a fetch from a
+  path runs `upload-pack` in the checkout, which reads the checkout's
+  config and gets none of host git's `-c` (git drops
+  `GIT_CONFIG_PARAMETERS` on the local transport). The record's three
+  classes pass, as for the seed: `upload-pack` runs no hook (its
+  `packObjectsHook` is read from protected config only) and no driver,
+  alias or editor. `--upload-pack` is pinned to git's own.
+- Why repeat instances and dispatcher children take worktrees of the
+  clone, starting from origin as on a checkout: the same reservation and
+  worktree rules then hold for both modes, and the clone's `.git` is one
+  the sandbox may write. `checkout/<branch>` is a start point only when
+  named (`run --base`, `worktree-base`): the user's branch may be work
+  in progress, as the base checkout's is for a bind.
 - Why a clone is recorded only from a real `.git` dir, never over a
   record: the sandbox writes the clone, so a gitfile there can name the
   checkout's git dir, and a record taken through it would mark the
@@ -412,7 +436,8 @@ the user deletes it. Mechanism: [worktrees](worktrees.md#clones).
   and a fetch-back each); clones as the default now (it changes how
   everyone edits, work coming back by `devsandbox fetch`; the guard covers
   the bind meanwhile).
-- Code: `commands::run::clone::ensure`, `serve::fleet::code::repo::copy_checkout`,
+- Code: `commands::run::clone::ensure`, `commands::run::clone::refresh`,
+  `serve::fleet::code::repo::copy_checkout`,
   `git_guard::record_clone`, `run::git::Holds`, `git_guard::checks::Scope`
 
 ## Run creates, start restarts

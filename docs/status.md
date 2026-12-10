@@ -44,10 +44,10 @@ limitation means editing this file in the same commit.
   guard on a bound checkout is built
   ([mounts](architecture/instances/mounts-and-state.md#git-guard)).
   Built: the config, the seed at the folder's first `run`, the clone's
-  bind, record and guard ([worktrees](architecture/instances/worktrees.md#clones)).
-  Next: your newer commits fetched into the clone at each `run`, repeat
-  instances and dispatcher children as worktrees of the clone (refused
-  as not supported yet until then); `devsandbox fetch`'s local case;
+  bind, record and guard, your newer commits fetched into it at each
+  `run`, repeat instances and dispatcher children as worktrees of it
+  ([worktrees](architecture/instances/worktrees.md#clones)).
+  Next: `devsandbox fetch`'s local case;
   `rebuild` switching `checkout` (today a `rebuild` keeps the main
   folder's bind or clone, while a `folders` entry switches, being
   resolved from the config at each `rebuild`). Unix only. Ignored files

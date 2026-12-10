@@ -123,6 +123,9 @@ fn recreate(
 
     let mut tracker = run::Tracker::new(&instance_id, Phase::Building);
     tracker.start()?;
+    if let Some(checkout) = checkout.as_deref().filter(|_| base_folder.join(".git").is_dir()) {
+        run::refresh_clone(&base_folder, checkout);
+    }
 
     let result = run::materialize(
         dir,

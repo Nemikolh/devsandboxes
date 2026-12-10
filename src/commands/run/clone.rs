@@ -14,10 +14,15 @@
 //! clone and the checkout's fence record made the clone's, all before the
 //! dir is renamed into place: a clone found there is complete, and a failed
 //! seed leaves none. The clone then gets a git guard record marking it one.
+//!
+//! [`refresh`] fetches the checkout's branches into the clone's
+//! `refs/remotes/checkout/*` (`run`, `rebuild`), best effort, once the
+//! checkout passed `check_repo`: `upload-pack` runs there on the checkout's
+//! own config, none of host git's `-c` reaching it.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::state::FolderRemote;
 
@@ -44,6 +49,40 @@ pub(crate) fn ensure_at(clone: &Path, checkout: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const CHECKOUT_REFS: &str = "+refs/heads/*:refs/remotes/checkout/*";
+
+pub(crate) fn refresh(clone: &Path, checkout: &Path) {
+    if let Err(e) = fetch(clone, checkout) {
+        super::notes::warn(format_args!(
+            "the clone of `{}` didn't fetch your newer commits: {e:#}",
+            checkout.display()
+        ));
+    }
+}
+
+fn fetch(clone: &Path, checkout: &Path) -> Result<()> {
+    super::check_repo(checkout)?;
+    let out = super::host_git(clone)?
+        .args([
+            "fetch",
+            "--quiet",
+            "--prune",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--upload-pack=git-upload-pack",
+            "--end-of-options",
+        ])
+        .arg(checkout)
+        .arg(CHECKOUT_REFS)
+        .output()
+        .context("failed to run git (is it installed?)")?;
+    if !out.status.success() {
+        bail!("git fetch failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
 pub(crate) fn note(instance: &str, checkout: &Path, clone: &Path) -> String {
     format!(
         "`{instance}` works on a clone of `{}` at `{}`: your checkout's .git stays out of the sandbox; \
@@ -60,8 +99,6 @@ fn seed(_: &Path, _: &Path) -> Result<()> {
 
 #[cfg(unix)]
 fn seed(checkout: &Path, clone: &Path) -> Result<()> {
-    use anyhow::Context;
-
     use crate::state::State;
 
     let state = State::path()?;
@@ -342,6 +379,90 @@ mod tests {
         assert_eq!(std::fs::read_dir(at.parent().unwrap()).map(|d| d.count()).unwrap_or(0), 0, "no seeding dir left");
     }
 
+    #[test]
+    fn a_fetch_brings_the_checkouts_branches_under_refs_remotes_checkout_only() {
+        isolated("fetch_child").unwrap();
+    }
+
+    #[test]
+    fn fetch_child() {
+        let Some(root) = isolated_root("fetch_child") else { return };
+        let web = checkout(&root);
+        git(&web, &["config", "alias.co", "!echo hi"]);
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let clone = ensure(&cfg, &web).unwrap();
+        let seeded_feature = git(&clone, &["rev-parse", "feature"]);
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "sandbox"]);
+        git(&clone, &["tag", "-f", "v1", "HEAD"]);
+        let ours = git(&clone, &["rev-parse", "main"]);
+
+        std::fs::write(web.join("README"), "two\n").unwrap();
+        git(&web, &["commit", "-q", "-am", "two"]);
+        git(&web, &["tag", "v2"]);
+        git(&web, &["branch", "fresh"]);
+        git(&web, &["branch", "-D", "feature"]);
+        let (((), lines), status) = (super::super::notes::capture(|| refresh(&clone, &web)), git(&web, &["status", "--porcelain"]));
+        assert_eq!(lines, Vec::<String>::new(), "a recorded alias passes");
+        assert_eq!(status, "", "the checkout is only read");
+
+        let web_main = git(&web, &["rev-parse", "main"]);
+        assert_eq!(git(&clone, &["rev-parse", "refs/remotes/checkout/main"]), web_main);
+        assert_eq!(git(&clone, &["rev-parse", "refs/remotes/checkout/fresh"]), web_main);
+        assert_eq!(git(&clone, &["for-each-ref", "refs/remotes/checkout/feature"]), "", "a branch gone from the checkout is pruned");
+        assert_eq!(git(&clone, &["rev-parse", "main"]), ours, "the clone's own branches stay");
+        assert_eq!(git(&clone, &["rev-parse", "feature"]), seeded_feature);
+        assert_eq!(git(&clone, &["rev-parse", "v1"]), ours, "the clone's tags stay");
+        assert_eq!(git(&clone, &["tag", "-l", "v2"]), "", "no tags fetched");
+        assert!(!clone.join(".git/FETCH_HEAD").exists(), "neither the seed nor the fetch marks origin's fetch fresh");
+
+        git(&web, &["config", "include.path", "../x"]);
+        let ((), lines) = super::super::notes::capture(|| refresh(&clone, &web));
+        assert!(lines.iter().any(|l| l.contains("didn't fetch your newer commits") && l.contains("include.path")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_repeat_instance_takes_a_worktree_of_the_clone() {
+        isolated("worktree_child").unwrap();
+    }
+
+    #[test]
+    fn worktree_child() {
+        let Some(root) = isolated_root("worktree_child") else { return };
+        let web = root.join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        git(&web, &["init", "-q", "-b", "main"]);
+        git(&web, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let web = web.canonicalize().unwrap();
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let clone = ensure(&cfg, &web).unwrap();
+        git(&web, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        refresh(&clone, &web);
+
+        let state = State::load().unwrap();
+        let (two, three) = (cfg.join(".worktrees/two"), cfg.join(".worktrees/three"));
+        let worktree = super::super::worktree::create_worktree;
+        assert!(worktree(&clone, &two, "sandbox/two", None, false, &state, &State::path().unwrap()).unwrap());
+        assert!(worktree(&clone, &three, "sandbox/three", Some("checkout/main"), false, &state, &State::path().unwrap()).unwrap());
+        assert_eq!(git(&two, &["rev-parse", "HEAD"]), git(&clone, &["rev-parse", "main"]), "no origin: the clone's HEAD");
+        assert_eq!(git(&three, &["rev-parse", "HEAD"]), git(&web, &["rev-parse", "main"]), "`checkout/<branch>` names your newer commits");
+        let common = clone.join(".git");
+        for wt in [&two, &three] {
+            let gitfile = std::fs::read_to_string(wt.join(".git")).unwrap();
+            assert!(gitfile.trim().strip_prefix("gitdir: ").is_some_and(|g| Path::new(g).starts_with(common.join("worktrees"))), "{gitfile}");
+            let name = wt.file_name().unwrap();
+            assert!(common.join("worktrees").join(name).join("locked").exists(), "locked");
+        }
+        assert_eq!(super::super::worktree::git_companion_mount(&clone), format!("{0}:{0}", common.display()));
+        assert_eq!(git(&web, &["worktree", "list", "--porcelain"]).lines().filter(|l| l.starts_with("worktree ")).count(), 1, "the checkout gets none");
+
+        crate::git_guard::record(&[crate::git_guard::Bind { base: &clone, worktree: Some(&two), off: false }]);
+        assert!(crate::git_guard::held(&common.canonicalize().unwrap()).clone, "still recorded as a clone");
+        crate::commands::rm::remove_or_prune(&clone, &two, false).unwrap();
+        assert!(!two.exists() && clone.join(".git").is_dir(), "rm takes the worktree, the clone stays");
+    }
+
     #[test_utils::docker_test]
     fn run_binds_the_clone_and_never_the_checkouts_git_with_docker() -> Result<(), String> {
         isolated("run_child")
@@ -375,9 +496,9 @@ mod tests {
         )
         .unwrap();
         let project = crate::commands::services::project_id(&cfg).unwrap();
-        let (one, two) = (format!("{sandbox}-1"), format!("{sandbox}-2"));
+        let (one, two, child) = (format!("{sandbox}-1"), format!("{sandbox}-2"), format!("{sandbox}-child"));
         let cleanup = || {
-            for name in [&one, &two, &leak] {
+            for name in [&one, &two, &child, &leak] {
                 crate::commands::rm::remove_container(&format!("{NAME_PREFIX}{name}"), &project, name);
             }
         };
@@ -399,8 +520,31 @@ mod tests {
             assert!(backend().is_running(&info.container).unwrap().is_some());
 
             std::fs::write(clone.join("work"), "x\n").unwrap();
-            let err = super::super::run(&cfg, Some(sandbox.clone()), Some(two.clone()), None, None, Default::default()).unwrap_err();
-            assert!(format!("{err:#}").contains(crate::NOT_SUPPORTED_YET), "{err:#}");
+            git(&repo, &["commit", "-q", "--allow-empty", "-m", "newer"]);
+            super::super::run(&cfg, Some(sandbox.clone()), Some(two.clone()), None, None, Default::default()).unwrap();
+            assert_eq!(git(&clone, &["rev-parse", "refs/remotes/checkout/main"]), git(&repo, &["rev-parse", "main"]), "run fetched");
+            let child_extras = super::super::RunExtras { dispatcher: Some(one.clone()), ..Default::default() };
+            super::super::run(&cfg, Some(sandbox.clone()), Some(child.clone()), None, None, child_extras).unwrap();
+            let state = State::load().unwrap();
+            let clone_git = clone.join(".git").display().to_string();
+            for name in [&two, &child] {
+                let info = &state.instances[name];
+                let wt = info.worktree.clone().unwrap_or_else(|| panic!("{name}: no worktree"));
+                assert_eq!((info.base_folder.as_path(), info.folder.as_path()), (clone.as_path(), wt.as_path()), "{name}");
+                assert!(wt.starts_with(cfg.join(".worktrees")) && !wt.join("work").exists(), "{name}: a tree of its own");
+                let out = crate::test_support::runtime_cmd()
+                    .args(["inspect", "-f", "{{range .Mounts}}{{.Source}}={{.Destination}}\n{{end}}", &info.container])
+                    .output()
+                    .unwrap();
+                let mounts = String::from_utf8_lossy(&out.stdout).into_owned();
+                assert!(mounts.lines().any(|m| m == format!("{}=/workspaces/repo", wt.display())), "{name}: {mounts}");
+                assert!(mounts.lines().any(|m| m == format!("{clone_git}={clone_git}")), "{name}: the clone's .git: {mounts}");
+                assert!(!mounts.lines().any(|m| m.starts_with(&repo.display().to_string())), "{name}: the checkout is never bound: {mounts}");
+            }
+            let wt = state.instances[&two].worktree.clone().unwrap();
+            crate::commands::rm::rm(&two, Some(true), true, false).unwrap();
+            assert!(!wt.exists() && clone.join("work").exists(), "rm takes the worktree, the clone stays");
+            crate::commands::rm::rm(&child, Some(true), true, false).unwrap();
             crate::commands::rm::rm(&one, Some(true), true, false).unwrap();
             assert!(clone.join("work").exists(), "the clone stays after rm");
             super::super::run(&cfg, Some(sandbox.clone()), Some(two.clone()), None, None, Default::default()).unwrap();

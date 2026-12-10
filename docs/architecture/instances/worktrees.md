@@ -15,7 +15,7 @@ Code: `src/commands/run/worktree.rs` (`create_worktree`,
 `merge_folder_mounts`), `src/commands/run/mod.rs` (`base_in_use`,
 `prepare_worktree`, `worktree_branch`, `link_store`, `gc_keeps_worktrees_env`),
 `src/commands/rm.rs` (`branch_plan`, `branch_action`, `remove_or_prune`,
-`clones_left`), `src/commands/run/clone.rs` (`path`, `ensure`),
+`clones_left`), `src/commands/run/clone.rs` (`path`, `ensure`, `refresh`),
 `src/serve/fleet/code/repo.rs` (`copy_checkout`).
 Config fields: [config-toml-spec](../../../skills/config-toml-spec/SKILL.md).
 
@@ -103,13 +103,30 @@ sandbox on a clone owns no checkout (`folder_owned` skips it).
   refuses. The clone stays until the user deletes it: `rm` of the last
   instance binding it warns that it stays, naming its path. A clone
   deleted is seeded again by the next `run` or `rebuild`.
+- **Your newer commits** (`clone::refresh`): `run` (before the
+  worktree, for the `folder`; in `materialize` for a `folders` entry)
+  and `rebuild` (before `materialize`, when the clone is there) fetch
+  the checkout's branches into the clone's `refs/remotes/checkout/*`:
+  `host_git` on the clone runs `git fetch --prune --no-tags
+  --no-write-fetch-head --no-recurse-submodules
+  --upload-pack=git-upload-pack <checkout> +refs/heads/*:refs/remotes/checkout/*`,
+  once `check_repo` passed the checkout with its record's classes
+  ([why](decisions.md#a-clone-per-checkout)). The clone's own branches
+  and tags stay; a branch gone from the checkout leaves
+  `refs/remotes/checkout/`; `FETCH_HEAD` is left alone (nor does the
+  seed write it), so origin's fetch before a worktree still runs. A
+  failed fetch warns and the build goes on. `start` doesn't fetch.
+- **Worktrees of the clone**: a repeat instance or a dispatcher's child
+  on a clone takes a worktree of the clone as one on a checkout takes a
+  worktree of it (*When an instance gets a worktree*, *Branches*: the
+  start point is origin's, the clone's pinned `origin`, never
+  `checkout/<branch>` unless `run --base` or `worktree-base` names it),
+  its companion mount the clone's `.git`; a `folders` clone that needs a
+  worktree (*folders worktrees*) takes a detached one of the clone. `rm`
+  removes the worktree and keeps the clone. Nothing binds the checkout.
 - **Tells**: `run` and `rebuild` note each clone the instance works on,
   with the checkout, the clone's path, and that its work comes back by a
   push upstream.
-- A dispatcher's child, or a second instance on a clone (which would
-  take a worktree of it, or share its tree under `worktree = "never"`),
-  refuses as not supported yet, and so does a
-  `folders` clone that would take a worktree.
 
 ## Branches
 

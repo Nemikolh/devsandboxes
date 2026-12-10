@@ -49,16 +49,6 @@ pub(super) fn mount_folders(
             out.push(fm.clone());
             continue;
         }
-        let clone_refused = || {
-            anyhow::anyhow!(
-                "{}: `checkout = \"clone\"` for a dispatcher's child, a second instance on the clone, or with a worktree: {}",
-                context(),
-                crate::NOT_SUPPORTED_YET
-            )
-        };
-        if entry.checkout.is_some() && (dispatched || folder_directly_mounted(state, host, Some(instance))) {
-            return Err(clone_refused());
-        }
         let repo = is_repo_root(host);
         let contested = entry.mode == FolderWorktree::Auto && repo && !dispatched;
         let owned = contested && folder_owned(config, dir, state, host);
@@ -66,9 +56,6 @@ pub(super) fn mount_folders(
         let worktree = if needs_worktree(entry.mode, repo, dispatched, owned, direct)
             .with_context(context)?
         {
-            if entry.checkout.is_some() {
-                return Err(clone_refused());
-            }
             let wt = folder_worktree_path(config_dir, instance_id, host);
             super::check_repo(host).with_context(context)?;
             if wt.exists() {
@@ -399,24 +386,31 @@ extends = "nope"
     }
 
     #[test]
-    fn a_folders_clone_another_instance_binds_is_refused_whatever_its_mode() {
+    fn a_folders_clone_takes_a_detached_worktree_of_the_clone_as_a_checkout_would() {
+        use super::super::git::tests::git_in;
         let root = temp_root("mount-clone");
         let clone = root.join("clone");
-        std::fs::create_dir_all(clone.join(".git")).unwrap();
-        let entry = |mode| ResolvedFolder { target: "/w/lib".into(), host: clone.clone(), mode, checkout: Some(root.join("lib")) };
-        let mount = |state: &State, dispatched: bool, mode| {
-            mount_folders(&Config::default(), &root, &root, state, "me", "me", dispatched, &[], &[entry(mode)])
+        std::fs::create_dir_all(&clone).unwrap();
+        git_in(&clone, &["init", "-q", "-b", "main"]);
+        git_in(&clone, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let checkout = root.join("lib");
+        let entry = |mode| ResolvedFolder { target: "/w/lib".into(), host: clone.clone(), mode, checkout: Some(checkout.clone()) };
+        let mount = |state: &State, id: &str, dispatched: bool, mode| {
+            mount_folders(&Config::default(), &root, &root, state, id, id, dispatched, &[], &[entry(mode)]).unwrap().remove(0)
         };
-        let out = mount(&State::default(), false, Never).unwrap();
-        assert_eq!(out[0].checkout.as_deref(), Some(root.join("lib").as_path()));
-        assert!(out[0].worktree.is_none());
+        let first = mount(&State::default(), "me", false, Auto);
+        assert_eq!((first.checkout.as_deref(), first.worktree.as_deref()), (Some(checkout.as_path()), None));
         let mut state = State::default();
         let mut other = instance("other");
-        other.folders.push(FolderMount { target: "/w/lib".into(), base: clone.clone(), checkout: Some(root.join("lib")), worktree: None });
+        other.folders.push(first);
         state.instances.insert("other".into(), other);
-        for (state, dispatched, mode) in [(&state, false, Never), (&state, false, Auto), (&State::default(), true, Never), (&State::default(), false, Always)] {
-            let msg = format!("{:#}", mount(state, dispatched, mode).unwrap_err());
-            assert!(msg.contains(crate::NOT_SUPPORTED_YET), "{mode:?}: {msg}");
+        assert!(mount(&state, "never", false, Never).worktree.is_none(), "`never` shares the clone's tree, as a checkout's");
+        for (state, id, dispatched, mode) in [(&state, "second", false, Auto), (&State::default(), "child", true, Auto), (&State::default(), "always", false, Always)] {
+            let got = mount(state, id, dispatched, mode);
+            let wt = got.worktree.unwrap_or_else(|| panic!("{id}: no worktree"));
+            assert_eq!(wt, folder_worktree_path(&root, id, &clone));
+            assert!(is_worktree_of(&wt, &clone), "{id}: a worktree of the clone");
+            assert_eq!((got.base, got.checkout), (clone.clone(), Some(checkout.clone())));
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
