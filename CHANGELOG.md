@@ -62,6 +62,18 @@ Endpoints now serve any agent: a socket server that speaks first, a stdio agent 
 
 - **`gc` reaps per-instance bind dirs left behind.** `run` now records every per-instance bind dir it creates, so `gc` removes the ones whose instance left some other way than `rm`. That way a Claude Code or zidane config dir doesn't outlive its instance. Dirs created before this release aren't in the record.
 
+- **A guard on your checkout's git.** A sandbox binds your checkout with its `.git`, so code in it could plant something your own git then runs as you on the host, or point your git at another repo. devsandbox now sets aside what a sandbox plants there: config keys that run commands, hooks, pointers to other git dirs, remote URLs outside the fork networks of the sandbox's fenced repos, nested git dirs and an index git can't read. It puts back the last good copy moments after the write while the daemon runs, and otherwise at `run`, `start`, `stop` and `rm`. What your checkout had before its first `run` stays. Hooks the sandbox sets (husky, lefthook, pre-commit) keep running in the sandbox, never in your host git. Each item set aside is told with an id: `devsandbox guard ls` lists them, `devsandbox guard keep <id>` puts one back and keeps it from then on, and `git-guard = false` on a sandbox or a `folders` entry turns the guard off. A checkout that set `alias.*`, signing keys or a diff driver (bun's `diff.lockb.textconv`) before its first `run` can now run sandboxes instead of being refused by devsandbox's own host git, which also accepts gh's `remote.*.gh-resolved` and the sparse-checkout and maintenance keys git writes, and refuses `extensions.partialclone`. The guard is best effort: opt-in clones of your checkout, still planned, are the full protection.
+
+  ```bash
+  devsandbox guard ls
+  devsandbox guard keep G-7Q2M9XK4TB0D
+  ```
+
+  ```toml
+  [sandbox.web]
+  git-guard = false
+  ```
+
 ### Changed
 
 - **Upgrades and restarts keep open streams.** A draining daemon hands new connections to its successor and stays alive as a lame duck for the streams already open on it (model responses, long pushes and uploads, endpoint sessions, terminals) for up to 10 minutes. A new helper inside a container takes over the running one's listeners while the old one finishes its streams. Open permission requests are kept on disk, so after a restart `access pending` still lists them, `access approve|deny` answers them, a retried call joins them and `devsbd access wait` waits on them again. Login requests are the exception: they live in memory only. A daemon run by `serve install` still restarts without a lame duck, and an endpoint stream to another machine ends when either daemon drains.

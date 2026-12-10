@@ -37,23 +37,6 @@ limitation means editing this file in the same commit.
   still to do. MCP servers keep their own logins in the sandbox (not
   planned).
   → [plan](plans/active/credentials.md); [providers](architecture/credentials/providers.md)
-- **instances** (git guard): your checkout's git: a best-effort guard
-  setting aside the known paths a sandbox can plant into your own git,
-  and keeping the hooks it sets in the sandbox (step 1), then opt-in
-  clones (`checkout = "clone"`, step 2), the only full protection and
-  the intended default. Built: the record of a folder's first `run`, and
-  checks 1-9 (`host_git`'s refusals, hooks, worktree pointers,
-  submodule git dirs, gitlinks, URLs outside the fence's fork networks,
-  included files, nested git dirs, a bound folder inside a repo, through
-  the index read) set aside at `run`, `start`, `stop` and `rm`, last good
-  copies put back, told in their output; the hatches (`guard ls`,
-  `guard keep <id>`, `git-guard = false`) and `host_git` passing what the
-  record holds in classes (a) to (c); the sandbox's own hooks dir bound
-  over each git dir's `hooks/`, and a `core.hooksPath` moved into its own
-  git config; the daemon's watch (inotify, kqueue on macOS), acting
-  moments after a sandbox writes, told by a desktop notice, putting back
-  a swapped root `.git` it holds open. Next: the rest of step 1.
-  → [plan](plans/active/git-guard.md); [mounts](architecture/instances/mounts-and-state.md#git-guard)
 
 
 ## Planned
@@ -94,6 +77,13 @@ is frozen: no new work on it.
   with no rebuild, turns on private installs and fenced, asked
   publishes. Tarballs fetched without the credential (unscoped ones,
   scopes outside the read fence) are still cached. → [plan](plans/active/npm-registry.md)
+- **instances** (git guard): opt-in clones (`checkout = "clone"` on a
+  sandbox or a `folders` entry): a sandbox never holds your checkout's
+  `.git`, its work coming back by a push or `devsandbox fetch`; the only
+  full protection, and the default meant to flip to it. The best-effort
+  guard on a bound checkout is built
+  ([mounts](architecture/instances/mounts-and-state.md#git-guard)).
+  → [plan](plans/active/git-guard.md)
 
 - **helper**: daemon-owned runs (registry, run-state events, a `queued`
   state) with a restart policy, worktree stand-ins, container → host
@@ -420,13 +410,13 @@ is frozen: no new work on it.
   included, so code in it can plant what your own git or editor on the
   host then runs as you (`core.fsmonitor`, hooks, `filter.*`, `.envrc`,
   project extensions), or point your git at another repo. The git guard
-  ([git-guard](plans/active/git-guard.md) step 1) is best effort:
-  so far it sets aside what `host_git` refuses, hooks, worktree,
+  is best effort: it sets aside what `host_git` refuses, hooks, worktree,
   submodule and gitlink pointers, URLs and remotes outside the fence's
   fork networks, changed included files, nested git
   dirs and an index git can't read moments after a sandbox writes them
   while the daemon runs (a planted path stays live for your git for the
-  watch's debounce, `DEBOUNCE`, 200 ms, and the pass), and with the
+  watch's debounce, `DEBOUNCE`, 200 ms, and the pass; a harmless write
+  to a config file in that window is set aside with it), and with the
   daemon down, off unix (no daemon), for an instance past its watch cap
   (`MAX_INOTIFY_WATCHES`, 1024; on macOS `MAX_KQUEUE_WATCHES`, 256) or
   once the system's watches run out, and for one whose watch pass
@@ -472,9 +462,16 @@ is frozen: no new work on it.
   repo, or one of the fork network check 6 passes, public when the network
   is); `.lfsconfig`, tracked so never set aside, whose `lfs.pushurl` or
   `remote.*.lfspushurl` makes your `git lfs push` upload to the endpoint
-  it names; and `.gitmodules`, whose URL `git submodule update --init`
-  fetches before the guard sees it in your config. A newly found path
-  is one more check. Hooks the sandbox sets stay in it (a manager's
+  it names; `.gitmodules`, whose URL `git submodule update --init`
+  fetches before the guard sees it in your config; and data a sandbox writes
+  in `.git` (`info/exclude`, refs, `shallow`, `FETCH_HEAD`, the index
+  but for its gitlinks and paths) and the sequencer's todo, whose `exec`
+  lines run on your `git rebase --continue` or `cherry-pick --continue`.
+  What you add on the host after the first `run` (a key `host_git`
+  refuses, a hook, a remote outside the fork networks, a submodule
+  upstream adds) is set aside as a sandbox's would be, until `guard
+  keep`. A newly found path is one more check. Hooks the sandbox sets
+  stay in it (a manager's
   `.git/hooks` shims in the instance's own hooks dir bound over
   `.git/hooks`, husky's `core.hooksPath` moved into the instance's own git
   config), so your host git doesn't run them, but a git in the sandbox
@@ -495,10 +492,11 @@ is frozen: no new work on it.
   objects from the host until `git lfs install` there and `guard keep`,
   and a hook manager's hooks on the host are yours to install there.
   Hooks you had before the first `run` stay, and what they run from the
-  work tree, drivers your own config defines, `.envrc`, editor settings
-  and build scripts stay code the sandbox can write and you run. Only a
-  clone (step 2, opt-in, the intended default) keeps your `.git` out of
-  the sandbox.
+  work tree, drivers your own config defines (picked by a sandbox-written
+  `.gitattributes`), `.envrc`, editor settings and build scripts stay
+  code the sandbox can write and you run. Only a clone (planned, opt-in,
+  the intended default, [git-guard](plans/active/git-guard.md)) would
+  keep your `.git` out of the sandbox.
   → [mounts](architecture/instances/mounts-and-state.md#git-guard)
 - The origin URL is trusted on first use: a repo whose `remote.origin.url`
   a sandbox rewrote before its first host fetch gets the rewritten URL

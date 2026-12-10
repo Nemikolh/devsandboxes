@@ -18,8 +18,9 @@ and their [decisions](../../architecture/credentials/decisions.md)
 (what the broker doesn't guard, network isolation and sandboxes that
 are the host among it: [Credentials, not the network](../../architecture/credentials/decisions.md#credentials-not-the-network)).
 Limits of what's built: [status](../../status.md#credentials).
-Your checkout's own git (a guard on the bound `.git`, opt-in clones) is
-[git-guard](git-guard.md).
+Your checkout's own git is the git guard on the bound `.git`
+([mounts and state](../../architecture/instances/mounts-and-state.md#git-guard))
+and opt-in clones ([git-guard](git-guard.md)).
 
 ## Goal
 

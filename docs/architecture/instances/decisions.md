@@ -94,7 +94,7 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
 - Why a recorded `hooks` symlink into a bound path gets no bind: the bind
   would land on the tracked hooks (`.githooks/`) in the container and
   hide them there; those hooks are the work tree's, which the sandbox
-  writes anyway (*Accepted as open*). One leading outside every bound
+  writes anyway ([status](../../status.md#instances)). One leading outside every bound
   path keeps the bind where the runtime resolves it.
 - Why the read-only include dir and the hooks dirs are siblings: a
   runtime that can't bind inside a bound dir can't nest the read-write
@@ -117,7 +117,10 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   review.
 - Why the record is the hatch: the guard can't tell the user's writes
   from the sandbox's, so what was there before any sandbox is the user's,
-  and `guard keep` adds what the user says is theirs since.
+  and `guard keep` adds what the user says is theirs since. It is a
+  command on the host: a desktop notice carries no action on every
+  desktop and isn't shown headless. Rejected: keeping a set-aside item
+  from the notice or a dashboard modal.
 - Why a base with no `.git` at its first run is recorded absent: a
   `.git` there later is the sandbox's, and a first record of it would
   hold the sandbox's writes as the user's; so it is set aside, and what
@@ -161,10 +164,10 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   say nothing is wrong with the index, and setting it aside would cost
   the user their staged work (a big monorepo's index, a slow disk, git
   missing). A refusal means the config or a pointer changed between the
-  checks and the read: that change is found at the next pass. This parts
-  from the plan's "or that `host_git_index` refuses". The read passes a
-  pointer finding only when the record holds its flag as the pass
-  derives it, never by its path alone.
+  checks and the read: that change is found at the next pass. The read
+  passes a pointer finding only when the record holds its flag as the
+  pass derives it, never by its path alone. Rejected: setting the index
+  aside on a refusal too.
 - Why the findings are of what was taken, read once: a sandbox can write
   the file between the check and the move, and still after a
   same-filesystem rename (a hardlink it made, an open fd, a cwd inside a
@@ -193,7 +196,11 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   (`run::git::dir_findings`' parts) and extends them only where the
   user's git goes and `host_git` never does (hooks, submodule git dirs,
   worktree back-pointers, includes): two lists drift, and two holes found
-  were ones `host_git` already closed.
+  were ones `host_git` already closed. Rejected: a narrower list of keys
+  that run commands apart from `refusal` (its allowlist grows instead);
+  `host_git`'s check extended to submodules' git dirs (git writes
+  `core.worktree` there, which `refusal` refuses, so every repo with a
+  submodule would be refused).
 - Why the record goes by base: the sandbox writes the root `.git`, so a
   common dir taken from it can be one with no record (recorded then as
   the user's) or another repo's; the base's path is the user's, the
