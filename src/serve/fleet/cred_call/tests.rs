@@ -438,3 +438,66 @@ fn a_credentialed_call_crosses_a_real_link_and_is_injected_on_the_placer() {
     assert!(logged.contains("\"instance\":\"box/web-2\"") && logged.contains("\"verdict\":\"allow\""), "{logged}");
     pair.finish();
 }
+
+#[test]
+fn a_placed_websocket_session_crosses_a_real_link_both_ways_after_its_101() {
+    use crate::broker::serve::tests::{WS_PATH, Ws, handshake, read_head_from, ws_upstream};
+    use crate::serve::fleet::dialer::tests::{Pair, connected, wait_for};
+    const CODEX: &str = "dsbx_chatgpt_placed";
+    let up = ws_upstream(Ws::Echo);
+    let port = up.port;
+    let pair = Pair::build(
+        "cred-call-ws",
+        Vec::new(),
+        |_| {},
+        move |l| {
+            let service = Service::new(l.state.clone().unwrap(), Ok(test_upstream())).unwrap();
+            l.broker = Some(Arc::new(service.with_private_host("chatgpt.com", &format!("localhost:{port}")).with_notify(|_, _| {})));
+        },
+        |k, l| {
+            crate::serve::fleet::membership_api::test_support::fleet_of("box", &[("lap", l), ("box", k)]);
+        },
+    );
+    pair.wait_box("box connected", connected);
+    let lap = crate::serve::endpoint::fleet_socket(&pair.k_dir, "lap");
+    wait_for("lap's link socket on K", Duration::from_secs(10), || lap.exists());
+
+    let l_data = pair.base.join("l-data");
+    let root = pair.base.join("l-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("devsandboxes.toml"), "[sandbox.web]\nimage = \"x\"\n").unwrap();
+    let id = placements::fresh_id().unwrap();
+    let placed = Entry { profile: None, ..entry(&id, "web-2", &root, vec![builtin("chatgpt", CODEX, &[])]) };
+    placements::update(&l_data.join("placements.json"), |all| placements::record(all, placed.clone())).unwrap();
+    let claim = crate::credentials::builtin::by_kind("chatgpt").unwrap();
+    let mut held = home::Entry::new("chatgpt", None);
+    held.approve(home::Version::of(claim));
+    std::fs::write(home::path(&l_data), home::serialize(&home::Home::from([("chatgpt".to_string(), held)])).unwrap()).unwrap();
+    Store::in_data(&l_data).put("chatgpt", &Record::token(Secret::new("REALchatgpt-token".into()))).unwrap();
+
+    let k_data = pair.base.join("k-data");
+    let cfg = k_data.join("fleet/lap/roots/0123456789abcdef/cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let inst = Instance { placement: Some(id.clone()), config_dir: Some(cfg), ..record(&placed) };
+    let stream = relay(k_data, pair.k_dir.clone())(&inst, "chatgpt.com").unwrap_or_else(|e| panic!("{e:?}"));
+    let request = format!("GET {WS_PATH} HTTP/1.1\r\nHost: chatgpt.com\r\n{}\r\n", handshake(CODEX));
+    (&stream).write_all(request.as_bytes()).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let head = read_head_from(&mut &stream);
+    assert!(head.starts_with("HTTP/1.1 101 ") && !head.contains("REAL"), "{head}");
+    for word in ["over the link", ", and back again"] {
+        (&stream).write_all(word.as_bytes()).unwrap();
+        let mut echoed = vec![0u8; word.len()];
+        (&stream).read_exact(&mut echoed).unwrap();
+        assert_eq!(echoed, word.as_bytes(), "echoed while the stream stays open both ways");
+    }
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut rest = Vec::new();
+    (&stream).read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty(), "{rest:?}");
+    up.ended.recv_timeout(Duration::from_secs(10)).expect("the worker's close ends the upstream's side");
+    assert!(up.heads.lock().unwrap()[0].contains("\r\nAuthorization: Bearer REALchatgpt-token\r\n"), "injected on the placer");
+    let logged = std::fs::read_to_string(l_data.join("access.log")).unwrap();
+    assert!(logged.contains("\"status\":101") && logged.contains("\"instance\":\"box/web-2\""), "{logged}");
+    pair.finish();
+}

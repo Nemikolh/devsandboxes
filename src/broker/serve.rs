@@ -40,7 +40,9 @@
 //! ([`Service::serve_placed`]) on records built from its placements
 //! ([`At::Placed`]) in place of `state.toml`'s, so the credential, the
 //! fences, the login's flow, exchange, ask and store are that member's.
-//! Every other call of a placed instance is decided and sent here.
+//! A relayed WebSocket handshake's `101` turns its `CRED` stream into the
+//! session's other side on both ends ([`websocket::Plain`]). Every other
+//! call of a placed instance is decided and sent here.
 //!
 //! A drain ([`Broker::drain`], the daemon's lame duck) closes every
 //! connection waiting between requests; a request in flight is answered
@@ -225,13 +227,6 @@ impl Wire {
     fn arm(&mut self) {
         if let Wire::Placed(_, budget @ None) = self {
             *budget = Some(placed::Budget::new(placed::BODY_DEADLINE, Some(placed::PLACER_WAIT)));
-        }
-    }
-
-    fn tls(&mut self) -> Option<(&mut ServerConnection, &mut UnixStream)> {
-        match self {
-            Wire::Plain(_) | Wire::Placed(..) => None,
-            Wire::Tls(s) => Some((&mut s.conn, &mut s.sock)),
         }
     }
 
@@ -616,8 +611,6 @@ impl Service {
                 };
                 let refused = if auth && !relayed {
                     Some(Refusal::new(400, "refused", "a pass probe of a claim's auth host goes from the placed instance's worker, never from the member that placed it"))
-                } else if head.websocket {
-                    Some(not_yet("a WebSocket session"))
                 } else if !auth && route::lfs_batch(&head.method, head.target.path()) {
                     Some(not_yet("an LFS batch"))
                 } else {
@@ -765,14 +758,6 @@ impl Service {
                 let Some(inst) = state.instances.get(&caller.instance).filter(|i| i.instance_id == caller.instance_id) else {
                     unreachable!("policy relays only a call of a recorded instance")
                 };
-                if head.websocket {
-                    let r = Refusal::refused(format!(
-                        "a WebSocket session with the credential of the member that placed this sandbox: {}",
-                        crate::NOT_SUPPORTED_YET
-                    ));
-                    self.refuse(conn.get_mut(), &r, cx.shape.as_ref(), true, &mut line)?;
-                    return Ok(false);
-                }
                 self.relay(header, &head, inst, conn, &mut line, cx.shape.as_ref(), placed::CREDENTIALED)
             }
             Action::Inject(inj) => {
@@ -1637,13 +1622,9 @@ impl Service {
         let w = conn.get_mut();
         w.write_all(&switching_head(resp, secrets))?;
         w.flush()?;
-        let early = conn.buffer().to_vec();
-        conn.consume(early.len());
-        let Some((tls, sock)) = conn.get_mut().tls() else { return Ok(false) };
-        let client = websocket::Side { tls: &mut **tls, sock, early };
         let early = std::mem::take(&mut up.early);
         let upstream = websocket::Side { tls: &mut *up.tls.conn, sock: &mut up.tls.sock, early };
-        let _ = websocket::pump(client, upstream, websocket::Bounds { idle: up.idle, max: self.max_session });
+        session(conn, upstream, websocket::Bounds { idle: up.idle, max: self.max_session });
         Ok(false)
     }
 
@@ -1761,6 +1742,19 @@ impl Service {
         let _ = stream.set_read_timeout(Some(placed::ANSWER_WAIT));
         let _ = stream.set_write_timeout(Some(placed::ANSWER_WAIT));
         match relayed_call(head, &relayed, &stream, conn) {
+            Relayed::Switched { answer, early } => {
+                line.verdict = "relayed".into();
+                line.status = 101;
+                line.reason = Some("answered by the member that placed this sandbox".into());
+                self.audit.write(line);
+                let w = conn.get_mut();
+                w.write_all(&answer)?;
+                w.flush()?;
+                let mut stream = stream;
+                let placer = websocket::Side { tls: &mut websocket::Plain::default(), sock: &mut stream, early };
+                let idle = self.upstream.as_ref().map_or(upstream::IDLE, Upstream::idle);
+                session(conn, placer, websocket::Bounds { idle, max: self.max_session });
+            }
             Relayed::Answered { status, cut } => {
                 line.verdict = "relayed".into();
                 line.status = status;
@@ -1940,6 +1934,7 @@ impl Service {
 }
 
 enum Relayed {
+    Switched { answer: Vec<u8>, early: Vec<u8> },
     Answered { status: u16, cut: Option<io::Error> },
     Unanswered(String),
     Refused(Refusal),
@@ -1953,7 +1948,16 @@ fn relayed_call(head: &RequestHead, relayed: &[u8], stream: &UnixStream, conn: &
     }
     let body = placed::has_body(head.framing);
     let mut first = Vec::new();
-    if body && head.expect_continue {
+    if head.websocket {
+        match head::read_raw_head(&mut answer) {
+            Ok(Some(answered)) if placed::status_of(&answered) == Some(101) => {
+                return Relayed::Switched { answer: answered, early: answer.buffer().to_vec() };
+            }
+            Ok(Some(answered)) => first = answered,
+            Ok(None) => return Relayed::Unanswered("the member that placed this sandbox closed the call unanswered".into()),
+            Err(e) => return Relayed::Unanswered(format!("the member that placed this sandbox didn't answer the call: {e}")),
+        }
+    } else if body && head.expect_continue {
         match head::read_raw_head(&mut answer) {
             Ok(Some(interim)) if placed::status_of(&interim) == Some(100) => {
                 let w = conn.get_mut();
@@ -2021,6 +2025,19 @@ fn relayed_call(head: &RequestHead, relayed: &[u8], stream: &UnixStream, conn: &
         });
     }
     Relayed::Answered { status: placed::status_of(&status).unwrap_or_default(), cut: copied.err() }
+}
+
+fn session(conn: &mut Conn, other: websocket::Side<'_>, bounds: websocket::Bounds) {
+    let early = conn.buffer().to_vec();
+    conn.consume(early.len());
+    let mut plain = websocket::Plain::default();
+    let client = match conn.get_mut() {
+        Wire::Tls(s) => websocket::Side { tls: &mut *s.conn, sock: &mut s.sock, early },
+        Wire::Placed(s, _) => websocket::Side { tls: &mut plain, sock: s, early },
+        Wire::Plain(_) => return,
+    };
+    let other = websocket::Side { tls: &mut *other.tls, sock: &mut *other.sock, early: other.early };
+    let _ = websocket::pump(client, other, bounds);
 }
 
 const PLAIN_FIELDS: &[&str] = &["accept", "content-type"];

@@ -5,7 +5,8 @@
 //! It ends when either side closes or fails (once what that side sent is
 //! handed on), when no byte moves either way for [`Bounds::idle`], or at
 //! [`Bounds::max`]; each live side then gets a `close_notify` and its
-//! write side shut, both within [`CLOSE_GRACE`].
+//! write side shut, both within [`CLOSE_GRACE`]. A side without TLS of its
+//! own (a placed instance's `CRED` stream) is driven as [`Plain`] bytes.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -22,6 +23,8 @@ pub const MAX_SESSION: Duration = Duration::from_secs(60 * 60);
 pub const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
 const LINGER_BYTES: usize = 256 * 1024;
+
+const PLAIN_BUFFER: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
@@ -71,6 +74,55 @@ impl<D> Tls for ConnectionCommon<D> {
     fn close(&mut self) {
         self.send_close_notify();
     }
+}
+
+#[derive(Default)]
+pub struct Plain {
+    inbox: Vec<u8>,
+    outbox: Vec<u8>,
+    eof: bool,
+}
+
+impl Tls for Plain {
+    fn receive(&mut self, rd: &mut dyn Read) -> io::Result<usize> {
+        let mut buf = [0u8; CHUNK];
+        let n = rd.read(&mut buf)?;
+        self.eof |= n == 0;
+        self.inbox.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn transmit(&mut self, wr: &mut dyn Write) -> io::Result<usize> {
+        let n = wr.write(&self.outbox)?;
+        self.outbox.drain(..n);
+        Ok(n)
+    }
+
+    fn read_plain(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.inbox.is_empty() {
+            return if self.eof { Ok(0) } else { Err(io::ErrorKind::WouldBlock.into()) };
+        }
+        let n = buf.len().min(self.inbox.len());
+        buf[..n].copy_from_slice(&self.inbox[..n]);
+        self.inbox.drain(..n);
+        Ok(n)
+    }
+
+    fn write_plain(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = buf.len().min(PLAIN_BUFFER.saturating_sub(self.outbox.len()));
+        self.outbox.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn wants_receive(&self) -> bool {
+        self.inbox.is_empty()
+    }
+
+    fn wants_transmit(&self) -> bool {
+        !self.outbox.is_empty()
+    }
+
+    fn close(&mut self) {}
 }
 
 pub trait Socket: Read + Write + AsRawFd {

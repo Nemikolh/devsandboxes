@@ -32,8 +32,8 @@
 //!   from and kept in a per-machine store.
 //! - [`placed`] (unix): a placed instance's logins and credentialed calls,
 //!   relayed from its worker's broker to the member that placed it.
-//! - [`websocket`] (unix): a switched WebSocket's two TLS connections
-//!   relayed as opaque bytes.
+//! - [`websocket`] (unix): a switched WebSocket's two connections (TLS, or
+//!   a placed instance's `CRED` stream) relayed as opaque bytes.
 //!
 //! A refusal reaches the caller as an `io::Error` of kind `InvalidData`
 //! carrying an [`HttpError`] ([`refusal`]), so one `?` covers transport

@@ -185,6 +185,10 @@ pub fn parse_head(buf: &[u8]) -> Result<RequestHead, HttpError> {
     parse(buf, false)
 }
 
+pub fn parse_upgradable_head(buf: &[u8]) -> Result<RequestHead, HttpError> {
+    parse(buf, true)
+}
+
 fn parse(buf: &[u8], upgradable: bool) -> Result<RequestHead, HttpError> {
     let mut slots = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut req = httparse::Request::new(&mut slots);

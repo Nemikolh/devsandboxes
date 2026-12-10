@@ -202,6 +202,10 @@ impl Upstream {
         })
     }
 
+    pub fn idle(&self) -> Duration {
+        self.timeouts.idle
+    }
+
     pub fn send(&self, req: Request<'_>) -> io::Result<Response> {
         self.call(req, false)
     }

@@ -3818,7 +3818,10 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   (`broker::placed::head`), then its body streamed under its framing
   (`broker::placed::send_body`), after the placer's `100 Continue` when
   the tool asked for one, and half-closes its end; the HTTP answer
-  follows on the stream until the placer closes it. It holds at most
+  follows on the stream until the placer closes it. A WebSocket
+  handshake has no body and no half-close: after the placer's `101` the
+  stream carries the session both ways, opaque bytes, until either end
+  closes it ([broker](../credentials/broker.md#websockets)). It holds at most
   `placed::MAX_RELAYS_PER_INSTANCE` such streams per instance, and each
   end gives the body `placed::BODY_DEADLINE` of reading in all. The placer
   (`cred_call::serve_call`, `cred_call::call`) refuses, with `ok: false`,

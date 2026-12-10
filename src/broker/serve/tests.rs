@@ -3941,14 +3941,14 @@ fn an_org_list_reaches_the_tool_cut_to_the_fence() {
 }
 
 const WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
-const WS_PATH: &str = "/backend-api/codex/responses";
+pub(crate) const WS_PATH: &str = "/backend-api/codex/responses";
 
 fn ws_accept(key: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
     String::from_utf8(crate::broker::redact::base64(digest.as_ref())).unwrap()
 }
 
-fn read_head_from(r: &mut impl Read) -> String {
+pub(crate) fn read_head_from(r: &mut impl Read) -> String {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
@@ -3965,7 +3965,7 @@ fn field_of<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-enum Ws {
+pub(crate) enum Ws {
     Answer(&'static str),
     Echo,
     Push(usize),
@@ -3974,13 +3974,13 @@ enum Ws {
     Silent,
 }
 
-struct WsUpstream {
-    port: u16,
-    heads: Arc<Mutex<Vec<String>>>,
-    ended: std::sync::mpsc::Receiver<Vec<u8>>,
+pub(crate) struct WsUpstream {
+    pub(crate) port: u16,
+    pub(crate) heads: Arc<Mutex<Vec<String>>>,
+    pub(crate) ended: std::sync::mpsc::Receiver<Vec<u8>>,
 }
 
-fn ws_upstream(mode: Ws) -> WsUpstream {
+pub(crate) fn ws_upstream(mode: Ws) -> WsUpstream {
     use crate::broker::websocket::tests::{bridge, pattern};
     let config = upstream_tls();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4071,7 +4071,7 @@ fn ws_rig_aged(tag: &str, port: u16, idle: Duration, max: Duration) -> Rig {
     rig
 }
 
-fn handshake(phantom: &str) -> String {
+pub(crate) fn handshake(phantom: &str) -> String {
     format!(
         "Authorization: Bearer {phantom}\r\nchatgpt-account-id: acct-1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
          Sec-WebSocket-Key: {WS_KEY}\r\nSec-WebSocket-Version: 13\r\n\
@@ -4476,4 +4476,228 @@ fn a_relayed_call_the_sandbox_drops_leaves_one_worker_line() {
     thread::sleep(Duration::from_millis(200));
     assert_eq!(rig.log(1).len(), 1, "{log:?}");
     assert_eq!(log[0]["verdict"], "error", "{}", log[0]);
+}
+
+const PLACER_101: &str =
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: from-the-placer\r\n\r\n";
+
+type CredHeads = Arc<Mutex<Vec<String>>>;
+
+fn ws_cred(serve: impl Fn(UnixStream) + Send + Sync + 'static) -> (placed::Relay, CredHeads) {
+    let heads: CredHeads = Arc::default();
+    let (into, serve) = (heads.clone(), Arc::new(serve));
+    let relay: placed::Relay = Arc::new(move |_, _| {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (into, serve) = (into.clone(), serve.clone());
+        thread::spawn(move || {
+            theirs.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            into.lock().unwrap().push(read_head_from(&mut &theirs));
+            serve(theirs);
+        });
+        Ok(ours)
+    });
+    (relay, heads)
+}
+
+fn ws_worker(tag: &str, port: u16, idle: Duration, max: Duration, relay: placed::Relay) -> Rig {
+    let claim = crate::credentials::builtin::by_kind("chatgpt").unwrap().clone();
+    let mut claims = crate::broker::policy::tests::claims(std::slice::from_ref(&claim), &[CODEX_PHANTOM]);
+    claims[0].state = Some(instance::ClaimState::Granted);
+    let mut inst = crate::broker::policy::tests::instance("web-1", claims);
+    inst.placement = Some(PLACEMENT.into());
+    let mut state = State::default();
+    state.instances.insert("web-1".into(), inst);
+    let authority = format!("localhost:{port}");
+    let rig = Rig::with_idle(tag, port, state, Home::new(), "unused", &claim, idle, |s| {
+        s.with_private_host("chatgpt.com", &authority).with_notify(|_, _| {}).with_max_session(max).with_max_relays(1).with_relay(relay)
+    });
+    rig.service.leaf("chatgpt.com").unwrap();
+    rig
+}
+
+fn ws_placer(tag: &str, port: u16) -> (Rig, Arc<Placing>) {
+    let claim = crate::credentials::builtin::by_kind("chatgpt").unwrap().clone();
+    let mut entry = home::Entry::new("chatgpt", Some(vec!["work".into()]));
+    entry.approve(home::Version::of(&claim));
+    let home = Home::from([("chatgpt".to_string(), entry)]);
+    let authority = format!("localhost:{port}");
+    let rig = Rig::with_service(tag, port, State::default(), home, "chatgpt", &claim, |s| {
+        s.with_private_host("chatgpt.com", &authority).with_notify(|_, _| {})
+    });
+    let placing = Placing::of(&rig.dir.join("cfg"), &claim, CODEX_PHANTOM);
+    (rig, placing)
+}
+
+#[test]
+fn a_placed_websocket_handshake_goes_over_cred_and_its_session_rides_that_stream() {
+    use crate::broker::websocket::tests::{pattern, read_all};
+    let up = ws_upstream(Ws::Echo);
+    let (done, ended) = std::sync::mpsc::channel();
+    let done = Mutex::new(done);
+    let (relay, heads) = ws_cred(move |s| {
+        (&s).write_all(format!("{PLACER_101}greeting;").as_bytes()).unwrap();
+        let _ = io::copy(&mut &s, &mut &s);
+        let _ = done.lock().unwrap().send(());
+    });
+    let rig = ws_worker("placed-ws", up.port, Duration::from_secs(10), crate::broker::websocket::MAX_SESSION, relay);
+    let (head, app) = ws_open_with(&rig, CODEX_PHANTOM, b"first;");
+    assert_eq!(field_of(&head, "sec-websocket-accept"), Some("from-the-placer"), "the placer's 101 as it sent it: {head}");
+
+    let sent = pattern(5, 4 << 20);
+    let mut w = app.try_clone().unwrap();
+    let sending = sent.clone();
+    let writer = thread::spawn(move || w.write_all(&sending).unwrap());
+    let mut got = vec![0u8; "greeting;first;".len() + sent.len()];
+    (&app).read_exact(&mut got).unwrap();
+    writer.join().unwrap();
+    assert!(got == [&b"greeting;first;"[..], &sent].concat(), "the placer's bytes first, then the tool's echoed whole and in order");
+
+    let mut tls = ws_tls(&rig, "chatgpt.com");
+    ws_send(&mut tls, "chatgpt.com", "GET", WS_PATH, &handshake(CODEX_PHANTOM), b"");
+    let a = ws_answer(&mut tls);
+    assert_eq!((a.status, a.header("retry-after")), (503, Some("30")), "the session holds the instance's one relay: {a:?}");
+
+    app.shutdown(std::net::Shutdown::Write).unwrap();
+    ended.recv_timeout(Duration::from_secs(30)).expect("the tool's close ends the CRED stream");
+    assert!(read_all(app).join().unwrap().is_empty());
+    let reopened = (0..100).any(|_| {
+        let mut tls = ws_tls(&rig, "chatgpt.com");
+        ws_send(&mut tls, "chatgpt.com", "GET", WS_PATH, &handshake(CODEX_PHANTOM), b"");
+        let switched = read_head_from(&mut tls).starts_with("HTTP/1.1 101 ");
+        if !switched {
+            thread::sleep(Duration::from_millis(100));
+        }
+        switched
+    });
+    assert!(reopened, "the relay is given back at the session's end");
+
+    let heads = heads.lock().unwrap();
+    let h = &heads[0];
+    assert!(h.starts_with(&format!("GET {WS_PATH} HTTP/1.1\r\nHost: chatgpt.com\r\n")), "{h}");
+    for field in [
+        format!("Authorization: Bearer {CODEX_PHANTOM}"),
+        "Upgrade: websocket".into(),
+        format!("Sec-WebSocket-Key: {WS_KEY}"),
+        "Sec-WebSocket-Version: 13".into(),
+        "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits".into(),
+    ] {
+        assert!(h.contains(&format!("\r\n{field}\r\n")), "`{field}` not in {h}");
+    }
+    assert!(h.ends_with("\r\nConnection: Upgrade\r\n\r\n") && !h.contains("close"), "{h}");
+    assert!(up.heads.lock().unwrap().is_empty(), "nothing reached the upstream from the worker");
+
+    let log = rig.log(3);
+    let lines: Vec<(&str, u64)> = log.iter().map(|l| (l["verdict"].as_str().unwrap(), l["status"].as_u64().unwrap())).collect();
+    assert_eq!(lines[..2], [("relayed", 101), ("refused", 503)], "the session's line at its open: {log:?}");
+    assert_eq!((log[0]["kind"].as_str(), log[0]["phantom"].as_str(), log[0]["route"].as_str()), (Some("chatgpt"), Some("own"), Some(WS_PATH)));
+}
+
+#[test]
+fn a_placed_websocket_is_closed_at_the_idle_and_age_bounds() {
+    use crate::broker::websocket::tests::read_all;
+    let (done, ended) = std::sync::mpsc::channel();
+    let done = Mutex::new(done);
+    let (relay, _) = ws_cred(move |s| {
+        (&s).write_all(PLACER_101.as_bytes()).unwrap();
+        let _ = (&s).read_to_end(&mut Vec::new());
+        let _ = done.lock().unwrap().send(());
+    });
+    let idle = Duration::from_millis(500);
+    let rig = ws_worker("placed-ws-idle", 1, idle, crate::broker::websocket::MAX_SESSION, relay);
+    let started = std::time::Instant::now();
+    let (_, app) = ws_open(&rig, CODEX_PHANTOM);
+    assert!(read_all(app).join().unwrap().is_empty());
+    ended.recv_timeout(Duration::from_secs(10)).expect("the CRED stream is closed too");
+    let took = started.elapsed();
+    assert!(took >= idle && took < Duration::from_secs(10), "{took:?}");
+
+    let (done, ended) = std::sync::mpsc::channel();
+    let done = Mutex::new(done);
+    let (relay, _) = ws_cred(move |s| {
+        (&s).write_all(PLACER_101.as_bytes()).unwrap();
+        let _ = io::copy(&mut &s, &mut &s);
+        let _ = done.lock().unwrap().send(());
+    });
+    let max = Duration::from_millis(700);
+    let rig = ws_worker("placed-ws-aged", 1, Duration::from_secs(10), max, relay);
+    let started = std::time::Instant::now();
+    let (_, app) = ws_open(&rig, CODEX_PHANTOM);
+    let mut w = app.try_clone().unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let ticking = thread::spawn(move || {
+        while !stopped.load(std::sync::atomic::Ordering::SeqCst) && w.write_all(b".").is_ok() {
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let echoed = read_all(app).join().unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    ticking.join().unwrap();
+    let took = started.elapsed();
+    assert!(!echoed.is_empty() && took >= max && took < Duration::from_secs(10), "{} bytes echoed, {took:?}", echoed.len());
+    ended.recv_timeout(Duration::from_secs(10)).expect("the CRED stream is closed too");
+}
+
+#[test]
+fn a_placed_handshakes_other_answer_is_relayed_and_a_placer_gone_ends_the_session() {
+    use crate::broker::websocket::tests::read_all;
+    let (relay, heads) = ws_cred(|s| {
+        (&s).write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 5\r\nConnection: close\r\n\r\nnope!").unwrap();
+    });
+    let rig = ws_worker("placed-ws-426", 1, Duration::from_secs(10), crate::broker::websocket::MAX_SESSION, relay);
+    let mut tls = ws_tls(&rig, "chatgpt.com");
+    ws_send(&mut tls, "chatgpt.com", "GET", WS_PATH, &handshake(CODEX_PHANTOM), b"");
+    let a = ws_answer(&mut tls);
+    assert_eq!((a.status, a.body.as_slice()), (426, &b"nope!"[..]), "{a:?}");
+    assert!(ws_closed(&mut tls));
+    assert_eq!(heads.lock().unwrap().len(), 1);
+    let log = rig.log(1);
+    assert_eq!((log[0]["verdict"].as_str(), log[0]["status"].as_u64()), (Some("relayed"), Some(426)));
+
+    let (relay, _) = ws_cred(|s| {
+        (&s).write_all(format!("{PLACER_101}bye").as_bytes()).unwrap();
+    });
+    let rig = ws_worker("placed-ws-gone", 1, Duration::from_secs(10), crate::broker::websocket::MAX_SESSION, relay);
+    let started = std::time::Instant::now();
+    let (_, app) = ws_open(&rig, CODEX_PHANTOM);
+    assert_eq!(read_all(app).join().unwrap(), b"bye", "what the placer sent, then the end");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_placed_websocket_is_injected_on_the_placer_and_relayed_both_ways_through_both_brokers() {
+    use crate::broker::websocket::tests::pattern;
+    let down = 4 << 20;
+    let up = ws_upstream(Ws::Push(down));
+    let (placer, placing) = ws_placer("placer-ws", up.port);
+    let relay = in_process(placer.service.clone(), placing);
+    let rig = ws_worker("placed-ws-chain", up.port, Duration::from_secs(10), crate::broker::websocket::MAX_SESSION, relay);
+    let (head, app) = ws_open(&rig, CODEX_PHANTOM);
+    assert_eq!(field_of(&head, "sec-websocket-accept"), Some(ws_accept(WS_KEY).as_str()), "{head}");
+    let masked = format!("Bearer {}", "*".repeat(TOKEN.len()));
+    assert_eq!(field_of(&head, "x-echo"), Some(masked.as_str()), "masked on the placer: {head}");
+
+    let sent = pattern(1, 4 << 20);
+    let mut w = app.try_clone().unwrap();
+    let sending = sent.clone();
+    let writer = thread::spawn(move || w.write_all(&sending).unwrap());
+    let mut got = vec![0u8; down];
+    (&app).read_exact(&mut got).unwrap();
+    writer.join().unwrap();
+    assert!(got == pattern(2, down), "the upstream's bytes, all of them in order, while the tool's went up");
+    app.shutdown(std::net::Shutdown::Write).unwrap();
+    let received = up.ended.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(received == sent, "the tool's bytes, all of them in order: {} of {}", received.len(), sent.len());
+
+    let heads = up.heads.lock().unwrap();
+    assert_eq!(heads.len(), 1);
+    let h = &heads[0];
+    for field in [format!("Authorization: Bearer {TOKEN}"), format!("Sec-WebSocket-Key: {WS_KEY}"), "Connection: Upgrade".into(), "Upgrade: websocket".into()] {
+        assert!(h.contains(&format!("\r\n{field}\r\n")), "`{field}` not in {h}");
+    }
+    assert!(!h.contains(CODEX_PHANTOM), "{h}");
+    let l = &placer.log(1)[0];
+    assert_eq!((l["verdict"].as_str(), l["status"].as_u64(), l["instance"].as_str()), (Some("allow"), Some(101), Some("box/web-2")), "{l}");
+    let l = &rig.log(1)[0];
+    assert_eq!((l["verdict"].as_str(), l["status"].as_u64()), (Some("relayed"), Some(101)), "{l}");
 }

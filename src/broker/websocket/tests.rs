@@ -14,57 +14,6 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, Server
 
 use super::*;
 
-const LIMIT: usize = 64 * 1024;
-
-#[derive(Default)]
-pub(crate) struct Clear {
-    inbox: Vec<u8>,
-    outbox: Vec<u8>,
-    eof: bool,
-}
-
-impl Tls for Clear {
-    fn receive(&mut self, rd: &mut dyn Read) -> io::Result<usize> {
-        let mut buf = [0u8; CHUNK];
-        let n = rd.read(&mut buf)?;
-        self.eof |= n == 0;
-        self.inbox.extend_from_slice(&buf[..n]);
-        Ok(n)
-    }
-
-    fn transmit(&mut self, wr: &mut dyn Write) -> io::Result<usize> {
-        let n = wr.write(&self.outbox)?;
-        self.outbox.drain(..n);
-        Ok(n)
-    }
-
-    fn read_plain(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.inbox.is_empty() {
-            return if self.eof { Ok(0) } else { Err(io::ErrorKind::WouldBlock.into()) };
-        }
-        let n = buf.len().min(self.inbox.len());
-        buf[..n].copy_from_slice(&self.inbox[..n]);
-        self.inbox.drain(..n);
-        Ok(n)
-    }
-
-    fn write_plain(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = buf.len().min(LIMIT.saturating_sub(self.outbox.len()));
-        self.outbox.extend_from_slice(&buf[..n]);
-        Ok(n)
-    }
-
-    fn wants_receive(&self) -> bool {
-        self.inbox.is_empty()
-    }
-
-    fn wants_transmit(&self) -> bool {
-        !self.outbox.is_empty()
-    }
-
-    fn close(&mut self) {}
-}
-
 pub(crate) fn bridge<T, D, S>(mut tls: T, mut sock: S, early: Vec<u8>) -> (UnixStream, JoinHandle<io::Result<End>>)
 where
     T: DerefMut<Target = ConnectionCommon<D>> + Send + 'static,
@@ -73,7 +22,7 @@ where
     let (app, mut inner) = UnixStream::pair().unwrap();
     let pumped = thread::spawn(move || {
         let tls = Side { tls: &mut *tls, sock: &mut sock, early };
-        let clear = Side { tls: &mut Clear::default(), sock: &mut inner, early: Vec::new() };
+        let clear = Side { tls: &mut Plain::default(), sock: &mut inner, early: Vec::new() };
         pump(tls, clear, Bounds { idle: Duration::from_secs(60), max: MAX_SESSION })
     });
     (app, pumped)
@@ -219,7 +168,7 @@ fn a_side_that_stops_reading_stops_the_other_being_read() {
     let hops = 4;
     let kernel = hops * (buffer(&a, libc::SO_SNDBUF) + buffer(&b, libc::SO_RCVBUF));
     let pumps = 3;
-    let per_pump = CHUNK + LIMIT + 2 * CHUNK;
+    let per_pump = CHUNK + PLAIN_BUFFER + 2 * CHUNK;
     let write = 64 * 1024;
     let bound = kernel + pumps * per_pump + write;
     let accepted = Arc::new(AtomicUsize::new(0));

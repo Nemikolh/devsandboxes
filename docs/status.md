@@ -65,9 +65,9 @@ is frozen: no new work on it.
   instance's: on the member that placed it), under per-sandbox policy.
   Built locally: sentry (with its org fence), gh and git, and permission
   requests for asked scopes and `presence` calls; a placed instance's
-  claims wired, its logins and credentialed calls served by the member
-  that placed it. Next: the rest of `CRED` for placed instances, its
-  WebSockets, LFS transfers and `devsbd access wait` (step 1; then the
+  claims wired, its logins, credentialed calls and WebSockets served by
+  the member that placed it. Next: the rest of `CRED` for placed
+  instances, its LFS transfers and `devsbd access wait` (step 1; then the
   live config drops its gh and sentry mounts), presence on git pushes
   (step 2).
   → [plan](plans/active/credentials.md)
@@ -767,9 +767,9 @@ is frozen: no new work on it.
   another member, claims are wired and checked by the member that placed
   it over `CRED` (each `granted` or `none`), and its brokered logins
   (exchanges, refreshes, device logins, authorize opens) and its calls
-  carrying a `granted` claim's phantom are served there, but a WebSocket
-  session or an LFS batch with that credential is refused as not
-  supported yet, and `devsbd access wait` doesn't reach the placer's
+  carrying a `granted` claim's phantom (its WebSocket sessions included)
+  are served there, but an LFS batch with that credential is refused as
+  not supported yet, and `devsbd access wait` doesn't reach the placer's
   asks ([credentials](plans/active/credentials.md) step 1). A call
   relayed there closes its connection to the worker's broker after its
   answer. Its kept *this instance* answers on the placer are forgotten

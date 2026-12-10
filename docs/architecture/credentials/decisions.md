@@ -876,7 +876,10 @@ intercept mode: its handshake decided and injected like any call, then
 the session relayed as opaque bytes both ways until either side ends, no
 byte moves either way for the upstream's idle bound (5 min), or the
 session is an hour old (`MAX_SESSION`). Frames
-are never parsed, decompressed, masked or scoped per message. Every
+are never parsed, decompressed, masked or scoped per message. A placed
+instance's handshake with a `granted` claim's phantom is its placer's
+call like any other, and after the `101` its `CRED` stream carries the
+session, each end pumping opaque bytes under the same bounds. Every
 other upgrade (`h2c`, a WebSocket to a route no claim lists, one in
 base-URL mode) is refused at its head as before.
 
@@ -902,14 +905,21 @@ base-URL mode) is refused at its head as before.
   once an hour per session. A session's end shuts each side's write
   and reads it to its close, within 5 s, so closing a socket with
   unread bytes doesn't send a reset that discards the tail just sent.
+  A placed session rides the `CRED` stream that carried its handshake:
+  the injection is the handshake's, on the placer, so the worker needs
+  no frame and no credential, and the session stays one stream under
+  the instance's relay cap.
 - Rejected: answering the handshake `426` so Codex falls back to SSE (no
   new code path, but the user chose brokering: Codex's default transport
   kept); parsing frames to scope or meter per message (metering's, a
   later step); buffering whole messages (a message may be large, held in
   memory); a thread per direction over blocking rustls streams (one TLS
   connection's state can't be read and written from two threads without
-  a lock a blocked write would hold).
+  a lock a blocked write would hold); a placed session on a link
+  channel of its own (another stream to bound, while the handshake's is
+  open already) or refused (Codex would fail its turns).
 - Code: `credentials::claim::Pinned::websocket`,
   `broker::head::read_upgradable_head`, `broker::route::upgrades`,
   `broker::upstream::Upstream::upgrade`, `broker::serve::Service::switched`,
-  `broker::websocket::pump`, `broker::websocket::MAX_SESSION`
+  `broker::websocket::pump`, `broker::websocket::MAX_SESSION`,
+  `broker::websocket::Plain`, `broker::serve::Service::relay`

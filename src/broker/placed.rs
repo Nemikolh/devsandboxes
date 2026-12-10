@@ -13,8 +13,10 @@
 //! body [`send_body`] streams chunked again), its `Expect: 100-continue`
 //! when it has a body, and `Connection: close`: the placer serves one
 //! request per stream, then closes it, and the worker's connection ends
-//! with it. The body streams as the tool sends it, never held whole, after
-//! the placer's `100 Continue` when the tool asked for one. A worker that
+//! with it. A WebSocket handshake keeps its `Upgrade` and asks `Connection:
+//! Upgrade` instead; after the placer's `101` the stream carries the session
+//! both ways (`websocket::pump`). The body streams as the tool sends it,
+//! never held whole, after the placer's `100 Continue` when the tool asked for one. A worker that
 //! can't reach the placer answers `503` with [`RETRY_AFTER_SECS`].
 //!
 //! A sandbox can't hold the link's streams: the worker relays at most
@@ -95,7 +97,10 @@ pub fn head(head: &RequestHead) -> Vec<u8> {
     if head.expect_continue && has_body(head.framing) {
         out.extend_from_slice(b"Expect: 100-continue\r\n");
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out.extend_from_slice(match head.websocket {
+        true => b"Connection: Upgrade\r\n\r\n",
+        false => b"Connection: close\r\n\r\n",
+    });
     out
 }
 
@@ -103,7 +108,7 @@ pub fn fits(relayed: &[u8]) -> Result<(), String> {
     if relayed.len() > head::MAX_HEAD {
         return Err(format!("the request's head is over {} bytes once relayed", head::MAX_HEAD));
     }
-    head::parse_head(relayed).map(drop).map_err(|e| format!("the request's head, once relayed: {e}"))
+    head::parse_upgradable_head(relayed).map(drop).map_err(|e| format!("the request's head, once relayed: {e}"))
 }
 
 #[derive(Default)]
@@ -266,6 +271,21 @@ mod tests {
         assert_eq!(head(&empty), b"POST /t HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "nothing to continue");
         let sized = parse_head(b"PUT /t HTTP/1.1\r\nHost: h\r\nContent-Length: 7\r\n\r\n").unwrap();
         assert!(String::from_utf8(head(&sized)).unwrap().contains("\r\nContent-Length: 7\r\n"));
+    }
+
+    #[test]
+    fn a_relayed_websocket_handshake_keeps_its_upgrade_and_asks_for_it_instead_of_a_close() {
+        let raw = b"GET /ws HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\
+                    Sec-WebSocket-Key: a2V5\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n";
+        let parsed = head::parse_upgradable_head(raw).unwrap();
+        let out = head(&parsed);
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nSec-WebSocket-Key: a2V5\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Extensions: permessage-deflate\r\nConnection: Upgrade\r\n\r\n"
+        );
+        assert_eq!(fits(&out), Ok(()));
+        assert!(head::parse_upgradable_head(&out).unwrap().websocket, "the placer reads it as a handshake");
     }
 
     #[test]

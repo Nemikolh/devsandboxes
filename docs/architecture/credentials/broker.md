@@ -31,7 +31,7 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 `Live`, `Cache`, `Https`), `src/broker/graphql.rs` (`decode`, `parse`,
 `Operation`, `inputs`), `src/broker/intercept.rs`
 (`server_config`, `fold`, `ALPN`), `src/broker/websocket.rs` (`pump`,
-`Tls`, `Side`, `End`), `src/credentials/ca.rs` (`MemberCa`),
+`Tls`, `Plain`, `Side`, `End`), `src/credentials/ca.rs` (`MemberCa`),
 `src/broker/logins.rs` (`Logins`, `Flow`, `rewrite`, `Rewrite`,
 `FLOW_TTL`, `MAX_FLOWS_PER_INSTANCE`, `DeviceFlow`, `Issued`, `Missing`,
 `DEVICE_TTL`, `CODEX_POLL_LIMIT`), `src/broker/device.rs` (`check_code`,
@@ -996,6 +996,23 @@ open stream like any other: it runs on, its bridge kept, until it ends
 or the lame duck's `LAME_DUCK_MAX` (10 min) cuts it
 ([daemon role](../daemon/role.md#drain)).
 
+A placed instance's handshake carrying a `granted` claim's phantom goes
+to its placer as that route's call ([Placed instances](#placed-instances)),
+its `Upgrade` and `Sec-WebSocket-*` fields kept and `Connection: Upgrade`
+asked. The placer decides, injects and sends it as above; on the
+upstream's `101` its `Service::switched` pumps the upstream's TLS against
+the `CRED` stream, plain bytes (`websocket::Plain`). The worker writes
+its `access.log` line (`relayed`, status `101`), then the placer's `101`
+to the tool as received, and pumps the tool's TLS against the same
+`CRED` stream, again `websocket::Plain`, under the same bounds: its
+upstream client's idle bound and `MAX_SESSION`. Neither end parses a
+frame. The session holds one of the instance's relays
+(`placed::Slots`) until it ends; either end closing, the placer going
+away included, ends the `CRED` stream and with it the other side, and a
+side that stops reading stops the other being read across both pumps
+and the link's flow control. Any other answer from the placer is
+relayed as any relayed call's and closes the connection.
+
 ### Cache hosts
 
 A cache host is a registry host the instance's `caches` binds
@@ -1441,7 +1458,8 @@ credential a call is injected with, the fences, the asks and their
   in a slot goes uninjected, through its package cache where a cache host
   takes it, and under a `none` claim a call with it is refused naming
   `devsandbox login <kind>` on the placer. A WebSocket handshake carrying
-  a `granted` claim's phantom is refused as not supported yet.
+  a `granted` claim's phantom goes as its route's call, and after the
+  placer's `101` its stream carries the session ([WebSockets](#websockets)).
 - **How it goes** (`Service::relay`): `CRED`'s `call`
   (`fleet::cred_call::relay`, [fleet](../daemon/fleet.md#cred)) opens a
   stream to the member whose fleet root holds the instance's config
@@ -1449,7 +1467,8 @@ credential a call is injected with, the fences, the asks and their
   request follows as `placed::head` writes it: the head as read, its
   framing as `Content-Length` or `Transfer-Encoding: chunked`, `Expect:
   100-continue` when the tool sent it with a body, and `Connection:
-  close`; one that wouldn't fit the placer's head parser once rewritten
+  close` (`Connection: Upgrade` for a WebSocket handshake, its `Upgrade`
+  kept); one that wouldn't fit the placer's head parser once rewritten
   (`placed::fits`: `head::MAX_HEAD`, `head::MAX_HEADERS`) is a `431` on
   the worker, never sent. An instance has at most
   `placed::MAX_RELAYS_PER_INSTANCE` (16) calls relayed at once
@@ -1480,7 +1499,8 @@ credential a call is injected with, the fences, the asks and their
   naming its why. Both in the claim's shape (OAuth's for an auth host).
   A request with a body unread closes its connection. The calls the
   worker keeps go on. The worker's `access.log` has exactly one line per
-  relayed call: `relayed` with the placer's status, the refusal, or
+  relayed call: `relayed` with the placer's status (a WebSocket
+  session's at its `101`), the refusal, or
   `error` when the tool's end fails (its body cut short, its connection
   gone before an answer reaches it).
 - **On the placer**: `Service::serve_placed` serves the one request on
@@ -1509,8 +1529,9 @@ credential a call is injected with, the fences, the asks and their
   (`cred_state::apply`), so its own leak check knows them and a
   `rebuild` sends them again. A call the worker sent wrongly is decided
   there again: one without the phantom goes uninjected. A `pass` probe is
-  a `400` there; a WebSocket handshake and an LFS batch are refused as not
-  supported yet. A refusal there that names a command says it runs on
+  a `400` there; an LFS batch is refused as not supported yet. A
+  WebSocket handshake is switched as a local one's, the `CRED` stream
+  its client side ([WebSockets](#websockets)). A refusal there that names a command says it runs on
   the placer (`policy::on_placer_todo`, through `Sources::for_placement`
   and `Context::on_placer`): `devsandbox login <credential> on the member
   that placed this sandbox`, a config or `credentials.toml` edit, an
