@@ -14,7 +14,8 @@ Code: `src/commands/run/mounts.rs` (`resolve_mounts`, `last_wins_by_target`,
 `src/commands/vscode.rs` (`launch`), `src/commands/run/ssh_agent.rs`,
 `src/commands/run/binds.rs` (`Fence`, `check_argv`, `warnings`),
 `src/commands/run/mod.rs` (`materialize`, `run_container`), `src/config.rs`
-(`Mount`, `MountContext`, `known_cache`, `SandboxProperties::caches`).
+(`Mount`, `MountContext`, `known_cache`, `SandboxProperties::caches`),
+`src/git_guard/hooks.rs` (`seen`, `Sandbox::prepare`, `install`).
 
 ## Config is the mount boundary
 
@@ -35,6 +36,12 @@ In `materialize` / `run_container`:
 - **Git companion** (worktree instances, and each `folders` worktree's base):
   `<base>/.git` read-write at the identical path
   ([worktrees](worktrees.md)).
+- **The sandbox's own hooks** (every instance whose bound checkout or
+  companion has a `.git` dir, the git guard on or off; none under a worker
+  policy): `<data-dir>/devsandbox/git-hooks/<instance_id>/include/`
+  read-only at `/run/devsandbox/git-hooks`, and the instance's
+  `<n>/hooks` read-write over each git dir's `hooks/` the container sees
+  ([Git guard](#git-guard), *Hooks*).
 - **`worktree-link` store**: `<config dir>/shared-files/<repo>-<hash8>/` at
   its host path.
 - **`mounts`**: devcontainer shorthand or object, `${…}` substituted
@@ -61,6 +68,11 @@ In `materialize` / `run_container`:
   in it, is never recorded): its canonical path goes in
   `Instance.bind_dirs` (accumulated across rebuilds) and `rm` deletes it,
   so a later instance reusing the id starts without the old one's files.
+  The instance's hooks dir (`git-hooks/<instance_id>/` in the data dir,
+  [Git guard](#git-guard)) is recorded the same way, and is the one bind
+  dir outside the config dir `rm` and `gc` delete: exactly that path for
+  that `instance_id` (`commands::rm::own_hooks_dir`), never a symlink or
+  a path that resolves elsewhere. It isn't open to phantom files.
   `run` also adds it to the host's bind-dir record
   (`<data-dir>/devsandbox/bind-dirs.toml`, `bind_dirs::Record`: config
   root, state key, `instance_id`, canonical path; a write failure is a
@@ -191,6 +203,7 @@ link; `gc` sweeps leftovers.
 | `<data-dir>/devsandbox/bind-dirs.toml` (+ `bind-dirs.lock`) | every per-instance bind dir `run` created, all config roots, for `gc` |
 | `<data-dir>/devsandbox/logs/<instance_id>/build.log` | per-instance build log |
 | `<data-dir>/devsandbox/agent/` | ssh-agent links (mount fallback) |
+| `<data-dir>/devsandbox/git-hooks/<instance_id>/` | the sandbox's own hooks dirs and moved `core.hooksPath` values ([Git guard](#git-guard)), bound into that instance only |
 | `<cache>/devsandbox/features/` | feature cache and build contexts |
 | `<config dir>/.worktrees/<instance_id>/`, `<instance_id>.folders/` | worktrees |
 | `<config dir>/shared-volumes/` | global caches, shell history, `${sharedVolumes}` |
@@ -452,12 +465,14 @@ follow, best effort: an error is a warning, never a failed command.
   a use.
 - **Checks**: in each checked git dir, what `host_git` refuses
   (`run::git::pointer_findings` and `run::git::file_findings` over its
-  config files; `core.hooksPath` included), but a submodule's
+  config files; `core.hooksPath` included, which moves instead where the
+  instance has its hooks dir, *Hooks*), but a submodule's
   `core.worktree` naming a work tree whose `.git` names that git dir back;
   each `hooks/` file but `*.sample` (a `hooks` symlink isn't followed): one
-  the record doesn't name is a finding by its name, never read; a
-  recorded one is hashed, or, held by identity, compared by its `lstat`
-  identity;
+  the record doesn't name is a finding by its name, never read (and
+  copied into the instance's hooks dir in a git dir with no bind yet,
+  *Hooks*); a recorded one is hashed, or, held by identity, compared by
+  its `lstat` identity;
   each `worktrees/<n>`: a plain dir whose `commondir` names the common dir
   and whose `gitdir`, when it resolves on the host, names a gitfile naming
   the admin dir back (one that doesn't is a worktree made in the container,
@@ -650,6 +665,80 @@ follow, best effort: an error is a warning, never a failed command.
   dir and emptied there (`nofollow::empty_dir`, up to
   `nofollow::MAX_REMOVE` entries). A recorded root `.git` that is missing has nothing to set
   aside: it is told (a recorded gitfile goes back), with no set-aside dir.
+- **Hooks** (`git_guard::hooks`): hooks the sandbox sets stay in it.
+  - `materialize` takes the instance's binds (`hooks::seen`: a bound base
+    at its `workspaceFolder` or `folders` target, a worktree there and its
+    base's companion `<base>/.git` at its host path) and the git dirs among
+    them (`Sandbox::commons`: each base's `.git` that is a dir), and when
+    there is one and no worker policy, makes
+    `<data-dir>/devsandbox/git-hooks/<instance_id>/` and records it in
+    `Instance.bind_dirs`. After the pass before create, `Sandbox::prepare`
+    takes every git dir under each (`Sandbox::git_dirs`: the common dir,
+    each gitlink's embedded git dir the record holds, at its work-tree path,
+    and each submodule git dir under their `modules/` and
+    `worktrees/<n>/modules/`), read by dir handles from the bound paths
+    (`fs::Tree`), never through a symlink. No mount is built from a path a
+    mount spec can't carry (`hooks::mountable`: a `,`, `"`, `=` or a control
+    character, newline included, in the source or target, which would let a
+    sandbox-named dir under `modules/` add its own mount fields): such a git
+    dir gets no hooks dir and no bind, told, and its name is no finding. At
+    most `hooks::MAX_GIT_DIRS` git dirs get one; past it, told once. Per
+    git dir: a missing `hooks/` is made as the user (`nofollow::make_dir`
+    from its bound path, never by the runtime); a `hooks` symlink the
+    record holds whose end (resolved against the git dir) lies outside
+    every bound path stays, the runtime resolving the mount point through
+    it inside the container; one leading under a bound path (tracked hooks,
+    `.git/hooks -> ../.githooks`) gets no bind, told, since the bind would
+    hide those files in the sandbox; any other symlink or non-dir gets no
+    bind, told. `<n>/hooks` (`<n>` is `hooks::name`, the git dir's
+    `checkout_name`) is made when missing and then seeded with the hooks the
+    record holds: a file only when its no-follow read hashes as recorded, a
+    symlink only with its recorded target, nothing through a symlinked
+    `hooks`. `<n>/bound` marks it bound. Mounts, joining the `--mount`s
+    sorted parents first, so each comes after the bind it sits in: the
+    instance's `include/` read-only at `/run/devsandbox/git-hooks`, and
+    `<n>/hooks` read-write at `<git dir in the container>/hooks`; on a
+    runtime that can't bind inside a bound dir
+    (`Runtime::supports_nested_binds`: Apple `container`) at
+    `/run/devsandbox/git-hooks.d/<n>` instead, a sibling of the read-only
+    bind, never inside it, `include/<n>.config` naming it as
+    `core.hooksPath` (written once, so a moved value stays) and
+    `include/config` including it as below. At create, as root over exec,
+    `/etc/gitconfig` gains `[include] path = /run/devsandbox/git-hooks/config`
+    (`hooks::SYSTEM_SCRIPT`, `hooks::install`); an `/etc` that isn't
+    writable, or any failure, is a warning.
+  - **`core.hooksPath`**: a pass given the instance's hooks dir
+    (`hooks::Sandbox`: in `materialize` before create, after the
+    lifecycle, and from the instance at `start`, `stop` and `rm`) takes a
+    `core.hooksPath` the record doesn't hold, in a checked git dir's
+    `config` or `config.worktree` the container sees, as a move, not a
+    finding (`Pass::moves`). `acts::apply` moves before it sets aside:
+    it rereads the file, drops its unheld `core.hooksPath` entries
+    (`run::git::without_entries`), appends the recorded value when none
+    is left (a `git config` in the sandbox rewrote it in place), writes
+    the file through `nofollow::replace` (a temp file renamed over it, by
+    dir handles, never through a symlink), writes the last unheld value to
+    `include/<n>.config` (`<n>-worktree.config` for a `config.worktree`), and
+    adds that file to `include/config` (`hooks::included`): `[includeIf
+    "gitdir:<git dir in the container>"] path = <file>`, wildmatch
+    characters escaped, no trailing `/`, and for a `config` a second
+    entry `gitdir:<git dir>/worktrees/`, which a linked worktree matches.
+    A new `config`'s entries go first, a `config.worktree`'s last, so a
+    linked worktree's own wins; a listed file keeps its place, its patterns
+    rewritten there when its git dir's container path changed (a rebuild
+    with another `workspaceFolder` or `folders` target), so a later move
+    only rewrites `<n>.config`. Each move is told with an id and a
+    manifest (`Manifest::moved`, no item); `guard keep <id>` appends
+    `core.hooksPath` to that config again and records it. An unset in the
+    sandbox leaves the moved value until `rm`. Without the instance's
+    hooks dir, or in a git dir the container doesn't see, it is a
+    finding, set aside.
+  - **Hook files**: with the bind, a file in a git dir's host `hooks/` is
+    one the user added or one written around the bind, a finding as
+    *Checks* says. In a git dir with no bind yet (after create, no
+    `<n>/bound`: a submodule git dir made since), it is also copied into
+    `<n>/hooks` (`Pass::into`, `Sandbox::take_hook`), which the next create
+    binds.
 - Off unix, `git_guard::fs` has no dir handles: each path is checked
   component by component with `symlink_metadata`, then used, so a swap in
   between is followed. No-follow reads and moves are unix only.
@@ -659,7 +748,8 @@ follow, best effort: an error is a warning, never a failed command.
   symlink's target), what was put back and where the item is kept, or why
   it was removed or left in place (ending `left in place: <why>`); a set-aside item's tell ends with the
   `devsandbox guard keep <id>` that puts it back (for an item with no
-  hash: records it, the item moved back by hand).
+  hash: records it, the item moved back by hand). A move's tell, one per
+  move, says its hooks run in the sandbox, not in the user's host git.
 - **Hatches**:
   - `devsandbox guard ls [--json]` (`commands::guard`,
     `git_guard::keep::list`) lists every manifest under `git-guard/`,
@@ -702,6 +792,7 @@ follow, best effort: an error is a warning, never a failed command.
     drift.
 - The record, its lock, the lookups' cache and the `git-guard/` tree are
   in `key_guard`'s list (`git_guard::guarded`), so no container reaches
-  them.
+  them. `git-hooks/` isn't: each instance's dir there is a per-instance
+  bind dir, which other instances' fences refuse (`binds::Fence`).
 
 Limitations: [status.md](../../status.md#instances)

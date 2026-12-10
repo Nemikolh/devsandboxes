@@ -107,9 +107,11 @@ fn identity(root: &Path, rel: &str) -> Option<String> {
 
 #[cfg(unix)]
 use crate::nofollow::{list, put_back, read, readlink, restore, set_aside, Restore};
+#[cfg(unix)]
+pub(crate) use crate::nofollow::{make_dir, replace};
 
 #[cfg(not(unix))]
-pub(crate) use plain::{identity, kind, list, put_back, read, readlink, restore, set_aside, Moved, Restore};
+pub(crate) use plain::{identity, kind, list, make_dir, put_back, read, readlink, replace, restore, set_aside, Moved, Restore};
 
 #[cfg(not(unix))]
 mod plain {
@@ -236,6 +238,27 @@ mod plain {
             Restore::Link(_) => bail!("a symlink can't be put back on this platform"),
         }
         Ok(())
+    }
+
+    pub(crate) fn replace(root: &Path, rel: &str, bytes: &[u8], _: u32) -> Result<()> {
+        let Some(path) = below(root, rel) else { bail!("behind a symlinked directory, or its parent is gone") };
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {}
+            _ => bail!("not a regular file"),
+        }
+        let tmp = path.with_extension(format!("devsandbox-{}", std::process::id()));
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    pub(crate) fn make_dir(root: &Path, rel: &str) -> Result<bool> {
+        let Some(path) = below(root, rel) else { bail!("behind a symlinked directory, or its parent is gone") };
+        match std::fs::create_dir(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub(crate) fn put_back(root: &Path, rel: &str, bytes: &[u8], _: u32) -> Result<bool> {

@@ -422,6 +422,48 @@ pub(crate) fn restore(root: &Path, rel: &str, what: Restore, replace: bool) -> R
     Ok(())
 }
 
+pub(crate) fn replace(root: &Path, rel: &str, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write;
+    let comps = components(rel)?;
+    let (leaf, parents) = comps.split_last().expect("components is never empty");
+    let Some(dir) = walk(root, parents)? else { bail!("its parent directory is gone") };
+    match lstatat(dir.as_raw_fd(), leaf)? {
+        Some(st) if is(&st, libc::S_IFREG) => {}
+        Some(_) => bail!("not a regular file"),
+        None => bail!("no longer exists"),
+    }
+    let tmp = CString::new(format!(".{}.devsandbox-{}", leaf.to_string_lossy(), std::process::id()))?;
+    let mode = mode & 0o777;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+    let mut to = File::from(openat(dir.as_raw_fd(), &tmp, flags, mode as libc::mode_t)?);
+    let written = to.set_permissions(std::fs::Permissions::from_mode(mode)).and_then(|()| to.write_all(bytes));
+    let renamed = written.and_then(|()| {
+        match unsafe { libc::renameat(dir.as_raw_fd(), tmp.as_ptr(), dir.as_raw_fd(), leaf.as_ptr()) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    });
+    if let Err(e) = renamed {
+        let _ = unlink(dir.as_raw_fd(), &tmp, 0);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn make_dir(root: &Path, rel: &str) -> Result<bool> {
+    let comps = components(rel)?;
+    let (leaf, parents) = comps.split_last().expect("components is never empty");
+    let Some(dir) = walk(root, parents)? else { bail!("its parent directory is gone") };
+    if unsafe { libc::mkdirat(dir.as_raw_fd(), leaf.as_ptr(), 0o777) } == 0 {
+        return Ok(true);
+    }
+    let e = io::Error::last_os_error();
+    if exists(&e) {
+        return Ok(false);
+    }
+    Err(e.into())
+}
+
 struct Limits {
     item: u64,
     budget: u64,
@@ -700,6 +742,29 @@ mod tests {
         assert!(dest.join("link").symlink_metadata().unwrap().is_symlink());
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
         assert_eq!(std::fs::read_to_string(outside.join("f")).unwrap(), "mine");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn replace_rewrites_only_a_regular_file_and_make_dir_never_walks_a_symlink() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp("replace");
+        let (r, outside) = (root.join("r"), root.join("outside"));
+        std::fs::write(r.join("a/f"), "old").unwrap();
+        replace(&r, "a/f", b"new", 0o640).unwrap();
+        assert_eq!(std::fs::read_to_string(r.join("a/f")).unwrap(), "new");
+        assert_eq!(std::fs::metadata(r.join("a/f")).unwrap().mode() & 0o777, 0o640);
+        assert_eq!(std::fs::read_dir(r.join("a")).unwrap().count(), 1, "no temp file left");
+        assert!(replace(&r, "a/gone", b"x", 0o644).is_err(), "never creates");
+        symlink(outside.join("f"), r.join("a/l")).unwrap();
+        assert!(replace(&r, "a/l", b"x", 0o644).is_err(), "never over a symlink");
+        assert!(!outside.join("f").exists());
+
+        assert!(make_dir(&r, "a/hooks").unwrap());
+        assert!(!make_dir(&r, "a/hooks").unwrap(), "already there");
+        symlink(&outside, r.join("l")).unwrap();
+        assert!(make_dir(&r, "l/hooks").is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

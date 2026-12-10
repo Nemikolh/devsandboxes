@@ -181,6 +181,10 @@ impl Backend for Dockerlike {
         true
     }
 
+    fn supports_nested_binds(&self) -> bool {
+        true
+    }
+
     fn supports_privileged(&self) -> bool {
         true
     }

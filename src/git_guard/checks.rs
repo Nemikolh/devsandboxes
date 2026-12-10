@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::fs::{spent, Budget, Kind, Tree, MAX_ITEM, PASS_BUDGET, SPENT};
+use super::hooks::{Sandbox, KEY};
 use super::lookup::{Networks, Offline};
 use super::record::{key, Base, Checkout};
 use crate::commands::run::git::{self, Finding, MAX_CONFIG};
@@ -170,6 +171,8 @@ pub(crate) struct Pass {
     pub warnings: Vec<String>,
     pub deferred: bool,
     pub urls: urls::Context,
+    pub moves: Vec<(PathBuf, String)>,
+    pub into: BTreeMap<PathBuf, PathBuf>,
 }
 
 const MAX_INCLUDE_DEPTH: usize = 10;
@@ -181,16 +184,37 @@ pub(crate) fn pass(scope: &Scope, record: &Checkout) -> Pass {
     pass_within(scope, record, &Budget::new(PASS_BUDGET), &Offline::default(), true)
 }
 
+#[cfg(test)]
 pub(crate) fn pass_within(scope: &Scope, record: &Checkout, budget: &Budget, net: &dyn Networks, asking: bool) -> Pass {
+    pass_moving(scope, record, budget, net, asking, None)
+}
+
+pub(crate) fn pass_moving(
+    scope: &Scope,
+    record: &Checkout,
+    budget: &Budget,
+    net: &dyn Networks,
+    asking: bool,
+    sandbox: Option<&Sandbox>,
+) -> Pass {
     match scope.absent {
         true => run_absent(scope, record, budget, false),
-        false => run(scope, record, budget, false, net, asking),
+        false => run(scope, record, budget, false, net, asking, sandbox),
     }
 }
 
-fn run(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool, net: &dyn Networks, asking: bool) -> Pass {
+fn run(
+    scope: &Scope,
+    record: &Checkout,
+    budget: &Budget,
+    recording: bool,
+    net: &dyn Networks,
+    asking: bool,
+    sandbox: Option<&Sandbox>,
+) -> Pass {
     let mut c = Collect::new(scope, record, budget, recording, net);
     c.ctx.asking = asking;
+    c.sandbox = sandbox;
     if !c.roots() {
         let common = &scope.common;
         c.gitdirs.insert(common.clone());
@@ -244,7 +268,22 @@ fn run_absent(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool
 impl Collect<'_> {
     fn finish(self) -> Pass {
         let Collect {
-            scope, mut items, seen, mut warnings, incomplete, configs, submodules, ctx, deferred, unsettled, unanswered, capped, bound_values, ..
+            scope,
+            mut items,
+            seen,
+            mut warnings,
+            incomplete,
+            configs,
+            submodules,
+            ctx,
+            deferred,
+            unsettled,
+            unanswered,
+            capped,
+            bound_values,
+            moves,
+            into,
+            ..
         } = self;
         for item in items.values_mut() {
             item.config = match configs.contains(&item.path) {
@@ -280,7 +319,7 @@ impl Collect<'_> {
             warnings.push(format!("`{value}` is under a path a sandbox writes, so it never passes, recorded or kept"));
         }
         let clean = seen.into_iter().filter(|(path, ..)| !items.contains_key(path) && !unsettled.contains(path)).collect();
-        Pass { items: items.into_values().collect(), clean, warnings, deferred, urls: ctx }
+        Pass { items: items.into_values().collect(), clean, warnings, deferred, urls: ctx, moves: moves.into_iter().collect(), into }
     }
 }
 
@@ -326,7 +365,7 @@ pub(crate) fn rederive(
 pub(crate) fn first_record(scope: &Scope, bases: BTreeMap<String, Base>, now: u64) -> Checkout {
     let mut record = Checkout { recorded_at: now, bases, ..Checkout::default() };
     for _ in 0..=MAX_INCLUDE_DEPTH + MAX_MODULES_DEPTH + 1 {
-        if !record.hold(&run(scope, &record, &Budget::new(PASS_BUDGET), true, &Offline::default(), false).items) {
+        if !record.hold(&run(scope, &record, &Budget::new(PASS_BUDGET), true, &Offline::default(), false, None).items) {
             break;
         }
     }
@@ -362,6 +401,9 @@ struct Collect<'a> {
     unanswered: BTreeSet<String>,
     capped: BTreeSet<String>,
     bound_values: BTreeSet<String>,
+    sandbox: Option<&'a Sandbox>,
+    moves: BTreeMap<PathBuf, String>,
+    into: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl<'a> Collect<'a> {
@@ -389,6 +431,9 @@ impl<'a> Collect<'a> {
             unanswered: BTreeSet::new(),
             capped: BTreeSet::new(),
             bound_values: BTreeSet::new(),
+            sandbox: None,
+            moves: BTreeMap::new(),
+            into: BTreeMap::new(),
         }
     }
 
@@ -476,6 +521,10 @@ impl<'a> Collect<'a> {
                     self.flag(&path, flag, Back::Nothing)
                 }
             }
+            Finding::Key { file, key, value: Some(value) } if key == KEY && self.movable(&file, &value) => {
+                self.unsettled.insert(file.clone());
+                self.moves.insert(file, value);
+            }
             Finding::Unlisted(_, why) => self.warnings.push(why),
             Finding::Unreadable(p, why) => {
                 let flag = Flag::Unreadable { why, stat: self.tree.identity(&p) };
@@ -501,6 +550,16 @@ impl<'a> Collect<'a> {
                 }
             }
         }
+    }
+
+    fn movable(&self, file: &Path, value: &str) -> bool {
+        let Some(sandbox) = self.sandbox else { return false };
+        let named = file.file_name().is_some_and(|n| n == "config" || n == "config.worktree");
+        let flag = Flag::Key { key: KEY.into(), value: Some(value.into()) };
+        named
+            && !self.recording
+            && !self.record.holds(file, &flag)
+            && file.parent().is_some_and(|gitdir| self.gitdirs.contains(gitdir) && !sandbox.at(gitdir).is_empty())
     }
 
     fn pointer_flag(&self, f: &Finding) -> Option<Flag> {
@@ -714,6 +773,9 @@ impl<'a> Collect<'a> {
                     self.flag(&path, flag, Back::Nothing)
                 }
                 Kind::File if !self.recording && recorded.is_none() && held_stat.is_none() => {
+                    if self.sandbox.is_some_and(|s| s.unbound(gitdir)) {
+                        self.into.insert(path.clone(), gitdir.to_path_buf());
+                    }
                     self.flag(&path, Flag::New { what }, Back::Nothing)
                 }
                 Kind::File if !self.recording && recorded.is_none() => {

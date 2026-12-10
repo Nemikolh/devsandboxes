@@ -42,8 +42,73 @@ What a sandbox plants in a bound checkout's `.git` for the user's own git
 (a key `host_git` refuses, a hook, a pointer, a changed included file) is
 set aside at `run`, `start`, `stop` and `rm`, never deleted (left in place,
 told, when too big to copy), and the last good copy put back where one is kept; what the record of the folder's
-first `run` holds stays. Best effort: an error warns and never fails or
+first `run` holds stays. Hooks the sandbox sets stay in it: its hook
+files land in its own dir bound over `.git/hooks`, and a `core.hooksPath`
+moves into its own git config. Best effort: an error warns and never fails or
 blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard).
+
+- Why the sandbox's hooks stay in it: what husky, pre-commit, lefthook
+  or git-lfs install is the project's, so it must keep running in the
+  sandbox, and never in the user's host git. git and every hook manager
+  write hook files inside `hooks/` and never rename over it, so a bind of
+  the instance's own dir there holds (a rename of a mount point fails,
+  `EBUSY`), and the user's `.git/hooks` is no longer writable from the
+  sandbox. Rejected: a read-only bind there (lefthook and `git lfs
+  update` write into it); a read-only instance dir behind a system-scope
+  `core.hooksPath` (`pre-commit install` refuses any `core.hooksPath`,
+  lefthook and `git lfs update --force` fail writing it, and an entry
+  keyed on the common dir ran no hook in linked worktrees); a manager's
+  `core.hooksPath` into the work tree and its `.git/hooks` shims passed,
+  told once (the sandbox enables host hooks with one `git config`, and a
+  hook git runs that the manager doesn't write, husky's gitignored
+  `.husky/_/reference-transaction`, ran on the user's `git fetch`); hooks
+  set aside, kept only by hand (every `npm install` of a husky project
+  lost the hooks the project runs in the sandbox).
+- Why `core.hooksPath` moves, not set aside: set aside, a hook manager's
+  hooks stop running in the sandbox too. It moves into a file only the
+  container's git reads, through an include in `/etc/gitconfig`, per git
+  dir by `includeIf "gitdir:…"`, with a common dir's `worktrees/` entry
+  so linked worktrees (repeat instances, an agent's worktrees) take it,
+  as they take the common dir's, and a linked worktree's own after both
+  so it wins. Rejected: `GIT_CONFIG_*` on the container's env (fixed at
+  create, and tools that clear the env miss it; the include reads a file
+  the guard rewrites). The recorded value is put back when the sandbox's
+  `git config` rewrote it in place, since the record holds it.
+- Why the bind and the include are in every instance that binds a
+  checkout, the guard on or off: turning the guard on needs no rebuild.
+- Why a host hook file is still set aside: with the bind, a file in the
+  host `hooks/` is one the user added since the first run or one written
+  around the bind, and the guard can't tell which; `guard keep` is the
+  hatch. Only in a git dir with no bind yet (a submodule git dir made
+  after create) did the sandbox write it there for lack of one, so it is
+  also copied into the instance's dir, which the next create binds.
+- Why a git dir's `hooks/` is made by devsandbox: rootful docker makes a
+  missing mount point root-owned in the user's `.git`.
+- Why no mount is built from a path holding `,`, `"`, `=` or a control
+  character: the sandbox names the dirs under `modules/`, and docker's
+  `--mount` lets a repeated key win, so a submodule git dir named
+  `a,source=/home/u/.ssh,target=/x` would bind any host path read-write.
+  Such a git dir gets no bind, told; its name isn't a finding, since
+  nothing the user's git runs comes of it.
+- Why a recorded `hooks` symlink into a bound path gets no bind: the bind
+  would land on the tracked hooks (`.githooks/`) in the container and
+  hide them there; those hooks are the work tree's, which the sandbox
+  writes anyway (*Accepted as open*). One leading outside every bound
+  path keeps the bind where the runtime resolves it.
+- Why the read-only include dir and the hooks dirs are siblings: a
+  runtime that can't bind inside a bound dir can't nest the read-write
+  hooks dir in the read-only bind either, so on Apple `container` they
+  go to `/run/devsandbox/git-hooks.d/<n>` beside `/run/devsandbox/git-hooks`.
+- Why a cap on git dirs given a bind (`MAX_GIT_DIRS`): the sandbox makes
+  submodule git dirs, and one mount each would let it grow the runtime's
+  argv and mount table without bound.
+- Why the hooks dir is keyed by `instance_id`: instances key their
+  on-disk state by id ([Instance id](#instance-id)), so a rename moves
+  nothing; it is the one bind dir outside the config dir that `rm` and
+  `gc` delete, and only at exactly that path.
+- Why no hooks dir under a worker policy: a worker's binds stay under
+  its fleet root, which the data dir isn't; the guard then sets a
+  `core.hooksPath` aside as it would without the instance's dir.
 
 - Why set aside, not refuse: refusing the next `run` or `start`, as
   `host_git` refuses, leaves the sandbox broken until a hand fix; setting
@@ -234,7 +299,7 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   `git_guard::record::Checkout`, `git_guard::fs::Tree`,
   `git_guard::keep::keep`, `git_guard::off`, `commands::run::git::recordable`,
   `git_guard::checks::urls`, `git_guard::lookup::Lookups`,
-  `broker::github::fetch_network`
+  `broker::github::fetch_network`, `git_guard::hooks::Sandbox`
 
 ## One working tree per instance
 

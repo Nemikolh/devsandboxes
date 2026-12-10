@@ -514,6 +514,22 @@ mod tests {
     }
 
     #[test]
+    fn another_instances_hooks_dir_is_refused_and_this_ones_passes() {
+        let base = fixture("hooks");
+        let cfg = base.join("cfg");
+        let hooks = base.join("data/git-hooks");
+        let mut other = instance("web-2", &cfg, &base.join("repo"));
+        other.bind_dirs.push(hooks.join("web-2-id"));
+        let fence = Fence::new(std::slice::from_ref(&cfg), &[("web-2", &other)], None);
+        for source in [s(&hooks), s(&hooks.join("web-2-id")), s(&hooks.join("web-2-id/repo-0123abcd/hooks"))] {
+            let mount = format!("type=bind,source={source},target=/workspaces/repo/.git/hooks");
+            assert_eq!(fence.check_mount(&mount).unwrap_err().fenced, Fenced::Volume("web-2".into()), "{source}");
+        }
+        let own = format!("type=bind,source={},target=/run/devsandbox/git-hooks,readonly", s(&hooks.join("web-id")));
+        assert_eq!(fence.check_mount(&own), Ok(()));
+    }
+
+    #[test]
     fn the_argv_is_checked_up_to_the_image() {
         let base = fixture("argv");
         let cfg = base.join("cfg");

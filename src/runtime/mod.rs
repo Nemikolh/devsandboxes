@@ -262,6 +262,8 @@ pub trait Backend: Send + Sync {
 
     fn supports_file_binds(&self) -> bool;
 
+    fn supports_nested_binds(&self) -> bool;
+
     fn supports_privileged(&self) -> bool;
 
     fn supports_restart_policy(&self) -> bool;

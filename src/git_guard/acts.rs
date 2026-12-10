@@ -4,7 +4,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::checks::{self, Back, ConfigFile, Flag, Item, Pass, Scope};
-use super::fs::{content_of, put_back_item, set_aside_item, Budget, Content, Moved};
+use super::fs::{content_of, put_back_item, replace, set_aside_item, Budget, Content, Moved, Tree};
+use super::hooks::{is_hooks_path, with_hooks_path, Sandbox, KEY};
 use super::lookup::Networks;
 use super::record::Checkout;
 use crate::commands::run::git;
@@ -30,6 +31,8 @@ pub(crate) struct Manifest {
     pub item_mode: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
     #[serde(default, rename = "finding")]
     pub findings: Vec<Flag>,
 }
@@ -41,12 +44,20 @@ pub(crate) struct Ctx<'a> {
     pub now: u64,
     pub budget: &'a Budget,
     pub net: &'a dyn Networks,
+    pub sandbox: Option<&'a Sandbox>,
 }
 
 pub(crate) fn apply(ctx: &Ctx, scope: &Scope, pass: Pass) -> Vec<String> {
     let mut tells = Vec::new();
+    for (file, _) in &pass.moves {
+        match move_key(ctx, scope, file) {
+            Ok(Some(tell)) => tells.push(tell),
+            Ok(None) => {}
+            Err(e) => tells.push(format!("git guard: cannot move `core.hooksPath` out of `{}`: {e:#}", file.display())),
+        }
+    }
     for item in &pass.items {
-        match act(ctx, scope, item, &pass.urls) {
+        match act(ctx, scope, item, &pass.urls, pass.into.get(&item.path).map(PathBuf::as_path)) {
             Ok(Some(tell)) => tells.push(tell),
             Ok(None) => {}
             Err(e) => tells.push(format!("git guard: cannot set aside `{}`: {e:#}", item.path.display())),
@@ -61,7 +72,54 @@ pub(crate) fn apply(ctx: &Ctx, scope: &Scope, pass: Pass) -> Vec<String> {
     tells
 }
 
-fn act(ctx: &Ctx, scope: &Scope, item: &Item, urls: &checks::Context) -> Result<Option<String>> {
+fn move_key(ctx: &Ctx, scope: &Scope, file: &Path) -> Result<Option<String>> {
+    let sandbox = ctx.sandbox.context("the instance has no hooks dir")?;
+    let (root, rel) = scope.root_of(file).context("outside the bound paths")?;
+    let rel = rel.to_str().context("not a UTF-8 path")?;
+    let roots = [root.clone()];
+    let tree = Tree { roots: &roots, budget: &Budget::new(git::MAX_CONFIG) };
+    let (bytes, mode) = tree.read(file, git::MAX_CONFIG).with_context(|| format!("cannot read {}", file.display()))?;
+    let text = String::from_utf8(bytes).context("not UTF-8")?;
+    let entries = git::parse_config(&text).map_err(anyhow::Error::msg)?;
+    let held = |e: &git::Entry| ctx.record.holds_key(file, KEY, e.value.as_deref());
+    let Some(last) = entries.iter().rfind(|e| is_hooks_path(e)) else { return Ok(None) };
+    let moved = last.value.clone().filter(|_| !held(last));
+    let mut kept = git::without_entries(&text, |e| is_hooks_path(e) && !held(e)).map_err(anyhow::Error::msg)?;
+    let remains = git::parse_config(&kept).map_err(anyhow::Error::msg)?.iter().any(is_hooks_path);
+    let recorded = ctx.record.keys.iter().rfind(|k| k.file == file && k.key == KEY).and_then(|k| k.value.clone());
+    if let (false, Some(recorded)) = (remains, recorded) {
+        kept = with_hooks_path(&kept, &recorded);
+    }
+    if kept == text {
+        return Ok(None);
+    }
+    let into = moved.as_deref().map(|value| sandbox.move_hooks_path(file, value)).transpose()?;
+    replace(&root, rel, kept.as_bytes(), mode).with_context(|| format!("cannot write {}", file.display()))?;
+    let Some(value) = moved else { return Ok(None) };
+    let id = crate::broker::asks::fresh_id("G-").map_err(anyhow::Error::msg)?;
+    let dir = ctx.dir.join(&id);
+    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let manifest = Manifest {
+        id: id.clone(),
+        instance: ctx.instance.to_string(),
+        checkout: scope.common.clone(),
+        root,
+        path: file.to_path_buf(),
+        time: crate::inbox::rfc3339(ctx.now),
+        put_back: format!("it without `core.hooksPath`, moved into the sandbox's own `{}`", into.unwrap_or_default()),
+        put_back_hash: None,
+        item_hash: None,
+        item_mode: None,
+        removed: None,
+        moved: true,
+        findings: vec![Flag::Key { key: KEY.into(), value: Some(value) }],
+    };
+    let text = toml::to_string_pretty(&manifest).context("cannot serialize the set-aside manifest")?;
+    std::fs::write(dir.join(MANIFEST), text).with_context(|| format!("cannot write {}", dir.join(MANIFEST).display()))?;
+    Ok(Some(tell(&manifest, &dir)))
+}
+
+fn act(ctx: &Ctx, scope: &Scope, item: &Item, urls: &checks::Context, into: Option<&Path>) -> Result<Option<String>> {
     let (root, rel) = scope.root_of(&item.path).context("outside the bound paths")?;
     let rel = rel.to_str().context("not a UTF-8 path")?;
     let id = crate::broker::asks::fresh_id("G-").map_err(anyhow::Error::msg)?;
@@ -159,15 +217,36 @@ fn act(ctx: &Ctx, scope: &Scope, item: &Item, urls: &checks::Context) -> Result<
             Moved::Removed(why) => Some(why),
             _ => None,
         },
+        moved: false,
         findings: item.flags.clone(),
     };
     let text = toml::to_string_pretty(&manifest).context("cannot serialize the set-aside manifest")?;
     std::fs::write(dir.join(MANIFEST), text).with_context(|| format!("cannot write {}", dir.join(MANIFEST).display()))?;
-    Ok(Some(tell(&manifest, &dir)))
+    let told = tell(&manifest, &dir);
+    let (Some(gitdir), Some(sandbox), Some(Content::File(bytes, mode))) = (into, ctx.sandbox, &content) else {
+        return Ok(Some(told));
+    };
+    let hook = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(Some(match sandbox.take_hook(gitdir, ctx.record, &hook, bytes, *mode) {
+        Ok(_) => format!("{told}; its git dir has no bind of the sandbox's own hooks dir yet, so it is copied there too and runs in the sandbox"),
+        Err(e) => format!("{told}; cannot copy it into the sandbox's own hooks dir: {e:#}"),
+    }))
 }
 
 pub(crate) fn tell(m: &Manifest, dir: &Path) -> String {
     let findings: Vec<String> = m.findings.iter().map(ToString::to_string).collect();
+    if m.moved {
+        return format!(
+            "git guard moved {} out of `{}` ({}, instance `{}`, {}) into the sandbox's own git config: its hooks run in \
+             the sandbox, not in your host git; `devsandbox guard keep {}` puts it back in your checkout",
+            findings.join("; "),
+            m.path.display(),
+            m.id,
+            m.instance,
+            m.time,
+            m.id
+        );
+    }
     let kept = match (&m.removed, &m.item_hash) {
         (Some(why), _) => format!("removed: {why}; `devsandbox guard keep {}` records it as yours", m.id),
         (None, Some(_)) => format!("kept in {}; `devsandbox guard keep {}` puts it back", dir.display(), m.id),

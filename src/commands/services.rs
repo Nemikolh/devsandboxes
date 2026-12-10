@@ -885,7 +885,7 @@ fn gc_bind_dirs_at(
     confirm: impl Fn(&str) -> Result<bool>,
     reload: impl Fn() -> Result<State>,
 ) -> Result<()> {
-    use super::rm::{inspect_bind_dir, remove_bind_dir, BindDir};
+    use super::rm::{inspect_bind_dir, own_hooks_dir, remove_bind_dir, BindDir};
     let root = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let (mut gone, mut refused) = (Vec::new(), Vec::new());
     for entry in crate::bind_dirs::Record::load_at(record)?.entries {
@@ -894,7 +894,8 @@ fn gc_bind_dirs_at(
         }
         let entry_root = entry.root.canonicalize().ok();
         let path = &entry.path;
-        match inspect_bind_dir(path, Some(&root)) {
+        let hooks = own_hooks_dir(record, &entry.instance_id);
+        match inspect_bind_dir(path, Some(&root), hooks.as_deref()) {
             BindDir::Gone if entry_root.is_some() => {
                 gone.push(entry.path);
                 continue;
@@ -921,7 +922,7 @@ fn gc_bind_dirs_at(
         if !crate::bind_dirs::orphaned(&entry, &reload()?) {
             continue;
         }
-        if remove_bind_dir(path, Some(&root), |_| println!("removed bind dir {}", path.display())) {
+        if remove_bind_dir(path, Some(&root), hooks.as_deref(), |_| println!("removed bind dir {}", path.display())) {
             gone.push(entry.path);
         }
     }
@@ -1430,6 +1431,29 @@ image = "node"
         assert!(!claude.join("declined").exists());
         assert!(claude.join("held").is_dir() && outside.join("victim").is_dir() && outside.join("inner").is_dir());
         assert!(claude.join("raced/tok").is_file() && claude.join("foreign/tok").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_reaps_an_orphans_own_hooks_dir_in_the_data_dir_and_nothing_else_there() {
+        let base = std::env::temp_dir().join(format!("dsv-gc-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (cfg, data) = (base.join("cfg"), base.join("data"));
+        std::fs::create_dir_all(&cfg).unwrap();
+        for id in ["gone-id", "other-id"] {
+            std::fs::create_dir_all(data.join("git-hooks").join(id).join("x/hooks")).unwrap();
+        }
+        let (cfg, data) = (cfg.canonicalize().unwrap(), data.canonicalize().unwrap());
+        let record = data.join("bind-dirs.toml");
+        let hooks = data.join("git-hooks");
+        crate::bind_dirs::add_at(&record, &cfg, "gone", "gone-id", &[hooks.join("gone-id")]).unwrap();
+        crate::bind_dirs::add_at(&record, &cfg, "liar", "liar-id", &[hooks.join("other-id"), hooks.clone()]).unwrap();
+
+        gc_bind_dirs_at(&record, &cfg, &State::default(), true, |_| Ok(true), || Ok(State::default())).unwrap();
+        assert!(!hooks.join("gone-id").exists(), "its own hooks dir is reaped");
+        assert!(hooks.join("other-id/x/hooks").is_dir(), "another id's is not its own");
+        let left: Vec<_> = crate::bind_dirs::Record::load_at(&record).unwrap().entries.into_iter().map(|e| e.path).collect();
+        assert_eq!(left, [hooks.join("other-id"), hooks.clone()]);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

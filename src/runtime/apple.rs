@@ -285,6 +285,10 @@ impl Backend for AppleContainer {
         false
     }
 
+    fn supports_nested_binds(&self) -> bool {
+        false
+    }
+
     fn supports_privileged(&self) -> bool {
         false
     }

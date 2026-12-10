@@ -777,6 +777,22 @@ mod tests {
     }
 
     #[test]
+    fn a_hooks_bind_comes_after_the_folder_bind_it_sits_inside() {
+        let mut mounts = vec![
+            "type=bind,source=/data/git-hooks/id/lib-1/hooks,target=/workspaces/lib/.git/hooks".to_string(),
+            "type=bind,source=/data/git-hooks/id,target=/run/devsandbox/git-hooks,readonly".to_string(),
+            "type=bind,source=/data/git-hooks/id/lib-1/hooks,target=/run/devsandbox/git-hooks/lib-1/hooks".to_string(),
+            "type=bind,source=/home/u/lib,target=/workspaces/lib".to_string(),
+        ];
+        sort_parents_first(&mut mounts);
+        let targets: Vec<_> = mounts.iter().map(|m| parse_shorthand(m).unwrap().2).collect();
+        assert_eq!(
+            targets,
+            ["/workspaces/lib", "/run/devsandbox/git-hooks", "/workspaces/lib/.git/hooks", "/run/devsandbox/git-hooks/lib-1/hooks"]
+        );
+    }
+
+    #[test]
     fn last_wins_by_target_keeps_nested_targets() {
         let mounts = vec![
             feature_mount("bind", Some("/s/zidane"), "/root/.zidane"),

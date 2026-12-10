@@ -607,6 +607,15 @@ pub(crate) fn materialize(
     for bind in guarded.iter().filter(|b| b.off) {
         notes::warn(crate::git_guard::off_warning(bind.base));
     }
+    let hook_sites: Vec<_> =
+        std::iter::once(crate::git_guard::hooks::Site { base: folder, worktree: worktree.as_deref(), target: &workspace })
+            .chain(folder_mounts.iter().map(|fm| crate::git_guard::hooks::Site {
+                base: &fm.base,
+                worktree: fm.worktree.as_deref(),
+                target: &fm.target,
+            }))
+            .collect();
+    let sees_git = crate::git_guard::hooks::sees_git(&hook_sites);
     if let Some(wt) = &worktree {
         lock_worktree(folder, wt);
     }
@@ -689,6 +698,13 @@ pub(crate) fn materialize(
     created_dirs.extend(feature.bind_dirs);
     instance_bind_targets.extend(feature.instance_binds);
     preexisting_binds.extend(feature.preexisting);
+    let hooks_dir = match (sees_git, &policy) {
+        (true, None) => crate::git_guard::hooks::make_instance_dir(instance_id)
+            .map_err(|e| notes::warn(format_args!("git guard: no hooks dir of the sandbox's own: {e:#}")))
+            .ok(),
+        _ => None,
+    };
+    created_dirs.extend(hooks_dir.clone());
     let previous = state.instances.get(instance);
     let volumes = merge_volumes(previous.map(|i| i.volumes.as_slice()).unwrap_or_default(), instance_volumes);
     let bind_dirs = merge_volumes(previous.map(|i| i.bind_dirs.as_slice()).unwrap_or_default(), created_dirs);
@@ -702,7 +718,9 @@ pub(crate) fn materialize(
     if let Err(e) = recorded {
         notes::warn(format_args!("{e:#}"));
     }
-    let (own_volumes, own_dirs) = (volumes.clone(), bind_dirs.clone());
+    let own_dirs: Vec<PathBuf> = bind_dirs.iter().filter(|d| Some(*d) != hooks_dir.as_ref()).cloned().collect();
+    let own_volumes = volumes.clone();
+    let sandbox_hooks = hooks_dir.and_then(|dir| crate::git_guard::hooks::Sandbox::existing(dir, &hook_sites, false));
     sort_parents_first(&mut mounts);
     let (privileged, warnings) = privileged_decision(
         props.privileged == Some(true),
@@ -781,7 +799,13 @@ pub(crate) fn materialize(
         ssh_auth_sock = None;
     }
     let github = crate::git_guard::Github::of(&github_repos, props.access.as_ref(), profile.as_deref());
-    crate::git_guard::guard(instance, &guarded, &github);
+    crate::git_guard::guard(instance, &guarded, &github, sandbox_hooks.as_ref());
+    if let Some(sandbox) = &sandbox_hooks {
+        let (hooks_mounts, warnings) = crate::git_guard::hooks::mounts(sandbox);
+        warnings.into_iter().for_each(notes::warn);
+        mounts.extend(hooks_mounts);
+        sort_parents_first(&mut mounts);
+    }
     tracker.enter(Phase::Creating)?;
     run_container(
         dir,
@@ -803,7 +827,7 @@ pub(crate) fn materialize(
         &plan,
         seccomp.as_deref(),
     )?;
-    let after_lifecycle = crate::git_guard::After::new(instance, &guarded, &github);
+    let after_lifecycle = crate::git_guard::After::new(instance, &guarded, &github, sandbox_hooks.as_ref());
     let container = container_name.clone();
     backend().connect_networks(&container, &networks)?;
     backend().wire_service_dns(&container, &endpoints)?;
@@ -825,6 +849,9 @@ pub(crate) fn materialize(
     }
     #[cfg(unix)]
     claims::install_git_config(&container, &wired.git);
+    if let Some(why) = sandbox_hooks.as_ref().and_then(|_| crate::git_guard::hooks::install(&container)) {
+        notes::warn(why);
+    }
     let mut home = None;
     let volume_targets = identity::volume_targets(&mounts);
     let socket_gid = identity::socket_gid(plan.mode, &mounts);
@@ -2877,6 +2904,78 @@ mod tests {
                 "{warnings:#?}"
             );
             assert!(!warnings.iter().any(|w| w.contains("remote `origin`") || w.contains("has no")), "{warnings:#?}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test_utils::docker_test]
+    fn the_sandboxs_hooks_stay_in_it_and_a_moved_hooks_path_runs_there_with_docker() -> Result<(), String> {
+        isolated("hooks_child")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_child() {
+        let Some(root) = isolated_root("hooks_child") else { return };
+        let (repo, other, cfg) = (root.join("repo"), root.join("other"), root.join("cfg"));
+        for dir in [&repo, &other, &cfg] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&other, &["init", "-q", "-b", "main"]);
+        std::fs::remove_dir_all(other.join(".git/hooks")).unwrap();
+        let shared = root.join("shared-hooks");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::os::unix::fs::symlink(&shared, other.join(".git/hooks")).unwrap();
+        let name = format!("hooks-{}", std::process::id());
+        std::fs::write(cfg.join("Dockerfile"), "FROM alpine:3.20\nRUN apk add --no-cache git\n").unwrap();
+        std::fs::write(
+            cfg.join(CONFIG_FILE),
+            format!(
+                "[sandbox.{name}]\nfolder = \"../repo\"\nbuild.dockerfile = \"Dockerfile\"\n\
+                 folders = {{ \"/workspaces/other\" = \"../other\" }}\n"
+            ),
+        )
+        .unwrap();
+        let project = services::project_id(&cfg).unwrap();
+        let container = format!("{NAME_PREFIX}{name}");
+        let image = image::sandbox_image(&project, &name);
+        let cleanup = || {
+            crate::commands::rm::remove_container(&container, &project, &name);
+            let _ = backend().output_quiet(&["rmi", "-f", &image]);
+        };
+        crate::test_support::with_cleanup(cleanup, || {
+            run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
+            let state = State::load().unwrap();
+            let info = state.instances.get(&name).expect("instance recorded");
+            let hooks = crate::git_guard::hooks::instance_dir(&info.instance_id).unwrap().canonicalize().unwrap();
+            assert!(info.bind_dirs.contains(&hooks), "{:?}", info.bind_dirs);
+            let (git, other_git) = (repo.join(".git").canonicalize().unwrap(), other.join(".git").canonicalize().unwrap());
+            let n = crate::git_guard::hooks::name(&git);
+            let sh = |script: &str| {
+                let out = crate::test_support::runtime_cmd().args(["exec", "-u", "root", &container, "sh", "-c", script]).output().unwrap();
+                format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+            };
+            let git_in = "git -c safe.directory='*' -C /workspaces/repo";
+
+            sh("printf '#!/bin/sh\\n' > /workspaces/repo/.git/hooks/pre-commit; echo x > /workspaces/other/.git/hooks/h");
+            assert!(!git.join("hooks/pre-commit").exists(), "the host .git/hooks is untouched");
+            assert!(hooks.join(&n).join("hooks/pre-commit").is_file(), "it lands in the instance's dir");
+            assert!(!shared.join("h").exists(), "a recorded hooks symlink is bound where it points in the container");
+            assert!(hooks.join(crate::git_guard::hooks::name(&other_git)).join("hooks/h").is_file());
+
+            let out = sh(&format!("{git_in} config core.hooksPath x && echo set"));
+            assert!(out.contains("set"), "{out}");
+            assert!(std::fs::read_to_string(git.join("config")).unwrap().to_lowercase().contains("hookspath"));
+            crate::git_guard::guard_instance(&name, info);
+            assert!(!std::fs::read_to_string(git.join("config")).unwrap().to_lowercase().contains("hookspath"), "moved out");
+            let out = sh(&format!("{git_in} config --show-origin core.hooksPath"));
+            assert_eq!(out.trim(), format!("file:/run/devsandbox/git-hooks/{n}.config\tx"));
+
+            let out = sh("mv /workspaces/repo/.git/hooks /workspaces/repo/.git/hooks2 2>&1; echo rename=$?");
+            assert!(!out.contains("rename=0"), "{out}");
+            assert!(git.join("hooks").is_dir() && !git.join("hooks2").exists());
         });
     }
 

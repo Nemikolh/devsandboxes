@@ -496,7 +496,7 @@ mod tests {
             let err = g.check_argv(&argv(&["build", "-t", "t", &source])).unwrap_err();
             assert_eq!(err.what, "build context", "{source}");
         }
-        for ok in ["git-guard.toml.bak", "git-guard-old", "git-hooks"] {
+        for ok in ["git-guard.toml.bak", "git-guard-old", "git-hooks", "git-hooks/web-id", "git-hooks/web-id/repo-0123abcd/hooks"] {
             let path = data.join(ok).display().to_string();
             assert_eq!(g.check_argv(&run(&["-v", &format!("{path}:/g")])), Ok(()), "{ok}");
         }

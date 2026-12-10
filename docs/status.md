@@ -48,9 +48,9 @@ limitation means editing this file in the same commit.
   the index read) set aside at `run`, `start`, `stop` and `rm`, last good
   copies put back, told in their output; the hatches (`guard ls`,
   `guard keep <id>`, `git-guard = false`) and `host_git` passing what the
-  record holds in classes (a) to (c); a `core.hooksPath` and hook files
-  are set aside, not yet moved into the sandbox. Next: the hooks bind,
-  the daemon's watch.
+  record holds in classes (a) to (c); the sandbox's own hooks dir bound
+  over each git dir's `hooks/`, and a `core.hooksPath` moved into its own
+  git config. Next: the daemon's watch.
   → [plan](plans/active/git-guard.md); [mounts](architecture/instances/mounts-and-state.md#git-guard)
 
 
@@ -454,11 +454,27 @@ is frozen: no new work on it.
   it names; and `.gitmodules`, whose URL `git submodule update --init`
   fetches before the guard sees it in your config. It will also act
   moments after the write while the daemon runs, and a newly found path
-  is one more check. Hooks the sandbox sets are set aside for now, and
-  will stay in it (a manager's `.git/hooks` shims in the instance's own
-  hooks dir bound over `.git/hooks`, husky's `core.hooksPath` moved into
-  the instance's own git config), so your host git doesn't run them;
-  hooks you had before the first `run` stay, and what they run from the
+  is one more check. Hooks the sandbox sets stay in it (a manager's
+  `.git/hooks` shims in the instance's own hooks dir bound over
+  `.git/hooks`, husky's `core.hooksPath` moved into the instance's own git
+  config), so your host git doesn't run them, but a git in the sandbox
+  that doesn't read `/etc/gitconfig` (nix, conda, `GIT_CONFIG_NOSYSTEM`)
+  or an image whose `/etc` isn't writable runs no moved `core.hooksPath`;
+  on Apple `container` the hooks dir is bound at
+  `/run/devsandbox/git-hooks.d/<n>` behind a `core.hooksPath` (so
+  `pre-commit install` refuses there), which is unverified; under a
+  worker policy there is no hooks dir, so hooks the sandbox sets are set
+  aside as before, and so are those of a git dir whose path a mount spec
+  can't carry and of the git dirs past the first 64; a recorded `hooks`
+  symlink into a bound path (`.git/hooks -> ../.githooks`) gets no bind,
+  so the sandbox writes the hooks there as it writes the work tree; a
+  hook in a submodule git dir
+  made after create is copied into the instance's dir only once the
+  container exists, so one written before a `rebuild`'s create is only
+  set aside. A checkout first given LFS in the sandbox pushes no LFS
+  objects from the host until `git lfs install` there and `guard keep`,
+  and a hook manager's hooks on the host are yours to install there.
+  Hooks you had before the first `run` stay, and what they run from the
   work tree, drivers your own config defines, `.envrc`, editor settings
   and build scripts stay code the sandbox can write and you run. Only a
   clone (step 2, opt-in, the intended default) keeps your `.git` out of

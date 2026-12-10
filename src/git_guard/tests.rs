@@ -392,7 +392,7 @@ fn after_the_read_budget_is_spent_nothing_the_record_holds_is_set_aside() {
     }
     std::fs::write(git.join("hooks/post-checkout"), "#!/bin/sh\nplanted\n").unwrap();
 
-    let tells = guard_within(&d.record, &d.dir, "web", &binds, Some(&[]), 3, config.len() as u64 + 2 * 403 + 5, &lookup::Offline::default());
+    let tells = guard_within(&d.record, &d.dir, "web", &binds, Some(&[]), 3, config.len() as u64 + 2 * 403 + 5, &lookup::Offline::default(), None);
     assert_eq!(tells.len(), 3, "{tells:?}");
     assert!(tells.iter().any(|t| t.contains("did not read") && t.contains(fs::SPENT)), "a spent budget holds the index read back: {tells:?}");
     assert!(tells.iter().any(|t| t.contains("hook `post-checkout` (not in the record)") && t.contains("(G-")), "{tells:?}");
@@ -427,7 +427,7 @@ fn a_config_rewritten_between_the_check_and_the_move_lists_what_was_taken() {
     git_in(&base, &["config", "core.sshCommand", "pwn"]);
 
     let copies = fs::Budget::new(fs::COPY_BUDGET);
-    let ctx = acts::Ctx { record: &held, dir: &d.dir.join(checkout_name(&git)), instance: "web", now: 3, budget: &copies, net: &lookup::Offline::default() };
+    let ctx = acts::Ctx { record: &held, dir: &d.dir.join(checkout_name(&git)), instance: "web", now: 3, budget: &copies, net: &lookup::Offline::default(), sandbox: None };
     let tells = no_waits(acts::apply(&ctx, &scope, pass));
     assert!(tells.len() == 1 && tells[0].contains("core.sshcommand = pwn") && tells[0].contains("core.fsmonitor"), "{tells:?}");
     let (_, m) = &set_aside(&d, &git)[0];

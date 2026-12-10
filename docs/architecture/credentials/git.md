@@ -91,6 +91,16 @@ CA's install. An `/etc` that isn't writable, or any failure, is a
 warning. In system scope the reset only drops helpers read before it;
 the command scope above is what drops the user's.
 
+Beside it, in every instance that binds a checkout whether or not it has
+a claim, `/etc/gitconfig` includes `/run/devsandbox/git-hooks/config`
+(`git_guard::hooks::SYSTEM_SCRIPT`, run by `git_guard::hooks::install` at
+create, as root over exec, after the system copy; the same warning on an
+`/etc` that isn't writable): the instance's read-only include of the
+`core.hooksPath` values the git guard moves out of the checkout's config
+([git guard](../instances/mounts-and-state.md#git-guard), *Hooks*). It
+ranks below the repo's own config and the container user's
+`~/.gitconfig`.
+
 ## The credential helper
 
 `devsbd credential <get|store|erase>` speaks git's credential-helper

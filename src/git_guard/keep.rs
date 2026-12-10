@@ -4,7 +4,8 @@ use anyhow::{bail, Context, Result};
 
 use super::acts::{Manifest, ITEM, LAST, MANIFEST};
 use super::checks::{hash, Back, ConfigFile, Flag, Item};
-use super::fs::{content_of, restore_item, Budget, Content, Kind, Tree, MAX_ITEM};
+use super::fs::{content_of, put_back_item, replace, restore_item, Budget, Content, Kind, Tree, MAX_ITEM};
+use super::hooks::{hooks_path_config, with_hooks_path, KEY};
 use super::record::Record;
 
 pub(crate) struct Listed {
@@ -14,7 +15,7 @@ pub(crate) struct Listed {
 
 impl Listed {
     pub(crate) fn kept(&self) -> Option<PathBuf> {
-        self.manifest.removed.is_none().then(|| self.dir.join(ITEM))
+        (self.manifest.removed.is_none() && !self.manifest.moved).then(|| self.dir.join(ITEM))
     }
 }
 
@@ -103,6 +104,13 @@ pub(super) fn keep_at(record: &Path, dir: &Path, id: &str) -> Result<Kept> {
         };
         let roots = [manifest.root.clone()];
         let tree = Tree { roots: &roots, budget: &Budget::new(MAX_ITEM) };
+        let key_back = match manifest.moved {
+            true => {
+                key_back(&tree, &manifest, rel).with_context(|| format!("cannot put it back in {}", manifest.path.display()))?;
+                true
+            }
+            false => false,
+        };
         if let Some(content) = &content {
             let replace = vacant(&tree, &manifest, &item)?;
             restore_item(&manifest.root, rel, content, replace)
@@ -122,13 +130,31 @@ pub(super) fn keep_at(record: &Path, dir: &Path, id: &str) -> Result<Kept> {
             let list = if checkout.holds(&manifest.path, kept) { &mut held } else { &mut unheld };
             list.push(found.clone());
         }
-        Ok((content.is_some(), held, unheld))
+        Ok((content.is_some() || key_back, held, unheld))
     })??;
     let by_hand = (present && !restored).then(|| item.clone());
     if by_hand.is_none() {
         std::fs::remove_dir_all(&at).with_context(|| format!("cannot remove {}", at.display()))?;
     }
     Ok(Kept { manifest, restored, by_hand, held, unheld })
+}
+
+fn key_back(tree: &Tree, manifest: &Manifest, rel: &str) -> Result<()> {
+    let mut values = manifest.findings.iter().filter_map(|f| match f {
+        Flag::Key { key, value: Some(value) } if key == KEY => Some(value),
+        _ => None,
+    });
+    let Some(value) = values.next_back() else { return Ok(()) };
+    match tree.read(&manifest.path, crate::commands::run::git::MAX_CONFIG) {
+        Ok((bytes, mode)) => {
+            let text = String::from_utf8(bytes).context("not UTF-8")?;
+            replace(&manifest.root, rel, with_hooks_path(&text, value).as_bytes(), mode)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            put_back_item(&manifest.root, rel, hooks_path_config(value).as_bytes(), 0o644).map(drop)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn verified(item: &Path, want: &str, mode: Option<u32>) -> Result<Content> {

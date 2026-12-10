@@ -71,7 +71,7 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
             Err(e) => eprintln!("warning: cannot remove volume `{volume}`: {e:#}"),
         }
     }
-    remove_bind_dirs(&bind_dirs, config_dir.as_deref(), |m| println!("{m}"));
+    remove_bind_dirs(&bind_dirs, config_dir.as_deref(), &instance_id, |m| println!("{m}"));
 
     if let Some(link) = crate::commands::run::ssh_agent_link_path(&instance_id) {
         let _ = std::fs::remove_file(link);
@@ -120,14 +120,24 @@ pub(crate) fn remove_container(container: &str, project: &str, instance_id: &str
     }
 }
 
-pub(crate) fn remove_bind_dirs(dirs: &[PathBuf], config_dir: Option<&Path>, say: impl Fn(String)) {
-    remove_recorded_bind_dirs(crate::bind_dirs::Record::path(), dirs, config_dir, say);
+pub(crate) fn remove_bind_dirs(dirs: &[PathBuf], config_dir: Option<&Path>, instance_id: &str, say: impl Fn(String)) {
+    remove_recorded_bind_dirs(crate::bind_dirs::Record::path(), dirs, config_dir, instance_id, say);
 }
 
-fn remove_recorded_bind_dirs(record: Result<PathBuf>, dirs: &[PathBuf], config_dir: Option<&Path>, say: impl Fn(String)) {
+fn remove_recorded_bind_dirs(
+    record: Result<PathBuf>,
+    dirs: &[PathBuf],
+    config_dir: Option<&Path>,
+    instance_id: &str,
+    say: impl Fn(String),
+) {
     let config_dir = config_dir.and_then(|d| d.canonicalize().ok());
-    let gone: Vec<PathBuf> =
-        dirs.iter().filter(|dir| remove_bind_dir(dir, config_dir.as_deref(), &say)).cloned().collect();
+    let hooks = record.as_ref().ok().and_then(|r| own_hooks_dir(r, instance_id));
+    let gone: Vec<PathBuf> = dirs
+        .iter()
+        .filter(|dir| remove_bind_dir(dir, config_dir.as_deref(), hooks.as_deref(), &say))
+        .cloned()
+        .collect();
     if let Err(e) = record.and_then(|path| crate::bind_dirs::forget_at(&path, &gone)) {
         eprintln!("warning: {e:#}");
     }
@@ -163,21 +173,26 @@ impl Refusal {
     }
 }
 
-pub(crate) fn inspect_bind_dir(dir: &Path, config_dir: Option<&Path>) -> BindDir {
+pub(crate) fn own_hooks_dir(bind_record: &Path, instance_id: &str) -> Option<PathBuf> {
+    let data = bind_record.parent()?.canonicalize().ok()?;
+    Some(crate::git_guard::hooks::dir_in(&data, instance_id))
+}
+
+pub(crate) fn inspect_bind_dir(dir: &Path, config_dir: Option<&Path>, hooks: Option<&Path>) -> BindDir {
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BindDir::Gone,
         Err(e) => return BindDir::Unreadable(e),
     };
     let canonical = dir.canonicalize().ok();
-    match bind_dir_refusal(dir, canonical.as_deref(), config_dir, meta.file_type().is_symlink()) {
+    match bind_dir_refusal(dir, canonical.as_deref(), config_dir, hooks, meta.file_type().is_symlink()) {
         Some(why) => BindDir::Refused(why),
         None => BindDir::Removable { is_dir: meta.is_dir() },
     }
 }
 
-pub(crate) fn remove_bind_dir(dir: &Path, config_dir: Option<&Path>, say: impl Fn(String)) -> bool {
-    match inspect_bind_dir(dir, config_dir) {
+pub(crate) fn remove_bind_dir(dir: &Path, config_dir: Option<&Path>, hooks: Option<&Path>, say: impl Fn(String)) -> bool {
+    match inspect_bind_dir(dir, config_dir, hooks) {
         BindDir::Gone => true,
         BindDir::Unreadable(e) => {
             eprintln!("warning: cannot remove `{}`: {e}", dir.display());
@@ -207,17 +222,20 @@ fn bind_dir_refusal(
     recorded: &Path,
     canonical: Option<&Path>,
     config_dir: Option<&Path>,
+    hooks: Option<&Path>,
     is_symlink: bool,
 ) -> Option<Refusal> {
-    let Some(config_dir) = config_dir else {
+    let own_hooks = hooks == Some(recorded);
+    if config_dir.is_none() && !own_hooks {
         return Some(Refusal::NoConfigDir);
-    };
+    }
     if is_symlink {
         return Some(Refusal::Symlink);
     }
     if canonical != Some(recorded) {
         return Some(Refusal::Moved);
     }
+    let config_dir = config_dir.filter(|_| !own_hooks)?;
     if !recorded.starts_with(config_dir) || recorded == config_dir || recorded == config_dir.join("shared-volumes") {
         return Some(Refusal::Outside);
     }
@@ -507,16 +525,36 @@ mod tests {
     fn bind_dir_refusal_keeps_deletes_inside_the_config_dir() {
         let cfg = Path::new("/cfg");
         let ok = Path::new("/cfg/shared-volumes/z/web");
-        assert_eq!(bind_dir_refusal(ok, Some(ok), Some(cfg), false), None);
-        assert!(bind_dir_refusal(ok, Some(ok), None, false).is_some(), "no config dir");
-        assert!(bind_dir_refusal(ok, Some(ok), Some(cfg), true).is_some(), "symlink");
+        assert_eq!(bind_dir_refusal(ok, Some(ok), Some(cfg), None, false), None);
+        assert!(bind_dir_refusal(ok, Some(ok), None, None, false).is_some(), "no config dir");
+        assert!(bind_dir_refusal(ok, Some(ok), Some(cfg), None, true).is_some(), "symlink");
         let moved = Path::new("/home/u/web");
-        assert!(bind_dir_refusal(ok, Some(moved), Some(cfg), false).is_some(), "symlink on the way");
-        assert!(bind_dir_refusal(ok, None, Some(cfg), false).is_some());
+        assert!(bind_dir_refusal(ok, Some(moved), Some(cfg), None, false).is_some(), "symlink on the way");
+        assert!(bind_dir_refusal(ok, None, Some(cfg), None, false).is_some());
         for p in ["/etc/web", "/cfg", "/cfg/shared-volumes", "/cfgx/web", "rel/web"] {
             let p = Path::new(p);
-            assert!(bind_dir_refusal(p, Some(p), Some(cfg), false).is_some(), "{}", p.display());
+            assert!(bind_dir_refusal(p, Some(p), Some(cfg), None, false).is_some(), "{}", p.display());
         }
+    }
+
+    #[test]
+    fn the_instances_own_hooks_dir_is_the_one_bind_dir_outside_the_config_dir_it_deletes() {
+        let cfg = Path::new("/cfg");
+        let own = Path::new("/data/devsandbox/git-hooks/web-id");
+        assert_eq!(bind_dir_refusal(own, Some(own), Some(cfg), Some(own), false), None);
+        assert_eq!(bind_dir_refusal(own, Some(own), None, Some(own), false), None, "no config dir needed");
+        assert_eq!(bind_dir_refusal(own, Some(own), Some(cfg), Some(own), true), Some(Refusal::Symlink));
+        let moved = Path::new("/elsewhere");
+        assert_eq!(bind_dir_refusal(own, Some(moved), Some(cfg), Some(own), false), Some(Refusal::Moved));
+        for p in ["/data/devsandbox/git-hooks", "/data/devsandbox/git-hooks/other", "/data/devsandbox/git-hooks/web-id/x", "/data/devsandbox"] {
+            let p = Path::new(p);
+            assert_eq!(bind_dir_refusal(p, Some(p), Some(cfg), Some(own), false), Some(Refusal::Outside), "{}", p.display());
+        }
+        let record = std::env::temp_dir().join(format!("devsandbox-rmhooks-{}", std::process::id()));
+        std::fs::create_dir_all(&record).unwrap();
+        let data = record.canonicalize().unwrap();
+        assert_eq!(own_hooks_dir(&record.join("bind-dirs.toml"), "web-id"), Some(data.join("git-hooks/web-id")));
+        std::fs::remove_dir_all(&record).unwrap();
     }
 
     #[cfg(unix)]
@@ -555,7 +593,7 @@ mod tests {
         tracked.push(sv.join("other-instance"));
         crate::bind_dirs::add_at(&record, &cfg, "web", "web", &tracked).unwrap();
         let said = std::cell::RefCell::new(Vec::new());
-        remove_recorded_bind_dirs(Ok(record.clone()), &dirs, Some(&cfg), |m| said.borrow_mut().push(m));
+        remove_recorded_bind_dirs(Ok(record.clone()), &dirs, Some(&cfg), "web", |m| said.borrow_mut().push(m));
         assert!(!sv.join("z/web").exists() && !sv.join("web.json").exists());
         assert!(sv.join("z").is_dir(), "only the recorded path goes");
         assert!(outside.join("keep").is_file() && outside.join("inner").is_dir());
