@@ -14,7 +14,9 @@ Code: `src/commands/run/worktree.rs` (`create_worktree`,
 `needs_worktree`, `folder_owned`, `folder_directly_mounted`,
 `merge_folder_mounts`), `src/commands/run/mod.rs` (`base_in_use`,
 `prepare_worktree`, `worktree_branch`, `link_store`, `gc_keeps_worktrees_env`),
-`src/commands/rm.rs` (`branch_plan`, `branch_action`, `remove_or_prune`).
+`src/commands/rm.rs` (`branch_plan`, `branch_action`, `remove_or_prune`,
+`clones_left`), `src/commands/run/clone.rs` (`path`, `ensure`),
+`src/serve/fleet/code/repo.rs` (`copy_checkout`).
 Config fields: [config-toml-spec](../../../skills/config-toml-spec/SKILL.md).
 
 All host git runs through `host_git`, which refuses repos whose config could
@@ -50,6 +52,64 @@ The worktree's `.git` file points at `<base>/.git/worktrees/<id>` by absolute
 host path, so the base repo's whole `.git` is bind-mounted read-write at the
 identical path (`git_companion_mount`); commits land in the shared object
 store.
+
+## Clones
+
+`checkout = "clone"` (on the sandbox for its `folder`, or on a `folders`
+entry, which wins for it) keeps the checkout's `.git` out of the sandbox
+([why](decisions.md#a-clone-per-checkout)): the instance binds a clone
+devsandbox keeps at `<config dir>/.worktrees/<basename>-<hash8>.clone/<basename>`
+(`commands::run::clone::path`: the hash of the canonical checkout path;
+the basename kept, so `workspaceFolder`'s default is a bind's), never the
+checkout. `Instance.base_folder` and `folder` (a `folders` record's
+`base`) name the clone, so what reads them (`base_in_use`, `folder_owned`,
+`binds::Fence`, the git guard, the hooks bind, `rm`) takes the clone for
+the instance's base and a clone instance never reserves the checkout;
+`Instance.checkout` (`FolderMount.checkout`) names the checkout it was
+seeded from. `${localWorkspaceFolder}` stays the configured `folder`, the
+checkout; the fence refuses a bind covering a checkout the instance
+clones or reaching into its `.git`
+([mounts and state](mounts-and-state.md#what-no-bind-may-reach)). A
+sandbox on a clone owns no checkout (`folder_owned` skips it).
+
+- **Seed** (`clone::ensure_at`: in `run` and `materialize`, so `rebuild`
+  too, for the `folder`; in `materialize` for a `folders` entry; each
+  once the fence passed the checkout and the clone's path): when the
+  clone has no `.git`, the git
+  guard records the checkout, its remotes are recorded
+  (`remotes::recorded`), then `serve::fleet::code::repo::copy_checkout`
+  makes the copy as a placement seeds a worker's: `wip::snapshot` of the
+  checkout onto a transient ref (tracked changes and untracked
+  non-ignored files), one bundle of `--branches --tags` and that ref,
+  then in a temp dir beside the clone (`.seeding-<pid>`) `git init`, a
+  fetch of every branch, tag and the snapshot from the bundle, the
+  checked-out branch (or the detached `HEAD`) checked out and the
+  snapshot applied as uncommitted changes (`wip::apply_wip`); once its
+  remotes, `origin`'s pin and fence record (below) are in place, the dir
+  is renamed into place, so a clone found there is complete. The bundle carries every object, so the clone
+  shares no file with the checkout. Host git on the checkout is
+  `host_git`, with the three classes the record passes (a recorded
+  `alias.*` seeds, an include refuses); on the new dir `host_git_new`,
+  then `host_git`. Ignored files don't travel. A failed seed leaves no
+  clone: the temp dir goes.
+- **Remotes**: the checkout's recorded remotes (`State::folder_remotes`),
+  `origin` at the URL `fetch_trusted_origin` trusts for the checkout (its
+  pin, else the recorded URL, else the config's), pinned for the clone's
+  common dir too; the checkout's remotes record becomes the clone's
+  (`remotes::share`), so its GitHub fence is the checkout's. A seed
+  replaces both, as the first time again.
+- **Reuse**: a later `run` or `rebuild` finds the clone's `.git` and
+  binds the clone as it is, never seeded over; a dir there without `.git`
+  refuses. The clone stays until the user deletes it: `rm` of the last
+  instance binding it warns that it stays, naming its path. A clone
+  deleted is seeded again by the next `run` or `rebuild`.
+- **Tells**: `run` and `rebuild` note each clone the instance works on,
+  with the checkout, the clone's path, and that its work comes back by a
+  push upstream.
+- A dispatcher's child, or a second instance on a clone (which would
+  take a worktree of it, or share its tree under `worktree = "never"`),
+  refuses as not supported yet, and so does a
+  `folders` clone that would take a worktree.
 
 ## Branches
 

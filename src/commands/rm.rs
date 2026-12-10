@@ -40,6 +40,12 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
     let bind_dirs = info.bind_dirs.clone();
     let config_dir = info.config_dir.clone();
     let folders = info.folders.clone();
+    let clones: Vec<(PathBuf, PathBuf)> = info
+        .checkout
+        .iter()
+        .map(|c| (base_folder.clone(), c.clone()))
+        .chain(folders.iter().filter_map(|f| f.checkout.as_ref().map(|c| (f.base.clone(), c.clone()))))
+        .collect();
 
     if !force {
         if let Some(worktree) = &worktree {
@@ -95,16 +101,30 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
         }
     }
 
-    State::update(|fresh| {
+    let left = State::update(|fresh| {
         fresh.instances.retain(|_, i| i.instance_id != instance_id);
-        Ok(())
+        Ok(clones_left(fresh, &clones))
     })?;
+    for (clone, checkout) in left {
+        eprintln!(
+            "warning: the clone `{}` of `{}` stays, with any work not pushed yet: delete it once you're done with it",
+            clone.display(),
+            checkout.display()
+        );
+    }
     crate::build_log::remove(&instance_id);
     archive_inbox(&key, &instance_id);
     #[cfg(unix)]
     forget_answers(&key, &instance_id);
     println!("removed {key}");
     Ok(())
+}
+
+fn clones_left<'a>(state: &State, clones: &'a [(PathBuf, PathBuf)]) -> Vec<&'a (PathBuf, PathBuf)> {
+    let used = |clone: &PathBuf| {
+        state.instances.values().any(|i| i.base_folder == *clone || i.folders.iter().any(|f| f.base == *clone))
+    };
+    clones.iter().filter(|(clone, _)| !used(clone)).collect()
 }
 
 pub(crate) fn remove_container(container: &str, project: &str, instance_id: &str) {
@@ -522,6 +542,19 @@ mod tests {
     }
 
     #[test]
+    fn a_clone_is_left_once_no_instance_binds_it() {
+        let state: State = toml::from_str(
+            "[instance.a]\nsandbox = \"s\"\ncontainer = \"c\"\nfolder = \"/c/app\"\nbase_folder = \"/c/app\"\nworkspace = \"/w\"\ncreated_unix = 0\n\
+             [[instance.a.folders]]\ntarget = \"/w/lib\"\nbase = \"/c/lib\"\n",
+        )
+        .unwrap();
+        let clones: Vec<(PathBuf, PathBuf)> =
+            ["app", "lib", "doc"].iter().map(|n| (PathBuf::from(format!("/c/{n}")), PathBuf::from(format!("/u/{n}")))).collect();
+        assert_eq!(clones_left(&state, &clones), [&clones[2]]);
+        assert_eq!(clones_left(&State::default(), &clones).len(), 3);
+    }
+
+    #[test]
     fn bind_dir_refusal_keeps_deletes_inside_the_config_dir() {
         let cfg = Path::new("/cfg");
         let ok = Path::new("/cfg/shared-volumes/z/web");
@@ -833,9 +866,9 @@ mod tests {
             git(&base, &["commit", "-q", "-m", "init"]);
             let wt = parent.join(format!("{name}-0123abcd"));
             git(&base, &["worktree", "add", "-q", "--detach", &wt.to_string_lossy()]);
-            folders.push(FolderMount { target: format!("/w/{name}"), base, worktree: Some(wt) });
+            folders.push(FolderMount { target: format!("/w/{name}"), base, checkout: None, worktree: Some(wt) });
         }
-        folders.push(FolderMount { target: "/w/c".into(), base: root.join("a"), worktree: None });
+        folders.push(FolderMount { target: "/w/c".into(), base: root.join("a"), checkout: None, worktree: None });
         folders.push(folders[0].clone());
         (root, folders)
     }

@@ -19,7 +19,10 @@
 //! haves are capped at [`HAVES_CAP`]: they only make a bundle smaller, so
 //! the cap trades a bigger bundle for a bounded argv and query. The WIP
 //! snapshot is [`super::wip`]; a [`TempRef`] keeps a sent snapshot's commit
-//! bundleable once no ref names it.
+//! bundleable once no ref names it. [`copy_checkout`] is the same seed for a
+//! `checkout = "clone"` (docs/architecture/instances/worktrees.md, *Clones*),
+//! with every branch and tag and no cache: a bundle unpacked into a new repo,
+//! so the copy shares no file with the checkout.
 //!
 //! Branch names, refs, revisions and commit ids are checked ([`check_branch`]
 //! and the rest) narrower than git's own rules, so a name that passes is
@@ -192,6 +195,37 @@ pub fn land_from(cache: &Path, at: &Path, branch: &str, wip: Option<&str>, in_us
     run(host_git(at)?.args(["merge", "-q", "--ff-only", "FETCH_HEAD"]), WHOLE)
         .with_context(|| format!("cannot fast-forward {branch} in {}", at.display()))?;
     Ok(Landed::FastForwarded)
+}
+
+pub fn copy_checkout(checkout: &Path, at: &Path) -> Result<()> {
+    let temp = TempRef::new(checkout);
+    let snap = super::wip::snapshot(checkout, &temp.name)?;
+    let bundle = TempPath::new(at.parent().context("a copy needs a parent dir")?, "copy-bundle");
+    run(host_git(checkout)?.args(["bundle", "create", "-q"]).arg(&bundle.0).args(["--branches", "--tags"]).arg(&temp.name), WHOLE)
+        .with_context(|| format!("cannot bundle {}", checkout.display()))?;
+    let wip = temp.name.clone();
+    drop(temp);
+    std::fs::create_dir(at).with_context(|| format!("cannot create {}", at.display()))?;
+    run(host_git_new(at)?.args(["init", "-q"]), QUICK)?;
+    let refspecs = ["+refs/heads/*:refs/heads/*".to_string(), "+refs/tags/*:refs/tags/*".to_string(), format!("+{wip}:{wip}")];
+    run(host_git(at)?.args(["fetch", "-q", "--no-tags", "--update-head-ok"]).arg(&bundle.0).args(&refspecs), WHOLE)
+        .with_context(|| format!("cannot fetch the bundle of {} into {}", checkout.display(), at.display()))?;
+    match &snap.branch {
+        Some(branch) => {
+            let full = format!("refs/heads/{branch}");
+            if commit_at(Repo::Checkout(at), &full)?.is_none() {
+                run(host_git(at)?.args(["update-ref", &full, &snap.base]), QUICK)?;
+            }
+            run(host_git(at)?.args(["symbolic-ref", "HEAD", &full]), QUICK)?;
+        }
+        None => {
+            run(host_git(at)?.args(["update-ref", "--no-deref", "HEAD", &snap.base]), QUICK)?;
+        }
+    }
+    run(host_git(at)?.args(["reset", "-q", "--hard"]), WHOLE)?;
+    super::wip::apply_wip(at, &snap.wip)?;
+    run(host_git(at)?.args(["update-ref", "-d", &wip]), QUICK)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]

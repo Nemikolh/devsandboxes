@@ -10,7 +10,8 @@
 //! either. Folders are read outside the state lock and inserted under it only
 //! where still absent, so a racing `run` recording first wins. `refresh`
 //! never records: a folder an instance mounted before records existed waits
-//! for a `run` or `rebuild`.
+//! for a `run` or `rebuild`. A clone (`checkout = "clone"`) takes its
+//! checkout's record as its own ([`share`]), so its fence is the checkout's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,23 @@ pub(crate) fn record(folders: &[&Path]) -> Result<Vec<String>> {
         super::notes::line(line);
     }
     Ok(recorded.fence)
+}
+
+pub(crate) fn recorded(folder: &Path) -> Result<FolderRemotes> {
+    let mut recorded = record_at(&State::path()?, &[folder], Instance::now(), &mut fence::ssh_hostname)?;
+    for line in recorded.lines {
+        super::notes::line(line);
+    }
+    Ok(recorded.records.remove(&folder_key(folder)).unwrap_or_default())
+}
+
+pub(crate) fn share(state: &Path, from: &Path, to: &Path) -> Result<()> {
+    State::update_at(state, |s| {
+        if let Some(record) = s.folder_remotes.get(&folder_key(from)).cloned() {
+            s.folder_remotes.insert(folder_key(to), record);
+        }
+        Ok(())
+    })
 }
 
 #[derive(Debug)]

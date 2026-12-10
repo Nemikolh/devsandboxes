@@ -49,6 +49,16 @@ pub(super) fn mount_folders(
             out.push(fm.clone());
             continue;
         }
+        let clone_refused = || {
+            anyhow::anyhow!(
+                "{}: `checkout = \"clone\"` for a dispatcher's child, a second instance on the clone, or with a worktree: {}",
+                context(),
+                crate::NOT_SUPPORTED_YET
+            )
+        };
+        if entry.checkout.is_some() && (dispatched || folder_directly_mounted(state, host, Some(instance))) {
+            return Err(clone_refused());
+        }
         let repo = is_repo_root(host);
         let contested = entry.mode == FolderWorktree::Auto && repo && !dispatched;
         let owned = contested && folder_owned(config, dir, state, host);
@@ -56,6 +66,9 @@ pub(super) fn mount_folders(
         let worktree = if needs_worktree(entry.mode, repo, dispatched, owned, direct)
             .with_context(context)?
         {
+            if entry.checkout.is_some() {
+                return Err(clone_refused());
+            }
             let wt = folder_worktree_path(config_dir, instance_id, host);
             super::check_repo(host).with_context(context)?;
             if wt.exists() {
@@ -73,7 +86,7 @@ pub(super) fn mount_folders(
         } else {
             None
         };
-        out.push(FolderMount { target: entry.target.clone(), base: host.clone(), worktree });
+        out.push(FolderMount { target: entry.target.clone(), base: host.clone(), checkout: entry.checkout.clone(), worktree });
     }
     Ok(out)
 }
@@ -151,7 +164,8 @@ pub(super) fn folder_owned(config: &Config, dir: &Path, state: &State, path: &Pa
         let Ok(sandbox) = config.resolve_sandbox(name) else {
             return false;
         };
-        sandbox
+        sandbox.properties.checkout.unwrap_or_default() == crate::config::Checkout::Bind
+            && sandbox
             .folder()
             .and_then(|f| dir.join(f).canonicalize().ok())
             .is_some_and(|f| f == path)
@@ -228,7 +242,7 @@ mod tests {
     fn owned_by_a_config_sandbox() {
         let root = temp_root("owned");
         let cfg = root.join("cfg");
-        for d in ["cfg", "lib", "docs"] {
+        for d in ["cfg", "lib", "docs", "app"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         let config = Config::parse(
@@ -236,6 +250,11 @@ mod tests {
 [sandbox.lib]
 folder = "../lib"
 image = "x"
+
+[sandbox.app]
+folder = "../app"
+image = "x"
+checkout = "clone"
 
 [sandbox.gone]
 folder = "../missing"
@@ -251,6 +270,7 @@ extends = "nope"
         let state = State::default();
         assert!(folder_owned(&config, &cfg, &state, &root.join("lib")));
         assert!(!folder_owned(&config, &cfg, &state, &root.join("docs")), "a sandbox that fails to resolve owns nothing");
+        assert!(!folder_owned(&config, &cfg, &state, &root.join("app")), "a sandbox on a clone owns no checkout");
         assert!(!folder_owned(&config, &cfg, &state, &root.join("missing")), "a missing folder is owned by nobody");
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -278,7 +298,7 @@ extends = "nope"
     }
 
     fn fm(target: &str, base: &str, worktree: Option<&str>) -> FolderMount {
-        FolderMount { target: target.into(), base: base.into(), worktree: worktree.map(Into::into) }
+        FolderMount { target: target.into(), base: base.into(), checkout: None, worktree: worktree.map(Into::into) }
     }
 
     #[test]
@@ -330,6 +350,7 @@ extends = "nope"
             target: target.into(),
             host: host.to_path_buf(),
             mode,
+            checkout: None,
         };
         let mut state = State::default();
         let mut owner = instance("owner");
@@ -338,6 +359,7 @@ extends = "nope"
         let prior = vec![FolderMount {
             target: "/w/repo".into(),
             base: repo.clone(),
+            checkout: None,
             worktree: Some(wt.clone()),
         }];
         let out = mount_folders(
@@ -356,7 +378,7 @@ extends = "nope"
             out,
             vec![
                 prior[0].clone(),
-                FolderMount { target: "/w/plain".into(), base: plain.clone(), worktree: None },
+                FolderMount { target: "/w/plain".into(), base: plain.clone(), checkout: None, worktree: None },
             ]
         );
         let err = mount_folders(
@@ -373,6 +395,29 @@ extends = "nope"
         .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("`folders` entry `/w/plain`") && msg.contains("git repo root"), "{msg}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folders_clone_another_instance_binds_is_refused_whatever_its_mode() {
+        let root = temp_root("mount-clone");
+        let clone = root.join("clone");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        let entry = |mode| ResolvedFolder { target: "/w/lib".into(), host: clone.clone(), mode, checkout: Some(root.join("lib")) };
+        let mount = |state: &State, dispatched: bool, mode| {
+            mount_folders(&Config::default(), &root, &root, state, "me", "me", dispatched, &[], &[entry(mode)])
+        };
+        let out = mount(&State::default(), false, Never).unwrap();
+        assert_eq!(out[0].checkout.as_deref(), Some(root.join("lib").as_path()));
+        assert!(out[0].worktree.is_none());
+        let mut state = State::default();
+        let mut other = instance("other");
+        other.folders.push(FolderMount { target: "/w/lib".into(), base: clone.clone(), checkout: Some(root.join("lib")), worktree: None });
+        state.instances.insert("other".into(), other);
+        for (state, dispatched, mode) in [(&state, false, Never), (&state, false, Auto), (&State::default(), true, Never), (&State::default(), false, Always)] {
+            let msg = format!("{:#}", mount(state, dispatched, mode).unwrap_err());
+            assert!(msg.contains(crate::NOT_SUPPORTED_YET), "{mode:?}: {msg}");
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -411,6 +456,7 @@ extends = "nope"
         other.folders.push(FolderMount {
             target: "/workspaces/lib".into(),
             base: lib.into(),
+            checkout: None,
             worktree: Some("/cfg/.worktrees/other.folders/lib-12345678".into()),
         });
         state.instances.insert("other".into(), other);

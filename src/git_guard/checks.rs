@@ -138,6 +138,7 @@ pub(crate) struct Scope {
     pub gitfiles: Vec<PathBuf>,
     pub bases: Vec<PathBuf>,
     pub absent: bool,
+    pub clone: bool,
 }
 
 impl Scope {
@@ -318,13 +319,15 @@ fn run(
             c.gitdirs.insert(gitdir.clone());
             c.git_dir(gitdir, common);
         }
-        c.indexes();
-        c.legacy_remotes(common);
-        for sub in c.submodules.clone() {
-            c.legacy_remotes(&sub);
-        }
-        if !c.stopping() {
-            c.urls();
+        if !scope.clone {
+            c.indexes();
+            c.legacy_remotes(common);
+            for sub in c.submodules.clone() {
+                c.legacy_remotes(&sub);
+            }
+            if !c.stopping() {
+                c.urls();
+            }
         }
     }
     c.finish()
@@ -626,6 +629,7 @@ impl<'a> Collect<'a> {
 
     fn finding(&mut self, f: Finding) {
         match f {
+            Finding::Key { key, .. } if self.scope.clone && git::recordable(&key) => {}
             Finding::Commondir(_) | Finding::Symlink(_) | Finding::Alternates(_) => {
                 let path = f.path().to_path_buf();
                 self.pointers.insert(path.clone());
@@ -847,7 +851,9 @@ impl<'a> Collect<'a> {
                 Err(e) => self.finding(Finding::Unreadable(file, e.to_string())),
             }
         }
-        self.hooks(gitdir);
+        if !self.scope.clone {
+            self.hooks(gitdir);
+        }
     }
 
     fn config_bytes(&mut self, file: &Path, bytes: &[u8]) {

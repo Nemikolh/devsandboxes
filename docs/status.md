@@ -37,6 +37,23 @@ limitation means editing this file in the same commit.
   still to do. MCP servers keep their own logins in the sandbox (not
   planned).
   → [plan](plans/active/credentials.md); [providers](architecture/credentials/providers.md)
+- **instances** (git guard): opt-in clones (`checkout = "clone"` on a
+  sandbox or a `folders` entry): a sandbox never holds your checkout's
+  `.git`, its work coming back by a push or `devsandbox fetch`; the only
+  full protection, and the default meant to flip to it. The best-effort
+  guard on a bound checkout is built
+  ([mounts](architecture/instances/mounts-and-state.md#git-guard)).
+  Built: the config, the seed at the folder's first `run`, the clone's
+  bind, record and guard ([worktrees](architecture/instances/worktrees.md#clones)).
+  Next: your newer commits fetched into the clone at each `run`, repeat
+  instances and dispatcher children as worktrees of the clone (refused
+  as not supported yet until then); `devsandbox fetch`'s local case;
+  `rebuild` switching `checkout` (today a `rebuild` keeps the main
+  folder's bind or clone, while a `folders` entry switches, being
+  resolved from the config at each `rebuild`). Unix only. Ignored files
+  (`.env`) aren't copied into a clone, and `.worktreeinclude` doesn't
+  apply to it.
+  → [plan](plans/active/git-guard.md)
 
 
 ## Planned
@@ -78,13 +95,6 @@ is frozen: no new work on it.
   with no rebuild, turns on private installs and fenced, asked
   publishes. Tarballs fetched without the credential (unscoped ones,
   scopes outside the read fence) are still cached. → [plan](plans/active/npm-registry.md)
-- **instances** (git guard): opt-in clones (`checkout = "clone"` on a
-  sandbox or a `folders` entry): a sandbox never holds your checkout's
-  `.git`, its work coming back by a push or `devsandbox fetch`; the only
-  full protection, and the default meant to flip to it. The best-effort
-  guard on a bound checkout is built
-  ([mounts](architecture/instances/mounts-and-state.md#git-guard)).
-  → [plan](plans/active/git-guard.md)
 
 - **helper**: daemon-owned runs (registry, run-state events, a `queued`
   state) with a restart policy, worktree stand-ins, container → host
@@ -504,9 +514,10 @@ is frozen: no new work on it.
   Hooks you had before the first `run` stay, and what they run from the
   work tree, drivers your own config defines (picked by a sandbox-written
   `.gitattributes`), `.envrc`, editor settings and build scripts stay
-  code the sandbox can write and you run. Only a clone (planned, opt-in,
-  the intended default, [git-guard](plans/active/git-guard.md)) would
-  keep your `.git` out of the sandbox.
+  code the sandbox can write and you run. Only a clone (`checkout =
+  "clone"`, opt-in, the intended default, in progress:
+  [git-guard](plans/active/git-guard.md)) keeps your `.git` out of the
+  sandbox.
   → [mounts](architecture/instances/mounts-and-state.md#git-guard)
 - The origin URL is trusted on first use: a repo whose `remote.origin.url`
   a sandbox rewrote before its first host fetch gets the rewritten URL

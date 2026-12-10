@@ -1391,6 +1391,7 @@ folder = "."
             container: format!("devsandbox-{id}"),
             folder: format!("/w/{id}").into(),
             base_folder: "/w".into(),
+            checkout: None,
             worktree: None,
             branch: owner.map(|_| format!("sandbox/{id}")),
             branch_created: true,

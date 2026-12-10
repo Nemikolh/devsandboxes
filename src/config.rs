@@ -262,6 +262,13 @@ pub struct SandboxProperties {
     /// guard*). Read at each check, so excluded from `config_hash`.
     #[serde(rename = "git-guard")]
     pub git_guard: Option<bool>,
+    /// `checkout = "clone"` binds a clone devsandbox keeps under the config
+    /// root's `.worktrees/`, seeded from `folder`'s checkout at its first
+    /// `run`, so the sandbox never holds your checkout's `.git`; `"bind"`
+    /// (the default) binds the checkout itself (docs/architecture/instances/worktrees.md,
+    /// *Clones*). A `folders` entry's own `checkout` decides for it. Hashed:
+    /// switching it is drift.
+    pub checkout: Option<Checkout>,
 
     pub image: Option<String>,
     pub build: Option<Build>,
@@ -335,6 +342,17 @@ pub enum Autostart {
     Devsandbox,
     /// The container runtime restarts the containers on boot.
     Runtime,
+}
+
+/// `checkout`: what a sandbox's folder binds, the checkout or a clone of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Checkout {
+    /// The checkout itself, read-write, `.git` included.
+    #[default]
+    Bind,
+    /// A clone of the checkout, seeded once and kept until you delete it.
+    Clone,
 }
 
 /// `placement`: where a placed `run` may put the sandbox. Only `"home"`
@@ -491,7 +509,7 @@ impl Dispatcher {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(
     untagged,
-    expecting = "a host dir string or { path = \"…\", worktree = \"auto\" | \"always\" | \"never\" }"
+    expecting = "a host dir string or { path = \"…\", worktree = \"auto\" | \"always\" | \"never\", checkout = \"bind\" | \"clone\" }"
 )]
 pub enum FolderEntry {
     Path(String),
@@ -511,6 +529,9 @@ pub struct FolderTable {
     /// from `config_hash`.
     #[serde(default, rename = "git-guard")]
     pub git_guard: Option<bool>,
+    /// This entry's `checkout`, over the sandbox's. Hashed.
+    #[serde(default)]
+    pub checkout: Option<Checkout>,
 }
 
 /// When a `folders` entry gets its own git worktree (docs/architecture/instances/worktrees.md).
@@ -546,6 +567,14 @@ impl FolderEntry {
             Self::Path(_) => None,
             Self::Table(table) => table.git_guard,
         }
+    }
+
+    pub fn checkout(&self, sandbox: Option<Checkout>) -> Checkout {
+        let own = match self {
+            Self::Path(_) => None,
+            Self::Table(table) => table.checkout,
+        };
+        own.or(sandbox).unwrap_or_default()
     }
 }
 
@@ -1598,16 +1627,19 @@ fn sandbox_hash(table: &Table) -> String {
     table.remove("access");
     table.remove("ssh-keys");
     table.remove("git-guard");
+    drop_checkout(&mut table, "bind");
+    let checkout = table.get("checkout").and_then(toml::Value::as_str).unwrap_or("bind").to_string();
     if let Some(toml::Value::Table(folders)) = table.get_mut("folders") {
-        normalize_folders(folders);
+        normalize_folders(folders, &checkout);
     }
     config_hash(&table)
 }
 
-fn normalize_folders(folders: &mut Table) {
+fn normalize_folders(folders: &mut Table, sandbox_checkout: &str) {
     for (_, entry) in folders.iter_mut() {
         let toml::Value::Table(t) = entry else { continue };
         t.remove("git-guard");
+        drop_checkout(t, sandbox_checkout);
         let Some(toml::Value::String(path)) = t.get("path") else { continue };
         let default_mode = match t.get("worktree") {
             None => true,
@@ -1617,6 +1649,12 @@ fn normalize_folders(folders: &mut Table) {
         if default_mode && t.len() == 1 + usize::from(t.contains_key("worktree")) {
             *entry = toml::Value::String(path.clone());
         }
+    }
+}
+
+fn drop_checkout(table: &mut Table, inherited: &str) {
+    if table.get("checkout").and_then(toml::Value::as_str) == Some(inherited) {
+        table.remove("checkout");
     }
 }
 
@@ -1864,6 +1902,34 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
         assert_ne!(plain, hash(r#"{ path = "../other" }"#));
         assert_eq!(plain, hash(r#"{ path = "../lib", git-guard = false }"#));
         assert_eq!(hash(r#"{ path = "../lib", worktree = "never" }"#), hash(r#"{ path = "../lib", worktree = "never", git-guard = true }"#));
+        assert_eq!(plain, hash(r#"{ path = "../lib", checkout = "bind" }"#));
+        assert_ne!(plain, hash(r#"{ path = "../lib", checkout = "clone" }"#));
+    }
+
+    #[test]
+    fn checkout_is_inherited_per_entry_and_drift() {
+        let config = Config::parse(
+            "[template.base]\ncheckout = \"clone\"\n\n[sandbox.app]\nextends = \"base\"\nfolder = \"../app\"\n\
+             folders = { \"/workspaces/lib\" = { path = \"../lib\", checkout = \"bind\" }, \"/workspaces/doc\" = \"../doc\" }\n",
+        )
+        .unwrap();
+        let app = config.resolve_sandbox("app").unwrap();
+        assert_eq!(app.properties.checkout, Some(Checkout::Clone));
+        let folders = app.properties.folders.as_ref().unwrap();
+        assert_eq!(folders["/workspaces/lib"].checkout(app.properties.checkout), Checkout::Bind);
+        assert_eq!(folders["/workspaces/doc"].checkout(app.properties.checkout), Checkout::Clone);
+        assert_eq!(folders["/workspaces/doc"].checkout(None), Checkout::Bind);
+
+        let hash = sandbox_hash_of;
+        assert_eq!(hash(""), hash("checkout = \"bind\""), "restating the default");
+        let (bound, cloned) = (hash(""), hash("checkout = \"clone\""));
+        assert_ne!(bound, cloned);
+        assert!(crate::commands::drift_decision(Some(&bound), &cloned, None, ""), "a switch is drift");
+        let entry = |sandbox: &str, entry: &str| hash(&format!("{sandbox}folders = {{ \"/w/lib\" = {entry} }}\n"));
+        let clone = "checkout = \"clone\"\n";
+        assert_eq!(entry(clone, r#""../lib""#), entry(clone, r#"{ path = "../lib", checkout = "clone" }"#), "restating the sandbox's");
+        assert_ne!(entry(clone, r#""../lib""#), entry(clone, r#"{ path = "../lib", checkout = "bind" }"#), "overriding it");
+        assert!(Config::parse("[sandbox.s]\nfolder = \".\"\ncheckout = \"copy\"\n").and_then(|c| c.resolve_sandbox("s")).is_err());
     }
 
     #[test]

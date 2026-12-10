@@ -366,6 +366,55 @@ Mechanism: [worktrees](worktrees.md).
   `commands::run::worktree::worktree_start_point`,
   `commands::run::worktree::lock_worktree`
 
+## A clone per checkout
+
+`checkout = "clone"` binds one clone per checkout, kept under the config
+root's `.worktrees/`, seeded from the checkout at its folder's first
+`run` and reused as it is from then on, never seeded over, and kept until
+the user deletes it. Mechanism: [worktrees](worktrees.md#clones).
+
+- Why: the only full protection of the user's host git from a sandbox. No
+  live bind makes the [git guard](#git-guard) complete; a clone's `.git` is
+  one the user's git never reads.
+- Why a full copy (a bundle unpacked, no hardlinks): a hardlinked object
+  is a file the container could rewrite.
+- Why the placement's seed (`serve::fleet::code::repo::copy_checkout`,
+  through `host_git` on the checkout): one snapshot and bundle machinery,
+  and the record's three classes pass there as for a bind, so a checkout
+  setting `alias.*`, signing keys or bun's `diff.lockb.textconv` clones as
+  it binds, while one with an include is refused. The record is taken at
+  the seed: in clone mode no sandbox ever writes the checkout.
+- Why the three classes pass on a clone with no record, in `host_git` and
+  the guard: they're keys host git neutralizes or never reads, and the
+  user's git never reads a clone, so the guard sets aside only what would
+  make host git refuse the clone.
+- Why `base_folder` names the clone: every rule keyed on the base
+  (reservation, fence, guard, hooks bind, remotes) then applies to what
+  is bound, and a clone instance never reserves the checkout;
+  `Instance.checkout` keeps where it was seeded from.
+- Why never seeded over, and kept: it holds the sandbox's work until that
+  is pushed or fetched back; deleting it is the user's call. A deleted one
+  is seeded again by `run` or `rebuild`, as at the first `run`.
+- Why the instance's checkouts are fenced from its own mounts:
+  `${localWorkspaceFolder}` stays the checkout, as devcontainer defines
+  it, so a `mounts` entry of it or its `.git` would bring the `.git` back.
+  Rejected: the variable naming the clone (a config's mounts would change
+  meaning with `checkout`).
+- Why a clone is recorded only from a real `.git` dir, never over a
+  record: the sandbox writes the clone, so a gitfile there can name the
+  checkout's git dir, and a record taken through it would mark the
+  checkout a clone, its three classes passing for the user's own repo.
+- Rejected: the sandbox's own git dir over the checkout's working tree
+  (two HEADs and indexes over one tree, each side seeing the other's
+  commits as uncommitted changes); one clone per instance replacing
+  worktrees (the guard and opt-in clones cover the host door; per-instance
+  clones only add isolation between the user's own sandboxes, for N× disk
+  and a fetch-back each); clones as the default now (it changes how
+  everyone edits, work coming back by `devsandbox fetch`; the guard covers
+  the bind meanwhile).
+- Code: `commands::run::clone::ensure`, `serve::fleet::code::repo::copy_checkout`,
+  `git_guard::record_clone`, `run::git::Holds`, `git_guard::checks::Scope`
+
 ## Run creates, start restarts
 
 `run` always creates a new instance and refuses an existing name; `start`

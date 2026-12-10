@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use crate::config::{
-    parse_shorthand, substitute, CacheScope, ContainerEnv, FolderWorktree, LifecycleCommand, MountContext, ResolvedMount,
+    parse_shorthand, substitute, CacheScope, Checkout, ContainerEnv, FolderWorktree, LifecycleCommand, MountContext, ResolvedMount,
     ResolvedSandbox, SandboxProperties, SimpleCommand,
 };
 use crate::runtime::backend;
@@ -104,6 +104,7 @@ pub(super) struct ResolvedFolder {
     pub target: String,
     pub host: PathBuf,
     pub mode: FolderWorktree,
+    pub checkout: Option<PathBuf>,
 }
 
 pub(super) fn resolve_folders(
@@ -132,7 +133,8 @@ pub(super) fn resolve_folders(
             .join(&source)
             .canonicalize()
             .with_context(|| super::missing_folder(dir, "`folders` entry", &source))?;
-        out.push(ResolvedFolder { target, host, mode: entry.worktree_mode() });
+        let checkout = (entry.checkout(props.checkout) == Checkout::Clone).then(|| host.clone());
+        out.push(ResolvedFolder { target, host, mode: entry.worktree_mode(), checkout });
     }
     Ok(out)
 }
@@ -521,6 +523,7 @@ mod tests {
                 target: "/workspaces/.shared".into(),
                 host: dir.canonicalize().unwrap(),
                 mode: FolderWorktree::Auto,
+                checkout: None,
             }]
         );
     }
@@ -536,6 +539,7 @@ mod tests {
                         path: "${configDir}/.".into(),
                         worktree: Some(FolderWorktree::Never),
                         git_guard: None,
+                        checkout: None,
                     }),
                 )]
                 .into(),
@@ -1015,6 +1019,7 @@ mod tests {
             target: "/workspaces/.shared".into(),
             host: PathBuf::from("/x"),
             mode: FolderWorktree::Auto,
+            checkout: None,
         }];
         let json = workspace_file_json("app-2", "/workspaces/app", &extras, &[]);
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -1045,6 +1050,7 @@ mod tests {
             target: "/src/app".to_string(),
             host: PathBuf::from("/x"),
             mode: FolderWorktree::Auto,
+            checkout: None,
         }];
         assert_eq!(primary_folder_name("app-2", "/workspaces/app", &clash), "app-2");
     }

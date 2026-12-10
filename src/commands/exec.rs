@@ -435,6 +435,7 @@ mod tests {
             container: "devsandbox-repo-abc1".into(),
             folder: PathBuf::from("/home/u/repository-1"),
             base_folder: PathBuf::from("/home/u/repository-1"),
+            checkout: None,
             worktree: None,
             branch: None,
             branch_created: true,

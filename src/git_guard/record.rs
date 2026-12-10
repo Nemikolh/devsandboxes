@@ -19,6 +19,8 @@ pub(crate) struct Record {
 pub(crate) struct Checkout {
     #[serde(default)]
     pub recorded_at: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clone: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bases: BTreeMap<String, Base>,
     #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "key")]

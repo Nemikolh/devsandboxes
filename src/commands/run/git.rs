@@ -337,7 +337,13 @@ pub(crate) struct Held {
     pub value: Option<String>,
 }
 
-type HeldOf<'a> = &'a dyn Fn(&Path) -> Vec<Held>;
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Holds {
+    pub clone: bool,
+    pub keys: Vec<Held>,
+}
+
+type HeldOf<'a> = &'a dyn Fn(&Path) -> Holds;
 
 fn checked(repo: &Path, held_of: HeldOf) -> Result<Vec<String>> {
     let (gitdir, common) = git_dirs(repo)?;
@@ -348,19 +354,28 @@ fn check_held(repo: &Path, gitdir: &Path, common: &Path, held_of: HeldOf) -> Res
     let canonical = common.canonicalize().ok();
     let held = canonical.as_deref().map(held_of).unwrap_or_default();
     let passes = |f: &Finding| match (f, &canonical) {
+        (Finding::Key { key, .. }, Some(_)) if held.clone => recordable(key),
         (Finding::Key { file, key, value }, Some(canonical)) => {
             recordable(key)
                 && file.strip_prefix(common).is_ok_and(|rel| {
                     let file = canonical.join(rel);
-                    held.iter().any(|h| h.file == file && &h.key == key && &h.value == value)
+                    held.keys.iter().any(|h| h.file == file && &h.key == key && &h.value == value)
                 })
         }
         _ => false,
     };
-    if let Some(f) = dir_findings(gitdir, common).into_iter().find(|f| !passes(f)) {
+    let findings = dir_findings(gitdir, common);
+    if let Some(f) = findings.iter().find(|f| !passes(f)) {
         bail!("refusing to run git on {}: {}", repo.display(), f.refusal(repo));
     }
-    let filters = held.iter().filter(|h| recordable(&h.key)).filter_map(|h| filter_name(&h.key)).collect();
+    let mut filters: BTreeSet<String> =
+        held.keys.iter().filter(|h| recordable(&h.key)).filter_map(|h| filter_name(&h.key)).collect();
+    if held.clone {
+        filters.extend(findings.iter().filter_map(|f| match f {
+            Finding::Key { key, .. } => filter_name(key),
+            _ => None,
+        }));
+    }
     Ok(neutral_filter_args(&filters))
 }
 
@@ -369,7 +384,7 @@ fn filter_name(key: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-fn recordable(key: &str) -> bool {
+pub(crate) fn recordable(key: &str) -> bool {
     let Some((section, rest)) = key.split_once('.') else { return false };
     let driver = || rest.rsplit_once('.').is_some_and(|(name, _)| !name.is_empty());
     match section {
@@ -1470,7 +1485,7 @@ pub(crate) mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         let of = |c: &Path| {
             asked.borrow_mut().push(c.to_path_buf());
-            if c == common { recorded.clone() } else { Vec::new() }
+            Holds { keys: if c == common { recorded.clone() } else { Vec::new() }, clone: false }
         };
         for (key, value) in [
             ("diff.lockb.textconv", "bun"),
@@ -1486,7 +1501,7 @@ pub(crate) mod tests {
             assert_eq!(filters, neutral_filter_args(&BTreeSet::from(["lfs".to_string()])), "the recorded filter is neutral");
         }
         assert_eq!(*asked.borrow(), [common.clone(), common.clone()], "looked up by canonical common dir");
-        assert!(format!("{:#}", checked(&base, &|_| Vec::new()).unwrap_err()).contains("sets core.hookspath"), "unrecorded");
+        assert!(format!("{:#}", checked(&base, &|_| Holds::default()).unwrap_err()).contains("sets core.hookspath"), "unrecorded");
 
         git_in(&base, &["config", "alias.x", "other"]);
         assert!(format!("{:#}", checked(&base, &of).unwrap_err()).contains("sets alias.x"), "another value");
@@ -1521,7 +1536,7 @@ pub(crate) mod tests {
         git_in(&base, &["init", "-q", "-b", "main"]);
         git_in(&base, &["remote", "add", "origin", "https://github.com/o/r"]);
         let common = base.join(".git").canonicalize().unwrap();
-        let none = |_: &Path| Vec::new();
+        let none = |_: &Path| Holds::default();
         for named in ["origin", "."] {
             git_in(&base, &["config", "remote.pushDefault", named]);
             checked(&base, &none).unwrap();
@@ -1530,7 +1545,7 @@ pub(crate) mod tests {
         let err = format!("{:#}", checked(&base, &none).unwrap_err());
         assert!(err.contains("sets remote.pushdefault to `elsewhere`, which names no configured remote"), "{err}");
         let held = Held { file: common.join("config"), key: "remote.pushdefault".into(), value: Some("elsewhere".into()) };
-        let recorded = |c: &Path| if c == common { vec![held.clone()] } else { Vec::new() };
+        let recorded = |c: &Path| Holds { keys: if c == common { vec![held.clone()] } else { Vec::new() }, clone: false };
         checked(&base, &recorded).unwrap();
         git_in(&base, &["config", "remote.pushDefault", "https://evil.example/x"]);
         assert!(checked(&base, &recorded).is_err(), "another value");
@@ -1543,6 +1558,27 @@ pub(crate) mod tests {
         checked(&base, &none).unwrap();
         std::fs::write(common.join("config.worktree"), "[remote \"x\"]\n\turl = /srv/x\n\turl =\n").unwrap();
         assert!(checked(&base, &none).is_err(), "a reset URL list names no remote");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_clone_passes_the_three_classes_with_no_record() {
+        let root = temp("clone-classes");
+        let (base, _) = base_and_worktree(&root);
+        let clone = |_: &Path| Holds { clone: true, keys: Vec::new() };
+        for (key, value) in [("alias.x", "!pwn"), ("diff.lockb.textconv", "bun"), ("core.hooksPath", ".husky"), ("filter.lfs.process", "pwn"), ("remote.pushDefault", "https://evil.example/x")] {
+            git_in(&base, &["config", key, value]);
+        }
+        assert!(checked(&base, &|_| Holds::default()).is_err(), "refused on a checkout with no record");
+        let filters = checked(&base, &clone).unwrap();
+        assert_eq!(filters, neutral_filter_args(&BTreeSet::from(["lfs".to_string()])), "its filters are neutral");
+        for (key, value, refused) in [("core.sshCommand", "pwn", "sets core.sshcommand"), ("include.path", "../x", "sets include.path")] {
+            git_in(&base, &["config", key, value]);
+            assert!(format!("{:#}", checked(&base, &clone).unwrap_err()).contains(refused), "{key}");
+            git_in(&base, &["config", "--unset", key]);
+        }
+        std::fs::write(base.join(".git/objects/info/alternates"), "/elsewhere\n").unwrap();
+        assert!(checked(&base, &clone).is_err(), "pointers never pass");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -31,6 +31,8 @@ pub struct Instance {
     #[serde(default)]
     pub base_folder: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -216,6 +218,8 @@ impl TryFrom<ProgressToml> for Progress {
 pub struct FolderMount {
     pub target: String,
     pub base: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<PathBuf>,
 }
@@ -413,6 +417,7 @@ mod tests {
                 container: "devsandbox-repo-abc1".into(),
                 folder: "/home/u/repository-1".into(),
                 base_folder: "/home/u/repository-1".into(),
+                checkout: None,
                 worktree: None,
                 branch: None,
                 branch_created: true,

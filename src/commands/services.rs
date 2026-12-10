@@ -1184,6 +1184,7 @@ ports = ["5432:5432"]
             container: format!("devsandbox-{id}"),
             folder: Default::default(),
             base_folder: Default::default(),
+            checkout: None,
             worktree: None,
             branch: None,
             branch_created: true,

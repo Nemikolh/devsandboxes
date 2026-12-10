@@ -93,6 +93,7 @@ mod tests {
                 container: format!("devsandbox-{name}"),
                 folder: "/home/u/web".into(),
                 base_folder: "/home/u/web".into(),
+                checkout: None,
                 worktree: None,
                 branch: None,
                 branch_created: true,

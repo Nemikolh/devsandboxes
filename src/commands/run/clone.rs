@@ -1,0 +1,418 @@
+//! `checkout = "clone"` (docs/architecture/instances/worktrees.md, *Clones*):
+//! the sandbox binds a clone devsandbox keeps at
+//! `<config root>/.worktrees/<basename>-<hash8>.clone/<basename>` ([`path`],
+//! keyed by the canonical checkout, the basename kept so the workspace path
+//! is the same as a bind's), so the checkout's `.git` never enters it.
+//!
+//! A clone is seeded at its folder's first `run`, after the git guard
+//! recorded the checkout, and from then on reused as it is, never seeded
+//! over; it stays until the user deletes it, and one deleted is seeded again
+//! at the next `run` or `rebuild`, the first time again. The seed is a
+//! bundle unpacked into a temp dir (`serve::fleet::code::repo::copy_checkout`)
+//! given the checkout's recorded remotes, `origin` at the URL
+//! `fetch_trusted_origin` trusts for the checkout, which is pinned for the
+//! clone and the checkout's fence record made the clone's, all before the
+//! dir is renamed into place: a clone found there is complete, and a failed
+//! seed leaves none. The clone then gets a git guard record marking it one.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Result};
+
+use crate::state::FolderRemote;
+
+pub(crate) fn path(config_dir: &Path, checkout: &Path) -> PathBuf {
+    let basename = checkout.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "root".into());
+    let hash = crate::config::short_hash(&checkout.to_string_lossy());
+    config_dir.join(".worktrees").join(format!("{basename}-{}.clone", &hash[..8])).join(basename)
+}
+
+pub(crate) fn ensure(config_dir: &Path, checkout: &Path) -> Result<PathBuf> {
+    let clone = path(config_dir, checkout);
+    ensure_at(&clone, checkout)?;
+    Ok(clone)
+}
+
+pub(crate) fn ensure_at(clone: &Path, checkout: &Path) -> Result<()> {
+    if clone.join(".git").symlink_metadata().is_err() {
+        if clone.symlink_metadata().is_ok() {
+            bail!("`{}` exists but holds no clone: remove it and retry", clone.display());
+        }
+        seed(checkout, clone)?;
+    }
+    crate::git_guard::record_clone(clone);
+    Ok(())
+}
+
+pub(crate) fn note(instance: &str, checkout: &Path, clone: &Path) -> String {
+    format!(
+        "`{instance}` works on a clone of `{}` at `{}`: your checkout's .git stays out of the sandbox; \
+         its work comes back by a push upstream",
+        checkout.display(),
+        clone.display()
+    )
+}
+
+#[cfg(not(unix))]
+fn seed(_: &Path, _: &Path) -> Result<()> {
+    bail!("`checkout = \"clone\"` off unix: {}", crate::NOT_SUPPORTED_YET)
+}
+
+#[cfg(unix)]
+fn seed(checkout: &Path, clone: &Path) -> Result<()> {
+    use anyhow::Context;
+
+    use crate::state::State;
+
+    let state = State::path()?;
+    crate::git_guard::record(&[crate::git_guard::Bind { base: checkout, worktree: None, off: false }]);
+    let recorded = super::remotes::recorded(checkout)?;
+    let origin = super::read_origin(checkout)?;
+    let pinned = State::load_at(&state)?.trusted_origins.get(&super::trust_key(&origin.common)).cloned();
+    let first = recorded.remotes.iter().find(|r| r.name == ORIGIN).and_then(|r| r.urls.first().cloned());
+    let origin_url = pinned.or(first).or(origin.url);
+
+    let parent = clone.parent().context("a clone's path has a parent")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+    let seeding = Seeding(parent.join(format!(".seeding-{}", std::process::id())));
+    crate::serve::fleet::code::repo::copy_checkout(checkout, &seeding.0)
+        .with_context(|| format!("cannot seed a clone of {}", checkout.display()))?;
+    for remote in remotes(&recorded.remotes, origin_url.as_deref()) {
+        if let Err(e) = add_remote(&seeding.0, &remote) {
+            super::notes::warn(format_args!("the clone of `{}` has no remote `{}`: {e:#}", checkout.display(), remote.name));
+        }
+    }
+    super::remotes::share(&state, checkout, clone)?;
+    if let Some(url) = origin_url {
+        let name = clone.file_name().context("a clone's path has a name")?;
+        let common = parent.canonicalize().with_context(|| format!("cannot resolve {}", parent.display()))?.join(name).join(".git");
+        State::update_at(&state, |s| {
+            s.trusted_origins.insert(super::trust_key(&common), url);
+            Ok(())
+        })?;
+    }
+    if let Err(e) = std::fs::rename(&seeding.0, clone)
+        && clone.join(".git").symlink_metadata().is_err()
+    {
+        return Err(e).with_context(|| format!("cannot move the clone to {}", clone.display()));
+    }
+    Ok(())
+}
+
+const ORIGIN: &str = "origin";
+
+fn remotes(recorded: &[FolderRemote], origin: Option<&str>) -> Vec<FolderRemote> {
+    let mut out: Vec<FolderRemote> = recorded.iter().filter(|r| r.name != ORIGIN).cloned().collect();
+    if let Some(url) = origin {
+        let pushurls = recorded.iter().find(|r| r.name == ORIGIN).map(|r| r.pushurls.clone()).unwrap_or_default();
+        out.insert(0, FolderRemote { name: ORIGIN.into(), urls: vec![url.to_string()], pushurls });
+    }
+    out.retain(|r| !r.urls.is_empty());
+    out
+}
+
+#[cfg(unix)]
+fn add_remote(clone: &Path, remote: &FolderRemote) -> Result<()> {
+    let git = |args: &[&str]| -> Result<()> {
+        let out = super::host_git(clone)?.args(args).output()?;
+        if !out.status.success() {
+            bail!("git failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
+    };
+    let Some((first, rest)) = remote.urls.split_first() else { return Ok(()) };
+    git(&["remote", "add", "--", &remote.name, first])?;
+    for (key, url) in rest.iter().map(|u| ("url", u)).chain(remote.pushurls.iter().map(|u| ("pushurl", u))) {
+        git(&["config", "--add", &format!("remote.{}.{key}", remote.name), url])?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+struct Seeding(PathBuf);
+
+#[cfg(unix)]
+impl Drop for Seeding {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+    use crate::state::State;
+
+    const ISOLATED_TEST: &str = "DEVSANDBOX_ISOLATED_TEST";
+    const ISOLATED_ROOT: &str = "DEVSANDBOX_ISOLATED_ROOT";
+
+    fn isolated(child: &str) -> Result<(), String> {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("devsandbox-clone-{child}-{stamp}"));
+        std::fs::create_dir_all(&root).unwrap();
+        crate::test_support::share_runtime_dirs(&root.join("data"), &root.join("runtime"));
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, rest)| rest);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{child}"), "--nocapture", "--test-threads=1"])
+            .env(ISOLATED_TEST, child)
+            .env(ISOLATED_ROOT, &root)
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_RUNTIME_DIR", root.join("runtime"))
+            .env_remove("SSH_AUTH_SOCK")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "child `{child}` failed:\n{text}");
+        assert!(text.contains("1 passed"), "child `{child}` did not run:\n{text}");
+        Ok(())
+    }
+
+    fn isolated_root(test: &str) -> Option<PathBuf> {
+        (std::env::var(ISOLATED_TEST).ok()? == test).then(|| std::env::var_os(ISOLATED_ROOT).map(PathBuf::from))?
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn checkout(root: &Path) -> PathBuf {
+        let web = root.join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        git(&web, &["init", "-q", "-b", "main"]);
+        std::fs::write(web.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(web.join("README"), "one\n").unwrap();
+        git(&web, &["add", "-A"]);
+        git(&web, &["commit", "-q", "-m", "one"]);
+        git(&web, &["tag", "v1"]);
+        git(&web, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(web.join("F"), "feature\n").unwrap();
+        git(&web, &["add", "F"]);
+        git(&web, &["commit", "-q", "-m", "feature"]);
+        git(&web, &["checkout", "-q", "main"]);
+        git(&web, &["remote", "add", "origin", "https://github.com/o/web"]);
+        git(&web, &["remote", "add", "up", "https://github.com/up/web"]);
+        web.canonicalize().unwrap()
+    }
+
+    fn inodes(dir: &Path, out: &mut BTreeSet<(u64, u64)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = path.symlink_metadata().unwrap();
+            if meta.is_dir() {
+                inodes(&path, out);
+            } else {
+                out.insert((meta.dev(), meta.ino()));
+            }
+        }
+    }
+
+    #[test]
+    fn the_clone_path_is_keyed_by_the_checkout_and_keeps_its_basename() {
+        let a = path(Path::new("/cfg"), Path::new("/u/web"));
+        assert!(a.starts_with("/cfg/.worktrees") && a.ends_with("web"), "{}", a.display());
+        assert!(a.parent().unwrap().file_name().unwrap().to_string_lossy().ends_with(".clone"));
+        assert_ne!(a, path(Path::new("/cfg"), Path::new("/v/web")));
+        assert_eq!(a, path(Path::new("/cfg"), Path::new("/u/web")));
+    }
+
+    #[test]
+    fn origin_takes_the_trusted_url_and_its_recorded_pushurls() {
+        let recorded = [
+            FolderRemote { name: "up".into(), urls: vec!["https://github.com/up/web".into()], pushurls: vec![] },
+            FolderRemote { name: "origin".into(), urls: vec!["https://github.com/o/old".into()], pushurls: vec!["git@github.com:o/web".into()] },
+            FolderRemote { name: "push-only".into(), urls: vec![], pushurls: vec!["git@github.com:o/x".into()] },
+        ];
+        let got = remotes(&recorded, Some("https://github.com/o/web"));
+        assert_eq!(got.len(), 2, "a remote with no URL is left out: {got:?}");
+        assert_eq!(got[0], FolderRemote { name: "origin".into(), urls: vec!["https://github.com/o/web".into()], pushurls: vec!["git@github.com:o/web".into()] });
+        assert_eq!(got[1].name, "up");
+        assert_eq!(remotes(&recorded, None).iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["up"]);
+    }
+
+    #[test]
+    fn a_clone_seeds_branches_tags_work_and_remotes_with_no_shared_file() {
+        isolated("seed_child").unwrap();
+    }
+
+    #[test]
+    fn seed_child() {
+        let Some(root) = isolated_root("seed_child") else { return };
+        let web = checkout(&root);
+        std::fs::write(web.join("README"), "two\n").unwrap();
+        std::fs::write(web.join("S"), "staged\n").unwrap();
+        git(&web, &["add", "S"]);
+        std::fs::write(web.join("U"), "untracked\n").unwrap();
+        std::fs::write(web.join("x.log"), "ignored\n").unwrap();
+        let common = web.join(".git").canonicalize().unwrap();
+        let state = State::path().unwrap();
+        State::update(|s| Ok(s.trusted_origins.insert(super::super::trust_key(&common), "https://github.com/o/pinned".into())))
+            .unwrap();
+        let status = git(&web, &["status", "--porcelain=v1", "-uall"]);
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+
+        let clone = ensure(&cfg, &web).unwrap();
+        assert_eq!(clone, path(&cfg, &web));
+        assert_eq!(git(&web, &["status", "--porcelain=v1", "-uall"]), status, "the checkout is untouched");
+        assert_eq!(git(&web, &["for-each-ref", "refs/devsandbox"]), "", "no ref left in the checkout");
+        assert_eq!(std::fs::read_to_string(clone.join("README")).unwrap(), "two\n");
+        assert_eq!(std::fs::read_to_string(clone.join("S")).unwrap(), "staged\n");
+        assert_eq!(std::fs::read_to_string(clone.join("U")).unwrap(), "untracked\n");
+        assert!(!clone.join("x.log").exists(), "ignored files stay");
+        assert_eq!(git(&clone, &["symbolic-ref", "--short", "HEAD"]), "main");
+        for rev in ["main", "feature", "v1"] {
+            assert_eq!(git(&clone, &["rev-parse", rev]), git(&web, &["rev-parse", rev]), "{rev}");
+        }
+        assert_eq!(git(&clone, &["for-each-ref", "refs/devsandbox"]), "");
+        let (mut ours, mut theirs) = (BTreeSet::new(), BTreeSet::new());
+        inodes(&clone, &mut ours);
+        inodes(&web, &mut theirs);
+        assert!(ours.is_disjoint(&theirs), "a hardlinked file is one the container could rewrite");
+
+        assert_eq!(git(&clone, &["config", "--get-all", "remote.origin.url"]), "https://github.com/o/pinned");
+        assert_eq!(git(&clone, &["config", "--get-all", "remote.up.url"]), "https://github.com/up/web");
+        assert_eq!(git(&clone, &["config", "remote.up.fetch"]), "+refs/heads/*:refs/remotes/up/*");
+        let s = State::load_at(&state).unwrap();
+        let clone_common = clone.join(".git").canonicalize().unwrap();
+        assert_eq!(s.trusted_origins[&super::super::trust_key(&clone_common)], "https://github.com/o/pinned");
+        let key = |p: &Path| p.to_string_lossy().into_owned();
+        assert_eq!(s.folder_remotes[&key(&clone)], s.folder_remotes[&key(&web)], "the clone's fence is the checkout's");
+        assert!(crate::git_guard::held(&clone_common).clone);
+        assert!(!crate::git_guard::held(&common).clone, "the checkout is recorded as one");
+
+        std::fs::write(clone.join("mine"), "work\n").unwrap();
+        std::fs::write(web.join("README"), "three\n").unwrap();
+        assert_eq!(ensure(&cfg, &web).unwrap(), clone);
+        assert!(clone.join("mine").exists(), "reused, never seeded over");
+        assert_eq!(std::fs::read_to_string(clone.join("README")).unwrap(), "two\n");
+        std::fs::remove_dir_all(clone.join(".git")).unwrap();
+        let err = format!("{:#}", ensure(&cfg, &web).unwrap_err());
+        assert!(err.contains("holds no clone"), "{err}");
+        std::fs::remove_dir_all(&clone).unwrap();
+        State::update(|s| {
+            s.folder_remotes.remove(&key(&clone));
+            s.trusted_origins.remove(&super::super::trust_key(&clone_common));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ensure(&cfg, &web).unwrap(), clone);
+        assert_eq!(std::fs::read_to_string(clone.join("README")).unwrap(), "three\n", "a deleted clone is seeded again");
+        let s = State::load_at(&state).unwrap();
+        assert_eq!(s.trusted_origins[&super::super::trust_key(&clone_common)], "https://github.com/o/pinned");
+        assert!(s.folder_remotes.contains_key(&key(&clone)));
+    }
+
+    #[test]
+    fn a_recorded_alias_seeds_and_an_include_is_refused() {
+        isolated("classes_child").unwrap();
+    }
+
+    #[test]
+    fn classes_child() {
+        let Some(root) = isolated_root("classes_child") else { return };
+        let web = checkout(&root);
+        git(&web, &["config", "alias.co", "!echo hi"]);
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let clone = ensure(&cfg, &web).unwrap();
+        assert_eq!(git(&clone, &["rev-parse", "main"]), git(&web, &["rev-parse", "main"]));
+
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&other, &["init", "-q", "-b", "main"]);
+        git(&other, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&other, &["config", "include.path", "../x"]);
+        let other = other.canonicalize().unwrap();
+        let err = format!("{:#}", ensure(&cfg, &other).unwrap_err());
+        assert!(err.contains("include.path"), "{err}");
+        let at = path(&cfg, &other);
+        assert!(!at.exists(), "no half clone");
+        assert_eq!(std::fs::read_dir(at.parent().unwrap()).map(|d| d.count()).unwrap_or(0), 0, "no seeding dir left");
+    }
+
+    #[test_utils::docker_test]
+    fn run_binds_the_clone_and_never_the_checkouts_git_with_docker() -> Result<(), String> {
+        isolated("run_child")
+    }
+
+    #[test]
+    fn run_child() {
+        use crate::runtime::{backend, NAME_PREFIX};
+        let Some(root) = isolated_root("run_child") else { return };
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let repo = repo.canonicalize().unwrap();
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let cfg = cfg.canonicalize().unwrap();
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&other, &["init", "-q", "-b", "main"]);
+        git(&other, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let sandbox = format!("clone-{}", std::process::id());
+        let leak = format!("leak-{}", std::process::id());
+        std::fs::write(
+            cfg.join(crate::config::CONFIG_FILE),
+            format!(
+                "[sandbox.{sandbox}]\nfolder = \"../repo\"\nimage = \"alpine:3.20\"\ncheckout = \"clone\"\n\n\
+                 [sandbox.{leak}]\nfolder = \"../other\"\nimage = \"alpine:3.20\"\ncheckout = \"clone\"\n\
+                 mounts = [\"source=${{localWorkspaceFolder}}/.git,target=/host-git\"]\n"
+            ),
+        )
+        .unwrap();
+        let project = crate::commands::services::project_id(&cfg).unwrap();
+        let (one, two) = (format!("{sandbox}-1"), format!("{sandbox}-2"));
+        let cleanup = || {
+            for name in [&one, &two, &leak] {
+                crate::commands::rm::remove_container(&format!("{NAME_PREFIX}{name}"), &project, name);
+            }
+        };
+        crate::test_support::with_cleanup(cleanup, || {
+            let clone = path(&cfg, &repo);
+            super::super::run(&cfg, Some(sandbox.clone()), Some(one.clone()), None, None, Default::default()).unwrap();
+            let state = State::load().unwrap();
+            let info = &state.instances[&one];
+            assert_eq!((info.folder.as_path(), info.base_folder.as_path()), (clone.as_path(), clone.as_path()));
+            assert_eq!(info.checkout.as_deref(), Some(repo.as_path()));
+            assert_eq!(info.workspace, "/workspaces/repo");
+            let out = crate::test_support::runtime_cmd()
+                .args(["inspect", "-f", "{{range .Mounts}}{{.Source}}={{.Destination}}\n{{end}}", &info.container])
+                .output()
+                .unwrap();
+            let mounts = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(mounts.lines().any(|m| m == format!("{}=/workspaces/repo", clone.display())), "{mounts}");
+            assert!(!mounts.lines().any(|m| m.starts_with(&repo.display().to_string())), "the checkout is never bound: {mounts}");
+            assert!(backend().is_running(&info.container).unwrap().is_some());
+
+            std::fs::write(clone.join("work"), "x\n").unwrap();
+            let err = super::super::run(&cfg, Some(sandbox.clone()), Some(two.clone()), None, None, Default::default()).unwrap_err();
+            assert!(format!("{err:#}").contains(crate::NOT_SUPPORTED_YET), "{err:#}");
+            crate::commands::rm::rm(&one, Some(true), true, false).unwrap();
+            assert!(clone.join("work").exists(), "the clone stays after rm");
+            super::super::run(&cfg, Some(sandbox.clone()), Some(two.clone()), None, None, Default::default()).unwrap();
+            assert!(clone.join("work").exists(), "a later run reuses it");
+            assert_eq!(State::load().unwrap().instances[&two].folder, clone);
+
+            std::fs::remove_dir_all(&clone).unwrap();
+            crate::commands::rebuild::rebuild(&cfg, Some(two.clone()), false, true, false).unwrap();
+            assert!(clone.join(".git").is_dir() && !clone.join("work").exists(), "rebuild seeds a deleted clone again");
+
+            let err = super::super::run(&cfg, Some(leak.clone()), Some(leak.clone()), None, None, Default::default()).unwrap_err();
+            assert!(format!("{err:#}").contains("this sandbox works on a clone of that checkout"), "{err:#}");
+        });
+    }
+}

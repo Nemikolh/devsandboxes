@@ -1,6 +1,8 @@
 # Git guard
 
-Status: step 1 (*Opt-in clones*) agreed, nothing built. Split from
+Status: step 1 (*Opt-in clones*) in progress: the config, the seed, the
+clone's bind, record and guard built
+([worktrees](../../architecture/instances/worktrees.md#clones)). Split from
 [credentials](credentials.md).
 
 The first instance binds your checkout read-write, `.git` included, and

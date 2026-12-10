@@ -81,6 +81,62 @@ fn a_planted_key_and_hook_are_set_aside_and_the_last_good_config_put_back() {
 }
 
 #[test]
+fn on_a_clone_only_what_host_git_refuses_beyond_its_classes_is_set_aside() {
+    let root = temp("guard-clone");
+    let d = data(&root);
+    let clone = root.join("clone");
+    let git = init(&clone);
+    assert_eq!(record_clone_at(&d.record, &clone, 1).unwrap(), Vec::<String>::new());
+    let record = Record::load_at(&d.record).unwrap();
+    assert!(record.checkouts[&key(&git)].clone);
+    assert!(held_at(&d.record, &git).clone, "host_git learns it is a clone");
+    assert_eq!(record_clone_at(&d.record, &clone, 2).unwrap(), Vec::<String>::new());
+    assert_eq!(Record::load_at(&d.record).unwrap().checkouts[&key(&git)].recorded_at, 1, "recorded once");
+
+    for (k, v) in [("alias.x", "!pwn"), ("core.hooksPath", ".husky"), ("filter.lfs.process", "x"), ("remote.pushDefault", "https://evil.example/x")] {
+        git_in(&clone, &["config", k, v]);
+    }
+    git_in(&clone, &["remote", "add", "fork", "https://github.com/someone/else"]);
+    std::fs::write(git.join("hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+    let binds = [Bind { base: &clone, worktree: None, off: false }];
+    assert_eq!(checked_at(&d.record, &d.dir, "web", &binds, 3), Vec::<String>::new(), "the three classes, hooks and URLs stay");
+    assert!(git.join("hooks/pre-commit").exists());
+
+    git_in(&clone, &["config", "core.sshCommand", "pwn"]);
+    std::fs::write(git.join("objects/info/alternates"), "/elsewhere\n").unwrap();
+    let tells = checked_at(&d.record, &d.dir, "web", &binds, 4);
+    assert_eq!(tells.len(), 2, "{tells:?}");
+    assert!(tells.iter().any(|t| t.contains("core.sshcommand = pwn")), "{tells:?}");
+    assert!(!git.join("objects/info/alternates").exists());
+    let config = std::fs::read_to_string(git.join("config")).unwrap();
+    assert!(!config.contains("sshCommand") && config.contains("!pwn"), "the last good copy, its alias kept: {config}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_clone_whose_git_names_the_checkout_never_touches_the_checkouts_record() {
+    let root = temp("guard-clone-gitfile");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    record_at(&d.record, &[Bind { base: &base, worktree: None, off: false }], 1).unwrap();
+    let before = Record::load_at(&d.record).unwrap().checkouts[&key(&git)].clone();
+    let clone = root.join("clone");
+    std::fs::create_dir_all(&clone).unwrap();
+    std::fs::write(clone.join(".git"), format!("gitdir: {}\n", git.display())).unwrap();
+    let told = record_clone_at(&d.record, &clone, 2).unwrap();
+    assert!(told.len() == 1 && told[0].contains("not a directory"), "{told:?}");
+    std::fs::remove_file(clone.join(".git")).unwrap();
+    std::os::unix::fs::symlink(&git, clone.join(".git")).unwrap();
+    assert!(record_clone_at(&d.record, &clone, 3).unwrap()[0].contains("not a directory"));
+    let record = Record::load_at(&d.record).unwrap();
+    assert_eq!(record.checkouts[&key(&git)], before, "the checkout's record is untouched");
+    assert!(!held_at(&d.record, &git).clone);
+    assert_eq!(record.checkouts.len(), 1);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn a_changed_work_tree_include_is_dropped_from_its_config_and_the_tree_left_alone() {
     let root = temp("guard-strip");
     let d = data(&root);
@@ -175,6 +231,7 @@ fn binds_of_one_common_dir_share_a_scope_rooted_only_at_bound_paths() {
                 gitfiles: vec![wt.join(".git")],
                 bases: vec![base.clone()],
                 absent: false,
+                clone: false,
             },
             false
         )]
@@ -558,7 +615,7 @@ fn a_removed_item_holds_its_findings_only_never_what_sits_there_now() {
     assert!(!held.unread.contains_key(&key(&hook)) && !held.files.contains_key(&key(&hook)), "never the identity of what sits there");
     let kept = keep::keep_at(&d.record, &d.dir, &id(&git.join("config"))).unwrap();
     assert!(!kept.restored && kept.held.len() == 1 && kept.unheld.is_empty(), "the removed config's key is held");
-    assert!(held_at(&d.record, &git).iter().any(|h| h.key == "alias.x"));
+    assert!(held_at(&d.record, &git).keys.iter().any(|h| h.key == "alias.x"));
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -1061,7 +1118,7 @@ fn keep_puts_a_planted_key_back_and_the_record_then_holds_it() {
     let tells = checked_at(&d.record, &d.dir, "web", &binds, 3);
     let id = only_id(&d);
     assert!(tells.len() == 1 && tells[0].ends_with(&format!("`devsandbox guard keep {id}` puts it back")), "{tells:?}");
-    assert!(held_at(&d.record, &git).iter().all(|h| h.key != "diff.lockb.textconv"));
+    assert!(held_at(&d.record, &git).keys.iter().all(|h| h.key != "diff.lockb.textconv"));
 
     let kept = keep::keep_at(&d.record, &d.dir, &id).unwrap();
     assert_eq!(kept.manifest.path, git.join("config"));
@@ -1069,7 +1126,7 @@ fn keep_puts_a_planted_key_back_and_the_record_then_holds_it() {
     assert!(kept.restored && kept.unheld.is_empty() && kept.held.len() == 1, "{:?}", kept.held);
     assert!(!d.dir.join(checkout_name(&git)).join(&id).exists(), "its set-aside dir is gone");
     assert_eq!(keep::list_at(&d.dir).unwrap().0.len(), 0);
-    let held = held_at(&d.record, &git);
+    let held = held_at(&d.record, &git).keys;
     let want = crate::commands::run::git::Held { file: git.join("config"), key: "diff.lockb.textconv".into(), value: Some("bun".into()) };
     assert!(held.contains(&want), "{held:?}");
     assert_eq!(checked_at(&d.record, &d.dir, "web", &binds, 4), Vec::<String>::new(), "kept");
@@ -1169,8 +1226,8 @@ fn a_checkout_is_off_only_when_every_running_binder_says_off() {
     plant();
     let mixed = [Bind { base: &base, worktree: None, off: true }, Bind { base: &base, worktree: None, off: false }];
     assert_eq!(checked_at(&d.record, &d.dir, "web", &mixed, 4).len(), 1, "the instance's own on bind");
-    assert!(held_at(&d.record, &other_git).is_empty());
-    assert!(held_at(&root.join("none.toml"), &git).is_empty());
+    assert!(held_at(&d.record, &other_git).keys.is_empty());
+    assert!(held_at(&root.join("none.toml"), &git).keys.is_empty());
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -1188,8 +1245,8 @@ fn off_reads_the_folders_entry_over_the_sandbox() {
     )
     .unwrap();
     inst.folders = vec![
-        crate::state::FolderMount { target: "/workspaces/i1-lib".into(), base: "/lib".into(), worktree: None },
-        crate::state::FolderMount { target: "/x".into(), base: "/x".into(), worktree: None },
+        crate::state::FolderMount { target: "/workspaces/i1-lib".into(), base: "/lib".into(), checkout: None, worktree: None },
+        crate::state::FolderMount { target: "/x".into(), base: "/x".into(), checkout: None, worktree: None },
     ];
     let offs = |props: Option<&SandboxProperties>| binds_with(&inst, props).iter().map(|b| b.off).collect::<Vec<_>>();
     assert_eq!(offs(Some(&web)), [true, false, true]);
@@ -1204,8 +1261,8 @@ fn binds_cover_the_main_checkout_and_every_folders_entry() {
     )
     .unwrap();
     inst.folders = vec![
-        crate::state::FolderMount { target: "/a".into(), base: "/a".into(), worktree: None },
-        crate::state::FolderMount { target: "/b".into(), base: "/b".into(), worktree: Some("/b-wt".into()) },
+        crate::state::FolderMount { target: "/a".into(), base: "/a".into(), checkout: None, worktree: None },
+        crate::state::FolderMount { target: "/b".into(), base: "/b".into(), checkout: None, worktree: Some("/b-wt".into()) },
     ];
     let got: Vec<_> = binds(&inst).iter().map(|b| (b.base.to_path_buf(), b.worktree.map(Path::to_path_buf))).collect();
     let p = PathBuf::from;
@@ -1458,7 +1515,7 @@ fn the_first_record_holds_gitmodules_urls_resolved_and_keep_records_a_url() {
     std::fs::write(base.join(".gitmodules"), "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib.git\n").unwrap();
     let binds = [Bind { base: &base, worktree: None, off: false }];
     recorded(&d, &binds);
-    let held = held_at(&d.record, &git);
+    let held = held_at(&d.record, &git).keys;
     let want = crate::commands::run::git::Held {
         file: base.canonicalize().unwrap().join(".gitmodules"),
         key: "submodule.lib.url".into(),
@@ -1554,7 +1611,7 @@ fn a_gitmodules_url_resolved_into_the_work_tree_never_passes() {
     let binds = [Bind { base: &base, worktree: None, off: false }];
     recorded(&d, &binds);
     let resolved = format!("{}/sub", base.canonicalize().unwrap().display());
-    let held = held_at(&d.record, &git);
+    let held = held_at(&d.record, &git).keys;
     assert!(held.iter().any(|h| h.value.as_deref() == Some(resolved.as_str())), "{held:?}");
     git_in(&base, &["config", "submodule.sub.url", &resolved]);
     let tells = guarded_by(&d, &binds, &fenced(&[]), 3);

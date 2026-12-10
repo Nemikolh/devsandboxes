@@ -26,6 +26,7 @@ pub(crate) mod cancel;
 mod binds;
 pub(crate) mod cgroup;
 pub(crate) mod claims;
+mod clone;
 mod editor;
 mod facts;
 mod folders;
@@ -158,8 +159,13 @@ pub fn run(
         .to_string_lossy()
         .into_owned();
     let config_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let checkout = (props.checkout.unwrap_or_default() == crate::config::Checkout::Clone).then(|| folder.clone());
+    let folder = match &checkout {
+        Some(checkout) => clone::path(&config_dir, checkout),
+        None => folder,
+    };
     let config_dir_str = config_dir.to_string_lossy().into_owned();
-    let folder_str = folder.to_string_lossy().into_owned();
+    let folder_str = checkout.as_deref().unwrap_or(&folder).to_string_lossy().into_owned();
     let shared_volumes = config_dir.join("shared-volumes").to_string_lossy().into_owned();
 
     let mut state = State::load()?;
@@ -217,6 +223,13 @@ pub fn run(
     };
 
     let use_worktree = base_in_use(&state, &folder) || extras.dispatcher.is_some();
+    if let (Some(checkout), true) = (&checkout, use_worktree) {
+        bail!(
+            "`checkout = \"clone\"` for a dispatcher's child or a second instance on `{}`: {}",
+            checkout.display(),
+            crate::NOT_SUPPORTED_YET
+        );
+    }
     let planned_worktree = config_dir.join(".worktrees").join(&instance_id);
 
     let provisional = Instance {
@@ -226,6 +239,7 @@ pub fn run(
         container: container_name.clone(),
         folder: if use_worktree { planned_worktree.clone() } else { folder.clone() },
         base_folder: folder.clone(),
+        checkout: checkout.clone(),
         worktree: None,
         branch: None,
         branch_created: true,
@@ -277,8 +291,16 @@ pub fn run(
 
     let mut branch_start = None;
     let result = (|| {
-        binds::Fence::for_run(dir, &state, &instance_id).check_path(&folder.to_string_lossy(), "`folder`")?;
-        crate::git_guard::record(&[crate::git_guard::Bind { base: &folder, worktree: None, off: false }]);
+        let fence = binds::Fence::for_run(dir, &state, &instance_id);
+        let bound = checkout.as_deref().unwrap_or(&folder);
+        fence.check_path(&bound.to_string_lossy(), "`folder`")?;
+        if checkout.is_some() {
+            fence.check_path(&folder.to_string_lossy(), "the clone of `folder`")?;
+        }
+        crate::git_guard::record(&[crate::git_guard::Bind { base: bound, worktree: None, off: false }]);
+        if let Some(checkout) = &checkout {
+            clone::ensure_at(&folder, checkout)?;
+        }
         let (source, worktree, branch, branch_created) =
             prepare_worktree(&folder, use_worktree, &planned_worktree, branch_override, base_override, &extras, props, &var_ctx, &state)?;
         if branch_created && worktree.is_some() {
@@ -299,6 +321,7 @@ pub fn run(
             &instance_id,
             &source,
             &folder,
+            checkout.clone(),
             worktree,
             branch,
             branch_created,
@@ -508,6 +531,7 @@ pub(crate) fn materialize(
     instance_id: &str,
     source: &Path,
     folder: &Path,
+    checkout: Option<PathBuf>,
     worktree: Option<PathBuf>,
     branch: Option<String>,
     branch_created: bool,
@@ -544,7 +568,7 @@ pub(crate) fn materialize(
         .into_owned();
     let config_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let config_dir_str = config_dir.to_string_lossy().into_owned();
-    let folder_str = folder.to_string_lossy().into_owned();
+    let folder_str = checkout.as_deref().unwrap_or(folder).to_string_lossy().into_owned();
     let shared_volumes = config_dir.join("shared-volumes").to_string_lossy().into_owned();
     let var_ctx = MountContext {
         config_dir: &config_dir_str,
@@ -561,16 +585,38 @@ pub(crate) fn materialize(
             .unwrap_or_else(|| format!("/workspaces/{basename}")),
         &var_ctx,
     );
-    let extra_folders = resolve_folders(dir, &var_ctx, &workspace, props)?;
+    let mut extra_folders = resolve_folders(dir, &var_ctx, &workspace, props)?;
     crate::worker_policy::enforce(dir, |p| {
         extra_folders.iter().try_for_each(|f| p.check_path(&f.host, &format!("`folders` entry `{}`", f.target)))
     })?;
     let fence = binds::Fence::for_run(dir, state, instance_id);
+    if let Some(checkout) = &checkout {
+        fence.check_path(&checkout.to_string_lossy(), "`folder`")?;
+    }
     fence.check_folders(folder, &extra_folders)?;
+    for f in extra_folders.iter().filter(|f| f.checkout.is_some()) {
+        let clone = clone::path(&config_dir, &f.host);
+        fence.check_path(&clone.to_string_lossy(), &format!("the clone of `folders` entry `{}`", f.target))?;
+    }
+    if let Some(checkout) = &checkout {
+        clone::ensure_at(folder, checkout)?;
+    }
     let first: Vec<_> = std::iter::once(crate::git_guard::Bind { base: folder, worktree: worktree.as_deref(), off: false })
         .chain(extra_folders.iter().map(|f| crate::git_guard::Bind { base: &f.host, worktree: None, off: false }))
         .collect();
     crate::git_guard::record(&first);
+    if let Some(checkout) = &checkout {
+        notes::note(clone::note(instance, checkout, folder));
+    }
+    for f in extra_folders.iter_mut() {
+        if let Some(checkout) = &f.checkout {
+            f.host = clone::ensure(&config_dir, checkout)?;
+            notes::note(clone::note(instance, checkout, &f.host));
+        }
+    }
+    let cloned: Vec<PathBuf> = checkout.iter().chain(extra_folders.iter().filter_map(|f| f.checkout.as_ref())).cloned().collect();
+    let fence = fence.cloning(cloned.iter().map(PathBuf::as_path));
+    fence.check_folders(folder, &extra_folders)?;
 
     let policy = crate::worker_policy::Policy::for_dir(dir)?;
 
@@ -701,7 +747,7 @@ pub(crate) fn materialize(
         bind_dirs: mut created_dirs,
         instance_binds: mut instance_bind_targets,
         preexisting: mut preexisting_binds,
-    } = resolve_mounts(dir, folder, &basename, instance_id, sandbox, Some(&container_env), &fence)?;
+    } = resolve_mounts(dir, checkout.as_deref().unwrap_or(folder), &basename, instance_id, sandbox, Some(&container_env), &fence)?;
     for fm in &folder_mounts {
         mounts.push(format!(
             "type=bind,source={},target={}",
@@ -950,6 +996,7 @@ pub(crate) fn materialize(
         container: container.clone(),
         folder: source.to_path_buf(),
         base_folder: folder.to_path_buf(),
+        checkout,
         worktree,
         branch,
         branch_created,
@@ -1300,6 +1347,7 @@ mod tests {
             container: format!("{NAME_PREFIX}{name}"),
             folder: "/tmp/repo".into(),
             base_folder: "/tmp/repo".into(),
+            checkout: None,
             worktree: None,
             branch: None,
             branch_created: true,
@@ -1531,6 +1579,7 @@ mod tests {
         other.folders.push(crate::state::FolderMount {
             target: "/workspaces/repo".into(),
             base: base.into(),
+            checkout: None,
             worktree: Some("/cfg/.worktrees/other.folders/repo-12345678".into()),
         });
         state.instances.insert("other".into(), other);

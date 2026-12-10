@@ -5,7 +5,10 @@
 //! whose source covers a config root (the one running and every one an
 //! instance in `state.toml` came from), covers a whole `shared-volumes/`
 //! dir, or covers or lies in another instance's worktree or per-instance
-//! bind dir; and a mount of another instance's per-instance named volume.
+//! bind dir; a mount of another instance's per-instance named volume; and,
+//! for an instance on clones (`checkout = "clone"`), a bind that covers a
+//! checkout it clones or reaches into that checkout's `.git` ([`Fence::cloning`]),
+//! so `${localWorkspaceFolder}`, still the checkout, can't bring it back.
 //! Paths are compared in `key_guard`'s forms ([`key_guard::source_forms`]),
 //! which already refuses what it guards.
 //!
@@ -41,6 +44,7 @@ pub(crate) enum Fenced {
     Worktree(String),
     Volume(String),
     NamedVolume(String),
+    Cloned,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +85,12 @@ impl fmt::Display for Refused {
                 "refused: volume `{source}` is instance `{other}`'s per-instance volume (name it with \
                  `${{instance}}` so each instance gets its own)"
             ),
+            Fenced::Cloned => write!(
+                f,
+                "refused: {what} `{source}` reaches `{reaches}`, read-only too: this sandbox works on a clone of \
+                 that checkout (`checkout = \"clone\"`), so it never holds the checkout or its .git (bind from \
+                 the clone, or set `checkout = \"bind\"`)"
+            ),
         }
     }
 }
@@ -92,21 +102,26 @@ struct Entry {
     path: PathBuf,
     resolved: PathBuf,
     fenced: Fenced,
+    inside: bool,
 }
 
 impl Entry {
     fn new(path: &Path, fenced: Fenced) -> Entry {
+        let inside = matches!(fenced, Fenced::Worktree(_) | Fenced::Volume(_));
+        Entry::with(path, fenced, inside)
+    }
+
+    fn with(path: &Path, fenced: Fenced, inside: bool) -> Entry {
         let path = key_guard::lexical(path);
         let resolved = worker_policy::resolve(&path).unwrap_or_else(|| path.clone());
-        Entry { path, resolved, fenced }
+        Entry { path, resolved, fenced, inside }
     }
 
     fn reached_by(&self, forms: &[PathBuf]) -> bool {
-        let inside = matches!(self.fenced, Fenced::Worktree(_) | Fenced::Volume(_));
         forms.iter().any(|f| {
             self.path.starts_with(f)
                 || self.resolved.starts_with(f)
-                || (inside && (f.starts_with(&self.path) || f.starts_with(&self.resolved)))
+                || (self.inside && (f.starts_with(&self.path) || f.starts_with(&self.resolved)))
         })
     }
 }
@@ -169,6 +184,20 @@ impl Fence {
             .map(|(name, i)| (name.as_str(), i))
             .collect();
         Fence::new(&roots, &others, std::env::var_os("HOME").map(PathBuf::from))
+    }
+
+    pub(crate) fn for_instance(dir: &Path, state: &State, instance_id: &str) -> Fence {
+        let own = state.instances.values().filter(|i| i.instance_id == instance_id);
+        let cloned = own.flat_map(|i| i.checkout.iter().chain(i.folders.iter().filter_map(|f| f.checkout.as_ref())));
+        Fence::for_run(dir, state, instance_id).cloning(cloned.map(PathBuf::as_path))
+    }
+
+    pub(crate) fn cloning<'a>(mut self, checkouts: impl IntoIterator<Item = &'a Path>) -> Fence {
+        for checkout in checkouts {
+            self.entries.push(Entry::with(checkout, Fenced::Cloned, false));
+            self.entries.push(Entry::with(&checkout.join(".git"), Fenced::Cloned, true));
+        }
+        self
     }
 
     pub(crate) fn check_path(&self, source: &str, what: &str) -> Result<(), Refused> {
@@ -259,7 +288,7 @@ fn overlaps(e: &Entry, forms: &[PathBuf]) -> bool {
 }
 
 pub(crate) fn check_argv(dir: &Path, argv: &[String], instance_id: &str) -> Result<()> {
-    Fence::for_run(dir, &State::load()?, instance_id).check_argv(argv)?;
+    Fence::for_instance(dir, &State::load()?, instance_id).check_argv(argv)?;
     Ok(())
 }
 
@@ -461,6 +490,27 @@ mod tests {
     }
 
     #[test]
+    fn the_checkouts_an_instance_clones_are_fenced_from_its_mounts() {
+        let base = fixture("cloned");
+        let (cfg, repo) = (base.join("cfg"), base.join("repo"));
+        let mut me = instance("me", &cfg, &cfg.join(".worktrees/repo-12345678.clone/repo"));
+        me.checkout = Some(repo.clone());
+        me.folders.push(FolderMount { target: "/w/lib".into(), base: cfg.join(".worktrees/lib.clone/lib"), checkout: Some(base.join("outside/lib")), worktree: None });
+        let mut state = State::default();
+        state.instances.insert("me".into(), me);
+        let fence = Fence::for_instance(&cfg, &state, "me");
+        for source in [s(&repo), s(&repo.join(".git")), s(&repo.join(".git/hooks")), format!("{}/x/..", s(&repo)), s(&base.join("outside")), s(&base.join("outside/lib/.git"))] {
+            let err = fence.check_mount(&format!("type=bind,source={source},target=/c,readonly")).unwrap_err();
+            assert_eq!(err.fenced, Fenced::Cloned, "{source}");
+            assert!(err.to_string().contains("this sandbox works on a clone of that checkout"), "{err}");
+        }
+        assert_eq!(fence.check_path(&s(&repo.join("node_modules")), "bind mount of"), Ok(()), "a dir of the work tree but .git");
+        assert_eq!(fence.check_path(&s(&cfg.join(".worktrees/repo-12345678.clone/repo")), "`folder`"), Ok(()), "its clone");
+        assert_eq!(Fence::for_instance(&cfg, &state, "other").check_path(&s(&repo), "`folder`"), Ok(()), "another instance's checkout is its own business");
+        assert_eq!(Fence::for_run(&cfg, &state, "me").check_path(&s(&repo), "`folder`"), Ok(()), "run checks the checkout itself before cloning");
+    }
+
+    #[test]
     fn a_whole_shared_volumes_dir_is_refused_a_subdir_is_not() {
         let base = fixture("sv");
         let cfg = base.join("cfg");
@@ -486,6 +536,7 @@ mod tests {
         other.folders.push(FolderMount {
             target: "/workspaces/lib".into(),
             base: base.join("outside"),
+            checkout: None,
             worktree: Some(cfg.join(".worktrees/web-2.folders/lib-12345678")),
         });
         other.bind_dirs.push(cfg.join("shared-volumes/dispatcher/web-2"));
@@ -565,7 +616,7 @@ mod tests {
         let fence = Fence::new(&[nested], &[], None);
         assert!(fence.check_folders(&base.join("repo"), &[]).is_err());
         let fence = Fence::new(std::slice::from_ref(&cfg), &[], None);
-        let lib = ResolvedFolder { target: "/workspaces/.cfg".into(), host: cfg.clone(), mode: crate::config::FolderWorktree::Auto };
+        let lib = ResolvedFolder { target: "/workspaces/.cfg".into(), host: cfg.clone(), mode: crate::config::FolderWorktree::Auto, checkout: None };
         let err = fence.check_folders(&base.join("repo"), &[lib]).unwrap_err();
         assert_eq!(err.what, "`folders` entry `/workspaces/.cfg`");
         assert_eq!(fence.check_folders(&base.join("repo"), &[]), Ok(()));

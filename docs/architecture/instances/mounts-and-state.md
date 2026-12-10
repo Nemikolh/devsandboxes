@@ -13,7 +13,8 @@ Code: `src/commands/run/mounts.rs` (`resolve_mounts`, `last_wins_by_target`,
 `src/commands/run/editor.rs` (`write_vscode_name_config`),
 `src/commands/vscode.rs` (`launch`), `src/commands/run/ssh_agent.rs`,
 `src/commands/run/binds.rs` (`Fence`, `check_argv`, `warnings`),
-`src/commands/run/mod.rs` (`materialize`, `run_container`), `src/config.rs`
+`src/commands/run/mod.rs` (`materialize`, `run_container`),
+`src/commands/run/clone.rs` (`ensure`), `src/config.rs`
 (`Mount`, `MountContext`, `known_cache`, `SandboxProperties::caches`),
 `src/git_guard/hooks.rs` (`seen`, `Sandbox::prepare`, `install`).
 
@@ -31,8 +32,9 @@ paths.
 
 In `materialize` / `run_container`:
 
-- **Workspace**: the instance's `folder` (base checkout or worktree) at
-  `workspaceFolder` (default `/workspaces/<basename>`), also the workdir.
+- **Workspace**: the instance's `folder` (base checkout, worktree, or with
+  `checkout = "clone"` its clone, never the checkout: [worktrees](worktrees.md#clones))
+  at `workspaceFolder` (default `/workspaces/<basename>`), also the workdir.
 - **Git companion** (worktree instances, and each `folders` worktree's base):
   `<base>/.git` read-write at the identical path
   ([worktrees](worktrees.md)).
@@ -89,7 +91,8 @@ In `materialize` / `run_container`:
   volume name or bind source), are where a credential claim's phantom
   files may be written ([images and features](images-and-features.md#credential-claims),
   *Phantom files*).
-- **`folders`**: each entry (or its detached worktree) at its container path.
+- **`folders`**: each entry (or its detached worktree, or its clone) at its
+  container path.
 - **`caches`**: one entry per name, the last one winning
   (`SandboxProperties::caches`), bind-mounted at
   `/var/cache/devsandbox/<dir>` plus the tool's env var(s) pointing there
@@ -149,6 +152,15 @@ without credential claims, read-only too, a bind whose source:
   `.worktrees/<id>.folders/`, its recorded `worktree` and `folders`
   worktrees) or per-instance bind dir (`Instance.bind_dirs`, its
   shell-history dir);
+- for an instance on clones (`checkout = "clone"`), covers a checkout it
+  clones (its `Instance.checkout`, each `FolderMount.checkout`) or lies in
+  that checkout's `.git` (`Fence::cloning`; `Fenced::Cloned` says the
+  sandbox works on a clone of it). `${localWorkspaceFolder}` stays the
+  checkout, as devcontainer defines it, so this is what keeps a `mounts`
+  entry of it, or of its `.git`, from bringing the checkout back; a dir of
+  its work tree outside `.git` passes. `materialize` adds them once each
+  checkout passed the fence itself and its clone is seeded, and
+  `binds::check_argv` from the instance's record (`Fence::for_instance`);
 
 and a mount of another instance's per-instance named volume
 (`Instance.volumes`). Sources are compared as `key_guard` compares them
@@ -310,6 +322,11 @@ whole `.git`), so every host git call on a sandbox's repo goes through
   `config`, and its own `config.worktree` only under
   `extensions.worktreeConfig`; `run::git::remote_names`,
   `run::git::names_a_remote`).
+  On a clone devsandbox seeded (the record marks it `clone`,
+  `run::git::Holds::clone`) the three classes pass whatever their value,
+  with no record, each filter name found neutralized as a recorded one
+  is: the user's git never reads a clone, and host git neutralizes or
+  never reads those keys.
   The URL keys `refusal` allows pass as they did: `fetch_trusted_origin`
   pins origin's. Every other key
   (`core.sshCommand`, which `fetch_trusted_origin` reads over an ssh URL,
@@ -446,14 +463,28 @@ follow, best effort: an error is a warning, never a failed command.
   until included files are hashed and embedded git dirs checked too. Recording hashes every hook and reads
   past the budget's end as nothing else does: what it can't read in
   budget is held by identity. A base of
-  an already recorded common dir only joins its bases.
+  an already recorded common dir only joins its bases. With `checkout =
+  "clone"` the checkout is recorded when its clone is seeded
+  (`commands::run::clone::ensure`), as a bind's at its first `run`: no
+  sandbox ever writes it. The clone is recorded by `git_guard::record_clone`
+  once seeded, and at each `run` and `rebuild` that binds it with no record
+  yet, marked `clone` (`record::Checkout::clone`): only when `<clone>/.git`
+  is a real dir resolving to itself, never a gitfile's or symlink's target
+  (the sandbox writes the clone, and could name the checkout's git dir),
+  and never over an existing record of that git dir.
 - **Scope** (`git_guard::scopes`): a bind's common dir is always the one
   its base was recorded with, never what its `.git` names now. The roots
   are the bases, the bound worktrees and that common dir. A base with a
   `.git` but no record is warned about and not checked; one recorded
   absent is a scope of its own (`checks::Scope::absent`), rooted at the
   base, checked by `checks::pass_within` as *Bound folders inside a
-  repo* says.
+  repo* says. A clone's scope (`Scope::clone`, from its record) checks
+  only what `host_git` refuses beyond its three classes: the root
+  `.git`, the pointer findings and each config's keys but those classes
+  (`run::git::recordable`), in the common dir, its `worktrees/<n>` and
+  submodule git dirs; no hooks, index read, URLs or legacy remotes, since
+  the user's git never reads a clone. Its hooks bind stays (*Hooks*): the
+  sandbox's hooks stay in the sandbox and its hook managers keep working.
 - **Root `.git`**: a base's `.git` that isn't what was recorded (a
   symlink, a gitfile where a dir was, another gitfile, a dir where a
   gitfile was, missing) is a finding. A recorded gitfile goes back. A

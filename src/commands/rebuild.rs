@@ -114,6 +114,7 @@ fn recreate(
     let container = info.container.clone();
     let source = info.folder.clone();
     let base_folder = info.base_folder.clone();
+    let checkout = info.checkout.clone();
     let worktree = info.worktree.clone();
     let branch = info.branch.clone();
     let branch_created = info.branch_created;
@@ -132,6 +133,7 @@ fn recreate(
         &instance_id,
         &source,
         &base_folder,
+        checkout,
         worktree,
         branch,
         branch_created,
@@ -196,6 +198,7 @@ mod tests {
             container: "devsandbox-web".into(),
             folder: "/home/u/site".into(),
             base_folder: "/home/u/site".into(),
+            checkout: None,
             worktree: None,
             branch: None,
             branch_created: true,

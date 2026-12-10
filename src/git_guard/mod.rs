@@ -8,7 +8,10 @@
 //! kept; a `core.hooksPath` moves into the sandbox's own git config instead
 //! ([`hooks`]). A watch pass also returns what it read, for the watch to
 //! watch, and skips check 8 and check 9's enclosing-repo part unless an index
-//! changed; the commands' passes always run both.
+//! changed; the commands' passes always run both. A clone devsandbox seeded
+//! (`checkout = "clone"`, [`record_clone`]) is no checkout of the user's:
+//! their git never reads it, so its scope (`Scope::clone`) sets aside only
+//! what `host_git` refuses beyond the three classes it passes there.
 //!
 //! Best effort: an error warns and never fails the command, and only the
 //! paths [`checks`] lists are closed. The record (`git-guard.toml`) is
@@ -101,8 +104,9 @@ pub(crate) fn binds(inst: &Instance) -> Vec<Bind<'_>> {
 
 fn binds_with<'a>(inst: &'a Instance, props: Option<&SandboxProperties>) -> Vec<Bind<'a>> {
     let config_dir = inst.config_dir.as_deref().unwrap_or(Path::new(""));
-    let (config, folder) = (config_dir.to_string_lossy(), inst.base_folder.to_string_lossy());
-    let basename = inst.base_folder.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let checkout = inst.checkout.as_ref().unwrap_or(&inst.base_folder);
+    let (config, folder) = (config_dir.to_string_lossy(), checkout.to_string_lossy());
+    let basename = checkout.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     let shared = config_dir.join("shared-volumes");
     let ctx = MountContext {
         config_dir: &config,
@@ -131,17 +135,16 @@ pub(crate) fn off_warning(base: &Path) -> String {
     )
 }
 
-pub(crate) fn held(common: &Path) -> Vec<crate::commands::run::git::Held> {
+pub(crate) fn held(common: &Path) -> crate::commands::run::git::Holds {
     paths().map(|(record, _)| held_at(&record, common)).unwrap_or_default()
 }
 
-fn held_at(record: &Path, common: &Path) -> Vec<crate::commands::run::git::Held> {
-    let Ok(record) = Record::load_at(record) else { return Vec::new() };
-    let Some(held) = record.checkouts.get(&key(common)) else { return Vec::new() };
-    held.keys
-        .iter()
-        .map(|k| crate::commands::run::git::Held { file: k.file.clone(), key: k.key.clone(), value: k.value.clone() })
-        .collect()
+fn held_at(record: &Path, common: &Path) -> crate::commands::run::git::Holds {
+    use crate::commands::run::git::{Held, Holds};
+    let Ok(record) = Record::load_at(record) else { return Holds::default() };
+    let Some(held) = record.checkouts.get(&key(common)) else { return Holds::default() };
+    let keys = held.keys.iter().map(|k| Held { file: k.file.clone(), key: k.key.clone(), value: k.value.clone() }).collect();
+    Holds { clone: held.clone, keys }
 }
 
 type Binders = Option<Vec<(PathBuf, bool)>>;
@@ -192,6 +195,41 @@ pub(crate) fn record(binds: &[Bind]) {
         Ok(warnings) => warnings.into_iter().for_each(warn),
         Err(e) => warn(format_args!("git guard: cannot record the checkouts: {e:#}")),
     }
+}
+
+pub(crate) fn record_clone(clone: &Path) {
+    match paths().and_then(|(record, _)| record_clone_at(&record, clone, Instance::now())) {
+        Ok(warnings) => warnings.into_iter().for_each(warn),
+        Err(e) => warn(format_args!("git guard: cannot record the clone: {e:#}")),
+    }
+}
+
+fn record_clone_at(path: &Path, clone: &Path, now: u64) -> Result<Vec<String>> {
+    Record::update_at(path, |record| {
+        let base = match clone.canonicalize() {
+            Ok(base) if record.keyed(&base).is_none() => base,
+            Ok(_) => return Vec::new(),
+            Err(e) => return vec![format!("git guard: not recording the clone `{}`: {e}", clone.display())],
+        };
+        let common = base.join(".git");
+        let not = |why: &str| vec![format!("git guard: not recording the clone `{}`: {why}", base.display())];
+        match common.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return not("its .git is not a directory"),
+            Err(_) => return not("it has no .git"),
+        }
+        if common.canonicalize().ok().as_ref() != Some(&common) {
+            return not("its .git resolves elsewhere");
+        }
+        if record.checkouts.contains_key(&key(&common)) || record.absent.contains_key(&key(&common)) {
+            return not("its git dir is recorded already");
+        }
+        let mut scope = Scope { clone: true, ..new_scope(&common) };
+        add_bind(&mut scope, &base, None);
+        let held = checks::first_record(&scope, BTreeMap::from([(key(&base), Base::default())]), now);
+        record.checkouts.insert(key(&common), record::Checkout { clone: true, ..held });
+        Vec::new()
+    })
 }
 
 pub(crate) fn guard(instance: &str, binds: &[Bind], github: &Github, sandbox: Option<&hooks::Sandbox>) {
@@ -521,7 +559,8 @@ fn scopes(binds: &[Bind], record: &Record) -> (Vec<(Scope, bool)>, Vec<String>) 
             }
             continue;
         };
-        let (scope, off) = scopes.entry(common.clone()).or_insert_with(|| (new_scope(&common), true));
+        let clone = record.checkouts.get(&key(&common)).is_some_and(|c| c.clone);
+        let (scope, off) = scopes.entry(common.clone()).or_insert_with(|| (Scope { clone, ..new_scope(&common) }, true));
         add_bind(scope, &base, bind.worktree);
         *off &= bind.off;
     }
