@@ -253,6 +253,10 @@ can be deleted), nor a fork's parent (it guards a write, and a parent
 made private since would still read as public).
 The calls go through the broker's upstream client (`Https`), redirects
 off, the token the credential's (`Renewer::token`, renewed when due).
+The git guard's check 6 reads a repo's fork network over the same client
+and redirect rule (`fetch_network`, through `Https` or, with no
+credential, `Anonymous`), cached by the same TTLs
+([git guard](../instances/mounts-and-state.md#git-guard)).
 
 ## `access forget`
 

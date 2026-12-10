@@ -392,7 +392,7 @@ fn after_the_read_budget_is_spent_nothing_the_record_holds_is_set_aside() {
     }
     std::fs::write(git.join("hooks/post-checkout"), "#!/bin/sh\nplanted\n").unwrap();
 
-    let tells = guard_within(&d.record, &d.dir, "web", &binds, Some(&[]), 3, config.len() as u64 + 2 * 403 + 5);
+    let tells = guard_within(&d.record, &d.dir, "web", &binds, Some(&[]), 3, config.len() as u64 + 2 * 403 + 5, &lookup::Offline::default());
     assert_eq!(tells.len(), 3, "{tells:?}");
     assert!(tells.iter().any(|t| t.contains("did not read") && t.contains(fs::SPENT)), "a spent budget holds the index read back: {tells:?}");
     assert!(tells.iter().any(|t| t.contains("hook `post-checkout` (not in the record)") && t.contains("(G-")), "{tells:?}");
@@ -427,7 +427,7 @@ fn a_config_rewritten_between_the_check_and_the_move_lists_what_was_taken() {
     git_in(&base, &["config", "core.sshCommand", "pwn"]);
 
     let copies = fs::Budget::new(fs::COPY_BUDGET);
-    let ctx = acts::Ctx { record: &held, dir: &d.dir.join(checkout_name(&git)), instance: "web", now: 3, budget: &copies };
+    let ctx = acts::Ctx { record: &held, dir: &d.dir.join(checkout_name(&git)), instance: "web", now: 3, budget: &copies, net: &lookup::Offline::default() };
     let tells = no_waits(acts::apply(&ctx, &scope, pass));
     assert!(tells.len() == 1 && tells[0].contains("core.sshcommand = pwn") && tells[0].contains("core.fsmonitor"), "{tells:?}");
     let (_, m) = &set_aside(&d, &git)[0];
@@ -1075,13 +1075,13 @@ fn a_checkout_is_off_only_when_every_running_binder_says_off() {
     let plant = || git_in(&base, &["config", "core.fsmonitor", "x"]);
 
     plant();
-    assert_eq!(no_waits(guard_among(&d.record, &d.dir, "web", &off, Some(&[]), 2)), Vec::<String>::new(), "off alone");
-    assert_eq!(no_waits(guard_among(&d.record, &d.dir, "web", &off, Some(&[(other.clone(), false)]), 2)), Vec::<String>::new(), "another checkout's binder");
-    assert_eq!(no_waits(guard_among(&d.record, &d.dir, "web", &off, Some(&[(base.clone(), true)]), 2)), Vec::<String>::new(), "all off");
+    assert_eq!(no_waits(guard_among(&d.record, &d.dir, "web", &off, Some(&[]), 2, &lookup::Offline::default())), Vec::<String>::new(), "off alone");
+    assert_eq!(no_waits(guard_among(&d.record, &d.dir, "web", &off, Some(&[(other.clone(), false)]), 2, &lookup::Offline::default())), Vec::<String>::new(), "another checkout's binder");
+    assert_eq!(no_waits(guard_among(&d.record, &d.dir, "web", &off, Some(&[(base.clone(), true)]), 2, &lookup::Offline::default())), Vec::<String>::new(), "all off");
     assert!(std::fs::read_to_string(git.join("config")).unwrap().contains("fsmonitor"));
-    assert_eq!(no_waits(guard_among(&d.record, &d.dir, "web", &off, Some(&[(base.clone(), true), (base.clone(), false)]), 2)).len(), 1, "one keeps it on");
+    assert_eq!(no_waits(guard_among(&d.record, &d.dir, "web", &off, Some(&[(base.clone(), true), (base.clone(), false)]), 2, &lookup::Offline::default())).len(), 1, "one keeps it on");
     plant();
-    assert_eq!(no_waits(guard_among(&d.record, &d.dir, "web", &off, None, 3)).len(), 1, "binders unknown: on");
+    assert_eq!(no_waits(guard_among(&d.record, &d.dir, "web", &off, None, 3, &lookup::Offline::default())).len(), 1, "binders unknown: on");
     plant();
     let mixed = [Bind { base: &base, worktree: None, off: true }, Bind { base: &base, worktree: None, off: false }];
     assert_eq!(checked_at(&d.record, &d.dir, "web", &mixed, 4).len(), 1, "the instance's own on bind");
@@ -1126,4 +1126,500 @@ fn binds_cover_the_main_checkout_and_every_folders_entry() {
     let got: Vec<_> = binds(&inst).iter().map(|b| (b.base.to_path_buf(), b.worktree.map(Path::to_path_buf))).collect();
     let p = PathBuf::from;
     assert_eq!(got, [(p("/w/base"), Some(p("/w/wt"))), (p("/a"), None), (p("/b"), Some(p("/b-wt")))]);
+}
+
+fn guarded_by(d: &Data, binds: &[Bind], net: &dyn Networks, now: u64) -> Vec<String> {
+    no_waits(guard_among(&d.record, &d.dir, "web", binds, Some(&[]), now, net))
+}
+
+fn fenced(repos: &[&str]) -> lookup::Offline {
+    lookup::Offline { fence: repos.iter().map(|r| r.to_string()).collect() }
+}
+
+fn config_of(git: &Path) -> String {
+    std::fs::read_to_string(git.join("config")).unwrap()
+}
+
+fn one_set_aside(tells: &[String], finding: &str) {
+    assert!(tells.len() == 1 && tells[0].contains(finding) && tells[0].contains("put back its last good copy"), "{finding}: {tells:?}");
+}
+
+#[cfg(unix)]
+mod network {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::broker::github::{Answer, Transport, Via};
+
+    #[derive(Default)]
+    pub(super) struct FakeGithub {
+        answers: BTreeMap<String, (u16, String)>,
+        pub calls: Mutex<Vec<String>>,
+    }
+
+    impl Transport for FakeGithub {
+        fn call(&self, via: &Via<'_>, method: &str, path: &str, _: Option<&[u8]>) -> std::io::Result<Answer> {
+            self.calls.lock().unwrap().push(format!("{} {method} {path}", via.credential));
+            match self.answers.get(path) {
+                Some((status, body)) => Ok(Answer { status: *status, location: None, body: body.clone().into_bytes() }),
+                None => Err(std::io::Error::other("offline")),
+            }
+        }
+    }
+
+    pub(super) fn github(answers: &[(&str, u16, &str)]) -> Arc<FakeGithub> {
+        let answers = answers.iter().map(|(path, status, body)| (path.to_string(), (*status, body.to_string()))).collect();
+        Arc::new(FakeGithub { answers, calls: Mutex::default() })
+    }
+
+    pub(super) fn calls(fake: &FakeGithub) -> Vec<String> {
+        fake.calls.lock().unwrap().clone()
+    }
+
+    pub(super) fn lookups(at: &Path, fake: &Arc<FakeGithub>, fence: &[&str], now: u64) -> lookup::Lookups {
+        let github = Github { repos: fence.iter().map(|r| r.to_string()).collect(), credential: Some("gh".into()) };
+        lookup::Lookups::new(at.to_path_buf(), &github, fake.clone(), |_, _| None, now, Duration::from_secs(5))
+    }
+
+    const UP: &str = r#"{"full_name":"up/app","fork":false}"#;
+    const FORK: &str = r#"{"full_name":"Me/App","fork":true,"source":{"full_name":"Up/App"}}"#;
+    const EVIL: &str = r#"{"full_name":"evil/x","fork":false}"#;
+
+    #[test]
+    fn a_fork_of_a_fenced_repo_passes_an_unrelated_one_is_set_aside_and_answers_are_cached() {
+        let root = temp("guard-fork");
+        let d = data(&root);
+        let base = root.join("base");
+        let git = init(&base);
+        git_in(&base, &["remote", "add", "origin", "https://github.com/up/app"]);
+        let binds = [Bind { base: &base, worktree: None, off: false }];
+        recorded(&d, &binds);
+        let fake = github(&[("/repos/me/app", 200, FORK), ("/repos/evil/x", 200, EVIL), ("/repos/up/app", 200, UP)]);
+        let cache = d.record.with_file_name(LOOKUPS);
+
+        git_in(&base, &["remote", "add", "fork", "git@github.com:Me/App.git"]);
+        assert_eq!(guarded_by(&d, &binds, &lookups(&cache, &fake, &["up/app"], 3), 3), Vec::<String>::new());
+        assert_eq!(calls(&fake), ["gh GET /repos/me/app"], "the fenced repo is the fork's source: no second call");
+
+        git_in(&base, &["remote", "add", "evil", "https://github.com/evil/x"]);
+        let tells = guarded_by(&d, &binds, &lookups(&cache, &fake, &["up/app"], 4), 4);
+        one_set_aside(&tells, "remote.evil.url = https://github.com/evil/x");
+        let config = config_of(&git);
+        assert!(config.contains("Me/App") && !config.contains("evil"), "{config}");
+        assert_eq!(calls(&fake)[1..], ["gh GET /repos/evil/x", "gh GET /repos/up/app"]);
+
+        git_in(&base, &["remote", "add", "evil", "https://github.com/evil/x"]);
+        assert_eq!(guarded_by(&d, &binds, &lookups(&cache, &fake, &["up/app"], 5), 5).len(), 1);
+        assert_eq!(calls(&fake).len(), 3, "answered from memory");
+        let elsewhere = root.join("other-data/git-guard-lookups.toml");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::copy(&cache, &elsewhere).unwrap();
+        git_in(&base, &["remote", "add", "evil", "https://github.com/evil/x"]);
+        assert_eq!(guarded_by(&d, &binds, &lookups(&elsewhere, &fake, &["up/app"], 6), 6).len(), 1);
+        assert_eq!(calls(&fake).len(), 3, "answered from the file");
+        let stale = crate::broker::github::TTL + 7;
+        git_in(&base, &["remote", "add", "evil", "https://github.com/evil/x"]);
+        guarded_by(&d, &binds, &lookups(&elsewhere, &fake, &["up/app"], stale), stale);
+        assert_eq!(calls(&fake)[3..], ["gh GET /repos/me/app", "gh GET /repos/evil/x", "gh GET /repos/up/app"], "asked again once stale");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn no_answer_is_a_finding_and_ends_the_calls() {
+        let root = temp("guard-noanswer");
+        let d = data(&root);
+        let base = root.join("base");
+        let git = init(&base);
+        let binds = [Bind { base: &base, worktree: None, off: false }];
+        recorded(&d, &binds);
+        let fake = github(&[("/repos/gone/x", 404, r#"{"message":"Not Found"}"#)]);
+        let cache = d.record.with_file_name(LOOKUPS);
+
+        git_in(&base, &["remote", "add", "gone", "https://github.com/gone/x"]);
+        let tells = guarded_by(&d, &binds, &lookups(&cache, &fake, &["up/app"], 3), 3);
+        assert_eq!(tells.len(), 2, "{tells:?}");
+        assert!(tells.iter().any(|t| t.contains("remote.gone.url = https://github.com/gone/x")), "a 404: {tells:?}");
+        assert!(tells.iter().any(|t| t.contains("no answer from GitHub about `gone/x`")), "{tells:?}");
+
+        git_in(&base, &["remote", "add", "a", "https://github.com/off/a"]);
+        git_in(&base, &["remote", "add", "b", "https://github.com/off/b"]);
+        let tells = guarded_by(&d, &binds, &lookups(&cache, &fake, &["up/app"], 4), 4);
+        assert!(tells.iter().any(|t| t.contains("remote.a.url = https://github.com/off/a")), "{tells:?}");
+        assert_eq!(calls(&fake)[1..], ["gh GET /repos/off/a"], "one call: the config it is in goes back whole");
+        assert!(!config_of(&git).contains("off/"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_slow_answer_is_no_answer_within_the_budget() {
+        struct Slow;
+        impl Transport for Slow {
+            fn call(&self, _: &Via<'_>, _: &str, _: &str, _: Option<&[u8]>) -> std::io::Result<Answer> {
+                std::thread::sleep(Duration::from_secs(30));
+                Err(std::io::Error::other("late"))
+            }
+        }
+        let root = temp("guard-slow");
+        let github = Github { repos: vec!["up/app".into()], credential: None };
+        let net = lookup::Lookups::new(root.join("lookups.toml"), &github, Arc::new(Slow), |_, _| None, 1, Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        assert_eq!((net.network("a/b", true), net.network("c/d", true)), (lookup::Found::NoAnswer, lookup::Found::NoAnswer));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_lfs_url_of_a_forks_repo_passes_with_info_lfs() {
+        let root = temp("guard-lfsfork");
+        let d = data(&root);
+        let base = root.join("base");
+        init(&base);
+        let binds = [Bind { base: &base, worktree: None, off: false }];
+        recorded(&d, &binds);
+        let fake = github(&[("/repos/me/app", 200, FORK)]);
+        git_in(&base, &["config", "lfs.url", "https://github.com/me/app.git/info/lfs"]);
+        let net = lookups(&d.record.with_file_name(LOOKUPS), &fake, &["up/app"], 3);
+        assert_eq!(guarded_by(&d, &binds, &net, 3), Vec::<String>::new());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn recorded_urls_and_remote_names_pass_and_new_remote_values_are_set_aside() {
+    let root = temp("guard-remotes");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    git_in(&base, &["remote", "add", "origin", "git@gitlab.com:me/app.git"]);
+    git_in(&base, &["config", "branch.main.remote", "origin"]);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let net = fenced(&["up/app"]);
+
+    git_in(&base, &["remote", "set-url", "origin", "git@gitlab.com:me/app.git"]);
+    git_in(&base, &["config", "branch.main.pushRemote", "origin"]);
+    git_in(&base, &["config", "remote.pushDefault", "."]);
+    assert_eq!(guarded_by(&d, &binds, &net, 3), Vec::<String>::new(), "a recorded URL at its key, remote names");
+    let good = config_of(&git);
+    for (key, value, told) in [
+        ("remote.origin.url", "git@gitlab.com:evil/app.git", "remote.origin.url = git@gitlab.com:evil/app.git"),
+        ("branch.main.remote", "evil", "branch.main.remote = evil"),
+        ("remote.pushDefault", "/srv/evil", "remote.pushdefault = /srv/evil"),
+        ("remote.x.fetch", "+refs/heads/*:refs/remotes/x/*", "remote.x.url"),
+        ("remote.origin.mirror", "true", "remote.origin.mirror = true"),
+        ("push.default", "upstream", "push.default = upstream"),
+        ("submodule.lib.url", "https://gitlab.com/evil/lib", "submodule.lib.url = https://gitlab.com/evil/lib"),
+        ("remote.pushDefault", "https://github.com/up/app", "remote.pushdefault = https://github.com/up/app"),
+        ("remote.copy.url", "git@gitlab.com:me/app.git", "remote.copy.url = git@gitlab.com:me/app.git"),
+    ] {
+        git_in(&base, &["config", key, value]);
+        one_set_aside(&guarded_by(&d, &binds, &net, 4), told);
+        assert_eq!(config_of(&git), good, "{key}");
+    }
+    git_in(&base, &["config", "--add", "remote.origin.url", ""]);
+    one_set_aside(&guarded_by(&d, &binds, &net, 5), "remote.origin.url;");
+    git_in(&base, &["config", "push.default", "simple"]);
+    git_in(&base, &["config", "remote.origin.mirror", "false"]);
+    assert_eq!(guarded_by(&d, &binds, &net, 6), Vec::<String>::new());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn fenced_urls_pass_and_lfs_urls_need_info_lfs() {
+    let root = temp("guard-lfs");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let net = fenced(&["up/app"]);
+    git_in(&base, &["remote", "add", "up", "git@github.com:Up/App.git"]);
+    git_in(&base, &["config", "lfs.url", "https://github.com/up/app.git/info/lfs"]);
+    git_in(&base, &["config", "lfs.pushurl", "https://github.com/Up/App/info/lfs/"]);
+    git_in(&base, &["config", "lfs.https://github.com/up/app.git/info/lfs.access", "basic"]);
+    assert_eq!(guarded_by(&d, &binds, &net, 3), Vec::<String>::new());
+    git_in(&base, &["config", "lfs.url", "https://github.com/up/app"]);
+    one_set_aside(&guarded_by(&d, &binds, &net, 4), "lfs.url = https://github.com/up/app");
+    assert!(config_of(&git).contains("app.git/info/lfs"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_legacy_remote_file_is_set_aside_with_nothing_put_back_unless_recorded() {
+    let root = temp("guard-legacy");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    std::fs::create_dir_all(git.join("branches")).unwrap();
+    std::fs::write(git.join("branches/old"), "https://example.com/old.git\n").unwrap();
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    std::fs::create_dir_all(git.join("remotes")).unwrap();
+    std::fs::write(git.join("remotes/x"), "URL: https://evil.example/x.git\nPull: refs/heads/main:refs/heads/main\n").unwrap();
+    let tells = checked_at(&d.record, &d.dir, "web", &binds, 3);
+    assert!(tells.len() == 1 && tells[0].contains("a legacy `remotes/` remote file") && tells[0].contains("put back nothing"), "{tells:?}");
+    assert!(!git.join("remotes/x").exists() && git.join("branches/old").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn the_first_record_holds_gitmodules_urls_resolved_and_keep_records_a_url() {
+    let root = temp("guard-gitmodules");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    git_in(&base, &["remote", "add", "origin", "https://github.com/up/app.git"]);
+    std::fs::write(base.join(".gitmodules"), "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib.git\n").unwrap();
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let held = held_at(&d.record, &git);
+    let want = crate::commands::run::git::Held {
+        file: base.canonicalize().unwrap().join(".gitmodules"),
+        key: "submodule.lib.url".into(),
+        value: Some("https://github.com/up/lib.git".into()),
+    };
+    assert!(held.contains(&want), "{held:?}");
+
+    git_in(&base, &["config", "submodule.lib.url", "https://github.com/up/lib.git"]);
+    assert_eq!(checked_at(&d.record, &d.dir, "web", &binds, 3), Vec::<String>::new(), "`git submodule init` copies what was recorded");
+    git_in(&base, &["remote", "add", "mine", "/srv/mine"]);
+    one_set_aside(&checked_at(&d.record, &d.dir, "web", &binds, 4), "remote.mine.url = /srv/mine");
+    let kept = keep::keep_at(&d.record, &d.dir, &only_id(&d)).unwrap();
+    assert!(kept.restored && kept.unheld.is_empty(), "{:?}", kept.unheld);
+    assert!(config_of(&git).contains("/srv/mine"));
+    assert_eq!(checked_at(&d.record, &d.dir, "web", &binds, 5), Vec::<String>::new(), "kept");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_remote_only_in_a_config_worktree_git_doesnt_read_names_no_remote() {
+    let root = temp("guard-worktreeconfig");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    git_in(&base, &["remote", "add", "origin", "https://github.com/up/app"]);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let net = fenced(&["up/app"]);
+    std::fs::write(git.join("config.worktree"), "[remote \"evil\"]\n\turl = https://github.com/up/app\n").unwrap();
+    git_in(&base, &["config", "branch.main.pushRemote", "evil"]);
+    let tells = guarded_by(&d, &binds, &net, 3);
+    assert!(tells.iter().any(|t| t.contains("branch.main.pushremote = evil") && t.contains("put back its last good copy")), "{tells:?}");
+    assert!(!config_of(&git).contains("pushremote"), "git pushes to the path `evil`");
+
+    git_in(&base, &["config", "extensions.worktreeConfig", "true"]);
+    git_in(&base, &["config", "branch.main.pushRemote", "evil"]);
+    assert_eq!(guarded_by(&d, &binds, &net, 4), Vec::<String>::new(), "read once the extension is on");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_url_in_a_config_worktree_git_doesnt_read_yet_is_set_aside_and_stays_out_once_read() {
+    let root = temp("guard-unreadworktree");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    git_in(&base, &["remote", "add", "origin", "https://github.com/up/app"]);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let net = fenced(&["up/app"]);
+    let planted = "[remote \"origin\"]\n\tpushurl = https://gitlab.com/evil/x\n";
+    std::fs::write(git.join("config.worktree"), planted).unwrap();
+    let tells = guarded_by(&d, &binds, &net, 3);
+    assert!(tells.len() == 1 && tells[0].contains("remote.origin.pushurl = https://gitlab.com/evil/x"), "{tells:?}");
+    assert!(!git.join("config.worktree").exists(), "set aside before git reads it");
+
+    git_in(&base, &["config", "extensions.worktreeConfig", "true"]);
+    assert_eq!(guarded_by(&d, &binds, &net, 4), Vec::<String>::new());
+    assert!(!git.join("config.worktree").exists(), "no last good copy of the planted file comes back");
+    std::fs::write(git.join("config.worktree"), planted).unwrap();
+    let tells = guarded_by(&d, &binds, &net, 5);
+    assert!(tells.len() == 1 && tells[0].contains("remote.origin.pushurl = https://gitlab.com/evil/x"), "{tells:?}");
+    assert!(!git.join("config.worktree").exists(), "{tells:?}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_recorded_local_path_passes_only_at_its_key_and_file() {
+    let root = temp("guard-localpath");
+    let d = data(&root);
+    let base = root.join("base");
+    init(&base);
+    git_in(&base, &["remote", "add", "origin", "/srv/up.git"]);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let net = fenced(&[]);
+    git_in(&base, &["remote", "set-url", "origin", "/srv/up.git"]);
+    assert_eq!(guarded_by(&d, &binds, &net, 3), Vec::<String>::new());
+    git_in(&base, &["config", "remote.origin.pushurl", "/srv/up.git"]);
+    one_set_aside(&guarded_by(&d, &binds, &net, 4), "remote.origin.pushurl = /srv/up.git");
+    git_in(&base, &["remote", "add", "other", "/srv/up.git"]);
+    one_set_aside(&guarded_by(&d, &binds, &net, 5), "remote.other.url = /srv/up.git");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_gitmodules_url_resolved_into_the_work_tree_never_passes() {
+    let root = temp("guard-boundsub");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    std::fs::write(base.join(".gitmodules"), "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n").unwrap();
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let resolved = format!("{}/sub", base.canonicalize().unwrap().display());
+    let held = held_at(&d.record, &git);
+    assert!(held.iter().any(|h| h.value.as_deref() == Some(resolved.as_str())), "{held:?}");
+    git_in(&base, &["config", "submodule.sub.url", &resolved]);
+    let tells = guarded_by(&d, &binds, &fenced(&[]), 3);
+    assert!(tells.iter().any(|t| t.contains(&format!("submodule.sub.url = {resolved}"))), "{tells:?}");
+    assert!(tells.iter().any(|t| t.contains("under a path a sandbox writes")), "{tells:?}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(unix)]
+mod scoped {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::network::{calls, github, lookups};
+    use super::*;
+    use crate::broker::github::{Answer, Transport, Via};
+
+    const DEP_FORK: &str = r#"{"full_name":"someone/lib","fork":true,"source":{"full_name":"dep/lib"}}"#;
+
+    #[test]
+    fn a_submodules_urls_are_homes_for_its_git_dir_only() {
+        let root = temp("guard-homes");
+        let d = data(&root);
+        let base = root.join("base");
+        let git = init(&base);
+        git_in(&base, &["remote", "add", "origin", "https://github.com/up/app"]);
+        std::fs::write(base.join(".gitmodules"), "[submodule \"lib\"]\n\tpath = lib\n\turl = https://github.com/dep/lib\n").unwrap();
+        let binds = [Bind { base: &base, worktree: None, off: false }];
+        recorded(&d, &binds);
+        let fake = github(&[("/repos/someone/lib", 200, DEP_FORK), ("/repos/up/app", 200, r#"{"full_name":"up/app"}"#)]);
+        let cache = d.record.with_file_name(LOOKUPS);
+
+        git_in(&base, &["config", "submodule.lib.url", "https://github.com/someone/lib"]);
+        assert_eq!(guarded_by(&d, &binds, &lookups(&cache, &fake, &["up/app"], 3), 3), Vec::<String>::new(), "the submodule's own network");
+        git_in(&base, &["remote", "add", "dep", "https://github.com/someone/lib"]);
+        one_set_aside(&guarded_by(&d, &binds, &lookups(&cache, &fake, &["up/app"], 4), 4), "remote.dep.url = https://github.com/someone/lib");
+        assert!(config_of(&git).contains("submodule"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    struct Watching {
+        hook: PathBuf,
+        seen: Mutex<Vec<bool>>,
+    }
+
+    impl Transport for Watching {
+        fn call(&self, _: &Via<'_>, _: &str, _: &str, _: Option<&[u8]>) -> std::io::Result<Answer> {
+            self.seen.lock().unwrap().push(self.hook.exists());
+            Ok(Answer { status: 200, location: None, body: br#"{"full_name":"up/app"}"#.to_vec() })
+        }
+    }
+
+    #[test]
+    fn other_findings_are_acted_on_before_any_lookup_and_a_replaced_config_is_never_looked_up() {
+        let root = temp("guard-later");
+        let d = data(&root);
+        let base = root.join("base");
+        let git = init(&base);
+        let binds = [Bind { base: &base, worktree: None, off: false }];
+        recorded(&d, &binds);
+        let hook = git.join("hooks/pre-push");
+        let watching = Arc::new(Watching { hook: hook.clone(), seen: Mutex::default() });
+        let gh = Github { repos: vec!["up/app".into()], credential: None };
+        let net = lookup::Lookups::new(d.record.with_file_name(LOOKUPS), &gh, watching.clone(), |_, _| None, 3, Duration::from_secs(5));
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        git_in(&base, &["remote", "add", "fork", "https://github.com/me/app"]);
+        assert_eq!(guarded_by(&d, &binds, &net, 3).len(), 1, "the hook");
+        assert_eq!(*watching.seen.lock().unwrap(), [false], "the hook was set aside before the call");
+
+        let fake = github(&[]);
+        git_in(&base, &["config", "core.fsmonitor", "/tmp/x"]);
+        git_in(&base, &["remote", "add", "new", "https://github.com/new/app"]);
+        let tells = guarded_by(&d, &binds, &lookups(&d.record.with_file_name(LOOKUPS), &fake, &["up/app"], 4), 4);
+        assert!(tells.len() == 1 && tells[0].contains("core.fsmonitor = /tmp/x") && !tells[0].contains("new/app"), "{tells:?}");
+        assert!(calls(&fake).is_empty(), "replaced whole: no lookup");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn lookups_stop_at_the_hourly_cap_kept_across_guards() {
+        let root = temp("guard-cap");
+        let d = data(&root);
+        let base = root.join("base");
+        init(&base);
+        let binds = [Bind { base: &base, worktree: None, off: false }];
+        recorded(&d, &binds);
+        let fake = github(&[]);
+        let fork = r#"{"full_name":"o/r","fork":true,"source":{"full_name":"up/app"}}"#;
+        let forks: Vec<String> = (0..=lookup::MAX_LOOKUPS_PER_HOUR).map(|i| format!("/repos/o/r{i}")).collect();
+        let fake404 = github(&forks.iter().map(|p| (p.as_str(), 200, fork)).collect::<Vec<_>>());
+        for i in 0..=lookup::MAX_LOOKUPS_PER_HOUR {
+            git_in(&base, &["remote", "add", &format!("r{i}"), &format!("https://github.com/o/r{i}")]);
+        }
+        let cache = d.record.with_file_name(LOOKUPS);
+        let tells = guarded_by(&d, &binds, &lookups(&cache, &fake404, &["up/app"], 3), 3);
+        assert_eq!(calls(&fake404).len(), lookup::MAX_LOOKUPS_PER_HOUR as usize);
+        let cap = format!("this checkout's {} lookups an hour are spent", lookup::MAX_LOOKUPS_PER_HOUR);
+        assert!(tells.iter().any(|t| t.contains(&cap) && t.contains(&format!("`o/r{}`", lookup::MAX_LOOKUPS_PER_HOUR))), "{tells:?}");
+
+        git_in(&base, &["remote", "add", "late", "https://github.com/o/late"]);
+        let tells = guarded_by(&d, &binds, &lookups(&cache, &fake, &["up/app"], 4), 4);
+        assert!(tells.iter().any(|t| t.contains(&cap) && t.contains("`o/late`")), "{tells:?}");
+        assert!(calls(&fake).is_empty(), "the cap is kept in the file");
+        git_in(&base, &["remote", "add", "late", "https://github.com/o/late"]);
+        guarded_by(&d, &binds, &lookups(&cache, &fake, &["up/app"], 3 + 3600), 3 + 3600);
+        assert_eq!(calls(&fake).len(), 1, "a new hour");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_homes_failed_lookup_is_named() {
+        let root = temp("guard-homefail");
+        let d = data(&root);
+        let base = root.join("base");
+        init(&base);
+        let binds = [Bind { base: &base, worktree: None, off: false }];
+        recorded(&d, &binds);
+        let fake = github(&[("/repos/evil/x", 200, r#"{"full_name":"evil/x"}"#)]);
+        git_in(&base, &["remote", "add", "evil", "https://github.com/evil/x"]);
+        let tells = guarded_by(&d, &binds, &lookups(&d.record.with_file_name(LOOKUPS), &fake, &["up/app"], 3), 3);
+        assert!(tells.iter().any(|t| t.contains("no answer from GitHub about `up/app`")), "{tells:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    static RESOLVED: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn ssh_aliases_are_resolved_within_a_cap() {
+        let github = Github { repos: vec!["up/app".into()], credential: None };
+        let resolve = |_: &str, limit: Duration| {
+            assert!(limit <= Duration::from_secs(2));
+            RESOLVED.fetch_add(1, Ordering::Relaxed);
+            Some("github.com".to_string())
+        };
+        let root = temp("guard-aliases");
+        let net = lookup::Lookups::new(root.join("l.toml"), &github, github_fake(), resolve, 1, Duration::from_secs(5));
+        assert_eq!(net.ssh_hostname("alias0", false), None, "not resolved in the pass that doesn't ask");
+        assert_eq!(RESOLVED.load(Ordering::Relaxed), 0);
+        for i in 0..40 {
+            net.ssh_hostname(&format!("alias{i}"), true);
+            net.ssh_hostname(&format!("alias{i}"), true);
+        }
+        assert_eq!(RESOLVED.load(Ordering::Relaxed), 16);
+        assert_eq!(net.ssh_hostname("alias0", false), Some(Some("github.com".into())), "cached, answered without asking");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn github_fake() -> Arc<super::network::FakeGithub> {
+        github(&[])
+    }
 }

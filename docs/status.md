@@ -42,15 +42,15 @@ limitation means editing this file in the same commit.
   and keeping the hooks it sets in the sandbox (step 1), then opt-in
   clones (`checkout = "clone"`, step 2), the only full protection and
   the intended default. Built: the record of a folder's first `run`, and
-  checks 1-5 and 7-9 (`host_git`'s refusals, hooks, worktree pointers,
-  submodule git dirs, gitlinks, included files, nested git dirs, a
-  bound folder inside a repo, through the index read) set aside at
-  `run`, `start`, `stop` and `rm`, last good copies put back, told in
-  their output; the hatches (`guard ls`, `guard keep <id>`,
-  `git-guard = false`) and `host_git` passing what the record holds in
-  classes (a) and (b); a `core.hooksPath` and hook files are set aside,
-  not yet moved into the sandbox. Next: URLs (check 6 and `host_git`'s
-  class (c)), the hooks bind, the daemon's watch.
+  checks 1-9 (`host_git`'s refusals, hooks, worktree pointers,
+  submodule git dirs, gitlinks, URLs outside the fence's fork networks,
+  included files, nested git dirs, a bound folder inside a repo, through
+  the index read) set aside at `run`, `start`, `stop` and `rm`, last good
+  copies put back, told in their output; the hatches (`guard ls`,
+  `guard keep <id>`, `git-guard = false`) and `host_git` passing what the
+  record holds in classes (a) to (c); a `core.hooksPath` and hook files
+  are set aside, not yet moved into the sandbox. Next: the hooks bind,
+  the daemon's watch.
   → [plan](plans/active/git-guard.md); [mounts](architecture/instances/mounts-and-state.md#git-guard)
 
 
@@ -420,7 +420,8 @@ is frozen: no new work on it.
   project extensions), or point your git at another repo. The git guard
   ([git-guard](plans/active/git-guard.md) step 1) is best effort:
   so far it sets aside what `host_git` refuses, hooks, worktree,
-  submodule and gitlink pointers, changed included files, nested git
+  submodule and gitlink pointers, URLs and remotes outside the fence's
+  fork networks, changed included files, nested git
   dirs and an index git can't read only at `run`, `start`,
   `stop` and `rm`, so a planted path stays live for your git until the
   next of those; a `.git` dir swapped for another dir (`mv .git .git-x
@@ -441,8 +442,18 @@ is frozen: no new work on it.
   to the data dir's filesystem is left in place, told at each pass. A
   swapped root `.git` dir is set aside but the
   moved git dir isn't put back: you move it back by hand, until the
-  daemon's watch holds it open. It will also act moments after the write while
-  the daemon runs and check URLs, and a newly found path
+  daemon's watch holds it open. A URL GitHub doesn't answer about
+  (offline, rate-limited, past the checkout's hourly lookup cap, a
+  private repo the instance's credential can't see) is set aside until
+  `guard keep`; off unix no URL is looked up, so
+  only fenced and recorded ones pass. Left open: a rewritten
+  `branch.*.merge` (your `git push` then pushes another branch of the same
+  repo, or one of the fork network check 6 passes, public when the network
+  is); `.lfsconfig`, tracked so never set aside, whose `lfs.pushurl` or
+  `remote.*.lfspushurl` makes your `git lfs push` upload to the endpoint
+  it names; and `.gitmodules`, whose URL `git submodule update --init`
+  fetches before the guard sees it in your config. It will also act
+  moments after the write while the daemon runs, and a newly found path
   is one more check. Hooks the sandbox sets are set aside for now, and
   will stay in it (a manager's `.git/hooks` shims in the instance's own
   hooks dir bound over `.git/hooks`, husky's `core.hooksPath` moved into

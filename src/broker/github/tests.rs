@@ -257,6 +257,42 @@ fn redirects_are_followed_only_on_api_github_com() {
     }
 }
 
+#[test]
+fn a_network_is_the_source_or_the_repo_itself() {
+    let fork = br#"{"full_name":"me/r","fork":true,"parent":{"full_name":"mid/r"},"source":{"full_name":"Up/R.js"}}"#;
+    assert_eq!(parse_network(fork).as_deref(), Some("up/r.js"));
+    assert_eq!(parse_network(br#"{"full_name":"Up/R","fork":false}"#).as_deref(), Some("up/r"));
+    assert_eq!(parse_network(br#"{"full_name":"Up/R"}"#).as_deref(), Some("up/r"));
+    for bad in [
+        &br#"{"full_name":"me/r","fork":true}"#[..],
+        br#"{"full_name":"me/r","source":{"full_name":"o/../r"}}"#,
+        br#"{"full_name":"o/r/x"}"#,
+        b"<html>",
+    ] {
+        assert_eq!(parse_network(bad), None, "{}", String::from_utf8_lossy(bad));
+    }
+}
+
+#[test]
+fn an_anonymous_network_lookup_sends_no_token_and_follows_a_rename_once() {
+    let (port, seen) = upstream_server(github);
+    let upstream = client();
+    let authority = format!("localhost:{port}");
+    let t = Anonymous { upstream: &upstream, authority: &authority };
+    assert_eq!(fetch_network(&t, &LOCAL, "fork/r"), Network::Of("up/r".into()));
+    assert_eq!(fetch_network(&t, &LOCAL, "o/r"), Network::Of("n/r".into()), "a renamed repo is its own network");
+    assert_eq!(fetch_network(&t, &LOCAL, "gone/r"), Network::Missing);
+    assert_eq!(fetch_network(&t, &LOCAL, "down/r"), Network::Failed);
+    assert_eq!(fetch_network(&t, &LOCAL, "off/host"), Network::Failed);
+    assert_eq!(fetch_network(&t, &LOCAL, "../x"), Network::Missing, "no call for a name `normalize` refuses");
+    assert_eq!(paths(&seen)[..3], ["GET /repos/fork/r HTTP/1.1", "GET /repos/o/r HTTP/1.1", "GET /repositories/42 HTTP/1.1"]);
+    assert_eq!(seen.lock().unwrap().len(), 6);
+    for (head, _) in seen.lock().unwrap().iter() {
+        assert!(!head.contains("Authorization"), "{head}");
+        assert!(head.contains("\r\nAccept: application/vnd.github+json\r\n"), "{head}");
+    }
+}
+
 const TOKEN: &str = "REALtoken-gh";
 
 fn fixture(name: &str) -> PathBuf {
@@ -290,6 +326,7 @@ fn github(head: &str, body: &[u8]) -> Vec<u8> {
         "/repos/twice/r" => reply(301, "Location: https://api.github.com/repos/o/r\r\n", ""),
         "/repos/n/r" => reply(200, "", REPO_42),
         "/repos/down/r" => reply(502, "", ""),
+        "/repos/fork/r" => reply(200, "", r#"{"id":9,"full_name":"fork/r","fork":true,"source":{"full_name":"Up/R"}}"#),
         "/repos/o/r/releases/5" => reply(200, "", r#"{"id":5,"tag_name":"v1.2","draft":true}"#),
         "/repos/o/r/releases/6" => reply(200, "", r#"{"id":6}"#),
         "/graphql" => {

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::fs::{spent, Budget, Kind, Tree, MAX_ITEM, PASS_BUDGET, SPENT};
+use super::lookup::{Networks, Offline};
 use super::record::{key, Base, Checkout};
 use crate::commands::run::git::{self, Finding, MAX_CONFIG};
 
@@ -167,6 +168,8 @@ pub(crate) struct Pass {
     pub items: Vec<Item>,
     pub clean: Vec<(PathBuf, Vec<u8>, u32)>,
     pub warnings: Vec<String>,
+    pub deferred: bool,
+    pub urls: urls::Context,
 }
 
 const MAX_INCLUDE_DEPTH: usize = 10;
@@ -175,18 +178,19 @@ const MAX_LINKS: usize = 8;
 
 #[cfg(test)]
 pub(crate) fn pass(scope: &Scope, record: &Checkout) -> Pass {
-    pass_within(scope, record, &Budget::new(PASS_BUDGET))
+    pass_within(scope, record, &Budget::new(PASS_BUDGET), &Offline::default(), true)
 }
 
-pub(crate) fn pass_within(scope: &Scope, record: &Checkout, budget: &Budget) -> Pass {
+pub(crate) fn pass_within(scope: &Scope, record: &Checkout, budget: &Budget, net: &dyn Networks, asking: bool) -> Pass {
     match scope.absent {
         true => run_absent(scope, record, budget, false),
-        false => run(scope, record, budget, false),
+        false => run(scope, record, budget, false, net, asking),
     }
 }
 
-fn run(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool) -> Pass {
-    let mut c = Collect::new(scope, record, budget, recording);
+fn run(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool, net: &dyn Networks, asking: bool) -> Pass {
+    let mut c = Collect::new(scope, record, budget, recording, net);
+    c.ctx.asking = asking;
     if !c.roots() {
         let common = &scope.common;
         c.gitdirs.insert(common.clone());
@@ -221,19 +225,27 @@ fn run(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool) -> Pa
             c.git_dir(gitdir, common);
         }
         c.indexes();
+        c.legacy_remotes(common);
+        for sub in c.submodules.clone() {
+            c.legacy_remotes(&sub);
+        }
+        c.urls();
     }
     c.finish()
 }
 
 fn run_absent(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool) -> Pass {
-    let mut c = Collect::new(scope, record, budget, recording);
+    let offline = Offline::default();
+    let mut c = Collect::new(scope, record, budget, recording, &offline);
     c.absent_root(&scope.common);
     c.finish()
 }
 
 impl Collect<'_> {
     fn finish(self) -> Pass {
-        let Collect { scope, mut items, seen, mut warnings, incomplete, configs, submodules, .. } = self;
+        let Collect {
+            scope, mut items, seen, mut warnings, incomplete, configs, submodules, ctx, deferred, unsettled, unanswered, capped, bound_values, ..
+        } = self;
         for item in items.values_mut() {
             item.config = match configs.contains(&item.path) {
                 false => ConfigFile::Not,
@@ -247,20 +259,54 @@ impl Collect<'_> {
                 scope.common.display()
             ));
         }
-        let clean = seen.into_iter().filter(|(path, ..)| !items.contains_key(path)).collect();
-        Pass { items: items.into_values().collect(), clean, warnings }
+        if !unanswered.is_empty() {
+            let repos: Vec<String> = unanswered.iter().map(|r| format!("`{r}`")).collect();
+            warnings.push(format!(
+                "no answer from GitHub about {} (offline, refused, or no such repo it shows), so their URLs count as \
+                 outside the fence's fork networks",
+                repos.join(", ")
+            ));
+        }
+        if !capped.is_empty() {
+            let repos: Vec<String> = capped.iter().map(|r| format!("`{r}`")).collect();
+            warnings.push(format!(
+                "did not look up {} on GitHub: this checkout's {} lookups an hour are spent, so their URLs count as \
+                 outside the fence's fork networks",
+                repos.join(", "),
+                super::lookup::MAX_LOOKUPS_PER_HOUR
+            ));
+        }
+        for value in &bound_values {
+            warnings.push(format!("`{value}` is under a path a sandbox writes, so it never passes, recorded or kept"));
+        }
+        let clean = seen.into_iter().filter(|(path, ..)| !items.contains_key(path) && !unsettled.contains(path)).collect();
+        Pass { items: items.into_values().collect(), clean, warnings, deferred, urls: ctx }
     }
 }
 
-pub(crate) fn rederive(scope: &Scope, record: &Checkout, item: &Item, bytes: &[u8]) -> Item {
+pub(crate) fn rederive(
+    scope: &Scope,
+    record: &Checkout,
+    item: &Item,
+    bytes: &[u8],
+    net: &dyn Networks,
+    urls: &urls::Context,
+) -> Item {
     let budget = Budget::new(PASS_BUDGET);
-    let mut c = Collect::new(scope, record, &budget, false);
+    let mut c = Collect::new(scope, record, &budget, false, net);
+    c.ctx = urls.clone();
+    c.only = Some(item.path.clone());
+    match c.top_of(&item.path) {
+        top if top == item.path => drop(c.ctx.entries.remove(&top)),
+        top => c.ctx.entries.entry(top).or_default().retain(|(f, _)| *f != item.path),
+    }
     if item.config == ConfigFile::Submodule
         && let Some(sub) = item.path.parent()
     {
         c.submodules.insert(sub.to_path_buf());
     }
     c.config_bytes(&item.path, bytes);
+    c.urls();
     let derived = c.items.remove(&item.path);
     let mut flags = derived.as_ref().map(|d| d.flags.clone()).unwrap_or_default();
     for flag in &item.flags {
@@ -280,7 +326,7 @@ pub(crate) fn rederive(scope: &Scope, record: &Checkout, item: &Item, bytes: &[u
 pub(crate) fn first_record(scope: &Scope, bases: BTreeMap<String, Base>, now: u64) -> Checkout {
     let mut record = Checkout { recorded_at: now, bases, ..Checkout::default() };
     for _ in 0..=MAX_INCLUDE_DEPTH + MAX_MODULES_DEPTH + 1 {
-        if !record.hold(&run(scope, &record, &Budget::new(PASS_BUDGET), true).items) {
+        if !record.hold(&run(scope, &record, &Budget::new(PASS_BUDGET), true, &Offline::default(), false).items) {
             break;
         }
     }
@@ -308,10 +354,18 @@ struct Collect<'a> {
     gitdirs: BTreeSet<PathBuf>,
     pointers: BTreeSet<PathBuf>,
     linked: Vec<(PathBuf, PathBuf)>,
+    net: &'a dyn Networks,
+    ctx: urls::Context,
+    only: Option<PathBuf>,
+    deferred: bool,
+    unsettled: BTreeSet<PathBuf>,
+    unanswered: BTreeSet<String>,
+    capped: BTreeSet<String>,
+    bound_values: BTreeSet<String>,
 }
 
 impl<'a> Collect<'a> {
-    fn new(scope: &'a Scope, record: &'a Checkout, budget: &'a Budget, recording: bool) -> Collect<'a> {
+    fn new(scope: &'a Scope, record: &'a Checkout, budget: &'a Budget, recording: bool, net: &'a dyn Networks) -> Collect<'a> {
         Collect {
             scope,
             tree: Tree { roots: &scope.roots, budget },
@@ -327,13 +381,24 @@ impl<'a> Collect<'a> {
             gitdirs: BTreeSet::new(),
             pointers: BTreeSet::new(),
             linked: Vec::new(),
+            net,
+            ctx: urls::Context::default(),
+            only: None,
+            deferred: false,
+            unsettled: BTreeSet::new(),
+            unanswered: BTreeSet::new(),
+            capped: BTreeSet::new(),
+            bound_values: BTreeSet::new(),
         }
     }
 
     fn flag(&mut self, path: &Path, flag: Flag, back: Back) {
-        if self.record.holds(path, &flag) {
-            return;
+        if !self.record.holds(path, &flag) {
+            self.flag_unheld(path, flag, back);
         }
+    }
+
+    fn flag_unheld(&mut self, path: &Path, flag: Flag, back: Back) {
         let item = self.items.entry(path.to_path_buf()).or_insert_with(|| Item {
             path: path.to_path_buf(),
             flags: Vec::new(),
@@ -592,6 +657,7 @@ impl<'a> Collect<'a> {
         if self.tree.kind(gitdir) != Kind::Dir {
             return;
         }
+        self.view(gitdir, common);
         for f in git::pointer_findings(gitdir, common) {
             self.finding(f);
         }
@@ -623,6 +689,8 @@ impl<'a> Collect<'a> {
                 f => self.finding(f),
             }
         }
+        let top = self.top_of(file);
+        self.pool(file, &top, bytes);
         self.includes(file, bytes, 0);
     }
 
@@ -721,8 +789,13 @@ impl<'a> Collect<'a> {
                 _ => "the included file changed since it was recorded".to_string(),
             };
             let flag = Flag::Include { key: name, value: value.to_string(), file: target.clone(), hash: got, link, stat, why };
+            let top = self.top_of(file);
             if self.record.holds(file, &flag) {
                 if let Some(Ok((bytes, mode))) = read {
+                    self.ctx.units.insert(target.clone(), top.clone());
+                    if matches!(place, Place::GitDir) && resolved.links.is_empty() {
+                        self.pool(&target, &top, &bytes);
+                    }
                     self.includes(&target, &bytes, depth + 1);
                     if matches!(place, Place::GitDir) && resolved.links.is_empty() {
                         self.seen(&target, bytes, mode);
@@ -738,6 +811,7 @@ impl<'a> Collect<'a> {
                     for f in git::file_findings(&target, &bytes) {
                         self.finding(f);
                     }
+                    self.pool(&target, &top, &bytes);
                 }
                 (Place::GitDir, Some(Err(why))) if resolved.links.is_empty() => {
                     let flag = self.odd(&target, &format!("an included file that is {why}"));
@@ -883,6 +957,9 @@ pub(crate) fn hash(bytes: &[u8]) -> String {
 }
 
 mod index;
+mod urls;
+
+pub(crate) use urls::Context;
 
 #[cfg(test)]
 mod tests;

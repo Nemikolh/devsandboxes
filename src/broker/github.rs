@@ -248,23 +248,62 @@ pub fn redirect_path(location: &[u8]) -> Option<String> {
     (t.host == API && t.port == 443 && route::check_path(&t.path).is_ok()).then_some(t.path)
 }
 
-fn fetch_repo(t: &dyn Transport, via: &Via<'_>, path: &str) -> Fetched {
-    let answer = |path: &str| t.call(via, "GET", path, None);
-    let mut a = match answer(path) {
-        Ok(a) => a,
-        Err(_) => return Fetched::Failed,
-    };
-    if matches!(a.status, 301 | 302 | 307 | 308) {
-        let Some(next) = a.location.as_deref().and_then(redirect_path) else { return Fetched::Failed };
-        a = match answer(&next) {
-            Ok(a) => a,
-            Err(_) => return Fetched::Failed,
-        };
+fn get_following(t: &dyn Transport, via: &Via<'_>, path: &str) -> Option<Answer> {
+    let a = t.call(via, "GET", path, None).ok()?;
+    if !matches!(a.status, 301 | 302 | 307 | 308) {
+        return Some(a);
     }
+    let next = a.location.as_deref().and_then(redirect_path)?;
+    t.call(via, "GET", &next, None).ok()
+}
+
+fn fetch_repo(t: &dyn Transport, via: &Via<'_>, path: &str) -> Fetched {
+    let Some(a) = get_following(t, via, path) else { return Fetched::Failed };
     match a.status {
         200 => parse_repo(&a.body).map_or(Fetched::Failed, Fetched::Found),
         404 => Fetched::Missing,
         _ => Fetched::Failed,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Network {
+    Of(String),
+    Missing,
+    Failed,
+}
+
+pub fn parse_network(body: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Source {
+        full_name: String,
+    }
+    #[derive(Deserialize)]
+    struct Repo {
+        full_name: String,
+        #[serde(default)]
+        fork: bool,
+        source: Option<Source>,
+    }
+    let r: Repo = serde_json::from_slice(body).ok()?;
+    let name = match (r.fork, r.source) {
+        (_, Some(source)) => source.full_name,
+        (false, None) => r.full_name,
+        (true, None) => return None,
+    };
+    let (owner, repo) = name.split_once('/')?;
+    fence::normalize(owner, repo)
+}
+
+pub fn fetch_network(t: &dyn Transport, via: &Via<'_>, repo: &str) -> Network {
+    let Some((owner, name)) = repo.split_once('/').filter(|(o, r)| fence::normalize(o, r).is_some()) else {
+        return Network::Missing;
+    };
+    let Some(a) = get_following(t, via, &format!("/repos/{owner}/{name}")) else { return Network::Failed };
+    match a.status {
+        200 => parse_network(&a.body).map_or(Network::Failed, Network::Of),
+        404 => Network::Missing,
+        _ => Network::Failed,
     }
 }
 
@@ -555,29 +594,51 @@ impl Transport for Https<'_> {
     fn call(&self, via: &Via<'_>, method: &str, path: &str, body: Option<&[u8]>) -> io::Result<Answer> {
         let token = (self.token)(via.credential)
             .ok_or_else(|| io::Error::other(format!("no token for credential `{}`", via.credential)))?;
-        let field = |name: &str, value: &str| Header { name: name.into(), value: value.as_bytes().to_vec() };
-        let mut headers = vec![
-            field("Authorization", &format!("Bearer {}", token.expose())),
-            field("Accept", "application/vnd.github+json"),
-            field("User-Agent", "devsandbox-broker"),
-            field("X-GitHub-Api-Version", "2022-11-28"),
-        ];
-        let mut sent = body.unwrap_or_default();
-        let req_body = match body {
-            Some(b) => {
-                headers.push(field("Content-Type", "application/json"));
-                Body::Length(b.len() as u64, &mut sent)
-            }
-            None => Body::Empty,
-        };
-        let url = format!("https://{}{path}", self.authority);
-        let resp =
-            self.upstream.send(Request { method, url: &url, headers: &headers, body: req_body, private: via.private })?;
-        let location = super::head::header(&resp.headers, "location").map(<[u8]>::to_vec);
-        let mut out = Vec::new();
-        resp.body.take(MAX_BODY).read_to_end(&mut out)?;
-        Ok(Answer { status: resp.status, location, body: out })
+        send(self.upstream, self.authority, Some(&token), via, method, path, body)
     }
+}
+
+pub struct Anonymous<'a> {
+    pub upstream: &'a Upstream,
+    pub authority: &'a str,
+}
+
+impl Transport for Anonymous<'_> {
+    fn call(&self, via: &Via<'_>, method: &str, path: &str, body: Option<&[u8]>) -> io::Result<Answer> {
+        send(self.upstream, self.authority, None, via, method, path, body)
+    }
+}
+
+fn send(
+    upstream: &Upstream,
+    authority: &str,
+    token: Option<&Secret>,
+    via: &Via<'_>,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> io::Result<Answer> {
+    let field = |name: &str, value: &str| Header { name: name.into(), value: value.as_bytes().to_vec() };
+    let mut headers: Vec<Header> = token.map(|t| field("Authorization", &format!("Bearer {}", t.expose()))).into_iter().collect();
+    headers.extend([
+        field("Accept", "application/vnd.github+json"),
+        field("User-Agent", "devsandbox-broker"),
+        field("X-GitHub-Api-Version", "2022-11-28"),
+    ]);
+    let mut sent = body.unwrap_or_default();
+    let req_body = match body {
+        Some(b) => {
+            headers.push(field("Content-Type", "application/json"));
+            Body::Length(b.len() as u64, &mut sent)
+        }
+        None => Body::Empty,
+    };
+    let url = format!("https://{authority}{path}");
+    let resp = upstream.send(Request { method, url: &url, headers: &headers, body: req_body, private: via.private })?;
+    let location = super::head::header(&resp.headers, "location").map(<[u8]>::to_vec);
+    let mut out = Vec::new();
+    resp.body.take(MAX_BODY).read_to_end(&mut out)?;
+    Ok(Answer { status: resp.status, location, body: out })
 }
 
 pub mod lists;

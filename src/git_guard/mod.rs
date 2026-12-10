@@ -14,8 +14,9 @@
 //! which the sandbox can rewrite. Every file it reads or moves under a bound
 //! path goes through handles that never follow a symlink ([`fs`]). Set-aside
 //! items are never deleted: one too big to copy is left in place. The
-//! record, the last good copies and the set-aside items live in the data
-//! dir, which `key_guard` keeps out of every container.
+//! record, the cache of check 6's GitHub answers ([`lookup`]), the last
+//! good copies and the set-aside items live in the data dir, which
+//! `key_guard` keeps out of every container.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,20 +30,53 @@ mod acts;
 mod checks;
 mod fs;
 pub(crate) mod keep;
+mod lookup;
 mod record;
 
 #[cfg(test)]
 pub(crate) use acts::Manifest;
 pub(crate) use checks::Flag;
 use checks::Scope;
+use lookup::Networks;
 use record::{key, Base, Record};
 
 pub(crate) const RECORD: &str = "git-guard.toml";
 pub(crate) const LOCK: &str = "git-guard.lock";
+pub(crate) const LOOKUPS: &str = "git-guard-lookups.toml";
 pub(crate) const DIR: &str = "git-guard";
 
-pub(crate) fn guarded(data: &Path) -> ([PathBuf; 2], PathBuf) {
-    ([data.join(RECORD), data.join(LOCK)], data.join(DIR))
+pub(crate) fn guarded(data: &Path) -> ([PathBuf; 3], PathBuf) {
+    ([data.join(RECORD), data.join(LOCK), data.join(LOOKUPS)], data.join(DIR))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Github {
+    pub repos: Vec<String>,
+    pub credential: Option<String>,
+}
+
+impl Github {
+    pub(crate) fn of(repos: &[String], access: Option<&BTreeMap<String, crate::config::Access>>, profile: Option<&str>) -> Github {
+        let named = access.and_then(|a| a.get(GITHUB)).and_then(|a| a.credential.as_deref());
+        Github { repos: repos.to_vec(), credential: credential(named, profile) }
+    }
+}
+
+const GITHUB: &str = "github";
+
+#[cfg(unix)]
+fn credential(named: Option<&str>, profile: Option<&str>) -> Option<String> {
+    use crate::credentials::home;
+    let state = State::path().ok()?;
+    let data = state.parent()?;
+    let home = home::load(&home::path(data)).ok()?;
+    let (name, _) = home::resolve(&home, GITHUB, named, profile).ok().flatten()?;
+    lookup::token(data, name).map(|_| name.to_string())
+}
+
+#[cfg(not(unix))]
+fn credential(_: Option<&str>, _: Option<&str>) -> Option<String> {
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -144,28 +178,46 @@ pub(crate) fn record(binds: &[Bind]) {
     }
 }
 
-pub(crate) fn guard(instance: &str, binds: &[Bind]) {
+pub(crate) fn guard(instance: &str, binds: &[Bind], github: &Github) {
     let others = if binds.iter().any(|b| b.off) { binders(instance) } else { Some(Vec::new()) };
+    let now = Instance::now();
     let tells = match paths() {
-        Ok((record, dir)) => guard_among(&record, &dir, instance, binds, others.as_deref(), Instance::now()),
+        Ok((record, dir)) => {
+            let net = networks(&record, github, now);
+            guard_among(&record, &dir, instance, binds, others.as_deref(), now, &*net)
+        }
         Err(e) => vec![format!("git guard: {e:#}")],
     };
     tells.into_iter().for_each(warn);
 }
 
+#[cfg(unix)]
+fn networks(record: &Path, github: &Github, now: u64) -> Box<dyn Networks> {
+    Box::new(lookup::Lookups::live(record.with_file_name(LOOKUPS), github, now))
+}
+
+#[cfg(not(unix))]
+fn networks(_: &Path, github: &Github, _: u64) -> Box<dyn Networks> {
+    Box::new(lookup::Offline { fence: github.repos.iter().cloned().collect() })
+}
+
 pub(crate) fn guard_instance(key: &str, inst: &Instance) {
-    guard(key, &binds(inst));
+    let resolved = inst.config_dir.as_deref().and_then(|dir| Config::load(dir).and_then(|c| c.resolve_sandbox(&inst.sandbox)).ok());
+    let props = resolved.as_ref().map(|r| &r.properties);
+    let github = Github::of(&inst.github_repos, props.and_then(|p| p.access.as_ref()), inst.profile.as_deref());
+    guard(key, &binds_with(inst, props), &github);
 }
 
 pub(crate) struct After {
     instance: String,
     binds: Vec<(PathBuf, Option<PathBuf>, bool)>,
+    github: Github,
 }
 
 impl After {
-    pub(crate) fn new(instance: &str, binds: &[Bind]) -> After {
+    pub(crate) fn new(instance: &str, binds: &[Bind], github: &Github) -> After {
         let binds = binds.iter().map(|b| (b.base.to_path_buf(), b.worktree.map(Path::to_path_buf), b.off)).collect();
-        After { instance: instance.to_string(), binds }
+        After { instance: instance.to_string(), binds, github: github.clone() }
     }
 }
 
@@ -173,7 +225,7 @@ impl Drop for After {
     fn drop(&mut self) {
         let binds: Vec<_> =
             self.binds.iter().map(|(base, wt, off)| Bind { base, worktree: wt.as_deref(), off: *off }).collect();
-        guard(&self.instance, &binds);
+        guard(&self.instance, &binds, &self.github);
     }
 }
 
@@ -274,13 +326,22 @@ fn add_bind(scope: &mut Scope, base: &Path, worktree: Option<&Path>) {
 
 #[cfg(test)]
 fn guard_at(record: &Path, dir: &Path, instance: &str, binds: &[Bind], now: u64) -> Vec<String> {
-    guard_among(record, dir, instance, binds, Some(&[]), now)
+    guard_among(record, dir, instance, binds, Some(&[]), now, &lookup::Offline::default())
 }
 
-fn guard_among(record: &Path, dir: &Path, instance: &str, binds: &[Bind], others: Option<&[(PathBuf, bool)]>, now: u64) -> Vec<String> {
-    guard_within(record, dir, instance, binds, others, now, fs::PASS_BUDGET)
+fn guard_among(
+    record: &Path,
+    dir: &Path,
+    instance: &str,
+    binds: &[Bind],
+    others: Option<&[(PathBuf, bool)]>,
+    now: u64,
+    net: &dyn Networks,
+) -> Vec<String> {
+    guard_within(record, dir, instance, binds, others, now, fs::PASS_BUDGET, net)
 }
 
+#[allow(clippy::too_many_arguments, reason = "the guard's inputs, each injected by its tests")]
 fn guard_within(
     record: &Path,
     dir: &Path,
@@ -289,6 +350,7 @@ fn guard_within(
     others: Option<&[(PathBuf, bool)]>,
     now: u64,
     reads: u64,
+    net: &dyn Networks,
 ) -> Vec<String> {
     let acted = Record::update_at(record, |record| {
         let (scopes, mut tells) = scopes(binds, record);
@@ -298,11 +360,23 @@ fn guard_within(
             }
             let held = if scope.absent { &record.absent } else { &record.checkouts };
             let Some(held) = held.get(&key(&scope.common)) else { continue };
-            let pass = checks::pass_within(scope, held, &fs::Budget::new(reads));
+            net.at(&scope.common);
             let copies = fs::Budget::new(fs::COPY_BUDGET);
-            let ctx = acts::Ctx { record: held, dir: &dir.join(checkout_name(&scope.common)), instance, now, budget: &copies };
-            tells.extend(acts::apply(&ctx, scope, pass));
+            let ctx = acts::Ctx { record: held, dir: &dir.join(checkout_name(&scope.common)), instance, now, budget: &copies, net };
+            let pass = checks::pass_within(scope, held, &fs::Budget::new(reads), net, false);
+            let later = pass.deferred;
+            let mut told = acts::apply(&ctx, scope, pass);
+            if later {
+                let pass = checks::pass_within(scope, held, &fs::Budget::new(reads), net, true);
+                for tell in acts::apply(&ctx, scope, pass) {
+                    if !told.contains(&tell) {
+                        told.push(tell);
+                    }
+                }
+            }
+            tells.extend(told);
         }
+        tells.extend(net.save().map(|why| format!("git guard: {why}")));
         tells
     });
     acted.unwrap_or_else(|e| vec![format!("git guard: {e:#}")])

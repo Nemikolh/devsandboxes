@@ -6,9 +6,9 @@
 //! `access.json`, `asks.json`, `member-ca.key`, `member-ca.toml`, and
 //! their locks), nor
 //! the package cache's store (`daemon_config::package_store`), which every
-//! instance's installs trust, nor the git guard's record and its tree of
-//! last good copies and set-aside items (`git_guard::guarded`), which
-//! decide what the user's checkout gets back. Unlike the worker policy (`worker_policy`), this holds on every host,
+//! instance's installs trust, nor the git guard's record, its cache of
+//! GitHub answers and its tree of last good copies and set-aside items
+//! (`git_guard::guarded`), which decide what the user's checkout gets back. Unlike the worker policy (`worker_policy`), this holds on every host,
 //! for every config and trust level, and no allowance lifts it: a bind whose
 //! source is one of those files or a dir above them (`$HOME`, the data dir,
 //! `/`) is refused, and so is a build whose context, dockerfile,
@@ -486,6 +486,7 @@ mod tests {
         for source in [
             s(&data.join("git-guard.toml")),
             s(&data.join("git-guard.lock")),
+            s(&data.join("git-guard-lookups.toml")),
             s(&data.join("git-guard")),
             s(&data.join("git-guard/repo-0123abcd/last")),
             s(&data.join("git-guard/repo-0123abcd/G-0123456789AB/item")),

@@ -168,6 +168,11 @@ pub struct Upstream {
 impl Upstream {
     #[cfg_attr(test, allow(dead_code, reason = "tests inject their roots"))]
     pub fn from_host() -> Result<Upstream> {
+        Upstream::from_host_within(Timeouts::default())
+    }
+
+    #[cfg_attr(test, allow(dead_code, reason = "tests inject their roots"))]
+    pub fn from_host_within(timeouts: Timeouts) -> Result<Upstream> {
         let found = rustls_native_certs::load_native_certs();
         let mut roots = RootCertStore::empty();
         let (added, _) = roots.add_parsable_certificates(found.certs);
@@ -178,7 +183,7 @@ impl Upstream {
             }
         }
         let proxy = Proxy::from_env().context("reading the host's proxy env")?;
-        Upstream::new(roots, proxy, Timeouts::default())
+        Upstream::new(roots, proxy, timeouts)
     }
 
     pub fn new(roots: RootCertStore, proxy: Option<Proxy>, timeouts: Timeouts) -> Result<Upstream> {

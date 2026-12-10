@@ -164,7 +164,7 @@ fn submodule_git_dirs_are_walked_and_their_worktree_key_must_name_back() {
     assert!(sub.join("HEAD").exists());
     let scope = scope_of(&base, None);
     let record = first(&scope);
-    assert!(record.keys.is_empty(), "core.worktree names the submodule back: {:?}", record.keys);
+    assert!(record.keys.iter().all(|k| k.key != "core.worktree"), "core.worktree names the submodule back: {:?}", record.keys);
     assert!(pass(&scope, &record).items.is_empty());
 
     std::fs::write(sub.join("hooks/pre-commit"), "x").unwrap();
@@ -223,7 +223,8 @@ fn the_index_read_passes_a_held_pointer_by_its_flag_not_by_its_path() {
     let scope = scope_of(&root.join("base"), None);
     let record = first(&scope);
     let budget = Budget::new(PASS_BUDGET);
-    let c = Collect::new(&scope, &record, &budget, false);
+    let offline = Offline::default();
+    let c = Collect::new(&scope, &record, &budget, false, &offline);
     let hooks = Finding::Symlink(git.join("hooks"));
     assert!(c.passes(&hooks), "the recorded link");
     std::fs::remove_file(git.join("hooks")).unwrap();
@@ -472,7 +473,7 @@ fn past_the_read_budget_nothing_recorded_is_a_finding_and_the_pass_says_so() {
     }
     std::fs::write(git.join("hooks/post-checkout"), "#!/bin/sh\nplanted\n").unwrap();
     let config = std::fs::metadata(git.join("config")).unwrap().len();
-    let found = pass_within(&scope, &record, &Budget::new(config + 2 * 403 + 5));
+    let found = pass_within(&scope, &record, &Budget::new(config + 2 * 403 + 5), &Offline::default(), true);
     assert_eq!(item_paths(&found), [git.join("hooks/post-checkout")], "a new hook needs no read");
     assert_eq!(flags_at(&found, &git.join("hooks/post-checkout")), ["hook `post-checkout` (not in the record)"]);
     assert_eq!(found.warnings.len(), 2, "{:?}", found.warnings);

@@ -8,7 +8,8 @@ each with why and what was rejected.
 Host git on a sandbox's repo runs only through `host_git` and its siblings:
 hooks, fsmonitor and filter drivers off; a repo refused when its config
 holds a key that can run commands (but one the git guard's record holds
-that host git neutralizes or never reads), an `ext::` URL, alternates, or
+that host git neutralizes or never reads, or a `remote.pushDefault` it
+holds), an `ext::` URL, alternates, or
 git dirs git didn't make; origin fetched by value from a URL pinned on first use.
 Host copies never follow a symlinked dir, and per-instance dirs go with the
 instance. Mechanism: [mounts and state](mounts-and-state.md#host-git).
@@ -16,13 +17,18 @@ instance. Mechanism: [mounts and state](mounts-and-state.md#host-git).
 - Why: a container writes the checkout and the base `.git`, so the next
   host git call (a dispatcher can trigger one) would run its hooks or
   config as the host user, or fetch elsewhere with the user's credentials.
-- Why the record passes two classes only: a checkout setting `alias.*`,
+- Why the record passes three classes only: a checkout setting `alias.*`,
   signing keys or bun's `diff.lockb.textconv` before any sandbox would
   otherwise be refused for good, yet those keys are either neutralized on
   host git's command line or read by none of its commands, so passing them
-  is never weaker than refusing. `core.sshCommand` stays refused
-  (`fetch_trusted_origin` reads it over an ssh URL), and so do includes,
-  `ext::` URLs and pointers, whatever the record holds.
+  is never weaker than refusing. The third is the git guard's check 6
+  values `refusal` doesn't take whole: `remote.pushDefault` (gh and `git
+  remote` write it) is no refusal when it names `.` or a remote with a
+  URL in the config git reads for that git dir, and otherwise only as the
+  record holds it, as check 6 binds it.
+  `core.sshCommand` stays refused (`fetch_trusted_origin` reads it over an
+  ssh URL), and so do includes, `ext::` URLs and pointers, whatever the
+  record holds.
 - Rejected: trusting `git config` (follows includes); sandboxing host git,
   or turning global/system config off (loses the credential helpers and
   `insteadOf` fetches need); refusing fetches while a sandbox runs (repeat
@@ -162,6 +168,60 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   the sandbox can rewrite the file the link names without touching the
   link; one landing outside every bound path is the user's (dotfiles),
   held by its text.
+- Why a URL passes when it is the fence's repos' fork network: `gh repo
+  fork --remote`, an `upstream` remote and a teammate's fork are the same
+  project, which GitHub records as one network (`source`), so a sibling
+  fork and a fenced fork's upstream pass too, with no `guard keep`.
+  Rejected: any public repo's URL (a fork PR's remote): a branch's push
+  could then go to any public repo the user can write that isn't the
+  project's.
+- Why homes go by unit: a submodule is often a public dependency, so its
+  URLs as homes of the superproject would make that dependency's fork
+  network a push destination for a private superproject, which the rule
+  above rejects. A submodule's URLs (`.gitmodules`, `submodule.*.url`,
+  its git dir's remotes) are homes for its own git dir only.
+- Why remotes are read per git dir as git reads them: git reads a
+  `config.worktree` only under `extensions.worktreeConfig`, and only the
+  git dir's own; pooling every config file made a remote planted in a
+  file git doesn't read count as configured, while the user's git pushed
+  to a path of that name (a planted bare repo, its hooks run). Each git
+  dir's view is the common `config` plus, under the extension, its own
+  `config.worktree`; `host_git`'s `remote.pushDefault` check reads the
+  same view. Values aren't held to that view: checking only what git
+  reads now left a planted URL in an unread `config.worktree` clean, kept
+  as its last good copy, and put back at every pass once the sandbox
+  turned the extension on. Checking a value git doesn't read yet only
+  costs a set-aside.
+- Why no answer is a finding: a URL the guard can't place can be any
+  repo, so passing it on an outage, a 404 or the anonymous rate limit (60
+  calls an hour) would let a sandbox plant one then. Setting it aside
+  costs one `guard keep`; the calls are bounded per call and per guard,
+  `ssh -G` included, and each checkout has an hourly cap
+  (`MAX_LOOKUPS_PER_HOUR`, kept in the lookups file) so a sandbox planting
+  many URLs can't spend the credential's or the host's quota; answers are
+  cached by the broker's TTLs, so a repo isn't asked at every command.
+  Rejected: passing a URL with no answer; waiting for one.
+- Why lookups wait for a second pass: a call can take seconds, and a
+  planted key or hook must not stay live for the user's git meanwhile. A
+  pass acts on everything it found with no call, then a second pass asks;
+  a config file set aside whole is never looked up. Rejected: lookups
+  inline in the one pass.
+- Why only a GitHub repo moves between keys: a repo the record holds is
+  the user's whatever key names it (`git remote rename`, `gh` adding a
+  remote again, `git submodule init` copying a URL). A local path, another
+  host or a name that is no remote says nothing about where it leads, so
+  it passes only at the key and file the record holds it (a recorded
+  `.gitmodules` URL at the same `submodule.<name>.url`), never as a push
+  URL or target it wasn't recorded as, and never when it resolves under a
+  bound path, which the sandbox writes (a planted bare repo there runs
+  its hooks for the user's git), recorded or kept. A `.gitmodules` URL
+  counts only as the first record resolved it: the sandbox commits
+  `.gitmodules`. Rejected: any held value under any key (a recorded local
+  fetch path became a push URL).
+- Why `remote.pushDefault` passes only as a remote's name, `.` or as
+  recorded: `host_git` refuses any other value with no set-aside item to
+  keep, so a URL the guard would pass by its network is set aside instead,
+  and the two never disagree.
 - Rejected: a warning alone (the next `git status` acts before it is
   read); read-only binds of `.git/config` (git renames its config into
   place, which fails over a mount point); telling writers apart
@@ -172,7 +232,9 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   `git_guard::checks::pass`, `git_guard::checks::index`,
   `commands::run::git::host_git_index`, `git_guard::acts::apply`,
   `git_guard::record::Checkout`, `git_guard::fs::Tree`,
-  `git_guard::keep::keep`, `git_guard::off`, `commands::run::git::recordable`
+  `git_guard::keep::keep`, `git_guard::off`, `commands::run::git::recordable`,
+  `git_guard::checks::urls`, `git_guard::lookup::Lookups`,
+  `broker::github::fetch_network`
 
 ## One working tree per instance
 

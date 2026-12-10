@@ -263,7 +263,7 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
      takes only a plain `approve` (once) or `deny`; `--name` picks the
      credential it creates when it is new.
    - **`guard ls [--json]`** — what the git guard set aside from the
-     checkouts' `.git` (a planted key, hook or pointer), newest first: id
+     checkouts' `.git` (a planted key, hook, pointer or remote URL), newest first: id
      (`G-…`), instance, path, time, every finding, what was put back.
    - **`guard keep <id>`** — record that item's findings as the user's and
      put it back (the user's to run, never an agent's); refused when its

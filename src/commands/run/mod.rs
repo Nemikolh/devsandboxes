@@ -780,7 +780,8 @@ pub(crate) fn materialize(
         extra_mounts.retain(|m| !m.ends_with(&format!(":{SSH_AGENT_TARGET}")));
         ssh_auth_sock = None;
     }
-    crate::git_guard::guard(instance, &guarded);
+    let github = crate::git_guard::Github::of(&github_repos, props.access.as_ref(), profile.as_deref());
+    crate::git_guard::guard(instance, &guarded, &github);
     tracker.enter(Phase::Creating)?;
     run_container(
         dir,
@@ -802,7 +803,7 @@ pub(crate) fn materialize(
         &plan,
         seccomp.as_deref(),
     )?;
-    let after_lifecycle = crate::git_guard::After::new(instance, &guarded);
+    let after_lifecycle = crate::git_guard::After::new(instance, &guarded, &github);
     let container = container_name.clone();
     backend().connect_networks(&container, &networks)?;
     backend().wire_service_dns(&container, &endpoints)?;

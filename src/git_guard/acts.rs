@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::checks::{self, Back, ConfigFile, Flag, Item, Pass, Scope};
 use super::fs::{content_of, put_back_item, set_aside_item, Budget, Content, Moved};
+use super::lookup::Networks;
 use super::record::Checkout;
 use crate::commands::run::git;
 
@@ -39,12 +40,13 @@ pub(crate) struct Ctx<'a> {
     pub instance: &'a str,
     pub now: u64,
     pub budget: &'a Budget,
+    pub net: &'a dyn Networks,
 }
 
 pub(crate) fn apply(ctx: &Ctx, scope: &Scope, pass: Pass) -> Vec<String> {
     let mut tells = Vec::new();
     for item in &pass.items {
-        match act(ctx, scope, item) {
+        match act(ctx, scope, item, &pass.urls) {
             Ok(Some(tell)) => tells.push(tell),
             Ok(None) => {}
             Err(e) => tells.push(format!("git guard: cannot set aside `{}`: {e:#}", item.path.display())),
@@ -59,7 +61,7 @@ pub(crate) fn apply(ctx: &Ctx, scope: &Scope, pass: Pass) -> Vec<String> {
     tells
 }
 
-fn act(ctx: &Ctx, scope: &Scope, item: &Item) -> Result<Option<String>> {
+fn act(ctx: &Ctx, scope: &Scope, item: &Item, urls: &checks::Context) -> Result<Option<String>> {
     let (root, rel) = scope.root_of(&item.path).context("outside the bound paths")?;
     let rel = rel.to_str().context("not a UTF-8 path")?;
     let id = crate::broker::asks::fresh_id("G-").map_err(anyhow::Error::msg)?;
@@ -112,7 +114,7 @@ fn act(ctx: &Ctx, scope: &Scope, item: &Item) -> Result<Option<String>> {
         Some(Content::File(_, mode)) => Some(*mode),
         _ => None,
     };
-    let item = &taken_as(ctx, scope, item, taken_bytes.as_deref());
+    let item = &taken_as(ctx, scope, item, taken_bytes.as_deref(), urls);
     let source = match &item.back {
         Back::Nothing => None,
         Back::Taken => taken_bytes.clone().map(|b| (b, taken_mode.unwrap_or(0o644) & 0o666)),
@@ -186,11 +188,11 @@ pub(crate) fn tell(m: &Manifest, dir: &Path) -> String {
     )
 }
 
-fn taken_as(ctx: &Ctx, scope: &Scope, item: &Item, taken: Option<&[u8]>) -> Item {
+fn taken_as(ctx: &Ctx, scope: &Scope, item: &Item, taken: Option<&[u8]>, urls: &checks::Context) -> Item {
     let Some(bytes) = taken else { return item.clone() };
     let mut item = match item.config {
         ConfigFile::Not => item.clone(),
-        _ => checks::rederive(scope, ctx.record, item, bytes),
+        _ => checks::rederive(scope, ctx.record, item, bytes, ctx.net, urls),
     };
     for flag in &mut item.flags {
         if let Flag::File { hash, .. } = flag {

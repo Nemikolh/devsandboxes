@@ -379,6 +379,7 @@ fn recordable(key: &str) -> bool {
         "sequence" => rest == "editor",
         "commit" | "tag" => rest == "gpgsign",
         "user" => rest == "signingkey",
+        "remote" => rest == "pushdefault",
         _ => false,
     }
 }
@@ -520,6 +521,12 @@ impl Finding {
             Finding::Unlisted(_, why) => why.clone(),
             Finding::Unreadable(p, why) => format!("cannot read {}: {why}", shown(p)),
             Finding::Unparsable(p, why) => format!("cannot parse {} ({why}); review and fix it by hand", shown(p)),
+            Finding::Key { file, key, value } if key == PUSH_DEFAULT => format!(
+                "{} sets {key} to `{}`, which names no configured remote, so a push goes to that URL; a sandbox \
+                 may have written it — review and remove it",
+                shown(file),
+                value.as_deref().unwrap_or_default()
+            ),
             Finding::Key { file, key, .. } => format!(
                 "{} sets {key}, which can run commands on the host; a sandbox may have \
                  written it — review and remove it",
@@ -538,14 +545,73 @@ fn check_dirs(repo: &Path, gitdir: &Path, common: &Path) -> Result<()> {
 
 pub(crate) fn dir_findings(gitdir: &Path, common: &Path) -> Vec<Finding> {
     let mut found = pointer_findings(gitdir, common);
+    let mut entries = Vec::new();
     for file in config_files(gitdir, common, &mut found) {
         match read_regular(&file) {
-            Ok(bytes) => found.extend(file_findings(&file, &bytes)),
+            Ok(bytes) => {
+                found.extend(file_findings(&file, &bytes));
+                let parsed = parse_config(&String::from_utf8_lossy(&bytes)).unwrap_or_default();
+                entries.extend(parsed.into_iter().map(|e| (file.clone(), e)));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => found.push(Finding::Unreadable(file, e.to_string())),
         }
     }
+    let view = read_by(gitdir, common, &entries);
+    found.extend(push_default_findings(&view));
     found
+}
+
+pub(crate) fn read_by<'a>(gitdir: &Path, common: &Path, entries: &'a [(PathBuf, Entry)]) -> Vec<&'a (PathBuf, Entry)> {
+    let (config, own) = (common.join("config"), gitdir.join("config.worktree"));
+    let worktree = worktree_config(entries.iter().filter(|(f, _)| *f == config).map(|(_, e)| e));
+    entries.iter().filter(|(f, _)| *f == config || (worktree && *f == own)).collect()
+}
+
+pub(crate) fn worktree_config<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> bool {
+    let set = entries.into_iter().filter(|e| e.section == "extensions" && e.subsection.is_none() && e.key == "worktreeconfig").last();
+    set.is_some_and(|e| git_bool(e.value.as_deref()))
+}
+
+pub(crate) fn git_bool(value: Option<&str>) -> bool {
+    match value.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("true" | "yes" | "on") => true,
+        Some(v) => v.parse::<i64>().is_ok_and(|n| n != 0),
+    }
+}
+
+pub(crate) const PUSH_DEFAULT: &str = "remote.pushdefault";
+
+fn push_default_findings(view: &[&(PathBuf, Entry)]) -> Vec<Finding> {
+    let names = remote_names(view.iter().map(|(_, e)| e));
+    view.iter()
+        .filter(|(_, e)| e.name() == PUSH_DEFAULT)
+        .filter(|(_, e)| !e.value.as_deref().is_some_and(|v| names_a_remote(v, &names)))
+        .map(|(file, e)| Finding::Key { file: file.clone(), key: PUSH_DEFAULT.into(), value: e.value.clone() })
+        .collect()
+}
+
+pub(crate) fn remote_urls<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut remotes: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for e in entries.into_iter().filter(|e| e.section == "remote") {
+        let Some(name) = &e.subsection else { continue };
+        let urls = remotes.entry(name.clone()).or_default();
+        if e.key == "url" {
+            match e.value.as_deref().filter(|v| !v.is_empty()) {
+                Some(url) => urls.push(url.to_string()),
+                None => urls.clear(),
+            }
+        }
+    }
+    remotes
+}
+
+pub(crate) fn remote_names<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> BTreeSet<String> {
+    remote_urls(entries).into_iter().filter(|(_, urls)| !urls.is_empty()).map(|(name, _)| name).collect()
+}
+
+pub(crate) fn names_a_remote(value: &str, names: &BTreeSet<String>) -> bool {
+    value == "." || names.contains(value)
 }
 
 pub(crate) fn pointer_findings(gitdir: &Path, common: &Path) -> Vec<Finding> {
@@ -832,7 +898,7 @@ fn config_files(gitdir: &Path, common: &Path, found: &mut Vec<Finding>) -> Vec<P
     files.into_iter().collect()
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Entry {
     pub section: String,
     pub subsection: Option<String>,
@@ -873,6 +939,7 @@ pub(crate) fn refusal(e: &Entry) -> Option<String> {
         ("worktree" | "rerere" | "color" | "advice", _) => true,
         ("index", None) => key == "sparse",
         ("maintenance", None) => matches!(key, "auto" | "strategy"),
+        ("remote", None) => key == "pushdefault",
         ("remote", Some(_)) => match key {
             "url" | "pushurl" if ext_url() => return Some(format!("{} to an ext:: URL", e.name())),
             "url" | "pushurl" | "fetch" | "tagopt" | "prune" | "mirror" | "gh-resolved" | "github-pr-remote" => true,
@@ -1198,7 +1265,7 @@ pub(crate) mod tests {
             ("[remote \"origin\"]\nurl = ext::sh -c x", Some("remote.origin.url to an ext:: URL")),
             ("[remote \"origin\"]\npushurl = EXT::sh", Some("remote.origin.pushurl to an ext:: URL")),
             ("[remote \"origin\"]\nuploadpack = sh", Some("remote.origin.uploadpack")),
-            ("[remote]\npushDefault = origin", Some("remote.pushdefault")),
+            ("[remote]\npushDefault = origin", None),
             ("[branch \"main\"]\nsomething = x", Some("branch.main.something")),
             ("[gc]\npreAutoHook = x", Some("gc.preautohook")),
             ("[lfs \"customtransfer.x\"]\npath = sh", Some("lfs.customtransfer.x.path")),
@@ -1447,11 +1514,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn remote_push_default_passes_naming_a_remote_or_as_recorded() {
+        let root = temp("pushdefault");
+        let base = root.join("base");
+        std::fs::create_dir_all(&base).unwrap();
+        git_in(&base, &["init", "-q", "-b", "main"]);
+        git_in(&base, &["remote", "add", "origin", "https://github.com/o/r"]);
+        let common = base.join(".git").canonicalize().unwrap();
+        let none = |_: &Path| Vec::new();
+        for named in ["origin", "."] {
+            git_in(&base, &["config", "remote.pushDefault", named]);
+            checked(&base, &none).unwrap();
+        }
+        git_in(&base, &["config", "remote.pushDefault", "elsewhere"]);
+        let err = format!("{:#}", checked(&base, &none).unwrap_err());
+        assert!(err.contains("sets remote.pushdefault to `elsewhere`, which names no configured remote"), "{err}");
+        let held = Held { file: common.join("config"), key: "remote.pushdefault".into(), value: Some("elsewhere".into()) };
+        let recorded = |c: &Path| if c == common { vec![held.clone()] } else { Vec::new() };
+        checked(&base, &recorded).unwrap();
+        git_in(&base, &["config", "remote.pushDefault", "https://evil.example/x"]);
+        assert!(checked(&base, &recorded).is_err(), "another value");
+        git_in(&base, &["config", "remote.pushDefault", "x"]);
+        std::fs::write(common.join("config.worktree"), "[remote \"x\"]\n\tprune = true\n").unwrap();
+        assert!(checked(&base, &none).is_err(), "a remote without a URL is no name");
+        std::fs::write(common.join("config.worktree"), "[remote \"x\"]\n\turl = /srv/x\n").unwrap();
+        assert!(checked(&base, &none).is_err(), "git reads no config.worktree without extensions.worktreeConfig");
+        git_in(&base, &["config", "extensions.worktreeConfig", "true"]);
+        checked(&base, &none).unwrap();
+        std::fs::write(common.join("config.worktree"), "[remote \"x\"]\n\turl = /srv/x\n\turl =\n").unwrap();
+        assert!(checked(&base, &none).is_err(), "a reset URL list names no remote");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn recordable_keys_are_the_neutralized_and_the_unread() {
-        for key in ["core.hookspath", "core.fsmonitor", "core.editor", "filter.a.b.smudge", "diff.lockb.textconv", "merge.ours.driver", "alias.co", "gpg.program", "gpg.ssh.program", "sequence.editor", "commit.gpgsign", "tag.gpgsign", "user.signingkey"] {
+        for key in ["core.hookspath", "core.fsmonitor", "core.editor", "filter.a.b.smudge", "diff.lockb.textconv", "merge.ours.driver", "alias.co", "gpg.program", "gpg.ssh.program", "sequence.editor", "commit.gpgsign", "tag.gpgsign", "user.signingkey", "remote.pushdefault"] {
             assert!(recordable(key), "{key}");
         }
-        for key in ["core.sshcommand", "core.pager", "diff.external", "merge.tool", "filter..smudge", "include.path", "includeif.gitdir:x.path", "credential.helper", "remote.o.url to an ext:: URL", "submodule.s.update to a `!command`", "core"] {
+        for key in ["core.sshcommand", "core.pager", "diff.external", "merge.tool", "filter..smudge", "include.path", "includeif.gitdir:x.path", "credential.helper", "remote.o.url to an ext:: URL", "remote.o.url", "submodule.s.update to a `!command`", "core"] {
             assert!(!recordable(key), "{key}");
         }
         assert_eq!(filter_name("filter.a.b.clean").as_deref(), Some("a.b"));

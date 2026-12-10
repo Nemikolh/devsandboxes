@@ -255,6 +255,7 @@ whole `.git`), so every host git call on a sandbox's repo goes through
   `remote.*.gh-resolved`, `remote.*.github-pr-remote` and
   `branch.*.gh-merge-base`, and the sparse-checkout, `index.sparse`,
   `submodule.*.branch` and `maintenance.auto|strategy` keys git writes;
+  `remote.pushDefault` only as class (c) below binds it;
   `extensions.partialclone` refuses, as an older git without
   `GIT_NO_LAZY_FETCH` lazy-fetches through the promisor remote; git-lfs's
   `customtransfer`, `extension` and `standalonetransferagent` keys run
@@ -281,14 +282,23 @@ whole `.git`), so every host git call on a sandbox's repo goes through
   *to* the repo may go through symlinks.
 - What the git guard's record holds for the repo ([Git guard](#git-guard);
   `git_guard::held`, by canonical common dir, read without its lock; a
-  missing or unreadable record holds nothing) passes `check_repo` in two
+  missing or unreadable record holds nothing) passes `check_repo` in three
   classes only (`run::git::recordable`), each key in the file and with the
   value recorded: (a) what `host_git`'s argv neutralizes,
   `core.hooksPath`, `core.fsmonitor` and `filter.<name>.*`, each recorded
   filter name added to that repo's `neutral_filter_args`; (b) keys none of
   its commands read: `alias.*`, `core.editor`, `sequence.editor`,
   `commit.gpgsign`, `tag.gpgsign`, `user.signingkey`, `gpg.*`,
-  `diff.<driver>.*`, `merge.<driver>.*`. Every other key
+  `diff.<driver>.*`, `merge.<driver>.*`; (c) the git guard's check 6
+  values `refusal` doesn't refuse outright: `remote.pushDefault`, which
+  `dir_findings` lists (`run::git::PUSH_DEFAULT`) only when its value is
+  neither `.` nor the name of a remote with a non-empty URL list in the
+  config git reads for that git dir (`run::git::read_by`: the common
+  `config`, and its own `config.worktree` only under
+  `extensions.worktreeConfig`; `run::git::remote_names`,
+  `run::git::names_a_remote`).
+  The URL keys `refusal` allows pass as they did: `fetch_trusted_origin`
+  pins origin's. Every other key
   (`core.sshCommand`, which `fetch_trusted_origin` reads over an ssh URL,
   included), an `ext::` URL, an include and every pointer finding refuse
   whatever the record holds. `read_origin` checks the same way;
@@ -393,7 +403,14 @@ follow, best effort: an error is a warning, never a failed command.
   can set, so an in-place rewrite with its mtime reset still differs),
   never by the error, linked worktrees' `gitdir`s, a gitlink's embedded
   git dir (`Checkout::embedded`), nested `.git`s and bare `HEAD`s by path
-  (`Checkout::nested`), held whatever they later hold), passing again
+  (`Checkout::nested`), held whatever they later hold, every check 6
+  value git reads but a configured remote's name, with no lookup, and each
+  `submodule.*.url` of each bound work tree's `.gitmodules` resolved as
+  `git submodule init` resolves it (`checks::urls::submodule_url`: a `./`
+  or `../` URL against the first URL of the default remote, the `HEAD`
+  branch's `branch.*.remote`, else the only remote, else `origin`, or the
+  work tree's path when that has none), held under the `.gitmodules`
+  path so the value `git submodule init` copies passes), passing again
   until included files are hashed and embedded git dirs checked too. Recording hashes every hook and reads
   past the budget's end as nothing else does: what it can't read in
   budget is held by identity. A base of
@@ -457,6 +474,82 @@ follow, best effort: an error is a warning, never a failed command.
   bound path (your dotfiles) is held by the links' text alone. What the
   record holds is no finding (`record::Checkout::holds`). A gitlink's
   embedded git dir the record holds is checked as a submodule git dir.
+- **URLs** (check 6, `git_guard::checks::urls`, after the index read):
+  per checked git dir, the config git reads there (`Collect::read_by`, as
+  `run::git::read_by` reads it for `host_git`:
+  the common dir's `config` and what it includes, and that git dir's own
+  `config.worktree` only when the common `config` sets
+  `extensions.worktreeConfig`, never a sibling's). Configured remotes and
+  their URL lists come from that view alone (`run::git::remote_urls`, a
+  `url =` reset emptying the list), so a remote only a file git doesn't
+  read names is no remote. Values are checked in every config file the
+  pass reads, read by a view or not: one no git dir reads yet (a
+  `config.worktree` before `extensions.worktreeConfig`) is checked
+  against its unit's homes, its remote names those of the view git would
+  read once it does (the common `config` and that file), so a planted
+  value is set aside before the extension turns on and never kept as a
+  last good copy. The values, each a finding unless it passes: `remote.*.url`,
+  `remote.*.pushurl` (a submodule git dir's `remote.origin.url`
+  included), `submodule.*.url`; `lfs.url` and `lfs.pushurl`, read as a
+  repo's URL once `/info/lfs` (and a trailing `/`) is stripped, so `.git`
+  is optional and a URL without it is a finding; `branch.*.remote` and
+  `branch.*.pushRemote` unless `.` or a configured remote's name
+  (`run::git::remote_names`: a non-empty URL list). A GitHub URL passes
+  when the record holds it at that key and file, or its repo is a home or
+  in a home's fork network. A **home** is a repo of the instance's fence
+  (`Instance.github_repos`, carried as `git_guard::Github`) or one a
+  recorded value of the same unit names: the superproject (its common
+  dir, linked worktrees with it), or one submodule git dir, whose units
+  `submodule.<name>.url` and the recorded `.gitmodules` URLs belong to
+  (`<unit>/modules/<name>`), never the superproject's. Any other value (a
+  local path, another host, a name that is no remote) passes only where
+  the record holds it, at that key and file (a recorded `.gitmodules` URL
+  counts for the same `submodule.<name>.url` key in the superproject's
+  config), and never when it resolves under a bound path
+  (`Collect::bound`: a local path or `file://` URL, a relative one against
+  each bound work tree, lexically or once canonical), told then.
+  `remote.pushDefault` passes only as `.`, a configured remote's name, or
+  the value the record holds at that key and file (not under a bound
+  path), as `host_git`'s class (c) passes it. Findings too, unless the
+  record holds them with their value: a remote whose URL list is empty
+  (no `url`, or emptied by a `url =` reset), told as `remote.<name>.url`;
+  `remote.*.mirror` true (git's booleans, a bare key included);
+  `push.default` `upstream` or `tracking`; and each entry of `remotes/`
+  and `branches/` in the common dir and each submodule git dir
+  (`Collect::legacy_remotes`), held by hash. A repo's network is
+  `broker::github::fetch_network`: `GET /repos/{owner}/{repo}`'s
+  `source.full_name`, or its own name when it isn't a fork, a rename's
+  redirect followed once on `api.github.com`. A home is never looked up
+  for its own URL, nor is any URL of a config file the pass already sets
+  aside whole. No answer (a failure, a timeout, a 404, the hourly cap) is
+  a finding, and the pass tells which repos, homes included, got none and
+  why.
+- **Lookups** (`git_guard::lookup::Lookups`, unix; off unix only homes
+  pass): a pass looks nothing up. When it needs an answer it hasn't
+  cached (`lookup::Found::Later`: a repo's network, or the host of an ssh
+  alias, which only the asking pass runs `ssh -G` for) it leaves that
+  value, and its config file is no last good copy; once its findings are acted on, a second
+  pass of the checkout asks (`Pass::deferred`), its tells added unless
+  the first had them. The lookups run with the instance's GitHub
+  credential (`credentials::home::resolve` of kind `github` with
+  `access.github.credential` and the instance's profile, taken only when
+  the store holds an unexpired token for it, read as it is) through
+  `broker::github::Https`, else anonymously through
+  `broker::github::Anonymous` (no `Authorization`), over an `Upstream`
+  made at the first call (`Upstream::from_host_within`: 3 s connect, 4 s
+  idle). Each call runs on a thread of its own, waited on for at most
+  `CALL_TIMEOUT` (5 s), each `ssh -G` of an alias (`runtime::bounded::run`,
+  at most `ALIAS_TIMEOUT`, 2 s, and 16 aliases a guard) within the same
+  `BUDGET` (10 s) for all of a guard's; a failed or timed-out call ends
+  that guard's calls. Each checkout gets at most
+  `lookup::MAX_LOOKUPS_PER_HOUR` (30) calls an hour, counted in the
+  lookups file; past it a repo has no answer. Answers are cached by repo
+  for the asker (the credential, or anonymous), a network for
+  `broker::github::TTL`, a 404 for `MISSING_TTL`, no answer for
+  `FAILED_TTL`: in memory per process (at most `github::CACHE_CAP`
+  entries) and in `<data-dir>/devsandbox/git-guard-lookups.toml`, read
+  and written under the record's lock, expired entries dropped when it is
+  written.
 - **Index read** (`git_guard::checks::index`, `Collect::indexes`), after the
   checks above: the index of each recorded base (`-C` the base, its
   recorded gitfile passed), of each linked worktree whose `gitdir`
@@ -527,14 +620,15 @@ follow, best effort: an error is a warning, never a failed command.
   a symlink by its target), a file finding's hash is the item's, and a
   config file's keys and include entries are found again in the taken
   bytes (`checks::rederive`, as the pass finds them, `checks::ConfigFile`
-  marking what the pass read as a config), which also decides what goes
-  back. A config file, a recorded hook, an included
+  marking what the pass read as a config; check 6 against the remotes
+  the pass found in the unit's other files, `checks::Pass::remotes`),
+  which also decides what goes back. A config file, a recorded hook, an included
   file under the common dir, a worktree's `commondir` or `gitdir` and a
   bound worktree's `.git` get their last good copy back
   (`git-guard/<checkout>/last/`, refreshed, mode included, with the bytes
   a pass read and found clean); a root `.git` gitfile gets the recorded
   one; new hooks, symlinks, a main git dir's `commondir`, alternates, a
-  gitlink's `.git`, a nested `.git` or bare `HEAD`, and an index that
+  legacy remote file, a gitlink's `.git`, a nested `.git` or bare `HEAD`, and an index that
   fails its read get nothing (an index's tell says `git reset` rebuilds
   it from `HEAD`, `checks::INDEX_HINT`). A changed included file under a work tree is never written:
   whatever goes back has the include entries naming it dropped
@@ -606,7 +700,8 @@ follow, best effort: an error is a warning, never a failed command.
     `host_git` still reads it. `run` warns for each checkout its own
     setting turns off. `sandbox_hash` leaves `git-guard` out, so it's no
     drift.
-- The record, its lock and the `git-guard/` tree are in `key_guard`'s list
-  (`git_guard::guarded`), so no container reaches them.
+- The record, its lock, the lookups' cache and the `git-guard/` tree are
+  in `key_guard`'s list (`git_guard::guarded`), so no container reaches
+  them.
 
 Limitations: [status.md](../../status.md#instances)
