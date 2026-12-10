@@ -45,12 +45,15 @@ limitation means editing this file in the same commit.
   ([mounts](architecture/instances/mounts-and-state.md#git-guard)).
   Built: the config, the seed at the folder's first `run`, the clone's
   bind, record and guard, your newer commits fetched into it at each
-  `run`, repeat instances and dispatcher children as worktrees of it
+  `run`, repeat instances and dispatcher children as worktrees of it,
+  `devsandbox fetch <instance>` landing each clone's work in its checkout
   ([worktrees](architecture/instances/worktrees.md#clones)).
-  Next: `devsandbox fetch`'s local case;
-  `rebuild` switching `checkout` (today a `rebuild` keeps the main
+  Next: `rebuild` switching `checkout` (today a `rebuild` keeps the main
   folder's bind or clone, while a `folders` entry switches, being
-  resolved from the config at each `rebuild`). Unix only. Ignored files
+  resolved from the config at each `rebuild`). Unix only. A clone
+  instance's fetch is the CLI's only (the dashboard has none) and `rm`
+  doesn't fetch it first; its refs are keyed by the instance's name, so
+  after a `rename` they land under the new one. Ignored files
   (`.env`) aren't copied into a clone, and `.worktreeinclude` doesn't
   apply to it.
   → [plan](plans/active/git-guard.md)

@@ -1,8 +1,8 @@
 # Git guard
 
 Status: step 1 (*Opt-in clones*) in progress: the config, the seed, the
-clone's bind, record and guard, the fetch of your newer commits and
-worktrees of the clone built
+clone's bind, record and guard, the fetch of your newer commits,
+worktrees of the clone and `devsandbox fetch`'s local case built
 ([worktrees](../../architecture/instances/worktrees.md#clones)). Split from
 [credentials](credentials.md).
 

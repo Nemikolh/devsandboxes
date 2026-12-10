@@ -86,7 +86,7 @@ fn fetch(clone: &Path, checkout: &Path) -> Result<()> {
 pub(crate) fn note(instance: &str, checkout: &Path, clone: &Path) -> String {
     format!(
         "`{instance}` works on a clone of `{}` at `{}`: your checkout's .git stays out of the sandbox; \
-         its work comes back by a push upstream",
+         its work comes back by a push upstream, or `devsandbox fetch {instance}`",
         checkout.display(),
         clone.display()
     )
@@ -461,6 +461,87 @@ mod tests {
         assert!(crate::git_guard::held(&common.canonicalize().unwrap()).clone, "still recorded as a clone");
         crate::commands::rm::remove_or_prune(&clone, &two, false).unwrap();
         assert!(!two.exists() && clone.join(".git").is_dir(), "rm takes the worktree, the clone stays");
+    }
+
+    #[test]
+    fn devsandbox_fetch_lands_each_clones_work_in_its_checkout() {
+        isolated("fetch_back_child").unwrap();
+    }
+
+    #[test]
+    fn fetch_back_child() {
+        let Some(root) = isolated_root("fetch_back_child") else { return };
+        let web = checkout(&root);
+        let lib = root.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        git(&lib, &["init", "-q", "-b", "main"]);
+        git(&lib, &["commit", "-q", "--allow-empty", "-m", "lib"]);
+        let lib = lib.canonicalize().unwrap();
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let clone = ensure(&cfg, &web).unwrap();
+        let lib_clone = ensure(&cfg, &lib).unwrap();
+
+        std::fs::write(clone.join("README"), "clone\n").unwrap();
+        git(&clone, &["commit", "-q", "-am", "on the clone"]);
+        std::fs::write(clone.join("wip"), "uncommitted\n").unwrap();
+        std::fs::write(lib_clone.join("lib-wip"), "lib uncommitted\n").unwrap();
+        let two = cfg.join(".worktrees/two");
+        git(&clone, &["worktree", "add", "-q", "-b", "sandbox/two", two.to_str().unwrap()]);
+        git(&two, &["commit", "-q", "--allow-empty", "-m", "on two"]);
+        let (clone_main, lib_main, two_head) = (git(&clone, &["rev-parse", "main"]), git(&lib_clone, &["rev-parse", "main"]), git(&two, &["rev-parse", "HEAD"]));
+
+        let marker = root.join("ran");
+        let script = root.join("run.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755)).unwrap();
+        git(&clone, &["config", "core.fsmonitor", script.to_str().unwrap()]);
+        std::fs::copy(&script, clone.join(".git/hooks/reference-transaction")).unwrap();
+
+        let record = |name: &str, extra: &str| -> crate::state::Instance {
+            let body = format!("sandbox = \"web\"\ninstance_id = \"{name}\"\ncontainer = \"c-{name}\"\nworkspace = \"/w\"\ncreated_unix = 0\n{extra}");
+            toml::from_str(&body).unwrap()
+        };
+        let p = |path: &Path| path.display().to_string();
+        let instances = [
+            ("web", format!(
+                "folder = \"{0}\"\nbase_folder = \"{0}\"\ncheckout = \"{1}\"\n[[folders]]\ntarget = \"/w/lib\"\nbase = \"{2}\"\ncheckout = \"{3}\"\n",
+                p(&clone), p(&web), p(&lib_clone), p(&lib)
+            )),
+            ("two", format!(
+                "folder = \"{0}\"\nbase_folder = \"{1}\"\ncheckout = \"{2}\"\nworktree = \"{0}\"\nbranch = \"sandbox/two\"\n",
+                p(&two), p(&clone), p(&web)
+            )),
+            ("bound", format!("folder = \"{0}\"\nbase_folder = \"{0}\"\n", p(&lib))),
+        ];
+        State::update(|s| {
+            for (name, extra) in &instances {
+                s.instances.insert(name.to_string(), record(name, extra));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let user = |repo: &Path| {
+            (git(repo, &["status", "--porcelain=v1", "-uall"]), git(repo, &["symbolic-ref", "HEAD"]), git(repo, &["for-each-ref", "refs/heads", "refs/tags", "refs/remotes"]))
+        };
+        let (web_before, lib_before) = (user(&web), user(&lib));
+
+        crate::commands::fetch::fetch("web").unwrap();
+        assert_eq!(git(&web, &["rev-parse", "refs/devsandbox/clone/web/heads/main"]), clone_main);
+        assert_eq!(git(&web, &["show", "refs/devsandbox/clone/web/wip:wip"]), "uncommitted");
+        assert_eq!(git(&lib, &["rev-parse", "refs/devsandbox/clone/web/heads/main"]), lib_main, "the `folders` clone lands in its own checkout");
+        assert_eq!(git(&lib, &["show", "refs/devsandbox/clone/web/wip:lib-wip"]), "lib uncommitted");
+        assert_eq!((user(&web), user(&lib)), (web_before.clone(), lib_before), "your branches, tags, remotes, HEAD and tree are untouched");
+        assert!(!marker.exists(), "the clone's recorded-class fsmonitor and its hooks never run");
+
+        crate::commands::fetch::fetch("two").unwrap();
+        assert_eq!(git(&web, &["rev-parse", "refs/devsandbox/clone/two/heads/sandbox/two"]), two_head);
+        assert_eq!(user(&web), web_before);
+        assert!(!marker.exists());
+
+        let err = format!("{:#}", crate::commands::fetch::fetch("bound").unwrap_err());
+        assert!(err.contains("binds your checkout"), "{err}");
+        assert!(note("web", &web, &clone).contains("`devsandbox fetch web`"));
     }
 
     #[test_utils::docker_test]

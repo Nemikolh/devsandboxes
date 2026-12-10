@@ -293,16 +293,17 @@ enum Command {
         #[arg(help = NAME_HELP)]
         name: String,
     },
-    /// Fetch an instance this host placed on a machine back into the local
-    /// checkout it came from, as hidden refs
+    /// Fetch an instance's work back into your checkout, as hidden refs: one
+    /// on a clone (`checkout = "clone"`), or one this host placed on a machine
     ///
     /// Its branch and a snapshot of its working tree land as
-    /// `refs/devsandbox/<machine>/<instance>/heads/<branch>` and
-    /// `…/wip`; your branches, index and working tree are left alone
-    /// (docs/architecture/daemon/fleet.md, *Fetch-back*). Needs devsandbox serve.
+    /// `refs/devsandbox/<machine>/<instance>/heads/<branch>` and `…/wip`
+    /// (`refs/devsandbox/clone/<instance>/…` for a clone, in the checkout of
+    /// the `folder` and of each `folders` clone); your branches, index and
+    /// working tree are left alone. A placed instance needs devsandbox serve.
     Fetch {
-        /// `<machine>/<instance>` (a bare `<instance>` when only one
-        /// placement has that name)
+        /// `<instance>` (this host's, else the one placement with that name),
+        /// `@/<instance>` (this host's) or `<machine>/<instance>`
         name: String,
     },
     /// Run a feature's update now (e.g. a tool's new release into the dir its

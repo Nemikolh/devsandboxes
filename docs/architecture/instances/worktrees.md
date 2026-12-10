@@ -16,7 +16,9 @@ Code: `src/commands/run/worktree.rs` (`create_worktree`,
 `prepare_worktree`, `worktree_branch`, `link_store`, `gc_keeps_worktrees_env`),
 `src/commands/rm.rs` (`branch_plan`, `branch_action`, `remove_or_prune`,
 `clones_left`), `src/commands/run/clone.rs` (`path`, `ensure`, `refresh`),
-`src/serve/fleet/code/repo.rs` (`copy_checkout`).
+`src/serve/fleet/code/repo.rs` (`copy_checkout`), `src/commands/fetch.rs`
+(`clone_trees`), `src/serve/fleet/code/fetch.rs` (`clone_back`,
+`clone_prefix`).
 Config fields: [config-toml-spec](../../../skills/config-toml-spec/SKILL.md).
 
 All host git runs through `host_git`, which refuses repos whose config could
@@ -124,9 +126,35 @@ sandbox on a clone owns no checkout (`folder_owned` skips it).
   its companion mount the clone's `.git`; a `folders` clone that needs a
   worktree (*folders worktrees*) takes a detached one of the clone. `rm`
   removes the worktree and keeps the clone. Nothing binds the checkout.
+- **Its work back** (`devsandbox fetch <instance>`, `commands::fetch`):
+  for each clone the instance binds (`clone_trees`: the `folder`, a
+  worktree instance's worktree of the clone, and each `folders` record
+  with a `checkout`, its worktree if it has one), `code::fetch::clone_back`
+  lands its branch and WIP in that folder's checkout as a placement's
+  fetch-back lands them ([fleet](../daemon/fleet.md#moving-code)):
+  `wip::snapshot` of the tree onto `refs/devsandbox/wip/<instance_id>`
+  in the clone (the previous commit kept when nothing changed), a
+  bundle of `refs/heads/<branch>` and that ref `--not` the checkout's
+  `repo::tips` into a temp file in the checkout's git dir, then
+  `fetch::land_refs`: the objects unbundled (no ref, no `FETCH_HEAD`
+  written) and only `refs/devsandbox/clone/<instance>/heads/<branch>`
+  and `refs/devsandbox/clone/<instance>/wip` set, each checked to be a
+  commit there (`fetch::clone_prefix`; `clone` is refused as a machine
+  name). The branch is a worktree instance's recorded one, else the
+  tree's `HEAD`'s, checked by `repo::check_branch`; a detached tree (a
+  `folders` worktree is one) lands its WIP only, its commits under it.
+  `host_git` on the clone passes its three classes and neutralizes them
+  (hooks and fsmonitor off, filter drivers passed through) and refuses
+  the rest, pointers and alternates included; on the checkout it runs
+  with the record's classes. Your branches, index, `HEAD`, working tree
+  and stash never change. A clone that fails is named and the others
+  still land. An instance binding its checkout is refused: its work is
+  there already. A bare name is this host's instance when
+  `resolve_instance` matches one, else a placement's; `@/<instance>` is
+  always this host's.
 - **Tells**: `run` and `rebuild` note each clone the instance works on,
   with the checkout, the clone's path, and that its work comes back by a
-  push upstream.
+  push upstream or `devsandbox fetch <instance>`.
 
 ## Branches
 

@@ -983,17 +983,20 @@ entry has (an entry whose run hasn't answered yet has none). Then
   serves only a name it makes (`[0-9a-f-]` then `.bundle`) under the
   caller's own `out/`, a regular file, and removes it once the pull is
   answered `ok`.
-- `fetch::land`: the bundle's objects into the checkout
-  (`repo::unbundle_into`, no ref touched), then
+- `fetch::land`: the answer's two refs named
   `refs/devsandbox/<machine>/<instance>/heads/<branch>` and
-  `refs/devsandbox/<machine>/<instance>/wip` set to the answered
-  commits, each checked to be a commit there first. Machine and
-  instance names must be plain ref components (`fetch::hidden_prefix`;
-  `wip` and `root` are refused as machine names). The user's branches,
+  `refs/devsandbox/<machine>/<instance>/wip`, then `fetch::land_refs`:
+  the bundle's objects into the checkout (`repo::unbundle_into`, no ref
+  touched), each ref checked to name a commit there, then set. Machine
+  and instance names must be plain ref components
+  (`fetch::hidden_prefix`; `wip`, `root` and `clone` are refused as
+  machine names, `clone` being a clone instance's
+  ([worktrees](../instances/worktrees.md#clones), which lands through
+  `land_refs` too). The user's branches,
   index, `HEAD`, working tree and stash never change, and the checkout
   comes from `placements.json`, never from the worker's answer.
 
-Only the `folder` repo comes back.
+Only the `folder` repo of a placement comes back.
 
 At `rm` and `done` (fleet plan decision 77; `serve::daemon`'s
 `remote_rm`, `remote_done`, the choice `fetch::before`): a request with

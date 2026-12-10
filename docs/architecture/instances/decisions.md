@@ -428,6 +428,21 @@ the user deletes it. Mechanism: [worktrees](worktrees.md#clones).
   record: the sandbox writes the clone, so a gitfile there can name the
   checkout's git dir, and a record taken through it would mark the
   checkout a clone, its three classes passing for the user's own repo.
+- Why `devsandbox fetch` brings a clone's work back as a bundle unpacked
+  into the checkout plus two `update-ref`s, never a `git fetch` from the
+  clone: the clone is sandbox-written, and a fetch would run
+  `upload-pack` on its config with none of host git's `-c`, while
+  `bundle create` runs under `host_git` in the clone and `bundle
+  unbundle` writes objects only, so the refs set are the two named
+  under `refs/devsandbox/clone/<instance>/`, nothing the clone lists. It
+  reuses the placement fetch-back's snapshot and landing
+  (`code::fetch::land_refs`) so both paths hold one rule. A detached tree
+  lands its WIP only (a `folders` worktree is always detached; the WIP's
+  parent carries its commits). A bare name is this host's instance first:
+  a clone instance is local, and `<machine>/` still names a placement.
+  Rejected: refusing a detached tree, as a placement's fetch-back does
+  (every `folders` worktree would be refused); landing under the
+  checkout's own branches (the sandbox would move your refs).
 - Rejected: the sandbox's own git dir over the checkout's working tree
   (two HEADs and indexes over one tree, each side seeing the other's
   commits as uncommitted changes); one clone per instance replacing
@@ -437,7 +452,7 @@ the user deletes it. Mechanism: [worktrees](worktrees.md#clones).
   everyone edits, work coming back by `devsandbox fetch`; the guard covers
   the bind meanwhile).
 - Code: `commands::run::clone::ensure`, `commands::run::clone::refresh`,
-  `serve::fleet::code::repo::copy_checkout`,
+  `serve::fleet::code::repo::copy_checkout`, `serve::fleet::code::fetch::clone_back`,
   `git_guard::record_clone`, `run::git::Holds`, `git_guard::checks::Scope`
 
 ## Run creates, start restarts

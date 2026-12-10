@@ -274,8 +274,16 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
      path or the set-aside item changed since; a directory or an item too
      big to check is only recorded, left for the user to move back by
      hand. Local only.
-   - **`fetch <machine>/<instance>`** — bring a placed instance's work back
-     as hidden refs (`refs/devsandbox/<machine>/<instance>/…`).
+   - **`fetch [<machine>/|@/]<instance>`** — bring an instance's branch and
+     a WIP commit of its uncommitted work back into your checkout as hidden
+     refs, leaving your branches, index and working tree alone. A local
+     instance on `checkout = "clone"`: its `folder` and each `folders`
+     clone land in that folder's checkout as
+     `refs/devsandbox/clone/<instance>/heads/<branch>` and `…/wip` (WIP
+     only for a detached tree); one binding your checkout is refused (its
+     work is there already). A placed one: `refs/devsandbox/<machine>/<instance>/…`
+     (needs devsandbox serve). A bare name is this host's instance when one
+     matches, else a placement's. Look with `git log refs/devsandbox/clone/<instance>/wip`.
    - **`endpoint [--no-start] [--listen <path>] [<machine>/]<name> <endpoint>`** — pipe stdin/stdout to an endpoint of
      the instance (an in-container unix socket, or a command run per
      stream, one of its features declares; `ps --json` lists them), like `ssh -W`: a transport to spawn.

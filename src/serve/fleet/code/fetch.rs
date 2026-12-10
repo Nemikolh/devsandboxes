@@ -16,9 +16,15 @@
 //!   [`land`]ed as `refs/devsandbox/<machine>/<instance>/heads/<branch>`
 //!   and `…/wip`: the user's branches, index, `HEAD` and working tree are
 //!   never touched.
+//! - **From a clone** ([`clone_back`], `devsandbox fetch` of a local
+//!   instance on `checkout = "clone"`, docs/architecture/instances/worktrees.md,
+//!   *Clones*): the same snapshot and bundle, made on the clone (or the
+//!   instance's worktree of it) into a temp file in the checkout's git dir,
+//!   and [`land_refs`]ed as `refs/devsandbox/clone/<instance>/…`: the clone
+//!   is sandbox-written, so only its objects and the refs named here cross.
 //!
-//! Only the sandbox's `folder` repo comes back; `folders` entries' work
-//! doesn't.
+//! A placement brings back only the sandbox's `folder` repo; a clone
+//! instance brings back its `folder` and each `folders` clone.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -130,14 +136,7 @@ pub fn fetch_of(id: &str, inst: &Instance, fleet_root: &Path, haves: &[String]) 
     };
     repo::check_branch(&branch)?;
     let heads = format!("refs/heads/{branch}");
-    let old = repo::commit_at(Repo::Checkout(folder), &wip_ref)?;
-    let mut snap = wip::snapshot(folder, &wip_ref)?;
-    if let Some(old) = old.filter(|o| *o != snap.wip)
-        && same_snapshot(folder, old.as_str(), &snap.wip)?
-    {
-        run(host_git(folder)?.args(["update-ref", &wip_ref, &old]), QUICK).with_context(|| format!("cannot set {wip_ref}"))?;
-        snap.wip = old;
-    }
+    let snap = kept_snapshot(folder, &wip_ref)?;
     let tip = repo::commit_at(Repo::Checkout(folder), &heads)?.with_context(|| format!("{} has no commit on {branch} yet", folder.display()))?;
     let id = repo::identity(Repo::Checkout(folder), &wip_ref)?;
     let out = fleet_root.join(OUT_DIR);
@@ -150,6 +149,18 @@ pub fn fetch_of(id: &str, inst: &Instance, fleet_root: &Path, haves: &[String]) 
     })?;
     let refs = [(heads, tip), (wip_ref, snap.wip)].into();
     Ok(Fetched { repo: id, branch, refs, bundle: made.then_some(name) })
+}
+
+fn kept_snapshot(folder: &Path, wip_ref: &str) -> Result<wip::Snapshot> {
+    let old = repo::commit_at(Repo::Checkout(folder), wip_ref)?;
+    let mut snap = wip::snapshot(folder, wip_ref)?;
+    if let Some(old) = old.filter(|o| *o != snap.wip)
+        && same_snapshot(folder, old.as_str(), &snap.wip)?
+    {
+        run(host_git(folder)?.args(["update-ref", wip_ref, &old]), QUICK).with_context(|| format!("cannot set {wip_ref}"))?;
+        snap.wip = old;
+    }
+    Ok(snap)
 }
 
 fn same_snapshot(checkout: &Path, a: &str, b: &str) -> Result<bool> {
@@ -200,16 +211,68 @@ pub fn serves(fleet_root: &Path, receivers: Receivers) -> Receivers {
     )
 }
 
+pub const CLONE_REFS: &str = "clone";
+
 pub fn hidden_prefix(machine: &str, instance: &str) -> Result<String> {
     for (what, c) in [("machine", machine), ("instance", instance)] {
-        if c.contains('/') || repo::check_branch(c).is_err() {
-            bail!("{what} name `{c}` can't name a ref");
-        }
+        ref_component(what, c)?;
     }
-    if matches!(machine, "wip" | "root") {
+    if matches!(machine, "wip" | "root" | CLONE_REFS) {
         bail!("machine name `{machine}` can't name a ref (devsandbox keeps refs/devsandbox/{machine} for itself)");
     }
     Ok(format!("refs/devsandbox/{machine}/{instance}"))
+}
+
+pub fn clone_prefix(instance: &str) -> Result<String> {
+    ref_component("instance", instance)?;
+    Ok(format!("refs/devsandbox/{CLONE_REFS}/{instance}"))
+}
+
+fn ref_component(what: &str, c: &str) -> Result<()> {
+    if c.contains('/') || repo::check_branch(c).is_err() {
+        bail!("{what} name `{c}` can't name a ref");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClonedBack {
+    pub refs: BTreeMap<String, String>,
+    pub fetched: u64,
+}
+
+pub fn clone_back(tree: &Path, id: &str, recorded: Option<&str>, checkout: &Path, prefix: &str) -> Result<ClonedBack> {
+    let wip_ref = format!("refs/devsandbox/wip/{id}");
+    wip::check_wip_ref(&wip_ref).with_context(|| format!("instance id `{id}` can't name a ref"))?;
+    let Some(at) = repo::probe(tree)? else { bail!("{} isn't a git checkout", tree.display()) };
+    if repo::probe(checkout)?.is_none() {
+        bail!("{} isn't a git checkout any more", checkout.display());
+    }
+    let branch = recorded.map(str::to_string).or(at.branch);
+    if let Some(b) = &branch {
+        repo::check_branch(b)?;
+    }
+    let snap = kept_snapshot(tree, &wip_ref)?;
+    let mut set = BTreeMap::new();
+    let mut sources = Vec::new();
+    if let Some(b) = &branch {
+        let heads = format!("refs/heads/{b}");
+        let tip = repo::commit_at(Repo::Checkout(tree), &heads)?.with_context(|| format!("{} has no commit on {b} yet", tree.display()))?;
+        set.insert(format!("{prefix}/heads/{b}"), tip);
+        sources.push(heads);
+    }
+    set.insert(format!("{prefix}/wip"), snap.wip);
+    sources.push(wip_ref);
+    let haves = repo::tips(Repo::Checkout(checkout))?;
+    let file = repo::TempPath::new(&Repo::Checkout(checkout).git_dir()?, "fetch");
+    let names: Vec<&str> = sources.iter().map(String::as_str).collect();
+    let made = repo::bundle_refs(Repo::Checkout(tree), &names, &haves, &file.0)?;
+    let fetched = match made {
+        true => file.0.metadata().with_context(|| format!("cannot read {}", file.0.display()))?.len(),
+        false => 0,
+    };
+    let refs = land_refs(checkout, set, made.then_some(file.0.as_path()))?;
+    Ok(ClonedBack { refs, fetched })
 }
 
 pub fn fetch_back(entry: &Entry, ask: impl FnOnce(&[String]) -> Result<Fetched>, t: &dyn Transfer) -> Result<FetchedBack> {
@@ -257,6 +320,10 @@ pub fn land(checkout: &Path, prefix: &str, fetched: &Fetched, bundle: Option<&Pa
         bail!("the answer carries {heads} and one WIP ref, not {}", fetched.refs.keys().cloned().collect::<Vec<_>>().join(", "));
     };
     let set: BTreeMap<String, String> = [(format!("{prefix}/heads/{}", fetched.branch), tip.clone()), (format!("{prefix}/wip"), (*wip_id).clone())].into();
+    land_refs(checkout, set, bundle)
+}
+
+pub fn land_refs(checkout: &Path, set: BTreeMap<String, String>, bundle: Option<&Path>) -> Result<BTreeMap<String, String>> {
     for (name, id) in &set {
         repo::check_ref(name)?;
         repo::check_oid(id)?;
@@ -479,8 +546,12 @@ mod tests {
     #[test]
     fn hidden_refs_take_plain_names_only() {
         assert_eq!(hidden_prefix("lap", "web-2").unwrap(), "refs/devsandbox/lap/web-2");
-        for (m, i) in [("a/b", "x"), ("lap", "a/b"), ("..", "x"), ("lap", "-x"), ("lap", ""), ("wip", "x"), ("root", "x"), ("lap", "x.lock")] {
+        for (m, i) in [("a/b", "x"), ("lap", "a/b"), ("..", "x"), ("lap", "-x"), ("lap", ""), ("wip", "x"), ("root", "x"), ("clone", "x"), ("lap", "x.lock")] {
             assert!(hidden_prefix(m, i).is_err(), "{m}/{i}");
+        }
+        assert_eq!(clone_prefix("web-2").unwrap(), "refs/devsandbox/clone/web-2");
+        for i in ["a/b", "", "-x", "x.lock"] {
+            assert!(clone_prefix(i).is_err(), "{i}");
         }
     }
 
@@ -578,6 +649,113 @@ mod tests {
         let e = format!("{:#}", fetch_back(&entry, lie, &OutDir(fleet.clone())).unwrap_err());
         assert!(e.contains(&format!("not {} as placed from", moved.repo)), "{e}");
         assert_eq!(user_state(&web), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn cloned(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = scratch(tag);
+        let web = repo_with_branches(&dir, "web");
+        std::fs::write(web.join("README"), "local dirty\n").unwrap();
+        git(&web, &["stash", "-q"]);
+        std::fs::write(web.join("F2"), "untracked here\n").unwrap();
+        let clone = dir.join("clone");
+        repo::copy_checkout(&web, &clone).unwrap();
+        (dir, web, clone)
+    }
+
+    fn all_refs(repo: &Path) -> String {
+        git(repo, &["for-each-ref", "--format=%(refname) %(objectname)"])
+    }
+
+    fn temps(repo: &Path) -> Vec<String> {
+        std::fs::read_dir(repo.join(".git")).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).filter(|n| n.starts_with("devsandbox-")).collect()
+    }
+
+    const PREFIX: &str = "refs/devsandbox/clone/web";
+
+    #[test]
+    fn a_clone_lands_its_branch_and_wip_in_the_checkout_as_hidden_refs_only() {
+        let (dir, web, clone) = cloned("clone-back");
+        std::fs::write(clone.join("README"), "clone\n").unwrap();
+        git(&clone, &["commit", "-q", "-am", "on the clone"]);
+        git(&clone, &["branch", "evil"]);
+        git(&clone, &["tag", "evil"]);
+        std::fs::write(clone.join("F"), "uncommitted\n").unwrap();
+        std::fs::write(clone.join("new"), "untracked\n").unwrap();
+        let (before, refs_before) = (user_state(&web), all_refs(&web));
+        let clone_status = git(&clone, &["status", "--porcelain=v1", "-uall"]);
+
+        let got = clone_back(&clone, "web-id", None, &web, PREFIX).unwrap();
+        let heads = format!("{PREFIX}/heads/main");
+        let wip = format!("{PREFIX}/wip");
+        assert_eq!(got.refs.keys().collect::<Vec<_>>(), [&heads, &wip]);
+        assert!(got.fetched > 0);
+        assert_eq!(git(&web, &["rev-parse", &heads]), git(&clone, &["rev-parse", "main"]));
+        assert_eq!(git(&web, &["show", &format!("{heads}:README")]), "clone");
+        assert_eq!(git(&web, &["show", &format!("{wip}:F")]), "uncommitted");
+        assert_eq!(git(&web, &["show", &format!("{wip}:new")]), "untracked");
+        assert_eq!(git(&web, &["rev-parse", &format!("{wip}^")]), git(&clone, &["rev-parse", "main"]));
+        assert_eq!(user_state(&web), before, "the user's branches, index, HEAD, tree and stash are untouched");
+        let added: Vec<String> = all_refs(&web).lines().filter(|l| !refs_before.lines().any(|b| b == *l)).map(|l| l.split(' ').next().unwrap().to_string()).collect();
+        assert_eq!(added, [heads.clone(), wip.clone()], "only the two refs, none of the clone's others");
+        assert!(temps(&web).is_empty() && !web.join(".git/FETCH_HEAD").exists(), "{:?}", temps(&web));
+        assert_eq!(git(&clone, &["status", "--porcelain=v1", "-uall"]), clone_status, "the clone's tree untouched");
+
+        let again = clone_back(&clone, "web-id", None, &web, PREFIX).unwrap();
+        assert_eq!((again.fetched, &again.refs), (0, &got.refs), "nothing new carries nothing");
+
+        git(&clone, &["checkout", "-q", "--detach"]);
+        let detached = clone_back(&clone, "web-id", None, &web, PREFIX).unwrap();
+        assert_eq!(detached.refs.keys().collect::<Vec<_>>(), [&wip], "a detached tree lands its WIP only");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worktree_of_a_clone_lands_its_recorded_branch() {
+        let (dir, web, clone) = cloned("clone-back-wt");
+        let wt = dir.join("two");
+        git(&clone, &["worktree", "add", "-q", "-b", "sandbox/two", wt.to_str().unwrap()]);
+        std::fs::write(wt.join("mine"), "two\n").unwrap();
+        git(&wt, &["add", "mine"]);
+        git(&wt, &["commit", "-q", "-m", "on two"]);
+        let got = clone_back(&wt, "two", Some("sandbox/two"), &web, "refs/devsandbox/clone/two").unwrap();
+        assert_eq!(got.refs["refs/devsandbox/clone/two/heads/sandbox/two"], git(&wt, &["rev-parse", "HEAD"]));
+        assert_eq!(git(&web, &["for-each-ref", "--format=%(refname)", "refs/devsandbox/clone/two/heads"]), "refs/devsandbox/clone/two/heads/sandbox/two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hostile_clone_runs_nothing_and_names_no_odd_ref() {
+        let (dir, web, clone) = cloned("clone-back-hostile");
+        let marker = dir.join("ran");
+        let script = dir.join("run.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755)).unwrap();
+        for hook in ["reference-transaction", "post-index-change", "pre-auto-gc"] {
+            std::fs::copy(&script, clone.join(".git/hooks").join(hook)).unwrap();
+        }
+        std::fs::write(clone.join("dirty"), "d\n").unwrap();
+        let refs_before = all_refs(&web);
+        git(&clone, &["config", "core.fsmonitor", script.to_str().unwrap()]);
+        let err = format!("{:#}", clone_back(&clone, "web", None, &web, PREFIX).unwrap_err());
+        assert!(err.contains("core.fsmonitor"), "an unrecorded clone's fsmonitor is refused: {err}");
+        git(&clone, &["config", "--unset", "core.fsmonitor"]);
+        clone_back(&clone, "web", None, &web, PREFIX).unwrap();
+        assert!(!marker.exists(), "no hook ran");
+
+        git(&clone, &["checkout", "-q", "-b", "we#ird"]);
+        let landed = all_refs(&web);
+        let err = format!("{:#}", clone_back(&clone, "web", None, &web, PREFIX).unwrap_err());
+        assert!(err.contains("isn't a branch name devsandbox moves"), "{err}");
+        assert_eq!(all_refs(&web), landed, "nothing landed");
+        assert!(clone_back(&clone, "web", Some("-x"), &web, PREFIX).is_err(), "nor a recorded one");
+        assert!(clone_back(&clone, "a..b", None, &web, PREFIX).unwrap_err().to_string().contains("can't name a ref"));
+
+        git(&clone, &["checkout", "-q", "main"]);
+        std::fs::write(clone.join(".git/objects/info/alternates"), format!("{}\n", web.join(".git/objects").display())).unwrap();
+        assert!(format!("{:#}", clone_back(&clone, "web", None, &web, PREFIX).unwrap_err()).contains("alternates"));
+        assert_eq!(all_refs(&web), landed);
+        assert_ne!(landed, refs_before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
