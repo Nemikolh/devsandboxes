@@ -13,7 +13,7 @@
 //! the entry's link ([`dial`]) and every other local client reach the
 //! machine as they reach an inbound one. IN: each stream the machine
 //! opens (`API`, `PTY`, `TUNNEL`, `TRANSFER`, `AGENT`, `ROUTE`,
-//! `ENDPOINT`) goes to this daemon in-process ([`Open`]:
+//! `ENDPOINT`, `CRED`) goes to this daemon in-process ([`Open`]:
 //! `Shared::open_lent` with the entry's name as the peer, the key and
 //! introducer it proved, its fleet root `fleet/<entry>/`), under this
 //! host's trust table for it; `AGENT` is answered with this host's agent
@@ -201,6 +201,7 @@ impl Dialer {
             .with(channel::AGENT, served(Channel::Agent))
             .with(channel::ROUTE, served(Channel::Route))
             .with(channel::ENDPOINT, served(Channel::Endpoint))
+            .with(channel::CRED, served(Channel::Cred))
             .with(channel::TRANSFER, transfers);
         let ours = (self.hello)();
         let spec = link::Spec { hello: ours, ..LINK };
@@ -820,6 +821,30 @@ pub(crate) mod tests {
         assert!(!missing.exists());
         pair.finish();
         let _ = std::fs::remove_dir_all(&l_store);
+    }
+
+    #[test]
+    fn a_worker_asks_the_placing_member_over_cred_and_every_op_is_refused() {
+        use crate::serve::fleet::cred::tests::req;
+        use crate::serve::fleet::cred::{self, Answer, LINE_LIMIT};
+        let pair = Pair::new("dial-cred", Vec::new(), |_| {});
+        pair.wait_box("box connected", connected);
+        let lap = endpoint::fleet_socket(&pair.k_dir, "lap");
+        wait_for("lap's link socket on K", Duration::from_secs(10), || lap.exists());
+        let ask = |dir: &Path, member: &str, op: &str| cred::request(&cred::open(dir, member).unwrap(), &req(op)).unwrap();
+        assert_eq!(ask(&pair.k_dir, "lap", "wire"), Answer::refused("not served"));
+        assert_eq!(ask(&pair.k_dir, "lap", "frob"), Answer::refused("unknown op"));
+        assert_eq!(ask(&pair.l_dir, "box", "call"), Answer::refused("not served"), "the dialer's end serves it too");
+
+        let stream = cred::open(&pair.k_dir, "lap").unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        (&stream).write_all(format!("{}\n", "x".repeat(LINE_LIMIT)).as_bytes()).unwrap();
+        let answer = Answer::parse(&cred::read_line(&mut &stream, "CRED answer").unwrap()).unwrap();
+        assert_eq!(answer, Answer::refused(format!("no CRED request in the first {LINE_LIMIT} bytes")));
+        drop(stream);
+        let e = format!("{:#}", cred::open(&pair.k_dir, "nobody").unwrap_err());
+        assert!(e.starts_with("cannot reach the member `nobody`: no link to `nobody` is up"), "{e}");
+        pair.finish();
     }
 
     #[test]
@@ -1819,6 +1844,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_member_without_a_link_is_reached_through_its_route_socket() {
+        use crate::serve::fleet::cred::{self, Answer, tests::req};
         use crate::serve::fleet::graph::{LinkReport, Report, sign_report};
         use crate::serve::fleet::reports::{Reports, Signed};
         use crate::serve::machines::link::{Over, handshake};
@@ -1858,6 +1884,11 @@ pub(crate) mod tests {
         ] {
             assert!(e.contains(want), "{want:?} in {e}");
         }
+
+        let ask = |member: &str| cred::request(&cred::open(&trio.a_dir, member).unwrap(), &req("wire")).unwrap();
+        assert_eq!(ask("b"), Answer::refused("not served"), "a routed CRED stream reaches b's dispatcher");
+        let refused = ask("m");
+        assert!(!refused.ok && refused.why.as_deref().is_some_and(|w| w.starts_with("no path to `m` opened")), "{refused:?}");
         trio.finish();
     }
 

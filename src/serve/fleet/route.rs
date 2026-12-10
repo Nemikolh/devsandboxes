@@ -5,7 +5,7 @@
 //! any byte pipe on [`proof`]'s framing.
 //!
 //! - **The header** ([`Header`]): its destination, origin, inner channel
-//!   (`API`, `PTY`, `TUNNEL`, `TRANSFER`, `AGENT` or `ENDPOINT`; a route
+//!   (`API`, `PTY`, `TUNNEL`, `TRANSFER`, `AGENT`, `ENDPOINT` or `CRED`; a route
 //!   carries no route), the path (the hops after the origin, ending in the
 //!   destination) and a TTL, at most [`HEADER_LIMIT`] bytes. The origin
 //!   sets the TTL to [`MAX_HOPS`]; each relay checks it ([`relay_header`])
@@ -87,6 +87,7 @@ fn channel_byte(c: Channel) -> u8 {
         Channel::Agent => channel::AGENT,
         Channel::Route => channel::ROUTE,
         Channel::Endpoint => channel::ENDPOINT,
+        Channel::Cred => channel::CRED,
     }
 }
 
@@ -99,6 +100,7 @@ pub(crate) fn channel_of(b: u8) -> Option<Channel> {
         channel::AGENT => Channel::Agent,
         channel::ROUTE => Channel::Route,
         channel::ENDPOINT => Channel::Endpoint,
+        channel::CRED => Channel::Cred,
         _ => return None,
     })
 }
@@ -696,6 +698,7 @@ mod tests {
         }
         h(4, Channel::Agent, &["k", "b"]).check().unwrap();
         h(4, Channel::Endpoint, &["k", "b"]).check().unwrap();
+        h(4, Channel::Cred, &["k", "b"]).check().unwrap();
         let e = raw(vec![0; HEADER_LIMIT + 1], false);
         assert!(e.contains("`b`: `lap` sent a routed stream header of 4098 bytes (at most 4097)"), "{e}");
         assert!(raw(b"junk".to_vec(), true).contains("`k`: `lap` sent a malformed routed stream header"));
@@ -703,7 +706,7 @@ mod tests {
 
     #[test]
     fn every_inner_channel_has_its_byte() {
-        let all = [Channel::Api, Channel::Pty, Channel::Tunnel, Channel::Transfer, Channel::Agent, Channel::Route, Channel::Endpoint];
+        let all = [Channel::Api, Channel::Pty, Channel::Tunnel, Channel::Transfer, Channel::Agent, Channel::Route, Channel::Endpoint, Channel::Cred];
         for c in all {
             assert_eq!(channel_of(channel_byte(c)), Some(c), "{c:?}");
         }

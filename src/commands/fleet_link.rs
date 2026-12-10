@@ -149,6 +149,7 @@ pub fn run_peer(reader: impl Read + Send + 'static, writer: impl Write + Send + 
         .with(channel::AGENT, attached(Channel::Agent))
         .with(channel::ROUTE, attached(Channel::Route))
         .with(channel::ENDPOINT, attached(Channel::Endpoint))
+        .with(channel::CRED, attached(Channel::Cred))
         .with(channel::TRANSFER, transfers);
     let outlet = Arc::new(link::Outlet::default());
     let over = Arc::new(AtomicBool::new(false));

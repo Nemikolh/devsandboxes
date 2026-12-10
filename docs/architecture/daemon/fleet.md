@@ -214,7 +214,7 @@ link: `src/serve/fleet/pty_client.rs` (`Request`, `header`, `End`,
 `src/serve/machines/saved.rs` (`Saved`, `of`, `machines`, `load`,
 `save`, `save_wait`), `src/serve/snapshots.rs` (`Machine::set_link`,
 `Remotes::restore`); channels: `src/devsbd/proto.rs` (`channel::API`,
-`channel::PTY`, `channel::TUNNEL`, `channel::AGENT`, `channel::ROUTE` and their `caps`,
+`channel::PTY`, `channel::TUNNEL`, `channel::AGENT`, `channel::ROUTE`, `channel::CRED` and their `caps`,
 `channel::flows`); capacity: `src/serve/capacity.rs` (`Capacity`,
 `Caps`, `GpuReport`, `Own`, `HostFacts`, `EngineCache`, `HostCapacity`,
 `Capacity::with_own`, `parse_meminfo`, `parse_size`, `over_caps`,
@@ -282,7 +282,9 @@ link: `src/serve/fleet/pty_client.rs` (`Request`, `header`, `End`,
 `agent_for`), `src/serve/fleet/grants.rs` (`granted`, `granted_names`,
 `grant`, `withdraw`), `src/serve/fleet/agent.rs` (`SERVING`, `NOT_SERVING`,
 `Status`, `status_of`, `Action`, `decide`, `Opener`, `ToMember`, `serve`,
-`PROBE`, `answer`), `src/serve/fleet/agent_routes.rs` (`wanted`,
+`PROBE`, `answer`), `src/serve/fleet/cred.rs` (`Request`, `Answer`,
+`Op`, `Handlers`, `dispatch`, `read_line`, `serve`, `refuse`, `open`,
+`request`, `LINE_LIMIT`, `DRAIN_LIMIT`), `src/serve/fleet/agent_routes.rs` (`wanted`,
 `AgentRoutes`, `Io`), `Options::agent_probe` and
 `Shared::agent_routed_members` in `src/serve/daemon.rs`,
 `src/serve/fleet/pty.rs` (`METHOD`, `code`, `Header`, `parse_header`,
@@ -315,7 +317,7 @@ code opens streams through; IN, a table of the channels it serves
 (`link::Serves`: channel → `Handler`, a callback handing back the local
 end of a stream the peer opens, `None` to refuse it). Its `Hello`
 advertises the table's caps (`link::cap_of`: `SSH_AGENT`, `API`,
-`TRANSFER`, `PTY`, `TUNNEL`, `AGENT`, `ROUTE`, `ENDPOINT`). An `Open` on a channel missing
+`TRANSFER`, `PTY`, `TUNNEL`, `AGENT`, `ROUTE`, `ENDPOINT`, `CRED`). An `Open` on a channel missing
 from the table is refused with `Close` and the link stays up. Either end
 opens streams on a channel the other advertised, and only those. The
 socket is bound at a temp name next to its path (0600) and renamed over
@@ -450,7 +452,7 @@ sentinel), saying `update::hello_for` this host's `control_plane` and member nam
 dial is a process of its own).
 
 - **IN.** Each stream L opens on `API`, `PTY`, `TUNNEL`, `TRANSFER`,
-  `ENDPOINT` or `ROUTE` ([routed streams](#routed-streams)) is answered by
+  `ENDPOINT`, `CRED` or `ROUTE` ([routed streams](#routed-streams)) is answered by
   `attach_stream`: a socket pair whose far end a thread takes,
   connecting K's daemon socket and sending `link.attach {peer: L,
   channel, key, introduced_by}` (the key and introducer L proved on this
@@ -513,7 +515,7 @@ read at each dial), with the sentinel, the `Hello`s and the
   with it); each accepted connection a stream to K. Every client here
   reaches K through it ([over a link](#over-a-link)).
 - **IN.** Each stream K opens on `API`, `PTY`, `TUNNEL`, `TRANSFER`,
-  `AGENT`, `ENDPOINT` or `ROUTE` goes to L's daemon in-process (`dialer::Open`, given the link's
+  `AGENT`, `ENDPOINT`, `CRED` or `ROUTE` goes to L's daemon in-process (`dialer::Open`, given the link's
   `Proven`: `Shared::open_lent` with peer `{name: K, fleet_root:
   fleet/K/, env: the daemon's, key and introduced_by: what K proved}`,
   `Shared::fleet_peer`), the
@@ -1513,7 +1515,7 @@ there only through the trust table.
   (`lent::peer_fleet_root`, `<peer>` the link peer's machine name),
   created when the peer's first stream is served. What the peer places
   here goes under it ([moving code](#moving-code)).
-- **Each `API`, `PTY`, `TUNNEL`, `TRANSFER`, `AGENT` and `ENDPOINT` stream** a peer
+- **Each `API`, `PTY`, `TUNNEL`, `TRANSFER`, `AGENT`, `ENDPOINT` and `CRED` stream** a peer
   opens reaches `Shared::serve_channel`, the one server of a peer's
   channel streams: through a `link.attach {channel}` connection on the
   dialed end, through `Shared::open_lent` (a socket pair whose daemon end
@@ -1526,7 +1528,8 @@ there only through the trust table.
   a `TUNNEL` end `fleet::tunnel::serve`'s ([TUNNEL](#tunnel)); an
   `ENDPOINT` end `fleet::endpoint::serve`'s on a `serve-endpoint` thread
   ([ENDPOINT](#endpoint)), answered `internal` without a helper client
-  (`endpoint::refuse`). All are refused once the daemon stops.
+  (`endpoint::refuse`); a `CRED` end `fleet::cred::serve`'s on a
+  `serve-cred` thread ([CRED](#cred)). All are refused once the daemon stops.
 
 ### Versions
 
@@ -2646,7 +2649,7 @@ origin reads which hop refused and why.
   destination) and a TTL, each field length-prefixed. `Header::new` sets
   the TTL to `graph::MAX_HOPS` (4). Every hop that reads it
   (`route::read_header`) checks it (`Header::check`): the channel is
-  `API`, `PTY`, `TUNNEL`, `TRANSFER`, `ENDPOINT` or `AGENT` (answered by the
+  `API`, `PTY`, `TUNNEL`, `TRANSFER`, `ENDPOINT`, `CRED` or `AGENT` (answered by the
   destination's agent grant for the origin's key, never a relay's:
   [AGENT](#agent); a route carries no route), the TTL is 1 to 4, the path is 1 to 4 hops
   and ends in the destination, every name is a member name, and neither
@@ -2756,8 +2759,9 @@ origin reads which hop refused and why.
   (`routes::failure`: ``no path to `<member>` opened: via <hops>: <why>;
   …``, or ``no path to `<member>` in this host's link graph``); an `API` client gets
   that as the error answering its hello (`routes::refuse_api`, code
-  `failed`, after reading the hello line), any other channel's
-  connection is closed. Once open, a stream stays on its path.
+  `failed`, after reading the hello line), an `ENDPOINT` or `CRED` one
+  a refusal answering its request (`endpoint::refuse`, `cred::refuse`),
+  any other channel's connection is closed. Once open, a stream stays on its path.
 
 ### Trust
 
@@ -2977,8 +2981,8 @@ stream it hands its daemon ([peer links](#peer-links)). The daemon
 user (`endpoint::peer_is_own_user`); `lent::attach_params` wants `peer`
 (at most 255 bytes, no control characters, and a machine name,
 `machines::check_name`, since it names a directory) and `channel`, one
-of `api`, `pty`, `tunnel`, `transfer`, `agent`, `route`, `endpoint`
-(`lent::Channel`; required), `key`, the member key the link proved (required: no fallback)
+of `api`, `pty`, `tunnel`, `transfer`, `agent`, `route`, `endpoint`,
+`cred` (`lent::Channel`; required), `key`, the member key the link proved (required: no fallback)
 and `introduced_by`, its introducer when held as an introduction
 (`lent::Attach`). The peer is `Peer { name: peer, fleet_root:
 Some(<data>/fleet/<peer>/), env: Some(<the daemon's env>), agent:
@@ -3564,6 +3568,46 @@ membership log beside it), else none: no proven key, no log or no grant
 is none. So `machine set <K> --agent on|off` binds or unbinds K's socket
 within about `PROBE`, on the live link or route. `AGENT` streams aren't
 logged one by one at either end (they are mostly probes).
+
+### CRED
+
+A placed instance's worker asking its placer, the member where the user
+and the credentials are, about that placement. Each `CRED` stream (13, `caps::CRED`, flowing) is one request: every
+link end serves it (the dialer's table and `fleet-link --peer`'s), and a
+routed stream carries it ([routed streams](#routed-streams)); each goes
+to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
+"cred"}`, `Shared::serve_route`), which serves it with
+`fleet::cred::serve` on a `serve-cred` thread of its own.
+
+- **The request** is the opener's first line (each read within
+  `cred::WAIT`, 30 s, an idle bound), `cred::Request` as JSON: `{"op": <name>, "placement": <the id
+  the placer minted>, …}`, the op's own fields beside those two
+  (`Request::fields`).
+- **The answer** is one line, `cred::Answer`: `{"ok": true}`, then the
+  op's own bytes, or `{"ok": false, "why": <reason>}`, then the close.
+  Each line is at most `cred::LINE_LIMIT` (64 KiB, newline included),
+  read byte by byte (`cred::read_line`) so the bytes after it stay
+  unread. A refusal drains what the opener sent past its request (up to
+  `cred::DRAIN_LIMIT`, 1 MiB, each read within `WAIT`) before the close, since a
+  link stream closed with bytes unread is reset, the answer with it.
+- **Identity.** The answering end trusts only the member key the stream
+  proved, `lent::Peer::key` (on a link, the link's proof; on a routed
+  stream, its origin's, never a relay's), and hands it to the op's
+  handler with the request and the stream. `cred::dispatch` (pure)
+  refuses, in order, a stream without a proven key (`no proven member
+  key`), a request that doesn't read or parse (why it didn't, a line
+  over the cap included), an `op` that isn't a `cred::Op` (`wire`,
+  `state`, `call`, `open`, `lfs`, `wait`: `unknown op`) and an op
+  without a handler in the `cred::Handlers` it serves with (`not
+  served`); each refusal is logged (`fleet: refused a CRED <op> from
+  <peer>: <why>`). The daemon serves with an empty `Handlers`, so every
+  op is `not served`.
+- **The opener**: `cred::open` reaches the member through
+  `fleet::route::connect` for `CRED` (its link socket, else its route
+  socket), `cred::request` writes the request (refusing one over the cap
+  itself) and reads the answer, each read and write within `WAIT`. A member's route
+  socket that opens no path answers the request itself
+  (`Shared::serve_routed`: `cred::refuse`, the path failures as `why`).
 
 ### Worker policy
 

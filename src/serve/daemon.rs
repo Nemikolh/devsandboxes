@@ -1066,6 +1066,9 @@ impl Shared {
                     fleet::endpoint::serve(stream, &files, &peer, host_agent().is_some(), open, log);
                 })
             }
+            lent::Channel::Cred => {
+                self.spawn_channel("serve-cred", move || fleet::cred::serve(&peer, stream, &fleet::cred::Handlers::default(), log))
+            }
         }
     }
 
@@ -1203,6 +1206,8 @@ impl Shared {
                 }
                 if byte == crate::devsbd::proto::channel::ENDPOINT {
                     fleet::endpoint::refuse(client, &api::ApiError::failed(why));
+                } else if byte == crate::devsbd::proto::channel::CRED {
+                    fleet::cred::refuse(client, &why);
                 }
             }
         }

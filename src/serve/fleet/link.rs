@@ -46,7 +46,8 @@
 //! The fleet link is the one kind (`fleet::LINK`: `API` served by the
 //! answerer, `TRANSFER` by both ends, each end's `transfer::Receivers`
 //! through [`Serves::transfers`], `AGENT` by the opener, `fleet::agent`;
-//! `ROUTE` by both ends, `fleet::route`).
+//! `ROUTE` by both ends, `fleet::route`; `CRED` by both ends,
+//! `fleet::cred`).
 //!
 //! The newest end binding a socket wins: it binds a short temp name (it must
 //! fit a socket address too) and renames it over the path
@@ -100,6 +101,7 @@ pub const fn cap_of(channel: u8) -> Option<u32> {
         channel::AGENT => Some(caps::AGENT),
         channel::ROUTE => Some(caps::ROUTE),
         channel::ENDPOINT => Some(caps::ENDPOINT),
+        channel::CRED => Some(caps::CRED),
         _ => None,
     }
 }
@@ -877,6 +879,59 @@ mod tests {
     }
 
     #[test]
+    fn a_cred_stream_reaches_the_peers_dispatcher_both_ways_as_the_key_it_proved() {
+        use crate::serve::fleet::cred::tests::{key, peer, req};
+        use crate::serve::fleet::cred::{self, Answer, Handlers, Op};
+        use crate::serve::fleet::identity::PublicKey;
+        let dir = scratch("fleet-cred");
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = endpoint::fleet_socket(&dir, "w");
+        let path = socket.clone();
+        let served = |proven: Option<PublicKey>| {
+            move || {
+                let (ours, theirs) = UnixStream::pair().ok()?;
+                std::thread::spawn(move || {
+                    let handlers = Handlers::default().with(Op::Wire, |_, key, _, stream| {
+                        let _ = cred::write_answer(&stream, &Answer::refused(format!("wire for {key}")));
+                    });
+                    cred::serve(&peer(proven), ours, &handlers, |_| {})
+                });
+                Some(theirs.into())
+            }
+        };
+        let ours = Serves::default().with(channel::CRED, served(None));
+        let theirs = Serves::default().with(channel::API, || None).with(channel::CRED, served(Some(key(1))));
+        let outlet = Arc::new(Outlet::default());
+        let (a_r, o_w) = std::io::pipe().unwrap();
+        let (o_r, a_w) = std::io::pipe().unwrap();
+        std::thread::spawn(move || opener_with(&LINK, o_r, o_w, Endpoint { socket: Some(&path), serves: ours, outlet: None, auth: None }, |_| Ok(())));
+        let answering = Arc::clone(&outlet);
+        std::thread::spawn(move || {
+            answerer_with(&LINK, a_r, a_w, Endpoint { serves: theirs, outlet: Some(&answering), ..Endpoint::default() }, |_| Ok(()), || {})
+        });
+        wait_for(|| outlet.is_up(), "the outlet is up");
+        wait_for(|| UnixStream::connect(&socket).is_ok(), "the opener's socket accepts");
+
+        let ask = |stream: UnixStream, op: &str| cred::request(&stream, &req(op)).unwrap();
+        assert_eq!(ask(dial(&socket, channel::CRED), "wire"), Answer::refused(format!("wire for {}", key(1))));
+        assert_eq!(ask(dial(&socket, channel::CRED), "call"), Answer::refused("not served"));
+        assert_eq!(ask(dial(&socket, channel::CRED), "frob"), Answer::refused("unknown op"));
+        assert_eq!(ask(timed(outlet.open(channel::CRED).unwrap()), "wire"), Answer::refused("no proven member key"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cred_stream_to_a_peer_that_doesnt_serve_it_ends_unanswered() {
+        let dir = scratch("fleet-cred-unserved");
+        let (socket, outlet) = two_way(&dir);
+        let e = format!("{:#}", crate::serve::fleet::cred::request(&dial(&socket, channel::CRED), &crate::serve::fleet::cred::tests::req("wire")).unwrap_err());
+        assert!(e.contains("the CRED request") || e.contains("the CRED answer"), "dropped unopened, unanswered: {e}");
+        let Err(err) = outlet.open(channel::CRED) else { panic!("refused") };
+        assert_eq!(format!("{err:#}"), format!("the peer serves no channel {}", channel::CRED));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_opener_refuses_peer_opens_it_doesnt_serve() {
         let dir = scratch("fleet-opener-refuses");
         std::fs::create_dir_all(&dir).unwrap();
@@ -971,7 +1026,7 @@ mod tests {
 
     #[test]
     fn link_channels_flow_and_have_caps() {
-        for ch in [channel::API, channel::TRANSFER, channel::PTY, channel::TUNNEL, channel::AGENT, channel::ROUTE, channel::ENDPOINT] {
+        for ch in [channel::API, channel::TRANSFER, channel::PTY, channel::TUNNEL, channel::AGENT, channel::ROUTE, channel::ENDPOINT, channel::CRED] {
             assert!(proto::channel::flows(ch), "{ch}");
             assert!(cap_of(ch).is_some(), "{ch}");
         }
@@ -987,6 +1042,7 @@ mod tests {
             channel::AGENT,
             channel::ROUTE,
             channel::ENDPOINT,
+            channel::CRED,
             channel::SSH_AGENT,
         ]
         .map(|c| cap_of(c).unwrap());

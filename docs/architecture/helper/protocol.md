@@ -96,7 +96,10 @@ and origin proof, then an inner channel's bytes,
 opened by either end toward a peer advertising `caps::PTY` /
 `caps::TUNNEL` / `caps::AGENT` / `caps::ROUTE`, a
 stream's header in its first bytes, as `TRANSFER`'s is (the `Open` payload
-stays one channel byte). A `PTY` stream carries [RPC](#rpc) records, its
+stays one channel byte). `CRED` = 13 (a placed instance's credential
+request: a request line, an answer line, then the op's bytes,
+[fleet](../daemon/fleet.md#cred)) likewise, toward a peer advertising
+`caps::CRED`. A `PTY` stream carries [RPC](#rpc) records, its
 header a `session.attach` `call`, the rest relayed to and from the
 instance helper's own `session.attach` ([fleet](../daemon/fleet.md#pty)). Between two hosts' link ends the end with the
 sockets opens with ids below 2^31, the other end with high-bit ids, which
@@ -106,7 +109,7 @@ table of channels it serves (`serve::fleet::link::Serves`).
 Whether a channel's streams are legacy or flow-controlled (see
 [Mux](#mux)) is a property of the channel, `proto::channel::flows`, so both
 ends agree without a flag on the wire: `HTTP_PROXY`, `RPC`, `API`,
-`TRANSFER`, `PTY`, `TUNNEL`, `AGENT`, `ROUTE` and `ENDPOINT` flow, the rest
+`TRANSFER`, `PTY`, `TUNNEL`, `AGENT`, `ROUTE`, `ENDPOINT` and `CRED` flow, the rest
 are legacy.
 
 ### Caps
@@ -122,7 +125,8 @@ both ends of a fleet link, host-to-host only), `PTY`, `TUNNEL`, `AGENT`,
 `HTTP_PROXY` (bit 12: host serves `channel::HTTP_PROXY`), `ENDPOINT` (bit
 13: daemon accepts host `Open(ENDPOINT)`; sent by every daemon),
 `ENDPOINT_COMMAND` (bit 14: that stream's request may name a command;
-sent by every daemon). A link end
+sent by every daemon), `CRED` (bit 15: the peer serves `channel::CRED`;
+host-to-host only). A link end
 advertises the caps of the channels it serves
 (`serve::fleet::link::cap_of`). The host sends
 `Caps` after the handshake (`SSH_AGENT` only when it has a live agent;
@@ -239,7 +243,7 @@ Two stream kinds share a connection:
   local socket, which is how request/response streams work: the daemon sends
   the request then `Eof`, the host replies and closes.
 - **Flow-controlled** (`Connect`: forwarded TCP; `Open` on a flowing
-  channel: `RPC`, `ENDPOINT`, `API`, `TRANSFER`, `PTY`, `TUNNEL`, `AGENT`). Both ends register the stream as flowing: the opener in
+  channel: `RPC`, `ENDPOINT`, `API`, `TRANSFER`, `PTY`, `TUNNEL`, `AGENT`, `ROUTE`, `CRED`). Both ends register the stream as flowing: the opener in
   `Mux::connect` / `Mux::open_host` (the host's `Open`, handing the caller
   one end of a socket pair) / `Mux::open_flow` (the helper's
   `HTTP_PROXY`), the acceptor when it admits the `Open`. Per-direction credit

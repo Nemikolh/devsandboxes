@@ -104,13 +104,18 @@ pub mod channel {
     /// in the stream's first bytes, opened toward a peer that advertised
     /// `caps::ENDPOINT`.
     pub const ENDPOINT: u8 = 12;
+    /// A placed instance's credential request between two hosts'
+    /// `serve::fleet::link` ends: one request line, one answer line, then
+    /// the op's bytes (`serve::fleet::cred`); opened toward a peer that
+    /// advertised `caps::CRED`; never used with a container.
+    pub const CRED: u8 = 13;
 
     /// Whether `Open` on `channel` makes a flow-controlled stream (window
     /// credit, `Eof` half-close, its own writer thread, like `Connect`) rather
     /// than a legacy one. A property of the channel, so both ends agree
     /// without a flag on the wire.
     pub const fn flows(channel: u8) -> bool {
-        matches!(channel, HTTP_PROXY | RPC | API | TRANSFER | PTY | TUNNEL | AGENT | ROUTE | ENDPOINT)
+        matches!(channel, HTTP_PROXY | RPC | API | TRANSFER | PTY | TUNNEL | AGENT | ROUTE | ENDPOINT | CRED)
     }
 }
 
@@ -177,6 +182,9 @@ pub mod caps {
     /// Daemon accepts a command (not only a socket) in an `ENDPOINT`
     /// stream's request and spawns it per stream.
     pub const ENDPOINT_COMMAND: u32 = 1 << 14;
+    /// The peer answers `channel::CRED` streams (a fleet link's end).
+    #[allow(dead_code, reason = "host-only: devsbd never sends it")]
+    pub const CRED: u32 = 1 << 15;
 }
 
 /// Upper bound on an encoded [`ProxyHeader`], newline included.
