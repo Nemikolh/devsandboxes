@@ -760,9 +760,19 @@ is frozen: no new work on it.
   `container`), where the install writes the Mozilla set plus the CA if
   that file is missing. A CA reissued by the broker itself (a host it
   covers on demand, `member-ca.toml` removed since the run) reaches a
-  running container only at its next `start`. Claims on an
-  instance placed by another member are skipped with a warning until
-  `CRED` ([credentials](plans/active/credentials.md) step 1).
+  running container only at its next `start`. On an instance placed by
+  another member, claims are wired and checked by the member that placed
+  it over `CRED` (each `granted` or `none`), but calls aren't relayed
+  there yet: the worker's broker refuses every call needing the
+  credential and every brokered login (a tool's own login there is
+  refused until they are), and the answer isn't sent again on a login,
+  an `access` change or a link coming up (a `rebuild` asks again). The
+  placer saves the claims on its placement before the worker reads its
+  answer: an answer lost on the way (a timeout, a dropped link) leaves the
+  worker with its own phantoms, every claim `none`, until a `rebuild`
+  (the re-send on link-up will cover it). Its base-URL claims, and
+  every claim of one whose run carries no placement id, are skipped with
+  a warning ([credentials](plans/active/credentials.md) step 1).
   → [images and features](architecture/instances/images-and-features.md#credential-claims),
   [ca](architecture/credentials/ca.md#trust-in-containers);
   `credentials::instance::plan`, `commands::run::claims::wire`
@@ -787,7 +797,7 @@ is frozen: no new work on it.
   re-created under its name stays outside its entry. A pinned repo
   renamed again is called by its previous name until the cached answer
   expires (1 h). A placed instance gets no
-  fence, as it gets no claims (step 1). Pushes in the fence get no branch
+  fence, as its calls aren't relayed to the member that placed it (step 1). Pushes in the fence get no branch
   or tag rules (not planned: GitHub's branch protection binds every
   client), and a push refused for its scope or fence is a `403` at
   `info/refs` with the reason as text, never a per-ref `report-status`.

@@ -257,10 +257,29 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   feature naming it adds its wiring to the one claim (`Selected::wirings`,
   `InstanceClaim::features`, `InstanceClaim::builtin`), and two wirings
   setting one env var (`phantom.env` or `ca.env`) or writing one phantom
-  file are refused, naming both features. On an
-  instance placed here by another member
-  (its config root under the fleet dir, `worker_policy::fleet_root_of`)
-  every claim is skipped with a warning, and off unix too (no daemon).
+  file are refused, naming both features. Off unix every claim is
+  skipped with a warning (no daemon). On an instance placed here by
+  another member (its config root under the fleet dir,
+  `worker_policy::fleet_root_of`) its base-URL claims are skipped with a
+  warning, and so is every claim when the run carries no placement id
+  (`Instance::placement`, `run --placement`).
+- **A placed instance's claims** (`claims::wire_placed`): its home is the
+  member that placed it, so the worker reads no home of its own. It plans
+  phantoms and ports as below, then sends that member its claims over
+  `CRED`'s `wire` ([fleet](../daemon/fleet.md#cred)). The placer's own
+  copy of the config decides which claims apply; it checks the
+  credentials and approvals below against its home for the placement's
+  profile and answers each claim `granted` or `none` (with why, when it
+  refused the claim), a granted one with its phantom files filled from
+  the placer's login. The worker wires every claim as a local instance's
+  either way (phantoms, proxy port, its own member CA) and keeps the
+  answer on `InstanceClaim::state`; its broker never resolves a
+  credential of its own for such a claim, so a call needing one and a
+  brokered login are refused ([broker](../credentials/broker.md)). A
+  version the placer hasn't approved refuses the run, naming `devsandbox
+  access approve <credential>` on the placer; a placer that can't be
+  asked wires each claim `none` with a warning, and the run goes on. A
+  `rebuild` asks again with the instance's phantoms.
 - **The credential** (`home::resolve` over `credentials.toml`): the one
   `access.<kind>.credential` names, else the one of that kind granted to
   the instance's profile; several granted is refused, naming them. None

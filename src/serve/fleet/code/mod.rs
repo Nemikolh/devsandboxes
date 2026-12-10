@@ -1610,6 +1610,8 @@ mod tests {
             moved: Some(moved.clone()),
             remotes: Default::default(),
             github: Vec::new(),
+            claims: Vec::new(),
+            lfs: None,
         };
         let back = fetch::fetch_back(&entry, |haves| t.fetch_instance("web-2", haves), &t).unwrap();
         assert!(back.fetched > 0);

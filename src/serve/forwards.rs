@@ -1369,6 +1369,7 @@ forwardPorts = ["redis:6379"]
             listeners: vec![crate::credentials::instance::Listener { port: 29000, upstream: "sentry.io".into() }],
             files: Vec::new(),
             git_hosts: Vec::new(),
+            state: None,
         }];
         let why = broker_port_refusal(&state, "api", 29000).unwrap();
         assert!(why.contains("port 29000 of `api`"), "{why}");

@@ -571,6 +571,7 @@ mod tests {
             listeners: vec![],
             files: vec![],
             git_hosts: vec![],
+            state: None,
         }]
     }
 

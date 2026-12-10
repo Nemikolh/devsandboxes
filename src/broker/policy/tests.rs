@@ -201,6 +201,24 @@ fn allowed_call_injects_into_the_slot_with_the_homes_copy() {
 }
 
 #[test]
+fn a_placed_claim_never_takes_this_hosts_credential_nor_its_logins() {
+    use crate::credentials::instance::ClaimState;
+    for state in [ClaimState::Granted, ClaimState::None] {
+        let mut c = Case::new();
+        c.state.instances.get_mut("web-1").unwrap().claims[0].state = Some(state);
+        let o = c.get("/api/0/organizations/acme/releases/", &bearer(OWN));
+        let r = refused(&o, "`sentry` calls with the credential of the member that placed this sandbox: not supported yet!");
+        assert_eq!(o.context.credential, None, "{r:?}");
+
+        let mut claude = anthropic_state();
+        claude.instances.get_mut("web-1").unwrap().claims[0].state = Some(state);
+        let here = Logins(Home::from([("claude".to_string(), Entry::new("anthropic", None))]), None);
+        let o = exchange_at(&claude, &here, "POST", "platform.claude.com", "/v1/oauth/token", "Content-Length: 2\r\n");
+        refused(&o, "`anthropic` calls with the credential of the member that placed this sandbox");
+    }
+}
+
+#[test]
 fn unknown_instance_or_listener() {
     let mut c = Case::new();
     c.state.instances.get_mut("web-1").unwrap().instance_id = "reused".into();

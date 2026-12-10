@@ -475,6 +475,7 @@ mod tests {
             listeners: Vec::new(),
             files: Vec::new(),
             git_hosts: vec!["github.com".into()],
+            state: None,
         }];
         let why = credential_leak("repo", &claims).unwrap();
         assert!(why.contains("(github)") && why.contains("ssh-agent"), "{why}");

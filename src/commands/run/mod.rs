@@ -25,7 +25,7 @@ use super::{container_drifted, pick, services};
 pub(crate) mod cancel;
 mod binds;
 pub(crate) mod cgroup;
-mod claims;
+pub(crate) mod claims;
 mod editor;
 mod facts;
 mod folders;
@@ -796,6 +796,7 @@ pub(crate) fn materialize(
         &claims::mount_targets(&workspace, &extra_mounts, &mounts, &own_volumes, &own_dirs),
         proxying,
         extras.unapproved,
+        placement.as_deref(),
     )?;
     extra_env.extend(wired.env.iter().cloned());
     let git_layers = || facts.env.iter().map(|(k, v)| (k, v)).chain(&container_env.sandbox).chain(&run_env);

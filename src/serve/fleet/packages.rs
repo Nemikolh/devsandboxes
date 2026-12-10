@@ -42,7 +42,10 @@ pub fn serves(store_dir: &Path, receivers: Receivers) -> Receivers {
 }
 
 pub fn placer(data: &Path, inst: &Instance) -> Option<String> {
-    let dir = inst.config_dir.as_deref().unwrap_or(&inst.folder);
+    placer_of(data, inst.config_dir.as_deref().unwrap_or(&inst.folder))
+}
+
+pub fn placer_of(data: &Path, dir: &Path) -> Option<String> {
     let root = crate::worker_policy::fleet_root_of(data, dir).ok()??;
     let fleet = crate::worker_policy::fleet_root_of(data, &data.join("fleet")).ok()??;
     if root.parent() != Some(fleet.as_path()) {

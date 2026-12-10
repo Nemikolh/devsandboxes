@@ -41,6 +41,7 @@ pub mod transfer;
 pub mod transport;
 pub mod tunnel;
 pub mod update;
+pub mod wiring;
 
 use crate::devsbd::proto::channel;
 

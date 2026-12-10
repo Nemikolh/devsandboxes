@@ -11,10 +11,10 @@ requests*).
 
 Code: `src/main.rs` (`Command::Login`, `AccessCommand`),
 `src/commands/login.rs` (`login_at`, `pick`, `pending_one`, `choose`,
-`obtain`, `create_url`, `check_request`, `read_check`, `check_token`, `Flows`, `Term`, `Stdio`, `styled`, `EchoOff`, `approve_or_refuse`, `approved`), `src/commands/access.rs` (`approve_at`, `ask_approve`, `review_pending`, `confirm_revoke`,
+`obtain`, `create_url`, `check_request`, `read_check`, `check_token`, `Flows`, `Term`, `Stdio`, `styled`, `EchoOff`, `approve_or_refuse`, `approved`), `src/commands/access.rs` (`approve_at`, `ask_approve`, `show_origin`, `review_pending`, `confirm_revoke`,
 `pick_pending`, `approve_route`, `deny_route`, `pending_text`, `decide_with`, `list_at`, `uses`, `render`, `fences`, `render_fences`, `revoke_at`, `pick_any`,
-`revoke_answer_at`, `forget_at`), `src/credentials/home.rs` (`Entry`, `Rule`, `Source`, `Version`,
-`record_pending`, `update`), `src/credentials/answers.rs` (`Answers`,
+`revoke_answer_at`, `forget_at`), `src/credentials/home.rs` (`Entry`, `Rule`, `Source`, `Version`, `Origin`,
+`record_pending_from`, `MAX_WIRED_PENDING`, `TooManyPending`, `update`), `src/credentials/answers.rs` (`Answers`,
 `Remembered`, `lookup`, `forget_instance`), `src/credentials/store.rs` (`Store`,
 `Record`, `OAuthToken`, `Secret`), `src/credentials/oauth/` (the OAuth
 logins: [login](../architecture/credentials/login.md)), `src/credentials/review.rs` (`View`, `View::fold`, `diff`, `Diff`, `Diff::fold`),
@@ -312,10 +312,12 @@ changed:` naming every other pinned field that differs, `mode`, `inject`,
 page or `scope`, `login.<method>.create` and `login.<method>.scope`
 (a broad login's method read `<method>.broad`), among them), or its
 review as `login` shows it when none is approved. Same question as
-`login`; the final line is green on a terminal. Approval moves
-the version from `pending` to the end of `approved`; older approved
-versions stay (instances pinned to them keep working). The secret is
-untouched.
+`login`; the final line is green on a terminal. A version a placed
+sandbox left pending says so first (`show_origin`: "claim version
+<short> was asked by `<instance>` on `<member>` (placement <id>)").
+Approval moves the version from `pending` to the end of `approved`,
+without its origin; older approved versions stay (instances pinned to
+them keep working). The secret is untouched.
 
 ### At `run`
 
@@ -572,9 +574,14 @@ expires_at = "2026-12-01T10:00:00Z"   # a pasted secret's expiry, as the upstrea
 version = "3f2a…"             # sha256 of `claim`, as `Claim::version`
 claim = '{"kind":"sentry","claim":{…}}'   # `Claim::canonical`
 
-[[sentry-work.pending]]       # `home::record_pending`
+[[sentry-work.pending]]       # `home::record_pending_from`
 version = "…"
 claim = '…'
+
+[sentry-work.pending.origin]  # set only by a placed sandbox's wiring (`home::Origin`)
+member = "box"                # the member the sandbox runs on, by this host's name for it
+placement = "P-0123456789AB"  # the placement id this host minted
+instance = "web-2"            # the instance's name there
 
 [sentry-work.broken]          # `Entry::broken`, set by the broker, cleared by `login`
 at = "2026-11-21T10:00:00Z"   # when first marked, RFC 3339 UTC
@@ -595,10 +602,14 @@ profile = "work"              # the instance's profile
 the broker enforces. At load (`Entry::check`, `Version::check`) every
 version is re-hashed and must match its `version`, and its claim's kind
 must be the entry's: a hand edit to a claim can't approve content nobody
-was shown. `record_pending` takes canonical JSON (re-hashed here) for an
+was shown. `record_pending_from` takes canonical JSON (re-hashed here) for an
 existing credential, and skips a version already approved or pending;
 `run` calls it for a feature's claim whose credential hasn't approved its
-version, then refuses
+version, and so does a placed sandbox's wiring on the member that placed
+it ([fleet](../architecture/daemon/fleet.md#cred)), with the version's
+origin: a credential takes at most `home::MAX_WIRED_PENDING` (4) versions
+pending with an origin, past which it records none and refuses
+(`home::TooManyPending`, naming `access ls <credential>`), then refuses
 ([images and features](../architecture/instances/images-and-features.md#credential-claims)).
 A built-in claim's version goes straight to `approved` instead
 (`home::record_builtin`, through `Entry::approve`, a no-op when it is

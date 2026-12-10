@@ -424,7 +424,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     };
 
     let kind = own.kind.as_str();
-    let (access, home) = read_sources(sources, inst, kind)?;
+    let (access, home) = read_sources(sources, inst, own)?;
     let profile = inst.profile.as_deref();
     let (name, entry) = match resolved(&home, kind, &access, profile)? {
         None => {
@@ -755,9 +755,16 @@ fn auth_host_refusal(upstream: &str, kind: &str, browser_refused: Option<&Browse
     }
 }
 
-fn read_sources(sources: &dyn Sources, inst: &Instance, kind: &str) -> Result<(Access, Home), Refusal> {
+fn read_sources(sources: &dyn Sources, inst: &Instance, own: &InstanceClaim) -> Result<(Access, Home), Refusal> {
+    if own.state.is_some() {
+        return Err(Refusal::refused(format!(
+            "`{}` calls with the credential of the member that placed this sandbox: {}",
+            own.kind,
+            crate::NOT_SUPPORTED_YET
+        )));
+    }
     let access = sources
-        .access(inst, kind)
+        .access(inst, &own.kind)
         .map_err(|e| Refusal::new(503, "error", format!("cannot read the instance's config: {e:#}")))?
         .unwrap_or_default();
     let home = sources.home().map_err(|e| Refusal::new(503, "error", format!("{e:#}")))?;
@@ -801,7 +808,7 @@ fn exchange(
 ) -> Result<Action, Refusal> {
     let kind = own.kind.as_str();
     cx.scope = Some(exchange::LOGIN_SCOPE.to_string());
-    let (access, home) = read_sources(sources, inst, kind)?;
+    let (access, home) = read_sources(sources, inst, own)?;
     let profile = inst.profile.as_deref();
     let (name, entry) = match resolved(&home, kind, &access, profile)? {
         Some((name, entry)) => (name.to_string(), Some(entry)),

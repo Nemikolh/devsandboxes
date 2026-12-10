@@ -656,6 +656,7 @@ pub fn approve(credential: &str, version: Option<&str>, yes: bool) -> Result<()>
 pub(crate) fn approve_at(data: &Path, name: &str, version: Option<&str>, yes: bool, term: &mut dyn Term) -> Result<String> {
     let path = home::path(data);
     let (pending, tree) = review_pending(&path, name, version)?;
+    show_origin(term, &pending);
     approve_or_refuse(term, yes, tree, &format!("Approve this claim version for `{name}`?"))?;
     let note = approve_pending(&path, name, &pending)?;
     let done = format!("approved claim version {} for `{name}`", pending.short());
@@ -667,6 +668,7 @@ pub(crate) fn approve_at(data: &Path, name: &str, version: Option<&str>, yes: bo
 
 pub(crate) fn ask_approve(path: &Path, name: &str, version: Option<&str>, term: &mut dyn Term) -> Result<bool> {
     let (pending, tree) = review_pending(path, name, version)?;
+    show_origin(term, &pending);
     if !approved(term, tree, &format!("Approve this claim for `{name}`?"))? {
         return Ok(false);
     }
@@ -676,6 +678,12 @@ pub(crate) fn ask_approve(path: &Path, name: &str, version: Option<&str>, term: 
         term.show(&format!("note: {n}\n"));
     }
     Ok(true)
+}
+
+fn show_origin(term: &mut dyn Term, pending: &Version) {
+    if let Some(origin) = &pending.origin {
+        term.show(&format!("claim version {} was {origin}\n", pending.short()));
+    }
 }
 
 fn review_pending(path: &Path, name: &str, version: Option<&str>) -> Result<(Version, Vec<Node>)> {
@@ -999,6 +1007,25 @@ mod tests {
     }
 
     #[test]
+    fn approve_shows_which_placed_sandbox_asked_and_keeps_no_origin_once_approved() {
+        let data = temp("approve-origin");
+        let path = home::path(&data);
+        let origin = home::Origin { member: "box".into(), placement: "P-0123456789AB".into(), instance: "web-2".into() };
+        home::update(&path, |h| {
+            h.insert("s".into(), Entry::new("sentry", None));
+            home::record_pending_from(h, "s", &sentry().canonical(), Some(&origin))
+        })
+        .unwrap();
+        assert_eq!(home::load(&path).unwrap()["s"].pending[0].origin.as_ref(), Some(&origin), "kept in credentials.toml");
+        let mut term = Script::new(true, &["Approve"], None);
+        approve_at(&data, "s", None, false, &mut term).unwrap();
+        let short = &sentry().version()[..12];
+        assert!(term.shown.starts_with(&format!("claim version {short} was asked by `web-2` on `box` (placement P-0123456789AB)\n")), "{}", term.shown);
+        assert_eq!(home::load(&path).unwrap()["s"].approved[0].origin, None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
     fn approving_an_org_fence_for_a_credential_naming_no_orgs_notes_it() {
         let data = temp("approve-orgs");
         let path = home::path(&data);
@@ -1027,7 +1054,7 @@ mod tests {
 
     #[test]
     fn picks_a_pending_version() {
-        let v = |c: &str| Version { version: c.into(), claim: String::new() };
+        let v = |c: &str| Version { version: c.into(), claim: String::new(), origin: None };
         let two = [v("abc1"), v("abd2")];
         assert_eq!(pick_pending("s", &two[..1], None).unwrap().version, "abc1");
         assert!(pick_pending("s", &two, None).unwrap_err().to_string().contains("pass --version"));

@@ -7,7 +7,8 @@
 //! claims or package cache hosts, the shared proxy port and git's own
 //! ([`Intercept`]), made at `run`, kept by
 //! `rebuild`, saved on the `Instance` in `state.toml` and gone with it at
-//! `rm`. Pure: `run` (`commands::run::claims`) does the I/O.
+//! `rm`. A placed instance's claim also keeps its [`ClaimState`], as its
+//! placer answered it. Pure: `run` (`commands::run::claims`) does the I/O.
 //!
 //! The broker reads these per call: the bridge names the instance, its
 //! claims give the phantom table ([`by_phantom`]) and each listener's
@@ -51,6 +52,18 @@ pub struct InstanceClaim {
     pub files: Vec<File>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ClaimState>,
+}
+
+/// A placed instance's claim as its placer last answered it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClaimState {
+    /// A credential resolves for the placement's profile on the placer.
+    Granted,
+    /// None does, or the placer couldn't be asked.
+    None,
 }
 
 pub const REFRESH_TOKEN: &str = "refresh_token";
@@ -316,7 +329,7 @@ pub fn select(found: Found) -> Result<Vec<Selected>> {
     Ok(out)
 }
 
-fn phantom_head(claim: &Claim) -> String {
+pub fn phantom_head(claim: &Claim) -> String {
     head(claim.pinned.prefix.as_ref().or(claim.wiring.phantom.prefix.as_ref()), &claim.kind)
 }
 
@@ -337,14 +350,16 @@ pub fn mint_brokered(kind: &str, prefix: Option<&String>) -> Result<String> {
 
 pub fn looks_like_phantom(value: &str, heads: &[String], known: &[String]) -> bool {
     let value = jwt::marker(value);
-    let minted = |head: &str| {
-        value.strip_prefix(head).is_some_and(|random| random.len() == PHANTOM_RANDOM && random.bytes().all(|b| BASE62.contains(&b)))
-    };
+    let minted = |head: &str| minted_by(head, value);
     let builtin = super::builtin::all().iter().filter_map(|c| c.pinned.prefix.as_deref()).any(|p| value.starts_with(p));
     let default = value.strip_prefix("dsbx_").and_then(|rest| rest.rsplit_once('_')).is_some_and(|(kind, _)| {
         claim::check_kind(kind).is_ok() && minted(&format!("dsbx_{kind}_"))
     });
     builtin || default || known.iter().any(|k| k == value) || heads.iter().any(|h| !h.is_empty() && minted(h))
+}
+
+pub fn minted_by(head: &str, value: &str) -> bool {
+    value.strip_prefix(head).is_some_and(|random| random.len() == PHANTOM_RANDOM && random.bytes().all(|b| BASE62.contains(&b)))
 }
 
 pub fn mint_incarnation() -> Result<String> {
@@ -408,6 +423,7 @@ pub fn plan(
             listeners,
             files: Vec::new(),
             git_hosts: s.git_hosts(),
+            state: None,
         });
     }
     let intercepting: Vec<&Selected> = selected.iter().filter(|s| s.claim.pinned.mode == Mode::Intercept).collect();
@@ -564,19 +580,45 @@ pub enum Held {
 pub struct Rendered {
     pub files: Vec<File>,
     pub warnings: Vec<String>,
-    pub notes: Vec<String>,
+    pub unwritten: Vec<Unwritten>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unwritten {
+    pub feature: String,
+    pub path: String,
+    pub why: String,
+}
+
+impl Rendered {
+    pub fn notes(&self) -> Vec<String> {
+        self.unwritten
+            .iter()
+            .map(|u| format!("feature `{}`: `{}` isn't written, so its tool logs in itself: {}", u.feature, u.path, u.why))
+            .collect()
+    }
 }
 
 pub fn needs_login(selected: &Selected) -> bool {
     selected.wirings.iter().flat_map(|(_, w)| &w.phantom.files).any(uses_login)
 }
 
-fn uses_login(f: &claim::PhantomFile) -> bool {
-    claim::JSON_VARS.iter().any(|v| f.template.contains(v))
+#[cfg_attr(not(unix), allow(dead_code, reason = "only a placed instance's wiring, unix-only, sends its login files"))]
+pub fn login_files<'a>(selected: &'a Selected, home: &str, targets: &[Mount]) -> Vec<(&'a str, &'a claim::PhantomFile)> {
+    selected
+        .wirings
+        .iter()
+        .flat_map(|(feature, w)| w.phantom.files.iter().map(move |f| (feature.as_str(), f)))
+        .filter(|(_, f)| uses_login(f) && shared_cover(targets, &file_path(home, f)).is_none())
+        .collect()
 }
 
-fn file_path(home: &str, f: &claim::PhantomFile) -> String {
+pub fn file_path(home: &str, f: &claim::PhantomFile) -> String {
     format!("{}/{}", home.trim_end_matches('/'), f.path)
+}
+
+fn uses_login(f: &claim::PhantomFile) -> bool {
+    claim::JSON_VARS.iter().any(|v| f.template.contains(v))
 }
 
 pub fn mint_file_phantoms(
@@ -730,7 +772,7 @@ pub fn render_files(
                 match filled {
                     Ok(more) => vars.extend(more),
                     Err(why) => {
-                        out.notes.push(format!("feature `{feature}`: `{path}` isn't written, so its tool logs in itself: {why}"));
+                        out.unwritten.push(Unwritten { feature: feature.clone(), path: path.clone(), why });
                         continue;
                     }
                 }
@@ -785,7 +827,7 @@ pub(crate) mod tests {
 
     fn plain_files(selected: &Selected, record: &InstanceClaim, home: &str, owner: &str, targets: &[Mount]) -> (Vec<File>, Vec<String>) {
         let out = render_files(selected, record, home, owner, targets, &Held::Nothing, 0);
-        assert!(out.notes.is_empty(), "{:?}", out.notes);
+        assert!(out.unwritten.is_empty(), "{:?}", out.unwritten);
         (out.files, out.warnings)
     }
 
@@ -1536,7 +1578,7 @@ pub(crate) mod tests {
 
     pub(crate) fn codex_auth_json(login: &Login, prior: &[InstanceClaim], now: u64, mint: impl FnMut(&Claim) -> Result<String>) -> (InstanceClaim, String) {
         let (rec, rendered) = codex_render(prior, &Held::Login(login.clone()), now, mint);
-        assert!(rendered.warnings.is_empty() && rendered.notes.is_empty(), "{rendered:?}");
+        assert!(rendered.warnings.is_empty() && rendered.unwritten.is_empty(), "{rendered:?}");
         let [file] = &rec.files[..] else { panic!("one file: {:?}", rec.files) };
         assert_eq!((file.path.as_str(), file.owner.as_str()), ("/home/dev/.codex/auth.json", "dev"));
         let content = file.content.clone();
@@ -1648,14 +1690,14 @@ pub(crate) mod tests {
     #[test]
     fn without_a_usable_login_on_the_home_auth_json_is_left_to_codex() {
         let (rec, rendered) = codex_render(&[], &Held::Nothing, NOW, mint_phantom);
-        assert!(rendered.files.is_empty() && rendered.notes.is_empty() && rendered.warnings.is_empty(), "no credential: silent");
+        assert!(rendered.files.is_empty() && rendered.unwritten.is_empty() && rendered.warnings.is_empty(), "no credential: silent");
         assert!(rec.minted.is_empty());
 
         let pasted = Held::Unusable("credential `chatgpt` holds a pasted token, not a login".into());
         let (_, rendered) = codex_render(&[], &pasted, NOW, mint_phantom);
         assert!(rendered.files.is_empty(), "{rendered:?}");
         assert_eq!(
-            rendered.notes,
+            rendered.notes(),
             ["feature `./codex`: `/home/dev/.codex/auth.json` isn't written, so its tool logs in itself: credential `chatgpt` holds a pasted token, not a login"]
         );
 
@@ -1672,7 +1714,7 @@ pub(crate) mod tests {
             spoil(&mut login);
             let (rec, rendered) = codex_render(&[], &Held::Login(login), NOW, mint_phantom);
             assert!(rendered.files.is_empty() && rendered.warnings.is_empty(), "{why}: {rendered:?}");
-            assert!(rendered.notes[0].ends_with(&format!("logs in itself: {why}")), "{:?}", rendered.notes);
+            assert!(rendered.notes()[0].ends_with(&format!("logs in itself: {why}")), "{:?}", rendered.notes());
             assert!(rec.minted.is_empty(), "{why}: nothing minted for a file that isn't written: {:?}", rec.minted);
         }
 

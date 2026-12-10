@@ -285,8 +285,10 @@ link: `src/serve/fleet/pty_client.rs` (`Request`, `header`, `End`,
 `grant`, `withdraw`), `src/serve/fleet/agent.rs` (`SERVING`, `NOT_SERVING`,
 `Status`, `status_of`, `Action`, `decide`, `Opener`, `ToMember`, `serve`,
 `PROBE`, `answer`), `src/serve/fleet/cred.rs` (`Request`, `Answer`,
-`Op`, `Handlers`, `dispatch`, `read_line`, `serve`, `refuse`, `open`,
-`request`, `LINE_LIMIT`, `DRAIN_LIMIT`), `src/serve/fleet/agent_routes.rs` (`wanted`,
+`Op`, `Handlers`, `dispatch`, `read_line`, `serve`, `refuse`, `refused`, `open`,
+`request`, `LINE_LIMIT`, `DRAIN_LIMIT`), `src/serve/fleet/wiring.rs`
+(`WireRequest`, `WireClaim`, `Template`, `WireAnswer`, `ClaimAnswer`,
+`Filled`, `Refusal`, `authorize`, `matched`, `answer`, `serve`, `ask`, `ANSWER_WAIT`, `MINTED_KINDS`), `src/serve/fleet/agent_routes.rs` (`wanted`,
 `AgentRoutes`, `Io`), `Options::agent_probe` and
 `Shared::agent_routed_members` in `src/serve/daemon.rs`,
 `src/serve/fleet/pty.rs` (`METHOD`, `code`, `Header`, `parse_header`,
@@ -1392,7 +1394,10 @@ destination the same way), so a placed run needs no ssh of its own. A
   `hosts`), recorded here by `remotes::record_at` into this host's
   `state.toml` as a local run records them (once per folder, never
   re-read: [GitHub fence](../credentials/fence.md)), each folder's
-  record and the GitHub fence they make kept on the entry. The record's
+  record and the GitHub fence they make kept on the entry. The worker's
+  `CRED` `wire` ([CRED](#cred)) adds the claims it wired
+  (`placements::PlacedClaim`: kind, version, phantoms) and its LFS
+  listener port. The record's
   lines and the profile note (`profile::profile_note`) go into the
   output. A record or write that fails refuses the run (`failed`), nothing
   forwarded; a `placements.json` of another version is never rewritten,
@@ -1510,9 +1515,11 @@ its fleet root, so the instance is the worker's: its record in the
 worker's `state.toml` under its own name, its container under the
 worker's [worker policy](#worker-policy), its bridge the worker daemon's
 (`devsbd::bridge::Bridges`, one per helper-capable running instance,
-each with the daemon's broker). Its credential claims are skipped with a
-warning (`commands::run::claims::brokered_here`): nothing brokers them
-on a worker. Its `caches` registries are bound all the same (the cache
+each with the daemon's broker). Its intercepting credential claims are
+wired as a local instance's, their credentials checked by the placing
+member over `CRED`'s `wire` ([CRED](#cred)); its base-URL claims, and
+every claim of one without a placement id, are skipped with a warning
+(`commands::run::claims::brokered_here`). Its `caches` registries are bound all the same (the cache
 holds no credential) and served from the worker's own package cache,
 under the worker's member CA ([package cache](package-cache.md#fleet)).
 A miss there asks the placing member first (`fleet::packages::placer`
@@ -3664,14 +3671,76 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   `state`, `call`, `open`, `lfs`, `wait`: `unknown op`) and an op
   without a handler in the `cred::Handlers` it serves with (`not
   served`); each refusal is logged (`fleet: refused a CRED <op> from
-  <peer>: <why>`). The daemon serves with an empty `Handlers`, so every
-  op is `not served`.
+  <peer>: <why>`). The daemon's `Handlers` serves `wire` (below); every
+  other op is `not served`.
 - **The opener**: `cred::open` reaches the member through
   `fleet::route::connect` for `CRED` (its link socket, else its route
   socket), `cred::request` writes the request (refusing one over the cap
   itself) and reads the answer, each read and write within `WAIT`. A member's route
   socket that opens no path answers the request itself
   (`Shared::serve_routed`: `cred::refuse`, the path failures as `why`).
+- **`wire`** (`fleet::wiring`): a placed instance's `run` on the worker
+  (`commands::run::claims::wire_placed`) sends the member that placed it
+  (`fleet::packages::placer_of`) its claims, `wiring::WireRequest`: per
+  claim (`WireClaim`) its kind, features, canonical pinned claim, the
+  phantom and minted phantoms `instance::plan` made or kept (a `rebuild`'s
+  prior ones), and the phantom file templates filled from a login
+  (`instance::login_files`: none under a shared mount), plus the
+  container's home, the instance's name there and the LFS listener port
+  when a claim has `lfs`. The placer (`wiring::serve`, `wiring::answer`)
+  refuses, with `ok: false`, a request that doesn't parse, a placement
+  id it didn't mint or whose entry's `machine` isn't the stream's proven
+  key in the membership log (`wiring::authorize`), and a sandbox whose
+  config, features (`claims::found_at`, fetching one not cached) or
+  claims (`instance::select`) don't resolve at the entry's root, or
+  whose credential check fails; each refusal and each claim answered
+  `none` with why is logged, the reason `escape_debug`-escaped.
+  - **Its own config decides** (`wiring::matched`): each claim sent is
+    answered `none` with why (`ClaimAnswer::why`) unless the sandbox's
+    features there wire a claim of that kind that isn't base-URL, with
+    the same canonical claim (for a built-in, the one this devsandbox
+    ships), the same features, and only phantom file templates one of
+    them writes. Its phantom and minted phantoms must be minted for that
+    claim (`instance::minted_by` over `instance::phantom_head`, its
+    declared prefix passing `claim::check_prefix`), minted only for
+    `wiring::MINTED_KINDS` (`refresh_token`, `id_token`), and in use by no
+    other claim: another placement's (`Entry::claims`), a local
+    instance's (`state.toml`) or another of the request's. A kind sent
+    twice is `none` the second time. So the claims checked, recorded
+    pending and kept are always ones the placer parsed itself
+    (`claim::parse`, through the features' metadata).
+  - **The check** is `claims::check_credentials_for`, against its own
+    home for the entry's sandbox and profile, as a local `run`: a
+    built-in's version recorded approved, a feature claim's unapproved
+    version recorded pending with its origin (`home::Origin`: the entry's
+    `machine` and id, the instance's name, the entry's once settled) and
+    the wiring refused in the answer line (`WireAnswer::refused`: the
+    credential and why), and so is one past the credential's cap of
+    versions pending from wirings (`home::MAX_WIRED_PENDING`). Its notes
+    are worded for the placed sandbox: no credential is "no `<kind>`
+    credential on `<placer>`", and a phantom file not filled is "isn't
+    written" (`instance::Rendered::unwritten`), naming no login the
+    sandbox could do itself.
+  - **The answer**: it keeps every accepted claim on the entry
+    (`Entry::claims`, `Entry::lfs`) and answers, after `{"ok": true}`, one
+    `wiring::WireAnswer` line: per claim (`ClaimAnswer`) `granted` when a
+    credential resolves for the profile, else `none`, its minted
+    phantoms, and for a granted one its files filled from the login it
+    holds (`instance::render_files` over `Held::Login` and its own
+    templates, phantoms only), plus its `warning:`/`note:` lines. The
+    entry is written before the answer is: an answer the worker never
+    reads leaves the entry with the claims and the worker with its
+    own phantoms, all `none`.
+  - **The worker** reads the answer within `wiring::ANSWER_WAIT` (2 min,
+    a first fetch of the features included), writes its lines into the
+    run's output, warns for each claim answered `none` with why, wires
+    every claim as a local instance's either way, takes a granted
+    claim's filled files for the paths it sent, and keeps each claim's
+    state (`InstanceClaim::state`). An unapproved version refuses the run
+    (`claims::Refused`), naming `devsandbox access approve <credential>`
+    on the placing member; anything else that fails (no link, a timeout,
+    an `ok: false`) wires each claim `none` with a warning, and the run
+    goes on.
 
 ### Worker policy
 

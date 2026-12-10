@@ -8,9 +8,11 @@ Read this before touching the broker, its policy, or what a tool sees when
 a call is refused. The claims it decides against are
 [claims](claims.md); why the bridge is the caller and TLS ends here:
 [decisions](decisions.md#the-bridge-is-the-identity). Each host is the
-home of its own credentials: its broker serves the instances on it, and
-an instance placed by another member gets no claims
-([images and features](../instances/images-and-features.md#credential-claims)).
+home of its own credentials: its broker serves the instances on it. An
+instance placed by another member has its claims wired and checked by
+that member over `CRED`, each `granted` or `none`
+([images and features](../instances/images-and-features.md#credential-claims)),
+but its worker's broker never injects into them.
 The provider claims devsandbox ships
 (`anthropic`) are in [providers](providers.md). What isn't built yet:
 [status](../../status.md#credentials).
@@ -209,7 +211,10 @@ only for a call carrying the phantom). First refusal answers:
    `WWW-Authenticate: Basic`, since git's curl sends the credential
    helper's answer only to a challenge.
 5. **Credential**: `home::resolve` with `access.<kind>.credential` and the
-   instance's profile; none names `devsandbox login <kind>`.
+   instance's profile; none names `devsandbox login <kind>`. A placed
+   instance's claim (`InstanceClaim::state` set) never reads this host's
+   home, which isn't its home: the call is refused (`policy::read_sources`,
+   the same for a brokered login's exchange).
 6. **Approved version**: the claim's version must be one the credential
    approved (`Entry::approved_claim`), else a refusal naming
    `devsandbox access approve <credential>`. A built-in claim

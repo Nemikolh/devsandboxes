@@ -1123,6 +1123,7 @@ mod tests {
             listeners: vec![],
             files: vec![],
             git_hosts: vec![],
+            state: None,
         }];
         let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         let url = format!(

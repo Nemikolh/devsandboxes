@@ -12,7 +12,8 @@
 //! nobody saw. `approved` is in approval order: the last is the latest.
 //!
 //! Written by `login`, a brokered login's exchange and `access approve`
-//! (and `run` recording a pending version) under the sibling lock, temp
+//! (and `run` recording a pending version, a placed sandbox's wiring with
+//! its [`Origin`], capped at [`MAX_WIRED_PENDING`]) under the sibling lock, temp
 //! file and rename (`serve::locked_file`). A login's secret and its entry
 //! are written together by [`store_login`], the store under this file's
 //! lock, every check (the entry, the version to record) before the secret
@@ -138,7 +139,7 @@ impl Entry {
         if self.approved_claim(&version.version).is_some() {
             return false;
         }
-        self.approved.push(version);
+        self.approved.push(Version { origin: None, ..version });
         true
     }
 
@@ -208,15 +209,44 @@ impl From<Source> for String {
 pub struct Version {
     pub version: String,
     pub claim: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub member: String,
+    pub placement: String,
+    pub instance: String,
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "asked by `{}` on `{}` (placement {})", self.instance, self.member, self.placement)
+    }
+}
+
+pub const MAX_WIRED_PENDING: usize = 4;
+
+#[derive(Debug)]
+pub struct TooManyPending(pub String);
+
+impl std::fmt::Display for TooManyPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TooManyPending {}
 
 impl Version {
     pub fn of(claim: &Claim) -> Version {
-        Version { version: claim.version(), claim: claim.canonical() }
+        Version { version: claim.version(), claim: claim.canonical(), origin: None }
     }
 
     pub fn from_canonical(claim: &str) -> Version {
-        Version { version: hash(claim), claim: claim.to_string() }
+        Version { version: hash(claim), claim: claim.to_string(), origin: None }
     }
 
     pub fn short(&self) -> &str {
@@ -243,12 +273,24 @@ fn hash(canonical: &str) -> String {
     hex::encode(&Sha256::digest(canonical.as_bytes())[..])
 }
 
+#[cfg(test)]
 pub fn record_pending(home: &mut Home, name: &str, claim: &str) -> Result<bool> {
+    record_pending_from(home, name, claim, None)
+}
+
+pub fn record_pending_from(home: &mut Home, name: &str, claim: &str, origin: Option<&Origin>) -> Result<bool> {
     let entry = home.get_mut(name).with_context(|| format!("no credential `{name}`"))?;
-    let version = Version::from_canonical(claim);
+    let version = Version { origin: origin.cloned(), ..Version::from_canonical(claim) };
     version.check(&entry.kind)?;
     if entry.approved_claim(&version.version).is_some() || entry.pending.iter().any(|p| p.version == version.version) {
         return Ok(false);
+    }
+    if origin.is_some() && entry.pending.iter().filter(|p| p.origin.is_some()).count() >= MAX_WIRED_PENDING {
+        return Err(TooManyPending(format!(
+            "credential `{name}` already has {MAX_WIRED_PENDING} claim versions pending from placed sandboxes, the most \
+             recorded from them: approve or revoke one (`devsandbox access ls {name}`) before another is recorded"
+        ))
+        .into());
     }
     entry.pending.push(version);
     Ok(true)
@@ -559,6 +601,27 @@ pub(crate) mod tests {
         assert!(entry.approve(v));
         assert!(entry.pending.is_empty());
         assert!(!record_pending(&mut home, "s", &canonical).unwrap(), "already approved");
+    }
+
+    #[test]
+    fn versions_pending_from_placed_sandboxes_are_capped_per_credential() {
+        let mut home = Home::from([("s".to_string(), Entry::new("sentry", None))]);
+        let origin = Origin { member: "box".into(), placement: "P-0123456789AB".into(), instance: "web-2".into() };
+        let version = |n: usize| {
+            let mut c = sentry();
+            c.pinned.never.truncate(n);
+            c.canonical()
+        };
+        assert!(sentry().pinned.never.len() > MAX_WIRED_PENDING, "enough distinct versions to fill the cap");
+        for n in 0..MAX_WIRED_PENDING {
+            assert!(record_pending_from(&mut home, "s", &version(n), Some(&origin)).unwrap());
+        }
+        assert!(!record_pending_from(&mut home, "s", &version(0), Some(&origin)).unwrap(), "one already pending isn't counted again");
+        let e = record_pending_from(&mut home, "s", &version(MAX_WIRED_PENDING), Some(&origin)).unwrap_err();
+        assert!(e.is::<TooManyPending>(), "{e}");
+        assert!(e.to_string().starts_with(&format!("credential `s` already has {MAX_WIRED_PENDING} claim versions pending from placed sandboxes")), "{e}");
+        assert!(record_pending(&mut home, "s", &version(MAX_WIRED_PENDING)).unwrap(), "a local run's isn't capped");
+        assert_eq!(home["s"].pending.len(), MAX_WIRED_PENDING + 1);
     }
 
     #[test]

@@ -88,7 +88,10 @@ home, and a worker never holds a credential.
   with the phantoms the worker's `instance::plan` minted and a warning,
   and the run goes on; once the link is up the worker sends the wiring
   request again, and the placer's answer replaces that state (a refusal
-  there, an unapproved version, keeps it none and is told). A placed
+  there, an unapproved version, keeps it none and is told). The same
+  re-send covers an answer lost after the placer saved the claims (it
+  writes the placement before answering), which until then leaves the
+  worker's own phantoms, every claim none, until a `rebuild`. A placed
   `rebuild` sends the request again with the instance's prior phantoms.
 - **The worker keeps each claim's state** (granted or none) as the
   placer last sent it. The placer's daemon sends it again over `CRED`,

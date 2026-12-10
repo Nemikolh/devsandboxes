@@ -508,6 +508,8 @@ mod tests {
             moved: Some(moved),
             remotes: Default::default(),
             github: Vec::new(),
+            claims: Vec::new(),
+            lfs: None,
         };
         (dir, web, there, entry)
     }

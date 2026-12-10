@@ -450,6 +450,7 @@ mod tests {
                         from_login: false,
                     }],
                     git_hosts: Vec::new(),
+                    state: None,
                 }],
                 endpoints: vec![
                     crate::endpoints::Endpoint {

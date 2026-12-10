@@ -12,9 +12,10 @@
 //! [`Op`], or one without a handler in its [`Handlers`] gets
 //! `{"ok":false,"why":…}`, then the close once the opener's bytes past it
 //! are drained (up to [`DRAIN_LIMIT`]): a link stream closed with bytes
-//! unread is reset, the answer with it. [`refuse`] answers a stream
-//! nothing here can serve the same way, its request read first. The
-//! opener's end is [`open`] then [`request`].
+//! unread is reset, the answer with it; a handler refuses with
+//! [`refused`]. [`refuse`] answers a stream nothing here can serve the
+//! same way, its request read first. The opener's end is [`open`] then
+//! [`request`].
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -71,7 +72,6 @@ pub struct Answer {
 }
 
 impl Answer {
-    #[cfg_attr(not(test), allow(dead_code, reason = "only a handler answers ok, and the daemon serves every op unhandled"))]
     pub fn ok() -> Answer {
         Answer { ok: true, why: None }
     }
@@ -129,7 +129,6 @@ pub struct Handlers<'a> {
 }
 
 impl<'a> Handlers<'a> {
-    #[cfg_attr(not(test), allow(dead_code, reason = "the daemon serves every op unhandled; tests register theirs"))]
     pub fn with(mut self, op: Op, handler: impl Fn(&Peer, PublicKey, Request, Stream) + Send + Sync + 'a) -> Self {
         self.table.retain(|(o, _)| *o != op);
         self.table.push((op, Box::new(handler)));
@@ -179,7 +178,7 @@ pub fn write_answer(stream: &Stream, answer: &Answer) -> std::io::Result<()> {
     (&*stream).write_all(answer.line().as_bytes())
 }
 
-fn refused(stream: Stream, why: &str) {
+pub fn refused(stream: Stream, why: &str) {
     let _ = write_answer(&stream, &Answer::refused(why));
     let _ = stream.shutdown(Shutdown::Write);
     let _ = stream.set_read_timeout(Some(WAIT));
@@ -203,12 +202,10 @@ pub fn serve(peer: &Peer, stream: Stream, handlers: &Handlers, log: fn(&str)) {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code, reason = "nothing opens a CRED stream outside tests"))]
 pub fn open(dir: &Path, member: &str) -> Result<Stream> {
     super::route::connect(dir, member, channel::CRED).with_context(|| format!("cannot reach the member `{member}`"))
 }
 
-#[cfg_attr(not(test), allow(dead_code, reason = "nothing opens a CRED stream outside tests"))]
 pub fn request(stream: &Stream, req: &Request) -> Result<Answer> {
     let line = req.line();
     if line.len() > LINE_LIMIT {

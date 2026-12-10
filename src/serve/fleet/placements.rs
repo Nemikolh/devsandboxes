@@ -10,7 +10,8 @@
 //! ([`settle`]: a run that surely made no instance drops it, one that may
 //! still be running there keeps it pending, as the worker's instance
 //! carries its id), and `remote_rm` drops it once an `rm` of that instance
-//! typed here is answered `ok`. Every write is a read-modify-write under an
+//! typed here is answered `ok`. The worker's `CRED` `wire` sets its
+//! `claims` (`fleet::wiring::answer`). Every write is a read-modify-write under an
 //! exclusive lock (`serve::locked_file`), as two daemons can overlap during
 //! a handoff. A file of another version is never rewritten: placing refuses
 //! until it is deleted, while `rm` and `done` read it as empty
@@ -47,6 +48,19 @@ pub struct Entry {
     pub remotes: BTreeMap<String, FolderRemotes>,
     #[serde(default)]
     pub github: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<PlacedClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lfs: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacedClaim {
+    pub kind: String,
+    pub version: String,
+    pub phantom: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub minted: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -210,6 +224,13 @@ mod tests {
             }),
             remotes: BTreeMap::from([("/w/web".to_string(), remotes)]),
             github: vec!["o/web".into()],
+            claims: vec![PlacedClaim {
+                kind: "sentry".into(),
+                version: "ab12".into(),
+                phantom: "sntrys_x".into(),
+                minted: BTreeMap::from([("refresh_token".to_string(), "sntrys_y".to_string())]),
+            }],
+            lfs: Some(29002),
         }
     }
 
@@ -220,7 +241,7 @@ mod tests {
 
     #[test]
     fn entries_round_trip_and_the_version_is_checked() {
-        let entries = vec![entry("lap", "web-2"), Entry { moved: None, profile: None, ..entry("box", "") }];
+        let entries = vec![entry("lap", "web-2"), Entry { moved: None, profile: None, claims: Vec::new(), lfs: None, ..entry("box", "") }];
         let text = serialize(&entries).unwrap();
         assert!(text.contains("\"version\": 2"), "{text}");
         assert_eq!(parse(&text).unwrap(), entries);

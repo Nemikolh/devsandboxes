@@ -394,6 +394,7 @@ fn a_gate_applies_only_under_a_git_host_claim_and_reads_ssh_keys_per_connection(
         listeners: Vec::new(),
         files: Vec::new(),
         git_hosts: vec!["github.com".into()],
+        state: None,
     }];
     let gate = Gate::for_instance(&info, report).unwrap();
     let list = |gate: &Gate| {

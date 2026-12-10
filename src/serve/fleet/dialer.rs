@@ -831,7 +831,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_worker_asks_the_placing_member_over_cred_and_every_op_is_refused() {
+    fn a_worker_asks_the_placing_member_over_cred_and_unserved_ops_are_refused() {
         use crate::serve::fleet::cred::tests::req;
         use crate::serve::fleet::cred::{self, Answer, LINE_LIMIT};
         let pair = Pair::new("dial-cred", Vec::new(), |_| {});
@@ -839,7 +839,8 @@ pub(crate) mod tests {
         let lap = endpoint::fleet_socket(&pair.k_dir, "lap");
         wait_for("lap's link socket on K", Duration::from_secs(10), || lap.exists());
         let ask = |dir: &Path, member: &str, op: &str| cred::request(&cred::open(dir, member).unwrap(), &req(op)).unwrap();
-        assert_eq!(ask(&pair.k_dir, "lap", "wire"), Answer::refused("not served"));
+        let wire = ask(&pair.k_dir, "lap", "wire");
+        assert!(!wire.ok && wire.why.as_deref().is_some_and(|w| w.starts_with("bad wire request: missing field `claims`")), "{wire:?}");
         assert_eq!(ask(&pair.k_dir, "lap", "frob"), Answer::refused("unknown op"));
         assert_eq!(ask(&pair.l_dir, "box", "call"), Answer::refused("not served"), "the dialer's end serves it too");
 
@@ -1999,7 +2000,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_member_without_a_link_is_reached_through_its_route_socket() {
-        use crate::serve::fleet::cred::{self, Answer, tests::req};
+        use crate::serve::fleet::cred::{self, tests::req};
         use crate::serve::fleet::graph::{LinkReport, Report, sign_report};
         use crate::serve::fleet::reports::{Reports, Signed};
         use crate::serve::machines::link::{Over, handshake};
@@ -2041,7 +2042,8 @@ pub(crate) mod tests {
         }
 
         let ask = |member: &str| cred::request(&cred::open(&trio.a_dir, member).unwrap(), &req("wire")).unwrap();
-        assert_eq!(ask("b"), Answer::refused("not served"), "a routed CRED stream reaches b's dispatcher");
+        let wire = ask("b");
+        assert!(wire.why.as_deref().is_some_and(|w| w.starts_with("bad wire request")), "a routed CRED stream reaches b's wire handler: {wire:?}");
         let refused = ask("m");
         assert!(!refused.ok && refused.why.as_deref().is_some_and(|w| w.starts_with("no path to `m` opened")), "{refused:?}");
         trio.finish();

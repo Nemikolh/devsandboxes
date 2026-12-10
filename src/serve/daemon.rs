@@ -1067,7 +1067,19 @@ impl Shared {
                 })
             }
             lent::Channel::Cred => {
-                self.spawn_channel("serve-cred", move || fleet::cred::serve(&peer, stream, &fleet::cred::Handlers::default(), log))
+                let (data, member, state) = (self.data_dir().map(Path::to_path_buf), self.member.clone(), self.state.clone());
+                let placements = fleet::placements::path_next_to(&self.state);
+                let me = self.fleet_log().map(|(_, me)| me);
+                self.spawn_channel("serve-cred", move || {
+                    let handlers = fleet::cred::Handlers::default().with(fleet::cred::Op::Wire, |peer, key, request, stream| {
+                        let (Some(data), Some(name)) = (&data, &me) else {
+                            return fleet::cred::refused(stream, "this daemon is no fleet member");
+                        };
+                        let at = fleet::wiring::Placer { data, placements: &placements, state: &state, name };
+                        fleet::wiring::serve(&at, member.as_deref(), peer, key, request, stream, log);
+                    });
+                    fleet::cred::serve(&peer, stream, &handlers, log)
+                })
             }
         }
     }
@@ -3014,6 +3026,8 @@ fn record_placement(
         moved,
         remotes: recorded.records,
         github: recorded.fence,
+        claims: Vec::new(),
+        lfs: None,
     };
     let path = placements::path_next_to(&shared.state);
     placements::update(&path, |all| placements::record(all, entry.clone())).with_context(|| format!("cannot write {}", path.display()))?;

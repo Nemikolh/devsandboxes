@@ -797,7 +797,7 @@ fn builtin_prefix(raw: Option<RawPhantom>, inject: &[Slot]) -> Result<Option<Str
     Ok(raw.prefix)
 }
 
-fn check_prefix(prefix: &str) -> Result<()> {
+pub fn check_prefix(prefix: &str) -> Result<()> {
     if prefix.is_empty()
         || prefix.len() > MAX_PREFIX
         || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')

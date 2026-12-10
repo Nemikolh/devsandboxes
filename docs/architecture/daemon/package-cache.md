@@ -80,7 +80,8 @@ A running instance with cache hosts is a holder (`serve::host`
 
 A placed instance uses its worker's cache. Its `run` is a verb on the
 worker, against a config under a fleet root, so `claims::wire` binds its
-cache hosts there: `brokered_here` skips only its claims, and the worker
+cache hosts there, beside the claims the placing member checks over
+`CRED` ([fleet](fleet.md#cred)), and the worker
 policy (`worker_policy::Policy::check_run`, `check_config`) passes the
 `caches` entries and their env. The worker's member CA covers the hosts
 and goes into the container. The worker daemon's bridge to the instance

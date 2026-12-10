@@ -25,7 +25,12 @@
 //! helper embedded: without it nothing listens on the port `HTTPS_PROXY`
 //! would name and every install would fail. `brokered_here` skips, with a
 //! warning, claims the broker can't serve yet: off unix, and on an instance
-//! placed here by another member.
+//! placed here by another member its base-URL claims (every one without a
+//! placement id). The placer is that instance's home: `wire_placed` sends
+//! it the claims over `CRED` (`serve::fleet::wiring`) instead of reading a
+//! home here, wires each as a local one, and keeps the answer's `granted` or
+//! `none` on `InstanceClaim::state`; a placer that can't be asked makes
+//! each `none`, and its unapproved version refuses the run.
 
 use std::path::Path;
 
@@ -115,7 +120,7 @@ pub(super) struct Proxying<'a> {
     pub(super) owners: Vec<String>,
 }
 
-#[allow(clippy::too_many_arguments, reason = "wiring reads the sandbox, the instance's prior record, the found credentials and the proxy and approval modes")]
+#[allow(clippy::too_many_arguments, reason = "wiring reads the sandbox, the instance's prior record, the found credentials, the proxy and approval modes and the placement")]
 pub(super) fn wire(
     dir: &Path,
     props: &SandboxProperties,
@@ -128,6 +133,7 @@ pub(super) fn wire(
     targets: &[Mount],
     proxying: Proxying,
     unapproved: Unapproved,
+    placement: Option<&str>,
 ) -> Result<Wired> {
     let incarnation = match prior.and_then(|i| i.incarnation.clone()) {
         Some(kept) => kept,
@@ -135,9 +141,9 @@ pub(super) fn wire(
     };
     let mut wired =
         Wired { incarnation, claims: Vec::new(), intercept: None, ca: None, env: Vec::new(), git: Vec::new() };
-    let kept = match found.is_empty() {
-        true => Vec::new(),
-        false => brokered_here(dir, instance::select(found)?)?.unwrap_or_default(),
+    let (kept, home_of) = match found.is_empty() {
+        true => (Vec::new(), Home::Here),
+        false => brokered_here(dir, instance::select(found)?, placement)?,
     };
     let cache_hosts = match cfg!(unix) && crate::devsbd::embedded() {
         true => props.cache_hosts(),
@@ -146,9 +152,9 @@ pub(super) fn wire(
     if kept.is_empty() && cache_hosts.is_empty() {
         return Ok(wired);
     }
-    let credentials = match kept.is_empty() {
-        true => Vec::new(),
-        false => check_credentials(props, profile, &kept, unapproved, prior.map(|_| instance))?,
+    let credentials = match (&home_of, kept.is_empty()) {
+        (Home::Here, false) => check_credentials(props, profile, &kept, unapproved, prior.map(|_| instance))?,
+        _ => Vec::new(),
     };
     let prior_claims = prior.map(|i| i.claims.as_slice()).unwrap_or_default();
     let prior_port = prior.and_then(|i| i.intercept.as_ref()).map(|i| i.port);
@@ -165,17 +171,27 @@ pub(super) fn wire(
     )?;
     let mut claims = planned.claims;
     let now = Instance::now();
-    for ((selected, record), credential) in kept.iter().zip(claims.iter_mut()).zip(&credentials) {
+    #[cfg(unix)]
+    if let Home::Placer { member, placement } = &home_of {
+        let asked = |wire: &crate::serve::fleet::wiring::WireRequest| {
+            crate::serve::fleet::wiring::ask(&crate::serve::endpoint::socket_dir()?, member, placement, wire)
+        };
+        let at = PlacedAt { home, owner, targets, lfs: planned.lfs, placer: member, instance, rebuilt: prior.is_some() };
+        wire_placed(&kept, &mut claims, &at, now, asked)?;
+    }
+    for (selected, record) in kept.iter().zip(claims.iter()) {
         wired.env.extend(instance::env(selected, record));
+    }
+    for ((selected, record), credential) in kept.iter().zip(claims.iter_mut()).zip(&credentials) {
         let held = held(selected, credential.as_deref());
         if let instance::Held::Login(login) = &held {
             instance::mint_file_phantoms(selected, record, login, home, targets, instance::mint_phantom)?;
         }
         let rendered = instance::render_files(selected, record, home, owner, targets, &held, now);
-        for w in rendered.warnings {
+        for w in &rendered.warnings {
             super::notes::noted!("warning: {w}");
         }
-        for n in rendered.notes {
+        for n in rendered.notes() {
             super::notes::noted!("note: {n}");
         }
         record.files = rendered.files;
@@ -387,19 +403,141 @@ pub(crate) fn git_check(_: &Instance, _: bool) -> Vec<String> {
     Vec::new()
 }
 
-fn brokered_here(dir: &Path, kept: Vec<Selected>) -> Result<Option<Vec<Selected>>> {
-    let why = if cfg!(unix) {
-        let data = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))?;
-        crate::worker_policy::fleet_root_of(&data, dir)?
-            .map(|_| format!("isn't brokered on a placed instance ({})", crate::NOT_SUPPORTED_YET))
-    } else {
-        Some("needs the host daemon, which is unix-only".to_string())
-    };
-    let Some(why) = why else { return Ok(Some(kept)) };
-    for s in &kept {
+enum Home {
+    Here,
+    #[cfg(unix)]
+    Placer { member: String, placement: String },
+}
+
+fn skipped(kept: &[Selected], why: &str) {
+    for s in kept {
         super::notes::noted!("warning: {}: the `{}` claim {why}: skipped", features_label(&s.features()), s.claim.kind);
     }
-    Ok(None)
+}
+
+#[cfg(unix)]
+fn brokered_here(dir: &Path, kept: Vec<Selected>, placement: Option<&str>) -> Result<(Vec<Selected>, Home)> {
+    let data = data_dir()?;
+    if crate::worker_policy::fleet_root_of(&data, dir)?.is_none() {
+        return Ok((kept, Home::Here));
+    }
+    let not_yet = format!("isn't brokered on a placed instance ({})", crate::NOT_SUPPORTED_YET);
+    let (Some(member), Some(placement)) = (crate::serve::fleet::packages::placer_of(&data, dir), placement) else {
+        skipped(&kept, &not_yet);
+        return Ok((Vec::new(), Home::Here));
+    };
+    let (kept, base_url): (Vec<Selected>, Vec<Selected>) =
+        kept.into_iter().partition(|s| s.claim.pinned.mode == crate::credentials::claim::Mode::Intercept);
+    skipped(&base_url, &not_yet);
+    Ok((kept, Home::Placer { member, placement: placement.to_string() }))
+}
+
+#[cfg(not(unix))]
+fn brokered_here(_: &Path, kept: Vec<Selected>, _: Option<&str>) -> Result<(Vec<Selected>, Home)> {
+    skipped(&kept, "needs the host daemon, which is unix-only");
+    Ok((Vec::new(), Home::Here))
+}
+
+#[cfg(unix)]
+struct PlacedAt<'a> {
+    home: &'a str,
+    owner: &'a str,
+    targets: &'a [Mount],
+    lfs: Option<u16>,
+    placer: &'a str,
+    instance: &'a str,
+    rebuilt: bool,
+}
+
+#[cfg(unix)]
+fn wire_request(kept: &[Selected], claims: &[InstanceClaim], at: &PlacedAt) -> crate::serve::fleet::wiring::WireRequest {
+    use crate::serve::fleet::wiring::{Template, WireClaim, WireRequest};
+    let claims = kept
+        .iter()
+        .zip(claims)
+        .map(|(s, r)| WireClaim {
+            kind: r.kind.clone(),
+            features: r.features.clone(),
+            claim: r.claim.clone(),
+            phantom: r.phantom.clone(),
+            minted: r.minted.clone(),
+            files: instance::login_files(s, at.home, at.targets)
+                .into_iter()
+                .map(|(feature, f)| Template { feature: feature.to_string(), path: f.path.clone(), template: f.template.clone() })
+                .collect(),
+        })
+        .collect();
+    WireRequest { claims, home: at.home.to_string(), instance: at.instance.to_string(), lfs: at.lfs }
+}
+
+#[cfg(unix)]
+fn wire_placed(
+    kept: &[Selected],
+    claims: &mut [InstanceClaim],
+    at: &PlacedAt,
+    now: u64,
+    ask: impl FnOnce(&crate::serve::fleet::wiring::WireRequest) -> Result<crate::serve::fleet::wiring::WireAnswer>,
+) -> Result<()> {
+    use instance::ClaimState;
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let request = wire_request(kept, claims, at);
+    let answer = match ask(&request) {
+        Ok(answer) => answer,
+        Err(e) => {
+            let kinds: Vec<String> = claims.iter().map(|c| format!("`{}`", c.kind)).collect();
+            super::notes::noted!(
+                "warning: `{}`, which placed this sandbox, wasn't asked about its claims ({e:#}): {} wired with no \
+                 credential; a rebuild asks again",
+                at.placer,
+                kinds.join(", ")
+            );
+            Default::default()
+        }
+    };
+    if let Some(r) = &answer.refused {
+        return Err(Refused(placed_refusal(&r.why, &r.credential, at.placer, at.rebuilt.then_some(at.instance))).into());
+    }
+    for line in &answer.notes {
+        super::notes::noted!("{line}");
+    }
+    for ((selected, record), sent) in kept.iter().zip(claims.iter_mut()).zip(&request.claims) {
+        let rendered = instance::render_files(selected, record, at.home, at.owner, at.targets, &instance::Held::Nothing, now);
+        for w in rendered.warnings {
+            super::notes::noted!("warning: {w}");
+        }
+        record.files = rendered.files;
+        let answered = answer.claims.iter().find(|c| c.kind == record.kind);
+        record.state = Some(answered.map_or(ClaimState::None, |c| c.state));
+        if let Some(why) = answered.and_then(|c| c.why.as_deref()) {
+            super::notes::noted!(
+                "warning: {}: the `{}` claim is wired with no credential: `{}` refused it: {why}",
+                features_label(&selected.features()),
+                record.kind,
+                at.placer
+            );
+        }
+        let Some(granted) = answered.filter(|c| c.state == ClaimState::Granted) else { continue };
+        record.minted = granted.minted.clone();
+        let asked: Vec<String> = sent.files.iter().map(|t| format!("{}/{}", at.home.trim_end_matches('/'), t.path)).collect();
+        record.files.extend(granted.files.iter().filter(|f| asked.contains(&f.path)).map(|f| instance::File {
+            path: f.path.clone(),
+            owner: at.owner.to_string(),
+            content: f.content.clone(),
+            from_login: true,
+        }));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn placed_refusal(why: &str, credential: &str, placer: &str, rebuilt: Option<&str>) -> String {
+    let then = match rebuilt {
+        Some(instance) => format!("`devsandbox rebuild {instance}`"),
+        None => "try again".to_string(),
+    };
+    format!("{why}: run `devsandbox access approve {credential}` on `{placer}`, which placed this sandbox, then {then}")
 }
 
 #[cfg(unix)]
@@ -419,7 +557,20 @@ fn held(_: &Selected, _: Option<&str>) -> instance::Held {
 }
 
 #[cfg(unix)]
-fn held_in(data: &Path, name: &str) -> instance::Held {
+pub(crate) fn found_at(props: &SandboxProperties, root: &Path) -> Result<instance::Found> {
+    use anyhow::Context;
+    let enabled = super::image::enabled_features(props, |reference, source| {
+        crate::features::resolve(source, root).with_context(|| format!("fetching feature `{reference}`"))
+    });
+    let mut found = Vec::new();
+    for (reference, feature) in enabled {
+        found.extend(feature?.metadata.credentials.iter().map(|c| (reference.clone(), c.clone())));
+    }
+    Ok(found)
+}
+
+#[cfg(unix)]
+pub(crate) fn held_in(data: &Path, name: &str) -> instance::Held {
     use crate::credentials::store::{Record, Store};
     use instance::Held;
     match Store::in_data(data).get(name) {
@@ -459,6 +610,27 @@ fn check_credentials_at(
     rebuilt: Option<&str>,
     term: &mut dyn crate::commands::login::Term,
 ) -> Result<Vec<Option<String>>> {
+    check_credentials_for(path, props, profile, kept, mode, rebuilt, term, None)
+}
+
+#[cfg(unix)]
+pub(crate) struct Asked<'a> {
+    pub(crate) placer: &'a str,
+    pub(crate) origin: &'a crate::credentials::home::Origin,
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments, reason = "the check reads the home, the sandbox, the profile and the approval mode, and words its notes for a placed sandbox")]
+pub(crate) fn check_credentials_for(
+    path: &Path,
+    props: &SandboxProperties,
+    profile: Option<&str>,
+    kept: &[Selected],
+    mode: Unapproved,
+    rebuilt: Option<&str>,
+    term: &mut dyn crate::commands::login::Term,
+    asked: Option<&Asked>,
+) -> Result<Vec<Option<String>>> {
     use crate::credentials::home;
     let creds = home::load(path)?;
     use crate::credentials::{claim::TokenKind, tokens};
@@ -472,7 +644,13 @@ fn check_credentials_at(
         let Some((name, entry)) = home::resolve(&creds, kind, named, profile)? else {
             let any = [TokenKind::App, TokenKind::User];
             tokens::pick(claim.pinned.tokens.as_ref(), &any, wanted, kind, named.unwrap_or(kind))?;
-            super::notes::noted!("warning: {label}: no `{kind}` credential here: {}", no_credential(s, named.unwrap_or(kind)));
+            match asked {
+                Some(a) => super::notes::noted!(
+                    "warning: {label}: no `{kind}` credential on `{}`, which placed this sandbox: the claim is wired with none",
+                    a.placer
+                ),
+                None => super::notes::noted!("warning: {label}: no `{kind}` credential here: {}", no_credential(s, named.unwrap_or(kind))),
+            }
             resolved.push(None);
             continue;
         };
@@ -481,7 +659,7 @@ fn check_credentials_at(
             home::update(path, |h| home::record_builtin(h, name, &claim.canonical()))?;
         } else if entry.approved_claim(&version).is_none() {
             let canonical = claim.canonical();
-            home::update(path, |h| home::record_pending(h, name, &canonical))?;
+            home::update(path, |h| home::record_pending_from(h, name, &canonical, asked.map(|a| a.origin)))?;
             let what = unapproved(name, &s.wirings[0].0, kind, &version);
             match mode {
                 Unapproved::FailOnAsk => return Err(NeedsApproval(what).into()),
@@ -574,7 +752,7 @@ pub(super) fn warn_foreign_files(container: &str, claims: &[InstanceClaim]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::credentials::instance::sel;
 
@@ -905,5 +1083,186 @@ mod tests {
         assert!(approved());
         assert!(home::load(&path).unwrap()["sentry-work"].pending.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn chatgpt_logged_in(data: &Path) -> instance::Login {
+        use crate::credentials::home::{self, Entry, Home};
+        use crate::credentials::store::{IdClaims, OAuthToken, Record, Secret, Store};
+        std::fs::create_dir_all(data).unwrap();
+        home::update(&home::path(data), |h: &mut Home| Ok(h.insert("chatgpt".into(), Entry::new("chatgpt", None)))).unwrap();
+        let login = instance::tests::chatgpt_login("acct-1");
+        let (header, claims) = login.id.clone().unwrap();
+        let record = OAuthToken {
+            access_token: Secret::new(login.access.clone()),
+            refresh_token: Some(Secret::new("rt_REAL".into())),
+            expires_at: login.expires_at,
+            refresh_expires_at: None,
+            token_url: "https://auth.openai.com/oauth/token".into(),
+            client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
+            scope: None,
+            body: crate::credentials::claim::Body::Json,
+            id_claims: Some(IdClaims { header, claims }),
+        };
+        Store::in_data(data).put("chatgpt", &Record::OAuth(record)).unwrap();
+        login
+    }
+
+    #[cfg(unix)]
+    fn placed(found: Vec<(String, crate::credentials::claim::Claim)>) -> (Vec<Selected>, Vec<InstanceClaim>) {
+        let kept = instance::select(found).unwrap();
+        let claims = instance::plan(&kept, &[], None, None, None, &[], instance::mint_phantom).unwrap().claims;
+        (kept, claims)
+    }
+
+    #[cfg(unix)]
+    fn codex_and_github() -> Vec<(String, crate::credentials::claim::Claim)> {
+        vec![("./codex".into(), instance::tests::codex()), ("./github".into(), crate::credentials::home::tests::github())]
+    }
+
+    #[cfg(unix)]
+    const AT_LAP: PlacedAt<'static> =
+        PlacedAt { home: "/home/dev", owner: "dev", targets: &[], lfs: None, placer: "lap", instance: "web-2", rebuilt: false };
+
+    #[cfg(unix)]
+    #[test]
+    fn a_placed_claim_takes_its_state_and_filled_files_from_the_placers_answer() {
+        use crate::serve::fleet::wiring::{ClaimAnswer, Filled, WireAnswer};
+        use instance::ClaimState;
+        let (kept, mut claims) = placed(codex_and_github());
+        let phantoms: Vec<String> = claims.iter().map(|c| c.phantom.clone()).collect();
+        let mut sent = None;
+        let auth = Filled { path: "/home/dev/.codex/auth.json".into(), content: "{\"filled\": true}".into() };
+        let elsewhere = Filled { path: "/etc/passwd".into(), content: "x".into() };
+        let minted = std::collections::BTreeMap::from([("refresh_token".to_string(), "dsbx_chatgpt_r".to_string())]);
+        let answer = WireAnswer {
+            claims: vec![
+                ClaimAnswer { kind: "chatgpt".into(), state: ClaimState::Granted, why: None, minted: minted.clone(), files: vec![auth, elsewhere] },
+                ClaimAnswer { kind: "github".into(), state: ClaimState::None, why: Some("why not".into()), minted: Default::default(), files: vec![] },
+            ],
+            notes: vec!["warning: from the placer".into()],
+            refused: None,
+        };
+        let ((), lines) = super::super::notes::capture(|| {
+            wire_placed(&kept, &mut claims, &AT_LAP, 0, |w| {
+                sent = Some(w.clone());
+                Ok(answer)
+            })
+            .unwrap()
+        });
+        let sent = sent.unwrap();
+        assert_eq!(sent.home, "/home/dev");
+        let templates: Vec<(&str, &str, &str)> = sent.claims.iter().flat_map(|c| c.files.iter().map(move |t| (c.kind.as_str(), t.feature.as_str(), t.path.as_str()))).collect();
+        assert_eq!(templates, [("chatgpt", "./codex", ".codex/auth.json")], "only the login-filled files go to the placer");
+        assert_eq!(sent.claims.iter().map(|c| c.phantom.clone()).collect::<Vec<_>>(), phantoms);
+        assert_eq!(sent.instance, "web-2");
+        assert!(lines.contains(&"warning: from the placer".to_string()), "{lines:?}");
+        assert!(lines.contains(&"warning: feature `./github`: the `github` claim is wired with no credential: `lap` refused it: why not".to_string()), "{lines:?}");
+
+        assert_eq!(claims[0].state, Some(ClaimState::Granted));
+        assert_eq!(claims[0].minted, minted);
+        let files: Vec<(&str, &str, bool)> = claims[0].files.iter().map(|f| (f.path.as_str(), f.owner.as_str(), f.from_login)).collect();
+        assert_eq!(files, [("/home/dev/.codex/auth.json", "dev", true)], "an unasked path in the answer is dropped");
+        assert_eq!(claims[1].state, Some(ClaimState::None));
+        assert_eq!(claims[1].phantom, phantoms[1], "a none claim keeps its phantom");
+        let [file] = &claims[1].files[..] else { panic!("{:?}", claims[1].files) };
+        assert!(!file.from_login && file.content.contains(&phantoms[1]), "its plain phantom file is written: {file:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_none_claim_writes_no_login_file_and_an_unreachable_placer_makes_every_claim_none() {
+        use crate::serve::fleet::wiring::{ClaimAnswer, WireAnswer};
+        use instance::ClaimState;
+        let (kept, mut claims) = placed(codex_and_github());
+        let none = |kind: &str| ClaimAnswer { kind: kind.into(), state: ClaimState::None, why: None, minted: Default::default(), files: vec![] };
+        let answer = WireAnswer { claims: vec![none("chatgpt"), none("github")], ..Default::default() };
+        wire_placed(&kept, &mut claims, &AT_LAP, 0, |_| Ok(answer)).unwrap();
+        assert_eq!(claims.iter().map(|c| c.state).collect::<Vec<_>>(), [Some(ClaimState::None); 2]);
+        assert!(claims[0].files.is_empty(), "no auth.json without a login: {:?}", claims[0].files);
+
+        let (kept, mut claims) = placed(codex_and_github());
+        let ((), lines) = super::super::notes::capture(|| {
+            wire_placed(&kept, &mut claims, &AT_LAP, 0, |_| anyhow::bail!("cannot reach the member `lap`")).unwrap()
+        });
+        assert_eq!(claims.iter().map(|c| c.state).collect::<Vec<_>>(), [Some(ClaimState::None); 2]);
+        assert!(claims[0].files.is_empty() && claims[1].files.len() == 1, "wired as none");
+        assert!(
+            lines.iter().any(|l| l.starts_with("warning: `lap`, which placed this sandbox, wasn't asked about its claims (cannot reach the member `lap`): `chatgpt`, `github` wired with no credential")),
+            "{lines:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unapproved_version_on_the_placer_refuses_the_run_naming_it() {
+        use crate::serve::fleet::wiring::{Refusal, WireAnswer};
+        let (kept, mut claims) = placed(codex_and_github());
+        let why = "credential `gh` hasn't approved this version of feature `./github`'s `github` claim (0123456789ab)";
+        let refused = || WireAnswer { refused: Some(Refusal { credential: "gh".into(), why: why.into() }), ..Default::default() };
+        let err = wire_placed(&kept, &mut claims, &AT_LAP, 0, |_| Ok(refused())).unwrap_err();
+        assert!(unapproved_stop(&err), "{err}");
+        assert_eq!(err.to_string(), format!("{why}: run `devsandbox access approve gh` on `lap`, which placed this sandbox, then try again"));
+        let rebuilt = PlacedAt { rebuilt: true, ..AT_LAP };
+        let err = wire_placed(&kept, &mut claims, &rebuilt, 0, |_| Ok(refused())).unwrap_err().to_string();
+        assert!(err.ends_with("then `devsandbox rebuild web-2`"), "{err}");
+        assert!(!err.contains("docs/"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_placed_claim_is_wired_over_a_real_link_and_kept_on_both_sides() {
+        use crate::serve::fleet::dialer::tests::{Pair, connected, wait_for};
+        use crate::serve::fleet::placements::{self, Entry};
+        use crate::serve::fleet::wiring;
+        use instance::ClaimState;
+        let pair = Pair::build("claims-wire", Vec::new(), |_| {}, |_| {}, |k, l| {
+            crate::serve::fleet::membership_api::test_support::fleet_of("box", &[("lap", l), ("box", k)]);
+        });
+        pair.wait_box("box connected", connected);
+        let lap = crate::serve::endpoint::fleet_socket(&pair.k_dir, "lap");
+        wait_for("lap's link socket on K", std::time::Duration::from_secs(10), || lap.exists());
+        let l_data = pair.base.join("l-data");
+        let root = pair.base.join("l-root");
+        std::fs::create_dir_all(root.join("codex")).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/features/codex/devcontainer-feature.json");
+        std::fs::copy(fixture, root.join("codex/devcontainer-feature.json")).unwrap();
+        std::fs::write(root.join("devsandboxes.toml"), "[sandbox.web]\nimage = \"x\"\n[sandbox.web.features]\n\"./codex\" = true\n").unwrap();
+        let login = chatgpt_logged_in(&l_data);
+        let id = placements::fresh_id().unwrap();
+        let entry = Entry {
+            id: id.clone(),
+            machine: "box".into(),
+            instance: String::new(),
+            sandbox: "web".into(),
+            root,
+            profile: None,
+            moved: None,
+            remotes: Default::default(),
+            github: Vec::new(),
+            claims: Vec::new(),
+            lfs: None,
+        };
+        let path = l_data.join("placements.json");
+        placements::update(&path, |all| placements::record(all, entry)).unwrap();
+
+        let (kept, mut claims) = placed(vec![("./codex".into(), instance::tests::codex())]);
+        wire_placed(&kept, &mut claims, &AT_LAP, 0, |w| wiring::ask(&pair.k_dir, "lap", &id, w)).unwrap();
+        assert_eq!(claims[0].state, Some(ClaimState::Granted));
+        let [auth] = &claims[0].files[..] else { panic!("{:?}", claims[0].files) };
+        assert_eq!(auth.path, "/home/dev/.codex/auth.json");
+        assert!(!auth.content.contains("rt_REAL") && !auth.content.contains(&login.access), "phantoms only: {}", auth.content);
+        assert!(auth.content.contains(&claims[0].minted["refresh_token"]), "{}", auth.content);
+        let kept_there = &placements::load(&path).unwrap()[0].claims;
+        assert_eq!(kept_there.len(), 1);
+        assert_eq!((&kept_there[0].kind, &kept_there[0].phantom, &kept_there[0].minted), (&claims[0].kind, &claims[0].phantom, &claims[0].minted));
+
+        let (kept, mut claims) = placed(vec![("./codex".into(), instance::tests::codex())]);
+        let ((), lines) = super::super::notes::capture(|| {
+            wire_placed(&kept, &mut claims, &AT_LAP, 0, |w| wiring::ask(&pair.k_dir, "lap", "P-0000000000ZZ", w)).unwrap()
+        });
+        assert_eq!(claims[0].state, Some(ClaimState::None));
+        assert!(lines.iter().any(|l| l.contains("(refused: this member placed no `P-0000000000ZZ`)")), "{lines:?}");
+        pair.finish();
     }
 }
