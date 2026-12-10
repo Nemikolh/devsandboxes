@@ -297,7 +297,7 @@ pub const ON_PLACER: &str = "on the member that placed this sandbox";
 pub fn on_placer_todo(r: Refusal, on_placer: bool) -> Refusal {
     match (on_placer, r.verdict, &r.request, r.todo) {
         (true, "pending", Some(id), Some(_)) => {
-            let todo = Some(format!("devsandbox access approve {id} {ON_PLACER}, then retry"));
+            let todo = Some(format!("devsbd access wait {id}, then retry; {ON_PLACER}: devsandbox access approve {id}"));
             Refusal { todo, ..r }
         }
         (true, _, _, Some(todo)) => Refusal { todo: Some(format!("{todo} {ON_PLACER}")), ..r },
@@ -680,6 +680,15 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                 .todo(format!("add `{scope}` to `access.{kind}.scopes` in the sandbox's config")));
         }
     }
+    let lfs = match (call.header, &approved.lfs) {
+        (ProxyHeader::Intercept { host, .. }, Some(lfs)) if call.lfs.is_some() && lfs.hosts.contains(host) => {
+            match inst.intercept.as_ref().and_then(|i| i.lfs) {
+                Some(port) => Some(port),
+                None => return Err(no_lfs_listener(kind, sources.for_placement())),
+            }
+        }
+        _ => None,
+    };
     let asked = |n: &Need| n.other || access.ask.contains(&n.scope);
     if let Some(Need { scope, .. }) = needed.iter().find(|n| asked(n) && n.repo_less && !n.other) {
         return Err(Refusal::refused(format!(
@@ -746,12 +755,6 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
             })));
         }
     }
-    let lfs = match (call.header, &approved.lfs, inst.intercept.as_ref().and_then(|i| i.lfs)) {
-        (ProxyHeader::Intercept { host, .. }, Some(lfs), Some(port)) if call.lfs.is_some() && lfs.hosts.contains(host) => {
-            Some(port)
-        }
-        _ => None,
-    };
     Ok(Action::Inject(Box::new(Injection {
         credential: name.to_string(),
         slot,
@@ -783,6 +786,16 @@ fn auth_host_refusal(upstream: &str, kind: &str, browser_refused: Option<&Browse
         )
         .todo(r.hint.clone()),
     }
+}
+
+fn no_lfs_listener(kind: &str, for_placement: bool) -> Refusal {
+    let whose = match for_placement {
+        true => "its worker sent none for this placed sandbox",
+        false => "the instance was recorded without one: rebuild it",
+    };
+    Refusal::refused(format!(
+        "an LFS batch through the `{kind}` claim needs the sandbox's LFS listener to keep its actions' credentials, and {whose}"
+    ))
 }
 
 fn on_placer(header: &ProxyHeader, kind: &str, placed: ClaimState) -> Result<Action, Refusal> {

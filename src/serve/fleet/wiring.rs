@@ -164,7 +164,7 @@ pub fn authorize<'a>(
     Ok(entry)
 }
 
-pub fn matched(sent: &WireClaim, own: &[Selected], taken: &BTreeSet<String>) -> Result<Selected, String> {
+pub fn matched(sent: &WireClaim, own: &[Selected], taken: &BTreeSet<String>, lfs: Option<u16>) -> Result<Selected, String> {
     let kind = &sent.kind;
     let s = own
         .iter()
@@ -172,6 +172,11 @@ pub fn matched(sent: &WireClaim, own: &[Selected], taken: &BTreeSet<String>) -> 
         .ok_or_else(|| format!("the sandbox's features here wire no `{kind}` claim"))?;
     if s.claim.pinned.mode == Mode::BaseUrl {
         return Err(format!("the `{kind}` claim is a base-URL claim, which isn't brokered on a placed instance"));
+    }
+    if s.claim.pinned.lfs.is_some() && lfs.is_none() {
+        return Err(format!(
+            "the `{kind}` claim pins `lfs`, and the wiring names no LFS listener on the worker to keep its batches' credentials"
+        ));
     }
     if sent.claim != s.claim.canonical() {
         return Err(match s.builtin {
@@ -268,7 +273,7 @@ pub fn answer(
     for (i, sent) in wire.claims.iter().enumerate() {
         let decided = match wire.claims[..i].iter().any(|c| c.kind == sent.kind) {
             true => Err(format!("the `{}` claim is sent twice", sent.kind)),
-            false => matched(sent, &own, &taken),
+            false => matched(sent, &own, &taken, wire.lfs),
         };
         match decided {
             Ok(s) => {
@@ -588,6 +593,26 @@ mod tests {
         assert_eq!(WireAnswer::default().line(), "{}\n");
         assert!(WireAnswer::parse(b"nope").unwrap_err().starts_with("bad wire answer"));
         assert_eq!((state_of(Some("c")), state_of(None)), (ClaimState::Granted, ClaimState::None));
+    }
+
+    #[test]
+    fn a_claim_pinning_lfs_is_none_when_the_wiring_names_no_lfs_listener() {
+        let p = Placed::new("lfs");
+        let root = p.data.join("root");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/features/github/devcontainer-feature.json");
+        std::fs::create_dir_all(root.join("github")).unwrap();
+        std::fs::copy(fixture, root.join("github/devcontainer-feature.json")).unwrap();
+        std::fs::write(root.join("devsandboxes.toml"), "[sandbox.web]\nimage = \"x\"\n[sandbox.web.features]\n\"./github\" = true\n").unwrap();
+        let wire = wire_of(vec![("./github".into(), home::tests::github())]);
+        assert!(wire.lfs.is_some(), "planned with its listener");
+        let unlistened = p.answer(&WireRequest { lfs: None, ..wire.clone() }).unwrap();
+        let why = refused_claim(&unlistened, 0);
+        assert_eq!(why, "the `github` claim pins `lfs`, and the wiring names no LFS listener on the worker to keep its batches' credentials");
+        assert!(p.kept().is_empty(), "nothing kept for it");
+        let listened = p.answer(&wire).unwrap();
+        assert_eq!((listened.claims[0].why.as_deref(), p.kept().len()), (None, 1), "{listened:?}");
+        let entries = placements::load(&p.placements).unwrap();
+        assert_eq!(entries[0].lfs, wire.lfs);
     }
 
     #[test]

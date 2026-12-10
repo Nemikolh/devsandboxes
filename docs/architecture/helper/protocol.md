@@ -403,7 +403,11 @@ streams raw JSON lines, a `{"kind":"ping"}` every 30 s idle, and
 optional `timeout`) is held too, the other way round: `{"kind":"ping"}`
 lines every 30 s while the host waits, then one response whose `ok`
 body is the outcome (`once|instance|always|deny|pending|unknown`,
-`control::access_exit_code`).
+`control::access_exit_code`). For an instance another member placed,
+the host relays the wait to that member and answers itself, naming it:
+`no-host` (75) when it can't reach it or that member asks to retry,
+`denied` (77) when that member refuses the wait, `failed` (1) when the
+instance names no member to ask.
 Long polls cap at `MAX_WAIT` (300 s).
 
 Exit codes of the `devsbd` control verbs: 0 ok, 1 failed, 2 usage,

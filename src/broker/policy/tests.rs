@@ -249,7 +249,10 @@ fn a_placed_claims_phantom_goes_to_its_placer_when_granted_and_nothing_reads_thi
     let pending = asks::pending("r1", "waiting".into());
     assert_eq!(on_placer_todo(pending.clone(), false), pending);
     let there = on_placer_todo(pending, true);
-    assert_eq!(there.todo.as_deref(), Some("devsandbox access approve r1 on the member that placed this sandbox, then retry"));
+    assert_eq!(
+        there.todo.as_deref(),
+        Some("devsbd access wait r1, then retry; on the member that placed this sandbox: devsandbox access approve r1")
+    );
     let login = on_placer_todo(Refusal::refused("x").todo("devsandbox login github"), true);
     assert_eq!(login.todo.as_deref(), Some("devsandbox login github on the member that placed this sandbox"));
     assert_eq!(on_placer_todo(Refusal::refused("x"), true).todo, None);
@@ -1128,7 +1131,9 @@ fn lfs_batches_read_or_write_by_their_operation() {
     refused(&batch(&state, &src, outside, None), "no credential writes");
 
     let o = batch(&fenced_state(), &src, inside, Some(Download));
-    assert_eq!(injected(&o).lfs, None);
+    refused(&o, "an LFS batch through the `github` claim needs the sandbox's LFS listener to keep its actions' credentials, and the instance was recorded without one: rebuild it");
+    let o = batch(&fenced_state(), &src, outside, Some(Download));
+    assert!(matches!(o.action, Action::Outside { .. }), "outside the fence it carries no credential: {:?}", o.action);
     let mut plain = crate::credentials::home::tests::github();
     plain.pinned.lfs = None;
     let mut home = fenced_src(None).home;

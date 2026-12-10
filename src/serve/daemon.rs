@@ -474,6 +474,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
                 None
             }
         };
+        let wait_on_placer = data.clone().map(|data| fleet::cred_call::waiter(data, dir.to_path_buf()));
         let on_placer = data.map(|data| fleet::cred_call::opener(data, dir.to_path_buf()));
         let preparing = Arc::clone(&logins);
         let opener = opens::opener(opens::Sender {
@@ -501,6 +502,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             opener,
             on_open_done: Some(on_open_done),
             log,
+            wait_on_placer,
         };
         Host::start(
             log,
@@ -1135,6 +1137,14 @@ impl Shared {
                         .with(fleet::cred::Op::Call, |peer, key, request, stream| {
                             let at = fleet::cred_call::Placer { placements: &placements, member: member.as_deref() };
                             fleet::cred_call::serve_call(&at, broker.as_deref(), peer, key, request, stream, log);
+                        })
+                        .with(fleet::cred::Op::Lfs, |peer, key, request, stream| {
+                            let at = fleet::cred_call::Placer { placements: &placements, member: member.as_deref() };
+                            fleet::cred_call::serve_lfs(&at, broker.as_deref(), peer, key, request, stream, log);
+                        })
+                        .with(fleet::cred::Op::Wait, |peer, key, request, stream| {
+                            let at = fleet::cred_call::Placer { placements: &placements, member: member.as_deref() };
+                            fleet::cred_call::serve_wait(&at, broker.as_deref(), peer, key, request, stream, log);
                         })
                         .with(fleet::cred::Op::Open, |peer, key, request, stream| {
                             let at = fleet::cred_call::Placer { placements: &placements, member: member.as_deref() };
@@ -4013,6 +4023,56 @@ pub(crate) mod tests {
         assert!(verbs::Peer::hung_up(&peer, Duration::ZERO), "a fleet stream isn't the drain's: the drain itself ends the wait");
         assert!(!left.get(), "not taken for the opener leaving");
         assert!(endpoint_open::Wake::gone(&mut wake));
+    }
+
+    #[test]
+    fn a_dropped_placements_kept_answers_are_forgotten_with_it() {
+        use crate::credentials::answers;
+        use fleet::placements::{self, Ended, Entry};
+        let store = scratch("placement-answers");
+        let s = Shared::new(v(1), store.join("inbox.json"), store.join("state.toml"), fake_join());
+        let entry = |id: &str| Entry {
+            id: id.into(),
+            machine: "box".into(),
+            instance: String::new(),
+            sandbox: "web".into(),
+            root: store.join("cfg"),
+            profile: None,
+            moved: None,
+            remotes: Default::default(),
+            github: Vec::new(),
+            claims: Vec::new(),
+            lfs: None,
+            sent: None,
+        };
+        let (failed, kept) = (entry("P-000000000001"), entry("P-000000000002"));
+        placements::update(&placements::path_next_to(&s.state), |all| {
+            placements::record(all, failed.clone());
+            placements::record(all, kept.clone());
+        })
+        .unwrap();
+        let remembered = |n: u8, instance_id: &str| answers::Remembered {
+            id: format!("R-00000000000{n}"),
+            instance_id: instance_id.into(),
+            instance: format!("box/{instance_id}"),
+            credential: "gh".into(),
+            scope: "pr.write".into(),
+            repo: None,
+            presence: None,
+            answer: answers::Kind::Instance,
+            at: "2026-01-01T00:00:00Z".into(),
+        };
+        answers::update(&answers::path(&store), |a| {
+            answers::record(a, remembered(1, &failed.id));
+            answers::record(a, remembered(2, &kept.id));
+        })
+        .unwrap();
+        settle_placement(&s, Ended::NoInstance, &failed);
+        let left: Vec<String> = answers::load(&answers::path(&store)).unwrap().answers.into_iter().map(|a| a.instance_id).collect();
+        assert_eq!(left, [kept.id.as_str()], "the failed run's entry dropped, its answers with it");
+        settle_placement(&s, Ended::Unsettled, &kept);
+        assert_eq!(answers::load(&answers::path(&store)).unwrap().answers.len(), 1, "a pending entry keeps its answers");
+        let _ = std::fs::remove_dir_all(&store);
     }
 
     #[test]

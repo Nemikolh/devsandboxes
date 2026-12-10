@@ -65,9 +65,9 @@ is frozen: no new work on it.
   instance's: on the member that placed it), under per-sandbox policy.
   Built locally: sentry (with its org fence), gh and git, and permission
   requests for asked scopes and `presence` calls; a placed instance's
-  claims wired, its logins, credentialed calls and WebSockets served by
-  the member that placed it. Next: the rest of `CRED` for placed
-  instances, its LFS transfers and `devsbd access wait` (step 1; then the
+  claims wired, its logins, credentialed calls, WebSockets, LFS
+  transfers and `devsbd access wait`s served by the member that placed
+  it. Next: the rest of `CRED` for placed instances (step 1; then the
   live config drops its gh and sentry mounts), presence on git pushes
   (step 2).
   → [plan](plans/active/credentials.md)
@@ -767,12 +767,13 @@ is frozen: no new work on it.
   another member, claims are wired and checked by the member that placed
   it over `CRED` (each `granted` or `none`), and its brokered logins
   (exchanges, refreshes, device logins, authorize opens) and its calls
-  carrying a `granted` claim's phantom (its WebSocket sessions included)
-  are served there, but an LFS batch with that credential is refused as
-  not supported yet, and `devsbd access wait` doesn't reach the placer's
-  asks ([credentials](plans/active/credentials.md) step 1). A call
-  relayed there closes its connection to the worker's broker after its
-  answer. Its kept *this instance* answers on the placer are forgotten
+  carrying a `granted` claim's phantom (its WebSocket sessions and LFS
+  batches included), its LFS transfers and its `devsbd access wait`s
+  are served there. A call or LFS transfer relayed there closes its
+  connection to the worker's broker after its answer. A relayed LFS
+  transfer's body gets 2 h of reading time in all
+  (`placed::LFS_BODY_DEADLINE`): an object that takes longer to upload
+  over the link is cut with a `408`. Its kept *this instance* answers on the placer are forgotten
   only with its placement entry (a failed run, an `rm` typed on the
   placer): an instance removed on the worker, or left pending, keeps
   its entry and its answers there. A wiring sent again from the worker's daemon that the placer refuses
@@ -808,8 +809,9 @@ is frozen: no new work on it.
   client), and a push refused for its scope or fence is a `403` at
   `info/refs` with the reason as text, never a per-ref `report-status`.
   LFS transfer handles live in the
-  daemon's memory: a daemon restart between a batch and its transfers
-  answers them 404, and git-lfs must be run again; an injected batch
+  daemon's memory (a placed instance's in its placer's): a daemon restart
+  between a batch and its transfers answers them 404, and git-lfs must
+  be run again; an injected batch
   response that isn't JSON or is over the rewrite bound passes with its
   actions' headers (only the injected token masked); transfer adapters
   other than `basic` (tus, ssh) aren't rewritten. No token and registration

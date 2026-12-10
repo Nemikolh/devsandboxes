@@ -740,6 +740,48 @@ body's total reading time.
   `broker::serve::Service::request`, `broker::serve::Service::relay`,
   `broker::placed::send_body`, `serve::fleet::cred_call::claim_upstream`
 
+## Placed LFS handles and waits on the placer
+
+A placed instance's LFS handles are its placer's: the placer rewrites
+an injected batch into its own store, owned by the placement, the
+actions pointed at the instance's LFS listener on the worker, and the
+worker relays every request on that listener over `CRED`'s `lfs`. A
+claim pinning `lfs` is wired only with that listener, and a batch that
+would be injected for an instance without one is refused. A relayed
+transfer's body gets 2 h of reading in all and 30 s per read, not a
+call's 10 min. Its `devsbd access wait` is relayed over `CRED`'s `wait`
+to the placer's asks, at most 8 at once per placement; the worker
+answers a placer it can't reach, or one refusing retryable, `no-host`,
+not `pending`; a refusal `denied`; a record naming no placer `failed`.
+
+- Why: an action's header holds the batch's credential or a storage
+  signature, so it stays where the credential is; the sandbox reaches
+  only its own listener, so the handle's href names the worker's port,
+  and without one the actions would reach the sandbox headers and all.
+  An LFS object has no size bound, so a call's deadline would cut a
+  large one on a slow link; the per-read wait still ends a stalled
+  body, and the per-instance relay cap bounds how many streams a
+  sandbox holds. The ask lives on the placer, so only there can a wait
+  see its answer; a wait holds a link stream for minutes, hence its own
+  cap. `pending` means "the timeout passed unanswered" and carries no
+  reason, while `no-host` (`EX_TEMPFAIL`) says to retry and prints why;
+  `denied` (`EX_NOPERM`) is a refusal retrying won't change, and
+  `failed` a record that can't reach any placer, which no retry fixes.
+- Rejected: handing the actions' storage hosts to the worker to call
+  (their headers would leave the placer); reading LFS handles on the
+  worker and asking the placer per handle (two stores to keep in step);
+  passing a batch's actions through unrewritten when no listener was
+  wired (the storage headers would reach the sandbox); a deadline
+  proportional to the object's size (a chunked upload names none); no
+  whole-transfer deadline (a body trickled under the per-read wait
+  would hold a link stream indefinitely); answering a wait with its
+  placer down `pending` (an agent would read a timeout and retry the
+  call, which the placer can't answer either).
+- Code: `broker::serve::Service::lfs_request`, `broker::policy::no_lfs_listener`,
+  `broker::placed::LFS_BODY_DEADLINE`, `serve::fleet::wiring::matched`,
+  `serve::fleet::cred_call::lfs`, `serve::fleet::cred_call::wait_on_placer`,
+  `serve::fleet::cred_call::MAX_WAITS_PER_PLACEMENT`
+
 ## Device login only from a sandbox
 
 A provider whose client's browser login isn't brokered pins that

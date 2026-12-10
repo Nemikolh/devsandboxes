@@ -85,7 +85,11 @@
 //! by [`access_exit_code`]: an answer (`once`, `instance`, `always`, `deny`),
 //! `pending` (the timeout passed unanswered) or `unknown` (no such request
 //! for this instance, or it expired: another instance's request reads the
-//! same as none).
+//! same as none). For an instance another member placed, the host relays
+//! the wait to that member and answers itself `no-host` when it can't
+//! reach it (or that member asks to retry), `denied` when that member
+//! refuses the wait, and `failed` when the instance names no member to
+//! ask.
 //!
 //! ```text
 //! {"kind":"ping"}
@@ -363,7 +367,9 @@ pub enum Status {
     Denied,
     /// The operation ran and failed (or its target doesn't exist).
     Failed,
-    /// No host is serving control; answered by the daemon, never the host.
+    /// No host is serving control, answered by the daemon; or, to an
+    /// `access-wait`, the member that placed the instance can't be reached,
+    /// answered by the host.
     NoHost,
     /// Malformed request: missing field, bad key, unexpected field for the op.
     Usage,

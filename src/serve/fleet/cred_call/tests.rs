@@ -131,6 +131,155 @@ fn the_record_is_the_placements_claims_profile_fence_and_root_under_its_id() {
     let [c] = &r.claims[..] else { panic!("{:?}", r.claims) };
     assert_eq!((c.kind.as_str(), c.phantom.as_str(), c.builtin, c.state), ("anthropic", PHANTOM, true, None));
     assert_eq!(c.claim, crate::credentials::builtin::by_kind("anthropic").unwrap().canonical());
+    assert_eq!(r.intercept, None, "no LFS listener");
+    let r = record(&Entry { lfs: Some(29002), ..e.clone() });
+    assert_eq!(r.intercept.and_then(|i| i.lfs), Some(29002), "the worker's LFS listener, its handles' port");
+}
+
+fn lfs_of(id: &str, port: u16) -> Request {
+    LfsFields { port }.request(id)
+}
+
+#[test]
+fn an_lfs_stream_is_taken_only_on_the_placements_listener_from_its_machine_once_settled() {
+    let lap = Lap::new("lfs");
+    placements::update(&lap.placements, |all| all.iter_mut().for_each(|e| e.lfs = Some(29002))).unwrap();
+    let (placed, port) = lfs(&lap.at(), &key(3), box_key, &lfs_of(&lap.id, 29002)).unwrap();
+    assert_eq!((placed.caller().instance.as_str(), placed.caller().instance_id.as_str(), port), ("box/web-2", lap.id.as_str(), 29002));
+    let why = |asking: PublicKey, req: &Request| lfs(&lap.at(), &asking, box_key, req).err().unwrap();
+    assert_eq!(why(key(3), &lfs_of(&lap.id, 29003)), format!("port 29003 is no LFS listener of `{}`", lap.id));
+    assert_eq!(why(key(4), &lfs_of(&lap.id, 29002)), format!("`{}` isn't placed on the member asking", lap.id));
+    assert!(why(key(3), &lfs_of(&lap.pending, 29002)).contains("isn't settled"));
+    let bare = Request { op: "lfs".into(), placement: lap.id.clone(), fields: Default::default() };
+    assert_eq!(why(key(3), &bare), "bad lfs request: missing field `port`");
+    placements::update(&lap.placements, |all| all[0].lfs = None).unwrap();
+    assert_eq!(why(key(3), &lfs_of(&lap.id, 29002)), format!("port 29002 is no LFS listener of `{}`", lap.id));
+}
+
+fn wait_of(id: &str, request: &str, timeout: Option<u64>) -> Request {
+    WaitFields { id: request.into(), timeout }.request(id)
+}
+
+#[test]
+fn a_wait_is_taken_for_a_request_id_from_the_placements_machine_once_settled() {
+    let lap = Lap::new("wait-authorize");
+    let r = "R-0123456789AB";
+    let (id, wait) = wait(&lap.at(), &key(3), box_key, &wait_of(&lap.id, r, Some(7))).unwrap();
+    assert_eq!(id, lap.id, "waited on under the placement id");
+    assert_eq!((wait.op, wait.id.as_deref(), wait.timeout), (control::Op::AccessWait, Some(r), Some(7)));
+    let why = |asking: PublicKey, req: &Request| super::wait(&lap.at(), &asking, box_key, req).err().unwrap();
+    assert_eq!(why(key(3), &wait_of(&lap.id, "nope", None)), "bad request id `nope`");
+    assert_eq!(why(key(4), &wait_of(&lap.id, r, None)), format!("`{}` isn't placed on the member asking", lap.id));
+    assert!(why(key(3), &wait_of(&lap.pending, r, None)).contains("isn't settled"));
+    assert_eq!(why(key(3), &wait_of("P-0000000000ZZ", r, None)), "this member placed no `P-0000000000ZZ`");
+}
+
+fn raised(asks: &Registry, instance_id: &str, scope: &str) -> String {
+    let ask = asks::Ask {
+        key: asks::AskKey { instance_id: instance_id.into(), credential: "gh".into(), scope: scope.into(), repo: None, presence: None },
+        instance: "box/web-2".into(),
+        sandbox: "web".into(),
+        kind: "github".into(),
+        method: "POST".into(),
+        route: "/".into(),
+        hold: Duration::ZERO,
+        login: None,
+    };
+    let ticket = asks.ask(&ask).unwrap();
+    let id = ticket.id().to_string();
+    asks.wait(ticket);
+    id
+}
+
+fn waited(lap: &Lap, broker: &Arc<Service>, req: Request) -> Result<String, cred::Answer> {
+    let (p, m, b, sent) = (lap.placements.clone(), member_of(lap), Arc::clone(broker), req.clone());
+    let log: fn(&str) = |_| {};
+    let (origin, ours) = Stream::pair().unwrap();
+    let t = std::thread::spawn(move || {
+        cred::read_line(&mut &ours, "CRED request").unwrap();
+        serve_wait(&Placer { placements: &p, member: Some(&m) }, Some(&b), &peer(Some(key(3))), key(3), sent, ours, log)
+    });
+    let answer = cred::request(&origin, &req).unwrap();
+    let mut out = Vec::new();
+    if answer.ok {
+        relay_wait(&origin, "lap", &mut out);
+    }
+    drop(origin);
+    t.join().unwrap();
+    match answer.ok {
+        true => Ok(String::from_utf8(out).unwrap()),
+        false => Err(answer),
+    }
+}
+
+fn placer_broker(lap: &Lap) -> Arc<Service> {
+    Arc::new(Service::new(lap.dir.join("state.toml"), Err("none".into())).unwrap())
+}
+
+#[test]
+fn a_relayed_wait_reads_the_placements_requests_answered_or_not() {
+    let lap = Lap::new("wait");
+    let broker = placer_broker(&lap);
+    let asks = broker.asks();
+    let (once, denied, open, other) = (raised(asks, &lap.id, "a"), raised(asks, &lap.id, "b"), raised(asks, &lap.id, "c"), raised(asks, "local-id", "a"));
+    asks.answer(&once, asks::Answer::Once).unwrap();
+    asks.answer(&other, asks::Answer::Once).unwrap();
+    asks.decide(&denied, asks::Answer::Deny, None).unwrap();
+    let wait = |request: &str| waited(&lap, &broker, wait_of(&lap.id, request, Some(0))).unwrap();
+    assert_eq!(wait(&once), "status ok\nbody once\n");
+    assert_eq!(wait(&denied), "status ok\nbody deny\n");
+    assert_eq!(wait(&open), "status ok\nbody pending\n", "the timeout passed");
+    assert_eq!(wait(&other), "status ok\nbody unknown\n", "a request of another instance on the placer");
+    assert_eq!(wait("R-0123456789AB"), "status ok\nbody unknown\n");
+
+    let (answering, answered) = (Arc::clone(asks), open.clone());
+    let answer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        answering.decide(&answered, asks::Answer::Instance, None).unwrap();
+    });
+    assert_eq!(waited(&lap, &broker, wait_of(&lap.id, &open, Some(10))).unwrap(), "status ok\nbody instance\n", "held until answered");
+    answer.join().unwrap();
+}
+
+#[test]
+fn a_placements_waits_are_capped_and_past_the_cap_refused_retryable() {
+    let lap = Lap::new("wait-cap");
+    let broker = placer_broker(&lap);
+    let request = raised(broker.asks(), &lap.id, "a");
+    let held: Vec<_> = (0..MAX_WAITS_PER_PLACEMENT).map(|_| broker.wait_slot(&lap.id, MAX_WAITS_PER_PLACEMENT).unwrap()).collect();
+    let refused = waited(&lap, &broker, wait_of(&lap.id, &request, Some(0))).unwrap_err();
+    assert_eq!(refused, cred::Answer::retryable(format!("`{}` already has 8 waits held here: wait again once one ends", lap.id)));
+    assert!(broker.wait_slot("P-0000000000ZZ", MAX_WAITS_PER_PLACEMENT).is_some(), "per placement");
+    drop(held);
+    assert_eq!(waited(&lap, &broker, wait_of(&lap.id, &request, Some(0))).unwrap(), "status ok\nbody pending\n");
+}
+
+#[test]
+fn a_relayed_waits_pings_pass_and_a_cut_or_a_bad_answer_is_no_host() {
+    let relayed = |bytes: &'static [u8]| {
+        let (origin, placer) = Stream::pair().unwrap();
+        (&placer).write_all(bytes).unwrap();
+        drop(placer);
+        let mut out = Vec::new();
+        relay_wait(&origin, "lap", &mut out);
+        String::from_utf8(out).unwrap()
+    };
+    let ping = format!("{}\n", control::FOLLOW_PING_LINE);
+    assert_eq!(relayed(b"{\"kind\":\"ping\"}\n{\"kind\":\"ping\"}\nstatus ok\nbody once\n"), format!("{ping}{ping}status ok\nbody once\n"));
+    let cut = relayed(b"{\"kind\":\"ping\"}\n");
+    assert_eq!(cut, format!("{ping}status no-host\nbody the member `lap`, which placed this sandbox, cut the wait: the stream ended before its response\n"));
+    let bad = relayed(b"status maybe\nbody x\n");
+    assert!(bad.starts_with("status no-host\nbody the member `lap`, which placed this sandbox, cut the wait: a bad response: "), "{bad}");
+}
+
+#[test]
+fn a_wait_before_the_broker_is_up_is_a_retryable_refusal() {
+    let lap = Lap::new("wait-early");
+    let log: fn(&str) = |_| {};
+    let (p, req) = (lap.placements.clone(), wait_of(&lap.id, "R-0123456789AB", None));
+    let sent = req.clone();
+    let answer = served(move |s| serve_wait(&Placer { placements: &p, member: None }, None, &peer(Some(key(3))), key(3), sent, s, log), &req);
+    assert_eq!(answer, cred::Answer::retryable(NO_BROKER));
 }
 
 #[test]
@@ -251,7 +400,7 @@ fn the_worker_cant_relay_or_open_without_its_placer() {
     std::fs::create_dir_all(&own).unwrap();
     inst.config_dir = Some(own);
     let relayed = relay(data.clone(), d.join("sockets"));
-    let unreachable = |inst: &Instance| match relayed(inst, "platform.claude.com") {
+    let unreachable = |inst: &Instance| match relayed(inst, To::Call("platform.claude.com")) {
         Err(Unrelayed::Unreachable(why)) => why,
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("relayed"),
@@ -277,13 +426,116 @@ fn the_worker_cant_relay_or_open_without_its_placer() {
         }
     });
     assert_eq!(unreachable(&inst), format!("the member `lap`: {NO_BROKER}"), "a broker not up yet: retried as a placer down");
-    match relayed(&inst, "platform.claude.com") {
+    match relayed(&inst, To::Call("platform.claude.com")) {
         Err(Unrelayed::Refused(why)) => assert_eq!(why, "no"),
         other => panic!("{:?}", other.err()),
     }
     inst.placement = None;
     assert_eq!(unreachable(&inst), "the instance carries no placement id");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_wait_whose_placer_cant_be_reached_or_refuses_is_no_host_or_denied() {
+    let d = scratch("worker-wait");
+    let (data, sockets) = (d.join("data"), d.join("sockets"));
+    let lap = Lap::new("worker-wait-lap");
+    let cfg = data.join("fleet/lap/roots/0123456789abcdef/cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let inst = Instance { placement: Some(lap.id.clone()), config_dir: Some(cfg), ..record(&lap.entries()[0]) };
+    let wait_as = |inst: &Instance, req: &str| {
+        let mut out = Vec::new();
+        wait_on_placer(&data, &sockets, inst, &control::decode_request(req).unwrap(), &mut out);
+        control::decode_response(&String::from_utf8(out).unwrap()).unwrap()
+    };
+    let wait = |req: &str| wait_as(&inst, req);
+    std::fs::create_dir_all(d.join("own")).unwrap();
+    let unplaced = Instance { config_dir: Some(d.join("own")), ..inst.clone() };
+    let r = wait_as(&unplaced, "op access-wait\nid R-0123456789AB\n");
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (Status::Failed, "its config isn't in the fleet root of the member that placed it"),
+        "no placer to retry against: failed, not no-host"
+    );
+    assert_eq!(wait_as(&Instance { placement: None, ..inst.clone() }, "op access-wait\nid R-0123456789AB\n").status, Status::Failed);
+    let r = wait("op access-wait\nid R-0123456789AB\n");
+    assert_eq!(r.status, Status::NoHost, "{r:?}");
+    assert!(r.body.starts_with("the member `lap`, which placed this sandbox, can't be reached: cannot reach the member `lap`"), "{r:?}");
+    let r = wait("op access-wait\nid nope\n");
+    assert_eq!((r.status, r.body.as_str()), (Status::Usage, "bad request id `nope`"), "checked before the placer is asked");
+
+    std::fs::create_dir_all(&sockets).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(crate::serve::endpoint::fleet_socket(&sockets, "lap")).unwrap();
+    let seen: Arc<Mutex<Vec<Request>>> = Arc::default();
+    let into = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for (stream, answer) in listener.incoming().zip([cred::Answer::retryable(NO_BROKER), cred::Answer::refused("no")]) {
+            let mut stream = stream.unwrap();
+            let mut channel = [0u8; 1];
+            stream.read_exact(&mut channel).unwrap();
+            into.lock().unwrap().push(Request::parse(&cred::read_line(&mut stream, "CRED request").unwrap()).unwrap());
+            cred::refused_with(stream, &answer);
+        }
+    });
+    let r = wait("op access-wait\nid R-0123456789AB\ntimeout 900\n");
+    assert_eq!((r.status, r.body), (Status::NoHost, format!("the member `lap`, which placed this sandbox, can't be reached: {NO_BROKER}")));
+    let r = wait("op access-wait\nid R-0123456789AB\n");
+    assert_eq!((r.status, r.body.as_str()), (Status::Denied, "the member `lap`, which placed this sandbox, refused the wait: no"));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0], wait_of(&lap.id, "R-0123456789AB", Some(control::MAX_WAIT)), "the placement id, the timeout capped");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_placed_access_wait_crosses_a_real_link_to_the_placers_asks() {
+    use crate::serve::fleet::dialer::tests::{Pair, connected, wait_for};
+    let slot: Arc<Mutex<Option<Arc<Service>>>> = Arc::default();
+    let into = Arc::clone(&slot);
+    let pair = Pair::build(
+        "cred-call-access-wait",
+        Vec::new(),
+        |_| {},
+        move |l| {
+            let service = Arc::new(Service::new(l.state.clone().unwrap(), Err("no upstream in this test".into())).unwrap());
+            *into.lock().unwrap() = Some(Arc::clone(&service));
+            l.broker = Some(service);
+        },
+        |k, l| {
+            crate::serve::fleet::membership_api::test_support::fleet_of("box", &[("lap", l), ("box", k)]);
+        },
+    );
+    let broker = slot.lock().unwrap().clone().unwrap();
+    pair.wait_box("box connected", connected);
+    let lap = crate::serve::endpoint::fleet_socket(&pair.k_dir, "lap");
+    wait_for("lap's link socket on K", Duration::from_secs(10), || lap.exists());
+
+    let l_data = pair.base.join("l-data");
+    let root = pair.base.join("l-root");
+    let id = placements::fresh_id().unwrap();
+    let placed = entry(&id, "web-2", &root, vec![builtin("anthropic", PHANTOM, &[])]);
+    placements::update(&l_data.join("placements.json"), |all| placements::record(all, placed.clone())).unwrap();
+    let request = raised(broker.asks(), &id, "pr.write");
+    let local = raised(broker.asks(), "id-w", "pr.write");
+
+    let k_data = pair.base.join("k-data");
+    let cfg = k_data.join("fleet/lap/roots/0123456789abcdef/cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let inst = Instance { placement: Some(id.clone()), config_dir: Some(cfg), ..record(&placed) };
+    let wait = |request: &str| {
+        let mut out = Vec::new();
+        let req = control::decode_request(&format!("op access-wait\nid {request}\ntimeout 10\n")).unwrap();
+        wait_on_placer(&k_data, &pair.k_dir, &inst, &req, &mut out);
+        String::from_utf8(out).unwrap()
+    };
+    let (answering, answered) = (Arc::clone(&broker), request.clone());
+    let answer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        answering.asks().decide(&answered, asks::Answer::Once, None).unwrap();
+    });
+    assert_eq!(wait(&request), "status ok\nbody once\n", "held on the placer until answered there");
+    answer.join().unwrap();
+    assert_eq!(wait(&local), "status ok\nbody unknown\n", "the placer's own instance's request isn't the placement's");
+    pair.finish();
 }
 
 #[test]
@@ -342,7 +594,7 @@ fn a_relayed_refresh_and_an_authorize_open_cross_a_real_link_to_the_placer() {
         body.len()
     );
     let relayed = relay(k_data.clone(), pair.k_dir.clone());
-    let stream = relayed(&inst, "platform.claude.com").unwrap_or_else(|e| panic!("{e:?}"));
+    let stream = relayed(&inst, To::Call("platform.claude.com")).unwrap_or_else(|e| panic!("{e:?}"));
     (&stream).write_all(request.as_bytes()).unwrap();
     stream.shutdown(std::net::Shutdown::Write).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -356,7 +608,7 @@ fn a_relayed_refresh_and_an_authorize_open_cross_a_real_link_to_the_placer() {
     assert!(logged.contains("\"instance\":\"box/web-2\"") && logged.contains(&format!("\"instance_id\":\"{id}\"")), "{logged}");
 
     let other = Instance { placement: Some("P-0000000000ZZ".into()), ..inst.clone() };
-    match relayed(&other, "platform.claude.com") {
+    match relayed(&other, To::Call("platform.claude.com")) {
         Err(Unrelayed::Refused(why)) => assert_eq!(why, "this member placed no `P-0000000000ZZ`"),
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("relayed"),
@@ -417,7 +669,7 @@ fn a_credentialed_call_crosses_a_real_link_and_is_injected_on_the_placer() {
     let cfg = k_data.join("fleet/lap/roots/0123456789abcdef/cfg");
     std::fs::create_dir_all(&cfg).unwrap();
     let inst = Instance { placement: Some(id.clone()), config_dir: Some(cfg), ..record(&placed) };
-    let stream = relay(k_data, pair.k_dir.clone())(&inst, "api.anthropic.com").unwrap_or_else(|e| panic!("{e:?}"));
+    let stream = relay(k_data, pair.k_dir.clone())(&inst, To::Call("api.anthropic.com")).unwrap_or_else(|e| panic!("{e:?}"));
     let request = format!(
         "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {PHANTOM}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
     );
@@ -479,7 +731,7 @@ fn a_placed_websocket_session_crosses_a_real_link_both_ways_after_its_101() {
     let cfg = k_data.join("fleet/lap/roots/0123456789abcdef/cfg");
     std::fs::create_dir_all(&cfg).unwrap();
     let inst = Instance { placement: Some(id.clone()), config_dir: Some(cfg), ..record(&placed) };
-    let stream = relay(k_data, pair.k_dir.clone())(&inst, "chatgpt.com").unwrap_or_else(|e| panic!("{e:?}"));
+    let stream = relay(k_data, pair.k_dir.clone())(&inst, To::Call("chatgpt.com")).unwrap_or_else(|e| panic!("{e:?}"));
     let request = format!("GET {WS_PATH} HTTP/1.1\r\nHost: chatgpt.com\r\n{}\r\n", handshake(CODEX));
     (&stream).write_all(request.as_bytes()).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();

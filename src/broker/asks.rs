@@ -795,7 +795,7 @@ pub fn serve_wait(asks: Option<&Registry>, instance_id: &str, req: &control::Req
     let _ = out.write_all(control::encode_response(&resp).as_bytes());
 }
 
-fn wait_params(req: &control::Request) -> Result<(&str, Duration), String> {
+pub fn wait_params(req: &control::Request) -> Result<(&str, Duration), String> {
     let Some(id) = req.id.as_deref() else { return Err("`access-wait` needs `id`".into()) };
     if !control::valid_request_id(id) {
         return Err(format!("bad request id `{id}`"));

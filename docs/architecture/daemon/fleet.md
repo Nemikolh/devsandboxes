@@ -3664,8 +3664,8 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   (`Request::fields`).
 - **The answer** is one line, `cred::Answer`: `{"ok": true}`, then the
   op's own bytes, or `{"ok": false, "why": <reason>}`, then the close; a
-  refusal for a passing state of the answering end (`call` and `open`
-  before its broker is up) adds `"retry": true` (`Answer::retryable`), so
+  refusal for a passing state of the answering end (`call`, `lfs`,
+  `open` and `wait` before its broker is up) adds `"retry": true` (`Answer::retryable`), so
   the opener may send it again.
   Each line is at most `cred::LINE_LIMIT` (64 KiB, newline included),
   read byte by byte (`cred::read_line`) so the bytes after it stay
@@ -3682,8 +3682,7 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   `state`, `call`, `open`, `lfs`, `wait`: `unknown op`) and an op
   without a handler in the `cred::Handlers` it serves with (`not
   served`); each refusal is logged (`fleet: refused a CRED <op> from
-  <peer>: <why>`). The daemon's `Handlers` serves `wire`, `state`,
-  `call` and `open` (below); every other op is `not served`.
+  <peer>: <why>`). The daemon's `Handlers` serves every op (below).
 - **The opener**: `cred::open` reaches the member through
   `fleet::route::connect` for `CRED` (its link socket, else its route
   socket), `cred::request` writes the request (refusing one over the cap
@@ -3711,7 +3710,8 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
     features there wire a claim of that kind that isn't base-URL, with
     the same canonical claim (for a built-in, the one this devsandbox
     ships), the same features, and only phantom file templates one of
-    them writes. Its phantom and minted phantoms must be minted for that
+    them writes; a claim pinning `lfs` also needs the request's LFS
+    listener. Its phantom and minted phantoms must be minted for that
     claim (`instance::minted_by` over `instance::phantom_head`, its
     declared prefix passing `claim::check_prefix`), minted only for
     `wiring::MINTED_KINDS` (`refresh_token`, `id_token`), and in use by no
@@ -3840,6 +3840,36 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   claims, `cred_call::record`, and a login's minted phantoms written to
   the entry's claim, `Placed::mint`). The worker reads no more than one
   answer per stream.
+- **`lfs`** (`fleet::cred_call`): one request on a placed instance's LFS
+  listener, whose handles the placer keeps
+  ([git](../credentials/git.md#lfs)). The worker's broker sends
+  `cred_call::LfsFields` (the listener's port) and the request as for
+  `call`, under the same per-instance cap, its body given
+  `placed::LFS_BODY_DEADLINE` (2 h) of reading in all and
+  `placed::PLACER_WAIT` per read on each end. The placer
+  (`cred_call::serve_lfs`, `cred_call::lfs`) refuses what `call` refuses
+  (but the upstream) and a port that isn't the entry's `lfs` (the one
+  `wire` sent), and its broker serves the request
+  (`Service::serve_placed`) from its LFS store against the same
+  placement records.
+- **`wait`** (`fleet::cred_call`): a placed instance's `devsbd access
+  wait` ([broker](../credentials/broker.md#permission-requests)). The
+  worker's bridge (its `access-wait` handler for a record with
+  `Instance::placement`, `cred_call::wait_on_placer`) checks the control
+  request (`asks::wait_params`) and sends `cred_call::WaitFields` (the
+  request id, the timeout capped at `control::MAX_WAIT`). The placer
+  (`cred_call::serve_wait`, `cred_call::wait`) refuses what `call`
+  refuses (but the upstream), a bad request id and, retryable, a
+  placement already holding `cred_call::MAX_WAITS_PER_PLACEMENT` (8)
+  waits (`Service::wait_slot`), else answers `{"ok": true}` and runs `asks::serve_wait` with the placement id as the
+  instance's: its ping lines, then one control response, each write
+  within `control::FOLLOW_SILENCE`. The worker passes the pings to the
+  container as they come and the response once decoded
+  (`cred_call::relay_wait`, each read within `FOLLOW_SILENCE`); a placer
+  it can't reach, a retryable refusal, or a stream that ends before a
+  response that decodes is a `no-host` response naming the member (exit
+  75 in the container), any other refusal `denied` (77) with why, and a
+  record naming no placer (`packages::placer`) `failed` (1).
 - **`open`** (`fleet::cred_call`): a placed instance's URL on one of its
   claims' authorize endpoints, from the worker's opener
   (`cred_call::open_on_placer`, through `open::prepare`), as

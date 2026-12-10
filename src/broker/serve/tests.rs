@@ -1530,18 +1530,32 @@ fn placer(tag: &str, port: u16) -> (Rig, Arc<Placing>) {
 }
 
 fn in_process(placer: Arc<Service>, placing: Arc<Placing>) -> placed::Relay {
-    Arc::new(move |_, upstream| {
+    Arc::new(move |_, to| {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        let (service, placing, upstream) = (placer.clone(), placing.clone(), upstream.to_string());
-        thread::spawn(move || service.serve_placed(&*placing, &upstream, theirs));
+        let (service, placing) = (placer.clone(), placing.clone());
+        let to = match to {
+            placed::To::Call(upstream) => Ok(upstream.to_string()),
+            placed::To::Lfs(port) => Err(port),
+        };
+        thread::spawn(move || match &to {
+            Ok(upstream) => service.serve_placed(&*placing, placed::To::Call(upstream), theirs),
+            Err(port) => service.serve_placed(&*placing, placed::To::Lfs(*port), theirs),
+        });
         Ok(ours)
     })
 }
 
+fn relayed_to(to: placed::To<'_>) -> String {
+    match to {
+        placed::To::Call(upstream) => upstream.to_string(),
+        placed::To::Lfs(port) => format!("lfs:{port}"),
+    }
+}
+
 fn recording(answer: &'static [u8], into: Relayed) -> placed::Relay {
-    Arc::new(move |inst, upstream| {
+    Arc::new(move |inst, to| {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        let (into, placement, upstream) = (into.clone(), inst.placement.clone().unwrap(), upstream.to_string());
+        let (into, placement, upstream) = (into.clone(), inst.placement.clone().unwrap(), relayed_to(to));
         thread::spawn(move || {
             let mut got = Vec::new();
             let _ = (&theirs).read_to_end(&mut got);
@@ -1558,7 +1572,7 @@ fn served_placed(placer: &Rig, placing: &Arc<Placing>, upstream: &str, request: 
     (&ours).write_all(request).unwrap();
     ours.shutdown(std::net::Shutdown::Write).unwrap();
     let (service, placing, upstream) = (placer.service.clone(), placing.clone(), upstream.to_string());
-    thread::spawn(move || service.serve_placed(&*placing, &upstream, theirs));
+    thread::spawn(move || service.serve_placed(&*placing, placed::To::Call(&upstream), theirs));
     Client { host: String::new(), reader: BufReader::new(Box::new(ours)) }.read()
 }
 
@@ -1869,22 +1883,14 @@ fn the_placer_injects_masks_fences_and_logs_a_placed_call_as_the_placements() {
         "the command is the placer's: {text}"
     );
 
-    let batch = format!(
-        "POST /o/r.git/info/lfs/objects/batch HTTP/1.1\r\nHost: github.com\r\n{}Content-Type: application/vnd.git-lfs+json\r\n\
-         Content-Length: 2\r\nConnection: close\r\n\r\n{{}}",
-        git_basic(GH)
-    );
-    let a = served_placed(&placer, &placing, "github.com", batch.as_bytes());
-    assert_eq!(a.status, 403, "{a:?}");
-    assert!(String::from_utf8_lossy(&a.body).contains("an LFS batch with the credential of the member that placed this sandbox: not supported yet!"));
     assert_eq!(tool_calls(&seen).len(), 2);
 
-    let log = placer.log(4);
+    let log = placer.log(3);
     for l in &log {
         assert_eq!((l["instance"].as_str(), l["instance_id"].as_str()), (Some("box/web-2"), Some(PLACEMENT)), "{l}");
     }
     let verdicts: Vec<&str> = log.iter().map(|l| l["verdict"].as_str().unwrap()).collect();
-    assert_eq!(verdicts, ["allow", "outside", "refused", "refused"]);
+    assert_eq!(verdicts, ["allow", "outside", "refused"]);
     assert_eq!(log[0]["credential"], "github-work");
 }
 
@@ -1905,6 +1911,311 @@ fn a_placed_calls_ask_is_raised_on_the_placer_keyed_by_the_placement() {
     assert_eq!(tool_calls(&seen).len(), 1);
     let log = placer.log(1);
     assert_eq!((log[0]["instance_id"].as_str(), log[0]["decided"].as_str()), (Some(PLACEMENT), Some("once")), "{}", log[0]);
+}
+
+#[test]
+fn a_placed_instance_answer_is_kept_under_the_placement_and_holds_for_its_next_call() {
+    let (port, seen) = upstream_server(echo);
+    let (placer, placing) = github_placer("placer-kept", port);
+    placer.config("[sandbox.web]\nfolder = \".\"\n[sandbox.web.access.github]\nask = [\"repo.read\"]\n");
+    let service = placer.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        service.asks().decide(&r.id, asks::Answer::Instance, None).unwrap();
+    });
+    let fetch_o_r = fetch("o/r", "git-upload-pack");
+    assert_eq!(served_placed(&placer, &placing, "github.com", fetch_o_r.as_bytes()).status, 200);
+    approver.join().unwrap();
+    let data = placer.dir.join("data");
+    let kept = answers::load(&answers::path(&data)).unwrap().answers;
+    let [kept] = &kept[..] else { panic!("{kept:?}") };
+    assert_eq!((kept.instance_id.as_str(), kept.instance.as_str(), kept.answer), (PLACEMENT, "box/web-2", answers::Kind::Instance));
+    let a = served_placed(&placer, &placing, "github.com", fetch_o_r.as_bytes());
+    assert_eq!(a.status, 200, "the kept answer, no ask: {a:?}");
+    assert!(placer.service.asks().pending().is_empty());
+    assert_eq!(tool_calls(&seen).len(), 2);
+
+    answers::forget_instance(&data, PLACEMENT).unwrap();
+    assert!(answers::load(&answers::path(&data)).unwrap().answers.is_empty());
+    let service = placer.service.clone();
+    let drainer = thread::spawn(move || {
+        let id = first_pending(service.asks()).id;
+        service.asks().drain();
+        id
+    });
+    let a = served_placed(&placer, &placing, "github.com", fetch_o_r.as_bytes());
+    let id = drainer.join().unwrap();
+    assert_eq!(a.status, 403, "asked again once forgotten, released pending: {a:?}");
+    let text = String::from_utf8_lossy(&a.body).to_string();
+    assert!(
+        text.contains(&format!("(devsbd access wait {id}, then retry; on the member that placed this sandbox: devsandbox access approve {id})")),
+        "the pending `do` waits in the container, approves on the placer: {text}"
+    );
+}
+
+fn lfs_placer(tag: &str, api: u16, storage: u16) -> (Rig, Arc<Placing>) {
+    let claim = crate::credentials::home::tests::github();
+    let (authority, storage) = (format!("localhost:{api}"), format!("localhost:{storage}"));
+    let rig = Rig::with_service(tag, api, State::default(), intercept_home(&claim), "github-work", &claim, |s| {
+        s.with_private_host("github.com", &authority)
+            .with_private_host("api.github.com", &authority)
+            .with_private_host("storage.test", &storage)
+            .with_notify(|_, _| {})
+    });
+    let placing = Placing::of(&rig.dir.join("cfg"), &claim, GH);
+    {
+        let mut records = placing.records.lock().unwrap();
+        records[0].1.github_repos = vec!["o/r".into()];
+        with_lfs(&mut records[0].1);
+    }
+    (rig, placing)
+}
+
+fn lfs_worker(tag: &str, port: u16, relay: placed::Relay) -> Rig {
+    let rig = github_worker(tag, port, instance::ClaimState::Granted, Some(relay));
+    State::update_at(&rig.dir.join("data/state.toml"), |s| {
+        s.instances.values_mut().for_each(with_lfs);
+        Ok(())
+    })
+    .unwrap();
+    rig
+}
+
+fn big() -> Vec<u8> {
+    (0..4 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect()
+}
+
+fn big_storage(head: &str, body: &[u8]) -> Vec<u8> {
+    if !head.starts_with("GET ") {
+        return storage_echo(head, body);
+    }
+    let mut out = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", big().len()).into_bytes();
+    out.extend(big());
+    out
+}
+
+fn placement_owner() -> lfs::Owner {
+    lfs::Owner { instance: "box/web-2".into(), instance_id: PLACEMENT.into(), incarnation: Some(PLACEMENT.into()) }
+}
+
+#[test]
+fn a_placed_lfs_batch_is_rewritten_on_the_placer_and_its_transfers_go_there_through_the_workers_listener() {
+    let (api, api_seen) = upstream_server(lfs_api);
+    let (storage, storage_seen) = upstream_server(big_storage);
+    let (placer, placing) = lfs_placer("placer-lfs", api, storage);
+    let rig = lfs_worker("worker-lfs", api, in_process(placer.service.clone(), placing.clone()));
+
+    let a = git_client(&rig).call("POST", BATCH, &lfs_headers(), DOWNLOAD);
+    assert_eq!(a.status, 200, "{a:?}");
+    hides_storage(&String::from_utf8_lossy(&a.body));
+    let download = handle_path(&a.json()["objects"][0]["actions"]["download"]);
+    let real = String::from_utf8(crate::broker::redact::basic_auth(b"x-access-token", TOKEN.as_bytes())).unwrap();
+    assert!(api_seen.lock().unwrap()[0].0.contains(&format!("\r\nAuthorization: Basic {real}\r\n")), "injected on the placer");
+    {
+        let store = placer.service.lfs.lock().unwrap();
+        let found = store.get(download.trim_start_matches('/'), &placement_owner(), Instance::now());
+        assert!(matches!(found, lfs::Lookup::Found(_)), "owned by the placement");
+    }
+    assert_eq!(rig.service.lfs.lock().unwrap().len(), 0, "no handle on the worker");
+
+    let got = rig.lfs_listener(caller()).call("GET", &download, &git_basic(GH), b"");
+    assert_eq!(got.status, 200, "{}", got.head);
+    assert!(got.body == big(), "a {} byte object", got.body.len());
+    hides_storage(&got.head);
+    {
+        let seen = storage_seen.lock().unwrap();
+        let head = &seen[0].0;
+        assert!(head.starts_with(&format!("GET /obj/a?{SIG} HTTP/1.1\r\n")), "{head}");
+        assert!(head.contains(&format!("\r\nAuthorization: {STORAGE_AUTH}\r\n")) && !head.contains(GH), "the stored header, from the placer: {head}");
+    }
+
+    let a = git_client(&rig).call("POST", BATCH, &lfs_headers(), UPLOAD);
+    assert_eq!(a.status, 200, "{a:?}");
+    let upload = handle_path(&a.json()["objects"][0]["actions"]["upload"]);
+    let got = rig.lfs_listener(caller()).call("PUT", &upload, "", &big());
+    assert_eq!(got.status, 200, "{got:?}");
+    assert!(String::from_utf8_lossy(&got.body).ends_with(&format!(": {} bytes", big().len())), "{got:?}");
+    assert!(storage_seen.lock().unwrap().iter().any(|(h, b)| h.starts_with("PUT /up/a ") && *b == big()), "streamed whole");
+
+    let worker_log = rig.log(4);
+    let lfs: Vec<(&str, &str, u64)> = worker_log
+        .iter()
+        .filter(|l| l["route"] == "lfs")
+        .map(|l| (l["method"].as_str().unwrap(), l["verdict"].as_str().unwrap(), l["status"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(lfs, [("GET", "relayed", 200), ("PUT", "relayed", 200)]);
+    let placer_log = placer.log(4);
+    hides_storage(&serde_json::to_string(&placer_log).unwrap());
+    for route in ["lfs download", "lfs upload"] {
+        let l = placer_log.iter().find(|l| l["route"] == route).unwrap_or_else(|| panic!("{route}: {placer_log:?}"));
+        assert_eq!((l["instance"].as_str(), l["instance_id"].as_str(), l["credential"].as_str()), (Some("box/web-2"), Some(PLACEMENT), Some("github-work")));
+    }
+}
+
+#[test]
+fn a_placed_lfs_handle_is_refused_to_another_placement_and_unknown_to_the_worker() {
+    let (api, _) = upstream_server(lfs_api);
+    let (storage, storage_seen) = upstream_server(storage_echo);
+    let (placer, placing) = lfs_placer("placer-lfs-foreign", api, storage);
+    let rig = lfs_worker("worker-lfs-foreign", api, in_process(placer.service.clone(), placing.clone()));
+    let a = git_client(&rig).call("POST", BATCH, &lfs_headers(), DOWNLOAD);
+    let download = handle_path(&a.json()["objects"][0]["actions"]["download"]);
+
+    let mut inst = placing.records.lock().unwrap()[0].1.clone();
+    inst.instance_id = "P-0000000000ZZ".into();
+    inst.incarnation = Some("P-0000000000ZZ".into());
+    let other = Arc::new(Placing {
+        caller: Caller { instance: "box/web-3".into(), instance_id: "P-0000000000ZZ".into() },
+        records: Mutex::new(vec![("box/web-3".into(), inst)]),
+    });
+    let get = format!("GET {download} HTTP/1.1\r\nHost: 127.0.0.1:{LFS_PORT}\r\nConnection: close\r\n\r\n");
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    ours.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    (&ours).write_all(get.as_bytes()).unwrap();
+    let service = placer.service.clone();
+    thread::spawn(move || service.serve_placed(&*other, placed::To::Lfs(LFS_PORT), theirs));
+    let a = Client { host: String::new(), reader: BufReader::new(Box::new(ours)) }.read();
+    assert_eq!((a.status, a.json()["devsandbox"]["verdict"].as_str()), (403, Some("leak")), "another placement's handle: {a:?}");
+
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    ours.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    (&ours).write_all(get.replace(&format!(":{LFS_PORT}"), ":1").as_bytes()).unwrap();
+    let (service, own) = (placer.service.clone(), placing.clone());
+    thread::spawn(move || service.serve_placed(&*own, placed::To::Lfs(1), theirs));
+    let a = Client { host: String::new(), reader: BufReader::new(Box::new(ours)) }.read();
+    assert_eq!(a.status, 403, "not the placement's listener: {a:?}");
+    assert!(storage_seen.lock().unwrap().is_empty());
+
+    let local = Rig::lfs("lfs-local-of-placed", api, storage);
+    let a = local.lfs_listener(caller()).call("GET", &download, "", b"");
+    assert_eq!(a.status, 404, "a worker's own store never holds it: {a:?}");
+}
+
+fn served_on<P: placed::Placement + 'static>(placer: &Rig, placement: Arc<P>, to: placed::To<'static>, request: &[u8]) -> Answer {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    ours.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    (&ours).write_all(request).unwrap();
+    let service = placer.service.clone();
+    thread::spawn(move || service.serve_placed(&*placement, to, theirs));
+    Client { host: String::new(), reader: BufReader::new(Box::new(ours)) }.read()
+}
+
+fn real_placement(placer: &Rig, lfs: Option<u16>) -> Arc<crate::serve::fleet::cred_call::Placed> {
+    use crate::serve::fleet::placements::{self, Entry, PlacedClaim};
+    let claim = crate::credentials::home::tests::github();
+    let held = PlacedClaim {
+        kind: "github".into(),
+        features: vec!["./github".into()],
+        builtin: false,
+        version: claim.version(),
+        claim: claim.canonical(),
+        phantom: GH.into(),
+        minted: BTreeMap::new(),
+    };
+    let entry = Entry {
+        id: PLACEMENT.into(),
+        machine: "box".into(),
+        instance: "web-2".into(),
+        sandbox: "web".into(),
+        root: placer.dir.join("cfg"),
+        profile: Some("work".into()),
+        moved: None,
+        remotes: Default::default(),
+        github: vec!["o/r".into()],
+        claims: vec![held],
+        lfs,
+        sent: None,
+    };
+    let path = placer.dir.join("data/placements.json");
+    placements::update(&path, |all| placements::record(all, entry.clone())).unwrap();
+    Arc::new(crate::serve::fleet::cred_call::Placed::new(&path, &entry))
+}
+
+fn batch_request(body: &[u8]) -> Vec<u8> {
+    let head = format!("POST {BATCH} HTTP/1.1\r\nHost: github.com\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n", lfs_headers(), body.len());
+    [head.as_bytes(), body].concat()
+}
+
+fn lfs_get(handle: &str, port: u16) -> Vec<u8> {
+    format!("GET {handle} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").into_bytes()
+}
+
+#[test]
+fn a_batch_on_a_real_placement_record_goes_behind_its_lfs_listener_or_is_refused_without_one() {
+    let (api, api_seen) = upstream_server(lfs_api);
+    let (storage, storage_seen) = upstream_server(storage_echo);
+    let (placer, _) = lfs_placer("placer-lfs-record", api, storage);
+    let placed = real_placement(&placer, Some(LFS_PORT));
+    let a = served_on(&placer, placed.clone(), placed::To::Call("github.com"), &batch_request(DOWNLOAD));
+    assert_eq!(a.status, 200, "{a:?}");
+    hides_storage(&String::from_utf8_lossy(&a.body));
+    let download = handle_path(&a.json()["objects"][0]["actions"]["download"]);
+    let got = served_on(&placer, placed, placed::To::Lfs(LFS_PORT), &lfs_get(&download, LFS_PORT));
+    assert_eq!(got.status, 200, "the owner the batch stored is the one the transfer looks up: {got:?}");
+    assert!(storage_seen.lock().unwrap()[0].0.contains(&format!("\r\nAuthorization: {STORAGE_AUTH}\r\n")));
+
+    let unlistened = real_placement(&placer, None);
+    let a = served_on(&placer, unlistened, placed::To::Call("github.com"), &batch_request(DOWNLOAD));
+    assert_eq!(a.status, 403, "{a:?}");
+    let why = String::from_utf8_lossy(&a.body).to_string();
+    assert!(
+        why.contains("an LFS batch through the `github` claim needs the sandbox's LFS listener to keep its actions' credentials, and its worker sent none for this placed sandbox"),
+        "{why}"
+    );
+    assert_eq!(api_seen.lock().unwrap().len(), 1, "refused before it goes upstream");
+}
+
+#[test]
+fn a_local_instances_lfs_handle_presented_through_a_placement_is_a_leak() {
+    let (api, _) = upstream_server(lfs_api);
+    let (storage, storage_seen) = upstream_server(storage_echo);
+    let rig = Rig::lfs("lfs-local-via-placement", api, storage);
+    let a = git_client(&rig).call("POST", BATCH, &lfs_headers(), DOWNLOAD);
+    let download = handle_path(&a.json()["objects"][0]["actions"]["download"]);
+    let claim = crate::credentials::home::tests::github();
+    let placing = Placing::of(&rig.dir.join("cfg"), &claim, GH);
+    with_lfs(&mut placing.records.lock().unwrap()[0].1);
+    let a = served_on(&rig, placing, placed::To::Lfs(LFS_PORT), &lfs_get(&download, LFS_PORT));
+    assert_eq!((a.status, a.json()["devsandbox"]["verdict"].as_str()), (403, Some("leak")), "{a:?}");
+    assert!(storage_seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_placed_lfs_body_that_stalls_past_its_per_read_wait_is_a_408() {
+    let sent: Relayed = Arc::default();
+    let relay = recording(PLACER_ANSWER, sent.clone());
+    let rig = github_worker_with("worker-lfs-stall", 1, instance::ClaimState::Granted, Some(relay), |s| {
+        s.with_lfs_body(Duration::from_secs(60), Duration::from_secs(1))
+    });
+    State::update_at(&rig.dir.join("data/state.toml"), |s| {
+        s.instances.values_mut().for_each(with_lfs);
+        Ok(())
+    })
+    .unwrap();
+    let mut c = rig.lfs_listener(caller());
+    c.send("PUT", "/0123456789abcdefABCDEF0123456789", "Content-Length: 10\r\n", b"");
+    c.write(b"ab");
+    let started = std::time::Instant::now();
+    let a = c.read();
+    assert!(started.elapsed() < Duration::from_secs(10), "the per-read wait, not the whole deadline");
+    assert_eq!(a.status, 408, "{a:?}");
+    assert!(a.json()["message"].as_str().unwrap().contains("the request's body stalled for 1 s"), "{a:?}");
+}
+
+#[test]
+fn a_placed_lfs_transfer_with_its_placer_down_is_a_503_with_retry_after() {
+    let down: placed::Relay = Arc::new(|_, to| {
+        assert_eq!(to, placed::To::Lfs(LFS_PORT));
+        Err(placed::Unrelayed::Unreachable("cannot reach the member `lap`: no link".into()))
+    });
+    let rig = lfs_worker("worker-lfs-down", 1, down);
+    let a = rig.lfs_listener(caller()).call("GET", "/0123456789abcdefABCDEF0123456789", "", b"");
+    assert_eq!((a.status, a.header("retry-after")), (503, Some("30")), "{a:?}");
+    let why = a.json()["message"].as_str().unwrap().to_string();
+    assert!(why.contains("cannot reach the member `lap`: no link: an LFS transfer goes through the member that placed this sandbox"), "{why}");
+    let mut wrong = rig.lfs_listener(caller());
+    wrong.host = "127.0.0.1:1".into();
+    assert_eq!(wrong.call("GET", "/x", "", b"").status, 403, "the worker's guards first");
 }
 
 #[test]

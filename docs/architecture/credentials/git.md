@@ -175,7 +175,10 @@ at most `route::MAX_LFS_BATCH`; a body that isn't a JSON object naming
 a read and an upload a write: outside the repo fence a download goes
 upstream without a credential (public LFS objects download), an upload
 is refused ([broker](broker.md#the-repo-fence)). An upload's scope is
-`lfs.upload` instead of the route's. On an injected batch's `200` to a
+`lfs.upload` instead of the route's. A batch that would be injected on a
+host `lfs.hosts` names, for an instance recorded without an LFS
+listener, is refused (`policy::no_lfs_listener`, before any ask), as
+its actions' credentials would have nowhere to stay. On an injected batch's `200` to a
 host `lfs.hosts` names, `lfs::rewrite_batch` takes each action's `href`,
 `header` (minus the fields the upstream client writes itself) and expiry
 (`expires_in`, else `expires_at`, else `lfs::DEFAULT_TTL`; at most
@@ -202,6 +205,29 @@ with the stored header's values (`Accept` and `Content-Type` aside) and
 the href's query masked. Each request leaves an `access.log` line with
 route `lfs <action>` (`lfs` before the handle resolves), never the href,
 the handle or a header value.
+
+A placed instance's handles live on the member that placed it
+([broker](broker.md#placed-instances)). Its batch carrying a `granted`
+claim's phantom goes there over `CRED`'s `call`; that member's broker
+reads it, injects, and rewrites it into its own store, owned by the
+placement (`<machine>/<instance>`, the placement id as `instance_id` and
+incarnation), its actions pointed at the instance's LFS listener on the
+worker (`Entry::lfs`, the port `wire` sent, as the record's
+`Intercept::lfs`), which the sandbox reaches. A `wire` naming no LFS
+listener has each claim pinning `lfs` answered `none` with why
+(`wiring::matched`), and a placement without one has such a batch
+refused as above. The worker's broker keeps
+no handle: after the browser and `Host` guards and the listener check,
+it relays every request on a placed instance's LFS listener
+(`Instance::placement`) over `CRED`'s `lfs`
+([fleet](../daemon/fleet.md#cred)), and the placer looks the handle up
+and calls the storage host as above, so the stored headers and the
+storage hosts' calls stay there; LFS objects cross the link, streamed
+both ways under the relay's bounds, a body given
+`placed::LFS_BODY_DEADLINE` (2 h) of reading in all and
+`placed::PLACER_WAIT` (30 s) per read. A placer down is a `503` with
+`Retry-After` on the worker. Another placement's or instance's handle
+is a `leak` there, as locally.
 
 git-lfs reaches the loopback href directly: `NO_PROXY` always holds
 `127.0.0.1` ([images and features](../instances/images-and-features.md#credential-claims)). `locks` routes are the

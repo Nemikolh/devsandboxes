@@ -1432,8 +1432,8 @@ A placed instance's logins and the calls needing its credential live on
 the member that placed it, its placer, where the user and its store
 are: the flow the opener records, the exchange that needs it, the login
 request, the stored tokens, the refresh grants answered from them, the
-credential a call is injected with, the fences, the asks and their
-`access.log`. Its worker's broker keeps none of it
+credential a call is injected with, the fences, the asks, the LFS
+handles and their `access.log`. Its worker's broker keeps none of it
 (the decisions: [logins](decisions.md#placed-logins-on-the-placer),
 [calls](decisions.md#placed-calls-split-on-the-worker)).
 
@@ -1444,9 +1444,12 @@ credential a call is injected with, the fences, the asks and their
   `pass` probe (`policy::pass_route`), whatever the claim's state (a
   body over `exchange::MAX_BODY`, 64 KiB, under `Content-Length` is a
   `413` there and never sent), after the head is read, the WebSocket,
-  browser and `Host` guards passed and `state.toml` read; and every call
+  browser and `Host` guards passed and `state.toml` read; every call
   policy decides `Action::Relay`, a call carrying a `granted` claim's
-  phantom in one of its inject slots ([Policy](#policy), step 4). For a
+  phantom in one of its inject slots ([Policy](#policy), step 4), an LFS
+  batch included; and every request on its LFS listener, after the
+  browser and `Host` guards and the listener check
+  (`Service::lfs_request`, [git](git.md#lfs)). For a
   placed instance's claim no body is read before policy (a GraphQL
   document, an LFS batch, a presence or fork body alike): the worker runs
   policy's steps to the phantom on the head alone, the same steps a local
@@ -1460,8 +1463,9 @@ credential a call is injected with, the fences, the asks and their
   `devsandbox login <kind>` on the placer. A WebSocket handshake carrying
   a `granted` claim's phantom goes as its route's call, and after the
   placer's `101` its stream carries the session ([WebSockets](#websockets)).
-- **How it goes** (`Service::relay`): `CRED`'s `call`
-  (`fleet::cred_call::relay`, [fleet](../daemon/fleet.md#cred)) opens a
+- **How it goes** (`Service::relay`): `CRED`'s `call`, or `lfs` for a
+  request on the LFS listener (`placed::To`;
+  `fleet::cred_call::relay`, [fleet](../daemon/fleet.md#cred)), opens a
   stream to the member whose fleet root holds the instance's config
   (`fleet::packages::placer`) and, once answered `{"ok": true}`, the
   request follows as `placed::head` writes it: the head as read, its
@@ -1482,7 +1486,10 @@ credential a call is injected with, the fences, the asks and their
   reads. The worker gives the body `placed::BODY_DEADLINE` (10 min) of
   reading from the tool in all (`placed::Budget` over `placed::Bounded`;
   the time it waits on the placer, an ask's hold included, isn't
-  counted), else a `408`. A tool's body that breaks its framing is
+  counted), else a `408`. A request on the LFS listener, an object of
+  any size, gets `placed::LFS_BODY_DEADLINE` (2 h) in all instead and
+  `placed::PLACER_WAIT` (30 s) per read, else a `408` too, on both ends
+  (`Service::lfs_request` arms its stream the same way). A tool's body that breaks its framing is
   refused on the worker and the stream reset; a placer that stops
   reading it is answered from what it sent. Then the worker half-closes
   the stream and the placer's answer is streamed to the tool as it
@@ -1494,8 +1501,8 @@ credential a call is injected with, the fences, the asks and their
   before its answer, nothing answered), or whose broker isn't up yet (its
   `ok: false` marked `retry`), is a `503` with `Retry-After: 30`
   (`placed::RETRY_AFTER_SECS`), the reason and what goes through it
-  (`a login`, `a credentialed call`: `placed::LOGIN`,
-  `placed::CREDENTIALED`) in its body; any other `ok: false` a `403`
+  (`a login`, `a credentialed call`, `an LFS transfer`: `placed::LOGIN`,
+  `placed::CREDENTIALED`, `placed::LFS`) in its body; any other `ok: false` a `403`
   naming its why. Both in the claim's shape (OAuth's for an auth host).
   A request with a body unread closes its connection. The calls the
   worker keeps go on. The worker's `access.log` has exactly one line per
@@ -1505,15 +1512,17 @@ credential a call is injected with, the fences, the asks and their
   gone before an answer reaches it).
 - **On the placer**: `Service::serve_placed` serves the one request on
   the `CRED` stream as `Service::request` does an intercepted one, its
-  host the call's upstream, its caller the placement (`<machine>/<instance>`,
+  host the call's upstream (as `Service::lfs_request` does one on the
+  LFS listener for `lfs`), its caller the placement (`<machine>/<instance>`,
   the placement id as `instance_id`), and its records
   `state.toml`'s plus one per settled placement with claims, but one
   whose key names an instance of this host, which isn't served and is
   logged (`Service::load`; `rename` refuses a `/`)
   (`placed::Placement::records`, `fleet::cred_call::record`: the claims
   the placement keeps, its profile, its repos as the fence, its root as
-  the config root, the id as incarnation; no claim state and no
-  `placer_access`, so its own home and config's `access` read).
+  the config root, the id as incarnation, the worker's LFS listener as
+  its `Intercept::lfs`; no claim state and no `placer_access`, so its
+  own home and config's `access` read).
   Everything above then runs there as for a local instance: the guards
   again, policy (so a phantom of another placement or of its own
   instances is a `leak`), its credential, the repo fence from the
@@ -1529,13 +1538,18 @@ credential a call is injected with, the fences, the asks and their
   (`cred_state::apply`), so its own leak check knows them and a
   `rebuild` sends them again. A call the worker sent wrongly is decided
   there again: one without the phantom goes uninjected. A `pass` probe is
-  a `400` there; an LFS batch is refused as not supported yet. A
-  WebSocket handshake is switched as a local one's, the `CRED` stream
+  a `400` there. An injected LFS batch is rewritten into its own
+  `lfs::Store`, owned by the placement, the actions pointed at the
+  worker's LFS listener, and an `lfs` stream is served from that store
+  ([git](git.md#lfs)); a placement whose wiring named no LFS listener
+  has such a batch refused before it goes upstream. A WebSocket handshake is switched as a local one's, the `CRED` stream
   its client side ([WebSockets](#websockets)). A refusal there that names a command says it runs on
   the placer (`policy::on_placer_todo`, through `Sources::for_placement`
   and `Context::on_placer`): `devsandbox login <credential> on the member
-  that placed this sandbox`, a config or `credentials.toml` edit, an
-  ask's `devsandbox access approve <id>` there. The stream's reads are
+  that placed this sandbox`, a config or `credentials.toml` edit; a
+  pending ask's `do` is "devsbd access wait <id>, then retry; on the
+  member that placed this sandbox: devsandbox access approve <id>", the
+  wait relayed there (*Waiting in the container*). The stream's reads are
   bounded by `placed::PLACER_WAIT` (30 s) each and, from the head on,
   `placed::BODY_DEADLINE` of reading in all (`Wire::Placed`), so an ask's
   or a login request's hold isn't counted; its writes by
@@ -1722,7 +1736,17 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   through `dispatch`: no `dispatcher` or `inbox` allowance is needed,
   and only that instance's requests are found (`Registry::wait_answer`,
   keyed by id and instance id), so another instance's id reads as
-  `unknown`, the same as none. The wait is no waiter of the request: a
+  `unknown`, the same as none. A placed instance's bridge
+  (`Instance::placement`) relays it instead to the member that placed
+  it over `CRED`'s `wait` (`SinkHooks::wait_on_placer`,
+  `fleet::cred_call::wait_on_placer`,
+  [fleet](../daemon/fleet.md#cred)), whose `asks::serve_wait` runs with
+  the placement id, where its asks are, at most
+  `cred_call::MAX_WAITS_PER_PLACEMENT` (8) at once per placement. The
+  worker answers it itself, with why: `no-host` (75) for a placer it
+  can't reach or one that refuses retryable (its broker not up, the cap
+  reached), `denied` (77) for any other refusal, `failed` (1) when the
+  record names no placer to ask. The wait is no waiter of the request: a
   `once` answered while no call is held still leaves its one-shot grant
   for the retry. Every answer is kept for `LATE_GRANT` after it is given
   (`Registry::decide`), so a wait started after the answer still reads

@@ -1,12 +1,13 @@
 //! A placed instance's calls that need its credential or its logins
 //! (docs/architecture/credentials/broker.md, *Placed instances*): its
 //! worker's broker sends every request to a claim's auth upstream but its
-//! `pass` probes, and under a `granted` claim every call carrying its
-//! phantom (`policy::Action::Relay`), to the member that placed it
-//! ([`Relay`], over `CRED`'s `call`), which serves it as its own instance's
+//! `pass` probes, under a `granted` claim every call carrying its
+//! phantom (`policy::Action::Relay`), and every request on its LFS
+//! listener, to the member that placed it ([`Relay`] to a [`To`], over
+//! `CRED`'s `call` or `lfs`), which serves it as its own instance's
 //! against records built from its placements ([`Placement`]), so the
-//! credential, the fences, the asks and a brokered login's flow and store
-//! all live there.
+//! credential, the fences, the asks, the LFS handles and a brokered
+//! login's flow and store all live there.
 //!
 //! The relayed request is the head as the worker read it ([`head`]), with
 //! its framing (`Content-Length`, or `Transfer-Encoding: chunked` for a
@@ -23,7 +24,9 @@
 //! [`MAX_RELAYS_PER_INSTANCE`] of an instance's calls at once ([`Slots`]),
 //! and each end gives a call's body [`BODY_DEADLINE`] of reading time in
 //! all ([`Budget`]; the time it waits on the other end, an ask's hold
-//! included, doesn't count), beside its per-read wait. A relayed head that
+//! included, doesn't count), beside its per-read wait; an LFS transfer's
+//! body, an object of any size, gets [`LFS_BODY_DEADLINE`] and
+//! [`PLACER_WAIT`] per read on both ends. A relayed head that
 //! wouldn't fit the placer's parser is never sent ([`fits`]).
 
 use std::collections::HashMap;
@@ -49,6 +52,8 @@ pub const ANSWER_WAIT: Duration = Duration::from_secs(crate::credentials::claim:
 
 pub const BODY_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
+pub const LFS_BODY_DEADLINE: Duration = Duration::from_secs(2 * 60 * 60);
+
 pub const MAX_RELAYS_PER_INSTANCE: usize = 16;
 
 pub const DRAIN_LIMIT: u64 = head::MAX_HEAD as u64 + graphql::MAX_BODY;
@@ -56,6 +61,8 @@ pub const DRAIN_LIMIT: u64 = head::MAX_HEAD as u64 + graphql::MAX_BODY;
 pub const LOGIN: &str = "a login";
 
 pub const CREDENTIALED: &str = "a credentialed call";
+
+pub const LFS: &str = "an LFS transfer";
 
 const DROPPED: [&str; 6] = ["content-length", "transfer-encoding", "expect", "connection", "keep-alive", "proxy-connection"];
 
@@ -65,7 +72,13 @@ pub enum Unrelayed {
     Refused(String),
 }
 
-pub type Relay = Arc<dyn Fn(&Instance, &str) -> Result<UnixStream, Unrelayed> + Send + Sync>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum To<'a> {
+    Call(&'a str),
+    Lfs(u16),
+}
+
+pub type Relay = Arc<dyn Fn(&Instance, To<'_>) -> Result<UnixStream, Unrelayed> + Send + Sync>;
 
 pub trait Placement: Send + Sync {
     fn caller(&self) -> &Caller;

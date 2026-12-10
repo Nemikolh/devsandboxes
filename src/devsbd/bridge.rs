@@ -241,6 +241,8 @@ pub type FollowHandler = Arc<dyn Fn(&str, &Request, &mut dyn Write) + Send + Syn
 
 pub type AccessHandler = Arc<dyn Fn(&str, &Request, &mut dyn Write) + Send + Sync>;
 
+pub type PlacedWait = Arc<dyn Fn(&Instance, &Request, &mut dyn Write) + Send + Sync>;
+
 type Asks = Arc<crate::broker::asks::Registry>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,6 +344,20 @@ fn access_wait(asks: Option<Asks>) -> AccessHandler {
         let _in_flight = InFlight::enter();
         crate::broker::asks::serve_wait(asks.as_deref(), instance_id, req, out, control::FOLLOW_PING)
     })
+}
+
+fn access_on_placer(wait: PlacedWait, info: Instance) -> AccessHandler {
+    Arc::new(move |_: &str, req: &Request, out: &mut dyn Write| {
+        let _in_flight = InFlight::enter();
+        wait(&info, req, out)
+    })
+}
+
+fn access_handler(info: &Instance, asks: Option<&Asks>, on_placer: Option<&PlacedWait>) -> AccessHandler {
+    match (&info.placement, on_placer) {
+        (Some(_), Some(wait)) => access_on_placer(Arc::clone(wait), info.clone()),
+        _ => access_wait(asks.cloned()),
+    }
 }
 
 static CONTROL_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -503,13 +519,14 @@ fn spawn_managed(
     sink: Option<&Sink>,
     broker: Option<&Arc<dyn Broker>>,
     asks: Option<&Asks>,
+    on_placer: Option<&PlacedWait>,
     log: Option<fn(&str)>,
     observe: Observer,
 ) -> Option<Bridge> {
     let hash = info.devsbd_arch.and_then(super::hash).unwrap_or_default();
     let notify = sink.map(|s| Services {
         broker: broker.cloned(),
-        access: access_wait(asks.cloned()),
+        access: access_handler(info, asks, on_placer),
         ..Services::new(key.to_string(), info.instance_id.clone(), Arc::clone(s), Arc::new(dispatch_control))
     });
     if with_agent {
@@ -1005,6 +1022,7 @@ pub struct Bridges {
     sink: Option<Sink>,
     broker: Option<Arc<dyn Broker>>,
     asks: Option<Asks>,
+    wait_on_placer: Option<PlacedWait>,
     board: BridgeBoard,
     log: Option<fn(&str)>,
     logged: Arc<Dedupe>,
@@ -1091,7 +1109,8 @@ impl Bridges {
                 };
                 let observe = self.observe(&info.container);
                 let (sink, broker, asks) = (self.sink.as_ref(), self.broker.as_ref(), self.asks.as_ref());
-                match spawn_managed(key, info, with_agent, sink, broker, asks, self.log, observe) {
+                let on_placer = self.wait_on_placer.as_ref();
+                match spawn_managed(key, info, with_agent, sink, broker, asks, on_placer, self.log, observe) {
                     Some(b) => {
                         self.live.insert(info.container.clone(), (b, Instant::now(), with_agent));
                     }
@@ -1180,10 +1199,11 @@ impl Bridges {
         board: BridgeBoard,
     ) -> BridgeWorker {
         let log = sink.as_ref().map(|hooks| hooks.log);
+        let wait_on_placer = sink.as_ref().and_then(|hooks| hooks.wait_on_placer.clone());
         let sink = sink.map(|hooks| self::sink(apply_message, hooks));
         let (tx, rx) = mpsc::channel::<(Vec<String>, Vec<(String, u64)>)>();
         let handle = std::thread::spawn(move || {
-            let mut bridges = Bridges { sink, broker, asks, board, log, ..Bridges::default() };
+            let mut bridges = Bridges { sink, broker, asks, wait_on_placer, board, log, ..Bridges::default() };
             while let Ok((mut running, mut urgent)) = rx.recv() {
                 while let Ok((next, more)) = rx.try_recv() {
                     running = next;
@@ -1211,13 +1231,14 @@ pub struct SinkHooks {
     pub opener: Opener,
     pub on_open_done: Option<crate::open::OnDone>,
     pub log: fn(&str),
+    pub wait_on_placer: Option<PlacedWait>,
 }
 
 type Apply = fn(Notification) -> Result<Option<(String, crate::inbox::Shown)>, String>;
 
 fn sink(apply: Apply, hooks: SinkHooks) -> Sink {
     use super::desktop::RateLimit;
-    let SinkHooks { on_shown, opener, on_open_done, log } = hooks;
+    let SinkHooks { on_shown, opener, on_open_done, log, wait_on_placer: _ } = hooks;
     let popups = Mutex::new(RateLimit::default());
     let unstored = Dedupe::default();
     let opens = Mutex::new(RateLimit::new(crate::open::OPEN_RATE_BURST, crate::open::OPEN_RATE_REFILL));
@@ -2068,6 +2089,7 @@ pub(crate) mod tests {
             }),
             on_open_done: Some(Arc::new(move |done| d.lock().unwrap().push(done))),
             log: |line| LOGGED.lock().unwrap().push(line.to_string()),
+            wait_on_placer: None,
         };
         let to = Services::new("web-1".into(), "web-1-id".into(), sink(apply, hooks), no_control());
         let daemon = pair_with(to);
@@ -2118,6 +2140,7 @@ pub(crate) mod tests {
             opener: Arc::new(|_: &str, _: &str, _: &str| {}),
             on_open_done: None,
             log: |line| LOGGED.lock().unwrap().push(line.to_string()),
+            wait_on_placer: None,
         };
         let sink = sink(apply, hooks);
         let note = || Notification {
@@ -2542,6 +2565,7 @@ pub(crate) mod tests {
                 }),
                 on_open_done: None,
                 log: |line| panic!("open refused or dropped: {line}"),
+                wait_on_placer: None,
             };
             let to = Services::new("open-test".into(), "open-test-id".into(), sink(apply, hooks), no_control());
             let none: Option<fn() -> Option<PathBuf>> = None;
@@ -2817,6 +2841,25 @@ pub(crate) mod tests {
         };
         assert_eq!(wait(1, &ours_id), "status ok\nbody once\n");
         assert_eq!(wait(3, &theirs_id), "status ok\nbody unknown\n", "another instance's request");
+    }
+
+    #[test]
+    fn a_placed_instances_access_wait_goes_to_its_placer_and_a_local_ones_to_the_asks_here() {
+        let on_placer: PlacedWait = Arc::new(|info: &Instance, req: &Request, out: &mut dyn Write| {
+            let placement = info.placement.as_deref().unwrap_or_default();
+            let _ = write!(out, "{placement} {}", req.id.as_deref().unwrap_or_default());
+        });
+        let req = control::decode_request("op access-wait\nid R-0123456789AB\ntimeout 0\n").unwrap();
+        let waited = |info: &Instance, on_placer: Option<&PlacedWait>| {
+            let mut out = Vec::new();
+            access_handler(info, None, on_placer)(&info.instance_id, &req, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let mut info = crate::broker::policy::tests::instance("web-1", Vec::new());
+        assert_eq!(waited(&info, Some(&on_placer)), "status ok\nbody unknown\n", "a local instance: this host's asks");
+        info.placement = Some("P-0123456789AB".into());
+        assert_eq!(waited(&info, Some(&on_placer)), "P-0123456789AB R-0123456789AB");
+        assert_eq!(waited(&info, None), "status ok\nbody unknown\n", "no hook: this host's asks");
     }
 
     fn host_reply(path: &Path, owner: &str, text: &str) {

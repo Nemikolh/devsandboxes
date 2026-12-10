@@ -33,13 +33,14 @@
 //! switched WebSocket's at its open.
 //!
 //! A placed instance's request to a claim's auth upstream, but a `pass`
-//! probe, and a call policy sends to the member that placed it
-//! ([`Action::Relay`]: its phantom under a `granted` claim) are relayed to
-//! that member before any body is read for policy, the body streamed
-//! ([`placed`]), and that member's broker serves it
-//! ([`Service::serve_placed`]) on records built from its placements
-//! ([`At::Placed`]) in place of `state.toml`'s, so the credential, the
-//! fences, the login's flow, exchange, ask and store are that member's.
+//! probe, a call policy sends to the member that placed it
+//! ([`Action::Relay`]: its phantom under a `granted` claim), and every
+//! request on its LFS listener are relayed to that member before any body
+//! is read for policy, the body streamed ([`placed`]), and that member's
+//! broker serves it ([`Service::serve_placed`]) on records built from its
+//! placements ([`At::Placed`]) in place of `state.toml`'s, so the
+//! credential, the fences, the login's flow, exchange, ask and store, and
+//! an injected batch's LFS handles are that member's.
 //! A relayed WebSocket handshake's `101` turns its `CRED` stream into the
 //! session's other side on both ends ([`websocket::Plain`]). Every other
 //! call of a placed instance is decided and sent here.
@@ -160,6 +161,8 @@ pub struct Service {
     max_session: std::time::Duration,
     relays: placed::Slots,
     max_relays: usize,
+    lfs_body: BodyBounds,
+    waits: placed::Slots,
 }
 
 struct Lull<'a> {
@@ -224,9 +227,9 @@ impl Wire {
         }
     }
 
-    fn arm(&mut self) {
+    fn arm(&mut self, bounds: BodyBounds) {
         if let Wire::Placed(_, budget @ None) = self {
-            *budget = Some(placed::Budget::new(placed::BODY_DEADLINE, Some(placed::PLACER_WAIT)));
+            *budget = Some(placed::Budget::new(bounds.deadline, bounds.idle));
         }
     }
 
@@ -285,6 +288,8 @@ impl Service {
             max_session: websocket::MAX_SESSION,
             relays: placed::Slots::default(),
             max_relays: placed::MAX_RELAYS_PER_INSTANCE,
+            lfs_body: BodyBounds { deadline: placed::LFS_BODY_DEADLINE, idle: Some(placed::PLACER_WAIT) },
+            waits: placed::Slots::default(),
         })
     }
 
@@ -325,9 +330,12 @@ impl Service {
         Ok(state)
     }
 
-    #[cfg(test)]
     pub fn asks(&self) -> &Arc<Registry> {
         &self.asks
+    }
+
+    pub fn wait_slot(&self, placement: &str, max: usize) -> Option<placed::Slot<'_>> {
+        self.waits.take(placement, max)
     }
 
     #[cfg(test)]
@@ -357,6 +365,12 @@ impl Service {
     #[cfg(test)]
     pub fn with_max_session(mut self, max: std::time::Duration) -> Service {
         self.max_session = max;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_lfs_body(mut self, deadline: std::time::Duration, idle: std::time::Duration) -> Service {
+        self.lfs_body = BodyBounds { deadline, idle: Some(idle) };
         self
     }
 
@@ -557,7 +571,7 @@ impl Service {
                 return Ok(false);
             }
         };
-        conn.get_mut().arm();
+        conn.get_mut().arm(BodyBounds { deadline: placed::BODY_DEADLINE, idle: Some(placed::PLACER_WAIT) });
         line.method = head.method.clone();
         line.route = route::path_only(head.target.path()).to_string();
         let upgrades = |c: &claim::Pinned| !auth && route::upgrades(c, &head.method, head.target.path());
@@ -606,17 +620,8 @@ impl Service {
                 }
             }
             At::Placed(_) => {
-                let not_yet = |what: &str| {
-                    Refusal::refused(format!("{what} with the credential of the member that placed this sandbox: {}", crate::NOT_SUPPORTED_YET))
-                };
-                let refused = if auth && !relayed {
-                    Some(Refusal::new(400, "refused", "a pass probe of a claim's auth host goes from the placed instance's worker, never from the member that placed it"))
-                } else if !auth && route::lfs_batch(&head.method, head.target.path()) {
-                    Some(not_yet("an LFS batch"))
-                } else {
-                    None
-                };
-                if let Some(r) = refused {
+                if auth && !relayed {
+                    let r = Refusal::new(400, "refused", "a pass probe of a claim's auth host goes from the placed instance's worker, never from the member that placed it");
                     self.refuse(conn.get_mut(), &r, shape.as_ref(), close_after_refusal, &mut line)?;
                     return Ok(!close_after_refusal);
                 }
@@ -1703,9 +1708,15 @@ impl Service {
         shape: Option<&Shape>,
         what: &str,
     ) -> io::Result<bool> {
-        let ProxyHeader::Intercept { host, port } = header else { unreachable!("only an intercepted call is relayed") };
+        let (to, bounds) = match header {
+            ProxyHeader::Intercept { host, port } => {
+                line.kind = policy::intercept_claim(inst, host, *port).map(|c| c.kind.clone());
+                (placed::To::Call(host), BodyBounds { deadline: placed::BODY_DEADLINE, idle: None })
+            }
+            ProxyHeader::Lfs { listener } => (placed::To::Lfs(*listener), self.lfs_body),
+            ProxyHeader::BaseUrl { .. } => unreachable!("a base-URL call is never relayed"),
+        };
         line.incarnation = inst.incarnation.clone();
-        line.kind = policy::intercept_claim(inst, host, *port).map(|c| c.kind.clone());
         let close = placed::has_body(head.framing) || !head.keep_alive() || self.draining();
         let retry = |r: Refusal| Refusal { retry_after_secs: Some(placed::RETRY_AFTER_SECS), ..r };
         let unreached =
@@ -1724,7 +1735,7 @@ impl Service {
             return Ok(!close);
         };
         let sent = match &self.relay {
-            Some(relay) => relay(inst, host),
+            Some(relay) => relay(inst, to),
             None => Err(Unrelayed::Unreachable("this daemon reaches no fleet member".into())),
         };
         let stream = match sent {
@@ -1741,7 +1752,7 @@ impl Service {
         };
         let _ = stream.set_read_timeout(Some(placed::ANSWER_WAIT));
         let _ = stream.set_write_timeout(Some(placed::ANSWER_WAIT));
-        match relayed_call(head, &relayed, &stream, conn) {
+        match relayed_call(head, &relayed, &stream, conn, bounds) {
             Relayed::Switched { answer, early } => {
                 line.verdict = "relayed".into();
                 line.status = 101;
@@ -1775,18 +1786,24 @@ impl Service {
         Ok(false)
     }
 
-    pub fn serve_placed(&self, placement: &dyn Placement, upstream: &str, stream: UnixStream) {
+    pub fn serve_placed(&self, placement: &dyn Placement, to: placed::To<'_>, stream: UnixStream) {
         let _ = stream.set_read_timeout(Some(placed::PLACER_WAIT));
         let _ = stream.set_write_timeout(Some(placed::BODY_DEADLINE));
-        let header = ProxyHeader::Intercept { host: upstream.to_string(), port: 443 };
         let mut conn = BufReader::new(Wire::Placed(stream, None));
-        let _ = self.request(At::Placed(placement), placement.caller(), &header, &mut conn);
+        let (at, caller) = (At::Placed(placement), placement.caller());
+        let _ = match to {
+            placed::To::Call(upstream) => {
+                let header = ProxyHeader::Intercept { host: upstream.to_string(), port: 443 };
+                self.request(at, caller, &header, &mut conn)
+            }
+            placed::To::Lfs(listener) => self.lfs_request(at, caller, listener, &mut conn),
+        };
         let _ = conn.get_mut().flush();
         let _ = conn.get_ref().socket().shutdown(std::net::Shutdown::Write);
         let _ = io::copy(&mut (&mut conn).take(placed::DRAIN_LIMIT), &mut io::sink());
     }
 
-    fn lfs_request(&self, caller: &Caller, listener: u16, conn: &mut Conn) -> io::Result<bool> {
+    fn lfs_request(&self, at: At<'_>, caller: &Caller, listener: u16, conn: &mut Conn) -> io::Result<bool> {
         let read = self.read_head(conn, false);
         let mut line = Line { route: "lfs".into(), ..self.line(caller) };
         let head = match read {
@@ -1799,12 +1816,16 @@ impl Service {
                 return Ok(false);
             }
         };
+        conn.get_mut().arm(self.lfs_body);
         line.method = head.method.clone();
         let close = !matches!(head.framing, Framing::Empty | Framing::Length(0)) || !head.keep_alive();
-        match self.lfs_entry(caller, listener, &head, &mut line) {
-            Ok(entry) => {
+        match self.lfs_entry(at, caller, listener, &head, &mut line) {
+            Ok(LfsAt::Here(entry)) => {
                 line.verdict = "allow".into();
                 self.transfer(&head, &entry, conn, &mut line)
+            }
+            Ok(LfsAt::Placer(inst)) => {
+                self.relay(&ProxyHeader::Lfs { listener }, &head, &inst, conn, &mut line, None, placed::LFS)
             }
             Err(r) => {
                 self.refuse(conn.get_mut(), &r, None, close, &mut line)?;
@@ -1813,11 +1834,11 @@ impl Service {
         }
     }
 
-    fn lfs_entry(&self, caller: &Caller, listener: u16, head: &RequestHead, line: &mut Line) -> Result<lfs::Entry, Refusal> {
+    fn lfs_entry(&self, at: At<'_>, caller: &Caller, listener: u16, head: &RequestHead, line: &mut Line) -> Result<LfsAt, Refusal> {
         guard::refuse_browser(&head.headers)
             .and_then(|()| guard::check_host(head, &format!("127.0.0.1:{listener}"), 80))
             .map_err(|why| Refusal::new(why.status(), "refused", why.to_string()))?;
-        let state = State::load_at(&self.state).map_err(|e| Refusal::new(503, "error", format!("{e:#}")))?;
+        let state = self.load(at).map_err(|e| Refusal::new(503, "error", format!("{e:#}")))?;
         let key = &caller.instance;
         let inst = state
             .instances
@@ -1827,6 +1848,9 @@ impl Service {
         line.incarnation = inst.incarnation.clone();
         if inst.intercept.as_ref().and_then(|i| i.lfs) != Some(listener) {
             return Err(Refusal::refused(format!("port {listener} is no LFS listener of instance `{key}`")));
+        }
+        if matches!(at, At::Local) && inst.placement.is_some() {
+            return Ok(LfsAt::Placer(Box::new(inst.clone())));
         }
         let owner = lfs::Owner {
             instance: key.clone(),
@@ -1857,7 +1881,7 @@ impl Service {
                         action.method()
                     )));
                 }
-                Ok(e.clone())
+                Ok(LfsAt::Here(e.clone()))
             }
         }
     }
@@ -1933,6 +1957,11 @@ impl Service {
     }
 }
 
+enum LfsAt {
+    Here(lfs::Entry),
+    Placer(Box<Instance>),
+}
+
 enum Relayed {
     Switched { answer: Vec<u8>, early: Vec<u8> },
     Answered { status: u16, cut: Option<io::Error> },
@@ -1941,7 +1970,13 @@ enum Relayed {
     Sandbox(io::Error),
 }
 
-fn relayed_call(head: &RequestHead, relayed: &[u8], stream: &UnixStream, conn: &mut Conn) -> Relayed {
+#[derive(Clone, Copy)]
+struct BodyBounds {
+    deadline: std::time::Duration,
+    idle: Option<std::time::Duration>,
+}
+
+fn relayed_call(head: &RequestHead, relayed: &[u8], stream: &UnixStream, conn: &mut Conn, bounds: BodyBounds) -> Relayed {
     let mut answer = BufReader::new(stream);
     if let Err(e) = (&*stream).write_all(relayed) {
         return Relayed::Unanswered(format!("the member that placed this sandbox didn't take the call: {e}"));
@@ -1978,14 +2013,18 @@ fn relayed_call(head: &RequestHead, relayed: &[u8], stream: &UnixStream, conn: &
             Err(e) => return Relayed::Sandbox(e),
         };
         let mut reader = BodyReader::new(&mut *conn, head.framing);
-        let mut bounded = placed::Bounded::new(&mut reader, socket, placed::Budget::new(placed::BODY_DEADLINE, None));
+        let mut bounded = placed::Bounded::new(&mut reader, socket, placed::Budget::new(bounds.deadline, bounds.idle));
         match placed::send_body(&mut bounded, head.framing, &mut &*stream) {
             Ok(()) => {}
             Err(placed::Cut::Placer(e)) => cut = Some(e),
             Err(placed::Cut::Body(e)) => {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 if placed::spent(&e) {
-                    let why = format!("the request's body took over {} s to arrive", placed::BODY_DEADLINE.as_secs());
+                    let why = format!("the request's body took over {} s to arrive", bounds.deadline.as_secs());
+                    return Relayed::Refused(Refusal::new(408, "refused", why));
+                }
+                if let Some(idle) = bounds.idle.filter(|_| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)) {
+                    let why = format!("the request's body stalled for {} s", idle.as_secs());
                     return Relayed::Refused(Refusal::new(408, "refused", why));
                 }
                 return match super::refusal(&e) {
@@ -2159,7 +2198,7 @@ impl Broker for Service {
         let mut first = true;
         while std::mem::take(&mut first) || self.next_request(&mut conn, socket.as_ref()) {
             let keep = match header {
-                ProxyHeader::Lfs { listener } => self.lfs_request(caller, listener, &mut conn),
+                ProxyHeader::Lfs { listener } => self.lfs_request(At::Local, caller, listener, &mut conn),
                 _ => self.request(At::Local, caller, &header, &mut conn),
             };
             if conn.get_mut().flush().is_err() || !matches!(keep, Ok(true)) || self.draining() {

@@ -1,13 +1,25 @@
-//! `CRED`'s `call` and `open` ops (docs/architecture/daemon/fleet.md,
-//! *CRED*): a placed instance's brokered logins and credentialed calls,
-//! served by the member that placed it, where the user and the credentials
-//! are.
+//! `CRED`'s `call`, `lfs`, `open` and `wait` ops
+//! (docs/architecture/daemon/fleet.md, *CRED*): a placed instance's
+//! brokered logins, credentialed calls, LFS transfers and `devsbd access
+//! wait`s, served by the member that placed it, where the user, the
+//! credentials and the asks are.
 //!
 //! - **`call`** ([`CallFields`]: the upstream): one request to an upstream
 //!   of a claim, relayed by the worker's broker (`broker::placed`). The
 //!   placer answers `{"ok":true}`, its broker serves the request that
 //!   follows on the stream (`Service::serve_placed`) against [`Placed`],
 //!   records built from its settled placements ([`record`]), and closes it.
+//! - **`lfs`** ([`LfsFields`]: the worker's LFS listener port, which must
+//!   be the placement's `lfs`): one request on that listener, served the
+//!   same way from the placer's LFS handles.
+//! - **`wait`** ([`WaitFields`]: the request id and the timeout): an
+//!   `access-wait` of the instance, run by the placer's `asks::serve_wait`
+//!   under the placement id, at most [`MAX_WAITS_PER_PLACEMENT`] at once
+//!   (past it a retryable refusal); its ping lines and response follow the
+//!   `{"ok":true}`, and the worker passes them to the container
+//!   ([`wait_on_placer`]), answering itself `no-host` when the placer can't
+//!   be reached or refuses retryable, `denied` when it refuses, and
+//!   `failed` when the instance names no placer it could ask.
 //! - **`open`** ([`OpenFields`]: the URL): an authorize URL the instance
 //!   opens. The placer records the flow and rewrites the URL
 //!   (`open::broker_login` over the placement's claims) and answers it in an
@@ -18,11 +30,11 @@
 //! placement's `machine`'s in the membership log, and the id it minted,
 //! once settled ([`authorize`]); a `call`'s upstream must be an upstream of
 //! an intercept claim the placement keeps ([`claim_upstream`]). Before its
-//! broker is up it answers both ops retryable ([`NO_BROKER`]), which the
-//! worker takes as a placer down. The worker's ends are [`relay`] and
-//! [`open_on_placer`].
+//! broker is up it answers every op retryable ([`NO_BROKER`]), which the
+//! worker takes as a placer down. The worker's ends are [`relay`],
+//! [`open_on_placer`] and [`wait_on_placer`].
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,12 +47,14 @@ use super::cred::{self, Request};
 use super::identity::PublicKey;
 use super::lent::Peer;
 use super::placements::{self, Entry};
+use crate::broker::asks::{self, Registry};
 use crate::broker::logins::{self, Logins};
-use crate::broker::placed::{self, Placement, Unrelayed};
+use crate::broker::placed::{self, Placement, To, Unrelayed};
 use crate::broker::serve::Service;
 use crate::credentials::claim::{self, Mode};
-use crate::credentials::instance::{self, InstanceClaim};
-use crate::devsbd::bridge::Caller;
+use crate::credentials::instance::{self, InstanceClaim, Intercept};
+use crate::devsbd::bridge::{Caller, PlacedWait};
+use crate::devsbd::control::{self, Response, Status};
 use crate::serve::endpoint::Stream;
 use crate::state::Instance;
 
@@ -56,6 +70,23 @@ pub struct CallFields {
 pub struct OpenFields {
     /// The URL the instance opens, on a claim's authorize endpoint.
     pub url: String,
+}
+
+/// The `lfs` request's fields, beside `op` and `placement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LfsFields {
+    /// The worker's LFS listener the stream came in on: the placement's `lfs`.
+    pub port: u16,
+}
+
+/// The `wait` request's fields, beside `op` and `placement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitFields {
+    /// The permission request's id (`R-…`).
+    pub id: String,
+    /// How long to wait, in seconds, at most `control::MAX_WAIT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
 }
 
 /// The line after an `open`'s `{"ok":true}`.
@@ -83,6 +114,18 @@ impl CallFields {
 impl OpenFields {
     pub fn request(&self, placement: &str) -> Request {
         request_of("open", placement, self)
+    }
+}
+
+impl LfsFields {
+    pub fn request(&self, placement: &str) -> Request {
+        request_of("lfs", placement, self)
+    }
+}
+
+impl WaitFields {
+    pub fn request(&self, placement: &str) -> Request {
+        request_of("wait", placement, self)
     }
 }
 
@@ -154,7 +197,16 @@ pub fn record(entry: &Entry) -> Instance {
         forwarded_ports: Default::default(),
         done: None,
         incarnation: Some(entry.id.clone()),
-        intercept: None,
+        intercept: entry.lfs.map(|lfs| Intercept {
+            port: 0,
+            hosts: Vec::new(),
+            caches: Vec::new(),
+            git: None,
+            lfs: Some(lfs),
+            proxy_env: Vec::new(),
+            bundle: String::new(),
+            installed: None,
+        }),
         claims: claims(entry),
         endpoints: Vec::new(),
         github_repos: entry.github.clone(),
@@ -242,7 +294,33 @@ pub fn call(at: &Placer, key: &PublicKey, key_of: impl Fn(&str) -> Option<Public
     Ok((Placed::new(at.placements, entry), upstream))
 }
 
+pub fn lfs(at: &Placer, key: &PublicKey, key_of: impl Fn(&str) -> Option<PublicKey>, request: &Request) -> Result<(Placed, u16), String> {
+    let LfsFields { port } = fields_of(request)?;
+    let entries = placements::load(at.placements).map_err(|e| format!("{e:#}"))?;
+    let entry = authorize(&entries, &request.placement, key, key_of)?;
+    if entry.lfs != Some(port) {
+        return Err(format!("port {port} is no LFS listener of `{}`", entry.id));
+    }
+    Ok((Placed::new(at.placements, entry), port))
+}
+
+pub fn wait(
+    at: &Placer,
+    key: &PublicKey,
+    key_of: impl Fn(&str) -> Option<PublicKey>,
+    request: &Request,
+) -> Result<(String, control::Request), String> {
+    let WaitFields { id, timeout } = fields_of(request)?;
+    let wait = control::Request { id: Some(id), timeout, ..control::Request::new(control::Op::AccessWait) };
+    asks::wait_params(&wait)?;
+    let entries = placements::load(at.placements).map_err(|e| format!("{e:#}"))?;
+    let entry = authorize(&entries, &request.placement, key, key_of)?;
+    Ok((entry.id.clone(), wait))
+}
+
 pub const NO_BROKER: &str = "this daemon's credential broker isn't up";
+
+pub const MAX_WAITS_PER_PLACEMENT: usize = 8;
 
 fn refuse(stream: Stream, peer: &Peer, op: &str, answer: &cred::Answer, log: fn(&str)) {
     let why = answer.why.as_deref().unwrap_or_default();
@@ -257,9 +335,41 @@ pub fn serve_call(at: &Placer, broker: Option<&Service>, peer: &Peer, key: Publi
             if let Err(e) = cred::write_answer(&stream, &cred::Answer::ok()) {
                 return log(&format!("fleet: cannot answer a CRED call from {}: {e}", peer.name));
             }
-            broker.serve_placed(&placed, &upstream, stream);
+            broker.serve_placed(&placed, To::Call(&upstream), stream);
         }
         Err(why) => refuse(stream, peer, "call", &cred::Answer::refused(why), log),
+    }
+}
+
+pub fn serve_lfs(at: &Placer, broker: Option<&Service>, peer: &Peer, key: PublicKey, request: Request, stream: Stream, log: fn(&str)) {
+    let Some(broker) = broker else { return refuse(stream, peer, "lfs", &cred::Answer::retryable(NO_BROKER), log) };
+    match lfs(at, &key, key_of_in(at.member), &request) {
+        Ok((placed, port)) => {
+            if let Err(e) = cred::write_answer(&stream, &cred::Answer::ok()) {
+                return log(&format!("fleet: cannot answer a CRED lfs from {}: {e}", peer.name));
+            }
+            broker.serve_placed(&placed, To::Lfs(port), stream);
+        }
+        Err(why) => refuse(stream, peer, "lfs", &cred::Answer::refused(why), log),
+    }
+}
+
+pub fn serve_wait(at: &Placer, broker: Option<&Service>, peer: &Peer, key: PublicKey, request: Request, stream: Stream, log: fn(&str)) {
+    let Some(broker) = broker else { return refuse(stream, peer, "wait", &cred::Answer::retryable(NO_BROKER), log) };
+    match wait(at, &key, key_of_in(at.member), &request) {
+        Ok((id, wait)) => {
+            let Some(_slot) = broker.wait_slot(&id, MAX_WAITS_PER_PLACEMENT) else {
+                let why = format!("`{id}` already has {MAX_WAITS_PER_PLACEMENT} waits held here: wait again once one ends");
+                return refuse(stream, peer, "wait", &cred::Answer::retryable(why), log);
+            };
+            let asks: &Registry = broker.asks();
+            if let Err(e) = cred::write_answer(&stream, &cred::Answer::ok()) {
+                return log(&format!("fleet: cannot answer a CRED wait from {}: {e}", peer.name));
+            }
+            let _ = stream.set_write_timeout(Some(control::FOLLOW_SILENCE));
+            asks::serve_wait(Some(asks), &id, &wait, &mut &stream, control::FOLLOW_PING);
+        }
+        Err(why) => refuse(stream, peer, "wait", &cred::Answer::refused(why), log),
     }
 }
 
@@ -305,10 +415,13 @@ fn placer_of(data: &Path, inst: &Instance) -> Result<(String, String), String> {
 }
 
 pub fn relay(data: PathBuf, socket_dir: PathBuf) -> placed::Relay {
-    Arc::new(move |inst, upstream| {
+    Arc::new(move |inst, to| {
         let (member, placement) = placer_of(&data, inst).map_err(Unrelayed::Unreachable)?;
         let stream = cred::open(&socket_dir, &member).map_err(|e| Unrelayed::Unreachable(format!("{e:#}")))?;
-        let request = CallFields { upstream: upstream.to_string() }.request(&placement);
+        let request = match to {
+            To::Call(upstream) => CallFields { upstream: upstream.to_string() }.request(&placement),
+            To::Lfs(port) => LfsFields { port }.request(&placement),
+        };
         let answer = cred::request(&stream, &request)
             .map_err(|e| Unrelayed::Unreachable(format!("the member `{member}` didn't take the call: {e:#}")))?;
         if !answer.ok {
@@ -342,6 +455,61 @@ pub fn open_on_placer(data: &Path, socket_dir: &Path, inst: &Instance, url: &str
         return Err(unanswered("not a URL to open".into()));
     }
     Ok(url)
+}
+
+pub fn waiter(data: PathBuf, socket_dir: PathBuf) -> PlacedWait {
+    Arc::new(move |inst, req, out| wait_on_placer(&data, &socket_dir, inst, req, out))
+}
+
+pub fn wait_on_placer(data: &Path, socket_dir: &Path, inst: &Instance, req: &control::Request, out: &mut dyn Write) {
+    match wait_stream(data, socket_dir, inst, req) {
+        Ok((member, stream)) => relay_wait(&stream, &member, out),
+        Err(resp) => {
+            let _ = out.write_all(control::encode_response(&resp).as_bytes());
+        }
+    }
+}
+
+fn wait_stream(data: &Path, socket_dir: &Path, inst: &Instance, req: &control::Request) -> Result<(String, Stream), Response> {
+    let (id, timeout) = asks::wait_params(req).map_err(|why| Response::new(Status::Usage, why))?;
+    let (member, placement) = placer_of(data, inst).map_err(|why| Response::new(Status::Failed, why))?;
+    let unreached = |why: String| Response::new(Status::NoHost, format!("the member `{member}`, which placed this sandbox, can't be reached: {why}"));
+    let stream = cred::open(socket_dir, &member).map_err(|e| unreached(format!("{e:#}")))?;
+    let fields = WaitFields { id: id.to_string(), timeout: Some(timeout.as_secs()) };
+    let answer = cred::request(&stream, &fields.request(&placement)).map_err(|e| unreached(format!("{e:#}")))?;
+    if !answer.ok {
+        let why = answer.why.unwrap_or_else(|| "no reason given".into());
+        return Err(match answer.retry {
+            true => unreached(why),
+            false => Response::new(Status::Denied, format!("the member `{member}`, which placed this sandbox, refused the wait: {why}")),
+        });
+    }
+    Ok((member, stream))
+}
+
+pub fn relay_wait(stream: &Stream, member: &str, out: &mut dyn Write) {
+    let _ = stream.set_read_timeout(Some(control::FOLLOW_SILENCE));
+    let mut from = BufReader::new(stream).take(control::MAX_RESPONSE as u64);
+    let cut = |why: String| Response::new(Status::NoHost, format!("the member `{member}`, which placed this sandbox, cut the wait: {why}"));
+    let resp = loop {
+        let mut line = String::new();
+        match from.read_line(&mut line) {
+            Ok(_) if line.trim_end() == control::FOLLOW_PING_LINE && line.ends_with('\n') => {
+                if out.write_all(line.as_bytes()).and_then(|()| out.flush()).is_err() {
+                    return;
+                }
+            }
+            Ok(_) if line.ends_with('\n') => {
+                if let Err(e) = from.read_to_string(&mut line) {
+                    break cut(e.to_string());
+                }
+                break control::decode_response(&line).unwrap_or_else(|e| cut(format!("a bad response: {e}")));
+            }
+            Ok(_) => break cut("the stream ended before its response".into()),
+            Err(e) => break cut(e.to_string()),
+        }
+    };
+    let _ = out.write_all(control::encode_response(&resp).as_bytes());
 }
 
 #[cfg(test)]
