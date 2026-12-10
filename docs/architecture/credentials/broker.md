@@ -127,7 +127,10 @@ Nothing is cached but the ids the fences resolve ([fence](fence.md#ids),
 phantom `credentials.toml`, the file store and the instance's config
 (`Config::load` of `Instance::config_dir`, `resolve_sandbox`), so an edit
 to a grant, a secret or `access.<kind>` applies to the next call, no
-rebuild.
+rebuild. A placed instance's `access` table is the one its placer last
+sent over `CRED`'s `state` (`Instance::placer_access`,
+[fleet](../daemon/fleet.md#cred)), read in place of its copy's
+(`Files::access`, `serve::placer_access`); its copy's until one arrives.
 
 ## Policy
 
@@ -214,7 +217,8 @@ only for a call carrying the phantom). First refusal answers:
    instance's profile; none names `devsandbox login <kind>`. A placed
    instance's claim (`InstanceClaim::state` set) never reads this host's
    home, which isn't its home: the call is refused (`policy::read_sources`,
-   the same for a brokered login's exchange).
+   the same for a brokered login's exchange), `granted` or `none`
+   alike.
 6. **Approved version**: the claim's version must be one the credential
    approved (`Entry::approved_claim`), else a refusal naming
    `devsandbox access approve <credential>`. A built-in claim

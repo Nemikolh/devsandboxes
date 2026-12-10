@@ -36,15 +36,11 @@ use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::brokerfile::{self, BrokerSpec, Mode, PhantomFile};
+use crate::brokerfile::{self, BrokerSpec, Mode, PhantomFile, SKIPPED_EXIT, WRITE_VERB};
 use crate::handoff::{self, Role};
 use crate::mux::{Conn, Mux, Refused};
 use crate::proto::{self, channel, ProxyHeader};
 use crate::proxy::{self, ProxyPort, Upstreams};
-
-pub const WRITE_VERB: &str = "phantom-write";
-
-const SKIPPED_EXIT: i32 = 3;
 
 const MAX_CONTENT: u64 = 1 << 20;
 

@@ -49,7 +49,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
 use crate::runtime::identity::Identity;
@@ -348,7 +348,7 @@ pub enum Placement {
 /// `[sandbox.<name>.access.<kind>]`. Arrays concatenate under `extends`
 /// (deduplicated at resolve), so a template's scopes reach every sandbox
 /// extending it and a sandbox can only add to them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Access {
     /// Scopes allowed outright.

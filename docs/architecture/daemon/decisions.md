@@ -122,6 +122,25 @@ coalesced pushes, stats at most every 7 s; a slow client is cut off.
 - Code: `serve::host::tick`, `serve::events::EventWatcher`,
   `runtime::Backend::events_argv`, `serve::snapshots`
 
+## CRED sync on its own thread
+
+A placer's `state` pushes and a worker's `wire` re-sends run on one
+`serve-cred-sync` thread, every 5 s and on the link graph moving; the
+placer recomputes a placement's state only when its own inputs moved
+(`credentials.toml`, its config files, its entry), sends it only when its
+digest isn't the one the worker last took, and retries an unreachable
+worker with a backoff of its own.
+
+- Why: a `CRED` request waits up to 30 s per read or write for a peer,
+  and a re-sent wiring up to 2 min for its answer, which the host poll's
+  thread must never do; stamps and a digest keep an idle fleet at a few
+  `stat`s per pass, and a per-placement backoff keeps one unreachable
+  worker from costing the others anything.
+- Rejected: the host poll: a slow peer would stall bridges; the daemon's
+  `watch` thread: a slow peer would delay every notification it
+  publishes; pushing on every pass: a request per placement every 5 s.
+- Code: `serve::fleet::cred_sync`, `serve::fleet::cred_state::digest`
+
 ## Forwards through the helper
 
 A forward binds a host listener and tunnels each connection over the

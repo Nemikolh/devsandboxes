@@ -765,12 +765,10 @@ is frozen: no new work on it.
   it over `CRED` (each `granted` or `none`), but calls aren't relayed
   there yet: the worker's broker refuses every call needing the
   credential and every brokered login (a tool's own login there is
-  refused until they are), and the answer isn't sent again on a login,
-  an `access` change or a link coming up (a `rebuild` asks again). The
-  placer saves the claims on its placement before the worker reads its
-  answer: an answer lost on the way (a timeout, a dropped link) leaves the
-  worker with its own phantoms, every claim `none`, until a `rebuild`
-  (the re-send on link-up will cover it). Its base-URL claims, and
+  refused until they are), whatever state the placer last sent. A
+  wiring sent again from the worker's daemon that the placer refuses
+  (an unapproved version) leaves every claim `none` until a `rebuild`,
+  even once approved there. Its base-URL claims, and
   every claim of one whose run carries no placement id, are skipped with
   a warning ([credentials](plans/active/credentials.md) step 1).
   → [images and features](architecture/instances/images-and-features.md#credential-claims),

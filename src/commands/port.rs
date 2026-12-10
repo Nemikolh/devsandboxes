@@ -718,6 +718,8 @@ image = "node"
             endpoints: Vec::new(),
             progress: None,
             github_repos: Vec::new(),
+            resend: None,
+            placer_access: None,
             build_notes: Vec::new(),
             git_env: Default::default(),
             created_unix: 0,

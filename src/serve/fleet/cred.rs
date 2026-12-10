@@ -15,7 +15,8 @@
 //! unread is reset, the answer with it; a handler refuses with
 //! [`refused`]. [`refuse`] answers a stream nothing here can serve the
 //! same way, its request read first. The opener's end is [`open`] then
-//! [`request`].
+//! [`request`], or [`request_with`] for an op whose bytes go before its
+//! answer.
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -207,6 +208,10 @@ pub fn open(dir: &Path, member: &str) -> Result<Stream> {
 }
 
 pub fn request(stream: &Stream, req: &Request) -> Result<Answer> {
+    request_with(stream, req, &[])
+}
+
+pub fn request_with(stream: &Stream, req: &Request, bytes: &[u8]) -> Result<Answer> {
     let line = req.line();
     if line.len() > LINE_LIMIT {
         bail!("the CRED request is {} bytes (at most {LINE_LIMIT})", line.len());
@@ -214,6 +219,7 @@ pub fn request(stream: &Stream, req: &Request) -> Result<Answer> {
     stream.set_write_timeout(Some(WAIT)).context("cannot set a write timeout")?;
     stream.set_read_timeout(Some(WAIT)).context("cannot set a read timeout")?;
     (&*stream).write_all(line.as_bytes()).context("cannot send the CRED request")?;
+    (&*stream).write_all(bytes).context("cannot send the CRED request's bytes")?;
     let answer = read_line(&mut &*stream, "CRED answer").and_then(|line| Answer::parse(&line)).map_err(anyhow::Error::msg)?;
     stream.set_read_timeout(None).context("cannot clear the read timeout")?;
     stream.set_write_timeout(None).context("cannot clear the write timeout")?;

@@ -30,7 +30,8 @@
 //! it the claims over `CRED` (`serve::fleet::wiring`) instead of reading a
 //! home here, wires each as a local one, and keeps the answer's `granted` or
 //! `none` on `InstanceClaim::state`; a placer that can't be asked makes
-//! each `none`, and its unapproved version refuses the run.
+//! each `none` and marks the record for the daemon to send again
+//! (`Wired::resend`), and its unapproved version refuses the run.
 
 use std::path::Path;
 
@@ -105,6 +106,7 @@ pub(super) struct Wired {
     pub(super) ca: Option<MemberCert>,
     pub(super) env: Vec<(String, String)>,
     pub(super) git: Vec<(String, String)>,
+    pub(super) resend: Option<instance::Resend>,
 }
 
 pub(super) struct MemberCert {
@@ -140,7 +142,7 @@ pub(super) fn wire(
         None => instance::mint_incarnation()?,
     };
     let mut wired =
-        Wired { incarnation, claims: Vec::new(), intercept: None, ca: None, env: Vec::new(), git: Vec::new() };
+        Wired { incarnation, claims: Vec::new(), intercept: None, ca: None, env: Vec::new(), git: Vec::new(), resend: None };
     let (kept, home_of) = match found.is_empty() {
         true => (Vec::new(), Home::Here),
         false => brokered_here(dir, instance::select(found)?, placement)?,
@@ -177,7 +179,7 @@ pub(super) fn wire(
             crate::serve::fleet::wiring::ask(&crate::serve::endpoint::socket_dir()?, member, placement, wire)
         };
         let at = PlacedAt { home, owner, targets, lfs: planned.lfs, placer: member, instance, rebuilt: prior.is_some() };
-        wire_placed(&kept, &mut claims, &at, now, asked)?;
+        wired.resend = wire_placed(&kept, &mut claims, &at, now, asked)?;
     }
     for (selected, record) in kept.iter().zip(claims.iter()) {
         wired.env.extend(instance::env(selected, record));
@@ -451,7 +453,7 @@ struct PlacedAt<'a> {
 
 #[cfg(unix)]
 fn wire_request(kept: &[Selected], claims: &[InstanceClaim], at: &PlacedAt) -> crate::serve::fleet::wiring::WireRequest {
-    use crate::serve::fleet::wiring::{Template, WireClaim, WireRequest};
+    use crate::serve::fleet::wiring::{WireClaim, WireRequest};
     let claims = kept
         .iter()
         .zip(claims)
@@ -463,7 +465,7 @@ fn wire_request(kept: &[Selected], claims: &[InstanceClaim], at: &PlacedAt) -> c
             minted: r.minted.clone(),
             files: instance::login_files(s, at.home, at.targets)
                 .into_iter()
-                .map(|(feature, f)| Template { feature: feature.to_string(), path: f.path.clone(), template: f.template.clone() })
+                .map(|(feature, f)| instance::Template { feature: feature.to_string(), path: f.path.clone(), template: f.template.clone() })
                 .collect(),
         })
         .collect();
@@ -477,23 +479,23 @@ fn wire_placed(
     at: &PlacedAt,
     now: u64,
     ask: impl FnOnce(&crate::serve::fleet::wiring::WireRequest) -> Result<crate::serve::fleet::wiring::WireAnswer>,
-) -> Result<()> {
-    use instance::ClaimState;
+) -> Result<Option<instance::Resend>> {
+    use crate::serve::fleet::wiring;
     if kept.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let request = wire_request(kept, claims, at);
-    let answer = match ask(&request) {
-        Ok(answer) => answer,
+    let (answer, resend) = match ask(&request) {
+        Ok(answer) => (answer, None),
         Err(e) => {
             let kinds: Vec<String> = claims.iter().map(|c| format!("`{}`", c.kind)).collect();
             super::notes::noted!(
                 "warning: `{}`, which placed this sandbox, wasn't asked about its claims ({e:#}): {} wired with no \
-                 credential; a rebuild asks again",
+                 credential; it is asked again once reachable",
                 at.placer,
                 kinds.join(", ")
             );
-            Default::default()
+            (Default::default(), Some(wiring::resend_of(&request, at.owner)))
         }
     };
     if let Some(r) = &answer.refused {
@@ -502,15 +504,14 @@ fn wire_placed(
     for line in &answer.notes {
         super::notes::noted!("{line}");
     }
-    for ((selected, record), sent) in kept.iter().zip(claims.iter_mut()).zip(&request.claims) {
+    for (selected, record) in kept.iter().zip(claims.iter_mut()) {
         let rendered = instance::render_files(selected, record, at.home, at.owner, at.targets, &instance::Held::Nothing, now);
         for w in rendered.warnings {
             super::notes::noted!("warning: {w}");
         }
         record.files = rendered.files;
-        let answered = answer.claims.iter().find(|c| c.kind == record.kind);
-        record.state = Some(answered.map_or(ClaimState::None, |c| c.state));
-        if let Some(why) = answered.and_then(|c| c.why.as_deref()) {
+        let why = answer.claims.iter().find(|c| c.kind == record.kind).and_then(|c| c.why.as_deref());
+        if let Some(why) = why {
             super::notes::noted!(
                 "warning: {}: the `{}` claim is wired with no credential: `{}` refused it: {why}",
                 features_label(&selected.features()),
@@ -518,17 +519,9 @@ fn wire_placed(
                 at.placer
             );
         }
-        let Some(granted) = answered.filter(|c| c.state == ClaimState::Granted) else { continue };
-        record.minted = granted.minted.clone();
-        let asked: Vec<String> = sent.files.iter().map(|t| format!("{}/{}", at.home.trim_end_matches('/'), t.path)).collect();
-        record.files.extend(granted.files.iter().filter(|f| asked.contains(&f.path)).map(|f| instance::File {
-            path: f.path.clone(),
-            owner: at.owner.to_string(),
-            content: f.content.clone(),
-            from_login: true,
-        }));
     }
-    Ok(())
+    wiring::apply(claims, &request, &answer, at.owner);
+    Ok(resend)
 }
 
 #[cfg(unix)]
@@ -1143,13 +1136,14 @@ pub(crate) mod tests {
             notes: vec!["warning: from the placer".into()],
             refused: None,
         };
-        let ((), lines) = super::super::notes::capture(|| {
+        let (resend, lines) = super::super::notes::capture(|| {
             wire_placed(&kept, &mut claims, &AT_LAP, 0, |w| {
                 sent = Some(w.clone());
                 Ok(answer)
             })
             .unwrap()
         });
+        assert_eq!(resend, None, "answered: nothing to send again");
         let sent = sent.unwrap();
         assert_eq!(sent.home, "/home/dev");
         let templates: Vec<(&str, &str, &str)> = sent.claims.iter().flat_map(|c| c.files.iter().map(move |t| (c.kind.as_str(), t.feature.as_str(), t.path.as_str()))).collect();
@@ -1177,20 +1171,43 @@ pub(crate) mod tests {
         let (kept, mut claims) = placed(codex_and_github());
         let none = |kind: &str| ClaimAnswer { kind: kind.into(), state: ClaimState::None, why: None, minted: Default::default(), files: vec![] };
         let answer = WireAnswer { claims: vec![none("chatgpt"), none("github")], ..Default::default() };
-        wire_placed(&kept, &mut claims, &AT_LAP, 0, |_| Ok(answer)).unwrap();
+        assert_eq!(wire_placed(&kept, &mut claims, &AT_LAP, 0, |_| Ok(answer)).unwrap(), None);
         assert_eq!(claims.iter().map(|c| c.state).collect::<Vec<_>>(), [Some(ClaimState::None); 2]);
         assert!(claims[0].files.is_empty(), "no auth.json without a login: {:?}", claims[0].files);
 
         let (kept, mut claims) = placed(codex_and_github());
-        let ((), lines) = super::super::notes::capture(|| {
+        let (resend, lines) = super::super::notes::capture(|| {
             wire_placed(&kept, &mut claims, &AT_LAP, 0, |_| anyhow::bail!("cannot reach the member `lap`")).unwrap()
         });
         assert_eq!(claims.iter().map(|c| c.state).collect::<Vec<_>>(), [Some(ClaimState::None); 2]);
         assert!(claims[0].files.is_empty() && claims[1].files.len() == 1, "wired as none");
+        let resend = resend.expect("unanswered (unreachable, or the answer lost): sent again");
+        assert_eq!((resend.home.as_str(), resend.owner.as_str()), ("/home/dev", "dev"));
+        let templates: Vec<(&str, &str)> = resend.files.iter().flat_map(|(k, ts)| ts.iter().map(move |t| (k.as_str(), t.path.as_str()))).collect();
+        assert_eq!(templates, [("chatgpt", ".codex/auth.json")], "the templates it sent, kept for the resend");
         assert!(
             lines.iter().any(|l| l.starts_with("warning: `lap`, which placed this sandbox, wasn't asked about its claims (cannot reach the member `lap`): `chatgpt`, `github` wired with no credential")),
             "{lines:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_placed_rebuild_sends_the_instances_prior_phantoms_again() {
+        let kept = instance::select(codex_and_github()).unwrap();
+        let mut prior = instance::plan(&kept, &[], None, None, None, &[], instance::mint_phantom).unwrap().claims;
+        prior[0].minted.insert("refresh_token".into(), instance::mint_phantom(&instance::tests::codex()).unwrap());
+        let mut claims = instance::plan(&kept, &prior, None, None, None, &[], instance::mint_phantom).unwrap().claims;
+        let mut sent = None;
+        let rebuilt = PlacedAt { rebuilt: true, ..AT_LAP };
+        wire_placed(&kept, &mut claims, &rebuilt, 0, |w| {
+            sent = Some(w.clone());
+            Ok(Default::default())
+        })
+        .unwrap();
+        let sent: Vec<(String, std::collections::BTreeMap<String, String>)> = sent.unwrap().claims.into_iter().map(|c| (c.phantom, c.minted)).collect();
+        let had: Vec<(String, std::collections::BTreeMap<String, String>)> = prior.into_iter().map(|c| (c.phantom, c.minted)).collect();
+        assert_eq!(sent, had, "`wire` plans a rebuild over the prior record, so its phantoms go to the placer again");
     }
 
     #[cfg(unix)]
@@ -1242,6 +1259,7 @@ pub(crate) mod tests {
             github: Vec::new(),
             claims: Vec::new(),
             lfs: None,
+            sent: None,
         };
         let path = l_data.join("placements.json");
         placements::update(&path, |all| placements::record(all, entry)).unwrap();
@@ -1258,7 +1276,7 @@ pub(crate) mod tests {
         assert_eq!((&kept_there[0].kind, &kept_there[0].phantom, &kept_there[0].minted), (&claims[0].kind, &claims[0].phantom, &claims[0].minted));
 
         let (kept, mut claims) = placed(vec![("./codex".into(), instance::tests::codex())]);
-        let ((), lines) = super::super::notes::capture(|| {
+        let (_, lines) = super::super::notes::capture(|| {
             wire_placed(&kept, &mut claims, &AT_LAP, 0, |w| wiring::ask(&pair.k_dir, "lap", "P-0000000000ZZ", w)).unwrap()
         });
         assert_eq!(claims[0].state, Some(ClaimState::None));

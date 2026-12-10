@@ -3832,3 +3832,25 @@ fn a_handshake_when_state_toml_cant_be_read_gets_the_503_any_call_gets() {
     assert!(ws_closed(&mut tls));
     assert!(up.heads.lock().unwrap().is_empty());
 }
+
+#[test]
+fn a_placed_instance_reads_the_access_table_its_placer_sent_over_its_copys() {
+    let data = std::env::temp_dir().join(format!("dsv-broker-placer-access-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let copy = data.join("copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(copy.join("devsandboxes.toml"), "[sandbox.web]\nimage = \"x\"\n[sandbox.web.access.sentry]\nscopes = [\"own:copy\"]\n").unwrap();
+    let registry = asks::Registry::new(data.clone());
+    let grants = Grants::new(&registry);
+    let files = Files { data: &data, github: None, orgs: None, grants: &grants };
+    let mut inst = crate::broker::policy::tests::instance("web-1", Vec::new());
+    inst.config_dir = Some(copy);
+    assert_eq!(files.access(&inst, "sentry").unwrap().unwrap().scopes, ["own:copy"], "none received: its copy's");
+    let sent = Access { scopes: vec!["project:read".into()], ..Access::default() };
+    inst.placer_access = Some(BTreeMap::from([("sentry".to_string(), sent.clone())]));
+    assert_eq!(files.access(&inst, "sentry").unwrap(), Some(sent), "the placer's, over its copy's");
+    assert_eq!(files.access(&inst, "github").unwrap(), None, "a kind the placer's table leaves out has none");
+    inst.config_dir = None;
+    assert!(files.access(&inst, "sentry").is_ok(), "the copy isn't read");
+    let _ = std::fs::remove_dir_all(&data);
+}

@@ -79,6 +79,10 @@ pub struct Instance {
     pub incarnation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claims: Vec<crate::credentials::instance::InstanceClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resend: Option<crate::credentials::instance::Resend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placer_access: Option<BTreeMap<String, crate::config::Access>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<crate::endpoints::Endpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -480,6 +484,8 @@ mod tests {
                     installed: Some("ab".repeat(32)),
                 }),
                 github_repos: vec!["o/r".into()],
+                resend: None,
+                placer_access: None,
                 build_notes: vec!["warning: w".into()],
                 git_env: Default::default(),
                 progress: None,

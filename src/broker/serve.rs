@@ -2449,6 +2449,9 @@ impl Sources for Files<'_> {
     }
 
     fn access(&self, inst: &Instance, kind: &str) -> Result<Option<Access>> {
+        if let Some(received) = placer_access(inst, kind) {
+            return Ok(received);
+        }
         let Some(dir) = &inst.config_dir else {
             bail!("the instance was recorded without its config root: rebuild it");
         };
@@ -2476,6 +2479,10 @@ impl Sources for Files<'_> {
     fn secret(&self, name: &str) -> Result<Option<Record>> {
         Store::in_data(self.data).get(name)
     }
+}
+
+fn placer_access(inst: &Instance, kind: &str) -> Option<Option<Access>> {
+    inst.placer_access.as_ref().map(|table| table.get(kind).cloned())
 }
 
 fn waiting(id: &str, key: &AskKey) -> String {

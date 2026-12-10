@@ -12,8 +12,8 @@
 //!   [`Host`] poll stopped, its git guard watch told to stop and its
 //!   bridges quiesced (no new stream reaches them), read side of every
 //!   connection shut down and up to [`DRAIN_TIMEOUT`] waited; then each
-//!   part stops before what it calls through (agent routes, routes,
-//!   publisher, machine links), then the forward [`Registry`].
+//!   part stops before what it calls through (`CRED` sync, agent routes,
+//!   routes, publisher, machine links), then the forward [`Registry`].
 //!   State-writing control ops in flight get their own
 //!   [`SETTLE_TIMEOUT`]: one still running then returns at once
 //!   and leaks the start lock to the process's end, so no successor writes
@@ -385,11 +385,25 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             log,
         })
     });
+    let cred_sync = shared.data_dir().filter(|_| shared.member.is_some()).map(|data| {
+        fleet::cred_sync::CredSync::spawn(fleet::cred_sync::Io {
+            dir: dir.to_path_buf(),
+            data: data.to_path_buf(),
+            state: shared.state.clone(),
+            every: fleet::cred_sync::EVERY,
+            write: fleet::cred_sync::write_in,
+            log,
+        })
+    });
     if let (Some(routes), Some(agents)) = (&routes, &agent_routes) {
         let (routes, agents) = (routes.poke(), agents.poke());
+        let creds = cred_sync.as_ref().map(fleet::cred_sync::CredSync::poke);
         shared.graph.on_change(Box::new(move || {
             routes.poke();
             agents.poke();
+            if let Some(creds) = &creds {
+                creds.poke();
+            }
         }));
     }
     let _ = shared.runner.set(match &opts.verbs {
@@ -520,6 +534,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     let mut bridges = host.as_mut().and_then(Host::quiesce);
     shared.drain(DRAIN_TIMEOUT);
     drop(watcher);
+    drop(cred_sync);
     drop(agent_routes);
     drop(routes);
     drop(publisher);
@@ -1071,13 +1086,21 @@ impl Shared {
                 let placements = fleet::placements::path_next_to(&self.state);
                 let me = self.fleet_log().map(|(_, me)| me);
                 self.spawn_channel("serve-cred", move || {
-                    let handlers = fleet::cred::Handlers::default().with(fleet::cred::Op::Wire, |peer, key, request, stream| {
-                        let (Some(data), Some(name)) = (&data, &me) else {
-                            return fleet::cred::refused(stream, "this daemon is no fleet member");
-                        };
-                        let at = fleet::wiring::Placer { data, placements: &placements, state: &state, name };
-                        fleet::wiring::serve(&at, member.as_deref(), peer, key, request, stream, log);
-                    });
+                    let handlers = fleet::cred::Handlers::default()
+                        .with(fleet::cred::Op::Wire, |peer, key, request, stream| {
+                            let (Some(data), Some(name)) = (&data, &me) else {
+                                return fleet::cred::refused(stream, "this daemon is no fleet member");
+                            };
+                            let at = fleet::wiring::Placer { data, placements: &placements, state: &state, name };
+                            fleet::wiring::serve(&at, member.as_deref(), peer, key, request, stream, log);
+                        })
+                        .with(fleet::cred::Op::State, |peer, key, request, stream| {
+                            let Some(data) = &data else {
+                                return fleet::cred::refused(stream, "this daemon is no fleet member");
+                            };
+                            let at = fleet::cred_state::Worker { data, state: &state, member: member.as_deref() };
+                            fleet::cred_state::serve(&at, peer, key, request, stream, log);
+                        });
                     fleet::cred::serve(&peer, stream, &handlers, log)
                 })
             }
@@ -3028,6 +3051,7 @@ fn record_placement(
         github: recorded.fence,
         claims: Vec::new(),
         lfs: None,
+        sent: None,
     };
     let path = placements::path_next_to(&shared.state);
     placements::update(&path, |all| placements::record(all, entry.clone())).with_context(|| format!("cannot write {}", path.display()))?;

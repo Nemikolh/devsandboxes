@@ -45,6 +45,14 @@ use super::escape::{escape, unescape};
 /// Where the host writes the broker file (0644).
 pub const PATH: &str = "/run/devsandbox/broker";
 
+/// The helper's verb writing one `file`, run as its owner:
+/// `devsbd phantom-write <path> <phantom>`, the content on stdin.
+pub const WRITE_VERB: &str = "phantom-write";
+
+/// [`WRITE_VERB`]'s exit when the path holds something other than a file
+/// with the phantom, left as is.
+pub const SKIPPED_EXIT: i32 = 3;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BrokerSpec {
     pub listeners: Vec<Listener>,

@@ -510,6 +510,7 @@ mod tests {
             github: Vec::new(),
             claims: Vec::new(),
             lfs: None,
+            sent: None,
         };
         (dir, web, there, entry)
     }

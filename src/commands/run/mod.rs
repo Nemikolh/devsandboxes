@@ -255,6 +255,8 @@ pub fn run(
         claims: Vec::new(),
         endpoints: Vec::new(),
         github_repos: Vec::new(),
+        resend: None,
+        placer_access: None,
         build_notes: Vec::new(),
         git_env: Default::default(),
         progress: None,
@@ -320,6 +322,18 @@ pub fn run(
         }
     });
     log.outcome(result).map(|()| Some(instance))
+}
+
+fn save_record(fresh: &mut State, instance: &str, mut record: Instance) -> Instance {
+    if let Some(on_disk) = fresh.instances.get(instance).filter(|i| i.instance_id == record.instance_id) {
+        crate::credentials::instance::keep_minted(&mut record.claims, &on_disk.claims);
+        if record.placement.is_some() && on_disk.placement == record.placement && on_disk.placer_access.is_some() {
+            record.placer_access = on_disk.placer_access.clone();
+            crate::credentials::instance::keep_placer_state(&mut record.claims, &on_disk.claims);
+        }
+    }
+    fresh.instances.insert(instance.to_string(), record.clone());
+    record
 }
 
 #[cfg(unix)]
@@ -961,6 +975,8 @@ pub(crate) fn materialize(
         forwarded_ports,
         incarnation: Some(wired.incarnation),
         claims: wired.claims,
+        resend: wired.resend,
+        placer_access: None,
         endpoints: feature.endpoints,
         intercept: wired.intercept,
         github_repos,
@@ -970,14 +986,7 @@ pub(crate) fn materialize(
         progress: Some(tracker.progress()),
         created_unix: Instance::now(),
     };
-    let record = State::update(|fresh| {
-        let mut record = record;
-        if let Some(on_disk) = fresh.instances.get(instance).filter(|i| i.instance_id == record.instance_id) {
-            crate::credentials::instance::keep_minted(&mut record.claims, &on_disk.claims);
-        }
-        fresh.instances.insert(instance.to_string(), record.clone());
-        Ok(record)
-    })?;
+    let record = State::update(|fresh| Ok(save_record(fresh, instance, record)))?;
     state.instances.insert(instance.to_string(), record);
     #[cfg(unix)]
     if let Some(cert) = wired.ca.as_ref().filter(|c| c.grew) {
@@ -1321,10 +1330,54 @@ mod tests {
             endpoints: Vec::new(),
             progress: None,
             github_repos: Vec::new(),
+            resend: None,
+            placer_access: None,
             build_notes: Vec::new(),
             git_env: Default::default(),
             created_unix: 0,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_state_its_placer_sent_mid_rebuild_survives_the_rebuilds_record() {
+        use crate::credentials::instance::{ClaimState, InstanceClaim};
+        let claim = |state| InstanceClaim {
+            kind: "chatgpt".into(),
+            features: vec!["./codex".into()],
+            builtin: true,
+            version: "v".into(),
+            claim: "{}".into(),
+            phantom: "dsbx_chatgpt_x".into(),
+            minted: Default::default(),
+            listeners: Vec::new(),
+            files: Vec::new(),
+            git_hosts: Vec::new(),
+            state: Some(state),
+        };
+        let placed = |state| Instance { placement: Some("P-0123456789AB".into()), claims: vec![claim(state)], ..instance("web-2") };
+        let table = std::collections::BTreeMap::from([("chatgpt".to_string(), crate::config::Access { credential: Some("c".into()), ..Default::default() })]);
+        let mut fresh = State::default();
+        fresh.instances.insert("web-2".into(), placed(ClaimState::None));
+        let sent = crate::serve::fleet::cred_state::StateRequest {
+            claims: [("chatgpt".to_string(), ClaimState::Granted)].into(),
+            access: table.clone(),
+        };
+        crate::serve::fleet::cred_state::apply(fresh.instances.get_mut("web-2").unwrap(), &sent);
+        let saved = save_record(&mut fresh, "web-2", placed(ClaimState::None));
+        assert_eq!(saved.placer_access, Some(table.clone()), "the push that landed during the rebuild");
+        assert_eq!(saved.claims[0].state, Some(ClaimState::Granted));
+        assert_eq!(fresh.instances["web-2"].placer_access, Some(table.clone()));
+
+        let mut unpushed = State::default();
+        unpushed.instances.insert("web-2".into(), placed(ClaimState::Granted));
+        let saved = save_record(&mut unpushed, "web-2", placed(ClaimState::None));
+        assert_eq!((saved.placer_access, saved.claims[0].state), (None, Some(ClaimState::None)), "no push: the rebuild's own answer");
+
+        let mut elsewhere = State::default();
+        elsewhere.instances.insert("web-2".into(), Instance { placement: Some("P-ZZZZZZZZZZZZ".into()), placer_access: Some(table), ..placed(ClaimState::Granted) });
+        let saved = save_record(&mut elsewhere, "web-2", placed(ClaimState::None));
+        assert_eq!((saved.placer_access, saved.claims[0].state), (None, Some(ClaimState::None)), "another placement's");
     }
 
     #[test]

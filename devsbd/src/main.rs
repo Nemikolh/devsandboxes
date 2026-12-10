@@ -13,7 +13,7 @@
 //! link); an older helper has no such verb, which reads as "none". The `mod`s
 //! under `#[path]` live in the root crate (`devsbd/` isn't packaged) so both
 //! sides share one copy. `thread put|send|withdraw|rm` queue in the outbox (no
-//! host needed), `thread ls` asks the host; `broker::WRITE_VERB` is internal,
+//! host needed), `thread ls` asks the host; `brokerfile::WRITE_VERB` is internal,
 //! run by the daemon as a phantom file's owner.
 
 mod boot;
@@ -92,7 +92,7 @@ fn main() {
         Some("daemon") => exit_on_err(daemon::run(&build_hash())),
         Some("bridge") => exit_on_err(bridge::run(&build_hash())),
         Some("boot") => exit_on_err(boot::run()),
-        Some(broker::WRITE_VERB) => std::process::exit(broker::write_main(&args.collect::<Vec<_>>())),
+        Some(brokerfile::WRITE_VERB) => std::process::exit(broker::write_main(&args.collect::<Vec<_>>())),
         Some("notify") => exit_on_err(outbox::run(&args.collect::<Vec<_>>())),
         Some("open") => std::process::exit(open::run("devsbd open", std::env::args_os().skip(2).collect())),
         Some("thread") => {

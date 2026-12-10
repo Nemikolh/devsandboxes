@@ -16,14 +16,16 @@
 //! always a claim the placer parsed itself. An unapproved version is
 //! recorded pending with its origin and the whole wiring refused
 //! ([`WireAnswer::refused`]); a request that can't be served at all is the
-//! `ok: false` line.
+//! `ok: false` line. The worker takes an answer the same way at `run` and
+//! when its daemon sends an unanswered wiring again ([`apply`],
+//! [`resend_request`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -35,7 +37,7 @@ use crate::commands::run::claims::{self, Asked, NeedsApproval, Unapproved};
 use crate::commands::run::notes;
 use crate::credentials::claim::{self, Mode};
 use crate::credentials::home::{Origin, TooManyPending};
-use crate::credentials::instance::{self, ClaimState, Held, InstanceClaim, Selected};
+use crate::credentials::instance::{self, ClaimState, Held, InstanceClaim, Resend, Selected, Template};
 use crate::serve::endpoint::Stream;
 
 pub const ANSWER_WAIT: Duration = Duration::from_secs(120);
@@ -72,15 +74,6 @@ pub struct WireClaim {
     /// The phantom files filled from a login, under no shared mount.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Template>,
-}
-
-/// A phantom file's template, as its feature declares it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Template {
-    pub feature: String,
-    /// Relative to [`WireRequest::home`].
-    pub path: String,
-    pub template: String,
 }
 
 /// The line after `{"ok":true}`.
@@ -347,6 +340,7 @@ pub fn answer(
         if let Some(e) = all.iter_mut().find(|e| e.id == placement) {
             e.claims = kept;
             e.lfs = wire.lfs;
+            e.sent = None;
         }
     })
     .map_err(|e| format!("{e:#}"))?;
@@ -387,16 +381,73 @@ pub fn serve(at: &Placer, member: Option<&Path>, peer: &Peer, key: PublicKey, re
     }
 }
 
+#[derive(Debug)]
+pub struct NotServed(pub String);
+
+impl std::fmt::Display for NotServed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "refused: {}", self.0)
+    }
+}
+
+impl std::error::Error for NotServed {}
+
 pub fn ask(dir: &Path, member: &str, placement: &str, wire: &WireRequest) -> Result<WireAnswer> {
-    let stream = cred::open(dir, member)?;
-    let answer = cred::request(&stream, &wire.request(placement))?;
+    ask_on(&cred::open(dir, member)?, placement, wire)
+}
+
+pub fn ask_on(stream: &Stream, placement: &str, wire: &WireRequest) -> Result<WireAnswer> {
+    let answer = cred::request(stream, &wire.request(placement))?;
     if !answer.ok {
-        bail!("refused: {}", answer.why.as_deref().unwrap_or("no reason given"));
+        return Err(NotServed(answer.why.unwrap_or_else(|| "no reason given".into())).into());
     }
     stream.set_read_timeout(Some(ANSWER_WAIT)).context("cannot set a read timeout")?;
-    let line = cred::read_line(&mut &stream, "wire answer").map_err(anyhow::Error::msg)?;
+    let line = cred::read_line(&mut &*stream, "wire answer").map_err(anyhow::Error::msg)?;
     WireAnswer::parse(&line).map_err(anyhow::Error::msg)
 }
+
+pub fn apply(claims: &mut [InstanceClaim], sent: &WireRequest, answer: &WireAnswer, owner: &str) -> Vec<(String, instance::File)> {
+    let mut written = Vec::new();
+    for record in claims.iter_mut() {
+        let answered = answer.claims.iter().find(|c| c.kind == record.kind);
+        record.state = Some(answered.map_or(ClaimState::None, |c| c.state));
+        record.drop_login_files();
+        let Some(granted) = answered.filter(|c| c.state == ClaimState::Granted) else { continue };
+        record.minted = granted.minted.clone();
+        let templates = sent.claims.iter().filter(|c| c.kind == record.kind).flat_map(|c| &c.files);
+        let asked: Vec<String> = templates.map(|t| format!("{}/{}", sent.home.trim_end_matches('/'), t.path)).collect();
+        for f in granted.files.iter().filter(|f| asked.contains(&f.path)) {
+            let file = instance::File { path: f.path.clone(), owner: owner.to_string(), content: f.content.clone(), from_login: true };
+            written.push((record.phantom.clone(), file.clone()));
+            record.files.push(file);
+        }
+    }
+    written
+}
+
+pub fn resend_of(wire: &WireRequest, owner: &str) -> Resend {
+    let files = wire.claims.iter().filter(|c| !c.files.is_empty()).map(|c| (c.kind.clone(), c.files.clone())).collect();
+    Resend { home: wire.home.clone(), owner: owner.to_string(), files }
+}
+
+pub fn resend_request(key: &str, inst: &crate::state::Instance) -> Option<WireRequest> {
+    let resend = inst.resend.as_ref()?;
+    let claims = inst
+        .claims
+        .iter()
+        .map(|c| WireClaim {
+            kind: c.kind.clone(),
+            features: c.features.clone(),
+            claim: c.claim.clone(),
+            phantom: c.phantom.clone(),
+            minted: c.minted.clone(),
+            files: resend.files.get(&c.kind).cloned().unwrap_or_default(),
+        })
+        .collect();
+    let lfs = inst.intercept.as_ref().and_then(|i| i.lfs);
+    Some(WireRequest { claims, home: resend.home.clone(), instance: key.to_string(), lfs })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -490,6 +541,7 @@ mod tests {
             github: Vec::new(),
             claims: Vec::new(),
             lfs: None,
+            sent: None,
         }
     }
 

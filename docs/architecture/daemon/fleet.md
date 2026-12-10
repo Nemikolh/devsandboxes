@@ -1397,7 +1397,8 @@ destination the same way), so a placed run needs no ssh of its own. A
   record and the GitHub fence they make kept on the entry. The worker's
   `CRED` `wire` ([CRED](#cred)) adds the claims it wired
   (`placements::PlacedClaim`: kind, version, phantoms) and its LFS
-  listener port. The record's
+  listener port, and `state` the digest of the last state the worker
+  took (`Entry::sent`). The record's
   lines and the profile note (`profile::profile_note`) go into the
   output. A record or write that fails refuses the run (`failed`), nothing
   forwarded; a `placements.json` of another version is never rewritten,
@@ -3671,8 +3672,8 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   `state`, `call`, `open`, `lfs`, `wait`: `unknown op`) and an op
   without a handler in the `cred::Handlers` it serves with (`not
   served`); each refusal is logged (`fleet: refused a CRED <op> from
-  <peer>: <why>`). The daemon's `Handlers` serves `wire` (below); every
-  other op is `not served`.
+  <peer>: <why>`). The daemon's `Handlers` serves `wire` and `state`
+  (below); every other op is `not served`.
 - **The opener**: `cred::open` reaches the member through
   `fleet::route::connect` for `CRED` (its link socket, else its route
   socket), `cred::request` writes the request (refusing one over the cap
@@ -3728,9 +3729,10 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
     phantoms, and for a granted one its files filled from the login it
     holds (`instance::render_files` over `Held::Login` and its own
     templates, phantoms only), plus its `warning:`/`note:` lines. The
-    entry is written before the answer is: an answer the worker never
-    reads leaves the entry with the claims and the worker with its
-    own phantoms, all `none`.
+    entry is written before the answer is, its `Entry::sent` cleared so
+    a `state` follows (below): an answer the worker never reads leaves
+    the entry with the claims and the worker with its own phantoms, all
+    `none`, until the worker sends the request again.
   - **The worker** reads the answer within `wiring::ANSWER_WAIT` (2 min,
     a first fetch of the features included), writes its lines into the
     run's output, warns for each claim answered `none` with why, wires
@@ -3740,7 +3742,75 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
     (`claims::Refused`), naming `devsandbox access approve <credential>`
     on the placing member; anything else that fails (no link, a timeout,
     an `ok: false`) wires each claim `none` with a warning, and the run
-    goes on.
+    goes on, its record marked to be sent again (`Instance::resend`,
+    `instance::Resend`: the container's home, the files' owner and the
+    templates it sent, per kind; `wiring::resend_of`).
+- **The re-send** (`fleet::cred_sync`): the worker's daemon sends the
+  `wire` request again for each instance marked so, its claims and
+  phantoms from the record (`wiring::resend_request`), until one is
+  answered: a placer it can't reach (no link nor route, a stream cut
+  before the answer) is asked again on the next pass, the first failure
+  logged; an `ok: false` or an unapproved version ends it with a log
+  line (the latter naming `devsandbox access approve <credential>` on
+  the placer, then a `rebuild`), every claim staying `none`. An answer
+  replaces the record's claims as at `run` (`wiring::apply`: each
+  claim's state and minted phantoms, its login-filled files replaced by
+  the granted ones' for the paths sent), applied only while the record
+  is the one sent from (same `instance_id`, same `resend`). Each granted
+  file is written into the running container now, one by one
+  (`cred_sync::write_in`: `devsbd phantom-write`, `brokerfile::WRITE_VERB`,
+  exec'd as the file's owner, so devsbd replaces only its own phantom
+  file), each outcome logged (`cred_sync::write_outcome`: its
+  `brokerfile::SKIPPED_EXIT` is "left as is: it holds other content");
+  a container not running gets them from the helper at its next start,
+  from the broker file. A placed `rebuild` wires anew: `instance::plan`
+  keeps the prior record's phantoms, which `wire` sends.
+- **`state`** (`fleet::cred_state`): the placer's daemon sends each
+  placement it settled (an entry with claims and an instance name)
+  `cred_state::StateRequest`: each kept claim, `granted` while
+  `home::resolve` finds a credential for the entry's profile (and
+  `access.<kind>.credential`) whose approved versions hold the claim's
+  (`cred_state::claim_states`), else `none`, and the sandbox's `access`
+  table from its own config at the entry's root. The request line
+  carries only its length (`cred_state::StateLength`); the state follows
+  as that many bytes of JSON (`cred::request_with`), at most
+  `cred_state::BYTES_LIMIT` (4 MiB), as an `access` table has no bound
+  of its own: a bigger one is never sent, nor read. It sends one when the
+  state's digest (`cred_state::digest`, SHA-256 of its JSON) isn't the
+  entry's `sent`, and records it there once taken
+  (`cred_state::mark_sent`): so after each `wire`, and after a `devsandbox
+  login`, an `access revoke` or approve, or an edit of the
+  sandbox's `access` that moves a state or the table. The worker
+  (`cred_state::take`) refuses a request that doesn't parse, an id no
+  instance here carries (`Instance::placement`) and a key that isn't, in
+  the membership log, the member the instance's fleet root names
+  (`packages::placer`); else it sets each claim's `InstanceClaim::state`
+  (a kind the request leaves out is `none`) and
+  `Instance::placer_access`, which the broker reads in place of its
+  copy's `access` ([broker](../credentials/broker.md)), and answers
+  `{"ok": true}`. Until one arrives the record's states and its copy's
+  table stand. A `rebuild` keeps the table and the states a push left on
+  its record, the same placement's (`run::save_record`,
+  `instance::keep_placer_state`), so one landing mid-rebuild isn't lost;
+  one from before the rebuild's `wire` gives way to the push that
+  follows every `wire`.
+- **The `serve-cred-sync` thread** (`cred_sync::CredSync`, in every
+  daemon with a `member.toml`) runs both: a pass at start, every
+  `cred_sync::EVERY` (5 s) and on a poke from the link graph moving (a
+  link up or down, `Published::on_change`). The placer side tracks each
+  settled placement on its own (`cred_sync::Tracked`): it loads its
+  config and recomputes its state only when its inputs moved
+  (`cred_sync::inputs`: `credentials.toml`'s stamp, its config files'
+  (`config::candidates`), its entry), so a config that doesn't resolve
+  is logged once per change. A worker that refuses the state, or a
+  state over the limit, waits for the next change; one it can't reach
+  gets the same state again after a backoff (`cred_sync::backoff`: 5 s
+  doubling to `cred_sync::MAX_BACKOFF`, 5 min), at once on a poke, the
+  first failure logged. It runs off the host poll, as a request may wait
+  `cred::WAIT` and a re-sent wiring's answer `wiring::ANSWER_WAIT`. The
+  stop is checked between placements and instances, and shuts down the
+  stream in flight (`cred_sync::Ctl::open`); the drop waits
+  `cred_sync::JOIN_WAIT` (3 s) for the thread, then leaves it, logged.
 
 ### Worker policy
 

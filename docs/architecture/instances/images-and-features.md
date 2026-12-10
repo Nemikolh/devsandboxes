@@ -278,8 +278,12 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   brokered login are refused ([broker](../credentials/broker.md)). A
   version the placer hasn't approved refuses the run, naming `devsandbox
   access approve <credential>` on the placer; a placer that can't be
-  asked wires each claim `none` with a warning, and the run goes on. A
-  `rebuild` asks again with the instance's phantoms.
+  asked wires each claim `none` with a warning, and the run goes on: the
+  worker's daemon asks again once it is reachable and takes its answer,
+  a granted claim's filled files included. The placer's daemon sends
+  each claim's state again, with the sandbox's `access` table, when
+  either moves ([fleet](../daemon/fleet.md#cred)). A `rebuild` asks
+  again with the instance's phantoms.
 - **The credential** (`home::resolve` over `credentials.toml`): the one
   `access.<kind>.credential` names, else the one of that kind granted to
   the instance's profile; several granted is refused, naming them. None

@@ -1612,6 +1612,7 @@ mod tests {
             github: Vec::new(),
             claims: Vec::new(),
             lfs: None,
+            sent: None,
         };
         let back = fetch::fetch_back(&entry, |haves| t.fetch_instance("web-2", haves), &t).unwrap();
         assert!(back.fetched > 0);

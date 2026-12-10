@@ -8,7 +8,8 @@
 //! ([`Intercept`]), made at `run`, kept by
 //! `rebuild`, saved on the `Instance` in `state.toml` and gone with it at
 //! `rm`. A placed instance's claim also keeps its [`ClaimState`], as its
-//! placer answered it. Pure: `run` (`commands::run::claims`) does the I/O.
+//! placer last sent it, and a wiring the placer didn't answer what the
+//! worker's daemon sends again ([`Resend`]). Pure: `run` (`commands::run::claims`) does the I/O.
 //!
 //! The broker reads these per call: the bridge names the instance, its
 //! claims give the phantom table ([`by_phantom`]) and each listener's
@@ -64,6 +65,25 @@ pub enum ClaimState {
     Granted,
     /// None does, or the placer couldn't be asked.
     None,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resend {
+    pub home: String,
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, Vec<Template>>,
+}
+
+/// A phantom file's template, as its feature declares it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Template {
+    pub feature: String,
+    /// Relative to the container's home.
+    pub path: String,
+    pub template: String,
 }
 
 pub const REFRESH_TOKEN: &str = "refresh_token";
@@ -479,6 +499,14 @@ pub fn keep_minted(claims: &mut [InstanceClaim], recorded: &[InstanceClaim]) {
             if relogged {
                 c.drop_login_files();
             }
+        }
+    }
+}
+
+pub fn keep_placer_state(claims: &mut [InstanceClaim], recorded: &[InstanceClaim]) {
+    for c in claims.iter_mut().filter(|c| c.state.is_some()) {
+        if let Some(r) = recorded.iter().find(|r| r.kind == c.kind && r.phantom == c.phantom && r.state.is_some()) {
+            c.state = r.state;
         }
     }
 }

@@ -11,7 +11,8 @@
 //! still be running there keeps it pending, as the worker's instance
 //! carries its id), and `remote_rm` drops it once an `rm` of that instance
 //! typed here is answered `ok`. The worker's `CRED` `wire` sets its
-//! `claims` (`fleet::wiring::answer`). Every write is a read-modify-write under an
+//! `claims` (`fleet::wiring::answer`), clearing `sent`, the digest of the
+//! last `state` the worker took (`fleet::cred_state::digest`). Every write is a read-modify-write under an
 //! exclusive lock (`serve::locked_file`), as two daemons can overlap during
 //! a handoff. A file of another version is never rewritten: placing refuses
 //! until it is deleted, while `rm` and `done` read it as empty
@@ -52,6 +53,8 @@ pub struct Entry {
     pub claims: Vec<PlacedClaim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lfs: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +234,7 @@ mod tests {
                 minted: BTreeMap::from([("refresh_token".to_string(), "sntrys_y".to_string())]),
             }],
             lfs: Some(29002),
+            sent: Some("ab".into()),
         }
     }
 
@@ -241,7 +245,7 @@ mod tests {
 
     #[test]
     fn entries_round_trip_and_the_version_is_checked() {
-        let entries = vec![entry("lap", "web-2"), Entry { moved: None, profile: None, claims: Vec::new(), lfs: None, ..entry("box", "") }];
+        let entries = vec![entry("lap", "web-2"), Entry { moved: None, profile: None, claims: Vec::new(), lfs: None, sent: None, ..entry("box", "") }];
         let text = serialize(&entries).unwrap();
         assert!(text.contains("\"version\": 2"), "{text}");
         assert_eq!(parse(&text).unwrap(), entries);
