@@ -84,6 +84,7 @@ pub(crate) fn machine_use(command: Option<&Command>) -> MachineUse {
         Command::Machine { .. } => MachineUse::Refused("machine"),
         Command::Login { .. } => MachineUse::Refused("login"),
         Command::Access { .. } => MachineUse::Refused("access"),
+        Command::Guard { .. } => MachineUse::Refused("guard"),
     }
 }
 

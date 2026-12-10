@@ -22,13 +22,18 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+use crate::config::{substitute, Config, MountContext, SandboxProperties};
 use crate::state::{Instance, State};
 
 mod acts;
 mod checks;
 mod fs;
+pub(crate) mod keep;
 mod record;
 
+#[cfg(test)]
+pub(crate) use acts::Manifest;
+pub(crate) use checks::Flag;
 use checks::Scope;
 use record::{key, Base, Record};
 
@@ -44,12 +49,83 @@ pub(crate) fn guarded(data: &Path) -> ([PathBuf; 2], PathBuf) {
 pub(crate) struct Bind<'a> {
     pub base: &'a Path,
     pub worktree: Option<&'a Path>,
+    pub off: bool,
 }
 
 pub(crate) fn binds(inst: &Instance) -> Vec<Bind<'_>> {
-    std::iter::once(Bind { base: &inst.base_folder, worktree: inst.worktree.as_deref() })
-        .chain(inst.folders.iter().map(|f| Bind { base: &f.base, worktree: f.worktree.as_deref() }))
+    let resolved = inst.config_dir.as_deref().and_then(|dir| Config::load(dir).and_then(|c| c.resolve_sandbox(&inst.sandbox)).ok());
+    binds_with(inst, resolved.as_ref().map(|r| &r.properties))
+}
+
+fn binds_with<'a>(inst: &'a Instance, props: Option<&SandboxProperties>) -> Vec<Bind<'a>> {
+    let config_dir = inst.config_dir.as_deref().unwrap_or(Path::new(""));
+    let (config, folder) = (config_dir.to_string_lossy(), inst.base_folder.to_string_lossy());
+    let basename = inst.base_folder.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let shared = config_dir.join("shared-volumes");
+    let ctx = MountContext {
+        config_dir: &config,
+        workspace_folder: &folder,
+        workspace_folder_basename: &basename,
+        shared_volumes: &shared.to_string_lossy(),
+        instance: &inst.instance_id,
+        container_env: None,
+    };
+    let off_at = |target: Option<&str>| props.is_some_and(|p| off(p, &ctx, target));
+    std::iter::once(Bind { base: &inst.base_folder, worktree: inst.worktree.as_deref(), off: off_at(None) })
+        .chain(inst.folders.iter().map(|f| Bind { base: &f.base, worktree: f.worktree.as_deref(), off: off_at(Some(&f.target)) }))
         .collect()
+}
+
+pub(crate) fn off(props: &SandboxProperties, ctx: &MountContext, target: Option<&str>) -> bool {
+    let entry = target.and_then(|t| props.folders.iter().flatten().find(|(key, _)| substitute(key, ctx) == t));
+    entry.and_then(|(_, e)| e.git_guard()).or(props.git_guard) == Some(false)
+}
+
+pub(crate) fn off_warning(base: &Path) -> String {
+    format!(
+        "`git-guard = false` turns the git guard off for `{}` while no running instance binding it keeps it \
+         on: what a sandbox plants in its .git for your own git stays there",
+        base.display()
+    )
+}
+
+pub(crate) fn held(common: &Path) -> Vec<crate::commands::run::git::Held> {
+    paths().map(|(record, _)| held_at(&record, common)).unwrap_or_default()
+}
+
+fn held_at(record: &Path, common: &Path) -> Vec<crate::commands::run::git::Held> {
+    let Ok(record) = Record::load_at(record) else { return Vec::new() };
+    let Some(held) = record.checkouts.get(&key(common)) else { return Vec::new() };
+    held.keys
+        .iter()
+        .map(|k| crate::commands::run::git::Held { file: k.file.clone(), key: k.key.clone(), value: k.value.clone() })
+        .collect()
+}
+
+type Binders = Option<Vec<(PathBuf, bool)>>;
+
+fn binders(acting: &str) -> Binders {
+    let list = || crate::runtime::backend().list(true, crate::runtime::NAME_PREFIX);
+    let binds_of = |i: &Instance| binds(i).into_iter().map(|b| (b.base.to_path_buf(), b.off)).collect();
+    binders_from(acting, State::load(), list, binds_of)
+}
+
+fn binders_from(
+    acting: &str,
+    state: Result<State>,
+    list: impl FnOnce() -> Result<Vec<crate::runtime::ContainerRow>>,
+    binds_of: impl Fn(&Instance) -> Vec<(PathBuf, bool)>,
+) -> Binders {
+    let state = state.ok()?;
+    let running: Option<Vec<String>> =
+        list().ok().map(|rows| rows.into_iter().filter(|r| r.is_running()).map(|r| r.name).collect());
+    let binding = state
+        .instances
+        .iter()
+        .filter(|(key, i)| key.as_str() != acting && running.as_ref().is_none_or(|r| r.contains(&i.container)))
+        .flat_map(|(_, i)| binds_of(i))
+        .collect();
+    Some(binding)
 }
 
 fn paths() -> Result<(PathBuf, PathBuf)> {
@@ -69,8 +145,9 @@ pub(crate) fn record(binds: &[Bind]) {
 }
 
 pub(crate) fn guard(instance: &str, binds: &[Bind]) {
+    let others = if binds.iter().any(|b| b.off) { binders(instance) } else { Some(Vec::new()) };
     let tells = match paths() {
-        Ok((record, dir)) => guard_at(&record, &dir, instance, binds, Instance::now()),
+        Ok((record, dir)) => guard_among(&record, &dir, instance, binds, others.as_deref(), Instance::now()),
         Err(e) => vec![format!("git guard: {e:#}")],
     };
     tells.into_iter().for_each(warn);
@@ -82,19 +159,20 @@ pub(crate) fn guard_instance(key: &str, inst: &Instance) {
 
 pub(crate) struct After {
     instance: String,
-    binds: Vec<(PathBuf, Option<PathBuf>)>,
+    binds: Vec<(PathBuf, Option<PathBuf>, bool)>,
 }
 
 impl After {
     pub(crate) fn new(instance: &str, binds: &[Bind]) -> After {
-        let binds = binds.iter().map(|b| (b.base.to_path_buf(), b.worktree.map(Path::to_path_buf))).collect();
+        let binds = binds.iter().map(|b| (b.base.to_path_buf(), b.worktree.map(Path::to_path_buf), b.off)).collect();
         After { instance: instance.to_string(), binds }
     }
 }
 
 impl Drop for After {
     fn drop(&mut self) {
-        let binds: Vec<_> = self.binds.iter().map(|(base, wt)| Bind { base, worktree: wt.as_deref() }).collect();
+        let binds: Vec<_> =
+            self.binds.iter().map(|(base, wt, off)| Bind { base, worktree: wt.as_deref(), off: *off }).collect();
         guard(&self.instance, &binds);
     }
 }
@@ -105,12 +183,15 @@ fn record_at(path: &Path, binds: &[Bind], now: u64) -> Result<Vec<String>> {
         let mut fresh: BTreeMap<PathBuf, (Scope, BTreeMap<String, Base>)> = BTreeMap::new();
         for bind in binds {
             let Ok(base) = bind.base.canonicalize() else { continue };
-            if record.holder(&base).is_some() {
+            if record.holder(&base).is_some() || record.absent.contains(&key(&base)) {
                 continue;
             }
             let (common, root) = match first_root(&base) {
                 Ok(Some(found)) => found,
-                Ok(None) => continue,
+                Ok(None) => {
+                    record.absent.insert(key(&base));
+                    continue;
+                }
                 Err(why) => {
                     warnings.push(format!("git guard: not recording `{}`: {why}", base.display()));
                     continue;
@@ -186,18 +267,34 @@ fn add_bind(scope: &mut Scope, base: &Path, worktree: Option<&Path>) {
     }
 }
 
+#[cfg(test)]
 fn guard_at(record: &Path, dir: &Path, instance: &str, binds: &[Bind], now: u64) -> Vec<String> {
-    guard_within(record, dir, instance, binds, now, fs::PASS_BUDGET)
+    guard_among(record, dir, instance, binds, Some(&[]), now)
 }
 
-fn guard_within(record: &Path, dir: &Path, instance: &str, binds: &[Bind], now: u64, reads: u64) -> Vec<String> {
+fn guard_among(record: &Path, dir: &Path, instance: &str, binds: &[Bind], others: Option<&[(PathBuf, bool)]>, now: u64) -> Vec<String> {
+    guard_within(record, dir, instance, binds, others, now, fs::PASS_BUDGET)
+}
+
+fn guard_within(
+    record: &Path,
+    dir: &Path,
+    instance: &str,
+    binds: &[Bind],
+    others: Option<&[(PathBuf, bool)]>,
+    now: u64,
+    reads: u64,
+) -> Vec<String> {
     let acted = Record::update_at(record, |record| {
         let (scopes, mut tells) = scopes(binds, record);
-        for scope in &scopes {
+        for (scope, off) in &scopes {
+            if *off && others_off(record, &scope.common, others) {
+                continue;
+            }
             let Some(held) = record.checkouts.get(&key(&scope.common)) else { continue };
             let pass = checks::pass_within(scope, held, &fs::Budget::new(reads));
             let copies = fs::Budget::new(fs::COPY_BUDGET);
-            let ctx = acts::Ctx { dir: &dir.join(checkout_name(&scope.common)), instance, now, budget: &copies };
+            let ctx = acts::Ctx { record: held, dir: &dir.join(checkout_name(&scope.common)), instance, now, budget: &copies };
             tells.extend(acts::apply(&ctx, scope, pass));
         }
         tells
@@ -212,19 +309,30 @@ fn checkout_name(common: &Path) -> String {
     format!("{base}-{}", &hash[..8])
 }
 
-fn scopes(binds: &[Bind], record: &Record) -> (Vec<Scope>, Vec<String>) {
-    let mut scopes: BTreeMap<PathBuf, Scope> = BTreeMap::new();
+fn others_off(record: &Record, common: &Path, others: Option<&[(PathBuf, bool)]>) -> bool {
+    let Some(others) = others else { return false };
+    let binding = |base: &PathBuf| base.canonicalize().ok().is_some_and(|b| record.holder(&b).map(Path::new) == Some(common));
+    others.iter().filter(|(base, _)| binding(base)).all(|(_, off)| *off)
+}
+
+fn scopes(binds: &[Bind], record: &Record) -> (Vec<(Scope, bool)>, Vec<String>) {
+    let mut scopes: BTreeMap<PathBuf, (Scope, bool)> = BTreeMap::new();
     let mut warnings = Vec::new();
     for bind in binds {
         let Ok(base) = bind.base.canonicalize() else { continue };
         let Some(common) = record.holder(&base).map(PathBuf::from) else {
             if base.join(".git").symlink_metadata().is_ok() {
-                warnings.push(format!("git guard: `{}` has no record yet, so it isn't checked", base.display()));
+                warnings.push(if record.absent.contains(&key(&base)) {
+                    format!("git guard: `{}` had no git at its first run; a .git there now isn't checked", base.display())
+                } else {
+                    format!("git guard: `{}` has no record yet, so it isn't checked", base.display())
+                });
             }
             continue;
         };
-        let scope = scopes.entry(common.clone()).or_insert_with(|| new_scope(&common));
+        let (scope, off) = scopes.entry(common.clone()).or_insert_with(|| (new_scope(&common), true));
         add_bind(scope, &base, bind.worktree);
+        *off &= bind.off;
     }
     (scopes.into_values().collect(), warnings)
 }

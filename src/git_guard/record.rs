@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +9,8 @@ use super::checks::{Flag, Item};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Record {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub absent: BTreeSet<String>,
     #[serde(default, rename = "checkout")]
     pub checkouts: BTreeMap<String, Checkout>,
 }

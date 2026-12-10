@@ -46,7 +46,8 @@ Devcontainer keys are camelCase; devsandbox extras are kebab-case. **Unknown key
 - **`worktree-base`** (string): commit-ish a new branch starts from (e.g. `origin/develop`). Default: the remote's default branch; `run --base` overrides.
 - **`worktree-include`** ([string]): gitignore-syntax patterns of ignored, untracked files copied from the base repo into each worktree on `run` and `rebuild`, never overwriting. Applied after the repo's own `.worktreeinclude`, so `!pat` negates it.
 - **`worktree-link`** ([string]): gitignored paths from the repo root (`.env`, `packages/*/.env`; `*`/`?` within one segment, no `**`) shared live by every instance: the file moves to `shared-files/<folder-basename>-<hash>/` and each tree gets a symlink to it. Tracked paths and conflicting files are skipped with a warning; `..`, absolute and `.git` paths error. The store is kept on `rm`.
-- **`folders`** ({container path = host dir | `{ path, worktree }`}): extra workspace roots. Keys are absolute and differ from `workspaceFolder`; paths must exist, `${…}` allowed. `worktree`: `"auto"` (default: a worktree when the dir is a git repo root that some sandbox's `folder` or another instance already uses, or for a dispatcher child; else a direct bind), `"always"` (a worktree; errors if not a repo root) or `"never"` (the live host dir). These worktrees are detached at the base checkout's `HEAD`. Unknown keys and values error.
+- **`folders`** ({container path = host dir | `{ path, worktree, git-guard }`}): extra workspace roots. Keys are absolute and differ from `workspaceFolder`; paths must exist, `${…}` allowed. `worktree`: `"auto"` (default: a worktree when the dir is a git repo root that some sandbox's `folder` or another instance already uses, or for a dispatcher child; else a direct bind), `"always"` (a worktree; errors if not a repo root) or `"never"` (the live host dir). These worktrees are detached at the base checkout's `HEAD`. `git-guard` (bool): this entry's checkout's `git-guard`, over the sandbox's. Unknown keys and values error.
+- **`git-guard`** (bool): `false` turns the git guard off for the checkouts the sandbox binds (its `folder` and `folders` entries without their own `git-guard`): what a sandbox plants in their `.git` for your own git (a key, a hook, a pointer) is no longer set aside. A checkout is off only while every running instance binding it says off; `run` warns. Default on; inherited through `extends`.
 
 ### Environment
 
@@ -164,7 +165,7 @@ node = "never"
 
 ## Drift
 
-Containers carry a hash of their merged sandbox (or service) table and of their dockerfile's contents, plus, for a sandbox, its local features' files. Any change, including through a template, marks existing instances as drifted until `devsandbox rebuild <instance>`. Exceptions, applied without a rebuild: `autostart`, `dispatcher`, `inbox`, `placement`, `forwardPorts`, `profiles`, `access`, `ssh-keys` and `[updates]`. A `folders` entry restating the default (`{ path = "x" }`) hashes like `"x"`. The build context and OCI feature contents aren't hashed.
+Containers carry a hash of their merged sandbox (or service) table and of their dockerfile's contents, plus, for a sandbox, its local features' files. Any change, including through a template, marks existing instances as drifted until `devsandbox rebuild <instance>`. Exceptions, applied without a rebuild: `autostart`, `dispatcher`, `inbox`, `placement`, `forwardPorts`, `profiles`, `access`, `ssh-keys`, `git-guard` (on the sandbox or a `folders` entry) and `[updates]`. A `folders` entry restating the default (`{ path = "x" }`) hashes like `"x"`. The build context and OCI feature contents aren't hashed.
 
 ## Checking a config
 

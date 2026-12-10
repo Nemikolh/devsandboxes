@@ -262,6 +262,14 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
      (`SCOPE` `login`: a sandbox's login brought back an account's tokens)
      takes only a plain `approve` (once) or `deny`; `--name` picks the
      credential it creates when it is new.
+   - **`guard ls [--json]`** — what the git guard set aside from the
+     checkouts' `.git` (a planted key, hook or pointer), newest first: id
+     (`G-…`), instance, path, time, every finding, what was put back.
+   - **`guard keep <id>`** — record that item's findings as the user's and
+     put it back (the user's to run, never an agent's); refused when its
+     path or the set-aside item changed since; a directory or an item too
+     big to check is only recorded, left for the user to move back by
+     hand. Local only.
    - **`fetch <machine>/<instance>`** — bring a placed instance's work back
      as hidden refs (`refs/devsandbox/<machine>/<instance>/…`).
    - **`endpoint [--no-start] [--listen <path>] [<machine>/]<name> <endpoint>`** — pipe stdin/stdout to an endpoint of

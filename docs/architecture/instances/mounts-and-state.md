@@ -279,6 +279,20 @@ whole `.git`), so every host git call on a sandbox's repo goes through
   `objects/`, `objects/info/`, `objects/pack/` (loose objects aren't
   walked: too many, and a redirected one only fails to inflate). The path
   *to* the repo may go through symlinks.
+- What the git guard's record holds for the repo ([Git guard](#git-guard);
+  `git_guard::held`, by canonical common dir, read without its lock; a
+  missing or unreadable record holds nothing) passes `check_repo` in two
+  classes only (`run::git::recordable`), each key in the file and with the
+  value recorded: (a) what `host_git`'s argv neutralizes,
+  `core.hooksPath`, `core.fsmonitor` and `filter.<name>.*`, each recorded
+  filter name added to that repo's `neutral_filter_args`; (b) keys none of
+  its commands read: `alias.*`, `core.editor`, `sequence.editor`,
+  `commit.gpgsign`, `tag.gpgsign`, `user.signingkey`, `gpg.*`,
+  `diff.<driver>.*`, `merge.<driver>.*`. Every other key
+  (`core.sshCommand`, which `fetch_trusted_origin` reads over an ssh URL,
+  included), an `ext::` URL, an include and every pointer finding refuse
+  whatever the record holds. `read_origin` checks the same way;
+  `host_git_bare` doesn't read the record.
 
 `rm` runs `check_repo` before tearing anything down so it never stops
 half-way.
@@ -326,11 +340,20 @@ follow, best effort: an error is a warning, never a failed command.
   container exists, and again in `run::progress::rollback` after a
   rolled-back run's container is removed), `start` (before the container
   starts), `stop` (after it stops) and `rm` (after the container is
-  removed).
+  removed). A checkout `git-guard = false` turns off is skipped
+  (*Hatches*).
 - **Record** (`git_guard::record::Record`): `<data-dir>/devsandbox/git-guard.toml`,
   one checkout per canonical common dir, written by `git_guard::record`
-  beside the remotes record. A bound base no checkout holds is recorded at
-  its `run` (`git_guard::first_root`): a `.git` dir, a linked worktree's
+  before the folder's first host git, so `host_git` reads it from its
+  first call, and after the run's refusals of that folder: in `run` after
+  `worker_policy` and the fence (`binds::Fence::check_path`) passed the
+  main folder and before `prepare_worktree`, and in `materialize` after
+  `worker_policy` and `binds::Fence::check_folders` passed the main
+  folder and each `folders` entry, before `mount_folders` (with
+  `git-guard = false` too). A bound base with no `.git` then is recorded
+  absent (`Record::absent`) and never gets a first record later: a `.git`
+  there afterwards is the sandbox's. A bound base no checkout holds is
+  recorded at its `run` (`git_guard::first_root`): a `.git` dir, a linked worktree's
   gitfile naming `<common>/worktrees/<n>` whose `commondir` names the
   common dir and whose `gitdir` names it back, or a `--separate-git-dir`
   gitfile naming a git dir; a `.git` symlink or any other gitfile is
@@ -349,7 +372,8 @@ follow, best effort: an error is a warning, never a failed command.
 - **Scope** (`git_guard::scopes`): a bind's common dir is always the one
   its base was recorded with, never what its `.git` names now. The roots
   are the bases, the bound worktrees and that common dir. A base with a
-  `.git` but no record is warned about and not checked.
+  `.git` but no record is warned about and not checked; one recorded
+  absent is told at each check that its `.git` isn't checked.
 - **Root `.git`**: a base's `.git` that isn't what was recorded (a
   symlink, a gitfile where a dir was, another gitfile, a dir where a
   gitfile was, missing) is a finding. A recorded gitfile goes back; a
@@ -415,8 +439,16 @@ follow, best effort: an error is a warning, never a failed command.
   `git-guard/<checkout>/<id>/item` (`<checkout>` is the common dir's repo
   name and a hash, `<id>` `G-` and 12 Crockford characters,
   `broker::asks::fresh_id`), beside a `manifest.toml` (`acts::Manifest`:
-  id, instance, checkout, path, time, what was put back, whether it was
-  removed, every finding). A config file, a recorded hook, an included
+  id, instance, checkout, the bound root it was moved from, path, time,
+  what was put back and its hash, the item's hash, whether it was
+  removed, every finding). The findings are of what was taken, not of the
+  pass's earlier read: once moved, the item is read from the data dir
+  (`acts::read_item`, at most `MAX_ITEM`) and hashed (`acts::item_hash`;
+  a symlink by its target), a file finding's hash is the item's, and a
+  config file's keys and include entries are found again in the taken
+  bytes (`checks::rederive`, as the pass finds them, `checks::ConfigFile`
+  marking what the pass read as a config), which also decides what goes
+  back. A config file, a recorded hook, an included
   file under the common dir, a worktree's `commondir` or `gitdir` and a
   bound worktree's `.git` get their last good copy back
   (`git-guard/<checkout>/last/`, refreshed, mode included, with the bytes
@@ -448,7 +480,49 @@ follow, best effort: an error is a warning, never a failed command.
   `run`, `rebuild` and `start` also the build notes), with the path, id,
   instance, time, every finding (`key = value`, `` hook `name` ``, a
   symlink's target), what was put back and where the item is kept, or why
-  it was removed or left in place.
+  it was removed or left in place; a set-aside item's tell ends with the
+  `devsandbox guard keep <id>` that puts it back (for an item with no
+  hash: records it, the item moved back by hand).
+- **Hatches**:
+  - `devsandbox guard ls [--json]` (`commands::guard`,
+    `git_guard::keep::list`) lists every manifest under `git-guard/`,
+    newest first; one it can't read is a warning. Local, and refused on
+    a machine.
+  - `devsandbox guard keep <id>` (`git_guard::keep::keep`), under the
+    record's lock. A sandbox can still write the set-aside inode after a
+    same-filesystem rename (a hardlink, an open fd, a cwd inside a dir), so
+    nothing trusts it: the act reads the item once (`fs::content_of`: a
+    file up to `MAX_ITEM` through `O_NOFOLLOW`, or a symlink's target) and
+    derives both its findings and `Manifest::item_hash` (and
+    `item_mode`) from those bytes; `keep` reads it once again, refuses
+    when the hash differs, and otherwise writes those verified bytes as a
+    new file at the path with the recorded mode, or recreates the symlink
+    from its verified target (`nofollow::restore`: dir handles, no-follow,
+    `O_EXCL`), never moving the set-aside inode back. The path must be
+    empty or hold exactly what the act put back there
+    (`Manifest::put_back_hash`), which it then replaces; anything else
+    refuses, naming both paths, and nothing is recorded. The checkout then
+    holds the findings it listed (`record::Checkout::hold`; a hook or
+    other file by the verified bytes' hash, what is held by identity by
+    the new file's), and the set-aside dir goes once the write succeeded.
+    An item with no hash (a directory, a file over `MAX_ITEM`) is never
+    put back: only its findings are held, its set-aside dir stays, and
+    the output says to move it back by hand. A removed item has nothing
+    to put back: only its findings are held, never the identity of what
+    sits at its path now, so a new hook or an identity-held finding of it
+    holds nothing. The output names what the record now holds and what it
+    couldn't.
+  - `git-guard = false` on a sandbox or template, or a `folders` entry
+    (over the sandbox's), read from the config at each check
+    (`git_guard::binds`, `git_guard::off`; a config that can't be read is
+    on): a checkout is skipped when every bind of the acting instance into
+    it says off and so does every bind into it of each other instance in
+    `state.toml` whose container runs (`git_guard::binders`; when the
+    runtime can't list containers, every instance counts; when the state
+    can't be read, the checkout is on). The record is still written and
+    `host_git` still reads it. `run` warns for each checkout its own
+    setting turns off. `sandbox_hash` leaves `git-guard` out, so it's no
+    drift.
 - The record, its lock and the `git-guard/` tree are in `key_guard`'s list
   (`git_guard::guarded`), so no container reaches them.
 

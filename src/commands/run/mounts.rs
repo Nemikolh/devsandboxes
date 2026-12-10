@@ -535,6 +535,7 @@ mod tests {
                     FolderEntry::Table(FolderTable {
                         path: "${configDir}/.".into(),
                         worktree: Some(FolderWorktree::Never),
+                        git_guard: None,
                     }),
                 )]
                 .into(),

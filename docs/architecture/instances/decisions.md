@@ -7,14 +7,22 @@ each with why and what was rejected.
 
 Host git on a sandbox's repo runs only through `host_git` and its siblings:
 hooks, fsmonitor and filter drivers off; a repo refused when its config
-holds a key that can run commands, an `ext::` URL, alternates, or git dirs
-git didn't make; origin fetched by value from a URL pinned on first use.
+holds a key that can run commands (but one the git guard's record holds
+that host git neutralizes or never reads), an `ext::` URL, alternates, or
+git dirs git didn't make; origin fetched by value from a URL pinned on first use.
 Host copies never follow a symlinked dir, and per-instance dirs go with the
 instance. Mechanism: [mounts and state](mounts-and-state.md#host-git).
 
 - Why: a container writes the checkout and the base `.git`, so the next
   host git call (a dispatcher can trigger one) would run its hooks or
   config as the host user, or fetch elsewhere with the user's credentials.
+- Why the record passes two classes only: a checkout setting `alias.*`,
+  signing keys or bun's `diff.lockb.textconv` before any sandbox would
+  otherwise be refused for good, yet those keys are either neutralized on
+  host git's command line or read by none of its commands, so passing them
+  is never weaker than refusing. `core.sshCommand` stays refused
+  (`fetch_trusted_origin` reads it over an ssh URL), and so do includes,
+  `ext::` URLs and pointers, whatever the record holds.
 - Rejected: trusting `git config` (follows includes); sandboxing host git,
   or turning global/system config off (loses the credential helpers and
   `insteadOf` fetches need); refusing fetches while a sandbox runs (repeat
@@ -36,7 +44,30 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   aside keeps both sides working, and the item stays for the user to
   review.
 - Why the record is the hatch: the guard can't tell the user's writes
-  from the sandbox's, so what was there before any sandbox is the user's.
+  from the sandbox's, so what was there before any sandbox is the user's,
+  and `guard keep` adds what the user says is theirs since.
+- Why a base with no `.git` at its first run is recorded absent: a
+  `.git` there later is the sandbox's, and a first record of it would
+  hold the sandbox's writes as the user's.
+- Why the findings are of what was taken, read once: a sandbox can write
+  the file between the check and the move, and still after a
+  same-filesystem rename (a hardlink it made, an open fd, a cwd inside a
+  dir), so the set-aside inode is never trusted. The act reads the item
+  once and takes its findings and hash from those bytes; `guard keep`
+  reads it once again, refuses on another hash and writes those verified
+  bytes as a new file. Rejected: renaming the item back (the sandbox's
+  hardlink would reach the user's file again); putting back a directory
+  or an item too big to hash (nothing pins what it holds: the user moves
+  it by hand).
+- Why `guard keep` puts back only onto what the guard put there (or
+  nothing): the path may hold the user's edit since, which a put-back
+  would lose; it refuses naming both paths instead.
+- Why `git-guard = false` needs every running binder: instances share a
+  checkout's `.git`, so one sandbox turning the guard off would leave the
+  others' writes unchecked too. The record is kept, so turning it on
+  again, or `host_git`, still knows what was the user's. Read per check,
+  like `access`, so no rebuild. Rejected: the acting instance's setting
+  alone.
 - Why the whole file and its last good copy: one act covers config,
   hooks and pointers alike, where removing a planted entry's span would
   need one per kind; only an included file under the work tree (tracked,
@@ -89,7 +120,8 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   protection).
 - Code: `git_guard::guard`, `git_guard::first_root`,
   `git_guard::checks::pass`, `git_guard::acts::apply`,
-  `git_guard::record::Checkout`, `git_guard::fs::Tree`
+  `git_guard::record::Checkout`, `git_guard::fs::Tree`,
+  `git_guard::keep::keep`, `git_guard::off`, `commands::run::git::recordable`
 
 ## One working tree per instance
 

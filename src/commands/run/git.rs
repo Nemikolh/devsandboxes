@@ -46,8 +46,8 @@ use std::sync::OnceLock;
 use anyhow::{bail, Context, Result};
 
 pub(crate) fn host_git(repo: &Path) -> Result<Command> {
-    check_repo(repo)?;
-    Ok(git_command(repo))
+    let filters = checked(repo, &crate::git_guard::held)?;
+    Ok(git_command(repo, &filters))
 }
 
 pub(crate) fn host_git_bare(dir: &Path) -> Result<Command> {
@@ -64,14 +64,14 @@ pub(crate) fn host_git_new(dir: &Path) -> Result<Command> {
     if dir.join(".git").symlink_metadata().is_ok() {
         bail!("refusing to run git in {}: it holds a .git already", dir.display());
     }
-    Ok(git_command(dir))
+    Ok(git_command(dir, &[]))
 }
 
 const SAFE_ARGS: [&str; 4] = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
 
-fn git_command(repo: &Path) -> Command {
+fn git_command(repo: &Path, held_filters: &[String]) -> Command {
     let mut cmd = Command::new("git");
-    cmd.args(SAFE_ARGS).args(filter_args()).arg("-C").arg(repo);
+    cmd.args(SAFE_ARGS).args(filter_args()).args(held_filters).arg("-C").arg(repo);
     safe_env(cmd)
 }
 
@@ -129,8 +129,60 @@ fn parse_filter_names(out: &[u8]) -> BTreeSet<String> {
 }
 
 pub(crate) fn check_repo(repo: &Path) -> Result<()> {
+    checked(repo, &crate::git_guard::held).map(drop)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub file: PathBuf,
+    pub key: String,
+    pub value: Option<String>,
+}
+
+type HeldOf<'a> = &'a dyn Fn(&Path) -> Vec<Held>;
+
+fn checked(repo: &Path, held_of: HeldOf) -> Result<Vec<String>> {
     let (gitdir, common) = git_dirs(repo)?;
-    check_dirs(repo, &gitdir, &common)
+    check_held(repo, &gitdir, &common, held_of)
+}
+
+fn check_held(repo: &Path, gitdir: &Path, common: &Path, held_of: HeldOf) -> Result<Vec<String>> {
+    let canonical = common.canonicalize().ok();
+    let held = canonical.as_deref().map(held_of).unwrap_or_default();
+    let passes = |f: &Finding| match (f, &canonical) {
+        (Finding::Key { file, key, value }, Some(canonical)) => {
+            recordable(key)
+                && file.strip_prefix(common).is_ok_and(|rel| {
+                    let file = canonical.join(rel);
+                    held.iter().any(|h| h.file == file && &h.key == key && &h.value == value)
+                })
+        }
+        _ => false,
+    };
+    if let Some(f) = dir_findings(gitdir, common).into_iter().find(|f| !passes(f)) {
+        bail!("refusing to run git on {}: {}", repo.display(), f.refusal(repo));
+    }
+    let filters = held.iter().filter(|h| recordable(&h.key)).filter_map(|h| filter_name(&h.key)).collect();
+    Ok(neutral_filter_args(&filters))
+}
+
+fn filter_name(key: &str) -> Option<String> {
+    let (name, _) = key.strip_prefix("filter.")?.rsplit_once('.')?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+fn recordable(key: &str) -> bool {
+    let Some((section, rest)) = key.split_once('.') else { return false };
+    let driver = || rest.rsplit_once('.').is_some_and(|(name, _)| !name.is_empty());
+    match section {
+        "core" => matches!(rest, "hookspath" | "fsmonitor" | "editor"),
+        "filter" | "diff" | "merge" => driver(),
+        "alias" | "gpg" => true,
+        "sequence" => rest == "editor",
+        "commit" | "tag" => rest == "gpgsign",
+        "user" => rest == "signingkey",
+        _ => false,
+    }
 }
 
 pub(crate) struct Origin {
@@ -140,7 +192,7 @@ pub(crate) struct Origin {
 
 pub(crate) fn read_origin(repo: &Path) -> Result<Origin> {
     let (gitdir, common) = git_dirs(repo)?;
-    check_dirs(repo, &gitdir, &common)?;
+    check_held(repo, &gitdir, &common, &crate::git_guard::held)?;
     let config = common.join("config");
     let url = match std::fs::read(&config) {
         Ok(bytes) => {
@@ -979,7 +1031,7 @@ pub(crate) mod tests {
 
     #[test]
     fn wrapper_disables_hooks_fsmonitor_filters_and_prompts_and_drops_env_pointing_at_another_repo() {
-        let cmd = git_command(Path::new("/r"));
+        let cmd = git_command(Path::new("/r"), &[]);
         assert_eq!(cmd.get_program(), "git");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         let mut want = vec!["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
@@ -1118,6 +1170,82 @@ pub(crate) mod tests {
 
     fn refusal_of(repo: &Path) -> String {
         format!("{:#}", check_repo(repo).unwrap_err())
+    }
+
+    #[test]
+    fn the_record_passes_neutralized_and_unread_keys_only() {
+        let root = temp("held");
+        let (base, wt) = base_and_worktree(&root);
+        let common = base.join(".git").canonicalize().unwrap();
+        let config = common.join("config");
+        let held = |key: &str, value: &str| Held { file: config.clone(), key: key.into(), value: Some(value.into()) };
+        let recorded = vec![
+            held("diff.lockb.textconv", "bun"),
+            held("alias.x", "!rm -rf /"),
+            held("filter.lfs.process", "git-lfs filter-process"),
+            held("filter.lfs.required", "true"),
+            held("core.hookspath", ".husky"),
+            held("core.sshcommand", "pwn"),
+            held("include.path", "../x"),
+            held("remote.origin.url to an ext:: URL", "ext::sh -c pwn"),
+            held("diff.external", "pwn"),
+        ];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let of = |c: &Path| {
+            asked.borrow_mut().push(c.to_path_buf());
+            if c == common { recorded.clone() } else { Vec::new() }
+        };
+        for (key, value) in [
+            ("diff.lockb.textconv", "bun"),
+            ("alias.x", "!rm -rf /"),
+            ("filter.lfs.process", "git-lfs filter-process"),
+            ("filter.lfs.required", "true"),
+            ("core.hooksPath", ".husky"),
+        ] {
+            git_in(&base, &["config", key, value]);
+        }
+        for repo in [&base, &wt] {
+            let filters = checked(repo, &of).unwrap();
+            assert_eq!(filters, neutral_filter_args(&BTreeSet::from(["lfs".to_string()])), "the recorded filter is neutral");
+        }
+        assert_eq!(*asked.borrow(), [common.clone(), common.clone()], "looked up by canonical common dir");
+        assert!(format!("{:#}", checked(&base, &|_| Vec::new()).unwrap_err()).contains("sets core.hookspath"), "unrecorded");
+
+        git_in(&base, &["config", "alias.x", "other"]);
+        assert!(format!("{:#}", checked(&base, &of).unwrap_err()).contains("sets alias.x"), "another value");
+        git_in(&base, &["config", "alias.x", "!rm -rf /"]);
+        std::fs::write(common.join("config.worktree"), "[alias]\n\tx = !rm -rf /\n").unwrap();
+        assert!(format!("{:#}", checked(&base, &of).unwrap_err()).contains("config.worktree sets alias.x"), "another file");
+        std::fs::remove_file(common.join("config.worktree")).unwrap();
+
+        for (key, value, refused) in [
+            ("core.sshCommand", "pwn", "sets core.sshcommand"),
+            ("include.path", "../x", "sets include.path"),
+            ("remote.origin.url", "ext::sh -c pwn", "remote.origin.url to an ext:: URL"),
+            ("diff.external", "pwn", "sets diff.external"),
+        ] {
+            git_in(&base, &["config", key, value]);
+            let err = format!("{:#}", checked(&base, &of).unwrap_err());
+            assert!(err.contains(refused), "{key}: {err}");
+            git_in(&base, &["config", "--unset", key]);
+        }
+        checked(&base, &of).unwrap();
+
+        std::fs::write(common.join("objects/info/alternates"), "/elsewhere\n").unwrap();
+        assert!(format!("{:#}", checked(&base, &of).unwrap_err()).contains("alternates exists"), "pointers never pass");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn recordable_keys_are_the_neutralized_and_the_unread() {
+        for key in ["core.hookspath", "core.fsmonitor", "core.editor", "filter.a.b.smudge", "diff.lockb.textconv", "merge.ours.driver", "alias.co", "gpg.program", "gpg.ssh.program", "sequence.editor", "commit.gpgsign", "tag.gpgsign", "user.signingkey"] {
+            assert!(recordable(key), "{key}");
+        }
+        for key in ["core.sshcommand", "core.pager", "diff.external", "merge.tool", "filter..smudge", "include.path", "includeif.gitdir:x.path", "credential.helper", "remote.o.url to an ext:: URL", "submodule.s.update to a `!command`", "core"] {
+            assert!(!recordable(key), "{key}");
+        }
+        assert_eq!(filter_name("filter.a.b.clean").as_deref(), Some("a.b"));
+        assert_eq!(filter_name("diff.a.textconv"), None);
     }
 
     #[test]

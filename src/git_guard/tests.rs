@@ -43,7 +43,7 @@ fn a_planted_key_and_hook_are_set_aside_and_the_last_good_config_put_back() {
     let d = data(&root);
     let base = root.join("base");
     let git = init(&base);
-    let binds = [Bind { base: &base, worktree: None }];
+    let binds = [Bind { base: &base, worktree: None, off: false }];
     recorded(&d, &binds);
     let good = std::fs::read(git.join("config")).unwrap();
     git_in(&base, &["config", "core.fsmonitor", "/tmp/pwn"]);
@@ -80,7 +80,7 @@ fn a_changed_work_tree_include_is_dropped_from_its_config_and_the_tree_left_alon
     let git = init(&base);
     std::fs::write(base.join(".gitconfig"), "[user]\n\tname = me\n").unwrap();
     git_in(&base, &["config", "include.path", "../.gitconfig"]);
-    let binds = [Bind { base: &base, worktree: None }];
+    let binds = [Bind { base: &base, worktree: None, off: false }];
     recorded(&d, &binds);
     std::fs::write(base.join(".gitconfig"), "[core]\n\tfsmonitor = x\n").unwrap();
 
@@ -99,7 +99,7 @@ fn a_swapped_worktree_gitfile_gets_its_last_good_copy_back() {
     let root = temp("guard-gitfile");
     let d = data(&root);
     let (base, wt) = base_and_worktree(&root);
-    let binds = [Bind { base: &base, worktree: Some(&wt) }];
+    let binds = [Bind { base: &base, worktree: Some(&wt), off: false }];
     recorded(&d, &binds);
     let good = std::fs::read(wt.join(".git")).unwrap();
     std::fs::remove_file(wt.join(".git")).unwrap();
@@ -121,11 +121,11 @@ fn a_checkout_without_a_record_is_left_alone() {
     let base = root.join("base");
     let git = init(&base);
     git_in(&base, &["config", "core.fsmonitor", "/tmp/pwn"]);
-    let binds = [Bind { base: &base, worktree: None }];
+    let binds = [Bind { base: &base, worktree: None, off: false }];
     let told = guard_at(&d.record, &d.dir, "web", &binds, 1);
     assert_eq!(told, [format!("git guard: `{}` has no record yet, so it isn't checked", base.canonicalize().unwrap().display())]);
     assert!(std::fs::read_to_string(git.join("config")).unwrap().contains("fsmonitor"));
-    assert_eq!(guard_at(&d.record, &d.dir, "web", &[Bind { base: &root, worktree: None }], 1), Vec::<String>::new(), "not a checkout");
+    assert_eq!(guard_at(&d.record, &d.dir, "web", &[Bind { base: &root, worktree: None, off: false }], 1), Vec::<String>::new(), "not a checkout");
     assert!(!d.dir.exists());
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -136,7 +136,7 @@ fn the_record_is_written_once_per_common_dir() {
     let d = data(&root);
     let base = root.join("base");
     let git = init(&base);
-    let binds = [Bind { base: &base, worktree: None }];
+    let binds = [Bind { base: &base, worktree: None, off: false }];
     record_at(&d.record, &binds, 1).unwrap();
     git_in(&base, &["config", "core.fsmonitor", "/tmp/pwn"]);
     record_at(&d.record, &binds, 2).unwrap();
@@ -153,22 +153,25 @@ fn binds_of_one_common_dir_share_a_scope_rooted_only_at_bound_paths() {
     let (base, wt) = base_and_worktree(&root);
     let git = base.join(".git").canonicalize().unwrap();
     let (base, wt) = (base.canonicalize().unwrap(), wt.canonicalize().unwrap());
-    let binds = [Bind { base: &base, worktree: None }, Bind { base: &base, worktree: Some(&wt) }];
+    let binds = [Bind { base: &base, worktree: None, off: false }, Bind { base: &base, worktree: Some(&wt), off: false }];
     record_at(&d.record, &binds, 1).unwrap();
     let (scopes, warnings) = scopes(&binds, &Record::load_at(&d.record).unwrap());
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(
         scopes,
-        [checks::Scope {
-            common: git.clone(),
-            roots: vec![git.clone(), base.clone(), wt.clone()],
-            trees: vec![base.clone(), wt.clone()],
-            gitfiles: vec![wt.join(".git")],
-            bases: vec![base.clone()],
-        }]
+        [(
+            checks::Scope {
+                common: git.clone(),
+                roots: vec![git.clone(), base.clone(), wt.clone()],
+                trees: vec![base.clone(), wt.clone()],
+                gitfiles: vec![wt.join(".git")],
+                bases: vec![base.clone()],
+            },
+            false
+        )]
     );
-    assert_eq!(scopes[0].root_of(&git.join("config")), Some((base.clone(), PathBuf::from(".git/config"))));
-    assert_eq!(scopes[0].root_of(&wt.join(".git")), Some((wt.clone(), PathBuf::from(".git"))));
+    assert_eq!(scopes[0].0.root_of(&git.join("config")), Some((base.clone(), PathBuf::from(".git/config"))));
+    assert_eq!(scopes[0].0.root_of(&wt.join(".git")), Some((wt.clone(), PathBuf::from(".git"))));
     assert!(checkout_name(&git).starts_with("base-"), "{}", checkout_name(&git));
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -180,7 +183,7 @@ fn a_swapped_root_git_dir_is_set_aside_and_never_recorded_as_the_checkout() {
     let d = data(&root);
     let base = root.join("base");
     let git = init(&base);
-    let binds = [Bind { base: &base, worktree: None }];
+    let binds = [Bind { base: &base, worktree: None, off: false }];
     recorded(&d, &binds);
     std::fs::rename(&git, base.join(".git2")).unwrap();
     std::fs::write(base.join(".git"), "gitdir: .git2\n").unwrap();
@@ -209,7 +212,7 @@ fn a_missing_recorded_git_is_told_with_nothing_set_aside() {
     let d = data(&root);
     let base = root.join("base");
     let git = init(&base);
-    let binds = [Bind { base: &base, worktree: None }];
+    let binds = [Bind { base: &base, worktree: None, off: false }];
     recorded(&d, &binds);
     std::fs::rename(&git, root.join("moved")).unwrap();
     for now in [3, 4] {
@@ -221,7 +224,7 @@ fn a_missing_recorded_git_is_told_with_nothing_set_aside() {
     assert!(kept.iter().all(|n| n == LAST), "no set-aside dir: {kept:?}");
 
     let (_, wt) = base_and_worktree(&root.join("linked"));
-    let binds = [Bind { base: &wt, worktree: None }];
+    let binds = [Bind { base: &wt, worktree: None, off: false }];
     recorded(&d, &binds);
     let good = std::fs::read(wt.join(".git")).unwrap();
     std::fs::remove_file(wt.join(".git")).unwrap();
@@ -239,7 +242,7 @@ fn a_gitfile_naming_another_repos_worktree_is_never_followed() {
     let git = init(&base);
     let (other, other_wt) = base_and_worktree(&root.join("o"));
     let admin = other.join(".git/worktrees/wt").canonicalize().unwrap();
-    let binds = [Bind { base: &base, worktree: None }];
+    let binds = [Bind { base: &base, worktree: None, off: false }];
     recorded(&d, &binds);
     std::fs::rename(&git, root.join("moved")).unwrap();
     std::fs::write(base.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
@@ -253,7 +256,7 @@ fn a_gitfile_naming_another_repos_worktree_is_never_followed() {
     let fresh = root.join("fresh");
     std::fs::create_dir_all(&fresh).unwrap();
     std::fs::write(fresh.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
-    let warned = record_at(&d.record, &[Bind { base: &fresh, worktree: None }], 4).unwrap();
+    let warned = record_at(&d.record, &[Bind { base: &fresh, worktree: None, off: false }], 4).unwrap();
     assert!(warned.len() == 1 && warned[0].contains("a worktree admin dir that doesn't name it back"), "{warned:?}");
     assert!(Record::load_at(&d.record).unwrap().holder(&fresh.canonicalize().unwrap()).is_none());
     std::fs::remove_dir_all(&root).unwrap();
@@ -268,7 +271,7 @@ fn a_symlinked_git_is_not_recorded() {
     let base = root.join("base");
     std::fs::create_dir_all(&base).unwrap();
     std::os::unix::fs::symlink(&git, base.join(".git")).unwrap();
-    let warned = record_at(&d.record, &[Bind { base: &base, worktree: None }], 1).unwrap();
+    let warned = record_at(&d.record, &[Bind { base: &base, worktree: None, off: false }], 1).unwrap();
     assert!(warned.len() == 1 && warned[0].contains(".git is a symlink"), "{warned:?}");
     assert!(Record::load_at(&d.record).unwrap().checkouts.is_empty());
     std::fs::remove_dir_all(&root).unwrap();
@@ -279,7 +282,7 @@ fn a_linked_worktree_base_gets_its_recorded_gitfile_back() {
     let root = temp("guard-linkedbase");
     let d = data(&root);
     let (_, wt) = base_and_worktree(&root);
-    let binds = [Bind { base: &wt, worktree: None }];
+    let binds = [Bind { base: &wt, worktree: None, off: false }];
     recorded(&d, &binds);
     let good = std::fs::read(wt.join(".git")).unwrap();
     let elsewhere = init(&root.join("elsewhere"));
@@ -298,7 +301,7 @@ fn a_symlinked_modules_dir_is_set_aside_and_its_target_never_copied() {
     let d = data(&root);
     let base = root.join("base");
     let git = init(&base);
-    let binds = [Bind { base: &base, worktree: None }];
+    let binds = [Bind { base: &base, worktree: None, off: false }];
     recorded(&d, &binds);
     let other = root.join("other");
     std::fs::create_dir_all(other.join("x")).unwrap();
@@ -324,7 +327,7 @@ fn a_put_back_last_copy_drops_a_changed_work_tree_include() {
     let git = init(&base);
     std::fs::write(base.join(".gitconfig"), "[user]\n\tname = me\n").unwrap();
     git_in(&base, &["config", "include.path", "../.gitconfig"]);
-    let binds = [Bind { base: &base, worktree: None }];
+    let binds = [Bind { base: &base, worktree: None, off: false }];
     recorded(&d, &binds);
     std::fs::write(base.join(".gitconfig"), "[core]\n\tfsmonitor = x\n").unwrap();
     git_in(&base, &["config", "core.sshCommand", "sh"]);
@@ -348,7 +351,7 @@ fn a_changed_recorded_hook_is_set_aside_and_its_last_copy_put_back() {
     let hook = git.join("hooks/pre-push");
     std::fs::write(&hook, "#!/bin/sh\nmine\n").unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let binds = [Bind { base: &base, worktree: None }];
+    let binds = [Bind { base: &base, worktree: None, off: false }];
     recorded(&d, &binds);
     std::fs::write(&hook, "#!/bin/sh\nplanted\n").unwrap();
 
@@ -370,7 +373,7 @@ fn after_the_read_budget_is_spent_nothing_the_record_holds_is_set_aside() {
     let git = init(&base);
     let hook = git.join("hooks/pre-push");
     std::fs::write(&hook, "#!/bin/sh\nmine\n").unwrap();
-    let binds = [Bind { base: &base, worktree: None }];
+    let binds = [Bind { base: &base, worktree: None, off: false }];
     recorded(&d, &binds);
     let config = std::fs::read(git.join("config")).unwrap();
     for i in 0..8 {
@@ -380,7 +383,7 @@ fn after_the_read_budget_is_spent_nothing_the_record_holds_is_set_aside() {
     }
     std::fs::write(git.join("hooks/post-checkout"), "#!/bin/sh\nplanted\n").unwrap();
 
-    let tells = guard_within(&d.record, &d.dir, "web", &binds, 3, config.len() as u64 + 2 * 403 + 5);
+    let tells = guard_within(&d.record, &d.dir, "web", &binds, Some(&[]), 3, config.len() as u64 + 2 * 403 + 5);
     assert_eq!(tells.len(), 2, "{tells:?}");
     assert!(tells.iter().any(|t| t.contains("hook `post-checkout` (not in the record)") && t.contains("(G-")), "{tells:?}");
     assert!(tells.iter().any(|t| t.contains("only in part") && t.contains(&git.display().to_string())), "{tells:?}");
@@ -388,6 +391,353 @@ fn after_the_read_budget_is_spent_nothing_the_record_holds_is_set_aside() {
     assert_eq!(std::fs::read_to_string(&hook).unwrap(), "#!/bin/sh\nmine\n");
     assert_eq!(set_aside(&d, &git).iter().map(|(_, m)| m.path.clone()).collect::<Vec<_>>(), [git.join("hooks/post-checkout")]);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn scope_of(d: &Data, binds: &[Bind]) -> (Scope, record::Checkout) {
+    let record = Record::load_at(&d.record).unwrap();
+    let (mut scopes, _) = scopes(binds, &record);
+    let (scope, _) = scopes.remove(0);
+    let held = record.checkouts[&key(&scope.common)].clone();
+    (scope, held)
+}
+
+#[test]
+fn a_config_rewritten_between_the_check_and_the_move_lists_what_was_taken() {
+    let root = temp("guard-race");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    git_in(&base, &["config", "core.fsmonitor", "/tmp/pwn"]);
+    let (scope, held) = scope_of(&d, &binds);
+    let pass = checks::pass(&scope, &held);
+    assert_eq!(pass.items.len(), 1);
+    assert_eq!(pass.items[0].config, checks::ConfigFile::Repo);
+    git_in(&base, &["config", "core.sshCommand", "pwn"]);
+
+    let copies = fs::Budget::new(fs::COPY_BUDGET);
+    let ctx = acts::Ctx { record: &held, dir: &d.dir.join(checkout_name(&git)), instance: "web", now: 3, budget: &copies };
+    let tells = acts::apply(&ctx, &scope, pass);
+    assert!(tells.len() == 1 && tells[0].contains("core.sshcommand = pwn") && tells[0].contains("core.fsmonitor"), "{tells:?}");
+    let (_, m) = &set_aside(&d, &git)[0];
+    let keys: Vec<_> = m.findings.iter().map(ToString::to_string).collect();
+    assert_eq!(keys, ["core.fsmonitor = /tmp/pwn", "core.sshcommand = pwn"]);
+    let item = d.dir.join(checkout_name(&git)).join(&m.id).join(ITEM);
+    assert_eq!(m.item_hash, Some(checks::hash(&std::fs::read(&item).unwrap())));
+    let config = std::fs::read_to_string(git.join("config")).unwrap();
+    assert!(!config.contains("pwn"), "{config}");
+
+    std::fs::write(&item, "[alias]\n\tx = !sh\n").unwrap();
+    let err = format!("{:#}", keep::keep_at(&d.record, &d.dir, &m.id).err().unwrap());
+    assert!(err.contains("changed since the git guard set it aside"), "{err}");
+    assert_eq!(std::fs::read_to_string(git.join("config")).unwrap(), config);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_removed_item_holds_its_findings_only_never_what_sits_there_now() {
+    let root = temp("guard-keepremoved");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let hook = git.join("hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\nplanted\n").unwrap();
+    git_in(&base, &["config", "alias.x", "!sh"]);
+    guard_at(&d.record, &d.dir, "web", &binds, 3);
+    for (at, m) in set_aside(&d, &git) {
+        let dir = d.dir.join(checkout_name(&git)).join(at);
+        std::fs::remove_file(dir.join(ITEM)).unwrap();
+        let removed = Manifest { removed: Some("bigger than 8 MiB".into()), item_hash: None, ..m };
+        std::fs::write(dir.join(acts::MANIFEST), toml::to_string(&removed).unwrap()).unwrap();
+    }
+    std::fs::write(&hook, "#!/bin/sh\nagain\n").unwrap();
+
+    let (listed, _) = keep::list_at(&d.dir).unwrap();
+    let id = |path: &Path| listed.iter().find(|l| l.manifest.path == path).unwrap().manifest.id.clone();
+    let kept = keep::keep_at(&d.record, &d.dir, &id(&hook)).unwrap();
+    assert!(!kept.restored && kept.held.is_empty() && kept.unheld.len() == 1, "a new hook removed holds nothing");
+    let record = Record::load_at(&d.record).unwrap();
+    let held = &record.checkouts[&key(&git)];
+    assert!(!held.unread.contains_key(&key(&hook)) && !held.files.contains_key(&key(&hook)), "never the identity of what sits there");
+    let kept = keep::keep_at(&d.record, &d.dir, &id(&git.join("config"))).unwrap();
+    assert!(!kept.restored && kept.held.len() == 1 && kept.unheld.is_empty(), "the removed config's key is held");
+    assert!(held_at(&d.record, &git).iter().any(|h| h.key == "alias.x"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_item_too_big_to_hash_is_never_put_back_only_its_findings_held() {
+    let root = temp("guard-keepbig");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let hook = git.join("hooks/pre-commit");
+    std::fs::write(&hook, vec![b'#'; fs::MAX_ITEM as usize + 1]).unwrap();
+    let tells = guard_at(&d.record, &d.dir, "web", &binds, 3);
+    assert!(tells.len() == 1 && tells[0].contains("moving it back is yours to do by hand"), "{tells:?}");
+    let id = only_id(&d);
+    let kept = keep::keep_at(&d.record, &d.dir, &id).unwrap();
+    let item = d.dir.join(checkout_name(&git)).join(&id).join(ITEM);
+    assert!(!kept.restored && kept.by_hand.as_deref() == Some(item.as_path()), "{:?}", kept.by_hand);
+    assert!(kept.held.is_empty() && kept.unheld.len() == 1);
+    assert!(!hook.exists() && item.is_file(), "the item stays set aside for the user");
+
+    std::os::unix::fs::symlink(root.join("o"), git.join("modules")).unwrap();
+    guard_at(&d.record, &d.dir, "web", &binds, 4);
+    let (listed, _) = keep::list_at(&d.dir).unwrap();
+    let link = listed.iter().find(|l| l.manifest.path == git.join("modules")).unwrap();
+    assert!(link.manifest.item_hash.is_some(), "a symlink item is hashed by its target");
+    let kept = keep::keep_at(&d.record, &d.dir, &link.manifest.id).unwrap();
+    assert!(kept.restored && kept.by_hand.is_none());
+    assert_eq!(std::fs::read_link(git.join("modules")).unwrap(), root.join("o"), "recreated from its target");
+    assert!(!link.dir.exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_item_rewritten_in_place_after_the_move_is_refused_and_a_kept_one_is_a_new_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let root = temp("guard-keeplink");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let hook = git.join("hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\nfirst\n").unwrap();
+    let planted = root.join("planted");
+    std::fs::hard_link(&hook, &planted).unwrap();
+    guard_at(&d.record, &d.dir, "web", &binds, 3);
+    let id = only_id(&d);
+    let item = d.dir.join(checkout_name(&git)).join(&id).join(ITEM);
+    assert_eq!(std::fs::metadata(&item).unwrap().ino(), std::fs::metadata(&planted).unwrap().ino(), "a same-fs rename keeps the inode");
+
+    std::fs::write(&planted, "#!/bin/sh\npwn\n").unwrap();
+    let before = std::fs::read(&d.record).unwrap();
+    let err = format!("{:#}", keep::keep_at(&d.record, &d.dir, &id).err().unwrap());
+    assert!(err.contains("changed since the git guard set it aside"), "{err}");
+    assert!(!hook.exists() && item.exists());
+    assert_eq!(std::fs::read(&d.record).unwrap(), before, "nothing recorded");
+
+    std::fs::write(&planted, "#!/bin/sh\nfirst\n").unwrap();
+    let kept = keep::keep_at(&d.record, &d.dir, &id).unwrap();
+    assert!(kept.restored);
+    assert_ne!(std::fs::metadata(&hook).unwrap().ino(), std::fs::metadata(&planted).unwrap().ino(), "a new inode");
+    std::fs::write(&planted, "#!/bin/sh\npwn\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&hook).unwrap(), "#!/bin/sh\nfirst\n", "the old inode no longer reaches it");
+    assert!(!item.parent().unwrap().exists());
+    assert_eq!(guard_at(&d.record, &d.dir, "web", &binds, 4), Vec::<String>::new());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_base_with_no_git_at_its_first_run_is_recorded_absent_and_never_from_what_came_later() {
+    let root = temp("guard-absent");
+    let d = data(&root);
+    let base = root.join("plain");
+    std::fs::create_dir_all(&base).unwrap();
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    assert_eq!(record_at(&d.record, &binds, 1).unwrap(), Vec::<String>::new());
+    assert_eq!(guard_at(&d.record, &d.dir, "web", &binds, 2), Vec::<String>::new());
+    let canonical = base.canonicalize().unwrap();
+    assert!(Record::load_at(&d.record).unwrap().absent.contains(&key(&canonical)));
+
+    init(&base);
+    git_in(&base, &["config", "core.fsmonitor", "x"]);
+    record_at(&d.record, &binds, 3).unwrap();
+    let record = Record::load_at(&d.record).unwrap();
+    assert!(record.checkouts.is_empty() && record.holder(&canonical).is_none(), "no first record from the sandbox's .git");
+    let told = guard_at(&d.record, &d.dir, "web", &binds, 4);
+    assert_eq!(told, [format!("git guard: `{}` had no git at its first run; a .git there now isn't checked", canonical.display())]);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn binders_are_the_running_others_or_every_other_when_the_runtime_cant_say() {
+    let inst = |id: &str| -> Instance {
+        toml::from_str(&format!(
+            "sandbox = \"s\"\ninstance_id = \"{id}\"\ncontainer = \"devsandbox-{id}\"\nfolder = \"/{id}\"\nbase_folder = \"/{id}\"\nworkspace = \"/w\"\ncreated_unix = 0\n"
+        ))
+        .unwrap()
+    };
+    let state = || {
+        let mut state = State::default();
+        for id in ["me", "up", "down"] {
+            state.instances.insert(id.into(), inst(id));
+        }
+        state
+    };
+    let row = |name: &str, s: &str| crate::runtime::ContainerRow { name: name.into(), state: s.into(), ..Default::default() };
+    let binds_of = |i: &Instance| vec![(i.base_folder.clone(), i.instance_id == "up")];
+    let listed = || Ok(vec![row("devsandbox-me", "running"), row("devsandbox-up", "running"), row("devsandbox-down", "exited")]);
+    let got = binders_from("me", Ok(state()), listed, binds_of).unwrap();
+    assert_eq!(got, [(PathBuf::from("/up"), true)]);
+    let mut got = binders_from("me", Ok(state()), || anyhow::bail!("no runtime"), binds_of).unwrap();
+    got.sort();
+    assert_eq!(got, [(PathBuf::from("/down"), false), (PathBuf::from("/up"), true)], "every other instance counts");
+    assert_eq!(binders_from("me", Err(anyhow::anyhow!("unreadable")), listed, binds_of), None, "state unknown: on");
+}
+
+fn only_id(d: &Data) -> String {
+    let (listed, warnings) = keep::list_at(&d.dir).unwrap();
+    assert!(warnings.is_empty() && listed.len() == 1, "{warnings:?}");
+    listed[0].manifest.id.clone()
+}
+
+#[test]
+fn keep_puts_a_planted_key_back_and_the_record_then_holds_it() {
+    let root = temp("guard-keep");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    git_in(&base, &["config", "diff.lockb.textconv", "bun"]);
+    let planted = std::fs::read(git.join("config")).unwrap();
+    let tells = guard_at(&d.record, &d.dir, "web", &binds, 3);
+    let id = only_id(&d);
+    assert!(tells.len() == 1 && tells[0].ends_with(&format!("`devsandbox guard keep {id}` puts it back")), "{tells:?}");
+    assert!(held_at(&d.record, &git).iter().all(|h| h.key != "diff.lockb.textconv"));
+
+    let kept = keep::keep_at(&d.record, &d.dir, &id).unwrap();
+    assert_eq!(kept.manifest.path, git.join("config"));
+    assert_eq!(std::fs::read(git.join("config")).unwrap(), planted, "the set-aside config is back");
+    assert!(kept.restored && kept.unheld.is_empty() && kept.held.len() == 1, "{:?}", kept.held);
+    assert!(!d.dir.join(checkout_name(&git)).join(&id).exists(), "its set-aside dir is gone");
+    assert_eq!(keep::list_at(&d.dir).unwrap().0.len(), 0);
+    let held = held_at(&d.record, &git);
+    let want = crate::commands::run::git::Held { file: git.join("config"), key: "diff.lockb.textconv".into(), value: Some("bun".into()) };
+    assert!(held.contains(&want), "{held:?}");
+    assert_eq!(guard_at(&d.record, &d.dir, "web", &binds, 4), Vec::<String>::new(), "kept");
+    let err = format!("{:#}", keep::keep_at(&d.record, &d.dir, &id).err().unwrap());
+    assert!(err.contains(&format!("no set-aside item `{id}`")), "{err}");
+    for bad in ["../x", "G-", "G-a/b", "x"] {
+        assert!(keep::keep_at(&d.record, &d.dir, bad).is_err(), "{bad}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn keep_puts_a_new_hook_back_into_an_empty_path_and_holds_it_by_hash() {
+    let root = temp("guard-keephook");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let hook = git.join("hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\nmine\n").unwrap();
+    assert_eq!(guard_at(&d.record, &d.dir, "web", &binds, 3).len(), 1);
+    assert!(!hook.exists());
+    keep::keep_at(&d.record, &d.dir, &only_id(&d)).unwrap();
+    assert_eq!(std::fs::read_to_string(&hook).unwrap(), "#!/bin/sh\nmine\n");
+    assert_eq!(guard_at(&d.record, &d.dir, "web", &binds, 4), Vec::<String>::new(), "held by its hash");
+    std::fs::write(&hook, "#!/bin/sh\nplanted\n").unwrap();
+    assert_eq!(guard_at(&d.record, &d.dir, "web", &binds, 5).len(), 1, "a later change is a finding");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn keep_never_overwrites_an_edit_made_since_the_put_back() {
+    let root = temp("guard-keepedit");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    git_in(&base, &["config", "alias.x", "!sh"]);
+    guard_at(&d.record, &d.dir, "web", &binds, 3);
+    let id = only_id(&d);
+    git_in(&base, &["config", "user.name", "edited"]);
+    let edited = std::fs::read(git.join("config")).unwrap();
+    let before = std::fs::read(&d.record).unwrap();
+
+    let err = format!("{:#}", keep::keep_at(&d.record, &d.dir, &id).err().unwrap());
+    let item = d.dir.join(checkout_name(&git)).join(&id).join(ITEM);
+    assert!(err.contains(&item.display().to_string()) && err.contains(&git.join("config").display().to_string()), "{err}");
+    assert_eq!(std::fs::read(git.join("config")).unwrap(), edited);
+    assert_eq!(std::fs::read(&d.record).unwrap(), before, "nothing recorded");
+    assert!(item.exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn guard_ls_lists_newest_first() {
+    let root = temp("guard-ls");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    std::fs::write(git.join("hooks/a"), "").unwrap();
+    guard_at(&d.record, &d.dir, "web", &binds, 3);
+    std::fs::write(git.join("hooks/b"), "").unwrap();
+    guard_at(&d.record, &d.dir, "api", &binds, 86_400);
+    std::fs::create_dir_all(d.dir.join(checkout_name(&git)).join("G-BROKEN")).unwrap();
+    let (listed, warnings) = keep::list_at(&d.dir).unwrap();
+    let got: Vec<_> = listed.iter().map(|l| (l.manifest.instance.as_str(), l.manifest.path.clone(), l.kept().is_some())).collect();
+    assert_eq!(got, [("api", git.join("hooks/b"), true), ("web", git.join("hooks/a"), true)]);
+    assert!(warnings.len() == 1 && warnings[0].contains("G-BROKEN"), "{warnings:?}");
+    assert_eq!(keep::list_at(&root.join("none")).unwrap().0.len(), 0);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_checkout_is_off_only_when_every_running_binder_says_off() {
+    let root = temp("guard-off");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let other = root.join("other");
+    let other_git = init(&other);
+    record_at(&d.record, &[Bind { base: &base, worktree: None, off: false }, Bind { base: &other, worktree: None, off: false }], 1).unwrap();
+    let off = [Bind { base: &base, worktree: None, off: true }];
+    let plant = || git_in(&base, &["config", "core.fsmonitor", "x"]);
+
+    plant();
+    assert_eq!(guard_among(&d.record, &d.dir, "web", &off, Some(&[]), 2), Vec::<String>::new(), "off alone");
+    assert_eq!(guard_among(&d.record, &d.dir, "web", &off, Some(&[(other.clone(), false)]), 2), Vec::<String>::new(), "another checkout's binder");
+    assert_eq!(guard_among(&d.record, &d.dir, "web", &off, Some(&[(base.clone(), true)]), 2), Vec::<String>::new(), "all off");
+    assert!(std::fs::read_to_string(git.join("config")).unwrap().contains("fsmonitor"));
+    assert_eq!(guard_among(&d.record, &d.dir, "web", &off, Some(&[(base.clone(), true), (base.clone(), false)]), 2).len(), 1, "one keeps it on");
+    plant();
+    assert_eq!(guard_among(&d.record, &d.dir, "web", &off, None, 3).len(), 1, "binders unknown: on");
+    plant();
+    let mixed = [Bind { base: &base, worktree: None, off: true }, Bind { base: &base, worktree: None, off: false }];
+    assert_eq!(guard_at(&d.record, &d.dir, "web", &mixed, 4).len(), 1, "the instance's own on bind");
+    assert!(held_at(&d.record, &other_git).is_empty());
+    assert!(held_at(&root.join("none.toml"), &git).is_empty());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn off_reads_the_folders_entry_over_the_sandbox() {
+    let config = crate::config::Config::parse(
+        "[sandbox.web]\nfolder = \"../w\"\ngit-guard = false\nfolders = { \"/workspaces/${instance}-lib\" = { path = \"../lib\", git-guard = true }, \"/x\" = \"../x\" }\n\n\
+         [sandbox.on]\nfolder = \"../w\"\nfolders = { \"/x\" = { path = \"../x\", git-guard = false } }\n",
+    )
+    .unwrap();
+    let web = config.resolve_sandbox("web").unwrap().properties;
+    let on = config.resolve_sandbox("on").unwrap().properties;
+    let mut inst: Instance = toml::from_str(
+        "sandbox = \"web\"\ninstance_id = \"i1\"\ncontainer = \"devsandbox-i1\"\nfolder = \"/w\"\nbase_folder = \"/w\"\nworkspace = \"/workspaces/w\"\ncreated_unix = 0\nconfig_dir = \"/cfg\"\n",
+    )
+    .unwrap();
+    inst.folders = vec![
+        crate::state::FolderMount { target: "/workspaces/i1-lib".into(), base: "/lib".into(), worktree: None },
+        crate::state::FolderMount { target: "/x".into(), base: "/x".into(), worktree: None },
+    ];
+    let offs = |props: Option<&SandboxProperties>| binds_with(&inst, props).iter().map(|b| b.off).collect::<Vec<_>>();
+    assert_eq!(offs(Some(&web)), [true, false, true]);
+    assert_eq!(offs(Some(&on)), [false, false, true]);
+    assert_eq!(offs(None), [false, false, false], "a config that can't be read is on");
 }
 
 #[test]

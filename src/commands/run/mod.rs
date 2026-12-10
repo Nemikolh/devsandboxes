@@ -267,6 +267,8 @@ pub fn run(
 
     let mut branch_start = None;
     let result = (|| {
+        binds::Fence::for_run(dir, &state, &instance_id).check_path(&folder.to_string_lossy(), "`folder`")?;
+        crate::git_guard::record(&[crate::git_guard::Bind { base: &folder, worktree: None, off: false }]);
         let (source, worktree, branch, branch_created) =
             prepare_worktree(&folder, use_worktree, &planned_worktree, branch_override, base_override, &extras, props, &var_ctx, &state)?;
         if branch_created && worktree.is_some() {
@@ -531,6 +533,10 @@ pub(crate) fn materialize(
     })?;
     let fence = binds::Fence::for_run(dir, state, instance_id);
     fence.check_folders(folder, &extra_folders)?;
+    let first: Vec<_> = std::iter::once(crate::git_guard::Bind { base: folder, worktree: worktree.as_deref(), off: false })
+        .chain(extra_folders.iter().map(|f| crate::git_guard::Bind { base: &f.host, worktree: None, off: false }))
+        .collect();
+    crate::git_guard::record(&first);
 
     let policy = crate::worker_policy::Policy::for_dir(dir)?;
 
@@ -590,10 +596,17 @@ pub(crate) fn materialize(
     let fenced_folders: Vec<&Path> =
         std::iter::once(folder).chain(extra_folders.iter().map(|f| f.host.as_path())).collect();
     let github_repos = remotes::record(&fenced_folders)?;
-    let guarded: Vec<_> = std::iter::once(crate::git_guard::Bind { base: folder, worktree: worktree.as_deref() })
-        .chain(folder_mounts.iter().map(|fm| crate::git_guard::Bind { base: &fm.base, worktree: fm.worktree.as_deref() }))
+    let off = |target: Option<&str>| crate::git_guard::off(props, &var_ctx, target);
+    let guarded: Vec<_> = std::iter::once(crate::git_guard::Bind { base: folder, worktree: worktree.as_deref(), off: off(None) })
+        .chain(folder_mounts.iter().map(|fm| crate::git_guard::Bind {
+            base: &fm.base,
+            worktree: fm.worktree.as_deref(),
+            off: off(Some(&fm.target)),
+        }))
         .collect();
-    crate::git_guard::record(&guarded);
+    for bind in guarded.iter().filter(|b| b.off) {
+        notes::warn(crate::git_guard::off_warning(bind.base));
+    }
     if let Some(wt) = &worktree {
         lock_worktree(folder, wt);
     }

@@ -255,6 +255,13 @@ pub struct SandboxProperties {
     /// `config_hash`.
     #[serde(rename = "ssh-keys")]
     pub ssh_keys: Option<Vec<SshKey>>,
+    /// `git-guard = false` turns the git guard off for the checkouts this
+    /// sandbox binds (a `folders` entry's own `git-guard` wins for it), once
+    /// every running instance binding a checkout says off; the record is
+    /// still kept (docs/architecture/instances/mounts-and-state.md, *Git
+    /// guard*). Read at each check, so excluded from `config_hash`.
+    #[serde(rename = "git-guard")]
+    pub git_guard: Option<bool>,
 
     pub image: Option<String>,
     pub build: Option<Build>,
@@ -500,6 +507,10 @@ pub struct FolderTable {
     pub path: String,
     #[serde(default)]
     pub worktree: Option<FolderWorktree>,
+    /// This entry's checkout's `git-guard`, over the sandbox's. Excluded
+    /// from `config_hash`.
+    #[serde(default, rename = "git-guard")]
+    pub git_guard: Option<bool>,
 }
 
 /// When a `folders` entry gets its own git worktree (docs/architecture/instances/worktrees.md).
@@ -527,6 +538,13 @@ impl FolderEntry {
         match self {
             Self::Path(_) => FolderWorktree::Auto,
             Self::Table(table) => table.worktree.unwrap_or_default(),
+        }
+    }
+
+    pub fn git_guard(&self) -> Option<bool> {
+        match self {
+            Self::Path(_) => None,
+            Self::Table(table) => table.git_guard,
         }
     }
 }
@@ -1579,6 +1597,7 @@ fn sandbox_hash(table: &Table) -> String {
     table.remove("profiles");
     table.remove("access");
     table.remove("ssh-keys");
+    table.remove("git-guard");
     if let Some(toml::Value::Table(folders)) = table.get_mut("folders") {
         normalize_folders(folders);
     }
@@ -1588,6 +1607,7 @@ fn sandbox_hash(table: &Table) -> String {
 fn normalize_folders(folders: &mut Table) {
     for (_, entry) in folders.iter_mut() {
         let toml::Value::Table(t) = entry else { continue };
+        t.remove("git-guard");
         let Some(toml::Value::String(path)) = t.get("path") else { continue };
         let default_mode = match t.get("worktree") {
             None => true,
@@ -1842,6 +1862,25 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
         assert_eq!(plain, hash(r#"{ path = "../lib" }"#));
         assert_eq!(plain, hash(r#"{ path = "../lib", worktree = "auto" }"#));
         assert_ne!(plain, hash(r#"{ path = "../other" }"#));
+        assert_eq!(plain, hash(r#"{ path = "../lib", git-guard = false }"#));
+        assert_eq!(hash(r#"{ path = "../lib", worktree = "never" }"#), hash(r#"{ path = "../lib", worktree = "never", git-guard = true }"#));
+    }
+
+    #[test]
+    fn git_guard_is_inherited_read_per_entry_and_never_drift() {
+        let config = Config::parse(
+            "[template.base]\ngit-guard = false\n\n[sandbox.app]\nextends = \"base\"\nfolder = \"../app\"\n\
+             folders = { \"/workspaces/lib\" = { path = \"../lib\", git-guard = true }, \"/workspaces/doc\" = \"../doc\" }\n\n\
+             [sandbox.bare]\nfolder = \"../app\"\nfolders = { \"/workspaces/lib\" = \"../lib\", \"/workspaces/doc\" = \"../doc\" }\n",
+        )
+        .unwrap();
+        let app = config.resolve_sandbox("app").unwrap();
+        assert_eq!(app.properties.git_guard, Some(false));
+        let folders = app.properties.folders.as_ref().unwrap();
+        assert_eq!(folders["/workspaces/lib"].git_guard(), Some(true));
+        assert_eq!(folders["/workspaces/doc"].git_guard(), None);
+        assert_eq!(app.config_hash, config.resolve_sandbox("bare").unwrap().config_hash);
+        assert!(Config::parse("[sandbox.s]\nfolder = \".\"\ngit-guard = \"no\"\n").and_then(|c| c.resolve_sandbox("s")).is_err());
     }
 
     #[test]

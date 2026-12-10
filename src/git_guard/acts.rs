@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::checks::{self, Back, Flag, Item, Pass, Scope};
-use super::fs::{put_back_item, set_aside_item, Budget, Moved};
+use super::checks::{self, Back, ConfigFile, Flag, Item, Pass, Scope};
+use super::fs::{content_of, put_back_item, set_aside_item, Budget, Content, Moved};
+use super::record::Checkout;
 use crate::commands::run::git;
 
 pub(crate) const MANIFEST: &str = "manifest.toml";
@@ -16,9 +17,16 @@ pub(crate) struct Manifest {
     pub id: String,
     pub instance: String,
     pub checkout: PathBuf,
+    pub root: PathBuf,
     pub path: PathBuf,
     pub time: String,
     pub put_back: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub put_back_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_mode: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed: Option<String>,
     #[serde(default, rename = "finding")]
@@ -26,6 +34,7 @@ pub(crate) struct Manifest {
 }
 
 pub(crate) struct Ctx<'a> {
+    pub record: &'a Checkout,
     pub dir: &'a Path,
     pub instance: &'a str,
     pub now: u64,
@@ -97,10 +106,16 @@ fn act(ctx: &Ctx, scope: &Scope, item: &Item) -> Result<Option<String>> {
         )));
     }
     let taken = dir.join(ITEM);
-    let taken_bytes = (item.back != Back::Nothing).then(|| git::read_regular(&taken).ok()).flatten();
+    let content = content_of(&taken);
+    let taken_bytes = content.as_ref().and_then(Content::bytes).map(<[u8]>::to_vec);
+    let taken_mode = match &content {
+        Some(Content::File(_, mode)) => Some(*mode),
+        _ => None,
+    };
+    let item = &taken_as(ctx, scope, item, taken_bytes.as_deref());
     let source = match &item.back {
         Back::Nothing => None,
-        Back::Taken => taken_bytes.clone().map(|b| (b, file_mode(&taken).unwrap_or(0o644) & 0o666)),
+        Back::Taken => taken_bytes.clone().map(|b| (b, taken_mode.unwrap_or(0o644) & 0o666)),
         Back::LastCopy => {
             let last = last_path(ctx.dir, &item.path);
             std::fs::read(&last).ok().map(|b| (b, file_mode(&last).unwrap_or(0o644) & 0o777))
@@ -109,26 +124,35 @@ fn act(ctx: &Ctx, scope: &Scope, item: &Item) -> Result<Option<String>> {
     };
     let replacement =
         source.and_then(|(bytes, mode)| stripped(bytes, &item.flags).map(|b| (b, mode))).filter(|(b, _)| Some(b) != taken_bytes.as_ref());
-    let put_back = match &replacement {
+    let (put_back, put_back_hash) = match &replacement {
         None => match item.hint {
-            Some(hint) => format!("nothing: {hint}"),
-            None => "nothing".to_string(),
+            Some(hint) => (format!("nothing: {hint}"), None),
+            None => ("nothing".to_string(), None),
         },
         Some((bytes, mode)) => match put_back_item(&root, rel, bytes, *mode) {
-            Ok(true) if item.back == Back::Taken => "it without the include entries".into(),
-            Ok(true) if matches!(item.back, Back::Recorded(_)) => "the recorded gitfile".into(),
-            Ok(true) => "its last good copy".into(),
-            Ok(false) => "nothing: the path exists again".into(),
-            Err(e) => format!("nothing: {e:#}"),
+            Ok(true) => {
+                let what = match item.back {
+                    Back::Taken => "it without the include entries",
+                    Back::Recorded(_) => "the recorded gitfile",
+                    _ => "its last good copy",
+                };
+                (what.to_string(), Some(checks::hash(bytes)))
+            }
+            Ok(false) => ("nothing: the path exists again".into(), None),
+            Err(e) => (format!("nothing: {e:#}"), None),
         },
     };
     let manifest = Manifest {
         id: id.clone(),
         instance: ctx.instance.to_string(),
         checkout: scope.common.clone(),
+        root,
         path: item.path.clone(),
         time: crate::inbox::rfc3339(ctx.now),
         put_back,
+        put_back_hash,
+        item_hash: content.as_ref().map(Content::hash),
+        item_mode: taken_mode,
         removed: match moved {
             Moved::Removed(why) => Some(why),
             _ => None,
@@ -142,9 +166,14 @@ fn act(ctx: &Ctx, scope: &Scope, item: &Item) -> Result<Option<String>> {
 
 pub(crate) fn tell(m: &Manifest, dir: &Path) -> String {
     let findings: Vec<String> = m.findings.iter().map(ToString::to_string).collect();
-    let kept = match &m.removed {
-        Some(why) => format!("removed: {why}"),
-        None => format!("kept in {}", dir.display()),
+    let kept = match (&m.removed, &m.item_hash) {
+        (Some(why), _) => format!("removed: {why}; `devsandbox guard keep {}` records it as yours", m.id),
+        (None, Some(_)) => format!("kept in {}; `devsandbox guard keep {}` puts it back", dir.display(), m.id),
+        (None, None) => format!(
+            "kept in {}; `devsandbox guard keep {}` records it as yours, and moving it back is yours to do by hand",
+            dir.display(),
+            m.id
+        ),
     };
     format!(
         "git guard set aside `{}` ({}, instance `{}`, {}): {}; put back {}; {kept}",
@@ -155,6 +184,20 @@ pub(crate) fn tell(m: &Manifest, dir: &Path) -> String {
         findings.join("; "),
         m.put_back,
     )
+}
+
+fn taken_as(ctx: &Ctx, scope: &Scope, item: &Item, taken: Option<&[u8]>) -> Item {
+    let Some(bytes) = taken else { return item.clone() };
+    let mut item = match item.config {
+        ConfigFile::Not => item.clone(),
+        _ => checks::rederive(scope, ctx.record, item, bytes),
+    };
+    for flag in &mut item.flags {
+        if let Flag::File { hash, .. } = flag {
+            *hash = checks::hash(bytes);
+        }
+    }
+    item
 }
 
 fn stripped(bytes: Vec<u8>, flags: &[Flag]) -> Option<Vec<u8>> {

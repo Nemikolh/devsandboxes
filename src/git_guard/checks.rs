@@ -92,7 +92,18 @@ pub(crate) struct Item {
     pub flags: Vec<Flag>,
     pub back: Back,
     pub hint: Option<&'static str>,
+    pub config: ConfigFile,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ConfigFile {
+    #[default]
+    Not,
+    Repo,
+    Submodule,
+}
+
+const UNPARSABLE: &str = "cannot parse it";
 
 pub(crate) const MOVE_BACK: &str = "the recorded .git directory can't be put back: move it back by hand";
 
@@ -153,18 +164,7 @@ pub(crate) fn pass_within(scope: &Scope, record: &Checkout, budget: &Budget) -> 
 }
 
 fn run(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool) -> Pass {
-    let mut c = Collect {
-        scope,
-        tree: Tree { roots: &scope.roots, budget },
-        record,
-        recording,
-        incomplete: std::cell::Cell::new(false),
-        items: BTreeMap::new(),
-        seen: Vec::new(),
-        warnings: Vec::new(),
-        read: BTreeSet::new(),
-        submodules: BTreeSet::new(),
-    };
+    let mut c = Collect::new(scope, record, budget, recording);
     if !c.roots() {
         let common = &scope.common;
         c.git_dir(common, common);
@@ -191,7 +191,14 @@ fn run(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool) -> Pa
             c.git_dir(gitdir, common);
         }
     }
-    let Collect { items, seen, mut warnings, incomplete, .. } = c;
+    let Collect { mut items, seen, mut warnings, incomplete, configs, submodules, .. } = c;
+    for item in items.values_mut() {
+        item.config = match configs.contains(&item.path) {
+            false => ConfigFile::Not,
+            true if item.path.parent().is_some_and(|sub| submodules.contains(sub)) => ConfigFile::Submodule,
+            true => ConfigFile::Repo,
+        };
+    }
     if incomplete.get() {
         warnings.push(format!(
             "checked `{}` only in part: {SPENT}, so what it couldn't read is left in place",
@@ -200,6 +207,31 @@ fn run(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool) -> Pa
     }
     let clean = seen.into_iter().filter(|(path, ..)| !items.contains_key(path)).collect();
     Pass { items: items.into_values().collect(), clean, warnings }
+}
+
+pub(crate) fn rederive(scope: &Scope, record: &Checkout, item: &Item, bytes: &[u8]) -> Item {
+    let budget = Budget::new(PASS_BUDGET);
+    let mut c = Collect::new(scope, record, &budget, false);
+    if item.config == ConfigFile::Submodule
+        && let Some(sub) = item.path.parent()
+    {
+        c.submodules.insert(sub.to_path_buf());
+    }
+    c.config_bytes(&item.path, bytes);
+    let derived = c.items.remove(&item.path);
+    let mut flags = derived.as_ref().map(|d| d.flags.clone()).unwrap_or_default();
+    for flag in &item.flags {
+        let rederived = match flag {
+            Flag::Key { .. } | Flag::Include { .. } => true,
+            Flag::File { what, .. } => what.starts_with(UNPARSABLE),
+            _ => false,
+        };
+        if !rederived && !flags.contains(flag) {
+            flags.push(flag.clone());
+        }
+    }
+    let back = derived.map(|d| d.back).unwrap_or(Back::Nothing).max(item.back.clone());
+    Item { path: item.path.clone(), flags, back, hint: item.hint, config: item.config }
 }
 
 pub(crate) fn first_record(scope: &Scope, bases: BTreeMap<String, Base>, now: u64) -> Checkout {
@@ -223,9 +255,26 @@ struct Collect<'a> {
     warnings: Vec<String>,
     read: BTreeSet<PathBuf>,
     submodules: BTreeSet<PathBuf>,
+    configs: BTreeSet<PathBuf>,
 }
 
-impl Collect<'_> {
+impl<'a> Collect<'a> {
+    fn new(scope: &'a Scope, record: &'a Checkout, budget: &'a Budget, recording: bool) -> Collect<'a> {
+        Collect {
+            scope,
+            tree: Tree { roots: &scope.roots, budget },
+            record,
+            recording,
+            incomplete: std::cell::Cell::new(false),
+            items: BTreeMap::new(),
+            seen: Vec::new(),
+            warnings: Vec::new(),
+            read: BTreeSet::new(),
+            submodules: BTreeSet::new(),
+            configs: BTreeSet::new(),
+        }
+    }
+
     fn flag(&mut self, path: &Path, flag: Flag, back: Back) {
         if self.record.holds(path, &flag) {
             return;
@@ -235,6 +284,7 @@ impl Collect<'_> {
             flags: Vec::new(),
             back: Back::Nothing,
             hint: None,
+            config: ConfigFile::Not,
         });
         item.back = item.back.clone().max(back);
         if !item.flags.contains(&flag) {
@@ -479,18 +529,10 @@ impl Collect<'_> {
             if !self.read.insert(file.clone()) {
                 continue;
             }
+            self.configs.insert(file.clone());
             match self.read(&file, MAX_CONFIG) {
                 Ok((bytes, mode)) => {
-                    for f in git::file_findings(&file, &bytes) {
-                        match f {
-                            Finding::Unparsable(p, why) => {
-                                let flag = Flag::File { what: format!("cannot parse it ({why})"), hash: hash(&bytes) };
-                                self.flag(&p, flag, Back::LastCopy)
-                            }
-                            f => self.finding(f),
-                        }
-                    }
-                    self.includes(&file, &bytes, 0);
+                    self.config_bytes(&file, &bytes);
                     self.seen(&file, bytes, mode);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -499,6 +541,19 @@ impl Collect<'_> {
             }
         }
         self.hooks(gitdir);
+    }
+
+    fn config_bytes(&mut self, file: &Path, bytes: &[u8]) {
+        for f in git::file_findings(file, bytes) {
+            match f {
+                Finding::Unparsable(p, why) => {
+                    let flag = Flag::File { what: format!("{UNPARSABLE} ({why})"), hash: hash(bytes) };
+                    self.flag(&p, flag, Back::LastCopy)
+                }
+                f => self.finding(f),
+            }
+        }
+        self.includes(file, bytes, 0);
     }
 
     fn hooks(&mut self, gitdir: &Path) {
@@ -607,6 +662,7 @@ impl Collect<'_> {
             }
             match (place, read) {
                 (Place::GitDir, Some(Ok((bytes, _)))) if resolved.links.is_empty() => {
+                    self.configs.insert(target.clone());
                     let flag = Flag::File { what: "an included file not as recorded".into(), hash: hash(&bytes) };
                     self.flag(&target, flag, Back::LastCopy);
                     for f in git::file_findings(&target, &bytes) {

@@ -1,6 +1,7 @@
 # Git guard
 
-Status: planned, nothing built (*Rollout*). Split from
+Status: step 1 in progress, what's built in [status](../../status.md#in-progress)
+(*Rollout*). Split from
 [credentials](credentials.md); best effort by design.
 
 The first instance binds your checkout read-write, `.git` included, and

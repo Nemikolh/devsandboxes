@@ -550,6 +550,28 @@ enum Command {
         #[command(subcommand)]
         cmd: AccessCommand,
     },
+    /// What the git guard set aside from your checkouts' .git, and putting
+    /// an item back as yours
+    Guard {
+        #[command(subcommand)]
+        cmd: GuardCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum GuardCommand {
+    /// List every set-aside item, newest first: its id, instance, path,
+    /// time, findings, and what was put back in its place
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record what an item's findings named as yours and put the item back
+    /// (refused when its path changed since the guard put back its copy)
+    Keep {
+        /// The item's id (`G-…`, as `guard ls` lists them)
+        id: String,
+    },
 }
 
 #[cfg(unix)]
@@ -1279,6 +1301,8 @@ fn main() -> Result<()> {
         }
         #[cfg(unix)]
         Command::Access { cmd: AccessCommand::Forget { folder, repo } } => commands::access::forget(&folder, &repo),
+        Command::Guard { cmd: GuardCommand::Ls { json } } => commands::guard::ls(json),
+        Command::Guard { cmd: GuardCommand::Keep { id } } => commands::guard::keep(&id),
         #[cfg(unix)]
         Command::Access { cmd: AccessCommand::Revoke { credential, version, yes } } => {
             if broker::asks::is_request_id(&credential) {
@@ -1400,6 +1424,19 @@ mod tests {
             parse(&["pending", "--json"]).unwrap().command,
             Some(Command::Access { cmd: AccessCommand::Pending { json: true } })
         ));
+    }
+
+    #[test]
+    fn guard_verbs_parse() {
+        use super::GuardCommand;
+        let parse = |args: &[&str]| Cli::try_parse_from(["devsandbox", "guard"].into_iter().chain(args.iter().copied()));
+        assert!(matches!(parse(&["ls"]).unwrap().command, Some(Command::Guard { cmd: GuardCommand::Ls { json: false } })));
+        assert!(matches!(parse(&["ls", "--json"]).unwrap().command, Some(Command::Guard { cmd: GuardCommand::Ls { json: true } })));
+        match parse(&["keep", "G-7Q2M9XK4TB0D"]).unwrap().command {
+            Some(Command::Guard { cmd: GuardCommand::Keep { id } }) => assert_eq!(id, "G-7Q2M9XK4TB0D"),
+            _ => panic!("not guard keep"),
+        }
+        assert!(parse(&["keep"]).is_err(), "an id is required");
     }
 
     #[cfg(unix)]

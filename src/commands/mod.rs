@@ -54,6 +54,7 @@ pub mod fetch;
 #[cfg(unix)]
 pub mod fleet_link;
 pub mod exec;
+pub mod guard;
 pub mod inbox;
 pub mod inspect;
 #[cfg(unix)]

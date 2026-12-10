@@ -106,10 +106,10 @@ fn identity(root: &Path, rel: &str) -> Option<String> {
 }
 
 #[cfg(unix)]
-use crate::nofollow::{list, put_back, read, readlink, set_aside};
+use crate::nofollow::{list, put_back, read, readlink, restore, set_aside, Restore};
 
 #[cfg(not(unix))]
-pub(crate) use plain::{identity, kind, list, put_back, read, readlink, set_aside, Moved};
+pub(crate) use plain::{identity, kind, list, put_back, read, readlink, restore, set_aside, Moved, Restore};
 
 #[cfg(not(unix))]
 mod plain {
@@ -217,6 +217,27 @@ mod plain {
         Ok(moved)
     }
 
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) enum Restore<'a> {
+        File(&'a [u8], u32),
+        Link(&'a std::ffi::OsStr),
+    }
+
+    pub(crate) fn restore(root: &Path, rel: &str, what: Restore, replace: bool) -> Result<()> {
+        use std::io::Write;
+        let Some(path) = below(root, rel) else { bail!("behind a symlinked directory, or its parent is gone") };
+        match path.symlink_metadata() {
+            Ok(meta) if replace && meta.is_file() => std::fs::remove_file(&path)?,
+            Ok(_) => bail!("the path changed while putting it back"),
+            Err(_) => {}
+        }
+        match what {
+            Restore::File(bytes, _) => std::fs::File::options().write(true).create_new(true).open(&path)?.write_all(bytes)?,
+            Restore::Link(_) => bail!("a symlink can't be put back on this platform"),
+        }
+        Ok(())
+    }
+
     pub(crate) fn put_back(root: &Path, rel: &str, bytes: &[u8], _: u32) -> Result<bool> {
         use std::io::Write;
         let Some(path) = below(root, rel) else { return Ok(false) };
@@ -241,4 +262,59 @@ pub(crate) fn set_aside_item(root: &Path, rel: &str, dest: &Path, name: &str, bu
 
 pub(crate) fn put_back_item(root: &Path, rel: &str, bytes: &[u8], mode: u32) -> anyhow::Result<bool> {
     put_back(root, rel, bytes, mode)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Content {
+    File(Vec<u8>, u32),
+    Link(std::ffi::OsString),
+}
+
+impl Content {
+    pub(crate) fn hash(&self) -> String {
+        match self {
+            Content::File(bytes, _) => super::checks::hash(bytes),
+            Content::Link(target) => super::checks::hash(format!("symlink:{}", target.to_string_lossy()).as_bytes()),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Content::File(bytes, _) => Some(bytes),
+            Content::Link(_) => None,
+        }
+    }
+}
+
+pub(crate) fn content_of(path: &Path) -> Option<Content> {
+    let meta = path.symlink_metadata().ok()?;
+    if meta.is_symlink() {
+        return std::fs::read_link(path).ok().map(|t| Content::Link(t.into_os_string()));
+    }
+    read_once(path).map(|(bytes, mode)| Content::File(bytes, mode))
+}
+
+fn read_once(path: &Path) -> Option<(Vec<u8>, u32)> {
+    use std::io::Read;
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok().filter(|m| m.is_file() && m.len() <= MAX_ITEM)?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    (&file).take(MAX_ITEM + 1).read_to_end(&mut bytes).ok()?;
+    #[cfg(unix)]
+    let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
+    #[cfg(not(unix))]
+    let mode = 0o644;
+    (bytes.len() as u64 <= MAX_ITEM).then_some((bytes, mode))
+}
+
+pub(crate) fn restore_item(root: &Path, rel: &str, content: &Content, replace: bool) -> anyhow::Result<()> {
+    let what = match content {
+        Content::File(bytes, mode) => Restore::File(bytes, *mode),
+        Content::Link(target) => Restore::Link(target),
+    };
+    restore(root, rel, what, replace)
 }

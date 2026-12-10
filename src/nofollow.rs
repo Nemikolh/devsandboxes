@@ -379,6 +379,43 @@ pub(crate) fn put_back(root: &Path, rel: &str, bytes: &[u8], mode: u32) -> Resul
     Ok(true)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Restore<'a> {
+    File(&'a [u8], u32),
+    Link(&'a std::ffi::OsStr),
+}
+
+pub(crate) fn restore(root: &Path, rel: &str, what: Restore, replace: bool) -> Result<()> {
+    use std::io::Write;
+    let comps = components(rel)?;
+    let (leaf, parents) = comps.split_last().expect("components is never empty");
+    let Some(dir) = walk(root, parents)? else { bail!("its parent directory is gone") };
+    match lstatat(dir.as_raw_fd(), leaf)? {
+        Some(st) if replace && is(&st, libc::S_IFREG) => unlink(dir.as_raw_fd(), leaf, 0)?,
+        Some(_) => bail!("the path changed while putting it back"),
+        None => {}
+    }
+    let changed = |e: io::Error| -> anyhow::Error {
+        if exists(&e) { anyhow::anyhow!("the path changed while putting it back") } else { e.into() }
+    };
+    match what {
+        Restore::File(bytes, mode) => {
+            let mode = mode & 0o777;
+            let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+            let mut to = File::from(openat(dir.as_raw_fd(), leaf, flags, mode as libc::mode_t).map_err(changed)?);
+            to.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            to.write_all(bytes)?;
+        }
+        Restore::Link(target) => {
+            let target = CString::new(target.as_bytes())?;
+            if unsafe { libc::symlinkat(target.as_ptr(), dir.as_raw_fd(), leaf.as_ptr()) } < 0 {
+                return Err(changed(io::Error::last_os_error()));
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Limits {
     item: u64,
     budget: u64,
@@ -657,6 +694,33 @@ mod tests {
         assert!(dest.join("link").symlink_metadata().unwrap().is_symlink());
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
         assert_eq!(std::fs::read_to_string(outside.join("f")).unwrap(), "mine");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn restore_writes_a_new_file_or_link_never_through_a_symlink_nor_over_what_is_there() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp("restore");
+        let (r, outside) = (root.join("r"), root.join("outside"));
+        std::fs::write(r.join("a/f"), "put back").unwrap();
+        let before = std::fs::metadata(r.join("a/f")).unwrap().ino();
+        let err = restore(&r, "a/f", Restore::File(b"mine", 0o4755), false).unwrap_err().to_string();
+        assert!(err.contains("changed"), "{err}");
+        restore(&r, "a/f", Restore::File(b"mine", 0o4755), true).unwrap();
+        let meta = std::fs::metadata(r.join("a/f")).unwrap();
+        assert_eq!(std::fs::read_to_string(r.join("a/f")).unwrap(), "mine");
+        assert_eq!((meta.mode() & 0o7777, meta.ino() == before), (0o755, false), "a new inode, no setuid");
+
+        restore(&r, "a/l", Restore::Link("../elsewhere".as_ref()), false).unwrap();
+        assert_eq!(std::fs::read_link(r.join("a/l")).unwrap(), Path::new("../elsewhere"));
+        assert!(restore(&r, "a/l", Restore::File(b"x", 0o644), true).is_err(), "never over a symlink");
+        std::fs::create_dir_all(r.join("a/x")).unwrap();
+        assert!(restore(&r, "a/x", Restore::File(b"x", 0o644), true).is_err(), "never over a directory");
+
+        symlink(&outside, r.join("l")).unwrap();
+        assert!(restore(&r, "l/f", Restore::File(b"x", 0o644), false).is_err());
+        assert!(restore(&r, "gone/f", Restore::File(b"x", 0o644), false).unwrap_err().to_string().contains("gone"));
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

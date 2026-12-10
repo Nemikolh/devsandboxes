@@ -44,10 +44,12 @@ limitation means editing this file in the same commit.
   the intended default. Built: the record of a folder's first `run`, and
   checks 1-4 and 7 (`host_git`'s refusals, hooks, worktree pointers,
   submodule git dirs, included files) set aside at `run`, `start`, `stop`
-  and `rm`, last good copies put back, told in their output; a
+  and `rm`, last good copies put back, told in their output; the hatches
+  (`guard ls`, `guard keep <id>`, `git-guard = false`) and `host_git`
+  passing what the record holds in classes (a) and (b); a
   `core.hooksPath` and hook files are set aside, not yet moved into the
-  sandbox. Next: `guard ls|keep` and `git-guard = false`, the index read
-  (checks 5, 8, 9), URLs (check 6), the hooks bind, the daemon's watch.
+  sandbox. Next: the index read (checks 5, 8, 9), URLs (check 6 and
+  `host_git`'s class (c)), the hooks bind, the daemon's watch.
   → [plan](plans/active/git-guard.md); [mounts](architecture/instances/mounts-and-state.md#git-guard)
 
 
@@ -424,7 +426,10 @@ is frozen: no new work on it.
   before the guard existed is recorded, whatever a sandbox wrote there,
   at its next `run` or `rebuild`, and
   left alone until then, and so is one whose first record failed (a
-  warning at that `run`). A swapped root `.git` dir is set aside but the
+  warning at that `run`); a bound folder with no `.git` at its first
+  `run` is recorded as such, and a `.git` made there later (a sandbox's
+  `git init`, or your own) is never recorded, only told about at each
+  check, not set aside yet. A swapped root `.git` dir is set aside but the
   moved git dir isn't put back: you move it back by hand, until the
   daemon's watch holds it open. It will also act moments after the write while
   the daemon runs, check URLs and nested git dirs, and a newly found path
