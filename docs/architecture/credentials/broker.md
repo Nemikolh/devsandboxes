@@ -26,7 +26,8 @@ Code: `src/broker/serve.rs` (`Service`, `Respond`, `Files`, `pump`),
 `Sources`, `Outcome`, `Action`, `Injection`, `Phantom`, `inject`,
 `strip`, `fence_of`, `fence_for`, `graphql_scopes`, `check_org`,
 `OrgList`, `secrets`, `refresh_holder`), `src/broker/presence.rs` (`reads_body`, `http`,
-`mutation`, `Named`), `src/broker/github.rs`
+`mutation`, `Named`), `src/broker/receive_pack.rs` (`parse`, `Push`,
+`Command::op`, `report`, `response`), `src/broker/github.rs`
 (`Fence`, `Live`, `Lookup::release_tag`, `Lookup::ref_name`, `Lookup::pull_head`, `Lookup::parent`), `src/broker/orgs.rs` (`place`, `allowed`, `Lookup`,
 `Live`, `Cache`, `Https`), `src/broker/graphql.rs` (`decode`, `parse`,
 `Operation`, `inputs`), `src/broker/intercept.rs`

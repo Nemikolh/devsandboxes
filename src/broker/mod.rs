@@ -19,6 +19,8 @@
 //!   instance's LFS listener.
 //! - [`presence`]: the `presence` routes a call is and the targets they
 //!   name.
+//! - [`receive_pack`]: a push's commands read off its request ahead of
+//!   the pack, and the `report-status` that refuses it.
 //! - [`policy`], [`github`], [`orgs`], [`asks`], [`logins`], [`device`],
 //!   [`exchange`], [`audit`], [`intercept`], [`serve`] (unix, with `serve`):
 //!   the decision per call, the repo fence resolved to GitHub's ids, org
@@ -81,6 +83,8 @@ pub mod placed;
 #[cfg(unix)]
 pub mod policy;
 pub mod presence;
+#[cfg_attr(not(test), allow(dead_code, reason = "not wired into the broker's git-receive-pack path yet"))]
+pub mod receive_pack;
 pub mod redact;
 pub mod refusal;
 pub mod rewrite;
