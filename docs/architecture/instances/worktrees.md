@@ -105,6 +105,26 @@ sandbox on a clone owns no checkout (`folder_owned` skips it).
   refuses. The clone stays until the user deletes it: `rm` of the last
   instance binding it warns that it stays, naming its path. A clone
   deleted is seeded again by the next `run` or `rebuild`.
+- **Switching** (`clone::switch`, `clone::apply`): `checkout` is hashed,
+  so a change is drift, and an instance keeps its bind or clone until
+  `rebuild`. For the `folder`, `rebuild` compares the sandbox's resolved
+  `checkout` with `Instance.checkout` before removing the container: a
+  switch to `"clone"` runs the git guard on the instance's binds (no
+  instance binds the checkout after it, so nothing would guard it
+  again), checks the clone's path against the fence, seeds or reuses the
+  clone (`clone::ensure_at`: the checkout's record is the one from its
+  first `run`, as the seed's `record` keeps any record there) and records
+  the clone as `folder` and `base_folder`, the checkout as
+  `Instance.checkout`; a switch back records the checkout as both and
+  `checkout` as none, and warns that the clone stays, naming its path,
+  and that `devsandbox fetch` reaches its work from an instance on the
+  clone. The record is written before `materialize`, so it names what
+  the new container binds even when the build fails. Refused before the
+  container goes: a worktree instance (its branch lives in the base the
+  switch changes; `rm` and `run` again), and a switch whose new base
+  another instance binds directly (`folders::direct_binder`: only `run`
+  makes the worktree it would need). A `folders` entry switches at any
+  `rebuild`, being resolved from the config there.
 - **Your newer commits** (`clone::refresh`): `run` (before the
   worktree, for the `folder`; in `materialize` for a `folders` entry)
   and `rebuild` (before `materialize`, when the clone is there) fetch

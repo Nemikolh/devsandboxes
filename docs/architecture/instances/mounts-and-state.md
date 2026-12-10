@@ -466,7 +466,10 @@ follow, best effort: an error is a warning, never a failed command.
   an already recorded common dir only joins its bases. With `checkout =
   "clone"` the checkout is recorded when its clone is seeded
   (`commands::run::clone::ensure`), as a bind's at its first `run`: no
-  sandbox ever writes it. The clone is recorded by `git_guard::record_clone`
+  sandbox ever writes it. A checkout first bound, its instance then
+  switched to a clone at `rebuild`, keeps the record of its first `run`,
+  and the guard runs on it once more at the switch
+  ([worktrees](worktrees.md#clones), *Switching*). The clone is recorded by `git_guard::record_clone`
   once seeded, and at each `run` and `rebuild` that binds it with no record
   yet, marked `clone` (`record::Checkout::clone`): only when `<clone>/.git`
   is a real dir resolving to itself, never a gitfile's or symlink's target

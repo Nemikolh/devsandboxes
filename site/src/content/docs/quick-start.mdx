@@ -70,4 +70,6 @@ devsandbox -C ~/code/sandboxes ps      # from any directory
 
 The first instance of a sandbox mounts the repo itself. Every further one gets its own git worktree in `.worktrees/<name>` next to `devsandboxes.toml`, on its own branch and in its own container, so parallel agents never share a checkout. [`worktree-link`](/docs/config#project-and-worktrees) links one shared copy of a gitignored file, like `.env`, into each worktree.
 
+With [`checkout = "clone"`](/docs/config#project-and-worktrees) on the sandbox, instances work on a clone of your repo that devsandbox keeps instead of the repo itself, so nothing in a sandbox can touch your `.git`. Each `run` brings your newer commits into the clone as `checkout/<branch>`, and `devsandbox fetch web` brings the sandbox's branch and uncommitted work back into your repo as refs. Switching takes a `devsandbox rebuild`; the clone stays until you delete it.
+
 A name can be an instance, a sandbox or the repo folder's basename. Run `devsandbox` with no arguments for the [dashboard](/docs/dashboard).

@@ -26,7 +26,7 @@ pub(crate) mod cancel;
 mod binds;
 pub(crate) mod cgroup;
 pub(crate) mod claims;
-mod clone;
+pub(crate) mod clone;
 mod editor;
 mod facts;
 mod folders;

@@ -164,13 +164,16 @@ pub(super) fn folder_owned(config: &Config, dir: &Path, state: &State, path: &Pa
 }
 
 pub(super) fn folder_directly_mounted(state: &State, path: &Path, except_instance: Option<&str>) -> bool {
+    direct_binder(state, path, except_instance).is_some()
+}
+
+pub(crate) fn direct_binder<'a>(state: &'a State, path: &Path, except_instance: Option<&str>) -> Option<&'a str> {
     state
         .instances
         .iter()
         .filter(|(key, _)| Some(key.as_str()) != except_instance)
-        .any(|(_, i)| {
-            i.folder == path || i.folders.iter().any(|f| f.base == path && f.worktree.is_none())
-        })
+        .find(|(_, i)| i.folder == path || i.folders.iter().any(|f| f.base == path && f.worktree.is_none()))
+        .map(|(key, _)| key.as_str())
 }
 
 #[cfg(test)]

@@ -37,26 +37,6 @@ limitation means editing this file in the same commit.
   still to do. MCP servers keep their own logins in the sandbox (not
   planned).
   → [plan](plans/active/credentials.md); [providers](architecture/credentials/providers.md)
-- **instances** (git guard): opt-in clones (`checkout = "clone"` on a
-  sandbox or a `folders` entry): a sandbox never holds your checkout's
-  `.git`, its work coming back by a push or `devsandbox fetch`; the only
-  full protection, and the default meant to flip to it. The best-effort
-  guard on a bound checkout is built
-  ([mounts](architecture/instances/mounts-and-state.md#git-guard)).
-  Built: the config, the seed at the folder's first `run`, the clone's
-  bind, record and guard, your newer commits fetched into it at each
-  `run`, repeat instances and dispatcher children as worktrees of it,
-  `devsandbox fetch <instance>` landing each clone's work in its checkout
-  ([worktrees](architecture/instances/worktrees.md#clones)).
-  Next: `rebuild` switching `checkout` (today a `rebuild` keeps the main
-  folder's bind or clone, while a `folders` entry switches, being
-  resolved from the config at each `rebuild`). Unix only. A clone
-  instance's fetch is the CLI's only (the dashboard has none) and `rm`
-  doesn't fetch it first; its refs are keyed by the instance's name, so
-  after a `rename` they land under the new one. Ignored files
-  (`.env`) aren't copied into a clone, and `.worktreeinclude` doesn't
-  apply to it.
-  → [plan](plans/active/git-guard.md)
 
 
 ## Planned
@@ -253,6 +233,10 @@ is frozen: no new work on it.
   `exec --attach` line when a client is displaced.
   → [Exec sessions](architecture/helper/decisions.md#exec-sessions); `devsbd` `sessions.rs`
 
+- **instances**: `checkout = "clone"` as the default, `"bind"` the
+  opt-out. What must hold first: `devsandbox fetch` as quick as a commit
+  landing in your checkout, and the disk a full copy per folder takes.
+  → [A clone per checkout](architecture/instances/decisions.md#a-clone-per-checkout)
 - **instances**: repeat-instance worktrees in a container volume instead
   of a host bind (ownership stops mattering, faster I/O on VM-backed
   runtimes; the host reaches them through `host_git` and the helper).
@@ -413,6 +397,13 @@ is frozen: no new work on it.
   always bind-mounted; extra `folders` worktrees don't show in `--json` or
   the dashboard. → [worktrees](architecture/instances/worktrees.md);
   `materialize`, `folders::needs_worktree`, `RunRecord`
+- Clones (`checkout = "clone"`) are unix only. A clone instance's
+  `devsandbox fetch` is the CLI's only (the dashboard has none) and `rm`
+  doesn't fetch it first; its refs are keyed by the instance's name, so
+  after a `rename` they land under the new one. Ignored files (`.env`)
+  aren't copied into a clone, and `.worktreeinclude` doesn't apply to it.
+  → [worktrees](architecture/instances/worktrees.md#clones);
+  `run::clone::seed`, `commands::fetch`
 - Worktrees devsandbox didn't create stay unlocked (only
   `gc.worktreePruneExpire=never` covers them), and the lock file is
   writable from the container. → [worktrees](architecture/instances/worktrees.md);
@@ -420,14 +411,14 @@ is frozen: no new work on it.
 - Host git checks a repo's git dirs and config, then runs: a container
   running at the same time can swap a file (a symlink, `gitdir:`,
   `commondir`, config) in between. Clones replacing worktrees would fix
-  it; not planned ([git-guard](plans/active/git-guard.md#ideas-weighed)).
+  it; not planned ([A clone per checkout](architecture/instances/decisions.md#a-clone-per-checkout)).
   → [mounts](architecture/instances/mounts-and-state.md#host-git); `run::git::check_repo`
 - Repeat instances and `folders` worktrees bind-mount the base repo's
   `.git` read-write, so one sandbox can rewrite another's branches and
   shared config, or plant code (`core.fsmonitor`, a `build.rs`) that runs
   in another sandbox on the same checkout (and in your own git on the
   host, below). Clones per instance would fix it; not planned
-  ([git-guard](plans/active/git-guard.md#ideas-weighed)).
+  ([A clone per checkout](architecture/instances/decisions.md#a-clone-per-checkout)).
   → [worktrees](architecture/instances/worktrees.md); `run::worktree::git_companion_mount`
 - A sandbox's first instance binds your checkout read-write, `.git`
   included, so code in it can plant what your own git or editor on the
@@ -518,9 +509,9 @@ is frozen: no new work on it.
   work tree, drivers your own config defines (picked by a sandbox-written
   `.gitattributes`), `.envrc`, editor settings and build scripts stay
   code the sandbox can write and you run. Only a clone (`checkout =
-  "clone"`, opt-in, the intended default, in progress:
-  [git-guard](plans/active/git-guard.md)) keeps your `.git` out of the
-  sandbox.
+  "clone"`, opt-in, the intended default:
+  [worktrees](architecture/instances/worktrees.md#clones)) keeps your
+  `.git` out of the sandbox.
   → [mounts](architecture/instances/mounts-and-state.md#git-guard)
 - The origin URL is trusted on first use: a repo whose `remote.origin.url`
   a sandbox rewrote before its first host fetch gets the rewritten URL

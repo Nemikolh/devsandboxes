@@ -394,7 +394,22 @@ the user deletes it. Mechanism: [worktrees](worktrees.md#clones).
   `Instance.checkout` keeps where it was seeded from.
 - Why never seeded over, and kept: it holds the sandbox's work until that
   is pushed or fetched back; deleting it is the user's call. A deleted one
-  is seeded again by `run` or `rebuild`, as at the first `run`.
+  is seeded again by `run` or `rebuild`, as at the first `run`. `rm` of
+  its last instance only says it stays and where. Rejected: `rm` of a
+  sandbox's last instance deleting it once `devsandbox fetch` has its
+  work (a fetch lands refs, not the ignored files and other state the
+  tree holds, and another sandbox on that checkout may still want it).
+- Why switching `checkout` waits for `rebuild`, as any drift does, and
+  a switch back leaves the clone: the clone may hold work not pushed or
+  fetched, and the user deletes it (above). Why a switch to a clone
+  guards the checkout first: no instance binds it after, so nothing would
+  set aside what the sandbox planted there; its record stays the one from
+  its first `run`, a sandbox having written it since. Why a worktree
+  instance, or a new base another instance binds directly, is refused
+  rather than given a new worktree: the worktree's branch lives in the
+  old base's git dir, and making one is `run`'s, with its branch and
+  start-point rules; `rm` and `run` again does that, and a refusal before
+  the container goes leaves the instance as it was.
 - Why the instance's checkouts are fenced from its own mounts:
   `${localWorkspaceFolder}` stays the checkout, as devcontainer defines
   it, so a `mounts` entry of it or its `.git` would bring the `.git` back.
@@ -443,15 +458,19 @@ the user deletes it. Mechanism: [worktrees](worktrees.md#clones).
   Rejected: refusing a detached tree, as a placement's fetch-back does
   (every `folders` worktree would be refused); landing under the
   checkout's own branches (the sandbox would move your refs).
+- Later, the stated direction: `checkout = "clone"` the default and
+  `"bind"` the opt-out. Not now: it changes how everyone edits (work
+  comes back by `devsandbox fetch`); the guard covers the bind meanwhile
+  ([status](../../status.md#parked)).
 - Rejected: the sandbox's own git dir over the checkout's working tree
   (two HEADs and indexes over one tree, each side seeing the other's
-  commits as uncommitted changes); one clone per instance replacing
-  worktrees (the guard and opt-in clones cover the host door; per-instance
-  clones only add isolation between the user's own sandboxes, for N× disk
-  and a fetch-back each); clones as the default now (it changes how
-  everyone edits, work coming back by `devsandbox fetch`; the guard covers
-  the bind meanwhile).
+  commits as uncommitted changes); one clone per instance (bundle seed,
+  host git's isolated env, recorded-URL fetches, `rm`'s check) and a
+  per-instance local remote, replacing worktrees (the guard and opt-in
+  clones cover the host door; per-instance clones only add isolation
+  between the user's own sandboxes, for N× disk and a fetch-back each).
 - Code: `commands::run::clone::ensure`, `commands::run::clone::refresh`,
+  `commands::run::clone::switch`, `commands::run::clone::apply`,
   `serve::fleet::code::repo::copy_checkout`, `serve::fleet::code::fetch::clone_back`,
   `git_guard::record_clone`, `run::git::Holds`, `git_guard::checks::Scope`
 

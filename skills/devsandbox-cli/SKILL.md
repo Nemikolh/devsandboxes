@@ -204,7 +204,11 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
    no-op (safe to run speculatively); `--force` recreates anyway (picks up
    devsandbox-side behavior changes the drift hashes cannot see). `--all`
    rebuilds every drifted instance (every instance with `--force`), skipping
-   ones from other config roots. The fix for the config-drift warning.
+   ones from other config roots. The fix for the config-drift warning. A
+   changed `checkout` moves the instance's `folder` to its clone, or back to
+   your checkout (the clone left, its path told); refused for a worktree
+   instance, or when another instance binds the new base directly (`--all`
+   skips those with a note).
 
 9. **`rm <name> [--delete-branch | --keep-branch] [--force]`** — remove container, its
    worktree, isolated services, per-instance network, and the state entry.

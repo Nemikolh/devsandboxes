@@ -19,12 +19,18 @@
 //! `refs/remotes/checkout/*` (`run`, `rebuild`), best effort, once the
 //! checkout passed `check_repo`: `upload-pack` runs there on the checkout's
 //! own config, none of host git's `-c` reaching it.
+//!
+//! [`switch`] and [`apply`] move the main folder of an instance created
+//! with another `checkout` at `rebuild`: to the clone (the checkout guarded
+//! first, as no instance binds it after), or back to the checkout, the clone
+//! left. An instance on a worktree, or whose new base another instance
+//! binds, is refused: only `run` makes a worktree.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use crate::state::FolderRemote;
+use crate::state::{FolderRemote, State};
 
 pub(crate) fn path(config_dir: &Path, checkout: &Path) -> PathBuf {
     let basename = checkout.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "root".into());
@@ -92,6 +98,79 @@ pub(crate) fn note(instance: &str, checkout: &Path, clone: &Path) -> String {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Switch {
+    Keep,
+    ToClone { checkout: PathBuf, clone: PathBuf },
+    ToBind { checkout: PathBuf, clone: PathBuf },
+}
+
+pub(crate) fn switch(state: &State, key: &str, config_dir: &Path, wants_clone: bool) -> Result<Switch> {
+    let info = state.instances.get(key).with_context(|| format!("no instance `{key}`"))?;
+    let (switch, new_base) = match (&info.checkout, wants_clone) {
+        (None, true) => {
+            let clone = path(config_dir, &info.base_folder);
+            (Switch::ToClone { checkout: info.base_folder.clone(), clone: clone.clone() }, clone)
+        }
+        (Some(checkout), false) => {
+            (Switch::ToBind { checkout: checkout.clone(), clone: info.base_folder.clone() }, checkout.clone())
+        }
+        _ => return Ok(Switch::Keep),
+    };
+    if info.worktree.is_some() {
+        let fetch_first = if info.checkout.is_some() { format!("`devsandbox fetch {key}` brings its work back, then ") } else { String::new() };
+        bail!(
+            "`{key}` works in a worktree of `{}`, and a `checkout` switch changes that base, so it can't switch at a rebuild: \
+             {fetch_first}`devsandbox rm {key}` and `devsandbox run` it again, or set `checkout` back",
+            info.base_folder.display()
+        );
+    }
+    if let Some(other) = super::folders::direct_binder(state, &new_base, Some(key)) {
+        bail!(
+            "`{other}` binds `{}`, so `{key}` can't bind it too: only `run` gives it a worktree there; \
+             `devsandbox rm {key}` and `devsandbox run` it again, or `devsandbox rm {other}` first, or set `checkout` back",
+            new_base.display()
+        );
+    }
+    Ok(switch)
+}
+
+pub(crate) fn apply(dir: &Path, state: &mut State, key: &str, switch: &Switch, tracker: &super::Tracker) -> Result<()> {
+    let (folder, checkout) = match switch {
+        Switch::Keep => return Ok(()),
+        Switch::ToClone { checkout, clone } => {
+            let info = state.instances.get(key).with_context(|| format!("no instance `{key}`"))?;
+            crate::git_guard::guard_instance(key, info);
+            super::binds::Fence::for_run(dir, state, &info.instance_id).check_path(&clone.to_string_lossy(), "the clone of `folder`")?;
+            ensure_at(clone, checkout)?;
+            (clone.clone(), Some(checkout.clone()))
+        }
+        Switch::ToBind { checkout, clone } => {
+            super::notes::warn(left(key, checkout, clone));
+            (checkout.clone(), None)
+        }
+    };
+    let set = |i: &mut crate::state::Instance| {
+        i.folder = folder.clone();
+        i.base_folder = folder.clone();
+        i.checkout = checkout.clone();
+    };
+    tracker.record(set)?;
+    if let Some(info) = state.instances.get_mut(key) {
+        set(info);
+    }
+    Ok(())
+}
+
+fn left(instance: &str, checkout: &Path, clone: &Path) -> String {
+    format!(
+        "`{instance}` binds `{}` again; its clone at `{}` stays until you delete it, with any work not pushed: \
+         `devsandbox fetch` brings that back from an instance on the clone (a `run` with `checkout = \"clone\"` reuses it)",
+        checkout.display(),
+        clone.display()
+    )
+}
+
 #[cfg(not(unix))]
 fn seed(_: &Path, _: &Path) -> Result<()> {
     bail!("`checkout = \"clone\"` off unix: {}", crate::NOT_SUPPORTED_YET)
@@ -99,8 +178,6 @@ fn seed(_: &Path, _: &Path) -> Result<()> {
 
 #[cfg(unix)]
 fn seed(checkout: &Path, clone: &Path) -> Result<()> {
-    use crate::state::State;
-
     let state = State::path()?;
     crate::git_guard::record(&[crate::git_guard::Bind { base: checkout, worktree: None, off: false }]);
     let recorded = super::remotes::recorded(checkout)?;
@@ -262,6 +339,51 @@ mod tests {
         assert!(a.parent().unwrap().file_name().unwrap().to_string_lossy().ends_with(".clone"));
         assert_ne!(a, path(Path::new("/cfg"), Path::new("/v/web")));
         assert_eq!(a, path(Path::new("/cfg"), Path::new("/u/web")));
+    }
+
+    #[test]
+    fn a_checkout_switch_moves_the_main_folder_and_refuses_worktrees_and_a_bound_base() {
+        let cfg = Path::new("/cfg");
+        let (repo, clone) = (PathBuf::from("/tmp/repo"), path(cfg, Path::new("/tmp/repo")));
+        let bound = super::super::tests::instance("web");
+        let cloned = crate::state::Instance { folder: clone.clone(), base_folder: clone.clone(), checkout: Some(repo.clone()), ..bound.clone() };
+        let with = |entries: Vec<(&str, crate::state::Instance)>| State {
+            instances: entries.into_iter().map(|(k, i)| (k.to_string(), i)).collect(),
+            ..Default::default()
+        };
+
+        let state = with(vec![("web", bound.clone())]);
+        assert_eq!(switch(&state, "web", cfg, false).unwrap(), Switch::Keep);
+        assert_eq!(switch(&state, "web", cfg, true).unwrap(), Switch::ToClone { checkout: repo.clone(), clone: clone.clone() });
+        let state = with(vec![("web", cloned.clone())]);
+        assert_eq!(switch(&state, "web", cfg, true).unwrap(), Switch::Keep);
+        assert_eq!(switch(&state, "web", cfg, false).unwrap(), Switch::ToBind { checkout: repo.clone(), clone: clone.clone() });
+
+        let wt = PathBuf::from("/cfg/.worktrees/two");
+        let on_clone = crate::state::Instance { folder: wt.clone(), worktree: Some(wt.clone()), ..cloned.clone() };
+        let on_checkout = crate::state::Instance { folder: wt.clone(), worktree: Some(wt.clone()), ..bound.clone() };
+        let state = with(vec![("web", cloned.clone()), ("two", on_clone)]);
+        let err = switch(&state, "two", cfg, false).unwrap_err().to_string();
+        assert!(err.contains("worktree of") && err.contains("`devsandbox fetch two`") && err.contains("`devsandbox rm two`"), "{err}");
+        let state = with(vec![("web", bound.clone()), ("two", on_checkout)]);
+        let err = switch(&state, "two", cfg, true).unwrap_err().to_string();
+        assert!(err.contains("worktree of") && !err.contains("fetch"), "{err}");
+        assert_eq!(switch(&state, "two", cfg, false).unwrap(), Switch::Keep, "no switch, nothing refused");
+
+        let state = with(vec![("web", cloned.clone()), ("other", bound.clone())]);
+        let err = switch(&state, "web", cfg, false).unwrap_err().to_string();
+        assert!(err.contains("`other` binds `/tmp/repo`") && err.contains("`devsandbox rm web`"), "{err}");
+        let state = with(vec![("web", bound.clone()), ("other", cloned.clone())]);
+        let err = switch(&state, "web", cfg, true).unwrap_err().to_string();
+        assert!(err.contains(&format!("`other` binds `{}`", clone.display())), "{err}");
+        let folders_only = crate::state::Instance {
+            folder: "/tmp/else".into(),
+            base_folder: "/tmp/else".into(),
+            folders: vec![crate::state::FolderMount { target: "/w/lib".into(), base: repo.clone(), checkout: None, worktree: Some(wt) }],
+            ..bound.clone()
+        };
+        let state = with(vec![("web", cloned), ("other", folders_only)]);
+        assert!(matches!(switch(&state, "web", cfg, false).unwrap(), Switch::ToBind { .. }), "a worktree of the checkout doesn't bind it");
     }
 
     #[test]
@@ -638,6 +760,101 @@ mod tests {
 
             let err = super::super::run(&cfg, Some(leak.clone()), Some(leak.clone()), None, None, Default::default()).unwrap_err();
             assert!(format!("{err:#}").contains("this sandbox works on a clone of that checkout"), "{err:#}");
+        });
+    }
+
+    #[test_utils::docker_test]
+    fn rebuild_switches_checkout_between_the_checkout_and_its_clone_with_docker() -> Result<(), String> {
+        isolated("switch_child")
+    }
+
+    #[test]
+    fn switch_child() {
+        use crate::runtime::NAME_PREFIX;
+        let Some(root) = isolated_root("switch_child") else { return };
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let repo = repo.canonicalize().unwrap();
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let cfg = cfg.canonicalize().unwrap();
+        let sandbox = format!("switch-{}", std::process::id());
+        let plain = format!("plain-{}", std::process::id());
+        let write = |checkout: &str| {
+            std::fs::write(
+                cfg.join(crate::config::CONFIG_FILE),
+                format!(
+                    "[sandbox.{sandbox}]\nfolder = \"../repo\"\nimage = \"alpine:3.20\"\ncheckout = \"{checkout}\"\n\n\
+                     [sandbox.{plain}]\nfolder = \"../repo\"\nimage = \"alpine:3.20\"\n"
+                ),
+            )
+            .unwrap()
+        };
+        write("bind");
+        let project = crate::commands::services::project_id(&cfg).unwrap();
+        let (one, two, other) = (format!("{sandbox}-1"), format!("{sandbox}-2"), format!("{plain}-1"));
+        let cleanup = || {
+            for name in [&one, &two, &other] {
+                crate::commands::rm::remove_container(&format!("{NAME_PREFIX}{name}"), &project, name);
+            }
+        };
+        let mounts = |container: &str| {
+            let out = crate::test_support::runtime_cmd()
+                .args(["inspect", "-f", "{{range .Mounts}}{{.Source}}={{.Destination}}\n{{end}}", container])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let rebuild = |name: &str| crate::commands::rebuild::rebuild(&cfg, Some(name.to_string()), false, false, false);
+        crate::test_support::with_cleanup(cleanup, || {
+            let clone = path(&cfg, &repo);
+            let run = |sb: &str, name: &str| super::super::run(&cfg, Some(sb.to_string()), Some(name.to_string()), None, None, Default::default()).unwrap();
+            run(&sandbox, &one);
+            run(&sandbox, &two);
+            let state = State::load().unwrap();
+            let container = state.instances[&one].container.clone();
+            assert_eq!(state.instances[&one].folder, repo);
+            assert!(state.instances[&two].worktree.is_some());
+            git(&repo, &["config", "core.fsmonitor", "/bin/true"]);
+
+            write("clone");
+            let resolved = crate::config::Config::load(&cfg).unwrap().resolve_sandbox(&sandbox).unwrap();
+            let (r, lines) = super::super::notes::capture(|| super::super::warn_on_drift(&cfg, &container, &resolved));
+            r.unwrap();
+            assert!(lines.iter().any(|l| l.contains(&format!("devsandbox rebuild {one}"))), "a switch is drift: {lines:?}");
+
+            let err = format!("{:#}", rebuild(&two).unwrap_err());
+            assert!(err.contains("worktree of") && err.contains(&format!("`devsandbox rm {two}`")), "{err}");
+            assert!(crate::runtime::backend().is_running(&State::load().unwrap().instances[&two].container).unwrap().is_some(), "a refusal leaves the container");
+
+            rebuild(&one).unwrap();
+            assert!(!git(&repo, &["config", "--list", "--local"]).contains("fsmonitor"), "the checkout is guarded before the seed");
+            let info = &State::load().unwrap().instances[&one];
+            assert_eq!((info.folder.as_path(), info.base_folder.as_path(), info.checkout.as_deref()), (clone.as_path(), clone.as_path(), Some(repo.as_path())));
+            let m = mounts(&info.container);
+            assert!(m.lines().any(|l| l == format!("{}=/workspaces/repo", clone.display())), "{m}");
+            assert!(!m.lines().any(|l| l.starts_with(&repo.display().to_string())), "the checkout is no longer bound: {m}");
+            assert!(crate::git_guard::held(&clone.join(".git").canonicalize().unwrap()).clone);
+
+            run(&plain, &other);
+            assert_eq!(State::load().unwrap().instances[&other].folder, repo, "the checkout is free: a direct bind");
+            std::fs::write(clone.join("work"), "x\n").unwrap();
+            write("bind");
+            let err = format!("{:#}", rebuild(&one).unwrap_err());
+            assert!(err.contains(&format!("`{other}` binds `{}`", repo.display())), "{err}");
+            assert_eq!(State::load().unwrap().instances[&one].checkout.as_deref(), Some(repo.as_path()), "refused: still on the clone");
+
+            crate::commands::rm::rm(&other, Some(true), true, false).unwrap();
+            let (r, lines) = super::super::notes::capture(|| rebuild(&one));
+            r.unwrap();
+            assert!(lines.iter().any(|l| l.contains("stays until you delete it") && l.contains(&clone.display().to_string())), "{lines:?}");
+            let info = &State::load().unwrap().instances[&one];
+            assert_eq!((info.folder.as_path(), info.base_folder.as_path(), info.checkout.as_deref()), (repo.as_path(), repo.as_path(), None));
+            let m = mounts(&info.container);
+            assert!(m.lines().any(|l| l == format!("{}=/workspaces/repo", repo.display())), "{m}");
+            assert!(clone.join("work").exists(), "the clone stays");
         });
     }
 }

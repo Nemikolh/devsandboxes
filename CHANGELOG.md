@@ -66,7 +66,7 @@ Endpoints now serve any agent: a socket server that speaks first, a stdio agent 
 
 - **`gc` reaps per-instance bind dirs left behind.** `run` now records every per-instance bind dir it creates, so `gc` removes the ones whose instance left some other way than `rm`. That way a Claude Code or zidane config dir doesn't outlive its instance. Dirs created before this release aren't in the record.
 
-- **A guard on your checkout's git.** A sandbox binds your checkout with its `.git`, so code in it could plant something your own git then runs as you on the host, or point your git at another repo. devsandbox now sets aside what a sandbox plants there: config keys that run commands, hooks, pointers to other git dirs, remote URLs outside the fork networks of the sandbox's fenced repos, nested git dirs and an index git can't read. It puts back the last good copy moments after the write while the daemon runs, and otherwise at `run`, `start`, `stop` and `rm`. What your checkout had before its first `run` stays. Hooks the sandbox sets (husky, lefthook, pre-commit) keep running in the sandbox, never in your host git. Each item set aside is told with an id: `devsandbox guard ls` lists them, `devsandbox guard keep <id>` puts one back and keeps it from then on, and `git-guard = false` on a sandbox or a `folders` entry turns the guard off. A checkout that set `alias.*`, signing keys or a diff driver (bun's `diff.lockb.textconv`) before its first `run` can now run sandboxes instead of being refused by devsandbox's own host git, which also accepts gh's `remote.*.gh-resolved` and the sparse-checkout and maintenance keys git writes, and refuses `extensions.partialclone`. The guard is best effort: opt-in clones of your checkout, still planned, are the full protection.
+- **A guard on your checkout's git.** A sandbox binds your checkout with its `.git`, so code in it could plant something your own git then runs as you on the host, or point your git at another repo. devsandbox now sets aside what a sandbox plants there: config keys that run commands, hooks, pointers to other git dirs, remote URLs outside the fork networks of the sandbox's fenced repos, nested git dirs and an index git can't read. It puts back the last good copy moments after the write while the daemon runs, and otherwise at `run`, `start`, `stop` and `rm`. What your checkout had before its first `run` stays. Hooks the sandbox sets (husky, lefthook, pre-commit) keep running in the sandbox, never in your host git. Each item set aside is told with an id: `devsandbox guard ls` lists them, `devsandbox guard keep <id>` puts one back and keeps it from then on, and `git-guard = false` on a sandbox or a `folders` entry turns the guard off. A checkout that set `alias.*`, signing keys or a diff driver (bun's `diff.lockb.textconv`) before its first `run` can now run sandboxes instead of being refused by devsandbox's own host git, which also accepts gh's `remote.*.gh-resolved` and the sparse-checkout and maintenance keys git writes, and refuses `extensions.partialclone`. The guard is best effort: opt-in clones of your checkout (below) are the full protection.
 
   ```bash
   devsandbox guard ls
@@ -76,6 +76,20 @@ Endpoints now serve any agent: a socket server that speaks first, a stdio agent 
   ```toml
   [sandbox.web]
   git-guard = false
+  ```
+
+- **Opt-in clones: a sandbox that never touches your `.git`.** `checkout = "clone"` on a sandbox or a `folders` entry gives the sandbox a full clone of your checkout instead of the checkout itself, so code in it can never touch your checkout's `.git`. The clone is seeded at the folder's first `run` with your checked-out branch and its uncommitted work, every other branch and tag, and your remotes; ignored files stay behind. Repeat instances and dispatcher children get worktrees of the clone. Each `run` brings your newer commits into the clone as `checkout/<branch>`, for a `git merge checkout/main` in the sandbox, or a repeat instance's `run --base checkout/main`. `devsandbox fetch <instance>` brings the instance's branch and uncommitted work back into your checkout as refs under `refs/devsandbox/clone/<instance>/`, leaving your branches, index and working tree as they are. Switching `checkout` takes a `devsandbox rebuild`; switching back binds your checkout again. The clone stays until you delete it: `rm` of its last instance, and a switch back, say where it is. Unix only.
+
+  ```toml
+  [sandbox.web]
+  folder = "../web"
+  checkout = "clone"
+  folders = { "/workspaces/lib" = { path = "../lib", checkout = "bind" } }
+  ```
+
+  ```bash
+  devsandbox fetch web
+  git log refs/devsandbox/clone/web/wip
   ```
 
 ### Changed

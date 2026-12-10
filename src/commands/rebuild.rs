@@ -10,14 +10,19 @@
 //! recorded env and dispatcher (no `RunExtras` for them). A failure never
 //! rolls back: the instance stays `failed`, worktree and branch with it, for
 //! another rebuild or an `rm`. `reprobe` re-runs the identity probe and is not
-//! drift.
+//! drift. A `checkout` switch on the main folder is decided before the
+//! container goes (`run::clone::switch`, so a refusal leaves it) and applied
+//! to the record before `materialize`, so the record names what the new
+//! container binds even when the build fails.
 
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
 use super::{container_drifted, resolve_instance, run, services};
-use crate::config::{sandbox_build_hash, Config, ResolvedSandbox};
+use run::clone::Switch;
+
+use crate::config::{sandbox_build_hash, Checkout, Config, ResolvedSandbox};
 use crate::runtime::backend;
 use crate::state::{Instance, Phase, PhaseView, State};
 
@@ -49,7 +54,14 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
             if !force && !needs_rebuild(dir, &info.container, &sandbox)? {
                 continue;
             }
-            rebuild_instance(dir, &config, &sandbox, &key, reprobe, &mut state)?;
+            let switch = match checkout_switch(dir, &state, &key, &sandbox) {
+                Ok(switch) => switch,
+                Err(e) => {
+                    eprintln!("skipping `{key}`: {e:#}");
+                    continue;
+                }
+            };
+            rebuild_instance(dir, &config, &sandbox, &key, &switch, reprobe, &mut state)?;
             rebuilt += 1;
         }
         if rebuilt == 0 {
@@ -75,7 +87,14 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
         println!("no config drift for `{key}`; nothing to do (--force overrides)");
         return Ok(());
     }
-    rebuild_instance(dir, &config, &sandbox, &key, reprobe, &mut state)
+    let switch = checkout_switch(dir, &state, &key, &sandbox)?;
+    rebuild_instance(dir, &config, &sandbox, &key, &switch, reprobe, &mut state)
+}
+
+fn checkout_switch(dir: &Path, state: &State, key: &str, sandbox: &ResolvedSandbox) -> Result<Switch> {
+    let config_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let wants_clone = sandbox.properties.checkout.unwrap_or_default() == Checkout::Clone;
+    run::clone::switch(state, key, &config_dir, wants_clone)
 }
 
 fn needs_rebuild(dir: &Path, container: &str, sandbox: &ResolvedSandbox) -> Result<bool> {
@@ -91,13 +110,14 @@ fn rebuild_instance(
     config: &Config,
     sandbox: &ResolvedSandbox,
     key: &str,
+    switch: &Switch,
     reprobe: bool,
     state: &mut State,
 ) -> Result<()> {
     let instance_id = state.instances.get(key).expect("key came from state").instance_id.clone();
     let log = crate::build_log::open(&instance_id);
     let _notes = run::notes::Capture::start();
-    log.outcome(recreate(dir, config, sandbox, key, reprobe, state))
+    log.outcome(recreate(dir, config, sandbox, key, switch, reprobe, state))
 }
 
 fn recreate(
@@ -105,45 +125,46 @@ fn recreate(
     config: &Config,
     sandbox: &ResolvedSandbox,
     key: &str,
+    switch: &Switch,
     reprobe: bool,
     state: &mut State,
 ) -> Result<()> {
     let info = state.instances.get(key).expect("key came from state");
-    let sandbox_name = info.sandbox.clone();
     let instance_id = info.instance_id.clone();
-    let container = info.container.clone();
-    let source = info.folder.clone();
-    let base_folder = info.base_folder.clone();
-    let checkout = info.checkout.clone();
-    let worktree = info.worktree.clone();
-    let branch = info.branch.clone();
-    let branch_created = info.branch_created;
-
-    let _ = backend().remove_force(&container);
+    let _ = backend().remove_force(&info.container);
 
     let mut tracker = run::Tracker::new(&instance_id, Phase::Building);
     tracker.start()?;
-    if let Some(checkout) = checkout.as_deref().filter(|_| base_folder.join(".git").is_dir()) {
-        run::refresh_clone(&base_folder, checkout);
-    }
-
-    let result = run::materialize(
-        dir,
-        config,
-        &sandbox_name,
-        sandbox,
-        key,
-        &instance_id,
-        &source,
-        &base_folder,
-        checkout,
-        worktree,
-        branch,
-        branch_created,
-        &run::RunExtras { reprobe, ..Default::default() },
-        state,
-        &mut tracker,
-    );
+    let result = run::clone::apply(dir, state, key, switch, &tracker).and_then(|()| {
+        let info = state.instances.get(key).expect("key came from state");
+        let sandbox_name = info.sandbox.clone();
+        let source = info.folder.clone();
+        let base_folder = info.base_folder.clone();
+        let checkout = info.checkout.clone();
+        let worktree = info.worktree.clone();
+        let branch = info.branch.clone();
+        let branch_created = info.branch_created;
+        if let Some(checkout) = checkout.as_deref().filter(|_| base_folder.join(".git").is_dir()) {
+            run::refresh_clone(&base_folder, checkout);
+        }
+        run::materialize(
+            dir,
+            config,
+            &sandbox_name,
+            sandbox,
+            key,
+            &instance_id,
+            &source,
+            &base_folder,
+            checkout,
+            worktree,
+            branch,
+            branch_created,
+            &run::RunExtras { reprobe, ..Default::default() },
+            state,
+            &mut tracker,
+        )
+    });
     if let Err(e) = result {
         debug_assert_eq!(tracker.on_failure(false, &e), run::OnFailure::KeepFailed);
         if run::cancel::requested() {

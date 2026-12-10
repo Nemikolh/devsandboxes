@@ -211,7 +211,8 @@ Each ships alone; 1-3 already fix "runs depend on a host exec".
    `lost` runs at boot, `DEVSBD_RUN_ATTEMPT`, `resume-argv`; surfaced in
    `devsbd exec` flags and the control op.
 6. **`worktrees.sync`** (moot if clones replace worktrees, weighed in
-   [git-guard](git-guard.md#ideas-weighed) and not planned).
+   [A clone per checkout](../../architecture/instances/decisions.md#a-clone-per-checkout)
+   and not planned).
 7. **Container → host `RPC`**, only if `CONTROL` migrates (the
    [broker](../../architecture/credentials/broker.md) uses the
    `HTTP_PROXY` channel instead).

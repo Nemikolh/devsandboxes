@@ -69,12 +69,18 @@ identity and working tree:
    no-op with a message. `--reprobe` (probe the runtime's identity mode
    afresh, [identity](identity.md)) is not drift: without drift it needs
    `--force` to recreate anything.
-4. `recreate`: `remove_force` the container, then `run::materialize` with
-   the recorded folder, base folder, worktree, branch and `branch_created`,
+4. `checkout_switch`: the sandbox's `checkout` against the one the
+   instance's `folder` was created with (`run::clone::switch`); a
+   worktree instance, or a new base another instance binds directly, is
+   refused here, the container left ([worktrees](worktrees.md#clones)).
+5. `recreate`: `remove_force` the container, apply the switch to the
+   record (`run::clone::apply`), then `run::materialize` with the recorded
+   folder, base folder, checkout, worktree, branch and `branch_created`,
    under a `Tracker` in phase `building`, output into the instance's build
    log.
 
-Kept: instance name and `instance_id`, worktree and branch, recorded
+Kept: instance name and `instance_id`, worktree and branch (the folder
+too, unless `checkout` switched it between the checkout and its clone), recorded
 `volumes` (per-instance volumes are only deleted by `rm`), shell history,
 `${instance}`-anchored host paths, the recorded dispatcher and `extra_env`.
 Refreshed from config: workspace, `remoteEnv`, the identity plan (exec
@@ -83,8 +89,9 @@ mounts, services, lifecycle commands.
 
 A failure is never rolled back: the instance stays `failed` with its
 worktree for another `rebuild` or an `rm`. Ctrl-C marks it failed
-("cancelled"). `--all` skips in-flight/failed instances and ones that don't
-resolve here, with a note, instead of aborting the batch.
+("cancelled"). `--all` skips in-flight/failed instances, ones that don't
+resolve here and refused `checkout` switches, with a note, instead of
+aborting the batch.
 
 ## service rebuild
 
