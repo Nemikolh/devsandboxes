@@ -87,7 +87,13 @@ policy (`worker_policy::Policy::check_run`, `check_config`) passes the
 and goes into the container. The worker daemon's bridge to the instance
 carries its broker like any of its bridges, the caller its own state key,
 so the worker's store serves it
-([fleet](fleet.md#the-placed-instance)).
+([fleet](fleet.md#the-placed-instance)). Its claims are wired too, but
+only a call carrying a `granted` claim's phantom, or a login, goes to the
+placing member over `CRED`
+([broker](../credentials/broker.md#placed-instances)), and the placer's
+answer to it is never cached on either side. Every call it makes without
+a credential stays the worker's: to a cache host, its cache's, filled as
+below.
 
 ### Filled from the placing member
 

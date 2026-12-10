@@ -200,21 +200,71 @@ fn allowed_call_injects_into_the_slot_with_the_homes_copy() {
     injected(&c.get("/api/0/", &format!("Authorization: bearer {OWN}\r\n")));
 }
 
-#[test]
-fn a_placed_claim_never_takes_this_hosts_credential_nor_its_logins() {
-    use crate::credentials::instance::ClaimState;
-    for state in [ClaimState::Granted, ClaimState::None] {
-        let mut c = Case::new();
-        c.state.instances.get_mut("web-1").unwrap().claims[0].state = Some(state);
-        let o = c.get("/api/0/organizations/acme/releases/", &bearer(OWN));
-        let r = refused(&o, "`sentry` calls with the credential of the member that placed this sandbox: not supported yet!");
-        assert_eq!(o.context.credential, None, "{r:?}");
+struct NoHome;
 
+impl Sources for NoHome {
+    fn home(&self) -> Result<Home> {
+        panic!("a placed claim read this host's home")
+    }
+    fn access(&self, _: &Instance, _: &str) -> Result<Option<Access>> {
+        panic!("a placed claim read this host's config")
+    }
+}
+
+#[test]
+fn a_placed_claims_phantom_goes_to_its_placer_when_granted_and_nothing_reads_this_hosts_home() {
+    use crate::credentials::instance::ClaimState;
+    let token = |p: &str| format!("Authorization: token {p}\r\n");
+    let placed = |state: ClaimState| {
+        let mut s = intercept_state(github());
+        s.instances.get_mut("web-1").unwrap().claims.iter_mut().for_each(|c| c.state = Some(state));
+        s
+    };
+    let granted = placed(ClaimState::Granted);
+    let o = through(&granted, &NoHome, "api.github.com", 443, "/user", &token(GH));
+    assert!(matches!(o.action, Action::Relay), "{:?}", o.action);
+    assert_eq!((o.context.kind.as_deref(), o.context.phantom, o.context.credential.as_deref()), (Some("github"), Some(Phantom::Own), None));
+    let o = through(&granted, &NoHome, "api.github.com", 443, "/repos/a/b/issues?x=1", &token(GH));
+    assert!(matches!(o.action, Action::Relay), "whatever route, the placer decides it: {:?}", o.action);
+    for state in [ClaimState::Granted, ClaimState::None] {
+        let s = placed(state);
+        assert!(matches!(through(&s, &NoHome, "github.com", 443, "/user", "").action, Action::Uninjected { private: false }), "{state:?}");
+        let o = through(&s, &NoHome, "api.github.com", 443, "/user", &token(FOREIGN));
+        assert_eq!((refused(&o, "another instance's phantom").verdict, o.context.phantom), ("leak", Some(Phantom::Foreign)), "{state:?}");
+        let o = through(&s, &NoHome, "api.github.com", 443, "/user", &bearer(OWN));
+        assert_eq!(refused(&o, "the `sentry` claim's phantom was sent").verdict, "leak", "{state:?}");
+        refused(&through(&s, &NoHome, "api.github.com", 443, "/a/../user", &token(GH)), "");
+    }
+    let none = placed(ClaimState::None);
+    let o = through(&none, &NoHome, "api.github.com", 443, "/user", &token(GH));
+    let r = refused(&o, "no `github` credential is granted to this sandbox on the member that placed it");
+    assert_eq!((r.status, r.todo.as_deref()), (403, Some("devsandbox login github on the member that placed this sandbox")));
+    assert_eq!((o.context.phantom, o.context.credential.as_deref()), (Some(Phantom::Own), None));
+
+    let mut unanswered = intercept_state(github());
+    unanswered.instances.get_mut("web-1").unwrap().placement = Some("P-0123456789AB".into());
+    let o = through(&unanswered, &NoHome, "api.github.com", 443, "/user", &token(GH));
+    refused(&o, "no `github` credential is granted to this sandbox on the member that placed it");
+
+    let pending = asks::pending("r1", "waiting".into());
+    assert_eq!(on_placer_todo(pending.clone(), false), pending);
+    let there = on_placer_todo(pending, true);
+    assert_eq!(there.todo.as_deref(), Some("devsandbox access approve r1 on the member that placed this sandbox, then retry"));
+    let login = on_placer_todo(Refusal::refused("x").todo("devsandbox login github"), true);
+    assert_eq!(login.todo.as_deref(), Some("devsandbox login github on the member that placed this sandbox"));
+    assert_eq!(on_placer_todo(Refusal::refused("x"), true).todo, None);
+
+    let mut c = Case::new();
+    c.state.instances.get_mut("web-1").unwrap().claims[0].state = Some(ClaimState::Granted);
+    refused(&c.get("/api/0/", &bearer(OWN)), "a `sentry` call to a broker listener with the credential of the member that placed this sandbox: not supported yet!");
+
+    for state in [ClaimState::Granted, ClaimState::None] {
         let mut claude = anthropic_state();
         claude.instances.get_mut("web-1").unwrap().claims[0].state = Some(state);
         let here = Logins(Home::from([("claude".to_string(), Entry::new("anthropic", None))]), None);
         let o = exchange_at(&claude, &here, "POST", "platform.claude.com", "/v1/oauth/token", "Content-Length: 2\r\n");
-        refused(&o, "`anthropic` calls with the credential of the member that placed this sandbox");
+        let r = refused(&o, "the `anthropic` claim of a placed instance reached this host's home");
+        assert_eq!(r.status, 500, "its worker relays its logins before policy");
     }
 }
 
@@ -577,7 +627,7 @@ fn scopes_never_other_ask_and_defaults() {
     assert_eq!(r.scope.as_deref(), Some("issues.read"));
 }
 
-fn through(state: &State, src: &Src, host: &str, port: u16, path: &str, extra: &str) -> Outcome {
+fn through(state: &State, src: &dyn Sources, host: &str, port: u16, path: &str, extra: &str) -> Outcome {
     let head = parse_head(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port };
     decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None }, state, src)

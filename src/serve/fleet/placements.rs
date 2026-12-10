@@ -10,7 +10,8 @@
 //! ([`settle`]: a run that surely made no instance drops it, one that may
 //! still be running there keeps it pending, as the worker's instance
 //! carries its id), and `remote_rm` drops it once an `rm` of that instance
-//! typed here is answered `ok`. The worker's `CRED` `wire` sets its
+//! typed here is answered `ok`. Both return the ids they dropped, whose
+//! kept *this instance* answers the daemon forgets. The worker's `CRED` `wire` sets its
 //! `claims` (`fleet::wiring::answer`), clearing `sent`, the digest of the
 //! last `state` the worker took (`fleet::cred_state::digest`), and a
 //! brokered login relayed over `CRED` `call` adds a claim's minted phantoms
@@ -176,24 +177,28 @@ pub fn valid_instance(name: &str) -> bool {
     name.len() <= crate::serve::opens::MAX_INSTANCE && crate::serve::opens::valid_instance(name)
 }
 
-pub fn settle(entries: &mut Vec<Entry>, id: &str, ended: Ended) {
+fn drop_where(entries: &mut Vec<Entry>, gone: impl Fn(&Entry) -> bool) -> Vec<String> {
+    let dropped = entries.iter().filter(|e| gone(e)).map(|e| e.id.clone()).collect();
+    entries.retain(|e| !gone(e));
+    dropped
+}
+
+pub fn settle(entries: &mut Vec<Entry>, id: &str, ended: Ended) -> Vec<String> {
     let instance = match ended {
-        Ended::Unsettled => return,
+        Ended::Unsettled => return Vec::new(),
         Ended::Named(name) if valid_instance(name) => name,
-        Ended::Named(_) | Ended::NoInstance => {
-            entries.retain(|e| e.id != id);
-            return;
-        }
+        Ended::Named(_) | Ended::NoInstance => return drop_where(entries, |e| e.id == id),
     };
-    let Some(machine) = entries.iter().find(|e| e.id == id).map(|e| e.machine.clone()) else { return };
-    entries.retain(|e| e.id == id || !(e.machine == machine && e.instance == instance));
+    let Some(machine) = entries.iter().find(|e| e.id == id).map(|e| e.machine.clone()) else { return Vec::new() };
+    let dropped = drop_where(entries, |e| e.id != id && e.machine == machine && e.instance == instance);
     if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
         e.instance = instance.to_string();
     }
+    dropped
 }
 
-pub fn remove(entries: &mut Vec<Entry>, machine: &str, instance: &str) {
-    entries.retain(|e| !(e.machine == machine && e.instance == instance));
+pub fn remove(entries: &mut Vec<Entry>, machine: &str, instance: &str) -> Vec<String> {
+    drop_where(entries, |e| e.machine == machine && e.instance == instance)
 }
 
 pub fn find<'a>(entries: &'a [Entry], machine: Option<&str>, instance: &str) -> Result<&'a Entry, String> {
@@ -295,17 +300,17 @@ mod tests {
         let pending = |id: &str| Entry { id: id.into(), ..entry("lap", "") };
         let mut all = vec![entry("lap", "web-2"), entry("box", "web-2"), pending("P-000000000001"), pending("P-000000000002")];
         assert_eq!(find(&all, Some("lap"), "").unwrap_err(), "this host didn't place `lap/`", "pending: not found");
-        settle(&mut all, "P-000000000001", Ended::Named("web-2"));
+        assert_eq!(settle(&mut all, "P-000000000001", Ended::Named("web-2")), ["P-lap/web-2"], "the dropped ids");
         let names: Vec<(&str, &str)> = all.iter().map(|e| (e.id.as_str(), e.instance.as_str())).collect();
         assert_eq!(names, [("P-box/web-2", "web-2"), ("P-000000000001", "web-2"), ("P-000000000002", "")], "lap's older web-2 replaced");
         assert_eq!(find(&all, Some("lap"), "web-2").unwrap().id, "P-000000000001");
-        settle(&mut all, "P-000000000002", Ended::Unsettled);
+        assert!(settle(&mut all, "P-000000000002", Ended::Unsettled).is_empty());
         assert_eq!(all.len(), 3, "a run that may still be running there stays pending");
-        settle(&mut all, "P-000000000002", Ended::NoInstance);
+        assert_eq!(settle(&mut all, "P-000000000002", Ended::NoInstance), ["P-000000000002"]);
         assert_eq!(all.len(), 2, "a failed run's entry dropped");
         let before = all.clone();
-        settle(&mut all, "P-gone", Ended::Named("web-2"));
-        settle(&mut all, "P-gone", Ended::NoInstance);
+        assert!(settle(&mut all, "P-gone", Ended::Named("web-2")).is_empty());
+        assert!(settle(&mut all, "P-gone", Ended::NoInstance).is_empty());
         assert_eq!(all, before, "an unknown id changes nothing");
     }
 
@@ -356,8 +361,8 @@ mod tests {
         let other = dir.join("sub/placements.json");
         update(&other, |_| ()).unwrap();
         assert!(!other.exists());
-        update(&path, |e| remove(e, "lap", "web-2")).unwrap();
-        update(&path, |e| remove(e, "lap", "nope")).unwrap();
+        assert_eq!(update(&path, |e| remove(e, "lap", "web-2")).unwrap(), ["P-lap/web-2"]);
+        assert!(update(&path, |e| remove(e, "lap", "nope")).unwrap().is_empty());
         assert_eq!(load(&path).unwrap(), vec![entry("box", "web-2")], "only lap/web-2 dropped");
         std::fs::write(&path, "{\"version\": 9}").unwrap();
         assert!(update(&path, |e| e.clear()).is_err());

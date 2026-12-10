@@ -31,7 +31,12 @@
 //!    slots is a leak; a slot repeated, or both slots of a two-slot claim
 //!    filled, is refused; no phantom of the claim in one of its slots: the
 //!    call goes upstream uninjected (a `private` upstream answers a bare
-//!    401 instead, never dialed);
+//!    401 instead, never dialed); a placed instance's claim ([`placed`])
+//!    stops here with its phantom found, as the rest needs the home of the
+//!    member that placed it: under a `granted` claim an intercepted call is
+//!    [`Action::Relay`], which that member decides again, under a `none`
+//!    one it is refused naming `devsandbox login <kind>` there; this host's
+//!    home is never read for it ([`read_sources`]);
 //! 5. the credential: `access.<kind>.credential`, else the one granted to
 //!    the instance's profile (`home::resolve`);
 //! 6. the claim's version is approved for it; from here on the home's copy
@@ -104,6 +109,11 @@
 //! A git smart-HTTP request ([`route::git_service`]) is refused in git's
 //! shape whatever the claim's: git prints a text body.
 //!
+//! Deciding for a placement on the member that placed it
+//! ([`Sources::for_placement`]), every refusal's `do` names that member
+//! ([`Context::on_placer`], [`on_placer_todo`]): the command runs there, not
+//! where the sandbox is.
+//!
 //! A `CONNECT` to a package cache host the caller's record binds and no
 //! claim takes is admitted by [`admit_connect`] and never reaches these
 //! steps: the package cache serves it (`super::packages`).
@@ -125,7 +135,7 @@ use super::exchange;
 use crate::credentials::claim::{self, Brokered, BrowserRefused, Mode, Pinned, Refusal as Shape, Slot};
 use crate::credentials::fence;
 use crate::credentials::home::{self, Home};
-use crate::credentials::instance::{self, InstanceClaim};
+use crate::credentials::instance::{self, ClaimState, InstanceClaim};
 use crate::credentials::jwt;
 use crate::credentials::store::Record;
 use crate::devsbd::bridge::Caller;
@@ -152,6 +162,9 @@ pub trait Sources {
     }
     fn secret(&self, _name: &str) -> Result<Option<Record>> {
         Ok(None)
+    }
+    fn for_placement(&self) -> bool {
+        false
     }
 }
 
@@ -193,6 +206,7 @@ pub struct Context {
     pub outside: Option<String>,
     pub search: bool,
     pub public_only: bool,
+    pub on_placer: bool,
 }
 
 #[derive(Debug)]
@@ -203,6 +217,7 @@ pub enum Action {
     Outside { slot: Slot, private: bool },
     Ask(Box<Ask>),
     Exchange(Box<Exchange>),
+    Relay,
 }
 
 #[derive(Debug)]
@@ -265,16 +280,33 @@ pub struct Outcome {
 }
 
 pub fn decide(call: &Call<'_>, state: &State, sources: &dyn Sources) -> Outcome {
-    let mut context = Context::default();
+    let mut context = Context { on_placer: sources.for_placement(), ..Context::default() };
     let action = match steps(call, state, sources, &mut context) {
         Ok(action) => action,
         Err(mut r) => {
             r.credential = context.credential.clone();
             r.scope = context.scope.clone();
-            Action::Refuse(r)
+            Action::Refuse(on_placer_todo(r, context.on_placer))
         }
     };
     Outcome { context, action }
+}
+
+pub const ON_PLACER: &str = "on the member that placed this sandbox";
+
+pub fn on_placer_todo(r: Refusal, on_placer: bool) -> Refusal {
+    match (on_placer, r.verdict, &r.request, r.todo) {
+        (true, "pending", Some(id), Some(_)) => {
+            let todo = Some(format!("devsandbox access approve {id} {ON_PLACER}, then retry"));
+            Refusal { todo, ..r }
+        }
+        (true, _, _, Some(todo)) => Refusal { todo: Some(format!("{todo} {ON_PLACER}")), ..r },
+        (_, _, _, todo) => Refusal { todo, ..r },
+    }
+}
+
+pub fn placed(inst: &Instance, claim: &InstanceClaim) -> Option<ClaimState> {
+    (inst.placement.is_some() || claim.state.is_some()).then(|| claim.state.unwrap_or(ClaimState::None))
 }
 
 fn internal(why: impl std::fmt::Display) -> Refusal {
@@ -419,6 +451,9 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     };
 
     let kind = own.kind.as_str();
+    if let Some(state) = placed(inst, own) {
+        return on_placer(call.header, kind, state);
+    }
     let (access, home) = read_sources(sources, inst, own)?;
     let profile = inst.profile.as_deref();
     let (name, entry) = match resolved(&home, kind, &access, profile)? {
@@ -750,12 +785,25 @@ fn auth_host_refusal(upstream: &str, kind: &str, browser_refused: Option<&Browse
     }
 }
 
-fn read_sources(sources: &dyn Sources, inst: &Instance, own: &InstanceClaim) -> Result<(Access, Home), Refusal> {
-    if own.state.is_some() {
-        return Err(Refusal::refused(format!(
-            "`{}` calls with the credential of the member that placed this sandbox: {}",
-            own.kind,
+fn on_placer(header: &ProxyHeader, kind: &str, placed: ClaimState) -> Result<Action, Refusal> {
+    match (placed, header) {
+        (ClaimState::Granted, ProxyHeader::Intercept { .. }) => Ok(Action::Relay),
+        (ClaimState::Granted, _) => Err(Refusal::refused(format!(
+            "a `{kind}` call to a broker listener with the credential of the member that placed this sandbox: {}",
             crate::NOT_SUPPORTED_YET
+        ))),
+        (ClaimState::None, _) => {
+            Err(Refusal::refused(format!("no `{kind}` credential is granted to this sandbox on the member that placed it"))
+                .todo(format!("devsandbox login {kind} {ON_PLACER}")))
+        }
+    }
+}
+
+fn read_sources(sources: &dyn Sources, inst: &Instance, own: &InstanceClaim) -> Result<(Access, Home), Refusal> {
+    if placed(inst, own).is_some() {
+        return Err(internal(format!(
+            "the `{}` claim of a placed instance reached this host's home: only the member that placed it decides its calls",
+            own.kind
         )));
     }
     let access = sources

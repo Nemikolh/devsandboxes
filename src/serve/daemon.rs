@@ -2863,8 +2863,9 @@ fn remote_rm(id: Option<u64>, params: Value, machine: &str, shared: &Shared, con
         && r.error.is_none()
     {
         let path = placements::path_next_to(&shared.state);
-        if let Err(e) = placements::update(&path, |all| placements::remove(all, machine, &instance)) {
-            log(&format!("rm: cannot drop the placement of {name} from {}: {e:#}", path.display()));
+        match placements::update(&path, |all| placements::remove(all, machine, &instance)) {
+            Ok(dropped) => forget_placements(shared, &dropped, "rm"),
+            Err(e) => log(&format!("rm: cannot drop the placement of {name} from {}: {e:#}", path.display())),
         }
     }
     answer
@@ -3112,8 +3113,18 @@ fn settle_placement(shared: &Shared, ended: fleet::placements::Ended, entry: &fl
         log(&format!("run: placement {} on {} stays pending: the run may still be going on there", entry.id, entry.machine));
     }
     let path = placements::path_next_to(&shared.state);
-    if let Err(e) = placements::update(&path, |all| placements::settle(all, &entry.id, ended)) {
-        log(&format!("run: cannot settle placement {} on {} in {}: {e:#}", entry.id, entry.machine, path.display()));
+    match placements::update(&path, |all| placements::settle(all, &entry.id, ended)) {
+        Ok(dropped) => forget_placements(shared, &dropped, "run"),
+        Err(e) => log(&format!("run: cannot settle placement {} on {} in {}: {e:#}", entry.id, entry.machine, path.display())),
+    }
+}
+
+fn forget_placements(shared: &Shared, dropped: &[String], verb: &str) {
+    let Some(data) = shared.state.parent() else { return };
+    for id in dropped {
+        if let Err(e) = crate::credentials::answers::forget_instance(data, id) {
+            log(&format!("{verb}: cannot forget the kept answers of placement {id}: {e:#}"));
+        }
     }
 }
 

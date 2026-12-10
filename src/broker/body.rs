@@ -1,7 +1,8 @@
 //! Body framing both ways: [`BodyReader`] yields a request body as its
 //! head's [`Framing`] delimits it, leaving the reader at the next request;
-//! [`ChunkedWriter`] frames a response body chunked, for a body whose
-//! length changes on the way (decoded, rewritten).
+//! [`ChunkedWriter`] frames a body chunked: a response's whose length
+//! changes on the way (decoded, rewritten), a chunked request's relayed to
+//! the member that placed its instance (`super::placed`).
 //!
 //! Chunked input is as strict as the head: CRLF only, a chunk size of hex
 //! digits with no whitespace before an extension (extensions are skipped

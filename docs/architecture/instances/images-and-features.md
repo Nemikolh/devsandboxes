@@ -274,9 +274,10 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   the placer's login. The worker wires every claim as a local instance's
   either way (phantoms, proxy port, its own member CA) and keeps the
   answer on `InstanceClaim::state`; its broker never resolves a
-  credential of its own for such a claim: a brokered login goes to the
-  placer, which serves it ([broker](../credentials/broker.md#placed-instances)),
-  and a call needing the credential is refused. A
+  credential of its own for such a claim: a brokered login, and under a
+  `granted` claim a call carrying its phantom, go to the placer, which
+  serves them ([broker](../credentials/broker.md#placed-instances)), and
+  under a `none` one such a call is refused. A
   version the placer hasn't approved refuses the run, naming `devsandbox
   access approve <credential>` on the placer; a placer that can't be
   asked wires each claim `none` with a warning, and the run goes on: the

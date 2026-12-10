@@ -1460,7 +1460,11 @@ struct Placing {
 impl Placing {
     fn new(root: &std::path::Path) -> Arc<Placing> {
         let claim = crate::credentials::builtin::by_kind("anthropic").unwrap().clone();
-        let claims = crate::broker::policy::tests::claims(std::slice::from_ref(&claim), &[CLAUDE_PHANTOM]);
+        Placing::of(root, &claim, CLAUDE_PHANTOM)
+    }
+
+    fn of(root: &std::path::Path, claim: &claim::Claim, phantom: &str) -> Arc<Placing> {
+        let claims = crate::broker::policy::tests::claims(std::slice::from_ref(claim), &[phantom]);
         let mut inst = crate::broker::policy::tests::instance("box-web-2", claims);
         inst.instance_id = PLACEMENT.into();
         inst.incarnation = Some(PLACEMENT.into());
@@ -1517,18 +1521,33 @@ fn placed_worker(tag: &str, port: u16, relay: Option<placed::Relay>) -> Rig {
 
 fn placer(tag: &str, port: u16) -> (Rig, Arc<Placing>) {
     let claim = crate::credentials::builtin::by_kind("anthropic").unwrap().clone();
-    let rig = Rig::with_service(tag, port, State::default(), claude_home(), "unused", &claim, |s| s);
+    let authority = format!("localhost:{port}");
+    let rig = Rig::with_service(tag, port, State::default(), claude_home(), "unused", &claim, |s| {
+        s.with_private_host("api.anthropic.com", &authority)
+    });
     let placing = Placing::new(&rig.dir.join("cfg"));
     (rig, placing)
 }
 
 fn in_process(placer: Arc<Service>, placing: Arc<Placing>) -> placed::Relay {
-    Arc::new(move |_, upstream, bytes| {
+    Arc::new(move |_, upstream| {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        (&ours).write_all(bytes).unwrap();
-        ours.shutdown(std::net::Shutdown::Write).unwrap();
         let (service, placing, upstream) = (placer.clone(), placing.clone(), upstream.to_string());
         thread::spawn(move || service.serve_placed(&*placing, &upstream, theirs));
+        Ok(ours)
+    })
+}
+
+fn recording(answer: &'static [u8], into: Relayed) -> placed::Relay {
+    Arc::new(move |inst, upstream| {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (into, placement, upstream) = (into.clone(), inst.placement.clone().unwrap(), upstream.to_string());
+        thread::spawn(move || {
+            let mut got = Vec::new();
+            let _ = (&theirs).read_to_end(&mut got);
+            into.lock().unwrap().push((placement, upstream, got));
+            let _ = (&theirs).write_all(answer);
+        });
         Ok(ours)
     })
 }
@@ -1549,13 +1568,7 @@ type Relayed = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
 fn a_placed_instances_auth_host_request_goes_to_its_placer_whole_and_never_upstream() {
     let (port, seen) = upstream_server(echo);
     let sent: Relayed = Arc::default();
-    let into = sent.clone();
-    let relay: placed::Relay = Arc::new(move |inst, upstream, bytes| {
-        into.lock().unwrap().push((inst.placement.clone().unwrap(), upstream.to_string(), bytes.to_vec()));
-        let (ours, theirs) = UnixStream::pair().unwrap();
-        (&theirs).write_all(b"HTTP/1.1 418 I'm a teapot\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi").unwrap();
-        Ok(ours)
-    });
+    let relay = recording(b"HTTP/1.1 418 I'm a teapot\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi", sent.clone());
     let rig = placed_worker("placed-relay", port, Some(relay));
     let mut c = rig.intercept_to("platform.claude.com", 443, Some("platform.claude.com"), &[b"http/1.1"]).unwrap();
     c.write(b"POST /v1/oauth/token HTTP/1.1\r\nHost: platform.claude.com\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
@@ -1567,8 +1580,8 @@ fn a_placed_instances_auth_host_request_goes_to_its_placer_whole_and_never_upstr
         let (placement, upstream, bytes) = &sent[0];
         assert_eq!((placement.as_str(), upstream.as_str()), (PLACEMENT, "platform.claude.com"));
         let want = "POST /v1/oauth/token HTTP/1.1\r\nHost: platform.claude.com\r\nContent-Type: application/json\r\n\
-                    Content-Length: 5\r\nConnection: close\r\n\r\nhello";
-        assert_eq!(String::from_utf8_lossy(bytes), want, "the body whole, under its length");
+                    Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(String::from_utf8_lossy(bytes), want, "the body streamed, chunked again");
     }
     let mut c = rig.intercept_to("claude.ai", 443, Some("claude.ai"), &[b"http/1.1"]).unwrap();
     assert_eq!(c.call("GET", "/oauth/authorize", "", b"").status, 418, "every request to an auth host but a pass probe");
@@ -1596,12 +1609,12 @@ fn a_placed_instances_auth_host_request_goes_to_its_placer_whole_and_never_upstr
 #[test]
 fn a_placed_login_with_its_placer_down_is_a_503_with_retry_after_and_a_refused_one_says_why() {
     let (port, seen) = upstream_server(echo);
-    let down: placed::Relay = Arc::new(|_, _, _| Err(placed::Unrelayed::Unreachable("cannot reach the member `lap`: no link".into())));
+    let down: placed::Relay = Arc::new(|_, _| Err(placed::Unrelayed::Unreachable("cannot reach the member `lap`: no link".into())));
     let rig = placed_worker("placed-down", port, Some(down));
-    let mut c = rig.intercept_to("platform.claude.com", 443, Some("platform.claude.com"), &[b"http/1.1"]).unwrap();
     for _ in 0..2 {
+        let mut c = rig.intercept_to("platform.claude.com", 443, Some("platform.claude.com"), &[b"http/1.1"]).unwrap();
         let a = c.call("POST", TOKEN_PATH, "Content-Type: application/json\r\n", &code_exchange("c"));
-        assert_eq!((a.status, a.header("retry-after")), (503, Some("30")), "{a:?}");
+        assert_eq!((a.status, a.header("retry-after"), a.header("connection")), (503, Some("30"), Some("close")), "its body unread: {a:?}");
         let v = a.json();
         assert_eq!(v["error"], "server_error", "{v}");
         let why = v["error_description"].as_str().unwrap();
@@ -1609,7 +1622,7 @@ fn a_placed_login_with_its_placer_down_is_a_503_with_retry_after_and_a_refused_o
     }
     assert!(seen.lock().unwrap().is_empty());
 
-    let refused: placed::Relay = Arc::new(|_, _, _| Err(placed::Unrelayed::Refused("this member placed no `P-0123456789AB`".into())));
+    let refused: placed::Relay = Arc::new(|_, _| Err(placed::Unrelayed::Refused("this member placed no `P-0123456789AB`".into())));
     let rig = placed_worker("placed-refused", port, Some(refused));
     let a = exchange_call(&rig, "c");
     assert_eq!(a.status, 403, "{a:?}");
@@ -1680,21 +1693,24 @@ fn a_placed_login_is_exchanged_on_its_placer_with_its_flow_stored_there_and_refr
 }
 
 #[test]
-fn the_placer_serves_only_requests_to_the_claims_auth_hosts_that_arent_pass_probes() {
+fn the_placer_refuses_a_pass_probe_and_decides_a_call_the_worker_wrongly_sent_again() {
     let (port, seen) = upstream_server(echo);
     let (placer, placing) = placer("placer-only", port);
     let probe = b"GET /v1/oauth/hello HTTP/1.1\r\nHost: platform.claude.com\r\nConnection: close\r\n\r\n";
     let a = served_placed(&placer, &placing, "platform.claude.com", probe);
     assert_eq!(a.status, 400, "{a:?}");
-    assert!(a.json()["error_description"].as_str().unwrap().contains("only a placed instance's requests to its claims' auth hosts"));
-    let api = b"GET /v1/models HTTP/1.1\r\nHost: api.anthropic.com\r\nConnection: close\r\n\r\n";
-    assert_eq!(served_placed(&placer, &placing, "api.anthropic.com", api).status, 400);
+    assert!(a.json()["error_description"].as_str().unwrap().contains("a pass probe of a claim's auth host goes from the placed instance's worker"));
     let foreign = b"GET /oauth/authorize HTTP/1.1\r\nHost: claude.ai\r\nConnection: close\r\n\r\n";
     let a = served_placed(&placer, &placing, "platform.claude.com", foreign);
     assert_eq!(a.status, 403, "its own `Host` guard: {a:?}");
     assert!(seen.lock().unwrap().is_empty());
+    let bare = b"GET /v1/models HTTP/1.1\r\nHost: api.anthropic.com\r\nConnection: close\r\n\r\n";
+    let a = served_placed(&placer, &placing, "api.anthropic.com", bare);
+    assert_eq!(a.status, 200, "no phantom: uninjected, as decided there: {a:?}");
+    assert!(!seen.lock().unwrap()[0].0.contains("Authorization"));
     let log = placer.log(3);
     assert!(log.iter().all(|l| l["instance"] == "box/web-2"), "{log:?}");
+    assert_eq!(log[2]["verdict"], "uninjected");
 
     let local = crate::broker::policy::tests::instance("local", Vec::new());
     State::update_at(&placer.dir.join("data/state.toml"), |s| {
@@ -1704,6 +1720,240 @@ fn the_placer_serves_only_requests_to_the_claims_auth_hosts_that_arent_pass_prob
     .unwrap();
     let state = placer.service.load(At::Placed(&*placing)).unwrap();
     assert_eq!(state.instances["box/web-2"].instance_id, "local-id", "a placement never replaces a local instance's record");
+}
+
+const PLACER_ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nplacer";
+
+fn github_worker(tag: &str, port: u16, state: instance::ClaimState, relay: Option<placed::Relay>) -> Rig {
+    github_worker_with(tag, port, state, relay, |s| s)
+}
+
+fn github_worker_with(
+    tag: &str,
+    port: u16,
+    state: instance::ClaimState,
+    relay: Option<placed::Relay>,
+    extra: impl FnOnce(Service) -> Service,
+) -> Rig {
+    let claim = crate::credentials::home::tests::github();
+    let mut s = intercept_state(claim.clone());
+    let inst = s.instances.get_mut("web-1").unwrap();
+    inst.placement = Some(PLACEMENT.into());
+    inst.github_repos = vec!["o/r".into()];
+    for c in inst.claims.iter_mut() {
+        c.state = Some(state);
+        if c.kind == "github" {
+            c.listeners.clear();
+        }
+    }
+    let authority = format!("localhost:{port}");
+    Rig::with_service(tag, port, s, intercept_home(&claim), "github-work", &claim, |s| {
+        let s = extra(s.with_private_host("github.com", &authority));
+        match relay {
+            Some(relay) => s.with_relay(relay),
+            None => s,
+        }
+    })
+}
+
+fn github_placer(tag: &str, port: u16) -> (Rig, Arc<Placing>) {
+    let claim = crate::credentials::home::tests::github();
+    let authority = format!("localhost:{port}");
+    let rig = Rig::with_service(tag, port, State::default(), intercept_home(&claim), "github-work", &claim, |s| {
+        s.with_private_host("github.com", &authority).with_private_host("api.github.com", &authority).with_notify(|_, _| {})
+    });
+    let placing = Placing::of(&rig.dir.join("cfg"), &claim, GH);
+    placing.records.lock().unwrap()[0].1.github_repos = vec!["o/r".into()];
+    (rig, placing)
+}
+
+fn fetch(repo: &str, service: &str) -> String {
+    format!("GET /{repo}.git/info/refs?service={service} HTTP/1.1\r\nHost: github.com\r\n{}Connection: close\r\n\r\n", git_headers())
+}
+
+const FETCH_O_R: &str = "/o/r.git/info/refs?service=git-upload-pack";
+
+#[test]
+fn a_granted_placed_claims_phantom_goes_over_cred_and_its_bare_calls_go_from_the_worker() {
+    let (port, seen) = upstream_server(echo);
+    let sent: Relayed = Arc::default();
+    let rig = github_worker("placed-granted", port, instance::ClaimState::Granted, Some(recording(PLACER_ANSWER, sent.clone())));
+    let mut c = git_client(&rig);
+    let a = c.call("GET", FETCH_O_R, &git_headers(), b"");
+    assert_eq!((a.status, a.body.as_slice()), (200, &b"placer"[..]), "{a:?}");
+    assert!(c.closed(), "a relayed call is its connection's last");
+    {
+        let sent = sent.lock().unwrap();
+        let (placement, upstream, bytes) = &sent[0];
+        assert_eq!((placement.as_str(), upstream.as_str()), (PLACEMENT, "github.com"));
+        let text = String::from_utf8_lossy(bytes);
+        assert!(text.starts_with(&format!("GET {FETCH_O_R} HTTP/1.1\r\nHost: github.com\r\n")), "{text}");
+        assert!(text.contains(&git_basic(GH)) && text.ends_with("Connection: close\r\n\r\n"), "the phantom as the tool sent it: {text}");
+    }
+    assert!(tool_calls(&seen).is_empty(), "the worker never calls upstream with the phantom, nor with its own credential");
+
+    let mut c = git_client(&rig);
+    let a = c.call("GET", "/x/y.git/info/refs?service=git-upload-pack", "Git-Protocol: version=2\r\n", b"");
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(c.call("GET", "/o/r.git/info/refs?service=git-upload-pack", "", b"").status, 200, "kept alive");
+    let calls = tool_calls(&seen);
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|(h, _)| !h.to_ascii_lowercase().contains("authorization")), "{calls:?}");
+
+    let a = git_client(&rig).call("GET", FETCH_O_R, &git_basic(FOREIGN), b"");
+    assert_eq!(a.status, 403, "another instance's phantom is a leak, as locally: {a:?}");
+    assert_eq!((sent.lock().unwrap().len(), tool_calls(&seen).len()), (1, 2));
+
+    let log = rig.log(4);
+    let verdicts: Vec<&str> = log.iter().map(|l| l["verdict"].as_str().unwrap()).collect();
+    assert_eq!(verdicts, ["relayed", "uninjected", "uninjected", "leak"]);
+    assert_eq!((log[0]["kind"].as_str(), log[0]["phantom"].as_str(), log[0]["status"].as_u64()), (Some("github"), Some("own"), Some(200)));
+    assert!(log[0]["credential"].is_null(), "named on the placer, not here: {}", log[0]);
+}
+
+#[test]
+fn a_none_placed_claims_phantom_is_refused_on_the_worker_whatever_its_home_holds() {
+    let (port, seen) = upstream_server(echo);
+    let sent: Relayed = Arc::default();
+    let rig = github_worker("placed-none", port, instance::ClaimState::None, Some(recording(PLACER_ANSWER, sent.clone())));
+    let a = git_client(&rig).call("GET", FETCH_O_R, &git_headers(), b"");
+    assert_eq!(a.status, 403, "{a:?}");
+    let text = String::from_utf8(a.body).unwrap();
+    assert!(
+        text.contains("no `github` credential is granted to this sandbox on the member that placed it (devsandbox login github on the member that placed this sandbox)"),
+        "{text}"
+    );
+    let a = git_client(&rig).call("GET", "/x/y.git/info/refs?service=git-upload-pack", "", b"");
+    assert_eq!(a.status, 200, "{a:?}");
+    assert!(sent.lock().unwrap().is_empty(), "nothing over CRED");
+    assert_eq!(tool_calls(&seen).len(), 1);
+    assert_eq!(rig.log(2)[0]["verdict"], "refused");
+}
+
+#[test]
+fn with_its_placer_down_only_a_call_over_cred_is_a_503() {
+    let (port, seen) = upstream_server(echo);
+    let down: placed::Relay = Arc::new(|_, _| Err(placed::Unrelayed::Unreachable("cannot reach the member `lap`: no link".into())));
+    let rig = github_worker("placed-cred-down", port, instance::ClaimState::Granted, Some(down));
+    let mut c = git_client(&rig);
+    let a = c.call("GET", FETCH_O_R, &git_headers(), b"");
+    assert_eq!((a.status, a.header("retry-after")), (503, Some("30")), "{a:?}");
+    let text = String::from_utf8(a.body).unwrap();
+    assert!(text.contains("cannot reach the member `lap`: no link: a credentialed call goes through the member that placed this sandbox"), "{text}");
+    for _ in 0..2 {
+        assert_eq!(c.call("GET", "/x/y.git/info/refs?service=git-upload-pack", "", b"").status, 200, "the worker's own calls go on");
+    }
+    assert_eq!(tool_calls(&seen).len(), 2);
+}
+
+#[test]
+fn the_placer_injects_masks_fences_and_logs_a_placed_call_as_the_placements() {
+    let (port, seen) = upstream_server(echo);
+    let (placer, placing) = github_placer("placer-calls", port);
+    let a = served_placed(&placer, &placing, "github.com", fetch("o/r", "git-upload-pack").as_bytes());
+    assert_eq!(a.status, 200, "{a:?}");
+    let real = String::from_utf8(crate::broker::redact::basic_auth(b"x-access-token", TOKEN.as_bytes())).unwrap();
+    let answered = format!("{}{}", a.head, String::from_utf8_lossy(&a.body));
+    assert!(!answered.contains(&real) && !answered.contains(TOKEN), "masked: {answered}");
+    assert!(tool_calls(&seen)[0].0.contains(&format!("\r\nAuthorization: Basic {real}\r\n")), "injected on the placer");
+
+    let a = served_placed(&placer, &placing, "github.com", fetch("x/y", "git-upload-pack").as_bytes());
+    assert_eq!((a.status, a.header("devsandbox-fence")), (200, Some("outside")), "the placement's fence: {a:?}");
+    assert!(!tool_calls(&seen)[1].0.to_ascii_lowercase().contains("authorization"));
+    let a = served_placed(&placer, &placing, "github.com", fetch("x/y", "git-receive-pack").as_bytes());
+    assert_eq!(a.status, 403, "{a:?}");
+    let text = String::from_utf8_lossy(&a.body);
+    assert!(text.contains("`x/y` is outside the instance's repo fence"), "{text}");
+    assert!(
+        text.contains("(add `x/y` to `access.github.repos` in the sandbox's config on the member that placed this sandbox)"),
+        "the command is the placer's: {text}"
+    );
+
+    let batch = format!(
+        "POST /o/r.git/info/lfs/objects/batch HTTP/1.1\r\nHost: github.com\r\n{}Content-Type: application/vnd.git-lfs+json\r\n\
+         Content-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        git_basic(GH)
+    );
+    let a = served_placed(&placer, &placing, "github.com", batch.as_bytes());
+    assert_eq!(a.status, 403, "{a:?}");
+    assert!(String::from_utf8_lossy(&a.body).contains("an LFS batch with the credential of the member that placed this sandbox: not supported yet!"));
+    assert_eq!(tool_calls(&seen).len(), 2);
+
+    let log = placer.log(4);
+    for l in &log {
+        assert_eq!((l["instance"].as_str(), l["instance_id"].as_str()), (Some("box/web-2"), Some(PLACEMENT)), "{l}");
+    }
+    let verdicts: Vec<&str> = log.iter().map(|l| l["verdict"].as_str().unwrap()).collect();
+    assert_eq!(verdicts, ["allow", "outside", "refused", "refused"]);
+    assert_eq!(log[0]["credential"], "github-work");
+}
+
+#[test]
+fn a_placed_calls_ask_is_raised_on_the_placer_keyed_by_the_placement() {
+    let (port, seen) = upstream_server(echo);
+    let (placer, placing) = github_placer("placer-ask", port);
+    placer.config("[sandbox.web]\nfolder = \".\"\n[sandbox.web.access.github]\nask = [\"repo.read\"]\n");
+    let service = placer.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        assert_eq!((r.instance.as_str(), r.key.instance_id.as_str(), r.key.repo.as_deref()), ("box/web-2", PLACEMENT, Some("o/r")));
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+    });
+    let a = served_placed(&placer, &placing, "github.com", fetch("o/r", "git-upload-pack").as_bytes());
+    approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(tool_calls(&seen).len(), 1);
+    let log = placer.log(1);
+    assert_eq!((log[0]["instance_id"].as_str(), log[0]["decided"].as_str()), (Some(PLACEMENT), Some("once")), "{}", log[0]);
+}
+
+#[test]
+fn a_placed_push_streams_its_body_through_the_placer_in_either_framing_and_after_its_100_continue() {
+    let (port, seen) = upstream_server(echo);
+    let (placer, placing) = github_placer("placer-push", port);
+    let rig = github_worker("worker-push", port, instance::ClaimState::Granted, Some(in_process(placer.service.clone(), placing)));
+    let pack: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let path = "/o/r.git/git-receive-pack";
+    let fields = format!("{}Content-Type: application/x-git-receive-pack-request\r\n", git_basic(GH));
+
+    assert_eq!(git_client(&rig).call("POST", path, &fields, &pack).status, 200);
+
+    let mut c = git_client(&rig);
+    c.write(format!("POST {path} HTTP/1.1\r\nHost: github.com\r\n{fields}Transfer-Encoding: chunked\r\n\r\n").as_bytes());
+    for part in pack.chunks(300_000) {
+        c.write(format!("{:x}\r\n", part.len()).as_bytes());
+        c.write(part);
+        c.write(b"\r\n");
+    }
+    c.write(b"0\r\n\r\n");
+    assert_eq!(c.read().status, 200);
+
+    let mut c = git_client(&rig);
+    let expecting = |repo: &str| {
+        format!("POST /{repo}.git/git-receive-pack HTTP/1.1\r\nHost: github.com\r\n{fields}Content-Length: {}\r\nExpect: 100-continue\r\n\r\n", pack.len())
+    };
+    c.write(expecting("o/r").as_bytes());
+    assert_eq!(c.read().status, 100, "the placer's, once it let the call through");
+    c.write(&pack);
+    assert_eq!(c.read().status, 200);
+
+    let real = String::from_utf8(crate::broker::redact::basic_auth(b"x-access-token", TOKEN.as_bytes())).unwrap();
+    let calls = tool_calls(&seen);
+    assert_eq!(calls.len(), 3);
+    for (head, body) in &calls {
+        assert!(head.contains(&format!("\r\nAuthorization: Basic {real}\r\n")), "{head}");
+        assert!(body == &pack, "{} bytes of {}", body.len(), pack.len());
+    }
+
+    let mut c = git_client(&rig);
+    c.write(expecting("x/y").as_bytes());
+    let a = c.read();
+    assert_eq!(a.status, 403, "refused before any body: {a:?}");
+    assert!(c.closed());
+    assert_eq!(tool_calls(&seen).len(), 3);
+    let worker_log = rig.log(4);
+    assert!(worker_log.iter().all(|l| l["verdict"] == "relayed"), "{worker_log:?}");
+    assert_eq!(worker_log[3]["status"], 403);
 }
 
 #[test]
@@ -2475,6 +2725,12 @@ fn a_cache_host_no_claim_takes_is_served_by_the_package_cache() {
     assert_eq!(log[5]["reason"], "instance `plain` claims no credential");
     assert!(log.iter().take(4).all(|l| l["status"] == 200), "{log:?}");
     let _ = std::fs::remove_dir_all(&store);
+}
+
+fn git_tls(rig: &Rig) -> WsTls {
+    let mut ca = MemberCa::load_or_create(&rig.dir.join("data")).unwrap();
+    ca.ensure_hosts(&BTreeSet::from(["github.com".to_string()])).unwrap();
+    rig.tls_as(caller(), "github.com", 443, Some("github.com"), &[b"http/1.1"]).unwrap()
 }
 
 fn git_client(rig: &Rig) -> Client {
@@ -4098,7 +4354,7 @@ fn a_placed_instance_reads_the_access_table_its_placer_sent_over_its_copys() {
     std::fs::write(copy.join("devsandboxes.toml"), "[sandbox.web]\nimage = \"x\"\n[sandbox.web.access.sentry]\nscopes = [\"own:copy\"]\n").unwrap();
     let registry = asks::Registry::new(data.clone());
     let grants = Grants::new(&registry);
-    let files = Files { data: &data, github: None, orgs: None, grants: &grants };
+    let files = Files { data: &data, github: None, orgs: None, grants: &grants, placement: false };
     let mut inst = crate::broker::policy::tests::instance("web-1", Vec::new());
     inst.config_dir = Some(copy);
     assert_eq!(files.access(&inst, "sentry").unwrap().unwrap().scopes, ["own:copy"], "none received: its copy's");
@@ -4109,4 +4365,115 @@ fn a_placed_instance_reads_the_access_table_its_placer_sent_over_its_copys() {
     inst.config_dir = None;
     assert!(files.access(&inst, "sentry").is_ok(), "the copy isn't read");
     let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn a_refusal_decided_on_the_placer_names_its_command_there() {
+    let (port, seen) = upstream_server(echo);
+    let (placer, placing) = github_placer("placer-todo", port);
+    assert!(Store::in_data(&placer.dir.join("data")).remove("github-work").unwrap());
+    let a = served_placed(&placer, &placing, "github.com", fetch("o/r", "git-upload-pack").as_bytes());
+    assert_eq!(a.status, 403, "{a:?}");
+    let text = String::from_utf8_lossy(&a.body);
+    assert!(
+        text.contains("no secret is stored for credential `github-work` (devsandbox login github-work on the member that placed this sandbox)"),
+        "{text}"
+    );
+    assert!(tool_calls(&seen).is_empty());
+
+    let local = Rig::fenced("local-todo", port);
+    assert!(Store::in_data(&local.dir.join("data")).remove("github-work").unwrap());
+    let a = git_client(&local).call("GET", FETCH_O_R, &git_headers(), b"");
+    let text = String::from_utf8(a.body).unwrap();
+    assert!(text.contains("(devsandbox login github-work)\n"), "a local instance's says it as is: {text}");
+}
+
+#[test]
+fn an_instances_relays_past_its_cap_are_a_503_until_one_ends() {
+    let (port, _) = upstream_server(echo);
+    let held: Arc<Mutex<Vec<UnixStream>>> = Arc::default();
+    let into = held.clone();
+    let relay: placed::Relay = Arc::new(move |_, _| {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        into.lock().unwrap().push(theirs);
+        Ok(ours)
+    });
+    let rig = github_worker_with("placed-cap", port, instance::ClaimState::Granted, Some(relay), |s| s.with_max_relays(2));
+    let waiting_for = |n: usize| {
+        for _ in 0..500 {
+            if held.lock().unwrap().len() == n {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{n} relays never opened");
+    };
+    let mut first = git_client(&rig);
+    first.send("GET", FETCH_O_R, &git_headers(), b"");
+    let mut second = git_client(&rig);
+    second.send("GET", FETCH_O_R, &git_headers(), b"");
+    waiting_for(2);
+    let a = git_client(&rig).call("GET", FETCH_O_R, &git_headers(), b"");
+    assert_eq!((a.status, a.header("retry-after")), (503, Some("30")), "{a:?}");
+    let text = String::from_utf8(a.body).unwrap();
+    assert!(text.contains("this sandbox already has 2 calls in flight to the member that placed it"), "{text}");
+    assert_eq!(git_client(&rig).call("GET", "/x/y.git/info/refs?service=git-upload-pack", "", b"").status, 200, "its own calls aren't capped");
+
+    let one = held.lock().unwrap().remove(0);
+    (&one).write_all(PLACER_ANSWER).unwrap();
+    drop(one);
+    assert_eq!(first.read().status, 200);
+    let mut third = git_client(&rig);
+    third.send("GET", FETCH_O_R, &git_headers(), b"");
+    waiting_for(2);
+    held.lock().unwrap().clear();
+    assert_eq!(second.read().status, 503, "a placer that closes unanswered");
+    assert_eq!(third.read().status, 503);
+}
+
+#[test]
+fn a_relayed_call_the_sandbox_drops_leaves_one_worker_line() {
+    let (port, _) = upstream_server(echo);
+    let sent: Relayed = Arc::default();
+    let rig = github_worker("placed-eof", port, instance::ClaimState::Granted, Some(recording(PLACER_ANSWER, sent.clone())));
+    let mut tls = git_tls(&rig);
+    let head = format!("POST /o/r.git/git-receive-pack HTTP/1.1\r\nHost: github.com\r\n{}Content-Length: 100\r\n\r\n0123456789", git_basic(GH));
+    tls.write_all(head.as_bytes()).unwrap();
+    tls.conn.send_close_notify();
+    tls.flush().unwrap();
+    tls.sock.shutdown(std::net::Shutdown::Write).unwrap();
+    let log = rig.log(1);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(rig.log(1).len(), 1, "{log:?}");
+    assert_eq!(log[0]["verdict"], "error", "{}", log[0]);
+    assert!(log[0]["reason"].as_str().unwrap().starts_with("the sandbox's end of the call failed"), "{}", log[0]);
+
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    let relay: placed::Relay = Arc::new(move |_, _| {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let gate = gate.clone();
+        thread::spawn(move || {
+            let _ = head::read_raw_head(&mut BufReader::new(&theirs));
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            let _ = (&theirs).write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = std::io::copy(&mut &theirs, &mut std::io::sink());
+        });
+        Ok(ours)
+    });
+    let rig = github_worker("placed-continue", port, instance::ClaimState::Granted, Some(relay));
+    let mut tls = git_tls(&rig);
+    let head = format!(
+        "POST /o/r.git/git-receive-pack HTTP/1.1\r\nHost: github.com\r\n{}Content-Length: 10\r\nExpect: 100-continue\r\n\r\n",
+        git_basic(GH)
+    );
+    tls.write_all(head.as_bytes()).unwrap();
+    tls.flush().unwrap();
+    thread::sleep(Duration::from_millis(200));
+    drop(tls);
+    go.send(()).unwrap();
+    let log = rig.log(1);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(rig.log(1).len(), 1, "{log:?}");
+    assert_eq!(log[0]["verdict"], "error", "{}", log[0]);
 }

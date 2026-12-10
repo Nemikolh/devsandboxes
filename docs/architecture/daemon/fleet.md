@@ -290,7 +290,7 @@ link: `src/serve/fleet/pty_client.rs` (`Request`, `header`, `End`,
 (`WireRequest`, `WireClaim`, `Template`, `WireAnswer`, `ClaimAnswer`,
 `Filled`, `Refusal`, `authorize`, `matched`, `answer`, `serve`, `ask`, `ANSWER_WAIT`, `MINTED_KINDS`),
 `src/serve/fleet/cred_call.rs` (`CallFields`, `OpenFields`, `OpenAnswer`,
-`authorize`, `auth_upstream`, `record`, `Placed`, `call`, `serve_call`,
+`authorize`, `claim_upstream`, `record`, `Placed`, `call`, `serve_call`,
 `open`, `serve_open`, `relay`, `open_on_placer`), `src/serve/fleet/agent_routes.rs` (`wanted`,
 `AgentRoutes`, `Io`), `Options::agent_probe` and
 `Shared::agent_routed_members` in `src/serve/daemon.rs`,
@@ -1011,8 +1011,10 @@ is forwarded (a hang-up meanwhile is seen once the forward starts).
   discards uncommitted work), a line saying so. Every attempt fetches,
   rm's `ask` round's too (an `ask` that needs no question removes); a
   second fetch brings nothing new. A forwarded `rm` answered `ok` drops
-  the entry (`placements::remove`); an instance removed any other way
-  (on the worker, or from another host) keeps its entry.
+  the entry (`placements::remove`) and the *this instance* answers kept
+  under its id (`answers::forget_instance`), as a failed run's settle
+  does; an instance removed any other way (on the worker, or from
+  another host) keeps its entry.
 - `instances.done` with `done: true`: best effort. A failure is logged
   and the answer's `warning` (the flag is set either way), which `done
   <machine>/<instance>` prints on stderr (`machines::cli::calls`) and the
@@ -3807,19 +3809,24 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   one from before the rebuild's `wire` gives way to the push that
   follows every `wire`.
 - **`call`** (`fleet::cred_call`): one request of a placed instance to
-  an auth upstream of its claims, a brokered login's
+  an upstream of its claims: a brokered login's, to an auth upstream, or
+  a call carrying a `granted` claim's phantom
   ([broker](../credentials/broker.md#placed-instances)). The worker's
   broker (`cred_call::relay`, the member by `packages::placer`) sends
-  `cred_call::CallFields` (the upstream) on the request line, then the
-  request itself (`cred::request_with`: its head and its whole body,
-  `broker::placed::request`) and half-closes its end once answered
-  `{"ok": true}`; the HTTP answer follows on the stream until the placer
-  closes it. The placer (`cred_call::serve_call`, `cred_call::call`)
-  refuses, with `ok: false`, a request that doesn't parse, an entry
+  `cred_call::CallFields` (the upstream) on the request line and, once
+  answered `{"ok": true}`, the request itself: its head
+  (`broker::placed::head`), then its body streamed under its framing
+  (`broker::placed::send_body`), after the placer's `100 Continue` when
+  the tool asked for one, and half-closes its end; the HTTP answer
+  follows on the stream until the placer closes it. It holds at most
+  `placed::MAX_RELAYS_PER_INSTANCE` such streams per instance, and each
+  end gives the body `placed::BODY_DEADLINE` of reading in all. The placer
+  (`cred_call::serve_call`, `cred_call::call`) refuses, with `ok: false`,
+  a request that doesn't parse, an entry
   `wiring::authorize` refuses (the stream's proven key must be the
   entry's `machine`'s, the id one it minted) or that isn't settled yet
   (`cred_call::authorize`: no instance name), an upstream that isn't an
-  auth upstream of a claim the entry keeps (`cred_call::auth_upstream`),
+  upstream of an intercept claim the entry keeps (`cred_call::claim_upstream`),
   and, retryable (`cred_call::NO_BROKER`), a daemon whose broker isn't up
   (the CRED stream came before the daemon built it, or it builds none);
   the worker answers a retryable one as a placer down, `503` with

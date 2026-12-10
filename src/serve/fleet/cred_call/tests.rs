@@ -96,7 +96,7 @@ fn call_of(id: &str, upstream: &str) -> Request {
 }
 
 #[test]
-fn a_call_is_taken_only_from_the_placements_machine_once_settled_and_for_a_claims_auth_upstream() {
+fn a_call_is_taken_only_from_the_placements_machine_once_settled_and_for_a_claims_upstream() {
     let lap = Lap::new("authorize");
     let why = |asking: PublicKey, req: &Request| call(&lap.at(), &asking, box_key, req).err().unwrap();
     let (placed, upstream) = call(&lap.at(), &key(3), box_key, &call_of(&lap.id, "platform.claude.com")).unwrap();
@@ -109,13 +109,13 @@ fn a_call_is_taken_only_from_the_placements_machine_once_settled_and_for_a_claim
         why(key(3), &call_of(&lap.pending, "platform.claude.com")),
         format!("`{}` isn't settled: its run hasn't named its instance yet", lap.pending)
     );
-    for not_auth in ["api.anthropic.com", "auth.openai.com", "evil.example"] {
-        assert_eq!(why(key(3), &call_of(&lap.id, not_auth)), format!("`{not_auth}` is no auth upstream of the claims `{}` keeps", lap.id));
+    for off in ["auth.openai.com", "evil.example", "api.anthropic.com.evil.example"] {
+        assert_eq!(why(key(3), &call_of(&lap.id, off)), format!("`{off}` is no upstream of the claims `{}` keeps", lap.id));
     }
     let bare = Request { op: "call".into(), placement: lap.id.clone(), fields: Default::default() };
     assert_eq!(why(key(3), &bare), "bad call request: missing field `upstream`");
-    for host in ["platform.claude.com", "claude.com", "claude.ai"] {
-        assert!(auth_upstream(&lap.entries()[0], host), "{host}");
+    for host in ["api.anthropic.com", "platform.claude.com", "claude.com", "claude.ai"] {
+        assert!(claim_upstream(&lap.entries()[0], host), "{host}");
     }
 }
 
@@ -218,7 +218,7 @@ fn a_call_for_another_upstream_or_from_another_member_is_refused_through_the_mem
         )
     };
     let id = &lap.id;
-    assert_eq!(ask(key(3), call_of(id, "api.anthropic.com")), cred::Answer::refused(format!("`api.anthropic.com` is no auth upstream of the claims `{id}` keeps")));
+    assert_eq!(ask(key(3), call_of(id, "evil.example")), cred::Answer::refused(format!("`evil.example` is no upstream of the claims `{id}` keeps")));
     assert_eq!(ask(key(4), call_of(id, "platform.claude.com")), cred::Answer::refused(format!("`{id}` isn't placed on the member asking")));
     assert!(!ask(key(3), call_of(&lap.pending, "platform.claude.com")).retry, "only a broker not up is retryable");
 }
@@ -251,7 +251,7 @@ fn the_worker_cant_relay_or_open_without_its_placer() {
     std::fs::create_dir_all(&own).unwrap();
     inst.config_dir = Some(own);
     let relayed = relay(data.clone(), d.join("sockets"));
-    let unreachable = |inst: &Instance| match relayed(inst, "platform.claude.com", b"GET / HTTP/1.1\r\n\r\n") {
+    let unreachable = |inst: &Instance| match relayed(inst, "platform.claude.com") {
         Err(Unrelayed::Unreachable(why)) => why,
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("relayed"),
@@ -277,7 +277,7 @@ fn the_worker_cant_relay_or_open_without_its_placer() {
         }
     });
     assert_eq!(unreachable(&inst), format!("the member `lap`: {NO_BROKER}"), "a broker not up yet: retried as a placer down");
-    match relayed(&inst, "platform.claude.com", b"GET / HTTP/1.1\r\n\r\n") {
+    match relayed(&inst, "platform.claude.com") {
         Err(Unrelayed::Refused(why)) => assert_eq!(why, "no"),
         other => panic!("{:?}", other.err()),
     }
@@ -342,7 +342,9 @@ fn a_relayed_refresh_and_an_authorize_open_cross_a_real_link_to_the_placer() {
         body.len()
     );
     let relayed = relay(k_data.clone(), pair.k_dir.clone());
-    let stream = relayed(&inst, "platform.claude.com", request.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let stream = relayed(&inst, "platform.claude.com").unwrap_or_else(|e| panic!("{e:?}"));
+    (&stream).write_all(request.as_bytes()).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut answer = String::new();
     (&stream).read_to_string(&mut answer).unwrap();
@@ -354,7 +356,7 @@ fn a_relayed_refresh_and_an_authorize_open_cross_a_real_link_to_the_placer() {
     assert!(logged.contains("\"instance\":\"box/web-2\"") && logged.contains(&format!("\"instance_id\":\"{id}\"")), "{logged}");
 
     let other = Instance { placement: Some("P-0000000000ZZ".into()), ..inst.clone() };
-    match relayed(&other, "platform.claude.com", request.as_bytes()) {
+    match relayed(&other, "platform.claude.com") {
         Err(Unrelayed::Refused(why)) => assert_eq!(why, "this member placed no `P-0000000000ZZ`"),
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("relayed"),
@@ -363,5 +365,76 @@ fn a_relayed_refresh_and_an_authorize_open_cross_a_real_link_to_the_placer() {
     let opened = open_on_placer(&k_data, &pair.k_dir, &inst, &authorize_url()).unwrap();
     assert!(opened.contains("redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"), "{opened}");
     assert!(broker.logins().take(&id, "anthropic", CHALLENGE).is_some(), "the flow is the placer's");
+    pair.finish();
+}
+
+fn test_upstream() -> crate::broker::upstream::Upstream {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+    let ca = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/broker/ca.pem");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_file(ca).unwrap()).unwrap();
+    let timeouts = crate::broker::upstream::Timeouts { connect: Duration::from_secs(5), idle: Duration::from_secs(10) };
+    crate::broker::upstream::Upstream::new(roots, None, timeouts).unwrap()
+}
+
+#[test]
+fn a_credentialed_call_crosses_a_real_link_and_is_injected_on_the_placer() {
+    use crate::serve::fleet::dialer::tests::{Pair, connected, wait_for};
+    let (port, seen) = crate::broker::serve::tests::upstream_server(|head, _| {
+        let auth = head.lines().find_map(|l| l.strip_prefix("Authorization: ")).unwrap_or("").to_string();
+        let body = format!("{{\"you sent\":\"{auth}\"}}");
+        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+    });
+    let pair = Pair::build(
+        "cred-call-inject",
+        Vec::new(),
+        |_| {},
+        move |l| {
+            let service = Service::new(l.state.clone().unwrap(), Ok(test_upstream())).unwrap();
+            l.broker = Some(Arc::new(service.with_private_host("api.anthropic.com", &format!("localhost:{port}"))));
+        },
+        |k, l| {
+            crate::serve::fleet::membership_api::test_support::fleet_of("box", &[("lap", l), ("box", k)]);
+        },
+    );
+    pair.wait_box("box connected", connected);
+    let lap = crate::serve::endpoint::fleet_socket(&pair.k_dir, "lap");
+    wait_for("lap's link socket on K", Duration::from_secs(10), || lap.exists());
+
+    let l_data = pair.base.join("l-data");
+    let root = pair.base.join("l-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("devsandboxes.toml"), "[sandbox.web]\nimage = \"x\"\n").unwrap();
+    let id = placements::fresh_id().unwrap();
+    let placed = Entry { profile: None, ..entry(&id, "web-2", &root, vec![builtin("anthropic", PHANTOM, &[])]) };
+    placements::update(&l_data.join("placements.json"), |all| placements::record(all, placed.clone())).unwrap();
+    let home = home::Home::from([("claude".to_string(), home::Entry::new("anthropic", None))]);
+    std::fs::write(home::path(&l_data), home::serialize(&home).unwrap()).unwrap();
+    Store::in_data(&l_data).put("claude", &Record::token(Secret::new("sk-ant-oat01-REALtoken".into()))).unwrap();
+
+    let k_data = pair.base.join("k-data");
+    let cfg = k_data.join("fleet/lap/roots/0123456789abcdef/cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let inst = Instance { placement: Some(id.clone()), config_dir: Some(cfg), ..record(&placed) };
+    let stream = relay(k_data, pair.k_dir.clone())(&inst, "api.anthropic.com").unwrap_or_else(|e| panic!("{e:?}"));
+    let request = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {PHANTOM}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    );
+    (&stream).write_all(request.as_bytes()).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut answer = String::new();
+    (&stream).read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    assert!(!answer.contains("REAL"), "masked on the placer: {answer}");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.contains("\r\nAuthorization: Bearer sk-ant-oat01-REALtoken\r\n"), "{}", seen[0].0);
+        assert_eq!(seen[0].1, b"{}");
+    }
+    let logged = std::fs::read_to_string(l_data.join("access.log")).unwrap();
+    assert!(logged.contains("\"instance\":\"box/web-2\"") && logged.contains("\"verdict\":\"allow\""), "{logged}");
     pair.finish();
 }

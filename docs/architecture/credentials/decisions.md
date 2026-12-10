@@ -6,7 +6,8 @@ its remotes' URLs; how a broad GitHub token is granted
 and how the broker fences what any GitHub credential can read, how a
 claim's auth hosts and unscoped routes are refused, why provider claims
 ship in devsandbox, how a sandbox's own login is brokered (a placed
-one's on the member that placed it), how
+one's on the member that placed it), which of a placed sandbox's calls
+that member decides, how
 permission requests outlive their daemon, and which WebSockets the
 broker switches, each with why and what was rejected.
 
@@ -671,9 +672,9 @@ phantoms go back to the worker in `CRED`'s `state`.
 - Why: the exchange needs the flow the opener recorded and the store the
   tokens go to, and the user who confirms the login: all three are the
   placer's, the home of the placed instance's credentials. A relayed
-  call is the head as read and its body whole (an exchange's is at most
-  64 KiB), one per `CRED` stream, so the placer runs the broker's own
-  per-call path unchanged, with its guards and bounds; the worker never
+  call is the head as read and its body as streamed, one per `CRED`
+  stream, so the placer runs the broker's own per-call path unchanged,
+  with its guards and bounds; the worker never
   holds a flow, a verifier or a real token, and sees only what the
   sandbox gets. The worker routes the rewritten URL, since only the
   instance's host knows where the user last attached, and the URL holds
@@ -685,10 +686,59 @@ phantoms go back to the worker in `CRED`'s `state`.
   the placer opening the page itself (it can't tell where the user last
   attached, and a delivery from it would fail the receiver's own-attach
   check); keeping the worker's connection open after a relayed call (its
-  answer's framing would have to be read on the worker for a rare call).
+  answer's framing would have to be read and rewritten on the worker; a
+  relayed call costs the tool a new connection to its own host's broker,
+  not to the upstream).
 - Code: `broker::placed`, `broker::serve::Service::relay`,
   `broker::serve::Service::serve_placed`, `serve::fleet::cred_call`,
   `open::prepare`, `broker::logins::on_authorize`
+
+## Placed calls split on the worker
+
+A placed instance's worker decides its calls but those needing the
+home: it runs policy's steps up to the phantom (the instance's record,
+the claim, the guards, the strict path, the leak checks), the same steps
+a local instance's call runs, on the head alone. A call with a
+`granted` claim's phantom in one of its inject slots goes to the placer
+over `CRED`'s `call`, which decides it from the start as its own
+instance's: its credential, its copy of the claim, the repo and org
+fences, its asks. A call without the phantom in a slot goes from the
+worker uninjected (a phantom elsewhere goes as is, never swapped, as
+locally), and under a `none` claim a call with it in a slot is refused
+there, naming a login on the placer. The worker reads no home of its own
+for such a claim, ever. The placer's refusals name their commands as
+its own (`on the member that placed this sandbox`). A sandbox holds at
+most a fixed number of `CRED` streams at once, and each end bounds a
+body's total reading time.
+
+- Why: what the worker can decide without a home is exactly what a
+  local broker decides before reading one, so one policy definition
+  serves both and the rules can't drift; the phantom in an inject slot
+  is the line a credential needs crossing, so every such call is the
+  placer's or refused and none reaches an upstream unswapped from the
+  worker (a phantom elsewhere was never swapped, locally either);
+  calls without it (public reads, package installs) don't wait on a
+  placer that may sleep. A call the worker sends wrongly is decided
+  again on the placer, one it keeps wrongly goes with no credential. The
+  body streams over `CRED` instead of being read whole, since a push or
+  an upload has no bound the worker could hold, and the tool's `Expect:
+  100-continue` reaches the placer, whose policy decides whether a body
+  is wanted, so a refused push is never sent. A stream relayed for a
+  sandbox is a link's, shared with every other placed instance, so a
+  sandbox gets a cap of them and a slow body a total deadline (counting
+  reading time only, as an ask's hold may be long); a command in a
+  placer's refusal runs where the user's home is, not in the sandbox's
+  host.
+- Rejected: sending every call carrying a placed instance's phantom to
+  the placer whatever its state (a `none` claim's refusal would need the
+  placer up to be said); deciding the fences on the worker (the repo
+  fence's ids and the org fence's slugs resolve with the credential, which
+  only the placer holds); reading a GraphQL or presence body on the
+  worker for policy (the placer reads it again, and a placed claim's
+  call is the placer's whatever it holds).
+- Code: `broker::policy::on_placer`, `broker::policy::read_sources`,
+  `broker::serve::Service::request`, `broker::serve::Service::relay`,
+  `broker::placed::send_body`, `serve::fleet::cred_call::claim_upstream`
 
 ## Device login only from a sandbox
 

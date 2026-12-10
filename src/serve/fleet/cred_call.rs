@@ -1,12 +1,13 @@
 //! `CRED`'s `call` and `open` ops (docs/architecture/daemon/fleet.md,
-//! *CRED*): a placed instance's brokered logins, served by the member that
-//! placed it, where the user and the credentials are.
+//! *CRED*): a placed instance's brokered logins and credentialed calls,
+//! served by the member that placed it, where the user and the credentials
+//! are.
 //!
-//! - **`call`** ([`CallFields`]: the upstream): one request to a claim's auth
-//!   upstream, relayed by the worker's broker (`broker::placed`). The placer
-//!   answers `{"ok":true}`, its broker serves the request that follows on
-//!   the stream (`Service::serve_placed`) against [`Placed`], records built
-//!   from its settled placements ([`record`]), and closes it.
+//! - **`call`** ([`CallFields`]: the upstream): one request to an upstream
+//!   of a claim, relayed by the worker's broker (`broker::placed`). The
+//!   placer answers `{"ok":true}`, its broker serves the request that
+//!   follows on the stream (`Service::serve_placed`) against [`Placed`],
+//!   records built from its settled placements ([`record`]), and closes it.
 //! - **`open`** ([`OpenFields`]: the URL): an authorize URL the instance
 //!   opens. The placer records the flow and rewrites the URL
 //!   (`open::broker_login` over the placement's claims) and answers it in an
@@ -15,14 +16,13 @@
 //!
 //! The placer trusts only the stream's proven member key, which must be the
 //! placement's `machine`'s in the membership log, and the id it minted,
-//! once settled ([`authorize`]); a `call`'s upstream must be an auth
-//! upstream of a claim the placement keeps ([`auth_upstream`]). Before its
+//! once settled ([`authorize`]); a `call`'s upstream must be an upstream of
+//! an intercept claim the placement keeps ([`claim_upstream`]). Before its
 //! broker is up it answers both ops retryable ([`NO_BROKER`]), which the
 //! worker takes as a placer down. The worker's ends are [`relay`] and
 //! [`open_on_placer`].
 
 use std::io::Write;
-use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -47,7 +47,7 @@ use crate::state::Instance;
 /// The `call` request's fields, beside `op` and `placement`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallFields {
-    /// The host the call goes to: an auth upstream of one of the placement's claims.
+    /// The host the call goes to: an upstream of one of the placement's claims.
     pub upstream: String,
 }
 
@@ -180,12 +180,12 @@ pub fn authorize<'a>(
     Ok(entry)
 }
 
-pub fn auth_upstream(entry: &Entry, upstream: &str) -> bool {
+pub fn claim_upstream(entry: &Entry, upstream: &str) -> bool {
     entry
         .claims
         .iter()
         .filter_map(|c| claim::from_canonical(&c.claim).ok())
-        .any(|(_, p)| p.mode == Mode::Intercept && p.upstreams.iter().any(|u| u.host == upstream && u.auth))
+        .any(|(_, p)| p.mode == Mode::Intercept && p.upstreams.iter().any(|u| u.host == upstream))
 }
 
 pub struct Placed {
@@ -236,8 +236,8 @@ pub fn call(at: &Placer, key: &PublicKey, key_of: impl Fn(&str) -> Option<Public
     let CallFields { upstream } = fields_of(request)?;
     let entries = placements::load(at.placements).map_err(|e| format!("{e:#}"))?;
     let entry = authorize(&entries, &request.placement, key, key_of)?;
-    if !auth_upstream(entry, &upstream) {
-        return Err(format!("`{}` is no auth upstream of the claims `{}` keeps", crate::open::printable(&upstream), entry.id));
+    if !claim_upstream(entry, &upstream) {
+        return Err(format!("`{}` is no upstream of the claims `{}` keeps", crate::open::printable(&upstream), entry.id));
     }
     Ok((Placed::new(at.placements, entry), upstream))
 }
@@ -305,11 +305,11 @@ fn placer_of(data: &Path, inst: &Instance) -> Result<(String, String), String> {
 }
 
 pub fn relay(data: PathBuf, socket_dir: PathBuf) -> placed::Relay {
-    Arc::new(move |inst, upstream, bytes| {
+    Arc::new(move |inst, upstream| {
         let (member, placement) = placer_of(&data, inst).map_err(Unrelayed::Unreachable)?;
         let stream = cred::open(&socket_dir, &member).map_err(|e| Unrelayed::Unreachable(format!("{e:#}")))?;
         let request = CallFields { upstream: upstream.to_string() }.request(&placement);
-        let answer = cred::request_with(&stream, &request, bytes)
+        let answer = cred::request(&stream, &request)
             .map_err(|e| Unrelayed::Unreachable(format!("the member `{member}` didn't take the call: {e:#}")))?;
         if !answer.ok {
             let why = answer.why.unwrap_or_else(|| "no reason given".into());
@@ -318,7 +318,6 @@ pub fn relay(data: PathBuf, socket_dir: PathBuf) -> placed::Relay {
                 false => Unrelayed::Refused(why),
             });
         }
-        let _ = stream.shutdown(Shutdown::Write);
         Ok(stream)
     })
 }

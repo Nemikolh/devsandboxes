@@ -33,10 +33,14 @@
 //! switched WebSocket's at its open.
 //!
 //! A placed instance's request to a claim's auth upstream, but a `pass`
-//! probe, is relayed whole to the member that placed it ([`placed`]),
-//! whose broker serves it ([`Service::serve_placed`]) on records built from
-//! its placements ([`At::Placed`]) in place of `state.toml`'s, so the login's
-//! flow, exchange, ask and store are that member's.
+//! probe, and a call policy sends to the member that placed it
+//! ([`Action::Relay`]: its phantom under a `granted` claim) are relayed to
+//! that member before any body is read for policy, the body streamed
+//! ([`placed`]), and that member's broker serves it
+//! ([`Service::serve_placed`]) on records built from its placements
+//! ([`At::Placed`]) in place of `state.toml`'s, so the credential, the
+//! fences, the login's flow, exchange, ask and store are that member's.
+//! Every other call of a placed instance is decided and sent here.
 //!
 //! A drain ([`Broker::drain`], the daemon's lame duck) closes every
 //! connection waiting between requests; a request in flight is answered
@@ -152,6 +156,8 @@ pub struct Service {
     logins: Arc<Logins>,
     lulls: Mutex<Lulls>,
     max_session: std::time::Duration,
+    relays: placed::Slots,
+    max_relays: usize,
 }
 
 struct Lull<'a> {
@@ -179,13 +185,15 @@ struct Lulls {
 enum Wire {
     Plain(UnixStream),
     Tls(Box<StreamOwned<ServerConnection, UnixStream>>),
+    Placed(UnixStream, Option<placed::Budget>),
 }
 
 impl Read for Wire {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Wire::Plain(s) => s.read(buf),
+            Wire::Plain(s) | Wire::Placed(s, None) => s.read(buf),
             Wire::Tls(s) => s.read(buf),
+            Wire::Placed(s, Some(budget)) => budget.read(s, || (&*s).read(buf)),
         }
     }
 }
@@ -193,23 +201,36 @@ impl Read for Wire {
 impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Wire::Plain(s) => s.write(buf),
+            Wire::Plain(s) | Wire::Placed(s, _) => s.write(buf),
             Wire::Tls(s) => s.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Wire::Plain(s) => s.flush(),
+            Wire::Plain(s) | Wire::Placed(s, _) => s.flush(),
             Wire::Tls(s) => s.flush(),
         }
     }
 }
 
 impl Wire {
+    fn socket(&self) -> &UnixStream {
+        match self {
+            Wire::Plain(s) | Wire::Placed(s, _) => s,
+            Wire::Tls(s) => &s.sock,
+        }
+    }
+
+    fn arm(&mut self) {
+        if let Wire::Placed(_, budget @ None) = self {
+            *budget = Some(placed::Budget::new(placed::BODY_DEADLINE, Some(placed::PLACER_WAIT)));
+        }
+    }
+
     fn tls(&mut self) -> Option<(&mut ServerConnection, &mut UnixStream)> {
         match self {
-            Wire::Plain(_) => None,
+            Wire::Plain(_) | Wire::Placed(..) => None,
             Wire::Tls(s) => Some((&mut s.conn, &mut s.sock)),
         }
     }
@@ -267,6 +288,8 @@ impl Service {
             popups: Mutex::default(),
             lulls: Mutex::default(),
             max_session: websocket::MAX_SESSION,
+            relays: placed::Slots::default(),
+            max_relays: placed::MAX_RELAYS_PER_INSTANCE,
         })
     }
 
@@ -339,6 +362,12 @@ impl Service {
     #[cfg(test)]
     pub fn with_max_session(mut self, max: std::time::Duration) -> Service {
         self.max_session = max;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_max_relays(mut self, max: usize) -> Service {
+        self.max_relays = max;
         self
     }
 
@@ -516,6 +545,7 @@ impl Service {
         let read = self.read_head(conn, matches!(header, ProxyHeader::Intercept { .. }));
         let state = self.load(at);
         let own = state.as_ref().ok().and_then(|s| instance_claim(s, caller, header));
+        let placed_claim = state.as_ref().ok().is_some_and(|s| placed_claim(s, caller, header));
         let auth = own.as_ref().is_some_and(|c| policy::is_auth_host(c, header));
         let shape = match auth {
             true => Some(Shape::Oauth {}),
@@ -532,6 +562,7 @@ impl Service {
                 return Ok(false);
             }
         };
+        conn.get_mut().arm();
         line.method = head.method.clone();
         line.route = route::path_only(head.target.path()).to_string();
         let upgrades = |c: &claim::Pinned| !auth && route::upgrades(c, &head.method, head.target.path());
@@ -570,20 +601,37 @@ impl Service {
         match at {
             At::Local => {
                 let placed = state.instances.get(&caller.instance).filter(|i| i.instance_id == caller.instance_id);
-                if let Some(inst) = placed.filter(|i| relayed && i.placement.is_some()) {
-                    return self.relay(header, &head, inst, conn, &mut line);
+                if let Some(inst) = placed.filter(|_| relayed && placed_claim) {
+                    if matches!(head.framing, Framing::Length(n) if n > exchange::MAX_BODY) {
+                        let r = Refusal::new(413, "refused", format!("a body over {} bytes to an auth host", exchange::MAX_BODY));
+                        self.refuse(conn.get_mut(), &r, shape.as_ref(), true, &mut line)?;
+                        return Ok(false);
+                    }
+                    return self.relay(header, &head, inst, conn, &mut line, shape.as_ref(), placed::LOGIN);
                 }
             }
-            At::Placed(_) if !relayed => {
-                let r = Refusal::new(400, "refused", "only a placed instance's requests to its claims' auth hosts come to the member that placed it");
-                self.refuse(conn.get_mut(), &r, shape.as_ref(), close_after_refusal, &mut line)?;
-                return Ok(!close_after_refusal);
+            At::Placed(_) => {
+                let not_yet = |what: &str| {
+                    Refusal::refused(format!("{what} with the credential of the member that placed this sandbox: {}", crate::NOT_SUPPORTED_YET))
+                };
+                let refused = if auth && !relayed {
+                    Some(Refusal::new(400, "refused", "a pass probe of a claim's auth host goes from the placed instance's worker, never from the member that placed it"))
+                } else if head.websocket {
+                    Some(not_yet("a WebSocket session"))
+                } else if !auth && route::lfs_batch(&head.method, head.target.path()) {
+                    Some(not_yet("an LFS batch"))
+                } else {
+                    None
+                };
+                if let Some(r) = refused {
+                    self.refuse(conn.get_mut(), &r, shape.as_ref(), close_after_refusal, &mut line)?;
+                    return Ok(!close_after_refusal);
+                }
             }
-            At::Placed(_) => {}
         }
 
         let mut batch = None;
-        if !auth && route::lfs_batch(&head.method, head.target.path()) {
+        if !auth && !placed_claim && route::lfs_batch(&head.method, head.target.path()) {
             match batch_body(&head, conn)? {
                 Ok(read) => batch = Some(read),
                 Err((r, close)) => {
@@ -595,7 +643,7 @@ impl Service {
         let mut gql = None;
         let mut marked = None;
         let mut json = None;
-        let own = own.filter(|_| !auth);
+        let own = own.filter(|_| !auth && !placed_claim);
         let path = head.target.path();
         if route::graphql(&head.method, path) && own.as_ref().is_some_and(|c| c.graphql()) {
             let to_api = match header {
@@ -653,7 +701,7 @@ impl Service {
         let org_https = self.upstream.as_ref().ok().map(|upstream| self.org_https(upstream, &token));
         let org_live = org_https.as_ref().map(|t| orgs::Live { cache: &self.orgs, transport: t, now: Instance::now() });
         let grants = Grants::new(&self.asks);
-        let files = Files { data: &self.data, github: live, orgs: org_live, grants: &grants };
+        let files = Files { data: &self.data, github: live, orgs: org_live, grants: &grants, placement: matches!(at, At::Placed(_)) };
         let mut outcome = policy::decide(&call, &state, &files);
         while let Action::Ask(ask) = &outcome.action {
             let ask = ask.clone();
@@ -665,7 +713,10 @@ impl Service {
                     grants.allow(ask.key);
                     policy::decide(&call, &state, &files)
                 }
-                Err(r) => policy::Outcome { action: Action::Refuse(r), context: outcome.context },
+                Err(r) => {
+                    let on_placer = outcome.context.on_placer;
+                    policy::Outcome { action: Action::Refuse(policy::on_placer_todo(r, on_placer)), context: outcome.context }
+                }
             };
         }
         let pre = batch.map(|(body, _)| body).or(gql.map(|(body, _)| body)).or(json.map(|(body, _)| body));
@@ -710,6 +761,20 @@ impl Service {
             }
             Action::Ask(_) => unreachable!("a held call is decided again until it isn't an ask"),
             Action::Exchange(x) => self.exchange(at, caller, &head, &x, &state, &cx, conn, &mut line),
+            Action::Relay => {
+                let Some(inst) = state.instances.get(&caller.instance).filter(|i| i.instance_id == caller.instance_id) else {
+                    unreachable!("policy relays only a call of a recorded instance")
+                };
+                if head.websocket {
+                    let r = Refusal::refused(format!(
+                        "a WebSocket session with the credential of the member that placed this sandbox: {}",
+                        crate::NOT_SUPPORTED_YET
+                    ));
+                    self.refuse(conn.get_mut(), &r, cx.shape.as_ref(), true, &mut line)?;
+                    return Ok(false);
+                }
+                self.relay(header, &head, inst, conn, &mut line, cx.shape.as_ref(), placed::CREDENTIALED)
+            }
             Action::Inject(inj) => {
                 let (pre, introspection) = match (&inj.read_fence, marked) {
                     (None, _) => (pre, None),
@@ -751,7 +816,7 @@ impl Service {
                         self.forward(&head, header, via, &cx, pre, conn, &mut line)
                     }
                     Err(f) => {
-                        let r = failure_refusal(f, &inj.credential, cx.scope.clone());
+                        let r = policy::on_placer_todo(failure_refusal(f, &inj.credential, cx.scope.clone()), cx.on_placer);
                         self.refuse(conn.get_mut(), &r, cx.shape.as_ref(), close_after_refusal, &mut line)?;
                         Ok(!close_after_refusal)
                     }
@@ -854,6 +919,7 @@ impl Service {
             Ok(Redeemed::Provider(status, out)) => (status, out),
             Err(r) => {
                 let r = Refusal { credential: r.credential.or_else(|| cx.credential.clone()), scope: cx.scope.clone(), ..r };
+                let r = policy::on_placer_todo(r, cx.on_placer);
                 if line.request.is_none() {
                     line.request = r.request.clone();
                 }
@@ -1358,7 +1424,7 @@ impl Service {
                 ))
                 .todo(policy::repos_todo(repo, kind)),
             };
-            let r = Refusal { credential: cx.credential.clone(), scope: cx.scope.clone(), ..why };
+            let r = policy::on_placer_todo(Refusal { credential: cx.credential.clone(), scope: cx.scope.clone(), ..why }, cx.on_placer);
             self.refuse(w, &r, cx.shape.as_ref(), !keep, line)?;
             return Ok(keep);
         }
@@ -1374,7 +1440,7 @@ impl Service {
             let answered = format!("`{upstream_host}` answered 401 to credential `{}`", inj.credential);
             let (new, held) = match (renewed, &held) {
                 (Err(f), _) => {
-                    let r = failure_refusal(f, &inj.credential, cx.scope.clone());
+                    let r = policy::on_placer_todo(failure_refusal(f, &inj.credential, cx.scope.clone()), cx.on_placer);
                     self.refuse(w, &r, cx.shape.as_ref(), !keep, line)?;
                     return Ok(keep);
                 }
@@ -1638,90 +1704,91 @@ impl Service {
             scope: cx.scope.clone(),
             ..Refusal::refused(why).todo(format!("devsandbox login {}", inj.credential))
         };
+        let r = policy::on_placer_todo(r, cx.on_placer);
         self.refuse(w, &r, cx.shape.as_ref(), !keep, line)?;
         Ok(keep)
     }
 }
 
 impl Service {
-    fn relay(&self, header: &ProxyHeader, head: &RequestHead, inst: &Instance, conn: &mut Conn, line: &mut Line) -> io::Result<bool> {
-        let shape = Some(Shape::Oauth {});
-        let ProxyHeader::Intercept { host, port } = header else { unreachable!("only an intercepted host is an auth host") };
+    #[allow(clippy::too_many_arguments, reason = "the request, its record and connection, and how a refusal reads")]
+    fn relay(
+        &self,
+        header: &ProxyHeader,
+        head: &RequestHead,
+        inst: &Instance,
+        conn: &mut Conn,
+        line: &mut Line,
+        shape: Option<&Shape>,
+        what: &str,
+    ) -> io::Result<bool> {
+        let ProxyHeader::Intercept { host, port } = header else { unreachable!("only an intercepted call is relayed") };
         line.incarnation = inst.incarnation.clone();
         line.kind = policy::intercept_claim(inst, host, *port).map(|c| c.kind.clone());
-        let body = match relay_body(head, conn)? {
-            Ok(body) => body,
-            Err((r, close)) => {
-                self.refuse(conn.get_mut(), &r, shape.as_ref(), close, line)?;
-                return Ok(!close);
-            }
-        };
-        let keep = head.keep_alive() && !self.draining();
-        let unreached = |why: String| Refusal {
-            retry_after_secs: Some(placed::RETRY_AFTER_SECS),
-            ..Refusal::new(503, "error", format!("{why}: a login goes through the member that placed this sandbox"))
+        let close = placed::has_body(head.framing) || !head.keep_alive() || self.draining();
+        let retry = |r: Refusal| Refusal { retry_after_secs: Some(placed::RETRY_AFTER_SECS), ..r };
+        let unreached =
+            |why: String| retry(Refusal::new(503, "error", format!("{why}: {what} goes through the member that placed this sandbox")));
+        let relayed = placed::head(head);
+        if let Err(why) = placed::fits(&relayed) {
+            self.refuse(conn.get_mut(), &Refusal::new(431, "refused", why), shape, close, line)?;
+            return Ok(!close);
+        }
+        let Some(_slot) = self.relays.take(&inst.instance_id, self.max_relays) else {
+            let why = format!(
+                "this sandbox already has {} calls in flight to the member that placed it: send it again once one ends",
+                self.max_relays
+            );
+            self.refuse(conn.get_mut(), &retry(Refusal::new(503, "refused", why)), shape, close, line)?;
+            return Ok(!close);
         };
         let sent = match &self.relay {
-            Some(relay) => relay(inst, host, &placed::request(head, &body)),
+            Some(relay) => relay(inst, host),
             None => Err(Unrelayed::Unreachable("this daemon reaches no fleet member".into())),
         };
-        let mut stream = match sent {
+        let stream = match sent {
             Ok(stream) => stream,
             Err(Unrelayed::Unreachable(why)) => {
-                self.refuse(conn.get_mut(), &unreached(why), shape.as_ref(), !keep, line)?;
-                return Ok(keep);
+                self.refuse(conn.get_mut(), &unreached(why), shape, close, line)?;
+                return Ok(!close);
             }
             Err(Unrelayed::Refused(why)) => {
                 let r = Refusal::refused(format!("the member that placed this sandbox refused the call: {why}"));
-                self.refuse(conn.get_mut(), &r, shape.as_ref(), !keep, line)?;
-                return Ok(keep);
+                self.refuse(conn.get_mut(), &r, shape, close, line)?;
+                return Ok(!close);
             }
         };
         let _ = stream.set_read_timeout(Some(placed::ANSWER_WAIT));
-        let mut first = Vec::new();
-        let mut buf = vec![0u8; 16 * 1024];
-        let copied = loop {
-            let n = match stream.read(&mut buf) {
-                Ok(0) => break Ok(()),
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => break Err(e),
-            };
-            if first.len() < 12 {
-                first.extend_from_slice(&buf[..n.min(12 - first.len())]);
+        let _ = stream.set_write_timeout(Some(placed::ANSWER_WAIT));
+        match relayed_call(head, &relayed, &stream, conn) {
+            Relayed::Answered { status, cut } => {
+                line.verdict = "relayed".into();
+                line.status = status;
+                line.reason = Some(match cut {
+                    None => "answered by the member that placed this sandbox".to_string(),
+                    Some(e) => format!("the answer of the member that placed this sandbox was cut: {e}"),
+                });
+                self.audit.write(line);
             }
-            if let Err(e) = conn.get_mut().write_all(&buf[..n]) {
-                break Err(e);
+            Relayed::Unanswered(why) => self.refuse(conn.get_mut(), &unreached(why), shape, true, line)?,
+            Relayed::Refused(r) => self.refuse(conn.get_mut(), &r, shape, true, line)?,
+            Relayed::Sandbox(e) => {
+                line.verdict = "error".into();
+                line.reason = Some(format!("the sandbox's end of the call failed: {e}"));
+                self.audit.write(line);
             }
-        };
-        if first.is_empty() {
-            let why = match copied {
-                Ok(()) => "the member that placed this sandbox closed the call unanswered".to_string(),
-                Err(e) => format!("the member that placed this sandbox didn't answer the call: {e}"),
-            };
-            self.refuse(conn.get_mut(), &unreached(why), shape.as_ref(), true, line)?;
-            return Ok(false);
         }
-        line.verdict = "relayed".into();
-        line.status = placed::status_of(&first).unwrap_or_default();
-        line.reason = Some(match &copied {
-            Ok(()) => "answered by the member that placed this sandbox".to_string(),
-            Err(e) => format!("the answer of the member that placed this sandbox was cut: {e}"),
-        });
-        self.audit.write(line);
         Ok(false)
     }
 
     pub fn serve_placed(&self, placement: &dyn Placement, upstream: &str, stream: UnixStream) {
         let _ = stream.set_read_timeout(Some(placed::PLACER_WAIT));
-        let _ = stream.set_write_timeout(Some(placed::PLACER_WAIT));
+        let _ = stream.set_write_timeout(Some(placed::BODY_DEADLINE));
         let header = ProxyHeader::Intercept { host: upstream.to_string(), port: 443 };
-        let mut conn = BufReader::new(Wire::Plain(stream));
+        let mut conn = BufReader::new(Wire::Placed(stream, None));
         let _ = self.request(At::Placed(placement), placement.caller(), &header, &mut conn);
         let _ = conn.get_mut().flush();
-        if let Wire::Plain(s) = conn.get_ref() {
-            let _ = s.shutdown(std::net::Shutdown::Write);
-        }
+        let _ = conn.get_ref().socket().shutdown(std::net::Shutdown::Write);
         let _ = io::copy(&mut (&mut conn).take(placed::DRAIN_LIMIT), &mut io::sink());
     }
 
@@ -1870,6 +1937,90 @@ impl Service {
         self.audit.write(line);
         result
     }
+}
+
+enum Relayed {
+    Answered { status: u16, cut: Option<io::Error> },
+    Unanswered(String),
+    Refused(Refusal),
+    Sandbox(io::Error),
+}
+
+fn relayed_call(head: &RequestHead, relayed: &[u8], stream: &UnixStream, conn: &mut Conn) -> Relayed {
+    let mut answer = BufReader::new(stream);
+    if let Err(e) = (&*stream).write_all(relayed) {
+        return Relayed::Unanswered(format!("the member that placed this sandbox didn't take the call: {e}"));
+    }
+    let body = placed::has_body(head.framing);
+    let mut first = Vec::new();
+    if body && head.expect_continue {
+        match head::read_raw_head(&mut answer) {
+            Ok(Some(interim)) if placed::status_of(&interim) == Some(100) => {
+                let w = conn.get_mut();
+                if let Err(e) = w.write_all(&interim).and_then(|()| w.flush()) {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return Relayed::Sandbox(e);
+                }
+            }
+            Ok(Some(answered)) => first = answered,
+            Ok(None) => return Relayed::Unanswered("the member that placed this sandbox closed the call unanswered".into()),
+            Err(e) => return Relayed::Unanswered(format!("the member that placed this sandbox didn't answer the call: {e}")),
+        }
+    }
+    let mut cut = None;
+    if body && first.is_empty() {
+        let socket = match conn.get_ref().socket().try_clone() {
+            Ok(socket) => socket,
+            Err(e) => return Relayed::Sandbox(e),
+        };
+        let mut reader = BodyReader::new(&mut *conn, head.framing);
+        let mut bounded = placed::Bounded::new(&mut reader, socket, placed::Budget::new(placed::BODY_DEADLINE, None));
+        match placed::send_body(&mut bounded, head.framing, &mut &*stream) {
+            Ok(()) => {}
+            Err(placed::Cut::Placer(e)) => cut = Some(e),
+            Err(placed::Cut::Body(e)) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                if placed::spent(&e) {
+                    let why = format!("the request's body took over {} s to arrive", placed::BODY_DEADLINE.as_secs());
+                    return Relayed::Refused(Refusal::new(408, "refused", why));
+                }
+                return match super::refusal(&e) {
+                    Some(why) => Relayed::Refused(Refusal::new(why.status(), "refused", why.to_string())),
+                    None => Relayed::Sandbox(e),
+                };
+            }
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut status = first.clone();
+    let mut copied = match first.is_empty() {
+        true => Ok(()),
+        false => conn.get_mut().write_all(&first),
+    };
+    let mut buf = vec![0u8; 16 * 1024];
+    while copied.is_ok() {
+        let n = match answer.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                copied = Err(e);
+                break;
+            }
+        };
+        if status.len() < 12 {
+            status.extend_from_slice(&buf[..n.min(12 - status.len())]);
+        }
+        copied = conn.get_mut().write_all(&buf[..n]);
+    }
+    if status.is_empty() {
+        return Relayed::Unanswered(match (copied, cut) {
+            (_, Some(e)) => format!("the member that placed this sandbox cut the call while it was sent: {e}"),
+            (Ok(()), None) => "the member that placed this sandbox closed the call unanswered".to_string(),
+            (Err(e), None) => format!("the member that placed this sandbox didn't answer the call: {e}"),
+        });
+    }
+    Relayed::Answered { status: placed::status_of(&status).unwrap_or_default(), cut: copied.err() }
 }
 
 const PLAIN_FIELDS: &[&str] = &["accept", "content-type"];
@@ -2039,14 +2190,22 @@ impl Fetch for Dial<'_> {
     }
 }
 
-fn instance_claim(state: &State, caller: &Caller, header: &ProxyHeader) -> Option<claim::Pinned> {
+fn held_claim<'s>(state: &'s State, caller: &Caller, header: &ProxyHeader) -> Option<&'s instance::InstanceClaim> {
     let inst = state.instances.get(&caller.instance).filter(|i| i.instance_id == caller.instance_id)?;
-    let c = match header {
-        ProxyHeader::BaseUrl { listener, .. } => instance::by_port(&inst.claims, *listener)?.0,
-        ProxyHeader::Intercept { host, port } => policy::intercept_claim(inst, host, *port)?,
-        ProxyHeader::Lfs { .. } => return None,
-    };
-    Some(claim::from_canonical(&c.claim).ok()?.1)
+    match header {
+        ProxyHeader::BaseUrl { listener, .. } => Some(instance::by_port(&inst.claims, *listener)?.0),
+        ProxyHeader::Intercept { host, port } => policy::intercept_claim(inst, host, *port),
+        ProxyHeader::Lfs { .. } => None,
+    }
+}
+
+fn placed_claim(state: &State, caller: &Caller, header: &ProxyHeader) -> bool {
+    let inst = state.instances.get(&caller.instance).filter(|i| i.instance_id == caller.instance_id);
+    inst.zip(held_claim(state, caller, header)).is_some_and(|(i, c)| policy::placed(i, c).is_some())
+}
+
+fn instance_claim(state: &State, caller: &Caller, header: &ProxyHeader) -> Option<claim::Pinned> {
+    Some(claim::from_canonical(&held_claim(state, caller, header)?.claim).ok()?.1)
 }
 
 type BatchBody = Result<(Vec<u8>, route::LfsOp), (Refusal, bool)>;
@@ -2076,27 +2235,6 @@ fn batch_body(head: &RequestHead, conn: &mut Conn) -> io::Result<BatchBody> {
         Ok(op) => Ok(Ok((body, op))),
         Err(why) => Ok(Err((Refusal::new(400, "refused", why), !head.keep_alive()))),
     }
-}
-
-fn relay_body(head: &RequestHead, conn: &mut Conn) -> io::Result<Result<Vec<u8>, (Refusal, bool)>> {
-    let too_large = || Refusal::new(413, "refused", format!("a body over {} bytes to an auth host", exchange::MAX_BODY));
-    if matches!(head.framing, Framing::Length(n) if n > exchange::MAX_BODY) {
-        return Ok(Err((too_large(), true)));
-    }
-    if head.expect_continue && !matches!(head.framing, Framing::Empty | Framing::Length(0)) {
-        conn.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-        conn.get_mut().flush()?;
-    }
-    let mut body = Vec::new();
-    let mut reader = BodyReader::new(&mut *conn, head.framing);
-    if let Err(e) = (&mut reader).take(exchange::MAX_BODY + 1).read_to_end(&mut body) {
-        let Some(why) = super::refusal(&e) else { return Err(e) };
-        return Ok(Err((Refusal::new(why.status(), "refused", why.to_string()), true)));
-    }
-    if body.len() as u64 > exchange::MAX_BODY {
-        return Ok(Err((too_large(), true)));
-    }
-    Ok(Ok(body))
 }
 
 type GraphqlBody = Result<(Vec<u8>, graphql::Operation, Option<graphql::MarkedBody>), (Refusal, bool)>;
@@ -2611,6 +2749,7 @@ struct Files<'a> {
     github: Option<github::Live<'a>>,
     orgs: Option<orgs::Live<'a>>,
     grants: &'a Grants<'a>,
+    placement: bool,
 }
 
 impl Sources for Files<'_> {
@@ -2648,6 +2787,10 @@ impl Sources for Files<'_> {
 
     fn secret(&self, name: &str) -> Result<Option<Record>> {
         Store::in_data(self.data).get(name)
+    }
+
+    fn for_placement(&self) -> bool {
+        self.placement
     }
 }
 

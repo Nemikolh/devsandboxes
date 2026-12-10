@@ -65,11 +65,13 @@ pub struct Timeouts {
     pub idle: Duration,
 }
 
+pub const IDLE: Duration = Duration::from_secs(300);
+
 impl Default for Timeouts {
     fn default() -> Self {
         Timeouts {
             connect: Duration::from_secs(10),
-            idle: Duration::from_secs(300),
+            idle: IDLE,
         }
     }
 }

@@ -65,10 +65,11 @@ is frozen: no new work on it.
   instance's: on the member that placed it), under per-sandbox policy.
   Built locally: sentry (with its org fence), gh and git, and permission
   requests for asked scopes and `presence` calls; a placed instance's
-  claims wired and its logins served by the member that placed it. Next:
-  the rest of `CRED` for placed instances, its credentialed calls (step
-  1; then the live config drops its gh and sentry mounts), presence on
-  git pushes (step 2).
+  claims wired, its logins and credentialed calls served by the member
+  that placed it. Next: the rest of `CRED` for placed instances, its
+  WebSockets, LFS transfers and `devsbd access wait` (step 1; then the
+  live config drops its gh and sentry mounts), presence on git pushes
+  (step 2).
   → [plan](plans/active/credentials.md)
 - **credentials**: npm's registry with no feature. Wired in every
   sandbox with JS tooling, created by this release or later, unless the
@@ -765,10 +766,16 @@ is frozen: no new work on it.
   running container only at its next `start`. On an instance placed by
   another member, claims are wired and checked by the member that placed
   it over `CRED` (each `granted` or `none`), and its brokered logins
-  (exchanges, refreshes, device logins, authorize opens) are served
-  there, but calls needing the credential aren't relayed yet: the
-  worker's broker refuses them whatever state the placer last sent
-  ([credentials](plans/active/credentials.md) step 1). A wiring sent again from the worker's daemon that the placer refuses
+  (exchanges, refreshes, device logins, authorize opens) and its calls
+  carrying a `granted` claim's phantom are served there, but a WebSocket
+  session or an LFS batch with that credential is refused as not
+  supported yet, and `devsbd access wait` doesn't reach the placer's
+  asks ([credentials](plans/active/credentials.md) step 1). A call
+  relayed there closes its connection to the worker's broker after its
+  answer. Its kept *this instance* answers on the placer are forgotten
+  only with its placement entry (a failed run, an `rm` typed on the
+  placer): an instance removed on the worker, or left pending, keeps
+  its entry and its answers there. A wiring sent again from the worker's daemon that the placer refuses
   (an unapproved version) leaves every claim `none` until a `rebuild`,
   even once approved there. Its base-URL claims, and
   every claim of one whose run carries no placement id, are skipped with
@@ -796,8 +803,7 @@ is frozen: no new work on it.
   is never dropped, not even by `access forget`: a repo deleted and
   re-created under its name stays outside its entry. A pinned repo
   renamed again is called by its previous name until the cached answer
-  expires (1 h). A placed instance gets no
-  fence, as its credentialed calls aren't relayed to the member that placed it (step 1). Pushes in the fence get no branch
+  expires (1 h). Pushes in the fence get no branch
   or tag rules (not planned: GitHub's branch protection binds every
   client), and a push refused for its scope or fence is a `403` at
   `info/refs` with the reason as text, never a per-ref `report-status`.
