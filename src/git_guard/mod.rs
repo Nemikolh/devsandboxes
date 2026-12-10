@@ -1,11 +1,14 @@
 //! The git guard (docs/architecture/instances/mounts-and-state.md, *Git
 //! guard*): a sandbox binds the user's checkout read-write, `.git`
 //! included, so code in it can plant what the user's own git on the host
-//! runs, or point it at another repo. At `run`, `start`, `stop` and `rm` the
-//! guard checks every checkout an instance binds and sets aside what the
-//! record of its first `run` doesn't hold, putting back the last good copy
-//! where one is kept; a `core.hooksPath` moves into the sandbox's own git
-//! config instead ([`hooks`]).
+//! runs, or point it at another repo. At `run`, `start`, `stop` and `rm`, and
+//! on the daemon's watch ([`watch_pass`], `serve::guard`), the guard checks
+//! every checkout an instance binds and sets aside what the record of its
+//! first `run` doesn't hold, putting back the last good copy where one is
+//! kept; a `core.hooksPath` moves into the sandbox's own git config instead
+//! ([`hooks`]). A watch pass also returns what it read, for the watch to
+//! watch, and skips check 8 and check 9's enclosing-repo part unless an index
+//! changed; the commands' passes always run both.
 //!
 //! Best effort: an error warns and never fails the command, and only the
 //! paths [`checks`] lists are closed. The record (`git-guard.toml`) is
@@ -30,6 +33,7 @@ use crate::state::{Instance, State};
 mod acts;
 mod checks;
 mod fs;
+mod held;
 pub(crate) mod hooks;
 pub(crate) mod keep;
 mod lookup;
@@ -37,8 +41,10 @@ mod record;
 
 #[cfg(test)]
 pub(crate) use acts::Manifest;
-pub(crate) use checks::Flag;
-use checks::Scope;
+pub(crate) use acts::Acted;
+pub(crate) use checks::{Flag, Watch};
+use checks::{Scope, Watching};
+pub(crate) use held::Held;
 use lookup::Networks;
 use record::{key, Base, Record};
 
@@ -155,13 +161,21 @@ fn binders_from(
     let state = state.ok()?;
     let running: Option<Vec<String>> =
         list().ok().map(|rows| rows.into_iter().filter(|r| r.is_running()).map(|r| r.name).collect());
-    let binding = state
+    Some(binding(acting, &state, running.as_deref(), binds_of))
+}
+
+fn binding(
+    acting: &str,
+    state: &State,
+    running: Option<&[String]>,
+    binds_of: impl Fn(&Instance) -> Vec<(PathBuf, bool)>,
+) -> Vec<(PathBuf, bool)> {
+    state
         .instances
         .iter()
-        .filter(|(key, i)| key.as_str() != acting && running.as_ref().is_none_or(|r| r.contains(&i.container)))
+        .filter(|(key, i)| key.as_str() != acting && running.is_none_or(|r| r.contains(&i.container)))
         .flat_map(|(_, i)| binds_of(i))
-        .collect();
-    Some(binding)
+        .collect()
 }
 
 fn paths() -> Result<(PathBuf, PathBuf)> {
@@ -208,6 +222,50 @@ pub(crate) fn guard_instance(key: &str, inst: &Instance) {
     let props = resolved.as_ref().map(|r| &r.properties);
     let github = Github::of(&inst.github_repos, props.and_then(|p| p.access.as_ref()), inst.profile.as_deref());
     guard(key, &binds_with(inst, props), &github, hooks::of_instance(inst).as_ref());
+}
+
+pub(crate) fn binds_checkout(inst: &Instance) -> bool {
+    let mut bases = std::iter::once(&inst.base_folder).chain(inst.folders.iter().map(|f| &f.base));
+    bases.any(|base| base.is_absolute() && base.join(".git").symlink_metadata().is_ok())
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Guarded {
+    pub tells: Vec<String>,
+    pub acted: Vec<Acted>,
+    pub watch: Watch,
+}
+
+pub(crate) fn watch_pass(
+    key: &str,
+    state: &State,
+    running: &[String],
+    held: &mut Held,
+    deep: bool,
+    stop: &dyn Fn() -> bool,
+) -> Guarded {
+    let Some(inst) = state.instances.get(key) else { return Guarded::default() };
+    let resolved = inst.config_dir.as_deref().and_then(|dir| Config::load(dir).and_then(|c| c.resolve_sandbox(&inst.sandbox)).ok());
+    let props = resolved.as_ref().map(|r| &r.properties);
+    let github = Github::of(&inst.github_repos, props.and_then(|p| p.access.as_ref()), inst.profile.as_deref());
+    let own = binds_with(inst, props);
+    for base in own.iter().filter_map(|b| b.base.canonicalize().ok()) {
+        held.hold(&base);
+    }
+    let others = match own.iter().any(|b| b.off) {
+        true => binding(key, state, Some(running), |i| binds(i).into_iter().map(|b| (b.base.to_path_buf(), b.off)).collect()),
+        false => Vec::new(),
+    };
+    let now = Instance::now();
+    let sandbox = hooks::of_instance(inst);
+    let watching = Watching { held, deep, stop };
+    match paths() {
+        Ok((record, dir)) => {
+            let net = networks(&record, &github, now);
+            guard_core(&record, &dir, key, &own, Some(&others), now, fs::PASS_BUDGET, &*net, sandbox.as_ref(), Some(watching))
+        }
+        Err(e) => Guarded { tells: vec![format!("git guard: {e:#}")], ..Guarded::default() },
+    }
 }
 
 pub(crate) struct After {
@@ -329,6 +387,20 @@ fn add_bind(scope: &mut Scope, base: &Path, worktree: Option<&Path>) {
 }
 
 #[cfg(test)]
+pub(crate) fn record_for_tests(record: &Path, binds: &[Bind]) -> Vec<String> {
+    record_at(record, binds, 1).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn watch_pass_at(record: &Path, dir: &Path, instance: &str, binds: &[Bind], held: &mut Held, deep: bool) -> Guarded {
+    for base in binds.iter().filter_map(|b| b.base.canonicalize().ok()) {
+        held.hold(&base);
+    }
+    let watching = Some(Watching { held, deep, stop: &|| false });
+    guard_core(record, dir, instance, binds, Some(&[]), 3, fs::PASS_BUDGET, &lookup::Offline::default(), None, watching)
+}
+
+#[cfg(test)]
 fn guard_at(record: &Path, dir: &Path, instance: &str, binds: &[Bind], now: u64) -> Vec<String> {
     guard_among(record, dir, instance, binds, Some(&[]), now, &lookup::Offline::default())
 }
@@ -358,10 +430,31 @@ fn guard_within(
     net: &dyn Networks,
     sandbox: Option<&hooks::Sandbox>,
 ) -> Vec<String> {
-    let acted = Record::update_at(record, |record| {
-        let (scopes, mut tells) = scopes(binds, record);
+    guard_core(record, dir, instance, binds, others, now, reads, net, sandbox, None).tells
+}
+
+#[allow(clippy::too_many_arguments, reason = "the guard's inputs, each injected by its tests")]
+fn guard_core(
+    record: &Path,
+    dir: &Path,
+    instance: &str,
+    binds: &[Bind],
+    others: Option<&[(PathBuf, bool)]>,
+    now: u64,
+    reads: u64,
+    net: &dyn Networks,
+    sandbox: Option<&hooks::Sandbox>,
+    watching: Option<Watching>,
+) -> Guarded {
+    let guarded = Record::update_at(record, |record| {
+        let (scopes, tells) = scopes(binds, record);
+        let mut out = Guarded { tells, ..Guarded::default() };
         for (scope, off) in &scopes {
+            if watching.is_some_and(|w| w.stopping()) {
+                break;
+            }
             if *off && others_off(record, &scope.common, others) {
+                out.watch.extend(Watch::roots(scope));
                 continue;
             }
             let held = if scope.absent { &record.absent } else { &record.checkouts };
@@ -376,24 +469,27 @@ fn guard_within(
                 budget: &copies,
                 net,
                 sandbox,
+                held: watching.map(|w| w.held),
             };
-            let pass = checks::pass_moving(scope, held, &fs::Budget::new(reads), net, false, sandbox);
+            let mut pass = checks::pass_moving(scope, held, &fs::Budget::new(reads), net, false, sandbox, watching);
             let later = pass.deferred;
-            let mut told = acts::apply(&ctx, scope, pass);
-            if later {
-                let pass = checks::pass_moving(scope, held, &fs::Budget::new(reads), net, true, sandbox);
-                for tell in acts::apply(&ctx, scope, pass) {
+            out.watch.extend(std::mem::take(&mut pass.watch));
+            let mut told = acts::apply_noting(&ctx, scope, pass, &mut out.acted);
+            if later && !watching.is_some_and(|w| w.stopping()) {
+                let mut pass = checks::pass_moving(scope, held, &fs::Budget::new(reads), net, true, sandbox, watching);
+                out.watch.extend(std::mem::take(&mut pass.watch));
+                for tell in acts::apply_noting(&ctx, scope, pass, &mut out.acted) {
                     if !told.contains(&tell) {
                         told.push(tell);
                     }
                 }
             }
-            tells.extend(told);
+            out.tells.extend(told);
         }
-        tells.extend(net.save().map(|why| format!("git guard: {why}")));
-        tells
+        out.tells.extend(net.save().map(|why| format!("git guard: {why}")));
+        out
     });
-    acted.unwrap_or_else(|e| vec![format!("git guard: {e:#}")])
+    guarded.unwrap_or_else(|e| Guarded { tells: vec![format!("git guard: {e:#}")], ..Guarded::default() })
 }
 
 fn checkout_name(common: &Path) -> String {

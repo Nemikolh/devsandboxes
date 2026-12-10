@@ -40,7 +40,8 @@ instance. Mechanism: [mounts and state](mounts-and-state.md#host-git).
 
 What a sandbox plants in a bound checkout's `.git` for the user's own git
 (a key `host_git` refuses, a hook, a pointer, a changed included file) is
-set aside at `run`, `start`, `stop` and `rm`, never deleted (left in place,
+set aside at `run`, `start`, `stop` and `rm`, and moments after a write
+while the daemon runs (its watch), never deleted (left in place,
 told, when too big to copy), and the last good copy put back where one is kept; what the record of the folder's
 first `run` holds stays. Hooks the sandbox sets stay in it: its hook
 files land in its own dir bound over `.git/hooks`, and a `core.hooksPath`
@@ -287,6 +288,44 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   recorded: `host_git` refuses any other value with no set-aside item to
   keep, so a URL the guard would pass by its network is set aside instead,
   and the two never disagree.
+- Why file events, not the daemon's host poll: the poll's 5 s (60 s with
+  a live event stream) is slower than the `git status` a user runs right
+  after a sandbox wrote; inotify (kqueue on macOS) on what the last pass
+  read wakes a pass within `DEBOUNCE`. The set is what the pass read, so
+  a check that reads a new path watches it with no second list to keep
+  in step. A bound checkout holds the daemon (`expects_host`) so the
+  watch runs while its sandbox does. Rejected: the guard on the poll's
+  tick; a watch per tracked dir.
+- Why check 8 and check 9's enclosing-repo part run only at the commands and
+  on an index change: they look in every tracked dir, and a watch on each
+  would exhaust inotify's per-user watches on a big repo; the tracked
+  dirs only come from the index, so a sandbox adding one writes the index,
+  and that event asks for the part. Rejected: those checks on every watch
+  pass (an `lstat` of every tracked dir each time the sandbox writes
+  `.git`).
+- Why the watch holds the root `.git` open: a dir swapped for the git dir
+  (`mv .git .git2 && git init`) passes every check of the new dir, and
+  the commands can't tell it from the recorded one; the held fd names the
+  original wherever it was renamed, so the pass sets the new one aside
+  and moves the held one back, but only from under the same bound root
+  and never through a symlink or over a path that exists again. A held
+  dir that no longer exists makes no swap finding: the dir there may be
+  the user's re-clone, and there's nothing to put back.
+- Why past its cap an instance falls back to the commands, not a partial
+  watch: a set cut short would miss writes with no sign of it; told once,
+  the user knows the commands are what guard it. A pass that panics rests
+  its instance the same way, so one bug neither stops the others' watch
+  nor loops.
+- Why a bound root is watched only for the names the checks read there:
+  the work tree is where editors, builds and logs write all day, and a
+  pass per save would run `ls-files` and lookups for nothing. Rejected:
+  every write under the root.
+- Why the watch acts at most `MAX_WATCH_ACTS` times per `ACTS_WINDOW` for
+  an instance: a sandbox planting the same path in a loop would otherwise
+  pile set-aside items into the data dir and notices onto the desktop;
+  past the cap the commands still act, uncapped, and the user is told once
+  which path keeps coming back. Rejected: a cap on the commands too (a
+  `run` would leave a planted path live).
 - Rejected: a warning alone (the next `git status` acts before it is
   read); read-only binds of `.git/config` (git renames its config into
   place, which fails over a mount point); telling writers apart
@@ -299,7 +338,8 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   `git_guard::record::Checkout`, `git_guard::fs::Tree`,
   `git_guard::keep::keep`, `git_guard::off`, `commands::run::git::recordable`,
   `git_guard::checks::urls`, `git_guard::lookup::Lookups`,
-  `broker::github::fetch_network`, `git_guard::hooks::Sandbox`
+  `broker::github::fetch_network`, `git_guard::hooks::Sandbox`,
+  `git_guard::watch_pass`, `git_guard::Held`, `serve::guard::Watcher`
 
 ## One working tree per instance
 

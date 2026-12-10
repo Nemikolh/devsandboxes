@@ -125,9 +125,11 @@ The daemon exits `IDLE_TIMEOUT` (10 min) after its last holder left
   TTY `exec` left open for days) holds nothing (`ConnEntry::holds`; any
   other request makes it a holder for good);
 - `forwards`: every live forward, ad-hoc or configured, whatever its state;
-- `live_instances`: running instances carrying a credential claim (the
-  broker serves them) or declaring `dispatcher` or `inbox = true`
-  (`host::expects_host`, `host::holds_host`), as of the last poll;
+- `live_instances`: running instances carrying a credential claim or
+  package cache hosts (the broker serves them), binding a checkout (the
+  git guard watches it, [host poll](host-poll.md#the-git-guard-watch)) or
+  declaring `dispatcher` or `inbox = true` (`host::expects_host`,
+  `host::holds_host`), as of the last poll;
 - `control`: in-flight control requests (`devsbd events --follow` streams
   included);
 - `verbs`: verb subprocesses not reaped (detached and adopted ones too)
@@ -152,7 +154,9 @@ listener and socket go, subscribers get `closing` (`reason`: `handoff`,
 `shutdown`, `idle`), the permission requests drain (`Registry::drain`:
 held calls and `access wait` answered `pending`,
 [broker](../credentials/broker.md#permission-requests)), the host poll
-stops and every bridge is quiesced (`Host::quiesce`: `Caps(0)`, so the
+stops, the git guard watch is told to stop (no pass starts after it, and a
+running one skips what is left of its reads), and every bridge is quiesced
+(`Host::quiesce`: `Caps(0)`, so the
 helper opens no new stream on it, and the broker drained;
 [bridges](../helper/bridges.md#a-draining-daemons-bridges)), connections
 drain up to `DRAIN_TIMEOUT` (5 s, `Shared::drain`), then the machine
@@ -163,7 +167,10 @@ still running then makes the process exit at once, cutting everything,
 with the start lock held until it has, so no successor runs a control op
 beside it (`drain: <n> state-writing control op(s) still running …` in
 `serve.log`). Otherwise the bridges carrying no open stream go
-(`Bridges::shed`), the autostart and update threads are joined (`Host`
+(`Bridges::shed`), the git guard watch is waited on up to its
+`JOIN_WAIT` (3 s; a pass still running then is left behind, its guard
+serialized with a successor's by the record's lock, and cut if the process
+ends first), the autostart and update threads are joined (`Host`
 dropped), then the start lock: a successor can start now, and never
 overlaps this one's forward ports, links, poll, publisher or control
 writes. Attach-only connections are cut and never waited on.

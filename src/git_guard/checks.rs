@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::fs::{spent, Budget, Kind, Tree, MAX_ITEM, PASS_BUDGET, SPENT};
+use super::held::Held;
 use super::hooks::{Sandbox, KEY};
 use super::lookup::{Networks, Offline};
 use super::record::{key, Base, Checkout};
@@ -122,6 +123,8 @@ const UNPARSABLE: &str = "cannot parse it";
 
 pub(crate) const MOVE_BACK: &str = "the recorded .git directory can't be put back: move it back by hand";
 
+pub(crate) const SWAPPED: &str = "a directory other than the git dir it was";
+
 pub(crate) const WAITS: &str = "its git dir has findings that make reading it unsafe, so it is read once those are set aside";
 
 pub(crate) const INDEX_HINT: &str = "until `git reset` rebuilds it from HEAD your git shows every file deleted and untracked, \
@@ -173,6 +176,69 @@ pub(crate) struct Pass {
     pub urls: urls::Context,
     pub moves: Vec<(PathBuf, String)>,
     pub into: BTreeMap<PathBuf, PathBuf>,
+    pub watch: Watch,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Watch {
+    pub dirs: BTreeSet<PathBuf>,
+    pub named: BTreeMap<PathBuf, BTreeSet<std::ffi::OsString>>,
+    pub files: BTreeSet<PathBuf>,
+    pub indexes: BTreeSet<PathBuf>,
+}
+
+pub(crate) const ROOT_NAMES: &[&str] = &[".git"];
+
+pub(crate) const ABSENT_ROOT_NAMES: &[&str] = &[".git", "HEAD", "objects", "refs", "commondir"];
+
+impl Watch {
+    pub(crate) fn extend(&mut self, other: Watch) {
+        self.dirs.extend(other.dirs);
+        for (dir, names) in other.named {
+            self.named.entry(dir).or_default().extend(names);
+        }
+        self.files.extend(other.files);
+        self.indexes.extend(other.indexes);
+    }
+
+    pub(crate) fn roots(scope: &Scope) -> Watch {
+        let mut watch = Watch::default();
+        for root in &scope.roots {
+            match (scope.absent, *root == scope.common) {
+                (true, _) => watch.name(root, ABSENT_ROOT_NAMES),
+                (false, true) => drop(watch.dirs.insert(root.clone())),
+                (false, false) => watch.name(root, ROOT_NAMES),
+            }
+        }
+        watch
+    }
+
+    fn name(&mut self, dir: &Path, names: &[&str]) {
+        self.named.entry(dir.to_path_buf()).or_default().extend(names.iter().map(std::ffi::OsString::from));
+    }
+
+    fn within(self, roots: &[PathBuf]) -> Watch {
+        let under = |p: &PathBuf| roots.iter().any(|r| p.starts_with(r));
+        Watch {
+            dirs: self.dirs.into_iter().filter(under).collect(),
+            named: self.named.into_iter().filter(|(d, _)| under(d)).collect(),
+            files: self.files.into_iter().filter(under).collect(),
+            indexes: self.indexes.into_iter().filter(under).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Watching<'a> {
+    pub held: &'a Held,
+    pub deep: bool,
+    pub stop: &'a dyn Fn() -> bool,
+}
+
+impl Watching<'_> {
+    pub(crate) fn stopping(&self) -> bool {
+        (self.stop)()
+    }
 }
 
 const MAX_INCLUDE_DEPTH: usize = 10;
@@ -186,7 +252,7 @@ pub(crate) fn pass(scope: &Scope, record: &Checkout) -> Pass {
 
 #[cfg(test)]
 pub(crate) fn pass_within(scope: &Scope, record: &Checkout, budget: &Budget, net: &dyn Networks, asking: bool) -> Pass {
-    pass_moving(scope, record, budget, net, asking, None)
+    pass_moving(scope, record, budget, net, asking, None, None)
 }
 
 pub(crate) fn pass_moving(
@@ -196,13 +262,15 @@ pub(crate) fn pass_moving(
     net: &dyn Networks,
     asking: bool,
     sandbox: Option<&Sandbox>,
+    watching: Option<Watching>,
 ) -> Pass {
     match scope.absent {
-        true => run_absent(scope, record, budget, false),
-        false => run(scope, record, budget, false, net, asking, sandbox),
+        true => run_absent(scope, record, budget, false, watching),
+        false => run(scope, record, budget, false, net, asking, sandbox, watching),
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "a pass's inputs: what it checks, against what, and who asks")]
 fn run(
     scope: &Scope,
     record: &Checkout,
@@ -211,10 +279,12 @@ fn run(
     net: &dyn Networks,
     asking: bool,
     sandbox: Option<&Sandbox>,
+    watching: Option<Watching>,
 ) -> Pass {
     let mut c = Collect::new(scope, record, budget, recording, net);
     c.ctx.asking = asking;
     c.sandbox = sandbox;
+    c.watching(watching);
     if !c.roots() {
         let common = &scope.common;
         c.gitdirs.insert(common.clone());
@@ -253,16 +323,33 @@ fn run(
         for sub in c.submodules.clone() {
             c.legacy_remotes(&sub);
         }
-        c.urls();
+        if !c.stopping() {
+            c.urls();
+        }
     }
     c.finish()
 }
 
-fn run_absent(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool) -> Pass {
+fn run_absent(scope: &Scope, record: &Checkout, budget: &Budget, recording: bool, watching: Option<Watching>) -> Pass {
     let offline = Offline::default();
     let mut c = Collect::new(scope, record, budget, recording, &offline);
+    c.watching(watching);
     c.absent_root(&scope.common);
     c.finish()
+}
+
+impl<'a> Collect<'a> {
+    fn watching(&mut self, watching: Option<Watching<'a>>) {
+        if let Some(w) = watching {
+            self.deep = w.deep;
+            self.held = Some(w.held);
+            self.stop = Some(w.stop);
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.is_some_and(|stop| stop())
+    }
 }
 
 impl Collect<'_> {
@@ -283,8 +370,15 @@ impl Collect<'_> {
             bound_values,
             moves,
             into,
+            watch,
+            gitdirs,
             ..
         } = self;
+        let mut watch = watch.into_inner();
+        watch.extend(Watch::roots(scope));
+        watch.dirs.extend(gitdirs);
+        watch.dirs.extend(submodules.iter().cloned());
+        let watch = watch.within(&scope.roots);
         for item in items.values_mut() {
             item.config = match configs.contains(&item.path) {
                 false => ConfigFile::Not,
@@ -319,7 +413,7 @@ impl Collect<'_> {
             warnings.push(format!("`{value}` is under a path a sandbox writes, so it never passes, recorded or kept"));
         }
         let clean = seen.into_iter().filter(|(path, ..)| !items.contains_key(path) && !unsettled.contains(path)).collect();
-        Pass { items: items.into_values().collect(), clean, warnings, deferred, urls: ctx, moves: moves.into_iter().collect(), into }
+        Pass { items: items.into_values().collect(), clean, warnings, deferred, urls: ctx, moves: moves.into_iter().collect(), into, watch }
     }
 }
 
@@ -365,7 +459,7 @@ pub(crate) fn rederive(
 pub(crate) fn first_record(scope: &Scope, bases: BTreeMap<String, Base>, now: u64) -> Checkout {
     let mut record = Checkout { recorded_at: now, bases, ..Checkout::default() };
     for _ in 0..=MAX_INCLUDE_DEPTH + MAX_MODULES_DEPTH + 1 {
-        if !record.hold(&run(scope, &record, &Budget::new(PASS_BUDGET), true, &Offline::default(), false, None).items) {
+        if !record.hold(&run(scope, &record, &Budget::new(PASS_BUDGET), true, &Offline::default(), false, None, None).items) {
             break;
         }
     }
@@ -374,7 +468,7 @@ pub(crate) fn first_record(scope: &Scope, bases: BTreeMap<String, Base>, now: u6
 
 pub(crate) fn first_absent(scope: &Scope, now: u64) -> Checkout {
     let mut record = Checkout { recorded_at: now, ..Checkout::default() };
-    record.hold(&run_absent(scope, &record, &Budget::new(PASS_BUDGET), true).items);
+    record.hold(&run_absent(scope, &record, &Budget::new(PASS_BUDGET), true, None).items);
     record
 }
 
@@ -404,6 +498,10 @@ struct Collect<'a> {
     sandbox: Option<&'a Sandbox>,
     moves: BTreeMap<PathBuf, String>,
     into: BTreeMap<PathBuf, PathBuf>,
+    deep: bool,
+    held: Option<&'a Held>,
+    stop: Option<&'a dyn Fn() -> bool>,
+    watch: std::cell::RefCell<Watch>,
 }
 
 impl<'a> Collect<'a> {
@@ -434,7 +532,19 @@ impl<'a> Collect<'a> {
             sandbox: None,
             moves: BTreeMap::new(),
             into: BTreeMap::new(),
+            deep: true,
+            held: None,
+            stop: None,
+            watch: std::cell::RefCell::default(),
         }
+    }
+
+    fn watch_dir(&self, dir: &Path) {
+        self.watch.borrow_mut().dirs.insert(dir.to_path_buf());
+    }
+
+    fn watch_named(&self, dir: &Path) {
+        self.watch.borrow_mut().name(dir, ROOT_NAMES);
     }
 
     fn flag(&mut self, path: &Path, flag: Flag, back: Back) {
@@ -464,6 +574,7 @@ impl<'a> Collect<'a> {
     }
 
     fn read(&self, path: &Path, cap: u64) -> std::io::Result<(Vec<u8>, u32)> {
+        self.watch.borrow_mut().files.insert(path.to_path_buf());
         self.tree.read(path, cap)
     }
 
@@ -488,6 +599,7 @@ impl<'a> Collect<'a> {
                 None => String::new(),
             };
             let flag = match (kind, &recorded.gitfile) {
+                (Kind::Dir, None) if self.held.is_some_and(|h| h.swapped(base)) => Some(self.odd(&dotgit, SWAPPED)),
                 (Kind::Dir, None) => None,
                 (Kind::File, Some(content)) if current().trim() == content.trim() => None,
                 (Kind::File, Some(_)) => Some(Flag::Gitfile { content: current().trim().into(), why: "not the recorded gitfile".into() }),
@@ -917,6 +1029,7 @@ impl<'a> Collect<'a> {
     }
 
     fn list(&mut self, dir: &Path) -> Vec<PathBuf> {
+        self.watch_dir(dir);
         match self.tree.list(dir) {
             Ok(paths) => paths,
             Err(e) => {

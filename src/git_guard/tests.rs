@@ -215,6 +215,90 @@ fn a_swapped_root_git_dir_is_set_aside_and_never_recorded_as_the_checkout() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn the_watch_puts_back_the_git_dir_it_holds_open_when_a_dir_or_a_gitfile_is_swapped_in() {
+    let root = temp("guard-held");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    git_in(&base, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+    let mine = std::fs::read_to_string(git.join("refs/heads/main")).unwrap();
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let mut held = Held::default();
+    let pass = |held: &mut Held| no_waits(watch_pass_at(&d.record, &d.dir, "web", &binds, held, false).tells);
+    assert!(pass(&mut held).is_empty());
+
+    std::fs::rename(&git, base.join(".git2")).unwrap();
+    init(&base);
+    let tells = pass(&mut held);
+    assert!(tells.len() == 1 && tells[0].contains(checks::SWAPPED), "{tells:?}");
+    assert!(tells[0].contains(&format!("put back the git dir it was, moved back from `{}`", base.join(".git2").display())), "{tells:?}");
+    assert_eq!(std::fs::read_to_string(git.join("refs/heads/main")).unwrap(), mine, "the original is back");
+    assert!(!base.join(".git2").exists());
+    assert!(pass(&mut held).is_empty(), "nothing left");
+
+    std::fs::rename(&git, base.join(".git2")).unwrap();
+    std::fs::write(base.join(".git"), "gitdir: .git2\n").unwrap();
+    let tells = pass(&mut held);
+    assert!(tells.len() == 1 && tells[0].contains("a gitfile where .git was a directory") && tells[0].contains("moved back from"), "{tells:?}");
+    assert_eq!(std::fs::read_to_string(git.join("refs/heads/main")).unwrap(), mine);
+
+    std::fs::rename(&git, root.join("outside")).unwrap();
+    let tells = pass(&mut held);
+    assert!(tells.len() == 1 && tells[0].contains(".git is missing") && tells[0].contains(checks::MOVE_BACK), "outside the bound root: told as today: {tells:?}");
+    assert!(root.join("outside/HEAD").exists() && !base.join(".git").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_dir_swapped_for_the_git_dir_is_no_finding_without_a_held_one() {
+    let root = temp("guard-unheld");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    std::fs::rename(&git, base.join(".git2")).unwrap();
+    init(&base);
+    assert_eq!(checked_at(&d.record, &d.dir, "web", &binds, 3), Vec::<String>::new(), "the commands can't tell one dir from another");
+    let mut held = Held::default();
+    let tells = watch_pass_at(&d.record, &d.dir, "web", &binds, &mut held, false).tells;
+    assert!(no_waits(tells).is_empty(), "held once the watch arms: the dir there then is the one it holds");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_watch_pass_reports_what_to_watch_and_reads_tracked_dirs_only_when_deep() {
+    let root = temp("guard-deep");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    std::fs::create_dir_all(base.join("src")).unwrap();
+    std::fs::write(base.join("src/a"), "a").unwrap();
+    git_in(&base, &["add", "src/a"]);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let mut held = Held::default();
+    let g = watch_pass_at(&d.record, &d.dir, "web", &binds, &mut held, false);
+    let base = base.canonicalize().unwrap();
+    for dir in [&git, &git.join("hooks")] {
+        assert!(g.watch.dirs.contains(dir), "{dir:?} in {:?}", g.watch.dirs);
+    }
+    assert!(!g.watch.dirs.contains(&base), "the work tree root is watched by name only");
+    assert_eq!(g.watch.named.get(&base), Some(&[std::ffi::OsString::from(".git")].into()));
+    assert!(g.watch.files.contains(&git.join("config")), "{:?}", g.watch.files);
+    assert_eq!(g.watch.indexes, std::collections::BTreeSet::from([git.join("index")]));
+
+    std::fs::create_dir_all(base.join("src/.git")).unwrap();
+    let shallow = no_waits(watch_pass_at(&d.record, &d.dir, "web", &binds, &mut held, false).tells);
+    assert!(shallow.is_empty(), "check 8 waits for an index change: {shallow:?}");
+    let deep = no_waits(watch_pass_at(&d.record, &d.dir, "web", &binds, &mut held, true).tells);
+    assert!(deep.len() == 1 && deep[0].contains("a .git in a tracked dir"), "{deep:?}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn a_missing_recorded_git_is_told_with_nothing_set_aside() {
     let root = temp("guard-missing");
@@ -427,7 +511,7 @@ fn a_config_rewritten_between_the_check_and_the_move_lists_what_was_taken() {
     git_in(&base, &["config", "core.sshCommand", "pwn"]);
 
     let copies = fs::Budget::new(fs::COPY_BUDGET);
-    let ctx = acts::Ctx { record: &held, dir: &d.dir.join(checkout_name(&git)), instance: "web", now: 3, budget: &copies, net: &lookup::Offline::default(), sandbox: None };
+    let ctx = acts::Ctx { record: &held, dir: &d.dir.join(checkout_name(&git)), instance: "web", now: 3, budget: &copies, net: &lookup::Offline::default(), sandbox: None, held: None };
     let tells = no_waits(acts::apply(&ctx, &scope, pass));
     assert!(tells.len() == 1 && tells[0].contains("core.sshcommand = pwn") && tells[0].contains("core.fsmonitor"), "{tells:?}");
     let (_, m) = &set_aside(&d, &git)[0];

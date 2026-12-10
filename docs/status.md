@@ -50,7 +50,9 @@ limitation means editing this file in the same commit.
   `guard keep <id>`, `git-guard = false`) and `host_git` passing what the
   record holds in classes (a) to (c); the sandbox's own hooks dir bound
   over each git dir's `hooks/`, and a `core.hooksPath` moved into its own
-  git config. Next: the daemon's watch.
+  git config; the daemon's watch (inotify, kqueue on macOS), acting
+  moments after a sandbox writes, told by a desktop notice, putting back
+  a swapped root `.git` it holds open. Next: the rest of step 1.
   → [plan](plans/active/git-guard.md); [mounts](architecture/instances/mounts-and-state.md#git-guard)
 
 
@@ -422,11 +424,29 @@ is frozen: no new work on it.
   so far it sets aside what `host_git` refuses, hooks, worktree,
   submodule and gitlink pointers, URLs and remotes outside the fence's
   fork networks, changed included files, nested git
-  dirs and an index git can't read only at `run`, `start`,
-  `stop` and `rm`, so a planted path stays live for your git until the
-  next of those; a `.git` dir swapped for another dir (`mv .git .git-x
-  && git init`) isn't seen until the daemon's watch; a checkout bound
-  before the guard existed is recorded, whatever a sandbox wrote there,
+  dirs and an index git can't read moments after a sandbox writes them
+  while the daemon runs (a planted path stays live for your git for the
+  watch's debounce, `DEBOUNCE`, 200 ms, and the pass), and with the
+  daemon down, off unix (no daemon), for an instance past its watch cap
+  (`MAX_INOTIFY_WATCHES`, 1024; on macOS `MAX_KQUEUE_WATCHES`, 256) or
+  once the system's watches run out, and for one whose watch pass
+  panicked (told once, until it next starts), only at `run`, `start`,
+  `stop` and `rm`; a sandbox planting again and again is acted on by the
+  watch `MAX_WATCH_ACTS` (20) times per 10 minutes, then only by those
+  commands for the rest of the window; on macOS kqueue names no entry,
+  so any change in a bound root runs a pass; nested git
+  dirs in tracked dirs (check 8) and under a bound folder inside a repo
+  (check 9's enclosing part) only at those commands and when an index
+  changes; the watch doesn't watch `refs/`, `logs/` or `objects/`, so a
+  symlink planted there waits for any other write the watch sees or the
+  next command; turning `git-guard = false` back on takes effect at the
+  next write under a watched root or the next command; an instance
+  binding no `.git` (a folder inside a repo) is watched only once one
+  appears there, at the host poll's next pass; a `.git` dir swapped for
+  another dir (`mv .git .git-x && git init`) is only seen by the watch,
+  and only while the dir it held open at its arm still exists (swapped
+  while the daemon was down, the swapped-in dir is the one it holds); a
+  checkout bound before the guard existed is recorded, whatever a sandbox wrote there,
   at its next `run` or `rebuild`, and
   left alone until then, and so is one whose first record failed (a
   warning at that `run`); a bound folder with no `.git` at its first
@@ -440,9 +460,10 @@ is frozen: no new work on it.
   checked, until a later pass reads it, and one held back by a finding
   in its git dir waits until that is set aside; an item too big to copy
   to the data dir's filesystem is left in place, told at each pass. A
-  swapped root `.git` dir is set aside but the
-  moved git dir isn't put back: you move it back by hand, until the
-  daemon's watch holds it open. A URL GitHub doesn't answer about
+  swapped root `.git` is set aside, and the git dir the watch holds open
+  moved back only while it is under the same bound folder; moved
+  elsewhere, or with no watch (the commands), you move it back by hand.
+  The macOS kqueue layer is untested. A URL GitHub doesn't answer about
   (offline, rate-limited, past the checkout's hourly lookup cap, a
   private repo the instance's credential can't see) is set aside until
   `guard keep`; off unix no URL is looked up, so
@@ -452,8 +473,7 @@ is frozen: no new work on it.
   is); `.lfsconfig`, tracked so never set aside, whose `lfs.pushurl` or
   `remote.*.lfspushurl` makes your `git lfs push` upload to the endpoint
   it names; and `.gitmodules`, whose URL `git submodule update --init`
-  fetches before the guard sees it in your config. It will also act
-  moments after the write while the daemon runs, and a newly found path
+  fetches before the guard sees it in your config. A newly found path
   is one more check. Hooks the sandbox sets stay in it (a manager's
   `.git/hooks` shims in the instance's own hooks dir bound over
   `.git/hooks`, husky's `core.hooksPath` moved into the instance's own git

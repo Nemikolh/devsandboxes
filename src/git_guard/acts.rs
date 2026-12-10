@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use super::checks::{self, Back, ConfigFile, Flag, Item, Pass, Scope};
 use super::fs::{content_of, put_back_item, replace, set_aside_item, Budget, Content, Moved, Tree};
+use super::held::Held;
 use super::hooks::{is_hooks_path, with_hooks_path, Sandbox, KEY};
 use super::lookup::Networks;
-use super::record::Checkout;
+use super::record::{key, Checkout};
 use crate::commands::run::git;
 
 pub(crate) const MANIFEST: &str = "manifest.toml";
@@ -45,20 +46,41 @@ pub(crate) struct Ctx<'a> {
     pub budget: &'a Budget,
     pub net: &'a dyn Networks,
     pub sandbox: Option<&'a Sandbox>,
+    pub held: Option<&'a Held>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Acted {
+    pub id: Option<String>,
+    pub path: PathBuf,
+    pub moved: bool,
+    pub findings: Vec<String>,
+}
+
+#[cfg(test)]
 pub(crate) fn apply(ctx: &Ctx, scope: &Scope, pass: Pass) -> Vec<String> {
+    apply_noting(ctx, scope, pass, &mut Vec::new())
+}
+
+pub(crate) fn apply_noting(ctx: &Ctx, scope: &Scope, pass: Pass, acted: &mut Vec<Acted>) -> Vec<String> {
     let mut tells = Vec::new();
     for (file, _) in &pass.moves {
         match move_key(ctx, scope, file) {
-            Ok(Some(tell)) => tells.push(tell),
+            Ok(Some((tell, id, finding))) => {
+                tells.push(tell);
+                acted.push(Acted { id: Some(id), path: file.clone(), moved: true, findings: vec![finding] });
+            }
             Ok(None) => {}
             Err(e) => tells.push(format!("git guard: cannot move `core.hooksPath` out of `{}`: {e:#}", file.display())),
         }
     }
     for item in &pass.items {
         match act(ctx, scope, item, &pass.urls, pass.into.get(&item.path).map(PathBuf::as_path)) {
-            Ok(Some(tell)) => tells.push(tell),
+            Ok(Some((tell, id))) => {
+                tells.push(tell);
+                let findings = item.flags.iter().map(ToString::to_string).collect();
+                acted.push(Acted { id, path: item.path.clone(), moved: false, findings });
+            }
             Ok(None) => {}
             Err(e) => tells.push(format!("git guard: cannot set aside `{}`: {e:#}", item.path.display())),
         }
@@ -72,7 +94,7 @@ pub(crate) fn apply(ctx: &Ctx, scope: &Scope, pass: Pass) -> Vec<String> {
     tells
 }
 
-fn move_key(ctx: &Ctx, scope: &Scope, file: &Path) -> Result<Option<String>> {
+fn move_key(ctx: &Ctx, scope: &Scope, file: &Path) -> Result<Option<(String, String, String)>> {
     let sandbox = ctx.sandbox.context("the instance has no hooks dir")?;
     let (root, rel) = scope.root_of(file).context("outside the bound paths")?;
     let rel = rel.to_str().context("not a UTF-8 path")?;
@@ -116,10 +138,34 @@ fn move_key(ctx: &Ctx, scope: &Scope, file: &Path) -> Result<Option<String>> {
     };
     let text = toml::to_string_pretty(&manifest).context("cannot serialize the set-aside manifest")?;
     std::fs::write(dir.join(MANIFEST), text).with_context(|| format!("cannot write {}", dir.join(MANIFEST).display()))?;
-    Ok(Some(tell(&manifest, &dir)))
+    let finding = manifest.findings[0].to_string();
+    Ok(Some((tell(&manifest, &dir), id, finding)))
 }
 
-fn act(ctx: &Ctx, scope: &Scope, item: &Item, urls: &checks::Context, into: Option<&Path>) -> Result<Option<String>> {
+fn held_back(ctx: &Ctx, scope: &Scope, path: &Path) -> Option<String> {
+    let held = ctx.held?;
+    let base = scope.bases.iter().find(|b| b.join(".git") == path)?;
+    ctx.record.bases.get(&key(base)).filter(|b| b.gitfile.is_none())?;
+    let (root, _) = scope.root_of(path)?;
+    match held.put_back(base, &root) {
+        Ok(Some(back)) if back.atomic => Some(format!("the git dir it was, moved back from `{}`", back.from.display())),
+        Ok(Some(back)) => Some(format!(
+            "the git dir it was, moved back from `{}` (checked absent, then renamed: this filesystem has no rename \
+             that refuses an existing path, so an empty dir made in between would have been replaced)",
+            back.from.display()
+        )),
+        Ok(None) => None,
+        Err(e) => Some(format!("nothing: {e:#}")),
+    }
+}
+
+fn act(
+    ctx: &Ctx,
+    scope: &Scope,
+    item: &Item,
+    urls: &checks::Context,
+    into: Option<&Path>,
+) -> Result<Option<(String, Option<String>)>> {
     let (root, rel) = scope.root_of(&item.path).context("outside the bound paths")?;
     let rel = rel.to_str().context("not a UTF-8 path")?;
     let id = crate::broker::asks::fresh_id("G-").map_err(anyhow::Error::msg)?;
@@ -135,12 +181,15 @@ fn act(ctx: &Ctx, scope: &Scope, item: &Item, urls: &checks::Context, into: Opti
     if let Moved::Left(why) = &moved {
         let _ = std::fs::remove_dir(&dir);
         let findings: Vec<String> = item.flags.iter().map(ToString::to_string).collect();
-        return Ok(Some(format!(
-            "git guard: `{}` (instance `{}`, {}): {}; left in place: {why}",
-            item.path.display(),
-            ctx.instance,
-            crate::inbox::rfc3339(ctx.now),
-            findings.join("; "),
+        return Ok(Some((
+            format!(
+                "git guard: `{}` (instance `{}`, {}): {}; left in place: {why}",
+                item.path.display(),
+                ctx.instance,
+                crate::inbox::rfc3339(ctx.now),
+                findings.join("; "),
+            ),
+            None,
         )));
     }
     if moved == Moved::Gone {
@@ -154,15 +203,19 @@ fn act(ctx: &Ctx, scope: &Scope, item: &Item, urls: &checks::Context, into: Opti
                 Ok(false) => "nothing: the path exists again".into(),
                 Err(e) => format!("nothing: {e:#}"),
             },
-            _ => format!("nothing{}", item.hint.map(|h| format!(": {h}")).unwrap_or_default()),
+            _ => held_back(ctx, scope, &item.path)
+                .unwrap_or_else(|| format!("nothing{}", item.hint.map(|h| format!(": {h}")).unwrap_or_default())),
         };
         let findings: Vec<String> = item.flags.iter().map(ToString::to_string).collect();
-        return Ok(Some(format!(
-            "git guard: `{}` (instance `{}`, {}): {}; put back {put_back}",
-            item.path.display(),
-            ctx.instance,
-            crate::inbox::rfc3339(ctx.now),
-            findings.join("; "),
+        return Ok(Some((
+            format!(
+                "git guard: `{}` (instance `{}`, {}): {}; put back {put_back}",
+                item.path.display(),
+                ctx.instance,
+                crate::inbox::rfc3339(ctx.now),
+                findings.join("; "),
+            ),
+            None,
         )));
     }
     let taken = dir.join(ITEM);
@@ -185,9 +238,10 @@ fn act(ctx: &Ctx, scope: &Scope, item: &Item, urls: &checks::Context, into: Opti
     let replacement =
         source.and_then(|(bytes, mode)| stripped(bytes, &item.flags).map(|b| (b, mode))).filter(|(b, _)| Some(b) != taken_bytes.as_ref());
     let (put_back, put_back_hash) = match &replacement {
-        None => match item.hint {
-            Some(hint) => (format!("nothing: {hint}"), None),
-            None => ("nothing".to_string(), None),
+        None => match (held_back(ctx, scope, &item.path), item.hint) {
+            (Some(back), _) => (back, None),
+            (None, Some(hint)) => (format!("nothing: {hint}"), None),
+            (None, None) => ("nothing".to_string(), None),
         },
         Some((bytes, mode)) => match put_back_item(&root, rel, bytes, *mode) {
             Ok(true) => {
@@ -224,13 +278,14 @@ fn act(ctx: &Ctx, scope: &Scope, item: &Item, urls: &checks::Context, into: Opti
     std::fs::write(dir.join(MANIFEST), text).with_context(|| format!("cannot write {}", dir.join(MANIFEST).display()))?;
     let told = tell(&manifest, &dir);
     let (Some(gitdir), Some(sandbox), Some(Content::File(bytes, mode))) = (into, ctx.sandbox, &content) else {
-        return Ok(Some(told));
+        return Ok(Some((told, Some(id))));
     };
     let hook = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    Ok(Some(match sandbox.take_hook(gitdir, ctx.record, &hook, bytes, *mode) {
+    let told = match sandbox.take_hook(gitdir, ctx.record, &hook, bytes, *mode) {
         Ok(_) => format!("{told}; its git dir has no bind of the sandbox's own hooks dir yet, so it is copied there too and runs in the sandbox"),
         Err(e) => format!("{told}; cannot copy it into the sandbox's own hooks dir: {e:#}"),
-    }))
+    };
+    Ok(Some((told, Some(id))))
 }
 
 pub(crate) fn tell(m: &Manifest, dir: &Path) -> String {

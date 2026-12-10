@@ -692,6 +692,126 @@ fn names_upto(dir: RawFd, limit: usize) -> io::Result<(Vec<CString>, bool)> {
     listed.map(|more| (names, more))
 }
 
+pub(crate) fn hold_dir(path: &Path) -> io::Result<OwnedFd> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::open(path.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+pub(crate) fn fstat(fd: &OwnedFd) -> io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn fd_path(fd: &OwnedFd) -> io::Result<std::path::PathBuf> {
+    let path = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+    if !path.is_absolute() || path.as_os_str().as_bytes().ends_with(b" (deleted)") {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "removed"));
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn fd_path(fd: &OwnedFd) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    buf.truncate(len);
+    Ok(std::path::PathBuf::from(std::ffi::OsString::from_vec(buf)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+pub(crate) fn fd_path(_: &OwnedFd) -> io::Result<std::path::PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirMoved {
+    Moved,
+    Emulated,
+    Exists,
+}
+
+pub(crate) fn move_dir(root: &Path, from: &str, to: &str, st: &libc::stat) -> Result<DirMoved> {
+    let from = components(from)?;
+    let (from_leaf, from_parents) = from.split_last().expect("components is never empty");
+    let Some(from_dir) = walk(root, from_parents)? else { bail!("its parent directory is gone") };
+    match lstatat(from_dir.as_raw_fd(), from_leaf)? {
+        Some(now) if is(&now, libc::S_IFDIR) && now.st_dev == st.st_dev && now.st_ino == st.st_ino => {}
+        _ => bail!("`{}` is no longer that directory", joined(&from)),
+    }
+    let to = components(to)?;
+    let (to_leaf, to_parents) = to.split_last().expect("components is never empty");
+    let Some(to_dir) = walk(root, to_parents)? else { bail!("the parent directory of `{}` is gone", joined(&to)) };
+    let (from_fd, to_fd) = (from_dir.as_raw_fd(), to_dir.as_raw_fd());
+    let taken = |e: &io::Error| matches!(e.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY));
+    match rename_noreplace(from_fd, from_leaf, to_fd, to_leaf) {
+        Ok(()) => Ok(DirMoved::Moved),
+        Err(e) if taken(&e) => Ok(DirMoved::Exists),
+        Err(e) if NO_REPLACE_UNSUPPORTED.contains(&e.raw_os_error().unwrap_or(0)) => {
+            match rename_if_absent(from_fd, from_leaf, to_fd, to_leaf) {
+                Ok(()) => Ok(DirMoved::Emulated),
+                Err(e) if taken(&e) => Ok(DirMoved::Exists),
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+const NO_REPLACE_UNSUPPORTED: &[libc::c_int] = &[libc::EINVAL, libc::ENOSYS, libc::EPERM];
+
+#[cfg(target_os = "macos")]
+const NO_REPLACE_UNSUPPORTED: &[libc::c_int] = &[libc::EINVAL, libc::ENOTSUP];
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const NO_REPLACE_UNSUPPORTED: &[libc::c_int] = &[libc::ENOSYS];
+
+#[cfg(target_os = "linux")]
+fn rename_noreplace(from_dir: RawFd, from: &CString, to_dir: RawFd, to: &CString) -> io::Result<()> {
+    let flags = libc::RENAME_NOREPLACE;
+    let done = unsafe { libc::syscall(libc::SYS_renameat2, from_dir, from.as_ptr(), to_dir, to.as_ptr(), flags) };
+    if done == 0 {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
+}
+
+#[cfg(target_os = "macos")]
+fn rename_noreplace(from_dir: RawFd, from: &CString, to_dir: RawFd, to: &CString) -> io::Result<()> {
+    if unsafe { libc::renameatx_np(from_dir, from.as_ptr(), to_dir, to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_noreplace(_: RawFd, _: &CString, _: RawFd, _: &CString) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
+fn rename_if_absent(from_dir: RawFd, from: &CString, to_dir: RawFd, to: &CString) -> io::Result<()> {
+    if lstatat(to_dir, to)?.is_some() {
+        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+    }
+    if unsafe { libc::renameat(from_dir, from.as_ptr(), to_dir, to.as_ptr()) } == 0 {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
+}
+
 fn clear_errno() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe {
@@ -946,6 +1066,30 @@ mod tests {
         let again = names_in(dir.as_raw_fd()).unwrap();
         assert_eq!(first.len(), 4);
         assert_eq!(first, again);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn move_dir_moves_only_that_dir_and_never_over_a_path() {
+        let root = temp("move-dir");
+        let r = root.join("r");
+        std::fs::create_dir_all(r.join(".git2/refs")).unwrap();
+        let st = lstat(&r, ".git2").unwrap().unwrap();
+        std::fs::create_dir_all(r.join(".git/x")).unwrap();
+        assert_eq!(move_dir(&r, ".git2", ".git", &st).unwrap(), DirMoved::Exists, "a non-empty dir is never replaced");
+        std::fs::remove_dir_all(r.join(".git")).unwrap();
+        std::fs::write(r.join(".git"), "gitdir: x").unwrap();
+        assert_eq!(move_dir(&r, ".git2", ".git", &st).unwrap(), DirMoved::Exists, "nor a file");
+        std::fs::remove_file(r.join(".git")).unwrap();
+        assert_eq!(move_dir(&r, ".git2", ".git", &st).unwrap(), DirMoved::Moved);
+        assert!(r.join(".git/refs").is_dir() && !r.join(".git2").exists());
+
+        let other = lstat(&r, "a").unwrap().unwrap();
+        assert!(move_dir(&r, ".git", ".git3", &other).unwrap_err().to_string().contains("no longer that directory"));
+        symlink(r.join(".git"), r.join("link")).unwrap();
+        let st = lstat(&r, ".git").unwrap().unwrap();
+        assert!(move_dir(&r, "link", ".git4", &st).is_err(), "a symlink to it is not it");
+        assert!(move_dir(&r, "link/refs", ".git4", &st).is_err(), "nor reached through one");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

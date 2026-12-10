@@ -6,8 +6,10 @@ configured forwards, holders, `instances.changed`, and the watched roots'
 the runtime periodically: it should ride this poll, not start its own.
 
 Code: `src/serve/host.rs` (`Host`, `poll`, `tick`, `POLL`, `QUIET_POLL`,
-`Waker`, `Observers`, `holds_host`, the `serve-autostart` and
-`serve-updates` threads),
+`Waker`, `Observers`, `expects_host`, `holds_host`, the `serve-autostart` and
+`serve-updates` threads), `src/serve/guard/` (`GuardWorker`, `Watcher`,
+`Os`, `Interest`, `Acts`, `DEBOUNCE`, `MAX_INOTIFY_WATCHES`,
+`MAX_KQUEUE_WATCHES`, `MAX_WATCH_ACTS`, `JOIN_WAIT`; `inotify.rs`, `kqueue.rs`),
 `src/serve/events.rs` (`EventWatcher`, `EVENTS_RETRY`),
 `src/runtime/installed.rs` (`installed`, `on_path`, `InstallCache`,
 `INSTALL_TTL`),
@@ -26,15 +28,17 @@ A `serve-poll` thread. Each pass lists every devsandbox container once
 
 1. bumps `Host::changes` when the set moved (→ `instances.changed`);
 2. counts the `live_instances` holders (`expects_host`: a credential
-   claim or package cache hosts, which the broker serves, else
-   `holds_host`: `dispatcher` or `inbox = true`);
+   claim or package cache hosts, which the broker serves, a bound
+   checkout, which the git guard watches (`git_guard::binds_checkout`),
+   else `holds_host`: `dispatcher` or `inbox = true`);
 3. hands the list to the forward registry (configured `forwardPorts`
    follow it, [forwards.md](forwards.md));
-4. hands it, with urgent containers, to the bridge worker
+4. hands it to the git guard watch ([below](#the-git-guard-watch));
+5. hands it, with urgent containers, to the bridge worker
    (`Bridges::spawn_worker`, its own thread owning every bridge, given
    the credential broker built once at the poll's start:
    [broker](../credentials/broker.md));
-5. while any root is watched, collects snapshots (below).
+6. while any root is watched, collects snapshots (below).
 
 The bridges get the list before any stats or snapshot work, so a
 `bridges.ensure` never waits on them.
@@ -92,8 +96,9 @@ every known root's config files and wakes the poll on a change
 A `Waker` cuts the sleep short too: `wake(container)` for
 `bridges.ensure` (that container urgent), `refresh()` for a new watch or a
 `state.toml` change while watched; a container event takes the `refresh`
-path. Dropping `Host` stops the poll, which drops the watcher (its child
-killed) and then the bridge worker.
+path. Dropping `Host` stops the poll (which drops the watcher, its child
+killed), joins the git guard watch and the other threads, then drops the
+bridge worker.
 
 With the runtime unreachable the last list stands (bridges and holder
 count kept, not torn down on a blip); the outage and the recovery are one
@@ -147,6 +152,77 @@ with that container urgent, and answers at once, or with `wait` (capped at
 
 A message the sink stores that earns a status line goes to `inbox`
 subscribers as `inbox.shown` (latest line only).
+
+## The git guard watch
+
+A `serve-guard` thread (`GuardWorker`, spawned by `Host::start`) runs the
+git guard ([mounts and state](../instances/mounts-and-state.md#git-guard))
+moments after a sandbox writes a bound checkout's `.git`, not only at
+`run`, `start`, `stop` and `rm`. The poll hands it the running list
+(`Feed::send`: the latest list replaces an unread one, and a pipe wakes
+the thread); the thread maps it to the running instances that bind a
+checkout (`git_guard::binds_checkout`) and keeps one watch set each
+(`Watcher`): armed when an instance appears, with a guard pass at once
+(`git_guard::watch_pass`, the instance's `.git` dirs held open
+(`git_guard::Held`) before it), dropped when it leaves. Each pass returns
+what it read (`git_guard::Watch`), which becomes the set: a path two
+instances watch is one watch, dropped with its last user. A pass that
+armed a watch it didn't hold (the first, a dir rebuilt) is followed by
+another, so a write between the pass and the arm isn't missed.
+
+The set is what the pass read, each path with an `Interest`: a git dir
+(the common dir, admin and submodule git dirs, `hooks/`, `worktrees/`, the
+`modules/` walk) whole; a bound root or gitlink path only for the names the
+checks read there (`.git`; for a bound folder recorded with no git, also
+`HEAD`, `objects`, `refs` and `commondir`; and the name of any file the
+pass read there, a gitfile or an included file), so an editor saving or a
+log written in the work tree runs no pass. The OS layer is `Os`:
+
+- inotify on Linux (`inotify_init1`, dirs only, `IN_DONT_FOLLOW`, an
+  event's name joined to its dir): a git dir takes every change, a
+  name-filtered dir only entry changes (`IN_CREATE`, `IN_DELETE`,
+  `IN_MOVED_*`, `IN_ATTRIB`), plus `IN_CLOSE_WRITE` when a file the pass
+  read is among its names; a shared dir's mask only grows
+  (`IN_MASK_ADD`). At most `MAX_INOTIFY_WATCHES` (1024) per instance.
+- kqueue on macOS (`EVFILT_VNODE`, each fd opened `O_EVTONLY | O_NOFOLLOW
+  | O_NONBLOCK` and kept only for a dir or regular file): each dir and each
+  file read, and each file's dir, so a file made later is seen. kqueue
+  names no entry, so nothing is filtered by name there. Each watch is an
+  fd: at start the daemon raises its soft `RLIMIT_NOFILE` toward the hard
+  limit, at most 10240, and the cap is `MAX_KQUEUE_WATCHES` (256) per
+  instance.
+
+Events coalesce per instance: the first schedules a pass `DEBOUNCE`
+(200 ms) later, and those before it ride along. A change to an index the
+last pass read (`Watch::indexes`) makes that pass deep: check 8 runs, and
+check 9's enclosing-repo part; a lost queue (`IN_Q_OVERFLOW`) does the
+same for every instance. A watched dir moved or deleted is dropped and
+watched again by path after its pass. Passes run on this thread, never the
+poll's. The guard's own set-asides and put-backs are events too; the pass
+they cause finds nothing and writes nothing under the watched paths (last
+good copies, the record and the set-aside items are in the data dir), so
+it ends there. A sandbox that plants again and again is acted on
+`MAX_WATCH_ACTS` (20) times per `ACTS_WINDOW` (10 min), then left to the
+commands for the rest of the window (`Acts`), told once in `serve.log` and
+once as a desktop notice; the commands' passes have no cap, and the
+instance stopping ends the pause. An instance whose set passes the OS
+layer's cap, whose watches the system refuses (`ENOSPC`: inotify's
+per-user limit; `EMFILE`, `ENFILE`: kqueue's fds), or whose pass panics
+(caught, `catch_unwind`), is told once in `serve.log` and left to the
+commands until it next starts running; the others go on.
+
+Each pass's tells go to `serve.log`, a standing warning only when it first
+appears (`fresh_tells`: what the instance's last pass didn't tell), and
+each act it makes is a desktop notice
+([mounts and state](../instances/mounts-and-state.md#git-guard), *Tells*),
+a repeat at the same path dropped for a minute (`RateLimit`'s key). The
+thread stops with the host: a drain's `Host::quiesce` tells it to stop
+after the poll stops; then no pass starts, and a running one reads no
+more indexes, skips its URL check and its second lookup pass, and acts on
+what it found. Dropping `Host` waits up to `JOIN_WAIT` (3 s) for the
+thread; past it, the pass is left running and `serve.log` says so, and the
+process may end under it. A host where the OS layer can't start, or on a
+unix with neither, has no watch: the commands guard.
 
 ## Snapshots
 

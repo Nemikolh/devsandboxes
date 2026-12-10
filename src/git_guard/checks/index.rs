@@ -52,6 +52,9 @@ impl Collect<'_> {
         }
         let mut read = BTreeSet::new();
         while let Some(source) = queue.pop_front() {
+            if self.stopping() {
+                break;
+            }
             if !read.insert(source.gitdir.clone()) {
                 continue;
             }
@@ -84,6 +87,11 @@ impl Collect<'_> {
     }
 
     fn index(&mut self, s: &Source, index: &Path) -> Vec<(PathBuf, PathBuf)> {
+        {
+            let mut watch = self.watch.borrow_mut();
+            watch.files.insert(index.to_path_buf());
+            watch.indexes.insert(index.to_path_buf());
+        }
         match self.tree.kind(index) {
             Kind::Missing | Kind::Blocked => return Vec::new(),
             Kind::File | Kind::Symlink => {}
@@ -118,7 +126,8 @@ impl Collect<'_> {
                 subs.push((sub, s.tree.join(path)));
             }
         }
-        for dir in tracked_dirs(&entries) {
+        let tracked = if self.deep { tracked_dirs(&entries) } else { BTreeSet::new() };
+        for dir in tracked {
             if !gitlinks.contains(dir.as_path()) {
                 self.nested(&s.tree.join(dir), IN_TRACKED);
             }
@@ -145,6 +154,7 @@ impl Collect<'_> {
 
     fn gitlink(&mut self, tree: &Path, path: &Path, modules: &[PathBuf]) -> Option<PathBuf> {
         let at = tree.join(path);
+        self.watch_named(&at);
         let dotgit = at.join(".git");
         match self.tree.kind(&dotgit) {
             Kind::Missing | Kind::Blocked => None,
@@ -224,6 +234,9 @@ impl Collect<'_> {
 
     pub(super) fn absent_root(&mut self, base: &Path) {
         self.nested(base, AT_ABSENT_ROOT);
+        if !self.deep {
+            return;
+        }
         let Some(repo) = enclosing(base) else { return };
         let Ok(rel) = base.strip_prefix(&repo) else { return };
         let read = git::read_index(IndexAt::Tree { tree: &repo, gitfile: None }, &|_: &Finding| false);

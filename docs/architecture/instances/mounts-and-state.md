@@ -388,7 +388,26 @@ follow, best effort: an error is a warning, never a failed command.
   container exists, and again in `run::progress::rollback` after a
   rolled-back run's container is removed), `start` (before the container
   starts), `stop` (after it stops) and `rm` (after the container is
-  removed). A checkout `git-guard = false` turns off is skipped
+  removed), and on the daemon's watch (`serve::guard`,
+  [host poll](../daemon/host-poll.md#the-git-guard-watch)): while an
+  instance that binds a checkout (`git_guard::binds_checkout`: its
+  `base_folder` or a `folders` entry's `base` has a `.git`) runs, a pass
+  (`git_guard::watch_pass`, the instance's binds re-read from its config)
+  runs when its watch arms and moments after a write under what the last
+  pass read (`checks::Watch`: the common dir and every checked git dir,
+  and each dir the pass listed (`hooks/`, `worktrees/`, the `modules/`
+  walk), whole; each bound root and gitlink path only for the names the
+  checks read there (`checks::ROOT_NAMES`, `checks::ABSENT_ROOT_NAMES`
+  for a base recorded absent, `Watch::named`); the dir of each file it
+  read (configs, pointers, included files under a bound path, each
+  index), for that file's name where the dir isn't a git dir; on macOS
+  each of those files too). Check 8 (`Collect::nested` over the tracked
+  dirs) and check 9's enclosing-repo part (`index::enclosing`) run in the
+  commands' passes and in a watch pass an index change asks for
+  (`Watching::deep`); every other watch pass reads the index only for
+  gitlinks. A watch pass checks `Watching::stop` between scopes and index
+  reads, and skips the URL check and the lookups' second pass once the
+  daemon stops. A checkout `git-guard = false` turns off is skipped
   (*Hatches*).
 - **Record** (`git_guard::record::Record`): `<data-dir>/devsandbox/git-guard.toml`,
   one checkout per canonical common dir, written by `git_guard::record`
@@ -437,9 +456,22 @@ follow, best effort: an error is a warning, never a failed command.
   repo* says.
 - **Root `.git`**: a base's `.git` that isn't what was recorded (a
   symlink, a gitfile where a dir was, another gitfile, a dir where a
-  gitfile was, missing) is a finding. A recorded gitfile goes back; a
-  recorded dir can't be, and the tell says to move it back by hand. While
-  the common dir under that base is lost, nothing else in it is checked.
+  gitfile was, missing) is a finding. A recorded gitfile goes back. A
+  recorded dir goes back only from the watch, which holds each bound
+  base's `.git` dir open from its arm (`git_guard::Held`, an fd opened
+  `O_NOFOLLOW`): a dir there that isn't the held one (`checks::SWAPPED`)
+  is a finding too, while the held dir still exists. Once what's there is
+  set aside, the held dir's path (`nofollow::fd_path`: `/proc/self/fd/<n>`
+  on Linux, `F_GETPATH` on macOS) must lie under the same bound root and
+  `lstat` as that dir, and it is renamed back to `.git` by dir handles,
+  never over an existing path (`nofollow::move_dir`, `renameat2`'s
+  `RENAME_NOREPLACE` through `syscall`, `renameatx_np`'s `RENAME_EXCL`;
+  where the filesystem lacks it, `EINVAL`, `ENOSYS` or `EPERM` on Linux,
+  `EINVAL` or `ENOTSUP` on macOS, an `lstat` then `renameat`, told as not
+  atomic: an empty dir made in between would be replaced). A put-back that
+  fails is told with why (`put back nothing: <why>`). Otherwise, and in
+  the commands' passes, the tell says to move it back by hand. While the
+  common dir under that base is lost, nothing else in it is checked.
 - **Checked git dirs** (`checks::pass`): the common dir, each
   `worktrees/<n>` admin dir and each submodule git dir under `modules/`
   (walked, names may hold `/`, nested `modules/` included) of the common
@@ -743,7 +775,15 @@ follow, best effort: an error is a warning, never a failed command.
   component by component with `symlink_metadata`, then used, so a swap in
   between is followed. No-follow reads and moves are unix only.
 - **Tells**: each act is a `warning:` line in the command's output (in
-  `run`, `rebuild` and `start` also the build notes), with the path, id,
+  `run`, `rebuild` and `start` also the build notes), or a line in the
+  daemon's log for a watch pass, which also shows each act as a desktop
+  notice (`devsbd::desktop::notify_desktop`, rate-limited per instance by
+  the watch's own `RateLimit`, a repeat at the same path within a minute
+  dropped: the path, id and findings, cut to 300 characters, under the
+  instance's name; past `MAX_WATCH_ACTS` acts in `ACTS_WINDOW`, one notice
+  and one log line that the instance keeps rewriting a path, and no more
+  watch acts for it in that window,
+  [host poll](../daemon/host-poll.md#the-git-guard-watch)), with the path, id,
   instance, time, every finding (`key = value`, `` hook `name` ``, a
   symlink's target), what was put back and where the item is kept, or why
   it was removed or left in place (ending `left in place: <why>`); a set-aside item's tell ends with the

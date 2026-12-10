@@ -9,12 +9,13 @@
 //! - Exit (idle, handoff, `shutdown`) goes in this order: listener closed
 //!   and socket removed (so a handoff or shutdown reply is only read once
 //!   nothing answers), `closing` to subscribers, held asks released, the
-//!   [`Host`] poll stopped and its bridges quiesced (no new stream reaches
-//!   them), read side of every connection shut down and up to
-//!   [`DRAIN_TIMEOUT`] waited; then each part stops before what it calls
-//!   through (agent routes, routes, publisher, machine links), then the
-//!   forward [`Registry`]. State-writing control ops in flight get their
-//!   own [`SETTLE_TIMEOUT`]: one still running then returns at once
+//!   [`Host`] poll stopped, its git guard watch told to stop and its
+//!   bridges quiesced (no new stream reaches them), read side of every
+//!   connection shut down and up to [`DRAIN_TIMEOUT`] waited; then each
+//!   part stops before what it calls through (agent routes, routes,
+//!   publisher, machine links), then the forward [`Registry`].
+//!   State-writing control ops in flight get their own
+//!   [`SETTLE_TIMEOUT`]: one still running then returns at once
 //!   and leaks the start lock to the process's end, so no successor writes
 //!   beside it. Then the bridges with no open stream go, the [`Host`]'s
 //!   other threads are joined, and the start lock goes, so a successor

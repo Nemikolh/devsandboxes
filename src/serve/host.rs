@@ -1,16 +1,17 @@
 //! The live host side the daemon runs (docs/architecture/daemon/host-poll.md):
 //! one bridge per running instance with a helper (`devsbd::bridge::Bridges`),
 //! so outboxes drain, popups fire and control ops answer with the dashboard
-//! closed; plus the once-per-boot `autostart = true` pass at start and the
+//! closed; the git guard's watch of every running instance's bound checkout
+//! (`guard/`); plus the once-per-boot `autostart = true` pass at start and the
 //! scheduled feature updates (`updates.rs`).
 //!
 //! A `serve-poll` thread is the daemon's one container poll: it lists every
 //! devsandbox container once per tick and feeds that one listing to the bridge
-//! worker, the holder count, the forward registry and the watched roots'
-//! snapshots (`snapshots.rs`, with the capacity report), bridges first so an
-//! urgent bridge never waits on stats. [`Observers::on_snapshot`] and
-//! [`OnRunning`] run on that thread and must not block. The sleep is [`tick`];
-//! a [`Waker`] or a container event cuts it short.
+//! worker, the git guard watch, the holder count, the forward registry and the
+//! watched roots' snapshots (`snapshots.rs`, with the capacity report), bridges
+//! first so an urgent bridge never waits on stats. [`Observers::on_snapshot`]
+//! and [`OnRunning`] run on that thread and must not block. The sleep is
+//! [`tick`]; a [`Waker`] or a container event cuts it short.
 //!
 //! A failing runtime or state load keeps the last list and count: bridges and
 //! holders aren't torn down on a blip. The event watcher is declared after
@@ -21,10 +22,11 @@
 //! the daemon while it runs ([`Host::autostarting`]): killing it mid-`run`
 //! would leave a half-made instance. Dropping [`Host`] stops the poll and
 //! joins the threads; a running update is killed and its claim kept, retried
-//! after `updates::RETRY`. [`Host::quiesce`] stops only the poll and hands
-//! back the live bridges, quiesced (`Bridges::quiesce`), for a draining
-//! daemon's lame duck (docs/architecture/daemon/role.md, *Drain*); the
-//! autostart and update threads are joined when the [`Host`] drops.
+//! after `updates::RETRY`. [`Host::quiesce`] stops only the poll, tells the
+//! git guard watch to stop, and hands back the live bridges, quiesced
+//! (`Bridges::quiesce`), for a draining daemon's lame duck
+//! (docs/architecture/daemon/role.md, *Drain*); the watch (its running pass
+//! finished), autostart and update threads are joined when the [`Host`] drops.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -38,6 +40,7 @@ use serde_json::Value;
 use super::capacity::{HostCapacity, InstalledFn};
 use super::events::{EVENTS_RETRY, EventWatcher};
 use super::capacity::Own;
+use super::guard::{Feed, GuardWorker};
 use super::snapshots::{self, Join, Snapshots};
 use crate::devsbd::bridge::{self, BridgeBoard, BridgeWorker, Bridges, Readiness, SinkHooks};
 use crate::runtime::{ContainerRow, NAME_PREFIX};
@@ -118,6 +121,7 @@ pub struct Host {
     updating: Arc<AtomicUsize>,
     changes: Arc<AtomicU64>,
     poll: Option<JoinHandle<BridgeWorker>>,
+    guard: Option<GuardWorker>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -140,11 +144,13 @@ impl Host {
         let updating = Arc::new(AtomicUsize::new(1));
         let changes = Arc::new(AtomicU64::new(0));
         let mut threads = Vec::new();
+        let guard = GuardWorker::spawn(log);
         let spawned = {
             let (stop, live, changes, board) = (Arc::clone(&stop), Arc::clone(&live), Arc::clone(&changes), board.clone());
+            let feed = guard.as_ref().map(GuardWorker::feed);
             std::thread::Builder::new()
                 .name("serve-poll".into())
-                .spawn(move || poll(&stop, &live, &changes, log, sink, on_running, &observers, board, asks, logins, peers))
+                .spawn(move || poll(&stop, &live, &changes, log, sink, on_running, &observers, board, asks, logins, peers, feed))
         };
         let poll = spawned.map_err(|e| log(&format!("cannot start the bridge thread: {e}"))).ok();
         let spawned = {
@@ -172,11 +178,15 @@ impl Host {
                 log(&format!("cannot start the updates thread: {e}"));
             }
         }
-        Host { stop, board, live, autostarting, updating, changes, poll, threads }
+        Host { stop, board, live, autostarting, updating, changes, poll, guard, threads }
     }
 
     pub fn quiesce(&mut self) -> Option<Bridges> {
-        let bridges = self.stop_poll()?.stop()?;
+        let worker = self.stop_poll();
+        if let Some(guard) = &self.guard {
+            guard.quiesce();
+        }
+        let bridges = worker?.stop()?;
         bridges.quiesce();
         Some(bridges)
     }
@@ -201,7 +211,7 @@ impl Host {
             })
         };
         let zero = || Arc::new(AtomicUsize::new(0));
-        Host { stop, board: BridgeBoard::default(), live: zero(), autostarting: zero(), updating: zero(), changes: Arc::default(), poll: Some(poll), threads: Vec::new() }
+        Host { stop, board: BridgeBoard::default(), live: zero(), autostarting: zero(), updating: zero(), changes: Arc::default(), poll: Some(poll), guard: None, threads: Vec::new() }
     }
 
     pub fn waker(&self) -> Waker {
@@ -236,6 +246,7 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         let worker = self.stop_poll();
+        drop(self.guard.take());
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -256,6 +267,7 @@ fn poll(
     asks: Arc<crate::broker::asks::Registry>,
     logins: Arc<crate::broker::logins::Logins>,
     peers: Option<crate::broker::packages::Peers>,
+    guard: Option<Feed>,
 ) -> BridgeWorker {
     let broker: Option<Arc<dyn bridge::Broker>> = match crate::broker::serve::Service::from_host(log, Arc::clone(&asks), logins) {
         Ok(service) => Some(Arc::new(match peers {
@@ -311,6 +323,9 @@ fn poll(
                     observers.capacity.set_running(running_instances(&running, &state));
                 }
                 on_running(&running);
+                if let Some(guard) = &guard {
+                    guard.send(running.clone());
+                }
                 worker.send(running, std::mem::take(&mut urgent));
             }
             Some(Err(e)) => {
@@ -374,7 +389,9 @@ fn running(rows: &[ContainerRow]) -> Vec<String> {
 
 fn expects_host(state: &State, key: &str) -> bool {
     state.instances.get(key).is_some_and(|i| {
-        !i.claims.is_empty() || i.intercept.as_ref().is_some_and(|x| !x.caches.is_empty())
+        !i.claims.is_empty()
+            || i.intercept.as_ref().is_some_and(|x| !x.caches.is_empty())
+            || crate::git_guard::binds_checkout(i)
     }) || crate::commands::dispatch::current_sandbox(key).is_some_and(|(info, props)| holds_host(&info, &props))
 }
 
@@ -496,6 +513,31 @@ mod tests {
     }
 
     #[test]
+    fn an_instance_binding_a_checkout_holds_the_host_so_the_guard_watches_it() {
+        let root = std::env::temp_dir().join(format!("devsandbox-host-checkout-{}", std::process::id()));
+        let (repo, plain, sub) = (root.join("repo"), root.join("plain"), root.join("sub"));
+        for dir in [repo.join(".git"), plain.clone(), sub.join(".git")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let with = |base: &Path, folders: &str| {
+            state(&STATE.replace(
+                "[instance.old]\n        sandbox = \"web\"",
+                &format!("[instance.old]\n        base_folder = \"{}\"\n{folders}        sandbox = \"web\"", base.display()),
+            ))
+        };
+        assert!(!expects_host(&state(STATE), "old"), "no base folder");
+        assert!(expects_host(&with(&repo, ""), "old"));
+        assert!(!expects_host(&with(&plain, ""), "old"));
+        let folders = format!("        folders = [{{ target = \"/w/sub\", base = \"{}\" }}]\n", sub.display());
+        assert!(expects_host(&with(&plain, &folders), "old"), "a folders entry that is a checkout");
+        let s = with(&repo, "");
+        assert_eq!(live_instances(&["devsandbox-old".to_string()], &s, |k| expects_host(&s, k)), 1);
+        assert_eq!(live_instances(&[], &s, |k| expects_host(&s, k)), 0, "stopped, it holds nothing");
+        assert_eq!(live_instances(&["devsandbox-other".to_string()], &s, |k| expects_host(&s, k)), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn an_instance_with_package_cache_hosts_holds_the_host() {
         let intercept = |caches: &str| {
             state(&format!(
@@ -579,7 +621,7 @@ mod tests {
         let sink = SinkHooks { on_shown: None, opener: Arc::new(|_, _, _| {}), on_open_done: None, log: logged };
         let thread = {
             let stop = Arc::clone(&stop);
-            std::thread::spawn(move || poll(&stop, &live, &changes, logged, sink, on_running, &observers, BridgeBoard::default(), Arc::new(crate::broker::asks::Registry::new(std::env::temp_dir())), Arc::default(), None))
+            std::thread::spawn(move || poll(&stop, &live, &changes, logged, sink, on_running, &observers, BridgeBoard::default(), Arc::new(crate::broker::asks::Registry::new(std::env::temp_dir())), Arc::default(), None, None))
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while pushed.lock().unwrap().len() < 2 && Instant::now() < deadline {
