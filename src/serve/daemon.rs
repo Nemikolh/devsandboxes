@@ -2457,6 +2457,10 @@ fn forward(id: Option<u64>, method: &str, params: Value, machine: &str, shared: 
 }
 
 fn verb(id: Option<u64>, method: &str, params: Value, shared: &Shared, conn: &ConnState) -> Option<Response> {
+    if let Err(why) = placement_from(method, &params, &conn.table) {
+        log(&format!("{}: refused {method}: {why}", conn.label()));
+        return Some(Response::err(id, "denied", why));
+    }
     let signs = matches!(method, "run" | "rebuild" | "start") && matches!(conn.table, Table::Full);
     match fwd::machine_of(&params) {
         Err(e) => return Some(Response::err(id, e.code, e.message)),
@@ -2720,8 +2724,20 @@ fn remote_verb(
     conn: &ConnState,
     peer: &dyn verbs::Peer,
 ) -> Option<Response> {
+    remote_verb_forwarded(id, method, params, machine, shared, conn, peer).response()
+}
+
+fn remote_verb_forwarded(
+    id: Option<u64>,
+    method: &str,
+    params: Value,
+    machine: &str,
+    shared: &Shared,
+    conn: &ConnState,
+    peer: &dyn verbs::Peer,
+) -> fwd::Forwarded {
     let Some(links) = shared.links() else {
-        return Some(Response::err(id, "not-found", format!("no machine named `{machine}`")));
+        return fwd::Forwarded::NotSent(Response::err(id, "not-found", format!("no machine named `{machine}`")));
     };
     let label = conn.label();
     let vctx = fwd::VerbCtx { links, held: &shared.remote_verbs, who: &label, log };
@@ -2737,7 +2753,11 @@ fn remote_rm(id: Option<u64>, params: Value, machine: &str, shared: &Shared, con
     };
     let instance = params.get("instance").and_then(Value::as_str).unwrap_or_default().to_string();
     let name = format!("{machine}/{instance}");
-    let placement = placement_of(shared, machine, &instance);
+    let (placement, unread) = placement_of(shared, machine, &instance);
+    if let Some(why) = &unread {
+        log(&format!("{}: rm {name}: {why}", conn.label()));
+        say(&format!("warning: {why}"));
+    }
     let refuse = |why: &str| {
         log(&format!("{}: rm {name}: refused: {why}", conn.label()));
         let message = format!(
@@ -2745,7 +2765,7 @@ fn remote_rm(id: Option<u64>, params: Value, machine: &str, shared: &Shared, con
         );
         Some(Some(Response::err_with(id, "failed", message, Some(json!({ "exit": null, "instance": null })))))
     };
-    let refused = match (fetch::before("rm", &params, !matches!(placement, Ok(None))), &placement) {
+    let refused = match (fetch::before("rm", &params, moved_code(&placement)), &placement) {
         (Before::Required, Ok(Some(entry))) => match fetch_placement(shared, entry) {
             Ok(got) => {
                 crate::commands::fetch::lines(&got).iter().for_each(|l| say(l));
@@ -2778,11 +2798,12 @@ fn remote_rm(id: Option<u64>, params: Value, machine: &str, shared: &Shared, con
 fn remote_done(id: Option<u64>, params: Value, machine: &str, shared: &Shared) -> Response {
     use fleet::code::fetch::{self, Before};
     let instance = params.get("instance").and_then(Value::as_str).unwrap_or_default().to_string();
-    let placement = placement_of(shared, machine, &instance);
-    let warning = match (fetch::before("instances.done", &params, !matches!(placement, Ok(None))), placement) {
+    let (placement, unread) = placement_of(shared, machine, &instance);
+    let before = fetch::before("instances.done", &params, moved_code(&placement));
+    let warning = match (before, placement) {
         (Before::BestEffort, Ok(Some(entry))) => fetch_placement(shared, &entry).err().map(|e| format!("{e:#}")),
         (Before::BestEffort, Err(why)) => Some(why),
-        _ => None,
+        _ => unread.filter(|_| fetch::before("instances.done", &params, true) == Before::BestEffort),
     };
     let mut r = forward(id, "instances.done", params, machine, shared);
     if let (Some(why), Some(Value::Object(result))) = (warning, r.result.as_mut()) {
@@ -2791,10 +2812,22 @@ fn remote_done(id: Option<u64>, params: Value, machine: &str, shared: &Shared) -
     r
 }
 
-fn placement_of(shared: &Shared, machine: &str, instance: &str) -> std::result::Result<Option<fleet::placements::Entry>, String> {
+fn moved_code(placement: &Placement) -> bool {
+    match placement {
+        Ok(Some(entry)) => entry.moved.is_some(),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+type Placement = std::result::Result<Option<fleet::placements::Entry>, String>;
+
+fn placement_of(shared: &Shared, machine: &str, instance: &str) -> (Placement, Option<String>) {
     use fleet::placements;
-    let entries = placements::load(&placements::path_next_to(&shared.state)).map_err(|e| format!("{e:#}"))?;
-    Ok(placements::find(&entries, Some(machine), instance).ok().cloned())
+    match placements::load_for_removal(&placements::path_next_to(&shared.state)) {
+        Ok((entries, unread)) => (Ok(placements::find(&entries, Some(machine), instance).ok().cloned()), unread),
+        Err(e) => (Err(format!("{e:#}")), None),
+    }
 }
 
 fn fetch_placement(shared: &Shared, entry: &fleet::placements::Entry) -> anyhow::Result<fleet::code::fetch::FetchedBack> {
@@ -2808,12 +2841,28 @@ fn fetch_placement(shared: &Shared, entry: &fleet::placements::Entry) -> anyhow:
     got
 }
 
+fn placement_from(method: &str, params: &Value, table: &Table) -> std::result::Result<(), String> {
+    let set = |k: &str| params.get(k).is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+    match table {
+        Table::Full if method == "run" && set("placement") => {
+            Err("`placement` comes only with a run a placing member's daemon forwards over its link".into())
+        }
+        Table::Peer(peer) if method == "run" && set("place") => {
+            Err(format!("`run` from `{}` with `place`: a run is placed only by this member's own user", peer.name))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn placed_run(id: Option<u64>, params: &Value, shared: &Shared, conn: &ConnState) -> Option<Option<Response>> {
     use fleet::member::ControlPlane;
     use fleet::placed::{self, Placed};
     let str_of = |k: &str| params.get(k).and_then(Value::as_str);
     if !placed::asked(params) {
         return None;
+    }
+    if !matches!(conn.table, Table::Full) {
+        return Some(Some(Response::err(id, "denied", "a run is placed only by this member's own user")));
     }
     let control_plane = lock_control_plane(&shared.control_plane).clone();
     if control_plane == ControlPlane::None {
@@ -2839,11 +2888,15 @@ fn placed_run(id: Option<u64>, params: &Value, shared: &Shared, conn: &ConnState
         say(&note);
         return None;
     }
+    let requested = str_of("profile");
     let locals: Vec<(PathBuf, Arc<Value>)> = shared.locals.lock().unwrap().iter().map(|(d, v)| (d.clone(), Arc::clone(v))).collect();
     let spec = placed::spec(sandbox, gpu, locals.iter().find(|(d, _)| *d == root).map(|(_, v)| v.as_ref()));
     let local_roots: Vec<Arc<Value>> = locals.into_iter().map(|(_, v)| v).collect();
     let ask = placed::Ask { branch: str_of("branch"), base: str_of("base") };
-    let prepare = |worker: &str| move_code(shared, worker, &root, sandbox, ask.branch);
+    let prepare = |worker: &str| {
+        let chosen = crate::commands::run::profile::choose_at(&shared.state, &root, sandbox, requested).map_err(fleet::code::Unprepared::Failed)?;
+        Ok((move_code(shared, worker, &root, sandbox, ask.branch)?, chosen))
+    };
     let decided = match &control_plane {
         ControlPlane::Other(k) => {
             let reachable = placed::reachable_workers(&machines, &routed);
@@ -2874,18 +2927,35 @@ fn placed_run(id: Option<u64>, params: &Value, shared: &Shared, conn: &ConnState
             log(&format!("{}: run: {why}", conn.label()));
             Some(Some(Response::err_with(id, "failed", why, Some(json!({ "exit": null, "instance": null })))))
         }
-        Placed::Worker { name, root: remote_root, base, lines, folder } => {
+        Placed::Worker { name, root: remote_root, base, lines, folder, hosts, with: chosen } => {
             log(&format!("{}: run placed on {name} ({})", conn.label(), remote_root.display()));
             for line in &lines {
                 say(line);
             }
-            let params = placed::forwarded(params.clone(), &name, &remote_root, base.as_deref());
-            let tagged = placed::Tagged { inner: &peer, machine: &name };
-            let answer = remote_verb(id, "run", params, &name, shared, conn, &tagged);
-            if let (Some(r), Some(folder)) = (&answer, &folder) {
-                record_placement(shared, r, &name, sandbox, &root, folder);
+            let placing = Placing { machine: &name, sandbox, root: &root, chosen: &chosen, requested: requested.is_some() };
+            let (entry, notes) = match record_placement(shared, &placing, folder, &hosts) {
+                Ok(recorded) => recorded,
+                Err(e) => {
+                    log(&format!("{}: run: cannot record its placement on {name}: {e:#}", conn.label()));
+                    let why = format!("cannot place on {name}: {e:#}");
+                    return Some(Some(Response::err_with(id, "failed", why, Some(json!({ "exit": null, "instance": null })))));
+                }
+            };
+            for line in notes.iter().chain(&chosen.note) {
+                say(line);
             }
-            Some(answer.map(|r| placed::tag_answer(r, &name)))
+            let to = placed::Forward {
+                worker: &name,
+                root: &remote_root,
+                base: base.as_deref(),
+                placement: &entry.id,
+                profile: chosen.profile.as_deref(),
+            };
+            let params = placed::forwarded(params.clone(), &to);
+            let tagged = placed::Tagged { inner: &peer, machine: &name };
+            let forwarded = remote_verb_forwarded(id, "run", params, &name, shared, conn, &tagged);
+            settle_placement(shared, placed::ended(&forwarded), &entry);
+            Some(forwarded.response().map(|r| placed::tag_answer(r, &name)))
         }
     }
 }
@@ -2915,25 +2985,57 @@ fn move_code(
     Ok(prepared)
 }
 
-fn record_placement(shared: &Shared, r: &Response, machine: &str, sandbox: &str, root: &Path, folder: &fleet::placed::MovedFolder) {
+struct Placing<'a> {
+    machine: &'a str,
+    sandbox: &'a str,
+    root: &'a Path,
+    chosen: &'a crate::commands::run::profile::Chosen,
+    requested: bool,
+}
+
+fn record_placement(
+    shared: &Shared,
+    p: &Placing,
+    moved: Option<fleet::placed::MovedFolder>,
+    hosts: &[PathBuf],
+) -> anyhow::Result<(fleet::placements::Entry, Vec<String>)> {
+    use crate::commands::run::{profile, remotes};
     use fleet::placements::{self, Entry};
-    if r.error.is_some() {
-        return;
-    }
-    let Some(instance) = r.result.as_ref().and_then(|v| v.get("instance")).and_then(Value::as_str) else { return };
+    let folders: Vec<&Path> = hosts.iter().map(PathBuf::as_path).collect();
+    let recorded = remotes::record_at(&shared.state, &folders, crate::state::Instance::now(), &mut crate::credentials::fence::ssh_hostname)
+        .context("cannot record the folders' remotes")?;
     let entry = Entry {
-        machine: machine.to_string(),
-        instance: instance.to_string(),
-        sandbox: sandbox.to_string(),
-        root: root.to_path_buf(),
-        folder: folder.local.clone(),
-        remote: folder.remote.clone(),
-        repo: folder.repo.clone(),
-        branch: folder.branch.clone(),
+        id: placements::fresh_id()?,
+        machine: p.machine.to_string(),
+        instance: String::new(),
+        sandbox: p.sandbox.to_string(),
+        root: p.root.to_path_buf(),
+        profile: p.chosen.profile.clone(),
+        moved,
+        remotes: recorded.records,
+        github: recorded.fence,
     };
     let path = placements::path_next_to(&shared.state);
-    if let Err(e) = placements::update(&path, |all| placements::record(all, entry)) {
-        log(&format!("run: cannot record the placement of {machine}/{instance} in {}: {e:#}", path.display()));
+    placements::update(&path, |all| placements::record(all, entry.clone())).with_context(|| format!("cannot write {}", path.display()))?;
+    if let Some(chosen) = p.chosen.profile.as_deref().filter(|_| p.requested)
+        && let Err(e) = crate::state::State::update_at(&shared.state, |s| {
+            profile::remember(s, &p.chosen.project, p.sandbox, chosen);
+            Ok(())
+        })
+    {
+        log(&format!("run: cannot remember profile `{chosen}` for `{}`: {e:#}", p.sandbox));
+    }
+    Ok((entry, recorded.lines))
+}
+
+fn settle_placement(shared: &Shared, ended: fleet::placements::Ended, entry: &fleet::placements::Entry) {
+    use fleet::placements;
+    if ended == placements::Ended::Unsettled {
+        log(&format!("run: placement {} on {} stays pending: the run may still be going on there", entry.id, entry.machine));
+    }
+    let path = placements::path_next_to(&shared.state);
+    if let Err(e) = placements::update(&path, |all| placements::settle(all, &entry.id, ended)) {
+        log(&format!("run: cannot settle placement {} on {} in {}: {e:#}", entry.id, entry.machine, path.display()));
     }
 }
 

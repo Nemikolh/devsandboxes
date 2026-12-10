@@ -1272,8 +1272,17 @@ is frozen: no new work on it.
   entries'); the dashboard has no fetch of its own (its `rm` / done do
   fetch back), and its done blocks its daemon connection, snapshots
   included, while the fetch-back runs. A `placements.json` entry is
-  dropped only by an `rm` typed on the placing host: one for an instance
-  removed elsewhere (on the worker, or from another host) stays. Entries
+  dropped only when its run's answer names no instance or the forward
+  never reached the worker, or by an `rm` typed on the placing host: one
+  for an instance removed elsewhere (on the worker, or from another
+  host), or for a detached run that fails there later, stays. An entry
+  whose forward ended without an answer (a lost link, a client that
+  left) or whose placing daemon stopped before the answer stays pending
+  for good: nothing names it later (the worker's rows don't carry the
+  placement id), so it is never fetched back, and nothing drops it,
+  `rm` included. A `placements.json` of another version (an older
+  devsandbox's) refuses every placed run until it is deleted, losing the
+  fetch-backs it records; `rm` and `done` read it as empty. Entries
   are keyed by the instance's name there: after a rename, an `rm` or
   `done` of the new name (or of its id) doesn't fetch back. A bundle the worker made under `out/` for a host that never
   pulled it is swept only when the next one is made (after 1 h). A

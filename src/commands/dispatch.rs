@@ -1410,6 +1410,7 @@ folder = "."
             bind_dirs: Vec::new(),
             dispatcher: owner.map(str::to_string),
             profile: None,
+            placement: None,
             config_dir: Some("/cfg".into()),
             extra_env: Default::default(),
             forwarded_ports: Default::default(),

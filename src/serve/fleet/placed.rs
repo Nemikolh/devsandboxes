@@ -32,6 +32,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::code::{Prepared, Unprepared};
+use super::placements::Ended;
+use crate::serve::machines::forward::Forwarded;
 use super::place::{self, Candidate, MachineRef, NoPlace, Placement, Spec};
 use crate::config::{Config, GpuNeed, ResolvedSandbox};
 use crate::serve::api::RootCandidate;
@@ -124,15 +126,15 @@ pub struct Ask<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Placed {
+pub enum Placed<T = ()> {
     Local,
     LocalWithNote(String),
     Here(Vec<String>),
-    Worker { name: String, root: PathBuf, base: Option<String>, lines: Vec<String>, folder: Option<MovedFolder> },
+    Worker { name: String, root: PathBuf, base: Option<String>, lines: Vec<String>, folder: Option<MovedFolder>, hosts: Vec<PathBuf>, with: T },
     Failed(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MovedFolder {
     pub local: PathBuf,
     pub remote: PathBuf,
@@ -147,12 +149,12 @@ impl MovedFolder {
     }
 }
 
-pub fn decide(
+pub fn decide<T>(
     ask: &Ask,
     spec: &Spec,
     candidates: &[Candidate],
-    prepare: impl FnOnce(&str) -> Result<Prepared, Unprepared>,
-) -> Placed {
+    prepare: impl FnOnce(&str) -> Result<(Prepared, T), Unprepared>,
+) -> Placed<T> {
     let placement = match place::place(spec, candidates) {
         Ok(placement) => placement,
         Err(why) => return Placed::LocalWithNote(format!("note: not placed: {why}; running here")),
@@ -161,15 +163,17 @@ pub fn decide(
     moved(ask, name, lines(&placement), prepare)
 }
 
-pub fn moved(ask: &Ask, name: &str, lines: Vec<String>, prepare: impl FnOnce(&str) -> Result<Prepared, Unprepared>) -> Placed {
+pub fn moved<T>(ask: &Ask, name: &str, lines: Vec<String>, prepare: impl FnOnce(&str) -> Result<(Prepared, T), Unprepared>) -> Placed<T> {
     match prepare(name) {
         Err(Unprepared::NotMovable(why)) => Placed::LocalWithNote(format!("note: not placed on {name}: {why}; running here")),
         Err(Unprepared::Failed(e)) => Placed::Failed(format!("cannot place on {name}: {e:#}")),
-        Ok(prepared) => Placed::Worker {
+        Ok((prepared, with)) => Placed::Worker {
+            with,
             name: name.to_string(),
             root: prepared.remote_root.clone(),
             base: start_point(ask, &prepared),
             folder: MovedFolder::of(&prepared),
+            hosts: prepared.folders.iter().map(|(host, _, _)| host.clone()).collect(),
             lines: lines.into_iter().chain(prepared.notes).collect(),
         },
     }
@@ -289,13 +293,13 @@ pub enum Unplaced {
     Refused(String),
 }
 
-pub fn by_control_plane(
+pub fn by_control_plane<T>(
     ask: &Ask,
     control_plane: &str,
     answer: Result<PlaceAnswer, Unplaced>,
     reachable: &[String],
-    prepare: impl FnOnce(&str) -> Result<Prepared, Unprepared>,
-) -> Placed {
+    prepare: impl FnOnce(&str) -> Result<(Prepared, T), Unprepared>,
+) -> Placed<T> {
     let a = match answer {
         Ok(a) => a,
         Err(Unplaced::Unreachable(why)) => return Placed::LocalWithNote(format!("note: the control plane `{control_plane}` is unreachable ({why}): running here")),
@@ -334,16 +338,46 @@ pub fn lines(p: &Placement) -> Vec<String> {
     out
 }
 
-pub fn forwarded(mut params: Value, worker: &str, root: &Path, base: Option<&str>) -> Value {
+pub struct Forward<'a> {
+    pub worker: &'a str,
+    pub root: &'a Path,
+    pub base: Option<&'a str>,
+    pub placement: &'a str,
+    pub profile: Option<&'a str>,
+}
+
+pub fn forwarded(mut params: Value, f: &Forward) -> Value {
     if let Some(p) = params.as_object_mut() {
-        p.insert("machine".into(), json!(worker));
-        p.insert("root".into(), json!(root));
+        p.insert("machine".into(), json!(f.worker));
+        p.insert("root".into(), json!(f.root));
         p.remove("place");
-        if let Some(base) = base {
+        if let Some(base) = f.base {
             p.insert("base".into(), json!(base));
         }
+        p.insert("placement".into(), json!(f.placement));
+        match f.profile {
+            Some(profile) => p.insert("profile".into(), json!(profile)),
+            None => p.remove("profile"),
+        };
     }
     params
+}
+
+pub fn ended(forwarded: &Forwarded) -> Ended<'_> {
+    match forwarded {
+        Forwarded::Unsettled(_) => Ended::Unsettled,
+        Forwarded::NotSent(_) => Ended::NoInstance,
+        Forwarded::Answered(r) => {
+            let at = match &r.error {
+                None => r.result.as_ref(),
+                Some(e) => e.data.as_ref(),
+            };
+            match at.and_then(|v| v.get("instance")).and_then(Value::as_str) {
+                Some(name) => Ended::Named(name),
+                None => Ended::NoInstance,
+            }
+        }
+    }
 }
 
 pub fn tag_answer(mut r: crate::serve::proto::Response, worker: &str) -> crate::serve::proto::Response {
@@ -426,6 +460,14 @@ mod tests {
         Machine { name: name.into(), kind, state, roots: vec![root], rows, ..Machine::default() }
     }
 
+    fn ready(branch: &str) -> Result<(Prepared, ()), Unprepared> {
+        Ok((prepared(branch), ()))
+    }
+
+    fn never(_: &str) -> Result<(Prepared, ()), Unprepared> {
+        unreachable!()
+    }
+
     fn prepared(branch: &str) -> Prepared {
         Prepared {
             remote_root: "/fleet/control_plane/roots/0123456789abcdef/cfg".into(),
@@ -484,10 +526,10 @@ mod tests {
         assert_eq!(c.capacity.as_ref(), Some(&saved));
         let neutral = worker("lap", MachineKind::Inbound, LinkState::Connected, None);
         let stale = candidates(&s, None, &[], std::slice::from_ref(&neutral), &[], &BTreeMap::new());
-        assert_eq!(decide(&Ask::default(), &s, &stale, |_| unreachable!()), Placed::Local, "neutral both: this host's bias");
+        assert_eq!(decide(&Ask::default(), &s, &stale, never), Placed::Local, "neutral both: this host's bias");
         let fresh_map = BTreeMap::from([("lap".to_string(), fresh)]);
         let c = candidates(&s, None, &[], &[neutral], &[], &fresh_map);
-        assert!(matches!(decide(&Ask::default(), &s, &c, |_| Ok(prepared("main"))), Placed::Worker { .. }));
+        assert!(matches!(decide(&Ask::default(), &s, &c, |_| ready("main")), Placed::Worker { .. }));
     }
 
     #[test]
@@ -495,7 +537,7 @@ mod tests {
         let s = spec("web", Some(GpuNeed::Required), None);
         let m = worker("lap", MachineKind::Inbound, LinkState::Connected, Some(cap(28, 0, None)));
         let c = candidates(&s, None, &[], &[m], &[], &BTreeMap::new());
-        let Placed::LocalWithNote(note) = decide(&Ask::default(), &s, &c, |_| unreachable!()) else { panic!() };
+        let Placed::LocalWithNote(note) = decide(&Ask::default(), &s, &c, never) else { panic!() };
         assert!(note.starts_with("note: not placed: ") && note.contains("no GPU") && note.ends_with("; running here"), "{note}");
     }
 
@@ -532,7 +574,7 @@ mod tests {
         for kind in [MachineKind::Inbound, MachineKind::Ssh] {
             let roomy = [worker("m", kind, LinkState::Connected, Some(cap(28, 0, None)))];
             let c = candidates(&spec("web", None, None), Some(cap(4, 3, over.clone())), &[], &roomy, &[], &BTreeMap::new());
-            let placed = decide(&Ask::default(), &spec("web", None, None), &c, |_| Ok(prepared("main")));
+            let placed = decide(&Ask::default(), &spec("web", None, None), &c, |_| ready("main"));
             assert!(matches!(&placed, Placed::Worker { name, .. } if name == "m"), "{kind:?}: {placed:?}");
         }
     }
@@ -559,11 +601,11 @@ mod tests {
         let c = candidates(&s, Some(cap(4, 3, over.clone())), &[], &[], &r, &fresh);
         let placed = decide(&Ask::default(), &s, &c, |w| {
             assert_eq!(w, "b");
-            Ok(prepared("main"))
+            ready("main")
         });
         assert!(matches!(&placed, Placed::Worker { name, .. } if name == "b"), "{placed:?}");
         let c = candidates(&s, Some(cap(4, 3, over)), &[], &[], &r[1..], &BTreeMap::new());
-        assert_eq!(decide(&Ask::default(), &s, &c, |_| unreachable!()), Placed::Local);
+        assert_eq!(decide(&Ask::default(), &s, &c, never), Placed::Local);
     }
 
     #[test]
@@ -576,7 +618,7 @@ mod tests {
         let fresh = BTreeMap::from([("b".to_string(), cap(30, 0, None)), ("c".to_string(), cap(31, 0, None))]);
         let got = for_member(&a, "lap", "box", cap(4, 3, over), &[], &machines, &r, &fresh).unwrap();
         assert_eq!((got.on, got.machine.as_str()), (PlaceOn::Machine, "b"));
-        let Placed::Worker { name, .. } = by_control_plane(&Ask::default(), "box", Ok(got), &a.reachable, |_| Ok(prepared("main"))) else { panic!() };
+        let Placed::Worker { name, .. } = by_control_plane(&Ask::default(), "box", Ok(got), &a.reachable, |_| ready("main")) else { panic!() };
         assert_eq!(name, "b");
     }
 
@@ -590,7 +632,7 @@ mod tests {
             let asked = &asked;
             move |w: &str| {
                 asked.borrow_mut().push(w.to_string());
-                Ok(prepared(branch))
+                ready(branch)
             }
         };
         let s = spec("web", None, None);
@@ -599,13 +641,14 @@ mod tests {
         assert_eq!(decide(&ask, &s, &idle_here(), ok("main")), Placed::Local);
         assert!(asked.borrow().is_empty());
 
-        let Placed::Worker { name, root, base, lines, folder } = decide(&ask, &s, &busy_here(), ok("main")) else { panic!() };
+        let Placed::Worker { name, root, base, lines, folder, hosts, with: () } = decide(&ask, &s, &busy_here(), ok("main")) else { panic!() };
         assert_eq!((name.as_str(), root, base), ("lap", PathBuf::from("/fleet/control_plane/roots/0123456789abcdef/cfg"), None));
         assert_eq!(folder, None, "no repo sent");
+        assert_eq!(hosts, [PathBuf::from("/w/web")], "every folder's checkout here");
         let sent = |_: &str| {
             let p = prepared("main");
             let sent = crate::serve::fleet::code::Sent { id: "fedcba9876543210".into(), host: "/w/web".into(), refs: Default::default() };
-            Ok(Prepared { sent: vec![sent], ..p })
+            Ok((Prepared { sent: vec![sent], ..p }, ()))
         };
         let Placed::Worker { folder, .. } = decide(&ask, &s, &busy_here(), sent) else { panic!() };
         assert_eq!(
@@ -619,16 +662,16 @@ mod tests {
         );
         assert_eq!(lines, ["placed on lap (mem 87% free, disk 50% free, cpu 100% free)"]);
         assert_eq!(*asked.borrow(), ["lap"]);
-        let noted = |_: &str| Ok(Prepared { notes: vec!["note: the control plane has no copy".into()], ..prepared("main") });
+        let noted = |_: &str| Ok((Prepared { notes: vec!["note: the control plane has no copy".into()], ..prepared("main") }, ()));
         let Placed::Worker { lines, .. } = decide(&ask, &s, &busy_here(), noted) else { panic!() };
         assert_eq!(lines, ["placed on lap (mem 87% free, disk 50% free, cpu 100% free)", "note: the control plane has no copy"]);
 
-        let not_movable = |_: &str| Err(Unprepared::NotMovable("/w/web has a detached HEAD".into()));
+        let not_movable = |_: &str| Err::<(Prepared, ()), _>(Unprepared::NotMovable("/w/web has a detached HEAD".into()));
         assert_eq!(
             decide(&ask, &s, &busy_here(), not_movable),
             Placed::LocalWithNote("note: not placed on lap: /w/web has a detached HEAD; running here".into())
         );
-        let failed = |_: &str| Err(Unprepared::Failed(anyhow::anyhow!("transfer refused: full")));
+        let failed = |_: &str| Err::<(Prepared, ()), _>(Unprepared::Failed(anyhow::anyhow!("transfer refused: full")));
         assert_eq!(decide(&ask, &s, &busy_here(), failed), Placed::Failed("cannot place on lap: transfer refused: full".into()));
 
         let over_mem = Some(Caps { mem: Some(G), ..Caps::default() });
@@ -749,7 +792,7 @@ mod tests {
         let asked = RefCell::new(Vec::new());
         let ok = |w: &str| {
             asked.borrow_mut().push(w.to_string());
-            Ok(prepared("main"))
+            ready("main")
         };
         assert_eq!(by_control_plane(&ask, "box", answer(PlaceOn::Requester, "lap"), &reach, ok), Placed::Here(names(&["placed on lap"])));
         assert!(asked.borrow().is_empty());
@@ -770,7 +813,7 @@ mod tests {
             by_control_plane(&ask, "box", Err(Unplaced::Refused("fleet.place: denied".into())), &reach, ok),
             Placed::LocalWithNote("note: the control plane `box` didn't place it (fleet.place: denied): running here".into())
         );
-        let not_movable = |_: &str| Err(Unprepared::NotMovable("/w/web has a detached HEAD".into()));
+        let not_movable = |_: &str| Err::<(Prepared, ()), _>(Unprepared::NotMovable("/w/web has a detached HEAD".into()));
         assert_eq!(
             by_control_plane(&ask, "box", answer(PlaceOn::ControlPlane, "box"), &reach, not_movable),
             Placed::LocalWithNote("note: not placed on box: /w/web has a detached HEAD; running here".into())
@@ -798,20 +841,37 @@ mod tests {
     #[test]
     fn the_worker_gets_the_request_in_its_root() {
         let params = json!({"root": "/w/cfg", "env": {}, "sandbox": "web", "branch": "new-one", "base": null, "place": true});
-        let p = forwarded(params, "lap", Path::new("/fleet/control_plane/roots/h/cfg"), Some("main"));
+        let to = |root, base, profile| Forward { worker: "lap", root, base, placement: "P-0123456789AB", profile };
+        let p = forwarded(params, &to(Path::new("/fleet/control_plane/roots/h/cfg"), Some("main"), Some("work")));
         assert_eq!(
             p,
-            json!({"root": "/fleet/control_plane/roots/h/cfg", "env": {}, "sandbox": "web", "branch": "new-one", "base": "main", "machine": "lap"})
+            json!({"root": "/fleet/control_plane/roots/h/cfg", "env": {}, "sandbox": "web", "branch": "new-one", "base": "main",
+                   "machine": "lap", "placement": "P-0123456789AB", "profile": "work"})
         );
         assert!(!asked(&p));
-        let p = forwarded(json!({"root": "/w/cfg", "base": "v1"}), "lap", Path::new("/x"), None);
-        assert_eq!(p["base"], "v1");
+        let p = forwarded(json!({"root": "/w/cfg", "base": "v1", "profile": "typed"}), &to(Path::new("/x"), None, None));
+        assert_eq!((&p["base"], &p["placement"], p.get("profile")), (&json!("v1"), &json!("P-0123456789AB"), None), "the placer's profile, not the typed one");
 
         let r = tag_answer(crate::serve::proto::Response::ok(Some(1), json!({"instance": "web-2", "exit": 0})), "lap");
         assert_eq!(r.result, Some(json!({"instance": "web-2", "exit": 0, "machine": "lap"})));
         crate::serve::dts::assert_matches("VerbResult", r.result.as_ref().unwrap());
         let r = tag_answer(crate::serve::proto::Response::err(Some(1), "failed", "x"), "lap");
         assert!(r.result.is_none());
+    }
+
+    #[test]
+    fn the_forwards_end_says_whether_the_instance_may_exist() {
+        use crate::serve::proto::Response;
+        let ok = |v: Value| Forwarded::Answered(Response::ok(Some(1), v));
+        let failed = |data: Option<Value>| Forwarded::Answered(Response::err_with(Some(1), "failed", "x", data));
+        assert_eq!(ended(&ok(json!({"instance": "web-2", "exit": 0}))), Ended::Named("web-2"));
+        assert_eq!(ended(&ok(json!({"exit": 0, "instance": null}))), Ended::NoInstance);
+        assert_eq!(ended(&failed(Some(json!({"exit": 3, "instance": "kept"})))), Ended::Named("kept"), "a kept failed instance");
+        assert_eq!(ended(&failed(Some(json!({"exit": 3, "instance": null})))), Ended::NoInstance, "rolled back");
+        assert_eq!(ended(&failed(None)), Ended::NoInstance);
+        assert_eq!(ended(&Forwarded::NotSent(Response::err(Some(1), "failed", "lap: unreachable"))), Ended::NoInstance);
+        assert_eq!(ended(&Forwarded::Unsettled(None)), Ended::Unsettled, "the client left");
+        assert_eq!(ended(&Forwarded::Unsettled(Some(Response::err(Some(1), "failed", "lost")))), Ended::Unsettled, "the link was lost");
     }
 
     #[test]

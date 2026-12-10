@@ -11,8 +11,9 @@
 //!   a local verb's one connection, so a long build never holds up the link's
 //!   quick calls (`service::Handle::dial`: on its link, or routed). The
 //!   remote's `output`/`progress` are relayed with `request` rewritten to
-//!   the local id, its answer passed through. Its params are only checked
-//!   for shape here: whether its `root` exists only the machine can tell.
+//!   the local id, its answer passed through ([`Forwarded`]: whether the
+//!   machine may have taken it). Its params are only checked for shape
+//!   here: whether its `root` exists only the machine can tell.
 //! - Federated `instances.resolve` and `sandboxes.list` (`machines: true`):
 //!   this host and every machine, routed ones included, in parallel, each
 //!   machine given [`FANOUT_WAIT`] to answer; the joins are pure fns over
@@ -255,18 +256,36 @@ impl Drop for Holding<'_> {
     }
 }
 
-pub fn verb(id: Option<u64>, method: &str, params: Value, machine: &str, ctx: &VerbCtx, peer: &dyn verbs::Peer) -> Option<Response> {
-    let failed = |message: String| {
-        Some(Response::err_with(id, "failed", message, Some(json!({ "exit": null, "instance": null }))))
-    };
+#[derive(Debug)]
+pub enum Forwarded {
+    Answered(Response),
+    NotSent(Response),
+    Unsettled(Option<Response>),
+}
+
+impl Forwarded {
+    pub fn response(self) -> Option<Response> {
+        match self {
+            Forwarded::Answered(r) | Forwarded::NotSent(r) => Some(r),
+            Forwarded::Unsettled(r) => r,
+        }
+    }
+}
+
+pub fn failed(id: Option<u64>, message: String) -> Response {
+    Response::err_with(id, "failed", message, Some(json!({ "exit": null, "instance": null })))
+}
+
+pub fn verb(id: Option<u64>, method: &str, params: Value, machine: &str, ctx: &VerbCtx, peer: &dyn verbs::Peer) -> Forwarded {
+    let not_sent = |message: String| Forwarded::NotSent(failed(id, message));
     if ctx.links.entries().iter().all(|e| e.name != machine) && ctx.links.routed_one(machine).is_none() {
         let e = ctx.links.unknown(machine);
-        return Some(Response::err(id, e.code, e.message));
+        return Forwarded::NotSent(Response::err(id, e.code, e.message));
     }
     match check_verb_params(&params) {
         Ok(Some(agent)) => crate::devsbd::bridge::report_agent(agent),
         Ok(None) => {}
-        Err(e) => return Some(Response::err(id, e.code, e.message)),
+        Err(e) => return Forwarded::NotSent(Response::err(id, e.code, e.message)),
     }
     let _holding = Holding::new(ctx.held);
     let dialed = ctx.links.dial(machine).unwrap_or_else(|| Err(anyhow::anyhow!("no longer a machine here")));
@@ -274,7 +293,7 @@ pub fn verb(id: Option<u64>, method: &str, params: Value, machine: &str, ctx: &V
         Ok(duplex) => duplex,
         Err(e) => {
             let down = ctx.links.remotes().get(machine).filter(|m| m.state != LinkState::Connected).and_then(|m| m.error);
-            return failed(match down {
+            return not_sent(match down {
                 Some(why) => format!("{machine}: unreachable: {why}"),
                 None if ctx.links.remotes().get(machine).is_none() => format!("{machine}: unreachable: {e:#}"),
                 None => format!("{machine}: {e:#}"),
@@ -284,7 +303,7 @@ pub fn verb(id: Option<u64>, method: &str, params: Value, machine: &str, ctx: &V
     let shut_to_hang_up_there_even_without_ssh = duplex.stream.try_clone().ok();
     let mut link = match link::handshake(machine, duplex, HANDSHAKE, link::Over::Link) {
         Ok(link) => link,
-        Err(e) => return failed(e.to_string()),
+        Err(e) => return not_sent(e.to_string()),
     };
     (ctx.log)(&format!("{}: {method} on {machine}", ctx.who));
     let mut on = |n: Option<&Notification>| match n {
@@ -300,13 +319,13 @@ pub fn verb(id: Option<u64>, method: &str, params: Value, machine: &str, ctx: &V
     };
     let streamed = link.conn.call_streaming(method, strip(params), TICK, &mut on);
     let answer = match streamed {
-        Ok(Streamed::Answer(r)) => Some(Response { id, ..r }),
+        Ok(Streamed::Answer(r)) => Forwarded::Answered(Response { id, ..r }),
         Ok(Streamed::HungUp) => {
             (ctx.log)(&format!("{}: {method} on {machine}: the client left, closing the machine's connection", ctx.who));
-            None
+            Forwarded::Unsettled(None)
         }
-        Ok(Streamed::Lost) => failed(format!("{machine}: connection lost; the verb may still be running there")),
-        Err(e) => failed(format!("{machine}: {e:#}")),
+        Ok(Streamed::Lost) => Forwarded::Unsettled(Some(failed(id, format!("{machine}: connection lost; the verb may still be running there")))),
+        Err(e) => Forwarded::Unsettled(Some(failed(id, format!("{machine}: {e:#}")))),
     };
     if let Some(stream) = shut_to_hang_up_there_even_without_ssh {
         let _ = stream.shutdown(Shutdown::Both);

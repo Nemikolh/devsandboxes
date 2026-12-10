@@ -101,7 +101,7 @@ impl CliVerb {
 pub(crate) fn from_command(command: &Command, machine: Option<&str>) -> Option<CliVerb> {
     Some(match command {
         Command::Gc { force } if machine.is_some() => CliVerb::Gc { force: *force },
-        Command::Run { env, dispatcher, .. } if !env.is_empty() || dispatcher.is_some() => return None,
+        Command::Run { env, dispatcher, placement, .. } if !env.is_empty() || dispatcher.is_some() || placement.is_some() => return None,
         Command::Run { sandbox, name, branch, base, profile, json, reprobe, detach, place, .. } => CliVerb::Run {
             sandbox: sandbox.clone(),
             name: name.clone(),
@@ -380,6 +380,7 @@ fn prepare(
                 detach,
                 tty,
                 place,
+                placement: None,
                 ask: may_ask_to_approve,
             };
             Prepared { instance: None, ..one("run", serde_json::to_value(p)?, Some(&target)) }

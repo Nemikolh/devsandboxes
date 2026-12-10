@@ -139,11 +139,11 @@ fn deliver_params(job: &OpenJob) -> Result<DeliverParams, String> {
 
 const MAX_URL: usize = crate::devsbd::notify::MAX_RECORD;
 
-const MAX_INSTANCE: usize = 256;
+pub(crate) const MAX_INSTANCE: usize = 256;
 
 const MAX_PROFILE: usize = 64;
 
-fn valid_instance(name: &str) -> bool {
+pub(crate) fn valid_instance(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && chars.all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))

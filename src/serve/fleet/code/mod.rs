@@ -1601,14 +1601,15 @@ mod tests {
         std::fs::write(there.join("later"), "wip\n").unwrap();
         let before = source_state(&web);
         let entry = crate::serve::fleet::placements::Entry {
+            id: "P-0123456789AB".into(),
             machine: "w".into(),
             instance: "web-2".into(),
             sandbox: "web".into(),
             root: cfg.clone(),
-            folder: web.clone(),
-            remote: there.clone(),
-            repo: moved.repo.clone(),
-            branch: moved.branch.clone(),
+            profile: None,
+            moved: Some(moved.clone()),
+            remotes: Default::default(),
+            github: Vec::new(),
         };
         let back = fetch::fetch_back(&entry, |haves| t.fetch_instance("web-2", haves), &t).unwrap();
         assert!(back.fetched > 0);

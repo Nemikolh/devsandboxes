@@ -37,7 +37,7 @@ mod lifecycle;
 mod mounts;
 pub(crate) mod notes;
 mod origin;
-mod profile;
+pub(crate) mod profile;
 mod progress;
 pub(crate) mod remotes;
 mod ssh_agent;
@@ -54,7 +54,6 @@ pub(crate) use git::{check_repo, host_git, host_git_bare, host_git_new, read_ori
 pub(crate) use origin::{fetch_trusted_origin, trust_key, Fetched, Refs};
 pub(crate) use gpu::gpu_decision;
 pub(crate) use lifecycle::{exec_lifecycle, hook_steps, Hook};
-pub(crate) use profile::choose_profile;
 pub(crate) use ssh_agent::{
     ssh_agent_dir, ssh_agent_link_path, ssh_agent_refresh, SSH_AGENT_TARGET,
 };
@@ -86,6 +85,7 @@ pub struct RunExtras {
     pub env: Vec<(String, String)>,
     pub dispatcher: Option<String>,
     pub profile: Option<String>,
+    pub placement: Option<String>,
     pub unapproved: Unapproved,
 }
 
@@ -109,6 +109,9 @@ pub fn run(
         if let Some((k, _)) = extras.env.iter().find(|(k, _)| crate::devsbd::control::denied_env(k)) {
             bail!("--env `{k}` may not be set by a dispatcher");
         }
+    }
+    if let Some(id) = &extras.placement {
+        check_placement(dir, id)?;
     }
     let config = match Config::load(dir) {
         Ok(config) if !config.sandboxes.is_empty() => config,
@@ -161,13 +164,17 @@ pub fn run(
 
     let mut state = State::load()?;
     let project = services::project_id(dir)?;
-    let allowed = config.allowed_profiles(&sandbox);
-    let last = state.last_profile.get(&project).and_then(|m| m.get(&sandbox_name));
-    let profile = choose_profile(&sandbox_name, &allowed, extras.profile.as_deref(), last.map(String::as_str))?;
-    if let Some(note) = profile::profile_note(&allowed, profile.as_deref(), extras.profile.is_some()) {
-        notes::line(note);
-    }
-    let remember = extras.profile.is_some() && extras.dispatcher.is_none();
+    let placed = extras.placement.is_some();
+    let profile = if placed {
+        profile::as_sent(&config, &sandbox_name, &sandbox, extras.profile.as_deref())?
+    } else {
+        let chosen = profile::choose(&config, &sandbox_name, &sandbox, &state, &project, extras.profile.as_deref())?;
+        if let Some(note) = chosen.note {
+            notes::line(note);
+        }
+        chosen.profile
+    };
+    let remember = extras.profile.is_some() && extras.dispatcher.is_none() && !placed;
     let extras = RunExtras { profile: profile.clone(), ..extras };
     let instance = match instance_name {
         Some(name) => name,
@@ -238,6 +245,7 @@ pub fn run(
         bind_dirs: Vec::new(),
         dispatcher: extras.dispatcher.clone(),
         profile: profile.clone(),
+        placement: extras.placement.clone(),
         config_dir: Some(config_dir.clone()),
         extra_env: effective_extra_env(&extras.env, None),
         forwarded_ports: Default::default(),
@@ -259,7 +267,7 @@ pub fn run(
         claim_name(fresh, &instance, &instance_id)?;
         fresh.instances.insert(instance.clone(), provisional);
         if let Some(p) = profile.filter(|_| remember) {
-            fresh.last_profile.entry(project).or_default().insert(sandbox_name.clone(), p);
+            profile::remember(fresh, &project, &sandbox_name, &p);
         }
         Ok(())
     })?;
@@ -312,6 +320,17 @@ pub fn run(
         }
     });
     log.outcome(result).map(|()| Some(instance))
+}
+
+#[cfg(unix)]
+fn check_placement(dir: &Path, id: &str) -> Result<()> {
+    let data = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))?;
+    crate::serve::fleet::placements::check_placed_run(&data, dir, id)
+}
+
+#[cfg(not(unix))]
+fn check_placement(_: &Path, _: &str) -> Result<()> {
+    bail!("--placement: a placed run needs the host daemon, which is unix-only")
 }
 
 pub(super) fn missing_folder(dir: &Path, what: &str, config: &str) -> String {
@@ -497,6 +516,7 @@ pub(crate) fn materialize(
         .clone()
         .or_else(|| prior.and_then(|i| i.dispatcher.clone()));
     let profile = extras.profile.clone().or_else(|| prior.and_then(|i| i.profile.clone()));
+    let placement = extras.placement.clone().or_else(|| prior.and_then(|i| i.placement.clone()));
     let prior_config_dir = prior.and_then(|i| i.config_dir.clone());
     let forwarded_ports = prior.map(|i| i.forwarded_ports.clone()).unwrap_or_default();
     let done = prior.and_then(|i| i.done);
@@ -934,6 +954,7 @@ pub(crate) fn materialize(
         bind_dirs,
         dispatcher,
         profile,
+        placement,
         config_dir: Some(prior_config_dir.unwrap_or(config_dir)),
         extra_env: run_env,
         forwarded_ports,
@@ -1288,6 +1309,7 @@ mod tests {
             bind_dirs: Vec::new(),
             dispatcher: None,
             profile: None,
+            placement: None,
             config_dir: None,
             extra_env: Default::default(),
             forwarded_ports: Default::default(),

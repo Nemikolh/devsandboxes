@@ -478,6 +478,9 @@ pub fn admit(method: &str, mut params: Value, peer: &Peer, reach: &Reach, state:
     if method.starts_with("fleet.") {
         return Err(ApiError::denied(format!("`{method}` goes by this host's control plane, not its trust table")));
     }
+    if method == "run" {
+        admit_placed(&params, peer, reach)?;
+    }
     if reach.trust == Trust::Full {
         if verbs::is_verb(method)
             && let Some(obj) = params.as_object_mut()
@@ -588,6 +591,26 @@ fn fetch_in_fleet_root(obj: &serde_json::Map<String, Value>, reach: &Reach, stat
         Some((_, i)) if i.config_dir.as_deref().is_some_and(under) && under(&i.folder) => Ok(()),
         _ => Err(ApiError::not_found(format!("no instance `{name}` under this member's fleet root for the caller"))),
     }
+}
+
+fn admit_placed(params: &Value, peer: &Peer, reach: &Reach) -> Result<(), ApiError> {
+    if params.get("place").is_some_and(|v| v != &Value::Bool(false) && !v.is_null()) {
+        return Err(ApiError::denied(format!(
+            "`run` from `{}` with `place`: a run is placed only by this member's own user, never for a link peer",
+            peer.name
+        )));
+    }
+    if params.get("placement").is_none_or(Value::is_null) {
+        return Ok(());
+    }
+    let root = params.get("root").and_then(Value::as_str).ok_or_else(|| ApiError::invalid("`root` must be a path"))?;
+    if !std::fs::canonicalize(root).is_ok_and(|real| reach.in_fleet_root(&real)) {
+        return Err(ApiError::denied(format!(
+            "`run` from `{}` with `placement`: a placed run goes into its placer's fleet root here, and {root} isn't in `{}`'s",
+            peer.name, peer.name
+        )));
+    }
+    Ok(())
 }
 
 fn peer_env(obj: &mut serde_json::Map<String, Value>, peer: &Peer) -> Result<(), ApiError> {
@@ -986,6 +1009,38 @@ mod tests {
         for r in [&r, &full] {
             assert_eq!(admit("placements.fetch", json!({"instance": "x"}), &s, r, &state).unwrap_err().code, "denied");
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_peer_never_places_and_carries_a_placement_into_its_fleet_root_only() {
+        let base = scratch("placed");
+        let root = base.join("fleet/control_plane");
+        std::fs::create_dir_all(root.join("roots/h/cfg")).unwrap();
+        std::fs::create_dir_all(base.join("fleet/other/roots/h/cfg")).unwrap();
+        let state = state_with(&base, &root);
+        let placed = root.join("roots/h/cfg");
+        let worker = fleet(&root);
+        let full = Reach { trust: Trust::Full, ..worker.clone() };
+        let run = |extra: Value| {
+            let mut p = json!({"root": placed, "sandbox": "web", "env": {}});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            p
+        };
+        for r in [&worker, &full] {
+            let e = admit("run", run(json!({"place": true})), &peer(&root), r, &state).unwrap_err();
+            assert_eq!(e.code, "denied", "{:?}", r.trust);
+            assert!(e.message.contains("with `place`: a run is placed only by this member's own user"), "{}", e.message);
+            assert!(admit("run", run(json!({"place": false})), &peer(&root), r, &state).is_ok());
+            assert!(admit("run", run(json!({"placement": "P-0123456789AB"})), &peer(&root), r, &state).is_ok(), "its own fleet root");
+            for elsewhere in [base.join("fleet/other/roots/h/cfg"), root.join("roots/h/../../../other/roots/h/cfg"), base.join("nope")] {
+                let p = json!({"root": elsewhere, "sandbox": "web", "env": {}, "placement": "P-0123456789AB"});
+                let e = admit("run", p, &peer(&root), r, &state).unwrap_err();
+                assert_eq!(e.code, "denied", "{}", elsewhere.display());
+                assert!(e.message.contains("with `placement`: a placed run goes into its placer's fleet root here"), "{}", e.message);
+            }
+        }
+        assert!(admit("rebuild", json!({"root": placed, "instance": "in", "env": {}, "place": true}), &peer(&root), &full, &state).is_ok(), "only `run` places");
         let _ = std::fs::remove_dir_all(&base);
     }
 

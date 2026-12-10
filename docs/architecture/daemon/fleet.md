@@ -228,9 +228,11 @@ link: `src/serve/fleet/pty_client.rs` (`Request`, `header`, `End`,
 `src/serve/fleet/placed.rs` (`worth_placing`, `workers`,
 `reachable_workers`, `fleet_root`, `CAPACITY_WAIT`, `with_fresh`,
 `spec`, `candidates`, `Ask`, `decide`, `Placed`, `start_point`, `lines`,
-`forwarded`, `tag_answer`, `Tagged`), `src/serve/daemon.rs`
-(`placed_run`, `fresh_capacities`, `fleet_root_on`, `remote_verb`,
-`Shared::capacity`, `Shared::own`, `Options::local_capacity`), `src/serve/verbs.rs` (`RunParams::place`),
+`forwarded`, `Forward`, `tag_answer`, `Tagged`), `src/serve/fleet/placements.rs`
+(`Entry`, `fresh_id`, `record`, `settle`, `check_placed_run`), `src/serve/daemon.rs`
+(`placed_run`, `record_placement`, `settle_placement`, `fresh_capacities`, `fleet_root_on`, `remote_verb`,
+`Shared::capacity`, `Shared::own`, `Options::local_capacity`), `src/serve/verbs.rs` (`RunParams::place`,
+`RunParams::placement`), `src/commands/run/profile.rs` (`choose_at`), `src/commands/run/remotes.rs` (`record_at`),
 `src/serve/verbs_client.rs` (`run_target`, `Streaming`),
 `src/serve/machines/cli.rs` (`plan`); versions:
 `src/serve/fleet/update.rs` (`HELLO`, `hello_of`, `hello_for`, `is_control_plane`,
@@ -931,18 +933,19 @@ there). Bodies wait in `roots/.in/` (a cache-only bundle's in
 **Fetch-back** (`code::fetch`; fleet plan decision 76). The host that
 placed an instance pulls its work back: `devsandbox fetch
 <machine>/<instance>` (`commands/fetch.rs`) asks this host's daemon
-`placements.fetch`, which needs a record of the placement:
-`placements.json` next to `state.toml` (`fleet::placements`, versioned,
-a locked read-modify-write renamed into place), one `placements::Entry`
-per placed run (the worker by this host's name for it, the instance's
-name there, the sandbox, the local config root, the local checkout of
-`folder`, its path on the worker, the repo identity and the branch
-sent), written by the daemon when the run's answer names the instance
-([In the `run` verb](#in-the-run-verb)); a repeat of the same name on
-the same machine replaces it, and an `rm` typed here drops it (below).
-`placements::find`
-takes `machine` and `instance`, or a bare `instance` that exactly one
-entry has. Then (`fetch::fetch_back`):
+`placements.fetch`, which needs the placement's record in
+`placements.json` ([In the `run` verb](#in-the-run-verb), *The placement
+record*): its `moved` folder (`placed::MovedFolder`: the local checkout
+of `folder`, its path on the worker, the repo identity and the branch
+sent); an entry without one has nothing to land in, so `rm` and `done`
+don't fetch it (`daemon.rs` `moved_code`). `rm` and `done` read a
+`placements.json` of another version as empty, with a warning
+(`placements::load_for_removal`): this version can fetch nothing back
+from it, so it doesn't hold up removing an instance; one that doesn't
+read or parse still refuses `rm` (below). `placements::find` takes
+`machine` and `instance`, or a bare `instance` that exactly one named
+entry has (an entry whose run hasn't answered yet has none). Then
+(`fetch::fetch_back`):
 
 - The local checkout must still be the repo sent (`fetch::check_local`:
   the identity of its placed branch, of its devsandbox root or of
@@ -1331,6 +1334,17 @@ destination the same way), so a placed run needs no ssh of its own. A
   `note: not placed: <tie>, <tie>…; running here` first in the output
   (`placed::tied`). A config that doesn't load or resolve is left to the
   local run to report (no note).
+- **The profile** (`run::profile::choose_at`): chosen here, as a local
+  `run` of the request's root would choose it (`profile::choose`: the
+  request's `profile`, else this host's `last_profile` for the root's
+  project and sandbox while still allowed, else the first allowed), once
+  a machine wins and before its code moves: the `prepare` that
+  `placed::decide` and `placed::by_control_plane` call chooses it, then
+  moves the code, and hands both to `Placed::Worker` (`with`). One that
+  can't be chosen (a `profile` the sandbox doesn't allow) refuses the run
+  (`failed`, `cannot place on <worker>: …`), nothing moved or forwarded;
+  a run that stays here leaves it to the local `run`. A `profile`
+  the user typed sets this host's `last_profile`, as a local run's does.
 - **Fresh reports** (`daemon.rs` `fresh_capacities`): each reachable
   machine is asked `capacity.get`, in parallel, each on a fresh `API`
   stream over any path to it (`service::Handle::open_member`: its link's
@@ -1363,9 +1377,47 @@ destination the same way), so a placed run needs no ssh of its own. A
   `note: not placed on <worker>: <why>; running here` first in the
   output; `Failed` is the verb's `failed` error (`cannot place on
   <worker>: …`), nothing runs elsewhere.
-- **Forward**: the request as a `machine` one (`placed::forwarded`:
-  `machine` the worker, `root` its `Prepared::remote_root`, `place`
-  dropped so the worker never places again), through `remote_verb` as any machine verb
+- **The placement record** (`daemon.rs` `record_placement`,
+  `fleet::placements`), before the forward: `placements.json` next to
+  `state.toml` (versioned, a locked read-modify-write renamed into
+  place) gets one `placements::Entry` per placed run: a placement id
+  minted here (`placements::fresh_id`: `P-` and 12 random Crockford
+  base32 characters), the worker by this host's name for it, the
+  instance's name there (empty until the answer), the sandbox, the local
+  config root, the profile chosen here, the `folder` repo `placed::moved`
+  carries (`Placed::Worker`'s `placed::MovedFolder`: the local checkout,
+  its path on the worker, the branch, the repo identity; none when no
+  repo was sent) for fetch-back ([Moving code](#moving-code)), and the
+  remotes of every checkout the code came from (`Placed::Worker`'s
+  `hosts`), recorded here by `remotes::record_at` into this host's
+  `state.toml` as a local run records them (once per folder, never
+  re-read: [GitHub fence](../credentials/fence.md)), each folder's
+  record and the GitHub fence they make kept on the entry. The record's
+  lines and the profile note (`profile::profile_note`) go into the
+  output. A record or write that fails refuses the run (`failed`), nothing
+  forwarded; a `placements.json` of another version is never rewritten,
+  so placing refuses until it is deleted, the error saying so and that
+  its placements then can't be fetched back. Once the forward ends
+  (`daemon.rs` `settle_placement`, `placed::ended` over the
+  `machines::forward::Forwarded` it ended with, `placements::settle`):
+  an answer that names the instance (a successful or a detached one, or
+  a failure that kept its instance: `data.instance`) names the entry,
+  replacing an older entry of that name on that machine; a name that
+  isn't an instance name (`placements::valid_instance`) counts as none.
+  An answer that names none, or a forward that never reached the worker
+  (`Forwarded::NotSent`: no link, the dial or hello failed), drops it. A
+  forward that may have reached it without an answer
+  (`Forwarded::Unsettled`: the link lost, the call erred, the client
+  left) keeps it pending: the worker's instance, if the run made one,
+  carries its id. Nothing names a pending entry later (the worker's
+  rows don't carry the id), nor does `rm` drop it, which goes by name.
+  A write that fails there is a line in the daemon's log. The worker's
+  own record of the placement is the id alone (`Instance::placement`).
+- **Forward**: the request as a `machine` one (`placed::forwarded`
+  over a `placed::Forward`: `machine` the worker, `root` its
+  `Prepared::remote_root`, `place` dropped so the worker never places
+  again, `placement` the entry's id, `profile` the one chosen here, or
+  none), through `remote_verb` as any machine verb
   ([machines](machines.md#forwarded-requests); a routed worker's over
   its route, `Handle::dial`). Its output starts with
   `placed on <worker> (<reasons>)` and a `warning: <worker>: over cap: …`
@@ -1373,14 +1425,17 @@ destination the same way), so a placed run needs no ssh of its own. A
   answer carry `machine` (`placed::Tagged`, `placed::tag_answer`), so the
   CLI prints `<worker>/<instance>`, cancels there on Ctrl-C, and the
   dashboard's status line names it so.
-- **The record** (`daemon.rs` `record_placement`): an answer that names
-  the instance (a successful or a detached one; never a failure) adds
-  the placement to `placements.json`, from the `folder` repo
-  `placed::moved` carries (`Placed::Worker`'s `placed::MovedFolder`:
-  the local checkout, its path on the worker, the branch, the repo
-  identity), for fetch-back ([Moving code](#moving-code)). A write that
-  fails is a line in the daemon's log; the run is the worker's either
-  way.
+- **On the worker**: the forwarded `run` is `run --placement <id>`
+  (`RunParams::placement`, `verbs::argv`; the flag hidden), which `run`
+  refuses unless the id has the minted shape and the root is under a
+  fleet root (`placements::check_placed_run`,
+  `worker_policy::fleet_root_of`). It keeps the id on the instance
+  (`Instance::placement`; `rebuild` keeps it), and takes the profile as
+  sent (`profile::as_sent`: checked against its copy of the config, none
+  when none was sent, never its own `last_profile` or first allowed),
+  printing no profile note and setting no `last_profile`. A
+  CLI `run --placement` runs in-process, never through the daemon
+  (`verbs_client::from_command`).
 - **A new branch** (`placed::start_point`): a `--branch` the source
   checkout doesn't have was bundled as its current branch
   (`code::offer`), and the moved checkout has no remote for `run` to
@@ -2866,6 +2921,15 @@ Each request goes through `lent::admit` at the top of `handle`, before
 any dispatch. Under either trust `member.*`, `membership.*`, `graph.*`,
 `link.*`, `links.*` and `placements.*` are `denied`: this member's own settings,
 membership log, link graph, links and placements are its local clients' only.
+A peer's `run` with `place` is `denied` too (`lent::admit_placed`): only
+this member's own user places, so a peer never makes this host the home
+of a placement, whose credentials would be this host's. A peer's `run`
+with `placement` is admitted only into that peer's own fleet root here
+(the root canonicalized), the one its placed runs move into. The daemon
+holds the same rule at dispatch (`daemon.rs` `placement_from`,
+`placed_run`): a local client's `run` with `placement` is `denied` (only
+a placer's daemon sends one, over its link), and `placed_run` places for
+a local client only.
 
 `fleet.*` (a removal from the fleet: *How a machine leaves*, at the top;
 a member's placed run) goes by the key the caller proved, not by trust:

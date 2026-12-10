@@ -68,6 +68,8 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_env: BTreeMap<String, String>,
@@ -426,6 +428,7 @@ mod tests {
                 bind_dirs: Vec::new(),
                 dispatcher: Some("pr-dispatcher".into()),
                 profile: Some("work".into()),
+                placement: None,
                 config_dir: Some("/home/u/.devsandboxes".into()),
                 extra_env: BTreeMap::from([("PR_NUMBER".into(), "42".into())]),
                 forwarded_ports: BTreeMap::from([("8080:3000".into(), 8081)]),

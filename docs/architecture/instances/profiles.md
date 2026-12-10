@@ -16,6 +16,7 @@ Code: `src/config.rs` (`Config::profiles`, `Profile`, `check_profile_name`,
 `materialize`, `RunExtras::profile`), `src/commands/profile.rs`
 (`profile`, `set_profile_at`, `Refused`, `profile_line`, `show_lines`),
 `src/serve/api.rs` (`instances_set_profile`, `ProfileSet`),
+`src/serve/daemon.rs` (`placed_run`; `profile::choose_at`, `remember`),
 `src/serve/machines/cli/calls.rs` (`Use::Profile`), `src/commands/dispatch.rs`
 (`handle_with`, `ensure_args`); shown by `src/snapshot.rs`
 (`InstanceRow::profile`, `profile_disallowed`, `SandboxRow::profiles`,
@@ -62,8 +63,8 @@ its sandbox allowed none at creation. `State::last_profile` maps project id
 `run --profile` or switched to ([Switching](#switching)). `rm` never prunes it, so it outlives the sandbox's last
 instance.
 
-`run` chooses with `choose_profile`, over `Config::allowed_profiles`,
-before any work: a `--profile` must be in the allowed set (else the run
+`run` chooses with `profile::choose` (`choose_profile`, over
+`Config::allowed_profiles`, and `profile_note`), before any work: a `--profile` must be in the allowed set (else the run
 fails, naming the set, or saying the sandbox has no profiles); without
 one, the sandbox's `last_profile` while it is still allowed, else the first
 allowed; nothing when nothing is allowed. Never a prompt. When more than
@@ -80,7 +81,15 @@ profile its sandbox no longer allows keeps it, flagged where it is shown
 
 `--profile` reaches `run` from the CLI and from the API's `run` verb
 (`RunParams::profile`, [verbs](../daemon/verbs.md)), local, forwarded to a
-machine or placed; the dashboard's `run` passes none. No control request
+machine or placed; the dashboard's `run` passes none. A placed run's
+profile is chosen on the placer, the host the user typed at, by the same
+rule over its own `last_profile` (`profile::choose_at`, called by the
+daemon's `placed_run`): the placer prints the note, a typed `--profile`
+sets its `last_profile`, and the placement record keeps the choice
+([fleet](../daemon/fleet.md#in-the-run-verb)). The worker gets it as
+`--profile`, with `--placement`, and checks it against its copy of the
+config like any `--profile`, printing no note and setting no
+`last_profile` of its own. No control request
 (`devsbd` `ctl.rs`, `commands::dispatch`'s `Request`) carries a profile, so a
 container can never choose one, nor switch one ([Switching](#switching)).
 

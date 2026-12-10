@@ -32,6 +32,7 @@ use super::repo::{self, QUICK, Repo, WHOLE, run};
 use super::{BUNDLE_LIMIT, Transfer, wip};
 use crate::commands::run::host_git;
 use crate::serve::api::ApiError;
+use crate::serve::fleet::placed::MovedFolder;
 use crate::serve::fleet::placements::Entry;
 use crate::serve::fleet::transfer::Receivers;
 use crate::state::{Instance, State};
@@ -213,12 +214,13 @@ pub fn hidden_prefix(machine: &str, instance: &str) -> Result<String> {
 
 pub fn fetch_back(entry: &Entry, ask: impl FnOnce(&[String]) -> Result<Fetched>, t: &dyn Transfer) -> Result<FetchedBack> {
     let prefix = hidden_prefix(&entry.machine, &entry.instance)?;
-    let local = &entry.folder;
-    check_local(local, entry)?;
+    let moved = entry.moved.as_ref().with_context(|| format!("{}/{} was placed with no repo from this host", entry.machine, entry.instance))?;
+    let local = &moved.local;
+    check_local(entry, moved)?;
     let haves = repo::tips(Repo::Checkout(local))?;
     let fetched = ask(&haves)?;
-    if fetched.repo != entry.repo {
-        bail!("{} on {} is repo {}, not {} as placed from {}", entry.instance, entry.machine, fetched.repo, entry.repo, local.display());
+    if fetched.repo != moved.repo {
+        bail!("{} on {} is repo {}, not {} as placed from {}", entry.instance, entry.machine, fetched.repo, moved.repo, local.display());
     }
     let file = repo::TempPath::new(&Repo::Checkout(local).git_dir()?, "fetch");
     let (bundle, size) = match &fetched.bundle {
@@ -232,17 +234,18 @@ pub fn fetch_back(entry: &Entry, ask: impl FnOnce(&[String]) -> Result<Fetched>,
     Ok(FetchedBack { machine: entry.machine.clone(), instance: entry.instance.clone(), folder: local.clone(), refs, fetched: size })
 }
 
-pub fn check_local(local: &Path, entry: &Entry) -> Result<()> {
+pub fn check_local(entry: &Entry, moved: &MovedFolder) -> Result<()> {
+    let local = &moved.local;
     if repo::probe(local)?.is_none() {
         bail!("{} (where {}/{} was placed from) isn't a git checkout any more", local.display(), entry.machine, entry.instance);
     }
-    let heads = format!("refs/heads/{}", entry.branch);
+    let heads = format!("refs/heads/{}", moved.branch);
     for rev in [heads.as_str(), repo::ROOT_REF, "HEAD"] {
-        if repo::commit_at(Repo::Checkout(local), rev)?.is_some() && repo::identity(Repo::Checkout(local), rev)? == entry.repo {
+        if repo::commit_at(Repo::Checkout(local), rev)?.is_some() && repo::identity(Repo::Checkout(local), rev)? == moved.repo {
             return Ok(());
         }
     }
-    bail!("{} isn't repo {} any more (where {}/{} was placed from)", local.display(), entry.repo, entry.machine, entry.instance)
+    bail!("{} isn't repo {} any more (where {}/{} was placed from)", local.display(), moved.repo, entry.machine, entry.instance)
 }
 
 pub fn land(checkout: &Path, prefix: &str, fetched: &Fetched, bundle: Option<&Path>) -> Result<BTreeMap<String, String>> {
@@ -489,15 +492,22 @@ mod tests {
         std::fs::write(there.join("README"), "worker\n").unwrap();
         git(&there, &["commit", "-q", "-am", "on the worker"]);
         std::fs::write(there.join("wip"), "uncommitted\n").unwrap();
+        let moved = MovedFolder {
+            local: web.clone(),
+            remote: there.clone(),
+            repo: repo::identity(Repo::Checkout(&web), "HEAD").unwrap(),
+            branch: "main".into(),
+        };
         let entry = Entry {
+            id: "P-0123456789AB".into(),
             machine: "lap".into(),
             instance: "web-2".into(),
             sandbox: "web".into(),
             root: dir.join("cfg"),
-            folder: web.clone(),
-            remote: there.clone(),
-            repo: repo::identity(Repo::Checkout(&web), "HEAD").unwrap(),
-            branch: "main".into(),
+            profile: None,
+            moved: Some(moved),
+            remotes: Default::default(),
+            github: Vec::new(),
         };
         (dir, web, there, entry)
     }
@@ -549,7 +559,10 @@ mod tests {
 
         let err = |e: &Entry| format!("{:#}", fetch_back(e, ask, &OutDir(fleet.clone())).unwrap_err());
         assert!(err(&Entry { machine: "a/b".into(), ..entry.clone() }).contains("can't name a ref"), "a placement whose names can't be refs");
-        assert!(err(&Entry { repo: "0000000000000000".into(), ..entry.clone() }).contains("isn't repo 0000000000000000 any more"), "a placement whose repo isn't the checkout's");
+        let moved = entry.moved.clone().unwrap();
+        let other_repo = Entry { moved: Some(MovedFolder { repo: "0000000000000000".into(), ..moved.clone() }), ..entry.clone() };
+        assert!(err(&other_repo).contains("isn't repo 0000000000000000 any more"), "a placement whose repo isn't the checkout's");
+        assert!(err(&Entry { moved: None, ..entry.clone() }).contains("was placed with no repo from this host"), "nothing to land in");
         let other = dir.join("other");
         std::fs::create_dir_all(&other).unwrap();
         git(&other, &["init", "-q", "-b", "main"]);
@@ -560,7 +573,7 @@ mod tests {
             Ok(serde_json::from_value(v)?)
         };
         let e = format!("{:#}", fetch_back(&entry, lie, &OutDir(fleet.clone())).unwrap_err());
-        assert!(e.contains(&format!("not {} as placed from", entry.repo)), "{e}");
+        assert!(e.contains(&format!("not {} as placed from", moved.repo)), "{e}");
         assert_eq!(user_state(&web), before);
         let _ = std::fs::remove_dir_all(&dir);
     }

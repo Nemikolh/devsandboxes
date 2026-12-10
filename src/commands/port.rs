@@ -707,6 +707,7 @@ image = "node"
             bind_dirs: Vec::new(),
             dispatcher: None,
             profile: None,
+            placement: None,
             config_dir: None,
             extra_env: Default::default(),
             forwarded_ports: Default::default(),

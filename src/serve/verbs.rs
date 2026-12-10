@@ -105,6 +105,12 @@ pub struct RunParams {
     /// the subprocess runs here either way.
     #[serde(default)]
     pub place: bool,
+    /// The placement id the placer minted for this run (`run
+    /// --placement`), set by the placing daemon only; refused on a root
+    /// that isn't a fleet root (docs/architecture/daemon/fleet.md, *The
+    /// placement record*).
+    #[serde(default)]
+    pub placement: Option<String>,
     /// Answer `approve` instead of refusing a claim version its credential
     /// hasn't approved, rolled back, having recorded it pending: the client
     /// asks on its own TTY, approves, and resends.
@@ -233,6 +239,7 @@ pub enum Verb {
         branch: Option<String>,
         base: Option<String>,
         profile: Option<String>,
+        placement: Option<String>,
         json: bool,
         reprobe: bool,
         ask: bool,
@@ -295,6 +302,7 @@ pub fn parse(method: &str, params: Value) -> Result<VerbRequest, ApiError> {
                 branch: p.branch,
                 base: p.base,
                 profile: p.profile,
+                placement: p.placement,
                 json: p.json,
                 reprobe: p.reprobe,
                 ask: p.ask,
@@ -366,11 +374,12 @@ pub fn argv(req: &VerbRequest) -> Vec<String> {
         }
     };
     let target = match &req.verb {
-        Verb::Run { sandbox, name, branch, base, profile, json, reprobe, ask } => {
+        Verb::Run { sandbox, name, branch, base, profile, placement, json, reprobe, ask } => {
             flag(&mut args, "name", name);
             flag(&mut args, "branch", branch);
             flag(&mut args, "base", base);
             flag(&mut args, "profile", profile);
+            flag(&mut args, "placement", placement);
             if *json {
                 args.push("--json".into());
             }
@@ -1004,7 +1013,7 @@ pub(crate) mod tests {
         let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let lead = ["--in-process", "-C", "/cfg"];
         let with = |rest: &[&str]| s(&[&lead[..], rest].concat());
-        let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, json: false, reprobe: false, ask: false };
+        let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, placement: None, json: false, reprobe: false, ask: false };
         assert_eq!(argv(&req(run, false)), with(&["run", "--", "web"]));
         let run = Verb::Run {
             sandbox: "-web".into(),
@@ -1012,13 +1021,26 @@ pub(crate) mod tests {
             branch: Some("feat/x".into()),
             base: Some("-odd".into()),
             profile: Some("work".into()),
+            placement: Some("P-0123456789AB".into()),
             json: true,
             reprobe: true,
             ask: true,
         };
         assert_eq!(
             argv(&req(run, true)),
-            with(&["run", "--name=w2", "--branch=feat/x", "--base=-odd", "--profile=work", "--json", "--reprobe", "--fail-on-ask", "--", "-web"])
+            with(&[
+                "run",
+                "--name=w2",
+                "--branch=feat/x",
+                "--base=-odd",
+                "--profile=work",
+                "--placement=P-0123456789AB",
+                "--json",
+                "--reprobe",
+                "--fail-on-ask",
+                "--",
+                "-web",
+            ])
         );
         assert_eq!(argv(&req(Verb::Rebuild { target: one("w"), force: true, reprobe: false }, false)), with(&["rebuild", "--force", "--", "w"]));
         assert_eq!(
@@ -1056,22 +1078,23 @@ pub(crate) mod tests {
             branch: Some("-b".into()),
             base: Some("origin/main".into()),
             profile: Some("work".into()),
+            placement: Some("P-0123456789AB".into()),
             json: true,
             reprobe: true,
             ask: true,
         };
         match parse(run) {
-            Command::Run { sandbox, name, branch, base, profile, env, dispatcher, json, reprobe, detach, place, fail_on_ask } => {
+            Command::Run { sandbox, name, branch, base, profile, placement, env, dispatcher, json, reprobe, detach, place, fail_on_ask } => {
                 assert!(fail_on_ask);
                 assert_eq!(sandbox.as_deref(), Some("-web"));
-                assert_eq!(profile.as_deref(), Some("work"));
+                assert_eq!((profile.as_deref(), placement.as_deref()), (Some("work"), Some("P-0123456789AB")));
                 assert_eq!((name.as_deref(), branch.as_deref(), base.as_deref()), (Some("w2"), Some("-b"), Some("origin/main")));
                 assert!(json && reprobe && env.is_empty() && dispatcher.is_none() && !detach && !place);
             }
             _ => panic!("not run"),
         }
-        let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, json: false, reprobe: false, ask: false };
-        assert!(matches!(parse(run), Command::Run { name: None, branch: None, base: None, profile: None, json: false, reprobe: false, .. }));
+        let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, placement: None, json: false, reprobe: false, ask: false };
+        assert!(matches!(parse(run), Command::Run { name: None, branch: None, base: None, profile: None, placement: None, json: false, reprobe: false, .. }));
         match parse(Verb::Rebuild { target: one("-x"), force: true, reprobe: true }) {
             Command::Rebuild { name, all, force, reprobe, detach: false } => {
                 assert_eq!((name.as_deref(), all, force, reprobe), (Some("-x"), false, true, true))
@@ -1165,7 +1188,7 @@ pub(crate) mod tests {
 
     #[test]
     fn detach_answers_at_registration_or_spawn() {
-        let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, json: false, reprobe: false, ask: false };
+        let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, placement: None, json: false, reprobe: false, ask: false };
         assert_eq!(detach_at(&req(run.clone(), false)), DetachAt::Never);
         assert_eq!(detach_at(&req(run, true)), DetachAt::Registered);
         assert_eq!(detach_at(&req(Verb::Rebuild { target: one("w"), force: false, reprobe: false }, true)), DetachAt::Registered);
@@ -1432,7 +1455,7 @@ pub(crate) mod tests {
         let quoted = m.replace('\'', "'\\''");
         let (runner, dir) = script_runner("approve", &format!("echo 'Error: {quoted}' >&2; exit 3"));
         let run = |ask| {
-            let verb = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, json: false, reprobe: false, ask };
+            let verb = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, placement: None, json: false, reprobe: false, ask };
             req(verb, false)
         };
         let peer = FakePeer::default();
@@ -1464,7 +1487,7 @@ pub(crate) mod tests {
     #[test]
     fn progress_follows_the_childs_instance() {
         let (runner, dir) = script_runner("progress", &script_recording_its_pid_per_phase(&["preparing", "building", "ready"]));
-        let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, json: false, reprobe: false, ask: false };
+        let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, placement: None, json: false, reprobe: false, ask: false };
         let peer = FakePeer::default();
         let out = serve(&req(run, false), Some(3), &runner, &Arc::default(), &peer, "test", |_| {});
         assert_eq!(out.answer().unwrap(), json!({"instance": "web-2", "exit": 0}));
@@ -1479,7 +1502,7 @@ pub(crate) mod tests {
     fn detach_answers_once_registered_and_the_verb_runs_on() {
         let script = format!("{} touch \"$DIR/finished\"", script_recording_its_pid_per_phase(&["building", "building", "building", "ready"]));
         let (runner, dir) = script_runner("detach", &script);
-        let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, json: true, reprobe: false, ask: false };
+        let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, placement: None, json: true, reprobe: false, ask: false };
         let table = Arc::new(InFlight::default());
         let peer = FakePeer::default();
         let started = Instant::now();
@@ -1576,7 +1599,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_subprocess_never_gets_detach_or_place_flags() {
-        let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, json: true, reprobe: false, ask: false };
+        let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, placement: None, json: true, reprobe: false, ask: false };
         let rm = Verb::Rm { instance: "w".into(), delete_branch: None, force: false, ask: false };
         let verbs = [
             run,
@@ -1644,6 +1667,7 @@ pub(crate) mod tests {
             branch: None,
             base: None,
             profile: Some("work".into()),
+            placement: Some("P-0123456789AB".into()),
             json: true,
             reprobe: true,
             detach: true,

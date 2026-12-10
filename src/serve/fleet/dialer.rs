@@ -545,6 +545,13 @@ pub(crate) mod tests {
         r["state"] == "connected"
     }
 
+    pub(crate) fn without_placement(out: &str) -> (String, String) {
+        let at = out.find("--placement=").unwrap_or_else(|| panic!("the worker got no --placement: {out}"));
+        let id = &out[at + "--placement=".len()..][..14];
+        assert!(crate::serve::fleet::placements::valid_id(id), "{out}");
+        (out.replacen(&format!("--placement={id} "), "", 1), id.to_string())
+    }
+
     #[test]
     fn an_ssh_machine_is_held_over_its_peer_link() {
         let pair = Pair::new("dial-held", Vec::new(), |_| {});
@@ -958,7 +965,7 @@ pub(crate) mod tests {
             std::fs::read_dir(fleet_root.join("roots")).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != ".in").collect();
         assert_eq!(roots.len(), 1, "{roots:?}");
         let remote = fleet_root.join("roots").join(&roots[0]).join("cfg");
-        assert_eq!(out, format!("lap --in-process -C {} run --branch=feature -- web\nFROM x\nfeature\n", remote.display()));
+        assert_eq!(without_placement(&out).0, format!("lap --in-process -C {} run --branch=feature -- web\nFROM x\nfeature\n", remote.display()));
         assert_eq!(git(&remote.join("../web"), &["symbolic-ref", "--short", "HEAD"]), "feature");
         drop(k);
         pair.finish();
@@ -1024,7 +1031,8 @@ pub(crate) mod tests {
         assert_eq!((&r.result.as_ref().unwrap()["machine"], &r.result.as_ref().unwrap()["instance"]), (&json!("lap"), &json!("web-2")), "{r:?}");
         let placed = crate::serve::fleet::placements::load(&pair.base.join("k-data/placements.json")).unwrap();
         assert_eq!(placed.len(), 1, "{placed:?}");
-        assert_eq!((placed[0].machine.as_str(), placed[0].instance.as_str(), &placed[0].folder), ("lap", "web-2", &web));
+        let moved = placed[0].moved.clone().unwrap();
+        assert_eq!((placed[0].machine.as_str(), placed[0].instance.as_str(), &moved.local), ("lap", "web-2", &web));
 
         let before = git(&web, &["status", "--porcelain=v1", "-uall"]) + &git(&web, &["for-each-ref", "refs/heads"]);
         let r = k.call_within("placements.fetch", json!({"machine": "lap", "instance": "web-2"}), Duration::from_secs(120)).unwrap().unwrap();
@@ -1041,7 +1049,7 @@ pub(crate) mod tests {
         let r = k.call_within("instances.fetch", json!({"instance": "web-2"}), Duration::from_secs(10)).unwrap().unwrap();
         assert_eq!(r.error.unwrap().code, "denied");
 
-        let worker = placed[0].remote.clone();
+        let worker = moved.remote.clone();
         let remote_root = worker.parent().unwrap().join("cfg");
         let placements_now = || crate::serve::fleet::placements::load(&pair.base.join("k-data/placements.json")).unwrap();
         let wip = |content: &str| std::fs::write(worker.join("later"), content).unwrap();
@@ -1084,6 +1092,153 @@ pub(crate) mod tests {
         assert_eq!(out, format!("lap --in-process -C {} rm -- web-2\n", remote_root.display()));
         assert_eq!(git(&web, &["show", "refs/devsandbox/lap/web-2/wip:later"]), "at rm");
         assert_eq!(placements_now(), vec![]);
+        drop(k);
+        pair.finish();
+        for dir in [src, l_verbs, k_verbs] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn the_placer_records_the_placement_before_it_forwards_the_run() {
+        use crate::serve::capacity::Capacity;
+        use crate::serve::fleet::code::repo::tests::{git, repo_with_branches};
+        use crate::serve::fleet::placements;
+        const G: u64 = 1 << 30;
+
+        let (k_runner, k_verbs) = crate::serve::verbs::tests::script_runner("dial-placement-k", r#"echo "local $*""#);
+        let path = std::env::var("PATH").unwrap_or_default();
+        let src = scratch("dial-placement-src");
+        std::fs::create_dir_all(&src).unwrap();
+        let web = repo_with_branches(&src, "web");
+        git(&web, &["remote", "add", "origin", "https://github.com/o/web"]);
+        let cfg = src.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join(crate::config::CONFIG_FILE),
+            "[profiles.work]\n[profiles.personal]\n[sandbox.web]\nfolder = \"../web\"\nimage = \"img\"\nprofiles = [\"work\", \"personal\"]\n",
+        )
+        .unwrap();
+        let cfg = std::fs::canonicalize(&cfg).unwrap();
+        let mut l_verbs = PathBuf::new();
+        let pair = Pair::with(
+            "dial-placement",
+            Vec::new(),
+            |k| {
+                let control_plane = crate::serve::fleet::member::Member { control_plane: "self".into(), ..Default::default() };
+                crate::serve::fleet::member::write_for_test(k.member.as_ref().unwrap(), &control_plane);
+                k.verbs = Some(k_runner);
+            },
+            |l| {
+                let k_placements = l.state.as_ref().unwrap().parent().unwrap().parent().unwrap().join("k-data/placements.json");
+                let script = format!(
+                    r#"case "$4" in rm) echo "lap $*"; exit 0;; esac; echo "lap $*"; cat '{}'; N=$(printf '%s\n' "$@" | sed -n 's/^--name=//p'); [ "$N" = fail ] && exit 3; printf '[instance.%s]\nsandbox = "web"\ninstance_id = "%s"\ncontainer = "c"\nworkspace = "/w"\ncreated_unix = 0\nfolder = "/w"\n' "$N" "$N" > "$STATE"; [ "$N" = kept ] && exit 3; exit 0"#,
+                    k_placements.display()
+                );
+                let (runner, dir) = crate::serve::verbs::tests::script_runner("dial-placement-l", &script);
+                l_verbs = dir;
+                l.verbs = Some(runner);
+                l.peer_env = Some(std::collections::BTreeMap::from([("PATH".into(), path.clone())]));
+                let roomy = Capacity {
+                    cpus: Some(8),
+                    mem_total: Some(32 * G),
+                    mem_available: Some(28 * G),
+                    disk_free: Some(400 * G),
+                    disk_total: Some(500 * G),
+                    ..Capacity::default()
+                };
+                l.local_capacity = Some(Arc::new(move || roomy.clone()));
+            },
+        );
+        pair.wait_box("box connected", connected);
+        wait_for("lap connected on K", Duration::from_secs(10), || {
+            let rows = connect(&pair.k_dir).call("machines.list", Value::Null).unwrap().result.unwrap();
+            named(&rows, "lap").is_some_and(|r| connected(&r))
+        });
+        let k_placements = pair.base.join("k-data/placements.json");
+        let worker_saw = |out: &str| -> (String, Vec<placements::Entry>) {
+            let (line, doc) = out.split_once('\n').unwrap();
+            (line.to_string(), placements::parse(doc).unwrap_or_else(|e| panic!("{e:#}: {out}")))
+        };
+        let mut k = connect(&pair.k_dir);
+        let run = |name: &str, profile: Option<&str>| {
+            json!({"root": cfg, "env": {"PATH": path}, "sandbox": "web", "name": name, "profile": profile, "place": true})
+        };
+
+        let (r, out, err) = verb(&mut k, "run", run("web-2", Some("personal")));
+        assert!(r.error.is_none(), "{r:?} {err}");
+        assert_eq!((&r.result.as_ref().unwrap()["machine"], &r.result.as_ref().unwrap()["instance"]), (&json!("lap"), &json!("web-2")), "{r:?}");
+        let (line, id) = without_placement(&out);
+        let (line, pending) = worker_saw(&line);
+        assert!(line.starts_with("lap --in-process -C ") && line.ends_with(" run --name=web-2 --profile=personal -- web"), "{line}");
+        assert_eq!(pending.len(), 1, "the entry, written before the worker ran: {pending:?}");
+        let p = &pending[0];
+        assert_eq!((p.id.as_str(), p.machine.as_str(), p.instance.as_str(), p.profile.as_deref()), (id.as_str(), "lap", "", Some("personal")));
+        assert_eq!((p.sandbox.as_str(), &p.root, &p.moved.as_ref().unwrap().local), ("web", &cfg, &web));
+        assert_eq!(p.github, ["o/web"]);
+        let k_state = crate::state::State::load_at(&pair.base.join("k-data/state.toml")).unwrap();
+        let record = &k_state.folder_remotes[&web.to_string_lossy().into_owned()];
+        assert_eq!(p.remotes.get(&web.to_string_lossy().into_owned()), Some(record), "the placer's own record of its checkout");
+        assert_eq!(record.remotes[0].urls, ["https://github.com/o/web"]);
+        assert!(err.contains(&format!("recorded `{}`'s GitHub fence: o/web", web.display())) && err.contains("profile: personal\n"), "{err}");
+        let settled = placements::load(&k_placements).unwrap();
+        assert_eq!(settled, vec![placements::Entry { instance: "web-2".into(), ..p.clone() }], "the answer named it");
+
+        let (r, out, err) = verb(&mut k, "run", run("fail", None));
+        assert_eq!(r.error.as_ref().map(|e| e.code.as_str()), Some("failed"), "{r:?} {err}");
+        let (line, failed_id) = without_placement(&out);
+        let (line, seen) = worker_saw(&line);
+        assert!(line.ends_with(" run --name=fail --profile=personal -- web"), "the placer's last --profile, its own choice: {line}");
+        assert_eq!(seen.iter().map(|e| (e.id.as_str(), e.instance.as_str())).collect::<Vec<_>>(), [(id.as_str(), "web-2"), (failed_id.as_str(), "")]);
+        assert_eq!(placements::load(&k_placements).unwrap(), settled, "a failed run's entry dropped");
+        assert!(!err.contains("recorded `"), "recorded once: {err}");
+
+        let (r, _, err) = verb(&mut k, "run", run("kept", None));
+        let e = r.error.unwrap_or_else(|| panic!("{err}"));
+        assert_eq!((e.code.as_str(), &e.data.as_ref().unwrap()["instance"]), ("failed", &json!("kept")));
+        let now = placements::load(&k_placements).unwrap();
+        assert_eq!(now.iter().map(|e| e.instance.as_str()).collect::<Vec<_>>(), ["web-2", "kept"], "a kept failed instance names its entry");
+
+        let (r, out, _) = verb(&mut k, "run", run("bad", Some("other")));
+        let e = r.error.unwrap();
+        assert!(e.message.starts_with("cannot place on lap: sandbox `web` doesn't allow profile `other`"), "{e:?}");
+        assert_eq!(out, "", "refused before anything moved or was forwarded");
+
+        let remote_root = line.split(" -C ").nth(1).unwrap().split(" run ").next().unwrap().to_string();
+        let on_lap = |extra: Value| {
+            let mut p = json!({"root": remote_root, "env": {"PATH": path}, "sandbox": "web", "machine": "lap"});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            p
+        };
+        let (r, out, _) = verb(&mut k, "run", on_lap(json!({"place": true})));
+        let e = r.error.unwrap();
+        assert_eq!(e.code, "denied", "lap takes no `place` from a link peer: {e:?}");
+        assert!(e.message.contains("with `place`: a run is placed only by this member's own user"), "{e:?}");
+        assert_eq!(out, "");
+        for params in [on_lap(json!({"placement": id})), run("forged", None).as_object().map(|p| {
+            let mut p = p.clone();
+            p.remove("place");
+            p.insert("placement".into(), json!(id));
+            Value::Object(p)
+        }).unwrap()] {
+            let (r, out, _) = verb(&mut k, "run", params);
+            let e = r.error.unwrap();
+            assert_eq!(e.code, "denied", "{e:?}");
+            assert!(e.message.starts_with("`placement` comes only with a run a placing member's daemon forwards"), "{e:?}");
+            assert_eq!(out, "");
+        }
+
+        std::fs::write(&k_placements, "{\"version\": 1, \"placements\": []}\n").unwrap();
+        let (r, out, _) = verb(&mut k, "run", run("v1", None));
+        let e = r.error.unwrap();
+        assert_eq!(e.code, "failed");
+        assert!(e.message.starts_with("cannot place on lap: cannot write ") && e.message.contains("delete it to place runs again"), "{e:?}");
+        assert_eq!(out, "", "nothing forwarded when the record can't be written");
+        let rm = json!({"root": remote_root, "env": {"PATH": path}, "instance": "never-placed", "machine": "lap"});
+        let (r, out, err) = verb(&mut k, "rm", rm);
+        assert!(r.error.is_none(), "{r:?} {err}");
+        assert!(err.starts_with(&format!("warning: {} is version 1, this devsandbox reads 2", k_placements.display())), "{err}");
+        assert_eq!(out, format!("lap --in-process -C {remote_root} rm -- never-placed\n"));
         drop(k);
         pair.finish();
         for dir in [src, l_verbs, k_verbs] {
@@ -1156,7 +1311,7 @@ pub(crate) mod tests {
             std::fs::read_dir(fleet_root.join("roots")).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != ".in").collect();
         assert_eq!(roots.len(), 1, "{roots:?}");
         let remote = fleet_root.join("roots").join(&roots[0]).join("cfg");
-        assert_eq!(out, format!("box --in-process -C {} run --branch=feature -- web\nFROM x\nfeature\n", remote.display()));
+        assert_eq!(without_placement(&out).0, format!("box --in-process -C {} run --branch=feature -- web\nFROM x\nfeature\n", remote.display()));
         assert_eq!(git(&remote.join("../web"), &["symbolic-ref", "--short", "HEAD"]), "feature");
         drop(l);
         pair.finish();
@@ -2072,7 +2227,7 @@ pub(crate) mod tests {
             std::fs::read_dir(fleet_root.join("roots")).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != ".in").collect();
         assert_eq!(roots.len(), 1, "{roots:?}");
         let remote = fleet_root.join("roots").join(&roots[0]).join("cfg");
-        assert_eq!(out, format!("b --in-process -C {} run --branch=feature -- web\nFROM x\nfeature\n", remote.display()));
+        assert_eq!(without_placement(&out).0, format!("b --in-process -C {} run --branch=feature -- web\nFROM x\nfeature\n", remote.display()));
         assert_eq!(git(&remote.join("../web"), &["symbolic-ref", "--short", "HEAD"]), "feature");
         assert!(!err.contains("has no copy"), "{err}");
         let caches: Vec<_> = std::fs::read_dir(control_plane_root.join("repos")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "git")).collect();

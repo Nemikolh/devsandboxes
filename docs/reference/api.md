@@ -1149,7 +1149,7 @@ and `HOME` are the caller's, never the daemon's.
 
 | method | params (besides `root`, `env`) |
 |---|---|
-| `run` | `sandbox`, `name?`, `branch?`, `base?`, `profile?`, `json?`, `reprobe?`, `detach?`, `tty?`, `place?`, `ask?` |
+| `run` | `sandbox`, `name?`, `branch?`, `base?`, `profile?`, `json?`, `reprobe?`, `detach?`, `tty?`, `place?`, `placement?`, `ask?` |
 | `rebuild` | `instance` \| `all: true`, `force?`, `reprobe?`, `detach?`, `tty?` |
 | `start` | `instance` \| `all: true`, `detach?`, `tty?` |
 | `stop` | `instance` \| `all: true`, `detach?` |
@@ -1183,7 +1183,16 @@ and its detached answer carry `"machine": "<worker>"`. A sandbox that
 can't move runs here, its output starting `note: not placed on <worker>:
 <why>; running here`; a move that fails is the error `failed` (`data.exit`
 `null`), nothing runs. The request a worker gets carries no `place`, so
-it is never placed again.
+it is never placed again. It carries `placement`, the id this host
+minted for the placement, and `profile`, the one this host chose by the
+rule above over its own last choices (a `profile` the sandbox doesn't
+allow is the error `failed`, before anything moves). A `run` with a
+`placement` from a local client is `denied`: only a placing member's
+daemon sends one, over its link, and only into its own fleet root on the
+worker (else `denied`); a link peer's `run` with `place` is `denied`.
+A `run` with a `placement` whose `root` isn't under the data dir's
+`fleet/` (a fleet root), or whose id isn't `P-` and 12 Crockford base32
+characters, fails.
 
 **A signed config's copy** (`root` under the data dir's `mesh/tree/`, a
 fleet member's copy of a config the authority signed;

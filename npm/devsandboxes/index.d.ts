@@ -1813,6 +1813,13 @@ export interface RunParams extends VerbParams {
    */
   place?: boolean;
   /**
+   * The id the placing host minted for this placed run, which only that
+   * host's daemon sends with the run it forwards over its link: `P-` and
+   * 12 Crockford base32 characters. A local client's is `denied`, and so
+   * is one outside the placer's fleet root on this host.
+   */
+  placement?: string | null;
+  /**
    * Where a claim version its credential hasn't approved would refuse the
    * run, answer `approve` (`data`: `credential`, short `version`), rolled
    * back and the version recorded pending; approve it, then resend.

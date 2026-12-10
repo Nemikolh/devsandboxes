@@ -533,18 +533,24 @@ namespace. Mechanism: [identity](identity.md#tool-environment).
 
 Only the user chooses an instance's profile (`run --profile`, else
 `last_profile`, else the first allowed; or a switch), never a control
-request. Only its name crosses machines, mapped by the opening host's own
+request. A placed run's is chosen by that rule on the placer, where the
+user typed, and sent to the worker as `--profile`; the worker never
+chooses one. Only its name crosses machines, mapped by the opening host's own
 `profiles.toml`; a member takes an open only for an instance it attached to
 within `open::OPEN_ATTACH_WINDOW`, and a failed delivery is dropped.
 Mechanism: [profiles](profiles.md).
 
 - Why: a profile is a grant and a container's URL untrusted input; no
   container or member may run a command on another host, change a profile,
-  or open pages on a desktop whose user never reached that instance.
-- Rejected: a container choosing its profile; a command or config sent with
+  or open pages on a desktop whose user never reached that instance. The
+  placer keeps a placed instance's credentials and answers for it by its
+  profile, so its choice must be the user's on the host they typed at,
+  not a worker's `last_profile`.
+- Rejected: a container choosing its profile; a worker choosing a placed
+  run's (its `last_profile` isn't the user's); a command or config sent with
   the open (remote command execution); opens for any instance the sender
   names; falling back to the instance's host (the user isn't there).
-- Code: `commands::run::profile::choose_profile`, `open::profile_to_send`,
+- Code: `commands::run::profile::choose_profile`, `profile::choose_at`, `open::profile_to_send`,
   `open::open_argv`, `serve::attaches::Attaches::attached_out`,
   `serve::opens::route`
 

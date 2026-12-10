@@ -574,6 +574,7 @@ fn verb_call(
                 detach: true,
                 tty,
                 place,
+                placement: None,
                 ask: false,
             }),
         ),
@@ -889,6 +890,7 @@ mod tests {
                 branch: Some("feat/x".into()),
                 base: Some("-odd".into()),
                 profile: None,
+                placement: None,
                 json: false,
                 reprobe: false,
                 ask: false

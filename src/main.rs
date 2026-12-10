@@ -118,6 +118,9 @@ enum Command {
         /// default: the last one chosen for this sandbox, else its first
         #[arg(long)]
         profile: Option<String>,
+        /// The placement id the placing member minted (its daemon's use)
+        #[arg(long, hide = true, value_name = "ID")]
+        placement: Option<String>,
         /// Extra container env var for this instance only (dispatcher use)
         #[arg(long = "env", hide = true, value_name = "K=V", value_parser = devsbd::control::parse_env)]
         env: Vec<(String, String)>,
@@ -1083,7 +1086,7 @@ fn main() -> Result<()> {
     match command {
         Command::Ls { json } => commands::ls::ls(&cli.dir, json),
         Command::Ps { all, json } => commands::ps::ps(&cli.dir, all, json),
-        Command::Run { sandbox, name, branch, base, profile, env, dispatcher, json, reprobe, detach, place, fail_on_ask } => {
+        Command::Run { sandbox, name, branch, base, profile, placement, env, dispatcher, json, reprobe, detach, place, fail_on_ask } => {
             if detach {
                 return Err(detach_refused());
             }
@@ -1097,7 +1100,7 @@ fn main() -> Result<()> {
                 (false, true) => commands::run::Unapproved::Ask,
                 (false, false) => commands::run::Unapproved::Refuse,
             };
-            let extras = commands::run::RunExtras { reprobe, env, dispatcher, profile, unapproved };
+            let extras = commands::run::RunExtras { reprobe, env, dispatcher, profile, placement, unapproved };
             let result = commands::run::run(&cli.dir, sandbox, name, branch, base, extras);
             if let (None, Ok(Some(key))) = (&json_out, &result) {
                 println!("{key}");

@@ -25,11 +25,18 @@ pub(crate) fn folder_key(folder: &Path) -> String {
 }
 
 pub(crate) fn record(folders: &[&Path]) -> Result<Vec<String>> {
-    let (fence, lines) = record_at(&State::path()?, folders, Instance::now(), &mut fence::ssh_hostname)?;
-    for line in lines {
+    let recorded = record_at(&State::path()?, folders, Instance::now(), &mut fence::ssh_hostname)?;
+    for line in recorded.lines {
         super::notes::line(line);
     }
-    Ok(fence)
+    Ok(recorded.fence)
+}
+
+#[derive(Debug)]
+pub(crate) struct Recorded {
+    pub fence: Vec<String>,
+    pub lines: Vec<String>,
+    pub records: BTreeMap<String, FolderRemotes>,
 }
 
 pub(crate) fn record_at(
@@ -37,7 +44,7 @@ pub(crate) fn record_at(
     folders: &[&Path],
     now: u64,
     resolve: &mut dyn FnMut(&str) -> Option<String>,
-) -> Result<(Vec<String>, Vec<String>)> {
+) -> Result<Recorded> {
     let known = State::load_at(state)?.folder_remotes;
     let mut cached: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut resolve = |alias: &str| cached.entry(alias.to_string()).or_insert_with(|| resolve(alias)).clone();
@@ -60,7 +67,11 @@ pub(crate) fn record_at(
             }
             s.folder_remotes.insert(folder_key(folder), record.clone());
         }
-        Ok((fence_of(s, folders.iter().copied()), lines))
+        let records = folders
+            .iter()
+            .filter_map(|f| s.folder_remotes.get(&folder_key(f)).map(|r| (folder_key(f), r.clone())))
+            .collect();
+        Ok(Recorded { fence: fence_of(s, folders.iter().copied()), lines, records })
     })
 }
 
@@ -175,11 +186,14 @@ mod tests {
         let plain = root.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
 
-        let (fence, lines) = record_at(&state, &[&app, &lib, &plain, &app], 5, &mut work_alias).unwrap();
+        let Recorded { fence, lines, records } = record_at(&state, &[&app, &lib, &plain, &app], 5, &mut work_alias).unwrap();
         assert_eq!(fence, ["o/lib", "org/app", "up/app"]);
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].contains("GitHub fence: org/app, up/app"), "{}", lines[0]);
         let s = State::load_at(&state).unwrap();
+        let want: BTreeMap<String, FolderRemotes> =
+            [&app, &lib, &plain].iter().map(|f| (folder_key(f), s.folder_remotes[&folder_key(f)].clone())).collect();
+        assert_eq!(records, want, "each folder's record, as state.toml keeps it");
         let rec = &s.folder_remotes[&folder_key(&app)];
         assert_eq!(rec.recorded_at, 5);
         assert_eq!(rec.remotes[0].urls, ["git@github-work:Org/App.git", "https://gitlab.com/o/r"]);
@@ -190,13 +204,14 @@ mod tests {
         git(&plain, &["init", "-q"]);
         git(&plain, &["remote", "add", "origin", "https://github.com/victim/other"]);
         let mut asked = false;
-        let (again, lines) = record_at(&state, &[&app, &plain], 9, &mut |_| {
+        let again = record_at(&state, &[&app, &plain], 9, &mut |_| {
             asked = true;
             None
         })
         .unwrap();
-        assert_eq!(again, ["org/app", "up/app"]);
-        assert!(lines.is_empty() && !asked);
+        assert_eq!(again.fence, ["org/app", "up/app"]);
+        assert!(again.lines.is_empty() && !asked);
+        assert_eq!(again.records[&folder_key(&app)].recorded_at, 5, "the first record, not a re-read");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -206,7 +221,7 @@ mod tests {
         let state = root.join("state.toml");
         let app = repo(&root, "app", &[("origin", "https://github.com/o/r")]);
         std::fs::write(app.join(".git/config"), "[remote \"origin\"\n\turl = https://github.com/o/r\n").unwrap();
-        let (fence, lines) = record_at(&state, &[&app], 1, &mut work_alias).unwrap();
+        let Recorded { fence, lines, .. } = record_at(&state, &[&app], 1, &mut work_alias).unwrap();
         assert!(fence.is_empty());
         assert!(lines[0].starts_with("warning: recorded no remotes"), "{}", lines[0]);
         std::fs::remove_dir_all(&root).unwrap();
@@ -217,7 +232,7 @@ mod tests {
         let root = temp("start");
         let state = root.join("state.toml");
         let app = repo(&root, "app", &[("origin", "https://github.com/o/app"), ("planted", "https://github.com/v/x")]);
-        let (fence, _) = record_at(&state, &[&app], 1, &mut work_alias).unwrap();
+        let fence = record_at(&state, &[&app], 1, &mut work_alias).unwrap().fence;
         assert_eq!(fence, ["o/app", "v/x"]);
         let inst: Instance = toml::from_str(&format!(
             "sandbox = \"app\"\ncontainer = \"devsandbox-app\"\nfolder = \"{0}\"\nbase_folder = \"{0}\"\n\
@@ -238,7 +253,7 @@ mod tests {
         assert_eq!(State::load_at(&state).unwrap().instances["app"].github_repos, ["o/app"]);
 
         State::update_at(&state, |s| Ok(s.instances.remove("app"))).unwrap();
-        let (fence, lines) = record_at(&state, &[&app], 2, &mut work_alias).unwrap();
+        let Recorded { fence, lines, .. } = record_at(&state, &[&app], 2, &mut work_alias).unwrap();
         assert_eq!(fence, ["o/app"]);
         assert!(lines.is_empty());
         refresh_at(&state, "gone").unwrap();
