@@ -53,6 +53,8 @@ Endpoints now serve any agent: a socket server that speaks first, a stdio agent 
 
 - **Brokered agents stay logged in.** The broker answers a refresh from the sandbox itself: Claude Code and Codex get their phantoms back with the real token's remaining life, while the host renews the real token behind them. Neither has to log in again when its access token expires.
 
+- **Sandboxes placed on another machine get credentials.** A sandbox you place on another machine of your fleet gets phantoms like a local one, and the real tokens stay on the machine you placed it from. Its logins (the tool's own `/login` or `codex login --device-auth` included), its credentialed calls, the repo and org fences, its permission requests, its WebSockets and its LFS transfers all go through that machine, where you answer its asks. Calls that carry no credential stay on the machine running the sandbox, so public installs and anonymous reads keep working while your laptop sleeps; a credentialed call then gets a `503` with `Retry-After`. A claim version the placed sandbox needs that you haven't approved refuses its `run` until you run `devsandbox access approve <credential>` on the machine you placed it from. A `devsandbox login` or `access revoke` there reaches placed sandboxes without a rebuild.
+
 - **Features can make their own mounts read-only.** The feature schema has no `readonly` on mounts, so `customizations.devsandbox.readonlyMounts` lists the targets of the feature's mounts to mount read-only. A shared dir an agent trusts can then not be changed from one sandbox for the others. A sandbox mount on the same target still replaces it.
 
   ```json

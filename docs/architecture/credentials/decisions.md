@@ -5,9 +5,9 @@ and who it is there, what it doesn't guard, why claims ship in feature metadata,
 its remotes' URLs; how a broad GitHub token is granted
 and how the broker fences what any GitHub credential can read, how a
 claim's auth hosts and unscoped routes are refused, why provider claims
-ship in devsandbox, how a sandbox's own login is brokered (a placed
-one's on the member that placed it), which of a placed sandbox's calls
-that member decides, how
+ship in devsandbox, how a sandbox's own login is brokered, why a placed
+sandbox's home is the member that placed it, where its logins run,
+which of its calls that member decides, how
 permission requests outlive their daemon, and which WebSockets the
 broker switches, each with why and what was rejected.
 
@@ -653,6 +653,43 @@ tokens masked.
   `credentials::claim::Brokered::refresh_encoding`,
   `credentials::oauth::refresh::renewed`,
   `credentials::store::OAuthToken::id_claims`
+
+## The placer is a placed instance's home
+
+An instance placed by another member has that member, its placer, as
+its credentials' home: where the user typed `run`, holding the
+credentials, the config the sandbox runs and the checkouts its code
+came from. Its worker reads no home of its own for it and holds none of
+its credentials. The placer decides which claims apply, from its own
+copy of the config, and checks them against its home for the profile it
+chose ([Profile choice](../instances/decisions.md#profile-choice)). The
+worker wires every claim as a local instance's either way, `granted` or
+`none`, and the placer sends each claim's state again, with the
+sandbox's `access` table, when either moves, so a login or a revoke
+there reaches the sandbox without a rebuild. Its asks are raised on the
+placer, where the user answers them. Its base-URL claims are skipped
+with a warning. An instance run on a named machine (`--machine`) is that
+host's own, and so are its credentials.
+
+- Why: for a developer the credentials sit on the machine they work
+  at, which is the one that places; it already holds the config the
+  worker runs and the remotes the repo fence is made of. A claim left
+  unwired while `none` would let a tool's own login in the sandbox go
+  direct, its refresh token landing there, and a login on the placer
+  would take a rebuild. A base-URL claim's loopback rewrites are the
+  worker broker's, and no shipped claim uses base-URL mode.
+- Rejected: fleet-wide homes named in the membership log (a home
+  proposed through `fleet.propose`, signed claims per `CRED` stream,
+  `members` grants, a grant that is the host's and the placer's
+  intersection, one home per credential name fleet-wide), worth it only
+  once an always-on box serves many members; `approvers` answering a
+  headless home's asks and logins from a laptop, with a host-class
+  warning on an approver's host (with the placer as home, asks are
+  raised where the user is); wiring only `granted` claims, a later
+  login taking a rebuild; base-URL claims on placed instances, for now.
+- Code: `commands::run::claims::brokered_here`,
+  `commands::run::claims::wire_placed`, `serve::fleet::wiring::matched`,
+  `serve::fleet::cred_state::claim_states`
 
 ## Placed logins on the placer
 

@@ -63,13 +63,11 @@ is frozen: no new work on it.
 - **credentials**: no secret in any sandbox: a broker in `serve` swaps
   per-instance phantoms for credentials kept on the host (a placed
   instance's: on the member that placed it), under per-sandbox policy.
-  Built locally: sentry (with its org fence), gh and git, and permission
-  requests for asked scopes and `presence` calls; a placed instance's
-  claims wired, its logins, credentialed calls, WebSockets, LFS
-  transfers and `devsbd access wait`s served by the member that placed
-  it. Next: the rest of `CRED` for placed instances (step 1; then the
-  live config drops its gh and sentry mounts), presence on git pushes
-  (step 2).
+  Built: sentry (with its org fence), gh and git, permission requests
+  for asked scopes and `presence` calls, and `CRED` for placed
+  instances (a placed instance's claims wired, its logins, credentialed
+  calls, WebSockets, LFS transfers and `devsbd access wait`s served by
+  the member that placed it). Next: presence on git pushes (step 1).
   → [plan](plans/active/credentials.md)
 - **credentials**: npm's registry with no feature. Wired in every
   sandbox with JS tooling, created by this release or later, unless the
@@ -780,13 +778,13 @@ is frozen: no new work on it.
   (an unapproved version) leaves every claim `none` until a `rebuild`,
   even once approved there. Its base-URL claims, and
   every claim of one whose run carries no placement id, are skipped with
-  a warning ([credentials](plans/active/credentials.md) step 1).
+  a warning (`NOT_SUPPORTED_YET`; no shipped claim is base-URL).
   → [images and features](architecture/instances/images-and-features.md#credential-claims),
   [ca](architecture/credentials/ca.md#trust-in-containers);
   `credentials::instance::plan`, `commands::run::claims::wire`
 - Permission requests: a push's `presence` ref forms (`refs/tags/*`,
   branch deletions) pass unasked, as receive-pack's commands aren't read
-  ([credentials](plans/active/credentials.md) step 2). An answer is
+  ([credentials](plans/active/credentials.md) step 1). An answer is
   kept for `devsbd access wait` in the daemon's memory only, so a wait
   started on the successor after the request was answered says
   `unknown` (the retried call still gets its grant). A held call keeps one of its bridge's 128
@@ -853,7 +851,7 @@ is frozen: no new work on it.
   `login` and `access approve <credential>|ls|revoke` are local commands
   with no `credentials.*` API methods, so no approver answers from
   another host (approvers aren't planned).
-  → [credentials](plans/active/credentials.md#ideas-weighed)
+  → [placer as home](architecture/credentials/decisions.md#the-placer-is-a-placed-instances-home)
 - `access revoke` of an OAuth credential leaves its token valid at the
   provider until it expires (no claim field names a revocation
   endpoint), and `access ls` shows no approval time (`credentials.toml`
