@@ -3,8 +3,9 @@
 Status: planned, nothing built (*Rollout*). The official registry
 (`registry.npmjs.org`) first, as devsandbox's first **native claim**.
 Needs the [broker](../../architecture/credentials/broker.md) (intercept mode,
-presence asks; `CRED` over the fleet for placed instances:
-[credentials](credentials.md) step 1) and builds
+presence asks; `CRED` over the fleet for placed instances, built:
+[Placed instances](../../architecture/credentials/broker.md#placed-instances),
+[CRED](../../architecture/daemon/fleet.md#cred)) and builds
 on [package-cache](../../architecture/daemon/package-cache.md) and the
 claim contract
 ([claims](../../architecture/credentials/claims.md)).
@@ -213,10 +214,10 @@ install.
 
 `run` doesn't wire `npm` when any of these holds:
 
-- not unix, no helper embedded (`devsbd::embedded`: nothing would
-  listen on the proxy port), or a placed instance
-  (`worker_policy::fleet_root_of`). `enabled = true` doesn't change
-  these;
+- not unix, or no helper embedded (`devsbd::embedded`: nothing would
+  listen on the proxy port). `enabled = true` doesn't change these. A
+  placed instance is decided by these same conditions on the worker,
+  then checked by its placer (*Fleet and placement*);
 - the image facts say no JS tooling, or are unknown (Apple `container`,
   whose `image_passwd` answers `None`; a facts read that failed, which
   isn't cached and is tried again at the next `run`);
@@ -1032,13 +1033,34 @@ dependency's credential is the git host's claim's business, and naming
 
 ## Fleet and placement
 
-An instance placed here by another member gets no claims
-(`claims::brokered_here`, `worker_policy::fleet_root_of`, warning with
-`NOT_SUPPORTED_YET`), so no `npm` claim. Selecting it there would also
-resolve the credential against the worker's home, not the user's. It
-keeps the worker's package cache (package-cache.md *Fleet*). It follows
-`CRED` over the fleet ([credentials](credentials.md) step 1), like every claim. Off unix,
-no daemon, no claim.
+An instance placed here by another member gets its intercepting claims
+through its placer over `CRED`
+([Placed instances](../../architecture/credentials/broker.md#placed-instances)):
+the worker's `claims::wire` sends one `wire` request, the placer answers
+each claim granted or none from its own home and the placement's
+profile, and the worker wires every claim, granted or none. Calls under
+a granted claim that need the credential or a fence go over `CRED` to
+the placer, which injects; everything else, a stripped or unscoped read
+included, the worker decides and sends through its own package cache
+(package-cache.md *Fleet*). So the `npm` claim follows that path, with
+one difference from feature and built-in claims:
+
+- The placer accepts a worker's claim only when its own copy of the
+  config selects it (`serve::fleet::wiring::matched` over
+  `claims::found_at` and `instance::select`, the feature metadata). The
+  native claim has no feature: `run` wires it from the image facts and
+  the proxy settings, which only the worker sees. Proposed (not yet
+  agreed): the placer takes the worker's word for those facts, and
+  checks only what its config decides: `npm` is the built-in canonical
+  form, `access.npm.enabled` isn't `false`, and the npm kind isn't
+  wired by a feature in a way that differs. A worker lying about the
+  facts gains nothing: the claim only decides whether npm's calls go
+  through the broker, never which credential they get.
+
+The credential still resolves against the placer's home, never the
+worker's, and a `devsandbox login npm` on the placer reaches a running
+placed sandbox through the `state` push, with no rebuild. Off unix, no
+daemon, no claim.
 
 ## Performance
 
@@ -1349,7 +1371,8 @@ it on.
    credential and without one (no warning), wired on an image with JS
    tooling and not on one without or with unknown facts, forced by
    `enabled = true` and dropped by `enabled = false`, joins a feature's
-   wiring, is skipped on a placed instance, and is wired with a warning
+   wiring, is sent to the placer on a placed instance and accepted
+   there by the rule in *Fleet and placement*, and is wired with a warning
    (the run succeeding) when two credentials are granted to the profile,
    or `credentials.toml` can't be written (a read-only file: the
    `record_builtin` update fails), or `tokens::pick` fails on the stored
