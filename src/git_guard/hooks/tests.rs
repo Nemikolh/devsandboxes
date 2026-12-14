@@ -233,7 +233,7 @@ fn a_submodule_named_to_inject_mount_fields_or_holding_a_newline_gets_no_bind_an
 
 #[cfg(unix)]
 #[test]
-fn a_recorded_hooks_symlink_into_a_bound_path_gets_no_bind_one_outside_is_bound_where_it_stands() {
+fn a_recorded_hooks_symlink_into_a_bound_path_gets_no_bind_one_outside_is_bound_at_its_end_in_the_container() {
     use std::os::unix::fs::symlink;
     let f = Fixture::new("hooks-link");
     std::fs::remove_dir_all(f.git.join("hooks")).unwrap();
@@ -253,8 +253,16 @@ fn a_recorded_hooks_symlink_into_a_bound_path_gets_no_bind_one_outside_is_bound_
     let record = f.first_run();
     let (mounts, warnings) = f.sandbox.prepare(&record, true);
     assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(targets(&mounts), [MOUNT, "/workspaces/base/.git/hooks"], "the runtime resolves it in the container");
+    assert_eq!(targets(&mounts), [MOUNT, shared.to_str().unwrap()], "crun can't make a mount point through a dangling link");
     assert_eq!(std::fs::read_dir(f.sandbox.dir.join(name(&f.git)).join(HOOKS)).unwrap().count(), 0, "nothing read through it");
+
+    std::fs::remove_file(f.git.join("hooks")).unwrap();
+    symlink("../../shared-hooks", f.git.join("hooks")).unwrap();
+    std::fs::remove_file(f.record()).unwrap();
+    let record = f.first_run();
+    let (mounts, warnings) = f.sandbox.prepare(&record, true);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(targets(&mounts), [MOUNT, "/workspaces/shared-hooks"], "a relative link resolved against the git dir's place in the container");
 
     std::fs::remove_file(f.git.join("hooks")).unwrap();
     symlink("/etc", f.git.join("hooks")).unwrap();

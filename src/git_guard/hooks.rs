@@ -290,6 +290,7 @@ impl Sandbox {
         if tree.kind(gitdir) != Kind::Dir {
             bail!("its git dir is behind a symlink or gone");
         }
+        let mut link = None;
         match tree.kind(&hooks) {
             Kind::Dir => {}
             Kind::Missing => {
@@ -314,6 +315,7 @@ impl Sandbox {
                         bound.host.display()
                     );
                 }
+                link = Some(target);
             }
             _ => bail!("it is not a directory"),
         }
@@ -322,7 +324,13 @@ impl Sandbox {
         let marker = self.dir.join(name(gitdir)).join(BOUND);
         std::fs::write(&marker, "").with_context(|| format!("cannot write {}", marker.display()))?;
         if nested {
-            return Ok(at.iter().map(|a| format!("{a}/{HOOKS}")).collect());
+            return at
+                .iter()
+                .map(|a| match &link {
+                    None => Ok(format!("{a}/{HOOKS}")),
+                    Some(target) => link_end_in_container(a, target),
+                })
+                .collect();
         }
         let n = name(gitdir);
         let file = format!("{n}.config");
@@ -333,6 +341,14 @@ impl Sandbox {
         let patterns: Vec<String> = at.iter().flat_map(|a| patterns(a, true)).collect();
         self.include(&file, &patterns, false)?;
         Ok(vec![format!("{SIDE_MOUNT}/{n}")])
+    }
+}
+
+fn link_end_in_container(at: &str, target: &str) -> Result<String> {
+    let end = crate::key_guard::lexical(&Path::new(at).join(target));
+    match end.to_str() {
+        Some(end) if mountable(end) => Ok(end.to_string()),
+        _ => bail!("its recorded symlink leads to `{}`, which a mount spec can't carry", end.display()),
     }
 }
 

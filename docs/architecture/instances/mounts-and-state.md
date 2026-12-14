@@ -753,8 +753,8 @@ follow, best effort: an error is a warning, never a failed command.
     git dir: a missing `hooks/` is made as the user (`nofollow::make_dir`
     from its bound path, never by the runtime); a `hooks` symlink the
     record holds whose end (resolved against the git dir) lies outside
-    every bound path stays, the runtime resolving the mount point through
-    it inside the container; one leading under a bound path (tracked hooks,
+    every bound path stays, and the bind goes to the link's end resolved
+    against the git dir's path in the container (`link_end_in_container`); one leading under a bound path (tracked hooks,
     `.git/hooks -> ../.githooks`) gets no bind, told, since the bind would
     hide those files in the sandbox; any other symlink or non-dir gets no
     bind, told. `<n>/hooks` (`<n>` is `hooks::name`, the git dir's

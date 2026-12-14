@@ -95,7 +95,10 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   would land on the tracked hooks (`.githooks/`) in the container and
   hide them there; those hooks are the work tree's, which the sandbox
   writes anyway ([status](../../status.md#instances)). One leading outside every bound
-  path keeps the bind where the runtime resolves it.
+  path is bound at its end, which devsandbox resolves against the git
+  dir's path in the container rather than leaving it to the runtime:
+  runc follows the dangling link and makes the mount point, crun refuses
+  to.
 - Why the read-only include dir and the hooks dirs are siblings: a
   runtime that can't bind inside a bound dir can't nest the read-write
   hooks dir in the read-only bind either, so on Apple `container` they
