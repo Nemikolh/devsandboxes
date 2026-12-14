@@ -11,11 +11,12 @@ use crate::state::State;
 
 pub fn trust_origin(folder: &Path) -> Result<()> {
     let (old, new) = trust_origin_at(&State::path()?, folder)?;
+    let style = crate::style::Style::stdout();
     println!("origin of {}: {new}", folder.display());
     match old {
-        Some(old) if old == new => println!("already trusted"),
-        Some(old) => println!("trusted (was {old})"),
-        None => println!("trusted (nothing was pinned)"),
+        Some(old) if old == new => println!("{}", style.ok("already trusted")),
+        Some(old) => println!("{}", style.ok(&format!("trusted (was {old})"))),
+        None => println!("{}", style.ok("trusted (nothing was pinned)")),
     }
     Ok(())
 }

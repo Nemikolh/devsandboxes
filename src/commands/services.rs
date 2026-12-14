@@ -519,7 +519,7 @@ pub fn gc(dir: &Path, force: bool) -> Result<()> {
         if backend().remove_force(container)? != 0 {
             bail!("{} rm {container} failed", backend().name());
         }
-        println!("removed service {container}");
+        println!("{}", Style::stdout().ok(&format!("removed service {container}")));
         removed += 1;
     }
 
@@ -534,14 +534,14 @@ pub fn gc(dir: &Path, force: bool) -> Result<()> {
         };
         if drop && !network_in_use_or_unknown(&net) {
             match backend().output_quiet(&["network", "rm", &net]) {
-                Ok(_) => println!("removed network {net}"),
+                Ok(_) => println!("{}", Style::stdout().ok(&format!("removed network {net}"))),
                 Err(e) => crate::warning!("cannot remove network `{net}`: {e:#}"),
             }
         }
     }
 
     if removed == 0 {
-        println!("no unused services to remove");
+        println!("{}", Style::stdout().dim("no unused services to remove"));
     }
 
     gc_shell_history(dir, &state, force)?;
@@ -570,7 +570,7 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
         if backend().remove_force(container)? != 0 {
             bail!("{} rm {container} failed", backend().name());
         }
-        println!("removed {container}");
+        println!("{}", Style::stdout().ok(&format!("removed {container}")));
         removed += 1;
     }
 
@@ -602,7 +602,7 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
         backend()
             .wire_service_dns(container, &endpoints)
             .with_context(|| format!("rewiring service `{name}` into `{key}` failed"))?;
-        println!("recreated {container} (wired into {key})");
+        println!("{}", Style::stdout().ok(&format!("recreated {container} (wired into {key})")));
         recreated += 1;
     }
 
@@ -618,12 +618,12 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
             format!("devsandbox.build_hash={}", build_hash(dir, service.spec.build.as_ref())),
         ];
         ensure_service(dir, &project, &container, &global_net, &service, &labels)?;
-        println!("recreated {container}");
+        println!("{}", Style::stdout().ok(&format!("recreated {container}")));
         recreated += 1;
     }
 
     if removed == 0 && recreated == 0 {
-        println!("no containers for service `{name}`");
+        println!("{}", Style::stdout().dim(&format!("no containers for service `{name}`")));
     }
     Ok(())
 }
@@ -764,7 +764,7 @@ fn gc_shell_history(dir: &Path, state: &State, force: bool) -> Result<()> {
             std::fs::remove_file(&path)
         }
         .with_context(|| format!("cannot remove {}", path.display()))?;
-        println!("removed history {}", path.display());
+        println!("{}", Style::stdout().ok(&format!("removed history {}", path.display())));
     }
     Ok(())
 }
@@ -802,7 +802,7 @@ fn gc_caches(dir: &Path, state: &State, force: bool) -> Result<()> {
             continue;
         }
         std::fs::remove_dir_all(&path).with_context(|| format!("cannot remove {}", path.display()))?;
-        println!("removed caches {}", path.display());
+        println!("{}", Style::stdout().ok(&format!("removed caches {}", path.display())));
     }
     Ok(())
 }
@@ -856,7 +856,7 @@ fn gc_bind_dirs_at(
         if !crate::bind_dirs::orphaned(&entry, &reload()?) {
             continue;
         }
-        if remove_bind_dir(path, Some(&root), hooks.as_deref(), |_| println!("removed bind dir {}", path.display())) {
+        if remove_bind_dir(path, Some(&root), hooks.as_deref(), |_| println!("{}", Style::stdout().ok(&format!("removed bind dir {}", path.display())))) {
             gone.push(entry.path);
         }
     }
@@ -885,7 +885,7 @@ fn gc_agent_links_in(agent_dir: &Path, state: &State) -> Result<()> {
             continue;
         }
         std::fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
-        println!("removed agent link {}", path.display());
+        println!("{}", Style::stdout().ok(&format!("removed agent link {}", path.display())));
     }
     Ok(())
 }

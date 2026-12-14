@@ -37,17 +37,18 @@ fn unknown(name: &str) -> Refused {
 
 pub fn profile(name: &str, profile: Option<&str>) -> Result<()> {
     let state_path = State::path()?;
+    let style = crate::style::Style::stdout();
     match profile {
         Some(p) => {
             let p = set_profile_at(&state_path, name, p)?;
-            println!("{}", profile_line(name, Some(&p), false));
+            println!("{}", profile_line(style, name, Some(&p), false));
         }
         None => {
             let state = State::load_at(&state_path)?;
             let Some(inst) = state.instances.get(name) else { bail!(unknown(name)) };
             let allowed = allowed_for(&mut None, inst);
             let disallowed = crate::snapshot::profile_disallowed(inst.profile.as_deref(), allowed.as_deref().ok());
-            for line in show_lines(name, inst.profile.as_deref(), disallowed, Some(&allowed)) {
+            for line in show_lines(style, name, inst.profile.as_deref(), disallowed, Some(&allowed)) {
                 println!("{line}");
             }
         }
@@ -55,23 +56,25 @@ pub fn profile(name: &str, profile: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn profile_line(name: &str, profile: Option<&str>, disallowed: bool) -> String {
+pub(crate) fn profile_line(style: crate::style::Style, name: &str, profile: Option<&str>, disallowed: bool) -> String {
     let p = profile.unwrap_or("(none)");
-    let flag = if disallowed { " (its sandbox doesn't allow it any more)" } else { "" };
-    format!("profile {name}: {p}{flag}")
+    let flag = if disallowed { style.warn(" (its sandbox doesn't allow it any more)") } else { String::new() };
+    format!("profile {}: {p}{flag}", style.paint(crate::style::Role::Name, name))
 }
 
 pub(crate) fn show_lines(
+    style: crate::style::Style,
     name: &str,
     profile: Option<&str>,
     disallowed: bool,
     allowed: Option<&Result<Vec<String>, String>>,
 ) -> Vec<String> {
-    let mut lines = vec![profile_line(name, profile, disallowed)];
+    let mut lines = vec![profile_line(style, name, profile, disallowed)];
+    let label = style.dim("allowed:");
     match allowed {
-        Some(Ok(a)) if a.is_empty() => lines.push("allowed: (none: its sandbox has no profiles)".into()),
-        Some(Ok(a)) => lines.push(format!("allowed: {}", a.join(", "))),
-        Some(Err(why)) => lines.push(format!("allowed: unknown ({why})")),
+        Some(Ok(a)) if a.is_empty() => lines.push(format!("{label} (none: its sandbox has no profiles)")),
+        Some(Ok(a)) => lines.push(format!("{label} {}", a.join(", "))),
+        Some(Err(why)) => lines.push(format!("{label} unknown ({why})")),
         None => {}
     }
     lines
@@ -203,17 +206,26 @@ mod tests {
 
     #[test]
     fn show_lines_read_as_the_switch() {
-        assert_eq!(profile_line("web-1", Some("work"), false), "profile web-1: work");
+        let plain = crate::style::Style::plain();
+        assert_eq!(profile_line(plain, "web-1", Some("work"), false), "profile web-1: work");
         let two = Ok(vec!["work".to_string(), "personal".to_string()]);
-        assert_eq!(show_lines("web-1", Some("work"), false, Some(&two)), ["profile web-1: work", "allowed: work, personal"]);
+        assert_eq!(show_lines(plain, "web-1", Some("work"), false, Some(&two)), ["profile web-1: work", "allowed: work, personal"]);
         assert_eq!(
-            show_lines("web-1", Some("gone"), true, None),
+            show_lines(plain, "web-1", Some("gone"), true, None),
             ["profile web-1: gone (its sandbox doesn't allow it any more)"]
         );
         assert_eq!(
-            show_lines("web-1", None, false, Some(&Ok(Vec::new()))),
+            show_lines(plain, "web-1", None, false, Some(&Ok(Vec::new()))),
             ["profile web-1: (none)", "allowed: (none: its sandbox has no profiles)"]
         );
-        assert_eq!(show_lines("web-1", None, false, Some(&Err("why".into())))[1], "allowed: unknown (why)");
+        assert_eq!(show_lines(plain, "web-1", None, false, Some(&Err("why".into())))[1], "allowed: unknown (why)");
+    }
+
+    #[test]
+    fn show_lines_colors_the_name_and_a_disallowed_profile() {
+        let on = crate::style::Style { on: true };
+        assert_eq!(profile_line(on, "web-1", Some("work"), false), "profile \x1b[1;36mweb-1\x1b[0m: work");
+        let flagged = profile_line(on, "web-1", Some("gone"), true);
+        assert!(flagged.ends_with("\x1b[33m (its sandbox doesn't allow it any more)\x1b[0m"), "{flagged}");
     }
 }

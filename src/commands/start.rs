@@ -38,7 +38,7 @@ pub fn start(dir: &Path, name: Option<String>, all: bool) -> Result<()> {
             }
         }
         if started == 0 {
-            println!("nothing to start");
+            println!("{}", crate::style::Style::stdout().dim("nothing to start"));
         }
         return Ok(());
     }
@@ -169,7 +169,7 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
             warn_git(&Instance { devsbd_arch: established_arch, ..info.clone() }, signing_key_unknown_without_config);
         }
     }
-    println!("started {key}");
+    println!("{}", crate::style::Style::stdout().ok(&format!("started {key}")));
     Ok(())
 }
 

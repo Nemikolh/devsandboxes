@@ -72,12 +72,12 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
 
     for volume in &volumes {
         match backend().remove_volume(volume) {
-            Ok(true) => println!("removed volume {volume}"),
+            Ok(true) => println!("{}", crate::style::Style::stdout().ok(&format!("removed volume {volume}"))),
             Ok(false) => {}
             Err(e) => crate::warning!("cannot remove volume `{volume}`: {e:#}"),
         }
     }
-    remove_bind_dirs(&bind_dirs, config_dir.as_deref(), &instance_id, |m| println!("{m}"));
+    remove_bind_dirs(&bind_dirs, config_dir.as_deref(), &instance_id, |m| println!("{}", crate::style::Style::stdout().ok(&m)));
 
     if let Some(link) = crate::commands::run::ssh_agent_link_path(&instance_id) {
         let _ = std::fs::remove_file(link);
@@ -116,7 +116,7 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
     archive_inbox(&key, &instance_id);
     #[cfg(unix)]
     forget_answers(&key, &instance_id);
-    println!("removed {key}");
+    println!("{}", crate::style::Style::stdout().ok(&format!("removed {key}")));
     Ok(())
 }
 
@@ -401,7 +401,7 @@ pub(crate) fn delete_branch_ref(base: &Path, branch: &str) {
         git.args(["branch", "-D", branch]).output().context("failed to run git (is it installed?)")
     });
     match out {
-        Ok(o) if o.status.success() => println!("deleted branch {branch}"),
+        Ok(o) if o.status.success() => println!("{}", crate::style::Style::stdout().ok(&format!("deleted branch {branch}"))),
         Ok(o) => eprintln!(
             "warning: branch `{branch}` not deleted: {}",
             String::from_utf8_lossy(&o.stderr).trim()

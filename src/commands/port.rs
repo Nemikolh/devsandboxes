@@ -564,11 +564,12 @@ fn forward_until_interrupted(
         }
     }
 
+    let style = crate::style::Style::stdout();
     let mut prev_states: Vec<ForwardState> = Vec::with_capacity(forwards.len());
     let mut prev_procs: Vec<Option<String>> = Vec::with_capacity(forwards.len());
     for (forward, (host_port, _)) in forwards.iter().zip(specs) {
         let status = forward.status();
-        println!("{}", mapping_line(&status, *host_port));
+        println!("{}", mapping_line(style, &status, *host_port));
         prev_states.push(status.state.clone());
         prev_procs.push(status.process.clone());
     }
@@ -587,7 +588,7 @@ fn forward_until_interrupted(
                 eprintln!("{line}");
             }
             *prev = status.state.clone();
-            if let Some(line) = process_reprint_line(prev_proc, &status, *host_port) {
+            if let Some(line) = process_reprint_line(style, prev_proc, &status, *host_port) {
                 println!("{line}");
             }
             *prev_proc = status.process.clone();
@@ -608,29 +609,30 @@ fn first_outcome_label(status: &crate::devsbd::forward::ForwardStatus) -> String
 }
 
 #[cfg(unix)]
-fn mapping_line(status: &crate::devsbd::forward::ForwardStatus, host_port: HostPort) -> String {
+fn mapping_line(style: crate::style::Style, status: &crate::devsbd::forward::ForwardStatus, host_port: HostPort) -> String {
     let local = status.local_addr;
-    let base = format!("{local} -> {}", status.route_label);
+    let base = format!("{} -> {}", style.paint(crate::style::Role::Name, &local.to_string()), status.route_label);
     let base = match host_port {
         HostPort::Prefer(requested) if local.port() != requested => {
-            format!("{base} ({requested} was in use)")
+            format!("{base} {}", style.warn(&format!("({requested} was in use)")))
         }
         _ => base,
     };
     match &status.process {
-        Some(process) => format!("{base} [{process}]"),
+        Some(process) => format!("{base} [{}]", style.dim(process)),
         None => base,
     }
 }
 
 #[cfg(unix)]
 fn process_reprint_line(
+    style: crate::style::Style,
     prev: &Option<String>,
     status: &crate::devsbd::forward::ForwardStatus,
     host_port: HostPort,
 ) -> Option<String> {
     match &status.process {
-        Some(new) if prev.as_deref() != Some(new.as_str()) => Some(mapping_line(status, host_port)),
+        Some(new) if prev.as_deref() != Some(new.as_str()) => Some(mapping_line(style, status, host_port)),
         _ => None,
     }
 }
@@ -1046,8 +1048,14 @@ image = "node"
             idle_since: None,
             process: None,
         };
-        assert_eq!(mapping_line(&status, HostPort::Prefer(3000)), "127.0.0.1:3001 -> api:3000 (3000 was in use)");
-        assert_eq!(mapping_line(&status, HostPort::Fixed(3001)), "127.0.0.1:3001 -> api:3000");
+        let plain = crate::style::Style::plain();
+        assert_eq!(mapping_line(plain, &status, HostPort::Prefer(3000)), "127.0.0.1:3001 -> api:3000 (3000 was in use)");
+        assert_eq!(mapping_line(plain, &status, HostPort::Fixed(3001)), "127.0.0.1:3001 -> api:3000");
+        let on = crate::style::Style { on: true };
+        assert_eq!(
+            mapping_line(on, &status, HostPort::Prefer(3000)),
+            "\x1b[1;36m127.0.0.1:3001\x1b[0m -> api:3000 \x1b[33m(3000 was in use)\x1b[0m"
+        );
     }
 
     #[cfg(unix)]
@@ -1065,20 +1073,21 @@ image = "node"
             process: process.map(str::to_string),
         };
         let hp = HostPort::Prefer(3000);
+        let plain = crate::style::Style::plain();
 
         assert_eq!(
-            process_reprint_line(&None, &status(Some("node (pid 412)")), hp),
+            process_reprint_line(plain, &None, &status(Some("node (pid 412)")), hp),
             Some("127.0.0.1:3000 -> api:3000 [node (pid 412)]".to_string())
         );
         assert_eq!(
-            process_reprint_line(&Some("node (pid 412)".into()), &status(Some("node (pid 412)")), hp),
+            process_reprint_line(plain, &Some("node (pid 412)".into()), &status(Some("node (pid 412)")), hp),
             None
         );
         assert_eq!(
-            process_reprint_line(&Some("node (pid 412)".into()), &status(Some("node (pid 999)")), hp),
+            process_reprint_line(plain, &Some("node (pid 412)".into()), &status(Some("node (pid 999)")), hp),
             Some("127.0.0.1:3000 -> api:3000 [node (pid 999)]".to_string())
         );
-        assert_eq!(process_reprint_line(&Some("node (pid 412)".into()), &status(None), hp), None);
+        assert_eq!(process_reprint_line(plain, &Some("node (pid 412)".into()), &status(None), hp), None);
     }
 
     #[test_utils::docker_test]

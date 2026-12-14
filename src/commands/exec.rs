@@ -89,7 +89,7 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
             }
             let listing = backend().output(&refs(&session_argv(instance, &["ls"])))?;
             if listing.is_empty() {
-                eprintln!("no sessions in `{key}`");
+                eprintln!("{}", crate::style::Style::stderr().dim(&format!("no sessions in `{key}`")));
             } else {
                 print!("{listing}");
             }
@@ -107,7 +107,7 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
                 .output()
                 .with_context(|| format!("failed to run {} (is it installed?)", backend().bin()))?;
             ended(&key, id, out.status.code().unwrap_or(1), &String::from_utf8_lossy(&out.stderr))?;
-            println!("ended session {id} in {key}");
+            println!("{}", crate::style::Style::stdout().ok(&format!("ended session {id} in {key}")));
             Ok(0)
         }
         Exec::Attach(id) => {

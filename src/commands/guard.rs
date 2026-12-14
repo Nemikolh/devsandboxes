@@ -53,25 +53,29 @@ pub fn ls(json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&Envelope::new(Listing { items })).context("serialize guard ls")?);
     } else {
-        print!("{}", render(&items));
+        print!("{}", render(crate::style::Style::stdout(), &items));
     }
     Ok(())
 }
 
-fn render(items: &[Item]) -> String {
+fn render(style: crate::style::Style, items: &[Item]) -> String {
+    use crate::style::Role;
     if items.is_empty() {
-        return "the git guard has set nothing aside\n".into();
+        return format!("{}\n", style.dim("the git guard has set nothing aside"));
     }
     let mut out = String::new();
     for item in items {
-        out.push_str(&format!("{}  {}  instance `{}`  {}\n", item.id, item.time, item.instance, item.path));
+        let id = style.dim(&item.id);
+        let time = style.dim(&item.time);
+        let instance = style.paint(Role::Name, &item.instance);
+        out.push_str(&format!("{id}  {time}  instance `{instance}`  {}\n", item.path));
         for finding in &item.findings {
             out.push_str(&format!("    {finding}\n"));
         }
-        out.push_str(&format!("    put back: {}\n", item.put_back));
+        out.push_str(&format!("    {} {}\n", style.dim("put back:"), item.put_back));
         match (&item.kept, &item.removed) {
-            (Some(kept), _) => out.push_str(&format!("    kept in: {kept}\n")),
-            (None, Some(why)) => out.push_str(&format!("    removed: {why}\n")),
+            (Some(kept), _) => out.push_str(&format!("    {} {}\n", style.dim("kept in:"), style.ok(kept))),
+            (None, Some(why)) => out.push_str(&format!("    {} {}\n", style.dim("removed:"), style.warn(why))),
             (None, None) => {}
         }
     }
@@ -80,7 +84,7 @@ fn render(items: &[Item]) -> String {
 
 pub fn keep(id: &str) -> Result<()> {
     let kept = keep::keep(id)?;
-    println!("{}", kept_line(&kept));
+    println!("{}", crate::style::Style::stdout().ok(&kept_line(&kept)));
     Ok(())
 }
 
@@ -128,12 +132,22 @@ mod tests {
 
     #[test]
     fn ls_renders_every_finding_and_where_the_item_is() {
-        assert_eq!(render(&[]), "the git guard has set nothing aside\n");
-        let got = render(&[item(Some("/d/G-1/item"), None), item(None, Some("bigger than 8 MiB"))]);
+        let plain = crate::style::Style::plain();
+        assert_eq!(render(plain, &[]), "the git guard has set nothing aside\n");
+        let got = render(plain, &[item(Some("/d/G-1/item"), None), item(None, Some("bigger than 8 MiB"))]);
         let one = "G-1  1970-01-01T00:00:03Z  instance `web`  /r/.git/config\n    core.fsmonitor = x\n    alias.y = z\n    put back: its last good copy\n";
         assert_eq!(got, format!("{one}    kept in: /d/G-1/item\n{one}    removed: bigger than 8 MiB\n"));
         let json = serde_json::to_value(item(None, None)).unwrap();
         assert!(json.get("kept").is_none() && json["findings"][1] == "alias.y = z", "{json}");
+    }
+
+    #[test]
+    fn ls_colors_the_instance_name_and_whether_it_was_kept() {
+        let on = crate::style::Style { on: true };
+        let got = render(on, &[item(Some("/d/G-1/item"), None), item(None, Some("bigger than 8 MiB"))]);
+        assert!(got.contains("instance `\x1b[1;36mweb\x1b[0m`"), "{got}");
+        assert!(got.contains("\x1b[2mkept in:\x1b[0m \x1b[32m/d/G-1/item\x1b[0m"), "{got}");
+        assert!(got.contains("\x1b[2mremoved:\x1b[0m \x1b[33mbigger than 8 MiB\x1b[0m"), "{got}");
     }
 
     #[test]

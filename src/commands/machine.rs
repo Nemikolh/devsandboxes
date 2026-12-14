@@ -88,7 +88,7 @@ pub fn add(target: &str, name: Option<&str>, agent: bool, control_plane: bool, a
     let patch = match allow_step(flagged.is_some(), tty, probed.trust) {
         AllowStep::Flags => flagged,
         AllowStep::Ask => {
-            say(&lists_note(target, &probed.allow));
+            say(&lists_note(Style::stderr(), target, &probed.allow));
             let checked: Vec<bool> = probed.allow.flags().iter().map(|(_, on)| *on).collect();
             match ask::multi(&format!("Lend placed work on {target}"), &allowance_choices(), &checked)? {
                 Some(picked) => allow_patch(&probed.allow, &picked),
@@ -103,11 +103,12 @@ pub fn add(target: &str, name: Option<&str>, agent: bool, control_plane: bool, a
     };
     let params = json!({ "target": target, "name": name, "control_plane": control_plane, "agent": agent, "command": command, "key": probed.key, "allow": patch });
     let added: Added = call(&mut conn, "machines.add", params)?;
-    println!("added {} ({target})", added.name);
+    let style = Style::stdout();
+    println!("{}", style.ok(&format!("added {} ({target})", added.name)));
     if let Some(allow) = &added.allow {
-        println!("{}", lends_line(&added.name, allow));
+        println!("{}", lends_line(style, &added.name, allow));
     }
-    println!("{}", fleet_line(&added.name, &added.fleet));
+    println!("{}", fleet_line(style, &added.name, &added.fleet));
     if let Some(p) = &added.proposed {
         println!("{}", added_proposal_line(&added.name, p));
     }
@@ -228,16 +229,16 @@ fn allow_patch(current: &AllowInfo, checked: &[usize]) -> Option<AllowPatch> {
     (patch != AllowPatch::default()).then_some(patch)
 }
 
-fn lists_note(target: &str, allow: &AllowInfo) -> String {
+fn lists_note(style: Style, target: &str, allow: &AllowInfo) -> String {
     let flags = "--allow-bind and --allow-local-env set binds and env vars";
     if allow.binds.is_empty() && allow.local_env.is_empty() {
         return format!("note: {flags}");
     }
     let lists = AllowInfo { binds: allow.binds.clone(), local_env: allow.local_env.clone(), ..Default::default() };
-    format!("note: {}; {flags}", lends_line(target, &lists))
+    format!("note: {}; {flags}", lends_line(style, target, &lists))
 }
 
-fn lends_line(who: &str, allow: &AllowInfo) -> String {
+fn lends_line(style: Style, who: &str, allow: &AllowInfo) -> String {
     let mut groups = Vec::new();
     let on: Vec<String> = allow.flags().iter().filter(|(_, on)| *on).map(|(key, _)| key.replace('_', "-")).collect();
     if !on.is_empty() {
@@ -250,7 +251,7 @@ fn lends_line(who: &str, allow: &AllowInfo) -> String {
         groups.push(format!("local-env: {}", allow.local_env.join(", ")));
     }
     let what = if groups.is_empty() { "nothing".to_string() } else { groups.join("; ") };
-    format!("{who} lends placed work: {what}")
+    format!("{} lends placed work: {what}", style.paint(Role::Name, who))
 }
 
 fn newly_in_a_fleet(joined: Joined) -> bool {
@@ -293,12 +294,14 @@ fn key_refusal(target: &str, fingerprint: &str) -> String {
     )
 }
 
-fn fleet_line(name: &str, fleet: &Fleet) -> String {
-    let control_plane = &fleet.control_plane;
+fn fleet_line(style: Style, name: &str, fleet: &Fleet) -> String {
+    let is_control_plane = fleet.control_plane == name;
+    let name = &style.paint(Role::Name, name);
+    let control_plane = &style.paint(Role::Name, &fleet.control_plane);
     match fleet.joined {
         Joined::Target => format!("{name} joined {control_plane}'s fleet"),
         Joined::This => format!("this host joined {control_plane}'s fleet"),
-        Joined::New if *control_plane == name => format!("a fleet of two: {name} is the control plane"),
+        Joined::New if is_control_plane => format!("a fleet of two: {name} is the control plane"),
         Joined::New => format!("a fleet of two: this host ({control_plane}) is the control plane"),
         Joined::Same => format!("an extra link in {control_plane}'s fleet"),
     }
@@ -475,7 +478,7 @@ pub fn upgrade(name: &str, yes: bool) -> Result<()> {
     }
     install::handoff(&entry, &installed)?;
     let _: Value = call(&mut connect()?, "machines.cycle", json!({ "name": info.name }))?;
-    println!("upgraded {name}: devsandbox {} → {}", label(from.as_deref()), label(Some(ours)));
+    println!("{}", Style::stdout().ok(&format!("upgraded {name}: devsandbox {} → {}", label(from.as_deref()), label(Some(ours)))));
     if let Some(note) = from.as_deref().and_then(|from| older_note(name, from, ours)) {
         say(&format!("note: {note}"));
     }
@@ -516,7 +519,7 @@ pub fn ls(json: bool) -> Result<()> {
     }
     let rows: Vec<MachineRow> = call(&mut conn, "machines.list", Value::Null)?;
     if rows.is_empty() {
-        println!("no machines; `devsandbox machine add <target>` adds one");
+        println!("{}", Style::stdout().code("no machines; `devsandbox machine add <target>` adds one"));
         return Ok(());
     }
     let member: Option<MemberInfo> = call(&mut conn, "member.get", Value::Null).ok();
@@ -554,7 +557,7 @@ pub fn trust(to: Option<Trust>) -> Result<()> {
         Some(trust) => call(&mut conn, "member.set", json!({ "trust": trust }))?,
         None => call(&mut conn, "member.get", Value::Null)?,
     };
-    println!("{}", trust_line(info.trust));
+    println!("{}", trust_line(Style::stdout(), info.trust));
     if let Some(warning) = info.exposed_by.as_deref().and_then(exposure_warning) {
         say(&format!("warning: {warning}"));
     }
@@ -572,14 +575,19 @@ fn exposure_warning(chain: &[String]) -> Option<String> {
 pub fn key() -> Result<()> {
     let mut conn = connect()?;
     let info: MemberInfo = call(&mut conn, "member.get", Value::Null)?;
-    print!("{}", key_text(&info));
+    print!("{}", key_text(Style::stdout(), &info));
     Ok(())
 }
 
-fn key_text(info: &MemberInfo) -> String {
-    let mut text = format!("{} {}\n{}\n", info.name.as_deref().unwrap_or("-"), info.key, info.fingerprint);
+fn key_text(style: Style, info: &MemberInfo) -> String {
+    let name = style.paint(Role::Name, info.name.as_deref().unwrap_or("-"));
+    let mut text = format!("{name} {}\n{}\n", info.key, style.dim(&info.fingerprint));
     if let Some(next) = &info.next {
-        text.push_str(&format!("rotating to {} ({}): this host's key once the authority's signed change reaches it\n", next.fingerprint, next.key));
+        text.push_str(&format!(
+            "rotating to {} ({}): this host's key once the authority's signed change reaches it\n",
+            style.dim(&next.fingerprint),
+            next.key
+        ));
     }
     text
 }
@@ -659,13 +667,13 @@ pub fn roots(op: RootsOp) -> Result<()> {
         Some(params) => call(&mut conn, "member.set", params)?,
         None => call(&mut conn, "member.get", Value::Null)?,
     };
-    print!("{}", roots_text(&info.roots));
+    print!("{}", roots_text(Style::stdout(), &info.roots));
     Ok(())
 }
 
-fn roots_text(roots: &[PathBuf]) -> String {
+fn roots_text(style: Style, roots: &[PathBuf]) -> String {
     if roots.is_empty() {
-        return "no picked roots (only those with instances); `devsandbox machine roots add <path>` adds one\n".into();
+        return style.code("no picked roots (only those with instances); `devsandbox machine roots add <path>` adds one\n");
     }
     roots.iter().map(|r| format!("{}\n", r.display())).collect()
 }
@@ -688,7 +696,7 @@ pub fn allow(change: AllowChange) -> Result<()> {
         Some(params) => call(&mut conn, "member.set", params)?,
         None => call(&mut conn, "member.get", Value::Null)?,
     };
-    print!("{}", allow_text(&info.allow, info.trust));
+    print!("{}", allow_text(Style::stdout(), &info.allow, info.trust));
     Ok(())
 }
 
@@ -714,13 +722,14 @@ fn allow_params(change: &AllowChange, home: Option<&Path>, cwd: &Path) -> Result
     Ok((!allow.is_empty()).then(|| json!({ "allow": allow })))
 }
 
-fn allow_text(allow: &AllowInfo, trust: Trust) -> String {
-    let mut text: String = allow.flags().iter().map(|(key, on)| format!("{}: {}\n", key.replace('_', "-"), on_off(*on))).collect();
+fn allow_text(style: Style, allow: &AllowInfo, trust: Trust) -> String {
+    let flag = |on: bool| if on { style.ok("on") } else { style.dim("off") };
+    let mut text: String = allow.flags().iter().map(|(key, on)| format!("{}: {}\n", key.replace('_', "-"), flag(*on))).collect();
     let list = |items: Vec<String>| if items.is_empty() { "none".to_string() } else { items.join(", ") };
     text.push_str(&format!("binds: {}\n", list(allow.binds.iter().map(|b| b.display().to_string()).collect())));
     text.push_str(&format!("local-env: {}\n", list(allow.local_env.clone())));
     if trust == Trust::Full {
-        text.push_str("trust is full: no worker policy applies here, so these limit nothing (devsandbox machine trust worker)\n");
+        text.push_str(&style.dim("trust is full: no worker policy applies here, so these limit nothing (devsandbox machine trust worker)\n"));
     }
     text
 }
@@ -751,10 +760,11 @@ fn existing_dir(path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn trust_line(trust: Trust) -> String {
+fn trust_line(style: Style, trust: Trust) -> String {
+    let label = style.dim("trust:");
     match trust {
-        Trust::Worker => "trust: worker".into(),
-        Trust::Full => "trust: full (remote callers get this host's whole API: any root, any path, no worker policy)".into(),
+        Trust::Worker => format!("{label} worker"),
+        Trust::Full => format!("{label} {}", style.warn("full (remote callers get this host's whole API: any root, any path, no worker policy)")),
     }
 }
 
@@ -781,7 +791,7 @@ fn on_off(b: bool) -> &'static str {
 pub fn unlink(name: &str) -> Result<()> {
     let mut conn = connect()?;
     let _: Value = call(&mut conn, "machines.unlink", json!({ "name": name }))?;
-    println!("unlinked {name}");
+    println!("{}", Style::stdout().ok(&format!("unlinked {name}")));
     Ok(())
 }
 
@@ -890,7 +900,7 @@ pub fn approve(id: u64) -> Result<()> {
 pub fn deny(id: u64) -> Result<()> {
     let mut conn = connect()?;
     let _: Value = call(&mut conn, "membership.deny", json!({ "id": id }))?;
-    println!("denied proposal {id}");
+    println!("{}", Style::stdout().ok(&format!("denied proposal {id}")));
     Ok(())
 }
 
@@ -983,11 +993,12 @@ mod tests {
     use super::*;
     #[test]
     fn the_join_is_one_line() {
-        let line = |joined| fleet_line("box", &Fleet { control_plane: "k".into(), joined });
+        let plain = Style::plain();
+        let line = |joined| fleet_line(plain, "box", &Fleet { control_plane: "k".into(), joined });
         assert_eq!(line(Joined::Target), "box joined k's fleet");
         assert_eq!(line(Joined::This), "this host joined k's fleet");
         assert_eq!(line(Joined::New), "a fleet of two: this host (k) is the control plane");
-        assert_eq!(fleet_line("box", &Fleet { control_plane: "box".into(), joined: Joined::New }), "a fleet of two: box is the control plane");
+        assert_eq!(fleet_line(plain, "box", &Fleet { control_plane: "box".into(), joined: Joined::New }), "a fleet of two: box is the control plane");
         assert_eq!(line(Joined::Same), "an extra link in k's fleet");
     }
 
@@ -1174,8 +1185,15 @@ mod tests {
         for bad in ["", "Full", "all"] {
             assert!(parse_trust(bad).is_err(), "{bad:?}");
         }
-        assert_eq!(trust_line(Trust::Worker), "trust: worker");
-        assert!(trust_line(Trust::Full).contains("whole API"));
+        assert_eq!(trust_line(Style::plain(), Trust::Worker), "trust: worker");
+        assert!(trust_line(Style::plain(), Trust::Full).contains("whole API"));
+    }
+
+    #[test]
+    fn trust_line_warns_only_when_full() {
+        let on = Style { on: true };
+        assert_eq!(trust_line(on, Trust::Worker), "\x1b[2mtrust:\x1b[0m worker");
+        assert!(trust_line(on, Trust::Full).starts_with("\x1b[2mtrust:\x1b[0m \x1b[33mfull"));
     }
 
     #[test]
@@ -1195,11 +1213,12 @@ mod tests {
             exposed_by: None,
             pin_skipped: None,
         };
-        assert_eq!(key_text(&info), format!("lap {key}\n{}\n", key.fingerprint()));
-        assert!(key_text(&MemberInfo { name: None, ..info.clone() }).starts_with("- ed25519:"));
+        let plain = Style::plain();
+        assert_eq!(key_text(plain, &info), format!("lap {key}\n{}\n", key.fingerprint()));
+        assert!(key_text(plain, &MemberInfo { name: None, ..info.clone() }).starts_with("- ed25519:"));
         let next = SigningKey::from_seed([3; 32]).public_key();
         let pending = MemberInfo { next: Some(crate::serve::fleet::membership_api::KeyInfo::of(&next)), ..info };
-        assert!(key_text(&pending).ends_with(&format!("\nrotating to {} ({next}): this host's key once the authority's signed change reaches it\n", next.fingerprint())));
+        assert!(key_text(plain, &pending).ends_with(&format!("\nrotating to {} ({next}): this host's key once the authority's signed change reaches it\n", next.fingerprint())));
     }
 
     #[test]
@@ -1352,20 +1371,22 @@ mod tests {
 
     #[test]
     fn the_lists_note_names_the_flags_that_set_them() {
-        assert_eq!(lists_note("box", &AllowInfo { gpus: true, ..Default::default() }), "note: --allow-bind and --allow-local-env set binds and env vars");
+        let plain = Style::plain();
+        assert_eq!(lists_note(plain, "box", &AllowInfo { gpus: true, ..Default::default() }), "note: --allow-bind and --allow-local-env set binds and env vars");
         let allow = AllowInfo { gpus: true, binds: vec!["/a".into()], local_env: vec!["T".into()], ..Default::default() };
         assert_eq!(
-            lists_note("box", &allow),
+            lists_note(plain, "box", &allow),
             "note: box lends placed work: binds: /a; local-env: T; --allow-bind and --allow-local-env set binds and env vars"
         );
     }
 
     #[test]
     fn lends_is_one_line() {
-        assert_eq!(lends_line("box", &AllowInfo::default()), "box lends placed work: nothing");
+        let plain = Style::plain();
+        assert_eq!(lends_line(plain, "box", &AllowInfo::default()), "box lends placed work: nothing");
         let allow = AllowInfo { gpus: true, publish: true, binds: vec!["/a".into(), "/b".into()], local_env: vec!["T".into()], ..Default::default() };
-        assert_eq!(lends_line("box", &allow), "box lends placed work: publish, gpus; binds: /a, /b; local-env: T");
-        assert_eq!(lends_line("box", &AllowInfo { binds: vec!["/a".into()], ..Default::default() }), "box lends placed work: binds: /a");
+        assert_eq!(lends_line(plain, "box", &allow), "box lends placed work: publish, gpus; binds: /a, /b; local-env: T");
+        assert_eq!(lends_line(plain, "box", &AllowInfo { binds: vec!["/a".into()], ..Default::default() }), "box lends placed work: binds: /a");
     }
 
     #[test]
@@ -1394,13 +1415,14 @@ mod tests {
 
     #[test]
     fn allow_lists_every_allowance() {
+        let plain = Style::plain();
         let allow = AllowInfo { gpus: true, runtime_socket: true, binds: vec!["/a".into(), "/b".into()], ..Default::default() };
         assert_eq!(
-            allow_text(&allow, Trust::Worker),
+            allow_text(plain, &allow, Trust::Worker),
             "privileged: off\nruntime-socket: on\nhost-network: off\nglobal-services: off\ndispatcher: off\ninbox: off\n\
              initialize-command: off\npublish: off\ngpus: on\nbinds: /a, /b\nlocal-env: none\n"
         );
-        assert!(allow_text(&AllowInfo::default(), Trust::Full).ends_with("limit nothing (devsandbox machine trust worker)\n"));
+        assert!(allow_text(plain, &AllowInfo::default(), Trust::Full).ends_with("limit nothing (devsandbox machine trust worker)\n"));
     }
 
     #[test]
@@ -1419,8 +1441,9 @@ mod tests {
 
     #[test]
     fn roots_print_one_per_line_or_a_note() {
-        assert_eq!(roots_text(&["/a".into(), "/b c".into()]), "/a\n/b c\n");
-        assert!(roots_text(&[]).contains("machine roots add"));
+        let plain = Style::plain();
+        assert_eq!(roots_text(plain, &["/a".into(), "/b c".into()]), "/a\n/b c\n");
+        assert!(roots_text(plain, &[]).contains("machine roots add"));
     }
 
     #[test]

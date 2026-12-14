@@ -161,7 +161,7 @@ pub(crate) fn named(call: &mut Call, u: &Use, m: &str, name: &str, root: &Path, 
         }
         Use::Profile(Some(profile)) => {
             let r: ProfileSet = call_on(call, m, "instances.setProfile", json!({ "instance": name, "profile": profile }))?;
-            writeln!(out, "{}", crate::commands::profile::profile_line(name, Some(&r.profile), false))?;
+            writeln!(out, "{}", crate::commands::profile::profile_line(style, name, Some(&r.profile), false))?;
         }
         Use::Profile(None) => {
             let snapshot = list(call, m, root, Some("disk"))?.snapshot;
@@ -169,7 +169,7 @@ pub(crate) fn named(call: &mut Call, u: &Use, m: &str, name: &str, root: &Path, 
                 bail!("no instance named `{name}` on machine `{m}` (see `devsandbox ps -a`)");
             };
             let allowed = allowed_of(row, &snapshot.sandboxes);
-            for line in crate::commands::profile::show_lines(name, row.profile.as_deref(), row.profile_disallowed, Some(&allowed)) {
+            for line in crate::commands::profile::show_lines(style, name, row.profile.as_deref(), row.profile_disallowed, Some(&allowed)) {
                 writeln!(out, "{line}")?;
             }
         }

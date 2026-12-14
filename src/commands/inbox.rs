@@ -97,7 +97,7 @@ pub fn show(arg: &ThreadArg, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&Envelope::new(detail)).context("serialize inbox show")?);
         return Ok(());
     }
-    print!("{}", render_detail(&detail, now(), crate::inbox::clock::local_utc_offset()));
+    print!("{}", render_detail(Style::stdout(), &detail, now(), crate::inbox::clock::local_utc_offset()));
     Ok(())
 }
 
@@ -153,7 +153,7 @@ fn chip_role(t: &ThreadSummary) -> Role {
     }
 }
 
-fn render_detail(d: &ThreadDetail, now: u64, utc_offset: i64) -> String {
+fn render_detail(style: Style, d: &ThreadDetail, now: u64, utc_offset: i64) -> String {
     let s = &d.summary;
     let mut out = String::new();
     let line = |out: &mut String, text: &str| {
@@ -162,20 +162,21 @@ fn render_detail(d: &ThreadDetail, now: u64, utc_offset: i64) -> String {
     };
     line(&mut out, &s.title);
     let state = match &s.status {
-        Some(status) => format!("{} · {status}", chip(s)),
-        None => chip(s),
+        Some(status) => format!("{} · {status}", style.paint(chip_role(s), &chip(s))),
+        None => style.paint(chip_role(s), &chip(s)),
     };
     line(&mut out, &state);
+    let owner = style.paint(Role::Name, &s.owner_name);
     let addr = match &s.key {
-        Some(key) => format!("{}/{key}  (thread {})", s.owner_name, s.id),
-        None => format!("{}  (thread {})", s.owner_name, s.id),
+        Some(key) => format!("{owner}/{key}  {}", style.dim(&format!("(thread {})", s.id))),
+        None => format!("{owner}  {}", style.dim(&format!("(thread {})", s.id))),
     };
     line(&mut out, &addr);
     if let Some(child) = &d.child {
-        line(&mut out, &format!("child: {child}"));
+        line(&mut out, &format!("{} {child}", style.dim("child:")));
     }
     if let Some(link) = &d.link {
-        line(&mut out, &format!("link: {link}"));
+        line(&mut out, &format!("{} {link}", style.dim("link:")));
     }
     if !d.actions.is_empty() {
         let actions: Vec<String> = d
@@ -193,14 +194,15 @@ fn render_detail(d: &ThreadDetail, now: u64, utc_offset: i64) -> String {
                 format!("[{}] {}{tags}", a.id, a.label)
             })
             .collect();
-        line(&mut out, &format!("actions: {}", actions.join("  ")));
+        line(&mut out, &format!("{} {}", style.dim("actions:"), actions.join("  ")));
     }
     if let Some(c) = &d.compose {
         let hint = c.hint.as_deref().or(c.placeholder.as_deref());
         let how = format!("devsandbox inbox reply {} <text>", s.id);
+        let label = style.dim("reply:");
         line(&mut out, &match hint {
-            Some(hint) => format!("reply: {hint}  ({how})"),
-            None => format!("reply: {how}"),
+            Some(hint) => format!("{label} {hint}  ({how})"),
+            None => format!("{label} {how}"),
         });
     }
     let age = |at: u64| crate::inbox::clock::short_age(at, now, utc_offset);
@@ -713,7 +715,7 @@ mod tests {
         apply_local(&path, id, &Mutation::Reply("ship it".into())).unwrap().unwrap();
         let inbox = ops::load(&path).unwrap();
         let detail = ThreadDetail::of(inbox.threads.iter().find(|t| t.id == id).unwrap());
-        let out = render_detail(&detail, 10_000, 0);
+        let out = render_detail(Style::plain(), &detail, 10_000, 0);
         let want_head = format!(
             "pr-1 title\nneeds you · waiting\nd/pr-1  (thread {id})\nactions: [go] Go  [fin] Finish (sets done)\nreply: instructions  (devsandbox inbox reply {id} <text>)\n"
         );
@@ -731,6 +733,10 @@ mod tests {
         ] {
             assert!(out.contains(want), "missing {want:?} in\n{out}");
         }
+
+        let on = render_detail(Style { on: true }, &ThreadDetail::of(inbox.threads.iter().find(|t| t.id == id).unwrap()), 10_000, 0);
+        assert!(on.contains("\x1b[1;36md\x1b[0m/pr-1"), "{on}");
+        assert!(on.contains(&format!("\x1b[2m(thread {id})\x1b[0m")), "{on}");
 
         let json = serde_json::to_value(Envelope::new(detail)).unwrap();
         assert_eq!(json["schema"], 1);

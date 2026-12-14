@@ -24,7 +24,7 @@ impl std::error::Error for UnknownInstance {}
 pub fn done(name: &str, done: bool) -> Result<()> {
     let state = State::load()?;
     let key = resolve_instance(&state, name)?;
-    println!("{}", set_saved(&key, done)?);
+    println!("{}", crate::style::Style::stdout().ok(&set_saved(&key, done)?));
     Ok(())
 }
 

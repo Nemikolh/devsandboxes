@@ -31,7 +31,7 @@ impl std::error::Error for Refused {}
 
 pub fn rename(name: &str, new_name: &str) -> Result<()> {
     let new_name = rename_exact(name, new_name)?;
-    println!("{}", renamed_line(name, &new_name));
+    println!("{}", crate::style::Style::stdout().ok(&renamed_line(name, &new_name)));
     Ok(())
 }
 

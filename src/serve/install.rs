@@ -325,7 +325,7 @@ impl<'a> Setup<'a> {
 
 pub fn install_cli() -> Result<()> {
     let setup = Setup::current(&run_command)?;
-    println!("{}", install(&setup, &Spec::current()?)?);
+    println!("{}", crate::style::Style::stdout().ok(&install(&setup, &Spec::current()?)?));
     Ok(())
 }
 

@@ -65,7 +65,7 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
             rebuilt += 1;
         }
         if rebuilt == 0 {
-            println!("nothing to rebuild");
+            println!("{}", crate::style::Style::stdout().dim("nothing to rebuild"));
         }
         return Ok(());
     }
@@ -84,7 +84,7 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
     let sandbox = resolve(&config, info, &project, &key)?;
 
     if !force && !retrying_failed && !needs_rebuild(dir, &info.container, &sandbox)? {
-        println!("no config drift for `{key}`; nothing to do (--force overrides)");
+        println!("{}", crate::style::Style::stdout().dim(&format!("no config drift for `{key}`; nothing to do (--force overrides)")));
         return Ok(());
     }
     let switch = checkout_switch(dir, &state, &key, &sandbox)?;
@@ -175,7 +175,7 @@ fn recreate(
         bail!("{e:#}; {}", run::kept_hint(key));
     }
 
-    println!("rebuilt {key}");
+    println!("{}", crate::style::Style::stdout().ok(&format!("rebuilt {key}")));
     Ok(())
 }
 

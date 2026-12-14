@@ -2853,7 +2853,7 @@ fn remote_rm(id: Option<u64>, params: Value, machine: &str, shared: &Shared, con
     let refused = match (fetch::before("rm", &params, moved_code(&placement)), &placement) {
         (Before::Required, Ok(Some(entry))) => match fetch_placement(shared, entry) {
             Ok(got) => {
-                crate::commands::fetch::lines(&got).iter().for_each(|l| say(l));
+                crate::commands::fetch::lines(crate::style::Style::plain(), &got).iter().for_each(|l| say(l));
                 None
             }
             Err(e) => refuse(&format!("{e:#}")),

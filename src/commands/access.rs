@@ -498,12 +498,12 @@ fn rule_fields(r: &Rule) -> String {
 
 pub fn revoke(credential: &str, version: Option<&str>, yes: bool) -> Result<()> {
     let done = revoke_at(&data_dir()?, &State::load()?, credential, version, yes, &mut Stdio, &mut config_access)?;
-    println!("{done}");
+    println!("{}", Style::stdout().ok(&done));
     Ok(())
 }
 
 pub fn revoke_answer(id: &str) -> Result<()> {
-    println!("{}", revoke_answer_at(&data_dir()?, id)?);
+    println!("{}", Style::stdout().ok(&revoke_answer_at(&data_dir()?, id)?));
     Ok(())
 }
 
@@ -855,7 +855,7 @@ fn call_text(r: &AccessRequest) -> String {
 pub fn decide(id: &str, answer: Answer, name: Option<&str>) -> Result<()> {
     let mut conn = connect()?;
     let done = decide_with(id, answer, name, &mut |m, p| conn.call(m, p), &mut |line| println!("{line}"))?;
-    println!("{done}");
+    println!("{}", Style::stdout().ok(&done));
     Ok(())
 }
 

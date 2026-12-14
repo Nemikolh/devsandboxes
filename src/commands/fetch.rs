@@ -58,7 +58,7 @@ fn placed(machine: Option<String>, instance: String) -> Result<()> {
         bail!("{}", e.message);
     }
     let got: FetchedBack = serde_json::from_value(r.result.unwrap_or_default()).context("unexpected placements.fetch answer")?;
-    for line in lines(&got) {
+    for line in lines(crate::style::Style::stdout(), &got) {
         println!("{line}");
     }
     Ok(())
@@ -77,10 +77,11 @@ fn local(state: &State, name: &str) -> Result<()> {
     let prefix = clone_prefix(&key)?;
     let id = if inst.instance_id.is_empty() { key.as_str() } else { inst.instance_id.as_str() };
     let mut failed = Vec::new();
+    let style = crate::style::Style::stdout();
     for t in trees {
         match clone_back(t.tree, id, t.recorded, t.checkout, &prefix) {
             Ok(got) => {
-                for line in landed_lines(&key, t.checkout, &got.refs, got.fetched) {
+                for line in landed_lines(style, &key, t.checkout, &got.refs, got.fetched) {
                     println!("{line}");
                 }
             }
@@ -112,18 +113,18 @@ fn clone_trees(inst: &Instance) -> Vec<Tree<'_>> {
     main.into_iter().chain(folders).collect()
 }
 
-pub(crate) fn lines(got: &FetchedBack) -> Vec<String> {
-    landed_lines(&format!("{}/{}", got.machine, got.instance), &got.folder, &got.refs, got.fetched)
+pub(crate) fn lines(style: crate::style::Style, got: &FetchedBack) -> Vec<String> {
+    landed_lines(style, &format!("{}/{}", got.machine, got.instance), &got.folder, &got.refs, got.fetched)
 }
 
-fn landed_lines(who: &str, folder: &Path, refs: &BTreeMap<String, String>, fetched: u64) -> Vec<String> {
+fn landed_lines(style: crate::style::Style, who: &str, folder: &Path, refs: &BTreeMap<String, String>, fetched: u64) -> Vec<String> {
     let mut out = vec![if fetched == 0 {
-        format!("{who}: nothing new; refs in {}", folder.display())
+        style.dim(&format!("{who}: nothing new; refs in {}", folder.display()))
     } else {
-        format!("fetched {who} into {} ({fetched} bytes)", folder.display())
+        style.ok(&format!("fetched {who} into {} ({fetched} bytes)", folder.display()))
     }];
     for (name, id) in refs {
-        out.push(format!("  {name} → {}", &id[..id.len().min(12)]));
+        out.push(format!("  {}", style.dim(&format!("{name} → {}", &id[..id.len().min(12)]))));
     }
     if let Some(wip) = refs.keys().find(|n| n.ends_with("/wip")) {
         out.push(format!("look: git -C {} log {wip}", folder.display()));
@@ -194,8 +195,9 @@ mod tests {
             .into(),
             fetched: 1234,
         };
+        let plain = crate::style::Style::plain();
         assert_eq!(
-            lines(&got),
+            lines(plain, &got),
             [
                 "fetched lap/web-2 into /w/web (1234 bytes)",
                 "  refs/devsandbox/lap/web-2/heads/joan/web-2 → aaaaaaaaaaaa",
@@ -204,6 +206,15 @@ mod tests {
             ]
         );
         got.fetched = 0;
-        assert_eq!(lines(&got)[0], "lap/web-2: nothing new; refs in /w/web");
+        assert_eq!(lines(plain, &got)[0], "lap/web-2: nothing new; refs in /w/web");
+    }
+
+    #[test]
+    fn landed_lines_colors_success_and_nothing_new() {
+        let on = crate::style::Style { on: true };
+        let got = FetchedBack { machine: "lap".into(), instance: "web-2".into(), folder: "/w/web".into(), refs: BTreeMap::new(), fetched: 10 };
+        assert_eq!(lines(on, &got)[0], "\x1b[32mfetched lap/web-2 into /w/web (10 bytes)\x1b[0m");
+        let none = FetchedBack { fetched: 0, ..got };
+        assert_eq!(lines(on, &none)[0], "\x1b[2mlap/web-2: nothing new; refs in /w/web\x1b[0m");
     }
 }

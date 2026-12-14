@@ -698,7 +698,7 @@ fn session_exec(
         if let Some(e) = r.error {
             bail!("`{key}`: {}", e.message);
         }
-        println!("ended session {id} in {key}");
+        println!("{}", crate::style::Style::stdout().ok(&format!("ended session {id} in {key}")));
         return Ok(Some(SessionExec::Done));
     }
     let mut list = || -> Result<Vec<String>> {
@@ -712,7 +712,7 @@ fn session_exec(
     if *sessions {
         let lines = list()?;
         if lines.is_empty() {
-            eprintln!("no sessions in `{key}`");
+            eprintln!("{}", crate::style::Style::stderr().dim(&format!("no sessions in `{key}`")));
         }
         for line in lines {
             println!("{line}");
