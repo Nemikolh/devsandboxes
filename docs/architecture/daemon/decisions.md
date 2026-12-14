@@ -187,6 +187,37 @@ with a note. Mechanism: [forwards](forwards.md#the-engine-forward).
   mux's and the supervisor's liveness poll suffice).
 - Code: `forward::Forward`, `forward::supervise`, `forward::accept_loop`
 
+## Agents behind instance endpoints
+
+An agent runs in its instance and its clients reach it only through one
+of the instance's endpoints, a stream the daemon authorizes per stream
+from what it knows itself (a local client of its user, or a link peer
+the instance is lent to), never by the agent or its own pairing. Over
+the fleet the stream is a routed one; the instance's host sees it in
+the clear. devsandbox never stops an instance for being idle, and an
+open wakes a stopped one.
+
+- Why: the agent loop, the part prompt injection steers, stays in the
+  container, away from the user's model keys, `gh`, ssh-agent and other
+  sessions' transcripts, and keeps running with the laptop closed on
+  whichever member runs the instance. Only devsandbox knows each
+  instance's profile and isn't the agent. The routed session already
+  keeps relays and the control plane out; the host runs the container,
+  so it can read the agent's memory and files anyway: whom you let run
+  an agent is answered by `worker` trust and `[allow]`, not by
+  encryption.
+- Rejected: the agent loop on the host, the container for commands
+  (zidane's devsandboxes extension): its file tools bounded by zidane's
+  rules, not the container, it lives as long as the laptop, and its
+  host-side file reads stop working once the instance is on another
+  machine; an agent server on an always-on box (zidane's machines): a
+  second fleet with its own pairing and placement beside devsandbox's
+  member identity, trust, signed config and placement, one store holding
+  every session behind no wall but its own checks, and no profiles; a
+  port forward: TCP to loopback, anyone who can connect is in.
+- Code: `endpoints::Endpoint`, `serve::endpoint_open::resolve`,
+  `serve::fleet::endpoint::gate`, `serve::daemon::open_woken`
+
 ## Endpoint caller line
 
 An endpoint stream starts with a line the instance's host daemon writes,
