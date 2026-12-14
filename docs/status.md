@@ -23,20 +23,6 @@ limitation means editing this file in the same commit.
 - **instances** (caches): the package cache for `go` (proxy.golang.org)
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
-- **credentials** (agents): any agent's model logins through the
-  broker. Built: the `anthropic` and `chatgpt` provider
-  claims (auth hosts refused, deny by default, wired by features),
-  Claude Code's `/login` and Codex's `codex login --device-auth`
-  brokered from a sandbox (Codex's browser login refused), `devsandbox
-  login anthropic` (a pasted `setup-token`) and `devsandbox login
-  chatgpt` (OpenAI's device login), refresh grants answered by the
-  broker, JWT phantoms, brokered WebSockets, and Codex's `auth.json`
-  filled at `run`, and a pending refusal naming `devsbd access wait`, so
-  an agent waits on an ask. Outside this repo, the claude-code feature
-  shipped; the zidane 3.0 and codex features wiring these claims are
-  still to do. MCP servers keep their own logins in the sandbox (not
-  planned).
-  → [providers](architecture/credentials/providers.md); [broker](architecture/credentials/broker.md)
 
 ## Planned
 
@@ -570,6 +556,9 @@ is frozen: no new work on it.
   entitlement check (`/backend-api/accounts/verified_access`) and the
   security setup notice.
   → [providers](architecture/credentials/providers.md#chatgpt)
+- MCP servers an agent runs in the sandbox keep their own logins there:
+  only the agents' model logins go through the broker (not planned).
+  → [providers](architecture/credentials/providers.md)
 - A Console login brokered from Claude Code isn't usable: its API key
   comes from `create_api_key`, a `never` route of the `anthropic` claim;
   only a claude.ai login is.

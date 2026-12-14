@@ -43,7 +43,12 @@ Endpoints now serve any agent: a socket server that speaks first, a stdio agent 
   devsandbox access approve R-7Q2M9XK4TB0D --name claude-work
   ```
 
-- **Model access for Codex: the built-in `chatgpt` claim.** Codex with a ChatGPT login gets what Claude Code has. The broker lets through the model routes and the account reads a session makes, and refuses everything else on `chatgpt.com`, including the routes that mint a real token, so image generation, connector apps and plugins are refused too. Codex's WebSocket goes through the broker as well, so its turns run over its own transport. A session is closed after 5 idle minutes or an hour, and Codex connects again at its next turn. `devsandbox login chatgpt` runs ChatGPT's device code sign-in on the host: enter the code it prints at `https://auth.openai.com/codex/device`, and the host keeps the login renewed. A Codex instance created after that starts logged in, its `auth.json` written at `run` with phantoms only. The `codex` feature that wires Codex to the claim isn't published yet.
+- **Model access for Codex: the built-in `chatgpt` claim.** Codex with a ChatGPT login gets what Claude Code has. The broker lets through the model routes and the account reads a session makes, and refuses everything else on `chatgpt.com`, including the routes that mint a real token, so image generation, connector apps and plugins are refused too. Codex's WebSocket goes through the broker as well, so its turns run over its own transport. A session is closed after 5 idle minutes or an hour, and Codex connects again at its next turn. `devsandbox login chatgpt` runs ChatGPT's device code sign-in on the host: enter the code it prints at `https://auth.openai.com/codex/device`, and the host keeps the login renewed. A Codex instance created after that starts logged in, its `auth.json` written at `run` with phantoms only. The `codex` feature wires the claim, gives each instance its own Codex home and declares a `codex` command endpoint that serves Codex's app-server.
+
+  ```toml
+  [sandbox.web.features]
+  "ghcr.io/devsandboxes/features/codex:1" = true
+  ```
 
   ```bash
   devsandbox login chatgpt
@@ -135,6 +140,8 @@ Endpoints now serve any agent: a socket server that speaks first, a stdio agent 
 - **A command endpoint that fails says why.** One that exits at start (a missing flag, say) used to look like a silent EOF. Its exit status and the tail of its stderr now go to the daemon's `serve.log`.
 
 - **The dashboard's tables no longer snap back when you scroll up.** Each table keeps its scroll offset, so moving back up scrolls only at the top edge, and ▲/▼ on the border mark rows out of view.
+
+- **Full-screen apps survive a reattach.** Reattaching to a terminal session only got the program's redraw, which doesn't repeat the alternate screen and mouse modes it set once, so an editor or a TUI came back drawn over the shell's scrollback and deaf to the mouse. The session now replays those modes on reattach.
 
 - **Named volumes the image seeded stay writable on rootful docker.** When your host uid differs from the image account's (uid 1000 in most images), devsandbox moves the account to your uid and re-owns its home, but stopped at a named volume mounted under it. A volume the image had seeded with the account's files, such as a feature's config dir, stayed owned by the old uid, so the account couldn't write there and the credential phantom file meant for it was never written. Those volumes now move with the account.
 
