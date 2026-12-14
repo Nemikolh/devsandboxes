@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.1
 
 Every command's output now uses the same colours on a terminal, with `--color` and `DEVSANDBOX_NO_COLOR`/`DEVSANDBOX_FORCE_COLOR` to turn colour off or force it on. A registry feature whose tag moved (`gh:1` getting a fix) is pulled again, and instances built from the old release now count as drifted.
 
