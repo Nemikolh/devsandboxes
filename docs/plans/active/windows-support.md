@@ -44,8 +44,8 @@ runtime stays unsupported territory: WSL as a machine covers it.
   unix-only) or `ssh -L` per port. `ssh -L` is the cheap first cut; on
   unix, forwards into a machine run through that same local forwarder
   ([forwards](../../architecture/daemon/forwards.md#remote-bridges)).
-- **VS Code `code`**: waits for the remote VS Code spike
-  ([machines-next](machines-next.md)).
+- **VS Code `code`**: waits for VS Code on a remote row (parked,
+  [status](../../status.md#parked)).
 - **Desktop notifications** (`src/desktop.rs`): none on Windows.
 
 ## Later: native ssh-agent relay

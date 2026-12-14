@@ -14,9 +14,9 @@ limitation means editing this file in the same commit.
 
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
-  (phase 1: feature-declared, `endpoint.open`, `devsandbox endpoint`,
-  wake on open; `caller: none` endpoints; command endpoints; `endpoint
-  --listen`) and endpoints over the fleet (phase 2: `devsandbox endpoint
+  (feature-declared, `endpoint.open`, `devsandbox endpoint`, wake on
+  open; `caller: none` endpoints; command endpoints; `endpoint
+  --listen`) and endpoints over the fleet (`devsandbox endpoint
   <machine>/<instance>`, `endpoint.open {machine}`, woken there too).
   Next: agent-to-agent reads (phase 3).
   → [plan](plans/active/background-agents.md)
@@ -71,14 +71,10 @@ is frozen: no new work on it.
 
 - **helper**: daemon-owned runs (registry, run-state events, a `queued`
   state) with a restart policy, worktree stand-ins, container → host
-  `RPC` (helper-rpc steps 4-7; the `RPC` channel and runs and sessions
-  over it shipped; run events go to the orchestrator interface, not the
-  Inbox), in the order of
+  `RPC` (helper-rpc steps 4-7; run events go to the orchestrator
+  interface, not the Inbox), in the order of
   [helper-rpc](plans/active/helper-rpc.md#order-across-plans).
   → [plan](plans/active/helper-rpc.md)
-- **machines**: VS Code on remote rows (spike), nameless commands across
-  every machine (remote Inbox threads dropped with the Inbox).
-  → [plan](plans/active/machines-next.md)
 - **machines**: the rest of the fleet, from fleet step 13: orchestrator
   children on any machine (re-scoped from dispatcher children, waiting on
   the orchestrator interface, see the order above), checkpoints and
@@ -194,6 +190,15 @@ is frozen: no new work on it.
 - **runtimes**: an E2B-compatible API served by devsandbox, and
   E2B-compatible clusters (sandbawks) as a backend or fleet member.
   → [explore](plans/explore/e2b-api.md)
+- **machines**: VS Code on a remote row (`code` / the dashboard's `o`):
+  Remote-SSH to the machine plus attach through its docker context, or
+  Remote-SSH into the container through the helper; nothing depends on
+  it. → `machines::cli::route`, `not_yet_code`
+- **agents**: a Claude Code plugin under which every shell command and
+  file edit Claude Code makes happens in an instance, with tools that set
+  sandboxes up. → [explore](plans/explore/claude-code-plugin.md)
+- **build**: splitting the `devsandbox` crate into layers so a change
+  rebuilds less. → [explore](plans/explore/crate-split.md)
 - **machines**: k3s-style join tokens as an alternative to ssh first
   contact. → [explore](plans/explore/join-tokens.md)
 - **machines**: how resilient fleet state should be (single writer,

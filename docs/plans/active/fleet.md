@@ -8,8 +8,7 @@ plane and code moved from each checkout with fetch-back. They are
 described in [fleet](../../architecture/daemon/fleet.md) and
 [machines](../../architecture/daemon/machines.md), their rules in the
 [daemon decisions](../../architecture/daemon/decisions.md). What follows
-is design for what isn't built. [machines-next](machines-next.md) item 3 folds into step 15 here (item
-2, remote Inbox threads, is dropped with the Inbox).
+is design for what isn't built.
 
 ## Goal
 
@@ -118,8 +117,10 @@ can't see them; both invest in what is being removed.
     sessions extend the grace period (or at least warn), and an attach to
     a moved instance says `moved to <machine>`, not `no session`.
 15. **The rest of the fleet view** (M). Nameless commands across the
-    fleet (machines-next §3). The Inbox behind the daemon on every
-    member (machines-next §2) is dropped with the Inbox.
+    fleet: `ps`, `stats`, `status`, `ls`, `gc`, `stop --all`, … without
+    `--machine` apply to this host and every member, merged through the
+    daemon with a machine column (local only today: `Plan::Here` in
+    `serve::machines::cli`).
 16. **Sync layer** (L, later). A second `Transfer` for state git doesn't
     carry: ignored outputs, volumes, caches, live editing. Then build-cache
     sharing (a registry on the control plane, `--cache-from`) and services that span
