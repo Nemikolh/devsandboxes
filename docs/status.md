@@ -36,8 +36,7 @@ limitation means editing this file in the same commit.
   shipped; the zidane 3.0 and codex features wiring these claims are
   still to do. MCP servers keep their own logins in the sandbox (not
   planned).
-  → [plan](plans/active/credentials.md); [providers](architecture/credentials/providers.md)
-
+  → [providers](architecture/credentials/providers.md); [broker](architecture/credentials/broker.md)
 
 ## Planned
 
@@ -60,15 +59,6 @@ is frozen: no new work on it.
 - **runtimes**: `isolation = "gvisor"` on a sandbox or template (runsc on
   docker/podman, refused where the host can't), Kata after.
   → [plan](plans/active/isolation.md)
-- **credentials**: no secret in any sandbox: a broker in `serve` swaps
-  per-instance phantoms for credentials kept on the host (a placed
-  instance's: on the member that placed it), under per-sandbox policy.
-  Built: sentry (with its org fence), gh and git, permission requests
-  for asked scopes and `presence` calls, and `CRED` for placed
-  instances (a placed instance's claims wired, its logins, credentialed
-  calls, WebSockets, LFS transfers and `devsbd access wait`s served by
-  the member that placed it), and presence on git pushes: the plan is
-  built. → [plan](plans/active/credentials.md)
 - **credentials**: npm's registry with no feature. Wired in every
   sandbox with JS tooling, created by this release or later, unless the
   sandbox sets a proxy, CA, npm config or token that the wiring would
