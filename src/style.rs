@@ -1,10 +1,7 @@
-//! The CLI's one colour scheme: text is painted by [`Role`], never by colour,
-//! and each stream decides on its own whether to paint (stdout may be piped
-//! while stderr is a terminal). The decision, first match wins: `--color`
-//! (`always`/`never`), `DEVSANDBOX_NO_COLOR`, `DEVSANDBOX_FORCE_COLOR`,
-//! `NO_COLOR`, `FORCE_COLOR` (set means non-empty), then a TTY whose `TERM`
-//! isn't `dumb`. A verb the daemon runs writes to spool files, so the client
-//! decides for it and says so in the env it sends ([`forward`]).
+//! The CLI's one colour scheme: text is painted by [`Role`], never by colour.
+//! Each stream decides on its own whether to paint (stdout may be piped while
+//! stderr is a terminal); a verb the daemon runs writes to spool files, so the
+//! client decides for it in the env it sends ([`forward`]).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
