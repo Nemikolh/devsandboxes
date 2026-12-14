@@ -383,6 +383,40 @@ first whose `devsbd version` reports its hash. Mechanism:
 - Code: `devsbd::install`, `devsbd::sync_boot`, `devsbd::sync_broker`,
   `devsbd::ensure_recorded`, `INSTALL_SCRIPT`
 
+## Host → daemon RPC
+
+The host asks a container's `devsbd daemon` for work over the bridge, one
+request per host-opened `Open(RPC)` stream, length-prefixed records
+inside, cancel = closing the stream. `RPC` is a flowing channel. One
+choke point per side: every call goes through the serve daemon's
+`HelperClient` (per-container queue, one log line per call,
+`meta.caller` stamped) and the daemon's method table. The host picks per
+method from `rpc.methods`; a method the helper doesn't offer (no
+`caps::RPC`, or a `needs_root` method on a daemon not running as root)
+keeps its `exec` path. Bootstrap (install, daemon start, the bridge), the
+CLI's and dashboard's own interactive `exec -it`, non-unix hosts and
+anything without `serve` stay `exec`. Mechanism:
+[protocol](protocol.md#rpc), [bridges](bridges.md#host--container-requests).
+
+- Why: as a fresh `<runtime> exec` each, host-initiated operations had no
+  single place to queue, serialize, block, log or retry, and container
+  work depended on the host process that started it. A stream per request
+  gives concurrency without head-of-line blocking; records ride inside
+  because `Data` frame boundaries mean nothing. `needs_root`: `devsbd
+  boot` starts the daemon as the container command's user, who can't act
+  as another. `session.*` over RPC: a fleet worker runs no CLI for the
+  control plane, so its `PTY` needs a daemon-side attach; the daemon
+  attaches as one more client, so the supervisor's one-client takeover
+  applies to it.
+- Rejected: legacy `Open` streams (their `Data` is written inline on the
+  frame reader, so one slow consumer stalls the link, keepalive
+  included); a `VERSION` bump (an old peer ignores the bit and the host
+  keeps `exec` for it, [additive protocol](#additive-protocol)).
+- Code: `proto::channel::RPC`, `proto::caps::RPC`, `proto::channel::flows`,
+  `mux::Mux::on_host_open`, `mux::Mux::open_host`,
+  `mux::Mux::close_stream`, `rpc::Record`, `rpc_server::METHODS`,
+  `serve::helper::HelperClient`, `dispatch::run_op`
+
 ## Command endpoints
 
 An `ENDPOINT` stream's request may name a command instead of a socket;
