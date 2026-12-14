@@ -539,8 +539,8 @@ was cancelled or stopped for an unapproved claim version rolls back, and a
 ## Drift by hash labels
 
 Containers carry `config_hash` (the merged sandbox table minus host-side
-keys applied without a recreate) and `build_hash` (dockerfile and local
-feature contents) labels. `commands::drift_decision` is the one rule for
+keys applied without a recreate) and `build_hash` (dockerfile, local
+feature contents and cached OCI feature digests) labels. `commands::drift_decision` is the one rule for
 every site, and a missing label is never drift. Mechanism:
 [rebuild and drift](rebuild-and-drift.md).
 
@@ -548,10 +548,31 @@ every site, and a missing label is never drift. Mechanism:
   containers don't flap.
 - Rejected: storing each container's config to diff (a second record to
   keep in sync); hashing paths (misses a dockerfile edit); a missing label
-  as drift (every older container flaps). Build context and OCI features
-  aren't hashed: `rebuild --force`.
+  as drift (every older container flaps). The build context isn't hashed:
+  `rebuild --force`.
 - Code: `commands::drift_decision`, `config::sandbox_hash`,
   `config::build_hash`, `config::sandbox_build_hash`
+
+## Registry features refresh on fetch, drift from the cache
+
+Every OCI feature fetch checks the tag's layer digest against the cached
+one and re-pulls when it moved, at most once per 5 minutes per tag (a
+stamp beside the cache entry, shared across processes). The build hash
+folds in the cached digests, read without network, so the first `run` or
+`rebuild` that sees a new release makes every instance built from the old
+one drift.
+
+- Why: a mutable tag (`gh:1`) is how features ship fixes; a cache that
+  never refreshed kept the first pull forever, and the drift check would
+  have missed the move. The stamp keeps a burst of runs (`rebuild --all`,
+  autostart) to one check; the drift read stays offline so the dashboard
+  and `start` never wait on a registry.
+- Rejected: checking only behind a flag (users don't know the cache is
+  stale); a registry lookup in the drift check (network per dashboard
+  refresh); refusing to run offline (a cached entry is still usable, so
+  it warns).
+- Code: `features::refresh`, `features::oci_features_fingerprint`,
+  `features::refresh_oci`, `config::sandbox_build_hash`
 
 ## Service scope
 

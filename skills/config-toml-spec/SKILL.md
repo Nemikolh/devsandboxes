@@ -166,7 +166,7 @@ node = "never"
 
 ## Drift
 
-Containers carry a hash of their merged sandbox (or service) table and of their dockerfile's contents, plus, for a sandbox, its local features' files. Any change, including through a template, marks existing instances as drifted until `devsandbox rebuild <instance>`. Exceptions, applied without a rebuild: `autostart`, `dispatcher`, `inbox`, `placement`, `forwardPorts`, `profiles`, `access`, `ssh-keys`, `git-guard` (on the sandbox or a `folders` entry) and `[updates]`. A `folders` entry restating the default (`{ path = "x" }`, or `checkout` as the sandbox has it) hashes like `"x"`, and so does `checkout = "bind"` on the sandbox. Switching `checkout` is drift, applied by `rebuild`. The build context and OCI feature contents aren't hashed.
+Containers carry a hash of their merged sandbox (or service) table and of their dockerfile's contents, plus, for a sandbox, its local features' files. Any change, including through a template, marks existing instances as drifted until `devsandbox rebuild <instance>`. Exceptions, applied without a rebuild: `autostart`, `dispatcher`, `inbox`, `placement`, `forwardPorts`, `profiles`, `access`, `ssh-keys`, `git-guard` (on the sandbox or a `folders` entry) and `[updates]`. A `folders` entry restating the default (`{ path = "x" }`, or `checkout` as the sandbox has it) hashes like `"x"`, and so does `checkout = "bind"` on the sandbox. Switching `checkout` is drift, applied by `rebuild`. A registry feature counts by the version last pulled on the host: once `run` or `rebuild` pulls a newer release of its tag (checked at most every 5 minutes), every instance built from the older one is drifted. The build context isn't hashed.
 
 ## Checking a config
 

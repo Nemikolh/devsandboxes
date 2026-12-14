@@ -12,11 +12,17 @@
 //! same layout ([`FeatureSource::Local`]), resolved against the config dir and
 //! read in place: no download, no cache.
 //!
-//! The cache holds `<cache>/<registry>/<path>/<tag>/` and is taken as-is when
-//! populated: mutable tags don't refresh, clear the dir to re-pull. An
-//! extraction goes to a sibling temp dir renamed into place, so a killed fetch
-//! never leaves a half-populated cache, and a concurrent fetch that lost the
-//! race keeps the winner's. Small requests are capped by time; blobs use a
+//! The cache holds `<cache>/<registry>/<path>/<tag>/`, with the feature
+//! layer's digest in it ([`DIGEST_FILE`]). A fetch asks the registry for the
+//! tag's layer digest and re-pulls when it differs, at most once per
+//! [`CHECK_TTL`] per tag across processes (a `.<tag>.checked` stamp beside the
+//! entry), so a burst of runs costs one check; an unreachable registry falls
+//! back to the cached entry with a warning. The cached digests are what
+//! [`oci_features_fingerprint`] feeds the build hash, so a moved tag is drift
+//! for every instance built from the old one, without network. An extraction
+//! goes to a sibling temp dir renamed into place, so a killed fetch never
+//! leaves a half-populated cache, and a concurrent fetch that lost the race
+//! keeps the winner's. Small requests are capped by time; blobs use a
 //! stall guard (under 1 B/s for 30s) so large layers can finish. A sandbox's
 //! build-context dir is recreated on every call so a rebuild starts clean.
 //!
@@ -34,6 +40,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
@@ -47,6 +54,8 @@ const FEATURE_LAYER_MEDIA_TYPE: &str = "application/vnd.devcontainers.layer.v1+t
 const MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 const CONNECT_TIMEOUT_SECS: &str = "10";
 const REQUEST_MAX_TIME_SECS: &str = "60";
+const DIGEST_FILE: &str = ".devsandbox-digest";
+const CHECK_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureRef {
@@ -221,6 +230,38 @@ pub fn local_features_fingerprint(
     any.then_some(out)
 }
 
+pub fn oci_features_fingerprint(
+    cache_root: &Path,
+    features: Option<&BTreeMap<String, crate::config::FeatureOptions>>,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for (reference, options) in features.into_iter().flatten() {
+        if matches!(options, crate::config::FeatureOptions::Enabled(false)) {
+            continue;
+        }
+        let Ok(FeatureSource::Oci(r)) = FeatureSource::parse(reference) else { continue };
+        let Some(digest) = cached_digest(&cache_dir(&r, cache_root)) else { continue };
+        out.extend_from_slice(r.full().as_bytes());
+        out.push(0);
+        out.extend_from_slice(digest.as_bytes());
+        out.push(0);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub fn refresh_oci(features: Option<&BTreeMap<String, crate::config::FeatureOptions>>) {
+    for (reference, options) in features.into_iter().flatten() {
+        if matches!(options, crate::config::FeatureOptions::Enabled(false)) {
+            continue;
+        }
+        if let Ok(FeatureSource::Oci(r)) = FeatureSource::parse(reference)
+            && let Err(e) = fetch(&r)
+        {
+            crate::commands::run::notes::warn(format_args!("{e:#}"));
+        }
+    }
+}
+
 fn collect_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(root.join(rel))? {
         let entry = entry?;
@@ -234,7 +275,7 @@ fn collect_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> std::io::Re
     Ok(())
 }
 
-fn cache_root() -> Result<PathBuf> {
+pub fn cache_root() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
@@ -430,12 +471,81 @@ fn cache_dir(reference: &FeatureRef, cache_root: &Path) -> PathBuf {
 }
 
 pub fn fetch_into(reference: &FeatureRef, cache_root: &Path) -> Result<ResolvedFeature> {
+    refresh(reference, cache_root, SystemTime::now(), check_registry, download_layer)?;
+    cached_in(reference, cache_root)
+}
+
+struct Remote {
+    digest: String,
+    token: Option<String>,
+}
+
+fn refresh(
+    reference: &FeatureRef,
+    cache_root: &Path,
+    now: SystemTime,
+    check: impl FnOnce(&FeatureRef) -> Result<Remote>,
+    download: impl FnOnce(&FeatureRef, &Remote, &Path) -> Result<()>,
+) -> Result<()> {
     let dir = cache_dir(reference, cache_root);
-    if !dir.join("devcontainer-feature.json").exists() {
-        download_and_extract(reference, &dir)
+    let cached = dir.join("devcontainer-feature.json").exists();
+    let stamp = checked_stamp(reference, cache_root);
+    if cached && checked_within(&stamp, now) {
+        return Ok(());
+    }
+    let remote = match check(reference) {
+        Ok(remote) => remote,
+        Err(e) if cached => {
+            crate::commands::run::notes::warn(format_args!(
+                "feature `{}`: cannot check for a newer version, using the cached one: {e:#}",
+                reference.full()
+            ));
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("fetching feature `{}`", reference.full())),
+    };
+    if !cached || cached_digest(&dir).as_deref() != Some(remote.digest.as_str()) {
+        download_and_extract(reference, &remote, &dir, download)
             .with_context(|| format!("fetching feature `{}`", reference.full()))?;
     }
-    cached_in(reference, cache_root)
+    let secs = now.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let _ = std::fs::write(&stamp, secs.to_string());
+    Ok(())
+}
+
+fn checked_stamp(reference: &FeatureRef, cache_root: &Path) -> PathBuf {
+    cache_root.join(&reference.registry).join(&reference.path).join(format!(".{}.checked", reference.tag))
+}
+
+fn checked_within(stamp: &Path, now: SystemTime) -> bool {
+    let Some(at) = std::fs::read_to_string(stamp).ok().and_then(|s| s.trim().parse::<u64>().ok()) else {
+        return false;
+    };
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(at);
+    now.duration_since(at).is_ok_and(|age| age < CHECK_TTL)
+}
+
+fn cached_digest(dir: &Path) -> Option<String> {
+    let digest = std::fs::read_to_string(dir.join(DIGEST_FILE)).ok()?;
+    Some(digest.trim().to_string()).filter(|d| !d.is_empty())
+}
+
+fn check_registry(reference: &FeatureRef) -> Result<Remote> {
+    let token = fetch_token(reference)?;
+    let manifest = fetch_manifest(reference, token.as_deref())?;
+    let digest = feature_layer_digest(&manifest)
+        .with_context(|| format!("feature `{}`: no feature layer in manifest", reference.full()))?;
+    Ok(Remote { digest, token })
+}
+
+fn download_layer(reference: &FeatureRef, remote: &Remote, into: &Path) -> Result<()> {
+    let tar = into.with_extension("tar");
+    let result = download_blob(reference, &remote.digest, remote.token.as_deref(), &tar).and_then(|()| {
+        run_checked(Command::new("tar").arg("-xf").arg(&tar).arg("-C").arg(into), "tar")?;
+        Ok(())
+    });
+    let _ = std::fs::remove_file(&tar);
+    result
 }
 
 fn cached_in(reference: &FeatureRef, cache_root: &Path) -> Result<ResolvedFeature> {
@@ -452,12 +562,12 @@ fn cached_in(reference: &FeatureRef, cache_root: &Path) -> Result<ResolvedFeatur
     })
 }
 
-fn download_and_extract(reference: &FeatureRef, dir: &Path) -> Result<()> {
-    let token = fetch_token(reference)?;
-    let manifest = fetch_manifest(reference, token.as_deref())?;
-    let digest = feature_layer_digest(&manifest)
-        .with_context(|| format!("feature `{}`: no feature layer in manifest", reference.full()))?;
-
+fn download_and_extract(
+    reference: &FeatureRef,
+    remote: &Remote,
+    dir: &Path,
+    download: impl FnOnce(&FeatureRef, &Remote, &Path) -> Result<()>,
+) -> Result<()> {
     let parent = dir
         .parent()
         .ok_or_else(|| anyhow!("invalid cache dir {}", dir.display()))?;
@@ -469,36 +579,38 @@ fn download_and_extract(reference: &FeatureRef, dir: &Path) -> Result<()> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_dir = parent.join(format!(".{}-{}.tmp", reference.tag, stamp));
-    let tmp_tar = parent.join(format!(".{}-{}.tar", reference.tag, stamp));
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    let _ = std::fs::remove_file(&tmp_tar);
     std::fs::create_dir_all(&tmp_dir)
         .with_context(|| format!("cannot create {}", tmp_dir.display()))?;
 
-    let result = (|| -> Result<()> {
-        download_blob(reference, &digest, token.as_deref(), &tmp_tar)?;
-        run_checked(
-            Command::new("tar").arg("-xf").arg(&tmp_tar).arg("-C").arg(&tmp_dir),
-            "tar",
-        )?;
-        Ok(())
-    })();
-
+    let result = download(reference, remote, &tmp_dir).and_then(|()| {
+        std::fs::write(tmp_dir.join(DIGEST_FILE), &remote.digest)
+            .with_context(|| format!("cannot write {}", tmp_dir.join(DIGEST_FILE).display()))
+    });
     if let Err(e) = result {
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        let _ = std::fs::remove_file(&tmp_tar);
         return Err(e);
     }
-    let _ = std::fs::remove_file(&tmp_tar);
     publish_extracted(&tmp_dir, dir)
 }
 
 fn publish_extracted(tmp_dir: &Path, dir: &Path) -> Result<()> {
-    if dir.exists() {
+    let old = tmp_dir.with_extension("old");
+    match std::fs::rename(dir, &old) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(tmp_dir);
+            return Err(e).with_context(|| format!("cannot replace cache dir {}", dir.display()));
+        }
+    }
+    let published = std::fs::rename(tmp_dir, dir);
+    let _ = std::fs::remove_dir_all(&old);
+    if let Err(e) = published {
         let _ = std::fs::remove_dir_all(tmp_dir);
-    } else if let Err(e) = std::fs::rename(tmp_dir, dir) {
-        let _ = std::fs::remove_dir_all(tmp_dir);
-        return Err(e).with_context(|| format!("cannot publish cache dir {}", dir.display()));
+        if !dir.exists() {
+            return Err(e).with_context(|| format!("cannot publish cache dir {}", dir.display()));
+        }
     }
     Ok(())
 }
@@ -1371,21 +1483,122 @@ mod tests {
     }
 
     #[test]
-    fn publishing_keeps_the_winner_of_a_concurrent_fetch_and_drops_the_loser() {
+    fn publishing_replaces_an_existing_entry_and_leaves_no_temp_dirs() {
         let root = temp_dir("publish");
-        let (tmp, dir) = (root.join(".tmp"), root.join("1"));
+        let (tmp, dir) = (root.join(".1-0.tmp"), root.join("1"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("f"), "old").unwrap();
+        publish_extracted(&tmp, &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "old");
+
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("f"), "new").unwrap();
         publish_extracted(&tmp, &dir).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "new");
-        assert!(!tmp.exists());
-
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join("f"), "loser").unwrap();
-        publish_extracted(&tmp, &dir).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "new");
-        assert!(!tmp.exists());
+        let left: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
         let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(left, ["1"]);
+    }
+
+    fn remote(digest: &str) -> impl FnOnce(&FeatureRef) -> Result<Remote> + '_ {
+        move |_| Ok(Remote { digest: digest.to_string(), token: None })
+    }
+
+    fn unreachable_registry(_: &FeatureRef) -> Result<Remote> {
+        bail!("registry unreachable")
+    }
+
+    fn extract(id: &str) -> impl FnOnce(&FeatureRef, &Remote, &Path) -> Result<()> + '_ {
+        move |_, _, into| Ok(std::fs::write(into.join("devcontainer-feature.json"), format!(r#"{{"id": "{id}"}}"#))?)
+    }
+
+    fn no_download(_: &FeatureRef, _: &Remote, _: &Path) -> Result<()> {
+        panic!("downloaded although the cache was current")
+    }
+
+    fn cached_id(reference: &FeatureRef, root: &Path) -> String {
+        cached_in(reference, root).unwrap().metadata.id.unwrap()
+    }
+
+    #[test]
+    fn refresh_repulls_a_moved_tag_and_keeps_an_entry_whose_digest_matches() {
+        let root = temp_dir("refresh");
+        let r = FeatureRef::parse("ghcr.io/x/features/gh:1").unwrap();
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let later = |s| t0 + Duration::from_secs(s);
+        refresh(&r, &root, t0, remote("sha256:a"), extract("a")).unwrap();
+        assert_eq!((cached_id(&r, &root), cached_digest(&cache_dir(&r, &root))), ("a".into(), Some("sha256:a".into())));
+
+        refresh(&r, &root, later(400), remote("sha256:a"), no_download).unwrap();
+        refresh(&r, &root, later(800), remote("sha256:b"), extract("b")).unwrap();
+        let digest = cached_digest(&cache_dir(&r, &root));
+        let id = cached_id(&r, &root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!((id, digest), ("b".into(), Some("sha256:b".into())));
+    }
+
+    #[test]
+    fn refresh_skips_the_registry_within_five_minutes_of_the_last_check() {
+        let root = temp_dir("refresh-ttl");
+        let r = FeatureRef::parse("ghcr.io/x/features/gh:1").unwrap();
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        refresh(&r, &root, t0, remote("sha256:a"), extract("a")).unwrap();
+        let checked = std::cell::Cell::new(false);
+        let check = |_: &FeatureRef| {
+            checked.set(true);
+            Ok(Remote { digest: "sha256:b".into(), token: None })
+        };
+        refresh(&r, &root, t0 + Duration::from_secs(299), check, extract("b")).unwrap();
+        assert!(!checked.get());
+        refresh(&r, &root, t0 + Duration::from_secs(300), check, extract("b")).unwrap();
+        let id = cached_id(&r, &root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(checked.get());
+        assert_eq!(id, "b");
+    }
+
+    #[test]
+    fn refresh_falls_back_to_the_cached_entry_when_the_registry_is_unreachable() {
+        let root = temp_dir("refresh-offline");
+        let r = FeatureRef::parse("ghcr.io/x/features/gh:1").unwrap();
+        let e = format!("{:#}", refresh(&r, &root, SystemTime::now(), unreachable_registry, no_download).unwrap_err());
+        assert_eq!(e, "fetching feature `ghcr.io/x/features/gh:1`: registry unreachable");
+
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        refresh(&r, &root, t0, remote("sha256:a"), extract("a")).unwrap();
+        let (result, notes) = crate::commands::run::notes::capture(|| {
+            refresh(&r, &root, t0 + Duration::from_secs(400), unreachable_registry, no_download)
+        });
+        let id = cached_id(&r, &root);
+        let _ = std::fs::remove_dir_all(&root);
+        result.unwrap();
+        assert_eq!(id, "a");
+        assert_eq!(
+            notes,
+            ["warning: feature `ghcr.io/x/features/gh:1`: cannot check for a newer version, using the cached one: registry unreachable"]
+        );
+    }
+
+    #[test]
+    fn oci_fingerprint_follows_cached_digests_of_enabled_features_only() {
+        let root = temp_dir("oci-fingerprint");
+        let features = |body: &str| -> BTreeMap<String, crate::config::FeatureOptions> {
+            toml::from_str(body).unwrap()
+        };
+        let enabled = features("\"ghcr.io/x/features/gh:1\" = {}\n\"./local\" = {}");
+        assert_eq!(oci_features_fingerprint(&root, Some(&enabled)), None);
+
+        let r = FeatureRef::parse("ghcr.io/x/features/gh:1").unwrap();
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        refresh(&r, &root, t0, remote("sha256:a"), extract("a")).unwrap();
+        let first = oci_features_fingerprint(&root, Some(&enabled));
+        refresh(&r, &root, t0 + Duration::from_secs(400), remote("sha256:b"), extract("b")).unwrap();
+        let second = oci_features_fingerprint(&root, Some(&enabled));
+        let disabled = oci_features_fingerprint(&root, Some(&features("\"ghcr.io/x/features/gh:1\" = false")));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(first.is_some() && second.is_some());
+        assert_ne!(first, second);
+        assert_eq!(disabled, None);
     }
 
     #[test]

@@ -156,8 +156,9 @@ config ([rebuild and drift](instances/rebuild-and-drift.md)):
 - `build_hash`: the build dockerfile's contents (not its path, which the
   config hash covers; not the build context). `sandbox_build_hash` folds in
   the contents of enabled local-folder features
-  (`features::local_features_fingerprint`); OCI feature contents are not
-  hashed.
+  (`features::local_features_fingerprint`) and the cached layer digest of
+  each enabled OCI feature (`features::oci_features_fingerprint`, read from
+  the feature cache only, so a feature not pulled yet adds nothing).
 
 `sandbox_text` / `resolved_table` give the dashboard's config view and the
 daemon's `sandboxes.get` the original table, the merged one and its hash.

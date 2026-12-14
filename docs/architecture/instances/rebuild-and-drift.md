@@ -16,10 +16,10 @@ Code: `src/commands/mod.rs` (`container_drifted`, `drift_decision`),
 Every instance and service container is created with
 `devsandbox.config_hash` and `devsandbox.build_hash` labels. How each hash is
 computed (merged table minus `autostart`/`dispatcher`/`inbox`/`placement`/`forwardPorts`/`profiles`/`access`;
-dockerfile contents plus local-feature contents) is in
-[config.md](../config.md#hashing). The build context and OCI feature contents
-are not hashed; `rebuild --force` covers changes there and devsandbox-side
-changes the hashes can't see (rc wiring, mount layout).
+dockerfile contents, local-feature contents and cached OCI feature digests)
+is in [config.md](../config.md#hashing). The build context is not hashed;
+`rebuild --force` covers changes there and devsandbox-side changes the
+hashes can't see (rc wiring, mount layout).
 
 ## The drift rule
 
@@ -63,7 +63,9 @@ identity and working tree:
 2. `resolve`: the instance's `project` must match this config root's
    `project_id` and its sandbox must still resolve, else bail (unlike
    `start`, which falls back to a bare container start).
-3. `needs_rebuild`: the shared rule, plus one rebuild-only case: no
+3. `needs_rebuild`: refreshes the sandbox's OCI features first
+   (`features::refresh_oci`, warning on a failure), so a tag moved
+   upstream is drift; then the shared rule, plus one rebuild-only case: no
    `config_hash` label (container gone or removed by hand) means rebuild.
    It's the only worktree-preserving way back. No drift and no `--force`:
    no-op with a message. `--reprobe` (probe the runtime's identity mode

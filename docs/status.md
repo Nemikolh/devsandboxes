@@ -279,11 +279,9 @@ is frozen: no new work on it.
 - A drifted service is only warned about on `run`/`start`, and the warning
   suggests `gc` + re-run instead of `devsandbox service rebuild`.
   → [drift](architecture/instances/rebuild-and-drift.md); `services::ensure_service`
-- Drift misses the build context and OCI feature contents; those need
-  `rebuild --force`. → [drift](architecture/instances/rebuild-and-drift.md);
+- Drift misses the build context; it needs `rebuild --force`.
+  → [drift](architecture/instances/rebuild-and-drift.md);
   `config::build_hash`, `sandbox_build_hash`
-- Feature cache entries never refresh: a mutable tag (`:1`) stays at its
-  first pull. → [images](architecture/instances/images-and-features.md); `features::fetch_into`
 - Features: `installsAfter` only (no `dependsOn`,
   `overrideFeatureInstallOrder`); metadata `capAdd`/`init` ignored;
   `_REMOTE_USER` falls back to `root` without reading the image user; no

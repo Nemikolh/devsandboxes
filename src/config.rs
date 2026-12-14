@@ -1602,14 +1602,24 @@ pub fn build_hash(dir: &Path, build: Option<&Build>) -> String {
 }
 
 pub fn sandbox_build_hash(dir: &Path, props: &SandboxProperties) -> String {
+    sandbox_build_hash_in(dir, props, crate::features::cache_root().ok().as_deref())
+}
+
+fn sandbox_build_hash_in(dir: &Path, props: &SandboxProperties, feature_cache: Option<&Path>) -> String {
     let build = build_hash(dir, props.build.as_ref());
-    match crate::features::local_features_fingerprint(dir, props.features.as_ref()) {
-        None => build,
-        Some(mut bytes) => {
-            bytes.extend_from_slice(build.as_bytes());
-            fnv_hex(&bytes)
-        }
+    let features = props.features.as_ref();
+    let local = crate::features::local_features_fingerprint(dir, features);
+    let oci = feature_cache.and_then(|cache| crate::features::oci_features_fingerprint(cache, features));
+    if local.is_none() && oci.is_none() {
+        return build;
     }
+    let mut bytes = local.unwrap_or_default();
+    if let Some(oci) = oci {
+        bytes.extend_from_slice(b"oci\0");
+        bytes.extend_from_slice(&oci);
+    }
+    bytes.extend_from_slice(build.as_bytes());
+    fnv_hex(&bytes)
 }
 
 fn config_hash(table: &Table) -> String {
@@ -2473,15 +2483,16 @@ profiles = ["work"]
     }
 
     #[test]
-    fn sandbox_build_hash_tracks_local_features_only_so_oci_only_sandboxes_keep_the_plain_build_hash() {
+    fn sandbox_build_hash_tracks_local_features_and_cached_oci_digests() {
         let dir = std::env::temp_dir().join(format!("devsandbox-sbh-{}", std::process::id()));
         let feature = dir.join("features/toolkit");
         std::fs::create_dir_all(&feature).unwrap();
         std::fs::write(feature.join("devcontainer-feature.json"), r#"{"id": "toolkit"}"#).unwrap();
         std::fs::write(feature.join("install.sh"), "#!/bin/sh\n").unwrap();
+        let cache = dir.join("cache");
         let hash = |body: &str| {
             let sandbox = Config::parse(body).unwrap().resolve_sandbox("app").unwrap();
-            sandbox_build_hash(&dir, &sandbox.properties)
+            sandbox_build_hash_in(&dir, &sandbox.properties, Some(&cache))
         };
         let local = r#"
             [template.base.features."./features/toolkit"]
@@ -2503,8 +2514,16 @@ profiles = ["work"]
             [sandbox.app.features."ghcr.io/devcontainers/features/node:1"]
         "#;
         assert_eq!(hash(oci), "");
+        let entry = cache.join("ghcr.io/devcontainers/features/node/1");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(entry.join(".devsandbox-digest"), "sha256:a").unwrap();
+        let pulled = hash(oci);
+        std::fs::write(entry.join(".devsandbox-digest"), "sha256:b").unwrap();
+        let moved = hash(oci);
 
         std::fs::remove_dir_all(&dir).ok();
+        assert!(!pulled.is_empty());
+        assert_ne!(pulled, moved);
     }
 
     #[test]

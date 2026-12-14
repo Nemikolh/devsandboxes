@@ -101,6 +101,7 @@ fn needs_rebuild(dir: &Path, container: &str, sandbox: &ResolvedSandbox) -> Resu
     if backend().label(container, "devsandbox.config_hash")?.is_none() {
         return Ok(true);
     }
+    crate::features::refresh_oci(sandbox.properties.features.as_ref());
     let build = sandbox_build_hash(dir, &sandbox.properties);
     container_drifted(container, &sandbox.config_hash, &build)
 }

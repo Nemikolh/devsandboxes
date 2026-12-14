@@ -80,8 +80,14 @@ official devcontainers CLI.
   token, manifest, the `application/vnd.devcontainers.layer.v1+tar` layer),
   extracted via a temp dir renamed into
   `<cache>/devsandbox/features/<registry>/<path>/<tag>/`
-  (`$XDG_CACHE_HOME`, else `~/.cache`). A populated cache entry is reused
-  as-is: mutable tags don't refresh until the dir is cleared.
+  (`$XDG_CACHE_HOME`, else `~/.cache`), the layer's digest written beside
+  it (`.devsandbox-digest`). Every fetch (`run`, `rebuild`'s drift check and
+  `materialize`) asks the registry for the tag's layer digest and swaps in a
+  fresh extraction when it moved (`features::refresh`), at most once per
+  5 minutes per tag across processes (`.<tag>.checked`, the last check's
+  time); an unreachable registry with a cached entry warns and uses it.
+  `start` reads the cache only (`features::resolve_cached`). A moved digest
+  changes the build hash, so every instance built from the old one drifts.
 - **Local** (ref starting `./`, `../` or `/`): a folder with the same
   layout, resolved against the config dir, read in place, no cache.
 
@@ -438,9 +444,9 @@ and `forwards.*` refuses them (`instance::ports`, `forward_refusal`;
 
 ## Drift and logs
 
-The `build_hash` label covers the build dockerfile's contents plus enabled
-local features' files; OCI feature contents and the build context are not
-hashed ([rebuild and drift](rebuild-and-drift.md)).
+The `build_hash` label covers the build dockerfile's contents, enabled
+local features' files and the cached digest of each enabled OCI feature;
+the build context is not hashed ([rebuild and drift](rebuild-and-drift.md)).
 
 Build output, like everything `run`/`rebuild`/`start` prints, is teed into
 `<data-dir>/devsandbox/logs/<instance_id>/build.log` (previous one rotated to
