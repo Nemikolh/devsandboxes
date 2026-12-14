@@ -195,7 +195,8 @@ dockerfiles aren't binds: a config root may be one.
 Who owns what lands in these binds is the identity plan's
 ([identity](identity.md)): it relabels binds under SELinux, and
 `devsbd identity apply` hands empty root-owned named-volume mount points
-(feature volumes included) to the adopted account and adds it to the
+(feature volumes included) to the adopted account, moves the ones the
+image seeded with its old ids along with a remap, and adds it to the
 docker socket's group when a bind brings the socket in.
 
 ## ssh-agent

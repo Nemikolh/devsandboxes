@@ -229,7 +229,9 @@ plan adopts an account under `identity = "host"`. Besides the mode flag:
   `unix://` path), with the gid the host `stat`s. Rootful only: under a
   user namespace or a VM's share the host gid means nothing inside.
 - `--volume <target>` for each named-volume `--mount`, feature mounts
-  included: empty root-owned mount points go to the account.
+  included: empty root-owned mount points go to the account, and a
+  remap moves one the image seeded with the account's old ids, since the
+  home's walk stops at its device.
 
 `apply_outcome` reads the one stdout line `home=<path>` and turns the
 helper's `devsbd: identity: warning: …` lines into `warning: identity: …`.

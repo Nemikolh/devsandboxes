@@ -625,7 +625,10 @@ entered. The walk runs before the `/etc` writes, so a run cut short is
 finished by the next. `--socket-gid` puts the account in the group with that
 gid, adding `docker` (or `docker-<gid>` when the name is taken) if none has
 it (`add_member`). `--volume PATH` hands a root-owned, empty mount point to
-the account (`claim_volume`); a missing one is a warning. `/etc` files are
+the account (`claim_volume`); one the account's old uid owns (the image
+seeded it from a path the account had) is walked as the home is, from the
+volume's own device, when the account's ids move; a missing one is a
+warning. `/etc` files are
 replaced by a temp file renamed over them, keeping mode and owner
 (`write_replacing`), and only when their content changes.
 

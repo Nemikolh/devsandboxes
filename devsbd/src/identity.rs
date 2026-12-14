@@ -32,7 +32,9 @@
 //! chowned entry by entry, never following symlinks and never across devices,
 //! unlike a blind `chown -R` (slow on big homes, and it would take over
 //! mounts). `--volume` claims a root-owned empty mount point, as named volumes
-//! start root-owned unless the image has the path.
+//! start root-owned unless the image has the path; one the image seeded with
+//! the account's old ids is walked like the home, since the home's walk stops
+//! at its device. Other volumes (a dind root, say) are never walked.
 
 use std::fs;
 use std::io;
@@ -159,7 +161,7 @@ fn apply(root: &Path, args: &Args) -> io::Result<String> {
         })?;
     }
     for v in &args.volumes {
-        claim_volume(&under(v), home_owner)?;
+        claim_volume(&under(v), old, home_owner, &mut |p, ids| std::os::unix::fs::lchown(p, Some(ids.uid), Some(ids.gid)))?;
     }
     if new_passwd != passwd {
         write_replacing(&passwd_path, &new_passwd)?;
@@ -336,7 +338,7 @@ fn chown_tree(root: &Path, from: Ids, to: Ids, chown: &mut dyn FnMut(&Path, Ids)
     Ok(())
 }
 
-fn claim_volume(path: &Path, owner: Ids) -> io::Result<()> {
+fn claim_volume(path: &Path, old: Ids, owner: Ids, chown: &mut dyn FnMut(&Path, Ids) -> io::Result<()>) -> io::Result<()> {
     let ctx = |e: io::Error| io::Error::other(format!("{}: {e}", path.display()));
     let meta = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -345,9 +347,12 @@ fn claim_volume(path: &Path, owner: Ids) -> io::Result<()> {
         }
         r => r.map_err(ctx)?,
     };
+    if meta.is_dir() && meta.uid() == old.uid && old != owner {
+        return chown_tree(path, old, owner, chown);
+    }
     let empty = meta.is_dir() && fs::read_dir(path).map_err(ctx)?.next().is_none();
     if claimable(meta.uid(), empty, owner) {
-        std::os::unix::fs::lchown(path, Some(owner.uid), Some(owner.gid)).map_err(ctx)?;
+        chown(path, owner).map_err(ctx)?;
     }
     Ok(())
 }
@@ -571,6 +576,29 @@ vscode:x:1000:1000::/home/vscode:/bin/bash
         assert_eq!(seen, want, "the link itself, not its target's content");
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_volume_the_image_seeded_with_the_old_ids_moves_with_the_account_and_others_stay() {
+        let root = temp_root("volume-seeded");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/f"), "").unwrap();
+        let me = me(&root);
+        let to = ids(me.uid.wrapping_add(1), me.gid);
+        let mut seen = vec![];
+        claim_volume(&root, me, to, &mut |p, ids| {
+            seen.push((p.strip_prefix(&root).unwrap().to_path_buf(), ids));
+            Ok(())
+        })
+        .unwrap();
+        seen.sort_by(|x, y| x.0.cmp(&y.0));
+        let want: Vec<(PathBuf, Ids)> = ["", "sub", "sub/f"].iter().map(|p| (PathBuf::from(p), to)).collect();
+        assert_eq!(seen, want);
+
+        let other = ids(me.uid.wrapping_add(2), me.gid);
+        claim_volume(&root, other, to, &mut |p, _| panic!("walked a volume the account never owned: {}", p.display())).unwrap();
+        claim_volume(&root, me, me, &mut |p, _| panic!("walked without a move: {}", p.display())).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

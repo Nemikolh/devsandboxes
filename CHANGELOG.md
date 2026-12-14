@@ -136,6 +136,8 @@ Endpoints now serve any agent: a socket server that speaks first, a stdio agent 
 
 - **The dashboard's tables no longer snap back when you scroll up.** Each table keeps its scroll offset, so moving back up scrolls only at the top edge, and ▲/▼ on the border mark rows out of view.
 
+- **Named volumes the image seeded stay writable on rootful docker.** When your host uid differs from the image account's (uid 1000 in most images), devsandbox moves the account to your uid and re-owns its home, but stopped at a named volume mounted under it. A volume the image had seeded with the account's files, such as a feature's config dir, stayed owned by the old uid, so the account couldn't write there and the credential phantom file meant for it was never written. Those volumes now move with the account.
+
 <details><summary>Commits</summary>
 
 - b786872 feat(instance): fill a phantom file from the home's login at run, so a new codex instance starts logged in with jwt phantoms in its auth.json instead of logging in again and re-confirming a replace
