@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+Every command's output now uses the same colours on a terminal, with `--color` and `DEVSANDBOX_NO_COLOR`/`DEVSANDBOX_FORCE_COLOR` to turn colour off or force it on. A registry feature whose tag moved (`gh:1` getting a fix) is pulled again, and instances built from the old release now count as drifted.
+
+### Added
+
+- **Colour across the CLI, with one meaning per colour.** Tables (`ls`, `ps`, `services ls`, `inbox ls`, `machine ls`, `access pending`), `access ls`, `inspect` and every command's result lines use the same scheme: names bold cyan, success green, warnings and pending items yellow, failures red, ids, timestamps and no-ops dim, and suggested commands highlighted. The `warning:`, `note:` and `error:` prefixes on stderr and a failed command's `Error:` are coloured too. `run`, `rebuild`, `start`, `stop` and `rm` colour their output even when the daemon runs them, here or on another machine.
+- **`--color auto|always|never` and `DEVSANDBOX_NO_COLOR` / `DEVSANDBOX_FORCE_COLOR`.** Colour is on by default only on a terminal. The flag wins, then the `DEVSANDBOX_` variables, then the standard `NO_COLOR` and `FORCE_COLOR`. Forcing it on keeps colour through a pipe; `--json` output is never coloured.
+
+  ```bash
+  devsandbox --color always access ls | less -R
+  DEVSANDBOX_NO_COLOR=1 devsandbox ps
+  ```
+
+### Fixed
+
+- **Registry features refresh when their tag moves.** A cached OCI feature used to stay at its first pull forever, so a mutable tag like `:1` never picked up fixes. Now every fetch (`run`, `rebuild`) checks the tag's digest, at most once every 5 minutes per tag, and pulls again when it moved. An unreachable registry warns and uses the cached copy. The new digest counts as config drift, so `rebuild` rebuilds instances built from the old release without `--force`.
+
+<details><summary>Commits</summary>
+
+- 4eb52cb4 chore(comments): leave the colour precedence to its test and decisions.md, not the style module header
+- c6deb741 feat(features): re-pull a registry feature whose tag moved, checked at most every 5 minutes, and count the new digest as drift so instances built from the old release get rebuilt
+- c35db6c6 feat(serve): colour a daemon-run verb's output when the client's terminal would, by setting the decision in the env the request already carries
+- 510aec5e feat(cli): colour the remaining command reports by role, success green and no-ops dim, so every verb reads the same on a terminal
+- d47c8cb0 feat(cli): colour the warning:/note: prefixes and the Error: of a failed command on stderr, through one macro pair instead of hand-written prefixes
+- 4eacd8df feat(cli): one colour scheme by role with --color and DEVSANDBOX_NO_COLOR/FORCE_COLOR, so tables and access ls colour alike and can be forced on or off
+
+</details>
+
 ## 0.13.0
 
 Endpoints now serve any agent: a socket server that speaks first, a stdio agent spawned per stream, a client that connects to a socket, and instances on other machines. Claude Code and Codex get model access through built-in `anthropic` and `chatgpt` claims: log in on the host (a pasted `claude setup-token` token, or `devsandbox login chatgpt`), or with the agent's own login in the sandbox (`/login`, `codex login --device-auth`), and the real tokens stay on the host either way, renewed there, so the agent stays logged in. Sandboxes placed on another machine get credentials too. A guard now undoes what a sandbox plants in your checkout's `.git`, and `checkout = "clone"` gives a sandbox a clone instead, so it never touches your `.git` at all. An upgrade or a restart of the daemon or the helper no longer cuts model streams, pushes, endpoint sessions or open permission requests. Instances with a credential claim need a one-line edit to `state.toml` before this version can read it.
