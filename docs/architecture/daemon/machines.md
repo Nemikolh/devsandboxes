@@ -70,7 +70,8 @@ command resolves exactly as without machines and never contacts a daemon it
 didn't need.
 
 Names: `[A-Za-z0-9._-]+`, not starting with `.` or `-` (`check_name`).
-A machine's registry name is its member name (fleet plan decision 35):
+A machine's registry name is its member name ([member file written by the
+daemon](decisions.md#member-file-written-by-the-daemon)):
 without `--name`, `machines.add` takes it from the machine's `member.get`;
 `--name` renames the machine only while it joins a fleet by that add
 ([`machine add`](#devsandbox-machine-addlssetupgradeunlinkrmcontrol-planependingapprovedenykeytrustrootsallow)). `parse_name` splits a CLI
@@ -92,8 +93,7 @@ one's). Its roots are its link's listing, as any machine's (its own
 config roots and this host's fleet root there, the `roots.list` the held
 link asks at each link-up; empty until then).
 
-An inbound neighbor is a machine like a registered one (fleet plan
-decision 28), of kind `inbound` (`Kind::Inbound`, `MachineKind::Inbound`,
+An inbound neighbor is a machine like a registered one, of kind `inbound` (`Kind::Inbound`, `MachineKind::Inbound`,
 `Entry::inbound`): the service holds a link to it
 ([Held links](#held-links-machines)), so it has rows in federated
 snapshots and the dashboard, quick calls and verbs with `machine: <name>`
@@ -108,8 +108,7 @@ entry's name for this host is the peer there, its fleet root
 registry's entries, `machines.get` answers them: no `target` or
 `command`, `agent` this host's grant for it ([Agent](#agent)), `state`,
 `error`, `version` and `capacity` its held link's. `machines.set
-{agent}` records a grant for it by its key like any machine's (fleet
-plan decision 67); on its link this host is the dialed end, so the
+{agent}` records a grant for it by its key like any machine's; on its link this host is the dialed end, so the
 neighbor's daemon probes this host over its own `fleet-<this host>.sock`
 and binds `agent-route-<this host>.sock` while it finds the grant in
 this host's link report ([Agent](#agent)). `machines.unlink` refuses it (it goes
@@ -269,7 +268,7 @@ the add-time probe has no link and checks the confirmed key instead.
 `handshake` takes what the stream is (`Over`). A link's `API` stream
 (`Over::Link`: the held link, forwarded verbs, capacity asks) is the
 remote daemon from its first byte: no
-login shell in a mux stream, so no sentinel (fleet plan decision 27).
+login shell in a mux stream, so no sentinel.
 The add-time probe (`Over::Ssh`) reads up to the relay's sentinel first:
 `api --stdio --sentinel` writes `\n` + `devsandbox-api 1\n`
 (`relay::write_sentinel`) once it reaches the remote daemon, and the
@@ -297,7 +296,8 @@ link, and a reload leaves a kept machine's roots and rows in `Remotes`
 as its link left them, `Remotes::sync`).
 Agent grants aren't the registry's: a grant change reloads nothing.
 `Handle::entries` is both sources (`service::with_inbound`). Every link is
-held from the start, wanted or not (fleet plan decision 7), an inbound
+held from the start, wanted or not ([links over plain
+ssh](decisions.md#links-over-plain-ssh)), an inbound
 one's while its neighbor is up.
 
 - **The carrier.** An ssh machine's link thread runs the service's `Hold`
@@ -426,8 +426,7 @@ machine binds, or any `route-*.sock`, is there.
 
 ## Routed machines
 
-A routed machine (`MachineKind::Routed`, wire `routed`; fleet plan
-decision 60) is a fleet member this host has no link of its own to,
+A routed machine (`MachineKind::Routed`, wire `routed`) is a fleet member this host has no link of its own to,
 reached through other members (`snapshots::routed`, pure, over the
 daemon's `Shared::routed_reach`, the service's `Hooks::routed`): each
 member it binds a route socket for that its link graph has a path to,
@@ -528,7 +527,7 @@ has it stripped and goes to that machine, but for the ones served here:
 gets every push merged with each machine's rows (`snapshots::merge`): rows
 gain `machine` and keep their remote `root` and `mesh_root`, and a top-level `machines`
 array carries each machine's `name`, `kind` (`ssh` |
-`inbound` | `routed`, fleet plan decisions 29, 60), `target` (`null` for an inbound one), `state`,
+`inbound` | `routed`), `target` (`null` for an inbound one), `state`,
 `error`, `behind`, `behind_here` (as `machines.list`'s, [Held links](#held-links-machines); a
 lifted entry's `behind_here` is `null`, the control plane's own word), `version`, `command`,
 `runtime`, `depth` (the shallowest of its roots' last pushes, `snapshots::machine_depth`),
@@ -569,8 +568,8 @@ name: its own rows and entry never go back to it. `publish_snapshot` and
 ## Agent
 
 This host's ssh-agent reaches a machine of any kind as `AGENT` streams
-the machine opens (fleet plan decisions 14, 18, 66 and 67; no ssh of its
-own, no `-A`), probing this host every `fleet::agent::PROBE` (2 s) and
+the machine opens ([machine agent relay](decisions.md#machine-agent-relay);
+no ssh of its own, no `-A`), probing this host every `fleet::agent::PROBE` (2 s) and
 binding a socket in its socket dir only while this host serves
 ([fleet](fleet.md#agent)); each connection there becomes one `AGENT`
 stream:
@@ -600,7 +599,7 @@ process's own `$SSH_AUTH_SOCK`, so the daemon's bridges and any command
 run there (a verb, an `exec`'s `PTY` stream, a terminal tab) find it, and a link that's gone
 drops out by the liveness check.
 
-**Grants** (fleet plan decisions 65-67) are this host's consent, per
+**Grants** are this host's consent, per
 member, kept in `member.toml` as `[[agent]]` tables of `name` and `key`
 (`fleet::member::Grant`, none by default, one per name), written by the
 daemon only (`fleet::grants::grant` / `withdraw`, locked and atomic like
@@ -628,7 +627,8 @@ dashboard's header note.
 through this host's daemon (API calls with `machine`) or, for `PTY` and
 `TUNNEL` dials from this process, `fleet::route::connect` (the
 machine's `fleet-<name>.sock`, else its `route-<name>.sock`: the same
-for every kind of machine), and so through the machine's trust table (fleet plan decision 15:
+for every kind of machine), and so through the machine's trust table ([links over plain
+ssh](decisions.md#links-over-plain-ssh):
 API calls and `PTY` and `TUNNEL` streams within its trust, never a
 `devsandbox …` run there).
 
@@ -935,7 +935,7 @@ machine's last [capacity report](fleet.md#capacity)
 (`machines.list`'s `capacity`, `-` before one came), the over-cap note in
 parentheses; a machine this host's membership holds as an introduction
 (`machines.list`'s `introduced_by`, `api::introducer_of`: capped, it
-introduces no one, fleet plan decision 51) is named `<name> (introduced
+introduces no one) is named `<name> (introduced
 by <introducer>)`, and one `worker` and exposed through another machine
 (`machines.list`'s `exposed_by`, [exposure](fleet.md#exposure)) `<name>
 (exposed via <dialer>)`, the machine that dials it (`graph::exposed_note`;

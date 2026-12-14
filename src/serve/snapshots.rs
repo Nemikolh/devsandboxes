@@ -319,7 +319,7 @@ pub struct SnapshotMachine {
     pub capacity: Option<Capacity>,
     /// The control plane it's seen through (a fleet member's view of the control plane's other
     /// machines, kind `routed`): no link of this host's own reaches it,
-    /// its streams are routed (fleet plan decision 60). `None` for a
+    /// its streams are routed. `None` for a
     /// machine this host links to.
     #[serde(default)]
     pub via: Option<String>,

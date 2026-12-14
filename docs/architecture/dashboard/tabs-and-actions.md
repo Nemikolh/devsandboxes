@@ -89,8 +89,7 @@ for Instances when the last machine goes. Each keeps its own selected row.
   when `capacity::over_caps` finds a soft cap exceeded), from the
   machine's last snapshot's capacity report
   ([../daemon/fleet.md](../daemon/fleet.md#capacity)). `a` flips the selected
-  machine's agent grant (any kind: registered, inbound or routed, fleet
-  plan decision 67): `App::toggle_selected_agent` queues it
+  machine's agent grant (any kind: registered, inbound or routed): `App::toggle_selected_agent` queues it
   (`take_pending_machine_set`), the event loop hands it to the daemon
   worker (`Cmd::MachineSet`, `machines.set {name, agent}`), and the
   answer is a status line; the row isn't touched, it shows the new value

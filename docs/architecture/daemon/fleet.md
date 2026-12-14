@@ -1,6 +1,6 @@
 # Fleet
 
-Machines as one pool of capacity (the plan:
+Machines as one pool of capacity (what's still planned:
 [fleet](../../plans/active/fleet.md)). What exists is the link primitive
 the fleet's links are built on and the [peer links](#peer-links) built on
 it, which carry every machine; what goes over a machine's link
@@ -26,7 +26,7 @@ origin to its destination and sealed end to end between them
 ([routed streams](decisions.md#routed-streams)),
 and the [exposure](#exposure) the graph shows.
 
-**How a machine joins** (decisions 28 and 30 of the plan): on a laptop
+**How a machine joins**: on a laptop
 L, `devsandbox machine add <control-plane>` registers the control plane K in L's
 `machines.toml`; L's daemon then dials K (`ssh <control-plane> devsandbox
 fleet-link --peer <L's member name>`, `fleet::dialer`) and holds that
@@ -73,10 +73,11 @@ writes `control_plane` and pins the name the log knows it by). Who signs what
 keys; every check on both logs before anything is written, as the
 rest of the add):
 
-- **A new fleet**: H's key signs `genesis` (H the authority, decision 48;
+- **A new fleet**: H's key signs `genesis` (H the authority, [fleet
+  authority](decisions.md#fleet-authority);
   the control plane H, or X under `--control-plane`) then X's `add`; both ends adopt it.
 - **X joins H's fleet**: H the authority signs X's `add`; H another
-  member of the log signs an introduction of X (decision 46: X is capped
+  member of the log signs an introduction of X (X is capped
   until the authority adds it); H only introduced itself (capped) is
   refused (`denied`). Both ends adopt the result.
 - **H joins X's fleet**: X lets H in over the add-time probe
@@ -92,7 +93,7 @@ rest of the add):
   takes the later entries); another fleet's log or a fork is refused,
   and so is an end the merged log doesn't list (member or introduced).
 - A host in a fleet with no log (a fleet made before member keys) is
-  refused (`failed`), saying to make the fleet again (decision 52).
+  refused (`failed`), saying to make the fleet again.
 
 X's key is the one the user confirmed: `machine add` shows the
 fingerprint `machines.probe` answers and asks (`--yes` off a TTY), and
@@ -101,8 +102,7 @@ X's `member.get` says another
 ([machines.md](machines.md#devsandbox-machine-addlssetupgradeunlinkrmcontrol-planependingapprovedenykeytrustrootsallow)).
 ssh's first-use trust of the target is the root of this check.
 
-**How a machine leaves** (decisions 32 and 49 of the plan, step
-10a.6; `machines::leave`): `machine unlink <m>` (`machines.unlink`) only
+**How a machine leaves** (`machines::leave`): `machine unlink <m>` (`machines.unlink`) only
 drops this host's registry entry for `m`, which stays a member. `machine
 rm <m>` (`machines.rm`) takes `m` out of the fleet, revoke first
 (`leave::plan` decides from this host's name, `control_plane`, machines, the log's
@@ -406,8 +406,7 @@ an end's socket is one connection to the far host's daemon, so a
 the other.
 
 **No sentinel inside a stream.** An `API` stream is the daemon from its
-first byte: a mux stream has no login shell in it to skip (fleet plan
-decision 27), so `machines::link::handshake` says its hello at once
+first byte: a mux stream has no login shell in it to skip, so `machines::link::handshake` says its hello at once
 (`Over::Link`). Only the link itself, and `machine add`'s probe over ssh
 (`api --stdio --sentinel`, [machines.md](machines.md#link-handshake)),
 start with a sentinel line.
@@ -446,8 +445,8 @@ the [routed streams](#routed-streams) it carries.
 
 ## Peer links
 
-`machine add K` run on L makes a link L → K (decisions 7, 22, 23 and 28
-of the plan): L dials `devsandbox fleet-link --peer L` on K through the
+`machine add K` run on L makes a link L → K ([links over plain
+ssh](decisions.md#links-over-plain-ssh)): L dials `devsandbox fleet-link --peer L` on K through the
 [transport](#transport), `L` being L's member name
 (`dialer::member_name`: `member.toml`'s `name`, else the hostname's,
 read at each dial), and both ends run both halves of a link. K's end
@@ -471,7 +470,8 @@ dial is a process of its own).
   stream is therefore served by K's daemon under K's trust table for L,
   with L's fleet root `fleet/L/` (`Shared::serve_channel`); a refused
   attach closes the stream, with why on stderr. An `AGENT` stream is
-  answered by K's grant for L's key (decision 67). Per-stream connects reach
+  answered by K's grant for L's key ([machine agent
+  relay](decisions.md#machine-agent-relay)). Per-stream connects reach
   whichever daemon is up, a successor after a version handoff included.
 - **OUT.** K binds `fleet-L.sock` (`endpoint::fleet_socket`): each
   accepted connection is a stream to L on the channel it names, which
@@ -526,9 +526,9 @@ read at each dial), with the sentinel, the `Hello`s and the
   `Proven`: `Shared::open_lent` with peer `{name: K, fleet_root:
   fleet/K/, env: the daemon's, key and introduced_by: what K proved}`,
   `Shared::fleet_peer`), the
-  `serve_channel` a `link.attach` connection gets (decision 24); `AGENT`
+  `serve_channel` a `link.attach` connection gets; `AGENT`
   is answered with L's agent while L grants it to the key K proved
-  (`daemon::agent_for`, read per stream: decisions 18, 65). While the control plane's
+  (`daemon::agent_for`, read per stream). While the control plane's
   binary is on its way every stream but that `binary` transfer is
   refused.
 
@@ -536,7 +536,7 @@ read at each dial), with the sentinel, the `Hello`s and the
 
 Both ends of a peer link prove their member keys right after the
 `Hello`s, on the raw pipe before the mux (`src/serve/fleet/proof.rs`,
-`proof::prove`; decisions 44-46, 50-52): ssh vouches only for the end of
+`proof::prove`; [fleet authority](decisions.md#fleet-authority)): ssh vouches only for the end of
 one hop, the key for the member. Each end's identity
 (`proof::Identity::load`: its member name, `member.key`, its
 `membership.json`, which must list it under that name and key, and a
@@ -545,8 +545,8 @@ it, [Member identity](#member-identity)) is read at
 the link's start: by the dialer at each dial (`Dialer::identity`), by
 `fleet-link` once (each dial is a process of its own,
 `PeerOptions::member`). A host with no key or no membership log links
-with no one: the error says to make the fleet again with `machine add`
-(decision 52); there is no unproven fallback. Each end expects one
+with no one: the error says to make the fleet again with `machine add`;
+there is no unproven fallback. Each end expects one
 name: the dialer its entry's, `fleet-link` its `--peer`.
 
 Each message is a u32 big-endian length, a tag byte (a message, or a
@@ -633,7 +633,7 @@ there, the error names both sockets.
   the machine binding its socket while it finds the grant in this host's
   link report.
 - **The CLI's other commands on a machine** are API calls with `machine`
-  (fleet plan decision 15), within the machine's trust: `logs`
+  ([links over plain ssh](decisions.md#links-over-plain-ssh)), within the machine's trust: `logs`
   (`containers.logs`), `logs --build` (`instances.buildLog`; `--follow`,
   its pages by `offset`), `inspect` (`containers.inspect`), `done` /
   `undone` (`instances.done`), `rename` (`instances.rename`), `profile`
@@ -754,7 +754,8 @@ to `fleet-<peer>.sock` for `TRANSFER` (`link::connect`) and calls
 A sandbox goes to the machine it's placed on (the worker) as its config
 root and its folders' repos, so the worker runs the config as the control plane
 has it (dockerfiles, local features) on a checkout of the branch with
-the work not yet committed (fleet plan decision 72: straight from the
+the work not yet committed ([code moves from the
+checkout](decisions.md#code-moves-from-the-checkout): straight from the
 folder's own checkout on the placing host, the one whose config it is,
 never from a remote; a worker never needs credentials). It sits behind one seam, `serve::fleet::code`'s
 `Transfer` (`haves`, `send`, `pull`; `offer` builds what goes, `receivers` takes
@@ -779,8 +780,8 @@ config root (canonical) as `run` resolves it. Its `folder` and every
 `folders` entry outside the root must each be a checkout's root
 (`repo::probe`: a `.git` there; no remote needed); a `folders` entry
 inside the root travels in its tar instead (its `.git` doesn't), one
-with a `${…}` variable doesn't move, nor does a `folder` in the root
-(fleet plan decision 74). A sandbox with ties (below) is `NotMovable`
+with a `${…}` variable doesn't move, nor does a `folder` in the root.
+A sandbox with ties (below) is `NotMovable`
 before any repo is read, its ties the why. The branch (`RepoOffer`) is
 the requested one (`run --branch`, for `folder` only) when the checkout
 has `refs/heads/<branch>` (`repo::has_branch`) and it isn't the one
@@ -794,7 +795,8 @@ once (`refs/devsandbox/root`, kept; fetch-back's hidden refs, below,
 are the only others devsandbox leaves in a user's repo). The offer only reads the checkouts; the snapshot is made by
 `send`.
 
-**Ties** (`ties`, `ties_of`; fleet plan decision 40). What keeps a
+**Ties** (`ties`, `ties_of`; [placement on
+request](decisions.md#placement-on-request)). What keeps a
 sandbox on its host, known from the merged config before anything
 moves. First the pin: a sandbox with `placement = "home"`
 (`config::Placement::Home`, through `extends` like any scalar) is tied,
@@ -871,7 +873,7 @@ is the receiver's why (`Failed`). `send` answers what each repo's bundle
 carried (`Prepared::sent`, `code::Sent`: the repo, its checkout, the
 header's `refs`) for the control-plane mirror.
 
-**Control-plane mirror** (`mirror`, `mirror_repo`; fleet plan decision 75). A
+**Control-plane mirror** (`mirror`, `mirror_repo`). A
 member placing on a worker that isn't its control plane sends the same refs into
 the control plane's cache too, after the worker's transfer (`daemon.rs`
 `move_code`): one `code.haves` to the control plane, then per repo a bundle from
@@ -935,7 +937,8 @@ there). Bodies wait in `roots/.in/` (a cache-only bundle's in
 `code::receivers` also serves the peer's `fetch-bundle` pulls
 (`fetch::serves`, below).
 
-**Fetch-back** (`code::fetch`; fleet plan decision 76). The host that
+**Fetch-back** (`code::fetch`; [fetch-back by the
+placer](decisions.md#fetch-back-by-the-placer)). The host that
 placed an instance pulls its work back: `devsandbox fetch
 <machine>/<instance>` (`commands/fetch.rs`) asks this host's daemon
 `placements.fetch`, which needs the placement's record in
@@ -998,7 +1001,7 @@ entry has (an entry whose run hasn't answered yet has none). Then
 
 Only the `folder` repo of a placement comes back.
 
-At `rm` and `done` (fleet plan decision 77; `serve::daemon`'s
+At `rm` and `done` (`serve::daemon`'s
 `remote_rm`, `remote_done`, the choice `fetch::before`): a request with
 `machine` typed on this host (the CLI's or the dashboard's, the same
 daemon paths) naming an instance that `placements.json` has for that
@@ -1036,7 +1039,7 @@ queries and plumbing, `repo::WHOLE` (30 min) for work over a whole repo
 or tree (fetch, bundle, `add -A`, a checkout's reset); each git is its
 own process group, killed whole at its timeout.
 
-**Git plumbing** (fleet plan decisions 71, 73; what the repo caches,
+**Git plumbing** (what the repo caches,
 sending from the checkout and fetch-back build on). Revisions reaching
 git's argv are checked first: `repo::check_rev` (`HEAD`, a full ref
 `repo::check_ref`, or a 40/64-hex commit id `repo::check_oid`).
@@ -1071,11 +1074,11 @@ git's argv are checked first: `repo::check_rev` (`HEAD`, a full ref
 
 ## Control-plane mode
 
-`control_plane = "self"` in `member.toml` (`member::ControlPlane::This`, decision 1 of the
-fleet plan; `serve install` on the server keeps the daemon running)
+`control_plane = "self"` in `member.toml` (`member::ControlPlane::This`; `serve install` on the server keeps the daemon running)
 makes this host the control plane; `control_plane = "<name>"` names another member as its
 fleet's control plane, absent is in no fleet. The daemon is the file's only
-writer (decision 3), so it reads `control_plane` once at start into
+writer ([member file written by the
+daemon](decisions.md#member-file-written-by-the-daemon)), so it reads `control_plane` once at start into
 `Shared::control_plane` and from then on keeps it there itself: `control_plane` is written
 only from an accepted membership log (`membership.adopt`,
 `machines.add` adopting the log it makes, a link's
@@ -1089,7 +1092,8 @@ carrier (`service::Handle::cycle`: its transport's socket shut, redialed
 at once, not after the backoff), and each `fleet-link --peer` it is
 dialed on (a `links.cycle` notification on that `fleet-link`'s held
 `links.inbound` connection, whose `Announce` hangs up the link; the
-dialer then redials).
+dialer then redials). Both ends end it, so right after a change a link
+can drop twice before it settles.
 
 The role moves with `devsandbox machine control-plane <m>`: a `control_plane` entry in the
 membership log, signed by the authority only ([Approvals and
@@ -1170,8 +1174,7 @@ links to, one hop, as the old one's was. A control plane:
 
 ## Capacity
 
-Every daemon reports its host's capacity in its snapshots (fleet plan
-decision 8; wire: [Capacity](../../reference/api.md#capacity)), what
+Every daemon reports its host's capacity in its snapshots (wire: [Capacity](../../reference/api.md#capacity)), what
 [placement](#placement) scores against. The host poll
 (`host.rs` `poll`) builds one `capacity::Capacity` per tick while a root
 is watched (`HostCapacity::report`, over `Capacity::build`, pure) and
@@ -1250,8 +1253,8 @@ over-cap note; `no runtime` for a driver).
 
 ## Placement
 
-Where new work goes (fleet plan decision 11: placement runs in the
-daemon). `place::place` is pure over a `Spec` (the sandbox, its
+Where new work goes ([placement on
+request](decisions.md#placement-on-request)). `place::place` is pure over a `Spec` (the sandbox, its
 `config_hash` / `build_hash`, the repo, the requester, an optional pin,
 its GPU need)
 and the `Candidate`s, each a `MachineRef` (this host or a machine name)
@@ -1274,7 +1277,7 @@ for the control plane's own runs and, through `fleet.place`, for its members'
   why.
 - **A GPU** (`Spec::gpu`, `placed::gpu_need`: required when the sandbox
   or one of its services requires one, else optional when any asks for
-  one; gpus plan decision 6, fleet plan decision 78). A candidate gives
+  one; [GPU placement](decisions.md#gpu-placement)). A candidate gives
   one (`place::gpu_check`) when its capacity's `gpu` is there (no report
   is no GPU) and lent (`GpuReport::lent`), or when it is the requester's
   own host, whose run is under no worker policy and needs only the GPU.
@@ -1311,12 +1314,15 @@ the control plane's view reports it, no image locality).
 row of the spec's name at its `config_hash` (and `build_hash`, when the
 spec has one) with a ready, non-drifted instance of that sandbox from
 the same root, since image tags are per config root. No snapshot says
-which repos a host has, so `has_repo` is the caller's to fill.
+which repos a host has, so `has_repo` is the caller's to fill. No
+caller fills either: `fleet::placed` builds every `Spec` with no `repo`
+and every `Candidate` with `has_repo` false, so `REPO` scores only in
+`place`'s tests.
 
 ### In the `run` verb
 
 A run the user types (CLI, dashboard) runs on the member whose config it
-names, never placed (fleet plan decision 38): the user's own sandboxes
+names, never placed: the user's own sandboxes
 stay on their machine and nothing waits on the control plane. Only a request with
 `place` (`run --place`, `RunParams::place`; `placed::asked`) is placed:
 without it `daemon.rs` `placed_run` returns at once, nothing asks the
@@ -1473,7 +1479,7 @@ no daemon to send it to, `run --place` runs in-process here with a note
 ### A member's run
 
 On a member (`control_plane = "<name>"`) the control plane decides where a `run --place`
-goes (fleet plan decisions 31 and 38; a run without it stays here and
+goes (a run without it stays here and
 asks nothing), and the member moves the code and forwards
 over its own paths (`daemon.rs` `placed_run`, `placed::by_control_plane`):
 
@@ -1615,7 +1621,7 @@ can take it from; the authority follows no one:
   then a fifth word, `control_plane` when that end's host is the control plane, else
   `member` (`update::is_control_plane` reads it), a sixth, the fleet's control plane by
   member name (the control plane's own name on the control plane), `-` in no fleet
-  (`update::control_plane_of` reads it; decision 34), a seventh, the first 16 hex
+  (`update::control_plane_of` reads it; [one fleet](decisions.md#one-fleet)), a seventh, the first 16 hex
   digits of the sha256 of that end's own binary (`update::own_sha_word`
   over `update::own_sha256`: `commands::fleet_link::own_binary` hashed
   once per process; `-` when it can't be read; `update::sha_of` reads
@@ -1860,7 +1866,8 @@ can take it from; the authority follows no one:
 
 ### Member: `member.*`
 
-`member.toml` is the daemon's (decision 3 of the fleet plan):
+`member.toml` is the daemon's ([member file written by the
+daemon](decisions.md#member-file-written-by-the-daemon)):
 `member.get` and `member.set` (`fleet::member::call(method, params,
 path, hostname, exposure)`, over the daemon's `Shared::member` path,
 `Shared::hostname` and `Shared::exposed_workers`) are the only way to
@@ -2151,7 +2158,7 @@ hash chain of entries only the authority signs
     the control plane (`Shared::set_control_plane`). It answers as `membership.get`.
   - `membership.sign {name, key}` (`sign_into`, over `can_sign`): the
     authority appends `add`; another member of the log signs an
-    introduction; a host only introduced (capped, decision 51) or in no
+    introduction; a host only introduced (capped) or in no
     fleet's log is `denied`; the name already in under that key signs
     nothing (`Signs::Already`), so an add that failed after the target
     signed can be run again; a name or key the log or a held
@@ -2175,7 +2182,8 @@ hash chain of entries only the authority signs
 #### Approvals and pushes
 
 The authority's key is the only one that signs membership changes, and
-it never signs on a remote request alone (decision 49;
+it never signs on a remote request alone ([fleet
+authority](decisions.md#fleet-authority);
 `machines::changes`, `fleet::proposals`):
 
 - **Proposals.** A member's change goes to the authority as
@@ -2191,7 +2199,7 @@ it never signs on a remote request alone (decision 49;
   `changes::propose_introduction`); best effort either way, the add's
   answer's `proposed` saying the id or why not). The authority admits it
   only from a member of its log by its key (a capped one proposes
-  nothing, decision 51), checks it against its log now
+  nothing), checks it against its log now
   (`proposals::check`: a revoke of a member's current key, never the
   authority's or the control plane's; an introduction that holds), and queues it in
   `proposals.json` next to `membership.json` (`{"next", "pending": [{"id",
@@ -2216,7 +2224,8 @@ it never signs on a remote request alone (decision 49;
   the member then takes its next key is under *Rotation* above.
 - **Control plane moves.** `devsandbox machine control-plane <m>` (`membership.controlPlane {name}`,
   `changes::control_plane` over the pure `changes::plan_control_plane`) asks for a `control_plane`
-  entry naming member `m` (decision 68). On the authority the user
+  entry naming member `m` ([control-plane
+  swap](decisions.md#control-plane-swap)). On the authority the user
   typing it is the approval: signed at once. Elsewhere it's proposed as
   `{"kind": "control_plane", "name"}`, collapsing with a pending one of the same
   name, and approved there with `machine approve`. `proposals::check`
@@ -2580,7 +2589,8 @@ it never signs on a remote request alone (decision 49;
   is not stuck until the authority signs again: the daemon's refusal
   repairs it from the stored bundle (above), as does the next link-up.
   `stop` and `rm` aren't checked: they build nothing.
-- **Following a control-plane change** (decision 69). A host follows a control-plane change
+- **Following a control-plane change** ([control-plane
+  swap](decisions.md#control-plane-swap)). A host follows a control-plane change
   (`Ctx::control_plane_changed`, `Shared::set_control_plane`: `control_plane` kept, every link ended so
   both ends redial saying it) only once the change has left it: cycling
   first would cut the links carrying it. The authority signs and stores
@@ -2607,7 +2617,7 @@ it never signs on a remote request alone (decision 49;
 ### Routing
 
 A member reaches another it has no link to through members that have
-one (decision 21, [routed streams](decisions.md#routed-streams)).
+one ([routed streams](decisions.md#routed-streams)).
 Every member signs a report of its own links and the members flood
 them, so each holds the fleet's [link graph](#link-graph); a client
 connects to the daemon's `route-<member>.sock`, and the daemon opens a
@@ -2619,7 +2629,7 @@ relay, and relays carry its ciphertext whatever their own trust. Members reached
 [routed machines](machines.md#routed-machines): calls, verbs,
 terminals, forwards, placement and the `fleet.*` calls
 (`leave::call`, `service::Handle::call_member`) reach them, and `AGENT`
-behind the destination's grant (decision 58, [AGENT](#agent)).
+behind the destination's grant ([AGENT](#agent)).
 
 #### Link graph
 
@@ -2630,7 +2640,7 @@ The fleet's links are the members' own signed reports: the model in
 - **A report** (`graph::Report`) is a member's trust, whether it's
   always on, each of its links (`LinkReport`: the peer, whether this
   member dials it, its `LinkState`, since when in unix ms), and `agent`,
-  the members it grants its agent to (decision 66). It's an
+  the members it grants its agent to. It's an
   identity `Statement` of kind `links` by the member's key over
   `graph::encode`: the fleet's genesis hash, then every field
   length-prefixed, so a report is one fleet's. Its version is
@@ -2650,7 +2660,7 @@ The fleet's links are the members' own signed reports: the model in
   isn't, one end's alone decides, and at equal versions either saying up
   is enough.
 - **Paths** (`Graph::paths(stored, from, to, max_hops)`, `MAX_HOPS` 4,
-  decision 55's TTL): every simple path over up edges through members the
+  the header's TTL): every simple path over up edges through members the
   log or a held introduction names, each the hops after `from`, in the
   order to try: fewest hops (the direct link first), then fewest hops
   through members not always on (the destination not counted), then the
@@ -2745,9 +2755,9 @@ origin reads which hop refused and why.
   relay connects that link's `fleet-<next>.sock` on `ROUTE`, forwards the
   header with the TTL one lower (`route::Hop`) and splices the rest
   unread both ways until both end (`route::splice`). Relaying isn't
-  access (decision 56): no trust table applies, so a `worker` member
+  access: no trust table applies, so a `worker` member
   relays too.
-- **The proof** (decisions 54 and 61), after the header: the
+- **The proof**, after the header: the
   destination (`route::dest_side`) resolves the origin (a log member, or
   a held introduction, capped) and sends a challenge, a fresh ephemeral
   x25519 public key (`session::Ephemeral`, seeded from the OS RNG). The
@@ -2770,7 +2780,7 @@ origin reads which hop refused and why.
   its proven key, its introducer, the inner channel); both ends with the
   session's keys (`session::Keys`). A destination proves with the key a
   link would (`Identity::signer_for` its own log).
-- **The session** (`src/serve/fleet/session.rs`, decisions 62-64): each
+- **The session** (`src/serve/fleet/session.rs`): each
   end derives the keys from the DH output and the transcript
   (`Keys::derive`: HKDF-SHA256, the transcript's SHA-256 as salt, one
   key per direction with the direction in the info, so a record
@@ -2779,10 +2789,13 @@ origin reads which hop refused and why.
   `session::Opener`): a `u16` length, then a ChaCha20-Poly1305
   ciphertext of at most `session::MAX_RECORD` (16 KiB) of plaintext, its
   nonce the direction's record counter, its type (data or end) its
-  associated data. Each direction ends with an end record; a bare EOF,
+  associated data; the type follows from the length, an end record
+  being the only empty one. Each direction ends with an end record; a bare EOF,
   a record that doesn't authenticate (altered, dropped, reordered,
   replayed or reflected) or a byte after the end is an error that tears
-  both directions down (`session::pump`), never a half-close. The
+  both directions down (`session::pump`: it opens the sealed side into
+  the plaintext one on a `route-session` thread and seals the other
+  way on the caller's), never a half-close. The
   session's ends are the two daemons: the origin's `Shared::serve_routed`
   pumps between the client's connection and the stream, the
   destination's `Shared::serve_route` between the stream and one end of
@@ -2791,7 +2804,7 @@ origin reads which hop refused and why.
   link's streams; a relay carries ciphertext only, and can't read,
   change, inject into, replay or redirect a stream. Direct link streams
   carry no session: ssh secures them.
-- **The destination** (decision 57) serves the inner channel
+- **The destination** serves the inner channel
   (`Shared::serve_channel`) as one of the origin's own streams: its
   `Peer` is built as a direct peer's (`Shared::fleet_peer`: the proven
   key, its introducer, so a capped origin stays capped, its fleet root
@@ -2802,7 +2815,7 @@ origin reads which hop refused and why.
   reads within one budget together (`route::Until`); it returns the
   stream and the session's keys, the inner channel's bytes (for `API`,
   the hello as over a link) carried sealed through them.
-- **The requester** (`src/serve/fleet/routes.rs`, decision 21): the
+- **The requester** (`src/serve/fleet/routes.rs`): the
   daemon (with a `member.toml`) binds `route-<member>.sock`
   (`endpoint::route_socket`) in its socket dir for every member its graph
   names (`Graph::members`) that its log or held introductions know, but
@@ -2872,7 +2885,8 @@ the [link graph](#link-graph)) says where that bites: the control plane is expos
   within `MAX_HOPS` (a routed stream's TTL), through members the log or a
   held introduction names: a down link comes back on its own, so the
   answer doesn't flicker with link state. A `full` member gives its whole
-  API to any caller, so an exposed caller controls it.
+  API to any caller, so an exposed caller controls it. An agent grant
+  (a report's `agent`) doesn't count.
 - **Chains**: the steps from the control plane, each member dialing or reaching the
   next (`[box, lap]`: box dials lap), the fewest steps, ties to the
   smallest chain by name. Revoked and unknown members never appear;
@@ -2920,13 +2934,11 @@ a `lent::Reach` from this host's files (`Reach::load` over
 - **Own roots** (`Reach::own`): `lent::listed_roots`, what `roots.list`
   answers: `lent::own_roots` (every `config_dir` in `state.toml`,
   `~/.devsandboxes` and the signed configs' copies) and `member.toml`'s
-  `roots`, canonicalized where they exist (decision 17 of
-  the [plan](../../plans/active/fleet.md#decisions)); those are written
+  `roots`, canonicalized where they exist; those are written
   by `devsandbox machine roots add` (`commands::machine::roots`). Placed instances'
   config roots are in `state.toml` too.
 - **The fleet root**, the `Peer`'s: `fleet/<peer>/` in the data dir
-  (`lent::peer_fleet_root`, decision 24 of the
-  [plan](../../plans/active/fleet.md#decisions)).
+  (`lent::peer_fleet_root`).
 
 `Reach::admits` takes a canonical path that is under the fleet root or
 exactly one of the own roots (a dir nested in an own root isn't one);
@@ -2965,7 +2977,7 @@ only on the control plane (the log's control plane is this host's name), from a 
 the log by its name and key, `fleet.rm {name}` only of the member itself
 (leaving) or of one the log revokes; `fleet.place` also from a held
 introduction's name and key, but an introduced member's `fleet.rm` is
-`denied` (capped: it changes no one's membership, decision 51).
+`denied` (capped: it changes no one's membership).
 `fleet.propose` is admitted only on the authority (this host's name and
 key the log's authority's) and from a member of the log, never an
 introduced one; `fleet.sync` from a member or an introduced peer
@@ -3027,7 +3039,7 @@ never hands the daemon off (below). Under **`worker`**:
   an instance whose `config_dir` and `folder` both canonicalize under
   the caller's fleet root (`lent::fetch_in_fleet_root`), else
   `not-found`: never one of this member's own roots, even one the
-  caller's quick calls reach (fleet plan decision 76). The check is on
+  caller's quick calls reach. The check is on
   those recorded paths; where the folder's `.git` (or its `commondir`)
   points is `host_git`'s to follow. Under `full`, any instance; the
   bundle goes under the caller's fleet root either way.
@@ -3085,9 +3097,8 @@ with nothing read past the line and its write timeout cleared, goes to
 - `agent` → `fleet::agent::answer` with `Options::host_agent`'s agent
   while this host's `member.toml` grants it to the key the peer proved
   (`daemon::agent_for`), else none (`NOT_SERVING`, then the close):
-  decisions 18, 65 and 67 of the
-  [plan](../../plans/active/fleet.md#decisions), this host's agent
-  gated by its own grant, whichever end dialed.
+  this host's agent gated by its own grant ([machine agent
+  relay](decisions.md#machine-agent-relay)), whichever end dialed.
 
 Each runs on a thread of its own, counted in the `clients` holders
 (`Shared::channels`) until it returns. The wait-for-answer rule: the
@@ -3104,8 +3115,7 @@ client where its daemon can't attach: *Session client*; a piped exec:
 *Pipe mode*; a tty exec without a helper: *Tty fallback*; a service
 container's terminal: *Service terminals*, all below), the serving host's
 daemon calling the instance helper's `session.attach` itself over its
-bridge (`HelperClient::call_with_input`; decision 13 of the
-[plan](../../plans/active/fleet.md#decisions)): no `exec -it`, no client
+bridge (`HelperClient::call_with_input`): no `exec -it`, no client
 in the container. The stream carries `rpc` records
 (`src/devsbd/rpc.rs`, [protocol](../helper/protocol.md)), and
 `fleet::pty::serve` relays them; it parses none past the header.
@@ -3572,12 +3582,12 @@ A member's ssh agent on another member it grants agent to: an ssh
 machine's `AGENT` semantics ([machines](machines.md#agent)). While L
 grants K agent, by K's member key (`member.toml`'s `[[agent]]`,
 `fleet::grants`: it follows the log's rotations of that key and ends
-with its revocation, decision 65), every instance on K reaches L's
+with its revocation), every instance on K reaches L's
 agent, not only placed ones, whichever end dialed and whatever the path
-between them (decisions 66, 67). Streams go K → L (`channel::AGENT`,
+between them ([machine agent relay](decisions.md#machine-agent-relay)). Streams go K → L (`channel::AGENT`,
 flowing): K, the instances' host, opens them; L, the granting member,
 answers. Nothing reaches an agent implicitly: L's agent goes where L
-granted it, K's never comes along (decisions 18, 30).
+granted it, K's never comes along.
 
 **The status byte.** Every `AGENT` stream starts with one byte from the
 granting end: `agent::SERVING` (1), then the relay to its agent, or
@@ -3606,7 +3616,7 @@ the socket is unlinked if it is still its own. Two kinds run on K:
 - **`agent-route-<L>.sock`**, for any other L
   (`endpoint::route_agent_socket`): the daemon's `fleet::agent_routes`.
   For each member whose link report in K's graph lists K among its agent
-  grantees (`graph::Report::agent`, decision 66), still resolving to the
+  grantees (`graph::Report::agent`), still resolving to the
   key that signed it, and that isn't an inbound neighbor here (one that
   dials K has the agent-link above), the `serve-agent-routes` thread runs
   one `serve-agent-route` loop (`agent_routes::wanted`, pure, over the

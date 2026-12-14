@@ -234,9 +234,9 @@ pub struct SandboxProperties {
     /// Checked on every request, so excluded from `config_hash`.
     pub inbox: Option<bool>,
     /// `placement = "home"` pins the sandbox to the host whose config names
-    /// it: a `run --place` runs it here (fleet plan decision 40, reported as
-    /// a tie by `serve::fleet::code::ties`). Host-side only, so excluded
-    /// from `config_hash`.
+    /// it: a `run --place` runs it here (reported as a tie by
+    /// `serve::fleet::code::ties`). Host-side only, so excluded from
+    /// `config_hash`.
     pub placement: Option<Placement>,
     /// The `[profiles.*]` this sandbox's instances may be in, in preference
     /// order (docs/architecture/instances/profiles.md); unset: every declared

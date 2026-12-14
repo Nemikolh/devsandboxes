@@ -44,9 +44,9 @@
 //! dir can be dropped, a bind not canonicalized because the policy resolves
 //! it at each check. `trust` warns while this host is `worker` and exposed,
 //! as the machine that dials it has a shell here, which `worker` doesn't
-//! stop. `machine ls` names a member held as an introduction (capped, fleet
-//! plan decision 51) with its introducer; `--control-plane` on `add` makes
-//! the machine the control plane, which `fleet_line` says by its name.
+//! stop. `machine ls` names a member held as an introduction (capped) with
+//! its introducer; `--control-plane` on `add` makes the machine the control
+//! plane, which `fleet_line` says by its name.
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};

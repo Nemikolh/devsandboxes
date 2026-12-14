@@ -79,62 +79,15 @@ is frozen: no new work on it.
 - **machines**: VS Code on remote rows (spike), nameless commands across
   every machine (remote Inbox threads dropped with the Inbox).
   → [plan](plans/active/machines-next.md)
-- **machines**: a fleet: every machine a member (one `machine add`,
-  links routed over a graph, `worker`/`full` trust per member, a
-  swappable control plane), soft-cap placement, devsandbox-owned code transfer
-  between hosts, dispatcher children on any machine, checkpoints and
-  re-placement: from fleet step 13 on. Steps 1-12 shipped: one kind of
-  machine, one peer link per pair (`fleet-link --peer` on the dialed
-  end, where the dialer is an inbound machine), every use over the
-  link's channels and trust, ssh only for the link and `machine add`'s
-  probe; a laptop joins a control plane with `machine add <control-plane>`; a control plane (`control_plane =
-  "self"` in `member.toml`, step 9a) places over every connected
-  machine, and a link between two hosts naming different control planes is
-  refused. `machine add` joins (step 9b): the end in no fleet takes the
-  other's control plane, two ends in none make a fleet of two, two control planes are
-  refused. A member sees the fleet through its control plane (step 9c: the
-  machines the control plane links to show `via` it). `machine rm <m>` takes `m`
-  out of the fleet on the control plane (a member's is sent there), `machine rm
-  <this host>` leaves, `machine unlink <m>` only drops this host's link
-  (step 9d). A member's `run --place` is placed by the control plane (step 9e,
-  `fleet.place`); a typed `run` without it stays on its member
-  (decision 38). Member identity (step 10a): every member has a key,
-  the fleet's membership is a log only its authority (the host that
-  made it) signs, every link proves both ends' keys against it, and a
-  change typed on another member (`machine rm`, `machine key rotate`,
-  an introduction) waits for `machine approve` on the authority. Routing
-  (step 10b): every member signs a report of its links and the members
-  flood them into one link graph; a member with no link to another
-  reaches it over the graph's paths, each routed stream proving its
-  origin to its destination, which serves it under its trust for that
-  origin; members reached only that way are routed machines, with
-  actions, terminals, forwards, placement and fleet calls; `machine
-  trust worker` warns when a machine the control plane's side controls dials this
-  host. End-to-end sessions (step 10c): each routed stream is encrypted
-  between its two daemons, so a relay carries ciphertext only; agent
-  access is a per-member grant (`machine set <m> agent on`), carried to
-  a granted member over any path. Control-plane swap (step 11): `machine control-plane <m>`
-  moves the role by a `control_plane` entry the authority signs (proposed and
-  approved there when typed elsewhere), links unchanged. Config
-  versions: a `run`/`rebuild`/`start` typed on the authority signs its
-  config root's hash as the root's next `config` version when it
-  changed (a `machine add` there signs `~/.devsandboxes` and
-  `member.toml`'s `roots` the same way, [Signed configs](architecture/daemon/decisions.md#signed-configs)),
-  and every other member installs that version's files from a bundle
-  it stored, else pulls them from the peer that gave it the log, as its own copy under
-  `mesh/tree/<name>/`, kept while the authority is offline; that copy
-  is one of the member's roots, and a `run`/`rebuild`/`start`/`services
-  rebuild` there runs only while it is the signed head (a copy changed in
-  place is reinstalled from its stored bundle), from the daemon, a dispatcher's child ops, autostart or the
-  CLI alike ([Signed configs](architecture/daemon/decisions.md#signed-configs)). Transfer v1
-  (step 12): a placed run's folders move from their own checkouts with
-  a WIP snapshot, no remote needed, into per-repo caches on the worker
-  (repeat sends carry only the delta) and on the control plane, and `devsandbox
-  fetch <machine>/<instance>` (also before `rm` / `done` there) brings
-  the work back as hidden refs. Next: step 13, re-scoped to an
-  external orchestrator's children and waiting on its interface (see
-  the order above).
-  → [plan](plans/active/fleet.md); [fleet](architecture/daemon/fleet.md#routed-streams), [Fleet authority](architecture/daemon/decisions.md#fleet-authority), [Routed streams](architecture/daemon/decisions.md#routed-streams)
+- **machines**: the rest of the fleet, from fleet step 13: orchestrator
+  children on any machine (re-scoped from dispatcher children, waiting on
+  the orchestrator interface, see the order above), checkpoints and
+  re-placement, nameless commands across the fleet, a sync layer for
+  what git doesn't carry, control-plane handoff and a fallback control
+  plane. What's built: [fleet](architecture/daemon/fleet.md),
+  [machines](architecture/daemon/machines.md),
+  [daemon decisions](architecture/daemon/decisions.md).
+  → [plan](plans/active/fleet.md)
 - **daemon**: Windows as a remote-only client of a machine.
   → [plan](plans/active/windows-support.md)
 - **helper**: drop the host-side `lsof` fallback for a forward's listening
@@ -265,18 +218,19 @@ is frozen: no new work on it.
   for `:stop`/`:start`/`:rebuild`; `:logs`/`:inspect`; progress for
   `services.rebuild`.
 - **json**: raw-number cpu/mem (schema v2).
-- **machines**: OS keychain backends for the member key behind `KeyStore`
-  (fleet plan decision 52). → [plan](plans/active/fleet.md)
+- **machines**: OS keychain backends for the member key behind `KeyStore`.
+  → [Fleet authority](architecture/daemon/decisions.md#fleet-authority)
 - **machines**: an agent grant counted as exposure (a granted member can
   ssh as the granter wherever its agent reaches; reports carry grants
   since step 10c, `fleet::graph::exposure` doesn't read them).
   → [fleet](architecture/daemon/fleet.md#exposure)
-- **machines**: code transfer extras (fleet plan decisions 72-74, 76): a
+- **machines**: code transfer extras: a
   first send fetched from a reachable `origin` instead of the link; the
   ignored files a worktree wants (`.worktreeinclude`, `worktree-include`)
   carried with the snapshot; a config root that's a repo moved as one,
   so a `folder` inside it can be placed; fetch-back of `folders`
-  entries; fetch-back from the dashboard. → [plan](plans/active/fleet.md)
+  entries; fetch-back from the dashboard.
+  → [fleet](architecture/daemon/fleet.md#moving-code)
 - **machines**: the dispatcher's code (`dispatcher/`,
   `dispatcher.config.mts`) is reached only through `postStartCommand`,
   so a signed config neither hashes nor ships it: an explicit include
@@ -1078,7 +1032,7 @@ is frozen: no new work on it.
   → [fleet](architecture/daemon/fleet.md#member-identity); `machines::changes::can_rotate`
 - Fleets made before member identity (fleet step 10a) have no
   membership log: their links are refused until the fleet is made again
-  with `machine add` (fleet plan decision 52).
+  with `machine add`.
   → [fleet](architecture/daemon/fleet.md#key-proof); `fleet::proof::Identity::load`
 - `machine add` has no `--command`: it sets `command` only when it finds or
   installs devsandbox in `~/.local/bin` off the login `PATH`; a remote devsandbox
@@ -1098,7 +1052,7 @@ is frozen: no new work on it.
   dropped by a sync once it's no routed machine (no path in the graph,
   not in the control plane's view).
   → [machines](architecture/daemon/machines.md#routed-machines); `snapshots::routed`, `snapshots::fleet_view`, `snapshots::merge`
-- `machine control-plane` moves the role only (fleet plan decision 70): the new
+- `machine control-plane` moves the role only ([control-plane swap](architecture/daemon/decisions.md#control-plane-swap)): the new
   control plane's federated view is the machines it links to, and a member watches
   its control plane federated only over a direct link, so a control plane off the routing
   centre (A in `A → K ← B`) shows fewer rows than K would, and B none
@@ -1325,14 +1279,14 @@ is frozen: no new work on it.
   moved folders, `${localEnv:…}`, `privileged`, …) keeps it
   home whatever a worker's trust or `member.toml` allowances: nothing
   checks whether another host could satisfy it until named host
-  resources (fleet plan decision 41). GPUs are the exception: placement
+  resources ([plan](plans/active/fleet.md#decisions)). GPUs are the exception: placement
   filters them, so a required GPU is not a tie. X11 has no check of its own beyond
   its bind. A pin names only home (`placement = "home"`): a list of the
   members a sandbox may run on isn't built. Nothing in `shared-volumes/`
   follows a placed instance (logins kept there): on the worker its
   `${sharedVolumes}` dirs, caches and shell history are its fleet root's
-  (empty the first time; mesh state, fleet plan decision 43, isn't
-  built). `worktree-link` and `worktree-include` are skipped there with a
+  (empty the first time; shared volumes as mesh state, in the
+  [plan](plans/active/fleet.md#decisions), aren't built). `worktree-link` and `worktree-include` are skipped there with a
   warning, so `.env`-style files don't follow either.
   → [fleet](architecture/daemon/fleet.md#moving-code); `fleet::code::ties`
 - A push of a signed config blocks the authority's verb until each
