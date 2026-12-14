@@ -156,7 +156,8 @@ pub(crate) enum Done {
 
 pub(crate) fn run(dir: &Path, verb: CliVerb, fed: &Fed) -> Result<Done> {
     let root = dir.canonicalize().with_context(|| format!("no directory {}", dir.display()))?;
-    let env = caller_env(std::env::vars_os());
+    let mut env = caller_env(std::env::vars_os());
+    crate::style::forward(&mut env);
     let tty = std::io::stdin().is_terminal();
     let term = terminal_size_when_stderr_is_a_terminal_too();
     let mut ui = Ui {

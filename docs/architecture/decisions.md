@@ -130,7 +130,10 @@ never by colour, and every report, table and prompt goes through it. Each
 stream decides for itself, first match wins: `--color always|never`,
 `DEVSANDBOX_NO_COLOR`, `DEVSANDBOX_FORCE_COLOR`, `NO_COLOR`, `FORCE_COLOR`,
 then a TTY whose `TERM` isn't `dumb`. Renders take the decided `Style`, so
-tests compare plain text. `--json` is never coloured.
+tests compare plain text. `--json` is never coloured. A verb the daemon
+runs writes to spool files, so the client decides for it (colour only when
+both its stdout and stderr take it) and sets `DEVSANDBOX_FORCE_COLOR` or
+`DEVSANDBOX_NO_COLOR` in the env it sends.
 
 - Why: per-command colour picks drifted (the same state green in one table,
   yellow in another); stdout may be piped while stderr is a terminal; the
@@ -138,7 +141,9 @@ tests compare plain text. `--json` is never coloured.
   exported for every tool.
 - Rejected: a colour crate (`anstream`, `owo-colors`) for a dozen SGR codes;
   a cargo-style `DEVSANDBOX_COLOR=auto|always|never` (the pair mirrors the
-  names users already know).
+  names users already know); a `color` field on each verb request (the
+  request env already carries the caller's, and reaches a machine's verb
+  too).
 - Code: `style::Style`, `style::Role`, `render::table`
 
 ## Root config migration

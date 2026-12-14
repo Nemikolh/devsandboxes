@@ -110,7 +110,7 @@ an `approve` answer gets the version's review and the question "Approve
 this claim for `<credential>`?" (`access::ask_approve`, as `access
 approve` shows it), and
 the run is resent, once per credential (`with_answers`); a no is `run`'s
-refusal. The request env is the CLI's whole env (`caller_env`, non-UTF-8 vars dropped).
+refusal. The request env is the CLI's whole env (`caller_env`, non-UTF-8 vars dropped), with its colour decision set in it (`style::forward`): the verb writes to spool files, never a terminal.
 
 While the request streams, `output` is printed as it comes (a closed
 pipe such as `| head` loses output, not the verb). `-d`, and rm's `ask`

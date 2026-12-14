@@ -3,8 +3,10 @@
 //! while stderr is a terminal). The decision, first match wins: `--color`
 //! (`always`/`never`), `DEVSANDBOX_NO_COLOR`, `DEVSANDBOX_FORCE_COLOR`,
 //! `NO_COLOR`, `FORCE_COLOR` (set means non-empty), then a TTY whose `TERM`
-//! isn't `dumb`.
+//! isn't `dumb`. A verb the daemon runs writes to spool files, so the client
+//! decides for it and says so in the env it sends ([`forward`]).
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::sync::OnceLock;
@@ -37,6 +39,19 @@ pub fn set_choice(choice: Choice) {
     let _ = CHOICE.set(choice);
 }
 
+const NO_COLOR_ENV: &str = "DEVSANDBOX_NO_COLOR";
+const FORCE_COLOR_ENV: &str = "DEVSANDBOX_FORCE_COLOR";
+
+pub fn forward(env: &mut BTreeMap<String, String>) {
+    forward_as(env, Style::stdout().on && Style::stderr().on);
+}
+
+fn forward_as(env: &mut BTreeMap<String, String>, on: bool) {
+    env.remove(NO_COLOR_ENV);
+    env.remove(FORCE_COLOR_ENV);
+    env.insert(if on { FORCE_COLOR_ENV } else { NO_COLOR_ENV }.into(), "1".into());
+}
+
 fn enabled(tty: bool) -> bool {
     decide(CHOICE.get().copied().unwrap_or_default(), &|name| std::env::var_os(name), tty)
 }
@@ -46,8 +61,8 @@ fn decide(choice: Choice, var: &dyn Fn(&str) -> Option<OsString>, tty: bool) -> 
     match choice {
         Choice::Always => true,
         Choice::Never => false,
-        Choice::Auto if set("DEVSANDBOX_NO_COLOR") => false,
-        Choice::Auto if set("DEVSANDBOX_FORCE_COLOR") => true,
+        Choice::Auto if set(NO_COLOR_ENV) => false,
+        Choice::Auto if set(FORCE_COLOR_ENV) => true,
         Choice::Auto if set("NO_COLOR") => false,
         Choice::Auto if set("FORCE_COLOR") => true,
         Choice::Auto => tty && var("TERM").is_none_or(|t| t != "dumb"),
@@ -189,6 +204,15 @@ mod tests {
         assert!(decide(Choice::Auto, &with(&[("DEVSANDBOX_FORCE_COLOR", "1"), ("NO_COLOR", "1")]), false));
         assert!(!decide(Choice::Auto, &with(&[("NO_COLOR", "1"), ("FORCE_COLOR", "1")]), true));
         assert!(decide(Choice::Auto, &with(&[("FORCE_COLOR", "1"), ("TERM", "dumb")]), false));
+    }
+
+    #[test]
+    fn a_forwarded_decision_wins_in_the_verb_whatever_the_caller_exported() {
+        for on in [true, false] {
+            let mut env = BTreeMap::from([(NO_COLOR_ENV.to_string(), "1".to_string()), ("NO_COLOR".into(), "1".into())]);
+            forward_as(&mut env, on);
+            assert_eq!(decide(Choice::Auto, &|name| env.get(name).map(OsString::from), false), on);
+        }
     }
 
     #[test]
