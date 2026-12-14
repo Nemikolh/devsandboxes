@@ -338,8 +338,9 @@ impl Client {
             req.push_str(&format!("Content-Length: {}\r\n", body.len()));
         }
         req.push_str("\r\n");
-        self.write(req.as_bytes());
-        self.write(body);
+        let mut bytes = req.into_bytes();
+        bytes.extend_from_slice(body);
+        self.write(&bytes);
     }
 
     fn read(&mut self) -> Answer {
