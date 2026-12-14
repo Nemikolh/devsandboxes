@@ -266,7 +266,7 @@ fn in_process(verb: &CliVerb, fed: &Fed, why: String) -> Result<Done> {
         bail!("`{name}` is on machine `{m}`, which needs devsandbox serve: {why}");
     }
     if !verb.detach() {
-        eprintln!("warning: devsandbox serve: {why}; running in-process");
+        crate::warning!("devsandbox serve: {why}; running in-process");
     }
     Ok(Done::InProcess(why))
 }
@@ -741,7 +741,7 @@ fn unreachable_suffix(items: &[String], machine: Option<&str>) -> String {
 fn note_unreachable(sandbox: &str, call: &mut Call) {
     let suffix = unreachable_suffix(&unreachable(call), None);
     if let Some(list) = suffix.strip_prefix("; ") {
-        eprintln!("note: no machine reached defines `{sandbox}`; {list}");
+        crate::note!("no machine reached defines `{sandbox}`; {list}");
     }
 }
 
@@ -1032,7 +1032,7 @@ fn lost(verb: &CliVerb, instance: Option<&str>, machine: Option<&str>) -> Result
     if !matches!(verb, CliVerb::Run { json: true, .. })
         && let Err(e) = crate::commands::logs::build_log(instance, true)
     {
-        eprintln!("warning: {e:#}");
+        crate::warning!("{e:#}");
     }
     loop {
         let state = crate::state::State::load()?;

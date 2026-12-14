@@ -73,7 +73,7 @@ fn start_one(dir: &Path, key: &str, info: &Instance) -> Result<()> {
         Ok(())
     });
     if let Err(e) = saved {
-        eprintln!("warning: cannot record the start's notes in state: {e:#}");
+        crate::warning!("cannot record the start's notes in state: {e:#}");
     }
     log.outcome(result)
 }

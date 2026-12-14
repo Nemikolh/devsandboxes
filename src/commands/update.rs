@@ -36,7 +36,7 @@ pub fn update(dir: &Path, name: &str, args: &[String]) -> Result<()> {
     let images = images(config.sandboxes.keys(), |sandbox| facts(b, &run::features_image(&project, sandbox)));
     for image in &images {
         if let Err(e) = &image.baked {
-            eprintln!("warning: sandbox `{}`: {e:#}", image.sandbox);
+            crate::warning!("sandbox `{}`: {e:#}", image.sandbox);
         }
     }
     let Some((i, baked)) = choose(&images, name) else {
@@ -45,7 +45,7 @@ pub fn update(dir: &Path, name: &str, args: &[String]) -> Result<()> {
             match declares(dir, &config, sandbox, name) {
                 Ok(true) => declaring.push(sandbox.clone()),
                 Ok(false) => {}
-                Err(e) => eprintln!("warning: sandbox `{sandbox}`: {e:#}"),
+                Err(e) => crate::warning!("sandbox `{sandbox}`: {e:#}"),
             }
         }
         bail!(refusal(name, &images, &declaring));
@@ -61,7 +61,7 @@ pub fn update(dir: &Path, name: &str, args: &[String]) -> Result<()> {
     let (identity_args, warning) =
         run::create_args(&plan, b.name() == "podman", seccomp.as_deref(), &[], std::slice::from_ref(&bind));
     if let Some(warning) = warning {
-        eprintln!("warning: {warning}");
+        crate::warning!("{warning}");
     }
     let argv = update_argv(&image, identity_args, &baked.update.command, args)?;
     crate::key_guard::check_argv(&argv)?;

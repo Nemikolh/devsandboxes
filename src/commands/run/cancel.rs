@@ -123,7 +123,7 @@ mod imp {
                 clear(sig);
                 match catch(sig) {
                     Ok(prev) => installed.1.push((sig, prev)),
-                    Err(e) => eprintln!("warning: cannot catch signal {sig}; Ctrl-C won't roll back: {e}"),
+                    Err(e) => crate::warning!("cannot catch signal {sig}; Ctrl-C won't roll back: {e}"),
                 }
             }
         }

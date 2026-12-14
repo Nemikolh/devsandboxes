@@ -25,7 +25,7 @@ pub fn autostart(dir: &Path) {
     let state = match State::load() {
         Ok(state) => state,
         Err(e) => {
-            eprintln!("warning: autostart: {e:#}");
+            crate::warning!("autostart: {e:#}");
             return;
         }
     };
@@ -65,7 +65,7 @@ pub fn autostart(dir: &Path) {
         Ok(true) => {}
         Ok(false) => return,
         Err(e) => {
-            eprintln!("warning: autostart skipped: {e:#}");
+            crate::warning!("autostart skipped: {e:#}");
             return;
         }
     }
@@ -87,7 +87,7 @@ pub fn autostart(dir: &Path) {
             Ok(Some(false)) => Liveness::Stopped,
             Ok(None) => Liveness::Missing,
             Err(e) => {
-                eprintln!("warning: autostart: cannot inspect `{key}`: {e:#}");
+                crate::warning!("autostart: cannot inspect `{key}`: {e:#}");
                 Liveness::Unknown
             }
         }
@@ -99,7 +99,7 @@ pub fn autostart(dir: &Path) {
                 println!("autostart: starting {key}");
                 let info = &state.instances[&key];
                 if let Err(e) = start::start_instance(dir, &key, info) {
-                    eprintln!("warning: autostart: cannot start `{key}`: {e:#}");
+                    crate::warning!("autostart: cannot start `{key}`: {e:#}");
                 }
             }
             Action::Run(sandbox) => {
@@ -108,13 +108,13 @@ pub fn autostart(dir: &Path) {
                 match run::run(dir, Some(sandbox.clone()), None, None, None, extras) {
                     Ok(Some(key)) => println!("{key}"),
                     Ok(None) => {}
-                    Err(e) => eprintln!("warning: autostart: cannot run `{sandbox}`: {e:#}"),
+                    Err(e) => crate::warning!("autostart: cannot run `{sandbox}`: {e:#}"),
                 }
             }
             Action::SkipNotReady(key) => {
                 let view = state.instances[&key].phase_view();
                 if let Some(why) = super::not_ready(&key, view.as_ref()) {
-                    eprintln!("note: autostart: skipping {why}");
+                    crate::note!("autostart: skipping {why}");
                 }
             }
             Action::SkipMissing(key) => {

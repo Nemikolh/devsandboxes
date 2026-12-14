@@ -226,7 +226,7 @@ pub fn connect(dir: &Path, client: &str) -> Result<Conn> {
 
 pub fn ensure_running(client: &str) {
     if let Err(e) = endpoint::socket_dir().and_then(|dir| connect(&dir, client)) {
-        eprintln!("warning: devsandbox serve: {e:#}");
+        crate::warning!("devsandbox serve: {e:#}");
     }
 }
 

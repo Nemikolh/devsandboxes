@@ -74,7 +74,7 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
         match backend().remove_volume(volume) {
             Ok(true) => println!("removed volume {volume}"),
             Ok(false) => {}
-            Err(e) => eprintln!("warning: cannot remove volume `{volume}`: {e:#}"),
+            Err(e) => crate::warning!("cannot remove volume `{volume}`: {e:#}"),
         }
     }
     remove_bind_dirs(&bind_dirs, config_dir.as_deref(), &instance_id, |m| println!("{m}"));
@@ -159,7 +159,7 @@ fn remove_recorded_bind_dirs(
         .cloned()
         .collect();
     if let Err(e) = record.and_then(|path| crate::bind_dirs::forget_at(&path, &gone)) {
-        eprintln!("warning: {e:#}");
+        crate::warning!("{e:#}");
     }
 }
 
@@ -215,11 +215,11 @@ pub(crate) fn remove_bind_dir(dir: &Path, config_dir: Option<&Path>, hooks: Opti
     match inspect_bind_dir(dir, config_dir, hooks) {
         BindDir::Gone => true,
         BindDir::Unreadable(e) => {
-            eprintln!("warning: cannot remove `{}`: {e}", dir.display());
+            crate::warning!("cannot remove `{}`: {e}", dir.display());
             false
         }
         BindDir::Refused(why) => {
-            eprintln!("warning: not removing `{}`: {}", dir.display(), why.why());
+            crate::warning!("not removing `{}`: {}", dir.display(), why.why());
             false
         }
         BindDir::Removable { is_dir } => {
@@ -230,7 +230,7 @@ pub(crate) fn remove_bind_dir(dir: &Path, config_dir: Option<&Path>, hooks: Opti
                     true
                 }
                 Err(e) => {
-                    eprintln!("warning: cannot remove `{}`: {e}", dir.display());
+                    crate::warning!("cannot remove `{}`: {e}", dir.display());
                     false
                 }
             }
@@ -265,7 +265,7 @@ fn bind_dir_refusal(
 fn archive_inbox(key: &str, instance_id: &str) {
     let updated = crate::inbox::store::path().and_then(|path| crate::inbox::ops::archive(&path, instance_id));
     if let Err(e) = updated {
-        eprintln!("warning: cannot archive `{key}`'s inbox threads: {e:#}");
+        crate::warning!("cannot archive `{key}`'s inbox threads: {e:#}");
     }
 }
 
@@ -273,7 +273,7 @@ fn archive_inbox(key: &str, instance_id: &str) {
 fn forget_answers(key: &str, instance_id: &str) {
     let forgot = super::login::data_dir().and_then(|data| crate::credentials::answers::forget_instance(&data, instance_id));
     if let Err(e) = forgot {
-        eprintln!("warning: cannot drop `{key}`'s kept access answers: {e:#}");
+        crate::warning!("cannot drop `{key}`'s kept access answers: {e:#}");
     }
 }
 
@@ -281,7 +281,7 @@ fn tolerate(force: bool, result: Result<()>) -> Result<bool> {
     match result {
         Ok(()) => Ok(true),
         Err(e) if force => {
-            eprintln!("warning: {e:#}");
+            crate::warning!("{e:#}");
             Ok(false)
         }
         Err(e) => Err(e),
@@ -390,9 +390,9 @@ fn fetch_prune(base: &Path, state_path: &Path) {
     match fetch_trusted_origin(state_path, base, Refs::All { prune: true }) {
         Ok(Fetched::Done | Fetched::NoOrigin | Fetched::Untrusted) => {}
         Ok(Fetched::Failed(_)) => {
-            eprintln!("warning: `git fetch --prune origin` failed; using the last-fetched remote refs")
+            crate::warning!("`git fetch --prune origin` failed; using the last-fetched remote refs")
         }
-        Err(e) => eprintln!("warning: origin not fetched: {e:#}; using the last-fetched remote refs"),
+        Err(e) => crate::warning!("origin not fetched: {e:#}; using the last-fetched remote refs"),
     }
 }
 
@@ -406,7 +406,7 @@ pub(crate) fn delete_branch_ref(base: &Path, branch: &str) {
             "warning: branch `{branch}` not deleted: {}",
             String::from_utf8_lossy(&o.stderr).trim()
         ),
-        Err(e) => eprintln!("warning: branch `{branch}` not deleted: {e:#}"),
+        Err(e) => crate::warning!("branch `{branch}` not deleted: {e:#}"),
     }
 }
 

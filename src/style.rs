@@ -19,6 +19,20 @@ pub enum Choice {
 
 static CHOICE: OnceLock<Choice> = OnceLock::new();
 
+#[macro_export]
+macro_rules! warning {
+    ($($arg:tt)*) => {
+        eprintln!("{}", $crate::style::Style::stderr().lines(&format!("warning: {}", format_args!($($arg)*))))
+    };
+}
+
+#[macro_export]
+macro_rules! note {
+    ($($arg:tt)*) => {
+        eprintln!("{}", $crate::style::Style::stderr().lines(&format!("note: {}", format_args!($($arg)*))))
+    };
+}
+
 pub fn set_choice(choice: Choice) {
     let _ = CHOICE.set(choice);
 }
@@ -139,6 +153,8 @@ impl Style {
                     format!("{}{rest}", self.warn("warning:"))
                 } else if let Some(rest) = line.strip_prefix("note:") {
                     format!("{}{rest}", self.note("note:"))
+                } else if let Some(rest) = line.strip_prefix("error:") {
+                    format!("{}{rest}", self.paint(Role::Danger, "error:"))
                 } else {
                     line.to_string()
                 }
@@ -203,10 +219,10 @@ mod tests {
     #[test]
     fn lines_styles_warning_and_note_prefixes() {
         let on = Style { on: true };
-        let text = "warning: check failed\nnote: use --yes\nplain line\n";
+        let text = "warning: check failed\nnote: use --yes\nerror: gone\nplain line\n";
         assert_eq!(
             on.lines(text),
-            "\x1b[33mwarning:\x1b[0m check failed\n\x1b[36mnote:\x1b[0m use --yes\nplain line\n"
+            "\x1b[33mwarning:\x1b[0m check failed\n\x1b[36mnote:\x1b[0m use --yes\n\x1b[1;31merror:\x1b[0m gone\nplain line\n"
         );
         assert_eq!(Style::plain().lines(text), text);
     }

@@ -47,7 +47,7 @@ impl Item {
 pub fn ls(json: bool) -> Result<()> {
     let (listed, warnings) = keep::list()?;
     for warning in warnings {
-        eprintln!("warning: {warning}");
+        crate::warning!("{warning}");
     }
     let items: Vec<Item> = listed.iter().map(Item::of).collect();
     if json {

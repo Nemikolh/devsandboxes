@@ -592,7 +592,7 @@ fn forward_until_interrupted(
             }
             *prev_proc = status.process.clone();
             for note in forward.drain_notes() {
-                eprintln!("note: {local_port}: {note}");
+                crate::note!("{local_port}: {note}");
             }
         }
     }

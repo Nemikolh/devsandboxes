@@ -1031,7 +1031,17 @@ enum ServiceCommand {
     },
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{} {e:?}", style::Style::stderr().paint(style::Role::Danger, "Error:"));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
     exe::own_build_stamp();
     let cli = Cli::parse();
     style::set_choice(cli.color);
@@ -1043,7 +1053,7 @@ fn main() -> Result<()> {
     match config::migrate_legacy(&cli.dir) {
         Ok(Some(new)) => eprintln!("devsandbox: renamed config.toml to {}", new.display()),
         Ok(None) => {}
-        Err(e) => eprintln!("devsandbox: warning: {e:#}"),
+        Err(e) => eprintln!("devsandbox: {}", style::Style::stderr().lines(&format!("warning: {e:#}"))),
     }
 
     let Some(command) = cli.command else {
@@ -1100,7 +1110,7 @@ fn main() -> Result<()> {
                 return Err(detach_refused());
             }
             if place {
-                eprintln!("note: --place needs devsandbox serve to ask the control plane: running here");
+                crate::note!("--place needs devsandbox serve to ask the control plane: running here");
             }
             let json_out = json.then(json_stdout::JsonStdout::capture).transpose()?;
             build_log::enable();

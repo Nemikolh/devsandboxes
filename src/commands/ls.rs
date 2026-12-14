@@ -41,7 +41,7 @@ pub fn ls(dir: &Path, json: bool) -> Result<()> {
     let mut lines = Vec::with_capacity(sandboxes.len());
     for sandbox in &sandboxes {
         for issue in crate::features::feature_issues(dir, sandbox.properties.features.as_ref()) {
-            eprintln!("warning: sandbox `{}`: {issue}", sandbox.name);
+            crate::warning!("sandbox `{}`: {issue}", sandbox.name);
         }
         lines.push(Line {
             name: sandbox.name.clone(),

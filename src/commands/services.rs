@@ -94,7 +94,7 @@ pub fn ensure_network(network: &str) -> Result<()> {
         let cidr = candidate.to_string();
         match backend().output_quiet(&["network", "create", "--subnet", &cidr, network]) {
             Ok(_) => {
-                eprintln!("warning: network `{network}` got {got}, which overlaps the host's {hit}; recreated on {cidr}");
+                crate::warning!("network `{network}` got {got}, which overlaps the host's {hit}; recreated on {cidr}");
                 return Ok(());
             }
             Err(e) => last = Some(e),
@@ -212,7 +212,7 @@ fn ensure_service(
                 Some(&service.name),
             )?;
             for warning in warnings {
-                eprintln!("warning: {warning}");
+                crate::warning!("{warning}");
             }
             let ports: Vec<String> = match &policy {
                 Some(_) => service.spec.ports.iter().map(|p| crate::worker_policy::loopback_publish(p)).collect(),
@@ -535,7 +535,7 @@ pub fn gc(dir: &Path, force: bool) -> Result<()> {
         if drop && !network_in_use_or_unknown(&net) {
             match backend().output_quiet(&["network", "rm", &net]) {
                 Ok(_) => println!("removed network {net}"),
-                Err(e) => eprintln!("warning: cannot remove network `{net}`: {e:#}"),
+                Err(e) => crate::warning!("cannot remove network `{net}`: {e:#}"),
             }
         }
     }
@@ -724,7 +724,7 @@ fn gc_shell_history(dir: &Path, state: &State, force: bool) -> Result<()> {
         match std::fs::symlink_metadata(d) {
             Ok(m) if m.is_dir() => {}
             Ok(m) if m.file_type().is_symlink() => {
-                eprintln!("warning: not reaping shell history: `{}` is a symlink", d.display());
+                crate::warning!("not reaping shell history: `{}` is a symlink", d.display());
                 return Ok(());
             }
             _ => return Ok(()),
@@ -740,7 +740,7 @@ fn gc_shell_history(dir: &Path, state: &State, force: bool) -> Result<()> {
         };
         let Ok(kind) = entry.file_type() else { continue };
         if kind.is_symlink() {
-            eprintln!("warning: skipping shell history `{}`: a symlink", path.display());
+            crate::warning!("skipping shell history `{}`: a symlink", path.display());
             continue;
         }
         let is_dir = kind.is_dir();
@@ -776,7 +776,7 @@ fn gc_caches(dir: &Path, state: &State, force: bool) -> Result<()> {
         match std::fs::symlink_metadata(d) {
             Ok(m) if m.is_dir() => {}
             Ok(m) if m.file_type().is_symlink() => {
-                eprintln!("warning: not reaping caches: `{}` is a symlink", d.display());
+                crate::warning!("not reaping caches: `{}` is a symlink", d.display());
                 return Ok(());
             }
             _ => return Ok(()),
@@ -792,7 +792,7 @@ fn gc_caches(dir: &Path, state: &State, force: bool) -> Result<()> {
         };
         let Ok(kind) = entry.file_type() else { continue };
         if kind.is_symlink() {
-            eprintln!("warning: skipping cache `{}`: a symlink", path.display());
+            crate::warning!("skipping cache `{}`: a symlink", path.display());
             continue;
         }
         if !kind.is_dir() || state.instances.values().any(|i| i.instance_id == name) {
@@ -837,11 +837,11 @@ fn gc_bind_dirs_at(
             _ if entry_root.as_ref() != Some(&root) => continue,
             BindDir::Gone => continue,
             BindDir::Unreadable(e) => {
-                eprintln!("warning: not reaping bind dir `{}`: {e}", path.display());
+                crate::warning!("not reaping bind dir `{}`: {e}", path.display());
                 continue;
             }
             BindDir::Refused(why) => {
-                eprintln!("warning: not reaping bind dir `{}`: {}", path.display(), why.why());
+                crate::warning!("not reaping bind dir `{}`: {}", path.display(), why.why());
                 if why.permanent() {
                     refused.push(entry.path);
                 }

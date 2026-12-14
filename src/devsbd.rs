@@ -198,7 +198,7 @@ pub fn sync_boot(container: &str, spec: Option<&bootfile::BootSpec>, quiet: bool
             let args = root_script_argv(true, container, BOOT_WRITE_SCRIPT);
             let text = bootfile::serialize(spec);
             if let (Err(e), false) = (backend().run_with_stdin(&as_strs(&args), text.as_bytes()), quiet) {
-                eprintln!("note: couldn't write the boot hook's postStartCommand in `{container}`: {e:#}");
+                crate::note!("couldn't write the boot hook's postStartCommand in `{container}`: {e:#}");
             }
         }
         None => {
@@ -286,7 +286,7 @@ pub fn ensure_with_broker(
 pub fn prepare(container: &str, recorded: Option<Arch>, broker: Option<&brokerfile::BrokerSpec>) -> Result<Arch, String> {
     let arch = install(container, recorded)?;
     if let Some(Err(e)) = broker.map(|spec| sync_broker(container, Some(spec))) {
-        eprintln!("note: couldn't write the credential broker file in `{container}`: {e}");
+        crate::note!("couldn't write the credential broker file in `{container}`: {e}");
     }
     Ok(arch)
 }
@@ -296,7 +296,7 @@ pub fn ensure(container: &str, recorded: Option<Arch>, quiet: bool) -> Option<Ar
         Ok(arch) => Some(arch),
         Err(note) => {
             if !quiet {
-                eprintln!("note: {note}");
+                crate::note!("{note}");
             }
             None
         }
@@ -306,7 +306,7 @@ pub fn ensure(container: &str, recorded: Option<Arch>, quiet: bool) -> Option<Ar
 pub fn ensure_recorded(key: &str, info: &Instance, quiet: bool) -> Option<Arch> {
     let result = ensure_recorded_or_reason(key, info, quiet);
     if let (Err(note), false) = (&result, quiet) {
-        eprintln!("note: {note}");
+        crate::note!("{note}");
     }
     result.ok()
 }
@@ -329,7 +329,7 @@ pub fn ensure_recorded_or_reason(key: &str, info: &Instance, quiet: bool) -> Res
         Ok(())
     });
     if let (Err(e), false) = (saved, quiet) {
-        eprintln!("note: couldn't record devsbd arch: {e:#}");
+        crate::note!("couldn't record devsbd arch: {e:#}");
     }
     result
 }

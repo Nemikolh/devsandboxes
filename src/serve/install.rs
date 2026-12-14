@@ -537,7 +537,7 @@ pub fn uninstall(s: &Setup) -> Result<String> {
     }
     let warn = |program: &str, args: &[&str]| {
         if let Err(e) = s.check(program, args) {
-            eprintln!("warning: {e:#}");
+            crate::warning!("{e:#}");
         }
     };
     match s.manager {

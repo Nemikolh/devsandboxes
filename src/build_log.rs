@@ -574,7 +574,7 @@ pub fn open(instance_id: &str) -> BuildLog {
     match dir(instance_id) {
         Ok(dir) => open_in(&dir, instance_id),
         Err(e) => {
-            eprintln!("warning: no build log for `{instance_id}`: {e:#}");
+            crate::warning!("no build log for `{instance_id}`: {e:#}");
             BuildLog::inert()
         }
     }
@@ -586,7 +586,7 @@ fn open_in(dir: &Path, instance_id: &str) -> BuildLog {
     let pty = imp::pty_size().and_then(|size| match imp::Pty::open(size) {
         Ok(pty) => Some(pty),
         Err(e) => {
-            eprintln!("warning: build log of `{instance_id}`: no pty ({e}), so no terminal for its commands");
+            crate::warning!("build log of `{instance_id}`: no pty ({e}), so no terminal for its commands");
             None
         }
     });
@@ -598,7 +598,7 @@ fn open_in(dir: &Path, instance_id: &str) -> BuildLog {
     let file = match create(dir, &header(&args, Instance::now(), tty)) {
         Ok(file) => Arc::new(Mutex::new(file)),
         Err(e) => {
-            eprintln!("warning: no build log for `{instance_id}`: {e:#}");
+            crate::warning!("no build log for `{instance_id}`: {e:#}");
             return inert;
         }
     };
@@ -607,7 +607,7 @@ fn open_in(dir: &Path, instance_id: &str) -> BuildLog {
         match imp::Tee::start(file.clone(), pty) {
             Ok(tee) => BuildLog { tee: Some(tee), file: Some(file) },
             Err(e) => {
-                eprintln!("warning: no build log for `{instance_id}`: cannot tee output: {e}");
+                crate::warning!("no build log for `{instance_id}`: cannot tee output: {e}");
                 inert
             }
         }

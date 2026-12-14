@@ -185,7 +185,7 @@ pub fn vscode(dir: &Path, name: &str, goto: Option<&Goto>, allow_credential_leak
         && let Some(why) = credential_leak(&key, &info.claims)
         && ext_hosts_safety() != Safety::Safe
     {
-        eprintln!("warning: {why}");
+        crate::warning!("{why}");
     }
     println!("{}", launch(dir, &key, info, goto, allow_credential_leak)?);
     Ok(())

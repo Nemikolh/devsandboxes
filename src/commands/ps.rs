@@ -38,7 +38,7 @@ pub fn ps(dir: &Path, all: bool, json: bool) -> Result<()> {
     if !crate::serve::client::in_process() {
         match from_daemon(dir) {
             Ok(params) => return show_push(params, all, json),
-            Err(why) => eprintln!("warning: devsandbox serve: {why} (listing this host only)"),
+            Err(why) => crate::warning!("devsandbox serve: {why} (listing this host only)"),
         }
     }
     let view = RuntimeView::gather(Depth::Full);
@@ -46,7 +46,7 @@ pub fn ps(dir: &Path, all: bool, json: bool) -> Result<()> {
     if !json {
         no_state(&snapshot)?;
         for e in &view.errors {
-            eprintln!("warning: {e}");
+            crate::warning!("{e}");
         }
     }
     print!("{}", render(Style::stdout(), snapshot, &[], all, json)?);
@@ -85,10 +85,10 @@ fn show_push(mut params: Value, all: bool, json: bool) -> Result<()> {
     if !json {
         no_state(&snapshot)?;
         for e in runtime_errors(&snapshot) {
-            eprintln!("warning: {e}");
+            crate::warning!("{e}");
         }
         if snapshot.depth == Depth::Disk && !snapshot.no_runtime {
-            eprintln!("warning: the runtime wasn't listed in time: statuses unknown");
+            crate::warning!("the runtime wasn't listed in time: statuses unknown");
         }
     }
     for line in machine_warnings(&machines) {

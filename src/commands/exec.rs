@@ -211,7 +211,7 @@ impl AgentRelay {
         let agent = crate::devsbd::bridge::own_agent();
         let (conn, note) = Self::wait(key, agent.as_deref());
         if let Some(why) = note {
-            eprintln!("note: ssh-agent relay unavailable in `{container}`: {why}");
+            crate::note!("ssh-agent relay unavailable in `{container}`: {why}");
         }
         conn
     }
@@ -241,7 +241,7 @@ impl AgentRelay {
     pub(crate) fn finish(self, container: &str) {
         let result = self.0.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the request panicked")));
         if let Err(e) = result {
-            eprintln!("note: ssh-agent relay unavailable in `{container}`: {e:#}");
+            crate::note!("ssh-agent relay unavailable in `{container}`: {e:#}");
         }
     }
 }
