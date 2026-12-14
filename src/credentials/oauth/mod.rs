@@ -221,6 +221,7 @@ impl Http {
                 headers: &headers,
                 body: Body::Length(body.len() as u64, &mut reader),
                 private: self.private,
+                passthrough: None,
             })
             .with_context(|| format!("cannot reach {url}"))?;
         let content_type = head::header(&resp.headers, "content-type").map(|v| String::from_utf8_lossy(v).into_owned());
@@ -233,7 +234,7 @@ impl Http {
         sent.extend(headers.iter().cloned());
         let resp = self
             .upstream
-            .send(Request { method, url, headers: &sent, body: Body::Empty, private: self.private || private })
+            .send(Request { method, url, headers: &sent, body: Body::Empty, private: self.private || private, passthrough: None })
             .with_context(|| format!("cannot reach {url}"))?;
         let body = bounded(url, resp.body)?;
         Ok((resp.status, resp.headers, body))

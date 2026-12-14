@@ -804,5 +804,6 @@ take the file past 10 MiB. Never a token or a phantom.
 | `request` | the permission request (`R-…`) the call was held on, or the one a refusal names (past the cap, a kept deny); absent otherwise |
 | `decided` | how the call's last hold ended: `once`, `instance`, `always`, `deny`, `timeout`, `drain` (released by a draining daemon); absent for a call never held |
 | `refs` | a push's refs its presence asks named (`refs/tags/v1`), in the order asked; absent otherwise |
+| `ms`, `bytes` | a `packages` line's: milliseconds from its request's head to its answer's end, and the bytes sent back to the tool; absent otherwise |
 
 How calls are decided: [broker](../architecture/credentials/broker.md).

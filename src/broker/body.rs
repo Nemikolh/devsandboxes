@@ -65,7 +65,6 @@ impl<R: BufRead> BodyReader<R> {
         self.state == State::Done
     }
 
-    #[cfg_attr(not(test), allow(dead_code, reason = "only the tests read the stream past the body"))]
     pub fn into_inner(self) -> R {
         self.inner
     }

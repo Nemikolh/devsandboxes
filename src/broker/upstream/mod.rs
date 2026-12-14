@@ -5,7 +5,11 @@
 //! It owns the transport and nothing else: no redirects followed (a 3xx
 //! comes back as is), no headers of its own beyond `Host`, the body's
 //! framing, `Accept-Encoding: identity` and `Connection: close`, and every
-//! address dialed passes [`addr::allowed`] first. [`Upstream::upgrade`]
+//! address dialed passes [`addr::allowed`] first. A pass-through request
+//! ([`Request::passthrough`], the package cache's uncached ones) sends the
+//! client's `Accept-Encoding` instead and gets its body back as encoded;
+//! a bodiless `GET`/`HEAD` one also keeps its connection alive for the
+//! next ([`pool`]). [`Upstream::upgrade`]
 //! sends a WebSocket handshake instead (`Connection: Upgrade`, `Upgrade:
 //! websocket`, no body): its `101` (one naming any other protocol is a bad
 //! response) comes back with the connection itself ([`Upgraded`]), the
@@ -21,6 +25,7 @@
 //! and hands back an `http::HeaderMap`.
 
 pub mod addr;
+pub mod pool;
 pub mod proxy;
 pub mod response;
 pub mod url;
@@ -88,6 +93,7 @@ pub struct Request<'a> {
     pub headers: &'a [Header],
     pub body: Body<'a>,
     pub private: bool,
+    pub passthrough: Option<&'a [u8]>,
 }
 
 pub struct Response {
@@ -165,6 +171,7 @@ pub struct Upstream {
     tls: Arc<ClientConfig>,
     proxy: Option<Proxy>,
     timeouts: Timeouts,
+    pool: Arc<pool::Pool>,
 }
 
 impl Upstream {
@@ -199,6 +206,7 @@ impl Upstream {
             tls: Arc::new(tls),
             proxy,
             timeouts,
+            pool: Arc::default(),
         })
     }
 
@@ -219,8 +227,24 @@ impl Upstream {
         if upgrade && !matches!(req.body, Body::Empty) {
             return Err(UpstreamError::Invalid("a WebSocket handshake with a body".into()).into());
         }
-        let head = request_head(req.method, &target, req.headers, &req.body, upgrade)?;
-        let addrs = addr::checked((target.host.as_str(), target.port).to_socket_addrs()?.collect(), req.private)?;
+        let reuse = !upgrade
+            && req.passthrough.is_some()
+            && matches!(req.body, Body::Empty)
+            && (req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD"));
+        let head = request_head(req.method, &target, req.headers, &req.body, upgrade, req.passthrough, reuse)?;
+        let pooled = reuse.then(|| (Arc::clone(&self.pool), target.authority()));
+        if let Some((pool, authority)) = &pooled
+            && let Some(tls) = pool.take(authority)
+            && let Ok(resp) = self.exchange(tls, &head, Body::Empty, req.method, upgrade, req.passthrough.is_some(), pooled.clone())
+        {
+            return Ok(resp);
+        }
+        let tls = self.connect(&target, req.private)?;
+        self.exchange(tls, &head, req.body, req.method, upgrade, req.passthrough.is_some(), pooled)
+    }
+
+    fn connect(&self, target: &Target, private: bool) -> io::Result<pool::Tls> {
+        let addrs = addr::checked((target.host.as_str(), target.port).to_socket_addrs()?.collect(), private)?;
         let tcp = match &self.proxy {
             Some(proxy) if !proxy.bypass(&target.host) => first_ok(&addrs, |a| proxy.tunnel(*a, &self.timeouts))?,
             _ => dial(&addrs, &self.timeouts)?,
@@ -228,10 +252,22 @@ impl Upstream {
         let name = ServerName::try_from(target.host.clone())
             .map_err(|_| UpstreamError::Invalid(format!("TLS server name {:?}", target.host)))?;
         let conn = ClientConnection::new(self.tls.clone(), name).map_err(io::Error::other)?;
-        let mut tls = StreamOwned::new(conn, tcp);
+        Ok(StreamOwned::new(conn, tcp))
+    }
 
-        tls.write_all(&head)?;
-        match req.body {
+    #[allow(clippy::too_many_arguments, reason = "one exchange on a connection: the request's head, body and method, how to read the answer, and where the connection goes after")]
+    fn exchange(
+        &self,
+        mut tls: pool::Tls,
+        head: &[u8],
+        body: Body<'_>,
+        method: &str,
+        upgrade: bool,
+        passthrough: bool,
+        pooled: Option<(Arc<pool::Pool>, String)>,
+    ) -> io::Result<Response> {
+        tls.write_all(head)?;
+        match body {
             Body::Empty => {}
             Body::Length(n, body) => {
                 let sent = io::copy(&mut body.take(n), &mut tls)?;
@@ -247,7 +283,7 @@ impl Upstream {
         tls.flush()?;
 
         let mut conn = BufReader::new(tls);
-        let head = response::read_head(&mut conn, req.method.eq_ignore_ascii_case("HEAD"), upgrade)?;
+        let head = response::read_head(&mut conn, method.eq_ignore_ascii_case("HEAD"), upgrade)?;
         if head.status == 101 {
             let early = conn.buffer().to_vec();
             let upgraded = Upgraded { tls: conn.into_inner(), early, idle: self.timeouts.idle };
@@ -263,9 +299,21 @@ impl Upstream {
         }
         let encoding = match head.framing {
             Some(Framing::Empty) => None,
+            _ if passthrough => None,
             _ => response::content_encoding(&head.headers)?,
         };
-        let (body, length, decoded) = response::body(conn, head.framing, encoding);
+        let (body, length, decoded) = match (pooled, head.framing) {
+            (Some((pool, authority)), Some(framing)) if head.keeps_alive() => {
+                let length = match framing {
+                    Framing::Empty => Length::Empty,
+                    Framing::Length(n) => Length::Exact(n),
+                    Framing::Chunked => Length::Unframed,
+                };
+                let body: Box<dyn Read + Send> = Box::new(pool::Returning::new(conn, framing, pool, authority));
+                (body, length, None)
+            }
+            _ => response::body(conn, head.framing, encoding),
+        };
         Ok(Response {
             status: head.status,
             reason: head.reason,
@@ -298,7 +346,15 @@ fn send_chunked(body: &mut dyn Read, out: &mut impl Write) -> io::Result<()> {
     out.write_all(b"0\r\n\r\n")
 }
 
-fn request_head(method: &str, target: &Target, headers: &[Header], body: &Body<'_>, upgrade: bool) -> Result<Vec<u8>, UpstreamError> {
+fn request_head(
+    method: &str,
+    target: &Target,
+    headers: &[Header],
+    body: &Body<'_>,
+    upgrade: bool,
+    accept_encoding: Option<&[u8]>,
+    keep_alive: bool,
+) -> Result<Vec<u8>, UpstreamError> {
     if method.is_empty() || !method.bytes().all(is_tchar) || method.eq_ignore_ascii_case("CONNECT") {
         return Err(UpstreamError::Invalid(format!("method {method:?}")));
     }
@@ -320,15 +376,22 @@ fn request_head(method: &str, target: &Target, headers: &[Header], body: &Body<'
         out.extend_from_slice(&h.value);
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(b"Accept-Encoding: identity\r\n");
+    let accept_encoding = accept_encoding.filter(|v| !v.is_empty()).unwrap_or(b"identity");
+    if accept_encoding.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err(UpstreamError::Invalid("value of field \"Accept-Encoding\"".into()));
+    }
+    out.extend_from_slice(b"Accept-Encoding: ");
+    out.extend_from_slice(accept_encoding);
+    out.extend_from_slice(b"\r\n");
     match body {
         Body::Empty => {}
         Body::Length(n, _) => out.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes()),
         Body::Chunked(_) => out.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
     }
-    out.extend_from_slice(match upgrade {
-        true => &b"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"[..],
-        false => &b"Connection: close\r\n\r\n"[..],
+    out.extend_from_slice(match (upgrade, keep_alive) {
+        (true, _) => &b"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"[..],
+        (false, true) => &b"\r\n"[..],
+        (false, false) => &b"Connection: close\r\n\r\n"[..],
     });
     Ok(out)
 }

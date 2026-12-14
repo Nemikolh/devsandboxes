@@ -871,6 +871,10 @@ The upstream client (`broker::upstream`) follows no redirect and asks
 `Accept-Encoding: identity`, so the answer can be masked as plain bytes;
 a `gzip` or `deflate` answer sent anyway is decoded as it streams and
 re-framed chunked (`upstream::response`), and `br` or `zstd` is refused.
+The package cache's pass-through requests are the one exception
+(`upstream::Request::passthrough`, [package cache](../daemon/package-cache.md#upstream)):
+nothing is masked there, so they carry the client's `Accept-Encoding`
+and get the answer back as encoded.
 It dials through the host's proxy env, the proxy as configured (exempt
 from the address check: it's the host's own), the target resolved and
 checked on the host and the tunnel opened to the checked address, SNI by
@@ -1918,7 +1922,8 @@ request, `hit`, `stored`, `peer`, `missed`, `passed`), `reason`, `status`, `phan
 `foreign`), `refreshed: true` when the call renewed the token, and for a
 held call `request` (its id) and `decided` (`once`, `instance`,
 `always`, `deny`, `timeout`, `drain`), and for a push `refs`: the refs
-its presence asks named. A switched WebSocket's line is
+its presence asks named; a `packages` line also carries `ms` (from its
+head read to its answer's end) and `bytes` (what the client was sent). A switched WebSocket's line is
 written when it opens (status `101`), nothing at its close. An
 intercepted connection closed before any
 request (not intercepted, no TLS, a failed handshake) leaves a line

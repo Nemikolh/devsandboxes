@@ -9,7 +9,9 @@ checksum. The daemon parses no registry metadata.
 
 Code: `src/broker/packages/mod.rs` (`Cache`, `Fetch`, `Peer`, `Peers`,
 `PEER_WAIT`, `Exchange`, `Served`, `pass_through`, `keepable`,
-`fillable`, `Fill`, `Flights`),
+`fillable`, `Fill`, `Flights`), `src/broker/upstream/pool.rs` (`Pool`,
+`Returning`, `MAX_IDLE`, `IDLE_FOR`), `src/broker/upstream/mod.rs`
+(`Request::passthrough`),
 `src/broker/packages/tarball.rs` (`is_tarball`),
 `src/broker/packages/store.rs` (`Store`, `Entry`, `url_key`, `find`,
 `LOW_WATER`), `src/serve/fleet/packages.rs` (`serves`, `placer`,
@@ -159,6 +161,25 @@ hop-by-hop fields dropped as for any brokered call.
 - passed through, streamed both ways, never kept: everything else, so
   packuments, cargo's sparse index on `index.crates.io`, search, audit,
   any other method, and authenticated (private) packages.
+
+## Upstream
+
+A kept request is fetched as every brokered call is: `Accept-Encoding:
+identity`, one connection per request, so the store holds the
+registry's bytes as served. A passed-through one is sent with
+`Request::passthrough`, the client's own `Accept-Encoding` (its
+`Accept-Encoding` fields joined, `identity` when it sent none), and its
+answer streams back as encoded, `Content-Encoding` kept: packuments
+are large JSON documents and pnpm fetches one per dependency, so an
+identity answer multiplies what crosses the link and the bridge several
+times over. A bodiless `GET` or `HEAD` one also reuses connections
+(`upstream::pool`): its connection goes back to the `Upstream`'s pool
+once its answer's body has ended where its framing says (an HTTP/1.1
+answer without `Connection: close`, nothing buffered past it), up to
+`pool::MAX_IDLE` per authority for `pool::IDLE_FOR`; one taken from the
+pool that fails before an answer is tried again on a new connection.
+Each request leaves `ms` and `bytes` on its `access.log` line
+(`Exchange::ms`, `Exchange::bytes`).
 
 A kept request's answer is stored only when it's a `200` whose end its
 framing proves (`fillable`): a `Content-Length` within the cap, or

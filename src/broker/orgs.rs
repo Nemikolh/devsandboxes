@@ -171,7 +171,7 @@ impl Transport for Https<'_> {
         let authority = self.authorities.get(via.upstream).map_or(via.upstream, String::as_str);
         let url = format!("https://{authority}{path}");
         let private = via.private || self.private_hosts.contains(via.upstream);
-        let resp = self.upstream.send(Request { method: "GET", url: &url, headers: &headers, body: Body::Empty, private })?;
+        let resp = self.upstream.send(Request { method: "GET", url: &url, headers: &headers, body: Body::Empty, private, passthrough: None })?;
         let mut out = Vec::new();
         resp.body.take(MAX_BODY).read_to_end(&mut out)?;
         Ok(Answer { status: resp.status, location: None, body: out })

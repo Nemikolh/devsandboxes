@@ -48,33 +48,49 @@ struct Server {
     thread: JoinHandle<()>,
 }
 
+fn server_config() -> Arc<ServerConfig> {
+    let chain = CertificateDer::pem_file_iter(fixture("localhost.pem"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_file(fixture("localhost.key")).unwrap();
+    Arc::new(
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap(),
+    )
+}
+
+fn accept_tls(listener: &TcpListener, config: &Arc<ServerConfig>) -> Conn {
+    let (tcp, _) = listener.accept().unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    BufReader::new(StreamOwned::new(ServerConnection::new(Arc::clone(config)).unwrap(), tcp))
+}
+
+fn close_tls(conn: &mut Conn) {
+    let tls = conn.get_mut();
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+}
+
 impl Server {
     fn start(handle: impl FnOnce(&mut Conn) + Send + 'static) -> Server {
-        let chain = CertificateDer::pem_file_iter(fixture("localhost.pem"))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let key = PrivateKeyDer::from_pem_file(fixture("localhost.key")).unwrap();
-        let config = Arc::new(
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(chain, key)
-                .unwrap(),
-        );
+        Server::start_accepting(move |listener, config| {
+            let mut conn = accept_tls(listener, config);
+            handle(&mut conn);
+            close_tls(&mut conn);
+        })
+    }
+
+    fn start_accepting(serve: impl FnOnce(&TcpListener, &Arc<ServerConfig>) + Send + 'static) -> Server {
+        let config = server_config();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let accept = listener.try_clone().unwrap();
-        let thread = thread::spawn(move || {
-            let (tcp, _) = accept.accept().unwrap();
-            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let mut conn = BufReader::new(StreamOwned::new(ServerConnection::new(config).unwrap(), tcp));
-            handle(&mut conn);
-            let tls = conn.get_mut();
-            tls.conn.send_close_notify();
-            let _ = tls.flush();
-        });
+        let thread = thread::spawn(move || serve(&accept, &config));
         Server { port, listener, thread }
     }
 
@@ -113,6 +129,18 @@ fn get<'a>(url: &'a str, headers: &'a [Header], private: bool) -> Request<'a> {
         headers,
         body: Body::Empty,
         private,
+        passthrough: None,
+    }
+}
+
+fn passthrough<'a>(method: &'a str, url: &'a str, accept_encoding: &'a [u8]) -> Request<'a> {
+    Request {
+        method,
+        url,
+        headers: &[],
+        body: Body::Empty,
+        private: true,
+        passthrough: Some(accept_encoding),
     }
 }
 
@@ -230,6 +258,7 @@ fn streams_both_ways() {
             headers: &[],
             body: Body::Chunked(&mut reader),
             private: true,
+            passthrough: None,
         })
         .unwrap();
     assert_eq!(resp.length, Length::Unframed);
@@ -263,6 +292,7 @@ fn length_body_sent_and_short_body_refused() {
             headers: &[],
             body: Body::Length(4, &mut data),
             private: true,
+            passthrough: None,
         })
         .unwrap();
     assert_eq!(resp.status, 201);
@@ -280,6 +310,7 @@ fn length_body_sent_and_short_body_refused() {
         headers: &[],
         body: Body::Length(10, &mut short),
         private: true,
+        passthrough: None,
     }));
     assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
     server.finish();
@@ -309,6 +340,129 @@ fn gzip_answer_decoded_br_refused() {
     let url = server.url("localhost", "/");
     let e = expect_err(client(None).send(get(&url, &[], true)));
     assert_eq!(upstream_error(&e), Some(&UpstreamError::Encoding("br".into())));
+    server.finish();
+}
+
+#[test]
+fn a_passthrough_sends_the_clients_accept_encoding_and_keeps_the_body_encoded() {
+    let (tx, rx) = mpsc::channel();
+    let server = Server::start(move |conn| {
+        let (raw, _) = read_request(conn);
+        tx.send(raw).unwrap();
+        respond(conn, b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\nzz");
+    });
+    let url = server.url("localhost", "/pkg");
+    let resp = client(None).send(passthrough("GET", &url, b"gzip, br")).unwrap();
+    assert_eq!((resp.length, resp.decoded), (Length::Exact(2), None));
+    assert_eq!(head::header(&resp.headers, "content-encoding"), Some(&b"br"[..]));
+    assert_eq!(body_of(resp), b"zz");
+    let want = format!("GET /pkg HTTP/1.1\r\nHost: localhost:{}\r\nAccept-Encoding: gzip, br\r\n\r\n", server.port);
+    assert_eq!(String::from_utf8(rx.recv().unwrap()).unwrap(), want);
+    server.finish();
+}
+
+#[test]
+fn a_passthrough_without_accept_encoding_asks_for_identity() {
+    let (tx, rx) = mpsc::channel();
+    let server = Server::start(move |conn| {
+        let (raw, _) = read_request(conn);
+        tx.send(raw).unwrap();
+        respond(conn, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    });
+    let url = server.url("localhost", "/");
+    client(None).send(passthrough("GET", &url, b"")).unwrap();
+    assert!(String::from_utf8(rx.recv().unwrap()).unwrap().contains("Accept-Encoding: identity\r\n"));
+    server.finish();
+}
+
+#[test]
+fn a_passthrough_with_a_body_closes_its_connection() {
+    let (tx, rx) = mpsc::channel();
+    let server = Server::start(move |conn| {
+        let (raw, req) = read_request(conn);
+        let _ = BodyReader::new(&mut *conn, req.framing).read_to_end(&mut Vec::new());
+        tx.send(raw).unwrap();
+        respond(conn, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    });
+    let url = server.url("localhost", "/-/npm/v1/security/audits");
+    let upstream = client(None);
+    let mut data = &b"{}"[..];
+    let req = Request { body: Body::Length(2, &mut data), ..passthrough("POST", &url, b"gzip") };
+    assert_eq!(body_of(upstream.send(req).unwrap()), b"ok");
+    assert!(String::from_utf8(rx.recv().unwrap()).unwrap().ends_with("Accept-Encoding: gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"));
+    assert_eq!(upstream.pool.idle(&format!("localhost:{}", server.port)), 0);
+    server.finish();
+}
+
+#[test]
+fn a_passthrough_get_reuses_its_connection() {
+    let server = Server::start(|conn| {
+        read_request(conn);
+        respond(conn, b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+        read_request(conn);
+        respond(conn, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\n\r\n");
+        read_request(conn);
+        respond(conn, b"HTTP/1.1 304 Not Modified\r\nETag: \"x\"\r\n\r\n");
+    });
+    let url = server.url("localhost", "/");
+    let authority = format!("localhost:{}", server.port);
+    let upstream = client(None);
+    let first = upstream.send(passthrough("GET", &url, b"gzip")).unwrap();
+    assert_eq!(upstream.pool.idle(&authority), 0, "back only once its body has ended");
+    assert_eq!(body_of(first), b"one");
+    assert_eq!(upstream.pool.idle(&authority), 1);
+    let second = upstream.send(passthrough("GET", &url, b"gzip")).unwrap();
+    assert_eq!(second.length, Length::Unframed);
+    assert_eq!(body_of(second), b"two");
+    let third = upstream.send(passthrough("GET", &url, b"gzip")).unwrap();
+    assert_eq!((third.status, third.length), (304, Length::Empty));
+    assert_eq!(upstream.pool.idle(&authority), 1, "a bodiless answer goes back at once");
+    server.finish();
+}
+
+#[test]
+fn an_answer_that_closes_or_is_left_unread_is_not_kept() {
+    let server = Server::start(|conn| {
+        read_request(conn);
+        respond(conn, b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\na");
+    });
+    let url = server.url("localhost", "/");
+    let upstream = client(None);
+    assert_eq!(body_of(upstream.send(passthrough("GET", &url, b"gzip")).unwrap()), b"a");
+    assert_eq!(upstream.pool.idle(&format!("localhost:{}", server.port)), 0);
+    server.finish();
+
+    let server = Server::start(|conn| {
+        read_request(conn);
+        respond(conn, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab");
+    });
+    let url = server.url("localhost", "/");
+    let resp = upstream.send(passthrough("GET", &url, b"gzip")).unwrap();
+    let mut two = [0u8; 2];
+    resp.body.take(2).read_exact(&mut two).unwrap();
+    assert_eq!(upstream.pool.idle(&format!("localhost:{}", server.port)), 0);
+    server.finish();
+}
+
+#[test]
+fn a_kept_connection_the_server_closed_is_retried_on_a_new_one() {
+    let server = Server::start_accepting(|listener, config| {
+        let mut first = accept_tls(listener, config);
+        read_request(&mut first);
+        respond(&mut first, b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+        close_tls(&mut first);
+        drop(first);
+        let mut second = accept_tls(listener, config);
+        read_request(&mut second);
+        respond(&mut second, b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
+        close_tls(&mut second);
+    });
+    let url = server.url("localhost", "/");
+    let upstream = client(None);
+    assert_eq!(body_of(upstream.send(passthrough("GET", &url, b"gzip")).unwrap()), b"one");
+    assert_eq!(upstream.pool.idle(&format!("localhost:{}", server.port)), 1);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(body_of(upstream.send(passthrough("GET", &url, b"gzip")).unwrap()), b"two");
     server.finish();
 }
 
@@ -507,7 +661,7 @@ fn a_websocket_handshake_asks_to_upgrade_and_keeps_the_bytes_past_its_101() {
     server.finish();
 
     let mut body: &[u8] = b"x";
-    let req = Request { method: "GET", url: &url, headers: &headers, body: Body::Length(1, &mut body), private: true };
+    let req = Request { method: "GET", url: &url, headers: &headers, body: Body::Length(1, &mut body), private: true, passthrough: None };
     let e = expect_err(client(None).upgrade(req));
     assert!(matches!(upstream_error(&e), Some(UpstreamError::Invalid(_))), "{e}");
 }

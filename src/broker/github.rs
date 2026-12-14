@@ -634,7 +634,7 @@ fn send(
         None => Body::Empty,
     };
     let url = format!("https://{authority}{path}");
-    let resp = upstream.send(Request { method, url: &url, headers: &headers, body: req_body, private: via.private })?;
+    let resp = upstream.send(Request { method, url: &url, headers: &headers, body: req_body, private: via.private, passthrough: None })?;
     let location = super::head::header(&resp.headers, "location").map(<[u8]>::to_vec);
     let mut out = Vec::new();
     resp.body.take(MAX_BODY).read_to_end(&mut out)?;

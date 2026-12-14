@@ -38,6 +38,10 @@ pub struct Line {
     pub decided: Option<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
 }
 
 pub struct Audit {

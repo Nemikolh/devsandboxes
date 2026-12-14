@@ -525,6 +525,8 @@ impl Service {
             verdict: x.served.marker().into(),
             reason: x.reason.clone().or_else(|| why.map(str::to_string)),
             status: x.status,
+            ms: Some(x.ms),
+            bytes: Some(x.bytes),
             ..self.line(caller)
         };
         self.audit.write(&line);
@@ -2015,7 +2017,7 @@ impl Service {
             Framing::Chunked => Body::Chunked(&mut body),
         };
         let private = self.private_hosts.contains(&target.host);
-        let sent = upstream.send(Request { method: &head.method, url: &url, headers: &headers, body: req_body, private });
+        let sent = upstream.send(Request { method: &head.method, url: &url, headers: &headers, body: req_body, private, passthrough: None });
         let keep = keep && body.is_done();
         let w = conn.get_mut();
         let resp = match sent {
@@ -2266,7 +2268,7 @@ impl Target<'_> {
             (None, Framing::Chunked) => Body::Chunked(body),
         };
         let private = self.private || inject.is_some_and(|(i, _)| i.private) || self.strip.is_some_and(|(_, p)| p);
-        let req = Request { method: &head.method, url: &url, headers: &headers, body: req_body, private };
+        let req = Request { method: &head.method, url: &url, headers: &headers, body: req_body, private, passthrough: None };
         let sent = match head.websocket {
             true => self.upstream.upgrade(req),
             false => self.upstream.send(req),
@@ -2290,7 +2292,7 @@ impl Target<'_> {
         }
         policy::inject(&mut headers, &mut path, &inj.slot, token);
         let url = format!("https://{}{path}", self.authority);
-        let req = Request { method: method.as_str(), url: &url, headers: &headers, body: Body::Empty, private: inj.private };
+        let req = Request { method: method.as_str(), url: &url, headers: &headers, body: Body::Empty, private: inj.private, passthrough: None };
         self.upstream.send(req).is_ok_and(|r| r.status == 401).then_some(route)
     }
 }
@@ -2357,7 +2359,7 @@ impl Fetch for Dial<'_> {
             Body::Length(n, r) => Body::Length(n, r),
             Body::Chunked(r) => Body::Chunked(r),
         };
-        upstream.send(Request { method: req.method, url: &url, headers: req.headers, body, private })
+        upstream.send(Request { method: req.method, url: &url, headers: req.headers, body, private, passthrough: req.passthrough })
     }
 }
 

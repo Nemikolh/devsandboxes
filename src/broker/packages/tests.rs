@@ -50,9 +50,11 @@ impl Write for Client {
 
 type Answer = Box<dyn Fn(&str) -> io::Result<Response> + Sync>;
 
+type Seen = (String, Vec<Header>, Option<Vec<u8>>);
+
 struct Registry {
     calls: AtomicUsize,
-    seen: Mutex<Vec<(String, Vec<Header>)>>,
+    seen: Mutex<Vec<Seen>>,
     answer: Answer,
 }
 
@@ -69,7 +71,7 @@ impl Registry {
 impl Fetch for Registry {
     fn send(&self, req: Request<'_>) -> io::Result<Response> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.seen.lock().unwrap().push((req.url.to_string(), req.headers.to_vec()));
+        self.seen.lock().unwrap().push((req.url.to_string(), req.headers.to_vec(), req.passthrough.map(<[u8]>::to_vec)));
         match req.body {
             Body::Empty => {}
             Body::Length(_, r) | Body::Chunked(r) => {
@@ -254,6 +256,28 @@ fn private_requests_are_not_kept() {
     let seen = reg.seen.lock().unwrap();
     assert!(seen[0].1.iter().any(|h| h.name == "Authorization" && h.value == b"Bearer npm_x"));
     assert_eq!(blobs(&d), 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn what_isnt_kept_passes_the_clients_accept_encoding_and_its_answer_stays_encoded() {
+    let d = dir("encoded");
+    let cache = Cache::open(&d, 1 << 20).unwrap();
+    let reg = Registry::new(|_| {
+        let mut resp = ok(b"gz")?;
+        resp.headers.push(Header { name: "Content-Encoding".into(), value: b"gzip".to_vec() });
+        Ok(resp)
+    });
+    let requests = get("/left-pad", "Accept-Encoding: gzip, deflate\r\naccept-encoding: br\r\n") + &get(TARBALL, "Accept-Encoding: gzip\r\n");
+    let (log, out) = serve(&cache, &reg, Client::new(&requests));
+    let seen = reg.seen.lock().unwrap();
+    assert_eq!(seen[0].2.as_deref(), Some(&b"gzip, deflate, br"[..]));
+    assert!(!seen[0].1.iter().any(|h| h.name.eq_ignore_ascii_case("accept-encoding")));
+    assert_eq!(seen[1].2, None, "a tarball the store may keep is fetched as is");
+    assert!(out.contains("Content-Encoding: gzip\r\n"), "{out}");
+    assert_eq!(log[0].served, Served::Passed);
+    assert_eq!(log.iter().map(|x| x.bytes).sum::<u64>(), out.len() as u64);
+    assert!(log.iter().all(|x| x.bytes > 0));
     let _ = std::fs::remove_dir_all(&d);
 }
 

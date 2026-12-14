@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -99,6 +99,14 @@ pub struct Exchange {
     pub served: Served,
     pub reason: Option<String>,
     pub keep: bool,
+    pub ms: u64,
+    pub bytes: u64,
+}
+
+impl Exchange {
+    fn new(head: &RequestHead, path: String) -> Exchange {
+        Exchange { method: head.method.clone(), path, status: 0, served: Served::Passed, reason: None, keep: false, ms: 0, bytes: 0 }
+    }
 }
 
 pub trait Turns {
@@ -141,14 +149,7 @@ impl Cache {
     ) -> Exchange {
         let path = head.target.path().to_string();
         let url = format!("https://{host}{path}");
-        let mut x = Exchange {
-            method: head.method.clone(),
-            path,
-            status: 0,
-            served: Served::Passed,
-            reason: None,
-            keep: false,
-        };
+        let mut x = Exchange::new(head, path);
         let answered = match keepable(host, head) {
             true => self.tarball(fetch, peer, &url, head, conn.get_mut(), turns, &mut x),
             false => pass(fetch, &url, head, conn, turns, &mut x),
@@ -258,7 +259,7 @@ impl Cache {
     ) -> io::Result<bool> {
         x.served = Served::Missed;
         let headers = upstream_headers(&head.headers);
-        let sent = fetch.send(Request { method: &head.method, url, headers: &headers, body: Body::Empty, private: false });
+        let sent = fetch.send(Request { method: &head.method, url, headers: &headers, body: Body::Empty, private: false, passthrough: None });
         let keep = head.keep_alive() && !turns.closing();
         let mut resp = match sent {
             Ok(resp) => resp,
@@ -267,9 +268,9 @@ impl Cache {
         x.status = resp.status;
         let http10 = head.version == Version::Http10;
         if lead.is_none() || !fillable(&resp, self.store.max()) {
-            return respond(resp, http10, keep, w);
+            return respond(resp, http10, keep, w, x);
         }
-        let Ok((tmp, file)) = self.store.temp() else { return respond(resp, http10, keep, w) };
+        let Ok((tmp, file)) = self.store.temp() else { return respond(resp, http10, keep, w, x) };
         let content_type = head::header(&resp.headers, "content-type").map(|v| String::from_utf8_lossy(v).into_owned());
         let expected = match resp.length {
             Length::Exact(n) => Some(n),
@@ -284,7 +285,7 @@ impl Cache {
             end: End::Open,
         }));
         resp.body = Box::new(Tee(fill.clone()));
-        let answered = respond(resp, http10, keep, w);
+        let answered = respond(resp, http10, keep, w, x);
         let mut fill = fill.lock().unwrap_or_else(|e| e.into_inner());
         fill.drain();
         let stored = fill.finish(url, expected, content_type).map(|entry| self.store.commit(&tmp, &entry));
@@ -322,7 +323,7 @@ pub fn pass_through<S: Read + Write>(fetch: &dyn Fetch, host: &str, conn: &mut B
     serve_each(conn, turns, log, |head, conn| {
         let path = head.target.path().to_string();
         let url = format!("https://{host}{path}");
-        let mut x = Exchange { method: head.method.clone(), path, status: 0, served: Served::Passed, reason: None, keep: false };
+        let mut x = Exchange::new(head, path);
         match pass(fetch, &url, head, conn, turns, &mut x) {
             Ok(keep) => x.keep = keep,
             Err(e) => {
@@ -359,6 +360,8 @@ fn serve_each<S: Read + Write>(
                         served: Served::Passed,
                         reason: Some(r.reason),
                         keep: false,
+                        ms: 0,
+                        bytes: 0,
                     });
                 }
                 return;
@@ -367,7 +370,9 @@ fn serve_each<S: Read + Write>(
         if turns.closing() {
             head.headers.push(Header { name: "Connection".into(), value: b"close".to_vec() });
         }
-        let x = one(&head, conn);
+        let start = Instant::now();
+        let mut x = one(&head, conn);
+        x.ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         log(&x);
         if !x.keep || conn.get_mut().flush().is_err() || turns.closing() {
             return;
@@ -406,19 +411,20 @@ fn pass<S: Read + Write>(
         conn.get_mut().flush()?;
     }
     let headers = upstream_headers(&head.headers);
+    let accept_encoding = head::list_elements(&head.headers, "accept-encoding").collect::<Vec<_>>().join(&b", "[..]);
     let mut body = BodyReader::new(&mut *conn, head.framing);
     let req_body = match head.framing {
         Framing::Empty => Body::Empty,
         Framing::Length(n) => Body::Length(n, &mut body),
         Framing::Chunked => Body::Chunked(&mut body),
     };
-    let sent = fetch.send(Request { method: &head.method, url, headers: &headers, body: req_body, private: false });
+    let sent = fetch.send(Request { method: &head.method, url, headers: &headers, body: req_body, private: false, passthrough: Some(&accept_encoding) });
     let keep = head.keep_alive() && body.is_done() && !turns.closing();
     let w = conn.get_mut();
     match sent {
         Ok(resp) => {
             x.status = resp.status;
-            respond(resp, head.version == Version::Http10, keep, w)
+            respond(resp, head.version == Version::Http10, keep, w, x)
         }
         Err(e) => failed(url, &e, keep, w, x),
     }
@@ -441,11 +447,31 @@ fn answer_hit(hit: Hit, head: &RequestHead, keep: bool, w: &mut dyn Write, x: &m
         body: Box::new(hit.file.take(size)),
         upgraded: None,
     };
-    respond(resp, head.version == Version::Http10, keep, w)
+    respond(resp, head.version == Version::Http10, keep, w, x)
 }
 
-fn respond(resp: Response, http10: bool, keep: bool, w: &mut dyn Write) -> io::Result<bool> {
-    Respond::plain(http10, keep).write(resp, w, &mut Line::default())
+fn respond(resp: Response, http10: bool, keep: bool, w: &mut dyn Write, x: &mut Exchange) -> io::Result<bool> {
+    let mut counted = Counted { w, n: 0 };
+    let answered = Respond::plain(http10, keep).write(resp, &mut counted, &mut Line::default());
+    x.bytes += counted.n;
+    answered
+}
+
+struct Counted<'a> {
+    w: &'a mut dyn Write,
+    n: u64,
+}
+
+impl Write for Counted<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.w.write(buf)?;
+        self.n += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
+    }
 }
 
 fn failed(url: &str, e: &io::Error, keep: bool, w: &mut dyn Write, x: &mut Exchange) -> io::Result<bool> {
@@ -454,7 +480,9 @@ fn failed(url: &str, e: &io::Error, keep: bool, w: &mut dyn Write, x: &mut Excha
         .or_else(|| upstream::upstream_error(e).map(|u| u.status()))
         .unwrap_or(502);
     let r = Refusal::new(status, "error", format!("calling `{url}`: {e}"));
-    w.write_all(&r.response(None, !keep))?;
+    let answer = r.response(None, !keep);
+    w.write_all(&answer)?;
+    x.bytes += answer.len() as u64;
     x.status = status;
     x.reason = Some(r.reason);
     Ok(keep)

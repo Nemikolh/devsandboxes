@@ -40,6 +40,13 @@ pub(super) struct Head {
     pub reason: String,
     pub headers: Vec<Header>,
     pub framing: Option<Framing>,
+    pub http11: bool,
+}
+
+impl Head {
+    pub fn keeps_alive(&self) -> bool {
+        self.http11 && !head::list_elements(&self.headers, "connection").any(|t| t.eq_ignore_ascii_case(b"close"))
+    }
 }
 
 pub(super) fn read_head<R: BufRead>(r: &mut R, head_request: bool, websocket: bool) -> io::Result<Head> {
@@ -102,6 +109,7 @@ pub(super) fn parse_head(raw: &[u8], head_request: bool) -> Result<Head, Upstrea
         reason,
         headers,
         framing,
+        http11,
     })
 }
 

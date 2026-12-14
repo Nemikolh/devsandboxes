@@ -3038,6 +3038,8 @@ fn a_cache_host_no_claim_takes_is_served_by_the_package_cache() {
     );
     assert_eq!(log[5]["reason"], "instance `plain` claims no credential");
     assert!(log.iter().take(4).all(|l| l["status"] == 200), "{log:?}");
+    assert!(log.iter().take(4).all(|l| l["ms"].is_u64() && l["bytes"].as_u64() > Some(0)), "{log:?}");
+    assert!(log[4].get("ms").is_none() && log[4].get("bytes").is_none(), "only packages lines carry them: {log:?}");
     let _ = std::fs::remove_dir_all(&store);
 }
 

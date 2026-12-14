@@ -672,3 +672,26 @@ from its placer first ([package cache](package-cache.md)).
 - Code: `config::cache_hosts`, `broker::packages::Cache`,
   `broker::packages::tarball::is_tarball`, `serve::fleet::packages`
 
+## Pass-through stays encoded and kept alive
+
+What the package cache passes through (packuments, the sparse index,
+everything not kept) goes upstream with the client's `Accept-Encoding`,
+its answer streamed back as encoded, and a bodiless `GET`/`HEAD` reuses
+pooled upstream connections. Kept tarballs and every credentialed call
+stay on `identity` and one connection per request
+([package cache](package-cache.md#upstream)).
+
+- Why: pnpm 12 fetches full packuments for every dependency; forced to
+  `identity` they crossed the link and the bridge 4-13x larger (a cold
+  800-package install moved ~580 MiB of JSON instead of ~130), which is
+  what made installs through the cache minutes slower than direct. A
+  fresh TLS handshake per packument added a round trip on each.
+- Rejected: decoding for the client (the broker reads nothing in these
+  bodies, so it would only cost CPU and bytes); raising the bridge's
+  connection caps or an async runtime (measured: at 16, 64 and 200
+  parallel requests the proxy kept pace with direct, the bytes were the
+  cost); pooling credentialed calls (a connection's state is the
+  upstream's, and those calls are few and need `identity` for masking).
+- Code: `broker::upstream::Request::passthrough`, `broker::upstream::pool`,
+  `broker::packages::pass`
+
