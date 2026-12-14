@@ -37,7 +37,9 @@ use crate::serve::api::{AccessLogin, AccessRequest};
 use crate::serve::client::{self, Conn};
 use crate::serve::endpoint;
 use crate::serve::proto::Response;
+use crate::render::Cell;
 use crate::state::{Instance, State};
+use crate::style::{Role, Style};
 
 type AccessOf<'a> = dyn FnMut(&Instance) -> Result<BTreeMap<String, Access>> + 'a;
 
@@ -61,8 +63,9 @@ pub fn ls(credential: Option<&str>, json: bool) -> Result<()> {
         let data = Listing { credentials: list, fences };
         println!("{}", serde_json::to_string_pretty(&Envelope::new(&data)).context("serialize access ls")?);
     } else {
-        print!("{}", render(&list, now()));
-        print!("{}", render_fences(&fences));
+        let style = Style::stdout();
+        print!("{}", render(style, &list, now()));
+        print!("{}", render_fences(style, &fences));
     }
     Ok(())
 }
@@ -109,23 +112,23 @@ fn fences(state: &State) -> Vec<Fence> {
         .collect()
 }
 
-fn render_fences(fences: &[Fence]) -> String {
+fn render_fences(style: Style, fences: &[Fence]) -> String {
     if fences.is_empty() {
         return String::new();
     }
-    let mut out = "\nGitHub repo fences (each folder's remotes at its first run):\n".to_string();
+    let mut out = format!("\n{}\n", style.heading("GitHub repo fences (each folder's remotes at its first run):"));
     for f in fences {
         let repos = if f.repos.is_empty() { "none".to_string() } else { f.repos.join(", ") };
-        out.push_str(&format!("  {}  {repos}", f.folder));
+        out.push_str(&format!("  {}  {repos}", style.paint(Role::Name, &f.folder)));
         if let Some(why) = &f.unread {
-            out.push_str(&format!("  ({why})"));
+            out.push_str(&format!("  {}", style.warn(&format!("({why})"))));
         }
         out.push('\n');
         if !f.instances.is_empty() {
             let one = |u: &FenceUse| {
                 if u.stale { format!("{} (until its next start)", u.instance) } else { u.instance.clone() }
             };
-            out.push_str(&format!("    instances  {}\n", f.instances.iter().map(one).collect::<Vec<_>>().join(", ")));
+            out.push_str(&format!("    {}  {}\n", style.dim("instances"), f.instances.iter().map(one).collect::<Vec<_>>().join(", ")));
         }
     }
     out
@@ -383,37 +386,44 @@ fn render_versions(rows: &[VersionRow]) -> String {
     if rows.is_empty() { "none".into() } else { rows.iter().map(one).collect::<Vec<_>>().join(", ") }
 }
 
-fn render(list: &[Credential], now: u64) -> String {
+fn render(style: Style, list: &[Credential], now: u64) -> String {
     if list.is_empty() {
-        return "no credentials on this host: `devsandbox login <credential>` adds one\n".into();
+        return style.code("no credentials on this host: `devsandbox login <credential>` adds one\n");
     }
     let mut blocks = Vec::new();
     for c in list {
-        let mut out = format!("{}: {}, source {}\n", c.name, c.kind, c.source);
-        let line = |out: &mut String, label: &str, value: &str| out.push_str(&format!("  {label:<10}{value}\n"));
+        let mut out = format!("{}: {}, source {}\n", style.paint(Role::Name, &c.name), c.kind, c.source);
+        let line = |out: &mut String, label: &str, role: Role, value: &str| {
+            out.push_str(&format!("  {}{}\n", style.dim(&format!("{label:<10}")), if role == Role::Plain { style.code(value) } else { style.paint(role, value) }));
+        };
         let all = |l: &Option<Vec<String>>, every: &str| l.as_ref().map_or(every.to_string(), |l| l.join(", "));
-        line(&mut out, "token", &render_token(&c.token, &c.name, now));
-        line(&mut out, "profiles", &all(&c.profiles, "every profile"));
-        line(&mut out, "max", &all(&c.max, "every scope"));
+        let token_role = match c.token {
+            Token::Missing => Role::Warn,
+            Token::Unreadable { .. } => Role::Danger,
+            _ => Role::Plain,
+        };
+        line(&mut out, "token", token_role, &render_token(&c.token, &c.name, now));
+        line(&mut out, "profiles", Role::Plain, &all(&c.profiles, "every profile"));
+        line(&mut out, "max", Role::Plain, &all(&c.max, "every scope"));
         for (label, list) in [("members", &c.members), ("approvers", &c.approvers), ("delegate", &c.delegate), ("as", &c.as_)] {
             if !list.is_empty() {
-                line(&mut out, label, &list.join(", "));
+                line(&mut out, label, Role::Plain, &list.join(", "));
             }
         }
         if c.broad {
-            line(&mut out, "broad", "its token may reach every repo the account can access (login --broad)");
+            line(&mut out, "broad", Role::Warn, "its token may reach every repo the account can access (login --broad)");
         }
         if !c.orgs.is_empty() {
-            line(&mut out, "orgs", &c.orgs.join(", "));
+            line(&mut out, "orgs", Role::Plain, &c.orgs.join(", "));
         } else if c.org_fence {
-            line(&mut out, "orgs", "none (org routes refused)");
+            line(&mut out, "orgs", Role::Plain, "none (org routes refused)");
         }
-        line(&mut out, "approved", &render_versions(&c.approved));
+        line(&mut out, "approved", Role::Plain, &render_versions(&c.approved));
         if !c.pending.is_empty() {
-            line(&mut out, "pending", &render_versions(&c.pending));
+            line(&mut out, "pending", Role::Warn, &render_versions(&c.pending));
         }
         if let Some(b) = &c.broken {
-            line(&mut out, "broken", &format!("{} (since {}): `devsandbox login {}`", b.reason, b.at, c.name));
+            line(&mut out, "broken", Role::Danger, &format!("{} (since {}): `devsandbox login {}`", b.reason, b.at, c.name));
         }
         if let Some(e) = &c.expires {
             let left = tokens::Left { days: e.days, expired: e.expired, warn: e.warn };
@@ -421,16 +431,21 @@ fn render(list: &[Credential], now: u64) -> String {
             if e.warn || e.expired {
                 text = format!("warning: {text}: `devsandbox login {}` replaces it", c.name);
             }
-            line(&mut out, "expires", &text);
+            let role = if e.expired { Role::Danger } else if e.warn { Role::Warn } else { Role::Plain };
+            line(&mut out, "expires", role, &text);
         }
         if c.instances.is_empty() {
-            line(&mut out, "instances", "none here");
+            line(&mut out, "instances", Role::Plain, "none here");
         } else {
-            out.push_str("  instances\n");
+            out.push_str(&format!("  {}\n", style.dim("instances")));
             let width = c.instances.iter().map(|u| u.instance.len()).max().unwrap_or(0);
             for u in &c.instances {
-                let approved = if u.approved { "approved" } else { "not approved" };
-                out.push_str(&format!("    {:<width$}  {}  {approved}", u.instance, short(&u.version)));
+                let approved = match u.approved {
+                    true => style.ok("approved"),
+                    false => style.warn("not approved"),
+                };
+                let name = style.paint(Role::Name, &format!("{:<width$}", u.instance));
+                out.push_str(&format!("    {name}  {}  {approved}", style.dim(short(&u.version))));
                 if let Some(why) = &u.unknown {
                     out.push_str(&format!("  (may take another credential: {why})"));
                 }
@@ -438,24 +453,25 @@ fn render(list: &[Credential], now: u64) -> String {
             }
         }
         if !c.rules.is_empty() {
-            out.push_str("  rules\n");
+            out.push_str(&format!("  {}\n", style.dim("rules")));
             for r in &c.rules {
-                out.push_str(&format!("    {}\n", render_rule(r)));
+                out.push_str(&format!("    {}  {}\n", rule_fields(r), style.dim(&format!("({})", r.id.as_deref().unwrap_or("by hand")))));
             }
         }
         if !c.answers.is_empty() {
-            out.push_str("  answers\n");
+            out.push_str(&format!("  {}\n", style.dim("answers")));
             let width = c.answers.iter().map(|a| a.instance.len()).max().unwrap_or(0);
             for a in &c.answers {
                 let answer = match a.answer {
-                    Kind::Instance => "this instance",
-                    Kind::Deny => "deny",
+                    Kind::Instance => style.ok("this instance"),
+                    Kind::Deny => style.paint(Role::Danger, "deny"),
                 };
                 let mut scope = on_repo(&a.scope, a.repo.as_deref());
                 if let Some(p) = &a.presence {
                     scope.push_str(&format!(" for {}", crate::open::printable(&p.target)));
                 }
-                out.push_str(&format!("    {:<width$}  {scope}  {answer}  {}  {}\n", a.instance, a.id, a.at));
+                let name = style.paint(Role::Name, &format!("{:<width$}", a.instance));
+                out.push_str(&format!("    {name}  {scope}  {answer}  {}  {}\n", a.id, style.dim(&a.at.to_string())));
             }
         }
         blocks.push(out);
@@ -478,11 +494,6 @@ fn rule_fields(r: &Rule) -> String {
         }
     }
     out
-}
-
-fn render_rule(r: &Rule) -> String {
-    let by = r.id.as_deref().unwrap_or("by hand");
-    format!("{}  ({by})", rule_fields(r))
 }
 
 pub fn revoke(credential: &str, version: Option<&str>, yes: bool) -> Result<()> {
@@ -646,7 +657,7 @@ fn pick_any<'a>(name: &str, entry: &'a Entry, prefix: &str) -> Result<(&'static 
 pub fn approve(credential: &str, version: Option<&str>, yes: bool) -> Result<()> {
     let done = approve_at(&data_dir()?, credential, version, yes, &mut Stdio)?;
     let (first, rest) = done.split_once('\n').map_or((done.as_str(), None), |(a, b)| (a, Some(b)));
-    println!("{}", crate::render::green(first));
+    println!("{}", crate::style::Style::stdout().ok(first));
     if let Some(rest) = rest {
         println!("{rest}");
     }
@@ -799,36 +810,36 @@ pub fn pending(json: bool) -> Result<()> {
         let data = Pending { requests };
         println!("{}", serde_json::to_string_pretty(&Envelope::new(&data)).context("serialize access pending")?);
     } else {
-        print!("{}", pending_text(&requests, now(), crate::inbox::clock::local_utc_offset()));
+        print!("{}", pending_text(Style::stdout(), &requests, now(), crate::inbox::clock::local_utc_offset()));
     }
     Ok(())
 }
 
-fn pending_text(list: &[AccessRequest], now: u64, utc_offset: i64) -> String {
+fn pending_text(style: Style, list: &[AccessRequest], now: u64, utc_offset: i64) -> String {
     if list.is_empty() {
         return "no pending requests\n".into();
     }
-    let cells: Vec<[String; 8]> = list
+    let cells: Vec<[Cell; 8]> = list
         .iter()
         .map(|r| {
             let held = match r.waiting {
-                0 => "no".to_string(),
-                1 => "yes".to_string(),
-                n => format!("yes ({n} calls)"),
+                0 => Cell::new("no", Role::Dim),
+                1 => Cell::new("yes", Role::Warn),
+                n => Cell::new(format!("yes ({n} calls)"), Role::Warn),
             };
             [
-                r.id.clone(),
-                r.instance.clone(),
-                r.credential.clone(),
-                r.scope.clone(),
-                r.repo.clone().unwrap_or_else(|| "-".into()),
-                call_text(r),
-                crate::inbox::clock::short_age(r.opened_at, now, utc_offset),
+                r.id.as_str().into(),
+                Cell::new(r.instance.as_str(), Role::Name),
+                r.credential.as_str().into(),
+                r.scope.as_str().into(),
+                r.repo.as_deref().map_or_else(|| Cell::new("-", Role::Dim), Cell::from),
+                call_text(r).into(),
+                Cell::new(crate::inbox::clock::short_age(r.opened_at, now, utc_offset), Role::Dim),
                 held,
             ]
         })
         .collect();
-    crate::render::table(&["ID", "INSTANCE", "CREDENTIAL", "SCOPE", "REPO", "CALL", "AGE", "HELD"], &cells)
+    crate::render::table(style, &["ID", "INSTANCE", "CREDENTIAL", "SCOPE", "REPO", "CALL", "AGE", "HELD"], &cells)
 }
 
 fn call_text(r: &AccessRequest) -> String {
@@ -1179,7 +1190,7 @@ mod tests {
         assert_eq!(marks, [(false, true), (true, false), (false, true)]);
 
         let (v0, v1, v2) = (trimmed(0).version(), trimmed(1).version(), trimmed(2).version());
-        let text = render(&list, 0);
+        let text = render(Style::plain(), &list, 0);
         let want = format!(
             "gh: github, source file\n  token     none stored: `devsandbox login gh`\n  profiles  every profile\n  \
              max       every scope\n  approved  none\n  instances none here\n\n\
@@ -1194,7 +1205,7 @@ mod tests {
         );
         assert_eq!(text, want);
         assert!(!text.contains(STATIC));
-        assert_eq!(render(&[], 0), "no credentials on this host: `devsandbox login <credential>` adds one\n");
+        assert_eq!(render(Style::plain(), &[], 0), "no credentials on this host: `devsandbox login <credential>` adds one\n");
 
         let err = list_at(&data, &state, Some("nope"), &mut access_fixture, 0).unwrap_err().to_string();
         assert!(err.contains("no credential `nope`"), "{err}");
@@ -1208,7 +1219,7 @@ mod tests {
         state.instances.insert("lost".into(), with_claim("lost", &trimmed(0), Some("work")));
         let list = list_at(&data, &state, Some("sentry-work"), &mut access_fixture, 0).unwrap();
         assert!(!list[0].approved[0].unused, "an unknown instance may pin it");
-        let text = render(&list, 0);
+        let text = render(Style::plain(), &list, 0);
         assert!(
             text.contains(&format!(
                 "  instances\n    lost  {}  approved  (may take another credential: cannot read its config: no devsandboxes.toml)\n",
@@ -1270,7 +1281,7 @@ mod tests {
             serde_json::json!({"id": KEPT, "instance_id": "w0-id", "instance": "w0", "credential": "gh", "scope": "other",
                                "repo": "o/r", "answer": "deny", "at": "2026-11-23T10:00:00Z"})
         );
-        let text = render(&list, 0);
+        let text = render(Style::plain(), &list, 0);
         let want = format!(
             "  rules\n    pr.write on o/r, sandbox web  ({ALWAYS})\n    issues.read, profile work  (by hand)\n  \
              answers\n    w0  other on o/r  deny  {KEPT}  2026-11-23T10:00:00Z\n"
@@ -1326,7 +1337,7 @@ mod tests {
                 "instances": [], "rules": [], "answers": [],
             })
         );
-        let text = serde_json::to_string(&json).unwrap() + &render(&list, 0);
+        let text = serde_json::to_string(&json).unwrap() + &render(Style::plain(), &list, 0);
         for secret in ["ghu_REALACCESS", "ghr_REALREFRESH"] {
             assert!(!text.contains(secret), "{text}");
         }
@@ -1337,7 +1348,7 @@ mod tests {
         let list = list_at(&data, &state_fixture(), Some("sentry-work"), &mut access_fixture, 0).unwrap();
         let json = serde_json::to_value(&list[0]).unwrap();
         assert_eq!(json["broken"], serde_json::json!({"at": "2026-11-21T10:00:00Z", "reason": "its refresh was refused"}));
-        let text = render(&list, 0);
+        let text = render(Style::plain(), &list, 0);
         assert!(
             text.contains(
                 "  broken    its refresh was refused (since 2026-11-21T10:00:00Z): `devsandbox login sentry-work`\n"
@@ -1377,7 +1388,7 @@ mod tests {
                 (serde_json::json!(["acme", "beta"]), serde_json::json!(true)),
             ]
         );
-        let text = render(&list, 0);
+        let text = render(Style::plain(), &list, 0);
         let blocks: Vec<&str> = text.split("\n\n").collect();
         assert!(!blocks[0].contains("orgs"), "{text}");
         assert!(blocks[1].contains("\n  orgs      none (org routes refused)\n"), "{text}");
@@ -1393,7 +1404,7 @@ mod tests {
         Store::in_data(&data).put("sentry-work", &Record::token(Secret::new(STATIC.into()))).unwrap();
         let show = |data: &Path, now: u64| {
             let list = list_at(data, &State::default(), Some("sentry-work"), &mut access_fixture, now).unwrap();
-            let text = render(&list, now);
+            let text = render(Style::plain(), &list, now);
             (serde_json::to_value(&list[0]).unwrap()["expires"].clone(), text)
         };
         let (json, text) = show(&data, now);
@@ -1551,13 +1562,13 @@ mod tests {
         let listed = fences(&s);
         assert_eq!(listed[0].instances, [FenceUse { instance: "app".into(), stale: true }]);
         assert_eq!(
-            render_fences(&listed),
+            render_fences(Style::plain(), &listed),
             format!("\nGitHub repo fences (each folder's remotes at its first run):\n  {key}  o/app\n    instances  app (until its next start)\n")
         );
         remotes::refresh_at(&state, "app").unwrap();
         assert!(!fences(&State::load_at(&state).unwrap())[0].instances[0].stale);
         assert!(forget_at(&state, &folder, "v/x").is_err(), "never re-widened");
-        assert_eq!(render_fences(&[]), "");
+        assert_eq!(render_fences(Style::plain(), &[]), "");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1634,10 +1645,10 @@ mod tests {
 
     #[test]
     fn pending_lists_each_request_and_whether_a_call_waits() {
-        assert_eq!(pending_text(&[], 0, 0), "no pending requests\n");
+        assert_eq!(pending_text(Style::plain(), &[], 0, 0), "no pending requests\n");
         let mut late = request(None, 0);
         late.id = "R-0000000000AB".into();
-        let text = pending_text(&[request(Some("o/r"), 2), late], 1_000 + 120, 0);
+        let text = pending_text(Style::plain(), &[request(Some("o/r"), 2), late], 1_000 + 120, 0);
         let lines: Vec<&str> = text.lines().collect();
         let header: Vec<&str> = lines[0].split_whitespace().collect();
         assert_eq!(header, ["ID", "INSTANCE", "CREDENTIAL", "SCOPE", "REPO", "CALL", "AGE", "HELD"], "{text}");
@@ -1646,10 +1657,10 @@ mod tests {
         }
         assert!(lines[2].contains(" - ") && lines[2].trim_end().ends_with("no"), "{text}");
 
-        let text = pending_text(&[tag_request()], 1_000, 0);
+        let text = pending_text(Style::plain(), &[tag_request()], 1_000, 0);
         assert!(text.contains("DELETE /repos/o/r/git/refs/tags/v1 (presence: v1)"), "{text}");
 
-        let text = pending_text(&[login_request(true), login_request(false)], 1_000, 0);
+        let text = pending_text(Style::plain(), &[login_request(true), login_request(false)], 1_000, 0);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[1].contains(" login ") && lines[1].contains("login as alice@example.com (Acme) (new)"), "{text}");
         assert!(lines[2].contains("login as alice@example.com (Acme) (replaces a pasted token, expires 2027-06-01T00:00:00Z)"), "{text}");

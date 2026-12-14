@@ -8,7 +8,7 @@
 //! head alone where nothing can be expanded (`plain_lines`).
 
 use super::Key;
-use super::style::{Role, Style};
+use crate::style::{Role, Style};
 
 pub const PREVIEW: usize = 2;
 

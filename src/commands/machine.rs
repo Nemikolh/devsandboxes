@@ -56,7 +56,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::ask::{self, Choice, Style};
-use crate::render::table;
+use crate::render::{table, Cell};
+use crate::serve::snapshots::LinkState;
+use crate::style::Role;
 use crate::serve::capacity;
 use crate::serve::client::{self, Conn};
 use crate::serve::endpoint;
@@ -73,7 +75,7 @@ use crate::serve::machines::install::{self, Dest, Plan, Remote, Upgrade};
 const HEADERS: [&str; 7] = ["NAME", "TARGET", "ROOTS", "AGENT", "STATE", "VERSION", "CAPACITY"];
 
 fn say(text: &str) {
-    eprintln!("{}", Style::detect().lines(text));
+    eprintln!("{}", Style::stderr().lines(text));
 }
 
 pub fn add(target: &str, name: Option<&str>, agent: bool, control_plane: bool, auto_install: bool, yes: bool, allow: &AddAllow) -> Result<()> {
@@ -269,7 +271,7 @@ fn confirm_key(target: &str, fingerprint: &str, tty: bool, yes: bool) -> Result<
         }
         Consent::Refuse => bail!("{}", key_refusal(target, fingerprint)),
         Consent::Ask => {
-            eprintln!("{}", Style::detect().heading(&shown));
+            eprintln!("{}", Style::stderr().heading(&shown));
             let question = "Is that the machine's key (`devsandbox machine key` there)?";
             if super::choose(question, &[("Trust", 't'), ("Refuse", 'r')], 1)? == Some(0) {
                 Ok(())
@@ -519,8 +521,8 @@ pub fn ls(json: bool) -> Result<()> {
     }
     let member: Option<MemberInfo> = call(&mut conn, "member.get", Value::Null).ok();
     let notes = ls_notes(&rows, member.as_ref().and_then(|m| m.pin_skipped.as_deref()));
-    let cells: Vec<[String; 7]> = rows.into_iter().map(cells).collect();
-    print!("{}", table(&HEADERS, &cells));
+    let cells: Vec<[Cell; 7]> = rows.into_iter().map(styled_cells).collect();
+    print!("{}", table(Style::stdout(), &HEADERS, &cells));
     for note in notes {
         say(&format!("note: {note}"));
     }
@@ -853,7 +855,7 @@ fn signed_lines(s: &Signed) -> Vec<String> {
 pub fn pending() -> Result<()> {
     let mut conn = connect()?;
     let list: Vec<Proposal> = call(&mut conn, "membership.pending", Value::Null)?;
-    print!("{}", pending_text(&list, now_unix()));
+    print!("{}", pending_text(Style::stdout(), &list, now_unix()));
     Ok(())
 }
 
@@ -861,16 +863,19 @@ fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-fn pending_text(list: &[Proposal], now: u64) -> String {
+fn pending_text(style: Style, list: &[Proposal], now: u64) -> String {
     if list.is_empty() {
         return "no pending proposals\n".into();
     }
     let offset = crate::inbox::clock::local_utc_offset();
-    let cells: Vec<[String; 4]> = list
+    let cells: Vec<[Cell; 4]> = list
         .iter()
-        .map(|p| [p.id.to_string(), p.from.clone(), p.op.to_string(), crate::inbox::clock::short_age(p.at, now, offset)])
+        .map(|p| {
+            let when = Cell::new(crate::inbox::clock::short_age(p.at, now, offset), Role::Dim);
+            [p.id.to_string().into(), Cell::new(p.from.as_str(), Role::Name), p.op.to_string().into(), when]
+        })
         .collect();
-    table(&["ID", "FROM", "WHAT", "WHEN"], &cells)
+    table(style, &["ID", "FROM", "WHAT", "WHEN"], &cells)
 }
 
 pub fn approve(id: u64) -> Result<()> {
@@ -921,6 +926,17 @@ pub(crate) fn call<T: DeserializeOwned>(conn: &mut Conn, method: &str, params: V
         bail!("{}", e.message);
     }
     serde_json::from_value(r.result.unwrap_or(Value::Null)).with_context(|| format!("unexpected {method} answer"))
+}
+
+fn styled_cells(r: MachineRow) -> [Cell; 7] {
+    let state = match (r.state, &r.behind) {
+        (LinkState::Connected, None) => Role::Ok,
+        (LinkState::Connected, Some(_)) | (LinkState::Unreachable, _) => Role::Warn,
+        (LinkState::Connecting, _) => Role::Note,
+        (LinkState::Idle, _) => Role::Dim,
+    };
+    let [name, target, roots, agent, link, version, room] = cells(r);
+    [Cell::new(name, Role::Name), target.into(), roots.into(), agent.into(), Cell::new(link, state), version.into(), room.into()]
 }
 
 fn cells(r: MachineRow) -> [String; 7] {
@@ -1038,9 +1054,9 @@ mod tests {
     #[test]
     fn pending_lists_id_from_what_and_when() {
         use crate::serve::fleet::proposals::Change;
-        assert_eq!(pending_text(&[], 0), "no pending proposals\n");
+        assert_eq!(pending_text(Style::plain(), &[], 0), "no pending proposals\n");
         let p = Proposal { id: 3, from: "box".into(), op: Change::Revoke { name: "pi".into() }, at: 1_000 };
-        let text = pending_text(&[p], 1_000 + 120);
+        let text = pending_text(Style::plain(), &[p], 1_000 + 120);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[0].starts_with("ID") && lines[0].contains("FROM") && lines[0].contains("WHAT") && lines[0].contains("WHEN"), "{text}");
         assert!(lines[1].contains("box") && lines[1].contains("remove pi from the fleet") && lines[1].trim_end().ends_with("2m"), "{text}");

@@ -8,7 +8,7 @@ looks.
 Code: `src/ask/mod.rs` (`select`, `review`, `multi`, `Answer`, `Key`,
 `Frame`, `Widget`, `Raw`, `interactive`, `visible`, `window`, `summary`,
 `checked_labels`, `plain_select`, `parse_plain`, `plain_multi`,
-`parse_plain_multi`), `src/ask/style.rs` (`enabled`, `Style`, `Role`),
+`parse_plain_multi`), `src/style.rs` (`Style`, `Role`),
 `src/ask/select.rs` (`Select`, `Choice`, `Outcome`),
 `src/ask/multi.rs` (`Multi`, `Outcome`),
 `src/ask/fold.rs` (`Fold`, `Node`, `PREVIEW`), `src/ask/review.rs`
@@ -90,13 +90,10 @@ the add.
 
 ## Styling
 
-`style::enabled` gates color on stderr: it is a TTY, `NO_COLOR` is
-unset and `TERM` isn't `dumb`. `src/render.rs` is the stdout
-counterpart for tables. Renders take a `Style { on }` decided once
-(`Style::detect`), so tests render with `Style::plain()` and compare
-text. Text is styled by `Role`: `Heading` and `Name` bold, `Danger`
-bold red, `Warn` yellow, `Note` cyan, `Ok` and `Added` green, `Removed`
-red, `Dim`, and `Accent` (cyan) for the cursor and the picked answer.
+Prompts use the CLI's colour scheme
+([decisions](decisions.md#colour-output)) decided for stderr
+(`Style::stderr`), so tests render with `Style::plain()` and compare
+text.
 
 `Style::lines` styles text by prefix: lines starting with `warning:` in
 yellow, `note:` in cyan, line endings kept. `login`'s `styled` delegates

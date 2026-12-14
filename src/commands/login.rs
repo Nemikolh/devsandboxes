@@ -108,7 +108,7 @@ impl Term for Stdio {
     }
 
     fn show(&mut self, text: &str) {
-        eprint!("{}", styled(text, Style::detect()));
+        eprint!("{}", styled(text, Style::stderr()));
     }
 
     fn choose(&mut self, question: &str, choices: &[Choice], default: usize) -> Result<Answer> {
@@ -122,7 +122,7 @@ impl Term for Stdio {
     fn secret(&mut self, prompt: &str) -> Result<Secret> {
         let mut text = String::new();
         if self.tty() {
-            let style = Style::detect();
+            let style = Style::stderr();
             eprint!("{} {}: ", style.accent("?"), style.heading(prompt));
             std::io::stderr().flush()?;
             let _echo = EchoOff::new()?;
@@ -191,7 +191,7 @@ pub fn login(args: Args) -> Result<()> {
     let profile = login_profile(existing.as_ref(), &args.profiles);
     let mut flows = Flows::host(profile, &mut Stdio);
     let done = login_at(&data, &args, claims, &mut Stdio, &mut flows)?;
-    println!("{}", crate::render::green(&done));
+    println!("{}", crate::style::Style::stdout().ok(&done));
     Ok(())
 }
 

@@ -92,9 +92,10 @@ is frozen: no new work on it.
 - **instances** (caches): pnpm hardlinks. The store and `node_modules` sit
   on different mounts, so pnpm copies every package into `node_modules`.
   Linking needs both on one mount. → `config::known_cache`
-- **cli**: styled report output (`ls`, `inbox ls`, `status`) like the
-  prompts' (`ask::style`); `render.rs` colors tables on stdout today.
-  → [cli prompts](architecture/cli-prompts.md)
+- **cli**: colour (`style::Role`) covers the tables, `access ls` and the
+  prompts; other commands' report text, the `warning:`/`note:`/`error:`
+  prefixes on stderr and the daemon's verbs' output aren't coloured yet.
+  → [colour output](architecture/decisions.md#colour-output)
 - **credentials**: GitHub App installation tokens (`as = "app"`,
   `login github --app`, delegated to workers): most users
   work in orgs where they can't install an app, so a narrow fine-grained

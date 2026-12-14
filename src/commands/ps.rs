@@ -21,7 +21,8 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::commands::Envelope;
-use crate::render::{humanize_secs, table};
+use crate::render::{humanize_secs, table, Cell};
+use crate::style::{Role, Style};
 use crate::snapshot::{collect_from, ContainerStatus, Depth, InstanceRow, PhaseRow, RuntimeView, Snapshot};
 #[cfg(unix)]
 use crate::serve::{
@@ -48,7 +49,7 @@ pub fn ps(dir: &Path, all: bool, json: bool) -> Result<()> {
             eprintln!("warning: {e}");
         }
     }
-    print!("{}", render(snapshot, &[], all, json)?);
+    print!("{}", render(Style::stdout(), snapshot, &[], all, json)?);
     Ok(())
 }
 
@@ -93,7 +94,7 @@ fn show_push(mut params: Value, all: bool, json: bool) -> Result<()> {
     for line in machine_warnings(&machines) {
         eprintln!("{line}");
     }
-    print!("{}", render(snapshot, &machines, all, json)?);
+    print!("{}", render(Style::stdout(), snapshot, &machines, all, json)?);
     Ok(())
 }
 
@@ -204,13 +205,13 @@ fn no_machines(machines: &&[Value]) -> bool {
     machines.is_empty()
 }
 
-pub(crate) fn render(mut snapshot: Snapshot, machines: &[Value], all: bool, json: bool) -> Result<String> {
+pub(crate) fn render(style: Style, mut snapshot: Snapshot, machines: &[Value], all: bool, json: bool) -> Result<String> {
     snapshot.instances = rows(std::mem::take(&mut snapshot.instances), all);
     if json {
         let out = serde_json::to_string_pretty(&Envelope::new(Listed { snapshot: &snapshot, machines })).context("serialize ps")?;
         return Ok(format!("{out}\n"));
     }
-    Ok(table_of(&snapshot.instances, !machines.is_empty()))
+    Ok(table_of(style, &snapshot.instances, !machines.is_empty()))
 }
 
 pub(crate) fn rows(mut rows: Vec<InstanceRow>, all: bool) -> Vec<InstanceRow> {
@@ -219,7 +220,7 @@ pub(crate) fn rows(mut rows: Vec<InstanceRow>, all: bool) -> Vec<InstanceRow> {
     rows
 }
 
-fn table_of(rows: &[InstanceRow], machines: bool) -> String {
+fn table_of(style: Style, rows: &[InstanceRow], machines: bool) -> String {
     let profiles = rows.iter().any(|r| r.profile.is_some());
     let mut headers = vec!["NAME", "SANDBOX", "STATUS", "UPTIME", "CPU", "MEM"];
     if profiles {
@@ -228,32 +229,42 @@ fn table_of(rows: &[InstanceRow], machines: bool) -> String {
     if machines {
         headers.push("MACHINE");
     }
-    let dash = || "-".to_string();
-    let cells: Vec<Vec<String>> = rows
+    let dash = || Cell::new("-", Role::Dim);
+    let cells: Vec<Vec<Cell>> = rows
         .iter()
         .map(|r| {
             let status = r.status_label();
-            let status = if r.done { format!("{status} (done)") } else { status.to_string() };
+            let status = Cell::new(if r.done { format!("{status} (done)") } else { status.to_string() }, status_role(r));
             let uptime = match r.status {
-                ContainerStatus::Running(_) => humanize_secs(r.uptime_secs),
+                ContainerStatus::Running(_) => humanize_secs(r.uptime_secs).into(),
                 _ => dash(),
             };
-            let mut row =
-                vec![r.name.clone(), r.sandbox.clone(), status, uptime, r.cpu.clone().unwrap_or_else(dash), r.mem.clone().unwrap_or_else(dash)];
+            let opt = |v: &Option<String>| v.as_deref().map_or_else(dash, Cell::from);
+            let mut row = vec![Cell::new(r.name.as_str(), Role::Name), r.sandbox.as_str().into(), status, uptime, opt(&r.cpu), opt(&r.mem)];
             if profiles {
                 row.push(match (&r.profile, r.profile_disallowed) {
-                    (Some(p), true) => format!("{p} (not allowed)"),
-                    (Some(p), false) => p.clone(),
-                    (None, _) => String::new(),
+                    (Some(p), true) => Cell::new(format!("{p} (not allowed)"), Role::Warn),
+                    (Some(p), false) => p.as_str().into(),
+                    (None, _) => "".into(),
                 });
             }
             if machines {
-                row.push(r.machine.clone().unwrap_or_else(|| LOCAL_MACHINE.to_string()));
+                row.push(r.machine.as_deref().unwrap_or(LOCAL_MACHINE).into());
             }
             row
         })
         .collect();
-    table(&headers, &cells).lines().map(|l| format!("{}\n", l.trim_end())).collect()
+    table(style, &headers, &cells).lines().map(|l| format!("{}\n", l.trim_end())).collect()
+}
+
+fn status_role(r: &InstanceRow) -> Role {
+    match (&r.phase, &r.status) {
+        (Some(PhaseRow::Failed { .. }), _) => Role::Danger,
+        (Some(PhaseRow::InFlight { .. }), _) => Role::Note,
+        (None, ContainerStatus::Running(_)) => Role::Ok,
+        (None, ContainerStatus::Missing) => Role::Warn,
+        (None, ContainerStatus::Exited(_) | ContainerStatus::Unknown) => Role::Dim,
+    }
 }
 
 #[cfg(test)]
@@ -337,7 +348,7 @@ mod tests {
         let mut building = row("b", ContainerStatus::Missing);
         building.phase = Some(PhaseRow::InFlight { step: "building".into() });
         let stopped = row("c", ContainerStatus::Exited("Exited (0)".into()));
-        let out = render(snapshot(vec![done, building, stopped]), &[], true, false).unwrap();
+        let out = render(Style::plain(), snapshot(vec![done, building, stopped]), &[], true, false).unwrap();
         assert_eq!(
             out,
             "NAME  SANDBOX  STATUS          UPTIME  CPU   MEM\n\
@@ -356,7 +367,7 @@ mod tests {
         b.profile_disallowed = true;
         b.machine = Some("lap".into());
         let c = up("c");
-        let out = render(snapshot(vec![a, b, c.clone()]), &[serde_json::json!({"name": "lap"})], false, false).unwrap();
+        let out = render(Style::plain(), snapshot(vec![a, b, c.clone()]), &[serde_json::json!({"name": "lap"})], false, false).unwrap();
         assert_eq!(
             out,
             "NAME  SANDBOX  STATUS   UPTIME  CPU  MEM  PROFILE             MACHINE\n\
@@ -364,24 +375,24 @@ mod tests {
              c     web      running  2h05m   -    -                        @\n\
              b     web      running  2h05m   -    -    work (not allowed)  lap\n"
         );
-        let out = render(snapshot(vec![c.clone()]), &[], false, false).unwrap();
+        let out = render(Style::plain(), snapshot(vec![c.clone()]), &[], false, false).unwrap();
         assert_eq!(out, "NAME  SANDBOX  STATUS   UPTIME  CPU  MEM\nc     web      running  2h05m   -    -\n");
         let mut p = c;
         p.profile = Some("home".into());
-        let out = render(snapshot(vec![p, up("d")]), &[], false, false).unwrap();
+        let out = render(Style::plain(), snapshot(vec![p, up("d")]), &[], false, false).unwrap();
         assert!(out.lines().all(|l| l == l.trim_end()), "no trailing padding: {out:?}");
     }
 
     #[test]
     fn json_is_the_snapshot_envelope_with_the_shown_instances() {
         let rows = vec![up("up"), row("gone", ContainerStatus::Missing)];
-        let json: serde_json::Value = serde_json::from_str(&render(snapshot(rows.clone()), &[], false, true).unwrap()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&render(Style::plain(), snapshot(rows.clone()), &[], false, true).unwrap()).unwrap();
         assert_eq!(json["schema"], 1);
         let names: Vec<&str> = json["data"]["instances"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["up"]);
         assert_eq!(json["data"]["instances"][0]["status"], serde_json::json!({"state": "running", "text": "Up 2 hours"}));
         assert!(json["data"].get("collected_at").is_none());
-        let json: serde_json::Value = serde_json::from_str(&render(snapshot(rows.clone()), &[], true, true).unwrap()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&render(Style::plain(), snapshot(rows.clone()), &[], true, true).unwrap()).unwrap();
         assert_eq!(json["data"]["instances"][0]["status"], serde_json::json!({"state": "missing"}), "sorted by name");
         assert_eq!(json["data"]["depth"], "full");
         assert!(json["data"].get("machines").is_none(), "no machines: none");
@@ -534,11 +545,11 @@ mod tests {
             let machines = params.as_object_mut().unwrap().remove("machines").unwrap();
             let machines = machines.as_array().unwrap();
             let list: crate::serve::api::InstancesList = serde_json::from_value(params).unwrap();
-            let out = render(list.snapshot.clone(), machines, true, true).unwrap();
+            let out = render(Style::plain(), list.snapshot.clone(), machines, true, true).unwrap();
             let json: Value = serde_json::from_str(&out).unwrap();
             assert_eq!(json["data"]["machines"][0]["name"], "box");
             crate::serve::dts::assert_matches("PsSnapshot", &json["data"]);
-            assert!(render(list.snapshot, machines, true, false).unwrap().starts_with("NAME  SANDBOX  STATUS  UPTIME  CPU  MEM  MACHINE"));
+            assert!(render(Style::plain(), list.snapshot, machines, true, false).unwrap().starts_with("NAME  SANDBOX  STATUS  UPTIME  CPU  MEM  MACHINE"));
         }
     }
 }

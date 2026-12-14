@@ -31,7 +31,8 @@ use anyhow::{bail, Context, Result};
 use super::{container_drifted, subnet};
 use crate::commands::Envelope;
 use crate::config::{build_hash, short_hash, Build, Config, ResolvedService, ServiceScope};
-use crate::render::{bold_cyan, dim, green, magenta, yellow};
+use crate::render::Cell;
+use crate::style::{Role, Style};
 use crate::runtime::{backend, Backend, ServiceEndpoint, NAME_PREFIX};
 use crate::state::{PhaseView, State};
 
@@ -664,11 +665,11 @@ pub fn ls(dir: &Path, json: bool) -> Result<()> {
             eprintln!("{err}");
         }
     }
-    print!("{}", ls_render(&rows, json, &crate::config::display_path(dir))?);
+    print!("{}", ls_render(Style::stdout(), &rows, json, &crate::config::display_path(dir))?);
     Ok(())
 }
 
-pub(crate) fn ls_render(rows: &[crate::snapshot::ServiceRow], json: bool, config_file: &Path) -> Result<String> {
+pub(crate) fn ls_render(style: Style, rows: &[crate::snapshot::ServiceRow], json: bool, config_file: &Path) -> Result<String> {
     if json {
         let out = serde_json::to_string_pretty(&Envelope::new(rows)).context("serialize services")?;
         return Ok(format!("{out}\n"));
@@ -677,53 +678,30 @@ pub(crate) fn ls_render(rows: &[crate::snapshot::ServiceRow], json: bool, config
         return Ok(format!("no services defined in {}\n", config_file.display()));
     }
 
-    let mut plain: Vec<[String; 6]> = Vec::with_capacity(rows.len());
-    let mut colored: Vec<[String; 6]> = Vec::with_capacity(rows.len());
-
-    for row in rows {
-        let ports = if row.ports.is_empty() { None } else { Some(row.ports.join(", ")) };
-        let used_by = if row.used_by.is_empty() { None } else { Some(row.used_by.join(", ")) };
-        let status = ls_status_cell(&row.containers);
-
-        plain.push([
-            row.name.clone(),
-            row.scope.to_string(),
-            row.source.clone(),
-            ports.clone().unwrap_or_else(|| "-".to_string()),
-            used_by.clone().unwrap_or_else(|| "-".to_string()),
-            status.clone(),
-        ]);
-        colored.push([
-            bold_cyan(&row.name),
-            row.scope.to_string(),
-            ls_color_source(&row.source),
-            match ports {
-                Some(p) => magenta(&p),
-                None => dim("-"),
-            },
-            match used_by {
-                Some(u) => u,
-                None => dim("-"),
-            },
-            ls_color_status(&status),
-        ]);
-    }
-
-    let widths = ls_column_widths(&LS_HEADERS, &plain);
-    let mut out = ls_format_row(&LS_HEADERS.map(|h| dim(h)), &LS_HEADERS.map(str::to_string), &widths);
-    for (colored_row, plain_row) in colored.iter().zip(&plain) {
-        out.push_str(&ls_format_row(colored_row, plain_row, &widths));
-    }
-    Ok(out)
+    let opt = |v: &[String]| if v.is_empty() { Cell::new("-", Role::Dim) } else { Cell::from(v.join(", ")) };
+    let cells: Vec<[Cell; 6]> = rows
+        .iter()
+        .map(|row| {
+            [
+                Cell::new(row.name.as_str(), Role::Name),
+                row.scope.to_string().into(),
+                row.source.as_str().into(),
+                opt(&row.ports),
+                opt(&row.used_by),
+                ls_status_cell(&row.containers),
+            ]
+        })
+        .collect();
+    Ok(crate::render::table(style, &LS_HEADERS, &cells))
 }
 
-fn ls_status_cell(containers: &[(String, crate::snapshot::ContainerStatus)]) -> String {
+fn ls_status_cell(containers: &[(String, crate::snapshot::ContainerStatus)]) -> Cell {
     use crate::snapshot::ContainerStatus;
     if containers.is_empty() {
-        return "-".to_string();
+        return Cell::new("-", Role::Dim);
     }
     if containers.iter().all(|(_, s)| matches!(s, ContainerStatus::Missing)) {
-        return "missing".to_string();
+        return Cell::new("missing", Role::Warn);
     }
     let running = containers
         .iter()
@@ -731,56 +709,12 @@ fn ls_status_cell(containers: &[(String, crate::snapshot::ContainerStatus)]) -> 
         .count();
     let total = containers.len();
     if running == total {
-        "running".to_string()
+        Cell::new("running", Role::Ok)
     } else if running == 0 {
-        "stopped".to_string()
+        Cell::new("stopped", Role::Dim)
     } else {
-        format!("{running}/{total} running")
+        Cell::new(format!("{running}/{total} running"), Role::Warn)
     }
-}
-
-fn ls_color_source(source: &str) -> String {
-    if source.starts_with("image ") {
-        green(source)
-    } else if source.starts_with("dockerfile ") {
-        yellow(source)
-    } else {
-        source.to_string()
-    }
-}
-
-fn ls_color_status(status: &str) -> String {
-    match status {
-        "running" => green(status),
-        "-" | "missing" => dim(status),
-        _ => yellow(status),
-    }
-}
-
-fn ls_column_widths(headers: &[&str; 6], rows: &[[String; 6]]) -> [usize; 6] {
-    let mut widths = headers.map(str::len);
-    for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            widths[i] = widths[i].max(cell.len());
-        }
-    }
-    widths
-}
-
-fn ls_format_row(colored: &[String; 6], plain: &[String; 6], widths: &[usize; 6]) -> String {
-    let mut out = String::new();
-    for i in 0..6 {
-        if i > 0 {
-            out.push_str("  ");
-        }
-        out.push_str(&colored[i]);
-        if i < 5 {
-            let pad = widths[i] - plain[i].len();
-            out.extend(std::iter::repeat(' ').take(pad));
-        }
-    }
-    out.push('\n');
-    out
 }
 
 fn gc_shell_history(dir: &Path, state: &State, force: bool) -> Result<()> {
@@ -1000,14 +934,14 @@ mod tests {
         let down = |n: &str| (n.to_string(), Exited("Exited".into()));
         let gone = |n: &str| (n.to_string(), Missing);
 
-        assert_eq!(ls_status_cell(&[]), "-");
-        assert_eq!(ls_status_cell(&[up("a")]), "running");
-        assert_eq!(ls_status_cell(&[down("a")]), "stopped");
-        assert_eq!(ls_status_cell(&[gone("a")]), "missing");
-        assert_eq!(ls_status_cell(&[gone("a"), gone("b")]), "missing");
-        assert_eq!(ls_status_cell(&[up("a"), up("b")]), "running");
-        assert_eq!(ls_status_cell(&[up("a"), down("b")]), "1/2 running");
-        assert_eq!(ls_status_cell(&[up("a"), gone("b"), down("c")]), "1/3 running");
+        assert_eq!(ls_status_cell(&[]).text, "-");
+        assert_eq!(ls_status_cell(&[up("a")]).text, "running");
+        assert_eq!(ls_status_cell(&[down("a")]).text, "stopped");
+        assert_eq!(ls_status_cell(&[gone("a")]).text, "missing");
+        assert_eq!(ls_status_cell(&[gone("a"), gone("b")]).text, "missing");
+        assert_eq!(ls_status_cell(&[up("a"), up("b")]).text, "running");
+        assert_eq!(ls_status_cell(&[up("a"), down("b")]).text, "1/2 running");
+        assert_eq!(ls_status_cell(&[up("a"), gone("b"), down("c")]).text, "1/3 running");
     }
 
     #[test]

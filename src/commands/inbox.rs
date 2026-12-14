@@ -23,7 +23,8 @@ use serde_json::Value;
 use crate::commands::Envelope;
 use crate::inbox::wire::{self, Addr, ApiError, BlockView, FeedItemView, QuestionView, ThreadDetail, ThreadSummary};
 use crate::inbox::{Inbox, Op, View, ops, store};
-use crate::render::table;
+use crate::render::{table, Cell};
+use crate::style::{Role, Style};
 use crate::state::State;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +84,7 @@ pub fn ls(view: &str, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&Envelope::new(rows)).context("serialize inbox ls")?);
         return Ok(());
     }
-    print!("{}", ls_table(&rows, now(), crate::inbox::clock::local_utc_offset()));
+    print!("{}", ls_table(Style::stdout(), &rows, now(), crate::inbox::clock::local_utc_offset()));
     Ok(())
 }
 
@@ -125,21 +126,31 @@ fn truncate(s: &str, max: usize) -> String {
     out
 }
 
-fn ls_table(rows: &[ThreadSummary], now: u64, utc_offset: i64) -> String {
-    let cells: Vec<[String; 6]> = rows
+fn ls_table(style: Style, rows: &[ThreadSummary], now: u64, utc_offset: i64) -> String {
+    let cells: Vec<[Cell; 6]> = rows
         .iter()
         .map(|t| {
             [
-                t.id.to_string(),
-                chip(t),
-                t.owner_name.clone(),
-                t.key.clone().unwrap_or_else(|| "-".into()),
-                truncate(&t.title, TITLE_WIDTH),
-                crate::inbox::clock::short_age(t.changed_at, now, utc_offset),
+                t.id.to_string().into(),
+                Cell::new(chip(t), chip_role(t)),
+                Cell::new(t.owner_name.as_str(), Role::Name),
+                t.key.as_deref().map_or_else(|| Cell::new("-", Role::Dim), Cell::from),
+                truncate(&t.title, TITLE_WIDTH).into(),
+                Cell::new(crate::inbox::clock::short_age(t.changed_at, now, utc_offset), Role::Dim),
             ]
         })
         .collect();
-    table(&LS_HEADERS, &cells)
+    table(style, &LS_HEADERS, &cells)
+}
+
+fn chip_role(t: &ThreadSummary) -> Role {
+    match (t.archived, t.state, t.level) {
+        (true, ..) => Role::Dim,
+        (_, Some("needs-you"), _) | (_, None, Some("warn")) => Role::Warn,
+        (_, None, Some("error")) => Role::Danger,
+        (_, Some("done"), _) => Role::Dim,
+        _ => Role::Plain,
+    }
 }
 
 fn render_detail(d: &ThreadDetail, now: u64, utc_offset: i64) -> String {
@@ -664,7 +675,7 @@ mod tests {
         let record = Record { level: Level::Warn, key: None, link: None, msg: "a very long notification ".repeat(4), at: 5 };
         store::update_at(&path, |i| i.push("w-id".into(), "w".into(), record, true)).unwrap();
         let rows = wire::summaries(&ops::load(&path).unwrap(), View::All);
-        let out = ls_table(&rows, 10 + 120, 0);
+        let out = ls_table(Style::plain(), &rows, 10 + 120, 0);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 3, "{out}");
         assert!(lines[0].starts_with("ID  STATE"), "{out}");

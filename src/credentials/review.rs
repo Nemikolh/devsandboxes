@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
 use crate::ask::Node;
-use crate::ask::style::Role;
+use crate::style::Role;
 
 const FIELDS_READ_ON_THEIR_OWN: &[&str] = &["upstreams", "mode", "scopes", "never", "login"];
 

@@ -5,7 +5,7 @@
 
 use super::fold::{Fold, Node};
 use super::select::{Outcome, Select};
-use super::style::Style;
+use crate::style::Style;
 use super::{Frame, Key};
 
 #[derive(Clone, Debug)]

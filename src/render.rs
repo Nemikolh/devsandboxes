@@ -1,41 +1,31 @@
-//! Small ANSI styling helpers, gated on stdout being a terminal with `NO_COLOR`
-//! unset. When color is disabled every helper returns its input unchanged, so
-//! callers can wrap text unconditionally. The JSON line classification and
-//! `humanize_secs` are shared by the dashboard and the CLI so both render
-//! alike.
+//! The CLI's tables (cells styled by [`Role`], aligned on their plain text).
+//! The JSON line classification and `humanize_secs` are shared by the
+//! dashboard and the CLI so both render alike.
 
-use std::io::IsTerminal;
+use crate::style::{Role, Style};
 
-pub fn color_enabled() -> bool {
-    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub text: String,
+    pub role: Role,
 }
 
-pub fn paint(text: &str, code: &str) -> String {
-    if color_enabled() {
-        format!("\x1b[{code}m{text}\x1b[0m")
-    } else {
-        text.to_string()
+impl Cell {
+    pub fn new(text: impl Into<String>, role: Role) -> Cell {
+        Cell { text: text.into(), role }
     }
 }
 
-pub fn bold_cyan(text: &str) -> String {
-    paint(text, "1;36")
+impl From<String> for Cell {
+    fn from(text: String) -> Cell {
+        Cell::new(text, Role::Plain)
+    }
 }
 
-pub fn green(text: &str) -> String {
-    paint(text, "32")
-}
-
-pub fn yellow(text: &str) -> String {
-    paint(text, "33")
-}
-
-pub fn magenta(text: &str) -> String {
-    paint(text, "35")
-}
-
-pub fn dim(text: &str) -> String {
-    paint(text, "2")
+impl From<&str> for Cell {
+    fn from(text: &str) -> Cell {
+        Cell::new(text, Role::Plain)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,24 +63,26 @@ pub fn humanize_secs(secs: u64) -> String {
     }
 }
 
-pub fn table<R: AsRef<[String]>>(headers: &[&str], rows: &[R]) -> String {
+pub fn table<R: AsRef<[Cell]>>(style: Style, headers: &[&str], rows: &[R]) -> String {
     let n = headers.len();
     let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
     for row in rows {
         for (i, cell) in row.as_ref().iter().enumerate() {
-            widths[i] = widths[i].max(cell.len());
+            widths[i] = widths[i].max(cell.text.len());
         }
     }
-    let header_row: Vec<String> = headers.iter().map(|h| h.to_string()).collect();
+    let header_row: Vec<Cell> = headers.iter().map(|h| Cell::new(*h, Role::Dim)).collect();
     let mut out = String::new();
     for row in std::iter::once(header_row.as_slice()).chain(rows.iter().map(AsRef::as_ref)) {
         for (i, cell) in row.iter().enumerate() {
             if i > 0 {
                 out.push_str("  ");
             }
-            out.push_str(cell);
+            if !cell.text.is_empty() {
+                out.push_str(&style.paint(cell.role, &cell.text));
+            }
             if i + 1 < n {
-                out.extend(std::iter::repeat(' ').take(widths[i] - cell.len()));
+                out.extend(std::iter::repeat(' ').take(widths[i] - cell.text.len()));
             }
         }
         out.push('\n');
@@ -123,14 +115,24 @@ mod tests {
     #[test]
     fn table_aligns_and_never_pads_last_column() {
         let rows = vec![
-            ["devsandbox-repo".to_string(), "node:22".to_string(), "Up 3 minutes".to_string()],
-            ["devsandbox-x".to_string(), "alpine".to_string(), "running".to_string()],
+            [Cell::from("devsandbox-repo"), "node:22".into(), "Up 3 minutes".into()],
+            ["devsandbox-x".into(), "alpine".into(), "running".into()],
         ];
         assert_eq!(
-            table(&["NAME", "IMAGE", "STATUS"], &rows),
+            table(Style::plain(), &["NAME", "IMAGE", "STATUS"], &rows),
             "NAME             IMAGE    STATUS\n\
              devsandbox-repo  node:22  Up 3 minutes\n\
              devsandbox-x     alpine   running\n"
+        );
+    }
+
+    #[test]
+    fn styled_cells_pad_by_their_plain_text_and_empty_ones_stay_bare() {
+        let rows = vec![[Cell::new("web", Role::Name), Cell::new("ok", Role::Ok), Cell::from("")]];
+        assert_eq!(
+            table(Style { on: true }, &["NAME", "S", "X"], &rows),
+            "\x1b[2mNAME\x1b[0m  \x1b[2mS\x1b[0m   \x1b[2mX\x1b[0m\n\
+             \x1b[1;36mweb\x1b[0m   \x1b[32mok\x1b[0m  \n"
         );
     }
 }

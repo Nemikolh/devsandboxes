@@ -170,7 +170,7 @@ pub(crate) fn run(dir: &Path, verb: CliVerb, fed: &Fed) -> Result<Done> {
         offer_example: &mut || crate::commands::run::offer_example_config(&root),
         ask: &mut |question, choices, default| crate::ask::select(question, choices, default),
         say: &mut |text| eprintln!("{text}"),
-        style: crate::ask::Style::detect(),
+        style: crate::ask::Style::stderr(),
     };
     let mut conn = match endpoint::socket_dir().and_then(|socket| client::connect(&socket, "cli")) {
         Ok(conn) => conn,

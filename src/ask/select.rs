@@ -5,7 +5,7 @@
 //! as its hotkey.
 
 use super::Key;
-use super::style::Style;
+use crate::style::Style;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {

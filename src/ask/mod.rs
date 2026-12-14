@@ -10,7 +10,6 @@ pub mod fold;
 pub mod multi;
 pub mod review;
 pub mod select;
-pub mod style;
 
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -24,7 +23,7 @@ pub use fold::Node;
 pub use multi::Multi;
 pub use review::Review;
 pub use select::{Choice, Outcome, Select};
-pub use style::Style;
+pub use crate::style::Style;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -104,7 +103,7 @@ impl Widget for Multi {
 }
 
 pub fn select(question: &str, choices: &[Choice], default: usize) -> Result<Answer> {
-    let style = Style::detect();
+    let style = Style::stderr();
     let mut widget = Select::new(question, choices.to_vec(), default);
     match interactive(&mut widget, style)? {
         Some(outcome) => {
@@ -116,7 +115,7 @@ pub fn select(question: &str, choices: &[Choice], default: usize) -> Result<Answ
 }
 
 pub fn review(tree: Vec<Node>, question: &str, choices: &[Choice], default: usize) -> Result<Answer> {
-    let style = Style::detect();
+    let style = Style::stderr();
     let mut widget = Review::new(tree, Select::new(question, choices.to_vec(), default));
     match interactive(&mut widget, style)? {
         Some(outcome) => {
@@ -136,7 +135,7 @@ pub fn review(tree: Vec<Node>, question: &str, choices: &[Choice], default: usiz
 }
 
 pub fn multi(question: &str, choices: &[Choice], checked: &[bool]) -> Result<Option<Vec<usize>>> {
-    let style = Style::detect();
+    let style = Style::stderr();
     let mut widget = Multi::new(question, choices.to_vec(), checked);
     let picked = match interactive(&mut widget, style)? {
         Some(multi::Outcome::Done(picked)) => Some(picked),

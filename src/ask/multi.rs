@@ -4,7 +4,7 @@
 
 use super::Key;
 use super::select::{Choice, choice_text, question_line};
-use super::style::Style;
+use crate::style::Style;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {

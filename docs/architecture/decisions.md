@@ -1,7 +1,7 @@
 # Cross-cutting decisions
 
 The rules that shape the whole tool — state, security, config merging,
-runtimes, machine-readable output, comments and these docs — each with why and what was rejected.
+runtimes, machine-readable and coloured output, comments and these docs — each with why and what was rejected.
 
 ## Files are the truth
 
@@ -122,6 +122,24 @@ saved handle, so every child and stray `println!` lands on stderr.
   (misses the next one added). `capture` must run before any child is
   spawned.
 - Code: `commands::Envelope`, `commands::SCHEMA`, `json_stdout::JsonStdout::capture`
+
+## Colour output
+
+The CLI has one colour scheme: text is painted by meaning (`style::Role`),
+never by colour, and every report, table and prompt goes through it. Each
+stream decides for itself, first match wins: `--color always|never`,
+`DEVSANDBOX_NO_COLOR`, `DEVSANDBOX_FORCE_COLOR`, `NO_COLOR`, `FORCE_COLOR`,
+then a TTY whose `TERM` isn't `dumb`. Renders take the decided `Style`, so
+tests compare plain text. `--json` is never coloured.
+
+- Why: per-command colour picks drifted (the same state green in one table,
+  yellow in another); stdout may be piped while stderr is a terminal; the
+  flag and the `DEVSANDBOX_` pair must beat a `NO_COLOR` or `FORCE_COLOR`
+  exported for every tool.
+- Rejected: a colour crate (`anstream`, `owo-colors`) for a dozen SGR codes;
+  a cargo-style `DEVSANDBOX_COLOR=auto|always|never` (the pair mirrors the
+  names users already know).
+- Code: `style::Style`, `style::Role`, `render::table`
 
 ## Root config migration
 

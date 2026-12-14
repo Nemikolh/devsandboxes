@@ -620,17 +620,17 @@ pub(crate) mod tests {
         let mut call = |m: &str, p: Value| l.call(m, p);
 
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = calls::per_root(&mut call, &calls::Use::Ls { json: false }, "box", &[pair.k_own.clone()], &mut out, &mut err).unwrap();
+        let code = calls::per_root(&mut call, &calls::Use::Ls { json: false }, "box", &[pair.k_own.clone()], crate::style::Style::plain(), &mut out, &mut err).unwrap();
         assert_eq!(code, 0);
         assert_eq!(String::from_utf8(err).unwrap(), format!("{}\n", cli::banner("box", &pair.k_own)));
         let line = crate::commands::ls::Line { name: "web".into(), source: "image node".into(), folder: None, services: None, extends: None };
-        assert_eq!(String::from_utf8(out).unwrap(), crate::commands::ls::table(&[line]));
+        assert_eq!(String::from_utf8(out).unwrap(), crate::commands::ls::table(crate::style::Style::plain(), &[line]));
         let mut out = Vec::new();
-        calls::named(&mut call, &calls::Use::Done(true), "box", "web-1", &pair.k_own, false, &mut out, &mut Vec::new()).unwrap();
+        calls::named(&mut call, &calls::Use::Done(true), "box", "web-1", &pair.k_own, false, crate::style::Style::plain(), &mut out, &mut Vec::new()).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), format!("{}\n", crate::commands::done::status_line("web-1", true, false)));
         let k_state = std::fs::read_to_string(pair.base.join("k-data/state.toml")).unwrap();
         assert!(k_state.contains("done"), "{k_state}");
-        let e = calls::per_root(&mut call, &calls::Use::Ls { json: false }, "box", &[pair.base.clone()], &mut Vec::new(), &mut Vec::new());
+        let e = calls::per_root(&mut call, &calls::Use::Ls { json: false }, "box", &[pair.base.clone()], crate::style::Style::plain(), &mut Vec::new(), &mut Vec::new());
         let e = e.unwrap_err().to_string();
         assert!(e.starts_with("machine `box`: ") && e.contains("isn't one of this member's roots"), "K's trust refuses what isn't its own: {e}");
 

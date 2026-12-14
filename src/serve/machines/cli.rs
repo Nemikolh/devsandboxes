@@ -552,9 +552,9 @@ pub(crate) fn route(machine: Option<&str>, in_process: bool, machines: &[String]
                     let code = match u {
                         calls::Use::Ps { .. } => {
                             let root = info.root_or_default(None).or_else(|e| info.entry.roots.first().cloned().ok_or(e))?;
-                            calls::listing(call, &u, &m, &root, &mut out)?
+                            calls::listing(call, &u, &m, &root, crate::style::Style::stdout(), &mut out)?
                         }
-                        _ => calls::per_root(call, &u, &m, &info.entry.roots, &mut out, &mut err)?,
+                        _ => calls::per_root(call, &u, &m, &info.entry.roots, crate::style::Style::stdout(), &mut out, &mut err)?,
                     };
                     Ok(Routed::Exit(code))
                 }
@@ -624,7 +624,7 @@ fn resolve_and_route(command: Command, wherever: Where, name: String) -> Result<
         let tty = std::io::stdout().is_terminal();
         let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr());
         let call = &mut |method: &str, params| conn.call(method, params);
-        return Ok(Routed::Exit(calls::named(call, &u, &m, &chosen.name, root, tty, &mut out, &mut err)?));
+        return Ok(Routed::Exit(calls::named(call, &u, &m, &chosen.name, root, tty, crate::style::Style::stdout(), &mut out, &mut err)?));
     }
     let terminal = on_terminal();
     let reserve_255 = matches!(command, Command::Exec { reserve_255: true, .. });

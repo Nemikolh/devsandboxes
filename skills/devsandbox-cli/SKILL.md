@@ -324,8 +324,10 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
     TTY; prints help and exits `2` otherwise. **Not for agents** — it takes over
     the terminal.
 
-All commands colour output only when stdout is a TTY and `NO_COLOR` is unset;
-piped/captured output is always plain text.
+Output is coloured only on a TTY, unless `--color always|never` (global)
+says otherwise; `DEVSANDBOX_NO_COLOR`/`NO_COLOR` turn it off and
+`DEVSANDBOX_FORCE_COLOR`/`FORCE_COLOR` on (the `DEVSANDBOX_` ones win).
+Piped/captured output is plain text unless forced; `--json` never has colour.
 
 ## Machines
 

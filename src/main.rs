@@ -38,6 +38,7 @@ mod runtime;
 mod serve;
 mod snapshot;
 mod state;
+mod style;
 mod updates;
 mod worker_policy;
 #[cfg(test)]
@@ -73,6 +74,12 @@ struct Cli {
     /// (`devsandbox machine ls`); a named one takes `<machine>/<name>` instead
     #[arg(long, global = true, value_name = "MACHINE")]
     machine: Option<String>,
+
+    /// When to colour output: `auto` (on a terminal, unless
+    /// `DEVSANDBOX_NO_COLOR`/`NO_COLOR`), `always` or `never`; under `auto`,
+    /// `DEVSANDBOX_FORCE_COLOR`/`FORCE_COLOR` force it on
+    #[arg(long, global = true, value_name = "WHEN", default_value = "auto")]
+    color: style::Choice,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -1027,6 +1034,7 @@ enum ServiceCommand {
 fn main() -> Result<()> {
     exe::own_build_stamp();
     let cli = Cli::parse();
+    style::set_choice(cli.color);
     #[cfg(unix)]
     if cli.in_process {
         serve::client::set_in_process();

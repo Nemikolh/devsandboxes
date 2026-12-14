@@ -180,11 +180,10 @@ answer is read as a number or hotkey (empty: Refuse).
 `--yes` approves unasked and off a terminal without it the login is
 refused; both print the tree first, the same way.
 
-On stderr, a line starting `warning:` or `note:` has that word in
-yellow or cyan, the token page's URL is bold and `approved claim
-version …` green (`styled`), when stderr is a terminal and `NO_COLOR`
-is unset; the final line on stdout is green under `src/render.rs`'s
-rule.
+On stderr, a line starting `warning:` or `note:` has that word styled,
+the token page's URL is bold and `approved claim version …` styled as
+success (`styled`), as is the final line on stdout, each when its
+stream takes colour ([colour output](../architecture/decisions.md#colour-output)).
 
 Then, in order: a new version's review and the question
 (`approve_or_refuse`); for a new credential with `--broad`, a warning of

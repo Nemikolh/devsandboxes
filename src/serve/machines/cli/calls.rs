@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use crate::serve::api::{ContainerLogs, InstancesList, MAX_LINES, ProfileSet, Renamed};
 use crate::serve::proto::Response;
 use crate::snapshot::{InstanceRow, SandboxRow};
+use crate::style::Style;
 use crate::{Command, ServiceCommand};
 
 pub(crate) type Call<'a> = dyn FnMut(&str, Value) -> Result<Response> + 'a;
@@ -118,7 +119,7 @@ fn container_of(row: Option<&InstanceRow>, name: &str) -> String {
     }
 }
 
-pub(crate) fn named(call: &mut Call, u: &Use, m: &str, name: &str, root: &Path, tty: bool, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
+pub(crate) fn named(call: &mut Call, u: &Use, m: &str, name: &str, root: &Path, tty: bool, style: Style, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     match u {
         Use::Logs { lines } => {
             let container = container_of(row_of(call, m, root, name)?.as_ref(), name);
@@ -144,7 +145,7 @@ pub(crate) fn named(call: &mut Call, u: &Use, m: &str, name: &str, root: &Path, 
         Use::Inspect { json } => {
             let container = container_of(row_of(call, m, root, name)?.as_ref(), name);
             let doc: Value = call_on(call, m, "containers.inspect", json!({ "container": container }))?;
-            writeln!(out, "{}", crate::commands::inspect::render(&doc.to_string(), *json))?;
+            writeln!(out, "{}", crate::commands::inspect::render(style, &doc.to_string(), *json))?;
         }
         Use::Done(done) => {
             let was = row_of(call, m, root, name)?.map(|r| r.done).unwrap_or(!*done);
@@ -237,10 +238,10 @@ pub(crate) fn follow_build_log(
     }
 }
 
-pub(crate) fn listing(call: &mut Call, u: &Use, m: &str, root: &Path, out: &mut dyn Write) -> Result<i32> {
+pub(crate) fn listing(call: &mut Call, u: &Use, m: &str, root: &Path, style: Style, out: &mut dyn Write) -> Result<i32> {
     let Use::Ps { all, json } = u else { bail!("not a listing re-run") };
     let snapshot = list(call, m, root, None)?.snapshot;
-    write!(out, "{}", crate::commands::ps::render(snapshot, &[], *all, *json)?)?;
+    write!(out, "{}", crate::commands::ps::render(style, snapshot, &[], *all, *json)?)?;
     Ok(0)
 }
 
@@ -261,7 +262,7 @@ pub(crate) fn config_roots(at: &Path, list: &InstancesList) -> Vec<PathBuf> {
     roots
 }
 
-pub(crate) fn per_root(call: &mut Call, u: &Use, m: &str, roots: &[PathBuf], out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
+pub(crate) fn per_root(call: &mut Call, u: &Use, m: &str, roots: &[PathBuf], style: Style, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     let json = match u {
         Use::Ls { json } | Use::ServiceLs { json } => *json,
         _ => bail!("not a per-root re-run"),
@@ -285,7 +286,7 @@ pub(crate) fn per_root(call: &mut Call, u: &Use, m: &str, roots: &[PathBuf], out
                     writeln!(err, "{e}")?;
                 }
                 let config = root.join(crate::config::CONFIG_FILE);
-                write!(out, "{}", crate::commands::services::ls_render(&snapshot.services, *json, &config)?)?;
+                write!(out, "{}", crate::commands::services::ls_render(style, &snapshot.services, *json, &config)?)?;
             }
             _ => {
                 let snapshot = list(call, m, root, Some("disk"))?.snapshot;
@@ -293,7 +294,7 @@ pub(crate) fn per_root(call: &mut Call, u: &Use, m: &str, roots: &[PathBuf], out
                     writeln!(out, "{}", crate::commands::ls::render_json(&snapshot.sandboxes)?)?;
                 } else if !snapshot.sandboxes.is_empty() {
                     let lines: Vec<_> = snapshot.sandboxes.iter().map(crate::commands::ls::Line::of_row).collect();
-                    write!(out, "{}", crate::commands::ls::table(&lines))?;
+                    write!(out, "{}", crate::commands::ls::table(style, &lines))?;
                 } else if let Some(e) = snapshot.error.filter(|e| e.contains("config: ")) {
                     bail!("{m}:{}: {e}", root.display());
                 } else {
@@ -392,7 +393,7 @@ mod tests {
     fn run_named(u: Use, name: &str, answer: impl FnMut(&str, &Value) -> Result<Value, (&'static str, String)>) -> (Result<i32>, String, String, Vec<(String, Value)>) {
         let mut f = fake(answer);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let r = named(&mut |m, p| f.call(m, p), &u, "lap", name, Path::new("/f/cfg"), false, &mut out, &mut err);
+        let r = named(&mut |m, p| f.call(m, p), &u, "lap", name, Path::new("/f/cfg"), false, Style::plain(), &mut out, &mut err);
         (r, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap(), f.calls)
     }
 
@@ -418,7 +419,7 @@ mod tests {
         for json in [false, true] {
             let (_, out, _, calls) =
                 run_named(Use::Inspect { json }, "web", |m, _| Ok(if m == "instances.list" { rows() } else { doc.clone() }));
-            assert_eq!(out, format!("{}\n", crate::commands::inspect::render(&doc.to_string(), json)));
+            assert_eq!(out, format!("{}\n", crate::commands::inspect::render(Style::plain(), &doc.to_string(), json)));
             assert_eq!(calls[1].1, json!({"container": "devsandbox-old", "machine": "lap"}));
         }
         let (_, _, _, calls) = run_named(Use::Inspect { json: true }, "x", |m, _| Ok(if m == "instances.list" { rows() } else { json!({}) }));
@@ -599,7 +600,7 @@ mod tests {
     fn run_per_root(u: Use, answer: impl FnMut(&str, &Value) -> Result<Value, (&'static str, String)>) -> (Result<i32>, String, String) {
         let mut f = fake(answer);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let r = per_root(&mut |m, p| f.call(m, p), &u, "lap", &[PathBuf::from("/f")], &mut out, &mut err);
+        let r = per_root(&mut |m, p| f.call(m, p), &u, "lap", &[PathBuf::from("/f")], Style::plain(), &mut out, &mut err);
         (r, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 
@@ -618,7 +619,7 @@ mod tests {
         assert_eq!(err, "==> lap:/f/cfg\n");
         let rows: Vec<crate::snapshot::SandboxRow> = serde_json::from_value(json!(sandboxes())).unwrap();
         let lines: Vec<_> = rows.iter().map(crate::commands::ls::Line::of_row).collect();
-        assert_eq!(out, crate::commands::ls::table(&lines));
+        assert_eq!(out, crate::commands::ls::table(Style::plain(), &lines));
         assert_eq!(
             lines[0],
             crate::commands::ls::Line {
@@ -646,12 +647,12 @@ mod tests {
         let run = |all: bool, json: bool| {
             let mut f = fake(|_: &str, _: &Value| Ok(answer.clone()));
             let mut out = Vec::new();
-            let r = super::listing(&mut |m, p| f.call(m, p), &Use::Ps { all, json }, "lap", Path::new("/f/cfg"), &mut out);
+            let r = super::listing(&mut |m, p| f.call(m, p), &Use::Ps { all, json }, "lap", Path::new("/f/cfg"), Style::plain(), &mut out);
             (r.unwrap(), String::from_utf8(out).unwrap(), f.calls)
         };
         for (all, json) in [(false, false), (true, false), (false, true), (true, true)] {
             let (code, out, calls) = run(all, json);
-            let want = crate::commands::ps::render(list_of(answer.clone()).snapshot, &[], all, json).unwrap();
+            let want = crate::commands::ps::render(Style::plain(), list_of(answer.clone()).snapshot, &[], all, json).unwrap();
             assert_eq!((code, out), (0, want));
             assert_eq!(calls, [("instances.list".into(), json!({"dir": "/f/cfg", "machine": "lap"}))]);
         }
@@ -660,7 +661,7 @@ mod tests {
 
         let denied = "`/x` isn't one of this member's roots (`devsandbox machine roots add <path>` there adds one)";
         let mut f = fake(|_: &str, _: &Value| Err(("denied", denied.into())));
-        let r = super::listing(&mut |m, p| f.call(m, p), &Use::Ps { all: false, json: false }, "lap", Path::new("/x"), &mut Vec::new());
+        let r = super::listing(&mut |m, p| f.call(m, p), &Use::Ps { all: false, json: false }, "lap", Path::new("/x"), Style::plain(), &mut Vec::new());
         assert_eq!(r.unwrap_err().to_string(), format!("machine `lap`: {denied}"), "a trust refusal is the error, naming the machine it's about");
     }
 
@@ -689,11 +690,11 @@ mod tests {
         for json in [false, true] {
             let (r, out, err) = run_per_root(Use::ServiceLs { json }, answer(Some("service `cache`: no image"), services.clone()));
             assert_eq!(r.unwrap(), 0);
-            assert_eq!(out, crate::commands::services::ls_render(&rows, json, config).unwrap());
+            assert_eq!(out, crate::commands::services::ls_render(Style::plain(), &rows, json, config).unwrap());
             assert_eq!(err, "==> lap:/f/cfg\nservice `cache`: no image\n");
         }
         assert_eq!(depths.borrow().last().unwrap(), &(json!("/f/cfg"), json!("listing")));
-        assert!(crate::commands::services::ls_render(&rows, false, config).unwrap().contains("running"));
+        assert!(crate::commands::services::ls_render(Style::plain(), &rows, false, config).unwrap().contains("running"));
 
         let (_, out, err) = run_per_root(Use::ServiceLs { json: false }, answer(None, json!([])));
         assert_eq!((out.as_str(), err.as_str()), ("no services defined in /f/cfg/devsandboxes.toml\n", "==> lap:/f/cfg\n"));

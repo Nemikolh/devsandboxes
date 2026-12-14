@@ -8,7 +8,8 @@
 use anyhow::Result;
 
 use super::resolve_container;
-use crate::render::{classify_json_line, dim, green, JsonLine};
+use crate::render::{classify_json_line, JsonLine};
+use crate::style::{Role, Style};
 use crate::runtime::backend;
 use crate::state::{Instance, State};
 
@@ -27,15 +28,15 @@ pub fn inspect(name: &str, json: bool) -> Result<()> {
             None => crate::commands::run::cgroup::warn_if_outside(&container),
         }
     }
-    println!("{}", render(&raw, json));
+    println!("{}", render(Style::stdout(), &raw, json));
     Ok(())
 }
 
-pub(crate) fn render(raw: &str, json: bool) -> String {
+pub(crate) fn render(style: Style, raw: &str, json: bool) -> String {
     if json {
         return pretty_inspect(raw);
     }
-    pretty_inspect(raw).lines().map(paint_json_line).collect::<Vec<_>>().join("\n")
+    pretty_inspect(raw).lines().map(|l| paint_json_line(style, l)).collect::<Vec<_>>().join("\n")
 }
 
 fn browser_line(info: &Instance) -> String {
@@ -72,12 +73,12 @@ pub fn pretty_inspect(raw: &str) -> String {
     }
 }
 
-fn paint_json_line(line: &str) -> String {
+fn paint_json_line(style: Style, line: &str) -> String {
     match classify_json_line(line) {
-        JsonLine::Structural => dim(line),
+        JsonLine::Structural => style.dim(line),
         JsonLine::KeyValue(split) => {
             let (key, value) = line.split_at(split);
-            format!("{}{value}", green(key))
+            format!("{}{value}", style.paint(Role::Accent, key))
         }
         JsonLine::Plain => line.to_string(),
     }
@@ -98,7 +99,7 @@ mod tests {
     #[test]
     fn json_mode_is_the_backends_document_unpainted() {
         let raw = r#"[{"Id":"abc"}]"#;
-        assert_eq!(render(raw, true), pretty_inspect(raw));
+        assert_eq!(render(Style::plain(), raw, true), pretty_inspect(raw));
     }
 
     #[test]
