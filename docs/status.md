@@ -201,6 +201,9 @@ is frozen: no new work on it.
   rebuilds less. → [explore](plans/explore/crate-split.md)
 - **machines**: k3s-style join tokens as an alternative to ssh first
   contact. → [explore](plans/explore/join-tokens.md)
+- **packages**: packuments kept by the daemon and revalidated upstream,
+  so a new instance's cold install refetches no metadata bodies.
+  → [explore](plans/explore/metadata-cache.md)
 - **machines**: how resilient fleet state should be (single writer,
   opt-in Raft among always-on members, gossip for observed state).
   → [explore](plans/explore/mesh-state.md)
