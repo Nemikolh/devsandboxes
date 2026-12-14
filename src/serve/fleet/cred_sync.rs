@@ -474,8 +474,9 @@ mod tests {
                 let line = cred::read_line(&mut stream, "CRED request").unwrap();
                 let request = Request::parse(&line).unwrap();
                 let state = (request.op == "state").then(|| StateRequest::read(&request, &mut stream).unwrap());
-                let _ = stream.write_all(answer(&request).as_bytes());
+                let answered = answer(&request);
                 into.lock().unwrap().push((request, state));
+                let _ = stream.write_all(answered.as_bytes());
             }
         });
         seen
