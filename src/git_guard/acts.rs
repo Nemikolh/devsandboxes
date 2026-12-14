@@ -118,7 +118,7 @@ fn move_key(ctx: &Ctx, scope: &Scope, file: &Path) -> Result<Option<(String, Str
     let into = moved.as_deref().map(|value| sandbox.move_hooks_path(file, value)).transpose()?;
     replace(&root, rel, kept.as_bytes(), mode).with_context(|| format!("cannot write {}", file.display()))?;
     let Some(value) = moved else { return Ok(None) };
-    let id = crate::broker::asks::fresh_id("G-").map_err(anyhow::Error::msg)?;
+    let id = crate::broker::fresh_id("G-").map_err(anyhow::Error::msg)?;
     let dir = ctx.dir.join(&id);
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let manifest = Manifest {
@@ -168,7 +168,7 @@ fn act(
 ) -> Result<Option<(String, Option<String>)>> {
     let (root, rel) = scope.root_of(&item.path).context("outside the bound paths")?;
     let rel = rel.to_str().context("not a UTF-8 path")?;
-    let id = crate::broker::asks::fresh_id("G-").map_err(anyhow::Error::msg)?;
+    let id = crate::broker::fresh_id("G-").map_err(anyhow::Error::msg)?;
     let dir = ctx.dir.join(&id);
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let moved = match set_aside_item(&root, rel, &dir, ITEM, ctx.budget) {

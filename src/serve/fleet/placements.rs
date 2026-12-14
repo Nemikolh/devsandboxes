@@ -82,7 +82,7 @@ struct Doc {
 }
 
 pub fn fresh_id() -> Result<String> {
-    crate::broker::asks::fresh_id(ID_PREFIX).map_err(anyhow::Error::msg)
+    crate::broker::fresh_id(ID_PREFIX).map_err(anyhow::Error::msg)
 }
 
 pub fn valid_id(id: &str) -> bool {

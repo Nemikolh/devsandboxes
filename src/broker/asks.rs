@@ -44,7 +44,8 @@ use super::refusal::Refusal;
 use crate::credentials::answers::{self, Kind, Remembered};
 use crate::credentials::home::{self, Rule};
 use crate::credentials::open_asks::{self, LateGrant, OpenAsks, OpenRequest};
-use crate::devsbd::control::{self, CROCKFORD, Op, Response, Status};
+use super::fresh_id;
+use crate::devsbd::control::{self, Op, Response, Status};
 
 pub const DEFAULT_HOLD: Duration = Duration::from_secs(120);
 pub const LATE_GRANT: Duration = Duration::from_secs(300);
@@ -810,14 +811,6 @@ pub fn wait_params(req: &control::Request) -> Result<(&str, Duration), String> {
 
 pub fn is_request_id(s: &str) -> bool {
     control::valid_request_id(s)
-}
-
-pub(crate) fn fresh_id(prefix: &str) -> Result<String, String> {
-    let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).map_err(|e| format!("cannot read the OS random source: {e}"))?;
-    let bits = u64::from_le_bytes(bytes);
-    let chars: String = (0..12).map(|i| CROCKFORD[((bits >> (i * 5)) & 31) as usize] as char).collect();
-    Ok(format!("{prefix}{chars}"))
 }
 
 #[cfg(test)]

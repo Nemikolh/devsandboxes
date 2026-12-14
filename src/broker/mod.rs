@@ -97,6 +97,8 @@ pub mod websocket;
 use std::fmt;
 use std::io;
 
+use crate::devsbd::control::CROCKFORD;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
     HeadTooLarge,
@@ -164,6 +166,14 @@ impl From<HttpError> for io::Error {
 
 pub fn refusal(e: &io::Error) -> Option<&HttpError> {
     e.get_ref()?.downcast_ref()
+}
+
+pub(crate) fn fresh_id(prefix: &str) -> Result<String, String> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|e| format!("cannot read the OS random source: {e}"))?;
+    let bits = u64::from_le_bytes(bytes);
+    let chars: String = (0..12).map(|i| CROCKFORD[((bits >> (i * 5)) & 31) as usize] as char).collect();
+    Ok(format!("{prefix}{chars}"))
 }
 
 #[cfg(test)]
