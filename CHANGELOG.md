@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0
 
 Endpoints now serve any agent: a socket server that speaks first, a stdio agent spawned per stream, a client that connects to a socket, and instances on other machines. Claude Code and Codex get model access through built-in `anthropic` and `chatgpt` claims: log in on the host (a pasted `claude setup-token` token, or `devsandbox login chatgpt`), or with the agent's own login in the sandbox (`/login`, `codex login --device-auth`), and the real tokens stay on the host either way, renewed there, so the agent stays logged in. Sandboxes placed on another machine get credentials too. A guard now undoes what a sandbox plants in your checkout's `.git`, and `checkout = "clone"` gives a sandbox a clone instead, so it never touches your `.git` at all. An upgrade or a restart of the daemon or the helper no longer cuts model streams, pushes, endpoint sessions or open permission requests. Instances with a credential claim need a one-line edit to `state.toml` before this version can read it.
 
