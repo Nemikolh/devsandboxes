@@ -894,6 +894,7 @@ mod tests {
         let root = temp("restore");
         let (r, outside) = (root.join("r"), root.join("outside"));
         std::fs::write(r.join("a/f"), "put back").unwrap();
+        std::fs::hard_link(r.join("a/f"), root.join("held")).unwrap();
         let before = std::fs::metadata(r.join("a/f")).unwrap().ino();
         let err = restore(&r, "a/f", Restore::File(b"mine", 0o4755), false).unwrap_err().to_string();
         assert!(err.contains("changed"), "{err}");
@@ -901,6 +902,7 @@ mod tests {
         let meta = std::fs::metadata(r.join("a/f")).unwrap();
         assert_eq!(std::fs::read_to_string(r.join("a/f")).unwrap(), "mine");
         assert_eq!((meta.mode() & 0o7777, meta.ino() == before), (0o755, false), "a new inode, no setuid");
+        assert_eq!(std::fs::read_to_string(root.join("held")).unwrap(), "put back", "never written through");
 
         restore(&r, "a/l", Restore::Link("../elsewhere".as_ref()), false).unwrap();
         assert_eq!(std::fs::read_link(r.join("a/l")).unwrap(), Path::new("../elsewhere"));
