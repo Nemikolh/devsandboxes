@@ -10,6 +10,8 @@
 
 - **Credentials after a stop and start.** Restarting a sandbox could leave its brokered credential files missing or out of date: zidane came up signed out of Anthropic, for example, while other sandboxes were fine. The sandbox's helper could start before devsandbox had written the instance's current credential setup, and then kept the old one. devsandbox now replaces it as soon as the setup changes, and the helper's own errors go to `/run/devsandbox/boot.log` instead of nowhere.
 
+- **Reattaching to a session redraws the screen.** `exec --attach`, the dashboard and the web dashboard reattached to a shell to a blank screen until you typed: the redraw nudge gave the shell a new size and took it back at once, so a shell like zsh saw no change and didn't redraw. The size change is now held a moment. Sessions started before the upgrade keep the old behaviour until they end.
+
 ## 0.13.1
 
 Every command's output now uses the same colours on a terminal, with `--color` and `DEVSANDBOX_NO_COLOR`/`DEVSANDBOX_FORCE_COLOR` to turn colour off or force it on. A registry feature whose tag moved (`gh:1` getting a fix) is pulled again, and instances built from the old release now count as drifted.

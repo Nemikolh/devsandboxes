@@ -63,9 +63,10 @@
 //! supervisor thread, as a non-blocking write into a full buffer would lose
 //! `detached`. The supervisor bounds forwarding what the command left in the
 //! pty, so a background process still writing there can't keep it. A client's
-//! first size after an attach nudges the program with a size one row off and
-//! then the real one (dtach's redraw), so it gets `SIGWINCH` even when the
-//! size didn't change. The command leads its own session with the pty as
+//! first size after an attach nudges the program with a size one row off,
+//! held `NUDGE_HOLD` before the real one (dtach's redraw), so it gets
+//! `SIGWINCH` even when the size didn't change: a shell reads the size when it
+//! handles the signal and redraws only if it differs from what it last saw. The command leads its own session with the pty as
 //! controlling terminal, so its pid is its pgid, what `rm` signals (first
 //! `SIGHUP`, as a closing terminal would, then `SIGKILL` after `HUP_WAIT`),
 //! verified against the process table like `run rm --force`; until the spawn
@@ -151,6 +152,8 @@ const CREATOR_WAIT: Duration = Duration::from_secs(runs::STARTING_GRACE);
 const CREATOR_WAIT: Duration = Duration::from_secs(1);
 
 const SIZE_WAIT: Duration = Duration::from_millis(50);
+
+const NUDGE_HOLD: Duration = Duration::from_millis(100);
 
 const FAILED_WAIT: Duration = Duration::from_secs(2);
 
@@ -645,6 +648,8 @@ struct Supervisor {
     pending: Vec<Pending>,
     hello_seen: bool,
     modes: Modes,
+    running: bool,
+    held_size: Option<(Instant, u16, u16)>,
 }
 
 fn supervise(root: &Path, id: &str) -> io::Result<()> {
@@ -669,10 +674,13 @@ fn supervise(root: &Path, id: &str) -> io::Result<()> {
         pending: Vec::new(),
         hello_seen: false,
         modes: Modes::default(),
+        running: false,
+        held_size: None,
     };
     sup.await_creator(CREATOR_WAIT);
     let spawned = spawn_on(&slave, program, rest);
     drop(slave);
+    sup.running = spawned.is_ok();
     let end = match spawned {
         Ok(mut child) => {
             let pid = child.id();
@@ -789,7 +797,8 @@ impl Supervisor {
             });
             let client_at = self.push_client(&mut fds);
             let pending_at = self.push_pending(&mut fds);
-            poll(&mut fds, TICK)?;
+            poll(&mut fds, self.held_timeout())?;
+            self.release_held_size();
             if fds[0].revents & sys::POLLIN != 0 {
                 self.accept();
             }
@@ -806,6 +815,22 @@ impl Supervisor {
                 self.serve_client(fds[i].revents, &mut buf);
             }
             self.serve_pending(&fds[pending_at..], &mut buf);
+        }
+    }
+
+    fn held_timeout(&self) -> c_int {
+        match self.held_size {
+            Some((at, _, _)) => (at.saturating_duration_since(Instant::now()).as_millis() as c_int).clamp(1, TICK),
+            None => TICK,
+        }
+    }
+
+    fn release_held_size(&mut self) {
+        if let Some((at, cols, rows)) = self.held_size
+            && Instant::now() >= at
+        {
+            self.held_size = None;
+            let _ = set_size(self.master.as_raw_fd(), cols, rows);
         }
     }
 
@@ -945,11 +970,15 @@ impl Supervisor {
                 Ok(None) => break,
                 Ok(Some(Record::Size { cols, rows })) => {
                     let fd = self.master.as_raw_fd();
-                    if !c.sized {
-                        c.sized = true;
+                    if !c.sized && self.running {
                         let _ = set_size(fd, cols, if rows > 1 { rows - 1 } else { rows + 1 });
+                        self.held_size = Some((Instant::now() + NUDGE_HOLD, cols, rows));
+                    } else if let Some((at, _, _)) = self.held_size {
+                        self.held_size = Some((at, cols, rows));
+                    } else {
+                        let _ = set_size(fd, cols, rows);
                     }
-                    let _ = set_size(fd, cols, rows);
+                    c.sized = true;
                 }
                 Ok(Some(Record::Data(bytes))) => self.input.extend_from_slice(&bytes),
                 Ok(Some(_)) | Err(_) => return self.drop_client(),
@@ -1699,6 +1728,27 @@ pub(crate) mod tests {
         c.send("\n");
         c.wait_output("40 120");
         assert_eq!(c.wait().code, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_reattach_at_the_same_size_shows_the_program_a_changed_size_before_the_real_one() {
+        let root = short_temp_root_for_sun_path_limit("nudge");
+        let id = "1790000000-0001";
+        let size_fn = || -> SizeFn { Box::new(|| Some((100, 30))) };
+        let stop = root.join("stop");
+        let script = format!(
+            "trap 'echo winch:$(stty size)' WINCH; echo ready; while [ ! -e '{}' ]; do sleep 0.02; done",
+            stop.display()
+        );
+        let a = client(&root, id, Some(start(&root, id, &script)), Some(size_fn()));
+        a.wait_output("ready");
+        let b = client(&root, id, None, Some(size_fn()));
+        b.wait_output("winch:29 100");
+        b.wait_output("winch:30 100");
+        assert_eq!(a.wait().code, DETACHED_EXIT);
+        fs::write(&stop, "").unwrap();
+        assert_eq!(b.wait().code, 0);
         let _ = fs::remove_dir_all(&root);
     }
 

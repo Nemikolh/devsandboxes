@@ -505,9 +505,12 @@ daemon then being the session's client.
   version gets the supervisor's `hello` back and is closed, any other
   first record is closed, and so is a connection with no `hello` after
   `HELLO_WAIT` (2 s); none of them displaces the attached client
-  (`hello_verdict`, `Supervisor::serve_pending`). A client's first size is applied one row
-  off, then as is, so the program gets `SIGWINCH` and redraws (there is no
-  output log). A redraw doesn't repeat the DEC private modes the program
+  (`hello_verdict`, `Supervisor::serve_pending`). Once the program runs, a client's first
+  size is applied one row off, held `NUDGE_HOLD` (100 ms), then applied as
+  is (`held_size`, released by the relay loop), so the program gets
+  `SIGWINCH` and redraws (there is no output log). Applying both at once
+  would not do: a shell reads the size when it handles the signal, finds
+  it unchanged and skips the redraw. A redraw doesn't repeat the DEC private modes the program
   set once, so the supervisor tracks the ones a terminal needs back
   (`Modes`, `REPLAYED_MODES`: alternate screen, mouse tracking and
   encodings, focus events, bracketed paste, application cursor) across
