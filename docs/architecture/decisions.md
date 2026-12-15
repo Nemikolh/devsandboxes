@@ -210,6 +210,19 @@ rewrite guarded by a file hash. The choice is asked before
   instances show drift and are named with the `rebuild` that fixes them.
 - Code: `config_identity::identity_findings`, `config_identity::ops::migrate`
 
+## Optimized crypto in dev builds
+
+The dev profile (and so `cargo test`) compiles `curve25519-dalek` at
+`opt-level = 3`; every other crate stays unoptimized.
+
+- Why: unoptimized, each ed25519 verify takes milliseconds, and every fleet
+  call verifies the membership log entry by entry, so signature checks
+  dominated the debug test suite's membership, proof and link tests.
+- Rejected: shrinking what those tests verify (they would no longer prove
+  the log is checked); optimizing the whole dev profile (slower builds and
+  worse debugging for every crate).
+- Code: `[profile.dev.package.curve25519-dalek]` in `Cargo.toml`
+
 ## Comments only at boundaries
 
 Code comments are doc comments on boundary items (the daemon API's wire

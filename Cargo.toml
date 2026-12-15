@@ -82,7 +82,5 @@ panic = "abort"
 [profile.dev.package.sha2]
 opt-level = 3
 
-# Unoptimized curve arithmetic makes each ed25519 verify take milliseconds,
-# which dominates the debug test suite's membership, proof and link tests.
 [profile.dev.package.curve25519-dalek]
 opt-level = 3
