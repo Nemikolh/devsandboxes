@@ -154,6 +154,12 @@ request. Its state machine (`App`) does no I/O, so it's unit-tested.
 - [snapshot-and-json.md](dashboard/snapshot-and-json.md): the `Snapshot`
   model and every `--json` output.
 
+## The web dashboard
+
+`web/`: a page on this machine listing every sandbox, live, with start,
+stop and rebuild. A Node server is the daemon's client; the page talks
+only to it ([web](web/overview.md)).
+
 ## Repository layout
 
 ```
@@ -172,6 +178,7 @@ src/
 devsbd/          the in-container helper crate
 test-utils/      docker_test / helper_test proc macros
 site/            docs site (Astro), user-facing
+web/             web dashboard (Node server + Preact page)
 skills/          config-toml-spec: user-facing config reference
 ```
 

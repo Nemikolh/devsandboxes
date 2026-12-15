@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- **A web dashboard, in the repository's `web/`.** A page in your browser lists every sandbox and instance of every config root with its live status and, for a running one, its CPU and memory use, and starts, stops or rebuilds an instance, showing the command's output as it runs. Rebuild always recreates the container. On a running instance, Shell opens a terminal in it, and zidane opens zidane's TUI there, each at its own address, so back, reload and bookmarks work. A menu in the header lists the open terminals by instance and starts another session, and a back arrow returns to the dashboard. Switching between them keeps each one connected, scrollback included. Closing a tab, or the page, leaves the session running in the container, and the tabs come back when you reload; an instance's card lists every session running there (other browsers' and the CLI's included) to open or end. On a phone, a key bar gives the keys its keyboard lacks (esc, tab, ctrl, arrows, page up and down), the terminal stays above the on-screen keyboard, and dragging or flicking scrolls as a mouse wheel would: the shell's scrollback, or the program running in it, zidane's TUI included. On this machine, open the link it prints, whose token is new on each start. On a phone on the same network, scan the QR code it prints, a one-time pairing link (one use, 10 minutes; Enter prints a new one, and "Pair a phone" in the dashboard shows one). It is plain HTTP on the local network: use it on a network you trust, since anyone who can watch the traffic can take the session, terminals included. It needs a devsandbox daemon 0.10.0 or later and says so otherwise. It isn't packaged yet: run it from a checkout.
+
+  ```bash
+  cd web && pnpm i && pnpm build && pnpm start
+  ```
+
 ### Changed
 
 - **devsandbox asks whether a change to your checkout's git was yours.** When a sandbox changes something your own git would run or follow, devsandbox still sets it aside. It now asks you about it in plain words: after the command, on a terminal, and as an Inbox item the dashboard answers with `1` (keep it, I made this change) or `2` (leave it set aside). `devsandbox guard keep|dismiss <id>` stay for scripts. Switching a remote between https and ssh (`https://host/o/r.git` ↔ `git@host:o/r`) is no longer flagged at all. The host's fetch of `origin` now trusts what the guard trusts, so `devsandbox trust-origin` is gone: a changed origin is just another change you're asked about.
@@ -11,6 +19,8 @@
 - **Credentials after a stop and start.** Restarting a sandbox could leave its brokered credential files missing or out of date: zidane came up signed out of Anthropic, for example, while other sandboxes were fine. The sandbox's helper could start before devsandbox had written the instance's current credential setup, and then kept the old one. devsandbox now replaces it as soon as the setup changes, and the helper's own errors go to `/run/devsandbox/boot.log` instead of nowhere.
 
 - **Reattaching to a session redraws the screen.** `exec --attach`, the dashboard and the web dashboard reattached to a shell to a blank screen until you typed: the redraw nudge gave the shell a new size and took it back at once, so a shell like zsh saw no change and didn't redraw. The size change is now held a moment. Sessions started before the upgrade keep the old behaviour until they end.
+
+- **The npm package's `devsandbox` no longer launches itself forever when `DEVSANDBOX_BINARY` points at an npm wrapper** (its own, or `node_modules/.bin/devsandbox` from any install). Each copy started the next until the machine ran out of processes. It now stops at once and says to point the variable at the native binary, or to unset it.
 
 ## 0.13.1
 

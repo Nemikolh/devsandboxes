@@ -1460,3 +1460,32 @@ is frozen: no new work on it.
 - Copies are cut at 1 MiB, and terminal app copies over the base64 bound
   are dropped silently.
   → [selection](architecture/dashboard/selection.md); `clipboard::MAX_COPY`
+
+### web
+
+- The web dashboard is plain HTTP on the local network: whoever can watch
+  that network can take a session, terminals included. Fix idea: HTTPS
+  through `tailscale serve`, admitting its `Host` and forwarded scheme.
+  → [decisions](architecture/web/decisions.md#local-network-in-plain-http); `hostAllowed`
+- Away from the local network (cellular, another site) a phone can't
+  reach it. → [web](architecture/web/overview.md#the-door); `lanAddress`
+- It isn't packaged (run from a checkout) and CI doesn't run its checks.
+  → [web](architecture/web/overview.md)
+- It doesn't list or act on fleet machines' instances (no `machines` on
+  its watches). → [web](architecture/web/overview.md); `Watcher`
+- Its terminal (xterm.js) has no kitty keyboard protocol: zidane's
+  `ctrl+shift` chords collapse to `ctrl`, and `shift+↵` reads as `↵`. Fix
+  idea: zidane's own `@tahul/ghostty-web`.
+  → [web](architecture/web/overview.md#terminals); `live.ts`
+- An exited terminal session stays in the instance's `exec --sessions`
+  list until the container stops or `exec --end` removes it; "Start
+  again" only gives its tab a new id.
+  → [web](architecture/web/overview.md#terminals); `replaceSession`
+- The zidane button shows on every running instance; one without zidane
+  ends at once with `cannot run zidane` (exit 127).
+  → [web](architecture/web/overview.md#terminals); `App.tsx`
+- On a phone the terminal's text can't be selected to copy: a drag
+  scrolls instead (`attachTouchScroll`), and xterm.js has no touch
+  selection. The phone layout, keys and scrolling were checked in Chrome's
+  mobile emulation, not on an iPhone.
+  → [web](architecture/web/overview.md#on-a-phone); `attachTouchScroll`

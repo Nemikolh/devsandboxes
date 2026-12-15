@@ -6,6 +6,8 @@
 'use strict';
 
 const { spawn } = require('node:child_process');
+const { realpathSync } = require('node:fs');
+const path = require('node:path');
 const { binaryPath } = require('..');
 
 let bin;
@@ -14,6 +16,22 @@ try {
 } catch (e) {
   console.error(e.message);
   process.exit(1);
+}
+
+if (isNpmWrapper(bin)) {
+  console.error(
+    `devsandbox: DEVSANDBOX_BINARY (${bin}) is an npm wrapper like this one, not the devsandbox binary; ` +
+      "point it at the native binary, or unset it to use this package's own",
+  );
+  process.exit(1);
+}
+
+function isNpmWrapper(file) {
+  try {
+    return path.basename(realpathSync(file)) === path.basename(__filename);
+  } catch {
+    return false;
+  }
 }
 
 const child = spawn(bin, process.argv.slice(2), { stdio: 'inherit' });

@@ -37,6 +37,9 @@ Per-module detail lives in `docs/architecture/<area>/` and in each module's
 - `src/ask/` — interactive stderr prompts (`docs/architecture/cli-prompts.md`).
 - `site/` — Astro + MDX docs site, a standalone pnpm project (see
   `site/README.md`).
+- `web/` — the web dashboard: a Node server, client of the daemon through
+  `npm/devsandboxes`, and a Preact page; a standalone pnpm project (see
+  `web/README.md`, `docs/architecture/web/overview.md`).
 
 ## Rules that are easy to miss
 
