@@ -561,8 +561,8 @@ enum Command {
         #[command(subcommand)]
         cmd: AccessCommand,
     },
-    /// What the git guard set aside from your checkouts' .git, and putting
-    /// an item back as yours
+    /// What a sandbox changed in your checkouts' .git that devsandbox set
+    /// aside, and your answer to each: keep it as yours, or leave it set aside
     Guard {
         #[command(subcommand)]
         cmd: GuardCommand,
@@ -580,6 +580,12 @@ enum GuardCommand {
     /// Record what an item's findings named as yours and put the item back
     /// (refused when its path changed since the guard put back its copy)
     Keep {
+        /// The item's id (`G-…`, as `guard ls` lists them)
+        id: String,
+    },
+    /// Leave an item set aside: you didn't make that change, so devsandbox
+    /// stops asking about it
+    Dismiss {
         /// The item's id (`G-…`, as `guard ls` lists them)
         id: String,
     },
@@ -1075,6 +1081,17 @@ fn run() -> Result<()> {
         std::process::exit(2);
     };
 
+    let json = matches!(command, Command::Run { json: true, .. });
+    let asking = commands::guard::asks(std::io::stdin().is_terminal(), std::io::stderr().is_terminal(), json, cli.in_process);
+    if asking {
+        git_guard::ask_after();
+    }
+    let settle = |ok: bool| match (asking, ok) {
+        (false, _) => {}
+        (true, true) => commands::guard::ask_noted(),
+        (true, false) => commands::guard::tell_noted(),
+    };
+
     let (command, machine) = commands::target::fill(&cli.dir, cli.machine.clone(), cli.in_process, command)?;
 
     #[cfg(unix)]
@@ -1095,13 +1112,21 @@ fn run() -> Result<()> {
     let fed = serve::verbs_client::Fed { machines: !machines.is_empty(), machine: machine.clone() };
     #[cfg(unix)]
     let (command, fallback) = match serve::verbs_client::from_command(&command, machine.as_deref()).filter(|_| !cli.in_process) {
-        Some(verb) => match serve::verbs_client::run(&cli.dir, verb, &fed)? {
-            serve::verbs_client::Done::Exit(code) => std::process::exit(code),
-            serve::verbs_client::Done::InProcess(why) => {
-                serve::client::set_in_process();
-                (serve::machines::cli::localize(command)?, Some(why))
+        Some(verb) => {
+            let detached = verb.detach();
+            match serve::verbs_client::run(&cli.dir, verb, &fed)? {
+                serve::verbs_client::Done::Exit(code) => {
+                    if serve::verbs_client::asks_after(code, detached) {
+                        settle(true);
+                    }
+                    std::process::exit(code)
+                }
+                serve::verbs_client::Done::InProcess(why) => {
+                    serve::client::set_in_process();
+                    (serve::machines::cli::localize(command)?, Some(why))
+                }
             }
-        },
+        }
         None => (command, None),
     };
     #[cfg(not(unix))]
@@ -1109,9 +1134,21 @@ fn run() -> Result<()> {
     let in_process = cli.in_process || fallback.is_some();
     let detach_refused = || detach_needs_daemon(cli.in_process, fallback.as_deref());
 
+    let result = dispatch(command, &cli.dir, in_process, &detach_refused, &settle);
+    settle(result.is_ok());
+    result
+}
+
+fn dispatch(
+    command: Command,
+    dir: &std::path::Path,
+    in_process: bool,
+    detach_refused: &dyn Fn() -> anyhow::Error,
+    settle: &dyn Fn(bool),
+) -> Result<()> {
     match command {
-        Command::Ls { json } => commands::ls::ls(&cli.dir, json),
-        Command::Ps { all, json } => commands::ps::ps(&cli.dir, all, json),
+        Command::Ls { json } => commands::ls::ls(dir, json),
+        Command::Ps { all, json } => commands::ps::ps(dir, all, json),
         Command::Run { sandbox, name, branch, base, profile, placement, env, dispatcher, json, reprobe, detach, place, fail_on_ask } => {
             if detach {
                 return Err(detach_refused());
@@ -1127,11 +1164,11 @@ fn run() -> Result<()> {
                 (false, false) => commands::run::Unapproved::Refuse,
             };
             let extras = commands::run::RunExtras { reprobe, env, dispatcher, profile, placement, unapproved };
-            let result = commands::run::run(&cli.dir, sandbox, name, branch, base, extras);
+            let result = commands::run::run(dir, sandbox, name, branch, base, extras);
             if let (None, Ok(Some(key))) = (&json_out, &result) {
                 println!("{key}");
             }
-            commands::autostart::autostart(&cli.dir);
+            commands::autostart::autostart(dir);
             #[cfg(unix)]
             if matches!(result, Ok(Some(_))) && !in_process {
                 serve::client::ensure_running("cli");
@@ -1140,6 +1177,7 @@ fn run() -> Result<()> {
                 && e.is::<commands::run::NeedsApproval>()
             {
                 eprintln!("Error: {e}");
+                settle(false);
                 std::process::exit(commands::rm::NEEDS_ANSWER_EXIT);
             }
             match (result?, json_out) {
@@ -1153,8 +1191,8 @@ fn run() -> Result<()> {
                 return Err(detach_refused());
             }
             build_log::enable();
-            let result = commands::rebuild::rebuild(&cli.dir, name, all, force, reprobe);
-            commands::autostart::autostart(&cli.dir);
+            let result = commands::rebuild::rebuild(dir, name, all, force, reprobe);
+            commands::autostart::autostart(dir);
             #[cfg(unix)]
             if result.is_ok() && !in_process {
                 serve::client::ensure_running("cli");
@@ -1170,6 +1208,7 @@ fn run() -> Result<()> {
             match result {
                 Err(e) if e.is::<commands::rm::NeedsAnswer>() => {
                     eprintln!("Error: {e:?}");
+                    settle(false);
                     std::process::exit(commands::rm::NEEDS_ANSWER_EXIT);
                 }
                 result => result,
@@ -1181,18 +1220,18 @@ fn run() -> Result<()> {
                 return Err(detach_refused());
             }
             build_log::enable();
-            let result = commands::start::start(&cli.dir, name, all);
-            commands::autostart::autostart(&cli.dir);
+            let result = commands::start::start(dir, name, all);
+            commands::autostart::autostart(dir);
             #[cfg(unix)]
             if result.is_ok() && !in_process {
                 serve::client::ensure_running("cli");
             }
             result
         }
-        Command::Gc { force } => commands::services::gc(&cli.dir, force),
+        Command::Gc { force } => commands::services::gc(dir, force),
         Command::Service { cmd } => match cmd {
-            ServiceCommand::Rebuild { name } => commands::services::rebuild(&cli.dir, &name),
-            ServiceCommand::Ls { json } => commands::services::ls(&cli.dir, json),
+            ServiceCommand::Rebuild { name } => commands::services::rebuild(dir, &name),
+            ServiceCommand::Ls { json } => commands::services::ls(dir, json),
         },
         Command::Inbox { cmd } => {
             use commands::inbox::{self, Mutation};
@@ -1218,7 +1257,7 @@ fn run() -> Result<()> {
         }
         Command::Inspect { name, json } => commands::inspect::inspect(&name, json),
         Command::Vscode { name, goto, allow_credential_leak } => {
-            commands::vscode::vscode(&cli.dir, &name, goto.as_ref(), allow_credential_leak)
+            commands::vscode::vscode(dir, &name, goto.as_ref(), allow_credential_leak)
         }
         Command::Done { name } => commands::done::done(&name, true),
         Command::Undone { name } => commands::done::done(&name, false),
@@ -1244,7 +1283,7 @@ fn run() -> Result<()> {
                 anyhow::bail!("endpoints off unix: {NOT_SUPPORTED_YET}")
             }
         }
-        Command::Update { name, args } => commands::update::update(&cli.dir, &name, &args),
+        Command::Update { name, args } => commands::update::update(dir, &name, &args),
         Command::Exec { interactive, tty, attach, sessions, end, session, service, reserve_255, name, command } => {
             use commands::exec::Exec;
             let what = match (&attach, sessions, &end, &service) {
@@ -1259,7 +1298,7 @@ fn run() -> Result<()> {
         Command::Port { name, service, address, ports } => {
             #[cfg(unix)]
             {
-                commands::port::port(cli.dir, name, service, address, ports)
+                commands::port::port(dir.to_path_buf(), name, service, address, ports)
             }
             #[cfg(not(unix))]
             {
@@ -1333,6 +1372,7 @@ fn run() -> Result<()> {
         Command::Access { cmd: AccessCommand::Forget { folder, repo } } => commands::access::forget(&folder, &repo),
         Command::Guard { cmd: GuardCommand::Ls { json } } => commands::guard::ls(json),
         Command::Guard { cmd: GuardCommand::Keep { id } } => commands::guard::keep(&id),
+        Command::Guard { cmd: GuardCommand::Dismiss { id } } => commands::guard::dismiss(&id),
         #[cfg(unix)]
         Command::Access { cmd: AccessCommand::Revoke { credential, version, yes } } => {
             if broker::asks::is_request_id(&credential) {
@@ -1484,6 +1524,11 @@ mod tests {
             _ => panic!("not guard keep"),
         }
         assert!(parse(&["keep"]).is_err(), "an id is required");
+        match parse(&["dismiss", "G-7Q2M9XK4TB0D"]).unwrap().command {
+            Some(Command::Guard { cmd: GuardCommand::Dismiss { id } }) => assert_eq!(id, "G-7Q2M9XK4TB0D"),
+            _ => panic!("not guard dismiss"),
+        }
+        assert!(parse(&["dismiss"]).is_err(), "an id is required");
     }
 
     #[test]

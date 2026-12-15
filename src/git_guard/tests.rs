@@ -568,7 +568,7 @@ fn a_config_rewritten_between_the_check_and_the_move_lists_what_was_taken() {
     git_in(&base, &["config", "core.sshCommand", "pwn"]);
 
     let copies = fs::Budget::new(fs::COPY_BUDGET);
-    let ctx = acts::Ctx { record: &held, dir: &d.dir.join(checkout_name(&git)), instance: "web", now: 3, budget: &copies, net: &lookup::Offline::default(), sandbox: None, held: None };
+    let ctx = acts::Ctx { record: &held, dir: &d.dir.join(checkout_name(&git)), instance: "web", now: 3, budget: &copies, net: &lookup::Offline::default(), sandbox: None, held: None, asking: false };
     let tells = no_waits(acts::apply(&ctx, &scope, pass));
     assert!(tells.len() == 1 && tells[0].contains("core.sshcommand = pwn") && tells[0].contains("core.fsmonitor"), "{tells:?}");
     let (_, m) = &set_aside(&d, &git)[0];
@@ -638,6 +638,7 @@ fn an_item_too_big_to_hash_is_never_put_back_only_its_findings_held() {
     assert!(!kept.restored && kept.by_hand.as_deref() == Some(item.as_path()), "{:?}", kept.by_hand);
     assert!(kept.held.is_empty() && kept.unheld.len() == 1);
     assert!(!hook.exists() && item.is_file(), "the item stays set aside for the user");
+    assert_eq!(keep::list_at(&d.dir).unwrap().0[0].manifest.answer, Some(Answer::Kept), "kept, so never asked again");
 
     std::os::unix::fs::symlink(root.join("o"), git.join("modules")).unwrap();
     checked_at(&d.record, &d.dir, "web", &binds, 4);
@@ -929,7 +930,7 @@ fn an_index_too_big_to_copy_across_filesystems_is_left_in_place_and_told() {
     std::fs::write(git.join("index"), &big).unwrap();
     for now in [3, 4] {
         let tells = checked_at(&d.record, &d.dir, "web", &binds, now);
-        assert!(tells.len() == 1 && tells[0].contains("left in place: too big to copy across filesystems"), "{tells:?}");
+        assert!(tells.len() == 1 && tells[0].contains("devsandbox left it in place: too big to copy across filesystems"), "{tells:?}");
         assert_eq!(std::fs::read(git.join("index")).unwrap().len(), big.len(), "never removed");
     }
     std::fs::remove_dir_all(&shm).unwrap();
@@ -1117,7 +1118,8 @@ fn keep_puts_a_planted_key_back_and_the_record_then_holds_it() {
     let planted = std::fs::read(git.join("config")).unwrap();
     let tells = checked_at(&d.record, &d.dir, "web", &binds, 3);
     let id = only_id(&d);
-    assert!(tells.len() == 1 && tells[0].ends_with(&format!("`devsandbox guard keep {id}` puts it back")), "{tells:?}");
+    let hatch = format!("`devsandbox guard keep {id}` puts it back; `devsandbox guard dismiss {id}` leaves it set aside.");
+    assert!(tells.len() == 1 && tells[0].ends_with(&hatch), "{tells:?}");
     assert!(held_at(&d.record, &git).keys.iter().all(|h| h.key != "diff.lockb.textconv"));
 
     let kept = keep::keep_at(&d.record, &d.dir, &id).unwrap();
@@ -1135,6 +1137,131 @@ fn keep_puts_a_planted_key_back_and_the_record_then_holds_it() {
     for bad in ["../x", "G-", "G-a/b", "x"] {
         assert!(keep::keep_at(&d.record, &d.dir, bad).is_err(), "{bad}");
     }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn dismiss_leaves_the_item_set_aside_with_its_answer_and_keep_still_takes_it_back() {
+    let root = temp("guard-dismiss");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    git_in(&base, &["config", "alias.y", "!sh"]);
+    checked_at(&d.record, &d.dir, "web", &binds, 3);
+    let id = only_id(&d);
+    assert_eq!(keep::list_at(&d.dir).unwrap().0[0].manifest.answer, None, "pending until answered");
+
+    let dismissed = keep::dismiss_at(&d.record, &d.dir, &id).unwrap();
+    assert_eq!(dismissed.answer, Some(Answer::Dismissed));
+    let (listed, _) = keep::list_at(&d.dir).unwrap();
+    assert_eq!(listed[0].manifest, dismissed, "the answer round-trips through the manifest");
+    assert!(listed[0].kept().unwrap().is_file(), "the item stays set aside");
+    assert!(!std::fs::read_to_string(git.join("config")).unwrap().contains("alias"));
+    assert_eq!(checked_at(&d.record, &d.dir, "web", &binds, 4), Vec::<String>::new(), "nothing new to set aside");
+    assert!(keep::dismiss_at(&d.record, &d.dir, "G-nope").is_err());
+
+    keep::keep_at(&d.record, &d.dir, &id).unwrap();
+    assert!(std::fs::read_to_string(git.join("config")).unwrap().contains("alias"), "a dismissed item can still be kept");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_kept_item_is_never_dismissed() {
+    let root = temp("guard-dismisskept");
+    let d = data(&root);
+    let at = d.dir.join("r-1/G-1");
+    std::fs::create_dir_all(&at).unwrap();
+    let m: Manifest = toml::from_str(
+        "id = \"G-1\"\ninstance = \"web\"\ncheckout = \"/r/.git\"\nroot = \"/r\"\npath = \"/r/.git/hooks/x\"\ntime = \"t\"\nput_back = \"nothing\"\nanswer = \"kept\"\n",
+    )
+    .unwrap();
+    assert_eq!(m.answer, Some(Answer::Kept));
+    std::fs::write(at.join(MANIFEST), toml::to_string(&m).unwrap()).unwrap();
+    let err = format!("{:#}", keep::dismiss_at(&d.record, &d.dir, "G-1").unwrap_err());
+    assert!(err.contains("kept already"), "{err}");
+    assert_eq!(keep::list_at(&d.dir).unwrap().0[0].manifest.answer, Some(Answer::Kept));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_tell_names_the_commands_only_when_no_question_follows() {
+    let m: Manifest = toml::from_str(
+        "id = \"G-1\"\ninstance = \"web\"\ncheckout = \"/r/.git\"\nroot = \"/r\"\npath = \"/r/.git/config\"\ntime = \"T\"\n\
+         put_back = \"its last good copy\"\nitem_hash = \"h\"\n[[finding]]\nkind = \"key\"\nkey = \"core.fsmonitor\"\nvalue = \"/tmp/pwn\"\n",
+    )
+    .unwrap();
+    let dir = Path::new("/d/G-1");
+    let told = "instance `web` changed `/r/.git/config` (T), which your own git reads: core.fsmonitor = /tmp/pwn. \
+                devsandbox set the change aside (G-1, kept in /d/G-1) and put back its last good copy.";
+    assert_eq!(acts::tell(&m, dir, "", true), told);
+    assert_eq!(
+        acts::tell(&m, dir, "", false),
+        format!("{told} If you made this change, `devsandbox guard keep G-1` puts it back; `devsandbox guard dismiss G-1` leaves it set aside.")
+    );
+    let moved = Manifest { moved: true, item_hash: None, ..m };
+    let told = acts::tell(&moved, dir, "", false);
+    assert!(
+        told.starts_with("instance `web` set core.fsmonitor = /tmp/pwn in `/r/.git/config` (T), which your own git reads.")
+            && told.ends_with("`devsandbox guard keep G-1` puts it back in your checkout; `devsandbox guard dismiss G-1` leaves it in the sandbox."),
+        "{told}"
+    );
+}
+
+#[test]
+fn a_tell_leaves_out_the_commands_only_when_a_question_follows_and_the_pass_notes_its_checkout() {
+    let root = temp("guard-asking");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let net = lookup::Offline::default();
+    let pass = |key: &str, now, asking| {
+        git_in(&base, &["config", key, "!sh"]);
+        no_waits(guard_noting(&d.record, &d.dir, "web", &binds, Some(&[]), now, &net, None, asking))
+    };
+    let asked = pass("alias.a", 3, true);
+    assert!(asked.len() == 1 && asked[0].contains("alias.a") && !asked[0].contains("devsandbox guard"), "{asked:?}");
+    assert!(noted().contains(&git), "the pass notes the checkout it covered");
+    let told = pass("alias.b", 4, false);
+    assert!(told.len() == 1 && told[0].contains("`devsandbox guard keep G-"), "{told:?}");
+    git_in(&base, &["config", "alias.c", "!sh"]);
+    let watched = no_waits(watch_pass_at(&d.record, &d.dir, "web", &binds, &mut Held::default(), false).tells);
+    assert!(watched.len() == 1 && watched[0].contains("`devsandbox guard dismiss G-"), "the watch never asks: {watched:?}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_tell_is_one_line_with_no_escape_a_sandbox_wrote() {
+    let root = temp("guard-escape");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    std::fs::write(git.join("hooks/x\x1b]0;pwned\x07\x1b[6n\ny"), "#!/bin/sh\n").unwrap();
+    let tells = checked_at(&d.record, &d.dir, "web", &binds, 3);
+    assert!(tells.len() == 1 && tells[0].contains("x]0;pwned[6n y"), "{tells:?}");
+    assert!(!tells[0].chars().any(char::is_control), "{tells:?}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn the_checkouts_noted_are_the_ones_the_record_holds_each_bind_under() {
+    let root = temp("guard-noted");
+    let d = data(&root);
+    let (base, wt) = base_and_worktree(&root);
+    let absent = root.join("plain");
+    std::fs::create_dir_all(&absent).unwrap();
+    let unrecorded = root.join("later");
+    init(&unrecorded);
+    let binds = [Bind { base: &base, worktree: Some(&wt), off: false }, Bind { base: &absent, worktree: None, off: false }];
+    record_at(&d.record, &binds, 1).unwrap();
+    let all = [binds[0], binds[1], Bind { base: &unrecorded, worktree: None, off: false }];
+    let git = base.join(".git").canonicalize().unwrap();
+    assert_eq!(checkouts_at(&d.record, &all), [git, absent.canonicalize().unwrap()]);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -1460,7 +1587,7 @@ fn recorded_urls_and_remote_names_pass_and_new_remote_values_are_set_aside() {
         assert_eq!(config_of(&git), good, "{key}");
     }
     git_in(&base, &["config", "--add", "remote.origin.url", ""]);
-    one_set_aside(&guarded_by(&d, &binds, &net, 5), "remote.origin.url;");
+    one_set_aside(&guarded_by(&d, &binds, &net, 5), "remote.origin.url.");
     git_in(&base, &["config", "push.default", "simple"]);
     git_in(&base, &["config", "remote.origin.mirror", "false"]);
     assert_eq!(guarded_by(&d, &binds, &net, 6), Vec::<String>::new());

@@ -126,12 +126,27 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   `host_git` refuses, leaves the sandbox broken until a hand fix; setting
   aside keeps both sides working, and the item stays for the user to
   review.
-- Why the record is the hatch: the guard can't tell the user's writes
-  from the sandbox's, so what was there before any sandbox is the user's,
-  and `guard keep` adds what the user says is theirs since. It is a
-  command on the host: a desktop notice carries no action on every
-  desktop and isn't shown headless. Rejected: keeping a set-aside item
-  from the notice or a dashboard modal.
+- Why the record is the hatch, and a question opens it: the guard can't
+  tell the user's writes from the sandbox's, so what was there before any
+  sandbox is the user's, and only the user, on the host, can say a change
+  since is theirs. The common case is a false positive the user caused
+  (an ssh `origin`, a hook, `git lfs install`), and a tell naming
+  `guard keep` made them learn the threat model first; so a command on a
+  terminal asks about each unanswered item of its checkouts once it
+  succeeded, in plain words: keep it as yours, or leave it set aside (a
+  failed one names the commands instead, since its error is what the
+  user reads next). Keeping has no hotkey, and input typed ahead is
+  discarded before the first question: a key typed during a long `run`
+  (an arrow, Enter) must never say a change is the user's. The
+  answer stays in the item's manifest, so a dismissed item isn't asked
+  again. Off a terminal (and under `--json`, or in the daemon's
+  subprocesses, which have no stdin) the tell names `guard keep` and
+  `guard dismiss` instead. The question comes after the command, not at
+  each pass: in `run` a pass runs before create and after the lifecycle,
+  whose commands may own the terminal, and one place asks about the
+  watch's items too. Rejected: keeping a set-aside item from the desktop
+  notice (it carries no action on every desktop and isn't shown
+  headless) or a dashboard modal.
 - Why a base with no `.git` at its first run is recorded absent: a
   `.git` there later is the sandbox's, and a first record of it would
   hold the sandbox's writes as the user's; so it is set aside, and what

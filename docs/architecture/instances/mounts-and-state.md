@@ -846,22 +846,70 @@ follow, best effort: an error is a warning, never a failed command.
   daemon's log for a watch pass, which also shows each act as a desktop
   notice (`devsbd::desktop::notify_desktop`, rate-limited per instance by
   the watch's own `RateLimit`, a repeat at the same path within a minute
-  dropped: the path, id and findings, cut to 300 characters, under the
-  instance's name; past `MAX_WATCH_ACTS` acts in `ACTS_WINDOW`, one notice
+  dropped: `serve::guard::notice`, that a sandbox changed the path, which
+  the user's git reads, what devsandbox did with the id and the
+  `devsandbox guard keep <id>` that keeps it, then the findings, cut to
+  300 characters, under the instance's name; past `MAX_WATCH_ACTS` acts
+  in `ACTS_WINDOW`, one notice
   and one log line that the instance keeps rewriting a path, and no more
   watch acts for it in that window,
-  [host poll](../daemon/host-poll.md#the-git-guard-watch)), with the path, id,
-  instance, time, every finding (`key = value`, `` hook `name` ``, a
-  symlink's target), what was put back and where the item is kept, or why
-  it was removed or left in place (ending `left in place: <why>`); a set-aside item's tell ends with the
-  `devsandbox guard keep <id>` that puts it back (for an item with no
-  hash: records it, the item moved back by hand). A move's tell, one per
-  move, says its hooks run in the sandbox, not in the user's host git.
+  [host poll](../daemon/host-poll.md#the-git-guard-watch)). A tell
+  (`acts::tell`) is one line in plain words for a user who has never heard
+  of the guard: which instance changed which path, when, that the user's
+  own git reads it, every finding (`key = value`, `` hook `name` ``, a
+  symlink's target), then what devsandbox did: set the change aside (the
+  id and where the item is kept) and what it put back, removed it (why),
+  or left it in place (`devsandbox left it in place: <why>`). A move's
+  tell, one per move, says its hooks run in the sandbox, not in the user's
+  host git. A set-aside item's tell ends with the `devsandbox guard keep
+  <id>` that keeps it (for an item with no hash: records it, the item
+  moved back by hand) and the `devsandbox guard dismiss <id>` that leaves
+  it set aside, except in a process that will ask (`Ctx::asking`, from
+  `git_guard::ask_after`): the daemon's watch and its verb subprocesses
+  always name them, so a verb sent to the daemon prints them and then
+  asks. Every tell and notice is one line with the sandbox-written text
+  (paths, findings) stripped of control characters (`git_guard::one_line`,
+  `inbox::sanitize`, newlines made spaces).
+- **Answers**: each set-aside item's manifest holds the user's answer
+  (`Manifest::answer`, `git_guard::Answer`): none yet (pending), `kept`
+  (an item `keep` leaves in place, a directory or one too big to check; a
+  kept item that went back has no manifest left), or `dismissed` (left set
+  aside, never asked about again). `keep::dismiss` writes `dismissed`
+  under the record's lock, refused on a kept item; `keep` still takes a
+  dismissed item back.
+- **The question**: `main` decides once per command whether it asks
+  (`commands::guard::asks`: stdin and stderr are terminals, the command
+  isn't `run --json`, and it isn't `--in-process`, which the daemon's
+  subprocesses pass) and then turns `Ctx::asking` on
+  (`git_guard::ask_after`). Each command guard pass (`git_guard::guard`)
+  notes the checkouts it covered (`git_guard::noted`: the common dir the
+  record holds each bind's base under, or the base recorded absent); a
+  verb sent to the daemon notes those of its local instance in this
+  process, before the request (so `rm` still finds them) and after it
+  (`serve::verbs_client` `note_set_aside`; every local instance for a
+  `--all`). Once the command succeeded (in `run`, after the lifecycle and
+  every guard pass, when the terminal is free), `commands::guard::ask_noted`
+  asks about each pending item of those checkouts, the watch's included,
+  oldest first, with `ask::review`: the path, instance and time, the
+  findings and what devsandbox did in the fold, then *Did you make this
+  change?* with "Keep it: I made this change" (`keep::keep`, no hotkey,
+  and input typed ahead during the command is discarded before the first
+  question, so no key typed before it shows keeps a change) and "Leave
+  it set aside" (`keep::dismiss`, preselected, `l`). A refused keep is a
+  warning and the item stays pending; a cancel leaves it and the rest
+  pending for the next command. A command that fails asks nothing:
+  in-process, its tells left the commands out, so
+  `commands::guard::tell_noted` names `guard keep` and `guard dismiss`
+  for each pending item instead; a verb sent to the daemon asks only when
+  it exits 0 and isn't detached (`verbs_client::asks_after`), its tells
+  having named them.
 - **Hatches**:
   - `devsandbox guard ls [--json]` (`commands::guard`,
     `git_guard::keep::list`) lists every manifest under `git-guard/`,
-    newest first; one it can't read is a warning. Local, and refused on
-    a machine.
+    newest first, each with its answer; one it can't read is a warning.
+    Local, and refused on a machine.
+  - `devsandbox guard dismiss <id>` (`git_guard::keep::dismiss`): the
+    question's "Leave it set aside" off a terminal.
   - `devsandbox guard keep <id>` (`git_guard::keep::keep`), under the
     record's lock. A sandbox can still write the set-aside inode after a
     same-filesystem rename (a hardlink, an open fd, a cwd inside a dir), so

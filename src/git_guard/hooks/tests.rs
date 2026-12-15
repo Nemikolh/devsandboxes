@@ -307,7 +307,7 @@ fn a_hooks_path_moves_into_the_sandboxs_config_a_later_one_replaces_it_and_keep_
 
     let tells = f.guard(3);
     assert_eq!(tells.len(), 1, "{tells:?}");
-    for part in ["moved core.hookspath = .husky/_", "its hooks run in the sandbox, not in your host git", "guard keep G-"] {
+    for part in ["set core.hookspath = .husky/_ in", "its hooks run in the sandbox, not in your host git", "guard keep G-"] {
         assert!(tells[0].contains(part), "{part}: {tells:?}");
     }
     assert!(f.host_hooks_path().is_empty());
@@ -380,7 +380,7 @@ fn without_the_sandboxs_hooks_dir_a_hooks_path_is_set_aside_as_before() {
     assert_eq!(unhooked(2), Vec::<String>::new());
     git_in(&f.base, &["config", "core.hooksPath", ".husky/_"]);
     let tells = unhooked(3);
-    assert!(tells.iter().any(|t| t.starts_with("git guard set aside") && t.contains("core.hookspath")), "{tells:?}");
+    assert!(tells.iter().any(|t| t.contains("devsandbox set the change aside") && t.contains("core.hookspath")), "{tells:?}");
     assert!(f.host_hooks_path().is_empty());
     assert!(!f.include(INCLUDE).exists());
 }

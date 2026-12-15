@@ -285,13 +285,22 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      checkouts' `.git` (a planted key, hook, pointer or remote URL), or
      moved out of it (a `core.hooksPath`, into the sandbox's own git
      config), newest first: id
-     (`G-…`), instance, path, time, every finding, what was put back.
+     (`G-…`), instance, path, time, every finding, what was put back, and
+     the user's answer (`--json` `answer`: `pending`, `kept`, `dismissed`).
+     `run`, `rebuild`, `start`, `stop` and `rm` on a terminal (not
+     `--json`) ask the user about each pending item of the instance's
+     checkouts once they succeed; a failed one names `guard keep` /
+     `guard dismiss` for each instead.
    - **`guard keep <id>`** — record that item's findings as the user's and
      put it back (a moved `core.hooksPath` back into the checkout's
      config; the user's to run, never an agent's); refused when its
      path or the set-aside item changed since; a directory or an item too
      big to check is only recorded, left for the user to move back by
      hand. Local only.
+   - **`guard dismiss <id>`** — leave that item set aside (the user didn't
+     make the change), so no command asks about it again; `guard keep`
+     still takes it back later. The user's to run, never an agent's. Local
+     only.
    - **`fetch [<machine>/|@/]<instance>`** — bring an instance's branch and
      a WIP commit of its uncommitted work back into your checkout as hidden
      refs, leaving your branches, index and working tree alone. A local

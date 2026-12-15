@@ -24,9 +24,16 @@
 //! record, the cache of check 6's GitHub answers ([`lookup`]), the last
 //! good copies and the set-aside items live in the data dir, which
 //! `key_guard` keeps out of every container.
+//!
+//! Only the user can say a change is theirs: each command pass notes the
+//! checkouts it covered ([`noted`]) for the question asked once the command
+//! is done (`commands::guard::ask_noted`), and with [`ask_after`] on, a tell
+//! leaves out the commands that answer it, since the question follows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use anyhow::Result;
 
@@ -42,9 +49,7 @@ pub(crate) mod keep;
 mod lookup;
 mod record;
 
-#[cfg(test)]
-pub(crate) use acts::Manifest;
-pub(crate) use acts::Acted;
+pub(crate) use acts::{Acted, Answer, Manifest};
 pub(crate) use checks::{Flag, Watch};
 use checks::{Scope, Watching};
 pub(crate) use held::Held;
@@ -243,11 +248,61 @@ pub(crate) fn guard(instance: &str, binds: &[Bind], github: &Github, sandbox: Op
     let tells = match paths() {
         Ok((record, dir)) => {
             let net = networks(&record, github, now);
-            guard_within(&record, &dir, instance, binds, others.as_deref(), now, fs::PASS_BUDGET, &*net, sandbox)
+            let asking = ASKING.load(Ordering::Relaxed);
+            guard_noting(&record, &dir, instance, binds, others.as_deref(), now, &*net, sandbox, asking)
         }
         Err(e) => vec![format!("git guard: {e:#}")],
     };
     tells.into_iter().for_each(warn);
+}
+
+#[allow(clippy::too_many_arguments, reason = "the guard's inputs, each injected by its tests")]
+fn guard_noting(
+    record: &Path,
+    dir: &Path,
+    instance: &str,
+    binds: &[Bind],
+    others: Option<&[(PathBuf, bool)]>,
+    now: u64,
+    net: &dyn Networks,
+    sandbox: Option<&hooks::Sandbox>,
+    asking: bool,
+) -> Vec<String> {
+    let tells = guard_core(record, dir, instance, binds, others, now, fs::PASS_BUDGET, net, sandbox, None, asking).tells;
+    note(checkouts_at(record, binds));
+    tells
+}
+
+pub(crate) fn one_line(text: &str) -> String {
+    crate::inbox::sanitize(text).replace('\n', " ")
+}
+
+static ASKING: AtomicBool = AtomicBool::new(false);
+static NOTED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+pub(crate) fn ask_after() {
+    ASKING.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn note_instance(inst: &Instance) {
+    if let Ok((record, _)) = paths() {
+        note(checkouts_at(&record, &binds(inst)));
+    }
+}
+
+pub(crate) fn noted() -> Vec<PathBuf> {
+    NOTED.lock().map(|n| n.iter().cloned().collect()).unwrap_or_default()
+}
+
+fn note(checkouts: Vec<PathBuf>) {
+    if let Ok(mut noted) = NOTED.lock() {
+        noted.extend(checkouts);
+    }
+}
+
+fn checkouts_at(record: &Path, binds: &[Bind]) -> Vec<PathBuf> {
+    let Ok(record) = Record::load_at(record) else { return Vec::new() };
+    binds.iter().filter_map(|b| b.base.canonicalize().ok()).filter_map(|base| record.keyed(&base)).collect()
 }
 
 #[cfg(unix)]
@@ -355,7 +410,7 @@ pub(crate) fn watch_pass(
     match paths() {
         Ok((record, dir)) => {
             let net = networks(&record, &github, now);
-            guard_core(&record, &dir, key, &own, Some(&others), now, fs::PASS_BUDGET, &*net, sandbox.as_ref(), Some(watching))
+            guard_core(&record, &dir, key, &own, Some(&others), now, fs::PASS_BUDGET, &*net, sandbox.as_ref(), Some(watching), false)
         }
         Err(e) => Guarded { tells: vec![format!("git guard: {e:#}")], ..Guarded::default() },
     }
@@ -504,7 +559,7 @@ pub(crate) fn watch_pass_at(record: &Path, dir: &Path, instance: &str, binds: &[
         held.hold(&base);
     }
     let watching = Some(Watching { held, deep, stop: &|| false });
-    guard_core(record, dir, instance, binds, Some(&[]), 3, fs::PASS_BUDGET, &lookup::Offline::default(), None, watching)
+    guard_core(record, dir, instance, binds, Some(&[]), 3, fs::PASS_BUDGET, &lookup::Offline::default(), None, watching, false)
 }
 
 #[cfg(test)]
@@ -525,6 +580,7 @@ fn guard_among(
     guard_within(record, dir, instance, binds, others, now, fs::PASS_BUDGET, net, None)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, reason = "the guard's inputs, each injected by its tests")]
 fn guard_within(
     record: &Path,
@@ -537,7 +593,7 @@ fn guard_within(
     net: &dyn Networks,
     sandbox: Option<&hooks::Sandbox>,
 ) -> Vec<String> {
-    guard_core(record, dir, instance, binds, others, now, reads, net, sandbox, None).tells
+    guard_core(record, dir, instance, binds, others, now, reads, net, sandbox, None, false).tells
 }
 
 #[allow(clippy::too_many_arguments, reason = "the guard's inputs, each injected by its tests")]
@@ -552,6 +608,7 @@ fn guard_core(
     net: &dyn Networks,
     sandbox: Option<&hooks::Sandbox>,
     watching: Option<Watching>,
+    asking: bool,
 ) -> Guarded {
     let guarded = Record::update_at(record, |record| {
         let (scopes, tells) = scopes(binds, record);
@@ -577,6 +634,7 @@ fn guard_core(
                 net,
                 sandbox,
                 held: watching.map(|w| w.held),
+                asking,
             };
             let mut pass = checks::pass_moving(scope, held, &fs::Budget::new(reads), net, false, sandbox, watching);
             let later = pass.deferred;

@@ -261,11 +261,37 @@ fn each_act_raises_a_desktop_notice_rate_limited_and_coalesced_by_path() {
     raise(&mut popups, &notify, "web", &acted, t0 + Duration::from_secs(1));
     let shown = shown.borrow();
     assert_eq!(shown.len(), 3, "the burst, then rate-limited: {shown:?}");
-    assert_eq!(shown[0], ("web".into(), "git guard set aside /r/.git/config (G-1): core.fsmonitor = /tmp/pwn; core.pager = x".into()));
-    assert!(shown[1].1.starts_with("git guard moved core.hooksPath out of /r/.git/a (G-3)"), "{}", shown[1].1);
-    assert!(shown[2].1.starts_with("git guard found /r/.git/b: "), "{}", shown[2].1);
+    assert_eq!(
+        shown[0],
+        (
+            "web".into(),
+            "A sandbox changed /r/.git/config, which your git reads; devsandbox set it aside (G-1): `devsandbox guard keep G-1` \
+             if it was you. Found: core.fsmonitor = /tmp/pwn; core.pager = x"
+                .into()
+        )
+    );
+    assert!(
+        shown[1].1.starts_with("A sandbox changed /r/.git/a, which your git reads; devsandbox moved it into the sandbox's git config (G-3)"),
+        "{}",
+        shown[1].1
+    );
+    assert!(shown[2].1.starts_with("A sandbox changed /r/.git/b, which your git reads. Found: "), "{}", shown[2].1);
     let long = Acted { findings: vec!["x".repeat(1000)], ..act(Some("G-6"), false, "/r") };
     assert_eq!(notice(&long).chars().count(), MAX_NOTICE + 1);
+}
+
+#[test]
+fn a_notice_carries_no_escape_a_sandbox_wrote() {
+    let act = Acted {
+        id: Some("G-1".into()),
+        path: "/r/.git/hooks/x\x1b]0;pwned\x07\ny".into(),
+        moved: false,
+        findings: vec!["hook `\x1b[2J\u{9b}6n`".into()],
+    };
+    let body = notice(&act);
+    assert!(!body.chars().any(char::is_control), "{body:?}");
+    assert!(body.starts_with("A sandbox changed /r/.git/hooks/x]0;pwned y,") && body.ends_with("hook `[2J6n`"), "{body}");
+    assert!(!paused("web", Path::new("/x\x1b[2J")).chars().any(char::is_control));
 }
 
 fn names(names: &[&str]) -> BTreeSet<OsString> {

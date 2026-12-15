@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use super::acts::{Manifest, ITEM, LAST, MANIFEST};
+use super::acts::{Answer, Manifest, ITEM, LAST, MANIFEST};
 use super::checks::{hash, Back, ConfigFile, Flag, Item};
 use super::fs::{content_of, put_back_item, replace, restore_item, Budget, Content, Kind, Tree, MAX_ITEM};
 use super::hooks::{hooks_path_config, with_hooks_path, KEY};
@@ -27,6 +27,24 @@ pub(crate) fn list() -> Result<(Vec<Listed>, Vec<String>)> {
 pub(crate) fn keep(id: &str) -> Result<Kept> {
     let (record, dir) = super::paths()?;
     keep_at(&record, &dir, id)
+}
+
+pub(crate) fn dismiss(id: &str) -> Result<Manifest> {
+    let (record, dir) = super::paths()?;
+    dismiss_at(&record, &dir, id)
+}
+
+pub(super) fn dismiss_at(record: &Path, dir: &Path, id: &str) -> Result<Manifest> {
+    Record::update_at(record, |_| {
+        let at = find(dir, id)?;
+        let mut manifest = read_manifest(&at)?;
+        if manifest.answer == Some(Answer::Kept) {
+            bail!("{id} is kept already: you said you made this change");
+        }
+        manifest.answer = Some(Answer::Dismissed);
+        write_manifest(&at, &manifest)?;
+        Ok(manifest)
+    })?
 }
 
 pub(super) fn list_at(dir: &Path) -> Result<(Vec<Listed>, Vec<String>)> {
@@ -64,6 +82,14 @@ fn read_manifest(at: &Path) -> Result<Manifest> {
     let path = at.join(MANIFEST);
     let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
     toml::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))
+}
+
+fn write_manifest(at: &Path, manifest: &Manifest) -> Result<()> {
+    let path = at.join(MANIFEST);
+    let text = toml::to_string_pretty(manifest).context("cannot serialize the set-aside manifest")?;
+    let tmp = at.join(format!(".{MANIFEST}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("cannot write {}", path.display()))
 }
 
 fn find(dir: &Path, id: &str) -> Result<PathBuf> {
@@ -130,12 +156,14 @@ pub(super) fn keep_at(record: &Path, dir: &Path, id: &str) -> Result<Kept> {
             let list = if checkout.holds(&manifest.path, kept) { &mut held } else { &mut unheld };
             list.push(found.clone());
         }
-        Ok((content.is_some() || key_back, held, unheld))
+        let restored = content.is_some() || key_back;
+        match present && !restored {
+            false => std::fs::remove_dir_all(&at).with_context(|| format!("cannot remove {}", at.display()))?,
+            true => write_manifest(&at, &Manifest { answer: Some(Answer::Kept), ..manifest.clone() })?,
+        }
+        Ok((restored, held, unheld))
     })??;
     let by_hand = (present && !restored).then(|| item.clone());
-    if by_hand.is_none() {
-        std::fs::remove_dir_all(&at).with_context(|| format!("cannot remove {}", at.display()))?;
-    }
     Ok(Kept { manifest, restored, by_hand, held, unheld })
 }
 

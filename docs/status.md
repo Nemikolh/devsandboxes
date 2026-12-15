@@ -420,8 +420,11 @@ is frozen: no new work on it.
   lines run on your `git rebase --continue` or `cherry-pick --continue`.
   What you add on the host after the first `run` (a key `host_git`
   refuses, a hook, a remote outside the fork networks, a submodule
-  upstream adds) is set aside as a sandbox's would be, until `guard
-  keep`. A newly found path is one more check. Hooks the sandbox sets
+  upstream adds) is set aside as a sandbox's would be, until you keep it.
+  An item is asked about only when a command covering its checkout ends
+  on a terminal: one the watch set aside, or one from a `-d` or `--json`
+  verb, waits for the next such command, or `guard keep` / `guard
+  dismiss`. A newly found path is one more check. Hooks the sandbox sets
   stay in it (a manager's
   `.git/hooks` shims in the instance's own hooks dir bound over
   `.git/hooks`, husky's `core.hooksPath` moved into the instance's own git

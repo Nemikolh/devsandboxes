@@ -13,7 +13,12 @@
 //! `output` goes to our stdout/stderr as it comes, and the answer decides the
 //! exit code. One question comes after: a claim version `run` found its
 //! credential hasn't approved, known only once the features image is built
-//! (`ask` → `approve` → resend, [`with_answers`]). Ctrl-C cancels through a
+//! (`ask` → `approve` → resend, [`with_answers`]). Once the verb succeeded
+//! and isn't left running detached ([`asks_after`]), `main` asks about what the
+//! git guard set aside in the checkouts of its local instance, which
+//! [`note_set_aside`] notes before and after the request
+//! (`commands::guard::ask_noted`); otherwise the daemon's tells already
+//! named the commands that answer. Ctrl-C cancels through a
 //! second connection (`instances.cancel`) so the rollback still streams; when
 //! there's nothing to name yet, or the cancel is refused, it hangs up, which
 //! the daemon takes as a cancel. A second Ctrl-C kills this process: a
@@ -87,7 +92,7 @@ impl CliVerb {
         }
     }
 
-    fn detach(&self) -> bool {
+    pub(crate) fn detach(&self) -> bool {
         matches!(
             self,
             CliVerb::Run { detach: true, .. } | CliVerb::Rebuild { detach: true, .. } | CliVerb::Start { detach: true, .. }
@@ -196,7 +201,14 @@ pub(crate) fn run(dir: &Path, verb: CliVerb, fed: &Fed) -> Result<Done> {
         if let Some(banner) = &prepared.banner {
             eprintln!("{banner}");
         }
-        let (done, go_on) = send(&mut conn, &verb, prepared)?;
+        let here = prepared.machine.is_none();
+        if here {
+            note_set_aside(prepared.instance.as_deref(), false);
+        }
+        let (done, go_on, instance) = send(&mut conn, &verb, prepared)?;
+        if here {
+            note_set_aside(instance.as_deref(), matches!(verb, CliVerb::Rebuild { .. } | CliVerb::Start { .. } | CliVerb::Stop { .. }));
+        }
         match done {
             Done::Exit(c) if code == 0 => code = c,
             Done::Exit(_) => {}
@@ -213,7 +225,21 @@ fn terminal_size_when_stderr_is_a_terminal_too() -> Option<TtySize> {
     crate::build_log::terminal_size(1).filter(|_| std::io::stderr().is_terminal())
 }
 
-fn send(conn: &mut Conn, verb: &CliVerb, prepared: Prepared) -> Result<(Done, bool)> {
+pub(crate) fn asks_after(code: i32, detached: bool) -> bool {
+    code == 0 && !detached
+}
+
+fn note_set_aside(instance: Option<&str>, or_every: bool) {
+    let Ok(state) = crate::state::State::load() else { return };
+    let noted = match instance {
+        Some(key) => state.instances.get(key).into_iter().collect(),
+        None if or_every => state.instances.values().collect(),
+        None => Vec::new(),
+    };
+    noted.into_iter().for_each(crate::git_guard::note_instance);
+}
+
+fn send(conn: &mut Conn, verb: &CliVerb, prepared: Prepared) -> Result<(Done, bool, Option<String>)> {
     let instance = prepared.instance.clone();
     let machine = prepared.machine.clone();
     let mut last = Streaming::new(instance.clone(), false, None);
@@ -243,7 +269,7 @@ fn send(conn: &mut Conn, verb: &CliVerb, prepared: Prepared) -> Result<(Done, bo
     if !matches!(ending, Ok(Ending::Detached(_))) {
         last.replay();
     }
-    Ok(match ending? {
+    let (done, go_on) = match ending? {
         Ending::Exit(code) => (Done::Exit(code), code != CANCELLED_EXIT),
         Ending::Detached(result) => {
             for line in held_notes(last.held.as_deref().unwrap_or_default()) {
@@ -254,7 +280,8 @@ fn send(conn: &mut Conn, verb: &CliVerb, prepared: Prepared) -> Result<(Done, bo
         }
         Ending::Lost => (Done::Exit(lost(verb, last.instance.as_deref(), machine.as_deref())?), false),
         Ending::Old(why) => (Done::InProcess(why), false),
-    })
+    };
+    Ok((done, go_on, last.instance))
 }
 
 fn in_process(verb: &CliVerb, fed: &Fed, why: String) -> Result<Done> {
@@ -1812,6 +1839,14 @@ mod tests {
         assert!(in_process(&CliVerb::Stop { target: None }, &on("a"), "down".into()).is_err());
         assert_eq!(in_process(&stop("w"), &FED, "down".into()).unwrap(), Done::InProcess("down".into()));
         assert_eq!(in_process(&stop("@/w"), &FED, "down".into()).unwrap(), Done::InProcess("down".into()));
+    }
+
+    #[test]
+    fn only_a_verb_that_finished_here_asks_about_what_was_set_aside() {
+        assert!(asks_after(0, false));
+        assert!(!asks_after(CANCELLED_EXIT, false), "a cancelled verb asks nothing");
+        assert!(!asks_after(1, false), "nor a failed one");
+        assert!(!asks_after(0, true), "nor a detached one, still running");
     }
 
     #[test]

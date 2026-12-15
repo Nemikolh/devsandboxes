@@ -527,10 +527,10 @@ fn fresh_tells(last: &mut BTreeSet<String>, tells: &[String]) -> Vec<String> {
 }
 
 fn paused(instance: &str, path: &Path) -> String {
-    format!(
+    git_guard::one_line(&format!(
         "git guard: `{instance}` keeps rewriting `{}`; checking it again at the next devsandbox command",
         path.display()
-    )
+    ))
 }
 
 #[derive(Default)]
@@ -593,13 +593,16 @@ fn notify(instance: &str, body: &str) {
 }
 
 fn notice(act: &Acted) -> String {
-    let what = match (act.moved, &act.id) {
-        (true, _) => "git guard moved core.hooksPath out of",
-        (false, Some(_)) => "git guard set aside",
-        (false, None) => "git guard found",
+    let did = match (act.moved, &act.id) {
+        (true, Some(id)) => format!("; devsandbox moved it into the sandbox's git config ({id}): `devsandbox guard keep {id}` if it was you"),
+        (false, Some(id)) => format!("; devsandbox set it aside ({id}): `devsandbox guard keep {id}` if it was you"),
+        (_, None) => String::new(),
     };
-    let id = act.id.as_deref().map(|id| format!(" ({id})")).unwrap_or_default();
-    let body = format!("{what} {}{id}: {}", act.path.display(), act.findings.join("; "));
+    let body = git_guard::one_line(&format!(
+        "A sandbox changed {}, which your git reads{did}. Found: {}",
+        act.path.display(),
+        act.findings.join("; ")
+    ));
     match body.char_indices().nth(MAX_NOTICE) {
         Some((at, _)) => format!("{}…", &body[..at]),
         None => body,

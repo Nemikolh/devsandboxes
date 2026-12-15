@@ -94,6 +94,18 @@ per instance, labelled as the CLI takes it (`box/web`, `@/web` when a
 machine has instances), its sandbox and status as the hint; a cancel is a
 `cancelled` error. `rename` then asks the new name with `ask::line`.
 
+What the git guard set aside is asked about by
+`commands::guard::ask_noted` with `ask::review`, once a command succeeded
+and `commands::guard::asks` lets it (stdin and stderr terminals, no
+`--json`, no `--in-process`): one question per pending item, oldest
+first, under a tree of its path (instance and time as the hint), its
+findings and what devsandbox did, each made one line with no control
+character (`git_guard::one_line`); "Keep it: I made this change" (no
+hotkey, and what was typed ahead during the command is discarded before
+the first question: no key typed before it shows keeps a change) or
+"Leave it set aside" (`l`, preselected). A cancel leaves that item and
+the rest unanswered.
+
 `machine add`'s allowance question (`commands::machine::add`, its
 `AllowStep::Ask`) is the one `ask::multi`: one choice per
 `AllowInfo::flags` allowance (`allowance_choices`, labels in the CLI's
