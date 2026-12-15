@@ -4727,6 +4727,7 @@ fn an_instances_relays_past_its_cap_are_a_503_until_one_ends() {
     };
     let mut first = git_client(&rig);
     first.send("GET", FETCH_O_R, &git_headers(), b"");
+    waiting_for(1);
     let mut second = git_client(&rig);
     second.send("GET", FETCH_O_R, &git_headers(), b"");
     waiting_for(2);
