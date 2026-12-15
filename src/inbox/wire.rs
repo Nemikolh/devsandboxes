@@ -55,6 +55,10 @@ impl ApiError {
         Self::new("failed", message)
     }
 
+    pub fn busy(message: impl Into<String>) -> Self {
+        Self::new("busy", message)
+    }
+
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new("conflict", message)
     }

@@ -17,6 +17,10 @@
 //! lock released, so it may call back into the registry, but under the
 //! hook's own read lock: it must not call `on_change`. `Debug` never
 //! prints a request secret or a token.
+//!
+//! [`Pairings::drain`] (the daemon exiting) wakes every waiter, which
+//! answers `Pending` at once so the web server re-asks the next daemon,
+//! and refuses every open: no wait holds the exit.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
@@ -48,6 +52,7 @@ pub enum Refused {
     TooMany { retry_after: Duration },
     TooManyFromAddress { retry_after: Duration },
     TooSoon { retry_after: Duration },
+    Draining,
     Random(String),
 }
 
@@ -137,6 +142,7 @@ struct Request {
 struct Inner {
     requests: Vec<Request>,
     last_open: Vec<(String, Instant)>,
+    draining: bool,
 }
 
 type Hook = Box<dyn Fn() + Send + Sync>;
@@ -191,6 +197,11 @@ impl Pairings {
     fn with_codes(mut self, codes: CodeSource) -> Pairings {
         self.codes = codes;
         self
+    }
+
+    pub fn drain(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).draining = true;
+        self.ended.notify_all();
     }
 
     pub fn on_change(&self, hook: Hook) {
@@ -256,6 +267,9 @@ impl Pairings {
     }
 
     fn limit(g: &Inner, address: &str, now: Instant) -> Option<Refused> {
+        if g.draining {
+            return Some(Refused::Draining);
+        }
         if let Some((_, at)) = g.last_open.iter().find(|(a, _)| a == address) {
             return Some(Refused::TooSoon { retry_after: (*at + OPEN_EVERY).saturating_duration_since(now) });
         }
@@ -323,6 +337,9 @@ impl Pairings {
     }
 
     fn decide_locked(g: &mut Inner, devices: &Devices, id: &str, decision: Decision, now: Instant) -> Result<DecideOutcome, DecideError> {
+        if g.draining {
+            return Err(DecideError::NotFound);
+        }
         let request = g.requests.iter_mut().find(|r| r.id == id && r.state == State::Pending).ok_or(DecideError::NotFound)?;
         let (state, outcome) = match decision {
             Decision::Deny => (State::Denied, DecideOutcome::Denied),
@@ -360,7 +377,7 @@ impl Pairings {
                 break outcome;
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if left.is_zero() || g.draining {
                 break WaitOutcome::Pending;
             }
             let until = g.requests[at].until.saturating_duration_since(now);
@@ -594,6 +611,29 @@ mod tests {
     }
 
     #[test]
+    fn a_drain_ends_every_wait_pending_and_refuses_opens() {
+        let rig = Rig::new("drain");
+        let opened = rig.pairings.open("d", "10.0.0.1").unwrap();
+        let waiter = {
+            let pairings = rig.pairings.clone();
+            let (id, secret) = (opened.id.clone(), opened.secret.clone());
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                (pairings.wait(&id, &secret, Duration::from_secs(10)), started.elapsed())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        rig.pairings.drain();
+        let (outcome, took) = waiter.join().unwrap();
+        assert_eq!(outcome, WaitOutcome::Pending);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        let started = Instant::now();
+        assert_eq!(rig.pairings.wait(&opened.id, &opened.secret, Duration::from_secs(10)), WaitOutcome::Pending);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(rig.pairings.open("d", "10.0.0.2"), Err(Refused::Draining));
+    }
+
+    #[test]
     fn a_wrong_code_doesnt_consume_the_request() {
         let rig = Rig::new("wrong-code");
         let opened = rig.pairings.open("d", "10.0.0.1").unwrap();
@@ -663,6 +703,15 @@ mod tests {
         rig.pairings.decide(&opened.id, Decision::Deny).unwrap();
         rig.advance(KEEP_ENDED);
         assert_eq!(rig.pairings.wait(&opened.id, &opened.secret, Duration::ZERO), WaitOutcome::Unknown);
+    }
+
+    #[test]
+    fn a_draining_registry_mints_nothing() {
+        let rig = Rig::new("drain-decide");
+        let opened = rig.pairings.open("d", "10.0.0.1").unwrap();
+        rig.pairings.drain();
+        assert!(matches!(rig.pairings.decide(&opened.id, approve(&opened.code)), Err(DecideError::NotFound)));
+        assert!(rig.devices.list().unwrap().is_empty());
     }
 
     #[test]

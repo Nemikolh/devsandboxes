@@ -153,7 +153,10 @@ Idle exit, handoff and `shutdown` share one exit path (`daemon::run`):
 listener and socket go, subscribers get `closing` (`reason`: `handoff`,
 `shutdown`, `idle`), the permission requests drain (`Registry::drain`:
 held calls and `access wait` answered `pending`,
-[broker](../credentials/broker.md#permission-requests)), the host poll
+[broker](../credentials/broker.md#permission-requests)), and so do the
+web pairing requests (`Pairings::drain`: `webPairing.wait` answered
+`pending`, `webPairing.open` refused `busy`,
+[devices](../web/devices.md#pairing-requests)), the host poll
 stops, the git guard watch is told to stop (no pass starts after it, and a
 running one skips what is left of its reads), and every bridge is quiesced
 (`Host::quiesce`: `Caps(0)`, so the

@@ -42,9 +42,10 @@
 //!   where its placement moves code to (`fleet::placed::fleet_root`).
 //!
 //! Under `trust = "full"` none of that: the peer has the API a local client
-//! has, except `member.*`, `membership.*`, `graph.*`, `link.*`, `links.*`, `access.*` and
-//! `credentials.*` (this member's own settings, membership log and link graph, its links,
-//! and its brokered credentials with their permission requests, the `access` topic too),
+//! has, except `member.*`, `membership.*`, `graph.*`, `link.*`, `links.*`, `access.*`,
+//! `credentials.*`, `webPairing.*` and `webDevices.*` (this member's own settings, membership
+//! log and link graph, its links, its brokered credentials with their permission requests,
+//! and its web dashboard's devices and pairing requests; the `access` and `web` topics too),
 //! refused under both; a verb's `env` is still the peer's when it
 //! has one.
 //!
@@ -469,11 +470,16 @@ pub fn admit_fleet(method: &str, params: &Value, from: Option<&Peer>, log: Optio
 }
 
 pub fn admit(method: &str, mut params: Value, peer: &Peer, reach: &Reach, state: &Path) -> Result<Value, ApiError> {
-    if ["member.", "membership.", "graph.", "link.", "links.", "placements.", "access.", "credentials."].iter().any(|p| method.starts_with(p)) {
+    const OWN: &[&str] =
+        &["member.", "membership.", "graph.", "link.", "links.", "placements.", "access.", "credentials.", "webPairing.", "webDevices."];
+    if OWN.iter().any(|p| method.starts_with(p)) {
         return Err(ApiError::denied(format!("`{method}` is this member's own: local clients only")));
     }
-    if method == "subscribe" && params.get("topics").and_then(Value::as_array).is_some_and(|t| t.iter().any(|t| t == "access")) {
-        return Err(ApiError::denied("`access` is this member's own: local clients only"));
+    if method == "subscribe" {
+        let topics = params.get("topics").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        if let Some(own) = topics.iter().filter_map(Value::as_str).find(|t| ["access", "web"].contains(t)) {
+            return Err(ApiError::denied(format!("`{own}` is this member's own: local clients only")));
+        }
     }
     if method.starts_with("fleet.") {
         return Err(ApiError::denied(format!("`{method}` goes by this host's control plane, not its trust table")));
@@ -1143,14 +1149,18 @@ mod tests {
         let e = admit("gc", gc, &s, &fleet(&root), &state).unwrap_err();
         assert_eq!(e.code, "denied");
         assert!(e.message.contains("host maintenance"), "{}", e.message);
-        for m in ["member.get", "member.set", "membership.get", "membership.adopt", "membership.sign", "link.attach", "link.anything", "links.inbound", "fleet.leave", "fleet.rm", "access.pending", "access.decide", "credentials.login"] {
+        for m in ["member.get", "member.set", "membership.get", "membership.adopt", "membership.sign", "link.attach", "link.anything", "links.inbound", "fleet.leave", "fleet.rm", "access.pending", "access.decide", "credentials.login", "webPairing.open", "webPairing.wait", "webPairing.pending", "webPairing.decide", "webDevices.list", "webDevices.rename", "webDevices.revoke", "webDevices.verify"] {
             for reach in [&r, &fleet(&root)] {
                 assert_eq!(admit(m, json!({}), &s, reach, &state).unwrap_err().code, "denied", "{m}");
             }
+            use crate::serve::machines::forward::{is_here, is_quick};
+            assert!(!is_quick(m) && !is_here(m), "{m} takes no `machine`");
         }
         for reach in [&r, &fleet(&root)] {
-            let e = admit("subscribe", json!({"topics": ["instances", "access"]}), &s, reach, &state).unwrap_err();
-            assert_eq!(e.code, "denied");
+            for own in ["access", "web"] {
+                let e = admit("subscribe", json!({"topics": ["instances", own]}), &s, reach, &state).unwrap_err();
+                assert_eq!(e.code, "denied", "{own}");
+            }
         }
         let p = json!({"topics": ["instances", "forwards"]});
         assert_eq!(admit("subscribe", p.clone(), &s, &r, &state).unwrap(), p);

@@ -236,6 +236,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     let mut shared = Shared::new(opts.version.clone(), inbox, state, join);
     shared.home = opts.home.clone().or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     shared.socket_dir = dir.to_path_buf();
+    shared.desktop = opts.host;
     shared.local_capacity = opts.local_capacity.clone();
     if let Some(installed) = &opts.runtime_installed {
         shared.installed = Arc::clone(installed);
@@ -358,6 +359,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         let _ = shared.broker.set(Arc::clone(broker));
     }
     publish_access(&shared);
+    publish_web_pairing(&shared);
     shared.asks.log_to(log);
     shared.asks.load();
     if opts.pin_builds {
@@ -792,6 +794,9 @@ struct Shared {
     pin_skipped: Mutex<Option<String>>,
     asks: Arc<crate::broker::asks::Registry>,
     broker: OnceLock<Arc<crate::broker::serve::Service>>,
+    web_devices: Arc<crate::web_devices::devices::Devices>,
+    pairings: Arc<crate::web_devices::pairing::Pairings>,
+    desktop: bool,
 }
 
 type PinTrigger = Option<(String, String)>;
@@ -799,6 +804,7 @@ type PinTrigger = Option<(String, String)>;
 impl Shared {
     fn new(version: Version, inbox: PathBuf, state: PathBuf, join: Join) -> Self {
         let data = state.parent().map(Path::to_path_buf).unwrap_or_default();
+        let web_devices = Arc::new(crate::web_devices::devices::Devices::new(&data));
         Self {
             version,
             inbox,
@@ -849,6 +855,9 @@ impl Shared {
             pin_skipped: Mutex::default(),
             asks: Arc::new(crate::broker::asks::Registry::new(data)),
             broker: OnceLock::new(),
+            pairings: Arc::new(crate::web_devices::pairing::Pairings::new(Arc::clone(&web_devices))),
+            web_devices,
+            desktop: false,
         }
     }
 
@@ -1514,6 +1523,7 @@ impl Shared {
     fn drain(&self, timeout: Duration) {
         self.draining.store(true, Ordering::SeqCst);
         self.asks.drain();
+        self.pairings.drain();
         for conn in self.conns.lock().unwrap().values() {
             let _ = conn.stream.shutdown(Shutdown::Read);
         }
@@ -1533,6 +1543,45 @@ fn publish_access(shared: &Arc<Shared>) {
             shared.publish(Topic::Access, |p| p.access = true);
         }
     }));
+}
+
+fn publish_web_pairing(shared: &Arc<Shared>) {
+    let weak = Arc::downgrade(shared);
+    shared.pairings.on_change(Box::new(move || {
+        if let Some(shared) = weak.upgrade() {
+            shared.publish(Topic::Web, |p| p.web_pairing = true);
+        }
+    }));
+}
+
+pub(crate) fn pairing_popup(name: &str, address: &str) -> String {
+    format!(
+        "A device wants into devsandbox web: {name} ({}). Type the code it shows in devsandbox's dashboard or `devsandbox web approve`.",
+        crate::open::printable(address)
+    )
+}
+
+impl api::WebPairing for Shared {
+    fn devices(&self) -> &crate::web_devices::devices::Devices {
+        &self.web_devices
+    }
+
+    fn pairings(&self) -> &crate::web_devices::pairing::Pairings {
+        &self.pairings
+    }
+
+    fn opened(&self, name: &str, address: &str) {
+        let body = pairing_popup(name, address);
+        log(&format!("web: {body}"));
+        if self.desktop {
+            let popup = crate::inbox::ShownPopup { key: None, level: crate::devsbd::notify::Level::Warn, body };
+            crate::devsbd::desktop::notify_desktop("web", &popup);
+        }
+    }
+
+    fn devices_changed(&self) {
+        self.publish(Topic::Web, |p| p.web_devices = true);
+    }
 }
 
 fn open_done(shared: &Arc<Shared>) -> crate::open::OnDone {
@@ -1576,6 +1625,8 @@ struct Pending {
     opens: Vec<Value>,
     roots: bool,
     access: bool,
+    web_pairing: bool,
+    web_devices: bool,
     closing: Option<&'static str>,
     inbound: Option<String>,
     cycle: Option<Option<String>>,
@@ -1605,6 +1656,8 @@ impl Pending {
             || !self.opens.is_empty()
             || self.roots
             || self.access
+            || self.web_pairing
+            || self.web_devices
             || self.closing.is_some()
             || self.cycle.is_some()
     }
@@ -1637,6 +1690,12 @@ impl Pending {
         }
         if std::mem::take(&mut self.access) {
             out.push(Notification { method: "access.changed".into(), params: json!({}) });
+        }
+        if std::mem::take(&mut self.web_pairing) {
+            out.push(Notification { method: "webPairing.changed".into(), params: json!({}) });
+        }
+        if std::mem::take(&mut self.web_devices) {
+            out.push(Notification { method: "webDevices.changed".into(), params: json!({}) });
         }
         if let Some(why) = self.cycle.take() {
             let params = match why {
@@ -2532,7 +2591,7 @@ fn local_call(method: &str, params: Value, shared: &Shared, conn: &ConnState) ->
     let forwards = shared.forwards.get().map(|h| h as &dyn api::Forwarding);
     let data = shared.data_dir().filter(|_| (shared.installed)());
     let host = Some(api::HostPaths { state: &shared.state, home: shared.home.as_deref(), data, member: shared.member.as_deref() });
-    api::call(method, params, &api::Ctx { inbox: &shared.inbox, client: &conn.audit, bridges, forwards, access: Some(&shared.asks), host })
+    api::call(method, params, &api::Ctx { inbox: &shared.inbox, client: &conn.audit, bridges, forwards, access: Some(&shared.asks), web: Some(shared), host })
 }
 
 fn forward(id: Option<u64>, method: &str, params: Value, machine: &str, shared: &Shared) -> Response {
@@ -3296,6 +3355,10 @@ fn subscribe(params: Value, conn: &mut ConnState, on: bool) -> Result<Value, api
                     Topic::Opens => p.opens.clear(),
                     Topic::Roots => p.roots = false,
                     Topic::Access => p.access = false,
+                    Topic::Web => {
+                        p.web_pairing = false;
+                        p.web_devices = false;
+                    }
                 }
             }
         }
@@ -4440,6 +4503,81 @@ pub(crate) mod tests {
         other.get_ref().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
         let mut line = String::new();
         assert!(other.read_line(&mut line).is_err() || line.is_empty(), "{line}");
+    }
+
+    #[test]
+    fn web_subscribers_hear_pairings_and_devices_change() {
+        let shared = bare_shared("web-store");
+        publish_web_pairing(&shared);
+        let mut web = subscribed(&shared, 1, json!(["web"]));
+        let mut other = subscribed(&shared, 2, json!(["inbox", "instances", "forwards", "access"]));
+        for event in ["webPairing.changed", "webDevices.changed"] {
+            assert_eq!(crate::serve::dts::prop_type("ApiEvents", event).as_deref(), Some("{}"), "{event}");
+        }
+        let until = |reader: &mut BufReader<std::os::unix::net::UnixStream>, notes: &mut Vec<Value>, method: &str| {
+            loop {
+                if let Some(i) = notes.iter().position(|n| n["method"] == method) {
+                    assert_eq!(notes.remove(i)["params"], json!({}));
+                    return;
+                }
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                notes.push(serde_json::from_str(&line).unwrap());
+            }
+        };
+        let (r, mut notes) = ask(&mut web, "webPairing.open", json!({"name": "iPhone", "address": "10.0.0.1"}));
+        let (id, code) = (r["result"]["id"].clone(), r["result"]["code"].clone());
+        until(&mut web, &mut notes, "webPairing.changed");
+        let (r, more) = ask(&mut web, "webPairing.decide", json!({"id": id, "code": code}));
+        assert_eq!(r["result"]["approved"], true, "{r}");
+        notes.extend(more);
+        until(&mut web, &mut notes, "webPairing.changed");
+        until(&mut web, &mut notes, "webDevices.changed");
+        let device = r["result"]["device"]["id"].clone();
+        let (r, more) = ask(&mut web, "webDevices.revoke", json!({"id": device}));
+        assert_eq!(r["result"], json!({"ok": true}));
+        notes.extend(more);
+        until(&mut web, &mut notes, "webDevices.changed");
+        other.get_ref().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let mut line = String::new();
+        assert!(other.read_line(&mut line).is_err() || line.is_empty(), "{line}");
+    }
+
+    #[test]
+    fn a_drain_ends_a_pairing_wait_and_refuses_opens() {
+        let shared = bare_shared("web-drain");
+        let mut conn = subscribed(&shared, 1, json!([]));
+        let (r, _) = ask(&mut conn, "webPairing.open", json!({"name": "d", "address": "10.0.0.1"}));
+        let (id, secret) = (r["result"]["id"].clone(), r["result"]["secret"].clone());
+        let waiter = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let mut conn = subscribed(&shared, 2, json!([]));
+                let started = Instant::now();
+                let (r, _) = ask(&mut conn, "webPairing.wait", json!({"id": id, "secret": secret, "timeoutMs": 20_000}));
+                (r, started.elapsed())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        shared.drain(DRAIN_TIMEOUT);
+        assert!(started.elapsed() < Duration::from_secs(2), "the wait held the drain: {:?}", started.elapsed());
+        let (r, took) = waiter.join().unwrap();
+        assert_eq!(r["result"], json!({"state": "pending"}));
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert_eq!(shared.pairings.open("d", "10.0.0.2"), Err(crate::web_devices::pairing::Refused::Draining));
+    }
+
+    #[test]
+    fn a_web_method_takes_no_machine() {
+        let shared = bare_shared("web-machine");
+        let mut conn = subscribed(&shared, 1, json!([]));
+        for method in ["webPairing.open", "webPairing.pending", "webDevices.list", "webDevices.verify"] {
+            let (r, _) = ask(&mut conn, method, json!({"machine": "m", "name": "d", "address": "a", "token": "t"}));
+            assert_eq!(r["error"]["code"], "invalid", "{method}: {r}");
+            assert!(r["error"]["message"].as_str().unwrap().contains("can't take a machine yet"), "{r}");
+        }
+        assert_eq!(shared.pairings.pending(), [], "nothing opened here either");
     }
 
     #[test]

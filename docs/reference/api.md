@@ -36,12 +36,14 @@ checks the typings against the wire structs).
 | bridges, forwards | `bridges.ensure`, `helper.call`, `forwards.list\|add\|rm` | no |
 | endpoints | `endpoint.open` (local clients only) | its own (a fleet `ENDPOINT` stream, never forwarded) |
 | access | `access.pending\|decide` (local only) | no |
+| web | `webPairing.open\|wait\|pending\|decide`, `webDevices.list\|rename\|revoke\|verify` (local only) | no |
 | verbs | `run`, `rebuild`, `start`, `stop`, `rm`, `services.rebuild`, `gc` | yes (own `API` stream) |
 | machines | `machines.probe\|add\|list\|get\|rm`, `member.get\|set`, `membership.get\|adopt\|sign\|propose\|pending\|approve\|deny\|rotate\|controlPlane`, `graph.get`, `capacity.get`, `code.haves`, `instances.fetch` and `open.deliver` (peers only), `mesh.folders`, `placements.fetch` (local only) | no (`placements.fetch` names the machine it fetches from) |
 
 Notifications: `inbox.changed`, `inbox.shown`, `instances.changed`,
 `instances.snapshot`, `forwards.changed`, `forwards.status`,
-`opens.done`, `roots.changed`, `access.changed`, `closing` (*Notifications*); `output`, `progress` (a verb's, *Verbs*);
+`opens.done`, `roots.changed`, `access.changed`, `webPairing.changed`,
+`webDevices.changed`, `closing` (*Notifications*); `output`, `progress` (a verb's, *Verbs*);
 `helper.record` (a `helper.call`'s).
 
 ## Transport
@@ -113,7 +115,7 @@ absent otherwise (`confirm` included; `approve`: *Verbs*).
 
 | code | |
 |---|---|
-| `not-found` | the thread, action, directory, instance, sandbox, service, forward, machine or pending permission request named doesn't exist |
+| `not-found` | the thread, action, directory, instance, sandbox, service, forward, machine, pending permission request, web device or pending pairing request named doesn't exist |
 | `invalid` | bad params (missing, wrong type, unknown value), an op that makes no sense for its target, a `machine` on a method that doesn't take one, or a `machine` that isn't a non-empty string |
 | `unknown-method` | no such method on this daemon |
 | `denied` | the target refuses it (an archived thread is read-only; a thread that takes no replies), or a remote caller's trust doesn't reach it (*Remote callers*) |
@@ -125,6 +127,7 @@ absent otherwise (`confirm` included; `approve`: *Verbs*).
 | `bind-failed` | a forward's host port couldn't be bound (in use, privileged, an address not on this host) |
 | `failed` | a verb exited non-zero; `data`: `{"exit": n, "instance": name \| null}` (*Verbs*). Also a machine that couldn't be reached: ssh failed, the hello failed or the protocols differ, the link is `unreachable` (*Machines*) |
 | `confirm` | an `rm` sent with `ask: true` needs an answer; `message` is the question, nothing was removed (*Verbs*) |
+| `busy` | a limit on how often it may be asked was reached, or the daemon is restarting: a `webPairing.open` past its bounds or during a drain (*Web devices*); the message says in how many seconds to retry |
 | `approve` | a `run` sent with `ask: true` reached a claim version its credential hasn't approved; `data`: `{"credential", "version"}` (short), recorded pending, the run rolled back (*Verbs*) |
 | `internal` | the daemon failed (store unreadable, …); logged in `serve.log` |
 
@@ -134,8 +137,8 @@ A remote caller's connection is served with this member's trust table
 ([fleet.md](../architecture/daemon/fleet.md#the-trust-table)), read from
 its `member.toml` per request: a link peer's channel streams (those the
 daemon answers in-process on the links it dials, and those after
-`link.attach`, below). `member.*`, `membership.*`, `graph.*`, `link.*`, `links.*`, `placements.*`, `access.*`, `credentials.*`, `instances.attach` and `endpoint.open` are
-`denied` under either trust, as are a `subscribe` to the `access` topic and a hello's handoff. Under `trust = "worker"` (the
+`link.attach`, below). `member.*`, `membership.*`, `graph.*`, `link.*`, `links.*`, `placements.*`, `access.*`, `credentials.*`, `webPairing.*`, `webDevices.*`, `instances.attach` and `endpoint.open` are
+`denied` under either trust, as are a `subscribe` to the `access` or `web` topic and a hello's handoff. Under `trust = "worker"` (the
 default) the caller may call `hello`, `subscribe` / `unsubscribe`
 (`instances` and `roots` only), `instances.watch` / `unwatch`, the quick calls (the
 `machine`-taking methods in the index but the verbs), `capacity.get`,
@@ -1136,6 +1139,94 @@ request `R-…` ``: answered meanwhile, past its late window, or never
 raised), `internal` (the answer couldn't be written: the request stays
 pending).
 
+## Web devices
+
+The browsers paired with the web dashboard and the requests by which a
+new one pairs ([devices](../architecture/web/devices.md)): a device
+opens a request and shows its 6-digit code; typing that code here
+approves it, and the request's secret, held by that browser alone,
+fetches the device's token. Local clients only (*Remote callers*).
+Paired devices live in `web-devices.json`; requests in memory only, so a
+restarted daemon has none.
+
+### Web device
+
+| field | |
+|---|---|
+| `id` | `D-` and 12 Crockford base32 characters |
+| `name` | from the browser's User-Agent, or as renamed |
+| `paired`, `last_seen` | unix seconds; `last_seen` is written at most hourly |
+
+Never the token or its hash.
+
+### `webPairing.open`
+
+Params: `{"name": "iPhone · Safari", "address": "192.168.1.23"}`, the
+device's name and where it connected from. Result: `{"id": "P-…",
+"code": "482913", "secret": "<64 hex>"}`. The secret goes to the
+requesting browser only; the code is what it shows. Raises a desktop
+notification naming the device and its address, never the code. A
+request expires 5 min after it opened.
+
+Errors: `invalid` (an empty name, one over 64 characters or holding a
+control or invisible formatting character), `busy` (5 requests already
+open, 2 from this address, or one opened from this address within 10 s,
+even if it ended since: `retry in <n>s`; or the daemon is exiting:
+`the daemon is restarting: retry in 1s`).
+
+### `webPairing.wait`
+
+Params: `{"id": "P-…", "secret": "…", "timeoutMs"?: n}`. Waits up to
+`timeoutMs` (default and cap 25 s) for the request to end. Result:
+`{"state": "approved", "token": "<64 hex>", "device": "D-…"}`, or
+`{"state": "denied" | "expired" | "pending" | "unknown"}`: `pending`,
+not decided yet, call again; `unknown`, no such request for this
+secret (a wrong secret and an unknown id answer alike) or its outcome
+already answered. A daemon that starts exiting answers every wait
+`pending` at once. Each outcome is answered once, and kept 60 s for its
+waiter. The token, the device's cookie, appears in `approved` only.
+
+### `webPairing.pending`
+
+Params: none. Result: `{"requests": [{"id": "P-…", "name": "…",
+"address": "…", "age": n}, …]}`, the open requests, oldest first;
+`age` in seconds. Never a code or a secret.
+
+### `webPairing.decide`
+
+Params: `{"id"?: "P-…", "code"?: "482913", "deny"?: true}`. Approving
+takes the `code` the device shows, with `id` or alone (the pending
+request with that code); denying takes `deny: true` and `id` or
+`code`. An approval pairs the device. Result: `{"request": "P-…",
+"approved": true, "device": device}` (`device` absent on a denial).
+
+Errors: `invalid` (an approval without `code`, a denial without `id`
+or `code`, or `the code doesn't match`: the request stays pending),
+`not-found` (no pending request by that id or code: decided, expired
+or never opened), `internal` (the device couldn't be stored: the
+request stays pending).
+
+### `webDevices.list`
+
+Params: none. Result: `{"devices": [device, …]}`, in pairing order.
+
+### `webDevices.rename`
+
+Params: `{"id": "D-…", "name": "…"}`. Result: the device as renamed.
+Errors: `not-found` (no such device), `invalid` (a name as
+`webPairing.open` refuses it).
+
+### `webDevices.revoke`
+
+Params: `{"id": "D-…"}`. Deletes the device: its token lets no one in
+any more. Result: `{"ok": true}`. Errors: `not-found`.
+
+### `webDevices.verify`
+
+Params: `{"token": "…"}`. Result: `{"device": "D-…"}`, the device the
+token belongs to, or `{"device": null}`. Writes the device's
+`last_seen` when it is over an hour old; no notification.
+
 ## Verbs
 
 `run`, `rebuild`, `start`, `stop` and `rm` are methods taking the CLI
@@ -1833,7 +1924,7 @@ A forwarded verb holds this daemon while its ssh runs (*Holders*).
 
 ### `subscribe` / `unsubscribe`
 
-Params: `{"topics": ["inbox", "instances", "forwards", "opens", "roots", "access"]}`. Result: `{"ok": true}`.
+Params: `{"topics": ["inbox", "instances", "forwards", "opens", "roots", "access", "web"]}`. Result: `{"ok": true}`.
 Unknown topics are `invalid`. Notifications are coarse ("something
 changed, re-fetch"): subscribe first, then fetch, so nothing falls in
 between.
@@ -1849,6 +1940,8 @@ between.
 | `opens.done` | `opens` | `{"instance": "<name>", "url": "…", "profile": "<p>" \| null, "outcome": "opened" \| "refused" \| "failed", "why": "…" \| null, "line": "…"}` | what became of one URL a container opened ([bridges](../architecture/helper/bridges.md#opening-urls-kind-open)), from the host that knows: the instance's host for a refusal at intake (control characters, scheme, too old, rate limit; `profile` `null`), a brokered login's authorize URL it refused ([broker](../architecture/credentials/broker.md#brokered-login); `profile` `null`) or a failed delivery to a fleet member (the member's refusal included), the opening host when it opened it or couldn't (no display, the URL's own loopback port not forwarded, no opener, a failed spawn). `instance` is `machine/name` for an open delivered from another member; `url` the one opened (rewritten to a forward's port), else the one given; `why` the refusal or failure, or for `opened` the callback ports that couldn't be forwarded (`cannot forward callback port 8085`). `line` is the dashboard's status-line text (`web: opened https://… (work)`, `web: open refused: rate limit (5 per 10s)`, `web: open failed: no display on this host`; a URL past 120 characters is cut there with `…`). Every open is its own: up to the last 8 unwritten are kept |
 | `roots.changed` | `roots` | `{}` | what `roots.list` lists here moved (checked every 0.5 s, on a write of `state.toml`, `member.toml` or the signed copies' `installed.toml`, or `~/.devsandboxes` appearing or going): an instance's root recorded or its last instance removed, a root picked or dropped (`machine roots add\|rm`), a signed copy installed. A write that leaves the set as it was isn't one |
 | `access.changed` | `access` (local only) | `{}` | what `access.pending` lists changed: a request opened, a call joined or left it (answered, its hold ended), it was answered, or it left past its late window (seen within a container poll, at most 60 s) |
+| `webPairing.changed` | `web` (local only) | `{}` | what `webPairing.pending` lists changed: a request opened, was decided, or expired (noticed by the next call on the requests) |
+| `webDevices.changed` | `web` (local only) | `{}` | a web device was paired (an approval), renamed or revoked; a `webDevices.verify` is none |
 | `closing` | any | `{"reason": "handoff" \| "idle" \| "shutdown"}` | the daemon is exiting; reconnect (which starts a new one) |
 
 Notifications coalesce: many changes before one is written are one line.

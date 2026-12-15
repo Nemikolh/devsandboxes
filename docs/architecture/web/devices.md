@@ -75,6 +75,13 @@ them, and the page opens a new one.
   request is gone; an unclaimed ending is dropped `KEEP_ENDED` (60 s)
   after it. A wrong secret and an unknown id both answer `Unknown`, so a
   caller guessing learns nothing; the code alone gets no token.
+- **Drain.** `Pairings::drain`, as the daemon exits (`Shared::drain`),
+  wakes every waiter, which answers `Pending` at once, and refuses every
+  later open (`Refused::Draining`) and approval (`DecideError::NotFound`,
+  so no device is minted whose token no browser would get) and makes
+  every later wait answer `Pending` without blocking: no waiting browser holds the exit for
+  `DRAIN_TIMEOUT`, and the web server re-asks the next daemon, which has
+  no requests (they are memory-only), so the page opens a new one.
 - **List.** `Pairings::pending` gives each pending request's id, name,
   address and age (`PendingView`), never its code or secret;
   `Pairings::lookup_by_code` finds a pending request's id by its code.
@@ -86,3 +93,29 @@ them, and the page opens a new one.
   place of the secret and the token.
 - **Clock.** `Pairings::with_clock` takes the clock, so tests expire
   requests without sleeping.
+
+## In the daemon
+
+The daemon's `Shared` holds one `Devices` and one `Pairings` over it,
+from the data dir as the permission requests' registry is, and serves
+them as the `webPairing.*` and `webDevices.*` methods
+([API](../../reference/api.md#web-devices)): `serve::api` reaches them
+through the `WebPairing` trait on its `Ctx`, answering wire views
+(`WebDevice`, `PairingOpened`, `PairingWaited`, `PairingRequest`,
+`PairingDecided`), never the store's types; a limit `open` hits is
+`busy`, with the seconds to wait, and so is an `open` on a draining
+daemon.
+
+- **Topic `web`.** `Pairings::on_change` publishes `webPairing.changed`
+  (`publish_web_pairing`); the API publishes `webDevices.changed` after an
+  approval, a rename or a revoke (`WebPairing::devices_changed`), never
+  after a verify: the web server drops its cached verifies on it, so a
+  verify's `last_seen` write announcing itself would flush them over and
+  over.
+- **A desktop notification** per opened request
+  (`WebPairing::opened`, `desktop::notify_desktop`, as fleet notices do,
+  only on a host daemon): the device's name and address and where to
+  type its code, never the code, which only the device shows.
+- **Local only.** `lent::admit` refuses `webPairing.*`, `webDevices.*`
+  and a `subscribe` to `web` to every fleet peer, under either trust, and
+  none of them takes a `machine`: the devices are this host's.

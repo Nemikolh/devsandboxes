@@ -29,6 +29,8 @@ use crate::devsbd::rpc::Obj;
 use crate::config_identity::ops as identity_ops;
 use crate::inbox::wire::{self, Addr, resolve};
 use crate::inbox::{Inbox, Kind, Op, View, ops};
+use crate::web_devices::devices::{Device, Devices, InvalidName};
+use crate::web_devices::pairing::{DecideError, DecideOutcome, Decision, Pairings, Refused, WaitOutcome};
 pub use crate::inbox::wire::{ApiError, ThreadDetail};
 
 pub struct Ctx<'a> {
@@ -37,6 +39,7 @@ pub struct Ctx<'a> {
     pub bridges: Option<&'a dyn Bridging>,
     pub forwards: Option<&'a dyn Forwarding>,
     pub access: Option<&'a Registry>,
+    pub web: Option<&'a dyn WebPairing>,
     pub host: Option<HostPaths<'a>>,
 }
 
@@ -61,7 +64,16 @@ pub trait Bridging {
     fn wait_ready(&self, container: &str, ticket: u64, timeout: Duration) -> Readiness;
 }
 
+pub trait WebPairing {
+    fn devices(&self) -> &Devices;
+    fn pairings(&self) -> &Pairings;
+    fn opened(&self, name: &str, address: &str);
+    fn devices_changed(&self);
+}
+
 pub const MAX_ENSURE_WAIT: Duration = Duration::from_secs(15);
+
+pub const MAX_PAIRING_WAIT: Duration = Duration::from_secs(25);
 
 
 type Answer = Result<Value, ApiError>;
@@ -146,6 +158,14 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
         "forwards.rm" => forwards_rm(parse(params)?, ctx),
         "access.pending" => access_pending(ctx),
         "access.decide" => access_decide(parse(params)?, ctx),
+        "webPairing.open" => web_pairing_open(parse(params)?, ctx),
+        "webPairing.wait" => web_pairing_wait(parse(params)?, ctx),
+        "webPairing.pending" => web_pairing_pending(ctx),
+        "webPairing.decide" => web_pairing_decide(parse(params)?, ctx),
+        "webDevices.list" => web_devices_list(ctx),
+        "webDevices.rename" => web_devices_rename(parse(params)?, ctx),
+        "webDevices.revoke" => web_devices_revoke(parse(params)?, ctx),
+        "webDevices.verify" => web_devices_verify(parse(params)?, ctx),
         other => Err(ApiError::unknown_method(other)),
     }
 }
@@ -173,6 +193,10 @@ pub enum Topic {
     /// `access.changed`: what `access.pending` lists changed, re-fetch.
     /// Local clients only.
     Access,
+    /// `webPairing.changed`: what `webPairing.pending` lists changed;
+    /// `webDevices.changed`: a device was paired, renamed or revoked.
+    /// Re-fetch. Local clients only.
+    Web,
 }
 
 impl Topic {
@@ -184,6 +208,7 @@ impl Topic {
             "opens" => Some(Topic::Opens),
             "roots" => Some(Topic::Roots),
             "access" => Some(Topic::Access),
+            "web" => Some(Topic::Web),
             _ => None,
         }
     }
@@ -198,7 +223,7 @@ pub fn topics(params: Value) -> Result<Vec<Topic>, ApiError> {
     let p: TopicsParams = parse(params)?;
     p.topics
         .iter()
-        .map(|t| Topic::parse(t).ok_or_else(|| ApiError::invalid(format!("unknown topic `{t}` (inbox, instances, forwards, opens, roots, access)"))))
+        .map(|t| Topic::parse(t).ok_or_else(|| ApiError::invalid(format!("unknown topic `{t}` (inbox, instances, forwards, opens, roots, access, web)"))))
         .collect()
 }
 
@@ -1240,6 +1265,242 @@ fn access_decide(p: DecideParams, ctx: &Ctx) -> Answer {
     Ok(json!({ "request": AccessRequest::new(&request) }))
 }
 
+/// A paired web device, as `webDevices.*` show it: never its token or the
+/// token's hash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WebDevice {
+    /// `D-` and 12 Crockford base32 characters.
+    pub id: String,
+    pub name: String,
+    /// Unix seconds.
+    pub paired: u64,
+    /// Unix seconds, written at most hourly.
+    pub last_seen: u64,
+}
+
+impl WebDevice {
+    fn new(d: Device) -> WebDevice {
+        WebDevice { id: d.id, name: d.name, paired: d.paired, last_seen: d.last_seen }
+    }
+}
+
+/// `webPairing.open`'s answer. The secret is the requesting browser's
+/// alone: `webPairing.wait` takes it; the code is what the device shows.
+#[derive(Serialize, Deserialize)]
+pub struct PairingOpened {
+    /// `P-` and 12 Crockford base32 characters.
+    pub id: String,
+    /// 6 digits.
+    pub code: String,
+    pub secret: String,
+}
+
+/// `webPairing.wait`'s answer.
+#[derive(Serialize, Deserialize)]
+pub struct PairingWaited {
+    /// `approved`, `denied`, `expired`, `pending` (not decided yet: call
+    /// again) or `unknown` (no such request for this secret, or its outcome
+    /// already answered).
+    pub state: String,
+    /// The device's token, its cookie: `approved` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// The device's id: `approved` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+/// A pending pairing request as `webPairing.pending` lists it: never its
+/// code or secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairingRequest {
+    pub id: String,
+    /// The device's name, from its User-Agent.
+    pub name: String,
+    /// Where it connected from.
+    pub address: String,
+    /// Seconds since it opened.
+    pub age: u64,
+}
+
+/// `webPairing.decide`'s answer.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PairingDecided {
+    /// The request's id.
+    pub request: String,
+    pub approved: bool,
+    /// The device the approval paired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<WebDevice>,
+}
+
+fn pairing<'a>(ctx: &Ctx<'a>) -> Result<&'a dyn WebPairing, ApiError> {
+    ctx.web.ok_or_else(|| ApiError::internal(anyhow::anyhow!("this daemon pairs no web devices")))
+}
+
+fn retry_secs(d: Duration) -> u64 {
+    (d.as_secs() + u64::from(d.subsec_nanos() > 0)).max(1)
+}
+
+fn refused(r: Refused) -> ApiError {
+    match r {
+        Refused::Name(e) => ApiError::invalid(e.to_string()),
+        Refused::TooMany { retry_after } => {
+            ApiError::busy(format!("too many pairing requests are open: retry in {}s", retry_secs(retry_after)))
+        }
+        Refused::TooManyFromAddress { retry_after } => ApiError::busy(format!(
+            "too many pairing requests are open from this address: retry in {}s",
+            retry_secs(retry_after)
+        )),
+        Refused::TooSoon { retry_after } => ApiError::busy(format!(
+            "a pairing request opened from this address just now: retry in {}s",
+            retry_secs(retry_after)
+        )),
+        Refused::Draining => ApiError::busy("the daemon is restarting: retry in 1s"),
+        Refused::Random(e) => ApiError::internal(anyhow::anyhow!(e)),
+    }
+}
+
+#[derive(Deserialize)]
+struct PairOpenParams {
+    name: String,
+    address: String,
+}
+
+fn web_pairing_open(p: PairOpenParams, ctx: &Ctx) -> Answer {
+    let web = pairing(ctx)?;
+    let opened = web.pairings().open(&p.name, &p.address).map_err(refused)?;
+    web.opened(p.name.trim(), &p.address);
+    to_value(PairingOpened { id: opened.id, code: opened.code, secret: opened.secret })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairWaitParams {
+    id: String,
+    secret: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+fn web_pairing_wait(p: PairWaitParams, ctx: &Ctx) -> Answer {
+    let web = pairing(ctx)?;
+    let timeout = p.timeout_ms.map_or(MAX_PAIRING_WAIT, |ms| Duration::from_millis(ms).min(MAX_PAIRING_WAIT));
+    let state = |s: &str| PairingWaited { state: s.to_string(), token: None, device: None };
+    let waited = match web.pairings().wait(&p.id, &p.secret, timeout) {
+        WaitOutcome::Approved { token, device_id } => {
+            PairingWaited { state: "approved".into(), token: Some(token), device: Some(device_id) }
+        }
+        WaitOutcome::Denied => state("denied"),
+        WaitOutcome::Expired => state("expired"),
+        WaitOutcome::Pending => state("pending"),
+        WaitOutcome::Unknown => state("unknown"),
+    };
+    to_value(waited)
+}
+
+fn web_pairing_pending(ctx: &Ctx) -> Answer {
+    let requests: Vec<PairingRequest> = pairing(ctx)?
+        .pairings()
+        .pending()
+        .into_iter()
+        .map(|r| PairingRequest { id: r.id, name: r.name, address: r.address, age: r.age_secs })
+        .collect();
+    Ok(json!({ "requests": requests }))
+}
+
+#[derive(Deserialize)]
+struct PairDecideParams {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    deny: bool,
+}
+
+fn web_pairing_decide(p: PairDecideParams, ctx: &Ctx) -> Answer {
+    let web = pairing(ctx)?;
+    let pairings = web.pairings();
+    let by_code = |code: &str| {
+        pairings
+            .lookup_by_code(code)
+            .ok_or_else(|| ApiError::not_found(format!("no pending pairing request with code `{}`", crate::open::printable(code))))
+    };
+    let (id, decision) = match (p.id, p.code, p.deny) {
+        (Some(id), _, true) => (id, Decision::Deny),
+        (None, Some(code), true) => (by_code(&code)?, Decision::Deny),
+        (None, None, true) => return Err(ApiError::invalid("denying takes the request's `id` or its `code`")),
+        (_, None, false) => return Err(ApiError::invalid("approving takes the `code` the device shows")),
+        (Some(id), Some(code), false) => (id, Decision::Approve { code }),
+        (None, Some(code), false) => (by_code(&code)?, Decision::Approve { code }),
+    };
+    let decided = pairings.decide(&id, decision).map_err(|e| match e {
+        DecideError::NotFound => ApiError::not_found(format!("no pending pairing request `{}`", crate::open::printable(&id))),
+        DecideError::WrongCode => ApiError::invalid("the code doesn't match"),
+        DecideError::Store(e) => ApiError::internal(e),
+    })?;
+    let answer = match decided {
+        DecideOutcome::Approved(device) => {
+            web.devices_changed();
+            PairingDecided { request: id, approved: true, device: Some(WebDevice::new(device)) }
+        }
+        DecideOutcome::Denied => PairingDecided { request: id, approved: false, device: None },
+    };
+    to_value(answer)
+}
+
+fn web_devices_list(ctx: &Ctx) -> Answer {
+    let devices = pairing(ctx)?.devices().list().map_err(ApiError::internal)?;
+    let devices: Vec<WebDevice> = devices.into_iter().map(WebDevice::new).collect();
+    Ok(json!({ "devices": devices }))
+}
+
+#[derive(Deserialize)]
+struct DeviceRenameParams {
+    id: String,
+    name: String,
+}
+
+fn no_device(id: &str) -> ApiError {
+    ApiError::not_found(format!("no web device `{}`", crate::open::printable(id)))
+}
+
+fn web_devices_rename(p: DeviceRenameParams, ctx: &Ctx) -> Answer {
+    let web = pairing(ctx)?;
+    let renamed = web.devices().rename(&p.id, &p.name).map_err(|e| match e.downcast_ref::<InvalidName>() {
+        Some(bad) => ApiError::invalid(bad.to_string()),
+        None => ApiError::internal(e),
+    })?;
+    let device = renamed.ok_or_else(|| no_device(&p.id))?;
+    web.devices_changed();
+    to_value(WebDevice::new(device))
+}
+
+#[derive(Deserialize)]
+struct DeviceIdParams {
+    id: String,
+}
+
+fn web_devices_revoke(p: DeviceIdParams, ctx: &Ctx) -> Answer {
+    let web = pairing(ctx)?;
+    if !web.devices().revoke(&p.id).map_err(ApiError::internal)? {
+        return Err(no_device(&p.id));
+    }
+    web.devices_changed();
+    ok()
+}
+
+#[derive(Deserialize)]
+struct DeviceVerifyParams {
+    token: String,
+}
+
+fn web_devices_verify(p: DeviceVerifyParams, ctx: &Ctx) -> Answer {
+    let device = pairing(ctx)?.devices().verify(&p.token, crate::web_devices::unix_now()).map_err(ApiError::internal)?;
+    Ok(json!({ "device": device }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1278,7 +1539,7 @@ mod tests {
     }
 
     fn run(path: &Path, method: &str, params: Value) -> Answer {
-        call(method, params, &Ctx { inbox: path, client: "api:test", bridges: None, forwards: None, access: None, host: None })
+        call(method, params, &Ctx { inbox: path, client: "api:test", bridges: None, forwards: None, access: None, web: None, host: None })
     }
 
     #[derive(Default)]
@@ -1316,7 +1577,7 @@ mod tests {
         let path = store_path("ensure-wait");
         let not = Readiness { ready: false, error: Some("helper in devsandbox-web is outdated".into()) };
         let fake = FakeBridges { readiness: Some(not), ..FakeBridges::default() };
-        let ensure = |params: Value| call("bridges.ensure", params, &Ctx { inbox: &path, client: "api:test", bridges: Some(&fake), forwards: None, access: None, host: None });
+        let ensure = |params: Value| call("bridges.ensure", params, &Ctx { inbox: &path, client: "api:test", bridges: Some(&fake), forwards: None, access: None, web: None, host: None });
 
         assert_eq!(ensure(json!({"instance": "web"})).unwrap(), json!({"ok": true}), "no wait: unchanged");
         assert!(fake.waits.borrow().is_empty());
@@ -1336,7 +1597,7 @@ mod tests {
         assert_eq!(fake.woken.borrow().len(), 4, "a bad wait wakes nothing");
 
         let ready = FakeBridges { readiness: Some(Readiness { ready: true, error: None }), ..FakeBridges::default() };
-        let r = call("bridges.ensure", json!({"instance": "web", "wait": 10}), &Ctx { inbox: &path, client: "api:test", bridges: Some(&ready), forwards: None, access: None, host: None });
+        let r = call("bridges.ensure", json!({"instance": "web", "wait": 10}), &Ctx { inbox: &path, client: "api:test", bridges: Some(&ready), forwards: None, access: None, web: None, host: None });
         assert_eq!(r.unwrap(), json!({"ok": true, "ready": true, "error": null}));
     }
 
@@ -1344,7 +1605,7 @@ mod tests {
     fn bridges_ensure_records_the_agent_and_reconciles_the_instance() {
         let path = store_path("ensure");
         let fake = FakeBridges::default();
-        let ensure = |params: Value| call("bridges.ensure", params, &Ctx { inbox: &path, client: "api:test", bridges: Some(&fake), forwards: None, access: None, host: None });
+        let ensure = |params: Value| call("bridges.ensure", params, &Ctx { inbox: &path, client: "api:test", bridges: Some(&fake), forwards: None, access: None, web: None, host: None });
 
         assert_eq!(ensure(json!({"instance": "web", "agent": "/tmp/ssh-x/agent.1"})).unwrap(), json!({"ok": true}));
         assert_eq!(ensure(json!({"instance": "web", "agent": null})).unwrap(), json!({"ok": true}));
@@ -2109,7 +2370,7 @@ mod tests {
         let home = base.join("home");
         let state = base.join("state.toml");
         let host = HostPaths { state: &state, home: Some(&home), data: None, member: None };
-        let ctx = Ctx { inbox: &base.join("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, host: Some(host) };
+        let ctx = Ctx { inbox: &base.join("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, web: None, host: Some(host) };
         let candidates = call("roots.list", Value::Null, &ctx).unwrap();
         assert_eq!(candidates, json!([]), "no state, no ~/.devsandboxes");
         std::fs::create_dir_all(home.join(".devsandboxes")).unwrap();
@@ -2290,7 +2551,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let host = HostPaths { state: &state, home: None, data: None, member: None };
         let run = |method: &str, params: Value| {
-            call(method, params, &Ctx { inbox: &state.with_file_name("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, host: Some(host) })
+            call(method, params, &Ctx { inbox: &state.with_file_name("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, web: None, host: Some(host) })
         };
         let file = root.join(crate::config::CONFIG_FILE);
         assert_eq!(code(run("config.findings", json!({"root": root}))), "not-found", "no config file");
@@ -2495,6 +2756,14 @@ mod tests {
             ("mesh.folders", "MeshFolders"),
             ("instances.fetch", "InstancesFetched"),
             ("placements.fetch", "PlacementsFetched"),
+            ("webPairing.open", "PairingOpened"),
+            ("webPairing.wait", "PairingWaited"),
+            ("webPairing.pending", "PairingPending"),
+            ("webPairing.decide", "PairingDecided"),
+            ("webDevices.list", "WebDevicesList"),
+            ("webDevices.rename", "WebDevice"),
+            ("webDevices.revoke", "OkResult"),
+            ("webDevices.verify", "WebDeviceVerified"),
         ] {
             let ty = prop_type("ApiMethods", method).unwrap_or_else(|| panic!("ApiMethods lacks `{method}`"));
             assert!(ty.contains(&format!("result: {result} ")), "{method}: {ty}");
@@ -2528,11 +2797,11 @@ mod tests {
     #[test]
     fn topics_parse_and_reject_unknown_ones() {
         assert_eq!(
-            topics(json!({"topics":["inbox","instances","forwards","opens","roots","access"]})).unwrap(),
-            [Topic::Inbox, Topic::Instances, Topic::Forwards, Topic::Opens, Topic::Roots, Topic::Access]
+            topics(json!({"topics":["inbox","instances","forwards","opens","roots","access","web"]})).unwrap(),
+            [Topic::Inbox, Topic::Instances, Topic::Forwards, Topic::Opens, Topic::Roots, Topic::Access, Topic::Web]
         );
         let named = crate::serve::dts::union_members("ApiTopic");
-        assert_eq!(named, ["'inbox'", "'instances'", "'forwards'", "'opens'", "'roots'", "'access'"]);
+        assert_eq!(named, ["'inbox'", "'instances'", "'forwards'", "'opens'", "'roots'", "'access'", "'web'"]);
         let e = topics(json!({"topics":["ports"]})).unwrap_err();
         for t in &named {
             assert!(e.message.contains(t.trim_matches('\'')), "{}", e.message);
@@ -2583,7 +2852,7 @@ mod tests {
         use crate::devsbd::forward::HostPort;
         let path = store_path("forwards");
         let fake = FakeForwards::default();
-        let fwd = |method: &str, params: Value| call(method, params, &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: Some(&fake), access: None, host: None });
+        let fwd = |method: &str, params: Value| call(method, params, &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: Some(&fake), access: None, web: None, host: None });
 
         let rows = fwd("forwards.list", json!({"dir": "/cfg"})).unwrap();
         assert_eq!(rows[0]["id"], 1);
@@ -2683,7 +2952,7 @@ mod tests {
         let registry = Registry::new(data.clone());
         home::update(&home::path(&data), |h| Ok(h.insert("github-work".into(), home::Entry::new("github", None)))).unwrap();
         let access = |method: &str, params: Value| {
-            call(method, params, &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: None, access: Some(&registry), host: None })
+            call(method, params, &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: None, access: Some(&registry), web: None, host: None })
         };
         assert_eq!(access("access.pending", Value::Null).unwrap(), json!({"requests": []}));
 
@@ -2780,6 +3049,181 @@ mod tests {
         assert_eq!(e.code, "invalid");
 
         assert_eq!(code(run(&path, "access.pending", json!({}))), "internal");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    struct FakeWeb {
+        devices: std::sync::Arc<Devices>,
+        pairings: Pairings,
+        opened: std::cell::RefCell<Vec<(String, String)>>,
+        changed: std::cell::Cell<u32>,
+    }
+
+    impl FakeWeb {
+        fn new(dir: &Path) -> FakeWeb {
+            let devices = std::sync::Arc::new(Devices::new(dir));
+            let pairings = Pairings::new(devices.clone());
+            FakeWeb { devices, pairings, opened: Default::default(), changed: Default::default() }
+        }
+    }
+
+    impl WebPairing for FakeWeb {
+        fn devices(&self) -> &Devices {
+            &self.devices
+        }
+
+        fn pairings(&self) -> &Pairings {
+            &self.pairings
+        }
+
+        fn opened(&self, name: &str, address: &str) {
+            self.opened.borrow_mut().push((name.into(), address.into()));
+        }
+
+        fn devices_changed(&self) {
+            self.changed.set(self.changed.get() + 1);
+        }
+    }
+
+    fn web_call<'a>(path: &'a Path, web: &'a FakeWeb) -> impl Fn(&str, Value) -> Answer + 'a {
+        move |method, params| call(method, params, &Ctx { inbox: path, client: "api:test", bridges: None, forwards: None, access: None, web: Some(web), host: None })
+    }
+
+    fn other_code(code: &str) -> &'static str {
+        if code == "000000" { "000001" } else { "000000" }
+    }
+
+    #[test]
+    fn a_web_device_pairs_by_its_code_and_is_listed_renamed_and_revoked() {
+        use crate::serve::dts::assert_matches;
+        let path = store_path("web-pair");
+        let web = FakeWeb::new(path.parent().unwrap());
+        let api = web_call(&path, &web);
+        assert_eq!(api("webPairing.pending", Value::Null).unwrap(), json!({"requests": []}));
+        assert_eq!(api("webDevices.list", Value::Null).unwrap(), json!({"devices": []}));
+
+        let opened = api("webPairing.open", json!({"name": " iPhone · Safari ", "address": "192.168.1.23"})).unwrap();
+        assert_matches("PairingOpened", &opened);
+        let (id, pin, secret) = (opened["id"].as_str().unwrap(), opened["code"].as_str().unwrap(), opened["secret"].as_str().unwrap());
+        assert_eq!(*web.opened.borrow(), [("iPhone · Safari".to_string(), "192.168.1.23".to_string())]);
+        for (name, address) in web.opened.borrow().iter() {
+            let body = crate::serve::daemon::pairing_popup(name, address);
+            assert!(body.contains("iPhone · Safari") && body.contains("192.168.1.23"), "{body}");
+            assert!(!body.contains(pin) && !body.contains(secret), "{body}");
+        }
+        let pending = api("webPairing.pending", json!({})).unwrap();
+        assert_matches("PairingPending", &pending);
+        assert_matches("PairingRequest", &pending["requests"][0]);
+        assert_eq!(pending["requests"][0], json!({"id": id, "name": "iPhone · Safari", "address": "192.168.1.23", "age": 0}));
+        assert!(!pending.to_string().contains(pin) && !pending.to_string().contains(secret), "{pending}");
+
+        let waited = api("webPairing.wait", json!({"id": id, "secret": secret, "timeoutMs": 0})).unwrap();
+        assert_eq!(waited, json!({"state": "pending"}));
+        assert_matches("PairingWaited", &waited);
+        let e = api("webPairing.decide", json!({"id": id, "code": other_code(pin)})).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("invalid", "the code doesn't match"));
+        assert_eq!(code(api("webPairing.decide", json!({"id": id}))), "invalid", "approving takes the code");
+        assert_eq!(web.changed.get(), 0);
+
+        let decided = api("webPairing.decide", json!({"id": id, "code": pin})).unwrap();
+        assert_matches("PairingDecided", &decided);
+        assert_matches("WebDevice", &decided["device"]);
+        assert_eq!((&decided["request"], &decided["approved"], &decided["device"]["name"]), (&json!(id), &json!(true), &json!("iPhone · Safari")));
+        assert_eq!(web.changed.get(), 1);
+        let device = decided["device"]["id"].as_str().unwrap();
+        assert_eq!(code(api("webPairing.decide", json!({"id": id, "code": pin}))), "not-found");
+
+        assert_eq!(api("webPairing.wait", json!({"id": id, "secret": "0".repeat(64)})).unwrap(), json!({"state": "unknown"}));
+        let waited = api("webPairing.wait", json!({"id": id, "secret": secret})).unwrap();
+        assert_matches("PairingWaited", &waited);
+        assert_eq!((&waited["state"], &waited["device"]), (&json!("approved"), &json!(device)));
+        let token = waited["token"].as_str().unwrap();
+        assert_eq!(api("webPairing.wait", json!({"id": id, "secret": secret})).unwrap(), json!({"state": "unknown"}), "answered once");
+
+        let verified = api("webDevices.verify", json!({"token": token})).unwrap();
+        assert_matches("WebDeviceVerified", &verified);
+        assert_eq!(verified, json!({"device": device}));
+        assert_eq!(api("webDevices.verify", json!({"token": "nope"})).unwrap(), json!({"device": null}));
+        assert_eq!(web.changed.get(), 1, "a verify is no change");
+
+        let listed = api("webDevices.list", json!({})).unwrap();
+        assert_matches("WebDevicesList", &listed);
+        assert_matches("WebDevice", &listed["devices"][0]);
+        assert_eq!(listed["devices"].as_array().unwrap().len(), 1);
+        assert!(!listed.to_string().contains(token), "{listed}");
+
+        let renamed = api("webDevices.rename", json!({"id": device, "name": "phone"})).unwrap();
+        assert_matches("WebDevice", &renamed);
+        assert_eq!((&renamed["id"], &renamed["name"]), (&json!(device), &json!("phone")));
+        assert_eq!(web.changed.get(), 2);
+        assert_eq!(code(api("webDevices.rename", json!({"id": device, "name": "a\u{202E}b"}))), "invalid");
+        assert_eq!(code(api("webDevices.rename", json!({"id": "D-ZZZZZZZZZZZZ", "name": "x"}))), "not-found");
+        assert_eq!(web.changed.get(), 2);
+
+        assert_eq!(api("webDevices.revoke", json!({"id": device})).unwrap(), json!({"ok": true}));
+        assert_eq!(web.changed.get(), 3);
+        assert_eq!(code(api("webDevices.revoke", json!({"id": device}))), "not-found");
+        assert_eq!(api("webDevices.verify", json!({"token": token})).unwrap(), json!({"device": null}));
+        assert_eq!(api("webDevices.list", json!({})).unwrap(), json!({"devices": []}));
+
+        assert_eq!(code(run(&path, "webDevices.list", json!({}))), "internal", "no web pairing in this context");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_pairing_is_decided_by_its_code_alone_or_denied() {
+        let path = store_path("web-decide");
+        let web = FakeWeb::new(path.parent().unwrap());
+        let api = web_call(&path, &web);
+        let open = |address: &str| api("webPairing.open", json!({"name": "d", "address": address})).unwrap();
+
+        let a = open("10.0.0.1");
+        assert_eq!(code(api("webPairing.decide", json!({"code": other_code(a["code"].as_str().unwrap())}))), "not-found");
+        let decided = api("webPairing.decide", json!({"code": a["code"]})).unwrap();
+        assert_eq!((&decided["request"], &decided["approved"]), (&a["id"], &json!(true)));
+
+        let b = open("10.0.0.2");
+        let denied = api("webPairing.decide", json!({"id": b["id"], "deny": true})).unwrap();
+        assert_eq!(denied, json!({"request": b["id"], "approved": false}));
+        crate::serve::dts::assert_matches("PairingDecided", &denied);
+        assert_eq!(api("webPairing.wait", json!({"id": b["id"], "secret": b["secret"]})).unwrap(), json!({"state": "denied"}));
+
+        let c = open("10.0.0.3");
+        let denied = api("webPairing.decide", json!({"code": c["code"], "deny": true})).unwrap();
+        assert_eq!(denied["request"], c["id"]);
+        assert_eq!(code(api("webPairing.decide", json!({"deny": true}))), "invalid");
+        assert_eq!(code(api("webPairing.decide", json!({"id": c["id"], "deny": true}))), "not-found");
+        assert_eq!(web.changed.get(), 1, "only the approval paired a device");
+        assert_eq!(api("webDevices.list", json!({})).unwrap()["devices"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn opening_past_a_limit_is_busy_with_when_to_retry() {
+        use crate::web_devices::pairing::{MAX_PENDING, OPEN_EVERY};
+        let path = store_path("web-limits");
+        let web = FakeWeb::new(path.parent().unwrap());
+        let api = web_call(&path, &web);
+        let open = |address: &str| api("webPairing.open", json!({"name": "d", "address": address}));
+        open("10.0.0.1").unwrap();
+        let e = open("10.0.0.1").unwrap_err();
+        assert_eq!(e.code, "busy");
+        assert!(e.message.contains("from this address just now: retry in"), "{}", e.message);
+        let secs: u64 = e.message.rsplit(' ').next().unwrap().trim_end_matches('s').parse().unwrap();
+        assert!((1..=OPEN_EVERY.as_secs()).contains(&secs), "{}", e.message);
+        for i in 2..=MAX_PENDING {
+            open(&format!("10.0.0.{i}")).unwrap();
+        }
+        let e = open("10.0.0.9").unwrap_err();
+        assert_eq!(e.code, "busy");
+        assert!(e.message.starts_with("too many pairing requests are open: retry in "), "{}", e.message);
+        let e = api("webPairing.open", json!({"name": "\u{200B}", "address": "10.0.1.1"})).unwrap_err();
+        assert_eq!(e.code, "invalid");
+        assert_eq!(code(api("webPairing.open", json!({"name": "d"}))), "invalid");
+        assert_eq!(web.opened.borrow().len(), MAX_PENDING);
+        web.pairings.drain();
+        let e = open("10.0.2.1").unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("busy", "the daemon is restarting: retry in 1s"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

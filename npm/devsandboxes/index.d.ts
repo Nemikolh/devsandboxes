@@ -558,7 +558,7 @@ export type ThreadState = 'needs-you' | 'active' | 'done';
 export type InboxView = 'needs-you' | 'active' | 'done' | 'all';
 
 /** A notification topic for `subscribe`. */
-export type ApiTopic = 'inbox' | 'instances' | 'forwards' | 'opens' | 'roots' | 'access';
+export type ApiTopic = 'inbox' | 'instances' | 'forwards' | 'opens' | 'roots' | 'access' | 'web';
 
 /** One Inbox thread (`inbox.list()`), and the head of {@link ThreadDetail}. */
 export interface ThreadSummary {
@@ -1731,6 +1731,74 @@ export interface AccessDecided {
   request: AccessRequest;
 }
 
+/** A paired web device (`webDevices.*`): never its token or the token's hash. */
+export interface WebDevice {
+  /** `D-` and 12 characters. */
+  id: string;
+  name: string;
+  /** Unix seconds. */
+  paired: number;
+  /** Unix seconds, written at most hourly. */
+  last_seen: number;
+}
+
+/** `webDevices.list`'s answer. */
+export interface WebDevicesList {
+  devices: WebDevice[];
+}
+
+/** `webDevices.verify`'s answer: the token's device, or `null`. */
+export interface WebDeviceVerified {
+  device: string | null;
+}
+
+/** `webPairing.open`'s answer. */
+export interface PairingOpened {
+  /** `P-` and 12 characters. */
+  id: string;
+  /** 6 digits: what the device shows, typed to approve it. */
+  code: string;
+  /** The requesting browser's alone: what `webPairing.wait` takes. */
+  secret: string;
+}
+
+/** Where a pairing request stands; `pending`: call `webPairing.wait` again. `unknown`: no such request for this secret, or its outcome already answered. */
+export type PairingState = 'approved' | 'denied' | 'expired' | 'pending' | 'unknown';
+
+/** `webPairing.wait`'s answer. */
+export interface PairingWaited {
+  state: PairingState;
+  /** The device's token, its cookie: `approved` only. */
+  token?: string;
+  /** The device's id: `approved` only. */
+  device?: string;
+}
+
+/** A pending pairing request (`webPairing.pending`): never its code or secret. */
+export interface PairingRequest {
+  id: string;
+  /** The device's name, from its User-Agent. */
+  name: string;
+  /** Where it connected from. */
+  address: string;
+  /** Seconds since it opened. */
+  age: number;
+}
+
+/** `webPairing.pending`'s answer: open requests, oldest first. */
+export interface PairingPending {
+  requests: PairingRequest[];
+}
+
+/** `webPairing.decide`'s answer. */
+export interface PairingDecided {
+  /** The request's id. */
+  request: string;
+  approved: boolean;
+  /** The device the approval paired. */
+  device?: WebDevice;
+}
+
 /** `inbox.changed` params: the store changed, re-fetch. */
 export interface InboxChanged {
   /** Grows per change this daemon saw; compare within one connection only. */
@@ -1966,6 +2034,10 @@ export interface ApiEvents {
   'roots.changed': {};
   /** What `access.pending` lists changed; needs the `access` topic (local clients only). */
   'access.changed': {};
+  /** What `webPairing.pending` lists changed; needs the `web` topic (local clients only). */
+  'webPairing.changed': {};
+  /** A web device was paired, renamed or revoked; needs the `web` topic (local clients only). */
+  'webDevices.changed': {};
   /** A verb request's output; sent to its connection, no `subscribe` needed. */
   output: VerbOutput;
   /** A verb request's phase change; sent to its connection, no `subscribe` needed. */
@@ -2270,6 +2342,29 @@ export interface ApiMethods {
    * create, with `once` on a login request whose `login.new` is set only (else `invalid`). Local clients only.
    */
   'access.decide': { params: { request: string; answer: AccessAnswer; name?: string }; result: AccessDecided };
+  /**
+   * Open a pairing request for a web device. `invalid` for a bad name; `busy` past a limit (5 open, 2 per
+   * address, one per address every 10 s), the message saying when to retry. Local clients only.
+   */
+  'webPairing.open': { params: { name: string; address: string }; result: PairingOpened };
+  /** Wait up to `timeoutMs` (default and cap 25 s) for the request's outcome; each outcome is answered once. Local clients only. */
+  'webPairing.wait': { params: { id: string; secret: string; timeoutMs?: number }; result: PairingWaited };
+  /** Local clients only. */
+  'webPairing.pending': { params: {}; result: PairingPending };
+  /**
+   * Approve with the `code` the device shows (with `id`, or alone to find the request by it), or deny with
+   * `deny: true` and `id` or `code`. `invalid` for a code that doesn't match (the request stays pending);
+   * `not-found` for a request ended, expired or never opened. Local clients only.
+   */
+  'webPairing.decide': { params: { id?: string; code?: string; deny?: boolean }; result: PairingDecided };
+  /** Local clients only. */
+  'webDevices.list': { params: {}; result: WebDevicesList };
+  /** `not-found` for an unknown device, `invalid` for a bad name. Local clients only. */
+  'webDevices.rename': { params: { id: string; name: string }; result: WebDevice };
+  /** `not-found` for an unknown device. Local clients only. */
+  'webDevices.revoke': { params: { id: string }; result: OkResult };
+  /** Local clients only. */
+  'webDevices.verify': { params: { token: string }; result: WebDeviceVerified };
   /**
    * Local clients only. After the `ok` the connection is the endpoint socket's raw byte stream (its
    * first line `{"caller":"user"}`, written by devsandbox, unless the endpoint declares
