@@ -14,12 +14,11 @@
 //! - [`state`]: what the page shows, from [`watcher`] (roots and
 //!   instances), [`jobs`] (verbs started from the page) and [`sessions`]
 //!   (helper sessions), read with [`status`]; [`events`]: its stream.
+//! - [`terminal`]: `devsandbox exec` on a PTY behind a page's WebSocket.
 //!
 //! No framework: the tree has none, the broker already parses heads as
 //! strictly as a network-facing server needs, and blocking threads are
 //! how the rest of the daemon serves.
-
-#![cfg_attr(not(test), allow(dead_code, reason = "WebSockets serve terminals from the next sub-step"))]
 
 pub mod app;
 pub mod assets;
@@ -36,5 +35,6 @@ pub mod serve;
 pub mod sessions;
 pub mod state;
 pub mod status;
+pub mod terminal;
 pub mod watcher;
 pub mod ws;

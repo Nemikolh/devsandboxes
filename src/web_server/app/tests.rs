@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::*;
 use crate::web_server::daemon::VerbFailed;
 use crate::web_server::devices::MAX_VERIFIES_PER_ADDRESS;
-use crate::web_server::fake::{Fake, Waited, eventually, token};
+use crate::web_server::fake::{Fake, Script, Waited, eventually, token};
 use crate::web_server::http;
 use crate::web_server::status::row;
 
@@ -42,6 +42,10 @@ fn snapshot() -> Value {
 }
 
 fn rig() -> Rig {
+    rig_with(Script::failing("no spawns here"))
+}
+
+fn rig_with(spawner: Arc<Script>) -> Rig {
     let fake = Fake::new();
     fake.answer("roots.list", |_| Ok(json!([{ "root": "/cfg", "sandboxes": [{ "name": "web" }], "error": null }])));
     let verifier = fake.clone();
@@ -53,6 +57,8 @@ fn rig() -> Rig {
     let address: Address = Arc::new(|| Some("http://192.168.0.237:7690/".into()));
     let mut app = App::new(Arc::new(fake.clone()), devices.clone(), dashboard.clone(), hosts, address, PAGE);
     app.wait_tick = Duration::from_millis(50);
+    app.spawner = spawner;
+    app.terminal_grace = GRACE;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handler = Arc::new(app).handler();
@@ -146,11 +152,9 @@ fn the_page_is_anyones_and_the_api_a_verified_devices_only() {
 }
 
 #[test]
-fn terminals_still_to_come_answer_501_past_the_door_and_writes_want_a_post_from_the_page() {
+fn writes_want_a_post_from_the_page() {
     let rig = rig();
     let cookie = authed();
-    let r = rig.get("/api/terminal", &[("Cookie", &cookie)]);
-    assert_eq!((r.status, r.json()), (501, json!({"error": "not yet"})));
     for path in ["/api/actions", "/api/sessions/end"] {
         assert_eq!(rig.get(path, &[("Cookie", &cookie)]).status, 405, "{path}");
     }
@@ -662,4 +666,301 @@ fn parse_action_wants_a_known_verb_and_a_name() {
     assert_eq!(parse_action(&json!({"verb": "start", "instance": ""})), Err("instance must be a name".into()));
     assert_eq!(parse_end_session(&json!({"instance": "a", "session": "1797262784-0a1f"})), Ok(("a".into(), "1797262784-0a1f".into())));
     assert_eq!(parse_end_session(&json!([])), Err("expected an object".into()));
+}
+
+const SESSION: &str = "1797262784-0a1f";
+const GRACE: Duration = Duration::from_millis(300);
+const OPCODE_TEXT: u8 = 0x1;
+const OPCODE_CLOSE: u8 = 0x8;
+
+fn terminal_query(extra: &str) -> String {
+    format!("instance=web-1&session={SESSION}&cols=80&rows=24{extra}")
+}
+
+fn upgrade(rig: &Rig, query: &str, headers: &[(&str, &str)]) -> Result<BufReader<TcpStream>, u16> {
+    let origin = rig.origin();
+    let cookie = authed();
+    let mut all = vec![
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("Upgrade", "websocket"),
+        ("Connection", "Upgrade"),
+        ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("Sec-WebSocket-Version", "13"),
+    ];
+    for (name, value) in headers {
+        all.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        all.push((name, value));
+    }
+    let stream = TcpStream::connect(rig.addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut reader = BufReader::new(stream);
+    reader.get_mut().write_all(raw(rig.addr, "GET", &format!("/api/terminal?{query}"), &all).as_bytes()).unwrap();
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(reader.read_line(&mut head).unwrap() > 0, "closed inside the head: {head}");
+    }
+    match head.split(' ').nth(1).and_then(|s| s.parse().ok()) {
+        Some(101) => Ok(reader),
+        Some(status) => Err(status),
+        None => panic!("{head}"),
+    }
+}
+
+fn ws_send(conn: &BufReader<TcpStream>, opcode: u8, payload: &[u8]) {
+    let mut frame = vec![0x80 | opcode];
+    match payload.len() {
+        n if n < 126 => frame.push(0x80 | n as u8),
+        n => {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+    }
+    let mask = [0x12, 0x34, 0x56, 0x78];
+    frame.extend_from_slice(&mask);
+    frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    conn.get_ref().write_all(&frame).unwrap();
+}
+
+fn ws_read(conn: &mut BufReader<TcpStream>) -> (u8, Vec<u8>) {
+    let mut head = [0u8; 2];
+    conn.read_exact(&mut head).unwrap();
+    let len = match head[1] & 0x7f {
+        126 => {
+            let mut n = [0u8; 2];
+            conn.read_exact(&mut n).unwrap();
+            usize::from(u16::from_be_bytes(n))
+        }
+        127 => {
+            let mut n = [0u8; 8];
+            conn.read_exact(&mut n).unwrap();
+            u64::from_be_bytes(n) as usize
+        }
+        n => usize::from(n),
+    };
+    let mut payload = vec![0u8; len];
+    conn.read_exact(&mut payload).unwrap();
+    (head[0] & 0x0f, payload)
+}
+
+fn read_until(conn: &mut BufReader<TcpStream>, wanted: &str) -> String {
+    let mut seen = String::new();
+    while !seen.contains(wanted) {
+        let (opcode, payload) = ws_read(conn);
+        assert_eq!(opcode, OPCODE_TEXT, "{seen:?} then {:?}", String::from_utf8_lossy(&payload));
+        seen.push_str(&String::from_utf8(payload).expect("every frame is whole UTF-8"));
+    }
+    seen
+}
+
+fn read_close(conn: &mut BufReader<TcpStream>) -> (u16, String) {
+    loop {
+        let (opcode, payload) = ws_read(conn);
+        if opcode == OPCODE_CLOSE {
+            return (u16::from_be_bytes([payload[0], payload[1]]), String::from_utf8(payload[2..].to_vec()).unwrap());
+        }
+    }
+}
+
+fn input(conn: &BufReader<TcpStream>, message: Value) {
+    ws_send(conn, OPCODE_TEXT, message.to_string().as_bytes());
+}
+
+fn reaped(pid: u32) -> bool {
+    unsafe { libc::kill(pid as libc::pid_t, 0) == -1 }
+}
+
+#[test]
+fn a_terminal_runs_exec_in_the_named_session_on_a_pty_of_the_page_size_and_relays_both_ways() {
+    let script = Script::new("printf '$ '; read line; stty size; echo \"got:$line\"; sleep 5");
+    let rig = rig_with(script.clone());
+    let mut conn = upgrade(&rig, &terminal_query(""), &[]).unwrap();
+    read_until(&mut conn, "$ ");
+    let mut want: Vec<String> = ["exec", "--session", SESSION, "-i", "-t", "--", "web-1", "env", "TERM=xterm-256color", "COLORTERM=truecolor"]
+        .map(String::from)
+        .to_vec();
+    want.extend(crate::commands::exec::SHELL_FALLBACK_CMD.map(String::from));
+    let spawned = script.spawned();
+    assert_eq!((spawned[0].0.clone(), spawned[0].1, spawned[0].2), (want, 80, 24));
+    input(&conn, json!({"type": "nonsense"}));
+    ws_send(&conn, OPCODE_TEXT, b"not json");
+    input(&conn, json!({"type": "resize", "cols": 120, "rows": 40}));
+    input(&conn, json!({"type": "input", "data": "ls\r"}));
+    let seen = read_until(&mut conn, "got:ls");
+    assert!(seen.contains("40 120"), "{seen:?}");
+}
+
+#[test]
+fn a_code_point_split_across_pty_reads_reaches_the_page_whole() {
+    let rig = rig_with(Script::new("printf 'caf\\303'; sleep 0.3; printf '\\251!'; sleep 5"));
+    let mut conn = upgrade(&rig, &terminal_query(""), &[]).unwrap();
+    let seen = read_until(&mut conn, "!");
+    assert!(seen.contains("caf\u{e9}!") && !seen.contains('\u{fffd}'), "{seen:?}");
+}
+
+#[test]
+fn the_programs_exit_closes_the_socket_with_its_code() {
+    let script = Script::new("exit 3");
+    let rig = rig_with(script.clone());
+    let mut conn = upgrade(&rig, &terminal_query("&program=zidane"), &[]).unwrap();
+    assert_eq!(read_close(&mut conn), (1000, "exit 3".into()));
+    assert_eq!(script.spawned()[0].0.last().map(String::as_str), Some("zidane"));
+    ws_send(&conn, OPCODE_CLOSE, &1000u16.to_be_bytes());
+}
+
+fn hup_script(file: &std::path::Path) -> String {
+    format!("trap 'echo hup > {}; exit 0' HUP; echo ready; while :; do sleep 0.1; done", file.display())
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("dsv-web-terminal-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("hup")
+}
+
+#[test]
+fn the_page_going_hangs_up_exec_and_reaps_it() {
+    let file = scratch("page");
+    let script = Script::new(&hup_script(&file));
+    let rig = rig_with(script.clone());
+    let mut conn = upgrade(&rig, &terminal_query(""), &[]).unwrap();
+    read_until(&mut conn, "ready");
+    ws_send(&conn, OPCODE_CLOSE, &1000u16.to_be_bytes());
+    let pid = script.spawned()[0].3.unwrap();
+    eventually("the hang-up", || file.exists());
+    eventually("the reap", || reaped(pid));
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn a_revoked_devices_terminal_closes_1008_and_hangs_up_exec() {
+    let file = scratch("revoked");
+    let script = Script::new(&hup_script(&file));
+    let rig = rig_with(script.clone());
+    let mut conn = upgrade(&rig, &terminal_query(""), &[]).unwrap();
+    read_until(&mut conn, "ready");
+    rig.fake.known.lock().unwrap().remove(&token());
+    rig.fake.emit("webDevices.changed", json!({}));
+    assert_eq!(read_close(&mut conn), (1008, "device revoked".into()));
+    eventually("the revocation's own hang-up", || file.exists());
+    ws_send(&conn, OPCODE_CLOSE, &1008u16.to_be_bytes());
+    let pid = script.spawned()[0].3.unwrap();
+    eventually("the reap", || reaped(pid));
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}
+
+fn revoke(rig: &Rig) {
+    rig.fake.known.lock().unwrap().remove(&token());
+    rig.fake.emit("webDevices.changed", json!({}));
+}
+
+#[test]
+fn a_revocation_between_the_upgrade_and_the_spawn_hangs_up_exec_as_it_starts() {
+    let script = Script::new("echo ready; sleep 30");
+    let (entered, go) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    let (entered_tx, go_rx) = (Mutex::new(entered.0), Mutex::new(go.1));
+    *script.before.lock().unwrap() = Some(Box::new(move || {
+        entered_tx.lock().unwrap().send(()).unwrap();
+        go_rx.lock().unwrap().recv().unwrap();
+    }));
+    let rig = rig_with(script.clone());
+    let mut conn = upgrade(&rig, &terminal_query(""), &[]).unwrap();
+    entered.1.recv_timeout(Duration::from_secs(5)).unwrap();
+    revoke(&rig);
+    assert_eq!(read_close(&mut conn), (1008, "device revoked".into()));
+    go.0.send(()).unwrap();
+    eventually("the spawn", || !script.spawned().is_empty());
+    let pid = script.spawned()[0].3.unwrap();
+    eventually("the hang-up sent as exec started", || reaped(pid));
+    ws_send(&conn, OPCODE_CLOSE, &1008u16.to_be_bytes());
+}
+
+#[test]
+fn after_a_revocation_the_pages_input_never_reaches_the_pty() {
+    let file = scratch("input");
+    let script = Script::new(&format!("trap '' HUP; echo ready; while read l; do echo \"$l\" >> {}; done", file.display()));
+    let rig = rig_with(script.clone());
+    let mut conn = upgrade(&rig, &terminal_query(""), &[]).unwrap();
+    read_until(&mut conn, "ready");
+    input(&conn, json!({"type": "input", "data": "before\r"}));
+    eventually("the input before", || std::fs::read_to_string(&file).is_ok_and(|t| t.contains("before")));
+    revoke(&rig);
+    assert_eq!(read_close(&mut conn), (1008, "device revoked".into()));
+    input(&conn, json!({"type": "input", "data": "leak\r"}));
+    thread::sleep(Duration::from_millis(200));
+    ws_send(&conn, OPCODE_CLOSE, &1008u16.to_be_bytes());
+    let pid = script.spawned()[0].3.unwrap();
+    eventually("the reap", || reaped(pid));
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("leak"));
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn exec_ignoring_the_hang_up_is_killed_after_the_grace() {
+    let script = Script::new("trap '' HUP; echo ready; while :; do sleep 0.1; done");
+    let rig = rig_with(script.clone());
+    let mut conn = upgrade(&rig, &terminal_query(""), &[]).unwrap();
+    read_until(&mut conn, "ready");
+    let pid = script.spawned()[0].3.unwrap();
+    let closed = Instant::now();
+    ws_send(&conn, OPCODE_CLOSE, &1000u16.to_be_bytes());
+    thread::sleep(GRACE / 2);
+    assert!(!reaped(pid), "still there inside the grace");
+    eventually("the kill", || reaped(pid));
+    assert!(closed.elapsed() >= GRACE, "{:?}", closed.elapsed());
+}
+
+#[test]
+fn a_process_a_hung_up_exec_leaves_behind_goes_with_its_group() {
+    let file = scratch("group");
+    let script = Script::new(&format!(
+        "(trap '' HUP; exec sleep 30 </dev/null >/dev/null 2>&1) & echo $! > {}; echo ready; wait",
+        file.display()
+    ));
+    let rig = rig_with(script.clone());
+    let mut conn = upgrade(&rig, &terminal_query(""), &[]).unwrap();
+    read_until(&mut conn, "ready");
+    let sleeper: u32 = std::fs::read_to_string(&file).unwrap().trim().parse().unwrap();
+    let pid = script.spawned()[0].3.unwrap();
+    let closed = Instant::now();
+    ws_send(&conn, OPCODE_CLOSE, &1000u16.to_be_bytes());
+    eventually("the sleeper killed", || reaped(sleeper));
+    assert!(closed.elapsed() < GRACE, "killed by the grace's SIGKILL, not when the PTY ended: {:?}", closed.elapsed());
+    eventually("exec reaped", || reaped(pid));
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn a_spawn_that_fails_closes_1011_with_why() {
+    let rig = rig_with(Script::failing(&"no such binary ".repeat(20)));
+    let mut conn = upgrade(&rig, &terminal_query(""), &[]).unwrap();
+    let (code, reason) = read_close(&mut conn);
+    assert_eq!(code, 1011);
+    assert!(reason.starts_with("can't start devsandbox exec: no such binary") && reason.chars().count() == 120, "{reason}");
+}
+
+#[test]
+fn a_terminal_is_refused_before_the_upgrade_for_each_check_in_turn() {
+    let script = Script::new("exit 0");
+    let rig = rig_with(script.clone());
+    let stale = format!("devsandbox_web={}", revoked());
+    let q = terminal_query("");
+    assert_eq!(upgrade(&rig, &q, &[("Host", "evil.example")]).err(), Some(421));
+    assert_eq!(upgrade(&rig, &q, &[("Origin", "http://evil.example")]).err(), Some(403));
+    assert_eq!(upgrade(&rig, &q, &[("Cookie", "")]).err(), Some(401));
+    assert_eq!(upgrade(&rig, &q, &[("Cookie", &stale)]).err(), Some(401));
+    assert_eq!(upgrade(&rig, "instance=web-1&session=nope&cols=80&rows=24", &[]).err(), Some(400));
+    assert_eq!(upgrade(&rig, &format!("instance=web-2&session={SESSION}&cols=80&rows=24"), &[]).err(), Some(409));
+    assert_eq!(upgrade(&rig, &format!("instance=nope&session={SESSION}&cols=80&rows=24"), &[]).err(), Some(409));
+    assert_eq!(rig.get(&format!("/api/terminal?{q}"), &[("Cookie", &authed())]).status, 404, "not a handshake");
+    assert!(script.spawned().is_empty());
+}
+
+#[test]
+fn a_terminal_whose_device_cant_be_verified_is_503() {
+    let script = Script::new("exit 0");
+    let rig = rig_with(script.clone());
+    rig.fake.down.store(true, Ordering::SeqCst);
+    assert_eq!(upgrade(&rig, &terminal_query(""), &[]).err(), Some(503));
+    assert!(script.spawned().is_empty());
 }

@@ -44,6 +44,7 @@ pub const PROTOCOL_ERROR: u16 = 1002;
 pub const INVALID_DATA: u16 = 1007;
 pub const POLICY: u16 = 1008;
 pub const TOO_BIG: u16 = 1009;
+pub const INTERNAL: u16 = 1011;
 
 const CONTINUATION: u8 = 0x0;
 const TEXT: u8 = 0x1;
@@ -147,7 +148,10 @@ impl WebSocket {
     pub fn split(self) -> (Reader, Writer) {
         (self.reader, self.writer)
     }
+}
 
+#[cfg(test)]
+impl WebSocket {
     pub fn recv(&mut self) -> io::Result<Option<Message>> {
         self.reader.recv()
     }
@@ -358,6 +362,7 @@ impl Writer {
         self.send(TEXT, text.as_bytes())
     }
 
+    #[cfg(test)]
     pub fn send_binary(&self, data: &[u8]) -> io::Result<()> {
         self.send(BINARY, data)
     }
@@ -383,6 +388,10 @@ impl Writer {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the websocket is closed"));
         }
         write_within(&half.stream, &encode(opcode, payload), half.write_timeout)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed_at().is_some()
     }
 
     fn closed_at(&self) -> Option<Instant> {

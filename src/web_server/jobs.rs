@@ -76,6 +76,7 @@ impl Jobs {
         self.lock().jobs.clone()
     }
 
+    #[cfg(test)]
     pub fn output(&self, id: u64) -> String {
         self.lock().outputs.get(&id).cloned().unwrap_or_default()
     }

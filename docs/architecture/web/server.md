@@ -28,7 +28,10 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 `src/web_server/sessions.rs` (`Sessions`, `SessionInfo`, `running`,
 `program_of`, `is_session_id`, `POLL`), `src/web_server/status.rs`
 (`status`, `actions`, `terminal_ready`), `src/web_server/events.rs`
-(`Hub`, `stream`, `COALESCE`, `HEARTBEAT`, `MAX_QUEUED`), `build.rs`
+(`Hub`, `stream`, `COALESCE`, `HEARTBEAT`, `MAX_QUEUED`),
+`src/web_server/terminal.rs` (`parse_terminal`, `exec_args`,
+`parse_message`, `attach`, `Spawn`, `Exec`, `open_pty`, `ChildSlot`,
+`whole_text`, `TERMINAL_ENV`, `LOGIN_SHELL`, `GRACE`), `build.rs`
 (`embed_web`), `scripts/build-web.sh`.
 
 ## The subcommand
@@ -106,8 +109,8 @@ unchanged:
   interface `lan_address`: the first private IPv4 of a non-internal
   interface, else the first IPv4; see *The subcommand*); the daemon's `busy` is 429 with the seconds it
   names (`retry_after`), `invalid` 400, anything else 503. Past the
-  device check: the event stream, actions and session end (*State*);
-  terminals answer 501 `{error: "not yet"}`.
+  device check: the event stream, actions and session end (*State*).
+  A terminal's upgrade has checks of its own (*Terminals*).
 - **Pairing waits.** A wait opens its own daemon connection
   (`Daemon::waiter`) and calls `webPairing.wait` in one-second slices up
   to the daemon's 25 s, checking between slices whether the browser hung
@@ -177,6 +180,55 @@ the `Hub` the event streams read:
   page reconnects and gets it whole). It is `track`ed under its token:
   a revocation shuts its socket (`EventStream::shutter`) and ends it;
   a client gone is noticed within a second (`EventStream::hung_up`).
+
+## Terminals
+
+The Node server's `terminal.ts` ported. A WebSocket handshake on
+`/api/terminal` (a plain GET there is a 404 like any unknown route) is
+checked in the Node server's order, each refusal a bare HTTP status
+before any upgrade: `Host` (421), `Origin` exactly `http://<Host>`
+(403: browsers let any page open a WebSocket to 127.0.0.1), a device
+(401; 503 when it can't be verified, too many verifies included),
+`parse_terminal` (`instance`, `session` a session id, `program` `shell`
+or `zidane`, `cols` and `rows` 1 to 1000; 400), and a watched instance
+`status::terminal_ready` (409). Then `ws::accept`, and `attach`:
+
+- **The program.** `Exec` runs `<this binary> exec --session <id> -i
+  -t -- <instance> env TERM=xterm-256color COLORTERM=truecolor
+  <program>` (`exec_args`; `--` so neither the instance nor the program
+  parses as a flag) on a PTY (`open_pty`, portable-pty) of the page's
+  size, with this process's environment plus `TERM=xterm-256color`, in
+  `$HOME`. `<program>` is `zidane` or `exec`'s own login shell
+  (`LOGIN_SHELL` is `commands::exec::SHELL_FALLBACK_CMD`), so a shell
+  from here is the one the CLI opens. The session id is the page's: the
+  same id reattaches. `exec` is a plain CLI client of the daemon: it
+  asks for the bridge and records its attach the usual way, and starts
+  no daemon while one answers, which it does for as long as `serve-web`
+  runs.
+- **Both ways.** A thread reads the PTY and sends text frames, holding
+  a code point split across reads until it is whole (`whole_text`;
+  invalid bytes become U+FFFD). The request's thread reads the page's
+  messages: `{type: "input", data}` is written to the PTY, `{type:
+  "resize", cols, rows}` (integers 1 to 1000) resizes it, anything else
+  is ignored. Messages are at most 1 MiB (`ws::MAX_MESSAGE`). A quiet
+  terminal stays open: the socket's pings are answered by the browser,
+  and any frame resets its idle limit.
+- **Ends.** The program's exit (the PTY at its end, the child reaped)
+  closes the socket 1000 `exit <code>`. The page closing (or the socket
+  failing) sends `exec` SIGHUP, then SIGKILL if it is still there after
+  5 s (`GRACE`), and waits for the reader thread, which reaps it. A
+  revoked device's terminal (`track`ed under its token) is closed 1008
+  `device revoked` and its `exec` hung up the same way; from the close
+  on, nothing the page sends reaches the PTY. A spawn that fails closes
+  1011 `can't start devsandbox exec: …` (120 characters at most).
+- **Signals.** They go through `ChildSlot` to `exec`'s process group
+  (portable-pty makes it a session leader). A hang-up asked for before
+  `exec` exists (a revocation during the upgrade) is kept and sent the
+  moment it spawns, and a socket already closed spawns nothing. Once a
+  hung-up `exec`'s PTY has ended, its group is killed before it is
+  reaped (its zombie keeps the id from being reused), so a process it
+  left behind ignoring the hang-up goes too; then the slot forgets the
+  group, so no signal reaches a recycled pid.
 
 ## HTTP
 

@@ -74,6 +74,7 @@ impl Watcher {
         merge(&inner.roots, &inner.snapshots, &inner.watch_errors)
     }
 
+    #[cfg(test)]
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
     }

@@ -21,14 +21,9 @@ use serde_json::{Value, json};
 use super::daemon::Daemon;
 use super::events::Hub;
 use super::status::terminal_ready;
+use super::terminal::{LOGIN_SHELL, TERMINAL_ENV};
 
 pub const POLL: Duration = Duration::from_secs(3);
-pub const TERMINAL_ENV: [&str; 2] = ["TERM=xterm-256color", "COLORTERM=truecolor"];
-pub const LOGIN_SHELL: [&str; 3] = [
-    "sh",
-    "-lc",
-    "command -v zsh >/dev/null 2>&1 && exec zsh -l; command -v bash >/dev/null 2>&1 && exec bash -l; exec sh -l",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionInfo {

@@ -1,7 +1,9 @@
 //! A scripted stand-in for the daemon, for tests: the door's calls, links
 //! answering each method from `answers` (`{"ok": true}` by default) and
 //! reading notifications [`Fake::emit`] sends to every open link, and
-//! verbs run by `verb`.
+//! verbs run by `verb`; [`Script`] spawns a shell script on a real PTY in
+//! place of `devsandbox exec`, recording what it was asked to run, after
+//! an optional `before` hook (to act between the upgrade and the spawn).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::daemon::{Daemon, DaemonError, Link, OnNote, VerbFailed, Waiter};
+use super::terminal::{Spawn, Spawned, open_pty};
 use crate::serve::api::{PairingOpened, PairingWaited};
 
 pub fn token() -> String {
@@ -202,6 +205,42 @@ impl Daemon for Arc<Fake> {
             Some(run) => run(verb, &params, on),
             None => Ok(()),
         }
+    }
+}
+
+pub type SpawnedCall = (Vec<String>, u16, u16, Option<u32>);
+
+pub type Hook = Box<dyn Fn() + Send>;
+
+pub struct Script {
+    script: Result<String, String>,
+    pub spawned: Mutex<Vec<SpawnedCall>>,
+    pub before: Mutex<Option<Hook>>,
+}
+
+impl Script {
+    pub fn new(script: &str) -> Arc<Script> {
+        Arc::new(Script { script: Ok(script.to_string()), spawned: Mutex::new(Vec::new()), before: Mutex::new(None) })
+    }
+
+    pub fn failing(why: &str) -> Arc<Script> {
+        Arc::new(Script { script: Err(why.to_string()), spawned: Mutex::new(Vec::new()), before: Mutex::new(None) })
+    }
+
+    pub fn spawned(&self) -> Vec<SpawnedCall> {
+        self.spawned.lock().unwrap().clone()
+    }
+}
+
+impl Spawn for Script {
+    fn spawn(&self, args: Vec<String>, cols: u16, rows: u16) -> Result<Spawned, String> {
+        if let Some(before) = &*self.before.lock().unwrap() {
+            before();
+        }
+        let script = self.script.clone()?;
+        let spawned = open_pty(vec!["sh".into(), "-c".into(), script], cols, rows, None)?;
+        self.spawned.lock().unwrap().push((args, cols, rows, spawned.child.process_id()));
+        Ok(spawned)
     }
 }
 

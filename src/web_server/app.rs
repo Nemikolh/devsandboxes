@@ -21,6 +21,14 @@
 //! (`sessions.rm`) and lists the sessions again at once; both bodies are
 //! JSON of at most 4096 bytes.
 //!
+//! A WebSocket handshake on `/api/terminal` gets a write's checks, in the
+//! Node server's order and as bare HTTP statuses before any upgrade:
+//! `Host` (421), `Origin` (403), the device (401; 503 when it can't be
+//! verified, too many verifies included), the query (400), an instance a
+//! terminal can open in (409); then [`super::terminal`] runs it, tracked
+//! under the device's token. A plain GET there is a 404 like any unknown
+//! route.
+//!
 //! A pairing wait has its own daemon connection, waited on in one-second
 //! slices so a browser that hangs up has it closed within one, up to the
 //! daemon's own 25 s; a `pending` answered well before its slice ends (a
@@ -44,6 +52,8 @@ use super::jobs::VERBS;
 use super::sessions::is_session_id;
 use super::state::Dashboard;
 use super::status;
+use super::terminal::{self, ChildSlot, Exec, Spawn, parse_terminal};
+use super::ws;
 use super::security::{
     COOKIE, PAIR_COOKIE, clear_pair_cookie, client_address, cookie, device_cookie, host_allowed, pair_cookie,
     parse_pair_cookie, same_origin,
@@ -78,6 +88,8 @@ pub struct App {
     pair_wait: Duration,
     wait_tick: Duration,
     waits: Mutex<HashMap<String, usize>>,
+    spawner: Arc<dyn Spawn>,
+    terminal_grace: Duration,
 }
 
 struct WaitSlot<'a> {
@@ -116,6 +128,8 @@ impl App {
             pair_wait: PAIR_WAIT,
             wait_tick: WAIT_TICK,
             waits: Mutex::new(HashMap::new()),
+            spawner: Arc::new(Exec { binary: std::env::current_exe().unwrap_or_else(|_| "devsandbox".into()) }),
+            terminal_grace: terminal::GRACE,
         }
     }
 
@@ -132,6 +146,9 @@ impl App {
         }
         if !request.path.starts_with("/api/") {
             return assets::answer(self.assets, &request).send(conn);
+        }
+        if request.path == "/api/terminal" && request.websocket {
+            return self.terminal(&request, conn);
         }
         let write = WRITES.iter().find(|(path, _)| *path == request.path).map(|(_, write)| *write);
         if write.is_some() {
@@ -170,9 +187,36 @@ impl App {
             (Some(Write::End), _) => self.end(conn),
             (_, "/api/events") if get => self.events(conn, token, verified.generation),
             (_, "/api/address") if get => Response::json(200, &json!({ "url": (self.address)() })).send(conn),
-            (_, "/api/terminal") if get => error(501, "not yet").send(conn),
             _ => error(404, "no such route").send(conn),
         }
+    }
+
+    fn terminal(&self, request: &Request, conn: Conn) -> io::Result<()> {
+        if !same_origin(request.header("origin"), request.header("host")) {
+            return Response::new(403).send(conn);
+        }
+        let token = cookie(request.header("cookie"), COOKIE);
+        let Ok(verified) = self.devices.device(token, &client_address(request.peer)) else {
+            return Response::new(503).send(conn);
+        };
+        let (Some(_), Some(token)) = (verified.device, token) else {
+            return Response::new(401).send(conn);
+        };
+        let Ok(wanted) = parse_terminal(|name| request.param(name)) else {
+            return Response::new(400).send(conn);
+        };
+        if !self.dashboard.instance(&wanted.instance).is_some_and(|row| status::terminal_ready(&row)) {
+            return Response::new(409).send(conn);
+        }
+        let (reader, writer) = ws::accept(request, conn)?.split();
+        let slot = ChildSlot::default();
+        let (closing, hanging) = (writer.clone(), slot.clone());
+        let _tracked = self.devices.track(token, verified.generation, move || {
+            let _ = closing.close(ws::POLICY, "device revoked");
+            hanging.signal(libc::SIGHUP);
+        });
+        terminal::attach(reader, writer, &*self.spawner, &wanted, slot, self.terminal_grace);
+        Ok(())
     }
 
     fn events(&self, conn: Conn, token: &str, generation: u64) -> io::Result<()> {
