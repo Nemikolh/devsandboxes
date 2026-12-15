@@ -60,7 +60,7 @@ pub fn device_name(raw: &str) -> Result<String, InvalidName> {
     Ok(name.to_string())
 }
 
-fn hidden(c: char) -> bool {
+pub fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

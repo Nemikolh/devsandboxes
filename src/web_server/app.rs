@@ -39,14 +39,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::serve::tailscale::is_tailnet;
+
 use super::assets::{self, Asset};
 use super::daemon::{Daemon, DaemonError};
-use super::devices::{DeviceError, Devices};
+use super::devices::{DeviceError, Devices, device_name, node_device_name};
 use super::events;
 use super::http::{Conn, EventStream, Handler, Request, Response};
 use super::jobs::VERBS;
@@ -78,6 +81,7 @@ const WRITES: [(&str, Write); 4] =
 
 pub type Hosts = Arc<dyn Fn() -> Arc<HashSet<String>> + Send + Sync>;
 pub type Address = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type Whois = Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>;
 
 pub struct App {
     daemon: Arc<dyn Daemon>,
@@ -86,6 +90,8 @@ pub struct App {
     hosts: Hosts,
     address: Address,
     tailnet: Option<String>,
+    whois: Option<Whois>,
+    whois_gate: Mutex<()>,
     assets: &'static [Asset],
     pair_wait: Duration,
     wait_tick: Duration,
@@ -128,6 +134,8 @@ impl App {
             hosts,
             address,
             tailnet,
+            whois: None,
+            whois_gate: Mutex::new(()),
             assets,
             pair_wait: PAIR_WAIT,
             wait_tick: WAIT_TICK,
@@ -135,6 +143,11 @@ impl App {
             spawner: Arc::new(Exec { binary: std::env::current_exe().unwrap_or_else(|_| "devsandbox".into()) }),
             terminal_grace: terminal::GRACE,
         }
+    }
+
+    pub fn with_whois(mut self, whois: Whois) -> App {
+        self.whois = Some(whois);
+        self
     }
 
     pub fn handler(self: Arc<Self>) -> Handler {
@@ -296,11 +309,29 @@ impl App {
     }
 
     fn pair(&self, request: &Request) -> Response {
-        let name = super::devices::device_name(request.header("user-agent"));
-        match self.daemon.open(&name, &self.client(request)) {
+        let address = self.client(request);
+        let name = self.pairing_name(request, &address);
+        match self.daemon.open(&name, &address) {
             Ok(opened) => Response::json(200, &json!({ "code": opened.code, "name": name }))
                 .cookie(&pair_cookie(&opened.id, &opened.secret, self.through_serve(request))),
             Err(e) => daemon_error(e),
+        }
+    }
+
+    fn pairing_name(&self, request: &Request, address: &str) -> String {
+        let ua = request.header("user-agent");
+        let tailnet = address.parse::<IpAddr>().ok().filter(|ip| is_tailnet(*ip) && self.through_serve(request));
+        let node = self.whois.as_ref().zip(tailnet).and_then(|(whois, ip)| {
+            let _gate = match self.whois_gate.try_lock() {
+                Ok(gate) => gate,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => return None,
+            };
+            whois(ip)
+        });
+        match node {
+            Some(node) => node_device_name(&node, ua),
+            None => device_name(ua),
         }
     }
 

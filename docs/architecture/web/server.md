@@ -13,12 +13,13 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 `accept_with`, `Timeouts`, `WebSocket`, `Reader`, `Writer`, `Message`,
 `MAX_MESSAGE`), `src/web_server/serve.rs` (`run`, `tailnet_name`, `urls`,
 `DEFAULT_PORT`),
-`src/web_server/app.rs` (`App`, `retry_after`, `parse_action`,
+`src/web_server/app.rs` (`App`, `Whois`, `retry_after`, `parse_action`,
 `parse_end_session`, `MAX_WAITS_PER_ADDRESS`),
 `src/web_server/security.rs` (`through_serve`, `host_allowed`,
 `same_origin`, `client_address`, `cookie`, `device_cookie`, `pair_cookie`,
 `clear_pair_cookie`, `parse_pair_cookie`), `src/web_server/devices.rs`
-(`Devices`, `Tracked`, `device_name`, `is_device_token`, `MAX_CACHED`,
+(`Devices`, `Tracked`, `device_name`, `node_device_name`,
+`is_device_token`, `MAX_CACHED`,
 `MAX_VERIFIES_PER_ADDRESS`, `RECHECK`), `src/web_server/network.rs`
 (`interfaces`, `own_addresses`, `lan_address`, `Hosts`),
 `src/web_server/daemon.rs` (`Daemon`, `Waiter`, `Link`, `VerbFailed`,
@@ -238,9 +239,25 @@ Only a browser that is one of the daemon's paired devices gets past it
   ([overview](overview.md#the-door)).
 - **Routes.** `GET /api/me` (`{device}`, or 401 `{paired: false,
   stale}`, `stale` when a device cookie was sent), `POST /api/pair`
-  (`device_name` from the User-Agent, `webPairing.open` from the
-  client address, the code and name in the body and `devsandbox_pair`
-  holding id and secret), `POST /api/pair/wait` (the request's state;
+  (`webPairing.open` with the client address and a name, the code and
+  name in the body and `devsandbox_pair` holding id and secret; the
+  name is `device_name` from the User-Agent, "iPhone · Safari", except
+  through serve from a tailnet address (`serve::tailscale::is_tailnet`:
+  `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, a mapped IPv4 unwrapped),
+  where `App`'s `Whois` names the node and `node_device_name` adds the
+  User-Agent's browser, "Sam’s iPhone · Safari"; no node name, the
+  User-Agent's. `run` sets `Whois` under `--reach tailscale` only:
+  `Tailscale::whois` runs `tailscale whois --json <address>` before the
+  daemon call (and its per-address limits), killed after 2 s
+  (`WHOIS_TIMEOUT`), one at a time: a pairing that finds one running
+  takes the User-Agent's name without waiting, so no flood of pairings
+  runs a flood of subprocesses. `whois_name`
+  takes `Node.Hostinfo.Hostname`, else `Node.ComputedName`, without
+  control or invisible formatting characters, trimmed, at most
+  `NODE_NAME_CHARS` (40) characters, so the whole fits a device name;
+  any failure is no node name. A forged `X-Forwarded-For` picks the
+  node as it picks the address: both are hints, the typed code binds
+  the approval), `POST /api/pair/wait` (the request's state;
   `approved` sets `devsandbox_web` and clears `devsandbox_pair`, the
   token never in a body; an ended request clears it too; the daemon
   answers each outcome once, so a browser that hangs up just as

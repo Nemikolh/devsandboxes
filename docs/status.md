@@ -29,8 +29,9 @@ limitation means editing this file in the same commit.
   --reach`, the Devices tab's reach picker (`s`, `e`); the daemon
   running `tailscale serve` on the web port, `tailscale` the default
   when ready; the door behind serve (the tailnet `Host`, `https://`
-  origin, `Secure` cookies, `X-Forwarded-For`). Next: `whois` device
-  names. → [plan](plans/active/web-tailscale.md)
+  origin, `Secure` cookies, `X-Forwarded-For`); a device pairing from
+  a tailnet address named by `tailscale whois`.
+  → [plan](plans/active/web-tailscale.md)
 
 ## Planned
 

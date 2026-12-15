@@ -1,5 +1,5 @@
 use std::io::{BufRead, BufReader, Read, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
@@ -26,6 +26,41 @@ struct Rig {
     fake: Arc<Fake>,
     devices: Devices,
     dashboard: Arc<Dashboard>,
+    whois: Arc<FakeWhois>,
+}
+
+struct FakeWhois {
+    asked: Mutex<Vec<IpAddr>>,
+    answer: Mutex<Option<String>>,
+    held: Mutex<bool>,
+    released: std::sync::Condvar,
+}
+
+impl FakeWhois {
+    fn new() -> Arc<FakeWhois> {
+        Arc::new(FakeWhois {
+            asked: Mutex::default(),
+            answer: Mutex::new(Some("Sam’s iPhone".into())),
+            held: Mutex::new(false),
+            released: std::sync::Condvar::new(),
+        })
+    }
+
+    fn whois(&self, ip: IpAddr) -> Option<String> {
+        self.asked.lock().unwrap().push(ip);
+        let held = self.held.lock().unwrap();
+        drop(self.released.wait_while(held, |held| *held).unwrap());
+        self.answer.lock().unwrap().clone()
+    }
+
+    fn asked(&self) -> Vec<IpAddr> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    fn release(&self) {
+        *self.held.lock().unwrap() = false;
+        self.released.notify_all();
+    }
 }
 
 impl Drop for Rig {
@@ -56,7 +91,10 @@ fn rig_with(spawner: Arc<Script>) -> Rig {
     dashboard.watcher.start();
     let hosts: Hosts = Arc::new(|| Arc::new(["192.168.0.237".to_string()].into()));
     let address: Address = Arc::new(|| Some("http://192.168.0.237:7690/".into()));
-    let mut app = App::new(Arc::new(fake.clone()), devices.clone(), dashboard.clone(), hosts, address, Some(TAILNET.into()), PAGE);
+    let whois = FakeWhois::new();
+    let asked = whois.clone();
+    let mut app = App::new(Arc::new(fake.clone()), devices.clone(), dashboard.clone(), hosts, address, Some(TAILNET.into()), PAGE)
+        .with_whois(Arc::new(move |ip| asked.whois(ip)));
     app.wait_tick = Duration::from_millis(50);
     app.spawner = spawner;
     app.terminal_grace = GRACE;
@@ -68,7 +106,7 @@ fn rig_with(spawner: Arc<Script>) -> Rig {
     eventually("the watch", || fake.link_calls().iter().any(|(m, _)| m == "instances.watch"));
     fake.emit("instances.snapshot", snapshot());
     eventually("the instances", || dashboard.watcher.view().instances.len() == 2);
-    Rig { addr, fake, devices, dashboard }
+    Rig { addr, fake, devices, dashboard, whois }
 }
 
 #[derive(Debug)]
@@ -428,8 +466,10 @@ fn pairing_through_serve_sets_secure_cookies_and_opens_with_the_forwarded_addres
     assert_eq!(r.cookies, ["devsandbox_pair=P-REQ.req-secret; HttpOnly; SameSite=Strict; Path=/api/pair; Max-Age=300; Secure"]);
     assert_eq!(
         rig.fake.calls().last().unwrap(),
-        &("webPairing.open".to_string(), json!({"name": "iPhone · Safari", "address": "100.101.102.103"}))
+        &("webPairing.open".to_string(), json!({"name": "Sam’s iPhone · Safari", "address": "100.101.102.103"}))
     );
+    assert_eq!(r.json()["name"], "Sam’s iPhone · Safari");
+    assert_eq!(rig.whois.asked(), ["100.101.102.103".parse::<IpAddr>().unwrap()]);
     rig.fake.set_waited(Waited::Answer("approved", Some("new-token")));
     let r = rig.door("/api/pair/wait", &[SERVED[0], SERVED[1], SERVED[2], PAIRING]);
     assert_eq!(
@@ -439,6 +479,49 @@ fn pairing_through_serve_sets_secure_cookies_and_opens_with_the_forwarded_addres
             "devsandbox_pair=; HttpOnly; SameSite=Strict; Path=/api/pair; Max-Age=0; Secure",
         ]
     );
+}
+
+#[test]
+fn only_a_tailnet_address_through_serve_is_named_from_whois() {
+    let rig = rig();
+    let opened = |rig: &Rig| rig.fake.calls().last().unwrap().1.clone();
+    let lan = ("X-Forwarded-For", "192.168.0.12");
+    assert_eq!(rig.door("/api/pair", &[SERVED[0], SERVED[1], lan]).status, 200);
+    assert_eq!(opened(&rig), json!({"name": "iPhone · Safari", "address": "192.168.0.12"}));
+    assert_eq!(rig.door("/api/pair", &[SERVED[0], SERVED[1]]).status, 200);
+    assert_eq!(opened(&rig), json!({"name": "iPhone · Safari", "address": "127.0.0.1"}));
+    assert_eq!(rig.door("/api/pair", &[SERVED[2]]).status, 200);
+    assert_eq!(opened(&rig), json!({"name": "iPhone · Safari", "address": "127.0.0.1"}), "not through serve");
+    assert!(rig.whois.asked().is_empty());
+}
+
+#[test]
+fn a_tailnet_address_whois_cant_name_keeps_the_user_agent_s_name() {
+    let rig = rig();
+    *rig.whois.answer.lock().unwrap() = None;
+    assert_eq!(rig.door("/api/pair", &SERVED).status, 200);
+    assert_eq!(rig.fake.calls().last().unwrap().1, json!({"name": "iPhone · Safari", "address": "100.101.102.103"}));
+    assert_eq!(rig.whois.asked().len(), 1);
+}
+
+#[test]
+fn one_whois_at_a_time_and_a_pairing_finding_it_busy_keeps_the_user_agent_s_name() {
+    let rig = Arc::new(rig());
+    *rig.whois.held.lock().unwrap() = true;
+    let first = {
+        let rig = rig.clone();
+        thread::spawn(move || rig.door("/api/pair", &SERVED).status)
+    };
+    eventually("the first whois", || rig.whois.asked().len() == 1);
+    let other = ("X-Forwarded-For", "100.101.102.104");
+    assert_eq!(rig.door("/api/pair", &[SERVED[0], SERVED[1], other]).status, 200);
+    assert_eq!(rig.fake.calls().last().unwrap().1, json!({"name": "iPhone · Safari", "address": "100.101.102.104"}));
+    assert_eq!(rig.whois.asked().len(), 1);
+    rig.whois.release();
+    assert_eq!(first.join().unwrap(), 200);
+    assert_eq!(rig.fake.calls().last().unwrap().1, json!({"name": "Sam’s iPhone · Safari", "address": "100.101.102.103"}));
+    assert_eq!(rig.door("/api/pair", &SERVED).status, 200);
+    assert_eq!(rig.whois.asked().len(), 2, "the gate is free again");
 }
 
 #[test]

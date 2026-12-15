@@ -297,11 +297,18 @@ const BROWSERS: &[(&[&str], &str)] = &[
     (&["Safari/"], "Safari"),
 ];
 
-pub fn device_name(ua: Option<&str>) -> String {
+fn find(table: &[(&[&str], &'static str)], ua: Option<&str>) -> Option<&'static str> {
     let ua = ua.unwrap_or("");
-    let find = |table: &[(&[&str], &'static str)]| table.iter().find(|(marks, _)| marks.iter().any(|m| ua.contains(m))).map(|(_, name)| *name);
-    let parts: Vec<&str> = [find(SYSTEMS), find(BROWSERS)].into_iter().flatten().collect();
+    table.iter().find(|(marks, _)| marks.iter().any(|m| ua.contains(m))).map(|(_, name)| *name)
+}
+
+pub fn device_name(ua: Option<&str>) -> String {
+    let parts: Vec<&str> = [find(SYSTEMS, ua), find(BROWSERS, ua)].into_iter().flatten().collect();
     if parts.is_empty() { "Browser".into() } else { parts.join(" · ") }
+}
+
+pub fn node_device_name(node: &str, ua: Option<&str>) -> String {
+    format!("{node} · {}", find(BROWSERS, ua).unwrap_or("Browser"))
 }
 
 #[cfg(test)]
@@ -330,6 +337,20 @@ mod tests {
             assert_eq!(device_name(Some(ua)), name, "{ua}");
         }
         assert_eq!(device_name(None), "Browser");
+    }
+
+    #[test]
+    fn a_tailnet_device_is_named_by_its_node_then_the_user_agent_s_browser_and_fits_a_device_name() {
+        let iphone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
+        assert_eq!(node_device_name("Sam’s iPhone", Some(iphone)), "Sam’s iPhone · Safari");
+        assert_eq!(node_device_name("Sam’s iPhone", Some("curl/8.7.1")), "Sam’s iPhone · Browser");
+        assert_eq!(node_device_name("Sam’s iPhone", None), "Sam’s iPhone · Browser");
+        let node = "n".repeat(crate::serve::tailscale::NODE_NAME_CHARS);
+        for (marks, browser) in BROWSERS {
+            let name = node_device_name(&node, Some(marks[0]));
+            assert!(name.ends_with(browser), "{name}");
+            assert!(crate::web_devices::devices::device_name(&name).is_ok(), "{name}");
+        }
     }
 
     const IP: &str = "192.168.1.23";

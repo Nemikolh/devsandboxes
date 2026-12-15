@@ -11,9 +11,14 @@
 //! past its timeout: `tailscale serve` without HTTPS certificates waits on
 //! a link, so the daemon checks readiness before running it. [`Cli`]
 //! builds the command, so tests run `sh` stand-ins, never a real tailnet.
+//!
+//! `serve-web` asks [`Tailscale::whois`] for the node behind a tailnet
+//! address ([`is_tailnet`]) to name a pairing device: a hint, cleaned and
+//! capped ([`whois_name`]), `None` on any failure.
 
 use std::ffi::OsStr;
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
@@ -25,6 +30,8 @@ use crate::daemon_config::WebReach;
 
 pub const APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+pub const WHOIS_TIMEOUT: Duration = Duration::from_secs(2);
+pub const NODE_NAME_CHARS: usize = 40;
 pub const NOT_CONNECTED: &str = "Tailscale isn't connected";
 pub const CERTS_OFF: &str = "HTTPS certificates are off in your tailnet: enable them at login.tailscale.com/admin/dns";
 
@@ -70,6 +77,25 @@ pub fn readiness(json: &str) -> Readiness {
         Ok(Some(name)) => Readiness::Ready { name },
         _ => Readiness::Unready("Tailscale gives this machine no usable DNS name".into()),
     }
+}
+
+pub fn is_tailnet(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => u32::from(v4) & 0xffc0_0000 == u32::from(Ipv4Addr::new(100, 64, 0, 0)),
+        IpAddr::V6(v6) => v6.segments()[..3] == Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0).segments()[..3],
+    }
+}
+
+pub fn whois_name(json: &str) -> Option<String> {
+    let whois = serde_json::from_str::<Value>(json).ok()?;
+    let clean = |name: &str| -> Option<String> {
+        let kept: String = name.chars().filter(|c| !crate::web_devices::devices::hidden(*c)).collect();
+        let kept: String = kept.trim().chars().take(NODE_NAME_CHARS).collect();
+        let kept = kept.trim_end();
+        (!kept.is_empty()).then(|| kept.to_string())
+    };
+    let node = &whois["Node"];
+    [&node["Hostinfo"]["Hostname"], &node["ComputedName"]].into_iter().filter_map(Value::as_str).find_map(clean)
 }
 
 pub fn find(path: Option<&OsStr>, app: Option<&Path>, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
@@ -121,6 +147,11 @@ impl Tailscale {
 
     pub fn serve_off(&self, port: u16) -> Result<(), String> {
         self.done(&["serve", &format!("--https={port}"), "off"])
+    }
+
+    pub fn whois(&self, addr: IpAddr) -> Option<String> {
+        let out = self.run(&["whois", "--json", &addr.to_string()])?.ok()?;
+        whois_name(&out)
     }
 
     fn done(&self, args: &[&str]) -> Result<(), String> {
@@ -190,6 +221,7 @@ fn drain(from: Option<impl Read + Send + 'static>) -> mpsc::Receiver<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::Mutex;
 
     const RUNNING: &str = r#"{"BackendState": "Running", "CertDomains": ["mac.tail1.ts.net"], "Self": {"DNSName": "Mac.tail1.ts.net."}}"#;
@@ -260,6 +292,61 @@ pub(crate) mod tests {
         let absent = Tailscale::new(Arc::new(|_| None), TIMEOUT);
         assert_eq!(absent.readiness(), Readiness::Absent);
         assert!(absent.serve_on(7690).is_err());
+    }
+
+    #[test]
+    fn a_tailnet_address_is_in_tailscale_s_cgnat_or_ula_range() {
+        for (ip, tailnet) in [
+            ("100.63.255.255", false),
+            ("100.64.0.0", true),
+            ("100.127.255.255", true),
+            ("100.128.0.0", false),
+            ("fd7a:115c:a1e0::1", true),
+            ("fd7a:115c:a1e1::1", false),
+            ("::ffff:100.64.0.1", true),
+            ("::ffff:192.168.0.1", false),
+            ("192.168.0.1", false),
+            ("127.0.0.1", false),
+        ] {
+            assert_eq!(is_tailnet(ip.parse().unwrap()), tailnet, "{ip}");
+        }
+    }
+
+    #[test]
+    fn the_whois_name_is_the_node_s_hostname_else_its_computed_name_cleaned_and_capped() {
+        let whois = |hostname: &str, computed: &str| {
+            json!({"Node": {"Name": "sams-macbook-pro.taile89ee6.ts.net.", "ComputedName": computed, "Hostinfo": {"Hostname": hostname}}, "UserProfile": {}, "CapMap": {}})
+                .to_string()
+        };
+        assert_eq!(whois_name(&whois("Sam’s MacBook Pro", "sams-macbook-pro")).as_deref(), Some("Sam’s MacBook Pro"));
+        assert_eq!(whois_name(&whois("  ", "sams-macbook-pro")).as_deref(), Some("sams-macbook-pro"));
+        assert_eq!(whois_name(&whois("\u{7}\u{202e}", " sams-iphone ")).as_deref(), Some("sams-iphone"));
+        assert_eq!(whois_name(r#"{"Node": {"ComputedName": "sams-iphone"}}"#).as_deref(), Some("sams-iphone"));
+        assert_eq!(whois_name(&whois(" Sam’s\n iPhone\u{200b} ", "x")).as_deref(), Some("Sam’s iPhone"));
+        let long = whois_name(&whois(&"é".repeat(100), "x")).unwrap();
+        assert_eq!(long, "é".repeat(NODE_NAME_CHARS));
+        let spaced = format!("{} b", "a".repeat(NODE_NAME_CHARS - 1));
+        assert_eq!(whois_name(&whois(&spaced, "x")), Some("a".repeat(NODE_NAME_CHARS - 1)), "no trailing space after the cut");
+        for junk in ["", "peer not found", "[]", "{}", r#"{"Node": {"Hostinfo": {"Hostname": 3}}}"#, &whois("", "")] {
+            assert_eq!(whois_name(junk), None, "{junk}");
+        }
+    }
+
+    #[test]
+    fn whois_asks_about_the_address_and_any_failure_is_no_name() {
+        let answer = r#"{"Node": {"ComputedName": "sams-iphone", "Hostinfo": {"Hostname": "Sam’s iPhone"}}}"#;
+        let (ts, ran) = stand_in(&format!("echo '{answer}'"));
+        assert_eq!(ts.whois("100.64.0.5".parse().unwrap()).as_deref(), Some("Sam’s iPhone"));
+        assert_eq!(*ran.lock().unwrap(), ["whois --json 100.64.0.5"]);
+        let (ts, _) = stand_in("echo 'peer not found' >&2; exit 1");
+        assert_eq!(ts.whois("100.64.0.5".parse().unwrap()), None);
+        let (ts, _) = stand_in("echo garbage");
+        assert_eq!(ts.whois("100.64.0.5".parse().unwrap()), None);
+        let (ts, _) = stand_in("exec sleep 5");
+        let asked = Instant::now();
+        assert_eq!(ts.whois("100.64.0.5".parse().unwrap()), None);
+        assert!(asked.elapsed() < Duration::from_secs(3), "killed past the timeout");
+        assert_eq!(Tailscale::new(Arc::new(|_| None), TIMEOUT).whois("100.64.0.5".parse().unwrap()), None);
     }
 
     #[test]

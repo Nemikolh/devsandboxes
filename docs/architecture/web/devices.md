@@ -62,7 +62,10 @@ them, and the page opens a new one.
   [server](server.md#the-door)), and one
   open per address every `OPEN_EVERY` (10 s),
   counted even after that request ends. A request expires `TTL` (5
-  minutes) after it opened.
+  minutes) after it opened. The name (from the User-Agent, or the
+  tailnet node's name and the browser: [server](server.md#the-door))
+  and the address are what the requester says, hints shown to whoever
+  approves: the code typed on this machine is what binds the approval.
 - **Decide.** `Pairings::decide(id, Decision)`: `Approve { code }` must
   carry the request's code, else `DecideError::WrongCode` and the request
   stays pending; the right code mints the device in the `Devices` the

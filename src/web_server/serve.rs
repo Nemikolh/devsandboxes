@@ -25,6 +25,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::daemon_config::WebReach;
+use crate::serve::tailscale::{self, Tailscale};
 
 use super::app::App;
 use super::daemon::{Daemon, Socket};
@@ -136,7 +137,11 @@ pub fn run(reach: WebReach, port: u16, tailnet: Option<&str>, exit_with_stdin: b
     dashboard.start();
 
     let hosts = Arc::new(network::Hosts::new(network::interfaces));
-    let app = App::new(socket, devices, dashboard, Arc::new(move || hosts.get()), Arc::new(address), tailnet, assets::ASSETS);
+    let mut app = App::new(socket, devices, dashboard, Arc::new(move || hosts.get()), Arc::new(address), tailnet, assets::ASSETS);
+    if reach == WebReach::Tailscale {
+        let tailscale = Tailscale::new(tailscale::system_cli(), tailscale::WHOIS_TIMEOUT);
+        app = app.with_whois(Arc::new(move |ip| tailscale.whois(ip)));
+    }
     http::serve(listener, Arc::new(app).handler());
     Ok(())
 }
