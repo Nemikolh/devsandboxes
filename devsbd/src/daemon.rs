@@ -1086,7 +1086,7 @@ mod tests {
         std::thread::spawn(move || h.serve(h_r, |_, _| Err(proto::REFUSED_BUSY)));
         draining.send(&Frame::Caps(caps::HTTP_PROXY)).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !Arc::ptr_eq(&bridges.route(caps::HTTP_PROXY, Duration::ZERO).unwrap(), &bridges.list.lock().unwrap()[1].mux) {
+        while !bridges.route(caps::HTTP_PROXY, Duration::ZERO).is_some_and(|m| Arc::ptr_eq(&m, &bridges.list.lock().unwrap()[1].mux)) {
             assert!(std::time::Instant::now() < deadline, "the refusing host never became the route");
             std::thread::sleep(Duration::from_millis(10));
         }
