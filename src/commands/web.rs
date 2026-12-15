@@ -329,7 +329,7 @@ mod tests {
             pid: running.then_some(4242),
             port: 7690,
             reach: "network".into(),
-            choices: crate::serve::web::choices(7690, Some(std::net::Ipv4Addr::new(192, 168, 0, 237))),
+            choices: crate::serve::web::choices(7690, Some(std::net::Ipv4Addr::new(192, 168, 0, 237)), &crate::serve::tailscale::Readiness::Absent),
             urls: vec!["http://127.0.0.1:7690/".into(), "http://192.168.0.237:7690/".into()],
             error: error.map(Into::into),
             restarts: u32::from(error.is_some()) * 2,

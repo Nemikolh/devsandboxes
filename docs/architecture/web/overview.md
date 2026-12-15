@@ -1,6 +1,7 @@
 # Web dashboard
 
-A browser page, on this machine or a phone on its local network, that
+A browser page, on this machine, a phone on its local network or one of
+the user's tailnet devices, that
 lists every config root's sandboxes and instances, live, starts, stops or
 rebuilds an instance, and opens a terminal in a running one (a login
 shell, or zidane's TUI). Read this before changing `web/`, or what the
@@ -190,16 +191,17 @@ so the API lets in only a browser that is one of the daemon's paired
 devices ([devices](devices.md)); the server's checks, cookies and
 routes: [server](server.md#the-door).
 
-- **Plain HTTP on the network.** A start picks where the server is
-  reached (`[web] reach`): `machine` listens on `127.0.0.1` only,
-  `network`, the default, on every interface, in plain HTTP
-  ([why](decisions.md#local-network-in-plain-http)). No address carries
-  a secret. The dashboard's "Pair a phone" (`PairPhone`) shows a QR code
-  of the network address, as an SVG, from `GET /api/address`
-  (`Address`); the TUI's Devices tab shows the same one.
-- **HTTPS behind `tailscale serve`.** `serve-web --reach tailscale`
-  listens on `127.0.0.1` behind `tailscale serve`, reached in HTTPS at
-  this machine's tailnet name, the address the QR code shows. The door
+- **Where it is reached.** A start picks one reach (`[web] reach`):
+  `tailscale`, the default when Tailscale is ready, HTTPS on the
+  tailnet; else `network`, every interface in plain HTTP; or `machine`,
+  `127.0.0.1` only ([why](decisions.md#where-it-is-reached)). No address
+  carries a secret. The dashboard's "Pair a phone" (`PairPhone`) shows a
+  QR code of the network or tailnet address, as an SVG, from `GET
+  /api/address` (`Address`); the TUI's Devices tab shows the same one.
+- **HTTPS behind `tailscale serve`.** With `tailscale`, the daemon runs
+  `serve-web` on `127.0.0.1` and sets a `tailscale serve` rule on the
+  same port in front of it ([server](server.md#supervision)), reached in
+  HTTPS at this machine's tailnet name. The door
   tells a request that came through serve by its `Host`: it wants the
   `https://` origin, sets `Secure` cookies and counts the forwarded
   tailnet address (a hint a local process can forge), never signing

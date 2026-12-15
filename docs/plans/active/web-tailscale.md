@@ -36,8 +36,10 @@ only, wherever they are.
   replacing `--listen`: listening on one chosen address goes. Unset, a start picks `tailscale` when it is
   ready, else `network`; every start writes the reach it used, so later
   starts and daemon restarts keep it.
-- **A saved `tailscale` that isn't ready fails the start** with why; it
-  never falls back to `network`, which would silently open plain HTTP.
+- **`tailscale` not ready never falls back to `network`**, which would
+  silently open plain HTTP: `web.start` refuses at once with why; a
+  saved one at the daemon's start is wanted, and each run fails with
+  why until Tailscale is ready.
 
 ## Is Tailscale ready
 
@@ -145,7 +147,7 @@ Wire structs mirrored in `npm/devsandboxes/index.d.ts`, documented in
 
 Each step updates its area's docs and `docs/status.md`. Step 2 rewrites
 the web decision [Local network in plain
-HTTP](../../architecture/web/decisions.md#local-network-in-plain-http) as
+HTTP](../../architecture/web/decisions.md#where-it-is-reached) as
 Tailscale by default and the network in plain HTTP without it, and adds
 "No sign-in by Tailscale identity"; it closes the plain HTTP and
 away-from-the-network limitations in `docs/status.md`.

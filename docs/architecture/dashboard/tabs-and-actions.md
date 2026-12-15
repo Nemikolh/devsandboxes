@@ -129,7 +129,8 @@ always listed. Each keeps its own selected row.
   (`DaemonUpdate::WebServer`, `App::set_web_server`); a lost daemon
   removes the panel (`App::web_server_lost`). Its lines are
   `App::web_server_lines`: off, `s starts the web dashboard on <address>
-  (<this machine only | plain HTTP on your network>)` (the address of
+  (<this machine only | plain HTTP on your network | HTTPS on your
+  tailnet>)` (the address of
   the `choices` entry for `reach`, the one a start would use; `no address
   now` when it has none) and the last run's error; on, `running`,
   `starting…` or `restarting (<n>), <error>`, `S stops it`, each address

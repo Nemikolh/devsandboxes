@@ -1037,6 +1037,31 @@ mod tests {
     }
 
     #[test]
+    fn tailscale_while_off_starts_at_once_and_switching_to_it_confirms_pairing_again_only() {
+        let tailscale = choice("tailscale", Some("https://mac.tail1.ts.net:7690/"), None);
+        let mut off = web(false, false, None);
+        off.choices.push(tailscale.clone());
+        let mut app = on_devices(off);
+        app.on_key(key(KeyCode::Char('s')));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Modal::None), "HTTPS: no confirm");
+        assert_eq!(app.take_pending_web(), Some(WebPower::Start(WebReach::Tailscale)));
+
+        let mut on = web(true, true, None);
+        on.choices.push(tailscale);
+        let mut app = on_devices(on);
+        app.on_key(key(KeyCode::Char('e')));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Enter));
+        let view = confirm(&app);
+        assert_eq!(view.question, "Switch the web dashboard to tailscale?");
+        assert_eq!(view.body.len(), 3, "the address and pairing again, no plain HTTP: {:?}", view.body);
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.take_pending_web(), Some(WebPower::Start(WebReach::Tailscale)));
+    }
+
+    #[test]
     fn network_confirms_plain_http_first() {
         let mut app = on_devices(web(false, false, None));
         app.on_key(key(KeyCode::Char('s')));

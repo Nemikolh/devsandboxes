@@ -1153,10 +1153,10 @@ clients only (*Remote callers*).
 | `running` | listening: it printed its address line |
 | `pid` | its process while there is one, else `null` |
 | `port` | the port it listens on (or would) |
-| `reach` | where it is reached, `machine` (`127.0.0.1`), `network` (every IPv4 interface) or `tailscale` (`127.0.0.1` behind `tailscale serve`): the wanted run's, or, stopped, the one a start without a reach would use (the saved one, else the default, `network`) |
-| `choices` | every reach a start can pick: `{reach, available, why, address}`, `why` saying why it isn't available, `address` the one a device opens (`machine`: `http://127.0.0.1:<port>/`; `network`: the LAN address's, `null` without one) |
-| `urls` | where `reach` is reached: `http://127.0.0.1:<port>/`, then, for `network`, the LAN address's, if any, and for `tailscale`, `https://<tailnet name>:<port>/` once the name is known |
-| `error` | why the last run ended or couldn't start (its last stderr line and exit, e.g. the port in use), else `null` |
+| `reach` | where it is reached, `machine` (`127.0.0.1`), `network` (every IPv4 interface) or `tailscale` (`127.0.0.1` behind `tailscale serve`): the wanted run's, or, stopped, the one a start without a reach would use (the saved one, else the default: `tailscale` when it is ready, else `network`) |
+| `choices` | every reach a start can pick: `{reach, available, why, address}`, `why` saying why it isn't available, `address` the one a device opens (`machine`: `http://127.0.0.1:<port>/`; `network`: the LAN address's, `null` without one; `tailscale`: `https://<tailnet name>:<port>/` when ready, else `null`). `tailscale` is listed only when its CLI is installed, unavailable with why when Tailscale isn't connected, HTTPS certificates are off in the tailnet, or the CLI fails; the daemon asks `tailscale status` on each `web.status`, and `web.changed` carries the last answer |
+| `urls` | where `reach` is reached: `http://127.0.0.1:<port>/`, then, for `network`, the LAN address's, if any, and for `tailscale`, `https://<tailnet name>:<port>/` while Tailscale is ready (on a run, once its `tailscale serve` rule is set) |
+| `error` | why the last run ended or couldn't start (its last stderr line and exit, e.g. the port in use; Tailscale not ready), or `tailscale serve: <why>` when the serve rule couldn't be set, else `null` |
 | `restarts` | runs started again after one ended, since the last `web.start` |
 
 ### `web.status`
@@ -1166,15 +1166,19 @@ Params: none. Result: the web status.
 ### `web.start`
 
 Params: `{"port"?: n, "reach"?: "machine"|"network"|"tailscale"}`. Without `reach`,
-the saved `[web] reach`, else the default, `network`. Writes `[web]
+the saved `[web] reach`, else the default: `tailscale` when it is ready,
+else `network`. Writes `[web]
 enabled = true` and the reach it uses to `daemon.config.toml` (with
 `port` when given; the rest of the file kept), then runs the server on
 the saved `port` and that reach: started, or restarted when it runs
-elsewhere or isn't running. Result: the web status (usually not
-`running` yet). Errors: `invalid` (`port` 0, an unknown `reach`, the
-message naming the accepted ones), `internal` (the file can't be read or
-written; `tailscale`, which this daemon doesn't start, refused before
-the file is written).
+elsewhere or isn't running; with `tailscale`, the daemon sets a
+`tailscale serve` rule on the port once it runs, and a stop or a start
+elsewhere removes it. Result: the web status (usually not `running`
+yet). Errors: `invalid` (`port` 0, an unknown `reach`, the message
+naming the accepted ones), `internal` (the file can't be read or
+written; `tailscale` not ready, the message saying why, e.g. `Tailscale
+isn't connected`, before the file is written: never a fallback to
+`network`).
 
 ### `web.stop`
 

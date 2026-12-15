@@ -3,27 +3,65 @@
 The rules that shape the web dashboard, each with why and what was
 rejected. How it works: [overview](overview.md).
 
-## Local network in plain HTTP
+## Where it is reached
 
-The server listens on every interface and is reachable from any device
-on the local network, in plain HTTP; terminals included.
+A start picks one reach: `tailscale` by default when Tailscale is ready
+(HTTPS through `tailscale serve`, the tailnet's devices only, wherever
+they are), else `network` (every interface, plain HTTP), or `machine`
+(`127.0.0.1`). `web.start` with `tailscale` not ready refuses at once
+with why; a saved `tailscale` at the daemon's start is wanted, and each
+run fails with why until Tailscale is ready. Neither ever falls back to
+`network`. Terminals are reached on all three.
 
-- Why: the point is driving sandboxes, zidane included, from a phone on
-  the same network, with nothing to install on either side.
-- Cost: anyone who can watch the network (shared or public Wi-Fi) can
-  take a device's cookie in transit, good until that device is revoked,
-  and with it act on every sandbox,
-  terminals included: a shell where the real tokens of the mounted
-  credentials live. The dashboard is for a network you trust.
-- Rejected: `127.0.0.1` only (no phone); an opt-in flag for the network
-  (chosen against: the network is the common case); terminals off for
-  network devices (chosen against: zidane on the phone is the goal);
-  HTTPS with a self-signed certificate (phones warn, and a WebSocket to
-  one is refused until the page's certificate is trusted by hand);
-  Tailscale (`tailscale serve` gives HTTPS and keeps it to your devices,
-  but needs Tailscale on both ends, and isn't installed everywhere).
-- Code: `src/web_server/serve.rs` `run`, `src/web_server/security.rs`
-  `host_allowed`
+- Why: the point is driving sandboxes, zidane included, from a phone.
+  Tailscale gives HTTPS with a trusted certificate and reaches the phone
+  away from the local network, with nothing more than Tailscale on both
+  ends; without it, the local network in plain HTTP still works with
+  nothing to install. One choice, not a set: with the network open in
+  plain HTTP, HTTPS on the tailnet adds no safety, and one address keeps
+  one QR code. A silent fallback would open plain HTTP where the user
+  chose HTTPS. At boot Tailscale often connects after the daemon, so a
+  saved choice waits for it rather than failing once.
+- Cost: on `network`, anyone who can watch the network (shared or
+  public Wi-Fi) can take a device's cookie in transit, good until that
+  device is revoked, and with it act on every sandbox, terminals
+  included: a shell where the real tokens of the mounted credentials
+  live. That reach is for a network you trust, and the TUI asks before
+  starting it. `tailscale` needs MagicDNS and HTTPS certificates on in
+  the tailnet, which puts the machine's name in public Certificate
+  Transparency logs.
+- Rejected: `127.0.0.1` only (no phone); the network opt-in only
+  (chosen against: without Tailscale it is the common case); terminals
+  off for network devices (chosen against: zidane on the phone is the
+  goal); HTTPS with a self-signed certificate (phones warn, and a
+  WebSocket to one is refused until the page's certificate is trusted by
+  hand); falling back to `network` when Tailscale isn't ready (above).
+- Code: `src/serve/web.rs` `default_reach`, `choices`;
+  `src/serve/daemon.rs` `WebServing for Shared`;
+  `src/web_server/security.rs` `host_allowed`
+
+## The daemon runs serve on its own port
+
+The daemon sets `tailscale serve --bg --https=<port>
+http://127.0.0.1:<port>` on the web port (7690 by default), and on a
+stop or a switch away turns that port off (`--https=<port> off`) only
+if it set the rule in this run's wanted period; it leaves the rule in
+place on its own exit.
+
+- Why: serve's config is node-wide, and `--https=<port> off` removes
+  whatever is on that port. On 443 the daemon would replace or remove
+  the user's own serve config; the web port is one no other rule
+  normally takes, and turning off only a rule it set leaves anything
+  else alone. Leaving the rule on exit lets a handoff's new daemon, which sets
+  it again (idempotent), take over without a gap or a race removing the
+  new daemon's rule.
+- Cost: an address with a port. A user's own rule on the web port is
+  replaced by `serve_on` and then removed by a stop. A daemon killed outright leaves the rule
+  pointing at nothing (serve answers 502) until the next start.
+- Rejected: 443 (above); the user running `tailscale serve` by hand (one
+  more step, and a stop wouldn't undo it).
+- Code: `src/serve/tailscale.rs` `serve_on`, `serve_off`;
+  `src/serve/web.rs` `Web::stop`, `Web::shutdown`
 
 ## Behind serve, the host decides
 

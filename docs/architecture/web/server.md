@@ -68,14 +68,14 @@ addresses as the line, for `web.status`.
 ## Supervision
 
 The daemon runs it (`serve::web::Web`), as `<this binary> --in-process
-serve-web --port P --reach R --exit-with-stdin` (`serve_web`, the
-binary resolved per spawn, `exe::devsandbox`):
+serve-web --port P --reach R --exit-with-stdin [--tailnet-name N]`
+(`serve_web`, the binary resolved per spawn, `exe::devsandbox`):
 
 - **On and off.** `daemon.config.toml` `[web]` (`WebConfig`: `enabled`,
   `port` 7690, `reach`) is read at the daemon's start; with `enabled` it
   starts the server (`start_web`). A start without a reach uses the
-  saved one, else the default (`serve::web::default_reach`, `network`),
-  and every start writes the reach it used, the start at the daemon's
+  saved one, else the default (`serve::web::default_reach`: `tailscale`
+  when it is ready, else `network`), and every start writes the reach it used, the start at the daemon's
   start included, so later starts and restarts keep it. `web.start
   {port?, reach?}` writes `enabled = true`, the port it was given and
   that reach (`daemon_config::set_web`, with `toml_edit`: the rest of the
@@ -83,10 +83,12 @@ binary resolved per spawn, `exe::devsandbox`):
   the saved `port`, and starts it there; already wanted there
   (running, starting, or waiting out its backoff), that run is kept with
   its backoff and restart count, else it is stopped and started again.
-  `web.stop` writes `enabled = false` and stops it. The daemon never
-  starts `tailscale` (`serve::web::startable`): `web.start` refuses it
-  before writing the file, a saved one at the daemon's start is logged
-  and not started, and `choices` doesn't list it. One lock
+  `web.stop` writes `enabled = false` and stops it. `web.start` with
+  `tailscale` not ready refuses at once with why, before writing the
+  file (a `tailscale` run already wanted on that port is kept without a
+  check); a saved `tailscale` at the daemon's start is wanted, and each
+  run fails with why until Tailscale is ready (below). Neither ever
+  falls back to `network`. One lock
   (`Shared::web_switch`) holds each start or stop across its config
   write and the server's start or stop, so the file and the server
   agree. A config that is a symlink is written through to its target,
@@ -99,6 +101,41 @@ binary resolved per spawn, `exe::devsandbox`):
   each output line goes to the daemon's log as `web: <line>`, and the
   last stderr line with the exit (`exit 1`, `signal 9`) is the status's
   `error`: a port in use is `cannot listen on … port …` and a retry.
+- **Is Tailscale ready.** `serve::tailscale::Tailscale` runs the
+  `tailscale` CLI (on `PATH`, else on macOS the app's bundled
+  `/Applications/Tailscale.app/Contents/MacOS/Tailscale`: `find`), each
+  run killed after 5 s (`TIMEOUT`). `readiness` reads `tailscale status
+  --json` (`serve::tailscale::readiness`): no CLI, `Absent`, and
+  `choices` doesn't list `tailscale`; `BackendState` not `Running`,
+  "Tailscale isn't connected"; `CertDomains` empty or absent, HTTPS
+  certificates off (enable them in the admin console's DNS page);
+  else ready, named by `Self.DNSName` (its root dot dropped, checked
+  as `serve::tailnet_name` checks `--tailnet-name`). A CLI that fails,
+  times out or answers what it can't read is offered but unavailable,
+  with why. `Web` keeps the last readiness, which every status and
+  `web.changed` uses (`Absent` until first asked); only three things
+  ask the CLI again (`Web::refresh`): each `web.status`, so certificates
+  turned on show at the next look; a `web.start` whose reach needs it
+  (`tailscale` not already running there, or no reach given or saved, so
+  the default is decided), and the start at the daemon's start in that
+  last case; and each `tailscale` run before it spawns. None runs under
+  `web_switch`, the supervisor's locks or `State`'s, and a daemon
+  starting on a saved `machine` or `network` never runs the CLI.
+- **`tailscale serve`.** A `tailscale` run asks readiness for the
+  tailnet name first (not ready: the run fails with why and the backoff
+  tries again), spawns `serve-web --reach tailscale --tailnet-name
+  <name>`, and once its address line is out runs `tailscale serve --bg
+  --https=<port> http://127.0.0.1:<port>` (`serve_on`) before it counts
+  as `running`; a failure is logged and the status's `error` is
+  `tailscale serve: <its last stderr line>`, the child left running on
+  loopback and the tailnet address left out of `urls` (its `choices`
+  entry keeps it). `Web::stop`, and a start on another reach or port,
+  run `tailscale serve --https=<port> off` (`serve_off`) for the old
+  port once the child is halted, only when `serve_on` succeeded in that
+  wanted period (`State::served`; a start on the same tailscale port
+  keeps it); `Web::shutdown` leaves the rule for the next daemon, which
+  sets it again (both idempotent)
+  ([why](decisions.md#the-daemon-runs-serve-on-its-own-port)).
 - **Stopping.** Its stdin is closed and `SIGTERM` sent at once, then
   `SIGKILL` if it is still there 2 s later, and it is reaped. Only the owning thread signals
   or reaps it, so no signal reaches a recycled pid.
@@ -114,8 +151,10 @@ binary resolved per spawn, `exe::devsandbox`):
   `Holders::web` ([daemon](../daemon/role.md#holders-and-idle-exit)).
 - **Status.** `web.status` and every change (wanted, spawned, listening,
   died, stopped) as `web.changed` on topic `web`: `enabled`, `running`,
-  `pid`, `port`, `reach`, `choices` (`serve::web::choices`: each reach a
-  start can pick, with its address), `urls` (`serve::urls`), `error`,
+  `pid`, `port`, `reach` (unset in the config: the default of the
+  moment), `choices` (`serve::web::choices`: each reach a start can
+  pick, with its address, `tailscale` with its readiness), `urls`
+  (`serve::urls`), `error`,
   `restarts` (since the last start)
   ([API](../../reference/api.md#web-server)).
 

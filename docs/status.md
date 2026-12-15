@@ -24,14 +24,13 @@ limitation means editing this file in the same commit.
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
 - **web** (reach): choosing where the web dashboard is reached. Built:
-  `[web] reach` (`machine`, `network`), `web.status` choices, `web.start
-  {reach}`, `web start --reach`, the Devices tab's reach picker (`s`,
-  `e`); the door behind `tailscale serve` (`serve-web --reach tailscale
-  --tailnet-name`: the tailnet `Host`, `https://` origin, `Secure`
-  cookies, `X-Forwarded-For`). The daemon refuses to start `tailscale`
-  yet and doesn't offer it. Next: the readiness check and the daemon
-  running `tailscale serve`, then `whois` names and `tailscale` as the
-  default. → [plan](plans/active/web-tailscale.md)
+  `[web] reach` (`machine`, `network`, `tailscale`), `web.status`
+  choices with Tailscale's readiness, `web.start {reach}`, `web start
+  --reach`, the Devices tab's reach picker (`s`, `e`); the daemon
+  running `tailscale serve` on the web port, `tailscale` the default
+  when ready; the door behind serve (the tailnet `Host`, `https://`
+  origin, `Secure` cookies, `X-Forwarded-For`). Next: `whois` device
+  names. → [plan](plans/active/web-tailscale.md)
 
 ## Planned
 
@@ -1472,13 +1471,9 @@ is frozen: no new work on it.
 
 ### web
 
-- The web dashboard is plain HTTP on the local network: whoever can watch
-  that network can take a session, terminals included. Fix idea: the
-  daemon running `tailscale serve` in front of the door that admits it
-  (`serve-web --reach tailscale`).
-  → [decisions](architecture/web/decisions.md#local-network-in-plain-http); `host_allowed`
-- Away from the local network (cellular, another site) a phone can't
-  reach it. → [web](architecture/web/overview.md#the-door); `lan_address`
+- A daemon killed outright leaves its `tailscale serve` rule pointing at
+  nothing (serve answers 502) until the next start sets it again.
+  → [decisions](architecture/web/decisions.md#the-daemon-runs-serve-on-its-own-port); `Web::shutdown`
 - Browsers send the device cookie to every port of the host name it was
   set on, so any other web server on this machine reached by the same
   name gets a paired device's token; and a device reaching the server by

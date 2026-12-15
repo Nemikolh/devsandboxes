@@ -706,8 +706,10 @@ enum WebCommand {
         /// The port to listen on (saved; 7690 until set)
         #[arg(long)]
         port: Option<u16>,
-        /// Where it is reached: `machine` (this machine only) or `network`
-        /// (plain HTTP on every interface); saved, `network` until set
+        /// Where it is reached: `machine` (this machine only), `network`
+        /// (plain HTTP on every interface) or `tailscale` (HTTPS on your
+        /// tailnet, through `tailscale serve`); saved, until set
+        /// `tailscale` when it is ready, else `network`
         #[arg(long, value_enum)]
         reach: Option<daemon_config::WebReach>,
         #[arg(long)]
