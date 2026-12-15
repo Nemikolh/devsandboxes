@@ -1,5 +1,5 @@
-//! How an instance row reads and which verbs it offers, the page's
-//! `web/shared/status.ts` ported: `POST /api/actions` refuses a verb the
+//! How an instance row reads and which verbs it offers, as the page's
+//! `web/shared/status.ts` reads them: `POST /api/actions` refuses a verb the
 //! page wouldn't offer, and sessions are listed only where a terminal can
 //! open. Rows stay the daemon's JSON (`InstanceRow`), read here by field;
 //! a `phase` absent or `null` is none.

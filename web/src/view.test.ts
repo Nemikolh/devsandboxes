@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { row } from '../server/fake.ts';
+import { row } from '../shared/fixtures.ts';
 import type { Job, State } from '../shared/wire.ts';
 import { group, plain, rootLabel, usage } from './view.ts';
 

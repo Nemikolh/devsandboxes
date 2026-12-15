@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { row } from '../server/fake.ts';
+import { row } from './fixtures.ts';
 import { actions, status } from './status.ts';
 
 describe('status and actions', () => {

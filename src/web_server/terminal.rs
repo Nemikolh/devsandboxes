@@ -1,12 +1,11 @@
-//! Terminals in the page, the Node server's `web/server/terminal.ts`
-//! ported: a WebSocket on `/api/terminal` runs `devsandbox exec` on a PTY
-//! here, as the dashboard's own terminal does. Each runs in a helper
-//! session the page names, so closing the tab leaves the shell (and zidane
-//! in it) running in the container, and the same id reattaches. The
-//! runtime's `exec` gives the container `TERM=xterm` (8 colours) whatever
-//! the PTY here says, so the program starts under `env` with what xterm.js
-//! renders ([`TERMINAL_ENV`]); the shell is `exec`'s own login shell
-//! ([`LOGIN_SHELL`]).
+//! Terminals in the page: a WebSocket on `/api/terminal` runs
+//! `devsandbox exec` on a PTY here, as the dashboard's own terminal does.
+//! Each runs in a helper session the page names, so closing the tab leaves the shell
+//! (and zidane in it) running in the container, and the same id reattaches.
+//! The runtime's `exec` gives the container `TERM=xterm` (8 colours)
+//! whatever the PTY here says, so the program starts under `env` with what
+//! xterm.js renders ([`TERMINAL_ENV`]); the shell is `exec`'s own login
+//! shell ([`LOGIN_SHELL`]).
 //!
 //! The route checks the upgrade first (`app`); [`attach`] then spawns
 //! ([`Spawn`], a trait so tests run a script on a real PTY) and pumps:

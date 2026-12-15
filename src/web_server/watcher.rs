@@ -1,5 +1,4 @@
-//! One daemon connection that keeps every config root watched, the Node
-//! server's `Watcher` (`web/server/daemon.ts`) ported: `subscribe`
+//! One daemon connection that keeps every config root watched: `subscribe`
 //! (`instances`, `roots`, `web`), `roots.list` (again on `roots.changed`,
 //! unwatching roots that left), an `instances.watch` per root without an
 //! `error`, the latest `instances.snapshot` per root kept. The same

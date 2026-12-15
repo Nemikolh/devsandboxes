@@ -1,17 +1,17 @@
-//! `serve-web`'s routes, the Node server's `web/server/http.ts` ported with
-//! the same status codes, cookies and JSON shapes, so the page works
-//! unchanged. The page and its assets need no cookie; under `/api/`, only
-//! the door does: `GET /api/me` (is this browser a paired device),
-//! `POST /api/pair` (open a pairing request: its code in the body, its id
-//! and secret in a cookie scoped to `/api/pair`) and `POST /api/pair/wait`
-//! (the device cookie once approved; never the token in a body). Every
-//! other route needs a device cookie the daemon verifies ([`Devices`]);
-//! writes also need the page's own `Origin`, and every request a `Host`
-//! naming this machine. An unreachable daemon answers 503, never 401: a
-//! browser isn't unpaired because the daemon is away. A path is routed as
-//! Node's URL parsing leaves it, its `.` and `..` segments (`%2e` too)
-//! resolved, and with empty segments dropped, so `/x/../api/me` is
-//! `/api/me` and no spelling reaches the API past the device check.
+//! `serve-web`'s routes, with the status codes, cookies and JSON shapes the
+//! page's `web/shared/wire.ts` types. The page and its assets need no
+//! cookie; under `/api/`, only the door does: `GET /api/me` (is this
+//! browser a paired device), `POST /api/pair` (open a pairing request: its
+//! code in the body, its id and secret in a cookie scoped to `/api/pair`)
+//! and `POST /api/pair/wait` (the device cookie once approved; never the
+//! token in a body). Every other route needs a device cookie the daemon
+//! verifies ([`Devices`]); writes also need the page's own `Origin`, and
+//! every request a `Host` naming this machine. An unreachable daemon
+//! answers 503, never 401: a browser isn't unpaired because the daemon is
+//! away. A path is routed as a browser's URL parsing leaves it, its `.` and
+//! `..` segments (`%2e` too) resolved, and with empty segments dropped, so
+//! `/x/../api/me` is `/api/me` and no spelling reaches the API past the
+//! device check.
 //!
 //! Past the device check: `GET /api/events` streams the state
 //! ([`super::events`], tracked, so a revoked device's stream is closed),
@@ -21,8 +21,8 @@
 //! (`sessions.rm`) and lists the sessions again at once; both bodies are
 //! JSON of at most 4096 bytes.
 //!
-//! A WebSocket handshake on `/api/terminal` gets a write's checks, in the
-//! Node server's order and as bare HTTP statuses before any upgrade:
+//! A WebSocket handshake on `/api/terminal` gets a write's checks, in this
+//! order and as bare HTTP statuses before any upgrade:
 //! `Host` (421), `Origin` (403), the device (401; 503 when it can't be
 //! verified, too many verifies included), the query (400), an instance a
 //! terminal can open in (409); then [`super::terminal`] runs it, tracked

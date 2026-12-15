@@ -1,7 +1,7 @@
-# Web server (Rust)
+# Web server
 
-`devsandbox serve-web`, in `src/web_server/`: the Rust port of the Node
-server ([overview](overview.md)), its HTTP and WebSocket transport, the
+`devsandbox serve-web`, in `src/web_server/`: the web dashboard's server
+([overview](overview.md)), its HTTP and WebSocket transport, the
 embedded page, the door, and the dashboard's state, verbs and sessions.
 Read this before changing how the web dashboard's server reads requests,
 answers them, streams events, runs a WebSocket, serves the page, lets a
@@ -109,12 +109,12 @@ binary resolved per spawn, `exe::devsandbox`):
 `.cargo/config.toml` names as `DEVSANDBOX_WEB_DIR`. `build.rs`
 (`embed_web`) never builds it: it turns every file under that dir into
 a row of `ASSETS` (URL path, `include_bytes!`, content type from the
-extension, as the Node server's `assets.ts` types them), watches the dir
+extension), watches the dir
 so a rebuilt page reruns it, and leaves the table empty when the dir is
 missing. It never follows a symlink and can't serve a name that isn't
 UTF-8: both are left out with a warning. `DEVSANDBOX_WEB_REQUIRED=1`
-makes either, or a table without `/index.html`, a build error. `assets::answer` serves it as the Node
-server serves `dist/`: GET and HEAD only (405 otherwise), a path naming
+makes either, or a table without `/index.html`, a build error. `assets::answer` serves it:
+GET and HEAD only (405 otherwise), a path naming
 a file with an extension is that file, a missing one under `/assets/`
 404, any other path the page (`/index.html`); `Cache-Control: no-cache`.
 A binary built with an empty table answers 404 with how to build the
@@ -122,22 +122,24 @@ page.
 
 ## The door
 
-The Node server's door ([overview](overview.md#the-door)), ported with
-the same status codes, cookies and JSON shapes, so the page works
-unchanged:
+Only a browser that is one of the daemon's paired devices gets past it
+([devices](devices.md)), with the status codes and JSON shapes
+`web/shared/wire.ts` types for the page:
 
 - **Paths.** A request's path is routed with its `.` and `..` segments
-  (`%2e` spelled too) resolved, as Node's URL parsing does, and empty
+  (`%2e` spelled too) resolved, as a browser's URL parsing does, and empty
   segments dropped (`normalize_path`): `/x/../api/me` is `/api/me`,
   `/api/../` the page.
 - **Host and Origin.** `host_allowed` admits loopback names and this
   machine's own addresses (`own_addresses` over `getifaddrs`, IPv6 in
   brackets, read again at most every 5 s by `Hosts`), else 421. Writes
   (`/api/actions`, `/api/sessions/end`, `/api/pair`, `/api/pair/wait`)
-  are POST only (405) with `Origin` exactly `http://<Host>` (403).
+  are POST only (405) with `Origin` exactly `http://<Host>` (403):
+  `SameSite` doesn't stop another local site, every localhost port
+  being one site.
 - **The device check.** Every `/api/` route but `/api/pair` and
   `/api/pair/wait` goes through `Devices` (`/api/me` too: it says
-  whether the check passed), as `devices.ts`: a cookie that isn't 64 lowercase hex is
+  whether the check passed): a cookie that isn't 64 lowercase hex is
   unpaired without asking; at most 4 `webDevices.verify` in flight per
   address (429, `retryAfter: 1`); concurrent requests with one token
   share one verify, and one that fails in any way (a panic too) answers
@@ -154,10 +156,22 @@ unchanged:
   topic `web`: every `webDevices.changed`, and every (re)connect, calls
   `Devices::changed` (cache cleared, open tokens re-verified, a revoked
   one's closers run: an event stream's socket is shut).
-- **Routes.** `GET /api/me`, `POST /api/pair` (`device_name` from the
-  User-Agent, `webPairing.open`, the code in the body and
-  `devsandbox_pair` holding id and secret), `POST /api/pair/wait`
-  (`devsandbox_web` once approved), `GET /api/address` (on every
+- **Cookies.** `devsandbox_web` holds a device's token (`device_cookie`:
+  `HttpOnly`, `SameSite=Strict`, `Path=/`, a 400-day `Max-Age`, the
+  longest browsers keep); `devsandbox_pair` a pairing request's id and
+  secret (`pair_cookie`: `HttpOnly`, `SameSite=Strict`,
+  `Path=/api/pair`, 5 minutes). A browser keeps them per host name,
+  whatever the port ([overview](overview.md#the-door)).
+- **Routes.** `GET /api/me` (`{device}`, or 401 `{paired: false,
+  stale}`, `stale` when a device cookie was sent), `POST /api/pair`
+  (`device_name` from the User-Agent, `webPairing.open` from the
+  socket's address, the code and name in the body and `devsandbox_pair`
+  holding id and secret), `POST /api/pair/wait` (the request's state;
+  `approved` sets `devsandbox_web` and clears `devsandbox_pair`, the
+  token never in a body; an ended request clears it too; the daemon
+  answers each outcome once, so a browser that hangs up just as
+  `approved` comes back loses that token and pairs again), `GET
+  /api/address` (on every
   interface `lan_address`: the first private IPv4 of a non-internal
   interface, else the first IPv4; see *The subcommand*); the daemon's `busy` is 429 with the seconds it
   names (`retry_after`), `invalid` 400, anything else 503. Past the
@@ -178,9 +192,9 @@ fake (`fake.rs`) over real loopback sockets.
 
 ## State
 
-What the page shows, ported from the Node server's `Watcher`, `Jobs`
-and `Sessions` (`Dashboard` holds them), each publishing its changes to
-the `Hub` the event streams read:
+What the page shows, from the `Watcher`, `Jobs` and `Sessions`
+(`Dashboard` holds them), each publishing its changes to the `Hub` the
+event streams read:
 
 - **Roots and instances.** `Watcher` holds one daemon connection
   (`Daemon::link`): `subscribe` (`instances`, `roots`, `web`),
@@ -211,7 +225,7 @@ the `Hub` the event streams read:
 - **Sessions.** `Sessions` polls `sessions.list` every 3 s, on one
   connection per poll, for the rows `status::terminal_ready` (running,
   no phase) with a root; `running` keeps a listing's `running` lines
-  (the same shape the Node server's `LINE` matches) and `program_of`
+  and `program_of`
   names what the page starts (`env TERM=… COLORTERM=…` then `zidane`, or
   the login shell's first 24 characters), else `other`. A failed listing
   keeps that instance's last sessions; a poll that can't connect changes
@@ -235,10 +249,9 @@ the `Hub` the event streams read:
 
 ## Terminals
 
-The Node server's `terminal.ts` ported. A WebSocket handshake on
-`/api/terminal` (a plain GET there is a 404 like any unknown route) is
-checked in the Node server's order, each refusal a bare HTTP status
-before any upgrade: `Host` (421), `Origin` exactly `http://<Host>`
+A WebSocket handshake on `/api/terminal` (a plain GET there is a 404
+like any unknown route) is checked in this order, each refusal a bare
+HTTP status before any upgrade: `Host` (421), `Origin` exactly `http://<Host>`
 (403: browsers let any page open a WebSocket to 127.0.0.1), a device
 (401; 503 when it can't be verified, too many verifies included),
 `parse_terminal` (`instance`, `session` a session id, `program` `shell`
@@ -355,7 +368,7 @@ calling it, as for any write.
   A violation sends a close with its code and ends in an error: an
   unmasked client frame, reserved bits, an unknown opcode, a fragmented
   or over-125-byte control frame, a continuation out of order (1002); a
-  message over `MAX_MESSAGE` (1 MiB, as the Node server's `maxPayload`),
+  message over `MAX_MESSAGE` (1 MiB),
   checked on each frame's declared length before its payload is read
   (1009); text or a close reason that isn't UTF-8 (1007). The connection
   is shut after that close, so a `Writer` still held (a terminal's pump)

@@ -14,5 +14,5 @@
     "erasableSyntaxOnly": true,
     "skipLibCheck": true
   },
-  "include": ["server", "shared", "src", "vite.config.ts"]
+  "include": ["shared", "src", "vite.config.ts"]
 }

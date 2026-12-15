@@ -22,7 +22,8 @@ on the local network, in plain HTTP; terminals included.
   one is refused until the page's certificate is trusted by hand);
   Tailscale (`tailscale serve` gives HTTPS and keeps it to your devices,
   but needs Tailscale on both ends, and isn't installed everywhere).
-- Code: `web/server/main.ts`, `hostAllowed`
+- Code: `src/web_server/serve.rs` `run`, `src/web_server/security.rs`
+  `host_allowed`
 
 ## Terminals outlive their route
 
@@ -64,8 +65,8 @@ cookie, until that device is revoked.
   (it can't tell two requests opened at once apart); approving from a
   paired browser (a stolen cookie could pair more devices: approving
   stays with this machine).
-- Code: `Devices`, `deviceName`, `pair`, `src/web_devices/pairing.rs`
-  `Pairings`
+- Code: `src/web_server/devices.rs` `Devices`, `device_name`,
+  `web/src/pairing.ts` `pair`, `src/web_devices/pairing.rs` `Pairings`
 
 ## The daemon serves the web dashboard
 
@@ -83,9 +84,9 @@ own exit.
   outlives it, not even a `SIGKILL`.
 - Rejected: a thread in the daemon (a crash or a stuck lock there takes
   the daemon down, and the server's dependencies grow the daemon's
-  surface); the Node server spawned by the TUI (it would need Node and a
-  checkout, and live only while a TUI is open); a separate service unit
-  (a second thing to install and keep in step with the daemon's version,
-  and nothing to stop it when the daemon goes).
+  surface); a server spawned by the TUI (it would live only while a TUI
+  is open); a Node server (it needs Node and a checkout); a separate
+  service unit (a second thing to install and keep in step with the
+  daemon's version, and nothing to stop it when the daemon goes).
 - Code: `src/serve/web.rs` `Web`, `src/serve/daemon.rs` `start_web`,
   `src/web_server/serve.rs` `run`

@@ -7,10 +7,9 @@
 //!   Server-Sent Events ([`http::EventStream`]).
 //! - [`ws`]: a connection switched to WebSocket (RFC 6455, server side), to
 //!   read from one thread while another writes.
-//! - [`serve`]: the subcommand; [`app`]: its routes, the door the Node
-//!   server's (`web/server/`) ported, with [`security`], [`devices`] and
-//!   [`network`]; [`assets`]: the page `build.rs` embeds; [`daemon`]: the
-//!   daemon calls behind a trait.
+//! - [`serve`]: the subcommand; [`app`]: its routes and the door, with
+//!   [`security`], [`devices`] and [`network`]; [`assets`]: the page
+//!   `build.rs` embeds; [`daemon`]: the daemon calls behind a trait.
 //! - [`state`]: what the page shows, from [`watcher`] (roots and
 //!   instances), [`jobs`] (verbs started from the page) and [`sessions`]
 //!   (helper sessions), read with [`status`]; [`events`]: its stream.

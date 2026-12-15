@@ -1,14 +1,13 @@
 //! `serve-web`'s side of the daemon, behind [`Daemon`], a trait so tests
 //! answer with a fake; [`Socket`] is the daemon's socket, a connection per
-//! use as the Node server's `using`. The door's calls (`open`, `verify`),
-//! a pairing wait on a connection of its own ([`Daemon::waiter`]), which
-//! the route drops when the browser hangs up, a [`Link`] (a connection to
-//! call on and read notifications from: the watcher's, a sessions poll's),
-//! and a verb run on its own connection with its `output` and `progress`
-//! handed over as they come ([`Daemon::run_verb`]), failing with the
-//! verb's message as the npm client words it (`devsandbox <verb>: …`) and
-//! the exit its error's `data` carries. Under `--in-process` no call
-//! starts a daemon.
+//! use. The door's calls (`open`, `verify`), a pairing wait on a connection
+//! of its own ([`Daemon::waiter`]), which the route drops when the browser
+//! hangs up, a [`Link`] (a connection to call on and read notifications
+//! from: the watcher's, a sessions poll's), and a verb run on its own
+//! connection with its `output` and `progress` handed over as they come
+//! ([`Daemon::run_verb`]), failing with the verb's message as the npm
+//! client words it (`devsandbox <verb>: …`) and the exit its error's `data`
+//! carries. Under `--in-process` no call starts a daemon.
 
 use std::time::Duration;
 

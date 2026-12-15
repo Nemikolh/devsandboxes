@@ -1,5 +1,4 @@
-//! Verbs started from the page, the Node server's `web/server/jobs.ts`
-//! ported. Each runs on its own daemon connection
+//! Verbs started from the page. Each runs on its own daemon connection
 //! ([`super::daemon::Daemon::run_verb`]), so every `output` and `progress`
 //! on it is that verb's, and runs to its end whoever watches. The daemon
 //! runs a verb with the request's `env` as its whole environment: this

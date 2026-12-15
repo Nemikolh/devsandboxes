@@ -1,7 +1,7 @@
-//! A QR code in terminal cells, drawn as `web/server/qr.ts` draws it: two
-//! module rows per line (`▀`, the top module as foreground, the bottom one
-//! as background), a 2-module quiet border, and explicit black and white
-//! (indexed 0 and 15) so a dark theme can't invert it.
+//! A QR code in terminal cells: two module rows per line (`▀`, the top
+//! module as foreground, the bottom one as background), a 2-module quiet
+//! border, and explicit black and white (indexed 0 and 15) so a dark theme
+//! can't invert it.
 
 use qrcodegen::{QrCode, QrCodeEcc};
 use ratatui::style::{Color, Style};

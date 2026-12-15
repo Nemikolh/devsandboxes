@@ -1,7 +1,6 @@
 //! The page, embedded: `build.rs` turns `DEVSANDBOX_WEB_DIR` (Vite's
 //! `web/dist`, copied by `scripts/build-web.sh`) into [`ASSETS`], each file
-//! by its URL path with its bytes and content type. Served as the Node
-//! server's `web/server/assets.ts` serves `dist/`: a path naming a file
+//! by its URL path with its bytes and content type. A path naming a file
 //! with an extension is that file, any other path is the page itself,
 //! which routes it (an instance name may hold a dot, so a path with an
 //! extension can be a route too); only a missing file under `/assets/` is a

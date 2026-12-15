@@ -137,7 +137,7 @@ always listed. Each keeps its own selected row.
   installed), that the web dashboard lives as long as the daemon and
   `devsandbox serve install` keeps it after a reboot. On, the network
   address is drawn as a QR code (`qr::cells`, low error correction,
-  half-block cells as `web/server/qr.ts` draws it: `▀`, the top module
+  half-block cells: `▀`, the top module
   as foreground, indexed black 0 and white 15, a 2-module border)
   beside the text when `ui.rs` `web_panel_layout` finds room for it
   next to the text and above the list; else the panel says `c shows the

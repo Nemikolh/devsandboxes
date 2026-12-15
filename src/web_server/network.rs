@@ -1,6 +1,5 @@
-//! This machine's addresses, as the Node server's `web/server/network.ts`:
-//! the `Host` values the door accepts besides loopback names
-//! ([`own_addresses`], read again at most every [`HOSTS_TTL`] by
+//! This machine's addresses: the `Host` values the door accepts besides
+//! loopback names ([`own_addresses`], read again at most every [`HOSTS_TTL`] by
 //! [`Hosts`]), and the one the pairing QR points a phone at
 //! ([`lan_address`]). Read with `getifaddrs`.
 

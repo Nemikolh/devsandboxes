@@ -153,7 +153,7 @@ fn docs_cited_from_code_exist() {
             .is_some_and(|e| matches!(e.to_str(), Some("rs" | "md" | "mdx" | "ts" | "js" | "astro" | "toml")))
     };
     let mut files = Vec::new();
-    for dir in ["src", "devsbd", "tests", "test-utils", "skills", "npm/devsandboxes", "site/src", "web/server", "web/shared", "web/src"] {
+    for dir in ["src", "devsbd", "tests", "test-utils", "skills", "npm/devsandboxes", "site/src", "web/shared", "web/src"] {
         walk(&root.join(dir), &sources, &mut files);
     }
     for file in ["AGENTS.md", "README.md", "build.rs", "Cargo.toml", "web/README.md"] {

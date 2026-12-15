@@ -1,0 +1,149 @@
+# Development
+
+Building a dev build of `devsandbox`, running it beside (or instead of)
+an installed one, and working on the web dashboard. The rules for
+changes (docs, comments, commits) are in `AGENTS.md`.
+
+## Prerequisites
+
+- **Rust**, through rustup: `rust-toolchain.toml` pins the toolchain,
+  with clippy and the two musl targets the helper builds for, which
+  rustup installs on first use. The pinned toolchain has no rustfmt.
+  Without the pin's targets (another toolchain manager):
+
+  ```sh
+  rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+  ```
+
+- **Node and pnpm**, for the web page (`web/`) and the docs site
+  (`site/`): the Node version each `package.json`'s `engines` names
+  (`web/`: 22.18 or later), and pnpm at the version its
+  `packageManager` pins (`pnpm@12.6.0`), through corepack:
+
+  ```sh
+  corepack enable
+  ```
+
+  A pnpm installed globally or by asdf earlier on `PATH` shadows
+  corepack's and fails (`ERR_PNPM_BROKEN_LOCKFILE`, or
+  `ERR_PNPM_INVALID_WORKSPACE_CONFIGURATION` in `site/`). Install and
+  select the pinned version there (`asdf install pnpm 12.6.0`,
+  `asdf set pnpm 12.6.0`), or call it through corepack:
+  `corepack pnpm@12.6.0 install`.
+- **Docker or podman** for the tests that need a container runtime
+  (*Checks*).
+
+## Building
+
+`build.rs` embeds the in-container helper (`devsbd/`) and the web page
+(`web/`) but builds neither: each has its script, run before
+`cargo build`:
+
+```sh
+scripts/build-devsbd.sh   # the helper, both arches, into target/devsbd/
+scripts/build-web.sh      # the page, into target/web/dist/
+cargo build               # target/debug/devsandbox
+```
+
+Skip a script and the binary embeds what an earlier run left in
+`target/devsbd` or `target/web/dist` (stale), or nothing: without the
+helper everything helper-based is off (the runtime treats an empty blob
+as "helper unavailable", [helper](architecture/helper/overview.md)),
+and without the page `serve-web` answers it with a 404 saying how to
+build it. Rerun `scripts/build-devsbd.sh` after touching `devsbd/` or a
+file it shares through `#[path]`, and `scripts/build-web.sh` after
+touching `web/`; `cargo build` then picks the new output up.
+`DEVSANDBOX_DEVSBD_REQUIRED=1` and `DEVSANDBOX_WEB_REQUIRED=1` make a
+missing helper or page a build error, as CI and releases set them.
+
+A release build is `cargo build --release` (`target/release/devsandbox`),
+after the same two scripts.
+
+## Running a dev build
+
+Run `target/debug/devsandbox`, not a `devsandbox` installed elsewhere on
+`PATH`. Every command talks to the per-user daemon, starting it when
+none answers. A daemon running an older build hands off to the rebuilt
+binary on its first command: a rebuilt binary counts as newer
+([version handoff](architecture/daemon/role.md#version-handoff)). With
+the daemon installed as a service (`devsandbox serve install`), the
+handoff points the unit at the binary that took over; an installed
+`devsandbox` takes it back on its own next command only when it is newer.
+
+For a throwaway daemon that leaves yours alone, give it its own
+directories: the socket dir (`$XDG_RUNTIME_DIR`, else the state dir),
+the state dir (`$XDG_STATE_HOME`: `serve.log`), the data dir
+(`$XDG_DATA_HOME`: `state.toml`, `daemon.config.toml`, paired web
+devices), the config dir (`$XDG_CONFIG_HOME`: where a lazy start looks
+for an installed systemd unit, which a handoff would point at the dev
+binary), the cache dir (`$XDG_CACHE_HOME`: the package store) and
+`HOME`, which the others fall back to (and where launchd's unit is). Keep the path short: a
+unix socket's path is limited to about 100 bytes.
+
+```sh
+d=$(mktemp -d /tmp/dsb.XXXX)
+export XDG_RUNTIME_DIR=$d/run XDG_STATE_HOME=$d/state XDG_DATA_HOME=$d/data \
+  XDG_CONFIG_HOME=$d/config XDG_CACHE_HOME=$d/cache HOME=$d/home
+mkdir -p "$XDG_RUNTIME_DIR" "$HOME" && chmod 700 "$XDG_RUNTIME_DIR"
+target/debug/devsandbox web status   # starts it
+```
+
+A different `HOME` also hides your runtime's settings (docker contexts,
+credentials) from that daemon. It exits after 10 idle minutes, never
+while its web server runs (`devsandbox web stop`); to end it at once,
+`kill` it (`serve.log` in the state dir names its pid), which takes its
+`serve-web` with it.
+
+## The web dashboard
+
+The daemon runs the server (`devsandbox serve-web`), started with
+`devsandbox web start` ([web CLI](reference/web-cli.md)). Every browser
+pairs once per host name: it shows a 6-digit code, approved with
+`devsandbox web approve <code>` (`devsandbox web pending` lists the
+open requests) or in the TUI's pairing modal.
+
+**Working on the page** (`web/src`, `web/shared`): start the server once,
+then Vite:
+
+```sh
+target/debug/devsandbox web start           # port 7690; --port N for another
+cd web && pnpm install && pnpm dev          # prints its address (http://localhost:5173/ when free)
+```
+
+Open the address Vite prints: it serves the page with hot reload, on
+localhost only, and proxies `/api/` (the terminal WebSocket too) to the
+server, rewriting the page's own `Origin` to the server's, without
+which the server refuses writes and terminals; another localhost page's
+`Origin` passes through, so the server still refuses it
+(`web/vite.config.ts`). The page
+pairs as `localhost`, once. A server on another port or host:
+`DEVSANDBOX_WEB_URL=http://127.0.0.1:7699 pnpm dev`. The page the binary
+embeds changes only with `scripts/build-web.sh` and `cargo build`.
+
+**Working on the server** (`src/web_server/`): after `cargo build`, the
+next `target/debug/devsandbox` command (`devsandbox web status` will
+do) hands the daemon off to the new binary, which starts its own
+`serve-web` from it; the old one stops with the old daemon (the first
+start may find the port still held, and retries a second later). Or run
+it by hand on a port of its own, outside the daemon; it stays a client
+of the daemon's socket, starting a daemon when none answers:
+
+```sh
+target/debug/devsandbox serve-web --port 7699 --listen 127.0.0.1
+```
+
+## Checks
+
+```sh
+cargo test --workspace                      # plain `cargo test` skips devsbd/
+cargo clippy --workspace --all-targets      # not clean yet: add no warnings
+cd web && pnpm check && pnpm test && pnpm build
+cd site && pnpm check && pnpm build
+```
+
+Tests that need a container runtime or the embedded helper
+(`#[test_utils::docker_test]`, `#[test_utils::helper_test]`) skip when
+it is missing, and fail when the `CI` variable is set. They run against
+the runtime `DEVSANDBOX_RUNTIME` selects (`docker`, `podman`, or
+`container` for Apple container). `cargo test --test docs_links` checks every `docs/…` path
+cited in code and every relative link in the docs.

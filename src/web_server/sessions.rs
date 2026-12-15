@@ -1,12 +1,11 @@
-//! Each running instance's helper sessions, the Node server's
-//! `web/server/sessions.ts` ported: `sessions.list` every [`POLL`] for the
-//! rows a terminal can open in (`status::terminal_ready`, with a root), on
-//! one daemon connection per poll, so the page shows what runs in the
-//! container (sessions other browsers or the CLI started too), not only
-//! its own tabs. An instance whose listing fails keeps its last sessions;
-//! a poll that can't reach the daemon changes nothing. A change is
-//! published to the [`Hub`] once. [`Sessions::refresh`] asks for a poll at
-//! once (after a session ended); asked mid-poll, one more runs after it.
+//! Each running instance's helper sessions: `sessions.list` every [`POLL`]
+//! for the rows a terminal can open in (`status::terminal_ready`, with a
+//! root), on one daemon connection per poll, so the page shows what runs in
+//! the container (sessions other browsers or the CLI started too), not only
+//! its own tabs. An instance whose listing fails keeps its last sessions; a
+//! poll that can't reach the daemon changes nothing. A change is published
+//! to the [`Hub`] once. [`Sessions::refresh`] asks for a poll at once
+//! (after a session ended); asked mid-poll, one more runs after it.
 //! `session ls`'s attached column isn't kept: a client a runtime left
 //! behind stays "attached" until the next attach displaces it.
 

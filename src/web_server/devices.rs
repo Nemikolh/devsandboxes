@@ -1,12 +1,12 @@
-//! Which device a browser's cookie belongs to, as the Node server's
-//! `web/server/devices.ts`: `webDevices.verify`, its answer cached per token
-//! until the daemon says the devices changed ([`Devices::changed`]). The
-//! event streams and terminals open under a token are tracked
-//! ([`Devices::track`]), so a revoked device's are closed at once, not at
-//! their next request. A verify that fails (no daemon) is an error: an
-//! unreachable daemon is not an unpaired browser; a re-check of an open
-//! stream or terminal that fails is tried again every `recheck` while it
-//! stays open, so a revocation the daemon couldn't confirm still closes it.
+//! Which device a browser's cookie belongs to: `webDevices.verify`, its
+//! answer cached per token until the daemon says the devices changed
+//! ([`Devices::changed`]). The event streams and terminals open under a
+//! token are tracked ([`Devices::track`]), so a revoked device's are closed
+//! at once, not at their next request. A verify that fails (no daemon) is
+//! an error: an unreachable daemon is not an unpaired browser; a re-check
+//! of an open stream or terminal that fails is tried again every `recheck`
+//! while it stays open, so a revocation the daemon couldn't confirm still
+//! closes it.
 //!
 //! Anyone on the network can send cookies, so only one shaped like a device
 //! token reaches the daemon, at most [`MAX_VERIFIES_PER_ADDRESS`] at once

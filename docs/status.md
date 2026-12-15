@@ -15,12 +15,8 @@ limitation means editing this file in the same commit.
 - **web**: the daemon serves the web dashboard (Rust, started from the
   TUI or `devsandbox web start`), and devices pair by a 6-digit code typed
   in the TUI or the CLI, kept by the daemon across restarts, renamable
-  and revocable there. Done: step 1 (pairing in the daemon,
-  `devsandbox web devices|approve|…`, the Node server pairing through
-  them); step 2 (the TUI's Devices tab and pairing modal); step 3
-  (`serve-web` in Rust, run and supervised by the daemon, `devsandbox
-  web start|stop|status`, the TUI's start, stop, address and QR code).
-  Next: step 4, retiring the Node server (`web/server/`).
+  and revocable there. Every step is done (the Node server is gone);
+  left: closing the plan.
   → [plan](plans/active/web-pairing.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
@@ -1476,21 +1472,19 @@ is frozen: no new work on it.
 - The web dashboard is plain HTTP on the local network: whoever can watch
   that network can take a session, terminals included. Fix idea: HTTPS
   through `tailscale serve`, admitting its `Host` and forwarded scheme.
-  → [decisions](architecture/web/decisions.md#local-network-in-plain-http); `hostAllowed`
+  → [decisions](architecture/web/decisions.md#local-network-in-plain-http); `host_allowed`
 - Away from the local network (cellular, another site) a phone can't
-  reach it. → [web](architecture/web/overview.md#the-door); `lanAddress`
+  reach it. → [web](architecture/web/overview.md#the-door); `lan_address`
 - Browsers send the device cookie to every port of the host name it was
   set on, so any other web server on this machine reached by the same
   name gets a paired device's token; and a device reaching the server by
   another address (its IP changed) is unpaired there.
-  → [web](architecture/web/overview.md#the-door); `deviceCookie`
-- `pnpm dev` (Vite's middleware and hot reload) is only `Host`-checked:
-  any device on the network, unpaired too, can read the dev sources.
-  → [web](architecture/web/overview.md#the-door)
-- It isn't packaged (run from a checkout) and CI doesn't run its checks.
+  → [web](architecture/web/overview.md#the-door); `device_cookie`
+- CI builds the page but doesn't run `web/`'s `pnpm check`/`pnpm test`.
   → [web](architecture/web/overview.md)
 - It doesn't list or act on fleet machines' instances (no `machines` on
-  its watches). → [web](architecture/web/overview.md); `Watcher`
+  its watches). → [server](architecture/web/server.md#state);
+  `src/web_server/watcher.rs` `Watcher`
 - Its terminal (xterm.js) has no kitty keyboard protocol: zidane's
   `ctrl+shift` chords collapse to `ctrl`, and `shift+↵` reads as `↵`. Fix
   idea: zidane's own `@tahul/ghostty-web`.

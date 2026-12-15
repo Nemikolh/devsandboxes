@@ -1,9 +1,8 @@
-//! `GET /api/events`: the dashboard's state as Server-Sent Events, as the
-//! Node server's `events` sends it. A stream gets `state` (the whole
-//! `State`) at once, then each job's output so far (`output`,
-//! `{job, data}`), then live: every output chunk as it comes, and `state`
-//! again after a change, at most one per [`COALESCE`] burst; `: ping` every
-//! [`HEARTBEAT`].
+//! `GET /api/events`: the dashboard's state as Server-Sent Events. A stream
+//! gets `state` (the whole `State`) at once, then each job's output so far
+//! (`output`, `{job, data}`), then live: every output chunk as it comes,
+//! and `state` again after a change, at most one per [`COALESCE`] burst;
+//! `: ping` every [`HEARTBEAT`].
 //!
 //! [`Hub`] fans changes and output out to the open streams. Each has a
 //! queue of its own; one that falls more than [`MAX_QUEUED`] bytes behind

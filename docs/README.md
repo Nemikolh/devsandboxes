@@ -14,6 +14,8 @@ User-facing docs live in `site/` (and the config reference in
 4. The area's `decisions.md` (`architecture/<area>/decisions.md`, or
    `architecture/decisions.md` for cross-cutting rules): before changing
    something that looks deliberate.
+5. [development.md](development.md): building, running a dev build, the
+   web page's dev loop, the checks.
 
 ## Kinds of doc
 
@@ -28,6 +30,7 @@ User-facing docs live in `site/` (and the config reference in
 
 ## Map
 
+- **Development**: [development.md](development.md)
 - **Config**: [architecture/config.md](architecture/config.md)
 - **Instances**: [lifecycle](architecture/instances/lifecycle.md),
   [worktrees](architecture/instances/worktrees.md),

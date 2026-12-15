@@ -1,9 +1,9 @@
-//! The door's checks, as the Node server's (`web/server/security.ts`): the
-//! daemon socket acts as the user on every sandbox, so only a browser whose
-//! device cookie the daemon verifies gets past the door. A `Host` that is a
-//! loopback name or one of this machine's own addresses stops DNS rebinding
-//! (a rebound name is neither); an exact `Origin` on writes stops other
-//! sites (`SameSite` doesn't: every localhost port is one site).
+//! The door's checks: the daemon socket acts as the user on every sandbox,
+//! so only a browser whose device cookie the daemon verifies gets past the
+//! door. A `Host` that is a loopback name or one of this machine's own
+//! addresses stops DNS rebinding (a rebound name is neither); an exact
+//! `Origin` on writes stops other sites (`SameSite` doesn't: every
+//! localhost port is one site).
 
 use std::collections::HashSet;
 use std::net::SocketAddr;

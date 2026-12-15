@@ -156,9 +156,11 @@ request. Its state machine (`App`) does no I/O, so it's unit-tested.
 
 ## The web dashboard
 
-`web/`: a page on this machine listing every sandbox, live, with start,
-stop and rebuild. A Node server is the daemon's client; the page talks
-only to it ([web](web/overview.md)).
+`web/`: a page, on this machine or a phone on its network, listing
+every sandbox, live, with start, stop, rebuild and terminals
+([web](web/overview.md)). `devsandbox serve-web`, a child the daemon
+runs, serves it and is the daemon's client; the page talks only to it
+([server](web/server.md)).
 
 ## Repository layout
 
@@ -178,7 +180,7 @@ src/
 devsbd/          the in-container helper crate
 test-utils/      docker_test / helper_test proc macros
 site/            docs site (Astro), user-facing
-web/             web dashboard (Node server + Preact page)
+web/             web dashboard's page (Preact, Vite)
 skills/          config-toml-spec: user-facing config reference
 ```
 
