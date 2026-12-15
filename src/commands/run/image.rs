@@ -749,85 +749,6 @@ chmod +x ./devcontainer-features-install.sh && \
         assert!(df.contains("_REMOTE_USER_HOME=$(getent passwd vscode | cut -d: -f6)"), "{df}");
     }
 
-    #[test_utils::docker_test]
-    fn derived_image_builds_with_docker() -> Result<(), &'static str> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let ctx = std::env::temp_dir().join(format!("devsandbox-feat-build-{stamp}"));
-        std::fs::create_dir_all(&ctx).unwrap();
-        let tag = format!("devsandbox-feat-test-{stamp}");
-
-        let cleanup = |ctx: &Path, tag: &str| {
-            let _ = std::fs::remove_dir_all(ctx);
-            let _ = crate::test_support::runtime_cmd().args(["rmi", "-f", tag]).output();
-        };
-
-        let mut m = md();
-        m.id = Some("marker".into());
-        m.name = Some("Marker".into());
-        m.version = Some("1.0.0".into());
-        m.options.insert("myopt".into(), opt_default(serde_json::json!("fallback")));
-        m.container_env = BTreeMap::from([("MARKER_ENV".to_string(), "from-env".to_string())]);
-
-        let feat_dir = ctx.join("0-marker");
-        std::fs::create_dir_all(&feat_dir).unwrap();
-        std::fs::write(
-            feat_dir.join("install.sh"),
-            "#!/bin/sh\nset -e\nmkdir -p /opt\n\
-             echo \"myopt=$MYOPT remote=$_REMOTE_USER env=$MARKER_ENV\" > /opt/marker\n",
-        )
-        .unwrap();
-
-        let values = BTreeMap::from([("myopt".to_string(), "chosen".to_string())]);
-        let env_file = feature_env_file(&m, &values);
-        std::fs::write(feat_dir.join("devcontainer-features.env"), &env_file).unwrap();
-        std::fs::write(
-            feat_dir.join("devcontainer-features-install.sh"),
-            install_wrapper(&m, "local/marker", &env_file),
-        )
-        .unwrap();
-        std::fs::write(
-            ctx.join("devcontainer-features.builtin.env"),
-            builtin_env("root", "root"),
-        )
-        .unwrap();
-
-        let builds = vec![FeatureBuild { dir_name: "0-marker".into(), metadata: m }];
-        let dockerfile = generate_dockerfile("alpine:3.20", &builds, None, "root");
-        let dockerfile_path = ctx.join("Dockerfile.devsandbox-features");
-        std::fs::write(&dockerfile_path, dockerfile).unwrap();
-
-        let build = crate::test_support::runtime_cmd()
-            .args([
-                "build",
-                "-t",
-                &tag,
-                "-f",
-                &dockerfile_path.to_string_lossy(),
-                &ctx.to_string_lossy(),
-            ])
-            .output()
-            .unwrap();
-        if !build.status.success() {
-            let stderr = String::from_utf8_lossy(&build.stderr).into_owned();
-            cleanup(&ctx, &tag);
-            panic!("docker build failed: {stderr}");
-        }
-
-        let run = crate::test_support::runtime_cmd()
-            .args(["run", "--rm", &tag, "cat", "/opt/marker"])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
-        let ok = run.status.success();
-        cleanup(&ctx, &tag);
-        assert!(ok, "docker run failed: {}", String::from_utf8_lossy(&run.stderr));
-        assert_eq!(stdout.trim(), "myopt=chosen remote=root env=from-env", "marker: {stdout}");
-        Ok(())
-    }
-
     #[test]
     fn update_mount_is_read_only_though_the_feature_does_not_say_so() {
         let stamp = std::time::SystemTime::now()
@@ -1034,10 +955,11 @@ chmod +x ./devcontainer-features-install.sh && \
         std::fs::create_dir_all(feat.join("lib")).unwrap();
         std::fs::write(
             feat.join("devcontainer-feature.json"),
-            r#"{"id": "marker", "name": "Marker", "options": {
+            r#"{"id": "marker", "name": "Marker", "version": "1.0.0", "options": {
                 "myopt": {"type": "string", "default": "fallback"},
                 "other": {"type": "string", "default": "dflt"}
             },
+            "containerEnv": {"MARKER_ENV": "from-env"},
             "mounts": [{"type": "bind", "source": "${sharedVolumes}/marker", "target": "/opt/m"}],
             "customizations": {"devsandbox": {"updates": [
                 {"name": "marker", "mount": "/opt/m", "command": ["/bin/up"], "every": "1d"}
@@ -1048,7 +970,7 @@ chmod +x ./devcontainer-features-install.sh && \
         std::fs::write(
             feat.join("install.sh"),
             "#!/bin/sh\nset -e\nmkdir -p /opt\n\
-             echo \"myopt=$MYOPT other=$OTHER lib=$(cat lib/value.txt)\" > /opt/marker\n",
+             echo \"myopt=$MYOPT other=$OTHER lib=$(cat lib/value.txt) remote=$_REMOTE_USER env=$MARKER_ENV\" > /opt/marker\n",
         )
         .unwrap();
 
@@ -1094,7 +1016,7 @@ chmod +x ./devcontainer-features-install.sh && \
             let _ = std::fs::remove_dir_all(context);
         }
         let marker = result.unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(marker, "myopt=chosen other=dflt lib=nested");
+        assert_eq!(marker, "myopt=chosen other=dflt lib=nested remote=root env=from-env");
         Ok(())
     }
 

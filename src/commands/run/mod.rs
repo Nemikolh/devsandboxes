@@ -1647,73 +1647,14 @@ mod tests {
     }
 
     #[test_utils::docker_test(helper)]
-    fn boot_hook_reruns_post_start_on_restart_with_docker() -> Result<(), &'static str> {
-        use std::time::{Duration, Instant};
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let name = format!("devsandbox-boot-test-{stamp}");
-        let mut args = vec!["run".to_string(), "-d".into(), "--name".into(), name.clone(), "alpine:3.20".into()];
-        args.extend(container_command());
-        let up = crate::test_support::runtime_cmd().args(&args).output().unwrap();
-        assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
-        let in_container = |script: &str| {
-            let out = crate::test_support::runtime_cmd().args(["exec", &name, "sh", "-c", script]).output().unwrap();
-            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        };
-        let poll = |script: &str| {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                if let Some(out) = in_container(script) {
-                    return Some(out);
-                }
-                if Instant::now() > deadline {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        };
-
-        let cleanup = || {
-            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
-        };
-        crate::test_support::with_cleanup(cleanup, || {
-            crate::devsbd::install(&name, None).unwrap();
-            let spec = crate::devsbd::bootfile::BootSpec {
-                user: Some("nobody".into()),
-                cwd: Some("/tmp".into()),
-                env: vec![("MARK".into(), "ok".into())],
-                cmds: vec![vec!["sh".into(), "-c".into(), "id -u > marker-$MARK; echo ran".into()]],
-            };
-            crate::devsbd::sync_boot(&name, Some(&spec), false);
-            assert_eq!(in_container("cat /tmp/marker-ok"), None);
-
-            let restart = crate::test_support::runtime_cmd().args(["restart", "-t", "0", &name]).output().unwrap();
-            assert!(restart.status.success(), "{}", String::from_utf8_lossy(&restart.stderr));
-            assert_eq!(poll("cat /tmp/marker-ok").as_deref(), Some("65534"), "postStartCommand not rerun");
-            assert!(
-                poll("kill -0 \"$(cut -d' ' -f1 /run/devsandbox/devsbd.pid)\"").is_some(),
-                "daemon not running after restart"
-            );
-            let log = in_container("cat /run/devsandbox/boot.log").unwrap_or_default();
-            assert!(log.contains("devsbd boot ===") && log.contains("\nran"), "{log}");
-
-            crate::devsbd::sync_boot(&name, None, false);
-            assert_eq!(in_container("test -e /run/devsandbox/boot && echo present"), None);
-        });
-        Ok(())
-    }
-
-    #[test_utils::docker_test(helper)]
-    fn the_hooks_daemon_on_a_stale_broker_file_is_replaced_once_start_writes_the_current_one() -> Result<(), &'static str> {
+    fn boot_hook_reruns_post_start_and_replaces_a_daemon_on_a_stale_broker_file_with_docker() -> Result<(), &'static str> {
         use crate::devsbd::brokerfile::{BrokerSpec, PhantomFile};
         use std::time::{Duration, Instant};
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let name = format!("devsandbox-stale-broker-test-{stamp}");
+        let name = format!("devsandbox-boot-test-{stamp}");
         let mut args = vec!["run".to_string(), "-d".into(), "--name".into(), name.clone(), "alpine:3.20".into()];
         args.extend(container_command());
         let up = crate::test_support::runtime_cmd().args(&args).output().unwrap();
@@ -1750,6 +1691,28 @@ mod tests {
         };
         crate::test_support::with_cleanup(cleanup, || {
             crate::devsbd::install(&name, None).unwrap();
+            let boot = crate::devsbd::bootfile::BootSpec {
+                user: Some("nobody".into()),
+                cwd: Some("/tmp".into()),
+                env: vec![("MARK".into(), "ok".into())],
+                cmds: vec![vec!["sh".into(), "-c".into(), "id -u > marker-$MARK; echo ran".into()]],
+            };
+            crate::devsbd::sync_boot(&name, Some(&boot), false);
+            assert_eq!(in_container("cat /tmp/marker-ok"), None);
+
+            let restart = crate::test_support::runtime_cmd().args(["restart", "-t", "0", &name]).output().unwrap();
+            assert!(restart.status.success(), "{}", String::from_utf8_lossy(&restart.stderr));
+            assert_eq!(poll("cat /tmp/marker-ok").as_deref(), Some("65534"), "postStartCommand not rerun");
+            assert!(
+                poll("kill -0 \"$(cut -d' ' -f1 /run/devsandbox/devsbd.pid)\"").is_some(),
+                "daemon not running after restart"
+            );
+            let log = in_container("cat /run/devsandbox/boot.log").unwrap_or_default();
+            assert!(log.contains("devsbd boot ===") && log.contains("\nran"), "{log}");
+
+            crate::devsbd::sync_boot(&name, None, false);
+            assert_eq!(in_container("test -e /run/devsandbox/boot && echo present"), None);
+
             crate::devsbd::sync_broker(&name, Some(&spec("dsbx_old"))).unwrap();
             let restart = crate::test_support::runtime_cmd().args(["restart", "-t", "0", &name]).output().unwrap();
             assert!(restart.status.success(), "{}", String::from_utf8_lossy(&restart.stderr));
@@ -2007,14 +1970,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test_utils::docker_test(helper)]
-    fn workspace_files_are_host_owned_with_docker() -> Result<(), String> {
-        isolated("identity_child")
+    fn workspace_files_are_host_owned_and_tool_env_reaches_exec_with_docker() -> Result<(), String> {
+        isolated("identity_tool_env_child")
     }
 
     #[cfg(unix)]
     #[test]
-    fn identity_child() {
-        let Some(root) = isolated_root("identity_child") else { return };
+    fn identity_tool_env_child() {
+        let Some(root) = isolated_root("identity_tool_env_child") else { return };
         let (repo, cfg) = (root.join("repo"), root.join("cfg"));
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir_all(&cfg).unwrap();
@@ -2022,7 +1985,10 @@ mod tests {
         std::fs::write(cfg.join("Dockerfile"), "FROM alpine:3.20\nRUN adduser -D -u 1000 dev\n").unwrap();
         std::fs::write(
             cfg.join(CONFIG_FILE),
-            format!("[sandbox.{name}]\nfolder = \"../repo\"\nbuild.dockerfile = \"Dockerfile\"\nremoteUser = \"dev\"\n"),
+            format!(
+                "[sandbox.{name}]\nfolder = \"../repo\"\nbuild.dockerfile = \"Dockerfile\"\nremoteUser = \"dev\"\n\
+                 containerEnv = {{ CHROMIUM_FLAGS = \"--mine\" }}\nremoteEnv = {{ PIP_ROOT_USER_ACTION = \"warn\" }}\n"
+            ),
         )
         .unwrap();
         let project = services::project_id(&cfg).unwrap();
@@ -2045,41 +2011,7 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             let owner = std::fs::metadata(repo.join("owned-by-me")).unwrap().uid();
             assert_eq!(owner, unsafe { libc::getuid() }, "{label}");
-        });
-    }
 
-    #[test_utils::docker_test(helper)]
-    fn tool_env_reaches_exec_with_docker() -> Result<(), String> {
-        isolated("tool_env_child")
-    }
-
-    #[test]
-    fn tool_env_child() {
-        let Some(root) = isolated_root("tool_env_child") else { return };
-        let (repo, cfg) = (root.join("repo"), root.join("cfg"));
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::create_dir_all(&cfg).unwrap();
-        let name = format!("toolenv-{}", std::process::id());
-        std::fs::write(cfg.join("Dockerfile"), "FROM alpine:3.20\nRUN adduser -D -u 1000 dev\n").unwrap();
-        std::fs::write(
-            cfg.join(CONFIG_FILE),
-            format!(
-                "[sandbox.{name}]\nfolder = \"../repo\"\nbuild.dockerfile = \"Dockerfile\"\nremoteUser = \"dev\"\n\
-                 containerEnv = {{ CHROMIUM_FLAGS = \"--mine\" }}\nremoteEnv = {{ PIP_ROOT_USER_ACTION = \"warn\" }}\n"
-            ),
-        )
-        .unwrap();
-        let project = services::project_id(&cfg).unwrap();
-        let container = format!("{NAME_PREFIX}{name}");
-        let image = image::sandbox_image(&project, &name);
-        let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
-            let _ = backend().output_quiet(&["rmi", "-f", &image]);
-        };
-        crate::test_support::with_cleanup(cleanup, || {
-            run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
-            let state = State::load().unwrap();
-            let info = state.instances.get(&name).expect("instance recorded");
             assert!(info.browser_sandbox.is_some(), "the helper ran the check");
             let env_cmd = ["env".to_string()];
             let argv = crate::commands::exec::exec_argv_with(info, false, false, &env_cmd, false);
@@ -2813,13 +2745,16 @@ mod tests {
     #[test_utils::docker_test(helper)]
     fn package_cache_end_to_end_with_docker() -> Result<(), String> {
         use std::net::ToSocketAddrs;
-        let reachable = ("registry.npmjs.org", 443).to_socket_addrs().ok().and_then(|mut a| a.next()).is_some_and(|a| {
-            std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(5)).is_ok()
+        let reachable = std::thread::spawn(|| {
+            ("registry.npmjs.org", 443).to_socket_addrs().ok().and_then(|mut a| a.next()).is_some_and(|a| {
+                std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(5)).is_ok()
+            })
         });
-        if !reachable {
+        let child = std::panic::catch_unwind(|| isolated("package_cache_e2e_child"));
+        if !reachable.join().unwrap() {
             return Err("no network to registry.npmjs.org".into());
         }
-        isolated("package_cache_e2e_child")
+        child.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     #[cfg(unix)]
@@ -3338,6 +3273,9 @@ mod tests {
             let (root, token) = (upstream_root.clone(), token.clone());
             crate::broker::serve::tests::upstream_server(move |head, body| http_backend(&root, &token, head, body))
         };
+        let (api_port, _) = crate::broker::serve::tests::upstream_server(|_, _| {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        });
 
         let project = services::project_id(&cfg).unwrap();
         let container = format!("{NAME_PREFIX}{name}");
@@ -3362,7 +3300,8 @@ mod tests {
             let upstream = crate::broker::upstream::Upstream::new(roots, None, Default::default()).unwrap();
             let service = crate::broker::serve::Service::new(State::path().unwrap(), Ok(upstream))
                 .unwrap()
-                .with_authority("github.com", &format!("localhost:{mock_port}"));
+                .with_authority("github.com", &format!("localhost:{mock_port}"))
+                .with_authority("api.github.com", &format!("localhost:{api_port}"));
             let bridge = crate::devsbd::bridge::spawn_brokered(&name, info, Arc::new(service)).unwrap();
             assert_eq!(bridge.outcome(std::time::Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
             let sh = |script: &str| {
