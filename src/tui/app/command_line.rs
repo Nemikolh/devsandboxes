@@ -38,7 +38,7 @@ fn resolve_action(s: &crate::snapshot::Snapshot, action: PromptAction, services:
             let (instance, service) = resolve_port(s, &instance, service.as_deref())?;
             PromptAction::Port { instance, service, address, spec }
         }
-        PromptAction::Access => PromptAction::Access,
+        action @ (PromptAction::Access | PromptAction::DeviceRename { .. }) => action,
     })
 }
 

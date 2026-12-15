@@ -22,7 +22,8 @@ some `ArgValue`), `positionals` (required, in order) and `trailing`
 Both parsing and completion read it, so a flag can't parse without
 completing or the other way round. Commands today: `run`, `exec`, `code`,
 `rm`, `rename`, `profile`, `stop`, `start`, `rebuild` (alias `recreate`), `port`,
-`access`.
+`access`, `device-rename` (a device id, then the rest of the line as
+the name, words joined by one space).
 
 `ArgValue` says what a position holds and what completes there:
 `Instance`, `InstanceOrService` (services on the Services tab),
@@ -112,6 +113,10 @@ The event loop takes `App::pending_action`
   (`x: profile work`).
 - `port`: `forwards.add` via the daemon worker; a machine's instance or
   service is the same call with `machine` and its root there as `dir`.
+- `device-rename`: `webDevices.rename` on the daemon worker's connection
+  (`Cmd::DeviceRename`), its answer a status line (`renamed D-… to
+  <name>`). The id isn't resolved against anything: the daemon refuses an
+  unknown one.
 
 One-key shortcuts reuse the prompt: `r` prefills `rename <instance> ` (or
 `run <sandbox> ` off an instance; both names as `remote::typed` writes
@@ -119,7 +124,7 @@ them, `run @/s ` when a machine has an `s` too), `p` prefills `port <instance> `
 `port <instance> --service <svc> ` (a machine's row by its key: `port
 box/web `, `port box/web --service db `, or for a service nobody uses yet
 `port  --service box/db `; a local name a machine also has as `@/web`,
-`remote::typed`).
+`remote::typed`). On the Devices tab `r` prefills `device-rename <id> `.
 
 ## Adding a command or flag
 

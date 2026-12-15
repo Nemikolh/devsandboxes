@@ -126,4 +126,7 @@ A request is approved by typing the code its device shows on this
 machine, never from a paired browser. `devsandbox web approve <code>`
 (`src/commands/web.rs`) does it from the CLI, which also lists pending
 requests, denies them, and lists, renames and revokes devices
-([`devsandbox web` CLI](../../reference/web-cli.md)).
+([`devsandbox web` CLI](../../reference/web-cli.md)). The dashboard's
+Devices tab lists the pending requests and the devices, and renames and
+revokes devices through the same methods
+([tabs](../dashboard/tabs-and-actions.md#tabs)); it approves nothing.

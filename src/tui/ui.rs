@@ -25,7 +25,7 @@ use tui_term::widget::{Cursor, PseudoTerminal};
 
 use super::app::{
     chip, form_lines, form_title, forms_offset, pane_feed, pane_header, pinned_forms, short_age, title_of, App,
-    BuildLogModal, ConfigView, ConfirmModal, Extract, Focus, FormSpot, HeaderRow, HelpModal, InboxFocus, Modal, PaneLine, Pane, PortRow, Side, Tab,
+    BuildLogModal, ConfigView, ConfirmModal, DeviceRow, Extract, Focus, FormSpot, HeaderRow, HelpModal, InboxFocus, Modal, PaneLine, Pane, PortRow, Side, Tab,
     TextModal, Thread, Tone, View,
 };
 use super::settings::SETTINGS;
@@ -118,7 +118,7 @@ fn tab_bar_areas(app: &App, area: Rect) -> (Rect, Rect, Option<String>) {
                 _ => with(false).unwrap_or(line),
             }
         });
-    let totals = match (app.access_note(), totals) {
+    let totals = match (app.attention_note(), totals) {
         (Some(note), Some(t)) => {
             let tabs_w = tab_spans(app).last().map_or(0, |(_, _, r)| r.end);
             let full = format!("{note} · {t}");
@@ -185,7 +185,7 @@ fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
 
     if let Some(totals) = totals {
         let dim = Style::default().add_modifier(Modifier::DIM);
-        let spans = match app.access_note().filter(|n| totals.starts_with(n.as_str())) {
+        let spans = match app.attention_note().filter(|n| totals.starts_with(n.as_str())) {
             Some(note) => {
                 let rest = totals[note.len()..].to_string();
                 vec![Span::styled(note, Style::default().fg(Color::Yellow)), Span::styled(rest, dim)]
@@ -203,6 +203,7 @@ fn draw_content(frame: &mut Frame, app: &App, area: Rect) {
         Tab::Ports => draw_ports(frame, app, area),
         Tab::Inbox => draw_inbox(frame, app, area),
         Tab::Machines => draw_machines(frame, app, area),
+        Tab::Devices => draw_devices(frame, app, area),
     }
 }
 
@@ -682,6 +683,96 @@ fn draw_machines_table(frame: &mut Frame, app: &App, area: Rect, term_focused: b
         .column_spacing(1)
         .row_highlight_style(Style::default().fg(SELECTION).add_modifier(Modifier::BOLD));
     render_table(frame, app, table, len, area, dash_border_style(term_focused));
+}
+
+fn draw_devices(frame: &mut Frame, app: &App, area: Rect) {
+    let (top, detail_area, terms_area) = content_areas(app, area);
+    let panel_focused = app.focus == Focus::Terminal;
+
+    let rows = app.device_rows();
+    if rows.is_empty() {
+        draw_devices_empty(frame, top, panel_focused);
+    } else {
+        draw_devices_table(frame, app, &rows, top, panel_focused);
+    }
+    selectable(app, RegionId::DevicesTable, top);
+    let detail = Block::default()
+        .borders(Borders::ALL)
+        .border_style(dash_border_style(panel_focused))
+        .title("Detail");
+    frame.render_widget(Paragraph::new("").block(detail), detail_area);
+    if let Some(terms_area) = terms_area {
+        draw_terminal_panel(frame, app, terms_area);
+    }
+}
+
+fn draw_devices_empty(frame: &mut Frame, area: Rect, term_focused: bool) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(dash_border_style(term_focused))
+        .title(Tab::Devices.title());
+    let text = Line::from(Span::styled(
+        "No paired devices. Start the web dashboard and open it in a browser: it shows a code to approve.",
+        Style::default().add_modifier(Modifier::DIM),
+    ))
+    .alignment(Alignment::Center);
+    frame.render_widget(Paragraph::new(text).block(block), area);
+}
+
+fn draw_devices_table(frame: &mut Frame, app: &App, rows: &[DeviceRow], area: Rect, term_focused: bool) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let name_width = rows
+        .iter()
+        .map(|r| match r {
+            DeviceRow::Pairing(p) => p.name.chars().count(),
+            DeviceRow::Device(d) => d.name.chars().count(),
+        })
+        .max()
+        .unwrap_or(0)
+        .max("NAME".len());
+    let widths = [
+        Constraint::Length(name_width as u16),
+        Constraint::Length(16),
+        Constraint::Length(16),
+        Constraint::Min(10),
+    ];
+    let header = Row::new(["NAME", "DEVICE", "PAIRED", "LAST SEEN"].map(Cell::from))
+        .style(Style::default().add_modifier(Modifier::DIM));
+    let table_rows: Vec<Row> = rows.iter().map(|r| device_row(r, now, app.utc_offset)).collect();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(dash_border_style(term_focused))
+        .title(Tab::Devices.title());
+    let table = Table::new(table_rows, widths)
+        .header(header)
+        .block(block)
+        .column_spacing(1)
+        .row_highlight_style(Style::default().fg(SELECTION).add_modifier(Modifier::BOLD));
+    render_table(frame, app, table, rows.len(), area, dash_border_style(term_focused));
+}
+
+fn device_row(r: &DeviceRow, now: u64, utc_offset: i64) -> Row<'static> {
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    match r {
+        DeviceRow::Pairing(p) => {
+            let asking = Style::default().fg(Color::Yellow);
+            let opened = short_age(now.saturating_sub(p.age), now, utc_offset);
+            Row::new([
+                Cell::from(Span::styled(p.name.clone(), asking)),
+                Cell::from(Span::styled(p.address.clone(), dim)),
+                Cell::from(Span::styled("asking to pair", asking)),
+                Cell::from(Span::styled(format!("opened {opened}"), dim)),
+            ])
+        }
+        DeviceRow::Device(d) => Row::new([
+            Cell::from(d.name.clone()),
+            Cell::from(Span::styled(d.id.clone(), dim)),
+            Cell::from(short_age(d.paired, now, utc_offset)),
+            Cell::from(short_age(d.last_seen, now, utc_offset)),
+        ]),
+    }
 }
 
 fn render_table(frame: &mut Frame, app: &App, table: Table, len: usize, area: Rect, border: Style) {
@@ -2236,6 +2327,7 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
                 "q quit · tab switch · ↑↓ select · d stop forward · : port … · ? help".to_string()
             }
             Tab::Machines => "q quit · tab switch · ↑↓ select · a agent on/off · : cmd · ? help".to_string(),
+            Tab::Devices => "q quit · tab switch · ↑↓ select · r rename · d revoke · : cmd · ? help".to_string(),
             Tab::Inbox => match app.inbox.focus {
                 InboxFocus::List => {
                     "q quit · tab switch · ↑↓ select · ←→ view · enter thread · r reply · d dismiss/done · u reopen · D clear notify · o vscode · t term · l logs · p forward · ? help"
@@ -3272,6 +3364,27 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert!(local.contains(" web:3000") && !local.contains("box"), "{screen}");
         let remote = screen.lines().find(|l| l.contains("127.0.0.1:8081")).unwrap();
         assert!(remote.contains(" box ") && remote.contains(" api:3000") && !remote.contains("box/"), "{screen}");
+    }
+
+    #[test]
+    fn the_devices_tab_lists_requests_then_devices_and_the_bar_counts_requests() {
+        use crate::serve::api::{PairingRequest, WebDevice};
+        let mut app = phase_app(vec![("web", running(), None)]);
+        app.tab = Tab::Devices;
+        let empty = render(&app, 160, 20);
+        assert!(empty.contains("No paired devices. Start the web dashboard"), "{empty}");
+
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        app.set_web_devices(vec![WebDevice { id: "D-1".into(), name: "Mac · Firefox".into(), paired: now - 3 * 3600, last_seen: now - 120 }]);
+        app.set_pairings(vec![PairingRequest { id: "P-1".into(), name: "iPhone · Safari".into(), address: "10.0.0.2".into(), age: 5 }]);
+        let screen = render(&app, 160, 20);
+        let request = screen.lines().find(|l| l.contains("iPhone · Safari")).unwrap();
+        assert!(request.contains("10.0.0.2") && request.contains("asking to pair") && request.contains("opened now"), "{screen}");
+        let device = screen.lines().find(|l| l.contains("Mac · Firefox")).unwrap();
+        assert!(device.contains("D-1") && device.contains(" 3h ") && device.contains(" 2m"), "{screen}");
+        assert!(screen.find("iPhone").unwrap() < screen.find("Mac · Firefox").unwrap(), "{screen}");
+        let bar = screen.lines().next().unwrap();
+        assert!(bar.contains("Devices") && bar.contains("1 device asking to pair (Devices tab)"), "{bar}");
     }
 
     fn running() -> ContainerStatus {

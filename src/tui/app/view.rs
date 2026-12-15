@@ -24,7 +24,7 @@ use super::{App, Tab};
 const HELP_BODY: &str = "\
 Global
   q, ctrl-c   quit
-  tab / S-tab switch tab      1-5  jump to tab (5: Machines, when listed)
+  tab / S-tab switch tab      1-6  jump to tab (5: Machines, when listed)
   :           command prompt  ?    settings & help
   drag        select (copies on release with \"copy on select\" on, above)
 {copy}
@@ -63,6 +63,13 @@ Ports tab
 Machines tab (listed while a machine is registered)
   ↑/k ↓/j     move selection
   a           turn the selected machine's agent on/off
+
+Devices tab (browsers paired with the web dashboard)
+  Devices asking to pair are listed first (the header counts them);
+  approve one with `devsandbox web approve <code>`.
+  ↑/k ↓/j     move selection
+  r           rename the selected device (prefills :device-rename)
+  d           revoke the selected device, after a y/n
 
 Inbox tab (dispatcher threads + devsbd notify records)
   The list is on the left, the selected thread on the right; selecting a
@@ -154,6 +161,8 @@ Command prompt (:)
               presence one) · d deny · esc later (it stays pending; a
               new one opens by itself); a login one takes o (confirm)
               or d only
+  device-rename <device> <name…>
+              rename a paired web device
   tab         complete / cycle
   ↑ ↓         history
   ctrl-u      clear line       ctrl-w  delete word
@@ -279,7 +288,7 @@ impl ConfirmModal {
 
     pub fn keys_hint(&self) -> &'static str {
         match self.action {
-            Confirmed::CancelBuild(_) | Confirmed::CodeLeak { .. } => "y/enter yes · n/esc no",
+            Confirmed::CancelBuild(_) | Confirmed::CodeLeak { .. } | Confirmed::DeviceRevoke { .. } => "y/enter yes · n/esc no",
             Confirmed::RmBranch { .. } => "y/enter yes · n no · esc cancel",
             Confirmed::Identity { .. } => "u update · c continue as is · s/esc skip",
             Confirmed::IdentityOffer(_) => "u update · c continue as is · l/esc later",
@@ -293,7 +302,10 @@ impl ConfirmModal {
 
     pub fn choices(&self) -> &'static str {
         match self.action {
-            Confirmed::CancelBuild(_) | Confirmed::RmBranch { .. } | Confirmed::CodeLeak { .. } => "[y] yes  [n] no",
+            Confirmed::CancelBuild(_)
+            | Confirmed::RmBranch { .. }
+            | Confirmed::CodeLeak { .. }
+            | Confirmed::DeviceRevoke { .. } => "[y] yes  [n] no",
             Confirmed::Identity { .. } => "[u] update  [c] continue as is (don't ask again)  [s] skip this time",
             Confirmed::IdentityOffer(_) => "[u] update  [c] continue as is  [l] later",
             Confirmed::Profile { .. } => "[enter] switch  [esc] cancel",
@@ -326,6 +338,7 @@ pub(super) enum Confirmed {
     Attach { instance: String, sessions: Vec<(String, String)>, cursor: usize },
     Access { id: String, kind: AccessKind },
     CodeLeak { instance: String, goto: Option<Goto>, note: Option<String> },
+    DeviceRevoke { id: String, name: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -669,6 +682,8 @@ impl App {
                         self.pending_action = Some(PromptAction::Code { instance, goto, allow_credential_leak: true });
                     }
                     (Confirmed::CodeLeak { .. }, _) => {}
+                    (Confirmed::DeviceRevoke { id, name }, Some(true)) => self.device_revoke_confirmed(id, name),
+                    (Confirmed::DeviceRevoke { .. }, _) => {}
                     (
                         Confirmed::Identity { .. }
                         | Confirmed::IdentityOffer(_)
@@ -966,12 +981,12 @@ impl App {
                 let target = service_inspect_target(&row.containers).map(|c| qualify(row.machine.as_deref(), &c));
                 (ConfigKind::Service, service_key(row), target)
             }
-            Tab::Ports | Tab::Inbox | Tab::Machines => return,
+            Tab::Ports | Tab::Inbox | Tab::Machines | Tab::Devices => return,
         };
         let placeholder = match self.tab {
             Tab::Instances => "(no running instance)",
             Tab::Services => "(no containers)",
-            Tab::Ports | Tab::Inbox | Tab::Machines => "",
+            Tab::Ports | Tab::Inbox | Tab::Machines | Tab::Devices => "",
         };
         self.pending_fetch.push(Fetch::Config { kind, name: name.clone() });
         let (inspect, inspect_container) = match target {

@@ -380,6 +380,7 @@ impl App {
             Tab::Ports => Err("terminal: not available on the Ports tab".to_string()),
             Tab::Inbox => Err("terminal: not available on the Inbox tab".to_string()),
             Tab::Machines => Err("terminal: not available on the Machines tab".to_string()),
+            Tab::Devices => Err("terminal: not available on the Devices tab".to_string()),
         }
     }
 

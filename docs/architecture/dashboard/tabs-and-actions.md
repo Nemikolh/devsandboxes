@@ -16,17 +16,19 @@ Code: `src/tui/app/mod.rs` (`Tab`, `App`, `dispatch_key`, `PortRow`,
 `BuildLogModal`, `ConfirmModal`, `open_config`, `open_build_log`,
 `refresh_build_log`), `src/tui/app/identity.rs` (`identity_gate`,
 `IdentityReq`, `IdentityOn`, `offer_routes`, `App::identity_offer`,
-`App::identity_answered`), `src/tui/ansi.rs`, `src/tui/mod.rs` (`run`,
+`App::identity_answered`), `src/tui/app/devices.rs` (`DeviceRow`,
+`App::device_rows`, `App::attention_note`), `src/tui/ansi.rs`, `src/tui/mod.rs` (`run`,
 `spawn_verb`, `verb_call`, `verb_status`), `src/tui/daemon.rs` (`Cmd`,
 `DaemonUpdate`), `src/tui/ui.rs`.
 
 ## Tabs
 
-`Tab::ALL`: Instances, Services, Ports, Inbox, Machines (`1`-`5`,
-`tab`/`shift-tab`, or a click on the title). Machines is listed only while
-a machine is registered: `App::tabs` is what the bar (`ui.rs` `tab_spans`,
-`tab_hit`), cycling and `5` follow, and `App::set_machines` leaves the tab
-for Instances when the last machine goes. Each keeps its own selected row.
+`Tab::ALL`: Instances, Services, Ports, Inbox, Machines, Devices
+(`1`-`6`, `tab`/`shift-tab`, or a click on the title). Machines is listed
+only while a machine is registered: `App::tabs` is what the bar (`ui.rs`
+`tab_spans`, `tab_hit`), cycling and `5` follow, and `App::set_machines`
+leaves the tab for Instances when the last machine goes; Devices is
+always listed. Each keeps its own selected row.
 
 - **Instances**: a tree. `visible_nodes` flattens sandboxes (config
   order) → instances → processes into `Node`s: `Sandbox`, `Instance`,
@@ -96,6 +98,23 @@ for Instances when the last machine goes. Each keeps its own selected row.
   with the next snapshot push
   ([../daemon/machines.md](../daemon/machines.md) *Dashboard*). A
   routed machine's actions and tabs work as on any machine's rows.
+- **Devices**: the browsers paired with the web dashboard
+  ([../web/devices.md](../web/devices.md)), modelled on Ports. The worker
+  fetches `webDevices.list` and `webPairing.pending` on connect and on
+  `webDevices.changed` / `webPairing.changed` (topic `web`);
+  `DaemonUpdate::WebDevices` and `Pairings` reach `App::set_web_devices`
+  and `App::set_pairings`, a lost connection empties both. `device_rows`
+  lists the open pairing requests first (yellow `asking to pair`, their
+  address, when they opened), then the devices (name, id, paired, last
+  seen, as `inbox::clock::short_age` ages). On a device, `d` asks `Revoke
+  <name>?` (`Confirmed::DeviceRevoke`) and a yes queues
+  `pending_device_revoke`, sent as `webDevices.revoke`
+  (`Cmd::DeviceRevoke`); `r` prefills `device-rename <id> `
+  ([command-line.md](command-line.md)), sent as `webDevices.rename`. Both
+  answer with a status line worded as `devsandbox web revoke|rename`'s.
+  On a request, `d` is a status line saying how to approve it. While any
+  request is open, the tab bar's right side counts them, after the
+  permission requests (`App::pairing_note`, `App::attention_note`).
 
 The header's totals line (`data.rs` `totals_line`) ends with the runtime
 and its version (`docker 24.0.7`, `docker ?` while unknown), or `no
@@ -111,7 +130,7 @@ says nothing about the runtime), then
 counting the rows (a machine's included) with an un-acked identity note.
 `U` opens the offer ([Identity modals](#identity-modals)).
 
-The Instances, Services, Ports and Machines tables keep a scroll offset
+The Instances, Services, Ports, Machines and Devices tables keep a scroll offset
 per tab (`App::table_offset`), moved only when the selection leaves the
 visible rows (`ui.rs` `render_table`, `scroll_offset`), and mark rows
 hidden above or below with `▲`/`▼` on the right border.
@@ -185,14 +204,16 @@ fills the modal if it is still the one open:
   one marked, `↑↓`/`j`/`k` move, `enter` switches, `esc`/`q` cancel),
   and `a`'s session picker (`Confirmed::Attach`, the same keys, `enter`
   attaching), and a permission request (`Confirmed::Access`:
-  [Permission requests](#permission-requests)).
+  [Permission requests](#permission-requests)), and a web device's
+  revoke (`Confirmed::DeviceRevoke`, y/n: Devices tab).
 - `?` → `Help`: settings toggles, then every key by context.
 
 ## One-key actions and the pending queue
 
 `App` never sends anything. A key sets a pending field (`pending_action`,
 `pending_signal`, `pending_session_rm`, `pending_done`, `pending_fetch`, `pending_cancel`,
-`pending_port`/`pending_unport`, `pending_machine_set`, `pending_inbox`,
+`pending_port`/`pending_unport`, `pending_machine_set`,
+`pending_device_revoke`, `pending_inbox`,
 `pending_open`, `pending_identity`, `pending_decide`), and the
 event loop takes each once per pass and hands it to a thread.
 
@@ -348,7 +369,8 @@ through the daemon worker: it subscribes to `access` and fetches
   (`AccessKind::Login`). Picking another name is `devsandbox access
   approve <request> --name`'s.
 - **Count.** While any is pending, the tab bar's right side leads with
-  `N permission request(s) (:access)` (`App::access_note`), alone when
+  `N permission request(s) (:access)` (`App::access_note`, joined with
+  the open pairing requests' count by `App::attention_note`), alone when
   the totals don't fit beside it.
 - **`:access`** opens the oldest pending request, put off or not.
 

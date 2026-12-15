@@ -122,6 +122,14 @@ pub const SPECS: &[CommandSpec] = &[
         trailing: false,
     },
     CommandSpec { name: "access", aliases: &[], usage: "access", flags: &[], positionals: &[], trailing: false },
+    CommandSpec {
+        name: "device-rename",
+        aliases: &[],
+        usage: "device-rename <device> <name…>",
+        flags: &[],
+        positionals: &[ArgValue::Free],
+        trailing: true,
+    },
 ];
 
 pub fn find(cmd: &str) -> Option<&'static CommandSpec> {
@@ -285,6 +293,18 @@ mod tests {
     }
 
     #[test]
+    fn parse_device_rename_keeps_a_multi_word_name() {
+        let args = parse("device-rename D-1 my --old phone").unwrap();
+        assert_eq!(args.positionals, vec!["D-1".to_string()]);
+        assert_eq!(args.trailing, toks("my --old phone"));
+        assert_eq!(parse("device-rename D-1"), Err("usage: device-rename <device> <name…>".into()));
+    }
+
+    fn toks(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
     fn parse_profile() {
         let args = parse("profile web work").unwrap();
         assert_eq!(args.positionals, vec!["web".to_string(), "work".to_string()]);
@@ -334,6 +354,9 @@ mod tests {
     #[test]
     fn specs_cover_all_commands_in_display_order() {
         let names: Vec<&str> = SPECS.iter().map(|s| s.name).collect();
-        assert_eq!(names, ["run", "exec", "code", "rm", "rename", "profile", "stop", "start", "rebuild", "port", "access"]);
+        assert_eq!(
+            names,
+            ["run", "exec", "code", "rm", "rename", "profile", "stop", "start", "rebuild", "port", "access", "device-rename"]
+        );
     }
 }

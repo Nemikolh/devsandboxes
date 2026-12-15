@@ -22,6 +22,7 @@ use super::term::{TermParser, TermTabs};
 mod access;
 mod actions;
 mod command_line;
+mod devices;
 mod forms;
 mod identity;
 mod inbox;
@@ -41,6 +42,7 @@ pub use inbox::{
 };
 pub use forms::{form_lines, form_title, forms_offset, pinned_forms, FormSpot};
 pub use actions::{PendingDone, VerbEnd, not_yet_code};
+pub use devices::DeviceRow;
 pub use thread_actions::GuardRefusal;
 pub use identity::{IdentityOn, IdentityReq};
 pub use procs::{PendingSessionRm, PendingSignal, Signal};
@@ -59,10 +61,11 @@ pub enum Tab {
     Ports,
     Inbox,
     Machines,
+    Devices,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::Instances, Tab::Services, Tab::Ports, Tab::Inbox, Tab::Machines];
+    pub const ALL: [Tab; 6] = [Tab::Instances, Tab::Services, Tab::Ports, Tab::Inbox, Tab::Machines, Tab::Devices];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -71,6 +74,7 @@ impl Tab {
             Tab::Ports => "Ports",
             Tab::Inbox => "Inbox",
             Tab::Machines => "Machines",
+            Tab::Devices => "Devices",
         }
     }
 
@@ -81,6 +85,7 @@ impl Tab {
             Tab::Ports => 2,
             Tab::Inbox => 3,
             Tab::Machines => 4,
+            Tab::Devices => 5,
         }
     }
 }
@@ -117,8 +122,8 @@ pub struct PortRequest {
 pub struct App {
     pub dir: PathBuf,
     pub tab: Tab,
-    selected: [usize; 5],
-    table_offsets: [Cell<usize>; 5],
+    selected: [usize; 6],
+    table_offsets: [Cell<usize>; 6],
     collapsed: BTreeSet<String>,
     expanded_procs: BTreeSet<String>,
     pub procs: BTreeMap<String, ProcState>,
@@ -153,6 +158,9 @@ pub struct App {
     pub pending_port: Option<PortRequest>,
     pub pending_unport: Option<u64>,
     pub pending_machine_set: Option<(String, bool)>,
+    pub web_devices: Vec<crate::serve::api::WebDevice>,
+    pub pairings: Vec<crate::serve::api::PairingRequest>,
+    pending_device_revoke: Option<(String, String)>,
     pub inbox: InboxView,
     pub pending_inbox: Vec<crate::inbox::Op>,
     pub pending_open: Option<String>,
@@ -187,7 +195,7 @@ impl App {
         Self {
             dir,
             tab: Tab::Instances,
-            selected: [0; 5],
+            selected: [0; 6],
             table_offsets: Default::default(),
             collapsed: BTreeSet::new(),
             expanded_procs: BTreeSet::new(),
@@ -223,6 +231,9 @@ impl App {
             pending_port: None,
             pending_unport: None,
             pending_machine_set: None,
+            web_devices: Vec::new(),
+            pairings: Vec::new(),
+            pending_device_revoke: None,
             inbox: InboxView::default(),
             pending_inbox: Vec::new(),
             pending_open: None,
@@ -313,6 +324,7 @@ impl App {
             Tab::Ports => self.ports.len(),
             Tab::Inbox => self.inbox.rows().len(),
             Tab::Machines => self.machines.len(),
+            Tab::Devices => self.pairings.len() + self.web_devices.len(),
         }
     }
 
@@ -415,6 +427,7 @@ impl App {
             KeyCode::Char('3') => self.set_tab(Tab::Ports),
             KeyCode::Char('4') => self.set_tab(Tab::Inbox),
             KeyCode::Char('5') if !self.machines.is_empty() => self.set_tab(Tab::Machines),
+            KeyCode::Char('6') => self.set_tab(Tab::Devices),
             KeyCode::Char(']') if ctrl => self.enter_terminal(),
             KeyCode::F(12) => self.enter_terminal(),
             KeyCode::Char('o' | 't' | 'l' | 'p' | 'd' | 'u') if self.tab == Tab::Inbox => {
@@ -458,6 +471,8 @@ impl App {
             KeyCode::Char('p') if self.tab == Tab::Services => self.open_port_prompt_service(),
             KeyCode::Char('d') if self.tab == Tab::Ports => self.stop_selected_forward(),
             KeyCode::Char('a') if self.tab == Tab::Machines => self.toggle_selected_agent(),
+            KeyCode::Char('d') if self.tab == Tab::Devices => self.revoke_selected_device(),
+            KeyCode::Char('r') if self.tab == Tab::Devices => self.open_device_rename_prompt(),
             KeyCode::Char('D') if self.tab == Tab::Inbox => self.clear_notifications(),
             KeyCode::Char('U') if matches!(self.tab, Tab::Instances | Tab::Services) => {
                 self.request_identity_offer()
@@ -589,8 +604,12 @@ mod tests {
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.tab, Tab::Inbox);
         app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.tab, Tab::Devices);
+        app.on_key(key(KeyCode::Tab));
         assert_eq!(app.tab, Tab::Instances);
 
+        app.on_key(key(KeyCode::BackTab));
+        assert_eq!(app.tab, Tab::Devices);
         app.on_key(key(KeyCode::BackTab));
         assert_eq!(app.tab, Tab::Inbox);
         app.on_key(key(KeyCode::BackTab));
@@ -606,6 +625,8 @@ mod tests {
         assert_eq!(app.tab, Tab::Ports);
         app.on_key(key(KeyCode::Char('4')));
         assert_eq!(app.tab, Tab::Inbox);
+        app.on_key(key(KeyCode::Char('6')));
+        assert_eq!(app.tab, Tab::Devices);
         app.on_key(key(KeyCode::Char('1')));
         assert_eq!(app.tab, Tab::Instances);
     }
@@ -617,7 +638,7 @@ mod tests {
         let start = |app: &App, tab: Tab| {
             super::super::ui::tab_spans(app).into_iter().find(|(t, _, _)| *t == tab).unwrap().2
         };
-        for tab in [Tab::Services, Tab::Ports, Tab::Inbox, Tab::Instances] {
+        for tab in [Tab::Services, Tab::Ports, Tab::Inbox, Tab::Devices, Tab::Instances] {
             let r = start(&app, tab);
             app.on_mouse(&press(r.end - 1, 0), FRAME);
             assert_eq!(app.tab, tab);
@@ -641,13 +662,13 @@ mod tests {
         use crate::tui::remote::tests::sm;
         let mut app = new_app();
         let listed = |app: &App| super::super::ui::tab_spans(app).into_iter().map(|(t, _, _)| t).collect::<Vec<_>>();
-        assert_eq!(app.tabs(), vec![Tab::Instances, Tab::Services, Tab::Ports, Tab::Inbox]);
+        assert_eq!(app.tabs(), vec![Tab::Instances, Tab::Services, Tab::Ports, Tab::Inbox, Tab::Devices]);
         assert_eq!(listed(&app), app.tabs());
         app.on_key(key(KeyCode::Char('5')));
         assert_eq!(app.tab, Tab::Instances);
         app.on_key(key(KeyCode::Char('4')));
         app.on_key(key(KeyCode::Tab));
-        assert_eq!(app.tab, Tab::Instances, "wraps past the unlisted tab");
+        assert_eq!(app.tab, Tab::Devices, "skips the unlisted tab");
         app.on_key(key(KeyCode::BackTab));
         assert_eq!(app.tab, Tab::Inbox);
 
@@ -657,7 +678,7 @@ mod tests {
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.tab, Tab::Machines);
         app.on_key(key(KeyCode::Tab));
-        assert_eq!(app.tab, Tab::Instances);
+        assert_eq!(app.tab, Tab::Devices);
         app.on_key(key(KeyCode::BackTab));
         assert_eq!(app.tab, Tab::Machines);
         app.on_key(key(KeyCode::Char('1')));

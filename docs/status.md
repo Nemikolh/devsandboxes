@@ -17,7 +17,8 @@ limitation means editing this file in the same commit.
   in the TUI or the CLI, kept by the daemon across restarts, renamable
   and revocable there. Done: step 1 (pairing in the daemon,
   `devsandbox web devices|approve|…`, the Node server pairing through
-  them). Next: step 2, the TUI's Devices tab and pairing modal.
+  them); of step 2, the TUI's Devices tab (lists, rename, revoke). Next:
+  the TUI's pairing modal.
   → [plan](plans/active/web-pairing.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints

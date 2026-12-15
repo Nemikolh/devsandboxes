@@ -248,6 +248,7 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
                 }
                 PromptAction::Rename { instance, new_name } => daemon.rename(instance, new_name),
                 PromptAction::Profile { instance, profile } => daemon.set_profile(instance, profile),
+                PromptAction::DeviceRename { id, name } => daemon.device_rename(id, name),
                 other => {
                     let argv = match &other {
                         PromptAction::Exec { instance, argv } => app.exec_argv(instance, argv),
@@ -306,6 +307,9 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
         if let Some((name, agent)) = app.take_pending_machine_set() {
             daemon.machine_set(name, agent);
         }
+        if let Some((id, name)) = app.take_pending_device_revoke() {
+            daemon.device_revoke(id, name);
+        }
         app.set_clock(Instant::now());
         while let Some(update) = daemon.try_recv() {
             match update {
@@ -347,6 +351,8 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
                 daemon::DaemonUpdate::IdentityOffer { groups, asked } => app.identity_offer(groups, asked),
                 daemon::DaemonUpdate::Identity { outcome, then } => app.identity_answered(outcome, then),
                 daemon::DaemonUpdate::AccessPending(list) => app.set_access(list),
+                daemon::DaemonUpdate::WebDevices(list) => app.set_web_devices(list),
+                daemon::DaemonUpdate::Pairings(list) => app.set_pairings(list),
             }
         }
         let ops = app.take_pending_inbox();

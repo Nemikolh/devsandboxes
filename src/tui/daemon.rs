@@ -9,12 +9,14 @@
 //! which, older, would win the lock and stall that client (see [`connect`]).
 //! A refused subscribe or watch fails the connect: a dashboard without its
 //! pushes isn't one. A watch doesn't survive the connection, so every
-//! (re)connect watches the config root again, refetches the forwards and
-//! pending permission requests (a new daemon may hold others), and has the
+//! (re)connect watches the config root again, refetches the forwards,
+//! pending permission requests, web devices and pairing requests (a new
+//! daemon may hold others), and has the
 //! loop reload the Inbox (changes meanwhile only reached it by the store's
 //! stamp). A lost connection, or one that can't be made, is a
 //! [`DaemonUpdate::Down`]: the tree keeps its last snapshot, marked stale
-//! with why, until the next push, and the Ports and permission rows empty.
+//! with why, until the next push, and the Ports, permission and Devices rows
+//! empty.
 //!
 //! Inbox writes go out as API methods ([`op_call`]) while
 //! [`DaemonWorker::connected`]. Without a daemon the loop applies them itself
@@ -26,7 +28,7 @@
 //! store file is the truth): an `inbox.changed` only makes the loop reload.
 //!
 //! The quick one-shot calls (modal reads, signals, sessions, rename, profile,
-//! done, cancel, forwards, machines, identity, access) share this connection,
+//! done, cancel, forwards, machines, identity, access, devices) share this connection,
 //! each answered by one [`DaemonUpdate`] naming its target; disconnected, that
 //! answer says the dashboard needs devsandbox serve ([`needs_serve`]), with no
 //! local fallback for what the daemon owns. The verbs don't go through here:
@@ -57,7 +59,7 @@ use crate::build_log::Tail;
 use crate::config::SandboxText;
 use crate::inbox::{self, Op};
 use crate::broker::asks;
-use crate::serve::api::{AccessRequest, InstancesList};
+use crate::serve::api::{AccessRequest, InstancesList, PairingRequest, WebDevice};
 use crate::serve::client::{self, Conn};
 use crate::serve::forwards::{Added, ForwardRow};
 use crate::serve::endpoint;
@@ -89,6 +91,8 @@ pub enum DaemonUpdate {
     IdentityOffer { groups: Vec<Group>, asked: bool },
     Identity { outcome: Result<String, String>, then: Option<PromptAction> },
     AccessPending(Vec<AccessRequest>),
+    WebDevices(Vec<WebDevice>),
+    Pairings(Vec<PairingRequest>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -107,6 +111,8 @@ enum Cmd {
     Done(PendingDone),
     Identity(IdentityReq),
     AccessDecide { request: String, answer: asks::Answer },
+    DeviceRevoke { id: String, name: String },
+    DeviceRename { id: String, name: String },
 }
 
 pub struct DaemonWorker {
@@ -187,6 +193,14 @@ impl DaemonWorker {
 
     pub fn access_decide(&self, request: String, answer: asks::Answer) {
         self.send(Cmd::AccessDecide { request, answer });
+    }
+
+    pub fn device_revoke(&self, id: String, name: String) {
+        self.send(Cmd::DeviceRevoke { id, name });
+    }
+
+    pub fn device_rename(&self, id: String, name: String) {
+        self.send(Cmd::DeviceRename { id, name });
     }
 
     fn send(&self, cmd: Cmd) {
@@ -520,6 +534,54 @@ fn access_requests(reply: Answer) -> Result<Vec<AccessRequest>, String> {
     }
 }
 
+fn web_devices(reply: Answer) -> Result<Vec<WebDevice>, String> {
+    #[derive(serde::Deserialize)]
+    struct Listed {
+        devices: Vec<WebDevice>,
+    }
+    match reply {
+        Answer::Refused(msg) => Err(format!("devices: {msg}")),
+        reply => reply.parse::<Listed>("devices").map(|l| l.devices),
+    }
+}
+
+fn web_pairings(reply: Answer) -> Result<Vec<PairingRequest>, String> {
+    #[derive(serde::Deserialize)]
+    struct Pending {
+        requests: Vec<PairingRequest>,
+    }
+    match reply {
+        Answer::Refused(msg) => Err(format!("pairing: {msg}")),
+        reply => reply.parse::<Pending>("pairing").map(|p| p.requests),
+    }
+}
+
+fn device_revoke_call(id: &str) -> (&'static str, Value) {
+    ("webDevices.revoke", json!({ "id": id }))
+}
+
+fn device_revoke_status(id: &str, name: &str, answer: Answer) -> String {
+    match answer {
+        Answer::Ok(_) => format!("revoked {id} ({name})"),
+        Answer::Refused(msg) => format!("revoke {id}: {msg}"),
+        Answer::Unreachable(line) => line,
+    }
+}
+
+fn device_rename_call(id: &str, name: &str) -> (&'static str, Value) {
+    ("webDevices.rename", json!({ "id": id, "name": name }))
+}
+
+fn device_rename_status(id: &str, answer: Answer) -> String {
+    match answer {
+        Answer::Refused(msg) => format!("rename {id}: {msg}"),
+        answer => match answer.parse::<WebDevice>("rename") {
+            Ok(d) => format!("renamed {} to {}", d.id, d.name),
+            Err(line) => line,
+        },
+    }
+}
+
 fn list_call(dir: &Path) -> (&'static str, Value) {
     ("forwards.list", json!({ "dir": dir.to_string_lossy(), "machines": true }))
 }
@@ -610,7 +672,7 @@ fn watch_call(dir: &Path) -> (&'static str, Value) {
 
 fn open(connect: &Connector, dir: &Path, after_handoff: bool) -> Result<Conn> {
     let mut conn = connect(after_handoff)?;
-    let r = conn.call("subscribe", json!({ "topics": ["inbox", "instances", "forwards", "opens", "access"] }))?;
+    let r = conn.call("subscribe", json!({ "topics": ["inbox", "instances", "forwards", "opens", "access", "web"] }))?;
     if let Some(e) = r.error {
         anyhow::bail!("subscribe: {} ({})", e.message, e.code);
     }
@@ -692,6 +754,8 @@ fn run(dir: &Path, connector: &Connector, rx: Receiver<Cmd>, utx: Sender<DaemonU
             Ok(Cmd::Done(req)) => w.set_done(req),
             Ok(Cmd::Identity(req)) => w.identity(req),
             Ok(Cmd::AccessDecide { request, answer }) => w.access_decide(&request, answer),
+            Ok(Cmd::DeviceRevoke { id, name }) => w.device_revoke(&id, &name),
+            Ok(Cmd::DeviceRename { id, name }) => w.device_rename(&id, &name),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -715,6 +779,8 @@ impl Worker<'_> {
                 self.send(DaemonUpdate::InboxChanged);
                 self.fetch_ports();
                 self.fetch_access();
+                self.fetch_devices();
+                self.fetch_pairings();
             }
             Err(e) => {
                 self.down = Some(format!("{e:#}"));
@@ -734,6 +800,8 @@ impl Worker<'_> {
         self.connected.store(false, Ordering::Release);
         self.send(DaemonUpdate::Ports(Vec::new()));
         self.send(DaemonUpdate::AccessPending(Vec::new()));
+        self.send(DaemonUpdate::WebDevices(Vec::new()));
+        self.send(DaemonUpdate::Pairings(Vec::new()));
         self.send(DaemonUpdate::Down("connection lost".into()));
         self.after_handoff = after_handoff;
         self.next_attempt = Instant::now() + self.backoff.next();
@@ -752,6 +820,8 @@ impl Worker<'_> {
             "instances.changed" => self.send(DaemonUpdate::InstancesChanged),
             "forwards.changed" => self.fetch_ports(),
             "access.changed" => self.fetch_access(),
+            "webDevices.changed" => self.fetch_devices(),
+            "webPairing.changed" => self.fetch_pairings(),
             "forwards.status" | "opens.done" | "inbox.shown" => {
                 if let Some(update) = line_update(&note.method, &note.params) {
                     self.send(update);
@@ -790,6 +860,38 @@ impl Worker<'_> {
             Ok(list) => self.send(DaemonUpdate::AccessPending(list)),
             Err(line) => self.send(DaemonUpdate::Status(line)),
         }
+    }
+
+    fn fetch_devices(&mut self) {
+        if self.conn.is_none() {
+            return;
+        }
+        let reply = self.one_shot("devices", ("webDevices.list", json!({})));
+        match web_devices(reply) {
+            Ok(list) => self.send(DaemonUpdate::WebDevices(list)),
+            Err(line) => self.send(DaemonUpdate::Status(line)),
+        }
+    }
+
+    fn fetch_pairings(&mut self) {
+        if self.conn.is_none() {
+            return;
+        }
+        let reply = self.one_shot("pairing", ("webPairing.pending", json!({})));
+        match web_pairings(reply) {
+            Ok(list) => self.send(DaemonUpdate::Pairings(list)),
+            Err(line) => self.send(DaemonUpdate::Status(line)),
+        }
+    }
+
+    fn device_revoke(&mut self, id: &str, name: &str) {
+        let reply = self.one_shot("revoke", device_revoke_call(id));
+        self.send(DaemonUpdate::Status(device_revoke_status(id, name, reply)));
+    }
+
+    fn device_rename(&mut self, id: &str, name: &str) {
+        let reply = self.one_shot("rename", device_rename_call(id, name));
+        self.send(DaemonUpdate::Status(device_rename_status(id, reply)));
     }
 
     fn access_decide(&mut self, request: &str, answer: asks::Answer) {
@@ -1076,8 +1178,73 @@ mod tests {
         let worker = DaemonWorker { tx: Some(tx), updates, connected: Arc::default(), handle: None };
         worker.apply(vec![Op::MarkRead(1)]);
         worker.cancel("web".into());
+        worker.device_revoke("D-1".into(), "iPhone".into());
+        worker.device_rename("D-1".into(), "my phone".into());
         assert_eq!(rx.try_recv().unwrap(), Cmd::Inbox(vec![Op::MarkRead(1)]));
         assert_eq!(rx.try_recv().unwrap(), Cmd::Cancel("web".into()));
+        assert_eq!(rx.try_recv().unwrap(), Cmd::DeviceRevoke { id: "D-1".into(), name: "iPhone".into() });
+        assert_eq!(rx.try_recv().unwrap(), Cmd::DeviceRename { id: "D-1".into(), name: "my phone".into() });
+        assert_eq!(device_revoke_call("D-1"), ("webDevices.revoke", json!({"id": "D-1"})));
+        assert_eq!(device_rename_call("D-1", "my phone"), ("webDevices.rename", json!({"id": "D-1", "name": "my phone"})));
+    }
+
+    #[test]
+    fn device_calls_are_accepted_by_the_api_and_answers_render() {
+        use crate::serve::api::{self, Ctx, WebPairing};
+        use crate::web_devices::devices::Devices;
+        use crate::web_devices::pairing::Pairings;
+        struct Fake {
+            devices: Arc<Devices>,
+            pairings: Pairings,
+        }
+        impl WebPairing for Fake {
+            fn devices(&self) -> &Devices {
+                &self.devices
+            }
+            fn pairings(&self) -> &Pairings {
+                &self.pairings
+            }
+            fn opened(&self, _: &str, _: &str) {}
+            fn devices_changed(&self) {}
+        }
+        let dir = std::env::temp_dir().join(format!("devsandbox-tui-web-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let devices = Arc::new(Devices::new(&dir));
+        let web = Fake { pairings: Pairings::new(devices.clone()), devices };
+        let inbox = dir.join("inbox.json");
+        let ctx = Ctx { inbox: &inbox, client: "tui", bridges: None, forwards: None, access: None, web: Some(&web), host: None };
+        let ask = |(method, params): (&str, Value)| match api::call(method, params, &ctx) {
+            Ok(v) => Answer::Ok(v),
+            Err(e) => Answer::Refused(e.message),
+        };
+
+        assert_eq!(web_devices(ask(("webDevices.list", json!({})))), Ok(Vec::new()));
+        let opened = api::call("webPairing.open", json!({"name": "iPhone · Safari", "address": "10.0.0.2"}), &ctx).unwrap();
+        let pending = web_pairings(ask(("webPairing.pending", json!({})))).unwrap();
+        assert_eq!((pending.len(), pending[0].name.as_str(), pending[0].address.as_str()), (1, "iPhone · Safari", "10.0.0.2"));
+        api::call("webPairing.decide", json!({"id": opened["id"], "code": opened["code"]}), &ctx).unwrap();
+        let listed = web_devices(ask(("webDevices.list", json!({})))).unwrap();
+        let id = listed[0].id.clone();
+        assert_eq!(listed[0].name, "iPhone · Safari");
+
+        let renamed = device_rename_status(&id, ask(device_rename_call(&id, "my phone")));
+        assert_eq!(renamed, format!("renamed {id} to my phone"));
+        let revoked = device_revoke_status(&id, "my phone", ask(device_revoke_call(&id)));
+        assert_eq!(revoked, format!("revoked {id} (my phone)"));
+        let again = device_revoke_status(&id, "my phone", ask(device_revoke_call(&id)));
+        assert_eq!(again, format!("revoke {id}: no web device `{id}`"));
+        assert_eq!(device_rename_status("D-X", ask(device_rename_call("D-X", "x"))), "rename D-X: no web device `D-X`");
+        let down = Answer::Unreachable(needs_serve("revoke", Some("down")));
+        assert_eq!(device_revoke_status(&id, "x", down), "revoke: needs devsandbox serve (down)");
+
+        let none = Ctx { web: None, ..ctx };
+        let refused = match api::call("webDevices.list", json!({}), &none) {
+            Err(e) => Answer::Refused(e.message),
+            Ok(v) => panic!("{v}"),
+        };
+        assert_eq!(web_devices(refused), Err("devices: this daemon pairs no web devices".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn port_req(instance: &str, service: Option<&str>) -> PortRequest {
