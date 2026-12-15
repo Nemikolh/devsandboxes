@@ -1602,6 +1602,37 @@ fn a_recorded_local_path_passes_only_at_its_key_and_file() {
 }
 
 #[test]
+fn a_recorded_url_passes_as_any_url_of_the_same_repo_at_its_key_and_file() {
+    let root = temp("guard-samerepo");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    git_in(&base, &["remote", "add", "origin", "https://git.example.com/o/app.git"]);
+    git_in(&base, &["config", "remote.pushDefault", "https://git.example.com/o/app.git"]);
+    std::fs::write(base.join(".gitmodules"), "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib.git\n").unwrap();
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    let net = fenced(&[]);
+
+    git_in(&base, &["remote", "set-url", "origin", "git@Git.Example.com:o/app"]);
+    assert_eq!(guarded_by(&d, &binds, &net, 3), Vec::<String>::new(), "https to ssh, `.git` dropped");
+    git_in(&base, &["remote", "set-url", "origin", "ssh://git@git.example.com/o/app/"]);
+    git_in(&base, &["config", "submodule.lib.url", "git@git.example.com:o/lib"]);
+    assert_eq!(guarded_by(&d, &binds, &net, 4), Vec::<String>::new(), "and as the recorded `.gitmodules` URL");
+    git_in(&base, &["config", "remote.origin.pushurl", "git@git.example.com:o/app"]);
+    one_set_aside(&guarded_by(&d, &binds, &net, 5), "remote.origin.pushurl = git@git.example.com:o/app");
+    git_in(&base, &["config", "remote.pushDefault", "git@git.example.com:o/app"]);
+    one_set_aside(&guarded_by(&d, &binds, &net, 6), "remote.pushdefault = git@git.example.com:o/app");
+    git_in(&base, &["config", "remote.pushDefault", "."]);
+    git_in(&base, &["remote", "set-url", "origin", "ssh://git@git.example.com:22/o/app"]);
+    one_set_aside(&guarded_by(&d, &binds, &net, 7), "remote.origin.url = ssh://git@git.example.com:22/o/app");
+    git_in(&base, &["remote", "set-url", "origin", "alice@git.example.com:o/app"]);
+    one_set_aside(&guarded_by(&d, &binds, &net, 8), "remote.origin.url = alice@git.example.com:o/app");
+    assert!(config_of(&git).contains("ssh://git@git.example.com/o/app/"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn a_gitmodules_url_resolved_into_the_work_tree_never_passes() {
     let root = temp("guard-boundsub");
     let d = data(&root);
@@ -1845,6 +1876,21 @@ fn origin_trust_is_check_6_at_remote_origin_url() {
     assert!(origin_trusted_with(&d, &base, "/srv/a.git", &net));
     assert!(!origin_trusted_with(&d, &base, "/srv/b.git", &net), "held at remote.up.url, not at origin's key");
     assert!(!origin_trusted_with(&d, &bound, &inside, &net), "recorded, but under a bound path");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn origin_trust_takes_the_recorded_repo_over_another_scheme() {
+    let root = temp("guard-origin-scheme");
+    let d = data(&root);
+    let base = root.join("base");
+    init(&base);
+    git_in(&base, &["remote", "add", "origin", "https://git.example.com/o/app.git"]);
+    record_at(&d.record, &[Bind { base: &base, worktree: None, off: false }], 1).unwrap();
+    let net = lookup::Offline::default();
+
+    assert!(origin_trusted_with(&d, &base, "git@git.example.com:o/app", &net), "https switched to ssh");
+    assert!(!origin_trusted_with(&d, &base, "git@git.example.com:o/other", &net), "another repo");
     std::fs::remove_dir_all(&root).unwrap();
 }
 

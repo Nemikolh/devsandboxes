@@ -184,7 +184,8 @@ impl Collect<'_> {
                 && submodule_name(key).is_some()
                 && self.unit_of_path(file) == self.scope.common
         };
-        self.record.keys.iter().any(|k| k.key == key && k.value.as_deref() == Some(value) && (k.file == file || gitmodules(&k.file)))
+        let same = |held: &str| held == value || key != PUSH_DEFAULT && remote_url(held).is_some_and(|h| remote_url(value) == Some(h));
+        self.record.keys.iter().any(|k| k.key == key && k.value.as_deref().is_some_and(same) && (k.file == file || gitmodules(&k.file)))
     }
 
     fn values(&mut self, view: &View, entries: &[(PathBuf, Entry)], names: &BTreeSet<String>, held: &Held) {
@@ -401,6 +402,55 @@ fn local(value: &str) -> bool {
     }
 }
 
+fn remote_url(value: &str) -> Option<(Option<&str>, String, &str)> {
+    if value.contains(['%', '?', '#', '\\', '[']) {
+        return None;
+    }
+    let scheme = value.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))).unwrap_or(value.len());
+    let rest = &value[scheme..];
+    if rest.starts_with("::") {
+        return None;
+    }
+    let (ssh, authority, path) = match rest.strip_prefix("://") {
+        Some(after) => {
+            let ssh = match value[..scheme].to_ascii_lowercase().as_str() {
+                "https" => false,
+                "ssh" => true,
+                _ => return None,
+            };
+            let (authority, path) = after.split_once('/')?;
+            (ssh, authority, path)
+        }
+        None if local(value) => return None,
+        None => {
+            let (authority, path) = value.split_once(':')?;
+            (true, authority, path)
+        }
+    };
+    let (user, host) = match authority.rsplit_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, authority),
+    };
+    let user = match user {
+        _ if !ssh => None,
+        Some("git") => None,
+        user => Some(user.unwrap_or_default()),
+    };
+    if host.is_empty() || host.contains(':') {
+        return None;
+    }
+    let path = path.trim_start_matches('/').trim_end_matches('/');
+    let path = match path.strip_suffix(".git") {
+        Some(p) if p.ends_with('/') => return None,
+        Some(p) => p,
+        None => path,
+    };
+    if path.is_empty() {
+        return None;
+    }
+    Some((user, host.to_ascii_lowercase(), path))
+}
+
 fn default_remote_url(entries: &[(PathBuf, Entry)], branch: Option<&str>) -> Option<String> {
     let of_branch = branch.and_then(|b| {
         let set = |e: &&(PathBuf, Entry)| e.1.section == "branch" && e.1.subsection.as_deref() == Some(b) && e.1.key == "remote";
@@ -497,6 +547,71 @@ mod tests {
         let one = entries("[remote \"up\"]\nurl = /u\n");
         assert_eq!(default_remote_url(&one, None).as_deref(), Some("/u"));
         assert_eq!(default_remote_url(&entries("[core]\nbare = false\n"), None), None);
+    }
+
+    #[test]
+    fn same_repo_urls_normalize_alike_and_local_paths_not_at_all() {
+        let same = |a: &str, b: &str| remote_url(a).is_some_and(|x| remote_url(b) == Some(x));
+        for (a, b) in [
+            ("https://host/o/r.git", "git@host:o/r"),
+            ("https://host/o/r.git", "ssh://git@host/o/r"),
+            ("https://host/o/r", "https://host/o/r.git/"),
+            ("https://u:p@HOST/o/r", "ssh://git@host/o/r.git"),
+            ("alice@host:o/r", "ssh://alice@Host/o/r/"),
+            ("@host:o/r", "host:o/r"),
+        ] {
+            assert!(same(a, b), "{a} {b}");
+        }
+        for (a, b) in [
+            ("https://host/o/r", "https://other/o/r"),
+            ("https://host/o/r", "https://host/o/x"),
+            ("https://host/o/r", "https://host/O/R"),
+            ("alice@host:o/r", "bob@host:o/r"),
+            ("git@host:o/r", "host:o/r"),
+            ("https://host/o/r", "ssh://host/o/r"),
+            ("alice@host:o/r", "https://host/o/r"),
+            ("ssh://alice@host/o/r", "git@host:o/r"),
+            ("https://host/o/r.git.git", "https://host/o/r"),
+            ("https://git.example.com/o/app", "https://evil.invalid#@git.example.com/o/app"),
+            ("https://git.example.com/o/app", "ssh://evil.invalid%2F@git.example.com/o/app"),
+            ("https://host/o/r", "https://host/o/r/.git"),
+            ("file:///srv/o/r", "/srv/o/r"),
+            ("./host:o/r", "host:o/r"),
+        ] {
+            assert!(!same(a, b), "{a} {b}");
+        }
+        for value in [
+            "/srv/o/r.git",
+            "/srv/o/r",
+            "file:///srv/o/r.git",
+            "./a:b",
+            "a/b:c",
+            "ext::ssh host o/r",
+            "x::host:o/r",
+            "ftp://host/o/r",
+            "http://host/o/r",
+            "git://host/o/r",
+            "https://host",
+            "https://host/",
+            "https://host:x/o/r",
+            "https://host:443/o/r",
+            "ssh://host:22/o/r",
+            "ssh://git@host:2222/o/r",
+            "https://host:/o/r",
+            "[::1]:o/r",
+            "[git@host:2222]:o/r",
+            "ssh://[::1]/o/r",
+            ":o/r",
+            "https://evil.invalid#@git.example.com/o/app",
+            "https://evil.invalid?@git.example.com/o/app",
+            "ssh://evil.invalid%2F@git.example.com/o/app",
+            "host:o\\r",
+            "https://host/.git",
+            "https://host/o/.git",
+        ] {
+            assert_eq!(remote_url(value), None, "{value}");
+        }
+        assert!(remote_url("a:b").is_some(), "scp-like: the colon comes before any slash");
     }
 
     #[test]

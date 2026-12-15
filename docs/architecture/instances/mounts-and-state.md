@@ -391,11 +391,13 @@ origin (`run`'s start point, `rm`'s prune) is `fetch_trusted_origin`
   instance's); or when `checks::origin_passes` passes it at
   `remote.origin.url` in the common dir's `config`, check 6's own
   `Collect::verdict` over a scope of the record's bases: the record holds
-  it there, or it is a GitHub URL whose repo is a home or in a home's fork
-  network. The fence and binds are the instance's
-  (`Fetcher::of_instance`); at `run`, those check 6 takes there: every
-  fenced folder's recorded fence and the binds of `folder` and each
-  `folders` entry. A clone's seed passes its checkout's recorded fence and
+  it there, as that check compares it (a held URL also passes as another
+  `https://`, `ssh://` or scp-like URL of the same host, path and ssh
+  user, so a switch between https and ssh passes), or it is a GitHub URL
+  whose repo is a home or in a home's fork network. The fence and binds
+  are the instance's (`Fetcher::of_instance`); at `run`, those check 6
+  takes there: every fenced folder's recorded fence and the binds of
+  `folder` and each `folders` entry. A clone's seed passes its checkout's recorded fence and
   no bind. A clone's first record, taken again whenever a seed's own
   rename places the clone, holds the URLs it was seeded with, so its
   seeded origin passes.
@@ -605,9 +607,22 @@ follow, best effort: an error is a warning, never a failed command.
   counts for the same `submodule.<name>.url` key in the superproject's
   config), and never when it resolves under a bound path
   (`Collect::bound`: a local path or `file://` URL, a relative one against
-  each bound work tree, lexically or once canonical), told then.
+  each bound work tree, lexically or once canonical), told then. "Holds
+  it" (`Collect::held_at`) compares the raw values, or both reduced by
+  `remote_url` when both are remote URLs over an encrypted transport
+  (`https://`, `ssh://`, or scp-like `[user@]host:path`, git's rule: a
+  colon before any `/`) to the host lowercased, the path without leading
+  or trailing `/` and one trailing `.git`, and for ssh the user: `git`
+  counts as https's none (https userinfo is a credential, dropped), no
+  user as one of its own, since ssh then logs in as `~/.ssh/config`'s or
+  the local one. So `https://host/o/r.git` held passes as
+  `git@host:o/r`, never as `host:o/r` or `alice@host:o/r`. A value with
+  an explicit port, a `%`, `?`, `#`, `\` or `[`, a path ending in
+  `/.git`, a local path, a `file://`, `http://` or `git://` URL, a
+  `<transport>::` URL or anything else matches only exactly; the record
+  keeps the raw values.
   `remote.pushDefault` passes only as `.`, a configured remote's name, or
-  the value the record holds at that key and file (not under a bound
+  the exact value the record holds at that key and file (not under a bound
   path), as `host_git`'s class (c) passes it. Findings too, unless the
   record holds them with their value: a remote whose URL list is empty
   (no `url`, or emptied by a `url =` reset), told as `remote.<name>.url`;

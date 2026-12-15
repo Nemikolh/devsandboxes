@@ -63,15 +63,18 @@ file". A user switching `https://host/o/r.git` to `git@host:o/r` (or
 back), or dropping `.git` or a trailing `/`, is the same repo and must
 pass.
 
-- One normalizer in `git_guard::checks::urls`: for remote URLs only
-  (`https://`, `http://`, `ssh://`, `git://`, scp-like `[user@]host:path`),
-  reduce to `(host lowercased, path without leading `/`, trailing `/` and
-  `.git`)`; ignore scheme, user and default ports. Local paths, `file://`
-  and anything unparsable aren't normalized (exact match only, as now).
-- Use it wherever a value is matched against the record's value at the
-  same key and file (`record::Checkout::holds_key` or its callers in
-  check 6), not for host_git's class (c) refusals unless they share that
-  path. A URL under a bound path never passes, as now.
+- One normalizer in `git_guard::checks::urls` (`remote_url`): for remote
+  URLs over an encrypted transport only (`https://`, `ssh://`, scp-like
+  `[user@]host:path`), reduce to (ssh user, `git` counting as https's
+  none and no user as its own, host lowercased, path without leading or
+  trailing `/` and one trailing `.git`); https userinfo and the scheme are dropped. It fails closed:
+  `http://`, `git://`, an explicit port, a `%`, `?`, `#`, `\` or `[`
+  anywhere, a path ending in `/.git`, local paths, `file://` and anything
+  unparsable aren't normalized (exact match only, as now).
+- Use it where check 6 matches a value against the record's value at the
+  same key and file (`Collect::held_at`), except `remote.pushDefault`,
+  which stays exact as host_git's class (c) compares it. A URL under a
+  bound path never passes, as now.
 - GitHub renames already pass through the fork-network lookup; leave it.
 - Tests: table test of the normalizer (equal pairs and unequal ones: other
   host, other path, `file://` vs path, a local path vs scp-like); one

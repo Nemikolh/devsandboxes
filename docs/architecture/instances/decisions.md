@@ -302,10 +302,31 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   counts only as the first record resolved it: the sandbox commits
   `.gitmodules`. Rejected: any held value under any key (a recorded local
   fetch path became a push URL).
+- Why a scheme switch isn't a finding: on a forge `https://host/o/r.git`,
+  `git@host:o/r` and `ssh://git@host/o/r/` lead to the same repo, and
+  users switch between them (`gh` prefers ssh, a credential helper
+  https), so a held URL passes at its key and file as any remote URL with
+  the same host, path and ssh user (`checks::urls::remote_url`). On a
+  plain sshd host a home-relative scp path and an absolute one can
+  differ; accepted, since it is the same host and user. Only the
+  comparison is loosened, and it fails closed: whatever could connect
+  elsewhere than it reads matches exactly (an explicit port overrides
+  `~/.ssh/config`; `%` is decoded and `?`/`#` end curl's authority before
+  the host is read, so `https://evil.invalid#@host/o/r` reaches
+  `evil.invalid`; `[` and `\` have their own parsing); an ssh user other
+  than `git`, no user included, is part of the identity (another user is
+  another account's keys and home, and with none ssh logs in as
+  `~/.ssh/config`'s or the local one); local paths and `file://` stay
+  exact (their bytes are where they lead); the record keeps raw values; a
+  URL is still held only at its key. Rejected: normalizing paths
+  (`file://` vs a path, `..`), which the bound-path rule judges by where
+  they resolve;
+  normalizing `http://` and `git://` (a sandbox could switch a held
+  `https://` origin to plaintext for the host's fetch).
 - Why `remote.pushDefault` passes only as a remote's name, `.` or as
-  recorded: `host_git` refuses any other value with no set-aside item to
-  keep, so a URL the guard would pass by its network is set aside instead,
-  and the two never disagree.
+  recorded, exactly: `host_git` refuses any other value with no set-aside
+  item to keep, so a URL the guard would pass by its network or by a
+  scheme switch is set aside instead, and the two never disagree.
 - Why file events, not the daemon's host poll: the poll's 5 s (60 s with
   a live event stream) is slower than the `git status` a user runs right
   after a sandbox wrote; inotify (kqueue on macOS) on what the last pass
