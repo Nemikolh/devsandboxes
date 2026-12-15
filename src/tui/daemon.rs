@@ -621,14 +621,14 @@ fn pairing_outcome(name: &str, r: Response) -> PairingOutcome {
 
 fn web_power_call(power: WebPower) -> (&'static str, Value) {
     match power {
-        WebPower::Start => ("web.start", json!({})),
+        WebPower::Start(reach) => ("web.start", json!({ "reach": reach.as_str() })),
         WebPower::Stop => ("web.stop", json!({})),
     }
 }
 
 fn web_power_outcome(power: WebPower, answer: Answer) -> Result<(WebStatus, String), String> {
     let (verb, done) = match power {
-        WebPower::Start => ("web start", "started the web dashboard"),
+        WebPower::Start(_) => ("web start", "started the web dashboard"),
         WebPower::Stop => ("web stop", "stopped the web dashboard"),
     };
     let status = match answer {
@@ -1405,13 +1405,14 @@ mod tests {
 
     #[test]
     fn web_start_and_stop_queue_and_reach_the_api() {
+        use crate::daemon_config::WebReach;
         use crate::serve::api::{self, Ctx, WebServing};
-        struct Fake(std::sync::Mutex<Vec<(Option<u16>, Option<crate::daemon_config::WebReach>)>>);
+        struct Fake(std::sync::Mutex<Vec<(Option<u16>, Option<WebReach>)>>);
         impl WebServing for Fake {
             fn status(&self) -> WebStatus {
                 web_status(false)
             }
-            fn start(&self, port: Option<u16>, reach: Option<crate::daemon_config::WebReach>) -> anyhow::Result<WebStatus> {
+            fn start(&self, port: Option<u16>, reach: Option<WebReach>) -> anyhow::Result<WebStatus> {
                 self.0.lock().unwrap().push((port, reach));
                 Ok(web_status(true))
             }
@@ -1422,9 +1423,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (_utx, updates) = mpsc::channel();
         let worker = DaemonWorker { tx: Some(tx), updates, connected: Arc::default(), handle: None };
-        worker.web(WebPower::Start);
+        let start = WebPower::Start(WebReach::Network);
+        worker.web(start);
         worker.web(WebPower::Stop);
-        assert_eq!(rx.try_recv().unwrap(), Cmd::Web(WebPower::Start));
+        assert_eq!(rx.try_recv().unwrap(), Cmd::Web(start));
         assert_eq!(rx.try_recv().unwrap(), Cmd::Web(WebPower::Stop));
 
         let fake = Fake(Default::default());
@@ -1434,10 +1436,13 @@ mod tests {
             Ok(v) => Answer::Ok(v),
             Err(e) => Answer::Refused(e.message),
         };
-        assert_eq!(web_power_call(WebPower::Start), ("web.start", json!({})));
-        let started = web_power_outcome(WebPower::Start, ask(web_power_call(WebPower::Start)));
+        assert_eq!(web_power_call(start), ("web.start", json!({"reach": "network"})));
+        let started = web_power_outcome(start, ask(web_power_call(start)));
         assert_eq!(started, Ok((web_status(true), "started the web dashboard".into())));
-        assert_eq!(*fake.0.lock().unwrap(), [(None, None)], "no port or reach: the daemon's config decides");
+        let machine = WebPower::Start(WebReach::Machine);
+        assert_eq!(web_power_outcome(machine, ask(web_power_call(machine))), started);
+        let sent = [(None, Some(WebReach::Network)), (None, Some(WebReach::Machine))];
+        assert_eq!(*fake.0.lock().unwrap(), sent, "the reach picked, no port: the daemon's config decides");
         let stopped = web_power_outcome(WebPower::Stop, ask(web_power_call(WebPower::Stop)));
         assert_eq!(stopped, Ok((web_status(false), "stopped the web dashboard".into())));
         assert_eq!(web_status_reply(ask(("web.status", json!({})))), Ok(web_status(false)));
@@ -1447,7 +1452,7 @@ mod tests {
             Err(e) => Answer::Refused(e.message),
             Ok(v) => panic!("{v}"),
         };
-        assert_eq!(web_power_outcome(WebPower::Start, refused), Err("web start: this daemon runs no web server".into()));
+        assert_eq!(web_power_outcome(start, refused), Err("web start: this daemon runs no web server".into()));
         let down = Answer::Unreachable(needs_serve("web", Some("down")));
         assert_eq!(web_power_outcome(WebPower::Stop, down), Err("web: needs devsandbox serve (down)".into()));
     }

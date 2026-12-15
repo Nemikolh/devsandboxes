@@ -16,12 +16,14 @@
 //! daemon ([`App::pairings_lost`]) empties the list without saying requests
 //! ended and keeps the put-off ones put off for after the reconnect.
 //!
-//! Above them, the web server the daemon runs: `s` starts it, `S` stops it
-//! after a y/n (it cuts off every browser), its network address goes to a
-//! QR code. Its status comes whole, as `web.status` and `web.changed` carry
-//! it, through [`App::set_web_server`], with whether the daemon is a boot
-//! service (the worker reads that, a file check); a lost daemon clears it
-//! ([`App::web_server_lost`]).
+//! Above them, the web server the daemon runs: `s` (off) and `e` open a
+//! picker of where it is reached (`web.status`'s choices, an unavailable
+//! one greyed with why), `network` and a switch while on asking first,
+//! `S` stops it after a y/n (it cuts off every browser), its network
+//! address goes to a QR code. Its status comes whole, as `web.status` and
+//! `web.changed` carry it, through [`App::set_web_server`], with whether
+//! the daemon is a boot service (the worker reads that, a file check); a
+//! lost daemon clears it ([`App::web_server_lost`]).
 //!
 //! I/O-free: the lists come in through [`App::set_web_devices`] and
 //! [`App::set_pairings`], a revoke goes out through
@@ -32,7 +34,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent};
 
-use crate::serve::api::{PairingRequest, WebDevice, WebStatus};
+use crate::daemon_config::WebReach;
+use crate::serve::api::{PairingRequest, WebDevice, WebReachChoice, WebStatus};
 use crate::tui::prompt::Prompt;
 
 use super::access::ANSWER_GUARD;
@@ -62,7 +65,7 @@ pub enum PairingOutcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebPower {
-    Start,
+    Start(WebReach),
     Stop,
 }
 
@@ -75,6 +78,45 @@ pub fn network_url(urls: &[String]) -> Option<&str> {
         host.parse::<std::net::SocketAddr>().is_ok_and(|at| at.ip().is_loopback())
     };
     urls.iter().map(String::as_str).find(|url| !loopback(url))
+}
+
+fn reach_label(reach: &str) -> Option<&'static str> {
+    match reach.parse::<WebReach>().ok()? {
+        WebReach::Machine => Some("this machine only"),
+        WebReach::Network => Some("plain HTTP on your network"),
+    }
+}
+
+fn reach_picker(s: &WebStatus, keep: Option<&str>) -> ConfirmModal {
+    let running = s.enabled.then(|| s.reach.clone());
+    let at = |reach: &str| s.choices.iter().position(|c| c.reach == reach);
+    let cursor = keep.and_then(at).or_else(|| at(&s.reach)).unwrap_or(0);
+    let question = match &running {
+        Some(reach) => format!("Reach the web dashboard (on {reach} now) from:"),
+        None => "Start the web dashboard, reached from:".to_string(),
+    };
+    let body = reach_lines(&s.choices, running.as_deref(), cursor);
+    ConfirmModal::new(question, body, Confirmed::WebReach { choices: s.choices.clone(), running, cursor })
+}
+
+pub(super) fn reach_lines(choices: &[WebReachChoice], running: Option<&str>, cursor: usize) -> Vec<String> {
+    let width = choices.iter().map(|c| c.reach.chars().count()).max().unwrap_or(0);
+    choices
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mark = if i == cursor { '›' } else { ' ' };
+            let address = c.address.as_deref().unwrap_or("no address now");
+            let mut line = format!("{mark} {:<width$}  {address}", c.reach);
+            if !c.available {
+                line.push_str(&format!(" · {}", c.why.as_deref().unwrap_or("not available now")));
+            }
+            if Some(c.reach.as_str()) == running {
+                line.push_str(" (current)");
+            }
+            line
+        })
+        .collect()
 }
 
 pub struct PairingModal {
@@ -112,11 +154,45 @@ impl App {
         self.web_server = status;
         self.web_boot_start = boot_start;
         self.follow_web_qr();
+        self.follow_web_reach();
     }
 
     pub fn web_server_lost(&mut self) {
         self.web_server = None;
         self.follow_web_qr();
+        if let Modal::Confirm(view) = &self.modal
+            && matches!(view.action, Confirmed::WebReach { .. } | Confirmed::WebStart { .. })
+        {
+            self.modal = Modal::None;
+            self.open_access();
+        }
+    }
+
+    fn web_running(&self) -> Option<String> {
+        self.web_server.as_ref().filter(|s| s.enabled).map(|s| s.reach.clone())
+    }
+
+    fn follow_web_reach(&mut self) {
+        let Modal::Confirm(view) = &self.modal else { return };
+        let stale = match &view.action {
+            Confirmed::WebReach { choices, cursor, .. } => {
+                let keep = choices.get(*cursor).map(|c| c.reach.clone());
+                match self.web_server.as_ref().filter(|s| !s.choices.is_empty()) {
+                    Some(s) => {
+                        self.modal = Modal::Confirm(reach_picker(s, keep.as_deref()));
+                        return;
+                    }
+                    None => true,
+                }
+            }
+            Confirmed::WebStart { running, .. } => *running != self.web_running(),
+            _ => return,
+        };
+        if stale {
+            self.modal = Modal::None;
+            self.status = Some("the web dashboard changed: pick again".into());
+            self.open_access();
+        }
     }
 
     fn follow_web_qr(&mut self) {
@@ -144,11 +220,57 @@ impl App {
 
     pub(super) fn start_web_server(&mut self) {
         if self.web_server.as_ref().is_some_and(|s| s.enabled) {
-            self.status = Some("the web dashboard is on already: S stops it".into());
+            self.status = Some("the web dashboard is on already: e changes where it's reached, S stops it".into());
             return;
         }
-        self.status = Some("starting the web dashboard…".into());
-        self.pending_web = Some(WebPower::Start);
+        self.pick_web_reach();
+    }
+
+    pub(super) fn pick_web_reach(&mut self) {
+        let Some(s) = self.web_server.as_ref().filter(|s| !s.choices.is_empty()) else {
+            self.status = Some("the web dashboard's status isn't known yet".into());
+            return;
+        };
+        self.modal = Modal::Confirm(reach_picker(s, None));
+    }
+
+    pub(super) fn web_reach_picked(&mut self, choice: WebReachChoice) {
+        let reach = match choice.reach.parse::<WebReach>() {
+            Ok(reach) => reach,
+            Err(e) => {
+                self.status = Some(format!("web start: {e}"));
+                return;
+            }
+        };
+        let running = self.web_running();
+        if running.as_deref() == Some(reach.as_str()) {
+            self.status = Some(format!("the web dashboard is reached from {reach} already"));
+            return;
+        }
+        let mut body: Vec<String> = choice.address.iter().map(|a| format!("  {a}")).collect();
+        let bare = body.len();
+        if running.is_some() {
+            body.push("  The server restarts, and devices pair again on the new address".into());
+            body.push("  (cookies are per host name); old entries stay listed until revoked.".into());
+        }
+        if reach == WebReach::Network {
+            body.push("  Plain HTTP: anyone who can watch the network can take a paired".into());
+            body.push("  device's session, terminals included.".into());
+        }
+        if body.len() == bare {
+            self.web_start_confirmed(reach);
+            return;
+        }
+        let question = match running {
+            Some(_) => format!("Switch the web dashboard to {reach}?"),
+            None => format!("Start the web dashboard on {reach}?"),
+        };
+        self.modal = Modal::Confirm(ConfirmModal::new(question, body, Confirmed::WebStart { reach, running }));
+    }
+
+    pub(super) fn web_start_confirmed(&mut self, reach: WebReach) {
+        self.status = Some(format!("starting the web dashboard on {reach}…"));
+        self.pending_web = Some(WebPower::Start(reach));
     }
 
     pub(super) fn stop_web_server(&mut self) {
@@ -178,9 +300,11 @@ impl App {
         let Some(s) = &self.web_server else { return Vec::new() };
         let network = network_url(&s.urls);
         if !s.enabled {
-            let start = match (network, s.urls.first()) {
-                (Some(url), _) => format!("off · s starts the web dashboard on {url} (plain HTTP on your network)"),
-                (None, Some(url)) => format!("off · s starts the web dashboard on {url} (this machine only)"),
+            let address = s.choices.iter().find(|c| c.reach == s.reach).and_then(|c| c.address.as_deref());
+            let start = match (address, reach_label(&s.reach)) {
+                (Some(address), Some(label)) => format!("off · s starts the web dashboard on {address} ({label})"),
+                (Some(address), None) => format!("off · s starts the web dashboard on {address}"),
+                (None, Some(label)) => format!("off · s starts the web dashboard ({label}, no address now)"),
                 (None, None) => "off · s starts the web dashboard".to_string(),
             };
             return std::iter::once(start).chain(s.error.iter().map(|e| format!("last run failed: {e}"))).collect();
@@ -192,7 +316,13 @@ impl App {
         };
         let mut lines = vec![format!("{state} · S stops it")];
         for url in &s.urls {
-            let reach = if Some(url.as_str()) == network { "your network, plain HTTP" } else { "this machine" };
+            let reach = if Some(url.as_str()) != network {
+                "this machine"
+            } else if s.reach == WebReach::Network.as_str() {
+                "your network, plain HTTP"
+            } else {
+                s.reach.as_str()
+            };
             lines.push(format!("{url}  {reach}"));
         }
         if !self.web_boot_start {
@@ -414,7 +544,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::network_url;
-    use crate::serve::api::{PairingRequest, WebDevice, WebStatus};
+    use crate::daemon_config::WebReach;
+    use crate::serve::api::{PairingRequest, WebDevice, WebReachChoice, WebStatus};
     use crate::tui::app::test_support::*;
     use crate::tui::app::*;
     use crate::tui::prompt::PromptAction;
@@ -800,10 +931,31 @@ mod tests {
             pid: running.then_some(42),
             port: 7690,
             reach: "network".into(),
-            choices: Vec::new(),
+            choices: vec![
+                choice("machine", Some("http://127.0.0.1:7690/"), None),
+                choice("network", Some("http://192.168.1.23:7690/"), None),
+            ],
             urls: vec!["http://127.0.0.1:7690/".into(), "http://192.168.1.23:7690/".into()],
             error: error.map(String::from),
             restarts: if error.is_some() { 3 } else { 0 },
+        }
+    }
+
+    fn choice(reach: &str, address: Option<&str>, why: Option<&str>) -> WebReachChoice {
+        WebReachChoice { reach: reach.into(), available: why.is_none(), why: why.map(String::from), address: address.map(String::from) }
+    }
+
+    fn picker(app: &App) -> &ConfirmModal {
+        match &app.modal {
+            Modal::Confirm(view) if view.keys_hint() == "↑↓ move · enter choose · esc cancel" => view,
+            _ => panic!("no reach picker"),
+        }
+    }
+
+    fn confirm(app: &App) -> &ConfirmModal {
+        match &app.modal {
+            Modal::Confirm(view) if view.keys_hint() == "y/enter yes · n/esc no" => view,
+            _ => panic!("no y/n"),
         }
     }
 
@@ -815,18 +967,201 @@ mod tests {
     }
 
     #[test]
-    fn s_starts_the_server_unless_it_is_on() {
+    fn s_while_off_and_e_open_the_reach_picker_on_the_current_reach() {
         let mut app = on_devices(web(false, false, None));
         app.on_key(key(KeyCode::Char('s')));
-        assert_eq!(app.take_pending_web(), Some(WebPower::Start));
-        assert_eq!(app.status.as_deref(), Some("starting the web dashboard…"));
-        assert_eq!(app.take_pending_web(), None, "taken once");
-        assert!(matches!(app.modal, Modal::None), "no confirm to start");
+        let view = picker(&app);
+        assert_eq!(view.question, "Start the web dashboard, reached from:");
+        assert_eq!(view.body, ["  machine  http://127.0.0.1:7690/", "› network  http://192.168.1.23:7690/"]);
+        assert_eq!(view.choices(), "[enter] choose  [esc] cancel");
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.take_pending_web(), None);
+
+        let mut machine = web(false, false, None);
+        machine.reach = "machine".into();
+        app.set_web_server(Some(machine), true);
+        app.on_key(key(KeyCode::Char('e')));
+        assert_eq!(picker(&app).body[0], "› machine  http://127.0.0.1:7690/");
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(picker(&app).body[1], "› network  http://192.168.1.23:7690/");
+        app.on_key(key(KeyCode::Char('q')));
+        assert!(matches!(app.modal, Modal::None));
 
         let mut app = on_devices(web(true, true, None));
         app.on_key(key(KeyCode::Char('s')));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.status.as_deref(), Some("the web dashboard is on already: e changes where it's reached, S stops it"));
+        app.on_key(key(KeyCode::Char('e')));
+        let view = picker(&app);
+        assert_eq!(view.question, "Reach the web dashboard (on network now) from:");
+        assert_eq!(view.body[1], "› network  http://192.168.1.23:7690/ (current)");
+
+        let mut app = new_app();
+        app.on_key(key(KeyCode::Char('6')));
+        app.on_key(key(KeyCode::Char('e')));
+        assert!(matches!(app.modal, Modal::None), "not a config view");
+        assert_eq!(app.status.as_deref(), Some("the web dashboard's status isn't known yet"));
+    }
+
+    #[test]
+    fn an_unavailable_reach_is_greyed_and_refused_with_its_why() {
+        let mut status = web(false, false, None);
+        status.choices.push(choice("tailscale", None, Some("Tailscale isn't connected")));
+        let mut app = on_devices(status);
+        app.on_key(key(KeyCode::Char('s')));
+        app.on_key(key(KeyCode::Down));
+        let view = picker(&app);
+        assert_eq!(view.body[2], "› tailscale  no address now · Tailscale isn't connected");
+        assert_eq!((view.dimmed(1), view.dimmed(2)), (false, true));
+        app.on_key(key(KeyCode::Enter));
         assert_eq!(app.take_pending_web(), None);
-        assert_eq!(app.status.as_deref(), Some("the web dashboard is on already: S stops it"));
+        assert_eq!(app.status.as_deref(), Some("tailscale: Tailscale isn't connected"));
+        assert!(matches!(app.modal, Modal::Confirm(_)), "the picker stays");
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.status, None);
+        assert_eq!(picker(&app).body[0], "› machine    http://127.0.0.1:7690/", "wraps around, aligned");
+    }
+
+    #[test]
+    fn machine_while_off_starts_at_once() {
+        let mut app = on_devices(web(false, false, None));
+        app.on_key(key(KeyCode::Char('s')));
+        app.on_key(key(KeyCode::Up));
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Modal::None), "no confirm");
+        assert_eq!(app.take_pending_web(), Some(WebPower::Start(WebReach::Machine)));
+        assert_eq!(app.status.as_deref(), Some("starting the web dashboard on machine…"));
+        assert_eq!(app.take_pending_web(), None, "taken once");
+    }
+
+    #[test]
+    fn network_confirms_plain_http_first() {
+        let mut app = on_devices(web(false, false, None));
+        app.on_key(key(KeyCode::Char('s')));
+        app.on_key(key(KeyCode::Enter));
+        let view = confirm(&app);
+        assert_eq!(view.question, "Start the web dashboard on network?");
+        assert_eq!(
+            view.body,
+            [
+                "  http://192.168.1.23:7690/",
+                "  Plain HTTP: anyone who can watch the network can take a paired",
+                "  device's session, terminals included.",
+            ]
+        );
+        app.on_key(key(KeyCode::Char('n')));
+        assert_eq!(app.take_pending_web(), None);
+
+        app.on_key(key(KeyCode::Char('s')));
+        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.take_pending_web(), Some(WebPower::Start(WebReach::Network)));
+        assert_eq!(app.status.as_deref(), Some("starting the web dashboard on network…"));
+    }
+
+    #[test]
+    fn switching_while_on_warns_devices_pair_again() {
+        let mut app = on_devices(web(true, true, None));
+        app.on_key(key(KeyCode::Char('e')));
+        app.on_key(key(KeyCode::Char('k')));
+        app.on_key(key(KeyCode::Enter));
+        let view = confirm(&app);
+        assert_eq!(view.question, "Switch the web dashboard to machine?");
+        assert_eq!(
+            view.body,
+            [
+                "  http://127.0.0.1:7690/",
+                "  The server restarts, and devices pair again on the new address",
+                "  (cookies are per host name); old entries stay listed until revoked.",
+            ]
+        );
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.take_pending_web(), None);
+        app.on_key(key(KeyCode::Char('e')));
+        app.on_key(key(KeyCode::Char('k')));
+        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.take_pending_web(), Some(WebPower::Start(WebReach::Machine)));
+
+        let mut on_machine = web(true, true, None);
+        on_machine.reach = "machine".into();
+        on_machine.urls.truncate(1);
+        app.set_web_server(Some(on_machine), true);
+        app.on_key(key(KeyCode::Char('e')));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Enter));
+        let view = confirm(&app);
+        assert_eq!(view.question, "Switch the web dashboard to network?");
+        assert_eq!(view.body.len(), 5, "one confirm, both warnings: {:?}", view.body);
+        assert!(view.body[1].contains("pair again") && view.body[3].contains("Plain HTTP"), "{:?}", view.body);
+    }
+
+    #[test]
+    fn an_open_picker_follows_the_status_and_closes_with_the_daemon() {
+        let mut app = on_devices(web(false, false, None));
+        app.on_key(key(KeyCode::Char('s')));
+        app.on_key(key(KeyCode::Up));
+        let mut status = web(false, false, None);
+        status.choices[0] = choice("machine", Some("http://127.0.0.1:7690/"), Some("port 7690 is taken"));
+        status.choices.insert(0, choice("tailscale", Some("https://mac.tail1.ts.net:7690/"), None));
+        app.set_web_server(Some(status), true);
+        let view = picker(&app);
+        assert_eq!(view.body[1], "› machine    http://127.0.0.1:7690/ · port 7690 is taken", "cursor kept on machine");
+        assert!(view.dimmed(1));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.take_pending_web(), None, "now unavailable: refused");
+        assert_eq!(app.status.as_deref(), Some("machine: port 7690 is taken"));
+
+        let mut gone = web(true, true, None);
+        gone.choices[0] = choice("tailscale", Some("https://mac.tail1.ts.net:7690/"), None);
+        app.set_web_server(Some(gone), true);
+        let view = picker(&app);
+        assert_eq!(view.question, "Reach the web dashboard (on network now) from:");
+        assert_eq!(view.body, ["  tailscale  https://mac.tail1.ts.net:7690/", "› network    http://192.168.1.23:7690/ (current)"], "machine gone: on the status's reach");
+
+        app.web_server_lost();
+        assert!(matches!(app.modal, Modal::None));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.take_pending_web(), None);
+    }
+
+    #[test]
+    fn a_start_confirm_whose_premise_changed_closes() {
+        let mut app = on_devices(web(false, false, None));
+        app.on_key(key(KeyCode::Char('s')));
+        app.on_key(key(KeyCode::Enter));
+        confirm(&app);
+        app.set_web_server(Some(web(false, false, Some("exited with status 1"))), true);
+        confirm(&app);
+
+        let mut elsewhere = web(true, true, None);
+        elsewhere.reach = "machine".into();
+        app.set_web_server(Some(elsewhere), true);
+        assert!(matches!(app.modal, Modal::None), "started elsewhere: no re-pair warning was shown");
+        assert_eq!(app.status.as_deref(), Some("the web dashboard changed: pick again"));
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.take_pending_web(), None);
+
+        app.on_key(key(KeyCode::Char('e')));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Enter));
+        assert!(confirm(&app).question.starts_with("Switch"));
+        app.web_server_lost();
+        assert!(matches!(app.modal, Modal::None));
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.take_pending_web(), None);
+    }
+
+    #[test]
+    fn the_running_reach_picked_again_changes_nothing() {
+        let mut app = on_devices(web(true, true, None));
+        app.on_key(key(KeyCode::Char('e')));
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.take_pending_web(), None);
+        assert_eq!(app.status.as_deref(), Some("the web dashboard is reached from network already"));
     }
 
     #[test]
@@ -870,8 +1205,13 @@ mod tests {
         );
         assert_eq!(app.web_qr_url(), None, "no QR code while off");
 
+        let mut no_lan = web(false, false, None);
+        no_lan.choices[1].address = None;
+        app.set_web_server(Some(no_lan), true);
+        assert_eq!(app.web_server_lines(), ["off · s starts the web dashboard (plain HTTP on your network, no address now)"]);
+
         let mut failed = web(false, false, Some("cannot listen on 0.0.0.0 port 7690"));
-        failed.urls.truncate(1);
+        failed.reach = "machine".into();
         app.set_web_server(Some(failed), true);
         assert_eq!(
             app.web_server_lines(),

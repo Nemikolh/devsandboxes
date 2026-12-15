@@ -2414,7 +2414,7 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
             }
             Tab::Machines => "q quit · tab switch · ↑↓ select · a agent on/off · : cmd · ? help".to_string(),
             Tab::Devices => {
-                "q quit · tab switch · ↑↓ select · s start web · S stop web · c QR code · enter pair (request) · r rename · d revoke/deny · : cmd · ? help"
+                "q quit · tab switch · ↑↓ select · s start web · e web reach · S stop web · c QR code · enter pair (request) · r rename · d revoke/deny · : cmd · ? help"
                     .to_string()
             }
             Tab::Inbox => match app.inbox.focus {
@@ -2624,7 +2624,10 @@ fn draw_confirm_modal(frame: &mut Frame, view: &ConfirmModal) {
         return;
     }
     let mut lines = vec![Line::from(view.question.clone())];
-    lines.extend(view.body.iter().map(|l| Line::from(l.clone()).style(Style::default().fg(Color::Yellow))));
+    lines.extend(view.body.iter().enumerate().map(|(i, l)| {
+        let style = if view.dimmed(i) { Style::default().add_modifier(Modifier::DIM) } else { Style::default().fg(Color::Yellow) };
+        Line::from(l.clone()).style(style)
+    }));
     lines.push(choices);
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -3574,16 +3577,26 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
 
     #[test]
     fn the_devices_tab_shows_the_web_server_and_its_qr_code() {
-        use crate::serve::api::WebStatus;
+        use crate::serve::api::{WebReachChoice, WebStatus};
         let mut app = phase_app(vec![("web", running(), None)]);
         app.tab = Tab::Devices;
+        let choice = |reach: &str, address: Option<&str>, why: Option<&str>| WebReachChoice {
+            reach: reach.into(),
+            available: why.is_none(),
+            why: why.map(String::from),
+            address: address.map(String::from),
+        };
         let status = |enabled: bool, running: bool| WebStatus {
             enabled,
             running,
             pid: None,
             port: 7690,
             reach: "network".into(),
-            choices: Vec::new(),
+            choices: vec![
+                choice("machine", Some("http://127.0.0.1:7690/"), None),
+                choice("network", Some("http://192.168.1.23:7690/"), None),
+                choice("tailscale", None, Some("Tailscale isn't connected")),
+            ],
             urls: vec!["http://127.0.0.1:7690/".into(), "http://192.168.1.23:7690/".into()],
             error: None,
             restarts: 0,
@@ -3593,6 +3606,14 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert!(off.contains("Web dashboard") && off.contains("off · s starts the web dashboard on http://192.168.1.23:7690/"), "{off}");
         assert!(!off.contains('▀') && !off.contains("serve install"), "{off}");
         assert!(off.find("off · s starts").unwrap() < off.find("No paired devices").unwrap(), "{off}");
+        assert!(off.contains("s start web · e web reach · S stop web"), "{off}");
+        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('s')));
+        let picker = render(&app, 160, 40);
+        assert!(picker.contains("Start the web dashboard, reached from:"), "{picker}");
+        assert!(picker.contains("› network    http://192.168.1.23:7690/"), "{picker}");
+        assert!(picker.contains("tailscale  no address now · Tailscale isn't connected"), "{picker}");
+        assert!(picker.contains("↑↓ move · enter choose · esc cancel"), "{picker}");
+        app.modal = Modal::None;
 
         app.set_web_server(Some(status(true, true)), false);
         let on = render(&app, 160, 40);

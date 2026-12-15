@@ -468,6 +468,7 @@ impl App {
             KeyCode::Char('r' | 'i') if self.tab == Tab::Inbox => self.focus_inbox_input(),
             KeyCode::Left if self.tab == Tab::Inbox => self.step_inbox_view(-1),
             KeyCode::Right if self.tab == Tab::Inbox => self.step_inbox_view(1),
+            KeyCode::Char('e') if self.tab == Tab::Devices => self.pick_web_reach(),
             KeyCode::Enter | KeyCode::Char('e') if !on_proc => self.open_config(),
             KeyCode::Char('r') if self.tab == Tab::Instances && !on_proc => {
                 self.open_rename_or_run_prompt()

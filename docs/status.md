@@ -25,8 +25,8 @@ limitation means editing this file in the same commit.
   → [plan](plans/active/package-cache-go-pip.md)
 - **web** (reach): choosing where the web dashboard is reached. Built:
   `[web] reach` (`machine`, `network`), `web.status` choices, `web.start
-  {reach}`, `web start --reach`. Next: the Devices tab's picker, then
-  Tailscale. → [plan](plans/active/web-tailscale.md)
+  {reach}`, `web start --reach`, the Devices tab's reach picker (`s`,
+  `e`). Next: Tailscale. → [plan](plans/active/web-tailscale.md)
 
 ## Planned
 
