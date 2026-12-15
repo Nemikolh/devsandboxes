@@ -84,6 +84,7 @@ fn reach_label(reach: &str) -> Option<&'static str> {
     match reach.parse::<WebReach>().ok()? {
         WebReach::Machine => Some("this machine only"),
         WebReach::Network => Some("plain HTTP on your network"),
+        WebReach::Tailscale => Some("HTTPS on your tailnet"),
     }
 }
 

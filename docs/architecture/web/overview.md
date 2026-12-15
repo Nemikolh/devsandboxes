@@ -197,6 +197,14 @@ routes: [server](server.md#the-door).
   a secret. The dashboard's "Pair a phone" (`PairPhone`) shows a QR code
   of the network address, as an SVG, from `GET /api/address`
   (`Address`); the TUI's Devices tab shows the same one.
+- **HTTPS behind `tailscale serve`.** `serve-web --reach tailscale`
+  listens on `127.0.0.1` behind `tailscale serve`, reached in HTTPS at
+  this machine's tailnet name, the address the QR code shows. The door
+  tells a request that came through serve by its `Host`: it wants the
+  `https://` origin, sets `Secure` cookies and counts the forwarded
+  tailnet address (a hint a local process can forge), never signing
+  anyone in by their Tailscale identity
+  ([why](decisions.md#behind-serve-the-host-decides)).
 - **Cookies follow the host name, not the port.** A browser sends the
   device cookie to every port of the host name it was set on: another
   web server on this machine, reached by the same name on another port,

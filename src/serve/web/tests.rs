@@ -70,6 +70,15 @@ fn the_backoff_doubles_to_its_cap_and_resets_after_a_long_run() {
 }
 
 #[test]
+fn tailscale_is_neither_offered_nor_started_until_the_daemon_runs_tailscale_serve() {
+    let refused = format!("web reach tailscale: {}", crate::NOT_SUPPORTED_YET);
+    assert_eq!(startable(WebReach::Tailscale), Err(refused.clone()));
+    assert_eq!((startable(WebReach::Machine), startable(WebReach::Network)), (Ok(()), Ok(())));
+    assert!(choices(7690, None).iter().all(|c| c.reach != "tailscale"));
+    assert_eq!(serve_web()(7690, WebReach::Tailscale).err().map(|e| e.to_string()), Some(refused));
+}
+
+#[test]
 fn it_runs_once_started_and_its_status_follows() {
     let h = sh("echo 'devsandbox web: http://127.0.0.1:7699/'; exec cat >/dev/null");
     let idle = h.web.status();

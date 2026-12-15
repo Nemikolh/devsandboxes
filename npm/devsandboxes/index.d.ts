@@ -1756,7 +1756,7 @@ export interface WebStatus {
   reach: WebReach;
   /** Every reach a start can pick, with its address. */
   choices: WebReachChoice[];
-  /** Where it is reached: this machine's address first, then the network's, if any. */
+  /** Where it is reached: this machine's address first, then the network's or the tailnet's, if any. */
   urls: string[];
   /** Why the last run ended or couldn't start (the port in use, …). */
   error: string | null;
@@ -1764,8 +1764,11 @@ export interface WebStatus {
   restarts: number;
 }
 
-/** Where the web dashboard is reached: this machine only (`127.0.0.1`), or the network in plain HTTP. */
-export type WebReach = 'machine' | 'network';
+/**
+ * Where the web dashboard is reached: this machine only (`127.0.0.1`), the network in plain HTTP, or the
+ * tailnet's devices in HTTPS through `tailscale serve`.
+ */
+export type WebReach = 'machine' | 'network' | 'tailscale';
 
 /** One reach `web.start` can pick, as `web.status` lists it. */
 export interface WebReachChoice {

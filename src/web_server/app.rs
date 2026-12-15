@@ -6,7 +6,8 @@
 //! and `POST /api/pair/wait` (the device cookie once approved; never the
 //! token in a body). Every other route needs a device cookie the daemon
 //! verifies ([`Devices`]); writes also need the page's own `Origin`, and
-//! every request a `Host` naming this machine. An unreachable daemon
+//! every request a `Host` naming this machine (its tailnet name included,
+//! behind `tailscale serve`: [`super::security`]). An unreachable daemon
 //! answers 503, never 401: a browser isn't unpaired because the daemon is
 //! away. A path is routed as a browser's URL parsing leaves it, its `.` and
 //! `..` segments (`%2e` too) resolved, and with empty segments dropped, so
@@ -56,7 +57,7 @@ use super::terminal::{self, ChildSlot, Exec, Spawn, parse_terminal};
 use super::ws;
 use super::security::{
     COOKIE, PAIR_COOKIE, clear_pair_cookie, client_address, cookie, device_cookie, host_allowed, pair_cookie,
-    parse_pair_cookie, same_origin,
+    parse_pair_cookie, same_origin, through_serve,
 };
 
 pub const MAX_WAITS_PER_ADDRESS: usize = 2;
@@ -84,6 +85,7 @@ pub struct App {
     dashboard: Arc<Dashboard>,
     hosts: Hosts,
     address: Address,
+    tailnet: Option<String>,
     assets: &'static [Asset],
     pair_wait: Duration,
     wait_tick: Duration,
@@ -116,6 +118,7 @@ impl App {
         dashboard: Arc<Dashboard>,
         hosts: Hosts,
         address: Address,
+        tailnet: Option<String>,
         assets: &'static [Asset],
     ) -> App {
         App {
@@ -124,6 +127,7 @@ impl App {
             dashboard,
             hosts,
             address,
+            tailnet,
             assets,
             pair_wait: PAIR_WAIT,
             wait_tick: WAIT_TICK,
@@ -139,9 +143,21 @@ impl App {
         })
     }
 
+    fn through_serve(&self, request: &Request) -> bool {
+        through_serve(request.header("host"), self.tailnet.as_deref())
+    }
+
+    fn same_origin(&self, request: &Request) -> bool {
+        same_origin(request.header("origin"), request.header("host"), self.through_serve(request))
+    }
+
+    fn client(&self, request: &Request) -> String {
+        client_address(request.peer, request.header("x-forwarded-for"), self.through_serve(request))
+    }
+
     fn answer(&self, mut request: Request, conn: Conn) -> io::Result<()> {
         request.path = normalize_path(&request.path);
-        if !host_allowed(request.header("host"), &(self.hosts)()) {
+        if !host_allowed(request.header("host"), &(self.hosts)(), self.tailnet.as_deref()) {
             return Response::text(421, "devsandbox web answers on this machine's own addresses only").send(conn);
         }
         if !request.path.starts_with("/api/") {
@@ -155,7 +171,7 @@ impl App {
             if request.method != "POST" {
                 return error(405, "POST only").send(conn);
             }
-            if !same_origin(request.header("origin"), request.header("host")) {
+            if !self.same_origin(&request) {
                 return error(403, "cross-origin request refused").send(conn);
             }
         }
@@ -166,7 +182,7 @@ impl App {
         }
 
         let token = cookie(request.header("cookie"), COOKIE);
-        let verified = match self.devices.device(token, &client_address(request.peer)) {
+        let verified = match self.devices.device(token, &self.client(&request)) {
             Ok(verified) => verified,
             Err(e @ DeviceError::TooManyVerifies) => return busy(&e.to_string(), Some(1)).send(conn),
             Err(DeviceError::Unreachable(why)) => return unreachable(&why).send(conn),
@@ -192,11 +208,11 @@ impl App {
     }
 
     fn terminal(&self, request: &Request, conn: Conn) -> io::Result<()> {
-        if !same_origin(request.header("origin"), request.header("host")) {
+        if !self.same_origin(request) {
             return Response::new(403).send(conn);
         }
         let token = cookie(request.header("cookie"), COOKIE);
-        let Ok(verified) = self.devices.device(token, &client_address(request.peer)) else {
+        let Ok(verified) = self.devices.device(token, &self.client(request)) else {
             return Response::new(503).send(conn);
         };
         let (Some(_), Some(token)) = (verified.device, token) else {
@@ -281,10 +297,9 @@ impl App {
 
     fn pair(&self, request: &Request) -> Response {
         let name = super::devices::device_name(request.header("user-agent"));
-        match self.daemon.open(&name, &client_address(request.peer)) {
-            Ok(opened) => {
-                Response::json(200, &json!({ "code": opened.code, "name": name })).cookie(&pair_cookie(&opened.id, &opened.secret))
-            }
+        match self.daemon.open(&name, &self.client(request)) {
+            Ok(opened) => Response::json(200, &json!({ "code": opened.code, "name": name }))
+                .cookie(&pair_cookie(&opened.id, &opened.secret, self.through_serve(request))),
             Err(e) => daemon_error(e),
         }
     }
@@ -300,10 +315,11 @@ impl App {
     }
 
     fn wait(&self, request: &Request, mut conn: Conn) -> io::Result<()> {
+        let secure = self.through_serve(request);
         let Some((id, secret)) = parse_pair_cookie(cookie(request.header("cookie"), PAIR_COOKIE)) else {
-            return Response::json(200, &json!({ "state": "unknown" })).cookie(&clear_pair_cookie()).send(conn);
+            return Response::json(200, &json!({ "state": "unknown" })).cookie(&clear_pair_cookie(secure)).send(conn);
         };
-        let Some(_slot) = self.wait_slot(&client_address(request.peer)) else {
+        let Some(_slot) = self.wait_slot(&self.client(request)) else {
             return busy("too many pairing waits from this address", Some(1)).send(conn);
         };
         if let Err(refused) = conn.read_body(BODY_LIMIT) {
@@ -335,13 +351,13 @@ impl App {
             && let Some(token) = &waited.token
         {
             return Response::json(200, &json!({ "state": "approved" }))
-                .cookie(&device_cookie(token))
-                .cookie(&clear_pair_cookie())
+                .cookie(&device_cookie(token, secure))
+                .cookie(&clear_pair_cookie(secure))
                 .send(conn);
         }
         let state = if waited.state == "approved" { "unknown" } else { waited.state.as_str() };
         let answer = Response::json(200, &json!({ "state": state }));
-        if state == "pending" { answer } else { answer.cookie(&clear_pair_cookie()) }.send(conn)
+        if state == "pending" { answer } else { answer.cookie(&clear_pair_cookie(secure)) }.send(conn)
     }
 }
 

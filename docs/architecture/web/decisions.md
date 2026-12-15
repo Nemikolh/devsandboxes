@@ -25,6 +25,44 @@ on the local network, in plain HTTP; terminals included.
 - Code: `src/web_server/serve.rs` `run`, `src/web_server/security.rs`
   `host_allowed`
 
+## Behind serve, the host decides
+
+Behind `tailscale serve`, a request whose `Host` is the tailnet name
+came through serve: its `Origin` must be `https://<Host>`, its cookies
+are `Secure`, and its client address is serve's `X-Forwarded-For` when
+the peer is loopback.
+
+- Why: serve passes the browser's `Host` on and sets `X-Forwarded-For`
+  itself, replacing the browser's, so for serve's traffic the limits
+  count per device rather than all under loopback, and a pairing names
+  the device's address; the tailnet name is only reached in HTTPS,
+  through serve.
+- Cost: anything reaching the loopback port (another local user, a
+  container through Docker Desktop's host access) can send the tailnet
+  `Host` with any `X-Forwarded-For`, picking its own address: it
+  sidesteps the per-address limits (verifies, pairing waits, the
+  daemon's pairing caps) and shows a forged address in the pairing
+  notification. Accepted: the typed code and the device cookie still
+  gate everything, and the address is only a hint.
+- Rejected: trusting `X-Forwarded-Proto` or `X-Forwarded-Host` (anything
+  reaching the loopback port can send them, and the `Host` already says
+  it); `X-Forwarded-For` from a non-loopback peer (serve connects over
+  loopback; a network client would pick its own address).
+- Code: `src/web_server/security.rs` `through_serve`, `same_origin`,
+  `client_address`
+
+## No sign-in by Tailscale identity
+
+Serve's `Tailscale-User-*` headers are never read: pairing stays the
+only way in.
+
+- Why: anything reaching the loopback port, a container through Docker
+  Desktop's host access included, can send the headers, and a forwarded
+  address can't be checked against the connection.
+- Rejected: letting the tailnet owner's devices in unpaired by
+  `Tailscale-User-Login`.
+- Code: `src/web_server/security.rs`
+
 ## Terminals outlive their route
 
 Each open tab's terminal (xterm.js and its WebSocket) lives in a store

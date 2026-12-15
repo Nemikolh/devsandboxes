@@ -65,15 +65,19 @@ pub enum WebReach {
     Machine,
     /// The network, in plain HTTP: every interface.
     Network,
+    /// Your tailnet's devices, in HTTPS through `tailscale serve`:
+    /// `127.0.0.1` behind it.
+    Tailscale,
 }
 
 impl WebReach {
-    pub const ALL: [WebReach; 2] = [WebReach::Machine, WebReach::Network];
+    pub const ALL: [WebReach; 3] = [WebReach::Machine, WebReach::Network, WebReach::Tailscale];
 
     pub fn as_str(self) -> &'static str {
         match self {
             WebReach::Machine => "machine",
             WebReach::Network => "network",
+            WebReach::Tailscale => "tailscale",
         }
     }
 }
@@ -90,7 +94,8 @@ impl std::str::FromStr for WebReach {
     fn from_str(s: &str) -> Result<WebReach, String> {
         WebReach::ALL.into_iter().find(|r| r.as_str() == s).ok_or_else(|| {
             let accepted: Vec<String> = WebReach::ALL.iter().map(|r| format!("`{r}`")).collect();
-            format!("`reach` must be {}, got `{}`", accepted.join(" or "), crate::open::printable(s))
+            let (last, rest) = accepted.split_last().expect("WebReach::ALL is not empty");
+            format!("`reach` must be {} or {last}, got `{}`", rest.join(", "), crate::open::printable(s))
         })
     }
 }
@@ -338,7 +343,7 @@ mod tests {
         for reach in WebReach::ALL {
             assert_eq!(reach.to_string().parse::<WebReach>(), Ok(reach));
         }
-        assert_eq!("everywhere".parse::<WebReach>(), Err("`reach` must be `machine` or `network`, got `everywhere`".into()));
+        assert_eq!("everywhere".parse::<WebReach>(), Err("`reach` must be `machine`, `network` or `tailscale`, got `everywhere`".into()));
     }
 
     #[test]

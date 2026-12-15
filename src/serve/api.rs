@@ -1287,14 +1287,14 @@ pub struct WebStatus {
     /// The server's process while there is one.
     pub pid: Option<u32>,
     pub port: u16,
-    /// Where it is reached (`machine` or `network`): the wanted run's, or,
-    /// stopped, the one a start without a reach would use (the saved one,
-    /// else the default).
+    /// Where it is reached (`machine`, `network` or `tailscale`): the
+    /// wanted run's, or, stopped, the one a start without a reach would
+    /// use (the saved one, else the default).
     pub reach: String,
     /// Every reach a start can pick, with its address.
     pub choices: Vec<WebReachChoice>,
     /// Where it is reached: this machine's address first, then the
-    /// network's, if any.
+    /// network's or the tailnet's, if any.
     pub urls: Vec<String>,
     /// Why the last run ended or couldn't start (the port in use, …).
     pub error: Option<String>,
@@ -1305,7 +1305,7 @@ pub struct WebStatus {
 /// One reach `web.start` can pick, as `web.status` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebReachChoice {
-    /// `machine` or `network`.
+    /// `machine`, `network` or `tailscale`.
     pub reach: String,
     /// A start with it can succeed now.
     pub available: bool,
@@ -3366,7 +3366,7 @@ mod tests {
         assert_eq!(*server.calls.borrow(), ["status", "start Some(7699) Some(Machine)", "start None None", "stop"]);
 
         let e = api("web.start", json!({"reach": "everywhere"})).unwrap_err();
-        assert_eq!((e.code, e.message.as_str()), ("invalid", "`reach` must be `machine` or `network`, got `everywhere`"));
+        assert_eq!((e.code, e.message.as_str()), ("invalid", "`reach` must be `machine`, `network` or `tailscale`, got `everywhere`"));
         assert_eq!(code(api("web.start", json!({"port": 0}))), "invalid");
         assert_eq!(code(api("web.start", json!({"port": 70000}))), "invalid");
         assert_eq!(server.calls.borrow().len(), 4, "refused before the server");

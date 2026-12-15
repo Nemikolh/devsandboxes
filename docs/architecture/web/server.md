@@ -11,11 +11,12 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 `serve_with`, `Limits`, `Handler`, `Request`, `Conn`, `Response`,
 `EventStream`, `reason`), `src/web_server/ws.rs` (`accept`, `accept_key`,
 `accept_with`, `Timeouts`, `WebSocket`, `Reader`, `Writer`, `Message`,
-`MAX_MESSAGE`), `src/web_server/serve.rs` (`run`, `DEFAULT_PORT`),
+`MAX_MESSAGE`), `src/web_server/serve.rs` (`run`, `tailnet_name`, `urls`,
+`DEFAULT_PORT`),
 `src/web_server/app.rs` (`App`, `retry_after`, `parse_action`,
 `parse_end_session`, `MAX_WAITS_PER_ADDRESS`),
-`src/web_server/security.rs` (`host_allowed`, `same_origin`,
-`client_address`, `cookie`, `device_cookie`, `pair_cookie`,
+`src/web_server/security.rs` (`through_serve`, `host_allowed`,
+`same_origin`, `client_address`, `cookie`, `device_cookie`, `pair_cookie`,
 `clear_pair_cookie`, `parse_pair_cookie`), `src/web_server/devices.rs`
 (`Devices`, `Tracked`, `device_name`, `is_device_token`, `MAX_CACHED`,
 `MAX_VERIFIES_PER_ADDRESS`, `RECHECK`), `src/web_server/network.rs`
@@ -39,18 +40,25 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 
 ## The subcommand
 
-`devsandbox serve-web [--port N] [--reach machine|network] [--exit-with-stdin]`
-(hidden; `run`):
+`devsandbox serve-web [--port N] [--reach machine|network|tailscale]
+[--tailnet-name <name>] [--exit-with-stdin]` (hidden; `run`):
 port 7690 and reach `network` by default. It binds where the reach
-says (`listen_on`: `machine` on `127.0.0.1`, `network` on `0.0.0.0`),
-prints one line on stdout and serves until killed. Where it says it can
-be reached, and what `GET /api/address` answers, follow the reach
-(`daemon_config::WebReach`): `network` says `devsandbox web:
+says (`listen_on`: `machine` and `tailscale` on `127.0.0.1`, `network`
+on `0.0.0.0`), prints one line on stdout and serves until killed. Where
+it says it can be reached, and what `GET /api/address` answers, follow
+the reach (`daemon_config::WebReach`): `network` says `devsandbox web:
 http://127.0.0.1:<port>/ on this machine, http://<lan_address>:<port>/
 on your network` (the network half dropped when there is no such
 address) and answers the network address; `machine` says
 `http://127.0.0.1:<port>/ on this machine only` and answers no network
-address. It is a client of the daemon's socket, as
+address; `tailscale` says `devsandbox web: https://<tailnet name>:<port>/
+on your tailnet (through tailscale serve), http://127.0.0.1:<port>/ on
+this machine` and answers the `https://` address. `--tailnet-name` is
+this machine's name on the tailnet, the `Host` `tailscale serve` passes
+through: required with `tailscale` and refused with any other reach
+(`tailnet_name`, which also trims its root `.`, lowercases it and wants
+a DNS name of two labels or more, never `localhost`, an IP literal or an
+all-numeric label). It is a client of the daemon's socket, as
 `client:"web"`: every call goes through `serve::client::connect`, so it
 lazily starts a daemon like any command, except under `--in-process`,
 where a missing daemon is only unreachable. `--exit-with-stdin` makes it
@@ -75,7 +83,10 @@ binary resolved per spawn, `exe::devsandbox`):
   the saved `port`, and starts it there; already wanted there
   (running, starting, or waiting out its backoff), that run is kept with
   its backoff and restart count, else it is stopped and started again.
-  `web.stop` writes `enabled = false` and stops it. One lock
+  `web.stop` writes `enabled = false` and stops it. The daemon never
+  starts `tailscale` (`serve::web::startable`): `web.start` refuses it
+  before writing the file, a saved one at the daemon's start is logged
+  and not started, and `choices` doesn't list it. One lock
   (`Shared::web_switch`) holds each start or stop across its config
   write and the server's start or stop, so the file and the server
   agree. A config that is a symlink is written through to its target,
@@ -137,13 +148,29 @@ Only a browser that is one of the daemon's paired devices gets past it
   (`%2e` spelled too) resolved, as a browser's URL parsing does, and empty
   segments dropped (`normalize_path`): `/x/../api/me` is `/api/me`,
   `/api/../` the page.
-- **Host and Origin.** `host_allowed` admits loopback names and this
+- **Through serve.** A request whose `Host` names the tailnet name
+  (`--tailnet-name`; port dropped, any case) came through `tailscale
+  serve` (`through_serve`), which passes the browser's `Host` on. Its
+  scheme follows from that host alone: no `X-Forwarded-Proto`, and no
+  `Tailscale-User-*` header, is ever read
+  ([decisions](decisions.md#no-sign-in-by-tailscale-identity)).
+- **Host and Origin.** `host_allowed` admits loopback names, this
   machine's own addresses (`own_addresses` over `getifaddrs`, IPv6 in
-  brackets, read again at most every 5 s by `Hosts`), else 421. Writes
-  (`/api/actions`, `/api/sessions/end`, `/api/pair`, `/api/pair/wait`)
-  are POST only (405) with `Origin` exactly `http://<Host>` (403):
-  `SameSite` doesn't stop another local site, every localhost port
-  being one site.
+  brackets, read again at most every 5 s by `Hosts`) and the tailnet
+  name, on any port, else 421. Writes (`/api/actions`,
+  `/api/sessions/end`, `/api/pair`, `/api/pair/wait`) are POST only
+  (405) with `Origin` exactly `https://<Host>` through serve and
+  `http://<Host>` otherwise (`same_origin`; 403): `SameSite` doesn't
+  stop another local site, every localhost port being one site.
+- **Client address.** What the limits count and pairing names
+  (`client_address`): the peer's IP, a mapped IPv4 unwrapped; through
+  serve from a loopback peer, the `X-Forwarded-For` serve sets (one IP
+  address, replacing any the browser sent), the peer when it is missing
+  or not one address. Anything reaching the loopback port can send the
+  tailnet `Host` with any `X-Forwarded-For` and pick its own address,
+  past the per-address limits and into the pairing notification: the
+  address is a hint, never a credential
+  ([cost](decisions.md#behind-serve-the-host-decides)).
 - **The device check.** Every `/api/` route but `/api/pair` and
   `/api/pair/wait` goes through `Devices` (`/api/me` too: it says
   whether the check passed): a cookie that isn't 64 lowercase hex is
@@ -167,12 +194,13 @@ Only a browser that is one of the daemon's paired devices gets past it
   `HttpOnly`, `SameSite=Strict`, `Path=/`, a 400-day `Max-Age`, the
   longest browsers keep); `devsandbox_pair` a pairing request's id and
   secret (`pair_cookie`: `HttpOnly`, `SameSite=Strict`,
-  `Path=/api/pair`, 5 minutes). A browser keeps them per host name,
-  whatever the port ([overview](overview.md#the-door)).
+  `Path=/api/pair`, 5 minutes); both `Secure` through serve. A browser
+  keeps them per host name, whatever the port
+  ([overview](overview.md#the-door)).
 - **Routes.** `GET /api/me` (`{device}`, or 401 `{paired: false,
   stale}`, `stale` when a device cookie was sent), `POST /api/pair`
   (`device_name` from the User-Agent, `webPairing.open` from the
-  socket's address, the code and name in the body and `devsandbox_pair`
+  client address, the code and name in the body and `devsandbox_pair`
   holding id and secret), `POST /api/pair/wait` (the request's state;
   `approved` sets `devsandbox_web` and clears `devsandbox_pair`, the
   token never in a body; an ended request clears it too; the daemon
@@ -258,7 +286,7 @@ event streams read:
 
 A WebSocket handshake on `/api/terminal` (a plain GET there is a 404
 like any unknown route) is checked in this order, each refusal a bare
-HTTP status before any upgrade: `Host` (421), `Origin` exactly `http://<Host>`
+HTTP status before any upgrade: `Host` (421), `Origin` as for a write
 (403: browsers let any page open a WebSocket to 127.0.0.1), a device
 (401; 503 when it can't be verified, too many verifies included),
 `parse_terminal` (`instance`, `session` a session id, `program` `shell`

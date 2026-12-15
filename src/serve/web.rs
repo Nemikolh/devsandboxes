@@ -77,6 +77,9 @@ impl Backoff {
 
 pub fn serve_web() -> Spawn {
     Arc::new(|port, reach| {
+        if let Err(why) = startable(reach) {
+            return Err(std::io::Error::other(why));
+        }
         let mut cmd = Command::new(crate::exe::devsandbox()?);
         cmd.args(["--in-process", "serve-web", "--port", &port.to_string(), "--reach", reach.as_str(), "--exit-with-stdin"]);
         Ok(cmd)
@@ -89,6 +92,13 @@ pub fn lan() -> Lan {
 
 pub fn default_reach() -> WebReach {
     WebReach::Network
+}
+
+pub fn startable(reach: WebReach) -> Result<(), String> {
+    match reach {
+        WebReach::Machine | WebReach::Network => Ok(()),
+        WebReach::Tailscale => Err(format!("web reach tailscale: {}", crate::NOT_SUPPORTED_YET)),
+    }
 }
 
 pub fn choices(port: u16, lan: Option<Ipv4Addr>) -> Vec<WebReachChoice> {
@@ -107,7 +117,7 @@ pub fn idle_status(port: u16, reach: WebReach, lan: Option<Ipv4Addr>) -> WebStat
         port,
         reach: reach.to_string(),
         choices: choices(port, lan),
-        urls: crate::web_server::serve::urls(reach, port, || lan),
+        urls: crate::web_server::serve::urls(reach, port, None, || lan),
         error: None,
         restarts: 0,
     }

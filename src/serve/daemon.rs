@@ -1587,7 +1587,11 @@ fn start_web(shared: &Arc<Shared>, opts: &Options) {
     let reach = opts.web.reach.unwrap_or_else(super::web::default_reach);
     let web = super::web::Web::new(opts.web.port, reach, spawn, super::web::lan(), opts.web_timing, on_change, log);
     let web = shared.web.get_or_init(|| web);
-    if opts.web.enabled {
+    if opts.web.enabled
+        && let Err(why) = super::web::startable(reach)
+    {
+        log(&format!("web: [web] enabled: not starting the web server: {why}"));
+    } else if opts.web.enabled {
         if opts.web.reach.is_none()
             && let Some(path) = shared.daemon_config.as_deref()
         {
@@ -1616,6 +1620,7 @@ impl api::WebServing for Shared {
         let _switch = self.web_switch.lock().unwrap_or_else(|e| e.into_inner());
         let saved = crate::daemon_config::load_from(path)?.web;
         let reach = reach.or(saved.reach).unwrap_or_else(super::web::default_reach);
+        super::web::startable(reach).map_err(anyhow::Error::msg)?;
         crate::daemon_config::set_web(path, crate::daemon_config::WebChange { enabled: true, port, reach: Some(reach) })?;
         let port = port.unwrap_or(saved.port);
         log(&format!("web: starting the web server, reach {reach}, port {port}"));
@@ -4834,6 +4839,11 @@ pub(crate) mod tests {
         assert_eq!((&r.result.as_ref().unwrap()["port"], &r.result.as_ref().unwrap()["reach"]), (&json!(7700), &json!("machine")), "{r:?}");
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "# mine\n[web]\nenabled = true\nport = 7700\nreach = \"machine\"\n", "the saved reach");
         conn.call("web.stop", json!({})).unwrap();
+        let before = std::fs::read_to_string(&config).unwrap();
+        let r = conn.call("web.start", json!({"reach": "tailscale"})).unwrap();
+        let refused = r.error.expect("tailscale is refused until the daemon runs `tailscale serve`").message;
+        assert_eq!(refused, format!("web reach tailscale: {}", crate::NOT_SUPPORTED_YET));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before, "refused before the config is written");
         std::fs::write(&config, "[web]\n").unwrap();
         let r = conn.call("web.start", json!({})).unwrap();
         assert_eq!(r.result.as_ref().unwrap()["reach"], "network", "{r:?}");
@@ -4859,6 +4869,40 @@ pub(crate) mod tests {
         conn.call("shutdown", json!({})).unwrap();
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "the daemon's exit stops it");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(config.parent().unwrap());
+    }
+
+    #[test]
+    fn a_saved_tailscale_reach_is_neither_started_at_boot_nor_by_a_start_without_a_reach() {
+        let dir = scratch("web-tailscale");
+        let config = scratch("web-tailscale-config").join("daemon.config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let saved = "[web]\nenabled = true\nreach = \"tailscale\"\n";
+        std::fs::write(&config, saved).unwrap();
+        let spawned: Arc<Mutex<Vec<u16>>> = Arc::default();
+        let seen = Arc::clone(&spawned);
+        let tailscale = crate::daemon_config::WebConfig { enabled: true, reach: Some(crate::daemon_config::WebReach::Tailscale), ..Default::default() };
+        let daemon = spawn_daemon(&dir, Options {
+            keep_alive: true,
+            web: tailscale,
+            web_spawn: Some(Arc::new(move |port, _| {
+                seen.lock().unwrap().push(port);
+                Ok(std::process::Command::new("true"))
+            })),
+            daemon_config: Some(config.clone()),
+            ..opts(1, 50)
+        });
+        let mut conn = connect(&dir);
+        let status = conn.call("web.status", json!({})).unwrap().result.unwrap();
+        assert_eq!((&status["enabled"], &status["running"]), (&json!(false), &json!(false)), "not started at boot: {status}");
+        let r = conn.call("web.start", json!({})).unwrap();
+        assert_eq!(r.error.expect("the saved tailscale is refused").message, format!("web reach tailscale: {}", crate::NOT_SUPPORTED_YET));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), saved, "the file untouched");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(spawned.lock().unwrap().is_empty(), "nothing spawned");
+        conn.call("shutdown", json!({})).unwrap();
+        assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(config.parent().unwrap());
     }

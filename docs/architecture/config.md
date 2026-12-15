@@ -214,8 +214,8 @@ for `devsandbox serve` (`[serve] keep-alive`; being a
 `member.toml`'s `control_plane` instead) and `[packages] max-gib`, the
 [package cache](daemon/package-cache.md)'s cap (20 by default), and `[web]`,
 the web dashboard's server the daemon runs: `enabled` (false), `port`
-(7690), `reach` (`machine` or `network`; unset until a start writes the
-one it used), which `devsandbox web start|stop` rewrite
+(7690), `reach` (`machine`, `network` or `tailscale`, which the daemon
+refuses to start; unset until a start writes the one it used), which `devsandbox web start|stop` rewrite
 with `toml_edit`, the rest of the file and its comments kept
 (`daemon_config::set_web`; [server](web/server.md#supervision)). Unknown keys are ignored so a
 newer binary's file still loads. See [daemon](daemon/).
