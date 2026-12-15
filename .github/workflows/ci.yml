@@ -15,6 +15,8 @@ jobs:
       # to install. Those tests fail rather than skip on CI (src/test_support.rs).
       - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: true
       - run: scripts/build-devsbd.sh
       # tests/service_manager.rs needs a systemd user manager; the runner has
       # no login session, so linger starts one.
@@ -58,6 +60,8 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: true
       - run: scripts/build-devsbd.sh
       # Rootless podman's systemd cgroup manager needs a user session, as on
       # a desktop; without one it half falls back to cgroupfs.
