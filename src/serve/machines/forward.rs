@@ -470,6 +470,7 @@ mod tests {
             let remote_dir = base.join("remote");
             let (runner, verb_dir) = verbs::tests::script_runner(tag, script);
             let mut remote = opts(1, 60_000);
+            remote.watch = Duration::from_millis(20);
             remote.verbs = Some(runner);
             remote.state = Some(remote_state);
             remote.home = Some(base.join("remote-home"));
@@ -478,6 +479,7 @@ mod tests {
             let full_trust_as_the_verbs_scratch_dir_is_no_root_there = "trust = \"full\"\n";
             std::fs::write(base.join("remote-data/member.toml"), full_trust_as_the_verbs_scratch_dir_is_no_root_there).unwrap();
             let mut local = opts(1, 300);
+            local.watch = Duration::from_millis(20);
             local.state = Some(local_state);
             local.machines = Some(registry);
             local.member = Some(base.join("local-data/member.toml"));
@@ -613,7 +615,8 @@ mod tests {
 
     const SCRIPT: &str = r#"for a; do n=$a; done
         case "$*" in
-        *slow*) trap 'touch "$DIR/int-$n"; exit 130' INT; echo ready; sleep 2; touch "$DIR/done-$n" ;;
+        *slow*) trap 'touch "$DIR/int-$n"; exit 130' INT; echo ready; i=0
+            until [ -e "$DIR/go-$n" ] || [ $i -ge 500 ]; do sleep 0.02; i=$((i+1)); done; touch "$DIR/done-$n" ;;
         *) echo "hi $n"; echo 'Error: nope' >&2; exit 2 ;;
         esac"#;
 
@@ -692,17 +695,18 @@ mod tests {
             json!({"code": "failed", "message": "down: unreachable: ssh: Could not resolve hostname down", "data": {"exit": null, "instance": null}})
         );
 
+        let detached = stream_at(&pair.local_dir());
+        let mut detached_reader = BufReader::new(detached.try_clone().unwrap());
+        send(&detached, 1, "stop", verb_params(&root, json!({"instance": "slow-b", "detach": true})));
+        until_ready(&mut detached_reader);
         send(&stream, 11, "stop", verb_params(&root, json!({"instance": "slow-a"})));
         until_ready(&mut reader);
+        drop((detached_reader, detached));
         drop((reader, stream));
         assert!(wait_file(&root.join("int-slow-a"), Duration::from_secs(3)), "a hang-up mid-verb: no SIGINT there");
         assert!(!root.join("done-slow-a").exists());
 
-        let stream = stream_at(&pair.local_dir());
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        send(&stream, 1, "stop", verb_params(&root, json!({"instance": "slow-b", "detach": true})));
-        until_ready(&mut reader);
-        drop((reader, stream));
+        std::fs::write(root.join("go-slow-b"), "").unwrap();
         assert!(wait_file(&root.join("done-slow-b"), Duration::from_secs(5)), "`detach`: a hang-up leaves it running, yet the verb didn't finish");
         assert!(!root.join("int-slow-b").exists(), "SIGINTed");
         pair.finish();
@@ -729,6 +733,7 @@ mod tests {
         send(&stream, 1, "stop", params);
         until_ready(&mut reader);
         assert!(crate::devsbd::bridge::reported_agents().contains(&agent), "the requester's agent reported");
+        std::fs::write(root.join("go-slow-w"), "").unwrap();
         let (a, _) = answer(&mut reader, 1);
         assert!(a["error"].is_null(), "{a}");
         drop((reader, stream));

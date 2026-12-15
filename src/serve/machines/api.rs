@@ -708,6 +708,7 @@ mod tests {
 
     fn remote_opts(base: &Path, semver: &str) -> Options {
         let mut o = opts(1, 1500);
+        o.watch = Duration::from_millis(20);
         o.version.semver = semver.into();
         o.state = Some(base.join("remote-state.toml"));
         o.home = Some(base.join("remote-home"));
@@ -722,6 +723,7 @@ mod tests {
 
     fn local_opts(base: &Path, remote: Option<PathBuf>) -> Options {
         let mut o = opts(1, 1500);
+        o.watch = Duration::from_millis(20);
         o.machines = Some(base.join("machines.toml"));
         o.member = Some(base.join("member.toml"));
         o.home = Some(base.join("local-home"));
@@ -904,7 +906,7 @@ mod tests {
     #[test]
     fn a_failing_dial_is_failed_with_its_reason() {
         let base = scratch("mach-nodial");
-        let daemon = spawn_daemon(&base.join("local"), local_opts(&base, None));
+        let daemon = spawn_daemon(&base.join("local"), Options { idle_timeout: Duration::from_millis(500), ..local_opts(&base, None) });
         let mut local = client_at(&base.join("local"));
         let (code, message) = err(&mut local, "machines.probe", json!({"target": "me@box"}));
         assert_eq!((code.as_str(), message.as_str()), ("failed", "me@box: ssh: Could not resolve hostname me@box"));

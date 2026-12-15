@@ -961,7 +961,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use crate::serve::daemon::Exit;
+    use crate::serve::daemon::{Exit, Options};
     use crate::serve::daemon::tests::{scratch, spawn_daemon};
     use crate::serve::endpoint;
     use crate::serve::fleet::mesh;
@@ -993,10 +993,20 @@ mod tests {
     const UNREACHED_ON_K: &str = "x";
 
     fn pair(tag: &str, log: impl FnOnce(&Path, &Path) -> Stored + Send + 'static) -> Pair {
-        Pair::build(tag, vec![Entry::ssh(UNREACHED_ON_K, "me@x")], |_| {}, |_| {}, move |k, l| {
+        Pair::build(tag, vec![Entry::ssh(UNREACHED_ON_K, "me@x")], quick, quick, move |k, l| {
             let stored = log(k, l);
             write_fleet(&stored, &[(k, "box", "self"), (l, "lap", "box")]);
         })
+    }
+
+    fn quick(o: &mut Options) {
+        o.watch = Duration::from_millis(20);
+    }
+
+    fn quick_opts(base: &Path, name: &str) -> (Options, std::path::PathBuf) {
+        let (mut o, data) = daemon_opts(base, name);
+        quick(&mut o);
+        (o, data)
     }
 
     fn api_to(dir: &Path, name: &str) -> crate::serve::client::Conn {
@@ -1129,7 +1139,7 @@ mod tests {
 
     #[test]
     fn a_capped_peer_proposes_nothing() {
-        let pair = Pair::build("changes-capped", Vec::new(), |_| {}, |_| {}, |k, l| {
+        let pair = Pair::build("changes-capped", Vec::new(), quick, quick, |k, l| {
             let pi = SigningKey::from_seed([3; 32]);
             let mut s = test_support::fleet("lap", &key_of(l), "lap", &[("pi", pi.public_key())]);
             let g = s.log.membership().unwrap().genesis;
@@ -1560,8 +1570,9 @@ mod tests {
         let pair = Pair::build(
             "changes-add-install",
             vec![],
-            |_| {},
+            quick,
             |o| {
+                quick(o);
                 crate::serve::machines::update(o.machines.as_ref().unwrap(), Vec::clear).unwrap();
                 o.probe = Some(std::sync::Arc::new(move |_: &Entry| {
                     crate::serve::machines::ssh::test_support::relayed(endpoint::connect(&probed_k_dir)?)
@@ -1879,9 +1890,9 @@ mod tests {
     fn a_sync_floods_to_a_third_host() {
         let base = scratch("changes-flood");
         let (k_dir, l_dir, p_dir) = (base.join("k"), base.join("l"), base.join("p"));
-        let (k_opts, _) = daemon_opts(&base, "k");
-        let (mut l_opts, _) = daemon_opts(&base, "l");
-        let (mut p_opts, _) = daemon_opts(&base, "p");
+        let (k_opts, _) = quick_opts(&base, "k");
+        let (mut l_opts, _) = quick_opts(&base, "l");
+        let (mut p_opts, _) = quick_opts(&base, "p");
         let k_toml = k_opts.member.clone().unwrap();
         let (l_toml, p_toml) = (l_opts.member.clone().unwrap(), p_opts.member.clone().unwrap());
         let members = [("box", key_of(&k_toml).public_key()), ("pi", key_of(&p_toml).public_key())];
@@ -1944,9 +1955,9 @@ mod tests {
     fn a_joining_hosts_introduction_is_proposed_by_its_signer() {
         let base = scratch("changes-join-propose");
         let (k_dir, a_dir, l_dir) = (base.join("k"), base.join("a"), base.join("l"));
-        let (k_opts, _) = daemon_opts(&base, "k");
-        let (mut a_opts, _) = daemon_opts(&base, "a");
-        let (mut l_opts, _) = daemon_opts(&base, "l");
+        let (k_opts, _) = quick_opts(&base, "k");
+        let (mut a_opts, _) = quick_opts(&base, "a");
+        let (mut l_opts, _) = quick_opts(&base, "l");
         let k_toml = k_opts.member.clone().unwrap();
         let (a_toml, l_toml) = (a_opts.member.clone().unwrap(), l_opts.member.clone().unwrap());
         let stored = test_support::fleet("lap", &key_of(&a_toml), "box", &[("box", key_of(&k_toml).public_key())]);
@@ -2018,9 +2029,9 @@ mod tests {
     fn a_member_down_during_a_control_plane_move_follows_at_its_next_proof() {
         let base = scratch("changes-cp-late");
         let (k_dir, l_dir, p_dir) = (base.join("k"), base.join("l"), base.join("p"));
-        let (k_opts, _) = daemon_opts(&base, "k");
-        let (mut l_opts, _) = daemon_opts(&base, "l");
-        let (mut p_opts, _) = daemon_opts(&base, "p");
+        let (k_opts, _) = quick_opts(&base, "k");
+        let (mut l_opts, _) = quick_opts(&base, "l");
+        let (mut p_opts, _) = quick_opts(&base, "p");
         let k_toml = k_opts.member.clone().unwrap();
         let (l_toml, p_toml) = (l_opts.member.clone().unwrap(), p_opts.member.clone().unwrap());
         let members = [("box", key_of(&k_toml).public_key()), ("pi", key_of(&p_toml).public_key())];

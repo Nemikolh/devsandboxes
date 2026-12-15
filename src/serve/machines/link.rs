@@ -160,7 +160,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::serve::daemon::Exit;
+    use crate::serve::daemon::{Exit, Options};
     use crate::serve::daemon::tests::{opts, scratch, spawn_daemon};
     use crate::serve::endpoint;
     use crate::serve::machines::ssh;
@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn hello_against_a_test_daemon() {
         let dir = scratch("link");
-        let daemon = spawn_daemon(&dir, opts(1, 500));
+        let daemon = spawn_daemon(&dir, Options { watch: Duration::from_millis(20), ..opts(1, 500) });
         let deadline = Instant::now() + Duration::from_secs(5);
         let stream = loop {
             match endpoint::connect(&dir) {
