@@ -24,6 +24,7 @@ use crate::snapshot::{ContainerStatus, InstanceRow, PhaseRow};
 enum Want {
     Any,
     Running,
+    Live,
     Stopped,
     Rebuild,
 }
@@ -105,7 +106,7 @@ fn slot(command: &mut Command) -> Option<Slot<'_>> {
         Command::Start { name, all: false, .. } => ("start", Want::Stopped, name, None),
         Command::Stop { name, all: false } => ("stop", Want::Running, name, None),
         Command::Rm { name, .. } => ("rm", Want::Any, name, None),
-        Command::Exec { name, .. } => ("exec", Want::Any, name, None),
+        Command::Exec { name, .. } => ("exec", Want::Live, name, None),
         Command::Rename { name, new_name } => ("rename", Want::Any, name, Some(new_name)),
         Command::Port { name, service: None, .. } => ("port", Want::Any, name, None),
         _ => return None,
@@ -123,7 +124,7 @@ fn phrase(verb: &str) -> &str {
 
 fn noun(want: Want) -> &'static str {
     match want {
-        Want::Running => "running instance",
+        Want::Running | Want::Live => "running instance",
         Want::Stopped => "stopped instance",
         Want::Any | Want::Rebuild => "instance",
     }
@@ -149,6 +150,7 @@ fn fits(row: &InstanceRow, want: Want) -> bool {
     match want {
         Want::Any => true,
         Want::Running => running && !in_flight,
+        Want::Live => running,
         Want::Stopped => stopped && !in_flight,
         Want::Rebuild => !in_flight,
     }
@@ -346,7 +348,10 @@ mod tests {
         assert_eq!(labels(&["start"]).1, ["@/s"]);
         assert_eq!(labels(&["rebuild"]).1, ["@/d", "@/s", "@/u", "box/r"], "drifted first");
         assert_eq!(labels(&["rm"]), ("Select an instance to remove".into(), vec!["@/b".into(), "@/d".into(), "@/s".into(), "@/u".into(), "box/r".into()]));
-        assert_eq!(labels(&["exec"]).0, "Select an instance to run a command in");
+        assert_eq!(labels(&["exec"]), ("Select an instance to run a command in".into(), vec!["@/d".into(), "@/u".into(), "box/r".into()]));
+        let mut post_create = up("p", None);
+        post_create.phase = Some(PhaseRow::InFlight { step: "postCreateCommand".into() });
+        assert_eq!(run(&["exec"], None, true, vec![post_create, down("s", None)], Some(0), None).asked[0].1, ["p"], "a running lifecycle step can be shelled into");
         let local = run(&["exec"], None, true, vec![up("u", None)], Some(0), None);
         assert_eq!(local.asked[0].1, ["u"], "no machines: bare names");
         assert_eq!(named(local), (some("u"), None));
