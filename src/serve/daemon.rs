@@ -1556,7 +1556,7 @@ fn publish_web_pairing(shared: &Arc<Shared>) {
 
 pub(crate) fn pairing_popup(name: &str, address: &str) -> String {
     format!(
-        "A device wants into devsandbox web: {name} ({}). Type the code it shows in devsandbox's dashboard or `devsandbox web approve`.",
+        "A device wants into devsandbox web: {name} ({}). Approve it with `devsandbox web approve` and the code it shows.",
         crate::open::printable(address)
     )
 }
