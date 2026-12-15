@@ -3,8 +3,8 @@
 //! `member.key` (nor its pending `member.key.next` or its `member.key.lock`),
 //! nor the credential broker's files beside it
 //! (`daemon_config::credential_files`: `credentials.toml`, the file store,
-//! `access.json`, `asks.json`, `member-ca.key`, `member-ca.toml`, and
-//! their locks), nor
+//! `access.json`, `asks.json`, `member-ca.key`, `member-ca.toml`, the web
+//! dashboard's `web-devices.json`, and their locks), nor
 //! the package cache's store (`daemon_config::package_store`), which every
 //! instance's installs trust, nor the git guard's record, its cache of
 //! GitHub answers and its tree of last good copies and set-aside items
@@ -400,6 +400,8 @@ mod tests {
             "asks.lock",
             "member-ca.key",
             "member-ca.toml",
+            "web-devices.json",
+            "web-devices.lock",
         ];
         for name in names {
             let path = data.join(name).display().to_string();

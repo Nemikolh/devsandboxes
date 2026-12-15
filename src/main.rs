@@ -42,6 +42,8 @@ mod snapshot;
 mod state;
 mod style;
 mod updates;
+#[cfg(unix)]
+mod web_devices;
 mod worker_policy;
 #[cfg(test)]
 mod test_support;

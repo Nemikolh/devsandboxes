@@ -5,10 +5,11 @@
 //! still loads in an older one.
 //!
 //! It also names the per-user files no container may reach (member key,
-//! credentials, member CA, package store). They live here, not in `serve` or
+//! credentials, member CA, web devices, package store). They live here, not in `serve` or
 //! `broker`, because the run pipeline guards them on every platform
 //! (`key_guard`): a container that could write the credentials would approve
 //! its own claims, the CA cert would get its own CA installed in the others,
+//! the web devices would pair its own browser with the dashboard,
 //! the package store would poison every other instance's installs.
 #![cfg_attr(not(unix), allow(dead_code, reason = "only `serve` (unix-only) reads it so far"))]
 
@@ -86,12 +87,13 @@ pub const CREDENTIALS: &str = "credentials.toml";
 pub const CREDENTIAL_STORE: &str = "credentials-store.toml";
 pub const ACCESS: &str = "access.json";
 pub const ASKS: &str = "asks.json";
+pub const WEB_DEVICES: &str = "web-devices.json";
 pub const MEMBER_CA_KEY: &str = "member-ca.key";
 pub const MEMBER_CA_CERT: &str = "member-ca.toml";
 
 pub fn credential_files(data: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for name in [CREDENTIALS, CREDENTIAL_STORE, ACCESS, ASKS, MEMBER_CA_KEY, MEMBER_CA_CERT] {
+    for name in [CREDENTIALS, CREDENTIAL_STORE, ACCESS, ASKS, MEMBER_CA_KEY, MEMBER_CA_CERT, WEB_DEVICES] {
         let file = data.join(name);
         let lock = file.with_extension("lock");
         files.push(file);
@@ -162,7 +164,9 @@ mod tests {
                 "asks.lock",
                 "member-ca.key",
                 "member-ca.lock",
-                "member-ca.toml"
+                "member-ca.toml",
+                "web-devices.json",
+                "web-devices.lock"
             ]
         );
     }

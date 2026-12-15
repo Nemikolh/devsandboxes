@@ -770,7 +770,7 @@ unknown key fails the file: the daemon logs it and starts with no open
 requests, and its next write replaces the file.
 
 Both credential files, their locks, `access.json`, `asks.json` and the member CA's
-`member-ca.key` and `member-ca.toml` ([member CA](../architecture/credentials/ca.md)) are refused as bind and build sources in every container,
+`member-ca.key` and `member-ca.toml` ([member CA](../architecture/credentials/ca.md)), and the web dashboard's `web-devices.json` ([web devices](../architecture/web/devices.md)) are refused as bind and build sources in every container,
 like `member.key` (`key_guard`, `daemon_config::credential_files`;
 [fleet](../architecture/daemon/fleet.md), *Key at rest*).
 

@@ -5,7 +5,8 @@ lists every config root's sandboxes and instances, live, starts, stops or
 rebuilds an instance, and opens a terminal in a running one (a login
 shell, or zidane's TUI). Read this before changing `web/`, or a daemon
 method or notification it uses. Its rules, with why and what was
-rejected: [decisions](decisions.md).
+rejected: [decisions](decisions.md). The daemon's paired devices and
+pairing requests: [devices](devices.md).
 
 Code: `web/server/main.ts` (flags, binary, token, the pairing QR, wiring),
 `web/server/daemon.ts` (`Watcher`, `merge`), `web/server/jobs.ts`
