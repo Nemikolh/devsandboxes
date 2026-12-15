@@ -19,6 +19,8 @@ pub(crate) const LAST: &str = "last";
 pub(crate) struct Manifest {
     pub id: String,
     pub instance: String,
+    #[serde(default)]
+    pub owner: String,
     pub checkout: PathBuf,
     pub root: PathBuf,
     pub path: PathBuf,
@@ -51,6 +53,7 @@ pub(crate) struct Ctx<'a> {
     pub record: &'a Checkout,
     pub dir: &'a Path,
     pub instance: &'a str,
+    pub owner: &'a str,
     pub now: u64,
     pub budget: &'a Budget,
     pub net: &'a dyn Networks,
@@ -134,6 +137,7 @@ fn move_key(ctx: &Ctx, scope: &Scope, file: &Path) -> Result<Option<(String, Str
     let manifest = Manifest {
         id: id.clone(),
         instance: ctx.instance.to_string(),
+        owner: ctx.owner.to_string(),
         checkout: scope.common.clone(),
         root,
         path: file.to_path_buf(),
@@ -252,6 +256,7 @@ fn act(
     let manifest = Manifest {
         id: id.clone(),
         instance: ctx.instance.to_string(),
+        owner: ctx.owner.to_string(),
         checkout: scope.common.clone(),
         root,
         path: item.path.clone(),

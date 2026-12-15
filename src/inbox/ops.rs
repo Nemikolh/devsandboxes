@@ -1,7 +1,7 @@
 //! Every Inbox read and mutation, as a function over a store path: the one
-//! layer the TUI, the bridge's notify sink, `devsandbox rm` and the control
-//! handler go through, and what the daemon's API handlers are thin calls
-//! into (docs/architecture/inbox/model.md, *`ops`*). One code
+//! layer the TUI, the bridge's notify sink, `devsandbox rm`, the git guard
+//! and the control handler go through, and what the daemon's API handlers
+//! are thin calls into (docs/architecture/inbox/model.md, *`ops`*). One code
 //! path per verb is what makes every client produce identical events.
 //!
 //! Each mutation is one locked read-modify-write ([`store::update_at`]), and
@@ -26,7 +26,8 @@ use std::time::SystemTime;
 
 use anyhow::Result;
 
-use super::{store, Event, Inbox, Kind, Op, Shown, SinkAction, Thread};
+use super::guard::Synced;
+use super::{store, Event, GuardAnswer, GuardAsk, Inbox, Kind, Op, Shown, SinkAction, Thread};
 
 fn now() -> u64 {
     crate::state::Instance::now()
@@ -78,6 +79,24 @@ pub fn archive(path: &Path, owner: &str) -> Result<usize> {
         inbox.prune(now());
         archived
     })
+}
+
+pub fn guard_sync(
+    path: &Path,
+    owner: &str,
+    owner_name: &str,
+    pending: &[String],
+    ask: &dyn Fn(&str) -> Option<GuardAsk>,
+) -> Result<Synced> {
+    store::update_at(path, |inbox| inbox.guard_sync(owner, owner_name, now(), pending, ask))
+}
+
+pub fn guard_gone(path: &Path, key: &str) -> Result<Vec<String>> {
+    store::update_at(path, |inbox| inbox.guard_gone(key, now()))
+}
+
+pub fn guard_done(path: &Path, key: &str, answer: GuardAnswer) -> Result<bool> {
+    store::update_at(path, |inbox| inbox.guard_done(key, now(), answer))
 }
 
 pub fn events(path: &Path, owner: &str) -> Result<Vec<(String, Event)>> {

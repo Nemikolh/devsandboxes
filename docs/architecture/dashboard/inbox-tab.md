@@ -11,9 +11,11 @@ bits, `set_inbox`, `request_inbox`, `sync_inbox_selection`, `set_tab`,
 `src/tui/app/forms.rs` (`FormEdit`, `pinned_forms`, `form_lines`),
 `src/tui/app/thread_actions.rs` (`Deferred`, `starts_target`,
 `thread_target`, `run_thread_action`, `run_after_start`,
-`start_answered`), `src/tui/markdown.rs` (`render`, `inline_spans`,
+`start_answered`, `answer_guard`, `take_pending_guard`,
+`guard_answered`), `src/tui/markdown.rs` (`render`, `inline_spans`,
 `wrap`; input passed through `inbox::sanitize`), `src/tui/textarea.rs` (`TextArea`),
-`src/tui/mod.rs` (store load/apply/reload, `open_link`),
+`src/tui/mod.rs` (store load/apply/reload, `open_link`,
+`spawn_guard_answer`),
 `src/tui/daemon.rs` (`op_call`, `DaemonUpdate::InboxChanged`/`Shown`),
 `src/inbox/view.rs` (`View`), `src/inbox/clock.rs`.
 
@@ -123,5 +125,28 @@ status, which names the child, stays. This is the dashboard's
 doing: `inbox.thread.act`/`done`/`reopen` over the API or the CLI change
 the thread only. Links open through `xdg-open`/`open` only
 when they are URLs.
+
+A guard thread (the git guard asking about an item it set aside,
+[model](../inbox/model.md#threads)) shows its title and message from
+`devsandbox` as plain text, never markdown (they hold sandbox-written
+paths and values, which markdown could show as something else), and,
+until answered, two buttons fixed by its kind, never by anything a
+container wrote: `1` "Keep it: I made this change" and `2` "Leave it set
+aside" (`inbox::GuardAnswer`). No target keys, no reply box, and neither
+`enter` nor `d` answers it: keeping a change takes a numbered button on
+the open thread. A button queues the answer (`App::take_pending_guard`);
+the event loop runs `git_guard::keep::keep` or `dismiss` on a thread of
+its own (`spawn_guard_answer`: it waits on the guard's record lock, which
+the daemon's watch holds for a pass), locally, no daemon call needed
+since the guard's files are this host's, and `App::guard_answered` shows
+the outcome as the status line: what was put back or left, or the
+refusal, adding "…; G-… stays set aside" only while the item is still set
+aside (not after "kept already"). A second press for an id whose answer
+is still running is ignored (`App::guard_running`). The overflow thread
+(more items than the Inbox lists at once) has no buttons. The
+answer itself marks the thread done, so every dashboard, the CLI's
+question and `guard keep` agree. A pending guard thread outlives its
+owner (`rm` leaves it live) and is answered the same way: the answer is
+the host user's, not the removed owner's.
 
 Limitations: [status.md](../../status.md#dashboard)

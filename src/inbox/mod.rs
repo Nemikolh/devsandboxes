@@ -5,7 +5,7 @@
 //! and API clients read it (see [`store`]); the TUI keeps only view state
 //! (view, selection, the open thread).
 //!
-//! Two kinds of thread share the store:
+//! Three kinds of thread share the store:
 //!
 //! - **notify** ([`Kind::Notify`]): records sharing an `(owner, key)`, newest
 //!   first, the newest being the head and the rest its history.
@@ -13,6 +13,8 @@
 //!   the owner re-asserts with each put (title, state, status, actions,
 //!   `compose`), and a [`feed`]: its messages, the user's replies and
 //!   actions, and markers for done/reopen and state/status changes.
+//! - **guard** ([`Kind::Guard`]): the host's question about an item the git
+//!   guard set aside ([`guard`]), never shown to its owner.
 //!
 //! `owner` is the sending instance's `instance_id`, not its name, so a rename
 //! or rebuild keeps the thread (`owner_name` is only what to show). Instance
@@ -44,6 +46,7 @@
 pub mod clock;
 pub mod feed;
 pub mod form;
+pub mod guard;
 pub mod message;
 pub mod ops;
 pub mod sanitize;
@@ -60,6 +63,7 @@ use crate::devsbd::notify::{Level, Message, Record};
 
 pub use feed::{Block, FeedItem, Field, ItemKind, Marker, MAX_FEED};
 pub use form::{Answer, FormRecord, FormState};
+pub use guard::{GuardAnswer, GuardAsk};
 pub use message::MessageSend;
 pub use sanitize::sanitize;
 pub use thread::{Action, Compose, State, ThreadPut};
@@ -101,6 +105,7 @@ pub enum Kind {
     #[default]
     Notify,
     Thread,
+    Guard,
 }
 
 const UNRESOLVED_OWNER: &str = "name:";
@@ -186,7 +191,7 @@ impl Thread {
         !self.archived
             && match self.kind {
                 Kind::Notify => self.unread,
-                Kind::Thread => self.state == Some(State::NeedsYou),
+                Kind::Thread | Kind::Guard => self.state == Some(State::NeedsYou),
             }
     }
 
@@ -344,7 +349,7 @@ impl Inbox {
 
     pub fn archive_owner(&mut self, owner: &str) -> usize {
         let mut archived = 0;
-        for t in self.threads.iter_mut().filter(|t| t.owner == owner && !t.archived) {
+        for t in self.threads.iter_mut().filter(|t| t.owner == owner && !t.archived && !t.awaits_answer()) {
             t.archived = true;
             archived += 1;
         }
@@ -354,7 +359,7 @@ impl Inbox {
     pub fn prune(&mut self, now: u64) -> usize {
         let before = self.threads.len();
         self.threads.retain(|t| {
-            let retired = t.archived || (t.state == Some(State::Done) && t.events.is_empty());
+            let retired = !t.awaits_answer() && (t.archived || (t.state == Some(State::Done) && t.events.is_empty()));
             !(retired && now.saturating_sub(t.changed_at()) > RETENTION)
         });
         before - self.threads.len()
@@ -645,7 +650,7 @@ impl Inbox {
 
     fn enforce_cap(&mut self, owner: &str, keep: u64) {
         while self.threads.iter().filter(|t| t.owner == owner).count() > THREADS_PER_OWNER {
-            let mine = |t: &Thread| t.owner == owner && t.id != keep;
+            let mine = |t: &Thread| t.owner == owner && t.id != keep && !t.awaits_answer();
             let pos = self
                 .oldest_thread(|t| mine(t) && t.archived)
                 .or_else(|| self.oldest_thread(|t| mine(t) && t.state == Some(State::Done) && t.events.is_empty()))
@@ -1165,6 +1170,7 @@ mod tests {
                 ItemKind::Marker(Marker::Status { from, to }) => {
                     format!("status {} -> {}", from.as_deref().unwrap_or("-"), to.as_deref().unwrap_or("-"))
                 }
+                ItemKind::Marker(Marker::Gone) => "gone".into(),
             })
             .collect()
     }

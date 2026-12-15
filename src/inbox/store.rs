@@ -44,8 +44,10 @@ use anyhow::{Context, Result};
 use super::Inbox;
 use crate::state::State;
 
+pub const FILE: &str = "inbox.json";
+
 pub fn path() -> Result<PathBuf> {
-    Ok(State::path()?.with_file_name("inbox.json"))
+    Ok(State::path()?.with_file_name(FILE))
 }
 
 fn legacy_path(path: &Path) -> PathBuf {

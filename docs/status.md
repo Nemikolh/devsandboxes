@@ -421,10 +421,11 @@ is frozen: no new work on it.
   What you add on the host after the first `run` (a key `host_git`
   refuses, a hook, a remote outside the fork networks, a submodule
   upstream adds) is set aside as a sandbox's would be, until you keep it.
-  An item is asked about only when a command covering its checkout ends
-  on a terminal: one the watch set aside, or one from a `-d` or `--json`
-  verb, waits for the next such command, or `guard keep` / `guard
-  dismiss`. A newly found path is one more check. Hooks the sandbox sets
+  An item is asked about when a command covering its checkout ends on a
+  terminal, and in the dashboard's Inbox; with no dashboard, one the
+  watch set aside, or one from a `-d` or `--json` verb, waits for the
+  next such command, or `guard keep` / `guard dismiss`. A newly found path is one
+  more check. Hooks the sandbox sets
   stay in it (a manager's
   `.git/hooks` shims in the instance's own hooks dir bound over
   `.git/hooks`, husky's `core.hooksPath` moved into the instance's own git
@@ -1415,6 +1416,16 @@ is frozen: no new work on it.
   build. → [model](architecture/inbox/model.md#store); `Inbox::from_json`
 - `thread ls` fails ("too large to list") past ~512 KiB of JSON.
   → [threads](architecture/inbox/threads-and-feed.md); `EVENTS_BODY_CAP`
+- A guard thread whose set-aside item was deleted by hand stays pending
+  (needs-you, never pruned) until the next guard pass that sets something
+  aside for its instance, or an answer to any of its items, which marks it
+  gone. → [model](architecture/inbox/model.md#threads); `Inbox::guard_sync`
+- Each guard thread sync reads every set-aside manifest on the host,
+  answered and dismissed ones included, under the git guard's record
+  lock, so its cost grows with the history of set-aside items until
+  they are deleted. → [mounts and state](architecture/instances/mounts-and-state.md#git-guard);
+  `git_guard::asks::sync`
+  → [model](architecture/inbox/model.md#threads); `Thread::awaits_answer`
 
 ### automations
 

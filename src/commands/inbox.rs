@@ -168,6 +168,7 @@ fn render_detail(style: Style, d: &ThreadDetail, now: u64, utc_offset: i64) -> S
     line(&mut out, &state);
     let owner = style.paint(Role::Name, &s.owner_name);
     let addr = match &s.key {
+        Some(key) if s.kind == "guard" => format!("{owner}  {}", style.dim(&format!("(thread {}, about {key})", s.id))),
         Some(key) => format!("{owner}/{key}  {}", style.dim(&format!("(thread {})", s.id))),
         None => format!("{owner}  {}", style.dim(&format!("(thread {})", s.id))),
     };
@@ -178,7 +179,11 @@ fn render_detail(style: Style, d: &ThreadDetail, now: u64, utc_offset: i64) -> S
     if let Some(link) = &d.link {
         line(&mut out, &format!("{} {link}", style.dim("link:")));
     }
-    if !d.actions.is_empty() {
+    let guard_item = s.kind == "guard" && !d.actions.is_empty();
+    if let (true, Some(key)) = (guard_item, &s.key) {
+        let how = format!("`devsandbox guard keep {key}` or `devsandbox guard dismiss {key}`, or in the dashboard");
+        line(&mut out, &format!("{} {how}", style.dim("answer:")));
+    } else if !d.actions.is_empty() {
         let actions: Vec<String> = d
             .actions
             .iter()
@@ -232,7 +237,8 @@ fn indent(out: &mut String, text: &str, by: usize) {
 fn render_item(out: &mut String, item: &FeedItemView, s: &ThreadSummary, age: &dyn Fn(u64) -> String) {
     match item {
         FeedItemView::Message { at, id, blocks, edited, withdrawn, .. } => {
-            let mut head = format!("{}  {}  message {id}", age(*at), s.owner_name);
+            let from = if s.kind == "guard" { "devsandbox" } else { s.owner_name.as_str() };
+            let mut head = format!("{}  {from}  message {id}", age(*at));
             if *edited {
                 head.push_str(" (edited)");
             }
@@ -267,6 +273,7 @@ fn render_item(out: &mut String, item: &FeedItemView, s: &ThreadSummary, age: &d
             let what = match *marker {
                 "done" => "marked done".to_string(),
                 "reopen" => "reopened".to_string(),
+                "gone" => "the set-aside item is gone: nothing left to answer".to_string(),
                 other => {
                     let side = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
                     format!("{other} {} → {}", side(from), side(to))
@@ -634,6 +641,29 @@ mod tests {
         assert_eq!(again.unwrap_err().code, "closed-form");
         assert_eq!(apply_local(&path, id, &Mutation::Reply(String::new())).unwrap().unwrap_err().code, "invalid");
         assert!(ops::load(&path).unwrap().to_json().unwrap().contains("\"cli\""));
+    }
+
+    #[test]
+    fn a_guard_thread_is_refused_naming_the_guard_commands() {
+        let path = store_path("guard");
+        let ask = crate::inbox::GuardAsk { key: "G-1".into(), title: "A sandbox changed x".into(), body: "b".into() };
+        store::update_at(&path, |i| i.guard_put("d-id", "d", 10, ask)).unwrap();
+        let id = ops::load(&path).unwrap().threads[0].id;
+        for m in [Mutation::Act("keep".into()), Mutation::Done, Mutation::Reopen, Mutation::Reply("hi".into())] {
+            let e = apply_local(&path, id, &m).unwrap().unwrap_err();
+            let shown = api_error(e.code, &e.message).to_string();
+            assert!(shown.contains("`devsandbox guard keep G-1`") && shown.contains("`devsandbox guard dismiss G-1`"), "{shown}");
+        }
+        assert_eq!(ops::load(&path).unwrap().threads[0].state, Some(crate::inbox::State::NeedsYou));
+
+        let inbox = ops::load(&path).unwrap();
+        let shown = render_detail(Style::plain(), &ThreadDetail::of(&inbox.threads[0]), 10, 0);
+        assert!(shown.contains(&format!("d  (thread {id}, about G-1)")), "addressed by its id: {shown}");
+        assert_eq!(locate(&inbox, None, &ThreadArg::parse(&id.to_string()).unwrap()), Ok(id));
+        assert!(!shown.contains("d/G-1"), "an owner/key address wouldn't resolve: {shown}");
+        assert!(shown.contains("answer: `devsandbox guard keep G-1` or `devsandbox guard dismiss G-1`, or in the dashboard"), "{shown}");
+        assert!(!shown.contains("dashboard only"), "{shown}");
+        assert!(shown.contains("devsandbox  message G-1"), "{shown}");
     }
 
     #[test]

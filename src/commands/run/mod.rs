@@ -898,7 +898,7 @@ pub(crate) fn materialize(
         ssh_auth_sock = None;
     }
     let github = crate::git_guard::Github::of(&github_repos, props.access.as_ref(), profile.as_deref());
-    crate::git_guard::guard(instance, &guarded, &github, sandbox_hooks.as_ref());
+    crate::git_guard::guard(instance, instance_id, &guarded, &github, sandbox_hooks.as_ref());
     if let Some(sandbox) = &sandbox_hooks {
         let (hooks_mounts, warnings) = crate::git_guard::hooks::mounts(sandbox);
         warnings.into_iter().for_each(notes::warn);
@@ -926,7 +926,7 @@ pub(crate) fn materialize(
         &plan,
         seccomp.as_deref(),
     )?;
-    let after_lifecycle = crate::git_guard::After::new(instance, &guarded, &github, sandbox_hooks.as_ref());
+    let after_lifecycle = crate::git_guard::After::new(instance, instance_id, &guarded, &github, sandbox_hooks.as_ref());
     let container = container_name.clone();
     backend().connect_networks(&container, &networks)?;
     backend().wire_service_dns(&container, &endpoints)?;

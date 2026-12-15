@@ -165,7 +165,7 @@ impl InboxView {
 
 pub fn title_of(t: &Thread) -> String {
     match t.kind {
-        Kind::Thread => t.title.clone(),
+        Kind::Thread | Kind::Guard => t.title.clone(),
         Kind::Notify => t.head().map_or("", |r| r.msg.lines().next().unwrap_or("")).to_string(),
     }
 }
@@ -212,7 +212,7 @@ fn field_rows(items: &[feed::Field]) -> Vec<PaneLine> {
 
 pub fn chip(t: &Thread) -> PaneLine {
     match t.kind {
-        Kind::Thread => {
+        Kind::Thread | Kind::Guard => {
             let state = t.state.unwrap_or(State::Active);
             let (marker, name) = match state {
                 State::NeedsYou => ("●", "needs you"),
@@ -252,6 +252,7 @@ fn marker_text(m: &Marker) -> String {
     match m {
         Marker::Done { .. } => "done".into(),
         Marker::Reopen { .. } => "reopened".into(),
+        Marker::Gone => "the set-aside item is gone: nothing left to answer".into(),
         Marker::State { from, to } => format!("{} → {}", state_name(*from), state_name(*to)),
         Marker::Status { from: None, to: Some(to) } => format!("status: {}", one_line(to)),
         Marker::Status { from, to } => format!(
@@ -284,10 +285,14 @@ fn feed_lines(t: &Thread, utc_offset: i64) -> Vec<PaneLine> {
                     (true, false) => "  (edited)",
                     _ => "",
                 };
-                lines.push(line(Tone::Dim, format!("{at}  {}{tag}", t.owner_name)));
+                let from = if t.kind == Kind::Guard { "devsandbox" } else { t.owner_name.as_str() };
+                lines.push(line(Tone::Dim, format!("{at}  {from}{tag}")));
                 if !withdrawn {
                     for block in blocks {
                         match block {
+                            feed::Block::Markdown { text } if t.kind == Kind::Guard => {
+                                lines.extend(text.lines().map(|l| line(Tone::Plain, l)))
+                            }
                             feed::Block::Markdown { text } => lines.push(line(Tone::Markdown, text.clone())),
                             feed::Block::Fields { items } => lines.extend(field_rows(items)),
                             feed::Block::Form(f) => {
@@ -354,8 +359,19 @@ const TARGET_KEYS: [(char, &str, bool); 4] =
 
 const STOPPED: &str = " (stopped)";
 
+fn guard_buttons(t: &Thread) -> Vec<PaneLine> {
+    if t.state == Some(State::Done) || !t.is_guard_item() {
+        return Vec::new();
+    }
+    let button = |i: usize, a: crate::inbox::GuardAnswer| {
+        vec![(Tone::Bold, format!("[{}] ", i + 1)), (Tone::Plain, a.label().to_string()), (Tone::Dim, " ⌂".into())]
+    };
+    crate::inbox::GuardAnswer::ALL.into_iter().enumerate().map(|(i, a)| button(i, a)).collect()
+}
+
 pub fn pane_header(t: &Thread, child: Option<&ChildInfo>, target_stopped: bool, utc_offset: i64) -> Vec<HeaderRow> {
-    let mut title = line(Tone::Title, title_of(t));
+    let title_tone = if t.kind == Kind::Guard { Tone::Bold } else { Tone::Title };
+    let mut title = line(title_tone, title_of(t));
     if t.link.is_some() || t.head().is_some_and(|r| r.link.is_some()) {
         title.push((Tone::Link, " ↗".into()));
     }
@@ -386,24 +402,27 @@ pub fn pane_header(t: &Thread, child: Option<&ChildInfo>, target_stopped: bool, 
     if t.archived {
         rows.push(HeaderRow::Line { left: line(Tone::Dim, "(archived: instance removed)"), right: None });
     }
-    let mut buttons: Vec<PaneLine> = t
-        .actions
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            let mut b = vec![(Tone::Bold, format!("[{}] ", i + 1)), (Tone::Plain, a.label.clone())];
-            if target_stopped && a.host.as_ref().is_some_and(super::thread_actions::starts_target) {
-                b.push((Tone::Dim, STOPPED.into()));
-            }
-            if a.host.is_some() {
-                b.push((Tone::Dim, " ⌂".into()));
-            }
-            if a.done {
-                b.push((Tone::Dim, " ✓".into()));
-            }
-            b
-        })
-        .collect();
+    let mut buttons: Vec<PaneLine> = match t.kind {
+        Kind::Guard => guard_buttons(t),
+        _ => t
+            .actions
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let mut b = vec![(Tone::Bold, format!("[{}] ", i + 1)), (Tone::Plain, a.label.clone())];
+                if target_stopped && a.host.as_ref().is_some_and(super::thread_actions::starts_target) {
+                    b.push((Tone::Dim, STOPPED.into()));
+                }
+                if a.host.is_some() {
+                    b.push((Tone::Dim, " ⌂".into()));
+                }
+                if a.done {
+                    b.push((Tone::Dim, " ✓".into()));
+                }
+                b
+            })
+            .collect(),
+    };
     let target = t.kind == Kind::Thread && !t.archived && child.is_none_or(|c| c.name.is_some());
     if target {
         buttons.extend(TARGET_KEYS.iter().map(|(k, label, starts)| {
@@ -427,7 +446,7 @@ pub fn pane_feed(t: &Thread, utc_offset: i64) -> Vec<PaneLine> {
         out.push(Vec::new());
     }
     out.extend(match t.kind {
-        Kind::Thread => feed_lines(t, utc_offset),
+        Kind::Thread | Kind::Guard => feed_lines(t, utc_offset),
         Kind::Notify => note_lines(t, utc_offset),
     });
     out
@@ -649,6 +668,8 @@ impl App {
         match t.kind {
             Kind::Notify => self.request_inbox(Op::RemoveThread(t.id)),
             Kind::Thread => self.mark_thread_done(&t),
+            Kind::Guard if t.is_guard_item() => self.status = Some("answer it with [1] or [2]".into()),
+            Kind::Guard => self.status = Some("the next command on a terminal asks about each; `devsandbox guard ls` lists them".into()),
         }
     }
 

@@ -88,7 +88,11 @@ the feed newest first:
 | `reopen <thread>` | `inbox.thread.reopen` | `decide_reopen` |
 
 All need a live owner thread: a notification is `invalid`, an archived
-thread `denied`.
+thread `denied`, and a guard thread (the git guard asking about an item
+it set aside) `invalid`, naming `devsandbox guard keep <id>` and
+`devsandbox guard dismiss <id>`, which answer it (the overflow thread,
+counting the items past 10 that wait, says the next command on a terminal
+asks about each and names `devsandbox guard ls`).
 
 - `reply`: `-` reads all of stdin, one trailing newline (`\n` or `\r\n`)
   dropped. Blank text is `invalid` (`empty reply`); a thread without

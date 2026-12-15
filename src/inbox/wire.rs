@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::form::{self, ChoiceDefault, FormError, QuestionKind};
 use super::thread::HostVerb;
-use super::{Block, FeedItem, FormRecord, Inbox, ItemKind, Kind, Marker, Op, Thread, feed, ops};
+use super::{Block, FeedItem, FormRecord, GuardAnswer, Inbox, ItemKind, Kind, Marker, Op, Thread, feed, ops};
 
 /// An error answer: a stable machine `code` (docs/reference/api.md, *Errors*) and a
 /// human message.
@@ -97,13 +97,16 @@ pub struct ThreadSummary {
     /// `devsandbox rm`).
     pub owner_name: String,
     pub key: Option<String>,
-    /// `notify` (`devsbd notify` records) or `thread` (`devsbd thread put`).
+    /// `notify` (`devsbd notify` records), `thread` (`devsbd thread put`) or
+    /// `guard` (the host asking about an item the git guard set aside, or
+    /// counting the items past the limit that wait; answered on the host,
+    /// never through `inbox.thread.*`).
     pub kind: &'static str,
     /// `needs-you` | `active` | `done`; `null` on a notify thread.
     pub state: Option<&'static str>,
     pub status: Option<String>,
-    /// A dispatcher thread's title, or a notify thread's newest message,
-    /// first line only (what the dashboard's list shows).
+    /// A dispatcher or guard thread's title, or a notify thread's newest
+    /// message, first line only (what the dashboard's list shows).
     pub title: String,
     /// A notify thread's newest record level (`info` | `warn` | `error`).
     pub level: Option<&'static str>,
@@ -148,7 +151,8 @@ pub struct ActionView {
     /// Pressing it sets the thread done.
     pub done: bool,
     /// The host verb it runs (`vscode`, `terminal`, `logs`, `forward`,
-    /// `open`, `rm`), or `null` for a dispatcher-only action.
+    /// `open`, `rm`, or `guard`: a guard thread's answer, `devsandbox guard
+    /// keep|dismiss`), or `null` for a dispatcher-only action.
     pub host: Option<&'static str>,
     /// Pressing it sends the owner an event: what `inbox.thread.act` does.
     /// `false` means host-only, which the API refuses.
@@ -169,7 +173,9 @@ pub enum FeedItemView {
     /// answer (`null`: an optional one left unanswered).
     Submission { seq: u64, at: u64, message: String, form: String, answers: Value },
     /// `marker`: `done` | `reopen` (the user's; no `from`/`to`), `state` |
-    /// `status` (the owner's change, `from` -> `to`).
+    /// `status` (the owner's change, `from` -> `to`), or `gone` (a guard
+    /// thread's set-aside item no longer exists, so nothing is left to
+    /// answer; no `from`/`to`).
     Marker { seq: u64, at: u64, marker: &'static str, from: Option<String>, to: Option<String> },
 }
 
@@ -355,6 +361,7 @@ impl FeedItemView {
                     Marker::Reopen { .. } => ("reopen", None, None),
                     Marker::State { from, to } => ("state", Some(from.as_str().to_string()), Some(to.as_str().to_string())),
                     Marker::Status { from, to } => ("status", from.clone(), to.clone()),
+                    Marker::Gone => ("gone", None, None),
                 };
                 FeedItemView::Marker { seq, at, marker, from, to }
             }
@@ -375,6 +382,7 @@ fn kind_str(kind: Kind) -> &'static str {
     match kind {
         Kind::Notify => "notify",
         Kind::Thread => "thread",
+        Kind::Guard => "guard",
     }
 }
 
@@ -392,7 +400,7 @@ fn host_verb_str(verb: &HostVerb) -> &'static str {
 impl ThreadSummary {
     pub fn of(t: &Thread) -> Self {
         let title = match t.kind {
-            Kind::Thread => t.title.clone(),
+            Kind::Thread | Kind::Guard => t.title.clone(),
             Kind::Notify => t.head().map_or("", |r| r.msg.lines().next().unwrap_or("")).to_string(),
         };
         Self {
@@ -423,17 +431,30 @@ impl ThreadDetail {
                 .compose
                 .as_ref()
                 .map(|c| ComposeView { placeholder: c.placeholder.clone(), hint: c.hint.clone() }),
-            actions: t
-                .actions
-                .iter()
-                .map(|a| ActionView {
-                    id: a.id.clone(),
-                    label: a.label.clone(),
-                    done: a.done,
-                    host: a.host.as_ref().map(host_verb_str),
-                    sends_event: a.enqueues_event(),
-                })
-                .collect(),
+            actions: match t.kind {
+                Kind::Guard if !t.is_guard_item() => Vec::new(),
+                Kind::Guard => GuardAnswer::ALL
+                    .iter()
+                    .map(|a| ActionView {
+                        id: a.id().into(),
+                        label: a.label().into(),
+                        done: true,
+                        host: Some("guard"),
+                        sends_event: false,
+                    })
+                    .collect(),
+                _ => t
+                    .actions
+                    .iter()
+                    .map(|a| ActionView {
+                        id: a.id.clone(),
+                        label: a.label.clone(),
+                        done: a.done,
+                        host: a.host.as_ref().map(host_verb_str),
+                        sends_event: a.enqueues_event(),
+                    })
+                    .collect(),
+            },
             feed: t.feed.iter().map(|i| FeedItemView::of(i, &t.feed)).collect(),
             notes: t
                 .notes
@@ -503,8 +524,12 @@ pub fn resolve<'a>(inbox: &'a Inbox, addr: &Addr) -> Result<&'a Thread, ApiError
 
 pub fn user_target<'a>(inbox: &'a Inbox, addr: &Addr) -> Result<&'a Thread, ApiError> {
     let t = resolve(inbox, addr)?;
-    if t.kind != Kind::Thread {
-        return Err(ApiError::invalid(format!("thread {} is a notification, not an owner thread", t.id)));
+    match t.kind {
+        Kind::Thread => {}
+        Kind::Guard => return Err(ApiError::invalid(super::guard::refusal(t))),
+        Kind::Notify => {
+            return Err(ApiError::invalid(format!("thread {} is a notification, not an owner thread", t.id)));
+        }
     }
     if t.archived {
         return Err(ApiError::denied(format!("thread {} is archived: its owner was removed", t.id)));

@@ -41,6 +41,7 @@ pub use inbox::{
 };
 pub use forms::{form_lines, form_title, forms_offset, pinned_forms, FormSpot};
 pub use actions::{PendingDone, VerbEnd, not_yet_code};
+pub use thread_actions::GuardRefusal;
 pub use identity::{IdentityOn, IdentityReq};
 pub use procs::{PendingSessionRm, PendingSignal, Signal};
 pub use selection::{copy_key_intercepted, Extract};
@@ -155,6 +156,8 @@ pub struct App {
     pub inbox: InboxView,
     pub pending_inbox: Vec<crate::inbox::Op>,
     pub pending_open: Option<String>,
+    pub pending_guard: Option<(String, crate::inbox::GuardAnswer)>,
+    pub guard_running: std::collections::BTreeSet<String>,
     pub thread_children: BTreeMap<String, BTreeMap<String, String>>,
     pub snapshot_error: Option<crate::tui::data::FetchError>,
     pub machines: Vec<crate::serve::snapshots::SnapshotMachine>,
@@ -223,6 +226,8 @@ impl App {
             inbox: InboxView::default(),
             pending_inbox: Vec::new(),
             pending_open: None,
+            pending_guard: None,
+            guard_running: std::collections::BTreeSet::new(),
             thread_children: BTreeMap::new(),
             snapshot_error: None,
             machines: Vec::new(),

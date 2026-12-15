@@ -87,8 +87,9 @@ the owner's thread outright.
 (the owner's: `id`, `blocks`, `edited`, `withdrawn`, `form` record),
 `reply`, `action`, `submission` (the user's, each with the `client` that
 made it: stored for the user's audit, never on events or the API), and
-`marker`: `done`/`reopen` (the user's) or `state`/`status` (an owner put
-changing those).
+`marker`: `done`/`reopen` (the user's), `state`/`status` (an owner put
+changing those), or `gone` (a guard thread's set-aside item no longer
+exists).
 
 - `push`: a status marker right after another merges into it (earlier
   `from`, new `to` and `at`); a merge back to the start removes it. State

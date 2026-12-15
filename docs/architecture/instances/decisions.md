@@ -144,9 +144,13 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   `guard dismiss` instead. The question comes after the command, not at
   each pass: in `run` a pass runs before create and after the lifecycle,
   whose commands may own the terminal, and one place asks about the
-  watch's items too. Rejected: keeping a set-aside item from the desktop
-  notice (it carries no action on every desktop and isn't shown
-  headless) or a dashboard modal.
+  watch's items too. Each item is also an Inbox thread the dashboard
+  answers with the same two choices, run on the host: an item the watch
+  set aside while the user works in the dashboard is asked about there,
+  not at some later command, and whichever answer comes first marks it
+  answered everywhere. Rejected: keeping a set-aside item from the
+  desktop notice (it carries no action on every desktop and isn't shown
+  headless).
 - Why a base with no `.git` at its first run is recorded absent: a
   `.git` there later is the sandbox's, and a first record of it would
   hold the sandbox's writes as the user's; so it is set aside, and what
@@ -390,7 +394,7 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   `git_guard::checks::pass`, `git_guard::checks::index`,
   `commands::run::git::host_git_index`, `git_guard::acts::apply`,
   `git_guard::record::Checkout`, `git_guard::fs::Tree`,
-  `git_guard::keep::keep`, `git_guard::off`, `commands::run::git::recordable`,
+  `git_guard::keep::keep`, `git_guard::asks::sync`, `git_guard::off`, `commands::run::git::recordable`,
   `git_guard::checks::urls`, `git_guard::lookup::Lookups`,
   `broker::github::fetch_network`, `git_guard::hooks::Sandbox`,
   `git_guard::watch_pass`, `git_guard::Held`, `serve::guard::Watcher`

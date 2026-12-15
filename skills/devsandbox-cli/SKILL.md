@@ -290,7 +290,10 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      `run`, `rebuild`, `start`, `stop` and `rm` on a terminal (not
      `--json`) ask the user about each pending item of the instance's
      checkouts once they succeed; a failed one names `guard keep` /
-     `guard dismiss` for each instead.
+     `guard dismiss` for each instead. Each pending item is also a
+     `guard` thread in the Inbox (`inbox ls`), answered in the dashboard;
+     `inbox act|done|reply` refuse it, naming `guard keep` / `guard
+     dismiss`.
    - **`guard keep <id>`** — record that item's findings as the user's and
      put it back (a moved `core.hooksPath` back into the checkout's
      config; the user's to run, never an agent's); refused when its

@@ -27,7 +27,9 @@
 //! else `inbox::ops::apply` writes them here, minting event ids and times under
 //! the store lock where every dashboard's writes serialize. The store reloads
 //! when its stamp moves, stamped before loading: a write in between costs one
-//! more reload, while stamping after could hide it.
+//! more reload, while stamping after could hide it. A guard thread's answer
+//! (`git_guard::keep`) runs here too, on a thread of its own: it waits on the
+//! git guard's record lock, which the daemon's watch holds for a whole pass.
 //!
 //! Process targets come from the snapshot, so after anything that changes
 //! what runs the procs refetch waits for the next push. Every dashboard verb
@@ -291,6 +293,9 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
                 app.status = Some(status);
             }
         }
+        if let Some((id, answer)) = app.take_pending_guard() {
+            codes.push(spawn_guard_answer(id, answer));
+        }
 
         if let Some(req) = app.take_pending_port() {
             daemon.forward_add(req);
@@ -375,6 +380,10 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
             Ok(OpDone::LeakRefused { instance, goto, note, exposed }) => {
                 app.status = None;
                 app.code_refused(instance, goto, note, exposed);
+                false
+            }
+            Ok(OpDone::Guard { id, outcome }) => {
+                app.guard_answered(&id, outcome);
                 false
             }
             Err(TryRecvError::Empty) => true,
@@ -787,6 +796,27 @@ fn copy_on_host(text: &[u8]) {
 enum OpDone {
     Status(String),
     LeakRefused { instance: String, goto: Option<Goto>, note: Option<String>, exposed: bool },
+    Guard { id: String, outcome: std::result::Result<String, app::GuardRefusal> },
+}
+
+fn spawn_guard_answer(id: String, answer: inbox::GuardAnswer) -> Receiver<OpDone> {
+    use crate::commands::guard::{dismissed_line, kept_line};
+    use crate::git_guard::keep;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let answered = match answer {
+            inbox::GuardAnswer::Keep => keep::keep(&id).map(|k| (kept_line(&k), k.inbox)),
+            inbox::GuardAnswer::Dismiss => keep::dismiss(&id).map(|d| (dismissed_line(&d.manifest), d.inbox)),
+        };
+        let line = |text: &str| crate::git_guard::one_line(text);
+        let outcome = match answered {
+            Ok((done, None)) => Ok(line(&done)),
+            Ok((done, Some(warning))) => Ok(line(&format!("{done} · {warning}"))),
+            Err(e) => Err(app::GuardRefusal { why: line(&format!("{e:#}")), set_aside: keep::still_set_aside(&id) }),
+        };
+        let _ = tx.send(OpDone::Guard { id, outcome });
+    });
+    rx
 }
 
 

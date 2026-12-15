@@ -29,6 +29,14 @@
 //! checkouts it covered ([`noted`]) for the question asked once the command
 //! is done (`commands::guard::ask_noted`), and with [`ask_after`] on, a tell
 //! leaves out the commands that answer it, since the question follows.
+//! Every pass that sets an item aside, the watch's too, also syncs the
+//! instance's guard threads in the Inbox (`asks`), and every answer
+//! ([`keep`]) marks its thread done (or gone) and syncs again, so the
+//! dashboard can ask too. All of it runs under the record's lock, taken
+//! before the Inbox's: nothing takes them the other way round, and an
+//! answer can't slip between reading a manifest and writing its thread.
+//! The Inbox is `inbox.json` beside the record; failing to write it is one
+//! more tell.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -41,6 +49,7 @@ use crate::config::{substitute, Config, MountContext, SandboxProperties};
 use crate::state::{Instance, State};
 
 mod acts;
+mod asks;
 mod checks;
 mod fs;
 mod held;
@@ -242,14 +251,15 @@ fn record_clone_at(path: &Path, clone: &Path, seeded: bool, now: u64) -> Result<
     })
 }
 
-pub(crate) fn guard(instance: &str, binds: &[Bind], github: &Github, sandbox: Option<&hooks::Sandbox>) {
+pub(crate) fn guard(instance: &str, owner: &str, binds: &[Bind], github: &Github, sandbox: Option<&hooks::Sandbox>) {
     let others = if binds.iter().any(|b| b.off) { binders(instance) } else { Some(Vec::new()) };
     let now = Instance::now();
     let tells = match paths() {
         Ok((record, dir)) => {
             let net = networks(&record, github, now);
             let asking = ASKING.load(Ordering::Relaxed);
-            guard_noting(&record, &dir, instance, binds, others.as_deref(), now, &*net, sandbox, asking)
+            let who = Who { instance, owner };
+            guard_noting(&record, &dir, who, binds, others.as_deref(), now, &*net, sandbox, asking)
         }
         Err(e) => vec![format!("git guard: {e:#}")],
     };
@@ -260,7 +270,7 @@ pub(crate) fn guard(instance: &str, binds: &[Bind], github: &Github, sandbox: Op
 fn guard_noting(
     record: &Path,
     dir: &Path,
-    instance: &str,
+    who: Who,
     binds: &[Bind],
     others: Option<&[(PathBuf, bool)]>,
     now: u64,
@@ -268,10 +278,17 @@ fn guard_noting(
     sandbox: Option<&hooks::Sandbox>,
     asking: bool,
 ) -> Vec<String> {
-    let tells = guard_core(record, dir, instance, binds, others, now, fs::PASS_BUDGET, net, sandbox, None, asking).tells;
+    let tells = guard_core(record, dir, who, binds, others, now, fs::PASS_BUDGET, net, sandbox, None, asking).tells;
     note(checkouts_at(record, binds));
     tells
 }
+
+#[derive(Debug, Clone, Copy)]
+struct Who<'a> {
+    instance: &'a str,
+    owner: &'a str,
+}
+
 
 pub(crate) fn one_line(text: &str) -> String {
     crate::inbox::sanitize(text).replace('\n', " ")
@@ -319,7 +336,7 @@ pub(crate) fn guard_instance(key: &str, inst: &Instance) {
     let resolved = inst.config_dir.as_deref().and_then(|dir| Config::load(dir).and_then(|c| c.resolve_sandbox(&inst.sandbox)).ok());
     let props = resolved.as_ref().map(|r| &r.properties);
     let github = Github::of(&inst.github_repos, props.and_then(|p| p.access.as_ref()), inst.profile.as_deref());
-    guard(key, &binds_with(inst, props), &github, hooks::of_instance(inst).as_ref());
+    guard(key, &inst.instance_id, &binds_with(inst, props), &github, hooks::of_instance(inst).as_ref());
 }
 
 #[derive(Debug, Clone, Default)]
@@ -410,7 +427,8 @@ pub(crate) fn watch_pass(
     match paths() {
         Ok((record, dir)) => {
             let net = networks(&record, &github, now);
-            guard_core(&record, &dir, key, &own, Some(&others), now, fs::PASS_BUDGET, &*net, sandbox.as_ref(), Some(watching), false)
+            let who = Who { instance: key, owner: &inst.instance_id };
+            guard_core(&record, &dir, who, &own, Some(&others), now, fs::PASS_BUDGET, &*net, sandbox.as_ref(), Some(watching), false)
         }
         Err(e) => Guarded { tells: vec![format!("git guard: {e:#}")], ..Guarded::default() },
     }
@@ -418,16 +436,17 @@ pub(crate) fn watch_pass(
 
 pub(crate) struct After {
     instance: String,
+    owner: String,
     binds: Vec<(PathBuf, Option<PathBuf>, bool)>,
     github: Github,
     sandbox: Option<hooks::Sandbox>,
 }
 
 impl After {
-    pub(crate) fn new(instance: &str, binds: &[Bind], github: &Github, sandbox: Option<&hooks::Sandbox>) -> After {
+    pub(crate) fn new(instance: &str, owner: &str, binds: &[Bind], github: &Github, sandbox: Option<&hooks::Sandbox>) -> After {
         let binds = binds.iter().map(|b| (b.base.to_path_buf(), b.worktree.map(Path::to_path_buf), b.off)).collect();
         let sandbox = sandbox.map(|s| hooks::Sandbox { created: true, ..s.clone() });
-        After { instance: instance.to_string(), binds, github: github.clone(), sandbox }
+        After { instance: instance.to_string(), owner: owner.to_string(), binds, github: github.clone(), sandbox }
     }
 }
 
@@ -435,7 +454,7 @@ impl Drop for After {
     fn drop(&mut self) {
         let binds: Vec<_> =
             self.binds.iter().map(|(base, wt, off)| Bind { base, worktree: wt.as_deref(), off: *off }).collect();
-        guard(&self.instance, &binds, &self.github, self.sandbox.as_ref());
+        guard(&self.instance, &self.owner, &binds, &self.github, self.sandbox.as_ref());
     }
 }
 
@@ -559,7 +578,9 @@ pub(crate) fn watch_pass_at(record: &Path, dir: &Path, instance: &str, binds: &[
         held.hold(&base);
     }
     let watching = Some(Watching { held, deep, stop: &|| false });
-    guard_core(record, dir, instance, binds, Some(&[]), 3, fs::PASS_BUDGET, &lookup::Offline::default(), None, watching, false)
+    let owner = format!("{instance}-id");
+    let who = Who { instance, owner: &owner };
+    guard_core(record, dir, who, binds, Some(&[]), 3, fs::PASS_BUDGET, &lookup::Offline::default(), None, watching, false)
 }
 
 #[cfg(test)]
@@ -593,14 +614,15 @@ fn guard_within(
     net: &dyn Networks,
     sandbox: Option<&hooks::Sandbox>,
 ) -> Vec<String> {
-    guard_core(record, dir, instance, binds, others, now, reads, net, sandbox, None, false).tells
+    let owner = format!("{instance}-id");
+    guard_core(record, dir, Who { instance, owner: &owner }, binds, others, now, reads, net, sandbox, None, false).tells
 }
 
 #[allow(clippy::too_many_arguments, reason = "the guard's inputs, each injected by its tests")]
 fn guard_core(
     record: &Path,
     dir: &Path,
-    instance: &str,
+    who: Who,
     binds: &[Bind],
     others: Option<&[(PathBuf, bool)]>,
     now: u64,
@@ -610,6 +632,7 @@ fn guard_core(
     watching: Option<Watching>,
     asking: bool,
 ) -> Guarded {
+    let inbox = asks::inbox(record);
     let guarded = Record::update_at(record, |record| {
         let (scopes, tells) = scopes(binds, record);
         let mut out = Guarded { tells, ..Guarded::default() };
@@ -628,7 +651,8 @@ fn guard_core(
             let ctx = acts::Ctx {
                 record: held,
                 dir: &dir.join(checkout_name(&scope.common)),
-                instance,
+                instance: who.instance,
+                owner: who.owner,
                 now,
                 budget: &copies,
                 net,
@@ -652,6 +676,9 @@ fn guard_core(
             out.tells.extend(told);
         }
         out.tells.extend(net.save().map(|why| format!("git guard: {why}")));
+        if out.acted.iter().any(|a| a.id.is_some()) {
+            out.tells.extend(asks::sync(&inbox, dir, who.owner));
+        }
         out
     });
     guarded.unwrap_or_else(|e| Guarded { tells: vec![format!("git guard: {e:#}")], ..Guarded::default() })
@@ -696,3 +723,8 @@ fn scopes(binds: &[Bind], record: &Record) -> (Vec<(Scope, bool)>, Vec<String>) 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn ask_for_tests(m: &Manifest) -> crate::inbox::GuardAsk {
+    asks::ask(m, Path::new("/d/G-1"))
+}

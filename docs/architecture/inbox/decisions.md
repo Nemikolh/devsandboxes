@@ -54,13 +54,50 @@ event op; a denial is one `error` record to the author. Because ids are
 never reused, `devsandbox rm` archives the owner's threads rather than
 deleting them, and a per-owner cap bounds how many one owner holds.
 
+The host writes one more kind under an instance: a guard thread
+(`Kind::Guard`), asking about an item the git guard set aside from that
+instance's sandbox. It is owned by the instance, so the cap counts it and
+`rm` archives it once answered (a pending one stays live, still needing
+the user), but the owner never sees it: every owner path matches
+owner threads only, a container can't create, change or remove one, its
+two actions are fixed by the kind, and no user op on it reaches the owner.
+`devsandbox inbox` and the API refuse it, naming `devsandbox guard keep` and
+`guard dismiss`; the dashboard answers it on the host (`git_guard::keep`),
+even once the owner is removed. An owner holds at most
+`MAX_PENDING_GUARD` pending ones; past that one overflow thread counts the
+items that wait, and each answer promotes the oldest. Its writes run
+under the git guard's record lock, then the Inbox's, never the other
+way. A dismiss refused because the item is kept
+already still marks the thread done with that answer, so a thread left
+pending by a race resolves on the next attempt. Until answered it is never pruned or
+evicted.
+
 - Why: threads carry the user's answers, so a compromised sandbox must not
   read another's; threads outlive the owner's restarts, rebuilds and
-  removal, and stay findable after.
+  removal, and stay findable after. A guard thread's answer is the host
+  user's about the host's checkout, and its actions run on the host, so it
+  belongs to the host; it hangs off the instance only so the user sees
+  which sandbox made the change and `rm` files it away. A pending one is
+  exempt from pruning, eviction and archiving, so the cap is what bounds
+  the store: a sandbox planting again and again would otherwise grow
+  `inbox.json` without limit and bury other instances' questions; the
+  overflow thread still tells the user how many wait, and recomputing it
+  from the items on disk at every sync keeps it right with no count to
+  drift. One lock order means an answer can't slip between a pass reading
+  a manifest and writing its thread.
 - Rejected: shared or grantable thread access (a compromised sandbox reads
   what the user told another); `dispatcher` implying thread ownership (a
   dispatcher that only spawns children shouldn't; it declares both when it
   wants threads); deleting threads on `rm` (erases the user's history, and
-  ids are never reused anyway).
+  ids are never reused anyway); a dashboard modal for the git guard's
+  questions (a second place to look, while the Inbox is where the user
+  already answers what needs them); owner-visible guard threads (the
+  sandbox would read what was set aside from it and how the user
+  answered); a thread per item with no cap (one sandbox fills the store);
+  dropping items past the cap from the Inbox silently (the user wouldn't
+  know more wait); rendering a guard thread's text as markdown (a planted
+  value would show as something else, and the user would keep it on a
+  lie).
 - Code: `inbox::ops::thread_id`, `commands::dispatch::is_inbox_owner`,
-  `inbox::Inbox::archive_owner`, `inbox::Inbox::enforce_cap`
+  `inbox::Inbox::archive_owner`, `inbox::Inbox::enforce_cap`,
+  `inbox::guard`, `inbox::wire::user_target`

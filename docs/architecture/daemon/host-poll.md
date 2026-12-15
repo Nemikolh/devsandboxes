@@ -216,8 +216,11 @@ Each pass's tells go to `serve.log`, a standing warning only when it first
 appears (`fresh_tells`: what the instance's last pass didn't tell), and
 each act it makes is a desktop notice
 ([mounts and state](../instances/mounts-and-state.md#git-guard), *Tells*),
-a repeat at the same path dropped for a minute (`RateLimit`'s key). The
-thread stops with the host: a drain's `Host::quiesce` tells it to stop
+a repeat at the same path dropped for a minute (`RateLimit`'s key), and
+each item it sets aside an Inbox guard thread the dashboard answers, at
+most `MAX_PENDING_GUARD` (10) pending per instance with one more counting
+the rest ([mounts and state](../instances/mounts-and-state.md#git-guard), *The
+Inbox*). The thread stops with the host: a drain's `Host::quiesce` tells it to stop
 after the poll stops; then no pass starts, and a running one reads no
 more indexes, skips its URL check and its second lookup pass, and acts on
 what it found. Dropping `Host` waits up to `JOIN_WAIT` (3 s) for the

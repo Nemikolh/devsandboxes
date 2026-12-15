@@ -7,6 +7,8 @@ struct Data {
     dir: PathBuf,
 }
 
+const WEB: Who = Who { instance: "web", owner: "web-id" };
+
 fn data(root: &Path) -> Data {
     Data { record: root.join("data/git-guard.toml"), dir: root.join("data/git-guard") }
 }
@@ -568,7 +570,7 @@ fn a_config_rewritten_between_the_check_and_the_move_lists_what_was_taken() {
     git_in(&base, &["config", "core.sshCommand", "pwn"]);
 
     let copies = fs::Budget::new(fs::COPY_BUDGET);
-    let ctx = acts::Ctx { record: &held, dir: &d.dir.join(checkout_name(&git)), instance: "web", now: 3, budget: &copies, net: &lookup::Offline::default(), sandbox: None, held: None, asking: false };
+    let ctx = acts::Ctx { record: &held, dir: &d.dir.join(checkout_name(&git)), instance: "web", owner: "web-id", now: 3, budget: &copies, net: &lookup::Offline::default(), sandbox: None, held: None, asking: false };
     let tells = no_waits(acts::apply(&ctx, &scope, pass));
     assert!(tells.len() == 1 && tells[0].contains("core.sshcommand = pwn") && tells[0].contains("core.fsmonitor"), "{tells:?}");
     let (_, m) = &set_aside(&d, &git)[0];
@@ -1154,9 +1156,9 @@ fn dismiss_leaves_the_item_set_aside_with_its_answer_and_keep_still_takes_it_bac
     assert_eq!(keep::list_at(&d.dir).unwrap().0[0].manifest.answer, None, "pending until answered");
 
     let dismissed = keep::dismiss_at(&d.record, &d.dir, &id).unwrap();
-    assert_eq!(dismissed.answer, Some(Answer::Dismissed));
+    assert_eq!(dismissed.manifest.answer, Some(Answer::Dismissed));
     let (listed, _) = keep::list_at(&d.dir).unwrap();
-    assert_eq!(listed[0].manifest, dismissed, "the answer round-trips through the manifest");
+    assert_eq!(listed[0].manifest, dismissed.manifest, "the answer round-trips through the manifest");
     assert!(listed[0].kept().unwrap().is_file(), "the item stays set aside");
     assert!(!std::fs::read_to_string(git.join("config")).unwrap().contains("alias"));
     assert_eq!(checked_at(&d.record, &d.dir, "web", &binds, 4), Vec::<String>::new(), "nothing new to set aside");
@@ -1179,9 +1181,14 @@ fn a_kept_item_is_never_dismissed() {
     .unwrap();
     assert_eq!(m.answer, Some(Answer::Kept));
     std::fs::write(at.join(MANIFEST), toml::to_string(&m).unwrap()).unwrap();
+    let inbox = d.record.with_file_name(crate::inbox::store::FILE);
+    let ask = crate::inbox::GuardAsk { key: "G-1".into(), title: "t".into(), body: "b".into() };
+    crate::inbox::store::update_at(&inbox, |i| i.guard_put("web-id", "web", 1, ask)).unwrap();
     let err = format!("{:#}", keep::dismiss_at(&d.record, &d.dir, "G-1").unwrap_err());
     assert!(err.contains("kept already"), "{err}");
     assert_eq!(keep::list_at(&d.dir).unwrap().0[0].manifest.answer, Some(Answer::Kept));
+    let t = guard_threads(&d).remove(0);
+    assert_eq!((t.state, answers(&t)), (Some(crate::inbox::State::Done), vec!["keep".to_string()]), "the refusal resolves a thread left pending");
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -1220,7 +1227,7 @@ fn a_tell_leaves_out_the_commands_only_when_a_question_follows_and_the_pass_note
     let net = lookup::Offline::default();
     let pass = |key: &str, now, asking| {
         git_in(&base, &["config", key, "!sh"]);
-        no_waits(guard_noting(&d.record, &d.dir, "web", &binds, Some(&[]), now, &net, None, asking))
+        no_waits(guard_noting(&d.record, &d.dir, WEB, &binds, Some(&[]), now, &net, None, asking))
     };
     let asked = pass("alias.a", 3, true);
     assert!(asked.len() == 1 && asked[0].contains("alias.a") && !asked[0].contains("devsandbox guard"), "{asked:?}");
@@ -2069,5 +2076,155 @@ fn a_seed_never_drops_a_checkouts_record_of_that_base() {
     assert!(!before.clone);
     record_clone_at(&d.record, &base, true, 2).unwrap();
     assert_eq!(Record::load_at(&d.record).unwrap().checkouts[&key(&git)], before);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn guard_threads(d: &Data) -> Vec<crate::inbox::Thread> {
+    let inbox = crate::inbox::ops::load(&d.record.with_file_name(crate::inbox::store::FILE)).unwrap();
+    inbox.threads.into_iter().filter(|t| t.kind == crate::inbox::Kind::Guard).collect()
+}
+
+fn answers(t: &crate::inbox::Thread) -> Vec<String> {
+    t.feed
+        .iter()
+        .filter_map(|i| match &i.kind {
+            crate::inbox::ItemKind::Action { action, .. } => Some(action.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_command_pass_puts_each_item_it_sets_aside_in_the_inbox_and_each_answer_marks_it_done() {
+    let root = temp("guard-inbox-command");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    git_in(&base, &["config", "core.fsmonitor", "/tmp/pwn"]);
+    std::fs::write(git.join("hooks/post-checkout"), "#!/bin/sh\n").unwrap();
+    let net = lookup::Offline::default();
+
+    let tells = no_waits(guard_noting(&d.record, &d.dir, WEB, &binds, Some(&[]), 3, &net, None, true));
+    assert_eq!(tells.len(), 2, "{tells:?}");
+    let aside = set_aside(&d, &git);
+    let threads = guard_threads(&d);
+    assert_eq!(threads.len(), 2);
+    for (id, m) in &aside {
+        let t = threads.iter().find(|t| t.key.as_deref() == Some(id.as_str())).unwrap();
+        assert_eq!((t.owner.as_str(), t.owner_name.as_str()), ("web-id", "web"));
+        assert!(t.needs_you() && t.awaits_answer(), "pending: it needs the user");
+        assert_eq!(t.title, format!("A sandbox changed {}", m.path.display()));
+        let body = crate::inbox::feed::markdown_of(match &t.feed[0].kind {
+            crate::inbox::ItemKind::Message { blocks, .. } => blocks,
+            other => panic!("{other:?}"),
+        });
+        assert!(body.contains("instance `web` changed") && body.ends_with("Did you make this change?"), "{body}");
+        assert!(!body.contains("devsandbox guard keep"), "the Inbox's buttons answer it: {body}");
+    }
+    guard_noting(&d.record, &d.dir, WEB, &binds, Some(&[]), 4, &net, None, true);
+    assert_eq!(guard_threads(&d).len(), 2, "a clean pass adds nothing");
+
+    let (config, hook) = (&aside[0].0, &aside[1].0);
+    let kept = keep::keep_at(&d.record, &d.dir, config).unwrap();
+    assert_eq!(kept.inbox, None);
+    let dismissed = keep::dismiss_at(&d.record, &d.dir, hook).unwrap();
+    assert_eq!(dismissed.inbox, None);
+    let threads = guard_threads(&d);
+    let of = |id: &str| threads.iter().find(|t| t.key.as_deref() == Some(id)).unwrap();
+    assert_eq!((of(config).state, answers(of(config))), (Some(crate::inbox::State::Done), vec!["keep".to_string()]));
+    assert_eq!((of(hook).state, answers(of(hook))), (Some(crate::inbox::State::Done), vec!["dismiss".to_string()]));
+    assert!(threads.iter().all(|t| !t.needs_you() && !t.awaits_answer()));
+
+    keep::keep_at(&d.record, &d.dir, hook).unwrap();
+    assert_eq!(answers(&guard_threads(&d).into_iter().find(|t| t.key.as_deref() == Some(hook.as_str())).unwrap()), ["dismiss", "keep"]);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_watch_pass_puts_what_it_sets_aside_in_the_inbox() {
+    let root = temp("guard-inbox-watch");
+    let d = data(&root);
+    let base = root.join("base");
+    init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    git_in(&base, &["config", "alias.y", "!sh"]);
+    let g = watch_pass_at(&d.record, &d.dir, "web", &binds, &mut Held::default(), false);
+    let ids: Vec<String> = g.acted.iter().filter_map(|a| a.id.clone()).collect();
+    let threads = guard_threads(&d);
+    assert_eq!(threads.iter().map(|t| t.key.clone().unwrap()).collect::<Vec<_>>(), ids);
+    assert_eq!((threads[0].owner.as_str(), threads[0].needs_you()), ("web-id", true));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_inbox_that_cannot_be_written_is_a_warning_never_a_failed_pass_or_answer() {
+    let root = temp("guard-inbox-broken");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    std::fs::create_dir_all(d.record.with_file_name(crate::inbox::store::FILE)).unwrap();
+    git_in(&base, &["config", "alias.y", "!sh"]);
+    let net = lookup::Offline::default();
+    let tells = no_waits(guard_noting(&d.record, &d.dir, WEB, &binds, Some(&[]), 3, &net, None, true));
+    assert_eq!(tells.len(), 2, "{tells:?}");
+    assert!(tells[1].starts_with("git guard: cannot add what it set aside to the Inbox"), "{tells:?}");
+    assert!(!std::fs::read_to_string(git.join("config")).unwrap().contains("alias"), "set aside all the same");
+    let kept = keep::keep_at(&d.record, &d.dir, &only_id(&d)).unwrap();
+    assert!(kept.inbox.unwrap().contains("cannot mark"));
+    assert!(std::fs::read_to_string(git.join("config")).unwrap().contains("alias"), "kept all the same");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn answering_an_item_that_no_longer_exists_marks_its_thread_gone() {
+    let root = temp("guard-inbox-gone");
+    let d = data(&root);
+    std::fs::create_dir_all(&d.dir).unwrap();
+    let inbox = d.record.with_file_name(crate::inbox::store::FILE);
+    let ask = |key: &str| crate::inbox::GuardAsk { key: key.into(), title: "t".into(), body: "b".into() };
+    crate::inbox::store::update_at(&inbox, |i| [ask("G-1"), ask("G-2")].map(|a| i.guard_put("web-id", "web", 1, a))).unwrap();
+    let err = format!("{:#}", keep::keep_at(&d.record, &d.dir, "G-1").err().unwrap());
+    assert!(err.contains("no set-aside item `G-1`"), "{err}");
+    let err = format!("{:#}", keep::dismiss_at(&d.record, &d.dir, "G-2").unwrap_err());
+    assert!(err.contains("no set-aside item `G-2`"), "{err}");
+    for t in guard_threads(&d) {
+        let gone = t.feed.iter().any(|i| i.kind == crate::inbox::ItemKind::Marker(crate::inbox::Marker::Gone));
+        assert_eq!((t.state, gone, answers(&t)), (Some(crate::inbox::State::Done), true, Vec::<String>::new()), "gone, neither kept nor dismissed");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_flooding_pass_asks_about_ten_items_and_answers_refill_the_slots() {
+    use crate::inbox::guard::MAX_PENDING_GUARD;
+    let root = temp("guard-inbox-flood");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    let binds = [Bind { base: &base, worktree: None, off: false }];
+    recorded(&d, &binds);
+    for n in 0..MAX_PENDING_GUARD + 2 {
+        std::fs::write(git.join(format!("hooks/hook-{n:02}")), "#!/bin/sh\n").unwrap();
+    }
+    let net = lookup::Offline::default();
+    guard_noting(&d.record, &d.dir, WEB, &binds, Some(&[]), 3, &net, None, true);
+    let state = |d: &Data| {
+        let threads = guard_threads(d);
+        let open = threads.iter().filter(|t| t.is_guard_item() && t.awaits_answer()).count();
+        let more = threads.iter().find(|t| !t.is_guard_item()).map(|t| (t.title.clone(), t.awaits_answer()));
+        (open, more)
+    };
+    assert_eq!(state(&d), (MAX_PENDING_GUARD, Some(("2 more changes from `web` wait for your answer".into(), true))));
+    let asked: Vec<String> = guard_threads(&d).into_iter().filter(|t| t.is_guard_item()).filter_map(|t| t.key).collect();
+    keep::keep_at(&d.record, &d.dir, &asked[0]).unwrap();
+    assert_eq!(state(&d), (MAX_PENDING_GUARD, Some(("1 more change from `web` waits for your answer".into(), true))));
+    keep::dismiss_at(&d.record, &d.dir, &asked[1]).unwrap();
+    assert_eq!(state(&d).0, MAX_PENDING_GUARD);
+    assert!(!state(&d).1.unwrap().1, "every item has its own question again");
     std::fs::remove_dir_all(&root).unwrap();
 }

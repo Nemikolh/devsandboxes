@@ -29,21 +29,36 @@ pub(crate) fn keep(id: &str) -> Result<Kept> {
     keep_at(&record, &dir, id)
 }
 
-pub(crate) fn dismiss(id: &str) -> Result<Manifest> {
+pub(crate) fn still_set_aside(id: &str) -> bool {
+    let Ok((_, dir)) = super::paths() else { return false };
+    let manifest = locate(&dir, id).ok().flatten().and_then(|at| read_manifest(&at).ok());
+    manifest.is_some_and(|m| m.answer != Some(Answer::Kept))
+}
+
+pub(crate) fn dismiss(id: &str) -> Result<Dismissed> {
     let (record, dir) = super::paths()?;
     dismiss_at(&record, &dir, id)
 }
 
-pub(super) fn dismiss_at(record: &Path, dir: &Path, id: &str) -> Result<Manifest> {
+#[derive(Debug)]
+pub(crate) struct Dismissed {
+    pub manifest: Manifest,
+    pub inbox: Option<String>,
+}
+
+pub(super) fn dismiss_at(record: &Path, dir: &Path, id: &str) -> Result<Dismissed> {
+    let inbox = super::asks::inbox(record);
     Record::update_at(record, |_| {
-        let at = find(dir, id)?;
+        let Some(at) = locate(dir, id)? else { return Err(gone_locked(&inbox, dir, id)) };
         let mut manifest = read_manifest(&at)?;
         if manifest.answer == Some(Answer::Kept) {
-            bail!("{id} is kept already: you said you made this change");
+            let also = super::asks::answered(&inbox, dir, &manifest, Answer::Kept).map(|w| format!(" ({w})")).unwrap_or_default();
+            bail!("{id} is kept already: you said you made this change{also}");
         }
         manifest.answer = Some(Answer::Dismissed);
         write_manifest(&at, &manifest)?;
-        Ok(manifest)
+        let warning = super::asks::answered(&inbox, dir, &manifest, Answer::Dismissed);
+        Ok(Dismissed { manifest, inbox: warning })
     })?
 }
 
@@ -92,17 +107,26 @@ fn write_manifest(at: &Path, manifest: &Manifest) -> Result<()> {
     std::fs::rename(&tmp, &path).with_context(|| format!("cannot write {}", path.display()))
 }
 
-fn find(dir: &Path, id: &str) -> Result<PathBuf> {
+fn locate(dir: &Path, id: &str) -> Result<Option<PathBuf>> {
     let well_formed = id.strip_prefix("G-").is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()));
     if well_formed {
         for checkout in subdirs(dir)? {
             let at = checkout.join(id);
             if at.join(MANIFEST).is_file() {
-                return Ok(at);
+                return Ok(Some(at));
             }
         }
     }
-    bail!("no set-aside item `{id}`; `devsandbox guard ls` lists them")
+    Ok(None)
+}
+
+fn gone(id: &str) -> String {
+    format!("no set-aside item `{id}`; `devsandbox guard ls` lists them")
+}
+
+fn gone_locked(inbox: &Path, dir: &Path, id: &str) -> anyhow::Error {
+    let also = super::asks::gone(inbox, dir, id).map(|w| format!(" ({w})")).unwrap_or_default();
+    anyhow::anyhow!("{}{also}", gone(id))
 }
 
 pub(crate) struct Kept {
@@ -111,16 +135,22 @@ pub(crate) struct Kept {
     pub by_hand: Option<PathBuf>,
     pub held: Vec<Flag>,
     pub unheld: Vec<Flag>,
+    pub inbox: Option<String>,
 }
 
+type Restored = (bool, Vec<Flag>, Vec<Flag>, Option<String>);
+
 pub(super) fn keep_at(record: &Path, dir: &Path, id: &str) -> Result<Kept> {
-    let at = find(dir, id)?;
+    let inbox = super::asks::inbox(record);
+    let Some(at) = locate(dir, id)? else {
+        return Err(Record::update_at(record, |_| gone_locked(&inbox, dir, id))?);
+    };
     let manifest = read_manifest(&at)?;
     let item = at.join(ITEM);
     let rel = manifest.path.strip_prefix(&manifest.root).ok().and_then(Path::to_str).filter(|r| !r.is_empty());
     let rel = rel.with_context(|| format!("{} is not below {}", manifest.path.display(), manifest.root.display()))?;
     let present = item.symlink_metadata().is_ok();
-    let (restored, held, unheld) = Record::update_at(record, |r| -> Result<(bool, Vec<Flag>, Vec<Flag>)> {
+    let (restored, held, unheld, warning) = Record::update_at(record, |r| -> Result<Restored> {
         let checkout = r
             .held_mut(&manifest.checkout)
             .with_context(|| format!("the git guard has no record of {}", manifest.checkout.display()))?;
@@ -161,10 +191,11 @@ pub(super) fn keep_at(record: &Path, dir: &Path, id: &str) -> Result<Kept> {
             false => std::fs::remove_dir_all(&at).with_context(|| format!("cannot remove {}", at.display()))?,
             true => write_manifest(&at, &Manifest { answer: Some(Answer::Kept), ..manifest.clone() })?,
         }
-        Ok((restored, held, unheld))
+        let warning = super::asks::answered(&inbox, dir, &manifest, Answer::Kept);
+        Ok((restored, held, unheld, warning))
     })??;
     let by_hand = (present && !restored).then(|| item.clone());
-    Ok(Kept { manifest, restored, by_hand, held, unheld })
+    Ok(Kept { manifest, restored, by_hand, held, unheld, inbox: warning })
 }
 
 fn key_back(tree: &Tree, manifest: &Manifest, rel: &str) -> Result<()> {

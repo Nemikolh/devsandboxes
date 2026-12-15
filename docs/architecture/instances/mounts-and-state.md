@@ -876,7 +876,12 @@ follow, best effort: an error is a warning, never a failed command.
   kept item that went back has no manifest left), or `dismissed` (left set
   aside, never asked about again). `keep::dismiss` writes `dismissed`
   under the record's lock, refused on a kept item; `keep` still takes a
-  dismissed item back.
+  dismissed item back; a dismiss refused on a kept item still marks its
+  Inbox thread done as kept, and a keep or dismiss refused because the
+  item no longer exists marks it done as gone. Either answer, wherever it came from (the
+  question, `guard keep|dismiss`, the dashboard), then marks the item's
+  Inbox thread done (`git_guard::asks::answered`); a failure there is a
+  warning (`Kept::inbox`, `Dismissed::inbox`), never a failed answer.
 - **The question**: `main` decides once per command whether it asks
   (`commands::guard::asks`: stdin and stderr are terminals, the command
   isn't `run --json`, and it isn't `--in-process`, which the daemon's
@@ -903,6 +908,26 @@ follow, best effort: an error is a warning, never a failed command.
   for each pending item instead; a verb sent to the daemon asks only when
   it exits 0 and isn't detached (`verbs_client::asks_after`), its tells
   having named them.
+- **The Inbox**: every pass that sets an item aside, a command's
+  (`guard_noting`) or the daemon watch's (`watch_pass`), syncs its
+  instance's guard threads before it lets go of the record's lock
+  (`git_guard::asks::sync` in `guard_core`, through
+  `inbox::ops::guard_sync`, into the `inbox.json` beside the record; the
+  manifest's `owner` names the acting instance's `instance_id`): one guard
+  thread per pending item, oldest first, at most `MAX_PENDING_GUARD` (10)
+  per instance and one overflow thread counting the rest; titled `A
+  sandbox changed <path>`, its message the item's tell in the asking
+  form, then *Did you make this change?*, all shown as plain text. It
+  needs the user until answered, and the dashboard's thread pane answers
+  it with the question's two choices
+  ([inbox tab](../dashboard/inbox-tab.md#thread-actions)), so an item the
+  watch set aside no longer waits for the next command on a terminal.
+  `keep_at`, `dismiss_at` and the gone path write their thread, then sync
+  again (promoting the oldest waiting item), under the same lock. The
+  order is always the record's lock, then the Inbox's; no Inbox writer
+  takes the record's. No second desktop popup: the watch's notice already
+  said it. Failing to write the Inbox is one more tell, never a failed
+  pass. Rules: [inbox decisions](../inbox/decisions.md#thread-ownership).
 - **Hatches**:
   - `devsandbox guard ls [--json]` (`commands::guard`,
     `git_guard::keep::list`) lists every manifest under `git-guard/`,

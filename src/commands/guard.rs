@@ -111,16 +111,24 @@ fn render(style: Style, items: &[Item]) -> String {
 pub fn keep(id: &str) -> Result<()> {
     let kept = keep::keep(id).map_err(|e| anyhow::anyhow!(one_line(&format!("{e:#}"))))?;
     println!("{}", Style::stdout().ok(&one_line(&kept_line(&kept))));
+    warn_inbox(kept.inbox);
     Ok(())
 }
 
 pub fn dismiss(id: &str) -> Result<()> {
-    let m = keep::dismiss(id)?;
-    println!("{}", Style::stdout().ok(&one_line(&dismissed_line(&m))));
+    let d = keep::dismiss(id)?;
+    println!("{}", Style::stdout().ok(&one_line(&dismissed_line(&d.manifest))));
+    warn_inbox(d.inbox);
     Ok(())
 }
 
-fn dismissed_line(m: &crate::git_guard::Manifest) -> String {
+fn warn_inbox(warning: Option<String>) {
+    if let Some(warning) = warning {
+        crate::warning!("{warning}");
+    }
+}
+
+pub(crate) fn dismissed_line(m: &crate::git_guard::Manifest) -> String {
     format!("left `{}` as devsandbox put it back ({}); it won't ask about it again", m.path.display(), m.id)
 }
 
@@ -153,11 +161,17 @@ pub fn ask_noted() {
         let answer = crate::ask::review(fold(&item), QUESTION, &choices(), DEFAULT);
         match answer.map(action) {
             Ok(Action::Keep) => match keep::keep(id) {
-                Ok(kept) => eprintln!("{}", style.ok(&one_line(&kept_line(&kept)))),
+                Ok(kept) => {
+                    eprintln!("{}", style.ok(&one_line(&kept_line(&kept))));
+                    warn_inbox(kept.inbox);
+                }
                 Err(e) => crate::warning!("{}; it stays set aside, and the next command asks again", one_line(&format!("{e:#}"))),
             },
             Ok(Action::Dismiss) => match keep::dismiss(id) {
-                Ok(m) => eprintln!("{}", style.dim(&one_line(&dismissed_line(&m)))),
+                Ok(d) => {
+                    eprintln!("{}", style.dim(&one_line(&dismissed_line(&d.manifest))));
+                    warn_inbox(d.inbox);
+                }
                 Err(e) => crate::warning!("{}", one_line(&format!("{e:#}"))),
             },
             Ok(Action::Stop) => return,
@@ -245,7 +259,7 @@ fn fold(listed: &Listed) -> Vec<Node> {
     ]
 }
 
-fn kept_line(kept: &Kept) -> String {
+pub(crate) fn kept_line(kept: &Kept) -> String {
     let m = &kept.manifest;
     let list = |flags: &[crate::git_guard::Flag]| flags.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
     let mut out = match (&m.removed, kept.restored, &kept.by_hand) {
@@ -460,7 +474,7 @@ mod tests {
             let key = Flag::Key { key: "alias.y".into(), value: Some("z".into()) };
             let restored = removed.is_none();
             let (held, unheld) = if restored { (vec![new, key], vec![]) } else { (vec![key], vec![new]) };
-            kept_line(&Kept { manifest, restored, by_hand: None, held, unheld })
+            kept_line(&Kept { manifest, restored, by_hand: None, held, unheld, inbox: None })
         };
         assert_eq!(text(None), "put `/r/.git/hooks/x` back (G-1); the git guard now holds as yours: hook `x` (not in the record); alias.y = z");
         assert_eq!(
@@ -475,7 +489,7 @@ mod tests {
         let unheld = vec![Flag::New { what: "hook `x`".into() }];
         let by_hand = Some("/d/G-1/item".into());
         assert_eq!(
-            kept_line(&Kept { manifest, restored: false, by_hand, held: vec![], unheld }),
+            kept_line(&Kept { manifest, restored: false, by_hand, held: vec![], unheld, inbox: None }),
             "not putting G-1 back: /d/G-1/item is a directory or too big to check, so the git guard can't vouch for what it holds; \
              move it to `/r/.git/hooks/x` by hand if you want it; it holds nothing for: hook `x` (not in the record) (found again at the next check)"
         );

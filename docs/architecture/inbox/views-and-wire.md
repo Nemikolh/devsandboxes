@@ -22,9 +22,9 @@ Code: `src/inbox/view.rs` (`View`), `src/inbox/wire.rs` (`ThreadSummary`,
 
 | view | shows |
 |---|---|
-| `needs-you` | `Thread::needs_you`: live owner threads in state `needs-you`, unread live notify threads. What badges count |
+| `needs-you` | `Thread::needs_you`: live owner and guard threads in state `needs-you`, unread live notify threads. What badges count |
 | `active` | live owner threads in `active` |
-| `done` | live owner threads in `done` |
+| `done` | live owner and guard threads in `done` (an answered or gone guard thread included) |
 | `all` | everything, archived and read notify threads included |
 
 `View`'s own default is `needs-you`; the API and the CLI default to `all`.
@@ -35,10 +35,12 @@ Code: `src/inbox/view.rs` (`View`), `src/inbox/wire.rs` (`ThreadSummary`,
 The wire is explicit structs, never the store model: the store's JSON is
 internal and carries what the wire must not (the client behind each user
 item). `ThreadSummary` carries both addresses (`id`, and `owner` /
-`owner_name` + `key`), `kind`, `state`, `title` (a notify thread's newest
-message, first line), `level`, `unread`, `archived`, `needs_you`,
-`changed_at`. `ThreadDetail` adds `link`, `child`, `compose`, `actions`
-(each with `host` and `sends_event`), the feed oldest first
+`owner_name` + `key`), `kind` (`thread`, `notify` or `guard`), `state`,
+`title` (a notify thread's newest message, first line), `level`,
+`unread`, `archived`, `needs_you`, `changed_at`. `ThreadDetail` adds
+`link`, `child`, `compose`, `actions` (each with `host` and `sends_event`;
+a guard item thread's are its kind's two answers, `keep` and `dismiss`,
+with `host: "guard"` and no event; the overflow thread has none), the feed oldest first
 (`FeedItemView`, forms with state/draft/answers), a notify thread's `notes`
 newest first, and `events_pending`.
 
@@ -48,8 +50,11 @@ newest first, and `events_pending`.
 `invalid`). `resolve` matches `owner` as an instance id first
 (`ops::thread_id`), then as `owner_name` among owner threads (a removed
 instance's archived threads keep their name; a live thread wins, then the
-most recently changed). `user_target` (every user op) additionally refuses
-a notify thread (`invalid`: no owner to answer it) and an archived one
+most recently changed); both match owner threads only, so a guard thread
+is addressed by id. `user_target` (every user op) additionally refuses
+a notify thread (`invalid`: no owner to answer it), a guard thread
+(`invalid`, naming `devsandbox guard keep <id>` and `guard dismiss <id>`:
+its answer runs on the host, `inbox::guard::refusal`) and an archived one
 (`denied`: its owner is gone).
 
 ## Checks: `decide_*`
@@ -64,7 +69,7 @@ fallback share them. Each runs under the store lock inside
 |---|---|---|
 | `decide_done` | `inbox.thread.done` | `user_target` |
 | `decide_reopen` | `inbox.thread.reopen` | `user_target` |
-| `decide_act` | `inbox.thread.act` | unknown action `not-found`; host-only action `invalid` (the API never runs host verbs) |
+| `decide_act` | `inbox.thread.act` | `user_target`; unknown action `not-found`; host-only action `invalid` (the API never runs host verbs) |
 | `decide_reply` | `inbox.thread.reply` | blank `invalid`; no `compose` `denied` |
 | `decide_save_draft` | `inbox.form.saveDraft` | see [forms](forms.md#answers) |
 | `decide_submit` | `inbox.form.submit` | see [forms](forms.md#answers) |

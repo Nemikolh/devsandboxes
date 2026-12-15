@@ -570,13 +570,17 @@ export interface ThreadSummary {
   owner_name: string;
   /** Thread key; `null` on an unkeyed notification. */
   key: string | null;
-  /** `thread` (`devsbd thread put`) or `notify` (`devsbd notify` records). */
-  kind: 'thread' | 'notify';
+  /**
+   * `thread` (`devsbd thread put`), `notify` (`devsbd notify` records) or `guard` (the host asking about an
+   * item the git guard set aside, or counting those past the limit that wait: answered on the host, every `inbox.*`
+   * user op refuses it).
+   */
+  kind: 'thread' | 'notify' | 'guard';
   /** `null` on a notification. */
   state: ThreadState | null;
   /** The owner's status line. */
   status: string | null;
-  /** A thread's title; a notification's newest message, first line. */
+  /** A thread's or guard thread's title; a notification's newest message, first line. */
   title: string;
   /** A notification's newest level. */
   level: 'info' | 'warn' | 'error' | null;
@@ -619,8 +623,11 @@ export interface ThreadAction {
   label: string;
   /** Pressing it also sets the thread done. */
   done: boolean;
-  /** The host verb it runs in the client that shows it; the API runs none. */
-  host: 'vscode' | 'terminal' | 'logs' | 'forward' | 'open' | 'rm' | null;
+  /**
+   * The host verb it runs in the client that shows it; the API runs none. `guard`: a guard thread's answer
+   * (`devsandbox guard keep|dismiss`).
+   */
+  host: 'vscode' | 'terminal' | 'logs' | 'forward' | 'open' | 'rm' | 'guard' | null;
   /** `false`: host-only, which `inbox.act()` refuses. */
   sends_event: boolean;
 }
@@ -674,10 +681,10 @@ export interface FeedSubmission extends FeedItemBase {
   answers: Record<string, FormAnswer | null>;
 }
 
-/** A one-line marker: the user's done/reopen, the owner's state or status change. */
+/** A one-line marker: the user's done/reopen, the owner's state or status change, or `gone`: a guard thread's set-aside item no longer exists. */
 export interface FeedMarker extends FeedItemBase {
   type: 'marker';
-  marker: 'done' | 'reopen' | 'state' | 'status';
+  marker: 'done' | 'reopen' | 'state' | 'status' | 'gone';
   /** `state`/`status`: the value before; `null` otherwise (or no status). */
   from: string | null;
   /** `state`/`status`: the value after; `null` otherwise (or no status). */

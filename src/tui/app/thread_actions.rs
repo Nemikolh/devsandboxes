@@ -15,14 +15,27 @@
 //! shows it up ([`Deferred`], [`App::run_after_start`]; a detached start
 //! answers right after spawning, so its answer can't say). `logs` doesn't (logs of
 //! a stopped container say why it stopped), nor do `open` and `rm`.
+//!
+//! A guard thread's two buttons come from its kind (`inbox::GuardAnswer`),
+//! never from a list a container wrote, and answer the set-aside item on
+//! the host: they queue the answer ([`App::take_pending_guard`]) for the
+//! event loop, which runs `git_guard::keep` and hands back the line or the
+//! refusal ([`App::guard_answered`]). The answer is the host user's, so a
+//! removed owner doesn't stop it.
 
 use crate::commands::vscode::Goto;
 use crate::inbox::thread::HostVerb;
-use crate::inbox::{Op, Thread};
+use crate::inbox::{GuardAnswer, Kind, Op, State, Thread};
 use crate::snapshot::{ContainerStatus, PhaseRow};
 use crate::tui::prompt::PromptAction;
 
 use super::{App, PortRequest};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardRefusal {
+    pub why: String,
+    pub set_aside: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Deferred {
@@ -132,6 +145,10 @@ impl App {
     }
 
     pub(super) fn run_thread_action(&mut self, t: &Thread, n: usize) {
+        if t.kind == Kind::Guard {
+            self.answer_guard(t, n);
+            return;
+        }
         let Some(action) = t.actions.get(n) else {
             self.status = Some(format!("no action {}", n + 1));
             return;
@@ -196,6 +213,40 @@ impl App {
                 [self.status.take(), child, Some(later.to_string())].into_iter().flatten().collect();
             self.status = Some(parts.join(" · "));
         }
+    }
+
+    fn answer_guard(&mut self, t: &Thread, n: usize) {
+        let (Some(answer), Some(id), true) = (GuardAnswer::ALL.get(n).copied(), t.key.clone(), t.is_guard_item()) else {
+            self.status = Some(format!("no action {}", n + 1));
+            return;
+        };
+        if t.state == Some(State::Done) {
+            self.status = Some(format!("{id} is answered already; `devsandbox guard ls` shows how"));
+            return;
+        }
+        if self.guard_running.contains(&id) {
+            self.status = Some(format!("still answering {id}…"));
+            return;
+        }
+        self.guard_running.insert(id.clone());
+        self.status = Some(match answer {
+            GuardAnswer::Keep => format!("keeping {id}…"),
+            GuardAnswer::Dismiss => format!("leaving {id} set aside…"),
+        });
+        self.pending_guard = Some((id, answer));
+    }
+
+    pub fn take_pending_guard(&mut self) -> Option<(String, GuardAnswer)> {
+        self.pending_guard.take()
+    }
+
+    pub fn guard_answered(&mut self, id: &str, outcome: Result<String, GuardRefusal>) {
+        self.guard_running.remove(id);
+        self.status = Some(match outcome {
+            Ok(line) => line,
+            Err(GuardRefusal { why, set_aside: true }) => format!("{why}; {id} stays set aside"),
+            Err(GuardRefusal { why, set_aside: false }) => why,
+        });
     }
 
     fn send_act(&mut self, t: &Thread, act: Op, done: bool) -> Option<String> {
@@ -733,6 +784,102 @@ mod tests {
 
         app.on_key(key(KeyCode::Char('4')));
         assert_eq!(app.take_pending_done(), []);
+    }
+
+    fn open_guard(app: &mut App, answered: bool) {
+        let mut inbox = Inbox::default();
+        let ask = crate::inbox::GuardAsk { key: "G-1".into(), title: "A sandbox changed x".into(), body: "b".into() };
+        inbox.guard_put("d-id", "inst0", 10, ask);
+        if answered {
+            inbox.guard_done("G-1", 11, GuardAnswer::Dismiss);
+        }
+        app.set_inbox(inbox);
+        app.on_key(key(KeyCode::Char('4')));
+        app.inbox.view = super::super::View::All;
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.inbox.focus, InboxFocus::Thread);
+        app.take_pending_inbox();
+    }
+
+    fn buttons(app: &App) -> Vec<String> {
+        let header = super::super::inbox::pane_header(app.selected_inbox_thread().unwrap(), None, false, 0);
+        header
+            .into_iter()
+            .filter_map(|row| match row {
+                super::super::inbox::HeaderRow::Buttons(b) => Some(b),
+                _ => None,
+            })
+            .flatten()
+            .map(|b| b.into_iter().map(|(_, s)| s).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_guard_threads_buttons_answer_it_on_the_host_and_show_a_refusal() {
+        let mut app = app_with_instances();
+        open_guard(&mut app, false);
+        assert_eq!(buttons(&app), ["[1] Keep it: I made this change ⌂", "[2] Leave it set aside ⌂"], "no target keys either");
+        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.take_pending_guard(), None, "neither enter nor `d` answers it");
+
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(app.take_pending_guard(), Some(("G-1".into(), GuardAnswer::Keep)));
+        assert_eq!(app.status.as_deref(), Some("keeping G-1…"));
+        assert_eq!(app.take_pending_inbox(), [], "no owner event");
+        app.on_key(key(KeyCode::Char('1')));
+        app.on_key(key(KeyCode::Char('2')));
+        assert_eq!(app.take_pending_guard(), None, "a second press while G-1 runs is ignored");
+        assert_eq!(app.status.as_deref(), Some("still answering G-1…"));
+        let refusal = |why: &str, set_aside| Err(GuardRefusal { why: why.into(), set_aside });
+        app.guard_answered("G-1", refusal("not putting x back: it changed since", true));
+        assert_eq!(app.status.as_deref(), Some("not putting x back: it changed since; G-1 stays set aside"));
+
+        app.on_key(key(KeyCode::Char('2')));
+        assert_eq!(app.take_pending_guard(), Some(("G-1".into(), GuardAnswer::Dismiss)));
+        app.guard_answered("G-1", refusal("G-1 is kept already: you said you made this change", false));
+        assert_eq!(app.status.as_deref(), Some("G-1 is kept already: you said you made this change"), "no claim it stays set aside");
+
+        app.on_key(key(KeyCode::Char('2')));
+        assert_eq!(app.take_pending_guard(), Some(("G-1".into(), GuardAnswer::Dismiss)));
+        app.guard_answered("G-1", Ok("left `x` as devsandbox put it back (G-1)".into()));
+        assert_eq!(app.status.as_deref(), Some("left `x` as devsandbox put it back (G-1)"));
+
+        app.on_key(key(KeyCode::Char('3')));
+        assert_eq!((app.take_pending_guard(), app.status.as_deref()), (None, Some("no action 3")));
+    }
+
+    #[test]
+    fn a_gone_owner_doesnt_stop_the_answer_but_an_answered_item_isnt_asked_again() {
+        let mut app = new_app();
+        open_guard(&mut app, false);
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(app.take_pending_guard(), Some(("G-1".into(), GuardAnswer::Keep)));
+
+        let mut app = app_with_instances();
+        open_guard(&mut app, true);
+        assert!(buttons(&app).is_empty());
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(app.take_pending_guard(), None);
+        assert!(app.status.as_deref().unwrap().contains("answered already"), "{:?}", app.status);
+    }
+
+    #[test]
+    fn the_overflow_thread_has_no_answers() {
+        let mut app = app_with_instances();
+        let mut inbox = Inbox::default();
+        let pending: Vec<String> = (0..11).map(|n| format!("G-{n:02}")).collect();
+        let ask = |key: &str| Some(crate::inbox::GuardAsk { key: key.into(), title: key.into(), body: "b".into() });
+        inbox.guard_sync("d-id", "inst0", 10, &pending, &ask);
+        let at = inbox.threads.iter().position(|t| t.key.as_deref() == Some(crate::inbox::guard::OVERFLOW)).unwrap();
+        inbox.threads[at].updated_at = 99;
+        app.set_inbox(inbox);
+        app.on_key(key(KeyCode::Char('4')));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.selected_inbox_thread().unwrap().key.as_deref(), Some(crate::inbox::guard::OVERFLOW));
+        assert!(buttons(&app).is_empty());
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!((app.take_pending_guard(), app.status.as_deref()), (None, Some("no action 1")));
     }
 
     #[test]

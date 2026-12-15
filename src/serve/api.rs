@@ -421,10 +421,11 @@ fn dismiss(p: DismissParams, ctx: &Ctx) -> Answer {
     }
     mutate(ctx, |inbox| {
         let t = resolve(inbox, &p.addr)?;
-        if t.kind != Kind::Notify {
-            return Err(ApiError::invalid(format!("thread {} is an owner thread; only notifications are dismissed", t.id)));
+        match t.kind {
+            Kind::Notify => Ok(vec![Op::RemoveThread(t.id)]),
+            Kind::Thread => Err(ApiError::invalid(format!("thread {} is an owner thread; only notifications are dismissed", t.id))),
+            Kind::Guard => Err(ApiError::invalid(format!("only notifications are dismissed; {}", crate::inbox::guard::refusal(t)))),
         }
-        Ok(vec![Op::RemoveThread(t.id)])
     })
 }
 
@@ -436,10 +437,11 @@ fn notify_mark_read(p: DismissParams, ctx: &Ctx) -> Answer {
     }
     mutate(ctx, |inbox| {
         let t = resolve(inbox, &p.addr)?;
-        if t.kind != Kind::Notify {
-            return Err(ApiError::invalid(format!("thread {} is an owner thread, not a notification", t.id)));
+        match t.kind {
+            Kind::Notify => Ok(vec![Op::MarkRead(t.id)]),
+            Kind::Thread => Err(ApiError::invalid(format!("thread {} is an owner thread, not a notification", t.id))),
+            Kind::Guard => Err(ApiError::invalid(format!("not a notification; {}", crate::inbox::guard::refusal(t)))),
         }
-        Ok(vec![Op::MarkRead(t.id)])
     })
 }
 
@@ -2782,6 +2784,34 @@ mod tests {
     }
 
     #[test]
+    fn a_guard_thread_is_listed_but_answered_only_on_the_host() {
+        let path = store_path("guard");
+        let ask = crate::inbox::GuardAsk { key: "G-1".into(), title: "A sandbox changed x".into(), body: "b".into() };
+        store::update_at(&path, |i| i.guard_put("d-id", "d", 10, ask)).unwrap();
+        let id = ops::load(&path).unwrap().threads[0].id;
+        let listed = run(&path, "inbox.threads.list", json!({"view": "needs-you"})).unwrap();
+        assert_eq!((listed[0]["kind"].clone(), listed[0]["id"].clone()), (json!("guard"), json!(id)));
+        let calls = [
+            ("inbox.thread.act", json!({"thread": id, "action": "keep"})),
+            ("inbox.thread.done", json!({"thread": id})),
+            ("inbox.thread.reopen", json!({"thread": id})),
+            ("inbox.thread.reply", json!({"thread": id, "text": "hi"})),
+            ("inbox.form.submit", json!({"thread": id, "message": "G-1"})),
+        ];
+        for (method, params) in calls {
+            let e = run(&path, method, params).unwrap_err();
+            assert_eq!(e.code, "invalid", "{method}");
+            assert!(e.message.contains("`devsandbox guard keep G-1`") && e.message.contains("`devsandbox guard dismiss G-1`"), "{method}: {}", e.message);
+        }
+        for method in ["inbox.notify.dismiss", "inbox.notify.markRead"] {
+            let e = run(&path, method, json!({"thread": id})).unwrap_err();
+            assert!(!e.message.contains("owner thread") && e.message.contains("`devsandbox guard keep G-1`"), "{method}: {}", e.message);
+        }
+        let t = &ops::load(&path).unwrap().threads[0];
+        assert_eq!((t.state, t.events.len()), (Some(State::NeedsYou), 0));
+    }
+
+    #[test]
     fn npm_typings_match_the_wire_structs() {
         use crate::serve::dts::{assert_matches, assert_variant, union_members};
         use crate::serve::proto::{ErrorBody, HelloParams, HelloResult};
@@ -2907,7 +2937,16 @@ mod tests {
         assert_eq!(union_members("FormAnswer"), ["string", "string[]", "boolean"]);
         assert_eq!(
             crate::serve::dts::prop_type("FeedMarker", "marker").as_deref(),
-            Some("'done' | 'reopen' | 'state' | 'status'")
+            Some("'done' | 'reopen' | 'state' | 'status' | 'gone'")
         );
+        let mut inbox = Inbox::default();
+        let ask = crate::inbox::GuardAsk { key: "G-1".into(), title: "t".into(), body: "b".into() };
+        inbox.guard_put("o-id", "o", 1, ask);
+        let guard = v(&ThreadDetail::of(&inbox.threads[0]));
+        assert_matches("ThreadDetail", &guard);
+        assert_matches("ThreadAction", &guard["actions"][0]);
+        let union = |iface: &str, prop: &str| crate::serve::dts::prop_type(iface, prop).unwrap_or_default();
+        assert!(union("ThreadSummary", "kind").contains(&format!("'{}'", guard["kind"].as_str().unwrap())));
+        assert!(union("ThreadAction", "host").contains(&format!("'{}'", guard["actions"][0]["host"].as_str().unwrap())));
     }
 }
