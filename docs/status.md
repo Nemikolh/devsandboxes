@@ -21,8 +21,8 @@ limitation means editing this file in the same commit.
   step 3, `serve-web` in Rust: the page embedded, the door (pairing,
   device checks), the event stream, actions, sessions and terminals,
   run and supervised by the daemon (`[web]` in `daemon.config.toml`,
-  `devsandbox web start|stop|status`, `web.*`); the TUI's start, stop,
-  address and QR code are next.
+  `devsandbox web start|stop|status`, `web.*`), and the TUI's start,
+  stop, address and QR code.
   → [plan](plans/active/web-pairing.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints

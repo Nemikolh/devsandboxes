@@ -53,7 +53,7 @@ use serde_json::{Value, json};
 
 use super::app::{
     ConfigKind, Fetch, IdentityOn, IdentityReq, PairingAnswer, PairingOutcome, PendingDone, PendingSessionRm,
-    PendingSignal, PortRequest, PortRow,
+    PendingSignal, PortRequest, PortRow, WebPower,
 };
 use super::prompt::PromptAction;
 use crate::serve::verbs_client::identity::{self, Ask, Group, Scope};
@@ -61,7 +61,7 @@ use crate::build_log::Tail;
 use crate::config::SandboxText;
 use crate::inbox::{self, Op};
 use crate::broker::asks;
-use crate::serve::api::{AccessRequest, InstancesList, PairingDecided, PairingRequest, WebDevice};
+use crate::serve::api::{AccessRequest, InstancesList, PairingDecided, PairingRequest, WebDevice, WebStatus};
 use crate::serve::client::{self, Conn};
 use crate::serve::forwards::{Added, ForwardRow};
 use crate::serve::endpoint;
@@ -96,6 +96,7 @@ pub enum DaemonUpdate {
     WebDevices(Vec<WebDevice>),
     Pairings(Vec<PairingRequest>),
     PairingDecided { id: String, outcome: PairingOutcome },
+    WebServer { status: WebStatus, boot_start: bool },
 }
 
 #[derive(Debug, PartialEq)]
@@ -117,6 +118,7 @@ enum Cmd {
     DeviceRevoke { id: String, name: String },
     DeviceRename { id: String, name: String },
     PairingDecide { id: String, name: String, answer: PairingAnswer },
+    Web(WebPower),
 }
 
 pub struct DaemonWorker {
@@ -209,6 +211,10 @@ impl DaemonWorker {
 
     pub fn pairing_decide(&self, id: String, name: String, answer: PairingAnswer) {
         self.send(Cmd::PairingDecide { id, name, answer });
+    }
+
+    pub fn web(&self, power: WebPower) {
+        self.send(Cmd::Web(power));
     }
 
     fn send(&self, cmd: Cmd) {
@@ -613,6 +619,43 @@ fn pairing_outcome(name: &str, r: Response) -> PairingOutcome {
     }
 }
 
+fn web_power_call(power: WebPower) -> (&'static str, Value) {
+    match power {
+        WebPower::Start => ("web.start", json!({})),
+        WebPower::Stop => ("web.stop", json!({})),
+    }
+}
+
+fn web_power_outcome(power: WebPower, answer: Answer) -> Result<(WebStatus, String), String> {
+    let (verb, done) = match power {
+        WebPower::Start => ("web start", "started the web dashboard"),
+        WebPower::Stop => ("web stop", "stopped the web dashboard"),
+    };
+    let status = match answer {
+        Answer::Refused(msg) => return Err(format!("{verb}: {msg}")),
+        answer => answer.parse::<WebStatus>(verb)?,
+    };
+    Ok((status, done.to_string()))
+}
+
+fn web_status_reply(reply: Answer) -> Result<WebStatus, String> {
+    match reply {
+        Answer::Refused(msg) => Err(format!("web: {msg}")),
+        reply => reply.parse("web"),
+    }
+}
+
+fn web_update(params: Value, boot_start: bool) -> DaemonUpdate {
+    match serde_json::from_value::<WebStatus>(params) {
+        Ok(status) => DaemonUpdate::WebServer { status, boot_start },
+        Err(e) => DaemonUpdate::Status(format!("bad web.changed: {e}")),
+    }
+}
+
+fn boot_start() -> bool {
+    crate::serve::install::unit_installed().unwrap_or(true)
+}
+
 fn list_call(dir: &Path) -> (&'static str, Value) {
     ("forwards.list", json!({ "dir": dir.to_string_lossy(), "machines": true }))
 }
@@ -788,6 +831,7 @@ fn run(dir: &Path, connector: &Connector, rx: Receiver<Cmd>, utx: Sender<DaemonU
             Ok(Cmd::DeviceRevoke { id, name }) => w.device_revoke(&id, &name),
             Ok(Cmd::DeviceRename { id, name }) => w.device_rename(&id, &name),
             Ok(Cmd::PairingDecide { id, name, answer }) => w.pairing_decide(id, &name, &answer),
+            Ok(Cmd::Web(power)) => w.web(power),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -813,6 +857,7 @@ impl Worker<'_> {
                 self.fetch_access();
                 self.fetch_devices();
                 self.fetch_pairings();
+                self.fetch_web();
             }
             Err(e) => {
                 self.down = Some(format!("{e:#}"));
@@ -853,6 +898,7 @@ impl Worker<'_> {
             "access.changed" => self.fetch_access(),
             "webDevices.changed" => self.fetch_devices(),
             "webPairing.changed" => self.fetch_pairings(),
+            "web.changed" => self.send(web_update(note.params, boot_start())),
             "forwards.status" | "opens.done" | "inbox.shown" => {
                 if let Some(update) = line_update(&note.method, &note.params) {
                     self.send(update);
@@ -911,6 +957,27 @@ impl Worker<'_> {
         let reply = self.one_shot("pairing", ("webPairing.pending", json!({})));
         match web_pairings(reply) {
             Ok(list) => self.send(DaemonUpdate::Pairings(list)),
+            Err(line) => self.send(DaemonUpdate::Status(line)),
+        }
+    }
+
+    fn fetch_web(&mut self) {
+        if self.conn.is_none() {
+            return;
+        }
+        match web_status_reply(self.one_shot("web", ("web.status", json!({})))) {
+            Ok(status) => self.send(DaemonUpdate::WebServer { status, boot_start: boot_start() }),
+            Err(line) => self.send(DaemonUpdate::Status(line)),
+        }
+    }
+
+    fn web(&mut self, power: WebPower) {
+        let answer = self.one_shot("web", web_power_call(power));
+        match web_power_outcome(power, answer) {
+            Ok((status, line)) => {
+                self.send(DaemonUpdate::WebServer { status, boot_start: boot_start() });
+                self.send(DaemonUpdate::Status(line));
+            }
             Err(line) => self.send(DaemonUpdate::Status(line)),
         }
     }
@@ -1320,6 +1387,78 @@ mod tests {
         };
         assert_eq!(web_devices(refused), Err("devices: this daemon pairs no web devices".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn web_status(enabled: bool) -> WebStatus {
+        WebStatus {
+            enabled,
+            running: enabled,
+            pid: enabled.then_some(42),
+            port: 7690,
+            listen: "0.0.0.0".into(),
+            urls: vec!["http://127.0.0.1:7690/".into()],
+            error: None,
+            restarts: 0,
+        }
+    }
+
+    #[test]
+    fn web_start_and_stop_queue_and_reach_the_api() {
+        use crate::serve::api::{self, Ctx, WebServing};
+        struct Fake(std::sync::Mutex<Vec<(Option<u16>, Option<std::net::IpAddr>)>>);
+        impl WebServing for Fake {
+            fn status(&self) -> WebStatus {
+                web_status(false)
+            }
+            fn start(&self, port: Option<u16>, listen: Option<std::net::IpAddr>) -> anyhow::Result<WebStatus> {
+                self.0.lock().unwrap().push((port, listen));
+                Ok(web_status(true))
+            }
+            fn stop(&self) -> anyhow::Result<WebStatus> {
+                Ok(web_status(false))
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let (_utx, updates) = mpsc::channel();
+        let worker = DaemonWorker { tx: Some(tx), updates, connected: Arc::default(), handle: None };
+        worker.web(WebPower::Start);
+        worker.web(WebPower::Stop);
+        assert_eq!(rx.try_recv().unwrap(), Cmd::Web(WebPower::Start));
+        assert_eq!(rx.try_recv().unwrap(), Cmd::Web(WebPower::Stop));
+
+        let fake = Fake(Default::default());
+        let inbox = std::env::temp_dir().join("devsandbox-tui-web-server-inbox.json");
+        let ctx = Ctx { inbox: &inbox, client: "tui", bridges: None, forwards: None, access: None, web: None, web_server: Some(&fake), host: None };
+        let ask = |(method, params): (&str, Value)| match api::call(method, params, &ctx) {
+            Ok(v) => Answer::Ok(v),
+            Err(e) => Answer::Refused(e.message),
+        };
+        assert_eq!(web_power_call(WebPower::Start), ("web.start", json!({})));
+        let started = web_power_outcome(WebPower::Start, ask(web_power_call(WebPower::Start)));
+        assert_eq!(started, Ok((web_status(true), "started the web dashboard".into())));
+        assert_eq!(*fake.0.lock().unwrap(), [(None, None)], "no port or address: the daemon's config decides");
+        let stopped = web_power_outcome(WebPower::Stop, ask(web_power_call(WebPower::Stop)));
+        assert_eq!(stopped, Ok((web_status(false), "stopped the web dashboard".into())));
+        assert_eq!(web_status_reply(ask(("web.status", json!({})))), Ok(web_status(false)));
+
+        let none = Ctx { web_server: None, ..ctx };
+        let refused = match api::call("web.start", json!({}), &none) {
+            Err(e) => Answer::Refused(e.message),
+            Ok(v) => panic!("{v}"),
+        };
+        assert_eq!(web_power_outcome(WebPower::Start, refused), Err("web start: this daemon runs no web server".into()));
+        let down = Answer::Unreachable(needs_serve("web", Some("down")));
+        assert_eq!(web_power_outcome(WebPower::Stop, down), Err("web: needs devsandbox serve (down)".into()));
+    }
+
+    #[test]
+    fn web_changed_carries_the_whole_status() {
+        let params = serde_json::to_value(web_status(true)).unwrap();
+        match web_update(params, false) {
+            DaemonUpdate::WebServer { status, boot_start } => assert_eq!((status, boot_start), (web_status(true), false)),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(web_update(json!({"enabled": "yes"}), true), DaemonUpdate::Status(line) if line.starts_with("bad web.changed: ")));
     }
 
     fn port_req(instance: &str, service: Option<&str>) -> PortRequest {

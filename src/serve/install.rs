@@ -95,6 +95,13 @@ pub fn unit_dir_from(manager: Manager, config_home: Option<&OsStr>, home: Option
     }
 }
 
+pub fn unit_installed() -> Option<bool> {
+    let manager = Manager::current().ok()?;
+    let var = std::env::var_os;
+    let dir = unit_dir_from(manager, var("XDG_CONFIG_HOME").as_deref(), var("HOME").as_deref())?;
+    Some(dir.join(manager.file_name()).is_file())
+}
+
 #[derive(Debug, Clone)]
 pub struct Spec {
     pub exe: String,

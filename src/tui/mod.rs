@@ -46,6 +46,7 @@ mod markdown;
 mod poll;
 mod procs;
 mod prompt;
+mod qr;
 mod remote;
 mod select;
 mod settings;
@@ -313,6 +314,9 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
         if let Some((id, name, answer)) = app.take_pending_pairing() {
             daemon.pairing_decide(id, name, answer);
         }
+        if let Some(power) = app.take_pending_web() {
+            daemon.web(power);
+        }
         app.set_clock(Instant::now());
         while let Some(update) = daemon.try_recv() {
             match update {
@@ -330,6 +334,7 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
                 daemon::DaemonUpdate::Down(reason) => {
                     app.snapshot_error = Some(data::FetchError { unreachable: true, reason });
                     app.pairings_lost();
+                    app.web_server_lost();
                 }
                 daemon::DaemonUpdate::InstancesChanged => procs_after_snapshot = true,
                 daemon::DaemonUpdate::Shown(line) | daemon::DaemonUpdate::Status(line) => app.status = Some(line),
@@ -358,6 +363,7 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
                 daemon::DaemonUpdate::WebDevices(list) => app.set_web_devices(list),
                 daemon::DaemonUpdate::Pairings(list) => app.set_pairings(list),
                 daemon::DaemonUpdate::PairingDecided { id, outcome } => app.pairing_answered(&id, outcome),
+                daemon::DaemonUpdate::WebServer { status, boot_start } => app.set_web_server(Some(status), boot_start),
             }
         }
         let ops = app.take_pending_inbox();

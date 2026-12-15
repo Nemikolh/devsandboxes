@@ -16,15 +16,23 @@
 //! daemon ([`App::pairings_lost`]) empties the list without saying requests
 //! ended and keeps the put-off ones put off for after the reconnect.
 //!
+//! Above them, the web server the daemon runs: `s` starts it, `S` stops it
+//! after a y/n (it cuts off every browser), its network address goes to a
+//! QR code. Its status comes whole, as `web.status` and `web.changed` carry
+//! it, through [`App::set_web_server`], with whether the daemon is a boot
+//! service (the worker reads that, a file check); a lost daemon clears it
+//! ([`App::web_server_lost`]).
+//!
 //! I/O-free: the lists come in through [`App::set_web_devices`] and
 //! [`App::set_pairings`], a revoke goes out through
 //! [`App::take_pending_device_revoke`], a pairing answer through
 //! [`App::take_pending_pairing`] and back through [`App::pairing_answered`],
-//! a rename as a `pending_action`.
+//! a rename as a `pending_action`, a start or stop through
+//! [`App::take_pending_web`].
 
 use crossterm::event::{KeyCode, KeyEvent};
 
-use crate::serve::api::{PairingRequest, WebDevice};
+use crate::serve::api::{PairingRequest, WebDevice, WebStatus};
 use crate::tui::prompt::Prompt;
 
 use super::access::ANSWER_GUARD;
@@ -50,6 +58,23 @@ pub enum PairingOutcome {
     WrongCode(String),
     Gone,
     Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebPower {
+    Start,
+    Stop,
+}
+
+pub const BOOT_NOTE: &str =
+    "the web dashboard runs while the devsandbox daemon does; `devsandbox serve install` keeps it running after a reboot";
+
+pub fn network_url(urls: &[String]) -> Option<&str> {
+    let loopback = |url: &str| {
+        let host = url.strip_prefix("http://").unwrap_or(url).split('/').next().unwrap_or_default();
+        host.parse::<std::net::SocketAddr>().is_ok_and(|at| at.ip().is_loopback())
+    };
+    urls.iter().map(String::as_str).find(|url| !loopback(url))
 }
 
 pub struct PairingModal {
@@ -81,6 +106,99 @@ impl App {
             self.modal = Modal::None;
         }
         self.open_access();
+    }
+
+    pub fn set_web_server(&mut self, status: Option<WebStatus>, boot_start: bool) {
+        self.web_server = status;
+        self.web_boot_start = boot_start;
+        self.follow_web_qr();
+    }
+
+    pub fn web_server_lost(&mut self) {
+        self.web_server = None;
+        self.follow_web_qr();
+    }
+
+    fn follow_web_qr(&mut self) {
+        if let Modal::Qr(shown) = &self.modal {
+            match self.web_qr_url().map(String::from) {
+                Some(url) if &url != shown => self.modal = Modal::Qr(url),
+                Some(_) => {}
+                None => {
+                    self.modal = Modal::None;
+                    self.open_access();
+                }
+            }
+        }
+    }
+
+    pub(super) fn show_web_qr(&mut self) {
+        match self.web_qr_url().map(String::from) {
+            Some(url) => self.modal = Modal::Qr(url),
+            None if self.web_server.as_ref().is_some_and(|s| s.enabled) => {
+                self.status = Some("no network address: no QR code".into());
+            }
+            None => self.status = Some("the web dashboard is off: s starts it".into()),
+        }
+    }
+
+    pub(super) fn start_web_server(&mut self) {
+        if self.web_server.as_ref().is_some_and(|s| s.enabled) {
+            self.status = Some("the web dashboard is on already: S stops it".into());
+            return;
+        }
+        self.status = Some("starting the web dashboard…".into());
+        self.pending_web = Some(WebPower::Start);
+    }
+
+    pub(super) fn stop_web_server(&mut self) {
+        let Some(s) = self.web_server.as_ref().filter(|s| s.enabled) else {
+            self.status = Some("the web dashboard is off: s starts it".into());
+            return;
+        };
+        let question = "Stop the web dashboard? Every browser loses it until it starts again.".to_string();
+        let body = s.urls.iter().map(|url| format!("  {url}")).collect();
+        self.modal = Modal::Confirm(ConfirmModal::new(question, body, Confirmed::WebStop));
+    }
+
+    pub(super) fn web_stop_confirmed(&mut self) {
+        self.status = Some("stopping the web dashboard…".into());
+        self.pending_web = Some(WebPower::Stop);
+    }
+
+    pub fn take_pending_web(&mut self) -> Option<WebPower> {
+        self.pending_web.take()
+    }
+
+    pub fn web_qr_url(&self) -> Option<&str> {
+        self.web_server.as_ref().filter(|s| s.enabled).and_then(|s| network_url(&s.urls))
+    }
+
+    pub fn web_server_lines(&self) -> Vec<String> {
+        let Some(s) = &self.web_server else { return Vec::new() };
+        let network = network_url(&s.urls);
+        if !s.enabled {
+            let start = match (network, s.urls.first()) {
+                (Some(url), _) => format!("off · s starts the web dashboard on {url} (plain HTTP on your network)"),
+                (None, Some(url)) => format!("off · s starts the web dashboard on {url} (this machine only)"),
+                (None, None) => "off · s starts the web dashboard".to_string(),
+            };
+            return std::iter::once(start).chain(s.error.iter().map(|e| format!("last run failed: {e}"))).collect();
+        }
+        let state = match (s.running, &s.error) {
+            (true, _) => "running".to_string(),
+            (false, Some(e)) => format!("restarting ({}), {e}", s.restarts),
+            (false, None) => "starting…".to_string(),
+        };
+        let mut lines = vec![format!("{state} · S stops it")];
+        for url in &s.urls {
+            let reach = if Some(url.as_str()) == network { "your network, plain HTTP" } else { "this machine" };
+            lines.push(format!("{url}  {reach}"));
+        }
+        if !self.web_boot_start {
+            lines.push(BOOT_NOTE.to_string());
+        }
+        lines
     }
 
     pub fn device_rows(&self) -> Vec<DeviceRow<'_>> {
@@ -295,7 +413,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use crate::serve::api::{PairingRequest, WebDevice};
+    use super::network_url;
+    use crate::serve::api::{PairingRequest, WebDevice, WebStatus};
     use crate::tui::app::test_support::*;
     use crate::tui::app::*;
     use crate::tui::prompt::PromptAction;
@@ -672,6 +791,173 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         assert!(app.prompt.is_none());
         assert_eq!(app.take_pending_action(), Some(PromptAction::DeviceRename { id: "D-2".into(), name: "my old iPad".into() }));
+    }
+
+    fn web(enabled: bool, running: bool, error: Option<&str>) -> WebStatus {
+        WebStatus {
+            enabled,
+            running,
+            pid: running.then_some(42),
+            port: 7690,
+            listen: "0.0.0.0".into(),
+            urls: vec!["http://127.0.0.1:7690/".into(), "http://192.168.1.23:7690/".into()],
+            error: error.map(String::from),
+            restarts: if error.is_some() { 3 } else { 0 },
+        }
+    }
+
+    fn on_devices(status: WebStatus) -> App {
+        let mut app = new_app();
+        app.on_key(key(KeyCode::Char('6')));
+        app.set_web_server(Some(status), true);
+        app
+    }
+
+    #[test]
+    fn s_starts_the_server_unless_it_is_on() {
+        let mut app = on_devices(web(false, false, None));
+        app.on_key(key(KeyCode::Char('s')));
+        assert_eq!(app.take_pending_web(), Some(WebPower::Start));
+        assert_eq!(app.status.as_deref(), Some("starting the web dashboard…"));
+        assert_eq!(app.take_pending_web(), None, "taken once");
+        assert!(matches!(app.modal, Modal::None), "no confirm to start");
+
+        let mut app = on_devices(web(true, true, None));
+        app.on_key(key(KeyCode::Char('s')));
+        assert_eq!(app.take_pending_web(), None);
+        assert_eq!(app.status.as_deref(), Some("the web dashboard is on already: S stops it"));
+    }
+
+    #[test]
+    fn big_s_stops_the_server_after_a_yes() {
+        let mut app = on_devices(web(false, false, None));
+        app.on_key(key(KeyCode::Char('S')));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.status.as_deref(), Some("the web dashboard is off: s starts it"));
+
+        let mut app = on_devices(web(true, false, Some("port in use")));
+        app.on_key(key(KeyCode::Char('S')));
+        let Modal::Confirm(view) = &app.modal else { panic!("no confirm") };
+        assert_eq!(view.question, "Stop the web dashboard? Every browser loses it until it starts again.");
+        assert_eq!(view.body, ["  http://127.0.0.1:7690/", "  http://192.168.1.23:7690/"]);
+        app.on_key(key(KeyCode::Char('n')));
+        assert_eq!(app.take_pending_web(), None);
+        app.on_key(key(KeyCode::Char('S')));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.take_pending_web(), None);
+        app.on_key(key(KeyCode::Char('S')));
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.take_pending_web(), Some(WebPower::Stop));
+        assert_eq!(app.status.as_deref(), Some("stopping the web dashboard…"));
+    }
+
+    #[test]
+    fn s_and_big_s_are_the_devices_tab_s() {
+        let mut app = new_app();
+        app.set_web_server(Some(web(true, true, None)), true);
+        app.on_key(key(KeyCode::Char('S')));
+        assert!(!matches!(app.modal, Modal::Confirm(_)));
+        assert_eq!(app.take_pending_web(), None);
+    }
+
+    #[test]
+    fn the_server_lines_follow_its_state() {
+        let mut app = on_devices(web(false, false, None));
+        assert_eq!(
+            app.web_server_lines(),
+            ["off · s starts the web dashboard on http://192.168.1.23:7690/ (plain HTTP on your network)"]
+        );
+        assert_eq!(app.web_qr_url(), None, "no QR code while off");
+
+        let mut failed = web(false, false, Some("cannot listen on 0.0.0.0 port 7690"));
+        failed.urls.truncate(1);
+        app.set_web_server(Some(failed), true);
+        assert_eq!(
+            app.web_server_lines(),
+            [
+                "off · s starts the web dashboard on http://127.0.0.1:7690/ (this machine only)",
+                "last run failed: cannot listen on 0.0.0.0 port 7690",
+            ]
+        );
+
+        app.set_web_server(Some(web(true, false, None)), true);
+        assert_eq!(
+            app.web_server_lines(),
+            ["starting… · S stops it", "http://127.0.0.1:7690/  this machine", "http://192.168.1.23:7690/  your network, plain HTTP"]
+        );
+        assert_eq!(app.web_qr_url(), Some("http://192.168.1.23:7690/"));
+
+        app.set_web_server(Some(web(true, false, Some("exited with status 1"))), true);
+        assert_eq!(app.web_server_lines()[0], "restarting (3), exited with status 1 · S stops it");
+
+        app.set_web_server(Some(web(true, true, None)), false);
+        let lines = app.web_server_lines();
+        assert_eq!(lines[0], "running · S stops it");
+        assert_eq!(lines.last().map(String::as_str), Some(BOOT_NOTE), "not a boot service");
+
+        let mut local = web(true, true, None);
+        local.urls.truncate(1);
+        app.set_web_server(Some(local), true);
+        assert_eq!(app.web_server_lines().len(), 2);
+        assert_eq!(app.web_qr_url(), None, "a loopback address only: no QR code");
+    }
+
+    #[test]
+    fn c_shows_the_qr_code_of_the_network_address_until_closed() {
+        let mut app = on_devices(web(false, false, None));
+        app.on_key(key(KeyCode::Char('c')));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.status.as_deref(), Some("the web dashboard is off: s starts it"));
+
+        let mut local = web(true, true, None);
+        local.urls.truncate(1);
+        app.set_web_server(Some(local), true);
+        app.on_key(key(KeyCode::Char('c')));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.status.as_deref(), Some("no network address: no QR code"));
+
+        app.set_web_server(Some(web(true, true, None)), true);
+        for close in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Enter, KeyCode::Char('c')] {
+            app.on_key(key(KeyCode::Char('c')));
+            assert!(matches!(&app.modal, Modal::Qr(url) if url == "http://192.168.1.23:7690/"));
+            app.on_key(key(KeyCode::Char('j')));
+            assert!(matches!(app.modal, Modal::Qr(_)), "other keys keep it");
+            app.on_key(key(close));
+            assert!(matches!(app.modal, Modal::None), "{close:?} closes it");
+            assert!(!app.should_quit, "q closes, doesn't quit");
+        }
+
+        app.on_key(key(KeyCode::Char('c')));
+        let mut moved = web(true, true, None);
+        moved.urls[1] = "http://10.0.0.9:7690/".into();
+        app.set_web_server(Some(moved), true);
+        assert!(matches!(&app.modal, Modal::Qr(url) if url == "http://10.0.0.9:7690/"), "follows the address");
+        app.set_web_server(Some(web(false, false, None)), true);
+        assert!(matches!(app.modal, Modal::None), "stopped: closed");
+        app.on_key(key(KeyCode::Char('c')));
+        app.set_web_server(Some(web(true, true, None)), true);
+        app.on_key(key(KeyCode::Char('c')));
+        app.web_server_lost();
+        assert!(matches!(app.modal, Modal::None), "daemon lost: closed");
+    }
+
+    #[test]
+    fn a_lost_daemon_clears_the_server() {
+        let mut app = on_devices(web(true, true, None));
+        app.web_server_lost();
+        assert!(app.web_server_lines().is_empty());
+        assert_eq!(app.web_qr_url(), None);
+        app.on_key(key(KeyCode::Char('S')));
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn the_network_url_is_the_first_one_off_loopback() {
+        let urls = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(network_url(&urls(&["http://127.0.0.1:7690/", "http://10.0.0.5:7690/"])), Some("http://10.0.0.5:7690/"));
+        assert_eq!(network_url(&urls(&["http://[::1]:7690/"])), None);
+        assert_eq!(network_url(&urls(&["http://[fe80::1]:7690/"])), Some("http://[fe80::1]:7690/"));
+        assert_eq!(network_url(&[]), None);
     }
 
     #[test]

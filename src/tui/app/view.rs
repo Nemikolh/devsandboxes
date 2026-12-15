@@ -65,8 +65,12 @@ Machines tab (listed while a machine is registered)
   a           turn the selected machine's agent on/off
 
 Devices tab (browsers paired with the web dashboard)
-  Devices asking to pair are listed first (the header counts them).
+  The web server comes first: its state, addresses and QR code. Devices
+  asking to pair are listed next (the header counts them).
   ↑/k ↓/j     move selection
+  s           start the web dashboard's server
+  S           stop it, after a y/n
+  c           its QR code, full size (esc/q/enter close)
   enter       on a request: its pairing modal (as :pair)
   r           rename the selected device (prefills :device-rename)
   d           revoke the selected device, after a y/n; on a request:
@@ -292,7 +296,9 @@ impl ConfirmModal {
 
     pub fn keys_hint(&self) -> &'static str {
         match self.action {
-            Confirmed::CancelBuild(_) | Confirmed::CodeLeak { .. } | Confirmed::DeviceRevoke { .. } => "y/enter yes · n/esc no",
+            Confirmed::CancelBuild(_) | Confirmed::CodeLeak { .. } | Confirmed::DeviceRevoke { .. } | Confirmed::WebStop => {
+                "y/enter yes · n/esc no"
+            }
             Confirmed::RmBranch { .. } => "y/enter yes · n no · esc cancel",
             Confirmed::Identity { .. } => "u update · c continue as is · s/esc skip",
             Confirmed::IdentityOffer(_) => "u update · c continue as is · l/esc later",
@@ -309,7 +315,8 @@ impl ConfirmModal {
             Confirmed::CancelBuild(_)
             | Confirmed::RmBranch { .. }
             | Confirmed::CodeLeak { .. }
-            | Confirmed::DeviceRevoke { .. } => "[y] yes  [n] no",
+            | Confirmed::DeviceRevoke { .. }
+            | Confirmed::WebStop => "[y] yes  [n] no",
             Confirmed::Identity { .. } => "[u] update  [c] continue as is (don't ask again)  [s] skip this time",
             Confirmed::IdentityOffer(_) => "[u] update  [c] continue as is  [l] later",
             Confirmed::Profile { .. } => "[enter] switch  [esc] cancel",
@@ -343,6 +350,7 @@ pub(super) enum Confirmed {
     Access { id: String, kind: AccessKind },
     CodeLeak { instance: String, goto: Option<Goto>, note: Option<String> },
     DeviceRevoke { id: String, name: String },
+    WebStop,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -518,6 +526,7 @@ pub enum Modal {
     BuildLog(BuildLogModal),
     Confirm(ConfirmModal),
     Pairing(super::PairingModal),
+    Qr(String),
 }
 
 impl App {
@@ -529,6 +538,12 @@ impl App {
         match &mut self.modal {
             Modal::None => {}
             Modal::Pairing(_) => self.on_key_pairing(key),
+            Modal::Qr(_) => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'c') | KeyCode::Enter) {
+                    self.modal = Modal::None;
+                    self.open_access();
+                }
+            }
             Modal::Config(view) => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => self.modal = Modal::None,
                 KeyCode::Char('t') => {
@@ -690,6 +705,8 @@ impl App {
                     (Confirmed::CodeLeak { .. }, _) => {}
                     (Confirmed::DeviceRevoke { id, name }, Some(true)) => self.device_revoke_confirmed(id, name),
                     (Confirmed::DeviceRevoke { .. }, _) => {}
+                    (Confirmed::WebStop, Some(true)) => self.web_stop_confirmed(),
+                    (Confirmed::WebStop, _) => {}
                     (
                         Confirmed::Identity { .. }
                         | Confirmed::IdentityOffer(_)

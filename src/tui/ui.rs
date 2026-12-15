@@ -20,7 +20,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 use tui_term::widget::{Cursor, PseudoTerminal};
 
 use super::app::{
@@ -75,6 +75,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Modal::BuildLog(view) => draw_build_log_modal(frame, app, view),
         Modal::Confirm(view) => draw_confirm_modal(frame, view),
         Modal::Pairing(view) => draw_pairing_modal(frame, view),
+        Modal::Qr(url) => draw_qr_modal(frame, url),
     }
 
     let extract = app.take_extract_request();
@@ -690,6 +691,17 @@ fn draw_devices(frame: &mut Frame, app: &App, area: Rect) {
     let (top, detail_area, terms_area) = content_areas(app, area);
     let panel_focused = app.focus == Focus::Terminal;
 
+    let server = app.web_server_lines();
+    let top = if server.is_empty() {
+        top
+    } else {
+        let qr = app.web_qr_url().and_then(super::qr::cells);
+        let size = qr.as_ref().map(|c| (c.first().map_or(0, Vec::len) as u16, c.len() as u16));
+        let panel = web_panel_layout(top, &server, size);
+        let [server_area, list] = Layout::vertical([Constraint::Length(panel.height), Constraint::Min(0)]).areas(top);
+        draw_web_server(frame, &server, qr.as_ref(), panel.qr, server_area, panel_focused);
+        list
+    };
     let rows = app.device_rows();
     if rows.is_empty() {
         draw_devices_empty(frame, top, panel_focused);
@@ -707,13 +719,83 @@ fn draw_devices(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QrFit {
+    NoCode,
+    Beside,
+    OnKey,
+}
+
+const QR_ON_KEY: &str = "c shows the QR code";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WebPanel {
+    height: u16,
+    qr: QrFit,
+}
+
+const QR_GAP: u16 = 2;
+const QR_MIN_TEXT: u16 = 40;
+const QR_MIN_LIST: u16 = 5;
+
+fn wrapped_height(lines: &[String], width: u16) -> u16 {
+    let width = usize::from(width.max(1));
+    lines.iter().map(|l| l.chars().count().div_ceil(width).max(1) as u16).sum()
+}
+
+fn web_panel_layout(area: Rect, lines: &[String], qr: Option<(u16, u16)>) -> WebPanel {
+    let inner = area.width.saturating_sub(2);
+    let (text, qr) = match qr {
+        None => (wrapped_height(lines, inner), QrFit::NoCode),
+        Some((w, h)) if inner >= w + QR_GAP + QR_MIN_TEXT && area.height >= h + 2 + QR_MIN_LIST => {
+            (wrapped_height(lines, inner - w - QR_GAP).max(h), QrFit::Beside)
+        }
+        Some(_) => (wrapped_height(lines, inner) + 1, QrFit::OnKey),
+    };
+    WebPanel { height: (text + 2).min(area.height), qr }
+}
+
+fn draw_web_server(frame: &mut Frame, lines: &[String], qr: Option<&super::qr::Cells>, fit: QrFit, area: Rect, term_focused: bool) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(dash_border_style(term_focused))
+        .title("Web dashboard");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    let mut text: Vec<Line> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| match i {
+            0 => Line::from(Span::styled(l.clone(), Style::default().add_modifier(Modifier::BOLD))),
+            _ if l == crate::tui::app::BOOT_NOTE => Line::from(Span::styled(l.clone(), dim)),
+            _ => Line::from(l.clone()),
+        })
+        .collect();
+    let text_area = match (fit, qr) {
+        (QrFit::Beside, Some(cells)) => {
+            let width = cells.first().map_or(0, Vec::len) as u16;
+            let [text_area, _, qr_area] =
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(QR_GAP), Constraint::Length(width)]).areas(inner);
+            frame.render_widget(Paragraph::new(super::qr::lines(cells)), qr_area);
+            text_area
+        }
+        (QrFit::OnKey, _) => {
+            text.push(Line::from(Span::styled(QR_ON_KEY, dim)));
+            inner
+        }
+        _ => inner,
+    };
+    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), text_area);
+}
+
 fn draw_devices_empty(frame: &mut Frame, area: Rect, term_focused: bool) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(dash_border_style(term_focused))
         .title(Tab::Devices.title());
     let text = Line::from(Span::styled(
-        "No paired devices. Start the web dashboard and open it in a browser: it shows a code to approve.",
+        "No paired devices. Open the web dashboard in a browser: it shows a code to approve.",
         Style::default().add_modifier(Modifier::DIM),
     ))
     .alignment(Alignment::Center);
@@ -2305,6 +2387,7 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         Modal::Confirm(ref view) => view.keys_hint().to_string(),
         Modal::Pairing(ref view) if view.checking => "checking… · esc later".to_string(),
         Modal::Pairing(_) => "enter pair · d deny · esc later".to_string(),
+        Modal::Qr(_) => "esc/q/enter close".to_string(),
         Modal::None => match app.tab {
             Tab::Instances if app.on_proc_row() => {
                 if app.on_session_row() {
@@ -2331,7 +2414,7 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
             }
             Tab::Machines => "q quit · tab switch · ↑↓ select · a agent on/off · : cmd · ? help".to_string(),
             Tab::Devices => {
-                "q quit · tab switch · ↑↓ select · enter pair (request) · r rename · d revoke/deny · : cmd · ? help"
+                "q quit · tab switch · ↑↓ select · s start web · S stop web · c QR code · enter pair (request) · r rename · d revoke/deny · : cmd · ? help"
                     .to_string()
             }
             Tab::Inbox => match app.inbox.focus {
@@ -2550,6 +2633,33 @@ fn pairing_field(digits: &str) -> String {
     let mut cells: Vec<char> = digits.chars().chain(std::iter::repeat('_')).take(CODE_LEN).collect();
     cells.insert(CODE_LEN / 2, ' ');
     cells.into_iter().collect()
+}
+
+fn draw_qr_modal(frame: &mut Frame, url: &str) {
+    let full = frame.area();
+    let cells = super::qr::cells(url);
+    let (qr_w, qr_h) = cells.as_ref().map_or((0, 0), |c| (c.first().map_or(0, Vec::len) as u16, c.len() as u16));
+    let fits = cells.is_some() && full.width >= qr_w.max(cols(url) as u16) + 4 && full.height >= qr_h + 3;
+    let mut lines = match (&cells, fits) {
+        (Some(cells), true) => super::qr::lines(cells),
+        _ => vec![Line::from("enlarge the terminal for the QR code").style(Style::default().add_modifier(Modifier::DIM))],
+    };
+    lines.push(Line::from(url.to_string()));
+    let widest = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let width = widest.saturating_add(4).min(full.width);
+    let height = (lines.len() as u16).saturating_add(2).min(full.height);
+    let area = Rect {
+        x: full.x + (full.width - width) / 2,
+        y: full.y + (full.height - height) / 2,
+        width,
+        height,
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(" Web dashboard ");
+    frame.render_widget(ratatui::widgets::Clear, area);
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center).block(block), area);
 }
 
 fn draw_pairing_modal(frame: &mut Frame, view: &PairingModal) {
@@ -3427,7 +3537,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         let mut app = phase_app(vec![("web", running(), None)]);
         app.tab = Tab::Devices;
         let empty = render(&app, 160, 20);
-        assert!(empty.contains("No paired devices. Start the web dashboard"), "{empty}");
+        assert!(empty.contains("No paired devices. Open the web dashboard in a browser"), "{empty}");
 
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         app.set_web_devices(vec![WebDevice { id: "D-1".into(), name: "Mac · Firefox".into(), paired: now - 3 * 3600, last_seen: now - 120 }]);
@@ -3444,6 +3554,68 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert!(screen.find("iPhone").unwrap() < screen.find("Mac · Firefox").unwrap(), "{screen}");
         let bar = screen.lines().next().unwrap();
         assert!(bar.contains("Devices") && bar.contains("1 device asking to pair (:pair)"), "{bar}");
+    }
+
+    #[test]
+    fn the_qr_code_goes_beside_the_text_when_it_fits_else_behind_a_key() {
+        let lines = vec!["running · S stops it".to_string(), "http://192.168.1.23:7690/  your network, plain HTTP".to_string()];
+        let qr = Some((29, 15));
+        let at = |w, h| web_panel_layout(Rect::new(0, 0, w, h), &lines, qr);
+        assert_eq!(at(120, 40), WebPanel { height: 17, qr: QrFit::Beside });
+        assert_eq!(at(72, 40), WebPanel { height: 5, qr: QrFit::OnKey });
+        assert_eq!(at(120, 21), WebPanel { height: 5, qr: QrFit::OnKey });
+        assert_eq!(at(80, 12).qr, QrFit::OnKey, "80x24, the detail panel and the bars taken");
+        assert_eq!(at(120, 22).qr, QrFit::Beside);
+        assert_eq!(web_panel_layout(Rect::new(0, 0, 120, 40), &lines, None), WebPanel { height: 4, qr: QrFit::NoCode });
+        assert_eq!(web_panel_layout(Rect::new(0, 0, 32, 40), &lines, None).height, 5, "a wrapped line counts");
+        assert_eq!(web_panel_layout(Rect::new(0, 0, 120, 3), &lines, None).height, 3, "never past the area");
+    }
+
+    #[test]
+    fn the_devices_tab_shows_the_web_server_and_its_qr_code() {
+        use crate::serve::api::WebStatus;
+        let mut app = phase_app(vec![("web", running(), None)]);
+        app.tab = Tab::Devices;
+        let status = |enabled: bool, running: bool| WebStatus {
+            enabled,
+            running,
+            pid: None,
+            port: 7690,
+            listen: "0.0.0.0".into(),
+            urls: vec!["http://127.0.0.1:7690/".into(), "http://192.168.1.23:7690/".into()],
+            error: None,
+            restarts: 0,
+        };
+        app.set_web_server(Some(status(false, false)), false);
+        let off = render(&app, 160, 40);
+        assert!(off.contains("Web dashboard") && off.contains("off · s starts the web dashboard on http://192.168.1.23:7690/"), "{off}");
+        assert!(!off.contains('▀') && !off.contains("serve install"), "{off}");
+        assert!(off.find("off · s starts").unwrap() < off.find("No paired devices").unwrap(), "{off}");
+
+        app.set_web_server(Some(status(true, true)), false);
+        let on = render(&app, 160, 40);
+        let line = on.lines().find(|l| l.contains("running · S stops it")).unwrap();
+        assert!(line.contains('▀'), "the QR code beside the text: {on}");
+        assert!(on.contains("`devsandbox serve install` keeps it running"), "{on}");
+        assert!(on.lines().next().unwrap().contains("Devices"), "{on}");
+
+        let small = render(&app, 80, 24);
+        assert!(!small.contains('▀') && small.contains("c shows the QR code"), "{small}");
+
+        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('c')));
+        let modal = render(&app, 80, 24);
+        let qr_rows = modal.lines().filter(|l| l.contains(&"▀".repeat(29))).count();
+        assert_eq!(qr_rows, super::super::qr::cells("http://192.168.1.23:7690/").unwrap().len(), "{modal}");
+        let url = modal.lines().position(|l| l.contains("http://192.168.1.23:7690/") && !l.contains("your network")).unwrap();
+        assert!(modal.lines().nth(url - 1).unwrap().contains('▀'), "the url under the code: {modal}");
+        assert!(modal.contains("esc/q/enter close"), "{modal}");
+        let tiny = render(&app, 40, 12);
+        assert!(!tiny.contains('▀') && tiny.contains("enlarge the terminal for the QR code"), "{tiny}");
+        app.modal = Modal::None;
+
+        app.web_server_lost();
+        let lost = render(&app, 160, 40);
+        assert!(!lost.contains("Web dashboard"), "{lost}");
     }
 
     #[test]

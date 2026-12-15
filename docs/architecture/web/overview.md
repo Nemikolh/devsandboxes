@@ -9,7 +9,9 @@ rejected: [decisions](decisions.md). The daemon's paired devices and
 pairing requests: [devices](devices.md). `devsandbox serve-web`, the
 Rust port of this server (its transport, the embedded page, the door,
 the state stream, actions, sessions and terminals), which the daemon runs
-as its child (`devsandbox web start`): [server](server.md).
+as its child (`devsandbox web start`, or `s` in the dashboard's Devices
+tab: [tabs and actions](../dashboard/tabs-and-actions.md)):
+[server](server.md).
 
 Code: `web/server/main.ts` (flags, binary, the printed addresses and QR,
 wiring), `web/server/daemon.ts` (`Watcher`, `merge`, `using`),

@@ -18,7 +18,9 @@ Code: `src/tui/app/mod.rs` (`Tab`, `App`, `dispatch_key`, `PortRow`,
 `IdentityReq`, `IdentityOn`, `offer_routes`, `App::identity_offer`,
 `App::identity_answered`), `src/tui/app/devices.rs` (`DeviceRow`,
 `App::device_rows`, `App::attention_note`, `PairingModal`,
-`PairingAnswer`, `PairingOutcome`, `App::pairing_answered`), `src/tui/ansi.rs`, `src/tui/mod.rs` (`run`,
+`PairingAnswer`, `PairingOutcome`, `App::pairing_answered`,
+`App::set_web_server`, `App::web_server_lines`, `WebPower`),
+`src/tui/qr.rs` (`cells`, `lines`), `src/tui/ansi.rs`, `src/tui/mod.rs` (`run`,
 `spawn_verb`, `verb_call`, `verb_status`), `src/tui/daemon.rs` (`Cmd`,
 `DaemonUpdate`), `src/tui/ui.rs`.
 
@@ -119,6 +121,38 @@ always listed. Each keeps its own selected row.
   `N device(s) asking to pair (:pair)` (`App::pairing_note`,
   `App::attention_note`).
 
+  Above the list, a "Web dashboard" panel shows the web server the
+  daemon runs ([../web/server.md](../web/server.md)). The worker fetches
+  `web.status` on connect and takes `web.changed`'s status as is
+  (`DaemonUpdate::WebServer`, `App::set_web_server`); a lost daemon
+  removes the panel (`App::web_server_lost`). Its lines are
+  `App::web_server_lines`: off, `s starts the web dashboard on <address>
+  (plain HTTP on your network)` (the network address `urls` carries,
+  stopped too, `devices::network_url`; a loopback-only one says `this
+  machine only`) and the last run's error; on, `running`, `starting…` or
+  `restarting (<n>), <error>`, `S stops it`, each address with its
+  reach, and, when there is no unit file where `devsandbox serve
+  install` writes it (`serve::install::unit_installed`, checked by the
+  worker with each status; an OS without a service manager counts as
+  installed), that the web dashboard lives as long as the daemon and
+  `devsandbox serve install` keeps it after a reboot. On, the network
+  address is drawn as a QR code (`qr::cells`, low error correction,
+  half-block cells as `web/server/qr.ts` draws it: `▀`, the top module
+  as foreground, indexed black 0 and white 15, a 2-module border)
+  beside the text when `ui.rs` `web_panel_layout` finds room for it
+  next to the text and above the list; else the panel says `c shows the
+  QR code`. `c` (on, with a network address) opens `Modal::Qr`: the
+  code centered with the address under it, or `enlarge the terminal for
+  the QR code` when even that doesn't fit; esc, `q`, enter or `c` close
+  it, and it follows the address, closing when the server stops or the
+  daemon is lost (`App::show_web_qr`). `s`
+  queues `pending_web` (`WebPower::Start`, `web.start` with no params:
+  the daemon's `[web]` decides where); `S` asks `Stop the web
+  dashboard?` (`Confirmed::WebStop`, it cuts off every browser) and a
+  yes queues `WebPower::Stop` (`web.stop`), both sent as `Cmd::Web`. An
+  answer refreshes the panel and says `started|stopped the web
+  dashboard`; a failure is a status line.
+
 The header's totals line (`data.rs` `totals_line`) ends with the runtime
 and its version (`docker 24.0.7`, `docker ?` while unknown), or `no
 runtime` on a host without one (`Snapshot.no_runtime`, a driver:
@@ -174,7 +208,7 @@ answer's status line and a procs refetch come as a signal's,
 
 ## Modals
 
-`Modal`: `Config`, `Help`, `Logs`, `BuildLog`, `Confirm`, `Pairing`. A modal takes
+`Modal`: `Config`, `Help`, `Logs`, `BuildLog`, `Confirm`, `Pairing`, `Qr`. A modal takes
 every key and the wheel while up. Their data comes from the daemon as
 `Fetch`es, one-shots on the daemon worker's connection
 ([overview.md](overview.md#threads)), answered by a `DaemonUpdate` that
@@ -208,9 +242,11 @@ fills the modal if it is still the one open:
   and `a`'s session picker (`Confirmed::Attach`, the same keys, `enter`
   attaching), and a permission request (`Confirmed::Access`:
   [Permission requests](#permission-requests)), and a web device's
-  revoke (`Confirmed::DeviceRevoke`, y/n: Devices tab).
+  revoke and the web server's stop (`Confirmed::DeviceRevoke`,
+  `Confirmed::WebStop`, y/n: Devices tab).
 - `Pairing`: a pairing request's code field
   ([Pairing requests](#pairing-requests)).
+- `Qr`: the web server's network address as a QR code (Devices tab).
 - `?` → `Help`: settings toggles, then every key by context.
 
 ## One-key actions and the pending queue
@@ -218,7 +254,7 @@ fills the modal if it is still the one open:
 `App` never sends anything. A key sets a pending field (`pending_action`,
 `pending_signal`, `pending_session_rm`, `pending_done`, `pending_fetch`, `pending_cancel`,
 `pending_port`/`pending_unport`, `pending_machine_set`,
-`pending_device_revoke`, `pending_pairing`, `pending_inbox`,
+`pending_device_revoke`, `pending_pairing`, `pending_web`, `pending_inbox`,
 `pending_open`, `pending_identity`, `pending_decide`), and the
 event loop takes each once per pass and hands it to a thread.
 

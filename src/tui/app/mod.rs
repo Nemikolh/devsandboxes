@@ -42,7 +42,7 @@ pub use inbox::{
 };
 pub use forms::{form_lines, form_title, forms_offset, pinned_forms, FormSpot};
 pub use actions::{PendingDone, VerbEnd, not_yet_code};
-pub use devices::{DeviceRow, PairingAnswer, PairingModal, PairingOutcome, CODE_LEN};
+pub use devices::{DeviceRow, PairingAnswer, PairingModal, PairingOutcome, WebPower, BOOT_NOTE, CODE_LEN};
 pub use thread_actions::GuardRefusal;
 pub use identity::{IdentityOn, IdentityReq};
 pub use procs::{PendingSessionRm, PendingSignal, Signal};
@@ -161,6 +161,9 @@ pub struct App {
     pub web_devices: Vec<crate::serve::api::WebDevice>,
     pub pairings: Vec<crate::serve::api::PairingRequest>,
     pending_device_revoke: Option<(String, String)>,
+    pub web_server: Option<crate::serve::api::WebStatus>,
+    pub web_boot_start: bool,
+    pending_web: Option<WebPower>,
     pairing_quiet: BTreeSet<String>,
     pairing_guard: Option<std::time::Instant>,
     pairing_in_flight: BTreeSet<String>,
@@ -238,6 +241,9 @@ impl App {
             web_devices: Vec::new(),
             pairings: Vec::new(),
             pending_device_revoke: None,
+            web_server: None,
+            web_boot_start: true,
+            pending_web: None,
             pairing_quiet: BTreeSet::new(),
             pairing_guard: None,
             pairing_in_flight: BTreeSet::new(),
@@ -482,6 +488,9 @@ impl App {
             KeyCode::Char('a') if self.tab == Tab::Machines => self.toggle_selected_agent(),
             KeyCode::Char('d') if self.tab == Tab::Devices => self.revoke_selected_device(),
             KeyCode::Char('r') if self.tab == Tab::Devices => self.open_device_rename_prompt(),
+            KeyCode::Char('s') if self.tab == Tab::Devices => self.start_web_server(),
+            KeyCode::Char('S') if self.tab == Tab::Devices => self.stop_web_server(),
+            KeyCode::Char('c') if self.tab == Tab::Devices && !ctrl => self.show_web_qr(),
             KeyCode::Char('D') if self.tab == Tab::Inbox => self.clear_notifications(),
             KeyCode::Char('U') if matches!(self.tab, Tab::Instances | Tab::Services) => {
                 self.request_identity_offer()
