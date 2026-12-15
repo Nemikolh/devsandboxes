@@ -67,12 +67,17 @@ fn adopt_or_bind(adopted: &mut HashMap<u16, TcpListener>, port: u16) -> io::Resu
     Ok(listener)
 }
 
-pub fn start(path: &Path, route: Route, ids: Arc<AtomicU32>, adopted: &mut HashMap<u16, TcpListener>) {
-    let spec = match fs::read_to_string(path).map(|t| brokerfile::parse(&t)) {
-        Ok(Ok(spec)) => spec,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
-        Ok(Err(e)) => return eprintln!("devsbd: broker file {}: {e}", path.display()),
-        Err(e) => return eprintln!("devsbd: broker file {}: {e}", path.display()),
+pub fn start(
+    text: Result<Option<String>, String>,
+    route: Route,
+    ids: Arc<AtomicU32>,
+    adopted: &mut HashMap<u16, TcpListener>,
+) {
+    let spec = match text.map(|t| t.map(|t| brokerfile::parse(&t))) {
+        Ok(Some(Ok(spec))) => spec,
+        Ok(None) => return,
+        Ok(Some(Err(e))) => return eprintln!("devsbd: broker file {}: {e}", brokerfile::PATH),
+        Err(e) => return eprintln!("devsbd: broker file {e}"),
     };
     let BrokerSpec { listeners, proxy_listeners, files, proxy_env, credentials: _ } = spec;
     for file in &files {

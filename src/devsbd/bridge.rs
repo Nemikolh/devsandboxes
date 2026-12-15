@@ -2393,7 +2393,7 @@ pub(crate) mod tests {
             for _ in 0..50 {
                 let now = pidfile();
                 if !now.is_empty() && !now.starts_with(&format!("{old_pid} ")) {
-                    assert!(now.ends_with(hash(arch).unwrap()), "{now}");
+                    assert_eq!(now.split_whitespace().nth(1), hash(arch), "{now}");
                     replaced = true;
                     break;
                 }

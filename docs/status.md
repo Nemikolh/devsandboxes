@@ -1354,7 +1354,8 @@ is frozen: no new work on it.
   in-container daemon over on every install, with no host handoff
   first: the old daemon keeps only drained hosts' bridges (`Caps(0)`), so
   a serving host's bridge is ended with its live agent, broker and
-  forward streams.
+  forward streams. A broker file changed on a running instance takes the
+  daemon over the same way at the next `ensure_recorded`.
   → [in-container](architecture/helper/in-container.md#takeover); `devsbd::daemon::kept_by_lame_duck`
 - An older CLI exec'ing a newer helper sends no `Caps`, so that bridge
   never carries agent streams. → [protocol](architecture/helper/protocol.md); `known_host_caps`

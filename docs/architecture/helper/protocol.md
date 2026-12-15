@@ -178,10 +178,12 @@ list.
 
 ### Daemon takeover
 
-One active daemon per container per build: `/run/devsandbox/devsbd.pid`
-holds a flock plus `<pid> <hash>`; a second daemon of the same build exits
-0. A daemon of a different build takes over on one `devsbd.ctl`
-connection ([in-container](in-container.md#takeover)):
+One active daemon per container per build and broker file:
+`/run/devsandbox/devsbd.pid` holds a flock plus `<pid> <hash> <broker
+digest>`; a second daemon of the same build exits 0 when the digest matches
+the broker file now. A daemon of a different build, or of the same build
+finding another digest, takes over on one `devsbd.ctl` connection
+([in-container](in-container.md#takeover)):
 
 1. It sends `Handoff` with an empty manifest as its first frame.
 2. The running daemon answers `Handoff` whose payload, the manifest, has
@@ -203,7 +205,7 @@ A daemon from before `Handoff` skips it as an unknown kind and exits on
 the `Quit` that follows. Either way the newcomer waits up to 3 s
 (`TAKEOVER`) for the lock. A refused newcomer doesn't send `Quit` and
 doesn't take the lock: it waits for the pidfile to name a new owner and
-exits if that one is of its build, or starts over with it.
+exits if that one is of its build and digest, or starts over with it.
 
 ## Mux
 

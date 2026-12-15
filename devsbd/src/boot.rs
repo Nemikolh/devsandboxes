@@ -4,14 +4,17 @@
 //! a boot file (`bootfile::PATH`), the `postStartCommand` it records.
 //!
 //! Runs in the background of the container command (`sh -c '… boot & exec
-//! sleep infinity'`), as the container's user. The daemon is started as a
-//! detached child so it outlives this process; the commands then run in
+//! sleep infinity'`), as the container's user, on every container start. The
+//! daemon is started as a detached child so it outlives this process, its
+//! stderr appended to `bootfile::LOG`; the commands then run in
 //! order, stopping at the first failure like the host's lifecycle chain, with
 //! their output appended to `bootfile::LOG` (stderr, the container's log, when
 //! it can't be opened).
 //!
-//! Starting the daemon is idempotent: one of this build already holding the
-//! pidfile exits at once, so the host's `start` racing this hook is harmless.
+//! Starting the daemon is idempotent: one of this build that read the current
+//! broker file already holding the pidfile exits at once. The host's `start`
+//! writes the broker file only after this hook may have started a daemon on
+//! the previous one; the daemon the host starts next replaces it (`daemon.rs`).
 //! The user resolves as `docker exec -u` would pick it (a numeric uid missing
 //! from passwd is valid: gid 0, home `/`). std drops supplementary groups
 //! when switching away from root, so the commands get the primary group only.
@@ -26,11 +29,12 @@ use crate::bootfile::{self, BootSpec};
 
 pub fn run() -> io::Result<()> {
     let exe = std::env::current_exe()?;
+    let stderr = OpenOptions::new().create(true).append(true).open(bootfile::LOG).map_or_else(|_| Stdio::null(), Stdio::from);
     let _ = Command::new(&exe)
         .arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .process_group(0)
         .spawn();
 

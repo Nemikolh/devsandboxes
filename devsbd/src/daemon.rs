@@ -22,10 +22,13 @@
 //! no longer does (a draining host's `Caps(0)`) waits up to `GAP_HOLD` for
 //! the successor's bridge, not `HOLD`.
 //!
-//! One active daemon per container, per build: the pidfile records the
-//! owner's build hash, and a daemon of a different build (the host rewrote
-//! the binary, e.g. `start` on a running container after a CLI upgrade)
-//! takes over: it asks the running one for its listening sockets
+//! One active daemon per container, per build and broker file: the pidfile
+//! records the owner's build hash and a digest of the broker file it read
+//! (under the lock, so a newcomer compares against what the owner set up), and
+//! a daemon of a different build (the host rewrote the binary, e.g. `start` on
+//! a running container after a CLI upgrade) or of the same build finding the
+//! broker file changed since (the boot hook's daemon started before the host's
+//! `start` wrote it) takes over: it asks the running one for its listening sockets
 //! (`Frame::Handoff`, `handoff.rs`) and adopts them, or, from a daemon that
 //! doesn't answer or sockets it can't use, makes it `Quit` and binds afresh
 //! (`docs/architecture/helper/decisions.md`, *One helper daemon per
@@ -38,11 +41,12 @@
 //!
 //! The pidfile lock is held for the active daemon's lifetime (the kernel
 //! drops it with the process, so a stale pidfile never blocks); a holder with
-//! no hash yet is mid-startup, and only a daemon proven to be another build
-//! is asked to hand off, never one of ours racing us. A refused requester
-//! never takes the lock a lame duck frees (the newcomer it lost to does):
-//! it waits for the pidfile to name the new owner, then steps aside if
-//! that is its build or asks the new owner.
+//! no hash yet is mid-startup and is waited for up to `TAKEOVER` (it may be
+//! setting up a broker file older than ours), then judged like any owner; one
+//! still silent is left alone. A refused requester never takes the lock a
+//! lame duck frees (the newcomer it lost to does): it waits for the pidfile
+//! to name the new owner, then steps aside if that one is of its build and
+//! read the current broker file, or asks the new owner.
 //! The agent socket path is the one the bind-mount design uses, so
 //! `SSH_AUTH_SOCK` is identical in both modes; it fails to bind when the
 //! host agent is mounted there, and the control socket still serves with no
@@ -273,12 +277,14 @@ fn caps_of(list: &[Attached]) -> Vec<(u32, Option<u32>)> {
 
 struct Paths<'a> {
     pidfile: &'a Path,
+    broker: &'a Path,
     sockets: Sockets<'a>,
 }
 
 fn paths() -> Paths<'static> {
     Paths {
         pidfile: Path::new(PIDFILE),
+        broker: Path::new(crate::brokerfile::PATH),
         sockets: Sockets { ctl: Path::new(CTL), api: Path::new(API_SOCK), agent: Path::new(AGENT_SOCK) },
     }
 }
@@ -288,7 +294,7 @@ type PidLock = Arc<Mutex<Option<File>>>;
 pub fn run(hash: &str) -> io::Result<()> {
     set_umask(0o022);
     fs::create_dir_all(DIR)?;
-    let Some((lock, mut adopted)) = take_over(&paths(), hash, HANDOFF_WAIT)? else {
+    let Some((lock, mut adopted, broker)) = take_over(&paths(), hash, HANDOFF_WAIT)? else {
         return Ok(());
     };
     let ctl = adopt_or_listen(adopted.ctl.take(), CTL, 0o600)?;
@@ -326,7 +332,7 @@ pub fn run(hash: &str) -> io::Result<()> {
     std::thread::spawn(move || flush_loop(Path::new(notify::OUTBOX), &b, &i));
     let b = Arc::clone(&bridges);
     let route: crate::broker::Route = Arc::new(move || b.route_held(caps::HTTP_PROXY, HOLD, GAP_HOLD));
-    crate::broker::start(Path::new(crate::brokerfile::PATH), route, Arc::clone(&ids), &mut adopted.tcp);
+    crate::broker::start(broker, route, Arc::clone(&ids), &mut adopted.tcp);
     drop(adopted);
     if let Some(api) = api {
         let (b, i) = (Arc::clone(&bridges), Arc::clone(&ids));
@@ -347,14 +353,44 @@ fn adopt_or_listen(adopted: Option<UnixListener>, path: &str, mode: u32) -> io::
     }
 }
 
-fn take_over(paths: &Paths, hash: &str, wait: Duration) -> io::Result<Option<(File, Adopted)>> {
+type Broker = Result<Option<String>, String>;
+
+fn read_broker(path: &Path) -> Broker {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn broker_digest(broker: &Broker) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    match broker {
+        Ok(Some(text)) => {
+            let mut h = DefaultHasher::new();
+            text.hash(&mut h);
+            format!("{:016x}", h.finish())
+        }
+        Ok(None) | Err(_) => "-".into(),
+    }
+}
+
+fn take_over(paths: &Paths, hash: &str, wait: Duration) -> io::Result<Option<(File, Adopted, Broker)>> {
     let mut f = OpenOptions::new().create(true).truncate(false).write(true).open(paths.pidfile)?;
     let mut adopted = Adopted::default();
     let mut refusals = 0;
     while !try_lock(&f)? {
         let owner = fs::read_to_string(paths.pidfile).unwrap_or_default();
-        if owner.split_whitespace().nth(1).is_none_or(|h| h == hash) {
-            return Ok(None);
+        let mut fields = owner.split_whitespace().skip(1);
+        match (fields.next(), fields.next()) {
+            (None, _) => match wait_for_new_owner(paths.pidfile, &owner, TAKEOVER) {
+                Ok(()) => continue,
+                Err(_) => return Ok(None),
+            },
+            (Some(h), Some(digest)) if h == hash && digest == broker_digest(&read_broker(paths.broker)) => {
+                return Ok(None);
+            }
+            _ => {}
         }
         match ask(paths, wait, &owner) {
             Asked::Refused if refusals < MAX_REFUSALS => {
@@ -371,9 +407,10 @@ fn take_over(paths: &Paths, hash: &str, wait: Duration) -> io::Result<Option<(Fi
         }
         break;
     }
+    let broker = read_broker(paths.broker);
     f.set_len(0)?;
-    writeln!(f, "{} {hash}", std::process::id())?;
-    Ok(Some((f, adopted)))
+    writeln!(f, "{} {hash} {}", std::process::id(), broker_digest(&broker))?;
+    Ok(Some((f, adopted, broker)))
 }
 
 const MAX_REFUSALS: usize = 2;
@@ -1615,10 +1652,10 @@ mod tests {
             assert_eq!(proto::read_frame(&mut conn).unwrap(), Some(Frame::Handoff(String::new())), "confirmed");
             drop((ctl, tcp, lock));
         });
-        let paths = Paths { pidfile: &pidfile, sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
-        let (_lock, mut adopted) = take_over(&paths, "new", Duration::from_secs(5)).unwrap().expect("took over");
+        let paths = Paths { pidfile: &pidfile, broker: &pidfile.with_file_name("broker"), sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+        let (_lock, mut adopted, _) = take_over(&paths, "new", Duration::from_secs(5)).unwrap().expect("took over");
         old.join().unwrap();
-        assert_eq!(fs::read_to_string(&pidfile).unwrap(), format!("{} new\n", std::process::id()));
+        assert_eq!(fs::read_to_string(&pidfile).unwrap(), format!("{} new -\n", std::process::id()));
 
         let tcp = adopted.tcp.remove(&port).expect("the port was handed over");
         let (mut conn, _) = tcp.accept().unwrap();
@@ -1645,10 +1682,10 @@ mod tests {
             assert_eq!(proto::read_frame(&mut conn).unwrap(), Some(Frame::Quit));
             drop(lock);
         });
-        let paths = Paths { pidfile: &pidfile, sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+        let paths = Paths { pidfile: &pidfile, broker: &pidfile.with_file_name("broker"), sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
         let wait = Duration::from_millis(300);
         let t = Instant::now();
-        let (_lock, adopted) = take_over(&paths, "new", wait).unwrap().expect("took over");
+        let (_lock, adopted, _) = take_over(&paths, "new", wait).unwrap().expect("took over");
         old.join().unwrap();
         assert!(t.elapsed() < wait + TAKEOVER, "{:?}", t.elapsed());
         assert!(adopted.ctl.is_none() && adopted.tcp.is_empty(), "nothing adopted: everything is bound afresh");
@@ -1673,10 +1710,10 @@ mod tests {
             drop(lock);
             outcome
         });
-        let paths = Paths { pidfile: &pidfile, sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+        let paths = Paths { pidfile: &pidfile, broker: &pidfile.with_file_name("broker"), sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
         let wait = Duration::from_millis(300);
         let t = Instant::now();
-        let (_lock, adopted) = take_over(&paths, "new", wait).unwrap().expect("took over");
+        let (_lock, adopted, _) = take_over(&paths, "new", wait).unwrap().expect("took over");
         assert_eq!(old.join().unwrap(), Outcome::Quit, "the old daemon would exit");
         assert!(t.elapsed() < wait + TAKEOVER, "{:?}", t.elapsed());
         assert!(adopted.ctl.is_none() && adopted.tcp.is_empty());
@@ -1695,11 +1732,11 @@ mod tests {
             assert_eq!(proto::read_frame(&mut conn).unwrap(), Some(Frame::Handoff(String::new())));
             proto::write_frame(&mut conn, &Frame::Handoff(handoff::REFUSED.into())).unwrap();
             assert_eq!(proto::read_frame(&mut conn).unwrap(), None, "a refused requester sends no Quit");
-            fs::write(&p, "2 new\n").unwrap();
+            fs::write(&p, "2 new -\n").unwrap();
             std::thread::sleep(Duration::from_millis(300));
             drop(lock);
         });
-        let paths = Paths { pidfile: &pidfile, sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+        let paths = Paths { pidfile: &pidfile, broker: &pidfile.with_file_name("broker"), sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
         assert!(take_over(&paths, "new", Duration::from_secs(1)).unwrap().is_none(), "a daemon of its build is active");
         old.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -1720,7 +1757,7 @@ mod tests {
         let take = || {
             let (pidfile, ctl_path, api_path, agent_path) = (pidfile.clone(), ctl_path.clone(), api_path.clone(), agent_path.clone());
             std::thread::spawn(move || {
-                let paths = Paths { pidfile: &pidfile, sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+                let paths = Paths { pidfile: &pidfile, broker: &pidfile.with_file_name("broker"), sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
                 take_over(&paths, "new", Duration::from_secs(1)).unwrap()
             })
         };
@@ -1747,21 +1784,98 @@ mod tests {
         outcomes.sort_by_key(|o| format!("{o:?}"));
         assert_eq!(outcomes, [Outcome::Lame, Outcome::Refused], "one answered, the other refused, nobody quit");
         assert_eq!(owners.len(), 1, "exactly one newcomer owns the pidfile");
-        let (_lock, adopted) = &owners[0];
+        let (_lock, adopted, _) = &owners[0];
         assert!(adopted.tcp.contains_key(&port) && adopted.ctl.is_some(), "the owner holds the ports");
-        assert_eq!(fs::read_to_string(&pidfile).unwrap(), format!("{} new\n", std::process::id()));
+        assert_eq!(fs::read_to_string(&pidfile).unwrap(), format!("{} new -\n", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn digest_of(text: &str) -> String {
+        broker_digest(&Ok(Some(text.into())))
+    }
+
     #[test]
-    fn a_daemon_of_the_same_build_or_one_mid_startup_is_left_alone() {
-        for owner in ["1 new\n", "1\n"] {
+    fn a_daemon_of_the_same_build_that_read_the_current_broker_file_is_left_alone() {
+        for broker in [None, Some("listen 41001 lfs\n")] {
             let dir = takeover_dir("same");
-            let _lock = held_pidfile(&dir, owner);
+            if let Some(text) = broker {
+                fs::write(dir.join("broker"), text).unwrap();
+            }
+            let owner = format!("1 new {}\n", broker.map_or("-".into(), digest_of));
+            let _lock = held_pidfile(&dir, &owner);
             let (pidfile, [ctl_path, api_path, agent_path]) = takeover_paths(&dir);
-            let paths = Paths { pidfile: &pidfile, sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+            let paths = Paths { pidfile: &pidfile, broker: &pidfile.with_file_name("broker"), sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
             assert!(take_over(&paths, "new", Duration::from_millis(100)).unwrap().is_none(), "{owner:?}");
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_daemon_of_the_same_build_that_read_another_broker_file_is_taken_over() {
+        for owner in ["1 new -\n".to_string(), format!("1 new {}\n", digest_of("listen 41001 lfs\n")), "1 new\n".into()] {
+            let dir = takeover_dir("stale");
+            let current = "listen 41002 lfs\n";
+            fs::write(dir.join("broker"), current).unwrap();
+            let lock = held_pidfile(&dir, &owner);
+            let (pidfile, [ctl_path, api_path, agent_path]) = takeover_paths(&dir);
+            let ctl = UnixListener::bind(&ctl_path).unwrap();
+            let old = std::thread::spawn(move || {
+                let (mut conn, _) = ctl.accept().unwrap();
+                assert_eq!(proto::read_frame(&mut conn).unwrap(), Some(Frame::Handoff(String::new())));
+                assert_eq!(proto::read_frame(&mut conn).unwrap(), Some(Frame::Quit));
+                drop(lock);
+            });
+            let paths = Paths { pidfile: &pidfile, broker: &pidfile.with_file_name("broker"), sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+            let (_lock, _, broker) = take_over(&paths, "new", Duration::from_millis(300)).unwrap().expect("took over");
+            old.join().unwrap();
+            assert_eq!(broker, Ok(Some(current.to_string())), "the successor sets up the current file");
+            assert_eq!(fs::read_to_string(&pidfile).unwrap(), format!("{} new {}\n", std::process::id(), digest_of(current)));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_daemon_mid_startup_is_waited_for_then_judged_by_the_broker_file_it_read() {
+        let current = "listen 41002 lfs\n";
+        for (line, taken_over) in [(format!("1 new {}\n", digest_of(current)), false), ("1 new -\n".to_string(), true)] {
+            let dir = takeover_dir("startup");
+            fs::write(dir.join("broker"), current).unwrap();
+            let lock = held_pidfile(&dir, "1\n");
+            let (pidfile, [ctl_path, api_path, agent_path]) = takeover_paths(&dir);
+            let ctl = UnixListener::bind(&ctl_path).unwrap();
+            let p = pidfile.clone();
+            let old = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                fs::write(&p, line).unwrap();
+                ctl.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if let Ok((mut conn, _)) = ctl.accept() {
+                        conn.set_nonblocking(false).unwrap();
+                        let _ = proto::read_frame(&mut conn);
+                        let _ = proto::read_frame(&mut conn);
+                        drop(lock);
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                false
+            });
+            let paths = Paths { pidfile: &pidfile, broker: &pidfile.with_file_name("broker"), sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+            let got = take_over(&paths, "new", Duration::from_millis(300)).unwrap();
+            assert_eq!(got.is_some(), taken_over);
+            assert_eq!(old.join().unwrap(), taken_over, "asked to hand off only when stale");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_daemon_mid_startup_that_stays_silent_is_left_alone() {
+        let dir = takeover_dir("silent");
+        let _lock = held_pidfile(&dir, "1\n");
+        let (pidfile, [ctl_path, api_path, agent_path]) = takeover_paths(&dir);
+        let paths = Paths { pidfile: &pidfile, broker: &pidfile.with_file_name("broker"), sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
+        assert!(take_over(&paths, "new", Duration::from_millis(100)).unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

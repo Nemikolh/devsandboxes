@@ -60,7 +60,9 @@ the link's `caps`. Mechanism: [protocol](protocol.md#frames).
 One active `devsbd daemon` runs per container, holding a pidfile lock; a
 starting daemon of a different build hash takes over ("last start wins",
 disk always matches the active daemon — the test is hash *inequality*, not
-newer, so a downgrade takes over too). It takes the holder's listening
+newer, so a downgrade takes over too), and so does one of the same build
+finding the broker file changed since the holder read it (a digest in the
+pidfile, the file read under the lock). It takes the holder's listening
 sockets over `devsbd.ctl` (`Handoff`, `SCM_RIGHTS`), and the old daemon
 stays on as a lame duck for the bridges of drained hosts still carrying
 streams, bounded by `LAME_DUCK_MAX` (10 min); an old daemon that doesn't
@@ -80,13 +82,24 @@ spawning their own. Mechanism: [in-container](in-container.md#takeover),
   kept: a host attaches a new bridge only when its bridge ends, so a
   serving host's bridge kept on the lame duck would leave the newcomer
   without that host for as long as it carried a stream. The bound keeps an
-  old binary from lingering.
+  old binary from lingering. The broker digest: the boot hook starts a
+  daemon on every container start, the host's `start` included, before the
+  host rewrites the broker file, and a daemon sets up phantom files and
+  listeners only at its start; same-build-exits alone left that daemon
+  running on the previous start's file (or none) until the next upgrade.
+  An unchanged file keeps the running daemon, so the many
+  `ensure_recorded` calls (bridge heals, forward resolves) don't churn it.
 - Rejected: `Quit` alone (every listener closes with the old daemon: open
   proxied connections cut, new ones refused until the newcomer binds);
   `SO_REUSEPORT` on the proxy ports (connections queued on the old listener
   are reset when it closes, and unix sockets can't use it); keeping every
   bridge with streams (the newcomer starved of a serving host, above);
-  refusing a different-build newcomer (stale daemon); "newest wins" by
+  refusing a different-build newcomer (stale daemon); the host always
+  replacing a same-build daemon after `sync_broker` (every bridge heal
+  would cut the bridges); a daemon re-reading the broker file on a signal
+  (rewiring live listeners and ports in place, which the handoff already
+  does); the hook starting no daemon on a host's `start` (the container
+  command can't tell who started it); "newest wins" by
   version compare (a reinstalled older build on disk wouldn't take over,
   leaving a mismatch); per-caller bridges (notify, control and agent
   reports would have no single place to go).

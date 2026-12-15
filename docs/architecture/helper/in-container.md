@@ -29,7 +29,7 @@ Code: `devsbd/src/daemon.rs` (`run`, `take_over`, `hand_off`,
 | `/run/devsandbox/devsbd.ctl` (0600) | bridges attach here (root only) |
 | `/run/devsandbox/ssh-agent.sock` (0666) | agent socket for container processes |
 | `/run/devsandbox/api.sock` (0666) | in-container clients: first byte `n` = outbox poke, `c` = control request |
-| `/run/devsandbox/devsbd.pid` | flock + `<pid> <build hash>` |
+| `/run/devsandbox/devsbd.pid` | flock + `<pid> <build hash> <broker digest>` |
 | `/run/devsandbox/boot`, `boot.log` | boot file (host-written) and its commands' output |
 | `/run/devsandbox/broker` (0644) | broker file (host-written): listeners, proxy ports, git hosts' phantoms and phantom files |
 | `/etc/gitconfig.d/devsandbox` (0644) | git's settings under a git-host claim (host-written as root, included from `/etc/gitconfig`; [git](../credentials/git.md#the-system-copy)) |
@@ -43,12 +43,16 @@ session's processes don't: it reads `lost`).
 
 ## `devsbd daemon`
 
-One active per container per build ([why](decisions.md#one-helper-daemon-per-container)),
+One active per container per build and broker file ([why](decisions.md#one-helper-daemon-per-container)),
 started by the host (`exec -d -u root …
 devsbd daemon` on install), by `devsbd boot`, or by a `devsbd bridge` that
-finds no daemon listening. A second daemon of the same build exits 0; one of
-a different build takes the running one's listening sockets over and
-leaves it a lame duck ([Takeover](#takeover)).
+finds no daemon listening. A second daemon of the same build exits 0 when
+the running one read the broker file as it is now (the pidfile's digest,
+`daemon::broker_digest`, `-` for none); one of a different build, or of the
+same build finding the broker file changed since, takes the running one's
+listening sockets over and leaves it a lame duck ([Takeover](#takeover)).
+An owner holding the lock with no pidfile line yet is waited for up to
+`TAKEOVER` (3 s), then judged the same way; one still silent is left alone.
 
 It sets umask 022 ([why](../decisions.md#exec-umask)), then binds
 `devsbd.ctl`, `ssh-agent.sock` and `api.sock` (removing stale socket files
@@ -161,7 +165,8 @@ daemon turns lame duck, dropping its copy of the socket.
 
 ### Takeover
 
-A daemon of another build finding the pidfile locked connects to
+A daemon of another build, or of its build with another broker digest,
+finding the pidfile locked connects to
 `devsbd.ctl` and sends `Handoff` (`take_over`, `handoff::request`;
 [protocol](protocol.md#daemon-takeover)). The running daemon answers with
 every listening socket it registered (`handoff::hold`): `devsbd.ctl`,
@@ -176,7 +181,7 @@ requester (or one whose fallback `Quit` drew a refusal, or no answer and
 no close within `TAKEOVER`) never competes
 for the lock the lame duck frees: it waits up to `TAKEOVER` for the
 pidfile to name a new owner, then exits 0 if that owner is its own build
-or asks the new owner in turn (`take_over`, `ask`, at most
+and read the current broker file, or asks the new owner in turn (`take_over`, `ask`, at most
 `MAX_REFUSALS`, 2, refusals). The one answered blocks on the lock
 (`lock_within`) rather than polling it. A first-frame `Quit` is obeyed
 only from root or the daemon's own user, like a `Handoff`. The
@@ -232,9 +237,11 @@ intercept side, package cache hosts included
 (`credentials::instance::broker_spec`): at `run` between the install and
 the daemon's first start (`devsbd::prepare`), and before every daemon
 start `devsbd::ensure_recorded` makes (`start`, a bridge's heal, a
-forward's resolve); every daemon start reads it
-(`broker::start`), so a daemon already running keeps what it read. No
-file: nothing to do. A file that doesn't parse is logged and ignored.
+forward's resolve); every daemon start reads it under the pidfile lock
+(`daemon::take_over`, then `broker::start`), and the host's daemon start
+replaces a running daemon that read another one, so a changed broker file
+applies at the next `ensure_recorded` and an unchanged one changes nothing.
+No file: nothing to do. A file that doesn't parse is logged and ignored.
 
 - **Phantom files** first, each written by `devsbd phantom-write <path>
   <phantom>` (`broker::write_main`, content on stdin) run as the file's
@@ -329,14 +336,18 @@ version. Details: [protocol.md](protocol.md#transport-path).
 The container command is `sh -c '[ -x <BIN> ] && <BIN> boot & exec sleep
 infinity'` (containers created with it carry the label
 `devsandbox.boot_hook=1`; on first create the helper isn't installed yet, so
-the hook is a no-op). When the runtime restarts the container by itself,
-`boot` starts a detached daemon, then, if `/run/devsandbox/boot` exists, runs
+the hook is a no-op). On every container start, the runtime's own restarts
+and the host's `start` alike, `boot` starts a detached daemon (its stderr
+appended to `boot.log`), then, if `/run/devsandbox/boot` exists, runs
 its `cmd`s in order (`cwd`, `env`, and `user` when running as root), stopping
 at the first failure like the host's lifecycle chain, appending output to
 `boot.log`. The `cmd`s are every feature's `postStartCommand` in install
 order, then the sandbox's (`devsbd::boot_spec`). The host writes the boot
 file only for `autostart = "runtime"` on a backend with restart policies
 and at least one `postStartCommand` ([bridges.md](bridges.md#boot-hook-host-role)).
+On a host's `start` the hook's daemon reads the broker file before the host
+rewrites it; the daemon `start` then starts replaces it when that file
+changed ([`devsbd daemon`](#devsbd-daemon)).
 In that mode `start` leaves `postStartCommand` to the hook; a container
 without the label (created before it) gets it from the host, with a warning
 to `rebuild --force`.

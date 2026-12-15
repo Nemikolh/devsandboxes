@@ -1705,6 +1705,71 @@ mod tests {
         Ok(())
     }
 
+    #[test_utils::docker_test(helper)]
+    fn the_hooks_daemon_on_a_stale_broker_file_is_replaced_once_start_writes_the_current_one() -> Result<(), &'static str> {
+        use crate::devsbd::brokerfile::{BrokerSpec, PhantomFile};
+        use std::time::{Duration, Instant};
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("devsandbox-stale-broker-test-{stamp}");
+        let mut args = vec!["run".to_string(), "-d".into(), "--name".into(), name.clone(), "alpine:3.20".into()];
+        args.extend(container_command());
+        let up = crate::test_support::runtime_cmd().args(&args).output().unwrap();
+        assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
+        let in_container = |script: &str| {
+            let out = crate::test_support::runtime_cmd().args(["exec", &name, "sh", "-c", script]).output().unwrap();
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        let poll = |script: &str| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Some(out) = in_container(script) {
+                    return Some(out);
+                }
+                if Instant::now() > deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let spec = |phantom: &str| BrokerSpec {
+            files: vec![PhantomFile {
+                owner: "root".into(),
+                path: format!("/root/{phantom}"),
+                phantom: phantom.into(),
+                content: format!("token={phantom}\n"),
+            }],
+            ..Default::default()
+        };
+        let daemon_pid = || in_container("cut -d' ' -f1 /run/devsandbox/devsbd.pid").unwrap_or_default();
+
+        let cleanup = || {
+            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
+        };
+        crate::test_support::with_cleanup(cleanup, || {
+            crate::devsbd::install(&name, None).unwrap();
+            crate::devsbd::sync_broker(&name, Some(&spec("dsbx_old"))).unwrap();
+            let restart = crate::test_support::runtime_cmd().args(["restart", "-t", "0", &name]).output().unwrap();
+            assert!(restart.status.success(), "{}", String::from_utf8_lossy(&restart.stderr));
+            assert!(poll("test -f /root/dsbx_old").is_some(), "the hook's daemon set up the broker file it found");
+            let hooks = daemon_pid();
+
+            crate::devsbd::sync_broker(&name, Some(&spec("dsbx_new"))).unwrap();
+            crate::devsbd::start_daemon(&name);
+            assert_eq!(poll("cat /root/dsbx_new").as_deref(), Some("token=dsbx_new"), "the stale daemon was not replaced");
+            let replaced = daemon_pid();
+            assert_ne!(replaced, hooks);
+
+            crate::devsbd::sync_broker(&name, Some(&spec("dsbx_new"))).unwrap();
+            crate::devsbd::start_daemon(&name);
+            std::thread::sleep(Duration::from_secs(1));
+            assert_eq!(daemon_pid(), replaced, "an unchanged broker file keeps the running daemon");
+        });
+        Ok(())
+    }
+
     const ISOLATED_TEST: &str = "DEVSANDBOX_ISOLATED_TEST";
     const ISOLATED_ROOT: &str = "DEVSANDBOX_ISOLATED_ROOT";
 
