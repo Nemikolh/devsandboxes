@@ -49,8 +49,8 @@ on `0.0.0.0`), prints one line on stdout and serves until killed. Where
 it says it can be reached, and what `GET /api/address` answers, follow
 the reach (`daemon_config::WebReach`): `network` says `devsandbox web:
 http://127.0.0.1:<port>/ on this machine, http://<lan_address>:<port>/
-on your network` (the network half dropped when there is no such
-address) and answers the network address; `machine` says
+on your network` (`on this machine (no network address a phone could
+reach)` when there is no such address) and answers the network address; `machine` says
 `http://127.0.0.1:<port>/ on this machine only` and answers no network
 address; `tailscale` says `devsandbox web: https://<tailnet name>:<port>/
 on your tailnet (through tailscale serve), http://127.0.0.1:<port>/ on

@@ -23,15 +23,6 @@ limitation means editing this file in the same commit.
 - **instances** (caches): the package cache for `go` (proxy.golang.org)
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
-- **web** (reach): choosing where the web dashboard is reached. Built:
-  `[web] reach` (`machine`, `network`, `tailscale`), `web.status`
-  choices with Tailscale's readiness, `web.start {reach}`, `web start
-  --reach`, the Devices tab's reach picker (`s`, `e`); the daemon
-  running `tailscale serve` on the web port, `tailscale` the default
-  when ready; the door behind serve (the tailnet `Host`, `https://`
-  origin, `Secure` cookies, `X-Forwarded-For`); a device pairing from
-  a tailnet address named by `tailscale whois`.
-  → [plan](plans/active/web-tailscale.md)
 
 ## Planned
 
@@ -1472,13 +1463,20 @@ is frozen: no new work on it.
 
 ### web
 
+- Behind `tailscale serve`, anything reaching the loopback port (another
+  local user, a container through Docker Desktop's host access) can send
+  the tailnet `Host` with any `X-Forwarded-For`: it sidesteps the
+  per-address limits and shows a forged address or node name in the
+  pairing notification. The typed code still binds the approval.
+  → [decisions](architecture/web/decisions.md#behind-serve-the-host-decides); `client_address`
 - A daemon killed outright leaves its `tailscale serve` rule pointing at
   nothing (serve answers 502) until the next start sets it again.
   → [decisions](architecture/web/decisions.md#the-daemon-runs-serve-on-its-own-port); `Web::shutdown`
 - Browsers send the device cookie to every port of the host name it was
   set on, so any other web server on this machine reached by the same
   name gets a paired device's token; and a device reaching the server by
-  another address (its IP changed) is unpaired there.
+  another address (its IP changed, or the reach switched) is unpaired
+  there, its old entry listed until revoked.
   → [web](architecture/web/overview.md#the-door); `device_cookie`
 - CI builds the page but doesn't run `web/`'s `pnpm check`/`pnpm test`.
   → [web](architecture/web/overview.md)

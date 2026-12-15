@@ -156,7 +156,8 @@ request. Its state machine (`App`) does no I/O, so it's unit-tested.
 
 ## The web dashboard
 
-`web/`: a page, on this machine or a phone on its network, listing
+`web/`: a page, on this machine, a phone on its network or one of the
+user's tailnet devices, listing
 every sandbox, live, with start, stop, rebuild and terminals
 ([web](web/overview.md)). `devsandbox serve-web`, a child the daemon
 runs, serves it and is the daemon's client; the page talks only to it

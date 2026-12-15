@@ -139,12 +139,12 @@ always listed. Each keeps its own selected row.
   worker with each status; an OS without a service manager counts as
   installed), that the web dashboard lives as long as the daemon and
   `devsandbox serve install` keeps it after a reboot. On, the network
-  address is drawn as a QR code (`qr::cells`, low error correction,
+  or tailnet address (`network_url`) is drawn as a QR code (`qr::cells`, low error correction,
   half-block cells: `▀`, the top module
   as foreground, indexed black 0 and white 15, a 2-module border)
   beside the text when `ui.rs` `web_panel_layout` finds room for it
   next to the text and above the list; else the panel says `c shows the
-  QR code`. `c` (on, with a network address) opens `Modal::Qr`: the
+  QR code`. `c` (on, with a network or tailnet address) opens `Modal::Qr`: the
   code centered with the address under it, or `enlarge the terminal for
   the QR code` when even that doesn't fit; esc, `q`, enter or `c` close
   it, and it follows the address, closing when the server stops or the
