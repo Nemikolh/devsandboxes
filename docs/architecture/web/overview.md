@@ -7,8 +7,9 @@ shell, or zidane's TUI). Read this before changing `web/`, or a daemon
 method or notification it uses. Its rules, with why and what was
 rejected: [decisions](decisions.md). The daemon's paired devices and
 pairing requests: [devices](devices.md). `devsandbox serve-web`, the
-Rust port of this server (its transport, the embedded page and the
-door so far): [server](server.md).
+Rust port of this server (its transport, the embedded page, the door,
+the state stream, actions and sessions so far; terminals not yet):
+[server](server.md).
 
 Code: `web/server/main.ts` (flags, binary, the printed addresses and QR,
 wiring), `web/server/daemon.ts` (`Watcher`, `merge`, `using`),

@@ -14,7 +14,9 @@
 //! WebSocket handshake allowed; a head it refuses is answered with the
 //! refusal's status before the handler sees anything. A handler answers
 //! with one [`Response`], an [`EventStream`] or `ws::accept`; a dropped
-//! [`Conn`] closes unanswered. After an answer the server stops writing,
+//! [`Conn`] closes unanswered. An [`EventStream`] can be shut from another
+//! thread ([`EventStream::shutter`]: a revoked device's), and a peek tells
+//! whether its client hung up ([`EventStream::hung_up`]). After an answer the server stops writing,
 //! then reads what the client still sends, at most [`LINGER_BYTES`] for at
 //! most [`LINGER`], before closing, so an unread body doesn't reset the
 //! connection under the answer.
@@ -274,16 +276,7 @@ impl Conn {
     }
 
     pub fn hung_up(&self) -> bool {
-        let stream = &self.reader.get_ref().stream;
-        if stream.set_nonblocking(true).is_err() {
-            return true;
-        }
-        let gone = match stream.peek(&mut [0; 1]) {
-            Ok(0) => true,
-            Ok(_) => false,
-            Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
-        };
-        stream.set_nonblocking(false).is_err() || gone
+        peer_gone(&self.reader.get_ref().stream)
     }
 
     pub(super) fn into_reader(self) -> BufReader<Timed> {
@@ -293,6 +286,18 @@ impl Conn {
     pub(super) fn write_timeout(&self) -> Duration {
         self.write_timeout
     }
+}
+
+fn peer_gone(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let gone = match stream.peek(&mut [0; 1]) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+    };
+    stream.set_nonblocking(false).is_err() || gone
 }
 
 fn timed_out(what: &str) -> Response {
@@ -461,8 +466,24 @@ impl EventStream {
         self.write(&format!(": {}\n\n", one_line(text)?))
     }
 
+    pub fn hung_up(&self) -> bool {
+        peer_gone(&self.stream)
+    }
+
+    pub fn shutter(&self) -> io::Result<Shutter> {
+        Ok(Shutter(self.stream.try_clone()?))
+    }
+
     fn write(&mut self, chunk: &str) -> io::Result<()> {
         write_within(&self.stream, chunk.as_bytes(), self.write_timeout)
+    }
+}
+
+pub struct Shutter(TcpStream);
+
+impl Shutter {
+    pub fn shut(&self) {
+        let _ = self.0.shutdown(Shutdown::Both);
     }
 }
 
@@ -704,6 +725,40 @@ mod tests {
         drop(stream);
         let gone = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(gone.is_some(), "writing to a closed client never failed");
+    }
+
+    #[test]
+    fn a_stream_shut_from_another_thread_ends_for_both_sides_and_a_hang_up_is_seen() {
+        let (tx, rx) = mpsc::channel();
+        let addr = start(Limits::default(), move |_, conn| {
+            let mut events = EventStream::open(conn).unwrap();
+            assert!(!events.hung_up());
+            let shutter = events.shutter().unwrap();
+            thread::spawn(move || shutter.shut()).join().unwrap();
+            tx.send(events.comment("ping").is_err()).unwrap();
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.write_all(b"GET /api/events HTTP/1.1\r\n\r\n").unwrap();
+        let mut seen = Vec::new();
+        stream.read_to_end(&mut seen).unwrap();
+        assert!(!String::from_utf8_lossy(&seen).contains("ping"));
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "a write after the shut failed");
+
+        let (tx, rx) = mpsc::channel();
+        let addr = start(Limits::default(), move |_, conn| {
+            let events = EventStream::open(conn).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !events.hung_up() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            tx.send(events.hung_up()).unwrap();
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(b"GET /api/events HTTP/1.1\r\n\r\n").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        drop(stream);
+        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
     }
 
     #[test]

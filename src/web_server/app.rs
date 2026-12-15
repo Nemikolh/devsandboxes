@@ -13,6 +13,14 @@
 //! resolved, and with empty segments dropped, so `/x/../api/me` is
 //! `/api/me` and no spelling reaches the API past the device check.
 //!
+//! Past the device check: `GET /api/events` streams the state
+//! ([`super::events`], tracked, so a revoked device's stream is closed),
+//! `POST /api/actions` starts a verb the instance's state offers
+//! (`status::actions`, 409 otherwise or while it runs one), and
+//! `POST /api/sessions/end` ends a terminal's helper session
+//! (`sessions.rm`) and lists the sessions again at once; both bodies are
+//! JSON of at most 4096 bytes.
+//!
 //! A pairing wait has its own daemon connection, waited on in one-second
 //! slices so a browser that hangs up has it closed within one, up to the
 //! daemon's own 25 s; a `pending` answered well before its slice ends (a
@@ -25,12 +33,17 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::assets::{self, Asset};
 use super::daemon::{Daemon, DaemonError};
 use super::devices::{DeviceError, Devices};
-use super::http::{Conn, Handler, Request, Response};
+use super::events;
+use super::http::{Conn, EventStream, Handler, Request, Response};
+use super::jobs::VERBS;
+use super::sessions::is_session_id;
+use super::state::Dashboard;
+use super::status;
 use super::security::{
     COOKIE, PAIR_COOKIE, clear_pair_cookie, client_address, cookie, device_cookie, host_allowed, pair_cookie,
     parse_pair_cookie, same_origin,
@@ -58,6 +71,7 @@ pub type Address = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 pub struct App {
     daemon: Arc<dyn Daemon>,
     devices: Devices,
+    dashboard: Arc<Dashboard>,
     hosts: Hosts,
     address: Address,
     assets: &'static [Asset],
@@ -84,10 +98,18 @@ impl Drop for WaitSlot<'_> {
 }
 
 impl App {
-    pub fn new(daemon: Arc<dyn Daemon>, devices: Devices, hosts: Hosts, address: Address, assets: &'static [Asset]) -> App {
+    pub fn new(
+        daemon: Arc<dyn Daemon>,
+        devices: Devices,
+        dashboard: Arc<Dashboard>,
+        hosts: Hosts,
+        address: Address,
+        assets: &'static [Asset],
+    ) -> App {
         App {
             daemon,
             devices,
+            dashboard,
             hosts,
             address,
             assets,
@@ -140,17 +162,76 @@ impl App {
             }
             .send(conn);
         }
-        if verified.device.is_none() {
+        let (Some(_), Some(token)) = (verified.device, token) else {
             return error(401, "this browser is not paired").send(conn);
+        };
+        match (write, request.path.as_str()) {
+            (Some(Write::Action), _) => self.action(conn),
+            (Some(Write::End), _) => self.end(conn),
+            (_, "/api/events") if get => self.events(conn, token, verified.generation),
+            (_, "/api/address") if get => Response::json(200, &json!({ "url": (self.address)() })).send(conn),
+            (_, "/api/terminal") if get => error(501, "not yet").send(conn),
+            _ => error(404, "no such route").send(conn),
         }
-        let not_yet = matches!(write, Some(Write::Action | Write::End))
-            || (get && matches!(request.path.as_str(), "/api/events" | "/api/terminal"));
-        if request.path == "/api/address" && get {
-            Response::json(200, &json!({ "url": (self.address)() })).send(conn)
-        } else if not_yet {
-            error(501, "not yet").send(conn)
-        } else {
-            error(404, "no such route").send(conn)
+    }
+
+    fn events(&self, conn: Conn, token: &str, generation: u64) -> io::Result<()> {
+        let stream = EventStream::open(conn)?;
+        let shutter = stream.shutter()?;
+        let hub = &self.dashboard.hub;
+        let (subscription, outputs) = self.dashboard.jobs.subscribe(hub);
+        let (closing, id) = (hub.clone(), subscription.id);
+        let _tracked = self.devices.track(token, generation, move || {
+            shutter.shut();
+            closing.close(id);
+        });
+        events::stream(stream, hub, id, || self.dashboard.state(), outputs)
+    }
+
+    fn action(&self, mut conn: Conn) -> io::Result<()> {
+        let (verb, instance) = match json_body(&mut conn).and_then(|body| parse_action(&body).map_err(|why| error(400, &why))) {
+            Ok(request) => request,
+            Err(refused) => return refused.send(conn),
+        };
+        let row = match self.known(&instance) {
+            Ok(row) => row,
+            Err(refused) => return refused.send(conn),
+        };
+        if !status::actions(&row).contains(&verb.as_str()) {
+            let why = format!("can't {verb} `{instance}` while it's {}", status::status(&row).label);
+            return error(409, &why).send(conn);
+        }
+        match self.dashboard.jobs.start(&verb, &instance, row["root"].as_str().unwrap_or_default()) {
+            Ok(job) => Response::json(202, &json!({ "job": job })).send(conn),
+            Err(busy) => error(409, &busy.0).send(conn),
+        }
+    }
+
+    fn end(&self, mut conn: Conn) -> io::Result<()> {
+        let (instance, session) = match json_body(&mut conn).and_then(|body| parse_end_session(&body).map_err(|why| error(400, &why))) {
+            Ok(request) => request,
+            Err(refused) => return refused.send(conn),
+        };
+        let row = match self.known(&instance) {
+            Ok(row) => row,
+            Err(refused) => return refused.send(conn),
+        };
+        let params = json!({ "root": row["root"], "instance": instance, "id": session });
+        if let Err(e) = self.daemon.link().and_then(|mut link| link.call("sessions.rm", params)) {
+            let why = match e {
+                DaemonError::Refused { message, .. } => format!("devsandbox sessions.rm: {message}"),
+                DaemonError::Unreachable(why) => why,
+            };
+            return error(500, &why).send(conn);
+        }
+        self.dashboard.sessions.refresh();
+        Response::json(200, &json!({ "ok": true })).send(conn)
+    }
+
+    fn known(&self, instance: &str) -> Result<Value, Response> {
+        match self.dashboard.instance(instance) {
+            Some(row) if row["root"].is_string() => Ok(row),
+            _ => Err(error(404, &format!("no instance `{instance}`"))),
         }
     }
 
@@ -217,6 +298,32 @@ impl App {
         let state = if waited.state == "approved" { "unknown" } else { waited.state.as_str() };
         let answer = Response::json(200, &json!({ "state": state }));
         if state == "pending" { answer } else { answer.cookie(&clear_pair_cookie()) }.send(conn)
+    }
+}
+
+fn json_body(conn: &mut Conn) -> Result<Value, Response> {
+    let body = conn.read_body(BODY_LIMIT)?;
+    serde_json::from_slice(&body).map_err(|_| error(400, "expected a JSON body"))
+}
+
+pub fn parse_action(body: &Value) -> Result<(String, String), String> {
+    let Value::Object(body) = body else { return Err("expected an object".into()) };
+    let verb = body.get("verb").and_then(Value::as_str).filter(|v| VERBS.contains(v));
+    let Some(verb) = verb else { return Err(format!("verb must be one of {}", VERBS.join(", "))) };
+    match body.get("instance").and_then(Value::as_str) {
+        Some(instance) if !instance.is_empty() => Ok((verb.into(), instance.into())),
+        _ => Err("instance must be a name".into()),
+    }
+}
+
+pub fn parse_end_session(body: &Value) -> Result<(String, String), String> {
+    let Value::Object(body) = body else { return Err("expected an object".into()) };
+    let Some(instance) = body.get("instance").and_then(Value::as_str).filter(|i| !i.is_empty()) else {
+        return Err("instance must be a name".into());
+    };
+    match body.get("session").and_then(Value::as_str) {
+        Some(session) if is_session_id(session) => Ok((instance.into(), session.into())),
+        _ => Err("session must be <unix secs:010>-<4 hex>".into()),
     }
 }
 

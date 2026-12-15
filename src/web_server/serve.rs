@@ -1,8 +1,9 @@
 //! `devsandbox serve-web` (hidden): the web dashboard's server, a client of
 //! the running daemon. Listens on `--listen`:`--port` (every IPv4 interface,
 //! 7690 by default), prints its plain addresses once, and serves the
-//! embedded page and the door ([`super::app`]) while [`daemon::watch`]
-//! keeps the device cache in step with `webDevices.changed`.
+//! embedded page, the door and the dashboard's routes ([`super::app`])
+//! while the [`Dashboard`] follows the daemon (roots, instances, jobs,
+//! sessions, and the device cache in step with `webDevices.changed`).
 //!
 //! Where it can be reached follows `--listen` ([`Reach`]): on every
 //! interface, `127.0.0.1` here and the LAN address (read again on each
@@ -11,14 +12,14 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::thread;
 
 use anyhow::{Context, Result};
+use serde_json::Value;
 
 use super::app::App;
-use super::daemon::{self, Daemon, Socket};
+use super::daemon::{Daemon, Socket};
 use super::devices::Devices;
+use super::state::Dashboard;
 use super::{assets, http, network};
 
 pub const DEFAULT_PORT: u16 = 7690;
@@ -74,14 +75,12 @@ pub fn run(listen: IpAddr, port: u16) -> Result<()> {
     let socket: Arc<dyn Daemon> = Arc::new(Socket);
     let verifier = socket.clone();
     let devices = Devices::new(Arc::new(move |token: &str| verifier.verify(token).map_err(|e| e.to_string())));
-    let watched = (socket.clone(), devices.clone());
-    thread::Builder::new()
-        .name("web-devices".into())
-        .spawn(move || daemon::watch(watched.0, watched.1, Arc::new(AtomicBool::new(false))))
-        .context("cannot start the device watcher")?;
+    let env = std::env::vars().map(|(k, v)| (k, Value::String(v))).collect();
+    let dashboard = Arc::new(Dashboard::new(socket.clone(), devices.clone(), env));
+    dashboard.start();
 
     let hosts = Arc::new(network::Hosts::new(network::interfaces));
-    let app = App::new(socket, devices, Arc::new(move || hosts.get()), Arc::new(address), assets::ASSETS);
+    let app = App::new(socket, devices, dashboard, Arc::new(move || hosts.get()), Arc::new(address), assets::ASSETS);
     http::serve(listener, Arc::new(app).handler());
     Ok(())
 }

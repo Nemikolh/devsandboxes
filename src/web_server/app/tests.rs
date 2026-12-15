@@ -1,202 +1,67 @@
-use std::io::{Read, Write as _};
+use std::io::{BufRead, BufReader, Read, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use serde_json::Value;
 
 use super::*;
-use crate::serve::api::{PairingOpened, PairingWaited};
-use crate::web_server::daemon::{self, Notifications, Waiter};
+use crate::web_server::daemon::VerbFailed;
 use crate::web_server::devices::MAX_VERIFIES_PER_ADDRESS;
+use crate::web_server::fake::{Fake, Waited, eventually, token};
 use crate::web_server::http;
+use crate::web_server::status::row;
 
 const IPHONE: &str =
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
 const PAGE: &[Asset] = &[("/index.html", b"page", "text/html; charset=utf-8")];
 
-fn token() -> String {
-    "d".repeat(64)
-}
-
 fn revoked() -> String {
     "e".repeat(64)
-}
-
-#[derive(Clone)]
-enum Waited {
-    Answer(&'static str, Option<&'static str>),
-    Hold,
-}
-
-struct Fake {
-    known: Mutex<HashMap<String, String>>,
-    down: AtomicBool,
-    calls: Mutex<Vec<(String, Value)>>,
-    open: Mutex<Result<(), DaemonError>>,
-    waited: Mutex<Waited>,
-    changed: Condvar,
-    hold_verify: Mutex<bool>,
-    held_verifies: AtomicUsize,
-    live_waiters: AtomicUsize,
-    subscribed: AtomicUsize,
-    notes: Mutex<Option<mpsc::Sender<String>>>,
-}
-
-impl Fake {
-    fn new() -> Arc<Fake> {
-        Arc::new(Fake {
-            known: Mutex::new([(token(), "D-1".to_string())].into()),
-            down: AtomicBool::new(false),
-            calls: Mutex::new(Vec::new()),
-            open: Mutex::new(Ok(())),
-            waited: Mutex::new(Waited::Answer("pending", None)),
-            changed: Condvar::new(),
-            hold_verify: Mutex::new(false),
-            held_verifies: AtomicUsize::new(0),
-            live_waiters: AtomicUsize::new(0),
-            subscribed: AtomicUsize::new(0),
-            notes: Mutex::new(None),
-        })
-    }
-
-    fn reachable(&self) -> Result<(), DaemonError> {
-        if self.down.load(Ordering::SeqCst) {
-            return Err(DaemonError::Unreachable("cannot connect to devsandbox serve".into()));
-        }
-        Ok(())
-    }
-
-    fn log(&self, method: &str, params: Value) {
-        self.calls.lock().unwrap().push((method.to_string(), params));
-    }
-
-    fn calls(&self) -> Vec<(String, Value)> {
-        self.calls.lock().unwrap().clone()
-    }
-
-    fn set_waited(&self, waited: Waited) {
-        *self.waited.lock().unwrap() = waited;
-        self.changed.notify_all();
-    }
-
-    fn release_verifies(&self) {
-        *self.hold_verify.lock().unwrap() = false;
-        self.changed.notify_all();
-    }
-
-    fn emit(&self, method: &str) {
-        if let Some(notes) = &*self.notes.lock().unwrap() {
-            let _ = notes.send(method.to_string());
-        }
-    }
-}
-
-struct FakeWaiter(Arc<Fake>);
-
-impl Drop for FakeWaiter {
-    fn drop(&mut self) {
-        self.0.live_waiters.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-impl Waiter for FakeWaiter {
-    fn wait(&mut self, id: &str, secret: &str, within: Duration) -> Result<PairingWaited, DaemonError> {
-        self.0.log("webPairing.wait", json!({ "id": id, "secret": secret }));
-        let deadline = Instant::now() + within;
-        let mut waited = self.0.waited.lock().unwrap();
-        loop {
-            if let Waited::Answer(state, token) = &*waited {
-                let device = token.map(|_| "D-2".to_string());
-                return Ok(PairingWaited { state: state.to_string(), token: token.map(String::from), device });
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(PairingWaited { state: "pending".into(), token: None, device: None });
-            }
-            waited = self.0.changed.wait_timeout(waited, left).unwrap().0;
-        }
-    }
-}
-
-struct FakeNotes(mpsc::Receiver<String>);
-
-impl Notifications for FakeNotes {
-    fn next(&mut self, within: Duration) -> Result<Option<String>, DaemonError> {
-        match self.0.recv_timeout(within) {
-            Ok(method) => Ok(Some(method)),
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(DaemonError::Unreachable("the daemon closed the connection".into())),
-        }
-    }
-}
-
-impl Daemon for Arc<Fake> {
-    fn open(&self, name: &str, address: &str) -> Result<PairingOpened, DaemonError> {
-        self.reachable()?;
-        self.log("webPairing.open", json!({ "name": name, "address": address }));
-        self.open.lock().unwrap().clone()?;
-        Ok(PairingOpened { id: "P-REQ".into(), code: "482913".into(), secret: "req-secret".into() })
-    }
-
-    fn waiter(&self) -> Result<Box<dyn Waiter>, DaemonError> {
-        self.reachable()?;
-        self.live_waiters.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(FakeWaiter(self.clone())))
-    }
-
-    fn verify(&self, token: &str) -> Result<Option<String>, DaemonError> {
-        self.reachable()?;
-        self.log("webDevices.verify", json!({ "token": token }));
-        let mut hold = self.hold_verify.lock().unwrap();
-        if *hold {
-            self.held_verifies.fetch_add(1, Ordering::SeqCst);
-            while *hold {
-                hold = self.changed.wait(hold).unwrap();
-            }
-        }
-        Ok(self.known.lock().unwrap().get(token).cloned())
-    }
-
-    fn subscribe(&self) -> Result<Box<dyn Notifications>, DaemonError> {
-        self.reachable()?;
-        let (send, recv) = mpsc::channel();
-        *self.notes.lock().unwrap() = Some(send);
-        self.subscribed.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(FakeNotes(recv)))
-    }
 }
 
 struct Rig {
     addr: SocketAddr,
     fake: Arc<Fake>,
     devices: Devices,
-    stop: Arc<AtomicBool>,
+    dashboard: Arc<Dashboard>,
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.dashboard.watcher.stop();
     }
+}
+
+fn snapshot() -> Value {
+    json!({
+        "dir": "/cfg",
+        "instances": [row("web-1", json!({})), row("web-2", json!({"status": {"state": "exited", "text": "Exited (0)"}}))],
+        "error": null,
+    })
 }
 
 fn rig() -> Rig {
     let fake = Fake::new();
+    fake.answer("roots.list", |_| Ok(json!([{ "root": "/cfg", "sandboxes": [{ "name": "web" }], "error": null }])));
     let verifier = fake.clone();
     let devices = Devices::new(Arc::new(move |t: &str| verifier.verify(t).map_err(|e| e.to_string())));
+    let env = json!({ "PATH": "/bin" }).as_object().cloned().unwrap();
+    let dashboard = Arc::new(Dashboard::new(Arc::new(fake.clone()), devices.clone(), env));
+    dashboard.watcher.start();
     let hosts: Hosts = Arc::new(|| Arc::new(["192.168.0.237".to_string()].into()));
-    let mut app = App::new(Arc::new(fake.clone()), devices.clone(), hosts, Arc::new(|| Some("http://192.168.0.237:7690/".into())), PAGE);
+    let address: Address = Arc::new(|| Some("http://192.168.0.237:7690/".into()));
+    let mut app = App::new(Arc::new(fake.clone()), devices.clone(), dashboard.clone(), hosts, address, PAGE);
     app.wait_tick = Duration::from_millis(50);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handler = Arc::new(app).handler();
     thread::spawn(move || http::serve(listener, handler));
-    let stop = Arc::new(AtomicBool::new(false));
-    let watched: (Arc<dyn Daemon>, Devices, Arc<AtomicBool>) = (Arc::new(fake.clone()), devices.clone(), stop.clone());
-    thread::spawn(move || daemon::watch(watched.0, watched.1, watched.2));
     eventually("the watcher's first change", || devices.device(None, "-").unwrap().generation == 1);
-    Rig { addr, fake, devices, stop }
+    eventually("the watch", || fake.link_calls().iter().any(|(m, _)| m == "instances.watch"));
+    fake.emit("instances.snapshot", snapshot());
+    eventually("the instances", || dashboard.watcher.view().instances.len() == 2);
+    Rig { addr, fake, devices, dashboard }
 }
 
 #[derive(Debug)]
@@ -265,14 +130,6 @@ fn authed() -> String {
 
 const PAIRING: (&str, &str) = ("Cookie", "devsandbox_pair=P-REQ.req-secret");
 
-fn eventually(what: &str, check: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !check() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
 #[test]
 fn the_page_is_anyones_and_the_api_a_verified_devices_only() {
     let rig = rig();
@@ -289,17 +146,13 @@ fn the_page_is_anyones_and_the_api_a_verified_devices_only() {
 }
 
 #[test]
-fn routes_still_to_come_answer_501_past_the_door() {
+fn terminals_still_to_come_answer_501_past_the_door_and_writes_want_a_post_from_the_page() {
     let rig = rig();
     let cookie = authed();
-    for path in ["/api/events", "/api/terminal"] {
-        let r = rig.get(path, &[("Cookie", &cookie)]);
-        assert_eq!((r.status, r.json()), (501, json!({"error": "not yet"})), "{path}");
-    }
+    let r = rig.get("/api/terminal", &[("Cookie", &cookie)]);
+    assert_eq!((r.status, r.json()), (501, json!({"error": "not yet"})));
     for path in ["/api/actions", "/api/sessions/end"] {
-        assert_eq!(rig.door(path, &[("Cookie", &cookie)]).status, 501, "{path}");
         assert_eq!(rig.get(path, &[("Cookie", &cookie)]).status, 405, "{path}");
-        assert_eq!(rig.door(path, &[("Cookie", &cookie), ("Origin", "http://localhost:5173")]).status, 403, "{path}");
     }
 }
 
@@ -491,7 +344,8 @@ fn a_wait_ends_pending_after_its_time() {
     let fake = Fake::new();
     fake.set_waited(Waited::Hold);
     let devices = Devices::new(Arc::new(|_: &str| Ok(None)));
-    let mut app = App::new(Arc::new(fake.clone()), devices, Arc::new(|| Arc::new(HashSet::new())), Arc::new(|| None), PAGE);
+    let dashboard = Arc::new(Dashboard::new(Arc::new(fake.clone()), devices.clone(), Default::default()));
+    let mut app = App::new(Arc::new(fake.clone()), devices, dashboard, Arc::new(|| Arc::new(HashSet::new())), Arc::new(|| None), PAGE);
     app.wait_tick = Duration::from_millis(50);
     app.pair_wait = Duration::from_millis(300);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -560,7 +414,7 @@ fn a_devices_change_closes_a_revoked_devices_streams_and_refuses_its_next_reques
     let c = closed.clone();
     let _stream = rig.devices.track(&token(), verified.generation, move || c.store(true, Ordering::SeqCst));
     rig.fake.known.lock().unwrap().remove(&token());
-    rig.fake.emit("webDevices.changed");
+    rig.fake.emit("webDevices.changed", json!({}));
     eventually("the stream closed", || closed.load(Ordering::SeqCst));
     assert_eq!(rig.get("/api/me", &[("Cookie", &cookie)]).status, 401);
 }
@@ -574,8 +428,238 @@ fn a_reconnected_watcher_forgets_what_it_may_have_missed() {
     let verifies = || rig.fake.calls().iter().filter(|(m, _)| m == "webDevices.verify").count();
     assert_eq!(verifies(), 1);
     rig.fake.known.lock().unwrap().remove(&token());
-    rig.fake.notes.lock().unwrap().take();
-    eventually("the watcher's reconnect", || rig.fake.subscribed.load(Ordering::SeqCst) == 2);
+    rig.fake.hang_up();
+    eventually("the watcher's reconnect", || rig.fake.subscribed() == 2);
     eventually("the cache cleared", || rig.get("/api/me", &[("Cookie", &cookie)]).status == 401);
     assert_eq!(verifies(), 2);
+}
+
+fn post_json(rig: &Rig, path: &str, body: &Value, headers: &[(&str, &str)]) -> Reply {
+    let body = body.to_string();
+    let origin = rig.origin();
+    let cookie = authed();
+    let mut all = vec![("Origin", origin.as_str()), ("Cookie", cookie.as_str()), ("Content-Type", "application/json")];
+    for (name, value) in headers {
+        all.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        all.push((name, value));
+    }
+    let mut head = format!("POST {path} HTTP/1.1\r\nHost: {}\r\n", rig.addr);
+    for (name, value) in all {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    let mut stream = TcpStream::connect(rig.addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).unwrap();
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    Reply { status: head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0), cookies: Vec::new(), body: body.to_string() }
+}
+
+struct Events(BufReader<TcpStream>);
+
+impl Events {
+    fn open(rig: &Rig) -> Events {
+        let stream = TcpStream::connect(rig.addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream);
+        reader.get_mut().write_all(raw(rig.addr, "GET", "/api/events", &[("Cookie", &authed())]).as_bytes()).unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+        while line != "\r\n" {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert!(!line.is_empty(), "the head ended early");
+        }
+        Events(reader)
+    }
+
+    fn next(&mut self) -> Option<(String, Value)> {
+        let (mut name, mut data) = (String::new(), Value::Null);
+        loop {
+            let mut line = String::new();
+            if self.0.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let line = line.trim_end_matches('\n');
+            if let Some(n) = line.strip_prefix("event: ") {
+                name = n.to_string();
+            } else if let Some(d) = line.strip_prefix("data: ") {
+                data = serde_json::from_str(d).unwrap();
+            } else if line.is_empty() && !name.is_empty() {
+                return Some((name, data));
+            }
+        }
+    }
+
+    fn until(&mut self, what: &str, found: impl Fn(&str, &Value) -> bool) -> Value {
+        loop {
+            let (name, data) = self.next().unwrap_or_else(|| panic!("the stream ended before {what}"));
+            if found(&name, &data) {
+                return data;
+            }
+        }
+    }
+}
+
+fn verb_says_stopping(fake: &Fake) {
+    *fake.verb.lock().unwrap() = Some(Arc::new(|_: &str, _: &Value, on: &mut crate::web_server::daemon::OnNote| {
+        on("output", &json!({ "request": 1, "stream": "stderr", "data": "stopping\n" }));
+        Ok(())
+    }));
+}
+
+#[test]
+fn the_event_stream_sends_the_state_first() {
+    let rig = rig();
+    let mut events = Events::open(&rig);
+    let (name, state) = events.next().unwrap();
+    assert_eq!(name, "state");
+    let names: Vec<&str> = state["instances"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["web-1", "web-2"]);
+    assert_eq!(state["daemon"], json!({"connected": true, "error": null}));
+    assert_eq!(state["roots"], json!([{"root": "/cfg", "sandboxes": ["web"], "error": null, "snapshotError": null}]));
+    assert_eq!((state["jobs"].clone(), state["sessions"].clone()), (json!([]), json!({})));
+}
+
+#[test]
+fn the_event_stream_sends_the_state_again_when_the_sessions_change() {
+    let rig = rig();
+    let mut events = Events::open(&rig);
+    events.next().unwrap();
+    rig.fake.answer("sessions.list", |_| {
+        Ok(json!({ "sessions": ["1797262784-0a1f running detached 2026-12-15T08:06:22Z env TERM=xterm-256color COLORTERM=truecolor zidane"] }))
+    });
+    rig.dashboard.sessions.poll();
+    let state = events.until("the sessions", |name, data| name == "state" && data["sessions"]["web-1"].is_array());
+    assert_eq!(state["sessions"]["web-1"][0]["program"], "zidane");
+}
+
+#[test]
+fn a_jobs_output_streams_live_and_a_new_stream_gets_it_whole() {
+    let rig = rig();
+    verb_says_stopping(&rig.fake);
+    let mut events = Events::open(&rig);
+    events.next().unwrap();
+    let started = post_json(&rig, "/api/actions", &json!({"verb": "stop", "instance": "web-1"}), &[]);
+    assert_eq!(started.status, 202);
+    let output = events.until("the output", |name, _| name == "output");
+    assert_eq!(output, json!({"job": 1, "data": "stopping\n"}));
+    events.until("the job done", |name, data| name == "state" && data["jobs"][0]["state"] == "done");
+    let mut late = Events::open(&rig);
+    assert_eq!(late.next().unwrap().0, "state");
+    assert_eq!(late.next().unwrap(), ("output".to_string(), json!({"job": 1, "data": "stopping\n"})));
+}
+
+#[test]
+fn a_revoked_devices_event_stream_closes_and_its_next_request_is_refused() {
+    let rig = rig();
+    let mut events = Events::open(&rig);
+    events.next().unwrap();
+    rig.fake.known.lock().unwrap().remove(&token());
+    rig.fake.emit("webDevices.changed", json!({}));
+    let started = Instant::now();
+    while events.next().is_some() {}
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert_eq!(rig.get("/api/events", &[("Cookie", &authed())]).status, 401);
+}
+
+#[test]
+fn an_action_starts_a_verb_the_instance_offers() {
+    let rig = rig();
+    let r = post_json(&rig, "/api/actions", &json!({"verb": "stop", "instance": "web-1"}), &[]);
+    assert_eq!(r.status, 202);
+    let job = &r.json()["job"];
+    assert_eq!((job["id"].clone(), job["verb"].clone(), job["instance"].clone(), job["root"].clone()), (json!(1), json!("stop"), json!("web-1"), json!("/cfg")));
+    assert_eq!(job["state"], "running");
+    eventually("the verb", || rig.fake.link_calls().iter().any(|(m, _)| m == "stop"));
+    let (_, params) = rig.fake.link_calls().into_iter().find(|(m, _)| m == "stop").unwrap();
+    assert_eq!(params, json!({"root": "/cfg", "env": {"PATH": "/bin"}, "instance": "web-1"}));
+}
+
+#[test]
+fn an_action_from_another_origin_is_refused() {
+    let rig = rig();
+    let r = post_json(&rig, "/api/actions", &json!({"verb": "stop", "instance": "web-1"}), &[("Origin", "http://localhost:5173")]);
+    assert_eq!(r.status, 403);
+    assert!(!rig.fake.link_calls().iter().any(|(m, _)| m == "stop"));
+}
+
+#[test]
+fn an_action_the_state_doesnt_offer_an_unknown_instance_or_a_bad_body_is_refused() {
+    let rig = rig();
+    let stopped = post_json(&rig, "/api/actions", &json!({"verb": "stop", "instance": "web-2"}), &[]);
+    assert_eq!((stopped.status, stopped.json()["error"].clone()), (409, json!("can't stop `web-2` while it's stopped")));
+    let unknown = post_json(&rig, "/api/actions", &json!({"verb": "start", "instance": "nope"}), &[]);
+    assert_eq!((unknown.status, unknown.json()), (404, json!({"error": "no instance `nope`"})));
+    let rm = post_json(&rig, "/api/actions", &json!({"verb": "rm", "instance": "web-1"}), &[]);
+    assert_eq!((rm.status, rm.json()), (400, json!({"error": "verb must be one of start, stop, rebuild"})));
+    let garbage = post_json(&rig, "/api/actions", &json!("not json"), &[]);
+    assert_eq!(garbage.status, 400);
+    let big = post_json(&rig, "/api/actions", &json!({"verb": "stop", "instance": "x".repeat(5000)}), &[]);
+    assert_eq!(big.status, 413);
+}
+
+#[test]
+fn a_second_action_on_an_instance_with_a_verb_running_is_busy() {
+    let rig = rig();
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let held = release.clone();
+    *rig.fake.verb.lock().unwrap() = Some(Arc::new(move |_: &str, _: &Value, _: &mut crate::web_server::daemon::OnNote| {
+        let (go, cv) = &*held;
+        let mut go = go.lock().unwrap();
+        while !*go {
+            go = cv.wait(go).unwrap();
+        }
+        Err(VerbFailed { error: "devsandbox stop: exit 1".into(), exit: Some(1) })
+    }));
+    assert_eq!(post_json(&rig, "/api/actions", &json!({"verb": "stop", "instance": "web-1"}), &[]).status, 202);
+    let busy = post_json(&rig, "/api/actions", &json!({"verb": "rebuild", "instance": "web-1"}), &[]);
+    assert_eq!((busy.status, busy.json()), (409, json!({"error": "web-1: a stop is already running"})));
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    eventually("the job failed", || rig.dashboard.jobs.list()[0].state == "failed");
+    let job = &rig.dashboard.jobs.list()[0];
+    assert_eq!((job.exit, job.error.as_deref()), (Some(1), Some("devsandbox stop: exit 1")));
+}
+
+#[test]
+fn ending_a_session_removes_it_in_the_instances_root_and_lists_again_at_once() {
+    let rig = rig();
+    rig.dashboard.sessions.start();
+    let lists = || rig.fake.link_calls().iter().filter(|(m, _)| m == "sessions.list").count();
+    eventually("the first poll", || lists() == 1);
+    let r = post_json(&rig, "/api/sessions/end", &json!({"instance": "web-1", "session": "1797262784-0a1f"}), &[]);
+    assert_eq!((r.status, r.json()), (200, json!({"ok": true})));
+    let removed = rig.fake.link_calls().into_iter().find(|(m, _)| m == "sessions.rm").unwrap().1;
+    assert_eq!(removed, json!({"root": "/cfg", "instance": "web-1", "id": "1797262784-0a1f"}));
+    let asked = Instant::now();
+    eventually("the poll after the end", || lists() == 2);
+    assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+}
+
+#[test]
+fn ending_a_session_from_another_origin_or_with_a_malformed_id_is_refused() {
+    let rig = rig();
+    let body = json!({"instance": "web-1", "session": "1797262784-0a1f"});
+    assert_eq!(post_json(&rig, "/api/sessions/end", &body, &[("Origin", "http://localhost:5173")]).status, 403);
+    let bad = post_json(&rig, "/api/sessions/end", &json!({"instance": "web-1", "session": "../x"}), &[]);
+    assert_eq!((bad.status, bad.json()), (400, json!({"error": "session must be <unix secs:010>-<4 hex>"})));
+    assert_eq!(post_json(&rig, "/api/sessions/end", &json!({"instance": "nope", "session": "1797262784-0a1f"}), &[]).status, 404);
+    assert!(!rig.fake.link_calls().iter().any(|(m, _)| m == "sessions.rm"));
+    rig.fake.answer("sessions.rm", |_| Err(crate::web_server::daemon::DaemonError::Refused { code: "internal".into(), message: "no helper".into() }));
+    let failed = post_json(&rig, "/api/sessions/end", &body, &[]);
+    assert_eq!((failed.status, failed.json()), (500, json!({"error": "devsandbox sessions.rm: no helper"})));
+}
+
+#[test]
+fn parse_action_wants_a_known_verb_and_a_name() {
+    assert_eq!(parse_action(&json!({"verb": "start", "instance": "a"})), Ok(("start".into(), "a".into())));
+    assert_eq!(parse_action(&Value::Null), Err("expected an object".into()));
+    assert_eq!(parse_action(&json!({"verb": "start", "instance": ""})), Err("instance must be a name".into()));
+    assert_eq!(parse_end_session(&json!({"instance": "a", "session": "1797262784-0a1f"})), Ok(("a".into(), "1797262784-0a1f".into())));
+    assert_eq!(parse_end_session(&json!([])), Err("expected an object".into()));
 }

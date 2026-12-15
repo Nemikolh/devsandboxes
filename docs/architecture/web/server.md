@@ -2,25 +2,34 @@
 
 `devsandbox serve-web`, in `src/web_server/`: the Rust port of the Node
 server ([overview](overview.md)), its HTTP and WebSocket transport, the
-embedded page and the door. Read this before changing how the web
-dashboard's server reads requests, answers them, streams events, runs a
-WebSocket, serves the page or lets a browser in.
+embedded page, the door, and the dashboard's state, verbs and sessions.
+Read this before changing how the web dashboard's server reads requests,
+answers them, streams events, runs a WebSocket, serves the page, lets a
+browser in, or follows the daemon.
 
 Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 `serve_with`, `Limits`, `Handler`, `Request`, `Conn`, `Response`,
 `EventStream`, `reason`), `src/web_server/ws.rs` (`accept`, `accept_key`,
 `accept_with`, `Timeouts`, `WebSocket`, `Reader`, `Writer`, `Message`,
 `MAX_MESSAGE`), `src/web_server/serve.rs` (`run`, `DEFAULT_PORT`),
-`src/web_server/app.rs` (`App`, `retry_after`, `MAX_WAITS_PER_ADDRESS`),
+`src/web_server/app.rs` (`App`, `retry_after`, `parse_action`,
+`parse_end_session`, `MAX_WAITS_PER_ADDRESS`),
 `src/web_server/security.rs` (`host_allowed`, `same_origin`,
 `client_address`, `cookie`, `device_cookie`, `pair_cookie`,
 `clear_pair_cookie`, `parse_pair_cookie`), `src/web_server/devices.rs`
 (`Devices`, `Tracked`, `device_name`, `is_device_token`, `MAX_CACHED`,
 `MAX_VERIFIES_PER_ADDRESS`, `RECHECK`), `src/web_server/network.rs`
 (`interfaces`, `own_addresses`, `lan_address`, `Hosts`),
-`src/web_server/daemon.rs` (`Daemon`, `Waiter`, `Notifications`,
-`Socket`, `watch`, `RETRY`), `src/web_server/assets.rs` (`ASSETS`,
-`answer`, `is_asset`), `build.rs` (`embed_web`), `scripts/build-web.sh`.
+`src/web_server/daemon.rs` (`Daemon`, `Waiter`, `Link`, `VerbFailed`,
+`Socket`), `src/web_server/assets.rs` (`ASSETS`, `answer`, `is_asset`),
+`src/web_server/state.rs` (`Dashboard`), `src/web_server/watcher.rs`
+(`Watcher`, `merge`, `View`, `RETRY`), `src/web_server/jobs.rs` (`Jobs`,
+`Job`, `Busy`, `KEEP_JOBS`, `OUTPUT_CAP`, `VERBS`),
+`src/web_server/sessions.rs` (`Sessions`, `SessionInfo`, `running`,
+`program_of`, `is_session_id`, `POLL`), `src/web_server/status.rs`
+(`status`, `actions`, `terminal_ready`), `src/web_server/events.rs`
+(`Hub`, `stream`, `COALESCE`, `HEARTBEAT`, `MAX_QUEUED`), `build.rs`
+(`embed_web`), `scripts/build-web.sh`.
 
 ## The subcommand
 
@@ -86,20 +95,19 @@ unchanged:
   change during a pass schedules one more), so a change never blocks
   the watcher; a re-check the daemon can't answer is tried again every
   5 s, or at the next pass, while its token stays open.
-- **Changes.** `watch` holds one daemon connection subscribed to topic
-  `web`: every `webDevices.changed`, and every (re)connect, calls
+- **Changes.** The `Watcher`'s connection (*State*) is subscribed to
+  topic `web`: every `webDevices.changed`, and every (re)connect, calls
   `Devices::changed` (cache cleared, open tokens re-verified, a revoked
-  one's closers run). A lost connection is redialed after 500 ms, 1 s,
-  2 s, then every 5 s.
+  one's closers run: an event stream's socket is shut).
 - **Routes.** `GET /api/me`, `POST /api/pair` (`device_name` from the
   User-Agent, `webPairing.open`, the code in the body and
   `devsandbox_pair` holding id and secret), `POST /api/pair/wait`
   (`devsandbox_web` once approved), `GET /api/address` (on every
   interface `lan_address`: the first private IPv4 of a non-internal
   interface, else the first IPv4; see *The subcommand*); the daemon's `busy` is 429 with the seconds it
-  names (`retry_after`), `invalid` 400, anything else 503. The event
-  stream, actions, session end and terminals answer 501 `{error: "not
-  yet"}` past the device check.
+  names (`retry_after`), `invalid` 400, anything else 503. Past the
+  device check: the event stream, actions and session end (*State*);
+  terminals answer 501 `{error: "not yet"}`.
 - **Pairing waits.** A wait opens its own daemon connection
   (`Daemon::waiter`) and calls `webPairing.wait` in one-second slices up
   to the daemon's 25 s, checking between slices whether the browser hung
@@ -109,9 +117,66 @@ unchanged:
   address waits on at most 2 at once (429), counted before the request's
   body is read.
 
-The daemon sits behind `Daemon` (open, waiter, verify, subscribe);
-`Socket` is the real one, a connection per call. Tests answer with a
-fake over real loopback sockets.
+The daemon sits behind `Daemon` (open, waiter, verify, link, run_verb);
+`Socket` is the real one, a connection per use. Tests answer with a
+fake (`fake.rs`) over real loopback sockets.
+
+## State
+
+What the page shows, ported from the Node server's `Watcher`, `Jobs`
+and `Sessions` (`Dashboard` holds them), each publishing its changes to
+the `Hub` the event streams read:
+
+- **Roots and instances.** `Watcher` holds one daemon connection
+  (`Daemon::link`): `subscribe` (`instances`, `roots`, `web`),
+  `roots.list`, `instances.watch` on every root without an `error` (a
+  refused watch is that root's error); `roots.changed` lists again,
+  watching new roots and unwatching gone ones (their snapshots dropped).
+  It keeps each root's latest `instances.snapshot`, rows as the daemon's
+  JSON. A lost connection drops the snapshots, sets `daemon.connected`
+  false with why (`the daemon closed the connection`, or the connect
+  error), and is redialed after 500 ms, 1 s, 2 s, then every 5 s.
+  `merge` gives one row per instance name, the first snapshot's,
+  sorted by name (case-insensitive first), a row without `root` taking
+  its watched root's; roots as `{root, sandboxes, error,
+  snapshotError}`, `error` the root's own, else its watch's.
+- **Verbs.** `POST /api/actions {verb, instance}`: `verb` one of
+  `start`, `stop`, `rebuild` and a non-empty `instance` (400
+  otherwise), a row with a root (404), a verb `status::actions` offers
+  for its state (409 `can't <verb> \`<name>\` while it's <label>`), no
+  job running on it (`Busy`, 409); 202 `{job}`. `Jobs` runs each on its
+  own connection (`Daemon::run_verb`, the client's `call_streaming`)
+  with `{root, env, instance}`, `env` this process's whole environment,
+  `force: true` for a rebuild. `output` appends to the job's text (the
+  newest 256 KiB, cut at a character boundary) and goes to every
+  stream; `progress` sets `phase`; the answer ends it `done` (exit 0) or
+  `failed` with `devsandbox <verb>: <message>` and the exit its error's
+  `data` carries. The last 50 jobs are kept, running ones always; ids
+  count from 1.
+- **Sessions.** `Sessions` polls `sessions.list` every 3 s, on one
+  connection per poll, for the rows `status::terminal_ready` (running,
+  no phase) with a root; `running` keeps a listing's `running` lines
+  (the same shape the Node server's `LINE` matches) and `program_of`
+  names what the page starts (`env TERM=… COLORTERM=…` then `zidane`, or
+  the login shell's first 24 characters), else `other`. A failed listing
+  keeps that instance's last sessions; a poll that can't connect changes
+  nothing. `POST /api/sessions/end {instance, session}` (an id
+  `<10 digits>-<4 hex>`, 400 otherwise; 404 an unknown instance) calls
+  `sessions.rm {root, instance, id}` (500 with its error) and asks for a
+  poll at once (`refresh`; asked mid-poll, one more runs after it); 200
+  `{ok: true}`. Both write bodies are JSON (400 otherwise) of at most
+  4096 bytes (413).
+- **The stream.** `GET /api/events` (`events::stream`): `state` with
+  `{daemon: {connected, error}, roots, instances, jobs, sessions}`
+  (`Dashboard::state`, the page's `State`), each job's output so far
+  (`output`, `{job, data}`), then live: each output chunk at once, and
+  `state` again 50 ms after the first change of a burst, once; `: ping`
+  every 25 s. A stream subscribes to the `Hub` under the jobs' lock
+  (`Jobs::subscribe`), as output is published under it, so each chunk
+  arrives once. One that falls 4 MiB of output behind is ended (the
+  page reconnects and gets it whole). It is `track`ed under its token:
+  a revocation shuts its socket (`EventStream::shutter`) and ends it;
+  a client gone is noticed within a second (`EventStream::hung_up`).
 
 ## HTTP
 
