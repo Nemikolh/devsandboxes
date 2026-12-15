@@ -2,10 +2,11 @@
 
 How the CLI asks a question on a terminal: a list of answers picked with
 the arrows or a hotkey, optionally under a tree of details that folds
-open in place, or a checklist of answers to check any number of. Read this before adding a prompt or changing how one
+open in place, a checklist of answers to check any number of, or a line
+of text. Read this before adding a prompt or changing how one
 looks.
 
-Code: `src/ask/mod.rs` (`select`, `review`, `multi`, `Answer`, `Key`,
+Code: `src/ask/mod.rs` (`select`, `review`, `multi`, `line`, `Answer`, `Key`,
 `Frame`, `Widget`, `Raw`, `interactive`, `visible`, `window`, `summary`,
 `checked_labels`, `plain_select`, `parse_plain`, `plain_multi`,
 `parse_plain_multi`), `src/style.rs` (`Style`, `Role`),
@@ -27,6 +28,8 @@ choices, default)` are the entry points. Both return
 `Answer::Picked(index)` or `Answer::Cancelled`; callers turn a cancel
 into their own refusal. `multi(question, choices, checked)` returns the
 checked indexes, ascending (possibly none), or `None` on a cancel.
+`line(question)` prints `? question › ` and reads one line: the trimmed
+text, or `None` for an empty line or end of input.
 
 The `Widget` trait is what `interactive` runs: `key` returns `None`
 while the question is open, else the widget's own `Outcome` type
@@ -66,6 +69,8 @@ The other commands ask through three helpers in `src/commands/mod.rs`:
   preselected, a cancel is a `cancelled` error. The instance ambiguity
   (`commands::resolve_instance`, the verb client's `Ui::pick`,
   `serve/machines/cli.rs` `resolve_and_route`), `run`'s sandbox pick and
+  location pick (`serve/verbs_client.rs` `run_target`: this host, each
+  machine, `auto` for `--place`, asked only with more than one) and
   `exec`'s session pick (`exec::choose_session`, also from
   `serve/machines/cli.rs` `session_exec`).
 - `choose(question, &[(label, hotkey)], default)`: `None` on a cancel;
@@ -80,6 +85,12 @@ The other commands ask through three helpers in `src/commands/mod.rs`:
 preselected and a cancel's answer) through `Ui`'s `ask`, which is
 `ask::select` outside the tests; the listing above it has each file in
 bold (`listing`, styled by `Ui`'s `style`).
+
+A missing instance name ([decisions](decisions.md#missing-names)) is
+asked by `commands::target::fill` with `ask::select` directly: one choice
+per instance, labelled as the CLI takes it (`box/web`, `@/web` when a
+machine has instances), its sandbox and status as the hint; a cancel is a
+`cancelled` error. `rename` then asks the new name with `ask::line`.
 
 `machine add`'s allowance question (`commands::machine::add`, its
 `AllowStep::Ask`) is the one `ask::multi`: one choice per

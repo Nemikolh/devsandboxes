@@ -95,6 +95,11 @@ nothing matches exactly do sandbox/folder names count, and ambiguity there error
 listed when stdin is not a TTY. With [machines](#machines) registered, a bare `<name>` is also looked up on every
 machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
 
+Omitting `<name>` on `exec`, `stop`, `start`, `rebuild`, `rm`, `rename` and `port` opens a pick list on a TTY
+(`stop`: running instances, `start`: stopped ones, `rebuild`: changed config first; `rename` then asks the new
+name). Off a TTY it is a missing-argument usage error (exit 2), like any required argument: **always pass
+`<name>` from scripts**. `port <port>` alone forwards that port from a picked instance.
+
 1. **`exec [-i] [-t] <name> [cmd…]`** — run a command inside the instance. Runs in
    the workspace dir and honors the recorded `remoteEnv` / `remoteUser`. Exits
    with the command's own status. This is the agent's main way to do work inside a
@@ -128,8 +133,11 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
    that to stderr and prints only
    `{"schema":1,"data":{"name","instance_id","sandbox","container","workspace","folder","base_folder","worktree","branch"}}`
    (`worktree`/`branch` are `null` without a worktree) — prefer it when scripting.
-   On a non-TTY the sandbox arg is **required** (it lists available names on
-   error). Behavior worth knowing:
+   On a non-TTY the sandbox arg is **required** (a usage error listing the
+   available names, exit 2). On a TTY without it, `run` asks the sandbox,
+   then where to run it when more than one place can (this host, each
+   machine defining it, `auto` = `--place` when the fleet has a control
+   plane). Behavior worth knowing:
 
    - Never reuses an instance: a taken name is an error (`start <name>` restarts
      a stopped instance, `rebuild <name>` recreates a drifted one).
@@ -241,7 +249,7 @@ machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
      its sandbox allows, or switch it (no restart). Exact instance name.
    - **`rename <name> <new>`** — rename an instance (state only; the
      container keeps its name). Exact instance name; the new one follows
-     `run --name`'s rule.
+     `run --name`'s rule. On a TTY either may be omitted: picked / asked.
    - **`done <name>`** / **`undone <name>`** — mark an instance done (kept
      as is, shown dimmed) / clear the mark.
    - **`port <name> [--service <s>] [--address <ip>] <port|host:port>…`** —
@@ -384,7 +392,8 @@ approve`.
   `@/test` and `box/test`; rerun with the qualified name. A remote `run`
   prints the instance qualified (`box/api`). Container names in `logs` /
   `inspect` stay local unless qualified.
-- **`--machine <m>`** is only for commands without a name: `ps`
+- **`--machine <m>`** is only for commands without a name (an omitted
+  name a TTY picks lists `m`'s instances): `ps`
   (once), `ls`, `gc`, `service ls` (once per root of `m`,
   each after a `==> m:<root>` line on stderr; `--json` with several roots is
   refused), `stop --all`, `start --all`, `rebuild --all`, `service rebuild

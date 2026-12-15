@@ -5,8 +5,9 @@
 //! either way.
 //!
 //! Every prompt happens here, on the user's TTY, before the verb is sent
-//! (the daemon's subprocess has no stdin): the sandbox pick and the example
-//! config (`sandboxes.list`), the instance pick (`instances.resolve`), the
+//! (the daemon's subprocess has no stdin): the sandbox and location picks
+//! and the example config (`sandboxes.list`), the instance pick
+//! (`instances.resolve`), the
 //! identity prompt ([`identity`], `config.findings`; with no daemon too),
 //! rm's branch question (`ask` → `confirm` → resend). Then the request streams:
 //! `output` goes to our stdout/stderr as it comes, and the answer decides the
@@ -119,7 +120,7 @@ pub(crate) fn from_command(command: &Command, machine: Option<&str>) -> Option<C
         Command::Start { name, detach, .. } => CliVerb::Start { target: name.clone(), detach: *detach },
         Command::Stop { name, .. } => CliVerb::Stop { target: name.clone() },
         Command::Rm { fail_on_ask: true, .. } => return None,
-        Command::Rm { name, delete_branch, keep_branch, force, .. } => CliVerb::Rm {
+        Command::Rm { name: Some(name), delete_branch, keep_branch, force, .. } => CliVerb::Rm {
             name: name.clone(),
             delete_branch: crate::rm_branch_flag(*delete_branch, *keep_branch),
             force: *force,
@@ -359,7 +360,7 @@ fn prepare(
             let Some(target) = run_target(sandbox, place, &root, fed, call, ui, json)? else {
                 return Ok(Prep::Exit(0));
             };
-            let target = match target {
+            let (target, place) = match target {
                 Ok(target) => target,
                 Err(old) => return Ok(Prep::Old(old)),
             };
@@ -578,7 +579,7 @@ fn run_target(
     call: &mut Call,
     ui: &mut Ui,
     json: bool,
-) -> Result<Option<Result<Target, String>>> {
+) -> Result<Option<Result<(Target, bool), String>>> {
     let params = if fed.machines { json!({ "root": root, "machines": true }) } else { json!({ "root": root }) };
     let rows: Vec<SandboxEntry> = match reply(call("sandboxes.list", params)?) {
         Reply::Ok(rows) => serde_json::from_value(rows).context("bad sandboxes.list result from devsandbox serve")?,
@@ -603,6 +604,7 @@ fn run_target(
         let root = row.root.context("bad sandboxes.list entry from devsandbox serve: no root")?;
         Ok(Target { sandbox: Some(row.name.clone()), name: row.name, machine: row.machine, root })
     };
+    let mut place = place;
     let target = match choose_sandbox(rows, wanted, ui.runs_here) {
         SandboxChoice::Example { unmatched } => {
             if let Some(name) = unmatched.filter(|_| fed.machines && !place) {
@@ -638,8 +640,55 @@ fn run_target(
                 row => there(row)?,
             }
         }
+        SandboxChoice::Ask { available, rows } => {
+            if !ui.tty {
+                return Err(crate::missing_argument("run", &["<SANDBOX>"], Some(format!("available: {}", available.join(", ")))));
+            }
+            let mut names: Vec<String> = Vec::new();
+            for r in &rows {
+                if !names.contains(&r.name) {
+                    names.push(r.name.clone());
+                }
+            }
+            let name = pick_one(ui, "Select a sandbox", names)?;
+            let candidates: Vec<SandboxEntry> = rows.into_iter().filter(|r| r.name == name).collect();
+            let placer = !place && candidates.iter().any(|r| r.machine.is_none()) && fed.machines && has_control_plane(call);
+            let mut options: Vec<(String, Option<SandboxEntry>)> =
+                candidates.iter().map(|r| (location_label(r, &candidates), Some(r.clone()))).collect();
+            if placer {
+                options.push(("auto: the fleet's control plane picks (--place)".into(), None));
+            }
+            let labels: Vec<String> = options.iter().map(|(label, _)| label.clone()).collect();
+            let at = if labels.len() == 1 { 0 } else { (ui.pick)(&format!("Where to run `{name}`"), &labels)? };
+            match options.into_iter().nth(at).map(|(_, row)| row) {
+                None => bail!("selection out of range"),
+                Some(None) => {
+                    place = true;
+                    local(name)
+                }
+                Some(Some(row)) if row.machine.is_none() => local(row.name),
+                Some(Some(row)) => there(row)?,
+            }
+        }
     };
-    Ok(Some(Ok(target)))
+    Ok(Some(Ok((target, place))))
+}
+
+fn pick_one(ui: &mut Ui, prompt: &str, mut options: Vec<String>) -> Result<String> {
+    let at = (ui.pick)(prompt, &options)?;
+    if at >= options.len() {
+        bail!("selection out of range");
+    }
+    Ok(options.swap_remove(at))
+}
+
+fn location_label(row: &SandboxEntry, rows: &[SandboxEntry]) -> String {
+    let place = row.machine.as_deref().unwrap_or("this host");
+    format!("{place}: {}", sandbox_label(row, rows, true))
+}
+
+fn has_control_plane(call: &mut Call) -> bool {
+    matches!(call("member.get", json!({})).map(reply), Ok(Reply::Ok(member)) if !member["control_plane"].is_null())
 }
 
 #[derive(Debug, PartialEq)]
@@ -649,6 +698,7 @@ enum SandboxChoice {
     There(SandboxEntry),
     Missing { machine: String, sandbox: String },
     Pick { prompt: String, error: String, options: Vec<(String, SandboxEntry)> },
+    Ask { available: Vec<String>, rows: Vec<SandboxEntry> },
 }
 
 fn choose_sandbox(rows: Vec<SandboxEntry>, wanted: Option<(Where, String)>, runs_here: bool) -> SandboxChoice {
@@ -664,10 +714,8 @@ fn choose_sandbox(rows: Vec<SandboxEntry>, wanted: Option<(Where, String)>, runs
         if rows.is_empty() {
             return SandboxChoice::Example { unmatched: None };
         }
-        let labels: Vec<String> = rows.iter().map(|r| sandbox_label(r, &rows, false)).collect();
-        let error = format!("no sandbox specified; available: {}", labels.join(", "));
-        let options = labels.into_iter().zip(rows).collect();
-        return SandboxChoice::Pick { prompt: "Select a sandbox".into(), error, options };
+        let available = rows.iter().map(|r| sandbox_label(r, &rows, false)).collect();
+        return SandboxChoice::Ask { available, rows };
     };
     let fits = |r: &SandboxEntry| {
         r.name == name
@@ -1405,7 +1453,8 @@ mod tests {
         let p = sent(prep(&run(None, false), true, &two, 1).0);
         assert_eq!((p.method, &p.params["sandbox"]), ("run", &json!("web")));
         let e = prep(&run(None, false), false, &two, 0).0.unwrap_err();
-        assert_eq!(e.to_string(), "no sandbox specified; available: api, web");
+        assert_eq!(e.downcast_ref::<clap::Error>().map(clap::Error::kind), Some(clap::error::ErrorKind::MissingRequiredArgument));
+        assert!(e.to_string().contains("<SANDBOX>") && e.to_string().contains("tip: available: api, web"), "{e}");
         assert_eq!(sent(prep(&run(Some("api"), false), false, &two, 0).0).params["sandbox"], "api");
 
         let empty = [("sandboxes.list", ok(json!([])))];
@@ -1515,8 +1564,8 @@ mod tests {
         assert_eq!(pick(Where::Any, "zzz"), SandboxChoice::Here { sandbox: "zzz".into(), matched: false });
         assert_eq!(pick(Where::Local, "db"), SandboxChoice::Here { sandbox: "db".into(), matched: false });
         assert_eq!(pick(Where::Machine("a".into()), "api"), SandboxChoice::Missing { machine: "a".into(), sandbox: "api".into() });
-        let SandboxChoice::Pick { error, .. } = choose_sandbox(rows(), None, true) else { panic!() };
-        assert_eq!(error, "no sandbox specified; available: api, web, a/web, a/db");
+        let SandboxChoice::Ask { available, .. } = choose_sandbox(rows(), None, true) else { panic!() };
+        assert_eq!(available, ["api", "web", "a/web", "a/db"]);
         let two = vec![row("web", Some("a"), "/r1"), row("web", Some("a"), "/r2")];
         let SandboxChoice::Pick { prompt, error, options } = choose_sandbox(two, Some((Where::Machine("a".into()), "web".into())), true) else { panic!() };
         assert_eq!(options.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), ["a/web (/r1)", "a/web (/r2)"]);
@@ -1536,11 +1585,11 @@ mod tests {
         assert_eq!(pick(Where::Any, "api"), SandboxChoice::Here { sandbox: "api".into(), matched: true });
         assert_eq!(pick(Where::Local, "web"), SandboxChoice::Here { sandbox: "web".into(), matched: true });
         assert_eq!(pick(Where::Any, "zzz"), SandboxChoice::Here { sandbox: "zzz".into(), matched: false });
-        let SandboxChoice::Pick { error, .. } = choose_sandbox(rows(), None, false) else { panic!() };
-        assert_eq!(error, "no sandbox specified; available: a/web, a/db");
+        let SandboxChoice::Ask { available, .. } = choose_sandbox(rows(), None, false) else { panic!() };
+        assert_eq!(available, ["a/web", "a/db"]);
         let local_only = vec![row("api", None, "/cfg")];
-        let SandboxChoice::Pick { error, .. } = choose_sandbox(local_only, None, false) else { panic!() };
-        assert_eq!(error, "no sandbox specified; available: api");
+        let SandboxChoice::Ask { available, .. } = choose_sandbox(local_only, None, false) else { panic!() };
+        assert_eq!(available, ["api"]);
     }
 
     #[test]
@@ -1554,7 +1603,7 @@ mod tests {
         let p = sent(prep_fed(&run_of(Some("@/loc")), &FED, false, None, &list, 0).0);
         assert_eq!((p.params.get("machine"), &p.params["root"], p.machine), (None, &json!("/cfg"), None));
         let (p, _, _, picks) = prep_fed(&run_of(None), &FED, true, None, &list, 1);
-        assert_eq!(picks, [vec!["loc".to_string(), "a/web".to_string()]]);
+        assert_eq!(picks, [vec!["loc".to_string(), "web".to_string()]], "only on `a`: nothing more to ask");
         assert_eq!(sent(p).params["machine"], "a");
         let down = [
             ("sandboxes.list", ok(json!([{"name": "loc", "root": "/cfg"}]))),
@@ -1564,6 +1613,36 @@ mod tests {
         assert_eq!(e.to_string(), "no sandbox `loc` on machine `a`; unreachable: a (ssh: no route)");
         let (_, calls, _, _) = prep_fed(&run_of(Some("loc")), &Fed::default(), false, None, &list, 0);
         assert_eq!(calls, [r#"sandboxes.list {"root":"/cfg"}"#]);
+    }
+
+    #[test]
+    fn a_bare_run_asks_the_sandbox_then_where_to_run_it() {
+        let rows = json!([
+            {"name": "api", "root": "/cfg"},
+            {"name": "web", "root": "/cfg"},
+            {"name": "web", "machine": "a", "root": "/r"},
+            {"name": "db", "root": "/cfg"},
+            {"name": "db", "machine": "a", "root": "/r"},
+        ]);
+        let fleet = |control_plane: Value| [("sandboxes.list", ok(rows.clone())), ("member.get", ok(json!({"control_plane": control_plane})))];
+        let names = vec!["api".to_string(), "web".into(), "db".into()];
+
+        let (p, _, _, picks) = prep_fed(&run_of(None), &FED, true, None, &fleet(Value::Null), 1);
+        assert_eq!(picks, [names.clone(), vec!["this host: @/web".into(), "a: a/web".into()]], "no control plane: no auto");
+        let p = sent(p);
+        assert_eq!((&p.params["sandbox"], p.machine.as_deref()), (&json!("web"), Some("a")));
+
+        let (p, _, _, picks) = prep_fed(&run_of(None), &FED, true, None, &fleet(json!("k")), 2);
+        assert_eq!(picks[1], ["this host: @/db", "a: a/db", "auto: the fleet's control plane picks (--place)"]);
+        let p = sent(p);
+        assert_eq!((&p.params["sandbox"], &p.params["place"], p.machine), (&json!("db"), &json!(true), None));
+        assert_eq!(p.params["ask"], false, "a placed run may land elsewhere");
+
+        let (p, _, _, picks) = prep_fed(&run_of(None), &FED, true, None, &fleet(Value::Null), 0);
+        assert_eq!(picks, [names], "only here: one question");
+        assert_eq!(sent(p).params["sandbox"], "api");
+        let (_, _, _, picks) = prep_fed(&run_of(None), &FED, true, None, &fleet(json!("k")), 0);
+        assert_eq!(picks[1], ["this host: @/api", "auto: the fleet's control plane picks (--place)"], "the placer may send it elsewhere");
     }
 
     #[test]

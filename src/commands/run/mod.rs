@@ -125,7 +125,7 @@ pub fn run(
         None => {
             let names: Vec<&str> = config.sandboxes.keys().map(String::as_str).collect();
             if !std::io::stdin().is_terminal() {
-                bail!("no sandbox specified; available: {}", names.join(", "));
+                return Err(crate::missing_argument("run", &["<SANDBOX>"], Some(format!("available: {}", names.join(", ")))));
             }
             names[pick("Select a sandbox", &names)?].to_string()
         }

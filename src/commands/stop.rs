@@ -28,7 +28,7 @@ pub fn stop(name: Option<String>, all: bool) -> Result<()> {
         return Ok(());
     }
 
-    let name = name.expect("clap requires a name without --all");
+    let name = name.expect("commands::target fills a name without --all");
     let key = resolve_instance(&state, &name)?;
     let info = state.instances.get(&key).expect("key came from state");
     if let Some(why) = super::in_flight(&key, info.progress.as_ref(), info.phase_view().as_ref()) {

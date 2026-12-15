@@ -36,7 +36,7 @@ pub(crate) const LOCAL_MACHINE: &str = "@";
 pub fn ps(dir: &Path, all: bool, json: bool) -> Result<()> {
     #[cfg(unix)]
     if !crate::serve::client::in_process() {
-        match from_daemon(dir) {
+        match from_daemon(dir, Depth::Full) {
             Ok(params) => return show_push(params, all, json),
             Err(why) => crate::warning!("devsandbox serve: {why} (listing this host only)"),
         }
@@ -64,13 +64,13 @@ fn no_state(snapshot: &Snapshot) -> Result<()> {
 const WAIT_FOR_PUSH: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
-fn from_daemon(dir: &Path) -> Result<Value, String> {
+pub(crate) fn from_daemon(dir: &Path, want: Depth) -> Result<Value, String> {
     let deadline = Instant::now() + WAIT_FOR_PUSH;
     let absolute_dir = dir.canonicalize().or_else(|_| std::path::absolute(dir)).unwrap_or_else(|_| dir.to_path_buf());
     let mut conn = crate::serve::endpoint::socket_dir()
         .and_then(|sock| crate::serve::client::connect(&sock, "cli"))
         .map_err(|e| format!("{e:#}"))?;
-    watch_once(&mut conn, &absolute_dir, deadline, &Instant::now)
+    watch_once(&mut conn, &absolute_dir, want, deadline, &Instant::now)
 }
 
 #[cfg(unix)]
@@ -122,7 +122,7 @@ impl Watcher for Conn {
 }
 
 #[cfg(unix)]
-pub(crate) fn watch_once(conn: &mut dyn Watcher, dir: &Path, deadline: Instant, now: &dyn Fn() -> Instant) -> Result<Value, String> {
+pub(crate) fn watch_once(conn: &mut dyn Watcher, dir: &Path, want: Depth, deadline: Instant, now: &dyn Fn() -> Instant) -> Result<Value, String> {
     let ask = |conn: &mut dyn Watcher, method: &str, params: Value| match conn.call(method, params) {
         Err(e) => Err(format!("{e:#}")),
         Ok(Response { error: Some(e), .. }) => Err(format!("{method}: {}", e.message)),
@@ -139,7 +139,7 @@ pub(crate) fn watch_once(conn: &mut dyn Watcher, dir: &Path, deadline: Instant, 
         }
         match conn.next_notification(left) {
             Ok(Some(n)) if n.method == "instances.snapshot" => {
-                let done = complete(&n.params);
+                let done = complete(&n.params, want);
                 last = Some(n.params);
                 if done {
                     break;
@@ -157,11 +157,11 @@ pub(crate) fn watch_once(conn: &mut dyn Watcher, dir: &Path, deadline: Instant, 
 }
 
 #[cfg(unix)]
-pub(crate) fn complete(params: &Value) -> bool {
+pub(crate) fn complete(params: &Value, want: Depth) -> bool {
     let depth: Depth = params.get("depth").cloned().and_then(|d| serde_json::from_value(d).ok()).unwrap_or_default();
     let no_runtime = params.get("no_runtime").and_then(Value::as_bool) == Some(true);
     let error = params.get("error").is_some_and(|e| !e.is_null());
-    let here = no_runtime || depth == Depth::Full || (depth == Depth::Listing && error);
+    let here = no_runtime || depth >= want || (depth == Depth::Listing && error);
     here && machines_of(params).iter().all(settled)
 }
 
@@ -457,7 +457,7 @@ mod tests {
             let t0 = Instant::now();
             let clock = Rc::new(Cell::new(t0));
             let mut fake = Fake { calls: Vec::new(), refuse, notes: notes.into(), clock: Rc::clone(&clock) };
-            let got = watch_once(&mut fake, Path::new("/cfg"), t0 + WAIT_FOR_PUSH, &|| clock.get());
+            let got = watch_once(&mut fake, Path::new("/cfg"), Depth::Full, t0 + WAIT_FOR_PUSH, &|| clock.get());
             (got, fake, t0)
         }
 
@@ -519,20 +519,22 @@ mod tests {
 
         #[test]
         fn completeness_needs_this_hosts_stats_and_every_machine_settled() {
-            assert!(!complete(&push("listing", vec![])));
+            let full = |params: &Value| complete(params, Depth::Full);
+            assert!(!full(&push("listing", vec![])));
+            assert!(complete(&push("listing", vec![]), Depth::Listing), "statuses are enough for a pick");
             let mut down = push("listing", vec![]);
             down["error"] = json!("docker unavailable: refused");
-            assert!(complete(&down), "runtime down: no stats pass follows");
+            assert!(full(&down), "runtime down: no stats pass follows");
             let mut driver = push("disk", vec![]);
             driver["no_runtime"] = json!(true);
-            assert!(complete(&driver), "no runtime: nothing more to ask");
+            assert!(full(&driver), "no runtime: nothing more to ask");
             let unreachable = machine("box", "unreachable", Some("box: Connection refused"), None);
-            assert!(complete(&push("full", vec![unreachable.clone(), machine("lap", "connected", None, Some("listing"))])));
-            assert!(!complete(&push("full", vec![machine("lap", "connected", None, None)])), "rows not in");
-            assert!(!complete(&push("full", vec![machine("lap", "connected", None, Some("disk"))])));
+            assert!(full(&push("full", vec![unreachable.clone(), machine("lap", "connected", None, Some("listing"))])));
+            assert!(!full(&push("full", vec![machine("lap", "connected", None, None)])), "rows not in");
+            assert!(!full(&push("full", vec![machine("lap", "connected", None, Some("disk"))])));
             let mut no_runtime = machine("drv", "connected", None, Some("disk"));
             no_runtime["runtime"] = Value::Null;
-            assert!(complete(&push("full", vec![no_runtime])), "a driver machine never lists");
+            assert!(full(&push("full", vec![no_runtime])), "a driver machine never lists");
             assert_eq!(
                 machine_warnings(&[unreachable, machine("lap", "connected", None, None)]),
                 ["warning: machine `box`: Connection refused", "warning: machine `lap`: its rows aren't in yet"]

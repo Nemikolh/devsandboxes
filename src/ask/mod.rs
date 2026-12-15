@@ -1,6 +1,7 @@
-//! Interactive questions on stderr: a select list, a checklist and a
+//! Interactive questions on stderr: a select list, a checklist, a
 //! review (a fold tree above a select), redrawn in place in raw mode, with a plain
-//! line-read fallback off a terminal. See docs/architecture/cli-prompts.md.
+//! line-read fallback off a terminal, and a line of text (always a line
+//! read). See docs/architecture/cli-prompts.md.
 //!
 //! Every prompt leaves one summary line on stderr; a review keeps its tree's
 //! roots collapsed above it. `Raw` restores the terminal on drop, `?` errors
@@ -145,6 +146,17 @@ pub fn multi(question: &str, choices: &[Choice], checked: &[bool]) -> Result<Opt
     let labels = picked.as_deref().map(|picked| checked_labels(choices, picked));
     eprintln!("{}", summary(question, labels.as_deref(), style));
     Ok(picked)
+}
+
+pub fn line(question: &str) -> Result<Option<String>> {
+    let style = Style::stderr();
+    eprint!("{} {} › ", style.accent("?"), style.heading(question));
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    let read = std::io::stdin().lock().read_line(&mut line)?;
+    end_unechoed_line(read);
+    let answer = line.trim();
+    Ok((!answer.is_empty()).then(|| answer.to_string()))
 }
 
 fn checked_labels(choices: &[Choice], picked: &[usize]) -> String {

@@ -100,8 +100,10 @@ each after its `==> m:<root>` line, answered under the machine's `full`
 trust only. A local `gc` runs in
 the CLI's process. Sent as a verb, `gc` has no TTY: without `force` its
 shell-history prompt answers no, so those files stay. Every prompt happens on the user's TTY before
-the send, since the child has no stdin: sandbox pick and example config
-(`sandboxes.list`), instance pick (`instances.resolve`), the identity
+the send, since the child has no stdin: sandbox and location picks and
+example config (`sandboxes.list`; `member.get` for whether `auto` is a
+location), instance pick (`instances.resolve`; a missing name was already
+picked in `main`, `commands::target`), the identity
 prompt (below), rm's branch question (`ask` → `confirm` → resend). One
 question can't come first: a claim version the run's credential hasn't
 approved, known once the features image is built. A `run` here (not a

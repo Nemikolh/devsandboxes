@@ -146,6 +146,34 @@ both its stdout and stderr take it) and sets `DEVSANDBOX_FORCE_COLOR` or
   too).
 - Code: `style::Style`, `style::Role`, `render::table`
 
+## Missing names
+
+A verb that acts on one instance (`rebuild`, `start`, `stop`, `rm`,
+`rename`, `exec`, `port`) takes its name as optional in clap and asks for
+it when omitted: on a TTY a list (filtered to what the verb can act on:
+`start` the stopped, `stop` the running, `rebuild` changed config first),
+labelled the way the CLI takes a machine's (`box/web`, `@/web`); off one
+clap's own missing-argument error (`missing_argument`, exit 2), so a
+script fails as before and every such error looks the same. The pick runs
+in `main` before routing and fills the name in, so a picked name is
+routed and resolved as a typed one; `--machine m` lists `m`'s instances
+and folds into the qualified name. `run` with no sandbox asks the sandbox,
+then where to run it when more than one place can: this host, each
+machine defining it, and `auto` (`--place`) when the fleet has a control
+plane.
+
+- Why: `run` already asked and the instance verbs didn't; a usage error
+  rendered by clap for some verbs and by `anyhow` for others (`port`).
+  Labels teach the qualified name; one fill point keeps the daemon,
+  machine and in-process paths unaware of it.
+- Rejected: a picker per verb in `verbs_client` and the in-process verbs
+  (two places, and `exec`/`port`/`rename` never reach the verb client);
+  `run`'s single list mixing `web` and `box/web` (where to run is a second
+  question, and the placer belongs among its answers); listing the
+  instances off a TTY (a daemon round trip only to fail).
+- Code: `commands::target::fill`, `missing_argument`,
+  `serve::verbs_client::run_target`
+
 ## Root config migration
 
 Configs written for root-in-container are migrated in place, asked per verb

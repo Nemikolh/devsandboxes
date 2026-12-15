@@ -9,7 +9,9 @@
 //! lazy-starts a daemon since nothing answered just now. `run` autostarts after
 //! itself, not before (`run web` for an autostart `web` must not create two
 //! instances) and before `ensure_running`, so the daemon's own pass finds this
-//! boot done. The dashboard and `serve` are unix-only.
+//! boot done. The dashboard and `serve` are unix-only. A missing instance
+//! name is filled in first (`commands::target`), so a picked one is routed
+//! like a typed one.
 
 mod ask;
 mod bind_dirs;
@@ -71,7 +73,8 @@ struct Cli {
     /// Run a command without a name (`ps`, `ls`, `gc`,
     /// `service ls|rebuild`, `stop|start|rebuild --all`, `port --service
     /// <global-svc>`) on this machine
-    /// (`devsandbox machine ls`); a named one takes `<machine>/<name>` instead
+    /// (`devsandbox machine ls`); a named one takes `<machine>/<name>` instead,
+    /// and an omitted name picked on a terminal is one of this machine's
     #[arg(long, global = true, value_name = "MACHINE")]
     machine: Option<String>,
 
@@ -156,7 +159,7 @@ enum Command {
     /// worktree, branch, and per-instance state); no-op when there is no drift
     #[command(visible_alias = "recreate")]
     Rebuild {
-        #[arg(required_unless_present = "all", help = NAME_HELP)]
+        #[arg(help = NAME_HELP)]
         name: Option<String>,
         /// Rebuild every instance whose config has drifted
         #[arg(long, conflicts_with = "name")]
@@ -173,10 +176,11 @@ enum Command {
     /// Rename an instance (state only; the container keeps its old name)
     Rename {
         /// Exact instance name (no sandbox/folder resolution);
-        /// `<machine>/<name>` for a machine's, `@/<name>` for this host's
-        name: String,
-        /// New instance name
-        new_name: String,
+        /// `<machine>/<name>` for a machine's, `@/<name>` for this host's;
+        /// omitted on a terminal: picked from a list
+        name: Option<String>,
+        /// New instance name; omitted on a terminal: asked for
+        new_name: Option<String>,
     },
     /// Trust the origin URL a repo's config holds now: host git fetches only
     /// the URL pinned on its first fetch, so a sandbox can't redirect it
@@ -196,7 +200,7 @@ enum Command {
     /// Remove a sandbox instance (container, worktree, state entry)
     Rm {
         #[arg(help = NAME_HELP)]
-        name: String,
+        name: Option<String>,
         /// Delete the worktree's branch without asking (`git branch -D`:
         /// unmerged commits go too)
         #[arg(long, conflicts_with = "keep_branch")]
@@ -216,7 +220,7 @@ enum Command {
     },
     /// Stop a sandbox instance (docker stop; `start` restarts it)
     Stop {
-        #[arg(required_unless_present = "all", help = NAME_HELP)]
+        #[arg(help = NAME_HELP)]
         name: Option<String>,
         /// Stop every running instance
         #[arg(long, conflicts_with = "name")]
@@ -224,7 +228,7 @@ enum Command {
     },
     /// Start a stopped sandbox instance (services included)
     Start {
-        #[arg(required_unless_present = "all", help = NAME_HELP)]
+        #[arg(help = NAME_HELP)]
         name: Option<String>,
         /// Start every stopped instance
         #[arg(long, conflicts_with = "name")]
@@ -380,7 +384,7 @@ enum Command {
         #[arg(long, hide = true)]
         reserve_255: bool,
         #[arg(help = NAME_HELP)]
-        name: String,
+        name: Option<String>,
         /// Command and arguments to run; omitted: a login shell (zsh, bash,
         /// or sh), with `-i`, plus `-t` when stdin is a TTY. Given from a
         /// terminal (stdin and stdout), it gets `-i -t` too. Either flag
@@ -395,6 +399,7 @@ enum Command {
     /// fails if it's in use. Several specs forward in parallel.
     ///
     ///     devsandbox port api 3000
+    ///     devsandbox port 3000          (on a terminal: pick the instance)
     ///     devsandbox port api --service postgres 5432
     ///     devsandbox port --service redis 6379
     ///     devsandbox port box/api 3000
@@ -402,7 +407,8 @@ enum Command {
     Port {
         /// Instance name, sandbox config name, or repository folder name
         /// (`<machine>/<name>`: a machine's, forwarded here over ssh;
-        /// `@/<name>`: this host's); omit only with `--service <global-svc>`
+        /// `@/<name>`: this host's); omitted on a terminal: picked from a
+        /// list, unless `--service <global-svc>` names a global service
         /// (`--machine <m>`: that machine's)
         name: Option<String>,
         /// Forward a service's port instead of the instance's own; a global
@@ -658,7 +664,8 @@ enum AccessCommand {
 }
 
 const NAME_HELP: &str = "Instance name, sandbox config name, or repository folder name; \
-     `<machine>/<name>` for a machine's, `@/<name>` for this host's (a bare name is looked up on every machine)";
+     `<machine>/<name>` for a machine's, `@/<name>` for this host's (a bare name is looked up on every machine); \
+     omitted on a terminal: picked from a list";
 
 const CONTAINER_NAME_HELP: &str = "Instance name, sandbox config name, repository folder name, or devsandbox \
      container name (service containers included); `<machine>/<name>` for a machine's, `@/<name>` for this \
@@ -1035,6 +1042,10 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
+            if let Some(usage) = e.downcast_ref::<clap::Error>() {
+                let _ = usage.print();
+                return std::process::ExitCode::from(2);
+            }
             eprintln!("{} {e:?}", style::Style::stderr().paint(style::Role::Danger, "Error:"));
             std::process::ExitCode::FAILURE
         }
@@ -1070,10 +1081,12 @@ fn run() -> Result<()> {
         std::process::exit(2);
     };
 
+    let (command, machine) = commands::target::fill(&cli.dir, cli.machine.clone(), cli.in_process, command)?;
+
     #[cfg(unix)]
     let machines = if cli.in_process { Vec::new() } else { serve::machines::cli::machine_names() };
     #[cfg(unix)]
-    let command = match serve::machines::cli::route(cli.machine.as_deref(), cli.in_process, &machines, command)? {
+    let command = match serve::machines::cli::route(machine.as_deref(), cli.in_process, &machines, command)? {
         serve::machines::cli::Routed::Here(command) => command,
         serve::machines::cli::Routed::Exit(code) => std::process::exit(code),
         serve::machines::cli::Routed::Port { entry, root, name, service, address, ports } => {
@@ -1081,13 +1094,13 @@ fn run() -> Result<()> {
         }
     };
     #[cfg(not(unix))]
-    if cli.machine.is_some() {
+    if machine.is_some() {
         anyhow::bail!("--machine needs devsandbox serve (unix only for now)");
     }
     #[cfg(unix)]
-    let fed = serve::verbs_client::Fed { machines: !machines.is_empty(), machine: cli.machine.clone() };
+    let fed = serve::verbs_client::Fed { machines: !machines.is_empty(), machine: machine.clone() };
     #[cfg(unix)]
-    let (command, fallback) = match serve::verbs_client::from_command(&command, cli.machine.as_deref()).filter(|_| !cli.in_process) {
+    let (command, fallback) = match serve::verbs_client::from_command(&command, machine.as_deref()).filter(|_| !cli.in_process) {
         Some(verb) => match serve::verbs_client::run(&cli.dir, verb, &fed)? {
             serve::verbs_client::Done::Exit(code) => std::process::exit(code),
             serve::verbs_client::Done::InProcess(why) => {
@@ -1154,10 +1167,12 @@ fn run() -> Result<()> {
             }
             result
         }
-        Command::Rename { name, new_name } => commands::rename::rename(&name, &new_name),
+        Command::Rename { name: Some(name), new_name: Some(new_name) } => commands::rename::rename(&name, &new_name),
+        Command::Rename { .. } => unreachable!("commands::target fills rename's names"),
         Command::TrustOrigin { folder } => commands::trust_origin::trust_origin(&folder),
         Command::Profile { name, profile } => commands::profile::profile(&name, profile.as_deref()),
         Command::Rm { name, delete_branch, keep_branch, force, fail_on_ask } => {
+            let name = name.expect("commands::target fills rm's name");
             let result = commands::rm::rm(&name, rm_branch_flag(delete_branch, keep_branch), force, fail_on_ask);
             match result {
                 Err(e) if e.is::<commands::rm::NeedsAnswer>() => {
@@ -1246,7 +1261,7 @@ fn run() -> Result<()> {
                 (None, false, Some(id), None) => Exec::End(id),
                 (None, false, None, None) => Exec::Run { interactive, tty, command: &command, session: session.as_deref() },
             };
-            commands::exec::exec(&name, what, reserve_255)
+            commands::exec::exec(&name.expect("commands::target fills exec's name"), what, reserve_255)
         }
         Command::Port { name, service, address, ports } => {
             #[cfg(unix)]
@@ -1346,6 +1361,23 @@ fn detach_needs_daemon(in_process_flag: bool, fallback: Option<&str>) -> anyhow:
         None if cfg!(unix) => anyhow::anyhow!("`-d` needs devsandbox serve"),
         None => anyhow::anyhow!("`-d` needs devsandbox serve, which is unix-only for now"),
     }
+}
+
+pub(crate) fn missing_argument(verb: &str, args: &[&str], tip: Option<String>) -> anyhow::Error {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let mut cli = Cli::command();
+    cli.build();
+    let Some(cmd) = cli.find_subcommand_mut(verb) else {
+        return anyhow::anyhow!("`{verb}` needs {}", args.join(" "));
+    };
+    let usage = cmd.render_usage();
+    let mut e = clap::Error::new(ErrorKind::MissingRequiredArgument).with_cmd(cmd);
+    e.insert(ContextKind::InvalidArg, ContextValue::Strings(args.iter().map(|a| a.to_string()).collect()));
+    e.insert(ContextKind::Usage, ContextValue::StyledStr(usage));
+    if let Some(tip) = tip {
+        e.insert(ContextKind::Suggested, ContextValue::StyledStrs(vec![tip.into()]));
+    }
+    anyhow::Error::new(e)
 }
 
 fn rm_branch_flag(delete_branch: bool, keep_branch: bool) -> Option<bool> {
@@ -1522,7 +1554,7 @@ mod tests {
         let cli = Cli::try_parse_from(["devsandbox", "exec"].iter().chain(args))?;
         match cli.command {
             Some(Command::Exec { attach, sessions, session, name, command, .. }) => {
-                Ok((attach, sessions, session, name, command))
+                Ok((attach, sessions, session, name.expect("named"), command))
             }
             _ => panic!("not exec"),
         }
@@ -1580,7 +1612,7 @@ mod tests {
         let service = |args: &[&str]| -> Result<(Option<String>, String, Vec<String>), clap::Error> {
             let cli = Cli::try_parse_from(["devsandbox", "exec"].iter().chain(args))?;
             match cli.command {
-                Some(Command::Exec { service, name, command, .. }) => Ok((service, name, command)),
+                Some(Command::Exec { service, name, command, .. }) => Ok((service, name.expect("named"), command)),
                 _ => panic!("not exec"),
             }
         };

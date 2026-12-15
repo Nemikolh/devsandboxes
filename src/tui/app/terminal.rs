@@ -1209,7 +1209,7 @@ mod tests {
         let parsed = crate::Cli::try_parse_from(std::iter::once("devsandbox").chain(argv[1..].iter().map(String::as_str))).unwrap();
         assert!(matches!(
             parsed.command.unwrap(),
-            crate::Command::Exec { attach: Some(Some(ref a)), session: None, ref name, ref command, .. }
+            crate::Command::Exec { attach: Some(Some(ref a)), session: None, name: Some(ref name), ref command, .. }
                 if a == ID && name == "-web" && command.is_empty()
         ));
     }

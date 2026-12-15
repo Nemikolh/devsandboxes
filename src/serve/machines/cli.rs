@@ -95,15 +95,15 @@ fn name_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Stop { name: Some(n), .. }
         | Command::Start { name: Some(n), .. }
         | Command::Port { name: Some(n), .. }
-        | Command::Rename { name: n, .. }
+        | Command::Rename { name: Some(n), .. }
         | Command::Profile { name: n, .. }
-        | Command::Rm { name: n, .. }
+        | Command::Rm { name: Some(n), .. }
         | Command::Logs { name: n, .. }
         | Command::Inspect { name: n, .. }
         | Command::Vscode { name: n, .. }
         | Command::Done { name: n }
         | Command::Undone { name: n }
-        | Command::Exec { name: n, .. } => Some(n),
+        | Command::Exec { name: Some(n), .. } => Some(n),
         _ => None,
     }
 }
@@ -115,15 +115,15 @@ fn name_of(command: &Command) -> Option<&str> {
         | Command::Stop { name: Some(n), .. }
         | Command::Start { name: Some(n), .. }
         | Command::Port { name: Some(n), .. }
-        | Command::Rename { name: n, .. }
+        | Command::Rename { name: Some(n), .. }
         | Command::Profile { name: n, .. }
-        | Command::Rm { name: n, .. }
+        | Command::Rm { name: Some(n), .. }
         | Command::Logs { name: n, .. }
         | Command::Inspect { name: n, .. }
         | Command::Vscode { name: n, .. }
         | Command::Done { name: n }
         | Command::Undone { name: n }
-        | Command::Exec { name: n, .. } => Some(n),
+        | Command::Exec { name: Some(n), .. } => Some(n),
         _ => None,
     }
 }
@@ -1187,7 +1187,7 @@ mod tests {
     #[test]
     fn renaming_and_localizing() {
         let c = renamed(command(&["exec", "web", "ls"]), "web-2".into());
-        assert!(matches!(&c, Command::Exec { name, command, .. } if name == "web-2" && command == &["ls"]));
+        assert!(matches!(&c, Command::Exec { name: Some(name), command, .. } if name == "web-2" && command == &["ls"]));
         let c = localize(command(&["stop", "@/web"])).unwrap();
         assert!(matches!(&c, Command::Stop { name: Some(n), .. } if n == "web"));
         assert!(matches!(localize(command(&["run", "web"])).unwrap(), Command::Run { sandbox: Some(s), .. } if s == "web"));

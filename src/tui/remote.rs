@@ -380,13 +380,13 @@ pub(crate) mod tests {
             assert_eq!(first, ["/opt/devsandbox", "exec", "-i", "-t", "--reserve-255", "--session=1790000000-a1b2", "--", w]);
             assert!(matches!(
                 parsed(&first),
-                crate::Command::Exec { reserve_255: true, session: Some(ref s), ref name, .. } if s == id && name == w
+                crate::Command::Exec { reserve_255: true, session: Some(ref s), name: Some(ref name), .. } if s == id && name == w
             ));
             let again = attach_argv(m, "w", id, exe).unwrap();
             assert_eq!(again, ["/opt/devsandbox", "exec", "--reserve-255", "--attach=1790000000-a1b2", "--", w]);
             assert!(matches!(
                 parsed(&again),
-                crate::Command::Exec { reserve_255: true, attach: Some(Some(ref a)), ref name, ref command, .. } if a == id && name == w && command.is_empty()
+                crate::Command::Exec { reserve_255: true, attach: Some(Some(ref a)), name: Some(ref name), ref command, .. } if a == id && name == w && command.is_empty()
             ));
         }
         let no = || Err("no exe".to_string());
@@ -397,7 +397,7 @@ pub(crate) mod tests {
             assert_eq!(argv, ["/opt/devsandbox", "exec", "--service=db", "--", b]);
             assert!(matches!(
                 parsed(&argv),
-                crate::Command::Exec { service: Some(ref s), ref name, ref command, .. } if s == "db" && name == b && command.is_empty()
+                crate::Command::Exec { service: Some(ref s), name: Some(ref name), ref command, .. } if s == "db" && name == b && command.is_empty()
             ));
         }
         let global = service_row("global", &["devsandbox-svc-p-db"], &["b", "a"]);

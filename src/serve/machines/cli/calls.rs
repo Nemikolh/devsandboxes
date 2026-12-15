@@ -57,7 +57,7 @@ pub(crate) fn use_of(command: &Command) -> Use {
         Command::Inspect { json, .. } => Use::Inspect { json: *json },
         Command::Done { .. } => Use::Done(true),
         Command::Undone { .. } => Use::Done(false),
-        Command::Rename { new_name, .. } => Use::Rename(new_name.clone()),
+        Command::Rename { new_name: Some(new_name), .. } => Use::Rename(new_name.clone()),
         Command::Profile { profile, .. } => Use::Profile(profile.clone()),
         Command::Ls { json } => Use::Ls { json: *json },
         Command::Ps { all, json } => Use::Ps { all: *all, json: *json },

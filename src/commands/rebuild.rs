@@ -70,7 +70,7 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
         return Ok(());
     }
 
-    let name = name.expect("clap requires a name without --all");
+    let name = name.expect("commands::target fills a name without --all");
     let key = resolve_instance(&state, &name)?;
     let info = state.instances.get(&key).expect("key came from state");
     let view = info.phase_view();

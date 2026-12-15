@@ -1113,8 +1113,8 @@ pub(crate) mod tests {
             for ask in [false, true] {
                 match parse(Verb::Rm { instance: "w".into(), delete_branch, force: true, ask }) {
                     Command::Rm { name, delete_branch, keep_branch, force, fail_on_ask } => assert_eq!(
-                        (name.as_str(), (delete_branch, keep_branch), force, fail_on_ask),
-                        ("w", flags, true, ask)
+                        (name.as_deref(), (delete_branch, keep_branch), force, fail_on_ask),
+                        (Some("w"), flags, true, ask)
                     ),
                     _ => panic!("not rm"),
                 }
