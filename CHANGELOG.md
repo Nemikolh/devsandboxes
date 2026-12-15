@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **devsandbox asks whether a change to your checkout's git was yours.** When a sandbox changes something your own git would run or follow, devsandbox still sets it aside. It now asks you about it in plain words: after the command, on a terminal, and as an Inbox item the dashboard answers with `1` (keep it, I made this change) or `2` (leave it set aside). `devsandbox guard keep|dismiss <id>` stay for scripts. Switching a remote between https and ssh (`https://host/o/r.git` ↔ `git@host:o/r`) is no longer flagged at all. The host's fetch of `origin` now trusts what the guard trusts, so `devsandbox trust-origin` is gone: a changed origin is just another change you're asked about.
+
 ## 0.13.1
 
 Every command's output now uses the same colours on a terminal, with `--color` and `DEVSANDBOX_NO_COLOR`/`DEVSANDBOX_FORCE_COLOR` to turn colour off or force it on. A registry feature whose tag moved (`gh:1` getting a fix) is pulled again, and instances built from the old release now count as drifted.

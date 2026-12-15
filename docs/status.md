@@ -23,10 +23,6 @@ limitation means editing this file in the same commit.
 - **instances** (caches): the package cache for `go` (proxy.golang.org)
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
-- **instances** (git guard): origin trust folded into the guard, a scheme
-  switch of the same repo no longer a finding, and set-aside items asked
-  about on the terminal and in the Inbox instead of named commands.
-  → [plan](plans/active/git-guard-asks.md)
 
 ## Planned
 
