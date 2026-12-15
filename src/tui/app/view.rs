@@ -1806,7 +1806,7 @@ mod tests {
             remote_user: None,
             remote_env_len: 0,
             base_folder: "/f".into(),
-            drift: false,
+            drift: None,
             instance_id: String::new(),
             dispatcher: None,
             done: false,

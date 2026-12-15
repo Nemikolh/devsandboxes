@@ -609,7 +609,7 @@ pub(crate) mod tests {
             "name": container, "sandbox": "s", "container": container, "status": status,
             "uptime_secs": 0, "cpu": cpu, "mem": cpu.map(|c| format!("{c}MiB")), "folder": "/w",
             "worktree": false, "services": [], "workspace": "/w", "remote_user": null,
-            "remote_env_len": 0, "base_folder": "/w", "drift": false, "instance_id": container,
+            "remote_env_len": 0, "base_folder": "/w", "drift": null, "instance_id": container,
             "dispatcher": null, "done": false, "phase": null,
         });
         serde_json::from_value(json).unwrap()

@@ -2097,7 +2097,7 @@ mod tests {
         };
         let service = |r: &Option<PathBuf>| -> crate::snapshot::ServiceRow {
             serde_json::from_value(json!({"name": "db", "scope": "global", "source": "?", "ports": [], "containers": [],
-                "used_by": [], "env_len": 0, "config_hash": "", "drift": false, "root": text(r)}))
+                "used_by": [], "env_len": 0, "config_hash": "", "drift": null, "root": text(r)}))
             .unwrap()
         };
         snapshot.sandboxes = roots.iter().map(sandbox).collect();
@@ -2751,6 +2751,9 @@ mod tests {
         let (rows, _) = crate::snapshot::sandbox_rows(&std::env::temp_dir(), &cfg, &Default::default());
         assert_matches("SandboxRow", &v(&rows[0]));
         assert_matches("IdentityNote", &v(&rows[0].identity[0]));
+        let drift = crate::snapshot::Drift { kind: crate::snapshot::DriftKind::Both, parts: vec!["dockerfile".into()] };
+        assert_matches("Drift", &v(&drift));
+        assert_eq!(prop_type("Drift", "kind").as_deref(), Some("'config' | 'build' | 'both'"));
         let listed = listing("1");
         assert_matches("ProcsListing", &v(&listed));
         assert_matches("ProcessRow", &v(&listed.processes[0]));

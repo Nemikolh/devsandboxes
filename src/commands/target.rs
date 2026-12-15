@@ -138,7 +138,7 @@ fn candidates(rows: Vec<InstanceRow>, want: Want, machine: Option<&str>) -> Vec<
         .collect();
     rows.sort_by(|a, b| (a.machine.is_some(), &a.machine, &a.name).cmp(&(b.machine.is_some(), &b.machine, &b.name)));
     if want == Want::Rebuild {
-        rows.sort_by_key(|r| !r.drift);
+        rows.sort_by_key(|r| r.drift.is_none());
     }
     rows
 }
@@ -165,8 +165,8 @@ fn choices(rows: &[InstanceRow], remote: bool) -> Vec<Choice> {
                 None => r.name.clone(),
             };
             let mut hint = format!("{} · {}", r.sandbox, r.status_label());
-            if r.drift {
-                hint.push_str(" · config changed");
+            if let Some(drift) = &r.drift {
+                hint.push_str(&format!(" · {drift}"));
             }
             Choice::new(label).hint(hint)
         })
@@ -221,7 +221,7 @@ mod tests {
             remote_user: None,
             remote_env_len: 0,
             base_folder: "/w".into(),
-            drift: false,
+            drift: None,
             instance_id: String::new(),
             dispatcher: None,
             done: false,
@@ -341,7 +341,7 @@ mod tests {
         let mut building = down("b", None);
         building.phase = Some(PhaseRow::InFlight { step: "building".into() });
         let mut drifted = up("d", None);
-        drifted.drift = true;
+        drifted.drift = Some(crate::snapshot::Drift { kind: crate::snapshot::DriftKind::Build, parts: vec!["dockerfile".into()] });
         let rows = || vec![up("u", None), down("s", None), building.clone(), drifted.clone(), up("r", Some("box"))];
         let labels = |args: &[&str]| run(args, None, true, rows(), Some(0), None).asked.remove(0);
         assert_eq!(labels(&["stop"]), ("Select an instance to stop".into(), vec!["@/d".into(), "@/u".into(), "box/r".into()]));

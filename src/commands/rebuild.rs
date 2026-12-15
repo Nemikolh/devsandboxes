@@ -19,10 +19,10 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
-use super::{container_drifted, resolve_instance, run, services};
+use super::{container_drift, resolve_instance, run, services};
 use run::clone::Switch;
 
-use crate::config::{sandbox_build_hash, Checkout, Config, ResolvedSandbox};
+use crate::config::{sandbox_build_inputs, Checkout, Config, ResolvedSandbox};
 use crate::runtime::backend;
 use crate::state::{Instance, Phase, PhaseView, State};
 
@@ -84,7 +84,7 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
     let sandbox = resolve(&config, info, &project, &key)?;
 
     if !force && !retrying_failed && !needs_rebuild(dir, &info.container, &sandbox)? {
-        println!("{}", crate::style::Style::stdout().dim(&format!("no config drift for `{key}`; nothing to do (--force overrides)")));
+        println!("{}", crate::style::Style::stdout().dim(&format!("no drift for `{key}`; nothing to do (--force overrides)")));
         return Ok(());
     }
     let switch = checkout_switch(dir, &state, &key, &sandbox)?;
@@ -102,8 +102,12 @@ fn needs_rebuild(dir: &Path, container: &str, sandbox: &ResolvedSandbox) -> Resu
         return Ok(true);
     }
     crate::features::refresh_oci(sandbox.properties.features.as_ref());
-    let build = sandbox_build_hash(dir, &sandbox.properties);
-    container_drifted(container, &sandbox.config_hash, &build)
+    let build = sandbox_build_inputs(dir, &sandbox.properties);
+    let drift = container_drift(container, &sandbox.config_hash, &build)?;
+    if let Some(drift) = &drift {
+        println!("{}", crate::style::Style::stdout().dim(&format!("`{container}` drifted: {drift}")));
+    }
+    Ok(drift.is_some())
 }
 
 fn rebuild_instance(

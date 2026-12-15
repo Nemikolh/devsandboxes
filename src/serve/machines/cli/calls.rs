@@ -354,7 +354,7 @@ mod tests {
     fn row(name: &str, container: &str, root: &str, done: bool) -> Value {
         json!({"name": name, "sandbox": "web", "container": container, "status": {"state": "running", "text": "Up 3 minutes"}, "uptime_secs": 0,
             "cpu": null, "mem": null, "folder": "", "worktree": false, "services": [], "workspace": "",
-            "remote_user": null, "remote_env_len": 0, "base_folder": "", "drift": false, "instance_id": "id",
+            "remote_user": null, "remote_env_len": 0, "base_folder": "", "drift": null, "instance_id": "id",
             "done": done, "root": root})
     }
 
@@ -670,9 +670,9 @@ mod tests {
         let services = json!([
             {"name": "db", "scope": "isolated", "source": "image postgres", "ports": ["5432"],
              "containers": [["devsandbox-svc-p-db-id", {"state": "running", "text": "Up 1 hour"}]], "used_by": ["w"],
-             "env_len": 0, "command": null, "config_hash": "h", "drift": false, "root": "/f/cfg"},
+             "env_len": 0, "command": null, "config_hash": "h", "drift": null, "root": "/f/cfg"},
             {"name": "cache", "scope": "global", "source": "?", "ports": [], "containers": [["devsandbox-svc-p-cache", {"state": "missing"}]],
-             "used_by": [], "env_len": 0, "command": null, "config_hash": "", "drift": false, "root": "/f/cfg"},
+             "used_by": [], "env_len": 0, "command": null, "config_hash": "", "drift": null, "root": "/f/cfg"},
         ]);
         let depths = std::cell::RefCell::new(Vec::new());
         let answer = |error: Option<&'static str>, services: Value| {

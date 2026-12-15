@@ -194,7 +194,7 @@ impl App {
                 self.stopping.insert(name.clone());
                 self.pending_action = Some(PromptAction::Stop { instance: name });
             }
-            ContainerStatus::Exited(_) if row.drift => {
+            ContainerStatus::Exited(_) if row.drift.is_some() => {
                 self.pending_action =
                     Some(PromptAction::Rebuild { instance: name, force: false });
             }
@@ -587,7 +587,7 @@ mod tests {
         let mut app = new_app();
         let status = ContainerStatus::Exited("Exited (0)".into());
         let mut snap = snapshot_with_status(1, status);
-        snap.instances[0].drift = true;
+        snap.instances[0].drift = Some(crate::snapshot::Drift { kind: crate::snapshot::DriftKind::Config, parts: Vec::new() });
         app.set_snapshot(snap);
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('s')));
@@ -617,7 +617,7 @@ mod tests {
     fn s_on_running_drifted_instance_still_stops() {
         let mut app = new_app();
         let mut snap = snapshot_with_status(1, running());
-        snap.instances[0].drift = true;
+        snap.instances[0].drift = Some(crate::snapshot::Drift { kind: crate::snapshot::DriftKind::Config, parts: Vec::new() });
         app.set_snapshot(snap);
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('s')));

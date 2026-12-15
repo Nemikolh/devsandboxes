@@ -15,12 +15,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use crate::config::{
-    sandbox_build_hash, short_hash, substitute, Config, ContainerEnv, MountContext, ResolvedSandbox, CONFIG_FILE,
+    sandbox_build_inputs, short_hash, substitute, Config, ContainerEnv, MountContext, ResolvedSandbox, CONFIG_FILE,
 };
 use crate::runtime::{backend, NAME_PREFIX};
 use crate::state::{Instance, Phase, State};
 
-use super::{container_drifted, pick, services};
+use super::{container_drift, pick, services};
 
 pub(crate) mod cancel;
 mod binds;
@@ -1189,11 +1189,11 @@ fn unique_instance_id(state: &State, name: &str) -> String {
 }
 
 pub(crate) fn warn_on_drift(dir: &Path, container: &str, sandbox: &ResolvedSandbox) -> Result<()> {
-    let build = sandbox_build_hash(dir, &sandbox.properties);
-    if container_drifted(container, &sandbox.config_hash, &build)? {
+    let build = sandbox_build_inputs(dir, &sandbox.properties);
+    if let Some(drift) = container_drift(container, &sandbox.config_hash, &build)? {
         let instance = container.strip_prefix(NAME_PREFIX).unwrap_or(container);
         notes::warn(format_args!(
-            "config for `{container}` changed since it was created; \
+            "`{container}` drifted since it was created: {drift}; \
              run `devsandbox rebuild {instance}` to apply changes"
         ));
     }
@@ -1227,16 +1227,14 @@ fn run_container(
     let instance = container.strip_prefix(NAME_PREFIX).unwrap_or(container);
     let instance_label = format!("devsandbox.instance={instance}");
     let hash_label = format!("devsandbox.config_hash={}", sandbox.config_hash);
-    let build_hash_label = format!(
-        "devsandbox.build_hash={}",
-        sandbox_build_hash(dir, &sandbox.properties)
-    );
+    let [build_hash_label, build_parts_label] = sandbox_build_inputs(dir, &sandbox.properties).labels();
     let base_label = format!("devsandbox.base_folder={}", base_folder.display());
     let boot_hook_label = format!("{BOOT_HOOK_LABEL}=1");
     let mut args: Vec<String> = [
         "run", "-d", "--name", container,
         "--label", &sandbox_label, "--label", &instance_label,
-        "--label", &hash_label, "--label", &build_hash_label, "--label", &base_label,
+        "--label", &hash_label, "--label", &build_hash_label, "--label", &build_parts_label,
+        "--label", &base_label,
         "--label", &boot_hook_label,
         "-w", workspace,
     ]

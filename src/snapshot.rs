@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use crate::commands::drift_decision;
 use crate::commands::services::{isolated_service_container, project_id, service_container};
 use crate::config::{
-    build_hash, parse_shorthand, sandbox_build_hash, Config, Mount, MountContext, ResolvedSandbox, ServiceScope,
-    INSTANCE_VARS,
+    build_inputs, parse_shorthand, sandbox_build_inputs, BuildInputs, Config, Mount, MountContext, ResolvedSandbox, ServiceScope,
+    BUILD_HASH_LABEL, BUILD_PARTS_LABEL, INSTANCE_VARS,
 };
 use crate::runtime::{backend, ContainerRow, NAME_PREFIX};
 use crate::state::{Instance, PhaseView, State};
@@ -83,6 +83,56 @@ impl From<PhaseView> for PhaseRow {
     }
 }
 
+/// Why a container no longer matches what its current config produces;
+/// `rebuild` recreates it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Drift {
+    pub kind: DriftKind,
+    /// The build inputs whose hash changed, sorted: `dockerfile` and feature
+    /// references as written in the config (a moved OCI tag, an edited local
+    /// feature, one added or removed). Empty when only the config changed or
+    /// the container has no `devsandbox.build_parts` label.
+    pub parts: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriftKind {
+    /// The merged sandbox (or service) table changed.
+    Config,
+    /// What the image is built from changed: see [`Drift::parts`].
+    Build,
+    Both,
+}
+
+impl Drift {
+    pub fn merge(self, other: Drift) -> Drift {
+        let config = |k| matches!(k, DriftKind::Config | DriftKind::Both);
+        let build = |k| matches!(k, DriftKind::Build | DriftKind::Both);
+        let kind = match (config(self.kind) || config(other.kind), build(self.kind) || build(other.kind)) {
+            (true, true) => DriftKind::Both,
+            (true, false) => DriftKind::Config,
+            _ => DriftKind::Build,
+        };
+        let parts: BTreeSet<String> = self.parts.into_iter().chain(other.parts).collect();
+        Drift { kind, parts: parts.into_iter().collect() }
+    }
+}
+
+impl std::fmt::Display for Drift {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.kind {
+            DriftKind::Config => "config changed",
+            DriftKind::Build => "build changed",
+            DriftKind::Both => "config and build changed",
+        })?;
+        if !self.parts.is_empty() {
+            write!(f, " ({})", self.parts.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
 /// One instance row, everything the Instances view needs pre-joined.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstanceRow {
@@ -100,7 +150,9 @@ pub struct InstanceRow {
     pub remote_user: Option<String>,
     pub remote_env_len: usize,
     pub base_folder: String,
-    pub drift: bool,
+    /// `null` when the container matches what its config produces, is
+    /// missing, or its sandbox doesn't resolve.
+    pub drift: Option<Drift>,
     /// Persistent id, what `dispatcher` refers to.
     pub instance_id: String,
     /// `instance_id` of the dispatcher that created this instance; may name
@@ -171,6 +223,8 @@ pub struct SandboxRow {
     /// without a dockerfile, or unresolved. Drift-only; carried here so the
     /// instance join computes it once per sandbox, not per instance.
     pub build_hash: String,
+    #[serde(skip)]
+    pub build_parts: BTreeMap<String, String>,
     /// Config-validation problems (folder / mount resolution).
     pub issues: Vec<String>,
     /// The identity findings applying to this sandbox; an older snapshot
@@ -225,8 +279,8 @@ pub struct ServiceRow {
     pub command: Option<String>,
     /// Short config hash, empty when unresolved.
     pub config_hash: String,
-    /// Any backing container drifted from the current config or dockerfile.
-    pub drift: bool,
+    /// Every backing container's drift merged; `null` when none drifted.
+    pub drift: Option<Drift>,
     /// As [`SandboxRow::root`].
     #[serde(default)]
     pub root: Option<String>,
@@ -279,7 +333,7 @@ struct ResolvedServiceInput {
     env_len: usize,
     command: Option<String>,
     config_hash: String,
-    build_hash: String,
+    build: BuildInputs,
 }
 
 fn extends_names(value: &toml::Value) -> Vec<String> {
@@ -324,7 +378,7 @@ pub fn service_rows(
                     env_len: rs.spec.env.len(),
                     command: rs.spec.command.as_ref().map(|c| c.to_vec().join(" ")),
                     config_hash: rs.config_hash,
-                    build_hash: build_hash(dir, rs.spec.build.as_ref()),
+                    build: build_inputs(dir, rs.spec.build.as_ref()),
                 }),
             },
             Err(e) => {
@@ -361,7 +415,7 @@ fn build_service_rows(
                 .collect();
             let used_by: Vec<String> = users.iter().map(|(name, _)| name.to_string()).collect();
 
-            let (scope, source, ports, env_len, command, config_hash, build_hash) =
+            let (scope, source, ports, env_len, command, config_hash, build) =
                 match &svc.resolved {
                     Some(r) => (
                         r.scope,
@@ -370,7 +424,7 @@ fn build_service_rows(
                         r.env_len,
                         r.command.clone(),
                         r.config_hash.clone(),
-                        r.build_hash.clone(),
+                        r.build.clone(),
                     ),
                     None => (
                         ServiceScope::Isolated,
@@ -379,7 +433,7 @@ fn build_service_rows(
                         0,
                         None,
                         String::new(),
-                        String::new(),
+                        BuildInputs::default(),
                     ),
                 };
 
@@ -399,9 +453,10 @@ fn build_service_rows(
                     .collect(),
             };
 
-            let drift = containers.iter().any(|(name, _)| {
-                listed_drifted(name, &config_hash, &build_hash, ps)
-            });
+            let drift = containers
+                .iter()
+                .filter_map(|(name, _)| listed_drift(name, &config_hash, &build, ps))
+                .reduce(Drift::merge);
 
             ServiceRow {
                 name: svc.name.clone(),
@@ -426,21 +481,20 @@ fn build_service_rows(
         .collect()
 }
 
-fn listed_drifted(
+fn listed_drift(
     container: &str,
     expected_config: &str,
-    expected_build: &str,
+    expected_build: &BuildInputs,
     ps: &[ContainerRow],
-) -> bool {
-    match ps.iter().find(|row| row.name == container) {
-        Some(row) => drift_decision(
-            row.label("devsandbox.config_hash"),
-            expected_config,
-            row.label("devsandbox.build_hash"),
-            expected_build,
-        ),
-        None => false,
-    }
+) -> Option<Drift> {
+    let row = ps.iter().find(|row| row.name == container)?;
+    drift_decision(
+        row.label("devsandbox.config_hash"),
+        expected_config,
+        row.label(BUILD_HASH_LABEL),
+        row.label(BUILD_PARTS_LABEL),
+        expected_build,
+    )
 }
 
 fn classify(container: &str, ps: &[ContainerRow]) -> ContainerStatus {
@@ -542,7 +596,7 @@ pub fn sandbox_rows(dir: &Path, config: &Config, acked: &BTreeSet<String>) -> (V
             Ok(rs) => {
                 let services = rs.properties.services.clone().unwrap_or_default();
                 let issues = validate_sandbox(dir, &rs);
-                let build_hash = sandbox_build_hash(dir, &rs.properties);
+                let build = sandbox_build_inputs(dir, &rs.properties);
                 let profiles = config.allowed_profiles(&rs);
                 rows.push(SandboxRow {
                     name: name.clone(),
@@ -551,7 +605,8 @@ pub fn sandbox_rows(dir: &Path, config: &Config, acked: &BTreeSet<String>) -> (V
                     services,
                     extends,
                     config_hash: rs.config_hash,
-                    build_hash,
+                    build_hash: build.hash,
+                    build_parts: build.parts,
                     issues,
                     identity,
                     dispatcher: rs.properties.dispatcher.is_some(),
@@ -572,6 +627,7 @@ pub fn sandbox_rows(dir: &Path, config: &Config, acked: &BTreeSet<String>) -> (V
                     extends,
                     config_hash: String::new(),
                     build_hash: String::new(),
+                    build_parts: BTreeMap::new(),
                     issues: Vec::new(),
                     identity,
                     dispatcher: false,
@@ -816,7 +872,7 @@ fn resolved_facts(rows: &[SandboxRow]) -> BTreeMap<String, SandboxFacts> {
             let facts = SandboxFacts {
                 services: row.services.clone(),
                 config_hash: row.config_hash.clone(),
-                build_hash: row.build_hash.clone(),
+                build: BuildInputs { hash: row.build_hash.clone(), parts: row.build_parts.clone() },
                 profiles: row.profiles.clone(),
             };
             (row.name.clone(), facts)
@@ -827,7 +883,7 @@ fn resolved_facts(rows: &[SandboxRow]) -> BTreeMap<String, SandboxFacts> {
 struct SandboxFacts {
     services: Vec<String>,
     config_hash: String,
-    build_hash: String,
+    build: BuildInputs,
     profiles: Vec<String>,
 }
 
@@ -864,8 +920,8 @@ fn instance_row(
     };
     let facts = resolved.get(&inst.sandbox);
     let (services, drift) = match facts {
-        Some(f) => (f.services.clone(), listed_drifted(&inst.container, &f.config_hash, &f.build_hash, ps)),
-        None => (Vec::new(), false),
+        Some(f) => (f.services.clone(), listed_drift(&inst.container, &f.config_hash, &f.build, ps)),
+        None => (Vec::new(), None),
     };
     let profile_disallowed = profile_disallowed(inst.profile.as_deref(), facts.map(|f| f.profiles.as_slice()));
     InstanceRow {
@@ -1061,7 +1117,7 @@ extends = "does-not-exist"
         SandboxFacts {
             services: services.iter().map(|s| s.to_string()).collect(),
             config_hash: "h".into(),
-            build_hash: String::new(),
+            build: BuildInputs::default(),
             profiles: profiles.iter().map(|s| s.to_string()).collect(),
         }
     }
@@ -1241,7 +1297,7 @@ extends = "does-not-exist"
             env_len: 2,
             command: Some("redis-server".to_string()),
             config_hash: "deadbeef".to_string(),
-            build_hash: String::new(),
+            build: BuildInputs::default(),
         }
     }
 
@@ -1255,14 +1311,32 @@ extends = "does-not-exist"
     }
 
     #[test]
-    fn listed_drifted_matches_by_container_name() {
+    fn listed_drift_matches_by_container_name() {
         let ps = vec![
             ps_labeled("devsandbox-a", "cfg", "bld"),
             ps_labeled("devsandbox-b", "old", "bld"),
         ];
-        assert!(!listed_drifted("devsandbox-a", "cfg", "bld", &ps));
-        assert!(listed_drifted("devsandbox-b", "cfg", "bld", &ps));
-        assert!(!listed_drifted("devsandbox-gone", "cfg", "bld", &ps), "absent: no drift");
+        let bld = BuildInputs { hash: "bld".into(), parts: BTreeMap::new() };
+        assert_eq!(listed_drift("devsandbox-a", "cfg", &bld, &ps), None);
+        assert_eq!(listed_drift("devsandbox-b", "cfg", &bld, &ps).unwrap().kind, DriftKind::Config);
+        assert_eq!(listed_drift("devsandbox-gone", "cfg", &bld, &ps), None, "absent: no drift");
+    }
+
+    #[test]
+    fn drift_reads_as_its_kind_then_the_moved_parts() {
+        let drift = |kind, parts: &[&str]| Drift { kind, parts: parts.iter().map(|p| p.to_string()).collect() };
+        assert_eq!(drift(DriftKind::Config, &[]).to_string(), "config changed");
+        assert_eq!(drift(DriftKind::Build, &[]).to_string(), "build changed");
+        assert_eq!(
+            drift(DriftKind::Both, &["dockerfile", "ghcr.io/x/gh:1"]).to_string(),
+            "config and build changed (dockerfile, ghcr.io/x/gh:1)"
+        );
+        assert_eq!(
+            drift(DriftKind::Config, &[]).merge(drift(DriftKind::Build, &["b"])).merge(drift(DriftKind::Build, &["a", "b"])),
+            drift(DriftKind::Both, &["a", "b"])
+        );
+        let wire = serde_json::to_value(drift(DriftKind::Build, &["dockerfile"])).unwrap();
+        assert_eq!(wire, serde_json::json!({"kind": "build", "parts": ["dockerfile"]}));
     }
 
     #[test]
@@ -1353,32 +1427,33 @@ extends = "does-not-exist"
     fn service_drift_follows_container_labels() {
         let mut input = resolved(ServiceScope::Global, "dockerfile Dockerfile", &["5432"]);
         input.config_hash = "cfg".into();
-        input.build_hash = "bld".into();
+        input.build = BuildInputs { hash: "bld".into(), parts: BTreeMap::from([("dockerfile".into(), "bld".into())]) };
         let inputs = vec![ServiceInput { name: "db".into(), resolved: Some(input) }];
         let instance_services =
             vec![("repo".to_string(), "repo".to_string(), vec!["db".to_string()])];
         let name = "devsandbox-svc-proj-db";
 
+        let drift = |ps: &[ContainerRow]| build_service_rows("proj", &inputs, &instance_services, ps)[0].drift.clone();
         let ps = vec![ps_labeled(name, "cfg", "bld")];
-        assert!(!build_service_rows("proj", &inputs, &instance_services, &ps)[0].drift);
+        assert_eq!(drift(&ps), None);
 
         let ps = vec![ps_labeled(name, "old", "bld")];
-        assert!(build_service_rows("proj", &inputs, &instance_services, &ps)[0].drift);
+        assert_eq!(drift(&ps).unwrap().kind, DriftKind::Config);
 
-        let ps = vec![ps_labeled(name, "cfg", "old")];
-        assert!(build_service_rows("proj", &inputs, &instance_services, &ps)[0].drift);
+        let mut moved = ps_labeled(name, "cfg", "old");
+        moved.labels.insert(BUILD_PARTS_LABEL.into(), "dockerfile=old".into());
+        assert_eq!(drift(&[moved]), Some(Drift { kind: DriftKind::Build, parts: vec!["dockerfile".into()] }));
 
         let ps = vec![ps_line(name, "Up 1s", "running")];
-        assert!(!build_service_rows("proj", &inputs, &instance_services, &ps)[0].drift);
+        assert_eq!(drift(&ps), None);
 
-        assert!(!build_service_rows("proj", &inputs, &instance_services, &[])[0].drift);
+        assert_eq!(drift(&[]), None);
     }
 
     #[test]
-    fn isolated_service_drift_ors_over_containers() {
+    fn isolated_service_drift_merges_over_containers() {
         let mut input = resolved(ServiceScope::Isolated, "dockerfile Dockerfile", &["6379"]);
         input.config_hash = "cfg".into();
-        input.build_hash = String::new();
         let inputs = vec![ServiceInput { name: "cache".into(), resolved: Some(input) }];
         let instance_services = vec![
             ("repo".to_string(), "repo".to_string(), vec!["cache".to_string()]),
@@ -1388,7 +1463,7 @@ extends = "does-not-exist"
             ps_labeled("devsandbox-svc-proj-repo-cache", "cfg", ""),
             ps_labeled("devsandbox-svc-proj-repo-2-cache", "old", ""),
         ];
-        assert!(build_service_rows("proj", &inputs, &instance_services, &ps)[0].drift);
+        assert_eq!(build_service_rows("proj", &inputs, &instance_services, &ps)[0].drift.as_ref().unwrap().kind, DriftKind::Config);
     }
 
     #[test]

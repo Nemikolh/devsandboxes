@@ -107,7 +107,7 @@ pub fn has_image<'a>(spec: &Spec, roots: impl IntoIterator<Item = &'a Value>) ->
                 && rows("instances").any(|i| {
                     str_of(i, "sandbox").as_deref() == Some(&spec.sandbox)
                         && str_of(i, "root") == root
-                        && i.get("drift").and_then(Value::as_bool) == Some(false)
+                        && i.get("drift").is_some_and(Value::is_null)
                         && i.get("phase").is_none_or(Value::is_null)
                 })
         })
@@ -645,8 +645,8 @@ mod tests {
             "dir": "/r",
             "sandboxes": [{"name": "web", "config_hash": "c1", "build_hash": "b1", "root": "/r"}, {"name": "api", "config_hash": "c9", "build_hash": "", "root": "/r"}],
             "instances": [
-                {"name": "web-1", "sandbox": "web", "root": "/r", "drift": drift, "phase": phase},
-                {"name": "other", "sandbox": "web", "root": "/elsewhere", "drift": false},
+                {"name": "web-1", "sandbox": "web", "root": "/r", "drift": drift.then(|| json!({"kind": "config", "parts": []})), "phase": phase},
+                {"name": "other", "sandbox": "web", "root": "/elsewhere", "drift": null},
             ],
         })
     }

@@ -28,9 +28,9 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
-use super::{container_drifted, subnet};
+use super::{container_drift, subnet};
 use crate::commands::Envelope;
-use crate::config::{build_hash, short_hash, Build, Config, ResolvedService, ServiceScope};
+use crate::config::{build_inputs, short_hash, Build, Config, ResolvedService, ServiceScope};
 use crate::render::Cell;
 use crate::style::{Role, Style};
 use crate::runtime::{backend, Backend, ServiceEndpoint, NAME_PREFIX};
@@ -137,10 +137,6 @@ pub fn ensure_services(
                     format!("devsandbox.project={project}"),
                     "devsandbox.scope=global".to_string(),
                     format!("devsandbox.config_hash={}", service.config_hash),
-                    format!(
-                        "devsandbox.build_hash={}",
-                        build_hash(dir, service.spec.build.as_ref())
-                    ),
                 ];
                 ensure_service(dir, project, &container, &global_net, &service, &labels)?;
                 endpoints.push(ServiceEndpoint { alias: name.clone(), container });
@@ -157,10 +153,6 @@ pub fn ensure_services(
                     format!("devsandbox.instance={instance_id}"),
                     "devsandbox.scope=isolated".to_string(),
                     format!("devsandbox.config_hash={}", service.config_hash),
-                    format!(
-                        "devsandbox.build_hash={}",
-                        build_hash(dir, service.spec.build.as_ref())
-                    ),
                 ];
                 ensure_service(dir, project, &container, &instance_net, &service, &labels)?;
                 endpoints.push(ServiceEndpoint { alias: name.clone(), container });
@@ -190,12 +182,12 @@ fn ensure_service(
     if let Some(policy) = &policy {
         policy.check_service(service)?;
     }
+    let build = build_inputs(dir, service.spec.build.as_ref());
     match backend().is_running(container)? {
         Some(running) => {
-            let build = build_hash(dir, service.spec.build.as_ref());
-            if container_drifted(container, &service.config_hash, &build)? {
+            if let Some(drift) = container_drift(container, &service.config_hash, &build)? {
                 eprintln!(
-                    "warning: service `{}` ({container}) config changed since it started; \
+                    "warning: service `{}` ({container}) drifted since it started: {drift}; \
                      `devsandbox gc` (or remove the instance) then re-run to recreate",
                     service.name
                 );
@@ -221,7 +213,8 @@ fn ensure_service(
             let ports = prefer_same_host_ports(container, &ports)?;
             check_port_conflicts(container, &ports)?;
             let image = service_image(dir, project, service)?;
-            let args = service_run_args(backend(), container, network, &image, service, &ports, labels, &gpu_args);
+            let labels: Vec<String> = labels.iter().cloned().chain(build.labels()).collect();
+            let args = service_run_args(backend(), container, network, &image, service, &ports, &labels, &gpu_args);
             crate::key_guard::check_argv(&args)?;
             if let Some(policy) = &policy {
                 policy.check_run(&args)?;
@@ -615,7 +608,6 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
             format!("devsandbox.project={project}"),
             "devsandbox.scope=global".to_string(),
             format!("devsandbox.config_hash={}", service.config_hash),
-            format!("devsandbox.build_hash={}", build_hash(dir, service.spec.build.as_ref())),
         ];
         ensure_service(dir, &project, &container, &global_net, &service, &labels)?;
         println!("{}", Style::stdout().ok(&format!("recreated {container}")));

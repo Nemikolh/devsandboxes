@@ -1805,7 +1805,7 @@ mod tests {
         let row = |name: &str, root: &str| {
             json!({"name": name, "sandbox": "web", "container": "c", "status": {"state": "running", "text": "Up"}, "uptime_secs": 0,
                 "cpu": null, "mem": null, "folder": "", "worktree": false, "services": [], "workspace": "",
-                "remote_user": null, "remote_env_len": 0, "base_folder": "", "drift": false, "instance_id": "id",
+                "remote_user": null, "remote_env_len": 0, "base_folder": "", "drift": null, "instance_id": "id",
                 "done": false, "root": root})
         };
         let listing = |rows: Vec<Value>, error: Option<&str>| {

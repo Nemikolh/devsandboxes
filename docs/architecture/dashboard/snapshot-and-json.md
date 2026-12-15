@@ -23,7 +23,9 @@ state and `Snapshot.error` says why.
 - `InstanceRow`: name, sandbox, container, `status`
   (`ContainerStatus`: `running`/`exited` with the runtime's text,
   `missing`, `unknown` before the runtime was asked), uptime, cpu/mem as
-  the runtime's preformatted strings, folders, services, `drift`,
+  the runtime's preformatted strings, folders, services, `drift`
+  (`Drift`: `kind` `config`/`build`/`both` and the build `parts` that
+  moved, `null` when none; [drift](../instances/rebuild-and-drift.md)),
   `instance_id`, `dispatcher`, `done`, `profile` (absent when none),
   `profile_disallowed`, `browser_sandbox` (`tool_env::label` of the
   recorded check, `null` when unknown), `github_repos`, `build_notes`
@@ -44,7 +46,8 @@ state and `Snapshot.error` says why.
   acked ids (`State::identity_acks` under its project id) from its
   caller: the join's loaded state, `ls --json`'s own `State::load`.
 - `ServiceRow`: scope, source, ports, backing `containers` with status,
-  `used_by`, `drift`, `root`, `machine`.
+  `used_by`, `drift` (its containers' `Drift`s merged), `root`,
+  `machine`.
 - Header data: `sandbox_count`, `runtime_name`, `runtime_version`,
   `no_runtime` (no runtime installed here: `RuntimeView::driver`, nothing
   asked, no runtime `error`).

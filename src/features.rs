@@ -206,28 +206,58 @@ pub fn local_features_fingerprint(
         let Ok(source) = FeatureSource::parse(reference) else { continue };
         let Some(dir) = source.local_dir(config_dir) else { continue };
         any = true;
-        out.extend_from_slice(source.key().as_bytes());
-        out.push(0);
-        let mut files = Vec::new();
-        if collect_files(&dir, Path::new(""), &mut files).is_err() {
-            out.extend_from_slice(b"<unreadable>\0");
-            continue;
-        }
-        files.sort();
-        for rel in files {
-            out.extend_from_slice(rel.to_string_lossy().as_bytes());
-            out.push(0);
-            match std::fs::read(dir.join(&rel)) {
-                Ok(bytes) => {
-                    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                    out.extend_from_slice(&bytes);
-                }
-                Err(_) => out.extend_from_slice(b"<unreadable>"),
-            }
-            out.push(0);
-        }
+        push_local_feature(&mut out, &source.key(), &dir);
     }
     any.then_some(out)
+}
+
+fn push_local_feature(out: &mut Vec<u8>, key: &str, dir: &Path) {
+    out.extend_from_slice(key.as_bytes());
+    out.push(0);
+    let mut files = Vec::new();
+    if collect_files(dir, Path::new(""), &mut files).is_err() {
+        out.extend_from_slice(b"<unreadable>\0");
+        return;
+    }
+    files.sort();
+    for rel in files {
+        out.extend_from_slice(rel.to_string_lossy().as_bytes());
+        out.push(0);
+        match std::fs::read(dir.join(&rel)) {
+            Ok(bytes) => {
+                out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                out.extend_from_slice(&bytes);
+            }
+            Err(_) => out.extend_from_slice(b"<unreadable>"),
+        }
+        out.push(0);
+    }
+}
+
+pub fn feature_fingerprints(
+    config_dir: &Path,
+    cache_root: Option<&Path>,
+    features: Option<&BTreeMap<String, crate::config::FeatureOptions>>,
+) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for (reference, options) in features.into_iter().flatten() {
+        if matches!(options, crate::config::FeatureOptions::Enabled(false)) {
+            continue;
+        }
+        let Ok(source) = FeatureSource::parse(reference) else { continue };
+        let mut bytes = Vec::new();
+        if let Some(dir) = source.local_dir(config_dir) {
+            push_local_feature(&mut bytes, &source.key(), &dir);
+        } else if let FeatureSource::Oci(r) = &source
+            && let Some(digest) = cache_root.and_then(|cache| cached_digest(&cache_dir(r, cache)))
+        {
+            bytes.extend_from_slice(digest.as_bytes());
+        } else {
+            continue;
+        }
+        out.insert(reference.clone(), bytes);
+    }
+    out
 }
 
 pub fn oci_features_fingerprint(

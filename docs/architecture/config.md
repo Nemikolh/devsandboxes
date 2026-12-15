@@ -13,7 +13,7 @@ Code: `src/config.rs` (`find`, `migrate_legacy`, `Config::load`,
 `Config::validate`, `Config::allowed_profiles`, `Service`,
 `resolve_service`, `substitute`, `MountContext`, `ContainerEnv`,
 `ContainerEnv::resolve`, `sandbox_hash`, `config_hash`, `build_hash`,
-`sandbox_build_hash`, `short_hash`), `src/config_identity.rs`,
+`sandbox_build_inputs`, `BuildInputs`, `short_hash`), `src/config_identity.rs`,
 `src/config_identity/ops.rs`, `src/commands/run/facts.rs`,
 `src/commands/services.rs` (`project_id`), `src/daemon_config.rs`.
 
@@ -154,11 +154,15 @@ config ([rebuild and drift](instances/rebuild-and-drift.md)):
   `worktree = "auto"`) are normalized to `"x"` first.
 - Service `config_hash`: the raw `[services.<name>]` table.
 - `build_hash`: the build dockerfile's contents (not its path, which the
-  config hash covers; not the build context). `sandbox_build_hash` folds in
+  config hash covers; not the build context). `sandbox_build_inputs` folds in
   the contents of enabled local-folder features
   (`features::local_features_fingerprint`) and the cached layer digest of
   each enabled OCI feature (`features::oci_features_fingerprint`, read from
   the feature cache only, so a feature not pulled yet adds nothing).
+- Build parts (`BuildInputs::parts`): the same inputs hashed one by one,
+  keyed `dockerfile` and by each feature's reference as written in the
+  config (`features::feature_fingerprints`). They only name what moved;
+  the aggregate `build_hash` decides drift.
 
 `sandbox_text` / `resolved_table` give the dashboard's config view and the
 daemon's `sandboxes.get` the original table, the merged one and its hash.

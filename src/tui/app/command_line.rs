@@ -953,6 +953,7 @@ mod tests {
             extends: Vec::new(),
             config_hash: "h".into(),
             build_hash: String::new(),
+            build_parts: Default::default(),
             issues: Vec::new(),
             identity: Vec::new(),
             dispatcher: false,

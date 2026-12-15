@@ -418,7 +418,7 @@ pub(crate) mod tests {
             env_len: 0,
             command: None,
             config_hash: String::new(),
-            drift: false,
+            drift: None,
             root: None,
             mesh_root: None,
             machine: Some("lap".into()),

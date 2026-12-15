@@ -4,17 +4,22 @@ How devsandbox notices that a container no longer matches the config, and
 how `rebuild` and `service rebuild` bring it back in line. Read before
 touching the hashes, the drift rule or either rebuild.
 
-Code: `src/commands/mod.rs` (`container_drifted`, `drift_decision`),
+Code: `src/commands/mod.rs` (`container_drift`, `drift_decision`),
 `src/commands/rebuild.rs` (`rebuild`, `needs_rebuild`, `recreate`,
 `resolve`, `resumable`), `src/commands/services.rs` (`rebuild`,
 `ensure_service`), `src/commands/run/mod.rs` (`run_container`,
-`warn_on_drift`, `materialize`), `src/snapshot.rs` (`listed_drifted`),
-`src/config.rs` (`sandbox_hash`, `build_hash`, `sandbox_build_hash`).
+`warn_on_drift`, `materialize`), `src/snapshot.rs` (`listed_drift`,
+`Drift`), `src/config.rs` (`sandbox_hash`, `build_hash`,
+`sandbox_build_inputs`, `BuildInputs`).
 
 ## Labels
 
 Every instance and service container is created with
-`devsandbox.config_hash` and `devsandbox.build_hash` labels. How each hash is
+`devsandbox.config_hash`, `devsandbox.build_hash` and
+`devsandbox.build_parts` labels. `build_parts` holds the build inputs' hashes
+one by one, `<part>=<hash>` joined with `;` (`config::encode_build_parts`;
+`%`, `;` and `,` in a part name are percent-escaped, as docker's `ps`
+listing joins labels with `,`). How each hash is
 computed (merged table minus `autostart`/`dispatcher`/`inbox`/`placement`/`forwardPorts`/`profiles`/`access`;
 dockerfile contents, local-feature contents and cached OCI feature digests)
 is in [config.md](../config.md#hashing). The build context is not hashed;
@@ -23,27 +28,36 @@ hashes can't see (rc wiring, mount layout).
 
 ## The drift rule
 
-`drift_decision(config_label, expected_config, build_label, expected_build)`
-is the one rule every site shares:
+`drift_decision(config_label, expected_config, build_label, parts_label,
+expected_build)` is the one rule every site shares. It answers a
+`snapshot::Drift` or none:
 
 - config drift: the label is present and differs;
 - build drift: the label is present, the expected build hash is non-empty,
-  and they differ.
+  and they differ;
+- `kind` is `config`, `build` or `both`; on a build drift, `parts` lists the
+  parts whose hash differs between the `build_parts` label and the current
+  inputs (moved, added or removed), empty without the label.
 
 A missing label (older container, image-based sandbox) or an empty expected
 build hash is never drift ([why](decisions.md#drift-by-hash-labels)).
-`container_drifted` reads the labels through the runtime; the snapshot
-(`listed_drifted`) applies the same rule to labels already in the `ps`
+`container_drift` reads the labels through the runtime; the snapshot
+(`listed_drift`) applies the same rule to labels already in the `ps`
 listing, so the dashboard and `service ls` pay no per-container inspect.
+A service row merges its containers' drifts (`Drift::merge`). `Drift`'s
+`Display` (`build changed (dockerfile, ghcr.io/…/gh:1)`) is the reason every
+site prints.
 
 Sites:
 
-- `start` → `warn_on_drift`: warns and suggests `devsandbox rebuild <name>`,
-  then starts anyway.
-- `ensure_service` (an existing service container on `run`/`start`): warns;
-  the container is not recreated.
-- `rebuild` → `needs_rebuild`.
-- the snapshot: the dashboard's `drift` flag on instance and service rows.
+- `start` → `warn_on_drift`: warns with the reason and suggests
+  `devsandbox rebuild <name>`, then starts anyway.
+- `ensure_service` (an existing service container on `run`/`start`): warns
+  with the reason; the container is not recreated.
+- `rebuild` → `needs_rebuild`, which prints the reason before recreating.
+- the snapshot: `drift` (a `Drift`, `null` when none) on instance and
+  service rows, which `ps --json` prints and the dashboard shows in the
+  detail panel; the instance picker hints it.
   In the dashboard, `s` on an exited, drifted instance runs a detached
   `rebuild` instead of a start; so does `s` on an instance whose container is
   missing.

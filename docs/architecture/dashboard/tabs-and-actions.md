@@ -55,7 +55,9 @@ always listed. Each keeps its own selected row.
   remoteEnv, agents, sessions, profile, base folder or base and worktree,
   `browser sandbox`, `github fence`; `-` when unknown or empty), in two
   columns when both fit at their widest pair with a 3-space gap
-  (`detail_columns`), else one per line; then the yellow drift line and
+  (`detail_columns`), else one per line; then the yellow drift line
+  (`drift: <reason> since the container was created`, the `Drift`'s
+  `Display`) and
   its build notes (`InstanceRow.build_notes`,
   [lifecycle](../instances/lifecycle.md#build-notes); `build_note_lines`):
   warnings yellow, the rest dim, each wrapped at spaces to at most three

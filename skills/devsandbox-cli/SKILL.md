@@ -164,9 +164,10 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      [Machines](#machines)); `--reprobe` re-detects the runtime's
      user-namespace mode.
 
-   - **Config drift**: reusing a container whose recorded config hash differs from
-     the current config only _warns_; `rebuild <name>` applies the changes without
-     losing the worktree.
+   - **Drift**: reusing a container that no longer matches the current config
+     only _warns_, saying why (`config changed`, `build changed (<parts>)` naming
+     the dockerfile or the feature references that moved, or both); `rebuild
+     <name>` applies the changes without losing the worktree.
 
    - A failed lifecycle command aborts `run` but **keeps the container** so you can
      `exec` in to debug.
@@ -199,7 +200,8 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
    NAME, SANDBOX, STATUS, UPTIME, CPU, MEM (plus PROFILE when an instance has one, and
    MACHINE when machines are registered: `@` is this host). With machines, their
    instances are listed too; one that doesn't answer is a `warning:` line. `--json` is
-   the full snapshot (sandboxes, instances, services) for scripts. Services aren't
+   the full snapshot (sandboxes, instances, services) for scripts; an instance's or
+   service's `drift` is `null` or `{"kind": "config"|"build"|"both", "parts": [...]}`. Services aren't
    listed: see `service ls`.
 
 6. **`ls [--json]`** — list sandbox _configs_ from `devsandboxes.toml` (NAME, SOURCE, FOLDER,

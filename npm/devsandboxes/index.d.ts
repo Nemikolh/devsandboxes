@@ -33,6 +33,14 @@ export type PhaseRow =
   | { state: 'in-flight'; step: string }
   | { state: 'failed'; step: string; error: string };
 
+/** Why a container no longer matches what its current config produces; `rebuild` recreates it. */
+export interface Drift {
+  /** `config`: the merged sandbox (or service) table changed; `build`: what the image is built from changed; `both`. */
+  kind: 'config' | 'build' | 'both';
+  /** The build inputs whose hash changed, sorted: `dockerfile` and feature references as written in the config. Empty when only the config changed or the container has no `devsandbox.build_parts` label. */
+  parts: string[];
+}
+
 /** One instance (`ps().instances`). */
 export interface InstanceRow {
   name: string;
@@ -49,8 +57,8 @@ export interface InstanceRow {
   remote_user: string | null;
   remote_env_len: number;
   base_folder: string;
-  /** Container no longer matches the current config/dockerfile; `rebuild` recreates it. */
-  drift: boolean;
+  /** `null` when the container matches what its config produces, is missing, or its sandbox doesn't resolve. */
+  drift: Drift | null;
   /** Marked done (`done()`); kept as is until removed. */
   done: boolean;
   /** Its profile (docs/architecture/instances/profiles.md); absent when it has none. */
@@ -127,7 +135,8 @@ export interface ServiceRow {
   env_len: number;
   command: string | null;
   config_hash: string;
-  drift: boolean;
+  /** Every backing container's drift merged; `null` when none drifted. */
+  drift: Drift | null;
   /** The config root it was read from. */
   root: string | null;
   /** As {@link InstanceRow.mesh_root}. @experimental */

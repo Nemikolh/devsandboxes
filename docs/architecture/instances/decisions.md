@@ -599,7 +599,7 @@ every site, and a missing label is never drift. Mechanism:
   as drift (every older container flaps). The build context isn't hashed:
   `rebuild --force`.
 - Code: `commands::drift_decision`, `config::sandbox_hash`,
-  `config::build_hash`, `config::sandbox_build_hash`
+  `config::build_hash`, `config::sandbox_build_inputs`
 
 ## Registry features refresh on fetch, drift from the cache
 
@@ -620,7 +620,7 @@ one drift.
   refresh); refusing to run offline (a cached entry is still usable, so
   it warns).
 - Code: `features::refresh`, `features::oci_features_fingerprint`,
-  `features::refresh_oci`, `config::sandbox_build_hash`
+  `features::refresh_oci`, `config::sandbox_build_inputs`
 
 ## Service scope
 

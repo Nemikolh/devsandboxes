@@ -405,7 +405,7 @@ fn service_row(r: &ServiceRow) -> Row<'_> {
     } else {
         r.used_by.join(",")
     };
-    let name = if r.drift {
+    let name = if r.drift.is_some() {
         Cell::from(Line::from(vec![
             Span::raw(r.name.clone()),
             Span::styled(" !", Style::default().fg(Color::Yellow)),
@@ -513,9 +513,9 @@ fn draw_service_detail(
     if !r.config_hash.is_empty() {
         lines.push(kv("config hash", &r.config_hash));
     }
-    if r.drift {
+    if let Some(drift) = &r.drift {
         lines.push(Line::from(Span::styled(
-            "drift: config or dockerfile changed since the container was created (:rebuild)",
+            format!("drift: {drift} since the container was created (:rebuild)"),
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -2237,9 +2237,9 @@ fn instance_detail(
     let fence = if r.github_repos.is_empty() { "-".to_string() } else { r.github_repos.join(", ") };
     pairs.push(kv("github fence", &fence));
     lines.extend(detail_columns(pairs, width));
-    if r.drift {
+    if let Some(drift) = &r.drift {
         lines.push(Line::from(Span::styled(
-            "drift: config or dockerfile changed since the container was created",
+            format!("drift: {drift} since the container was created"),
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -3138,7 +3138,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
                 remote_user: None,
                 remote_env_len: 0,
                 base_folder: "/f".into(),
-                drift: false,
+                drift: None,
                 instance_id: name.into(),
                 dispatcher: None,
                 done: false,
@@ -3159,6 +3159,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
             extends: Vec::new(),
             config_hash: "hash".into(),
             build_hash: String::new(),
+            build_parts: Default::default(),
             issues: Vec::new(),
             identity: Vec::new(),
             dispatcher: false,
@@ -3269,14 +3270,14 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         let mut app = phase_app(vec![("web", running(), None)]);
         let mut s = app.snapshot.clone().unwrap();
         s.instances[0].profile = Some("work".into());
-        s.instances[0].drift = true;
+        s.instances[0].drift = Some(crate::snapshot::Drift { kind: crate::snapshot::DriftKind::Build, parts: vec!["ghcr.io/x/gh:1".into()] });
         app.set_snapshot(s);
         let rows = ProcState::Rows { rows: Vec::new(), signalable: true, sessions: Some(SessionCount::default()) };
         app.procs.insert("web".into(), rows);
         app.on_key(KeyEvent::from(KeyCode::Down));
         let screen = render(&app, 140, 30);
         assert!(screen.contains("base folder: /f"), "{screen}");
-        assert!(screen.contains("drift: config or dockerfile changed"), "{screen}");
+        assert!(screen.contains("drift: build changed (ghcr.io/x/gh:1) since the container was created"), "{screen}");
 
         let (top, detail) = (Rect::new(0, 0, 80, 21), Rect::new(0, 21, 80, DETAIL_HEIGHT));
         assert_eq!(fit_detail(top, detail, None, 3), (top, detail));
@@ -3324,7 +3325,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
     fn build_notes_show_last_and_the_panel_grows() {
         let mut app = phase_app(vec![("web", running(), None)]);
         let mut s = app.snapshot.clone().unwrap();
-        s.instances[0].drift = true;
+        s.instances[0].drift = Some(crate::snapshot::Drift { kind: crate::snapshot::DriftKind::Config, parts: Vec::new() });
         s.instances[0].build_notes = vec![
             "identity: host (uid 1000)".into(),
             "browser sandbox: on".into(),

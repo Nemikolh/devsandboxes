@@ -281,7 +281,7 @@ is frozen: no new work on it.
   → [drift](architecture/instances/rebuild-and-drift.md); `services::ensure_service`
 - Drift misses the build context; it needs `rebuild --force`.
   → [drift](architecture/instances/rebuild-and-drift.md);
-  `config::build_hash`, `sandbox_build_hash`
+  `config::build_hash`, `sandbox_build_inputs`
 - Features: `installsAfter` only (no `dependsOn`,
   `overrideFeatureInstallOrder`); metadata `capAdd`/`init` ignored;
   `_REMOTE_USER` falls back to `root` without reading the image user; no

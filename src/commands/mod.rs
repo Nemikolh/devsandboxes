@@ -38,7 +38,10 @@
 //! produces; the build label counts only when the expected build hash is
 //! non-empty. A missing label (a pre-upgrade container, or an image-based
 //! sandbox's empty build hash) is never drift, which keeps old containers from
-//! flapping. `rebuild`'s "config label gone, rebuild anyway" recovery stays
+//! flapping. A build drift names the parts (dockerfile, each feature) whose
+//! hash in the `devsandbox.build_parts` label moved, so the warnings, the
+//! snapshot and the dashboard say why; the aggregate build hash alone still
+//! decides. `rebuild`'s "config label gone, rebuild anyway" recovery stays
 //! local to `needs_rebuild`. `confirm` answers `false` without asking when
 //! stdin isn't a terminal, so its callers never block.
 
@@ -87,7 +90,9 @@ use std::io::IsTerminal;
 use anyhow::{bail, Result};
 
 use crate::ask::{self, Answer, Choice};
+use crate::config::{decode_build_parts, BuildInputs, BUILD_HASH_LABEL, BUILD_PARTS_LABEL};
 use crate::runtime::{backend, NAME_PREFIX};
+use crate::snapshot::{Drift, DriftKind};
 use crate::state::{Instance, PhaseView, Progress, State};
 
 pub(crate) const SCHEMA: u32 = 1;
@@ -250,18 +255,20 @@ pub(crate) fn resolve_container(state: &State, name: &str) -> Result<String> {
         .ok_or(instance_err)
 }
 
-pub(crate) fn container_drifted(
+pub(crate) fn container_drift(
     container: &str,
     expected_config: &str,
-    expected_build: &str,
-) -> Result<bool> {
+    expected_build: &BuildInputs,
+) -> Result<Option<Drift>> {
     let rt = backend();
     let config_label = rt.label(container, "devsandbox.config_hash")?;
-    let build_label = rt.label(container, "devsandbox.build_hash")?;
+    let build_label = rt.label(container, BUILD_HASH_LABEL)?;
+    let parts_label = rt.label(container, BUILD_PARTS_LABEL)?;
     Ok(drift_decision(
         config_label.as_deref(),
         expected_config,
         build_label.as_deref(),
+        parts_label.as_deref(),
         expected_build,
     ))
 }
@@ -270,12 +277,28 @@ pub(crate) fn drift_decision(
     config_label: Option<&str>,
     expected_config: &str,
     build_label: Option<&str>,
-    expected_build: &str,
-) -> bool {
+    parts_label: Option<&str>,
+    expected_build: &BuildInputs,
+) -> Option<Drift> {
     let config_drift = config_label.is_some_and(|h| h != expected_config);
     let build_drift =
-        !expected_build.is_empty() && build_label.is_some_and(|h| h != expected_build);
-    config_drift || build_drift
+        !expected_build.hash.is_empty() && build_label.is_some_and(|h| h != expected_build.hash);
+    let kind = match (config_drift, build_drift) {
+        (false, false) => return None,
+        (true, false) => DriftKind::Config,
+        (false, true) => DriftKind::Build,
+        (true, true) => DriftKind::Both,
+    };
+    let parts = match parts_label.filter(|_| build_drift) {
+        Some(label) => {
+            let recorded = decode_build_parts(label);
+            let expected = &expected_build.parts;
+            let names: std::collections::BTreeSet<&String> = recorded.keys().chain(expected.keys()).collect();
+            names.into_iter().filter(|n| recorded.get(*n) != expected.get(*n)).cloned().collect()
+        }
+        None => Vec::new(),
+    };
+    Some(Drift { kind, parts })
 }
 
 pub(crate) fn confirm(prompt: &str) -> Result<bool> {
@@ -319,7 +342,7 @@ mod tests {
 
     use crate::state::{Instance, State};
 
-    use super::{drift_decision, in_flight, no_container_yet, not_ready, instance_matches, resolve_instance, resolve_instance_with};
+    use super::{drift_decision, BuildInputs, in_flight, no_container_yet, not_ready, instance_matches, resolve_instance, resolve_instance_with};
     use crate::state::{Phase, PhaseView, Progress};
 
     #[test]
@@ -364,23 +387,40 @@ mod tests {
 
     #[test]
     fn drift_rule_covers_label_presence_and_expected_emptiness() {
-        let cases: &[(Option<&str>, &str, Option<&str>, &str, bool)] = &[
-            (None, "cfg", None, "b", false),
-            (None, "cfg", None, "", false),
-            (Some("cfg"), "cfg", None, "b", false),
-            (Some("old"), "cfg", None, "", true),
-            (Some("cfg"), "cfg", Some("old"), "b", true),
-            (Some("cfg"), "cfg", Some("anything"), "", false),
-            (Some("cfg"), "cfg", Some("b"), "b", false),
-            (Some("cfg"), "cfg", None, "b", false),
+        use crate::snapshot::DriftKind::{self, *};
+        let cases: &[(Option<&str>, &str, Option<&str>, &str, Option<DriftKind>)] = &[
+            (None, "cfg", None, "b", None),
+            (None, "cfg", None, "", None),
+            (Some("cfg"), "cfg", None, "b", None),
+            (Some("old"), "cfg", None, "", Some(Config)),
+            (Some("cfg"), "cfg", Some("old"), "b", Some(Build)),
+            (Some("old"), "cfg", Some("old"), "b", Some(Both)),
+            (Some("cfg"), "cfg", Some("anything"), "", None),
+            (Some("cfg"), "cfg", Some("b"), "b", None),
+            (Some("cfg"), "cfg", None, "b", None),
         ];
         for &(cfg_label, exp_cfg, build_label, exp_build, want) in cases {
+            let expected = BuildInputs { hash: exp_build.into(), parts: Default::default() };
             assert_eq!(
-                drift_decision(cfg_label, exp_cfg, build_label, exp_build),
+                drift_decision(cfg_label, exp_cfg, build_label, None, &expected).map(|d| d.kind),
                 want,
                 "cfg_label={cfg_label:?} exp_cfg={exp_cfg} build_label={build_label:?} exp_build={exp_build}"
             );
         }
+    }
+
+    #[test]
+    fn build_drift_names_the_parts_that_moved_appeared_or_went() {
+        let parts = |pairs: &[(&str, &str)]| pairs.iter().map(|(n, h)| (n.to_string(), h.to_string())).collect();
+        let recorded = crate::config::encode_build_parts(&parts(&[("dockerfile", "d1"), ("gh:1", "g1"), ("gone:1", "x")]));
+        let expected = BuildInputs { hash: "new".into(), parts: parts(&[("dockerfile", "d1"), ("gh:1", "g2"), ("new:1", "y")]) };
+        let drift = drift_decision(Some("cfg"), "cfg", Some("old"), Some(&recorded), &expected).unwrap();
+        assert_eq!(drift.parts, ["gh:1", "gone:1", "new:1"]);
+
+        let config_only = drift_decision(Some("old"), "cfg", Some("new"), Some(&recorded), &expected).unwrap();
+        assert!(config_only.parts.is_empty(), "parts only explain a build drift");
+        let unlabeled = drift_decision(Some("cfg"), "cfg", Some("old"), None, &expected).unwrap();
+        assert_eq!((unlabeled.kind, unlabeled.parts.len()), (crate::snapshot::DriftKind::Build, 0));
     }
 
     fn state() -> State {

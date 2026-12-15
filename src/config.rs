@@ -1601,8 +1601,58 @@ pub fn build_hash(dir: &Path, build: Option<&Build>) -> String {
     }
 }
 
-pub fn sandbox_build_hash(dir: &Path, props: &SandboxProperties) -> String {
-    sandbox_build_hash_in(dir, props, crate::features::cache_root().ok().as_deref())
+pub const BUILD_HASH_LABEL: &str = "devsandbox.build_hash";
+pub const BUILD_PARTS_LABEL: &str = "devsandbox.build_parts";
+const DOCKERFILE_PART: &str = "dockerfile";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BuildInputs {
+    pub hash: String,
+    pub parts: BTreeMap<String, String>,
+}
+
+impl BuildInputs {
+    pub fn labels(&self) -> [String; 2] {
+        [
+            format!("{BUILD_HASH_LABEL}={}", self.hash),
+            format!("{BUILD_PARTS_LABEL}={}", encode_build_parts(&self.parts)),
+        ]
+    }
+}
+
+pub fn build_inputs(dir: &Path, build: Option<&Build>) -> BuildInputs {
+    let hash = build_hash(dir, build);
+    let mut parts = BTreeMap::new();
+    if !hash.is_empty() {
+        parts.insert(DOCKERFILE_PART.to_string(), hash.clone());
+    }
+    BuildInputs { hash, parts }
+}
+
+pub fn sandbox_build_inputs(dir: &Path, props: &SandboxProperties) -> BuildInputs {
+    sandbox_build_inputs_in(dir, props, crate::features::cache_root().ok().as_deref())
+}
+
+fn sandbox_build_inputs_in(dir: &Path, props: &SandboxProperties, feature_cache: Option<&Path>) -> BuildInputs {
+    let mut inputs = build_inputs(dir, props.build.as_ref());
+    inputs.hash = sandbox_build_hash_in(dir, props, feature_cache);
+    let features = crate::features::feature_fingerprints(dir, feature_cache, props.features.as_ref());
+    inputs.parts.extend(features.into_iter().map(|(reference, bytes)| (reference, fnv_hex(&bytes))));
+    inputs
+}
+
+pub fn encode_build_parts(parts: &BTreeMap<String, String>) -> String {
+    let escape = |name: &str| name.replace('%', "%25").replace(';', "%3B").replace(',', "%2C");
+    parts.iter().map(|(name, hash)| format!("{}={hash}", escape(name))).collect::<Vec<_>>().join(";")
+}
+
+pub fn decode_build_parts(label: &str) -> BTreeMap<String, String> {
+    let unescape = |name: &str| name.replace("%2C", ",").replace("%3B", ";").replace("%25", "%");
+    label
+        .split(';')
+        .filter_map(|entry| entry.rsplit_once('='))
+        .map(|(name, hash)| (unescape(name), hash.to_string()))
+        .collect()
 }
 
 fn sandbox_build_hash_in(dir: &Path, props: &SandboxProperties, feature_cache: Option<&Path>) -> String {
@@ -1934,7 +1984,7 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
         assert_eq!(hash(""), hash("checkout = \"bind\""), "restating the default");
         let (bound, cloned) = (hash(""), hash("checkout = \"clone\""));
         assert_ne!(bound, cloned);
-        assert!(crate::commands::drift_decision(Some(&bound), &cloned, None, ""), "a switch is drift");
+        assert!(crate::commands::drift_decision(Some(&bound), &cloned, None, None, &BuildInputs::default()).is_some(), "a switch is drift");
         let entry = |sandbox: &str, entry: &str| hash(&format!("{sandbox}folders = {{ \"/w/lib\" = {entry} }}\n"));
         let clone = "checkout = \"clone\"\n";
         assert_eq!(entry(clone, r#""../lib""#), entry(clone, r#"{ path = "../lib", checkout = "clone" }"#), "restating the sandbox's");
@@ -2483,17 +2533,18 @@ profiles = ["work"]
     }
 
     #[test]
-    fn sandbox_build_hash_tracks_local_features_and_cached_oci_digests() {
+    fn sandbox_build_inputs_track_local_features_and_cached_oci_digests_per_part() {
         let dir = std::env::temp_dir().join(format!("devsandbox-sbh-{}", std::process::id()));
         let feature = dir.join("features/toolkit");
         std::fs::create_dir_all(&feature).unwrap();
         std::fs::write(feature.join("devcontainer-feature.json"), r#"{"id": "toolkit"}"#).unwrap();
         std::fs::write(feature.join("install.sh"), "#!/bin/sh\n").unwrap();
         let cache = dir.join("cache");
-        let hash = |body: &str| {
+        let inputs = |body: &str| {
             let sandbox = Config::parse(body).unwrap().resolve_sandbox("app").unwrap();
-            sandbox_build_hash_in(&dir, &sandbox.properties, Some(&cache))
+            sandbox_build_inputs_in(&dir, &sandbox.properties, Some(&cache))
         };
+        let hash = |body: &str| inputs(body).hash;
         let local = r#"
             [template.base.features."./features/toolkit"]
             ripgrep = true
@@ -2504,26 +2555,57 @@ profiles = ["work"]
         "#;
         let first = hash(local);
         assert!(!first.is_empty());
+        let first_parts = inputs(local).parts;
+        assert_eq!(first_parts.keys().collect::<Vec<_>>(), ["./features/toolkit"]);
         assert_eq!(first, hash(&local.replace("folder = \"app\"", "folder = \"other\"\nremoteUser = \"x\"")));
         assert_eq!(first, hash(&local.replace("ripgrep = true", "ripgrep = false")));
         std::fs::write(feature.join("install.sh"), "#!/bin/sh\napk add ripgrep\n").unwrap();
         assert_ne!(first, hash(local));
+        assert_ne!(first_parts, inputs(local).parts);
         let oci = r#"
             [sandbox.app]
             image = "alpine"
             [sandbox.app.features."ghcr.io/devcontainers/features/node:1"]
         "#;
-        assert_eq!(hash(oci), "");
+        assert_eq!(inputs(oci), BuildInputs::default(), "an uncached OCI feature is no part yet");
         let entry = cache.join("ghcr.io/devcontainers/features/node/1");
         std::fs::create_dir_all(&entry).unwrap();
         std::fs::write(entry.join(".devsandbox-digest"), "sha256:a").unwrap();
-        let pulled = hash(oci);
+        let pulled = inputs(oci);
         std::fs::write(entry.join(".devsandbox-digest"), "sha256:b").unwrap();
-        let moved = hash(oci);
+        let moved = inputs(oci);
 
         std::fs::remove_dir_all(&dir).ok();
-        assert!(!pulled.is_empty());
-        assert_ne!(pulled, moved);
+        assert!(!pulled.hash.is_empty());
+        assert_ne!(pulled.hash, moved.hash);
+        let node = "ghcr.io/devcontainers/features/node:1";
+        assert_eq!(pulled.parts.keys().collect::<Vec<_>>(), [node]);
+        assert_ne!(pulled.parts[node], moved.parts[node]);
+    }
+
+    #[test]
+    fn service_build_inputs_have_a_dockerfile_part_only_with_a_dockerfile() {
+        assert_eq!(build_inputs(&std::env::temp_dir(), None), BuildInputs::default());
+        let dir = std::env::temp_dir().join(format!("devsandbox-bi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Dockerfile"), "FROM alpine\n").unwrap();
+        let build = Build { dockerfile: Some("Dockerfile".into()), ..Build::default() };
+        let inputs = build_inputs(&dir, Some(&build));
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(inputs.parts, BTreeMap::from([("dockerfile".to_string(), inputs.hash.clone())]));
+    }
+
+    #[test]
+    fn build_parts_label_round_trips_names_with_the_listings_comma_separator() {
+        let parts = BTreeMap::from([
+            ("dockerfile".to_string(), "a1".to_string()),
+            ("ghcr.io/x/gh:1".to_string(), "b2".to_string()),
+            ("./odd,dir;100%=x".to_string(), "c3".to_string()),
+        ]);
+        let label = encode_build_parts(&parts);
+        assert!(!label.contains(','), "{label}");
+        assert_eq!(decode_build_parts(&label), parts);
+        assert!(decode_build_parts("").is_empty());
     }
 
     #[test]

@@ -447,6 +447,8 @@ and `forwards.*` refuses them (`instance::ports`, `forward_refusal`;
 The `build_hash` label covers the build dockerfile's contents, enabled
 local features' files and the cached digest of each enabled OCI feature;
 the build context is not hashed ([rebuild and drift](rebuild-and-drift.md)).
+The `build_parts` label keeps each of them apart, so a moved tag drifts as
+`build changed (<feature reference>)`.
 
 Build output, like everything `run`/`rebuild`/`start` prints, is teed into
 `<data-dir>/devsandbox/logs/<instance_id>/build.log` (previous one rotated to
