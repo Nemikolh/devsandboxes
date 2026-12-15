@@ -681,7 +681,7 @@ API calls and `PTY` and `TUNNEL` streams within its trust, never a
   service from its default root, as above. On a named command
   it's an error (qualify the name instead), except an omitted name a
   TTY picks: the pick lists `m`'s instances and becomes `m/<name>`
-  (`commands::target`, [decisions](../decisions.md#missing-names)); refused for `trust-origin` (a pin is this host's), `fetch` (it runs
+  (`commands::target`, [decisions](../decisions.md#missing-names)); refused for `fetch` (it runs
   here, against this host's placements), `endpoint` (the verb refuses a
   qualified name itself), `login` and `access` (this host's credentials),
   `inbox`, `vscode`,

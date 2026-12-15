@@ -53,7 +53,7 @@ pub(crate) use claims::{parse_unapproved, refusal};
 pub(crate) use clone::refresh as refresh_clone;
 pub(crate) use editor::write_vscode_name_config;
 pub(crate) use git::{check_repo, host_git, host_git_bare, host_git_new, read_origin};
-pub(crate) use origin::{fetch_trusted_origin, trust_key, Fetched, Refs};
+pub(crate) use origin::{fetch_trusted_origin, Fetched, Refs};
 pub(crate) use gpu::gpu_decision;
 pub(crate) use lifecycle::{exec_lifecycle, hook_steps, Hook};
 pub(crate) use ssh_agent::{
@@ -279,6 +279,18 @@ pub fn run(
         progress: None,
         created_unix: Instance::now(),
     };
+    let fetcher = {
+        let workspace = substitute(&props.workspace_folder.clone().unwrap_or_else(|| format!("/workspaces/{basename}")), &var_ctx);
+        let extra = resolve_folders(dir, &var_ctx, &workspace, props)?;
+        let off = |target: Option<&str>| crate::git_guard::off(props, &var_ctx, target);
+        let fenced = std::iter::once(folder.as_path()).chain(extra.iter().map(|f| f.host.as_path()));
+        let base = |f: &mounts::ResolvedFolder| f.checkout.as_ref().map_or_else(|| f.host.clone(), |c| clone::path(&config_dir, c));
+        crate::git_guard::Fetcher {
+            instance: instance.clone(),
+            github: crate::git_guard::Github::of(&remotes::fence_of(&state, fenced), props.access.as_ref(), profile.as_deref()),
+            binds: std::iter::once((folder.clone(), off(None))).chain(extra.iter().map(|f| (base(f), off(Some(&f.target))))).collect(),
+        }
+    };
     let mut tracker = Tracker::new(&instance_id, Phase::Preparing);
     let provisional = Instance { progress: Some(tracker.progress()), ..provisional };
     let _cancel = cancel::catch();
@@ -306,7 +318,7 @@ pub fn run(
             clone::refresh(&folder, checkout);
         }
         let (source, worktree, branch, branch_created) =
-            prepare_worktree(&folder, use_worktree, &planned_worktree, branch_override, base_override, &extras, props, &var_ctx, &state)?;
+            prepare_worktree(&folder, use_worktree, &planned_worktree, branch_override, base_override, &extras, props, &var_ctx, &state, &fetcher)?;
         if branch_created && worktree.is_some() {
             branch_start = worktree.as_deref().and_then(|wt| progress::commit_of(wt, "HEAD"));
         }
@@ -395,7 +407,7 @@ fn claim_name(state: &State, instance: &str, instance_id: &str) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, reason = "the worktree decision reads the folder, the overrides, the extras, the config and the state")]
+#[allow(clippy::too_many_arguments, reason = "the worktree decision reads the folder, the overrides, the extras, the config, the state and who fetches")]
 fn prepare_worktree(
     folder: &Path,
     use_worktree: bool,
@@ -406,6 +418,7 @@ fn prepare_worktree(
     props: &crate::config::SandboxProperties,
     var_ctx: &MountContext,
     state: &State,
+    fetcher: &crate::git_guard::Fetcher,
 ) -> Result<(PathBuf, Option<PathBuf>, Option<String>, bool)> {
     Ok(if use_worktree {
         let explicit_branch = branch_override.is_some();
@@ -418,7 +431,7 @@ fn prepare_worktree(
         let wt = planned.to_path_buf();
         let base_ref = base_override.or_else(|| props.worktree_base.clone());
         let created =
-            create_worktree(folder, &wt, &branch, base_ref.as_deref(), explicit_branch, state, &State::path()?)?;
+            create_worktree(folder, &wt, &branch, base_ref.as_deref(), explicit_branch, state, fetcher)?;
         (wt.clone(), Some(wt), Some(branch), created)
     } else {
         (folder.to_path_buf(), None, None, true)

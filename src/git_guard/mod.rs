@@ -197,20 +197,25 @@ pub(crate) fn record(binds: &[Bind]) {
     }
 }
 
-pub(crate) fn record_clone(clone: &Path) {
-    match paths().and_then(|(record, _)| record_clone_at(&record, clone, Instance::now())) {
+pub(crate) fn record_clone(clone: &Path, seeded: bool) {
+    match paths().and_then(|(record, _)| record_clone_at(&record, clone, seeded, Instance::now())) {
         Ok(warnings) => warnings.into_iter().for_each(warn),
         Err(e) => warn(format_args!("git guard: cannot record the clone: {e:#}")),
     }
 }
 
-fn record_clone_at(path: &Path, clone: &Path, now: u64) -> Result<Vec<String>> {
+fn record_clone_at(path: &Path, clone: &Path, seeded: bool, now: u64) -> Result<Vec<String>> {
     Record::update_at(path, |record| {
         let base = match clone.canonicalize() {
-            Ok(base) if record.keyed(&base).is_none() => base,
-            Ok(_) => return Vec::new(),
+            Ok(base) => base,
             Err(e) => return vec![format!("git guard: not recording the clone `{}`: {e}", clone.display())],
         };
+        if seeded {
+            record.checkouts.retain(|_, c| !(c.clone && c.bases.contains_key(&key(&base))));
+        }
+        if record.keyed(&base).is_some() {
+            return Vec::new();
+        }
         let common = base.join(".git");
         let not = |why: &str| vec![format!("git guard: not recording the clone `{}`: {why}", base.display())];
         match common.symlink_metadata() {
@@ -260,6 +265,56 @@ pub(crate) fn guard_instance(key: &str, inst: &Instance) {
     let props = resolved.as_ref().map(|r| &r.properties);
     let github = Github::of(&inst.github_repos, props.and_then(|p| p.access.as_ref()), inst.profile.as_deref());
     guard(key, &binds_with(inst, props), &github, hooks::of_instance(inst).as_ref());
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Fetcher {
+    pub instance: String,
+    pub github: Github,
+    pub binds: Vec<(PathBuf, bool)>,
+}
+
+impl Fetcher {
+    pub(crate) fn of_instance(key: &str, inst: &Instance) -> Fetcher {
+        let resolved = inst.config_dir.as_deref().and_then(|dir| Config::load(dir).and_then(|c| c.resolve_sandbox(&inst.sandbox)).ok());
+        let props = resolved.as_ref().map(|r| &r.properties);
+        let github = Github::of(&inst.github_repos, props.and_then(|p| p.access.as_ref()), inst.profile.as_deref());
+        let binds = binds_with(inst, props).into_iter().map(|b| (b.base.to_path_buf(), b.off)).collect();
+        Fetcher { instance: key.to_string(), github, binds }
+    }
+}
+
+pub(crate) fn origin_trusted(repo: &Path, common: &Path, url: &str, by: &Fetcher) -> bool {
+    let Ok((record, _)) = paths() else { return false };
+    let others = if by.binds.iter().any(|(_, off)| *off) { binders(&by.instance) } else { Some(Vec::new()) };
+    let net = networks(&record, &by.github, Instance::now());
+    origin_trusted_at(&record, repo, common, url, &by.binds, others.as_deref(), &*net)
+}
+
+fn origin_trusted_at(
+    record: &Path,
+    repo: &Path,
+    common: &Path,
+    url: &str,
+    own: &[(PathBuf, bool)],
+    others: Option<&[(PathBuf, bool)]>,
+    net: &dyn Networks,
+) -> bool {
+    let (Ok(record), Ok(base)) = (Record::load_at(record), repo.canonicalize()) else { return false };
+    if record.keyed(&base).is_some_and(|held| held != common) {
+        return false;
+    }
+    let Some(held) = record.checkouts.get(&key(common)) else { return true };
+    let binds_it = |b: &PathBuf| b.canonicalize().ok().is_some_and(|b| record.keyed(&b).as_deref() == Some(common));
+    if own.iter().any(|(b, _)| binds_it(b)) && others_off(&record, common, Some(own)) && others_off(&record, common, others) {
+        return true;
+    }
+    let mut scope = Scope { clone: held.clone, ..new_scope(common) };
+    for base in held.bases.keys() {
+        add_bind(&mut scope, Path::new(base), None);
+    }
+    net.at(common);
+    checks::origin_passes(&scope, held, net, url)
 }
 
 pub(crate) fn binds_checkout(inst: &Instance) -> bool {
@@ -427,6 +482,20 @@ fn add_bind(scope: &mut Scope, base: &Path, worktree: Option<&Path>) {
 #[cfg(test)]
 pub(crate) fn record_for_tests(record: &Path, binds: &[Bind]) -> Vec<String> {
     record_at(record, binds, 1).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn origin_trusted_for_tests(
+    record: &Path,
+    repo: &Path,
+    common: &Path,
+    url: &str,
+    own: &[(PathBuf, bool)],
+    others: Option<&[(PathBuf, bool)]>,
+    fence: &[&str],
+) -> bool {
+    let net = lookup::Offline { fence: fence.iter().map(|r| r.to_string()).collect() };
+    origin_trusted_at(record, repo, common, url, own, others, &net)
 }
 
 #[cfg(test)]

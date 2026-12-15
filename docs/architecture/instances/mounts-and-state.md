@@ -329,7 +329,7 @@ whole `.git`), so every host git call on a sandbox's repo goes through
   is: the user's git never reads a clone, and host git neutralizes or
   never reads those keys.
   The URL keys `refusal` allows pass as they did: `fetch_trusted_origin`
-  pins origin's. Every other key
+  fetches origin's only as the git guard trusts it. Every other key
   (`core.sshCommand`, which `fetch_trusted_origin` reads over an ssh URL,
   included), an `ext::` URL, an include and every pointer finding refuse
   whatever the record holds. `read_origin` checks the same way;
@@ -379,17 +379,33 @@ origin (`run`'s start point, `rm`'s prune) is `fetch_trusted_origin`
 - `run::git::read_origin` reads the URL from the common dir's `config` as
   a file (the remote's first `url`, the one `git fetch origin` uses) and
   keys the repo by its canonical common dir.
-- `State.trusted_origins` pins that URL on the repo's first host fetch
-  (trust on first use; a local path or `file://` URL included).
-- When the config's URL equals the pin, git fetches the pinned URL by
-  value with devsandbox's refspec (`fetch_args`:
-  `+refs/heads/*:refs/remotes/origin/*`, or one branch), never the remote
-  by name, so neither a rewrite after the check nor the config's
-  `remote.origin.fetch` matters. `refs/remotes/origin/HEAD` is left as is.
-- Otherwise nothing is fetched: a warning names both URLs and
-  `devsandbox trust-origin <folder>` (`commands::trust_origin`), which
-  re-pins to the URL the config holds now, after printing it. It is
-  local-only (`--machine` refuses it).
+- `git_guard::origin_trusted` trusts that URL as check 6 of the git guard
+  does ([Git guard](#git-guard), *URLs*), from its record and cached
+  GitHub answers only, never a lookup. A base the record keys to another
+  common dir than the one its `.git` names now, or holds `absent`, never
+  passes. Otherwise it passes when no record holds the common dir (no
+  sandbox ever bound the checkout); when the checkout's guard is off for
+  the recorded common dir, as `git_guard::guard` decides it
+  (`git_guard::Fetcher::binds`: `git-guard = false` on every bind of the
+  fetching instance keyed to that common dir, and on every running
+  instance's); or when `checks::origin_passes` passes it at
+  `remote.origin.url` in the common dir's `config`, check 6's own
+  `Collect::verdict` over a scope of the record's bases: the record holds
+  it there, or it is a GitHub URL whose repo is a home or in a home's fork
+  network. The fence and binds are the instance's
+  (`Fetcher::of_instance`); at `run`, those check 6 takes there: every
+  fenced folder's recorded fence and the binds of `folder` and each
+  `folders` entry. A clone's seed passes its checkout's recorded fence and
+  no bind. A clone's first record, taken again whenever a seed's own
+  rename places the clone, holds the URLs it was seeded with, so its
+  seeded origin passes.
+- A trusted URL is fetched by value with devsandbox's refspec
+  (`fetch_args`: `+refs/heads/*:refs/remotes/origin/*`, or one branch),
+  never the remote by name, so neither a rewrite after the check nor the
+  config's `remote.origin.fetch` matters. `refs/remotes/origin/HEAD` is
+  left as is.
+- Otherwise nothing is fetched (`Fetched::Untrusted`), with a warning
+  that the URL isn't one devsandbox can confirm is the user's.
 
 ### Git guard
 
@@ -605,7 +621,8 @@ follow, best effort: an error is a warning, never a failed command.
   for its own URL, nor is any URL of a config file the pass already sets
   aside whole. No answer (a failure, a timeout, a 404, the hourly cap) is
   a finding, and the pass tells which repos, homes included, got none and
-  why.
+  why. A host fetch of origin asks the same verdict of the one URL it
+  fetches, from cached answers only ([Trusted origin](#trusted-origin)).
 - **Lookups** (`git_guard::lookup::Lookups`, unix; off unix only homes
   pass): a pass looks nothing up. When it needs an answer it hasn't
   cached (`lookup::Found::Later`: a repo's network, or the host of an ssh

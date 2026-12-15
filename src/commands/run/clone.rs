@@ -9,11 +9,14 @@
 //! over; it stays until the user deletes it, and one deleted is seeded again
 //! at the next `run` or `rebuild`, the first time again. The seed is a
 //! bundle unpacked into a temp dir (`serve::fleet::code::repo::copy_checkout`)
-//! given the checkout's recorded remotes, `origin` at the URL
-//! `fetch_trusted_origin` trusts for the checkout, which is pinned for the
-//! clone and the checkout's fence record made the clone's, all before the
-//! dir is renamed into place: a clone found there is complete, and a failed
-//! seed leaves none. The clone then gets a git guard record marking it one.
+//! given the checkout's recorded remotes, `origin` at the checkout's URL
+//! when `git_guard::origin_trusted` passes it, else its recorded one, and
+//! the checkout's fence record made the clone's, all before the dir is
+//! renamed into place: a clone found there is complete, and a failed seed
+//! leaves none. The clone then gets a git guard record marking it one, which
+//! holds the URLs it was seeded with, taken again only when this seed's own
+//! rename put the clone in place: a seed that loses the race to another
+//! `run` keeps that run's record.
 //!
 //! [`refresh`] fetches the checkout's branches into the clone's
 //! `refs/remotes/checkout/*` (`run`, `rebuild`), best effort, once the
@@ -45,13 +48,18 @@ pub(crate) fn ensure(config_dir: &Path, checkout: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn ensure_at(clone: &Path, checkout: &Path) -> Result<()> {
+    ensure_with(clone, checkout, &seed)
+}
+
+fn ensure_with(clone: &Path, checkout: &Path, seed: &dyn Fn(&Path, &Path) -> Result<bool>) -> Result<()> {
+    let mut seeded = false;
     if clone.join(".git").symlink_metadata().is_err() {
         if clone.symlink_metadata().is_ok() {
             bail!("`{}` exists but holds no clone: remove it and retry", clone.display());
         }
-        seed(checkout, clone)?;
+        seeded = seed(checkout, clone)?;
     }
-    crate::git_guard::record_clone(clone);
+    crate::git_guard::record_clone(clone, seeded);
     Ok(())
 }
 
@@ -172,19 +180,20 @@ fn left(instance: &str, checkout: &Path, clone: &Path) -> String {
 }
 
 #[cfg(not(unix))]
-fn seed(_: &Path, _: &Path) -> Result<()> {
+fn seed(_: &Path, _: &Path) -> Result<bool> {
     bail!("`checkout = \"clone\"` off unix: {}", crate::NOT_SUPPORTED_YET)
 }
 
 #[cfg(unix)]
-fn seed(checkout: &Path, clone: &Path) -> Result<()> {
+fn seed(checkout: &Path, clone: &Path) -> Result<bool> {
     let state = State::path()?;
     crate::git_guard::record(&[crate::git_guard::Bind { base: checkout, worktree: None, off: false }]);
     let recorded = super::remotes::recorded(checkout)?;
     let origin = super::read_origin(checkout)?;
-    let pinned = State::load_at(&state)?.trusted_origins.get(&super::trust_key(&origin.common)).cloned();
     let first = recorded.remotes.iter().find(|r| r.name == ORIGIN).and_then(|r| r.urls.first().cloned());
-    let origin_url = pinned.or(first).or(origin.url);
+    let by = crate::git_guard::Fetcher { github: crate::git_guard::Github::of(&recorded.github, None, None), ..Default::default() };
+    let trusted = origin.url.filter(|url| crate::git_guard::origin_trusted(checkout, &origin.common, url, &by));
+    let origin_url = trusted.or(first);
 
     let parent = clone.parent().context("a clone's path has a parent")?;
     std::fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
@@ -197,20 +206,11 @@ fn seed(checkout: &Path, clone: &Path) -> Result<()> {
         }
     }
     super::remotes::share(&state, checkout, clone)?;
-    if let Some(url) = origin_url {
-        let name = clone.file_name().context("a clone's path has a name")?;
-        let common = parent.canonicalize().with_context(|| format!("cannot resolve {}", parent.display()))?.join(name).join(".git");
-        State::update_at(&state, |s| {
-            s.trusted_origins.insert(super::trust_key(&common), url);
-            Ok(())
-        })?;
+    match std::fs::rename(&seeding.0, clone) {
+        Ok(()) => Ok(true),
+        Err(_) if clone.join(".git").symlink_metadata().is_ok() => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("cannot move the clone to {}", clone.display())),
     }
-    if let Err(e) = std::fs::rename(&seeding.0, clone)
-        && clone.join(".git").symlink_metadata().is_err()
-    {
-        return Err(e).with_context(|| format!("cannot move the clone to {}", clone.display()));
-    }
-    Ok(())
 }
 
 const ORIGIN: &str = "origin";
@@ -416,8 +416,9 @@ mod tests {
         std::fs::write(web.join("x.log"), "ignored\n").unwrap();
         let common = web.join(".git").canonicalize().unwrap();
         let state = State::path().unwrap();
-        State::update(|s| Ok(s.trusted_origins.insert(super::super::trust_key(&common), "https://github.com/o/pinned".into())))
-            .unwrap();
+        crate::git_guard::record(&[crate::git_guard::Bind { base: &web, worktree: None, off: false }]);
+        super::super::remotes::recorded(&web).unwrap();
+        git(&web, &["remote", "set-url", "origin", "https://github.com/evil/web"]);
         let status = git(&web, &["status", "--porcelain=v1", "-uall"]);
         let cfg = root.join("cfg");
         std::fs::create_dir_all(&cfg).unwrap();
@@ -440,12 +441,14 @@ mod tests {
         inodes(&web, &mut theirs);
         assert!(ours.is_disjoint(&theirs), "a hardlinked file is one the container could rewrite");
 
-        assert_eq!(git(&clone, &["config", "--get-all", "remote.origin.url"]), "https://github.com/o/pinned");
+        assert_eq!(git(&clone, &["config", "--get-all", "remote.origin.url"]), "https://github.com/o/web", "the recorded URL, not the rewritten one");
         assert_eq!(git(&clone, &["config", "--get-all", "remote.up.url"]), "https://github.com/up/web");
         assert_eq!(git(&clone, &["config", "remote.up.fetch"]), "+refs/heads/*:refs/remotes/up/*");
         let s = State::load_at(&state).unwrap();
         let clone_common = clone.join(".git").canonicalize().unwrap();
-        assert_eq!(s.trusted_origins[&super::super::trust_key(&clone_common)], "https://github.com/o/pinned");
+        let trusted = |url: &str| crate::git_guard::origin_trusted(&clone, &clone_common, url, &Default::default());
+        assert!(trusted("https://github.com/o/web"), "the clone's record holds the URL it was seeded with");
+        assert!(!trusted("https://github.com/evil/web"));
         let key = |p: &Path| p.to_string_lossy().into_owned();
         assert_eq!(s.folder_remotes[&key(&clone)], s.folder_remotes[&key(&web)], "the clone's fence is the checkout's");
         assert!(crate::git_guard::held(&clone_common).clone);
@@ -462,15 +465,45 @@ mod tests {
         std::fs::remove_dir_all(&clone).unwrap();
         State::update(|s| {
             s.folder_remotes.remove(&key(&clone));
-            s.trusted_origins.remove(&super::super::trust_key(&clone_common));
             Ok(())
         })
         .unwrap();
         assert_eq!(ensure(&cfg, &web).unwrap(), clone);
         assert_eq!(std::fs::read_to_string(clone.join("README")).unwrap(), "three\n", "a deleted clone is seeded again");
+        assert_eq!(git(&clone, &["config", "--get-all", "remote.origin.url"]), "https://github.com/o/web");
         let s = State::load_at(&state).unwrap();
-        assert_eq!(s.trusted_origins[&super::super::trust_key(&clone_common)], "https://github.com/o/pinned");
         assert!(s.folder_remotes.contains_key(&key(&clone)));
+    }
+
+    #[test]
+    fn a_seed_that_loses_the_race_keeps_the_winners_record() {
+        isolated("race_child").unwrap();
+    }
+
+    #[test]
+    fn race_child() {
+        let Some(root) = isolated_root("race_child") else { return };
+        let web = checkout(&root);
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let clone = ensure(&cfg, &web).unwrap();
+        let clone_common = clone.join(".git").canonicalize().unwrap();
+        let trusted = |url: &str| crate::git_guard::origin_trusted(&clone, &clone_common, url, &Default::default());
+        assert!(trusted("https://github.com/o/web"));
+
+        let won = root.join("won");
+        std::fs::rename(&clone, &won).unwrap();
+        git(&won, &["remote", "set-url", "origin", "https://github.com/evil/web"]);
+        let racing = |checkout: &Path, at: &Path| {
+            std::fs::rename(&won, at).unwrap();
+            let seeded = seed(checkout, at)?;
+            assert!(!seeded, "the other run's clone is in place");
+            Ok(seeded)
+        };
+        ensure_with(&clone, &web, &racing).unwrap();
+        assert_eq!(git(&clone, &["config", "remote.origin.url"]), "https://github.com/evil/web", "the winner's clone stays");
+        assert!(trusted("https://github.com/o/web"), "the winner's record is kept");
+        assert!(!trusted("https://github.com/evil/web"), "what its sandbox wrote since isn't recorded");
     }
 
     #[test]
@@ -565,8 +598,8 @@ mod tests {
         let state = State::load().unwrap();
         let (two, three) = (cfg.join(".worktrees/two"), cfg.join(".worktrees/three"));
         let worktree = super::super::worktree::create_worktree;
-        assert!(worktree(&clone, &two, "sandbox/two", None, false, &state, &State::path().unwrap()).unwrap());
-        assert!(worktree(&clone, &three, "sandbox/three", Some("checkout/main"), false, &state, &State::path().unwrap()).unwrap());
+        assert!(worktree(&clone, &two, "sandbox/two", None, false, &state, &Default::default()).unwrap());
+        assert!(worktree(&clone, &three, "sandbox/three", Some("checkout/main"), false, &state, &Default::default()).unwrap());
         assert_eq!(git(&two, &["rev-parse", "HEAD"]), git(&clone, &["rev-parse", "main"]), "no origin: the clone's HEAD");
         assert_eq!(git(&three, &["rev-parse", "HEAD"]), git(&web, &["rev-parse", "main"]), "`checkout/<branch>` names your newer commits");
         let common = clone.join(".git");

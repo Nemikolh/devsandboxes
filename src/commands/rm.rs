@@ -56,10 +56,9 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
     }
 
     let plan = worktree.as_deref().and_then(|wt| branch_plan(&base_folder, wt, recorded));
-    let state_path = State::path()?;
     let action = plan.as_ref().map(|p| {
         if delete_branch.is_none() {
-            fetch_prune(&base_folder, &state_path);
+            fetch_prune(&base_folder, &crate::git_guard::Fetcher::of_instance(&key, info));
         }
         branch_action(delete_branch, remote_state(&base_folder, &p.branch))
     });
@@ -386,8 +385,8 @@ fn check_ask(action: &BranchAction, plan: &BranchPlan, fail_on_ask: bool) -> Res
     Ok(())
 }
 
-fn fetch_prune(base: &Path, state_path: &Path) {
-    match fetch_trusted_origin(state_path, base, Refs::All { prune: true }) {
+fn fetch_prune(base: &Path, by: &crate::git_guard::Fetcher) {
+    match fetch_trusted_origin(base, Refs::All { prune: true }, by) {
         Ok(Fetched::Done | Fetched::NoOrigin | Fetched::Untrusted) => {}
         Ok(Fetched::Failed(_)) => {
             crate::warning!("`git fetch --prune origin` failed; using the last-fetched remote refs")
@@ -723,7 +722,7 @@ mod tests {
         assert_eq!(state("feat"), RemoteState::InSync);
         git(&remote, &["branch", "-q", "-D", "feat"]);
         assert_eq!(state("feat"), RemoteState::InSync, "stale ref before the fetch");
-        fetch_prune(&base, &root.join("state.toml"));
+        fetch_prune(&base, &Default::default());
         assert_eq!(state("feat"), RemoteState::Gone);
 
         git(&wt, &["checkout", "-q", "-b", "plain"]);

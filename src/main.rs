@@ -182,12 +182,6 @@ enum Command {
         /// New instance name; omitted on a terminal: asked for
         new_name: Option<String>,
     },
-    /// Trust the origin URL a repo's config holds now: host git fetches only
-    /// the URL pinned on its first fetch, so a sandbox can't redirect it
-    TrustOrigin {
-        /// The repo's checkout (a folder with a `.git`)
-        folder: PathBuf,
-    },
     /// Show or switch an instance's profile (one of its sandbox's `profiles`)
     Profile {
         /// Exact instance name (no sandbox/folder resolution);
@@ -1169,7 +1163,6 @@ fn run() -> Result<()> {
         }
         Command::Rename { name: Some(name), new_name: Some(new_name) } => commands::rename::rename(&name, &new_name),
         Command::Rename { .. } => unreachable!("commands::target fills rename's names"),
-        Command::TrustOrigin { folder } => commands::trust_origin::trust_origin(&folder),
         Command::Profile { name, profile } => commands::profile::profile(&name, profile.as_deref()),
         Command::Rm { name, delete_branch, keep_branch, force, fail_on_ask } => {
             let name = name.expect("commands::target fills rm's name");

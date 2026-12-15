@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::{gitfile_points, hash, Back, Collect, Flag};
+use super::{gitfile_points, hash, Back, Budget, Checkout, Collect, Flag, Networks, Scope, PASS_BUDGET};
 use crate::commands::run::git::{self, Entry, MAX_CONFIG, PUSH_DEFAULT};
 use crate::credentials::fence;
 use crate::git_guard::fs::Kind;
@@ -61,6 +61,27 @@ enum Verdict {
     Pass,
     Later,
     Finding,
+}
+
+pub(crate) const ORIGIN_URL: &str = "remote.origin.url";
+
+pub(crate) fn origin_passes(scope: &Scope, record: &Checkout, net: &dyn Networks, value: &str) -> bool {
+    let budget = Budget::new(PASS_BUDGET);
+    let mut c = Collect::new(scope, record, &budget, false, net);
+    let common = scope.common.clone();
+    c.view(&common, &common);
+    let mut module_roots = vec![common.clone()];
+    module_roots.extend(c.embedded());
+    for root in module_roots {
+        let mut found = Vec::new();
+        c.modules(&root.join("modules"), &mut found, 0);
+        for sub in std::iter::once(root).chain(found) {
+            c.view(&sub, &sub);
+        }
+    }
+    let held = c.held();
+    let view = View { gitdir: common.clone(), common: common.clone() };
+    matches!(c.verdict(&view, &common.join("config"), ORIGIN_URL, value, Value::Url, &held), Verdict::Pass)
 }
 
 impl Collect<'_> {

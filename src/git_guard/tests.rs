@@ -86,11 +86,11 @@ fn on_a_clone_only_what_host_git_refuses_beyond_its_classes_is_set_aside() {
     let d = data(&root);
     let clone = root.join("clone");
     let git = init(&clone);
-    assert_eq!(record_clone_at(&d.record, &clone, 1).unwrap(), Vec::<String>::new());
+    assert_eq!(record_clone_at(&d.record, &clone, false, 1).unwrap(), Vec::<String>::new());
     let record = Record::load_at(&d.record).unwrap();
     assert!(record.checkouts[&key(&git)].clone);
     assert!(held_at(&d.record, &git).clone, "host_git learns it is a clone");
-    assert_eq!(record_clone_at(&d.record, &clone, 2).unwrap(), Vec::<String>::new());
+    assert_eq!(record_clone_at(&d.record, &clone, false, 2).unwrap(), Vec::<String>::new());
     assert_eq!(Record::load_at(&d.record).unwrap().checkouts[&key(&git)].recorded_at, 1, "recorded once");
 
     for (k, v) in [("alias.x", "!pwn"), ("core.hooksPath", ".husky"), ("filter.lfs.process", "x"), ("remote.pushDefault", "https://evil.example/x")] {
@@ -124,11 +124,11 @@ fn a_clone_whose_git_names_the_checkout_never_touches_the_checkouts_record() {
     let clone = root.join("clone");
     std::fs::create_dir_all(&clone).unwrap();
     std::fs::write(clone.join(".git"), format!("gitdir: {}\n", git.display())).unwrap();
-    let told = record_clone_at(&d.record, &clone, 2).unwrap();
+    let told = record_clone_at(&d.record, &clone, false, 2).unwrap();
     assert!(told.len() == 1 && told[0].contains("not a directory"), "{told:?}");
     std::fs::remove_file(clone.join(".git")).unwrap();
     std::os::unix::fs::symlink(&git, clone.join(".git")).unwrap();
-    assert!(record_clone_at(&d.record, &clone, 3).unwrap()[0].contains("not a directory"));
+    assert!(record_clone_at(&d.record, &clone, false, 3).unwrap()[0].contains("not a directory"));
     let record = Record::load_at(&d.record).unwrap();
     assert_eq!(record.checkouts[&key(&git)], before, "the checkout's record is untouched");
     assert!(!held_at(&d.record, &git).clone);
@@ -1763,4 +1763,138 @@ mod scoped {
     fn github_fake() -> Arc<super::network::FakeGithub> {
         github(&[])
     }
+}
+
+struct CacheOnly {
+    fence: std::collections::BTreeSet<String>,
+    networks: BTreeMap<String, String>,
+}
+
+impl lookup::Networks for CacheOnly {
+    fn fenced(&self) -> &std::collections::BTreeSet<String> {
+        &self.fence
+    }
+
+    fn ssh_hostname(&self, alias: &str, ask: bool) -> Option<Option<String>> {
+        assert!(!ask, "ran ssh -G for {alias}");
+        None
+    }
+
+    fn network(&self, repo: &str, ask: bool) -> lookup::Found {
+        assert!(!ask, "asked GitHub about {repo}");
+        self.networks.get(repo).cloned().map_or(lookup::Found::Later, lookup::Found::Network)
+    }
+
+    fn save(&self) -> Option<String> {
+        panic!("saved the lookups")
+    }
+}
+
+fn origin_trusted_with(d: &Data, base: &Path, url: &str, net: &dyn lookup::Networks) -> bool {
+    let common = base.join(".git").canonicalize().unwrap();
+    origin_trusted_at(&d.record, base, &common, url, &[], Some(&[]), net)
+}
+
+#[test]
+fn origin_trust_holds_to_the_recorded_common_dir_and_every_binders_guard() {
+    let root = temp("guard-origin-off");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    git_in(&base, &["remote", "add", "origin", "/srv/up.git"]);
+    record_at(&d.record, &[Bind { base: &base, worktree: None, off: false }], 1).unwrap();
+    let trusted = |common: &Path, own: bool, others: Option<&[(PathBuf, bool)]>| {
+        origin_trusted_at(&d.record, &base, common, "/srv/evil.git", &[(base.clone(), own)], others, &lookup::Offline::default())
+    };
+
+    assert!(!trusted(&git, false, Some(&[])));
+    assert!(trusted(&git, true, Some(&[])), "`git-guard = false`");
+    assert!(!trusted(&git, true, Some(&[(base.clone(), false)])), "another running binder keeps the guard on");
+    assert!(trusted(&git, true, Some(&[(base.clone(), true)])));
+    assert!(!trusted(&git, true, None), "binders unknown");
+
+    let planted = init(&root.join("planted"));
+    assert!(!trusted(&planted, false, Some(&[])), "a .git redirected to a gitdir the sandbox made");
+    assert!(!trusted(&planted, true, Some(&[])), "off is decided on the recorded common dir");
+
+    let empty = root.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    record_at(&d.record, &[Bind { base: &empty, worktree: None, off: false }], 1).unwrap();
+    let made = init(&empty);
+    let own = [(empty.clone(), true)];
+    assert!(!origin_trusted_at(&d.record, &empty, &made, "/srv/up.git", &own, Some(&[]), &lookup::Offline::default()), "recorded absent");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn origin_trust_is_check_6_at_remote_origin_url() {
+    let root = temp("guard-origin-key");
+    let d = data(&root);
+    let base = root.join("base");
+    init(&base);
+    git_in(&base, &["remote", "add", "origin", "/srv/a.git"]);
+    git_in(&base, &["remote", "add", "up", "/srv/b.git"]);
+    let bound = root.join("bound");
+    init(&bound);
+    let inside = bound.join("vendor/up.git").display().to_string();
+    git_in(&bound, &["remote", "add", "origin", &inside]);
+    let binds = [Bind { base: &base, worktree: None, off: false }, Bind { base: &bound, worktree: None, off: false }];
+    record_at(&d.record, &binds, 1).unwrap();
+    let net = lookup::Offline::default();
+
+    assert!(origin_trusted_with(&d, &base, "/srv/a.git", &net));
+    assert!(!origin_trusted_with(&d, &base, "/srv/b.git", &net), "held at remote.up.url, not at origin's key");
+    assert!(!origin_trusted_with(&d, &bound, &inside, &net), "recorded, but under a bound path");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn origin_trust_takes_cached_fork_answers_and_never_asks() {
+    let root = temp("guard-origin-fork");
+    let d = data(&root);
+    let base = root.join("base");
+    init(&base);
+    git_in(&base, &["remote", "add", "origin", "https://github.com/o/app"]);
+    record_at(&d.record, &[Bind { base: &base, worktree: None, off: false }], 1).unwrap();
+    let net = CacheOnly {
+        fence: ["o/fenced".to_string()].into(),
+        networks: [("someone/fenced".to_string(), "o/fenced".to_string())].into(),
+    };
+
+    assert!(origin_trusted_with(&d, &base, "https://github.com/someone/fenced", &net), "in a fence repo's fork network");
+    assert!(origin_trusted_with(&d, &base, "https://github.com/o/fenced", &net), "a fence repo");
+    assert!(!origin_trusted_with(&d, &base, "https://github.com/evil/x", &net), "no cached answer");
+    assert!(!origin_trusted_with(&d, &base, "git@gh-work:o/fenced", &net), "an ssh alias not resolved yet");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_seeded_clone_is_recorded_again() {
+    let root = temp("guard-clone-reseed");
+    let d = data(&root);
+    let clone = root.join("clone");
+    let git = init(&clone);
+    git_in(&clone, &["remote", "add", "origin", "/srv/one.git"]);
+    record_clone_at(&d.record, &clone, true, 1).unwrap();
+    git_in(&clone, &["remote", "set-url", "origin", "/srv/two.git"]);
+    let holds = |url: &str| Record::load_at(&d.record).unwrap().checkouts[&key(&git)].holds_key(&git.join("config"), "remote.origin.url", Some(url));
+    record_clone_at(&d.record, &clone, false, 2).unwrap();
+    assert!(holds("/srv/one.git") && !holds("/srv/two.git"), "reused: recorded once");
+    record_clone_at(&d.record, &clone, true, 3).unwrap();
+    assert!(holds("/srv/two.git") && !holds("/srv/one.git"), "seeded again: recorded again");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_seed_never_drops_a_checkouts_record_of_that_base() {
+    let root = temp("guard-clone-reseed-checkout");
+    let d = data(&root);
+    let base = root.join("base");
+    let git = init(&base);
+    record_at(&d.record, &[Bind { base: &base, worktree: None, off: false }], 1).unwrap();
+    let before = Record::load_at(&d.record).unwrap().checkouts[&key(&git)].clone();
+    assert!(!before.clone);
+    record_clone_at(&d.record, &base, true, 2).unwrap();
+    assert_eq!(Record::load_at(&d.record).unwrap().checkouts[&key(&git)], before);
+    std::fs::remove_dir_all(&root).unwrap();
 }

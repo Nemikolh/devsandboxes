@@ -328,6 +328,8 @@ fn run(
             if !c.stopping() {
                 c.urls();
             }
+        } else if recording {
+            c.urls();
         }
     }
     c.finish()
@@ -1140,7 +1142,7 @@ pub(crate) fn hash(bytes: &[u8]) -> String {
 mod index;
 mod urls;
 
-pub(crate) use urls::Context;
+pub(crate) use urls::{origin_passes, Context};
 
 #[cfg(test)]
 mod tests;

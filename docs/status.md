@@ -23,6 +23,10 @@ limitation means editing this file in the same commit.
 - **instances** (caches): the package cache for `go` (proxy.golang.org)
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
+- **instances** (git guard): origin trust folded into the guard, a scheme
+  switch of the same repo no longer a finding, and set-aside items asked
+  about on the terminal and in the Inbox instead of named commands.
+  → [plan](plans/active/git-guard-asks.md)
 
 ## Planned
 
@@ -446,11 +450,10 @@ is frozen: no new work on it.
   [worktrees](architecture/instances/worktrees.md#clones)) keeps your
   `.git` out of the sandbox.
   → [mounts](architecture/instances/mounts-and-state.md#git-guard)
-- The origin URL is trusted on first use: a repo whose `remote.origin.url`
-  a sandbox rewrote before its first host fetch gets the rewritten URL
-  pinned.
+- A checkout with no `.git` at its first `run` (recorded absent) never has
+  origin fetched by the host, even after you run `git init` there.
   → [mounts](architecture/instances/mounts-and-state.md#trusted-origin);
-  `run::origin::fetch_trusted_origin`
+  `git_guard::origin_trusted`
 - Host checkouts run no filter driver, so LFS files in a worktree (or a
   fleet checkout) the host made are pointers until `git lfs pull` in the
   sandbox. A filter defined only under a global `includeIf` whose

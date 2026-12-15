@@ -10,7 +10,8 @@ hooks, fsmonitor and filter drivers off; a repo refused when its config
 holds a key that can run commands (but one the git guard's record holds
 that host git neutralizes or never reads, or a `remote.pushDefault` it
 holds), an `ext::` URL, alternates, or
-git dirs git didn't make; origin fetched by value from a URL pinned on first use.
+git dirs git didn't make; origin fetched by value, only from a URL the git
+guard's check 6 trusts.
 Host copies never follow a symlinked dir, and per-instance dirs go with the
 instance. Mechanism: [mounts and state](mounts-and-state.md#host-git).
 
@@ -29,6 +30,13 @@ instance. Mechanism: [mounts and state](mounts-and-state.md#host-git).
   `core.sshCommand` stays refused (`fetch_trusted_origin` reads it over an
   ssh URL), and so do includes, `ext::` URLs and pointers, whatever the
   record holds.
+- Why origin's trust is check 6's: check 6 already judges every
+  `remote.*.url` against the record and the fence's fork networks, so one
+  mechanism decides, and a change the user made is accepted one way, as
+  the guard accepts it.
+- Rejected: a separate first-use pin of origin's URL (a second vocabulary
+  and command for the same check, and weaker: the pin was taken at the
+  first fetch, not before any sandbox).
 - Rejected: trusting `git config` (follows includes); sandboxing host git,
   or turning global/system config off (loses the credential helpers and
   `insteadOf` fetches need); refusing fetches while a sandbox runs (repeat

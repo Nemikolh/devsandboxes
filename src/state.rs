@@ -267,8 +267,6 @@ pub struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_profile: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub trusted_origins: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub identity_probes: BTreeMap<String, crate::runtime::identity::Probe>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub image_facts: BTreeMap<String, ImageFacts>,

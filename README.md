@@ -45,7 +45,6 @@ devsandbox              # the dashboard
 | `login <credential> [--feature <ref>] [--profile p]` | Store a credential on this host and approve the feature claim it serves |
 | `access ls\|approve\|revoke\|forget`       | List, approve claim versions of, or revoke this host's credentials; drop a repo from a folder's fence |
 | `update <name> [version]`                  | Run a feature's update now (its tool into the dir sandboxes mount read-only) |
-| `trust-origin <folder>`                    | Trust a repo's current `origin` URL for the host's own fetches            |
 | `serve install` / `serve uninstall`        | Run the host daemon from login (it otherwise starts on demand; docs/architecture/daemon/role.md) |
 | `service ls` / `service rebuild`           | List services / recreate one and rewire running sandboxes in place        |
 | `gc [--force]`                             | Reap unreferenced services, orphaned history files and agent links        |

@@ -71,7 +71,6 @@ pub(crate) fn machine_use(command: Option<&Command>) -> MachineUse {
         | Command::Exec { .. } => MachineUse::Named,
         Command::Inbox { .. } => MachineUse::Refused("inbox"),
         Command::Vscode { .. } => MachineUse::Refused("vscode"),
-        Command::TrustOrigin { .. } => MachineUse::Refused("trust-origin"),
         Command::Fetch { .. } => MachineUse::Refused("fetch"),
         Command::Endpoint { .. } => MachineUse::Refused("endpoint"),
         Command::Update { .. } => MachineUse::Refused("update"),

@@ -95,11 +95,15 @@ sandbox on a clone owns no checkout (`folder_owned` skips it).
   then `host_git`. Ignored files don't travel. A failed seed leaves no
   clone: the temp dir goes.
 - **Remotes**: the checkout's recorded remotes (`State::folder_remotes`),
-  `origin` at the URL `fetch_trusted_origin` trusts for the checkout (its
-  pin, else the recorded URL, else the config's), pinned for the clone's
-  common dir too; the checkout's remotes record becomes the clone's
-  (`remotes::share`), so its GitHub fence is the checkout's. A seed
-  replaces both, as the first time again.
+  `origin` at the checkout's URL when `git_guard::origin_trusted` passes
+  it with the checkout's recorded fence, else the recorded one; the
+  checkout's remotes record becomes the clone's (`remotes::share`), so
+  its GitHub fence is the checkout's. The clone's git guard record, which
+  holds the URLs it was seeded with, is taken after the seed
+  (`git_guard::record_clone`), dropping one an earlier clone there left
+  when this seed's own rename put the clone in place; a seed that lost the
+  race to another `run`'s keeps that run's record.
+  A seed replaces all three, as the first time again.
 - **Reuse**: a later `run` or `rebuild` finds the clone's `.git` and
   binds the clone as it is, never seeded over; a dir there without `.git`
   refuses. The clone stays until the user deletes it: `rm` of the last
@@ -199,7 +203,7 @@ Start point (`worktree_start_point`): `run --base` / `worktree-base` →
 `origin/HEAD` → `origin/main` → `origin/master` → `HEAD`; never the base
 checkout's branch, which another agent may be using. A fetch of origin's
 branches runs first unless `FETCH_HEAD` is under 2 minutes old; failure,
-or an origin URL that isn't the trusted one, only warns and the
+or an origin URL the git guard doesn't trust, only warns and the
 last-fetched refs decide. Git records no fetch time, so `FETCH_HEAD`'s
 mtime stands in (a future one, from clock skew, counts as fresh); an
 existing local branch needs no start point, so no fetch either. Both fetches (this one and the one-branch fetch)
