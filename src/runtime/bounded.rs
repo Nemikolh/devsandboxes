@@ -72,11 +72,12 @@ pub fn run(cmd: &mut Command, cap: usize, timeout: Duration) -> Result<Output, E
             return Err(Error::Io(e));
         }
     };
-    let (stdout, done) = match stdout.recv_timeout(PIPE_GRACE) {
+    let grace_ends = Instant::now() + PIPE_GRACE;
+    let (stdout, done) = match stdout.recv_timeout(grace_ends.saturating_duration_since(Instant::now())) {
         Ok(out) => (out, true),
         Err(_) => (Vec::new(), false),
     };
-    let stderr = stderr.recv_timeout(PIPE_GRACE).unwrap_or_default();
+    let stderr = stderr.recv_timeout(grace_ends.saturating_duration_since(Instant::now())).unwrap_or_default();
     let truncated = over.load(Ordering::Acquire) || !done;
     Ok(Output { status, stdout, stderr, truncated })
 }
@@ -183,6 +184,14 @@ mod tests {
         let out = run(&mut sh("sleep 2 2>/dev/null & printf hi"), 16, Duration::from_secs(10)).unwrap();
         assert!(out.status.success());
         assert!(out.truncated, "stdout may be incomplete while a grandchild holds the pipe");
+    }
+
+    #[test]
+    fn a_grandchild_holding_both_pipes_is_waited_out_once() {
+        let start = Instant::now();
+        let out = run(&mut sh("sleep 5 & printf hi"), 16, Duration::from_secs(10)).unwrap();
+        assert!(out.truncated);
+        assert!(start.elapsed() < PIPE_GRACE + Duration::from_millis(900), "one grace for both pipes: {:?}", start.elapsed());
     }
 
     #[test]
