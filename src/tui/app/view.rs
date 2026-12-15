@@ -65,11 +65,12 @@ Machines tab (listed while a machine is registered)
   a           turn the selected machine's agent on/off
 
 Devices tab (browsers paired with the web dashboard)
-  Devices asking to pair are listed first (the header counts them);
-  approve one with `devsandbox web approve <code>`.
+  Devices asking to pair are listed first (the header counts them).
   ↑/k ↓/j     move selection
+  enter       on a request: its pairing modal (as :pair)
   r           rename the selected device (prefills :device-rename)
-  d           revoke the selected device, after a y/n
+  d           revoke the selected device, after a y/n; on a request:
+              deny it
 
 Inbox tab (dispatcher threads + devsbd notify records)
   The list is on the left, the selected thread on the right; selecting a
@@ -161,6 +162,9 @@ Command prompt (:)
               presence one) · d deny · esc later (it stays pending; a
               new one opens by itself); a login one takes o (confirm)
               or d only
+  pair        the oldest device asking to pair (opens by itself too):
+              type the 6 digits it shows, enter pairs · d deny ·
+              esc later (it stays pending, :pair reopens it)
   device-rename <device> <name…>
               rename a paired web device
   tab         complete / cycle
@@ -513,6 +517,7 @@ pub enum Modal {
     Logs(TextModal),
     BuildLog(BuildLogModal),
     Confirm(ConfirmModal),
+    Pairing(super::PairingModal),
 }
 
 impl App {
@@ -523,6 +528,7 @@ impl App {
     pub(super) fn on_key_modal(&mut self, key: KeyEvent) {
         match &mut self.modal {
             Modal::None => {}
+            Modal::Pairing(_) => self.on_key_pairing(key),
             Modal::Config(view) => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => self.modal = Modal::None,
                 KeyCode::Char('t') => {

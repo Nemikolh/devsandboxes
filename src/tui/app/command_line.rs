@@ -38,7 +38,7 @@ fn resolve_action(s: &crate::snapshot::Snapshot, action: PromptAction, services:
             let (instance, service) = resolve_port(s, &instance, service.as_deref())?;
             PromptAction::Port { instance, service, address, spec }
         }
-        action @ (PromptAction::Access | PromptAction::DeviceRename { .. }) => action,
+        action @ (PromptAction::Access | PromptAction::Pair | PromptAction::DeviceRename { .. }) => action,
     })
 }
 
@@ -222,6 +222,11 @@ impl App {
                     if action == PromptAction::Access {
                         self.prompt = None;
                         self.reopen_access();
+                        return;
+                    }
+                    if action == PromptAction::Pair {
+                        self.prompt = None;
+                        self.reopen_pairing();
                         return;
                     }
                     let action = match action {

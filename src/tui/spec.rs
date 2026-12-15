@@ -122,6 +122,7 @@ pub const SPECS: &[CommandSpec] = &[
         trailing: false,
     },
     CommandSpec { name: "access", aliases: &[], usage: "access", flags: &[], positionals: &[], trailing: false },
+    CommandSpec { name: "pair", aliases: &[], usage: "pair", flags: &[], positionals: &[], trailing: false },
     CommandSpec {
         name: "device-rename",
         aliases: &[],
@@ -356,7 +357,7 @@ mod tests {
         let names: Vec<&str> = SPECS.iter().map(|s| s.name).collect();
         assert_eq!(
             names,
-            ["run", "exec", "code", "rm", "rename", "profile", "stop", "start", "rebuild", "port", "access", "device-rename"]
+            ["run", "exec", "code", "rm", "rename", "profile", "stop", "start", "rebuild", "port", "access", "pair", "device-rename"]
         );
     }
 }

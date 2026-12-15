@@ -15,8 +15,9 @@
 //! loop reload the Inbox (changes meanwhile only reached it by the store's
 //! stamp). A lost connection, or one that can't be made, is a
 //! [`DaemonUpdate::Down`]: the tree keeps its last snapshot, marked stale
-//! with why, until the next push, and the Ports, permission and Devices rows
-//! empty.
+//! with why, until the next push, and the Ports, permission and device rows
+//! empty; the pairing requests are left to the `Down`, so the dashboard can
+//! tell a lost connection from requests that ended.
 //!
 //! Inbox writes go out as API methods ([`op_call`]) while
 //! [`DaemonWorker::connected`]. Without a daemon the loop applies them itself
@@ -28,7 +29,7 @@
 //! store file is the truth): an `inbox.changed` only makes the loop reload.
 //!
 //! The quick one-shot calls (modal reads, signals, sessions, rename, profile,
-//! done, cancel, forwards, machines, identity, access, devices) share this connection,
+//! done, cancel, forwards, machines, identity, access, devices, pairing) share this connection,
 //! each answered by one [`DaemonUpdate`] naming its target; disconnected, that
 //! answer says the dashboard needs devsandbox serve ([`needs_serve`]), with no
 //! local fallback for what the daemon owns. The verbs don't go through here:
@@ -51,7 +52,8 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::app::{
-    ConfigKind, Fetch, IdentityOn, IdentityReq, PendingDone, PendingSessionRm, PendingSignal, PortRequest, PortRow,
+    ConfigKind, Fetch, IdentityOn, IdentityReq, PairingAnswer, PairingOutcome, PendingDone, PendingSessionRm,
+    PendingSignal, PortRequest, PortRow,
 };
 use super::prompt::PromptAction;
 use crate::serve::verbs_client::identity::{self, Ask, Group, Scope};
@@ -59,7 +61,7 @@ use crate::build_log::Tail;
 use crate::config::SandboxText;
 use crate::inbox::{self, Op};
 use crate::broker::asks;
-use crate::serve::api::{AccessRequest, InstancesList, PairingRequest, WebDevice};
+use crate::serve::api::{AccessRequest, InstancesList, PairingDecided, PairingRequest, WebDevice};
 use crate::serve::client::{self, Conn};
 use crate::serve::forwards::{Added, ForwardRow};
 use crate::serve::endpoint;
@@ -93,6 +95,7 @@ pub enum DaemonUpdate {
     AccessPending(Vec<AccessRequest>),
     WebDevices(Vec<WebDevice>),
     Pairings(Vec<PairingRequest>),
+    PairingDecided { id: String, outcome: PairingOutcome },
 }
 
 #[derive(Debug, PartialEq)]
@@ -113,6 +116,7 @@ enum Cmd {
     AccessDecide { request: String, answer: asks::Answer },
     DeviceRevoke { id: String, name: String },
     DeviceRename { id: String, name: String },
+    PairingDecide { id: String, name: String, answer: PairingAnswer },
 }
 
 pub struct DaemonWorker {
@@ -201,6 +205,10 @@ impl DaemonWorker {
 
     pub fn device_rename(&self, id: String, name: String) {
         self.send(Cmd::DeviceRename { id, name });
+    }
+
+    pub fn pairing_decide(&self, id: String, name: String, answer: PairingAnswer) {
+        self.send(Cmd::PairingDecide { id, name, answer });
     }
 
     fn send(&self, cmd: Cmd) {
@@ -582,6 +590,29 @@ fn device_rename_status(id: &str, answer: Answer) -> String {
     }
 }
 
+fn pairing_decide_call(id: &str, answer: &PairingAnswer) -> (&'static str, Value) {
+    match answer {
+        PairingAnswer::Approve(code) => ("webPairing.decide", json!({ "id": id, "code": code })),
+        PairingAnswer::Deny => ("webPairing.decide", json!({ "id": id, "deny": true })),
+    }
+}
+
+fn pairing_outcome(name: &str, r: Response) -> PairingOutcome {
+    match (r.result, r.error) {
+        (_, Some(e)) if e.code == "invalid" => PairingOutcome::WrongCode(e.message),
+        (_, Some(e)) if e.code == "not-found" => PairingOutcome::Gone,
+        (_, Some(e)) => PairingOutcome::Failed(format!("pair: {}", e.message)),
+        (result, None) => match serde_json::from_value::<PairingDecided>(result.unwrap_or_default()) {
+            Ok(PairingDecided { approved: true, device: Some(d), .. }) => {
+                PairingOutcome::Decided(format!("paired {} as {}", d.name, d.id))
+            }
+            Ok(PairingDecided { approved: true, device: None, .. }) => PairingOutcome::Decided(format!("paired {name}")),
+            Ok(_) => PairingOutcome::Decided(format!("denied {name}")),
+            Err(e) => PairingOutcome::Failed(format!("pair: unexpected answer: {e}")),
+        },
+    }
+}
+
 fn list_call(dir: &Path) -> (&'static str, Value) {
     ("forwards.list", json!({ "dir": dir.to_string_lossy(), "machines": true }))
 }
@@ -756,6 +787,7 @@ fn run(dir: &Path, connector: &Connector, rx: Receiver<Cmd>, utx: Sender<DaemonU
             Ok(Cmd::AccessDecide { request, answer }) => w.access_decide(&request, answer),
             Ok(Cmd::DeviceRevoke { id, name }) => w.device_revoke(&id, &name),
             Ok(Cmd::DeviceRename { id, name }) => w.device_rename(&id, &name),
+            Ok(Cmd::PairingDecide { id, name, answer }) => w.pairing_decide(id, &name, &answer),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -801,7 +833,6 @@ impl Worker<'_> {
         self.send(DaemonUpdate::Ports(Vec::new()));
         self.send(DaemonUpdate::AccessPending(Vec::new()));
         self.send(DaemonUpdate::WebDevices(Vec::new()));
-        self.send(DaemonUpdate::Pairings(Vec::new()));
         self.send(DaemonUpdate::Down("connection lost".into()));
         self.after_handoff = after_handoff;
         self.next_attempt = Instant::now() + self.backoff.next();
@@ -892,6 +923,22 @@ impl Worker<'_> {
     fn device_rename(&mut self, id: &str, name: &str) {
         let reply = self.one_shot("rename", device_rename_call(id, name));
         self.send(DaemonUpdate::Status(device_rename_status(id, reply)));
+    }
+
+    fn pairing_decide(&mut self, id: String, name: &str, answer: &PairingAnswer) {
+        let Some(conn) = self.conn.as_mut() else {
+            let outcome = PairingOutcome::Failed(needs_serve("pair", self.down.as_deref()));
+            return self.send(DaemonUpdate::PairingDecided { id, outcome });
+        };
+        let (method, params) = pairing_decide_call(&id, answer);
+        let outcome = match conn.call(method, params) {
+            Ok(r) => pairing_outcome(name, r),
+            Err(e) => {
+                self.lost(false);
+                PairingOutcome::Failed(needs_serve("pair", Some(&format!("{e:#}"))))
+            }
+        };
+        self.send(DaemonUpdate::PairingDecided { id, outcome });
     }
 
     fn access_decide(&mut self, request: &str, answer: asks::Answer) {
@@ -1184,6 +1231,16 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), Cmd::Cancel("web".into()));
         assert_eq!(rx.try_recv().unwrap(), Cmd::DeviceRevoke { id: "D-1".into(), name: "iPhone".into() });
         assert_eq!(rx.try_recv().unwrap(), Cmd::DeviceRename { id: "D-1".into(), name: "my phone".into() });
+        worker.pairing_decide("P-1".into(), "iPhone".into(), PairingAnswer::Approve("482913".into()));
+        worker.pairing_decide("P-1".into(), "iPhone".into(), PairingAnswer::Deny);
+        let decide = |answer| Cmd::PairingDecide { id: "P-1".into(), name: "iPhone".into(), answer };
+        assert_eq!(rx.try_recv().unwrap(), decide(PairingAnswer::Approve("482913".into())));
+        assert_eq!(rx.try_recv().unwrap(), decide(PairingAnswer::Deny));
+        assert_eq!(
+            pairing_decide_call("P-1", &PairingAnswer::Approve("482913".into())),
+            ("webPairing.decide", json!({"id": "P-1", "code": "482913"}))
+        );
+        assert_eq!(pairing_decide_call("P-1", &PairingAnswer::Deny), ("webPairing.decide", json!({"id": "P-1", "deny": true})));
         assert_eq!(device_revoke_call("D-1"), ("webDevices.revoke", json!({"id": "D-1"})));
         assert_eq!(device_rename_call("D-1", "my phone"), ("webDevices.rename", json!({"id": "D-1", "name": "my phone"})));
     }
@@ -1223,8 +1280,26 @@ mod tests {
         let opened = api::call("webPairing.open", json!({"name": "iPhone · Safari", "address": "10.0.0.2"}), &ctx).unwrap();
         let pending = web_pairings(ask(("webPairing.pending", json!({})))).unwrap();
         assert_eq!((pending.len(), pending[0].name.as_str(), pending[0].address.as_str()), (1, "iPhone · Safari", "10.0.0.2"));
-        api::call("webPairing.decide", json!({"id": opened["id"], "code": opened["code"]}), &ctx).unwrap();
+        let reply = |(method, params): (&str, Value)| match api::call(method, params, &ctx) {
+            Ok(v) => response(Some(v), None),
+            Err(e) => response(None, Some((e.code, &e.message))),
+        };
+        let (pid, code) = (opened["id"].as_str().unwrap(), opened["code"].as_str().unwrap());
+        let wrong = if code == "000000" { "000001" } else { "000000" };
+        let outcome = pairing_outcome("iPhone · Safari", reply(pairing_decide_call(pid, &PairingAnswer::Approve(wrong.into()))));
+        assert_eq!(outcome, PairingOutcome::WrongCode("the code doesn't match".into()));
+        let outcome = pairing_outcome("iPhone · Safari", reply(pairing_decide_call(pid, &PairingAnswer::Approve(code.into()))));
         let listed = web_devices(ask(("webDevices.list", json!({})))).unwrap();
+        assert_eq!(outcome, PairingOutcome::Decided(format!("paired iPhone · Safari as {}", listed[0].id)));
+        let outcome = pairing_outcome("iPhone · Safari", reply(pairing_decide_call(pid, &PairingAnswer::Deny)));
+        assert_eq!(outcome, PairingOutcome::Gone, "decided already");
+        let again = api::call("webPairing.open", json!({"name": "iPad", "address": "10.0.0.3"}), &ctx).unwrap();
+        let outcome = pairing_outcome("iPad", reply(pairing_decide_call(again["id"].as_str().unwrap(), &PairingAnswer::Deny)));
+        assert_eq!(outcome, PairingOutcome::Decided("denied iPad".into()));
+        assert_eq!(
+            pairing_outcome("x", response(None, Some(("internal", "disk full")))),
+            PairingOutcome::Failed("pair: disk full".into())
+        );
         let id = listed[0].id.clone();
         assert_eq!(listed[0].name, "iPhone · Safari");
 

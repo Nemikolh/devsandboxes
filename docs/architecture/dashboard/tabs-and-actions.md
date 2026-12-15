@@ -17,7 +17,8 @@ Code: `src/tui/app/mod.rs` (`Tab`, `App`, `dispatch_key`, `PortRow`,
 `refresh_build_log`), `src/tui/app/identity.rs` (`identity_gate`,
 `IdentityReq`, `IdentityOn`, `offer_routes`, `App::identity_offer`,
 `App::identity_answered`), `src/tui/app/devices.rs` (`DeviceRow`,
-`App::device_rows`, `App::attention_note`), `src/tui/ansi.rs`, `src/tui/mod.rs` (`run`,
+`App::device_rows`, `App::attention_note`, `PairingModal`,
+`PairingAnswer`, `PairingOutcome`, `App::pairing_answered`), `src/tui/ansi.rs`, `src/tui/mod.rs` (`run`,
 `spawn_verb`, `verb_call`, `verb_status`), `src/tui/daemon.rs` (`Cmd`,
 `DaemonUpdate`), `src/tui/ui.rs`.
 
@@ -112,9 +113,11 @@ always listed. Each keeps its own selected row.
   (`Cmd::DeviceRevoke`); `r` prefills `device-rename <id> `
   ([command-line.md](command-line.md)), sent as `webDevices.rename`. Both
   answer with a status line worded as `devsandbox web revoke|rename`'s.
-  On a request, `d` is a status line saying how to approve it. While any
-  request is open, the tab bar's right side counts them, after the
-  permission requests (`App::pairing_note`, `App::attention_note`).
+  On a request, `enter` opens its pairing modal and `d` denies it
+  ([Pairing requests](#pairing-requests)). While any request is open,
+  the tab bar's right side counts them, after the permission requests:
+  `N device(s) asking to pair (:pair)` (`App::pairing_note`,
+  `App::attention_note`).
 
 The header's totals line (`data.rs` `totals_line`) ends with the runtime
 and its version (`docker 24.0.7`, `docker ?` while unknown), or `no
@@ -171,7 +174,7 @@ answer's status line and a procs refetch come as a signal's,
 
 ## Modals
 
-`Modal`: `Config`, `Help`, `Logs`, `BuildLog`, `Confirm`. A modal takes
+`Modal`: `Config`, `Help`, `Logs`, `BuildLog`, `Confirm`, `Pairing`. A modal takes
 every key and the wheel while up. Their data comes from the daemon as
 `Fetch`es, one-shots on the daemon worker's connection
 ([overview.md](overview.md#threads)), answered by a `DaemonUpdate` that
@@ -206,6 +209,8 @@ fills the modal if it is still the one open:
   attaching), and a permission request (`Confirmed::Access`:
   [Permission requests](#permission-requests)), and a web device's
   revoke (`Confirmed::DeviceRevoke`, y/n: Devices tab).
+- `Pairing`: a pairing request's code field
+  ([Pairing requests](#pairing-requests)).
 - `?` → `Help`: settings toggles, then every key by context.
 
 ## One-key actions and the pending queue
@@ -213,7 +218,7 @@ fills the modal if it is still the one open:
 `App` never sends anything. A key sets a pending field (`pending_action`,
 `pending_signal`, `pending_session_rm`, `pending_done`, `pending_fetch`, `pending_cancel`,
 `pending_port`/`pending_unport`, `pending_machine_set`,
-`pending_device_revoke`, `pending_inbox`,
+`pending_device_revoke`, `pending_pairing`, `pending_inbox`,
 `pending_open`, `pending_identity`, `pending_decide`), and the
 event loop takes each once per pass and hands it to a thread.
 
@@ -373,5 +378,53 @@ through the daemon worker: it subscribes to `access` and fetches
   the open pairing requests' count by `App::attention_note`), alone when
   the totals don't fit beside it.
 - **`:access`** opens the oldest pending request, put off or not.
+
+## Pairing requests
+
+The dashboard approves the web dashboard's devices
+([../web/devices.md](../web/devices.md)) by the code each one shows,
+through the daemon worker: the Devices tab's `webPairing.pending` list
+(`App::set_pairings`, `app/devices.rs`) drives a `Modal::Pairing`
+(`PairingModal`).
+
+- **Modal.** "Pair a device": `<name> (<address>) asks to use the web
+  dashboard. Type the code it shows.`, then the code field (`482 9__`,
+  `ui.rs` `pairing_field`). Digits fill it, up to `CODE_LEN` (6); other
+  characters are ignored, `backspace` deletes. `enter` with 6 digits
+  queues `pending_pairing` (`PairingAnswer::Approve`), sent as
+  `webPairing.decide {id, code}` (`Cmd::PairingDecide`), and the modal
+  says `checking…`, ignoring every key but `esc` until the answer
+  (`DaemonUpdate::PairingDecided`, `App::pairing_answered`); with fewer,
+  it says how many to type. `d` denies (`{id, deny: true}`) and closes,
+  no confirm: a denied device can ask again. `esc` puts it off: it stays
+  pending and listed.
+- **Answers** (`PairingOutcome`, from the error code in
+  `daemon.rs` `pairing_outcome`): a decision closes the modal with a
+  status line (`paired <name> as <id>`, `denied <name>`); `invalid` (the
+  code doesn't match) keeps it open with the daemon's message and the
+  field cleared; `not-found` (decided elsewhere, expired) closes it with
+  `that pairing request ended`; any other failure stays in the modal.
+- **Opening by itself**, as a permission request does and after them:
+  `App::open_access` tries the permission requests first (they hold a
+  sandbox's call), then the oldest pairing request not answered or put
+  off here (`pairing_quiet`), one at a time, under the same conditions
+  (no other modal, no prompt, keys not going to a terminal or a text
+  input). One that opens by itself drops every key but `esc` for
+  `ANSWER_GUARD`, so a keystroke typed for something else never lands in
+  the field. A request gone from the list closes its modal with a status
+  line, unless it was being checked (the answer says what happened).
+- **One answer at a time.** A request whose answer is out
+  (`pairing_in_flight`, apart from the modal) reopens showing
+  `checking…` and takes only `esc`, and `d` on its row says it is
+  already being answered: no second `webPairing.decide` goes out for it.
+- **A lost daemon.** The worker's lost connection doesn't empty the
+  pairing list (it does the others); the event loop's
+  `DaemonUpdate::Down` does, through `App::pairings_lost`: the modal
+  closes without a status line, answers in flight are forgotten, and
+  the put-off requests stay put off, so after the reconnect they don't
+  open by themselves. Permission requests don't get this: a lost
+  connection empties their list, which drops `access_quiet` too.
+- **`:pair`**, or `enter` on a request row, opens the oldest pending
+  request, put off or not, unguarded; with none, a status line.
 
 Limitations: [status.md](../../status.md#dashboard)

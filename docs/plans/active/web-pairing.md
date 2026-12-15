@@ -1,6 +1,6 @@
 # Web pairing: the daemon serves the web dashboard, devices pair by a code
 
-Status: agreed; step 1 done (devices and pairing in the daemon, the CLI, the Node server pairing through them), step 2 next.
+Status: agreed; step 1 done (devices and pairing in the daemon, the CLI, the Node server pairing through them), step 2 done (the TUI's Devices tab and pairing modal), step 3 next.
 
 Today the web dashboard ([web](../../architecture/web/overview.md)) is a
 Node server started by hand (`pnpm start`) from a checkout. It lets a

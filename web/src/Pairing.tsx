@@ -42,8 +42,8 @@ export function Pairing({ stale, onPaired }: { stale: boolean; onPaired: () => v
             </p>
             <p class="pair-device">{view.name}</p>
             <p>
-              Approve this device on the computer running devsandbox: run{' '}
-              <code class="mono">devsandbox web approve {view.code}</code>.
+              Approve this device on the computer running devsandbox: type this code in its dashboard{' '}
+              (<code class="mono">:pair</code>) or run <code class="mono">devsandbox web approve {view.code}</code>.
             </p>
             {view.note && <p class="detail">{view.note}</p>}
           </>

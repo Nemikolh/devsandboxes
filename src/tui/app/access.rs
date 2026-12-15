@@ -71,9 +71,12 @@ impl App {
         {
             return;
         }
-        if let Some(r) = self.access.iter().find(|r| !self.access_quiet.contains(&r.id)).cloned() {
-            self.show_access(&r);
-            self.access_guard = self.clock.map(|now| now + ANSWER_GUARD);
+        match self.access.iter().find(|r| !self.access_quiet.contains(&r.id)).cloned() {
+            Some(r) => {
+                self.show_access(&r);
+                self.access_guard = self.clock.map(|now| now + ANSWER_GUARD);
+            }
+            None => self.open_pairing(),
         }
     }
 

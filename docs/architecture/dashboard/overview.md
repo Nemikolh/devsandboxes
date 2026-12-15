@@ -68,11 +68,11 @@ changed or not, so that age means collection is slow or failing.
   (re)connect. Reconnects on the `Backoff` schedule (at once, then 1 s
   doubling to 30 s). Relays pushes as `DaemonUpdate`s
   (`Snapshot`, `Down`, `InboxChanged`, `InstancesChanged`, `Shown`,
-  `Ports`, `AccessPending`, `WebDevices`, `Pairings`, …; `forwards.status` and `opens.done` lines are `Status`,
+  `Ports`, `AccessPending`, `WebDevices`, `Pairings`, `PairingDecided`, …; `forwards.status` and `opens.done` lines are `Status`,
   `line_update`) and carries the one-shot `Cmd`s: `Fetch` (logs, config,
   inspect), `BuildLog`, `Signal`, `Rename`, `Done`, `Cancel`, `Inbox`
   ops, `ForwardAdd`/`ForwardRm`, `AccessDecide`,
-  `DeviceRevoke`/`DeviceRename`. Disconnected, each answers with a
+  `DeviceRevoke`/`DeviceRename`, `PairingDecide`. Disconnected, each answers with a
   "needs devsandbox serve" line.
 - **Poll worker** (`PollWorker`): `instances.procs` on a connection of its
   own, so a slow `docker exec` never delays notifications; at most one

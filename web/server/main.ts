@@ -74,7 +74,7 @@ function printAddress(): void {
     console.log(`devsandbox web: ${local} on this machine, ${lan} on your network`);
     console.log(`\n${terminalQr(lan)}\n`);
   }
-  console.log('A new browser shows a code: approve it with `devsandbox web approve <code>`.');
+  console.log('A new browser shows a code: approve it in the devsandbox dashboard (:pair) or with `devsandbox web approve <code>`.');
   if (process.stdin.isTTY && lan !== null) console.log('(press Enter to print the QR code again)');
 }
 

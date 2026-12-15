@@ -25,8 +25,8 @@ export function PairPhone({ onClose }: { onClose: () => void }) {
           <>
             <div class="qr" dangerouslySetInnerHTML={{ __html: renderSVG(url, { border: 2 }) }} />
             <p class="detail">
-              Scan it on the same network. The phone shows a code: approve it with{' '}
-              <code class="mono">{'devsandbox web approve <code>'}</code>.
+              Scan it on the same network. The phone shows a code: type it in devsandbox's dashboard{' '}
+              (<code class="mono">:pair</code>) or run <code class="mono">{'devsandbox web approve <code>'}</code>.
             </p>
             <code class="pair-url">{url}</code>
           </>

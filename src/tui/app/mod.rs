@@ -42,7 +42,7 @@ pub use inbox::{
 };
 pub use forms::{form_lines, form_title, forms_offset, pinned_forms, FormSpot};
 pub use actions::{PendingDone, VerbEnd, not_yet_code};
-pub use devices::DeviceRow;
+pub use devices::{DeviceRow, PairingAnswer, PairingModal, PairingOutcome, CODE_LEN};
 pub use thread_actions::GuardRefusal;
 pub use identity::{IdentityOn, IdentityReq};
 pub use procs::{PendingSessionRm, PendingSignal, Signal};
@@ -161,6 +161,10 @@ pub struct App {
     pub web_devices: Vec<crate::serve::api::WebDevice>,
     pub pairings: Vec<crate::serve::api::PairingRequest>,
     pending_device_revoke: Option<(String, String)>,
+    pairing_quiet: BTreeSet<String>,
+    pairing_guard: Option<std::time::Instant>,
+    pairing_in_flight: BTreeSet<String>,
+    pending_pairing: Option<(String, String, PairingAnswer)>,
     pub inbox: InboxView,
     pub pending_inbox: Vec<crate::inbox::Op>,
     pub pending_open: Option<String>,
@@ -234,6 +238,10 @@ impl App {
             web_devices: Vec::new(),
             pairings: Vec::new(),
             pending_device_revoke: None,
+            pairing_quiet: BTreeSet::new(),
+            pairing_guard: None,
+            pairing_in_flight: BTreeSet::new(),
+            pending_pairing: None,
             inbox: InboxView::default(),
             pending_inbox: Vec::new(),
             pending_open: None,
@@ -450,6 +458,7 @@ impl App {
             KeyCode::Char(' ') if self.tab == Tab::Instances => self.tree_toggle(),
             KeyCode::Left if self.tab == Tab::Instances => self.tree_collapse(),
             KeyCode::Enter if self.tab == Tab::Inbox => self.focus_inbox_thread(),
+            KeyCode::Enter if self.tab == Tab::Devices => self.pair_selected_request(),
             KeyCode::Char('r' | 'i') if self.tab == Tab::Inbox => self.focus_inbox_input(),
             KeyCode::Left if self.tab == Tab::Inbox => self.step_inbox_view(-1),
             KeyCode::Right if self.tab == Tab::Inbox => self.step_inbox_view(1),

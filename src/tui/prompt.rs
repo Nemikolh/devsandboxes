@@ -35,6 +35,7 @@ pub enum PromptAction {
     ServiceRebuild { name: String },
     Port { instance: String, service: Option<String>, address: Option<String>, spec: String },
     Access,
+    Pair,
     DeviceRename { id: String, name: String },
 }
 
@@ -377,6 +378,7 @@ fn parse_line(line: &str) -> Result<PromptAction, String> {
             })
         }
         "access" => Ok(PromptAction::Access),
+        "pair" => Ok(PromptAction::Pair),
         "device-rename" => Ok(PromptAction::DeviceRename { id: args.positionals.remove(0), name: args.trailing.join(" ") }),
         other => unreachable!("spec `{other}` has no PromptAction mapping"),
     }

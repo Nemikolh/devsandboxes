@@ -25,7 +25,7 @@ use tui_term::widget::{Cursor, PseudoTerminal};
 
 use super::app::{
     chip, form_lines, form_title, forms_offset, pane_feed, pane_header, pinned_forms, short_age, title_of, App,
-    BuildLogModal, ConfigView, ConfirmModal, DeviceRow, Extract, Focus, FormSpot, HeaderRow, HelpModal, InboxFocus, Modal, PaneLine, Pane, PortRow, Side, Tab,
+    BuildLogModal, ConfigView, ConfirmModal, DeviceRow, Extract, Focus, PairingModal, CODE_LEN, FormSpot, HeaderRow, HelpModal, InboxFocus, Modal, PaneLine, Pane, PortRow, Side, Tab,
     TextModal, Thread, Tone, View,
 };
 use super::settings::SETTINGS;
@@ -74,6 +74,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Modal::Logs(view) => draw_text_modal(frame, app, view),
         Modal::BuildLog(view) => draw_build_log_modal(frame, app, view),
         Modal::Confirm(view) => draw_confirm_modal(frame, view),
+        Modal::Pairing(view) => draw_pairing_modal(frame, view),
     }
 
     let extract = app.take_extract_request();
@@ -2302,6 +2303,8 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         Modal::Logs(_) => "↑↓ scroll · pgup/pgdn · g/G · esc close".to_string(),
         Modal::BuildLog(_) => "↑↓ scroll · pgup/pgdn · g/G (G follows) · esc close".to_string(),
         Modal::Confirm(ref view) => view.keys_hint().to_string(),
+        Modal::Pairing(ref view) if view.checking => "checking… · esc later".to_string(),
+        Modal::Pairing(_) => "enter pair · d deny · esc later".to_string(),
         Modal::None => match app.tab {
             Tab::Instances if app.on_proc_row() => {
                 if app.on_session_row() {
@@ -2327,7 +2330,10 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
                 "q quit · tab switch · ↑↓ select · d stop forward · : port … · ? help".to_string()
             }
             Tab::Machines => "q quit · tab switch · ↑↓ select · a agent on/off · : cmd · ? help".to_string(),
-            Tab::Devices => "q quit · tab switch · ↑↓ select · r rename · d revoke · : cmd · ? help".to_string(),
+            Tab::Devices => {
+                "q quit · tab switch · ↑↓ select · enter pair (request) · r rename · d revoke/deny · : cmd · ? help"
+                    .to_string()
+            }
             Tab::Inbox => match app.inbox.focus {
                 InboxFocus::List => {
                     "q quit · tab switch · ↑↓ select · ←→ view · enter thread · r reply · d dismiss/done · u reopen · D clear notify · o vscode · t term · l logs · p forward · ? help"
@@ -2538,6 +2544,55 @@ fn draw_confirm_modal(frame: &mut Frame, view: &ConfirmModal) {
     lines.extend(view.body.iter().map(|l| Line::from(l.clone()).style(Style::default().fg(Color::Yellow))));
     lines.push(choices);
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn pairing_field(digits: &str) -> String {
+    let mut cells: Vec<char> = digits.chars().chain(std::iter::repeat('_')).take(CODE_LEN).collect();
+    cells.insert(CODE_LEN / 2, ' ');
+    cells.into_iter().collect()
+}
+
+fn draw_pairing_modal(frame: &mut Frame, view: &PairingModal) {
+    let full = frame.area();
+    let ask = format!("{} ({}) asks to use the web dashboard.", view.name, view.address);
+    let type_it = "Type the code it shows.";
+    let keys = "[enter] pair  [d] deny  [esc] later";
+    let widest = [cols(&ask), type_it.len(), keys.len()].into_iter().max().unwrap_or(0);
+    let width = (widest.min(u16::MAX as usize) as u16).saturating_add(6).max(24).min(full.width);
+    let height = 9.min(full.height);
+    let area = Rect {
+        x: full.x + (full.width - width) / 2,
+        y: full.y + (full.height - height) / 2,
+        width,
+        height,
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(" Pair a device ");
+    let field = pairing_field(&view.digits);
+    let note = match (&view.error, view.checking) {
+        (_, true) => Line::from("checking…").style(Style::default().add_modifier(Modifier::DIM)),
+        (Some(why), false) => Line::from(why.clone()).style(Style::default().fg(Color::Red)),
+        (None, false) => Line::from(""),
+    };
+    let lines = vec![
+        Line::from(ask),
+        Line::from(type_it),
+        Line::from(""),
+        Line::from(Span::styled(field.clone(), Style::default().add_modifier(Modifier::BOLD))),
+        note,
+        Line::from(""),
+        Line::from(keys).style(Style::default().add_modifier(Modifier::DIM)),
+    ];
+    frame.render_widget(ratatui::widgets::Clear, area);
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center).block(block), area);
+    let inner = Block::bordered().inner(area);
+    if !view.checking && view.digits.len() < CODE_LEN && inner.height > 3 && inner.width > 0 {
+        let left = inner.x + inner.width.saturating_sub(cols(&field) as u16) / 2;
+        let at = view.digits.len() + usize::from(view.digits.len() >= CODE_LEN / 2);
+        frame.set_cursor_position((left + at as u16, inner.y + 3));
+    }
 }
 
 fn help_layout(area: Rect) -> (Rect, Rect) {
@@ -3377,6 +3432,10 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         app.set_web_devices(vec![WebDevice { id: "D-1".into(), name: "Mac · Firefox".into(), paired: now - 3 * 3600, last_seen: now - 120 }]);
         app.set_pairings(vec![PairingRequest { id: "P-1".into(), name: "iPhone · Safari".into(), address: "10.0.0.2".into(), age: 5 }]);
+        let with_modal = render(&app, 160, 20);
+        assert!(with_modal.contains("Pair a device") && with_modal.contains("iPhone · Safari (10.0.0.2) asks to use the web dashboard."), "{with_modal}");
+        assert!(with_modal.contains("___ ___") && with_modal.contains("Type the code it shows."), "{with_modal}");
+        app.modal = Modal::None;
         let screen = render(&app, 160, 20);
         let request = screen.lines().find(|l| l.contains("iPhone · Safari")).unwrap();
         assert!(request.contains("10.0.0.2") && request.contains("asking to pair") && request.contains("opened now"), "{screen}");
@@ -3384,7 +3443,14 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert!(device.contains("D-1") && device.contains(" 3h ") && device.contains(" 2m"), "{screen}");
         assert!(screen.find("iPhone").unwrap() < screen.find("Mac · Firefox").unwrap(), "{screen}");
         let bar = screen.lines().next().unwrap();
-        assert!(bar.contains("Devices") && bar.contains("1 device asking to pair (Devices tab)"), "{bar}");
+        assert!(bar.contains("Devices") && bar.contains("1 device asking to pair (:pair)"), "{bar}");
+    }
+
+    #[test]
+    fn the_pairing_field_groups_its_digits_by_three() {
+        assert_eq!(pairing_field(""), "___ ___");
+        assert_eq!(pairing_field("4829"), "482 9__");
+        assert_eq!(pairing_field("482913"), "482 913");
     }
 
     fn running() -> ContainerStatus {

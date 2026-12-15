@@ -45,7 +45,7 @@ page.
 
 Every browser is a device of the daemon's. A new one opens the plain
 address and shows a 6-digit code; it is let in once someone types that
-code on this machine (`devsandbox web approve <code>`). The browser then holds its own device token, as a
+code on this machine (the dashboard's pairing modal, or `devsandbox web approve <code>`). The browser then holds its own device token, as a
 cookie, until that device is revoked.
 
 - Why: no secret is ever in a URL, a QR code or terminal scrollback, so

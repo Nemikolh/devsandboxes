@@ -289,7 +289,8 @@ devices ([devices](devices.md)):
 - **The pairing page.** The page asks `/api/me` first: a device gets the
   dashboard, any other browser `Pairing`, which runs `pair`: it opens a
   request, shows its code large (`formatCode`: `482 913`) with the
-  device's name and how to approve it (`devsandbox web approve <code>`),
+  device's name and how to approve it (the dashboard's `:pair`, or
+  `devsandbox web approve <code>`),
   and waits again until the request ends. Leaving the page aborts the
   wait in flight and the loop.
   `approved` loads the dashboard; `denied` says so, with "Try again";

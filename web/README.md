@@ -38,7 +38,8 @@ on `node-pty`'s helper (`scripts/node-pty-helper.ts`); a spawn failing
 with `posix_spawnp failed` means that didn't run.
 
 Every browser pairs, this machine's included: a new one shows a 6-digit
-code, which you approve with `devsandbox web approve <code>`. A paired browser stays paired across restarts,
+code, which you approve by typing it in the devsandbox dashboard (`:pair`, or
+the modal that opens by itself) or with `devsandbox web approve <code>`. A paired browser stays paired across restarts,
 until you revoke it (`devsandbox web devices`, `rename`, `revoke`). For a
 phone on the same network, scan the QR code of the address `pnpm start`
 prints (Enter prints it again), or the one "Pair a phone" shows in the
