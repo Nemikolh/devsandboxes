@@ -77,6 +77,7 @@ User-facing docs live in `site/` (and the config reference in
   [snapshot and json](architecture/dashboard/snapshot-and-json.md)
 - **Web dashboard**: [overview](architecture/web/overview.md),
   [devices](architecture/web/devices.md),
+  [server](architecture/web/server.md),
   [decisions](architecture/web/decisions.md)
 - **CLI prompts**: [architecture/cli-prompts.md](architecture/cli-prompts.md)
 - **Reference**: [daemon API](reference/api.md),

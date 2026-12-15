@@ -44,6 +44,8 @@ mod style;
 mod updates;
 #[cfg(unix)]
 mod web_devices;
+#[cfg(unix)]
+mod web_server;
 mod worker_policy;
 #[cfg(test)]
 mod test_support;

@@ -20,6 +20,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
 # The fleet link's transfers check their body's hash (`serve::fleet::transfer`).
 sha2 = "0.11"
+# The WebSocket handshake's `Sec-WebSocket-Accept` (`web_server::ws`).
+sha1 = "0.11"
 # Fleet member keys: sign/verify (`serve::fleet::identity`).
 ed25519-dalek = "3.0.0"
 # A new member key's seed from the OS RNG (`serve::fleet::identity`), rather than `rand`.

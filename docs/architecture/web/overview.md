@@ -6,7 +6,8 @@ rebuilds an instance, and opens a terminal in a running one (a login
 shell, or zidane's TUI). Read this before changing `web/`, or a daemon
 method or notification it uses. Its rules, with why and what was
 rejected: [decisions](decisions.md). The daemon's paired devices and
-pairing requests: [devices](devices.md).
+pairing requests: [devices](devices.md). The Rust HTTP and WebSocket
+pieces `serve-web` is built on: [server](server.md).
 
 Code: `web/server/main.ts` (flags, binary, the printed addresses and QR,
 wiring), `web/server/daemon.ts` (`Watcher`, `merge`, `using`),
