@@ -146,6 +146,21 @@ both its stdout and stderr take it) and sets `DEVSANDBOX_FORCE_COLOR` or
   too).
 - Code: `style::Style`, `style::Role`, `render::table`
 
+## Prompt keys
+
+CLI prompts (`src/ask/`) move with the arrows only, keep hotkeys only on
+lists of at most `select::HOTKEYS` (3) choices, and let a list of more
+than `filter::LONG` (5) take typed characters as a filter.
+
+- Why: letters must mean one thing per list. On a long list a stray
+  letter picking an answer is too easy, and the filter needs every
+  letter; `j`/`k` would be a third meaning, and dropping them on long
+  lists only would make navigation differ between lists.
+- Rejected: `j`/`k` outside filtered lists (inconsistent); skipping the
+  filter on lists that have hotkeys (the long lists that need it would
+  lose it to one keyed choice).
+- Code: `ask::select::keyed`, `ask::filter::Filter`
+
 ## Missing names
 
 A verb that acts on one instance (`rebuild`, `start`, `stop`, `rm`,

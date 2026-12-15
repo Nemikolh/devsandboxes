@@ -1,9 +1,11 @@
 //! A checklist: any number of answers checked with Space, confirmed with
-//! Enter. Moves like `Select`, but a hotkey toggles its choice instead of
-//! answering; nothing checked is an answer, not a cancel.
+//! Enter. Moves and filters like `Select`, but a hotkey toggles its choice
+//! instead of answering; nothing checked is an answer, not a cancel, and a
+//! choice the filter hides stays checked.
 
 use super::Key;
-use super::select::{Choice, choice_text, question_line};
+use super::filter::Filter;
+use super::select::{Choice, choice_text, hotkey_index, keyed, question_line};
 use crate::style::Style;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,12 +21,15 @@ pub struct Multi {
     choices: Vec<Choice>,
     checked: Vec<bool>,
     cursor: usize,
+    filter: Filter,
 }
 
 impl Multi {
     pub fn new(question: impl Into<String>, choices: Vec<Choice>, checked: &[bool]) -> Multi {
+        let choices = keyed(choices);
         let checked = (0..choices.len()).map(|i| checked.get(i).copied().unwrap_or(false)).collect();
-        Multi { question: question.into(), choices, checked, cursor: 0 }
+        let filter = Filter::new(choices.len());
+        Multi { question: question.into(), choices, checked, cursor: 0, filter }
     }
 
     pub fn question(&self) -> &str {
@@ -39,13 +44,12 @@ impl Multi {
         &self.checked
     }
 
-    pub fn cursor(&self) -> usize {
-        self.cursor
+    pub fn filter(&self) -> &Filter {
+        &self.filter
     }
 
-    fn hotkey_index(&self, c: char) -> Option<usize> {
-        let c = c.to_ascii_lowercase();
-        self.choices.iter().position(|choice| choice.key.map(|k| k.to_ascii_lowercase()) == Some(c))
+    pub fn row(&self) -> Option<usize> {
+        self.filter.shown(&self.choices).iter().position(|&i| i == self.cursor)
     }
 
     fn toggle(&mut self, i: usize) {
@@ -55,21 +59,16 @@ impl Multi {
     }
 
     pub fn key(&mut self, key: Key) -> Outcome {
-        let claimed = |c| matches!(key, Key::Char(k) if k == c) && self.hotkey_index(c).is_none();
-        if key == Key::Up || claimed('k') {
-            self.cursor = self.cursor.saturating_sub(1);
-            return Outcome::Pending;
-        }
-        if key == Key::Down || claimed('j') {
-            self.cursor = (self.cursor + 1).min(self.choices.len().saturating_sub(1));
-            return Outcome::Pending;
-        }
         match key {
-            Key::Esc | Key::CtrlC => return Outcome::Cancelled,
+            Key::CtrlC => return Outcome::Cancelled,
+            Key::Space if self.row().is_some() => self.toggle(self.cursor),
+            Key::Space => {}
+            _ if self.filter.take(key) => self.cursor = self.filter.kept(&self.choices, self.cursor),
+            Key::Up | Key::Down => self.cursor = self.filter.moved(&self.choices, self.cursor, key == Key::Down),
+            Key::Esc => return Outcome::Cancelled,
             Key::Enter => return Outcome::Done(checked_indexes(&self.checked)),
-            Key::Space => self.toggle(self.cursor),
             Key::Char(c) => {
-                if let Some(i) = self.hotkey_index(c) {
+                if let Some(i) = hotkey_index(&self.choices, c) {
                     self.toggle(i);
                 }
             }
@@ -80,10 +79,14 @@ impl Multi {
 
     pub fn lines(&self, style: Style) -> Vec<String> {
         let mut lines = vec![question_line(&self.question, style)];
-        for (i, choice) in self.choices.iter().enumerate() {
+        let shown = self.filter.shown(&self.choices);
+        for &i in &shown {
             let at = i == self.cursor;
             let gutter = if at { style.accent("❯") } else { " ".to_string() };
-            lines.push(format!("{gutter} {} {}", mark(self.checked[i], style), choice_text(choice, style, at)));
+            lines.push(format!("{gutter} {} {}", mark(self.checked[i], style), choice_text(&self.choices[i], style, at)));
+        }
+        if shown.is_empty() && self.filter.is_on() {
+            lines.push(format!("  {}", style.dim("no matches")));
         }
         lines
     }
@@ -101,6 +104,12 @@ fn mark(on: bool, style: Style) -> String {
 mod tests {
     use super::*;
 
+    impl Multi {
+        fn cursor(&self) -> usize {
+            self.cursor
+        }
+    }
+
     fn multi() -> Multi {
         Multi::new(
             "Lend?",
@@ -116,16 +125,45 @@ mod tests {
     }
 
     #[test]
-    fn arrows_and_jk_move_clamped() {
+    fn arrows_move_clamped_and_jk_do_not() {
         let mut m = multi();
         assert_eq!(m.key(Key::Up), Outcome::Pending);
         assert_eq!(m.cursor(), 0);
         m.key(Key::Char('j'));
+        assert_eq!(m.cursor(), 0);
+        m.key(Key::Down);
         m.key(Key::Down);
         m.key(Key::Down);
         assert_eq!(m.cursor(), 2);
-        m.key(Key::Char('k'));
+        m.key(Key::Up);
         assert_eq!(m.cursor(), 1);
+    }
+
+    fn long() -> Multi {
+        let names = ["docker", "ssh", "gpus", "inbox", "publish", "host-network"];
+        Multi::new("Lend?", names.map(Choice::new).to_vec(), &[false, false, true])
+    }
+
+    #[test]
+    fn typing_filters_a_long_list_and_hidden_choices_stay_checked() {
+        let mut m = long();
+        m.key(Key::Char('s'));
+        m.key(Key::Char('h'));
+        assert_eq!(m.lines(Style::plain()), ["? Lend?", "❯ ◯ ssh", "  ◯ publish"]);
+        m.key(Key::Down);
+        m.key(Key::Space);
+        assert_eq!(m.key(Key::Enter), Outcome::Done(vec![2, 4]));
+    }
+
+    #[test]
+    fn space_with_no_matches_toggles_nothing_and_esc_clears_first() {
+        let mut m = long();
+        m.key(Key::Char('z'));
+        m.key(Key::Space);
+        assert_eq!(m.lines(Style::plain())[1..], ["  no matches"]);
+        assert_eq!(m.key(Key::Esc), Outcome::Pending);
+        assert_eq!(m.checked(), [false, false, true, false, false, false]);
+        assert_eq!(m.key(Key::Esc), Outcome::Cancelled);
     }
 
     #[test]
@@ -153,15 +191,6 @@ mod tests {
         assert_eq!(m.checked(), [false, false, false]);
         assert_eq!(m.cursor(), 0);
         assert_eq!(m.key(Key::Char('x')), Outcome::Pending);
-    }
-
-    #[test]
-    fn a_hotkey_beats_jk_navigation() {
-        let mut m = Multi::new("q", vec![Choice::new("a"), Choice::new("keep").hotkey('k')], &[]);
-        m.key(Key::Down);
-        m.key(Key::Char('k'));
-        assert_eq!(m.cursor(), 1);
-        assert_eq!(m.checked(), [false, true]);
     }
 
     #[test]

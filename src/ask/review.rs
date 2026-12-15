@@ -38,15 +38,15 @@ impl Review {
             _ => {}
         }
         if self.tree_focus {
-            if matches!(key, Key::Down | Key::Char('j')) && self.fold.at_last() {
+            if key == Key::Down && self.fold.at_last() {
                 self.tree_focus = false;
-                self.select.set_cursor(0);
+                self.select.focus_first();
             } else {
                 self.fold.key(key);
             }
             return Outcome::Pending;
         }
-        if self.select.cursor() == 0 && self.select.is_up(key) && !self.fold.is_empty() {
+        if key == Key::Up && self.select.at_top() && !self.fold.is_empty() {
             self.tree_focus = true;
             self.fold.focus_last();
             return Outcome::Pending;

@@ -108,8 +108,8 @@ impl Fold {
         let visible = self.visible();
         let Some(path) = visible.get(self.cursor).cloned() else { return };
         match key {
-            Key::Up | Key::Char('k') => self.cursor = self.cursor.saturating_sub(1),
-            Key::Down | Key::Char('j') => {
+            Key::Up => self.cursor = self.cursor.saturating_sub(1),
+            Key::Down => {
                 if self.cursor + 1 < visible.len() {
                     self.cursor += 1;
                 }

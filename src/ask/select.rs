@@ -1,11 +1,16 @@
 //! A list of answers, one picked with the arrows, a hotkey or Enter. The
 //! cursor clamps at both ends rather than wrapping: a held arrow never lands
 //! on the answer at the other end, and `Review` needs "up on the first
-//! choice" to mean leaving the list. `k`/`j` move unless a choice claims them
-//! as its hotkey.
+//! choice" to mean leaving the list. Only lists of at most `HOTKEYS` choices
+//! keep their hotkeys: in a longer one a stray letter picking an answer is
+//! too easy, and letters belong to its `Filter`. The cursor is a choice's
+//! index, never a row, so a pick survives filtering.
 
 use super::Key;
+use super::filter::Filter;
 use crate::style::Style;
+
+pub const HOTKEYS: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -37,17 +42,27 @@ pub enum Outcome {
     Cancelled,
 }
 
+pub(super) fn keyed(choices: Vec<Choice>) -> Vec<Choice> {
+    if choices.len() <= HOTKEYS {
+        return choices;
+    }
+    choices.into_iter().map(|choice| Choice { key: None, ..choice }).collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct Select {
     question: String,
     choices: Vec<Choice>,
     cursor: usize,
+    filter: Filter,
 }
 
 impl Select {
     pub fn new(question: impl Into<String>, choices: Vec<Choice>, default: usize) -> Select {
+        let choices = keyed(choices);
         let cursor = default.min(choices.len().saturating_sub(1));
-        Select { question: question.into(), choices, cursor }
+        let filter = Filter::new(choices.len());
+        Select { question: question.into(), choices, cursor, filter }
     }
 
     pub fn question(&self) -> &str {
@@ -62,52 +77,64 @@ impl Select {
         self.cursor
     }
 
-    pub(super) fn set_cursor(&mut self, cursor: usize) {
-        self.cursor = cursor.min(self.choices.len().saturating_sub(1));
+    pub fn filter(&self) -> &Filter {
+        &self.filter
     }
 
-    fn hotkey_index(&self, c: char) -> Option<usize> {
-        let c = c.to_ascii_lowercase();
-        self.choices.iter().position(|choice| choice.key.map(|k| k.to_ascii_lowercase()) == Some(c))
+    pub fn row(&self) -> Option<usize> {
+        self.filter.shown(&self.choices).iter().position(|&i| i == self.cursor)
     }
 
-    pub(super) fn is_up(&self, key: Key) -> bool {
-        key == Key::Up || (key == Key::Char('k') && self.hotkey_index('k').is_none())
+    pub(super) fn at_top(&self) -> bool {
+        self.row() == Some(0)
     }
 
-    fn is_down(&self, key: Key) -> bool {
-        key == Key::Down || (key == Key::Char('j') && self.hotkey_index('j').is_none())
+    pub(super) fn focus_first(&mut self) {
+        if let Some(&first) = self.filter.shown(&self.choices).first() {
+            self.cursor = first;
+        }
     }
 
     pub fn key(&mut self, key: Key) -> Outcome {
-        if self.is_up(key) {
-            self.cursor = self.cursor.saturating_sub(1);
-            return Outcome::Pending;
+        if key == Key::CtrlC {
+            return Outcome::Cancelled;
         }
-        if self.is_down(key) {
-            self.set_cursor(self.cursor + 1);
+        if self.filter.take(key) {
+            self.cursor = self.filter.kept(&self.choices, self.cursor);
             return Outcome::Pending;
         }
         match key {
-            Key::Esc | Key::CtrlC => Outcome::Cancelled,
-            Key::Enter if self.choices.is_empty() => Outcome::Cancelled,
-            Key::Enter => Outcome::Picked(self.cursor),
-            Key::Char(c) => self.hotkey_index(c).map_or(Outcome::Pending, Outcome::Picked),
-            _ => Outcome::Pending,
+            Key::Up | Key::Down => self.cursor = self.filter.moved(&self.choices, self.cursor, key == Key::Down),
+            Key::Esc => return Outcome::Cancelled,
+            Key::Enter if self.choices.is_empty() => return Outcome::Cancelled,
+            Key::Enter if self.row().is_some() => return Outcome::Picked(self.cursor),
+            Key::Char(c) => return hotkey_index(&self.choices, c).map_or(Outcome::Pending, Outcome::Picked),
+            _ => {}
         }
+        Outcome::Pending
     }
 
     pub fn lines(&self, style: Style, focused: bool) -> Vec<String> {
         let mut lines = vec![question_line(&self.question, style)];
-        for (i, choice) in self.choices.iter().enumerate() {
+        let shown = self.filter.shown(&self.choices);
+        for &i in &shown {
+            let choice = &self.choices[i];
             lines.push(if focused && i == self.cursor {
                 format!("{} {}", style.accent("❯"), choice_text(choice, style, true))
             } else {
                 format!("  {}", choice_text(choice, style, false))
             });
         }
+        if shown.is_empty() && self.filter.is_on() {
+            lines.push(format!("  {}", style.dim("no matches")));
+        }
         lines
     }
+}
+
+pub(super) fn hotkey_index(choices: &[Choice], c: char) -> Option<usize> {
+    let c = c.to_ascii_lowercase();
+    choices.iter().position(|choice| choice.key.map(|k| k.to_ascii_lowercase()) == Some(c))
 }
 
 pub(super) fn question_line(question: &str, style: Style) -> String {
@@ -143,17 +170,67 @@ mod tests {
         assert_eq!(Select::new("q", vec![Choice::new("x")], 5).cursor(), 0);
     }
 
+    fn long() -> Select {
+        let names = ["web", "api", "worker", "db", "cache", "queue"];
+        Select::new("Which?", names.map(|n| Choice::new(n).hotkey('w')).to_vec(), 1)
+    }
+
+    fn typed(s: &mut Select, text: &str) {
+        for c in text.chars() {
+            s.key(Key::Char(c));
+        }
+    }
+
     #[test]
-    fn arrows_and_jk_move_clamped() {
+    fn arrows_move_clamped_and_jk_do_not() {
         let mut s = approve();
         assert_eq!(s.key(Key::Down), Outcome::Pending);
         assert_eq!(s.cursor(), 1);
         s.key(Key::Up);
-        assert_eq!(s.cursor(), 0);
-        s.key(Key::Char('k'));
+        s.key(Key::Up);
         assert_eq!(s.cursor(), 0);
         s.key(Key::Char('j'));
-        assert_eq!(s.cursor(), 1);
+        assert_eq!(s.cursor(), 0);
+    }
+
+    #[test]
+    fn more_than_three_choices_drop_their_hotkeys() {
+        let four = ["a", "b", "c", "d"].map(|n| Choice::new(n).hotkey(n.chars().next().unwrap())).to_vec();
+        let mut s = Select::new("q", four, 0);
+        assert!(s.choices().iter().all(|c| c.key.is_none()));
+        assert_eq!(s.key(Key::Char('b')), Outcome::Pending);
+        assert_eq!(s.lines(Style::plain(), true)[1], "❯ a");
+    }
+
+    #[test]
+    fn typing_filters_a_long_list_and_picks_by_original_index() {
+        let mut s = long();
+        typed(&mut s, "W");
+        assert_eq!(s.lines(Style::plain(), true), ["? Which?", "❯ web", "  worker"]);
+        s.key(Key::Down);
+        assert_eq!(s.key(Key::Enter), Outcome::Picked(2));
+    }
+
+    #[test]
+    fn no_matches_never_answers_and_esc_clears_before_cancelling() {
+        let mut s = long();
+        typed(&mut s, "zz");
+        assert_eq!(s.lines(Style::plain(), true)[1..], ["  no matches"]);
+        assert_eq!(s.key(Key::Enter), Outcome::Pending);
+        assert_eq!(s.key(Key::Esc), Outcome::Pending);
+        assert_eq!(s.lines(Style::plain(), true).len(), 7);
+        assert_eq!(s.key(Key::Enter), Outcome::Picked(1));
+        assert_eq!(s.key(Key::Esc), Outcome::Cancelled);
+    }
+
+    #[test]
+    fn backspace_widens_the_filter_and_the_cursor_stays_put() {
+        let mut s = long();
+        typed(&mut s, "wo");
+        assert_eq!(s.cursor(), 2);
+        s.key(Key::Backspace);
+        assert_eq!(s.cursor(), 2);
+        assert_eq!(s.row(), Some(1));
     }
 
     #[test]
@@ -163,13 +240,6 @@ mod tests {
         assert_eq!(s.key(Key::Char('a')), Outcome::Picked(0));
         assert_eq!(s.key(Key::Char('A')), Outcome::Picked(0));
         assert_eq!(s.key(Key::Char('x')), Outcome::Pending);
-    }
-
-    #[test]
-    fn a_hotkey_beats_jk_navigation() {
-        let mut s = Select::new("q", vec![Choice::new("keep").hotkey('k'), Choice::new("drop")], 1);
-        assert_eq!(s.key(Key::Char('k')), Outcome::Picked(0));
-        assert_eq!(s.cursor(), 1);
     }
 
     #[test]

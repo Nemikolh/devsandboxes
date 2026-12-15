@@ -7,6 +7,7 @@
 //! roots collapsed above it. `Raw` restores the terminal on drop, `?` errors
 //! and panics included, and an answered widget is erased before returning.
 
+pub mod filter;
 pub mod fold;
 pub mod multi;
 pub mod review;
@@ -34,6 +35,7 @@ pub enum Key {
     Right,
     Enter,
     Space,
+    Backspace,
     Tab,
     Esc,
     CtrlC,
@@ -71,9 +73,7 @@ impl Widget for Select {
     }
 
     fn frame(&self, style: Style) -> Frame {
-        let mut body = self.lines(style, true);
-        body.push(style.dim("↑↓ move · enter pick · esc cancel"));
-        Frame { body, foot: Vec::new(), focus: Some(1 + self.cursor()) }
+        list_frame(self.lines(style, true), self.filter(), self.row(), "enter pick", style)
     }
 }
 
@@ -97,10 +97,18 @@ impl Widget for Multi {
     }
 
     fn frame(&self, style: Style) -> Frame {
-        let mut body = self.lines(style);
-        body.push(style.dim("↑↓ move · space toggle · enter done · esc cancel"));
-        Frame { body, foot: Vec::new(), focus: Some(1 + self.cursor()) }
+        list_frame(self.lines(style), self.filter(), self.row(), "space toggle · enter done", style)
     }
+}
+
+fn list_frame(mut body: Vec<String>, filter: &filter::Filter, row: Option<usize>, keys: &str, style: Style) -> Frame {
+    let focus = row.map(|row| 1 + row);
+    if !filter.is_on() {
+        body.push(style.dim(&format!("↑↓ move · {keys} · esc cancel")));
+        return Frame { body, foot: Vec::new(), focus };
+    }
+    let help = style.dim(&format!("↑↓ move · {keys} · {}", filter.esc_help()));
+    Frame { body, foot: vec![filter.line(style), help], focus }
 }
 
 pub fn select(question: &str, choices: &[Choice], default: usize) -> Result<Answer> {
@@ -302,6 +310,7 @@ fn key_of(ev: &KeyEvent) -> Option<Key> {
         KeyCode::Enter => Key::Enter,
         KeyCode::Tab | KeyCode::BackTab => Key::Tab,
         KeyCode::Esc => Key::Esc,
+        KeyCode::Backspace => Key::Backspace,
         KeyCode::Char(' ') => Key::Space,
         KeyCode::Char(c) => Key::Char(c),
         _ => return None,
@@ -473,6 +482,22 @@ mod tests {
     }
 
     #[test]
+    fn a_long_list_pins_its_filter_line_and_help_below_the_list() {
+        let choices: Vec<Choice> = (0..6).map(|i| Choice::new(format!("c{i}"))).collect();
+        let mut select = Select::new("q", choices, 2);
+        let frame = Widget::frame(&select, Style::plain());
+        assert_eq!(frame.body.len(), 7);
+        assert_eq!(frame.foot, ["/ type to filter…", "↑↓ move · enter pick · esc cancel"]);
+        assert_eq!(frame.focus, Some(3));
+        Select::key(&mut select, Key::Char('5'));
+        let frame = Widget::frame(&select, Style::plain());
+        assert_eq!(frame.body, ["? q", "❯ c5"]);
+        assert_eq!(frame.foot, ["/ 5▏", "↑↓ move · enter pick · esc clear"]);
+        Select::key(&mut select, Key::Char('x'));
+        assert_eq!(Widget::frame(&select, Style::plain()).focus, None);
+    }
+
+    #[test]
     fn summary_line() {
         assert_eq!(summary("Approve?", Some("Refuse"), Style::plain()), "? Approve? › Refuse");
         assert_eq!(summary("Approve?", None, Style::plain()), "? Approve? › cancelled");
@@ -524,6 +549,7 @@ mod tests {
         assert_eq!(key(KeyCode::Char(' '), KeyModifiers::NONE), Some(Key::Space));
         assert_eq!(key(KeyCode::Char('A'), KeyModifiers::SHIFT), Some(Key::Char('A')));
         assert_eq!(key(KeyCode::BackTab, KeyModifiers::SHIFT), Some(Key::Tab));
+        assert_eq!(key(KeyCode::Backspace, KeyModifiers::NONE), Some(Key::Backspace));
         assert_eq!(key(KeyCode::Home, KeyModifiers::NONE), None);
     }
 }

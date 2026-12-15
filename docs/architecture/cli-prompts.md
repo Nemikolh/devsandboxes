@@ -1,7 +1,7 @@
 # CLI prompts
 
 How the CLI asks a question on a terminal: a list of answers picked with
-the arrows or a hotkey, optionally under a tree of details that folds
+the arrows or a hotkey, filtered by typing when it is long, optionally under a tree of details that folds
 open in place, a checklist of answers to check any number of, or a line
 of text. Read this before adding a prompt or changing how one
 looks.
@@ -10,14 +10,16 @@ Code: `src/ask/mod.rs` (`select`, `review`, `multi`, `line`, `Answer`, `Key`,
 `Frame`, `Widget`, `Raw`, `interactive`, `visible`, `window`, `summary`,
 `checked_labels`, `plain_select`, `parse_plain`, `plain_multi`,
 `parse_plain_multi`), `src/style.rs` (`Style`, `Role`),
-`src/ask/select.rs` (`Select`, `Choice`, `Outcome`),
-`src/ask/multi.rs` (`Multi`, `Outcome`),
+`src/ask/select.rs` (`Select`, `Choice`, `Outcome`, `HOTKEYS`, `keyed`),
+`src/ask/multi.rs` (`Multi`, `Outcome`), `src/ask/filter.rs` (`Filter`,
+`LONG`),
 `src/ask/fold.rs` (`Fold`, `Node`, `PREVIEW`), `src/ask/review.rs`
 (`Review`).
 
 ## Shape
 
-The widgets (`Select`, `Multi`, `Fold`, `Review`) are I/O-free state machines:
+The widgets (`Select`, `Multi`, `Fold`, `Review`, and `Filter` inside
+the first two) are I/O-free state machines:
 `key(Key)` changes the state, `lines(Style, …)` / `frame(Style)` render
 it as strings. `Key` is the module's own key type, so tests drive them
 without crossterm; `key_of` maps crossterm's `KeyEvent` to it. All
@@ -114,17 +116,34 @@ the generic prefixes to it and adds its own (the token URL in bold,
 
 ## Widgets and keys
 
+Only the arrows move, in every widget ([decisions](decisions.md#prompt-keys)).
+A list of more than `HOTKEYS` (3) choices has no hotkeys: `keyed` drops
+them when `Select` or `Multi` is built, so neither the widget nor the
+plain fallback shows or takes them.
+
 `Select` shows `? question` (bold) and one line per `Choice`: the label,
 its hotkey as ` [a]` and its hint, both dim. The cursor's line starts
 with an accent `❯` and a bold label; the others are indented to match.
 There is no left gutter bar.
 
-- ↑/↓ and `k`/`j` move; the cursor clamps at both ends rather than
-  wrapping, so a held arrow never lands on the opposite answer.
-- A choice's hotkey (case-insensitive) picks it at once; a hotkey `k` or
-  `j` wins over navigation.
+- ↑/↓ move; the cursor clamps at both ends rather than wrapping, so a
+  held arrow never lands on the opposite answer.
+- A choice's hotkey (case-insensitive) picks it at once.
 - Enter picks the cursor's choice; Esc and Ctrl-C cancel. Raw mode turns
   Ctrl-C into a key event, not SIGINT.
+
+A `Select` or `Multi` of more than `LONG` (5) choices has a `Filter`:
+every typed character (and Space, in a `Select`) goes to it, Backspace
+removes the last one, and only the choices whose label contains the text
+(case-insensitive) are listed. The frame pins a filter line and the
+key-help line below the list: `/ ` then a dim `type to filter…`
+placeholder, or the text and an accent `▏` caret. The cursor is a
+choice's index, so the answer is always the choice's index in the
+caller's list; when the filter hides the cursor's choice it moves to
+the first one shown. With nothing shown the list reads `no matches`
+(dim) and Enter does nothing. Esc clears a non-empty filter (the help
+line says `esc clear`) and cancels only once it is empty; Ctrl-C always
+cancels.
 
 `Fold` is a tree of `Node`s, each with a label, a `Role`, an optional
 hint (shown dim in parentheses) and children. A collapsed parent shows
@@ -133,7 +152,7 @@ when there are more; an open one shows `▾ label` and every child, two
 spaces deeper per level. Leaves have no glyph. The navigable nodes are
 the roots and the children of open nodes; preview lines are not.
 
-- ↑/↓ and `k`/`j` move; → opens; Space and Enter toggle; ← closes an
+- ↑/↓ move; → opens; Space and Enter toggle; ← closes an
   open node, else moves to its parent.
 
 `Multi` shows `? question` and one line per `Choice`, as `Select`
@@ -142,12 +161,12 @@ does, with a mark between the cursor gutter and the label: an accent
 follows. `checked` sets the first marks; the cursor starts on the
 first choice.
 
-- ↑/↓ and `k`/`j` move, clamped, as in `Select`.
-- Space toggles the cursor's choice; a choice's hotkey
-  (case-insensitive) toggles that choice, and a hotkey `k` or `j` wins
-  over navigation.
-- Enter answers with the checked set, empty included; Esc and Ctrl-C
-  cancel.
+- ↑/↓ move, clamped, as in `Select`.
+- Space toggles the cursor's choice (never typed into the filter); a
+  choice's hotkey (case-insensitive) toggles that choice.
+- Enter answers with the checked set, empty included, choices the filter
+  hides too; Esc and Ctrl-C cancel, Esc after clearing a filter as in
+  `Select`.
 
 `Review` stacks a `Fold` above a `Select` with a dim key-help line
 below. Focus starts on the choices, at the caller's default (the safe
@@ -168,7 +187,8 @@ first drawn line, clear to the end of the screen, then the lines joined
 with `\r\n` and no trailing newline.
 
 A `Frame` is a scrolling `body` (the tree, or a select's whole list)
-and a `foot` (the question and choices) that always shows. When the
+and a `foot` that always shows (a review's question and choices, a
+filtered list's filter and key-help lines). When the
 frame is taller than the terminal, `visible` keeps the foot and a
 window of the body; `window` scrolls just enough to keep the focused
 line in view and leaves the window where it was while focus is in the
