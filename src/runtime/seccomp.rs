@@ -110,9 +110,11 @@ mod tests {
     #[test_utils::docker_test(docker_only)]
     fn allows_unprivileged_userns_with_docker() -> Result<(), &'static str> {
         let image = "alpine:3.20";
-        let pulled = crate::test_support::runtime_cmd().args(["pull", "-q", image]).output().map_err(|_| "cannot run docker")?;
-        if !pulled.status.success() {
-            return Err("cannot pull alpine:3.20");
+        if crate::runtime::backend().image_id(image).ok().flatten().is_none() {
+            let pulled = crate::test_support::runtime_cmd().args(["pull", "-q", image]).output().map_err(|_| "cannot run docker")?;
+            if !pulled.status.success() {
+                return Err("cannot pull alpine:3.20");
+            }
         }
         let dir = std::env::temp_dir().join(format!("devsandbox-seccomp-docker-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

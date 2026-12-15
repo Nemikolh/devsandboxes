@@ -666,7 +666,9 @@ mod tests {
     #[test_utils::docker_test]
     fn image_passwd_and_id_from_alpine() -> Result<(), &'static str> {
         let image = "alpine:3.20";
-        crate::runtime::backend().output_quiet(&["pull", "-q", image]).map_err(|_| "cannot pull alpine:3.20")?;
+        if crate::runtime::backend().image_id(image).ok().flatten().is_none() {
+            crate::runtime::backend().output_quiet(&["pull", "-q", image]).map_err(|_| "cannot pull alpine:3.20")?;
+        }
         let passwd = crate::runtime::backend().image_passwd(image).unwrap().expect("alpine has sh");
         assert_eq!(identity::account(&passwd, "root").map(|a| (a.uid, a.home)), Some((0, "/root".into())));
         let id = crate::runtime::backend().image_id(image).unwrap().expect("an id");
@@ -701,7 +703,9 @@ mod tests {
         let rt = crate::runtime::backend();
         let expected = rt.identity_fast_path().map_err(|_| "no fast path")?.mode.map_err(|_| "fast path ambiguous")?;
         let image = "alpine:3.20";
-        crate::runtime::backend().output_quiet(&["pull", "-q", image]).map_err(|_| "cannot pull alpine:3.20")?;
+        if rt.image_id(image).ok().flatten().is_none() {
+            rt.output_quiet(&["pull", "-q", image]).map_err(|_| "cannot pull alpine:3.20")?;
+        }
         let dir = std::env::temp_dir().join(format!("devsandbox-canary-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -730,7 +734,9 @@ mod tests {
         let rt = crate::runtime::backend();
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let (net, ctr) = (format!("devsandbox-net-test-{nanos}"), format!("devsandbox-nettest-{nanos}"));
-        rt.output_quiet(&["pull", "-q", "alpine:3.20"]).map_err(|_| "cannot pull alpine:3.20")?;
+        if rt.image_id("alpine:3.20").ok().flatten().is_none() {
+            rt.output_quiet(&["pull", "-q", "alpine:3.20"]).map_err(|_| "cannot pull alpine:3.20")?;
+        }
         rt.output_quiet(&["network", "create", "--subnet", "10.251.7.0/24", &net]).map_err(|_| "network create failed")?;
         crate::test_support::with_cleanup(
             || {

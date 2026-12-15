@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn a_grandchild_holding_the_pipe_marks_the_output_truncated() {
-        let out = run(&mut sh("sleep 2 & printf hi"), 16, Duration::from_secs(10)).unwrap();
+        let out = run(&mut sh("sleep 2 2>/dev/null & printf hi"), 16, Duration::from_secs(10)).unwrap();
         assert!(out.status.success());
         assert!(out.truncated, "stdout may be incomplete while a grandchild holds the pipe");
     }

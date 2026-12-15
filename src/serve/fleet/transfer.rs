@@ -948,6 +948,7 @@ mod tests {
     fn a_stalled_pull_times_out() {
         let dir = scratch("pull-stall");
         let (a, b) = bounded_pair(std::time::Duration::from_millis(200));
+        let (timed_out, hang_up) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             let mut b = b;
             let mut reader = BufReader::new(b.try_clone().unwrap());
@@ -955,12 +956,13 @@ mod tests {
             reader.read_until(b'\n', &mut req).unwrap();
             b.write_all(encode_header(&header_for("pull", "b", b"0123456789")).as_bytes()).unwrap();
             b.write_all(b"01234").unwrap();
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            let _ = hang_up.recv_timeout(std::time::Duration::from_secs(10));
         });
         let start = std::time::Instant::now();
         let err = format!("{:#}", pull(a, "pull", "b", 100, &dir.join("got")).unwrap_err());
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "bounded");
         assert!(err.contains("cannot read the transfer body"), "{err}");
+        drop(timed_out);
         server.join().unwrap();
         let (a, _b) = bounded_pair(std::time::Duration::from_millis(200));
         let err = format!("{:#}", pull(a, "pull", "b", 100, &dir.join("got")).unwrap_err());

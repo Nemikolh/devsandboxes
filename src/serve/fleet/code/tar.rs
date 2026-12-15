@@ -392,7 +392,7 @@ mod tests {
     #[test]
     fn read_refuses_more_than_members_max_members() {
         let one = raw_header("d/", b'5', 0o755, 0, "");
-        let mut t: Vec<u8> = one.iter().copied().cycle().take((MEMBERS_MAX + 1) * BLOCK).collect();
+        let mut t = one.repeat(MEMBERS_MAX + 1);
         t.extend_from_slice(&[0; 2 * BLOCK]);
         assert!(format!("{:#}", read(&t).unwrap_err()).contains("more than"));
         t.drain(..BLOCK);

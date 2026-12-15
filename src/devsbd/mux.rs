@@ -1847,7 +1847,10 @@ mod tests {
             });
         }
         let _ends = stalled(&f);
-        std::thread::sleep(Duration::from_secs(6));
+        let later = Instant::now() + Duration::from_secs(1);
+        for mux in [&f.host, &f.daemon] {
+            wait_until("a frame a second into the stall", || *mux.last_inbound.lock().unwrap() > later);
+        }
         assert!(!fired.load(Ordering::Relaxed), "keepalive declared a live peer dead");
     }
 

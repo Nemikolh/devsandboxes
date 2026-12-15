@@ -438,10 +438,11 @@ mod tests {
 
     #[test]
     fn a_lost_pipe_is_255() {
+        let gone = std::thread::spawn(|| pipe_run(false, Some(Record::error(code::LOST, "bridge gone"))).2);
         let (_, _, end, _) = pipe_run(false, None);
         assert!(matches!(&end, End::Lost(why) if why.contains("without an end")), "{end:?}");
         assert_eq!(exit_of(&end, true).0, 255);
-        let (_, _, end, _) = pipe_run(false, Some(Record::error(code::LOST, "bridge gone")));
+        let end = gone.join().unwrap();
         assert_eq!(exit_of(&end, true), (255, Some("the terminal's connection was lost: bridge gone".into())));
     }
 

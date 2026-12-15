@@ -2657,15 +2657,19 @@ folder = "."
 
     #[test]
     fn events_wait_wakes_on_an_enqueue_and_times_out_empty() {
+        let empty = std::thread::spawn(|| {
+            let s = state();
+            let (_, mut fake) = inbox_fake("wait-empty");
+            let started = Instant::now();
+            let resp = call(&s, "d", &Request { timeout: Some(1), ..Request::new(Op::Events) }, &mut fake);
+            assert_eq!(resp, Response::new(Status::Ok, ""));
+            assert!(started.elapsed() >= Duration::from_secs(1));
+            let started = Instant::now();
+            assert_eq!(call(&s, "d", &Request::new(Op::Events), &mut fake).body, "");
+            assert!(started.elapsed() < Duration::from_millis(500));
+        });
         let s = state();
         let (path, mut fake) = inbox_fake("wait");
-        let started = Instant::now();
-        let resp = call(&s, "d", &Request { timeout: Some(1), ..Request::new(Op::Events) }, &mut fake);
-        assert_eq!(resp, Response::new(Status::Ok, ""));
-        assert!(started.elapsed() >= Duration::from_secs(1));
-        let started = Instant::now();
-        assert_eq!(call(&s, "d", &Request::new(Op::Events), &mut fake).body, "");
-        assert!(started.elapsed() < Duration::from_millis(500));
 
         let writer = {
             let path = path.clone();
@@ -2683,6 +2687,7 @@ folder = "."
         let got = lines(&resp);
         assert_eq!(got.len(), 1, "{resp:?}");
         assert_eq!(got[0]["text"], "ours");
+        empty.join().unwrap();
     }
 
     #[test]
@@ -2766,12 +2771,25 @@ folder = "."
 
     #[test]
     fn events_wait_with_a_thread_filter_waits_for_that_thread() {
-        let s = state();
-        let (path, mut fake) = inbox_fake("filter-wait");
-        reply_on(&path, "d", "pr-2", "seed", 1);
-        let pending = lines(&call(&s, "d", &Request::new(Op::Events), &mut fake));
-        let ack = Request { ack: vec![pending[0]["id"].as_str().unwrap().into()], ..Request::new(Op::EventsAck) };
-        assert_eq!(call(&s, "d", &ack, &mut fake).body, "1");
+        let seeded = |name: &str| {
+            let s = state();
+            let (path, mut fake) = inbox_fake(name);
+            reply_on(&path, "d", "pr-2", "seed", 1);
+            let pending = lines(&call(&s, "d", &Request::new(Op::Events), &mut fake));
+            let ack = Request { ack: vec![pending[0]["id"].as_str().unwrap().into()], ..Request::new(Op::EventsAck) };
+            assert_eq!(call(&s, "d", &ack, &mut fake).body, "1");
+            (s, path, fake)
+        };
+        let timeout = std::thread::spawn(move || {
+            let (s, path, mut fake) = seeded("filter-wait-empty");
+            reply_on(&path, "d", "pr-1", "other thread", 10);
+            let started = Instant::now();
+            let req = Request { key: Some("pr-2".into()), timeout: Some(1), ..Request::new(Op::Events) };
+            assert_eq!(call(&s, "d", &req, &mut fake), Response::new(Status::Ok, ""));
+            assert!(started.elapsed() >= Duration::from_secs(1));
+            assert_eq!(lines(&call(&s, "d", &Request::new(Op::Events), &mut fake)).len(), 1, "the other is still pending");
+        });
+        let (s, path, mut fake) = seeded("filter-wait");
 
         let writer = {
             let path = path.clone();
@@ -2792,14 +2810,11 @@ folder = "."
         assert_eq!(got.len(), 1, "{resp:?}");
         assert_eq!((got[0]["thread"].as_str(), got[0]["text"].as_str()), (Some("pr-2"), Some("ours")));
 
-        let started = Instant::now();
-        let req = Request { key: Some("pr-2".into()), timeout: Some(1), ..Request::new(Op::Events) };
         let ours = lines(&call(&s, "d", &Request { key: Some("pr-2".into()), ..Request::new(Op::Events) }, &mut fake));
         let ack = Request { ack: vec![ours[0]["id"].as_str().unwrap().into()], ..Request::new(Op::EventsAck) };
         assert_eq!(call(&s, "d", &ack, &mut fake).body, "1");
-        assert_eq!(call(&s, "d", &req, &mut fake), Response::new(Status::Ok, ""));
-        assert!(started.elapsed() >= Duration::from_secs(1));
         assert_eq!(lines(&call(&s, "d", &Request::new(Op::Events), &mut fake)).len(), 1, "the other is still pending");
+        timeout.join().unwrap();
     }
 
     #[test]

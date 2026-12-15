@@ -862,10 +862,15 @@ pub(crate) mod tests {
     fn a_timeout_kills_the_children_of_the_git_child_too() {
         let dir = scratch("kill-group");
         let pid_file = dir.join("pid");
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 30 & echo $! > \"$0\"; wait"]).arg(&pid_file).stdin(Stdio::null());
-        assert!(run(&mut cmd, Duration::from_secs(5)).is_err());
-        let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        let pid = [300, 1000, 5000].into_iter().find_map(|ms| {
+            let _ = std::fs::remove_file(&pid_file);
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 30 & echo $! > \"$0\"; wait"]).arg(&pid_file).stdin(Stdio::null());
+            assert!(run(&mut cmd, Duration::from_millis(ms)).is_err());
+            let pid = std::fs::read_to_string(&pid_file).unwrap_or_default().trim().to_string();
+            (!pid.is_empty()).then_some(pid)
+        });
+        let pid = pid.expect("sh never wrote its grandchild's pid within 5s");
         let gone = (0..50).any(|_| {
             let alive = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "));
             if alive {

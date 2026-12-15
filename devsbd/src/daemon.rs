@@ -1844,12 +1844,14 @@ mod tests {
             let (pidfile, [ctl_path, api_path, agent_path]) = takeover_paths(&dir);
             let ctl = UnixListener::bind(&ctl_path).unwrap();
             let p = pidfile.clone();
+            let (new_running, new_done) = mpsc::channel::<()>();
             let old = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(200));
                 fs::write(&p, line).unwrap();
                 ctl.set_nonblocking(true).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while Instant::now() < deadline {
+                    let last = matches!(new_done.try_recv(), Err(mpsc::TryRecvError::Disconnected));
                     if let Ok((mut conn, _)) = ctl.accept() {
                         conn.set_nonblocking(false).unwrap();
                         let _ = proto::read_frame(&mut conn);
@@ -1857,12 +1859,16 @@ mod tests {
                         drop(lock);
                         return true;
                     }
+                    if last {
+                        return false;
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 false
             });
             let paths = Paths { pidfile: &pidfile, broker: &pidfile.with_file_name("broker"), sockets: Sockets { ctl: &ctl_path, api: &api_path, agent: &agent_path } };
             let got = take_over(&paths, "new", Duration::from_millis(300)).unwrap();
+            drop(new_running);
             assert_eq!(got.is_some(), taken_over);
             assert_eq!(old.join().unwrap(), taken_over, "asked to hand off only when stale");
             let _ = fs::remove_dir_all(&dir);
