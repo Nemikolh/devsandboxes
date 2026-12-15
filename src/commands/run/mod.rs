@@ -3003,7 +3003,11 @@ mod tests {
             assert!(out.lines().any(|l| l == "curl=tarball-bytes"), "{out}");
             assert_eq!(seen.lock().unwrap().len(), 1);
             let store = crate::broker::packages::store::Store::open(&store, 1 << 20).unwrap();
-            assert!(store.lookup(&format!("https://{NPM}{TARBALL}")).is_some(), "kept in this host's store");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while store.lookup(&format!("https://{NPM}{TARBALL}")).is_none() {
+                assert!(std::time::Instant::now() < deadline, "kept in this host's store");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         });
     }
 
