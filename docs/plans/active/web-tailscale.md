@@ -3,7 +3,7 @@
 Status: agreed; not started.
 
 The daemon runs the web dashboard ([web](../../architecture/web/overview.md),
-[web pairing](web-pairing.md)) in plain HTTP on `[web] listen`, every
+[devices](../../architecture/web/devices.md)) in plain HTTP on `[web] listen`, every
 interface by default. Whoever can watch the network can take a paired
 device's cookie in transit, terminals included, and a phone away from the
 local network can't reach it at all. `tailscale serve` fixes both: HTTPS

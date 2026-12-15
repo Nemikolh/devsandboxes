@@ -68,6 +68,19 @@ cookie, until that device is revoked.
 - Code: `src/web_server/devices.rs` `Devices`, `device_name`,
   `web/src/pairing.ts` `pair`, `src/web_devices/pairing.rs` `Pairings`
 
+## Pairing requests are their own registry
+
+Pending pairing requests live in `Pairings`, a small registry modelled
+on the credential broker's asks (an id, a notification, pending then
+decided), not as one more kind of permission request.
+
+- Why: a permission request is built around an instance, a credential
+  and a scope, none of which a pairing has; and a pairing is decided by
+  a typed code, not a yes/no.
+- Rejected: a new `AskKey` kind (every ask field would be empty or
+  bent, and the Inbox and access flows would have to skip it).
+- Code: `src/web_devices/pairing.rs` `Pairings`, `Pairings::decide`
+
 ## The daemon serves the web dashboard
 
 The web server is `devsandbox serve-web`, a child process the daemon

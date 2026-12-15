@@ -12,12 +12,6 @@ limitation means editing this file in the same commit.
 
 ## In progress
 
-- **web**: the daemon serves the web dashboard (Rust, started from the
-  TUI or `devsandbox web start`), and devices pair by a 6-digit code typed
-  in the TUI or the CLI, kept by the daemon across restarts, renamable
-  and revocable there. Every step is done (the Node server is gone);
-  left: closing the plan.
-  → [plan](plans/active/web-pairing.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
   (feature-declared, `endpoint.open`, `devsandbox endpoint`, wake on
