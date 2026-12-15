@@ -654,8 +654,8 @@ The native wiring, parsed by the same rules as a feature's
   - **at every later daemon start** (`create` set from then on), and at
     every `devsandbox start` through the same exec, after
     `ensure_recorded`, running or not (`commands::start::start_logged`,
-    both branches): a daemon already running doesn't rewrite (a second
-    one of the same build exits on its pidfile before `broker::start`).
+    both branches): a daemon already running doesn't rewrite unless the
+    broker file changed (a same-build daemon then takes it over).
   The cost of the early create: a sandbox whose user logged in before
   `run` and whose dotfiles step `stow`s `~/.npmrc` meets a plain file
   and Stow refuses, failing `postCreateCommand` (it uses the
