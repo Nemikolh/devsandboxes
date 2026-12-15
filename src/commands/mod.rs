@@ -79,6 +79,8 @@ pub mod target;
 pub mod tunnel;
 pub mod update;
 pub mod vscode;
+#[cfg(unix)]
+pub mod web;
 
 use std::io::IsTerminal;
 

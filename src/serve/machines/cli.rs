@@ -84,6 +84,7 @@ pub(crate) fn machine_use(command: Option<&Command>) -> MachineUse {
         Command::Login { .. } => MachineUse::Refused("login"),
         Command::Access { .. } => MachineUse::Refused("access"),
         Command::Guard { .. } => MachineUse::Refused("guard"),
+        Command::Web { .. } => MachineUse::Refused("web"),
     }
 }
 
@@ -825,7 +826,8 @@ mod tests {
             assert_eq!(e, "--place asks the control plane where to run it; it doesn't go with --machine box", "{args:?}");
         }
         for (args, what) in [(&["inbox", "ls"][..], "inbox"), (&["machine", "ls"], "machine"), (&["machine", "trust", "full"], "machine"),
-            (&["machine", "roots", "add", "/x"], "machine"), (&["machine", "allow", "--gpus", "on"], "machine"), (&["serve"], "serve"), (&["api", "--stdio"], "api")]
+            (&["machine", "roots", "add", "/x"], "machine"), (&["machine", "allow", "--gpus", "on"], "machine"), (&["serve"], "serve"), (&["api", "--stdio"], "api"),
+            (&["web", "devices"], "web"), (&["web", "approve", "482913"], "web")]
         {
             let e = plan_of(args, Some("box"), m).unwrap_err().to_string();
             assert_eq!(e, format!("--machine isn't for `devsandbox {what}`"));

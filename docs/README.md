@@ -83,4 +83,5 @@ User-facing docs live in `site/` (and the config reference in
   [`devsandbox inbox` CLI](reference/inbox-cli.md),
   [`devsandbox login` / `access` CLI](reference/credentials-cli.md),
   [`devsandbox update` CLI](reference/update-cli.md),
+  [`devsandbox web` CLI](reference/web-cli.md),
   [Kubernetes concepts](reference/kubernetes.md)

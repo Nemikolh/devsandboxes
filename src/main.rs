@@ -563,6 +563,13 @@ enum Command {
         #[command(subcommand)]
         cmd: AccessCommand,
     },
+    /// The web dashboard's paired devices and the pairing requests waiting
+    /// for their code (docs/reference/web-cli.md)
+    #[cfg(unix)]
+    Web {
+        #[command(subcommand)]
+        cmd: WebCommand,
+    },
     /// What a sandbox changed in your checkouts' .git that devsandbox set
     /// aside, and your answer to each: keep it as yours, or leave it set aside
     Guard {
@@ -662,6 +669,53 @@ enum AccessCommand {
         folder: PathBuf,
         /// `owner/repo`, or its GitHub URL
         repo: String,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+enum WebCommand {
+    /// List the paired devices: id, name, when each paired and was last seen
+    Devices {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename a paired device
+    Rename {
+        /// The device's id (`D-…`, as `web devices` lists them) or its name
+        device: String,
+        /// Its new name
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a paired device: its browser is let in no more
+    Revoke {
+        /// The device's id (`D-…`, as `web devices` lists them) or its name
+        device: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the devices asking to pair: id, name, address, age (never
+    /// their code)
+    Pending {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pair the device showing this code
+    Approve {
+        /// The 6 digits the device shows (`482913` or `482 913`)
+        code: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deny a pairing request
+    Deny {
+        /// The code the device shows, or the request's id (`P-…`, as
+        /// `web pending` lists them)
+        request: String,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1372,6 +1426,15 @@ fn dispatch(
         }
         #[cfg(unix)]
         Command::Access { cmd: AccessCommand::Forget { folder, repo } } => commands::access::forget(&folder, &repo),
+        #[cfg(unix)]
+        Command::Web { cmd } => match cmd {
+            WebCommand::Devices { json } => commands::web::devices(json),
+            WebCommand::Rename { device, name, json } => commands::web::rename(&device, &name, json),
+            WebCommand::Revoke { device, json } => commands::web::revoke(&device, json),
+            WebCommand::Pending { json } => commands::web::pending(json),
+            WebCommand::Approve { code, json } => commands::web::approve(&code, json),
+            WebCommand::Deny { request, json } => commands::web::deny(&request, json),
+        },
         Command::Guard { cmd: GuardCommand::Ls { json } } => commands::guard::ls(json),
         Command::Guard { cmd: GuardCommand::Keep { id } } => commands::guard::keep(&id),
         Command::Guard { cmd: GuardCommand::Dismiss { id } } => commands::guard::dismiss(&id),
@@ -1513,6 +1576,39 @@ mod tests {
             parse(&["pending", "--json"]).unwrap().command,
             Some(Command::Access { cmd: AccessCommand::Pending { json: true } })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_verbs_parse() {
+        use super::WebCommand;
+        let parse = |args: &[&str]| match Cli::try_parse_from(["devsandbox", "web"].into_iter().chain(args.iter().copied())) {
+            Ok(Cli { command: Some(Command::Web { cmd }), .. }) => Ok(cmd),
+            Ok(_) => panic!("not web"),
+            Err(e) => Err(e),
+        };
+        assert!(matches!(parse(&["devices"]).unwrap(), WebCommand::Devices { json: false }));
+        assert!(matches!(parse(&["devices", "--json"]).unwrap(), WebCommand::Devices { json: true }));
+        assert!(matches!(parse(&["pending", "--json"]).unwrap(), WebCommand::Pending { json: true }));
+        match parse(&["rename", "D-AAAAAAAAAAAA", "laptop"]).unwrap() {
+            WebCommand::Rename { device, name, json: false } => assert_eq!((device.as_str(), name.as_str()), ("D-AAAAAAAAAAAA", "laptop")),
+            _ => panic!("not web rename"),
+        }
+        assert!(parse(&["rename", "D-AAAAAAAAAAAA"]).is_err(), "a new name is required");
+        match parse(&["revoke", "iPhone · Safari", "--json"]).unwrap() {
+            WebCommand::Revoke { device, json: true } => assert_eq!(device, "iPhone · Safari"),
+            _ => panic!("not web revoke"),
+        }
+        match parse(&["approve", "482 913"]).unwrap() {
+            WebCommand::Approve { code, json: false } => assert_eq!(code, "482 913"),
+            _ => panic!("not web approve"),
+        }
+        assert!(parse(&["approve"]).is_err(), "a code is required");
+        match parse(&["deny", "P-7Q2M9XK4TB0D", "--json"]).unwrap() {
+            WebCommand::Deny { request, json: true } => assert_eq!(request, "P-7Q2M9XK4TB0D"),
+            _ => panic!("not web deny"),
+        }
+        assert!(parse(&["deny"]).is_err(), "a code or request is required");
     }
 
     #[test]

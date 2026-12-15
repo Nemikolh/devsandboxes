@@ -281,6 +281,16 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      (`SCOPE` `login`: a sandbox's login brought back an account's tokens)
      takes only a plain `approve` (once) or `deny`; `--name` picks the
      credential it creates when it is new.
+   - **`web pending [--json]`**, **`web approve <code>`**, **`web deny
+     <code>|<request>`** — list and answer the requests of browsers asking
+     to pair with the web dashboard (the user's to answer, never an
+     agent's): `approve` takes the 6 digits the device shows (`482913` or
+     `482 913`), `deny` that code or the request's id (`P-…`).
+   - **`web devices [--json]`**, **`web rename <device> <name>`**, **`web
+     revoke <device>`** — the paired browsers: id (`D-…`), name, when each
+     paired and was last seen; `<device>` is an id or a unique name. Every
+     `web` command takes `--json` and goes through devsandbox serve. Local
+     only.
    - **`guard ls [--json]`** — what the git guard set aside from the
      checkouts' `.git` (a planted key, hook, pointer or remote URL), or
      moved out of it (a `core.hooksPath`, into the sandbox's own git

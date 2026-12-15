@@ -119,3 +119,11 @@ daemon.
 - **Local only.** `lent::admit` refuses `webPairing.*`, `webDevices.*`
   and a `subscribe` to `web` to every fleet peer, under either trust, and
   none of them takes a `machine`: the devices are this host's.
+
+## Approving surfaces
+
+A request is approved by typing the code its device shows on this
+machine, never from a paired browser. `devsandbox web approve <code>`
+(`src/commands/web.rs`) does it from the CLI, which also lists pending
+requests, denies them, and lists, renames and revokes devices
+([`devsandbox web` CLI](../../reference/web-cli.md)).
