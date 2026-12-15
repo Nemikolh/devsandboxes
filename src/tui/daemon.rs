@@ -1395,7 +1395,8 @@ mod tests {
             running: enabled,
             pid: enabled.then_some(42),
             port: 7690,
-            listen: "0.0.0.0".into(),
+            reach: "network".into(),
+            choices: Vec::new(),
             urls: vec!["http://127.0.0.1:7690/".into()],
             error: None,
             restarts: 0,
@@ -1405,13 +1406,13 @@ mod tests {
     #[test]
     fn web_start_and_stop_queue_and_reach_the_api() {
         use crate::serve::api::{self, Ctx, WebServing};
-        struct Fake(std::sync::Mutex<Vec<(Option<u16>, Option<std::net::IpAddr>)>>);
+        struct Fake(std::sync::Mutex<Vec<(Option<u16>, Option<crate::daemon_config::WebReach>)>>);
         impl WebServing for Fake {
             fn status(&self) -> WebStatus {
                 web_status(false)
             }
-            fn start(&self, port: Option<u16>, listen: Option<std::net::IpAddr>) -> anyhow::Result<WebStatus> {
-                self.0.lock().unwrap().push((port, listen));
+            fn start(&self, port: Option<u16>, reach: Option<crate::daemon_config::WebReach>) -> anyhow::Result<WebStatus> {
+                self.0.lock().unwrap().push((port, reach));
                 Ok(web_status(true))
             }
             fn stop(&self) -> anyhow::Result<WebStatus> {
@@ -1436,7 +1437,7 @@ mod tests {
         assert_eq!(web_power_call(WebPower::Start), ("web.start", json!({})));
         let started = web_power_outcome(WebPower::Start, ask(web_power_call(WebPower::Start)));
         assert_eq!(started, Ok((web_status(true), "started the web dashboard".into())));
-        assert_eq!(*fake.0.lock().unwrap(), [(None, None)], "no port or address: the daemon's config decides");
+        assert_eq!(*fake.0.lock().unwrap(), [(None, None)], "no port or reach: the daemon's config decides");
         let stopped = web_power_outcome(WebPower::Stop, ask(web_power_call(WebPower::Stop)));
         assert_eq!(stopped, Ok((web_status(false), "stopped the web dashboard".into())));
         assert_eq!(web_status_reply(ask(("web.status", json!({})))), Ok(web_status(false)));

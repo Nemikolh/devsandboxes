@@ -1584,11 +1584,21 @@ fn start_web(shared: &Arc<Shared>, opts: &Options) {
         }
     });
     let spawn = opts.web_spawn.clone().unwrap_or_else(super::web::serve_web);
-    let web = super::web::Web::new(opts.web.port, opts.web.listen, spawn, super::web::lan(), opts.web_timing, on_change, log);
+    let reach = opts.web.reach.unwrap_or_else(super::web::default_reach);
+    let web = super::web::Web::new(opts.web.port, reach, spawn, super::web::lan(), opts.web_timing, on_change, log);
     let web = shared.web.get_or_init(|| web);
     if opts.web.enabled {
-        log(&format!("web: [web] enabled: starting the web server on {} port {}", opts.web.listen, opts.web.port));
-        web.start(opts.web.port, opts.web.listen);
+        if opts.web.reach.is_none()
+            && let Some(path) = shared.daemon_config.as_deref()
+        {
+            let _switch = shared.web_switch.lock().unwrap_or_else(|e| e.into_inner());
+            let change = crate::daemon_config::WebChange { enabled: true, port: None, reach: Some(reach) };
+            if let Err(e) = crate::daemon_config::set_web(path, change) {
+                log(&format!("web: warning: cannot keep `[web] reach = \"{reach}\"`: {e:#}"));
+            }
+        }
+        log(&format!("web: [web] enabled: starting the web server, reach {reach}, port {}", opts.web.port));
+        web.start(opts.web.port, reach);
     }
 }
 
@@ -1596,35 +1606,27 @@ impl api::WebServing for Shared {
     fn status(&self) -> api::WebStatus {
         match self.web.get() {
             Some(web) => web.status(),
-            None => api::WebStatus {
-                enabled: false,
-                running: false,
-                pid: None,
-                port: crate::daemon_config::WEB_PORT,
-                listen: crate::daemon_config::WebConfig::default().listen.to_string(),
-                urls: Vec::new(),
-                error: None,
-                restarts: 0,
-            },
+            None => super::web::idle_status(crate::daemon_config::WEB_PORT, super::web::default_reach(), super::web::lan()()),
         }
     }
 
-    fn start(&self, port: Option<u16>, listen: Option<std::net::IpAddr>) -> Result<api::WebStatus> {
+    fn start(&self, port: Option<u16>, reach: Option<crate::daemon_config::WebReach>) -> Result<api::WebStatus> {
         let web = self.web.get().context("this daemon runs no web server")?;
         let path = self.daemon_config.as_deref().context("no daemon.config.toml to keep `[web] enabled` in")?;
         let _switch = self.web_switch.lock().unwrap_or_else(|e| e.into_inner());
         let saved = crate::daemon_config::load_from(path)?.web;
-        crate::daemon_config::set_web(path, crate::daemon_config::WebChange { enabled: true, port, listen })?;
-        let (port, listen) = (port.unwrap_or(saved.port), listen.unwrap_or(saved.listen));
-        log(&format!("web: starting the web server on {listen} port {port}"));
-        Ok(web.start(port, listen))
+        let reach = reach.or(saved.reach).unwrap_or_else(super::web::default_reach);
+        crate::daemon_config::set_web(path, crate::daemon_config::WebChange { enabled: true, port, reach: Some(reach) })?;
+        let port = port.unwrap_or(saved.port);
+        log(&format!("web: starting the web server, reach {reach}, port {port}"));
+        Ok(web.start(port, reach))
     }
 
     fn stop(&self) -> Result<api::WebStatus> {
         let web = self.web.get().context("this daemon runs no web server")?;
         let path = self.daemon_config.as_deref().context("no daemon.config.toml to keep `[web] enabled` in")?;
         let _switch = self.web_switch.lock().unwrap_or_else(|e| e.into_inner());
-        crate::daemon_config::set_web(path, crate::daemon_config::WebChange { enabled: false, port: None, listen: None })?;
+        crate::daemon_config::set_web(path, crate::daemon_config::WebChange { enabled: false, port: None, reach: None })?;
         log("web: stopping the web server");
         Ok(web.stop())
     }
@@ -4788,11 +4790,11 @@ pub(crate) mod tests {
         let dir = scratch("web-server");
         let config = scratch("web-server-config").join("daemon.config.toml");
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-        std::fs::write(&config, "# mine\n[web]\nenabled = true\nport = 7699\n").unwrap();
+        std::fs::write(&config, "# mine\n[web]\nenabled = true\nport = 7699\nreach = \"machine\"\n").unwrap();
         let spawned: Arc<Mutex<Vec<u16>>> = Arc::default();
         let seen = Arc::clone(&spawned);
         let web_opts = |spawned: Arc<Mutex<Vec<u16>>>| Options {
-            web: crate::daemon_config::WebConfig { enabled: true, port: 7699, listen: "127.0.0.1".parse().unwrap() },
+            web: crate::daemon_config::WebConfig { enabled: true, port: 7699, reach: Some(crate::daemon_config::WebReach::Machine) },
             web_spawn: Some(Arc::new(move |port, _| {
                 spawned.lock().unwrap().push(port);
                 let mut cmd = std::process::Command::new("sh");
@@ -4813,6 +4815,7 @@ pub(crate) mod tests {
         let up = status(&mut conn);
         crate::serve::dts::assert_matches("WebStatus", &up);
         assert_eq!((&up["enabled"], &up["port"], &up["urls"]), (&json!(true), &json!(7699), &json!(["http://127.0.0.1:7699/"])));
+        assert_eq!(up["reach"], "machine");
         let pid = up["pid"].as_u64().unwrap() as libc::pid_t;
         drop(conn);
         std::thread::sleep(Duration::from_millis(300));
@@ -4826,24 +4829,32 @@ pub(crate) mod tests {
         crate::serve::dts::assert_matches("WebStatus", &changed.params);
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "stopped and reaped");
         let kept = std::fs::read_to_string(&config).unwrap();
-        assert_eq!(kept, "# mine\n[web]\nenabled = false\nport = 7699\n");
+        assert_eq!(kept, "# mine\n[web]\nenabled = false\nport = 7699\nreach = \"machine\"\n");
         let r = conn.call("web.start", json!({"port": 7700})).unwrap();
-        assert_eq!(r.result.as_ref().unwrap()["port"], 7700, "{r:?}");
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), "# mine\n[web]\nenabled = true\nport = 7700\n");
+        assert_eq!((&r.result.as_ref().unwrap()["port"], &r.result.as_ref().unwrap()["reach"]), (&json!(7700), &json!("machine")), "{r:?}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "# mine\n[web]\nenabled = true\nport = 7700\nreach = \"machine\"\n", "the saved reach");
+        conn.call("web.stop", json!({})).unwrap();
+        std::fs::write(&config, "[web]\n").unwrap();
+        let r = conn.call("web.start", json!({})).unwrap();
+        assert_eq!(r.result.as_ref().unwrap()["reach"], "network", "{r:?}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "[web]\nenabled = true\nreach = \"network\"\n", "a start keeps the default it used");
         let r = conn.call("web.stop", json!({})).unwrap();
         assert!(r.error.is_none(), "{r:?}");
         drop(conn);
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle, "nothing holds it once stopped");
-        assert_eq!(*spawned.lock().unwrap(), [7699, 7700]);
+        assert_eq!(*spawned.lock().unwrap(), [7699, 7700, 7690]);
 
         std::fs::write(&config, "[web]\nenabled = true\n").unwrap();
-        let daemon = spawn_daemon(&dir, Options { keep_alive: true, ..web_opts(Arc::default()) });
+        let unset = crate::daemon_config::WebConfig { enabled: true, ..Default::default() };
+        let daemon = spawn_daemon(&dir, Options { keep_alive: true, web: unset, ..web_opts(Arc::default()) });
         let mut conn = connect(&dir);
         let deadline = Instant::now() + Duration::from_secs(5);
         while status(&mut conn)["running"] != true {
             assert!(Instant::now() < deadline, "never ran");
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(status(&mut conn)["reach"], "network", "unset: the default");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "[web]\nenabled = true\nreach = \"network\"\n", "the boot start keeps the reach it used");
         let pid = status(&mut conn)["pid"].as_u64().unwrap() as libc::pid_t;
         conn.call("shutdown", json!({})).unwrap();
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);

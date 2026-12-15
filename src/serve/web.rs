@@ -19,7 +19,7 @@
 //! command, so tests run `sh` stand-ins.
 
 use std::io::{BufRead, BufReader, Read};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -27,9 +27,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::api::WebStatus;
+use super::api::{WebReachChoice, WebStatus};
+use crate::daemon_config::WebReach;
 
-pub type Spawn = Arc<dyn Fn(u16, IpAddr) -> std::io::Result<Command> + Send + Sync>;
+pub type Spawn = Arc<dyn Fn(u16, WebReach) -> std::io::Result<Command> + Send + Sync>;
 pub type Lan = Arc<dyn Fn() -> Option<Ipv4Addr> + Send + Sync>;
 pub type OnChange = Box<dyn Fn(WebStatus) + Send + Sync>;
 
@@ -75,9 +76,9 @@ impl Backoff {
 }
 
 pub fn serve_web() -> Spawn {
-    Arc::new(|port, listen| {
+    Arc::new(|port, reach| {
         let mut cmd = Command::new(crate::exe::devsandbox()?);
-        cmd.args(["--in-process", "serve-web", "--port", &port.to_string(), "--listen", &listen.to_string(), "--exit-with-stdin"]);
+        cmd.args(["--in-process", "serve-web", "--port", &port.to_string(), "--reach", reach.as_str(), "--exit-with-stdin"]);
         Ok(cmd)
     })
 }
@@ -86,10 +87,36 @@ pub fn lan() -> Lan {
     Arc::new(|| crate::web_server::network::lan_address(&crate::web_server::network::interfaces()))
 }
 
+pub fn default_reach() -> WebReach {
+    WebReach::Network
+}
+
+pub fn choices(port: u16, lan: Option<Ipv4Addr>) -> Vec<WebReachChoice> {
+    let choice = |reach: WebReach, address| WebReachChoice { reach: reach.to_string(), available: true, why: None, address };
+    vec![
+        choice(WebReach::Machine, Some(crate::web_server::serve::here(port))),
+        choice(WebReach::Network, crate::web_server::serve::on_network(lan, port)),
+    ]
+}
+
+pub fn idle_status(port: u16, reach: WebReach, lan: Option<Ipv4Addr>) -> WebStatus {
+    WebStatus {
+        enabled: false,
+        running: false,
+        pid: None,
+        port,
+        reach: reach.to_string(),
+        choices: choices(port, lan),
+        urls: crate::web_server::serve::urls(reach, port, || lan),
+        error: None,
+        restarts: 0,
+    }
+}
+
 struct State {
     wanted: bool,
     port: u16,
-    listen: IpAddr,
+    reach: WebReach,
     running: bool,
     pid: Option<u32>,
     error: Option<String>,
@@ -124,8 +151,8 @@ enum Line {
 }
 
 impl Web {
-    pub fn new(port: u16, listen: IpAddr, spawn: Spawn, lan: Lan, timing: Timing, on_change: OnChange, log: fn(&str)) -> Web {
-        let state = State { wanted: false, port, listen, running: false, pid: None, error: None, restarts: 0, stop: false };
+    pub fn new(port: u16, reach: WebReach, spawn: Spawn, lan: Lan, timing: Timing, on_change: OnChange, log: fn(&str)) -> Web {
+        let state = State { wanted: false, port, reach, running: false, pid: None, error: None, restarts: 0, stop: false };
         let inner = Inner { state: Mutex::new(state), wake: Condvar::new(), spawn, lan, timing, on_change, log };
         Web { inner: Arc::new(inner), run: Mutex::new(None), shut: AtomicBool::new(false) }
     }
@@ -138,7 +165,7 @@ impl Web {
         self.inner.status()
     }
 
-    pub fn start(&self, port: u16, listen: IpAddr) -> WebStatus {
+    pub fn start(&self, port: u16, reach: WebReach) -> WebStatus {
         let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
         if self.shut.load(Ordering::SeqCst) {
             return self.inner.status();
@@ -146,7 +173,7 @@ impl Web {
         let alive = run.as_ref().is_some_and(|h| !h.is_finished());
         let same = {
             let s = self.inner.lock();
-            s.wanted && s.port == port && s.listen == listen
+            s.wanted && s.port == port && s.reach == reach
         };
         if alive && same {
             return self.inner.status();
@@ -154,7 +181,7 @@ impl Web {
         self.halt(&mut run);
         {
             let mut s = self.inner.lock();
-            *s = State { wanted: true, port, listen, running: false, pid: None, error: None, restarts: 0, stop: false };
+            *s = State { wanted: true, port, reach, running: false, pid: None, error: None, restarts: 0, stop: false };
         }
         self.inner.changed();
         let inner = Arc::clone(&self.inner);
@@ -209,20 +236,10 @@ impl Inner {
 
     fn status(&self) -> WebStatus {
         let s = self.lock();
-        let (port, listen) = (s.port, s.listen);
-        let mut status = WebStatus {
-            enabled: s.wanted,
-            running: s.running,
-            pid: s.pid,
-            port,
-            listen: listen.to_string(),
-            urls: Vec::new(),
-            error: s.error.clone(),
-            restarts: s.restarts,
-        };
+        let (port, reach) = (s.port, s.reach);
+        let (enabled, running, pid, error, restarts) = (s.wanted, s.running, s.pid, s.error.clone(), s.restarts);
         drop(s);
-        status.urls = crate::web_server::serve::urls(listen, port, || (self.lan)());
-        status
+        WebStatus { enabled, running, pid, error, restarts, ..idle_status(port, reach, (self.lan)()) }
     }
 
     fn changed(&self) {
@@ -236,15 +253,15 @@ impl Inner {
     fn supervise(&self) {
         let mut backoff = Backoff::new(&self.timing);
         loop {
-            let (port, listen) = {
+            let (port, reach) = {
                 let s = self.lock();
                 if s.stop {
                     return;
                 }
-                (s.port, s.listen)
+                (s.port, s.reach)
             };
             let started = Instant::now();
-            let why = match self.run_once(port, listen) {
+            let why = match self.run_once(port, reach) {
                 Ended::Stopped => return,
                 Ended::Died(why) => why,
             };
@@ -271,8 +288,8 @@ impl Inner {
         }
     }
 
-    fn run_once(&self, port: u16, listen: IpAddr) -> Ended {
-        let spawned = (self.spawn)(port, listen).and_then(|mut cmd| {
+    fn run_once(&self, port: u16, reach: WebReach) -> Ended {
+        let spawned = (self.spawn)(port, reach).and_then(|mut cmd| {
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
         });
         let mut child = match spawned {

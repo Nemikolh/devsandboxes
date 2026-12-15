@@ -14,7 +14,6 @@
 #![cfg_attr(not(unix), allow(dead_code, reason = "only `serve` (unix-only) reads it so far"))]
 
 use std::ffi::OsString;
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -54,16 +53,53 @@ pub struct WebConfig {
     /// Whether the daemon runs it: read when the daemon starts.
     pub enabled: bool,
     pub port: u16,
-    /// The address it listens on: `0.0.0.0` (every IPv4 interface), `::`
-    /// (every interface) or one of this machine's.
-    pub listen: IpAddr,
+    /// Where it is reached; unset until a start writes the reach it used.
+    pub reach: Option<WebReach>,
+}
+
+/// `[web] reach`: where the web dashboard is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebReach {
+    /// This machine only: `127.0.0.1`.
+    Machine,
+    /// The network, in plain HTTP: every interface.
+    Network,
+}
+
+impl WebReach {
+    pub const ALL: [WebReach; 2] = [WebReach::Machine, WebReach::Network];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WebReach::Machine => "machine",
+            WebReach::Network => "network",
+        }
+    }
+}
+
+impl std::fmt::Display for WebReach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for WebReach {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<WebReach, String> {
+        WebReach::ALL.into_iter().find(|r| r.as_str() == s).ok_or_else(|| {
+            let accepted: Vec<String> = WebReach::ALL.iter().map(|r| format!("`{r}`")).collect();
+            format!("`reach` must be {}, got `{}`", accepted.join(" or "), crate::open::printable(s))
+        })
+    }
 }
 
 pub const WEB_PORT: u16 = 7690;
 
 impl Default for WebConfig {
     fn default() -> Self {
-        WebConfig { enabled: false, port: WEB_PORT, listen: IpAddr::V4(Ipv4Addr::UNSPECIFIED) }
+        WebConfig { enabled: false, port: WEB_PORT, reach: None }
     }
 }
 
@@ -159,7 +195,7 @@ fn parse(contents: &str) -> Result<DaemonConfig> {
 pub struct WebChange {
     pub enabled: bool,
     pub port: Option<u16>,
-    pub listen: Option<IpAddr>,
+    pub reach: Option<WebReach>,
 }
 
 pub fn set_web(path: &Path, change: WebChange) -> Result<()> {
@@ -212,8 +248,8 @@ fn edit_web(contents: &str, change: WebChange) -> Result<String> {
     if let Some(port) = change.port {
         set_keeping_decor(web, "port", i64::from(port).into());
     }
-    if let Some(listen) = change.listen {
-        set_keeping_decor(web, "listen", listen.to_string().into());
+    if let Some(reach) = change.reach {
+        set_keeping_decor(web, "reach", reach.as_str().into());
     }
     Ok(doc.to_string())
 }
@@ -288,30 +324,41 @@ mod tests {
     #[test]
     fn web_defaults_and_parses() {
         let c = DaemonConfig::default();
-        assert_eq!((c.web.enabled, c.web.port, c.web.listen.to_string().as_str()), (false, 7690, "0.0.0.0"));
+        assert_eq!((c.web.enabled, c.web.port, c.web.reach), (false, 7690, None));
         assert_eq!(parse("[web]\n").unwrap(), c);
-        let c = parse("[web]\nenabled = true\nport = 7699\nlisten = \"::\"\n").unwrap();
-        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, listen: "::".parse().unwrap() });
-        assert!(parse("[web]\nlisten = \"everywhere\"\n").is_err());
+        let c = parse("[web]\nenabled = true\nport = 7699\nreach = \"machine\"\n").unwrap();
+        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, reach: Some(WebReach::Machine) });
+        assert_eq!(parse("[web]\nreach = \"network\"\n").unwrap().web.reach, Some(WebReach::Network));
+        assert!(parse("[web]\nreach = \"everywhere\"\n").is_err());
         assert!(parse("[web]\nport = 70000\n").is_err());
     }
 
     #[test]
+    fn a_reach_reads_as_written_and_an_unknown_one_names_the_accepted() {
+        for reach in WebReach::ALL {
+            assert_eq!(reach.to_string().parse::<WebReach>(), Ok(reach));
+        }
+        assert_eq!("everywhere".parse::<WebReach>(), Err("`reach` must be `machine` or `network`, got `everywhere`".into()));
+    }
+
+    #[test]
     fn setting_web_keeps_the_rest_of_the_file_and_its_comments() {
-        let start = WebChange { enabled: true, port: None, listen: None };
+        let start = WebChange { enabled: true, port: None, reach: None };
         assert_eq!(edit_web("", start).unwrap(), "[web]\nenabled = true\n");
 
         let file = "# mine\n[serve]\nkeep-alive = true # always\n\n# the dashboard\n[web]\n# on?\nenabled = false # for now\nport = 7691\n";
         let edited = edit_web(file, start).unwrap();
         assert_eq!(edited, file.replace("enabled = false", "enabled = true"));
-        let moved = WebChange { enabled: true, port: Some(7699), listen: Some("127.0.0.1".parse().unwrap()) };
+        let moved = WebChange { enabled: true, port: Some(7699), reach: Some(WebReach::Machine) };
         let edited = edit_web(&edited, moved).unwrap();
         assert!(edited.starts_with("# mine\n[serve]\nkeep-alive = true # always\n\n# the dashboard\n[web]\n# on?\nenabled = true # for now\nport = 7699\n"), "{edited}");
         let c = parse(&edited).unwrap();
-        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, listen: "127.0.0.1".parse().unwrap() });
+        assert!(edited.ends_with("port = 7699\nreach = \"machine\"\n"), "{edited}");
+        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, reach: Some(WebReach::Machine) });
         assert!(c.serve.keep_alive);
-        let stopped = edit_web(&edited, WebChange { enabled: false, port: None, listen: None }).unwrap();
+        let stopped = edit_web(&edited, WebChange { enabled: false, port: None, reach: None }).unwrap();
         assert_eq!(parse(&stopped).unwrap().web.port, 7699, "stopping keeps where");
+        assert_eq!(parse(&stopped).unwrap().web.reach, Some(WebReach::Machine), "and the reach");
         assert!(!parse(&stopped).unwrap().web.enabled);
 
         assert!(edit_web("web = 1\n", start).is_err());
@@ -323,9 +370,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("devsandbox-daemon-config-web-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("daemon.config.toml");
-        set_web(&path, WebChange { enabled: true, port: Some(7699), listen: None }).unwrap();
+        set_web(&path, WebChange { enabled: true, port: Some(7699), reach: None }).unwrap();
         assert_eq!(load_from(&path).unwrap().web, WebConfig { enabled: true, port: 7699, ..Default::default() });
-        set_web(&path, WebChange { enabled: false, port: None, listen: None }).unwrap();
+        set_web(&path, WebChange { enabled: false, port: None, reach: None }).unwrap();
         assert!(!load_from(&path).unwrap().web.enabled);
         let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, ["daemon.config.toml"], "no temp file left");
@@ -344,7 +391,7 @@ mod tests {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
         let link = dir.join("daemon.config.toml");
         std::os::unix::fs::symlink("dotfiles/daemon.config.toml", &link).unwrap();
-        set_web(&link, WebChange { enabled: true, port: None, listen: None }).unwrap();
+        set_web(&link, WebChange { enabled: true, port: None, reach: None }).unwrap();
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "still a link");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "# mine\n[serve]\nkeep-alive = true\n\n[web]\nenabled = true\n");
         assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
@@ -361,7 +408,7 @@ mod tests {
         let writers: Vec<_> = (0..8u16)
             .map(|i| {
                 let path = path.clone();
-                std::thread::spawn(move || set_web(&path, WebChange { enabled: i % 2 == 0, port: Some(7000 + i), listen: None }))
+                std::thread::spawn(move || set_web(&path, WebChange { enabled: i % 2 == 0, port: Some(7000 + i), reach: None }))
             })
             .collect();
         for w in writers {

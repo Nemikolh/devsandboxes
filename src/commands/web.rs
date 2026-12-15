@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Envelope;
+use crate::daemon_config::WebReach;
 use crate::render::Cell;
 use crate::serve::api::{PairingDecided, PairingRequest, WebDevice, WebStatus};
 use crate::serve::client::{self, Conn};
@@ -52,8 +53,8 @@ fn connect() -> Result<Conn> {
 const START_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const START_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
-pub fn start(port: Option<u16>, listen: Option<std::net::IpAddr>, json: bool) -> Result<()> {
-    run(|call, view| start_with(call, port, listen, json, view, &mut || std::thread::sleep(START_POLL)))
+pub fn start(port: Option<u16>, reach: Option<WebReach>, json: bool) -> Result<()> {
+    run(|call, view| start_with(call, port, reach, json, view, &mut || std::thread::sleep(START_POLL)))
 }
 
 pub fn stop(json: bool) -> Result<()> {
@@ -109,13 +110,13 @@ fn shown<T: Serialize>(json: bool, data: &T, verb: &str, text: impl FnOnce() -> 
     Ok(doc + "\n")
 }
 
-fn start_with(call: &mut Call, port: Option<u16>, listen: Option<std::net::IpAddr>, json: bool, view: View, pause: &mut dyn FnMut()) -> Result<String> {
+fn start_with(call: &mut Call, port: Option<u16>, reach: Option<WebReach>, json: bool, view: View, pause: &mut dyn FnMut()) -> Result<String> {
     let mut params = serde_json::Map::new();
     if let Some(port) = port {
         params.insert("port".into(), json!(port));
     }
-    if let Some(listen) = listen {
-        params.insert("listen".into(), json!(listen.to_string()));
+    if let Some(reach) = reach {
+        params.insert("reach".into(), json!(reach.as_str()));
     }
     let mut status: WebStatus = result(call("web.start", Value::Object(params))?, "web.start")?;
     for _ in 0..START_WAIT.as_millis() / START_POLL.as_millis() {
@@ -128,9 +129,10 @@ fn start_with(call: &mut Call, port: Option<u16>, listen: Option<std::net::IpAdd
     shown(json, &status, "start", || {
         let mut out = status_text(view.style, &status);
         if status.running {
-            out.push_str(
-                "pair a device: open the address on it, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n",
-            );
+            let open = if status.reach == WebReach::Machine.as_str() { "open the address in a browser here" } else { "open the address on it" };
+            out.push_str(&format!(
+                "pair a device: {open}, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n"
+            ));
         }
         out
     })
@@ -326,7 +328,8 @@ mod tests {
             running,
             pid: running.then_some(4242),
             port: 7690,
-            listen: "0.0.0.0".into(),
+            reach: "network".into(),
+            choices: crate::serve::web::choices(7690, Some(std::net::Ipv4Addr::new(192, 168, 0, 237))),
             urls: vec!["http://127.0.0.1:7690/".into(), "http://192.168.0.237:7690/".into()],
             error: error.map(Into::into),
             restarts: u32::from(error.is_some()) * 2,
@@ -352,16 +355,22 @@ mod tests {
     fn start_sends_where_waits_until_it_listens_and_says_how_to_pair() {
         let mut s = Server { answers: vec![web(true, false, None), web(true, false, None), web(true, true, None)], sent: vec![] };
         let mut pauses = 0;
-        let out = start_with(&mut s.call(), Some(7699), Some("127.0.0.1".parse().unwrap()), false, view(), &mut || pauses += 1).unwrap();
+        let out = start_with(&mut s.call(), Some(7699), Some(WebReach::Machine), false, view(), &mut || pauses += 1).unwrap();
         assert_eq!(pauses, 2);
         let methods: Vec<&str> = s.sent.iter().map(|(m, _)| m.as_str()).collect();
         assert_eq!(methods, ["web.start", "web.status", "web.status"]);
-        assert_eq!(s.sent[0].1, json!({"port": 7699, "listen": "127.0.0.1"}));
+        assert_eq!(s.sent[0].1, json!({"port": 7699, "reach": "machine"}));
         assert_eq!(
             out,
             "running, pid 4242\n  http://127.0.0.1:7690/\n  http://192.168.0.237:7690/\n\
              pair a device: open the address on it, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n"
         );
+
+        let mut here = web(true, true, None);
+        (here.reach, here.urls) = ("machine".into(), vec!["http://127.0.0.1:7690/".into()]);
+        let mut s = Server { answers: vec![here], sent: vec![] };
+        let out = start_with(&mut s.call(), None, Some(WebReach::Machine), false, view(), &mut || {}).unwrap();
+        assert!(out.ends_with("pair a device: open the address in a browser here, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n"), "{out}");
 
         let mut s = Server { answers: vec![web(true, false, None)], sent: vec![] };
         let out = start_with(&mut s.call(), None, None, true, view(), &mut || {}).unwrap();

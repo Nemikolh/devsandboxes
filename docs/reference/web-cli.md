@@ -17,7 +17,7 @@ Code: `src/main.rs` (`Command::Web`, `WebCommand`),
 `rename_with`, `revoke_with`).
 
 ```
-devsandbox web start [--port N] [--listen ADDR] [--json]
+devsandbox web start [--port N] [--reach machine|network] [--json]
 devsandbox web stop [--json]
 devsandbox web status [--json]
 devsandbox web devices [--json]
@@ -38,10 +38,12 @@ envelope: `start`, `stop` and `status` the web status, `devices` and
 
 ## The server
 
-- **`start [--port N] [--listen ADDR]`** (`web.start`): the daemon runs
-  the server now and whenever it starts (`[web] enabled = true` in
-  `daemon.config.toml`); `--port` and `--listen` are saved there too
-  (7690 and `0.0.0.0` until set; `::` for every interface). It waits up
+- **`start [--port N] [--reach machine|network]`** (`web.start`): the
+  daemon runs the server now and whenever it starts (`[web] enabled =
+  true` in `daemon.config.toml`); `--port` and the reach are saved there
+  too (7690 until set; without `--reach`, the saved reach, else
+  `network`). `machine` is this machine only (`127.0.0.1`), `network`
+  every interface in plain HTTP. It waits up
   to 5 s (`START_WAIT`, polling `web.status`) for the server to listen
   or fail, then prints the status, and once it runs, how to pair: open
   the address on the device, then type the code it shows in the

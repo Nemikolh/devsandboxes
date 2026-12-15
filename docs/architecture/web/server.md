@@ -39,16 +39,18 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 
 ## The subcommand
 
-`devsandbox serve-web [--port N] [--listen ADDR] [--exit-with-stdin]`
+`devsandbox serve-web [--port N] [--reach machine|network] [--exit-with-stdin]`
 (hidden; `run`):
-port 7690 and `0.0.0.0` by default, `::` for every interface. It binds,
+port 7690 and reach `network` by default. It binds where the reach
+says (`listen_on`: `machine` on `127.0.0.1`, `network` on `0.0.0.0`),
 prints one line on stdout and serves until killed. Where it says it can
-be reached, and what `GET /api/address` answers, follow `--listen`
-(`Reach`): on every interface, `devsandbox web: http://127.0.0.1:<port>/
-on this machine, http://<lan_address>:<port>/ on your network` (the
-network half dropped when there is no such address); on a loopback
-address, that address on this machine and no network address; on any
-other address, that address alone, for both. It is a client of the daemon's socket, as
+be reached, and what `GET /api/address` answers, follow the reach
+(`daemon_config::WebReach`): `network` says `devsandbox web:
+http://127.0.0.1:<port>/ on this machine, http://<lan_address>:<port>/
+on your network` (the network half dropped when there is no such
+address) and answers the network address; `machine` says
+`http://127.0.0.1:<port>/ on this machine only` and answers no network
+address. It is a client of the daemon's socket, as
 `client:"web"`: every call goes through `serve::client::connect`, so it
 lazily starts a daemon like any command, except under `--in-process`,
 where a missing daemon is only unreachable. `--exit-with-stdin` makes it
@@ -58,16 +60,19 @@ addresses as the line, for `web.status`.
 ## Supervision
 
 The daemon runs it (`serve::web::Web`), as `<this binary> --in-process
-serve-web --port P --listen L --exit-with-stdin` (`serve_web`, the
+serve-web --port P --reach R --exit-with-stdin` (`serve_web`, the
 binary resolved per spawn, `exe::devsandbox`):
 
 - **On and off.** `daemon.config.toml` `[web]` (`WebConfig`: `enabled`,
-  `port` 7690, `listen` `0.0.0.0`) is read at the daemon's start; with
-  `enabled` it starts the server (`start_web`). `web.start {port?,
-  listen?}` writes `enabled = true` and what it was given
-  (`daemon_config::set_web`, with `toml_edit`: the rest of the file and
-  its comments kept, written to a temp file then renamed), reads the
-  saved `port` and `listen`, and starts it there; already wanted there
+  `port` 7690, `reach`) is read at the daemon's start; with `enabled` it
+  starts the server (`start_web`). A start without a reach uses the
+  saved one, else the default (`serve::web::default_reach`, `network`),
+  and every start writes the reach it used, the start at the daemon's
+  start included, so later starts and restarts keep it. `web.start
+  {port?, reach?}` writes `enabled = true`, the port it was given and
+  that reach (`daemon_config::set_web`, with `toml_edit`: the rest of the
+  file and its comments kept, written to a temp file then renamed), reads
+  the saved `port`, and starts it there; already wanted there
   (running, starting, or waiting out its backoff), that run is kept with
   its backoff and restart count, else it is stopped and started again.
   `web.stop` writes `enabled = false` and stops it. One lock
@@ -98,8 +103,10 @@ binary resolved per spawn, `exe::devsandbox`):
   `Holders::web` ([daemon](../daemon/role.md#holders-and-idle-exit)).
 - **Status.** `web.status` and every change (wanted, spawned, listening,
   died, stopped) as `web.changed` on topic `web`: `enabled`, `running`,
-  `pid`, `port`, `listen`, `urls` (`serve::urls`), `error`, `restarts`
-  (since the last start) ([API](../../reference/api.md#web-server)).
+  `pid`, `port`, `reach`, `choices` (`serve::web::choices`: each reach a
+  start can pick, with its address), `urls` (`serve::urls`), `error`,
+  `restarts` (since the last start)
+  ([API](../../reference/api.md#web-server)).
 
 ## The page
 

@@ -190,8 +190,9 @@ so the API lets in only a browser that is one of the daemon's paired
 devices ([devices](devices.md)); the server's checks, cookies and
 routes: [server](server.md#the-door).
 
-- **Plain HTTP on the network.** The server listens on every interface
-  by default, in plain HTTP
+- **Plain HTTP on the network.** A start picks where the server is
+  reached (`[web] reach`): `machine` listens on `127.0.0.1` only,
+  `network`, the default, on every interface, in plain HTTP
   ([why](decisions.md#local-network-in-plain-http)). No address carries
   a secret. The dashboard's "Pair a phone" (`PairPhone`) shows a QR code
   of the network address, as an SVG, from `GET /api/address`

@@ -506,10 +506,10 @@ enum Command {
         /// The port to listen on
         #[arg(long, default_value_t = web_server::serve::DEFAULT_PORT)]
         port: u16,
-        /// The address to listen on: `0.0.0.0` (every IPv4 interface), `::`
-        /// (every interface) or one of this machine's
-        #[arg(long, default_value = "0.0.0.0")]
-        listen: std::net::IpAddr,
+        /// Where it is reached: `machine` (127.0.0.1) or `network` (every
+        /// IPv4 interface)
+        #[arg(long, value_enum, default_value_t = daemon_config::WebReach::Network)]
+        reach: daemon_config::WebReach,
         /// Exit when stdin ends (the daemon's child: it holds the other end)
         #[arg(long, hide = true)]
         exit_with_stdin: bool,
@@ -700,10 +700,10 @@ enum WebCommand {
         /// The port to listen on (saved; 7690 until set)
         #[arg(long)]
         port: Option<u16>,
-        /// The address to listen on (saved; `0.0.0.0`, every IPv4 interface,
-        /// until set): `::` for every interface, or one of this machine's
-        #[arg(long)]
-        listen: Option<std::net::IpAddr>,
+        /// Where it is reached: `machine` (this machine only) or `network`
+        /// (plain HTTP on every interface); saved, `network` until set
+        #[arg(long, value_enum)]
+        reach: Option<daemon_config::WebReach>,
         #[arg(long)]
         json: bool,
     },
@@ -1422,7 +1422,7 @@ fn dispatch(
             Ok(())
         }
         #[cfg(unix)]
-        Command::ServeWeb { port, listen, exit_with_stdin } => web_server::serve::run(listen, port, exit_with_stdin),
+        Command::ServeWeb { port, reach, exit_with_stdin } => web_server::serve::run(reach, port, exit_with_stdin),
         #[cfg(unix)]
         Command::Machine { cmd } => match cmd {
             MachineCommand::Add { target, name, agent, control_plane, auto_install, yes, allow, allow_bind, allow_local_env } => {
@@ -1474,7 +1474,7 @@ fn dispatch(
         Command::Access { cmd: AccessCommand::Forget { folder, repo } } => commands::access::forget(&folder, &repo),
         #[cfg(unix)]
         Command::Web { cmd } => match cmd {
-            WebCommand::Start { port, listen, json } => commands::web::start(port, listen, json),
+            WebCommand::Start { port, reach, json } => commands::web::start(port, reach, json),
             WebCommand::Stop { json } => commands::web::stop(json),
             WebCommand::Status { json } => commands::web::status(json),
             WebCommand::Devices { json } => commands::web::devices(json),
@@ -1591,18 +1591,25 @@ mod tests {
     fn serve_web_parses() {
         let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("devsandbox").chain(args.iter().copied()));
         match parse(&["serve-web"]).unwrap().command {
-            Some(Command::ServeWeb { port, listen, exit_with_stdin }) => {
-                assert_eq!((port, listen.to_string().as_str(), exit_with_stdin), (7690, "0.0.0.0", false))
+            Some(Command::ServeWeb { port, reach, exit_with_stdin }) => {
+                assert_eq!((port, reach, exit_with_stdin), (7690, crate::daemon_config::WebReach::Network, false))
             }
             _ => panic!("not serve-web"),
         }
-        match parse(&["--in-process", "serve-web", "--port", "7697", "--listen", "::", "--exit-with-stdin"]).unwrap().command {
-            Some(Command::ServeWeb { port, listen, exit_with_stdin }) => {
-                assert_eq!((port, listen.to_string().as_str(), exit_with_stdin), (7697, "::", true))
+        match parse(&["--in-process", "serve-web", "--port", "7697", "--reach", "machine", "--exit-with-stdin"]).unwrap().command {
+            Some(Command::ServeWeb { port, reach, exit_with_stdin }) => {
+                assert_eq!((port, reach, exit_with_stdin), (7697, crate::daemon_config::WebReach::Machine, true))
             }
-            _ => panic!("not serve-web --port --listen"),
+            _ => panic!("not serve-web --port --reach"),
         }
-        assert!(parse(&["serve-web", "--listen", "everywhere"]).is_err());
+        for written in crate::daemon_config::WebReach::ALL {
+            match parse(&["serve-web", "--reach", written.as_str()]).unwrap().command {
+                Some(Command::ServeWeb { reach, .. }) => assert_eq!(reach, written, "the daemon's spawn names every reach as clap reads it"),
+                _ => panic!("not serve-web --reach {written}"),
+            }
+        }
+        assert!(parse(&["serve-web", "--reach", "everywhere"]).is_err());
+        assert!(parse(&["serve-web", "--listen", "0.0.0.0"]).is_err());
     }
 
     #[cfg(unix)]
@@ -1656,14 +1663,15 @@ mod tests {
             Err(e) => Err(e),
         };
         match parse(&["start"]).unwrap() {
-            WebCommand::Start { port: None, listen: None, json: false } => {}
+            WebCommand::Start { port: None, reach: None, json: false } => {}
             _ => panic!("not web start"),
         }
-        match parse(&["start", "--port", "7699", "--listen", "127.0.0.1", "--json"]).unwrap() {
-            WebCommand::Start { port, listen, json: true } => assert_eq!((port, listen.map(|l| l.to_string())), (Some(7699), Some("127.0.0.1".into()))),
-            _ => panic!("not web start --port --listen"),
+        match parse(&["start", "--port", "7699", "--reach", "machine", "--json"]).unwrap() {
+            WebCommand::Start { port, reach, json: true } => assert_eq!((port, reach), (Some(7699), Some(crate::daemon_config::WebReach::Machine))),
+            _ => panic!("not web start --port --reach"),
         }
-        assert!(parse(&["start", "--listen", "everywhere"]).is_err());
+        assert!(matches!(parse(&["start", "--reach", "network"]).unwrap(), WebCommand::Start { reach: Some(crate::daemon_config::WebReach::Network), .. }));
+        assert!(parse(&["start", "--reach", "everywhere"]).is_err());
         assert!(parse(&["start", "--port", "70000"]).is_err());
         assert!(matches!(parse(&["stop"]).unwrap(), WebCommand::Stop { json: false }));
         assert!(matches!(parse(&["status", "--json"]).unwrap(), WebCommand::Status { json: true }));

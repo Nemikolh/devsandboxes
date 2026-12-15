@@ -1749,13 +1749,33 @@ export interface WebStatus {
   /** The server's process while there is one. */
   pid: number | null;
   port: number;
-  listen: string;
+  /**
+   * Where it is reached: the wanted run's, or, stopped, the one a start without a reach would use (the
+   * saved one, else the default).
+   */
+  reach: WebReach;
+  /** Every reach a start can pick, with its address. */
+  choices: WebReachChoice[];
   /** Where it is reached: this machine's address first, then the network's, if any. */
   urls: string[];
   /** Why the last run ended or couldn't start (the port in use, …). */
   error: string | null;
   /** Runs started again after one ended, since the last `web.start`. */
   restarts: number;
+}
+
+/** Where the web dashboard is reached: this machine only (`127.0.0.1`), or the network in plain HTTP. */
+export type WebReach = 'machine' | 'network';
+
+/** One reach `web.start` can pick, as `web.status` lists it. */
+export interface WebReachChoice {
+  reach: WebReach;
+  /** A start with it can succeed now. */
+  available: boolean;
+  /** Why it isn't available. */
+  why: string | null;
+  /** The address a device opens with it; none when it has none now (no LAN address, for `network`). */
+  address: string | null;
 }
 
 /** A paired web device (`webDevices.*`): never its token or the token's hash. */
@@ -2375,10 +2395,11 @@ export interface ApiMethods {
   'web.status': { params: {}; result: WebStatus };
   /**
    * Run the web server, now and whenever the daemon starts (`[web] enabled = true` in
-   * `daemon.config.toml`, with `port` and `listen` when given); restarted when its address changed or it
-   * isn't running. `invalid` for a bad address or port 0. Local clients only.
+   * `daemon.config.toml`, with `port` when given and the reach it uses: `reach`, else the saved one, else
+   * the default, `network`); restarted when its port or reach changed or it isn't running. `invalid` for
+   * an unknown reach or port 0. Local clients only.
    */
-  'web.start': { params: { port?: number; listen?: string }; result: WebStatus };
+  'web.start': { params: { port?: number; reach?: WebReach }; result: WebStatus };
   /** Stop the web server and keep it stopped (`[web] enabled = false`). Local clients only. */
   'web.stop': { params: {}; result: WebStatus };
   /**

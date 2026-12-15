@@ -283,11 +283,12 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      (`SCOPE` `login`: a sandbox's login brought back an account's tokens)
      takes only a plain `approve` (once) or `deny`; `--name` picks the
      credential it creates when it is new.
-   - **`web start [--port N] [--listen ADDR]`**, **`web stop`**, **`web
-     status`** — the web dashboard's server, run by devsandbox serve: `start`
-     runs it now and whenever the daemon starts (saved with its port, 7690,
-     and address, `0.0.0.0`, in `daemon.config.toml`) and prints where to
-     reach it; `stop` stops it and keeps it stopped; `status` says whether
+   - **`web start [--port N] [--reach machine|network]`**, **`web stop`**,
+     **`web status`** — the web dashboard's server, run by devsandbox serve:
+     `start` runs it now and whenever the daemon starts (saved with its
+     port, 7690, and its reach in `daemon.config.toml`: `machine`, this
+     machine only, or `network`, plain HTTP on every interface, the
+     default) and prints where to reach it; `stop` stops it and keeps it stopped; `status` says whether
      it runs, where, and its last error (the port in use). A browser opening
      the address pairs by a code the user approves.
    - **`web pending [--json]`**, **`web approve <code>`**, **`web deny

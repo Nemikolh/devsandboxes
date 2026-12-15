@@ -23,6 +23,10 @@ limitation means editing this file in the same commit.
 - **instances** (caches): the package cache for `go` (proxy.golang.org)
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
+- **web** (reach): choosing where the web dashboard is reached. Built:
+  `[web] reach` (`machine`, `network`), `web.status` choices, `web.start
+  {reach}`, `web start --reach`. Next: the Devices tab's picker, then
+  Tailscale. → [plan](plans/active/web-tailscale.md)
 
 ## Planned
 

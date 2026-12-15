@@ -1,15 +1,15 @@
 //! `devsandbox serve-web` (hidden): the web dashboard's server, a client of
-//! the running daemon. Listens on `--listen`:`--port` (every IPv4 interface,
-//! 7690 by default), prints its plain addresses once, and serves the
+//! the running daemon. Listens on `--port` (7690 by default) where `--reach`
+//! says, prints its plain addresses once, and serves the
 //! embedded page, the door and the dashboard's routes ([`super::app`])
 //! while the [`Dashboard`] follows the daemon (roots, instances, jobs,
 //! sessions, and the device cache in step with `webDevices.changed`).
 //!
-//! Where it can be reached follows `--listen` ([`Reach`]): on every
+//! Where it can be reached follows `--reach` ([`WebReach`]): `machine`
+//! listens on `127.0.0.1`, that address here only; `network` on every IPv4
 //! interface, `127.0.0.1` here and the LAN address (read again on each
-//! ask) on the network; on loopback, that address here only; on one
-//! address, that address alone, for this machine and the network. [`urls`]
-//! lists the same addresses for the daemon's `web.status`.
+//! ask) on the network. [`urls`] lists the same addresses for the daemon's
+//! `web.status`.
 //!
 //! Under `--exit-with-stdin` (the daemon's child) it exits when its stdin
 //! ends: the daemon holds the other end, so its death, `SIGKILL` included,
@@ -22,6 +22,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
+use crate::daemon_config::WebReach;
+
 use super::app::App;
 use super::daemon::{Daemon, Socket};
 use super::devices::Devices;
@@ -30,57 +32,39 @@ use super::{assets, http, network};
 
 pub const DEFAULT_PORT: u16 = crate::daemon_config::WEB_PORT;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reach {
-    Everywhere,
-    Loopback(SocketAddr),
-    Only(SocketAddr),
-}
-
-impl Reach {
-    fn new(listen: IpAddr, port: u16) -> Reach {
-        let at = SocketAddr::new(listen, port);
-        if listen.is_unspecified() {
-            Reach::Everywhere
-        } else if listen.is_loopback() {
-            Reach::Loopback(at)
-        } else {
-            Reach::Only(at)
-        }
-    }
-
-    fn network(self, lan: impl FnOnce() -> Option<Ipv4Addr>, port: u16) -> Option<String> {
-        match self {
-            Reach::Everywhere => lan().map(|lan| format!("http://{lan}:{port}/")),
-            Reach::Loopback(_) => None,
-            Reach::Only(at) => Some(format!("http://{at}/")),
-        }
-    }
-
-    fn urls(self, network: Option<String>, port: u16) -> Vec<String> {
-        match self {
-            Reach::Everywhere => std::iter::once(format!("http://127.0.0.1:{port}/")).chain(network).collect(),
-            Reach::Loopback(at) | Reach::Only(at) => vec![format!("http://{at}/")],
-        }
-    }
-
-    fn banner(self, network: Option<&str>, port: u16) -> String {
-        match (self, network) {
-            (Reach::Only(_), Some(network)) => format!("devsandbox web: {network} on this machine and your network"),
-            (Reach::Loopback(at), _) => {
-                format!("devsandbox web: http://{at}/ on this machine (no network address a phone could reach)")
-            }
-            (_, Some(network)) => format!("devsandbox web: http://127.0.0.1:{port}/ on this machine, {network} on your network"),
-            (_, None) => {
-                format!("devsandbox web: http://127.0.0.1:{port}/ on this machine (no network address a phone could reach)")
-            }
-        }
+fn listen_on(reach: WebReach) -> IpAddr {
+    match reach {
+        WebReach::Machine => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        WebReach::Network => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
     }
 }
 
-pub fn urls(listen: IpAddr, port: u16, lan: impl FnOnce() -> Option<Ipv4Addr>) -> Vec<String> {
-    let reach = Reach::new(listen, port);
-    reach.urls(reach.network(lan, port), port)
+pub fn here(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/")
+}
+
+pub fn on_network(lan: Option<Ipv4Addr>, port: u16) -> Option<String> {
+    lan.map(|lan| format!("http://{lan}:{port}/"))
+}
+
+fn network(reach: WebReach, lan: impl FnOnce() -> Option<Ipv4Addr>, port: u16) -> Option<String> {
+    match reach {
+        WebReach::Machine => None,
+        WebReach::Network => on_network(lan(), port),
+    }
+}
+
+fn banner(reach: WebReach, network: Option<&str>, port: u16) -> String {
+    let here = here(port);
+    match (reach, network) {
+        (WebReach::Machine, _) => format!("devsandbox web: {here} on this machine only"),
+        (WebReach::Network, Some(network)) => format!("devsandbox web: {here} on this machine, {network} on your network"),
+        (WebReach::Network, None) => format!("devsandbox web: {here} on this machine (no network address a phone could reach)"),
+    }
+}
+
+pub fn urls(reach: WebReach, port: u16, lan: impl FnOnce() -> Option<Ipv4Addr>) -> Vec<String> {
+    std::iter::once(here(port)).chain(network(reach, lan, port)).collect()
 }
 
 fn exit_at_eof(mut input: impl Read, exit: impl FnOnce()) {
@@ -96,18 +80,18 @@ fn exit_at_eof(mut input: impl Read, exit: impl FnOnce()) {
     exit();
 }
 
-pub fn run(listen: IpAddr, port: u16, exit_with_stdin: bool) -> Result<()> {
+pub fn run(reach: WebReach, port: u16, exit_with_stdin: bool) -> Result<()> {
     if exit_with_stdin {
         std::thread::Builder::new()
             .name("serve-web-stdin".into())
             .spawn(|| exit_at_eof(std::io::stdin(), || std::process::exit(0)))
             .context("cannot watch stdin")?;
     }
+    let listen = listen_on(reach);
     let listener = TcpListener::bind(SocketAddr::new(listen, port)).with_context(|| format!("cannot listen on {listen} port {port}"))?;
     let bound = listener.local_addr().context("cannot read the listening address")?.port();
-    let reach = Reach::new(listen, bound);
-    let address = move || reach.network(|| network::lan_address(&network::interfaces()), bound);
-    println!("{}", reach.banner(address().as_deref(), bound));
+    let address = move || network(reach, || network::lan_address(&network::interfaces()), bound);
+    println!("{}", banner(reach, address().as_deref(), bound));
 
     let socket: Arc<dyn Daemon> = Arc::new(Socket);
     let verifier = socket.clone();
@@ -130,20 +114,23 @@ mod tests {
         Some(Ipv4Addr::new(192, 168, 0, 237))
     }
 
-    fn shown(listen: &str, lan: impl FnOnce() -> Option<Ipv4Addr>) -> (Option<String>, String) {
-        let reach = Reach::new(listen.parse().unwrap(), 7690);
-        let network = reach.network(lan, 7690);
-        let banner = reach.banner(network.as_deref(), 7690);
+    fn shown(reach: WebReach, lan: impl FnOnce() -> Option<Ipv4Addr>) -> (Option<String>, String) {
+        let network = network(reach, lan, 7690);
+        let banner = banner(reach, network.as_deref(), 7690);
         (network, banner)
     }
 
     #[test]
     fn urls_list_where_the_banner_says() {
-        assert_eq!(urls("0.0.0.0".parse().unwrap(), 7690, lan), ["http://127.0.0.1:7690/", "http://192.168.0.237:7690/"]);
-        assert_eq!(urls("::".parse().unwrap(), 7690, || None), ["http://127.0.0.1:7690/"]);
-        assert_eq!(urls("127.0.0.1".parse().unwrap(), 7699, lan), ["http://127.0.0.1:7699/"]);
-        assert_eq!(urls("::1".parse().unwrap(), 7690, lan), ["http://[::1]:7690/"]);
-        assert_eq!(urls("192.168.0.50".parse().unwrap(), 7690, lan), ["http://192.168.0.50:7690/"]);
+        assert_eq!(urls(WebReach::Network, 7690, lan), ["http://127.0.0.1:7690/", "http://192.168.0.237:7690/"]);
+        assert_eq!(urls(WebReach::Network, 7690, || None), ["http://127.0.0.1:7690/"]);
+        assert_eq!(urls(WebReach::Machine, 7699, lan), ["http://127.0.0.1:7699/"]);
+    }
+
+    #[test]
+    fn machine_listens_on_loopback_and_network_on_every_ipv4_interface() {
+        assert_eq!(listen_on(WebReach::Machine).to_string(), "127.0.0.1");
+        assert_eq!(listen_on(WebReach::Network).to_string(), "0.0.0.0");
     }
 
     #[test]
@@ -160,30 +147,19 @@ mod tests {
     }
 
     #[test]
-    fn on_every_interface_it_is_127_0_0_1_here_and_the_lan_address_on_the_network() {
-        for listen in ["0.0.0.0", "::"] {
-            let (network, banner) = shown(listen, lan);
-            assert_eq!(network.as_deref(), Some("http://192.168.0.237:7690/"), "{listen}");
-            assert_eq!(banner, "devsandbox web: http://127.0.0.1:7690/ on this machine, http://192.168.0.237:7690/ on your network");
-        }
-        let (network, banner) = shown("0.0.0.0", || None);
+    fn on_the_network_it_is_127_0_0_1_here_and_the_lan_address_there() {
+        let (network, banner) = shown(WebReach::Network, lan);
+        assert_eq!(network.as_deref(), Some("http://192.168.0.237:7690/"));
+        assert_eq!(banner, "devsandbox web: http://127.0.0.1:7690/ on this machine, http://192.168.0.237:7690/ on your network");
+        let (network, banner) = shown(WebReach::Network, || None);
         assert_eq!(network, None);
         assert_eq!(banner, "devsandbox web: http://127.0.0.1:7690/ on this machine (no network address a phone could reach)");
     }
 
     #[test]
-    fn on_one_address_it_is_that_address_alone() {
-        let (network, banner) = shown("192.168.0.50", lan);
-        assert_eq!(network.as_deref(), Some("http://192.168.0.50:7690/"));
-        assert_eq!(banner, "devsandbox web: http://192.168.0.50:7690/ on this machine and your network");
-        assert_eq!(shown("fe80::1", lan).0.as_deref(), Some("http://[fe80::1]:7690/"));
-    }
-
-    #[test]
-    fn on_loopback_it_is_that_address_here_and_nothing_on_the_network() {
-        let (network, banner) = shown("127.0.0.1", lan);
+    fn on_this_machine_it_is_127_0_0_1_here_and_nothing_on_the_network() {
+        let (network, banner) = shown(WebReach::Machine, || panic!("never asks for the LAN address"));
         assert_eq!(network, None);
-        assert_eq!(banner, "devsandbox web: http://127.0.0.1:7690/ on this machine (no network address a phone could reach)");
-        assert_eq!(shown("::1", lan).1, "devsandbox web: http://[::1]:7690/ on this machine (no network address a phone could reach)");
+        assert_eq!(banner, "devsandbox web: http://127.0.0.1:7690/ on this machine only");
     }
 }

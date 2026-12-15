@@ -1,6 +1,6 @@
 # Web over Tailscale: choose where the web dashboard is reached
 
-Status: agreed; not started.
+Status: agreed; in progress.
 
 The daemon runs the web dashboard ([web](../../architecture/web/overview.md),
 [devices](../../architecture/web/devices.md)) in plain HTTP on `[web] listen`, every
@@ -31,8 +31,9 @@ only, wherever they are.
 - **One choice, not a set.** With the network open in plain HTTP, HTTPS
   on the tailnet adds no safety, and one address keeps one QR code.
 - **`[web] reach` replaces `listen`** in `daemon.config.toml`
-  (`daemon_config::WebConfig`); `Reach` in `web_server::serve` follows it
-  rather than `--listen`. Unset, a start picks `tailscale` when it is
+  (`daemon_config::WebConfig`); `Reach` in `web_server::serve` follows it,
+  `serve-web --reach machine|network|tailscale [--tailnet-name <name>]`
+  replacing `--listen`: listening on one chosen address goes. Unset, a start picks `tailscale` when it is
   ready, else `network`; every start writes the reach it used, so later
   starts and daemon restarts keep it.
 - **A saved `tailscale` that isn't ready fails the start** with why; it
@@ -78,8 +79,8 @@ CI job has a tailnet.
 name with its reach:
 
 - `host_allowed` admits it. Serve passes the original `Host` through
-  (to check on a real tailnet; else `X-Forwarded-Host`, trusted only from
-  a loopback peer).
+  (`r.Out.Host = r.In.Host` in tailscale's `ipn/ipnlocal/serve.go`), so
+  no `X-Forwarded-Host` is read.
 - A request whose `Host` is the tailnet name came through serve:
   `same_origin` wants `https://<host>` for it, `http://<host>` for every
   other host; its device and pairing cookies get `Secure`. The scheme
