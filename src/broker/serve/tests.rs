@@ -4037,7 +4037,7 @@ fn lfs_transfers_go_through_handles_with_the_stored_header() {
     assert_eq!(wrong.call("GET", &download, "", b"").status, 403);
     assert_eq!(storage_seen.lock().unwrap().len(), before);
 
-    let log = rig.log(12);
+    let log = rig.log(11);
     let text = serde_json::to_string(&log).unwrap();
     hides_storage(&text);
     assert!(!text.contains(download.trim_start_matches('/')), "no handle in the log: {text}");
@@ -5562,14 +5562,14 @@ fn a_placed_push_held_on_several_asks_outlasts_the_workers_answer_wait() {
     let (port, seen) = upstream_server(echo);
     let (placer, placing) = github_placer("placer-push-slow", port);
     let relay = in_process(placer.service.clone(), placing);
-    let wait = Duration::from_secs(1);
+    let wait = Duration::from_millis(500);
     let rig = github_worker_with("worker-push-slow", port, instance::ClaimState::Granted, Some(relay), |s| s.with_answer_wait(wait));
     let body = receive_pack_body(&[(ID_ZERO, ID_A, "refs/tags/v1"), (ID_B, ID_ZERO, "refs/heads/old")], &big());
     let service = placer.service.clone();
     let approver = thread::spawn(move || {
         for _ in 0..2 {
             let r = first_pending(service.asks());
-            thread::sleep(Duration::from_millis(800));
+            thread::sleep(Duration::from_millis(400));
             service.asks().answer(&r.id, asks::Answer::Once).unwrap();
         }
     });

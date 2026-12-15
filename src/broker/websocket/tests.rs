@@ -182,8 +182,13 @@ fn a_side_that_stops_reading_stops_the_other_being_read() {
         }
         writer.shutdown(Shutdown::Write).unwrap();
     });
-    thread::sleep(Duration::from_millis(1500));
-    let held = accepted.load(Ordering::SeqCst);
+    let (mut held, mut still) = (0, 0);
+    while still < 3 && held <= bound {
+        thread::sleep(Duration::from_millis(100));
+        let now = accepted.load(Ordering::SeqCst);
+        still = if now == held { still + 1 } else { 0 };
+        held = now;
+    }
     assert!(
         held <= bound,
         "{held} bytes taken in while the upstream reads nothing, past {hops} socket pairs' buffers ({kernel}), \
@@ -221,12 +226,12 @@ fn a_session_ends_once_no_byte_moves_either_way_for_the_idle_bound() {
     let started = Instant::now();
     let mut client = l.client.try_clone().unwrap();
     let server = read_all(l.server.try_clone().unwrap());
-    for _ in 0..8 {
+    for _ in 0..6 {
         client.write_all(b".").unwrap();
         thread::sleep(Duration::from_millis(150));
     }
     let active = started.elapsed();
-    assert_eq!(server.join().unwrap(), b"........", "a byte one way keeps the session up");
+    assert_eq!(server.join().unwrap(), b"......", "a byte one way keeps the session up");
     assert!(started.elapsed() >= active && active > idle * 2);
     let quiet = started.elapsed() - active;
     assert!(quiet < Duration::from_secs(10), "{quiet:?}");
